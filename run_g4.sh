@@ -41,6 +41,8 @@ SFT_CE_CHUNK_SIZE="${SFT_CE_CHUNK_SIZE:-16384}"
 SFT_DEEP_SUPERVISION="${SFT_DEEP_SUPERVISION:-stochastic}"
 SFT_MIN_LOOPS="${SFT_MIN_LOOPS:-4}"
 SFT_MAX_LOOPS="${SFT_MAX_LOOPS:-8}"
+SFT_DATA="${SFT_DATA:-}"
+USE_SFT_KD="${USE_SFT_KD:-0}"
 EVAL_LOOPS="${EVAL_LOOPS:-2 4 6 8}"
 CKPT_MODE="${CKPT_MODE:-none}"
 COMPILE_MODE="${COMPILE_MODE:-default}"
@@ -76,6 +78,8 @@ Usage: ./run_g4.sh [options]
   --sft-tokens N           Stage 3 SFT token budget (default: $SFT_TOKENS)
   --sft-min-loops N        Stage 3 SFT min loop count (default: $SFT_MIN_LOOPS)
   --sft-max-loops N        Stage 3 SFT max loop count (default: $SFT_MAX_LOOPS)
+  --sft-data PATH          Local Stage 3 SFT JSONL dataset path (optional)
+  --sft-kd                 Run Stage 3 as online logit KD (train_kd.py --sft-data)
   --backup-dir DIR         Optional local/Drive checkpoint mirror dir
   --backup-url URL         Optional HTTP PUT backup URL (e.g. copyparty)
   --fp8                    Enable Blackwell FP8 linear training (torchao.float8)
@@ -117,6 +121,8 @@ while [[ $# -gt 0 ]]; do
     --sft-tokens) require_arg "$@"; SFT_TOKENS="$2"; shift 2 ;;
     --sft-min-loops) require_arg "$@"; SFT_MIN_LOOPS="$2"; shift 2 ;;
     --sft-max-loops) require_arg "$@"; SFT_MAX_LOOPS="$2"; shift 2 ;;
+    --sft-data) require_arg "$@"; SFT_DATA="$2"; shift 2 ;;
+    --sft-kd) USE_SFT_KD=1; shift ;;
     --backup-dir) require_arg "$@"; BACKUP_DIR="$2"; shift 2 ;;
     --backup-url) require_arg "$@"; BACKUP_URL="$2"; shift 2 ;;
     --fp8) USE_FP8=1; shift ;;
@@ -483,39 +489,85 @@ if [[ ! -f "$SFT_START_CKPT" ]]; then
   SFT_START_CKPT="$PRETRAIN_DIR/ckpt_final.pt"
 fi
 
-# 6. Stage 3 SFT (Qwen ChatML + assistant-only masking + packing)
+# 6. Stage 3 SFT (Qwen ChatML + assistant-only masking + packing; optional online logit KD)
 SFT_DIR="$RUN_ROOT/sft/$VARIANT"
 if [[ "$SKIP_SFT" -eq 0 ]]; then
   if [[ ! -f "$SFT_START_CKPT" ]]; then
     echo "[g4] ERROR: SFT start checkpoint not found: $SFT_START_CKPT" >&2
     exit 1
   fi
-  echo "[g4] running Stage 3 SFT ($SFT_TOKENS tokens, loops=$SFT_MIN_LOOPS..$SFT_MAX_LOOPS)..."
   stage_backup_args "sft"
-  "$PYTHON" train_sft.py \
-    --ckpt "$SFT_START_CKPT" \
-    --out-dir "$SFT_DIR" \
-    --optimizer adamw \
-    --lr-schedule cosine \
-    --lr 5e-5 \
-    --min-loops "$SFT_MIN_LOOPS" \
-    --max-loops "$SFT_MAX_LOOPS" \
-    --max-tokens "$SFT_TOKENS" \
-    --seq-len 2048 \
-    --batch-size "$SFT_BS" \
-    --grad-accum "$SFT_GA" \
-    --dtype bf16 \
-    --grad-checkpoint-mode "$SFT_CKPT_MODE" \
-    --compile-mode "$COMPILE_MODE" \
-    --ce-backend "$CE_BACKEND" \
-    --ce-chunk-size "$SFT_CE_CHUNK_SIZE" \
-    --deep-supervision "$SFT_DEEP_SUPERVISION" \
-    --save-every 200 \
-    --keep-last-ckpts 3 \
-    --resume auto \
-    ${FUSED_OPS_ARGS[@]+"${FUSED_OPS_ARGS[@]}"} \
-    ${FP8_ARGS[@]+"${FP8_ARGS[@]}"} \
-    ${STAGE_BACKUP_ARGS[@]+"${STAGE_BACKUP_ARGS[@]}"}
+  if [[ "$USE_SFT_KD" -eq 1 ]]; then
+    if [[ -z "$SFT_DATA" ]]; then
+      echo "[g4] ERROR: --sft-kd requires --sft-data PATH (or SFT_DATA env var)" >&2
+      exit 1
+    fi
+    echo "[g4] running Stage 3 SFT online logit KD from $TEACHER ($SFT_TOKENS tokens, loops=$SFT_MIN_LOOPS..$SFT_MAX_LOOPS, data=$SFT_DATA)..."
+    "$PYTHON" train_kd.py \
+      --student-ckpt "$SFT_START_CKPT" \
+      --teacher "$TEACHER" \
+      --teacher-dtype "$TEACHER_DTYPE" \
+      --sft-data "$SFT_DATA" \
+      --sft-assistant-only \
+      --out-dir "$SFT_DIR" \
+      --optimizer adamw \
+      --lr-schedule cosine \
+      --lr 5e-5 \
+      --top-k 64 \
+      --temperature 2.0 \
+      --alpha 0.7 \
+      --min-loops "$SFT_MIN_LOOPS" \
+      --max-loops "$SFT_MAX_LOOPS" \
+      --max-tokens "$SFT_TOKENS" \
+      --seq-len 2048 \
+      --batch-size "$KD_BS" \
+      --grad-accum "$KD_GA" \
+      --dtype bf16 \
+      --grad-checkpoint-mode "$KD_CKPT_MODE" \
+      --compile-mode "$COMPILE_MODE" \
+      --ce-backend "$CE_BACKEND" \
+      --ce-chunk-size "$KD_CE_CHUNK_SIZE" \
+      --teacher-chunk-size "$KD_TEACHER_CHUNK_SIZE" \
+      --teacher-attn-impl "$KD_TEACHER_ATTN_IMPL" \
+      --eval-every 0 \
+      --save-every 200 \
+      --keep-last-ckpts 3 \
+      --resume auto \
+      ${FUSED_OPS_ARGS[@]+"${FUSED_OPS_ARGS[@]}"} \
+      ${FP8_ARGS[@]+"${FP8_ARGS[@]}"} \
+      ${STAGE_BACKUP_ARGS[@]+"${STAGE_BACKUP_ARGS[@]}"}
+  else
+    SFT_DATA_ARGS=()
+    if [[ -n "$SFT_DATA" ]]; then
+      SFT_DATA_ARGS=(--sft-data "$SFT_DATA")
+    fi
+    echo "[g4] running Stage 3 SFT ($SFT_TOKENS tokens, loops=$SFT_MIN_LOOPS..$SFT_MAX_LOOPS)..."
+    "$PYTHON" train_sft.py \
+      --ckpt "$SFT_START_CKPT" \
+      --out-dir "$SFT_DIR" \
+      --optimizer adamw \
+      --lr-schedule cosine \
+      --lr 5e-5 \
+      --min-loops "$SFT_MIN_LOOPS" \
+      --max-loops "$SFT_MAX_LOOPS" \
+      --max-tokens "$SFT_TOKENS" \
+      --seq-len 2048 \
+      --batch-size "$SFT_BS" \
+      --grad-accum "$SFT_GA" \
+      --dtype bf16 \
+      --grad-checkpoint-mode "$SFT_CKPT_MODE" \
+      --compile-mode "$COMPILE_MODE" \
+      --ce-backend "$CE_BACKEND" \
+      --ce-chunk-size "$SFT_CE_CHUNK_SIZE" \
+      --deep-supervision "$SFT_DEEP_SUPERVISION" \
+      --save-every 200 \
+      --keep-last-ckpts 3 \
+      --resume auto \
+      ${SFT_DATA_ARGS[@]+"${SFT_DATA_ARGS[@]}"} \
+      ${FUSED_OPS_ARGS[@]+"${FUSED_OPS_ARGS[@]}"} \
+      ${FP8_ARGS[@]+"${FP8_ARGS[@]}"} \
+      ${STAGE_BACKUP_ARGS[@]+"${STAGE_BACKUP_ARGS[@]}"}
+  fi
 fi
 
 EVAL_CKPT="$SFT_DIR/ckpt_final.pt"

@@ -125,6 +125,7 @@ def format_chatml_with_mask(
     im_end_id: Optional[int] = None,
     newline_ids: Optional[list[int]] = None,
     role_header_cache: Optional[dict[str, list[int]]] = None,
+    assistant_only: bool = True,
 ) -> tuple[list[int], list[bool]]:
     """Tokenize a multi-turn conversation in Qwen ChatML with assistant-only loss mask.
 
@@ -132,8 +133,10 @@ def format_chatml_with_mask(
       <|im_start|>{role}\n{content}<|im_end|>\n
 
     Returns:
-      (token_ids, loss_mask) of identical length, where loss_mask[i] is True ONLY for
-      tokens belonging to assistant content and the assistant turn's closing <|im_end|>.
+      (token_ids, loss_mask) of identical length. When `assistant_only=True` (default),
+      loss_mask[i] is True ONLY for tokens belonging to assistant content and the
+      assistant turn's closing <|im_end|>. When `assistant_only=False`, all non-padding
+      conversation tokens are supervised.
     """
     if im_start_id is None:
         im_start_id = _resolve_special_id(tokenizer, "<|im_start|>", QWEN_IM_START_TOKEN_ID)
@@ -150,6 +153,7 @@ def format_chatml_with_mask(
         role = msg["role"].strip().lower().replace("\n", " ")
         content = msg["content"]
         is_assistant = role == "assistant"
+        supervise_turn = is_assistant if assistant_only else True
 
         content_ids = tokenizer.encode(content, add_special_tokens=False)
         # Prevent special-token injection inside content from terminating turns mid-message.
@@ -169,17 +173,17 @@ def format_chatml_with_mask(
             header_ids = [im_start_id] + tokenizer.encode(f"{role}\n", add_special_tokens=False)
 
         token_ids.extend(header_ids)
-        loss_mask.extend([False] * len(header_ids))
+        loss_mask.extend([not assistant_only] * len(header_ids))
 
         token_ids.extend(content_ids)
-        loss_mask.extend([is_assistant] * len(content_ids))
+        loss_mask.extend([supervise_turn] * len(content_ids))
 
         token_ids.append(im_end_id)
-        loss_mask.append(is_assistant)
+        loss_mask.append(supervise_turn)
 
         if newline_ids:
             token_ids.extend(newline_ids)
-            loss_mask.extend([False] * len(newline_ids))
+            loss_mask.extend([not assistant_only] * len(newline_ids))
 
     return token_ids, loss_mask
 
@@ -361,6 +365,7 @@ class PackedSFTStream:
         seed: int = 42,
         pin_memory: bool = False,
         prefetch_batches: int = 0,
+        assistant_only: bool = True,
     ) -> None:
         self.tokenizer = tokenizer
         self.seq_len = int(seq_len)
@@ -372,6 +377,7 @@ class PackedSFTStream:
         self.seed = int(seed)
         self.pin_memory = bool(pin_memory)
         self.prefetch_batches = max(0, int(prefetch_batches))
+        self.assistant_only = bool(assistant_only)
         pad_id = getattr(tokenizer, "pad_token_id", None)
         if pad_id is None:
             pad_id = QWEN_EOT_TOKEN_ID
@@ -417,6 +423,7 @@ class PackedSFTStream:
                     im_end_id=self._im_end_id,
                     newline_ids=self._newline_ids,
                     role_header_cache=self._role_header_cache,
+                    assistant_only=self.assistant_only,
                 )
 
         self._pack_iter = pack_sft_sequences(

@@ -1,0 +1,801 @@
+"""Build the curated Stage 3 Reasoning SFT JSONL mix for looped-engram-50m.
+
+Produces a ChatML-ready JSONL dataset (`{"messages": [...], "source": ..., "has_think": ...}`)
+compatible with both `train_sft.py` and `train_kd.py --sft-data`:
+  - ~50% concise `<think>...</think>\\n<answer>` reasoning examples (math + science MC/QA)
+    from non-gated HuggingFace datasets (`openai/gsm8k`, `meta-math/MetaMathQA`,
+    `microsoft/orca-math-word-problems-200k`, `allenai/sciq`), strictly filtered to
+    15-150 think tokens and aligned with `eval_reasoning.py`.
+  - ~50% concise general chat/instruction examples from `HuggingFaceTB/smoltalk`.
+
+Streams datasets line-by-line with a small bounded shuffle buffer so peak RAM stays well
+below 1 GiB (safe on 10 GiB containers) and disk usage stays minimal.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import random
+import re
+import time
+from collections import Counter
+from pathlib import Path
+from typing import Any, Iterator, Optional
+
+from eval_reasoning import (
+    extract_numeric_answer,
+    format_task_prompt,
+    normalize_number,
+)
+from tokenizer_utils import load_qwen_tokenizer
+
+
+_CALC_TAG_RE = re.compile(r"<<[^<>]*>>")
+_THINK_BLOCK_RE = re.compile(r"<think>\s*(.*?)\s*</think>", re.DOTALL | re.IGNORECASE)
+_META_ANS_RE = re.compile(r"the\s+answer\s+is\s*:\s*", re.IGNORECASE)
+_FORBIDDEN_SUBSTRINGS = ("<|im_start|>", "<|im_end|>", "<|endoftext|>")
+
+
+def strip_gsm8k_calc_tags(text: str) -> str:
+    """Remove GSM8K calculator annotations like `<<48/2=24>>`."""
+    cleaned = _CALC_TAG_RE.sub("", text)
+    lines = [re.sub(r"[ \t]+", " ", ln).strip() for ln in cleaned.splitlines()]
+    return "\n".join(ln for ln in lines if ln)
+
+
+def format_think_response(think_text: str, final_answer: str) -> str:
+    """Format a concise reasoning trace and final answer aligned with eval_reasoning.py."""
+    return f"<think>\n{think_text.strip()}\n</think>\n{final_answer.strip()}"
+
+
+def extract_think_block(text: str) -> Optional[str]:
+    """Return the inner text of `<think>...</think>`, or None if absent."""
+    m = _THINK_BLOCK_RE.search(text or "")
+    return m.group(1).strip() if m else None
+
+
+def count_tokens(tokenizer, text: str) -> int:
+    if not text:
+        return 0
+    return len(tokenizer.encode(text, add_special_tokens=False))
+
+
+def _has_forbidden_tokens(text: str) -> bool:
+    return any(tok in text for tok in _FORBIDDEN_SUBSTRINGS)
+
+
+def _clean_text(text: Any) -> str:
+    if text is None:
+        return ""
+    return str(text).replace("\r\n", "\n").replace("\r", "\n").strip()
+
+
+def format_gsm8k_row(
+    row: dict[str, Any],
+    tokenizer,
+    min_think_tokens: int = 15,
+    max_think_tokens: int = 150,
+    include_format_hint: bool = True,
+) -> Optional[tuple[dict[str, Any], int, int]]:
+    """Format one `openai/gsm8k` row into `<think>...</think>\\n#### <num>`."""
+    q = _clean_text(row.get("question"))
+    raw_a = _clean_text(row.get("answer"))
+    if not q or not raw_a or "####" not in raw_a:
+        return None
+    if _has_forbidden_tokens(q) or _has_forbidden_tokens(raw_a):
+        return None
+
+    idx = raw_a.rfind("####")
+    steps = strip_gsm8k_calc_tags(raw_a[:idx])
+    ans_raw = raw_a[idx + 4 :].strip()
+    ans = normalize_number(ans_raw)
+    if not steps or ans is None:
+        return None
+
+    think_toks = count_tokens(tokenizer, steps)
+    if think_toks < min_think_tokens or think_toks > max_think_tokens:
+        return None
+
+    user_prompt = format_task_prompt("gsm8k", q) if include_format_hint else q
+    assistant_text = format_think_response(steps, f"#### {ans}")
+    total_toks = count_tokens(tokenizer, user_prompt) + count_tokens(tokenizer, assistant_text) + 12
+
+    rec = {
+        "messages": [
+            {"role": "user", "content": user_prompt},
+            {"role": "assistant", "content": assistant_text},
+        ],
+        "source": "gsm8k",
+        "has_think": True,
+    }
+    return rec, think_toks, total_toks
+
+
+def format_metamath_row(
+    row: dict[str, Any],
+    tokenizer,
+    min_think_tokens: int = 15,
+    max_think_tokens: int = 150,
+    include_format_hint: bool = True,
+) -> Optional[tuple[dict[str, Any], int, int]]:
+    """Format one `meta-math/MetaMathQA` row into `<think>...</think>\\n#### <num>`."""
+    q = _clean_text(row.get("query"))
+    resp = _clean_text(row.get("response"))
+    if not q or not resp:
+        return None
+    if _has_forbidden_tokens(q) or _has_forbidden_tokens(resp):
+        return None
+
+    matches = list(_META_ANS_RE.finditer(resp))
+    if not matches:
+        return None
+    last_m = matches[-1]
+    steps = strip_gsm8k_calc_tags(resp[: last_m.start()])
+    ans_tail = resp[last_m.end() :].strip()
+    if not steps or not ans_tail:
+        return None
+
+    # Prefer clean numeric answers so format matches eval_reasoning.py (`#### <num>`).
+    first_line = ans_tail.splitlines()[0].strip().rstrip(".")
+    ans = normalize_number(first_line)
+    if ans is None:
+        return None
+
+    think_toks = count_tokens(tokenizer, steps)
+    if think_toks < min_think_tokens or think_toks > max_think_tokens:
+        return None
+
+    user_prompt = format_task_prompt("gsm8k", q) if include_format_hint else q
+    assistant_text = format_think_response(steps, f"#### {ans}")
+    total_toks = count_tokens(tokenizer, user_prompt) + count_tokens(tokenizer, assistant_text) + 12
+
+    rec = {
+        "messages": [
+            {"role": "user", "content": user_prompt},
+            {"role": "assistant", "content": assistant_text},
+        ],
+        "source": "metamath",
+        "has_think": True,
+    }
+    return rec, think_toks, total_toks
+
+
+def format_orca_math_row(
+    row: dict[str, Any],
+    tokenizer,
+    min_think_tokens: int = 15,
+    max_think_tokens: int = 150,
+    include_format_hint: bool = True,
+) -> Optional[tuple[dict[str, Any], int, int]]:
+    """Format one `microsoft/orca-math-word-problems-200k` row into `<think>...</think>\\n#### <num>`."""
+    q = _clean_text(row.get("question"))
+    raw_a = _clean_text(row.get("answer"))
+    if not q or not raw_a:
+        return None
+    if _has_forbidden_tokens(q) or _has_forbidden_tokens(raw_a):
+        return None
+    if "<think>" in raw_a.lower() or "</think>" in raw_a.lower():
+        return None
+
+    ans = extract_numeric_answer(raw_a)
+    if ans is None:
+        return None
+
+    # Strip any trailing `#### ...` line from the reasoning body if present.
+    steps = re.sub(r"\n?####\s*[^\n]+$", "", raw_a).strip()
+    steps = strip_gsm8k_calc_tags(steps)
+    if not steps:
+        return None
+
+    think_toks = count_tokens(tokenizer, steps)
+    if think_toks < min_think_tokens or think_toks > max_think_tokens:
+        return None
+
+    user_prompt = format_task_prompt("gsm8k", q) if include_format_hint else q
+    assistant_text = format_think_response(steps, f"#### {ans}")
+    total_toks = count_tokens(tokenizer, user_prompt) + count_tokens(tokenizer, assistant_text) + 12
+
+    rec = {
+        "messages": [
+            {"role": "user", "content": user_prompt},
+            {"role": "assistant", "content": assistant_text},
+        ],
+        "source": "orca_math",
+        "has_think": True,
+    }
+    return rec, think_toks, total_toks
+
+
+def format_sciq_row(
+    row: dict[str, Any],
+    tokenizer,
+    rng: random.Random,
+    min_think_tokens: int = 15,
+    max_think_tokens: int = 150,
+) -> Optional[tuple[dict[str, Any], int, int]]:
+    """Format one `allenai/sciq` row as 4-way MC reasoning with `<think>...</think>\\n(X)`."""
+    q = _clean_text(row.get("question"))
+    support = _clean_text(row.get("support"))
+    correct = _clean_text(row.get("correct_answer"))
+    distractors = [
+        _clean_text(row.get("distractor1")),
+        _clean_text(row.get("distractor2")),
+        _clean_text(row.get("distractor3")),
+    ]
+    if not q or not support or not correct or not all(distractors):
+        return None
+    if len({correct.lower(), *(d.lower() for d in distractors)}) < 4:
+        return None
+    if any(_has_forbidden_tokens(s) for s in (q, support, correct, *distractors)):
+        return None
+    if "<think>" in support.lower() or "</think>" in support.lower():
+        return None
+
+    think_toks = count_tokens(tokenizer, support)
+    if think_toks < min_think_tokens or think_toks > max_think_tokens:
+        return None
+
+    choices = [correct, *distractors]
+    rng.shuffle(choices)
+    letters = ("A", "B", "C", "D")
+    correct_letter = letters[choices.index(correct)]
+    opts_str = "\n".join(f"({ltr}) {txt}" for ltr, txt in zip(letters, choices))
+    user_prompt = (
+        f"{q}\n"
+        f"Options:\n"
+        f"{opts_str}\n"
+        "Respond with only the correct option letter, e.g. (A), (B), (C), or (D), on the last line."
+    )
+    assistant_text = format_think_response(support, f"({correct_letter})")
+    total_toks = count_tokens(tokenizer, user_prompt) + count_tokens(tokenizer, assistant_text) + 12
+
+    rec = {
+        "messages": [
+            {"role": "user", "content": user_prompt},
+            {"role": "assistant", "content": assistant_text},
+        ],
+        "source": "sciq",
+        "has_think": True,
+    }
+    return rec, think_toks, total_toks
+
+
+def format_smoltalk_row(
+    row: dict[str, Any],
+    tokenizer,
+    source_tag: str,
+    max_total_tokens: int = 1024,
+    max_assistant_tokens: int = 512,
+) -> Optional[tuple[dict[str, Any], int, int]]:
+    """Filter and normalize one `HuggingFaceTB/smoltalk` conversation."""
+    raw_msgs = row.get("messages")
+    if not isinstance(raw_msgs, list) or len(raw_msgs) < 2:
+        return None
+
+    msgs: list[dict[str, str]] = []
+    has_user = False
+    has_assistant = False
+    total_toks = 0
+
+    for m in raw_msgs:
+        if not isinstance(m, dict):
+            return None
+        role = _clean_text(m.get("role")).lower()
+        content = _clean_text(m.get("content"))
+        if role not in ("system", "user", "assistant"):
+            return None
+        if not content:
+            return None
+        if _has_forbidden_tokens(content):
+            return None
+        if "<think>" in content.lower() or "</think>" in content.lower():
+            return None
+
+        n_tok = count_tokens(tokenizer, content)
+        if role == "assistant":
+            if n_tok < 2 or n_tok > max_assistant_tokens:
+                return None
+            has_assistant = True
+        elif role == "user":
+            has_user = True
+        total_toks += n_tok + 6
+        if total_toks > max_total_tokens:
+            return None
+        msgs.append({"role": role, "content": content})
+
+    if not (has_user and has_assistant):
+        return None
+    # Ensure conversation ends on an assistant turn.
+    if msgs[-1]["role"] != "assistant":
+        return None
+
+    rec = {
+        "messages": msgs,
+        "source": source_tag,
+        "has_think": False,
+    }
+    return rec, 0, total_toks
+
+
+def _percentile(sorted_vals: list[int], pct: float) -> float:
+    if not sorted_vals:
+        return 0.0
+    if len(sorted_vals) == 1:
+        return float(sorted_vals[0])
+    pos = (len(sorted_vals) - 1) * (pct / 100.0)
+    lo = int(pos)
+    hi = min(len(sorted_vals) - 1, lo + 1)
+    frac = pos - lo
+    return sorted_vals[lo] * (1.0 - frac) + sorted_vals[hi] * frac
+
+
+def _iter_gsm8k(
+    tokenizer,
+    limit: int,
+    min_think_tokens: int,
+    max_think_tokens: int,
+    seed: int,
+) -> Iterator[tuple[dict[str, Any], int, int]]:
+    from datasets import load_dataset
+
+    if limit <= 0:
+        return
+    ds = load_dataset("openai/gsm8k", "main", split="train", streaming=True)
+    ds = ds.shuffle(seed=seed, buffer_size=2000)
+    emitted = 0
+    for row in ds:
+        item = format_gsm8k_row(
+            row,
+            tokenizer,
+            min_think_tokens=min_think_tokens,
+            max_think_tokens=max_think_tokens,
+            include_format_hint=True,
+        )
+        if item is None:
+            continue
+        yield item
+        emitted += 1
+        if emitted >= limit:
+            break
+
+
+def _iter_metamath(
+    tokenizer,
+    limit: int,
+    min_think_tokens: int,
+    max_think_tokens: int,
+    seed: int,
+) -> Iterator[tuple[dict[str, Any], int, int]]:
+    from datasets import load_dataset
+
+    if limit <= 0:
+        return
+    ds = load_dataset("meta-math/MetaMathQA", split="train", streaming=True)
+    ds = ds.shuffle(seed=seed, buffer_size=4000)
+    rng = random.Random(seed + 101)
+    emitted = 0
+    for row in ds:
+        hint = rng.random() < 0.5
+        item = format_metamath_row(
+            row,
+            tokenizer,
+            min_think_tokens=min_think_tokens,
+            max_think_tokens=max_think_tokens,
+            include_format_hint=hint,
+        )
+        if item is None:
+            continue
+        yield item
+        emitted += 1
+        if emitted >= limit:
+            break
+
+
+def _iter_orca_math(
+    tokenizer,
+    limit: int,
+    min_think_tokens: int,
+    max_think_tokens: int,
+    seed: int,
+) -> Iterator[tuple[dict[str, Any], int, int]]:
+    from datasets import load_dataset
+
+    if limit <= 0:
+        return
+    ds = load_dataset("microsoft/orca-math-word-problems-200k", split="train", streaming=True)
+    ds = ds.shuffle(seed=seed, buffer_size=4000)
+    rng = random.Random(seed + 202)
+    emitted = 0
+    for row in ds:
+        hint = rng.random() < 0.5
+        item = format_orca_math_row(
+            row,
+            tokenizer,
+            min_think_tokens=min_think_tokens,
+            max_think_tokens=max_think_tokens,
+            include_format_hint=hint,
+        )
+        if item is None:
+            continue
+        yield item
+        emitted += 1
+        if emitted >= limit:
+            break
+
+
+def _iter_sciq(
+    tokenizer,
+    limit: int,
+    min_think_tokens: int,
+    max_think_tokens: int,
+    seed: int,
+) -> Iterator[tuple[dict[str, Any], int, int]]:
+    from datasets import load_dataset
+
+    if limit <= 0:
+        return
+    ds = load_dataset("allenai/sciq", split="train", streaming=True)
+    ds = ds.shuffle(seed=seed, buffer_size=2000)
+    rng = random.Random(seed + 303)
+    emitted = 0
+    for row in ds:
+        item = format_sciq_row(
+            row,
+            tokenizer,
+            rng=rng,
+            min_think_tokens=min_think_tokens,
+            max_think_tokens=max_think_tokens,
+        )
+        if item is None:
+            continue
+        yield item
+        emitted += 1
+        if emitted >= limit:
+            break
+
+
+def _iter_smoltalk_subset(
+    tokenizer,
+    config_name: str,
+    source_tag: str,
+    limit: int,
+    max_total_tokens: int,
+    max_assistant_tokens: int,
+    seed: int,
+) -> Iterator[tuple[dict[str, Any], int, int]]:
+    from datasets import load_dataset
+
+    if limit <= 0:
+        return
+    ds = load_dataset("HuggingFaceTB/smoltalk", config_name, split="train", streaming=True)
+    ds = ds.shuffle(seed=seed, buffer_size=2000)
+    emitted = 0
+    for row in ds:
+        item = format_smoltalk_row(
+            row,
+            tokenizer,
+            source_tag=source_tag,
+            max_total_tokens=max_total_tokens,
+            max_assistant_tokens=max_assistant_tokens,
+        )
+        if item is None:
+            continue
+        yield item
+        emitted += 1
+        if emitted >= limit:
+            break
+
+
+def build_sft_reasoning_dataset(
+    out_path: Path,
+    total_examples: int = 120_000,
+    reasoning_ratio: float = 0.5,
+    min_think_tokens: int = 15,
+    max_think_tokens: int = 150,
+    max_chat_tokens: int = 1024,
+    max_chat_assistant_tokens: int = 512,
+    shuffle_buffer_size: int = 2000,
+    seed: int = 42,
+    tokenizer=None,
+) -> dict[str, Any]:
+    """Stream, filter, interleave, and write the curated Stage 3 SFT JSONL mix."""
+    if tokenizer is None:
+        tokenizer = load_qwen_tokenizer()
+
+    target_reasoning = int(round(total_examples * reasoning_ratio))
+    target_chat = max(0, total_examples - target_reasoning)
+
+    # Reasoning quotas: take all passing gsm8k + sciq, split remainder across metamath & orca_math.
+    q_gsm8k = min(7_500, int(round(target_reasoning * 0.13)))
+    q_sciq = min(7_500, int(round(target_reasoning * 0.12)))
+    rem_reason = max(0, target_reasoning - q_gsm8k - q_sciq)
+    q_metamath = rem_reason // 2
+    q_orca = rem_reason - q_metamath
+    # Allow metamath / orca_math headroom so shortfalls in gsm8k/sciq are topped up to target_reasoning.
+    headroom = q_gsm8k + q_sciq
+
+    # General chat quotas across SmolTalk configs.
+    q_everyday = min(2_260, int(round(target_chat * 0.04)))
+    q_constraints = min(4_000, int(round(target_chat * 0.07)))
+    q_rewrite = min(4_000, int(round(target_chat * 0.07)))
+    q_summarize = min(4_000, int(round(target_chat * 0.07)))
+    rem_chat = max(0, target_chat - q_everyday - q_constraints - q_rewrite - q_summarize)
+    q_magpie = int(round(rem_chat * 0.75))
+    q_openhermes = max(0, rem_chat - q_magpie)
+
+    reasoning_iters: list[tuple[str, Iterator[tuple[dict[str, Any], int, int]]]] = [
+        ("gsm8k", _iter_gsm8k(tokenizer, q_gsm8k, min_think_tokens, max_think_tokens, seed + 1)),
+        ("sciq", _iter_sciq(tokenizer, q_sciq, min_think_tokens, max_think_tokens, seed + 2)),
+        (
+            "metamath",
+            _iter_metamath(
+                tokenizer, q_metamath + headroom, min_think_tokens, max_think_tokens, seed + 3
+            ),
+        ),
+        (
+            "orca_math",
+            _iter_orca_math(
+                tokenizer, q_orca + headroom, min_think_tokens, max_think_tokens, seed + 4
+            ),
+        ),
+    ]
+
+    chat_iters: list[tuple[str, Iterator[tuple[dict[str, Any], int, int]]]] = [
+        (
+            "smoltalk_everyday",
+            _iter_smoltalk_subset(
+                tokenizer,
+                "everyday-conversations",
+                "smoltalk_everyday",
+                q_everyday,
+                max_chat_tokens,
+                max_chat_assistant_tokens,
+                seed + 11,
+            ),
+        ),
+        (
+            "smoltalk_constraints",
+            _iter_smoltalk_subset(
+                tokenizer,
+                "smol-constraints",
+                "smoltalk_constraints",
+                q_constraints,
+                max_chat_tokens,
+                max_chat_assistant_tokens,
+                seed + 12,
+            ),
+        ),
+        (
+            "smoltalk_rewrite",
+            _iter_smoltalk_subset(
+                tokenizer,
+                "smol-rewrite",
+                "smoltalk_rewrite",
+                q_rewrite,
+                max_chat_tokens,
+                max_chat_assistant_tokens,
+                seed + 13,
+            ),
+        ),
+        (
+            "smoltalk_summarize",
+            _iter_smoltalk_subset(
+                tokenizer,
+                "smol-summarize",
+                "smoltalk_summarize",
+                q_summarize,
+                max_chat_tokens,
+                max_chat_assistant_tokens,
+                seed + 14,
+            ),
+        ),
+        (
+            "smoltalk_magpie",
+            _iter_smoltalk_subset(
+                tokenizer,
+                "smol-magpie-ultra",
+                "smoltalk_magpie",
+                q_magpie + 5_000,
+                max_chat_tokens,
+                max_chat_assistant_tokens,
+                seed + 15,
+            ),
+        ),
+        (
+            "smoltalk_openhermes",
+            _iter_smoltalk_subset(
+                tokenizer,
+                "openhermes-100k",
+                "smoltalk_openhermes",
+                q_openhermes + 5_000,
+                max_chat_tokens,
+                max_chat_assistant_tokens,
+                seed + 16,
+            ),
+        ),
+    ]
+
+    def _round_robin_pool(
+        pool: list[tuple[str, Iterator[tuple[dict[str, Any], int, int]]]],
+        cap: int,
+    ) -> Iterator[tuple[dict[str, Any], int, int]]:
+        active = list(pool)
+        emitted = 0
+        idx = 0
+        while active and emitted < cap:
+            name, it = active[idx % len(active)]
+            try:
+                item = next(it)
+            except StopIteration:
+                active.pop(idx % len(active))
+                continue
+            yield item
+            emitted += 1
+            idx += 1
+
+    reason_stream = _round_robin_pool(reasoning_iters, target_reasoning)
+    chat_stream = _round_robin_pool(chat_iters, target_chat)
+
+    out_path = Path(out_path)
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = out_path.with_suffix(out_path.suffix + f".{os.getpid()}.tmp")
+
+    rng = random.Random(seed)
+    buf: list[str] = []
+    source_counts: Counter[str] = Counter()
+    source_tokens: Counter[str] = Counter()
+    think_lengths: list[int] = []
+    total_written = 0
+    total_tokens = 0
+    t0 = time.perf_counter()
+
+    def _emit_line(f_out, line: str) -> None:
+        if shuffle_buffer_size <= 1:
+            f_out.write(line)
+            return
+        if len(buf) < shuffle_buffer_size:
+            buf.append(line)
+        else:
+            pick = rng.randrange(len(buf))
+            f_out.write(buf[pick])
+            buf[pick] = line
+
+    reason_done = target_reasoning <= 0
+    chat_done = target_chat <= 0
+    turn = 0
+
+    try:
+        with tmp_path.open("w", encoding="utf-8") as f_out:
+            while not (reason_done and chat_done):
+                pick_reason = (turn % 2 == 0 and not reason_done) or chat_done
+                turn += 1
+                if pick_reason:
+                    try:
+                        rec, think_toks, tot_toks = next(reason_stream)
+                    except StopIteration:
+                        reason_done = True
+                        continue
+                else:
+                    try:
+                        rec, think_toks, tot_toks = next(chat_stream)
+                    except StopIteration:
+                        chat_done = True
+                        continue
+
+                src = rec["source"]
+                source_counts[src] += 1
+                source_tokens[src] += tot_toks
+                total_tokens += tot_toks
+                if think_toks > 0:
+                    think_lengths.append(think_toks)
+                _emit_line(f_out, json.dumps(rec, ensure_ascii=False) + "\n")
+                total_written += 1
+
+                if total_written % 20_000 == 0:
+                    dt = max(1e-6, time.perf_counter() - t0)
+                    print(
+                        f"[prepare_sft] {total_written:,d}/{total_examples:,d} examples "
+                        f"({total_tokens / 1e6:.1f}M est tokens, {total_written / dt:,.0f} ex/s)",
+                        flush=True,
+                    )
+
+            rng.shuffle(buf)
+            for line in buf:
+                f_out.write(line)
+            buf.clear()
+        os.replace(tmp_path, out_path)
+    finally:
+        if tmp_path.exists():
+            try:
+                tmp_path.unlink()
+            except OSError:
+                pass
+
+    think_lengths.sort()
+    reasoning_count = len(think_lengths)
+    chat_count = total_written - reasoning_count
+    think_stats = {
+        "count": reasoning_count,
+        "min": think_lengths[0] if think_lengths else 0,
+        "p50": round(_percentile(think_lengths, 50.0), 1),
+        "p90": round(_percentile(think_lengths, 90.0), 1),
+        "p99": round(_percentile(think_lengths, 99.0), 1),
+        "max": think_lengths[-1] if think_lengths else 0,
+    }
+    stats = {
+        "output_path": str(out_path),
+        "total_examples": total_written,
+        "reasoning_examples": reasoning_count,
+        "chat_examples": chat_count,
+        "reasoning_frac": round(reasoning_count / max(1, total_written), 4),
+        "est_total_tokens": total_tokens,
+        "source_counts": dict(sorted(source_counts.items())),
+        "source_tokens": dict(sorted(source_tokens.items())),
+        "think_token_stats": think_stats,
+        "elapsed_sec": round(time.perf_counter() - t0, 1),
+    }
+
+    stats_path = out_path.with_suffix(out_path.suffix + ".stats.json")
+    stats_path.write_text(json.dumps(stats, indent=2) + "\n", encoding="utf-8")
+
+    print("\n=== Stage 3 Reasoning SFT Mix Summary ===", flush=True)
+    print(f"output: {out_path}", flush=True)
+    print(
+        f"total: {total_written:,d} examples "
+        f"(reasoning={reasoning_count:,d} [{stats['reasoning_frac']*100:.1f}%], "
+        f"chat={chat_count:,d} [{(1-stats['reasoning_frac'])*100:.1f}%])",
+        flush=True,
+    )
+    print(f"est_total_tokens: {total_tokens:,d} ({total_tokens / 1e6:.2f}M)", flush=True)
+    print("source breakdown:", flush=True)
+    for src, cnt in sorted(source_counts.items(), key=lambda kv: -kv[1]):
+        pct = 100.0 * cnt / max(1, total_written)
+        mtok = source_tokens[src] / 1e6
+        print(f"  - {src:22s}: {cnt:7,d} ({pct:5.1f}%) | {mtok:5.2f}M tok", flush=True)
+    print(
+        f"think_tokens: min={think_stats['min']} p50={think_stats['p50']} "
+        f"p90={think_stats['p90']} p99={think_stats['p99']} max={think_stats['max']}",
+        flush=True,
+    )
+    print(f"elapsed: {stats['elapsed_sec']}s", flush=True)
+    return stats
+
+
+def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
+    p = argparse.ArgumentParser(description="Prepare Stage 3 Reasoning SFT JSONL dataset")
+    p.add_argument(
+        "--out",
+        type=str,
+        default="/var/tmp/le50m_sft/sft_reasoning_mix.jsonl",
+        help="Output JSONL path",
+    )
+    p.add_argument("--total-examples", type=int, default=120_000)
+    p.add_argument("--reasoning-ratio", type=float, default=0.5)
+    p.add_argument("--min-think-tokens", type=int, default=15)
+    p.add_argument("--max-think-tokens", type=int, default=150)
+    p.add_argument("--max-chat-tokens", type=int, default=1024)
+    p.add_argument("--max-chat-assistant-tokens", type=int, default=512)
+    p.add_argument("--shuffle-buffer", type=int, default=2000)
+    p.add_argument("--seed", type=int, default=42)
+    return p.parse_args(argv)
+
+
+def main(argv: Optional[list[str]] = None) -> None:
+    args = parse_args(argv)
+    build_sft_reasoning_dataset(
+        out_path=Path(args.out),
+        total_examples=args.total_examples,
+        reasoning_ratio=args.reasoning_ratio,
+        min_think_tokens=args.min_think_tokens,
+        max_think_tokens=args.max_think_tokens,
+        max_chat_tokens=args.max_chat_tokens,
+        max_chat_assistant_tokens=args.max_chat_assistant_tokens,
+        shuffle_buffer_size=args.shuffle_buffer,
+        seed=args.seed,
+    )
+
+
+if __name__ == "__main__":
+    main()

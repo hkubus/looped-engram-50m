@@ -33,6 +33,7 @@ from losses import chunked_topk_kd_loss
 from model import build_model, count_parameters, resolve_loop_range
 from optim import build_optimizer, load_optimizer_state_compat
 from tokenizer_utils import load_qwen_tokenizer
+from train_sft import PackedSFTStream
 from train import (
     FineWebEduStream,
     SyntheticTokenStream,
@@ -611,6 +612,18 @@ def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
     # Data & checkpointing
     p.add_argument("--synthetic", action="store_true")
     p.add_argument("--data-path", type=str, default="")
+    p.add_argument(
+        "--sft-data",
+        type=str,
+        default="",
+        help="Local SFT JSONL path for Stage 3 online logit KD (ChatML packed via PackedSFTStream)",
+    )
+    p.add_argument(
+        "--sft-assistant-only",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Mask CE and KD KL loss to assistant tokens only when --sft-data is set (default: True)",
+    )
     p.add_argument("--source-weights", type=str, default="")
     p.add_argument("--prefetch-batches", type=int, default=4)
     p.add_argument("--dataset", type=str, default="HuggingFaceFW/fineweb-edu")
@@ -636,6 +649,7 @@ def train_kd(
     args: argparse.Namespace,
     teacher_model: Optional[nn.Module] = None,
     student_overrides: Optional[dict[str, Any]] = None,
+    tokenizer=None,
 ) -> dict[str, Any]:
     """Run Stage 2 online logit KD training loop."""
     if args.temperature <= 0.0:
@@ -717,7 +731,9 @@ def train_kd(
         if student_overrides:
             ov.update(student_overrides)
         cfg = get_preset_config(args.variant, **ov)
-        student = build_model(cfg, load_canon_from_tokenizer=(not args.synthetic))
+        student = build_model(
+            cfg, load_canon_from_tokenizer=(not args.synthetic and tokenizer is None)
+        )
 
     ckpt_mode = args.grad_checkpoint_mode
     if args.grad_checkpoint and ckpt_mode == "none":
@@ -854,7 +870,23 @@ def train_kd(
     warmup_steps = int(total_steps * args.warmup_frac)
     decay_steps = int(total_steps * args.decay_frac)
 
-    if args.synthetic:
+    sft_data_path = str(getattr(args, "sft_data", "") or "")
+    sft_assistant_only = bool(getattr(args, "sft_assistant_only", True))
+    if sft_data_path:
+        if tokenizer is None:
+            tokenizer = load_qwen_tokenizer(cfg.tokenizer_name)
+        train_stream = PackedSFTStream(
+            tokenizer=tokenizer,
+            seq_len=args.seq_len,
+            batch_size=args.batch_size,
+            jsonl_path=sft_data_path,
+            seed=args.seed,
+            pin_memory=use_cuda,
+            prefetch_batches=args.prefetch_batches,
+            assistant_only=sft_assistant_only,
+        )
+        val_batches = []
+    elif args.synthetic:
         train_stream = SyntheticTokenStream(
             vocab_size=cfg.vocab_size,
             seq_len=args.seq_len,
@@ -917,6 +949,8 @@ def train_kd(
     kd_extra_meta = {
         "loop_range": {"min": loop_min, "max": loop_max},
         "fp8": {"enabled": bool(args.fp8), "recipe": args.fp8_recipe},
+        "sft_data": bool(sft_data_path),
+        "sft_assistant_only": sft_assistant_only if sft_data_path else False,
     }
 
     print(
