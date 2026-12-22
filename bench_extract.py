@@ -1,0 +1,255 @@
+#!/usr/bin/env python3
+"""60-second GPU benchmark harness for offline Qwen4 top-K logit extraction.
+
+Tests combinations of:
+  - models: Qwen/Qwen4-35B-A3B-NVFP4 vs Qwen/Qwen4-35B-A3B-FP8
+  - seq_len: 1024 vs 2048
+  - stride: 1 vs 2
+
+Prints tok/s, peak VRAM, zstd bytes/tok, and ETA for 500M / 1B / 2B tokens before
+launching a full multi-hour extraction run.
+"""
+
+from __future__ import annotations
+
+import argparse
+import gc
+import json
+import time
+from dataclasses import asdict, dataclass
+from pathlib import Path
+from typing import Any, Optional
+
+import numpy as np
+import torch
+
+from extract_teacher_logits import (
+    DEFAULT_FP8_MODEL,
+    DEFAULT_NVFP4_MODEL,
+    DEFAULT_TOKENIZER_WORKAROUND,
+    VLLMInProcessHookExtractor,
+    VLLMPromptLogprobsExtractor,
+)
+from logit_shards import DEFAULT_TOP_K, DEFAULT_VOCAB_SIZE, _zstd_compress_bytes, serialize_logit_shard
+
+
+@dataclass
+class BenchResult:
+    model: str
+    backend: str
+    seq_len: int
+    stride: int
+    batch_size: int
+    top_k: int
+    tokens_measured: int
+    elapsed_s: float
+    tok_s: float
+    peak_vram_gib: float
+    bytes_per_tok_zstd: float
+    eta_500m_min: float
+    eta_1b_min: float
+    eta_2b_min: float
+    gb_per_1b_tok: float
+
+
+def format_eta(minutes: float) -> str:
+    if minutes < 60.0:
+        return f"{minutes:5.1f}m"
+    return f"{minutes / 60.0:5.2f}h"
+
+
+def make_synthetic_zipf_batch(
+    batch_size: int,
+    seq_len: int,
+    vocab_size: int,
+    seed: int = 42,
+) -> np.ndarray:
+    """Generate realistic Zipf-distributed token IDs so zstd estimates match real text."""
+    rng = np.random.default_rng(seed)
+    z = rng.zipf(1.35, size=(batch_size, seq_len + 1)) - 1
+    return np.clip(z, 0, vocab_size - 1).astype(np.int32)
+
+
+def benchmark_single_config(
+    extractor: Any,
+    *,
+    model_name: str,
+    backend: str,
+    seq_len: int,
+    stride: int,
+    batch_size: int,
+    top_k: int,
+    vocab_size: int,
+    duration_s: float,
+    warmup_batches: int = 1,
+    zstd_level: int = 3,
+    seed: int = 42,
+) -> BenchResult:
+    seqs = make_synthetic_zipf_batch(batch_size, seq_len, vocab_size, seed=seed)
+    batch_in = seqs[:, :-1]
+
+    for _ in range(max(1, warmup_batches)):
+        extractor.extract_batch(batch_in, top_k=top_k, stride=stride)
+
+    if torch.cuda.is_available():
+        torch.cuda.synchronize()
+        torch.cuda.reset_peak_memory_stats()
+
+    t0 = time.perf_counter()
+    tokens = 0
+    last_ids: Optional[np.ndarray] = None
+    last_lp: Optional[np.ndarray] = None
+    while True:
+        last_ids, last_lp = extractor.extract_batch(batch_in, top_k=top_k, stride=stride)
+        if torch.cuda.is_available():
+            torch.cuda.synchronize()
+        tokens += batch_size * seq_len
+        if (time.perf_counter() - t0) >= duration_s:
+            break
+
+    elapsed = max(1e-6, time.perf_counter() - t0)
+    tok_s = tokens / elapsed
+
+    peak_vram_gib = 0.0
+    if torch.cuda.is_available():
+        peak_vram_gib = float(torch.cuda.max_memory_allocated()) / (1024.0 ** 3)
+
+    assert last_ids is not None and last_lp is not None
+    _, raw = serialize_logit_shard(
+        teacher=model_name,
+        vocab_size=vocab_size,
+        stride=stride,
+        tokens=seqs,
+        topk_ids=last_ids,
+        topk_logprobs=last_lp,
+    )
+    comp = _zstd_compress_bytes(raw, level=zstd_level)
+    bytes_per_tok = len(comp) / float(batch_size * seq_len)
+
+    return BenchResult(
+        model=model_name,
+        backend=backend,
+        seq_len=seq_len,
+        stride=stride,
+        batch_size=batch_size,
+        top_k=top_k,
+        tokens_measured=tokens,
+        elapsed_s=elapsed,
+        tok_s=tok_s,
+        peak_vram_gib=peak_vram_gib,
+        bytes_per_tok_zstd=bytes_per_tok,
+        eta_500m_min=(500_000_000.0 / tok_s) / 60.0,
+        eta_1b_min=(1_000_000_000.0 / tok_s) / 60.0,
+        eta_2b_min=(2_000_000_000.0 / tok_s) / 60.0,
+        gb_per_1b_tok=bytes_per_tok,  # 1e9 * bytes_per_tok / 1e9 == bytes_per_tok GB
+    )
+
+
+def print_results_table(results: list[BenchResult]) -> None:
+    header = (
+        f"{'model':<28} {'seq':>4} {'str':>3} {'bs':>3} | "
+        f"{'tok/s':>10} {'VRAM':>7} {'GB/1B':>6} | "
+        f"{'ETA 500M':>8} {'ETA 1B':>7} {'ETA 2B':>7}"
+    )
+    print("\n" + header)
+    print("-" * len(header))
+    for r in results:
+        short_model = r.model.split("/")[-1][:28]
+        print(
+            f"{short_model:<28} {r.seq_len:>4} {r.stride:>3} {r.batch_size:>3} | "
+            f"{r.tok_s:>10,.0f} {r.peak_vram_gib:>6.1f}G {r.gb_per_1b_tok:>5.1f}G | "
+            f"{format_eta(r.eta_500m_min):>8} {format_eta(r.eta_1b_min):>7} {format_eta(r.eta_2b_min):>7}"
+        )
+
+
+def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
+    p = argparse.ArgumentParser(description="60-second GPU benchmark for offline Qwen4 logit extraction")
+    p.add_argument(
+        "--models",
+        type=str,
+        default=f"{DEFAULT_NVFP4_MODEL},{DEFAULT_FP8_MODEL}",
+        help="Comma-separated models to benchmark",
+    )
+    p.add_argument("--tokenizer", type=str, default=DEFAULT_TOKENIZER_WORKAROUND)
+    p.add_argument("--backend", type=str, default="vllm-hook", choices=["vllm-hook", "vllm-logprobs"])
+    p.add_argument("--seq-lens", type=str, default="1024,2048")
+    p.add_argument("--strides", type=str, default="1,2")
+    p.add_argument("--top-k", type=int, default=DEFAULT_TOP_K)
+    p.add_argument("--vocab-size", type=int, default=DEFAULT_VOCAB_SIZE)
+    p.add_argument("--max-num-batched-tokens", type=int, default=65536)
+    p.add_argument("--lm-head-chunk-size", type=int, default=2048)
+    p.add_argument("--gpu-memory-utilization", type=float, default=0.90)
+    p.add_argument("--enforce-eager", action=argparse.BooleanOptionalAction, default=True)
+    p.add_argument(
+        "--duration-s",
+        type=float,
+        default=15.0,
+        help="Seconds per (seq_len, stride) config (default 15s x 4 configs = 60s per model)",
+    )
+    p.add_argument("--json-out", type=str, default="")
+    return p.parse_args(argv)
+
+
+def main(argv: Optional[list[str]] = None) -> None:
+    args = parse_args(argv)
+    models = [m.strip() for m in args.models.split(",") if m.strip()]
+    seq_lens = [int(x.strip()) for x in args.seq_lens.split(",") if x.strip()]
+    strides = [int(x.strip()) for x in args.strides.split(",") if x.strip()]
+    max_seq_len = max(seq_lens)
+
+    results: list[BenchResult] = []
+    for model_name in models:
+        print(f"\n[bench] loading {model_name} (backend={args.backend}) ...", flush=True)
+        cls = VLLMInProcessHookExtractor if args.backend == "vllm-hook" else VLLMPromptLogprobsExtractor
+        kwargs: dict[str, Any] = {
+            "model": model_name,
+            "tokenizer": args.tokenizer,
+            "seq_len": max_seq_len,
+            "max_model_len": max_seq_len + 16,
+            "max_num_batched_tokens": args.max_num_batched_tokens,
+            "gpu_memory_utilization": args.gpu_memory_utilization,
+            "enforce_eager": args.enforce_eager,
+        }
+        if args.backend == "vllm-hook":
+            kwargs["lm_head_chunk_size"] = args.lm_head_chunk_size
+        else:
+            kwargs["max_logprobs"] = max(16, args.top_k)
+
+        extractor = cls(**kwargs)
+        try:
+            for seq_len in seq_lens:
+                bs = max(1, args.max_num_batched_tokens // seq_len)
+                for stride in strides:
+                    res = benchmark_single_config(
+                        extractor,
+                        model_name=model_name,
+                        backend=args.backend,
+                        seq_len=seq_len,
+                        stride=stride,
+                        batch_size=bs,
+                        top_k=args.top_k,
+                        vocab_size=args.vocab_size,
+                        duration_s=args.duration_s,
+                    )
+                    results.append(res)
+                    print(
+                        f"[bench] {model_name.split('/')[-1]} seq={seq_len} stride={stride} bs={bs} -> "
+                        f"{res.tok_s:,.0f} tok/s | {res.peak_vram_gib:.1f} GiB | "
+                        f"ETA 1B={format_eta(res.eta_1b_min)}",
+                        flush=True,
+                    )
+        finally:
+            extractor.close()
+            gc.collect()
+            if torch.cuda.is_available():
+                torch.cuda.empty_cache()
+
+    print_results_table(results)
+    if args.json_out:
+        out_p = Path(args.json_out)
+        out_p.parent.mkdir(parents=True, exist_ok=True)
+        out_p.write_text(json.dumps([asdict(r) for r in results], indent=2) + "\n", encoding="utf-8")
+
+
+if __name__ == "__main__":
+    main()

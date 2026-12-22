@@ -31,6 +31,7 @@ import torch.nn as nn
 from config import ModelConfig, QWEN_TOKENIZER_NAME, get_preset_config
 from data import BinShardStream, CUDAStreamPrefetcher, parse_source_weights
 from fp8_utils import apply_fp8_training
+from logit_shards import OfflineLogitShardDataset
 from losses import chunked_topk_kd_loss
 from model import build_model, count_parameters, resolve_loop_range
 from optim import build_optimizer, load_optimizer_state_compat
@@ -815,6 +816,12 @@ def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
         default=120.0,
         help="HTTP timeout in seconds for vLLM teacher requests (default: 120)",
     )
+    p.add_argument(
+        "--teacher-logits-dir",
+        type=str,
+        default="",
+        help="Directory of pre-extracted .zst offline teacher logit shards; skips loading any teacher model (0 GiB teacher VRAM)",
+    )
     p.add_argument("--out-dir", type=str, default="runs/kd")
     p.add_argument("--seed", type=int, default=42)
     p.add_argument("--seq-len", type=int, default=1024)
@@ -1093,7 +1100,12 @@ def train_kd(
     teacher_vllm_url = str(getattr(args, "teacher_vllm_url", "") or "").strip()
     teacher_vllm_model = str(getattr(args, "teacher_vllm_model", "") or "").strip() or args.teacher
     teacher_vllm_timeout = float(getattr(args, "teacher_vllm_timeout", 120.0))
+    teacher_logits_dir = str(getattr(args, "teacher_logits_dir", "") or "").strip()
 
+    if teacher_logits_dir and teacher_vllm_url:
+        raise ValueError("Cannot specify both --teacher-logits-dir and --teacher-vllm-url")
+
+    offline_logits_mode = bool(teacher_logits_dir)
     teacher: Optional[nn.Module] = None
     vllm_teacher: Optional[VLLMTeacherClient] = None
     teacher_chunk_size = (
@@ -1102,7 +1114,10 @@ def train_kd(
     teacher_chunked = False
     teacher_autocast_ctx = nullcontext
 
-    if teacher_vllm_url and teacher_model is None:
+    if offline_logits_mode:
+        # Zero teacher VRAM: pre-extracted top-K logits are streamed from disk.
+        pass
+    elif teacher_vllm_url and teacher_model is None:
         vllm_teacher = VLLMTeacherClient(
             url=teacher_vllm_url,
             model=teacher_vllm_model,
@@ -1197,7 +1212,34 @@ def train_kd(
 
     sft_data_path = str(getattr(args, "sft_data", "") or "")
     sft_assistant_only = bool(getattr(args, "sft_assistant_only", True))
-    if sft_data_path:
+    offline_stream: Optional[OfflineLogitShardDataset] = None
+    if offline_logits_mode:
+        offline_stream = OfflineLogitShardDataset(
+            logits_dir=teacher_logits_dir,
+            batch_size=args.batch_size,
+            seq_len=args.seq_len,
+            seed=args.seed,
+            prefetch_batches=args.prefetch_batches,
+            pin_memory=use_cuda,
+            expected_vocab_size=cfg.vocab_size,
+        )
+        train_stream: Any = offline_stream
+        val_batches = []
+        if args.data_path:
+            src_weights = parse_source_weights(args.source_weights)
+            val_probe = BinShardStream(
+                data_path=args.data_path,
+                seq_len=args.seq_len,
+                batch_size=args.batch_size,
+                seed=args.seed,
+                val_batches=args.val_batches,
+                source_weights=src_weights or None,
+                prefetch_batches=0,
+                pin_memory=use_cuda,
+            )
+            val_batches = val_probe.val_data
+            val_probe.close()
+    elif sft_data_path:
         if tokenizer is None:
             tokenizer = load_qwen_tokenizer(cfg.tokenizer_name)
         train_stream = PackedSFTStream(
@@ -1276,15 +1318,26 @@ def train_kd(
         "fp8": {"enabled": bool(args.fp8), "recipe": args.fp8_recipe},
         "sft_data": bool(sft_data_path),
         "sft_assistant_only": sft_assistant_only if sft_data_path else False,
-        "teacher_backend": "vllm" if vllm_teacher is not None else "hf",
+        "teacher_backend": (
+            "offline_logits"
+            if offline_logits_mode
+            else ("vllm" if vllm_teacher is not None else "hf")
+        ),
         "teacher_vllm_url": vllm_teacher.endpoint_url if vllm_teacher is not None else "",
+        "teacher_logits_dir": teacher_logits_dir,
+        "teacher_stride": offline_stream.stride if offline_stream is not None else 1,
+        "teacher_top_k": offline_stream.top_k if offline_stream is not None else args.top_k,
     }
 
-    teacher_desc = (
-        f"vllm:{vllm_teacher.model}@{vllm_teacher.endpoint_url}"
-        if vllm_teacher is not None
-        else args.teacher
-    )
+    if offline_stream is not None:
+        teacher_desc = (
+            f"offline:{offline_stream.teacher}"
+            f"(stride={offline_stream.stride},k={offline_stream.top_k},dir={teacher_logits_dir})"
+        )
+    elif vllm_teacher is not None:
+        teacher_desc = f"vllm:{vllm_teacher.model}@{vllm_teacher.endpoint_url}"
+    else:
+        teacher_desc = args.teacher
     print(
         f"[kd] variant={cfg.variant} teacher={teacher_desc} top_k={args.top_k} "
         f"T={args.temperature} alpha={args.alpha} loops={loop_min}..{loop_max} "
@@ -1326,21 +1379,24 @@ def train_kd(
                 step_num_loops = None
 
             for _ in range(args.grad_accum):
-                x, y = prefetcher.next_batch()
-
-                if vllm_teacher is not None:
-                    topk_idx, topk_logits = vllm_teacher.extract_topk(
-                        x, top_k=args.top_k, targets=y
-                    )
+                kl_mask: Optional[torch.Tensor] = None
+                if offline_logits_mode:
+                    x, y, topk_idx, topk_logits, kl_mask = prefetcher.next_batch()
                 else:
-                    assert teacher is not None
-                    topk_idx, topk_logits = extract_teacher_topk(
-                        teacher,
-                        x,
-                        top_k=args.top_k,
-                        chunk_size=teacher_chunk_size,
-                        autocast_ctx=teacher_autocast_ctx,
-                    )
+                    x, y = prefetcher.next_batch()
+                    if vllm_teacher is not None:
+                        topk_idx, topk_logits = vllm_teacher.extract_topk(
+                            x, top_k=args.top_k, targets=y
+                        )
+                    else:
+                        assert teacher is not None
+                        topk_idx, topk_logits = extract_teacher_topk(
+                            teacher,
+                            x,
+                            top_k=args.top_k,
+                            chunk_size=teacher_chunk_size,
+                            autocast_ctx=teacher_autocast_ctx,
+                        )
 
                 if use_inductor_cudagraphs:
                     torch.compiler.cudagraph_mark_step_begin()
@@ -1376,6 +1432,7 @@ def train_kd(
                             temperature=args.temperature,
                             alpha=args.alpha,
                             chunk_size=args.ce_chunk_size,
+                            kl_mask=kl_mask,
                         )
                         step_total = (w_r * tot_r) if step_total is None else (step_total + w_r * tot_r)
                         step_kl.add_(kl_r.detach().float(), alpha=w_r)

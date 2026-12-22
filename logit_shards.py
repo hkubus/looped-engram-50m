@@ -1,0 +1,925 @@
+"""Compact binary zstd-compressed offline teacher top-K logit shards and streaming reader.
+
+Binary format (inside a standard zstd frame, `.zst`):
+  1. Fixed little-endian header (52 bytes):
+       magic                : 8s     = b"LEKDLOG1"
+       version              : uint32 = 1
+       vocab_size           : uint32 (e.g. 248320)
+       top_k                : uint16 (e.g. 8)
+       stride               : uint16 (1 or 2)
+       seq_len              : uint32 (e.g. 1024 or 2048)
+       num_seqs             : uint64
+       num_tokens           : uint64 (= num_seqs * seq_len)
+       num_logit_positions  : uint64 (= num_seqs * ceil(seq_len / stride))
+       teacher_len          : uint16 (UTF-8 byte length of teacher name)
+       flags                : uint16 (bit 0 = explicit target_ids stored)
+  2. Teacher name: `teacher_len` UTF-8 bytes.
+  3. Token payload:
+       - flags & 1 == 0 (contiguous pretrain shards, default):
+           int32[num_seqs, seq_len + 1]  -> input_ids = tok[:, :-1], target_ids = tok[:, 1:]
+       - flags & 1 == 1 (explicit targets, e.g. SFT with -100 masks):
+           int32[num_seqs, seq_len] input_ids + int32[num_seqs, seq_len] target_ids
+  4. Top-K token IDs:
+       int32[num_logit_positions, top_k]
+  5. Top-K teacher log-probabilities:
+       float16[num_logit_positions, top_k]
+
+Uses `zstandard` when installed, with transparent fallback to the `zstd` CLI binary so
+shards are always standard `.zst` frames compatible with `zstd -d`.
+"""
+
+from __future__ import annotations
+
+import os
+import queue
+import random
+import shutil
+import struct
+import subprocess
+import threading
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any, Callable, Optional
+
+import numpy as np
+import torch
+
+try:
+    import zstandard as _zstd
+except Exception:
+    _zstd = None
+
+MAGIC = b"LEKDLOG1"
+FORMAT_VERSION = 1
+HEADER_STRUCT = struct.Struct("<8sIIHHIQQQHH")
+assert HEADER_STRUCT.size == 52
+
+FLAG_EXPLICIT_TARGETS = 1 << 0
+
+DEFAULT_VOCAB_SIZE = 248320
+DEFAULT_TOP_K = 8
+
+
+def has_zstandard() -> bool:
+    return _zstd is not None
+
+
+def _zstd_compress_bytes(raw: bytes | memoryview, level: int = 3, threads: int = 0) -> bytes:
+    if _zstd is not None:
+        cctx = _zstd.ZstdCompressor(level=int(level), threads=int(threads))
+        return cctx.compress(raw)
+    zstd_bin = shutil.which("zstd")
+    if zstd_bin is None:
+        raise RuntimeError(
+            "Neither Python 'zstandard' nor 'zstd' CLI is available. "
+            "Install `pip install zstandard` or `apt install zstd`."
+        )
+    cmd = [zstd_bin, f"-{int(level)}", "-q", "-c"]
+    if threads and threads > 0:
+        cmd.append(f"-T{int(threads)}")
+    proc = subprocess.run(cmd, input=bytes(raw), capture_output=True, check=False)
+    if proc.returncode != 0:
+        err = proc.stderr.decode("utf-8", errors="replace").strip()
+        raise RuntimeError(f"zstd compression failed (rc={proc.returncode}): {err}")
+    return proc.stdout
+
+
+def _zstd_decompress_bytes(compressed: bytes) -> bytes:
+    if _zstd is not None:
+        dctx = _zstd.ZstdDecompressor()
+        try:
+            return dctx.decompress(compressed)
+        except _zstd.ZstdError:
+            # Handle frames without content size in header (e.g. streamed CLI zstd output).
+            with dctx.stream_reader(compressed) as reader:
+                return reader.read()
+    zstd_bin = shutil.which("zstd")
+    if zstd_bin is None:
+        raise RuntimeError(
+            "Neither Python 'zstandard' nor 'zstd' CLI is available. "
+            "Install `pip install zstandard` or `apt install zstd`."
+        )
+    proc = subprocess.run([zstd_bin, "-d", "-q", "-c"], input=compressed, capture_output=True, check=False)
+    if proc.returncode != 0:
+        err = proc.stderr.decode("utf-8", errors="replace").strip()
+        raise RuntimeError(f"zstd decompression failed (rc={proc.returncode}): {err}")
+    return proc.stdout
+
+
+def logit_positions_per_seq(seq_len: int, stride: int) -> int:
+    if seq_len <= 0:
+        raise ValueError(f"seq_len must be > 0, got {seq_len}")
+    if stride not in (1, 2):
+        raise ValueError(f"stride must be 1 or 2, got {stride}")
+    return (seq_len + stride - 1) // stride
+
+
+@dataclass(frozen=True)
+class LogitShardHeader:
+    magic: bytes
+    version: int
+    teacher: str
+    vocab_size: int
+    top_k: int
+    stride: int
+    seq_len: int
+    num_seqs: int
+    num_tokens: int
+    num_logit_positions: int
+    flags: int = 0
+
+    @property
+    def explicit_targets(self) -> bool:
+        return bool(self.flags & FLAG_EXPLICIT_TARGETS)
+
+    @property
+    def logit_steps(self) -> int:
+        return logit_positions_per_seq(self.seq_len, self.stride)
+
+    def validate(self) -> None:
+        if self.magic != MAGIC:
+            raise ValueError(f"Invalid logit shard magic: {self.magic!r} (expected {MAGIC!r})")
+        if self.version != FORMAT_VERSION:
+            raise ValueError(
+                f"Unsupported logit shard version: {self.version} (expected {FORMAT_VERSION})"
+            )
+        if self.vocab_size <= 0:
+            raise ValueError(f"Invalid vocab_size: {self.vocab_size}")
+        if self.top_k <= 0:
+            raise ValueError(f"Invalid top_k: {self.top_k}")
+        if self.stride not in (1, 2):
+            raise ValueError(f"Invalid stride: {self.stride} (must be 1 or 2)")
+        if self.seq_len <= 0:
+            raise ValueError(f"Invalid seq_len: {self.seq_len}")
+        if self.num_seqs < 0:
+            raise ValueError(f"Invalid num_seqs: {self.num_seqs}")
+        expected_tokens = self.num_seqs * self.seq_len
+        if self.num_tokens != expected_tokens:
+            raise ValueError(
+                f"Header num_tokens mismatch: {self.num_tokens} != num_seqs({self.num_seqs}) * seq_len({self.seq_len})"
+            )
+        expected_pos = self.num_seqs * logit_positions_per_seq(self.seq_len, self.stride)
+        if self.num_logit_positions != expected_pos:
+            raise ValueError(
+                f"Header num_logit_positions mismatch: {self.num_logit_positions} != {expected_pos}"
+            )
+
+    def pack(self) -> bytes:
+        self.validate()
+        teacher_bytes = self.teacher.encode("utf-8")
+        if len(teacher_bytes) > 65535:
+            raise ValueError(f"Teacher name too long ({len(teacher_bytes)} bytes)")
+        fixed = HEADER_STRUCT.pack(
+            self.magic,
+            self.version,
+            self.vocab_size,
+            self.top_k,
+            self.stride,
+            self.seq_len,
+            self.num_seqs,
+            self.num_tokens,
+            self.num_logit_positions,
+            len(teacher_bytes),
+            self.flags,
+        )
+        return fixed + teacher_bytes
+
+    @classmethod
+    def unpack(cls, buf: bytes | memoryview) -> tuple["LogitShardHeader", int]:
+        if len(buf) < HEADER_STRUCT.size:
+            raise ValueError(
+                f"Truncated logit shard header: {len(buf)} bytes < {HEADER_STRUCT.size}"
+            )
+        (
+            magic,
+            version,
+            vocab_size,
+            top_k,
+            stride,
+            seq_len,
+            num_seqs,
+            num_tokens,
+            num_logit_positions,
+            teacher_len,
+            flags,
+        ) = HEADER_STRUCT.unpack_from(buf, 0)
+        end = HEADER_STRUCT.size + teacher_len
+        if len(buf) < end:
+            raise ValueError(
+                f"Truncated teacher string in logit shard header: need {end} bytes, got {len(buf)}"
+            )
+        teacher = bytes(buf[HEADER_STRUCT.size : end]).decode("utf-8")
+        hdr = cls(
+            magic=magic,
+            version=version,
+            teacher=teacher,
+            vocab_size=vocab_size,
+            top_k=top_k,
+            stride=stride,
+            seq_len=seq_len,
+            num_seqs=num_seqs,
+            num_tokens=num_tokens,
+            num_logit_positions=num_logit_positions,
+            flags=flags,
+        )
+        hdr.validate()
+        return hdr, end
+
+
+@dataclass
+class LogitShardData:
+    header: LogitShardHeader
+    input_ids: np.ndarray        # int32 [num_seqs, seq_len]
+    target_ids: np.ndarray       # int32 [num_seqs, seq_len]
+    topk_ids: np.ndarray         # int32 [num_seqs, logit_steps, top_k]
+    topk_logprobs: np.ndarray    # float16 [num_seqs, logit_steps, top_k]
+
+
+def _normalize_write_arrays(
+    input_ids: np.ndarray | torch.Tensor,
+    topk_ids: np.ndarray | torch.Tensor,
+    topk_logprobs: np.ndarray | torch.Tensor,
+    *,
+    target_ids: Optional[np.ndarray | torch.Tensor] = None,
+    tokens: Optional[np.ndarray | torch.Tensor] = None,
+    vocab_size: int = DEFAULT_VOCAB_SIZE,
+    stride: int = 1,
+) -> tuple[np.ndarray, Optional[np.ndarray], np.ndarray, np.ndarray, int, int, int, int]:
+    """Validate and normalize arrays into contiguous int32 / float16 numpy buffers."""
+    def _to_np(arr: np.ndarray | torch.Tensor, dtype: Any) -> np.ndarray:
+        if isinstance(arr, torch.Tensor):
+            arr = arr.detach().cpu().numpy()
+        return np.ascontiguousarray(arr, dtype=dtype)
+
+    if tokens is not None:
+        tok_np = _to_np(tokens, np.int32)
+        if tok_np.ndim != 2 or tok_np.shape[1] < 2:
+            raise ValueError(f"tokens must have shape (num_seqs, seq_len + 1), got {tok_np.shape}")
+        num_seqs, seq_len_plus_1 = tok_np.shape
+        seq_len = seq_len_plus_1 - 1
+        flags = 0
+        tok_primary = tok_np
+        tok_secondary = None
+    else:
+        in_np = _to_np(input_ids, np.int32)
+        if in_np.ndim != 2 or in_np.shape[1] < 1:
+            raise ValueError(f"input_ids must have shape (num_seqs, seq_len), got {in_np.shape}")
+        num_seqs, seq_len = in_np.shape
+        if target_ids is None:
+            raise ValueError("Either `tokens` (N, T+1) or both `input_ids` and `target_ids` must be provided")
+        tgt_np = _to_np(target_ids, np.int32)
+        if tgt_np.shape != in_np.shape:
+            raise ValueError(f"target_ids shape {tgt_np.shape} != input_ids shape {in_np.shape}")
+        # Pack compactly as (N, T+1) when target_ids == shifted input_ids without ignore masks.
+        if seq_len >= 2 and np.array_equal(tgt_np[:, :-1], in_np[:, 1:]) and int(tgt_np[:, -1].min()) >= 0:
+            tok_primary = np.empty((num_seqs, seq_len + 1), dtype=np.int32)
+            tok_primary[:, :-1] = in_np
+            tok_primary[:, -1] = tgt_np[:, -1]
+            tok_secondary = None
+            flags = 0
+        else:
+            tok_primary = in_np
+            tok_secondary = tgt_np
+            flags = FLAG_EXPLICIT_TARGETS
+
+    lsteps = logit_positions_per_seq(seq_len, stride)
+    expected_pos = num_seqs * lsteps
+
+    ids_np = _to_np(topk_ids, np.int32)
+    lp_np = _to_np(topk_logprobs, np.float16)
+
+    if ids_np.ndim == 3:
+        if ids_np.shape[0] != num_seqs or ids_np.shape[1] != lsteps:
+            raise ValueError(
+                f"topk_ids shape {ids_np.shape} does not match (num_seqs={num_seqs}, logit_steps={lsteps}, K)"
+            )
+        top_k = ids_np.shape[2]
+        ids_np = ids_np.reshape(expected_pos, top_k)
+    elif ids_np.ndim == 2:
+        if ids_np.shape[0] != expected_pos:
+            raise ValueError(
+                f"topk_ids shape {ids_np.shape} does not match (num_logit_positions={expected_pos}, K)"
+            )
+        top_k = ids_np.shape[1]
+    else:
+        raise ValueError(f"topk_ids must be 2D or 3D, got shape {ids_np.shape}")
+
+    if lp_np.ndim == 3:
+        lp_np = lp_np.reshape(expected_pos, lp_np.shape[2])
+    if lp_np.shape != ids_np.shape:
+        raise ValueError(f"topk_logprobs shape {lp_np.shape} != topk_ids shape {ids_np.shape}")
+
+    if expected_pos > 0 and top_k > 0:
+        min_id = int(ids_np.min())
+        max_id = int(ids_np.max())
+        if min_id < 0 or max_id >= vocab_size:
+            raise ValueError(
+                f"topk_ids out of range [0, {vocab_size}): min={min_id}, max={max_id}"
+            )
+
+    return tok_primary, tok_secondary, ids_np, lp_np, num_seqs, seq_len, top_k, flags
+
+
+def serialize_logit_shard(
+    *,
+    teacher: str,
+    vocab_size: int = DEFAULT_VOCAB_SIZE,
+    stride: int = 1,
+    topk_ids: np.ndarray | torch.Tensor,
+    topk_logprobs: np.ndarray | torch.Tensor,
+    tokens: Optional[np.ndarray | torch.Tensor] = None,
+    input_ids: Optional[np.ndarray | torch.Tensor] = None,
+    target_ids: Optional[np.ndarray | torch.Tensor] = None,
+) -> tuple[LogitShardHeader, bytes]:
+    """Pack header and arrays into a single uncompressed binary buffer."""
+    tok_primary, tok_secondary, ids_np, lp_np, num_seqs, seq_len, top_k, flags = (
+        _normalize_write_arrays(
+            input_ids=input_ids if input_ids is not None else np.empty((0, 0), dtype=np.int32),
+            target_ids=target_ids,
+            tokens=tokens,
+            topk_ids=topk_ids,
+            topk_logprobs=topk_logprobs,
+            vocab_size=vocab_size,
+            stride=stride,
+        )
+    )
+    lsteps = logit_positions_per_seq(seq_len, stride)
+    hdr = LogitShardHeader(
+        magic=MAGIC,
+        version=FORMAT_VERSION,
+        teacher=str(teacher),
+        vocab_size=int(vocab_size),
+        top_k=int(top_k),
+        stride=int(stride),
+        seq_len=int(seq_len),
+        num_seqs=int(num_seqs),
+        num_tokens=int(num_seqs * seq_len),
+        num_logit_positions=int(num_seqs * lsteps),
+        flags=flags,
+    )
+    parts = [hdr.pack(), tok_primary.tobytes()]
+    if tok_secondary is not None:
+        parts.append(tok_secondary.tobytes())
+    parts.append(ids_np.tobytes())
+    parts.append(lp_np.tobytes())
+    return hdr, b"".join(parts)
+
+
+def write_logit_shard(
+    path: str | Path,
+    *,
+    teacher: str,
+    vocab_size: int = DEFAULT_VOCAB_SIZE,
+    stride: int = 1,
+    topk_ids: np.ndarray | torch.Tensor,
+    topk_logprobs: np.ndarray | torch.Tensor,
+    tokens: Optional[np.ndarray | torch.Tensor] = None,
+    input_ids: Optional[np.ndarray | torch.Tensor] = None,
+    target_ids: Optional[np.ndarray | torch.Tensor] = None,
+    zstd_level: int = 3,
+    zstd_threads: int = 0,
+) -> tuple[LogitShardHeader, int, int]:
+    """Compress and atomically write a `.zst` logit shard (`*.tmp -> *.zst`).
+
+    Returns `(header, uncompressed_bytes, compressed_bytes)`.
+    """
+    dst = Path(path)
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    hdr, raw = serialize_logit_shard(
+        teacher=teacher,
+        vocab_size=vocab_size,
+        stride=stride,
+        topk_ids=topk_ids,
+        topk_logprobs=topk_logprobs,
+        tokens=tokens,
+        input_ids=input_ids,
+        target_ids=target_ids,
+    )
+    compressed = _zstd_compress_bytes(raw, level=zstd_level, threads=zstd_threads)
+    tmp = dst.with_name(dst.name + f".tmp.{os.getpid()}.{threading.get_ident()}")
+    try:
+        with tmp.open("wb") as f:
+            f.write(compressed)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, dst)
+    except BaseException:
+        if tmp.exists():
+            try:
+                tmp.unlink()
+            except OSError:
+                pass
+        raise
+    return hdr, len(raw), len(compressed)
+
+
+def read_logit_shard(
+    path: str | Path,
+    *,
+    validate_values: bool = False,
+) -> LogitShardData:
+    """Decompress and validate a `.zst` logit shard into numpy arrays."""
+    p = Path(path)
+    compressed = p.read_bytes()
+    if not compressed:
+        raise ValueError(f"Empty logit shard file: {p}")
+    raw = _zstd_decompress_bytes(compressed)
+    mv = memoryview(raw)
+    hdr, offset = LogitShardHeader.unpack(mv)
+
+    num_seqs = hdr.num_seqs
+    seq_len = hdr.seq_len
+    lsteps = hdr.logit_steps
+    n_pos = hdr.num_logit_positions
+    top_k = hdr.top_k
+
+    if hdr.explicit_targets:
+        tok_bytes = num_seqs * seq_len * 4 * 2
+    else:
+        tok_bytes = num_seqs * (seq_len + 1) * 4
+    ids_bytes = n_pos * top_k * 4
+    lp_bytes = n_pos * top_k * 2
+    expected_total = offset + tok_bytes + ids_bytes + lp_bytes
+    if len(raw) != expected_total:
+        raise ValueError(
+            f"Corrupt logit shard {p}: decompressed size {len(raw)} bytes != expected {expected_total} bytes"
+        )
+
+    pos = offset
+    if hdr.explicit_targets:
+        half = num_seqs * seq_len * 4
+        input_ids = np.frombuffer(mv[pos : pos + half], dtype="<i4").reshape(num_seqs, seq_len).copy()
+        pos += half
+        target_ids = np.frombuffer(mv[pos : pos + half], dtype="<i4").reshape(num_seqs, seq_len).copy()
+        pos += half
+    else:
+        tokens = np.frombuffer(mv[pos : pos + tok_bytes], dtype="<i4").reshape(num_seqs, seq_len + 1)
+        input_ids = np.ascontiguousarray(tokens[:, :-1])
+        target_ids = np.ascontiguousarray(tokens[:, 1:])
+        pos += tok_bytes
+
+    topk_ids = (
+        np.frombuffer(mv[pos : pos + ids_bytes], dtype="<i4")
+        .reshape(num_seqs, lsteps, top_k)
+        .copy()
+    )
+    pos += ids_bytes
+    topk_logprobs = (
+        np.frombuffer(mv[pos : pos + lp_bytes], dtype="<f2")
+        .reshape(num_seqs, lsteps, top_k)
+        .copy()
+    )
+
+    if validate_values and n_pos > 0 and top_k > 0:
+        if int(topk_ids.min()) < 0 or int(topk_ids.max()) >= hdr.vocab_size:
+            raise ValueError(f"Corrupt logit shard {p}: topk_ids outside [0, {hdr.vocab_size})")
+        if not bool(np.isfinite(topk_logprobs).all()):
+            raise ValueError(f"Corrupt logit shard {p}: non-finite values in topk_logprobs")
+
+    return LogitShardData(
+        header=hdr,
+        input_ids=input_ids,
+        target_ids=target_ids,
+        topk_ids=topk_ids,
+        topk_logprobs=topk_logprobs,
+    )
+
+
+def read_logit_shard_header(path: str | Path) -> LogitShardHeader:
+    """Read and validate only the header of a `.zst` logit shard."""
+    p = Path(path)
+    if _zstd is not None:
+        dctx = _zstd.ZstdDecompressor()
+        with p.open("rb") as f:
+            with dctx.stream_reader(f) as reader:
+                fixed = reader.read(HEADER_STRUCT.size)
+                if len(fixed) < HEADER_STRUCT.size:
+                    raise ValueError(f"Truncated logit shard header in {p}")
+                teacher_len = HEADER_STRUCT.unpack_from(fixed, 0)[9]
+                t_bytes = reader.read(teacher_len)
+                hdr, _ = LogitShardHeader.unpack(fixed + t_bytes)
+                return hdr
+    # Fallback when zstandard package is absent: decompress via CLI.
+    return read_logit_shard(p).header
+
+
+class AsyncLogitShardWriter:
+    """Background zstd writer thread with atomic `.tmp -> .zst` rename and optional upload hook."""
+
+    def __init__(
+        self,
+        zstd_level: int = 3,
+        zstd_threads: int = 0,
+        max_pending: int = 2,
+        on_shard_complete: Optional[Callable[[Path, LogitShardHeader, int, int], None]] = None,
+    ) -> None:
+        self.zstd_level = int(zstd_level)
+        self.zstd_threads = int(zstd_threads)
+        self.on_shard_complete = on_shard_complete
+        self._q: queue.Queue[Optional[dict[str, Any]]] = queue.Queue(maxsize=max(1, int(max_pending)))
+        self._error: Optional[BaseException] = None
+        self._written: list[tuple[Path, LogitShardHeader, int, int]] = []
+        self._lock = threading.Lock()
+        self._closed = False
+        self._thread = threading.Thread(
+            target=self._worker, name="logit-shard-zstd-writer", daemon=True
+        )
+        self._thread.start()
+
+    def _raise_if_failed(self) -> None:
+        if self._error is not None:
+            raise RuntimeError(f"AsyncLogitShardWriter failed: {self._error}") from self._error
+
+    def _worker(self) -> None:
+        while True:
+            item = self._q.get()
+            if item is None:
+                self._q.task_done()
+                return
+            try:
+                path = Path(item["path"])
+                hdr, raw_sz, comp_sz = write_logit_shard(
+                    path,
+                    teacher=item["teacher"],
+                    vocab_size=item["vocab_size"],
+                    stride=item["stride"],
+                    topk_ids=item["topk_ids"],
+                    topk_logprobs=item["topk_logprobs"],
+                    tokens=item.get("tokens"),
+                    input_ids=item.get("input_ids"),
+                    target_ids=item.get("target_ids"),
+                    zstd_level=self.zstd_level,
+                    zstd_threads=self.zstd_threads,
+                )
+                with self._lock:
+                    self._written.append((path, hdr, raw_sz, comp_sz))
+                if self.on_shard_complete is not None:
+                    self.on_shard_complete(path, hdr, raw_sz, comp_sz)
+            except BaseException as err:
+                self._error = err
+            finally:
+                self._q.task_done()
+
+    def submit(
+        self,
+        path: str | Path,
+        *,
+        teacher: str,
+        vocab_size: int = DEFAULT_VOCAB_SIZE,
+        stride: int = 1,
+        topk_ids: np.ndarray | torch.Tensor,
+        topk_logprobs: np.ndarray | torch.Tensor,
+        tokens: Optional[np.ndarray | torch.Tensor] = None,
+        input_ids: Optional[np.ndarray | torch.Tensor] = None,
+        target_ids: Optional[np.ndarray | torch.Tensor] = None,
+    ) -> None:
+        if self._closed:
+            raise RuntimeError("Cannot submit to closed AsyncLogitShardWriter")
+        self._raise_if_failed()
+        self._q.put(
+            {
+                "path": Path(path),
+                "teacher": teacher,
+                "vocab_size": vocab_size,
+                "stride": stride,
+                "topk_ids": topk_ids,
+                "topk_logprobs": topk_logprobs,
+                "tokens": tokens,
+                "input_ids": input_ids,
+                "target_ids": target_ids,
+            }
+        )
+        self._raise_if_failed()
+
+    def flush(self) -> None:
+        self._q.join()
+        self._raise_if_failed()
+
+    @property
+    def written_shards(self) -> list[tuple[Path, LogitShardHeader, int, int]]:
+        with self._lock:
+            return list(self._written)
+
+    def close(self) -> None:
+        if self._closed:
+            return
+        self._closed = True
+        self._q.put(None)
+        self._thread.join()
+        self._raise_if_failed()
+
+    def __enter__(self) -> "AsyncLogitShardWriter":
+        return self
+
+    def __exit__(self, *exc_info: Any) -> None:
+        self.close()
+
+
+def discover_logit_shards(logits_dir: str | Path) -> list[Path]:
+    """Discover completed `.zst` logit shards (ignoring `.tmp` partial files)."""
+    p = Path(logits_dir)
+    if p.is_file() and p.name.endswith(".zst") and ".tmp." not in p.name:
+        return [p.resolve()]
+    if not p.is_dir():
+        raise FileNotFoundError(f"Offline logit shards directory not found: {logits_dir!r}")
+    shards = sorted(
+        f.resolve()
+        for f in p.rglob("*.zst")
+        if f.is_file() and ".tmp." not in f.name and not f.name.endswith(".tmp")
+    )
+    if not shards:
+        raise FileNotFoundError(f"No completed .zst logit shards found in {logits_dir!r}")
+    return shards
+
+
+class OfflineLogitShardDataset:
+    """Fast streaming/prefetch reader over compressed offline teacher logit shards.
+
+    Yields `(input_ids, target_ids, topk_ids, topk_logprobs, kl_mask)`:
+      - `input_ids`     : (B, T) int64
+      - `target_ids`    : (B, T) int64
+      - `topk_ids`      : (B, T, K) int64
+      - `topk_logprobs` : (B, T, K) float32
+      - `kl_mask`       : (B, T) bool  (True on positions with teacher logits and target != ignore_index)
+
+    Handles both `stride=1` (every token) and `stride=2` (even positions `0, 2, 4, ...`)
+    seamlessly, with background shard decompression + batch prefetching and exact
+    `state_dict()` / `load_state_dict()` resume.
+    """
+
+    def __init__(
+        self,
+        logits_dir: str | Path,
+        batch_size: int,
+        seq_len: Optional[int] = None,
+        *,
+        seed: int = 42,
+        shuffle_shards: bool = True,
+        prefetch_batches: int = 4,
+        pin_memory: bool = False,
+        ignore_index: int = -100,
+        expected_vocab_size: Optional[int] = None,
+        validate_values: bool = False,
+    ) -> None:
+        if batch_size <= 0:
+            raise ValueError(f"batch_size must be > 0, got {batch_size}")
+        self.logits_dir = Path(logits_dir)
+        self.shard_paths = discover_logit_shards(logits_dir)
+        self.batch_size = int(batch_size)
+        self.seed = int(seed)
+        self.shuffle_shards = bool(shuffle_shards)
+        self.prefetch_batches = max(0, int(prefetch_batches))
+        self.pin_memory = bool(pin_memory)
+        self.ignore_index = int(ignore_index)
+        self.validate_values = bool(validate_values)
+
+        # Probe first shard header for metadata & compatibility checks.
+        first_hdr = read_logit_shard_header(self.shard_paths[0])
+        self.teacher = first_hdr.teacher
+        self.vocab_size = first_hdr.vocab_size
+        self.top_k = first_hdr.top_k
+        self.stride = first_hdr.stride
+        self.shard_seq_len = first_hdr.seq_len
+        self.seq_len = int(seq_len) if (seq_len is not None and seq_len > 0) else first_hdr.seq_len
+
+        if expected_vocab_size is not None and int(expected_vocab_size) != self.vocab_size:
+            raise ValueError(
+                f"Offline logit shard vocab_size ({self.vocab_size}) != student vocab_size ({expected_vocab_size})"
+            )
+        if self.seq_len > self.shard_seq_len:
+            raise ValueError(
+                f"Requested seq_len={self.seq_len} exceeds logit shard seq_len={self.shard_seq_len}"
+            )
+
+        self._lock = threading.Lock()
+        self._epoch = 0
+        self._order = list(range(len(self.shard_paths)))
+        if self.shuffle_shards:
+            rng = random.Random(self.seed + self._epoch)
+            rng.shuffle(self._order)
+        self._order_idx = 0
+        self._seq_offset = 0
+        self._current_shard: Optional[LogitShardData] = None
+        self._current_shard_path: Optional[Path] = None
+        self._last_consumed_state = self._snapshot_state_unlocked()
+
+        self._stop_event = threading.Event()
+        self._queue: Optional[queue.Queue[Any]] = None
+        self._thread: Optional[threading.Thread] = None
+        if self.prefetch_batches > 0:
+            self._start_prefetch()
+
+    def _snapshot_state_unlocked(self) -> dict[str, Any]:
+        return {
+            "epoch": self._epoch,
+            "order": list(self._order),
+            "order_idx": self._order_idx,
+            "seq_offset": self._seq_offset,
+        }
+
+    def _ensure_shard_loaded_unlocked(self) -> LogitShardData:
+        if self._order_idx >= len(self._order):
+            self._epoch += 1
+            self._order = list(range(len(self.shard_paths)))
+            if self.shuffle_shards:
+                rng = random.Random(self.seed + self._epoch)
+                rng.shuffle(self._order)
+            self._order_idx = 0
+            self._seq_offset = 0
+            self._current_shard = None
+            self._current_shard_path = None
+
+        path = self.shard_paths[self._order[self._order_idx]]
+        if self._current_shard is None or self._current_shard_path != path:
+            shard = read_logit_shard(path, validate_values=self.validate_values)
+            if shard.header.vocab_size != self.vocab_size:
+                raise ValueError(
+                    f"Shard {path} vocab_size={shard.header.vocab_size} != expected {self.vocab_size}"
+                )
+            if shard.header.top_k != self.top_k:
+                raise ValueError(
+                    f"Shard {path} top_k={shard.header.top_k} != expected {self.top_k}"
+                )
+            if shard.header.seq_len < self.seq_len:
+                raise ValueError(
+                    f"Shard {path} seq_len={shard.header.seq_len} < requested {self.seq_len}"
+                )
+            self._current_shard = shard
+            self._current_shard_path = path
+        return self._current_shard
+
+    def _build_batch_unlocked(
+        self,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        B = self.batch_size
+        T = self.seq_len
+        K = self.top_k
+
+        x_out = np.empty((B, T), dtype=np.int64)
+        y_out = np.empty((B, T), dtype=np.int64)
+        ids_out = np.zeros((B, T, K), dtype=np.int64)
+        lp_out = np.zeros((B, T, K), dtype=np.float32)
+        mask_out = np.zeros((B, T), dtype=np.bool_)
+
+        filled = 0
+        while filled < B:
+            shard = self._ensure_shard_loaded_unlocked()
+            avail = shard.header.num_seqs - self._seq_offset
+            if avail <= 0:
+                self._order_idx += 1
+                self._seq_offset = 0
+                self._current_shard = None
+                self._current_shard_path = None
+                continue
+
+            take = min(B - filled, avail)
+            s0 = self._seq_offset
+            s1 = s0 + take
+            self._seq_offset = s1
+
+            x_slice = shard.input_ids[s0:s1, :T]
+            y_slice = shard.target_ids[s0:s1, :T]
+            x_out[filled : filled + take] = x_slice
+            y_out[filled : filled + take] = y_slice
+
+            stride = shard.header.stride
+            n_lsteps = logit_positions_per_seq(T, stride)
+            if stride == 1:
+                ids_out[filled : filled + take, :T] = shard.topk_ids[s0:s1, :T]
+                lp_out[filled : filled + take, :T] = shard.topk_logprobs[s0:s1, :T].astype(np.float32)
+                mask_out[filled : filled + take, :T] = y_slice != self.ignore_index
+            else:
+                # stride == 2: logits stored at even positions 0, 2, 4, ...
+                ids_out[filled : filled + take, 0:T:2] = shard.topk_ids[s0:s1, :n_lsteps]
+                lp_out[filled : filled + take, 0:T:2] = shard.topk_logprobs[s0:s1, :n_lsteps].astype(
+                    np.float32
+                )
+                mask_out[filled : filled + take, 0:T:2] = y_slice[:, 0:T:2] != self.ignore_index
+
+            filled += take
+            if self._seq_offset >= shard.header.num_seqs:
+                self._order_idx += 1
+                self._seq_offset = 0
+                self._current_shard = None
+                self._current_shard_path = None
+
+        t_x = torch.from_numpy(x_out)
+        t_y = torch.from_numpy(y_out)
+        t_ids = torch.from_numpy(ids_out)
+        t_lp = torch.from_numpy(lp_out)
+        t_mask = torch.from_numpy(mask_out)
+        if self.pin_memory and torch.cuda.is_available():
+            t_x = t_x.pin_memory()
+            t_y = t_y.pin_memory()
+            t_ids = t_ids.pin_memory()
+            t_lp = t_lp.pin_memory()
+            t_mask = t_mask.pin_memory()
+        return t_x, t_y, t_ids, t_lp, t_mask
+
+    def _start_prefetch(self) -> None:
+        self._stop_event.clear()
+        self._queue = queue.Queue(maxsize=self.prefetch_batches)
+        self._thread = threading.Thread(
+            target=self._prefetch_loop, name="offline-logit-prefetch", daemon=True
+        )
+        self._thread.start()
+
+    def _stop_prefetch(self) -> None:
+        self._stop_event.set()
+        q = self._queue
+        if q is not None:
+            while True:
+                try:
+                    q.get_nowait()
+                except queue.Empty:
+                    break
+        if self._thread is not None:
+            self._thread.join(timeout=5.0)
+            self._thread = None
+        self._queue = None
+
+    def _prefetch_loop(self) -> None:
+        assert self._queue is not None
+        while not self._stop_event.is_set():
+            try:
+                with self._lock:
+                    batch = self._build_batch_unlocked()
+                    state = self._snapshot_state_unlocked()
+            except BaseException as err:
+                while not self._stop_event.is_set():
+                    try:
+                        self._queue.put(("err", err), timeout=0.1)
+                        break
+                    except queue.Full:
+                        continue
+                return
+            while not self._stop_event.is_set():
+                try:
+                    self._queue.put(("ok", (batch, state)), timeout=0.1)
+                    break
+                except queue.Full:
+                    continue
+
+    def next_batch_with_state(
+        self,
+    ) -> tuple[
+        tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor],
+        dict[str, Any],
+    ]:
+        if self._queue is not None:
+            kind, payload = self._queue.get()
+            if kind == "err":
+                raise payload
+            batch, state = payload
+            self._last_consumed_state = state
+            return batch, state
+        with self._lock:
+            batch = self._build_batch_unlocked()
+            state = self._snapshot_state_unlocked()
+            self._last_consumed_state = state
+            return batch, state
+
+    def next_batch(
+        self,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        batch, _ = self.next_batch_with_state()
+        return batch
+
+    def state_dict(self) -> dict[str, Any]:
+        return {
+            "epoch": self._last_consumed_state["epoch"],
+            "order": list(self._last_consumed_state["order"]),
+            "order_idx": self._last_consumed_state["order_idx"],
+            "seq_offset": self._last_consumed_state["seq_offset"],
+        }
+
+    def load_state_dict(self, state: dict[str, Any]) -> None:
+        was_prefetching = self._thread is not None
+        if was_prefetching:
+            self._stop_prefetch()
+        with self._lock:
+            self._epoch = int(state.get("epoch", 0))
+            saved_order = state.get("order")
+            if isinstance(saved_order, list) and len(saved_order) == len(self.shard_paths):
+                self._order = [int(i) for i in saved_order]
+            else:
+                self._order = list(range(len(self.shard_paths)))
+                if self.shuffle_shards:
+                    rng = random.Random(self.seed + self._epoch)
+                    rng.shuffle(self._order)
+            self._order_idx = int(state.get("order_idx", 0))
+            self._seq_offset = int(state.get("seq_offset", 0))
+            self._current_shard = None
+            self._current_shard_path = None
+            self._last_consumed_state = self._snapshot_state_unlocked()
+        if was_prefetching:
+            self._start_prefetch()
+
+    def close(self) -> None:
+        self._stop_prefetch()
+
+    def __enter__(self) -> "OfflineLogitShardDataset":
+        return self
+
+    def __exit__(self, *exc_info: Any) -> None:
+        self.close()
