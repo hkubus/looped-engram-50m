@@ -118,11 +118,16 @@ def load_teacher_model(
     teacher_dtype: str,
     device: torch.device,
     trust_remote_code: bool = False,
+    attn_implementation: str = "sdpa",
 ) -> nn.Module:
     """Load a frozen HF teacher (ImageTextToText ForConditionalGeneration or CausalLM).
 
     Supports native FP8 checkpoints (e.g. Qwen/Qwen4-35B-A3B-FP8, Qwen/Qwen3.6-35B-A3B-FP8),
     bf16, auto, torchao fp8 (non-FP8 repos), int8 (bitsandbytes), and fp32.
+    Passes `attn_implementation="sdpa"` by default so 35B teachers avoid slow/OOM eager attention
+    at seq_len=2048, with automatic fallback if a teacher backend rejects it.
+    Teacher stays eager (never torch.compile'd) because native FP8 quantized weights frequently
+    break under Inductor tracing.
     """
     import transformers
     from transformers import AutoModelForCausalLM
@@ -138,6 +143,8 @@ def load_teacher_model(
     kwargs: dict[str, Any] = {"low_cpu_mem_usage": True}
     if use_remote_code:
         kwargs["trust_remote_code"] = True
+    if attn_implementation and attn_implementation != "auto":
+        kwargs["attn_implementation"] = attn_implementation
 
     single_cuda_gpu = device.type == "cuda" and torch.cuda.device_count() <= 1
     cuda_device_map: Any = {"": str(device)} if single_cuda_gpu else "auto"
@@ -177,13 +184,30 @@ def load_teacher_model(
         kwargs["torch_dtype"] = torch.float32
 
     def _from_pretrained_with_retry(auto_cls: Any) -> nn.Module:
-        try:
-            return auto_cls.from_pretrained(teacher_name, **kwargs)
-        except ValueError as err:
-            if not kwargs.get("trust_remote_code") and "trust_remote_code" in str(err).lower():
-                retry_kwargs = dict(kwargs, trust_remote_code=True)
-                return auto_cls.from_pretrained(teacher_name, **retry_kwargs)
-            raise
+        cur_kwargs = dict(kwargs)
+        for _ in range(3):
+            try:
+                return auto_cls.from_pretrained(teacher_name, **cur_kwargs)
+            except (ValueError, NotImplementedError, ImportError) as err:
+                err_l = str(err).lower()
+                if not cur_kwargs.get("trust_remote_code") and "trust_remote_code" in err_l:
+                    cur_kwargs["trust_remote_code"] = True
+                    continue
+                if "attn_implementation" in cur_kwargs and (
+                    "attn_implementation" in err_l
+                    or "sdpa" in err_l
+                    or "flash_attention" in err_l
+                    or "flash attention" in err_l
+                ):
+                    bad_impl = cur_kwargs.pop("attn_implementation")
+                    print(
+                        f"[kd] note: teacher {teacher_name!r} rejected attn_implementation={bad_impl!r} "
+                        f"({err}); retrying with HF default attention",
+                        flush=True,
+                    )
+                    continue
+                raise
+        return auto_cls.from_pretrained(teacher_name, **cur_kwargs)
 
     teacher: nn.Module
     if use_condgen and auto_img_text_cls is not None:
@@ -228,62 +252,160 @@ def load_teacher_model(
     return teacher
 
 
-@torch.no_grad()
+def _module_device(mod: nn.Module, fallback: torch.device) -> torch.device:
+    """Return the device holding `mod`'s parameters/buffers (safe for quantized linear modules)."""
+    w = getattr(mod, "weight", None)
+    if isinstance(w, torch.Tensor):
+        return w.device
+    for p in mod.parameters():
+        return p.device
+    for b in mod.buffers():
+        return b.device
+    return fallback
+
+
+def _resolve_teacher_backbone_and_head(
+    teacher: nn.Module,
+) -> Optional[tuple[nn.Module, nn.Module]]:
+    """Return `(backbone, lm_head)` when safe to bypass full `[B, T, V]` logit materialization.
+
+    Supports both standard HF CausalLM (`model` + `lm_head` / `get_output_embeddings()`) and
+    multimodal `*ForConditionalGeneration` (e.g. `Qwen4MoeForConditionalGeneration`), including
+    quantized output heads (FP8 / int8 / torchao) that are `nn.Module`s rather than `nn.Linear`.
+    Returns None when the model applies post-`lm_head` logit softcapping or scaling so the caller
+    falls back cleanly to `teacher(input_ids=..., use_cache=False).logits`.
+    """
+    cfg = getattr(teacher, "config", None)
+    text_cfg = getattr(cfg, "text_config", cfg) if cfg is not None else None
+    for c in (cfg, text_cfg):
+        if c is None:
+            continue
+        if getattr(c, "final_logit_softcapping", None) is not None:
+            return None
+        logit_scale = getattr(c, "logit_scale", None)
+        if logit_scale is not None and float(logit_scale) != 1.0:
+            return None
+
+    lm_head: Any = None
+    get_out_emb = getattr(teacher, "get_output_embeddings", None)
+    if callable(get_out_emb):
+        try:
+            lm_head = get_out_emb()
+        except Exception:
+            lm_head = None
+    if lm_head is None:
+        lm_head = getattr(teacher, "lm_head", None)
+    if not isinstance(lm_head, nn.Module):
+        return None
+
+    backbone: Any = getattr(teacher, "model", None)
+    if not isinstance(backbone, nn.Module):
+        backbone = getattr(teacher, "transformer", None)
+    if not isinstance(backbone, nn.Module):
+        get_dec = getattr(teacher, "get_decoder", None)
+        if callable(get_dec):
+            try:
+                backbone = get_dec()
+            except Exception:
+                backbone = None
+    if not isinstance(backbone, nn.Module) or backbone is teacher:
+        return None
+
+    return backbone, lm_head
+
+
 def extract_teacher_topk(
     teacher: nn.Module,
     input_ids: torch.Tensor,
     top_k: int,
     chunk_size: int = 1024,
     autocast_ctx=nullcontext,
-) -> tuple[torch.Tensor, torch.Tensor]:
+    return_logsumexp: bool = False,
+) -> tuple[torch.Tensor, torch.Tensor] | tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """Run frozen teacher (text-only) and return (topk_indices, topk_logits) of shape (B, T, K).
 
-    When teacher exposes `.model` + `.lm_head` (standard HF CausalLM and multimodal
-    *ForConditionalGeneration such as Qwen4MoeForConditionalGeneration), projects hidden
-    states in chunks so full [B*T, V] teacher logits are never materialized at once.
+    When teacher exposes a clean backbone + output head (standard HF CausalLM and multimodal
+    *ForConditionalGeneration such as Qwen4MoeForConditionalGeneration), extracts final hidden
+    states and projects `lm_head` in token chunks inside `torch.inference_mode()`, keeping
+    transient logit memory O(chunk_size * V) instead of O(B * T * V) and avoiding any full
+    [B, T, V] fp32 upcast.
+
+    When `return_logsumexp=True`, also returns exact per-token `logsumexp` of shape (B, T)
+    computed in fp32 per chunk without materializing full logits.
     """
     B, T = input_ids.shape
-    with autocast_ctx():
-        if (
-            hasattr(teacher, "model")
-            and hasattr(teacher, "lm_head")
-            and isinstance(getattr(teacher, "lm_head"), nn.Linear)
-        ):
+    out_dev = input_ids.device
+    resolved = _resolve_teacher_backbone_and_head(teacher)
+
+    topk_idx: Optional[torch.Tensor] = None
+    topk_vals: Optional[torch.Tensor] = None
+    lse_out: Optional[torch.Tensor] = None
+
+    with torch.inference_mode(), autocast_ctx():
+        if resolved is not None:
+            backbone, lm_head = resolved
             try:
-                base_out = teacher.model(input_ids=input_ids, use_cache=False)
+                base_out = backbone(input_ids=input_ids, use_cache=False)
             except TypeError:
-                base_out = teacher.model(input_ids=input_ids)
+                base_out = backbone(input_ids=input_ids)
             hidden = getattr(base_out, "last_hidden_state", None)
-            if hidden is not None:
-                lm_head = teacher.lm_head
-                lm_dev = lm_head.weight.device
+            if (
+                hidden is None
+                and isinstance(base_out, (tuple, list))
+                and len(base_out) > 0
+                and isinstance(base_out[0], torch.Tensor)
+            ):
+                hidden = base_out[0]
+            if hidden is not None and hidden.ndim == 3 and hidden.shape[0] == B and hidden.shape[1] == T:
+                lm_dev = _module_device(lm_head, hidden.device)
                 flat_h = hidden.reshape(-1, hidden.shape[-1])
                 N = flat_h.shape[0]
                 cs = chunk_size if chunk_size > 0 else N
-                idx_parts: list[torch.Tensor] = []
-                val_parts: list[torch.Tensor] = []
                 for start in range(0, N, cs):
                     end = min(start + cs, N)
                     h_c = flat_h[start:end]
                     if h_c.device != lm_dev:
-                        h_c = h_c.to(lm_dev)
+                        h_c = h_c.to(lm_dev, non_blocking=True)
                     logits_c = lm_head(h_c)
                     k_eff = min(top_k, logits_c.shape[-1])
                     vals_c, idx_c = torch.topk(logits_c, k=k_eff, dim=-1)
-                    val_parts.append(vals_c.to(input_ids.device))
-                    idx_parts.append(idx_c.to(input_ids.device))
-                topk_vals = torch.cat(val_parts, dim=0).view(B, T, -1)
-                topk_idx = torch.cat(idx_parts, dim=0).view(B, T, -1)
-                return topk_idx, topk_vals
+                    if topk_idx is None:
+                        topk_idx = torch.empty((N, k_eff), dtype=idx_c.dtype, device=out_dev)
+                        topk_vals = torch.empty((N, k_eff), dtype=vals_c.dtype, device=out_dev)
+                        if return_logsumexp:
+                            lse_out = torch.empty((N,), dtype=torch.float32, device=out_dev)
+                    assert topk_vals is not None
+                    topk_idx[start:end] = idx_c.to(out_dev, non_blocking=True)
+                    topk_vals[start:end] = vals_c.to(out_dev, non_blocking=True)
+                    if return_logsumexp:
+                        assert lse_out is not None
+                        lse_c = torch.logsumexp(logits_c.float(), dim=-1)
+                        lse_out[start:end] = lse_c.to(out_dev, non_blocking=True)
+                assert topk_idx is not None and topk_vals is not None
+                topk_idx = topk_idx.view(B, T, -1)
+                topk_vals = topk_vals.view(B, T, -1)
+                if lse_out is not None:
+                    lse_out = lse_out.view(B, T)
 
-        try:
-            out = teacher(input_ids=input_ids, use_cache=False)
-        except TypeError:
-            out = teacher(input_ids)
-        logits = out.logits if hasattr(out, "logits") else out
-        k_eff = min(top_k, logits.shape[-1])
-        topk_vals, topk_idx = torch.topk(logits, k=k_eff, dim=-1)
-        return topk_idx, topk_vals
+        if topk_idx is None or topk_vals is None:
+            try:
+                out = teacher(input_ids=input_ids, use_cache=False)
+            except TypeError:
+                out = teacher(input_ids)
+            logits = out.logits if hasattr(out, "logits") else out
+            k_eff = min(top_k, logits.shape[-1])
+            topk_vals, topk_idx = torch.topk(logits, k=k_eff, dim=-1)
+            if return_logsumexp:
+                lse_out = torch.logsumexp(logits.float(), dim=-1)
+
+    # Convert tiny (B, T, K) inference tensors to regular tensors so downstream autograd/checkpoint
+    # can safely save them for backward.
+    topk_idx = topk_idx.clone()
+    topk_vals = topk_vals.clone()
+    if return_logsumexp:
+        assert lse_out is not None
+        return topk_idx, topk_vals, lse_out.clone()
+    return topk_idx, topk_vals
 
 
 def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
@@ -333,6 +455,19 @@ def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
         help="Maximum loop count for variable-loop KD (0 = fixed model default_num_loops)",
     )
     p.add_argument("--ce-chunk-size", type=int, default=1024)
+    p.add_argument(
+        "--teacher-chunk-size",
+        type=int,
+        default=1024,
+        help="Token chunk size for chunked teacher lm_head + top-K (0 = use --ce-chunk-size)",
+    )
+    p.add_argument(
+        "--teacher-attn-impl",
+        type=str,
+        default="sdpa",
+        choices=["sdpa", "flash_attention_2", "eager", "auto"],
+        help="Attention backend passed to HF teacher from_pretrained (default: sdpa)",
+    )
 
     # Optimization
     p.add_argument("--optimizer", type=str, default="muon", choices=["adamw", "muon"])
@@ -512,11 +647,20 @@ def train_kd(
     param_counts = count_parameters(student)
 
     if teacher_model is None:
-        teacher = load_teacher_model(args.teacher, args.teacher_dtype, device)
+        teacher = load_teacher_model(
+            args.teacher,
+            args.teacher_dtype,
+            device,
+            attn_implementation=args.teacher_attn_impl,
+        )
     else:
         teacher = teacher_model.to(device).eval()
         for p in teacher.parameters():
             p.requires_grad_(False)
+    teacher_chunk_size = (
+        args.teacher_chunk_size if args.teacher_chunk_size > 0 else args.ce_chunk_size
+    )
+    teacher_chunked = _resolve_teacher_backbone_and_head(teacher) is not None
 
     optimizer = build_optimizer(
         student,
@@ -639,7 +783,8 @@ def train_kd(
     print(
         f"[kd] variant={cfg.variant} teacher={args.teacher} top_k={args.top_k} "
         f"T={args.temperature} alpha={args.alpha} loops={loop_min}..{loop_max} "
-        f"max_trained_loops={cfg.max_trained_loops} steps={start_step}->{total_steps} "
+        f"max_trained_loops={cfg.max_trained_loops} teacher_chunked={teacher_chunked} "
+        f"teacher_cs={teacher_chunk_size} steps={start_step}->{total_steps} "
         f"device={device}",
         flush=True,
     )
@@ -677,7 +822,7 @@ def train_kd(
                     teacher,
                     x,
                     top_k=args.top_k,
-                    chunk_size=args.ce_chunk_size,
+                    chunk_size=teacher_chunk_size,
                     autocast_ctx=autocast_ctx,
                 )
 

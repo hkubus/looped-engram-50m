@@ -12,7 +12,9 @@ from __future__ import annotations
 
 import argparse
 import json
+import queue
 import random
+import threading
 import time
 from contextlib import nullcontext
 from pathlib import Path
@@ -92,6 +94,8 @@ def format_chatml_with_mask(
     tokenizer,
     im_start_id: Optional[int] = None,
     im_end_id: Optional[int] = None,
+    newline_ids: Optional[list[int]] = None,
+    role_header_cache: Optional[dict[str, list[int]]] = None,
 ) -> tuple[list[int], list[bool]]:
     """Tokenize a multi-turn conversation in Qwen ChatML with assistant-only loss mask.
 
@@ -109,7 +113,8 @@ def format_chatml_with_mask(
         tid = tokenizer.convert_tokens_to_ids("<|im_end|>")
         im_end_id = int(tid) if isinstance(tid, int) and tid >= 0 else QWEN_IM_END_TOKEN_ID
 
-    newline_ids = tokenizer.encode("\n", add_special_tokens=False)
+    if newline_ids is None:
+        newline_ids = tokenizer.encode("\n", add_special_tokens=False)
 
     token_ids: list[int] = []
     loss_mask: list[bool] = []
@@ -118,7 +123,15 @@ def format_chatml_with_mask(
         role = msg["role"].strip().lower()
         content = msg["content"]
 
-        header_ids = [im_start_id] + tokenizer.encode(f"{role}\n", add_special_tokens=False)
+        if role_header_cache is not None:
+            header_ids = role_header_cache.get(role)
+            if header_ids is None:
+                header_ids = [im_start_id] + tokenizer.encode(
+                    f"{role}\n", add_special_tokens=False
+                )
+                role_header_cache[role] = header_ids
+        else:
+            header_ids = [im_start_id] + tokenizer.encode(f"{role}\n", add_special_tokens=False)
         content_ids = tokenizer.encode(content, add_special_tokens=False)
 
         token_ids.extend(header_ids)
@@ -287,7 +300,12 @@ def iter_sft_records(
 
 
 class PackedSFTStream:
-    """Resumable batching iterator over whole-conversation-packed Qwen ChatML SFT sequences."""
+    """Resumable batching iterator over whole-conversation-packed Qwen ChatML SFT sequences.
+
+    Supports optional background thread prefetching (`prefetch_batches > 0`) so CPU
+    tokenization and HF streaming overlap with GPU compute, while preserving exact
+    `state_dict()` / `load_state_dict()` resume snapshots via `next_batch_with_state()`.
+    """
 
     def __init__(
         self,
@@ -300,6 +318,7 @@ class PackedSFTStream:
         hf_split: str = "train",
         seed: int = 42,
         pin_memory: bool = False,
+        prefetch_batches: int = 0,
     ) -> None:
         self.tokenizer = tokenizer
         self.seq_len = int(seq_len)
@@ -310,12 +329,34 @@ class PackedSFTStream:
         self.hf_split = hf_split
         self.seed = int(seed)
         self.pin_memory = bool(pin_memory)
+        self.prefetch_batches = max(0, int(prefetch_batches))
         pad_id = getattr(tokenizer, "pad_token_id", None)
         if pad_id is None:
             pad_id = QWEN_EOT_TOKEN_ID
         self.pad_id = int(pad_id)
+
+        tid_start = tokenizer.convert_tokens_to_ids("<|im_start|>")
+        self._im_start_id = (
+            int(tid_start) if isinstance(tid_start, int) and tid_start >= 0 else QWEN_IM_START_TOKEN_ID
+        )
+        tid_end = tokenizer.convert_tokens_to_ids("<|im_end|>")
+        self._im_end_id = (
+            int(tid_end) if isinstance(tid_end, int) and tid_end >= 0 else QWEN_IM_END_TOKEN_ID
+        )
+        self._newline_ids = tokenizer.encode("\n", add_special_tokens=False)
+        self._role_header_cache: dict[str, list[int]] = {}
+
         self.batches_yielded = 0
+        self._last_consumed_state: dict[str, Any] = {
+            "batches_yielded": 0,
+            "seed": self.seed,
+        }
+        self._prefetch_q: Optional[queue.Queue] = None
+        self._prefetch_stop: Optional[threading.Event] = None
+        self._prefetch_thread: Optional[threading.Thread] = None
         self._reset_iter()
+        if self.prefetch_batches > 0:
+            self._start_prefetch()
 
     def _reset_iter(self) -> None:
         def _encoded_iter() -> Iterator[tuple[list[int], list[bool]]]:
@@ -329,7 +370,14 @@ class PackedSFTStream:
                 msgs = normalize_messages(rec)
                 if not msgs:
                     continue
-                yield format_chatml_with_mask(msgs, self.tokenizer)
+                yield format_chatml_with_mask(
+                    msgs,
+                    self.tokenizer,
+                    im_start_id=self._im_start_id,
+                    im_end_id=self._im_end_id,
+                    newline_ids=self._newline_ids,
+                    role_header_cache=self._role_header_cache,
+                )
 
         self._pack_iter = pack_sft_sequences(
             _encoded_iter(),
@@ -338,7 +386,7 @@ class PackedSFTStream:
             pad_id=self.pad_id,
         )
 
-    def next_batch(self) -> tuple[torch.Tensor, torch.Tensor]:
+    def _produce_batch_unlocked(self) -> tuple[tuple[torch.Tensor, torch.Tensor], dict[str, Any]]:
         xs: list[torch.Tensor] = []
         ys: list[torch.Tensor] = []
         for _ in range(self.batch_size):
@@ -351,22 +399,93 @@ class PackedSFTStream:
         if self.pin_memory and torch.cuda.is_available():
             bx = bx.pin_memory()
             by = by.pin_memory()
-        return bx, by
+        snap = {"batches_yielded": self.batches_yielded, "seed": self.seed}
+        return (bx, by), snap
+
+    def _start_prefetch(self) -> None:
+        if self.prefetch_batches <= 0 or self._prefetch_thread is not None:
+            return
+        q: queue.Queue = queue.Queue(maxsize=self.prefetch_batches)
+        stop_ev = threading.Event()
+        self._prefetch_q = q
+        self._prefetch_stop = stop_ev
+
+        def _worker() -> None:
+            while not stop_ev.is_set():
+                try:
+                    item = self._produce_batch_unlocked()
+                except Exception as exc:
+                    while not stop_ev.is_set():
+                        try:
+                            q.put(exc, timeout=0.05)
+                            break
+                        except queue.Full:
+                            continue
+                    return
+                while not stop_ev.is_set():
+                    try:
+                        q.put(item, timeout=0.05)
+                        break
+                    except queue.Full:
+                        continue
+
+        t = threading.Thread(target=_worker, daemon=True)
+        self._prefetch_thread = t
+        t.start()
+
+    def _stop_prefetch(self) -> None:
+        if self._prefetch_stop is not None:
+            self._prefetch_stop.set()
+        if self._prefetch_q is not None:
+            while True:
+                try:
+                    self._prefetch_q.get_nowait()
+                except queue.Empty:
+                    break
+        if self._prefetch_thread is not None:
+            self._prefetch_thread.join(timeout=2.0)
+        self._prefetch_thread = None
+        self._prefetch_stop = None
+        self._prefetch_q = None
+
+    def next_batch_with_state(self) -> tuple[tuple[torch.Tensor, torch.Tensor], dict[str, Any]]:
+        if self._prefetch_q is not None:
+            item = self._prefetch_q.get()
+            if isinstance(item, Exception):
+                raise item
+            batch, snap = item
+            self._last_consumed_state = snap
+            return batch, snap
+        batch, snap = self._produce_batch_unlocked()
+        self._last_consumed_state = snap
+        return batch, snap
+
+    def next_batch(self) -> tuple[torch.Tensor, torch.Tensor]:
+        batch, _ = self.next_batch_with_state()
+        return batch
 
     def state_dict(self) -> dict[str, Any]:
-        return {
-            "batches_yielded": self.batches_yielded,
-            "seed": self.seed,
-        }
+        return dict(self._last_consumed_state)
 
     def load_state_dict(self, state: dict[str, Any]) -> None:
+        was_prefetching = self._prefetch_thread is not None
+        self._stop_prefetch()
         target_batches = int(state.get("batches_yielded", 0))
         if "seed" in state:
             self.seed = int(state["seed"])
         self.batches_yielded = 0
         self._reset_iter()
         for _ in range(target_batches):
-            self.next_batch()
+            self._produce_batch_unlocked()
+        self._last_consumed_state = {
+            "batches_yielded": self.batches_yielded,
+            "seed": self.seed,
+        }
+        if was_prefetching:
+            self._start_prefetch()
+
+    def close(self) -> None:
+        self._stop_prefetch()
 
 
 def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
@@ -391,6 +510,7 @@ def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
     p.add_argument("--hf-dataset", type=str, default="HuggingFaceTB/smoltalk")
     p.add_argument("--hf-config", type=str, default="all")
     p.add_argument("--hf-split", type=str, default="train")
+    p.add_argument("--prefetch-batches", type=int, default=4)
 
     # Optimization
     p.add_argument("--optimizer", type=str, default="adamw", choices=["adamw", "muon"])
@@ -627,8 +747,9 @@ def train_sft(
     )
     if use_cuda and not args.no_compile:
         # Variable-loop training samples one R in [loop_min, loop_max] per optimizer step.
-        # Reserve enough Dynamo cache slots for all (R, aux_exit) pairs without thrashing.
-        needed_cache = max(32, (loop_max - loop_min + 1) * (loop_max + 2) + 16)
+        # Because stochastic aux_exit is passed as a 0-D tensor, each R compiles at most
+        # 2 graphs (with-aux and without-aux) instead of R graphs.
+        needed_cache = max(32, (loop_max - loop_min + 1) * 4 + 16)
         torch._dynamo.config.cache_size_limit = max(
             torch._dynamo.config.cache_size_limit, needed_cache
         )
@@ -644,6 +765,7 @@ def train_sft(
         hf_split=args.hf_split,
         seed=args.seed,
         pin_memory=use_cuda,
+        prefetch_batches=args.prefetch_batches if use_cuda else 0,
     )
     if resume_payload is not None and "data_state" in resume_payload:
         stream.load_state_dict(resume_payload["data_state"])
@@ -671,6 +793,12 @@ def train_sft(
     t_log = time.perf_counter()
     tokens_since_log = 0
     loss_history: list[float] = []
+    # Pre-allocated 0-D device tensors for compile-friendly stochastic aux_exit selection
+    # (prevents Dynamo from specializing one graph per aux_exit index).
+    aux_exit_tensors = [
+        torch.tensor(i, dtype=torch.long, device=device)
+        for i in range(max(1, loop_max))
+    ]
 
     try:
         for step in range(start_step + 1, total_steps + 1):
@@ -696,15 +824,18 @@ def train_sft(
                     assert step_num_loops is not None
                     global_micro = (step - 1) * args.grad_accum + micro_idx
                     if args.deep_supervision == "stochastic" and step_num_loops > 1:
-                        aux_exit = (
+                        aux_exit_idx = (
                             (global_micro // 4) % (step_num_loops - 1)
                             if (global_micro % 4 == 0)
                             else -1
                         )
                     else:
-                        aux_exit = -1
+                        aux_exit_idx = -1
+                    aux_exit_arg: int | torch.Tensor = (
+                        aux_exit_tensors[aux_exit_idx] if aux_exit_idx >= 0 else -1
+                    )
                 else:
-                    aux_exit = -1
+                    aux_exit_arg = -1
 
                 if use_inductor_cudagraphs:
                     torch.compiler.cudagraph_mark_step_begin()
@@ -716,7 +847,7 @@ def train_sft(
                             targets=y,
                             num_loops=step_num_loops,
                             deep_supervision=args.deep_supervision,
-                            aux_exit=aux_exit,
+                            aux_exit=aux_exit_arg,
                         )
                     else:
                         out = model(x, targets=y)

@@ -387,6 +387,171 @@ def _kd_chunk_loss(
     return kl_sum, ce_sum
 
 
+class _ChunkedTopKKDFunction(torch.autograd.Function):
+    """Exact analytic chunked top-K KL + CE loss with O(chunk_size * V) transient memory.
+
+    Eliminates per-chunk autograd checkpoint tapes and redundant forward/cross_entropy
+    materializations during backward, cutting transient peak memory ~3-4x vs
+    `checkpoint(_kd_chunk_loss)` while remaining mathematically exact.
+    """
+
+    @staticmethod
+    def forward(
+        ctx,
+        x: torch.Tensor,
+        weight: torch.Tensor,
+        topk_idx: torch.Tensor,
+        topk_logits: torch.Tensor,
+        targets: Optional[torch.Tensor],
+        temperature: float,
+        alpha: float,
+        chunk_size: int,
+        ignore_index: int,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        N = x.shape[0]
+        device = x.device
+        mm_dtype = _matmul_dtype(x, weight)
+        w_mm = weight if weight.dtype == mm_dtype else weight.to(mm_dtype)
+        inv_t = 1.0 / temperature
+        t2 = temperature * temperature
+
+        # Precompute teacher top-K log-probs and probs once on tiny (N, K) tensor.
+        t_logp = F.log_softmax(topk_logits.float() * inv_t, dim=-1)
+        t_probs = t_logp.exp()
+
+        total_kl = torch.zeros((), dtype=torch.float32, device=device)
+        total_ce = torch.zeros((), dtype=torch.float32, device=device)
+        has_targets = targets is not None
+        need_ce = has_targets and (alpha < 1.0)
+
+        for start in range(0, N, chunk_size):
+            end = min(start + chunk_size, N)
+            x_c = x[start:end]
+            x_mm = x_c if x_c.dtype == mm_dtype else x_c.to(mm_dtype)
+            logits_c = F.linear(x_mm, w_mm).float()
+
+            s_scaled = logits_c * inv_t
+            log_z_s = torch.logsumexp(s_scaled, dim=-1, keepdim=True)
+            s_topk_logp = s_scaled.gather(-1, topk_idx[start:end]) - log_z_s
+
+            kl_per_tok = (
+                t_probs[start:end] * (t_logp[start:end] - s_topk_logp)
+            ).sum(dim=-1) * t2
+            if has_targets:
+                t_c = targets[start:end]
+                mask = (t_c != ignore_index).float()
+                total_kl = total_kl + (kl_per_tok * mask).sum()
+                if need_ce:
+                    total_ce = total_ce + F.cross_entropy(
+                        logits_c, t_c, ignore_index=ignore_index, reduction="sum"
+                    )
+            else:
+                total_kl = total_kl + kl_per_tok.sum()
+
+        if has_targets:
+            valid_count = (targets != ignore_index).sum().to(dtype=torch.float32)
+        else:
+            valid_count = torch.tensor(float(N), dtype=torch.float32, device=device)
+        denom = valid_count.clamp(min=1.0)
+
+        ctx.save_for_backward(x, weight, topk_idx, t_probs, targets, denom)
+        ctx.temperature = float(temperature)
+        ctx.alpha = float(alpha)
+        ctx.chunk_size = int(chunk_size)
+        ctx.ignore_index = int(ignore_index)
+
+        return total_kl / denom, total_ce / denom
+
+    @staticmethod
+    def backward(ctx, grad_kl: torch.Tensor, grad_ce: torch.Tensor):
+        x, weight, topk_idx, t_probs, targets, denom = ctx.saved_tensors
+        temperature = ctx.temperature
+        alpha = ctx.alpha
+        chunk_size = ctx.chunk_size
+        ignore_index = ctx.ignore_index
+
+        grad_x = torch.zeros_like(x) if ctx.needs_input_grad[0] else None
+        grad_w_acc = (
+            torch.zeros(weight.shape, dtype=torch.float32, device=weight.device)
+            if ctx.needs_input_grad[1]
+            else None
+        )
+        if grad_x is None and grad_w_acc is None:
+            return None, None, None, None, None, None, None, None, None
+
+        mm_dtype = _matmul_dtype(x, weight)
+        w_mm = weight if weight.dtype == mm_dtype else weight.to(mm_dtype)
+        inv_t = 1.0 / temperature
+        N = x.shape[0]
+        has_targets = targets is not None
+        need_ce = has_targets and (alpha < 1.0)
+        kl_scale = grad_kl.float() * (temperature / denom)
+        ce_scale = grad_ce.float() / denom
+        zero_t = (
+            torch.zeros(1, dtype=targets.dtype, device=targets.device)
+            if has_targets
+            else None
+        )
+
+        for start in range(0, N, chunk_size):
+            end = min(start + chunk_size, N)
+            x_c = x[start:end]
+            x_mm = x_c if x_c.dtype == mm_dtype else x_c.to(mm_dtype)
+            logits_c = F.linear(x_mm, w_mm).float()
+
+            if has_targets:
+                t_c = targets[start:end]
+                mask = t_c != ignore_index
+                mask_f = mask.to(dtype=torch.float32).unsqueeze(-1)
+                safe_t = torch.where(mask, t_c, zero_t)
+
+            if temperature == 1.0:
+                p_s_t = F.softmax(logits_c, dim=-1)
+                del logits_c
+                if need_ce:
+                    g_logits = p_s_t * (kl_scale + ce_scale)
+                    del p_s_t
+                    g_logits.scatter_add_(
+                        1, topk_idx[start:end], -t_probs[start:end] * kl_scale
+                    )
+                    g_logits.scatter_add_(
+                        1, safe_t.unsqueeze(1), -ce_scale.expand(end - start, 1)
+                    )
+                    g_logits.mul_(mask_f)
+                else:
+                    g_logits = p_s_t
+                    g_logits.scatter_add_(1, topk_idx[start:end], -t_probs[start:end])
+                    g_logits.mul_(mask_f * kl_scale if has_targets else kl_scale)
+            else:
+                p_s_t = F.softmax(logits_c * inv_t, dim=-1)
+                if need_ce:
+                    g_logits = F.softmax(logits_c, dim=-1)
+                    del logits_c
+                    g_logits.scatter_add_(1, safe_t.unsqueeze(1), -mask_f)
+                    g_logits.mul_(mask_f * ce_scale)
+                    p_s_t.scatter_add_(1, topk_idx[start:end], -t_probs[start:end])
+                    p_s_t.mul_(mask_f * kl_scale)
+                    g_logits.add_(p_s_t)
+                    del p_s_t
+                else:
+                    del logits_c
+                    g_logits = p_s_t
+                    g_logits.scatter_add_(1, topk_idx[start:end], -t_probs[start:end])
+                    g_logits.mul_(mask_f * kl_scale if has_targets else kl_scale)
+
+            g_mm = g_logits if g_logits.dtype == mm_dtype else g_logits.to(mm_dtype)
+            if grad_x is not None:
+                grad_x[start:end] = (g_mm @ w_mm).to(x.dtype)
+            if grad_w_acc is not None:
+                if mm_dtype == torch.float32:
+                    grad_w_acc.addmm_(g_mm.t(), x_mm)
+                else:
+                    grad_w_acc.add_((g_mm.t() @ x_mm).float())
+
+        grad_w = grad_w_acc.to(weight.dtype) if grad_w_acc is not None else None
+        return grad_x, grad_w, None, None, None, None, None, None, None
+
+
 def chunked_topk_kd_loss(
     hidden_emb: torch.Tensor,
     weight: torch.Tensor,
@@ -422,6 +587,21 @@ def chunked_topk_kd_loss(
     N = x.shape[0]
     if chunk_size <= 0:
         chunk_size = N
+
+    if not t_logits.requires_grad:
+        kl_mean, ce_mean = _ChunkedTopKKDFunction.apply(
+            x,
+            weight,
+            idx,
+            t_logits,
+            t,
+            float(temperature),
+            float(alpha),
+            int(chunk_size),
+            int(ignore_index),
+        )
+        total = alpha * kl_mean + (1.0 - alpha) * ce_mean
+        return total, kl_mean, ce_mean
 
     if t is not None:
         valid_count = (t != ignore_index).sum().to(dtype=torch.float32)

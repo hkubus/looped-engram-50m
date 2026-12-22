@@ -705,7 +705,7 @@ class LoopedTransformer(BaseFactorizedLM):
         return_logits: Optional[bool] = None,
         return_exit_hiddens: bool = False,
         deep_supervision: str = "full",
-        aux_exit: int = -1,
+        aux_exit: int | torch.Tensor = -1,
     ) -> ModelOutput:
         _, T = input_ids.shape
         R = self.cfg.default_num_loops if num_loops is None else int(num_loops)
@@ -753,6 +753,18 @@ class LoopedTransformer(BaseFactorizedLM):
         final_logits: Optional[torch.Tensor] = None
         pending_ce: list[tuple[float, torch.Tensor, bool]] = []
         final_logits_ce: Optional[tuple[float, torch.Tensor]] = None
+
+        # Compile-friendly tensor aux_exit selection: when `aux_exit` is passed as a 0-D
+        # integer tensor (with value in 0..R-2), select the aux exit hidden state via
+        # `torch.where` inside the loop and run coda once after the loop. All aux_exit
+        # indices share a single compiled graph per R instead of compiling R-1 graphs.
+        use_tensor_aux = (
+            deep_supervision == "stochastic"
+            and targets is not None
+            and R > 1
+            and isinstance(aux_exit, torch.Tensor)
+        )
+        aux_hidden_selected: Optional[torch.Tensor] = None
 
         core_inject_idx = self.cfg.engram_core_layer_idx
         max_trained = (
@@ -812,7 +824,17 @@ class LoopedTransformer(BaseFactorizedLM):
                 if is_last and targets is not None:
                     want_loss = True
                     w_r = 1.0
-                elif targets is not None and aux_exit >= 0 and r == aux_exit:
+                elif use_tensor_aux:
+                    # Capture this loop's hidden state into `aux_hidden_selected` when r == aux_exit.
+                    h_state_r = h if residual is None else (h + residual)
+                    if r == 0:
+                        aux_hidden_selected = h_state_r
+                    else:
+                        assert aux_hidden_selected is not None
+                        aux_hidden_selected = torch.where(aux_exit == r, h_state_r, aux_hidden_selected)
+                    want_loss = False
+                    w_r = None
+                elif targets is not None and not isinstance(aux_exit, torch.Tensor) and aux_exit >= 0 and r == aux_exit:
                     want_loss = True
                     w_r = 0.3
                 else:
@@ -844,6 +866,13 @@ class LoopedTransformer(BaseFactorizedLM):
                     final_logits = F.linear(
                         self.project_emb_residual(h_exit, res_exit), self.tok_emb.weight
                     )
+
+        if use_tensor_aux and aux_hidden_selected is not None:
+            h_exit_aux, res_exit_aux = self._run_coda_residual(
+                aux_hidden_selected, None, cos, sin
+            )
+            h_emb_aux = self.project_emb_residual(h_exit_aux, res_exit_aux)
+            pending_ce.insert(0, (0.3, h_emb_aux, False))
 
         # Pair pending exits to stream the 30.3 MiB vocab weight matrix ONCE per pair.
         ce_backend = getattr(self.cfg, "ce_backend", "auto")

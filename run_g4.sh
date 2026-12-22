@@ -28,13 +28,16 @@ PRETRAIN_GA="${PRETRAIN_GA:-2}"
 KD_BS="${KD_BS:-8}"
 KD_GA="${KD_GA:-8}"
 KD_CKPT_MODE="${KD_CKPT_MODE:-mlp}"
-KD_CE_CHUNK_SIZE="${KD_CE_CHUNK_SIZE:-2048}"
+KD_CE_CHUNK_SIZE="${KD_CE_CHUNK_SIZE:-1024}"
+KD_TEACHER_CHUNK_SIZE="${KD_TEACHER_CHUNK_SIZE:-1024}"
+KD_TEACHER_ATTN_IMPL="${KD_TEACHER_ATTN_IMPL:-sdpa}"
 KD_MIN_LOOPS="${KD_MIN_LOOPS:-4}"
 KD_MAX_LOOPS="${KD_MAX_LOOPS:-8}"
-SFT_BS="${SFT_BS:-32}"
-SFT_GA="${SFT_GA:-2}"
+SFT_BS="${SFT_BS:-16}"
+SFT_GA="${SFT_GA:-4}"
 SFT_CKPT_MODE="${SFT_CKPT_MODE:-none}"
 SFT_CE_CHUNK_SIZE="${SFT_CE_CHUNK_SIZE:-16384}"
+SFT_DEEP_SUPERVISION="${SFT_DEEP_SUPERVISION:-stochastic}"
 SFT_MIN_LOOPS="${SFT_MIN_LOOPS:-4}"
 SFT_MAX_LOOPS="${SFT_MAX_LOOPS:-8}"
 EVAL_LOOPS="${EVAL_LOOPS:-2 4 6 8}"
@@ -297,6 +300,11 @@ if [[ "$USE_FP8" -eq 1 ]]; then
   FP8_ARGS=(--fp8 --fp8-recipe "$FP8_RECIPE")
 fi
 
+FUSED_OPS_ARGS=()
+if [[ "$NO_FUSED_OPS" -eq 1 ]]; then
+  FUSED_OPS_ARGS=(--no-fused-ops)
+fi
+
 EXTRA_TRAIN_ARGS=()
 if [[ "$USE_CUDAGRAPHS" -eq 1 ]]; then
   EXTRA_TRAIN_ARGS+=(--cudagraphs)
@@ -411,10 +419,13 @@ if [[ "$SKIP_KD" -eq 0 ]]; then
     --compile-mode "$COMPILE_MODE" \
     --ce-backend "$CE_BACKEND" \
     --ce-chunk-size "$KD_CE_CHUNK_SIZE" \
+    --teacher-chunk-size "$KD_TEACHER_CHUNK_SIZE" \
+    --teacher-attn-impl "$KD_TEACHER_ATTN_IMPL" \
     --eval-every 250 \
     --save-every 250 \
     --keep-last-ckpts 3 \
     --resume auto \
+    "${FUSED_OPS_ARGS[@]}" \
     "${FP8_ARGS[@]}" \
     "${DATA_ARGS[@]}" \
     "${BACKUP_ARGS[@]}"
@@ -446,9 +457,11 @@ if [[ "$SKIP_SFT" -eq 0 ]]; then
     --compile-mode "$COMPILE_MODE" \
     --ce-backend "$CE_BACKEND" \
     --ce-chunk-size "$SFT_CE_CHUNK_SIZE" \
+    --deep-supervision "$SFT_DEEP_SUPERVISION" \
     --save-every 200 \
     --keep-last-ckpts 3 \
     --resume auto \
+    "${FUSED_OPS_ARGS[@]}" \
     "${FP8_ARGS[@]}" \
     "${BACKUP_ARGS[@]}"
 fi
