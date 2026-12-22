@@ -18,9 +18,27 @@ try:
 except Exception:
     _liger_flce = None
 
+try:
+    from cut_cross_entropy import linear_cross_entropy as _cce_linear_ce
+except Exception:
+    _cce_linear_ce = None
+
 
 def has_liger_kernel() -> bool:
     return _liger_flce is not None
+
+
+def has_cut_cross_entropy() -> bool:
+    return _cce_linear_ce is not None
+
+
+def _matmul_dtype(x: torch.Tensor, weight: torch.Tensor) -> torch.dtype:
+    """Select native matmul dtype (bf16/fp16 tensor cores when active, else fp32)."""
+    if x.dtype == torch.bfloat16 or weight.dtype == torch.bfloat16:
+        return torch.bfloat16
+    if x.dtype == torch.float16 or weight.dtype == torch.float16:
+        return torch.float16
+    return torch.float32
 
 
 class _ChunkedLinearCEFunction(torch.autograd.Function):
@@ -38,39 +56,35 @@ class _ChunkedLinearCEFunction(torch.autograd.Function):
         # x: (N, D), weight: (V, D), targets: (N,)
         N = x.shape[0]
         device = x.device
+        mm_dtype = _matmul_dtype(x, weight)
+        w_mm = weight if weight.dtype == mm_dtype else weight.to(mm_dtype)
         total_loss = torch.zeros((), dtype=torch.float32, device=device)
-        valid_count = 0
 
         for start in range(0, N, chunk_size):
             end = min(start + chunk_size, N)
             x_c = x[start:end]
             t_c = targets[start:end]
-            mask = t_c != ignore_index
-            n_valid = int(mask.sum().item())
-            if n_valid == 0:
-                continue
-            logits_c = F.linear(x_c.float(), weight.float()).float()
+            x_mm = x_c if x_c.dtype == mm_dtype else x_c.to(mm_dtype)
+            logits_c = F.linear(x_mm, w_mm).float()
             loss_c = F.cross_entropy(
                 logits_c, t_c, ignore_index=ignore_index, reduction="sum"
             )
             total_loss = total_loss + loss_c
-            valid_count += n_valid
 
-        ctx.save_for_backward(x, weight, targets)
+        valid_count = (targets != ignore_index).sum().to(dtype=torch.float32)
+        denom = valid_count.clamp(min=1.0)
+
+        ctx.save_for_backward(x, weight, targets, denom)
         ctx.chunk_size = chunk_size
         ctx.ignore_index = ignore_index
-        ctx.valid_count = valid_count
 
-        if valid_count == 0:
-            return total_loss
-        return total_loss / float(valid_count)
+        return total_loss / denom
 
     @staticmethod
     def backward(ctx, grad_output: torch.Tensor):
-        x, weight, targets = ctx.saved_tensors
+        x, weight, targets, denom = ctx.saved_tensors
         chunk_size = ctx.chunk_size
         ignore_index = ctx.ignore_index
-        valid_count = ctx.valid_count
 
         grad_x = torch.zeros_like(x) if ctx.needs_input_grad[0] else None
         grad_w_acc = (
@@ -79,32 +93,36 @@ class _ChunkedLinearCEFunction(torch.autograd.Function):
             else None
         )
 
-        if valid_count == 0:
-            grad_w = grad_w_acc.to(weight.dtype) if grad_w_acc is not None else None
-            return grad_x, grad_w, None, None, None
-
-        scale = grad_output.float() / float(valid_count)
+        mm_dtype = _matmul_dtype(x, weight)
+        w_mm = weight if weight.dtype == mm_dtype else weight.to(mm_dtype)
+        scale = grad_output.float() / denom
         N = x.shape[0]
+        zero_t = torch.zeros(1, dtype=targets.dtype, device=targets.device)
 
         for start in range(0, N, chunk_size):
             end = min(start + chunk_size, N)
             t_c = targets[start:end]
             mask = t_c != ignore_index
-            if not bool(mask.any().item()):
-                continue
+            safe_t = torch.where(mask, t_c, zero_t)
+            mask_f = mask.to(dtype=torch.float32).unsqueeze(-1)
+
             x_c = x[start:end]
-            logits_c = F.linear(x_c.float(), weight.float()).float()
+            x_mm = x_c if x_c.dtype == mm_dtype else x_c.to(mm_dtype)
+            logits_c = F.linear(x_mm, w_mm).float()
             probs_c = F.softmax(logits_c, dim=-1)
 
-            # dL/dlogits = (probs - one_hot(target)) * mask * scale
-            valid_idx = mask.nonzero(as_tuple=False).squeeze(-1)
-            probs_c[valid_idx, t_c[valid_idx]] -= 1.0
-            probs_c = probs_c * mask.unsqueeze(-1).float() * scale
+            # dL/dlogits = (probs - one_hot(target)) * mask * scale (zero CPU sync)
+            probs_c.scatter_add_(1, safe_t.unsqueeze(1), -mask_f)
+            probs_c.mul_(mask_f * scale)
 
+            probs_mm = probs_c if probs_c.dtype == mm_dtype else probs_c.to(mm_dtype)
             if grad_x is not None:
-                grad_x[start:end] = (probs_c @ weight.float()).to(x.dtype)
+                grad_x[start:end] = (probs_mm @ w_mm).to(x.dtype)
             if grad_w_acc is not None:
-                grad_w_acc.addmm_(probs_c.t(), x_c.float())
+                if mm_dtype == torch.float32:
+                    grad_w_acc.addmm_(probs_mm.t(), x_mm)
+                else:
+                    grad_w_acc.add_((probs_mm.t() @ x_mm).float())
 
         grad_w = grad_w_acc.to(weight.dtype) if grad_w_acc is not None else None
         return grad_x, grad_w, None, None, None
@@ -124,6 +142,52 @@ def _should_use_liger(x: torch.Tensor, weight: torch.Tensor, use_liger: bool) ->
     )
 
 
+def _chunked_cut_cross_entropy(
+    x: torch.Tensor,
+    weight: torch.Tensor,
+    targets: torch.Tensor,
+    chunk_size: int = 16384,
+    ignore_index: int = -100,
+    impl: str = "torch_compile",
+) -> torch.Tensor:
+    """Chunked wrapper around Apple's cut-cross-entropy with all-ignored guard."""
+    N = x.shape[0]
+    if chunk_size <= 0:
+        chunk_size = N
+
+    mm_dtype = _matmul_dtype(x, weight)
+    x_mm = x if x.dtype == mm_dtype else x.to(mm_dtype)
+    w_mm = weight if weight.dtype == mm_dtype else weight.to(mm_dtype)
+
+    valid_count = (targets != ignore_index).sum().to(dtype=torch.float32)
+    denom = valid_count.clamp(min=1.0)
+
+    if N <= chunk_size:
+        loss_sum = _cce_linear_ce(
+            x_mm,
+            w_mm,
+            targets,
+            ignore_index=ignore_index,
+            reduction="sum",
+            impl=impl,
+        )
+        return torch.nan_to_num(loss_sum.float(), nan=0.0) / denom
+
+    total_loss = torch.zeros((), dtype=torch.float32, device=x.device)
+    for start in range(0, N, chunk_size):
+        end = min(start + chunk_size, N)
+        loss_c = _cce_linear_ce(
+            x_mm[start:end],
+            w_mm,
+            targets[start:end],
+            ignore_index=ignore_index,
+            reduction="sum",
+            impl=impl,
+        )
+        total_loss = total_loss + torch.nan_to_num(loss_c.float(), nan=0.0)
+    return total_loss / denom
+
+
 def chunked_linear_cross_entropy(
     hidden_emb: torch.Tensor,
     weight: torch.Tensor,
@@ -131,6 +195,8 @@ def chunked_linear_cross_entropy(
     chunk_size: int = 1024,
     ignore_index: int = -100,
     use_liger: bool = True,
+    use_cce: bool = True,
+    cce_impl: str = "torch_compile",
 ) -> torch.Tensor:
     """Compute exact cross-entropy from pre-projection embeddings without full [N, V] logits.
 
@@ -141,6 +207,8 @@ def chunked_linear_cross_entropy(
         chunk_size: Number of tokens per chunk (default 1024).
         ignore_index: Target index to ignore (default -100).
         use_liger: Use liger_kernel fused linear CE when available on CUDA.
+        use_cce: Use Apple's cut-cross-entropy when available on CUDA (bf16/fp16).
+        cce_impl: CCE backend implementation (default 'torch_compile').
 
     Returns:
         Scalar mean cross-entropy loss over non-ignored tokens.
@@ -155,6 +223,21 @@ def chunked_linear_cross_entropy(
             input=x.contiguous(),
             target=t.contiguous(),
             ignore_index=ignore_index,
+        )
+
+    if (
+        use_cce
+        and _cce_linear_ce is not None
+        and x.is_cuda
+        and _matmul_dtype(x, weight) in (torch.bfloat16, torch.float16)
+    ):
+        return _chunked_cut_cross_entropy(
+            x,
+            weight,
+            t,
+            chunk_size=int(chunk_size),
+            ignore_index=int(ignore_index),
+            impl=cce_impl,
         )
 
     if chunk_size <= 0:
@@ -173,7 +256,10 @@ def _kd_chunk_loss(
     ignore_index: int,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Compute (kl_sum, ce_sum) for a single token chunk."""
-    logits_c = F.linear(x_c.float(), weight.float()).float()  # (C, V)
+    mm_dtype = _matmul_dtype(x_c, weight)
+    x_mm = x_c if x_c.dtype == mm_dtype else x_c.to(mm_dtype)
+    w_mm = weight if weight.dtype == mm_dtype else weight.to(mm_dtype)
+    logits_c = F.linear(x_mm, w_mm).float()  # (C, V)
 
     # Full-vocab normalized student log-probs on teacher's top-K indices
     inv_t = 1.0 / temperature
@@ -240,13 +326,10 @@ def chunked_topk_kd_loss(
         chunk_size = N
 
     if t is not None:
-        valid_count = int((t != ignore_index).sum().item())
+        valid_count = (t != ignore_index).sum().to(dtype=torch.float32)
     else:
-        valid_count = N
-
-    if valid_count == 0:
-        zero = x.sum() * 0.0
-        return zero, zero, zero
+        valid_count = torch.tensor(float(N), dtype=torch.float32, device=x.device)
+    denom = valid_count.clamp(min=1.0)
 
     total_kl = torch.zeros((), dtype=torch.float32, device=x.device)
     total_ce = torch.zeros((), dtype=torch.float32, device=x.device)
@@ -278,7 +361,7 @@ def chunked_topk_kd_loss(
         total_kl = total_kl + kl_c
         total_ce = total_ce + ce_c
 
-    kl_mean = total_kl / float(valid_count)
-    ce_mean = total_ce / float(valid_count)
+    kl_mean = total_kl / denom
+    ce_mean = total_ce / denom
     total = alpha * kl_mean + (1.0 - alpha) * ce_mean
     return total, kl_mean, ce_mean

@@ -130,6 +130,8 @@ assert len(parts) >= 2 and tuple(parts) >= (5, 3), transformers.__version__
     pip install -q --upgrade accelerate kernels
   "$PYTHON" -c "import liger_kernel" 2>/dev/null || \
     pip install -q liger-kernel || echo "[g4] note: liger-kernel unavailable, using built-in chunked CE"
+  "$PYTHON" -c "import cut_cross_entropy" 2>/dev/null || \
+    pip install -q "cut-cross-entropy @ git+https://github.com/apple/ml-cross-entropy.git" || echo "[g4] note: cut-cross-entropy unavailable, using built-in chunked CE"
   if "$PYTHON" -c "import torch; raise SystemExit(0 if torch.cuda.is_available() else 1)" 2>/dev/null; then
     "$PYTHON" -c "import triton" 2>/dev/null || \
       pip install -q --upgrade triton || echo "[g4] note: triton unavailable"
@@ -257,8 +259,8 @@ if [[ "$SKIP_ABLATION" -eq 0 ]]; then
       --batch-size 16 \
       --grad-accum 4 \
       --dtype bf16 \
-      --grad-checkpoint \
-      --ce-chunk-size 1024 \
+      --deep-supervision stochastic \
+      --ce-chunk-size 16384 \
       --keep-last-ckpts 3 \
       --resume auto \
       "${DATA_ARGS[@]}" \
@@ -283,8 +285,8 @@ if [[ "$SKIP_PRETRAIN" -eq 0 ]]; then
     --batch-size 16 \
     --grad-accum 8 \
     --dtype bf16 \
-    --grad-checkpoint \
-    --ce-chunk-size 1024 \
+    --deep-supervision stochastic \
+    --ce-chunk-size 16384 \
     --eval-every 500 \
     --save-every 500 \
     --keep-last-ckpts 3 \

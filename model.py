@@ -405,6 +405,8 @@ class LoopedTransformer(BaseFactorizedLM):
         num_loops: Optional[int] = None,
         return_logits: Optional[bool] = None,
         return_exit_hiddens: bool = False,
+        deep_supervision: str = "full",
+        aux_exit: int = -1,
     ) -> ModelOutput:
         _, T = input_ids.shape
         R = self.cfg.default_num_loops if num_loops is None else int(num_loops)
@@ -459,35 +461,56 @@ class LoopedTransformer(BaseFactorizedLM):
                 ):
                     h = self.engram_core_gate(h, engram)
 
-            # Deep supervision at every loop exit when targets or return_exit_hiddens are requested;
-            # during inference (targets is None and not return_exit_hiddens), run coda + lm_head only on final loop.
+            # Deep supervision control:
+            #   - full: CE at every loop exit with geometric ramp exit_weights
+            #   - stochastic: CE at final exit (weight 1.0) + optional aux_exit (weight 0.3)
+            #   - final_only: CE only at final exit (weight 1.0)
             is_last = r == R - 1
-            if targets is not None or return_exit_hiddens:
+            if deep_supervision == "full":
+                want_loss = targets is not None
+                w_r = exit_weights[r] if want_loss else None
+            elif deep_supervision == "stochastic":
+                if is_last and targets is not None:
+                    want_loss = True
+                    w_r = 1.0
+                elif targets is not None and aux_exit >= 0 and r == aux_exit:
+                    want_loss = True
+                    w_r = 0.3
+                else:
+                    want_loss = False
+                    w_r = None
+            elif deep_supervision == "final_only":
+                want_loss = is_last and (targets is not None)
+                w_r = 1.0 if want_loss else None
+            else:
+                raise ValueError(f"Unknown deep_supervision mode: {deep_supervision}")
+
+            need_coda = want_loss or return_exit_hiddens or (is_last and return_logits)
+            if need_coda:
                 h_exit = self._run_coda(h, cos, sin)
-                h_emb_r = self.project_emb(h_exit)
-                if return_exit_hiddens:
-                    exit_hiddens.append(h_emb_r)
-                if targets is not None:
-                    if is_last and return_logits:
+                if want_loss or return_exit_hiddens:
+                    h_emb_r = self.project_emb(h_exit)
+                    if return_exit_hiddens:
+                        exit_hiddens.append(h_emb_r)
+                    if want_loss:
+                        if is_last and return_logits:
+                            final_logits = F.linear(h_emb_r, self.tok_emb.weight)
+                            loss_r = self._ce_loss(final_logits, targets)
+                        else:
+                            loss_r = chunked_linear_cross_entropy(
+                                h_emb_r,
+                                self.tok_emb.weight,
+                                targets,
+                                chunk_size=self.cfg.ce_chunk_size,
+                            )
+                        total_loss = (w_r * loss_r) if total_loss is None else (total_loss + w_r * loss_r)
+                        exit_losses.append(loss_r.detach())
+                        if is_last:
+                            final_loss = loss_r
+                    elif is_last and return_logits:
                         final_logits = F.linear(h_emb_r, self.tok_emb.weight)
-                        loss_r = self._ce_loss(final_logits, targets)
-                    else:
-                        loss_r = chunked_linear_cross_entropy(
-                            h_emb_r,
-                            self.tok_emb.weight,
-                            targets,
-                            chunk_size=self.cfg.ce_chunk_size,
-                        )
-                    w_r = exit_weights[r]
-                    total_loss = (w_r * loss_r) if total_loss is None else (total_loss + w_r * loss_r)
-                    exit_losses.append(loss_r.detach())
-                    if is_last:
-                        final_loss = loss_r
                 elif is_last and return_logits:
-                    final_logits = F.linear(h_emb_r, self.tok_emb.weight)
-            elif is_last and return_logits:
-                h_exit = self._run_coda(h, cos, sin)
-                final_logits = self.project_logits(h_exit)
+                    final_logits = self.project_logits(h_exit)
 
         return ModelOutput(
             logits=final_logits,

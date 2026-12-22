@@ -368,6 +368,13 @@ def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
     p.add_argument("--no-compile", action="store_true", help="Disable torch.compile")
     p.add_argument("--grad-checkpoint", action="store_true", help="Enable gradient checkpointing")
     p.add_argument("--ce-chunk-size", type=int, default=1024, help="Chunk size for linear CE loss")
+    p.add_argument(
+        "--deep-supervision",
+        type=str,
+        default="full",
+        choices=["full", "stochastic", "final_only"],
+        help="Multi-exit supervision mode for looped models (full|stochastic|final_only)",
+    )
     p.add_argument("--device", type=str, default="auto", choices=["auto", "cuda", "cpu"])
 
     # Data, checkpointing & logging
@@ -602,12 +609,28 @@ def train(args: argparse.Namespace) -> dict:
             accum_loss = torch.zeros((), dtype=torch.float32, device=device)
             accum_final_loss = torch.zeros((), dtype=torch.float32, device=device)
 
-            for _ in range(args.grad_accum):
+            for micro_idx in range(args.grad_accum):
                 x, y = train_stream.next_batch()
                 x = x.to(device, non_blocking=True)
                 y = y.to(device, non_blocking=True)
                 with autocast_ctx():
-                    out = model(x, targets=y)
+                    if cfg.is_looped:
+                        global_micro = (step - 1) * args.grad_accum + micro_idx
+                        if args.deep_supervision == "stochastic" and cfg.default_num_loops > 1:
+                            if global_micro % 4 == 0:
+                                aux_exit = (global_micro // 4) % (cfg.default_num_loops - 1)
+                            else:
+                                aux_exit = -1
+                        else:
+                            aux_exit = -1
+                        out = model(
+                            x,
+                            targets=y,
+                            deep_supervision=args.deep_supervision,
+                            aux_exit=aux_exit,
+                        )
+                    else:
+                        out = model(x, targets=y)
                     loss = out.loss / args.grad_accum
 
                 if scaler.is_enabled():
