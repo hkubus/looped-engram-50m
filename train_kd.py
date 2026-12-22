@@ -1,11 +1,12 @@
-"""Stage 2 Online Logit Knowledge Distillation (KD) from Qwen 3.6 (or compatible teacher).
+"""Stage 2 Online Logit Knowledge Distillation (KD) from Qwen4 / Qwen3.6 (or compatible teacher).
 
 Features:
-  - Loads pretrained student checkpoint + HF teacher (default: Qwen/Qwen3.6-35B-A3B).
-  - Supports teacher dtypes: bf16, fp8 (torchao if installed), int8 (bitsandbytes if installed), fp32.
+  - Loads pretrained student checkpoint + HF teacher (default: Qwen/Qwen4-35B-A3B-FP8).
+  - Supports multimodal ForConditionalGeneration (AutoModelForImageTextToText) and CausalLM teachers.
+  - Supports teacher dtypes: bf16, fp8 (native FP8 or torchao), int8 (bitsandbytes), fp32.
   - Chunked teacher top-K extraction (default K=64) and chunked student top-K KL + CE loss
     so [B*T, 248320] logits are never materialized in full on GPU.
-  - Multi-exit KD support for looped_50m / looped_engram_50m.
+  - Multi-exit KD and variable-loop (--min-loops / --max-loops) support for looped_50m / looped_engram_50m.
   - Reads pre-tokenized uint32 .bin shards (--data-path), HF streaming, or --synthetic.
   - Supports AdamW or Muon+AdamW, WSD/Cosine LR schedule, --resume auto, and backup hooks.
 """
@@ -27,7 +28,7 @@ from config import ModelConfig, QWEN_TOKENIZER_NAME, get_preset_config
 from data import BinShardStream, CUDAStreamPrefetcher, parse_source_weights
 from fp8_utils import apply_fp8_training
 from losses import chunked_topk_kd_loss
-from model import build_model, count_parameters
+from model import build_model, count_parameters, resolve_loop_range
 from optim import build_optimizer, load_optimizer_state_compat
 from tokenizer_utils import load_qwen_tokenizer
 from train import (
@@ -44,19 +45,100 @@ from train import (
     unwrap_model,
 )
 
-DEFAULT_KD_TEACHER = "Qwen/Qwen3.6-35B-A3B-FP8"
+DEFAULT_KD_TEACHER = "Qwen/Qwen4-35B-A3B-FP8"
+
+_MULTIMODAL_CONDGEN_MODEL_TYPES = frozenset(
+    {
+        "qwen4_moe",
+        "qwen4",
+        "qwen3_5",
+        "qwen3_5_moe",
+        "qwen3_6",
+        "qwen3_6_moe",
+    }
+)
+
+
+def _is_multimodal_condgen_config(cfg: Any) -> bool:
+    """Return True if HF config represents a multimodal *ForConditionalGeneration model."""
+    if cfg is None:
+        return False
+    archs = getattr(cfg, "architectures", None) or []
+    if any("ForConditionalGeneration" in str(a) for a in archs):
+        return True
+    model_type = str(getattr(cfg, "model_type", "") or "").lower()
+    return model_type in _MULTIMODAL_CONDGEN_MODEL_TYPES
+
+
+def _is_native_fp8_config(cfg: Any, teacher_name: str) -> bool:
+    """Return True if teacher repo or HF config specifies native FP8 quantization."""
+    if "fp8" in teacher_name.lower():
+        return True
+    qcfg = getattr(cfg, "quantization_config", None) if cfg is not None else None
+    if isinstance(qcfg, dict):
+        return str(qcfg.get("quant_method", "")).lower() == "fp8"
+    if qcfg is not None:
+        return str(getattr(qcfg, "quant_method", "")).lower() == "fp8"
+    return False
+
+
+def _load_teacher_config(teacher_name: str, trust_remote_code: bool = False) -> tuple[Any, bool]:
+    """Best-effort AutoConfig probe; returns (config_or_None, used_trust_remote_code)."""
+    from transformers import AutoConfig
+
+    try:
+        cfg = AutoConfig.from_pretrained(teacher_name, trust_remote_code=trust_remote_code)
+        return cfg, trust_remote_code
+    except (KeyError, ValueError) as err:
+        err_msg = str(err).lower()
+        if not trust_remote_code and (
+            "trust_remote_code" in err_msg
+            or "does not recognize this architecture" in err_msg
+            or "model type" in err_msg
+            or "qwen4" in err_msg
+        ):
+            try:
+                cfg = AutoConfig.from_pretrained(teacher_name, trust_remote_code=True)
+                return cfg, True
+            except Exception as retry_err:
+                if "qwen4" in str(retry_err).lower() or "qwen4" in err_msg:
+                    raise RuntimeError(
+                        f"Installed transformers does not recognize teacher {teacher_name!r} "
+                        f"({retry_err}). Upgrade transformers (`pip install -U transformers` or "
+                        f"latest main) for qwen4_moe support."
+                    ) from retry_err
+                return None, trust_remote_code
+        return None, trust_remote_code
+    except Exception:
+        return None, trust_remote_code
 
 
 def load_teacher_model(
     teacher_name: str,
     teacher_dtype: str,
     device: torch.device,
+    trust_remote_code: bool = False,
 ) -> nn.Module:
-    """Load a frozen HF CausalLM teacher in bf16, auto, fp8, int8, or fp32."""
+    """Load a frozen HF teacher (ImageTextToText ForConditionalGeneration or CausalLM).
+
+    Supports native FP8 checkpoints (e.g. Qwen/Qwen4-35B-A3B-FP8, Qwen/Qwen3.6-35B-A3B-FP8),
+    bf16, auto, torchao fp8 (non-FP8 repos), int8 (bitsandbytes), and fp32.
+    """
+    import transformers
     from transformers import AutoModelForCausalLM
 
+    auto_img_text_cls = getattr(transformers, "AutoModelForImageTextToText", None)
+
+    teacher_cfg, use_remote_code = _load_teacher_config(
+        teacher_name, trust_remote_code=trust_remote_code
+    )
+    use_condgen = _is_multimodal_condgen_config(teacher_cfg)
+    is_native_fp8_repo = _is_native_fp8_config(teacher_cfg, teacher_name)
+
     kwargs: dict[str, Any] = {"low_cpu_mem_usage": True}
-    is_native_fp8_repo = "fp8" in teacher_name.lower()
+    if use_remote_code:
+        kwargs["trust_remote_code"] = True
+
     single_cuda_gpu = device.type == "cuda" and torch.cuda.device_count() <= 1
     cuda_device_map: Any = {"": str(device)} if single_cuda_gpu else "auto"
 
@@ -94,7 +176,37 @@ def load_teacher_model(
     else:
         kwargs["torch_dtype"] = torch.float32
 
-    teacher = AutoModelForCausalLM.from_pretrained(teacher_name, **kwargs)
+    def _from_pretrained_with_retry(auto_cls: Any) -> nn.Module:
+        try:
+            return auto_cls.from_pretrained(teacher_name, **kwargs)
+        except ValueError as err:
+            if not kwargs.get("trust_remote_code") and "trust_remote_code" in str(err).lower():
+                retry_kwargs = dict(kwargs, trust_remote_code=True)
+                return auto_cls.from_pretrained(teacher_name, **retry_kwargs)
+            raise
+
+    teacher: nn.Module
+    if use_condgen and auto_img_text_cls is not None:
+        try:
+            teacher = _from_pretrained_with_retry(auto_img_text_cls)
+        except (ValueError, KeyError) as err:
+            print(
+                f"[kd] note: AutoModelForImageTextToText failed for {teacher_name!r} ({err}); "
+                f"falling back to AutoModelForCausalLM",
+                flush=True,
+            )
+            teacher = _from_pretrained_with_retry(AutoModelForCausalLM)
+    else:
+        try:
+            teacher = _from_pretrained_with_retry(AutoModelForCausalLM)
+        except (ValueError, KeyError) as err:
+            if auto_img_text_cls is not None and (
+                "forconditionalgeneration" in str(err).lower()
+                or "unrecognized configuration" in str(err).lower()
+            ):
+                teacher = _from_pretrained_with_retry(auto_img_text_cls)
+            else:
+                raise
 
     if teacher_dtype == "fp8" and (not is_native_fp8_repo) and device.type == "cuda":
         try:
@@ -124,10 +236,11 @@ def extract_teacher_topk(
     chunk_size: int = 1024,
     autocast_ctx=nullcontext,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """Run frozen teacher and return (topk_indices, topk_logits) of shape (B, T, K).
+    """Run frozen teacher (text-only) and return (topk_indices, topk_logits) of shape (B, T, K).
 
-    When teacher exposes `.model` + `.lm_head` (standard HF CausalLM), projects hidden states
-    in chunks so full [B*T, V] teacher logits are never materialized at once.
+    When teacher exposes `.model` + `.lm_head` (standard HF CausalLM and multimodal
+    *ForConditionalGeneration such as Qwen4MoeForConditionalGeneration), projects hidden
+    states in chunks so full [B*T, V] teacher logits are never materialized at once.
     """
     B, T = input_ids.shape
     with autocast_ctx():
@@ -136,30 +249,37 @@ def extract_teacher_topk(
             and hasattr(teacher, "lm_head")
             and isinstance(getattr(teacher, "lm_head"), nn.Linear)
         ):
-            base_out = teacher.model(input_ids=input_ids, use_cache=False)
-            hidden = base_out.last_hidden_state  # (B, T, H)
-            lm_head = teacher.lm_head
-            lm_dev = lm_head.weight.device
-            flat_h = hidden.reshape(-1, hidden.shape[-1])
-            N = flat_h.shape[0]
-            cs = chunk_size if chunk_size > 0 else N
-            idx_parts: list[torch.Tensor] = []
-            val_parts: list[torch.Tensor] = []
-            for start in range(0, N, cs):
-                end = min(start + cs, N)
-                h_c = flat_h[start:end]
-                if h_c.device != lm_dev:
-                    h_c = h_c.to(lm_dev)
-                logits_c = lm_head(h_c)
-                k_eff = min(top_k, logits_c.shape[-1])
-                vals_c, idx_c = torch.topk(logits_c, k=k_eff, dim=-1)
-                val_parts.append(vals_c.to(input_ids.device))
-                idx_parts.append(idx_c.to(input_ids.device))
-            topk_vals = torch.cat(val_parts, dim=0).view(B, T, -1)
-            topk_idx = torch.cat(idx_parts, dim=0).view(B, T, -1)
-            return topk_idx, topk_vals
+            try:
+                base_out = teacher.model(input_ids=input_ids, use_cache=False)
+            except TypeError:
+                base_out = teacher.model(input_ids=input_ids)
+            hidden = getattr(base_out, "last_hidden_state", None)
+            if hidden is not None:
+                lm_head = teacher.lm_head
+                lm_dev = lm_head.weight.device
+                flat_h = hidden.reshape(-1, hidden.shape[-1])
+                N = flat_h.shape[0]
+                cs = chunk_size if chunk_size > 0 else N
+                idx_parts: list[torch.Tensor] = []
+                val_parts: list[torch.Tensor] = []
+                for start in range(0, N, cs):
+                    end = min(start + cs, N)
+                    h_c = flat_h[start:end]
+                    if h_c.device != lm_dev:
+                        h_c = h_c.to(lm_dev)
+                    logits_c = lm_head(h_c)
+                    k_eff = min(top_k, logits_c.shape[-1])
+                    vals_c, idx_c = torch.topk(logits_c, k=k_eff, dim=-1)
+                    val_parts.append(vals_c.to(input_ids.device))
+                    idx_parts.append(idx_c.to(input_ids.device))
+                topk_vals = torch.cat(val_parts, dim=0).view(B, T, -1)
+                topk_idx = torch.cat(idx_parts, dim=0).view(B, T, -1)
+                return topk_idx, topk_vals
 
-        out = teacher(input_ids)
+        try:
+            out = teacher(input_ids=input_ids, use_cache=False)
+        except TypeError:
+            out = teacher(input_ids)
         logits = out.logits if hasattr(out, "logits") else out
         k_eff = min(top_k, logits.shape[-1])
         topk_vals, topk_idx = torch.topk(logits, k=k_eff, dim=-1)
@@ -199,6 +319,18 @@ def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
         "--final-exit-only",
         action="store_true",
         help="Apply KD only to final loop exit instead of all loop exits",
+    )
+    p.add_argument(
+        "--min-loops",
+        type=int,
+        default=0,
+        help="Minimum loop count for variable-loop KD (0 = fixed model default_num_loops)",
+    )
+    p.add_argument(
+        "--max-loops",
+        type=int,
+        default=0,
+        help="Maximum loop count for variable-loop KD (0 = fixed model default_num_loops)",
     )
     p.add_argument("--ce-chunk-size", type=int, default=1024)
 
@@ -356,6 +488,16 @@ def train_kd(
     ckpt_mode = args.grad_checkpoint_mode
     if args.grad_checkpoint and ckpt_mode == "none":
         ckpt_mode = "full"
+
+    loop_min, loop_max = resolve_loop_range(cfg, args.min_loops, args.max_loops)
+    if cfg.is_looped:
+        prev_max_trained = (
+            cfg.max_trained_loops if cfg.max_trained_loops > 0 else cfg.default_num_loops
+        )
+        if loop_max > prev_max_trained:
+            cfg.max_trained_loops = loop_max
+            student.cfg.max_trained_loops = loop_max
+
     student.set_grad_checkpointing(ckpt_mode)
     student.set_sdpa_backend(args.sdpa_backend)
     student.set_fused_ops(not args.no_fused_ops)
@@ -428,8 +570,11 @@ def train_kd(
         and args.compile_mode in ("reduce-overhead", "max-autotune")
     )
     if use_cuda and not args.no_compile:
+        # Variable-loop training samples one R in [loop_min, loop_max] per optimizer step,
+        # producing at most (loop_max - loop_min + 1) unrolled static graphs.
+        needed_cache = max(32, (loop_max - loop_min + 1) * 4 + 16)
         torch._dynamo.config.cache_size_limit = max(
-            torch._dynamo.config.cache_size_limit, 32
+            torch._dynamo.config.cache_size_limit, needed_cache
         )
         student = torch.compile(student, mode=args.compile_mode)
 
@@ -493,7 +638,8 @@ def train_kd(
 
     print(
         f"[kd] variant={cfg.variant} teacher={args.teacher} top_k={args.top_k} "
-        f"T={args.temperature} alpha={args.alpha} steps={start_step}->{total_steps} "
+        f"T={args.temperature} alpha={args.alpha} loops={loop_min}..{loop_max} "
+        f"max_trained_loops={cfg.max_trained_loops} steps={start_step}->{total_steps} "
         f"device={device}",
         flush=True,
     )
@@ -517,6 +663,12 @@ def train_kd(
             accum_loss = torch.zeros((), dtype=torch.float32, device=device)
             accum_kl = torch.zeros((), dtype=torch.float32, device=device)
             accum_ce = torch.zeros((), dtype=torch.float32, device=device)
+            if cfg.is_looped:
+                step_num_loops: Optional[int] = (
+                    random.randint(loop_min, loop_max) if loop_max > loop_min else loop_min
+                )
+            else:
+                step_num_loops = None
 
             for _ in range(args.grad_accum):
                 x, y = prefetcher.next_batch()
@@ -533,7 +685,13 @@ def train_kd(
                     torch.compiler.cudagraph_mark_step_begin()
 
                 with autocast_ctx():
-                    out = student(x, targets=None, return_logits=False, return_exit_hiddens=True)
+                    out = student(
+                        x,
+                        targets=None,
+                        num_loops=step_num_loops,
+                        return_logits=False,
+                        return_exit_hiddens=True,
+                    )
                     h_exits = out.exit_hiddens
                     assert h_exits is not None and len(h_exits) >= 1
 
@@ -602,6 +760,7 @@ def train_kd(
                     "kd_loss": round(loss_val, 4),
                     "kl_loss": round(kl_val, 4),
                     "ce_loss": round(ce_val, 4),
+                    "num_loops": step_num_loops if step_num_loops is not None else 1,
                     "lr": cur_lr,
                     "tok_s": round(tok_s, 1),
                 }

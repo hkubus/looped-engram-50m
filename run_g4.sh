@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 # One-command Colab G4 (RTX PRO 6000 Blackwell, 96 GB VRAM) launcher for looped-engram-50m.
 # Pipeline: deps -> pull shards & eval bundle -> optional 3-way sanity ablation ->
-#           Phase 2 pretrain (WSD + Muon) -> Phase 3 online logit KD (Qwen3.6-35B-A3B) ->
-#           Stage 3 SFT (ChatML) -> 0-shot MC eval (R=2, 4, 6).
+#           Phase 2 pretrain (WSD + Muon) -> Phase 3 online logit KD (Qwen4-35B-A3B-FP8) ->
+#           Stage 3 SFT (ChatML) -> 0-shot MC eval (R=2, 4, 6, 8).
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -14,7 +14,7 @@ DATA_DIR="${DATA_DIR:-$SCRIPT_DIR/data/shards}"
 EVAL_DIR="${EVAL_DIR:-$SCRIPT_DIR/data/eval_bundle}"
 RUN_ROOT="${RUN_ROOT:-$SCRIPT_DIR/runs/g4}"
 VARIANT="${VARIANT:-looped_engram_50m}"
-TEACHER="${TEACHER:-Qwen/Qwen3.6-35B-A3B-FP8}"
+TEACHER="${TEACHER:-Qwen/Qwen4-35B-A3B-FP8}"
 TEACHER_DTYPE="${TEACHER_DTYPE:-bf16}"
 BACKUP_DIR="${BACKUP_DIR:-}"
 BACKUP_URL="${BACKUP_URL:-}"
@@ -29,10 +29,15 @@ KD_BS="${KD_BS:-8}"
 KD_GA="${KD_GA:-8}"
 KD_CKPT_MODE="${KD_CKPT_MODE:-mlp}"
 KD_CE_CHUNK_SIZE="${KD_CE_CHUNK_SIZE:-2048}"
+KD_MIN_LOOPS="${KD_MIN_LOOPS:-4}"
+KD_MAX_LOOPS="${KD_MAX_LOOPS:-8}"
 SFT_BS="${SFT_BS:-32}"
 SFT_GA="${SFT_GA:-2}"
 SFT_CKPT_MODE="${SFT_CKPT_MODE:-none}"
 SFT_CE_CHUNK_SIZE="${SFT_CE_CHUNK_SIZE:-16384}"
+SFT_MIN_LOOPS="${SFT_MIN_LOOPS:-4}"
+SFT_MAX_LOOPS="${SFT_MAX_LOOPS:-8}"
+EVAL_LOOPS="${EVAL_LOOPS:-2 4 6 8}"
 CKPT_MODE="${CKPT_MODE:-none}"
 COMPILE_MODE="${COMPILE_MODE:-default}"
 CE_BACKEND="${CE_BACKEND:-triton}"
@@ -62,7 +67,11 @@ Usage: ./run_g4.sh [options]
   --teacher-dtype DTYPE    bf16|fp8|int8 (default: $TEACHER_DTYPE)
   --pretrain-tokens N      Phase 2 token budget (default: $PRETRAIN_TOKENS)
   --kd-tokens N            Phase 3 KD token budget (default: $KD_TOKENS)
+  --kd-min-loops N         Phase 3 KD min loop count (default: $KD_MIN_LOOPS)
+  --kd-max-loops N         Phase 3 KD max loop count (default: $KD_MAX_LOOPS)
   --sft-tokens N           Stage 3 SFT token budget (default: $SFT_TOKENS)
+  --sft-min-loops N        Stage 3 SFT min loop count (default: $SFT_MIN_LOOPS)
+  --sft-max-loops N        Stage 3 SFT max loop count (default: $SFT_MAX_LOOPS)
   --backup-dir DIR         Optional local/Drive checkpoint mirror dir
   --backup-url URL         Optional HTTP PUT backup URL (e.g. copyparty)
   --fp8                    Enable Blackwell FP8 linear training (torchao.float8)
@@ -75,7 +84,7 @@ Usage: ./run_g4.sh [options]
   --skip-pretrain          Skip Phase 2 pretraining
   --skip-kd                Skip Phase 3 online logit KD
   --skip-sft               Skip Stage 3 SFT
-  --skip-eval              Skip final MC eval (R=2, 4, 6)
+  --skip-eval              Skip final MC eval (R=2, 4, 6, 8)
   -h, --help               Show this help
 EOF
 }
@@ -91,7 +100,11 @@ while [[ $# -gt 0 ]]; do
     --teacher-dtype) TEACHER_DTYPE="$2"; shift 2 ;;
     --pretrain-tokens) PRETRAIN_TOKENS="$2"; shift 2 ;;
     --kd-tokens) KD_TOKENS="$2"; shift 2 ;;
+    --kd-min-loops) KD_MIN_LOOPS="$2"; shift 2 ;;
+    --kd-max-loops) KD_MAX_LOOPS="$2"; shift 2 ;;
     --sft-tokens) SFT_TOKENS="$2"; shift 2 ;;
+    --sft-min-loops) SFT_MIN_LOOPS="$2"; shift 2 ;;
+    --sft-max-loops) SFT_MAX_LOOPS="$2"; shift 2 ;;
     --backup-dir) BACKUP_DIR="$2"; shift 2 ;;
     --backup-url) BACKUP_URL="$2"; shift 2 ;;
     --fp8) USE_FP8=1; shift ;;
@@ -146,12 +159,18 @@ if [[ "$SKIP_DEPS" -eq 0 ]]; then
   fi
   "$PYTHON" -c "import torch, datasets, numpy" 2>/dev/null || \
     pip install -q --upgrade torch datasets numpy
-  # Qwen3.6-35B-A3B-FP8 requires transformers>=5.3.0, accelerate, and kernels (+ triton on CUDA).
+  # Qwen3.6 / Qwen4 FP8 teachers require transformers>=5.3.0 (+ qwen4_moe for Qwen4), accelerate, and kernels.
   "$PYTHON" -c "
 import transformers
 parts = [int(x) for x in transformers.__version__.split('.')[:2] if x.isdigit()]
 assert len(parts) >= 2 and tuple(parts) >= (5, 3), transformers.__version__
 " 2>/dev/null || pip install -q --upgrade 'transformers>=5.3.0'
+  if [[ "$SKIP_KD" -eq 0 && "${TEACHER,,}" == *qwen4* ]]; then
+    if ! "$PYTHON" -c "from transformers.models.auto.configuration_auto import CONFIG_MAPPING; assert 'qwen4_moe' in CONFIG_MAPPING" 2>/dev/null; then
+      echo "[g4] transformers lacks qwen4_moe support; upgrading transformers..."
+      pip install -q --upgrade transformers || true
+    fi
+  fi
   "$PYTHON" -c "import accelerate, kernels" 2>/dev/null || \
     pip install -q --upgrade accelerate kernels
   "$PYTHON" -c "import liger_kernel" 2>/dev/null || \
@@ -357,10 +376,17 @@ if [[ ! -f "$KD_START_CKPT" ]]; then
   KD_START_CKPT="$PRETRAIN_DIR/ckpt_final.pt"
 fi
 
-# 5. Phase 3 online logit KD from Qwen 3.6
+# 5. Phase 3 online logit KD from Qwen4 / Qwen3.6
 KD_DIR="$RUN_ROOT/kd/$VARIANT"
 if [[ "$SKIP_KD" -eq 0 ]]; then
-  echo "[g4] running Phase 3 online logit KD from $TEACHER ($KD_TOKENS tokens)..."
+  if [[ "${TEACHER,,}" == *qwen4* ]]; then
+    if ! "$PYTHON" -c "from transformers.models.auto.configuration_auto import CONFIG_MAPPING; assert 'qwen4_moe' in CONFIG_MAPPING" 2>/dev/null; then
+      echo "[g4] ERROR: installed transformers lacks 'qwen4_moe' required by $TEACHER." >&2
+      echo "[g4] Run: pip install --upgrade transformers (or install latest main) before Stage 2 KD." >&2
+      exit 1
+    fi
+  fi
+  echo "[g4] running Phase 3 online logit KD from $TEACHER ($KD_TOKENS tokens, loops=$KD_MIN_LOOPS..$KD_MAX_LOOPS)..."
   "$PYTHON" train_kd.py \
     --student-ckpt "$KD_START_CKPT" \
     --teacher "$TEACHER" \
@@ -374,6 +400,8 @@ if [[ "$SKIP_KD" -eq 0 ]]; then
     --top-k 64 \
     --temperature 2.0 \
     --alpha 0.7 \
+    --min-loops "$KD_MIN_LOOPS" \
+    --max-loops "$KD_MAX_LOOPS" \
     --max-tokens "$KD_TOKENS" \
     --seq-len 2048 \
     --batch-size "$KD_BS" \
@@ -397,16 +425,18 @@ if [[ ! -f "$SFT_START_CKPT" ]]; then
   SFT_START_CKPT="$PRETRAIN_DIR/ckpt_final.pt"
 fi
 
-# 6. Stage 3 SFT (Qwen 3.6 ChatML + assistant-only masking + packing)
+# 6. Stage 3 SFT (Qwen ChatML + assistant-only masking + packing)
 SFT_DIR="$RUN_ROOT/sft/$VARIANT"
 if [[ "$SKIP_SFT" -eq 0 ]]; then
-  echo "[g4] running Stage 3 SFT ($SFT_TOKENS tokens)..."
+  echo "[g4] running Stage 3 SFT ($SFT_TOKENS tokens, loops=$SFT_MIN_LOOPS..$SFT_MAX_LOOPS)..."
   "$PYTHON" train_sft.py \
     --ckpt "$SFT_START_CKPT" \
     --out-dir "$SFT_DIR" \
     --optimizer adamw \
     --lr-schedule cosine \
     --lr 5e-5 \
+    --min-loops "$SFT_MIN_LOOPS" \
+    --max-loops "$SFT_MAX_LOOPS" \
     --max-tokens "$SFT_TOKENS" \
     --seq-len 2048 \
     --batch-size "$SFT_BS" \
@@ -428,14 +458,14 @@ if [[ ! -f "$EVAL_CKPT" ]]; then
   EVAL_CKPT="$SFT_START_CKPT"
 fi
 
-# 7. Final 0-shot MC eval at R=2, 4, 6
+# 7. Final 0-shot MC eval at R=2, 4, 6, 8
 if [[ "$SKIP_EVAL" -eq 0 ]]; then
   BUNDLE_ARGS=()
   if [[ -f "$EVAL_DIR/hellaswag.jsonl" ]]; then
     BUNDLE_ARGS=(--bundle-dir "$EVAL_DIR")
   fi
   mkdir -p "$RUN_ROOT/eval"
-  for r in 2 4 6; do
+  for r in $EVAL_LOOPS; do
     echo "[g4] evaluating $EVAL_CKPT at R=$r ..."
     "$PYTHON" eval_mc.py \
       --checkpoint "$EVAL_CKPT" \

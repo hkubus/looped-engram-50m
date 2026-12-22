@@ -29,7 +29,7 @@ from config import (
 )
 from data import CUDAStreamPrefetcher
 from fp8_utils import apply_fp8_training
-from model import build_model, count_parameters
+from model import build_model, count_parameters, resolve_loop_range
 from optim import build_optimizer, load_optimizer_state_compat
 from tokenizer_utils import load_qwen_tokenizer
 from train import (
@@ -450,6 +450,18 @@ def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
         default="full",
         choices=["full", "stochastic", "final_only"],
     )
+    p.add_argument(
+        "--min-loops",
+        type=int,
+        default=0,
+        help="Minimum loop count for variable-loop SFT (0 = fixed model default_num_loops)",
+    )
+    p.add_argument(
+        "--max-loops",
+        type=int,
+        default=0,
+        help="Maximum loop count for variable-loop SFT (0 = fixed model default_num_loops)",
+    )
     p.add_argument("--device", type=str, default="auto", choices=["auto", "cuda", "cpu"])
     p.add_argument("--log-every", type=int, default=10)
     p.add_argument("--save-every", type=int, default=250)
@@ -542,6 +554,16 @@ def train_sft(
     ckpt_mode = args.grad_checkpoint_mode
     if args.grad_checkpoint and ckpt_mode == "none":
         ckpt_mode = "full"
+
+    loop_min, loop_max = resolve_loop_range(cfg, args.min_loops, args.max_loops)
+    if cfg.is_looped:
+        prev_max_trained = (
+            cfg.max_trained_loops if cfg.max_trained_loops > 0 else cfg.default_num_loops
+        )
+        if loop_max > prev_max_trained:
+            cfg.max_trained_loops = loop_max
+            model.cfg.max_trained_loops = loop_max
+
     model.set_grad_checkpointing(ckpt_mode)
     model.set_sdpa_backend(args.sdpa_backend)
     model.set_fused_ops(not args.no_fused_ops)
@@ -604,8 +626,11 @@ def train_sft(
         and args.compile_mode in ("reduce-overhead", "max-autotune")
     )
     if use_cuda and not args.no_compile:
+        # Variable-loop training samples one R in [loop_min, loop_max] per optimizer step.
+        # Reserve enough Dynamo cache slots for all (R, aux_exit) pairs without thrashing.
+        needed_cache = max(32, (loop_max - loop_min + 1) * (loop_max + 2) + 16)
         torch._dynamo.config.cache_size_limit = max(
-            torch._dynamo.config.cache_size_limit, 32
+            torch._dynamo.config.cache_size_limit, needed_cache
         )
         model = torch.compile(model, mode=args.compile_mode)
 
@@ -636,7 +661,9 @@ def train_sft(
 
     print(
         f"[sft] variant={cfg.variant} steps={start_step}->{total_steps} "
-        f"seq_len={args.seq_len} ce_backend={args.ce_backend} ckpt={ckpt_mode} device={device}",
+        f"seq_len={args.seq_len} loops={loop_min}..{loop_max} "
+        f"max_trained_loops={cfg.max_trained_loops} ce_backend={args.ce_backend} "
+        f"ckpt={ckpt_mode} device={device}",
         flush=True,
     )
 
@@ -655,15 +682,22 @@ def train_sft(
 
             optimizer.zero_grad(set_to_none=True)
             accum_loss = torch.zeros((), dtype=torch.float32, device=device)
+            if cfg.is_looped:
+                step_num_loops: Optional[int] = (
+                    random.randint(loop_min, loop_max) if loop_max > loop_min else loop_min
+                )
+            else:
+                step_num_loops = None
 
             for micro_idx in range(args.grad_accum):
                 x, y = prefetcher.next_batch()
 
                 if cfg.is_looped:
+                    assert step_num_loops is not None
                     global_micro = (step - 1) * args.grad_accum + micro_idx
-                    if args.deep_supervision == "stochastic" and cfg.default_num_loops > 1:
+                    if args.deep_supervision == "stochastic" and step_num_loops > 1:
                         aux_exit = (
-                            (global_micro // 4) % (cfg.default_num_loops - 1)
+                            (global_micro // 4) % (step_num_loops - 1)
                             if (global_micro % 4 == 0)
                             else -1
                         )
@@ -680,6 +714,7 @@ def train_sft(
                         out = model(
                             x,
                             targets=y,
+                            num_loops=step_num_loops,
                             deep_supervision=args.deep_supervision,
                             aux_exit=aux_exit,
                         )
@@ -717,6 +752,7 @@ def train_sft(
                     "step": step,
                     "tokens_seen": tokens_seen,
                     "sft_loss": round(loss_val, 4),
+                    "num_loops": step_num_loops if step_num_loops is not None else 1,
                     "lr": cur_lr,
                     "tok_s": round(tok_s, 1),
                 }

@@ -975,6 +975,39 @@ def convert_state_dict_to_unfused(
     return out
 
 
+def resolve_loop_range(
+    cfg: ModelConfig,
+    min_loops: int = 0,
+    max_loops: int = 0,
+) -> tuple[int, int]:
+    """Resolve (min_loops, max_loops) training bounds against a ModelConfig.
+
+    When both are unset (<= 0), returns the fixed default `(cfg.default_num_loops, cfg.default_num_loops)`.
+    For non-looped models, returns `(1, 1)`.
+    """
+    if not cfg.is_looped:
+        return (1, 1)
+
+    lo = int(min_loops)
+    hi = int(max_loops)
+    if lo <= 0 and hi <= 0:
+        return (cfg.default_num_loops, cfg.default_num_loops)
+    if lo <= 0:
+        lo = min(cfg.default_num_loops, hi)
+    if hi <= 0:
+        hi = max(lo, cfg.default_num_loops)
+
+    if lo < 1:
+        raise ValueError(f"min_loops must be >= 1, got {lo}")
+    if hi < lo:
+        raise ValueError(f"max_loops ({hi}) must be >= min_loops ({lo})")
+    if hi > cfg.max_loops:
+        raise ValueError(
+            f"max_loops ({hi}) exceeds model capacity cfg.max_loops ({cfg.max_loops})"
+        )
+    return (lo, hi)
+
+
 def build_model(
     variant_or_cfg: str | ModelConfig,
     canon_table: Optional[torch.Tensor] = None,

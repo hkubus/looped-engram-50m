@@ -228,13 +228,16 @@ def test_p0_3_muon_safe_defaults_step_rms_and_wd_halflife():
 def test_p0_4_kd_defaults_and_fp8_warning(capsys):
     """KD defaults must use native FP8 teacher & safe batch_size=4, grad_accum=16."""
     args = kd_parse_args([])
-    assert args.teacher == DEFAULT_KD_TEACHER == "Qwen/Qwen3.6-35B-A3B-FP8"
+    assert args.teacher == DEFAULT_KD_TEACHER == "Qwen/Qwen4-35B-A3B-FP8"
     assert args.batch_size == 4
     assert args.grad_accum == 16
 
     # Passing --teacher-dtype fp8 on a non-FP8 repo must emit a clear warning
     dummy = nn.Linear(4, 4)
-    with patch("transformers.AutoModelForCausalLM.from_pretrained", return_value=dummy):
+    with (
+        patch("transformers.AutoConfig.from_pretrained", side_effect=OSError("offline")),
+        patch("transformers.AutoModelForCausalLM.from_pretrained", return_value=dummy),
+    ):
         load_teacher_model("Qwen/Qwen3.6-35B-A3B", "fp8", torch.device("cpu"))
     captured = capsys.readouterr()
     assert "native FP8" in captured.out or "MoE" in captured.out
