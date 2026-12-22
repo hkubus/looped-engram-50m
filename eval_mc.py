@@ -19,9 +19,9 @@ from typing import Optional
 import torch
 import torch.nn.functional as F
 
-from config import ModelConfig
+from config import ModelConfig, get_preset_config
 from model import build_model, count_parameters
-from tokenizer_utils import load_qwen_tokenizer
+from tokenizer_utils import build_canonicalization_table, load_qwen_tokenizer
 
 
 @dataclass
@@ -61,18 +61,26 @@ def load_mc_task_from_bundle(
 
     items: list[MCItem] = []
     with jsonl_path.open("r", encoding="utf-8") as f:
-        for line in f:
+        for lineno, line in enumerate(f, start=1):
             line = line.strip()
             if not line:
                 continue
-            row = json.loads(line)
-            items.append(
-                MCItem(
-                    context=str(row["context"]),
-                    choices=[str(c) for c in row["choices"]],
-                    label=int(row["label"]),
+            try:
+                row = json.loads(line)
+            except json.JSONDecodeError as err:
+                raise ValueError(f"Malformed JSON in {jsonl_path}:{lineno}: {err}") from err
+            choices = [str(c) for c in row.get("choices", [])]
+            if not choices:
+                raise ValueError(f"{jsonl_path}:{lineno}: empty 'choices' list")
+            label = int(row["label"])
+            if not (0 <= label < len(choices)):
+                raise ValueError(
+                    f"{jsonl_path}:{lineno}: label {label} out of range [0, {len(choices)})"
                 )
-            )
+            ctx_str = str(row["context"])
+            if task == "winogrande" and "<<<OPT>>>" not in ctx_str:
+                raise ValueError(f"{jsonl_path}:{lineno}: winogrande context missing '<<<OPT>>>'")
+            items.append(MCItem(context=ctx_str, choices=choices, label=label))
             if limit and len(items) >= limit:
                 break
     return items
@@ -180,8 +188,9 @@ def score_completion(
     ctx_ids = tokenizer.encode(context, add_special_tokens=False)
     full_ids = tokenizer.encode(context + completion, add_special_tokens=False)
 
-    # Fallback if BPE merges across boundary shorten full_ids <= ctx_ids.
-    if len(full_ids) <= len(ctx_ids):
+    # Fallback whenever a BPE merge crosses the context/completion boundary
+    # (not only when len(full_ids) <= len(ctx_ids)), preventing off-by-one scoring.
+    if full_ids[: len(ctx_ids)] != ctx_ids:
         comp_ids = tokenizer.encode(completion, add_special_tokens=False)
         full_ids = ctx_ids + comp_ids
     start_idx = len(ctx_ids)
@@ -334,12 +343,19 @@ def main(argv: Optional[list[str]] = None) -> dict:
 
     if args.checkpoint:
         model, cfg = load_model_from_checkpoint(Path(args.checkpoint), device)
+        tokenizer = load_qwen_tokenizer(cfg.tokenizer_name)
     else:
-        model = build_model(args.variant)
-        cfg = model.cfg
+        cfg = get_preset_config(args.variant)
+        tokenizer = load_qwen_tokenizer(cfg.tokenizer_name)
+        canon_table = None
+        if cfg.use_engram:
+            canon_table, _ = build_canonicalization_table(
+                vocab_size=cfg.vocab_size,
+                tokenizer_name=cfg.tokenizer_name,
+                tokenizer=tokenizer,
+            )
+        model = build_model(cfg, canon_table=canon_table, load_canon_from_tokenizer=False)
         model.to(device).eval()
-
-    tokenizer = load_qwen_tokenizer(cfg.tokenizer_name)
     num_loops = args.num_loops if args.num_loops > 0 else None
     tasks = [t.strip() for t in args.tasks.split(",") if t.strip()]
     limit = args.limit if args.limit > 0 else None

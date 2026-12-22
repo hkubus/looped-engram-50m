@@ -3,7 +3,10 @@
 from __future__ import annotations
 
 import hashlib
+import os
 import unicodedata
+import uuid
+import warnings
 from pathlib import Path
 from typing import Optional
 
@@ -35,17 +38,19 @@ def load_qwen_tokenizer(
         candidates.append(fallback_name)
 
     last_err: Optional[Exception] = None
+    # Pass 1: try local cache for all candidates before hitting the network.
     for name in candidates:
         try:
             return AutoTokenizer.from_pretrained(name, local_files_only=True)
         except Exception as err:
             last_err = err
-            if local_files_only:
-                continue
+    if not local_files_only:
+        # Pass 2: online download fallback.
+        for name in candidates:
             try:
                 return AutoTokenizer.from_pretrained(name, local_files_only=False)
-            except Exception as err2:
-                last_err = err2
+            except Exception as err:
+                last_err = err
     assert last_err is not None
     raise last_err
 
@@ -74,57 +79,94 @@ def build_canonicalization_table(
     """
     cache_path: Optional[Path] = None
     if use_cache and cache_dir is not None:
-        key = hashlib.sha256(f"{tokenizer_name}:{vocab_size}:v1".encode("utf-8")).hexdigest()[:12]
+        fp_parts = [f"{tokenizer_name}:{vocab_size}:v1"]
+        if tokenizer is not None:
+            special_sig = sorted(set(getattr(tokenizer, "all_special_ids", []) or []))
+            fp_parts.append(f"len={len(tokenizer)}:sp={special_sig[:32]}")
+        key = hashlib.sha256("|".join(fp_parts).encode("utf-8")).hexdigest()[:12]
         cache_path = Path(cache_dir) / f"canon_table_{key}.pt"
         if cache_path.exists():
-            payload = torch.load(cache_path, map_location="cpu", weights_only=True)
-            table = payload["table"]
-            num_canon = int(payload["num_canonical"])
-            if table.shape == (vocab_size,):
-                return table, num_canon
+            try:
+                payload = torch.load(cache_path, map_location="cpu", weights_only=True)
+                table = payload["table"]
+                num_canon = int(payload["num_canonical"])
+                if (
+                    isinstance(table, torch.Tensor)
+                    and table.shape == (vocab_size,)
+                    and table.dtype == torch.int64
+                    and num_canon >= 2
+                    and (vocab_size == 0 or int(table.max().item()) < num_canon)
+                ):
+                    return table, num_canon
+            except Exception as err:
+                warnings.warn(
+                    f"Ignoring corrupt canonicalization cache {cache_path}: {err}",
+                    RuntimeWarning,
+                    stacklevel=2,
+                )
 
     if tokenizer is None:
         tokenizer = load_qwen_tokenizer(tokenizer_name)
 
     special_ids = set(getattr(tokenizer, "all_special_ids", []) or [])
+    if len(tokenizer) > vocab_size:
+        warnings.warn(
+            f"Tokenizer length ({len(tokenizer)}) exceeds vocab_size ({vocab_size}); "
+            f"ids >= {vocab_size} will not be canonicalized.",
+            RuntimeWarning,
+            stacklevel=2,
+        )
     tok_len = min(len(tokenizer), vocab_size)
 
     table = torch.zeros(vocab_size, dtype=torch.int64)
     str_to_cid: dict[str, int] = {}
     next_cid = 2  # 0 = pad/unused, 1 = empty/whitespace
 
-    # Decode each token id deterministically using batch_decode (fast Rust backend).
-    decoded_all = tokenizer.batch_decode(
-        [[tid] for tid in range(tok_len)],
-        skip_special_tokens=False,
-        clean_up_tokenization_spaces=False,
-    )
-    for tid, decoded in enumerate(decoded_all):
-        if tid in special_ids:
-            key_str = f"<SPECIAL:{tid}>"
-            cid = str_to_cid.get(key_str)
-            if cid is None:
-                cid = next_cid
-                str_to_cid[key_str] = cid
-                next_cid += 1
-            table[tid] = cid
-            continue
+    # Decode in chunks using batch_decode (fast Rust backend without huge single-call lists).
+    decode_chunk = 4096
+    for chunk_start in range(0, tok_len, decode_chunk):
+        chunk_end = min(chunk_start + decode_chunk, tok_len)
+        decoded_chunk = tokenizer.batch_decode(
+            [[tid] for tid in range(chunk_start, chunk_end)],
+            skip_special_tokens=False,
+            clean_up_tokenization_spaces=False,
+        )
+        for offset, decoded in enumerate(decoded_chunk):
+            tid = chunk_start + offset
+            if tid in special_ids:
+                key_str = f"<SPECIAL:{tid}>"
+                cid = str_to_cid.get(key_str)
+                if cid is None:
+                    cid = next_cid
+                    str_to_cid[key_str] = cid
+                    next_cid += 1
+                table[tid] = cid
+                continue
 
-        norm = canonicalize_text(decoded)
-        if not norm:
-            table[tid] = 1
-        else:
-            cid = str_to_cid.get(norm)
-            if cid is None:
-                cid = next_cid
-                str_to_cid[norm] = cid
-                next_cid += 1
-            table[tid] = cid
+            norm = canonicalize_text(decoded)
+            if not norm or all(unicodedata.category(ch) in ("Cf", "Zs", "Zl", "Zp") for ch in norm):
+                table[tid] = 1
+            else:
+                cid = str_to_cid.get(norm)
+                if cid is None:
+                    cid = next_cid
+                    str_to_cid[norm] = cid
+                    next_cid += 1
+                table[tid] = cid
 
     num_canonical = next_cid
 
     if cache_path is not None:
         cache_path.parent.mkdir(parents=True, exist_ok=True)
-        torch.save({"table": table, "num_canonical": num_canonical}, cache_path)
+        tmp_path = cache_path.with_suffix(f".{os.getpid()}.{uuid.uuid4().hex[:8]}.tmp")
+        try:
+            torch.save({"table": table, "num_canonical": num_canonical}, tmp_path)
+            os.replace(tmp_path, cache_path)
+        finally:
+            if tmp_path.exists():
+                try:
+                    tmp_path.unlink()
+                except OSError:
+                    pass
 
     return table, num_canonical

@@ -12,6 +12,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 import math
 from typing import Any, Optional
+import warnings
 
 import torch
 import torch.nn as nn
@@ -63,25 +64,45 @@ class RotaryEmbedding(nn.Module):
         self.theta = theta
         inv_freq = 1.0 / (theta ** (torch.arange(0, head_dim, 2, dtype=torch.float32) / head_dim))
         self.register_buffer("inv_freq", inv_freq, persistent=False)
+        self.register_buffer("cos_cached", torch.empty(0), persistent=False)
+        self.register_buffer("sin_cached", torch.empty(0), persistent=False)
+        self._cached_len = 0
+        self._typed_cache_key: Optional[tuple[torch.dtype, torch.device, int]] = None
+        self._cos_typed: Optional[torch.Tensor] = None
+        self._sin_typed: Optional[torch.Tensor] = None
         self._build_cache(max_seq_len)
 
     def _build_cache(self, seq_len: int) -> None:
-        t = torch.arange(seq_len, device=self.inv_freq.device, dtype=torch.float32)
+        alloc_len = max(int(seq_len), int(self._cached_len * 1.5)) if self._cached_len > 0 else int(seq_len)
+        t = torch.arange(alloc_len, device=self.inv_freq.device, dtype=torch.float32)
         freqs = torch.outer(t, self.inv_freq)  # (T, head_dim // 2)
         # BTHD broadcast layout (1, T, 1, head_dim // 2) so RoPE runs before transpose(1, 2)
         # and Q/K/V enter SDPA with identical BTHD-transposed strides.
         cos = freqs.cos()[None, :, None, :]
         sin = freqs.sin()[None, :, None, :]
-        self.register_buffer("cos_cached", cos, persistent=False)
-        self.register_buffer("sin_cached", sin, persistent=False)
-        self._cached_len = seq_len
+        self._buffers["cos_cached"] = cos
+        self._buffers["sin_cached"] = sin
+        self._cached_len = alloc_len
+        self._typed_cache_key = None
+        self._cos_typed = None
+        self._sin_typed = None
 
     def forward(self, seq_len: int, dtype: torch.dtype) -> tuple[torch.Tensor, torch.Tensor]:
         if seq_len > self._cached_len:
             self._build_cache(seq_len)
+        if dtype == self.cos_cached.dtype:
+            return (
+                self.cos_cached[:, :seq_len, :, :],
+                self.sin_cached[:, :seq_len, :, :],
+            )
+        key = (dtype, self.cos_cached.device, self._cached_len)
+        if self._typed_cache_key != key or self._cos_typed is None or self._sin_typed is None:
+            self._cos_typed = self.cos_cached.to(dtype=dtype)
+            self._sin_typed = self.sin_cached.to(dtype=dtype)
+            self._typed_cache_key = key
         return (
-            self.cos_cached[:, :seq_len, :, :].to(dtype=dtype),
-            self.sin_cached[:, :seq_len, :, :].to(dtype=dtype),
+            self._cos_typed[:, :seq_len, :, :],
+            self._sin_typed[:, :seq_len, :, :],
         )
 
 
@@ -117,7 +138,17 @@ def _run_sdpa(
     }
     if sdpa_backend not in backend_map:
         raise ValueError(f"Unknown sdpa_backend {sdpa_backend!r}")
-    with sdpa_kernel(backend_map[sdpa_backend]):
+    try:
+        with sdpa_kernel(backend_map[sdpa_backend]):
+            return F.scaled_dot_product_attention(
+                q, k, v, is_causal=True, enable_gqa=enable_gqa
+            )
+    except RuntimeError as err:
+        warnings.warn(
+            f"SDPA backend {sdpa_backend!r} failed ({err}); falling back to auto.",
+            RuntimeWarning,
+            stacklevel=2,
+        )
         return F.scaled_dot_product_attention(
             q, k, v, is_causal=True, enable_gqa=enable_gqa
         )
@@ -131,6 +162,10 @@ class GQAAttention(nn.Module):
         self.dim = cfg.dim
         self.n_heads = cfg.n_heads
         self.n_kv_heads = cfg.n_kv_heads
+        if self.n_heads % self.n_kv_heads != 0:
+            raise ValueError(
+                f"n_heads ({self.n_heads}) must be divisible by n_kv_heads ({self.n_kv_heads})"
+            )
         self.head_dim = cfg.head_dim
         self.n_rep = self.n_heads // self.n_kv_heads
         self.q_dim = self.n_heads * self.head_dim
@@ -156,12 +191,16 @@ class GQAAttention(nn.Module):
         error_msgs,
     ) -> None:
         # Seamlessly load legacy unfused (q_proj, k_proj, v_proj) checkpoints.
+        # PyTorch's load_state_dict() shallow-copies state_dict before descending so
+        # _load_from_state_dict can rewrite keys in-place for child modules.
         qkv_k = prefix + "qkv_proj.weight"
         qk, kk, vk = prefix + "q_proj.weight", prefix + "k_proj.weight", prefix + "v_proj.weight"
         if qkv_k not in state_dict and qk in state_dict and kk in state_dict and vk in state_dict:
-            state_dict[qkv_k] = torch.cat(
-                (state_dict.pop(qk), state_dict.pop(kk), state_dict.pop(vk)), dim=0
-            )
+            wq, wk, wv = state_dict[qk], state_dict[kk], state_dict[vk]
+            if wq.ndim == 2 and wk.ndim == 2 and wv.ndim == 2 and wq.shape[1] == wk.shape[1] == wv.shape[1]:
+                state_dict[qkv_k] = torch.cat(
+                    (state_dict.pop(qk), state_dict.pop(kk), state_dict.pop(vk)), dim=0
+                )
         super()._load_from_state_dict(
             state_dict, prefix, local_metadata, strict, missing_keys, unexpected_keys, error_msgs
         )
@@ -201,7 +240,7 @@ class GQAAttention(nn.Module):
         out = _run_sdpa(
             q, k, v, enable_gqa=(self.n_rep > 1), sdpa_backend=self.sdpa_backend
         )
-        out = out.transpose(1, 2).contiguous().view(B, T, self.dim)
+        out = out.transpose(1, 2).contiguous().view(B, T, self.q_dim)
         return self.o_proj(out)
 
 
@@ -230,7 +269,9 @@ class SwiGLU(nn.Module):
         gu_k = prefix + "gate_up_proj.weight"
         gk, uk = prefix + "gate_proj.weight", prefix + "up_proj.weight"
         if gu_k not in state_dict and gk in state_dict and uk in state_dict:
-            state_dict[gu_k] = torch.cat((state_dict.pop(gk), state_dict.pop(uk)), dim=0)
+            wg, wu = state_dict[gk], state_dict[uk]
+            if wg.ndim == 2 and wu.ndim == 2 and wg.shape[1] == wu.shape[1]:
+                state_dict[gu_k] = torch.cat((state_dict.pop(gk), state_dict.pop(uk)), dim=0)
         super()._load_from_state_dict(
             state_dict, prefix, local_metadata, strict, missing_keys, unexpected_keys, error_msgs
         )
@@ -382,7 +423,7 @@ class PreludeGate(nn.Module):
             )
         else:
             g = torch.sigmoid(self.gate_proj(torch.cat([h_n, p_normed], dim=-1)))
-        return (1.0 - g) * h_in + g * h_prelude
+        return torch.lerp(h_in, h_prelude, g)
 
     def forward(self, h: torch.Tensor, h_prelude: torch.Tensor) -> torch.Tensor:
         p_n, p_logit = self.precompute_prelude(h_prelude)
@@ -493,33 +534,6 @@ class BaseFactorizedLM(nn.Module):
             if isinstance(mod, (GQAAttention, SwiGLU, TransformerBlock, EngramGate)):
                 mod.use_fused_ops = bool(enabled)
 
-    def _run_block(
-        self,
-        block: TransformerBlock,
-        x: torch.Tensor,
-        cos: torch.Tensor,
-        sin: torch.Tensor,
-        attn_scale: Optional[torch.Tensor] = None,
-        ffn_scale: Optional[torch.Tensor] = None,
-        block_idx: int = 0,
-    ) -> torch.Tensor:
-        mode = self.grad_checkpoint_mode
-        if self.training and mode != "none":
-            if mode == "full" or (mode == "every2" and (block_idx % 2 == 1)):
-                return checkpoint(
-                    block, x, cos, sin, attn_scale, ffn_scale, use_reentrant=False
-                )
-            if mode == "mlp":
-                return block(
-                    x,
-                    cos,
-                    sin,
-                    attn_scale=attn_scale,
-                    ffn_scale=ffn_scale,
-                    checkpoint_mlp=True,
-                )
-        return block(x, cos, sin, attn_scale=attn_scale, ffn_scale=ffn_scale)
-
     def _run_block_residual(
         self,
         block: TransformerBlock,
@@ -534,7 +548,19 @@ class BaseFactorizedLM(nn.Module):
         mode = self.grad_checkpoint_mode
         if self.training and (mode == "full" or (mode == "every2" and (block_idx % 2 == 1))):
             x = hidden if residual is None else (hidden + residual)
-            return checkpoint(block, x, cos, sin, attn_scale, ffn_scale, use_reentrant=False), None
+            return (
+                checkpoint(
+                    block,
+                    x,
+                    cos,
+                    sin,
+                    attn_scale,
+                    ffn_scale,
+                    use_reentrant=False,
+                    preserve_rng_state=False,
+                ),
+                None,
+            )
         return block.forward_residual(
             hidden,
             residual,
@@ -561,6 +587,8 @@ class PlainTransformer(BaseFactorizedLM):
         num_loops: Optional[int] = None,  # ignored for plain_50m; kept for uniform API
         return_logits: Optional[bool] = None,
         return_exit_hiddens: bool = False,
+        deep_supervision: str = "full",  # ignored for plain_50m; kept for uniform API
+        aux_exit: int | torch.Tensor = -1,  # ignored for plain_50m; kept for uniform API
     ) -> ModelOutput:
         _, T = input_ids.shape
         h = self.embed_tokens(input_ids)
@@ -678,12 +706,6 @@ class LoopedTransformer(BaseFactorizedLM):
             raw = [2.0 ** i for i in range(num_loops)]
         total = sum(raw)
         return [w / total for w in raw]
-
-    def _run_coda(
-        self, h: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor
-    ) -> torch.Tensor:
-        h_c, res_c = self._run_coda_residual(h, None, cos, sin)
-        return h_c if res_c is None else (h_c + res_c)
 
     def _run_coda_residual(
         self,
@@ -872,7 +894,10 @@ class LoopedTransformer(BaseFactorizedLM):
                 aux_hidden_selected, None, cos, sin
             )
             h_emb_aux = self.project_emb_residual(h_exit_aux, res_exit_aux)
-            pending_ce.insert(0, (0.3, h_emb_aux, False))
+            # Zero out loss/grad cleanly when tensor aux_exit is out of [0, R - 2] (e.g. -1)
+            # without any CPU-GPU sync or graph break.
+            aux_valid_w = ((aux_exit >= 0) & (aux_exit < R - 1)).to(dtype=torch.float32) * 0.3
+            pending_ce.insert(0, (aux_valid_w, h_emb_aux, False))
 
         # Pair pending exits to stream the 30.3 MiB vocab weight matrix ONCE per pair.
         ce_backend = getattr(self.cfg, "ce_backend", "auto")
@@ -951,20 +976,45 @@ def convert_state_dict_to_fused(
                 out[gu_k] = torch.cat((out.pop(k), out.pop(uk)), dim=0)
 
     # Fuse legacy 8-table Engram embeddings (tables_2gram.*, tables_3gram.*) -> table.weight
-    if "engram_table.table.weight" not in out:
+    # Prefix-agnostic so DDP `module.` and torch.compile `_orig_mod.` wrappers work symmetrically.
+    eng_prefixes: set[str] = set()
+    for k in out:
+        for marker in ("engram_table.tables_2gram.", "engram_table.tables_3gram."):
+            idx = k.find(marker)
+            if idx != -1 and k.endswith(".weight"):
+                eng_prefixes.add(k[:idx])
+    for ep in sorted(eng_prefixes):
+        fused_k = f"{ep}engram_table.table.weight"
+        p2 = f"{ep}engram_table.tables_2gram."
+        p3 = f"{ep}engram_table.tables_3gram."
         t2_keys = sorted(
-            (k for k in out if k.startswith("engram_table.tables_2gram.") and k.endswith(".weight")),
-            key=lambda s: int(s.split(".")[2]),
+            (
+                k
+                for k in out
+                if k.startswith(p2)
+                and k.endswith(".weight")
+                and k[len(p2) : -len(".weight")].isdigit()
+            ),
+            key=lambda s: int(s[len(p2) : -len(".weight")]),
         )
         t3_keys = sorted(
-            (k for k in out if k.startswith("engram_table.tables_3gram.") and k.endswith(".weight")),
-            key=lambda s: int(s.split(".")[2]),
+            (
+                k
+                for k in out
+                if k.startswith(p3)
+                and k.endswith(".weight")
+                and k[len(p3) : -len(".weight")].isdigit()
+            ),
+            key=lambda s: int(s[len(p3) : -len(".weight")]),
         )
         legacy_eng = t2_keys + t3_keys
-        if legacy_eng:
-            out["engram_table.table.weight"] = torch.cat(
-                [out.pop(k) for k in legacy_eng], dim=0
-            )
+        if not legacy_eng:
+            continue
+        if fused_k in out:
+            for k in legacy_eng:
+                out.pop(k, None)
+        else:
+            out[fused_k] = torch.cat([out.pop(k) for k in legacy_eng], dim=0)
     return out
 
 
@@ -992,15 +1042,21 @@ def convert_state_dict_to_unfused(
             out[prefix + "gate_proj.weight"] = w_g.contiguous()
             out[prefix + "up_proj.weight"] = w_u.contiguous()
 
-    if "engram_table.table.weight" in out and cfg.use_engram:
-        w_tbl = out.pop("engram_table.table.weight")
-        sizes = list(cfg.engram_2gram_primes) + list(cfg.engram_3gram_primes)
-        chunks = w_tbl.split(sizes, dim=0)
-        n2 = len(cfg.engram_2gram_primes)
-        for i in range(n2):
-            out[f"engram_table.tables_2gram.{i}.weight"] = chunks[i].contiguous()
-        for j in range(len(cfg.engram_3gram_primes)):
-            out[f"engram_table.tables_3gram.{j}.weight"] = chunks[n2 + j].contiguous()
+    for k in list(out.keys()):
+        if k == "engram_table.table.weight" or k.endswith(".engram_table.table.weight"):
+            ep = k[: -len("engram_table.table.weight")]
+            w_tbl = out.pop(k)
+            sizes = list(cfg.engram_2gram_primes) + list(cfg.engram_3gram_primes)
+            if sum(sizes) != w_tbl.shape[0]:
+                raise ValueError(
+                    f"Cannot unfuse {k}: sum(engram primes)={sum(sizes)} != rows={w_tbl.shape[0]}"
+                )
+            chunks = w_tbl.split(sizes, dim=0)
+            n2 = len(cfg.engram_2gram_primes)
+            for i in range(n2):
+                out[f"{ep}engram_table.tables_2gram.{i}.weight"] = chunks[i].contiguous()
+            for j in range(len(cfg.engram_3gram_primes)):
+                out[f"{ep}engram_table.tables_3gram.{j}.weight"] = chunks[n2 + j].contiguous()
     return out
 
 

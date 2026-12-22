@@ -10,6 +10,7 @@ from __future__ import annotations
 
 from typing import Any
 
+import torch
 import torch.nn as nn
 
 VALID_FP8_RECIPES = ("tensorwise", "rowwise")
@@ -29,6 +30,8 @@ def should_convert_to_fp8(
 ) -> bool:
     """Return True if `mod` at `fqn` should be converted to Float8Linear."""
     if not isinstance(mod, nn.Linear):
+        return False
+    if not getattr(mod.weight, "requires_grad", True):
         return False
     if mod.in_features % 16 != 0 or mod.out_features % 16 != 0:
         return False
@@ -97,12 +100,22 @@ def _build_float8_config(recipe: str):
     # Fallback for older torchao builds without from_recipe_name
     from torchao.float8.config import CastConfig, ScalingGranularity
 
-    axis = CastConfig(scaling_granularity=ScalingGranularity.AXISWISE)
-    return Float8LinearConfig(
+    axis_kw: dict[str, Any] = {"scaling_granularity": ScalingGranularity.AXISWISE}
+    if hasattr(torch, "float8_e4m3fn"):
+        axis_kw["target_dtype"] = torch.float8_e4m3fn
+    try:
+        axis = CastConfig(**axis_kw)
+    except TypeError:
+        axis = CastConfig(scaling_granularity=ScalingGranularity.AXISWISE)
+    cfg_kw: dict[str, Any] = dict(
         cast_config_input=axis,
         cast_config_weight=axis,
         cast_config_grad_output=axis,
     )
+    try:
+        return Float8LinearConfig(**cfg_kw, round_scales_to_power_of_2=True)
+    except TypeError:
+        return Float8LinearConfig(**cfg_kw)
 
 
 def apply_fp8_training(
@@ -119,6 +132,14 @@ def apply_fp8_training(
         raise ValueError(
             f"Unknown FP8 recipe {recipe!r}. Expected one of {VALID_FP8_RECIPES}."
         )
+    has_cuda_param = any(p.is_cuda for p in model.parameters())
+    if has_cuda_param:
+        cap = torch.cuda.get_device_capability()
+        if cap < (8, 9):
+            raise RuntimeError(
+                f"--fp8 requires CUDA compute capability >= 8.9 (Ada/Hopper/Blackwell), "
+                f"got sm_{cap[0]}{cap[1]}"
+            )
     try:
         from torchao.float8 import convert_to_float8_training
     except Exception as err:

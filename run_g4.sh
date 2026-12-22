@@ -5,8 +5,9 @@
 #           Stage 3 SFT (ChatML) -> 0-shot MC eval (R=2, 4, 6, 8).
 set -euo pipefail
 
-SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+SCRIPT_DIR="$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")" && pwd)"
 cd "$SCRIPT_DIR"
+export PYTORCH_CUDA_ALLOC_CONF="${PYTORCH_CUDA_ALLOC_CONF:-expandable_segments:True}"
 
 # Configurable defaults (override via env vars or CLI flags)
 CP_BASE_URL="${CP_BASE_URL:-}"
@@ -25,16 +26,16 @@ KD_TOKENS="${KD_TOKENS:-2000000000}"
 SFT_TOKENS="${SFT_TOKENS:-200000000}"
 PRETRAIN_BS="${PRETRAIN_BS:-64}"
 PRETRAIN_GA="${PRETRAIN_GA:-2}"
-KD_BS="${KD_BS:-8}"
-KD_GA="${KD_GA:-8}"
-KD_CKPT_MODE="${KD_CKPT_MODE:-mlp}"
+KD_BS="${KD_BS:-16}"
+KD_GA="${KD_GA:-4}"
+KD_CKPT_MODE="${KD_CKPT_MODE:-none}"
 KD_CE_CHUNK_SIZE="${KD_CE_CHUNK_SIZE:-1024}"
 KD_TEACHER_CHUNK_SIZE="${KD_TEACHER_CHUNK_SIZE:-1024}"
 KD_TEACHER_ATTN_IMPL="${KD_TEACHER_ATTN_IMPL:-sdpa}"
 KD_MIN_LOOPS="${KD_MIN_LOOPS:-4}"
 KD_MAX_LOOPS="${KD_MAX_LOOPS:-8}"
-SFT_BS="${SFT_BS:-16}"
-SFT_GA="${SFT_GA:-4}"
+SFT_BS="${SFT_BS:-32}"
+SFT_GA="${SFT_GA:-2}"
 SFT_CKPT_MODE="${SFT_CKPT_MODE:-none}"
 SFT_CE_CHUNK_SIZE="${SFT_CE_CHUNK_SIZE:-16384}"
 SFT_DEEP_SUPERVISION="${SFT_DEEP_SUPERVISION:-stochastic}"
@@ -92,28 +93,36 @@ Usage: ./run_g4.sh [options]
 EOF
 }
 
+require_arg() {
+  if [[ "$#" -lt 2 || -z "${2:-}" ]]; then
+    echo "Option $1 requires a value" >&2
+    usage
+    exit 1
+  fi
+}
+
 while [[ $# -gt 0 ]]; do
   case "$1" in
-    --cp-base-url) CP_BASE_URL="$2"; shift 2 ;;
-    --data-dir) DATA_DIR="$2"; shift 2 ;;
-    --eval-dir) EVAL_DIR="$2"; shift 2 ;;
-    --run-root) RUN_ROOT="$2"; shift 2 ;;
-    --variant) VARIANT="$2"; shift 2 ;;
-    --teacher) TEACHER="$2"; shift 2 ;;
-    --teacher-dtype) TEACHER_DTYPE="$2"; shift 2 ;;
-    --pretrain-tokens) PRETRAIN_TOKENS="$2"; shift 2 ;;
-    --kd-tokens) KD_TOKENS="$2"; shift 2 ;;
-    --kd-min-loops) KD_MIN_LOOPS="$2"; shift 2 ;;
-    --kd-max-loops) KD_MAX_LOOPS="$2"; shift 2 ;;
-    --sft-tokens) SFT_TOKENS="$2"; shift 2 ;;
-    --sft-min-loops) SFT_MIN_LOOPS="$2"; shift 2 ;;
-    --sft-max-loops) SFT_MAX_LOOPS="$2"; shift 2 ;;
-    --backup-dir) BACKUP_DIR="$2"; shift 2 ;;
-    --backup-url) BACKUP_URL="$2"; shift 2 ;;
+    --cp-base-url) require_arg "$@"; CP_BASE_URL="$2"; shift 2 ;;
+    --data-dir) require_arg "$@"; DATA_DIR="$2"; shift 2 ;;
+    --eval-dir) require_arg "$@"; EVAL_DIR="$2"; shift 2 ;;
+    --run-root) require_arg "$@"; RUN_ROOT="$2"; shift 2 ;;
+    --variant) require_arg "$@"; VARIANT="$2"; shift 2 ;;
+    --teacher) require_arg "$@"; TEACHER="$2"; shift 2 ;;
+    --teacher-dtype) require_arg "$@"; TEACHER_DTYPE="$2"; shift 2 ;;
+    --pretrain-tokens) require_arg "$@"; PRETRAIN_TOKENS="$2"; shift 2 ;;
+    --kd-tokens) require_arg "$@"; KD_TOKENS="$2"; shift 2 ;;
+    --kd-min-loops) require_arg "$@"; KD_MIN_LOOPS="$2"; shift 2 ;;
+    --kd-max-loops) require_arg "$@"; KD_MAX_LOOPS="$2"; shift 2 ;;
+    --sft-tokens) require_arg "$@"; SFT_TOKENS="$2"; shift 2 ;;
+    --sft-min-loops) require_arg "$@"; SFT_MIN_LOOPS="$2"; shift 2 ;;
+    --sft-max-loops) require_arg "$@"; SFT_MAX_LOOPS="$2"; shift 2 ;;
+    --backup-dir) require_arg "$@"; BACKUP_DIR="$2"; shift 2 ;;
+    --backup-url) require_arg "$@"; BACKUP_URL="$2"; shift 2 ;;
     --fp8) USE_FP8=1; shift ;;
-    --fp8-recipe) FP8_RECIPE="$2"; shift 2 ;;
+    --fp8-recipe) require_arg "$@"; FP8_RECIPE="$2"; shift 2 ;;
     --cudagraphs) USE_CUDAGRAPHS=1; shift ;;
-    --seq-warmup-frac) SEQ_WARMUP_FRAC="$2"; shift 2 ;;
+    --seq-warmup-frac) require_arg "$@"; SEQ_WARMUP_FRAC="$2"; shift 2 ;;
     --skip-deps) SKIP_DEPS=1; shift ;;
     --skip-pull) SKIP_PULL=1; shift ;;
     --skip-ablation) SKIP_ABLATION=1; shift ;;
@@ -127,6 +136,14 @@ while [[ $# -gt 0 ]]; do
 done
 
 PYTHON="${PYTHON:-python3}"
+PIP=("$PYTHON" -m pip)
+
+for req_script in train.py train_kd.py train_sft.py eval_mc.py; do
+  if [[ ! -f "$SCRIPT_DIR/$req_script" ]]; then
+    echo "[g4] ERROR: required script missing: $SCRIPT_DIR/$req_script" >&2
+    exit 1
+  fi
+done
 
 build_url() {
   local base_url="$1"
@@ -147,10 +164,16 @@ download_file() {
   if [[ "$force" -eq 0 && -f "$dst" ]]; then
     return 0
   fi
+  local tmp_name
+  tmp_name="$(basename "$dst").$$.tmp"
+  local tmp_dst="$(dirname "$dst")/$tmp_name"
+  rm -f "$tmp_dst"
   if command -v aria2c >/dev/null 2>&1; then
-    aria2c -x 8 -s 8 -k 1M --allow-overwrite=true -d "$(dirname "$dst")" -o "$(basename "$dst")" "$url"
+    aria2c -x 8 -s 8 -k 1M --max-tries=5 --retry-wait=3 --connect-timeout=30 --timeout=60 \
+      --allow-overwrite=true -d "$(dirname "$dst")" -o "$tmp_name" "$url" && mv "$tmp_dst" "$dst"
   else
-    curl -fsSL "$url" -o "$dst.tmp" && mv "$dst.tmp" "$dst"
+    curl -fsSL --retry 5 --retry-delay 3 --connect-timeout 30 --max-time 600 \
+      "$url" -o "$tmp_dst" && mv "$tmp_dst" "$dst"
   fi
 }
 
@@ -161,35 +184,35 @@ if [[ "$SKIP_DEPS" -eq 0 ]]; then
     apt-get update -qq && apt-get install -y -qq aria2 zstd >/dev/null || true
   fi
   "$PYTHON" -c "import torch, datasets, numpy" 2>/dev/null || \
-    pip install -q --upgrade torch datasets numpy
+    "${PIP[@]}" install -q --upgrade torch datasets numpy
   # Qwen3.6 / Qwen4 FP8 teachers require transformers>=5.3.0 (+ qwen4_moe for Qwen4), accelerate, and kernels.
   "$PYTHON" -c "
 import transformers
 parts = [int(x) for x in transformers.__version__.split('.')[:2] if x.isdigit()]
 assert len(parts) >= 2 and tuple(parts) >= (5, 3), transformers.__version__
-" 2>/dev/null || pip install -q --upgrade 'transformers>=5.3.0'
+" 2>/dev/null || "${PIP[@]}" install -q --upgrade 'transformers>=5.3.0'
   if [[ "$SKIP_KD" -eq 0 && "${TEACHER,,}" == *qwen4* ]]; then
     if ! "$PYTHON" -c "from transformers.models.auto.configuration_auto import CONFIG_MAPPING; assert 'qwen4_moe' in CONFIG_MAPPING" 2>/dev/null; then
       echo "[g4] transformers lacks qwen4_moe support; upgrading transformers..."
-      pip install -q --upgrade transformers || true
+      "${PIP[@]}" install -q --upgrade transformers || true
     fi
   fi
   "$PYTHON" -c "import accelerate, kernels" 2>/dev/null || \
-    pip install -q --upgrade accelerate kernels
+    "${PIP[@]}" install -q --upgrade accelerate kernels
   "$PYTHON" -c "import liger_kernel" 2>/dev/null || \
-    pip install -q liger-kernel || echo "[g4] note: liger-kernel unavailable, using built-in chunked CE"
+    "${PIP[@]}" install -q liger-kernel || echo "[g4] note: liger-kernel unavailable, using built-in chunked CE"
   "$PYTHON" -c "import cut_cross_entropy" 2>/dev/null || \
-    pip install -q "cut-cross-entropy @ git+https://github.com/apple/ml-cross-entropy.git" || echo "[g4] note: cut-cross-entropy unavailable, using built-in chunked CE"
+    "${PIP[@]}" install -q "cut-cross-entropy @ git+https://github.com/apple/ml-cross-entropy.git" || echo "[g4] note: cut-cross-entropy unavailable, using built-in chunked CE"
   if "$PYTHON" -c "import torch; raise SystemExit(0 if torch.cuda.is_available() else 1)" 2>/dev/null; then
     "$PYTHON" -c "import triton" 2>/dev/null || \
-      pip install -q --upgrade triton || echo "[g4] note: triton unavailable"
+      "${PIP[@]}" install -q --upgrade triton || echo "[g4] note: triton unavailable"
     "$PYTHON" -c "import causal_conv1d" 2>/dev/null || \
-      pip install -q causal-conv1d || echo "[g4] note: causal-conv1d unavailable"
+      "${PIP[@]}" install -q causal-conv1d || echo "[g4] note: causal-conv1d unavailable"
     "$PYTHON" -c "import fla" 2>/dev/null || \
-      pip install -q flash-linear-attention || echo "[g4] note: flash-linear-attention unavailable"
+      "${PIP[@]}" install -q flash-linear-attention || echo "[g4] note: flash-linear-attention unavailable"
     if [[ "$USE_FP8" -eq 1 ]]; then
       "$PYTHON" -c "import torchao" 2>/dev/null || \
-        pip install -q --upgrade torchao || echo "[g4] note: torchao unavailable for --fp8"
+        "${PIP[@]}" install -q --upgrade torchao || echo "[g4] note: torchao unavailable for --fp8"
     fi
   fi
   "$PYTHON" -c "import torch, transformers, accelerate, kernels; print('[g4] torch', torch.__version__, 'transformers', transformers.__version__, 'accelerate', accelerate.__version__, 'cuda:', torch.cuda.is_available(), torch.cuda.get_device_name(0) if torch.cuda.is_available() else 'cpu')"
@@ -249,6 +272,10 @@ PY
           exit 1
         fi
       fi
+      if ! command -v zstd >/dev/null 2>&1; then
+        echo "[g4] ERROR: zstd is required to decompress $rel (install zstd or omit --skip-deps)" >&2
+        exit 1
+      fi
       echo "[g4] decompressing $rel -> $bin_rel ..."
       zstd -d -f --no-progress "$DATA_DIR/$rel" -o "$DATA_DIR/$bin_rel.tmp"
       mv "$DATA_DIR/$bin_rel.tmp" "$DATA_DIR/$bin_rel"
@@ -283,7 +310,10 @@ PY
       exit 1
     fi
   fi
-  tar -xzf "$EVAL_DIR/eval_bundle.tar.gz" -C "$EVAL_DIR"
+  if [[ ! -f "$EVAL_DIR/.extracted" ]]; then
+    tar --no-same-owner --no-same-permissions -xzf "$EVAL_DIR/eval_bundle.tar.gz" -C "$EVAL_DIR"
+    touch "$EVAL_DIR/.extracted"
+  fi
 fi
 
 DATA_ARGS=()
@@ -339,10 +369,10 @@ if [[ "$SKIP_ABLATION" -eq 0 ]]; then
       --ce-chunk-size 16384 \
       --keep-last-ckpts 3 \
       --resume auto \
-      "${FP8_ARGS[@]}" \
-      "${EXTRA_TRAIN_ARGS[@]}" \
-      "${DATA_ARGS[@]}" \
-      "${BACKUP_ARGS[@]}"
+      ${FP8_ARGS[@]+"${FP8_ARGS[@]}"} \
+      ${EXTRA_TRAIN_ARGS[@]+"${EXTRA_TRAIN_ARGS[@]}"} \
+      ${DATA_ARGS[@]+"${DATA_ARGS[@]}"} \
+      ${BACKUP_ARGS[@]+"${BACKUP_ARGS[@]}"}
   done
 fi
 
@@ -372,10 +402,10 @@ if [[ "$SKIP_PRETRAIN" -eq 0 ]]; then
     --save-every 500 \
     --keep-last-ckpts 3 \
     --resume auto \
-    "${FP8_ARGS[@]}" \
-    "${EXTRA_TRAIN_ARGS[@]}" \
-    "${DATA_ARGS[@]}" \
-    "${BACKUP_ARGS[@]}"
+    ${FP8_ARGS[@]+"${FP8_ARGS[@]}"} \
+    ${EXTRA_TRAIN_ARGS[@]+"${EXTRA_TRAIN_ARGS[@]}"} \
+    ${DATA_ARGS[@]+"${DATA_ARGS[@]}"} \
+    ${BACKUP_ARGS[@]+"${BACKUP_ARGS[@]}"}
 fi
 
 # Branch Stage 2 KD from end of WSD stable phase if available, else final pretrain ckpt
@@ -387,10 +417,14 @@ fi
 # 5. Phase 3 online logit KD from Qwen4 / Qwen3.6
 KD_DIR="$RUN_ROOT/kd/$VARIANT"
 if [[ "$SKIP_KD" -eq 0 ]]; then
+  if [[ ! -f "$KD_START_CKPT" ]]; then
+    echo "[g4] ERROR: KD student checkpoint not found: $KD_START_CKPT" >&2
+    exit 1
+  fi
   if [[ "${TEACHER,,}" == *qwen4* ]]; then
     if ! "$PYTHON" -c "from transformers.models.auto.configuration_auto import CONFIG_MAPPING; assert 'qwen4_moe' in CONFIG_MAPPING" 2>/dev/null; then
       echo "[g4] ERROR: installed transformers lacks 'qwen4_moe' required by $TEACHER." >&2
-      echo "[g4] Run: pip install --upgrade transformers (or install latest main) before Stage 2 KD." >&2
+      echo "[g4] Run: $PYTHON -m pip install --upgrade transformers (or install latest main) before Stage 2 KD." >&2
       exit 1
     fi
   fi
@@ -425,10 +459,10 @@ if [[ "$SKIP_KD" -eq 0 ]]; then
     --save-every 250 \
     --keep-last-ckpts 3 \
     --resume auto \
-    "${FUSED_OPS_ARGS[@]}" \
-    "${FP8_ARGS[@]}" \
-    "${DATA_ARGS[@]}" \
-    "${BACKUP_ARGS[@]}"
+    ${FUSED_OPS_ARGS[@]+"${FUSED_OPS_ARGS[@]}"} \
+    ${FP8_ARGS[@]+"${FP8_ARGS[@]}"} \
+    ${DATA_ARGS[@]+"${DATA_ARGS[@]}"} \
+    ${BACKUP_ARGS[@]+"${BACKUP_ARGS[@]}"}
 fi
 
 SFT_START_CKPT="$KD_DIR/ckpt_final.pt"
@@ -439,6 +473,10 @@ fi
 # 6. Stage 3 SFT (Qwen ChatML + assistant-only masking + packing)
 SFT_DIR="$RUN_ROOT/sft/$VARIANT"
 if [[ "$SKIP_SFT" -eq 0 ]]; then
+  if [[ ! -f "$SFT_START_CKPT" ]]; then
+    echo "[g4] ERROR: SFT start checkpoint not found: $SFT_START_CKPT" >&2
+    exit 1
+  fi
   echo "[g4] running Stage 3 SFT ($SFT_TOKENS tokens, loops=$SFT_MIN_LOOPS..$SFT_MAX_LOOPS)..."
   "$PYTHON" train_sft.py \
     --ckpt "$SFT_START_CKPT" \
@@ -461,9 +499,9 @@ if [[ "$SKIP_SFT" -eq 0 ]]; then
     --save-every 200 \
     --keep-last-ckpts 3 \
     --resume auto \
-    "${FUSED_OPS_ARGS[@]}" \
-    "${FP8_ARGS[@]}" \
-    "${BACKUP_ARGS[@]}"
+    ${FUSED_OPS_ARGS[@]+"${FUSED_OPS_ARGS[@]}"} \
+    ${FP8_ARGS[@]+"${FP8_ARGS[@]}"} \
+    ${BACKUP_ARGS[@]+"${BACKUP_ARGS[@]}"}
 fi
 
 EVAL_CKPT="$SFT_DIR/ckpt_final.pt"
@@ -473,6 +511,10 @@ fi
 
 # 7. Final 0-shot MC eval at R=2, 4, 6, 8
 if [[ "$SKIP_EVAL" -eq 0 ]]; then
+  if [[ ! -f "$EVAL_CKPT" ]]; then
+    echo "[g4] ERROR: evaluation checkpoint not found: $EVAL_CKPT" >&2
+    exit 1
+  fi
   BUNDLE_ARGS=()
   if [[ -f "$EVAL_DIR/hellaswag.jsonl" ]]; then
     BUNDLE_ARGS=(--bundle-dir "$EVAL_DIR")
@@ -485,7 +527,7 @@ if [[ "$SKIP_EVAL" -eq 0 ]]; then
       --num-loops "$r" \
       --dtype bf16 \
       --out-json "$RUN_ROOT/eval/${VARIANT}_r${r}.json" \
-      "${BUNDLE_ARGS[@]}"
+      ${BUNDLE_ARGS[@]+"${BUNDLE_ARGS[@]}"}
   done
 fi
 

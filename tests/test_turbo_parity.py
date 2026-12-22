@@ -1387,8 +1387,8 @@ def test_custom_ops_opcheck_non_contiguous_and_engram_compile():
         test_utils=("test_schema", "test_autograd_registration", "test_faketensor", "test_aot_dispatch_dynamic"),
     )
 
-    # Shape-mismatch assertion guard (P1.2)
-    with pytest.raises(AssertionError, match="shape mismatch"):
+    # Shape-mismatch validation guard (P1.2)
+    with pytest.raises(ValueError, match="shape mismatch"):
         fused_add_rms_norm(torch.randn(2, 4, 64), torch.randn(2, 5, 64), w_norm, 1e-6)
 
     # 2. Non-contiguous fused_swiglu opcheck

@@ -8,7 +8,8 @@ biases, 1D parameters, and 3D Conv1D / loop-scale tensors.
 from __future__ import annotations
 
 import math
-from typing import Any, Iterable
+from typing import Any, Iterable, Optional
+import warnings
 
 import torch
 import torch.nn as nn
@@ -17,7 +18,8 @@ from torch.optim import _functional as opt_F
 
 def zeropower_via_newtonschulz5(G: torch.Tensor, steps: int = 5) -> torch.Tensor:
     """Orthogonalize a 2D matrix via 5-step quintic Newton-Schulz iteration."""
-    assert G.ndim == 2
+    if G.ndim != 2:
+        raise ValueError(f"zeropower_via_newtonschulz5 expects 2D tensor, got {G.ndim}D")
     a, b, c = (3.4445, -4.7750, 2.0315)
     # Use bf16 on CUDA for speed, fp32 on CPU for accuracy/support.
     work_dtype = torch.bfloat16 if G.is_cuda else torch.float32
@@ -25,7 +27,9 @@ def zeropower_via_newtonschulz5(G: torch.Tensor, steps: int = 5) -> torch.Tensor
     transposed = X.size(0) > X.size(1)
     if transposed:
         X = X.t()
-    X = X / (X.norm() + 1e-7)
+    # Compute Frobenius norm in fp32 so clamp(min=1e-7) is never rounded to 0 in bf16.
+    norm = X.float().norm().clamp(min=1e-7).to(dtype=work_dtype)
+    X = X / norm
     for _ in range(steps):
         A = X @ X.t()
         B = torch.addmm(A, A, A, beta=b, alpha=c)
@@ -43,11 +47,15 @@ def zeropower_via_newtonschulz5_batched(
     Expects G_batch of shape (B, M, N) with M <= N (caller orients tall matrices).
     Uses fused bmm/baddbmm so small transformer weights saturate GPU SMs.
     """
-    assert G_batch.ndim == 3 and G_batch.size(1) <= G_batch.size(2)
+    if G_batch.ndim != 3 or G_batch.size(1) > G_batch.size(2):
+        raise ValueError(
+            f"zeropower_via_newtonschulz5_batched expects 3D (B, M, N) with M <= N, got {tuple(G_batch.shape)}"
+        )
     a, b, c = (3.4445, -4.7750, 2.0315)
     work_dtype = torch.bfloat16 if G_batch.is_cuda else torch.float32
     X = G_batch.to(dtype=work_dtype)
-    X = X / (X.flatten(1).norm(dim=1).view(-1, 1, 1) + 1e-7)
+    norms = X.float().flatten(1).norm(dim=1).clamp(min=1e-7).view(-1, 1, 1).to(dtype=work_dtype)
+    X = X / norms
     for _ in range(steps):
         A = torch.bmm(X, X.transpose(1, 2))
         B = torch.baddbmm(A, A, A, beta=b, alpha=c)
@@ -97,7 +105,17 @@ class MuonAdamW(torch.optim.Optimizer):
             weight_decay=weight_decay,
             use_muon=False,
         )
-        super().__init__(params, defaults)
+        # Honor `muon_lr` for direct callers that pass `use_muon=True` groups without explicit `lr`.
+        raw_params = list(params)
+        if raw_params and isinstance(raw_params[0], dict):
+            prepared_groups = []
+            for g in raw_params:
+                if g.get("use_muon", False) and "lr" not in g:
+                    g = dict(g)
+                    g["lr"] = muon_lr
+                prepared_groups.append(g)
+            raw_params = prepared_groups
+        super().__init__(raw_params, defaults)
         self.use_fused_adamw = bool(use_fused_adamw)
         self.batched_ns = bool(batched_ns)
         self.slice_fused_projections = bool(slice_fused_projections)
@@ -138,13 +156,15 @@ class MuonAdamW(torch.optim.Optimizer):
                     if p.grad is None:
                         continue
                     g = p.grad
+                    if g.is_sparse:
+                        raise RuntimeError("MuonAdamW does not support sparse gradients")
                     if g.ndim != 2:
                         raise ValueError(
                             f"Muon group received non-2D param with shape {tuple(p.shape)}"
                         )
                     state = self.state[p]
                     if len(state) == 0:
-                        state["momentum_buffer"] = torch.zeros_like(g)
+                        state["momentum_buffer"] = torch.zeros_like(p)
                     active_indices.append(p_idx)
                     active_params.append(p)
                     active_grads.append(g)
@@ -173,10 +193,19 @@ class MuonAdamW(torch.optim.Optimizer):
                     splits = param_splits.get(p_idx)
                     if splits is None:
                         splits = param_splits.get(str(p_idx))
-                    if splits is not None and sum(splits) == p.shape[0]:
-                        work_pairs.extend(
-                            zip(p.split(splits, dim=0), u.split(splits, dim=0))
-                        )
+                    if splits is not None:
+                        if sum(splits) == p.shape[0]:
+                            work_pairs.extend(
+                                zip(p.split(splits, dim=0), u.split(splits, dim=0))
+                            )
+                        else:
+                            warnings.warn(
+                                f"Muon param_splits {splits} sums to {sum(splits)} != {p.shape[0]}; "
+                                "orthogonalizing full matrix without slicing.",
+                                RuntimeWarning,
+                                stacklevel=2,
+                            )
+                            work_pairs.append((p, u))
                     else:
                         work_pairs.append((p, u))
 
@@ -229,19 +258,30 @@ class MuonAdamW(torch.optim.Optimizer):
                 for p in group["params"]:
                     if p.grad is None:
                         continue
+                    if p.grad.is_sparse:
+                        raise RuntimeError("MuonAdamW does not support sparse gradients")
                     params_with_grad.append(p)
                     grads.append(p.grad)
 
                 if not params_with_grad:
                     continue
 
-                use_fused = self.use_fused_adamw and all(
-                    p.is_cuda and p.dtype in (torch.float32, torch.bfloat16, torch.float16)
-                    for p in params_with_grad
+                same_device = len({p.device for p in params_with_grad}) == 1
+                all_cuda = same_device and params_with_grad[0].is_cuda
+                use_fused = (
+                    self.use_fused_adamw
+                    and all_cuda
+                    and all(
+                        p.dtype in (torch.float32, torch.bfloat16, torch.float16)
+                        for p in params_with_grad
+                    )
                 )
+                # Keep step tensors on CUDA when all params are on the same CUDA device so
+                # non-fused AdamW is also CUDAGraph-capturable without host-device syncs.
+                use_cuda_steps = use_fused or all_cuda
                 for p in params_with_grad:
                     state = self.state[p]
-                    step_dev = p.device if use_fused else torch.device("cpu")
+                    step_dev = p.device if use_cuda_steps else torch.device("cpu")
                     if len(state) == 0:
                         state["step"] = torch.zeros((), dtype=torch.float32, device=step_dev)
                         state["exp_avg"] = torch.zeros_like(p, memory_format=torch.preserve_format)
@@ -269,6 +309,7 @@ class MuonAdamW(torch.optim.Optimizer):
                     state_steps,
                     foreach=(not use_fused),
                     fused=use_fused,
+                    capturable=(use_cuda_steps and not use_fused),
                     amsgrad=False,
                     beta1=beta1,
                     beta2=beta2,
@@ -281,7 +322,18 @@ class MuonAdamW(torch.optim.Optimizer):
         return loss
 
 
+def _strip_orig_mod(name: str) -> str:
+    while True:
+        if name.startswith("_orig_mod."):
+            name = name[len("_orig_mod.") :]
+        elif name.startswith("module."):
+            name = name[len("module.") :]
+        else:
+            return name
+
+
 def _is_embedding_or_non_muon_2d(name: str) -> bool:
+    name = _strip_orig_mod(name)
     return (
         name.startswith("engram_table.")
         or name.startswith("tok_emb.")
@@ -316,9 +368,10 @@ def build_optimizer(
         no_decay_params: list[nn.Parameter] = []
         engram_table_params: list[nn.Parameter] = []
 
-        for name, p in model.named_parameters():
+        for raw_name, p in model.named_parameters():
             if not p.requires_grad:
                 continue
+            name = _strip_orig_mod(raw_name)
             if name.startswith("engram_table."):
                 engram_table_params.append(p)
             elif p.ndim < 2 or name.endswith(".bias") or "norm" in name or "scales" in name:
@@ -383,9 +436,10 @@ def build_optimizer(
         adam_no_decay_params: list[nn.Parameter] = []
         engram_table_params = []
 
-        for name, p in model.named_parameters():
+        for raw_name, p in model.named_parameters():
             if not p.requires_grad:
                 continue
+            name = _strip_orig_mod(raw_name)
             if name.startswith("engram_table."):
                 engram_table_params.append(p)
             elif p.ndim == 2 and not _is_embedding_or_non_muon_2d(name):
@@ -461,10 +515,6 @@ def build_optimizer(
     raise ValueError(f"Unknown optimizer {optimizer_name!r}. Expected 'adamw' or 'muon'.")
 
 
-def _strip_orig_mod(name: str) -> str:
-    return name[len("_orig_mod.") :] if name.startswith("_orig_mod.") else name
-
-
 def _partition_saved_param_names(
     saved_model_sd: dict[str, torch.Tensor],
     is_muon: bool,
@@ -514,7 +564,10 @@ def _fuse_state_entries(
     for k in keys:
         vals = [st[k] for st in states]
         if all(isinstance(v, torch.Tensor) and v.ndim >= 1 for v in vals):
-            cat = torch.cat(vals, dim=0)
+            try:
+                cat = torch.cat(vals, dim=0)
+            except RuntimeError:
+                return None
             if cat.shape != expected_shape:
                 return None
             fused[k] = cat
@@ -560,6 +613,12 @@ def load_optimizer_state_compat(
     exact_match = len(saved_groups) == len(optimizer.param_groups)
     if exact_match:
         for sg, cg in zip(saved_groups, optimizer.param_groups):
+            if sg.get("name") != cg.get("name"):
+                exact_match = False
+                break
+            if bool(sg.get("use_muon", False)) != bool(cg.get("use_muon", False)):
+                exact_match = False
+                break
             if len(sg.get("params", [])) != len(cg["params"]):
                 exact_match = False
                 break
@@ -572,11 +631,26 @@ def load_optimizer_state_compat(
                 break
 
     if exact_match:
-        preserved_splits = [g.get("param_splits") for g in optimizer.param_groups]
+        # Preserve current CLI hyperparameters (lr, base_lr, weight_decay, betas, eps,
+        # momentum, param_splits) instead of letting saved group dicts overwrite them.
+        _preserve_keys = (
+            "lr",
+            "base_lr",
+            "weight_decay",
+            "betas",
+            "eps",
+            "momentum",
+            "nesterov",
+            "ns_steps",
+            "param_splits",
+        )
+        preserved = [
+            {k: g[k] for k in _preserve_keys if k in g}
+            for g in optimizer.param_groups
+        ]
         optimizer.load_state_dict(saved_opt_sd)
-        for g, sp in zip(optimizer.param_groups, preserved_splits):
-            if sp is not None and "param_splits" not in g:
-                g["param_splits"] = sp
+        for g, saved_h in zip(optimizer.param_groups, preserved):
+            g.update(saved_h)
         return "exact"
 
     # 2. Attempt name-based state fusion from saved_model_sd (unfused -> fused resume).
@@ -623,7 +697,10 @@ def load_optimizer_state_compat(
                 (
                     k
                     for k in old_name_to_state
-                    if k.startswith("engram_table.tables_2gram.") and k.endswith(".weight")
+                    if k.startswith("engram_table.tables_2gram.")
+                    and k.endswith(".weight")
+                    and len(k.split(".")) >= 3
+                    and k.split(".")[2].isdigit()
                 ),
                 key=lambda s: int(s.split(".")[2]),
             )
@@ -631,7 +708,10 @@ def load_optimizer_state_compat(
                 (
                     k
                     for k in old_name_to_state
-                    if k.startswith("engram_table.tables_3gram.") and k.endswith(".weight")
+                    if k.startswith("engram_table.tables_3gram.")
+                    and k.endswith(".weight")
+                    and len(k.split(".")) >= 3
+                    and k.split(".")[2].isdigit()
                 ),
                 key=lambda s: int(s.split(".")[2]),
             )

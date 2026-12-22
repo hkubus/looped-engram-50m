@@ -14,7 +14,9 @@ Features:
 from __future__ import annotations
 
 import argparse
+import gc
 import json
+import math
 import random
 import time
 from contextlib import nullcontext
@@ -97,6 +99,10 @@ def _load_teacher_config(teacher_name: str, trust_remote_code: bool = False) -> 
             or "model type" in err_msg
             or "qwen4" in err_msg
         ):
+            print(
+                f"[kd] note: retrying AutoConfig for {teacher_name!r} with trust_remote_code=True",
+                flush=True,
+            )
             try:
                 cfg = AutoConfig.from_pretrained(teacher_name, trust_remote_code=True)
                 return cfg, True
@@ -107,9 +113,17 @@ def _load_teacher_config(teacher_name: str, trust_remote_code: bool = False) -> 
                         f"({retry_err}). Upgrade transformers (`pip install -U transformers` or "
                         f"latest main) for qwen4_moe support."
                     ) from retry_err
+                print(
+                    f"[kd] warning: AutoConfig probe failed for {teacher_name!r}: {retry_err}",
+                    flush=True,
+                )
                 return None, trust_remote_code
         return None, trust_remote_code
-    except Exception:
+    except Exception as err:
+        print(
+            f"[kd] warning: AutoConfig probe skipped for {teacher_name!r}: {err}",
+            flush=True,
+        )
         return None, trust_remote_code
 
 
@@ -154,6 +168,7 @@ def load_teacher_model(
             from transformers import BitsAndBytesConfig
 
             kwargs["quantization_config"] = BitsAndBytesConfig(load_in_8bit=True)
+            kwargs["torch_dtype"] = torch.bfloat16 if device.type == "cuda" else torch.float32
             kwargs["device_map"] = cuda_device_map if device.type == "cuda" else {"": "cpu"}
         except Exception as err:
             raise RuntimeError(
@@ -177,20 +192,37 @@ def load_teacher_model(
         if device.type == "cuda":
             kwargs["device_map"] = cuda_device_map
     elif teacher_dtype == "bf16":
-        kwargs["torch_dtype"] = "auto" if is_native_fp8_repo else torch.bfloat16
+        if is_native_fp8_repo:
+            print(
+                f"[kd] note: {teacher_name!r} is a native FP8 repo; keeping torch_dtype='auto' "
+                f"(ignoring --teacher-dtype bf16)",
+                flush=True,
+            )
+            kwargs["torch_dtype"] = "auto"
+        else:
+            kwargs["torch_dtype"] = torch.bfloat16
         if device.type == "cuda":
             kwargs["device_map"] = cuda_device_map
     else:
         kwargs["torch_dtype"] = torch.float32
+        if device.type == "cuda":
+            kwargs["device_map"] = cuda_device_map
 
     def _from_pretrained_with_retry(auto_cls: Any) -> nn.Module:
         cur_kwargs = dict(kwargs)
         for _ in range(3):
             try:
                 return auto_cls.from_pretrained(teacher_name, **cur_kwargs)
-            except (ValueError, NotImplementedError, ImportError) as err:
+            except (ValueError, NotImplementedError, ImportError, RuntimeError) as err:
                 err_l = str(err).lower()
+                gc.collect()
+                if torch.cuda.is_available():
+                    torch.cuda.empty_cache()
                 if not cur_kwargs.get("trust_remote_code") and "trust_remote_code" in err_l:
+                    print(
+                        f"[kd] note: retrying {auto_cls.__name__} for {teacher_name!r} with trust_remote_code=True",
+                        flush=True,
+                    )
                     cur_kwargs["trust_remote_code"] = True
                     continue
                 if "attn_implementation" in cur_kwargs and (
@@ -253,14 +285,16 @@ def load_teacher_model(
 
 
 def _module_device(mod: nn.Module, fallback: torch.device) -> torch.device:
-    """Return the device holding `mod`'s parameters/buffers (safe for quantized linear modules)."""
+    """Return the device holding `mod`'s parameters/buffers (safe for quantized/meta modules)."""
     w = getattr(mod, "weight", None)
-    if isinstance(w, torch.Tensor):
+    if isinstance(w, torch.Tensor) and w.device.type != "meta":
         return w.device
     for p in mod.parameters():
-        return p.device
+        if p.device.type != "meta":
+            return p.device
     for b in mod.buffers():
-        return b.device
+        if b.device.type != "meta":
+            return b.device
     return fallback
 
 
@@ -270,8 +304,9 @@ def _resolve_teacher_backbone_and_head(
     """Return `(backbone, lm_head)` when safe to bypass full `[B, T, V]` logit materialization.
 
     Supports both standard HF CausalLM (`model` + `lm_head` / `get_output_embeddings()`) and
-    multimodal `*ForConditionalGeneration` (e.g. `Qwen4MoeForConditionalGeneration`), including
-    quantized output heads (FP8 / int8 / torchao) that are `nn.Module`s rather than `nn.Linear`.
+    multimodal `*ForConditionalGeneration` (e.g. `Qwen4MoeForConditionalGeneration` where
+    `teacher.model.language_model` is the text backbone), including quantized output heads
+    (FP8 / int8 / torchao) that are `nn.Module`s rather than `nn.Linear`.
     Returns None when the model applies post-`lm_head` logit softcapping or scaling so the caller
     falls back cleanly to `teacher(input_ids=..., use_cache=False).logits`.
     """
@@ -299,6 +334,16 @@ def _resolve_teacher_backbone_and_head(
         return None
 
     backbone: Any = getattr(teacher, "model", None)
+    if isinstance(backbone, nn.Module):
+        # Multimodal *ForConditionalGeneration models (e.g. Qwen4/Qwen3.5/Qwen2.5-VL)
+        # wrap the text backbone at `teacher.model.language_model`.
+        nested_lm = getattr(backbone, "language_model", None)
+        if isinstance(nested_lm, nn.Module):
+            backbone = nested_lm
+    if not isinstance(backbone, nn.Module):
+        lm_attr = getattr(teacher, "language_model", None)
+        if isinstance(lm_attr, nn.Module):
+            backbone = getattr(lm_attr, "model", lm_attr)
     if not isinstance(backbone, nn.Module):
         backbone = getattr(teacher, "transformer", None)
     if not isinstance(backbone, nn.Module):
@@ -335,6 +380,13 @@ def extract_teacher_topk(
     """
     B, T = input_ids.shape
     out_dev = input_ids.device
+    if B == 0 or T == 0:
+        empty_idx = torch.empty((B, T, 0), dtype=torch.long, device=out_dev)
+        empty_vals = torch.empty((B, T, 0), dtype=torch.float32, device=out_dev)
+        if return_logsumexp:
+            return empty_idx, empty_vals, torch.empty((B, T), dtype=torch.float32, device=out_dev)
+        return empty_idx, empty_vals
+
     resolved = _resolve_teacher_backbone_and_head(teacher)
 
     topk_idx: Optional[torch.Tensor] = None
@@ -360,7 +412,7 @@ def extract_teacher_topk(
                 lm_dev = _module_device(lm_head, hidden.device)
                 flat_h = hidden.reshape(-1, hidden.shape[-1])
                 N = flat_h.shape[0]
-                cs = chunk_size if chunk_size > 0 else N
+                cs = max(1, chunk_size if chunk_size > 0 else N)
                 for start in range(0, N, cs):
                     end = min(start + cs, N)
                     h_c = flat_h[start:end]
@@ -371,12 +423,12 @@ def extract_teacher_topk(
                     vals_c, idx_c = torch.topk(logits_c, k=k_eff, dim=-1)
                     if topk_idx is None:
                         topk_idx = torch.empty((N, k_eff), dtype=idx_c.dtype, device=out_dev)
-                        topk_vals = torch.empty((N, k_eff), dtype=vals_c.dtype, device=out_dev)
+                        topk_vals = torch.empty((N, k_eff), dtype=torch.float32, device=out_dev)
                         if return_logsumexp:
                             lse_out = torch.empty((N,), dtype=torch.float32, device=out_dev)
                     assert topk_vals is not None
                     topk_idx[start:end] = idx_c.to(out_dev, non_blocking=True)
-                    topk_vals[start:end] = vals_c.to(out_dev, non_blocking=True)
+                    topk_vals[start:end] = vals_c.float().to(out_dev, non_blocking=True)
                     if return_logsumexp:
                         assert lse_out is not None
                         lse_c = torch.logsumexp(logits_c.float(), dim=-1)
@@ -394,9 +446,11 @@ def extract_teacher_topk(
                 out = teacher(input_ids)
             logits = out.logits if hasattr(out, "logits") else out
             k_eff = min(top_k, logits.shape[-1])
-            topk_vals, topk_idx = torch.topk(logits, k=k_eff, dim=-1)
+            vals_raw, idx_raw = torch.topk(logits, k=k_eff, dim=-1)
+            topk_idx = idx_raw.to(out_dev)
+            topk_vals = vals_raw.float().to(out_dev)
             if return_logsumexp:
-                lse_out = torch.logsumexp(logits.float(), dim=-1)
+                lse_out = torch.logsumexp(logits.float(), dim=-1).to(out_dev)
 
     # Convert tiny (B, T, K) inference tensors to regular tensors so downstream autograd/checkpoint
     # can safely save them for backward.
@@ -552,6 +606,19 @@ def train_kd(
     student_overrides: Optional[dict[str, Any]] = None,
 ) -> dict[str, Any]:
     """Run Stage 2 online logit KD training loop."""
+    if args.temperature <= 0.0:
+        raise ValueError(f"temperature must be > 0, got {args.temperature}")
+    if not (0.0 <= args.alpha <= 1.0):
+        raise ValueError(f"alpha must be in [0, 1], got {args.alpha}")
+    if args.top_k <= 0:
+        raise ValueError(f"top_k must be > 0, got {args.top_k}")
+    if args.seq_len <= 0 or args.batch_size <= 0 or args.grad_accum <= 0:
+        raise ValueError("seq_len, batch_size, and grad_accum must be > 0")
+    if args.warmup_frac < 0.0 or args.decay_frac < 0.0 or (args.warmup_frac + args.decay_frac) > 1.0 + 1e-9:
+        raise ValueError(
+            f"Invalid LR fractions: warmup_frac={args.warmup_frac}, decay_frac={args.decay_frac}"
+        )
+
     set_seed(args.seed)
 
     if args.device == "auto":
@@ -624,12 +691,33 @@ def train_kd(
     if args.grad_checkpoint and ckpt_mode == "none":
         ckpt_mode = "full"
 
-    loop_min, loop_max = resolve_loop_range(cfg, args.min_loops, args.max_loops)
+    saved_loop_range = resume_payload.get("loop_range") if resume_payload is not None else None
+    req_min_loops = args.min_loops
+    req_max_loops = args.max_loops
+    if saved_loop_range and req_min_loops <= 0 and req_max_loops <= 0:
+        req_min_loops = int(saved_loop_range.get("min", 0))
+        req_max_loops = int(saved_loop_range.get("max", 0))
+    loop_min, loop_max = resolve_loop_range(cfg, req_min_loops, req_max_loops)
     if cfg.is_looped:
         prev_max_trained = (
             cfg.max_trained_loops if cfg.max_trained_loops > 0 else cfg.default_num_loops
         )
         if loop_max > prev_max_trained:
+            # Warm-start newly unlocked loop slots from the last trained slot so
+            # newly activated depths start smooth instead of random/untrained.
+            if prev_max_trained >= 1 and hasattr(student, "loop_step_emb"):
+                with torch.no_grad():
+                    src_slot = prev_max_trained - 1
+                    for dst_slot in range(prev_max_trained, loop_max):
+                        student.loop_step_emb.weight[dst_slot].copy_(
+                            student.loop_step_emb.weight[src_slot]
+                        )
+                        student.loop_attn_scales[dst_slot].copy_(
+                            student.loop_attn_scales[src_slot]
+                        )
+                        student.loop_ffn_scales[dst_slot].copy_(
+                            student.loop_ffn_scales[src_slot]
+                        )
             cfg.max_trained_loops = loop_max
             student.cfg.max_trained_loops = loop_max
 
@@ -657,6 +745,16 @@ def train_kd(
         teacher = teacher_model.to(device).eval()
         for p in teacher.parameters():
             p.requires_grad_(False)
+
+    # Verify teacher/student vocab alignment so top-K gather indices cannot OOB or misalign.
+    t_cfg = getattr(teacher, "config", None)
+    t_text_cfg = getattr(t_cfg, "text_config", t_cfg) if t_cfg is not None else None
+    t_vocab = getattr(t_text_cfg, "vocab_size", None) if t_text_cfg is not None else None
+    if t_vocab is not None and int(t_vocab) != int(cfg.vocab_size):
+        raise ValueError(
+            f"Teacher vocab_size ({t_vocab}) != student vocab_size ({cfg.vocab_size}); "
+            f"token IDs must align for logit KD."
+        )
     teacher_chunk_size = (
         args.teacher_chunk_size if args.teacher_chunk_size > 0 else args.ce_chunk_size
     )
@@ -695,14 +793,6 @@ def train_kd(
         if resume_payload.get("best_val_ppl") is not None:
             best_val_ppl = float(resume_payload["best_val_ppl"])
         last_val_ppl = resume_payload.get("val_ppl")
-        rng_state = resume_payload.get("rng_state")
-        if rng_state is not None:
-            if "python" in rng_state:
-                random.setstate(rng_state["python"])
-            if "torch" in rng_state:
-                torch.set_rng_state(rng_state["torch"])
-            if use_cuda and rng_state.get("cuda") is not None:
-                torch.cuda.set_rng_state_all(rng_state["cuda"])
         print(
             f"[kd-resume] loaded {resume_path} at step={start_step} opt_state={opt_resume_status}",
             flush=True,
@@ -716,7 +806,7 @@ def train_kd(
     if use_cuda and not args.no_compile:
         # Variable-loop training samples one R in [loop_min, loop_max] per optimizer step,
         # producing at most (loop_max - loop_min + 1) unrolled static graphs.
-        needed_cache = max(32, (loop_max - loop_min + 1) * 4 + 16)
+        needed_cache = max(32, (loop_max - loop_min + 1) * 8 + 32)
         torch._dynamo.config.cache_size_limit = max(
             torch._dynamo.config.cache_size_limit, needed_cache
         )
@@ -759,8 +849,6 @@ def train_kd(
             prefetch_batches=args.prefetch_batches,
             pin_memory=use_cuda,
         )
-        if resume_payload is not None and "data_state" in resume_payload:
-            train_stream.load_state_dict(resume_payload["data_state"])
         val_batches = train_stream.val_data
     else:
         tokenizer = load_qwen_tokenizer(cfg.tokenizer_name)
@@ -775,10 +863,28 @@ def train_kd(
         )
         val_batches = train_stream.val_data
 
+    if resume_payload is not None and "data_state" in resume_payload and hasattr(train_stream, "load_state_dict"):
+        train_stream.load_state_dict(resume_payload["data_state"])
+
     metrics_path = out_dir / "metrics_kd.jsonl"
     raw_student = unwrap_model(student)
     loss_history: list[float] = []
     prefetcher = CUDAStreamPrefetcher(train_stream, device=device, enabled=use_cuda)
+
+    if resume_payload is not None:
+        rng_state = resume_payload.get("rng_state")
+        if rng_state is not None:
+            if "python" in rng_state:
+                random.setstate(rng_state["python"])
+            if "torch" in rng_state:
+                torch.set_rng_state(rng_state["torch"])
+            if use_cuda and rng_state.get("cuda") is not None:
+                torch.cuda.set_rng_state_all(rng_state["cuda"])
+
+    kd_extra_meta = {
+        "loop_range": {"min": loop_min, "max": loop_max},
+        "fp8": {"enabled": bool(args.fp8), "recipe": args.fp8_recipe},
+    }
 
     print(
         f"[kd] variant={cfg.variant} teacher={args.teacher} top_k={args.top_k} "
@@ -795,6 +901,11 @@ def train_kd(
     student.train()
     t_log = time.perf_counter()
     tokens_since_log = 0
+    accum_loss = torch.zeros((), dtype=torch.float32, device=device)
+    accum_kl = torch.zeros((), dtype=torch.float32, device=device)
+    accum_ce = torch.zeros((), dtype=torch.float32, device=device)
+    inv_grad_accum = 1.0 / float(args.grad_accum)
+    skipped_steps = 0
 
     try:
         for step in range(start_step + 1, total_steps + 1):
@@ -805,9 +916,9 @@ def train_kd(
                 group["lr"] = float(group.get("base_lr", args.lr)) * lr_mult
 
             optimizer.zero_grad(set_to_none=True)
-            accum_loss = torch.zeros((), dtype=torch.float32, device=device)
-            accum_kl = torch.zeros((), dtype=torch.float32, device=device)
-            accum_ce = torch.zeros((), dtype=torch.float32, device=device)
+            accum_loss.zero_()
+            accum_kl.zero_()
+            accum_ce.zero_()
             if cfg.is_looped:
                 step_num_loops: Optional[int] = (
                     random.randint(loop_min, loop_max) if loop_max > loop_min else loop_min
@@ -862,53 +973,65 @@ def train_kd(
                             chunk_size=args.ce_chunk_size,
                         )
                         step_total = (w_r * tot_r) if step_total is None else (step_total + w_r * tot_r)
-                        step_kl = step_kl + w_r * kl_r.detach().float()
-                        step_ce = step_ce + w_r * ce_r.detach().float()
+                        step_kl.add_(kl_r.detach().float(), alpha=w_r)
+                        step_ce.add_(ce_r.detach().float(), alpha=w_r)
 
                     assert step_total is not None
-                    loss_scaled = step_total / args.grad_accum
+                    loss_scaled = step_total * inv_grad_accum
 
                 if scaler.is_enabled():
                     scaler.scale(loss_scaled).backward()
                 else:
                     loss_scaled.backward()
 
-                accum_loss = accum_loss + step_total.detach().float() / args.grad_accum
-                accum_kl = accum_kl + step_kl / args.grad_accum
-                accum_ce = accum_ce + step_ce / args.grad_accum
+                accum_loss.add_(step_total.detach().float(), alpha=inv_grad_accum)
+                accum_kl.add_(step_kl, alpha=inv_grad_accum)
+                accum_ce.add_(step_ce, alpha=inv_grad_accum)
 
+            grad_norm_t: Optional[torch.Tensor] = None
             if args.grad_clip > 0:
                 if scaler.is_enabled():
                     scaler.unscale_(optimizer)
-                torch.nn.utils.clip_grad_norm_(student.parameters(), args.grad_clip)
+                grad_norm_t = torch.nn.utils.clip_grad_norm_(student.parameters(), args.grad_clip)
 
+            step_skipped = False
             if scaler.is_enabled():
                 scaler.step(optimizer)
                 scaler.update()
             else:
-                optimizer.step()
+                if grad_norm_t is not None and not bool(torch.isfinite(grad_norm_t)):
+                    skipped_steps += 1
+                    step_skipped = True
+                    print(
+                        f"[kd] warning: non-finite grad_norm at step {step}; "
+                        f"skipping optimizer step (skipped_steps={skipped_steps})",
+                        flush=True,
+                    )
+                else:
+                    optimizer.step()
 
             tokens_seen += tokens_per_step
             tokens_since_log += tokens_per_step
 
             if step % args.log_every == 0 or step == start_step + 1 or step == total_steps:
-                loss_val = float(accum_loss.item())
-                kl_val = float(accum_kl.item())
-                ce_val = float(accum_ce.item())
-                loss_history.append(loss_val)
+                loss_val, kl_val, ce_val = torch.stack((accum_loss, accum_kl, accum_ce)).tolist()
+                loss_history.append(float(loss_val))
                 dt = max(1e-6, time.perf_counter() - t_log)
                 tok_s = tokens_since_log / dt
                 cur_lr = optimizer.param_groups[0]["lr"]
                 rec = {
                     "step": step,
                     "tokens_seen": tokens_seen,
-                    "kd_loss": round(loss_val, 4),
-                    "kl_loss": round(kl_val, 4),
-                    "ce_loss": round(ce_val, 4),
+                    "kd_loss": round(float(loss_val), 4),
+                    "kl_loss": round(float(kl_val), 4),
+                    "ce_loss": round(float(ce_val), 4),
                     "num_loops": step_num_loops if step_num_loops is not None else 1,
                     "lr": cur_lr,
                     "tok_s": round(tok_s, 1),
+                    "skipped_steps": skipped_steps,
                 }
+                if step_skipped:
+                    rec["step_skipped"] = True
                 print(
                     f"[kd] step {step:6d}/{total_steps} | tok {tokens_seen:11,d} | "
                     f"loss {loss_val:.4f} (kl {kl_val:.4f}, ce {ce_val:.4f}) | "
@@ -928,7 +1051,19 @@ def train_kd(
                         f"[kd-eval] step {step:6d} | val_loss {val_loss:.4f} | val_ppl {val_ppl:.2f}",
                         flush=True,
                     )
-                    if val_ppl < best_val_ppl:
+                    with metrics_path.open("a", encoding="utf-8") as f:
+                        f.write(
+                            json.dumps(
+                                {
+                                    "step": step,
+                                    "tokens_seen": tokens_seen,
+                                    "val_loss": round(val_loss, 4),
+                                    "val_ppl": round(val_ppl, 2),
+                                }
+                            )
+                            + "\n"
+                        )
+                    if math.isfinite(val_ppl) and val_ppl < best_val_ppl:
                         best_val_ppl = val_ppl
                         save_checkpoint(
                             out_dir / "ckpt_best.pt",
@@ -944,7 +1079,10 @@ def train_kd(
                             scaler=scaler,
                             backup_dir=args.backup_dir,
                             backup_url=args.backup_url,
+                            extra_meta=kd_extra_meta,
                         )
+                else:
+                    print(f"[kd-eval] warning: skipping eval at step {step} (val_batches is empty)", flush=True)
 
             if args.save_every > 0 and step % args.save_every == 0:
                 step_ckpt = out_dir / f"ckpt_step_{step}.pt"
@@ -961,6 +1099,7 @@ def train_kd(
                     best_val_ppl=best_val_ppl,
                     data_state=_get_data_state(),
                     scaler=scaler,
+                    extra_meta=kd_extra_meta,
                 )
                 link_or_copy_checkpoint(step_ckpt, latest_ckpt)
                 if args.backup_dir or args.backup_url:
@@ -970,22 +1109,24 @@ def train_kd(
                 rotate_step_checkpoints(out_dir, args.keep_last_ckpts)
 
         final_ckpt = out_dir / "ckpt_final.pt"
-        save_checkpoint(
-            final_ckpt,
-            student,
-            optimizer,
-            cfg,
-            total_steps,
-            tokens_seen,
-            last_val_ppl,
-            param_counts,
-            best_val_ppl=best_val_ppl,
-            data_state=_get_data_state(),
-            scaler=scaler,
-            backup_dir=args.backup_dir,
-            backup_url=args.backup_url,
-        )
-        link_or_copy_checkpoint(final_ckpt, out_dir / "ckpt_latest.pt")
+        if total_steps > start_step or not final_ckpt.exists():
+            save_checkpoint(
+                final_ckpt,
+                student,
+                optimizer,
+                cfg,
+                max(start_step, total_steps),
+                tokens_seen,
+                last_val_ppl,
+                param_counts,
+                best_val_ppl=best_val_ppl,
+                data_state=_get_data_state(),
+                scaler=scaler,
+                backup_dir=args.backup_dir,
+                backup_url=args.backup_url,
+                extra_meta=kd_extra_meta,
+            )
+            link_or_copy_checkpoint(final_ckpt, out_dir / "ckpt_latest.pt")
     finally:
         prefetcher.close()
 

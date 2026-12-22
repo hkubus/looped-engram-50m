@@ -291,13 +291,14 @@ def test_stage1_ckpt_into_stage2_kd_and_stage3_sft_variable_loops_4_to_8(tmp_pat
     kd_res = train_kd(kd_args, teacher_model=teacher)
     assert kd_res["steps"] == 12
 
-    # Verify metrics recorded variable num_loops in [4, 8]
+    # Verify metrics recorded variable num_loops in [4, 8] and eval metrics
     kd_metrics = [
         json.loads(line)
         for line in (kd_out / "metrics_kd.jsonl").read_text(encoding="utf-8").splitlines()
         if line.strip()
     ]
-    seen_loops = {m["num_loops"] for m in kd_metrics}
+    seen_loops = {m["num_loops"] for m in kd_metrics if "num_loops" in m}
+    assert any("val_loss" in m and "val_ppl" in m for m in kd_metrics)
     assert seen_loops.issubset({4, 5, 6, 7, 8})
     assert 8 in seen_loops, f"Expected R=8 to be sampled in 12 steps (seed=7), saw {seen_loops}"
 

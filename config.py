@@ -2,7 +2,8 @@
 
 from __future__ import annotations
 
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, fields
+import math
 from typing import Any
 
 
@@ -67,17 +68,58 @@ class ModelConfig:
     init_std: float = 0.02
 
     def __post_init__(self) -> None:
+        for fname in (
+            "vocab_size",
+            "d_emb",
+            "dim",
+            "n_heads",
+            "n_kv_heads",
+            "d_ff",
+            "max_seq_len",
+            "ce_chunk_size",
+            "max_loops",
+            "default_num_loops",
+            "engram_d_head",
+            "engram_conv_kernel",
+        ):
+            val = getattr(self, fname)
+            if val <= 0:
+                raise ValueError(f"{fname} must be positive, got {val}")
+        if self.norm_eps <= 0.0 or not math.isfinite(self.norm_eps):
+            raise ValueError(f"norm_eps must be finite and positive, got {self.norm_eps}")
         if self.dim % self.n_heads != 0:
             raise ValueError(f"dim ({self.dim}) must be divisible by n_heads ({self.n_heads})")
         if self.n_heads % self.n_kv_heads != 0:
             raise ValueError(
                 f"n_heads ({self.n_heads}) must be divisible by n_kv_heads ({self.n_kv_heads})"
             )
-        if self.is_looped and self.default_num_loops > self.max_loops:
-            raise ValueError(
-                f"default_num_loops ({self.default_num_loops}) exceeds max_loops ({self.max_loops})"
-            )
+        if self.head_dim % 2 != 0:
+            raise ValueError(f"head_dim ({self.head_dim}) must be even for RoPE")
+        if self.use_engram and not self.is_looped:
+            raise ValueError("use_engram=True requires is_looped=True")
+        if self.is_looped:
+            if self.n_core_layers <= 0:
+                raise ValueError(f"n_core_layers must be positive, got {self.n_core_layers}")
+            if self.default_num_loops > self.max_loops:
+                raise ValueError(
+                    f"default_num_loops ({self.default_num_loops}) exceeds max_loops ({self.max_loops})"
+                )
+            if self.max_trained_loops < 0 or self.max_trained_loops > self.max_loops:
+                raise ValueError(
+                    f"max_trained_loops ({self.max_trained_loops}) must be in [0, {self.max_loops}]"
+                )
+        else:
+            if self.n_layers <= 0:
+                raise ValueError(f"n_layers must be positive, got {self.n_layers}")
+        if self.use_engram and self.engram_in_core:
+            if not (0 <= self.engram_core_layer_idx < self.n_core_layers):
+                raise ValueError(
+                    f"engram_core_layer_idx ({self.engram_core_layer_idx}) must be in "
+                    f"[0, {self.n_core_layers})"
+                )
         self.exit_weights = tuple(float(w) for w in self.exit_weights)
+        if any((not math.isfinite(w)) or w < 0.0 for w in self.exit_weights):
+            raise ValueError(f"exit_weights must be finite and non-negative, got {self.exit_weights}")
         self.engram_2gram_primes = tuple(int(p) for p in self.engram_2gram_primes)
         self.engram_3gram_primes = tuple(int(p) for p in self.engram_3gram_primes)
 
@@ -104,6 +146,10 @@ class ModelConfig:
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> "ModelConfig":
+        valid_keys = {f.name for f in fields(cls)}
+        unknown = sorted(set(data.keys()) - valid_keys)
+        if unknown:
+            raise ValueError(f"Unknown ModelConfig key(s): {unknown}")
         return cls(**data)
 
 

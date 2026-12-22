@@ -71,11 +71,14 @@ class AblationRow:
     mfu_fp32acc_pct: float = 0.0
     mfu_bf16acc_pct: float = 0.0
     peak_vram_gib: float = 0.0
+    peak_vram_reserved_gib: float = 0.0
     note: str = ""
 
 
-def _estimate_looped_flops_per_token(cfg, seq_len: int, deep_supervision: str) -> float:
-    """Estimate fwd+bwd FLOPs/token (6*N_active + attention + CE) for MFU reporting."""
+def _estimate_looped_flops_per_token(
+    cfg, seq_len: int, deep_supervision: str, ckpt_mode: str = "none"
+) -> float:
+    """Estimate fwd+bwd (+ activation recompute) FLOPs/token for accurate MFU reporting."""
     n_coda_runs = (
         1.0
         if deep_supervision == "final_only"
@@ -89,7 +92,9 @@ def _estimate_looped_flops_per_token(cfg, seq_len: int, deep_supervision: str) -
 
     d = cfg.dim
     d_kv = cfg.n_kv_heads * cfg.head_dim
-    layer_linear_params = 2 * d * d + 2 * d * d_kv + 3 * d * cfg.d_ff
+    attn_linear_params = 2 * d * d + 2 * d * d_kv
+    ffn_linear_params = 3 * d * cfg.d_ff
+    layer_linear_params = attn_linear_params + ffn_linear_params
     gate_params_eff = cfg.default_num_loops * (2 * d * d) + (1 + cfg.default_num_loops) * (
         2 * cfg.engram_dim * d
     )
@@ -97,7 +102,26 @@ def _estimate_looped_flops_per_token(cfg, seq_len: int, deep_supervision: str) -
 
     active_params = eff_layers * layer_linear_params + gate_params_eff + head_params_eff
     attn_flops = 6.0 * eff_layers * d * seq_len
-    return 6.0 * active_params + attn_flops
+    base_flops = 6.0 * active_params + attn_flops
+
+    # Add forward recomputation FLOPs (2 * params + 2 * attn) for checkpointed layers.
+    if ckpt_mode == "full":
+        recompute = 2.0 * eff_layers * layer_linear_params + 2.0 * eff_layers * d * seq_len
+    elif ckpt_mode == "every2":
+        recompute = 1.0 * eff_layers * layer_linear_params + 1.0 * eff_layers * d * seq_len
+    elif ckpt_mode == "mlp":
+        recompute = 2.0 * eff_layers * ffn_linear_params
+    else:
+        recompute = 0.0
+    return base_flops + recompute
+
+
+def _flush_l2(device: torch.device, mib: int = 160) -> None:
+    """Evict Blackwell's 128 MiB L2 cache between independent microbenchmark runs."""
+    buf = torch.empty((mib * 1024 * 1024 // 4,), dtype=torch.float32, device=device)
+    buf.zero_()
+    del buf
+    torch.cuda.synchronize(device)
 
 
 def verify_cuda_parity(device: torch.device) -> dict[str, Any]:
@@ -369,6 +393,7 @@ def bench_ce_micro(device: torch.device, N: int = 65536, D: int = 64, V: int = 2
     for name, cs in backends:
         gc.collect()
         torch.cuda.empty_cache()
+        _flush_l2(device)
         torch.cuda.reset_peak_memory_stats(device)
         try:
             for _ in range(3):
@@ -404,6 +429,7 @@ def bench_ce_micro(device: torch.device, N: int = 65536, D: int = 64, V: int = 2
     for dual_label, use_dual in [("2x_triton_single", False), ("1x_triton_dual_pass", True)]:
         gc.collect()
         torch.cuda.empty_cache()
+        _flush_l2(device)
         torch.cuda.reset_peak_memory_stats(device)
         for _ in range(3):
             x1.grad = x2.grad = w.grad = None
@@ -645,8 +671,9 @@ def _run_e2e_config(
                 return ((step_idx // 4) % (cfg.default_num_loops - 1)) if (step_idx % 4 == 0) else -1
             return -1
 
-        # Warmup: ensure all stochastic exits (aux=-1, 0, 1, 2) warm up & capture before timing
-        eff_warmup = max(warmup, 36 if (use_cudagraphs and deep_supervision == "stochastic") else warmup)
+        # Warmup: ensure all stochastic exits (aux=-1, 0, 1, 2) warm up, compile, & capture before timing
+        need_stochastic_warmup = deep_supervision == "stochastic" and (use_cudagraphs or eff_compile != "eager")
+        eff_warmup = max(warmup, 36 if need_stochastic_warmup else warmup)
         for i in range(eff_warmup):
             if cg_runner is not None:
                 cg_runner.ensure_static_grads()
@@ -664,9 +691,7 @@ def _run_e2e_config(
         torch.cuda.synchronize(device)
         torch.cuda.reset_peak_memory_stats(device)
 
-        fwd_ms_sum = 0.0
-        bwd_ms_sum = 0.0
-        opt_ms_sum = 0.0
+        step_events: list[tuple[torch.cuda.Event, torch.cuda.Event, torch.cuda.Event, torch.cuda.Event]] = []
         for i in range(steps):
             e0 = torch.cuda.Event(enable_timing=True)
             e1 = torch.cuda.Event(enable_timing=True)
@@ -695,18 +720,19 @@ def _run_e2e_config(
                 torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
                 opt.step()
                 e3.record()
-            torch.cuda.synchronize(device)
+            step_events.append((e0, e1, e2, e3))
+        torch.cuda.synchronize(device)
 
-            fwd_ms_sum += e0.elapsed_time(e1)
-            bwd_ms_sum += e1.elapsed_time(e2)
-            opt_ms_sum += e2.elapsed_time(e3)
+        fwd_ms_sum = sum(e0.elapsed_time(e1) for e0, e1, _, _ in step_events)
+        bwd_ms_sum = sum(e1.elapsed_time(e2) for _, e1, e2, _ in step_events)
+        opt_ms_sum = sum(e2.elapsed_time(e3) for _, _, e2, e3 in step_events)
 
         fwd_ms = fwd_ms_sum / steps
         bwd_ms = bwd_ms_sum / steps
         opt_ms = opt_ms_sum / steps
         total_ms = fwd_ms + bwd_ms + opt_ms
         tok_s = (batch_size * seq_len) / (total_ms * 1e-3)
-        flops_per_tok = _estimate_looped_flops_per_token(cfg, seq_len, deep_supervision)
+        flops_per_tok = _estimate_looped_flops_per_token(cfg, seq_len, deep_supervision, ckpt_mode=ckpt_mode)
         achieved_tflops = (tok_s * flops_per_tok) / 1e12
 
         row.fwd_ms = round(fwd_ms, 2)
@@ -717,6 +743,7 @@ def _run_e2e_config(
         row.mfu_fp32acc_pct = round(100.0 * achieved_tflops / gpu_tflops_fp32acc, 1)
         row.mfu_bf16acc_pct = round(100.0 * achieved_tflops / gpu_tflops_bf16acc, 1)
         row.peak_vram_gib = round(torch.cuda.max_memory_allocated(device) / (1024**3), 2)
+        row.peak_vram_reserved_gib = round(torch.cuda.max_memory_reserved(device) / (1024**3), 2)
         if cg_runner is not None:
             row.note = "fwd=fwd+bwd(graph)"
             cg_runner.clear()
@@ -786,11 +813,14 @@ def main() -> None:
         ("2_bs64_nockpt_inductor",   64, args.seq_len, "triton",     16384, "none", "default",                    False, False, "",           True),
         ("3_bs64_nockpt_ultra_ops",  64, args.seq_len, "triton",     16384, "none", "default",                    True,  False, "",           True),
         ("4_bs64_nockpt_cg_bf16",    64, args.seq_len, "triton",     16384, "none", "default",                    True,  True,  "",           True),
+        ("4b_bs64_inductor_cg_bf16", 64, args.seq_len, "triton",     16384, "none", "default",                    False, True,  "",           True),
         ("5_bs64_nockpt_maxauto",    64, args.seq_len, "triton",     16384, "none", "max-autotune-no-cudagraphs", True,  False, "",           True),
         ("6_bs32_mlp_ultra_ops",     32, args.seq_len, "triton",     16384, "mlp",  "max-autotune-no-cudagraphs", True,  False, "",           True),
         ("7_bs32_mlp_cg_bf16",       32, args.seq_len, "triton",     16384, "mlp",  "max-autotune-no-cudagraphs", True,  True,  "",           True),
         ("8_bs64_nockpt_fp8_tw",     64, args.seq_len, "triton",     16384, "none", "default",                    True,  False, "tensorwise", True),
+        ("8b_bs64_inductor_fp8_tw",  64, args.seq_len, "triton",     16384, "none", "default",                    False, False, "tensorwise", True),
         ("9_bs64_nockpt_fp8_tw_cg",  64, args.seq_len, "triton",     16384, "none", "default",                    True,  True,  "tensorwise", True),
+        ("9b_bs64_inductor_fp8_cg",  64, args.seq_len, "triton",     16384, "none", "default",                    False, True,  "tensorwise", True),
         ("10_bs64_mlp_fp8_rw_cg",    64, args.seq_len, "triton",     16384, "mlp",  "max-autotune-no-cudagraphs", True,  True,  "rowwise",    True),
         ("11_seq512_warmup_fp8",    128, 512,          "triton",     16384, "none", "default",                    True,  True,  "tensorwise", True),
     ]

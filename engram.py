@@ -169,6 +169,8 @@ class EngramTable(nn.Module):
         error_msgs,
     ) -> None:
         # Seamlessly load legacy 8-table (tables_2gram.*, tables_3gram.*) checkpoints.
+        # PyTorch's load_state_dict() shallow-copies state_dict before descending so
+        # _load_from_state_dict can rewrite keys in-place for child modules.
         fused_k = prefix + "table.weight"
         if fused_k not in state_dict:
             legacy_keys = [
@@ -177,9 +179,12 @@ class EngramTable(nn.Module):
                 f"{prefix}tables_3gram.{j}.weight" for j in range(self.n_heads_3gram)
             ]
             if legacy_keys and all(k in state_dict for k in legacy_keys):
-                state_dict[fused_k] = torch.cat(
-                    [state_dict.pop(k) for k in legacy_keys], dim=0
-                )
+                parts = [state_dict[k] for k in legacy_keys]
+                if (
+                    all(t.ndim == 2 and t.shape[1] == self.d_head for t in parts)
+                    and sum(t.shape[0] for t in parts) == self.total_rows
+                ):
+                    state_dict[fused_k] = torch.cat([state_dict.pop(k) for k in legacy_keys], dim=0)
         super()._load_from_state_dict(
             state_dict, prefix, local_metadata, strict, missing_keys, unexpected_keys, error_msgs
         )
@@ -209,6 +214,8 @@ class EngramTable(nn.Module):
             ^ (c0.unsqueeze(-1) * self._hash_m_c0)
         ) & _INT64_POS_MASK
         indices = torch.remainder(h, self._table_primes) + self._table_offsets
+        if self.total_rows < (1 << 31):
+            indices = indices.to(dtype=torch.int32)
         engram = F.embedding(indices, self.table.weight).reshape(B, T, self.engram_dim)
         return self.dropout(engram)
 

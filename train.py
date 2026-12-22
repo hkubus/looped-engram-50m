@@ -14,6 +14,7 @@ Features:
 from __future__ import annotations
 
 import argparse
+import errno
 import json
 import math
 import os
@@ -21,6 +22,8 @@ import random
 import shutil
 import subprocess
 import time
+import urllib.parse
+import uuid
 from contextlib import nullcontext
 from pathlib import Path
 from typing import Any, Optional
@@ -58,7 +61,10 @@ def wsd_lr_multiplier(
     decay_start = max(warmup_steps, total_steps - decay_steps)
     if step < decay_start or decay_steps <= 0:
         return 1.0
-    progress = min(1.0, float(step - decay_start) / float(max(1, decay_steps)))
+    if decay_steps == 1:
+        progress = 1.0
+    else:
+        progress = min(1.0, float(step - decay_start) / float(decay_steps - 1))
     # Cosine decay from 1.0 down to min_lr_ratio
     cosine = 0.5 * (1.0 + math.cos(math.pi * progress))
     return min_lr_ratio + (1.0 - min_lr_ratio) * cosine
@@ -75,8 +81,11 @@ def cosine_lr_multiplier(
         return 1.0
     if warmup_steps > 0 and step < warmup_steps:
         return float(step + 1) / float(warmup_steps)
-    denom = max(1, total_steps - warmup_steps)
-    progress = min(1.0, float(step - warmup_steps) / float(denom))
+    decay_len = total_steps - warmup_steps
+    if decay_len <= 1:
+        progress = 1.0
+    else:
+        progress = min(1.0, float(step - warmup_steps) / float(decay_len - 1))
     cosine = 0.5 * (1.0 + math.cos(math.pi * progress))
     return min_lr_ratio + (1.0 - min_lr_ratio) * cosine
 
@@ -91,7 +100,9 @@ def get_lr_multiplier(
 ) -> float:
     if schedule == "cosine":
         return cosine_lr_multiplier(step, total_steps, warmup_steps, min_lr_ratio)
-    return wsd_lr_multiplier(step, total_steps, warmup_steps, decay_steps, min_lr_ratio)
+    if schedule == "wsd":
+        return wsd_lr_multiplier(step, total_steps, warmup_steps, decay_steps, min_lr_ratio)
+    raise ValueError(f"Unknown lr_schedule {schedule!r}. Expected 'wsd' or 'cosine'.")
 
 
 def get_curriculum_seq_batch(
@@ -124,7 +135,7 @@ def get_curriculum_seq_batch(
     if not stages:
         return target_seq_len, target_batch_size
 
-    stage_idx = min(len(stages) - 1, ((step - 1) * len(stages)) // warmup_steps)
+    stage_idx = max(0, min(len(stages) - 1, ((step - 1) * len(stages)) // warmup_steps))
     cur_seq = stages[stage_idx]
     cur_bs = target_batch_size * (target_seq_len // cur_seq)
     return cur_seq, cur_bs
@@ -157,35 +168,42 @@ class StaticStepCUDAGraphRunner:
         self.use_cuda_graphs = device.type == "cuda"
 
         self._pool = None
-        self._static_io: dict[tuple[int, int], tuple[torch.Tensor, torch.Tensor]] = {}
+        self._static_io: dict[tuple[tuple[int, int], torch.dtype], tuple[torch.Tensor, torch.Tensor]] = {}
         self._static_scale = torch.ones((), dtype=torch.float32, device=device)
         self._last_scale_val: Optional[float] = None
-        self._warmup_counts: dict[tuple[tuple[int, int], int], int] = {}
+        self._grads_initialized = False
+        self._warmup_counts: dict[tuple[tuple[int, int], int, Optional[int]], int] = {}
         self._graphs: dict[
-            tuple[tuple[int, int], int],
+            tuple[tuple[int, int], int, Optional[int]],
             tuple[Any, torch.Tensor, torch.Tensor],
         ] = {}
 
     def ensure_static_grads(self) -> None:
         """Pre-allocate permanent `.grad` buffers so backward always accumulates in-place."""
+        if self._grads_initialized:
+            return
         raw = unwrap_model(self.model)
         for p in raw.parameters():
             if p.requires_grad and p.grad is None:
                 p.grad = torch.zeros_like(p)
+        self._grads_initialized = True
 
     def clear(self) -> None:
         """Release all captured graphs and static buffers (e.g. on curriculum shape change)."""
         self._graphs.clear()
         self._static_io.clear()
         self._warmup_counts.clear()
+        self._last_scale_val = None
+        self._grads_initialized = False
         self._pool = None
 
     def _get_static_io(self, shape: tuple[int, int], dtype: torch.dtype) -> tuple[torch.Tensor, torch.Tensor]:
-        if shape not in self._static_io:
+        io_key = (shape, dtype)
+        if io_key not in self._static_io:
             sx = torch.empty(shape, dtype=dtype, device=self.device)
             sy = torch.empty(shape, dtype=dtype, device=self.device)
-            self._static_io[shape] = (sx, sy)
-        return self._static_io[shape]
+            self._static_io[io_key] = (sx, sy)
+        return self._static_io[io_key]
 
     def _forward_backward(
         self,
@@ -193,12 +211,14 @@ class StaticStepCUDAGraphRunner:
         y: torch.Tensor,
         aux_exit: int,
         loss_scale: torch.Tensor,
+        num_loops: Optional[int] = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         with self.autocast_ctx():
             if self.is_looped:
                 out = self.model(
                     x,
                     targets=y,
+                    num_loops=num_loops,
                     deep_supervision=self.deep_supervision,
                     aux_exit=aux_exit,
                 )
@@ -220,10 +240,11 @@ class StaticStepCUDAGraphRunner:
         y: torch.Tensor,
         aux_exit: int,
         loss_scale_val: float,
+        num_loops: Optional[int] = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         self.ensure_static_grads()
         shape = (int(x.shape[0]), int(x.shape[1]))
-        key = (shape, int(aux_exit))
+        key = (shape, int(aux_exit), None if num_loops is None else int(num_loops))
 
         sx, sy = self._get_static_io(shape, x.dtype)
         sx.copy_(x, non_blocking=self.use_cuda_graphs)
@@ -234,7 +255,7 @@ class StaticStepCUDAGraphRunner:
             self._last_scale_val = scale_f
 
         if not self.use_cuda_graphs:
-            return self._forward_backward(sx, sy, aux_exit, self._static_scale)
+            return self._forward_backward(sx, sy, aux_exit, self._static_scale, num_loops=num_loops)
 
         if key in self._graphs:
             g, static_loss, static_final = self._graphs[key]
@@ -244,7 +265,7 @@ class StaticStepCUDAGraphRunner:
         seen = self._warmup_counts.get(key, 0)
         if seen < self.warmup_iters:
             self._warmup_counts[key] = seen + 1
-            return self._forward_backward(sx, sy, aux_exit, self._static_scale)
+            return self._forward_backward(sx, sy, aux_exit, self._static_scale, num_loops=num_loops)
 
         # Capture static forward+backward graph on shared pool after warmup (Triton autotune/compile done).
         if self._pool is None:
@@ -255,7 +276,9 @@ class StaticStepCUDAGraphRunner:
         torch.cuda.synchronize(self.device)
         g = torch.cuda.CUDAGraph()
         with torch.cuda.graph(g, pool=self._pool):
-            l_det, f_det = self._forward_backward(sx, sy, aux_exit, self._static_scale)
+            l_det, f_det = self._forward_backward(
+                sx, sy, aux_exit, self._static_scale, num_loops=num_loops
+            )
             static_loss.copy_(l_det)
             static_final.copy_(f_det)
         self._graphs[key] = (g, static_loss, static_final)
@@ -296,6 +319,13 @@ class SyntheticTokenStream:
             y = y.pin_memory()
         return x, y
 
+    def state_dict(self) -> dict[str, Any]:
+        return {"generator_state": self.gen.get_state()}
+
+    def load_state_dict(self, state: dict[str, Any]) -> None:
+        if state and "generator_state" in state:
+            self.gen.set_state(state["generator_state"])
+
 
 class FineWebEduStream:
     """Deterministic streaming loader for HuggingFaceFW/fineweb-edu with fixed val split."""
@@ -311,21 +341,17 @@ class FineWebEduStream:
         val_batches: int = 16,
         shuffle_buffer: int = 10_000,
     ) -> None:
-        from datasets import load_dataset
-
         self.tokenizer = tokenizer
         self.eos_id = tokenizer.eos_token_id if tokenizer.eos_token_id is not None else 0
         self.seq_len = seq_len
         self.batch_size = batch_size
-
-        ds = load_dataset(
-            dataset_name,
-            name=dataset_config,
-            split="train",
-            streaming=True,
-        )
-        ds = ds.shuffle(seed=seed, buffer_size=shuffle_buffer)
-        self._doc_iter = iter(ds)
+        self._seed = int(seed)
+        self._dataset_name = dataset_name
+        self._dataset_config = dataset_config
+        self._shuffle_buffer = int(shuffle_buffer)
+        self._epoch = 0
+        self._docs_consumed = 0
+        self._doc_iter = self._make_iter(self._epoch)
         self._token_buf: list[int] = []
 
         # Materialize a fixed, deterministic validation set from the front of the stream
@@ -334,9 +360,29 @@ class FineWebEduStream:
         for _ in range(val_batches):
             self.val_data.append(self.next_batch())
 
+    def _make_iter(self, epoch: int):
+        from datasets import load_dataset
+
+        ds = load_dataset(
+            self._dataset_name,
+            name=self._dataset_config,
+            split="train",
+            streaming=True,
+        )
+        ds = ds.shuffle(seed=self._seed + epoch, buffer_size=self._shuffle_buffer)
+        return iter(ds)
+
     def _fill_buffer(self, needed: int) -> None:
         while len(self._token_buf) < needed:
-            doc = next(self._doc_iter)
+            try:
+                doc = next(self._doc_iter)
+                self._docs_consumed += 1
+            except StopIteration:
+                self._epoch += 1
+                self._docs_consumed = 0
+                self._doc_iter = self._make_iter(self._epoch)
+                doc = next(self._doc_iter)
+                self._docs_consumed += 1
             text = doc.get("text", "")
             if not text:
                 continue
@@ -358,9 +404,35 @@ class FineWebEduStream:
         t = torch.tensor(raw, dtype=torch.long).view(self.batch_size, chunk_len)
         return t[:, :-1].contiguous(), t[:, 1:].contiguous()
 
+    def state_dict(self) -> dict[str, Any]:
+        return {
+            "epoch": self._epoch,
+            "docs_consumed": self._docs_consumed,
+            "token_buf": list(self._token_buf),
+        }
+
+    def load_state_dict(self, state: dict[str, Any]) -> None:
+        if not state or "docs_consumed" not in state:
+            return
+        self._epoch = int(state.get("epoch", 0))
+        target_docs = int(state["docs_consumed"])
+        self._doc_iter = self._make_iter(self._epoch)
+        self._docs_consumed = 0
+        for _ in range(target_docs):
+            try:
+                next(self._doc_iter)
+                self._docs_consumed += 1
+            except StopIteration:
+                break
+        self._token_buf = [int(x) for x in state.get("token_buf", [])]
+
 
 def unwrap_model(model: nn.Module) -> nn.Module:
     return model._orig_mod if hasattr(model, "_orig_mod") else model
+
+
+def _unique_tmp_path(target: Path) -> Path:
+    return target.with_name(f"{target.name}.{os.getpid()}.{uuid.uuid4().hex[:8]}.tmp")
 
 
 def backup_checkpoint(
@@ -370,25 +442,39 @@ def backup_checkpoint(
 ) -> None:
     """Optionally copy checkpoint to backup_dir or HTTP PUT to backup_url (non-fatal)."""
     if backup_dir:
+        tmp_dst: Optional[Path] = None
         try:
             dst_dir = Path(backup_dir)
             dst_dir.mkdir(parents=True, exist_ok=True)
-            tmp_dst = dst_dir / (path.name + ".tmp")
             final_dst = dst_dir / path.name
+            tmp_dst = _unique_tmp_path(final_dst)
             shutil.copy2(path, tmp_dst)
             os.replace(tmp_dst, final_dst)
         except Exception as err:
+            if tmp_dst is not None:
+                try:
+                    tmp_dst.unlink(missing_ok=True)
+                except OSError:
+                    pass
             print(f"[backup-dir] warning: failed to copy {path.name}: {err}", flush=True)
 
     if backup_url:
         try:
-            url = backup_url.rstrip("/") + "/" + path.name
+            url = backup_url.rstrip("/") + "/" + urllib.parse.quote(path.name)
             subprocess.run(
                 ["curl", "-fsS", "-T", str(path), url],
                 check=True,
                 timeout=300,
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.PIPE,
+                text=True,
+            )
+        except subprocess.CalledProcessError as err:
+            detail = (err.stderr or "").strip()
+            print(
+                f"[backup-url] warning: failed to upload {path.name}: {err}"
+                + (f" ({detail})" if detail else ""),
+                flush=True,
             )
         except Exception as err:
             print(f"[backup-url] warning: failed to upload {path.name}: {err}", flush=True)
@@ -408,6 +494,7 @@ def save_checkpoint(
     scaler: Optional[torch.amp.GradScaler] = None,
     backup_dir: str = "",
     backup_url: str = "",
+    extra_meta: Optional[dict[str, Any]] = None,
 ) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     raw_model = unwrap_model(model)
@@ -430,11 +517,23 @@ def save_checkpoint(
         payload["data_state"] = data_state
     if scaler is not None and scaler.is_enabled():
         payload["scaler_state_dict"] = scaler.state_dict()
+    if extra_meta:
+        payload.update(extra_meta)
 
-    # Atomic write so Colab disconnects mid-save never corrupt checkpoints.
-    tmp_path = path.with_suffix(path.suffix + ".tmp")
-    torch.save(payload, tmp_path)
-    os.replace(tmp_path, path)
+    # Atomic write + fsync so Colab disconnects mid-save never corrupt checkpoints.
+    tmp_path = _unique_tmp_path(path)
+    try:
+        with open(tmp_path, "wb") as f:
+            torch.save(payload, f)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp_path, path)
+    except Exception:
+        try:
+            tmp_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
 
     if backup_dir or backup_url:
         backup_checkpoint(path, backup_dir=backup_dir, backup_url=backup_url)
@@ -443,31 +542,47 @@ def save_checkpoint(
 def link_or_copy_checkpoint(src: Path, dst: Path) -> None:
     """Atomically hardlink src -> dst (falling back to copy across filesystems)."""
     dst.parent.mkdir(parents=True, exist_ok=True)
-    tmp_dst = dst.with_suffix(dst.suffix + ".tmp")
-    if tmp_dst.exists():
-        tmp_dst.unlink()
+    tmp_dst = _unique_tmp_path(dst)
     try:
-        os.link(src, tmp_dst)
-    except OSError:
-        shutil.copy2(src, tmp_dst)
-    os.replace(tmp_dst, dst)
+        try:
+            os.link(src, tmp_dst)
+        except OSError as err:
+            if err.errno not in (errno.EXDEV, errno.EPERM, errno.EMLINK, errno.EACCES, errno.EOPNOTSUPP):
+                raise
+            shutil.copy2(src, tmp_dst)
+            if tmp_dst.stat().st_size != src.stat().st_size:
+                raise IOError(f"Short copy from {src} to {tmp_dst}")
+        os.replace(tmp_dst, dst)
+    except Exception:
+        try:
+            tmp_dst.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
+
+
+def _numeric_step_checkpoints(out_dir: Path) -> list[Path]:
+    ckpts = []
+    for p in out_dir.glob("ckpt_step_*.pt"):
+        suffix = p.stem[len("ckpt_step_") :]
+        if suffix.isdigit():
+            ckpts.append((int(suffix), p))
+    ckpts.sort(key=lambda pair: pair[0])
+    return [p for _, p in ckpts]
 
 
 def rotate_step_checkpoints(out_dir: Path, keep_last: int) -> None:
-    """Keep only the newest `keep_last` ckpt_step_*.pt files when keep_last > 0."""
+    """Keep only the newest `keep_last` ckpt_step_<N>.pt files when keep_last > 0."""
     if keep_last <= 0:
         return
-    step_ckpts = sorted(
-        out_dir.glob("ckpt_step_*.pt"),
-        key=lambda x: int(x.stem.split("_")[-1]) if x.stem.split("_")[-1].isdigit() else -1,
-    )
+    step_ckpts = _numeric_step_checkpoints(out_dir)
     if len(step_ckpts) <= keep_last:
         return
     for old_ckpt in step_ckpts[:-keep_last]:
         try:
             old_ckpt.unlink()
-        except OSError:
-            pass
+        except OSError as err:
+            print(f"[ckpt-rotate] warning: failed to delete {old_ckpt.name}: {err}", flush=True)
 
 
 def find_resume_checkpoint(out_dir: Path, resume: str) -> Optional[Path]:
@@ -482,10 +597,7 @@ def find_resume_checkpoint(out_dir: Path, resume: str) -> Optional[Path]:
     latest = out_dir / "ckpt_latest.pt"
     if latest.exists():
         return latest
-    step_ckpts = sorted(
-        out_dir.glob("ckpt_step_*.pt"),
-        key=lambda x: int(x.stem.split("_")[-1]) if x.stem.split("_")[-1].isdigit() else -1,
-    )
+    step_ckpts = _numeric_step_checkpoints(out_dir)
     if step_ckpts:
         return step_ckpts[-1]
     return None
@@ -499,23 +611,30 @@ def evaluate_val(
     autocast_ctx,
 ) -> tuple[float, float]:
     """Compute validation cross-entropy loss (final exit) and perplexity."""
+    if not val_batches:
+        print("[eval] warning: val_batches is empty; returning NaN loss/ppl", flush=True)
+        return float("nan"), float("nan")
+    prev_training = {m: m.training for m in model.modules()}
     model.eval()
-    total_loss = torch.zeros((), dtype=torch.float32, device=device)
-    n = 0
-    for x, y in val_batches:
-        x = x.to(device, non_blocking=True)
-        y = y.to(device, non_blocking=True)
-        if device.type == "cuda" and hasattr(torch, "compiler") and hasattr(torch.compiler, "cudagraph_mark_step_begin"):
-            torch.compiler.cudagraph_mark_step_begin()
-        with autocast_ctx():
-            out = model(x, targets=y)
-        loss_t = out.final_loss if out.final_loss is not None else out.loss
-        total_loss.add_(loss_t.detach().float())
-        n += 1
-    model.train()
-    mean_loss = float(total_loss.item()) / max(1, n)
-    ppl = math.exp(min(mean_loss, 20.0))
-    return mean_loss, ppl
+    try:
+        total_loss = torch.zeros((), dtype=torch.float32, device=device)
+        n = 0
+        for x, y in val_batches:
+            x = x.to(device, non_blocking=True)
+            y = y.to(device, non_blocking=True)
+            if device.type == "cuda" and hasattr(torch, "compiler") and hasattr(torch.compiler, "cudagraph_mark_step_begin"):
+                torch.compiler.cudagraph_mark_step_begin()
+            with autocast_ctx():
+                out = model(x, targets=y)
+            loss_t = out.final_loss if out.final_loss is not None else out.loss
+            total_loss.add_(loss_t.detach().float())
+            n += 1
+        mean_loss = float(total_loss.item()) / max(1, n)
+        ppl = math.exp(min(mean_loss, 20.0))
+        return mean_loss, ppl
+    finally:
+        for m, was_train in prev_training.items():
+            m.train(was_train)
 
 
 def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
@@ -663,6 +782,19 @@ def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
 
 
 def train(args: argparse.Namespace) -> dict:
+    if args.seq_len <= 0 or args.batch_size <= 0 or args.grad_accum <= 0:
+        raise ValueError(
+            f"seq_len ({args.seq_len}), batch_size ({args.batch_size}), and grad_accum ({args.grad_accum}) must be > 0"
+        )
+    if args.warmup_frac < 0.0 or args.decay_frac < 0.0 or (args.warmup_frac + args.decay_frac) > 1.0 + 1e-9:
+        raise ValueError(
+            f"Invalid LR fractions: warmup_frac={args.warmup_frac}, decay_frac={args.decay_frac} (sum must be <= 1.0)"
+        )
+    if not (0.0 <= args.min_lr_ratio <= 1.0):
+        raise ValueError(f"min_lr_ratio must be in [0, 1], got {args.min_lr_ratio}")
+    if not (0.0 <= args.seq_warmup_frac <= 1.0):
+        raise ValueError(f"seq_warmup_frac must be in [0, 1], got {args.seq_warmup_frac}")
+
     set_seed(args.seed)
 
     if args.device == "auto":
@@ -718,9 +850,18 @@ def train(args: argparse.Namespace) -> dict:
         cfg = get_preset_config(args.variant, **overrides)
 
     load_canon = (resume_payload is None) and (not args.synthetic)
+    if args.cudagraphs and cfg.use_engram and cfg.engram_dropout > 0.0:
+        print(
+            f"[cudagraphs] warning: forcing engram_dropout {cfg.engram_dropout} -> 0.0 "
+            f"(static CUDA graph replay freezes dropout masks)",
+            flush=True,
+        )
+        cfg.engram_dropout = 0.0
     model = build_model(cfg, load_canon_from_tokenizer=load_canon)
     if resume_payload is not None:
         model.load_state_dict(dict(resume_payload["model_state_dict"]), strict=True)
+    if args.cudagraphs and getattr(model, "engram_table", None) is not None:
+        model.engram_table.dropout.p = 0.0
     ckpt_mode = args.grad_checkpoint_mode
     if args.grad_checkpoint and ckpt_mode == "none":
         ckpt_mode = "full"
@@ -783,14 +924,6 @@ def train(args: argparse.Namespace) -> dict:
         if resume_payload.get("best_val_ppl") is not None:
             best_val_ppl = float(resume_payload["best_val_ppl"])
         last_val_ppl = resume_payload.get("val_ppl")
-        rng_state = resume_payload.get("rng_state")
-        if rng_state is not None:
-            if "python" in rng_state:
-                random.setstate(rng_state["python"])
-            if "torch" in rng_state:
-                torch.set_rng_state(rng_state["torch"])
-            if use_cuda and rng_state.get("cuda") is not None:
-                torch.cuda.set_rng_state_all(rng_state["cuda"])
         print(
             f"[resume] loaded {resume_path} at step={start_step} tokens_seen={tokens_seen:,} "
             f"opt_state={opt_resume_status}",
@@ -877,8 +1010,6 @@ def train(args: argparse.Namespace) -> dict:
             prefetch_batches=args.prefetch_batches,
             pin_memory=use_cuda,
         )
-        if resume_payload is not None and "data_state" in resume_payload:
-            train_stream.load_state_dict(resume_payload["data_state"])
         val_batches = train_stream.val_data
     else:
         tokenizer = load_qwen_tokenizer(cfg.tokenizer_name)
@@ -893,8 +1024,22 @@ def train(args: argparse.Namespace) -> dict:
         )
         val_batches = train_stream.val_data
 
+    if resume_payload is not None and "data_state" in resume_payload and hasattr(train_stream, "load_state_dict"):
+        train_stream.load_state_dict(resume_payload["data_state"])
+
     metrics_path = out_dir / "metrics.jsonl"
     prefetcher = CUDAStreamPrefetcher(train_stream, device=device, enabled=use_cuda)
+
+    # Restore RNG state AFTER stream/val/prefetcher init so resumed runs don't perturb RNG.
+    if resume_payload is not None:
+        rng_state = resume_payload.get("rng_state")
+        if rng_state is not None:
+            if "python" in rng_state:
+                random.setstate(rng_state["python"])
+            if "torch" in rng_state:
+                torch.set_rng_state(rng_state["torch"])
+            if use_cuda and rng_state.get("cuda") is not None:
+                torch.cuda.set_rng_state_all(rng_state["cuda"])
 
     print(
         f"[train] device={device} dtype={amp_dtype} opt={args.optimizer} "
@@ -910,12 +1055,14 @@ def train(args: argparse.Namespace) -> dict:
     model.train()
     t_log = time.perf_counter()
     tokens_since_log = 0
-    saved_stable_end = start_step >= decay_start
+    saved_stable_end = (decay_start <= 0) or (start_step >= decay_start)
     cur_seq_len = args.seq_len
     cur_batch_size = args.batch_size
     accum_loss = torch.zeros((), dtype=torch.float32, device=device)
     accum_final_loss = torch.zeros((), dtype=torch.float32, device=device)
     inv_grad_accum = 1.0 / float(args.grad_accum)
+    skipped_steps = 0
+    fp8_meta = {"fp8": {"enabled": bool(args.fp8), "recipe": args.fp8_recipe}}
 
     try:
         for step in range(start_step + 1, total_steps + 1):
@@ -1001,16 +1148,27 @@ def train(args: argparse.Namespace) -> dict:
                 final_t = out.final_loss if out.final_loss is not None else out.loss
                 accum_final_loss.add_(final_t.detach().float(), alpha=inv_grad_accum)
 
+            grad_norm_t: Optional[torch.Tensor] = None
             if args.grad_clip > 0:
                 if scaler.is_enabled():
                     scaler.unscale_(optimizer)
-                torch.nn.utils.clip_grad_norm_(model.parameters(), args.grad_clip)
+                grad_norm_t = torch.nn.utils.clip_grad_norm_(model.parameters(), args.grad_clip)
 
+            step_skipped = False
             if scaler.is_enabled():
                 scaler.step(optimizer)
                 scaler.update()
             else:
-                optimizer.step()
+                if grad_norm_t is not None and not bool(torch.isfinite(grad_norm_t)):
+                    skipped_steps += 1
+                    step_skipped = True
+                    print(
+                        f"[train] warning: non-finite grad_norm at step {step}; "
+                        f"skipping optimizer step (skipped_steps={skipped_steps})",
+                        flush=True,
+                    )
+                else:
+                    optimizer.step()
 
             tokens_seen += tokens_per_step
             tokens_since_log += tokens_per_step
@@ -1019,6 +1177,7 @@ def train(args: argparse.Namespace) -> dict:
             if (
                 args.lr_schedule == "wsd"
                 and decay_steps > 0
+                and decay_start > 0
                 and not saved_stable_end
                 and step == decay_start
             ):
@@ -1037,22 +1196,25 @@ def train(args: argparse.Namespace) -> dict:
                     scaler=scaler,
                     backup_dir=args.backup_dir,
                     backup_url=args.backup_url,
+                    extra_meta=fp8_meta,
                 )
 
             if step % args.log_every == 0 or step == start_step + 1 or step == total_steps:
-                loss_val = float(accum_loss.item())
-                final_loss_val = float(accum_final_loss.item())
+                loss_val, final_loss_val = torch.stack((accum_loss, accum_final_loss)).tolist()
                 dt = max(1e-6, time.perf_counter() - t_log)
                 tok_s = tokens_since_log / dt
                 cur_lr = optimizer.param_groups[0]["lr"]
                 record = {
                     "step": step,
                     "tokens_seen": tokens_seen,
-                    "loss": round(loss_val, 4),
-                    "final_loss": round(final_loss_val, 4),
+                    "loss": round(float(loss_val), 4),
+                    "final_loss": round(float(final_loss_val), 4),
                     "lr": cur_lr,
                     "tok_s": round(tok_s, 1),
+                    "skipped_steps": skipped_steps,
                 }
+                if step_skipped:
+                    record["step_skipped"] = True
                 print(
                     f"step {step:6d}/{total_steps} | tok {tokens_seen:11,d} | "
                     f"loss {loss_val:.4f} (final {final_loss_val:.4f}) | "
@@ -1084,7 +1246,7 @@ def train(args: argparse.Namespace) -> dict:
                         )
                         + "\n"
                     )
-                if val_ppl < best_val_ppl:
+                if math.isfinite(val_ppl) and val_ppl < best_val_ppl:
                     best_val_ppl = val_ppl
                     save_checkpoint(
                         out_dir / "ckpt_best.pt",
@@ -1100,6 +1262,7 @@ def train(args: argparse.Namespace) -> dict:
                         scaler=scaler,
                         backup_dir=args.backup_dir,
                         backup_url=args.backup_url,
+                        extra_meta=fp8_meta,
                     )
 
             if args.save_every > 0 and step % args.save_every == 0:
@@ -1117,6 +1280,7 @@ def train(args: argparse.Namespace) -> dict:
                     best_val_ppl=best_val_ppl,
                     data_state=_get_data_state(),
                     scaler=scaler,
+                    extra_meta=fp8_meta,
                 )
                 link_or_copy_checkpoint(step_ckpt, latest_ckpt)
                 if args.backup_dir or args.backup_url:
@@ -1126,22 +1290,24 @@ def train(args: argparse.Namespace) -> dict:
                 rotate_step_checkpoints(out_dir, args.keep_last_ckpts)
 
         final_ckpt = out_dir / "ckpt_final.pt"
-        save_checkpoint(
-            final_ckpt,
-            model,
-            optimizer,
-            cfg,
-            total_steps,
-            tokens_seen,
-            last_val_ppl,
-            param_counts,
-            best_val_ppl=best_val_ppl,
-            data_state=_get_data_state(),
-            scaler=scaler,
-            backup_dir=args.backup_dir,
-            backup_url=args.backup_url,
-        )
-        link_or_copy_checkpoint(final_ckpt, out_dir / "ckpt_latest.pt")
+        if total_steps > start_step or not final_ckpt.exists():
+            save_checkpoint(
+                final_ckpt,
+                model,
+                optimizer,
+                cfg,
+                max(start_step, total_steps),
+                tokens_seen,
+                last_val_ppl,
+                param_counts,
+                best_val_ppl=best_val_ppl,
+                data_state=_get_data_state(),
+                scaler=scaler,
+                backup_dir=args.backup_dir,
+                backup_url=args.backup_url,
+                extra_meta=fp8_meta,
+            )
+            link_or_copy_checkpoint(final_ckpt, out_dir / "ckpt_latest.pt")
     finally:
         prefetcher.close()
 

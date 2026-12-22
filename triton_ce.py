@@ -32,7 +32,7 @@ try:
     import triton.language as tl
 
     HAS_TRITON = True
-except Exception:
+except ImportError:
     triton = None
     tl = None
     HAS_TRITON = False
@@ -96,6 +96,24 @@ if HAS_TRITON:
         triton.Config({"BLOCK_V": 256, "BLOCK_N": 128}, num_warps=8, num_stages=2),
     ]
 
+    def _prune_dual_ieee_configs(configs, named_args, **kwargs):
+        # fp32 IEEE FMA dot products (used only in fp32 tests/debug, never bf16/fp16 training)
+        # spill massively in ptxas on large dual-exit tiles; prune to 64x64 for fast compilation.
+        is_ieee = (
+            bool(kwargs.get("USE_IEEE", False))
+            or bool(named_args.get("USE_IEEE", False))
+            or getattr(named_args.get("W_ptr"), "dtype", None) == torch.float32
+        )
+        if is_ieee:
+            small = [
+                c
+                for c in configs
+                if c.kwargs.get("BLOCK_N", 0) <= 64 and c.kwargs.get("BLOCK_V", 0) <= 64
+            ]
+            if small:
+                return small
+        return configs
+
     @triton.autotune(configs=_FWD_DX_CONFIGS, key=["N_BUCKET", "V", "D_PAD"])
     @triton.jit
     def _linear_ce_fwd_kernel(
@@ -112,7 +130,7 @@ if HAS_TRITON:
         stride_wv,
         stride_wd,
         ignore_index,
-        N_BUCKET: tl.constexpr,
+        N_BUCKET,
         D_PAD: tl.constexpr,
         EVEN_D: tl.constexpr,
         EVEN_V: tl.constexpr,
@@ -146,21 +164,6 @@ if HAS_TRITON:
                 eviction_policy="evict_first",
             )
 
-        t_tile = tl.load(T_ptr + n_offs, mask=n_mask, other=ignore_index)
-        valid = n_mask & (t_tile != ignore_index)
-        safe_t = tl.where(valid, t_tile, 0).to(tl.int64)
-
-        wt_ptrs = (
-            W_ptr
-            + safe_t[:, None] * stride_wv
-            + d_offs[None, :].to(tl.int64) * stride_wd
-        )
-        if EVEN_D:
-            w_target = tl.load(wt_ptrs, mask=valid[:, None], other=0.0)
-        else:
-            w_target = tl.load(wt_ptrs, mask=valid[:, None] & d_mask[None, :], other=0.0)
-        target_logit = tl.sum(x_tile.to(tl.float32) * w_target.to(tl.float32), axis=1)
-
         m_i = tl.full([BLOCK_N], float("-inf"), dtype=tl.float32)
         l_i = tl.zeros([BLOCK_N], dtype=tl.float32)
 
@@ -174,16 +177,23 @@ if HAS_TRITON:
 
         for v_start in range(0, V, BLOCK_V):
             if EVEN_V and EVEN_D:
-                w_tile = tl.load(w_ptrs)
+                w_tile = tl.load(w_ptrs, eviction_policy="evict_last")
             elif EVEN_V:
-                w_tile = tl.load(w_ptrs, mask=d_mask[None, :], other=0.0)
+                w_tile = tl.load(
+                    w_ptrs, mask=d_mask[None, :], other=0.0, eviction_policy="evict_last"
+                )
             else:
                 v_mask = (v_start + v_init) < V
                 if EVEN_D:
-                    w_tile = tl.load(w_ptrs, mask=v_mask[:, None], other=0.0)
+                    w_tile = tl.load(
+                        w_ptrs, mask=v_mask[:, None], other=0.0, eviction_policy="evict_last"
+                    )
                 else:
                     w_tile = tl.load(
-                        w_ptrs, mask=v_mask[:, None] & d_mask[None, :], other=0.0
+                        w_ptrs,
+                        mask=v_mask[:, None] & d_mask[None, :],
+                        other=0.0,
+                        eviction_policy="evict_last",
                     )
 
             if USE_IEEE:
@@ -200,11 +210,26 @@ if HAS_TRITON:
             logits_2 = logits * LOG2E
             m_block = tl.max(logits_2, axis=1)
             m_new = tl.maximum(m_i, m_block)
-            alpha = tl.exp2(m_i - m_new)
+            alpha = tl.where(m_new == float("-inf"), 0.0, tl.exp2(m_i - m_new))
             p = tl.exp2(logits_2 - m_new[:, None])
             l_i = l_i * alpha + tl.sum(p, axis=1)
             m_i = m_new
             w_ptrs += w_step
+
+        # Gather W[t_n] after V-loop while W is L2-hot and out of the main loop's live registers.
+        t_tile = tl.load(T_ptr + n_offs, mask=n_mask, other=ignore_index)
+        valid = n_mask & (t_tile != ignore_index) & (t_tile >= 0) & (t_tile < V)
+        safe_t = tl.where(valid, t_tile, 0).to(tl.int64)
+        wt_ptrs = (
+            W_ptr
+            + safe_t[:, None] * stride_wv
+            + d_offs[None, :].to(tl.int64) * stride_wd
+        )
+        if EVEN_D:
+            w_target = tl.load(wt_ptrs, mask=valid[:, None], other=0.0)
+        else:
+            w_target = tl.load(wt_ptrs, mask=valid[:, None] & d_mask[None, :], other=0.0)
+        target_logit = tl.sum(x_tile.to(tl.float32) * w_target.to(tl.float32), axis=1)
 
         lse_2 = m_i + tl.log2(l_i)
         loss_i = tl.where(valid, lse_2 * LN2 - target_logit, 0.0)
@@ -232,7 +257,7 @@ if HAS_TRITON:
         stride_dxn,
         stride_dxd,
         ignore_index,
-        N_BUCKET: tl.constexpr,
+        N_BUCKET,
         D_PAD: tl.constexpr,
         EVEN_D: tl.constexpr,
         EVEN_V: tl.constexpr,
@@ -268,20 +293,7 @@ if HAS_TRITON:
                 eviction_policy="evict_first",
             )
 
-        t_tile = tl.load(T_ptr + n_offs, mask=n_mask, other=ignore_index)
-        valid = n_mask & (t_tile != ignore_index)
-        safe_t = tl.where(valid, t_tile, 0).to(tl.int64)
         lse_2 = tl.load(LSE2_ptr + n_offs, mask=n_mask, other=float("inf"))
-
-        wt_ptrs = (
-            W_ptr
-            + safe_t[:, None] * stride_wv
-            + d_offs[None, :].to(tl.int64) * stride_wd
-        )
-        if EVEN_D:
-            w_target = tl.load(wt_ptrs, mask=valid[:, None], other=0.0)
-        else:
-            w_target = tl.load(wt_ptrs, mask=valid[:, None] & d_mask[None, :], other=0.0)
 
         dx_acc = tl.zeros([BLOCK_N, D_PAD], dtype=tl.float32)
 
@@ -295,16 +307,23 @@ if HAS_TRITON:
 
         for v_start in range(0, V, BLOCK_V):
             if EVEN_V and EVEN_D:
-                w_tile = tl.load(w_ptrs)
+                w_tile = tl.load(w_ptrs, eviction_policy="evict_last")
             elif EVEN_V:
-                w_tile = tl.load(w_ptrs, mask=d_mask[None, :], other=0.0)
+                w_tile = tl.load(
+                    w_ptrs, mask=d_mask[None, :], other=0.0, eviction_policy="evict_last"
+                )
             else:
                 v_mask = (v_start + v_init) < V
                 if EVEN_D:
-                    w_tile = tl.load(w_ptrs, mask=v_mask[:, None], other=0.0)
+                    w_tile = tl.load(
+                        w_ptrs, mask=v_mask[:, None], other=0.0, eviction_policy="evict_last"
+                    )
                 else:
                     w_tile = tl.load(
-                        w_ptrs, mask=v_mask[:, None] & d_mask[None, :], other=0.0
+                        w_ptrs,
+                        mask=v_mask[:, None] & d_mask[None, :],
+                        other=0.0,
+                        eviction_policy="evict_last",
                     )
 
             if USE_IEEE:
@@ -330,6 +349,19 @@ if HAS_TRITON:
             else:
                 dx_acc = tl.dot(probs_cast, w_tile, acc=dx_acc, out_dtype=tl.float32)
             w_ptrs += w_step
+
+        t_tile = tl.load(T_ptr + n_offs, mask=n_mask, other=ignore_index)
+        valid = n_mask & (t_tile != ignore_index) & (t_tile >= 0) & (t_tile < V)
+        safe_t = tl.where(valid, t_tile, 0).to(tl.int64)
+        wt_ptrs = (
+            W_ptr
+            + safe_t[:, None] * stride_wv
+            + d_offs[None, :].to(tl.int64) * stride_wd
+        )
+        if EVEN_D:
+            w_target = tl.load(wt_ptrs, mask=valid[:, None], other=0.0)
+        else:
+            w_target = tl.load(wt_ptrs, mask=valid[:, None] & d_mask[None, :], other=0.0)
 
         if PROB_SCALE != 1.0:
             dx_raw = dx_acc * (1.0 / PROB_SCALE) - w_target.to(tl.float32)
@@ -367,7 +399,7 @@ if HAS_TRITON:
         stride_wd,
         stride_dwv,
         stride_dwd,
-        N_BUCKET: tl.constexpr,
+        N_BUCKET,
         D_PAD: tl.constexpr,
         EVEN_D: tl.constexpr,
         EVEN_N: tl.constexpr,
@@ -416,19 +448,28 @@ if HAS_TRITON:
 
         for n_start in range(0, N, BLOCK_N):
             if EVEN_N and EVEN_D:
-                lse_2 = tl.load(lse_ptrs)
-                x_tile = tl.load(x_ptrs)
+                lse_2 = tl.load(lse_ptrs, eviction_policy="evict_last")
+                x_tile = tl.load(x_ptrs, eviction_policy="evict_last")
             elif EVEN_N:
-                lse_2 = tl.load(lse_ptrs)
-                x_tile = tl.load(x_ptrs, mask=d_mask[None, :], other=0.0)
+                lse_2 = tl.load(lse_ptrs, eviction_policy="evict_last")
+                x_tile = tl.load(
+                    x_ptrs, mask=d_mask[None, :], other=0.0, eviction_policy="evict_last"
+                )
             else:
                 n_mask = (n_start + n_init) < N
-                lse_2 = tl.load(lse_ptrs, mask=n_mask, other=float("inf"))
+                lse_2 = tl.load(
+                    lse_ptrs, mask=n_mask, other=float("inf"), eviction_policy="evict_last"
+                )
                 if EVEN_D:
-                    x_tile = tl.load(x_ptrs, mask=n_mask[:, None], other=0.0)
+                    x_tile = tl.load(
+                        x_ptrs, mask=n_mask[:, None], other=0.0, eviction_policy="evict_last"
+                    )
                 else:
                     x_tile = tl.load(
-                        x_ptrs, mask=n_mask[:, None] & d_mask[None, :], other=0.0
+                        x_ptrs,
+                        mask=n_mask[:, None] & d_mask[None, :],
+                        other=0.0,
+                        eviction_policy="evict_last",
                     )
 
             if USE_IEEE:
@@ -454,7 +495,7 @@ if HAS_TRITON:
             x_ptrs += x_step
             lse_ptrs += BLOCK_N
 
-        dw_out = dw_acc * (scale / PROB_SCALE)
+        dw_out = (dw_acc * (1.0 / PROB_SCALE)) * scale
         dw_ptrs = (
             DW_ptr
             + v_offs[:, None].to(tl.int64) * stride_dwv
@@ -469,7 +510,11 @@ if HAS_TRITON:
     # Dual-exit single-pass fused Triton kernels (stream W ONCE for 2 exits)
     # -----------------------------------------------------------------------
 
-    @triton.autotune(configs=_DUAL_FWD_DX_CONFIGS, key=["N_BUCKET", "V", "D_PAD"])
+    @triton.autotune(
+        configs=_DUAL_FWD_DX_CONFIGS,
+        key=["N_BUCKET", "V", "D_PAD"],
+        prune_configs_by={"early_config_prune": _prune_dual_ieee_configs},
+    )
     @triton.jit
     def _dual_linear_ce_fwd_kernel(
         X1_ptr,
@@ -490,7 +535,7 @@ if HAS_TRITON:
         stride_wv,
         stride_wd,
         ignore_index,
-        N_BUCKET: tl.constexpr,
+        N_BUCKET,
         D_PAD: tl.constexpr,
         EVEN_D: tl.constexpr,
         EVEN_V: tl.constexpr,
@@ -538,24 +583,6 @@ if HAS_TRITON:
                 eviction_policy="evict_first",
             )
 
-        t_tile = tl.load(T_ptr + n_offs, mask=n_mask, other=ignore_index)
-        valid = n_mask & (t_tile != ignore_index)
-        safe_t = tl.where(valid, t_tile, 0).to(tl.int64)
-
-        wt_ptrs = (
-            W_ptr
-            + safe_t[:, None] * stride_wv
-            + d_offs[None, :].to(tl.int64) * stride_wd
-        )
-        if EVEN_D:
-            w_target = tl.load(wt_ptrs, mask=valid[:, None], other=0.0).to(tl.float32)
-        else:
-            w_target = tl.load(
-                wt_ptrs, mask=valid[:, None] & d_mask[None, :], other=0.0
-            ).to(tl.float32)
-        tlogit1 = tl.sum(x1_tile.to(tl.float32) * w_target, axis=1)
-        tlogit2 = tl.sum(x2_tile.to(tl.float32) * w_target, axis=1)
-
         m1 = tl.full([BLOCK_N], float("-inf"), dtype=tl.float32)
         l1 = tl.zeros([BLOCK_N], dtype=tl.float32)
         m2 = tl.full([BLOCK_N], float("-inf"), dtype=tl.float32)
@@ -571,16 +598,23 @@ if HAS_TRITON:
 
         for v_start in range(0, V, BLOCK_V):
             if EVEN_V and EVEN_D:
-                w_tile = tl.load(w_ptrs)
+                w_tile = tl.load(w_ptrs, eviction_policy="evict_last")
             elif EVEN_V:
-                w_tile = tl.load(w_ptrs, mask=d_mask[None, :], other=0.0)
+                w_tile = tl.load(
+                    w_ptrs, mask=d_mask[None, :], other=0.0, eviction_policy="evict_last"
+                )
             else:
                 v_mask = (v_start + v_init) < V
                 if EVEN_D:
-                    w_tile = tl.load(w_ptrs, mask=v_mask[:, None], other=0.0)
+                    w_tile = tl.load(
+                        w_ptrs, mask=v_mask[:, None], other=0.0, eviction_policy="evict_last"
+                    )
                 else:
                     w_tile = tl.load(
-                        w_ptrs, mask=v_mask[:, None] & d_mask[None, :], other=0.0
+                        w_ptrs,
+                        mask=v_mask[:, None] & d_mask[None, :],
+                        other=0.0,
+                        eviction_policy="evict_last",
                     )
             wt = tl.trans(w_tile)
 
@@ -599,16 +633,35 @@ if HAS_TRITON:
             l1_2 = logits1 * LOG2E
             mb1 = tl.max(l1_2, axis=1)
             mn1 = tl.maximum(m1, mb1)
-            l1 = l1 * tl.exp2(m1 - mn1) + tl.sum(tl.exp2(l1_2 - mn1[:, None]), axis=1)
+            a1 = tl.where(mn1 == float("-inf"), 0.0, tl.exp2(m1 - mn1))
+            l1 = l1 * a1 + tl.sum(tl.exp2(l1_2 - mn1[:, None]), axis=1)
             m1 = mn1
 
             l2_2 = logits2 * LOG2E
             mb2 = tl.max(l2_2, axis=1)
             mn2 = tl.maximum(m2, mb2)
-            l2 = l2 * tl.exp2(m2 - mn2) + tl.sum(tl.exp2(l2_2 - mn2[:, None]), axis=1)
+            a2 = tl.where(mn2 == float("-inf"), 0.0, tl.exp2(m2 - mn2))
+            l2 = l2 * a2 + tl.sum(tl.exp2(l2_2 - mn2[:, None]), axis=1)
             m2 = mn2
 
             w_ptrs += w_step
+
+        t_tile = tl.load(T_ptr + n_offs, mask=n_mask, other=ignore_index)
+        valid = n_mask & (t_tile != ignore_index) & (t_tile >= 0) & (t_tile < V)
+        safe_t = tl.where(valid, t_tile, 0).to(tl.int64)
+        wt_ptrs = (
+            W_ptr
+            + safe_t[:, None] * stride_wv
+            + d_offs[None, :].to(tl.int64) * stride_wd
+        )
+        if EVEN_D:
+            w_target = tl.load(wt_ptrs, mask=valid[:, None], other=0.0).to(tl.float32)
+        else:
+            w_target = tl.load(
+                wt_ptrs, mask=valid[:, None] & d_mask[None, :], other=0.0
+            ).to(tl.float32)
+        tlogit1 = tl.sum(x1_tile.to(tl.float32) * w_target, axis=1)
+        tlogit2 = tl.sum(x2_tile.to(tl.float32) * w_target, axis=1)
 
         lse1 = m1 + tl.log2(l1)
         lse2 = m2 + tl.log2(l2)
@@ -619,7 +672,11 @@ if HAS_TRITON:
         tl.store(LOSS1_ptr + n_offs, loss1_i, mask=n_mask)
         tl.store(LOSS2_ptr + n_offs, loss2_i, mask=n_mask)
 
-    @triton.autotune(configs=_DUAL_FWD_DX_CONFIGS, key=["N_BUCKET", "V", "D_PAD"])
+    @triton.autotune(
+        configs=_DUAL_FWD_DX_CONFIGS,
+        key=["N_BUCKET", "V", "D_PAD"],
+        prune_configs_by={"early_config_prune": _prune_dual_ieee_configs},
+    )
     @triton.jit
     def _dual_linear_ce_dx_kernel(
         X1_ptr,
@@ -646,7 +703,7 @@ if HAS_TRITON:
         stride_dx2n,
         stride_dx2d,
         ignore_index,
-        N_BUCKET: tl.constexpr,
+        N_BUCKET,
         D_PAD: tl.constexpr,
         EVEN_D: tl.constexpr,
         EVEN_V: tl.constexpr,
@@ -654,6 +711,8 @@ if HAS_TRITON:
         BLOCK_V: tl.constexpr,
         PROB_SCALE: tl.constexpr,
         USE_IEEE: tl.constexpr,
+        COMPUTE_DX1: tl.constexpr,
+        COMPUTE_DX2: tl.constexpr,
     ):
         LOG2E: tl.constexpr = 1.4426950408889634
 
@@ -663,46 +722,116 @@ if HAS_TRITON:
         n_mask = n_offs < N
         d_mask = d_offs < D
 
-        scale1 = tl.load(SCALE1_ptr)
-        scale2 = tl.load(SCALE2_ptr)
+        if COMPUTE_DX1:
+            scale1 = tl.load(SCALE1_ptr)
+            x1_ptrs = (
+                X1_ptr
+                + n_offs[:, None].to(tl.int64) * stride_x1n
+                + d_offs[None, :].to(tl.int64) * stride_x1d
+            )
+            if EVEN_D:
+                x1_tile = tl.load(
+                    x1_ptrs, mask=n_mask[:, None], other=0.0, eviction_policy="evict_first"
+                )
+            else:
+                x1_tile = tl.load(
+                    x1_ptrs,
+                    mask=n_mask[:, None] & d_mask[None, :],
+                    other=0.0,
+                    eviction_policy="evict_first",
+                )
+            lse1 = tl.load(LSE1_ptr + n_offs, mask=n_mask, other=float("inf"))
+            dx1_acc = tl.zeros([BLOCK_N, D_PAD], dtype=tl.float32)
 
-        x1_ptrs = (
-            X1_ptr
-            + n_offs[:, None].to(tl.int64) * stride_x1n
-            + d_offs[None, :].to(tl.int64) * stride_x1d
+        if COMPUTE_DX2:
+            scale2 = tl.load(SCALE2_ptr)
+            x2_ptrs = (
+                X2_ptr
+                + n_offs[:, None].to(tl.int64) * stride_x2n
+                + d_offs[None, :].to(tl.int64) * stride_x2d
+            )
+            if EVEN_D:
+                x2_tile = tl.load(
+                    x2_ptrs, mask=n_mask[:, None], other=0.0, eviction_policy="evict_first"
+                )
+            else:
+                x2_tile = tl.load(
+                    x2_ptrs,
+                    mask=n_mask[:, None] & d_mask[None, :],
+                    other=0.0,
+                    eviction_policy="evict_first",
+                )
+            lse2 = tl.load(LSE2_ptr + n_offs, mask=n_mask, other=float("inf"))
+            dx2_acc = tl.zeros([BLOCK_N, D_PAD], dtype=tl.float32)
+
+        v_init = tl.arange(0, BLOCK_V)
+        w_ptrs = (
+            W_ptr
+            + v_init[:, None].to(tl.int64) * stride_wv
+            + d_offs[None, :].to(tl.int64) * stride_wd
         )
-        x2_ptrs = (
-            X2_ptr
-            + n_offs[:, None].to(tl.int64) * stride_x2n
-            + d_offs[None, :].to(tl.int64) * stride_x2d
-        )
-        if EVEN_D:
-            x1_tile = tl.load(
-                x1_ptrs, mask=n_mask[:, None], other=0.0, eviction_policy="evict_first"
-            )
-            x2_tile = tl.load(
-                x2_ptrs, mask=n_mask[:, None], other=0.0, eviction_policy="evict_first"
-            )
-        else:
-            x1_tile = tl.load(
-                x1_ptrs,
-                mask=n_mask[:, None] & d_mask[None, :],
-                other=0.0,
-                eviction_policy="evict_first",
-            )
-            x2_tile = tl.load(
-                x2_ptrs,
-                mask=n_mask[:, None] & d_mask[None, :],
-                other=0.0,
-                eviction_policy="evict_first",
-            )
+        w_step = BLOCK_V * stride_wv
+
+        for v_start in range(0, V, BLOCK_V):
+            if EVEN_V and EVEN_D:
+                w_tile = tl.load(w_ptrs, eviction_policy="evict_last")
+            elif EVEN_V:
+                w_tile = tl.load(
+                    w_ptrs, mask=d_mask[None, :], other=0.0, eviction_policy="evict_last"
+                )
+            else:
+                v_mask = (v_start + v_init) < V
+                if EVEN_D:
+                    w_tile = tl.load(
+                        w_ptrs, mask=v_mask[:, None], other=0.0, eviction_policy="evict_last"
+                    )
+                else:
+                    w_tile = tl.load(
+                        w_ptrs,
+                        mask=v_mask[:, None] & d_mask[None, :],
+                        other=0.0,
+                        eviction_policy="evict_last",
+                    )
+            wt = tl.trans(w_tile)
+
+            if COMPUTE_DX1:
+                if USE_IEEE:
+                    logits1 = tl.dot(x1_tile, wt, input_precision="ieee", out_dtype=tl.float32)
+                else:
+                    logits1 = tl.dot(x1_tile, wt, out_dtype=tl.float32)
+                if not EVEN_V:
+                    v_mask = (v_start + v_init) < V
+                    logits1 = tl.where(v_mask[None, :], logits1, float("-inf"))
+                p1 = tl.exp2(logits1 * LOG2E - lse1[:, None])
+                p1_c = (p1 * PROB_SCALE).to(x1_tile.dtype) if PROB_SCALE != 1.0 else p1.to(x1_tile.dtype)
+                if USE_IEEE:
+                    dx1_acc = tl.dot(
+                        p1_c, w_tile, acc=dx1_acc, input_precision="ieee", out_dtype=tl.float32
+                    )
+                else:
+                    dx1_acc = tl.dot(p1_c, w_tile, acc=dx1_acc, out_dtype=tl.float32)
+
+            if COMPUTE_DX2:
+                if USE_IEEE:
+                    logits2 = tl.dot(x2_tile, wt, input_precision="ieee", out_dtype=tl.float32)
+                else:
+                    logits2 = tl.dot(x2_tile, wt, out_dtype=tl.float32)
+                if not EVEN_V:
+                    v_mask = (v_start + v_init) < V
+                    logits2 = tl.where(v_mask[None, :], logits2, float("-inf"))
+                p2 = tl.exp2(logits2 * LOG2E - lse2[:, None])
+                p2_c = (p2 * PROB_SCALE).to(x2_tile.dtype) if PROB_SCALE != 1.0 else p2.to(x2_tile.dtype)
+                if USE_IEEE:
+                    dx2_acc = tl.dot(
+                        p2_c, w_tile, acc=dx2_acc, input_precision="ieee", out_dtype=tl.float32
+                    )
+                else:
+                    dx2_acc = tl.dot(p2_c, w_tile, acc=dx2_acc, out_dtype=tl.float32)
+            w_ptrs += w_step
 
         t_tile = tl.load(T_ptr + n_offs, mask=n_mask, other=ignore_index)
-        valid = n_mask & (t_tile != ignore_index)
+        valid = n_mask & (t_tile != ignore_index) & (t_tile >= 0) & (t_tile < V)
         safe_t = tl.where(valid, t_tile, 0).to(tl.int64)
-        lse1 = tl.load(LSE1_ptr + n_offs, mask=n_mask, other=float("inf"))
-        lse2 = tl.load(LSE2_ptr + n_offs, mask=n_mask, other=float("inf"))
-
         wt_ptrs = (
             W_ptr
             + safe_t[:, None] * stride_wv
@@ -715,101 +844,45 @@ if HAS_TRITON:
                 wt_ptrs, mask=valid[:, None] & d_mask[None, :], other=0.0
             ).to(tl.float32)
 
-        dx1_acc = tl.zeros([BLOCK_N, D_PAD], dtype=tl.float32)
-        dx2_acc = tl.zeros([BLOCK_N, D_PAD], dtype=tl.float32)
-
-        v_init = tl.arange(0, BLOCK_V)
-        w_ptrs = (
-            W_ptr
-            + v_init[:, None].to(tl.int64) * stride_wv
-            + d_offs[None, :].to(tl.int64) * stride_wd
-        )
-        w_step = BLOCK_V * stride_wv
-
-        for v_start in range(0, V, BLOCK_V):
-            if EVEN_V and EVEN_D:
-                w_tile = tl.load(w_ptrs)
-            elif EVEN_V:
-                w_tile = tl.load(w_ptrs, mask=d_mask[None, :], other=0.0)
-            else:
-                v_mask = (v_start + v_init) < V
-                if EVEN_D:
-                    w_tile = tl.load(w_ptrs, mask=v_mask[:, None], other=0.0)
-                else:
-                    w_tile = tl.load(
-                        w_ptrs, mask=v_mask[:, None] & d_mask[None, :], other=0.0
-                    )
-            wt = tl.trans(w_tile)
-
-            if USE_IEEE:
-                logits1 = tl.dot(x1_tile, wt, input_precision="ieee", out_dtype=tl.float32)
-                logits2 = tl.dot(x2_tile, wt, input_precision="ieee", out_dtype=tl.float32)
-            else:
-                logits1 = tl.dot(x1_tile, wt, out_dtype=tl.float32)
-                logits2 = tl.dot(x2_tile, wt, out_dtype=tl.float32)
-
-            if not EVEN_V:
-                v_mask = (v_start + v_init) < V
-                logits1 = tl.where(v_mask[None, :], logits1, float("-inf"))
-                logits2 = tl.where(v_mask[None, :], logits2, float("-inf"))
-
-            p1 = tl.exp2(logits1 * LOG2E - lse1[:, None])
-            p2 = tl.exp2(logits2 * LOG2E - lse2[:, None])
-            if PROB_SCALE != 1.0:
-                p1_c = (p1 * PROB_SCALE).to(x1_tile.dtype)
-                p2_c = (p2 * PROB_SCALE).to(x2_tile.dtype)
-            else:
-                p1_c = p1.to(x1_tile.dtype)
-                p2_c = p2.to(x2_tile.dtype)
-
-            if USE_IEEE:
-                dx1_acc = tl.dot(
-                    p1_c, w_tile, acc=dx1_acc, input_precision="ieee", out_dtype=tl.float32
-                )
-                dx2_acc = tl.dot(
-                    p2_c, w_tile, acc=dx2_acc, input_precision="ieee", out_dtype=tl.float32
-                )
-            else:
-                dx1_acc = tl.dot(p1_c, w_tile, acc=dx1_acc, out_dtype=tl.float32)
-                dx2_acc = tl.dot(p2_c, w_tile, acc=dx2_acc, out_dtype=tl.float32)
-            w_ptrs += w_step
-
-        if PROB_SCALE != 1.0:
-            dx1_raw = dx1_acc * (1.0 / PROB_SCALE) - w_target
-            dx2_raw = dx2_acc * (1.0 / PROB_SCALE) - w_target
-        else:
-            dx1_raw = dx1_acc - w_target
-            dx2_raw = dx2_acc - w_target
-
-        dx1_out = tl.where(valid[:, None], dx1_raw * scale1, 0.0)
-        dx2_out = tl.where(valid[:, None], dx2_raw * scale2, 0.0)
-
-        dx1_ptrs = (
-            DX1_ptr
-            + n_offs[:, None].to(tl.int64) * stride_dx1n
-            + d_offs[None, :].to(tl.int64) * stride_dx1d
-        )
-        dx2_ptrs = (
-            DX2_ptr
-            + n_offs[:, None].to(tl.int64) * stride_dx2n
-            + d_offs[None, :].to(tl.int64) * stride_dx2d
-        )
-        if EVEN_D:
-            tl.store(dx1_ptrs, dx1_out.to(DX1_ptr.dtype.element_ty), mask=n_mask[:, None])
-            tl.store(dx2_ptrs, dx2_out.to(DX2_ptr.dtype.element_ty), mask=n_mask[:, None])
-        else:
-            tl.store(
-                dx1_ptrs,
-                dx1_out.to(DX1_ptr.dtype.element_ty),
-                mask=n_mask[:, None] & d_mask[None, :],
+        if COMPUTE_DX1:
+            dx1_raw = (dx1_acc * (1.0 / PROB_SCALE) - w_target) if PROB_SCALE != 1.0 else (dx1_acc - w_target)
+            dx1_out = tl.where(valid[:, None], dx1_raw * scale1, 0.0)
+            dx1_ptrs = (
+                DX1_ptr
+                + n_offs[:, None].to(tl.int64) * stride_dx1n
+                + d_offs[None, :].to(tl.int64) * stride_dx1d
             )
-            tl.store(
-                dx2_ptrs,
-                dx2_out.to(DX2_ptr.dtype.element_ty),
-                mask=n_mask[:, None] & d_mask[None, :],
-            )
+            if EVEN_D:
+                tl.store(dx1_ptrs, dx1_out.to(DX1_ptr.dtype.element_ty), mask=n_mask[:, None])
+            else:
+                tl.store(
+                    dx1_ptrs,
+                    dx1_out.to(DX1_ptr.dtype.element_ty),
+                    mask=n_mask[:, None] & d_mask[None, :],
+                )
 
-    @triton.autotune(configs=_DUAL_DW_CONFIGS, key=["N_BUCKET", "V", "D_PAD"])
+        if COMPUTE_DX2:
+            dx2_raw = (dx2_acc * (1.0 / PROB_SCALE) - w_target) if PROB_SCALE != 1.0 else (dx2_acc - w_target)
+            dx2_out = tl.where(valid[:, None], dx2_raw * scale2, 0.0)
+            dx2_ptrs = (
+                DX2_ptr
+                + n_offs[:, None].to(tl.int64) * stride_dx2n
+                + d_offs[None, :].to(tl.int64) * stride_dx2d
+            )
+            if EVEN_D:
+                tl.store(dx2_ptrs, dx2_out.to(DX2_ptr.dtype.element_ty), mask=n_mask[:, None])
+            else:
+                tl.store(
+                    dx2_ptrs,
+                    dx2_out.to(DX2_ptr.dtype.element_ty),
+                    mask=n_mask[:, None] & d_mask[None, :],
+                )
+
+    @triton.autotune(
+        configs=_DUAL_DW_CONFIGS,
+        key=["N_BUCKET", "V", "D_PAD"],
+        prune_configs_by={"early_config_prune": _prune_dual_ieee_configs},
+    )
     @triton.jit
     def _dual_linear_ce_dw_kernel(
         X1_ptr,
@@ -832,7 +905,7 @@ if HAS_TRITON:
         stride_wd,
         stride_dwv,
         stride_dwd,
-        N_BUCKET: tl.constexpr,
+        N_BUCKET,
         D_PAD: tl.constexpr,
         EVEN_D: tl.constexpr,
         EVEN_N: tl.constexpr,
@@ -893,28 +966,46 @@ if HAS_TRITON:
 
         for n_start in range(0, N, BLOCK_N):
             if EVEN_N and EVEN_D:
-                lse1 = tl.load(lse1_ptrs)
-                lse2 = tl.load(lse2_ptrs)
-                x1_tile = tl.load(x1_ptrs)
-                x2_tile = tl.load(x2_ptrs)
+                lse1 = tl.load(lse1_ptrs, eviction_policy="evict_last")
+                lse2 = tl.load(lse2_ptrs, eviction_policy="evict_last")
+                x1_tile = tl.load(x1_ptrs, eviction_policy="evict_last")
+                x2_tile = tl.load(x2_ptrs, eviction_policy="evict_last")
             elif EVEN_N:
-                lse1 = tl.load(lse1_ptrs)
-                lse2 = tl.load(lse2_ptrs)
-                x1_tile = tl.load(x1_ptrs, mask=d_mask[None, :], other=0.0)
-                x2_tile = tl.load(x2_ptrs, mask=d_mask[None, :], other=0.0)
+                lse1 = tl.load(lse1_ptrs, eviction_policy="evict_last")
+                lse2 = tl.load(lse2_ptrs, eviction_policy="evict_last")
+                x1_tile = tl.load(
+                    x1_ptrs, mask=d_mask[None, :], other=0.0, eviction_policy="evict_last"
+                )
+                x2_tile = tl.load(
+                    x2_ptrs, mask=d_mask[None, :], other=0.0, eviction_policy="evict_last"
+                )
             else:
                 n_mask = (n_start + n_init) < N
-                lse1 = tl.load(lse1_ptrs, mask=n_mask, other=float("inf"))
-                lse2 = tl.load(lse2_ptrs, mask=n_mask, other=float("inf"))
+                lse1 = tl.load(
+                    lse1_ptrs, mask=n_mask, other=float("inf"), eviction_policy="evict_last"
+                )
+                lse2 = tl.load(
+                    lse2_ptrs, mask=n_mask, other=float("inf"), eviction_policy="evict_last"
+                )
                 if EVEN_D:
-                    x1_tile = tl.load(x1_ptrs, mask=n_mask[:, None], other=0.0)
-                    x2_tile = tl.load(x2_ptrs, mask=n_mask[:, None], other=0.0)
-                else:
                     x1_tile = tl.load(
-                        x1_ptrs, mask=n_mask[:, None] & d_mask[None, :], other=0.0
+                        x1_ptrs, mask=n_mask[:, None], other=0.0, eviction_policy="evict_last"
                     )
                     x2_tile = tl.load(
-                        x2_ptrs, mask=n_mask[:, None] & d_mask[None, :], other=0.0
+                        x2_ptrs, mask=n_mask[:, None], other=0.0, eviction_policy="evict_last"
+                    )
+                else:
+                    x1_tile = tl.load(
+                        x1_ptrs,
+                        mask=n_mask[:, None] & d_mask[None, :],
+                        other=0.0,
+                        eviction_policy="evict_last",
+                    )
+                    x2_tile = tl.load(
+                        x2_ptrs,
+                        mask=n_mask[:, None] & d_mask[None, :],
+                        other=0.0,
+                        eviction_policy="evict_last",
                     )
 
             if USE_IEEE:
@@ -947,7 +1038,7 @@ if HAS_TRITON:
             lse1_ptrs += BLOCK_N
             lse2_ptrs += BLOCK_N
 
-        dw_out = dw_acc * (max_s / PROB_SCALE)
+        dw_out = (dw_acc * (1.0 / PROB_SCALE)) * max_s
         dw_ptrs = (
             DW_ptr
             + v_offs[:, None].to(tl.int64) * stride_dwv
@@ -976,39 +1067,40 @@ def _tiled_online_fwd_impl(
     N, _ = x.shape
     V, _ = weight.shape
     device = x.device
-    if N == 0:
+    if N == 0 or V == 0:
         zero = torch.zeros((), dtype=torch.float32, device=device)
         return (
             zero,
-            torch.empty((0,), dtype=torch.float32, device=device),
+            torch.full((N,), float("inf"), dtype=torch.float32, device=device),
             torch.ones((), dtype=torch.float32, device=device),
         )
 
     mm_dtype = _matmul_dtype(x, weight)
     x_mm = x if x.dtype == mm_dtype else x.to(mm_dtype)
     w_mm = weight if weight.dtype == mm_dtype else weight.to(mm_dtype)
+    t_long = targets if targets.dtype == torch.long else targets.long()
 
     log2e = 1.4426950408889634
     ln2 = 0.6931471805599453
 
-    valid = targets != ignore_index
-    safe_t = torch.where(valid, targets, torch.zeros_like(targets))
+    valid = (t_long != ignore_index) & (t_long >= 0) & (t_long < V)
+    safe_t = torch.where(valid, t_long, 0)
     w_target = w_mm[safe_t]
     target_logit = (x_mm.float() * w_target.float()).sum(dim=-1)
 
     lse_2 = torch.empty((N,), dtype=torch.float32, device=device)
     for n0 in range(0, N, block_n):
         n1 = min(n0 + block_n, N)
-        x_tile = x_mm[n0:n1]
+        x_tile = x_mm[n0:n1].float()
         m_i = torch.full((n1 - n0,), float("-inf"), dtype=torch.float32, device=device)
         l_i = torch.zeros((n1 - n0,), dtype=torch.float32, device=device)
         for v0 in range(0, V, block_v):
             v1 = min(v0 + block_v, V)
-            w_tile = w_mm[v0:v1]
-            logits_2 = (x_tile @ w_tile.t()).float() * log2e
+            w_tile = w_mm[v0:v1].float()
+            logits_2 = (x_tile @ w_tile.t()) * log2e
             m_block = logits_2.max(dim=-1).values
             m_new = torch.maximum(m_i, m_block)
-            alpha = torch.exp2(m_i - m_new)
+            alpha = torch.where(m_new == float("-inf"), torch.zeros_like(m_new), torch.exp2(m_i - m_new))
             p = torch.exp2(logits_2 - m_new.unsqueeze(-1))
             l_i = l_i * alpha + p.sum(dim=-1)
             m_i = m_new
@@ -1038,7 +1130,7 @@ def _tiled_online_bwd_impl(
     N, D = x.shape
     V, _ = weight.shape
     device = x.device
-    if N == 0:
+    if N == 0 or V == 0:
         gx = (
             torch.zeros_like(x, memory_format=torch.contiguous_format)
             if needs_dx
@@ -1054,12 +1146,13 @@ def _tiled_online_bwd_impl(
     mm_dtype = _matmul_dtype(x, weight)
     x_mm = x if x.dtype == mm_dtype else x.to(mm_dtype)
     w_mm = weight if weight.dtype == mm_dtype else weight.to(mm_dtype)
+    t_long = targets if targets.dtype == torch.long else targets.long()
 
     log2e = 1.4426950408889634
     prob_scale = 256.0 if mm_dtype == torch.float16 else 1.0
 
-    valid = targets != ignore_index
-    safe_t = torch.where(valid, targets, torch.zeros_like(targets))
+    valid = (t_long != ignore_index) & (t_long >= 0) & (t_long < V)
+    safe_t = torch.where(valid, t_long, 0)
     scale = grad_output.float() / denom
 
     if needs_dx:
@@ -1067,16 +1160,16 @@ def _tiled_online_bwd_impl(
         w_target = w_mm[safe_t].float()
         for n0 in range(0, N, block_n):
             n1 = min(n0 + block_n, N)
-            x_tile = x_mm[n0:n1]
+            x_tile = x_mm[n0:n1].float()
             lse_tile = lse_2[n0:n1]
             dx_acc = torch.zeros((n1 - n0, D), dtype=torch.float32, device=device)
             for v0 in range(0, V, block_v):
                 v1 = min(v0 + block_v, V)
-                w_tile = w_mm[v0:v1]
-                logits = (x_tile @ w_tile.t()).float()
+                w_tile = w_mm[v0:v1].float()
+                logits = x_tile @ w_tile.t()
                 probs = torch.exp2(logits * log2e - lse_tile.unsqueeze(-1))
-                probs_cast = (probs * prob_scale).to(mm_dtype)
-                dx_acc = dx_acc + (probs_cast @ w_tile).float()
+                probs_cast = (probs * prob_scale).to(mm_dtype).float()
+                dx_acc = dx_acc + (probs_cast @ w_tile)
             dx_raw = dx_acc * (1.0 / prob_scale) - w_target[n0:n1]
             dx_out = torch.where(valid[n0:n1].unsqueeze(-1), dx_raw * scale, torch.zeros_like(dx_raw))
             dx[n0:n1] = dx_out.to(x.dtype)
@@ -1084,20 +1177,20 @@ def _tiled_online_bwd_impl(
         dx = torch.empty((0,), dtype=x.dtype, device=device)
 
     if needs_dw:
-        dw_fp32 = torch.zeros((V, D), dtype=torch.float32, device=device)
+        dw_fp32 = torch.empty((V, D), dtype=torch.float32, device=device)
         for v0 in range(0, V, block_v):
             v1 = min(v0 + block_v, V)
-            w_tile = w_mm[v0:v1]
+            w_tile = w_mm[v0:v1].float()
             dw_acc = torch.zeros((v1 - v0, D), dtype=torch.float32, device=device)
             for n0 in range(0, N, block_n):
                 n1 = min(n0 + block_n, N)
-                x_tile = x_mm[n0:n1]
+                x_tile = x_mm[n0:n1].float()
                 lse_tile = lse_2[n0:n1]
-                logits = (w_tile @ x_tile.t()).float()
+                logits = w_tile @ x_tile.t()
                 probs = torch.exp2(logits * log2e - lse_tile.unsqueeze(0))
-                probs_cast = (probs * prob_scale).to(mm_dtype)
-                dw_acc = dw_acc + (probs_cast @ x_tile).float()
-            dw_fp32[v0:v1] = dw_acc * (scale / prob_scale)
+                probs_cast = (probs * prob_scale).to(mm_dtype).float()
+                dw_acc = dw_acc + (probs_cast @ x_tile)
+            dw_fp32[v0:v1] = (dw_acc * (1.0 / prob_scale)) * scale
 
         neg_scale = -(scale * valid.to(torch.float32))
         dw_fp32.index_add_(0, safe_t, x_mm.float() * neg_scale.unsqueeze(-1))
@@ -1150,7 +1243,7 @@ def _tiled_dual_online_bwd_impl(
     N, D = x1.shape
     V, _ = weight.shape
     device = x1.device
-    if N == 0:
+    if N == 0 or V == 0:
         return (
             torch.zeros_like(x1, memory_format=torch.contiguous_format)
             if needs_dx1
@@ -1175,11 +1268,12 @@ def _tiled_dual_online_bwd_impl(
         x1_mm = x1 if x1.dtype == mm_dtype else x1.to(mm_dtype)
         x2_mm = x2 if x2.dtype == mm_dtype else x2.to(mm_dtype)
         w_mm = weight if weight.dtype == mm_dtype else weight.to(mm_dtype)
+        t_long = targets if targets.dtype == torch.long else targets.long()
 
         log2e = 1.4426950408889634
         prob_scale = 256.0 if mm_dtype == torch.float16 else 1.0
-        valid = targets != ignore_index
-        safe_t = torch.where(valid, targets, torch.zeros_like(targets))
+        valid = (t_long != ignore_index) & (t_long >= 0) & (t_long < V)
+        safe_t = torch.where(valid, t_long, 0)
 
         scale1 = grad_loss1.float() / denom
         scale2 = grad_loss2.float() / denom
@@ -1188,26 +1282,26 @@ def _tiled_dual_online_bwd_impl(
         r1 = scale1 / safe_max
         r2 = scale2 / safe_max
 
-        dw_fp32 = torch.zeros((V, D), dtype=torch.float32, device=device)
+        dw_fp32 = torch.empty((V, D), dtype=torch.float32, device=device)
         for v0 in range(0, V, block_v):
             v1 = min(v0 + block_v, V)
-            w_tile = w_mm[v0:v1]
+            w_tile = w_mm[v0:v1].float()
             dw_acc = torch.zeros((v1 - v0, D), dtype=torch.float32, device=device)
             for n0 in range(0, N, block_n):
                 n1 = min(n0 + block_n, N)
-                x1_t = x1_mm[n0:n1]
-                x2_t = x2_mm[n0:n1]
-                p1 = torch.exp2((w_tile @ x1_t.t()).float() * log2e - lse1[n0:n1].unsqueeze(0))
-                p2 = torch.exp2((w_tile @ x2_t.t()).float() * log2e - lse2[n0:n1].unsqueeze(0))
-                p1_c = (p1 * (r1 * prob_scale)).to(mm_dtype)
-                p2_c = (p2 * (r2 * prob_scale)).to(mm_dtype)
-                dw_acc = dw_acc + (p1_c @ x1_t).float() + (p2_c @ x2_t).float()
-            dw_fp32[v0:v1] = dw_acc * (safe_max / prob_scale)
+                x1_t = x1_mm[n0:n1].float()
+                x2_t = x2_mm[n0:n1].float()
+                p1 = torch.exp2((w_tile @ x1_t.t()) * log2e - lse1[n0:n1].unsqueeze(0))
+                p2 = torch.exp2((w_tile @ x2_t.t()) * log2e - lse2[n0:n1].unsqueeze(0))
+                p1_c = (p1 * (r1 * prob_scale)).to(mm_dtype).float()
+                p2_c = (p2 * (r2 * prob_scale)).to(mm_dtype).float()
+                dw_acc = dw_acc + (p1_c @ x1_t) + (p2_c @ x2_t)
+            dw_fp32[v0:v1] = (dw_acc * (1.0 / prob_scale)) * safe_max
 
         vf = valid.to(torch.float32).unsqueeze(-1)
         combined_neg = -(scale1 * x1_mm.float() + scale2 * x2_mm.float()) * vf
         dw_fp32.index_add_(0, safe_t, combined_neg)
-        dw = dw_fp32 if weight.dtype == torch.float32 else dw_fp32.to(weight.dtype)
+        dw = (dw_fp32 if weight.dtype == torch.float32 else dw_fp32.to(weight.dtype)).contiguous()
     else:
         dw = torch.empty((0,), dtype=weight.dtype, device=device)
 
@@ -1226,24 +1320,34 @@ def _triton_linear_ce_fwd_op(
     targets: torch.Tensor,
     ignore_index: int,
 ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    if (not HAS_TRITON) or (not x.is_cuda):
+    if x.ndim != 2 or weight.ndim != 2 or targets.ndim != 1:
+        raise ValueError(
+            f"Expected 2D x/weight and 1D targets, got {tuple(x.shape)}, {tuple(weight.shape)}, {tuple(targets.shape)}"
+        )
+    if x.shape[1] != weight.shape[1]:
+        raise ValueError(f"Embedding dim mismatch: x.shape[1]={x.shape[1]} vs weight.shape[1]={weight.shape[1]}")
+    if targets.shape[0] != x.shape[0]:
+        raise ValueError(f"Batch size mismatch: targets.shape[0]={targets.shape[0]} vs x.shape[0]={x.shape[0]}")
+
+    device = x.device
+    same_cuda = x.is_cuda and weight.device == device and targets.device == device
+    if (not HAS_TRITON) or (not same_cuda):
         return _tiled_online_fwd_impl(x, weight, targets, ignore_index)
 
     N, D = x.shape
     V, _ = weight.shape
-    device = x.device
-    if N == 0:
+    if N == 0 or V == 0:
         zero = torch.zeros((), dtype=torch.float32, device=device)
         return (
             zero,
-            torch.empty((0,), dtype=torch.float32, device=device),
+            torch.full((N,), float("inf"), dtype=torch.float32, device=device),
             torch.ones((), dtype=torch.float32, device=device),
         )
 
     mm_dtype = _matmul_dtype(x, weight)
     x_mm = (x if x.dtype == mm_dtype else x.to(mm_dtype)).contiguous()
     w_mm = (weight if weight.dtype == mm_dtype else weight.to(mm_dtype)).contiguous()
-    t_c = targets.contiguous()
+    t_c = (targets if targets.dtype == torch.long else targets.long()).contiguous()
 
     d_pad = max(16, _next_pow2(D))
     n_bucket = _next_pow2(N)
@@ -1276,7 +1380,8 @@ def _triton_linear_ce_fwd_op(
         USE_IEEE=use_ieee,
     )
 
-    denom = (t_c != ignore_index).sum().to(torch.float32).clamp(min=1.0)
+    valid_mask = (t_c != ignore_index) & (t_c >= 0) & (t_c < V)
+    denom = valid_mask.sum().to(torch.float32).clamp(min=1.0)
     loss = loss_per_tok.sum() / denom
     return loss, lse_2, denom
 
@@ -1307,15 +1412,23 @@ def _triton_linear_ce_bwd_op(
     needs_dx: bool,
     needs_dw: bool,
 ) -> Tuple[torch.Tensor, torch.Tensor]:
-    if (not HAS_TRITON) or (not x.is_cuda):
+    device = x.device
+    same_cuda = (
+        x.is_cuda
+        and weight.device == device
+        and targets.device == device
+        and lse_2.device == device
+        and denom.device == device
+        and grad_output.device == device
+    )
+    if (not HAS_TRITON) or (not same_cuda):
         return _tiled_online_bwd_impl(
             grad_output, x, weight, targets, lse_2, denom, ignore_index, needs_dx, needs_dw
         )
 
     N, D = x.shape
     V, _ = weight.shape
-    device = x.device
-    if N == 0:
+    if N == 0 or V == 0:
         gx = (
             torch.zeros_like(x, memory_format=torch.contiguous_format)
             if needs_dx
@@ -1331,7 +1444,7 @@ def _triton_linear_ce_bwd_op(
     mm_dtype = _matmul_dtype(x, weight)
     x_mm = (x if x.dtype == mm_dtype else x.to(mm_dtype)).contiguous()
     w_mm = (weight if weight.dtype == mm_dtype else weight.to(mm_dtype)).contiguous()
-    t_c = targets.contiguous()
+    t_c = (targets if targets.dtype == torch.long else targets.long()).contiguous()
     lse_c = lse_2.contiguous()
 
     d_pad = max(16, _next_pow2(D))
@@ -1400,8 +1513,8 @@ def _triton_linear_ce_bwd_op(
             PROB_SCALE=prob_scale,
             USE_IEEE=use_ieee,
         )
-        valid_mask = t_c != ignore_index
-        safe_t = torch.where(valid_mask, t_c, torch.zeros_like(t_c))
+        valid_mask = (t_c != ignore_index) & (t_c >= 0) & (t_c < V)
+        safe_t = torch.where(valid_mask, t_c, 0)
         neg_scale = -(scale_buf[0] * valid_mask.to(torch.float32))
         dw_fp32.index_add_(0, safe_t, x_mm.float() * neg_scale.unsqueeze(-1))
         dw = (
@@ -1449,6 +1562,8 @@ def _backward(ctx, grad_loss, grad_lse, grad_denom):
     x, weight, targets, lse_2, denom = ctx.saved_tensors
     needs_dx = bool(ctx.needs_input_grad[0])
     needs_dw = bool(ctx.needs_input_grad[1])
+    if grad_loss is None or not (needs_dx or needs_dw):
+        return (None, None, None, None)
     dx, dw = _triton_linear_ce_bwd_op(
         grad_loss,
         x,
@@ -1501,22 +1616,40 @@ def _triton_dual_linear_ce_fwd_op(
     targets: torch.Tensor,
     ignore_index: int,
 ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-    if (not HAS_TRITON) or (not x1.is_cuda):
+    if x1.ndim != 2 or x2.ndim != 2 or weight.ndim != 2 or targets.ndim != 1:
+        raise ValueError(
+            f"Expected 2D x1/x2/weight and 1D targets, got "
+            f"{tuple(x1.shape)}, {tuple(x2.shape)}, {tuple(weight.shape)}, {tuple(targets.shape)}"
+        )
+    if x1.shape != x2.shape:
+        raise ValueError(f"x1.shape {tuple(x1.shape)} != x2.shape {tuple(x2.shape)}")
+    if x1.shape[1] != weight.shape[1]:
+        raise ValueError(f"Embedding dim mismatch: x1.shape[1]={x1.shape[1]} vs weight.shape[1]={weight.shape[1]}")
+    if targets.shape[0] != x1.shape[0]:
+        raise ValueError(f"Batch size mismatch: targets.shape[0]={targets.shape[0]} vs x1.shape[0]={x1.shape[0]}")
+
+    device = x1.device
+    same_cuda = (
+        x1.is_cuda
+        and x2.device == device
+        and weight.device == device
+        and targets.device == device
+    )
+    if (not HAS_TRITON) or (not same_cuda):
         return _tiled_dual_online_fwd_impl(x1, x2, weight, targets, ignore_index)
 
     N, D = x1.shape
     V, _ = weight.shape
-    device = x1.device
-    if N == 0:
+    if N == 0 or V == 0:
         zero = torch.zeros((), dtype=torch.float32, device=device)
-        empty = torch.empty((0,), dtype=torch.float32, device=device)
-        return zero, zero.clone(), empty, empty.clone(), torch.ones((), dtype=torch.float32, device=device)
+        inf_lse = torch.full((N,), float("inf"), dtype=torch.float32, device=device)
+        return zero, zero.clone(), inf_lse, inf_lse.clone(), torch.ones((), dtype=torch.float32, device=device)
 
     mm_dtype = _matmul_dtype(x1, weight)
     x1_mm = (x1 if x1.dtype == mm_dtype else x1.to(mm_dtype)).contiguous()
     x2_mm = (x2 if x2.dtype == mm_dtype else x2.to(mm_dtype)).contiguous()
     w_mm = (weight if weight.dtype == mm_dtype else weight.to(mm_dtype)).contiguous()
-    t_c = targets.contiguous()
+    t_c = (targets if targets.dtype == torch.long else targets.long()).contiguous()
 
     d_pad = max(16, _next_pow2(D))
     n_bucket = _next_pow2(N)
@@ -1556,7 +1689,8 @@ def _triton_dual_linear_ce_fwd_op(
         USE_IEEE=use_ieee,
     )
 
-    denom = (t_c != ignore_index).sum().to(torch.float32).clamp(min=1.0)
+    valid_mask = (t_c != ignore_index) & (t_c >= 0) & (t_c < V)
+    denom = valid_mask.sum().to(torch.float32).clamp(min=1.0)
     loss1 = loss1_tok.sum() / denom
     loss2 = loss2_tok.sum() / denom
     return loss1, loss2, lse1, lse2, denom
@@ -1597,7 +1731,19 @@ def _triton_dual_linear_ce_bwd_op(
     needs_dx2: bool,
     needs_dw: bool,
 ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    if (not HAS_TRITON) or (not x1.is_cuda):
+    device = x1.device
+    same_cuda = (
+        x1.is_cuda
+        and x2.device == device
+        and weight.device == device
+        and targets.device == device
+        and lse1.device == device
+        and lse2.device == device
+        and denom.device == device
+        and grad_loss1.device == device
+        and grad_loss2.device == device
+    )
+    if (not HAS_TRITON) or (not same_cuda):
         return _tiled_dual_online_bwd_impl(
             grad_loss1,
             grad_loss2,
@@ -1616,8 +1762,7 @@ def _triton_dual_linear_ce_bwd_op(
 
     N, D = x1.shape
     V, _ = weight.shape
-    device = x1.device
-    if N == 0:
+    if N == 0 or V == 0:
         return (
             torch.zeros_like(x1, memory_format=torch.contiguous_format)
             if needs_dx1
@@ -1634,7 +1779,7 @@ def _triton_dual_linear_ce_bwd_op(
     x1_mm = (x1 if x1.dtype == mm_dtype else x1.to(mm_dtype)).contiguous()
     x2_mm = (x2 if x2.dtype == mm_dtype else x2.to(mm_dtype)).contiguous()
     w_mm = (weight if weight.dtype == mm_dtype else weight.to(mm_dtype)).contiguous()
-    t_c = targets.contiguous()
+    t_c = (targets if targets.dtype == torch.long else targets.long()).contiguous()
     lse1_c = lse1.contiguous()
     lse2_c = lse2.contiguous()
 
@@ -1649,9 +1794,17 @@ def _triton_dual_linear_ce_bwd_op(
     scale1_buf = (grad_loss1.float() / denom).reshape(1).contiguous()
     scale2_buf = (grad_loss2.float() / denom).reshape(1).contiguous()
 
-    if needs_dx1 and needs_dx2:
-        dx1 = torch.empty_like(x1, memory_format=torch.contiguous_format)
-        dx2 = torch.empty_like(x2, memory_format=torch.contiguous_format)
+    if needs_dx1 or needs_dx2:
+        dx1_buf = (
+            torch.empty_like(x1, memory_format=torch.contiguous_format)
+            if needs_dx1
+            else torch.empty((1, 1), dtype=x1.dtype, device=device)
+        )
+        dx2_buf = (
+            torch.empty_like(x2, memory_format=torch.contiguous_format)
+            if needs_dx2
+            else torch.empty((1, 1), dtype=x2.dtype, device=device)
+        )
         grid_n = lambda meta: (triton.cdiv(N, meta["BLOCK_N"]),)
         _dual_linear_ce_dx_kernel[grid_n](
             x1_mm,
@@ -1662,8 +1815,8 @@ def _triton_dual_linear_ce_bwd_op(
             lse2_c,
             scale1_buf,
             scale2_buf,
-            dx1,
-            dx2,
+            dx1_buf,
+            dx2_buf,
             N,
             V,
             D,
@@ -1673,10 +1826,10 @@ def _triton_dual_linear_ce_bwd_op(
             x2_mm.stride(1),
             w_mm.stride(0),
             w_mm.stride(1),
-            dx1.stride(0),
-            dx1.stride(1),
-            dx2.stride(0),
-            dx2.stride(1),
+            dx1_buf.stride(0),
+            dx1_buf.stride(1),
+            dx2_buf.stride(0),
+            dx2_buf.stride(1),
             ignore_index,
             N_BUCKET=n_bucket,
             D_PAD=d_pad,
@@ -1684,20 +1837,14 @@ def _triton_dual_linear_ce_bwd_op(
             EVEN_V=even_v,
             PROB_SCALE=prob_scale,
             USE_IEEE=use_ieee,
+            COMPUTE_DX1=needs_dx1,
+            COMPUTE_DX2=needs_dx2,
         )
+        dx1 = dx1_buf if needs_dx1 else torch.empty((0,), dtype=x1.dtype, device=device)
+        dx2 = dx2_buf if needs_dx2 else torch.empty((0,), dtype=x2.dtype, device=device)
     else:
-        if needs_dx1:
-            dx1, _ = _triton_linear_ce_bwd_op(
-                grad_loss1, x1, weight, targets, lse1, denom, ignore_index, True, False
-            )
-        else:
-            dx1 = torch.empty((0,), dtype=x1.dtype, device=device)
-        if needs_dx2:
-            dx2, _ = _triton_linear_ce_bwd_op(
-                grad_loss2, x2, weight, targets, lse2, denom, ignore_index, True, False
-            )
-        else:
-            dx2 = torch.empty((0,), dtype=x2.dtype, device=device)
+        dx1 = torch.empty((0,), dtype=x1.dtype, device=device)
+        dx2 = torch.empty((0,), dtype=x2.dtype, device=device)
 
     if needs_dw:
         max_s = torch.maximum(scale1_buf.abs(), scale2_buf.abs())
@@ -1736,12 +1883,12 @@ def _triton_dual_linear_ce_bwd_op(
             PROB_SCALE=prob_scale,
             USE_IEEE=use_ieee,
         )
-        valid_mask = t_c != ignore_index
-        safe_t = torch.where(valid_mask, t_c, torch.zeros_like(t_c))
+        valid_mask = (t_c != ignore_index) & (t_c >= 0) & (t_c < V)
+        safe_t = torch.where(valid_mask, t_c, 0)
         vf = valid_mask.to(torch.float32).unsqueeze(-1)
         combined_neg = -(scale1_buf[0] * x1_mm.float() + scale2_buf[0] * x2_mm.float()) * vf
         dw_fp32.index_add_(0, safe_t, combined_neg)
-        dw = dw_fp32 if weight.dtype == torch.float32 else dw_fp32.to(weight.dtype)
+        dw = (dw_fp32 if weight.dtype == torch.float32 else dw_fp32.to(weight.dtype)).contiguous()
     else:
         dw = torch.empty((0,), dtype=weight.dtype, device=device)
 

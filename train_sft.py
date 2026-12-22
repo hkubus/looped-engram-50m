@@ -31,7 +31,12 @@ from config import (
 )
 from data import CUDAStreamPrefetcher
 from fp8_utils import apply_fp8_training
-from model import build_model, count_parameters, resolve_loop_range
+from model import (
+    build_model,
+    convert_state_dict_to_unfused,
+    count_parameters,
+    resolve_loop_range,
+)
 from optim import build_optimizer, load_optimizer_state_compat
 from tokenizer_utils import load_qwen_tokenizer
 from train import (
@@ -46,47 +51,71 @@ from train import (
 )
 
 
+_ROLE_MAP = {
+    "system": "system",
+    "human": "user",
+    "user": "user",
+    "gpt": "assistant",
+    "assistant": "assistant",
+    "tool": "tool",
+}
+
+
+def _safe_str(val: Any) -> str:
+    return "" if val is None else str(val)
+
+
 def normalize_messages(record: dict[str, Any]) -> list[dict[str, str]]:
     """Convert common SFT schemas (OpenAI messages, ShareGPT, prompt/response) to role/content list."""
+    if not isinstance(record, dict):
+        return []
     if "messages" in record and isinstance(record["messages"], list):
         out = []
         for m in record["messages"]:
-            role = str(m.get("role", "")).strip().lower()
-            content = str(m.get("content", ""))
+            if not isinstance(m, dict):
+                continue
+            raw_role = _safe_str(m.get("role", "")).strip().lower().replace("\n", " ")
+            role = _ROLE_MAP.get(raw_role, raw_role)
+            content = _safe_str(m.get("content"))
             if role:
                 out.append({"role": role, "content": content})
         return out
 
     if "conversations" in record and isinstance(record["conversations"], list):
-        role_map = {
-            "system": "system",
-            "human": "user",
-            "user": "user",
-            "gpt": "assistant",
-            "assistant": "assistant",
-        }
         out = []
         for m in record["conversations"]:
-            raw_role = str(m.get("from", m.get("role", ""))).strip().lower()
-            role = role_map.get(raw_role, raw_role)
-            content = str(m.get("value", m.get("content", "")))
+            if not isinstance(m, dict):
+                continue
+            raw_role = _safe_str(m.get("from", m.get("role", ""))).strip().lower().replace("\n", " ")
+            role = _ROLE_MAP.get(raw_role, raw_role)
+            raw_c = m.get("value") if "value" in m else m.get("content")
+            content = _safe_str(raw_c)
             if role:
                 out.append({"role": role, "content": content})
         return out
 
     if "prompt" in record and "response" in record:
         return [
-            {"role": "user", "content": str(record["prompt"])},
-            {"role": "assistant", "content": str(record["response"])},
+            {"role": "user", "content": _safe_str(record["prompt"])},
+            {"role": "assistant", "content": _safe_str(record["response"])},
         ]
     if "instruction" in record and "output" in record:
-        inp = str(record.get("input", "")).strip()
-        user_text = f"{record['instruction']}\n\n{inp}" if inp else str(record["instruction"])
+        inp = _safe_str(record.get("input")).strip()
+        instr = _safe_str(record["instruction"])
+        user_text = f"{instr}\n\n{inp}" if inp else instr
         return [
             {"role": "user", "content": user_text},
-            {"role": "assistant", "content": str(record["output"])},
+            {"role": "assistant", "content": _safe_str(record["output"])},
         ]
     return []
+
+
+def _resolve_special_id(tokenizer, token_str: str, default_id: int) -> int:
+    tid = tokenizer.convert_tokens_to_ids(token_str)
+    unk_id = getattr(tokenizer, "unk_token_id", None)
+    if isinstance(tid, int) and tid >= 0 and (unk_id is None or tid != unk_id):
+        return int(tid)
+    return int(default_id)
 
 
 def format_chatml_with_mask(
@@ -107,11 +136,9 @@ def format_chatml_with_mask(
       tokens belonging to assistant content and the assistant turn's closing <|im_end|>.
     """
     if im_start_id is None:
-        tid = tokenizer.convert_tokens_to_ids("<|im_start|>")
-        im_start_id = int(tid) if isinstance(tid, int) and tid >= 0 else QWEN_IM_START_TOKEN_ID
+        im_start_id = _resolve_special_id(tokenizer, "<|im_start|>", QWEN_IM_START_TOKEN_ID)
     if im_end_id is None:
-        tid = tokenizer.convert_tokens_to_ids("<|im_end|>")
-        im_end_id = int(tid) if isinstance(tid, int) and tid >= 0 else QWEN_IM_END_TOKEN_ID
+        im_end_id = _resolve_special_id(tokenizer, "<|im_end|>", QWEN_IM_END_TOKEN_ID)
 
     if newline_ids is None:
         newline_ids = tokenizer.encode("\n", add_special_tokens=False)
@@ -120,8 +147,16 @@ def format_chatml_with_mask(
     loss_mask: list[bool] = []
 
     for msg in messages:
-        role = msg["role"].strip().lower()
+        role = msg["role"].strip().lower().replace("\n", " ")
         content = msg["content"]
+        is_assistant = role == "assistant"
+
+        content_ids = tokenizer.encode(content, add_special_tokens=False)
+        # Prevent special-token injection inside content from terminating turns mid-message.
+        if im_start_id in content_ids or im_end_id in content_ids:
+            content_ids = [t for t in content_ids if t != im_start_id and t != im_end_id]
+        if is_assistant and not content_ids:
+            continue
 
         if role_header_cache is not None:
             header_ids = role_header_cache.get(role)
@@ -132,12 +167,10 @@ def format_chatml_with_mask(
                 role_header_cache[role] = header_ids
         else:
             header_ids = [im_start_id] + tokenizer.encode(f"{role}\n", add_special_tokens=False)
-        content_ids = tokenizer.encode(content, add_special_tokens=False)
 
         token_ids.extend(header_ids)
         loss_mask.extend([False] * len(header_ids))
 
-        is_assistant = role == "assistant"
         token_ids.extend(content_ids)
         loss_mask.extend([is_assistant] * len(content_ids))
 
@@ -219,6 +252,11 @@ def pack_sft_sequences(
                 ids = []
                 mask = []
 
+        # Ensure index 0 is never supervised regardless of packing position.
+        if mask and mask[0]:
+            mask = list(mask)
+            mask[0] = False
+
         # Skip conversations that contribute no supervised assistant target.
         if not ids or not any(mask[1:]):
             skipped_since_yield += 1
@@ -269,11 +307,15 @@ def iter_sft_records(
     """Yield raw SFT dict records indefinitely (epochs repeat with reshuffling)."""
     if jsonl_path:
         p = Path(jsonl_path)
-        records = [
-            json.loads(line)
-            for line in p.read_text(encoding="utf-8").splitlines()
-            if line.strip()
-        ]
+        records: list[dict[str, Any]] = []
+        with p.open("r", encoding="utf-8") as f:
+            for lineno, line in enumerate(f, 1):
+                if not line.strip():
+                    continue
+                try:
+                    records.append(json.loads(line))
+                except json.JSONDecodeError as err:
+                    raise ValueError(f"{p}:{lineno}: invalid JSON: {err}") from err
         if not records:
             raise ValueError(f"No records found in {p}")
         rng = random.Random(seed)
@@ -335,25 +377,23 @@ class PackedSFTStream:
             pad_id = QWEN_EOT_TOKEN_ID
         self.pad_id = int(pad_id)
 
-        tid_start = tokenizer.convert_tokens_to_ids("<|im_start|>")
-        self._im_start_id = (
-            int(tid_start) if isinstance(tid_start, int) and tid_start >= 0 else QWEN_IM_START_TOKEN_ID
-        )
-        tid_end = tokenizer.convert_tokens_to_ids("<|im_end|>")
-        self._im_end_id = (
-            int(tid_end) if isinstance(tid_end, int) and tid_end >= 0 else QWEN_IM_END_TOKEN_ID
-        )
+        self._im_start_id = _resolve_special_id(tokenizer, "<|im_start|>", QWEN_IM_START_TOKEN_ID)
+        self._im_end_id = _resolve_special_id(tokenizer, "<|im_end|>", QWEN_IM_END_TOKEN_ID)
         self._newline_ids = tokenizer.encode("\n", add_special_tokens=False)
         self._role_header_cache: dict[str, list[int]] = {}
 
         self.batches_yielded = 0
+        self.epoch = 0
         self._last_consumed_state: dict[str, Any] = {
             "batches_yielded": 0,
             "seed": self.seed,
+            "epoch": 0,
         }
+        self._lock = threading.Lock()
         self._prefetch_q: Optional[queue.Queue] = None
         self._prefetch_stop: Optional[threading.Event] = None
         self._prefetch_thread: Optional[threading.Thread] = None
+        self._prefetch_error: Optional[BaseException] = None
         self._reset_iter()
         if self.prefetch_batches > 0:
             self._start_prefetch()
@@ -365,7 +405,7 @@ class PackedSFTStream:
                 hf_dataset=self.hf_dataset,
                 hf_config=self.hf_config,
                 hf_split=self.hf_split,
-                seed=self.seed,
+                seed=self.seed + self.epoch,
             ):
                 msgs = normalize_messages(rec)
                 if not msgs:
@@ -386,25 +426,42 @@ class PackedSFTStream:
             pad_id=self.pad_id,
         )
 
+    def _next_packed_item_unlocked(self) -> tuple[torch.Tensor, torch.Tensor]:
+        try:
+            return next(self._pack_iter)
+        except StopIteration:
+            self.epoch += 1
+            self._reset_iter()
+            try:
+                return next(self._pack_iter)
+            except StopIteration as err:
+                raise ValueError("SFT stream yielded zero packed sequences") from err
+
     def _produce_batch_unlocked(self) -> tuple[tuple[torch.Tensor, torch.Tensor], dict[str, Any]]:
         xs: list[torch.Tensor] = []
         ys: list[torch.Tensor] = []
-        for _ in range(self.batch_size):
-            x, y = next(self._pack_iter)
-            xs.append(x)
-            ys.append(y)
-        self.batches_yielded += 1
+        with self._lock:
+            for _ in range(self.batch_size):
+                x, y = self._next_packed_item_unlocked()
+                xs.append(x)
+                ys.append(y)
+            self.batches_yielded += 1
+            snap = {
+                "batches_yielded": self.batches_yielded,
+                "seed": self.seed,
+                "epoch": self.epoch,
+            }
         bx = torch.stack(xs, dim=0)
         by = torch.stack(ys, dim=0)
         if self.pin_memory and torch.cuda.is_available():
             bx = bx.pin_memory()
             by = by.pin_memory()
-        snap = {"batches_yielded": self.batches_yielded, "seed": self.seed}
         return (bx, by), snap
 
     def _start_prefetch(self) -> None:
         if self.prefetch_batches <= 0 or self._prefetch_thread is not None:
             return
+        self._prefetch_error = None
         q: queue.Queue = queue.Queue(maxsize=self.prefetch_batches)
         stop_ev = threading.Event()
         self._prefetch_q = q
@@ -414,7 +471,8 @@ class PackedSFTStream:
             while not stop_ev.is_set():
                 try:
                     item = self._produce_batch_unlocked()
-                except Exception as exc:
+                except BaseException as exc:
+                    self._prefetch_error = exc
                     while not stop_ev.is_set():
                         try:
                             q.put(exc, timeout=0.05)
@@ -434,31 +492,47 @@ class PackedSFTStream:
         t.start()
 
     def _stop_prefetch(self) -> None:
-        if self._prefetch_stop is not None:
-            self._prefetch_stop.set()
-        if self._prefetch_q is not None:
+        stop_ev = self._prefetch_stop
+        q = self._prefetch_q
+        t = self._prefetch_thread
+        if stop_ev is not None:
+            stop_ev.set()
+        if q is not None:
             while True:
                 try:
-                    self._prefetch_q.get_nowait()
+                    q.get_nowait()
                 except queue.Empty:
                     break
-        if self._prefetch_thread is not None:
-            self._prefetch_thread.join(timeout=2.0)
+        if t is not None:
+            t.join(timeout=5.0)
         self._prefetch_thread = None
         self._prefetch_stop = None
         self._prefetch_q = None
 
     def next_batch_with_state(self) -> tuple[tuple[torch.Tensor, torch.Tensor], dict[str, Any]]:
-        if self._prefetch_q is not None:
-            item = self._prefetch_q.get()
-            if isinstance(item, Exception):
+        if self._prefetch_error is not None:
+            raise self._prefetch_error
+        q = self._prefetch_q
+        t = self._prefetch_thread
+        if q is not None:
+            while True:
+                try:
+                    item = q.get(timeout=0.5)
+                    break
+                except queue.Empty:
+                    if self._prefetch_error is not None:
+                        raise self._prefetch_error
+                    if t is not None and not t.is_alive():
+                        raise RuntimeError("PackedSFTStream prefetch worker exited unexpectedly")
+            if isinstance(item, BaseException):
+                self._prefetch_error = item
                 raise item
             batch, snap = item
             self._last_consumed_state = snap
-            return batch, snap
+            return batch, dict(snap)
         batch, snap = self._produce_batch_unlocked()
         self._last_consumed_state = snap
-        return batch, snap
+        return batch, dict(snap)
 
     def next_batch(self) -> tuple[torch.Tensor, torch.Tensor]:
         batch, _ = self.next_batch_with_state()
@@ -471,21 +545,33 @@ class PackedSFTStream:
         was_prefetching = self._prefetch_thread is not None
         self._stop_prefetch()
         target_batches = int(state.get("batches_yielded", 0))
-        if "seed" in state:
-            self.seed = int(state["seed"])
-        self.batches_yielded = 0
-        self._reset_iter()
-        for _ in range(target_batches):
-            self._produce_batch_unlocked()
-        self._last_consumed_state = {
-            "batches_yielded": self.batches_yielded,
-            "seed": self.seed,
-        }
+        with self._lock:
+            if "seed" in state:
+                self.seed = int(state["seed"])
+            self.epoch = 0
+            self.batches_yielded = 0
+            self._reset_iter()
+            # Advance packed iterator directly without allocating stacked/pinned batch tensors.
+            for _ in range(target_batches):
+                for _ in range(self.batch_size):
+                    self._next_packed_item_unlocked()
+                self.batches_yielded += 1
+            self._last_consumed_state = {
+                "batches_yielded": self.batches_yielded,
+                "seed": self.seed,
+                "epoch": self.epoch,
+            }
         if was_prefetching:
             self._start_prefetch()
 
     def close(self) -> None:
         self._stop_prefetch()
+
+    def __enter__(self) -> "PackedSFTStream":
+        return self
+
+    def __exit__(self, *exc_info: Any) -> None:
+        self.close()
 
 
 def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
@@ -656,6 +742,10 @@ def train_sft(
         cfg.use_fused_ops = not args.no_fused_ops
         model = build_model(cfg, load_canon_from_tokenizer=False)
         model.load_state_dict(dict(ckpt_payload["model_state_dict"]), strict=True)
+        print(
+            f"[sft] loaded weights from {args.ckpt} (Stage 2 optimizer state discarded; fresh optimizer)",
+            flush=True,
+        )
     else:
         ov: dict[str, Any] = {
             "ce_chunk_size": args.ce_chunk_size,
@@ -675,14 +765,35 @@ def train_sft(
     if args.grad_checkpoint and ckpt_mode == "none":
         ckpt_mode = "full"
 
-    loop_min, loop_max = resolve_loop_range(cfg, args.min_loops, args.max_loops)
+    req_min_loops = args.min_loops
+    req_max_loops = args.max_loops
+    if (
+        resume_payload is not None
+        and req_min_loops == 0
+        and req_max_loops == 0
+        and "loop_range" in resume_payload
+    ):
+        lr_saved = resume_payload["loop_range"]
+        req_min_loops = int(lr_saved.get("min", 0))
+        req_max_loops = int(lr_saved.get("max", 0))
+    loop_min, loop_max = resolve_loop_range(cfg, req_min_loops, req_max_loops)
     if cfg.is_looped:
         prev_max_trained = (
             cfg.max_trained_loops if cfg.max_trained_loops > 0 else cfg.default_num_loops
         )
         if loop_max > prev_max_trained:
+            # Warm-start newly unlocked loop conditioning slots from last trained slot
+            # so Stage 3 doesn't inject untrained random noise vectors into a pretrained backbone.
+            with torch.no_grad():
+                src_idx = prev_max_trained - 1
+                for slot in range(prev_max_trained, min(loop_max, cfg.max_loops)):
+                    if hasattr(model, "loop_step_emb"):
+                        model.loop_step_emb.weight[slot].copy_(model.loop_step_emb.weight[src_idx])
+                    if hasattr(model, "loop_attn_scales"):
+                        model.loop_attn_scales[slot].copy_(model.loop_attn_scales[src_idx])
+                    if hasattr(model, "loop_ffn_scales"):
+                        model.loop_ffn_scales[slot].copy_(model.loop_ffn_scales[src_idx])
             cfg.max_trained_loops = loop_max
-            model.cfg.max_trained_loops = loop_max
 
     model.set_grad_checkpointing(ckpt_mode)
     model.set_sdpa_backend(args.sdpa_backend)
@@ -749,7 +860,7 @@ def train_sft(
         # Variable-loop training samples one R in [loop_min, loop_max] per optimizer step.
         # Because stochastic aux_exit is passed as a 0-D tensor, each R compiles at most
         # 2 graphs (with-aux and without-aux) instead of R graphs.
-        needed_cache = max(32, (loop_max - loop_min + 1) * 4 + 16)
+        needed_cache = max(32, (loop_max - loop_min + 1) * 8 + 32)
         torch._dynamo.config.cache_size_limit = max(
             torch._dynamo.config.cache_size_limit, needed_cache
         )
@@ -817,9 +928,15 @@ def train_sft(
             else:
                 step_num_loops = None
 
-            for micro_idx in range(args.grad_accum):
-                x, y = prefetcher.next_batch()
+            # Prefetch all grad_accum micro-batches for this step so we can compute exact
+            # token-level loss normalization across variable-length assistant responses.
+            micro_batches = [prefetcher.next_batch() for _ in range(args.grad_accum)]
+            micro_valid_counts = [
+                (y_mb != -100).sum().to(torch.float32) for _, y_mb in micro_batches
+            ]
+            step_valid_total = torch.stack(micro_valid_counts).sum().clamp(min=1.0)
 
+            for micro_idx, ((x, y), n_valid_mb) in enumerate(zip(micro_batches, micro_valid_counts)):
                 if cfg.is_looped:
                     assert step_num_loops is not None
                     global_micro = (step - 1) * args.grad_accum + micro_idx
@@ -840,6 +957,7 @@ def train_sft(
                 if use_inductor_cudagraphs:
                     torch.compiler.cudagraph_mark_step_begin()
 
+                mb_weight = n_valid_mb / step_valid_total
                 with autocast_ctx():
                     if cfg.is_looped:
                         out = model(
@@ -851,24 +969,34 @@ def train_sft(
                         )
                     else:
                         out = model(x, targets=y)
-                    loss = out.loss / args.grad_accum
+                    loss = out.loss * mb_weight
 
                 if scaler.is_enabled():
                     scaler.scale(loss).backward()
                 else:
                     loss.backward()
-                accum_loss = accum_loss + out.loss.detach().float() / args.grad_accum
+                accum_loss.add_(out.loss.detach().float() * mb_weight)
 
+            step_ok = True
             if args.grad_clip > 0:
                 if scaler.is_enabled():
                     scaler.unscale_(optimizer)
-                torch.nn.utils.clip_grad_norm_(model.parameters(), args.grad_clip)
+                total_norm = torch.nn.utils.clip_grad_norm_(model.parameters(), args.grad_clip)
+                if not scaler.is_enabled() and not bool(torch.isfinite(total_norm).item()):
+                    step_ok = False
+                    print(
+                        f"[sft-warn] step={step} non-finite grad_norm={total_norm}; skipping step",
+                        flush=True,
+                    )
 
-            if scaler.is_enabled():
-                scaler.step(optimizer)
-                scaler.update()
+            if step_ok:
+                if scaler.is_enabled():
+                    scaler.step(optimizer)
+                    scaler.update()
+                else:
+                    optimizer.step()
             else:
-                optimizer.step()
+                optimizer.zero_grad(set_to_none=True)
 
             tokens_seen += tokens_per_step
             tokens_since_log += tokens_per_step
@@ -920,21 +1048,23 @@ def train_sft(
                 rotate_step_checkpoints(out_dir, args.keep_last_ckpts)
 
         final_ckpt = out_dir / "ckpt_final.pt"
-        save_checkpoint(
-            final_ckpt,
-            model,
-            optimizer,
-            cfg,
-            total_steps,
-            tokens_seen,
-            None,
-            param_counts,
-            data_state=prefetcher.state_dict(),
-            scaler=scaler,
-            backup_dir=args.backup_dir,
-            backup_url=args.backup_url,
-        )
-        link_or_copy_checkpoint(final_ckpt, out_dir / "ckpt_latest.pt")
+        if total_steps > start_step or not final_ckpt.exists():
+            save_checkpoint(
+                final_ckpt,
+                model,
+                optimizer,
+                cfg,
+                total_steps,
+                tokens_seen,
+                None,
+                param_counts,
+                data_state=prefetcher.state_dict(),
+                scaler=scaler,
+                backup_dir=args.backup_dir,
+                backup_url=args.backup_url,
+                extra_meta={"loop_range": {"min": loop_min, "max": loop_max}},
+            )
+            link_or_copy_checkpoint(final_ckpt, out_dir / "ckpt_latest.pt")
     finally:
         prefetcher.close()
     return {
