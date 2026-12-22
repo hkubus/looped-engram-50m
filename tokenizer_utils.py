@@ -77,12 +77,16 @@ def build_canonicalization_table(
     Returns:
       (canon_table, num_canonical_ids)
     """
+    if tokenizer is None:
+        tokenizer = load_qwen_tokenizer(tokenizer_name)
+
     cache_path: Optional[Path] = None
     if use_cache and cache_dir is not None:
-        fp_parts = [f"{tokenizer_name}:{vocab_size}:v1"]
-        if tokenizer is not None:
-            special_sig = sorted(set(getattr(tokenizer, "all_special_ids", []) or []))
-            fp_parts.append(f"len={len(tokenizer)}:sp={special_sig[:32]}")
+        special_sig = sorted(set(getattr(tokenizer, "all_special_ids", []) or []))
+        fp_parts = [
+            f"{tokenizer_name}:{vocab_size}:v2",
+            f"len={len(tokenizer)}:sp={special_sig[:32]}",
+        ]
         key = hashlib.sha256("|".join(fp_parts).encode("utf-8")).hexdigest()[:12]
         cache_path = Path(cache_dir) / f"canon_table_{key}.pt"
         if cache_path.exists():
@@ -104,9 +108,6 @@ def build_canonicalization_table(
                     RuntimeWarning,
                     stacklevel=2,
                 )
-
-    if tokenizer is None:
-        tokenizer = load_qwen_tokenizer(tokenizer_name)
 
     special_ids = set(getattr(tokenizer, "all_special_ids", []) or [])
     if len(tokenizer) > vocab_size:

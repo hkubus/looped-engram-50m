@@ -26,9 +26,9 @@ KD_TOKENS="${KD_TOKENS:-2000000000}"
 SFT_TOKENS="${SFT_TOKENS:-200000000}"
 PRETRAIN_BS="${PRETRAIN_BS:-64}"
 PRETRAIN_GA="${PRETRAIN_GA:-2}"
-KD_BS="${KD_BS:-16}"
-KD_GA="${KD_GA:-4}"
-KD_CKPT_MODE="${KD_CKPT_MODE:-none}"
+KD_BS="${KD_BS:-8}"
+KD_GA="${KD_GA:-8}"
+KD_CKPT_MODE="${KD_CKPT_MODE:-mlp}"
 KD_CE_CHUNK_SIZE="${KD_CE_CHUNK_SIZE:-1024}"
 KD_TEACHER_CHUNK_SIZE="${KD_TEACHER_CHUNK_SIZE:-1024}"
 KD_TEACHER_ATTN_IMPL="${KD_TEACHER_ATTN_IMPL:-sdpa}"
@@ -321,9 +321,21 @@ if [[ -f "$DATA_DIR/manifest.json" ]] || compgen -G "$DATA_DIR/*.bin" >/dev/null
   DATA_ARGS=(--data-path "$DATA_DIR")
 fi
 
-BACKUP_ARGS=()
-[[ -n "$BACKUP_DIR" ]] && BACKUP_ARGS+=(--backup-dir "$BACKUP_DIR")
-[[ -n "$BACKUP_URL" ]] && BACKUP_ARGS+=(--backup-url "$BACKUP_URL")
+stage_backup_args() {
+  local stage="$1"
+  STAGE_BACKUP_ARGS=()
+  if [[ -n "$BACKUP_DIR" ]]; then
+    STAGE_BACKUP_ARGS+=(--backup-dir "${BACKUP_DIR%/}/${stage}")
+  fi
+  if [[ -n "$BACKUP_URL" ]]; then
+    local url_base="${BACKUP_URL%%\?*}"
+    local url_query=""
+    if [[ "$BACKUP_URL" == *\?* ]]; then
+      url_query="?${BACKUP_URL#*\?}"
+    fi
+    STAGE_BACKUP_ARGS+=(--backup-url "${url_base%/}/${stage}${url_query}")
+  fi
+}
 
 FP8_ARGS=()
 if [[ "$USE_FP8" -eq 1 ]]; then
@@ -350,6 +362,7 @@ fi
 if [[ "$SKIP_ABLATION" -eq 0 ]]; then
   echo "[g4] running 3-way sanity ablation ($ABLATION_TOKENS tokens each)..."
   for v in plain_50m looped_50m looped_engram_50m; do
+    stage_backup_args "ablation/$v"
     "$PYTHON" train.py \
       --variant "$v" \
       --out-dir "$RUN_ROOT/ablation/$v" \
@@ -372,7 +385,7 @@ if [[ "$SKIP_ABLATION" -eq 0 ]]; then
       ${FP8_ARGS[@]+"${FP8_ARGS[@]}"} \
       ${EXTRA_TRAIN_ARGS[@]+"${EXTRA_TRAIN_ARGS[@]}"} \
       ${DATA_ARGS[@]+"${DATA_ARGS[@]}"} \
-      ${BACKUP_ARGS[@]+"${BACKUP_ARGS[@]}"}
+      ${STAGE_BACKUP_ARGS[@]+"${STAGE_BACKUP_ARGS[@]}"}
   done
 fi
 
@@ -380,6 +393,7 @@ fi
 PRETRAIN_DIR="$RUN_ROOT/pretrain/$VARIANT"
 if [[ "$SKIP_PRETRAIN" -eq 0 ]]; then
   echo "[g4] running Phase 2 pretraining ($VARIANT, $PRETRAIN_TOKENS tokens)..."
+  stage_backup_args "pretrain"
   "$PYTHON" train.py \
     --variant "$VARIANT" \
     --out-dir "$PRETRAIN_DIR" \
@@ -405,7 +419,7 @@ if [[ "$SKIP_PRETRAIN" -eq 0 ]]; then
     ${FP8_ARGS[@]+"${FP8_ARGS[@]}"} \
     ${EXTRA_TRAIN_ARGS[@]+"${EXTRA_TRAIN_ARGS[@]}"} \
     ${DATA_ARGS[@]+"${DATA_ARGS[@]}"} \
-    ${BACKUP_ARGS[@]+"${BACKUP_ARGS[@]}"}
+    ${STAGE_BACKUP_ARGS[@]+"${STAGE_BACKUP_ARGS[@]}"}
 fi
 
 # Branch Stage 2 KD from end of WSD stable phase if available, else final pretrain ckpt
@@ -423,12 +437,11 @@ if [[ "$SKIP_KD" -eq 0 ]]; then
   fi
   if [[ "${TEACHER,,}" == *qwen4* ]]; then
     if ! "$PYTHON" -c "from transformers.models.auto.configuration_auto import CONFIG_MAPPING; assert 'qwen4_moe' in CONFIG_MAPPING" 2>/dev/null; then
-      echo "[g4] ERROR: installed transformers lacks 'qwen4_moe' required by $TEACHER." >&2
-      echo "[g4] Run: $PYTHON -m pip install --upgrade transformers (or install latest main) before Stage 2 KD." >&2
-      exit 1
+      echo "[g4] WARNING: installed transformers lacks 'qwen4_moe' in CONFIG_MAPPING; proceeding with trust_remote_code/dense fallback for $TEACHER." >&2
     fi
   fi
   echo "[g4] running Phase 3 online logit KD from $TEACHER ($KD_TOKENS tokens, loops=$KD_MIN_LOOPS..$KD_MAX_LOOPS)..."
+  stage_backup_args "kd"
   "$PYTHON" train_kd.py \
     --student-ckpt "$KD_START_CKPT" \
     --teacher "$TEACHER" \
@@ -462,7 +475,7 @@ if [[ "$SKIP_KD" -eq 0 ]]; then
     ${FUSED_OPS_ARGS[@]+"${FUSED_OPS_ARGS[@]}"} \
     ${FP8_ARGS[@]+"${FP8_ARGS[@]}"} \
     ${DATA_ARGS[@]+"${DATA_ARGS[@]}"} \
-    ${BACKUP_ARGS[@]+"${BACKUP_ARGS[@]}"}
+    ${STAGE_BACKUP_ARGS[@]+"${STAGE_BACKUP_ARGS[@]}"}
 fi
 
 SFT_START_CKPT="$KD_DIR/ckpt_final.pt"
@@ -478,6 +491,7 @@ if [[ "$SKIP_SFT" -eq 0 ]]; then
     exit 1
   fi
   echo "[g4] running Stage 3 SFT ($SFT_TOKENS tokens, loops=$SFT_MIN_LOOPS..$SFT_MAX_LOOPS)..."
+  stage_backup_args "sft"
   "$PYTHON" train_sft.py \
     --ckpt "$SFT_START_CKPT" \
     --out-dir "$SFT_DIR" \
@@ -501,7 +515,7 @@ if [[ "$SKIP_SFT" -eq 0 ]]; then
     --resume auto \
     ${FUSED_OPS_ARGS[@]+"${FUSED_OPS_ARGS[@]}"} \
     ${FP8_ARGS[@]+"${FP8_ARGS[@]}"} \
-    ${BACKUP_ARGS[@]+"${BACKUP_ARGS[@]}"}
+    ${STAGE_BACKUP_ARGS[@]+"${STAGE_BACKUP_ARGS[@]}"}
 fi
 
 EVAL_CKPT="$SFT_DIR/ckpt_final.pt"

@@ -610,6 +610,11 @@ def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
     p.add_argument("--engram-lr-mult", type=float, default=2.0)
     p.add_argument("--engram-wd", type=float, default=0.0)
     p.add_argument("--grad-clip", type=float, default=1.0)
+    p.add_argument(
+        "--check-finite-grads",
+        action="store_true",
+        help="Check grad_norm finiteness on every step (adds a host sync; default checks on log/save steps only)",
+    )
     p.add_argument("--warmup-frac", type=float, default=0.05)
     p.add_argument("--decay-frac", type=float, default=0.20)
     p.add_argument("--ce-chunk-size", type=int, default=1024)
@@ -838,14 +843,6 @@ def train_sft(
             scaler.load_state_dict(resume_payload["scaler_state_dict"])
         start_step = int(resume_payload.get("step", 0))
         tokens_seen = int(resume_payload.get("tokens_seen", 0))
-        rng_state = resume_payload.get("rng_state")
-        if rng_state is not None:
-            if "python" in rng_state:
-                random.setstate(rng_state["python"])
-            if "torch" in rng_state:
-                torch.set_rng_state(rng_state["torch"])
-            if use_cuda and rng_state.get("cuda") is not None:
-                torch.cuda.set_rng_state_all(rng_state["cuda"])
         print(
             f"[sft-resume] loaded {resume_path} at step={start_step} opt_state={opt_resume_status}",
             flush=True,
@@ -881,6 +878,16 @@ def train_sft(
     if resume_payload is not None and "data_state" in resume_payload:
         stream.load_state_dict(resume_payload["data_state"])
     prefetcher = CUDAStreamPrefetcher(stream, device=device, enabled=use_cuda)
+
+    if resume_payload is not None:
+        rng_state = resume_payload.get("rng_state")
+        if rng_state is not None:
+            if "python" in rng_state:
+                random.setstate(rng_state["python"])
+            if "torch" in rng_state:
+                torch.set_rng_state(rng_state["torch"])
+            if use_cuda and rng_state.get("cuda") is not None:
+                torch.cuda.set_rng_state_all(rng_state["cuda"])
 
     tokens_per_step = args.batch_size * args.grad_accum * args.seq_len
     total_steps = (
@@ -982,7 +989,18 @@ def train_sft(
                 if scaler.is_enabled():
                     scaler.unscale_(optimizer)
                 total_norm = torch.nn.utils.clip_grad_norm_(model.parameters(), args.grad_clip)
-                if not scaler.is_enabled() and not bool(torch.isfinite(total_norm).item()):
+                should_check_finite = (
+                    bool(getattr(args, "check_finite_grads", False))
+                    or (args.log_every > 0 and step % args.log_every == 0)
+                    or (args.save_every > 0 and step % args.save_every == 0)
+                    or step == start_step + 1
+                    or step == total_steps
+                )
+                if (
+                    not scaler.is_enabled()
+                    and should_check_finite
+                    and not bool(torch.isfinite(total_norm).item())
+                ):
                     step_ok = False
                     print(
                         f"[sft-warn] step={step} non-finite grad_norm={total_norm}; skipping step",
@@ -1039,6 +1057,7 @@ def train_sft(
                     param_counts,
                     data_state=prefetcher.state_dict(),
                     scaler=scaler,
+                    extra_meta={"loop_range": {"min": loop_min, "max": loop_max}},
                 )
                 link_or_copy_checkpoint(step_ckpt, latest_ckpt)
                 if args.backup_dir or args.backup_url:

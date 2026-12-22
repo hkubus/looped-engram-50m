@@ -975,7 +975,7 @@ def _fused_swiglu_fwd_op(gate_up: torch.Tensor) -> torch.Tensor:
     N = gu_2d.shape[0]
     out = torch.empty((N, d_ff), dtype=gate_up.dtype, device=gate_up.device)
     if N > 0 and d_ff > 0:
-        block_n, block_d = 64, 256
+        block_n, block_d = 16, 256
         grid = (triton.cdiv(N, block_n), triton.cdiv(d_ff, block_d))
         _swiglu_fwd_kernel[grid](
             gu_2d,
@@ -1018,7 +1018,7 @@ def _fused_swiglu_bwd_op(dy: torch.Tensor, gate_up: torch.Tensor) -> torch.Tenso
     N = gu_2d.shape[0]
     dgu = torch.empty_like(gu_2d)
     if N > 0 and d_ff > 0:
-        block_n, block_d = 64, 256
+        block_n, block_d = 16, 256
         grid = (triton.cdiv(N, block_n), triton.cdiv(d_ff, block_d))
         _swiglu_bwd_kernel[grid](
             gu_2d,

@@ -359,6 +359,33 @@ def _resolve_teacher_backbone_and_head(
     return backbone, lm_head
 
 
+def _build_teacher_autocast_ctx(
+    teacher: nn.Module,
+    teacher_dtype: str,
+    use_cuda: bool,
+):
+    """Build a teacher-specific autocast context decoupled from the student's AMP dtype."""
+    if not use_cuda:
+        return nullcontext
+    td = str(teacher_dtype).lower()
+    if td == "fp32":
+        return nullcontext
+    param_dtypes = {
+        p.dtype for p in teacher.parameters() if p.dtype in (torch.bfloat16, torch.float16, torch.float32)
+    }
+    if td == "auto":
+        if torch.bfloat16 in param_dtypes:
+            return lambda: torch.amp.autocast(device_type="cuda", dtype=torch.bfloat16)
+        if torch.float16 in param_dtypes:
+            return lambda: torch.amp.autocast(device_type="cuda", dtype=torch.float16)
+        return nullcontext
+    if td in ("bf16", "fp8", "int8"):
+        if torch.float16 in param_dtypes and torch.bfloat16 not in param_dtypes:
+            return lambda: torch.amp.autocast(device_type="cuda", dtype=torch.float16)
+        return lambda: torch.amp.autocast(device_type="cuda", dtype=torch.bfloat16)
+    return nullcontext
+
+
 def extract_teacher_topk(
     teacher: nn.Module,
     input_ids: torch.Tensor,
@@ -535,6 +562,11 @@ def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
     p.add_argument("--engram-lr-mult", type=float, default=3.0)
     p.add_argument("--engram-wd", type=float, default=0.0)
     p.add_argument("--grad-clip", type=float, default=1.0)
+    p.add_argument(
+        "--check-finite-grads",
+        action="store_true",
+        help="Check grad_norm finiteness on every step (adds a host sync; default checks on log/save steps only)",
+    )
     p.add_argument("--warmup-frac", type=float, default=0.03)
     p.add_argument("--decay-frac", type=float, default=0.20)
 
@@ -759,6 +791,7 @@ def train_kd(
         args.teacher_chunk_size if args.teacher_chunk_size > 0 else args.ce_chunk_size
     )
     teacher_chunked = _resolve_teacher_backbone_and_head(teacher) is not None
+    teacher_autocast_ctx = _build_teacher_autocast_ctx(teacher, args.teacher_dtype, use_cuda)
 
     optimizer = build_optimizer(
         student,
@@ -934,7 +967,7 @@ def train_kd(
                     x,
                     top_k=args.top_k,
                     chunk_size=teacher_chunk_size,
-                    autocast_ctx=autocast_ctx,
+                    autocast_ctx=teacher_autocast_ctx,
                 )
 
                 if use_inductor_cudagraphs:
@@ -999,7 +1032,18 @@ def train_kd(
                 scaler.step(optimizer)
                 scaler.update()
             else:
-                if grad_norm_t is not None and not bool(torch.isfinite(grad_norm_t)):
+                should_check_finite = (
+                    bool(getattr(args, "check_finite_grads", False))
+                    or (args.log_every > 0 and step % args.log_every == 0)
+                    or (args.save_every > 0 and step % args.save_every == 0)
+                    or step == start_step + 1
+                    or step == total_steps
+                )
+                if (
+                    should_check_finite
+                    and grad_norm_t is not None
+                    and not bool(torch.isfinite(grad_norm_t))
+                ):
                     skipped_steps += 1
                     step_skipped = True
                     print(

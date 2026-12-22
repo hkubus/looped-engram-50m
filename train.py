@@ -460,7 +460,11 @@ def backup_checkpoint(
 
     if backup_url:
         try:
-            url = backup_url.rstrip("/") + "/" + urllib.parse.quote(path.name)
+            parts = urllib.parse.urlsplit(backup_url)
+            new_path = parts.path.rstrip("/") + "/" + urllib.parse.quote(path.name)
+            url = urllib.parse.urlunsplit(
+                (parts.scheme, parts.netloc, new_path, parts.query, parts.fragment)
+            )
             subprocess.run(
                 ["curl", "-fsS", "-T", str(path), url],
                 check=True,
@@ -666,6 +670,11 @@ def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
     p.add_argument("--engram-wd", type=float, default=0.0)
     p.add_argument("--engram-dropout", type=float, default=0.1)
     p.add_argument("--grad-clip", type=float, default=1.0)
+    p.add_argument(
+        "--check-finite-grads",
+        action="store_true",
+        help="Check grad_norm finiteness on every step (adds a host sync; default checks on log/save steps only)",
+    )
     p.add_argument("--warmup-frac", type=float, default=0.05)
     p.add_argument("--decay-frac", type=float, default=0.15)
 
@@ -1159,7 +1168,18 @@ def train(args: argparse.Namespace) -> dict:
                 scaler.step(optimizer)
                 scaler.update()
             else:
-                if grad_norm_t is not None and not bool(torch.isfinite(grad_norm_t)):
+                should_check_finite = (
+                    bool(getattr(args, "check_finite_grads", False))
+                    or (args.log_every > 0 and step % args.log_every == 0)
+                    or (args.save_every > 0 and step % args.save_every == 0)
+                    or step == start_step + 1
+                    or step == total_steps
+                )
+                if (
+                    should_check_finite
+                    and grad_norm_t is not None
+                    and not bool(torch.isfinite(grad_norm_t))
+                ):
                     skipped_steps += 1
                     step_skipped = True
                     print(

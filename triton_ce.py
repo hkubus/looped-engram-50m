@@ -56,65 +56,192 @@ def _matmul_dtype(x: torch.Tensor, weight: torch.Tensor) -> torch.dtype:
     return torch.float32
 
 
+_SM120_MAX_SMEM_BYTES = 101376
+
+
+def _estimate_ce_smem_bytes(
+    block_n: int,
+    block_v: int,
+    d_pad: int,
+    num_stages: int,
+    elem_bytes: int,
+    *,
+    is_dw: bool = False,
+    is_dual: bool = False,
+) -> int:
+    """Conservative dynamic SMEM estimate (bytes) for Triton linear-CE tiles."""
+    if is_dw:
+        static_rows = block_v
+        stream_rows = (2 * block_n) if is_dual else block_n
+    else:
+        static_rows = (2 * block_n) if is_dual else block_n
+        stream_rows = block_v
+    return (static_rows + stream_rows * max(1, int(num_stages))) * int(d_pad) * int(elem_bytes)
+
+
+def _smem_budget_bytes(d_pad: int, elem_bytes: int, device_smem_limit: int = _SM120_MAX_SMEM_BYTES) -> int:
+    """Return an sm_120-safe SMEM budget (<= 101,376 B) with headroom for large D / fp32."""
+    cap = min(int(device_smem_limit), _SM120_MAX_SMEM_BYTES)
+    if d_pad >= 128 or elem_bytes >= 4:
+        return min(cap, 81920)
+    return min(cap, 98304)
+
+
 if HAS_TRITON:
-    # Tuned for sm_120 (188 SMs, 128 MiB L2, 228 KB SMEM/SM, D=64, V=248,320):
-    # BLOCK_N=256, BLOCK_V=128 halves L2 reads of W (30.3 MiB) vs BLOCK_N=128 while keeping
-    # the [BLOCK_N, BLOCK_V] logit tile at 32K floats; num_stages=4 hides L2/HBM latency.
+    # Tuned for sm_120 (188 SMs, 128 MiB L2, 99 KiB = 101,376 B opt-in SMEM/SM):
+    # Includes high-throughput tiles for D=64 bf16 plus smaller num_stages=2 tiles for
+    # D=128/256 and fp32 so autotune never hits OutOfResources on Blackwell sm_120.
     _FWD_DX_CONFIGS = [
+        triton.Config({"BLOCK_N": 16, "BLOCK_V": 16}, num_warps=4, num_stages=2),
+        triton.Config({"BLOCK_N": 32, "BLOCK_V": 16}, num_warps=4, num_stages=2),
+        triton.Config({"BLOCK_N": 16, "BLOCK_V": 32}, num_warps=4, num_stages=2),
+        triton.Config({"BLOCK_N": 32, "BLOCK_V": 32}, num_warps=4, num_stages=2),
+        triton.Config({"BLOCK_N": 64, "BLOCK_V": 32}, num_warps=4, num_stages=2),
+        triton.Config({"BLOCK_N": 32, "BLOCK_V": 64}, num_warps=4, num_stages=2),
+        triton.Config({"BLOCK_N": 64, "BLOCK_V": 64}, num_warps=4, num_stages=2),
         triton.Config({"BLOCK_N": 64, "BLOCK_V": 128}, num_warps=4, num_stages=2),
+        triton.Config({"BLOCK_N": 128, "BLOCK_V": 64}, num_warps=4, num_stages=2),
+        triton.Config({"BLOCK_N": 128, "BLOCK_V": 128}, num_warps=4, num_stages=2),
         triton.Config({"BLOCK_N": 128, "BLOCK_V": 128}, num_warps=4, num_stages=3),
+        triton.Config({"BLOCK_N": 128, "BLOCK_V": 256}, num_warps=8, num_stages=2),
         triton.Config({"BLOCK_N": 128, "BLOCK_V": 256}, num_warps=8, num_stages=3),
-        triton.Config({"BLOCK_N": 128, "BLOCK_V": 256}, num_warps=8, num_stages=4),
         triton.Config({"BLOCK_N": 256, "BLOCK_V": 128}, num_warps=8, num_stages=3),
         triton.Config({"BLOCK_N": 256, "BLOCK_V": 128}, num_warps=8, num_stages=4),
+        triton.Config({"BLOCK_N": 64, "BLOCK_V": 256}, num_warps=4, num_stages=2),
         triton.Config({"BLOCK_N": 64, "BLOCK_V": 256}, num_warps=4, num_stages=3),
     ]
 
     _DW_CONFIGS = [
+        triton.Config({"BLOCK_V": 16, "BLOCK_N": 16}, num_warps=4, num_stages=2),
+        triton.Config({"BLOCK_V": 32, "BLOCK_N": 16}, num_warps=4, num_stages=2),
+        triton.Config({"BLOCK_V": 16, "BLOCK_N": 32}, num_warps=4, num_stages=2),
+        triton.Config({"BLOCK_V": 32, "BLOCK_N": 32}, num_warps=4, num_stages=2),
+        triton.Config({"BLOCK_V": 64, "BLOCK_N": 32}, num_warps=4, num_stages=2),
+        triton.Config({"BLOCK_V": 32, "BLOCK_N": 64}, num_warps=4, num_stages=2),
+        triton.Config({"BLOCK_V": 64, "BLOCK_N": 64}, num_warps=4, num_stages=2),
         triton.Config({"BLOCK_V": 64, "BLOCK_N": 128}, num_warps=4, num_stages=2),
+        triton.Config({"BLOCK_V": 128, "BLOCK_N": 64}, num_warps=4, num_stages=2),
+        triton.Config({"BLOCK_V": 128, "BLOCK_N": 128}, num_warps=4, num_stages=2),
         triton.Config({"BLOCK_V": 128, "BLOCK_N": 128}, num_warps=4, num_stages=3),
+        triton.Config({"BLOCK_V": 128, "BLOCK_N": 256}, num_warps=8, num_stages=2),
         triton.Config({"BLOCK_V": 128, "BLOCK_N": 256}, num_warps=8, num_stages=3),
-        triton.Config({"BLOCK_V": 128, "BLOCK_N": 256}, num_warps=8, num_stages=4),
         triton.Config({"BLOCK_V": 256, "BLOCK_N": 128}, num_warps=8, num_stages=3),
         triton.Config({"BLOCK_V": 256, "BLOCK_N": 128}, num_warps=8, num_stages=4),
+        triton.Config({"BLOCK_V": 64, "BLOCK_N": 256}, num_warps=4, num_stages=2),
         triton.Config({"BLOCK_V": 64, "BLOCK_N": 256}, num_warps=4, num_stages=3),
     ]
 
     _DUAL_FWD_DX_CONFIGS = [
-        triton.Config({"BLOCK_N": 64, "BLOCK_V": 128}, num_warps=4, num_stages=2),
+        triton.Config({"BLOCK_N": 16, "BLOCK_V": 16}, num_warps=4, num_stages=2),
+        triton.Config({"BLOCK_N": 32, "BLOCK_V": 16}, num_warps=4, num_stages=2),
+        triton.Config({"BLOCK_N": 16, "BLOCK_V": 32}, num_warps=4, num_stages=2),
+        triton.Config({"BLOCK_N": 32, "BLOCK_V": 32}, num_warps=4, num_stages=2),
+        triton.Config({"BLOCK_N": 64, "BLOCK_V": 32}, num_warps=4, num_stages=2),
+        triton.Config({"BLOCK_N": 32, "BLOCK_V": 64}, num_warps=4, num_stages=2),
         triton.Config({"BLOCK_N": 64, "BLOCK_V": 64}, num_warps=4, num_stages=2),
+        triton.Config({"BLOCK_N": 64, "BLOCK_V": 128}, num_warps=4, num_stages=2),
         triton.Config({"BLOCK_N": 128, "BLOCK_V": 128}, num_warps=4, num_stages=2),
         triton.Config({"BLOCK_N": 128, "BLOCK_V": 128}, num_warps=8, num_stages=2),
         triton.Config({"BLOCK_N": 64, "BLOCK_V": 256}, num_warps=4, num_stages=2),
     ]
 
     _DUAL_DW_CONFIGS = [
-        triton.Config({"BLOCK_V": 64, "BLOCK_N": 128}, num_warps=4, num_stages=2),
+        triton.Config({"BLOCK_V": 16, "BLOCK_N": 16}, num_warps=4, num_stages=2),
+        triton.Config({"BLOCK_V": 32, "BLOCK_N": 16}, num_warps=4, num_stages=2),
+        triton.Config({"BLOCK_V": 16, "BLOCK_N": 32}, num_warps=4, num_stages=2),
+        triton.Config({"BLOCK_V": 32, "BLOCK_N": 32}, num_warps=4, num_stages=2),
+        triton.Config({"BLOCK_V": 64, "BLOCK_N": 32}, num_warps=4, num_stages=2),
+        triton.Config({"BLOCK_V": 32, "BLOCK_N": 64}, num_warps=4, num_stages=2),
         triton.Config({"BLOCK_V": 64, "BLOCK_N": 64}, num_warps=4, num_stages=2),
+        triton.Config({"BLOCK_V": 64, "BLOCK_N": 128}, num_warps=4, num_stages=2),
         triton.Config({"BLOCK_V": 128, "BLOCK_N": 128}, num_warps=4, num_stages=2),
         triton.Config({"BLOCK_V": 128, "BLOCK_N": 128}, num_warps=8, num_stages=2),
         triton.Config({"BLOCK_V": 256, "BLOCK_N": 128}, num_warps=8, num_stages=2),
     ]
 
-    def _prune_dual_ieee_configs(configs, named_args, **kwargs):
-        # fp32 IEEE FMA dot products (used only in fp32 tests/debug, never bf16/fp16 training)
-        # spill massively in ptxas on large dual-exit tiles; prune to 64x64 for fast compilation.
-        is_ieee = (
-            bool(kwargs.get("USE_IEEE", False))
-            or bool(named_args.get("USE_IEEE", False))
-            or getattr(named_args.get("W_ptr"), "dtype", None) == torch.float32
-        )
-        if is_ieee:
-            small = [
+    def _make_smem_pruner(*, is_dw: bool, is_dual: bool):
+        def _prune(configs, named_args, **kwargs):
+            d_pad = int(kwargs.get("D_PAD", named_args.get("D_PAD", 64)))
+            w_ptr = named_args.get("W_ptr")
+            is_ieee = (
+                bool(kwargs.get("USE_IEEE", False))
+                or bool(named_args.get("USE_IEEE", False))
+                or getattr(w_ptr, "dtype", None) == torch.float32
+            )
+            elem_bytes = 4 if is_ieee else 2
+            device_smem = _SM120_MAX_SMEM_BYTES
+            if isinstance(w_ptr, torch.Tensor) and w_ptr.is_cuda:
+                try:
+                    props = torch.cuda.get_device_properties(w_ptr.device)
+                    optin = getattr(props, "shared_memory_per_block_optin", 0)
+                    if optin and optin > 0:
+                        device_smem = min(device_smem, int(optin))
+                except Exception:
+                    pass
+            budget = _smem_budget_bytes(d_pad, elem_bytes, device_smem_limit=device_smem)
+
+            kept = [
                 c
                 for c in configs
-                if c.kwargs.get("BLOCK_N", 0) <= 64 and c.kwargs.get("BLOCK_V", 0) <= 64
+                if _estimate_ce_smem_bytes(
+                    int(c.kwargs.get("BLOCK_N", 64)),
+                    int(c.kwargs.get("BLOCK_V", 64)),
+                    d_pad,
+                    int(getattr(c, "num_stages", 2)),
+                    elem_bytes,
+                    is_dw=is_dw,
+                    is_dual=is_dual,
+                )
+                <= budget
             ]
-            if small:
-                return small
-        return configs
+            if is_dual and is_ieee:
+                # fp32 IEEE FMA dot products spill massively in ptxas on large dual-exit tiles.
+                small = [
+                    c
+                    for c in kept
+                    if c.kwargs.get("BLOCK_N", 0) <= 64 and c.kwargs.get("BLOCK_V", 0) <= 64
+                ]
+                if small:
+                    kept = small
+            elif d_pad <= 64 and elem_bytes == 2:
+                # Skip tiny fallback tiles for fast D<=64 bf16/fp16 autotuning.
+                fast = [
+                    c
+                    for c in kept
+                    if c.kwargs.get("BLOCK_N", 0) >= 64 and c.kwargs.get("BLOCK_V", 0) >= 64
+                ]
+                if fast:
+                    kept = fast
+            if kept:
+                return kept
+            # Guaranteed fallback: pick the single config with minimum estimated SMEM.
+            return [
+                min(
+                    configs,
+                    key=lambda c: _estimate_ce_smem_bytes(
+                        int(c.kwargs.get("BLOCK_N", 64)),
+                        int(c.kwargs.get("BLOCK_V", 64)),
+                        d_pad,
+                        int(getattr(c, "num_stages", 2)),
+                        elem_bytes,
+                        is_dw=is_dw,
+                        is_dual=is_dual,
+                    ),
+                )
+            ]
 
-    @triton.autotune(configs=_FWD_DX_CONFIGS, key=["N_BUCKET", "V", "D_PAD"])
+        return _prune
+
+    _prune_fwd_dx_configs = _make_smem_pruner(is_dw=False, is_dual=False)
+    _prune_dw_configs = _make_smem_pruner(is_dw=True, is_dual=False)
+    _prune_dual_fwd_dx_configs = _make_smem_pruner(is_dw=False, is_dual=True)
+    _prune_dual_dw_configs = _make_smem_pruner(is_dw=True, is_dual=True)
+
+    @triton.autotune(
+        configs=_FWD_DX_CONFIGS,
+        key=["N_BUCKET", "V", "D_PAD"],
+        prune_configs_by={"early_config_prune": _prune_fwd_dx_configs},
+    )
     @triton.jit
     def _linear_ce_fwd_kernel(
         X_ptr,
@@ -238,7 +365,11 @@ if HAS_TRITON:
         tl.store(LSE2_ptr + n_offs, lse_2_store, mask=n_mask)
         tl.store(LOSS_ptr + n_offs, loss_i, mask=n_mask)
 
-    @triton.autotune(configs=_FWD_DX_CONFIGS, key=["N_BUCKET", "V", "D_PAD"])
+    @triton.autotune(
+        configs=_FWD_DX_CONFIGS,
+        key=["N_BUCKET", "V", "D_PAD"],
+        prune_configs_by={"early_config_prune": _prune_fwd_dx_configs},
+    )
     @triton.jit
     def _linear_ce_dx_kernel(
         X_ptr,
@@ -382,7 +513,11 @@ if HAS_TRITON:
                 mask=n_mask[:, None] & d_mask[None, :],
             )
 
-    @triton.autotune(configs=_DW_CONFIGS, key=["N_BUCKET", "V", "D_PAD"])
+    @triton.autotune(
+        configs=_DW_CONFIGS,
+        key=["N_BUCKET", "V", "D_PAD"],
+        prune_configs_by={"early_config_prune": _prune_dw_configs},
+    )
     @triton.jit
     def _linear_ce_dw_kernel(
         X_ptr,
@@ -513,7 +648,7 @@ if HAS_TRITON:
     @triton.autotune(
         configs=_DUAL_FWD_DX_CONFIGS,
         key=["N_BUCKET", "V", "D_PAD"],
-        prune_configs_by={"early_config_prune": _prune_dual_ieee_configs},
+        prune_configs_by={"early_config_prune": _prune_dual_fwd_dx_configs},
     )
     @triton.jit
     def _dual_linear_ce_fwd_kernel(
@@ -674,8 +809,8 @@ if HAS_TRITON:
 
     @triton.autotune(
         configs=_DUAL_FWD_DX_CONFIGS,
-        key=["N_BUCKET", "V", "D_PAD"],
-        prune_configs_by={"early_config_prune": _prune_dual_ieee_configs},
+        key=["N_BUCKET", "V", "D_PAD", "COMPUTE_DX1", "COMPUTE_DX2"],
+        prune_configs_by={"early_config_prune": _prune_dual_fwd_dx_configs},
     )
     @triton.jit
     def _dual_linear_ce_dx_kernel(
@@ -881,7 +1016,7 @@ if HAS_TRITON:
     @triton.autotune(
         configs=_DUAL_DW_CONFIGS,
         key=["N_BUCKET", "V", "D_PAD"],
-        prune_configs_by={"early_config_prune": _prune_dual_ieee_configs},
+        prune_configs_by={"early_config_prune": _prune_dual_dw_configs},
     )
     @triton.jit
     def _dual_linear_ce_dw_kernel(
