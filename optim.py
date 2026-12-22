@@ -84,6 +84,7 @@ class MuonAdamW(torch.optim.Optimizer):
         use_fused_adamw: bool = True,
         batched_ns: bool = True,
         compile_ns: bool = False,
+        slice_fused_projections: bool = True,
     ) -> None:
         defaults = dict(
             lr=lr,
@@ -99,6 +100,7 @@ class MuonAdamW(torch.optim.Optimizer):
         super().__init__(params, defaults)
         self.use_fused_adamw = bool(use_fused_adamw)
         self.batched_ns = bool(batched_ns)
+        self.slice_fused_projections = bool(slice_fused_projections)
         self._ns_batched_fn = (
             torch.compile(zeropower_via_newtonschulz5_batched)
             if (compile_ns and torch.cuda.is_available())
@@ -121,12 +123,18 @@ class MuonAdamW(torch.optim.Optimizer):
                 momentum = float(group["momentum"])
                 nesterov = bool(group["nesterov"])
                 ns_steps = int(group["ns_steps"])
+                param_splits = (
+                    group.get("param_splits", {})
+                    if self.slice_fused_projections
+                    else {}
+                )
 
+                active_indices: list[int] = []
                 active_params: list[torch.Tensor] = []
                 active_grads: list[torch.Tensor] = []
                 active_bufs: list[torch.Tensor] = []
 
-                for p in group["params"]:
+                for p_idx, p in enumerate(group["params"]):
                     if p.grad is None:
                         continue
                     g = p.grad
@@ -137,6 +145,7 @@ class MuonAdamW(torch.optim.Optimizer):
                     state = self.state[p]
                     if len(state) == 0:
                         state["momentum_buffer"] = torch.zeros_like(g)
+                    active_indices.append(p_idx)
                     active_params.append(p)
                     active_grads.append(g)
                     active_bufs.append(state["momentum_buffer"])
@@ -144,7 +153,7 @@ class MuonAdamW(torch.optim.Optimizer):
                 if not active_params:
                     continue
 
-                # Foreach momentum update & decoupled weight decay
+                # Foreach momentum update & decoupled weight decay on full fused tensors
                 torch._foreach_mul_(active_bufs, momentum)
                 torch._foreach_add_(active_bufs, active_grads)
                 updates = (
@@ -155,18 +164,35 @@ class MuonAdamW(torch.optim.Optimizer):
                 if wd != 0.0:
                     torch._foreach_mul_(active_params, 1.0 - lr * wd)
 
-                if self.batched_ns and len(updates) > 1:
+                # Zero-copy row-slicing for fused QKV and Gate+Up projections so each logical
+                # projection (Q, K, V, Gate, Up) is orthogonalized independently with exact
+                # Moonlight aspect scaling (exact mathematical parity with unfused Muon,
+                # fewer NS shape buckets, and 27x fewer A@A FLOPs on K/V).
+                work_pairs: list[tuple[torch.Tensor, torch.Tensor]] = []
+                for p_idx, p, u in zip(active_indices, active_params, updates):
+                    splits = param_splits.get(p_idx)
+                    if splits is None:
+                        splits = param_splits.get(str(p_idx))
+                    if splits is not None and sum(splits) == p.shape[0]:
+                        work_pairs.extend(
+                            zip(p.split(splits, dim=0), u.split(splits, dim=0))
+                        )
+                    else:
+                        work_pairs.append((p, u))
+
+                if self.batched_ns and len(work_pairs) > 1:
                     # Group by canonical shape (min(M, N), max(M, N), dtype, device)
-                    # so gate/up (1424, 576) and down (576, 1424) share one bmm batch.
+                    # so gate/up (1424, 576) and down (576, 1424) share one bmm batch,
+                    # q (576, 576) and o (576, 576) share one, and k/v (192, 576) share one.
                     buckets: dict[
                         tuple[int, int, torch.dtype, torch.device],
                         list[tuple[torch.Tensor, torch.Tensor, bool]],
                     ] = {}
-                    for p, u in zip(active_params, updates):
-                        r, c = u.shape
+                    for p_s, u_s in work_pairs:
+                        r, c = u_s.shape
                         transposed = r > c
-                        key = (c, r, u.dtype, u.device) if transposed else (r, c, u.dtype, u.device)
-                        buckets.setdefault(key, []).append((p, u, transposed))
+                        key = (c, r, u_s.dtype, u_s.device) if transposed else (r, c, u_s.dtype, u_s.device)
+                        buckets.setdefault(key, []).append((p_s, u_s, transposed))
 
                     for (m_small, n_large, _, _), items in buckets.items():
                         # Moonlight / Kimi RMS-matched aspect scaling (identical within bucket)
@@ -186,10 +212,10 @@ class MuonAdamW(torch.optim.Optimizer):
                             bucket_params = [p for p, _, _ in items]
                             torch._foreach_add_(bucket_params, orth_list, alpha=-lr * scale)
                 else:
-                    for p, u in zip(active_params, updates):
-                        orth = zeropower_via_newtonschulz5(u, steps=ns_steps)
-                        scale = 0.2 * math.sqrt(max(p.shape[0], p.shape[1]))
-                        p.add_(orth, alpha=-lr * scale)
+                    for p_s, u_s in work_pairs:
+                        orth = zeropower_via_newtonschulz5(u_s, steps=ns_steps)
+                        scale = 0.2 * math.sqrt(max(p_s.shape[0], p_s.shape[1]))
+                        p_s.add_(orth, alpha=-lr * scale)
             else:
                 beta1, beta2 = group["betas"]
                 eps = float(group["eps"])
@@ -334,7 +360,25 @@ def build_optimizer(
         )
 
     if opt_name == "muon":
+        # Detect fused QKV and Gate+Up projections so Muon orthogonalizes each logical
+        # matrix independently (exact parity with unfused Muon + faster NS buckets).
+        fused_splits_by_id: dict[int, tuple[int, ...]] = {}
+        for mod in model.modules():
+            if hasattr(mod, "qkv_proj") and hasattr(mod, "q_dim") and hasattr(mod, "kv_dim"):
+                qkv_w = getattr(mod.qkv_proj, "weight", None)
+                if isinstance(qkv_w, nn.Parameter):
+                    fused_splits_by_id[id(qkv_w)] = (
+                        int(mod.q_dim),
+                        int(mod.kv_dim),
+                        int(mod.kv_dim),
+                    )
+            if hasattr(mod, "gate_up_proj") and hasattr(mod, "d_ff"):
+                gu_w = getattr(mod.gate_up_proj, "weight", None)
+                if isinstance(gu_w, nn.Parameter):
+                    fused_splits_by_id[id(gu_w)] = (int(mod.d_ff), int(mod.d_ff))
+
         muon_params: list[nn.Parameter] = []
+        muon_param_splits: dict[int, tuple[int, ...]] = {}
         adam_decay_params: list[nn.Parameter] = []
         adam_no_decay_params: list[nn.Parameter] = []
         engram_table_params = []
@@ -345,6 +389,8 @@ def build_optimizer(
             if name.startswith("engram_table."):
                 engram_table_params.append(p)
             elif p.ndim == 2 and not _is_embedding_or_non_muon_2d(name):
+                if id(p) in fused_splits_by_id:
+                    muon_param_splits[len(muon_params)] = fused_splits_by_id[id(p)]
                 muon_params.append(p)
             elif p.ndim < 2 or name.endswith(".bias") or "norm" in name or "scales" in name:
                 adam_no_decay_params.append(p)
@@ -357,6 +403,7 @@ def build_optimizer(
                 {
                     "name": "muon_2d",
                     "params": muon_params,
+                    "param_splits": muon_param_splits,
                     "lr": muon_lr,
                     "base_lr": muon_lr,
                     "weight_decay": muon_weight_decay,
@@ -408,6 +455,238 @@ def build_optimizer(
             use_fused_adamw=(use_fused_adamw and torch.cuda.is_available()),
             batched_ns=True,
             compile_ns=compile_muon_ns,
+            slice_fused_projections=True,
         )
 
     raise ValueError(f"Unknown optimizer {optimizer_name!r}. Expected 'adamw' or 'muon'.")
+
+
+def _strip_orig_mod(name: str) -> str:
+    return name[len("_orig_mod.") :] if name.startswith("_orig_mod.") else name
+
+
+def _partition_saved_param_names(
+    saved_model_sd: dict[str, torch.Tensor],
+    is_muon: bool,
+) -> dict[str, list[tuple[str, torch.Tensor]]]:
+    """Reconstruct build_optimizer param-group membership for a saved state_dict."""
+    _buffer_suffixes = ("canon_table", "inv_freq", "cos_cached", "sin_cached")
+    buckets: dict[str, list[tuple[str, torch.Tensor]]] = {}
+
+    for raw_name, tensor in saved_model_sd.items():
+        name = _strip_orig_mod(raw_name)
+        if not isinstance(tensor, torch.Tensor) or not tensor.is_floating_point():
+            continue
+        if any(name.endswith(sfx) for sfx in _buffer_suffixes):
+            continue
+
+        if is_muon:
+            if name.startswith("engram_table."):
+                gname = "engram_tables"
+            elif tensor.ndim == 2 and not _is_embedding_or_non_muon_2d(name):
+                gname = "muon_2d"
+            elif tensor.ndim < 2 or name.endswith(".bias") or "norm" in name or "scales" in name:
+                gname = "adamw_no_decay"
+            else:
+                gname = "adamw_decay"
+        else:
+            if name.startswith("engram_table."):
+                gname = "engram_tables"
+            elif tensor.ndim < 2 or name.endswith(".bias") or "norm" in name or "scales" in name:
+                gname = "backbone_no_decay"
+            else:
+                gname = "backbone_decay"
+        buckets.setdefault(gname, []).append((name, tensor))
+    return buckets
+
+
+def _fuse_state_entries(
+    states: list[dict[str, Any]],
+    expected_shape: torch.Size,
+) -> Optional[dict[str, Any]]:
+    """Concatenate per-parameter optimizer state tensors along dim=0 for fused params."""
+    if not states or any(not st for st in states):
+        return None
+    keys = set(states[0].keys())
+    if any(set(st.keys()) != keys for st in states[1:]):
+        return None
+    fused: dict[str, Any] = {}
+    for k in keys:
+        vals = [st[k] for st in states]
+        if all(isinstance(v, torch.Tensor) and v.ndim >= 1 for v in vals):
+            cat = torch.cat(vals, dim=0)
+            if cat.shape != expected_shape:
+                return None
+            fused[k] = cat
+        else:
+            v0 = vals[0]
+            fused[k] = v0.clone() if isinstance(v0, torch.Tensor) else v0
+    return fused
+
+
+def _state_matches_shape(st: dict[str, Any], expected_shape: torch.Size) -> bool:
+    for v in st.values():
+        if isinstance(v, torch.Tensor) and v.ndim >= 1 and v.shape != expected_shape:
+            return False
+    return True
+
+
+def _clone_state_entry(st: dict[str, Any]) -> dict[str, Any]:
+    return {k: (v.clone() if isinstance(v, torch.Tensor) else v) for k, v in st.items()}
+
+
+def load_optimizer_state_compat(
+    optimizer: torch.optim.Optimizer,
+    saved_opt_sd: dict[str, Any],
+    model: nn.Module,
+    saved_model_sd: Optional[dict[str, torch.Tensor]] = None,
+) -> str:
+    """Load optimizer state_dict with seamless unfused -> fused state migration & safe fallback.
+
+    Handles three cases cleanly:
+      1. Exact layout match: loads directly (preserving `param_splits` on fused Muon groups).
+      2. Legacy unfused checkpoint (`q/k/v_proj`, `gate/up_proj`, 8-table `engram_table`)
+         resumed into a fused model: automatically concatenates Muon `momentum_buffer` and
+         AdamW `exp_avg`/`exp_avg_sq` tensors along dim=0 so zero momentum is lost.
+      3. Incompatible optimizer layout (e.g. optimizer type switch or unexpected mismatch):
+         retains any matching parameter states and cleanly resets only mismatched buffers.
+
+    Returns a short human-readable status string describing what happened.
+    """
+    saved_groups = saved_opt_sd.get("param_groups", [])
+    saved_state = saved_opt_sd.get("state", {})
+
+    # 1. Check for exact layout + shape match first.
+    exact_match = len(saved_groups) == len(optimizer.param_groups)
+    if exact_match:
+        for sg, cg in zip(saved_groups, optimizer.param_groups):
+            if len(sg.get("params", [])) != len(cg["params"]):
+                exact_match = False
+                break
+            for pid, p in zip(sg["params"], cg["params"]):
+                st = saved_state.get(pid)
+                if st and not _state_matches_shape(st, p.shape):
+                    exact_match = False
+                    break
+            if not exact_match:
+                break
+
+    if exact_match:
+        preserved_splits = [g.get("param_splits") for g in optimizer.param_groups]
+        optimizer.load_state_dict(saved_opt_sd)
+        for g, sp in zip(optimizer.param_groups, preserved_splits):
+            if sp is not None and "param_splits" not in g:
+                g["param_splits"] = sp
+        return "exact"
+
+    # 2. Attempt name-based state fusion from saved_model_sd (unfused -> fused resume).
+    is_cur_muon = isinstance(optimizer, MuonAdamW)
+    is_saved_muon = any(
+        bool(g.get("use_muon", False)) or g.get("name") == "muon_2d"
+        for g in saved_groups
+    )
+
+    if saved_model_sd is not None and (is_cur_muon == is_saved_muon):
+        saved_buckets = _partition_saved_param_names(saved_model_sd, is_muon=is_saved_muon)
+        old_name_to_state: dict[str, dict[str, Any]] = {}
+        align_ok = True
+
+        for sg in saved_groups:
+            gname = sg.get("name", "")
+            cand = saved_buckets.get(gname, [])
+            sg_pids = sg.get("params", [])
+            if len(cand) != len(sg_pids):
+                align_ok = False
+                break
+            for pid, (pname, ptensor) in zip(sg_pids, cand):
+                st = saved_state.get(pid)
+                if st:
+                    if not _state_matches_shape(st, ptensor.shape):
+                        align_ok = False
+                        break
+                    old_name_to_state[pname] = st
+            if not align_ok:
+                break
+
+        if align_ok:
+            param_id_to_name = {
+                id(p): _strip_orig_mod(name) for name, p in model.named_parameters()
+            }
+            cur_sd = optimizer.state_dict()
+            new_state: dict[int, dict[str, Any]] = {}
+            matched = 0
+            fused = 0
+            reset = 0
+
+            # Pre-collect legacy engram table names in exact order
+            legacy_t2 = sorted(
+                (
+                    k
+                    for k in old_name_to_state
+                    if k.startswith("engram_table.tables_2gram.") and k.endswith(".weight")
+                ),
+                key=lambda s: int(s.split(".")[2]),
+            )
+            legacy_t3 = sorted(
+                (
+                    k
+                    for k in old_name_to_state
+                    if k.startswith("engram_table.tables_3gram.") and k.endswith(".weight")
+                ),
+                key=lambda s: int(s.split(".")[2]),
+            )
+            legacy_eng_names = legacy_t2 + legacy_t3
+
+            for cg, cg_sd in zip(optimizer.param_groups, cur_sd["param_groups"]):
+                for p, new_pid in zip(cg["params"], cg_sd["params"]):
+                    pname = param_id_to_name.get(id(p), "")
+                    if pname in old_name_to_state and _state_matches_shape(
+                        old_name_to_state[pname], p.shape
+                    ):
+                        new_state[new_pid] = _clone_state_entry(old_name_to_state[pname])
+                        matched += 1
+                        continue
+
+                    fused_st: Optional[dict[str, Any]] = None
+                    if pname.endswith(".attn.qkv_proj.weight"):
+                        prefix = pname[: -len("qkv_proj.weight")]
+                        src_names = [
+                            prefix + "q_proj.weight",
+                            prefix + "k_proj.weight",
+                            prefix + "v_proj.weight",
+                        ]
+                        if all(n in old_name_to_state for n in src_names):
+                            fused_st = _fuse_state_entries(
+                                [old_name_to_state[n] for n in src_names], p.shape
+                            )
+                    elif pname.endswith(".ffn.gate_up_proj.weight"):
+                        prefix = pname[: -len("gate_up_proj.weight")]
+                        src_names = [
+                            prefix + "gate_proj.weight",
+                            prefix + "up_proj.weight",
+                        ]
+                        if all(n in old_name_to_state for n in src_names):
+                            fused_st = _fuse_state_entries(
+                                [old_name_to_state[n] for n in src_names], p.shape
+                            )
+                    elif pname == "engram_table.table.weight" and legacy_eng_names:
+                        fused_st = _fuse_state_entries(
+                            [old_name_to_state[n] for n in legacy_eng_names], p.shape
+                        )
+
+                    if fused_st is not None:
+                        new_state[new_pid] = fused_st
+                        fused += 1
+                    else:
+                        reset += 1
+
+            cur_sd["state"] = new_state
+            optimizer.load_state_dict(cur_sd)
+            return f"fused_migrated (matched={matched}, fused={fused}, reset={reset})"
+
+    # 3. Safe fallback: clear mismatched optimizer buffers while keeping model/step/data resume.
+    optimizer.state.clear()
+    return (
+        f"reset_mismatched (saved_muon={is_saved_muon}, current_muon={is_cur_muon}, "
+        f"saved_groups={len(saved_groups)}, current_groups={len(optimizer.param_groups)})"
+    )

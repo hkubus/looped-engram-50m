@@ -130,8 +130,7 @@ def test_muon_adamw_param_groups_and_step():
     assert id(model.tok_emb.weight) not in muon_ids
     assert id(model.emb_proj_in.weight) not in muon_ids
     assert id(model.emb_proj_out.weight) not in muon_ids
-    for tbl in list(model.engram_table.tables_2gram) + list(model.engram_table.tables_3gram):
-        assert id(tbl.weight) not in muon_ids
+    assert id(model.engram_table.table.weight) not in muon_ids
 
     # Fixed batch: 6 steps of Muon+AdamW must cleanly reduce loss
     x = torch.randint(0, 256, (2, 16))

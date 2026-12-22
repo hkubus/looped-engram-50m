@@ -14,10 +14,18 @@ import torch._dynamo as dynamo
 import torch.nn as nn
 import torch.nn.functional as F
 
-from data import BinShardStream
-from engram import EngramGate, _EngramRMSNorm
+from data import BinShardStream, CUDAStreamPrefetcher
+from engram import (
+    EngramGate,
+    EngramTable,
+    _EngramRMSNorm,
+    _HASH_M1,
+    _HASH_M2,
+    _HASH_M3,
+    _INT64_POS_MASK,
+)
 from fp8_utils import apply_fp8_training, audit_fp8_layers, should_convert_to_fp8
-from fused_ops import fused_qkv_qk_norm_rope, fused_swiglu
+from fused_ops import fused_add_rms_norm, fused_qkv_qk_norm_rope, fused_swiglu
 from losses import chunked_linear_cross_entropy, dual_linear_cross_entropy
 from model import (
     GQAAttention,
@@ -29,7 +37,13 @@ from model import (
     convert_state_dict_to_fused,
     convert_state_dict_to_unfused,
 )
-from optim import MuonAdamW, build_optimizer, zeropower_via_newtonschulz5, zeropower_via_newtonschulz5_batched
+from optim import (
+    MuonAdamW,
+    build_optimizer,
+    load_optimizer_state_compat,
+    zeropower_via_newtonschulz5,
+    zeropower_via_newtonschulz5_batched,
+)
 from train import (
     StaticStepCUDAGraphRunner,
     get_curriculum_seq_batch,
@@ -37,6 +51,7 @@ from train import (
     train,
 )
 from train_kd import parse_args as kd_parse_args
+from train_sft import parse_args as sft_parse_args, train_sft
 from triton_ce import triton_dual_linear_cross_entropy, triton_linear_cross_entropy
 
 
@@ -857,3 +872,494 @@ def test_turbo_cli_args_pin_memory_and_smoke(tmp_path: Path):
         assert bx.shape == (2, 16) and by.shape == (2, 16)
     finally:
         stream.close()
+
+
+def test_fused_add_rms_norm_parity_and_dynamo_zero_breaks():
+    """Verify fused_add_rms_norm exact fwd/bwd parity (pow2 + non-pow2, fp32 + bf16) & 0 graph breaks."""
+    torch.manual_seed(31)
+    eps = 1e-6
+
+    for dim in (64, 384, 576):
+        for dt, atol, rtol in ((torch.float32, 1e-5, 1e-5), (torch.bfloat16, 2e-2, 2e-2)):
+            for include_dh in (True, False):
+                x_a = torch.randn(2, 16, dim, dtype=dt, requires_grad=True)
+                r_a = torch.randn(2, 16, dim, dtype=dt, requires_grad=True)
+                w_a = torch.randn(dim, dtype=torch.float32, requires_grad=True)
+
+                y_a, h_a = fused_add_rms_norm(x_a, r_a, w_a, eps)
+                gy = torch.randn_like(y_a)
+                gh = torch.randn_like(h_a)
+                loss_a = (y_a * gy).sum() + ((h_a * gh).sum() if include_dh else 0.0)
+                loss_a.backward()
+
+                x_b = x_a.detach().float().requires_grad_(True)
+                r_b = r_a.detach().float().requires_grad_(True)
+                w_b = w_a.detach().clone().requires_grad_(True)
+                h_b = (x_b + r_b).to(dtype=dt).float()
+                y_b = F.rms_norm(h_b, (dim,), w_b, eps)
+                loss_b = (y_b * gy.float()).sum() + ((h_b * gh.float()).sum() if include_dh else 0.0)
+                loss_b.backward()
+
+                assert torch.allclose(y_a.float(), y_b, atol=atol, rtol=rtol)
+                assert torch.allclose(h_a.float(), h_b, atol=atol, rtol=rtol)
+                assert torch.allclose(x_a.grad.float(), x_b.grad, atol=atol * 2, rtol=rtol * 2)
+                assert torch.allclose(r_a.grad.float(), r_b.grad, atol=atol * 2, rtol=rtol * 2)
+                assert torch.allclose(w_a.grad, w_b.grad, atol=atol * 10, rtol=rtol * 10)
+
+    # Edge case: dy is None (only h_out receives gradient)
+    x_e = torch.randn(2, 8, 96, requires_grad=True)
+    r_e = torch.randn(2, 8, 96, requires_grad=True)
+    w_e = torch.randn(96, requires_grad=True)
+    _, h_e = fused_add_rms_norm(x_e, r_e, w_e, eps)
+    g_e = torch.randn_like(h_e)
+    (h_e * g_e).sum().backward()
+    assert torch.allclose(x_e.grad, g_e)
+    assert torch.allclose(r_e.grad, g_e)
+    assert w_e.grad is None or torch.equal(w_e.grad, torch.zeros_like(w_e))
+
+    # Zero Dynamo graph breaks on fused_add_rms_norm standalone and full models
+    dynamo.reset()
+
+    def _fn_add_norm(x, r, w):
+        y, h = fused_add_rms_norm(x, r, w, eps)
+        return y.sum() + h.sum()
+
+    exp = dynamo.explain(_fn_add_norm)(
+        torch.randn(2, 8, 96, requires_grad=True),
+        torch.randn(2, 8, 96, requires_grad=True),
+        torch.ones(96, requires_grad=True),
+    )
+    assert exp.graph_break_count == 0, f"Unexpected graph breaks in fused_add_rms_norm: {exp.break_reasons}"
+
+    # End-to-end model parity across use_fused_ops=True vs False and all checkpoint modes
+    for variant in ("plain_50m", "looped_engram_50m"):
+        extra = {"n_layers": 2} if variant == "plain_50m" else {}
+        m_fused = build_model(
+            variant,
+            load_canon_from_tokenizer=False,
+            engram_dropout=0.0,
+            use_fused_ops=True,
+            **{**_TINY_CFG, **extra},
+        )
+        m_unfused = copy.deepcopy(m_fused)
+        m_unfused.set_fused_ops(False)
+        bx = torch.randint(0, 256, (2, 16))
+        by = torch.randint(0, 256, (2, 16))
+
+        for ckpt_mode in ("none", "mlp", "every2", "full"):
+            m_fused.set_grad_checkpointing(ckpt_mode)
+            m_unfused.set_grad_checkpointing(ckpt_mode)
+            m_fused.zero_grad(set_to_none=True)
+            m_unfused.zero_grad(set_to_none=True)
+            of = m_fused(bx, targets=by)
+            ou = m_unfused(bx, targets=by)
+            assert torch.allclose(of.loss, ou.loss, atol=1e-5, rtol=1e-5), f"{variant}/{ckpt_mode} loss diff"
+            of.loss.backward()
+            ou.loss.backward()
+            for (n, p1), (_, p2) in zip(m_fused.named_parameters(), m_unfused.named_parameters()):
+                if p1.grad is not None:
+                    assert torch.allclose(p1.grad, p2.grad, atol=1e-4, rtol=1e-4), (
+                        f"{variant}/{ckpt_mode} grad mismatch in {n}"
+                    )
+
+        # Full model zero graph breaks with fused_add_rms_norm + single-table Engram
+        m_fused.set_grad_checkpointing("none")
+        dynamo.reset()
+        exp_m = dynamo.explain(lambda ids, tgt: m_fused(ids, targets=tgt).loss)(bx, by)
+        assert exp_m.graph_break_count == 0, f"{variant} graph breaks: {exp_m.break_reasons}"
+
+
+def test_engram_single_table_vectorized_parity_and_legacy_load():
+    """Single-table vectorized EngramTable matches 8-table reference bit-for-bit & loads legacy ckpts."""
+    torch.manual_seed(32)
+    p2 = (101, 103, 107, 109)
+    p3 = (211, 223, 227, 229)
+    d_head = 8
+    vocab_size = 256
+
+    tbl = EngramTable(
+        vocab_size=vocab_size,
+        d_head=d_head,
+        primes_2gram=p2,
+        primes_3gram=p3,
+        dropout=0.0,
+    )
+    # Build legacy 8-table weights from the exact same concatenated tensor
+    sizes = list(p2) + list(p3)
+    chunks = tbl.table.weight.detach().split(sizes, dim=0)
+    legacy_sd = {"canon_table": tbl.canon_table.clone()}
+    for i in range(len(p2)):
+        legacy_sd[f"tables_2gram.{i}.weight"] = chunks[i].clone()
+    for j in range(len(p3)):
+        legacy_sd[f"tables_3gram.{j}.weight"] = chunks[len(p2) + j].clone()
+
+    # Verify _load_from_state_dict loads legacy 8-table dict with strict=True
+    tbl_loaded = EngramTable(
+        vocab_size=vocab_size,
+        d_head=d_head,
+        primes_2gram=p2,
+        primes_3gram=p3,
+        dropout=0.0,
+    )
+    tbl_loaded.load_state_dict(dict(legacy_sd), strict=True)
+    assert torch.equal(tbl_loaded.table.weight, tbl.table.weight)
+
+    # Bit-for-bit parity against explicit 8-table reference loop for T=1, 2, 17
+    for T in (1, 2, 17):
+        ids = torch.randint(0, vocab_size, (2, T))
+        out_vec = tbl(ids)
+        c0 = tbl.canon_table[ids]
+        c1 = F.pad(c0[:, :-1], (1, 0), value=0)[:, :T]
+        c2 = F.pad(c0[:, :-2], (2, 0), value=0)[:, :T]
+        parts = []
+        for idx, prime in enumerate(p2):
+            h = (((c1 * _HASH_M1[idx % len(_HASH_M1)]) ^ (c0 * _HASH_M2[idx % len(_HASH_M2)])) & _INT64_POS_MASK) % prime
+            parts.append(F.embedding(h, legacy_sd[f"tables_2gram.{idx}.weight"]))
+        for idx, prime in enumerate(p3):
+            h = (
+                ((c2 * _HASH_M1[(idx + 4) % len(_HASH_M1)])
+                 ^ (c1 * _HASH_M2[(idx + 4) % len(_HASH_M2)])
+                 ^ (c0 * _HASH_M3[idx % len(_HASH_M3)]))
+                & _INT64_POS_MASK
+            ) % prime
+            parts.append(F.embedding(h, legacy_sd[f"tables_3gram.{idx}.weight"]))
+        out_ref = torch.cat(parts, dim=-1)
+        assert torch.equal(out_vec, out_ref), f"EngramTable vectorized mismatch at T={T}"
+
+    # EngramGate implicit-padding causal Conv1D matches explicit left-pad Conv1D exactly
+    gate = EngramGate(engram_dim=tbl.engram_dim, dim=96, conv_kernel=4)
+    h_in = torch.randn(2, 17, 96)
+    e_in = tbl(torch.randint(0, vocab_size, (2, 17)))
+    out_fast = gate(h_in, e_in)
+    # Reference using explicit F.pad
+    k_n, v = gate.precompute_kv(e_in, dtype=h_in.dtype)
+    q_n = gate.h_norm(h_in)
+    alpha = torch.sigmoid((q_n * k_n).sum(dim=-1, keepdim=True) * gate.scale)
+    gv_t = F.pad((alpha * v).transpose(1, 2), (gate.conv_kernel - 1, 0))
+    out_ref_g = h_in + F.silu(gate.dw_conv(gv_t)).transpose(1, 2)
+    assert torch.allclose(out_fast, out_ref_g, atol=1e-6, rtol=1e-6)
+
+    # Full model convert_state_dict_to_unfused <-> convert_state_dict_to_fused round-trip
+    m = build_model("looped_engram_50m", load_canon_from_tokenizer=False, **_TINY_CFG)
+    orig_sd = {k: v.clone() for k, v in m.state_dict().items()}
+    unfused_sd = convert_state_dict_to_unfused(orig_sd, m.cfg)
+    assert "engram_table.table.weight" not in unfused_sd
+    assert "engram_table.tables_2gram.0.weight" in unfused_sd
+    assert "engram_table.tables_3gram.3.weight" in unfused_sd
+    refused_sd = convert_state_dict_to_fused(unfused_sd)
+    assert set(refused_sd.keys()) == set(orig_sd.keys())
+    for k in orig_sd:
+        assert torch.equal(refused_sd[k], orig_sd[k]), f"Round-trip mismatch in {k}"
+
+
+def test_muon_sliced_projections_parity_and_unfused_resume(tmp_path: Path):
+    """Sliced Muon matches unfused Muon bit-for-bit, and unfused checkpoints resume with fused opt state."""
+    torch.manual_seed(33)
+    m_fused = build_model(
+        "looped_engram_50m", load_canon_from_tokenizer=False, engram_dropout=0.0, **_TINY_CFG
+    )
+    opt_fused = build_optimizer(
+        m_fused,
+        optimizer_name="muon",
+        lr=1e-3,
+        muon_lr=2e-3,
+        weight_decay=0.1,
+        muon_weight_decay=0.03,
+    )
+    assert isinstance(opt_fused, MuonAdamW)
+
+    # 1. Verify sliced batched Muon matches unbatched sliced Muon AND separate unfused Muon params
+    # Build separate parameter mirrors for every logical matrix in muon_2d
+    muon_group = next(g for g in opt_fused.param_groups if g.get("use_muon", False))
+    splits_map = muon_group["param_splits"]
+    assert len(splits_map) > 0
+
+    unfused_params: list[nn.Parameter] = []
+    for idx, p in enumerate(muon_group["params"]):
+        if idx in splits_map:
+            for chunk in p.detach().split(splits_map[idx], dim=0):
+                unfused_params.append(nn.Parameter(chunk.clone()))
+        else:
+            unfused_params.append(nn.Parameter(p.detach().clone()))
+
+    opt_unfused_muon = MuonAdamW(
+        [
+            {
+                "name": "muon_2d",
+                "params": unfused_params,
+                "lr": 2e-3,
+                "base_lr": 2e-3,
+                "weight_decay": 0.03,
+                "use_muon": True,
+                "momentum": 0.95,
+            }
+        ],
+        lr=1e-3,
+        muon_lr=2e-3,
+        batched_ns=True,
+    )
+
+    x = torch.randint(0, 256, (2, 16))
+    y = torch.randint(0, 256, (2, 16))
+    for _ in range(3):
+        opt_fused.zero_grad(set_to_none=True)
+        opt_unfused_muon.zero_grad(set_to_none=True)
+        m_fused(x, targets=y).loss.backward()
+        # Copy identical grads into unfused mirror parameters
+        u_cursor = 0
+        for idx, p in enumerate(muon_group["params"]):
+            assert p.grad is not None
+            if idx in splits_map:
+                for g_chunk in p.grad.split(splits_map[idx], dim=0):
+                    unfused_params[u_cursor].grad = g_chunk.clone()
+                    u_cursor += 1
+            else:
+                unfused_params[u_cursor].grad = p.grad.clone()
+                u_cursor += 1
+        opt_fused.step()
+        opt_unfused_muon.step()
+
+    # Reassemble unfused weights and verify exact mathematical parity with sliced fused Muon
+    u_cursor = 0
+    for idx, p in enumerate(muon_group["params"]):
+        if idx in splits_map:
+            n_parts = len(splits_map[idx])
+            reassembled = torch.cat(
+                [unfused_params[u_cursor + j].detach() for j in range(n_parts)], dim=0
+            )
+            u_cursor += n_parts
+            assert torch.allclose(p.detach(), reassembled, atol=1e-5, rtol=1e-5)
+        else:
+            assert torch.allclose(p.detach(), unfused_params[u_cursor].detach(), atol=1e-5, rtol=1e-5)
+            u_cursor += 1
+
+    # 2. Simulate resuming a legacy unfused checkpoint (like live G4 3a90953) into fused model + Muon
+    m_src = build_model(
+        "looped_engram_50m", load_canon_from_tokenizer=False, engram_dropout=0.0, **_TINY_CFG
+    )
+    unfused_model_sd = convert_state_dict_to_unfused(m_src.state_dict(), m_src.cfg)
+    # Build a legacy unfused optimizer state matching unfused_model_sd exactly
+    from optim import _partition_saved_param_names
+
+    legacy_buckets = _partition_saved_param_names(unfused_model_sd, is_muon=True)
+    legacy_param_groups = []
+    legacy_state: dict[int, dict[str, object]] = {}
+    legacy_name_to_buf: dict[str, torch.Tensor] = {}
+    pid_counter = 0
+    for gname in ("muon_2d", "adamw_decay", "adamw_no_decay", "engram_tables"):
+        entries = legacy_buckets.get(gname, [])
+        if not entries:
+            continue
+        pids = []
+        is_m = gname == "muon_2d"
+        for pname, ptensor in entries:
+            pids.append(pid_counter)
+            if is_m:
+                mb = torch.randn_like(ptensor)
+                legacy_state[pid_counter] = {"momentum_buffer": mb}
+                legacy_name_to_buf[pname] = mb
+            else:
+                ea = torch.randn_like(ptensor)
+                eas = torch.rand_like(ptensor) + 1e-3
+                legacy_state[pid_counter] = {
+                    "step": torch.tensor(500.0),
+                    "exp_avg": ea,
+                    "exp_avg_sq": eas,
+                }
+                legacy_name_to_buf[pname] = ea
+            pid_counter += 1
+        legacy_param_groups.append(
+            {
+                "name": gname,
+                "params": pids,
+                "lr": 2e-3 if is_m else 6e-4,
+                "base_lr": 2e-3 if is_m else 6e-4,
+                "weight_decay": 0.03 if is_m else 0.1,
+                "use_muon": is_m,
+                "momentum": 0.95,
+                "nesterov": True,
+                "ns_steps": 5,
+                "betas": (0.9, 0.95),
+                "eps": 1e-8,
+            }
+        )
+    legacy_opt_sd = {"state": legacy_state, "param_groups": legacy_param_groups}
+
+    # Save legacy checkpoint and verify direct load_optimizer_state_compat + end-to-end train --resume auto
+    m_dst = build_model(
+        "looped_engram_50m", load_canon_from_tokenizer=False, engram_dropout=0.0, **_TINY_CFG
+    )
+    m_dst.load_state_dict(dict(unfused_model_sd), strict=True)
+    opt_dst = build_optimizer(m_dst, optimizer_name="muon", lr=6e-4, muon_lr=2e-3)
+    status = load_optimizer_state_compat(
+        opt_dst, legacy_opt_sd, m_dst, saved_model_sd=unfused_model_sd
+    )
+    assert status.startswith("fused_migrated") and "reset=0" in status, f"Unexpected status: {status}"
+
+    # Verify concatenated momentum buffers match legacy slices bit-for-bit
+    expected_qkv_mb = torch.cat(
+        (
+            legacy_name_to_buf["prelude.0.attn.q_proj.weight"],
+            legacy_name_to_buf["prelude.0.attn.k_proj.weight"],
+            legacy_name_to_buf["prelude.0.attn.v_proj.weight"],
+        ),
+        dim=0,
+    )
+    assert torch.equal(opt_dst.state[m_dst.prelude[0].attn.qkv_proj.weight]["momentum_buffer"], expected_qkv_mb)
+    expected_gu_mb = torch.cat(
+        (
+            legacy_name_to_buf["core.0.ffn.gate_proj.weight"],
+            legacy_name_to_buf["core.0.ffn.up_proj.weight"],
+        ),
+        dim=0,
+    )
+    assert torch.equal(opt_dst.state[m_dst.core[0].ffn.gate_up_proj.weight]["momentum_buffer"], expected_gu_mb)
+    expected_eng_ea = torch.cat(
+        [legacy_name_to_buf[f"engram_table.tables_2gram.{i}.weight"] for i in range(4)]
+        + [legacy_name_to_buf[f"engram_table.tables_3gram.{j}.weight"] for j in range(4)],
+        dim=0,
+    )
+    assert torch.equal(opt_dst.state[m_dst.engram_table.table.weight]["exp_avg"], expected_eng_ea)
+
+    # Verify fallback when resuming a mismatched optimizer type (e.g. AdamW checkpoint -> Muon)
+    opt_adam = build_optimizer(m_dst, optimizer_name="adamw", lr=6e-4)
+    fallback_status = load_optimizer_state_compat(
+        opt_adam, legacy_opt_sd, m_dst, saved_model_sd=unfused_model_sd
+    )
+    assert fallback_status.startswith("reset_mismatched")
+
+    # End-to-end train.py --resume auto from a legacy unfused checkpoint on disk
+    resume_dir = tmp_path / "legacy_resume_run"
+    resume_dir.mkdir()
+    legacy_cfg_dict = m_src.cfg.to_dict()
+    legacy_cfg_dict.pop("use_fused_ops", None)  # simulate 3a90953 config without use_fused_ops
+    torch.save(
+        {
+            "config": legacy_cfg_dict,
+            "model_state_dict": unfused_model_sd,
+            "optimizer_state_dict": legacy_opt_sd,
+            "step": 2,
+            "tokens_seen": 128,
+            "val_ppl": 50.0,
+            "best_val_ppl": 50.0,
+            "param_counts": {},
+        },
+        resume_dir / "ckpt_latest.pt",
+    )
+    res_args = train_parse_args(
+        [
+            "--variant", "looped_engram_50m",
+            "--out-dir", str(resume_dir),
+            "--synthetic",
+            "--device", "cpu",
+            "--dtype", "fp32",
+            "--no-compile",
+            "--optimizer", "muon",
+            "--ce-backend", "triton",
+            "--deep-supervision", "stochastic",
+            "--seq-len", "16",
+            "--batch-size", "2",
+            "--grad-accum", "2",
+            "--max-steps", "4",
+            "--val-batches", "1",
+            "--eval-every", "4",
+            "--save-every", "4",
+            "--resume", "auto",
+        ]
+    )
+    summary = train(res_args)
+    assert summary["steps"] == 4
+    assert summary["tokens_seen"] == 128 + 2 * 2 * 2 * 16
+    assert (resume_dir / "ckpt_final.pt").exists()
+
+
+def test_cuda_stream_prefetcher_cursor_and_kd_sft_turbo_cli(tmp_path: Path):
+    """CUDAStreamPrefetcher preserves exact shard cursors, and KD/SFT accept turbo Blackwell flags."""
+    shard_dir = tmp_path / "prefetch_shards"
+    shard_dir.mkdir()
+    (shard_dir / "train_000.bin").write_bytes(np.arange(0, 4000, dtype=np.uint32).tobytes())
+
+    base_stream = BinShardStream(shard_dir, seq_len=8, batch_size=2, val_batches=0, prefetch_batches=2)
+    pf = CUDAStreamPrefetcher(base_stream, device=torch.device("cpu"), enabled=True)
+    try:
+        x1, _ = pf.next_batch()
+        st1 = pf.state_dict()
+        assert st1 is not None
+        x2, _ = pf.next_batch()
+        assert int(x2[0, 0].item()) == int(x1[0, 0].item()) + 18
+        # Rewind to st1 and confirm exact replay
+        pf.load_state_dict(st1)
+        x2_replay, _ = pf.next_batch()
+        assert torch.equal(x2, x2_replay)
+        # Shape switch keeps zero skipped tokens
+        pf.set_shape(batch_size=1, seq_len=16)
+        x3, _ = pf.next_batch()
+        assert x3.shape == (1, 16)
+        assert int(x3[0, 0].item()) == 36
+    finally:
+        pf.close()
+
+    # KD & SFT CLI flag parsing for all new Blackwell options
+    k_args = kd_parse_args(
+        [
+            "--ce-backend", "triton",
+            "--compile-mode", "default",
+            "--grad-checkpoint-mode", "mlp",
+            "--no-fused-ops",
+            "--fp8",
+        ]
+    )
+    assert k_args.ce_backend == "triton" and k_args.no_fused_ops is True
+
+    s_args = sft_parse_args(
+        [
+            "--ce-backend", "triton",
+            "--compile-mode", "default",
+            "--grad-checkpoint-mode", "none",
+            "--deep-supervision", "stochastic",
+            "--no-fused-ops",
+            "--fp8",
+            "--fp8-recipe", "tensorwise",
+        ]
+    )
+    assert s_args.ce_backend == "triton"
+    assert s_args.compile_mode == "default"
+    assert s_args.grad_checkpoint_mode == "none"
+    assert s_args.deep_supervision == "stochastic"
+    assert s_args.no_fused_ops is True
+    assert s_args.fp8 is True
+
+    # Fast 2-step CPU SFT smoke with new flags (--ce-backend triton, --deep-supervision stochastic)
+    class _DummyTok:
+        pad_token_id = 0
+        def convert_tokens_to_ids(self, tok):
+            return 1 if tok == "<|im_start|>" else 2
+        def encode(self, text, add_special_tokens=False):
+            return [((ord(c) % 200) + 10) for c in text] or [10]
+
+    sft_jsonl = tmp_path / "mini_sft.jsonl"
+    sft_jsonl.write_text(
+        '{"messages":[{"role":"user","content":"hello world"},{"role":"assistant","content":"hi there friend"}]}\n' * 8,
+        encoding="utf-8",
+    )
+    sft_run_args = sft_parse_args(
+        [
+            "--variant", "looped_engram_50m",
+            "--out-dir", str(tmp_path / "sft_smoke"),
+            "--sft-data", str(sft_jsonl),
+            "--device", "cpu",
+            "--dtype", "fp32",
+            "--no-compile",
+            "--ce-backend", "triton",
+            "--grad-checkpoint-mode", "none",
+            "--deep-supervision", "stochastic",
+            "--seq-len", "32",
+            "--batch-size", "2",
+            "--grad-accum", "1",
+            "--max-steps", "2",
+            "--save-every", "2",
+        ]
+    )
+    sft_res = train_sft(sft_run_args, tokenizer=_DummyTok(), model_overrides=_TINY_CFG)
+    assert sft_res["steps"] == 2
+    assert (tmp_path / "sft_smoke" / "ckpt_final.pt").exists()

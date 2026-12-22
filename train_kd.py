@@ -24,11 +24,11 @@ import torch
 import torch.nn as nn
 
 from config import ModelConfig, QWEN_TOKENIZER_NAME, get_preset_config
-from data import BinShardStream, parse_source_weights
+from data import BinShardStream, CUDAStreamPrefetcher, parse_source_weights
 from fp8_utils import apply_fp8_training
 from losses import chunked_topk_kd_loss
 from model import build_model, count_parameters
-from optim import build_optimizer
+from optim import build_optimizer, load_optimizer_state_compat
 from tokenizer_utils import load_qwen_tokenizer
 from train import (
     FineWebEduStream,
@@ -248,6 +248,11 @@ def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
     )
     p.add_argument("--fp8", action="store_true")
     p.add_argument("--fp8-recipe", type=str, default="tensorwise", choices=["tensorwise", "rowwise"])
+    p.add_argument(
+        "--no-fused-ops",
+        action="store_true",
+        help="Disable custom fused Triton kernels (add+RMSNorm, QK-Norm+RoPE, SwiGLU)",
+    )
     p.add_argument("--device", type=str, default="auto", choices=["auto", "cuda", "cpu"])
 
     # Data & checkpointing
@@ -321,21 +326,24 @@ def train_kd(
         cfg.ce_chunk_size = args.ce_chunk_size
         cfg.ce_backend = args.ce_backend
         cfg.sdpa_backend = args.sdpa_backend
+        cfg.use_fused_ops = not args.no_fused_ops
         student = build_model(cfg, load_canon_from_tokenizer=False)
-        student.load_state_dict(resume_payload["model_state_dict"], strict=True)
+        student.load_state_dict(dict(resume_payload["model_state_dict"]), strict=True)
     elif args.student_ckpt:
         ckpt_payload = torch.load(Path(args.student_ckpt), map_location="cpu", weights_only=False)
         cfg = ModelConfig.from_dict(ckpt_payload["config"])
         cfg.ce_chunk_size = args.ce_chunk_size
         cfg.ce_backend = args.ce_backend
         cfg.sdpa_backend = args.sdpa_backend
+        cfg.use_fused_ops = not args.no_fused_ops
         student = build_model(cfg, load_canon_from_tokenizer=False)
-        student.load_state_dict(ckpt_payload["model_state_dict"], strict=True)
+        student.load_state_dict(dict(ckpt_payload["model_state_dict"]), strict=True)
     else:
         ov: dict[str, Any] = {
             "ce_chunk_size": args.ce_chunk_size,
             "ce_backend": args.ce_backend,
             "sdpa_backend": args.sdpa_backend,
+            "use_fused_ops": not args.no_fused_ops,
         }
         if args.small_engram_for_test:
             ov["engram_2gram_primes"] = (1009, 1013, 1019, 1021)
@@ -350,6 +358,7 @@ def train_kd(
         ckpt_mode = "full"
     student.set_grad_checkpointing(ckpt_mode)
     student.set_sdpa_backend(args.sdpa_backend)
+    student.set_fused_ops(not args.no_fused_ops)
     student.to(device)
     if args.fp8:
         fp8_stats = apply_fp8_training(student, recipe=args.fp8_recipe)
@@ -387,7 +396,12 @@ def train_kd(
     last_val_ppl: Optional[float] = None
 
     if resume_payload is not None:
-        optimizer.load_state_dict(resume_payload["optimizer_state_dict"])
+        opt_resume_status = load_optimizer_state_compat(
+            optimizer,
+            resume_payload["optimizer_state_dict"],
+            unwrap_model(student),
+            saved_model_sd=resume_payload.get("model_state_dict"),
+        )
         if scaler.is_enabled() and "scaler_state_dict" in resume_payload:
             scaler.load_state_dict(resume_payload["scaler_state_dict"])
         start_step = int(resume_payload.get("step", 0))
@@ -403,7 +417,16 @@ def train_kd(
                 torch.set_rng_state(rng_state["torch"])
             if use_cuda and rng_state.get("cuda") is not None:
                 torch.cuda.set_rng_state_all(rng_state["cuda"])
+        print(
+            f"[kd-resume] loaded {resume_path} at step={start_step} opt_state={opt_resume_status}",
+            flush=True,
+        )
 
+    use_inductor_cudagraphs = (
+        use_cuda
+        and (not args.no_compile)
+        and args.compile_mode in ("reduce-overhead", "max-autotune")
+    )
     if use_cuda and not args.no_compile:
         torch._dynamo.config.cache_size_limit = max(
             torch._dynamo.config.cache_size_limit, 16
@@ -466,6 +489,7 @@ def train_kd(
     metrics_path = out_dir / "metrics_kd.jsonl"
     raw_student = unwrap_model(student)
     loss_history_tensors: list[torch.Tensor] = []
+    prefetcher = CUDAStreamPrefetcher(train_stream, device=device, enabled=use_cuda)
 
     print(
         f"[kd] variant={cfg.variant} teacher={args.teacher} top_k={args.top_k} "
@@ -475,7 +499,7 @@ def train_kd(
     )
 
     def _get_data_state() -> Optional[dict[str, Any]]:
-        return train_stream.state_dict() if hasattr(train_stream, "state_dict") else None
+        return prefetcher.state_dict()
 
     student.train()
     t_log = time.perf_counter()
@@ -495,9 +519,7 @@ def train_kd(
             accum_ce = torch.zeros((), dtype=torch.float32, device=device)
 
             for _ in range(args.grad_accum):
-                x, y = train_stream.next_batch()
-                x = x.to(device, non_blocking=True)
-                y = y.to(device, non_blocking=True)
+                x, y = prefetcher.next_batch()
 
                 topk_idx, topk_logits = extract_teacher_topk(
                     teacher,
@@ -506,6 +528,9 @@ def train_kd(
                     chunk_size=args.ce_chunk_size,
                     autocast_ctx=autocast_ctx,
                 )
+
+                if use_inductor_cudagraphs:
+                    torch.compiler.cudagraph_mark_step_begin()
 
                 with autocast_ctx():
                     out = student(x, targets=None, return_logits=False, return_exit_hiddens=True)
@@ -565,12 +590,12 @@ def train_kd(
             loss_history_tensors.append(accum_loss)
 
             if step % args.log_every == 0 or step == start_step + 1 or step == total_steps:
-                dt = max(1e-6, time.perf_counter() - t_log)
-                tok_s = tokens_since_log / dt
-                cur_lr = optimizer.param_groups[0]["lr"]
                 loss_val = float(accum_loss.item())
                 kl_val = float(accum_kl.item())
                 ce_val = float(accum_ce.item())
+                dt = max(1e-6, time.perf_counter() - t_log)
+                tok_s = tokens_since_log / dt
+                cur_lr = optimizer.param_groups[0]["lr"]
                 rec = {
                     "step": step,
                     "tokens_seen": tokens_seen,
@@ -658,8 +683,7 @@ def train_kd(
         )
         link_or_copy_checkpoint(final_ckpt, out_dir / "ckpt_latest.pt")
     finally:
-        if hasattr(train_stream, "close"):
-            train_stream.close()
+        prefetcher.close()
 
     return {
         "final_checkpoint": str(final_ckpt),

@@ -22,6 +22,7 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 from config import DEFAULT_ENGRAM_2GRAM_PRIMES, DEFAULT_ENGRAM_3GRAM_PRIMES, QWEN_VOCAB_SIZE
+from fused_ops import fused_add_rms_norm
 
 
 # Distinct large odd int64 multipliers for multiplicative-XOR hashing across heads.
@@ -75,6 +76,11 @@ class EngramTable(nn.Module):
 
     All lookups are strictly causal: position t only depends on canonical tokens
     at (t-1, t) for 2-grams and (t-2, t-1, t) for 3-grams, with zero-padding at t < 0.
+
+    All 2-gram and 3-gram heads are stored in a single contiguous concatenated table
+    (`self.table`) with precomputed row offsets so all heads are gathered in ONE
+    vectorized `F.embedding` call (and updated as one tensor in AdamW), while keeping
+    seamless `_load_from_state_dict` compatibility with legacy 8-table checkpoints.
     """
 
     def __init__(
@@ -92,9 +98,12 @@ class EngramTable(nn.Module):
         self.d_head = d_head
         self.primes_2gram = tuple(int(p) for p in primes_2gram)
         self.primes_3gram = tuple(int(p) for p in primes_3gram)
+        self.all_primes = self.primes_2gram + self.primes_3gram
         self.n_heads_2gram = len(self.primes_2gram)
         self.n_heads_3gram = len(self.primes_3gram)
-        self.engram_dim = (self.n_heads_2gram + self.n_heads_3gram) * d_head
+        self.n_heads = self.n_heads_2gram + self.n_heads_3gram
+        self.engram_dim = self.n_heads * d_head
+        self.total_rows = sum(self.all_primes)
 
         if canon_table is None:
             # Identity fallback shifted by +1 so 0 remains reserved for start-of-sequence pad.
@@ -107,16 +116,73 @@ class EngramTable(nn.Module):
             canon_table = canon_table.to(dtype=torch.int64).clone()
         self.register_buffer("canon_table", canon_table, persistent=True)
 
-        self.tables_2gram = nn.ModuleList(
-            [nn.Embedding(p, d_head) for p in self.primes_2gram]
-        )
-        self.tables_3gram = nn.ModuleList(
-            [nn.Embedding(p, d_head) for p in self.primes_3gram]
-        )
-        self.dropout = nn.Dropout(dropout)
+        # Precomputed vectorized hashing multipliers, prime moduli, and concatenated row offsets.
+        # For 2-gram heads: (c1 * M1[i]) ^ (c0 * M2[i])  (m_c2 = 0 -> 0 ^ ... is exact identity).
+        # For 3-gram heads: (c2 * M1[j+4]) ^ (c1 * M2[j+4]) ^ (c0 * M3[j]).
+        m_c2 = [0] * self.n_heads_2gram + [
+            _HASH_M1[(idx + 4) % len(_HASH_M1)] for idx in range(self.n_heads_3gram)
+        ]
+        m_c1 = [
+            _HASH_M1[idx % len(_HASH_M1)] for idx in range(self.n_heads_2gram)
+        ] + [
+            _HASH_M2[(idx + 4) % len(_HASH_M2)] for idx in range(self.n_heads_3gram)
+        ]
+        m_c0 = [
+            _HASH_M2[idx % len(_HASH_M2)] for idx in range(self.n_heads_2gram)
+        ] + [
+            _HASH_M3[idx % len(_HASH_M3)] for idx in range(self.n_heads_3gram)
+        ]
+        offsets: list[int] = []
+        running = 0
+        for p in self.all_primes:
+            offsets.append(running)
+            running += p
 
-        for tbl in list(self.tables_2gram) + list(self.tables_3gram):
-            nn.init.normal_(tbl.weight, mean=0.0, std=init_std)
+        self.register_buffer(
+            "_hash_m_c2", torch.tensor(m_c2, dtype=torch.int64), persistent=False
+        )
+        self.register_buffer(
+            "_hash_m_c1", torch.tensor(m_c1, dtype=torch.int64), persistent=False
+        )
+        self.register_buffer(
+            "_hash_m_c0", torch.tensor(m_c0, dtype=torch.int64), persistent=False
+        )
+        self.register_buffer(
+            "_table_primes", torch.tensor(self.all_primes, dtype=torch.int64), persistent=False
+        )
+        self.register_buffer(
+            "_table_offsets", torch.tensor(offsets, dtype=torch.int64), persistent=False
+        )
+
+        self.table = nn.Embedding(self.total_rows, d_head)
+        self.dropout = nn.Dropout(dropout)
+        nn.init.normal_(self.table.weight, mean=0.0, std=init_std)
+
+    def _load_from_state_dict(
+        self,
+        state_dict,
+        prefix,
+        local_metadata,
+        strict,
+        missing_keys,
+        unexpected_keys,
+        error_msgs,
+    ) -> None:
+        # Seamlessly load legacy 8-table (tables_2gram.*, tables_3gram.*) checkpoints.
+        fused_k = prefix + "table.weight"
+        if fused_k not in state_dict:
+            legacy_keys = [
+                f"{prefix}tables_2gram.{i}.weight" for i in range(self.n_heads_2gram)
+            ] + [
+                f"{prefix}tables_3gram.{j}.weight" for j in range(self.n_heads_3gram)
+            ]
+            if legacy_keys and all(k in state_dict for k in legacy_keys):
+                state_dict[fused_k] = torch.cat(
+                    [state_dict.pop(k) for k in legacy_keys], dim=0
+                )
+        super()._load_from_state_dict(
+            state_dict, prefix, local_metadata, strict, missing_keys, unexpected_keys, error_msgs
+        )
 
     def _canonicalize(self, input_ids: torch.Tensor) -> torch.Tensor:
         return self.canon_table[input_ids]
@@ -131,27 +197,19 @@ class EngramTable(nn.Module):
             Tensor of shape (B, T, engram_dim)
         """
         c0 = self._canonicalize(input_ids)  # (B, T), int64
-        _, T = c0.shape
+        B, T = c0.shape
         # Strictly causal left-shifts with zero-padding at sequence start (safe for T=1, 2).
         c1 = F.pad(c0[:, :-1], (1, 0), value=0)[:, :T]  # c[t-1]
         c2 = F.pad(c0[:, :-2], (2, 0), value=0)[:, :T]  # c[t-2]
 
-        parts: list[torch.Tensor] = []
-
-        for idx, (prime, tbl) in enumerate(zip(self.primes_2gram, self.tables_2gram)):
-            m1 = _HASH_M1[idx % len(_HASH_M1)]
-            m2 = _HASH_M2[idx % len(_HASH_M2)]
-            h = (((c1 * m1) ^ (c0 * m2)) & _INT64_POS_MASK) % prime
-            parts.append(tbl(h))
-
-        for idx, (prime, tbl) in enumerate(zip(self.primes_3gram, self.tables_3gram)):
-            m1 = _HASH_M1[(idx + 4) % len(_HASH_M1)]
-            m2 = _HASH_M2[(idx + 4) % len(_HASH_M2)]
-            m3 = _HASH_M3[idx % len(_HASH_M3)]
-            h = (((c2 * m1) ^ (c1 * m2) ^ (c0 * m3)) & _INT64_POS_MASK) % prime
-            parts.append(tbl(h))
-
-        engram = torch.cat(parts, dim=-1)  # (B, T, engram_dim)
+        # Single vectorized multi-head hash + concatenated table offset gather (0 graph breaks).
+        h = (
+            (c2.unsqueeze(-1) * self._hash_m_c2)
+            ^ (c1.unsqueeze(-1) * self._hash_m_c1)
+            ^ (c0.unsqueeze(-1) * self._hash_m_c0)
+        ) & _INT64_POS_MASK
+        indices = torch.remainder(h, self._table_primes) + self._table_offsets
+        engram = F.embedding(indices, self.table.weight).reshape(B, T, self.engram_dim)
         return self.dropout(engram)
 
 
@@ -173,12 +231,14 @@ class EngramGate(nn.Module):
         conv_kernel: int = 4,
         norm_eps: float = 1e-6,
         init_std: float = 0.02,
+        use_fused_ops: bool = True,
     ) -> None:
         super().__init__()
         self.engram_dim = engram_dim
         self.dim = dim
         self.conv_kernel = conv_kernel
         self.scale = 1.0 / math.sqrt(dim)
+        self.use_fused_ops = bool(use_fused_ops)
 
         self.k_proj = nn.Linear(engram_dim, dim, bias=False)
         self.v_proj = nn.Linear(engram_dim, dim, bias=False)
@@ -198,7 +258,9 @@ class EngramGate(nn.Module):
         nn.init.normal_(self.dw_conv.weight, mean=0.0, std=init_std)
         nn.init.zeros_(self.dw_conv.bias)
 
-    def precompute_kv(self, engram: torch.Tensor, dtype: Optional[torch.dtype] = None) -> tuple[torch.Tensor, torch.Tensor]:
+    def precompute_kv(
+        self, engram: torch.Tensor, dtype: Optional[torch.dtype] = None
+    ) -> tuple[torch.Tensor, torch.Tensor]:
         """Project and normalize Engram K and project V once (reusable across loop iterations)."""
         e = engram if (dtype is None or engram.dtype == dtype) else engram.to(dtype=dtype)
         k = self.k_proj(e)
@@ -206,22 +268,56 @@ class EngramGate(nn.Module):
         k_n = self.k_norm(k)
         return k_n, v
 
-    def forward_with_kv(
-        self, h: torch.Tensor, k_n: torch.Tensor, v: torch.Tensor
-    ) -> torch.Tensor:
-        q_n = self.h_norm(h)
+    def forward_with_kv_residual(
+        self,
+        delta: torch.Tensor,
+        residual: Optional[torch.Tensor],
+        k_n: torch.Tensor,
+        v: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Apply Engram gate fusing optional pending `(delta, residual)` into `h_norm`.
+
+        Returns `(conv_out, h)` so the caller can pass `(conv_out, h)` directly into the
+        next block's fused residual-add + RMSNorm without an intermediate HBM add.
+        """
+        if residual is not None:
+            if self.use_fused_ops:
+                q_n, h = fused_add_rms_norm(delta, residual, self.h_norm.weight, self.h_norm.eps)
+            else:
+                h = delta + residual
+                q_n = self.h_norm(h)
+        else:
+            h = delta
+            q_n = self.h_norm(h)
+
         k_n_h = k_n if k_n.dtype == q_n.dtype else k_n.to(dtype=q_n.dtype)
         v_h = v if v.dtype == q_n.dtype else v.to(dtype=q_n.dtype)
         gate_logits = (q_n * k_n_h).sum(dim=-1, keepdim=True) * self.scale
         alpha = torch.sigmoid(gate_logits)  # (B, T, 1)
 
         gv = alpha * v_h  # (B, T, dim)
-        # Strictly causal depthwise Conv1D: left-pad by (conv_kernel - 1), right-pad by 0.
+        T = gv.shape[1]
+        # Strictly causal depthwise Conv1D using implicit padding + [:T] slice
+        # (identically left-padded by conv_kernel-1 with zero extra F.pad HBM copy).
         gv_t = gv.transpose(1, 2)  # (B, dim, T)
         if self.conv_kernel > 1:
-            gv_t = F.pad(gv_t, (self.conv_kernel - 1, 0))
-        conv_out = F.silu(self.dw_conv(gv_t)).transpose(1, 2)  # (B, T, dim)
-        return h + conv_out
+            conv_out = F.conv1d(
+                gv_t,
+                self.dw_conv.weight,
+                self.dw_conv.bias,
+                padding=self.conv_kernel - 1,
+                groups=self.dim,
+            )[..., :T]
+        else:
+            conv_out = self.dw_conv(gv_t)
+        conv_out = F.silu(conv_out).transpose(1, 2)  # (B, T, dim)
+        return conv_out, h
+
+    def forward_with_kv(
+        self, h: torch.Tensor, k_n: torch.Tensor, v: torch.Tensor
+    ) -> torch.Tensor:
+        conv_out, h_out = self.forward_with_kv_residual(h, None, k_n, v)
+        return h_out + conv_out
 
     def forward(self, h: torch.Tensor, engram: torch.Tensor) -> torch.Tensor:
         k_n, v = self.precompute_kv(engram, dtype=h.dtype)

@@ -27,8 +27,10 @@ from config import (
     QWEN_IM_START_TOKEN_ID,
     get_preset_config,
 )
+from data import CUDAStreamPrefetcher
+from fp8_utils import apply_fp8_training
 from model import build_model, count_parameters
-from optim import build_optimizer
+from optim import build_optimizer, load_optimizer_state_compat
 from tokenizer_utils import load_qwen_tokenizer
 from train import (
     backup_checkpoint,
@@ -38,6 +40,7 @@ from train import (
     rotate_step_checkpoints,
     save_checkpoint,
     set_seed,
+    unwrap_model,
 )
 
 
@@ -296,6 +299,7 @@ class PackedSFTStream:
         hf_config: str = "all",
         hf_split: str = "train",
         seed: int = 42,
+        pin_memory: bool = False,
     ) -> None:
         self.tokenizer = tokenizer
         self.seq_len = int(seq_len)
@@ -305,6 +309,7 @@ class PackedSFTStream:
         self.hf_config = hf_config
         self.hf_split = hf_split
         self.seed = int(seed)
+        self.pin_memory = bool(pin_memory)
         pad_id = getattr(tokenizer, "pad_token_id", None)
         if pad_id is None:
             pad_id = QWEN_EOT_TOKEN_ID
@@ -341,7 +346,12 @@ class PackedSFTStream:
             xs.append(x)
             ys.append(y)
         self.batches_yielded += 1
-        return torch.stack(xs, dim=0), torch.stack(ys, dim=0)
+        bx = torch.stack(xs, dim=0)
+        by = torch.stack(ys, dim=0)
+        if self.pin_memory and torch.cuda.is_available():
+            bx = bx.pin_memory()
+            by = by.pin_memory()
+        return bx, by
 
     def state_dict(self) -> dict[str, Any]:
         return {
@@ -401,7 +411,45 @@ def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
     # Runtime
     p.add_argument("--dtype", type=str, default="bf16", choices=["bf16", "fp16", "fp32"])
     p.add_argument("--no-compile", action="store_true")
+    p.add_argument(
+        "--compile-mode",
+        type=str,
+        default="default",
+        choices=["default", "reduce-overhead", "max-autotune", "max-autotune-no-cudagraphs"],
+    )
+    p.add_argument("--compile-optimizer", action="store_true")
     p.add_argument("--grad-checkpoint", action="store_true")
+    p.add_argument(
+        "--grad-checkpoint-mode",
+        type=str,
+        default="none",
+        choices=["none", "mlp", "every2", "full"],
+    )
+    p.add_argument(
+        "--ce-backend",
+        type=str,
+        default="auto",
+        choices=["auto", "triton", "cce", "cce_torch_compile", "chunked", "liger"],
+    )
+    p.add_argument(
+        "--sdpa-backend",
+        type=str,
+        default="auto",
+        choices=["auto", "cudnn", "flash", "efficient", "math"],
+    )
+    p.add_argument(
+        "--no-fused-ops",
+        action="store_true",
+        help="Disable custom fused Triton kernels (add+RMSNorm, QK-Norm+RoPE, SwiGLU)",
+    )
+    p.add_argument("--fp8", action="store_true")
+    p.add_argument("--fp8-recipe", type=str, default="tensorwise", choices=["tensorwise", "rowwise"])
+    p.add_argument(
+        "--deep-supervision",
+        type=str,
+        default="full",
+        choices=["full", "stochastic", "final_only"],
+    )
     p.add_argument("--device", type=str, default="auto", choices=["auto", "cuda", "cpu"])
     p.add_argument("--log-every", type=int, default=10)
     p.add_argument("--save-every", type=int, default=250)
@@ -431,6 +479,10 @@ def train_sft(
         device = torch.device(args.device)
 
     use_cuda = device.type == "cuda"
+    if use_cuda:
+        torch.set_float32_matmul_precision("high")
+        torch.backends.cuda.matmul.allow_tf32 = True
+        torch.backends.cudnn.allow_tf32 = True
     if use_cuda and args.dtype == "bf16":
         amp_dtype = torch.bfloat16
     elif use_cuda and args.dtype == "fp16":
@@ -458,16 +510,27 @@ def train_sft(
     if resume_payload is not None:
         cfg = ModelConfig.from_dict(resume_payload["config"])
         cfg.ce_chunk_size = args.ce_chunk_size
+        cfg.ce_backend = args.ce_backend
+        cfg.sdpa_backend = args.sdpa_backend
+        cfg.use_fused_ops = not args.no_fused_ops
         model = build_model(cfg, load_canon_from_tokenizer=False)
-        model.load_state_dict(resume_payload["model_state_dict"], strict=True)
+        model.load_state_dict(dict(resume_payload["model_state_dict"]), strict=True)
     elif args.ckpt:
         ckpt_payload = torch.load(Path(args.ckpt), map_location="cpu", weights_only=False)
         cfg = ModelConfig.from_dict(ckpt_payload["config"])
         cfg.ce_chunk_size = args.ce_chunk_size
+        cfg.ce_backend = args.ce_backend
+        cfg.sdpa_backend = args.sdpa_backend
+        cfg.use_fused_ops = not args.no_fused_ops
         model = build_model(cfg, load_canon_from_tokenizer=False)
-        model.load_state_dict(ckpt_payload["model_state_dict"], strict=True)
+        model.load_state_dict(dict(ckpt_payload["model_state_dict"]), strict=True)
     else:
-        ov: dict[str, Any] = {"ce_chunk_size": args.ce_chunk_size}
+        ov: dict[str, Any] = {
+            "ce_chunk_size": args.ce_chunk_size,
+            "ce_backend": args.ce_backend,
+            "sdpa_backend": args.sdpa_backend,
+            "use_fused_ops": not args.no_fused_ops,
+        }
         if args.small_engram_for_test:
             ov["engram_2gram_primes"] = (1009, 1013, 1019, 1021)
             ov["engram_3gram_primes"] = (2003, 2011, 2017, 2027)
@@ -476,9 +539,20 @@ def train_sft(
         cfg = get_preset_config(args.variant, **ov)
         model = build_model(cfg, load_canon_from_tokenizer=False)
 
-    if args.grad_checkpoint:
-        model.set_grad_checkpointing(True)
+    ckpt_mode = args.grad_checkpoint_mode
+    if args.grad_checkpoint and ckpt_mode == "none":
+        ckpt_mode = "full"
+    model.set_grad_checkpointing(ckpt_mode)
+    model.set_sdpa_backend(args.sdpa_backend)
+    model.set_fused_ops(not args.no_fused_ops)
     model.to(device)
+    if args.fp8:
+        fp8_stats = apply_fp8_training(model, recipe=args.fp8_recipe)
+        print(
+            f"[sft-fp8] recipe={args.fp8_recipe} converted={fp8_stats['converted']} "
+            f"skipped={fp8_stats['skipped']}",
+            flush=True,
+        )
     param_counts = count_parameters(model)
 
     if tokenizer is None:
@@ -495,12 +569,18 @@ def train_sft(
         engram_weight_decay=args.engram_wd,
         muon_momentum=args.muon_momentum,
         use_fused_adamw=use_cuda,
+        compile_muon_ns=args.compile_optimizer,
     )
 
     start_step = 0
     tokens_seen = 0
     if resume_payload is not None:
-        optimizer.load_state_dict(resume_payload["optimizer_state_dict"])
+        opt_resume_status = load_optimizer_state_compat(
+            optimizer,
+            resume_payload["optimizer_state_dict"],
+            unwrap_model(model),
+            saved_model_sd=resume_payload.get("model_state_dict"),
+        )
         if scaler.is_enabled() and "scaler_state_dict" in resume_payload:
             scaler.load_state_dict(resume_payload["scaler_state_dict"])
         start_step = int(resume_payload.get("step", 0))
@@ -513,9 +593,21 @@ def train_sft(
                 torch.set_rng_state(rng_state["torch"])
             if use_cuda and rng_state.get("cuda") is not None:
                 torch.cuda.set_rng_state_all(rng_state["cuda"])
+        print(
+            f"[sft-resume] loaded {resume_path} at step={start_step} opt_state={opt_resume_status}",
+            flush=True,
+        )
 
+    use_inductor_cudagraphs = (
+        use_cuda
+        and (not args.no_compile)
+        and args.compile_mode in ("reduce-overhead", "max-autotune")
+    )
     if use_cuda and not args.no_compile:
-        model = torch.compile(model)
+        torch._dynamo.config.cache_size_limit = max(
+            torch._dynamo.config.cache_size_limit, 16
+        )
+        model = torch.compile(model, mode=args.compile_mode)
 
     stream = PackedSFTStream(
         tokenizer=tokenizer,
@@ -526,9 +618,11 @@ def train_sft(
         hf_config=args.hf_config,
         hf_split=args.hf_split,
         seed=args.seed,
+        pin_memory=use_cuda,
     )
     if resume_payload is not None and "data_state" in resume_payload:
         stream.load_state_dict(resume_payload["data_state"])
+    prefetcher = CUDAStreamPrefetcher(stream, device=device, enabled=use_cuda)
 
     tokens_per_step = args.batch_size * args.grad_accum * args.seq_len
     total_steps = (
@@ -542,7 +636,7 @@ def train_sft(
 
     print(
         f"[sft] variant={cfg.variant} steps={start_step}->{total_steps} "
-        f"seq_len={args.seq_len} device={device}",
+        f"seq_len={args.seq_len} ce_backend={args.ce_backend} ckpt={ckpt_mode} device={device}",
         flush=True,
     )
 
@@ -551,105 +645,131 @@ def train_sft(
     tokens_since_log = 0
     loss_history_tensors: list[torch.Tensor] = []
 
-    for step in range(start_step + 1, total_steps + 1):
-        lr_mult = get_lr_multiplier(
-            args.lr_schedule, step - 1, total_steps, warmup_steps, decay_steps, args.min_lr_ratio
-        )
-        for group in optimizer.param_groups:
-            group["lr"] = float(group.get("base_lr", args.lr)) * lr_mult
+    try:
+        for step in range(start_step + 1, total_steps + 1):
+            lr_mult = get_lr_multiplier(
+                args.lr_schedule, step - 1, total_steps, warmup_steps, decay_steps, args.min_lr_ratio
+            )
+            for group in optimizer.param_groups:
+                group["lr"] = float(group.get("base_lr", args.lr)) * lr_mult
 
-        optimizer.zero_grad(set_to_none=True)
-        accum_loss = torch.zeros((), dtype=torch.float32, device=device)
+            optimizer.zero_grad(set_to_none=True)
+            accum_loss = torch.zeros((), dtype=torch.float32, device=device)
 
-        for _ in range(args.grad_accum):
-            x, y = stream.next_batch()
-            x = x.to(device, non_blocking=True)
-            y = y.to(device, non_blocking=True)
-            with autocast_ctx():
-                out = model(x, targets=y)
-                loss = out.loss / args.grad_accum
+            for micro_idx in range(args.grad_accum):
+                x, y = prefetcher.next_batch()
+
+                if cfg.is_looped:
+                    global_micro = (step - 1) * args.grad_accum + micro_idx
+                    if args.deep_supervision == "stochastic" and cfg.default_num_loops > 1:
+                        aux_exit = (
+                            (global_micro // 4) % (cfg.default_num_loops - 1)
+                            if (global_micro % 4 == 0)
+                            else -1
+                        )
+                    else:
+                        aux_exit = -1
+                else:
+                    aux_exit = -1
+
+                if use_inductor_cudagraphs:
+                    torch.compiler.cudagraph_mark_step_begin()
+
+                with autocast_ctx():
+                    if cfg.is_looped:
+                        out = model(
+                            x,
+                            targets=y,
+                            deep_supervision=args.deep_supervision,
+                            aux_exit=aux_exit,
+                        )
+                    else:
+                        out = model(x, targets=y)
+                    loss = out.loss / args.grad_accum
+
+                if scaler.is_enabled():
+                    scaler.scale(loss).backward()
+                else:
+                    loss.backward()
+                accum_loss = accum_loss + out.loss.detach().float() / args.grad_accum
+
+            if args.grad_clip > 0:
+                if scaler.is_enabled():
+                    scaler.unscale_(optimizer)
+                torch.nn.utils.clip_grad_norm_(model.parameters(), args.grad_clip)
 
             if scaler.is_enabled():
-                scaler.scale(loss).backward()
+                scaler.step(optimizer)
+                scaler.update()
             else:
-                loss.backward()
-            accum_loss = accum_loss + out.loss.detach().float() / args.grad_accum
+                optimizer.step()
 
-        if args.grad_clip > 0:
-            if scaler.is_enabled():
-                scaler.unscale_(optimizer)
-            torch.nn.utils.clip_grad_norm_(model.parameters(), args.grad_clip)
+            tokens_seen += tokens_per_step
+            tokens_since_log += tokens_per_step
+            loss_history_tensors.append(accum_loss)
 
-        if scaler.is_enabled():
-            scaler.step(optimizer)
-            scaler.update()
-        else:
-            optimizer.step()
-
-        tokens_seen += tokens_per_step
-        tokens_since_log += tokens_per_step
-        loss_history_tensors.append(accum_loss)
-
-        if step % args.log_every == 0 or step == start_step + 1 or step == total_steps:
-            dt = max(1e-6, time.perf_counter() - t_log)
-            tok_s = tokens_since_log / dt
-            cur_lr = optimizer.param_groups[0]["lr"]
-            loss_val = float(accum_loss.item())
-            rec = {
-                "step": step,
-                "tokens_seen": tokens_seen,
-                "sft_loss": round(loss_val, 4),
-                "lr": cur_lr,
-                "tok_s": round(tok_s, 1),
-            }
-            print(
-                f"[sft] step {step:6d}/{total_steps} | tok {tokens_seen:10,d} | "
-                f"loss {loss_val:.4f} | lr {cur_lr:.2e} | {tok_s:,.0f} tok/s",
-                flush=True,
-            )
-            with metrics_path.open("a", encoding="utf-8") as f:
-                f.write(json.dumps(rec) + "\n")
-            t_log = time.perf_counter()
-            tokens_since_log = 0
-
-        if args.save_every > 0 and step % args.save_every == 0:
-            step_ckpt = out_dir / f"ckpt_step_{step}.pt"
-            latest_ckpt = out_dir / "ckpt_latest.pt"
-            save_checkpoint(
-                step_ckpt,
-                model,
-                optimizer,
-                cfg,
-                step,
-                tokens_seen,
-                None,
-                param_counts,
-                data_state=stream.state_dict(),
-                scaler=scaler,
-            )
-            link_or_copy_checkpoint(step_ckpt, latest_ckpt)
-            if args.backup_dir or args.backup_url:
-                backup_checkpoint(
-                    latest_ckpt, backup_dir=args.backup_dir, backup_url=args.backup_url
+            if step % args.log_every == 0 or step == start_step + 1 or step == total_steps:
+                loss_val = float(accum_loss.item())
+                dt = max(1e-6, time.perf_counter() - t_log)
+                tok_s = tokens_since_log / dt
+                cur_lr = optimizer.param_groups[0]["lr"]
+                rec = {
+                    "step": step,
+                    "tokens_seen": tokens_seen,
+                    "sft_loss": round(loss_val, 4),
+                    "lr": cur_lr,
+                    "tok_s": round(tok_s, 1),
+                }
+                print(
+                    f"[sft] step {step:6d}/{total_steps} | tok {tokens_seen:10,d} | "
+                    f"loss {loss_val:.4f} | lr {cur_lr:.2e} | {tok_s:,.0f} tok/s",
+                    flush=True,
                 )
-            rotate_step_checkpoints(out_dir, args.keep_last_ckpts)
+                with metrics_path.open("a", encoding="utf-8") as f:
+                    f.write(json.dumps(rec) + "\n")
+                t_log = time.perf_counter()
+                tokens_since_log = 0
 
-    final_ckpt = out_dir / "ckpt_final.pt"
-    save_checkpoint(
-        final_ckpt,
-        model,
-        optimizer,
-        cfg,
-        total_steps,
-        tokens_seen,
-        None,
-        param_counts,
-        data_state=stream.state_dict(),
-        scaler=scaler,
-        backup_dir=args.backup_dir,
-        backup_url=args.backup_url,
-    )
-    link_or_copy_checkpoint(final_ckpt, out_dir / "ckpt_latest.pt")
+            if args.save_every > 0 and step % args.save_every == 0:
+                step_ckpt = out_dir / f"ckpt_step_{step}.pt"
+                latest_ckpt = out_dir / "ckpt_latest.pt"
+                save_checkpoint(
+                    step_ckpt,
+                    model,
+                    optimizer,
+                    cfg,
+                    step,
+                    tokens_seen,
+                    None,
+                    param_counts,
+                    data_state=prefetcher.state_dict(),
+                    scaler=scaler,
+                )
+                link_or_copy_checkpoint(step_ckpt, latest_ckpt)
+                if args.backup_dir or args.backup_url:
+                    backup_checkpoint(
+                        latest_ckpt, backup_dir=args.backup_dir, backup_url=args.backup_url
+                    )
+                rotate_step_checkpoints(out_dir, args.keep_last_ckpts)
+
+        final_ckpt = out_dir / "ckpt_final.pt"
+        save_checkpoint(
+            final_ckpt,
+            model,
+            optimizer,
+            cfg,
+            total_steps,
+            tokens_seen,
+            None,
+            param_counts,
+            data_state=prefetcher.state_dict(),
+            scaler=scaler,
+            backup_dir=args.backup_dir,
+            backup_url=args.backup_url,
+        )
+        link_or_copy_checkpoint(final_ckpt, out_dir / "ckpt_latest.pt")
+    finally:
+        prefetcher.close()
     return {
         "final_checkpoint": str(final_ckpt),
         "steps": total_steps,

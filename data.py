@@ -433,7 +433,9 @@ class BinShardStream:
         self._thread = None
         self._queue = None
 
-    def next_batch(self) -> tuple[torch.Tensor, torch.Tensor]:
+    def next_batch_with_state(
+        self,
+    ) -> tuple[tuple[torch.Tensor, torch.Tensor], dict[str, Any]]:
         if self._queue is not None:
             payload, exc = self._queue.get()
             if exc is not None:
@@ -442,10 +444,20 @@ class BinShardStream:
             batch, state_snapshot = payload
             with self._lock:
                 self._last_consumed_state = state_snapshot
-            return batch
+            return batch, {
+                "cursors": [dict(c) for c in state_snapshot["cursors"]],
+                "rng_state": state_snapshot["rng_state"],
+            }
         batch, state_snapshot = self._produce_batch_with_state()
         with self._lock:
             self._last_consumed_state = state_snapshot
+        return batch, {
+            "cursors": [dict(c) for c in state_snapshot["cursors"]],
+            "rng_state": state_snapshot["rng_state"],
+        }
+
+    def next_batch(self) -> tuple[torch.Tensor, torch.Tensor]:
+        batch, _ = self.next_batch_with_state()
         return batch
 
     def state_dict(self) -> dict[str, Any]:
@@ -491,3 +503,117 @@ class BinShardStream:
 
     def close(self) -> None:
         self._stop_prefetch()
+
+
+class CUDAStreamPrefetcher:
+    """Async double-buffered H2D prefetcher using a dedicated CUDA copy stream.
+
+    Overlaps pinned host-to-device copies of the next microbatch with GPU compute on
+    the current microbatch without any CPU-GPU synchronization stalls, while preserving
+    exact `state_dict()` cursor snapshots and `set_shape()` rewinding.
+    On CPU (or when `enabled=False`), acts as a zero-overhead passthrough.
+    """
+
+    def __init__(
+        self,
+        stream: Any,
+        device: torch.device,
+        enabled: bool = True,
+    ) -> None:
+        self.stream = stream
+        self.device = device
+        self.use_cuda_stream = bool(enabled and device.type == "cuda")
+        self._copy_stream = (
+            torch.cuda.Stream(device=device) if self.use_cuda_stream else None
+        )
+        self._next_gpu_batch: Optional[tuple[torch.Tensor, torch.Tensor]] = None
+        self._next_state: Optional[dict[str, Any]] = None
+        self._last_consumed_state: Optional[dict[str, Any]] = (
+            stream.state_dict() if hasattr(stream, "state_dict") else None
+        )
+
+    def _fetch_cpu(
+        self,
+    ) -> tuple[tuple[torch.Tensor, torch.Tensor], Optional[dict[str, Any]]]:
+        if hasattr(self.stream, "next_batch_with_state"):
+            return self.stream.next_batch_with_state()
+        batch = self.stream.next_batch()
+        st = self.stream.state_dict() if hasattr(self.stream, "state_dict") else None
+        return batch, st
+
+    def _enqueue_next(self) -> None:
+        assert self._copy_stream is not None
+        (cpu_x, cpu_y), st = self._fetch_cpu()
+        with torch.cuda.stream(self._copy_stream):
+            gx = cpu_x.to(self.device, non_blocking=True)
+            gy = cpu_y.to(self.device, non_blocking=True)
+        self._next_gpu_batch = (gx, gy)
+        self._next_state = st
+
+    def _discard_staged(self) -> None:
+        if self._next_gpu_batch is not None:
+            if self._copy_stream is not None:
+                self._copy_stream.synchronize()
+            self._next_gpu_batch = None
+            self._next_state = None
+
+    def next_batch(self) -> tuple[torch.Tensor, torch.Tensor]:
+        if not self.use_cuda_stream:
+            (x, y), st = self._fetch_cpu()
+            self._last_consumed_state = st
+            if x.device != self.device:
+                x = x.to(self.device, non_blocking=True)
+            if y.device != self.device:
+                y = y.to(self.device, non_blocking=True)
+            return x, y
+
+        if self._next_gpu_batch is None:
+            self._enqueue_next()
+        assert self._copy_stream is not None and self._next_gpu_batch is not None
+
+        cur_stream = torch.cuda.current_stream(self.device)
+        cur_stream.wait_stream(self._copy_stream)
+        gx, gy = self._next_gpu_batch
+        gx.record_stream(cur_stream)
+        gy.record_stream(cur_stream)
+        self._last_consumed_state = self._next_state
+        self._next_gpu_batch = None
+        self._next_state = None
+        # Immediately overlap next H2D copy with GPU compute on (gx, gy).
+        self._enqueue_next()
+        return gx, gy
+
+    def state_dict(self) -> Optional[dict[str, Any]]:
+        if self._last_consumed_state is not None:
+            return self._last_consumed_state
+        if hasattr(self.stream, "state_dict"):
+            return self.stream.state_dict()
+        return None
+
+    def load_state_dict(self, state: dict[str, Any]) -> None:
+        self._discard_staged()
+        if hasattr(self.stream, "load_state_dict"):
+            self.stream.load_state_dict(state)
+        self._last_consumed_state = (
+            self.stream.state_dict() if hasattr(self.stream, "state_dict") else None
+        )
+
+    def set_shape(self, batch_size: int, seq_len: int) -> None:
+        had_staged = self._next_gpu_batch is not None
+        self._discard_staged()
+        if (
+            had_staged
+            and self._last_consumed_state is not None
+            and hasattr(self.stream, "load_state_dict")
+        ):
+            self.stream.load_state_dict(self._last_consumed_state)
+        if hasattr(self.stream, "set_shape"):
+            self.stream.set_shape(batch_size, seq_len)
+        self._last_consumed_state = (
+            self.stream.state_dict() if hasattr(self.stream, "state_dict") else None
+        )
+
+    def close(self) -> None:
+        self._discard_staged()
+        if hasattr(self.stream, "close"):
+            self.stream.close()

@@ -197,8 +197,7 @@ def test_gradient_flow_all_components():
         "prelude_gate.gate_proj.",
         "prelude_gate.h_norm.",
         "prelude_gate.p_norm.",
-        "engram_table.tables_2gram.0.",
-        "engram_table.tables_3gram.0.",
+        "engram_table.table.",
         "engram_post_prelude.k_proj.",
         "engram_post_prelude.v_proj.",
         "engram_post_prelude.dw_conv.",
@@ -226,7 +225,8 @@ def test_gradient_flow_all_components():
     assert "engram_tables" in by_name
     assert by_name["engram_tables"]["lr"] == pytest.approx(5e-3)
     assert by_name["engram_tables"]["weight_decay"] == 0.0
-    assert len(by_name["engram_tables"]["params"]) == 8
+    assert len(by_name["engram_tables"]["params"]) == 1
+    assert by_name["engram_tables"]["params"][0].shape[0] == model.engram_table.total_rows
 
 
 def test_variable_num_loops_and_checkpoint_parity(tmp_path: Path):

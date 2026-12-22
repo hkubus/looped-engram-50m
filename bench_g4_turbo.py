@@ -33,7 +33,12 @@ import torch.nn.functional as F
 
 from config import get_preset_config
 from fp8_utils import apply_fp8_training, audit_fp8_layers
-from fused_ops import fused_qkv_qk_norm_rope, fused_swiglu, has_triton_fused_ops
+from fused_ops import (
+    fused_add_rms_norm,
+    fused_qkv_qk_norm_rope,
+    fused_swiglu,
+    has_triton_fused_ops,
+)
 from losses import chunked_linear_cross_entropy, has_cut_cross_entropy
 from model import GQAAttention, RotaryEmbedding, SwiGLU, apply_rope, build_model
 from optim import MuonAdamW, build_optimizer
@@ -265,6 +270,46 @@ def verify_cuda_parity(device: torch.device) -> dict[str, Any]:
         if not ok_sw:
             raise AssertionError(f"CUDA fused_swiglu parity failed for {label}")
 
+        # Fused Residual-Add + RMSNorm (non-pow2 dim=576, both with and without downstream dh_out)
+        x_ar = torch.randn(B_t, T_t, cfg_t.dim, device=device, dtype=dt, requires_grad=True)
+        r_ar = torch.randn(B_t, T_t, cfg_t.dim, device=device, dtype=dt, requires_grad=True)
+        w_ar = torch.randn(cfg_t.dim, device=device, dtype=torch.float32, requires_grad=True)
+        y_ar, h_ar = fused_add_rms_norm(x_ar, r_ar, w_ar, cfg_t.norm_eps)
+        gy_ar = torch.randn_like(y_ar)
+        gh_ar = torch.randn_like(h_ar)
+        ((y_ar * gy_ar).sum() + (h_ar * gh_ar).sum()).backward()
+
+        x_ref_ar = x_ar.detach().float().requires_grad_(True)
+        r_ref_ar = r_ar.detach().float().requires_grad_(True)
+        w_ref_ar = w_ar.detach().clone().requires_grad_(True)
+        h_ref_ar = (x_ref_ar + r_ref_ar).to(dtype=dt).float()
+        y_ref_ar = F.rms_norm(h_ref_ar, (cfg_t.dim,), w_ref_ar, cfg_t.norm_eps)
+        ((y_ref_ar * gy_ar.float()).sum() + (h_ref_ar * gh_ar.float()).sum()).backward()
+
+        ar_fwd = max(
+            float((y_ar.float() - y_ref_ar).abs().max().item()),
+            float((h_ar.float() - h_ref_ar).abs().max().item()),
+        )
+        ar_dx = max(
+            float((x_ar.grad.float() - x_ref_ar.grad).abs().max().item()),
+            float((r_ar.grad.float() - r_ref_ar.grad).abs().max().item()),
+        )
+        ar_dw = float((w_ar.grad - w_ref_ar.grad).abs().max().item())
+        ok_ar = (ar_fwd <= tol) and (ar_dx <= tol * 2) and (ar_dw <= tol * 20)
+        report[f"fused_add_rms_norm_{label}"] = {
+            "fwd_diff": ar_fwd,
+            "dx_diff": ar_dx,
+            "dw_diff": ar_dw,
+            "pass": ok_ar,
+        }
+        print(
+            f"  fused_add_rms  [{label:10s}] fwd={ar_fwd:.2e} dx={ar_dx:.2e} "
+            f"dw={ar_dw:.2e} -> {'PASS' if ok_ar else 'FAIL'}",
+            flush=True,
+        )
+        if not ok_ar:
+            raise AssertionError(f"CUDA fused_add_rms_norm parity failed for {label}")
+
     # D. Batched Muon + fused CUDA AdamW vs unbatched Muon + foreach AdamW
     ov = dict(
         vocab_size=2048,
@@ -398,8 +443,8 @@ def bench_ce_micro(device: torch.device, N: int = 65536, D: int = 64, V: int = 2
 
 
 def bench_fused_ops_micro(device: torch.device, B: int = 32, T: int = 2048, iters: int = 20) -> dict[str, float]:
-    """Microbenchmark fused Triton QK-Norm+RoPE + SwiGLU vs unfused PyTorch ops (scaled to 28 layers)."""
-    print(f"\n=== 3. Fused QK-Norm+RoPE & SwiGLU Microbenchmark (B={B}, T={T}, x28 layers) ===", flush=True)
+    """Microbenchmark fused Triton Add+RMSNorm, QK-Norm+RoPE & SwiGLU vs unfused PyTorch ops (28 layers)."""
+    print(f"\n=== 3. Fused Add+RMSNorm, QK-Norm+RoPE & SwiGLU Microbenchmark (B={B}, T={T}, x28 layers) ===", flush=True)
     cfg = get_preset_config("looped_engram_50m")
     rope = RotaryEmbedding(cfg.head_dim, T, cfg.rope_theta).to(device)
     cos, sin = rope(T, torch.bfloat16)
@@ -408,6 +453,9 @@ def bench_fused_ops_micro(device: torch.device, B: int = 32, T: int = 2048, iter
     qw = torch.ones(cfg.head_dim, device=device, dtype=torch.float32, requires_grad=True)
     kw = torch.ones(cfg.head_dim, device=device, dtype=torch.float32, requires_grad=True)
     gu = torch.randn(B, T, 2 * cfg.d_ff, device=device, dtype=torch.bfloat16, requires_grad=True)
+    x_res = torch.randn(B, T, cfg.dim, device=device, dtype=torch.bfloat16, requires_grad=True)
+    r_res = torch.randn(B, T, cfg.dim, device=device, dtype=torch.bfloat16, requires_grad=True)
+    rw = torch.ones(cfg.dim, device=device, dtype=torch.float32, requires_grad=True)
 
     results: dict[str, float] = {}
     for label, use_fused in [("pytorch_eager", False), ("triton_fused_ops", True)]:
@@ -415,13 +463,21 @@ def bench_fused_ops_micro(device: torch.device, B: int = 32, T: int = 2048, iter
         kv_dim = cfg.n_kv_heads * cfg.head_dim
 
         def _step():
-            qkv.grad = qw.grad = kw.grad = gu.grad = None
+            qkv.grad = qw.grad = kw.grad = gu.grad = x_res.grad = r_res.grad = rw.grad = None
             if use_fused:
+                y1, h1 = fused_add_rms_norm(x_res, r_res, rw, cfg.norm_eps)
+                y2, h2 = fused_add_rms_norm(y1, h1, rw, cfg.norm_eps)
                 q, k, v = fused_qkv_qk_norm_rope(
                     qkv, qw, kw, cos, sin, cfg.n_heads, cfg.n_kv_heads, cfg.head_dim, cfg.norm_eps
                 )
                 s = fused_swiglu(gu)
             else:
+                h1 = x_res + r_res
+                with torch.amp.autocast("cuda", enabled=False):
+                    y1 = F.rms_norm(h1, (cfg.dim,), rw.to(torch.bfloat16), cfg.norm_eps)
+                h2 = y1 + h1
+                with torch.amp.autocast("cuda", enabled=False):
+                    y2 = F.rms_norm(h2, (cfg.dim,), rw.to(torch.bfloat16), cfg.norm_eps)
                 qr, kr, vr = qkv.split((q_dim, kv_dim, kv_dim), dim=-1)
                 with torch.amp.autocast("cuda", enabled=False):
                     qn = F.rms_norm(qr.view(B, T, cfg.n_heads, cfg.head_dim), (cfg.head_dim,), qw.to(torch.bfloat16), cfg.norm_eps)
@@ -431,7 +487,7 @@ def bench_fused_ops_micro(device: torch.device, B: int = 32, T: int = 2048, iter
                 v = vr.view(B, T, cfg.n_kv_heads, cfg.head_dim)
                 g, u = gu.chunk(2, dim=-1)
                 s = F.silu(g) * u
-            loss = q.float().mean() + k.float().mean() + v.float().mean() + s.float().mean()
+            loss = y2.float().mean() + h2.float().mean() + q.float().mean() + k.float().mean() + v.float().mean() + s.float().mean()
             loss.backward()
 
         for _ in range(5):
@@ -448,7 +504,7 @@ def bench_fused_ops_micro(device: torch.device, B: int = 32, T: int = 2048, iter
         results[label] = round(ms_layer * 28.0, 2)
         print(f"  {label:22s} | {ms_layer:6.3f} ms/layer | {ms_layer*28:6.2f} ms / 28 layers", flush=True)
 
-    del qkv, qw, kw, gu, rope
+    del qkv, qw, kw, gu, x_res, r_res, rw, rope
     gc.collect()
     torch.cuda.empty_cache()
     return results
@@ -727,16 +783,16 @@ def main() -> None:
     configs = [
         ("0_eager_bs16_cce",         16, args.seq_len, cce_fallback, 16384, "none", "eager",                      False, False, "",           False),
         ("1_triton_ce_bs16",         16, args.seq_len, "triton",     16384, "none", "default",                    False, False, "",           True),
-        ("2_bs32_no_ckpt_inductor",  32, args.seq_len, "triton",     16384, "none", "default",                    False, False, "",           True),
-        ("3_mlp_ckpt_bs32_inductor", 32, args.seq_len, "triton",     16384, "mlp",  "max-autotune-no-cudagraphs", False, False, "",           True),
-        ("4_fused_triton_ops_bs32",  32, args.seq_len, "triton",     16384, "mlp",  "max-autotune-no-cudagraphs", True,  False, "",           True),
-        ("5_cudagraphs_bf16_bs32",   32, args.seq_len, "triton",     16384, "mlp",  "max-autotune-no-cudagraphs", True,  True,  "",           True),
-        ("6_reduce_overhead_bs32",   32, args.seq_len, "triton",     16384, "mlp",  "reduce-overhead",            True,  False, "",           True),
-        ("7_fp8_tensorwise_bs32",    32, args.seq_len, "triton",     16384, "mlp",  "max-autotune-no-cudagraphs", True,  False, "tensorwise", True),
-        ("8_fp8_tw_cudagraphs_bs32", 32, args.seq_len, "triton",     16384, "mlp",  "max-autotune-no-cudagraphs", True,  True,  "tensorwise", True),
-        ("9_fp8_rowwise_cg_bs32",    32, args.seq_len, "triton",     16384, "mlp",  "max-autotune-no-cudagraphs", True,  True,  "rowwise",    True),
-        ("10_fp8_tw_cg_bs64",        64, args.seq_len, "triton",     16384, "mlp",  "max-autotune-no-cudagraphs", True,  True,  "tensorwise", True),
-        ("11_seq512_warmup_fp8",    128, 512,          "triton",     16384, "mlp",  "max-autotune-no-cudagraphs", True,  True,  "tensorwise", True),
+        ("2_bs64_nockpt_inductor",   64, args.seq_len, "triton",     16384, "none", "default",                    False, False, "",           True),
+        ("3_bs64_nockpt_ultra_ops",  64, args.seq_len, "triton",     16384, "none", "default",                    True,  False, "",           True),
+        ("4_bs64_nockpt_cg_bf16",    64, args.seq_len, "triton",     16384, "none", "default",                    True,  True,  "",           True),
+        ("5_bs64_nockpt_maxauto",    64, args.seq_len, "triton",     16384, "none", "max-autotune-no-cudagraphs", True,  False, "",           True),
+        ("6_bs32_mlp_ultra_ops",     32, args.seq_len, "triton",     16384, "mlp",  "max-autotune-no-cudagraphs", True,  False, "",           True),
+        ("7_bs32_mlp_cg_bf16",       32, args.seq_len, "triton",     16384, "mlp",  "max-autotune-no-cudagraphs", True,  True,  "",           True),
+        ("8_bs64_nockpt_fp8_tw",     64, args.seq_len, "triton",     16384, "none", "default",                    True,  False, "tensorwise", True),
+        ("9_bs64_nockpt_fp8_tw_cg",  64, args.seq_len, "triton",     16384, "none", "default",                    True,  True,  "tensorwise", True),
+        ("10_bs64_mlp_fp8_rw_cg",    64, args.seq_len, "triton",     16384, "mlp",  "max-autotune-no-cudagraphs", True,  True,  "rowwise",    True),
+        ("11_seq512_warmup_fp8",    128, 512,          "triton",     16384, "none", "default",                    True,  True,  "tensorwise", True),
     ]
 
     ablation_rows: list[AblationRow] = []

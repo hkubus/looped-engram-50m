@@ -29,10 +29,10 @@ import torch
 import torch.nn as nn
 
 from config import ModelConfig, get_preset_config
-from data import BinShardStream, parse_source_weights
+from data import BinShardStream, CUDAStreamPrefetcher, parse_source_weights
 from fp8_utils import apply_fp8_training
 from model import build_model, count_parameters
-from optim import build_optimizer
+from optim import build_optimizer, load_optimizer_state_compat
 from tokenizer_utils import load_qwen_tokenizer
 
 
@@ -500,7 +500,7 @@ def evaluate_val(
 ) -> tuple[float, float]:
     """Compute validation cross-entropy loss (final exit) and perplexity."""
     model.eval()
-    total_loss = 0.0
+    total_loss = torch.zeros((), dtype=torch.float32, device=device)
     n = 0
     for x, y in val_batches:
         x = x.to(device, non_blocking=True)
@@ -509,11 +509,11 @@ def evaluate_val(
             torch.compiler.cudagraph_mark_step_begin()
         with autocast_ctx():
             out = model(x, targets=y)
-        loss_val = float(out.final_loss.item() if out.final_loss is not None else out.loss.item())
-        total_loss += loss_val
+        loss_t = out.final_loss if out.final_loss is not None else out.loss
+        total_loss.add_(loss_t.detach().float())
         n += 1
     model.train()
-    mean_loss = total_loss / max(1, n)
+    mean_loss = float(total_loss.item()) / max(1, n)
     ppl = math.exp(min(mean_loss, 20.0))
     return mean_loss, ppl
 
@@ -720,7 +720,7 @@ def train(args: argparse.Namespace) -> dict:
     load_canon = (resume_payload is None) and (not args.synthetic)
     model = build_model(cfg, load_canon_from_tokenizer=load_canon)
     if resume_payload is not None:
-        model.load_state_dict(resume_payload["model_state_dict"], strict=True)
+        model.load_state_dict(dict(resume_payload["model_state_dict"]), strict=True)
     ckpt_mode = args.grad_checkpoint_mode
     if args.grad_checkpoint and ckpt_mode == "none":
         ckpt_mode = "full"
@@ -770,7 +770,12 @@ def train(args: argparse.Namespace) -> dict:
     last_val_ppl: Optional[float] = None
 
     if resume_payload is not None:
-        optimizer.load_state_dict(resume_payload["optimizer_state_dict"])
+        opt_resume_status = load_optimizer_state_compat(
+            optimizer,
+            resume_payload["optimizer_state_dict"],
+            unwrap_model(model),
+            saved_model_sd=resume_payload.get("model_state_dict"),
+        )
         if scaler.is_enabled() and "scaler_state_dict" in resume_payload:
             scaler.load_state_dict(resume_payload["scaler_state_dict"])
         start_step = int(resume_payload.get("step", 0))
@@ -787,7 +792,8 @@ def train(args: argparse.Namespace) -> dict:
             if use_cuda and rng_state.get("cuda") is not None:
                 torch.cuda.set_rng_state_all(rng_state["cuda"])
         print(
-            f"[resume] loaded {resume_path} at step={start_step} tokens_seen={tokens_seen:,}",
+            f"[resume] loaded {resume_path} at step={start_step} tokens_seen={tokens_seen:,} "
+            f"opt_state={opt_resume_status}",
             flush=True,
         )
 
@@ -888,6 +894,7 @@ def train(args: argparse.Namespace) -> dict:
         val_batches = train_stream.val_data
 
     metrics_path = out_dir / "metrics.jsonl"
+    prefetcher = CUDAStreamPrefetcher(train_stream, device=device, enabled=use_cuda)
 
     print(
         f"[train] device={device} dtype={amp_dtype} opt={args.optimizer} "
@@ -898,9 +905,7 @@ def train(args: argparse.Namespace) -> dict:
     )
 
     def _get_data_state() -> Optional[dict[str, Any]]:
-        if hasattr(train_stream, "state_dict"):
-            return train_stream.state_dict()
-        return None
+        return prefetcher.state_dict()
 
     model.train()
     t_log = time.perf_counter()
@@ -908,6 +913,9 @@ def train(args: argparse.Namespace) -> dict:
     saved_stable_end = start_step >= decay_start
     cur_seq_len = args.seq_len
     cur_batch_size = args.batch_size
+    accum_loss = torch.zeros((), dtype=torch.float32, device=device)
+    accum_final_loss = torch.zeros((), dtype=torch.float32, device=device)
+    inv_grad_accum = 1.0 / float(args.grad_accum)
 
     try:
         for step in range(start_step + 1, total_steps + 1):
@@ -922,7 +930,7 @@ def train(args: argparse.Namespace) -> dict:
                 )
                 if next_seq != cur_seq_len or next_bs != cur_batch_size:
                     cur_seq_len, cur_batch_size = next_seq, next_bs
-                    train_stream.set_shape(cur_batch_size, cur_seq_len)
+                    prefetcher.set_shape(cur_batch_size, cur_seq_len)
                     if cg_runner is not None:
                         cg_runner.clear()
                     print(
@@ -943,13 +951,11 @@ def train(args: argparse.Namespace) -> dict:
                 optimizer.zero_grad(set_to_none=False)
             else:
                 optimizer.zero_grad(set_to_none=True)
-            accum_loss = torch.zeros((), dtype=torch.float32, device=device)
-            accum_final_loss = torch.zeros((), dtype=torch.float32, device=device)
+            accum_loss.zero_()
+            accum_final_loss.zero_()
 
             for micro_idx in range(args.grad_accum):
-                x, y = train_stream.next_batch()
-                x = x.to(device, non_blocking=True)
-                y = y.to(device, non_blocking=True)
+                x, y = prefetcher.next_batch()
 
                 if cfg.is_looped:
                     global_micro = (step - 1) * args.grad_accum + micro_idx
@@ -965,10 +971,10 @@ def train(args: argparse.Namespace) -> dict:
 
                 if cg_runner is not None:
                     loss_det, final_det = cg_runner.run_micro_step(
-                        x, y, aux_exit=aux_exit, loss_scale_val=1.0 / args.grad_accum
+                        x, y, aux_exit=aux_exit, loss_scale_val=inv_grad_accum
                     )
-                    accum_loss = accum_loss + loss_det / args.grad_accum
-                    accum_final_loss = accum_final_loss + final_det / args.grad_accum
+                    accum_loss.add_(loss_det, alpha=inv_grad_accum)
+                    accum_final_loss.add_(final_det, alpha=inv_grad_accum)
                     continue
 
                 if use_inductor_cudagraphs:
@@ -984,18 +990,16 @@ def train(args: argparse.Namespace) -> dict:
                         )
                     else:
                         out = model(x, targets=y)
-                    loss = out.loss / args.grad_accum
+                    loss = out.loss * inv_grad_accum
 
                 if scaler.is_enabled():
                     scaler.scale(loss).backward()
                 else:
                     loss.backward()
 
-                accum_loss = accum_loss + out.loss.detach().float() / args.grad_accum
-                if out.final_loss is not None:
-                    accum_final_loss = accum_final_loss + out.final_loss.detach().float() / args.grad_accum
-                else:
-                    accum_final_loss = accum_final_loss + out.loss.detach().float() / args.grad_accum
+                accum_loss.add_(out.loss.detach().float(), alpha=inv_grad_accum)
+                final_t = out.final_loss if out.final_loss is not None else out.loss
+                accum_final_loss.add_(final_t.detach().float(), alpha=inv_grad_accum)
 
             if args.grad_clip > 0:
                 if scaler.is_enabled():
@@ -1036,11 +1040,11 @@ def train(args: argparse.Namespace) -> dict:
                 )
 
             if step % args.log_every == 0 or step == start_step + 1 or step == total_steps:
+                loss_val = float(accum_loss.item())
+                final_loss_val = float(accum_final_loss.item())
                 dt = max(1e-6, time.perf_counter() - t_log)
                 tok_s = tokens_since_log / dt
                 cur_lr = optimizer.param_groups[0]["lr"]
-                loss_val = float(accum_loss.item())
-                final_loss_val = float(accum_final_loss.item())
                 record = {
                     "step": step,
                     "tokens_seen": tokens_seen,
@@ -1139,8 +1143,7 @@ def train(args: argparse.Namespace) -> dict:
         )
         link_or_copy_checkpoint(final_ckpt, out_dir / "ckpt_latest.pt")
     finally:
-        if hasattr(train_stream, "close"):
-            train_stream.close()
+        prefetcher.close()
 
     return {
         "final_checkpoint": str(final_ckpt),

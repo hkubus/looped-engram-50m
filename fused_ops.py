@@ -6,6 +6,9 @@ Provides zero-graph-break `torch.library.custom_op` ops for the 28-layer unrolle
      contiguous `dqkv`), eliminating intermediate Q/K norm buffers and `split_backward` cat.
   2. `fused_swiglu`: single-pass `silu(gate) * up` directly on fused `gate_up` (..., 2*d_ff),
      with single-pass backward writing directly into contiguous `d_gate_up` (zero `torch.cat`).
+  3. `fused_add_rms_norm`: single-pass residual add `h = x + residual` + RMSNorm `y = rms_norm(h, w)`,
+     with deterministic zero-atomic backward fusing `dh_from_norm + dh_residual` directly into
+     one gradient tensor (eliminating ~56 residual HBM round-trips in fwd and bwd).
 """
 
 from __future__ import annotations
@@ -371,6 +374,98 @@ if HAS_TRITON:
         out_ty = DGU_ptr.dtype.element_ty
         tl.store(base_dgu + d_offs[None, :], d_gate.to(out_ty), mask=mask)
         tl.store(base_dgu + (D_FF + d_offs[None, :]), d_up.to(out_ty), mask=mask)
+
+    @triton.jit
+    def _add_rms_norm_fwd_kernel(
+        X_ptr,
+        RES_ptr,
+        W_ptr,
+        Y_ptr,
+        H_OUT_ptr,
+        RSTD_ptr,
+        N,
+        D,
+        inv_d,
+        stride_x,
+        stride_res,
+        stride_y,
+        stride_h,
+        eps,
+        BLOCK_D: tl.constexpr,
+    ):
+        row = tl.program_id(0).to(tl.int64)
+        d_offs = tl.arange(0, BLOCK_D)
+        d_mask = d_offs < D
+
+        x = tl.load(X_ptr + row * stride_x + d_offs, mask=d_mask, other=0.0).to(tl.float32)
+        res = tl.load(RES_ptr + row * stride_res + d_offs, mask=d_mask, other=0.0).to(tl.float32)
+        h_cast = (x + res).to(H_OUT_ptr.dtype.element_ty)
+        tl.store(H_OUT_ptr + row * stride_h + d_offs, h_cast, mask=d_mask)
+
+        h_f = h_cast.to(tl.float32)
+        sum_sq = tl.sum(h_f * h_f, axis=0)
+        rstd = tl.rsqrt(sum_sq * inv_d + eps)
+
+        w = tl.load(W_ptr + d_offs, mask=d_mask, other=0.0).to(tl.float32)
+        y = (h_f * rstd * w).to(Y_ptr.dtype.element_ty)
+        tl.store(Y_ptr + row * stride_y + d_offs, y, mask=d_mask)
+        tl.store(RSTD_ptr + row, rstd)
+
+    @triton.jit
+    def _add_rms_norm_bwd_kernel(
+        H_ptr,
+        W_ptr,
+        RSTD_ptr,
+        DY_ptr,
+        DH_IN_ptr,
+        DH_OUT_ptr,
+        DW_PART_ptr,
+        N,
+        D,
+        inv_d,
+        NUM_PROGS,
+        stride_h,
+        stride_dy,
+        stride_dhin,
+        stride_dhout,
+        BLOCK_D: tl.constexpr,
+        HAS_DH_IN: tl.constexpr,
+        NEEDS_DH: tl.constexpr,
+        NEEDS_DW: tl.constexpr,
+    ):
+        pid = tl.program_id(0)
+        d_offs = tl.arange(0, BLOCK_D)
+        d_mask = d_offs < D
+
+        w = tl.load(W_ptr + d_offs, mask=d_mask, other=0.0).to(tl.float32)
+        dw_acc = tl.zeros([BLOCK_D], dtype=tl.float32)
+
+        for row in range(pid, N, NUM_PROGS):
+            row_i64 = row.to(tl.int64)
+            h_f = tl.load(H_ptr + row_i64 * stride_h + d_offs, mask=d_mask, other=0.0).to(tl.float32)
+            dy_f = tl.load(DY_ptr + row_i64 * stride_dy + d_offs, mask=d_mask, other=0.0).to(tl.float32)
+            rstd = tl.load(RSTD_ptr + row_i64)
+
+            if NEEDS_DW:
+                dw_acc += dy_f * h_f * rstd
+
+            if NEEDS_DH:
+                dyw = dy_f * w
+                dot = tl.sum(dyw * h_f, axis=0) * inv_d
+                dh = rstd * (dyw - h_f * (rstd * rstd * dot))
+                if HAS_DH_IN:
+                    dh_in = tl.load(
+                        DH_IN_ptr + row_i64 * stride_dhin + d_offs, mask=d_mask, other=0.0
+                    ).to(tl.float32)
+                    dh = dh + dh_in
+                tl.store(
+                    DH_OUT_ptr + row_i64 * stride_dhout + d_offs,
+                    dh.to(DH_OUT_ptr.dtype.element_ty),
+                    mask=d_mask,
+                )
+
+        if NEEDS_DW:
+            tl.store(DW_PART_ptr + pid.to(tl.int64) * D + d_offs, dw_acc, mask=d_mask)
 
 
 def _apply_rope_interleaved_fp32(
@@ -900,3 +995,272 @@ _fused_swiglu_fwd_op.register_autograd(_swiglu_backward, setup_context=_swiglu_s
 def fused_swiglu(gate_up: torch.Tensor) -> torch.Tensor:
     """Compute silu(gate) * up on fused gate_up tensor (..., 2*d_ff) -> (..., d_ff)."""
     return _fused_swiglu_fwd_op(gate_up)
+
+
+# ---------------------------------------------------------------------------
+# Fused Residual-Add + RMSNorm: (x, residual, weight, eps) -> (normed, x + residual)
+# ---------------------------------------------------------------------------
+
+
+def _add_rms_norm_fwd_ref(
+    x: torch.Tensor,
+    residual: torch.Tensor,
+    weight: torch.Tensor,
+    eps: float,
+) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    h_out = (x.float() + residual.float()).to(dtype=x.dtype).contiguous()
+    h_f = h_out.float()
+    rstd = torch.rsqrt(h_f.pow(2).mean(dim=-1) + eps)
+    y = (h_f * rstd.unsqueeze(-1) * weight.float()).to(dtype=x.dtype).contiguous()
+    return y, h_out, rstd.contiguous()
+
+
+def _add_rms_norm_bwd_ref(
+    dy: torch.Tensor,
+    dh_in: torch.Tensor,
+    h_out: torch.Tensor,
+    weight: torch.Tensor,
+    rstd: torch.Tensor,
+    has_dh_in: bool,
+    needs_dh: bool,
+    needs_dw: bool,
+) -> Tuple[torch.Tensor, torch.Tensor]:
+    h_f = h_out.float()
+    dy_f = dy.float()
+    w_f = weight.float()
+    rstd_u = rstd.unsqueeze(-1)
+
+    if needs_dw:
+        reduce_dims = tuple(range(h_f.ndim - 1))
+        dw = (dy_f * h_f * rstd_u).sum(dim=reduce_dims).to(dtype=weight.dtype)
+    else:
+        dw = torch.empty((0,), dtype=weight.dtype, device=weight.device)
+
+    if needs_dh:
+        dyw = dy_f * w_f
+        dot = (dyw * h_f).mean(dim=-1, keepdim=True)
+        dh_f = rstd_u * (dyw - h_f * (rstd_u * rstd_u * dot))
+        if has_dh_in:
+            dh_f = dh_f + dh_in.float()
+        dh = dh_f.to(dtype=h_out.dtype).contiguous()
+    else:
+        dh = torch.empty((0,), dtype=h_out.dtype, device=h_out.device)
+
+    return dh, dw
+
+
+@torch.library.custom_op("looped_engram::fused_add_rms_norm_fwd", mutates_args=())
+def _fused_add_rms_norm_fwd_op(
+    x: torch.Tensor,
+    residual: torch.Tensor,
+    weight: torch.Tensor,
+    eps: float,
+) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    D = x.shape[-1]
+    if (not HAS_TRITON) or (not x.is_cuda) or D > 8192:
+        return _add_rms_norm_fwd_ref(x, residual, weight, eps)
+
+    orig_shape = x.shape
+    x_2d = x.reshape(-1, D).contiguous()
+    res_2d = residual.reshape(-1, D).contiguous()
+    w_c = weight.contiguous()
+    N = x_2d.shape[0]
+    device = x.device
+
+    y_2d = torch.empty_like(x_2d)
+    h_2d = torch.empty_like(x_2d)
+    rstd_1d = torch.empty((N,), dtype=torch.float32, device=device)
+
+    if N > 0:
+        block_d = triton.next_power_of_2(D)
+        num_warps = 4 if block_d <= 1024 else 8
+        _add_rms_norm_fwd_kernel[(N,)](
+            x_2d,
+            res_2d,
+            w_c,
+            y_2d,
+            h_2d,
+            rstd_1d,
+            N,
+            D,
+            1.0 / float(D),
+            x_2d.stride(0),
+            res_2d.stride(0),
+            y_2d.stride(0),
+            h_2d.stride(0),
+            eps,
+            BLOCK_D=block_d,
+            num_warps=num_warps,
+        )
+
+    return y_2d.view(orig_shape), h_2d.view(orig_shape), rstd_1d.view(orig_shape[:-1])
+
+
+@_fused_add_rms_norm_fwd_op.register_fake
+def _fused_add_rms_norm_fwd_fake(
+    x: torch.Tensor,
+    residual: torch.Tensor,
+    weight: torch.Tensor,
+    eps: float,
+) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    return (
+        torch.empty_like(x),
+        torch.empty_like(x),
+        torch.empty(x.shape[:-1], dtype=torch.float32, device=x.device),
+    )
+
+
+@torch.library.custom_op("looped_engram::fused_add_rms_norm_bwd", mutates_args=())
+def _fused_add_rms_norm_bwd_op(
+    dy: torch.Tensor,
+    dh_in: torch.Tensor,
+    h_out: torch.Tensor,
+    weight: torch.Tensor,
+    rstd: torch.Tensor,
+    has_dh_in: bool,
+    needs_dh: bool,
+    needs_dw: bool,
+) -> Tuple[torch.Tensor, torch.Tensor]:
+    D = h_out.shape[-1]
+    if (not HAS_TRITON) or (not h_out.is_cuda) or D > 8192:
+        return _add_rms_norm_bwd_ref(
+            dy, dh_in, h_out, weight, rstd, has_dh_in, needs_dh, needs_dw
+        )
+
+    orig_shape = h_out.shape
+    h_2d = h_out.reshape(-1, D).contiguous()
+    dy_2d = dy.reshape(-1, D).contiguous()
+    w_c = weight.contiguous()
+    rstd_1d = rstd.reshape(-1).contiguous()
+    N = h_2d.shape[0]
+    device = h_out.device
+
+    if N == 0:
+        return (
+            torch.zeros_like(h_out) if needs_dh else torch.empty((0,), dtype=h_out.dtype, device=device),
+            torch.zeros_like(weight) if needs_dw else torch.empty((0,), dtype=weight.dtype, device=device),
+        )
+
+    if has_dh_in:
+        dhin_2d = dh_in.reshape(-1, D).contiguous()
+        stride_dhin = dhin_2d.stride(0)
+    else:
+        dhin_2d = torch.empty((1,), dtype=h_out.dtype, device=device)
+        stride_dhin = 0
+
+    dh_2d = torch.empty_like(h_2d) if needs_dh else torch.empty((1,), dtype=h_out.dtype, device=device)
+    stride_dhout = dh_2d.stride(0) if needs_dh else 0
+
+    num_progs = min(N, 256)
+    dw_part = (
+        torch.empty((num_progs, D), dtype=torch.float32, device=device)
+        if needs_dw
+        else torch.empty((1,), dtype=torch.float32, device=device)
+    )
+
+    block_d = triton.next_power_of_2(D)
+    num_warps = 4 if block_d <= 1024 else 8
+    _add_rms_norm_bwd_kernel[(num_progs,)](
+        h_2d,
+        w_c,
+        rstd_1d,
+        dy_2d,
+        dhin_2d,
+        dh_2d,
+        dw_part,
+        N,
+        D,
+        1.0 / float(D),
+        num_progs,
+        h_2d.stride(0),
+        dy_2d.stride(0),
+        stride_dhin,
+        stride_dhout,
+        BLOCK_D=block_d,
+        HAS_DH_IN=has_dh_in,
+        NEEDS_DH=needs_dh,
+        NEEDS_DW=needs_dw,
+        num_warps=num_warps,
+    )
+
+    dh_out = dh_2d.view(orig_shape) if needs_dh else torch.empty((0,), dtype=h_out.dtype, device=device)
+    dw_out = (
+        dw_part.sum(dim=0).to(dtype=weight.dtype)
+        if needs_dw
+        else torch.empty((0,), dtype=weight.dtype, device=device)
+    )
+    return dh_out, dw_out
+
+
+@_fused_add_rms_norm_bwd_op.register_fake
+def _fused_add_rms_norm_bwd_fake(
+    dy: torch.Tensor,
+    dh_in: torch.Tensor,
+    h_out: torch.Tensor,
+    weight: torch.Tensor,
+    rstd: torch.Tensor,
+    has_dh_in: bool,
+    needs_dh: bool,
+    needs_dw: bool,
+) -> Tuple[torch.Tensor, torch.Tensor]:
+    return (
+        torch.empty_like(h_out) if needs_dh else torch.empty((0,), dtype=h_out.dtype, device=h_out.device),
+        torch.empty_like(weight) if needs_dw else torch.empty((0,), dtype=weight.dtype, device=weight.device),
+    )
+
+
+def _add_rms_norm_setup_context(ctx, inputs, output):
+    _, _, weight, _ = inputs
+    _, h_out, rstd = output
+    ctx.save_for_backward(h_out, weight, rstd)
+
+
+def _add_rms_norm_backward(ctx, dy, dh_in, _grad_rstd):
+    h_out, weight, rstd = ctx.saved_tensors
+    needs_dx = bool(ctx.needs_input_grad[0])
+    needs_dres = bool(ctx.needs_input_grad[1])
+    needs_dw = bool(ctx.needs_input_grad[2])
+    needs_dh = needs_dx or needs_dres
+
+    if dy is None:
+        if dh_in is None or not needs_dh:
+            return None, None, None, None
+        dh = dh_in.to(dtype=h_out.dtype)
+        return (dh if needs_dx else None, dh if needs_dres else None, None, None)
+
+    has_dh_in = dh_in is not None
+    dh_in_arg = dh_in if has_dh_in else torch.empty((0,), dtype=h_out.dtype, device=h_out.device)
+    dh, dw = _fused_add_rms_norm_bwd_op(
+        dy,
+        dh_in_arg,
+        h_out,
+        weight,
+        rstd,
+        has_dh_in,
+        needs_dh,
+        needs_dw,
+    )
+    return (
+        dh if needs_dx else None,
+        dh if needs_dres else None,
+        dw if needs_dw else None,
+        None,
+    )
+
+
+_fused_add_rms_norm_fwd_op.register_autograd(
+    _add_rms_norm_backward, setup_context=_add_rms_norm_setup_context
+)
+
+
+def fused_add_rms_norm(
+    x: torch.Tensor,
+    residual: torch.Tensor,
+    weight: torch.Tensor,
+    eps: float = 1e-6,
+) -> Tuple[torch.Tensor, torch.Tensor]:
+    """Fused residual add + RMSNorm: returns `(rms_norm(x + residual, weight, eps), x + residual)`."""
+    if residual.dtype != x.dtype:
+        residual = residual.to(dtype=x.dtype)
+    y, h_out, _ = _fused_add_rms_norm_fwd_op(x, residual, weight, float(eps))
+    return y, h_out

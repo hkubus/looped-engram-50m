@@ -20,7 +20,7 @@ from torch.utils.checkpoint import checkpoint
 
 from config import ModelConfig, get_preset_config
 from engram import EngramGate, EngramTable
-from fused_ops import fused_qkv_qk_norm_rope, fused_swiglu
+from fused_ops import fused_add_rms_norm, fused_qkv_qk_norm_rope, fused_swiglu
 from losses import chunked_linear_cross_entropy, dual_linear_cross_entropy
 from tokenizer_utils import build_canonicalization_table
 
@@ -40,10 +40,13 @@ class RMSNorm(nn.Module):
         self.eps = eps
         self.weight = nn.Parameter(torch.ones(dim))
 
+    def effective_weight(self, scale: Optional[torch.Tensor] = None) -> torch.Tensor:
+        return self.weight if scale is None else (self.weight * scale)
+
     def forward(
         self, x: torch.Tensor, scale: Optional[torch.Tensor] = None
     ) -> torch.Tensor:
-        w = self.weight if scale is None else (self.weight * scale)
+        w = self.effective_weight(scale)
         if w.dtype != x.dtype:
             w = w.to(dtype=x.dtype)
         # Disable autocast around F.rms_norm so AutocastCUDA does not upcast bf16
@@ -243,15 +246,66 @@ class SwiGLU(nn.Module):
 class TransformerBlock(nn.Module):
     def __init__(self, cfg: ModelConfig) -> None:
         super().__init__()
+        self.use_fused_ops = bool(getattr(cfg, "use_fused_ops", True))
         self.attn_norm = RMSNorm(cfg.dim, eps=cfg.norm_eps)
         self.attn = GQAAttention(cfg)
         self.ffn_norm = RMSNorm(cfg.dim, eps=cfg.norm_eps)
-        self.ffn = SwiGLU(cfg.dim, cfg.d_ff, use_fused_ops=getattr(cfg, "use_fused_ops", True))
+        self.ffn = SwiGLU(cfg.dim, cfg.d_ff, use_fused_ops=self.use_fused_ops)
 
     def _ffn_residual(
         self, x: torch.Tensor, ffn_scale: Optional[torch.Tensor]
     ) -> torch.Tensor:
         return self.ffn(self.ffn_norm(x, scale=ffn_scale))
+
+    def forward_residual(
+        self,
+        hidden: torch.Tensor,
+        residual: Optional[torch.Tensor],
+        cos: torch.Tensor,
+        sin: torch.Tensor,
+        attn_scale: Optional[torch.Tensor] = None,
+        ffn_scale: Optional[torch.Tensor] = None,
+        checkpoint_mlp: bool = False,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Run block fusing pending `(hidden, residual)` into `attn_norm` and `attn_out` into `ffn_norm`.
+
+        Returns `(ffn_out, residual)` so the next block (or final_norm / EngramGate) fuses the
+        trailing residual-add directly into its RMSNorm without an intermediate HBM round-trip.
+        """
+        if residual is None:
+            attn_in = self.attn_norm(hidden, scale=attn_scale)
+            res = hidden
+        elif self.use_fused_ops:
+            attn_in, res = fused_add_rms_norm(
+                hidden,
+                residual,
+                self.attn_norm.effective_weight(attn_scale),
+                self.attn_norm.eps,
+            )
+        else:
+            res = hidden + residual
+            attn_in = self.attn_norm(res, scale=attn_scale)
+
+        attn_out = self.attn(attn_in, cos, sin)
+        if self.use_fused_ops:
+            ffn_in, res = fused_add_rms_norm(
+                attn_out,
+                res,
+                self.ffn_norm.effective_weight(ffn_scale),
+                self.ffn_norm.eps,
+            )
+            if checkpoint_mlp and self.training:
+                ffn_out = checkpoint(self.ffn, ffn_in, use_reentrant=False)
+            else:
+                ffn_out = self.ffn(ffn_in)
+            return ffn_out, res
+
+        res = res + attn_out
+        if checkpoint_mlp and self.training:
+            ffn_out = checkpoint(self._ffn_residual, res, ffn_scale, use_reentrant=False)
+        else:
+            ffn_out = self.ffn(self.ffn_norm(res, scale=ffn_scale))
+        return ffn_out, res
 
     def forward(
         self,
@@ -262,12 +316,16 @@ class TransformerBlock(nn.Module):
         ffn_scale: Optional[torch.Tensor] = None,
         checkpoint_mlp: bool = False,
     ) -> torch.Tensor:
-        x = x + self.attn(self.attn_norm(x, scale=attn_scale), cos, sin)
-        if checkpoint_mlp and self.training:
-            x = x + checkpoint(self._ffn_residual, x, ffn_scale, use_reentrant=False)
-        else:
-            x = x + self.ffn(self.ffn_norm(x, scale=ffn_scale))
-        return x
+        ffn_out, res = self.forward_residual(
+            x,
+            None,
+            cos,
+            sin,
+            attn_scale=attn_scale,
+            ffn_scale=ffn_scale,
+            checkpoint_mlp=checkpoint_mlp,
+        )
+        return res + ffn_out
 
 
 class PreludeGate(nn.Module):
@@ -302,15 +360,25 @@ class PreludeGate(nn.Module):
         h_prelude: torch.Tensor,
         p_normed: torch.Tensor,
         p_logit: Optional[torch.Tensor] = None,
+        residual: Optional[torch.Tensor] = None,
+        use_fused_ops: bool = True,
     ) -> torch.Tensor:
-        h_n = self.h_norm(h)
+        if residual is not None:
+            if use_fused_ops:
+                h_n, h_in = fused_add_rms_norm(h, residual, self.h_norm.weight, self.h_norm.eps)
+            else:
+                h_in = h + residual
+                h_n = self.h_norm(h_in)
+        else:
+            h_in = h
+            h_n = self.h_norm(h_in)
         if p_logit is not None and type(self.gate_proj) is nn.Linear:
             g = torch.sigmoid(
                 F.linear(h_n, self.gate_proj.weight[:, : self.dim]) + p_logit
             )
         else:
             g = torch.sigmoid(self.gate_proj(torch.cat([h_n, p_normed], dim=-1)))
-        return (1.0 - g) * h + g * h_prelude
+        return (1.0 - g) * h_in + g * h_prelude
 
     def forward(self, h: torch.Tensor, h_prelude: torch.Tensor) -> torch.Tensor:
         p_n, p_logit = self.precompute_prelude(h_prelude)
@@ -353,6 +421,17 @@ class BaseFactorizedLM(nn.Module):
 
     def project_emb(self, h: torch.Tensor) -> torch.Tensor:
         return self.emb_proj_out(self.final_norm(h))
+
+    def project_emb_residual(
+        self, hidden: torch.Tensor, residual: Optional[torch.Tensor]
+    ) -> torch.Tensor:
+        if residual is not None and getattr(self.cfg, "use_fused_ops", True):
+            normed, _ = fused_add_rms_norm(
+                hidden, residual, self.final_norm.weight, self.final_norm.eps
+            )
+            return self.emb_proj_out(normed)
+        h = hidden if residual is None else (hidden + residual)
+        return self.project_emb(h)
 
     def project_logits(self, h: torch.Tensor) -> torch.Tensor:
         return F.linear(self.project_emb(h), self.tok_emb.weight)
@@ -407,7 +486,7 @@ class BaseFactorizedLM(nn.Module):
     def set_fused_ops(self, enabled: bool) -> None:
         self.cfg.use_fused_ops = bool(enabled)
         for mod in self.modules():
-            if isinstance(mod, (GQAAttention, SwiGLU)):
+            if isinstance(mod, (GQAAttention, SwiGLU, TransformerBlock, EngramGate)):
                 mod.use_fused_ops = bool(enabled)
 
     def _run_block(
@@ -437,6 +516,31 @@ class BaseFactorizedLM(nn.Module):
                 )
         return block(x, cos, sin, attn_scale=attn_scale, ffn_scale=ffn_scale)
 
+    def _run_block_residual(
+        self,
+        block: TransformerBlock,
+        hidden: torch.Tensor,
+        residual: Optional[torch.Tensor],
+        cos: torch.Tensor,
+        sin: torch.Tensor,
+        attn_scale: Optional[torch.Tensor] = None,
+        ffn_scale: Optional[torch.Tensor] = None,
+        block_idx: int = 0,
+    ) -> tuple[torch.Tensor, Optional[torch.Tensor]]:
+        mode = self.grad_checkpoint_mode
+        if self.training and (mode == "full" or (mode == "every2" and (block_idx % 2 == 1))):
+            x = hidden if residual is None else (hidden + residual)
+            return checkpoint(block, x, cos, sin, attn_scale, ffn_scale, use_reentrant=False), None
+        return block.forward_residual(
+            hidden,
+            residual,
+            cos,
+            sin,
+            attn_scale=attn_scale,
+            ffn_scale=ffn_scale,
+            checkpoint_mlp=(self.training and mode == "mlp"),
+        )
+
 
 class PlainTransformer(BaseFactorizedLM):
     """Standard deep-and-thin dense transformer baseline (~50.0M params)."""
@@ -458,13 +562,14 @@ class PlainTransformer(BaseFactorizedLM):
         h = self.embed_tokens(input_ids)
         cos, sin = self.rope(T, h.dtype)
 
+        residual: Optional[torch.Tensor] = None
         for l_idx, layer in enumerate(self.layers):
-            h = self._run_block(layer, h, cos, sin, block_idx=l_idx)
+            h, residual = self._run_block_residual(layer, h, residual, cos, sin, block_idx=l_idx)
 
         if return_logits is None:
             return_logits = (targets is None) and (not return_exit_hiddens)
 
-        h_emb = self.project_emb(h)
+        h_emb = self.project_emb_residual(h, residual)
         logits = F.linear(h_emb, self.tok_emb.weight) if return_logits else None
         if targets is not None:
             if logits is not None:
@@ -537,6 +642,7 @@ class LoopedTransformer(BaseFactorizedLM):
                 conv_kernel=cfg.engram_conv_kernel,
                 norm_eps=cfg.norm_eps,
                 init_std=cfg.init_std,
+                use_fused_ops=getattr(cfg, "use_fused_ops", True),
             )
             if cfg.engram_in_core:
                 self.engram_core_gate = EngramGate(
@@ -545,6 +651,7 @@ class LoopedTransformer(BaseFactorizedLM):
                     conv_kernel=cfg.engram_conv_kernel,
                     norm_eps=cfg.norm_eps,
                     init_std=cfg.init_std,
+                    use_fused_ops=getattr(cfg, "use_fused_ops", True),
                 )
             else:
                 self.engram_core_gate = None
@@ -571,9 +678,20 @@ class LoopedTransformer(BaseFactorizedLM):
     def _run_coda(
         self, h: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor
     ) -> torch.Tensor:
+        h_c, res_c = self._run_coda_residual(h, None, cos, sin)
+        return h_c if res_c is None else (h_c + res_c)
+
+    def _run_coda_residual(
+        self,
+        hidden: torch.Tensor,
+        residual: Optional[torch.Tensor],
+        cos: torch.Tensor,
+        sin: torch.Tensor,
+    ) -> tuple[torch.Tensor, Optional[torch.Tensor]]:
+        h_c, res_c = hidden, residual
         for l_idx, layer in enumerate(self.coda):
-            h = self._run_block(layer, h, cos, sin, block_idx=l_idx)
-        return h
+            h_c, res_c = self._run_block_residual(layer, h_c, res_c, cos, sin, block_idx=l_idx)
+        return h_c, res_c
 
     def forward(
         self,
@@ -593,18 +711,28 @@ class LoopedTransformer(BaseFactorizedLM):
         if return_logits is None:
             return_logits = (targets is None) and (not return_exit_hiddens)
 
+        use_fused = bool(getattr(self.cfg, "use_fused_ops", True))
         h = self.embed_tokens(input_ids)
         cos, sin = self.rope(T, h.dtype)
 
-        # Engram O(1) lookup performed once per sequence, cast to h.dtype once.
+        # Engram O(1) vectorized single-table lookup performed once per sequence, cast once.
         engram = self.engram_table(input_ids).to(dtype=h.dtype) if self.use_engram else None
 
-        # Prelude
+        # Prelude (chained fused residual-add + RMSNorm)
+        residual: Optional[torch.Tensor] = None
         for l_idx, layer in enumerate(self.prelude):
-            h = self._run_block(layer, h, cos, sin, block_idx=l_idx)
+            h, residual = self._run_block_residual(layer, h, residual, cos, sin, block_idx=l_idx)
 
         if self.use_engram and self.engram_post_prelude is not None:
-            h = self.engram_post_prelude(h, engram)
+            pp_k_n, pp_v = self.engram_post_prelude.precompute_kv(engram, dtype=h.dtype)
+            conv_out, h_base = self.engram_post_prelude.forward_with_kv_residual(
+                h, residual, pp_k_n, pp_v
+            )
+            h = h_base + conv_out
+            residual = None
+        elif residual is not None:
+            h = h + residual
+            residual = None
 
         h_prelude = h
         p_normed, p_logit = self.prelude_gate.precompute_prelude(h_prelude)
@@ -633,17 +761,25 @@ class LoopedTransformer(BaseFactorizedLM):
         for r in range(R):
             r_idx = min(r, max_trained - 1, self.cfg.max_loops - 1)
             step_vec = self.loop_step_emb.weight[r_idx].to(dtype=h.dtype)
-            # Inject loop-step embedding, then Huginn-style gated prelude input injection.
+            # Inject loop-step embedding, then Huginn-style gated prelude input injection
+            # (fuses any pending core residual into prelude_gate.h_norm).
             h = self.prelude_gate.forward_with_prelude(
-                h + step_vec, h_prelude, p_normed, p_logit
+                h + step_vec,
+                h_prelude,
+                p_normed,
+                p_logit,
+                residual=residual,
+                use_fused_ops=use_fused,
             )
+            residual = None
 
             for l_idx, layer in enumerate(self.core):
                 attn_s = self.loop_attn_scales[r_idx, l_idx]
                 ffn_s = self.loop_ffn_scales[r_idx, l_idx]
-                h = self._run_block(
+                h, residual = self._run_block_residual(
                     layer,
                     h,
+                    residual,
                     cos,
                     sin,
                     attn_scale=attn_s,
@@ -656,7 +792,9 @@ class LoopedTransformer(BaseFactorizedLM):
                     and self.engram_core_gate is not None
                     and l_idx == core_inject_idx
                 ):
-                    h = self.engram_core_gate.forward_with_kv(h, core_k_n, core_v)
+                    h, residual = self.engram_core_gate.forward_with_kv_residual(
+                        h, residual, core_k_n, core_v
+                    )
 
             # Deep supervision control:
             #   - full: CE at every loop exit with geometric ramp exit_weights
@@ -684,9 +822,9 @@ class LoopedTransformer(BaseFactorizedLM):
 
             need_coda = want_loss or return_exit_hiddens or (is_last and return_logits)
             if need_coda:
-                h_exit = self._run_coda(h, cos, sin)
+                h_exit, res_exit = self._run_coda_residual(h, residual, cos, sin)
                 if want_loss or return_exit_hiddens:
-                    h_emb_r = self.project_emb(h_exit)
+                    h_emb_r = self.project_emb_residual(h_exit, res_exit)
                     if return_exit_hiddens:
                         exit_hiddens.append(h_emb_r)
                     if want_loss:
@@ -699,7 +837,9 @@ class LoopedTransformer(BaseFactorizedLM):
                     elif is_last and return_logits:
                         final_logits = F.linear(h_emb_r, self.tok_emb.weight)
                 elif is_last and return_logits:
-                    final_logits = self.project_logits(h_exit)
+                    final_logits = F.linear(
+                        self.project_emb_residual(h_exit, res_exit), self.tok_emb.weight
+                    )
 
         # Pair pending exits to stream the 30.3 MiB vocab weight matrix ONCE per pair.
         ce_backend = getattr(self.cfg, "ce_backend", "auto")
@@ -757,7 +897,7 @@ class LoopedTransformer(BaseFactorizedLM):
 def convert_state_dict_to_fused(
     state_dict: dict[str, torch.Tensor],
 ) -> dict[str, torch.Tensor]:
-    """Convert legacy unfused (q/k/v_proj, gate/up_proj) state_dict to fused format.
+    """Convert legacy unfused (q/k/v_proj, gate/up_proj, 8-table engram) state_dict to fused format.
 
     Returns a new dict without mutating the input. Already-fused dicts are returned unchanged.
     """
@@ -776,6 +916,22 @@ def convert_state_dict_to_fused(
             gu_k = prefix + "gate_up_proj.weight"
             if gu_k not in out and uk in out:
                 out[gu_k] = torch.cat((out.pop(k), out.pop(uk)), dim=0)
+
+    # Fuse legacy 8-table Engram embeddings (tables_2gram.*, tables_3gram.*) -> table.weight
+    if "engram_table.table.weight" not in out:
+        t2_keys = sorted(
+            (k for k in out if k.startswith("engram_table.tables_2gram.") and k.endswith(".weight")),
+            key=lambda s: int(s.split(".")[2]),
+        )
+        t3_keys = sorted(
+            (k for k in out if k.startswith("engram_table.tables_3gram.") and k.endswith(".weight")),
+            key=lambda s: int(s.split(".")[2]),
+        )
+        legacy_eng = t2_keys + t3_keys
+        if legacy_eng:
+            out["engram_table.table.weight"] = torch.cat(
+                [out.pop(k) for k in legacy_eng], dim=0
+            )
     return out
 
 
@@ -783,7 +939,7 @@ def convert_state_dict_to_unfused(
     state_dict: dict[str, torch.Tensor],
     cfg: ModelConfig,
 ) -> dict[str, torch.Tensor]:
-    """Export a fused (qkv_proj, gate_up_proj) state_dict back to legacy unfused format."""
+    """Export a fused (qkv_proj, gate_up_proj, single-table engram) state_dict back to legacy unfused format."""
     q_dim = cfg.n_heads * cfg.head_dim
     kv_dim = cfg.n_kv_heads * cfg.head_dim
     d_ff = cfg.d_ff
@@ -802,6 +958,16 @@ def convert_state_dict_to_unfused(
             w_g, w_u = w_gu.split((d_ff, d_ff), dim=0)
             out[prefix + "gate_proj.weight"] = w_g.contiguous()
             out[prefix + "up_proj.weight"] = w_u.contiguous()
+
+    if "engram_table.table.weight" in out and cfg.use_engram:
+        w_tbl = out.pop("engram_table.table.weight")
+        sizes = list(cfg.engram_2gram_primes) + list(cfg.engram_3gram_primes)
+        chunks = w_tbl.split(sizes, dim=0)
+        n2 = len(cfg.engram_2gram_primes)
+        for i in range(n2):
+            out[f"engram_table.tables_2gram.{i}.weight"] = chunks[i].contiguous()
+        for j in range(len(cfg.engram_3gram_primes)):
+            out[f"engram_table.tables_3gram.{j}.weight"] = chunks[n2 + j].contiguous()
     return out
 
 

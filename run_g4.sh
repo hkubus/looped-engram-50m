@@ -25,6 +25,14 @@ KD_TOKENS="${KD_TOKENS:-2000000000}"
 SFT_TOKENS="${SFT_TOKENS:-200000000}"
 PRETRAIN_BS="${PRETRAIN_BS:-64}"
 PRETRAIN_GA="${PRETRAIN_GA:-2}"
+KD_BS="${KD_BS:-8}"
+KD_GA="${KD_GA:-8}"
+KD_CKPT_MODE="${KD_CKPT_MODE:-mlp}"
+KD_CE_CHUNK_SIZE="${KD_CE_CHUNK_SIZE:-2048}"
+SFT_BS="${SFT_BS:-32}"
+SFT_GA="${SFT_GA:-2}"
+SFT_CKPT_MODE="${SFT_CKPT_MODE:-none}"
+SFT_CE_CHUNK_SIZE="${SFT_CE_CHUNK_SIZE:-16384}"
 CKPT_MODE="${CKPT_MODE:-none}"
 COMPILE_MODE="${COMPILE_MODE:-default}"
 CE_BACKEND="${CE_BACKEND:-triton}"
@@ -364,15 +372,18 @@ if [[ "$SKIP_KD" -eq 0 ]]; then
     --alpha 0.7 \
     --max-tokens "$KD_TOKENS" \
     --seq-len 2048 \
-    --batch-size 4 \
-    --grad-accum 16 \
+    --batch-size "$KD_BS" \
+    --grad-accum "$KD_GA" \
     --dtype bf16 \
-    --grad-checkpoint \
-    --ce-chunk-size 1024 \
+    --grad-checkpoint-mode "$KD_CKPT_MODE" \
+    --compile-mode "$COMPILE_MODE" \
+    --ce-backend "$CE_BACKEND" \
+    --ce-chunk-size "$KD_CE_CHUNK_SIZE" \
     --eval-every 250 \
     --save-every 250 \
     --keep-last-ckpts 3 \
     --resume auto \
+    "${FP8_ARGS[@]}" \
     "${DATA_ARGS[@]}" \
     "${BACKUP_ARGS[@]}"
 fi
@@ -394,14 +405,17 @@ if [[ "$SKIP_SFT" -eq 0 ]]; then
     --lr 5e-5 \
     --max-tokens "$SFT_TOKENS" \
     --seq-len 2048 \
-    --batch-size 8 \
-    --grad-accum 8 \
+    --batch-size "$SFT_BS" \
+    --grad-accum "$SFT_GA" \
     --dtype bf16 \
-    --grad-checkpoint \
-    --ce-chunk-size 1024 \
+    --grad-checkpoint-mode "$SFT_CKPT_MODE" \
+    --compile-mode "$COMPILE_MODE" \
+    --ce-backend "$CE_BACKEND" \
+    --ce-chunk-size "$SFT_CE_CHUNK_SIZE" \
     --save-every 200 \
     --keep-last-ckpts 3 \
     --resume auto \
+    "${FP8_ARGS[@]}" \
     "${BACKUP_ARGS[@]}"
 fi
 
