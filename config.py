@@ -34,6 +34,8 @@ class ModelConfig:
     rope_theta: float = 100_000.0
     norm_eps: float = 1e-6
     ce_chunk_size: int = 1024
+    ce_backend: str = "auto"
+    sdpa_backend: str = "auto"
 
     # Architecture topology
     is_looped: bool = True

@@ -42,12 +42,14 @@ class RMSNorm(nn.Module):
     def forward(
         self, x: torch.Tensor, scale: Optional[torch.Tensor] = None
     ) -> torch.Tensor:
-        x_f = x.float()
-        inv_rms = torch.rsqrt(x_f.pow(2).mean(dim=-1, keepdim=True) + self.eps)
-        y = (x_f * inv_rms).to(x.dtype) * self.weight
-        if scale is not None:
-            y = y * scale.to(dtype=y.dtype)
-        return y
+        w = self.weight if scale is None else (self.weight * scale)
+        if w.dtype != x.dtype:
+            w = w.to(dtype=x.dtype)
+        # Disable autocast around F.rms_norm so AutocastCUDA does not upcast bf16
+        # activations to fp32; F.rms_norm already accumulates variance/rsqrt in fp32
+        # internally and dispatches to the fused CUDA kernel when input/weight dtypes match.
+        with torch.amp.autocast(device_type=x.device.type, enabled=False):
+            return F.rms_norm(x, (w.shape[0],), w, self.eps)
 
 
 class RotaryEmbedding(nn.Module):
@@ -62,8 +64,10 @@ class RotaryEmbedding(nn.Module):
     def _build_cache(self, seq_len: int) -> None:
         t = torch.arange(seq_len, device=self.inv_freq.device, dtype=torch.float32)
         freqs = torch.outer(t, self.inv_freq)  # (T, head_dim // 2)
-        cos = freqs.cos()[None, None, :, :]  # (1, 1, T, head_dim // 2)
-        sin = freqs.sin()[None, None, :, :]
+        # BTHD broadcast layout (1, T, 1, head_dim // 2) so RoPE runs before transpose(1, 2)
+        # and Q/K/V enter SDPA with identical BTHD-transposed strides.
+        cos = freqs.cos()[None, :, None, :]
+        sin = freqs.sin()[None, :, None, :]
         self.register_buffer("cos_cached", cos, persistent=False)
         self.register_buffer("sin_cached", sin, persistent=False)
         self._cached_len = seq_len
@@ -72,24 +76,51 @@ class RotaryEmbedding(nn.Module):
         if seq_len > self._cached_len:
             self._build_cache(seq_len)
         return (
-            self.cos_cached[:, :, :seq_len, :].to(dtype=dtype),
-            self.sin_cached[:, :, :seq_len, :].to(dtype=dtype),
+            self.cos_cached[:, :seq_len, :, :].to(dtype=dtype),
+            self.sin_cached[:, :seq_len, :, :].to(dtype=dtype),
         )
 
 
 def apply_rope(
     x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor
 ) -> torch.Tensor:
-    """Apply rotary position embedding to x of shape (B, H, T, D)."""
-    x1 = x[..., 0::2]
-    x2 = x[..., 1::2]
+    """Apply rotary position embedding to x of shape (..., D) with broadcastable cos/sin."""
+    x_pair = x.unflatten(-1, (-1, 2))
+    x1, x2 = x_pair.unbind(-1)
     out1 = x1 * cos - x2 * sin
     out2 = x1 * sin + x2 * cos
     return torch.stack((out1, out2), dim=-1).flatten(-2)
 
 
+def _run_sdpa(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    enable_gqa: bool,
+    sdpa_backend: str = "auto",
+) -> torch.Tensor:
+    if sdpa_backend == "auto" or not q.is_cuda:
+        return F.scaled_dot_product_attention(
+            q, k, v, is_causal=True, enable_gqa=enable_gqa
+        )
+    from torch.nn.attention import SDPBackend, sdpa_kernel
+
+    backend_map = {
+        "cudnn": [SDPBackend.CUDNN_ATTENTION],
+        "flash": [SDPBackend.FLASH_ATTENTION],
+        "efficient": [SDPBackend.EFFICIENT_ATTENTION],
+        "math": [SDPBackend.MATH],
+    }
+    if sdpa_backend not in backend_map:
+        raise ValueError(f"Unknown sdpa_backend {sdpa_backend!r}")
+    with sdpa_kernel(backend_map[sdpa_backend]):
+        return F.scaled_dot_product_attention(
+            q, k, v, is_causal=True, enable_gqa=enable_gqa
+        )
+
+
 class GQAAttention(nn.Module):
-    """Grouped-Query Attention with QK-Norm and RoPE."""
+    """Grouped-Query Attention with QK-Norm, RoPE, and native SDPA GQA."""
 
     def __init__(self, cfg: ModelConfig) -> None:
         super().__init__()
@@ -98,6 +129,7 @@ class GQAAttention(nn.Module):
         self.n_kv_heads = cfg.n_kv_heads
         self.head_dim = cfg.head_dim
         self.n_rep = self.n_heads // self.n_kv_heads
+        self.sdpa_backend = getattr(cfg, "sdpa_backend", "auto")
 
         self.q_proj = nn.Linear(self.dim, self.n_heads * self.head_dim, bias=False)
         self.k_proj = nn.Linear(self.dim, self.n_kv_heads * self.head_dim, bias=False)
@@ -115,20 +147,15 @@ class GQAAttention(nn.Module):
         k = self.k_proj(x).view(B, T, self.n_kv_heads, self.head_dim)
         v = self.v_proj(x).view(B, T, self.n_kv_heads, self.head_dim)
 
-        q = self.q_norm(q).transpose(1, 2)  # (B, H, T, D)
-        k = self.k_norm(k).transpose(1, 2)  # (B, H_kv, T, D)
-        v = v.transpose(1, 2)  # (B, H_kv, T, D)
+        # Apply QK-Norm and RoPE in (B, T, H, D) layout, then transpose to (B, H, T, D)
+        # so Q, K, and V share identical BTHD-transposed strides for cuDNN/Flash SDPA.
+        q = apply_rope(self.q_norm(q), cos, sin).transpose(1, 2)
+        k = apply_rope(self.k_norm(k), cos, sin).transpose(1, 2)
+        v = v.transpose(1, 2)
 
-        q = apply_rope(q, cos, sin)
-        k = apply_rope(k, cos, sin)
-
-        if self.n_rep > 1:
-            k = k[:, :, None, :, :].expand(B, self.n_kv_heads, self.n_rep, T, self.head_dim)
-            k = k.reshape(B, self.n_heads, T, self.head_dim)
-            v = v[:, :, None, :, :].expand(B, self.n_kv_heads, self.n_rep, T, self.head_dim)
-            v = v.reshape(B, self.n_heads, T, self.head_dim)
-
-        out = F.scaled_dot_product_attention(q, k, v, is_causal=True)
+        out = _run_sdpa(
+            q, k, v, enable_gqa=(self.n_rep > 1), sdpa_backend=self.sdpa_backend
+        )
         out = out.transpose(1, 2).contiguous().view(B, T, self.dim)
         return self.o_proj(out)
 
@@ -152,6 +179,11 @@ class TransformerBlock(nn.Module):
         self.ffn_norm = RMSNorm(cfg.dim, eps=cfg.norm_eps)
         self.ffn = SwiGLU(cfg.dim, cfg.d_ff)
 
+    def _ffn_residual(
+        self, x: torch.Tensor, ffn_scale: Optional[torch.Tensor]
+    ) -> torch.Tensor:
+        return self.ffn(self.ffn_norm(x, scale=ffn_scale))
+
     def forward(
         self,
         x: torch.Tensor,
@@ -159,9 +191,13 @@ class TransformerBlock(nn.Module):
         sin: torch.Tensor,
         attn_scale: Optional[torch.Tensor] = None,
         ffn_scale: Optional[torch.Tensor] = None,
+        checkpoint_mlp: bool = False,
     ) -> torch.Tensor:
         x = x + self.attn(self.attn_norm(x, scale=attn_scale), cos, sin)
-        x = x + self.ffn(self.ffn_norm(x, scale=ffn_scale))
+        if checkpoint_mlp and self.training:
+            x = x + checkpoint(self._ffn_residual, x, ffn_scale, use_reentrant=False)
+        else:
+            x = x + self.ffn(self.ffn_norm(x, scale=ffn_scale))
         return x
 
 
@@ -170,6 +206,7 @@ class PreludeGate(nn.Module):
 
     def __init__(self, dim: int, norm_eps: float = 1e-6, init_std: float = 0.02) -> None:
         super().__init__()
+        self.dim = dim
         self.h_norm = RMSNorm(dim, eps=norm_eps)
         self.p_norm = RMSNorm(dim, eps=norm_eps)
         self.gate_proj = nn.Linear(2 * dim, dim, bias=True)
@@ -178,20 +215,49 @@ class PreludeGate(nn.Module):
         # while still allowing strong prelude injection.
         nn.init.constant_(self.gate_proj.bias, -1.0)
 
-    def forward(self, h: torch.Tensor, h_prelude: torch.Tensor) -> torch.Tensor:
-        g = torch.sigmoid(
-            self.gate_proj(torch.cat([self.h_norm(h), self.p_norm(h_prelude)], dim=-1))
-        )
+    def precompute_prelude(
+        self, h_prelude: torch.Tensor
+    ) -> tuple[torch.Tensor, Optional[torch.Tensor]]:
+        """Precompute p_norm(h_prelude) and optional split linear projection once per sequence."""
+        p_n = self.p_norm(h_prelude)
+        if type(self.gate_proj) is nn.Linear:
+            p_logit = F.linear(
+                p_n, self.gate_proj.weight[:, self.dim :], self.gate_proj.bias
+            )
+            return p_n, p_logit
+        return p_n, None
+
+    def forward_with_prelude(
+        self,
+        h: torch.Tensor,
+        h_prelude: torch.Tensor,
+        p_normed: torch.Tensor,
+        p_logit: Optional[torch.Tensor] = None,
+    ) -> torch.Tensor:
+        h_n = self.h_norm(h)
+        if p_logit is not None and type(self.gate_proj) is nn.Linear:
+            g = torch.sigmoid(
+                F.linear(h_n, self.gate_proj.weight[:, : self.dim]) + p_logit
+            )
+        else:
+            g = torch.sigmoid(self.gate_proj(torch.cat([h_n, p_normed], dim=-1)))
         return (1.0 - g) * h + g * h_prelude
+
+    def forward(self, h: torch.Tensor, h_prelude: torch.Tensor) -> torch.Tensor:
+        p_n, p_logit = self.precompute_prelude(h_prelude)
+        return self.forward_with_prelude(h, h_prelude, p_n, p_logit)
 
 
 class BaseFactorizedLM(nn.Module):
     """Shared factorized tied input/output embeddings and RoPE utilities."""
 
+    VALID_CKPT_MODES = ("none", "mlp", "every2", "full")
+
     def __init__(self, cfg: ModelConfig) -> None:
         super().__init__()
         self.cfg = cfg
         self.grad_checkpoint = False
+        self.grad_checkpoint_mode = "none"
 
         self.tok_emb = nn.Embedding(cfg.vocab_size, cfg.d_emb)
         self.emb_proj_in = nn.Linear(cfg.d_emb, cfg.dim, bias=False)
@@ -231,7 +297,11 @@ class BaseFactorizedLM(nn.Module):
         h_emb = self.project_emb(h)
         cs = self.cfg.ce_chunk_size if chunk_size is None else int(chunk_size)
         return chunked_linear_cross_entropy(
-            h_emb, self.tok_emb.weight, targets, chunk_size=cs
+            h_emb,
+            self.tok_emb.weight,
+            targets,
+            chunk_size=cs,
+            backend=getattr(self.cfg, "ce_backend", "auto"),
         )
 
     @staticmethod
@@ -246,8 +316,24 @@ class BaseFactorizedLM(nn.Module):
         valid_count = (flat_targets != -100).sum()
         return loss_sum / valid_count.clamp(min=1).to(dtype=loss_sum.dtype)
 
-    def set_grad_checkpointing(self, enabled: bool) -> None:
-        self.grad_checkpoint = bool(enabled)
+    def set_grad_checkpointing(self, enabled: bool | str) -> None:
+        if isinstance(enabled, str):
+            mode = enabled.lower()
+            if mode not in self.VALID_CKPT_MODES:
+                raise ValueError(
+                    f"Unknown grad_checkpoint_mode {enabled!r}. Expected one of {self.VALID_CKPT_MODES}."
+                )
+            self.grad_checkpoint_mode = mode
+            self.grad_checkpoint = mode != "none"
+        else:
+            self.grad_checkpoint = bool(enabled)
+            self.grad_checkpoint_mode = "full" if self.grad_checkpoint else "none"
+
+    def set_sdpa_backend(self, backend: str) -> None:
+        self.cfg.sdpa_backend = backend
+        for mod in self.modules():
+            if isinstance(mod, GQAAttention):
+                mod.sdpa_backend = backend
 
     def _run_block(
         self,
@@ -257,11 +343,23 @@ class BaseFactorizedLM(nn.Module):
         sin: torch.Tensor,
         attn_scale: Optional[torch.Tensor] = None,
         ffn_scale: Optional[torch.Tensor] = None,
+        block_idx: int = 0,
     ) -> torch.Tensor:
-        if self.grad_checkpoint and self.training:
-            return checkpoint(
-                block, x, cos, sin, attn_scale, ffn_scale, use_reentrant=False
-            )
+        mode = self.grad_checkpoint_mode
+        if self.training and mode != "none":
+            if mode == "full" or (mode == "every2" and (block_idx % 2 == 1)):
+                return checkpoint(
+                    block, x, cos, sin, attn_scale, ffn_scale, use_reentrant=False
+                )
+            if mode == "mlp":
+                return block(
+                    x,
+                    cos,
+                    sin,
+                    attn_scale=attn_scale,
+                    ffn_scale=ffn_scale,
+                    checkpoint_mlp=True,
+                )
         return block(x, cos, sin, attn_scale=attn_scale, ffn_scale=ffn_scale)
 
 
@@ -285,8 +383,8 @@ class PlainTransformer(BaseFactorizedLM):
         h = self.embed_tokens(input_ids)
         cos, sin = self.rope(T, h.dtype)
 
-        for layer in self.layers:
-            h = self._run_block(layer, h, cos, sin)
+        for l_idx, layer in enumerate(self.layers):
+            h = self._run_block(layer, h, cos, sin, block_idx=l_idx)
 
         if return_logits is None:
             return_logits = (targets is None) and (not return_exit_hiddens)
@@ -298,7 +396,11 @@ class PlainTransformer(BaseFactorizedLM):
                 loss = self._ce_loss(logits, targets)
             else:
                 loss = chunked_linear_cross_entropy(
-                    h_emb, self.tok_emb.weight, targets, chunk_size=self.cfg.ce_chunk_size
+                    h_emb,
+                    self.tok_emb.weight,
+                    targets,
+                    chunk_size=self.cfg.ce_chunk_size,
+                    backend=getattr(self.cfg, "ce_backend", "auto"),
                 )
         else:
             loss = None
@@ -394,8 +496,8 @@ class LoopedTransformer(BaseFactorizedLM):
     def _run_coda(
         self, h: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor
     ) -> torch.Tensor:
-        for layer in self.coda:
-            h = self._run_block(layer, h, cos, sin)
+        for l_idx, layer in enumerate(self.coda):
+            h = self._run_block(layer, h, cos, sin, block_idx=l_idx)
         return h
 
     def forward(
@@ -419,17 +521,23 @@ class LoopedTransformer(BaseFactorizedLM):
         h = self.embed_tokens(input_ids)
         cos, sin = self.rope(T, h.dtype)
 
-        # Engram O(1) lookup performed once per sequence.
-        engram = self.engram_table(input_ids) if self.use_engram else None
+        # Engram O(1) lookup performed once per sequence, cast to h.dtype once.
+        engram = self.engram_table(input_ids).to(dtype=h.dtype) if self.use_engram else None
 
         # Prelude
-        for layer in self.prelude:
-            h = self._run_block(layer, h, cos, sin)
+        for l_idx, layer in enumerate(self.prelude):
+            h = self._run_block(layer, h, cos, sin, block_idx=l_idx)
 
         if self.use_engram and self.engram_post_prelude is not None:
             h = self.engram_post_prelude(h, engram)
 
         h_prelude = h
+        p_normed, p_logit = self.prelude_gate.precompute_prelude(h_prelude)
+        if self.use_engram and self.engram_core_gate is not None:
+            core_k_n, core_v = self.engram_core_gate.precompute_kv(engram, dtype=h.dtype)
+        else:
+            core_k_n, core_v = None, None
+
         exit_weights = self._get_exit_weights(R) if targets is not None else None
         total_loss: Optional[torch.Tensor] = None
         final_loss: Optional[torch.Tensor] = None
@@ -444,22 +552,34 @@ class LoopedTransformer(BaseFactorizedLM):
             else self.cfg.default_num_loops
         )
 
+        block_counter = 0
         for r in range(R):
             r_idx = min(r, max_trained - 1, self.cfg.max_loops - 1)
             step_vec = self.loop_step_emb.weight[r_idx].to(dtype=h.dtype)
             # Inject loop-step embedding, then Huginn-style gated prelude input injection.
-            h = self.prelude_gate(h + step_vec, h_prelude)
+            h = self.prelude_gate.forward_with_prelude(
+                h + step_vec, h_prelude, p_normed, p_logit
+            )
 
             for l_idx, layer in enumerate(self.core):
                 attn_s = self.loop_attn_scales[r_idx, l_idx]
                 ffn_s = self.loop_ffn_scales[r_idx, l_idx]
-                h = self._run_block(layer, h, cos, sin, attn_scale=attn_s, ffn_scale=ffn_s)
+                h = self._run_block(
+                    layer,
+                    h,
+                    cos,
+                    sin,
+                    attn_scale=attn_s,
+                    ffn_scale=ffn_s,
+                    block_idx=block_counter,
+                )
+                block_counter += 1
                 if (
-                    self.use_engram
+                    core_k_n is not None
                     and self.engram_core_gate is not None
                     and l_idx == core_inject_idx
                 ):
-                    h = self.engram_core_gate(h, engram)
+                    h = self.engram_core_gate.forward_with_kv(h, core_k_n, core_v)
 
             # Deep supervision control:
             #   - full: CE at every loop exit with geometric ramp exit_weights
@@ -502,6 +622,7 @@ class LoopedTransformer(BaseFactorizedLM):
                                 self.tok_emb.weight,
                                 targets,
                                 chunk_size=self.cfg.ce_chunk_size,
+                                backend=getattr(self.cfg, "ce_backend", "auto"),
                             )
                         total_loss = (w_r * loss_r) if total_loss is None else (total_loss + w_r * loss_r)
                         exit_losses.append(loss_r.detach())

@@ -25,6 +25,7 @@ import torch.nn as nn
 
 from config import ModelConfig, QWEN_TOKENIZER_NAME, get_preset_config
 from data import BinShardStream, parse_source_weights
+from fp8_utils import apply_fp8_training
 from losses import chunked_topk_kd_loss
 from model import build_model, count_parameters
 from optim import build_optimizer
@@ -219,7 +220,34 @@ def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
     # Precision & runtime
     p.add_argument("--dtype", type=str, default="bf16", choices=["bf16", "fp16", "fp32"])
     p.add_argument("--no-compile", action="store_true")
+    p.add_argument(
+        "--compile-mode",
+        type=str,
+        default="default",
+        choices=["default", "reduce-overhead", "max-autotune", "max-autotune-no-cudagraphs"],
+    )
+    p.add_argument("--compile-optimizer", action="store_true")
     p.add_argument("--grad-checkpoint", action="store_true")
+    p.add_argument(
+        "--grad-checkpoint-mode",
+        type=str,
+        default="none",
+        choices=["none", "mlp", "every2", "full"],
+    )
+    p.add_argument(
+        "--ce-backend",
+        type=str,
+        default="auto",
+        choices=["auto", "triton", "cce", "cce_torch_compile", "chunked", "liger"],
+    )
+    p.add_argument(
+        "--sdpa-backend",
+        type=str,
+        default="auto",
+        choices=["auto", "cudnn", "flash", "efficient", "math"],
+    )
+    p.add_argument("--fp8", action="store_true")
+    p.add_argument("--fp8-recipe", type=str, default="tensorwise", choices=["tensorwise", "rowwise"])
     p.add_argument("--device", type=str, default="auto", choices=["auto", "cuda", "cpu"])
 
     # Data & checkpointing
@@ -260,6 +288,10 @@ def train_kd(
         device = torch.device(args.device)
 
     use_cuda = device.type == "cuda"
+    if use_cuda:
+        torch.set_float32_matmul_precision("high")
+        torch.backends.cuda.matmul.allow_tf32 = True
+        torch.backends.cudnn.allow_tf32 = True
     if use_cuda and args.dtype == "bf16":
         amp_dtype = torch.bfloat16
     elif use_cuda and args.dtype == "fp16":
@@ -287,16 +319,24 @@ def train_kd(
     if resume_payload is not None:
         cfg = ModelConfig.from_dict(resume_payload["config"])
         cfg.ce_chunk_size = args.ce_chunk_size
+        cfg.ce_backend = args.ce_backend
+        cfg.sdpa_backend = args.sdpa_backend
         student = build_model(cfg, load_canon_from_tokenizer=False)
         student.load_state_dict(resume_payload["model_state_dict"], strict=True)
     elif args.student_ckpt:
         ckpt_payload = torch.load(Path(args.student_ckpt), map_location="cpu", weights_only=False)
         cfg = ModelConfig.from_dict(ckpt_payload["config"])
         cfg.ce_chunk_size = args.ce_chunk_size
+        cfg.ce_backend = args.ce_backend
+        cfg.sdpa_backend = args.sdpa_backend
         student = build_model(cfg, load_canon_from_tokenizer=False)
         student.load_state_dict(ckpt_payload["model_state_dict"], strict=True)
     else:
-        ov: dict[str, Any] = {"ce_chunk_size": args.ce_chunk_size}
+        ov: dict[str, Any] = {
+            "ce_chunk_size": args.ce_chunk_size,
+            "ce_backend": args.ce_backend,
+            "sdpa_backend": args.sdpa_backend,
+        }
         if args.small_engram_for_test:
             ov["engram_2gram_primes"] = (1009, 1013, 1019, 1021)
             ov["engram_3gram_primes"] = (2003, 2011, 2017, 2027)
@@ -305,9 +345,19 @@ def train_kd(
         cfg = get_preset_config(args.variant, **ov)
         student = build_model(cfg, load_canon_from_tokenizer=(not args.synthetic))
 
-    if args.grad_checkpoint:
-        student.set_grad_checkpointing(True)
+    ckpt_mode = args.grad_checkpoint_mode
+    if args.grad_checkpoint and ckpt_mode == "none":
+        ckpt_mode = "full"
+    student.set_grad_checkpointing(ckpt_mode)
+    student.set_sdpa_backend(args.sdpa_backend)
     student.to(device)
+    if args.fp8:
+        fp8_stats = apply_fp8_training(student, recipe=args.fp8_recipe)
+        print(
+            f"[kd-fp8] recipe={args.fp8_recipe} converted={fp8_stats['converted']} "
+            f"skipped={fp8_stats['skipped']}",
+            flush=True,
+        )
     param_counts = count_parameters(student)
 
     if teacher_model is None:
@@ -328,6 +378,7 @@ def train_kd(
         engram_weight_decay=args.engram_wd,
         muon_momentum=args.muon_momentum,
         use_fused_adamw=use_cuda,
+        compile_muon_ns=args.compile_optimizer,
     )
 
     start_step = 0
@@ -354,7 +405,10 @@ def train_kd(
                 torch.cuda.set_rng_state_all(rng_state["cuda"])
 
     if use_cuda and not args.no_compile:
-        student = torch.compile(student)
+        torch._dynamo.config.cache_size_limit = max(
+            torch._dynamo.config.cache_size_limit, 16
+        )
+        student = torch.compile(student, mode=args.compile_mode)
 
     tokens_per_step = args.batch_size * args.grad_accum * args.seq_len
     total_steps = (
@@ -371,12 +425,14 @@ def train_kd(
             seq_len=args.seq_len,
             batch_size=args.batch_size,
             seed=args.seed,
+            pin_memory=use_cuda,
         )
         val_stream = SyntheticTokenStream(
             vocab_size=cfg.vocab_size,
             seq_len=args.seq_len,
             batch_size=args.batch_size,
             seed=args.seed + 999,
+            pin_memory=use_cuda,
         )
         val_batches = [val_stream.next_batch() for _ in range(args.val_batches)]
     elif args.data_path:
@@ -389,6 +445,7 @@ def train_kd(
             val_batches=args.val_batches,
             source_weights=src_weights or None,
             prefetch_batches=args.prefetch_batches,
+            pin_memory=use_cuda,
         )
         if resume_payload is not None and "data_state" in resume_payload:
             train_stream.load_state_dict(resume_payload["data_state"])

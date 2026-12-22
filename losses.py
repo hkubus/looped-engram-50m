@@ -23,6 +23,8 @@ try:
 except Exception:
     _cce_linear_ce = None
 
+from triton_ce import has_triton_ce, triton_linear_cross_entropy
+
 
 def has_liger_kernel() -> bool:
     return _liger_flce is not None
@@ -30,6 +32,11 @@ def has_liger_kernel() -> bool:
 
 def has_cut_cross_entropy() -> bool:
     return _cce_linear_ce is not None
+
+
+def _should_use_triton_ce(x: torch.Tensor, weight: torch.Tensor) -> bool:
+    """Use specialized Blackwell D<=256 fused Triton Linear-CE on CUDA when Triton is installed."""
+    return has_triton_ce() and x.is_cuda and weight.shape[1] <= 256
 
 
 def _matmul_dtype(x: torch.Tensor, weight: torch.Tensor) -> torch.dtype:
@@ -197,6 +204,7 @@ def chunked_linear_cross_entropy(
     use_liger: bool = True,
     use_cce: bool = True,
     cce_impl: str = "torch_compile",
+    backend: str = "auto",
 ) -> torch.Tensor:
     """Compute exact cross-entropy from pre-projection embeddings without full [N, V] logits.
 
@@ -209,12 +217,48 @@ def chunked_linear_cross_entropy(
         use_liger: Use liger_kernel fused linear CE when available on CUDA.
         use_cce: Use Apple's cut-cross-entropy when available on CUDA (bf16/fp16).
         cce_impl: CCE backend implementation (default 'torch_compile').
+        backend: Explicit backend override ('auto'|'triton'|'cce'|'cce_torch_compile'|'chunked'|'liger').
 
     Returns:
         Scalar mean cross-entropy loss over non-ignored tokens.
     """
     x = hidden_emb.reshape(-1, hidden_emb.shape[-1])
     t = targets.reshape(-1)
+    mode = backend.lower()
+
+    if mode == "triton":
+        return triton_linear_cross_entropy(x, weight, t, ignore_index=int(ignore_index))
+    if mode == "chunked":
+        cs = int(chunk_size) if chunk_size > 0 else x.shape[0]
+        return _ChunkedLinearCEFunction.apply(x, weight, t, cs, int(ignore_index))
+    if mode == "liger":
+        if _liger_flce is None or not x.is_cuda:
+            raise RuntimeError("ce_backend='liger' requires liger_kernel on CUDA")
+        return _liger_flce(
+            weight=weight,
+            input=x.contiguous(),
+            target=t.contiguous(),
+            ignore_index=ignore_index,
+        )
+    if mode in ("cce", "cce_torch_compile"):
+        if _cce_linear_ce is None or not x.is_cuda:
+            raise RuntimeError(f"ce_backend={mode!r} requires cut_cross_entropy on CUDA")
+        impl = "cce" if mode == "cce" else "torch_compile"
+        return _chunked_cut_cross_entropy(
+            x,
+            weight,
+            t,
+            chunk_size=int(chunk_size),
+            ignore_index=int(ignore_index),
+            impl=impl,
+        )
+    if mode != "auto":
+        raise ValueError(
+            f"Unknown ce_backend {backend!r}. Expected auto|triton|cce|cce_torch_compile|chunked|liger."
+        )
+
+    if _should_use_triton_ce(x, weight):
+        return triton_linear_cross_entropy(x, weight, t, ignore_index=int(ignore_index))
 
     if _should_use_liger(x, weight, use_liger):
         # Liger expects (N, D), weight (V, D), target (N,)

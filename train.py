@@ -30,6 +30,7 @@ import torch.nn as nn
 
 from config import ModelConfig, get_preset_config
 from data import BinShardStream, parse_source_weights
+from fp8_utils import apply_fp8_training
 from model import build_model, count_parameters
 from optim import build_optimizer
 from tokenizer_utils import load_qwen_tokenizer
@@ -102,10 +103,12 @@ class SyntheticTokenStream:
         seq_len: int,
         batch_size: int,
         seed: int = 42,
+        pin_memory: bool = False,
     ) -> None:
         self.vocab_size = vocab_size
         self.seq_len = seq_len
         self.batch_size = batch_size
+        self.pin_memory = bool(pin_memory)
         self.gen = torch.Generator().manual_seed(seed)
 
     def next_batch(self) -> tuple[torch.Tensor, torch.Tensor]:
@@ -113,7 +116,12 @@ class SyntheticTokenStream:
         tokens = torch.randint(
             0, self.vocab_size, (self.batch_size, self.seq_len + 1), generator=self.gen
         )
-        return tokens[:, :-1].contiguous(), tokens[:, 1:].contiguous()
+        x = tokens[:, :-1].contiguous()
+        y = tokens[:, 1:].contiguous()
+        if self.pin_memory and torch.cuda.is_available():
+            x = x.pin_memory()
+            y = y.pin_memory()
+        return x, y
 
 
 class FineWebEduStream:
@@ -366,8 +374,45 @@ def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
     # Precision & performance
     p.add_argument("--dtype", type=str, default="bf16", choices=["bf16", "fp16", "fp32"])
     p.add_argument("--no-compile", action="store_true", help="Disable torch.compile")
-    p.add_argument("--grad-checkpoint", action="store_true", help="Enable gradient checkpointing")
+    p.add_argument(
+        "--compile-mode",
+        type=str,
+        default="default",
+        choices=["default", "reduce-overhead", "max-autotune", "max-autotune-no-cudagraphs"],
+        help="torch.compile optimization mode on CUDA",
+    )
+    p.add_argument("--compile-optimizer", action="store_true", help="Compile batched Muon Newton-Schulz on CUDA")
+    p.add_argument("--grad-checkpoint", action="store_true", help="Enable full gradient checkpointing")
+    p.add_argument(
+        "--grad-checkpoint-mode",
+        type=str,
+        default="none",
+        choices=["none", "mlp", "every2", "full"],
+        help="Selective activation checkpointing mode (none|mlp|every2|full)",
+    )
     p.add_argument("--ce-chunk-size", type=int, default=1024, help="Chunk size for linear CE loss")
+    p.add_argument(
+        "--ce-backend",
+        type=str,
+        default="auto",
+        choices=["auto", "triton", "cce", "cce_torch_compile", "chunked", "liger"],
+        help="Linear cross-entropy backend (auto prefers specialized D<=256 Triton kernel on CUDA)",
+    )
+    p.add_argument(
+        "--sdpa-backend",
+        type=str,
+        default="auto",
+        choices=["auto", "cudnn", "flash", "efficient", "math"],
+        help="SDPA kernel backend hint on CUDA",
+    )
+    p.add_argument("--fp8", action="store_true", help="Enable Blackwell FP8 linear training via torchao.float8")
+    p.add_argument(
+        "--fp8-recipe",
+        type=str,
+        default="tensorwise",
+        choices=["tensorwise", "rowwise"],
+        help="torchao Float8LinearConfig recipe when --fp8 is enabled",
+    )
     p.add_argument(
         "--deep-supervision",
         type=str,
@@ -425,6 +470,10 @@ def train(args: argparse.Namespace) -> dict:
         device = torch.device(args.device)
 
     use_cuda = device.type == "cuda"
+    if use_cuda:
+        torch.set_float32_matmul_precision("high")
+        torch.backends.cuda.matmul.allow_tf32 = True
+        torch.backends.cudnn.allow_tf32 = True
     if use_cuda and args.dtype == "bf16":
         amp_dtype = torch.bfloat16
     elif use_cuda and args.dtype == "fp16":
@@ -443,6 +492,8 @@ def train(args: argparse.Namespace) -> dict:
     overrides: dict[str, Any] = {
         "engram_dropout": args.engram_dropout,
         "ce_chunk_size": args.ce_chunk_size,
+        "ce_backend": args.ce_backend,
+        "sdpa_backend": args.sdpa_backend,
     }
     if args.num_loops > 0:
         overrides["default_num_loops"] = args.num_loops
@@ -458,6 +509,8 @@ def train(args: argparse.Namespace) -> dict:
         resume_payload = torch.load(resume_path, map_location="cpu", weights_only=False)
         cfg = ModelConfig.from_dict(resume_payload["config"])
         cfg.ce_chunk_size = args.ce_chunk_size
+        cfg.ce_backend = args.ce_backend
+        cfg.sdpa_backend = args.sdpa_backend
     else:
         cfg = get_preset_config(args.variant, **overrides)
 
@@ -465,9 +518,19 @@ def train(args: argparse.Namespace) -> dict:
     model = build_model(cfg, load_canon_from_tokenizer=load_canon)
     if resume_payload is not None:
         model.load_state_dict(resume_payload["model_state_dict"], strict=True)
-    if args.grad_checkpoint:
-        model.set_grad_checkpointing(True)
+    ckpt_mode = args.grad_checkpoint_mode
+    if args.grad_checkpoint and ckpt_mode == "none":
+        ckpt_mode = "full"
+    model.set_grad_checkpointing(ckpt_mode)
+    model.set_sdpa_backend(args.sdpa_backend)
     model.to(device)
+    if args.fp8:
+        fp8_stats = apply_fp8_training(model, recipe=args.fp8_recipe)
+        print(
+            f"[fp8] recipe={args.fp8_recipe} converted={fp8_stats['converted']} "
+            f"skipped={fp8_stats['skipped']}",
+            flush=True,
+        )
 
     param_counts = count_parameters(model)
     print(
@@ -493,6 +556,7 @@ def train(args: argparse.Namespace) -> dict:
         engram_weight_decay=args.engram_wd,
         muon_momentum=args.muon_momentum,
         use_fused_adamw=use_cuda,
+        compile_muon_ns=args.compile_optimizer,
     )
 
     start_step = 0
@@ -523,7 +587,10 @@ def train(args: argparse.Namespace) -> dict:
         )
 
     if use_cuda and not args.no_compile:
-        model = torch.compile(model)
+        torch._dynamo.config.cache_size_limit = max(
+            torch._dynamo.config.cache_size_limit, 16
+        )
+        model = torch.compile(model, mode=args.compile_mode)
 
     tokens_per_step = args.batch_size * args.grad_accum * args.seq_len
     total_steps = (
@@ -541,12 +608,14 @@ def train(args: argparse.Namespace) -> dict:
             seq_len=args.seq_len,
             batch_size=args.batch_size,
             seed=args.seed,
+            pin_memory=use_cuda,
         )
         val_stream = SyntheticTokenStream(
             vocab_size=cfg.vocab_size,
             seq_len=args.seq_len,
             batch_size=args.batch_size,
             seed=args.seed + 999,
+            pin_memory=use_cuda,
         )
         val_batches = [val_stream.next_batch() for _ in range(args.val_batches)]
     elif args.data_path:
@@ -559,6 +628,7 @@ def train(args: argparse.Namespace) -> dict:
             val_batches=args.val_batches,
             source_weights=src_weights or None,
             prefetch_batches=args.prefetch_batches,
+            pin_memory=use_cuda,
         )
         if resume_payload is not None and "data_state" in resume_payload:
             train_stream.load_state_dict(resume_payload["data_state"])

@@ -12,6 +12,7 @@ from typing import Any, Iterable
 
 import torch
 import torch.nn as nn
+from torch.optim import _functional as opt_F
 
 
 def zeropower_via_newtonschulz5(G: torch.Tensor, steps: int = 5) -> torch.Tensor:
@@ -27,11 +28,31 @@ def zeropower_via_newtonschulz5(G: torch.Tensor, steps: int = 5) -> torch.Tensor
     X = X / (X.norm() + 1e-7)
     for _ in range(steps):
         A = X @ X.t()
-        B = b * A + c * (A @ A)
-        X = a * X + B @ X
+        B = torch.addmm(A, A, A, beta=b, alpha=c)
+        X = torch.addmm(X, B, X, beta=a, alpha=1.0)
     if transposed:
         X = X.t()
     return X.to(dtype=G.dtype)
+
+
+def zeropower_via_newtonschulz5_batched(
+    G_batch: torch.Tensor, steps: int = 5
+) -> torch.Tensor:
+    """Batched 5-step quintic Newton-Schulz over a stack of same-shape 2D matrices.
+
+    Expects G_batch of shape (B, M, N) with M <= N (caller orients tall matrices).
+    Uses fused bmm/baddbmm so small transformer weights saturate GPU SMs.
+    """
+    assert G_batch.ndim == 3 and G_batch.size(1) <= G_batch.size(2)
+    a, b, c = (3.4445, -4.7750, 2.0315)
+    work_dtype = torch.bfloat16 if G_batch.is_cuda else torch.float32
+    X = G_batch.to(dtype=work_dtype)
+    X = X / (X.flatten(1).norm(dim=1).view(-1, 1, 1) + 1e-7)
+    for _ in range(steps):
+        A = torch.bmm(X, X.transpose(1, 2))
+        B = torch.baddbmm(A, A, A, beta=b, alpha=c)
+        X = torch.baddbmm(X, B, X, beta=a, alpha=1.0)
+    return X.to(dtype=G_batch.dtype)
 
 
 class MuonAdamW(torch.optim.Optimizer):
@@ -39,6 +60,14 @@ class MuonAdamW(torch.optim.Optimizer):
 
     Because this subclasses torch.optim.Optimizer directly, it works seamlessly with
     torch.amp.GradScaler, checkpoint state_dict save/load, and LR schedulers.
+
+    Performance features:
+      - Batched Newton-Schulz (`zeropower_via_newtonschulz5_batched`) grouped by
+        canonical shape (min(M, N), max(M, N)) so all same-shape transformer matrices
+        run together in fused cuBLAS bmm/baddbmm calls.
+      - Foreach momentum/weight-decay/update ops for Muon groups.
+      - Native PyTorch fused CUDA AdamW (or foreach CPU AdamW) for non-Muon groups
+        including the 100M-param Engram embedding tables.
     """
 
     def __init__(
@@ -52,6 +81,9 @@ class MuonAdamW(torch.optim.Optimizer):
         betas: tuple[float, float] = (0.9, 0.95),
         eps: float = 1e-8,
         weight_decay: float = 0.1,
+        use_fused_adamw: bool = True,
+        batched_ns: bool = True,
+        compile_ns: bool = False,
     ) -> None:
         defaults = dict(
             lr=lr,
@@ -65,6 +97,13 @@ class MuonAdamW(torch.optim.Optimizer):
             use_muon=False,
         )
         super().__init__(params, defaults)
+        self.use_fused_adamw = bool(use_fused_adamw)
+        self.batched_ns = bool(batched_ns)
+        self._ns_batched_fn = (
+            torch.compile(zeropower_via_newtonschulz5_batched)
+            if (compile_ns and torch.cuda.is_available())
+            else zeropower_via_newtonschulz5_batched
+        )
 
     @torch.no_grad()
     def step(self, closure=None):
@@ -82,51 +121,136 @@ class MuonAdamW(torch.optim.Optimizer):
                 momentum = float(group["momentum"])
                 nesterov = bool(group["nesterov"])
                 ns_steps = int(group["ns_steps"])
+
+                active_params: list[torch.Tensor] = []
+                active_grads: list[torch.Tensor] = []
+                active_bufs: list[torch.Tensor] = []
+
                 for p in group["params"]:
                     if p.grad is None:
                         continue
                     g = p.grad
                     if g.ndim != 2:
-                        raise ValueError(f"Muon group received non-2D param with shape {tuple(p.shape)}")
+                        raise ValueError(
+                            f"Muon group received non-2D param with shape {tuple(p.shape)}"
+                        )
                     state = self.state[p]
                     if len(state) == 0:
                         state["momentum_buffer"] = torch.zeros_like(g)
-                    buf = state["momentum_buffer"]
-                    buf.mul_(momentum).add_(g)
-                    update = g.add(buf, alpha=momentum) if nesterov else buf
-                    orth = zeropower_via_newtonschulz5(update, steps=ns_steps)
-                    # Moonlight / Kimi RMS-matched aspect scaling
-                    scale = 0.2 * math.sqrt(max(p.shape[0], p.shape[1]))
-                    if wd != 0.0:
-                        p.mul_(1.0 - lr * wd)
-                    p.add_(orth, alpha=-lr * scale)
+                    active_params.append(p)
+                    active_grads.append(g)
+                    active_bufs.append(state["momentum_buffer"])
+
+                if not active_params:
+                    continue
+
+                # Foreach momentum update & decoupled weight decay
+                torch._foreach_mul_(active_bufs, momentum)
+                torch._foreach_add_(active_bufs, active_grads)
+                updates = (
+                    torch._foreach_add(active_grads, active_bufs, alpha=momentum)
+                    if nesterov
+                    else active_bufs
+                )
+                if wd != 0.0:
+                    torch._foreach_mul_(active_params, 1.0 - lr * wd)
+
+                if self.batched_ns and len(updates) > 1:
+                    # Group by canonical shape (min(M, N), max(M, N), dtype, device)
+                    # so gate/up (1424, 576) and down (576, 1424) share one bmm batch.
+                    buckets: dict[
+                        tuple[int, int, torch.dtype, torch.device],
+                        list[tuple[torch.Tensor, torch.Tensor, bool]],
+                    ] = {}
+                    for p, u in zip(active_params, updates):
+                        r, c = u.shape
+                        transposed = r > c
+                        key = (c, r, u.dtype, u.device) if transposed else (r, c, u.dtype, u.device)
+                        buckets.setdefault(key, []).append((p, u, transposed))
+
+                    for (m_small, n_large, _, _), items in buckets.items():
+                        # Moonlight / Kimi RMS-matched aspect scaling (identical within bucket)
+                        scale = 0.2 * math.sqrt(n_large)
+                        if len(items) == 1:
+                            p0, u0, _ = items[0]
+                            orth0 = zeropower_via_newtonschulz5(u0, steps=ns_steps)
+                            p0.add_(orth0, alpha=-lr * scale)
+                        else:
+                            oriented = [u.t() if tr else u for _, u, tr in items]
+                            stacked = torch.stack(oriented, dim=0)
+                            orth_batch = self._ns_batched_fn(stacked, steps=ns_steps)
+                            orth_list = [
+                                ob.t() if tr else ob
+                                for ob, (_, _, tr) in zip(orth_batch.unbind(0), items)
+                            ]
+                            bucket_params = [p for p, _, _ in items]
+                            torch._foreach_add_(bucket_params, orth_list, alpha=-lr * scale)
+                else:
+                    for p, u in zip(active_params, updates):
+                        orth = zeropower_via_newtonschulz5(u, steps=ns_steps)
+                        scale = 0.2 * math.sqrt(max(p.shape[0], p.shape[1]))
+                        p.add_(orth, alpha=-lr * scale)
             else:
                 beta1, beta2 = group["betas"]
                 eps = float(group["eps"])
+
+                params_with_grad: list[torch.Tensor] = []
+                grads: list[torch.Tensor] = []
+                exp_avgs: list[torch.Tensor] = []
+                exp_avg_sqs: list[torch.Tensor] = []
+                state_steps: list[torch.Tensor] = []
+
                 for p in group["params"]:
                     if p.grad is None:
                         continue
-                    g = p.grad
+                    params_with_grad.append(p)
+                    grads.append(p.grad)
+
+                if not params_with_grad:
+                    continue
+
+                use_fused = self.use_fused_adamw and all(
+                    p.is_cuda and p.dtype in (torch.float32, torch.bfloat16, torch.float16)
+                    for p in params_with_grad
+                )
+                for p in params_with_grad:
                     state = self.state[p]
+                    step_dev = p.device if use_fused else torch.device("cpu")
                     if len(state) == 0:
-                        state["step"] = 0
-                        state["exp_avg"] = torch.zeros_like(p)
-                        state["exp_avg_sq"] = torch.zeros_like(p)
-                    state["step"] += 1
-                    exp_avg = state["exp_avg"]
-                    exp_avg_sq = state["exp_avg_sq"]
-                    step = state["step"]
+                        state["step"] = torch.zeros((), dtype=torch.float32, device=step_dev)
+                        state["exp_avg"] = torch.zeros_like(p, memory_format=torch.preserve_format)
+                        state["exp_avg_sq"] = torch.zeros_like(
+                            p, memory_format=torch.preserve_format
+                        )
+                    else:
+                        s_val = state["step"]
+                        if not isinstance(s_val, torch.Tensor):
+                            state["step"] = torch.tensor(
+                                float(s_val), dtype=torch.float32, device=step_dev
+                            )
+                        elif s_val.device != step_dev or s_val.dtype != torch.float32:
+                            state["step"] = s_val.to(device=step_dev, dtype=torch.float32)
+                    exp_avgs.append(state["exp_avg"])
+                    exp_avg_sqs.append(state["exp_avg_sq"])
+                    state_steps.append(state["step"])
 
-                    if wd != 0.0:
-                        p.mul_(1.0 - lr * wd)
-                    exp_avg.mul_(beta1).add_(g, alpha=1.0 - beta1)
-                    exp_avg_sq.mul_(beta2).addcmul_(g, g, value=1.0 - beta2)
-
-                    bias_c1 = 1.0 - beta1 ** step
-                    bias_c2 = 1.0 - beta2 ** step
-                    denom = (exp_avg_sq.sqrt() / math.sqrt(bias_c2)).add_(eps)
-                    step_size = lr / bias_c1
-                    p.addcdiv_(exp_avg, denom, value=-step_size)
+                opt_F.adamw(
+                    params_with_grad,
+                    grads,
+                    exp_avgs,
+                    exp_avg_sqs,
+                    [],
+                    state_steps,
+                    foreach=(not use_fused),
+                    fused=use_fused,
+                    amsgrad=False,
+                    beta1=beta1,
+                    beta2=beta2,
+                    lr=lr,
+                    weight_decay=wd,
+                    eps=eps,
+                    maximize=False,
+                )
 
         return loss
 
@@ -154,6 +278,7 @@ def build_optimizer(
     eps: float = 1e-8,
     muon_momentum: float = 0.95,
     use_fused_adamw: bool = False,
+    compile_muon_ns: bool = False,
 ) -> torch.optim.Optimizer:
     """Build either AdamW or Muon+AdamW hybrid optimizer with clean param groups.
 
@@ -280,6 +405,9 @@ def build_optimizer(
             betas=betas,
             eps=eps,
             weight_decay=weight_decay,
+            use_fused_adamw=(use_fused_adamw and torch.cuda.is_available()),
+            batched_ns=True,
+            compile_ns=compile_muon_ns,
         )
 
     raise ValueError(f"Unknown optimizer {optimizer_name!r}. Expected 'adamw' or 'muon'.")

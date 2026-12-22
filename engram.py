@@ -65,9 +65,9 @@ class _EngramRMSNorm(nn.Module):
         self.weight = nn.Parameter(torch.ones(dim))
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        x_f = x.float()
-        inv_rms = torch.rsqrt(x_f.pow(2).mean(dim=-1, keepdim=True) + self.eps)
-        return (x_f * inv_rms).to(x.dtype) * self.weight
+        w = self.weight if self.weight.dtype == x.dtype else self.weight.to(dtype=x.dtype)
+        with torch.amp.autocast(device_type=x.device.type, enabled=False):
+            return F.rms_norm(x, (w.shape[0],), w, self.eps)
 
 
 class EngramTable(nn.Module):
@@ -198,20 +198,31 @@ class EngramGate(nn.Module):
         nn.init.normal_(self.dw_conv.weight, mean=0.0, std=init_std)
         nn.init.zeros_(self.dw_conv.bias)
 
-    def forward(self, h: torch.Tensor, engram: torch.Tensor) -> torch.Tensor:
-        e = engram.to(dtype=h.dtype)
+    def precompute_kv(self, engram: torch.Tensor, dtype: Optional[torch.dtype] = None) -> tuple[torch.Tensor, torch.Tensor]:
+        """Project and normalize Engram K and project V once (reusable across loop iterations)."""
+        e = engram if (dtype is None or engram.dtype == dtype) else engram.to(dtype=dtype)
         k = self.k_proj(e)
         v = self.v_proj(e)
-
-        q_n = self.h_norm(h)
         k_n = self.k_norm(k)
-        gate_logits = (q_n * k_n).sum(dim=-1, keepdim=True) * self.scale
+        return k_n, v
+
+    def forward_with_kv(
+        self, h: torch.Tensor, k_n: torch.Tensor, v: torch.Tensor
+    ) -> torch.Tensor:
+        q_n = self.h_norm(h)
+        k_n_h = k_n if k_n.dtype == q_n.dtype else k_n.to(dtype=q_n.dtype)
+        v_h = v if v.dtype == q_n.dtype else v.to(dtype=q_n.dtype)
+        gate_logits = (q_n * k_n_h).sum(dim=-1, keepdim=True) * self.scale
         alpha = torch.sigmoid(gate_logits)  # (B, T, 1)
 
-        gv = alpha * v  # (B, T, dim)
+        gv = alpha * v_h  # (B, T, dim)
         # Strictly causal depthwise Conv1D: left-pad by (conv_kernel - 1), right-pad by 0.
         gv_t = gv.transpose(1, 2)  # (B, dim, T)
         if self.conv_kernel > 1:
             gv_t = F.pad(gv_t, (self.conv_kernel - 1, 0))
         conv_out = F.silu(self.dw_conv(gv_t)).transpose(1, 2)  # (B, T, dim)
         return h + conv_out
+
+    def forward(self, h: torch.Tensor, engram: torch.Tensor) -> torch.Tensor:
+        k_n, v = self.precompute_kv(engram, dtype=h.dtype)
+        return self.forward_with_kv(h, k_n, v)

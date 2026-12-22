@@ -23,6 +23,13 @@ ABLATION_TOKENS="${ABLATION_TOKENS:-200000000}"
 PRETRAIN_TOKENS="${PRETRAIN_TOKENS:-15000000000}"
 KD_TOKENS="${KD_TOKENS:-2000000000}"
 SFT_TOKENS="${SFT_TOKENS:-200000000}"
+PRETRAIN_BS="${PRETRAIN_BS:-32}"
+PRETRAIN_GA="${PRETRAIN_GA:-4}"
+CKPT_MODE="${CKPT_MODE:-mlp}"
+COMPILE_MODE="${COMPILE_MODE:-max-autotune-no-cudagraphs}"
+CE_BACKEND="${CE_BACKEND:-auto}"
+USE_FP8="${USE_FP8:-0}"
+FP8_RECIPE="${FP8_RECIPE:-tensorwise}"
 
 SKIP_DEPS=0
 SKIP_PULL=0
@@ -47,6 +54,8 @@ Usage: ./run_g4.sh [options]
   --sft-tokens N           Stage 3 SFT token budget (default: $SFT_TOKENS)
   --backup-dir DIR         Optional local/Drive checkpoint mirror dir
   --backup-url URL         Optional HTTP PUT backup URL (e.g. copyparty)
+  --fp8                    Enable Blackwell FP8 linear training (torchao.float8)
+  --fp8-recipe NAME        FP8 recipe: tensorwise|rowwise (default: $FP8_RECIPE)
   --skip-deps              Skip pip/apt dependency checks
   --skip-pull              Skip downloading shards/eval bundle
   --skip-ablation          Skip 15-min 3-way sanity ablation
@@ -72,6 +81,8 @@ while [[ $# -gt 0 ]]; do
     --sft-tokens) SFT_TOKENS="$2"; shift 2 ;;
     --backup-dir) BACKUP_DIR="$2"; shift 2 ;;
     --backup-url) BACKUP_URL="$2"; shift 2 ;;
+    --fp8) USE_FP8=1; shift ;;
+    --fp8-recipe) FP8_RECIPE="$2"; shift 2 ;;
     --skip-deps) SKIP_DEPS=1; shift ;;
     --skip-pull) SKIP_PULL=1; shift ;;
     --skip-ablation) SKIP_ABLATION=1; shift ;;
@@ -139,6 +150,10 @@ assert len(parts) >= 2 and tuple(parts) >= (5, 3), transformers.__version__
       pip install -q causal-conv1d || echo "[g4] note: causal-conv1d unavailable"
     "$PYTHON" -c "import fla" 2>/dev/null || \
       pip install -q flash-linear-attention || echo "[g4] note: flash-linear-attention unavailable"
+    if [[ "$USE_FP8" -eq 1 ]]; then
+      "$PYTHON" -c "import torchao" 2>/dev/null || \
+        pip install -q --upgrade torchao || echo "[g4] note: torchao unavailable for --fp8"
+    fi
   fi
   "$PYTHON" -c "import torch, transformers, accelerate, kernels; print('[g4] torch', torch.__version__, 'transformers', transformers.__version__, 'accelerate', accelerate.__version__, 'cuda:', torch.cuda.is_available(), torch.cuda.get_device_name(0) if torch.cuda.is_available() else 'cpu')"
 fi
@@ -243,6 +258,11 @@ BACKUP_ARGS=()
 [[ -n "$BACKUP_DIR" ]] && BACKUP_ARGS+=(--backup-dir "$BACKUP_DIR")
 [[ -n "$BACKUP_URL" ]] && BACKUP_ARGS+=(--backup-url "$BACKUP_URL")
 
+FP8_ARGS=()
+if [[ "$USE_FP8" -eq 1 ]]; then
+  FP8_ARGS=(--fp8 --fp8-recipe "$FP8_RECIPE")
+fi
+
 # 3. Optional 15-min 3-way sanity ablation
 if [[ "$SKIP_ABLATION" -eq 0 ]]; then
   echo "[g4] running 3-way sanity ablation ($ABLATION_TOKENS tokens each)..."
@@ -256,13 +276,17 @@ if [[ "$SKIP_ABLATION" -eq 0 ]]; then
       --muon-wd 0.03 \
       --max-tokens "$ABLATION_TOKENS" \
       --seq-len 2048 \
-      --batch-size 16 \
-      --grad-accum 4 \
+      --batch-size "$PRETRAIN_BS" \
+      --grad-accum 2 \
       --dtype bf16 \
+      --grad-checkpoint-mode "$CKPT_MODE" \
+      --compile-mode "$COMPILE_MODE" \
+      --ce-backend "$CE_BACKEND" \
       --deep-supervision stochastic \
       --ce-chunk-size 16384 \
       --keep-last-ckpts 3 \
       --resume auto \
+      "${FP8_ARGS[@]}" \
       "${DATA_ARGS[@]}" \
       "${BACKUP_ARGS[@]}"
   done
@@ -282,15 +306,19 @@ if [[ "$SKIP_PRETRAIN" -eq 0 ]]; then
     --muon-wd 0.03 \
     --max-tokens "$PRETRAIN_TOKENS" \
     --seq-len 2048 \
-    --batch-size 16 \
-    --grad-accum 8 \
+    --batch-size "$PRETRAIN_BS" \
+    --grad-accum "$PRETRAIN_GA" \
     --dtype bf16 \
+    --grad-checkpoint-mode "$CKPT_MODE" \
+    --compile-mode "$COMPILE_MODE" \
+    --ce-backend "$CE_BACKEND" \
     --deep-supervision stochastic \
     --ce-chunk-size 16384 \
     --eval-every 500 \
     --save-every 500 \
     --keep-last-ckpts 3 \
     --resume auto \
+    "${FP8_ARGS[@]}" \
     "${DATA_ARGS[@]}" \
     "${BACKUP_ARGS[@]}"
 fi

@@ -307,11 +307,13 @@ class BinShardStream:
         val_batches: int = 16,
         source_weights: Optional[dict[str, float]] = None,
         prefetch_batches: int = 4,
+        pin_memory: bool = False,
     ) -> None:
         self.seq_len = int(seq_len)
         self.batch_size = int(batch_size)
         self.seed = int(seed)
         self.prefetch_batches = int(prefetch_batches)
+        self.pin_memory = bool(pin_memory)
 
         self.sources, val_paths = discover_shards(data_path, source_weights)
         self._rng = random.Random(self.seed)
@@ -378,7 +380,12 @@ class BinShardStream:
             state_snapshot = self._snapshot_state_unlocked()
         arr = np.stack(rows, axis=0)
         t = torch.from_numpy(arr)
-        batch = (t[:, :-1].contiguous(), t[:, 1:].contiguous())
+        x = t[:, :-1].contiguous()
+        y = t[:, 1:].contiguous()
+        if self.pin_memory and torch.cuda.is_available():
+            x = x.pin_memory()
+            y = y.pin_memory()
+        batch = (x, y)
         return batch, state_snapshot
 
     def _produce_batch(self) -> tuple[torch.Tensor, torch.Tensor]:
