@@ -17,6 +17,9 @@ RUN_ROOT="${RUN_ROOT:-$SCRIPT_DIR/runs/g4}"
 VARIANT="${VARIANT:-looped_engram_50m}"
 TEACHER="${TEACHER:-Qwen/Qwen4-35B-A3B-FP8}"
 TEACHER_DTYPE="${TEACHER_DTYPE:-bf16}"
+TEACHER_VLLM_URL="${TEACHER_VLLM_URL:-}"
+TEACHER_VLLM_MODEL="${TEACHER_VLLM_MODEL:-}"
+TEACHER_VLLM_TIMEOUT="${TEACHER_VLLM_TIMEOUT:-120}"
 BACKUP_DIR="${BACKUP_DIR:-}"
 BACKUP_URL="${BACKUP_URL:-}"
 
@@ -71,6 +74,9 @@ Usage: ./run_g4.sh [options]
   --variant NAME           Primary variant (default: $VARIANT)
   --teacher MODEL          HF teacher for KD (default: $TEACHER)
   --teacher-dtype DTYPE    bf16|fp8|int8 (default: $TEACHER_DTYPE)
+  --teacher-vllm-url URL   Local vLLM server URL for online KD (skips HF teacher weights)
+  --teacher-vllm-model M   Model name sent to vLLM (defaults to --teacher)
+  --teacher-vllm-timeout S HTTP timeout seconds for vLLM teacher (default: $TEACHER_VLLM_TIMEOUT)
   --pretrain-tokens N      Phase 2 token budget (default: $PRETRAIN_TOKENS)
   --kd-tokens N            Phase 3 KD token budget (default: $KD_TOKENS)
   --kd-min-loops N         Phase 3 KD min loop count (default: $KD_MIN_LOOPS)
@@ -114,6 +120,9 @@ while [[ $# -gt 0 ]]; do
     --variant) require_arg "$@"; VARIANT="$2"; shift 2 ;;
     --teacher) require_arg "$@"; TEACHER="$2"; shift 2 ;;
     --teacher-dtype) require_arg "$@"; TEACHER_DTYPE="$2"; shift 2 ;;
+    --teacher-vllm-url) require_arg "$@"; TEACHER_VLLM_URL="$2"; shift 2 ;;
+    --teacher-vllm-model) require_arg "$@"; TEACHER_VLLM_MODEL="$2"; shift 2 ;;
+    --teacher-vllm-timeout) require_arg "$@"; TEACHER_VLLM_TIMEOUT="$2"; shift 2 ;;
     --pretrain-tokens) require_arg "$@"; PRETRAIN_TOKENS="$2"; shift 2 ;;
     --kd-tokens) require_arg "$@"; KD_TOKENS="$2"; shift 2 ;;
     --kd-min-loops) require_arg "$@"; KD_MIN_LOOPS="$2"; shift 2 ;;
@@ -197,7 +206,7 @@ import transformers
 parts = [int(x) for x in transformers.__version__.split('.')[:2] if x.isdigit()]
 assert len(parts) >= 2 and tuple(parts) >= (5, 3), transformers.__version__
 " 2>/dev/null || "${PIP[@]}" install -q --upgrade 'transformers>=5.3.0'
-  if [[ "$SKIP_KD" -eq 0 && "${TEACHER,,}" == *qwen4* ]]; then
+  if [[ "$SKIP_KD" -eq 0 && -z "$TEACHER_VLLM_URL" && "${TEACHER,,}" == *qwen4* ]]; then
     if ! "$PYTHON" -c "from transformers.models.auto.configuration_auto import CONFIG_MAPPING; assert 'qwen4_moe' in CONFIG_MAPPING" 2>/dev/null; then
       echo "[g4] transformers lacks qwen4_moe support; upgrading transformers..."
       "${PIP[@]}" install -q --upgrade transformers || true
@@ -353,6 +362,14 @@ if [[ "$NO_FUSED_OPS" -eq 1 ]]; then
   FUSED_OPS_ARGS=(--no-fused-ops)
 fi
 
+TEACHER_VLLM_ARGS=()
+if [[ -n "$TEACHER_VLLM_URL" ]]; then
+  TEACHER_VLLM_ARGS=(--teacher-vllm-url "$TEACHER_VLLM_URL" --teacher-vllm-timeout "$TEACHER_VLLM_TIMEOUT")
+  if [[ -n "$TEACHER_VLLM_MODEL" ]]; then
+    TEACHER_VLLM_ARGS+=(--teacher-vllm-model "$TEACHER_VLLM_MODEL")
+  fi
+fi
+
 EXTRA_TRAIN_ARGS=()
 if [[ "$USE_CUDAGRAPHS" -eq 1 ]]; then
   EXTRA_TRAIN_ARGS+=(--cudagraphs)
@@ -441,12 +458,12 @@ if [[ "$SKIP_KD" -eq 0 ]]; then
     echo "[g4] ERROR: KD student checkpoint not found: $KD_START_CKPT" >&2
     exit 1
   fi
-  if [[ "${TEACHER,,}" == *qwen4* ]]; then
+  if [[ -z "$TEACHER_VLLM_URL" && "${TEACHER,,}" == *qwen4* ]]; then
     if ! "$PYTHON" -c "from transformers.models.auto.configuration_auto import CONFIG_MAPPING; assert 'qwen4_moe' in CONFIG_MAPPING" 2>/dev/null; then
       echo "[g4] WARNING: installed transformers lacks 'qwen4_moe' in CONFIG_MAPPING; proceeding with trust_remote_code/dense fallback for $TEACHER." >&2
     fi
   fi
-  echo "[g4] running Phase 3 online logit KD from $TEACHER ($KD_TOKENS tokens, loops=$KD_MIN_LOOPS..$KD_MAX_LOOPS)..."
+  echo "[g4] running Phase 3 online logit KD from $TEACHER${TEACHER_VLLM_URL:+ via vLLM $TEACHER_VLLM_URL} ($KD_TOKENS tokens, loops=$KD_MIN_LOOPS..$KD_MAX_LOOPS)..."
   stage_backup_args "kd"
   "$PYTHON" train_kd.py \
     --student-ckpt "$KD_START_CKPT" \
@@ -478,6 +495,7 @@ if [[ "$SKIP_KD" -eq 0 ]]; then
     --save-every 250 \
     --keep-last-ckpts 3 \
     --resume auto \
+    ${TEACHER_VLLM_ARGS[@]+"${TEACHER_VLLM_ARGS[@]}"} \
     ${FUSED_OPS_ARGS[@]+"${FUSED_OPS_ARGS[@]}"} \
     ${FP8_ARGS[@]+"${FP8_ARGS[@]}"} \
     ${DATA_ARGS[@]+"${DATA_ARGS[@]}"} \
@@ -502,7 +520,7 @@ if [[ "$SKIP_SFT" -eq 0 ]]; then
       echo "[g4] ERROR: --sft-kd requires --sft-data PATH (or SFT_DATA env var)" >&2
       exit 1
     fi
-    echo "[g4] running Stage 3 SFT online logit KD from $TEACHER ($SFT_TOKENS tokens, loops=$SFT_MIN_LOOPS..$SFT_MAX_LOOPS, data=$SFT_DATA)..."
+    echo "[g4] running Stage 3 SFT online logit KD from $TEACHER${TEACHER_VLLM_URL:+ via vLLM $TEACHER_VLLM_URL} ($SFT_TOKENS tokens, loops=$SFT_MIN_LOOPS..$SFT_MAX_LOOPS, data=$SFT_DATA)..."
     "$PYTHON" train_kd.py \
       --student-ckpt "$SFT_START_CKPT" \
       --teacher "$TEACHER" \
@@ -533,6 +551,7 @@ if [[ "$SKIP_SFT" -eq 0 ]]; then
       --save-every 200 \
       --keep-last-ckpts 3 \
       --resume auto \
+      ${TEACHER_VLLM_ARGS[@]+"${TEACHER_VLLM_ARGS[@]}"} \
       ${FUSED_OPS_ARGS[@]+"${FUSED_OPS_ARGS[@]}"} \
       ${FP8_ARGS[@]+"${FP8_ARGS[@]}"} \
       ${STAGE_BACKUP_ARGS[@]+"${STAGE_BACKUP_ARGS[@]}"}

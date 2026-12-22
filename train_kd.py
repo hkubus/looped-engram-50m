@@ -15,10 +15,12 @@ from __future__ import annotations
 
 import argparse
 import gc
+import http.client
 import json
 import math
 import random
 import time
+import urllib.parse
 from contextlib import nullcontext
 from pathlib import Path
 from typing import Any, Optional
@@ -490,6 +492,294 @@ def extract_teacher_topk(
     return topk_idx, topk_vals
 
 
+_VLLM_PAD_LOGPROB = -1e4
+
+
+def _normalize_vllm_completions_url(url: str) -> str:
+    """Normalize a base or endpoint URL to `<scheme>://<host>[:port]/v1/completions`."""
+    cleaned = str(url).strip().rstrip("/")
+    if not cleaned:
+        raise ValueError("vLLM URL must not be empty")
+    if "://" not in cleaned:
+        cleaned = f"http://{cleaned}"
+    if cleaned.endswith("/v1/completions"):
+        return cleaned
+    if cleaned.endswith("/v1"):
+        return f"{cleaned}/completions"
+    return f"{cleaned}/v1/completions"
+
+
+def _parse_vllm_token_id(key: Any, val: Any) -> int:
+    """Extract an integer token ID from a vLLM prompt_logprobs / top_logprobs entry."""
+    if isinstance(key, int) and not isinstance(key, bool):
+        return int(key)
+    if isinstance(key, str):
+        if key.startswith("token_id:"):
+            return int(key[9:])
+        if key.isdigit():
+            return int(key)
+    if isinstance(val, dict):
+        if "token_id" in val and val["token_id"] is not None:
+            return int(val["token_id"])
+        decoded = val.get("decoded_token")
+        if isinstance(decoded, str) and decoded.startswith("token_id:"):
+            return int(decoded[9:])
+    raise ValueError(
+        f"Cannot parse integer token ID from vLLM logprob entry (key={key!r}, val={val!r}). "
+        f"Ensure the vLLM server honors return_tokens_as_token_ids=True."
+    )
+
+
+def _parse_vllm_logprob_dict(
+    pos_entry: Any,
+    top_k: int,
+    vocab_size: Optional[int] = None,
+    pad_logprob: float = _VLLM_PAD_LOGPROB,
+) -> tuple[list[int], list[float]]:
+    """Parse one position's vLLM logprob dict into sorted (ids, logprobs) of exact length `top_k`.
+
+    Because vLLM's `prompt_logprobs=K` may return `K + 1` entries when the actual prompt token
+    falls outside the top-K, entries are sorted descending by logprob and truncated to `top_k`.
+    If fewer than `top_k` valid entries are present, remaining slots are padded with
+    `(token_id=0, logprob=pad_logprob)` so `softmax(pad_logprob / T) == 0`.
+    """
+    best_by_id: dict[int, float] = {}
+    if isinstance(pos_entry, dict):
+        for key, val in pos_entry.items():
+            if val is None:
+                continue
+            tok_id = _parse_vllm_token_id(key, val)
+            if tok_id < 0 or (vocab_size is not None and tok_id >= vocab_size):
+                raise ValueError(
+                    f"vLLM returned token_id={tok_id} outside student vocab_size={vocab_size}; "
+                    f"teacher and student tokenizers must match."
+                )
+            raw_lp = val.get("logprob") if isinstance(val, dict) else val
+            if raw_lp is None:
+                continue
+            lp = float(raw_lp)
+            if math.isnan(lp):
+                continue
+            if lp == float("-inf"):
+                lp = pad_logprob
+            elif not math.isfinite(lp):
+                continue
+            prev = best_by_id.get(tok_id)
+            if prev is None or lp > prev:
+                best_by_id[tok_id] = lp
+
+    ranked = sorted(best_by_id.items(), key=lambda kv: (-kv[1], kv[0]))[:top_k]
+    ids = [tid for tid, _ in ranked]
+    vals = [lp for _, lp in ranked]
+    if len(ids) < top_k:
+        pad_n = top_k - len(ids)
+        ids.extend([0] * pad_n)
+        vals.extend([float(pad_logprob)] * pad_n)
+    return ids, vals
+
+
+class VLLMTeacherClient:
+    """High-throughput local vLLM `/v1/completions` client for online top-K logit KD.
+
+    Alignment guarantee (zero off-by-one):
+      For an input batch `x` of shape `(B, T)` and optional targets `y` of shape `(B, T)`,
+      each prompt is sent as `[x_0, ..., x_{T-1}, tail_tok]` of length `T + 1`, where
+      `tail_tok = y[b, T-1]` if valid else `0`.
+      In vLLM's `/v1/completions` response:
+        - `prompt_logprobs[0]` is `None` (no prefix before `x_0`).
+        - `prompt_logprobs[t + 1]` is the next-token log-probability distribution predicting
+          position `t + 1` given prefix `[x_0, ..., x_t]`, for every `t in 0..T-1`.
+      Because causal attention at position `T - 1` depends only on `[x_0, ..., x_{T-1}]`,
+      the top-K distribution at `prompt_logprobs[T]` is independent of `tail_tok`.
+
+    Mathematical equivalence of logprobs vs raw logits under temperature `T`:
+      Since `log p(v) = z_v - log Z` and `-log Z / T` is constant across tokens `v`,
+      `log_softmax(logprobs / T) == log_softmax(logits / T)` and
+      `softmax(logprobs / T) == softmax(logits / T)` identically. Passing vLLM's top-K
+      logprobs directly as `topk_logits` into `chunked_topk_kd_loss` is therefore exact.
+    """
+
+    def __init__(
+        self,
+        url: str,
+        model: str,
+        timeout: float = 120.0,
+        vocab_size: Optional[int] = None,
+        max_retries: int = 3,
+    ) -> None:
+        self.endpoint_url = _normalize_vllm_completions_url(url)
+        parsed = urllib.parse.urlparse(self.endpoint_url)
+        if parsed.scheme not in ("http", "https") or not parsed.hostname:
+            raise ValueError(f"Invalid vLLM URL: {url!r}")
+        self._scheme = parsed.scheme
+        self._host = parsed.hostname
+        self._port = parsed.port or (443 if parsed.scheme == "https" else 80)
+        self._path = parsed.path + (f"?{parsed.query}" if parsed.query else "")
+        self.model = str(model)
+        self.timeout = float(timeout)
+        self.vocab_size = int(vocab_size) if vocab_size is not None else None
+        self.max_retries = max(1, int(max_retries))
+        self._conn: Optional[http.client.HTTPConnection] = None
+
+    def _get_conn(self) -> http.client.HTTPConnection:
+        if self._conn is None:
+            if self._scheme == "https":
+                self._conn = http.client.HTTPSConnection(
+                    self._host, self._port, timeout=self.timeout
+                )
+            else:
+                self._conn = http.client.HTTPConnection(
+                    self._host, self._port, timeout=self.timeout
+                )
+        return self._conn
+
+    def close(self) -> None:
+        if self._conn is not None:
+            try:
+                self._conn.close()
+            except Exception:
+                pass
+            self._conn = None
+
+    def _post_json(self, payload: dict[str, Any]) -> dict[str, Any]:
+        body = json.dumps(payload).encode("utf-8")
+        headers = {
+            "Content-Type": "application/json",
+            "Accept": "application/json",
+            "Connection": "keep-alive",
+        }
+        last_err: Optional[Exception] = None
+        for attempt in range(self.max_retries):
+            try:
+                conn = self._get_conn()
+                conn.request("POST", self._path, body=body, headers=headers)
+                resp = conn.getresponse()
+                raw = resp.read()
+                if resp.status in (502, 503, 504) and attempt + 1 < self.max_retries:
+                    self.close()
+                    time.sleep(0.5 * (attempt + 1))
+                    continue
+                if resp.status != 200:
+                    snippet = raw[:512].decode("utf-8", errors="replace")
+                    raise RuntimeError(
+                        f"vLLM teacher request failed with HTTP {resp.status} at "
+                        f"{self.endpoint_url}: {snippet}"
+                    )
+                return json.loads(raw.decode("utf-8"))
+            except (http.client.HTTPException, OSError) as err:
+                last_err = err
+                self.close()
+                if attempt + 1 < self.max_retries:
+                    time.sleep(0.25 * (attempt + 1))
+                    continue
+                raise RuntimeError(
+                    f"vLLM teacher request to {self.endpoint_url} failed after "
+                    f"{self.max_retries} attempts: {err}"
+                ) from err
+        raise RuntimeError(f"vLLM teacher request failed: {last_err}")
+
+    def extract_topk(
+        self,
+        input_ids: torch.Tensor,
+        top_k: int,
+        targets: Optional[torch.Tensor] = None,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Query vLLM `/v1/completions` and return `(topk_ids, topk_logprobs)` of shape `(B, T, K)`."""
+        B, T = input_ids.shape
+        out_dev = input_ids.device
+        if B == 0 or T == 0:
+            return (
+                torch.empty((B, T, 0), dtype=torch.long, device=out_dev),
+                torch.empty((B, T, 0), dtype=torch.float32, device=out_dev),
+            )
+
+        x_rows = input_ids.detach().to("cpu", dtype=torch.long).tolist()
+        y_rows = (
+            targets.detach().to("cpu", dtype=torch.long).tolist()
+            if targets is not None
+            else None
+        )
+        prompts: list[list[int]] = []
+        for b in range(B):
+            tail_tok = 0
+            if y_rows is not None and len(y_rows[b]) == T:
+                cand = int(y_rows[b][-1])
+                if cand >= 0 and (self.vocab_size is None or cand < self.vocab_size):
+                    tail_tok = cand
+            prompts.append(x_rows[b] + [tail_tok])
+
+        payload = {
+            "model": self.model,
+            "prompt": prompts,
+            "max_tokens": 1,
+            "temperature": 0.0,
+            "prompt_logprobs": int(top_k),
+            "return_tokens_as_token_ids": True,
+        }
+        data = self._post_json(payload)
+        choices = data.get("choices")
+        if not isinstance(choices, list) or len(choices) != B:
+            raise RuntimeError(
+                f"vLLM teacher returned {len(choices) if isinstance(choices, list) else type(choices).__name__} "
+                f"choices for batch size {B}"
+            )
+
+        ordered_choices: list[Optional[dict[str, Any]]] = [None] * B
+        for i, ch in enumerate(choices):
+            idx = int(ch.get("index", i))
+            if not (0 <= idx < B):
+                raise RuntimeError(f"vLLM choice index {idx} out of range for batch size {B}")
+            ordered_choices[idx] = ch
+
+        idx_rows: list[list[list[int]]] = []
+        val_rows: list[list[list[float]]] = []
+        for b in range(B):
+            ch = ordered_choices[b]
+            assert ch is not None
+            plp = ch.get("prompt_logprobs")
+            used_prompt_logprobs = plp is not None
+            if plp is None:
+                lp_obj = ch.get("logprobs")
+                plp = lp_obj.get("top_logprobs") if isinstance(lp_obj, dict) else None
+            if not isinstance(plp, list):
+                raise RuntimeError(
+                    f"vLLM choice {b} missing prompt_logprobs / logprobs.top_logprobs"
+                )
+
+            if len(plp) >= T + 1:
+                positions = plp[1 : T + 1]
+            elif len(plp) == T and used_prompt_logprobs:
+                lp_obj = ch.get("logprobs")
+                gen_top = lp_obj.get("top_logprobs") if isinstance(lp_obj, dict) else None
+                if isinstance(gen_top, list) and len(gen_top) >= 1:
+                    positions = list(plp[1:T]) + [gen_top[0]]
+                else:
+                    raise RuntimeError(
+                        f"vLLM choice {b} returned prompt_logprobs of length {len(plp)} "
+                        f"for prompt length {T + 1} without fallback logprobs.top_logprobs[0]"
+                    )
+            else:
+                raise RuntimeError(
+                    f"vLLM choice {b} returned prompt_logprobs of length {len(plp)}, "
+                    f"expected at least {T + 1}"
+                )
+
+            b_ids: list[list[int]] = []
+            b_vals: list[list[float]] = []
+            for pos_entry in positions:
+                p_ids, p_vals = _parse_vllm_logprob_dict(
+                    pos_entry, top_k=top_k, vocab_size=self.vocab_size
+                )
+                b_ids.append(p_ids)
+                b_vals.append(p_vals)
+            idx_rows.append(b_ids)
+            val_rows.append(b_vals)
+
+        topk_idx = torch.tensor(idx_rows, dtype=torch.long, device=out_dev)
+        topk_vals = torch.tensor(val_rows, dtype=torch.float32, device=out_dev)
+        return topk_idx, topk_vals
+
+
 def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
     p = argparse.ArgumentParser(description="Stage 2 Online Logit KD trainer")
     p.add_argument("--student-ckpt", type=str, default="", help="Pretrained student checkpoint .pt")
@@ -506,6 +796,24 @@ def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
         type=str,
         default="bf16",
         choices=["bf16", "auto", "fp8", "int8", "fp32"],
+    )
+    p.add_argument(
+        "--teacher-vllm-url",
+        type=str,
+        default="",
+        help="Optional local vLLM server URL (e.g. http://127.0.0.1:8000); skips loading HF teacher weights",
+    )
+    p.add_argument(
+        "--teacher-vllm-model",
+        type=str,
+        default="",
+        help="Model name sent to vLLM /v1/completions (defaults to --teacher)",
+    )
+    p.add_argument(
+        "--teacher-vllm-timeout",
+        type=float,
+        default=120.0,
+        help="HTTP timeout in seconds for vLLM teacher requests (default: 120)",
     )
     p.add_argument("--out-dir", type=str, default="runs/kd")
     p.add_argument("--seed", type=int, default=42)
@@ -782,32 +1090,49 @@ def train_kd(
         )
     param_counts = count_parameters(student)
 
-    if teacher_model is None:
-        teacher = load_teacher_model(
-            args.teacher,
-            args.teacher_dtype,
-            device,
-            attn_implementation=args.teacher_attn_impl,
-        )
-    else:
-        teacher = teacher_model.to(device).eval()
-        for p in teacher.parameters():
-            p.requires_grad_(False)
+    teacher_vllm_url = str(getattr(args, "teacher_vllm_url", "") or "").strip()
+    teacher_vllm_model = str(getattr(args, "teacher_vllm_model", "") or "").strip() or args.teacher
+    teacher_vllm_timeout = float(getattr(args, "teacher_vllm_timeout", 120.0))
 
-    # Verify teacher/student vocab alignment so top-K gather indices cannot OOB or misalign.
-    t_cfg = getattr(teacher, "config", None)
-    t_text_cfg = getattr(t_cfg, "text_config", t_cfg) if t_cfg is not None else None
-    t_vocab = getattr(t_text_cfg, "vocab_size", None) if t_text_cfg is not None else None
-    if t_vocab is not None and int(t_vocab) != int(cfg.vocab_size):
-        raise ValueError(
-            f"Teacher vocab_size ({t_vocab}) != student vocab_size ({cfg.vocab_size}); "
-            f"token IDs must align for logit KD."
-        )
+    teacher: Optional[nn.Module] = None
+    vllm_teacher: Optional[VLLMTeacherClient] = None
     teacher_chunk_size = (
         args.teacher_chunk_size if args.teacher_chunk_size > 0 else args.ce_chunk_size
     )
-    teacher_chunked = _resolve_teacher_backbone_and_head(teacher) is not None
-    teacher_autocast_ctx = _build_teacher_autocast_ctx(teacher, args.teacher_dtype, use_cuda)
+    teacher_chunked = False
+    teacher_autocast_ctx = nullcontext
+
+    if teacher_vllm_url and teacher_model is None:
+        vllm_teacher = VLLMTeacherClient(
+            url=teacher_vllm_url,
+            model=teacher_vllm_model,
+            timeout=teacher_vllm_timeout,
+            vocab_size=cfg.vocab_size,
+        )
+    else:
+        if teacher_model is None:
+            teacher = load_teacher_model(
+                args.teacher,
+                args.teacher_dtype,
+                device,
+                attn_implementation=args.teacher_attn_impl,
+            )
+        else:
+            teacher = teacher_model.to(device).eval()
+            for p in teacher.parameters():
+                p.requires_grad_(False)
+
+        # Verify teacher/student vocab alignment so top-K gather indices cannot OOB or misalign.
+        t_cfg = getattr(teacher, "config", None)
+        t_text_cfg = getattr(t_cfg, "text_config", t_cfg) if t_cfg is not None else None
+        t_vocab = getattr(t_text_cfg, "vocab_size", None) if t_text_cfg is not None else None
+        if t_vocab is not None and int(t_vocab) != int(cfg.vocab_size):
+            raise ValueError(
+                f"Teacher vocab_size ({t_vocab}) != student vocab_size ({cfg.vocab_size}); "
+                f"token IDs must align for logit KD."
+            )
+        teacher_chunked = _resolve_teacher_backbone_and_head(teacher) is not None
+        teacher_autocast_ctx = _build_teacher_autocast_ctx(teacher, args.teacher_dtype, use_cuda)
 
     optimizer = build_optimizer(
         student,
@@ -951,10 +1276,17 @@ def train_kd(
         "fp8": {"enabled": bool(args.fp8), "recipe": args.fp8_recipe},
         "sft_data": bool(sft_data_path),
         "sft_assistant_only": sft_assistant_only if sft_data_path else False,
+        "teacher_backend": "vllm" if vllm_teacher is not None else "hf",
+        "teacher_vllm_url": vllm_teacher.endpoint_url if vllm_teacher is not None else "",
     }
 
+    teacher_desc = (
+        f"vllm:{vllm_teacher.model}@{vllm_teacher.endpoint_url}"
+        if vllm_teacher is not None
+        else args.teacher
+    )
     print(
-        f"[kd] variant={cfg.variant} teacher={args.teacher} top_k={args.top_k} "
+        f"[kd] variant={cfg.variant} teacher={teacher_desc} top_k={args.top_k} "
         f"T={args.temperature} alpha={args.alpha} loops={loop_min}..{loop_max} "
         f"max_trained_loops={cfg.max_trained_loops} teacher_chunked={teacher_chunked} "
         f"teacher_cs={teacher_chunk_size} steps={start_step}->{total_steps} "
@@ -996,13 +1328,19 @@ def train_kd(
             for _ in range(args.grad_accum):
                 x, y = prefetcher.next_batch()
 
-                topk_idx, topk_logits = extract_teacher_topk(
-                    teacher,
-                    x,
-                    top_k=args.top_k,
-                    chunk_size=teacher_chunk_size,
-                    autocast_ctx=teacher_autocast_ctx,
-                )
+                if vllm_teacher is not None:
+                    topk_idx, topk_logits = vllm_teacher.extract_topk(
+                        x, top_k=args.top_k, targets=y
+                    )
+                else:
+                    assert teacher is not None
+                    topk_idx, topk_logits = extract_teacher_topk(
+                        teacher,
+                        x,
+                        top_k=args.top_k,
+                        chunk_size=teacher_chunk_size,
+                        autocast_ctx=teacher_autocast_ctx,
+                    )
 
                 if use_inductor_cudagraphs:
                     torch.compiler.cudagraph_mark_step_begin()
@@ -1207,6 +1545,8 @@ def train_kd(
             link_or_copy_checkpoint(final_ckpt, out_dir / "ckpt_latest.pt")
     finally:
         prefetcher.close()
+        if vllm_teacher is not None:
+            vllm_teacher.close()
 
     return {
         "final_checkpoint": str(final_ckpt),
