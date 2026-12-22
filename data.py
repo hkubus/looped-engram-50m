@@ -31,9 +31,34 @@ class ShardSource:
 
 def _resolve_shard_path(base_dir: Path, raw_path: str) -> Path:
     p = Path(raw_path)
-    if p.is_absolute():
-        return p
-    return (base_dir / p).resolve()
+    if not p.is_absolute():
+        p = (base_dir / p).resolve()
+    if p.name.endswith(".bin.zst"):
+        p = p.with_name(p.name[:-4])
+    return p
+
+
+def _raw_manifest_path(base_dir: Path, raw_path: str) -> Path:
+    p = Path(raw_path)
+    return p if p.is_absolute() else (base_dir / p).resolve()
+
+
+def _memmap_bin(path: Path) -> np.memmap:
+    if path.suffix.lower() == ".zst" or path.name.lower().endswith(".zst"):
+        raise ValueError(
+            f"Cannot memmap compressed .zst shard directly: {path}. "
+            f"Decompress to .bin first (e.g. `zstd -d {path}`)."
+        )
+    return np.memmap(path, dtype=np.uint32, mode="r")
+
+
+def _extract_shard_field(item: dict[str, Any]) -> Optional[str]:
+    fp = item.get("path") or item.get("file") or item.get("filename") or item.get("name")
+    return str(fp) if fp else None
+
+
+def _extract_source_name(item: dict[str, Any]) -> str:
+    return str(item.get("source") or item.get("dataset") or item.get("domain") or "default")
 
 
 def parse_source_weights(spec: str) -> dict[str, float]:
@@ -74,6 +99,7 @@ def discover_shards(
 
     val_paths: list[Path] = []
     sources: list[ShardSource] = []
+    uncompressed_missing_zst: list[Path] = []
 
     if manifest_file is not None:
         base_dir = manifest_file.parent
@@ -82,24 +108,30 @@ def discover_shards(
         # Schema A: {"sources": [{"name": ..., "weight": ..., "shards": [...]}], "val_shards": [...]}
         if "sources" in data and isinstance(data["sources"], list):
             for entry in data["sources"]:
-                name = str(entry.get("name", "default"))
+                name = str(entry.get("name", entry.get("dataset", "default")))
                 weight = float(entry.get("weight", 1.0))
                 raw_shards = entry.get("shards", entry.get("files", []))
                 paths: list[Path] = []
                 for item in raw_shards:
-                    fp = item["path"] if isinstance(item, dict) else str(item)
+                    fp = _extract_shard_field(item) if isinstance(item, dict) else str(item)
+                    if not fp:
+                        continue
                     resolved = _resolve_shard_path(base_dir, fp)
                     if resolved.exists():
                         paths.append(resolved)
+                    elif fp.endswith(".zst") and _raw_manifest_path(base_dir, fp).exists():
+                        uncompressed_missing_zst.append(_raw_manifest_path(base_dir, fp))
                 if paths:
                     sources.append(ShardSource(name=name, weight=weight, paths=paths))
             for item in data.get("val_shards", data.get("val", [])):
-                fp = item["path"] if isinstance(item, dict) else str(item)
+                fp = _extract_shard_field(item) if isinstance(item, dict) else str(item)
+                if not fp:
+                    continue
                 resolved = _resolve_shard_path(base_dir, fp)
                 if resolved.exists():
                     val_paths.append(resolved)
 
-        # Schema B: {"shards": [{"path": ..., "source": ..., "split": "train"|"val", "weight": ...}]}
+        # Schema B: {"shards": [{"path"|"name": ..., "source"|"dataset": ..., "split": "train"|"val", "weight": ...}]}
         elif "shards" in data and isinstance(data["shards"], list):
             by_source: dict[str, list[Path]] = {}
             weights_by_source: dict[str, float] = {}
@@ -112,18 +144,22 @@ def discover_shards(
                         else:
                             by_source.setdefault("default", []).append(resolved)
                             weights_by_source.setdefault("default", 1.0)
+                    elif item.endswith(".zst") and _raw_manifest_path(base_dir, item).exists():
+                        uncompressed_missing_zst.append(_raw_manifest_path(base_dir, item))
                     continue
-                fp = item.get("path") or item.get("file") or item.get("filename")
+                fp = _extract_shard_field(item)
                 if not fp:
                     continue
-                resolved = _resolve_shard_path(base_dir, str(fp))
+                resolved = _resolve_shard_path(base_dir, fp)
                 if not resolved.exists():
+                    if fp.endswith(".zst") and _raw_manifest_path(base_dir, fp).exists():
+                        uncompressed_missing_zst.append(_raw_manifest_path(base_dir, fp))
                     continue
                 split = str(item.get("split", "train")).lower()
                 if split == "val" or split == "validation":
                     val_paths.append(resolved)
                 else:
-                    src = str(item.get("source", item.get("domain", "default")))
+                    src = _extract_source_name(item)
                     by_source.setdefault(src, []).append(resolved)
                     if "weight" in item:
                         weights_by_source[src] = float(item["weight"])
@@ -134,18 +170,30 @@ def discover_shards(
 
         # Schema C: {"train": [...], "val": [...]}
         elif "train" in data:
-            train_paths = [
-                _resolve_shard_path(base_dir, x["path"] if isinstance(x, dict) else str(x))
-                for x in data["train"]
-            ]
-            train_paths = [x for x in train_paths if x.exists()]
+            train_paths: list[Path] = []
+            for x in data["train"]:
+                fp = _extract_shard_field(x) if isinstance(x, dict) else str(x)
+                if not fp:
+                    continue
+                resolved = _resolve_shard_path(base_dir, fp)
+                if resolved.exists():
+                    train_paths.append(resolved)
+                elif fp.endswith(".zst") and _raw_manifest_path(base_dir, fp).exists():
+                    uncompressed_missing_zst.append(_raw_manifest_path(base_dir, fp))
             if train_paths:
                 sources.append(ShardSource(name="default", weight=1.0, paths=train_paths))
             for x in data.get("val", []):
-                resolved = _resolve_shard_path(base_dir, x["path"] if isinstance(x, dict) else str(x))
+                fp = _extract_shard_field(x) if isinstance(x, dict) else str(x)
+                if not fp:
+                    continue
+                resolved = _resolve_shard_path(base_dir, fp)
                 if resolved.exists():
                     val_paths.append(resolved)
     else:
+        if p.is_file() and (p.suffix.lower() == ".zst" or p.name.lower().endswith(".zst")):
+            raise ValueError(
+                f"Cannot memmap compressed .zst shard directly: {p}. Decompress to .bin first."
+            )
         if p.is_dir():
             matched = sorted(p.rglob("*.bin"))
         else:
@@ -154,6 +202,10 @@ def discover_shards(
         for f in matched:
             if not f.is_file():
                 continue
+            if f.suffix.lower() == ".zst" or f.name.lower().endswith(".zst"):
+                raise ValueError(
+                    f"Cannot memmap compressed .zst shard directly: {f}. Decompress to .bin first."
+                )
             if "val" in f.stem.lower():
                 val_paths.append(f)
             else:
@@ -162,6 +214,11 @@ def discover_shards(
             sources.append(ShardSource(name="default", weight=1.0, paths=train_files))
 
     if not sources:
+        if uncompressed_missing_zst:
+            raise ValueError(
+                f"Found compressed .zst shard(s) (e.g. {uncompressed_missing_zst[0]}) "
+                f"without decompressed .bin files. Decompress with `zstd -d` first."
+            )
         raise FileNotFoundError(f"No training .bin shards found at {data_path!r}")
 
     if source_weights_override:
@@ -194,7 +251,7 @@ class _SourceCursor:
     def _open_shard(self, idx: int) -> None:
         self.shard_idx = idx % len(self.source.paths)
         path = self.source.paths[self.shard_idx]
-        self._mm = np.memmap(path, dtype=np.uint32, mode="r")
+        self._mm = _memmap_bin(path)
 
     def read_tokens(self, n: int) -> np.ndarray:
         """Read exactly n uint32 tokens, wrapping cleanly across shards/epochs."""
@@ -268,7 +325,7 @@ class BinShardStream:
                     self.val_data.append((t[:, :-1].contiguous(), t[:, 1:].contiguous()))
             else:
                 # Reserve validation slice from the front of source 0's first shard
-                first_mm = np.memmap(self.sources[0].paths[0], dtype=np.uint32, mode="r")
+                first_mm = _memmap_bin(self.sources[0].paths[0])
                 if len(first_mm) > needed_val_tokens + chunk_len:
                     val_reserve_from_first = needed_val_tokens
                 val_cursor = _SourceCursor(self.sources[0])
@@ -285,13 +342,24 @@ class BinShardStream:
         self._weights = [s.weight for s in self.sources]
         self._lock = threading.Lock()
         self._stop_event = threading.Event()
-        self._queue: Optional[queue.Queue[tuple[torch.Tensor, torch.Tensor]]] = None
+        self._queue: Optional[
+            queue.Queue[tuple[Optional[tuple[tuple[torch.Tensor, torch.Tensor], dict[str, Any]]], Optional[BaseException]]]
+        ] = None
         self._thread: Optional[threading.Thread] = None
+        self._last_consumed_state: dict[str, Any] = self._snapshot_state_unlocked()
 
         if self.prefetch_batches > 0:
             self._start_prefetch()
 
-    def _produce_batch(self) -> tuple[torch.Tensor, torch.Tensor]:
+    def _snapshot_state_unlocked(self) -> dict[str, Any]:
+        return {
+            "cursors": [c.state_dict() for c in self._cursors],
+            "rng_state": self._rng.getstate(),
+        }
+
+    def _produce_batch_with_state(
+        self,
+    ) -> tuple[tuple[torch.Tensor, torch.Tensor], dict[str, Any]]:
         chunk_len = self.seq_len + 1
         rows: list[np.ndarray] = []
         with self._lock:
@@ -301,20 +369,34 @@ class BinShardStream:
                 else:
                     cur = self._rng.choices(self._cursors, weights=self._weights, k=1)[0]
                 rows.append(cur.read_tokens(chunk_len))
+            state_snapshot = self._snapshot_state_unlocked()
         arr = np.stack(rows, axis=0)
         t = torch.from_numpy(arr)
-        return t[:, :-1].contiguous(), t[:, 1:].contiguous()
+        batch = (t[:, :-1].contiguous(), t[:, 1:].contiguous())
+        return batch, state_snapshot
+
+    def _produce_batch(self) -> tuple[torch.Tensor, torch.Tensor]:
+        batch, _ = self._produce_batch_with_state()
+        return batch
 
     def _prefetch_loop(self) -> None:
         assert self._queue is not None
         while not self._stop_event.is_set():
             try:
-                batch = self._produce_batch()
-            except Exception:
+                payload = self._produce_batch_with_state()
+                item = (payload, None)
+            except BaseException as exc:
+                err_item = (None, exc)
+                while not self._stop_event.is_set():
+                    try:
+                        self._queue.put(err_item, timeout=0.1)
+                        break
+                    except queue.Full:
+                        continue
                 break
             while not self._stop_event.is_set():
                 try:
-                    self._queue.put(batch, timeout=0.1)
+                    self._queue.put(item, timeout=0.1)
                     break
                 except queue.Full:
                     continue
@@ -340,14 +422,24 @@ class BinShardStream:
 
     def next_batch(self) -> tuple[torch.Tensor, torch.Tensor]:
         if self._queue is not None:
-            return self._queue.get()
-        return self._produce_batch()
+            payload, exc = self._queue.get()
+            if exc is not None:
+                raise exc
+            assert payload is not None
+            batch, state_snapshot = payload
+            with self._lock:
+                self._last_consumed_state = state_snapshot
+            return batch
+        batch, state_snapshot = self._produce_batch_with_state()
+        with self._lock:
+            self._last_consumed_state = state_snapshot
+        return batch
 
     def state_dict(self) -> dict[str, Any]:
         with self._lock:
             return {
-                "cursors": [c.state_dict() for c in self._cursors],
-                "rng_state": self._rng.getstate(),
+                "cursors": [dict(c) for c in self._last_consumed_state["cursors"]],
+                "rng_state": self._last_consumed_state["rng_state"],
             }
 
     def load_state_dict(self, state: dict[str, Any]) -> None:
@@ -359,6 +451,7 @@ class BinShardStream:
                 cur.load_state_dict(c_state)
             if "rng_state" in state:
                 self._rng.setstate(state["rng_state"])
+            self._last_consumed_state = self._snapshot_state_unlocked()
         if was_prefetching:
             self._start_prefetch()
 

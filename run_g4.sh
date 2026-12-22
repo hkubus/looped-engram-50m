@@ -14,7 +14,7 @@ DATA_DIR="${DATA_DIR:-$SCRIPT_DIR/data/shards}"
 EVAL_DIR="${EVAL_DIR:-$SCRIPT_DIR/data/eval_bundle}"
 RUN_ROOT="${RUN_ROOT:-$SCRIPT_DIR/runs/g4}"
 VARIANT="${VARIANT:-looped_engram_50m}"
-TEACHER="${TEACHER:-Qwen/Qwen3.6-35B-A3B}"
+TEACHER="${TEACHER:-Qwen/Qwen3.6-35B-A3B-FP8}"
 TEACHER_DTYPE="${TEACHER_DTYPE:-bf16}"
 BACKUP_DIR="${BACKUP_DIR:-}"
 BACKUP_URL="${BACKUP_URL:-}"
@@ -89,8 +89,9 @@ PYTHON="${PYTHON:-python3}"
 download_file() {
   local url="$1"
   local dst="$2"
+  local force="${3:-0}"
   mkdir -p "$(dirname "$dst")"
-  if [[ -f "$dst" ]]; then
+  if [[ "$force" -eq 0 && -f "$dst" ]]; then
     return 0
   fi
   if command -v aria2c >/dev/null 2>&1; then
@@ -103,14 +104,26 @@ download_file() {
 # 1. Verify / install dependencies
 if [[ "$SKIP_DEPS" -eq 0 ]]; then
   echo "[g4] checking dependencies..."
-  if ! command -v aria2c >/dev/null 2>&1 && command -v apt-get >/dev/null 2>&1; then
-    apt-get update -qq && apt-get install -y -qq aria2 >/dev/null || true
+  if ( ! command -v aria2c >/dev/null 2>&1 || ! command -v zstd >/dev/null 2>&1 ) && command -v apt-get >/dev/null 2>&1; then
+    apt-get update -qq && apt-get install -y -qq aria2 zstd >/dev/null || true
   fi
-  "$PYTHON" -c "import torch, transformers, datasets, numpy" 2>/dev/null || \
-    pip install -q --upgrade torch transformers datasets numpy
+  "$PYTHON" -c "import torch, datasets, numpy" 2>/dev/null || \
+    pip install -q --upgrade torch datasets numpy
+  # Qwen3.6 requires transformers>=5.0.0; do not skip if an older Colab version is installed.
+  "$PYTHON" -c "
+import transformers
+parts = [int(x) for x in transformers.__version__.split('.')[:2] if x.isdigit()]
+assert len(parts) >= 2 and tuple(parts) >= (5, 0), transformers.__version__
+" 2>/dev/null || pip install -q --upgrade 'transformers>=5.0.0'
   "$PYTHON" -c "import liger_kernel" 2>/dev/null || \
     pip install -q liger-kernel || echo "[g4] note: liger-kernel unavailable, using built-in chunked CE"
-  "$PYTHON" -c "import torch; print('[g4] torch', torch.__version__, 'cuda:', torch.cuda.is_available(), torch.cuda.get_device_name(0) if torch.cuda.is_available() else 'cpu')"
+  if "$PYTHON" -c "import torch; raise SystemExit(0 if torch.cuda.is_available() else 1)" 2>/dev/null; then
+    "$PYTHON" -c "import causal_conv1d" 2>/dev/null || \
+      pip install -q causal-conv1d || echo "[g4] note: causal-conv1d unavailable"
+    "$PYTHON" -c "import fla" 2>/dev/null || \
+      pip install -q flash-linear-attention || echo "[g4] note: flash-linear-attention unavailable"
+  fi
+  "$PYTHON" -c "import torch, transformers; print('[g4] torch', torch.__version__, 'transformers', transformers.__version__, 'cuda:', torch.cuda.is_available(), torch.cuda.get_device_name(0) if torch.cuda.is_available() else 'cpu')"
 fi
 
 # 2. Pull pre-tokenized shards & eval bundle from CP_BASE_URL
@@ -119,37 +132,69 @@ if [[ "$SKIP_PULL" -eq 0 && -n "$CP_BASE_URL" ]]; then
   mkdir -p "$DATA_DIR" "$EVAL_DIR"
 
   echo "[g4] pulling manifest.json from $BASE ..."
-  download_file "$BASE/manifest.json" "$DATA_DIR/manifest.json"
+  download_file "$BASE/manifest.json" "$DATA_DIR/manifest.json" 1
 
   echo "[g4] pulling shard files listed in manifest.json ..."
   SHARD_LIST="$("$PYTHON" - "$DATA_DIR/manifest.json" <<'PY'
 import json, sys
 data = json.load(open(sys.argv[1], encoding="utf-8"))
-paths = []
+entries = []
+def add_item(item):
+    if isinstance(item, str):
+        entries.append((item, ""))
+    elif isinstance(item, dict):
+        fp = item.get("path") or item.get("file") or item.get("filename") or item.get("name")
+        if fp:
+            entries.append((str(fp), str(item.get("sha256") or "")))
 if "sources" in data and isinstance(data["sources"], list):
     for s in data["sources"]:
         for item in s.get("shards", s.get("files", [])):
-            paths.append(item["path"] if isinstance(item, dict) else str(item))
+            add_item(item)
     for item in data.get("val_shards", data.get("val", [])):
-        paths.append(item["path"] if isinstance(item, dict) else str(item))
+        add_item(item)
 elif "shards" in data and isinstance(data["shards"], list):
     for item in data["shards"]:
-        if isinstance(item, str):
-            paths.append(item)
-        else:
-            fp = item.get("path") or item.get("file") or item.get("filename")
-            if fp:
-                paths.append(str(fp))
+        add_item(item)
 elif "train" in data:
     for item in list(data.get("train", [])) + list(data.get("val", [])):
-        paths.append(item["path"] if isinstance(item, dict) else str(item))
-for p in dict.fromkeys(paths):
-    print(p)
+        add_item(item)
+seen = set()
+for fp, sha in entries:
+    if fp not in seen:
+        seen.add(fp)
+        print(f"{fp}\t{sha}")
 PY
 )"
-  while IFS= read -r rel; do
+  while IFS=$'\t' read -r rel sha; do
     [[ -z "$rel" ]] && continue
-    download_file "$BASE/$rel" "$DATA_DIR/$rel"
+    if [[ "$rel" == *.bin.zst ]]; then
+      bin_rel="${rel%.zst}"
+      if [[ -f "$DATA_DIR/$bin_rel" ]]; then
+        continue
+      fi
+      download_file "$BASE/$rel" "$DATA_DIR/$rel" 0
+      if [[ -n "$sha" ]] && command -v sha256sum >/dev/null 2>&1; then
+        got="$(sha256sum "$DATA_DIR/$rel" | awk '{print $1}')"
+        if [[ "$got" != "$sha" ]]; then
+          echo "[g4] sha256 mismatch for $rel (expected $sha, got $got)" >&2
+          rm -f "$DATA_DIR/$rel"
+          exit 1
+        fi
+      fi
+      echo "[g4] decompressing $rel -> $bin_rel ..."
+      zstd -d -f --no-progress "$DATA_DIR/$rel" -o "$DATA_DIR/$bin_rel.tmp"
+      mv "$DATA_DIR/$bin_rel.tmp" "$DATA_DIR/$bin_rel"
+    else
+      download_file "$BASE/$rel" "$DATA_DIR/$rel" 0
+      if [[ -n "$sha" ]] && command -v sha256sum >/dev/null 2>&1; then
+        got="$(sha256sum "$DATA_DIR/$rel" | awk '{print $1}')"
+        if [[ "$got" != "$sha" ]]; then
+          echo "[g4] sha256 mismatch for $rel (expected $sha, got $got)" >&2
+          rm -f "$DATA_DIR/$rel"
+          exit 1
+        fi
+      fi
+    fi
   done <<< "$SHARD_LIST"
 
   echo "[g4] pulling eval_bundle.tar.gz ..."
@@ -175,6 +220,8 @@ if [[ "$SKIP_ABLATION" -eq 0 ]]; then
       --out-dir "$RUN_ROOT/ablation/$v" \
       --optimizer muon \
       --lr-schedule wsd \
+      --muon-lr 2e-3 \
+      --muon-wd 0.03 \
       --max-tokens "$ABLATION_TOKENS" \
       --seq-len 2048 \
       --batch-size 16 \
@@ -182,6 +229,7 @@ if [[ "$SKIP_ABLATION" -eq 0 ]]; then
       --dtype bf16 \
       --grad-checkpoint \
       --ce-chunk-size 1024 \
+      --keep-last-ckpts 3 \
       --resume auto \
       "${DATA_ARGS[@]}" \
       "${BACKUP_ARGS[@]}"
@@ -198,7 +246,8 @@ if [[ "$SKIP_PRETRAIN" -eq 0 ]]; then
     --optimizer muon \
     --lr-schedule wsd \
     --lr 6e-4 \
-    --muon-lr 0.02 \
+    --muon-lr 2e-3 \
+    --muon-wd 0.03 \
     --max-tokens "$PRETRAIN_TOKENS" \
     --seq-len 2048 \
     --batch-size 16 \
@@ -208,6 +257,7 @@ if [[ "$SKIP_PRETRAIN" -eq 0 ]]; then
     --ce-chunk-size 1024 \
     --eval-every 500 \
     --save-every 500 \
+    --keep-last-ckpts 3 \
     --resume auto \
     "${DATA_ARGS[@]}" \
     "${BACKUP_ARGS[@]}"
@@ -231,19 +281,21 @@ if [[ "$SKIP_KD" -eq 0 ]]; then
     --optimizer muon \
     --lr-schedule cosine \
     --lr 3e-4 \
-    --muon-lr 0.01 \
+    --muon-lr 1e-3 \
+    --muon-wd 0.03 \
     --top-k 64 \
     --temperature 2.0 \
     --alpha 0.7 \
     --max-tokens "$KD_TOKENS" \
     --seq-len 2048 \
-    --batch-size 8 \
-    --grad-accum 8 \
+    --batch-size 4 \
+    --grad-accum 16 \
     --dtype bf16 \
     --grad-checkpoint \
     --ce-chunk-size 1024 \
     --eval-every 250 \
     --save-every 250 \
+    --keep-last-ckpts 3 \
     --resume auto \
     "${DATA_ARGS[@]}" \
     "${BACKUP_ARGS[@]}"
@@ -272,6 +324,7 @@ if [[ "$SKIP_SFT" -eq 0 ]]; then
     --grad-checkpoint \
     --ce-chunk-size 1024 \
     --save-every 200 \
+    --keep-last-ckpts 3 \
     --resume auto \
     "${BACKUP_ARGS[@]}"
 fi

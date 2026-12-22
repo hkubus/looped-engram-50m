@@ -49,7 +49,7 @@ class _ChunkedLinearCEFunction(torch.autograd.Function):
             n_valid = int(mask.sum().item())
             if n_valid == 0:
                 continue
-            logits_c = F.linear(x_c, weight).float()
+            logits_c = F.linear(x_c.float(), weight.float()).float()
             loss_c = F.cross_entropy(
                 logits_c, t_c, ignore_index=ignore_index, reduction="sum"
             )
@@ -93,7 +93,7 @@ class _ChunkedLinearCEFunction(torch.autograd.Function):
             if not bool(mask.any().item()):
                 continue
             x_c = x[start:end]
-            logits_c = F.linear(x_c, weight).float()
+            logits_c = F.linear(x_c.float(), weight.float()).float()
             probs_c = F.softmax(logits_c, dim=-1)
 
             # dL/dlogits = (probs - one_hot(target)) * mask * scale
@@ -159,7 +159,7 @@ def _kd_chunk_loss(
     ignore_index: int,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Compute (kl_sum, ce_sum) for a single token chunk."""
-    logits_c = F.linear(x_c, weight).float()  # (C, V)
+    logits_c = F.linear(x_c.float(), weight.float()).float()  # (C, V)
 
     # Full-vocab normalized student log-probs on teacher's top-K indices
     inv_t = 1.0 / temperature

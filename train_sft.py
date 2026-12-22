@@ -31,8 +31,11 @@ from model import build_model, count_parameters
 from optim import build_optimizer
 from tokenizer_utils import load_qwen_tokenizer
 from train import (
+    backup_checkpoint,
     find_resume_checkpoint,
     get_lr_multiplier,
+    link_or_copy_checkpoint,
+    rotate_step_checkpoints,
     save_checkpoint,
     set_seed,
 )
@@ -136,45 +139,107 @@ def pack_sft_sequences(
     examples: Iterable[tuple[list[int], list[bool]]],
     seq_len: int,
     separator_id: int = QWEN_EOT_TOKEN_ID,
+    pad_id: Optional[int] = None,
 ) -> Iterator[tuple[torch.Tensor, torch.Tensor]]:
-    """Pack variable-length (token_ids, loss_mask) conversations into (x, y) blocks.
+    """Pack variable-length (token_ids, loss_mask) conversations on whole-conversation boundaries.
 
-    Each yielded (x, y) has shape (seq_len,), where:
-      - x = block[:-1]
-      - y = block[1:] with positions where mask[1:] is False replaced by -100.
-    Separator tokens between packed conversations are always masked out (-100).
+    Never splits a conversation across two blocks (so no block ever starts mid-assistant-turn
+    with orphaned supervised tokens). Conversations longer than `seq_len + 1` are truncated
+    from the start and skipped if the truncated prefix has no supervised tokens. Any trailing
+    space in a flushed block is padded with `pad_id` (defaulting to `separator_id`) and `-100`
+    labels.
     """
     chunk_len = seq_len + 1
+    fill_id = int(separator_id if pad_id is None else pad_id)
     buf_ids: list[int] = []
     buf_mask: list[bool] = []
 
+    def _make_block(ids_in: list[int], mask_in: list[bool]) -> Optional[tuple[torch.Tensor, torch.Tensor]]:
+        if len(ids_in) < chunk_len:
+            pad_n = chunk_len - len(ids_in)
+            blk_ids = ids_in + [fill_id] * pad_n
+            blk_mask = mask_in + [False] * pad_n
+        else:
+            blk_ids = ids_in[:chunk_len]
+            blk_mask = mask_in[:chunk_len]
+        x = torch.tensor(blk_ids[:-1], dtype=torch.long)
+        y = torch.tensor(
+            [tok if keep else -100 for tok, keep in zip(blk_ids[1:], blk_mask[1:])],
+            dtype=torch.long,
+        )
+        if bool((y != -100).any().item()):
+            return x, y
+        return None
+
+    skipped_since_yield = 0
     for ids, mask in examples:
         if not ids:
             continue
         if len(ids) != len(mask):
             raise ValueError(f"Mismatched lengths: ids={len(ids)} vs mask={len(mask)}")
+
+        # Truncate overly long conversations cleanly (never starting mid-assistant-turn).
+        if len(ids) > chunk_len:
+            if any(mask[1:chunk_len]):
+                ids = ids[:chunk_len]
+                mask = mask[:chunk_len]
+            elif any(mask):
+                # Prompt prefix exceeds seq_len: window around the first assistant turn
+                # while keeping preceding prompt context so the block starts on masked tokens.
+                first_sup = mask.index(True)
+                turn_end = first_sup
+                while turn_end < len(mask) and mask[turn_end]:
+                    turn_end += 1
+                end = min(len(ids), max(chunk_len, min(turn_end, first_sup + max(1, chunk_len // 2))))
+                start = max(0, end - chunk_len)
+                ids = ids[start:end]
+                mask = list(mask[start:end])
+                # Guard: never allow orphaned supervised tokens at index 0.
+                i = 0
+                while i < len(mask) and mask[i]:
+                    mask[i] = False
+                    i += 1
+            else:
+                ids = []
+                mask = []
+
+        # Skip conversations that contribute no supervised assistant target.
+        if not ids or not any(mask[1:]):
+            skipped_since_yield += 1
+            if skipped_since_yield >= 10_000:
+                raise ValueError(
+                    f"Skipped {skipped_since_yield} consecutive SFT examples with no supervised "
+                    f"tokens fitting seq_len={seq_len}."
+                )
+            continue
+
+        needed = len(ids) + (1 if buf_ids else 0)
+        if buf_ids and len(buf_ids) + needed > chunk_len:
+            blk = _make_block(buf_ids, buf_mask)
+            buf_ids = []
+            buf_mask = []
+            if blk is not None:
+                skipped_since_yield = 0
+                yield blk
+
         if buf_ids:
             buf_ids.append(separator_id)
             buf_mask.append(False)
         buf_ids.extend(ids)
         buf_mask.extend(mask)
 
-        while len(buf_ids) >= chunk_len:
-            blk_ids = buf_ids[:chunk_len]
-            blk_mask = buf_mask[:chunk_len]
-            del buf_ids[:chunk_len]
-            del buf_mask[:chunk_len]
+        if len(buf_ids) >= chunk_len:
+            blk = _make_block(buf_ids, buf_mask)
+            buf_ids = []
+            buf_mask = []
+            if blk is not None:
+                skipped_since_yield = 0
+                yield blk
 
-            x = torch.tensor(blk_ids[:-1], dtype=torch.long)
-            y_raw = blk_ids[1:]
-            m_raw = blk_mask[1:]
-            y = torch.tensor(
-                [tok if keep else -100 for tok, keep in zip(y_raw, m_raw)],
-                dtype=torch.long,
-            )
-            # Only yield blocks that have at least one supervised assistant token
-            if bool((y != -100).any().item()):
-                yield x, y
+    if buf_ids:
+        blk = _make_block(buf_ids, buf_mask)
+        if blk is not None:
+            yield blk
 
 
 def iter_sft_records(
@@ -219,7 +284,7 @@ def iter_sft_records(
 
 
 class PackedSFTStream:
-    """Batching iterator over packed Qwen ChatML SFT sequences."""
+    """Resumable batching iterator over whole-conversation-packed Qwen ChatML SFT sequences."""
 
     def __init__(
         self,
@@ -232,26 +297,42 @@ class PackedSFTStream:
         hf_split: str = "train",
         seed: int = 42,
     ) -> None:
-        self.seq_len = seq_len
-        self.batch_size = batch_size
-        sep_id = tokenizer.pad_token_id
-        if sep_id is None:
-            sep_id = QWEN_EOT_TOKEN_ID
+        self.tokenizer = tokenizer
+        self.seq_len = int(seq_len)
+        self.batch_size = int(batch_size)
+        self.jsonl_path = jsonl_path
+        self.hf_dataset = hf_dataset
+        self.hf_config = hf_config
+        self.hf_split = hf_split
+        self.seed = int(seed)
+        eos_id = getattr(tokenizer, "eos_token_id", None)
+        pad_id = getattr(tokenizer, "pad_token_id", None)
+        if eos_id is None:
+            eos_id = pad_id if pad_id is not None else QWEN_EOT_TOKEN_ID
+        self.pad_id = int(eos_id)
+        self.batches_yielded = 0
+        self._reset_iter()
 
+    def _reset_iter(self) -> None:
         def _encoded_iter() -> Iterator[tuple[list[int], list[bool]]]:
             for rec in iter_sft_records(
-                jsonl_path=jsonl_path,
-                hf_dataset=hf_dataset,
-                hf_config=hf_config,
-                hf_split=hf_split,
-                seed=seed,
+                jsonl_path=self.jsonl_path,
+                hf_dataset=self.hf_dataset,
+                hf_config=self.hf_config,
+                hf_split=self.hf_split,
+                seed=self.seed,
             ):
                 msgs = normalize_messages(rec)
                 if not msgs:
                     continue
-                yield format_chatml_with_mask(msgs, tokenizer)
+                yield format_chatml_with_mask(msgs, self.tokenizer)
 
-        self._pack_iter = pack_sft_sequences(_encoded_iter(), seq_len=seq_len, separator_id=int(sep_id))
+        self._pack_iter = pack_sft_sequences(
+            _encoded_iter(),
+            seq_len=self.seq_len,
+            separator_id=self.pad_id,
+            pad_id=self.pad_id,
+        )
 
     def next_batch(self) -> tuple[torch.Tensor, torch.Tensor]:
         xs: list[torch.Tensor] = []
@@ -260,7 +341,23 @@ class PackedSFTStream:
             x, y = next(self._pack_iter)
             xs.append(x)
             ys.append(y)
+        self.batches_yielded += 1
         return torch.stack(xs, dim=0), torch.stack(ys, dim=0)
+
+    def state_dict(self) -> dict[str, Any]:
+        return {
+            "batches_yielded": self.batches_yielded,
+            "seed": self.seed,
+        }
+
+    def load_state_dict(self, state: dict[str, Any]) -> None:
+        target_batches = int(state.get("batches_yielded", 0))
+        if "seed" in state:
+            self.seed = int(state["seed"])
+        self.batches_yielded = 0
+        self._reset_iter()
+        for _ in range(target_batches):
+            self.next_batch()
 
 
 def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
@@ -289,7 +386,8 @@ def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
     # Optimization
     p.add_argument("--optimizer", type=str, default="adamw", choices=["adamw", "muon"])
     p.add_argument("--lr", type=float, default=5e-5)
-    p.add_argument("--muon-lr", type=float, default=2e-3)
+    p.add_argument("--muon-lr", type=float, default=2e-4)
+    p.add_argument("--muon-wd", type=float, default=0.01)
     p.add_argument("--muon-momentum", type=float, default=0.95)
     p.add_argument("--lr-schedule", type=str, default="cosine", choices=["wsd", "cosine"])
     p.add_argument("--min-lr-ratio", type=float, default=0.05)
@@ -308,6 +406,12 @@ def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
     p.add_argument("--device", type=str, default="auto", choices=["auto", "cuda", "cpu"])
     p.add_argument("--log-every", type=int, default=10)
     p.add_argument("--save-every", type=int, default=250)
+    p.add_argument(
+        "--keep-last-ckpts",
+        type=int,
+        default=3,
+        help="Maximum number of ckpt_step_*.pt files to retain (<=0 keeps all)",
+    )
     p.add_argument("--resume", type=str, default="")
     p.add_argument("--backup-dir", type=str, default="")
     p.add_argument("--backup-url", type=str, default="")
@@ -387,6 +491,7 @@ def train_sft(
         lr=args.lr,
         muon_lr=args.muon_lr,
         weight_decay=args.weight_decay,
+        muon_weight_decay=args.muon_wd,
         engram_lr_mult=args.engram_lr_mult,
         engram_weight_decay=args.engram_wd,
         muon_momentum=args.muon_momentum,
@@ -401,6 +506,14 @@ def train_sft(
             scaler.load_state_dict(resume_payload["scaler_state_dict"])
         start_step = int(resume_payload.get("step", 0))
         tokens_seen = int(resume_payload.get("tokens_seen", 0))
+        rng_state = resume_payload.get("rng_state")
+        if rng_state is not None:
+            if "python" in rng_state:
+                random.setstate(rng_state["python"])
+            if "torch" in rng_state:
+                torch.set_rng_state(rng_state["torch"])
+            if use_cuda and rng_state.get("cuda") is not None:
+                torch.cuda.set_rng_state_all(rng_state["cuda"])
 
     if use_cuda and not args.no_compile:
         model = torch.compile(model)
@@ -415,6 +528,8 @@ def train_sft(
         hf_split=args.hf_split,
         seed=args.seed,
     )
+    if resume_payload is not None and "data_state" in resume_payload:
+        stream.load_state_dict(resume_payload["data_state"])
 
     tokens_per_step = args.batch_size * args.grad_accum * args.seq_len
     total_steps = (
@@ -435,7 +550,7 @@ def train_sft(
     model.train()
     t_log = time.perf_counter()
     tokens_since_log = 0
-    loss_history: list[float] = []
+    loss_history_tensors: list[torch.Tensor] = []
 
     for step in range(start_step + 1, total_steps + 1):
         lr_mult = get_lr_multiplier(
@@ -445,7 +560,7 @@ def train_sft(
             group["lr"] = float(group.get("base_lr", args.lr)) * lr_mult
 
         optimizer.zero_grad(set_to_none=True)
-        accum_loss = 0.0
+        accum_loss = torch.zeros((), dtype=torch.float32, device=device)
 
         for _ in range(args.grad_accum):
             x, y = stream.next_batch()
@@ -459,7 +574,7 @@ def train_sft(
                 scaler.scale(loss).backward()
             else:
                 loss.backward()
-            accum_loss += float(out.loss.detach().item()) / args.grad_accum
+            accum_loss = accum_loss + out.loss.detach().float() / args.grad_accum
 
         if args.grad_clip > 0:
             if scaler.is_enabled():
@@ -474,22 +589,23 @@ def train_sft(
 
         tokens_seen += tokens_per_step
         tokens_since_log += tokens_per_step
-        loss_history.append(accum_loss)
+        loss_history_tensors.append(accum_loss)
 
         if step % args.log_every == 0 or step == start_step + 1 or step == total_steps:
             dt = max(1e-6, time.perf_counter() - t_log)
             tok_s = tokens_since_log / dt
             cur_lr = optimizer.param_groups[0]["lr"]
+            loss_val = float(accum_loss.item())
             rec = {
                 "step": step,
                 "tokens_seen": tokens_seen,
-                "sft_loss": round(accum_loss, 4),
+                "sft_loss": round(loss_val, 4),
                 "lr": cur_lr,
                 "tok_s": round(tok_s, 1),
             }
             print(
                 f"[sft] step {step:6d}/{total_steps} | tok {tokens_seen:10,d} | "
-                f"loss {accum_loss:.4f} | lr {cur_lr:.2e} | {tok_s:,.0f} tok/s",
+                f"loss {loss_val:.4f} | lr {cur_lr:.2e} | {tok_s:,.0f} tok/s",
                 flush=True,
             )
             with metrics_path.open("a", encoding="utf-8") as f:
@@ -498,8 +614,10 @@ def train_sft(
             tokens_since_log = 0
 
         if args.save_every > 0 and step % args.save_every == 0:
+            step_ckpt = out_dir / f"ckpt_step_{step}.pt"
+            latest_ckpt = out_dir / "ckpt_latest.pt"
             save_checkpoint(
-                out_dir / "ckpt_latest.pt",
+                step_ckpt,
                 model,
                 optimizer,
                 cfg,
@@ -507,10 +625,15 @@ def train_sft(
                 tokens_seen,
                 None,
                 param_counts,
+                data_state=stream.state_dict(),
                 scaler=scaler,
-                backup_dir=args.backup_dir,
-                backup_url=args.backup_url,
             )
+            link_or_copy_checkpoint(step_ckpt, latest_ckpt)
+            if args.backup_dir or args.backup_url:
+                backup_checkpoint(
+                    latest_ckpt, backup_dir=args.backup_dir, backup_url=args.backup_url
+                )
+            rotate_step_checkpoints(out_dir, args.keep_last_ckpts)
 
     final_ckpt = out_dir / "ckpt_final.pt"
     save_checkpoint(
@@ -522,15 +645,17 @@ def train_sft(
         tokens_seen,
         None,
         param_counts,
+        data_state=stream.state_dict(),
         scaler=scaler,
         backup_dir=args.backup_dir,
         backup_url=args.backup_url,
     )
+    link_or_copy_checkpoint(final_ckpt, out_dir / "ckpt_latest.pt")
     return {
         "final_checkpoint": str(final_ckpt),
         "steps": total_steps,
         "tokens_seen": tokens_seen,
-        "loss_history": loss_history,
+        "loss_history": [float(t.item()) for t in loss_history_tensors],
     }
 
 

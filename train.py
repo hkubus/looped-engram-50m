@@ -255,6 +255,36 @@ def save_checkpoint(
         backup_checkpoint(path, backup_dir=backup_dir, backup_url=backup_url)
 
 
+def link_or_copy_checkpoint(src: Path, dst: Path) -> None:
+    """Atomically hardlink src -> dst (falling back to copy across filesystems)."""
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    tmp_dst = dst.with_suffix(dst.suffix + ".tmp")
+    if tmp_dst.exists():
+        tmp_dst.unlink()
+    try:
+        os.link(src, tmp_dst)
+    except OSError:
+        shutil.copy2(src, tmp_dst)
+    os.replace(tmp_dst, dst)
+
+
+def rotate_step_checkpoints(out_dir: Path, keep_last: int) -> None:
+    """Keep only the newest `keep_last` ckpt_step_*.pt files when keep_last > 0."""
+    if keep_last <= 0:
+        return
+    step_ckpts = sorted(
+        out_dir.glob("ckpt_step_*.pt"),
+        key=lambda x: int(x.stem.split("_")[-1]) if x.stem.split("_")[-1].isdigit() else -1,
+    )
+    if len(step_ckpts) <= keep_last:
+        return
+    for old_ckpt in step_ckpts[:-keep_last]:
+        try:
+            old_ckpt.unlink()
+        except OSError:
+            pass
+
+
 def find_resume_checkpoint(out_dir: Path, resume: str) -> Optional[Path]:
     """Resolve --resume auto|<path> to a checkpoint Path if available."""
     if not resume:
@@ -320,7 +350,8 @@ def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
     # Optimization & LR schedule
     p.add_argument("--optimizer", type=str, default="adamw", choices=["adamw", "muon"])
     p.add_argument("--lr", type=float, default=6e-4)
-    p.add_argument("--muon-lr", type=float, default=0.02)
+    p.add_argument("--muon-lr", type=float, default=2e-3)
+    p.add_argument("--muon-wd", type=float, default=0.03)
     p.add_argument("--muon-momentum", type=float, default=0.95)
     p.add_argument("--lr-schedule", type=str, default="wsd", choices=["wsd", "cosine"])
     p.add_argument("--min-lr-ratio", type=float, default=0.1)
@@ -360,6 +391,12 @@ def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
     p.add_argument("--log-every", type=int, default=10)
     p.add_argument("--eval-every", type=int, default=200)
     p.add_argument("--save-every", type=int, default=500)
+    p.add_argument(
+        "--keep-last-ckpts",
+        type=int,
+        default=3,
+        help="Maximum number of ckpt_step_*.pt files to retain (<=0 keeps all)",
+    )
     p.add_argument("--resume", type=str, default="", help="Resume from 'auto' or explicit checkpoint path")
     p.add_argument("--backup-dir", type=str, default="", help="Optional directory to mirror checkpoints (e.g. Google Drive)")
     p.add_argument("--backup-url", type=str, default="", help="Optional HTTP PUT base URL to upload checkpoints (e.g. copyparty)")
@@ -444,6 +481,7 @@ def train(args: argparse.Namespace) -> dict:
         lr=args.lr,
         muon_lr=args.muon_lr,
         weight_decay=args.weight_decay,
+        muon_weight_decay=args.muon_wd,
         engram_lr_mult=args.engram_lr_mult,
         engram_weight_decay=args.engram_wd,
         muon_momentum=args.muon_momentum,
@@ -561,8 +599,8 @@ def train(args: argparse.Namespace) -> dict:
                 group["lr"] = base * lr_mult
 
             optimizer.zero_grad(set_to_none=True)
-            accum_loss = 0.0
-            accum_final_loss = 0.0
+            accum_loss = torch.zeros((), dtype=torch.float32, device=device)
+            accum_final_loss = torch.zeros((), dtype=torch.float32, device=device)
 
             for _ in range(args.grad_accum):
                 x, y = train_stream.next_batch()
@@ -577,11 +615,11 @@ def train(args: argparse.Namespace) -> dict:
                 else:
                     loss.backward()
 
-                accum_loss += float(out.loss.detach().item()) / args.grad_accum
+                accum_loss = accum_loss + out.loss.detach().float() / args.grad_accum
                 if out.final_loss is not None:
-                    accum_final_loss += float(out.final_loss.detach().item()) / args.grad_accum
+                    accum_final_loss = accum_final_loss + out.final_loss.detach().float() / args.grad_accum
                 else:
-                    accum_final_loss += float(out.loss.detach().item()) / args.grad_accum
+                    accum_final_loss = accum_final_loss + out.loss.detach().float() / args.grad_accum
 
             if args.grad_clip > 0:
                 if scaler.is_enabled():
@@ -625,17 +663,19 @@ def train(args: argparse.Namespace) -> dict:
                 dt = max(1e-6, time.perf_counter() - t_log)
                 tok_s = tokens_since_log / dt
                 cur_lr = optimizer.param_groups[0]["lr"]
+                loss_val = float(accum_loss.item())
+                final_loss_val = float(accum_final_loss.item())
                 record = {
                     "step": step,
                     "tokens_seen": tokens_seen,
-                    "loss": round(accum_loss, 4),
-                    "final_loss": round(accum_final_loss, 4),
+                    "loss": round(loss_val, 4),
+                    "final_loss": round(final_loss_val, 4),
                     "lr": cur_lr,
                     "tok_s": round(tok_s, 1),
                 }
                 print(
                     f"step {step:6d}/{total_steps} | tok {tokens_seen:11,d} | "
-                    f"loss {accum_loss:.4f} (final {accum_final_loss:.4f}) | "
+                    f"loss {loss_val:.4f} (final {final_loss_val:.4f}) | "
                     f"lr {cur_lr:.2e} | {tok_s:,.0f} tok/s",
                     flush=True,
                 )
@@ -683,23 +723,10 @@ def train(args: argparse.Namespace) -> dict:
                     )
 
             if args.save_every > 0 and step % args.save_every == 0:
+                step_ckpt = out_dir / f"ckpt_step_{step}.pt"
+                latest_ckpt = out_dir / "ckpt_latest.pt"
                 save_checkpoint(
-                    out_dir / "ckpt_latest.pt",
-                    model,
-                    optimizer,
-                    cfg,
-                    step,
-                    tokens_seen,
-                    last_val_ppl,
-                    param_counts,
-                    best_val_ppl=best_val_ppl,
-                    data_state=_get_data_state(),
-                    scaler=scaler,
-                    backup_dir=args.backup_dir,
-                    backup_url=args.backup_url,
-                )
-                save_checkpoint(
-                    out_dir / f"ckpt_step_{step}.pt",
+                    step_ckpt,
                     model,
                     optimizer,
                     cfg,
@@ -711,6 +738,12 @@ def train(args: argparse.Namespace) -> dict:
                     data_state=_get_data_state(),
                     scaler=scaler,
                 )
+                link_or_copy_checkpoint(step_ckpt, latest_ckpt)
+                if args.backup_dir or args.backup_url:
+                    backup_checkpoint(
+                        latest_ckpt, backup_dir=args.backup_dir, backup_url=args.backup_url
+                    )
+                rotate_step_checkpoints(out_dir, args.keep_last_ckpts)
 
         final_ckpt = out_dir / "ckpt_final.pt"
         save_checkpoint(
@@ -728,19 +761,7 @@ def train(args: argparse.Namespace) -> dict:
             backup_dir=args.backup_dir,
             backup_url=args.backup_url,
         )
-        save_checkpoint(
-            out_dir / "ckpt_latest.pt",
-            model,
-            optimizer,
-            cfg,
-            total_steps,
-            tokens_seen,
-            last_val_ppl,
-            param_counts,
-            best_val_ppl=best_val_ppl,
-            data_state=_get_data_state(),
-            scaler=scaler,
-        )
+        link_or_copy_checkpoint(final_ckpt, out_dir / "ckpt_latest.pt")
     finally:
         if hasattr(train_stream, "close"):
             train_stream.close()

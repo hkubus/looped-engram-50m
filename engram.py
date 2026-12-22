@@ -131,9 +131,10 @@ class EngramTable(nn.Module):
             Tensor of shape (B, T, engram_dim)
         """
         c0 = self._canonicalize(input_ids)  # (B, T), int64
-        # Strictly causal left-shifts with zero-padding at sequence start.
-        c1 = F.pad(c0[:, :-1], (1, 0), value=0)  # c[t-1]
-        c2 = F.pad(c0[:, :-2], (2, 0), value=0)  # c[t-2]
+        _, T = c0.shape
+        # Strictly causal left-shifts with zero-padding at sequence start (safe for T=1, 2).
+        c1 = F.pad(c0[:, :-1], (1, 0), value=0)[:, :T]  # c[t-1]
+        c2 = F.pad(c0[:, :-2], (2, 0), value=0)[:, :T]  # c[t-2]
 
         parts: list[torch.Tensor] = []
 

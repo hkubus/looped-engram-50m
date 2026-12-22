@@ -10,6 +10,7 @@ All three variants share:
 from __future__ import annotations
 
 from dataclasses import dataclass
+import math
 from typing import Any, Optional
 
 import torch
@@ -28,7 +29,7 @@ class ModelOutput:
     logits: Optional[torch.Tensor] = None
     loss: Optional[torch.Tensor] = None
     final_loss: Optional[torch.Tensor] = None
-    exit_losses: Optional[list[float]] = None
+    exit_losses: Optional[list[torch.Tensor]] = None
     exit_hiddens: Optional[list[torch.Tensor]] = None
 
 
@@ -209,6 +210,8 @@ class BaseFactorizedLM(nn.Module):
                     nn.init.zeros_(mod.bias)
             elif isinstance(mod, nn.Embedding):
                 nn.init.normal_(mod.weight, mean=0.0, std=std)
+        # Preserve token embedding variance through the factorized projection (std = 1/sqrt(d_emb)).
+        nn.init.normal_(self.emb_proj_in.weight, mean=0.0, std=1.0 / math.sqrt(self.cfg.d_emb))
 
     def embed_tokens(self, input_ids: torch.Tensor) -> torch.Tensor:
         return self.emb_proj_in(self.tok_emb(input_ids))
@@ -233,11 +236,15 @@ class BaseFactorizedLM(nn.Module):
 
     @staticmethod
     def _ce_loss(logits: torch.Tensor, targets: torch.Tensor) -> torch.Tensor:
-        return F.cross_entropy(
-            logits.reshape(-1, logits.size(-1)),
-            targets.reshape(-1),
+        flat_targets = targets.reshape(-1)
+        loss_sum = F.cross_entropy(
+            logits.reshape(-1, logits.size(-1)).float(),
+            flat_targets,
             ignore_index=-100,
+            reduction="sum",
         )
+        valid_count = (flat_targets != -100).sum()
+        return loss_sum / valid_count.clamp(min=1).to(dtype=loss_sum.dtype)
 
     def set_grad_checkpointing(self, enabled: bool) -> None:
         self.grad_checkpoint = bool(enabled)
@@ -299,7 +306,7 @@ class PlainTransformer(BaseFactorizedLM):
             logits=logits,
             loss=loss,
             final_loss=loss,
-            exit_losses=[float(loss.detach())] if loss is not None else None,
+            exit_losses=[loss.detach()] if loss is not None else None,
             exit_hiddens=[h_emb] if return_exit_hiddens else None,
         )
 
@@ -424,14 +431,19 @@ class LoopedTransformer(BaseFactorizedLM):
         exit_weights = self._get_exit_weights(R) if targets is not None else None
         total_loss: Optional[torch.Tensor] = None
         final_loss: Optional[torch.Tensor] = None
-        exit_losses: list[float] = []
+        exit_losses: list[torch.Tensor] = []
         exit_hiddens: list[torch.Tensor] = []
         final_logits: Optional[torch.Tensor] = None
 
         core_inject_idx = self.cfg.engram_core_layer_idx
+        max_trained = (
+            self.cfg.max_trained_loops
+            if getattr(self.cfg, "max_trained_loops", 0) > 0
+            else self.cfg.default_num_loops
+        )
 
         for r in range(R):
-            r_idx = min(r, self.cfg.max_loops - 1)
+            r_idx = min(r, max_trained - 1, self.cfg.max_loops - 1)
             step_vec = self.loop_step_emb.weight[r_idx].to(dtype=h.dtype)
             # Inject loop-step embedding, then Huginn-style gated prelude input injection.
             h = self.prelude_gate(h + step_vec, h_prelude)
@@ -468,7 +480,7 @@ class LoopedTransformer(BaseFactorizedLM):
                         )
                     w_r = exit_weights[r]
                     total_loss = (w_r * loss_r) if total_loss is None else (total_loss + w_r * loss_r)
-                    exit_losses.append(float(loss_r.detach()))
+                    exit_losses.append(loss_r.detach())
                     if is_last:
                         final_loss = loss_r
                 elif is_last and return_logits:

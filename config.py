@@ -43,6 +43,7 @@ class ModelConfig:
     n_coda_layers: int = 2
     default_num_loops: int = 4
     max_loops: int = 8  # capacity for loop-step embeddings & per-loop norm scales
+    max_trained_loops: int = 0  # 0 => clamp loop conditioning to default_num_loops
 
     # Multi-exit deep supervision weights (normalized automatically; length <= default_num_loops)
     # Emphasizes final loop while training every loop to refine.
