@@ -1,0 +1,216 @@
+"""DeepSeek-style Engram conditional memory module.
+
+Key properties:
+  - Tokenizer canonicalization (NFKC + lowercase + strip) via precomputed buffer.
+  - Strictly causal 2-gram (t-1, t) and 3-gram (t-2, t-1, t) multi-head hashed lookups
+    with zero-padding at sequence start and distinct prime table sizes.
+  - O(1) per-token lookup performed once per sequence; resulting embedding tensor can
+    be fused at multiple sites (post-Prelude and optionally inside Core) via lightweight
+    context-gated fusion modules.
+  - Context-gated fusion: linear K/V projections to dim, RMSNorm on h and k, scalar gate
+    sigmoid(dot(norm(h), norm(k)) / sqrt(dim)), gated value passed through strictly
+    causal depthwise Conv1D (kernel_size=4, left-padded only) + SiLU + residual add.
+"""
+
+from __future__ import annotations
+
+import math
+from typing import Optional, Sequence
+
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+
+from config import DEFAULT_ENGRAM_2GRAM_PRIMES, DEFAULT_ENGRAM_3GRAM_PRIMES, QWEN_VOCAB_SIZE
+
+
+# Distinct large odd int64 multipliers for multiplicative-XOR hashing across heads.
+_HASH_M1 = (
+    0x9E3779B97F4A7C15 & 0x7FFFFFFFFFFFFFFF,
+    0xBF58476D1CE4E5B9 & 0x7FFFFFFFFFFFFFFF,
+    0x94D049BB133111EB & 0x7FFFFFFFFFFFFFFF,
+    0xD6E8FEB86659FD93 & 0x7FFFFFFFFFFFFFFF,
+    0xA5A3564E27F8862D & 0x7FFFFFFFFFFFFFFF,
+    0x5851F42D4C957F2D & 0x7FFFFFFFFFFFFFFF,
+    0x2545F4914F6CDD1D & 0x7FFFFFFFFFFFFFFF,
+    0x4CF5AD432745937F & 0x7FFFFFFFFFFFFFFF,
+)
+_HASH_M2 = (
+    0xC6A4A7935BD1E995 & 0x7FFFFFFFFFFFFFFF,
+    0x9E3779B185EBCA87 & 0x7FFFFFFFFFFFFFFF,
+    0xC2B2AE3D27D4EB4F & 0x7FFFFFFFFFFFFFFF,
+    0x165667B19E3779F9 & 0x7FFFFFFFFFFFFFFF,
+    0x85EBCA77C2B2AE63 & 0x7FFFFFFFFFFFFFFF,
+    0x27D4EB2F165667C5 & 0x7FFFFFFFFFFFFFFF,
+    0x94D049BB133111ED & 0x7FFFFFFFFFFFFFFF,
+    0xD6E8FEB86659FD95 & 0x7FFFFFFFFFFFFFFF,
+)
+_HASH_M3 = (
+    0x369DEA0F31A53F85 & 0x7FFFFFFFFFFFFFFF,
+    0xDB4F0B9175AE2165 & 0x7FFFFFFFFFFFFFFF,
+    0xB7E151628AED2A6B & 0x7FFFFFFFFFFFFFFF,
+    0xF1BBCDC8F1BBCDC9 & 0x7FFFFFFFFFFFFFFF,
+    0x6A09E667F3BCC909 & 0x7FFFFFFFFFFFFFFF,
+    0xBB67AE8584CAA73B & 0x7FFFFFFFFFFFFFFF,
+    0x3C6EF372FE94F82B & 0x7FFFFFFFFFFFFFFF,
+    0xA54FF53A5F1D36F1 & 0x7FFFFFFFFFFFFFFF,
+)
+_INT64_POS_MASK = 0x7FFFFFFFFFFFFFFF
+
+
+class _EngramRMSNorm(nn.Module):
+    def __init__(self, dim: int, eps: float = 1e-6) -> None:
+        super().__init__()
+        self.eps = eps
+        self.weight = nn.Parameter(torch.ones(dim))
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        x_f = x.float()
+        inv_rms = torch.rsqrt(x_f.pow(2).mean(dim=-1, keepdim=True) + self.eps)
+        return (x_f * inv_rms).to(x.dtype) * self.weight
+
+
+class EngramTable(nn.Module):
+    """Multi-head hashed 2-gram and 3-gram conditional memory lookup tables.
+
+    All lookups are strictly causal: position t only depends on canonical tokens
+    at (t-1, t) for 2-grams and (t-2, t-1, t) for 3-grams, with zero-padding at t < 0.
+    """
+
+    def __init__(
+        self,
+        vocab_size: int = QWEN_VOCAB_SIZE,
+        d_head: int = 16,
+        primes_2gram: Sequence[int] = DEFAULT_ENGRAM_2GRAM_PRIMES,
+        primes_3gram: Sequence[int] = DEFAULT_ENGRAM_3GRAM_PRIMES,
+        dropout: float = 0.1,
+        canon_table: Optional[torch.Tensor] = None,
+        init_std: float = 0.02,
+    ) -> None:
+        super().__init__()
+        self.vocab_size = vocab_size
+        self.d_head = d_head
+        self.primes_2gram = tuple(int(p) for p in primes_2gram)
+        self.primes_3gram = tuple(int(p) for p in primes_3gram)
+        self.n_heads_2gram = len(self.primes_2gram)
+        self.n_heads_3gram = len(self.primes_3gram)
+        self.engram_dim = (self.n_heads_2gram + self.n_heads_3gram) * d_head
+
+        if canon_table is None:
+            # Identity fallback shifted by +1 so 0 remains reserved for start-of-sequence pad.
+            canon_table = torch.arange(1, vocab_size + 1, dtype=torch.int64)
+        else:
+            if canon_table.shape != (vocab_size,):
+                raise ValueError(
+                    f"canon_table shape {tuple(canon_table.shape)} != ({vocab_size},)"
+                )
+            canon_table = canon_table.to(dtype=torch.int64).clone()
+        self.register_buffer("canon_table", canon_table, persistent=True)
+
+        self.tables_2gram = nn.ModuleList(
+            [nn.Embedding(p, d_head) for p in self.primes_2gram]
+        )
+        self.tables_3gram = nn.ModuleList(
+            [nn.Embedding(p, d_head) for p in self.primes_3gram]
+        )
+        self.dropout = nn.Dropout(dropout)
+
+        for tbl in list(self.tables_2gram) + list(self.tables_3gram):
+            nn.init.normal_(tbl.weight, mean=0.0, std=init_std)
+
+    def _canonicalize(self, input_ids: torch.Tensor) -> torch.Tensor:
+        return self.canon_table[input_ids]
+
+    def forward(self, input_ids: torch.Tensor) -> torch.Tensor:
+        """Compute O(1)-per-token Engram embeddings for a batch of token IDs.
+
+        Args:
+            input_ids: LongTensor of shape (B, T)
+
+        Returns:
+            Tensor of shape (B, T, engram_dim)
+        """
+        c0 = self._canonicalize(input_ids)  # (B, T), int64
+        # Strictly causal left-shifts with zero-padding at sequence start.
+        c1 = F.pad(c0[:, :-1], (1, 0), value=0)  # c[t-1]
+        c2 = F.pad(c0[:, :-2], (2, 0), value=0)  # c[t-2]
+
+        parts: list[torch.Tensor] = []
+
+        for idx, (prime, tbl) in enumerate(zip(self.primes_2gram, self.tables_2gram)):
+            m1 = _HASH_M1[idx % len(_HASH_M1)]
+            m2 = _HASH_M2[idx % len(_HASH_M2)]
+            h = (((c1 * m1) ^ (c0 * m2)) & _INT64_POS_MASK) % prime
+            parts.append(tbl(h))
+
+        for idx, (prime, tbl) in enumerate(zip(self.primes_3gram, self.tables_3gram)):
+            m1 = _HASH_M1[(idx + 4) % len(_HASH_M1)]
+            m2 = _HASH_M2[(idx + 4) % len(_HASH_M2)]
+            m3 = _HASH_M3[idx % len(_HASH_M3)]
+            h = (((c2 * m1) ^ (c1 * m2) ^ (c0 * m3)) & _INT64_POS_MASK) % prime
+            parts.append(tbl(h))
+
+        engram = torch.cat(parts, dim=-1)  # (B, T, engram_dim)
+        return self.dropout(engram)
+
+
+class EngramGate(nn.Module):
+    """Context-gated Engram fusion with strictly causal depthwise Conv1D.
+
+    Given hidden state h (B, T, dim) and pre-looked-up engram e (B, T, engram_dim):
+      k = W_k(e), v = W_v(e)
+      alpha = sigmoid(dot(RMSNorm(h), RMSNorm(k)) / sqrt(dim))
+      gv = alpha * v
+      out = SiLU(CausalDepthwiseConv1D(gv, kernel_size=4))
+      return h + out
+    """
+
+    def __init__(
+        self,
+        engram_dim: int,
+        dim: int,
+        conv_kernel: int = 4,
+        norm_eps: float = 1e-6,
+        init_std: float = 0.02,
+    ) -> None:
+        super().__init__()
+        self.engram_dim = engram_dim
+        self.dim = dim
+        self.conv_kernel = conv_kernel
+        self.scale = 1.0 / math.sqrt(dim)
+
+        self.k_proj = nn.Linear(engram_dim, dim, bias=False)
+        self.v_proj = nn.Linear(engram_dim, dim, bias=False)
+        self.h_norm = _EngramRMSNorm(dim, eps=norm_eps)
+        self.k_norm = _EngramRMSNorm(dim, eps=norm_eps)
+        self.dw_conv = nn.Conv1d(
+            in_channels=dim,
+            out_channels=dim,
+            kernel_size=conv_kernel,
+            groups=dim,
+            padding=0,  # manual left-padding ONLY for strict causality
+            bias=True,
+        )
+
+        nn.init.normal_(self.k_proj.weight, mean=0.0, std=init_std)
+        nn.init.normal_(self.v_proj.weight, mean=0.0, std=init_std)
+        nn.init.normal_(self.dw_conv.weight, mean=0.0, std=init_std)
+        nn.init.zeros_(self.dw_conv.bias)
+
+    def forward(self, h: torch.Tensor, engram: torch.Tensor) -> torch.Tensor:
+        e = engram.to(dtype=h.dtype)
+        k = self.k_proj(e)
+        v = self.v_proj(e)
+
+        q_n = self.h_norm(h)
+        k_n = self.k_norm(k)
+        gate_logits = (q_n * k_n).sum(dim=-1, keepdim=True) * self.scale
+        alpha = torch.sigmoid(gate_logits)  # (B, T, 1)
+
+        gv = alpha * v  # (B, T, dim)
+        # Strictly causal depthwise Conv1D: left-pad by (conv_kernel - 1), right-pad by 0.
+        gv_t = gv.transpose(1, 2)  # (B, dim, T)
+        if self.conv_kernel > 1:
+            gv_t = F.pad(gv_t, (self.conv_kernel - 1, 0))
+        conv_out = F.silu(self.dw_conv(gv_t)).transpose(1, 2)  # (B, T, dim)
+        return h + conv_out
