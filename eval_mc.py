@@ -39,8 +39,54 @@ def _clean_hellaswag(text: str) -> str:
     return text
 
 
-def load_mc_task(task: str, limit: Optional[int] = None) -> list[MCItem]:
-    """Load a public multiple-choice benchmark into standardized MCItem records."""
+def load_mc_task_from_bundle(
+    task: str, bundle_dir: Path, limit: Optional[int] = None
+) -> list[MCItem]:
+    """Load standardized MCItem records from a local JSONL eval bundle directory."""
+    candidates = [f"{task}.jsonl"]
+    if task == "arc_easy":
+        # Prefer test split (matching HF evaluation) if present, else validation split.
+        candidates = ["arc_easy_test.jsonl", "arc_easy.jsonl"]
+
+    jsonl_path: Optional[Path] = None
+    for name in candidates:
+        p = bundle_dir / name
+        if p.is_file():
+            jsonl_path = p
+            break
+    if jsonl_path is None:
+        raise FileNotFoundError(
+            f"Task {task!r} not found in bundle_dir {bundle_dir} (tried {candidates})"
+        )
+
+    items: list[MCItem] = []
+    with jsonl_path.open("r", encoding="utf-8") as f:
+        for line in f:
+            line = line.strip()
+            if not line:
+                continue
+            row = json.loads(line)
+            items.append(
+                MCItem(
+                    context=str(row["context"]),
+                    choices=[str(c) for c in row["choices"]],
+                    label=int(row["label"]),
+                )
+            )
+            if limit and len(items) >= limit:
+                break
+    return items
+
+
+def load_mc_task(
+    task: str,
+    limit: Optional[int] = None,
+    bundle_dir: Optional[Path] = None,
+) -> list[MCItem]:
+    """Load a public multiple-choice benchmark from local JSONL bundle or HF Hub."""
+    if bundle_dir is not None:
+        return load_mc_task_from_bundle(task, bundle_dir, limit=limit)
+
     from datasets import load_dataset
 
     items: list[MCItem] = []
@@ -246,6 +292,12 @@ def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
         default="hellaswag,piqa,arc_easy,winogrande",
         help="Comma-separated list of tasks",
     )
+    p.add_argument(
+        "--bundle-dir",
+        type=str,
+        default="",
+        help="Optional local directory with pre-packed <task>.jsonl eval files",
+    )
     p.add_argument("--limit", type=int, default=0, help="Max examples per task (0 = full split)")
     p.add_argument(
         "--num-loops",
@@ -301,8 +353,9 @@ def main(argv: Optional[list[str]] = None) -> dict:
     )
 
     results: list[dict[str, float]] = []
+    bundle_dir = Path(args.bundle_dir) if args.bundle_dir else None
     for task in tasks:
-        items = load_mc_task(task, limit=limit)
+        items = load_mc_task(task, limit=limit, bundle_dir=bundle_dir)
         res = evaluate_task(
             model,
             tokenizer,

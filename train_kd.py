@@ -1,0 +1,569 @@
+"""Stage 2 Online Logit Knowledge Distillation (KD) from Qwen 3.6 (or compatible teacher).
+
+Features:
+  - Loads pretrained student checkpoint + HF teacher (default: Qwen/Qwen3.6-35B-A3B).
+  - Supports teacher dtypes: bf16, fp8 (torchao if installed), int8 (bitsandbytes if installed), fp32.
+  - Chunked teacher top-K extraction (default K=64) and chunked student top-K KL + CE loss
+    so [B*T, 248320] logits are never materialized in full on GPU.
+  - Multi-exit KD support for looped_50m / looped_engram_50m.
+  - Reads pre-tokenized uint32 .bin shards (--data-path), HF streaming, or --synthetic.
+  - Supports AdamW or Muon+AdamW, WSD/Cosine LR schedule, --resume auto, and backup hooks.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import time
+from contextlib import nullcontext
+from pathlib import Path
+from typing import Any, Optional
+
+import torch
+import torch.nn as nn
+
+from config import ModelConfig, QWEN_TOKENIZER_NAME, get_preset_config
+from data import BinShardStream, parse_source_weights
+from losses import chunked_topk_kd_loss
+from model import build_model, count_parameters
+from optim import build_optimizer
+from tokenizer_utils import load_qwen_tokenizer
+from train import (
+    FineWebEduStream,
+    SyntheticTokenStream,
+    evaluate_val,
+    find_resume_checkpoint,
+    get_lr_multiplier,
+    save_checkpoint,
+    set_seed,
+    unwrap_model,
+)
+
+
+def load_teacher_model(
+    teacher_name: str,
+    teacher_dtype: str,
+    device: torch.device,
+) -> nn.Module:
+    """Load a frozen HF CausalLM teacher in bf16, fp8, int8, or fp32."""
+    from transformers import AutoModelForCausalLM
+
+    kwargs: dict[str, Any] = {"low_cpu_mem_usage": True}
+
+    if teacher_dtype == "int8":
+        try:
+            from transformers import BitsAndBytesConfig
+
+            kwargs["quantization_config"] = BitsAndBytesConfig(load_in_8bit=True)
+            kwargs["device_map"] = "auto" if device.type == "cuda" else {"": "cpu"}
+        except Exception as err:
+            raise RuntimeError(
+                f"teacher-dtype=int8 requires bitsandbytes: {err}"
+            ) from err
+    elif teacher_dtype == "fp8":
+        kwargs["torch_dtype"] = torch.bfloat16
+        kwargs["device_map"] = "auto" if device.type == "cuda" else None
+    elif teacher_dtype == "bf16":
+        kwargs["torch_dtype"] = torch.bfloat16
+        if device.type == "cuda":
+            kwargs["device_map"] = "auto"
+    else:
+        kwargs["torch_dtype"] = torch.float32
+
+    teacher = AutoModelForCausalLM.from_pretrained(teacher_name, **kwargs)
+
+    if teacher_dtype == "fp8" and device.type == "cuda":
+        try:
+            from torchao.quantization import float8_weight_only, quantize_
+
+            quantize_(teacher, float8_weight_only())
+        except Exception as err:
+            print(
+                f"[kd] warning: torchao fp8 quantization unavailable ({err}); keeping bf16 teacher",
+                flush=True,
+            )
+
+    if "device_map" not in kwargs or kwargs["device_map"] is None:
+        teacher.to(device)
+
+    teacher.eval()
+    for p in teacher.parameters():
+        p.requires_grad_(False)
+    return teacher
+
+
+@torch.no_grad()
+def extract_teacher_topk(
+    teacher: nn.Module,
+    input_ids: torch.Tensor,
+    top_k: int,
+    chunk_size: int = 1024,
+    autocast_ctx=nullcontext,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Run frozen teacher and return (topk_indices, topk_logits) of shape (B, T, K).
+
+    When teacher exposes `.model` + `.lm_head` (standard HF CausalLM), projects hidden states
+    in chunks so full [B*T, V] teacher logits are never materialized at once.
+    """
+    B, T = input_ids.shape
+    with autocast_ctx():
+        if (
+            hasattr(teacher, "model")
+            and hasattr(teacher, "lm_head")
+            and isinstance(getattr(teacher, "lm_head"), nn.Linear)
+        ):
+            base_out = teacher.model(input_ids=input_ids, use_cache=False)
+            hidden = base_out.last_hidden_state  # (B, T, H)
+            lm_head = teacher.lm_head
+            flat_h = hidden.reshape(-1, hidden.shape[-1])
+            N = flat_h.shape[0]
+            cs = chunk_size if chunk_size > 0 else N
+            idx_parts: list[torch.Tensor] = []
+            val_parts: list[torch.Tensor] = []
+            for start in range(0, N, cs):
+                end = min(start + cs, N)
+                logits_c = lm_head(flat_h[start:end])
+                k_eff = min(top_k, logits_c.shape[-1])
+                vals_c, idx_c = torch.topk(logits_c, k=k_eff, dim=-1)
+                val_parts.append(vals_c)
+                idx_parts.append(idx_c)
+            topk_vals = torch.cat(val_parts, dim=0).view(B, T, -1)
+            topk_idx = torch.cat(idx_parts, dim=0).view(B, T, -1)
+            return topk_idx, topk_vals
+
+        out = teacher(input_ids)
+        logits = out.logits if hasattr(out, "logits") else out
+        k_eff = min(top_k, logits.shape[-1])
+        topk_vals, topk_idx = torch.topk(logits, k=k_eff, dim=-1)
+        return topk_idx, topk_vals
+
+
+def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
+    p = argparse.ArgumentParser(description="Stage 2 Online Logit KD trainer")
+    p.add_argument("--student-ckpt", type=str, default="", help="Pretrained student checkpoint .pt")
+    p.add_argument(
+        "--variant",
+        type=str,
+        default="looped_engram_50m",
+        choices=["plain_50m", "looped_50m", "looped_engram_50m"],
+        help="Used only if --student-ckpt is empty",
+    )
+    p.add_argument("--teacher", type=str, default=QWEN_TOKENIZER_NAME)
+    p.add_argument(
+        "--teacher-dtype",
+        type=str,
+        default="bf16",
+        choices=["bf16", "fp8", "int8", "fp32"],
+    )
+    p.add_argument("--out-dir", type=str, default="runs/kd")
+    p.add_argument("--seed", type=int, default=42)
+    p.add_argument("--seq-len", type=int, default=1024)
+    p.add_argument("--batch-size", type=int, default=4)
+    p.add_argument("--grad-accum", type=int, default=8)
+    p.add_argument("--max-tokens", type=int, default=2_000_000_000)
+    p.add_argument("--max-steps", type=int, default=0)
+
+    # KD hyperparameters
+    p.add_argument("--top-k", type=int, default=64)
+    p.add_argument("--temperature", type=float, default=2.0)
+    p.add_argument("--alpha", type=float, default=0.7, help="Weight on KL loss; (1-alpha) on CE")
+    p.add_argument(
+        "--final-exit-only",
+        action="store_true",
+        help="Apply KD only to final loop exit instead of all loop exits",
+    )
+    p.add_argument("--ce-chunk-size", type=int, default=1024)
+
+    # Optimization
+    p.add_argument("--optimizer", type=str, default="muon", choices=["adamw", "muon"])
+    p.add_argument("--lr", type=float, default=3e-4)
+    p.add_argument("--muon-lr", type=float, default=0.01)
+    p.add_argument("--muon-momentum", type=float, default=0.95)
+    p.add_argument("--lr-schedule", type=str, default="cosine", choices=["wsd", "cosine"])
+    p.add_argument("--min-lr-ratio", type=float, default=0.05)
+    p.add_argument("--weight-decay", type=float, default=0.1)
+    p.add_argument("--engram-lr-mult", type=float, default=3.0)
+    p.add_argument("--engram-wd", type=float, default=0.0)
+    p.add_argument("--grad-clip", type=float, default=1.0)
+    p.add_argument("--warmup-frac", type=float, default=0.03)
+    p.add_argument("--decay-frac", type=float, default=0.20)
+
+    # Precision & runtime
+    p.add_argument("--dtype", type=str, default="bf16", choices=["bf16", "fp16", "fp32"])
+    p.add_argument("--no-compile", action="store_true")
+    p.add_argument("--grad-checkpoint", action="store_true")
+    p.add_argument("--device", type=str, default="auto", choices=["auto", "cuda", "cpu"])
+
+    # Data & checkpointing
+    p.add_argument("--synthetic", action="store_true")
+    p.add_argument("--data-path", type=str, default="")
+    p.add_argument("--source-weights", type=str, default="")
+    p.add_argument("--prefetch-batches", type=int, default=4)
+    p.add_argument("--dataset", type=str, default="HuggingFaceFW/fineweb-edu")
+    p.add_argument("--dataset-config", type=str, default="sample-10BT")
+    p.add_argument("--val-batches", type=int, default=8)
+    p.add_argument("--log-every", type=int, default=10)
+    p.add_argument("--eval-every", type=int, default=200)
+    p.add_argument("--save-every", type=int, default=500)
+    p.add_argument("--resume", type=str, default="")
+    p.add_argument("--backup-dir", type=str, default="")
+    p.add_argument("--backup-url", type=str, default="")
+    p.add_argument("--small-engram-for-test", action="store_true")
+    return p.parse_args(argv)
+
+
+def train_kd(
+    args: argparse.Namespace,
+    teacher_model: Optional[nn.Module] = None,
+    student_overrides: Optional[dict[str, Any]] = None,
+) -> dict[str, Any]:
+    """Run Stage 2 online logit KD training loop."""
+    set_seed(args.seed)
+
+    if args.device == "auto":
+        device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    else:
+        device = torch.device(args.device)
+
+    use_cuda = device.type == "cuda"
+    if use_cuda and args.dtype == "bf16":
+        amp_dtype = torch.bfloat16
+    elif use_cuda and args.dtype == "fp16":
+        amp_dtype = torch.float16
+    else:
+        amp_dtype = torch.float32
+
+    use_amp = use_cuda and amp_dtype in (torch.bfloat16, torch.float16)
+    autocast_ctx = (
+        (lambda: torch.amp.autocast(device_type="cuda", dtype=amp_dtype))
+        if use_amp
+        else nullcontext
+    )
+    scaler = torch.amp.GradScaler("cuda", enabled=(use_cuda and amp_dtype == torch.float16))
+
+    out_dir = Path(args.out_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    resume_path = find_resume_checkpoint(out_dir, args.resume)
+    resume_payload = (
+        torch.load(resume_path, map_location="cpu", weights_only=False)
+        if resume_path is not None
+        else None
+    )
+
+    if resume_payload is not None:
+        cfg = ModelConfig.from_dict(resume_payload["config"])
+        cfg.ce_chunk_size = args.ce_chunk_size
+        student = build_model(cfg, load_canon_from_tokenizer=False)
+        student.load_state_dict(resume_payload["model_state_dict"], strict=True)
+    elif args.student_ckpt:
+        ckpt_payload = torch.load(Path(args.student_ckpt), map_location="cpu", weights_only=False)
+        cfg = ModelConfig.from_dict(ckpt_payload["config"])
+        cfg.ce_chunk_size = args.ce_chunk_size
+        student = build_model(cfg, load_canon_from_tokenizer=False)
+        student.load_state_dict(ckpt_payload["model_state_dict"], strict=True)
+    else:
+        ov: dict[str, Any] = {"ce_chunk_size": args.ce_chunk_size}
+        if args.small_engram_for_test:
+            ov["engram_2gram_primes"] = (1009, 1013, 1019, 1021)
+            ov["engram_3gram_primes"] = (2003, 2011, 2017, 2027)
+        if student_overrides:
+            ov.update(student_overrides)
+        cfg = get_preset_config(args.variant, **ov)
+        student = build_model(cfg, load_canon_from_tokenizer=(not args.synthetic))
+
+    if args.grad_checkpoint:
+        student.set_grad_checkpointing(True)
+    student.to(device)
+    param_counts = count_parameters(student)
+
+    if teacher_model is None:
+        teacher = load_teacher_model(args.teacher, args.teacher_dtype, device)
+    else:
+        teacher = teacher_model.to(device).eval()
+        for p in teacher.parameters():
+            p.requires_grad_(False)
+
+    optimizer = build_optimizer(
+        student,
+        optimizer_name=args.optimizer,
+        lr=args.lr,
+        muon_lr=args.muon_lr,
+        weight_decay=args.weight_decay,
+        engram_lr_mult=args.engram_lr_mult,
+        engram_weight_decay=args.engram_wd,
+        muon_momentum=args.muon_momentum,
+        use_fused_adamw=use_cuda,
+    )
+
+    start_step = 0
+    tokens_seen = 0
+    best_val_ppl = float("inf")
+    last_val_ppl: Optional[float] = None
+
+    if resume_payload is not None:
+        optimizer.load_state_dict(resume_payload["optimizer_state_dict"])
+        if scaler.is_enabled() and "scaler_state_dict" in resume_payload:
+            scaler.load_state_dict(resume_payload["scaler_state_dict"])
+        start_step = int(resume_payload.get("step", 0))
+        tokens_seen = int(resume_payload.get("tokens_seen", 0))
+        if resume_payload.get("best_val_ppl") is not None:
+            best_val_ppl = float(resume_payload["best_val_ppl"])
+        last_val_ppl = resume_payload.get("val_ppl")
+
+    if use_cuda and not args.no_compile:
+        student = torch.compile(student)
+
+    tokens_per_step = args.batch_size * args.grad_accum * args.seq_len
+    total_steps = (
+        args.max_steps
+        if args.max_steps > 0
+        else max(1, args.max_tokens // tokens_per_step)
+    )
+    warmup_steps = int(total_steps * args.warmup_frac)
+    decay_steps = int(total_steps * args.decay_frac)
+
+    if args.synthetic:
+        train_stream = SyntheticTokenStream(
+            vocab_size=cfg.vocab_size,
+            seq_len=args.seq_len,
+            batch_size=args.batch_size,
+            seed=args.seed,
+        )
+        val_stream = SyntheticTokenStream(
+            vocab_size=cfg.vocab_size,
+            seq_len=args.seq_len,
+            batch_size=args.batch_size,
+            seed=args.seed + 999,
+        )
+        val_batches = [val_stream.next_batch() for _ in range(args.val_batches)]
+    elif args.data_path:
+        src_weights = parse_source_weights(args.source_weights)
+        train_stream = BinShardStream(
+            data_path=args.data_path,
+            seq_len=args.seq_len,
+            batch_size=args.batch_size,
+            seed=args.seed,
+            val_batches=args.val_batches,
+            source_weights=src_weights or None,
+            prefetch_batches=args.prefetch_batches,
+        )
+        if resume_payload is not None and "data_state" in resume_payload:
+            train_stream.load_state_dict(resume_payload["data_state"])
+        val_batches = train_stream.val_data
+    else:
+        tokenizer = load_qwen_tokenizer(cfg.tokenizer_name)
+        train_stream = FineWebEduStream(
+            tokenizer=tokenizer,
+            seq_len=args.seq_len,
+            batch_size=args.batch_size,
+            seed=args.seed,
+            dataset_name=args.dataset,
+            dataset_config=args.dataset_config,
+            val_batches=args.val_batches,
+        )
+        val_batches = train_stream.val_data
+
+    metrics_path = out_dir / "metrics_kd.jsonl"
+    raw_student = unwrap_model(student)
+    loss_history: list[float] = []
+
+    print(
+        f"[kd] variant={cfg.variant} teacher={args.teacher} top_k={args.top_k} "
+        f"T={args.temperature} alpha={args.alpha} steps={start_step}->{total_steps} "
+        f"device={device}",
+        flush=True,
+    )
+
+    def _get_data_state() -> Optional[dict[str, Any]]:
+        return train_stream.state_dict() if hasattr(train_stream, "state_dict") else None
+
+    student.train()
+    t_log = time.perf_counter()
+    tokens_since_log = 0
+
+    try:
+        for step in range(start_step + 1, total_steps + 1):
+            lr_mult = get_lr_multiplier(
+                args.lr_schedule, step - 1, total_steps, warmup_steps, decay_steps, args.min_lr_ratio
+            )
+            for group in optimizer.param_groups:
+                group["lr"] = float(group.get("base_lr", args.lr)) * lr_mult
+
+            optimizer.zero_grad(set_to_none=True)
+            accum_loss = 0.0
+            accum_kl = 0.0
+            accum_ce = 0.0
+
+            for _ in range(args.grad_accum):
+                x, y = train_stream.next_batch()
+                x = x.to(device, non_blocking=True)
+                y = y.to(device, non_blocking=True)
+
+                topk_idx, topk_logits = extract_teacher_topk(
+                    teacher,
+                    x,
+                    top_k=args.top_k,
+                    chunk_size=args.ce_chunk_size,
+                    autocast_ctx=autocast_ctx,
+                )
+
+                with autocast_ctx():
+                    out = student(x, targets=None, return_logits=False, return_exit_hiddens=True)
+                    h_exits = out.exit_hiddens
+                    assert h_exits is not None and len(h_exits) >= 1
+
+                    if args.final_exit_only or len(h_exits) == 1:
+                        exits_to_use = [h_exits[-1]]
+                        weights = [1.0]
+                    else:
+                        exits_to_use = h_exits
+                        weights = raw_student._get_exit_weights(len(h_exits))
+
+                    step_total = None
+                    step_kl = 0.0
+                    step_ce = 0.0
+                    for h_emb_r, w_r in zip(exits_to_use, weights):
+                        tot_r, kl_r, ce_r = chunked_topk_kd_loss(
+                            h_emb_r,
+                            raw_student.tok_emb.weight,
+                            topk_idx,
+                            topk_logits,
+                            targets=y,
+                            temperature=args.temperature,
+                            alpha=args.alpha,
+                            chunk_size=args.ce_chunk_size,
+                        )
+                        step_total = (w_r * tot_r) if step_total is None else (step_total + w_r * tot_r)
+                        step_kl += w_r * float(kl_r.detach().item())
+                        step_ce += w_r * float(ce_r.detach().item())
+
+                    assert step_total is not None
+                    loss_scaled = step_total / args.grad_accum
+
+                if scaler.is_enabled():
+                    scaler.scale(loss_scaled).backward()
+                else:
+                    loss_scaled.backward()
+
+                accum_loss += float(step_total.detach().item()) / args.grad_accum
+                accum_kl += step_kl / args.grad_accum
+                accum_ce += step_ce / args.grad_accum
+
+            if args.grad_clip > 0:
+                if scaler.is_enabled():
+                    scaler.unscale_(optimizer)
+                torch.nn.utils.clip_grad_norm_(student.parameters(), args.grad_clip)
+
+            if scaler.is_enabled():
+                scaler.step(optimizer)
+                scaler.update()
+            else:
+                optimizer.step()
+
+            tokens_seen += tokens_per_step
+            tokens_since_log += tokens_per_step
+            loss_history.append(accum_loss)
+
+            if step % args.log_every == 0 or step == start_step + 1 or step == total_steps:
+                dt = max(1e-6, time.perf_counter() - t_log)
+                tok_s = tokens_since_log / dt
+                cur_lr = optimizer.param_groups[0]["lr"]
+                rec = {
+                    "step": step,
+                    "tokens_seen": tokens_seen,
+                    "kd_loss": round(accum_loss, 4),
+                    "kl_loss": round(accum_kl, 4),
+                    "ce_loss": round(accum_ce, 4),
+                    "lr": cur_lr,
+                    "tok_s": round(tok_s, 1),
+                }
+                print(
+                    f"[kd] step {step:6d}/{total_steps} | tok {tokens_seen:11,d} | "
+                    f"loss {accum_loss:.4f} (kl {accum_kl:.4f}, ce {accum_ce:.4f}) | "
+                    f"lr {cur_lr:.2e} | {tok_s:,.0f} tok/s",
+                    flush=True,
+                )
+                with metrics_path.open("a", encoding="utf-8") as f:
+                    f.write(json.dumps(rec) + "\n")
+                t_log = time.perf_counter()
+                tokens_since_log = 0
+
+            if (args.eval_every > 0 and step % args.eval_every == 0) or step == total_steps:
+                if val_batches:
+                    val_loss, val_ppl = evaluate_val(student, val_batches, device, autocast_ctx)
+                    last_val_ppl = val_ppl
+                    print(
+                        f"[kd-eval] step {step:6d} | val_loss {val_loss:.4f} | val_ppl {val_ppl:.2f}",
+                        flush=True,
+                    )
+                    if val_ppl < best_val_ppl:
+                        best_val_ppl = val_ppl
+                        save_checkpoint(
+                            out_dir / "ckpt_best.pt",
+                            student,
+                            optimizer,
+                            cfg,
+                            step,
+                            tokens_seen,
+                            val_ppl,
+                            param_counts,
+                            best_val_ppl=best_val_ppl,
+                            data_state=_get_data_state(),
+                            scaler=scaler,
+                            backup_dir=args.backup_dir,
+                            backup_url=args.backup_url,
+                        )
+
+            if args.save_every > 0 and step % args.save_every == 0:
+                save_checkpoint(
+                    out_dir / "ckpt_latest.pt",
+                    student,
+                    optimizer,
+                    cfg,
+                    step,
+                    tokens_seen,
+                    last_val_ppl,
+                    param_counts,
+                    best_val_ppl=best_val_ppl,
+                    data_state=_get_data_state(),
+                    scaler=scaler,
+                    backup_dir=args.backup_dir,
+                    backup_url=args.backup_url,
+                )
+
+        final_ckpt = out_dir / "ckpt_final.pt"
+        save_checkpoint(
+            final_ckpt,
+            student,
+            optimizer,
+            cfg,
+            total_steps,
+            tokens_seen,
+            last_val_ppl,
+            param_counts,
+            best_val_ppl=best_val_ppl,
+            data_state=_get_data_state(),
+            scaler=scaler,
+            backup_dir=args.backup_dir,
+            backup_url=args.backup_url,
+        )
+    finally:
+        if hasattr(train_stream, "close"):
+            train_stream.close()
+
+    return {
+        "final_checkpoint": str(final_ckpt),
+        "steps": total_steps,
+        "tokens_seen": tokens_seen,
+        "loss_history": loss_history,
+        "last_val_ppl": last_val_ppl,
+    }
+
+
+def main() -> None:
+    args = parse_args()
+    train_kd(args)
+
+
+if __name__ == "__main__":
+    main()

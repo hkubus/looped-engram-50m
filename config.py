@@ -6,8 +6,12 @@ from dataclasses import asdict, dataclass, field
 from typing import Any
 
 
-QWEN_VOCAB_SIZE = 151_936
-QWEN_TOKENIZER_NAME = "Qwen/Qwen2.5-0.5B-Instruct"
+QWEN_VOCAB_SIZE = 248_320
+QWEN_TOKENIZER_NAME = "Qwen/Qwen3.6-35B-A3B"
+QWEN_FALLBACK_TOKENIZER_NAME = "Qwen/Qwen3.5-0.8B"
+QWEN_EOT_TOKEN_ID = 248_044       # <|endoftext|> (pad & pretrain doc separator)
+QWEN_IM_START_TOKEN_ID = 248_045  # <|im_start|>
+QWEN_IM_END_TOKEN_ID = 248_046    # <|im_end|> (ChatML EOS)
 
 # Verified prime table sizes for Engram 2-gram (K=4) and 3-gram (K=4) heads.
 # Total rows = 6,250,272; with d_head=16 -> 100,004,352 (~100.00M) sparse lookup params.
@@ -21,14 +25,15 @@ class ModelConfig:
 
     variant: str = "looped_50m"
     vocab_size: int = QWEN_VOCAB_SIZE
-    d_emb: int = 96
+    d_emb: int = 64
     dim: int = 576
     n_heads: int = 9
     n_kv_heads: int = 3
-    d_ff: int = 1488
+    d_ff: int = 1424
     max_seq_len: int = 2048
     rope_theta: float = 100_000.0
     norm_eps: float = 1e-6
+    ce_chunk_size: int = 1024
 
     # Architecture topology
     is_looped: bool = True
@@ -101,22 +106,23 @@ class ModelConfig:
 def get_preset_config(variant: str, **overrides: Any) -> ModelConfig:
     """Return an iso-50M backbone preset config by variant name."""
     if variant == "plain_50m":
-        # 22 unique layers, dim=384, n_heads=6, n_kv_heads=2, d_ff=1056
-        # Backbone params: ~50.09M (14.59M factorized emb + 35.50M transformer)
+        # 22 unique layers, dim=384, n_heads=6, n_kv_heads=2, d_ff=1008, d_emb=64
+        # Backbone params: 50.159M (15.89M factorized emb + 34.27M transformer, +0.32% of 50M)
         cfg = ModelConfig(
             variant="plain_50m",
             is_looped=False,
             n_layers=22,
+            d_emb=64,
             dim=384,
             n_heads=6,
             n_kv_heads=2,
-            d_ff=1056,
+            d_ff=1008,
             use_engram=False,
         )
     elif variant == "looped_50m":
         # 2 prelude + 6 core (R=4) + 2 coda = 28 effective layers (10 unique layers)
-        # dim=576, n_heads=9, n_kv_heads=3, d_ff=1488
-        # Backbone params: ~49.99M (14.59M factorized emb + 35.40M transformer + loop/gate params)
+        # dim=576, n_heads=9, n_kv_heads=3, d_ff=1424, d_emb=64
+        # Backbone params: 50.159M (15.89M factorized emb + 34.27M transformer + loop/gate, +0.32% of 50M)
         cfg = ModelConfig(
             variant="looped_50m",
             is_looped=True,
@@ -125,14 +131,15 @@ def get_preset_config(variant: str, **overrides: Any) -> ModelConfig:
             n_coda_layers=2,
             default_num_loops=4,
             max_loops=8,
+            d_emb=64,
             dim=576,
             n_heads=9,
             n_kv_heads=3,
-            d_ff=1488,
+            d_ff=1424,
             use_engram=False,
         )
     elif variant == "looped_engram_50m":
-        # Exact same 50.0M backbone as looped_50m + ~100.0M sparse Engram conditional memory
+        # Exact same 50.159M backbone as looped_50m + ~100.0M sparse Engram conditional memory
         cfg = ModelConfig(
             variant="looped_engram_50m",
             is_looped=True,
@@ -141,10 +148,11 @@ def get_preset_config(variant: str, **overrides: Any) -> ModelConfig:
             n_coda_layers=2,
             default_num_loops=4,
             max_loops=8,
+            d_emb=64,
             dim=576,
             n_heads=9,
             n_kv_heads=3,
-            d_ff=1488,
+            d_ff=1424,
             use_engram=True,
             engram_d_head=16,
             engram_2gram_primes=DEFAULT_ENGRAM_2GRAM_PRIMES,

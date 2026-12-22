@@ -1,9 +1,10 @@
 """Iso-50M backbone Transformer variants: plain_50m, looped_50m, and looped_engram_50m.
 
 All three variants share:
-  - Exact Qwen 151,936 vocab alignment with factorized tied embeddings (d_emb=96).
+  - Exact Qwen 3.6 248,320 vocab alignment with factorized tied embeddings (d_emb=64).
   - RMSNorm, RoPE, GQA, QK-Norm, and SwiGLU FFN.
-  - ~50.0M backbone parameters (within 1% across all three variants).
+  - ~50.0M backbone parameters (within 0.5% across all three variants).
+  - Chunked linear cross-entropy so [B*T, 248320] logits are never materialized in training.
 """
 
 from __future__ import annotations
@@ -18,15 +19,17 @@ from torch.utils.checkpoint import checkpoint
 
 from config import ModelConfig, get_preset_config
 from engram import EngramGate, EngramTable
+from losses import chunked_linear_cross_entropy
 from tokenizer_utils import build_canonicalization_table
 
 
 @dataclass
 class ModelOutput:
-    logits: torch.Tensor
+    logits: Optional[torch.Tensor] = None
     loss: Optional[torch.Tensor] = None
     final_loss: Optional[torch.Tensor] = None
     exit_losses: Optional[list[float]] = None
+    exit_hiddens: Optional[list[torch.Tensor]] = None
 
 
 class RMSNorm(nn.Module):
@@ -210,10 +213,23 @@ class BaseFactorizedLM(nn.Module):
     def embed_tokens(self, input_ids: torch.Tensor) -> torch.Tensor:
         return self.emb_proj_in(self.tok_emb(input_ids))
 
+    def project_emb(self, h: torch.Tensor) -> torch.Tensor:
+        return self.emb_proj_out(self.final_norm(h))
+
     def project_logits(self, h: torch.Tensor) -> torch.Tensor:
-        h_n = self.final_norm(h)
-        h_emb = self.emb_proj_out(h_n)
-        return F.linear(h_emb, self.tok_emb.weight)
+        return F.linear(self.project_emb(h), self.tok_emb.weight)
+
+    def compute_ce_loss(
+        self,
+        h: torch.Tensor,
+        targets: torch.Tensor,
+        chunk_size: Optional[int] = None,
+    ) -> torch.Tensor:
+        h_emb = self.project_emb(h)
+        cs = self.cfg.ce_chunk_size if chunk_size is None else int(chunk_size)
+        return chunked_linear_cross_entropy(
+            h_emb, self.tok_emb.weight, targets, chunk_size=cs
+        )
 
     @staticmethod
     def _ce_loss(logits: torch.Tensor, targets: torch.Tensor) -> torch.Tensor:
@@ -255,6 +271,8 @@ class PlainTransformer(BaseFactorizedLM):
         input_ids: torch.Tensor,
         targets: Optional[torch.Tensor] = None,
         num_loops: Optional[int] = None,  # ignored for plain_50m; kept for uniform API
+        return_logits: Optional[bool] = None,
+        return_exit_hiddens: bool = False,
     ) -> ModelOutput:
         _, T = input_ids.shape
         h = self.embed_tokens(input_ids)
@@ -263,13 +281,26 @@ class PlainTransformer(BaseFactorizedLM):
         for layer in self.layers:
             h = self._run_block(layer, h, cos, sin)
 
-        logits = self.project_logits(h)
-        loss = self._ce_loss(logits, targets) if targets is not None else None
+        if return_logits is None:
+            return_logits = (targets is None) and (not return_exit_hiddens)
+
+        h_emb = self.project_emb(h)
+        logits = F.linear(h_emb, self.tok_emb.weight) if return_logits else None
+        if targets is not None:
+            if logits is not None:
+                loss = self._ce_loss(logits, targets)
+            else:
+                loss = chunked_linear_cross_entropy(
+                    h_emb, self.tok_emb.weight, targets, chunk_size=self.cfg.ce_chunk_size
+                )
+        else:
+            loss = None
         return ModelOutput(
             logits=logits,
             loss=loss,
             final_loss=loss,
             exit_losses=[float(loss.detach())] if loss is not None else None,
+            exit_hiddens=[h_emb] if return_exit_hiddens else None,
         )
 
 
@@ -365,11 +396,16 @@ class LoopedTransformer(BaseFactorizedLM):
         input_ids: torch.Tensor,
         targets: Optional[torch.Tensor] = None,
         num_loops: Optional[int] = None,
+        return_logits: Optional[bool] = None,
+        return_exit_hiddens: bool = False,
     ) -> ModelOutput:
         _, T = input_ids.shape
         R = self.cfg.default_num_loops if num_loops is None else int(num_loops)
         if R < 1:
             raise ValueError(f"num_loops must be >= 1, got {R}")
+
+        if return_logits is None:
+            return_logits = (targets is None) and (not return_exit_hiddens)
 
         h = self.embed_tokens(input_ids)
         cos, sin = self.rope(T, h.dtype)
@@ -389,6 +425,7 @@ class LoopedTransformer(BaseFactorizedLM):
         total_loss: Optional[torch.Tensor] = None
         final_loss: Optional[torch.Tensor] = None
         exit_losses: list[float] = []
+        exit_hiddens: list[torch.Tensor] = []
         final_logits: Optional[torch.Tensor] = None
 
         core_inject_idx = self.cfg.engram_core_layer_idx
@@ -410,20 +447,33 @@ class LoopedTransformer(BaseFactorizedLM):
                 ):
                     h = self.engram_core_gate(h, engram)
 
-            # Deep supervision at every loop exit when targets are provided;
-            # during inference (targets is None), run coda + lm_head only on final loop.
+            # Deep supervision at every loop exit when targets or return_exit_hiddens are requested;
+            # during inference (targets is None and not return_exit_hiddens), run coda + lm_head only on final loop.
             is_last = r == R - 1
-            if targets is not None:
+            if targets is not None or return_exit_hiddens:
                 h_exit = self._run_coda(h, cos, sin)
-                logits_r = self.project_logits(h_exit)
-                loss_r = self._ce_loss(logits_r, targets)
-                w_r = exit_weights[r]
-                total_loss = (w_r * loss_r) if total_loss is None else (total_loss + w_r * loss_r)
-                exit_losses.append(float(loss_r.detach()))
-                if is_last:
-                    final_logits = logits_r
-                    final_loss = loss_r
-            elif is_last:
+                h_emb_r = self.project_emb(h_exit)
+                if return_exit_hiddens:
+                    exit_hiddens.append(h_emb_r)
+                if targets is not None:
+                    if is_last and return_logits:
+                        final_logits = F.linear(h_emb_r, self.tok_emb.weight)
+                        loss_r = self._ce_loss(final_logits, targets)
+                    else:
+                        loss_r = chunked_linear_cross_entropy(
+                            h_emb_r,
+                            self.tok_emb.weight,
+                            targets,
+                            chunk_size=self.cfg.ce_chunk_size,
+                        )
+                    w_r = exit_weights[r]
+                    total_loss = (w_r * loss_r) if total_loss is None else (total_loss + w_r * loss_r)
+                    exit_losses.append(float(loss_r.detach()))
+                    if is_last:
+                        final_loss = loss_r
+                elif is_last and return_logits:
+                    final_logits = F.linear(h_emb_r, self.tok_emb.weight)
+            elif is_last and return_logits:
                 h_exit = self._run_coda(h, cos, sin)
                 final_logits = self.project_logits(h_exit)
 
@@ -432,6 +482,7 @@ class LoopedTransformer(BaseFactorizedLM):
             loss=total_loss,
             final_loss=final_loss,
             exit_losses=exit_losses if targets is not None else None,
+            exit_hiddens=exit_hiddens if return_exit_hiddens else None,
         )
 
 

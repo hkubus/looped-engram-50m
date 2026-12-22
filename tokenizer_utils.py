@@ -10,7 +10,11 @@ from typing import Optional
 import torch
 from transformers import AutoTokenizer, PreTrainedTokenizerBase
 
-from config import QWEN_TOKENIZER_NAME, QWEN_VOCAB_SIZE
+from config import (
+    QWEN_FALLBACK_TOKENIZER_NAME,
+    QWEN_TOKENIZER_NAME,
+    QWEN_VOCAB_SIZE,
+)
 
 
 DEFAULT_CACHE_DIR = Path(__file__).resolve().parent / ".cache"
@@ -19,15 +23,31 @@ DEFAULT_CACHE_DIR = Path(__file__).resolve().parent / ".cache"
 def load_qwen_tokenizer(
     model_name: str = QWEN_TOKENIZER_NAME,
     local_files_only: bool = False,
+    fallback_name: Optional[str] = QWEN_FALLBACK_TOKENIZER_NAME,
 ) -> PreTrainedTokenizerBase:
-    """Load the Qwen BPE tokenizer (151,936 padded vocab alignment)."""
-    try:
-        tok = AutoTokenizer.from_pretrained(model_name, local_files_only=True)
-    except Exception:
-        if local_files_only:
-            raise
-        tok = AutoTokenizer.from_pretrained(model_name, local_files_only=False)
-    return tok
+    """Load the Qwen 3.6 BPE tokenizer (248,320 padded vocab alignment).
+
+    Tries local cache first, then HF Hub, falling back to `fallback_name`
+    (Qwen/Qwen3.5-0.8B, which shares the exact same 248,320 tokenizer) if needed.
+    """
+    candidates = [model_name]
+    if fallback_name and fallback_name != model_name:
+        candidates.append(fallback_name)
+
+    last_err: Optional[Exception] = None
+    for name in candidates:
+        try:
+            return AutoTokenizer.from_pretrained(name, local_files_only=True)
+        except Exception as err:
+            last_err = err
+            if local_files_only:
+                continue
+            try:
+                return AutoTokenizer.from_pretrained(name, local_files_only=False)
+            except Exception as err2:
+                last_err = err2
+    assert last_err is not None
+    raise last_err
 
 
 def canonicalize_text(text: str) -> str:
@@ -73,9 +93,13 @@ def build_canonicalization_table(
     str_to_cid: dict[str, int] = {}
     next_cid = 2  # 0 = pad/unused, 1 = empty/whitespace
 
-    # Decode each token id deterministically using the underlying vocabulary.
-    # For byte-level BPE (Qwen), decode([i]) handles byte fallbacks cleanly.
-    for tid in range(tok_len):
+    # Decode each token id deterministically using batch_decode (fast Rust backend).
+    decoded_all = tokenizer.batch_decode(
+        [[tid] for tid in range(tok_len)],
+        skip_special_tokens=False,
+        clean_up_tokenization_spaces=False,
+    )
+    for tid, decoded in enumerate(decoded_all):
         if tid in special_ids:
             key_str = f"<SPECIAL:{tid}>"
             cid = str_to_cid.get(key_str)
@@ -86,7 +110,6 @@ def build_canonicalization_table(
             table[tid] = cid
             continue
 
-        decoded = tokenizer.decode([tid], skip_special_tokens=False, clean_up_tokenization_spaces=False)
         norm = canonicalize_text(decoded)
         if not norm:
             table[tid] = 1

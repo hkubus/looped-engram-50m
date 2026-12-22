@@ -2,13 +2,13 @@
 
 Features:
   - bf16/fp16 mixed precision on CUDA (fp32 fallback on CPU).
-  - Optional torch.compile (disable with --no-compile for safe L4/H100 compatibility).
+  - Optional torch.compile (disable with --no-compile for safe GPU compatibility).
   - Gradient checkpointing and gradient accumulation.
-  - Warmup-Stable-Decay (WSD) learning rate schedule.
-  - Exact token budget (--max-tokens) or --max-steps override.
-  - Streaming HuggingFaceFW/fineweb-edu (sample-10BT) with deterministic seed and
-    leak-free validation split, plus --synthetic mode for offline CPU smoke tests.
-  - Separate optimizer param group for Engram tables and detailed param reporting.
+  - Warmup-Stable-Decay (WSD) or Cosine learning rate schedule (saves ckpt_stable_end.pt).
+  - AdamW or Muon+AdamW hybrid optimizer (--optimizer adamw|muon).
+  - Pre-tokenized uint32 .bin memmap shard loader (--data-path) with weighted multi-source
+    mixing & async prefetching, plus HF streaming fallback and --synthetic smoke mode.
+  - Atomic checkpointing, --resume auto, and optional --backup-url / --backup-dir hooks.
 """
 
 from __future__ import annotations
@@ -18,16 +18,20 @@ import json
 import math
 import os
 import random
+import shutil
+import subprocess
 import time
 from contextlib import nullcontext
 from pathlib import Path
-from typing import Iterator, Optional
+from typing import Any, Optional
 
 import torch
 import torch.nn as nn
 
 from config import ModelConfig, get_preset_config
-from model import build_model, count_parameters, get_optimizer_param_groups
+from data import BinShardStream, parse_source_weights
+from model import build_model, count_parameters
+from optim import build_optimizer
 from tokenizer_utils import load_qwen_tokenizer
 
 
@@ -57,6 +61,36 @@ def wsd_lr_multiplier(
     # Cosine decay from 1.0 down to min_lr_ratio
     cosine = 0.5 * (1.0 + math.cos(math.pi * progress))
     return min_lr_ratio + (1.0 - min_lr_ratio) * cosine
+
+
+def cosine_lr_multiplier(
+    step: int,
+    total_steps: int,
+    warmup_steps: int,
+    min_lr_ratio: float = 0.1,
+) -> float:
+    """Linear warmup + cosine decay LR multiplier in [min_lr_ratio, 1.0]."""
+    if total_steps <= 1:
+        return 1.0
+    if warmup_steps > 0 and step < warmup_steps:
+        return float(step + 1) / float(warmup_steps)
+    denom = max(1, total_steps - warmup_steps)
+    progress = min(1.0, float(step - warmup_steps) / float(denom))
+    cosine = 0.5 * (1.0 + math.cos(math.pi * progress))
+    return min_lr_ratio + (1.0 - min_lr_ratio) * cosine
+
+
+def get_lr_multiplier(
+    schedule: str,
+    step: int,
+    total_steps: int,
+    warmup_steps: int,
+    decay_steps: int,
+    min_lr_ratio: float = 0.1,
+) -> float:
+    if schedule == "cosine":
+        return cosine_lr_multiplier(step, total_steps, warmup_steps, min_lr_ratio)
+    return wsd_lr_multiplier(step, total_steps, warmup_steps, decay_steps, min_lr_ratio)
 
 
 class SyntheticTokenStream:
@@ -144,6 +178,37 @@ def unwrap_model(model: nn.Module) -> nn.Module:
     return model._orig_mod if hasattr(model, "_orig_mod") else model
 
 
+def backup_checkpoint(
+    path: Path,
+    backup_dir: str = "",
+    backup_url: str = "",
+) -> None:
+    """Optionally copy checkpoint to backup_dir or HTTP PUT to backup_url (non-fatal)."""
+    if backup_dir:
+        try:
+            dst_dir = Path(backup_dir)
+            dst_dir.mkdir(parents=True, exist_ok=True)
+            tmp_dst = dst_dir / (path.name + ".tmp")
+            final_dst = dst_dir / path.name
+            shutil.copy2(path, tmp_dst)
+            os.replace(tmp_dst, final_dst)
+        except Exception as err:
+            print(f"[backup-dir] warning: failed to copy {path.name}: {err}", flush=True)
+
+    if backup_url:
+        try:
+            url = backup_url.rstrip("/") + "/" + path.name
+            subprocess.run(
+                ["curl", "-fsS", "-T", str(path), url],
+                check=True,
+                timeout=300,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.PIPE,
+            )
+        except Exception as err:
+            print(f"[backup-url] warning: failed to upload {path.name}: {err}", flush=True)
+
+
 def save_checkpoint(
     path: Path,
     model: nn.Module,
@@ -153,19 +218,62 @@ def save_checkpoint(
     tokens_seen: int,
     val_ppl: Optional[float],
     param_counts: dict[str, int],
+    best_val_ppl: Optional[float] = None,
+    data_state: Optional[dict[str, Any]] = None,
+    scaler: Optional[torch.amp.GradScaler] = None,
+    backup_dir: str = "",
+    backup_url: str = "",
 ) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     raw_model = unwrap_model(model)
-    payload = {
+    payload: dict[str, Any] = {
         "config": cfg.to_dict(),
         "model_state_dict": raw_model.state_dict(),
         "optimizer_state_dict": optimizer.state_dict(),
         "step": step,
         "tokens_seen": tokens_seen,
         "val_ppl": val_ppl,
+        "best_val_ppl": best_val_ppl,
         "param_counts": param_counts,
+        "rng_state": {
+            "python": random.getstate(),
+            "torch": torch.get_rng_state(),
+            "cuda": torch.cuda.get_rng_state_all() if torch.cuda.is_available() else None,
+        },
     }
-    torch.save(payload, path)
+    if data_state is not None:
+        payload["data_state"] = data_state
+    if scaler is not None and scaler.is_enabled():
+        payload["scaler_state_dict"] = scaler.state_dict()
+
+    # Atomic write so Colab disconnects mid-save never corrupt checkpoints.
+    tmp_path = path.with_suffix(path.suffix + ".tmp")
+    torch.save(payload, tmp_path)
+    os.replace(tmp_path, path)
+
+    if backup_dir or backup_url:
+        backup_checkpoint(path, backup_dir=backup_dir, backup_url=backup_url)
+
+
+def find_resume_checkpoint(out_dir: Path, resume: str) -> Optional[Path]:
+    """Resolve --resume auto|<path> to a checkpoint Path if available."""
+    if not resume:
+        return None
+    if resume != "auto":
+        p = Path(resume)
+        if not p.exists():
+            raise FileNotFoundError(f"Resume checkpoint not found: {p}")
+        return p
+    latest = out_dir / "ckpt_latest.pt"
+    if latest.exists():
+        return latest
+    step_ckpts = sorted(
+        out_dir.glob("ckpt_step_*.pt"),
+        key=lambda x: int(x.stem.split("_")[-1]) if x.stem.split("_")[-1].isdigit() else -1,
+    )
+    if step_ckpts:
+        return step_ckpts[-1]
+    return None
 
 
 @torch.no_grad()
@@ -209,8 +317,12 @@ def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
     p.add_argument("--max-tokens", type=int, default=1_000_000_000)
     p.add_argument("--max-steps", type=int, default=0, help="Override step count if > 0")
 
-    # Optimization & WSD schedule
+    # Optimization & LR schedule
+    p.add_argument("--optimizer", type=str, default="adamw", choices=["adamw", "muon"])
     p.add_argument("--lr", type=float, default=6e-4)
+    p.add_argument("--muon-lr", type=float, default=0.02)
+    p.add_argument("--muon-momentum", type=float, default=0.95)
+    p.add_argument("--lr-schedule", type=str, default="wsd", choices=["wsd", "cosine"])
     p.add_argument("--min-lr-ratio", type=float, default=0.1)
     p.add_argument("--weight-decay", type=float, default=0.1)
     p.add_argument("--engram-lr-mult", type=float, default=5.0)
@@ -224,16 +336,33 @@ def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
     p.add_argument("--dtype", type=str, default="bf16", choices=["bf16", "fp16", "fp32"])
     p.add_argument("--no-compile", action="store_true", help="Disable torch.compile")
     p.add_argument("--grad-checkpoint", action="store_true", help="Enable gradient checkpointing")
+    p.add_argument("--ce-chunk-size", type=int, default=1024, help="Chunk size for linear CE loss")
     p.add_argument("--device", type=str, default="auto", choices=["auto", "cuda", "cpu"])
 
-    # Data & logging
+    # Data, checkpointing & logging
     p.add_argument("--synthetic", action="store_true", help="Use offline synthetic tokens")
+    p.add_argument(
+        "--data-path",
+        type=str,
+        default="",
+        help="Path to manifest.json, shard dir, or glob of uint32 .bin shards (HF streaming if empty)",
+    )
+    p.add_argument(
+        "--source-weights",
+        type=str,
+        default="",
+        help="Optional comma-separated source weights override (e.g. fineweb=0.6,math=0.2,code=0.2)",
+    )
+    p.add_argument("--prefetch-batches", type=int, default=4, help="Async prefetch queue size for .bin shards")
     p.add_argument("--dataset", type=str, default="HuggingFaceFW/fineweb-edu")
     p.add_argument("--dataset-config", type=str, default="sample-10BT")
     p.add_argument("--val-batches", type=int, default=16)
     p.add_argument("--log-every", type=int, default=10)
     p.add_argument("--eval-every", type=int, default=200)
     p.add_argument("--save-every", type=int, default=500)
+    p.add_argument("--resume", type=str, default="", help="Resume from 'auto' or explicit checkpoint path")
+    p.add_argument("--backup-dir", type=str, default="", help="Optional directory to mirror checkpoints (e.g. Google Drive)")
+    p.add_argument("--backup-url", type=str, default="", help="Optional HTTP PUT base URL to upload checkpoints (e.g. copyparty)")
     p.add_argument("--num-loops", type=int, default=0, help="Override default_num_loops if > 0")
     p.add_argument(
         "--small-engram-for-test",
@@ -267,22 +396,39 @@ def train(args: argparse.Namespace) -> dict:
     )
     scaler = torch.amp.GradScaler("cuda", enabled=(use_cuda and amp_dtype == torch.float16))
 
-    overrides = {"engram_dropout": args.engram_dropout}
+    overrides: dict[str, Any] = {
+        "engram_dropout": args.engram_dropout,
+        "ce_chunk_size": args.ce_chunk_size,
+    }
     if args.num_loops > 0:
         overrides["default_num_loops"] = args.num_loops
     if args.small_engram_for_test:
         overrides["engram_2gram_primes"] = (1009, 1013, 1019, 1021)
         overrides["engram_3gram_primes"] = (2003, 2011, 2017, 2027)
 
-    cfg = get_preset_config(args.variant, **overrides)
-    model = build_model(cfg, load_canon_from_tokenizer=(not args.synthetic))
+    out_dir = Path(args.out_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    resume_path = find_resume_checkpoint(out_dir, args.resume)
+    resume_payload: Optional[dict[str, Any]] = None
+    if resume_path is not None:
+        resume_payload = torch.load(resume_path, map_location="cpu", weights_only=False)
+        cfg = ModelConfig.from_dict(resume_payload["config"])
+        cfg.ce_chunk_size = args.ce_chunk_size
+    else:
+        cfg = get_preset_config(args.variant, **overrides)
+
+    load_canon = (resume_payload is None) and (not args.synthetic)
+    model = build_model(cfg, load_canon_from_tokenizer=load_canon)
+    if resume_payload is not None:
+        model.load_state_dict(resume_payload["model_state_dict"], strict=True)
     if args.grad_checkpoint:
         model.set_grad_checkpointing(True)
     model.to(device)
 
     param_counts = count_parameters(model)
     print(
-        f"[model] variant={cfg.variant} effective_layers={cfg.effective_layers} "
+        f"[model] variant={cfg.variant} vocab={cfg.vocab_size} d_emb={cfg.d_emb} "
+        f"effective_layers={cfg.effective_layers} "
         f"backbone_params={param_counts['backbone_params']:,} "
         f"({param_counts['backbone_params']/1e6:.3f}M) | "
         f"engram_params={param_counts['engram_params']:,} "
@@ -292,22 +438,47 @@ def train(args: argparse.Namespace) -> dict:
         flush=True,
     )
 
-    if use_cuda and not args.no_compile:
-        model = torch.compile(model)
-
-    param_groups = get_optimizer_param_groups(
+    optimizer = build_optimizer(
         model,
+        optimizer_name=args.optimizer,
         lr=args.lr,
+        muon_lr=args.muon_lr,
         weight_decay=args.weight_decay,
         engram_lr_mult=args.engram_lr_mult,
         engram_weight_decay=args.engram_wd,
+        muon_momentum=args.muon_momentum,
+        use_fused_adamw=use_cuda,
     )
-    optimizer = torch.optim.AdamW(
-        param_groups,
-        betas=(0.9, 0.95),
-        eps=1e-8,
-        fused=(use_cuda and torch.cuda.is_available()),
-    )
+
+    start_step = 0
+    tokens_seen = 0
+    best_val_ppl = float("inf")
+    last_val_ppl: Optional[float] = None
+
+    if resume_payload is not None:
+        optimizer.load_state_dict(resume_payload["optimizer_state_dict"])
+        if scaler.is_enabled() and "scaler_state_dict" in resume_payload:
+            scaler.load_state_dict(resume_payload["scaler_state_dict"])
+        start_step = int(resume_payload.get("step", 0))
+        tokens_seen = int(resume_payload.get("tokens_seen", 0))
+        if resume_payload.get("best_val_ppl") is not None:
+            best_val_ppl = float(resume_payload["best_val_ppl"])
+        last_val_ppl = resume_payload.get("val_ppl")
+        rng_state = resume_payload.get("rng_state")
+        if rng_state is not None:
+            if "python" in rng_state:
+                random.setstate(rng_state["python"])
+            if "torch" in rng_state:
+                torch.set_rng_state(rng_state["torch"])
+            if use_cuda and rng_state.get("cuda") is not None:
+                torch.cuda.set_rng_state_all(rng_state["cuda"])
+        print(
+            f"[resume] loaded {resume_path} at step={start_step} tokens_seen={tokens_seen:,}",
+            flush=True,
+        )
+
+    if use_cuda and not args.no_compile:
+        model = torch.compile(model)
 
     tokens_per_step = args.batch_size * args.grad_accum * args.seq_len
     total_steps = (
@@ -317,6 +488,7 @@ def train(args: argparse.Namespace) -> dict:
     )
     warmup_steps = int(total_steps * args.warmup_frac)
     decay_steps = int(total_steps * args.decay_frac)
+    decay_start = max(warmup_steps, total_steps - decay_steps)
 
     if args.synthetic:
         train_stream = SyntheticTokenStream(
@@ -332,6 +504,20 @@ def train(args: argparse.Namespace) -> dict:
             seed=args.seed + 999,
         )
         val_batches = [val_stream.next_batch() for _ in range(args.val_batches)]
+    elif args.data_path:
+        src_weights = parse_source_weights(args.source_weights)
+        train_stream = BinShardStream(
+            data_path=args.data_path,
+            seq_len=args.seq_len,
+            batch_size=args.batch_size,
+            seed=args.seed,
+            val_batches=args.val_batches,
+            source_weights=src_weights or None,
+            prefetch_batches=args.prefetch_batches,
+        )
+        if resume_payload is not None and "data_state" in resume_payload:
+            train_stream.load_state_dict(resume_payload["data_state"])
+        val_batches = train_stream.val_data
     else:
         tokenizer = load_qwen_tokenizer(cfg.tokenizer_name)
         train_stream = FineWebEduStream(
@@ -345,148 +531,220 @@ def train(args: argparse.Namespace) -> dict:
         )
         val_batches = train_stream.val_data
 
-    out_dir = Path(args.out_dir)
-    out_dir.mkdir(parents=True, exist_ok=True)
     metrics_path = out_dir / "metrics.jsonl"
 
     print(
-        f"[train] device={device} dtype={amp_dtype} total_steps={total_steps} "
+        f"[train] device={device} dtype={amp_dtype} opt={args.optimizer} "
+        f"sched={args.lr_schedule} steps={start_step}->{total_steps} "
         f"tokens_per_step={tokens_per_step:,} target_tokens={total_steps * tokens_per_step:,} "
         f"warmup={warmup_steps} decay={decay_steps}",
         flush=True,
     )
 
+    def _get_data_state() -> Optional[dict[str, Any]]:
+        if hasattr(train_stream, "state_dict"):
+            return train_stream.state_dict()
+        return None
+
     model.train()
-    tokens_seen = 0
-    best_val_ppl = float("inf")
-    last_val_ppl: Optional[float] = None
     t_log = time.perf_counter()
     tokens_since_log = 0
+    saved_stable_end = start_step >= decay_start
 
-    for step in range(1, total_steps + 1):
-        lr_mult = wsd_lr_multiplier(
-            step - 1, total_steps, warmup_steps, decay_steps, args.min_lr_ratio
-        )
-        for group in optimizer.param_groups:
-            base = args.lr * args.engram_lr_mult if group.get("name") == "engram_tables" else args.lr
-            group["lr"] = base * lr_mult
+    try:
+        for step in range(start_step + 1, total_steps + 1):
+            lr_mult = get_lr_multiplier(
+                args.lr_schedule, step - 1, total_steps, warmup_steps, decay_steps, args.min_lr_ratio
+            )
+            for group in optimizer.param_groups:
+                base = float(group.get("base_lr", args.lr))
+                group["lr"] = base * lr_mult
 
-        optimizer.zero_grad(set_to_none=True)
-        accum_loss = 0.0
-        accum_final_loss = 0.0
+            optimizer.zero_grad(set_to_none=True)
+            accum_loss = 0.0
+            accum_final_loss = 0.0
 
-        for _ in range(args.grad_accum):
-            x, y = train_stream.next_batch()
-            x = x.to(device, non_blocking=True)
-            y = y.to(device, non_blocking=True)
-            with autocast_ctx():
-                out = model(x, targets=y)
-                loss = out.loss / args.grad_accum
+            for _ in range(args.grad_accum):
+                x, y = train_stream.next_batch()
+                x = x.to(device, non_blocking=True)
+                y = y.to(device, non_blocking=True)
+                with autocast_ctx():
+                    out = model(x, targets=y)
+                    loss = out.loss / args.grad_accum
+
+                if scaler.is_enabled():
+                    scaler.scale(loss).backward()
+                else:
+                    loss.backward()
+
+                accum_loss += float(out.loss.detach().item()) / args.grad_accum
+                if out.final_loss is not None:
+                    accum_final_loss += float(out.final_loss.detach().item()) / args.grad_accum
+                else:
+                    accum_final_loss += float(out.loss.detach().item()) / args.grad_accum
+
+            if args.grad_clip > 0:
+                if scaler.is_enabled():
+                    scaler.unscale_(optimizer)
+                torch.nn.utils.clip_grad_norm_(model.parameters(), args.grad_clip)
 
             if scaler.is_enabled():
-                scaler.scale(loss).backward()
+                scaler.step(optimizer)
+                scaler.update()
             else:
-                loss.backward()
+                optimizer.step()
 
-            accum_loss += float(out.loss.detach().item()) / args.grad_accum
-            if out.final_loss is not None:
-                accum_final_loss += float(out.final_loss.detach().item()) / args.grad_accum
-            else:
-                accum_final_loss += float(out.loss.detach().item()) / args.grad_accum
+            tokens_seen += tokens_per_step
+            tokens_since_log += tokens_per_step
 
-        if args.grad_clip > 0:
-            if scaler.is_enabled():
-                scaler.unscale_(optimizer)
-            torch.nn.utils.clip_grad_norm_(model.parameters(), args.grad_clip)
-
-        if scaler.is_enabled():
-            scaler.step(optimizer)
-            scaler.update()
-        else:
-            optimizer.step()
-
-        tokens_seen += tokens_per_step
-        tokens_since_log += tokens_per_step
-
-        if step % args.log_every == 0 or step == 1 or step == total_steps:
-            dt = max(1e-6, time.perf_counter() - t_log)
-            tok_s = tokens_since_log / dt
-            cur_lr = optimizer.param_groups[0]["lr"]
-            record = {
-                "step": step,
-                "tokens_seen": tokens_seen,
-                "loss": round(accum_loss, 4),
-                "final_loss": round(accum_final_loss, 4),
-                "lr": cur_lr,
-                "tok_s": round(tok_s, 1),
-            }
-            print(
-                f"step {step:6d}/{total_steps} | tok {tokens_seen:11,d} | "
-                f"loss {accum_loss:.4f} (final {accum_final_loss:.4f}) | "
-                f"lr {cur_lr:.2e} | {tok_s:,.0f} tok/s",
-                flush=True,
-            )
-            with metrics_path.open("a", encoding="utf-8") as f:
-                f.write(json.dumps(record) + "\n")
-            t_log = time.perf_counter()
-            tokens_since_log = 0
-
-        if (args.eval_every > 0 and step % args.eval_every == 0) or step == total_steps:
-            val_loss, val_ppl = evaluate_val(model, val_batches, device, autocast_ctx)
-            last_val_ppl = val_ppl
-            print(
-                f"[eval] step {step:6d} | tok {tokens_seen:11,d} | "
-                f"val_loss {val_loss:.4f} | val_ppl {val_ppl:.2f}",
-                flush=True,
-            )
-            with metrics_path.open("a", encoding="utf-8") as f:
-                f.write(
-                    json.dumps(
-                        {
-                            "step": step,
-                            "tokens_seen": tokens_seen,
-                            "val_loss": round(val_loss, 4),
-                            "val_ppl": round(val_ppl, 2),
-                        }
-                    )
-                    + "\n"
-                )
-            if val_ppl < best_val_ppl:
-                best_val_ppl = val_ppl
+            # Save WSD stable-end checkpoint right before decay begins (ideal Stage 2 KD branch point)
+            if (
+                args.lr_schedule == "wsd"
+                and decay_steps > 0
+                and not saved_stable_end
+                and step == decay_start
+            ):
+                saved_stable_end = True
                 save_checkpoint(
-                    out_dir / "ckpt_best.pt",
+                    out_dir / "ckpt_stable_end.pt",
                     model,
                     optimizer,
                     cfg,
                     step,
                     tokens_seen,
-                    val_ppl,
+                    last_val_ppl,
                     param_counts,
+                    best_val_ppl=best_val_ppl,
+                    data_state=_get_data_state(),
+                    scaler=scaler,
+                    backup_dir=args.backup_dir,
+                    backup_url=args.backup_url,
                 )
 
-        if args.save_every > 0 and step % args.save_every == 0:
-            save_checkpoint(
-                out_dir / f"ckpt_step_{step}.pt",
-                model,
-                optimizer,
-                cfg,
-                step,
-                tokens_seen,
-                last_val_ppl,
-                param_counts,
-            )
+            if step % args.log_every == 0 or step == start_step + 1 or step == total_steps:
+                dt = max(1e-6, time.perf_counter() - t_log)
+                tok_s = tokens_since_log / dt
+                cur_lr = optimizer.param_groups[0]["lr"]
+                record = {
+                    "step": step,
+                    "tokens_seen": tokens_seen,
+                    "loss": round(accum_loss, 4),
+                    "final_loss": round(accum_final_loss, 4),
+                    "lr": cur_lr,
+                    "tok_s": round(tok_s, 1),
+                }
+                print(
+                    f"step {step:6d}/{total_steps} | tok {tokens_seen:11,d} | "
+                    f"loss {accum_loss:.4f} (final {accum_final_loss:.4f}) | "
+                    f"lr {cur_lr:.2e} | {tok_s:,.0f} tok/s",
+                    flush=True,
+                )
+                with metrics_path.open("a", encoding="utf-8") as f:
+                    f.write(json.dumps(record) + "\n")
+                t_log = time.perf_counter()
+                tokens_since_log = 0
 
-    final_ckpt = out_dir / "ckpt_final.pt"
-    save_checkpoint(
-        final_ckpt,
-        model,
-        optimizer,
-        cfg,
-        total_steps,
-        tokens_seen,
-        last_val_ppl,
-        param_counts,
-    )
+            if (args.eval_every > 0 and step % args.eval_every == 0) or step == total_steps:
+                val_loss, val_ppl = evaluate_val(model, val_batches, device, autocast_ctx)
+                last_val_ppl = val_ppl
+                print(
+                    f"[eval] step {step:6d} | tok {tokens_seen:11,d} | "
+                    f"val_loss {val_loss:.4f} | val_ppl {val_ppl:.2f}",
+                    flush=True,
+                )
+                with metrics_path.open("a", encoding="utf-8") as f:
+                    f.write(
+                        json.dumps(
+                            {
+                                "step": step,
+                                "tokens_seen": tokens_seen,
+                                "val_loss": round(val_loss, 4),
+                                "val_ppl": round(val_ppl, 2),
+                            }
+                        )
+                        + "\n"
+                    )
+                if val_ppl < best_val_ppl:
+                    best_val_ppl = val_ppl
+                    save_checkpoint(
+                        out_dir / "ckpt_best.pt",
+                        model,
+                        optimizer,
+                        cfg,
+                        step,
+                        tokens_seen,
+                        val_ppl,
+                        param_counts,
+                        best_val_ppl=best_val_ppl,
+                        data_state=_get_data_state(),
+                        scaler=scaler,
+                        backup_dir=args.backup_dir,
+                        backup_url=args.backup_url,
+                    )
+
+            if args.save_every > 0 and step % args.save_every == 0:
+                save_checkpoint(
+                    out_dir / "ckpt_latest.pt",
+                    model,
+                    optimizer,
+                    cfg,
+                    step,
+                    tokens_seen,
+                    last_val_ppl,
+                    param_counts,
+                    best_val_ppl=best_val_ppl,
+                    data_state=_get_data_state(),
+                    scaler=scaler,
+                    backup_dir=args.backup_dir,
+                    backup_url=args.backup_url,
+                )
+                save_checkpoint(
+                    out_dir / f"ckpt_step_{step}.pt",
+                    model,
+                    optimizer,
+                    cfg,
+                    step,
+                    tokens_seen,
+                    last_val_ppl,
+                    param_counts,
+                    best_val_ppl=best_val_ppl,
+                    data_state=_get_data_state(),
+                    scaler=scaler,
+                )
+
+        final_ckpt = out_dir / "ckpt_final.pt"
+        save_checkpoint(
+            final_ckpt,
+            model,
+            optimizer,
+            cfg,
+            total_steps,
+            tokens_seen,
+            last_val_ppl,
+            param_counts,
+            best_val_ppl=best_val_ppl,
+            data_state=_get_data_state(),
+            scaler=scaler,
+            backup_dir=args.backup_dir,
+            backup_url=args.backup_url,
+        )
+        save_checkpoint(
+            out_dir / "ckpt_latest.pt",
+            model,
+            optimizer,
+            cfg,
+            total_steps,
+            tokens_seen,
+            last_val_ppl,
+            param_counts,
+            best_val_ppl=best_val_ppl,
+            data_state=_get_data_state(),
+            scaler=scaler,
+        )
+    finally:
+        if hasattr(train_stream, "close"):
+            train_stream.close()
+
     return {
         "final_checkpoint": str(final_ckpt),
         "tokens_seen": tokens_seen,

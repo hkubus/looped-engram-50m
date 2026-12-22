@@ -1,0 +1,302 @@
+#!/usr/bin/env bash
+# One-command Colab G4 (RTX PRO 6000 Blackwell, 96 GB VRAM) launcher for looped-engram-50m.
+# Pipeline: deps -> pull shards & eval bundle -> optional 3-way sanity ablation ->
+#           Phase 2 pretrain (WSD + Muon) -> Phase 3 online logit KD (Qwen3.6-35B-A3B) ->
+#           Stage 3 SFT (ChatML) -> 0-shot MC eval (R=2, 4, 6).
+set -euo pipefail
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+cd "$SCRIPT_DIR"
+
+# Configurable defaults (override via env vars or CLI flags)
+CP_BASE_URL="${CP_BASE_URL:-}"
+DATA_DIR="${DATA_DIR:-$SCRIPT_DIR/data/shards}"
+EVAL_DIR="${EVAL_DIR:-$SCRIPT_DIR/data/eval_bundle}"
+RUN_ROOT="${RUN_ROOT:-$SCRIPT_DIR/runs/g4}"
+VARIANT="${VARIANT:-looped_engram_50m}"
+TEACHER="${TEACHER:-Qwen/Qwen3.6-35B-A3B}"
+TEACHER_DTYPE="${TEACHER_DTYPE:-bf16}"
+BACKUP_DIR="${BACKUP_DIR:-}"
+BACKUP_URL="${BACKUP_URL:-}"
+
+ABLATION_TOKENS="${ABLATION_TOKENS:-200000000}"
+PRETRAIN_TOKENS="${PRETRAIN_TOKENS:-15000000000}"
+KD_TOKENS="${KD_TOKENS:-2000000000}"
+SFT_TOKENS="${SFT_TOKENS:-200000000}"
+
+SKIP_DEPS=0
+SKIP_PULL=0
+SKIP_ABLATION=0
+SKIP_PRETRAIN=0
+SKIP_KD=0
+SKIP_SFT=0
+SKIP_EVAL=0
+
+usage() {
+  cat <<EOF
+Usage: ./run_g4.sh [options]
+  --cp-base-url URL        Base URL for shards + eval_bundle.tar.gz (or set CP_BASE_URL)
+  --data-dir DIR           Local shard directory (default: $DATA_DIR)
+  --eval-dir DIR           Local eval bundle directory (default: $EVAL_DIR)
+  --run-root DIR           Output root for runs (default: $RUN_ROOT)
+  --variant NAME           Primary variant (default: $VARIANT)
+  --teacher MODEL          HF teacher for KD (default: $TEACHER)
+  --teacher-dtype DTYPE    bf16|fp8|int8 (default: $TEACHER_DTYPE)
+  --pretrain-tokens N      Phase 2 token budget (default: $PRETRAIN_TOKENS)
+  --kd-tokens N            Phase 3 KD token budget (default: $KD_TOKENS)
+  --sft-tokens N           Stage 3 SFT token budget (default: $SFT_TOKENS)
+  --backup-dir DIR         Optional local/Drive checkpoint mirror dir
+  --backup-url URL         Optional HTTP PUT backup URL (e.g. copyparty)
+  --skip-deps              Skip pip/apt dependency checks
+  --skip-pull              Skip downloading shards/eval bundle
+  --skip-ablation          Skip 15-min 3-way sanity ablation
+  --skip-pretrain          Skip Phase 2 pretraining
+  --skip-kd                Skip Phase 3 online logit KD
+  --skip-sft               Skip Stage 3 SFT
+  --skip-eval              Skip final MC eval (R=2, 4, 6)
+  -h, --help               Show this help
+EOF
+}
+
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --cp-base-url) CP_BASE_URL="$2"; shift 2 ;;
+    --data-dir) DATA_DIR="$2"; shift 2 ;;
+    --eval-dir) EVAL_DIR="$2"; shift 2 ;;
+    --run-root) RUN_ROOT="$2"; shift 2 ;;
+    --variant) VARIANT="$2"; shift 2 ;;
+    --teacher) TEACHER="$2"; shift 2 ;;
+    --teacher-dtype) TEACHER_DTYPE="$2"; shift 2 ;;
+    --pretrain-tokens) PRETRAIN_TOKENS="$2"; shift 2 ;;
+    --kd-tokens) KD_TOKENS="$2"; shift 2 ;;
+    --sft-tokens) SFT_TOKENS="$2"; shift 2 ;;
+    --backup-dir) BACKUP_DIR="$2"; shift 2 ;;
+    --backup-url) BACKUP_URL="$2"; shift 2 ;;
+    --skip-deps) SKIP_DEPS=1; shift ;;
+    --skip-pull) SKIP_PULL=1; shift ;;
+    --skip-ablation) SKIP_ABLATION=1; shift ;;
+    --skip-pretrain) SKIP_PRETRAIN=1; shift ;;
+    --skip-kd) SKIP_KD=1; shift ;;
+    --skip-sft) SKIP_SFT=1; shift ;;
+    --skip-eval) SKIP_EVAL=1; shift ;;
+    -h|--help) usage; exit 0 ;;
+    *) echo "Unknown argument: $1" >&2; usage; exit 1 ;;
+  esac
+done
+
+PYTHON="${PYTHON:-python3}"
+
+download_file() {
+  local url="$1"
+  local dst="$2"
+  mkdir -p "$(dirname "$dst")"
+  if [[ -f "$dst" ]]; then
+    return 0
+  fi
+  if command -v aria2c >/dev/null 2>&1; then
+    aria2c -x 8 -s 8 -k 1M --allow-overwrite=true -d "$(dirname "$dst")" -o "$(basename "$dst")" "$url"
+  else
+    curl -fsSL "$url" -o "$dst.tmp" && mv "$dst.tmp" "$dst"
+  fi
+}
+
+# 1. Verify / install dependencies
+if [[ "$SKIP_DEPS" -eq 0 ]]; then
+  echo "[g4] checking dependencies..."
+  if ! command -v aria2c >/dev/null 2>&1 && command -v apt-get >/dev/null 2>&1; then
+    apt-get update -qq && apt-get install -y -qq aria2 >/dev/null || true
+  fi
+  "$PYTHON" -c "import torch, transformers, datasets, numpy" 2>/dev/null || \
+    pip install -q --upgrade torch transformers datasets numpy
+  "$PYTHON" -c "import liger_kernel" 2>/dev/null || \
+    pip install -q liger-kernel || echo "[g4] note: liger-kernel unavailable, using built-in chunked CE"
+  "$PYTHON" -c "import torch; print('[g4] torch', torch.__version__, 'cuda:', torch.cuda.is_available(), torch.cuda.get_device_name(0) if torch.cuda.is_available() else 'cpu')"
+fi
+
+# 2. Pull pre-tokenized shards & eval bundle from CP_BASE_URL
+if [[ "$SKIP_PULL" -eq 0 && -n "$CP_BASE_URL" ]]; then
+  BASE="${CP_BASE_URL%/}"
+  mkdir -p "$DATA_DIR" "$EVAL_DIR"
+
+  echo "[g4] pulling manifest.json from $BASE ..."
+  download_file "$BASE/manifest.json" "$DATA_DIR/manifest.json"
+
+  echo "[g4] pulling shard files listed in manifest.json ..."
+  SHARD_LIST="$("$PYTHON" - "$DATA_DIR/manifest.json" <<'PY'
+import json, sys
+data = json.load(open(sys.argv[1], encoding="utf-8"))
+paths = []
+if "sources" in data and isinstance(data["sources"], list):
+    for s in data["sources"]:
+        for item in s.get("shards", s.get("files", [])):
+            paths.append(item["path"] if isinstance(item, dict) else str(item))
+    for item in data.get("val_shards", data.get("val", [])):
+        paths.append(item["path"] if isinstance(item, dict) else str(item))
+elif "shards" in data and isinstance(data["shards"], list):
+    for item in data["shards"]:
+        if isinstance(item, str):
+            paths.append(item)
+        else:
+            fp = item.get("path") or item.get("file") or item.get("filename")
+            if fp:
+                paths.append(str(fp))
+elif "train" in data:
+    for item in list(data.get("train", [])) + list(data.get("val", [])):
+        paths.append(item["path"] if isinstance(item, dict) else str(item))
+for p in dict.fromkeys(paths):
+    print(p)
+PY
+)"
+  while IFS= read -r rel; do
+    [[ -z "$rel" ]] && continue
+    download_file "$BASE/$rel" "$DATA_DIR/$rel"
+  done <<< "$SHARD_LIST"
+
+  echo "[g4] pulling eval_bundle.tar.gz ..."
+  download_file "$BASE/eval_bundle.tar.gz" "$EVAL_DIR/eval_bundle.tar.gz"
+  tar -xzf "$EVAL_DIR/eval_bundle.tar.gz" -C "$EVAL_DIR"
+fi
+
+DATA_ARGS=()
+if [[ -f "$DATA_DIR/manifest.json" ]] || compgen -G "$DATA_DIR/*.bin" >/dev/null 2>&1; then
+  DATA_ARGS=(--data-path "$DATA_DIR")
+fi
+
+BACKUP_ARGS=()
+[[ -n "$BACKUP_DIR" ]] && BACKUP_ARGS+=(--backup-dir "$BACKUP_DIR")
+[[ -n "$BACKUP_URL" ]] && BACKUP_ARGS+=(--backup-url "$BACKUP_URL")
+
+# 3. Optional 15-min 3-way sanity ablation
+if [[ "$SKIP_ABLATION" -eq 0 ]]; then
+  echo "[g4] running 3-way sanity ablation ($ABLATION_TOKENS tokens each)..."
+  for v in plain_50m looped_50m looped_engram_50m; do
+    "$PYTHON" train.py \
+      --variant "$v" \
+      --out-dir "$RUN_ROOT/ablation/$v" \
+      --optimizer muon \
+      --lr-schedule wsd \
+      --max-tokens "$ABLATION_TOKENS" \
+      --seq-len 2048 \
+      --batch-size 16 \
+      --grad-accum 4 \
+      --dtype bf16 \
+      --grad-checkpoint \
+      --ce-chunk-size 1024 \
+      --resume auto \
+      "${DATA_ARGS[@]}" \
+      "${BACKUP_ARGS[@]}"
+  done
+fi
+
+# 4. Phase 2 full pretraining (15B-20B tokens, WSD + Muon)
+PRETRAIN_DIR="$RUN_ROOT/pretrain/$VARIANT"
+if [[ "$SKIP_PRETRAIN" -eq 0 ]]; then
+  echo "[g4] running Phase 2 pretraining ($VARIANT, $PRETRAIN_TOKENS tokens)..."
+  "$PYTHON" train.py \
+    --variant "$VARIANT" \
+    --out-dir "$PRETRAIN_DIR" \
+    --optimizer muon \
+    --lr-schedule wsd \
+    --lr 6e-4 \
+    --muon-lr 0.02 \
+    --max-tokens "$PRETRAIN_TOKENS" \
+    --seq-len 2048 \
+    --batch-size 16 \
+    --grad-accum 8 \
+    --dtype bf16 \
+    --grad-checkpoint \
+    --ce-chunk-size 1024 \
+    --eval-every 500 \
+    --save-every 500 \
+    --resume auto \
+    "${DATA_ARGS[@]}" \
+    "${BACKUP_ARGS[@]}"
+fi
+
+# Branch Stage 2 KD from end of WSD stable phase if available, else final pretrain ckpt
+KD_START_CKPT="$PRETRAIN_DIR/ckpt_stable_end.pt"
+if [[ ! -f "$KD_START_CKPT" ]]; then
+  KD_START_CKPT="$PRETRAIN_DIR/ckpt_final.pt"
+fi
+
+# 5. Phase 3 online logit KD from Qwen 3.6
+KD_DIR="$RUN_ROOT/kd/$VARIANT"
+if [[ "$SKIP_KD" -eq 0 ]]; then
+  echo "[g4] running Phase 3 online logit KD from $TEACHER ($KD_TOKENS tokens)..."
+  "$PYTHON" train_kd.py \
+    --student-ckpt "$KD_START_CKPT" \
+    --teacher "$TEACHER" \
+    --teacher-dtype "$TEACHER_DTYPE" \
+    --out-dir "$KD_DIR" \
+    --optimizer muon \
+    --lr-schedule cosine \
+    --lr 3e-4 \
+    --muon-lr 0.01 \
+    --top-k 64 \
+    --temperature 2.0 \
+    --alpha 0.7 \
+    --max-tokens "$KD_TOKENS" \
+    --seq-len 2048 \
+    --batch-size 8 \
+    --grad-accum 8 \
+    --dtype bf16 \
+    --grad-checkpoint \
+    --ce-chunk-size 1024 \
+    --eval-every 250 \
+    --save-every 250 \
+    --resume auto \
+    "${DATA_ARGS[@]}" \
+    "${BACKUP_ARGS[@]}"
+fi
+
+SFT_START_CKPT="$KD_DIR/ckpt_final.pt"
+if [[ ! -f "$SFT_START_CKPT" ]]; then
+  SFT_START_CKPT="$PRETRAIN_DIR/ckpt_final.pt"
+fi
+
+# 6. Stage 3 SFT (Qwen 3.6 ChatML + assistant-only masking + packing)
+SFT_DIR="$RUN_ROOT/sft/$VARIANT"
+if [[ "$SKIP_SFT" -eq 0 ]]; then
+  echo "[g4] running Stage 3 SFT ($SFT_TOKENS tokens)..."
+  "$PYTHON" train_sft.py \
+    --ckpt "$SFT_START_CKPT" \
+    --out-dir "$SFT_DIR" \
+    --optimizer adamw \
+    --lr-schedule cosine \
+    --lr 5e-5 \
+    --max-tokens "$SFT_TOKENS" \
+    --seq-len 2048 \
+    --batch-size 8 \
+    --grad-accum 8 \
+    --dtype bf16 \
+    --grad-checkpoint \
+    --ce-chunk-size 1024 \
+    --save-every 200 \
+    --resume auto \
+    "${BACKUP_ARGS[@]}"
+fi
+
+EVAL_CKPT="$SFT_DIR/ckpt_final.pt"
+if [[ ! -f "$EVAL_CKPT" ]]; then
+  EVAL_CKPT="$SFT_START_CKPT"
+fi
+
+# 7. Final 0-shot MC eval at R=2, 4, 6
+if [[ "$SKIP_EVAL" -eq 0 ]]; then
+  BUNDLE_ARGS=()
+  if [[ -f "$EVAL_DIR/hellaswag.jsonl" ]]; then
+    BUNDLE_ARGS=(--bundle-dir "$EVAL_DIR")
+  fi
+  mkdir -p "$RUN_ROOT/eval"
+  for r in 2 4 6; do
+    echo "[g4] evaluating $EVAL_CKPT at R=$r ..."
+    "$PYTHON" eval_mc.py \
+      --checkpoint "$EVAL_CKPT" \
+      --num-loops "$r" \
+      --dtype bf16 \
+      --out-json "$RUN_ROOT/eval/${VARIANT}_r${r}.json" \
+      "${BUNDLE_ARGS[@]}"
+  done
+fi
+
+echo "[g4] pipeline complete."

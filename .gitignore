@@ -7,3 +7,5 @@ runs/
 *.safetensors
 .cache/
 *.log
+data/
+*.bin

@@ -54,7 +54,7 @@ def _fast_model(variant: str):
 
 
 def test_exact_iso_50m_backbone_and_100m_engram_param_counts():
-    """All 3 variants must have ~50.0M backbone params (within 1%) and clean ~100M Engram split."""
+    """All 3 variants must have ~50.0M backbone params (within 0.5%) and clean ~100M Engram split."""
     counts = {}
     for variant in ("plain_50m", "looped_50m", "looped_engram_50m"):
         model = build_model(variant, load_canon_from_tokenizer=False)
@@ -63,13 +63,13 @@ def test_exact_iso_50m_backbone_and_100m_engram_param_counts():
     target_backbone = 50_000_000
     for variant, c in counts.items():
         bp = c["backbone_params"]
-        assert abs(bp - target_backbone) / target_backbone < 0.01, (
-            f"{variant} backbone_params={bp:,} outside 1% of 50M"
+        assert abs(bp - target_backbone) / target_backbone < 0.005, (
+            f"{variant} backbone_params={bp:,} outside 0.5% of 50M"
         )
 
-    # All 3 variants within 1% of each other
+    # All 3 variants within 0.5% of each other
     bps = [c["backbone_params"] for c in counts.values()]
-    assert (max(bps) - min(bps)) / target_backbone < 0.01
+    assert (max(bps) - min(bps)) / target_backbone < 0.005
 
     # looped_50m and looped_engram_50m share the exact same backbone param count
     assert counts["looped_50m"]["backbone_params"] == counts["looped_engram_50m"]["backbone_params"]
@@ -101,10 +101,11 @@ def test_tokenizer_canonicalization_table():
     assert canonicalize_text("ﬁle") == "file"  # NFKC ligature
 
     tok = load_qwen_tokenizer(local_files_only=True)
+    assert QWEN_VOCAB_SIZE == 248_320
     table, num_canon = build_canonicalization_table(tokenizer=tok, vocab_size=QWEN_VOCAB_SIZE)
     assert table.shape == (QWEN_VOCAB_SIZE,)
     assert table.dtype == torch.int64
-    assert 50_000 < num_canon < QWEN_VOCAB_SIZE
+    assert 100_000 < num_canon < QWEN_VOCAB_SIZE
 
     # Unused padding IDs above len(tok) map to 0
     assert int(table[QWEN_VOCAB_SIZE - 1]) == 0
