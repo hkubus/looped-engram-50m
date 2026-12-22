@@ -305,11 +305,10 @@ class PackedSFTStream:
         self.hf_config = hf_config
         self.hf_split = hf_split
         self.seed = int(seed)
-        eos_id = getattr(tokenizer, "eos_token_id", None)
         pad_id = getattr(tokenizer, "pad_token_id", None)
-        if eos_id is None:
-            eos_id = pad_id if pad_id is not None else QWEN_EOT_TOKEN_ID
-        self.pad_id = int(eos_id)
+        if pad_id is None:
+            pad_id = QWEN_EOT_TOKEN_ID
+        self.pad_id = int(pad_id)
         self.batches_yielded = 0
         self._reset_iter()
 

@@ -564,3 +564,90 @@ def test_p2_12_return_logits_all_ignored_and_kd_resume_rng(tmp_path: Path):
     )
     res2 = train_kd(args2, teacher_model=teacher, student_overrides=_TINY_LOOPED_ENGRAM)
     assert res2["steps"] == 4
+
+
+# ---------------------------------------------------------------------------
+# #219 Audit regressions: proportional manifest weights, Liger d_emb<256 bypass,
+# SFT pad_token_id, and run_g4.sh query-string URL helper
+# ---------------------------------------------------------------------------
+def test_219_manifest_proportional_default_weights(tmp_path: Path):
+    """When weight is omitted in manifest.json, source weights must be proportional to tokens (or shard count)."""
+    dummy = np.arange(0, 128, dtype=np.uint32).tobytes()
+    shards = []
+    # 50% fineweb_edu (5 shards), 20% cosmopedia_v2 (2), 20% finemath_4plus (2), 10% codeparrot_clean (1)
+    spec = [
+        ("fineweb_edu", 5, 100_000_000),
+        ("cosmopedia_v2", 2, 100_000_000),
+        ("finemath_4plus", 2, 100_000_000),
+        ("codeparrot_clean", 1, 100_000_000),
+    ]
+    for ds, count, toks in spec:
+        for i in range(count):
+            (tmp_path / f"{ds}_{i:03d}.bin").write_bytes(dummy)
+            shards.append({"name": f"{ds}_{i:03d}.bin.zst", "dataset": ds, "tokens": toks})
+
+    mpath = tmp_path / "manifest.json"
+    mpath.write_text(json.dumps({"shards": shards}), encoding="utf-8")
+    sources, _ = discover_shards(mpath)
+    w = {s.name: s.weight for s in sources}
+    assert w["fineweb_edu"] == pytest.approx(0.50)
+    assert w["cosmopedia_v2"] == pytest.approx(0.20)
+    assert w["finemath_4plus"] == pytest.approx(0.20)
+    assert w["codeparrot_clean"] == pytest.approx(0.10)
+
+    # Fallback to len(paths) when "tokens" is omitted
+    shards_no_tok = [{"name": s["name"], "dataset": s["dataset"]} for s in shards]
+    mpath.write_text(json.dumps({"shards": shards_no_tok}), encoding="utf-8")
+    sources2, _ = discover_shards(mpath)
+    w2 = {s.name: s.weight for s in sources2}
+    assert w2["fineweb_edu"] == pytest.approx(0.50)
+    assert w2["cosmopedia_v2"] == pytest.approx(0.20)
+    assert w2["finemath_4plus"] == pytest.approx(0.20)
+    assert w2["codeparrot_clean"] == pytest.approx(0.10)
+
+
+def test_219_liger_bypassed_for_small_d_emb():
+    """Liger dispatch must be skipped when weight.shape[1] < 256 (e.g. d_emb=64)."""
+    import losses
+
+    class _FakeCudaTensor:
+        is_cuda = True
+
+    def _fail_liger(**kwargs):
+        raise AssertionError("liger_kernel should not be called when d_emb < 256")
+
+    w_small = torch.randn(128, 64)
+    w_large = torch.randn(128, 256)
+    with patch.object(losses, "_liger_flce", _fail_liger):
+        assert losses._should_use_liger(_FakeCudaTensor(), w_small, use_liger=True) is False
+        assert losses._should_use_liger(_FakeCudaTensor(), w_large, use_liger=True) is True
+        assert losses._should_use_liger(_FakeCudaTensor(), w_large, use_liger=False) is False
+
+        # End-to-end call with d_emb=64 must succeed without touching _liger_flce
+        x = torch.randn(2, 8, 64, requires_grad=True)
+        w = torch.randn(128, 64, requires_grad=True)
+        t = torch.randint(0, 128, (2, 8))
+        loss = chunked_linear_cross_entropy(x, w, t, chunk_size=16, use_liger=True)
+        loss.backward()
+        assert torch.isfinite(loss)
+
+
+def test_219_sft_stream_uses_pad_token_id(tmp_path: Path):
+    """PackedSFTStream must pad with pad_token_id (<|endoftext|>, 248044), not eos_token_id (<|im_end|>, 248046)."""
+    class _QwenLikeTok:
+        pad_token_id = QWEN_EOT_TOKEN_ID      # 248044
+        eos_token_id = QWEN_IM_END_TOKEN_ID   # 248046
+
+        def convert_tokens_to_ids(self, s: str) -> int:
+            return {"<|im_start|>": QWEN_IM_START_TOKEN_ID, "<|im_end|>": QWEN_IM_END_TOKEN_ID}.get(s, 3)
+
+        def encode(self, text: str, add_special_tokens: bool = False) -> list[int]:
+            return [10 + (b % 100) for b in text.encode("utf-8")]
+
+    sft_jsonl = tmp_path / "sft.jsonl"
+    rec = {"messages": [{"role": "user", "content": "hi"}, {"role": "assistant", "content": "ok"}]}
+    sft_jsonl.write_text(json.dumps(rec) + "\n", encoding="utf-8")
+
+    st = PackedSFTStream(_QwenLikeTok(), seq_len=32, batch_size=1, jsonl_path=str(sft_jsonl))
+    assert st.pad_id == QWEN_EOT_TOKEN_ID
+    assert st.pad_id != QWEN_IM_END_TOKEN_ID

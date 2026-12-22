@@ -86,6 +86,17 @@ done
 
 PYTHON="${PYTHON:-python3}"
 
+build_url() {
+  local base_url="$1"
+  local rel_path="$2"
+  local path_part="${base_url%%\?*}"
+  local query_part=""
+  if [[ "$base_url" == *\?* ]]; then
+    query_part="?${base_url#*\?}"
+  fi
+  printf '%s/%s%s\n' "${path_part%/}" "${rel_path#/}" "$query_part"
+}
+
 download_file() {
   local url="$1"
   local dst="$2"
@@ -109,30 +120,33 @@ if [[ "$SKIP_DEPS" -eq 0 ]]; then
   fi
   "$PYTHON" -c "import torch, datasets, numpy" 2>/dev/null || \
     pip install -q --upgrade torch datasets numpy
-  # Qwen3.6 requires transformers>=5.0.0; do not skip if an older Colab version is installed.
+  # Qwen3.6-35B-A3B-FP8 requires transformers>=5.3.0, accelerate, and kernels (+ triton on CUDA).
   "$PYTHON" -c "
 import transformers
 parts = [int(x) for x in transformers.__version__.split('.')[:2] if x.isdigit()]
-assert len(parts) >= 2 and tuple(parts) >= (5, 0), transformers.__version__
-" 2>/dev/null || pip install -q --upgrade 'transformers>=5.0.0'
+assert len(parts) >= 2 and tuple(parts) >= (5, 3), transformers.__version__
+" 2>/dev/null || pip install -q --upgrade 'transformers>=5.3.0'
+  "$PYTHON" -c "import accelerate, kernels" 2>/dev/null || \
+    pip install -q --upgrade accelerate kernels
   "$PYTHON" -c "import liger_kernel" 2>/dev/null || \
     pip install -q liger-kernel || echo "[g4] note: liger-kernel unavailable, using built-in chunked CE"
   if "$PYTHON" -c "import torch; raise SystemExit(0 if torch.cuda.is_available() else 1)" 2>/dev/null; then
+    "$PYTHON" -c "import triton" 2>/dev/null || \
+      pip install -q --upgrade triton || echo "[g4] note: triton unavailable"
     "$PYTHON" -c "import causal_conv1d" 2>/dev/null || \
       pip install -q causal-conv1d || echo "[g4] note: causal-conv1d unavailable"
     "$PYTHON" -c "import fla" 2>/dev/null || \
       pip install -q flash-linear-attention || echo "[g4] note: flash-linear-attention unavailable"
   fi
-  "$PYTHON" -c "import torch, transformers; print('[g4] torch', torch.__version__, 'transformers', transformers.__version__, 'cuda:', torch.cuda.is_available(), torch.cuda.get_device_name(0) if torch.cuda.is_available() else 'cpu')"
+  "$PYTHON" -c "import torch, transformers, accelerate, kernels; print('[g4] torch', torch.__version__, 'transformers', transformers.__version__, 'accelerate', accelerate.__version__, 'cuda:', torch.cuda.is_available(), torch.cuda.get_device_name(0) if torch.cuda.is_available() else 'cpu')"
 fi
 
 # 2. Pull pre-tokenized shards & eval bundle from CP_BASE_URL
 if [[ "$SKIP_PULL" -eq 0 && -n "$CP_BASE_URL" ]]; then
-  BASE="${CP_BASE_URL%/}"
   mkdir -p "$DATA_DIR" "$EVAL_DIR"
 
-  echo "[g4] pulling manifest.json from $BASE ..."
-  download_file "$BASE/manifest.json" "$DATA_DIR/manifest.json" 1
+  echo "[g4] pulling manifest.json from ${CP_BASE_URL%%\?*} ..."
+  download_file "$(build_url "$CP_BASE_URL" "manifest.json")" "$DATA_DIR/manifest.json" 1
 
   echo "[g4] pulling shard files listed in manifest.json ..."
   SHARD_LIST="$("$PYTHON" - "$DATA_DIR/manifest.json" <<'PY'
@@ -172,7 +186,7 @@ PY
       if [[ -f "$DATA_DIR/$bin_rel" ]]; then
         continue
       fi
-      download_file "$BASE/$rel" "$DATA_DIR/$rel" 0
+      download_file "$(build_url "$CP_BASE_URL" "$rel")" "$DATA_DIR/$rel" 0
       if [[ -n "$sha" ]] && command -v sha256sum >/dev/null 2>&1; then
         got="$(sha256sum "$DATA_DIR/$rel" | awk '{print $1}')"
         if [[ "$got" != "$sha" ]]; then
@@ -184,8 +198,9 @@ PY
       echo "[g4] decompressing $rel -> $bin_rel ..."
       zstd -d -f --no-progress "$DATA_DIR/$rel" -o "$DATA_DIR/$bin_rel.tmp"
       mv "$DATA_DIR/$bin_rel.tmp" "$DATA_DIR/$bin_rel"
+      rm -f "$DATA_DIR/$rel"
     else
-      download_file "$BASE/$rel" "$DATA_DIR/$rel" 0
+      download_file "$(build_url "$CP_BASE_URL" "$rel")" "$DATA_DIR/$rel" 0
       if [[ -n "$sha" ]] && command -v sha256sum >/dev/null 2>&1; then
         got="$(sha256sum "$DATA_DIR/$rel" | awk '{print $1}')"
         if [[ "$got" != "$sha" ]]; then
@@ -198,7 +213,22 @@ PY
   done <<< "$SHARD_LIST"
 
   echo "[g4] pulling eval_bundle.tar.gz ..."
-  download_file "$BASE/eval_bundle.tar.gz" "$EVAL_DIR/eval_bundle.tar.gz"
+  download_file "$(build_url "$CP_BASE_URL" "eval_bundle.tar.gz")" "$EVAL_DIR/eval_bundle.tar.gz"
+  EVAL_SHA="$("$PYTHON" - "$DATA_DIR/manifest.json" <<'PY'
+import json, sys
+data = json.load(open(sys.argv[1], encoding="utf-8"))
+eb = data.get("eval_bundle")
+print(eb.get("sha256", "") if isinstance(eb, dict) else "")
+PY
+)"
+  if [[ -n "$EVAL_SHA" ]] && command -v sha256sum >/dev/null 2>&1; then
+    got="$(sha256sum "$EVAL_DIR/eval_bundle.tar.gz" | awk '{print $1}')"
+    if [[ "$got" != "$EVAL_SHA" ]]; then
+      echo "[g4] sha256 mismatch for eval_bundle.tar.gz (expected $EVAL_SHA, got $got)" >&2
+      rm -f "$EVAL_DIR/eval_bundle.tar.gz"
+      exit 1
+    fi
+  fi
   tar -xzf "$EVAL_DIR/eval_bundle.tar.gz" -C "$EVAL_DIR"
 fi
 

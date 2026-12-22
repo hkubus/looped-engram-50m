@@ -110,6 +110,20 @@ class _ChunkedLinearCEFunction(torch.autograd.Function):
         return grad_x, grad_w, None, None, None
 
 
+def _should_use_liger(x: torch.Tensor, weight: torch.Tensor, use_liger: bool) -> bool:
+    """Skip liger_kernel when weight.shape[1] < 256.
+
+    Factorized embeddings (d_emb=64) hit Liger's chunk_size=16 launch cliff (~65k
+    kernel launches/step), whereas our chunked CE runs at chunk_size=1024 cleanly.
+    """
+    return (
+        use_liger
+        and _liger_flce is not None
+        and x.is_cuda
+        and weight.shape[1] >= 256
+    )
+
+
 def chunked_linear_cross_entropy(
     hidden_emb: torch.Tensor,
     weight: torch.Tensor,
@@ -134,7 +148,7 @@ def chunked_linear_cross_entropy(
     x = hidden_emb.reshape(-1, hidden_emb.shape[-1])
     t = targets.reshape(-1)
 
-    if use_liger and _liger_flce is not None and x.is_cuda:
+    if _should_use_liger(x, weight, use_liger):
         # Liger expects (N, D), weight (V, D), target (N,)
         return _liger_flce(
             weight=weight,

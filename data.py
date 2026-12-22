@@ -134,7 +134,8 @@ def discover_shards(
         # Schema B: {"shards": [{"path"|"name": ..., "source"|"dataset": ..., "split": "train"|"val", "weight": ...}]}
         elif "shards" in data and isinstance(data["shards"], list):
             by_source: dict[str, list[Path]] = {}
-            weights_by_source: dict[str, float] = {}
+            explicit_weights: dict[str, float] = {}
+            tokens_by_source: dict[str, int] = {}
             for item in data["shards"]:
                 if isinstance(item, str):
                     resolved = _resolve_shard_path(base_dir, item)
@@ -143,7 +144,6 @@ def discover_shards(
                             val_paths.append(resolved)
                         else:
                             by_source.setdefault("default", []).append(resolved)
-                            weights_by_source.setdefault("default", 1.0)
                     elif item.endswith(".zst") and _raw_manifest_path(base_dir, item).exists():
                         uncompressed_missing_zst.append(_raw_manifest_path(base_dir, item))
                     continue
@@ -161,12 +161,18 @@ def discover_shards(
                 else:
                     src = _extract_source_name(item)
                     by_source.setdefault(src, []).append(resolved)
-                    if "weight" in item:
-                        weights_by_source[src] = float(item["weight"])
-                    else:
-                        weights_by_source.setdefault(src, 1.0)
+                    if "weight" in item and item["weight"] is not None:
+                        explicit_weights[src] = float(item["weight"])
+                    if "tokens" in item and item["tokens"] is not None:
+                        tokens_by_source[src] = tokens_by_source.get(src, 0) + int(item["tokens"])
             for src, paths in by_source.items():
-                sources.append(ShardSource(name=src, weight=weights_by_source[src], paths=paths))
+                if src in explicit_weights:
+                    w = explicit_weights[src]
+                elif tokens_by_source.get(src, 0) > 0:
+                    w = float(tokens_by_source[src])
+                else:
+                    w = float(len(paths))
+                sources.append(ShardSource(name=src, weight=w, paths=paths))
 
         # Schema C: {"train": [...], "val": [...]}
         elif "train" in data:
