@@ -39,6 +39,7 @@ CE_BACKEND="${CE_BACKEND:-triton}"
 USE_FP8="${USE_FP8:-0}"
 FP8_RECIPE="${FP8_RECIPE:-tensorwise}"
 USE_CUDAGRAPHS="${USE_CUDAGRAPHS:-0}"
+NO_FUSED_OPS="${NO_FUSED_OPS:-1}"
 SEQ_WARMUP_FRAC="${SEQ_WARMUP_FRAC:-0.0}"
 
 SKIP_DEPS=0
@@ -280,6 +281,9 @@ fi
 EXTRA_TRAIN_ARGS=()
 if [[ "$USE_CUDAGRAPHS" -eq 1 ]]; then
   EXTRA_TRAIN_ARGS+=(--cudagraphs)
+fi
+if [[ "$NO_FUSED_OPS" -eq 1 ]]; then
+  EXTRA_TRAIN_ARGS+=(--no-fused-ops)
 fi
 if [[ "$SEQ_WARMUP_FRAC" != "0" && "$SEQ_WARMUP_FRAC" != "0.0" ]]; then
   EXTRA_TRAIN_ARGS+=(--seq-warmup-frac "$SEQ_WARMUP_FRAC")
