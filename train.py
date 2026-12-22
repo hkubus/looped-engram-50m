@@ -94,6 +94,175 @@ def get_lr_multiplier(
     return wsd_lr_multiplier(step, total_steps, warmup_steps, decay_steps, min_lr_ratio)
 
 
+def get_curriculum_seq_batch(
+    step: int,
+    total_steps: int,
+    target_seq_len: int,
+    target_batch_size: int,
+    seq_warmup_frac: float = 0.0,
+    min_seq_len: int = 512,
+) -> tuple[int, int]:
+    """Return (cur_seq_len, cur_batch_size) keeping constant tokens/micro-batch.
+
+    When seq_warmup_frac > 0, ramps sequence length through power-of-2 stages
+    (e.g. 512 -> 1024 -> 2048 for target_seq_len=2048) during the first
+    `seq_warmup_frac` of steps while scaling batch_size inversely so
+    cur_batch_size * cur_seq_len == target_batch_size * target_seq_len.
+    """
+    if seq_warmup_frac <= 0.0 or total_steps <= 1:
+        return target_seq_len, target_batch_size
+    warmup_steps = int(round(total_steps * seq_warmup_frac))
+    if warmup_steps <= 0 or step > warmup_steps:
+        return target_seq_len, target_batch_size
+
+    stages: list[int] = []
+    for div in (4, 2):
+        if target_seq_len % div == 0:
+            cand = target_seq_len // div
+            if cand >= min_seq_len:
+                stages.append(cand)
+    if not stages:
+        return target_seq_len, target_batch_size
+
+    stage_idx = min(len(stages) - 1, ((step - 1) * len(stages)) // warmup_steps)
+    cur_seq = stages[stage_idx]
+    cur_bs = target_batch_size * (target_seq_len // cur_seq)
+    return cur_seq, cur_bs
+
+
+class StaticStepCUDAGraphRunner:
+    """Static CUDA Graph capture/replay for micro-step forward + backward accumulation.
+
+    Captures one CUDA graph per `(shape, aux_exit)` signature (e.g. at most 4 graphs for
+    R=4 stochastic deep supervision: aux=-1, 0, 1, 2) sharing a single CUDA graph memory
+    pool so activation memory does not multiply across exits. Requires pre-allocated static
+    parameter `.grad` buffers (`optimizer.zero_grad(set_to_none=False)`).
+    """
+
+    def __init__(
+        self,
+        model: nn.Module,
+        is_looped: bool,
+        deep_supervision: str,
+        device: torch.device,
+        autocast_ctx,
+        warmup_iters: int = 3,
+    ) -> None:
+        self.model = model
+        self.is_looped = bool(is_looped)
+        self.deep_supervision = str(deep_supervision)
+        self.device = device
+        self.autocast_ctx = autocast_ctx
+        self.warmup_iters = max(1, int(warmup_iters))
+        self.use_cuda_graphs = device.type == "cuda"
+
+        self._pool = None
+        self._static_io: dict[tuple[int, int], tuple[torch.Tensor, torch.Tensor]] = {}
+        self._static_scale = torch.ones((), dtype=torch.float32, device=device)
+        self._last_scale_val: Optional[float] = None
+        self._warmup_counts: dict[tuple[tuple[int, int], int], int] = {}
+        self._graphs: dict[
+            tuple[tuple[int, int], int],
+            tuple[Any, torch.Tensor, torch.Tensor],
+        ] = {}
+
+    def ensure_static_grads(self) -> None:
+        """Pre-allocate permanent `.grad` buffers so backward always accumulates in-place."""
+        raw = unwrap_model(self.model)
+        for p in raw.parameters():
+            if p.requires_grad and p.grad is None:
+                p.grad = torch.zeros_like(p)
+
+    def clear(self) -> None:
+        """Release all captured graphs and static buffers (e.g. on curriculum shape change)."""
+        self._graphs.clear()
+        self._static_io.clear()
+        self._warmup_counts.clear()
+        self._pool = None
+
+    def _get_static_io(self, shape: tuple[int, int], dtype: torch.dtype) -> tuple[torch.Tensor, torch.Tensor]:
+        if shape not in self._static_io:
+            sx = torch.empty(shape, dtype=dtype, device=self.device)
+            sy = torch.empty(shape, dtype=dtype, device=self.device)
+            self._static_io[shape] = (sx, sy)
+        return self._static_io[shape]
+
+    def _forward_backward(
+        self,
+        x: torch.Tensor,
+        y: torch.Tensor,
+        aux_exit: int,
+        loss_scale: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        with self.autocast_ctx():
+            if self.is_looped:
+                out = self.model(
+                    x,
+                    targets=y,
+                    deep_supervision=self.deep_supervision,
+                    aux_exit=aux_exit,
+                )
+            else:
+                out = self.model(x, targets=y)
+            scaled_loss = out.loss * loss_scale
+        scaled_loss.backward()
+        loss_det = out.loss.detach().float()
+        final_det = (
+            out.final_loss.detach().float()
+            if out.final_loss is not None
+            else loss_det
+        )
+        return loss_det, final_det
+
+    def run_micro_step(
+        self,
+        x: torch.Tensor,
+        y: torch.Tensor,
+        aux_exit: int,
+        loss_scale_val: float,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        self.ensure_static_grads()
+        shape = (int(x.shape[0]), int(x.shape[1]))
+        key = (shape, int(aux_exit))
+
+        sx, sy = self._get_static_io(shape, x.dtype)
+        sx.copy_(x, non_blocking=self.use_cuda_graphs)
+        sy.copy_(y, non_blocking=self.use_cuda_graphs)
+        scale_f = float(loss_scale_val)
+        if self._last_scale_val != scale_f:
+            self._static_scale.fill_(scale_f)
+            self._last_scale_val = scale_f
+
+        if not self.use_cuda_graphs:
+            return self._forward_backward(sx, sy, aux_exit, self._static_scale)
+
+        if key in self._graphs:
+            g, static_loss, static_final = self._graphs[key]
+            g.replay()
+            return static_loss, static_final
+
+        seen = self._warmup_counts.get(key, 0)
+        if seen < self.warmup_iters:
+            self._warmup_counts[key] = seen + 1
+            return self._forward_backward(sx, sy, aux_exit, self._static_scale)
+
+        # Capture static forward+backward graph on shared pool after warmup (Triton autotune/compile done).
+        if self._pool is None:
+            self._pool = torch.cuda.graph_pool_handle()
+
+        static_loss = torch.zeros((), dtype=torch.float32, device=self.device)
+        static_final = torch.zeros((), dtype=torch.float32, device=self.device)
+        torch.cuda.synchronize(self.device)
+        g = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(g, pool=self._pool):
+            l_det, f_det = self._forward_backward(sx, sy, aux_exit, self._static_scale)
+            static_loss.copy_(l_det)
+            static_final.copy_(f_det)
+        self._graphs[key] = (g, static_loss, static_final)
+        g.replay()
+        return static_loss, static_final
+
+
 class SyntheticTokenStream:
     """Deterministic offline token batch generator for CPU smoke tests."""
 
@@ -110,6 +279,10 @@ class SyntheticTokenStream:
         self.batch_size = batch_size
         self.pin_memory = bool(pin_memory)
         self.gen = torch.Generator().manual_seed(seed)
+
+    def set_shape(self, batch_size: int, seq_len: int) -> None:
+        self.batch_size = int(batch_size)
+        self.seq_len = int(seq_len)
 
     def next_batch(self) -> tuple[torch.Tensor, torch.Tensor]:
         # Produce length seq_len + 1 so x = [:-1], y = [1:]
@@ -171,6 +344,10 @@ class FineWebEduStream:
             if ids:
                 self._token_buf.extend(ids)
                 self._token_buf.append(self.eos_id)
+
+    def set_shape(self, batch_size: int, seq_len: int) -> None:
+        self.batch_size = int(batch_size)
+        self.seq_len = int(seq_len)
 
     def next_batch(self) -> tuple[torch.Tensor, torch.Tensor]:
         chunk_len = self.seq_len + 1
@@ -328,6 +505,8 @@ def evaluate_val(
     for x, y in val_batches:
         x = x.to(device, non_blocking=True)
         y = y.to(device, non_blocking=True)
+        if device.type == "cuda" and hasattr(torch, "compiler") and hasattr(torch.compiler, "cudagraph_mark_step_begin"):
+            torch.compiler.cudagraph_mark_step_begin()
         with autocast_ctx():
             out = model(x, targets=y)
         loss_val = float(out.final_loss.item() if out.final_loss is not None else out.loss.item())
@@ -382,6 +561,28 @@ def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
         help="torch.compile optimization mode on CUDA",
     )
     p.add_argument("--compile-optimizer", action="store_true", help="Compile batched Muon Newton-Schulz on CUDA")
+    p.add_argument(
+        "--cudagraphs",
+        action="store_true",
+        help="Capture static CUDA graphs per (shape, aux_exit) micro-step to eliminate CPU launch overhead",
+    )
+    p.add_argument(
+        "--no-fused-ops",
+        action="store_true",
+        help="Disable custom fused Triton QK-Norm+RoPE and SwiGLU kernels (use PyTorch/Inductor fusion)",
+    )
+    p.add_argument(
+        "--seq-warmup-frac",
+        type=float,
+        default=0.0,
+        help="Optional fraction of steps for sequence-length warmup (e.g. 0.2 -> 512/1024 -> 2048 at constant tokens/step; 0=off)",
+    )
+    p.add_argument(
+        "--seq-warmup-min-len",
+        type=int,
+        default=512,
+        help="Minimum sequence length stage when --seq-warmup-frac > 0",
+    )
     p.add_argument("--grad-checkpoint", action="store_true", help="Enable full gradient checkpointing")
     p.add_argument(
         "--grad-checkpoint-mode",
@@ -494,6 +695,7 @@ def train(args: argparse.Namespace) -> dict:
         "ce_chunk_size": args.ce_chunk_size,
         "ce_backend": args.ce_backend,
         "sdpa_backend": args.sdpa_backend,
+        "use_fused_ops": not args.no_fused_ops,
     }
     if args.num_loops > 0:
         overrides["default_num_loops"] = args.num_loops
@@ -511,6 +713,7 @@ def train(args: argparse.Namespace) -> dict:
         cfg.ce_chunk_size = args.ce_chunk_size
         cfg.ce_backend = args.ce_backend
         cfg.sdpa_backend = args.sdpa_backend
+        cfg.use_fused_ops = not args.no_fused_ops
     else:
         cfg = get_preset_config(args.variant, **overrides)
 
@@ -523,12 +726,14 @@ def train(args: argparse.Namespace) -> dict:
         ckpt_mode = "full"
     model.set_grad_checkpointing(ckpt_mode)
     model.set_sdpa_backend(args.sdpa_backend)
+    model.set_fused_ops(not args.no_fused_ops)
     model.to(device)
     if args.fp8:
         fp8_stats = apply_fp8_training(model, recipe=args.fp8_recipe)
         print(
             f"[fp8] recipe={args.fp8_recipe} converted={fp8_stats['converted']} "
-            f"skipped={fp8_stats['skipped']}",
+            f"skipped={fp8_stats['skipped']} aligned16={fp8_stats['aligned_16']} "
+            f"aligned32={fp8_stats['aligned_32']}",
             flush=True,
         )
 
@@ -586,11 +791,47 @@ def train(args: argparse.Namespace) -> dict:
             flush=True,
         )
 
+    effective_compile_mode = args.compile_mode
+    if args.cudagraphs and effective_compile_mode in ("reduce-overhead", "max-autotune"):
+        # Avoid nested CUDA graphs when StaticStepCUDAGraphRunner captures full micro-steps.
+        effective_compile_mode = (
+            "max-autotune-no-cudagraphs" if effective_compile_mode == "max-autotune" else "default"
+        )
+        print(
+            f"[cudagraphs] adjusting compile_mode {args.compile_mode} -> {effective_compile_mode} "
+            f"for static micro-step graph capture",
+            flush=True,
+        )
+
+    use_inductor_cudagraphs = (
+        use_cuda
+        and (not args.no_compile)
+        and (not args.cudagraphs)
+        and effective_compile_mode in ("reduce-overhead", "max-autotune")
+    )
+
     if use_cuda and not args.no_compile:
         torch._dynamo.config.cache_size_limit = max(
             torch._dynamo.config.cache_size_limit, 16
         )
-        model = torch.compile(model, mode=args.compile_mode)
+        model = torch.compile(model, mode=effective_compile_mode)
+
+    cg_runner: Optional[StaticStepCUDAGraphRunner] = None
+    if args.cudagraphs:
+        if scaler.is_enabled():
+            print(
+                "[cudagraphs] note: fp16 GradScaler active; disabling static CUDA graph capture",
+                flush=True,
+            )
+        else:
+            cg_runner = StaticStepCUDAGraphRunner(
+                model=model,
+                is_looped=cfg.is_looped,
+                deep_supervision=args.deep_supervision,
+                device=device,
+                autocast_ctx=autocast_ctx,
+            )
+            cg_runner.ensure_static_grads()
 
     tokens_per_step = args.batch_size * args.grad_accum * args.seq_len
     total_steps = (
@@ -665,9 +906,31 @@ def train(args: argparse.Namespace) -> dict:
     t_log = time.perf_counter()
     tokens_since_log = 0
     saved_stable_end = start_step >= decay_start
+    cur_seq_len = args.seq_len
+    cur_batch_size = args.batch_size
 
     try:
         for step in range(start_step + 1, total_steps + 1):
+            if args.seq_warmup_frac > 0.0:
+                next_seq, next_bs = get_curriculum_seq_batch(
+                    step=step,
+                    total_steps=total_steps,
+                    target_seq_len=args.seq_len,
+                    target_batch_size=args.batch_size,
+                    seq_warmup_frac=args.seq_warmup_frac,
+                    min_seq_len=args.seq_warmup_min_len,
+                )
+                if next_seq != cur_seq_len or next_bs != cur_batch_size:
+                    cur_seq_len, cur_batch_size = next_seq, next_bs
+                    train_stream.set_shape(cur_batch_size, cur_seq_len)
+                    if cg_runner is not None:
+                        cg_runner.clear()
+                    print(
+                        f"[seq-warmup] step={step}/{total_steps} seq_len={cur_seq_len} "
+                        f"batch_size={cur_batch_size} (tokens/micro={cur_batch_size * cur_seq_len:,})",
+                        flush=True,
+                    )
+
             lr_mult = get_lr_multiplier(
                 args.lr_schedule, step - 1, total_steps, warmup_steps, decay_steps, args.min_lr_ratio
             )
@@ -675,7 +938,11 @@ def train(args: argparse.Namespace) -> dict:
                 base = float(group.get("base_lr", args.lr))
                 group["lr"] = base * lr_mult
 
-            optimizer.zero_grad(set_to_none=True)
+            if cg_runner is not None:
+                cg_runner.ensure_static_grads()
+                optimizer.zero_grad(set_to_none=False)
+            else:
+                optimizer.zero_grad(set_to_none=True)
             accum_loss = torch.zeros((), dtype=torch.float32, device=device)
             accum_final_loss = torch.zeros((), dtype=torch.float32, device=device)
 
@@ -683,16 +950,32 @@ def train(args: argparse.Namespace) -> dict:
                 x, y = train_stream.next_batch()
                 x = x.to(device, non_blocking=True)
                 y = y.to(device, non_blocking=True)
-                with autocast_ctx():
-                    if cfg.is_looped:
-                        global_micro = (step - 1) * args.grad_accum + micro_idx
-                        if args.deep_supervision == "stochastic" and cfg.default_num_loops > 1:
-                            if global_micro % 4 == 0:
-                                aux_exit = (global_micro // 4) % (cfg.default_num_loops - 1)
-                            else:
-                                aux_exit = -1
+
+                if cfg.is_looped:
+                    global_micro = (step - 1) * args.grad_accum + micro_idx
+                    if args.deep_supervision == "stochastic" and cfg.default_num_loops > 1:
+                        if global_micro % 4 == 0:
+                            aux_exit = (global_micro // 4) % (cfg.default_num_loops - 1)
                         else:
                             aux_exit = -1
+                    else:
+                        aux_exit = -1
+                else:
+                    aux_exit = -1
+
+                if cg_runner is not None:
+                    loss_det, final_det = cg_runner.run_micro_step(
+                        x, y, aux_exit=aux_exit, loss_scale_val=1.0 / args.grad_accum
+                    )
+                    accum_loss = accum_loss + loss_det / args.grad_accum
+                    accum_final_loss = accum_final_loss + final_det / args.grad_accum
+                    continue
+
+                if use_inductor_cudagraphs:
+                    torch.compiler.cudagraph_mark_step_begin()
+
+                with autocast_ctx():
+                    if cfg.is_looped:
                         out = model(
                             x,
                             targets=y,

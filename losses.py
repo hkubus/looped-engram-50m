@@ -23,7 +23,11 @@ try:
 except Exception:
     _cce_linear_ce = None
 
-from triton_ce import has_triton_ce, triton_linear_cross_entropy
+from triton_ce import (
+    has_triton_ce,
+    triton_dual_linear_cross_entropy,
+    triton_linear_cross_entropy,
+)
 
 
 def has_liger_kernel() -> bool:
@@ -287,6 +291,56 @@ def chunked_linear_cross_entropy(
     if chunk_size <= 0:
         chunk_size = x.shape[0]
     return _ChunkedLinearCEFunction.apply(x, weight, t, int(chunk_size), int(ignore_index))
+
+
+def dual_linear_cross_entropy(
+    hidden_emb_1: torch.Tensor,
+    hidden_emb_2: torch.Tensor,
+    weight: torch.Tensor,
+    targets: torch.Tensor,
+    chunk_size: int = 1024,
+    ignore_index: int = -100,
+    use_liger: bool = True,
+    use_cce: bool = True,
+    cce_impl: str = "torch_compile",
+    backend: str = "auto",
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Compute cross-entropy for two exits sharing (weight, targets).
+
+    When the specialized Triton CE backend is active (`backend='triton'` or `auto` on CUDA
+    with D<=256), streams the 30.3 MiB vocab weight matrix ONCE across both exits in forward,
+    dX, and dW via `triton_dual_linear_cross_entropy`. Otherwise falls back cleanly to two
+    standard `chunked_linear_cross_entropy` calls.
+    """
+    mode = backend.lower()
+    x1 = hidden_emb_1.reshape(-1, hidden_emb_1.shape[-1])
+    if mode == "triton" or (mode == "auto" and _should_use_triton_ce(x1, weight)):
+        return triton_dual_linear_cross_entropy(
+            hidden_emb_1, hidden_emb_2, weight, targets, ignore_index=int(ignore_index)
+        )
+    loss_1 = chunked_linear_cross_entropy(
+        hidden_emb_1,
+        weight,
+        targets,
+        chunk_size=chunk_size,
+        ignore_index=ignore_index,
+        use_liger=use_liger,
+        use_cce=use_cce,
+        cce_impl=cce_impl,
+        backend=backend,
+    )
+    loss_2 = chunked_linear_cross_entropy(
+        hidden_emb_2,
+        weight,
+        targets,
+        chunk_size=chunk_size,
+        ignore_index=ignore_index,
+        use_liger=use_liger,
+        use_cce=use_cce,
+        cce_impl=cce_impl,
+        backend=backend,
+    )
+    return loss_1, loss_2
 
 
 def _kd_chunk_loss(

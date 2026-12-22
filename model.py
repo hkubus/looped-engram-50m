@@ -20,7 +20,8 @@ from torch.utils.checkpoint import checkpoint
 
 from config import ModelConfig, get_preset_config
 from engram import EngramGate, EngramTable
-from losses import chunked_linear_cross_entropy
+from fused_ops import fused_qkv_qk_norm_rope, fused_swiglu
+from losses import chunked_linear_cross_entropy, dual_linear_cross_entropy
 from tokenizer_utils import build_canonicalization_table
 
 
@@ -120,7 +121,7 @@ def _run_sdpa(
 
 
 class GQAAttention(nn.Module):
-    """Grouped-Query Attention with QK-Norm, RoPE, and native SDPA GQA."""
+    """Grouped-Query Attention with fused QKV, QK-Norm, RoPE, and native SDPA GQA."""
 
     def __init__(self, cfg: ModelConfig) -> None:
         super().__init__()
@@ -129,29 +130,70 @@ class GQAAttention(nn.Module):
         self.n_kv_heads = cfg.n_kv_heads
         self.head_dim = cfg.head_dim
         self.n_rep = self.n_heads // self.n_kv_heads
+        self.q_dim = self.n_heads * self.head_dim
+        self.kv_dim = self.n_kv_heads * self.head_dim
         self.sdpa_backend = getattr(cfg, "sdpa_backend", "auto")
+        self.use_fused_ops = bool(getattr(cfg, "use_fused_ops", True))
 
-        self.q_proj = nn.Linear(self.dim, self.n_heads * self.head_dim, bias=False)
-        self.k_proj = nn.Linear(self.dim, self.n_kv_heads * self.head_dim, bias=False)
-        self.v_proj = nn.Linear(self.dim, self.n_kv_heads * self.head_dim, bias=False)
-        self.o_proj = nn.Linear(self.n_heads * self.head_dim, self.dim, bias=False)
+        # Fused QKV linear: 1 wider GEMM (dim -> q_dim + 2*kv_dim) instead of 3 small GEMMs.
+        self.qkv_proj = nn.Linear(self.dim, self.q_dim + 2 * self.kv_dim, bias=False)
+        self.o_proj = nn.Linear(self.q_dim, self.dim, bias=False)
 
         self.q_norm = RMSNorm(self.head_dim, eps=cfg.norm_eps)
         self.k_norm = RMSNorm(self.head_dim, eps=cfg.norm_eps)
+
+    def _load_from_state_dict(
+        self,
+        state_dict,
+        prefix,
+        local_metadata,
+        strict,
+        missing_keys,
+        unexpected_keys,
+        error_msgs,
+    ) -> None:
+        # Seamlessly load legacy unfused (q_proj, k_proj, v_proj) checkpoints.
+        qkv_k = prefix + "qkv_proj.weight"
+        qk, kk, vk = prefix + "q_proj.weight", prefix + "k_proj.weight", prefix + "v_proj.weight"
+        if qkv_k not in state_dict and qk in state_dict and kk in state_dict and vk in state_dict:
+            state_dict[qkv_k] = torch.cat(
+                (state_dict.pop(qk), state_dict.pop(kk), state_dict.pop(vk)), dim=0
+            )
+        super()._load_from_state_dict(
+            state_dict, prefix, local_metadata, strict, missing_keys, unexpected_keys, error_msgs
+        )
 
     def forward(
         self, x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor
     ) -> torch.Tensor:
         B, T, _ = x.shape
-        q = self.q_proj(x).view(B, T, self.n_heads, self.head_dim)
-        k = self.k_proj(x).view(B, T, self.n_kv_heads, self.head_dim)
-        v = self.v_proj(x).view(B, T, self.n_kv_heads, self.head_dim)
+        qkv = self.qkv_proj(x)
 
-        # Apply QK-Norm and RoPE in (B, T, H, D) layout, then transpose to (B, H, T, D)
-        # so Q, K, and V share identical BTHD-transposed strides for cuDNN/Flash SDPA.
-        q = apply_rope(self.q_norm(q), cos, sin).transpose(1, 2)
-        k = apply_rope(self.k_norm(k), cos, sin).transpose(1, 2)
-        v = v.transpose(1, 2)
+        if self.use_fused_ops:
+            # Single-pass QKV split + QK RMSNorm + interleaved RoPE in BTHD layout.
+            q, k, v = fused_qkv_qk_norm_rope(
+                qkv,
+                self.q_norm.weight,
+                self.k_norm.weight,
+                cos,
+                sin,
+                self.n_heads,
+                self.n_kv_heads,
+                self.head_dim,
+                self.q_norm.eps,
+            )
+            q = q.transpose(1, 2)
+            k = k.transpose(1, 2)
+            v = v.transpose(1, 2)
+        else:
+            q_raw, k_raw, v_raw = qkv.split((self.q_dim, self.kv_dim, self.kv_dim), dim=-1)
+            q = apply_rope(
+                self.q_norm(q_raw.view(B, T, self.n_heads, self.head_dim)), cos, sin
+            ).transpose(1, 2)
+            k = apply_rope(
+                self.k_norm(k_raw.view(B, T, self.n_kv_heads, self.head_dim)), cos, sin
+            ).transpose(1, 2)
+            v = v_raw.view(B, T, self.n_kv_heads, self.head_dim).transpose(1, 2)
 
         out = _run_sdpa(
             q, k, v, enable_gqa=(self.n_rep > 1), sdpa_backend=self.sdpa_backend
@@ -161,14 +203,41 @@ class GQAAttention(nn.Module):
 
 
 class SwiGLU(nn.Module):
-    def __init__(self, dim: int, d_ff: int) -> None:
+    """SwiGLU FFN with fused gate+up linear projection and optional fused Triton SwiGLU."""
+
+    def __init__(self, dim: int, d_ff: int, use_fused_ops: bool = True) -> None:
         super().__init__()
-        self.gate_proj = nn.Linear(dim, d_ff, bias=False)
-        self.up_proj = nn.Linear(dim, d_ff, bias=False)
+        self.dim = dim
+        self.d_ff = d_ff
+        self.use_fused_ops = bool(use_fused_ops)
+        self.gate_up_proj = nn.Linear(dim, 2 * d_ff, bias=False)
         self.down_proj = nn.Linear(d_ff, dim, bias=False)
 
+    def _load_from_state_dict(
+        self,
+        state_dict,
+        prefix,
+        local_metadata,
+        strict,
+        missing_keys,
+        unexpected_keys,
+        error_msgs,
+    ) -> None:
+        # Seamlessly load legacy unfused (gate_proj, up_proj) checkpoints.
+        gu_k = prefix + "gate_up_proj.weight"
+        gk, uk = prefix + "gate_proj.weight", prefix + "up_proj.weight"
+        if gu_k not in state_dict and gk in state_dict and uk in state_dict:
+            state_dict[gu_k] = torch.cat((state_dict.pop(gk), state_dict.pop(uk)), dim=0)
+        super()._load_from_state_dict(
+            state_dict, prefix, local_metadata, strict, missing_keys, unexpected_keys, error_msgs
+        )
+
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        return self.down_proj(F.silu(self.gate_proj(x)) * self.up_proj(x))
+        gate_up = self.gate_up_proj(x)
+        if self.use_fused_ops:
+            return self.down_proj(fused_swiglu(gate_up))
+        gate, up = gate_up.chunk(2, dim=-1)
+        return self.down_proj(F.silu(gate) * up)
 
 
 class TransformerBlock(nn.Module):
@@ -177,7 +246,7 @@ class TransformerBlock(nn.Module):
         self.attn_norm = RMSNorm(cfg.dim, eps=cfg.norm_eps)
         self.attn = GQAAttention(cfg)
         self.ffn_norm = RMSNorm(cfg.dim, eps=cfg.norm_eps)
-        self.ffn = SwiGLU(cfg.dim, cfg.d_ff)
+        self.ffn = SwiGLU(cfg.dim, cfg.d_ff, use_fused_ops=getattr(cfg, "use_fused_ops", True))
 
     def _ffn_residual(
         self, x: torch.Tensor, ffn_scale: Optional[torch.Tensor]
@@ -334,6 +403,12 @@ class BaseFactorizedLM(nn.Module):
         for mod in self.modules():
             if isinstance(mod, GQAAttention):
                 mod.sdpa_backend = backend
+
+    def set_fused_ops(self, enabled: bool) -> None:
+        self.cfg.use_fused_ops = bool(enabled)
+        for mod in self.modules():
+            if isinstance(mod, (GQAAttention, SwiGLU)):
+                mod.use_fused_ops = bool(enabled)
 
     def _run_block(
         self,
@@ -544,6 +619,8 @@ class LoopedTransformer(BaseFactorizedLM):
         exit_losses: list[torch.Tensor] = []
         exit_hiddens: list[torch.Tensor] = []
         final_logits: Optional[torch.Tensor] = None
+        pending_ce: list[tuple[float, torch.Tensor, bool]] = []
+        final_logits_ce: Optional[tuple[float, torch.Tensor]] = None
 
         core_inject_idx = self.cfg.engram_core_layer_idx
         max_trained = (
@@ -613,25 +690,60 @@ class LoopedTransformer(BaseFactorizedLM):
                     if return_exit_hiddens:
                         exit_hiddens.append(h_emb_r)
                     if want_loss:
+                        assert w_r is not None
                         if is_last and return_logits:
                             final_logits = F.linear(h_emb_r, self.tok_emb.weight)
-                            loss_r = self._ce_loss(final_logits, targets)
+                            final_logits_ce = (w_r, self._ce_loss(final_logits, targets))
                         else:
-                            loss_r = chunked_linear_cross_entropy(
-                                h_emb_r,
-                                self.tok_emb.weight,
-                                targets,
-                                chunk_size=self.cfg.ce_chunk_size,
-                                backend=getattr(self.cfg, "ce_backend", "auto"),
-                            )
-                        total_loss = (w_r * loss_r) if total_loss is None else (total_loss + w_r * loss_r)
-                        exit_losses.append(loss_r.detach())
-                        if is_last:
-                            final_loss = loss_r
+                            pending_ce.append((w_r, h_emb_r, is_last))
                     elif is_last and return_logits:
                         final_logits = F.linear(h_emb_r, self.tok_emb.weight)
                 elif is_last and return_logits:
                     final_logits = self.project_logits(h_exit)
+
+        # Pair pending exits to stream the 30.3 MiB vocab weight matrix ONCE per pair.
+        ce_backend = getattr(self.cfg, "ce_backend", "auto")
+        ce_idx = 0
+        while ce_idx + 1 < len(pending_ce):
+            w_a, h_a, is_last_a = pending_ce[ce_idx]
+            w_b, h_b, is_last_b = pending_ce[ce_idx + 1]
+            loss_a, loss_b = dual_linear_cross_entropy(
+                h_a,
+                h_b,
+                self.tok_emb.weight,
+                targets,
+                chunk_size=self.cfg.ce_chunk_size,
+                backend=ce_backend,
+            )
+            pair_loss = w_a * loss_a + w_b * loss_b
+            total_loss = pair_loss if total_loss is None else (total_loss + pair_loss)
+            exit_losses.append(loss_a.detach())
+            exit_losses.append(loss_b.detach())
+            if is_last_a:
+                final_loss = loss_a
+            if is_last_b:
+                final_loss = loss_b
+            ce_idx += 2
+
+        if ce_idx < len(pending_ce):
+            w_r, h_r, is_last_r = pending_ce[ce_idx]
+            loss_r = chunked_linear_cross_entropy(
+                h_r,
+                self.tok_emb.weight,
+                targets,
+                chunk_size=self.cfg.ce_chunk_size,
+                backend=ce_backend,
+            )
+            total_loss = (w_r * loss_r) if total_loss is None else (total_loss + w_r * loss_r)
+            exit_losses.append(loss_r.detach())
+            if is_last_r:
+                final_loss = loss_r
+
+        if final_logits_ce is not None:
+            w_f, loss_f = final_logits_ce
+            total_loss = (w_f * loss_f) if total_loss is None else (total_loss + w_f * loss_f)
+            exit_losses.append(loss_f.detach())
+            final_loss = loss_f
 
         return ModelOutput(
             logits=final_logits,
@@ -640,6 +752,57 @@ class LoopedTransformer(BaseFactorizedLM):
             exit_losses=exit_losses if targets is not None else None,
             exit_hiddens=exit_hiddens if return_exit_hiddens else None,
         )
+
+
+def convert_state_dict_to_fused(
+    state_dict: dict[str, torch.Tensor],
+) -> dict[str, torch.Tensor]:
+    """Convert legacy unfused (q/k/v_proj, gate/up_proj) state_dict to fused format.
+
+    Returns a new dict without mutating the input. Already-fused dicts are returned unchanged.
+    """
+    out = dict(state_dict)
+    for k in list(out.keys()):
+        if k.endswith(".attn.q_proj.weight"):
+            prefix = k[: -len("q_proj.weight")]
+            kk = prefix + "k_proj.weight"
+            vk = prefix + "v_proj.weight"
+            qkv_k = prefix + "qkv_proj.weight"
+            if qkv_k not in out and kk in out and vk in out:
+                out[qkv_k] = torch.cat((out.pop(k), out.pop(kk), out.pop(vk)), dim=0)
+        elif k.endswith(".ffn.gate_proj.weight"):
+            prefix = k[: -len("gate_proj.weight")]
+            uk = prefix + "up_proj.weight"
+            gu_k = prefix + "gate_up_proj.weight"
+            if gu_k not in out and uk in out:
+                out[gu_k] = torch.cat((out.pop(k), out.pop(uk)), dim=0)
+    return out
+
+
+def convert_state_dict_to_unfused(
+    state_dict: dict[str, torch.Tensor],
+    cfg: ModelConfig,
+) -> dict[str, torch.Tensor]:
+    """Export a fused (qkv_proj, gate_up_proj) state_dict back to legacy unfused format."""
+    q_dim = cfg.n_heads * cfg.head_dim
+    kv_dim = cfg.n_kv_heads * cfg.head_dim
+    d_ff = cfg.d_ff
+    out = dict(state_dict)
+    for k in list(out.keys()):
+        if k.endswith(".attn.qkv_proj.weight"):
+            prefix = k[: -len("qkv_proj.weight")]
+            w_qkv = out.pop(k)
+            w_q, w_k, w_v = w_qkv.split((q_dim, kv_dim, kv_dim), dim=0)
+            out[prefix + "q_proj.weight"] = w_q.contiguous()
+            out[prefix + "k_proj.weight"] = w_k.contiguous()
+            out[prefix + "v_proj.weight"] = w_v.contiguous()
+        elif k.endswith(".ffn.gate_up_proj.weight"):
+            prefix = k[: -len("gate_up_proj.weight")]
+            w_gu = out.pop(k)
+            w_g, w_u = w_gu.split((d_ff, d_ff), dim=0)
+            out[prefix + "gate_proj.weight"] = w_g.contiguous()
+            out[prefix + "up_proj.weight"] = w_u.contiguous()
+    return out
 
 
 def build_model(
