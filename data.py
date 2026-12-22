@@ -468,5 +468,26 @@ class BinShardStream:
         if was_prefetching:
             self._start_prefetch()
 
+    def set_shape(self, batch_size: int, seq_len: int) -> None:
+        """Update (batch_size, seq_len) cleanly, rewinding any unconsumed prefetched batches."""
+        new_bs = int(batch_size)
+        new_sl = int(seq_len)
+        if new_bs == self.batch_size and new_sl == self.seq_len:
+            return
+        was_prefetching = self._thread is not None
+        if was_prefetching:
+            self._stop_prefetch()
+        with self._lock:
+            # Rewind cursors & RNG to the last actually consumed batch so zero tokens are skipped.
+            for cur, c_state in zip(self._cursors, self._last_consumed_state["cursors"]):
+                cur.load_state_dict(c_state)
+            if "rng_state" in self._last_consumed_state:
+                self._rng.setstate(self._last_consumed_state["rng_state"])
+            self.batch_size = new_bs
+            self.seq_len = new_sl
+            self._last_consumed_state = self._snapshot_state_unlocked()
+        if was_prefetching:
+            self._start_prefetch()
+
     def close(self) -> None:
         self._stop_prefetch()

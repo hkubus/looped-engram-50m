@@ -16,13 +16,28 @@ import torch.nn.functional as F
 
 from data import BinShardStream
 from engram import EngramGate, _EngramRMSNorm
-from fp8_utils import should_convert_to_fp8
-from losses import chunked_linear_cross_entropy
-from model import GQAAttention, PreludeGate, RMSNorm, RotaryEmbedding, build_model
+from fp8_utils import apply_fp8_training, audit_fp8_layers, should_convert_to_fp8
+from fused_ops import fused_qkv_qk_norm_rope, fused_swiglu
+from losses import chunked_linear_cross_entropy, dual_linear_cross_entropy
+from model import (
+    GQAAttention,
+    PreludeGate,
+    RMSNorm,
+    RotaryEmbedding,
+    SwiGLU,
+    build_model,
+    convert_state_dict_to_fused,
+    convert_state_dict_to_unfused,
+)
 from optim import MuonAdamW, build_optimizer, zeropower_via_newtonschulz5, zeropower_via_newtonschulz5_batched
-from train import parse_args as train_parse_args, train
+from train import (
+    StaticStepCUDAGraphRunner,
+    get_curriculum_seq_batch,
+    parse_args as train_parse_args,
+    train,
+)
 from train_kd import parse_args as kd_parse_args
-from triton_ce import triton_linear_cross_entropy
+from triton_ce import triton_dual_linear_cross_entropy, triton_linear_cross_entropy
 
 
 _TINY_CFG = {
@@ -110,7 +125,7 @@ def test_fused_rmsnorm_forward_backward_parity():
 
 
 def test_gqa_attention_enable_gqa_and_bthd_rope_parity():
-    """Native enable_gqa SDPA + BTHD-layout RoPE matches legacy expand/reshape + BHSD RoPE."""
+    """Fused QKV + fused QK-Norm/RoPE + enable_gqa SDPA matches legacy unfused BHSD reference."""
     torch.manual_seed(1)
     from config import ModelConfig
 
@@ -122,6 +137,7 @@ def test_gqa_attention_enable_gqa_and_bthd_rope_parity():
         n_kv_heads=2,
         d_ff=192,
         max_seq_len=32,
+        use_fused_ops=True,
     )
     attn = GQAAttention(cfg)
     rope = RotaryEmbedding(cfg.head_dim, cfg.max_seq_len, cfg.rope_theta)
@@ -136,12 +152,32 @@ def test_gqa_attention_enable_gqa_and_bthd_rope_parity():
     grads_new = {n: p.grad.detach().clone() for n, p in attn.named_parameters()}
     x_grad_new = x_new.grad.detach().clone()
 
-    # Legacy BHSD RoPE + manual K/V expand/reshape reference
+    # Also verify use_fused_ops=False (PyTorch/Inductor path) matches identically
+    attn.use_fused_ops = False
     attn.zero_grad(set_to_none=True)
+    x_ind = x_new.detach().clone().requires_grad_(True)
+    out_ind = attn(x_ind, cos, sin)
+    out_ind.backward(grad_out)
+    assert torch.allclose(out_ind, out_new, atol=1e-5, rtol=1e-5)
+    assert torch.allclose(x_ind.grad, x_grad_new, atol=1e-5, rtol=1e-5)
+    for n, p in attn.named_parameters():
+        assert torch.allclose(grads_new[n], p.grad, atol=1e-5, rtol=1e-5), f"Inductor mismatch in {n}"
+
+    # Legacy unfused q/k/v_proj + BHSD RoPE + manual K/V expand/reshape reference
+    w_q, w_k, w_v = attn.qkv_proj.weight.detach().split(
+        (attn.q_dim, attn.kv_dim, attn.kv_dim), dim=0
+    )
+    w_q = w_q.clone().requires_grad_(True)
+    w_k = w_k.clone().requires_grad_(True)
+    w_v = w_v.clone().requires_grad_(True)
+    w_o = attn.o_proj.weight.detach().clone().requires_grad_(True)
+    qn_w = attn.q_norm.weight.detach().clone().requires_grad_(True)
+    kn_w = attn.k_norm.weight.detach().clone().requires_grad_(True)
     x_ref = x_new.detach().clone().requires_grad_(True)
-    q = attn.q_norm(attn.q_proj(x_ref).view(B, T, cfg.n_heads, cfg.head_dim)).transpose(1, 2)
-    k = attn.k_norm(attn.k_proj(x_ref).view(B, T, cfg.n_kv_heads, cfg.head_dim)).transpose(1, 2)
-    v = attn.v_proj(x_ref).view(B, T, cfg.n_kv_heads, cfg.head_dim).transpose(1, 2)
+
+    q = _legacy_rmsnorm(F.linear(x_ref, w_q).view(B, T, cfg.n_heads, cfg.head_dim), qn_w, cfg.norm_eps).transpose(1, 2)
+    k = _legacy_rmsnorm(F.linear(x_ref, w_k).view(B, T, cfg.n_kv_heads, cfg.head_dim), kn_w, cfg.norm_eps).transpose(1, 2)
+    v = F.linear(x_ref, w_v).view(B, T, cfg.n_kv_heads, cfg.head_dim).transpose(1, 2)
     cos_bhsd = cos.transpose(1, 2)
     sin_bhsd = sin.transpose(1, 2)
 
@@ -156,13 +192,80 @@ def test_gqa_attention_enable_gqa_and_bthd_rope_parity():
     k = k[:, :, None, :, :].expand(B, cfg.n_kv_heads, n_rep, T, cfg.head_dim).reshape(B, cfg.n_heads, T, cfg.head_dim)
     v = v[:, :, None, :, :].expand(B, cfg.n_kv_heads, n_rep, T, cfg.head_dim).reshape(B, cfg.n_heads, T, cfg.head_dim)
     out_ref = F.scaled_dot_product_attention(q, k, v, is_causal=True)
-    out_ref = attn.o_proj(out_ref.transpose(1, 2).contiguous().view(B, T, cfg.dim))
+    out_ref = F.linear(out_ref.transpose(1, 2).contiguous().view(B, T, cfg.dim), w_o)
     out_ref.backward(grad_out)
 
     assert torch.allclose(out_new, out_ref, atol=1e-5, rtol=1e-5)
     assert torch.allclose(x_grad_new, x_ref.grad, atol=1e-5, rtol=1e-5)
-    for n, p in attn.named_parameters():
-        assert torch.allclose(grads_new[n], p.grad, atol=1e-5, rtol=1e-5), f"Mismatch in {n}"
+    assert torch.allclose(grads_new["qkv_proj.weight"], torch.cat((w_q.grad, w_k.grad, w_v.grad), dim=0), atol=1e-5, rtol=1e-5)
+    assert torch.allclose(grads_new["o_proj.weight"], w_o.grad, atol=1e-5, rtol=1e-5)
+    assert torch.allclose(grads_new["q_norm.weight"], qn_w.grad, atol=1e-5, rtol=1e-5)
+    assert torch.allclose(grads_new["k_norm.weight"], kn_w.grad, atol=1e-5, rtol=1e-5)
+
+
+def test_fused_swiglu_and_legacy_checkpoint_compatibility():
+    """Verify fused SwiGLU forward/backward parity and seamless legacy 2c5d213 checkpoint loading."""
+    torch.manual_seed(11)
+    # 1. SwiGLU exact parity vs unfused gate_proj/up_proj (fp32 + bf16)
+    dim, d_ff = 64, 144
+    ffn = SwiGLU(dim, d_ff, use_fused_ops=True)
+    x = torch.randn(2, 13, dim, requires_grad=True)
+    y_fused = ffn(x)
+    g_out = torch.randn_like(y_fused)
+    y_fused.backward(g_out)
+    gx_fused = x.grad.detach().clone()
+    gwu_fused = ffn.gate_up_proj.weight.grad.detach().clone()
+    gwd_fused = ffn.down_proj.weight.grad.detach().clone()
+
+    wg, wu = ffn.gate_up_proj.weight.detach().chunk(2, dim=0)
+    wg = wg.clone().requires_grad_(True)
+    wu = wu.clone().requires_grad_(True)
+    wd = ffn.down_proj.weight.detach().clone().requires_grad_(True)
+    x_ref = x.detach().clone().requires_grad_(True)
+    y_ref = F.linear(F.silu(F.linear(x_ref, wg)) * F.linear(x_ref, wu), wd)
+    y_ref.backward(g_out)
+
+    assert torch.allclose(y_fused, y_ref, atol=1e-5, rtol=1e-5)
+    assert torch.allclose(gx_fused, x_ref.grad, atol=1e-5, rtol=1e-5)
+    assert torch.allclose(gwu_fused, torch.cat((wg.grad, wu.grad), dim=0), atol=1e-5, rtol=1e-5)
+    assert torch.allclose(gwd_fused, wd.grad, atol=1e-5, rtol=1e-5)
+
+    # 2. Legacy checkpoint round-trip: fused -> unfused (2c5d213 format) -> load_state_dict(strict=True)
+    model = build_model("looped_engram_50m", load_canon_from_tokenizer=False, engram_dropout=0.0, **_TINY_CFG)
+    fused_sd = {k: v.clone() for k, v in model.state_dict().items()}
+    legacy_sd = convert_state_dict_to_unfused(fused_sd, model.cfg)
+
+    assert any(k.endswith(".attn.q_proj.weight") for k in legacy_sd)
+    assert any(k.endswith(".ffn.gate_proj.weight") for k in legacy_sd)
+    assert not any(k.endswith(".attn.qkv_proj.weight") for k in legacy_sd)
+    assert not any(k.endswith(".ffn.gate_up_proj.weight") for k in legacy_sd)
+    # PreludeGate's own gate_proj must remain untouched
+    assert "prelude_gate.gate_proj.weight" in legacy_sd
+
+    # Explicit converter round-trip matches bit-for-bit
+    re_fused = convert_state_dict_to_fused(legacy_sd)
+    assert set(re_fused.keys()) == set(fused_sd.keys())
+    for k in fused_sd:
+        assert torch.equal(re_fused[k], fused_sd[k])
+
+    # Direct load_state_dict(strict=True) of legacy_sd into a fresh model works seamlessly
+    model_reloaded = build_model("looped_engram_50m", load_canon_from_tokenizer=False, engram_dropout=0.0, **_TINY_CFG)
+    legacy_copy = {k: v.clone() for k, v in legacy_sd.items()}
+    model_reloaded.load_state_dict(legacy_copy, strict=True)
+    # Caller's dict was not mutated by load_state_dict
+    assert set(legacy_copy.keys()) == set(legacy_sd.keys())
+
+    # Exact forward + backward parity between original and legacy-reloaded model
+    bx = torch.randint(0, 256, (2, 16))
+    by = torch.randint(0, 256, (2, 16))
+    model.eval()
+    model_reloaded.eval()
+    with torch.no_grad():
+        assert torch.equal(model(bx).logits, model_reloaded(bx).logits)
+
+    # Verify fused_ops.py parses cleanly
+    src = Path(__file__).resolve().parent.parent / "fused_ops.py"
+    ast.parse(src.read_text(encoding="utf-8"))
 
 
 def test_engram_gate_and_prelude_gate_precompute_parity():
@@ -304,6 +407,17 @@ def test_torch_compile_zero_graph_breaks():
                 f"{exp.break_reasons}"
             )
 
+    # Also verify Inductor-fusion path (use_fused_ops=False) has 0 graph breaks
+    m_looped.set_fused_ops(False)
+    m_looped.set_grad_checkpointing("mlp")
+    for ds_mode, aux in (("stochastic", -1), ("stochastic", 0)):
+        dynamo.reset()
+        exp = dynamo.explain(m_looped)(x, targets=y, deep_supervision=ds_mode, aux_exit=aux)
+        assert exp.graph_break_count == 0, (
+            f"Graph break in looped_engram_50m fused_ops=False ds={ds_mode} aux={aux}: "
+            f"{exp.break_reasons}"
+        )
+
     plain_ov = {
         k: v
         for k, v in _TINY_CFG.items()
@@ -413,6 +527,96 @@ def test_triton_ce_algorithm_exact_parity_and_edge_cases():
         chunked_linear_cross_entropy(x_c.detach(), w_c.detach(), t_c, backend="nonexistent")
 
 
+def test_triton_dual_linear_ce_parity_and_edge_cases():
+    """Single-pass dual-exit Triton CE matches two independent F.cross_entropy calls exactly."""
+    torch.manual_seed(15)
+    for N, D, V, w1, w2 in [
+        (73, 64, 300, 0.3, 1.0),
+        (135, 48, 257, 0.15, 0.50),
+        (32, 64, 128, 0.0, 1.0),
+    ]:
+        x1_ref = torch.randn(N, D, requires_grad=True)
+        x2_ref = torch.randn(N, D, requires_grad=True)
+        w_ref = torch.randn(V, D, requires_grad=True)
+        t = torch.randint(0, V, (N,))
+        t[0] = -100
+        t[-1] = -100
+
+        l1_ref = F.cross_entropy(F.linear(x1_ref, w_ref), t, ignore_index=-100)
+        l2_ref = F.cross_entropy(F.linear(x2_ref, w_ref), t, ignore_index=-100)
+        (w1 * l1_ref + w2 * l2_ref).backward()
+
+        x1_d = x1_ref.detach().clone().requires_grad_(True)
+        x2_d = x2_ref.detach().clone().requires_grad_(True)
+        w_d = w_ref.detach().clone().requires_grad_(True)
+        l1_d, l2_d = dual_linear_cross_entropy(x1_d, x2_d, w_d, t, ignore_index=-100, backend="triton")
+        (w1 * l1_d + w2 * l2_d).backward()
+
+        assert torch.allclose(l1_d, l1_ref, atol=1e-5, rtol=1e-5)
+        assert torch.allclose(l2_d, l2_ref, atol=1e-5, rtol=1e-5)
+        assert torch.allclose(x1_d.grad, x1_ref.grad, atol=1e-5, rtol=1e-5)
+        assert torch.allclose(x2_d.grad, x2_ref.grad, atol=1e-5, rtol=1e-5)
+        assert torch.allclose(w_d.grad, w_ref.grad, atol=1e-5, rtol=1e-5)
+
+    # Mixed bf16 + fp32 parity
+    x1_bf = torch.randn(32, 64, dtype=torch.bfloat16, requires_grad=True)
+    x2_bf = torch.randn(32, 64, dtype=torch.bfloat16, requires_grad=True)
+    w_fp = torch.randn(200, 64, dtype=torch.float32, requires_grad=True)
+    t_bf = torch.randint(0, 200, (32,))
+    t_bf[:4] = -100
+    l1_b, l2_b = triton_dual_linear_cross_entropy(x1_bf, x2_bf, w_fp, t_bf, ignore_index=-100)
+    (0.3 * l1_b + 1.0 * l2_b).backward()
+
+    x1_r = x1_bf.detach().float().requires_grad_(True)
+    x2_r = x2_bf.detach().float().requires_grad_(True)
+    w_r = w_fp.detach().clone().requires_grad_(True)
+    (
+        0.3 * F.cross_entropy(F.linear(x1_r, w_r), t_bf, ignore_index=-100)
+        + 1.0 * F.cross_entropy(F.linear(x2_r, w_r), t_bf, ignore_index=-100)
+    ).backward()
+    assert torch.allclose(x1_bf.grad.float(), x1_r.grad, atol=1e-1, rtol=1e-1)
+    assert torch.allclose(x2_bf.grad.float(), x2_r.grad, atol=1e-1, rtol=1e-1)
+    assert torch.allclose(w_fp.grad, w_r.grad, atol=1e-1, rtol=1e-1)
+
+    # All-ignored & empty edge cases
+    x_ign = torch.randn(16, 64, requires_grad=True)
+    x2_ign = torch.randn(16, 64, requires_grad=True)
+    w_ign = torch.randn(128, 64, requires_grad=True)
+    t_ign = torch.full((16,), -100, dtype=torch.long)
+    li1, li2 = triton_dual_linear_cross_entropy(x_ign, x2_ign, w_ign, t_ign)
+    (0.3 * li1 + li2).backward()
+    assert float(li1.item()) == 0.0 and float(li2.item()) == 0.0
+    assert x_ign.grad.abs().sum().item() == 0.0
+    assert x2_ign.grad.abs().sum().item() == 0.0
+    assert w_ign.grad.abs().sum().item() == 0.0
+
+    # End-to-end stochastic & full deep supervision parity: triton dual vs chunked
+    m_tri = build_model(
+        "looped_engram_50m",
+        load_canon_from_tokenizer=False,
+        engram_dropout=0.0,
+        ce_backend="triton",
+        **_TINY_CFG,
+    )
+    m_chk = copy.deepcopy(m_tri)
+    m_chk.cfg.ce_backend = "chunked"
+    bx = torch.randint(0, 256, (2, 16))
+    by = torch.randint(0, 256, (2, 16))
+    for ds_mode, aux in (("stochastic", 1), ("full", -1)):
+        m_tri.zero_grad(set_to_none=True)
+        m_chk.zero_grad(set_to_none=True)
+        o_tri = m_tri(bx, targets=by, deep_supervision=ds_mode, aux_exit=aux)
+        o_chk = m_chk(bx, targets=by, deep_supervision=ds_mode, aux_exit=aux)
+        assert torch.allclose(o_tri.loss, o_chk.loss, atol=1e-5, rtol=1e-5)
+        assert torch.allclose(o_tri.final_loss, o_chk.final_loss, atol=1e-5, rtol=1e-5)
+        assert len(o_tri.exit_losses) == len(o_chk.exit_losses)
+        o_tri.loss.backward()
+        o_chk.loss.backward()
+        for (n, p1), (_, p2) in zip(m_tri.named_parameters(), m_chk.named_parameters()):
+            if p1.grad is not None:
+                assert torch.allclose(p1.grad, p2.grad, atol=1e-5, rtol=1e-5), f"{ds_mode} grad mismatch in {n}"
+
+
 def test_muon_batched_ns_and_foreach_adamw_parity():
     """Batched Newton-Schulz + foreach AdamW matches unbatched Muon + manual AdamW over 3 steps."""
     torch.manual_seed(6)
@@ -459,35 +663,148 @@ def test_muon_batched_ns_and_foreach_adamw_parity():
 
 
 def test_fp8_layer_filter_on_full_50m_variants():
-    """FP8 filter selects all 70 heavy 16-aligned transformer linears and skips sensitive/tiny ones."""
+    """FP8 filter selects all 40 fused 16-aligned linears (30 also 32-aligned) on looped_engram_50m."""
     model = build_model(
         "looped_engram_50m",
         load_canon_from_tokenizer=False,
         engram_2gram_primes=(101, 103, 107, 109),
         engram_3gram_primes=(211, 223, 227, 229),
     )
-    selected = []
-    skipped = []
-    for fqn, mod in model.named_modules():
-        if isinstance(mod, nn.Linear):
-            if should_convert_to_fp8(mod, fqn):
-                selected.append((fqn, mod.in_features, mod.out_features))
-            else:
-                skipped.append((fqn, mod.in_features, mod.out_features))
+    audit = audit_fp8_layers(model)
+    selected = audit["selected_layers"]
+    skipped = audit["skipped_layers"]
 
-    # 10 transformer layers (2 prelude + 6 core + 2 coda) x 7 projections = 70 linears
-    assert len(selected) == 70, f"Expected 70 FP8 linears, got {len(selected)}"
-    for fqn, inf, outf in selected:
-        assert inf % 16 == 0 and outf % 16 == 0
-        assert min(inf, outf) >= 192
+    # 10 transformer layers (2 prelude + 6 core + 2 coda) x 4 fused projections = 40 linears
+    assert audit["converted"] == 40, f"Expected 40 FP8 fused linears, got {audit['converted']}"
+    assert audit["aligned_16"] == 40
+    # qkv_proj (576->960), o_proj (576->576), gate_up_proj (576->2848) are 32-aligned (30/40);
+    # down_proj (1424->576) is 16-aligned (1424 % 32 == 16).
+    assert audit["aligned_32"] == 30
+    for entry in selected:
+        fqn = entry["fqn"]
+        assert entry["aligned_16"]
+        assert min(entry["in_features"], entry["out_features"]) >= 576
         assert "emb_proj" not in fqn and "prelude_gate" not in fqn and "engram_" not in fqn
 
-    skipped_names = {fqn for fqn, _, _ in skipped}
+    skipped_names = {entry["fqn"] for entry in skipped}
     assert "emb_proj_in" in skipped_names
     assert "emb_proj_out" in skipped_names
     assert "prelude_gate.gate_proj" in skipped_names
     assert "engram_post_prelude.k_proj" in skipped_names
     assert "engram_core_gate.v_proj" in skipped_names
+
+    # plain_50m: 22 layers x 4 fused projections = 88 linears (previously k/v=128 were ineligible!)
+    plain = build_model("plain_50m", load_canon_from_tokenizer=False)
+    plain_audit = audit_fp8_layers(plain)
+    assert plain_audit["converted"] == 88
+    assert plain_audit["aligned_16"] == 88
+    assert plain_audit["aligned_32"] == 66
+
+    # Invalid recipe validation
+    with pytest.raises(ValueError, match="Unknown FP8 recipe"):
+        apply_fp8_training(plain, recipe="invalid_recipe")
+
+
+def test_static_cudagraph_runner_and_seq_warmup(tmp_path: Path):
+    """Verify StaticStepCUDAGraphRunner parity, seq-len warmup schedule, and BinShardStream.set_shape."""
+    torch.manual_seed(21)
+    # 1. Curriculum schedule invariants (constant tokens/micro-batch)
+    stages_2048 = [
+        get_curriculum_seq_batch(s, total_steps=100, target_seq_len=2048, target_batch_size=32, seq_warmup_frac=0.2)
+        for s in (1, 10, 11, 20, 21, 100)
+    ]
+    assert stages_2048 == [
+        (512, 128),
+        (512, 128),
+        (1024, 64),
+        (1024, 64),
+        (2048, 32),
+        (2048, 32),
+    ]
+    for sl, bs in stages_2048:
+        assert sl * bs == 2048 * 32
+    # Off by default when seq_warmup_frac == 0
+    assert get_curriculum_seq_batch(1, 100, 2048, 32, seq_warmup_frac=0.0) == (2048, 32)
+
+    # 2. StaticStepCUDAGraphRunner matches standard micro-step grad accumulation exactly
+    m_cg = build_model("looped_engram_50m", load_canon_from_tokenizer=False, engram_dropout=0.0, **_TINY_CFG)
+    m_ref = copy.deepcopy(m_cg)
+    from contextlib import nullcontext
+
+    runner = StaticStepCUDAGraphRunner(
+        model=m_cg,
+        is_looped=True,
+        deep_supervision="stochastic",
+        device=torch.device("cpu"),
+        autocast_ctx=nullcontext,
+    )
+    runner.ensure_static_grads()
+    for p in m_cg.parameters():
+        p.grad.zero_()
+    m_ref.zero_grad(set_to_none=True)
+
+    batches = [
+        (torch.randint(0, 256, (2, 16)), torch.randint(0, 256, (2, 16)), 0),
+        (torch.randint(0, 256, (2, 16)), torch.randint(0, 256, (2, 16)), -1),
+    ]
+    for bx, by, aux in batches:
+        l_cg, f_cg = runner.run_micro_step(bx, by, aux_exit=aux, loss_scale_val=0.5)
+        o_ref = m_ref(bx, targets=by, deep_supervision="stochastic", aux_exit=aux)
+        (o_ref.loss * 0.5).backward()
+        assert torch.allclose(l_cg, o_ref.loss.detach().float(), atol=1e-5)
+        assert torch.allclose(f_cg, o_ref.final_loss.detach().float(), atol=1e-5)
+
+    for (n, p1), (_, p2) in zip(m_cg.named_parameters(), m_ref.named_parameters()):
+        assert torch.allclose(p1.grad, p2.grad, atol=1e-5, rtol=1e-5), f"CUDAGraphRunner grad mismatch in {n}"
+    runner.clear()
+
+    # 3. BinShardStream.set_shape rewinds unconsumed prefetched batches with zero skipped tokens
+    shard_dir = tmp_path / "curriculum_shards"
+    shard_dir.mkdir()
+    raw_tokens = np.arange(0, 5000, dtype=np.uint32)
+    (shard_dir / "train_000.bin").write_bytes(raw_tokens.tobytes())
+    stream = BinShardStream(shard_dir, seq_len=8, batch_size=2, val_batches=0, prefetch_batches=3)
+    try:
+        x1, _ = stream.next_batch()
+        assert x1.shape == (2, 8)
+        # First batch consumed 2 * (8 + 1) = 18 tokens (indices 0..17).
+        # Even with prefetch_batches=3 ahead, set_shape must resume cleanly at index 18.
+        stream.set_shape(batch_size=1, seq_len=16)
+        x2, _ = stream.next_batch()
+        assert x2.shape == (1, 16)
+        assert int(x2[0, 0].item()) == 18
+    finally:
+        stream.close()
+
+    # 4. End-to-end 4-step CPU train smoke with --cudagraphs and --seq-warmup-frac 0.5
+    smoke_args = train_parse_args(
+        [
+            "--variant", "looped_engram_50m",
+            "--out-dir", str(tmp_path / "cg_seq_smoke"),
+            "--synthetic",
+            "--small-engram-for-test",
+            "--device", "cpu",
+            "--dtype", "fp32",
+            "--no-compile",
+            "--cudagraphs",
+            "--seq-warmup-frac", "0.5",
+            "--seq-warmup-min-len", "8",
+            "--ce-backend", "triton",
+            "--optimizer", "muon",
+            "--deep-supervision", "stochastic",
+            "--seq-len", "32",
+            "--batch-size", "2",
+            "--grad-accum", "2",
+            "--max-steps", "4",
+            "--val-batches", "1",
+            "--eval-every", "4",
+            "--save-every", "4",
+        ]
+    )
+    summary = train(smoke_args)
+    assert summary["steps"] == 4
+    assert summary["tokens_seen"] == 4 * 2 * 2 * 32
+    assert (tmp_path / "cg_seq_smoke" / "ckpt_final.pt").exists()
 
 
 def test_turbo_cli_args_pin_memory_and_smoke(tmp_path: Path):

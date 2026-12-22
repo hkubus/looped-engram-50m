@@ -36,6 +36,7 @@ class ModelConfig:
     ce_chunk_size: int = 1024
     ce_backend: str = "auto"
     sdpa_backend: str = "auto"
+    use_fused_ops: bool = True
 
     # Architecture topology
     is_looped: bool = True

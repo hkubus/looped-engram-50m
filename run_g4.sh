@@ -30,6 +30,8 @@ COMPILE_MODE="${COMPILE_MODE:-max-autotune-no-cudagraphs}"
 CE_BACKEND="${CE_BACKEND:-auto}"
 USE_FP8="${USE_FP8:-0}"
 FP8_RECIPE="${FP8_RECIPE:-tensorwise}"
+USE_CUDAGRAPHS="${USE_CUDAGRAPHS:-0}"
+SEQ_WARMUP_FRAC="${SEQ_WARMUP_FRAC:-0.0}"
 
 SKIP_DEPS=0
 SKIP_PULL=0
@@ -56,6 +58,8 @@ Usage: ./run_g4.sh [options]
   --backup-url URL         Optional HTTP PUT backup URL (e.g. copyparty)
   --fp8                    Enable Blackwell FP8 linear training (torchao.float8)
   --fp8-recipe NAME        FP8 recipe: tensorwise|rowwise (default: $FP8_RECIPE)
+  --cudagraphs             Enable static per-(shape,aux_exit) CUDA Graph capture
+  --seq-warmup-frac F      Optional sequence-length warmup fraction (default: $SEQ_WARMUP_FRAC)
   --skip-deps              Skip pip/apt dependency checks
   --skip-pull              Skip downloading shards/eval bundle
   --skip-ablation          Skip 15-min 3-way sanity ablation
@@ -83,6 +87,8 @@ while [[ $# -gt 0 ]]; do
     --backup-url) BACKUP_URL="$2"; shift 2 ;;
     --fp8) USE_FP8=1; shift ;;
     --fp8-recipe) FP8_RECIPE="$2"; shift 2 ;;
+    --cudagraphs) USE_CUDAGRAPHS=1; shift ;;
+    --seq-warmup-frac) SEQ_WARMUP_FRAC="$2"; shift 2 ;;
     --skip-deps) SKIP_DEPS=1; shift ;;
     --skip-pull) SKIP_PULL=1; shift ;;
     --skip-ablation) SKIP_ABLATION=1; shift ;;
@@ -263,6 +269,14 @@ if [[ "$USE_FP8" -eq 1 ]]; then
   FP8_ARGS=(--fp8 --fp8-recipe "$FP8_RECIPE")
 fi
 
+EXTRA_TRAIN_ARGS=()
+if [[ "$USE_CUDAGRAPHS" -eq 1 ]]; then
+  EXTRA_TRAIN_ARGS+=(--cudagraphs)
+fi
+if [[ "$SEQ_WARMUP_FRAC" != "0" && "$SEQ_WARMUP_FRAC" != "0.0" ]]; then
+  EXTRA_TRAIN_ARGS+=(--seq-warmup-frac "$SEQ_WARMUP_FRAC")
+fi
+
 # 3. Optional 15-min 3-way sanity ablation
 if [[ "$SKIP_ABLATION" -eq 0 ]]; then
   echo "[g4] running 3-way sanity ablation ($ABLATION_TOKENS tokens each)..."
@@ -287,6 +301,7 @@ if [[ "$SKIP_ABLATION" -eq 0 ]]; then
       --keep-last-ckpts 3 \
       --resume auto \
       "${FP8_ARGS[@]}" \
+      "${EXTRA_TRAIN_ARGS[@]}" \
       "${DATA_ARGS[@]}" \
       "${BACKUP_ARGS[@]}"
   done
@@ -319,6 +334,7 @@ if [[ "$SKIP_PRETRAIN" -eq 0 ]]; then
     --keep-last-ckpts 3 \
     --resume auto \
     "${FP8_ARGS[@]}" \
+    "${EXTRA_TRAIN_ARGS[@]}" \
     "${DATA_ARGS[@]}" \
     "${BACKUP_ARGS[@]}"
 fi

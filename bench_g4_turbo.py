@@ -1,11 +1,18 @@
 #!/usr/bin/env python3
 """G4 Blackwell (RTX PRO 6000, sm_120, 96 GiB) ablation benchmark for looped_engram_50m.
 
-Profiles every optimization individually and prints a full ablation table:
-  1. CUDA numerical parity gate (custom D=64 Triton Linear-CE + batched MuonAdamW)
-  2. Standalone Linear-CE microbenchmark (N=65536, D=64, V=248320, bf16)
-  3. Standalone MuonAdamW optimizer step microbenchmark
-  4. End-to-end looped_engram_50m training ablation (tok/s, MFU, peak VRAM, fwd/bwd/opt ms)
+Profiles every optimization tier individually on top of commit 2c5d213:
+  1. CUDA numerical parity gate:
+       - Tuned single-exit & dual-exit Triton Linear-CE (fp32 + bf16)
+       - Fused Triton QKV+QK-Norm+RoPE & Fused SwiGLU kernels
+       - Batched Muon + fused CUDA AdamW
+  2. Standalone Linear-CE microbenchmark (N=65536, D=64, V=248320, bf16):
+       single Triton CE, dual-exit Triton CE (vs 2x single!), CCE, chunked
+  3. Standalone Fused QK-Norm+RoPE + SwiGLU microbenchmark (28-layer bandwidth check)
+  4. Standalone MuonAdamW optimizer step microbenchmark
+  5. End-to-end looped_engram_50m training ablation (tok/s, MFU, peak VRAM, fwd/bwd/opt ms):
+       eager -> compile -> Triton CE -> batched Muon -> fused QKV/GateUp (Inductor vs Triton ops)
+       -> static CUDA graphs -> reduce-overhead -> FP8 tensorwise & rowwise -> seq-len warmup
 
 Usage on Colab G4:
     python3 bench_g4_turbo.py
@@ -17,22 +24,25 @@ from __future__ import annotations
 import argparse
 import gc
 import json
-import math
-import time
 from dataclasses import asdict, dataclass
 from pathlib import Path
-from typing import Any, Optional
+from typing import Any
 
 import torch
-import torch.nn as nn
 import torch.nn.functional as F
 
 from config import get_preset_config
-from fp8_utils import apply_fp8_training
+from fp8_utils import apply_fp8_training, audit_fp8_layers
+from fused_ops import fused_qkv_qk_norm_rope, fused_swiglu, has_triton_fused_ops
 from losses import chunked_linear_cross_entropy, has_cut_cross_entropy
-from model import build_model, count_parameters
+from model import GQAAttention, RotaryEmbedding, SwiGLU, apply_rope, build_model
 from optim import MuonAdamW, build_optimizer
-from triton_ce import has_triton_ce, triton_linear_cross_entropy
+from train import StaticStepCUDAGraphRunner
+from triton_ce import (
+    has_triton_ce,
+    triton_dual_linear_cross_entropy,
+    triton_linear_cross_entropy,
+)
 
 
 @dataclass
@@ -44,7 +54,10 @@ class AblationRow:
     ce_backend: str
     ckpt_mode: str
     compile_mode: str
-    fp8: bool
+    fused_ops: bool = True
+    cudagraphs: bool = False
+    fp8: bool = False
+    fp8_recipe: str = ""
     fwd_ms: float = 0.0
     bwd_ms: float = 0.0
     opt_ms: float = 0.0
@@ -56,25 +69,29 @@ class AblationRow:
     note: str = ""
 
 
-def _estimate_looped_flops_per_token(cfg, deep_supervision: str) -> float:
+def _estimate_looped_flops_per_token(cfg, seq_len: int, deep_supervision: str) -> float:
     """Estimate fwd+bwd FLOPs/token (6*N_active + attention + CE) for MFU reporting."""
-    # Transformer layers traversed per forward:
-    # 2 prelude + 6*R core + 2 coda (plus 0.25*2 extra coda in stochastic, 3*2 in full)
-    n_coda_runs = 1.0 if deep_supervision == "final_only" else (1.25 if deep_supervision == "stochastic" else float(cfg.default_num_loops))
-    eff_layers = cfg.n_prelude_layers + cfg.n_core_layers * cfg.default_num_loops + cfg.n_coda_layers * n_coda_runs
+    n_coda_runs = (
+        1.0
+        if deep_supervision == "final_only"
+        else (1.25 if deep_supervision == "stochastic" else float(cfg.default_num_loops))
+    )
+    eff_layers = (
+        cfg.n_prelude_layers
+        + cfg.n_core_layers * cfg.default_num_loops
+        + cfg.n_coda_layers * n_coda_runs
+    )
 
-    # Per-layer linear params: q (d*d) + k (d*d_kv) + v (d*d_kv) + o (d*d) + 3*d*d_ff
     d = cfg.dim
     d_kv = cfg.n_kv_heads * cfg.head_dim
     layer_linear_params = 2 * d * d + 2 * d * d_kv + 3 * d * cfg.d_ff
-    # PreludeGate (R times): 2*d*d; EngramGate (1 + R times): 2*engram_dim*d
-    gate_params_eff = cfg.default_num_loops * (2 * d * d) + (1 + cfg.default_num_loops) * (2 * cfg.engram_dim * d)
-    # Emb projections + vocab head (V * d_emb per CE exit)
+    gate_params_eff = cfg.default_num_loops * (2 * d * d) + (1 + cfg.default_num_loops) * (
+        2 * cfg.engram_dim * d
+    )
     head_params_eff = cfg.d_emb * d + n_coda_runs * (d * cfg.d_emb + cfg.vocab_size * cfg.d_emb)
 
     active_params = eff_layers * layer_linear_params + gate_params_eff + head_params_eff
-    # 6 FLOPs/param/token (2 fwd + 4 bwd) + causal attention 6 * eff_layers * 2 * d * T / 2
-    attn_flops = 6.0 * eff_layers * d * cfg.max_seq_len
+    attn_flops = 6.0 * eff_layers * d * seq_len
     return 6.0 * active_params + attn_flops
 
 
@@ -84,7 +101,7 @@ def verify_cuda_parity(device: torch.device) -> dict[str, Any]:
     torch.manual_seed(42)
     report: dict[str, Any] = {}
 
-    # A. Custom Triton Linear-CE vs F.cross_entropy (fp32 and bf16)
+    # A. Single-exit Triton Linear-CE vs F.cross_entropy (fp32 and bf16)
     N, D, V = 2048, 64, 16384
     t = torch.randint(0, V, (N,), device=device)
     t[:64] = -100
@@ -114,25 +131,141 @@ def verify_cuda_parity(device: torch.device) -> dict[str, Any]:
             "pass": ok,
         }
         print(
-            f"  triton_ce [{label:10s}] loss_diff={loss_diff:.2e} "
+            f"  triton_ce      [{label:10s}] loss_diff={loss_diff:.2e} "
             f"dx_max={dx_diff:.2e} dw_max={dw_diff:.2e} -> {'PASS' if ok else 'FAIL'}",
             flush=True,
         )
         if not ok:
             raise AssertionError(f"CUDA Triton CE parity failed for {label}: {report[f'triton_ce_{label}']}")
 
-    # All-ignored edge case on CUDA
-    x_ign = torch.randn(256, 64, device=device, dtype=torch.bfloat16, requires_grad=True)
-    w_ign = torch.randn(4096, 64, device=device, dtype=torch.float32, requires_grad=True)
-    t_ign = torch.full((256,), -100, device=device, dtype=torch.long)
-    l_ign = triton_linear_cross_entropy(x_ign, w_ign, t_ign)
-    l_ign.backward()
-    assert float(l_ign.item()) == 0.0
-    assert float(x_ign.grad.abs().max().item()) == 0.0
-    assert float(w_ign.grad.abs().max().item()) == 0.0
-    print("  triton_ce [all_ignored] loss=0.0 dx=0.0 dw=0.0 -> PASS", flush=True)
+    # B. Dual-exit single-pass Triton Linear-CE vs 2x F.cross_entropy (fp32 and bf16)
+    for label, x_dtype, w_dtype, loss_tol, grad_tol in [
+        ("fp32", torch.float32, torch.float32, 1e-4, 1e-4),
+        ("bf16_mixed", torch.bfloat16, torch.float32, 5e-2, 1e-1),
+    ]:
+        x1_r = torch.randn(N, D, device=device, dtype=torch.float32, requires_grad=True)
+        x2_r = torch.randn(N, D, device=device, dtype=torch.float32, requires_grad=True)
+        w_r = torch.randn(V, D, device=device, dtype=torch.float32, requires_grad=True)
+        l1_r = F.cross_entropy(F.linear(x1_r, w_r), t, ignore_index=-100)
+        l2_r = F.cross_entropy(F.linear(x2_r, w_r), t, ignore_index=-100)
+        (0.3 * l1_r + 1.0 * l2_r).backward()
 
-    # B. Batched Muon + fused CUDA AdamW vs unbatched Muon + foreach AdamW
+        x1_d = x1_r.detach().to(x_dtype).clone().requires_grad_(True)
+        x2_d = x2_r.detach().to(x_dtype).clone().requires_grad_(True)
+        w_d = w_r.detach().to(w_dtype).clone().requires_grad_(True)
+        l1_d, l2_d = triton_dual_linear_cross_entropy(x1_d, x2_d, w_d, t, ignore_index=-100)
+        (0.3 * l1_d + 1.0 * l2_d).backward()
+
+        l_diff = max(
+            float((l1_d.float() - l1_r.float()).abs().item()),
+            float((l2_d.float() - l2_r.float()).abs().item()),
+        )
+        dx_diff = max(
+            float((x1_d.grad.float() - x1_r.grad.float()).abs().max().item()),
+            float((x2_d.grad.float() - x2_r.grad.float()).abs().max().item()),
+        )
+        dw_diff = float((w_d.grad.float() - w_r.grad.float()).abs().max().item())
+        ok = (l_diff <= loss_tol) and (dx_diff <= grad_tol) and (dw_diff <= grad_tol)
+        report[f"triton_dual_ce_{label}"] = {
+            "loss_diff": l_diff,
+            "dx_max_diff": dx_diff,
+            "dw_max_diff": dw_diff,
+            "pass": ok,
+        }
+        print(
+            f"  triton_dual_ce [{label:10s}] loss_diff={l_diff:.2e} "
+            f"dx_max={dx_diff:.2e} dw_max={dw_diff:.2e} -> {'PASS' if ok else 'FAIL'}",
+            flush=True,
+        )
+        if not ok:
+            raise AssertionError(
+                f"CUDA Dual Triton CE parity failed for {label}: {report[f'triton_dual_ce_{label}']}"
+            )
+
+    # C. Fused Triton QKV+QK-Norm+RoPE and Fused SwiGLU parity (fp32 + bf16)
+    cfg_t = get_preset_config("looped_engram_50m")
+    rope = RotaryEmbedding(cfg_t.head_dim, 256, cfg_t.rope_theta).to(device)
+    B_t, T_t = 4, 128
+    for label, dt, tol in [("fp32", torch.float32, 1e-4), ("bf16", torch.bfloat16, 2e-2)]:
+        qkv_dim = (cfg_t.n_heads + 2 * cfg_t.n_kv_heads) * cfg_t.head_dim
+        qkv_a = torch.randn(B_t, T_t, qkv_dim, device=device, dtype=dt, requires_grad=True)
+        qw_a = torch.randn(cfg_t.head_dim, device=device, dtype=torch.float32, requires_grad=True)
+        kw_a = torch.randn(cfg_t.head_dim, device=device, dtype=torch.float32, requires_grad=True)
+        cos, sin = rope(T_t, dt)
+
+        q_a, k_a, v_a = fused_qkv_qk_norm_rope(
+            qkv_a, qw_a, kw_a, cos, sin, cfg_t.n_heads, cfg_t.n_kv_heads, cfg_t.head_dim, cfg_t.norm_eps
+        )
+        gq = torch.randn_like(q_a)
+        gk = torch.randn_like(k_a)
+        gv = torch.randn_like(v_a)
+        (q_a * gq).sum().add((k_a * gk).sum()).add((v_a * gv).sum()).backward()
+
+        qkv_b = qkv_a.detach().float().requires_grad_(True)
+        qw_b = qw_a.detach().clone().requires_grad_(True)
+        kw_b = kw_a.detach().clone().requires_grad_(True)
+        q_dim = cfg_t.n_heads * cfg_t.head_dim
+        kv_dim = cfg_t.n_kv_heads * cfg_t.head_dim
+        qr, kr, vr = qkv_b.split((q_dim, kv_dim, kv_dim), dim=-1)
+        q_b = apply_rope(
+            F.rms_norm(qr.view(B_t, T_t, cfg_t.n_heads, cfg_t.head_dim), (cfg_t.head_dim,), qw_b, cfg_t.norm_eps),
+            cos.float(),
+            sin.float(),
+        )
+        k_b = apply_rope(
+            F.rms_norm(kr.view(B_t, T_t, cfg_t.n_kv_heads, cfg_t.head_dim), (cfg_t.head_dim,), kw_b, cfg_t.norm_eps),
+            cos.float(),
+            sin.float(),
+        )
+        v_b = vr.view(B_t, T_t, cfg_t.n_kv_heads, cfg_t.head_dim)
+        (q_b * gq.float()).sum().add((k_b * gk.float()).sum()).add((v_b * gv.float()).sum()).backward()
+
+        fwd_diff = max(
+            float((q_a.float() - q_b).abs().max().item()),
+            float((k_a.float() - k_b).abs().max().item()),
+            float((v_a.float() - v_b).abs().max().item()),
+        )
+        dqkv_diff = float((qkv_a.grad.float() - qkv_b.grad).abs().max().item())
+        dw_diff = max(
+            float((qw_a.grad - qw_b.grad).abs().max().item()),
+            float((kw_a.grad - kw_b.grad).abs().max().item()),
+        )
+        ok_qk = (fwd_diff <= tol) and (dqkv_diff <= tol * 2) and (dw_diff <= tol * 10)
+        report[f"fused_qk_norm_rope_{label}"] = {
+            "fwd_diff": fwd_diff,
+            "dqkv_diff": dqkv_diff,
+            "dw_diff": dw_diff,
+            "pass": ok_qk,
+        }
+        print(
+            f"  fused_qk_rope  [{label:10s}] fwd={fwd_diff:.2e} dqkv={dqkv_diff:.2e} "
+            f"dw={dw_diff:.2e} -> {'PASS' if ok_qk else 'FAIL'}",
+            flush=True,
+        )
+        if not ok_qk:
+            raise AssertionError(f"CUDA fused_qkv_qk_norm_rope parity failed for {label}")
+
+        gu_a = torch.randn(B_t, T_t, 2 * cfg_t.d_ff, device=device, dtype=dt, requires_grad=True)
+        y_a = fused_swiglu(gu_a)
+        gy = torch.randn_like(y_a)
+        y_a.backward(gy)
+
+        gu_b = gu_a.detach().float().requires_grad_(True)
+        g_b, u_b = gu_b.chunk(2, dim=-1)
+        y_b = F.silu(g_b) * u_b
+        y_b.backward(gy.float())
+        sw_fwd = float((y_a.float() - y_b).abs().max().item())
+        sw_bwd = float((gu_a.grad.float() - gu_b.grad).abs().max().item())
+        ok_sw = (sw_fwd <= tol) and (sw_bwd <= tol * 2)
+        report[f"fused_swiglu_{label}"] = {"fwd_diff": sw_fwd, "bwd_diff": sw_bwd, "pass": ok_sw}
+        print(
+            f"  fused_swiglu   [{label:10s}] fwd={sw_fwd:.2e} bwd={sw_bwd:.2e} -> {'PASS' if ok_sw else 'FAIL'}",
+            flush=True,
+        )
+        if not ok_sw:
+            raise AssertionError(f"CUDA fused_swiglu parity failed for {label}")
+
+    # D. Batched Muon + fused CUDA AdamW vs unbatched Muon + foreach AdamW
     ov = dict(
         vocab_size=2048,
         engram_2gram_primes=(1009, 1013, 1019, 1021),
@@ -173,29 +306,30 @@ def verify_cuda_parity(device: torch.device) -> dict[str, Any]:
 
 
 def bench_ce_micro(device: torch.device, N: int = 65536, D: int = 64, V: int = 248320, iters: int = 10) -> list[dict[str, Any]]:
-    """Standalone Linear-CE microbenchmark at full Qwen vocab (248,320) and d_emb=64."""
+    """Standalone Linear-CE microbenchmark including single-exit vs dual-exit single-pass Triton CE."""
     print(f"\n=== 2. Standalone Linear-CE Microbenchmark (N={N:,}, D={D}, V={V:,}, bf16) ===", flush=True)
-    x = torch.randn(N, D, device=device, dtype=torch.bfloat16, requires_grad=True)
+    x1 = torch.randn(N, D, device=device, dtype=torch.bfloat16, requires_grad=True)
+    x2 = torch.randn(N, D, device=device, dtype=torch.bfloat16, requires_grad=True)
     w = torch.randn(V, D, device=device, dtype=torch.float32, requires_grad=True)
     t = torch.randint(0, V, (N,), device=device)
 
+    rows = []
+    # Single-exit backends
     backends: list[tuple[str, int]] = [("triton", 16384)]
     if has_cut_cross_entropy():
         backends.append(("cce", 16384))
         backends.append(("cce_torch_compile", 16384))
     backends.append(("chunked", 4096))
 
-    rows = []
     for name, cs in backends:
         gc.collect()
         torch.cuda.empty_cache()
         torch.cuda.reset_peak_memory_stats(device)
         try:
-            # Warmup (includes Triton autotune / compile)
             for _ in range(3):
-                x.grad = None
+                x1.grad = None
                 w.grad = None
-                loss = chunked_linear_cross_entropy(x, w, t, chunk_size=cs, backend=name)
+                loss = chunked_linear_cross_entropy(x1, w, t, chunk_size=cs, backend=name)
                 loss.backward()
             torch.cuda.synchronize(device)
             torch.cuda.reset_peak_memory_stats(device)
@@ -204,9 +338,9 @@ def bench_ce_micro(device: torch.device, N: int = 65536, D: int = 64, V: int = 2
             ev_e = torch.cuda.Event(enable_timing=True)
             ev_s.record()
             for _ in range(iters):
-                x.grad = None
+                x1.grad = None
                 w.grad = None
-                loss = chunked_linear_cross_entropy(x, w, t, chunk_size=cs, backend=name)
+                loss = chunked_linear_cross_entropy(x1, w, t, chunk_size=cs, backend=name)
                 loss.backward()
             ev_e.record()
             torch.cuda.synchronize(device)
@@ -216,20 +350,113 @@ def bench_ce_micro(device: torch.device, N: int = 65536, D: int = 64, V: int = 2
             peak_mib = torch.cuda.max_memory_allocated(device) / (1024**2)
             row = {"backend": name, "chunk_size": cs, "ms": round(ms, 2), "tok_s": round(tok_s, 1), "peak_mib": round(peak_mib, 1)}
             rows.append(row)
-            print(f"  {name:18s} | {ms:7.2f} ms | {tok_s/1e3:7.1f}k tok/s | {peak_mib:8.1f} MiB peak", flush=True)
+            print(f"  {name:22s} | {ms:7.2f} ms | {tok_s/1e3:7.1f}k tok/s | {peak_mib:8.1f} MiB peak", flush=True)
         except Exception as err:
             rows.append({"backend": name, "error": str(err)})
-            print(f"  {name:18s} | ERROR: {err}", flush=True)
+            print(f"  {name:22s} | ERROR: {err}", flush=True)
 
-    del x, w, t
+    # Dual-exit comparison: 2x single triton vs 1x single-pass dual triton
+    for dual_label, use_dual in [("2x_triton_single", False), ("1x_triton_dual_pass", True)]:
+        gc.collect()
+        torch.cuda.empty_cache()
+        torch.cuda.reset_peak_memory_stats(device)
+        for _ in range(3):
+            x1.grad = x2.grad = w.grad = None
+            if use_dual:
+                l1, l2 = triton_dual_linear_cross_entropy(x1, x2, w, t)
+            else:
+                l1 = triton_linear_cross_entropy(x1, w, t)
+                l2 = triton_linear_cross_entropy(x2, w, t)
+            (0.3 * l1 + l2).backward()
+        torch.cuda.synchronize(device)
+        torch.cuda.reset_peak_memory_stats(device)
+
+        ev_s = torch.cuda.Event(enable_timing=True)
+        ev_e = torch.cuda.Event(enable_timing=True)
+        ev_s.record()
+        for _ in range(iters):
+            x1.grad = x2.grad = w.grad = None
+            if use_dual:
+                l1, l2 = triton_dual_linear_cross_entropy(x1, x2, w, t)
+            else:
+                l1 = triton_linear_cross_entropy(x1, w, t)
+                l2 = triton_linear_cross_entropy(x2, w, t)
+            (0.3 * l1 + l2).backward()
+        ev_e.record()
+        torch.cuda.synchronize(device)
+
+        ms = ev_s.elapsed_time(ev_e) / iters
+        tok_s = N / (ms * 1e-3)
+        peak_mib = torch.cuda.max_memory_allocated(device) / (1024**2)
+        rows.append({"backend": dual_label, "ms": round(ms, 2), "tok_s": round(tok_s, 1), "peak_mib": round(peak_mib, 1)})
+        print(f"  {dual_label:22s} | {ms:7.2f} ms | {tok_s/1e3:7.1f}k tok/s | {peak_mib:8.1f} MiB peak", flush=True)
+
+    del x1, x2, w, t
     gc.collect()
     torch.cuda.empty_cache()
     return rows
 
 
+def bench_fused_ops_micro(device: torch.device, B: int = 32, T: int = 2048, iters: int = 20) -> dict[str, float]:
+    """Microbenchmark fused Triton QK-Norm+RoPE + SwiGLU vs unfused PyTorch ops (scaled to 28 layers)."""
+    print(f"\n=== 3. Fused QK-Norm+RoPE & SwiGLU Microbenchmark (B={B}, T={T}, x28 layers) ===", flush=True)
+    cfg = get_preset_config("looped_engram_50m")
+    rope = RotaryEmbedding(cfg.head_dim, T, cfg.rope_theta).to(device)
+    cos, sin = rope(T, torch.bfloat16)
+
+    qkv = torch.randn(B, T, (cfg.n_heads + 2 * cfg.n_kv_heads) * cfg.head_dim, device=device, dtype=torch.bfloat16, requires_grad=True)
+    qw = torch.ones(cfg.head_dim, device=device, dtype=torch.float32, requires_grad=True)
+    kw = torch.ones(cfg.head_dim, device=device, dtype=torch.float32, requires_grad=True)
+    gu = torch.randn(B, T, 2 * cfg.d_ff, device=device, dtype=torch.bfloat16, requires_grad=True)
+
+    results: dict[str, float] = {}
+    for label, use_fused in [("pytorch_eager", False), ("triton_fused_ops", True)]:
+        q_dim = cfg.n_heads * cfg.head_dim
+        kv_dim = cfg.n_kv_heads * cfg.head_dim
+
+        def _step():
+            qkv.grad = qw.grad = kw.grad = gu.grad = None
+            if use_fused:
+                q, k, v = fused_qkv_qk_norm_rope(
+                    qkv, qw, kw, cos, sin, cfg.n_heads, cfg.n_kv_heads, cfg.head_dim, cfg.norm_eps
+                )
+                s = fused_swiglu(gu)
+            else:
+                qr, kr, vr = qkv.split((q_dim, kv_dim, kv_dim), dim=-1)
+                with torch.amp.autocast("cuda", enabled=False):
+                    qn = F.rms_norm(qr.view(B, T, cfg.n_heads, cfg.head_dim), (cfg.head_dim,), qw.to(torch.bfloat16), cfg.norm_eps)
+                    kn = F.rms_norm(kr.view(B, T, cfg.n_kv_heads, cfg.head_dim), (cfg.head_dim,), kw.to(torch.bfloat16), cfg.norm_eps)
+                q = apply_rope(qn, cos, sin)
+                k = apply_rope(kn, cos, sin)
+                v = vr.view(B, T, cfg.n_kv_heads, cfg.head_dim)
+                g, u = gu.chunk(2, dim=-1)
+                s = F.silu(g) * u
+            loss = q.float().mean() + k.float().mean() + v.float().mean() + s.float().mean()
+            loss.backward()
+
+        for _ in range(5):
+            _step()
+        torch.cuda.synchronize(device)
+        ev_s = torch.cuda.Event(enable_timing=True)
+        ev_e = torch.cuda.Event(enable_timing=True)
+        ev_s.record()
+        for _ in range(iters):
+            _step()
+        ev_e.record()
+        torch.cuda.synchronize(device)
+        ms_layer = ev_s.elapsed_time(ev_e) / iters
+        results[label] = round(ms_layer * 28.0, 2)
+        print(f"  {label:22s} | {ms_layer:6.3f} ms/layer | {ms_layer*28:6.2f} ms / 28 layers", flush=True)
+
+    del qkv, qw, kw, gu, rope
+    gc.collect()
+    torch.cuda.empty_cache()
+    return results
+
+
 def bench_optimizer_micro(device: torch.device, iters: int = 10) -> dict[str, float]:
     """Compare unbatched Muon + non-fused AdamW vs batched Muon + fused CUDA AdamW."""
-    print("\n=== 3. Standalone MuonAdamW Optimizer Step Microbenchmark ===", flush=True)
+    print("\n=== 4. Standalone MuonAdamW Optimizer Step Microbenchmark ===", flush=True)
     results: dict[str, float] = {}
     for label, batched_ns, fused_adamw in [
         ("legacy_unbatched", False, False),
@@ -276,7 +503,9 @@ def _run_e2e_config(
     ce_chunk_size: int,
     ckpt_mode: str,
     compile_mode: str,
-    use_fp8: bool,
+    use_fused_ops: bool,
+    use_cudagraphs: bool,
+    fp8_recipe: str,
     batched_opt: bool,
     deep_supervision: str,
     warmup: int,
@@ -289,6 +518,7 @@ def _run_e2e_config(
     torch.cuda.reset_peak_memory_stats(device)
     torch._dynamo.reset()
 
+    use_fp8 = bool(fp8_recipe)
     row = AblationRow(
         name=name,
         status="ok",
@@ -297,7 +527,10 @@ def _run_e2e_config(
         ce_backend=ce_backend,
         ckpt_mode=ckpt_mode,
         compile_mode=compile_mode,
+        fused_ops=use_fused_ops,
+        cudagraphs=use_cudagraphs,
         fp8=use_fp8,
+        fp8_recipe=fp8_recipe,
     )
 
     try:
@@ -305,12 +538,14 @@ def _run_e2e_config(
             "looped_engram_50m",
             ce_chunk_size=ce_chunk_size,
             ce_backend=ce_backend,
+            use_fused_ops=use_fused_ops,
         )
         model = build_model(cfg, load_canon_from_tokenizer=False)
         model.set_grad_checkpointing(ckpt_mode)
+        model.set_fused_ops(use_fused_ops)
         model.to(device)
         if use_fp8:
-            apply_fp8_training(model, recipe="tensorwise")
+            apply_fp8_training(model, recipe=fp8_recipe)
 
         opt = build_optimizer(
             model,
@@ -322,11 +557,30 @@ def _run_e2e_config(
         assert isinstance(opt, MuonAdamW)
         opt.batched_ns = batched_opt
 
-        if compile_mode != "eager":
+        eff_compile = compile_mode
+        if use_cudagraphs and eff_compile in ("reduce-overhead", "max-autotune"):
+            eff_compile = "max-autotune-no-cudagraphs" if eff_compile == "max-autotune" else "default"
+
+        use_inductor_cg = (not use_cudagraphs) and eff_compile in ("reduce-overhead", "max-autotune")
+        if eff_compile != "eager":
             torch._dynamo.config.cache_size_limit = max(torch._dynamo.config.cache_size_limit, 16)
-            model = torch.compile(model, mode=compile_mode)
+            model = torch.compile(model, mode=eff_compile)
 
         model.train()
+        autocast_ctx = lambda: torch.amp.autocast("cuda", dtype=torch.bfloat16)
+        cg_runner = (
+            StaticStepCUDAGraphRunner(
+                model=model,
+                is_looped=True,
+                deep_supervision=deep_supervision,
+                device=device,
+                autocast_ctx=autocast_ctx,
+                warmup_iters=2,
+            )
+            if use_cudagraphs
+            else None
+        )
+
         x = torch.randint(0, cfg.vocab_size, (batch_size, seq_len), device=device)
         y = torch.randint(0, cfg.vocab_size, (batch_size, seq_len), device=device)
 
@@ -335,12 +589,20 @@ def _run_e2e_config(
                 return ((step_idx // 4) % (cfg.default_num_loops - 1)) if (step_idx % 4 == 0) else -1
             return -1
 
-        # Warmup (multiple of 4 so stochastic compiles all exits if needed)
-        for i in range(warmup):
-            opt.zero_grad(set_to_none=True)
-            with torch.amp.autocast("cuda", dtype=torch.bfloat16):
-                out = model(x, targets=y, deep_supervision=deep_supervision, aux_exit=_aux(i))
-            out.loss.backward()
+        # Warmup: ensure all stochastic exits warm up & capture before timing
+        eff_warmup = max(warmup, 16 if (use_cudagraphs and deep_supervision == "stochastic") else warmup)
+        for i in range(eff_warmup):
+            if cg_runner is not None:
+                cg_runner.ensure_static_grads()
+                opt.zero_grad(set_to_none=False)
+                cg_runner.run_micro_step(x, y, aux_exit=_aux(i), loss_scale_val=1.0)
+            else:
+                opt.zero_grad(set_to_none=True)
+                if use_inductor_cg:
+                    torch.compiler.cudagraph_mark_step_begin()
+                with autocast_ctx():
+                    out = model(x, targets=y, deep_supervision=deep_supervision, aux_exit=_aux(i))
+                out.loss.backward()
             torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
             opt.step()
         torch.cuda.synchronize(device)
@@ -355,16 +617,28 @@ def _run_e2e_config(
             e2 = torch.cuda.Event(enable_timing=True)
             e3 = torch.cuda.Event(enable_timing=True)
 
-            opt.zero_grad(set_to_none=True)
-            e0.record()
-            with torch.amp.autocast("cuda", dtype=torch.bfloat16):
-                out = model(x, targets=y, deep_supervision=deep_supervision, aux_exit=_aux(i))
-            e1.record()
-            out.loss.backward()
-            e2.record()
-            torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
-            opt.step()
-            e3.record()
+            if cg_runner is not None:
+                opt.zero_grad(set_to_none=False)
+                e0.record()
+                cg_runner.run_micro_step(x, y, aux_exit=_aux(i), loss_scale_val=1.0)
+                e1.record()
+                e2.record()
+                torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
+                opt.step()
+                e3.record()
+            else:
+                opt.zero_grad(set_to_none=True)
+                if use_inductor_cg:
+                    torch.compiler.cudagraph_mark_step_begin()
+                e0.record()
+                with autocast_ctx():
+                    out = model(x, targets=y, deep_supervision=deep_supervision, aux_exit=_aux(i))
+                e1.record()
+                out.loss.backward()
+                e2.record()
+                torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
+                opt.step()
+                e3.record()
             torch.cuda.synchronize(device)
 
             fwd_ms_sum += e0.elapsed_time(e1)
@@ -376,7 +650,7 @@ def _run_e2e_config(
         opt_ms = opt_ms_sum / steps
         total_ms = fwd_ms + bwd_ms + opt_ms
         tok_s = (batch_size * seq_len) / (total_ms * 1e-3)
-        flops_per_tok = _estimate_looped_flops_per_token(cfg, deep_supervision)
+        flops_per_tok = _estimate_looped_flops_per_token(cfg, seq_len, deep_supervision)
         achieved_tflops = (tok_s * flops_per_tok) / 1e12
 
         row.fwd_ms = round(fwd_ms, 2)
@@ -387,6 +661,9 @@ def _run_e2e_config(
         row.mfu_fp32acc_pct = round(100.0 * achieved_tflops / gpu_tflops_fp32acc, 1)
         row.mfu_bf16acc_pct = round(100.0 * achieved_tflops / gpu_tflops_bf16acc, 1)
         row.peak_vram_gib = round(torch.cuda.max_memory_allocated(device) / (1024**3), 2)
+        if cg_runner is not None:
+            row.note = "fwd=fwd+bwd(graph)"
+            cg_runner.clear()
     except torch.cuda.OutOfMemoryError as err:
         row.status = "OOM"
         row.peak_vram_gib = round(torch.cuda.max_memory_allocated(device) / (1024**3), 2)
@@ -425,48 +702,64 @@ def main() -> None:
     print(
         f"[g4-bench] GPU={props.name} sm={props.major}{props.minor} "
         f"vram={props.total_memory / 1024**3:.1f} GiB | "
-        f"torch={torch.__version__} triton={has_triton_ce()} cce={has_cut_cross_entropy()}",
+        f"torch={torch.__version__} triton={has_triton_ce()} fused_ops={has_triton_fused_ops()} "
+        f"cce={has_cut_cross_entropy()}",
+        flush=True,
+    )
+
+    # Print FP8 layer alignment audit for looped_engram_50m
+    fp8_audit = audit_fp8_layers(build_model("looped_engram_50m", load_canon_from_tokenizer=False))
+    print(
+        f"[fp8-audit] eligible={fp8_audit['converted']} skipped={fp8_audit['skipped']} "
+        f"aligned16={fp8_audit['aligned_16']} aligned32={fp8_audit['aligned_32']}",
         flush=True,
     )
 
     parity = verify_cuda_parity(device)
     ce_micro = [] if args.skip_micro else bench_ce_micro(device)
+    fused_micro = {} if args.skip_micro else bench_fused_ops_micro(device)
     opt_micro = {} if args.skip_micro else bench_optimizer_micro(device)
 
-    print(f"\n=== 4. End-to-End looped_engram_50m Ablation (T={args.seq_len}, ds={args.deep_supervision}) ===", flush=True)
+    print(f"\n=== 5. End-to-End looped_engram_50m Ablation (T={args.seq_len}, ds={args.deep_supervision}) ===", flush=True)
     cce_fallback = "cce_torch_compile" if has_cut_cross_entropy() else "chunked"
 
+    # (name, bs, seq_len, ce_backend, cs, ckpt, compile_mode, fused_ops, cudagraphs, fp8_recipe, batched_opt)
     configs = [
-        ("0_eager_bs16_cce",       16, cce_fallback, 16384, "none", "eager",                    False, False),
-        ("1_compile_bs16_cce",     16, cce_fallback, 16384, "none", "default",                  False, False),
-        ("2_triton_ce_bs16",       16, "triton",     16384, "none", "default",                  False, False),
-        ("3_batched_muon_bs16",    16, "triton",     16384, "none", "default",                  False, True),
-        ("4_bs32_no_ckpt",         32, "triton",     16384, "none", "default",                  False, True),
-        ("5_mlp_ckpt_bs32",        32, "triton",     16384, "mlp",  "default",                  False, True),
-        ("6_mlp_ckpt_bs64",        64, "triton",     16384, "mlp",  "default",                  False, True),
-        ("7_max_autotune_bs32",    32, "triton",     16384, "mlp",  "max-autotune-no-cudagraphs", False, True),
-        ("8_fp8_tensorwise_bs32",  32, "triton",     16384, "mlp",  "max-autotune-no-cudagraphs", True,  True),
+        ("0_eager_bs16_cce",         16, args.seq_len, cce_fallback, 16384, "none", "eager",                      False, False, "",           False),
+        ("1_triton_ce_bs16",         16, args.seq_len, "triton",     16384, "none", "default",                    False, False, "",           True),
+        ("2_bs32_no_ckpt_inductor",  32, args.seq_len, "triton",     16384, "none", "default",                    False, False, "",           True),
+        ("3_mlp_ckpt_bs32_inductor", 32, args.seq_len, "triton",     16384, "mlp",  "max-autotune-no-cudagraphs", False, False, "",           True),
+        ("4_fused_triton_ops_bs32",  32, args.seq_len, "triton",     16384, "mlp",  "max-autotune-no-cudagraphs", True,  False, "",           True),
+        ("5_cudagraphs_bf16_bs32",   32, args.seq_len, "triton",     16384, "mlp",  "max-autotune-no-cudagraphs", True,  True,  "",           True),
+        ("6_reduce_overhead_bs32",   32, args.seq_len, "triton",     16384, "mlp",  "reduce-overhead",            True,  False, "",           True),
+        ("7_fp8_tensorwise_bs32",    32, args.seq_len, "triton",     16384, "mlp",  "max-autotune-no-cudagraphs", True,  False, "tensorwise", True),
+        ("8_fp8_tw_cudagraphs_bs32", 32, args.seq_len, "triton",     16384, "mlp",  "max-autotune-no-cudagraphs", True,  True,  "tensorwise", True),
+        ("9_fp8_rowwise_cg_bs32",    32, args.seq_len, "triton",     16384, "mlp",  "max-autotune-no-cudagraphs", True,  True,  "rowwise",    True),
+        ("10_fp8_tw_cg_bs64",        64, args.seq_len, "triton",     16384, "mlp",  "max-autotune-no-cudagraphs", True,  True,  "tensorwise", True),
+        ("11_seq512_warmup_fp8",    128, 512,          "triton",     16384, "mlp",  "max-autotune-no-cudagraphs", True,  True,  "tensorwise", True),
     ]
 
     ablation_rows: list[AblationRow] = []
     header = (
-        f"{'config':24s} | {'st':3s} | {'bs':2s} | {'fwd':6s} | {'bwd':6s} | {'opt':5s} | "
+        f"{'config':25s} | {'st':3s} | {'bs':3s} | {'seq':4s} | {'fwd':6s} | {'bwd':6s} | {'opt':5s} | "
         f"{'tot':6s} | {'tok/s':8s} | {'MFU32':5s} | {'VRAM':6s}"
     )
     print(header, flush=True)
     print("-" * len(header), flush=True)
 
-    for cname, bs, ce_b, cs, ckpt, cmode, use_fp8, batched_opt in configs:
+    for cname, bs, sl, ce_b, cs, ckpt, cmode, f_ops, use_cg, fp8_rec, batched_opt in configs:
         r = _run_e2e_config(
             name=cname,
             device=device,
             batch_size=bs,
-            seq_len=args.seq_len,
+            seq_len=sl,
             ce_backend=ce_b,
             ce_chunk_size=cs,
             ckpt_mode=ckpt,
             compile_mode=cmode,
-            use_fp8=use_fp8,
+            use_fused_ops=f_ops,
+            use_cudagraphs=use_cg,
+            fp8_recipe=fp8_rec,
             batched_opt=batched_opt,
             deep_supervision=args.deep_supervision,
             warmup=args.warmup,
@@ -477,18 +770,20 @@ def main() -> None:
         ablation_rows.append(r)
         if r.status == "ok":
             print(
-                f"{r.name:24s} | {r.status:3s} | {r.batch_size:2d} | {r.fwd_ms:6.1f} | {r.bwd_ms:6.1f} | "
+                f"{r.name:25s} | {r.status:3s} | {r.batch_size:3d} | {r.seq_len:4d} | {r.fwd_ms:6.1f} | {r.bwd_ms:6.1f} | "
                 f"{r.opt_ms:5.1f} | {r.total_ms:6.1f} | {r.tok_s/1e3:6.1f}k | {r.mfu_fp32acc_pct:4.1f}% | {r.peak_vram_gib:5.2f}G",
                 flush=True,
             )
         else:
-            print(f"{r.name:24s} | {r.status:3s} | {r.batch_size:2d} | {r.note}", flush=True)
+            print(f"{r.name:25s} | {r.status:3s} | {r.batch_size:3d} | {r.seq_len:4d} | {r.note}", flush=True)
 
     if args.json_out:
         payload = {
             "gpu": props.name,
+            "fp8_audit": {k: v for k, v in fp8_audit.items() if k not in ("selected_layers", "skipped_layers")},
             "parity": parity,
             "ce_micro": ce_micro,
+            "fused_ops_micro": fused_micro,
             "opt_micro": opt_micro,
             "ablation": [asdict(r) for r in ablation_rows],
         }
