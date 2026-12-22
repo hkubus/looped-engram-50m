@@ -429,7 +429,7 @@ def train_kd(
     )
     if use_cuda and not args.no_compile:
         torch._dynamo.config.cache_size_limit = max(
-            torch._dynamo.config.cache_size_limit, 16
+            torch._dynamo.config.cache_size_limit, 32
         )
         student = torch.compile(student, mode=args.compile_mode)
 
@@ -488,7 +488,7 @@ def train_kd(
 
     metrics_path = out_dir / "metrics_kd.jsonl"
     raw_student = unwrap_model(student)
-    loss_history_tensors: list[torch.Tensor] = []
+    loss_history: list[float] = []
     prefetcher = CUDAStreamPrefetcher(train_stream, device=device, enabled=use_cuda)
 
     print(
@@ -587,12 +587,12 @@ def train_kd(
 
             tokens_seen += tokens_per_step
             tokens_since_log += tokens_per_step
-            loss_history_tensors.append(accum_loss)
 
             if step % args.log_every == 0 or step == start_step + 1 or step == total_steps:
                 loss_val = float(accum_loss.item())
                 kl_val = float(accum_kl.item())
                 ce_val = float(accum_ce.item())
+                loss_history.append(loss_val)
                 dt = max(1e-6, time.perf_counter() - t_log)
                 tok_s = tokens_since_log / dt
                 cur_lr = optimizer.param_groups[0]["lr"]
@@ -689,7 +689,7 @@ def train_kd(
         "final_checkpoint": str(final_ckpt),
         "steps": total_steps,
         "tokens_seen": tokens_seen,
-        "loss_history": [float(t.item()) for t in loss_history_tensors],
+        "loss_history": loss_history,
         "last_val_ppl": last_val_ppl,
     }
 

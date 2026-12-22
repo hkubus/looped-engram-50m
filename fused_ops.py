@@ -311,7 +311,7 @@ if HAS_TRITON:
                         + h * D
                         + d_offs[None, :]
                     )
-                    tl.store(dqkv_ptrs, dv, mask=n_mask[:, None])
+                    tl.store(dqkv_ptrs, dv.to(DQKV_ptr.dtype.element_ty), mask=n_mask[:, None])
 
     @triton.jit
     def _swiglu_fwd_kernel(
@@ -729,9 +729,15 @@ def _qkv_qk_norm_rope_bwd_op(
 
     if N == 0:
         return (
-            torch.zeros_like(qkv) if needs_dqkv else torch.empty((0,), dtype=qkv.dtype, device=device),
-            torch.zeros_like(q_weight) if needs_dqw else torch.empty((0,), dtype=q_weight.dtype, device=device),
-            torch.zeros_like(k_weight) if needs_dkw else torch.empty((0,), dtype=k_weight.dtype, device=device),
+            torch.zeros_like(qkv, memory_format=torch.contiguous_format)
+            if needs_dqkv
+            else torch.empty((0,), dtype=qkv.dtype, device=device),
+            torch.zeros_like(q_weight, memory_format=torch.contiguous_format)
+            if needs_dqw
+            else torch.empty((0,), dtype=q_weight.dtype, device=device),
+            torch.zeros_like(k_weight, memory_format=torch.contiguous_format)
+            if needs_dkw
+            else torch.empty((0,), dtype=k_weight.dtype, device=device),
         )
 
     qkv_c = qkv.contiguous()
@@ -824,9 +830,15 @@ def _qkv_qk_norm_rope_bwd_fake(
     needs_dkw: bool,
 ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     return (
-        torch.empty_like(qkv) if needs_dqkv else torch.empty((0,), dtype=qkv.dtype, device=qkv.device),
-        torch.empty_like(q_weight) if needs_dqw else torch.empty((0,), dtype=q_weight.dtype, device=q_weight.device),
-        torch.empty_like(k_weight) if needs_dkw else torch.empty((0,), dtype=k_weight.dtype, device=k_weight.device),
+        torch.empty_like(qkv, memory_format=torch.contiguous_format)
+        if needs_dqkv
+        else torch.empty((0,), dtype=qkv.dtype, device=qkv.device),
+        torch.empty_like(q_weight, memory_format=torch.contiguous_format)
+        if needs_dqw
+        else torch.empty((0,), dtype=q_weight.dtype, device=q_weight.device),
+        torch.empty_like(k_weight, memory_format=torch.contiguous_format)
+        if needs_dkw
+        else torch.empty((0,), dtype=k_weight.dtype, device=k_weight.device),
     )
 
 
@@ -844,6 +856,15 @@ def _qkv_backward(ctx, dq, dk, dv, _grad_qr, _grad_kr):
     needs_dqkv = bool(ctx.needs_input_grad[0])
     needs_dqw = bool(ctx.needs_input_grad[1])
     needs_dkw = bool(ctx.needs_input_grad[2])
+    if (dq is None and dk is None and dv is None) or not (needs_dqkv or needs_dqw or needs_dkw):
+        return (None,) * 9
+    B, T, _ = qkv.shape
+    if dq is None:
+        dq = torch.zeros((B, T, ctx.n_heads, ctx.head_dim), dtype=qkv.dtype, device=qkv.device)
+    if dk is None:
+        dk = torch.zeros((B, T, ctx.n_kv_heads, ctx.head_dim), dtype=qkv.dtype, device=qkv.device)
+    if dv is None:
+        dv = torch.zeros((B, T, ctx.n_kv_heads, ctx.head_dim), dtype=qkv.dtype, device=qkv.device)
     dqkv, dq_w, dk_w = _qkv_qk_norm_rope_bwd_op(
         dq,
         dk,
@@ -905,7 +926,7 @@ def fused_qkv_qk_norm_rope(
 def _fused_swiglu_fwd_op(gate_up: torch.Tensor) -> torch.Tensor:
     if (not HAS_TRITON) or (not gate_up.is_cuda):
         gate, up = gate_up.chunk(2, dim=-1)
-        return (F.silu(gate.float()) * up.float()).to(dtype=gate_up.dtype)
+        return (F.silu(gate.float()) * up.float()).to(dtype=gate_up.dtype).contiguous()
 
     orig_shape = gate_up.shape[:-1]
     d_ff = gate_up.shape[-1] // 2
@@ -945,7 +966,7 @@ def _fused_swiglu_bwd_op(dy: torch.Tensor, gate_up: torch.Tensor) -> torch.Tenso
         sig = torch.sigmoid(g)
         d_up = dy_f * (g * sig)
         d_gate = dy_f * u * (sig * (1.0 + g * (1.0 - sig)))
-        return torch.cat((d_gate, d_up), dim=-1).to(dtype=gate_up.dtype)
+        return torch.cat((d_gate, d_up), dim=-1).to(dtype=gate_up.dtype).contiguous()
 
     orig_shape = gate_up.shape
     d_ff = orig_shape[-1] // 2
@@ -974,7 +995,7 @@ def _fused_swiglu_bwd_op(dy: torch.Tensor, gate_up: torch.Tensor) -> torch.Tenso
 
 @_fused_swiglu_bwd_op.register_fake
 def _fused_swiglu_bwd_fake(dy: torch.Tensor, gate_up: torch.Tensor) -> torch.Tensor:
-    return torch.empty_like(gate_up)
+    return torch.empty_like(gate_up, memory_format=torch.contiguous_format)
 
 
 def _swiglu_setup_context(ctx, inputs, output):
@@ -1104,8 +1125,8 @@ def _fused_add_rms_norm_fwd_fake(
     eps: float,
 ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     return (
-        torch.empty_like(x),
-        torch.empty_like(x),
+        torch.empty_like(x, memory_format=torch.contiguous_format),
+        torch.empty_like(x, memory_format=torch.contiguous_format),
         torch.empty(x.shape[:-1], dtype=torch.float32, device=x.device),
     )
 
@@ -1137,8 +1158,12 @@ def _fused_add_rms_norm_bwd_op(
 
     if N == 0:
         return (
-            torch.zeros_like(h_out) if needs_dh else torch.empty((0,), dtype=h_out.dtype, device=device),
-            torch.zeros_like(weight) if needs_dw else torch.empty((0,), dtype=weight.dtype, device=device),
+            torch.zeros_like(h_out, memory_format=torch.contiguous_format)
+            if needs_dh
+            else torch.empty((0,), dtype=h_out.dtype, device=device),
+            torch.zeros_like(weight, memory_format=torch.contiguous_format)
+            if needs_dw
+            else torch.empty((0,), dtype=weight.dtype, device=device),
         )
 
     if has_dh_in:
@@ -1204,8 +1229,12 @@ def _fused_add_rms_norm_bwd_fake(
     needs_dw: bool,
 ) -> Tuple[torch.Tensor, torch.Tensor]:
     return (
-        torch.empty_like(h_out) if needs_dh else torch.empty((0,), dtype=h_out.dtype, device=h_out.device),
-        torch.empty_like(weight) if needs_dw else torch.empty((0,), dtype=weight.dtype, device=weight.device),
+        torch.empty_like(h_out, memory_format=torch.contiguous_format)
+        if needs_dh
+        else torch.empty((0,), dtype=h_out.dtype, device=h_out.device),
+        torch.empty_like(weight, memory_format=torch.contiguous_format)
+        if needs_dw
+        else torch.empty((0,), dtype=weight.dtype, device=weight.device),
     )
 
 
@@ -1260,6 +1289,9 @@ def fused_add_rms_norm(
     eps: float = 1e-6,
 ) -> Tuple[torch.Tensor, torch.Tensor]:
     """Fused residual add + RMSNorm: returns `(rms_norm(x + residual, weight, eps), x + residual)`."""
+    assert x.shape == residual.shape, (
+        f"fused_add_rms_norm shape mismatch: x={tuple(x.shape)} vs residual={tuple(residual.shape)}"
+    )
     if residual.dtype != x.dtype:
         residual = residual.to(dtype=x.dtype)
     y, h_out, _ = _fused_add_rms_norm_fwd_op(x, residual, weight, float(eps))

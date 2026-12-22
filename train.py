@@ -818,7 +818,7 @@ def train(args: argparse.Namespace) -> dict:
 
     if use_cuda and not args.no_compile:
         torch._dynamo.config.cache_size_limit = max(
-            torch._dynamo.config.cache_size_limit, 16
+            torch._dynamo.config.cache_size_limit, 32
         )
         model = torch.compile(model, mode=effective_compile_mode)
 

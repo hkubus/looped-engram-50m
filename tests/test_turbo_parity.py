@@ -1363,3 +1363,96 @@ def test_cuda_stream_prefetcher_cursor_and_kd_sft_turbo_cli(tmp_path: Path):
     sft_res = train_sft(sft_run_args, tokenizer=_DummyTok(), model_overrides=_TINY_CFG)
     assert sft_res["steps"] == 2
     assert (tmp_path / "sft_smoke" / "ckpt_final.pt").exists()
+
+
+def test_custom_ops_opcheck_non_contiguous_and_engram_compile():
+    """Verify torch.library.opcheck on non-contiguous inputs + torch.compile EngramGate -> fused_add_rms_norm."""
+    from fused_ops import (
+        _fused_add_rms_norm_fwd_op,
+        _fused_swiglu_fwd_op,
+        _qkv_qk_norm_rope_fwd_op,
+    )
+    from triton_ce import _triton_dual_linear_ce_fwd_op, _triton_linear_ce_fwd_op
+
+    torch.manual_seed(41)
+    # 1. Non-contiguous inputs via transpose (exact pattern produced by EngramGate.dw_conv -> transpose(1, 2))
+    x_nc = torch.randn(2, 64, 12, requires_grad=True).transpose(1, 2)  # (2, 12, 64), non-contiguous!
+    res_nc = torch.randn(2, 64, 12, requires_grad=True).transpose(1, 2)
+    w_norm = torch.ones(64, requires_grad=True)
+    assert not x_nc.is_contiguous() and not res_nc.is_contiguous()
+
+    torch.library.opcheck(
+        _fused_add_rms_norm_fwd_op,
+        (x_nc, res_nc, w_norm, 1e-6),
+        test_utils=("test_schema", "test_autograd_registration", "test_faketensor", "test_aot_dispatch_dynamic"),
+    )
+
+    # Shape-mismatch assertion guard (P1.2)
+    with pytest.raises(AssertionError, match="shape mismatch"):
+        fused_add_rms_norm(torch.randn(2, 4, 64), torch.randn(2, 5, 64), w_norm, 1e-6)
+
+    # 2. Non-contiguous fused_swiglu opcheck
+    gu_nc = torch.randn(2, 128, 8, requires_grad=True).transpose(1, 2)
+    assert not gu_nc.is_contiguous()
+    torch.library.opcheck(
+        _fused_swiglu_fwd_op,
+        (gu_nc,),
+        test_utils=("test_schema", "test_autograd_registration", "test_faketensor", "test_aot_dispatch_dynamic"),
+    )
+
+    # 3. Non-contiguous qkv_qk_norm_rope opcheck + None-grad guard (P2.2)
+    n_h, n_kv, hd = 4, 2, 16
+    qkv_nc = torch.randn(2, (n_h + 2 * n_kv) * hd, 8, requires_grad=True).transpose(1, 2)
+    qw = torch.ones(hd, requires_grad=True)
+    kw = torch.ones(hd, requires_grad=True)
+    rope = RotaryEmbedding(hd, 16)
+    cos, sin = rope(8, torch.float32)
+    assert not qkv_nc.is_contiguous()
+    torch.library.opcheck(
+        _qkv_qk_norm_rope_fwd_op,
+        (qkv_nc, qw, kw, cos, sin, n_h, n_kv, hd, 1e-6),
+        test_utils=("test_schema", "test_autograd_registration", "test_faketensor", "test_aot_dispatch_dynamic"),
+    )
+    # Only V receives gradient (dq=None, dk=None)
+    qkv_v = torch.randn(2, 8, (n_h + 2 * n_kv) * hd, requires_grad=True)
+    _, _, v_only = fused_qkv_qk_norm_rope(qkv_v, qw, kw, cos, sin, n_h, n_kv, hd, 1e-6)
+    v_only.sum().backward()
+    assert qkv_v.grad is not None and torch.isfinite(qkv_v.grad).all()
+
+    # 4. Non-contiguous triton_ce single & dual opcheck
+    x1_nc = torch.randn(16, 12, requires_grad=True).t()  # (12, 16), non-contiguous!
+    x2_nc = torch.randn(16, 12, requires_grad=True).t()
+    w_ce_nc = torch.randn(16, 32, requires_grad=True).t()  # (32, 16), non-contiguous!
+    tgt = torch.randint(0, 32, (12,))
+    assert not x1_nc.is_contiguous() and not w_ce_nc.is_contiguous()
+    torch.library.opcheck(
+        _triton_linear_ce_fwd_op,
+        (x1_nc, w_ce_nc, tgt, -100),
+        test_utils=("test_schema", "test_autograd_registration", "test_faketensor", "test_aot_dispatch_dynamic"),
+    )
+    torch.library.opcheck(
+        _triton_dual_linear_ce_fwd_op,
+        (x1_nc, x2_nc, w_ce_nc, tgt, -100),
+        test_utils=("test_schema", "test_autograd_registration", "test_faketensor", "test_aot_dispatch_dynamic"),
+    )
+
+    # 5. End-to-end torch.compile(fullgraph=True) of EngramGate -> fused_add_rms_norm (non-contiguous conv_out)
+    gate = EngramGate(engram_dim=32, dim=64, conv_kernel=4, use_fused_ops=True)
+    norm_w = nn.Parameter(torch.ones(64))
+
+    def _engram_to_add_norm(delta, residual, k_n, v):
+        conv_out, h_mid = gate.forward_with_kv_residual(delta, residual, k_n, v)
+        y_next, h_next = fused_add_rms_norm(conv_out, h_mid, norm_w, 1e-6)
+        return y_next.sum() + h_next.sum()
+
+    dynamo.reset()
+    compiled_fn = torch.compile(_engram_to_add_norm, fullgraph=True)
+    d_in = torch.randn(2, 12, 64, requires_grad=True)
+    r_in = torch.randn(2, 12, 64, requires_grad=True)
+    e_in = torch.randn(2, 12, 32)
+    kn, vv = gate.precompute_kv(e_in)
+    loss_c = compiled_fn(d_in, r_in, kn, vv)
+    loss_c.backward()
+    loss_ref = _engram_to_add_norm(d_in.detach(), r_in.detach(), kn.detach(), vv.detach())
+    assert torch.allclose(loss_c.detach(), loss_ref.detach(), atol=1e-5, rtol=1e-5)
+    assert d_in.grad is not None and r_in.grad is not None and norm_w.grad is not None

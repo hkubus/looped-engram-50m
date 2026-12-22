@@ -295,14 +295,18 @@ class TransformerBlock(nn.Module):
                 self.ffn_norm.eps,
             )
             if checkpoint_mlp and self.training:
-                ffn_out = checkpoint(self.ffn, ffn_in, use_reentrant=False)
+                ffn_out = checkpoint(
+                    self.ffn, ffn_in, use_reentrant=False, preserve_rng_state=False
+                )
             else:
                 ffn_out = self.ffn(ffn_in)
             return ffn_out, res
 
         res = res + attn_out
         if checkpoint_mlp and self.training:
-            ffn_out = checkpoint(self._ffn_residual, res, ffn_scale, use_reentrant=False)
+            ffn_out = checkpoint(
+                self._ffn_residual, res, ffn_scale, use_reentrant=False, preserve_rng_state=False
+            )
         else:
             ffn_out = self.ffn(self.ffn_norm(res, scale=ffn_scale))
         return ffn_out, res

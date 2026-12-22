@@ -1039,8 +1039,16 @@ def _tiled_online_bwd_impl(
     V, _ = weight.shape
     device = x.device
     if N == 0:
-        gx = torch.zeros_like(x) if needs_dx else torch.empty((0,), dtype=x.dtype, device=device)
-        gw = torch.zeros_like(weight) if needs_dw else torch.empty((0,), dtype=weight.dtype, device=device)
+        gx = (
+            torch.zeros_like(x, memory_format=torch.contiguous_format)
+            if needs_dx
+            else torch.empty((0,), dtype=x.dtype, device=device)
+        )
+        gw = (
+            torch.zeros_like(weight, memory_format=torch.contiguous_format)
+            if needs_dw
+            else torch.empty((0,), dtype=weight.dtype, device=device)
+        )
         return gx, gw
 
     mm_dtype = _matmul_dtype(x, weight)
@@ -1055,7 +1063,7 @@ def _tiled_online_bwd_impl(
     scale = grad_output.float() / denom
 
     if needs_dx:
-        dx = torch.empty_like(x)
+        dx = torch.empty_like(x, memory_format=torch.contiguous_format)
         w_target = w_mm[safe_t].float()
         for n0 in range(0, N, block_n):
             n1 = min(n0 + block_n, N)
@@ -1093,7 +1101,9 @@ def _tiled_online_bwd_impl(
 
         neg_scale = -(scale * valid.to(torch.float32))
         dw_fp32.index_add_(0, safe_t, x_mm.float() * neg_scale.unsqueeze(-1))
-        dw = dw_fp32 if weight.dtype == torch.float32 else dw_fp32.to(weight.dtype)
+        dw = (
+            dw_fp32 if weight.dtype == torch.float32 else dw_fp32.to(weight.dtype)
+        ).contiguous()
     else:
         dw = torch.empty((0,), dtype=weight.dtype, device=device)
 
@@ -1142,9 +1152,15 @@ def _tiled_dual_online_bwd_impl(
     device = x1.device
     if N == 0:
         return (
-            torch.zeros_like(x1) if needs_dx1 else torch.empty((0,), dtype=x1.dtype, device=device),
-            torch.zeros_like(x2) if needs_dx2 else torch.empty((0,), dtype=x2.dtype, device=device),
-            torch.zeros_like(weight) if needs_dw else torch.empty((0,), dtype=weight.dtype, device=device),
+            torch.zeros_like(x1, memory_format=torch.contiguous_format)
+            if needs_dx1
+            else torch.empty((0,), dtype=x1.dtype, device=device),
+            torch.zeros_like(x2, memory_format=torch.contiguous_format)
+            if needs_dx2
+            else torch.empty((0,), dtype=x2.dtype, device=device),
+            torch.zeros_like(weight, memory_format=torch.contiguous_format)
+            if needs_dw
+            else torch.empty((0,), dtype=weight.dtype, device=device),
         )
 
     dx1, _ = _tiled_online_bwd_impl(
@@ -1300,8 +1316,16 @@ def _triton_linear_ce_bwd_op(
     V, _ = weight.shape
     device = x.device
     if N == 0:
-        gx = torch.zeros_like(x) if needs_dx else torch.empty((0,), dtype=x.dtype, device=device)
-        gw = torch.zeros_like(weight) if needs_dw else torch.empty((0,), dtype=weight.dtype, device=device)
+        gx = (
+            torch.zeros_like(x, memory_format=torch.contiguous_format)
+            if needs_dx
+            else torch.empty((0,), dtype=x.dtype, device=device)
+        )
+        gw = (
+            torch.zeros_like(weight, memory_format=torch.contiguous_format)
+            if needs_dw
+            else torch.empty((0,), dtype=weight.dtype, device=device)
+        )
         return gx, gw
 
     mm_dtype = _matmul_dtype(x, weight)
@@ -1322,7 +1346,7 @@ def _triton_linear_ce_bwd_op(
     scale_buf = (grad_output.float() / denom).reshape(1).contiguous()
 
     if needs_dx:
-        dx = torch.empty_like(x).contiguous()
+        dx = torch.empty_like(x, memory_format=torch.contiguous_format)
         grid_n = lambda meta: (triton.cdiv(N, meta["BLOCK_N"]),)
         _linear_ce_dx_kernel[grid_n](
             x_mm,
@@ -1380,7 +1404,9 @@ def _triton_linear_ce_bwd_op(
         safe_t = torch.where(valid_mask, t_c, torch.zeros_like(t_c))
         neg_scale = -(scale_buf[0] * valid_mask.to(torch.float32))
         dw_fp32.index_add_(0, safe_t, x_mm.float() * neg_scale.unsqueeze(-1))
-        dw = dw_fp32 if weight.dtype == torch.float32 else dw_fp32.to(weight.dtype)
+        dw = (
+            dw_fp32 if weight.dtype == torch.float32 else dw_fp32.to(weight.dtype)
+        ).contiguous()
     else:
         dw = torch.empty((0,), dtype=weight.dtype, device=device)
 
@@ -1399,8 +1425,16 @@ def _triton_linear_ce_bwd_fake(
     needs_dx: bool,
     needs_dw: bool,
 ) -> Tuple[torch.Tensor, torch.Tensor]:
-    dx = torch.empty_like(x) if needs_dx else torch.empty((0,), dtype=x.dtype, device=x.device)
-    dw = torch.empty_like(weight) if needs_dw else torch.empty((0,), dtype=weight.dtype, device=weight.device)
+    dx = (
+        torch.empty_like(x, memory_format=torch.contiguous_format)
+        if needs_dx
+        else torch.empty((0,), dtype=x.dtype, device=x.device)
+    )
+    dw = (
+        torch.empty_like(weight, memory_format=torch.contiguous_format)
+        if needs_dw
+        else torch.empty((0,), dtype=weight.dtype, device=weight.device)
+    )
     return dx, dw
 
 
@@ -1585,9 +1619,15 @@ def _triton_dual_linear_ce_bwd_op(
     device = x1.device
     if N == 0:
         return (
-            torch.zeros_like(x1) if needs_dx1 else torch.empty((0,), dtype=x1.dtype, device=device),
-            torch.zeros_like(x2) if needs_dx2 else torch.empty((0,), dtype=x2.dtype, device=device),
-            torch.zeros_like(weight) if needs_dw else torch.empty((0,), dtype=weight.dtype, device=device),
+            torch.zeros_like(x1, memory_format=torch.contiguous_format)
+            if needs_dx1
+            else torch.empty((0,), dtype=x1.dtype, device=device),
+            torch.zeros_like(x2, memory_format=torch.contiguous_format)
+            if needs_dx2
+            else torch.empty((0,), dtype=x2.dtype, device=device),
+            torch.zeros_like(weight, memory_format=torch.contiguous_format)
+            if needs_dw
+            else torch.empty((0,), dtype=weight.dtype, device=device),
         )
 
     mm_dtype = _matmul_dtype(x1, weight)
@@ -1610,8 +1650,8 @@ def _triton_dual_linear_ce_bwd_op(
     scale2_buf = (grad_loss2.float() / denom).reshape(1).contiguous()
 
     if needs_dx1 and needs_dx2:
-        dx1 = torch.empty_like(x1).contiguous()
-        dx2 = torch.empty_like(x2).contiguous()
+        dx1 = torch.empty_like(x1, memory_format=torch.contiguous_format)
+        dx2 = torch.empty_like(x2, memory_format=torch.contiguous_format)
         grid_n = lambda meta: (triton.cdiv(N, meta["BLOCK_N"]),)
         _dual_linear_ce_dx_kernel[grid_n](
             x1_mm,
@@ -1725,9 +1765,15 @@ def _triton_dual_linear_ce_bwd_fake(
     needs_dw: bool,
 ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     return (
-        torch.empty_like(x1) if needs_dx1 else torch.empty((0,), dtype=x1.dtype, device=x1.device),
-        torch.empty_like(x2) if needs_dx2 else torch.empty((0,), dtype=x2.dtype, device=x2.device),
-        torch.empty_like(weight) if needs_dw else torch.empty((0,), dtype=weight.dtype, device=weight.device),
+        torch.empty_like(x1, memory_format=torch.contiguous_format)
+        if needs_dx1
+        else torch.empty((0,), dtype=x1.dtype, device=x1.device),
+        torch.empty_like(x2, memory_format=torch.contiguous_format)
+        if needs_dx2
+        else torch.empty((0,), dtype=x2.dtype, device=x2.device),
+        torch.empty_like(weight, memory_format=torch.contiguous_format)
+        if needs_dw
+        else torch.empty((0,), dtype=weight.dtype, device=weight.device),
     )
 
 

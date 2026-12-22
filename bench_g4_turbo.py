@@ -619,7 +619,7 @@ def _run_e2e_config(
 
         use_inductor_cg = (not use_cudagraphs) and eff_compile in ("reduce-overhead", "max-autotune")
         if eff_compile != "eager":
-            torch._dynamo.config.cache_size_limit = max(torch._dynamo.config.cache_size_limit, 16)
+            torch._dynamo.config.cache_size_limit = max(torch._dynamo.config.cache_size_limit, 32)
             model = torch.compile(model, mode=eff_compile)
 
         model.train()
@@ -645,8 +645,8 @@ def _run_e2e_config(
                 return ((step_idx // 4) % (cfg.default_num_loops - 1)) if (step_idx % 4 == 0) else -1
             return -1
 
-        # Warmup: ensure all stochastic exits warm up & capture before timing
-        eff_warmup = max(warmup, 16 if (use_cudagraphs and deep_supervision == "stochastic") else warmup)
+        # Warmup: ensure all stochastic exits (aux=-1, 0, 1, 2) warm up & capture before timing
+        eff_warmup = max(warmup, 36 if (use_cudagraphs and deep_supervision == "stochastic") else warmup)
         for i in range(eff_warmup):
             if cg_runner is not None:
                 cg_runner.ensure_static_grads()
