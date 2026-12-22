@@ -1,0 +1,979 @@
+"""Fast reasoning benchmark evaluator for 50M looped/engram models and HF baselines.
+
+Supports head-to-head comparison across:
+  - SVAMP (ChilleD/SVAMP, test split, numeric exact match)
+  - GSM8K (openai/gsm8k main, test split, numeric exact match)
+  - BBH-lite (lukaemon/bbh):
+      * bbh_bool   (boolean_expressions, True/False)
+      * bbh_nav    (navigate, Yes/No)
+      * bbh_track3 (tracking_shuffled_objects_three_objects, (A)/(B)/(C) or option text)
+
+Features:
+  - Local `--checkpoint` evaluation across multiple loop counts (e.g. `--num-loops 4,6,8`)
+    with `<think>...</think>` generation capped by `--max-think-tokens`.
+  - Batched HuggingFace `--hf-model` baseline evaluation (e.g. google/gemma-3-270m-it,
+    Qwen/Qwen2.5-0.5B-Instruct).
+  - Offline JSON bundle caching via `--cache-dir` (download once, reuse offline on Colab G4).
+  - `--dry-run` mode to verify dataset loading and prompt formatting without running a model.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import random
+import re
+import time
+from collections import defaultdict
+from contextlib import nullcontext
+from dataclasses import dataclass, field
+from decimal import Decimal, InvalidOperation
+from pathlib import Path
+from typing import Any, Optional
+
+import torch
+
+from config import QWEN_EOT_TOKEN_ID, QWEN_IM_END_TOKEN_ID, QWEN_IM_START_TOKEN_ID
+from eval_mc import load_model_from_checkpoint
+from model import count_parameters
+from tokenizer_utils import load_qwen_tokenizer
+
+
+ALL_TASKS = ("svamp", "gsm8k", "bbh_bool", "bbh_nav", "bbh_track3")
+
+BBH_SUBSETS = {
+    "bbh_bool": "boolean_expressions",
+    "bbh_nav": "navigate",
+    "bbh_track3": "tracking_shuffled_objects_three_objects",
+}
+
+SPECIAL_END_TOKENS = (
+    "<|im_end|>",
+    "<|endoftext|>",
+    "<end_of_turn>",
+    "<eos>",
+    "</s>",
+    "<|end|>",
+    "<|eot_id|>",
+)
+
+
+@dataclass
+class ReasoningItem:
+    task: str
+    item_id: str
+    prompt: str
+    target: str
+    options: dict[str, str] = field(default_factory=dict)
+
+
+# ---------------------------------------------------------------------------
+# Answer extraction & normalization
+# ---------------------------------------------------------------------------
+
+
+def strip_thinking(text: str) -> str:
+    """Strip <think>...</think> reasoning blocks and trailing special tokens."""
+    if not text:
+        return ""
+
+    # If a closing </think> tag exists, keep only content after the last one.
+    close_matches = list(re.finditer(r"</think>", text, flags=re.IGNORECASE))
+    if close_matches:
+        cleaned = text[close_matches[-1].end() :]
+    elif re.search(r"<think>", text, flags=re.IGNORECASE):
+        # Unclosed <think> block: model never produced a final answer.
+        return ""
+    else:
+        cleaned = text
+
+    for tok in SPECIAL_END_TOKENS:
+        cleaned = cleaned.replace(tok, "")
+    return cleaned.strip()
+
+
+def _extract_last_boxed(text: str) -> Optional[str]:
+    """Extract the content of the last \\boxed{...} expression (handles simple nesting)."""
+    marker = "\\boxed{"
+    idx = text.rfind(marker)
+    if idx == -1:
+        return None
+    start = idx + len(marker)
+    depth = 1
+    pos = start
+    while pos < len(text) and depth > 0:
+        ch = text[pos]
+        if ch == "{":
+            depth += 1
+        elif ch == "}":
+            depth -= 1
+        pos += 1
+    if depth != 0:
+        return None
+    return text[start : pos - 1].strip()
+
+
+def normalize_number(raw: str) -> Optional[str]:
+    """Normalize a numeric string (commas, $, trailing .0) into canonical Decimal string."""
+    if raw is None:
+        return None
+    s = str(raw).strip()
+    if not s:
+        return None
+    s = s.replace(",", "").replace("$", "").replace("€", "").replace("£", "").replace(" ", "")
+    s = s.strip("\"'()[]{}")
+    if s.endswith("%"):
+        s = s[:-1]
+    if s.endswith("."):
+        s = s[:-1]
+    if not s:
+        return None
+    try:
+        val = Decimal(s)
+    except InvalidOperation:
+        return None
+    if not val.is_finite():
+        return None
+    if val == 0:
+        return "0"
+    if val == val.to_integral_value():
+        return str(int(val))
+    # Remove trailing fractional zeros without switching to scientific notation.
+    normalized = format(val.normalize(), "f")
+    if "." in normalized:
+        normalized = normalized.rstrip("0").rstrip(".")
+    return normalized or "0"
+
+
+_NUM_RE = re.compile(r"[-+]?(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?")
+
+
+def _last_number_in(text: str) -> Optional[str]:
+    matches = _NUM_RE.findall(text)
+    if not matches:
+        return None
+    return normalize_number(matches[-1])
+
+
+def extract_numeric_answer(text: str) -> Optional[str]:
+    """Extract and normalize a final numeric answer for SVAMP / GSM8K."""
+    cleaned = strip_thinking(text)
+    if not cleaned:
+        return None
+
+    # 1. Explicit `#### <answer>` (take the last occurrence).
+    hash_matches = re.findall(r"####\s*([^\n]+)", cleaned)
+    if hash_matches:
+        num = _last_number_in(hash_matches[-1])
+        if num is not None:
+            return num
+
+    # 2. Explicit `\boxed{...}`.
+    boxed = _extract_last_boxed(cleaned)
+    if boxed is not None:
+        num = _last_number_in(boxed)
+        if num is not None:
+            return num
+
+    # 3. Last non-empty line if it contains a number.
+    lines = [ln.strip() for ln in cleaned.splitlines() if ln.strip()]
+    for line in reversed(lines):
+        ans_m = re.findall(
+            r"(?:final\s+answer|the\s+answer|answer)\s*(?:is|:)\s*([^\n]+)",
+            line,
+            flags=re.IGNORECASE,
+        )
+        if ans_m:
+            num = _last_number_in(ans_m[-1])
+            if num is not None:
+                return num
+        num = _last_number_in(line)
+        if num is not None:
+            return num
+
+    return _last_number_in(cleaned)
+
+
+def extract_bool_answer(text: str) -> Optional[str]:
+    """Extract `True` or `False` from cleaned output."""
+    cleaned = strip_thinking(text)
+    if not cleaned:
+        return None
+
+    boxed = _extract_last_boxed(cleaned)
+    if boxed is not None:
+        m = re.findall(r"\b(true|false)\b", boxed, flags=re.IGNORECASE)
+        if m:
+            return m[-1].capitalize()
+
+    matches = re.findall(r"\b(true|false)\b", cleaned, flags=re.IGNORECASE)
+    if not matches:
+        return None
+    return matches[-1].capitalize()
+
+
+def extract_yes_no_answer(text: str) -> Optional[str]:
+    """Extract `Yes` or `No` from cleaned output."""
+    cleaned = strip_thinking(text)
+    if not cleaned:
+        return None
+
+    boxed = _extract_last_boxed(cleaned)
+    if boxed is not None:
+        m = re.findall(r"\b(yes|no)\b", boxed, flags=re.IGNORECASE)
+        if m:
+            return m[-1].capitalize()
+
+    matches = re.findall(r"\b(yes|no)\b", cleaned, flags=re.IGNORECASE)
+    if not matches:
+        return None
+    return matches[-1].capitalize()
+
+
+def extract_bbh_choice_answer(
+    text: str, options: Optional[dict[str, str]] = None
+) -> Optional[str]:
+    """Extract `(A)`, `(B)`, or `(C)` (or matched option text) from cleaned output."""
+    cleaned = strip_thinking(text)
+    if not cleaned:
+        return None
+
+    # 1. \boxed{(A)} or \boxed{A} or \boxed{option text}
+    boxed = _extract_last_boxed(cleaned)
+    if boxed is not None:
+        m = re.search(r"^\s*\(?([ABCabc])\)?\s*\.?\s*$", boxed)
+        if m:
+            return f"({m.group(1).upper()})"
+        m = re.findall(r"\(([ABCabc])\)", boxed)
+        if m:
+            return f"({m[-1].upper()})"
+        if options:
+            b_low = boxed.strip().lower().rstrip(".")
+            for letter, opt_text in options.items():
+                if b_low == opt_text.strip().lower().rstrip("."):
+                    return f"({letter.upper()})"
+
+    # 2. Explicit `(A)` / `(B)` / `(C)` anywhere (take last).
+    paren_matches = re.findall(r"\(([ABCabc])\)", cleaned)
+    if paren_matches:
+        return f"({paren_matches[-1].upper()})"
+
+    # 3. `answer is A` / standalone line `A` / `A.` / `A)`.
+    lines = [ln.strip() for ln in cleaned.splitlines() if ln.strip()]
+    for line in reversed(lines):
+        m = re.match(r"^\s*(?:answer|option|choice)?\s*(?:is|:)?\s*\(?([ABCabc])\)?\s*\.?\s*$", line, re.IGNORECASE)
+        if m:
+            return f"({m.group(1).upper()})"
+        m_tail = re.findall(
+            r"(?:final\s+answer|the\s+answer|answer|option)\s*(?:is|:)\s*\(?([ABCabc])\)?(?:\b|$)",
+            line,
+            flags=re.IGNORECASE,
+        )
+        if m_tail:
+            return f"({m_tail[-1].upper()})"
+
+    # 4. Option text match (prefer last-occurring exact match).
+    if options:
+        best_pos = -1
+        best_letter: Optional[str] = None
+        for letter, opt_text in options.items():
+            opt = opt_text.strip()
+            if not opt:
+                continue
+            pat = re.compile(rf"(?<!\w){re.escape(opt)}(?!\w)", flags=re.IGNORECASE)
+            matches = list(pat.finditer(cleaned))
+            if matches:
+                pos = matches[-1].end()
+                if pos > best_pos:
+                    best_pos = pos
+                    best_letter = letter.upper()
+        if best_letter is not None:
+            return f"({best_letter})"
+
+    return None
+
+
+def extract_answer(
+    task: str, text: str, options: Optional[dict[str, str]] = None
+) -> Optional[str]:
+    """Dispatch answer extraction by task name."""
+    if task in ("svamp", "gsm8k"):
+        return extract_numeric_answer(text)
+    if task == "bbh_bool":
+        return extract_bool_answer(text)
+    if task == "bbh_nav":
+        return extract_yes_no_answer(text)
+    if task == "bbh_track3":
+        return extract_bbh_choice_answer(text, options=options)
+    raise ValueError(f"Unknown task {task!r}")
+
+
+def is_correct(
+    task: str, prediction: Optional[str], target: str
+) -> bool:
+    if prediction is None:
+        return False
+    if task in ("svamp", "gsm8k"):
+        pred_n = normalize_number(prediction)
+        tgt_n = normalize_number(target)
+        return pred_n is not None and tgt_n is not None and pred_n == tgt_n
+    return prediction.strip().lower() == target.strip().lower()
+
+
+# ---------------------------------------------------------------------------
+# Dataset loading, prompt formatting, and offline caching
+# ---------------------------------------------------------------------------
+
+
+def parse_bbh_options(text: str) -> dict[str, str]:
+    """Extract `{"A": "...", "B": "...", "C": "..."}` from a BBH Options block."""
+    options: dict[str, str] = {}
+    for line in text.splitlines():
+        m = re.match(r"^\s*\(([A-Z])\)\s+(.+?)\s*$", line)
+        if m:
+            options[m.group(1).upper()] = m.group(2).strip()
+    return options
+
+
+def format_task_prompt(task: str, raw_question: str) -> str:
+    q = raw_question.strip()
+    if task in ("svamp", "gsm8k"):
+        return f"{q}\nProvide the final numeric answer on the last line after '#### '."
+    if task == "bbh_bool":
+        return (
+            "Evaluate the following boolean expression. "
+            "Respond with True or False on the last line.\n\n"
+            f"{q}"
+        )
+    if task == "bbh_nav":
+        return f"{q}\nRespond with Yes or No on the last line."
+    if task == "bbh_track3":
+        return (
+            f"{q}\n"
+            "Respond with only the correct option letter, e.g. (A), (B), or (C), on the last line."
+        )
+    raise ValueError(f"Unknown task {task!r}")
+
+
+def _parse_task_list(tasks_arg: str) -> list[str]:
+    if not tasks_arg or tasks_arg.strip().lower() == "all":
+        return list(ALL_TASKS)
+    out = [t.strip() for t in tasks_arg.split(",") if t.strip()]
+    for t in out:
+        if t not in ALL_TASKS:
+            raise ValueError(f"Unknown task {t!r}. Expected one of: {', '.join(ALL_TASKS)}")
+    return out
+
+
+def _download_task_full(task: str) -> list[ReasoningItem]:
+    from datasets import load_dataset
+
+    items: list[ReasoningItem] = []
+    if task == "svamp":
+        ds = load_dataset("ChilleD/SVAMP", split="test")
+        for idx, row in enumerate(ds):
+            q = str(row.get("question_concat") or f"{row['Body']} {row['Question']}").strip()
+            ans = normalize_number(str(row["Answer"]))
+            if ans is None:
+                continue
+            items.append(
+                ReasoningItem(
+                    task=task,
+                    item_id=str(row.get("ID", f"svamp-{idx}")),
+                    prompt=format_task_prompt(task, q),
+                    target=ans,
+                )
+            )
+    elif task == "gsm8k":
+        ds = load_dataset("openai/gsm8k", "main", split="test")
+        for idx, row in enumerate(ds):
+            q = str(row["question"]).strip()
+            ans = extract_numeric_answer(str(row["answer"]))
+            if ans is None:
+                continue
+            items.append(
+                ReasoningItem(
+                    task=task,
+                    item_id=f"gsm8k-{idx}",
+                    prompt=format_task_prompt(task, q),
+                    target=ans,
+                )
+            )
+    elif task in BBH_SUBSETS:
+        ds = load_dataset("lukaemon/bbh", BBH_SUBSETS[task], split="test")
+        for idx, row in enumerate(ds):
+            q = str(row["input"]).strip()
+            tgt = str(row["target"]).strip()
+            opts = parse_bbh_options(q) if task == "bbh_track3" else {}
+            items.append(
+                ReasoningItem(
+                    task=task,
+                    item_id=f"{task}-{idx}",
+                    prompt=format_task_prompt(task, q),
+                    target=tgt,
+                    options=opts,
+                )
+            )
+    else:
+        raise ValueError(f"Unknown task {task!r}")
+    return items
+
+
+def _save_items_json(path: Path, items: list[ReasoningItem]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    payload = [
+        {
+            "task": it.task,
+            "item_id": it.item_id,
+            "prompt": it.prompt,
+            "target": it.target,
+            "options": it.options,
+        }
+        for it in items
+    ]
+    path.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
+
+
+def _load_items_json(path: Path) -> list[ReasoningItem]:
+    data = json.loads(path.read_text(encoding="utf-8"))
+    return [
+        ReasoningItem(
+            task=str(row["task"]),
+            item_id=str(row["item_id"]),
+            prompt=str(row["prompt"]),
+            target=str(row["target"]),
+            options={str(k): str(v) for k, v in (row.get("options") or {}).items()},
+        )
+        for row in data
+    ]
+
+
+def load_reasoning_task(
+    task: str,
+    limit: int = 200,
+    seed: int = 42,
+    cache_dir: Optional[Path] = None,
+) -> list[ReasoningItem]:
+    """Load a reasoning task from local cache (if present) or HF Hub, then subset."""
+    items: Optional[list[ReasoningItem]] = None
+    cache_file: Optional[Path] = None
+    if cache_dir is not None:
+        cache_file = cache_dir / f"{task}.json"
+        if cache_file.is_file():
+            items = _load_items_json(cache_file)
+
+    if items is None:
+        items = _download_task_full(task)
+        if cache_file is not None:
+            _save_items_json(cache_file, items)
+
+    if limit and 0 < limit < len(items):
+        rng = random.Random(seed)
+        idxs = sorted(rng.sample(range(len(items)), limit))
+        items = [items[i] for i in idxs]
+    return items
+
+
+# ---------------------------------------------------------------------------
+# Generation helpers
+# ---------------------------------------------------------------------------
+
+
+def _resolve_special_id(tokenizer, token_str: str, fallback: int) -> int:
+    tid = tokenizer.convert_tokens_to_ids(token_str)
+    if isinstance(tid, int) and tid >= 0:
+        return tid
+    return fallback
+
+
+def _format_chatml_prompt(tokenizer, user_prompt: str) -> list[int]:
+    im_start = _resolve_special_id(tokenizer, "<|im_start|>", QWEN_IM_START_TOKEN_ID)
+    im_end = _resolve_special_id(tokenizer, "<|im_end|>", QWEN_IM_END_TOKEN_ID)
+    return (
+        [im_start]
+        + tokenizer.encode(f"user\n{user_prompt}", add_special_tokens=False)
+        + [im_end]
+        + tokenizer.encode("\n", add_special_tokens=False)
+        + [im_start]
+        + tokenizer.encode("assistant\n", add_special_tokens=False)
+    )
+
+
+def _format_hf_prompt(tokenizer, user_prompt: str) -> str:
+    if getattr(tokenizer, "chat_template", None):
+        try:
+            return tokenizer.apply_chat_template(
+                [{"role": "user", "content": user_prompt}],
+                tokenize=False,
+                add_generation_prompt=True,
+            )
+        except Exception:
+            pass
+    return user_prompt
+
+
+def _sequence_stop_ids(tokenizer, is_chatml: bool) -> set[int]:
+    stops: set[int] = set()
+    if tokenizer.eos_token_id is not None:
+        if isinstance(tokenizer.eos_token_id, int):
+            stops.add(tokenizer.eos_token_id)
+        else:
+            stops.update(int(x) for x in tokenizer.eos_token_id)
+    if is_chatml:
+        stops.add(_resolve_special_id(tokenizer, "<|im_end|>", QWEN_IM_END_TOKEN_ID))
+        stops.add(_resolve_special_id(tokenizer, "<|endoftext|>", QWEN_EOT_TOKEN_ID))
+    return stops
+
+
+@torch.no_grad()
+def _generate_custom_exact_batch(
+    model: torch.nn.Module,
+    tokenizer,
+    prompt_id_list: list[list[int]],
+    max_new_tokens: int,
+    max_think_tokens: int,
+    max_seq_len: int,
+    num_loops: Optional[int],
+    device: torch.device,
+    autocast_ctx,
+) -> list[str]:
+    """Exact greedy generation for a batch of prompts sharing the same token length.
+
+    No attention_mask is required in `model.py`, so grouping by exact prompt length avoids
+    any padding distortion before each sequence reaches its own EOS token.
+    Enforces `max_think_tokens`: if a sequence opens `<think>` and does not emit `</think>`
+    within `max_think_tokens` tokens, forces `</think>\\n` so it can produce a final answer.
+    """
+    bsz = len(prompt_id_list)
+    if bsz == 0:
+        return []
+    prompt_len = len(prompt_id_list[0])
+    avail = max(1, max_seq_len - prompt_len)
+    steps = min(max_new_tokens, avail)
+
+    stop_ids = _sequence_stop_ids(tokenizer, is_chatml=True)
+    pad_id = _resolve_special_id(tokenizer, "<|endoftext|>", QWEN_EOT_TOKEN_ID)
+    think_close_ids = tokenizer.encode("</think>\n", add_special_tokens=False)
+
+    seq = torch.tensor(prompt_id_list, dtype=torch.long, device=device)
+    generated: list[list[int]] = [[] for _ in range(bsz)]
+    finished = [False] * bsz
+    in_think = [False] * bsz
+    think_tokens = [0] * bsz
+    forced_close = [False] * bsz
+    pending_force: list[list[int]] = [[] for _ in range(bsz)]
+
+    for _ in range(steps):
+        if all(finished):
+            break
+        with autocast_ctx():
+            out = model(seq, num_loops=num_loops)
+            next_logits = out.logits[:, -1, :]
+        next_ids = next_logits.argmax(dim=-1).tolist()
+
+        append_col: list[int] = []
+        for i in range(bsz):
+            if finished[i]:
+                append_col.append(pad_id)
+                continue
+
+            if pending_force[i]:
+                tok = pending_force[i].pop(0)
+            else:
+                tok = int(next_ids[i])
+
+            if tok in stop_ids:
+                finished[i] = True
+                append_col.append(tok)
+                continue
+
+            generated[i].append(tok)
+            append_col.append(tok)
+
+            # Track <think>...</think> state lazily via suffix decode only when needed.
+            if max_think_tokens > 0 and not forced_close[i]:
+                if not in_think[i]:
+                    tail_text = tokenizer.decode(generated[i][-6:], skip_special_tokens=False)
+                    if "<think>" in tail_text.lower():
+                        in_think[i] = True
+                        think_tokens[i] = 0
+                else:
+                    tail_text = tokenizer.decode(generated[i][-6:], skip_special_tokens=False)
+                    if "</think>" in tail_text.lower():
+                        in_think[i] = False
+                        forced_close[i] = True
+                    else:
+                        think_tokens[i] += 1
+                        if think_tokens[i] >= max_think_tokens:
+                            forced_close[i] = True
+                            in_think[i] = False
+                            if think_close_ids:
+                                pending_force[i].extend(think_close_ids)
+
+        next_col = torch.tensor(append_col, dtype=torch.long, device=device).unsqueeze(1)
+        seq = torch.cat([seq, next_col], dim=1)
+
+    return [tokenizer.decode(ids, skip_special_tokens=False) for ids in generated]
+
+
+@torch.no_grad()
+def generate_custom(
+    model: torch.nn.Module,
+    tokenizer,
+    prompts: list[str],
+    max_new_tokens: int,
+    max_think_tokens: int,
+    max_seq_len: int,
+    num_loops: Optional[int],
+    batch_size: int,
+    device: torch.device,
+    autocast_ctx,
+) -> list[str]:
+    """Generate greedy completions for custom 50M models with length-exact batching."""
+    encoded = [_format_chatml_prompt(tokenizer, p) for p in prompts]
+    # Truncate from the left only if prompt alone leaves no room for output.
+    max_prompt_len = max(1, max_seq_len - min(max_new_tokens, max_seq_len // 2))
+    encoded = [ids[-max_prompt_len:] if len(ids) > max_prompt_len else ids for ids in encoded]
+
+    buckets: dict[int, list[tuple[int, list[int]]]] = defaultdict(list)
+    for idx, ids in enumerate(encoded):
+        buckets[len(ids)].append((idx, ids))
+
+    outputs = [""] * len(prompts)
+    bs = max(1, batch_size)
+    for length in sorted(buckets.keys()):
+        group = buckets[length]
+        for start in range(0, len(group), bs):
+            chunk = group[start : start + bs]
+            chunk_idxs = [c[0] for c in chunk]
+            chunk_ids = [c[1] for c in chunk]
+            texts = _generate_custom_exact_batch(
+                model=model,
+                tokenizer=tokenizer,
+                prompt_id_list=chunk_ids,
+                max_new_tokens=max_new_tokens,
+                max_think_tokens=max_think_tokens,
+                max_seq_len=max_seq_len,
+                num_loops=num_loops,
+                device=device,
+                autocast_ctx=autocast_ctx,
+            )
+            for idx, txt in zip(chunk_idxs, texts):
+                outputs[idx] = txt
+    return outputs
+
+
+@torch.no_grad()
+def generate_hf(
+    model,
+    tokenizer,
+    prompts: list[str],
+    max_new_tokens: int,
+    batch_size: int,
+    device: torch.device,
+) -> list[str]:
+    """Batched greedy generation for HuggingFace AutoModelForCausalLM baselines."""
+    if tokenizer.pad_token_id is None:
+        tokenizer.pad_token_id = tokenizer.eos_token_id
+    tokenizer.padding_side = "left"
+
+    formatted = [_format_hf_prompt(tokenizer, p) for p in prompts]
+    outputs: list[str] = []
+    bs = max(1, batch_size)
+    for start in range(0, len(formatted), bs):
+        batch_texts = formatted[start : start + bs]
+        enc = tokenizer(
+            batch_texts,
+            return_tensors="pt",
+            padding=True,
+            truncation=False,
+        )
+        input_ids = enc["input_ids"].to(device)
+        attention_mask = enc["attention_mask"].to(device)
+        prompt_len = input_ids.shape[1]
+
+        gen_ids = model.generate(
+            input_ids=input_ids,
+            attention_mask=attention_mask,
+            max_new_tokens=max_new_tokens,
+            do_sample=False,
+            pad_token_id=tokenizer.pad_token_id,
+        )
+        new_tokens = gen_ids[:, prompt_len:]
+        # Keep special tokens during decode so <think>/</think> tags are preserved if present.
+        decoded = tokenizer.batch_decode(new_tokens, skip_special_tokens=False)
+        outputs.extend(decoded)
+    return outputs
+
+
+# ---------------------------------------------------------------------------
+# Evaluation loop & CLI
+# ---------------------------------------------------------------------------
+
+
+def score_task_outputs(
+    task: str,
+    items: list[ReasoningItem],
+    raw_outputs: list[str],
+    seconds: float,
+    save_preds: bool = False,
+) -> dict[str, Any]:
+    correct = 0
+    extracted_count = 0
+    preds: list[dict[str, Any]] = []
+    for item, raw in zip(items, raw_outputs):
+        pred = extract_answer(task, raw, options=item.options)
+        if pred is not None:
+            extracted_count += 1
+        ok = is_correct(task, pred, item.target)
+        if ok:
+            correct += 1
+        if save_preds:
+            preds.append(
+                {
+                    "id": item.item_id,
+                    "target": item.target,
+                    "pred": pred,
+                    "correct": ok,
+                    "raw": raw,
+                }
+            )
+    n = len(items)
+    res: dict[str, Any] = {
+        "task": task,
+        "n": n,
+        "correct": correct,
+        "acc": correct / max(1, n),
+        "extract_rate": extracted_count / max(1, n),
+        "seconds": round(seconds, 2),
+    }
+    if save_preds:
+        res["predictions"] = preds
+    return res
+
+
+def _resolve_device_and_dtype(device_arg: str, dtype_arg: str) -> tuple[torch.device, torch.dtype]:
+    if device_arg == "auto":
+        device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    else:
+        device = torch.device(device_arg)
+    if device.type == "cuda" and dtype_arg == "bf16":
+        return device, torch.bfloat16
+    if device.type == "cuda" and dtype_arg == "fp16":
+        return device, torch.float16
+    return device, torch.float32
+
+
+def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
+    p = argparse.ArgumentParser(description="Reasoning benchmark evaluator (SVAMP, GSM8K, BBH-lite)")
+    src = p.add_mutually_exclusive_group()
+    src.add_argument("--checkpoint", type=str, default="", help="Path to local .pt checkpoint")
+    src.add_argument("--hf-model", type=str, default="", help="HuggingFace model repo ID")
+    p.add_argument(
+        "--num-loops",
+        type=str,
+        default="",
+        help="Comma-separated loop counts for looped checkpoints, e.g. 4,6,8",
+    )
+    p.add_argument(
+        "--max-think-tokens",
+        type=int,
+        default=128,
+        help="Cap on tokens inside <think>...</think> before forcing </think>",
+    )
+    p.add_argument(
+        "--max-new-tokens",
+        type=int,
+        default=256,
+        help="Maximum newly generated tokens per problem",
+    )
+    p.add_argument(
+        "--tasks",
+        type=str,
+        default="all",
+        help=f"Comma-separated tasks or 'all' ({','.join(ALL_TASKS)})",
+    )
+    p.add_argument("--limit", type=int, default=200, help="Max items per task (0 = full split)")
+    p.add_argument("--seed", type=int, default=42, help="Seed for deterministic subsetting")
+    p.add_argument("--batch-size", type=int, default=16, help="Generation batch size")
+    p.add_argument("--dtype", type=str, default="bf16", choices=["bf16", "fp16", "fp32"])
+    p.add_argument("--device", type=str, default="auto", choices=["auto", "cuda", "cpu"])
+    p.add_argument(
+        "--cache-dir",
+        type=str,
+        default="",
+        help="Directory to save/load offline JSON task bundles",
+    )
+    p.add_argument("--output", type=str, default="", help="Optional path to write JSON results")
+    p.add_argument("--save-preds", action="store_true", help="Include per-item predictions in JSON")
+    p.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Load datasets and verify formatting without loading any model",
+    )
+    return p.parse_args(argv)
+
+
+def main(argv: Optional[list[str]] = None) -> dict[str, Any]:
+    args = parse_args(argv)
+    tasks = _parse_task_list(args.tasks)
+    cache_dir = Path(args.cache_dir) if args.cache_dir else None
+
+    loaded: dict[str, list[ReasoningItem]] = {}
+    for task in tasks:
+        loaded[task] = load_reasoning_task(
+            task, limit=args.limit, seed=args.seed, cache_dir=cache_dir
+        )
+
+    if args.dry_run:
+        summary: dict[str, Any] = {"dry_run": True, "tasks": {}}
+        for task, items in loaded.items():
+            sample = items[0] if items else None
+            print(
+                f"[dry-run] {task:12s} | n={len(items):4d} | "
+                f"sample_target={sample.target if sample else None!r}",
+                flush=True,
+            )
+            if sample is not None:
+                preview = sample.prompt.replace("\n", " \\n ")
+                print(f"          prompt: {preview[:180]}", flush=True)
+            summary["tasks"][task] = {
+                "n": len(items),
+                "sample_id": sample.item_id if sample else None,
+                "sample_target": sample.target if sample else None,
+            }
+        if args.output:
+            out_path = Path(args.output)
+            out_path.parent.mkdir(parents=True, exist_ok=True)
+            out_path.write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8")
+        return summary
+
+    if not args.checkpoint and not args.hf_model:
+        raise SystemExit("Error: specify either --checkpoint <path> or --hf-model <repo_id> (or --dry-run)")
+
+    device, amp_dtype = _resolve_device_and_dtype(args.device, args.dtype)
+    use_amp = device.type == "cuda" and amp_dtype in (torch.bfloat16, torch.float16)
+    autocast_ctx = (
+        (lambda: torch.amp.autocast(device_type="cuda", dtype=amp_dtype))
+        if use_amp
+        else nullcontext
+    )
+
+    if args.checkpoint:
+        model, cfg = load_model_from_checkpoint(Path(args.checkpoint), device)
+        tokenizer = load_qwen_tokenizer(cfg.tokenizer_name)
+        param_counts = count_parameters(model)
+        if args.num_loops.strip():
+            loop_list = [int(x.strip()) for x in args.num_loops.split(",") if x.strip()]
+        else:
+            loop_list = [cfg.default_num_loops if cfg.is_looped else 1]
+
+        runs: list[dict[str, Any]] = []
+        for n_loops in loop_list:
+            print(
+                f"[eval_reasoning] ckpt={args.checkpoint} variant={cfg.variant} "
+                f"num_loops={n_loops} max_think={args.max_think_tokens} "
+                f"backbone={param_counts['backbone_params']/1e6:.2f}M device={device}",
+                flush=True,
+            )
+            task_results: list[dict[str, Any]] = []
+            for task in tasks:
+                items = loaded[task]
+                t0 = time.perf_counter()
+                raw_outputs = generate_custom(
+                    model=model,
+                    tokenizer=tokenizer,
+                    prompts=[it.prompt for it in items],
+                    max_new_tokens=args.max_new_tokens,
+                    max_think_tokens=args.max_think_tokens,
+                    max_seq_len=cfg.max_seq_len,
+                    num_loops=n_loops if cfg.is_looped else None,
+                    batch_size=args.batch_size,
+                    device=device,
+                    autocast_ctx=autocast_ctx,
+                )
+                dt = time.perf_counter() - t0
+                res = score_task_outputs(task, items, raw_outputs, dt, save_preds=args.save_preds)
+                task_results.append(res)
+                print(
+                    f"  {task:12s} | n={res['n']:4d} | acc={res['acc']*100:5.2f}% | "
+                    f"extract={res['extract_rate']*100:5.1f}% | {res['seconds']:.1f}s",
+                    flush=True,
+                )
+            mean_acc = sum(r["acc"] for r in task_results) / max(1, len(task_results))
+            print(f"  {'MEAN':12s} | acc={mean_acc*100:5.2f}%", flush=True)
+            runs.append(
+                {
+                    "num_loops": n_loops,
+                    "mean_acc": mean_acc,
+                    "tasks": task_results,
+                }
+            )
+
+        summary = {
+            "mode": "checkpoint",
+            "checkpoint": args.checkpoint,
+            "variant": cfg.variant,
+            "param_counts": param_counts,
+            "max_think_tokens": args.max_think_tokens,
+            "max_new_tokens": args.max_new_tokens,
+            "limit": args.limit,
+            "seed": args.seed,
+            "runs": runs,
+        }
+    else:
+        from transformers import AutoModelForCausalLM, AutoTokenizer
+
+        print(
+            f"[eval_reasoning] hf_model={args.hf_model} dtype={amp_dtype} device={device}",
+            flush=True,
+        )
+        tokenizer = AutoTokenizer.from_pretrained(args.hf_model)
+        model = AutoModelForCausalLM.from_pretrained(
+            args.hf_model,
+            torch_dtype=amp_dtype,
+        )
+        model.to(device)
+        model.eval()
+
+        task_results = []
+        for task in tasks:
+            items = loaded[task]
+            t0 = time.perf_counter()
+            raw_outputs = generate_hf(
+                model=model,
+                tokenizer=tokenizer,
+                prompts=[it.prompt for it in items],
+                max_new_tokens=args.max_new_tokens,
+                batch_size=args.batch_size,
+                device=device,
+            )
+            dt = time.perf_counter() - t0
+            res = score_task_outputs(task, items, raw_outputs, dt, save_preds=args.save_preds)
+            task_results.append(res)
+            print(
+                f"  {task:12s} | n={res['n']:4d} | acc={res['acc']*100:5.2f}% | "
+                f"extract={res['extract_rate']*100:5.1f}% | {res['seconds']:.1f}s",
+                flush=True,
+            )
+        mean_acc = sum(r["acc"] for r in task_results) / max(1, len(task_results))
+        print(f"  {'MEAN':12s} | acc={mean_acc*100:5.2f}%", flush=True)
+        summary = {
+            "mode": "hf_model",
+            "hf_model": args.hf_model,
+            "max_new_tokens": args.max_new_tokens,
+            "limit": args.limit,
+            "seed": args.seed,
+            "mean_acc": mean_acc,
+            "tasks": task_results,
+        }
+
+    if args.output:
+        out_path = Path(args.output)
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        out_path.write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8")
+    return summary
+
+
+if __name__ == "__main__":
+    main()
