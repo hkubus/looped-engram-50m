@@ -257,6 +257,7 @@ if HAS_TRITON:
         stride_wv,
         stride_wd,
         ignore_index,
+        z_loss_weight,
         N_BUCKET,
         D_PAD: tl.constexpr,
         EVEN_D: tl.constexpr,
@@ -359,7 +360,8 @@ if HAS_TRITON:
         target_logit = tl.sum(x_tile.to(tl.float32) * w_target.to(tl.float32), axis=1)
 
         lse_2 = m_i + tl.log2(l_i)
-        loss_i = tl.where(valid, lse_2 * LN2 - target_logit, 0.0)
+        lse = lse_2 * LN2
+        loss_i = tl.where(valid, lse - target_logit + z_loss_weight * (lse * lse), 0.0)
         # Store +inf for ignored tokens so backward dW skips loading targets completely.
         lse_2_store = tl.where(valid, lse_2, float("inf"))
         tl.store(LSE2_ptr + n_offs, lse_2_store, mask=n_mask)
@@ -388,6 +390,7 @@ if HAS_TRITON:
         stride_dxn,
         stride_dxd,
         ignore_index,
+        z_loss_weight,
         N_BUCKET,
         D_PAD: tl.constexpr,
         EVEN_D: tl.constexpr,
@@ -398,6 +401,7 @@ if HAS_TRITON:
         USE_IEEE: tl.constexpr,
     ):
         LOG2E: tl.constexpr = 1.4426950408889634
+        LN2: tl.constexpr = 0.6931471805599453
 
         pid_n = tl.program_id(0)
         n_offs = pid_n * BLOCK_N + tl.arange(0, BLOCK_N)
@@ -494,10 +498,11 @@ if HAS_TRITON:
         else:
             w_target = tl.load(wt_ptrs, mask=valid[:, None] & d_mask[None, :], other=0.0)
 
+        z_factor = tl.where(valid, 1.0 + 2.0 * z_loss_weight * (lse_2 * LN2), 0.0)
         if PROB_SCALE != 1.0:
-            dx_raw = dx_acc * (1.0 / PROB_SCALE) - w_target.to(tl.float32)
+            dx_raw = dx_acc * (1.0 / PROB_SCALE) * z_factor[:, None] - w_target.to(tl.float32)
         else:
-            dx_raw = dx_acc - w_target.to(tl.float32)
+            dx_raw = dx_acc * z_factor[:, None] - w_target.to(tl.float32)
         dx_out = tl.where(valid[:, None], dx_raw * scale, 0.0)
         dx_ptrs = (
             DX_ptr
@@ -534,6 +539,7 @@ if HAS_TRITON:
         stride_wd,
         stride_dwv,
         stride_dwd,
+        z_loss_weight,
         N_BUCKET,
         D_PAD: tl.constexpr,
         EVEN_D: tl.constexpr,
@@ -544,6 +550,7 @@ if HAS_TRITON:
         USE_IEEE: tl.constexpr,
     ):
         LOG2E: tl.constexpr = 1.4426950408889634
+        LN2: tl.constexpr = 0.6931471805599453
 
         pid_v = tl.program_id(0)
         v_offs = pid_v * BLOCK_V + tl.arange(0, BLOCK_V)
@@ -616,6 +623,9 @@ if HAS_TRITON:
 
             # Ignored and OOB tokens have lse_2 = +inf, so exp2(-inf) == 0.0 automatically.
             probs = tl.exp2(logits * LOG2E - lse_2[None, :])
+            if z_loss_weight != 0.0:
+                z_factor = tl.where(lse_2 < 1e30, 1.0 + 2.0 * z_loss_weight * (lse_2 * LN2), 0.0)
+                probs = probs * z_factor[None, :]
             if PROB_SCALE != 1.0:
                 probs_cast = (probs * PROB_SCALE).to(w_tile.dtype)
             else:
@@ -670,6 +680,7 @@ if HAS_TRITON:
         stride_wv,
         stride_wd,
         ignore_index,
+        z_loss_weight,
         N_BUCKET,
         D_PAD: tl.constexpr,
         EVEN_D: tl.constexpr,
@@ -800,8 +811,10 @@ if HAS_TRITON:
 
         lse1 = m1 + tl.log2(l1)
         lse2 = m2 + tl.log2(l2)
-        loss1_i = tl.where(valid, lse1 * LN2 - tlogit1, 0.0)
-        loss2_i = tl.where(valid, lse2 * LN2 - tlogit2, 0.0)
+        lse1_e = lse1 * LN2
+        lse2_e = lse2 * LN2
+        loss1_i = tl.where(valid, lse1_e - tlogit1 + z_loss_weight * (lse1_e * lse1_e), 0.0)
+        loss2_i = tl.where(valid, lse2_e - tlogit2 + z_loss_weight * (lse2_e * lse2_e), 0.0)
         tl.store(LSE1_ptr + n_offs, tl.where(valid, lse1, float("inf")), mask=n_mask)
         tl.store(LSE2_ptr + n_offs, tl.where(valid, lse2, float("inf")), mask=n_mask)
         tl.store(LOSS1_ptr + n_offs, loss1_i, mask=n_mask)
@@ -838,6 +851,7 @@ if HAS_TRITON:
         stride_dx2n,
         stride_dx2d,
         ignore_index,
+        z_loss_weight,
         N_BUCKET,
         D_PAD: tl.constexpr,
         EVEN_D: tl.constexpr,
@@ -850,6 +864,7 @@ if HAS_TRITON:
         COMPUTE_DX2: tl.constexpr,
     ):
         LOG2E: tl.constexpr = 1.4426950408889634
+        LN2: tl.constexpr = 0.6931471805599453
 
         pid_n = tl.program_id(0)
         n_offs = pid_n * BLOCK_N + tl.arange(0, BLOCK_N)
@@ -980,7 +995,12 @@ if HAS_TRITON:
             ).to(tl.float32)
 
         if COMPUTE_DX1:
-            dx1_raw = (dx1_acc * (1.0 / PROB_SCALE) - w_target) if PROB_SCALE != 1.0 else (dx1_acc - w_target)
+            z1_f = tl.where(valid, 1.0 + 2.0 * z_loss_weight * (lse1 * LN2), 0.0)
+            dx1_raw = (
+                (dx1_acc * (1.0 / PROB_SCALE) * z1_f[:, None] - w_target)
+                if PROB_SCALE != 1.0
+                else (dx1_acc * z1_f[:, None] - w_target)
+            )
             dx1_out = tl.where(valid[:, None], dx1_raw * scale1, 0.0)
             dx1_ptrs = (
                 DX1_ptr
@@ -997,7 +1017,12 @@ if HAS_TRITON:
                 )
 
         if COMPUTE_DX2:
-            dx2_raw = (dx2_acc * (1.0 / PROB_SCALE) - w_target) if PROB_SCALE != 1.0 else (dx2_acc - w_target)
+            z2_f = tl.where(valid, 1.0 + 2.0 * z_loss_weight * (lse2 * LN2), 0.0)
+            dx2_raw = (
+                (dx2_acc * (1.0 / PROB_SCALE) * z2_f[:, None] - w_target)
+                if PROB_SCALE != 1.0
+                else (dx2_acc * z2_f[:, None] - w_target)
+            )
             dx2_out = tl.where(valid[:, None], dx2_raw * scale2, 0.0)
             dx2_ptrs = (
                 DX2_ptr
@@ -1040,6 +1065,7 @@ if HAS_TRITON:
         stride_wd,
         stride_dwv,
         stride_dwd,
+        z_loss_weight,
         N_BUCKET,
         D_PAD: tl.constexpr,
         EVEN_D: tl.constexpr,
@@ -1050,6 +1076,7 @@ if HAS_TRITON:
         USE_IEEE: tl.constexpr,
     ):
         LOG2E: tl.constexpr = 1.4426950408889634
+        LN2: tl.constexpr = 0.6931471805599453
 
         pid_v = tl.program_id(0)
         v_offs = pid_v * BLOCK_V + tl.arange(0, BLOCK_V)
@@ -1154,8 +1181,15 @@ if HAS_TRITON:
                 logits1 = tl.dot(w_tile, tl.trans(x1_tile), out_dtype=tl.float32)
                 logits2 = tl.dot(w_tile, tl.trans(x2_tile), out_dtype=tl.float32)
 
-            p1 = (tl.exp2(logits1 * LOG2E - lse1[None, :]) * r1_ps).to(w_tile.dtype)
-            p2 = (tl.exp2(logits2 * LOG2E - lse2[None, :]) * r2_ps).to(w_tile.dtype)
+            p1_raw = tl.exp2(logits1 * LOG2E - lse1[None, :])
+            p2_raw = tl.exp2(logits2 * LOG2E - lse2[None, :])
+            if z_loss_weight != 0.0:
+                zf1 = tl.where(lse1 < 1e30, 1.0 + 2.0 * z_loss_weight * (lse1 * LN2), 0.0)
+                zf2 = tl.where(lse2 < 1e30, 1.0 + 2.0 * z_loss_weight * (lse2 * LN2), 0.0)
+                p1_raw = p1_raw * zf1[None, :]
+                p2_raw = p2_raw * zf2[None, :]
+            p1 = (p1_raw * r1_ps).to(w_tile.dtype)
+            p2 = (p2_raw * r2_ps).to(w_tile.dtype)
 
             if USE_IEEE:
                 dw_acc = tl.dot(
@@ -1195,6 +1229,7 @@ def _tiled_online_fwd_impl(
     weight: torch.Tensor,
     targets: torch.Tensor,
     ignore_index: int,
+    z_loss_weight: float = 0.0,
     block_n: int = 64,
     block_v: int = 128,
 ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
@@ -1241,7 +1276,10 @@ def _tiled_online_fwd_impl(
             m_i = m_new
         lse_2[n0:n1] = m_i + torch.log2(l_i)
 
-    loss_per_tok = torch.where(valid, lse_2 * ln2 - target_logit, torch.zeros_like(lse_2))
+    lse_e = lse_2 * ln2
+    loss_per_tok = torch.where(
+        valid, lse_e - target_logit + float(z_loss_weight) * (lse_e * lse_e), torch.zeros_like(lse_2)
+    )
     lse_2_store = torch.where(valid, lse_2, torch.full_like(lse_2, float("inf")))
     denom = valid.sum().to(torch.float32).clamp(min=1.0)
     loss = loss_per_tok.sum() / denom
@@ -1258,6 +1296,7 @@ def _tiled_online_bwd_impl(
     ignore_index: int,
     needs_dx: bool,
     needs_dw: bool,
+    z_loss_weight: float = 0.0,
     block_n: int = 64,
     block_v: int = 128,
 ) -> Tuple[torch.Tensor, torch.Tensor]:
@@ -1284,11 +1323,16 @@ def _tiled_online_bwd_impl(
     t_long = targets if targets.dtype == torch.long else targets.long()
 
     log2e = 1.4426950408889634
+    ln2 = 0.6931471805599453
     prob_scale = 256.0 if mm_dtype == torch.float16 else 1.0
+    z_w = float(z_loss_weight)
 
     valid = (t_long != ignore_index) & (t_long >= 0) & (t_long < V)
     safe_t = torch.where(valid, t_long, 0)
     scale = grad_output.float() / denom
+    z_factor_all = torch.where(
+        valid, 1.0 + 2.0 * z_w * (lse_2 * ln2), torch.zeros_like(lse_2)
+    )
 
     if needs_dx:
         dx = torch.empty_like(x, memory_format=torch.contiguous_format)
@@ -1305,7 +1349,7 @@ def _tiled_online_bwd_impl(
                 probs = torch.exp2(logits * log2e - lse_tile.unsqueeze(-1))
                 probs_cast = (probs * prob_scale).to(mm_dtype).float()
                 dx_acc = dx_acc + (probs_cast @ w_tile)
-            dx_raw = dx_acc * (1.0 / prob_scale) - w_target[n0:n1]
+            dx_raw = dx_acc * (1.0 / prob_scale) * z_factor_all[n0:n1].unsqueeze(-1) - w_target[n0:n1]
             dx_out = torch.where(valid[n0:n1].unsqueeze(-1), dx_raw * scale, torch.zeros_like(dx_raw))
             dx[n0:n1] = dx_out.to(x.dtype)
     else:
@@ -1323,6 +1367,8 @@ def _tiled_online_bwd_impl(
                 lse_tile = lse_2[n0:n1]
                 logits = w_tile @ x_tile.t()
                 probs = torch.exp2(logits * log2e - lse_tile.unsqueeze(0))
+                if z_w != 0.0:
+                    probs = probs * z_factor_all[n0:n1].unsqueeze(0)
                 probs_cast = (probs * prob_scale).to(mm_dtype).float()
                 dw_acc = dw_acc + (probs_cast @ x_tile)
             dw_fp32[v0:v1] = (dw_acc * (1.0 / prob_scale)) * scale
@@ -1344,15 +1390,16 @@ def _tiled_dual_online_fwd_impl(
     weight: torch.Tensor,
     targets: torch.Tensor,
     ignore_index: int,
+    z_loss_weight: float = 0.0,
     block_n: int = 64,
     block_v: int = 128,
 ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     """Exact CPU/PyTorch reference mirroring single-pass dual-exit Triton forward."""
     loss1, lse1, denom = _tiled_online_fwd_impl(
-        x1, weight, targets, ignore_index, block_n=block_n, block_v=block_v
+        x1, weight, targets, ignore_index, z_loss_weight=z_loss_weight, block_n=block_n, block_v=block_v
     )
     loss2, lse2, _ = _tiled_online_fwd_impl(
-        x2, weight, targets, ignore_index, block_n=block_n, block_v=block_v
+        x2, weight, targets, ignore_index, z_loss_weight=z_loss_weight, block_n=block_n, block_v=block_v
     )
     return loss1, loss2, lse1, lse2, denom
 
@@ -1371,6 +1418,7 @@ def _tiled_dual_online_bwd_impl(
     needs_dx1: bool,
     needs_dx2: bool,
     needs_dw: bool,
+    z_loss_weight: float = 0.0,
     block_n: int = 64,
     block_v: int = 128,
 ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
@@ -1392,10 +1440,32 @@ def _tiled_dual_online_bwd_impl(
         )
 
     dx1, _ = _tiled_online_bwd_impl(
-        grad_loss1, x1, weight, targets, lse1, denom, ignore_index, needs_dx1, False, block_n, block_v
+        grad_loss1,
+        x1,
+        weight,
+        targets,
+        lse1,
+        denom,
+        ignore_index,
+        needs_dx1,
+        False,
+        z_loss_weight=z_loss_weight,
+        block_n=block_n,
+        block_v=block_v,
     )
     dx2, _ = _tiled_online_bwd_impl(
-        grad_loss2, x2, weight, targets, lse2, denom, ignore_index, needs_dx2, False, block_n, block_v
+        grad_loss2,
+        x2,
+        weight,
+        targets,
+        lse2,
+        denom,
+        ignore_index,
+        needs_dx2,
+        False,
+        z_loss_weight=z_loss_weight,
+        block_n=block_n,
+        block_v=block_v,
     )
 
     if needs_dw:
@@ -1406,9 +1476,13 @@ def _tiled_dual_online_bwd_impl(
         t_long = targets if targets.dtype == torch.long else targets.long()
 
         log2e = 1.4426950408889634
+        ln2 = 0.6931471805599453
         prob_scale = 256.0 if mm_dtype == torch.float16 else 1.0
+        z_w = float(z_loss_weight)
         valid = (t_long != ignore_index) & (t_long >= 0) & (t_long < V)
         safe_t = torch.where(valid, t_long, 0)
+        zf1_all = torch.where(valid, 1.0 + 2.0 * z_w * (lse1 * ln2), torch.zeros_like(lse1))
+        zf2_all = torch.where(valid, 1.0 + 2.0 * z_w * (lse2 * ln2), torch.zeros_like(lse2))
 
         scale1 = grad_loss1.float() / denom
         scale2 = grad_loss2.float() / denom
@@ -1428,6 +1502,9 @@ def _tiled_dual_online_bwd_impl(
                 x2_t = x2_mm[n0:n1].float()
                 p1 = torch.exp2((w_tile @ x1_t.t()) * log2e - lse1[n0:n1].unsqueeze(0))
                 p2 = torch.exp2((w_tile @ x2_t.t()) * log2e - lse2[n0:n1].unsqueeze(0))
+                if z_w != 0.0:
+                    p1 = p1 * zf1_all[n0:n1].unsqueeze(0)
+                    p2 = p2 * zf2_all[n0:n1].unsqueeze(0)
                 p1_c = (p1 * (r1 * prob_scale)).to(mm_dtype).float()
                 p2_c = (p2 * (r2 * prob_scale)).to(mm_dtype).float()
                 dw_acc = dw_acc + (p1_c @ x1_t) + (p2_c @ x2_t)
@@ -1454,6 +1531,7 @@ def _triton_linear_ce_fwd_op(
     weight: torch.Tensor,
     targets: torch.Tensor,
     ignore_index: int,
+    z_loss_weight: float = 0.0,
 ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     if x.ndim != 2 or weight.ndim != 2 or targets.ndim != 1:
         raise ValueError(
@@ -1467,7 +1545,7 @@ def _triton_linear_ce_fwd_op(
     device = x.device
     same_cuda = x.is_cuda and weight.device == device and targets.device == device
     if (not HAS_TRITON) or (not same_cuda):
-        return _tiled_online_fwd_impl(x, weight, targets, ignore_index)
+        return _tiled_online_fwd_impl(x, weight, targets, ignore_index, z_loss_weight=float(z_loss_weight))
 
     N, D = x.shape
     V, _ = weight.shape
@@ -1508,6 +1586,7 @@ def _triton_linear_ce_fwd_op(
         w_mm.stride(0),
         w_mm.stride(1),
         ignore_index,
+        float(z_loss_weight),
         N_BUCKET=n_bucket,
         D_PAD=d_pad,
         EVEN_D=even_d,
@@ -1527,6 +1606,7 @@ def _triton_linear_ce_fwd_fake(
     weight: torch.Tensor,
     targets: torch.Tensor,
     ignore_index: int,
+    z_loss_weight: float = 0.0,
 ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     N = x.shape[0]
     loss = torch.empty((), dtype=torch.float32, device=x.device)
@@ -1546,6 +1626,7 @@ def _triton_linear_ce_bwd_op(
     ignore_index: int,
     needs_dx: bool,
     needs_dw: bool,
+    z_loss_weight: float = 0.0,
 ) -> Tuple[torch.Tensor, torch.Tensor]:
     device = x.device
     same_cuda = (
@@ -1558,7 +1639,16 @@ def _triton_linear_ce_bwd_op(
     )
     if (not HAS_TRITON) or (not same_cuda):
         return _tiled_online_bwd_impl(
-            grad_output, x, weight, targets, lse_2, denom, ignore_index, needs_dx, needs_dw
+            grad_output,
+            x,
+            weight,
+            targets,
+            lse_2,
+            denom,
+            ignore_index,
+            needs_dx,
+            needs_dw,
+            z_loss_weight=float(z_loss_weight),
         )
 
     N, D = x.shape
@@ -1589,6 +1679,7 @@ def _triton_linear_ce_bwd_op(
     even_d = D == d_pad
     even_v = (V % 256) == 0
     even_n = (N % 256) == 0
+    z_w = float(z_loss_weight)
 
     # Keep scale on GPU as a 1-element fp32 tensor (zero CPU-GPU sync).
     scale_buf = (grad_output.float() / denom).reshape(1).contiguous()
@@ -1613,6 +1704,7 @@ def _triton_linear_ce_bwd_op(
             dx.stride(0),
             dx.stride(1),
             ignore_index,
+            z_w,
             N_BUCKET=n_bucket,
             D_PAD=d_pad,
             EVEN_D=even_d,
@@ -1641,6 +1733,7 @@ def _triton_linear_ce_bwd_op(
             w_mm.stride(1),
             dw_fp32.stride(0),
             dw_fp32.stride(1),
+            z_w,
             N_BUCKET=n_bucket,
             D_PAD=d_pad,
             EVEN_D=even_d,
@@ -1672,6 +1765,7 @@ def _triton_linear_ce_bwd_fake(
     ignore_index: int,
     needs_dx: bool,
     needs_dw: bool,
+    z_loss_weight: float = 0.0,
 ) -> Tuple[torch.Tensor, torch.Tensor]:
     dx = (
         torch.empty_like(x, memory_format=torch.contiguous_format)
@@ -1687,10 +1781,11 @@ def _triton_linear_ce_bwd_fake(
 
 
 def _setup_context(ctx, inputs, output):
-    x, weight, targets, ignore_index = inputs
+    x, weight, targets, ignore_index, z_loss_weight = inputs
     _, lse_2, denom = output
     ctx.save_for_backward(x, weight, targets, lse_2, denom)
     ctx.ignore_index = ignore_index
+    ctx.z_loss_weight = float(z_loss_weight)
 
 
 def _backward(ctx, grad_loss, grad_lse, grad_denom):
@@ -1698,7 +1793,7 @@ def _backward(ctx, grad_loss, grad_lse, grad_denom):
     needs_dx = bool(ctx.needs_input_grad[0])
     needs_dw = bool(ctx.needs_input_grad[1])
     if grad_loss is None or not (needs_dx or needs_dw):
-        return (None, None, None, None)
+        return (None, None, None, None, None)
     dx, dw = _triton_linear_ce_bwd_op(
         grad_loss,
         x,
@@ -1709,10 +1804,12 @@ def _backward(ctx, grad_loss, grad_lse, grad_denom):
         ctx.ignore_index,
         needs_dx,
         needs_dw,
+        ctx.z_loss_weight,
     )
     return (
         dx if needs_dx else None,
         dw if needs_dw else None,
+        None,
         None,
         None,
     )
@@ -1726,15 +1823,17 @@ def triton_linear_cross_entropy(
     weight: torch.Tensor,
     targets: torch.Tensor,
     ignore_index: int = -100,
+    z_loss_weight: float = 0.0,
 ) -> torch.Tensor:
     """Fused Triton (on CUDA) / tiled online-softmax (on CPU) Linear Cross-Entropy.
 
     Specialized for small embedding dim D <= 256 (especially D=64) and huge vocab V.
-    Traces cleanly through torch.compile with zero graph breaks.
+    Optional `z_loss_weight` adds `z_loss_weight * lse^2` using the already-computed LSE
+    with zero extra matmuls. Traces cleanly through torch.compile with zero graph breaks.
     """
     x = hidden_emb.reshape(-1, hidden_emb.shape[-1])
     t = targets.reshape(-1)
-    loss, _, _ = _triton_linear_ce_fwd_op(x, weight, t, int(ignore_index))
+    loss, _, _ = _triton_linear_ce_fwd_op(x, weight, t, int(ignore_index), float(z_loss_weight))
     return loss
 
 
@@ -1750,6 +1849,7 @@ def _triton_dual_linear_ce_fwd_op(
     weight: torch.Tensor,
     targets: torch.Tensor,
     ignore_index: int,
+    z_loss_weight: float = 0.0,
 ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     if x1.ndim != 2 or x2.ndim != 2 or weight.ndim != 2 or targets.ndim != 1:
         raise ValueError(
@@ -1771,7 +1871,9 @@ def _triton_dual_linear_ce_fwd_op(
         and targets.device == device
     )
     if (not HAS_TRITON) or (not same_cuda):
-        return _tiled_dual_online_fwd_impl(x1, x2, weight, targets, ignore_index)
+        return _tiled_dual_online_fwd_impl(
+            x1, x2, weight, targets, ignore_index, z_loss_weight=float(z_loss_weight)
+        )
 
     N, D = x1.shape
     V, _ = weight.shape
@@ -1817,6 +1919,7 @@ def _triton_dual_linear_ce_fwd_op(
         w_mm.stride(0),
         w_mm.stride(1),
         ignore_index,
+        float(z_loss_weight),
         N_BUCKET=n_bucket,
         D_PAD=d_pad,
         EVEN_D=even_d,
@@ -1838,6 +1941,7 @@ def _triton_dual_linear_ce_fwd_fake(
     weight: torch.Tensor,
     targets: torch.Tensor,
     ignore_index: int,
+    z_loss_weight: float = 0.0,
 ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     N = x1.shape[0]
     dev = x1.device
@@ -1865,6 +1969,7 @@ def _triton_dual_linear_ce_bwd_op(
     needs_dx1: bool,
     needs_dx2: bool,
     needs_dw: bool,
+    z_loss_weight: float = 0.0,
 ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     device = x1.device
     same_cuda = (
@@ -1893,6 +1998,7 @@ def _triton_dual_linear_ce_bwd_op(
             needs_dx1,
             needs_dx2,
             needs_dw,
+            z_loss_weight=float(z_loss_weight),
         )
 
     N, D = x1.shape
@@ -1925,6 +2031,7 @@ def _triton_dual_linear_ce_bwd_op(
     even_d = D == d_pad
     even_v = (V % 256) == 0
     even_n = (N % 256) == 0
+    z_w = float(z_loss_weight)
 
     scale1_buf = (grad_loss1.float() / denom).reshape(1).contiguous()
     scale2_buf = (grad_loss2.float() / denom).reshape(1).contiguous()
@@ -1966,6 +2073,7 @@ def _triton_dual_linear_ce_bwd_op(
             dx2_buf.stride(0),
             dx2_buf.stride(1),
             ignore_index,
+            z_w,
             N_BUCKET=n_bucket,
             D_PAD=d_pad,
             EVEN_D=even_d,
@@ -2011,6 +2119,7 @@ def _triton_dual_linear_ce_bwd_op(
             w_mm.stride(1),
             dw_fp32.stride(0),
             dw_fp32.stride(1),
+            z_w,
             N_BUCKET=n_bucket,
             D_PAD=d_pad,
             EVEN_D=even_d,
@@ -2045,6 +2154,7 @@ def _triton_dual_linear_ce_bwd_fake(
     needs_dx1: bool,
     needs_dx2: bool,
     needs_dw: bool,
+    z_loss_weight: float = 0.0,
 ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     return (
         torch.empty_like(x1, memory_format=torch.contiguous_format)
@@ -2060,10 +2170,11 @@ def _triton_dual_linear_ce_bwd_fake(
 
 
 def _dual_setup_context(ctx, inputs, output):
-    x1, x2, weight, targets, ignore_index = inputs
+    x1, x2, weight, targets, ignore_index, z_loss_weight = inputs
     _, _, lse1, lse2, denom = output
     ctx.save_for_backward(x1, x2, weight, targets, lse1, lse2, denom)
     ctx.ignore_index = ignore_index
+    ctx.z_loss_weight = float(z_loss_weight)
 
 
 def _dual_backward(ctx, grad_loss1, grad_loss2, _g_lse1, _g_lse2, _g_denom):
@@ -2087,11 +2198,13 @@ def _dual_backward(ctx, grad_loss1, grad_loss2, _g_lse1, _g_lse2, _g_denom):
         needs_dx1,
         needs_dx2,
         needs_dw,
+        ctx.z_loss_weight,
     )
     return (
         dx1 if needs_dx1 else None,
         dx2 if needs_dx2 else None,
         dw if needs_dw else None,
+        None,
         None,
         None,
     )
@@ -2106,6 +2219,7 @@ def triton_dual_linear_cross_entropy(
     weight: torch.Tensor,
     targets: torch.Tensor,
     ignore_index: int = -100,
+    z_loss_weight: float = 0.0,
 ) -> Tuple[torch.Tensor, torch.Tensor]:
     """Single-pass dual-exit fused Linear Cross-Entropy streaming `weight` ONCE.
 
@@ -2115,5 +2229,7 @@ def triton_dual_linear_cross_entropy(
     x1 = hidden_emb_1.reshape(-1, hidden_emb_1.shape[-1])
     x2 = hidden_emb_2.reshape(-1, hidden_emb_2.shape[-1])
     t = targets.reshape(-1)
-    loss1, loss2, _, _, _ = _triton_dual_linear_ce_fwd_op(x1, x2, weight, t, int(ignore_index))
+    loss1, loss2, _, _, _ = _triton_dual_linear_ce_fwd_op(
+        x1, x2, weight, t, int(ignore_index), float(z_loss_weight)
+    )
     return loss1, loss2

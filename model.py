@@ -27,6 +27,43 @@ from tokenizer_utils import build_canonicalization_table
 
 
 @dataclass
+class LoopedKVCache:
+    """Per-(stage, loop, layer) KV cache plus Engram & Canon-A/C Conv1D ring buffers."""
+
+    kv: dict[tuple[Any, ...], tuple[torch.Tensor, torch.Tensor]]
+    conv_states: dict[tuple[Any, ...], torch.Tensor]
+    engram_canon_history: Optional[torch.Tensor] = None
+    seq_len: int = 0
+
+    def __init__(self) -> None:
+        self.kv = {}
+        self.conv_states = {}
+        self.engram_canon_history = None
+        self.seq_len = 0
+
+    def update_kv(
+        self, key: tuple[Any, ...], k: torch.Tensor, v: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        if key in self.kv:
+            k_prev, v_prev = self.kv[key]
+            k_cat = torch.cat((k_prev, k), dim=2)
+            v_cat = torch.cat((v_prev, v), dim=2)
+        else:
+            k_cat, v_cat = k, v
+        self.kv[key] = (k_cat.detach(), v_cat.detach())
+        return k_cat, v_cat
+
+    def get_conv_state(self, key: tuple[Any, ...]) -> Optional[torch.Tensor]:
+        return self.conv_states.get(key)
+
+    def set_conv_state(self, key: tuple[Any, ...], state: torch.Tensor) -> None:
+        self.conv_states[key] = state.detach()
+
+    def advance(self, n_tokens: int) -> None:
+        self.seq_len += int(n_tokens)
+
+
+@dataclass
 class ModelOutput:
     logits: Optional[torch.Tensor] = None
     loss: Optional[torch.Tensor] = None
@@ -34,6 +71,293 @@ class ModelOutput:
     exit_losses: Optional[list[torch.Tensor]] = None
     exit_hiddens: Optional[list[torch.Tensor]] = None
     final_hidden: Optional[torch.Tensor] = None
+    past_key_values: Optional[LoopedKVCache] = None
+
+
+class PerHeadRMSNorm(nn.Module):
+    """Per-head RMSNorm with weight shape (n_heads, head_dim)."""
+
+    def __init__(self, n_heads: int, head_dim: int, eps: float = 1e-6) -> None:
+        super().__init__()
+        self.n_heads = n_heads
+        self.head_dim = head_dim
+        self.eps = eps
+        self.weight = nn.Parameter(torch.ones(n_heads, head_dim))
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        x_f = x.float()
+        rstd = torch.rsqrt(x_f.pow(2).mean(dim=-1, keepdim=True) + self.eps)
+        return (x_f * rstd * self.weight.float()).to(dtype=x.dtype)
+
+
+class CausalDepthwiseConv1d(nn.Module):
+    """Short causal depthwise Conv1D (Canon-A / Canon-C) with zero-init identity start."""
+
+    def __init__(self, dim: int, kernel_size: int = 4) -> None:
+        super().__init__()
+        self.dim = dim
+        self.kernel_size = kernel_size
+        self.dw_conv = nn.Conv1d(
+            in_channels=dim,
+            out_channels=dim,
+            kernel_size=kernel_size,
+            groups=dim,
+            padding=0,
+            bias=True,
+        )
+        nn.init.zeros_(self.dw_conv.weight)
+        nn.init.zeros_(self.dw_conv.bias)
+
+    def forward(
+        self,
+        x: torch.Tensor,
+        cache: Optional[LoopedKVCache] = None,
+        cache_key: Optional[tuple[Any, ...]] = None,
+    ) -> torch.Tensor:
+        B, T, _ = x.shape
+        x_t = x.transpose(1, 2)
+        if cache is not None and cache_key is not None and self.kernel_size > 1:
+            k_pad = self.kernel_size - 1
+            state = cache.get_conv_state(cache_key)
+            if state is None:
+                state = torch.zeros((B, self.dim, k_pad), dtype=x.dtype, device=x.device)
+            x_ext = torch.cat((state, x_t), dim=-1)
+            out = F.conv1d(
+                x_ext, self.dw_conv.weight, self.dw_conv.bias, padding=0, groups=self.dim
+            )
+            cache.set_conv_state(cache_key, x_ext[..., -k_pad:])
+        elif self.kernel_size > 1:
+            out = F.conv1d(
+                x_t,
+                self.dw_conv.weight,
+                self.dw_conv.bias,
+                padding=self.kernel_size - 1,
+                groups=self.dim,
+            )[..., :T]
+        else:
+            out = self.dw_conv(x_t)
+        return x + out.transpose(1, 2)
+
+
+class FourierStepConditioner(nn.Module):
+    """32-frequency Fourier continuous step conditioning + AdaLN-Zero FiLM for arbitrary R."""
+
+    def __init__(self, dim: int, n_core_layers: int, n_freqs: int = 32) -> None:
+        super().__init__()
+        self.dim = dim
+        self.n_core_layers = n_core_layers
+        self.n_freqs = n_freqs
+        d_feat = 2 * n_freqs
+        freqs = 1.0 / (10_000.0 ** (torch.arange(0, n_freqs, dtype=torch.float32) / n_freqs))
+        self.register_buffer("freqs", freqs, persistent=False)
+        self.mlp = nn.Sequential(
+            nn.Linear(d_feat, d_feat),
+            nn.SiLU(),
+        )
+        self.step_proj = nn.Linear(d_feat, dim)
+        self.film_proj = nn.Linear(d_feat, 2 * n_core_layers * dim)
+        self._zero_init_outputs()
+
+    def _zero_init_outputs(self) -> None:
+        nn.init.zeros_(self.step_proj.weight)
+        nn.init.zeros_(self.step_proj.bias)
+        nn.init.zeros_(self.film_proj.weight)
+        nn.init.zeros_(self.film_proj.bias)
+
+    def forward(
+        self, r: int, dtype: torch.dtype
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        ang = float(r) * self.freqs
+        feat = torch.cat((ang.sin(), ang.cos()), dim=-1).to(dtype=self.mlp[0].weight.dtype)
+        h_r = self.mlp(feat)
+        step_vec = self.step_proj(h_r).to(dtype=dtype)
+        scales = self.film_proj(h_r).view(2, self.n_core_layers, self.dim)
+        attn_scales = (1.0 + scales[0]).to(dtype=dtype)
+        ffn_scales = (1.0 + scales[1]).to(dtype=dtype)
+        return step_vec, attn_scales, ffn_scales
+
+
+_SPLITMIX_C1 = 0xBF58476D1CE4E5B9 & 0x7FFFFFFFFFFFFFFF
+_SPLITMIX_C2 = 0x94D049BB133111EB & 0x7FFFFFFFFFFFFFFF
+_ENGRAM_POS_MASK = 0x7FFFFFFFFFFFFFFF
+
+
+class EngramTableV2(EngramTable):
+    """Opt-in EngramTable extension adding 1-gram canonical head and SplitMix64 finalizer."""
+
+    def __init__(
+        self,
+        *args: Any,
+        engram_1gram: bool = False,
+        engram_splitmix64: bool = False,
+        **kwargs: Any,
+    ) -> None:
+        init_std = kwargs.get("init_std", 0.02)
+        super().__init__(*args, **kwargs)
+        self.engram_1gram = bool(engram_1gram)
+        self.use_splitmix64 = bool(engram_splitmix64)
+        if self.engram_1gram:
+            if self.canon_table.is_meta:
+                n_canon = self.vocab_size + 1
+            else:
+                n_canon = int(self.canon_table.max().item()) + 1
+            self.table_1gram = nn.Embedding(n_canon, self.d_head)
+            nn.init.normal_(self.table_1gram.weight, mean=0.0, std=init_std)
+            self.engram_dim = self.n_heads * self.d_head + self.d_head
+        else:
+            self.table_1gram = None
+
+    def forward(self, input_ids: torch.Tensor) -> torch.Tensor:
+        return _engram_table_forward_with_cache(self, input_ids, cache=None)
+
+
+class EngramGateV2(EngramGate):
+    """Opt-in EngramGate extension adding per-loop gate_bias/gate_temp and zero-init dw_conv."""
+
+    def __init__(
+        self,
+        *args: Any,
+        engram_loop_gate_bias: bool = False,
+        engram_zero_init_conv: bool = False,
+        max_loops: int = 8,
+        **kwargs: Any,
+    ) -> None:
+        super().__init__(*args, **kwargs)
+        self.use_loop_gate_bias = bool(engram_loop_gate_bias)
+        self.use_zero_init_conv = bool(engram_zero_init_conv)
+        if self.use_zero_init_conv:
+            # Zero-init ONLY dw_conv.weight (never v_proj, avoiding 0-grad deadlock).
+            nn.init.zeros_(self.dw_conv.weight)
+            nn.init.zeros_(self.dw_conv.bias)
+        if self.use_loop_gate_bias:
+            bias_val = -1.0 if self.use_zero_init_conv else 0.0
+            self.loop_gate_bias = nn.Parameter(torch.full((max_loops,), bias_val))
+            self.loop_gate_temp = nn.Parameter(torch.ones(max_loops))
+            self.gate_bias = None
+        elif self.use_zero_init_conv:
+            self.loop_gate_bias = None
+            self.loop_gate_temp = None
+            self.gate_bias = nn.Parameter(torch.full((1,), -1.0))
+        else:
+            self.loop_gate_bias = None
+            self.loop_gate_temp = None
+            self.gate_bias = None
+
+
+def _engram_table_forward_with_cache(
+    table: EngramTable,
+    input_ids: torch.Tensor,
+    cache: Optional[LoopedKVCache] = None,
+) -> torch.Tensor:
+    """Run EngramTable (v1 or v2) with optional 2-token canonical history ring buffer."""
+    if cache is None and type(table) is EngramTable:
+        return table(input_ids)
+
+    c0 = table._canonicalize(input_ids)  # (B, T), int64
+    B, T = c0.shape
+    if cache is not None:
+        hist = cache.engram_canon_history
+        if hist is None:
+            hist = torch.zeros((B, 2), dtype=torch.int64, device=c0.device)
+        c_ext = torch.cat((hist, c0), dim=1)  # (B, 2 + T)
+        c2 = c_ext[:, 0:T]
+        c1 = c_ext[:, 1 : T + 1]
+        c0_cur = c_ext[:, 2 : T + 2]
+        cache.engram_canon_history = c_ext[:, -2:].detach()
+    else:
+        c0_cur = c0
+        c1 = F.pad(c0[:, :-1], (1, 0), value=0)[:, :T]
+        c2 = F.pad(c0[:, :-2], (2, 0), value=0)[:, :T]
+
+    h = (
+        (c2.unsqueeze(-1) * table._hash_m_c2)
+        ^ (c1.unsqueeze(-1) * table._hash_m_c1)
+        ^ (c0_cur.unsqueeze(-1) * table._hash_m_c0)
+    ) & _ENGRAM_POS_MASK
+    if getattr(table, "use_splitmix64", False):
+        h = (h ^ (h >> 30)) & _ENGRAM_POS_MASK
+        h = (h * _SPLITMIX_C1) & _ENGRAM_POS_MASK
+        h = (h ^ (h >> 27)) & _ENGRAM_POS_MASK
+        h = (h * _SPLITMIX_C2) & _ENGRAM_POS_MASK
+        h = (h ^ (h >> 31)) & _ENGRAM_POS_MASK
+
+    indices = torch.remainder(h, table._table_primes) + table._table_offsets
+    if table.total_rows < (1 << 31):
+        indices = indices.to(dtype=torch.int32)
+    engram = F.embedding(indices, table.table.weight).reshape(B, T, table.n_heads * table.d_head)
+    if getattr(table, "engram_1gram", False) and getattr(table, "table_1gram", None) is not None:
+        e1 = F.embedding(c0_cur, table.table_1gram.weight)
+        engram = torch.cat((e1, engram), dim=-1)
+    return table.dropout(engram)
+
+
+def _engram_gate_forward_residual(
+    gate: EngramGate,
+    delta: torch.Tensor,
+    residual: Optional[torch.Tensor],
+    k_n: torch.Tensor,
+    v: torch.Tensor,
+    cache: Optional[LoopedKVCache] = None,
+    cache_key: Optional[tuple[Any, ...]] = None,
+    loop_idx: Optional[int] = None,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Run EngramGate (v1 or v2) with optional Conv1D ring buffer and per-loop gate bias/temp."""
+    if cache is None and type(gate) is EngramGate:
+        return gate.forward_with_kv_residual(delta, residual, k_n, v)
+
+    if residual is not None:
+        if gate.use_fused_ops:
+            q_n, h = fused_add_rms_norm(delta, residual, gate.h_norm.weight, gate.h_norm.eps)
+        else:
+            h = delta + residual
+            q_n = gate.h_norm(h)
+    else:
+        h = delta
+        q_n = gate.h_norm(h)
+
+    k_n_h = k_n if k_n.dtype == q_n.dtype else k_n.to(dtype=q_n.dtype)
+    v_h = v if v.dtype == q_n.dtype else v.to(dtype=q_n.dtype)
+    gate_logits = (q_n * k_n_h).sum(dim=-1, keepdim=True) * gate.scale
+    if isinstance(gate, EngramGateV2):
+        if gate.loop_gate_bias is not None and loop_idx is not None:
+            r_c = min(int(loop_idx), gate.loop_gate_bias.shape[0] - 1)
+            gate_logits = (
+                gate_logits * gate.loop_gate_temp[r_c].to(dtype=gate_logits.dtype)
+                + gate.loop_gate_bias[r_c].to(dtype=gate_logits.dtype)
+            )
+        elif gate.gate_bias is not None:
+            gate_logits = gate_logits + gate.gate_bias.to(dtype=gate_logits.dtype)
+    alpha = torch.sigmoid(gate_logits)
+
+    gv = alpha * v_h  # (B, T, dim)
+    B, T, _ = gv.shape
+    gv_t = gv.transpose(1, 2)  # (B, dim, T)
+    if cache is not None and cache_key is not None and gate.conv_kernel > 1:
+        k_pad = gate.conv_kernel - 1
+        state = cache.get_conv_state(cache_key)
+        if state is None:
+            state = torch.zeros((B, gate.dim, k_pad), dtype=gv.dtype, device=gv.device)
+        gv_ext = torch.cat((state, gv_t), dim=-1)
+        conv_out = F.conv1d(
+            gv_ext,
+            gate.dw_conv.weight,
+            gate.dw_conv.bias,
+            padding=0,
+            groups=gate.dim,
+        )
+        cache.set_conv_state(cache_key, gv_ext[..., -k_pad:])
+    elif gate.conv_kernel > 1:
+        conv_out = F.conv1d(
+            gv_t,
+            gate.dw_conv.weight,
+            gate.dw_conv.bias,
+            padding=gate.conv_kernel - 1,
+            groups=gate.dim,
+        )[..., :T]
+    else:
+        conv_out = gate.dw_conv(gv_t)
+    conv_out = F.silu(conv_out).transpose(1, 2)
+    return conv_out, h
 
 
 class RMSNorm(nn.Module):
@@ -88,13 +412,16 @@ class RotaryEmbedding(nn.Module):
         self._cos_typed = None
         self._sin_typed = None
 
-    def forward(self, seq_len: int, dtype: torch.dtype) -> tuple[torch.Tensor, torch.Tensor]:
-        if seq_len > self._cached_len:
-            self._build_cache(seq_len)
+    def forward(
+        self, seq_len: int, dtype: torch.dtype, offset: int = 0
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        end = offset + seq_len
+        if end > self._cached_len:
+            self._build_cache(end)
         if dtype == self.cos_cached.dtype:
             return (
-                self.cos_cached[:, :seq_len, :, :],
-                self.sin_cached[:, :seq_len, :, :],
+                self.cos_cached[:, offset:end, :, :],
+                self.sin_cached[:, offset:end, :, :],
             )
         key = (dtype, self.cos_cached.device, self._cached_len)
         if self._typed_cache_key != key or self._cos_typed is None or self._sin_typed is None:
@@ -102,8 +429,8 @@ class RotaryEmbedding(nn.Module):
             self._sin_typed = self.sin_cached.to(dtype=dtype)
             self._typed_cache_key = key
         return (
-            self._cos_typed[:, :seq_len, :, :],
-            self._sin_typed[:, :seq_len, :, :],
+            self._cos_typed[:, offset:end, :, :],
+            self._sin_typed[:, offset:end, :, :],
         )
 
 
@@ -124,11 +451,18 @@ def _run_sdpa(
     v: torch.Tensor,
     enable_gqa: bool,
     sdpa_backend: str = "auto",
+    is_causal: bool = True,
+    attn_mask: Optional[torch.Tensor] = None,
 ) -> torch.Tensor:
+    sdpa_kwargs: dict[str, Any] = {
+        "enable_gqa": enable_gqa,
+        "is_causal": False if attn_mask is not None else is_causal,
+    }
+    if attn_mask is not None:
+        sdpa_kwargs["attn_mask"] = attn_mask
+
     if sdpa_backend == "auto" or not q.is_cuda:
-        return F.scaled_dot_product_attention(
-            q, k, v, is_causal=True, enable_gqa=enable_gqa
-        )
+        return F.scaled_dot_product_attention(q, k, v, **sdpa_kwargs)
     from torch.nn.attention import SDPBackend, sdpa_kernel
 
     backend_map = {
@@ -141,18 +475,14 @@ def _run_sdpa(
         raise ValueError(f"Unknown sdpa_backend {sdpa_backend!r}")
     try:
         with sdpa_kernel(backend_map[sdpa_backend]):
-            return F.scaled_dot_product_attention(
-                q, k, v, is_causal=True, enable_gqa=enable_gqa
-            )
+            return F.scaled_dot_product_attention(q, k, v, **sdpa_kwargs)
     except RuntimeError as err:
         warnings.warn(
             f"SDPA backend {sdpa_backend!r} failed ({err}); falling back to auto.",
             RuntimeWarning,
             stacklevel=2,
         )
-        return F.scaled_dot_product_attention(
-            q, k, v, is_causal=True, enable_gqa=enable_gqa
-        )
+        return F.scaled_dot_product_attention(q, k, v, **sdpa_kwargs)
 
 
 class GQAAttention(nn.Module):
@@ -173,13 +503,26 @@ class GQAAttention(nn.Module):
         self.kv_dim = self.n_kv_heads * self.head_dim
         self.sdpa_backend = getattr(cfg, "sdpa_backend", "auto")
         self.use_fused_ops = bool(getattr(cfg, "use_fused_ops", True))
+        self.per_head_qk_norm = bool(getattr(cfg, "per_head_qk_norm", False))
+        self.use_gated_attn = bool(getattr(cfg, "use_gated_attn", False))
 
         # Fused QKV linear: 1 wider GEMM (dim -> q_dim + 2*kv_dim) instead of 3 small GEMMs.
         self.qkv_proj = nn.Linear(self.dim, self.q_dim + 2 * self.kv_dim, bias=False)
         self.o_proj = nn.Linear(self.q_dim, self.dim, bias=False)
 
-        self.q_norm = RMSNorm(self.head_dim, eps=cfg.norm_eps)
-        self.k_norm = RMSNorm(self.head_dim, eps=cfg.norm_eps)
+        if self.per_head_qk_norm:
+            self.q_norm: nn.Module = PerHeadRMSNorm(self.n_heads, self.head_dim, eps=cfg.norm_eps)
+            self.k_norm: nn.Module = PerHeadRMSNorm(self.n_kv_heads, self.head_dim, eps=cfg.norm_eps)
+        else:
+            self.q_norm = RMSNorm(self.head_dim, eps=cfg.norm_eps)
+            self.k_norm = RMSNorm(self.head_dim, eps=cfg.norm_eps)
+
+        if self.use_gated_attn:
+            self.gate_proj: Optional[nn.Linear] = nn.Linear(self.dim, self.n_heads, bias=True)
+            nn.init.normal_(self.gate_proj.weight, mean=0.0, std=cfg.init_std)
+            nn.init.constant_(self.gate_proj.bias, 1.0)
+        else:
+            self.gate_proj = None
 
     def _load_from_state_dict(
         self,
@@ -207,12 +550,20 @@ class GQAAttention(nn.Module):
         )
 
     def forward(
-        self, x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor
-    ) -> torch.Tensor:
+        self,
+        x: torch.Tensor,
+        cos: torch.Tensor,
+        sin: torch.Tensor,
+        kv_cache: Optional[LoopedKVCache] = None,
+        cache_key: Optional[tuple[Any, ...]] = None,
+        v_residual: Optional[torch.Tensor] = None,
+        v_res_lambda: Optional[torch.Tensor] = None,
+        return_v: bool = False,
+    ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
         B, T, _ = x.shape
         qkv = self.qkv_proj(x)
 
-        if self.use_fused_ops:
+        if self.use_fused_ops and not self.per_head_qk_norm:
             # Single-pass QKV split + QK RMSNorm + interleaved RoPE in BTHD layout.
             q, k, v = fused_qkv_qk_norm_rope(
                 qkv,
@@ -238,11 +589,47 @@ class GQAAttention(nn.Module):
             ).transpose(1, 2)
             v = v_raw.view(B, T, self.n_kv_heads, self.head_dim).transpose(1, 2)
 
+        v_raw_out = v if return_v else None
+        if v_residual is not None and v_res_lambda is not None:
+            lam = v_res_lambda.to(dtype=v.dtype)
+            v = (1.0 - lam) * v + lam * v_residual.to(dtype=v.dtype)
+
+        past_len = 0
+        if kv_cache is not None and cache_key is not None:
+            if cache_key in kv_cache.kv:
+                past_len = kv_cache.kv[cache_key][0].shape[2]
+            k, v = kv_cache.update_kv(cache_key, k, v)
+
+        attn_mask: Optional[torch.Tensor] = None
+        if past_len == 0:
+            is_causal = True
+        elif T == 1:
+            is_causal = False
+        else:
+            total_k = past_len + T
+            q_pos = torch.arange(past_len, total_k, device=q.device)[:, None]
+            k_pos = torch.arange(total_k, device=q.device)[None, :]
+            attn_mask = q_pos >= k_pos
+            is_causal = False
+
         out = _run_sdpa(
-            q, k, v, enable_gqa=(self.n_rep > 1), sdpa_backend=self.sdpa_backend
+            q,
+            k,
+            v,
+            enable_gqa=(self.n_rep > 1),
+            sdpa_backend=self.sdpa_backend,
+            is_causal=is_causal,
+            attn_mask=attn_mask,
         )
+        if self.gate_proj is not None:
+            gate = torch.sigmoid(self.gate_proj(x)).transpose(1, 2).unsqueeze(-1)
+            out = out * gate
         out = out.transpose(1, 2).contiguous().view(B, T, self.q_dim)
-        return self.o_proj(out)
+        proj = self.o_proj(out)
+        if return_v:
+            assert v_raw_out is not None
+            return proj, v_raw_out
+        return proj
 
 
 class SwiGLU(nn.Module):
@@ -286,18 +673,38 @@ class SwiGLU(nn.Module):
 
 
 class TransformerBlock(nn.Module):
-    def __init__(self, cfg: ModelConfig) -> None:
+    def __init__(self, cfg: ModelConfig, is_core: bool = False) -> None:
         super().__init__()
         self.use_fused_ops = bool(getattr(cfg, "use_fused_ops", True))
+        self.use_peri_ln = bool(getattr(cfg, "use_peri_ln", False))
+        self.use_canon_ac = bool(getattr(cfg, "use_canon_ac", False)) and is_core
         self.attn_norm = RMSNorm(cfg.dim, eps=cfg.norm_eps)
         self.attn = GQAAttention(cfg)
         self.ffn_norm = RMSNorm(cfg.dim, eps=cfg.norm_eps)
         self.ffn = SwiGLU(cfg.dim, cfg.d_ff, use_fused_ops=self.use_fused_ops)
+        if self.use_peri_ln:
+            self.post_attn_norm: Optional[RMSNorm] = RMSNorm(cfg.dim, eps=cfg.norm_eps)
+            self.post_ffn_norm: Optional[RMSNorm] = RMSNorm(cfg.dim, eps=cfg.norm_eps)
+        else:
+            self.post_attn_norm = None
+            self.post_ffn_norm = None
+        if self.use_canon_ac:
+            self.canon_a: Optional[CausalDepthwiseConv1d] = CausalDepthwiseConv1d(cfg.dim, kernel_size=4)
+            self.canon_c: Optional[CausalDepthwiseConv1d] = CausalDepthwiseConv1d(cfg.dim, kernel_size=4)
+        else:
+            self.canon_a = None
+            self.canon_c = None
 
     def _ffn_residual(
         self, x: torch.Tensor, ffn_scale: Optional[torch.Tensor]
     ) -> torch.Tensor:
-        return self.ffn(self.ffn_norm(x, scale=ffn_scale))
+        ffn_in = self.ffn_norm(x, scale=ffn_scale)
+        if self.canon_c is not None:
+            ffn_in = self.canon_c(ffn_in)
+        ffn_out = self.ffn(ffn_in)
+        if self.post_ffn_norm is not None:
+            ffn_out = self.post_ffn_norm(ffn_out)
+        return ffn_out
 
     def forward_residual(
         self,
@@ -308,7 +715,12 @@ class TransformerBlock(nn.Module):
         attn_scale: Optional[torch.Tensor] = None,
         ffn_scale: Optional[torch.Tensor] = None,
         checkpoint_mlp: bool = False,
-    ) -> tuple[torch.Tensor, torch.Tensor]:
+        kv_cache: Optional[LoopedKVCache] = None,
+        cache_key: Optional[tuple[Any, ...]] = None,
+        v_residual: Optional[torch.Tensor] = None,
+        v_res_lambda: Optional[torch.Tensor] = None,
+        return_v: bool = False,
+    ) -> tuple[torch.Tensor, torch.Tensor] | tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         """Run block fusing pending `(hidden, residual)` into `attn_norm` and `attn_out` into `ffn_norm`.
 
         Returns `(ffn_out, residual)` so the next block (or final_norm / EngramGate) fuses the
@@ -328,7 +740,29 @@ class TransformerBlock(nn.Module):
             res = hidden + residual
             attn_in = self.attn_norm(res, scale=attn_scale)
 
-        attn_out = self.attn(attn_in, cos, sin)
+        if self.canon_a is not None:
+            canon_a_key = (cache_key + ("canon_a",)) if cache_key is not None else None
+            attn_in = self.canon_a(attn_in, cache=kv_cache, cache_key=canon_a_key)
+
+        attn_res = self.attn(
+            attn_in,
+            cos,
+            sin,
+            kv_cache=kv_cache,
+            cache_key=cache_key,
+            v_residual=v_residual,
+            v_res_lambda=v_res_lambda,
+            return_v=return_v,
+        )
+        if return_v:
+            attn_out, v_out = attn_res
+        else:
+            attn_out = attn_res
+            v_out = None
+
+        if self.post_attn_norm is not None:
+            attn_out = self.post_attn_norm(attn_out)
+
         if self.use_fused_ops:
             ffn_in, res = fused_add_rms_norm(
                 attn_out,
@@ -336,21 +770,38 @@ class TransformerBlock(nn.Module):
                 self.ffn_norm.effective_weight(ffn_scale),
                 self.ffn_norm.eps,
             )
+            if self.canon_c is not None:
+                canon_c_key = (cache_key + ("canon_c",)) if cache_key is not None else None
+                ffn_in = self.canon_c(ffn_in, cache=kv_cache, cache_key=canon_c_key)
             if checkpoint_mlp and self.training:
                 ffn_out = checkpoint(
                     self.ffn, ffn_in, use_reentrant=False, preserve_rng_state=False
                 )
             else:
                 ffn_out = self.ffn(ffn_in)
+            if self.post_ffn_norm is not None:
+                ffn_out = self.post_ffn_norm(ffn_out)
+            if return_v:
+                assert v_out is not None
+                return ffn_out, res, v_out
             return ffn_out, res
 
         res = res + attn_out
-        if checkpoint_mlp and self.training:
+        if checkpoint_mlp and self.training and kv_cache is None:
             ffn_out = checkpoint(
                 self._ffn_residual, res, ffn_scale, use_reentrant=False, preserve_rng_state=False
             )
         else:
-            ffn_out = self.ffn(self.ffn_norm(res, scale=ffn_scale))
+            ffn_in = self.ffn_norm(res, scale=ffn_scale)
+            if self.canon_c is not None:
+                canon_c_key = (cache_key + ("canon_c",)) if cache_key is not None else None
+                ffn_in = self.canon_c(ffn_in, cache=kv_cache, cache_key=canon_c_key)
+            ffn_out = self.ffn(ffn_in)
+            if self.post_ffn_norm is not None:
+                ffn_out = self.post_ffn_norm(ffn_out)
+        if return_v:
+            assert v_out is not None
+            return ffn_out, res, v_out
         return ffn_out, res
 
     def forward(
@@ -434,7 +885,7 @@ class PreludeGate(nn.Module):
 class BaseFactorizedLM(nn.Module):
     """Shared factorized tied input/output embeddings and RoPE utilities."""
 
-    VALID_CKPT_MODES = ("none", "mlp", "every2", "full")
+    VALID_CKPT_MODES = ("none", "mlp", "every2", "full", "loop")
 
     def __init__(self, cfg: ModelConfig) -> None:
         super().__init__()
@@ -445,22 +896,44 @@ class BaseFactorizedLM(nn.Module):
         self.tok_emb = nn.Embedding(cfg.vocab_size, cfg.d_emb)
         self.emb_proj_in = nn.Linear(cfg.d_emb, cfg.dim, bias=False)
         self.emb_proj_out = nn.Linear(cfg.dim, cfg.d_emb, bias=False)
+        if getattr(cfg, "vocab_bias", False):
+            self.vocab_bias: Optional[nn.Parameter] = nn.Parameter(torch.zeros(cfg.vocab_size))
+        else:
+            self.vocab_bias = None
         self.final_norm = RMSNorm(cfg.dim, eps=cfg.norm_eps)
         self.rope = RotaryEmbedding(cfg.head_dim, cfg.max_seq_len, cfg.rope_theta)
 
     def _init_backbone_weights(self) -> None:
         std = self.cfg.init_std
+        depth_scaled = bool(getattr(self.cfg, "depth_scaled_init", False))
+        resid_std = std / math.sqrt(2.0 * max(1, self.cfg.effective_layers)) if depth_scaled else std
         for name, mod in self.named_modules():
             if name.startswith("engram_"):
                 continue
             if isinstance(mod, nn.Linear):
-                nn.init.normal_(mod.weight, mean=0.0, std=std)
-                if mod.bias is not None and not name.endswith("prelude_gate.gate_proj"):
-                    nn.init.zeros_(mod.bias)
+                if depth_scaled and (name.endswith(".o_proj") or name.endswith(".down_proj")):
+                    nn.init.normal_(mod.weight, mean=0.0, std=resid_std)
+                else:
+                    nn.init.normal_(mod.weight, mean=0.0, std=std)
+                if mod.bias is not None:
+                    if name.endswith("prelude_gate.gate_proj"):
+                        nn.init.constant_(mod.bias, -1.0)
+                    elif name.endswith(".attn.gate_proj"):
+                        nn.init.constant_(mod.bias, 1.0)
+                    else:
+                        nn.init.zeros_(mod.bias)
             elif isinstance(mod, nn.Embedding):
                 nn.init.normal_(mod.weight, mean=0.0, std=std)
+            elif isinstance(mod, CausalDepthwiseConv1d):
+                nn.init.zeros_(mod.dw_conv.weight)
+                nn.init.zeros_(mod.dw_conv.bias)
         # Preserve token embedding variance through the factorized projection (std = 1/sqrt(d_emb)).
         nn.init.normal_(self.emb_proj_in.weight, mean=0.0, std=1.0 / math.sqrt(self.cfg.d_emb))
+        if self.vocab_bias is not None:
+            nn.init.zeros_(self.vocab_bias)
+        step_cond = getattr(self, "step_cond", None)
+        if isinstance(step_cond, FourierStepConditioner):
+            step_cond._zero_init_outputs()
 
     def embed_tokens(self, input_ids: torch.Tensor) -> torch.Tensor:
         return self.emb_proj_in(self.tok_emb(input_ids))
@@ -479,8 +952,38 @@ class BaseFactorizedLM(nn.Module):
         h = hidden if residual is None else (hidden + residual)
         return self.project_emb(h)
 
+    def _project_logits_from_emb(self, h_emb: torch.Tensor) -> torch.Tensor:
+        bias = self.vocab_bias
+        if bias is not None and bias.dtype != h_emb.dtype:
+            bias = bias.to(dtype=h_emb.dtype)
+        return F.linear(h_emb, self.tok_emb.weight, bias)
+
     def project_logits(self, h: torch.Tensor) -> torch.Tensor:
-        return F.linear(self.project_emb(h), self.tok_emb.weight)
+        return self._project_logits_from_emb(self.project_emb(h))
+
+    def _chunked_ce_with_bias(
+        self,
+        h_emb: torch.Tensor,
+        targets: torch.Tensor,
+        chunk_size: Optional[int] = None,
+    ) -> torch.Tensor:
+        cs = self.cfg.ce_chunk_size if chunk_size is None else int(chunk_size)
+        flat_h = h_emb.reshape(-1, h_emb.shape[-1])
+        flat_t = targets.reshape(-1)
+        n_tok = flat_h.shape[0]
+        loss_sum = torch.zeros((), dtype=torch.float32, device=flat_h.device)
+        w = self.tok_emb.weight
+        b = self.vocab_bias
+        if b is not None and b.dtype != flat_h.dtype:
+            b = b.to(dtype=flat_h.dtype)
+        for start in range(0, n_tok, cs):
+            end = min(start + cs, n_tok)
+            logits_c = F.linear(flat_h[start:end], w, b).float()
+            loss_sum = loss_sum + F.cross_entropy(
+                logits_c, flat_t[start:end], ignore_index=-100, reduction="sum"
+            )
+        valid_count = (flat_t != -100).sum().clamp(min=1).to(dtype=torch.float32)
+        return loss_sum / valid_count
 
     def compute_ce_loss(
         self,
@@ -490,6 +993,8 @@ class BaseFactorizedLM(nn.Module):
     ) -> torch.Tensor:
         h_emb = self.project_emb(h)
         cs = self.cfg.ce_chunk_size if chunk_size is None else int(chunk_size)
+        if self.vocab_bias is not None:
+            return self._chunked_ce_with_bias(h_emb, targets, chunk_size=cs)
         return chunked_linear_cross_entropy(
             h_emb,
             self.tok_emb.weight,
@@ -545,22 +1050,51 @@ class BaseFactorizedLM(nn.Module):
         attn_scale: Optional[torch.Tensor] = None,
         ffn_scale: Optional[torch.Tensor] = None,
         block_idx: int = 0,
-    ) -> tuple[torch.Tensor, Optional[torch.Tensor]]:
+        kv_cache: Optional[LoopedKVCache] = None,
+        cache_key: Optional[tuple[Any, ...]] = None,
+        v_residual: Optional[torch.Tensor] = None,
+        v_res_lambda: Optional[torch.Tensor] = None,
+        return_v: bool = False,
+    ) -> tuple[torch.Tensor, Optional[torch.Tensor]] | tuple[torch.Tensor, Optional[torch.Tensor], torch.Tensor]:
         mode = self.grad_checkpoint_mode
-        if self.training and (mode == "full" or (mode == "every2" and (block_idx % 2 == 1))):
-            x = hidden if residual is None else (hidden + residual)
-            return (
-                checkpoint(
-                    block,
-                    x,
+        if (
+            self.training
+            and kv_cache is None
+            and (mode == "full" or (mode == "every2" and (block_idx % 2 == 1)))
+        ):
+            # Preserve `(hidden, residual)` tuple across checkpointing without eagerly
+            # materializing `hidden + residual` (#29).
+            def _ckpt_fn(
+                h_in: torch.Tensor,
+                res_in: Optional[torch.Tensor],
+                a_s: Optional[torch.Tensor],
+                f_s: Optional[torch.Tensor],
+                v_res: Optional[torch.Tensor],
+                v_lam: Optional[torch.Tensor],
+            ):
+                return block.forward_residual(
+                    h_in,
+                    res_in,
                     cos,
                     sin,
-                    attn_scale,
-                    ffn_scale,
-                    use_reentrant=False,
-                    preserve_rng_state=False,
-                ),
-                None,
+                    attn_scale=a_s,
+                    ffn_scale=f_s,
+                    checkpoint_mlp=False,
+                    v_residual=v_res,
+                    v_res_lambda=v_lam,
+                    return_v=return_v,
+                )
+
+            return checkpoint(
+                _ckpt_fn,
+                hidden,
+                residual,
+                attn_scale,
+                ffn_scale,
+                v_residual,
+                v_res_lambda,
+                use_reentrant=False,
+                preserve_rng_state=False,
             )
         return block.forward_residual(
             hidden,
@@ -570,6 +1104,11 @@ class BaseFactorizedLM(nn.Module):
             attn_scale=attn_scale,
             ffn_scale=ffn_scale,
             checkpoint_mlp=(self.training and mode == "mlp"),
+            kv_cache=kv_cache,
+            cache_key=cache_key,
+            v_residual=v_residual,
+            v_res_lambda=v_res_lambda,
+            return_v=return_v,
         )
 
 
@@ -591,14 +1130,39 @@ class PlainTransformer(BaseFactorizedLM):
         return_final_hidden: bool = False,
         deep_supervision: str = "full",  # ignored for plain_50m; kept for uniform API
         aux_exit: int | torch.Tensor = -1,  # ignored for plain_50m; kept for uniform API
+        past_key_values: Optional[LoopedKVCache] = None,
+        use_cache: bool = False,
     ) -> ModelOutput:
         _, T = input_ids.shape
+        cache = past_key_values
+        if use_cache and cache is None:
+            cache = LoopedKVCache()
+        offset = cache.seq_len if cache is not None else 0
+
         h = self.embed_tokens(input_ids)
-        cos, sin = self.rope(T, h.dtype)
+        cos, sin = self.rope(T, h.dtype, offset=offset)
+        nope_set = set(getattr(self.cfg, "nope_layer_indices", ()))
+        cos_nope = torch.ones_like(cos) if nope_set else None
+        sin_nope = torch.zeros_like(sin) if nope_set else None
 
         residual: Optional[torch.Tensor] = None
         for l_idx, layer in enumerate(self.layers):
-            h, residual = self._run_block_residual(layer, h, residual, cos, sin, block_idx=l_idx)
+            l_cos = cos_nope if (l_idx in nope_set and cos_nope is not None) else cos
+            l_sin = sin_nope if (l_idx in nope_set and sin_nope is not None) else sin
+            ckey = ("plain", l_idx) if cache is not None else None
+            h, residual = self._run_block_residual(
+                layer,
+                h,
+                residual,
+                l_cos,
+                l_sin,
+                block_idx=l_idx,
+                kv_cache=cache,
+                cache_key=ckey,
+            )
+
+        if cache is not None:
+            cache.advance(T)
 
         if return_logits is None:
             return_logits = (
@@ -608,10 +1172,12 @@ class PlainTransformer(BaseFactorizedLM):
             )
 
         h_emb = self.project_emb_residual(h, residual)
-        logits = F.linear(h_emb, self.tok_emb.weight) if return_logits else None
+        logits = self._project_logits_from_emb(h_emb) if return_logits else None
         if targets is not None:
             if logits is not None:
                 loss = self._ce_loss(logits, targets)
+            elif self.vocab_bias is not None:
+                loss = self._chunked_ce_with_bias(h_emb, targets)
             else:
                 loss = chunked_linear_cross_entropy(
                     h_emb,
@@ -629,6 +1195,7 @@ class PlainTransformer(BaseFactorizedLM):
             exit_losses=[loss.detach()] if loss is not None else None,
             exit_hiddens=[h_emb] if return_exit_hiddens else None,
             final_hidden=h_emb if return_final_hidden else None,
+            past_key_values=cache if use_cache else None,
         )
 
 
@@ -642,23 +1209,41 @@ class LoopedTransformer(BaseFactorizedLM):
     ) -> None:
         super().__init__(cfg)
         self.prelude = nn.ModuleList(
-            [TransformerBlock(cfg) for _ in range(cfg.n_prelude_layers)]
+            [TransformerBlock(cfg, is_core=False) for _ in range(cfg.n_prelude_layers)]
         )
         self.core = nn.ModuleList(
-            [TransformerBlock(cfg) for _ in range(cfg.n_core_layers)]
+            [TransformerBlock(cfg, is_core=True) for _ in range(cfg.n_core_layers)]
         )
         self.coda = nn.ModuleList(
-            [TransformerBlock(cfg) for _ in range(cfg.n_coda_layers)]
+            [TransformerBlock(cfg, is_core=False) for _ in range(cfg.n_coda_layers)]
         )
 
-        # Per-loop learned step embeddings and per-loop RMSNorm scales (<0.2M params)
-        self.loop_step_emb = nn.Embedding(cfg.max_loops, cfg.dim)
-        self.loop_attn_scales = nn.Parameter(
-            torch.ones(cfg.max_loops, cfg.n_core_layers, cfg.dim)
-        )
-        self.loop_ffn_scales = nn.Parameter(
-            torch.ones(cfg.max_loops, cfg.n_core_layers, cfg.dim)
-        )
+        self.step_cond_type = getattr(cfg, "step_cond_type", "discrete")
+        if self.step_cond_type == "fourier_film":
+            self.step_cond: Optional[FourierStepConditioner] = FourierStepConditioner(
+                cfg.dim, cfg.n_core_layers, n_freqs=32
+            )
+            self.loop_step_emb = None
+            self.loop_attn_scales = None
+            self.loop_ffn_scales = None
+        else:
+            self.step_cond = None
+            # Per-loop learned step embeddings and per-loop RMSNorm scales (<0.2M params)
+            self.loop_step_emb = nn.Embedding(cfg.max_loops, cfg.dim)
+            self.loop_attn_scales = nn.Parameter(
+                torch.ones(cfg.max_loops, cfg.n_core_layers, cfg.dim)
+            )
+            self.loop_ffn_scales = nn.Parameter(
+                torch.ones(cfg.max_loops, cfg.n_core_layers, cfg.dim)
+            )
+
+        # Optional ResFormer value residual lambdas (init 0.0 => exact identity at start)
+        if getattr(cfg, "use_value_residual", False):
+            self.v_res_lambdas: Optional[nn.Parameter] = nn.Parameter(
+                torch.zeros(cfg.max_loops, cfg.n_core_layers)
+            )
+        else:
+            self.v_res_lambdas = None
 
         # Huginn-style gated prelude input injection at each loop iteration
         self.prelude_gate = PreludeGate(cfg.dim, norm_eps=cfg.norm_eps, init_std=cfg.init_std)
@@ -666,25 +1251,65 @@ class LoopedTransformer(BaseFactorizedLM):
         # Optional DeepSeek-style Engram conditional memory
         self.use_engram = cfg.use_engram
         if self.use_engram:
-            self.engram_table = EngramTable(
-                vocab_size=cfg.vocab_size,
-                d_head=cfg.engram_d_head,
-                primes_2gram=cfg.engram_2gram_primes,
-                primes_3gram=cfg.engram_3gram_primes,
-                dropout=cfg.engram_dropout,
-                canon_table=canon_table,
-                init_std=cfg.init_std,
+            use_engram_table_v2 = bool(
+                getattr(cfg, "engram_1gram", False)
+                or getattr(cfg, "engram_splitmix64", False)
             )
-            self.engram_post_prelude = EngramGate(
-                engram_dim=self.engram_table.engram_dim,
-                dim=cfg.dim,
-                conv_kernel=cfg.engram_conv_kernel,
-                norm_eps=cfg.norm_eps,
-                init_std=cfg.init_std,
-                use_fused_ops=getattr(cfg, "use_fused_ops", True),
+            if use_engram_table_v2:
+                self.engram_table: Optional[EngramTable] = EngramTableV2(
+                    vocab_size=cfg.vocab_size,
+                    d_head=cfg.engram_d_head,
+                    primes_2gram=cfg.engram_2gram_primes,
+                    primes_3gram=cfg.engram_3gram_primes,
+                    dropout=cfg.engram_dropout,
+                    canon_table=canon_table,
+                    init_std=cfg.init_std,
+                    engram_1gram=bool(getattr(cfg, "engram_1gram", False)),
+                    engram_splitmix64=bool(getattr(cfg, "engram_splitmix64", False)),
+                )
+            else:
+                self.engram_table = EngramTable(
+                    vocab_size=cfg.vocab_size,
+                    d_head=cfg.engram_d_head,
+                    primes_2gram=cfg.engram_2gram_primes,
+                    primes_3gram=cfg.engram_3gram_primes,
+                    dropout=cfg.engram_dropout,
+                    canon_table=canon_table,
+                    init_std=cfg.init_std,
+                )
+
+            use_engram_gate_v2 = bool(
+                getattr(cfg, "engram_loop_gate_bias", False)
+                or getattr(cfg, "engram_zero_init_conv", False)
             )
-            if cfg.engram_in_core:
-                self.engram_core_gate = EngramGate(
+            if use_engram_gate_v2:
+                self.engram_post_prelude: Optional[EngramGate] = EngramGateV2(
+                    engram_dim=self.engram_table.engram_dim,
+                    dim=cfg.dim,
+                    conv_kernel=cfg.engram_conv_kernel,
+                    norm_eps=cfg.norm_eps,
+                    init_std=cfg.init_std,
+                    use_fused_ops=getattr(cfg, "use_fused_ops", True),
+                    engram_loop_gate_bias=False,
+                    engram_zero_init_conv=bool(getattr(cfg, "engram_zero_init_conv", False)),
+                    max_loops=cfg.max_loops,
+                )
+                if cfg.engram_in_core:
+                    self.engram_core_gate: Optional[EngramGate] = EngramGateV2(
+                        engram_dim=self.engram_table.engram_dim,
+                        dim=cfg.dim,
+                        conv_kernel=cfg.engram_conv_kernel,
+                        norm_eps=cfg.norm_eps,
+                        init_std=cfg.init_std,
+                        use_fused_ops=getattr(cfg, "use_fused_ops", True),
+                        engram_loop_gate_bias=bool(getattr(cfg, "engram_loop_gate_bias", False)),
+                        engram_zero_init_conv=bool(getattr(cfg, "engram_zero_init_conv", False)),
+                        max_loops=cfg.max_loops,
+                    )
+                else:
+                    self.engram_core_gate = None
+            else:
+                self.engram_post_prelude = EngramGate(
                     engram_dim=self.engram_table.engram_dim,
                     dim=cfg.dim,
                     conv_kernel=cfg.engram_conv_kernel,
@@ -692,8 +1317,17 @@ class LoopedTransformer(BaseFactorizedLM):
                     init_std=cfg.init_std,
                     use_fused_ops=getattr(cfg, "use_fused_ops", True),
                 )
-            else:
-                self.engram_core_gate = None
+                if cfg.engram_in_core:
+                    self.engram_core_gate = EngramGate(
+                        engram_dim=self.engram_table.engram_dim,
+                        dim=cfg.dim,
+                        conv_kernel=cfg.engram_conv_kernel,
+                        norm_eps=cfg.norm_eps,
+                        init_std=cfg.init_std,
+                        use_fused_ops=getattr(cfg, "use_fused_ops", True),
+                    )
+                else:
+                    self.engram_core_gate = None
         else:
             self.engram_table = None
             self.engram_post_prelude = None
@@ -720,10 +1354,22 @@ class LoopedTransformer(BaseFactorizedLM):
         residual: Optional[torch.Tensor],
         cos: torch.Tensor,
         sin: torch.Tensor,
+        kv_cache: Optional[LoopedKVCache] = None,
+        loop_idx: int = 0,
     ) -> tuple[torch.Tensor, Optional[torch.Tensor]]:
         h_c, res_c = hidden, residual
         for l_idx, layer in enumerate(self.coda):
-            h_c, res_c = self._run_block_residual(layer, h_c, res_c, cos, sin, block_idx=l_idx)
+            ckey = ("coda", loop_idx, l_idx) if kv_cache is not None else None
+            h_c, res_c = self._run_block_residual(
+                layer,
+                h_c,
+                res_c,
+                cos,
+                sin,
+                block_idx=l_idx,
+                kv_cache=kv_cache,
+                cache_key=ckey,
+            )
         return h_c, res_c
 
     def forward(
@@ -736,11 +1382,18 @@ class LoopedTransformer(BaseFactorizedLM):
         return_final_hidden: bool = False,
         deep_supervision: str = "full",
         aux_exit: int | torch.Tensor = -1,
+        past_key_values: Optional[LoopedKVCache] = None,
+        use_cache: bool = False,
     ) -> ModelOutput:
         _, T = input_ids.shape
         R = self.cfg.default_num_loops if num_loops is None else int(num_loops)
         if R < 1:
             raise ValueError(f"num_loops must be >= 1, got {R}")
+
+        cache = past_key_values
+        if use_cache and cache is None:
+            cache = LoopedKVCache()
+        offset = cache.seq_len if cache is not None else 0
 
         if return_logits is None:
             return_logits = (
@@ -750,21 +1403,59 @@ class LoopedTransformer(BaseFactorizedLM):
             )
 
         use_fused = bool(getattr(self.cfg, "use_fused_ops", True))
+        skip_gate_r0 = bool(getattr(self.cfg, "skip_prelude_gate_r0", False))
+        coda_free_inter = bool(getattr(self.cfg, "coda_free_intermediate_exits", False))
+        use_v_res = self.v_res_lambdas is not None
+        nope_set = set(getattr(self.cfg, "nope_layer_indices", ()))
+
         h = self.embed_tokens(input_ids)
-        cos, sin = self.rope(T, h.dtype)
+        cos, sin = self.rope(T, h.dtype, offset=offset)
+        cos_nope = torch.ones_like(cos) if nope_set else None
+        sin_nope = torch.zeros_like(sin) if nope_set else None
 
         # Engram O(1) vectorized single-table lookup performed once per sequence, cast once.
-        engram = self.engram_table(input_ids).to(dtype=h.dtype) if self.use_engram else None
+        if self.use_engram and self.engram_table is not None:
+            engram = _engram_table_forward_with_cache(
+                self.engram_table, input_ids, cache=cache
+            ).to(dtype=h.dtype)
+        else:
+            engram = None
 
         # Prelude (chained fused residual-add + RMSNorm)
         residual: Optional[torch.Tensor] = None
+        v_0: Optional[torch.Tensor] = None
         for l_idx, layer in enumerate(self.prelude):
-            h, residual = self._run_block_residual(layer, h, residual, cos, sin, block_idx=l_idx)
+            ckey = ("prelude", l_idx) if cache is not None else None
+            capture_v0 = use_v_res and (l_idx == 0)
+            out_pre = self._run_block_residual(
+                layer,
+                h,
+                residual,
+                cos,
+                sin,
+                block_idx=l_idx,
+                kv_cache=cache,
+                cache_key=ckey,
+                return_v=capture_v0,
+            )
+            if capture_v0:
+                h, residual, v_0 = out_pre
+            else:
+                h, residual = out_pre
 
         if self.use_engram and self.engram_post_prelude is not None:
+            assert engram is not None
             pp_k_n, pp_v = self.engram_post_prelude.precompute_kv(engram, dtype=h.dtype)
-            conv_out, h_base = self.engram_post_prelude.forward_with_kv_residual(
-                h, residual, pp_k_n, pp_v
+            pp_ckey = ("engram_post_prelude",) if cache is not None else None
+            conv_out, h_base = _engram_gate_forward_residual(
+                self.engram_post_prelude,
+                h,
+                residual,
+                pp_k_n,
+                pp_v,
+                cache=cache,
+                cache_key=pp_ckey,
+                loop_idx=None,
             )
             h = h_base + conv_out
             residual = None
@@ -775,6 +1466,7 @@ class LoopedTransformer(BaseFactorizedLM):
         h_prelude = h
         p_normed, p_logit = self.prelude_gate.precompute_prelude(h_prelude)
         if self.use_engram and self.engram_core_gate is not None:
+            assert engram is not None
             core_k_n, core_v = self.engram_core_gate.precompute_kv(engram, dtype=h.dtype)
         else:
             core_k_n, core_v = None, None
@@ -786,13 +1478,9 @@ class LoopedTransformer(BaseFactorizedLM):
         exit_hiddens: list[torch.Tensor] = []
         final_logits: Optional[torch.Tensor] = None
         final_hidden: Optional[torch.Tensor] = None
-        pending_ce: list[tuple[float, torch.Tensor, bool]] = []
-        final_logits_ce: Optional[tuple[float, torch.Tensor]] = None
+        pending_ce: list[tuple[Any, torch.Tensor, bool]] = []
+        final_logits_ce: Optional[tuple[Any, torch.Tensor]] = None
 
-        # Compile-friendly tensor aux_exit selection: when `aux_exit` is passed as a 0-D
-        # integer tensor (with value in 0..R-2), select the aux exit hidden state via
-        # `torch.where` inside the loop and run coda once after the loop. All aux_exit
-        # indices share a single compiled graph per R instead of compiling R-1 graphs.
         use_tensor_aux = (
             deep_supervision == "stochastic"
             and targets is not None
@@ -810,47 +1498,103 @@ class LoopedTransformer(BaseFactorizedLM):
 
         block_counter = 0
         for r in range(R):
-            r_idx = min(r, max_trained - 1, self.cfg.max_loops - 1)
-            step_vec = self.loop_step_emb.weight[r_idx].to(dtype=h.dtype)
-            # Inject loop-step embedding, then Huginn-style gated prelude input injection
-            # (fuses any pending core residual into prelude_gate.h_norm).
-            h = self.prelude_gate.forward_with_prelude(
-                h + step_vec,
-                h_prelude,
-                p_normed,
-                p_logit,
-                residual=residual,
-                use_fused_ops=use_fused,
-            )
-            residual = None
+            if self.step_cond is not None:
+                step_vec, r_attn_scales, r_ffn_scales = self.step_cond(r, h.dtype)
+            else:
+                assert self.loop_step_emb is not None
+                assert self.loop_attn_scales is not None
+                assert self.loop_ffn_scales is not None
+                r_idx = min(r, max_trained - 1, self.cfg.max_loops - 1)
+                step_vec = self.loop_step_emb.weight[r_idx].to(dtype=h.dtype)
+                r_attn_scales = self.loop_attn_scales[r_idx]
+                r_ffn_scales = self.loop_ffn_scales[r_idx]
 
-            for l_idx, layer in enumerate(self.core):
-                attn_s = self.loop_attn_scales[r_idx, l_idx]
-                ffn_s = self.loop_ffn_scales[r_idx, l_idx]
-                h, residual = self._run_block_residual(
-                    layer,
+            # Inject loop-step embedding, then Huginn-style gated prelude input injection
+            # (optional skip at r=0 where h == h_prelude).
+            if skip_gate_r0 and r == 0:
+                h = (h if residual is None else (h + residual)) + step_vec
+                residual = None
+            else:
+                h = self.prelude_gate.forward_with_prelude(
+                    h + step_vec,
+                    h_prelude,
+                    p_normed,
+                    p_logit,
+                    residual=residual,
+                    use_fused_ops=use_fused,
+                )
+                residual = None
+
+            v_res_r_idx = min(r, self.cfg.max_loops - 1)
+
+            def _run_core_loop(
+                h_loop: torch.Tensor,
+                res_loop: Optional[torch.Tensor],
+                r_local: int,
+                attn_s_all: torch.Tensor,
+                ffn_s_all: torch.Tensor,
+                b_start: int,
+            ) -> tuple[torch.Tensor, Optional[torch.Tensor]]:
+                hl, rl = h_loop, res_loop
+                for l_idx, layer in enumerate(self.core):
+                    l_cos = cos_nope if (l_idx in nope_set and cos_nope is not None) else cos
+                    l_sin = sin_nope if (l_idx in nope_set and sin_nope is not None) else sin
+                    ckey = ("core", r_local, l_idx) if cache is not None else None
+                    v_lam = (
+                        self.v_res_lambdas[min(r_local, self.cfg.max_loops - 1), l_idx]
+                        if self.v_res_lambdas is not None
+                        else None
+                    )
+                    hl, rl = self._run_block_residual(
+                        layer,
+                        hl,
+                        rl,
+                        l_cos,
+                        l_sin,
+                        attn_scale=attn_s_all[l_idx],
+                        ffn_scale=ffn_s_all[l_idx],
+                        block_idx=b_start + l_idx,
+                        kv_cache=cache,
+                        cache_key=ckey,
+                        v_residual=v_0 if v_lam is not None else None,
+                        v_res_lambda=v_lam,
+                    )
+                    if (
+                        core_k_n is not None
+                        and self.engram_core_gate is not None
+                        and l_idx == core_inject_idx
+                    ):
+                        eg_ckey = ("engram_core_gate", r_local) if cache is not None else None
+                        hl, rl = _engram_gate_forward_residual(
+                            self.engram_core_gate,
+                            hl,
+                            rl,
+                            core_k_n,
+                            core_v,
+                            cache=cache,
+                            cache_key=eg_ckey,
+                            loop_idx=r_local,
+                        )
+                return hl, rl
+
+            if self.training and self.grad_checkpoint_mode == "loop" and cache is None:
+                h, residual = checkpoint(
+                    _run_core_loop,
                     h,
                     residual,
-                    cos,
-                    sin,
-                    attn_scale=attn_s,
-                    ffn_scale=ffn_s,
-                    block_idx=block_counter,
+                    r,
+                    r_attn_scales,
+                    r_ffn_scales,
+                    block_counter,
+                    use_reentrant=False,
+                    preserve_rng_state=False,
                 )
-                block_counter += 1
-                if (
-                    core_k_n is not None
-                    and self.engram_core_gate is not None
-                    and l_idx == core_inject_idx
-                ):
-                    h, residual = self.engram_core_gate.forward_with_kv_residual(
-                        h, residual, core_k_n, core_v
-                    )
+            else:
+                h, residual = _run_core_loop(
+                    h, residual, r, r_attn_scales, r_ffn_scales, block_counter
+                )
+            block_counter += len(self.core)
 
-            # Deep supervision control:
-            #   - full: CE at every loop exit with geometric ramp exit_weights
-            #   - stochastic: CE at final exit (weight 1.0) + optional aux_exit (weight 0.3)
-            #   - final_only: CE only at final exit (weight 1.0)
             is_last = r == R - 1
             if deep_supervision == "full":
                 want_loss = targets is not None
@@ -860,16 +1604,22 @@ class LoopedTransformer(BaseFactorizedLM):
                     want_loss = True
                     w_r = 1.0
                 elif use_tensor_aux:
-                    # Capture this loop's hidden state into `aux_hidden_selected` when r == aux_exit.
                     h_state_r = h if residual is None else (h + residual)
                     if r == 0:
                         aux_hidden_selected = h_state_r
                     else:
                         assert aux_hidden_selected is not None
-                        aux_hidden_selected = torch.where(aux_exit == r, h_state_r, aux_hidden_selected)
+                        aux_hidden_selected = torch.where(
+                            aux_exit == r, h_state_r, aux_hidden_selected
+                        )
                     want_loss = False
                     w_r = None
-                elif targets is not None and not isinstance(aux_exit, torch.Tensor) and aux_exit >= 0 and r == aux_exit:
+                elif (
+                    targets is not None
+                    and not isinstance(aux_exit, torch.Tensor)
+                    and aux_exit >= 0
+                    and r == aux_exit
+                ):
                     want_loss = True
                     w_r = 0.3
                 else:
@@ -881,13 +1631,18 @@ class LoopedTransformer(BaseFactorizedLM):
             else:
                 raise ValueError(f"Unknown deep_supervision mode: {deep_supervision}")
 
-            need_coda = (
+            need_exit = (
                 want_loss
                 or return_exit_hiddens
                 or (is_last and (return_logits or return_final_hidden))
             )
-            if need_coda:
-                h_exit, res_exit = self._run_coda_residual(h, residual, cos, sin)
+            if need_exit:
+                if coda_free_inter and not is_last:
+                    h_exit, res_exit = h, residual
+                else:
+                    h_exit, res_exit = self._run_coda_residual(
+                        h, residual, cos, sin, kv_cache=cache, loop_idx=r
+                    )
                 if want_loss or return_exit_hiddens or (is_last and return_final_hidden):
                     h_emb_r = self.project_emb_residual(h_exit, res_exit)
                     if is_last and return_final_hidden:
@@ -897,64 +1652,76 @@ class LoopedTransformer(BaseFactorizedLM):
                     if want_loss:
                         assert w_r is not None
                         if is_last and return_logits:
-                            final_logits = F.linear(h_emb_r, self.tok_emb.weight)
+                            final_logits = self._project_logits_from_emb(h_emb_r)
                             final_logits_ce = (w_r, self._ce_loss(final_logits, targets))
                         else:
                             pending_ce.append((w_r, h_emb_r, is_last))
                     elif is_last and return_logits:
-                        final_logits = F.linear(h_emb_r, self.tok_emb.weight)
+                        final_logits = self._project_logits_from_emb(h_emb_r)
                 elif is_last and return_logits:
-                    final_logits = F.linear(
-                        self.project_emb_residual(h_exit, res_exit), self.tok_emb.weight
+                    final_logits = self._project_logits_from_emb(
+                        self.project_emb_residual(h_exit, res_exit)
                     )
 
+        if cache is not None:
+            cache.advance(T)
+
         if use_tensor_aux and aux_hidden_selected is not None:
-            h_exit_aux, res_exit_aux = self._run_coda_residual(
-                aux_hidden_selected, None, cos, sin
-            )
+            if coda_free_inter:
+                h_exit_aux, res_exit_aux = aux_hidden_selected, None
+            else:
+                h_exit_aux, res_exit_aux = self._run_coda_residual(
+                    aux_hidden_selected, None, cos, sin
+                )
             h_emb_aux = self.project_emb_residual(h_exit_aux, res_exit_aux)
-            # Zero out loss/grad cleanly when tensor aux_exit is out of [0, R - 2] (e.g. -1)
-            # without any CPU-GPU sync or graph break.
             aux_valid_w = ((aux_exit >= 0) & (aux_exit < R - 1)).to(dtype=torch.float32) * 0.3
             pending_ce.insert(0, (aux_valid_w, h_emb_aux, False))
 
         # Pair pending exits to stream the 30.3 MiB vocab weight matrix ONCE per pair.
         ce_backend = getattr(self.cfg, "ce_backend", "auto")
-        ce_idx = 0
-        while ce_idx + 1 < len(pending_ce):
-            w_a, h_a, is_last_a = pending_ce[ce_idx]
-            w_b, h_b, is_last_b = pending_ce[ce_idx + 1]
-            loss_a, loss_b = dual_linear_cross_entropy(
-                h_a,
-                h_b,
-                self.tok_emb.weight,
-                targets,
-                chunk_size=self.cfg.ce_chunk_size,
-                backend=ce_backend,
-            )
-            pair_loss = w_a * loss_a + w_b * loss_b
-            total_loss = pair_loss if total_loss is None else (total_loss + pair_loss)
-            exit_losses.append(loss_a.detach())
-            exit_losses.append(loss_b.detach())
-            if is_last_a:
-                final_loss = loss_a
-            if is_last_b:
-                final_loss = loss_b
-            ce_idx += 2
+        if self.vocab_bias is not None:
+            for w_r, h_r, is_last_r in pending_ce:
+                loss_r = self._chunked_ce_with_bias(h_r, targets)
+                total_loss = (w_r * loss_r) if total_loss is None else (total_loss + w_r * loss_r)
+                exit_losses.append(loss_r.detach())
+                if is_last_r:
+                    final_loss = loss_r
+        else:
+            ce_idx = 0
+            while ce_idx + 1 < len(pending_ce):
+                w_a, h_a, is_last_a = pending_ce[ce_idx]
+                w_b, h_b, is_last_b = pending_ce[ce_idx + 1]
+                loss_a, loss_b = dual_linear_cross_entropy(
+                    h_a,
+                    h_b,
+                    self.tok_emb.weight,
+                    targets,
+                    chunk_size=self.cfg.ce_chunk_size,
+                    backend=ce_backend,
+                )
+                pair_loss = w_a * loss_a + w_b * loss_b
+                total_loss = pair_loss if total_loss is None else (total_loss + pair_loss)
+                exit_losses.append(loss_a.detach())
+                exit_losses.append(loss_b.detach())
+                if is_last_a:
+                    final_loss = loss_a
+                if is_last_b:
+                    final_loss = loss_b
+                ce_idx += 2
 
-        if ce_idx < len(pending_ce):
-            w_r, h_r, is_last_r = pending_ce[ce_idx]
-            loss_r = chunked_linear_cross_entropy(
-                h_r,
-                self.tok_emb.weight,
-                targets,
-                chunk_size=self.cfg.ce_chunk_size,
-                backend=ce_backend,
-            )
-            total_loss = (w_r * loss_r) if total_loss is None else (total_loss + w_r * loss_r)
-            exit_losses.append(loss_r.detach())
-            if is_last_r:
-                final_loss = loss_r
+            if ce_idx < len(pending_ce):
+                w_r, h_r, is_last_r = pending_ce[ce_idx]
+                loss_r = chunked_linear_cross_entropy(
+                    h_r,
+                    self.tok_emb.weight,
+                    targets,
+                    chunk_size=self.cfg.ce_chunk_size,
+                    backend=ce_backend,
+                )
+                total_loss = (w_r * loss_r) if total_loss is None else (total_loss + w_r * loss_r)
+                exit_losses.append(loss_r.detach())
+                if is_last_r:
+                    final_loss = loss_r
 
         if final_logits_ce is not None:
             w_f, loss_f = final_logits_ce
@@ -969,6 +1736,7 @@ class LoopedTransformer(BaseFactorizedLM):
             exit_losses=exit_losses if targets is not None else None,
             exit_hiddens=exit_hiddens if return_exit_hiddens else None,
             final_hidden=final_hidden,
+            past_key_values=cache if use_cache else None,
         )
 
 
@@ -1156,9 +1924,9 @@ def count_parameters(model: nn.Module) -> dict[str, int]:
             engram_fusion_params += n
         else:
             backbone_params += n
-            if name.startswith(("tok_emb.", "emb_proj_in.", "emb_proj_out.")):
+            if name.startswith(("tok_emb.", "emb_proj_in.", "emb_proj_out.")) or name == "vocab_bias":
                 embedding_params += n
-            elif name.startswith(("loop_step_emb.", "loop_attn_scales", "loop_ffn_scales", "prelude_gate.")):
+            elif name.startswith(("loop_step_emb.", "loop_attn_scales", "loop_ffn_scales", "prelude_gate.", "step_cond.", "v_res_lambdas")):
                 loop_params += n
 
     engram_params = engram_table_params + engram_fusion_params
