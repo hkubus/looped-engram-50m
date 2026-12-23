@@ -92,10 +92,12 @@ class EngramTable(nn.Module):
         dropout: float = 0.1,
         canon_table: Optional[torch.Tensor] = None,
         init_std: float = 0.02,
+        eot_token_id: Optional[int] = None,
     ) -> None:
         super().__init__()
         self.vocab_size = vocab_size
         self.d_head = d_head
+        self.eot_token_id = None if eot_token_id is None else int(eot_token_id)
         self.primes_2gram = tuple(int(p) for p in primes_2gram)
         self.primes_3gram = tuple(int(p) for p in primes_3gram)
         self.all_primes = self.primes_2gram + self.primes_3gram
@@ -192,11 +194,19 @@ class EngramTable(nn.Module):
     def _canonicalize(self, input_ids: torch.Tensor) -> torch.Tensor:
         return self.canon_table[input_ids]
 
-    def forward(self, input_ids: torch.Tensor) -> torch.Tensor:
+    def forward(
+        self,
+        input_ids: torch.Tensor,
+        eot_token_id: Optional[int] = None,
+    ) -> torch.Tensor:
         """Compute O(1)-per-token Engram embeddings for a batch of token IDs.
 
         Args:
             input_ids: LongTensor of shape (B, T)
+            eot_token_id: Optional document-boundary token ID (e.g. `<|endoftext|>`).
+                When provided (or set on `self.eot_token_id`), resets `c1` and `c2`
+                across document boundaries so 2-gram/3-gram hashes never bleed across
+                packed documents.
 
         Returns:
             Tensor of shape (B, T, engram_dim)
@@ -206,6 +216,15 @@ class EngramTable(nn.Module):
         # Strictly causal left-shifts with zero-padding at sequence start (safe for T=1, 2).
         c1 = F.pad(c0[:, :-1], (1, 0), value=0)[:, :T]  # c[t-1]
         c2 = F.pad(c0[:, :-2], (2, 0), value=0)[:, :T]  # c[t-2]
+
+        # 6-op EOT document-boundary hash mask reset (backward-compatible when None).
+        eot_id = self.eot_token_id if eot_token_id is None else int(eot_token_id)
+        if eot_id is not None:
+            is_eot = input_ids.eq(eot_id)
+            eot_m1 = F.pad(is_eot[:, :-1], (1, 0), value=False)[:, :T]
+            eot_m2 = F.pad(is_eot[:, :-2], (2, 0), value=False)[:, :T]
+            c1 = c1.masked_fill(eot_m1, 0)
+            c2 = c2.masked_fill(eot_m1 | eot_m2, 0)
 
         # Single vectorized multi-head hash + concatenated table offset gather (0 graph breaks).
         h = (

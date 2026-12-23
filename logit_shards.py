@@ -51,10 +51,15 @@ except Exception:
 
 MAGIC = b"LEKDLOG1"
 FORMAT_VERSION = 1
+FORMAT_VERSION_V2 = 2
+SUPPORTED_VERSIONS = (FORMAT_VERSION, FORMAT_VERSION_V2)
 HEADER_STRUCT = struct.Struct("<8sIIHHIQQQHH")
 assert HEADER_STRUCT.size == 52
 
 FLAG_EXPLICIT_TARGETS = 1 << 0
+FLAG_HAS_LOGZ = 1 << 1
+FLAG_GOLD_INCLUDED = 1 << 2
+FLAG_COMPACT_STRIDE2 = 1 << 3
 
 DEFAULT_VOCAB_SIZE = 248320
 DEFAULT_TOP_K = 8
@@ -64,9 +69,10 @@ def has_zstandard() -> bool:
     return _zstd is not None
 
 
-def _zstd_compress_bytes(raw: bytes | memoryview, level: int = 3, threads: int = 0) -> bytes:
+def _zstd_compress_bytes(raw: bytes | memoryview, level: int = 1, threads: int = 0) -> bytes:
     if _zstd is not None:
-        cctx = _zstd.ZstdCompressor(level=int(level), threads=int(threads))
+        eff_threads = -1 if int(threads) == 0 else int(threads)
+        cctx = _zstd.ZstdCompressor(level=int(level), threads=eff_threads)
         return cctx.compress(raw)
     zstd_bin = shutil.which("zstd")
     if zstd_bin is None:
@@ -74,9 +80,7 @@ def _zstd_compress_bytes(raw: bytes | memoryview, level: int = 3, threads: int =
             "Neither Python 'zstandard' nor 'zstd' CLI is available. "
             "Install `pip install zstandard` or `apt install zstd`."
         )
-    cmd = [zstd_bin, f"-{int(level)}", "-q", "-c"]
-    if threads and threads > 0:
-        cmd.append(f"-T{int(threads)}")
+    cmd = [zstd_bin, f"-{int(level)}", "-q", "-c", f"-T{max(0, int(threads))}"]
     proc = subprocess.run(cmd, input=bytes(raw), capture_output=True, check=False)
     if proc.returncode != 0:
         err = proc.stderr.decode("utf-8", errors="replace").strip()
@@ -129,8 +133,24 @@ class LogitShardHeader:
     flags: int = 0
 
     @property
+    def teacher_id(self) -> str:
+        return self.teacher
+
+    @property
     def explicit_targets(self) -> bool:
         return bool(self.flags & FLAG_EXPLICIT_TARGETS)
+
+    @property
+    def has_logz(self) -> bool:
+        return bool(self.flags & FLAG_HAS_LOGZ)
+
+    @property
+    def gold_included(self) -> bool:
+        return bool(self.flags & FLAG_GOLD_INCLUDED)
+
+    @property
+    def compact_stride2(self) -> bool:
+        return bool(self.flags & FLAG_COMPACT_STRIDE2)
 
     @property
     def logit_steps(self) -> int:
@@ -139,9 +159,9 @@ class LogitShardHeader:
     def validate(self) -> None:
         if self.magic != MAGIC:
             raise ValueError(f"Invalid logit shard magic: {self.magic!r} (expected {MAGIC!r})")
-        if self.version != FORMAT_VERSION:
+        if self.version not in SUPPORTED_VERSIONS:
             raise ValueError(
-                f"Unsupported logit shard version: {self.version} (expected {FORMAT_VERSION})"
+                f"Unsupported logit shard version: {self.version} (expected one of {SUPPORTED_VERSIONS})"
             )
         if self.vocab_size <= 0:
             raise ValueError(f"Invalid vocab_size: {self.vocab_size}")
@@ -233,6 +253,7 @@ class LogitShardData:
     target_ids: np.ndarray       # int32 [num_seqs, seq_len]
     topk_ids: np.ndarray         # int32 [num_seqs, logit_steps, top_k]
     topk_logprobs: np.ndarray    # float16 [num_seqs, logit_steps, top_k]
+    topk_logz: Optional[np.ndarray] = None  # optional v2 float16 [num_seqs, logit_steps]
 
 
 def _normalize_write_arrays(
@@ -330,8 +351,12 @@ def serialize_logit_shard(
     tokens: Optional[np.ndarray | torch.Tensor] = None,
     input_ids: Optional[np.ndarray | torch.Tensor] = None,
     target_ids: Optional[np.ndarray | torch.Tensor] = None,
+    topk_logz: Optional[np.ndarray | torch.Tensor] = None,
+    gold_included: bool = False,
+    compact_stride2: bool = False,
+    version: Optional[int] = None,
 ) -> tuple[LogitShardHeader, bytes]:
-    """Pack header and arrays into a single uncompressed binary buffer."""
+    """Pack header and arrays into a single uncompressed binary buffer (v1 or v2)."""
     tok_primary, tok_secondary, ids_np, lp_np, num_seqs, seq_len, top_k, flags = (
         _normalize_write_arrays(
             input_ids=input_ids if input_ids is not None else np.empty((0, 0), dtype=np.int32),
@@ -344,9 +369,40 @@ def serialize_logit_shard(
         )
     )
     lsteps = logit_positions_per_seq(seq_len, stride)
+    expected_pos = num_seqs * lsteps
+
+    logz_np: Optional[np.ndarray] = None
+    if topk_logz is not None:
+        arr = topk_logz.detach().cpu().numpy() if isinstance(topk_logz, torch.Tensor) else topk_logz
+        logz_np = np.ascontiguousarray(arr, dtype=np.float16)
+        if logz_np.ndim == 2:
+            if logz_np.shape != (num_seqs, lsteps):
+                raise ValueError(
+                    f"topk_logz shape {logz_np.shape} != (num_seqs={num_seqs}, logit_steps={lsteps})"
+                )
+            logz_np = logz_np.reshape(expected_pos)
+        elif logz_np.ndim == 1:
+            if logz_np.shape != (expected_pos,):
+                raise ValueError(
+                    f"topk_logz shape {logz_np.shape} != (num_logit_positions={expected_pos},)"
+                )
+        else:
+            raise ValueError(f"topk_logz must be 1D or 2D, got shape {logz_np.shape}")
+        flags |= FLAG_HAS_LOGZ
+
+    if gold_included:
+        flags |= FLAG_GOLD_INCLUDED
+    if compact_stride2 and stride == 2:
+        flags |= FLAG_COMPACT_STRIDE2
+
+    has_v2_features = bool(flags & (FLAG_HAS_LOGZ | FLAG_GOLD_INCLUDED | FLAG_COMPACT_STRIDE2))
+    eff_version = int(version) if version is not None else (FORMAT_VERSION_V2 if has_v2_features else FORMAT_VERSION)
+    if eff_version == FORMAT_VERSION and has_v2_features:
+        raise ValueError("v2 flags (topk_logz, gold_included, compact_stride2) require version=2")
+
     hdr = LogitShardHeader(
         magic=MAGIC,
-        version=FORMAT_VERSION,
+        version=eff_version,
         teacher=str(teacher),
         vocab_size=int(vocab_size),
         top_k=int(top_k),
@@ -354,7 +410,7 @@ def serialize_logit_shard(
         seq_len=int(seq_len),
         num_seqs=int(num_seqs),
         num_tokens=int(num_seqs * seq_len),
-        num_logit_positions=int(num_seqs * lsteps),
+        num_logit_positions=int(expected_pos),
         flags=flags,
     )
     parts = [hdr.pack(), tok_primary.tobytes()]
@@ -362,6 +418,8 @@ def serialize_logit_shard(
         parts.append(tok_secondary.tobytes())
     parts.append(ids_np.tobytes())
     parts.append(lp_np.tobytes())
+    if logz_np is not None:
+        parts.append(logz_np.tobytes())
     return hdr, b"".join(parts)
 
 
@@ -376,7 +434,11 @@ def write_logit_shard(
     tokens: Optional[np.ndarray | torch.Tensor] = None,
     input_ids: Optional[np.ndarray | torch.Tensor] = None,
     target_ids: Optional[np.ndarray | torch.Tensor] = None,
-    zstd_level: int = 3,
+    topk_logz: Optional[np.ndarray | torch.Tensor] = None,
+    gold_included: bool = False,
+    compact_stride2: bool = False,
+    version: Optional[int] = None,
+    zstd_level: int = 1,
     zstd_threads: int = 0,
 ) -> tuple[LogitShardHeader, int, int]:
     """Compress and atomically write a `.zst` logit shard (`*.tmp -> *.zst`).
@@ -394,6 +456,10 @@ def write_logit_shard(
         tokens=tokens,
         input_ids=input_ids,
         target_ids=target_ids,
+        topk_logz=topk_logz,
+        gold_included=gold_included,
+        compact_stride2=compact_stride2,
+        version=version,
     )
     compressed = _zstd_compress_bytes(raw, level=zstd_level, threads=zstd_threads)
     tmp = dst.with_name(dst.name + f".tmp.{os.getpid()}.{threading.get_ident()}")
@@ -439,7 +505,8 @@ def read_logit_shard(
         tok_bytes = num_seqs * (seq_len + 1) * 4
     ids_bytes = n_pos * top_k * 4
     lp_bytes = n_pos * top_k * 2
-    expected_total = offset + tok_bytes + ids_bytes + lp_bytes
+    logz_bytes = (n_pos * 2) if hdr.has_logz else 0
+    expected_total = offset + tok_bytes + ids_bytes + lp_bytes + logz_bytes
     if len(raw) != expected_total:
         raise ValueError(
             f"Corrupt logit shard {p}: decompressed size {len(raw)} bytes != expected {expected_total} bytes"
@@ -469,12 +536,23 @@ def read_logit_shard(
         .reshape(num_seqs, lsteps, top_k)
         .copy()
     )
+    pos += lp_bytes
+    topk_logz: Optional[np.ndarray] = None
+    if hdr.has_logz:
+        topk_logz = (
+            np.frombuffer(mv[pos : pos + logz_bytes], dtype="<f2")
+            .reshape(num_seqs, lsteps)
+            .copy()
+        )
+        pos += logz_bytes
 
     if validate_values and n_pos > 0 and top_k > 0:
         if int(topk_ids.min()) < 0 or int(topk_ids.max()) >= hdr.vocab_size:
             raise ValueError(f"Corrupt logit shard {p}: topk_ids outside [0, {hdr.vocab_size})")
         if not bool(np.isfinite(topk_logprobs).all()):
             raise ValueError(f"Corrupt logit shard {p}: non-finite values in topk_logprobs")
+        if topk_logz is not None and not bool(np.isfinite(topk_logz).all()):
+            raise ValueError(f"Corrupt logit shard {p}: non-finite values in topk_logz")
 
     return LogitShardData(
         header=hdr,
@@ -482,6 +560,7 @@ def read_logit_shard(
         target_ids=target_ids,
         topk_ids=topk_ids,
         topk_logprobs=topk_logprobs,
+        topk_logz=topk_logz,
     )
 
 
@@ -508,9 +587,9 @@ class AsyncLogitShardWriter:
 
     def __init__(
         self,
-        zstd_level: int = 3,
+        zstd_level: int = 1,
         zstd_threads: int = 0,
-        max_pending: int = 2,
+        max_pending: int = 8,
         on_shard_complete: Optional[Callable[[Path, LogitShardHeader, int, int], None]] = None,
     ) -> None:
         self.zstd_level = int(zstd_level)
@@ -548,6 +627,10 @@ class AsyncLogitShardWriter:
                     tokens=item.get("tokens"),
                     input_ids=item.get("input_ids"),
                     target_ids=item.get("target_ids"),
+                    topk_logz=item.get("topk_logz"),
+                    gold_included=bool(item.get("gold_included", False)),
+                    compact_stride2=bool(item.get("compact_stride2", False)),
+                    version=item.get("version"),
                     zstd_level=self.zstd_level,
                     zstd_threads=self.zstd_threads,
                 )
@@ -572,6 +655,10 @@ class AsyncLogitShardWriter:
         tokens: Optional[np.ndarray | torch.Tensor] = None,
         input_ids: Optional[np.ndarray | torch.Tensor] = None,
         target_ids: Optional[np.ndarray | torch.Tensor] = None,
+        topk_logz: Optional[np.ndarray | torch.Tensor] = None,
+        gold_included: bool = False,
+        compact_stride2: bool = False,
+        version: Optional[int] = None,
     ) -> None:
         if self._closed:
             raise RuntimeError("Cannot submit to closed AsyncLogitShardWriter")
@@ -587,6 +674,10 @@ class AsyncLogitShardWriter:
                 "tokens": tokens,
                 "input_ids": input_ids,
                 "target_ids": target_ids,
+                "topk_logz": topk_logz,
+                "gold_included": gold_included,
+                "compact_stride2": compact_stride2,
+                "version": version,
             }
         )
         self._raise_if_failed()
@@ -655,11 +746,12 @@ class OfflineLogitShardDataset:
         *,
         seed: int = 42,
         shuffle_shards: bool = True,
-        prefetch_batches: int = 4,
+        prefetch_batches: int = 8,
         pin_memory: bool = False,
         ignore_index: int = -100,
         expected_vocab_size: Optional[int] = None,
         validate_values: bool = False,
+        compact_stride2: bool = False,
     ) -> None:
         if batch_size <= 0:
             raise ValueError(f"batch_size must be > 0, got {batch_size}")
@@ -672,10 +764,12 @@ class OfflineLogitShardDataset:
         self.pin_memory = bool(pin_memory)
         self.ignore_index = int(ignore_index)
         self.validate_values = bool(validate_values)
+        self.compact_stride2 = bool(compact_stride2)
 
         # Probe first shard header for metadata & compatibility checks.
         first_hdr = read_logit_shard_header(self.shard_paths[0])
         self.teacher = first_hdr.teacher
+        self.teacher_id = first_hdr.teacher
         self.vocab_size = first_hdr.vocab_size
         self.top_k = first_hdr.top_k
         self.stride = first_hdr.stride
@@ -754,11 +848,13 @@ class OfflineLogitShardDataset:
         B = self.batch_size
         T = self.seq_len
         K = self.top_k
+        use_compact = self.compact_stride2 and self.stride == 2
+        T_logits = logit_positions_per_seq(T, 2) if use_compact else T
 
         x_out = np.empty((B, T), dtype=np.int64)
         y_out = np.empty((B, T), dtype=np.int64)
-        ids_out = np.zeros((B, T, K), dtype=np.int64)
-        lp_out = np.zeros((B, T, K), dtype=np.float32)
+        ids_out = np.zeros((B, T_logits, K), dtype=np.int64)
+        lp_out = np.zeros((B, T_logits, K), dtype=np.float32)
         mask_out = np.zeros((B, T), dtype=np.bool_)
 
         filled = 0
@@ -788,6 +884,13 @@ class OfflineLogitShardDataset:
                 ids_out[filled : filled + take, :T] = shard.topk_ids[s0:s1, :T]
                 lp_out[filled : filled + take, :T] = shard.topk_logprobs[s0:s1, :T].astype(np.float32)
                 mask_out[filled : filled + take, :T] = y_slice != self.ignore_index
+            elif use_compact:
+                # Compact stride-2: keep (B, ceil(T/2), K) without zero-padded odd slots.
+                ids_out[filled : filled + take, :n_lsteps] = shard.topk_ids[s0:s1, :n_lsteps]
+                lp_out[filled : filled + take, :n_lsteps] = shard.topk_logprobs[s0:s1, :n_lsteps].astype(
+                    np.float32
+                )
+                mask_out[filled : filled + take, 0:T:2] = y_slice[:, 0:T:2] != self.ignore_index
             else:
                 # stride == 2: logits stored at even positions 0, 2, 4, ...
                 ids_out[filled : filled + take, 0:T:2] = shard.topk_ids[s0:s1, :n_lsteps]

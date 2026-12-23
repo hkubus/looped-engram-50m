@@ -17,9 +17,11 @@ RUN_ROOT="${RUN_ROOT:-$SCRIPT_DIR/runs/g4}"
 VARIANT="${VARIANT:-looped_engram_50m}"
 TEACHER="${TEACHER:-Qwen/Qwen4-35B-A3B-FP8}"
 TEACHER_DTYPE="${TEACHER_DTYPE:-bf16}"
+TEACHER_LOGITS_DIR="${TEACHER_LOGITS_DIR:-}"
 TEACHER_VLLM_URL="${TEACHER_VLLM_URL:-}"
 TEACHER_VLLM_MODEL="${TEACHER_VLLM_MODEL:-}"
 TEACHER_VLLM_TIMEOUT="${TEACHER_VLLM_TIMEOUT:-120}"
+SEQ_LEN="${SEQ_LEN:-2048}"
 BACKUP_DIR="${BACKUP_DIR:-}"
 BACKUP_URL="${BACKUP_URL:-}"
 
@@ -44,6 +46,8 @@ SFT_CE_CHUNK_SIZE="${SFT_CE_CHUNK_SIZE:-16384}"
 SFT_DEEP_SUPERVISION="${SFT_DEEP_SUPERVISION:-stochastic}"
 SFT_MIN_LOOPS="${SFT_MIN_LOOPS:-4}"
 SFT_MAX_LOOPS="${SFT_MAX_LOOPS:-8}"
+SFT_LR="${SFT_LR:-2e-5}"
+SFT_ENGRAM_LR_MULT="${SFT_ENGRAM_LR_MULT:-0.0}"
 SFT_DATA="${SFT_DATA:-}"
 USE_SFT_KD="${USE_SFT_KD:-0}"
 EVAL_LOOPS="${EVAL_LOOPS:-2 4 6 8}"
@@ -53,7 +57,7 @@ CE_BACKEND="${CE_BACKEND:-triton}"
 USE_FP8="${USE_FP8:-0}"
 FP8_RECIPE="${FP8_RECIPE:-tensorwise}"
 USE_CUDAGRAPHS="${USE_CUDAGRAPHS:-0}"
-NO_FUSED_OPS="${NO_FUSED_OPS:-1}"
+NO_FUSED_OPS="${NO_FUSED_OPS:-0}"
 SEQ_WARMUP_FRAC="${SEQ_WARMUP_FRAC:-0.0}"
 
 SKIP_DEPS=0
@@ -74,9 +78,11 @@ Usage: ./run_g4.sh [options]
   --variant NAME           Primary variant (default: $VARIANT)
   --teacher MODEL          HF teacher for KD (default: $TEACHER)
   --teacher-dtype DTYPE    bf16|fp8|int8 (default: $TEACHER_DTYPE)
+  --teacher-logits-dir DIR Offline pre-extracted .logits.zst shard dir for Stage 2 KD
   --teacher-vllm-url URL   Local vLLM server URL for online KD (skips HF teacher weights)
   --teacher-vllm-model M   Model name sent to vLLM (defaults to --teacher)
   --teacher-vllm-timeout S HTTP timeout seconds for vLLM teacher (default: $TEACHER_VLLM_TIMEOUT)
+  --seq-len N              Sequence length across stages (default: $SEQ_LEN)
   --pretrain-tokens N      Phase 2 token budget (default: $PRETRAIN_TOKENS)
   --kd-tokens N            Phase 3 KD token budget (default: $KD_TOKENS)
   --kd-min-loops N         Phase 3 KD min loop count (default: $KD_MIN_LOOPS)
@@ -120,9 +126,11 @@ while [[ $# -gt 0 ]]; do
     --variant) require_arg "$@"; VARIANT="$2"; shift 2 ;;
     --teacher) require_arg "$@"; TEACHER="$2"; shift 2 ;;
     --teacher-dtype) require_arg "$@"; TEACHER_DTYPE="$2"; shift 2 ;;
+    --teacher-logits-dir) require_arg "$@"; TEACHER_LOGITS_DIR="$2"; shift 2 ;;
     --teacher-vllm-url) require_arg "$@"; TEACHER_VLLM_URL="$2"; shift 2 ;;
     --teacher-vllm-model) require_arg "$@"; TEACHER_VLLM_MODEL="$2"; shift 2 ;;
     --teacher-vllm-timeout) require_arg "$@"; TEACHER_VLLM_TIMEOUT="$2"; shift 2 ;;
+    --seq-len) require_arg "$@"; SEQ_LEN="$2"; shift 2 ;;
     --pretrain-tokens) require_arg "$@"; PRETRAIN_TOKENS="$2"; shift 2 ;;
     --kd-tokens) require_arg "$@"; KD_TOKENS="$2"; shift 2 ;;
     --kd-min-loops) require_arg "$@"; KD_MIN_LOOPS="$2"; shift 2 ;;
@@ -370,6 +378,11 @@ if [[ -n "$TEACHER_VLLM_URL" ]]; then
   fi
 fi
 
+TEACHER_LOGITS_ARGS=()
+if [[ -n "$TEACHER_LOGITS_DIR" ]]; then
+  TEACHER_LOGITS_ARGS=(--teacher-logits-dir "$TEACHER_LOGITS_DIR")
+fi
+
 EXTRA_TRAIN_ARGS=()
 if [[ "$USE_CUDAGRAPHS" -eq 1 ]]; then
   EXTRA_TRAIN_ARGS+=(--cudagraphs)
@@ -394,7 +407,7 @@ if [[ "$SKIP_ABLATION" -eq 0 ]]; then
       --muon-lr 2e-3 \
       --muon-wd 0.03 \
       --max-tokens "$ABLATION_TOKENS" \
-      --seq-len 2048 \
+      --seq-len "$SEQ_LEN" \
       --batch-size "$PRETRAIN_BS" \
       --grad-accum 2 \
       --dtype bf16 \
@@ -426,7 +439,7 @@ if [[ "$SKIP_PRETRAIN" -eq 0 ]]; then
     --muon-lr 2e-3 \
     --muon-wd 0.03 \
     --max-tokens "$PRETRAIN_TOKENS" \
-    --seq-len 2048 \
+    --seq-len "$SEQ_LEN" \
     --batch-size "$PRETRAIN_BS" \
     --grad-accum "$PRETRAIN_GA" \
     --dtype bf16 \
@@ -458,12 +471,14 @@ if [[ "$SKIP_KD" -eq 0 ]]; then
     echo "[g4] ERROR: KD student checkpoint not found: $KD_START_CKPT" >&2
     exit 1
   fi
-  if [[ -z "$TEACHER_VLLM_URL" && "${TEACHER,,}" == *qwen4* ]]; then
-    if ! "$PYTHON" -c "from transformers.models.auto.configuration_auto import CONFIG_MAPPING; assert 'qwen4_moe' in CONFIG_MAPPING" 2>/dev/null; then
-      echo "[g4] WARNING: installed transformers lacks 'qwen4_moe' in CONFIG_MAPPING; proceeding with trust_remote_code/dense fallback for $TEACHER." >&2
+  if [[ -z "$TEACHER_LOGITS_DIR" && -z "$TEACHER_VLLM_URL" ]]; then
+    if [[ "${TEACHER,,}" == *qwen4* ]]; then
+      if ! "$PYTHON" -c "from transformers.models.auto.configuration_auto import CONFIG_MAPPING; assert 'qwen4_moe' in CONFIG_MAPPING" 2>/dev/null; then
+        echo "[g4] WARNING: installed transformers lacks 'qwen4_moe' in CONFIG_MAPPING; proceeding with trust_remote_code/dense fallback for $TEACHER." >&2
+      fi
     fi
   fi
-  echo "[g4] running Phase 3 online logit KD from $TEACHER${TEACHER_VLLM_URL:+ via vLLM $TEACHER_VLLM_URL} ($KD_TOKENS tokens, loops=$KD_MIN_LOOPS..$KD_MAX_LOOPS)..."
+  echo "[g4] running Phase 3 logit KD from $TEACHER${TEACHER_LOGITS_DIR:+ offline shards $TEACHER_LOGITS_DIR}${TEACHER_VLLM_URL:+ via vLLM $TEACHER_VLLM_URL} ($KD_TOKENS tokens, loops=$KD_MIN_LOOPS..$KD_MAX_LOOPS, seq_len=$SEQ_LEN)..."
   stage_backup_args "kd"
   "$PYTHON" train_kd.py \
     --student-ckpt "$KD_START_CKPT" \
@@ -481,7 +496,7 @@ if [[ "$SKIP_KD" -eq 0 ]]; then
     --min-loops "$KD_MIN_LOOPS" \
     --max-loops "$KD_MAX_LOOPS" \
     --max-tokens "$KD_TOKENS" \
-    --seq-len 2048 \
+    --seq-len "$SEQ_LEN" \
     --batch-size "$KD_BS" \
     --grad-accum "$KD_GA" \
     --dtype bf16 \
@@ -495,6 +510,7 @@ if [[ "$SKIP_KD" -eq 0 ]]; then
     --save-every 250 \
     --keep-last-ckpts 3 \
     --resume auto \
+    ${TEACHER_LOGITS_ARGS[@]+"${TEACHER_LOGITS_ARGS[@]}"} \
     ${TEACHER_VLLM_ARGS[@]+"${TEACHER_VLLM_ARGS[@]}"} \
     ${FUSED_OPS_ARGS[@]+"${FUSED_OPS_ARGS[@]}"} \
     ${FP8_ARGS[@]+"${FP8_ARGS[@]}"} \
@@ -530,14 +546,15 @@ if [[ "$SKIP_SFT" -eq 0 ]]; then
       --out-dir "$SFT_DIR" \
       --optimizer adamw \
       --lr-schedule cosine \
-      --lr 5e-5 \
+      --lr "$SFT_LR" \
+      --engram-lr-mult "$SFT_ENGRAM_LR_MULT" \
       --top-k 64 \
       --temperature 2.0 \
       --alpha 0.7 \
       --min-loops "$SFT_MIN_LOOPS" \
       --max-loops "$SFT_MAX_LOOPS" \
       --max-tokens "$SFT_TOKENS" \
-      --seq-len 2048 \
+      --seq-len "$SEQ_LEN" \
       --batch-size "$KD_BS" \
       --grad-accum "$KD_GA" \
       --dtype bf16 \
@@ -566,11 +583,12 @@ if [[ "$SKIP_SFT" -eq 0 ]]; then
       --out-dir "$SFT_DIR" \
       --optimizer adamw \
       --lr-schedule cosine \
-      --lr 5e-5 \
+      --lr "$SFT_LR" \
+      --engram-lr-mult "$SFT_ENGRAM_LR_MULT" \
       --min-loops "$SFT_MIN_LOOPS" \
       --max-loops "$SFT_MAX_LOOPS" \
       --max-tokens "$SFT_TOKENS" \
-      --seq-len 2048 \
+      --seq-len "$SEQ_LEN" \
       --batch-size "$SFT_BS" \
       --grad-accum "$SFT_GA" \
       --dtype bf16 \
