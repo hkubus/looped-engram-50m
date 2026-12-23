@@ -399,22 +399,30 @@ if HAS_TRITON:
         BLOCK_D: tl.constexpr,
     ):
         row = tl.program_id(0).to(tl.int64)
-        d_offs = tl.arange(0, BLOCK_D)
-        d_mask = d_offs < D
+        sum_sq = tl.zeros([], dtype=tl.float32)
 
-        x = tl.load(X_ptr + row * stride_x + d_offs, mask=d_mask, other=0.0).to(tl.float32)
-        res = tl.load(RES_ptr + row * stride_res + d_offs, mask=d_mask, other=0.0).to(tl.float32)
-        h_cast = (x + res).to(H_OUT_ptr.dtype.element_ty)
-        tl.store(H_OUT_ptr + row * stride_h + d_offs, h_cast, mask=d_mask)
+        # Pass 1: tiled residual add + store H_out + sum_sq reduction (avoids idle lanes for non-pow2 D).
+        for d_start in range(0, D, BLOCK_D):
+            d_offs = d_start + tl.arange(0, BLOCK_D)
+            d_mask = d_offs < D
+            x = tl.load(X_ptr + row * stride_x + d_offs, mask=d_mask, other=0.0).to(tl.float32)
+            res = tl.load(RES_ptr + row * stride_res + d_offs, mask=d_mask, other=0.0).to(tl.float32)
+            h_cast = (x + res).to(H_OUT_ptr.dtype.element_ty)
+            tl.store(H_OUT_ptr + row * stride_h + d_offs, h_cast, mask=d_mask)
+            h_f = h_cast.to(tl.float32)
+            sum_sq += tl.sum(h_f * h_f, axis=0)
 
-        h_f = h_cast.to(tl.float32)
-        sum_sq = tl.sum(h_f * h_f, axis=0)
         rstd = tl.rsqrt(sum_sq * inv_d + eps)
-
-        w = tl.load(W_ptr + d_offs, mask=d_mask, other=0.0).to(tl.float32)
-        y = (h_f * rstd * w).to(Y_ptr.dtype.element_ty)
-        tl.store(Y_ptr + row * stride_y + d_offs, y, mask=d_mask)
         tl.store(RSTD_ptr + row, rstd)
+
+        # Pass 2: normalize L1-resident H_out with weight W.
+        for d_start in range(0, D, BLOCK_D):
+            d_offs = d_start + tl.arange(0, BLOCK_D)
+            d_mask = d_offs < D
+            h_f = tl.load(H_OUT_ptr + row * stride_h + d_offs, mask=d_mask, other=0.0).to(tl.float32)
+            w = tl.load(W_ptr + d_offs, mask=d_mask, other=0.0).to(tl.float32)
+            y = (h_f * rstd * w).to(Y_ptr.dtype.element_ty)
+            tl.store(Y_ptr + row * stride_y + d_offs, y, mask=d_mask)
 
     @triton.jit
     def _add_rms_norm_bwd_kernel(
@@ -439,38 +447,48 @@ if HAS_TRITON:
         NEEDS_DW: tl.constexpr,
     ):
         pid = tl.program_id(0)
-        d_offs = tl.arange(0, BLOCK_D)
-        d_mask = d_offs < D
-
-        w = tl.load(W_ptr + d_offs, mask=d_mask, other=0.0).to(tl.float32)
-        dw_acc = tl.zeros([BLOCK_D], dtype=tl.float32)
+        pid_i64 = pid.to(tl.int64)
 
         for row in range(pid, N, NUM_PROGS):
             row_i64 = row.to(tl.int64)
-            h_f = tl.load(H_ptr + row_i64 * stride_h + d_offs, mask=d_mask, other=0.0).to(tl.float32)
-            dy_f = tl.load(DY_ptr + row_i64 * stride_dy + d_offs, mask=d_mask, other=0.0).to(tl.float32)
             rstd = tl.load(RSTD_ptr + row_i64)
 
-            if NEEDS_DW:
-                dw_acc += dy_f * h_f * rstd
-
+            dot = tl.zeros([], dtype=tl.float32)
             if NEEDS_DH:
-                dyw = dy_f * w
-                dot = tl.sum(dyw * h_f, axis=0) * inv_d
-                dh = rstd * (dyw - h_f * (rstd * rstd * dot))
-                if HAS_DH_IN:
-                    dh_in = tl.load(
-                        DH_IN_ptr + row_i64 * stride_dhin + d_offs, mask=d_mask, other=0.0
-                    ).to(tl.float32)
-                    dh = dh + dh_in
-                tl.store(
-                    DH_OUT_ptr + row_i64 * stride_dhout + d_offs,
-                    dh.to(DH_OUT_ptr.dtype.element_ty),
-                    mask=d_mask,
-                )
+                for d_start in range(0, D, BLOCK_D):
+                    d_offs = d_start + tl.arange(0, BLOCK_D)
+                    d_mask = d_offs < D
+                    h_f = tl.load(H_ptr + row_i64 * stride_h + d_offs, mask=d_mask, other=0.0).to(tl.float32)
+                    dy_f = tl.load(DY_ptr + row_i64 * stride_dy + d_offs, mask=d_mask, other=0.0).to(tl.float32)
+                    w = tl.load(W_ptr + d_offs, mask=d_mask, other=0.0).to(tl.float32)
+                    dot += tl.sum(dy_f * w * h_f, axis=0)
+                dot = dot * inv_d
 
-        if NEEDS_DW:
-            tl.store(DW_PART_ptr + pid.to(tl.int64) * D + d_offs, dw_acc, mask=d_mask)
+            for d_start in range(0, D, BLOCK_D):
+                d_offs = d_start + tl.arange(0, BLOCK_D)
+                d_mask = d_offs < D
+                h_f = tl.load(H_ptr + row_i64 * stride_h + d_offs, mask=d_mask, other=0.0).to(tl.float32)
+                dy_f = tl.load(DY_ptr + row_i64 * stride_dy + d_offs, mask=d_mask, other=0.0).to(tl.float32)
+
+                if NEEDS_DW:
+                    dw_ptrs = DW_PART_ptr + pid_i64 * D + d_offs
+                    dw_prev = tl.load(dw_ptrs, mask=d_mask, other=0.0)
+                    tl.store(dw_ptrs, dw_prev + dy_f * h_f * rstd, mask=d_mask)
+
+                if NEEDS_DH:
+                    w = tl.load(W_ptr + d_offs, mask=d_mask, other=0.0).to(tl.float32)
+                    dyw = dy_f * w
+                    dh = rstd * (dyw - h_f * (rstd * rstd * dot))
+                    if HAS_DH_IN:
+                        dh_in = tl.load(
+                            DH_IN_ptr + row_i64 * stride_dhin + d_offs, mask=d_mask, other=0.0
+                        ).to(tl.float32)
+                        dh = dh + dh_in
+                    tl.store(
+                        DH_OUT_ptr + row_i64 * stride_dhout + d_offs,
+                        dh.to(DH_OUT_ptr.dtype.element_ty),
+                        mask=d_mask,
+                    )
 
 
 def _apply_rope_interleaved_fp32(
@@ -1127,7 +1145,7 @@ def _fused_add_rms_norm_fwd_op(
     if weight.shape != (D,):
         raise ValueError(f"fused_add_rms_norm weight shape {tuple(weight.shape)} != ({D},)")
     same_cuda = x.is_cuda and residual.device == x.device and weight.device == x.device
-    if (not HAS_TRITON) or (not same_cuda) or D > 8192:
+    if (not HAS_TRITON) or (not same_cuda):
         return _add_rms_norm_fwd_ref(x, residual, weight, eps)
 
     orig_shape = x.shape
@@ -1142,8 +1160,9 @@ def _fused_add_rms_norm_fwd_op(
     rstd_1d = torch.empty((N,), dtype=torch.float32, device=device)
 
     if N > 0:
-        block_d = triton.next_power_of_2(D)
-        num_warps = 4 if block_d <= 1024 else 8
+        # Use BLOCK_D=128 grid-stride tiling so D=576/768 never wastes 43.8%/25% lanes in BLOCK_D=1024.
+        block_d = min(128, triton.next_power_of_2(D))
+        num_warps = 4
         _add_rms_norm_fwd_kernel[(N,)](
             x_2d,
             res_2d,
@@ -1199,7 +1218,7 @@ def _fused_add_rms_norm_bwd_op(
         and rstd.device == h_out.device
         and (not has_dh_in or dh_in.device == h_out.device)
     )
-    if (not HAS_TRITON) or (not same_cuda) or D <= 0 or D > 8192:
+    if (not HAS_TRITON) or (not same_cuda) or D <= 0:
         return _add_rms_norm_bwd_ref(
             dy, dh_in, h_out, weight, rstd, has_dh_in, needs_dh, needs_dw
         )
@@ -1234,13 +1253,13 @@ def _fused_add_rms_norm_bwd_op(
 
     num_progs = min(N, 512)
     dw_part = (
-        torch.empty((num_progs, D), dtype=torch.float32, device=device)
+        torch.zeros((num_progs, D), dtype=torch.float32, device=device)
         if needs_dw
         else torch.empty((1,), dtype=torch.float32, device=device)
     )
 
-    block_d = triton.next_power_of_2(D)
-    num_warps = 4 if block_d <= 1024 else 8
+    block_d = min(128, triton.next_power_of_2(D))
+    num_warps = 4
     _add_rms_norm_bwd_kernel[(num_progs,)](
         h_2d,
         w_c,

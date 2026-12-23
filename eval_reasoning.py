@@ -563,11 +563,27 @@ def _generate_custom_exact_batch(
     forced_close = [False] * bsz
     pending_force: list[list[int]] = [[] for _ in range(bsz)]
 
+    import inspect
+
+    fwd_params = inspect.signature(model.forward).parameters
+    supports_kv_cache = ("use_cache" in fwd_params) and ("past_key_values" in fwd_params)
+    past_key_values = None
+    step_input = seq
+
     for _ in range(steps):
         if all(finished):
             break
         with autocast_ctx():
-            out = model(seq, num_loops=num_loops)
+            if supports_kv_cache:
+                out = model(
+                    step_input,
+                    num_loops=num_loops,
+                    past_key_values=past_key_values,
+                    use_cache=True,
+                )
+                past_key_values = getattr(out, "past_key_values", None)
+            else:
+                out = model(seq, num_loops=num_loops)
             next_logits = out.logits[:, -1, :]
         next_ids = next_logits.argmax(dim=-1).tolist()
 
@@ -611,7 +627,11 @@ def _generate_custom_exact_batch(
                                 pending_force[i].extend(think_close_ids)
 
         next_col = torch.tensor(append_col, dtype=torch.long, device=device).unsqueeze(1)
-        seq = torch.cat([seq, next_col], dim=1)
+        if supports_kv_cache and past_key_values is not None:
+            step_input = next_col
+        else:
+            seq = torch.cat([seq, next_col], dim=1)
+            step_input = seq
 
     return [tokenizer.decode(ids, skip_special_tokens=False) for ids in generated]
 

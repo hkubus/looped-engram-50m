@@ -62,7 +62,24 @@ class ModelConfig:
     engram_conv_kernel: int = 4
     engram_in_core: bool = True  # optional lightweight gate inside core (reuses single lookup)
     engram_core_layer_idx: int = 2  # inject after this core layer index (0-based)
+    engram_1gram: bool = False  # 1-gram canonical head (opt-in v1.5/v2)
+    engram_splitmix64: bool = False  # SplitMix64 hash finalizer (opt-in v1.5/v2)
+    engram_loop_gate_bias: bool = False  # per-loop gate_bias[r] + gate_temp[r] (opt-in v1.5/v2)
+    engram_zero_init_conv: bool = False  # zero-init ONLY dw_conv.weight + gate bias -1.0 (opt-in v1.5/v2)
     tokenizer_name: str = QWEN_TOKENIZER_NAME
+
+    # Opt-in v1.5/v2 architecture upgrades (all default OFF to match v1 431fae9 bit-identically)
+    skip_prelude_gate_r0: bool = False
+    step_cond_type: str = "discrete"  # "discrete" (v1) or "fourier_film" (32-freq Fourier + AdaLN-Zero)
+    vocab_bias: bool = False
+    use_canon_ac: bool = False
+    use_gated_attn: bool = False
+    use_value_residual: bool = False
+    use_peri_ln: bool = False
+    per_head_qk_norm: bool = False
+    nope_layer_indices: tuple[int, ...] = ()
+    depth_scaled_init: bool = False
+    coda_free_intermediate_exits: bool = False
 
     # Initialization
     init_std: float = 0.02
@@ -122,6 +139,11 @@ class ModelConfig:
             raise ValueError(f"exit_weights must be finite and non-negative, got {self.exit_weights}")
         self.engram_2gram_primes = tuple(int(p) for p in self.engram_2gram_primes)
         self.engram_3gram_primes = tuple(int(p) for p in self.engram_3gram_primes)
+        self.nope_layer_indices = tuple(int(i) for i in self.nope_layer_indices)
+        if self.step_cond_type not in ("discrete", "fourier_film"):
+            raise ValueError(
+                f"step_cond_type must be 'discrete' or 'fourier_film', got {self.step_cond_type!r}"
+            )
 
     @property
     def head_dim(self) -> int:
@@ -129,7 +151,12 @@ class ModelConfig:
 
     @property
     def engram_dim(self) -> int:
-        return (len(self.engram_2gram_primes) + len(self.engram_3gram_primes)) * self.engram_d_head
+        n_heads = (
+            len(self.engram_2gram_primes)
+            + len(self.engram_3gram_primes)
+            + (1 if self.engram_1gram else 0)
+        )
+        return n_heads * self.engram_d_head
 
     @property
     def effective_layers(self) -> int:
@@ -142,6 +169,7 @@ class ModelConfig:
         d["exit_weights"] = list(self.exit_weights)
         d["engram_2gram_primes"] = list(self.engram_2gram_primes)
         d["engram_3gram_primes"] = list(self.engram_3gram_primes)
+        d["nope_layer_indices"] = list(self.nope_layer_indices)
         return d
 
     @classmethod
@@ -212,9 +240,17 @@ def get_preset_config(variant: str, **overrides: Any) -> ModelConfig:
             engram_in_core=True,
             engram_core_layer_idx=2,
         )
+    elif variant == "looped_engram_50m_v15":
+        return looped_engram_50m_v15(**overrides)
+    elif variant == "looped_engram_100m_v2b":
+        return looped_engram_100m_v2b(**overrides)
+    elif variant == "looped_engram_100m_v2c":
+        return looped_engram_100m_v2c(**overrides)
     else:
         raise ValueError(
-            f"Unknown variant {variant!r}. Expected one of: 'plain_50m', 'looped_50m', 'looped_engram_50m'."
+            f"Unknown variant {variant!r}. Expected one of: 'plain_50m', 'looped_50m', "
+            "'looped_engram_50m', 'looped_engram_50m_v15', 'looped_engram_100m_v2b', "
+            "'looped_engram_100m_v2c'."
         )
 
     if overrides:
@@ -222,3 +258,109 @@ def get_preset_config(variant: str, **overrides: Any) -> ModelConfig:
         data.update(overrides)
         cfg = ModelConfig.from_dict(data)
     return cfg
+
+
+def _v2_arch_defaults() -> dict[str, Any]:
+    return dict(
+        rope_theta=10_000.0,
+        max_loops=16,
+        skip_prelude_gate_r0=True,
+        step_cond_type="fourier_film",
+        vocab_bias=True,
+        use_canon_ac=True,
+        use_gated_attn=True,
+        use_value_residual=True,
+        use_peri_ln=True,
+        per_head_qk_norm=True,
+        nope_layer_indices=(5,),
+        depth_scaled_init=True,
+        coda_free_intermediate_exits=True,
+        engram_1gram=True,
+        engram_splitmix64=True,
+        engram_loop_gate_bias=True,
+        engram_zero_init_conv=True,
+    )
+
+
+def looped_engram_50m_v15(**overrides: Any) -> ModelConfig:
+    """50M v1.5 Looped+Engram blueprint with all opt-in v1.5/v2 architecture upgrades enabled."""
+    kwargs: dict[str, Any] = dict(
+        variant="looped_engram_50m_v15",
+        is_looped=True,
+        n_prelude_layers=2,
+        n_core_layers=6,
+        n_coda_layers=2,
+        default_num_loops=4,
+        d_emb=64,
+        dim=576,
+        n_heads=9,
+        n_kv_heads=3,
+        d_ff=1424,
+        use_engram=True,
+        engram_d_head=16,
+        engram_2gram_primes=DEFAULT_ENGRAM_2GRAM_PRIMES,
+        engram_3gram_primes=DEFAULT_ENGRAM_3GRAM_PRIMES,
+        engram_dropout=0.1,
+        engram_conv_kernel=4,
+        engram_in_core=True,
+        engram_core_layer_idx=2,
+        **_v2_arch_defaults(),
+    )
+    kwargs.update(overrides)
+    return ModelConfig(**kwargs)
+
+
+def looped_engram_100m_v2b(**overrides: Any) -> ModelConfig:
+    """100M v2-B Deep-Core blueprint (dim=768, 12Q/4KV, d_ff=1792, d_emb=128, 2+8+2, 103M Engram)."""
+    kwargs: dict[str, Any] = dict(
+        variant="looped_engram_100m_v2b",
+        is_looped=True,
+        n_prelude_layers=2,
+        n_core_layers=8,
+        n_coda_layers=2,
+        default_num_loops=4,
+        d_emb=128,
+        dim=768,
+        n_heads=12,
+        n_kv_heads=4,
+        d_ff=1792,
+        use_engram=True,
+        engram_d_head=16,
+        engram_2gram_primes=DEFAULT_ENGRAM_2GRAM_PRIMES,
+        engram_3gram_primes=DEFAULT_ENGRAM_3GRAM_PRIMES,
+        engram_dropout=0.1,
+        engram_conv_kernel=4,
+        engram_in_core=True,
+        engram_core_layer_idx=3,
+        **_v2_arch_defaults(),
+    )
+    kwargs.update(overrides)
+    return ModelConfig(**kwargs)
+
+
+def looped_engram_100m_v2c(**overrides: Any) -> ModelConfig:
+    """100M v2-C Max-Core blueprint (dim=768, 12Q/4KV, d_ff=2304, d_emb=64+b_v, 2+8+2, 103M Engram)."""
+    kwargs: dict[str, Any] = dict(
+        variant="looped_engram_100m_v2c",
+        is_looped=True,
+        n_prelude_layers=2,
+        n_core_layers=8,
+        n_coda_layers=2,
+        default_num_loops=4,
+        d_emb=64,
+        dim=768,
+        n_heads=12,
+        n_kv_heads=4,
+        d_ff=2304,
+        use_engram=True,
+        engram_d_head=16,
+        engram_2gram_primes=DEFAULT_ENGRAM_2GRAM_PRIMES,
+        engram_3gram_primes=DEFAULT_ENGRAM_3GRAM_PRIMES,
+        engram_dropout=0.1,
+        engram_conv_kernel=4,
+        engram_in_core=True,
+        engram_core_layer_idx=3,
+        **_v2_arch_defaults(),
+    )
+    kwargs.update(overrides)
+    return ModelConfig(**kwargs)
