@@ -619,6 +619,7 @@ def evaluate_val(
         print("[eval] warning: val_batches is empty; returning NaN loss/ppl", flush=True)
         return float("nan"), float("nan")
     prev_training = {m: m.training for m in model.modules()}
+    is_looped = bool(getattr(getattr(unwrap_model(model), "cfg", None), "is_looped", False))
     model.eval()
     try:
         total_loss = torch.zeros((), dtype=torch.float32, device=device)
@@ -629,7 +630,10 @@ def evaluate_val(
             if device.type == "cuda" and hasattr(torch, "compiler") and hasattr(torch.compiler, "cudagraph_mark_step_begin"):
                 torch.compiler.cudagraph_mark_step_begin()
             with autocast_ctx():
-                out = model(x, targets=y)
+                if is_looped:
+                    out = model(x, targets=y, deep_supervision="final_only")
+                else:
+                    out = model(x, targets=y)
             loss_t = out.final_loss if out.final_loss is not None else out.loss
             total_loss.add_(loss_t.detach().float())
             n += 1
@@ -1164,29 +1168,42 @@ def train(args: argparse.Namespace) -> dict:
                 grad_norm_t = torch.nn.utils.clip_grad_norm_(model.parameters(), args.grad_clip)
 
             step_skipped = False
+            is_log_step = (
+                (args.log_every > 0 and step % args.log_every == 0)
+                or step == start_step + 1
+                or step == total_steps
+            )
+            cached_log_losses: Optional[tuple[float, float]] = None
             if scaler.is_enabled():
                 scaler.step(optimizer)
                 scaler.update()
             else:
                 should_check_finite = (
                     bool(getattr(args, "check_finite_grads", False))
-                    or (args.log_every > 0 and step % args.log_every == 0)
+                    or is_log_step
                     or (args.save_every > 0 and step % args.save_every == 0)
-                    or step == start_step + 1
-                    or step == total_steps
                 )
-                if (
-                    should_check_finite
-                    and grad_norm_t is not None
-                    and not bool(torch.isfinite(grad_norm_t))
-                ):
-                    skipped_steps += 1
-                    step_skipped = True
-                    print(
-                        f"[train] warning: non-finite grad_norm at step {step}; "
-                        f"skipping optimizer step (skipped_steps={skipped_steps})",
-                        flush=True,
-                    )
+                if should_check_finite and grad_norm_t is not None:
+                    if is_log_step:
+                        # Fuse grad_norm finiteness check and loss readout into a single
+                        # device-to-host sync so optimizer.step() can overlap with logging.
+                        l_v, f_v, gn_v = torch.stack(
+                            (accum_loss, accum_final_loss, grad_norm_t.detach().float())
+                        ).tolist()
+                        cached_log_losses = (float(l_v), float(f_v))
+                        is_finite_grad = math.isfinite(float(gn_v))
+                    else:
+                        is_finite_grad = bool(torch.isfinite(grad_norm_t))
+                    if not is_finite_grad:
+                        skipped_steps += 1
+                        step_skipped = True
+                        print(
+                            f"[train] warning: non-finite grad_norm at step {step}; "
+                            f"skipping optimizer step (skipped_steps={skipped_steps})",
+                            flush=True,
+                        )
+                    else:
+                        optimizer.step()
                 else:
                     optimizer.step()
 
@@ -1219,8 +1236,11 @@ def train(args: argparse.Namespace) -> dict:
                     extra_meta=fp8_meta,
                 )
 
-            if step % args.log_every == 0 or step == start_step + 1 or step == total_steps:
-                loss_val, final_loss_val = torch.stack((accum_loss, accum_final_loss)).tolist()
+            if is_log_step:
+                if cached_log_losses is not None:
+                    loss_val, final_loss_val = cached_log_losses
+                else:
+                    loss_val, final_loss_val = torch.stack((accum_loss, accum_final_loss)).tolist()
                 dt = max(1e-6, time.perf_counter() - t_log)
                 tok_s = tokens_since_log / dt
                 cur_lr = optimizer.param_groups[0]["lr"]

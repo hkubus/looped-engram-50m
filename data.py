@@ -421,7 +421,12 @@ class BinShardStream:
                 for _ in range(val_batches):
                     arr = val_cursor.read_tokens(self.batch_size * chunk_len)
                     t = torch.from_numpy(arr).view(self.batch_size, chunk_len)
-                    self.val_data.append((t[:, :-1].contiguous(), t[:, 1:].contiguous()))
+                    vx = t[:, :-1].contiguous()
+                    vy = t[:, 1:].contiguous()
+                    if self.pin_memory and torch.cuda.is_available():
+                        vx = vx.pin_memory()
+                        vy = vy.pin_memory()
+                    self.val_data.append((vx, vy))
             else:
                 # Reserve validation slice from the front of source 0's first shard
                 first_mm = _memmap_bin(self.sources[0].paths[0])
@@ -438,7 +443,12 @@ class BinShardStream:
                 for _ in range(val_batches):
                     arr = val_cursor.read_tokens(self.batch_size * chunk_len)
                     t = torch.from_numpy(arr).view(self.batch_size, chunk_len)
-                    self.val_data.append((t[:, :-1].contiguous(), t[:, 1:].contiguous()))
+                    vx = t[:, :-1].contiguous()
+                    vy = t[:, 1:].contiguous()
+                    if self.pin_memory and torch.cuda.is_available():
+                        vx = vx.pin_memory()
+                        vy = vy.pin_memory()
+                    self.val_data.append((vx, vy))
 
         self._cursors: list[_SourceCursor] = []
         for idx, src in enumerate(self.sources):

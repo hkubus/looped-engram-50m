@@ -173,19 +173,16 @@ def load_mc_task(
     return items
 
 
-@torch.no_grad()
-def score_completion(
-    model,
+def _tokenize_completion(
     tokenizer,
     context: str,
     completion: str,
-    device: torch.device,
     max_seq_len: int,
-    num_loops: Optional[int],
-    autocast_ctx,
-) -> tuple[float, float]:
-    """Return (sum_logprob, char_normalized_logprob) for completion given context."""
-    ctx_ids = tokenizer.encode(context, add_special_tokens=False)
+    ctx_ids: Optional[list[int]] = None,
+) -> Optional[tuple[list[int], list[int], int]]:
+    """Tokenize (context, completion) -> (inp_ids, tgt_slice, lo) or None if unscorable."""
+    if ctx_ids is None:
+        ctx_ids = tokenizer.encode(context, add_special_tokens=False)
     full_ids = tokenizer.encode(context + completion, add_special_tokens=False)
 
     # Fallback whenever a BPE merge crosses the context/completion boundary
@@ -201,26 +198,81 @@ def score_completion(
         start_idx = max(1, start_idx - overflow)
 
     if len(full_ids) < 2 or start_idx >= len(full_ids):
-        return -1e9, -1e9
-
-    inp = torch.tensor(full_ids[:-1], dtype=torch.long, device=device).unsqueeze(0)
-    tgt = torch.tensor(full_ids[1:], dtype=torch.long, device=device)
-
-    with autocast_ctx():
-        out = model(inp, num_loops=num_loops)
-        logits = out.logits[0]  # (T, V)
+        return None
 
     # Target token at position full_ids[k] is predicted by logits[k - 1].
     lo = max(0, start_idx - 1)
-    log_probs = F.log_softmax(logits[lo:].float(), dim=-1)
-    target_slice = tgt[lo:]
-    token_lp = log_probs.gather(-1, target_slice.unsqueeze(-1)).squeeze(-1)
+    inp_ids = full_ids[:-1]
+    tgt_slice = full_ids[1 + lo :]
+    return inp_ids, tgt_slice, lo
+
+
+def _score_hidden_chunks(
+    comp_h: torch.Tensor,
+    comp_tgts: torch.Tensor,
+    lm_weight: torch.Tensor,
+    autocast_ctx,
+    chunk_size: int = 512,
+) -> torch.Tensor:
+    """Compute exact fp32 log-probs for completion hidden states only (skips context LM head)."""
+    M = comp_h.shape[0]
+    if M == 0:
+        return torch.empty((0,), dtype=torch.float32, device=comp_h.device)
+    cs = max(1, int(chunk_size))
+    out_lp = torch.empty((M,), dtype=torch.float32, device=comp_h.device)
+    for start in range(0, M, cs):
+        end = min(start + cs, M)
+        with autocast_ctx():
+            logits = F.linear(comp_h[start:end], lm_weight)
+        log_probs = F.log_softmax(logits.float(), dim=-1)
+        out_lp[start:end] = log_probs.gather(-1, comp_tgts[start:end].unsqueeze(-1)).squeeze(-1)
+    return out_lp
+
+
+@torch.inference_mode()
+def score_completion(
+    model,
+    tokenizer,
+    context: str,
+    completion: str,
+    device: torch.device,
+    max_seq_len: int,
+    num_loops: Optional[int],
+    autocast_ctx,
+) -> tuple[float, float]:
+    """Return (sum_logprob, char_normalized_logprob) for completion given context."""
+    tok = _tokenize_completion(tokenizer, context, completion, max_seq_len)
+    if tok is None:
+        return -1e9, -1e9
+    inp_ids, tgt_slice, lo = tok
+
+    inp = torch.tensor(inp_ids, dtype=torch.long, device=device).unsqueeze(0)
+    target_slice = torch.tensor(tgt_slice, dtype=torch.long, device=device)
+
+    tok_emb = getattr(model, "tok_emb", None)
+    if tok_emb is not None:
+        with autocast_ctx():
+            out = model(
+                inp,
+                num_loops=num_loops,
+                return_logits=False,
+                return_final_hidden=True,
+            )
+        comp_h = out.final_hidden[0, lo:]
+        token_lp = _score_hidden_chunks(comp_h, target_slice, tok_emb.weight, autocast_ctx)
+    else:
+        with autocast_ctx():
+            out = model(inp, num_loops=num_loops)
+            logits = out.logits[0]  # (T, V)
+        log_probs = F.log_softmax(logits[lo:].float(), dim=-1)
+        token_lp = log_probs.gather(-1, target_slice.unsqueeze(-1)).squeeze(-1)
 
     sum_lp = float(token_lp.sum().item())
     norm_lp = sum_lp / max(1, len(completion))
     return sum_lp, norm_lp
 
 
+@torch.inference_mode()
 def evaluate_task(
     model,
     tokenizer,
@@ -230,34 +282,125 @@ def evaluate_task(
     max_seq_len: int,
     num_loops: Optional[int],
     autocast_ctx,
+    batch_size: int = 64,
+    max_tokens_per_batch: int = 16384,
+    lm_head_chunk_size: int = 512,
 ) -> dict[str, float]:
-    correct = 0
-    correct_norm = 0
     total = len(items)
     t0 = time.perf_counter()
 
-    for item in items:
-        raw_scores: list[float] = []
-        norm_scores: list[float] = []
+    raw_scores: list[list[float]] = [[-1e9] * len(item.choices) for item in items]
+    norm_scores: list[list[float]] = [[-1e9] * len(item.choices) for item in items]
+
+    # Pre-tokenize all (item, choice) pairs once (encoding shared context once per item).
+    # Entry: (item_idx, choice_idx, inp_ids, tgt_slice, lo, comp_char_len)
+    entries: list[tuple[int, int, list[int], list[int], int, int]] = []
+    for item_idx, item in enumerate(items):
         if task == "winogrande":
             prefix, suffix = item.context.split("<<<OPT>>>", 1)
-            for opt in item.choices:
-                ctx = prefix + opt
-                s_raw, s_norm = score_completion(
-                    model, tokenizer, ctx, suffix, device, max_seq_len, num_loops, autocast_ctx
-                )
-                raw_scores.append(s_raw)
-                norm_scores.append(s_norm)
+            comp_char_len = max(1, len(suffix))
+            for choice_idx, opt in enumerate(item.choices):
+                tok = _tokenize_completion(tokenizer, prefix + opt, suffix, max_seq_len)
+                if tok is not None:
+                    inp_ids, tgt_slice, lo = tok
+                    entries.append((item_idx, choice_idx, inp_ids, tgt_slice, lo, comp_char_len))
         else:
-            for choice in item.choices:
-                s_raw, s_norm = score_completion(
-                    model, tokenizer, item.context, choice, device, max_seq_len, num_loops, autocast_ctx
+            ctx_ids = tokenizer.encode(item.context, add_special_tokens=False)
+            for choice_idx, choice in enumerate(item.choices):
+                tok = _tokenize_completion(
+                    tokenizer, item.context, choice, max_seq_len, ctx_ids=ctx_ids
                 )
-                raw_scores.append(s_raw)
-                norm_scores.append(s_norm)
+                if tok is not None:
+                    inp_ids, tgt_slice, lo = tok
+                    entries.append(
+                        (item_idx, choice_idx, inp_ids, tgt_slice, lo, max(1, len(choice)))
+                    )
 
-        pred = max(range(len(raw_scores)), key=lambda i: raw_scores[i])
-        pred_norm = max(range(len(norm_scores)), key=lambda i: norm_scores[i])
+    # Sort by sequence length ascending so batched sequences have minimal right-padding.
+    # Right-padding with token 0 is strictly causally invariant for plain, looped, and Engram models.
+    entries.sort(key=lambda e: len(e[2]))
+
+    eff_bs = max(1, int(batch_size))
+    eff_max_toks = max(1, int(max_tokens_per_batch))
+    tok_emb = getattr(model, "tok_emb", None)
+    use_cuda = device.type == "cuda"
+
+    idx = 0
+    n_entries = len(entries)
+    while idx < n_entries:
+        batch: list[tuple[int, int, list[int], list[int], int, int]] = []
+        max_len = 0
+        while idx < n_entries and len(batch) < eff_bs:
+            cand = entries[idx]
+            cand_len = len(cand[2])
+            new_max = max(max_len, cand_len)
+            if batch and (len(batch) + 1) * new_max > eff_max_toks:
+                break
+            batch.append(cand)
+            max_len = new_max
+            idx += 1
+
+        B = len(batch)
+        inp_cpu = torch.zeros((B, max_len), dtype=torch.long)
+        flat_tgts: list[int] = []
+        seg_lens: list[int] = []
+        for b, (_, _, inp_ids, tgt_slice, lo, _) in enumerate(batch):
+            seq_len = len(inp_ids)
+            inp_cpu[b, :seq_len] = torch.tensor(inp_ids, dtype=torch.long)
+            flat_tgts.extend(tgt_slice)
+            seg_lens.append(len(tgt_slice))
+
+        if use_cuda:
+            inp_dev = inp_cpu.pin_memory().to(device, non_blocking=True)
+            tgts_dev = torch.tensor(flat_tgts, dtype=torch.long).pin_memory().to(
+                device, non_blocking=True
+            )
+        else:
+            inp_dev = inp_cpu.to(device)
+            tgts_dev = torch.tensor(flat_tgts, dtype=torch.long, device=device)
+
+        if tok_emb is not None:
+            with autocast_ctx():
+                out = model(
+                    inp_dev,
+                    num_loops=num_loops,
+                    return_logits=False,
+                    return_final_hidden=True,
+                )
+            h_final = out.final_hidden  # (B, max_len, d_emb)
+            comp_h = torch.cat(
+                [h_final[b, lo : len(inp_ids)] for b, (_, _, inp_ids, _, lo, _) in enumerate(batch)],
+                dim=0,
+            )
+            all_lp = _score_hidden_chunks(
+                comp_h, tgts_dev, tok_emb.weight, autocast_ctx, chunk_size=lm_head_chunk_size
+            )
+        else:
+            with autocast_ctx():
+                out = model(inp_dev, num_loops=num_loops)
+            logits_b = out.logits
+            comp_logits = torch.cat(
+                [logits_b[b, lo : len(inp_ids)] for b, (_, _, inp_ids, _, lo, _) in enumerate(batch)],
+                dim=0,
+            )
+            all_lp = F.log_softmax(comp_logits.float(), dim=-1).gather(
+                -1, tgts_dev.unsqueeze(-1)
+            ).squeeze(-1)
+
+        # Single device-to-host sync per batch instead of per sequence.
+        seq_sums = torch.stack([seg.sum() for seg in all_lp.split(seg_lens)]).tolist()
+        for (item_idx, choice_idx, _, _, _, comp_char_len), s_raw in zip(batch, seq_sums):
+            s_raw_f = float(s_raw)
+            raw_scores[item_idx][choice_idx] = s_raw_f
+            norm_scores[item_idx][choice_idx] = s_raw_f / comp_char_len
+
+    correct = 0
+    correct_norm = 0
+    for item_idx, item in enumerate(items):
+        r_sc = raw_scores[item_idx]
+        n_sc = norm_scores[item_idx]
+        pred = max(range(len(r_sc)), key=lambda i: r_sc[i])
+        pred_norm = max(range(len(n_sc)), key=lambda i: n_sc[i])
         if pred == item.label:
             correct += 1
         if pred_norm == item.label:
@@ -316,6 +459,13 @@ def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
     )
     p.add_argument("--dtype", type=str, default="bf16", choices=["bf16", "fp16", "fp32"])
     p.add_argument("--device", type=str, default="auto", choices=["auto", "cuda", "cpu"])
+    p.add_argument("--batch-size", type=int, default=64, help="Max sequences per eval batch")
+    p.add_argument(
+        "--max-tokens-per-batch",
+        type=int,
+        default=16384,
+        help="Max padded tokens (B * max_len) per eval batch to bound VRAM",
+    )
     p.add_argument("--out-json", type=str, default="", help="Optional path to write JSON results")
     return p.parse_args(argv)
 
@@ -328,6 +478,10 @@ def main(argv: Optional[list[str]] = None) -> dict:
         device = torch.device(args.device)
 
     use_cuda = device.type == "cuda"
+    if use_cuda:
+        torch.set_float32_matmul_precision("high")
+        torch.backends.cuda.matmul.allow_tf32 = True
+        torch.backends.cudnn.allow_tf32 = True
     if use_cuda and args.dtype == "bf16":
         amp_dtype = torch.bfloat16
     elif use_cuda and args.dtype == "fp16":
@@ -381,6 +535,8 @@ def main(argv: Optional[list[str]] = None) -> dict:
             cfg.max_seq_len,
             num_loops,
             autocast_ctx,
+            batch_size=args.batch_size,
+            max_tokens_per_batch=args.max_tokens_per_batch,
         )
         results.append(res)
         print(

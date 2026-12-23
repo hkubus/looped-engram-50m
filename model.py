@@ -33,6 +33,7 @@ class ModelOutput:
     final_loss: Optional[torch.Tensor] = None
     exit_losses: Optional[list[torch.Tensor]] = None
     exit_hiddens: Optional[list[torch.Tensor]] = None
+    final_hidden: Optional[torch.Tensor] = None
 
 
 class RMSNorm(nn.Module):
@@ -587,6 +588,7 @@ class PlainTransformer(BaseFactorizedLM):
         num_loops: Optional[int] = None,  # ignored for plain_50m; kept for uniform API
         return_logits: Optional[bool] = None,
         return_exit_hiddens: bool = False,
+        return_final_hidden: bool = False,
         deep_supervision: str = "full",  # ignored for plain_50m; kept for uniform API
         aux_exit: int | torch.Tensor = -1,  # ignored for plain_50m; kept for uniform API
     ) -> ModelOutput:
@@ -599,7 +601,11 @@ class PlainTransformer(BaseFactorizedLM):
             h, residual = self._run_block_residual(layer, h, residual, cos, sin, block_idx=l_idx)
 
         if return_logits is None:
-            return_logits = (targets is None) and (not return_exit_hiddens)
+            return_logits = (
+                (targets is None)
+                and (not return_exit_hiddens)
+                and (not return_final_hidden)
+            )
 
         h_emb = self.project_emb_residual(h, residual)
         logits = F.linear(h_emb, self.tok_emb.weight) if return_logits else None
@@ -622,6 +628,7 @@ class PlainTransformer(BaseFactorizedLM):
             final_loss=loss,
             exit_losses=[loss.detach()] if loss is not None else None,
             exit_hiddens=[h_emb] if return_exit_hiddens else None,
+            final_hidden=h_emb if return_final_hidden else None,
         )
 
 
@@ -726,6 +733,7 @@ class LoopedTransformer(BaseFactorizedLM):
         num_loops: Optional[int] = None,
         return_logits: Optional[bool] = None,
         return_exit_hiddens: bool = False,
+        return_final_hidden: bool = False,
         deep_supervision: str = "full",
         aux_exit: int | torch.Tensor = -1,
     ) -> ModelOutput:
@@ -735,7 +743,11 @@ class LoopedTransformer(BaseFactorizedLM):
             raise ValueError(f"num_loops must be >= 1, got {R}")
 
         if return_logits is None:
-            return_logits = (targets is None) and (not return_exit_hiddens)
+            return_logits = (
+                (targets is None)
+                and (not return_exit_hiddens)
+                and (not return_final_hidden)
+            )
 
         use_fused = bool(getattr(self.cfg, "use_fused_ops", True))
         h = self.embed_tokens(input_ids)
@@ -773,6 +785,7 @@ class LoopedTransformer(BaseFactorizedLM):
         exit_losses: list[torch.Tensor] = []
         exit_hiddens: list[torch.Tensor] = []
         final_logits: Optional[torch.Tensor] = None
+        final_hidden: Optional[torch.Tensor] = None
         pending_ce: list[tuple[float, torch.Tensor, bool]] = []
         final_logits_ce: Optional[tuple[float, torch.Tensor]] = None
 
@@ -868,11 +881,17 @@ class LoopedTransformer(BaseFactorizedLM):
             else:
                 raise ValueError(f"Unknown deep_supervision mode: {deep_supervision}")
 
-            need_coda = want_loss or return_exit_hiddens or (is_last and return_logits)
+            need_coda = (
+                want_loss
+                or return_exit_hiddens
+                or (is_last and (return_logits or return_final_hidden))
+            )
             if need_coda:
                 h_exit, res_exit = self._run_coda_residual(h, residual, cos, sin)
-                if want_loss or return_exit_hiddens:
+                if want_loss or return_exit_hiddens or (is_last and return_final_hidden):
                     h_emb_r = self.project_emb_residual(h_exit, res_exit)
+                    if is_last and return_final_hidden:
+                        final_hidden = h_emb_r
                     if return_exit_hiddens:
                         exit_hiddens.append(h_emb_r)
                     if want_loss:
@@ -949,6 +968,7 @@ class LoopedTransformer(BaseFactorizedLM):
             final_loss=final_loss,
             exit_losses=exit_losses if targets is not None else None,
             exit_hiddens=exit_hiddens if return_exit_hiddens else None,
+            final_hidden=final_hidden,
         )
 
 
