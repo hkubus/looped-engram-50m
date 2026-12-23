@@ -314,22 +314,33 @@ def test_no_per_step_grad_norm_sync_on_normal_steps(tmp_path: Path):
         merged.update(overrides)
         return orig_get_preset(variant, **merged)
 
-    orig_isfinite = torch.isfinite
-    call_count = 0
+    orig_torch_isfinite = torch.isfinite
+    orig_torch_stack = torch.stack
+    torch_isfinite_calls = 0
+    fused_grad_norm_sync_calls = 0
 
-    def _counting_isfinite(t):
-        nonlocal call_count
-        call_count += 1
-        return orig_isfinite(t)
+    def _counting_torch_isfinite(t):
+        nonlocal torch_isfinite_calls
+        torch_isfinite_calls += 1
+        return orig_torch_isfinite(t)
+
+    def _counting_torch_stack(tensors, *a, **kw):
+        nonlocal fused_grad_norm_sync_calls
+        if len(tensors) == 3 and all(isinstance(t, torch.Tensor) and t.ndim == 0 for t in tensors):
+            fused_grad_norm_sync_calls += 1
+        return orig_torch_stack(tensors, *a, **kw)
 
     with (
         mock.patch("train.get_preset_config", side_effect=_tiny_preset),
-        mock.patch("torch.isfinite", new=_counting_isfinite),
+        mock.patch("torch.isfinite", new=_counting_torch_isfinite),
+        mock.patch("torch.stack", new=_counting_torch_stack),
     ):
         train.train(args)
 
-    # Only step 1 (start_step+1) and step 5 (total_steps) should check finiteness, not steps 2, 3, 4.
-    assert call_count == 2
+    # Only step 1 (start_step+1) and step 5 (total_steps) should sync grad_norm, not steps 2, 3, 4.
+    # On log steps, train.py fuses grad_norm finiteness into the 3-scalar loss .tolist() sync.
+    assert torch_isfinite_calls == 0
+    assert fused_grad_norm_sync_calls == 2
 
 
 # ---------------------------------------------------------------------------

@@ -478,7 +478,7 @@ def main(argv: Optional[list[str]] = None) -> dict:
         device = torch.device(args.device)
 
     use_cuda = device.type == "cuda"
-    if use_cuda:
+    if use_cuda and args.dtype != "fp32":
         torch.set_float32_matmul_precision("high")
         torch.backends.cuda.matmul.allow_tf32 = True
         torch.backends.cudnn.allow_tf32 = True
