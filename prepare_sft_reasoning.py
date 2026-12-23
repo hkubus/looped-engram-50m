@@ -214,8 +214,11 @@ def format_sciq_row(
     rng: random.Random,
     min_think_tokens: int = 15,
     max_think_tokens: int = 150,
+    num_options: int = 3,
 ) -> Optional[tuple[dict[str, Any], int, int]]:
-    """Format one `allenai/sciq` row as 4-way MC reasoning with `<think>...</think>\\n(X)`."""
+    """Format one `allenai/sciq` row as 3-way (BBH-aligned, default) or 4-way MC reasoning."""
+    if num_options not in (3, 4):
+        raise ValueError(f"num_options must be 3 or 4, got {num_options}")
     q = _clean_text(row.get("question"))
     support = _clean_text(row.get("support"))
     correct = _clean_text(row.get("correct_answer"))
@@ -237,16 +240,24 @@ def format_sciq_row(
     if think_toks < min_think_tokens or think_toks > max_think_tokens:
         return None
 
-    choices = [correct, *distractors]
+    if num_options == 3:
+        chosen_distractors = rng.sample(distractors, 2)
+        letters: tuple[str, ...] = ("A", "B", "C")
+        hint_letters = "(A), (B), or (C)"
+    else:
+        chosen_distractors = distractors
+        letters = ("A", "B", "C", "D")
+        hint_letters = "(A), (B), (C), or (D)"
+
+    choices = [correct, *chosen_distractors]
     rng.shuffle(choices)
-    letters = ("A", "B", "C", "D")
     correct_letter = letters[choices.index(correct)]
     opts_str = "\n".join(f"({ltr}) {txt}" for ltr, txt in zip(letters, choices))
     user_prompt = (
         f"{q}\n"
         f"Options:\n"
         f"{opts_str}\n"
-        "Respond with only the correct option letter, e.g. (A), (B), (C), or (D), on the last line."
+        f"Respond with only the correct option letter, e.g. {hint_letters}, on the last line."
     )
     assistant_text = format_think_response(support, f"({correct_letter})")
     total_toks = count_tokens(tokenizer, user_prompt) + count_tokens(tokenizer, assistant_text) + 12
@@ -260,6 +271,93 @@ def format_sciq_row(
         "has_think": True,
     }
     return rec, think_toks, total_toks
+
+
+def format_mc_replay_row(
+    row: dict[str, Any],
+    tokenizer,
+    source_tag: str = "mc_replay",
+    max_total_tokens: int = 512,
+) -> Optional[tuple[dict[str, Any], int, int]]:
+    """Format a raw MC-format completion replay example (no ChatML wrappers, matching eval_mc.py).
+
+    Accepts rows with (`question` + `correct_answer`), (`ctx` + `endings` + `label`),
+    or (`goal` + `sol1`/`sol2` + `label`).
+    """
+    prompt = ""
+    completion = ""
+    if "question" in row and "correct_answer" in row:
+        q = _clean_text(row.get("question"))
+        ans = _clean_text(row.get("correct_answer"))
+        if q and ans:
+            prompt = f"Question: {q}\nAnswer:"
+            completion = f" {ans}"
+    elif "ctx" in row and "endings" in row and row.get("label") is not None:
+        ctx = _clean_text(row.get("ctx"))
+        endings = row.get("endings")
+        try:
+            lbl = int(row["label"])
+        except (TypeError, ValueError):
+            lbl = -1
+        if ctx and isinstance(endings, list) and 0 <= lbl < len(endings):
+            ans = _clean_text(endings[lbl])
+            if ans:
+                prompt = ctx
+                completion = f" {ans}"
+    elif "goal" in row and "sol1" in row and "sol2" in row and row.get("label") is not None:
+        goal = _clean_text(row.get("goal"))
+        try:
+            lbl = int(row["label"])
+        except (TypeError, ValueError):
+            lbl = -1
+        if goal and lbl in (0, 1):
+            ans = _clean_text(row["sol1"] if lbl == 0 else row["sol2"])
+            if ans:
+                prompt = f"Question: {goal}\nAnswer:"
+                completion = f" {ans}"
+
+    if not prompt or not completion:
+        return None
+    if _has_forbidden_tokens(prompt) or _has_forbidden_tokens(completion):
+        return None
+    total_toks = count_tokens(tokenizer, prompt) + count_tokens(tokenizer, completion)
+    if total_toks < 4 or total_toks > max_total_tokens:
+        return None
+
+    rec = {
+        "raw_prompt": prompt,
+        "raw_completion": completion,
+        "source": source_tag,
+        "has_think": False,
+    }
+    return rec, 0, total_toks
+
+
+def format_pretrain_replay_row(
+    row: dict[str, Any],
+    tokenizer,
+    source_tag: str = "fineweb_edu_replay",
+    min_tokens: int = 64,
+    max_tokens: int = 512,
+) -> Optional[tuple[dict[str, Any], int, int]]:
+    """Format a raw FineWeb-Edu pretraining replay snippet (no ChatML wrappers)."""
+    text = _clean_text(row.get("text"))
+    if not text or _has_forbidden_tokens(text):
+        return None
+    toks = tokenizer.encode(text, add_special_tokens=False)
+    if len(toks) < min_tokens:
+        return None
+    if len(toks) > max_tokens:
+        toks = toks[:max_tokens]
+        text = tokenizer.decode(toks, skip_special_tokens=False)
+        if not text or _has_forbidden_tokens(text):
+            return None
+    rec = {
+        "text": text,
+        "source": source_tag,
+        "has_think": False,
+    }
+    return rec, 0, len(toks)
 
 
 def format_smoltalk_row(
@@ -374,16 +472,14 @@ def _iter_metamath(
         return
     ds = load_dataset("meta-math/MetaMathQA", split="train", streaming=True)
     ds = ds.shuffle(seed=seed, buffer_size=4000)
-    rng = random.Random(seed + 101)
     emitted = 0
     for row in ds:
-        hint = rng.random() < 0.5
         item = format_metamath_row(
             row,
             tokenizer,
             min_think_tokens=min_think_tokens,
             max_think_tokens=max_think_tokens,
-            include_format_hint=hint,
+            include_format_hint=True,
         )
         if item is None:
             continue
@@ -406,16 +502,14 @@ def _iter_orca_math(
         return
     ds = load_dataset("microsoft/orca-math-word-problems-200k", split="train", streaming=True)
     ds = ds.shuffle(seed=seed, buffer_size=4000)
-    rng = random.Random(seed + 202)
     emitted = 0
     for row in ds:
-        hint = rng.random() < 0.5
         item = format_orca_math_row(
             row,
             tokenizer,
             min_think_tokens=min_think_tokens,
             max_think_tokens=max_think_tokens,
-            include_format_hint=hint,
+            include_format_hint=True,
         )
         if item is None:
             continue
@@ -431,6 +525,7 @@ def _iter_sciq(
     min_think_tokens: int,
     max_think_tokens: int,
     seed: int,
+    num_options: int = 3,
 ) -> Iterator[tuple[dict[str, Any], int, int]]:
     from datasets import load_dataset
 
@@ -447,6 +542,73 @@ def _iter_sciq(
             rng=rng,
             min_think_tokens=min_think_tokens,
             max_think_tokens=max_think_tokens,
+            num_options=num_options,
+        )
+        if item is None:
+            continue
+        yield item
+        emitted += 1
+        if emitted >= limit:
+            break
+
+
+def _iter_mc_replay(
+    tokenizer,
+    limit: int,
+    seed: int,
+    max_total_tokens: int = 512,
+) -> Iterator[tuple[dict[str, Any], int, int]]:
+    from datasets import load_dataset
+
+    if limit <= 0:
+        return
+    sources = [
+        ("Rowan/hellaswag", None, "train", "mc_replay_hellaswag"),
+        ("allenai/sciq", None, "train", "mc_replay_sciq"),
+    ]
+    per_src = max(1, (limit + len(sources) - 1) // len(sources))
+    emitted = 0
+    for idx, (repo, cfg_name, split, tag) in enumerate(sources):
+        if emitted >= limit:
+            break
+        ds = load_dataset(repo, name=cfg_name, split=split, streaming=True)
+        ds = ds.shuffle(seed=seed + 400 + idx, buffer_size=2000)
+        src_emitted = 0
+        for row in ds:
+            item = format_mc_replay_row(
+                row,
+                tokenizer,
+                source_tag=tag,
+                max_total_tokens=max_total_tokens,
+            )
+            if item is None:
+                continue
+            yield item
+            emitted += 1
+            src_emitted += 1
+            if emitted >= limit or src_emitted >= per_src:
+                break
+
+
+def _iter_pretrain_replay(
+    tokenizer,
+    limit: int,
+    seed: int,
+    max_tokens: int = 512,
+) -> Iterator[tuple[dict[str, Any], int, int]]:
+    from datasets import load_dataset
+
+    if limit <= 0:
+        return
+    ds = load_dataset("HuggingFaceFW/fineweb-edu", name="sample-10BT", split="train", streaming=True)
+    ds = ds.shuffle(seed=seed + 500, buffer_size=2000)
+    emitted = 0
+    for row in ds:
+        item = format_pretrain_replay_row(
+            row,
+            tokenizer,
+            source_tag="fineweb_edu_replay",
+            max_tokens=max_tokens,
         )
         if item is None:
             continue
@@ -491,21 +653,43 @@ def _iter_smoltalk_subset(
 def build_sft_reasoning_dataset(
     out_path: Path,
     total_examples: int = 120_000,
-    reasoning_ratio: float = 0.5,
+    reasoning_ratio: float = 0.50,
+    smoltalk_ratio: float = 0.25,
+    mc_replay_ratio: float = 0.15,
+    pretrain_replay_ratio: float = 0.10,
+    sciq_num_options: int = 3,
     min_think_tokens: int = 15,
     max_think_tokens: int = 150,
     max_chat_tokens: int = 1024,
     max_chat_assistant_tokens: int = 512,
+    max_pretrain_tokens: int = 512,
     shuffle_buffer_size: int = 2000,
     seed: int = 42,
     tokenizer=None,
 ) -> dict[str, Any]:
-    """Stream, filter, interleave, and write the curated Stage 3 SFT JSONL mix."""
+    """Stream, filter, interleave, and write the curated Stage 3 SFT JSONL mix.
+
+    Default mix (B5): 50% reasoning + 25% SmolTalk + 15% raw MC completion replay
+    + 10% FineWeb-Edu pretraining replay.
+    """
     if tokenizer is None:
         tokenizer = load_qwen_tokenizer()
 
-    target_reasoning = int(round(total_examples * reasoning_ratio))
-    target_chat = max(0, total_examples - target_reasoning)
+    ratios = [
+        max(0.0, float(reasoning_ratio)),
+        max(0.0, float(smoltalk_ratio)),
+        max(0.0, float(mc_replay_ratio)),
+        max(0.0, float(pretrain_replay_ratio)),
+    ]
+    ratio_sum = sum(ratios)
+    if ratio_sum <= 0.0:
+        raise ValueError("Sum of dataset mix ratios must be > 0")
+    ratios = [r / ratio_sum for r in ratios]
+
+    target_reasoning = int(round(total_examples * ratios[0]))
+    target_chat = int(round(total_examples * ratios[1]))
+    target_mc_replay = int(round(total_examples * ratios[2]))
+    target_pretrain_replay = max(0, total_examples - target_reasoning - target_chat - target_mc_replay)
 
     # Reasoning quotas: take all passing gsm8k + sciq, split remainder across metamath & orca_math.
     q_gsm8k = min(7_500, int(round(target_reasoning * 0.13)))
@@ -527,7 +711,17 @@ def build_sft_reasoning_dataset(
 
     reasoning_iters: list[tuple[str, Iterator[tuple[dict[str, Any], int, int]]]] = [
         ("gsm8k", _iter_gsm8k(tokenizer, q_gsm8k, min_think_tokens, max_think_tokens, seed + 1)),
-        ("sciq", _iter_sciq(tokenizer, q_sciq, min_think_tokens, max_think_tokens, seed + 2)),
+        (
+            "sciq",
+            _iter_sciq(
+                tokenizer,
+                q_sciq,
+                min_think_tokens,
+                max_think_tokens,
+                seed + 2,
+                num_options=sciq_num_options,
+            ),
+        ),
         (
             "metamath",
             _iter_metamath(
@@ -637,6 +831,10 @@ def build_sft_reasoning_dataset(
 
     reason_stream = _round_robin_pool(reasoning_iters, target_reasoning)
     chat_stream = _round_robin_pool(chat_iters, target_chat)
+    mc_replay_stream = _iter_mc_replay(tokenizer, target_mc_replay, seed=seed)
+    pretrain_replay_stream = _iter_pretrain_replay(
+        tokenizer, target_pretrain_replay, seed=seed, max_tokens=max_pretrain_tokens
+    )
 
     out_path = Path(out_path)
     out_path.parent.mkdir(parents=True, exist_ok=True)
@@ -662,28 +860,34 @@ def build_sft_reasoning_dataset(
             f_out.write(buf[pick])
             buf[pick] = line
 
-    reason_done = target_reasoning <= 0
-    chat_done = target_chat <= 0
-    turn = 0
+    active_streams: list[tuple[str, Iterator[tuple[dict[str, Any], int, int]], float]] = []
+    if target_reasoning > 0:
+        active_streams.append(("reasoning", reason_stream, ratios[0]))
+    if target_chat > 0:
+        active_streams.append(("smoltalk", chat_stream, ratios[1]))
+    if target_mc_replay > 0:
+        active_streams.append(("mc_replay", mc_replay_stream, ratios[2]))
+    if target_pretrain_replay > 0:
+        active_streams.append(("pretrain_replay", pretrain_replay_stream, ratios[3]))
+
+    pool_emitted: Counter[str] = Counter()
 
     try:
         with tmp_path.open("w", encoding="utf-8") as f_out:
-            while not (reason_done and chat_done):
-                pick_reason = (turn % 2 == 0 and not reason_done) or chat_done
-                turn += 1
-                if pick_reason:
-                    try:
-                        rec, think_toks, tot_toks = next(reason_stream)
-                    except StopIteration:
-                        reason_done = True
-                        continue
-                else:
-                    try:
-                        rec, think_toks, tot_toks = next(chat_stream)
-                    except StopIteration:
-                        chat_done = True
-                        continue
+            while active_streams:
+                # Pick the active pool most behind its target ratio for smooth interleaving.
+                pick_idx = max(
+                    range(len(active_streams)),
+                    key=lambda i: active_streams[i][2] * (total_written + 1) - pool_emitted[active_streams[i][0]],
+                )
+                pool_name, stream_it, _ = active_streams[pick_idx]
+                try:
+                    rec, think_toks, tot_toks = next(stream_it)
+                except StopIteration:
+                    active_streams.pop(pick_idx)
+                    continue
 
+                pool_emitted[pool_name] += 1
                 src = rec["source"]
                 source_counts[src] += 1
                 source_tokens[src] += tot_toks
@@ -772,11 +976,16 @@ def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
         help="Output JSONL path",
     )
     p.add_argument("--total-examples", type=int, default=120_000)
-    p.add_argument("--reasoning-ratio", type=float, default=0.5)
+    p.add_argument("--reasoning-ratio", type=float, default=0.50)
+    p.add_argument("--smoltalk-ratio", type=float, default=0.25)
+    p.add_argument("--mc-replay-ratio", type=float, default=0.15)
+    p.add_argument("--pretrain-replay-ratio", type=float, default=0.10)
+    p.add_argument("--sciq-num-options", type=int, default=3, choices=[3, 4])
     p.add_argument("--min-think-tokens", type=int, default=15)
     p.add_argument("--max-think-tokens", type=int, default=150)
     p.add_argument("--max-chat-tokens", type=int, default=1024)
     p.add_argument("--max-chat-assistant-tokens", type=int, default=512)
+    p.add_argument("--max-pretrain-tokens", type=int, default=512)
     p.add_argument("--shuffle-buffer", type=int, default=2000)
     p.add_argument("--seed", type=int, default=42)
     return p.parse_args(argv)
@@ -788,10 +997,15 @@ def main(argv: Optional[list[str]] = None) -> None:
         out_path=Path(args.out),
         total_examples=args.total_examples,
         reasoning_ratio=args.reasoning_ratio,
+        smoltalk_ratio=args.smoltalk_ratio,
+        mc_replay_ratio=args.mc_replay_ratio,
+        pretrain_replay_ratio=args.pretrain_replay_ratio,
+        sciq_num_options=args.sciq_num_options,
         min_think_tokens=args.min_think_tokens,
         max_think_tokens=args.max_think_tokens,
         max_chat_tokens=args.max_chat_tokens,
         max_chat_assistant_tokens=args.max_chat_assistant_tokens,
+        max_pretrain_tokens=args.max_pretrain_tokens,
         shuffle_buffer_size=args.shuffle_buffer,
         seed=args.seed,
     )

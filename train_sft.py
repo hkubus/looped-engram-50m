@@ -236,22 +236,21 @@ def pack_sft_sequences(
             if any(mask[1:chunk_len]):
                 ids = ids[:chunk_len]
                 mask = mask[:chunk_len]
-            elif any(mask):
-                # Prompt prefix exceeds seq_len: window around the first assistant turn
-                # while keeping preceding prompt context so the block starts on masked tokens.
-                first_sup = mask.index(True)
+            elif any(mask[1:]):
+                # Prompt prefix exceeds seq_len: window around the first supervised token
+                # (index >= 1, since index 0 can never be a target) while keeping at least
+                # 1 preceding prompt token so mask[0] is False and the turn is preserved.
+                first_sup = mask.index(True, 1)
                 turn_end = first_sup
                 while turn_end < len(mask) and mask[turn_end]:
                     turn_end += 1
                 end = min(len(ids), max(chunk_len, min(turn_end, first_sup + max(1, chunk_len // 2))))
-                start = max(0, end - chunk_len)
+                start = min(max(0, end - chunk_len), first_sup - 1)
+                end = min(len(ids), start + chunk_len)
                 ids = ids[start:end]
                 mask = list(mask[start:end])
-                # Guard: never allow orphaned supervised tokens at index 0.
-                i = 0
-                while i < len(mask) and mask[i]:
-                    mask[i] = False
-                    i += 1
+                if mask and mask[0]:
+                    mask[0] = False
             else:
                 ids = []
                 mask = []
@@ -298,6 +297,54 @@ def pack_sft_sequences(
         blk = _make_block(buf_ids, buf_mask)
         if blk is not None:
             yield blk
+
+
+def encode_sft_record(
+    record: dict[str, Any],
+    tokenizer,
+    *,
+    im_start_id: Optional[int] = None,
+    im_end_id: Optional[int] = None,
+    newline_ids: Optional[list[int]] = None,
+    role_header_cache: Optional[dict[str, list[int]]] = None,
+    assistant_only: bool = True,
+) -> tuple[list[int], list[bool]]:
+    """Encode a ChatML conversation, raw MC completion replay, or raw pretraining replay record."""
+    if not isinstance(record, dict):
+        return [], []
+
+    # Raw MC-format completion replay (no ChatML wrappers, supervises completion tokens only).
+    if "raw_prompt" in record and "raw_completion" in record:
+        prompt_ids = tokenizer.encode(_safe_str(record["raw_prompt"]), add_special_tokens=False)
+        comp_ids = tokenizer.encode(_safe_str(record["raw_completion"]), add_special_tokens=False)
+        if not comp_ids:
+            return [], []
+        ids = prompt_ids + comp_ids
+        mask = [False] * len(prompt_ids) + [True] * len(comp_ids)
+        if not prompt_ids and mask:
+            mask[0] = False
+        return ids, mask
+
+    # Raw pretraining text replay (no ChatML wrappers, supervises all tokens after index 0).
+    if "raw_text" in record or ("text" in record and "messages" not in record and "conversations" not in record):
+        raw_val = record["raw_text"] if "raw_text" in record else record["text"]
+        ids = tokenizer.encode(_safe_str(raw_val), add_special_tokens=False)
+        if len(ids) < 2:
+            return [], []
+        return ids, [False] + [True] * (len(ids) - 1)
+
+    msgs = normalize_messages(record)
+    if not msgs:
+        return [], []
+    return format_chatml_with_mask(
+        msgs,
+        tokenizer,
+        im_start_id=im_start_id,
+        im_end_id=im_end_id,
+        newline_ids=newline_ids,
+        role_header_cache=role_header_cache,
+        assistant_only=assistant_only,
+    )
 
 
 def iter_sft_records(
@@ -413,11 +460,8 @@ class PackedSFTStream:
                 hf_split=self.hf_split,
                 seed=self.seed + self.epoch,
             ):
-                msgs = normalize_messages(rec)
-                if not msgs:
-                    continue
-                yield format_chatml_with_mask(
-                    msgs,
+                ids, mask = encode_sft_record(
+                    rec,
                     self.tokenizer,
                     im_start_id=self._im_start_id,
                     im_end_id=self._im_end_id,
@@ -425,6 +469,9 @@ class PackedSFTStream:
                     role_header_cache=self._role_header_cache,
                     assistant_only=self.assistant_only,
                 )
+                if not ids:
+                    continue
+                yield ids, mask
 
         self._pack_iter = pack_sft_sequences(
             _encoded_iter(),
@@ -607,15 +654,26 @@ def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
 
     # Optimization
     p.add_argument("--optimizer", type=str, default="adamw", choices=["adamw", "muon"])
-    p.add_argument("--lr", type=float, default=5e-5)
+    p.add_argument("--lr", type=float, default=2e-5)
     p.add_argument("--muon-lr", type=float, default=2e-4)
     p.add_argument("--muon-wd", type=float, default=0.01)
     p.add_argument("--muon-momentum", type=float, default=0.95)
     p.add_argument("--lr-schedule", type=str, default="cosine", choices=["wsd", "cosine"])
     p.add_argument("--min-lr-ratio", type=float, default=0.05)
     p.add_argument("--weight-decay", type=float, default=0.01)
-    p.add_argument("--engram-lr-mult", type=float, default=2.0)
+    p.add_argument(
+        "--engram-lr-mult",
+        type=float,
+        default=0.0,
+        help="Engram table LR multiplier during SFT (default: 0.0 freezes Engram to prevent forgetting)",
+    )
     p.add_argument("--engram-wd", type=float, default=0.0)
+    p.add_argument(
+        "--engram-dropout",
+        type=float,
+        default=0.0,
+        help="Engram dropout override for SFT (default: 0.0)",
+    )
     p.add_argument("--grad-clip", type=float, default=1.0)
     p.add_argument(
         "--check-finite-grads",
@@ -737,12 +795,14 @@ def train_sft(
         else None
     )
 
+    engram_dropout = float(getattr(args, "engram_dropout", 0.0))
     if resume_payload is not None:
         cfg = ModelConfig.from_dict(resume_payload["config"])
         cfg.ce_chunk_size = args.ce_chunk_size
         cfg.ce_backend = args.ce_backend
         cfg.sdpa_backend = args.sdpa_backend
         cfg.use_fused_ops = not args.no_fused_ops
+        cfg.engram_dropout = engram_dropout
         model = build_model(cfg, load_canon_from_tokenizer=False)
         model.load_state_dict(dict(resume_payload["model_state_dict"]), strict=True)
     elif args.ckpt:
@@ -752,6 +812,7 @@ def train_sft(
         cfg.ce_backend = args.ce_backend
         cfg.sdpa_backend = args.sdpa_backend
         cfg.use_fused_ops = not args.no_fused_ops
+        cfg.engram_dropout = engram_dropout
         model = build_model(cfg, load_canon_from_tokenizer=False)
         model.load_state_dict(dict(ckpt_payload["model_state_dict"]), strict=True)
         print(
@@ -764,6 +825,7 @@ def train_sft(
             "ce_backend": args.ce_backend,
             "sdpa_backend": args.sdpa_backend,
             "use_fused_ops": not args.no_fused_ops,
+            "engram_dropout": engram_dropout,
         }
         if args.small_engram_for_test:
             ov["engram_2gram_primes"] = (1009, 1013, 1019, 1021)
@@ -772,6 +834,9 @@ def train_sft(
             ov.update(model_overrides)
         cfg = get_preset_config(args.variant, **ov)
         model = build_model(cfg, load_canon_from_tokenizer=False)
+
+    if getattr(model, "engram_table", None) is not None:
+        model.engram_table.dropout.p = engram_dropout
 
     ckpt_mode = args.grad_checkpoint_mode
     if args.grad_checkpoint and ckpt_mode == "none":

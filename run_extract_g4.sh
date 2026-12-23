@@ -21,15 +21,19 @@ TOKENIZER="${TOKENIZER:-Qwen/Qwen3.6-35B-A3B-FP8}"
 BACKEND="${BACKEND:-vllm-hook}"
 DATA_PATH="${DATA_PATH:-data/shards}"
 OUT_DIR="${OUT_DIR:-data/logits_qwen4}"
-SEQ_LEN="${SEQ_LEN:-1024}"
+SEQ_LEN="${SEQ_LEN:-2048}"
 STRIDE="${STRIDE:-1}"
 TOP_K="${TOP_K:-8}"
-MAX_BATCHED_TOKENS="${MAX_BATCHED_TOKENS:-65536}"
+MAX_BATCHED_TOKENS="${MAX_BATCHED_TOKENS:-131072}"
 BATCH_SIZE="${BATCH_SIZE:-$((MAX_BATCHED_TOKENS / SEQ_LEN))}"
 LM_HEAD_CHUNK="${LM_HEAD_CHUNK:-2048}"
 GPU_MEM_UTIL="${GPU_MEM_UTIL:-0.90}"
-ZSTD_LEVEL="${ZSTD_LEVEL:-3}"
-ZSTD_THREADS="${ZSTD_THREADS:-4}"
+ZSTD_LEVEL="${ZSTD_LEVEL:-1}"
+ZSTD_THREADS="${ZSTD_THREADS:-0}"
+MAX_PENDING="${MAX_PENDING:-8}"
+ENFORCE_EAGER="${ENFORCE_EAGER:-0}"
+FORCE_INCLUDE_GOLD="${FORCE_INCLUDE_GOLD:-1}"
+STORE_LOGZ="${STORE_LOGZ:-0}"
 MAX_TOKENS="${MAX_TOKENS:-0}"
 UPLOAD_CMD="${UPLOAD_CMD:-}"
 INSTALL_VLLM="${INSTALL_VLLM:-0}"
@@ -93,6 +97,19 @@ EXTRA_ARGS=()
 if [[ -n "$UPLOAD_CMD" ]]; then
   EXTRA_ARGS+=(--upload-cmd "$UPLOAD_CMD")
 fi
+if [[ "$ENFORCE_EAGER" == "1" ]]; then
+  EXTRA_ARGS+=(--enforce-eager)
+else
+  EXTRA_ARGS+=(--no-enforce-eager)
+fi
+if [[ "$FORCE_INCLUDE_GOLD" == "1" ]]; then
+  EXTRA_ARGS+=(--force-include-gold)
+else
+  EXTRA_ARGS+=(--no-force-include-gold)
+fi
+if [[ "$STORE_LOGZ" == "1" ]]; then
+  EXTRA_ARGS+=(--store-logz)
+fi
 
 echo "[extract-g4] model=$MODEL tokenizer=$TOKENIZER backend=$BACKEND seq_len=$SEQ_LEN stride=$STRIDE bs=$BATCH_SIZE"
 exec python3 extract_teacher_logits.py \
@@ -110,6 +127,7 @@ exec python3 extract_teacher_logits.py \
   --gpu-memory-utilization "$GPU_MEM_UTIL" \
   --zstd-level "$ZSTD_LEVEL" \
   --zstd-threads "$ZSTD_THREADS" \
+  --max-pending "$MAX_PENDING" \
   --max-tokens "$MAX_TOKENS" \
   --resume \
   "${EXTRA_ARGS[@]}" \

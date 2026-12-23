@@ -52,6 +52,7 @@ def wsd_lr_multiplier(
     warmup_steps: int,
     decay_steps: int,
     min_lr_ratio: float = 0.1,
+    decay_shape: str = "linear",
 ) -> float:
     """Warmup-Stable-Decay (WSD) LR schedule multiplier in [min_lr_ratio, 1.0]."""
     if total_steps <= 1:
@@ -65,9 +66,13 @@ def wsd_lr_multiplier(
         progress = 1.0
     else:
         progress = min(1.0, float(step - decay_start) / float(decay_steps - 1))
-    # Cosine decay from 1.0 down to min_lr_ratio
-    cosine = 0.5 * (1.0 + math.cos(math.pi * progress))
-    return min_lr_ratio + (1.0 - min_lr_ratio) * cosine
+    if decay_shape == "linear":
+        factor = 1.0 - progress
+    elif decay_shape == "cosine":
+        factor = 0.5 * (1.0 + math.cos(math.pi * progress))
+    else:
+        raise ValueError(f"Unknown wsd decay_shape {decay_shape!r}. Expected 'linear' or 'cosine'.")
+    return min_lr_ratio + (1.0 - min_lr_ratio) * factor
 
 
 def cosine_lr_multiplier(
@@ -97,11 +102,14 @@ def get_lr_multiplier(
     warmup_steps: int,
     decay_steps: int,
     min_lr_ratio: float = 0.1,
+    wsd_decay_shape: str = "linear",
 ) -> float:
     if schedule == "cosine":
         return cosine_lr_multiplier(step, total_steps, warmup_steps, min_lr_ratio)
     if schedule == "wsd":
-        return wsd_lr_multiplier(step, total_steps, warmup_steps, decay_steps, min_lr_ratio)
+        return wsd_lr_multiplier(
+            step, total_steps, warmup_steps, decay_steps, min_lr_ratio, decay_shape=wsd_decay_shape
+        )
     raise ValueError(f"Unknown lr_schedule {schedule!r}. Expected 'wsd' or 'cosine'.")
 
 
@@ -668,6 +676,13 @@ def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
     p.add_argument("--muon-wd", type=float, default=0.03)
     p.add_argument("--muon-momentum", type=float, default=0.95)
     p.add_argument("--lr-schedule", type=str, default="wsd", choices=["wsd", "cosine"])
+    p.add_argument(
+        "--wsd-decay-shape",
+        type=str,
+        default="linear",
+        choices=["linear", "cosine"],
+        help="Decay curve shape for WSD schedule (default: linear; use with --min-lr-ratio 0.0)",
+    )
     p.add_argument("--min-lr-ratio", type=float, default=0.1)
     p.add_argument("--weight-decay", type=float, default=0.1)
     p.add_argument("--engram-lr-mult", type=float, default=5.0)
@@ -782,6 +797,11 @@ def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
         default=3,
         help="Maximum number of ckpt_step_*.pt files to retain (<=0 keeps all)",
     )
+    p.add_argument(
+        "--keep-decay-ckpts",
+        action="store_true",
+        help="Preserve all ckpt_step_*.pt files saved during WSD decay phase for model souping",
+    )
     p.add_argument("--resume", type=str, default="", help="Resume from 'auto' or explicit checkpoint path")
     p.add_argument("--backup-dir", type=str, default="", help="Optional directory to mirror checkpoints (e.g. Google Drive)")
     p.add_argument("--backup-url", type=str, default="", help="Optional HTTP PUT base URL to upload checkpoints (e.g. copyparty)")
@@ -863,17 +883,17 @@ def train(args: argparse.Namespace) -> dict:
         cfg = get_preset_config(args.variant, **overrides)
 
     load_canon = (resume_payload is None) and (not args.synthetic)
-    if args.cudagraphs and cfg.use_engram and cfg.engram_dropout > 0.0:
-        print(
-            f"[cudagraphs] warning: forcing engram_dropout {cfg.engram_dropout} -> 0.0 "
-            f"(static CUDA graph replay freezes dropout masks)",
-            flush=True,
-        )
-        cfg.engram_dropout = 0.0
     model = build_model(cfg, load_canon_from_tokenizer=load_canon)
     if resume_payload is not None:
         model.load_state_dict(dict(resume_payload["model_state_dict"]), strict=True)
+    # Decouple runtime --cudagraphs dropout override from saved checkpoint config provenance.
     if args.cudagraphs and getattr(model, "engram_table", None) is not None:
+        if model.engram_table.dropout.p > 0.0:
+            print(
+                f"[cudagraphs] warning: forcing runtime engram_dropout {model.engram_table.dropout.p} -> 0.0 "
+                f"(static CUDA graph replay freezes dropout masks; checkpoint config preserves {cfg.engram_dropout})",
+                flush=True,
+            )
         model.engram_table.dropout.p = 0.0
     ckpt_mode = args.grad_checkpoint_mode
     if args.grad_checkpoint and ckpt_mode == "none":
@@ -1100,7 +1120,13 @@ def train(args: argparse.Namespace) -> dict:
                     )
 
             lr_mult = get_lr_multiplier(
-                args.lr_schedule, step - 1, total_steps, warmup_steps, decay_steps, args.min_lr_ratio
+                args.lr_schedule,
+                step - 1,
+                total_steps,
+                warmup_steps,
+                decay_steps,
+                args.min_lr_ratio,
+                wsd_decay_shape=getattr(args, "wsd_decay_shape", "linear"),
             )
             for group in optimizer.param_groups:
                 base = float(group.get("base_lr", args.lr))
@@ -1327,7 +1353,13 @@ def train(args: argparse.Namespace) -> dict:
                     backup_checkpoint(
                         latest_ckpt, backup_dir=args.backup_dir, backup_url=args.backup_url
                     )
-                rotate_step_checkpoints(out_dir, args.keep_last_ckpts)
+                in_wsd_decay = (
+                    args.lr_schedule == "wsd"
+                    and decay_steps > 0
+                    and step >= decay_start
+                )
+                if not (getattr(args, "keep_decay_ckpts", False) and in_wsd_decay):
+                    rotate_step_checkpoints(out_dir, args.keep_last_ckpts)
 
         final_ckpt = out_dir / "ckpt_final.pt"
         if total_steps > start_step or not final_ckpt.exists():
