@@ -169,6 +169,24 @@ def test_eval_mc_no_bos_when_disabled():
     assert eval_mc._should_prepend_bos(tok_no_flag) is None
 
 
+def test_eval_mc_prepends_single_bos_when_post_processor_adds_bos():
+    """transformers 5.x GemmaTokenizer has add_bos_token=False but prepends BOS via post_processor."""
+
+    class _PostProcTokenizer(_DummyTokenizer):
+        def encode(self, text: str, add_special_tokens: bool = True) -> list[int]:
+            ids = self._word_ids(text)
+            if add_special_tokens:
+                ids = [2] + ids
+            return ids
+
+    tok = _PostProcTokenizer(add_bos_token=False, bos_token="<bos>", bos_token_id=2)
+    assert eval_mc._should_prepend_bos(tok) == 2
+    inp_ids, tgt_slice, lo = eval_mc._tokenize_completion(tok, "abc", "de", max_seq_len=32)
+    assert inp_ids[0] == 2
+    assert inp_ids.count(2) == 1
+    assert len(inp_ids) - lo == len(tgt_slice)
+
+
 def test_eval_reasoning_generate_hf_single_bos_with_chat_template():
     tok = _DummyTokenizer(
         add_bos_token=True,

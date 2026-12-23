@@ -174,11 +174,26 @@ def load_mc_task(
 
 
 def _should_prepend_bos(tokenizer) -> Optional[int]:
-    """Return bos_token_id if tokenizer expects a leading BOS token, else None."""
+    """Return bos_token_id if tokenizer expects a leading BOS token, else None.
+
+    Checks both the legacy `add_bos_token` attribute and actual
+    `add_special_tokens=True` behavior (e.g. transformers 5.x Gemma fast
+    tokenizers use a TemplateProcessing post-processor while leaving
+    `add_bos_token=False`).
+    """
+    bos_id = getattr(tokenizer, "bos_token_id", None)
+    if bos_id is None:
+        return None
+    bos_id_int = int(bos_id)
     if getattr(tokenizer, "add_bos_token", False):
-        bos_id = getattr(tokenizer, "bos_token_id", None)
-        if bos_id is not None:
-            return int(bos_id)
+        return bos_id_int
+    try:
+        sp = tokenizer.encode("a", add_special_tokens=True)
+        raw = tokenizer.encode("a", add_special_tokens=False)
+        if sp and sp[0] == bos_id_int and (not raw or raw[0] != bos_id_int):
+            return bos_id_int
+    except Exception:
+        pass
     return None
 
 
