@@ -211,3 +211,51 @@ def test_eval_reasoning_generate_hf_single_bos_with_chat_template():
     assert row[0] == 2
     assert row[1] != 2
     assert row.count(2) == 1
+
+
+def test_eval_reasoning_enable_thinking_and_unclosed_think():
+    class _ThinkingTokenizer(_DummyTokenizer):
+        def apply_chat_template(
+            self,
+            messages,
+            tokenize: bool = False,
+            add_generation_prompt: bool = True,
+            enable_thinking: bool | None = None,
+        ) -> str:
+            assert not tokenize
+            content = messages[0]["content"]
+            if enable_thinking is True:
+                return f"<|im_start|>user\n{content}<|im_end|>\n<|im_start|>assistant\n<think>\n"
+            return f"<|im_start|>user\n{content}<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n"
+
+        def batch_decode(self, token_ids, skip_special_tokens: bool = False) -> list[str]:
+            return ["so maybe 42 is" for _ in token_ids]
+
+    tok = _ThinkingTokenizer(
+        add_bos_token=False, bos_token=None, bos_token_id=None, chat_template="qwen35"
+    )
+    model = _CaptureGenerateModel()
+
+    out_think = eval_reasoning.generate_hf(
+        model=model,
+        tokenizer=tok,
+        prompts=["2+2?"],
+        max_new_tokens=4,
+        batch_size=1,
+        device=torch.device("cpu"),
+        enable_thinking=True,
+    )
+    assert out_think == ["<think>\nso maybe 42 is"]
+    assert eval_reasoning.extract_numeric_answer(out_think[0]) is None
+
+    out_nothink = eval_reasoning.generate_hf(
+        model=model,
+        tokenizer=tok,
+        prompts=["2+2?"],
+        max_new_tokens=4,
+        batch_size=1,
+        device=torch.device("cpu"),
+        enable_thinking=False,
+    )
+    assert out_nothink == ["so maybe 42 is"]
+    assert eval_reasoning.extract_numeric_answer(out_nothink[0]) == "42"

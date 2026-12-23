@@ -499,18 +499,48 @@ def _format_chatml_prompt(tokenizer, user_prompt: str) -> list[int]:
     )
 
 
-def _format_hf_prompt_with_meta(tokenizer, user_prompt: str) -> tuple[str, bool]:
+def _format_hf_prompt_with_meta(
+    tokenizer,
+    user_prompt: str,
+    enable_thinking: Optional[bool] = None,
+) -> tuple[str, bool]:
     if getattr(tokenizer, "chat_template", None):
+        kwargs: dict[str, Any] = {
+            "tokenize": False,
+            "add_generation_prompt": True,
+        }
+        if enable_thinking is not None:
+            kwargs["enable_thinking"] = enable_thinking
         try:
             text = tokenizer.apply_chat_template(
                 [{"role": "user", "content": user_prompt}],
-                tokenize=False,
-                add_generation_prompt=True,
+                **kwargs,
             )
             return text, True
+        except TypeError:
+            if enable_thinking is not None:
+                try:
+                    text = tokenizer.apply_chat_template(
+                        [{"role": "user", "content": user_prompt}],
+                        tokenize=False,
+                        add_generation_prompt=True,
+                    )
+                    return text, True
+                except Exception:
+                    pass
         except Exception:
             pass
     return user_prompt, False
+
+
+def _prompt_has_unclosed_think(prompt_text: str) -> bool:
+    """Return True if prompt ends inside an unclosed <think> block (e.g. Qwen3.5 thinking mode)."""
+    low = prompt_text.lower()
+    open_idx = low.rfind("<think>")
+    if open_idx == -1:
+        return False
+    close_idx = low.rfind("</think>")
+    return close_idx < open_idx
 
 
 def _format_hf_prompt(tokenizer, user_prompt: str) -> str:
@@ -709,18 +739,23 @@ def generate_hf(
     max_new_tokens: int,
     batch_size: int,
     device: torch.device,
+    enable_thinking: Optional[bool] = None,
 ) -> list[str]:
     """Batched greedy generation for HuggingFace AutoModelForCausalLM baselines."""
     if tokenizer.pad_token_id is None:
         tokenizer.pad_token_id = tokenizer.eos_token_id
     tokenizer.padding_side = "left"
 
-    formatted_meta = [_format_hf_prompt_with_meta(tokenizer, p) for p in prompts]
+    formatted_meta = [
+        _format_hf_prompt_with_meta(tokenizer, p, enable_thinking=enable_thinking)
+        for p in prompts
+    ]
     outputs: list[str] = []
     bs = max(1, batch_size)
     for start in range(0, len(formatted_meta), bs):
         batch_pairs = formatted_meta[start : start + bs]
         batch_texts = [t for t, _ in batch_pairs]
+        unclosed_think = [_prompt_has_unclosed_think(t) for t in batch_texts]
         add_special = any(
             _hf_should_add_special_tokens(tokenizer, t, used)
             for t, used in batch_pairs
@@ -746,7 +781,11 @@ def generate_hf(
         new_tokens = gen_ids[:, prompt_len:]
         # Keep special tokens during decode so <think>/</think> tags are preserved if present.
         decoded = tokenizer.batch_decode(new_tokens, skip_special_tokens=False)
-        outputs.extend(decoded)
+        for txt, opened in zip(decoded, unclosed_think):
+            if opened and "</think>" not in txt.lower():
+                outputs.append("<think>\n" + txt)
+            else:
+                outputs.append(txt)
     return outputs
 
 
@@ -830,6 +869,13 @@ def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
         type=int,
         default=256,
         help="Maximum newly generated tokens per problem",
+    )
+    p.add_argument(
+        "--enable-thinking",
+        type=str,
+        default="auto",
+        choices=["auto", "true", "false"],
+        help="For --hf-model chat templates: pass enable_thinking=True/False, or auto (omit)",
     )
     p.add_argument(
         "--tasks",
@@ -968,8 +1014,17 @@ def main(argv: Optional[list[str]] = None) -> dict[str, Any]:
     else:
         from transformers import AutoModelForCausalLM, AutoTokenizer
 
+        enable_thinking: Optional[bool]
+        if args.enable_thinking == "true":
+            enable_thinking = True
+        elif args.enable_thinking == "false":
+            enable_thinking = False
+        else:
+            enable_thinking = None
+
         print(
-            f"[eval_reasoning] hf_model={args.hf_model} dtype={amp_dtype} device={device}",
+            f"[eval_reasoning] hf_model={args.hf_model} dtype={amp_dtype} "
+            f"enable_thinking={args.enable_thinking} device={device}",
             flush=True,
         )
         tokenizer = AutoTokenizer.from_pretrained(args.hf_model)
@@ -991,6 +1046,7 @@ def main(argv: Optional[list[str]] = None) -> dict[str, Any]:
                 max_new_tokens=args.max_new_tokens,
                 batch_size=args.batch_size,
                 device=device,
+                enable_thinking=enable_thinking,
             )
             dt = time.perf_counter() - t0
             res = score_task_outputs(task, items, raw_outputs, dt, save_preds=args.save_preds)
@@ -1005,6 +1061,7 @@ def main(argv: Optional[list[str]] = None) -> dict[str, Any]:
         summary = {
             "mode": "hf_model",
             "hf_model": args.hf_model,
+            "enable_thinking": args.enable_thinking,
             "max_new_tokens": args.max_new_tokens,
             "limit": args.limit,
             "seed": args.seed,
