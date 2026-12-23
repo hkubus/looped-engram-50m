@@ -1,12 +1,12 @@
 #!/usr/bin/env python3
 """60-second GPU benchmark harness for offline Qwen4 top-K logit extraction.
 
-Tests combinations of:
-  - models: Qwen/Qwen4-35B-A3B-NVFP4 vs Qwen/Qwen4-35B-A3B-FP8
-  - seq_len: 1024 vs 2048
-  - stride: 1 vs 2
+Compares:
+  - models: nvidia/Qwen4-35B-A3B-NVFP4 vs Qwen/Qwen4-35B-A3B-FP8
+  - stride=1 (default) or stride=1,2
+  - optional quick batch-size and lm_head chunk-size sweeps
 
-Prints tok/s, peak VRAM, zstd bytes/tok, and ETA for 500M / 1B / 2B tokens before
+Prints tok/s, peak VRAM, zstd GB/1B, and projected ETA for 200M / 1B tokens before
 launching a full multi-hour extraction run.
 """
 
@@ -46,10 +46,12 @@ class BenchResult:
     tok_s: float
     peak_vram_gib: float
     bytes_per_tok_zstd: float
+    eta_200m_min: float
     eta_500m_min: float
     eta_1b_min: float
     eta_2b_min: float
     gb_per_1b_tok: float
+    lm_head_chunk_size: int = 0
 
 
 def format_eta(minutes: float) -> str:
@@ -82,14 +84,39 @@ def benchmark_single_config(
     vocab_size: int,
     duration_s: float,
     warmup_batches: int = 1,
-    zstd_level: int = 3,
+    zstd_level: int = 1,
+    zstd_threads: int = 4,
+    force_include_gold: bool = True,
+    store_logz: bool = False,
+    lm_head_chunk_size: int = 0,
     seed: int = 42,
 ) -> BenchResult:
     seqs = make_synthetic_zipf_batch(batch_size, seq_len, vocab_size, seed=seed)
     batch_in = seqs[:, :-1]
+    batch_tgt = seqs[:, 1:]
+
+    if lm_head_chunk_size > 0 and hasattr(extractor, "lm_head_chunk_size"):
+        extractor.lm_head_chunk_size = int(lm_head_chunk_size)
+    eff_chunk = int(getattr(extractor, "lm_head_chunk_size", lm_head_chunk_size) or 0)
+
+    import inspect
+    try:
+        eb_params = set(inspect.signature(extractor.extract_batch).parameters.keys())
+    except (TypeError, ValueError):
+        eb_params = set()
+    eb_kwargs: dict[str, Any] = {"top_k": top_k, "stride": stride}
+    eff_gold = bool(force_include_gold and "force_include_gold" in eb_params and "target_ids" in eb_params)
+    eff_logz = bool(store_logz and "return_logz" in eb_params)
+    if eff_gold:
+        eb_kwargs["target_ids"] = batch_tgt
+        eb_kwargs["force_include_gold"] = True
+    if eff_logz:
+        eb_kwargs["return_logz"] = True
+
+    use_async = callable(getattr(extractor, "extract_batch_async", None))
 
     for _ in range(max(1, warmup_batches)):
-        extractor.extract_batch(batch_in, top_k=top_k, stride=stride)
+        extractor.extract_batch(batch_in, **eb_kwargs)
 
     if torch.cuda.is_available():
         torch.cuda.synchronize()
@@ -99,13 +126,36 @@ def benchmark_single_config(
     tokens = 0
     last_ids: Optional[np.ndarray] = None
     last_lp: Optional[np.ndarray] = None
+    last_lz: Optional[np.ndarray] = None
+    pending_wait = None
     while True:
-        last_ids, last_lp = extractor.extract_batch(batch_in, top_k=top_k, stride=stride)
-        if torch.cuda.is_available():
-            torch.cuda.synchronize()
+        if use_async:
+            wait_fn = extractor.extract_batch_async(batch_in, **eb_kwargs)
+            if pending_wait is not None:
+                prev = pending_wait()
+                if eff_logz:
+                    last_ids, last_lp, last_lz = prev
+                else:
+                    last_ids, last_lp = prev
+            pending_wait = wait_fn
+        else:
+            res = extractor.extract_batch(batch_in, **eb_kwargs)
+            if eff_logz:
+                last_ids, last_lp, last_lz = res
+            else:
+                last_ids, last_lp = res
         tokens += batch_size * seq_len
         if (time.perf_counter() - t0) >= duration_s:
             break
+
+    if pending_wait is not None:
+        prev = pending_wait()
+        if eff_logz:
+            last_ids, last_lp, last_lz = prev
+        else:
+            last_ids, last_lp = prev
+    if torch.cuda.is_available():
+        torch.cuda.synchronize()
 
     elapsed = max(1e-6, time.perf_counter() - t0)
     tok_s = tokens / elapsed
@@ -122,8 +172,10 @@ def benchmark_single_config(
         tokens=seqs,
         topk_ids=last_ids,
         topk_logprobs=last_lp,
+        topk_logz=last_lz,
+        gold_included=eff_gold,
     )
-    comp = _zstd_compress_bytes(raw, level=zstd_level)
+    comp = _zstd_compress_bytes(raw, level=zstd_level, threads=zstd_threads)
     bytes_per_tok = len(comp) / float(batch_size * seq_len)
 
     return BenchResult(
@@ -138,27 +190,29 @@ def benchmark_single_config(
         tok_s=tok_s,
         peak_vram_gib=peak_vram_gib,
         bytes_per_tok_zstd=bytes_per_tok,
+        eta_200m_min=(200_000_000.0 / tok_s) / 60.0,
         eta_500m_min=(500_000_000.0 / tok_s) / 60.0,
         eta_1b_min=(1_000_000_000.0 / tok_s) / 60.0,
         eta_2b_min=(2_000_000_000.0 / tok_s) / 60.0,
         gb_per_1b_tok=bytes_per_tok,  # 1e9 * bytes_per_tok / 1e9 == bytes_per_tok GB
+        lm_head_chunk_size=eff_chunk,
     )
 
 
 def print_results_table(results: list[BenchResult]) -> None:
     header = (
-        f"{'model':<28} {'seq':>4} {'str':>3} {'bs':>3} | "
+        f"{'model':<28} {'seq':>4} {'str':>3} {'bs':>3} {'chk':>5} | "
         f"{'tok/s':>10} {'VRAM':>7} {'GB/1B':>6} | "
-        f"{'ETA 500M':>8} {'ETA 1B':>7} {'ETA 2B':>7}"
+        f"{'ETA 200M':>8} {'ETA 1B':>7}"
     )
     print("\n" + header)
     print("-" * len(header))
     for r in results:
         short_model = r.model.split("/")[-1][:28]
         print(
-            f"{short_model:<28} {r.seq_len:>4} {r.stride:>3} {r.batch_size:>3} | "
+            f"{short_model:<28} {r.seq_len:>4} {r.stride:>3} {r.batch_size:>3} {r.lm_head_chunk_size:>5} | "
             f"{r.tok_s:>10,.0f} {r.peak_vram_gib:>6.1f}G {r.gb_per_1b_tok:>5.1f}G | "
-            f"{format_eta(r.eta_500m_min):>8} {format_eta(r.eta_1b_min):>7} {format_eta(r.eta_2b_min):>7}"
+            f"{format_eta(r.eta_200m_min):>8} {format_eta(r.eta_1b_min):>7}"
         )
 
 
@@ -172,19 +226,45 @@ def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
     )
     p.add_argument("--tokenizer", type=str, default=DEFAULT_TOKENIZER_WORKAROUND)
     p.add_argument("--backend", type=str, default="vllm-hook", choices=["vllm-hook", "vllm-logprobs"])
-    p.add_argument("--seq-lens", type=str, default="1024,2048")
-    p.add_argument("--strides", type=str, default="1,2")
+    p.add_argument("--seq-lens", type=str, default="2048")
+    p.add_argument("--strides", type=str, default="1")
+    p.add_argument(
+        "--batch-sizes",
+        type=str,
+        default="",
+        help="Optional comma-separated batch sizes to sweep (empty = auto max_num_batched_tokens // seq_len)",
+    )
+    p.add_argument(
+        "--lm-head-chunk-sizes",
+        type=str,
+        default="",
+        help="Optional comma-separated lm_head chunk sizes to sweep (empty = --lm-head-chunk-size)",
+    )
     p.add_argument("--top-k", type=int, default=DEFAULT_TOP_K)
     p.add_argument("--vocab-size", type=int, default=DEFAULT_VOCAB_SIZE)
-    p.add_argument("--max-num-batched-tokens", type=int, default=65536)
-    p.add_argument("--lm-head-chunk-size", type=int, default=2048)
+    p.add_argument("--max-num-batched-tokens", type=int, default=131072)
+    p.add_argument("--lm-head-chunk-size", type=int, default=4096)
     p.add_argument("--gpu-memory-utilization", type=float, default=0.90)
-    p.add_argument("--enforce-eager", action=argparse.BooleanOptionalAction, default=True)
+    p.add_argument("--kv-cache-dtype", type=str, default="auto")
+    p.add_argument("--language-model-only", action=argparse.BooleanOptionalAction, default=True)
+    p.add_argument(
+        "--nvfp4-moe-backend",
+        type=str,
+        default="auto",
+        choices=["auto", "cutlass", "flashinfer", "marlin"],
+    )
+    p.add_argument("--quantization", type=str, default="")
+    p.add_argument("--compile-lse-kernel", action=argparse.BooleanOptionalAction, default=False)
+    p.add_argument("--enforce-eager", action=argparse.BooleanOptionalAction, default=False)
+    p.add_argument("--force-include-gold", action=argparse.BooleanOptionalAction, default=True)
+    p.add_argument("--store-logz", action=argparse.BooleanOptionalAction, default=False)
+    p.add_argument("--zstd-level", type=int, default=1)
+    p.add_argument("--zstd-threads", type=int, default=4)
     p.add_argument(
         "--duration-s",
         type=float,
         default=15.0,
-        help="Seconds per (seq_len, stride) config (default 15s x 4 configs = 60s per model)",
+        help="Seconds per benchmark config (default 15s; 2 models x 1 config = ~30-60s total)",
     )
     p.add_argument("--json-out", type=str, default="")
     return p.parse_args(argv)
@@ -195,6 +275,12 @@ def main(argv: Optional[list[str]] = None) -> None:
     models = [m.strip() for m in args.models.split(",") if m.strip()]
     seq_lens = [int(x.strip()) for x in args.seq_lens.split(",") if x.strip()]
     strides = [int(x.strip()) for x in args.strides.split(",") if x.strip()]
+    batch_sizes = [int(x.strip()) for x in args.batch_sizes.split(",") if x.strip()] if args.batch_sizes.strip() else []
+    chunk_sizes = (
+        [int(x.strip()) for x in args.lm_head_chunk_sizes.split(",") if x.strip()]
+        if args.lm_head_chunk_sizes.strip()
+        else [int(args.lm_head_chunk_size)]
+    )
     max_seq_len = max(seq_lens)
 
     results: list[BenchResult] = []
@@ -209,35 +295,50 @@ def main(argv: Optional[list[str]] = None) -> None:
             "max_num_batched_tokens": args.max_num_batched_tokens,
             "gpu_memory_utilization": args.gpu_memory_utilization,
             "enforce_eager": args.enforce_eager,
+            "kv_cache_dtype": args.kv_cache_dtype,
+            "language_model_only": args.language_model_only,
+            "nvfp4_moe_backend": args.nvfp4_moe_backend,
+            "quantization": args.quantization,
         }
         if args.backend == "vllm-hook":
-            kwargs["lm_head_chunk_size"] = args.lm_head_chunk_size
+            kwargs["lm_head_chunk_size"] = chunk_sizes[0]
+            kwargs["vocab_size"] = args.vocab_size
+            kwargs["compile_lse_kernel"] = args.compile_lse_kernel
         else:
             kwargs["max_logprobs"] = max(16, args.top_k)
 
         extractor = cls(**kwargs)
         try:
             for seq_len in seq_lens:
-                bs = max(1, args.max_num_batched_tokens // seq_len)
+                bs_list = batch_sizes if batch_sizes else [max(1, args.max_num_batched_tokens // seq_len)]
                 for stride in strides:
-                    res = benchmark_single_config(
-                        extractor,
-                        model_name=model_name,
-                        backend=args.backend,
-                        seq_len=seq_len,
-                        stride=stride,
-                        batch_size=bs,
-                        top_k=args.top_k,
-                        vocab_size=args.vocab_size,
-                        duration_s=args.duration_s,
-                    )
-                    results.append(res)
-                    print(
-                        f"[bench] {model_name.split('/')[-1]} seq={seq_len} stride={stride} bs={bs} -> "
-                        f"{res.tok_s:,.0f} tok/s | {res.peak_vram_gib:.1f} GiB | "
-                        f"ETA 1B={format_eta(res.eta_1b_min)}",
-                        flush=True,
-                    )
+                    for bs in bs_list:
+                        for chunk_sz in chunk_sizes:
+                            res = benchmark_single_config(
+                                extractor,
+                                model_name=model_name,
+                                backend=args.backend,
+                                seq_len=seq_len,
+                                stride=stride,
+                                batch_size=bs,
+                                top_k=args.top_k,
+                                vocab_size=args.vocab_size,
+                                duration_s=args.duration_s,
+                                zstd_level=args.zstd_level,
+                                zstd_threads=args.zstd_threads,
+                                force_include_gold=args.force_include_gold,
+                                store_logz=args.store_logz,
+                                lm_head_chunk_size=chunk_sz,
+                            )
+                            results.append(res)
+                            print(
+                                f"[bench] {model_name.split('/')[-1]} seq={seq_len} stride={stride} "
+                                f"bs={bs} chunk={res.lm_head_chunk_size} -> "
+                                f"{res.tok_s:,.0f} tok/s | {res.peak_vram_gib:.1f} GiB | "
+                                f"{res.gb_per_1b_tok:.1f} GB/1B | "
+                                f"ETA 200M={format_eta(res.eta_200m_min)} ETA 1B={format_eta(res.eta_1b_min)}",
+                                flush=True,
+                            )
         finally:
             extractor.close()
             gc.collect()

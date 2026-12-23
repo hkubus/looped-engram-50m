@@ -39,23 +39,20 @@ Or invoke directly:
 
 ```bash
 VLLM_ENABLE_V1_MULTIPROCESSING=0 python3 bench_extract.py \
-  --models Qwen/Qwen4-35B-A3B-NVFP4,Qwen/Qwen4-35B-A3B-FP8 \
+  --models nvidia/Qwen4-35B-A3B-NVFP4,Qwen/Qwen4-35B-A3B-FP8 \
   --tokenizer Qwen/Qwen3.6-35B-A3B-FP8 \
-  --seq-lens 1024,2048 --strides 1,2 \
-  --max-num-batched-tokens 65536
+  --seq-lens 2048 --strides 1 \
+  --max-num-batched-tokens 131072 --lm-head-chunk-size 4096
 ```
 
 > Note: `--tokenizer Qwen/Qwen3.6-35B-A3B-FP8` works around the Qwen4 nightly tokenizer config mismatch while preserving the exact 248,320 vocabulary IDs.
 
-### 3. Extract offline logit shards (with `--resume` and optional upload hook)
+### 3. Extract offline logit shards (permanent archive with `manifest.json`, `--resume`, and optional sync hook)
 
 ```bash
-MODEL=Qwen/Qwen4-35B-A3B-NVFP4 \
-TOKENIZER=Qwen/Qwen3.6-35B-A3B-FP8 \
-SEQ_LEN=1024 STRIDE=1 \
-DATA_PATH=data/shards OUT_DIR=data/logits_qwen4 \
+DATA_PATH=data/shards OUT_DIR=data/logits_qwen4_nvfp4 \
 UPLOAD_CMD='rclone copy {path} gdrive:le50m-logits/' \
-./run_extract_g4.sh
+./run_extract_g4.sh --nvfp4 --200m
 ```
 
 ### 4. Train Stage 2 KD with 0 GiB teacher VRAM (works on G4, L4, T4, RTX 3080)
@@ -76,4 +73,4 @@ python3 train_kd.py \
 
 1. **`VLLM_ENABLE_V1_MULTIPROCESSING=0` + `llm.apply_model`**: verified in vLLM v1 docs for single-GPU in-process execution; verify on the exact nightly wheel (`0.36.0rc1.dev631+`) that `apply_model` executes in-process without cloudpickle isolation.
 2. **`Qwen4MoeForConditionalGeneration` `forward` signature & MRoPE `positions`**: `_VLLMHookCollector` handles both 1D `[N]` and 2D MRoPE `[3, N]` `positions` tensors, plus `Tuple` or `Tensor` hidden state outputs. If a nightly build wraps `forward` under piecewise compilation, keep `--enforce-eager` (default) or fall back to `--backend vllm-logprobs`.
-3. **`Qwen/Qwen4-35B-A3B-NVFP4` quantization flag**: vLLM auto-detects `modelopt_fp4` from `hf_quant_config.json`; if needed, pass `--quantization modelopt_fp4` (or fall back to `Qwen/Qwen4-35B-A3B-FP8`).
+3. **`nvidia/Qwen4-35B-A3B-NVFP4` quantization & sm_120 flags**: vLLM auto-detects `modelopt_fp4` from `hf_quant_config.json`; `kv_cache_dtype="fp8"` is auto-selected for NVFP4 (avoiding `nvfp4` KV cache which crashes on sm_120), `language_model_only=True` skips vision weights, and `--nvfp4-moe-backend marlin` (or `Qwen/Qwen4-35B-A3B-FP8`) provides a safe fallback if native FP4 MoE kernels hit sm_120 errors.

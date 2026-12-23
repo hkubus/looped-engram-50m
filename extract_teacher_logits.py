@@ -21,10 +21,15 @@ Fallback paths:
 from __future__ import annotations
 
 import argparse
+import datetime
+import hashlib
 import inspect
+import json
 import os
+import queue
 import shlex
 import subprocess
+import threading
 import time
 from dataclasses import dataclass
 from pathlib import Path
@@ -43,18 +48,278 @@ from logit_shards import (
     read_logit_shard_header,
 )
 
-DEFAULT_NVFP4_MODEL = "Qwen/Qwen4-35B-A3B-NVFP4"
+DEFAULT_NVFP4_MODEL = "nvidia/Qwen4-35B-A3B-NVFP4"
 DEFAULT_FP8_MODEL = "Qwen/Qwen4-35B-A3B-FP8"
 DEFAULT_TOKENIZER_WORKAROUND = "Qwen/Qwen3.6-35B-A3B-FP8"
 
 
-def _fused_lse_fp32(logits: torch.Tensor, vocab_chunk: int = 65536) -> torch.Tensor:
-    """Compute exact fp32 logsumexp(logits, dim=-1, keepdim=True) without full [N, V] fp32 copy."""
-    if logits.dtype == torch.float32 or logits.shape[-1] <= vocab_chunk:
-        return torch.logsumexp(logits.float(), dim=-1, keepdim=True)
+def is_nvfp4_model(model: str, quantization: str = "") -> bool:
+    """Return True if the model repo or explicit quantization targets NVFP4."""
+    q = str(quantization or "").strip().lower()
+    if q in ("modelopt_fp4", "nvfp4", "fp4"):
+        return True
+    m = str(model or "").strip().lower()
+    return "nvfp4" in m or "fp4" in m
+
+
+def infer_quantization_label(model: str, quantization: str = "") -> str:
+    """Infer a concise human-readable quantization label for manifest.json."""
+    q = str(quantization or "").strip()
+    if q:
+        ql = q.lower()
+        if "fp4" in ql:
+            return "NVFP4"
+        if "fp8" in ql:
+            return "FP8"
+        return q
+    m = str(model or "").strip().lower()
+    if "nvfp4" in m or "fp4" in m:
+        return "NVFP4"
+    if "fp8" in m:
+        return "FP8"
+    if "int8" in m or "w8a8" in m:
+        return "INT8"
+    if "awq" in m or "gptq" in m or "int4" in m:
+        return "INT4"
+    return "BF16"
+
+
+def auto_lm_head_chunk_size(
+    vocab_size: int = DEFAULT_VOCAB_SIZE,
+    *,
+    dtype: torch.dtype = torch.bfloat16,
+    free_vram_bytes: Optional[int] = None,
+) -> int:
+    """Pick an HBM/L2-friendly `lm_head` token chunk size for large vocabularies (e.g. 248k).
+
+    Targets ~1-2 GiB per `[chunk, V]` logit slab so large prefill batches (`bs=64..256`,
+    `seq=1024..2048`) never OOM while maximizing Tensor Core GEMM utilization.
+    """
+    v = max(1, int(vocab_size))
+    elem_bytes = 4 if dtype == torch.float32 else 2
+    if free_vram_bytes is None and torch.cuda.is_available():
+        try:
+            free_vram_bytes, _ = torch.cuda.mem_get_info()
+        except Exception:
+            free_vram_bytes = None
+    # On 96 GiB G4 (or >= 48 GiB free VRAM) with bf16/fp16, target 2 GiB slab (~4096 tokens @ 248k).
+    if free_vram_bytes is not None and free_vram_bytes >= 40 * (1024 ** 3):
+        target_bytes = 2 * (1024 ** 3)
+    else:
+        target_bytes = 1 * (1024 ** 3)
+    raw_chunk = max(256, target_bytes // (v * elem_bytes))
+    # Round down to a multiple of 256 (capped to [512, 8192]) for clean Tensor Core tiling.
+    aligned = (raw_chunk // 256) * 256
+    return int(max(512, min(8192, aligned)))
+
+
+def configure_blackwell_nvfp4_env(
+    *,
+    in_process: bool = True,
+    nvfp4_moe_backend: str = "auto",
+    is_nvfp4: bool = False,
+) -> dict[str, str]:
+    """Apply safe vLLM v1 / Blackwell (sm_120) environment flags without clobbering user overrides."""
+    applied: dict[str, str] = {}
+    if in_process:
+        os.environ["VLLM_ENABLE_V1_MULTIPROCESSING"] = "0"
+        applied["VLLM_ENABLE_V1_MULTIPROCESSING"] = "0"
+    if "PYTORCH_CUDA_ALLOC_CONF" not in os.environ:
+        os.environ["PYTORCH_CUDA_ALLOC_CONF"] = "expandable_segments:True"
+        applied["PYTORCH_CUDA_ALLOC_CONF"] = "expandable_segments:True"
+
+    backend = str(nvfp4_moe_backend or "auto").strip().lower()
+    if is_nvfp4 and backend != "auto":
+        if backend == "marlin":
+            os.environ["VLLM_USE_FLASHINFER_MOE_FP4"] = "0"
+            os.environ["VLLM_MOE_FORCE_MARLIN"] = "1"
+            applied["VLLM_USE_FLASHINFER_MOE_FP4"] = "0"
+            applied["VLLM_MOE_FORCE_MARLIN"] = "1"
+        elif backend == "cutlass":
+            os.environ["VLLM_USE_FLASHINFER_MOE_FP4"] = "0"
+            os.environ["VLLM_NVFP4_GEMM_BACKEND"] = "cutlass"
+            applied["VLLM_USE_FLASHINFER_MOE_FP4"] = "0"
+            applied["VLLM_NVFP4_GEMM_BACKEND"] = "cutlass"
+        elif backend == "flashinfer":
+            os.environ["VLLM_USE_FLASHINFER_MOE_FP4"] = "1"
+            os.environ["VLLM_NVFP4_GEMM_BACKEND"] = "flashinfer-cutlass"
+            applied["VLLM_USE_FLASHINFER_MOE_FP4"] = "1"
+            applied["VLLM_NVFP4_GEMM_BACKEND"] = "flashinfer-cutlass"
+        else:
+            raise ValueError(
+                f"Unsupported nvfp4_moe_backend={nvfp4_moe_backend!r} "
+                "(expected one of: auto, cutlass, flashinfer, marlin)"
+            )
+    return applied
+
+
+def build_vllm_engine_kwargs(
+    model: str,
+    *,
+    tokenizer: str = "",
+    seq_len: int = 2048,
+    max_model_len: int = 0,
+    max_num_batched_tokens: int = 131072,
+    max_num_seqs: int = 0,
+    gpu_memory_utilization: float = 0.90,
+    enforce_eager: bool = False,
+    quantization: str = "",
+    dtype: str = "auto",
+    kv_cache_dtype: str = "auto",
+    language_model_only: bool = True,
+    enable_chunked_prefill: bool = False,
+    tensor_parallel_size: int = 1,
+    trust_remote_code: bool = True,
+    max_logprobs: Optional[int] = None,
+    disable_log_stats: bool = True,
+) -> dict[str, Any]:
+    """Build prefill-only vLLM `LLM(...)` kwargs tuned for NVFP4/FP8 on Blackwell (sm_120).
+
+    - Minimal `max_model_len = seq_len + 16` for prefill-only (`max_tokens=1`).
+    - `enable_prefix_caching=False` to eliminate prefix hash/cache overhead.
+    - `kv_cache_dtype="fp8"` by default for NVFP4 (never `nvfp4` KV cache, which crashes on sm_120).
+    - `language_model_only=True` to skip vision encoder weights/VRAM on multimodal Qwen4 models.
+    """
+    eff_max_model_len = max(int(max_model_len), int(seq_len) + 16)
+    eff_max_seqs = (
+        int(max_num_seqs)
+        if int(max_num_seqs) > 0
+        else max(64, int(max_num_batched_tokens) // max(1, int(seq_len)))
+    )
+    nvfp4 = is_nvfp4_model(model, quantization)
+
+    eff_kv_dtype = str(kv_cache_dtype or "auto").strip()
+    if eff_kv_dtype.lower() in ("nvfp4", "fp4"):
+        # sm_120 workstation Blackwell lacks trtllm-gen nvfp4 FMHA KV kernels; use fp8 safely.
+        eff_kv_dtype = "fp8"
+    elif eff_kv_dtype.lower() == "auto" and nvfp4:
+        eff_kv_dtype = "fp8"
+
+    llm_kwargs: dict[str, Any] = {
+        "model": model,
+        "max_model_len": eff_max_model_len,
+        "max_num_batched_tokens": int(max_num_batched_tokens),
+        "max_num_seqs": eff_max_seqs,
+        "gpu_memory_utilization": float(gpu_memory_utilization),
+        "enable_prefix_caching": False,
+        "enable_chunked_prefill": bool(enable_chunked_prefill),
+        "enforce_eager": bool(enforce_eager),
+        "dtype": dtype,
+        "tensor_parallel_size": int(tensor_parallel_size),
+        "trust_remote_code": bool(trust_remote_code),
+    }
+    if tokenizer:
+        llm_kwargs["tokenizer"] = tokenizer
+    if quantization:
+        llm_kwargs["quantization"] = quantization
+    if eff_kv_dtype and eff_kv_dtype.lower() != "auto":
+        llm_kwargs["kv_cache_dtype"] = eff_kv_dtype
+    if language_model_only:
+        llm_kwargs["language_model_only"] = True
+    if disable_log_stats:
+        llm_kwargs["disable_log_stats"] = True
+    if max_logprobs is not None:
+        llm_kwargs["max_logprobs"] = int(max_logprobs)
+    return llm_kwargs
+
+
+def filter_supported_vllm_kwargs(
+    llm_kwargs: dict[str, Any],
+    *callables: Any,
+) -> dict[str, Any]:
+    """Filter optional vLLM kwargs against installed `EngineArgs` / `LLM` signatures for safe fallback."""
+    optional_keys = {"language_model_only", "disable_log_stats", "kv_cache_dtype", "enable_chunked_prefill"}
+    supported: set[str] = set()
+    has_var_kw = False
+    for obj in callables:
+        if obj is None:
+            continue
+        try:
+            sig = inspect.signature(obj)
+        except (TypeError, ValueError):
+            continue
+        for name, param in sig.parameters.items():
+            if param.kind == inspect.Parameter.VAR_KEYWORD:
+                has_var_kw = True
+            else:
+                supported.add(name)
+    if not supported:
+        return dict(llm_kwargs)
+    # If only LLM.__init__ was passed and it uses **kwargs, we need EngineArgs to know supported keys.
+    if has_var_kw and len(callables) == 1:
+        return dict(llm_kwargs)
+    out: dict[str, Any] = {}
+    for k, v in llm_kwargs.items():
+        if k in optional_keys and k not in supported:
+            continue
+        out[k] = v
+    return out
+
+
+def _sum_exp_shifted_eager(logits_slice: torch.Tensor, row_max: torch.Tensor, inv_t: float) -> torch.Tensor:
+    if inv_t == 1.0:
+        return torch.exp(logits_slice.float() - row_max).sum(dim=-1, keepdim=True)
+    return torch.exp(logits_slice.float() * inv_t - row_max).sum(dim=-1, keepdim=True)
+
+
+_COMPILED_SUM_EXP_CACHE: dict[bool, Callable[[torch.Tensor, torch.Tensor, float], torch.Tensor]] = {}
+
+
+def _get_sum_exp_fn(use_compile: bool) -> Callable[[torch.Tensor, torch.Tensor, float], torch.Tensor]:
+    if not use_compile:
+        return _sum_exp_shifted_eager
+    fn = _COMPILED_SUM_EXP_CACHE.get(True)
+    if fn is not None:
+        return fn
+    try:
+        fn = torch.compile(_sum_exp_shifted_eager, dynamic=True)
+    except Exception:
+        fn = _sum_exp_shifted_eager
+    _COMPILED_SUM_EXP_CACHE[True] = fn
+    return fn
+
+
+def _fused_lse_fp32(
+    logits: torch.Tensor,
+    vocab_chunk: int = 32768,
+    *,
+    row_max: Optional[torch.Tensor] = None,
+    inv_temperature: float = 1.0,
+    compile_kernel: bool = False,
+) -> torch.Tensor:
+    """Compute exact fp32 `logsumexp(logits * inv_temperature, dim=-1, keepdim=True)`.
+
+    When `row_max` (precomputed from `torch.topk`) is provided, executes a single-pass
+    shifted `sum(exp(x - row_max))` across vocab chunks (halving HBM reads vs two-pass
+    per-chunk `logsumexp`) without ever materializing a full `[N, V]` fp32 copy.
+    """
+    inv_t = float(inv_temperature)
     V = logits.shape[-1]
+
+    if row_max is not None:
+        scaled_max = row_max.float() if inv_t == 1.0 else (row_max.float() * inv_t)
+        safe_max = torch.where(torch.isfinite(scaled_max), scaled_max, torch.zeros_like(scaled_max))
+        sum_exp_fn = _get_sum_exp_fn(bool(compile_kernel and logits.is_cuda))
+        if logits.dtype == torch.float32 and V <= vocab_chunk:
+            exp_sum = sum_exp_fn(logits, safe_max, inv_t)
+        else:
+            exp_sum = torch.zeros((logits.shape[0], 1), dtype=torch.float32, device=logits.device)
+            for v0 in range(0, V, vocab_chunk):
+                v1 = min(v0 + vocab_chunk, V)
+                exp_sum.add_(sum_exp_fn(logits[:, v0:v1], safe_max, inv_t))
+        return safe_max + torch.log(exp_sum)
+
+    if logits.dtype == torch.float32 or V <= vocab_chunk:
+        x = logits.float() if inv_t == 1.0 else (logits.float() * inv_t)
+        return torch.logsumexp(x, dim=-1, keepdim=True)
     parts = [
-        torch.logsumexp(logits[:, v0 : min(v0 + vocab_chunk, V)].float(), dim=-1, keepdim=True)
+        torch.logsumexp(
+            (logits[:, v0 : min(v0 + vocab_chunk, V)].float() * inv_t)
+            if inv_t != 1.0
+            else logits[:, v0 : min(v0 + vocab_chunk, V)].float(),
+            dim=-1,
+            keepdim=True,
+        )
         for v0 in range(0, V, vocab_chunk)
     ]
     return torch.logsumexp(torch.cat(parts, dim=-1), dim=-1, keepdim=True)
@@ -72,6 +337,7 @@ def chunked_lm_head_topk(
     force_include_gold: bool = False,
     return_logz: bool = False,
     logz_temperature: float = 1.0,
+    compile_lse_kernel: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor] | tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """Run chunked `lm_head` + fused native-dtype `torch.topk` + exact fp32 `logsumexp`.
 
@@ -165,8 +431,13 @@ def chunked_lm_head_topk(
             V = logits_c.shape[-1]
             k_eff = min(top_k, V)
             # Run topk directly on native bf16/fp16/fp32 logits (avoids full [chunk, V] fp32 copy).
-            vals_c, idx_c = torch.topk(logits_c, k=k_eff, dim=-1)
-            lse_c = _fused_lse_fp32(logits_c)
+            vals_c, idx_c = torch.topk(logits_c, k=k_eff, dim=-1, sorted=True)
+            row_max_c = vals_c[:, :1] if k_eff > 0 else None
+            lse_c = _fused_lse_fp32(
+                logits_c,
+                row_max=row_max_c,
+                compile_kernel=compile_lse_kernel,
+            )
             lp_c = (vals_c.float() - lse_c).to(torch.float16)
             idx_i32 = idx_c.to(torch.int32)
 
@@ -174,19 +445,25 @@ def chunked_lm_head_topk(
                 tgt_c = flat_tgt[start:end]
                 valid_tgt = (tgt_c >= 0) & (tgt_c < V)
                 safe_tgt = tgt_c.clamp(0, V - 1)
-                in_topk = (idx_i32 == safe_tgt.to(torch.int32).unsqueeze(-1)).any(dim=-1)
+                safe_tgt_i32 = safe_tgt.to(torch.int32)
+                in_topk = (idx_i32 == safe_tgt_i32.unsqueeze(-1)).any(dim=-1)
                 need_insert = valid_tgt & (~in_topk)
                 gold_logit = logits_c.gather(-1, safe_tgt.unsqueeze(-1)).float()
                 gold_lp = (gold_logit - lse_c).to(torch.float16).squeeze(-1)
                 # Replace rank-K (last) slot branchlessly on GPU (+0 bytes, 0 D2H syncs).
-                idx_i32[:, -1] = torch.where(need_insert, safe_tgt.to(torch.int32), idx_i32[:, -1])
+                idx_i32[:, -1] = torch.where(need_insert, safe_tgt_i32, idx_i32[:, -1])
                 lp_c[:, -1] = torch.where(need_insert, gold_lp, lp_c[:, -1])
 
             if return_logz:
                 if abs(float(logz_temperature) - 1.0) < 1e-6:
                     lz_c = lse_c.squeeze(-1).to(torch.float16)
                 else:
-                    lz_c = _fused_lse_fp32(logits_c / float(logz_temperature)).squeeze(-1).to(torch.float16)
+                    lz_c = _fused_lse_fp32(
+                        logits_c,
+                        row_max=row_max_c,
+                        inv_temperature=1.0 / float(logz_temperature),
+                        compile_kernel=compile_lse_kernel,
+                    ).squeeze(-1).to(torch.float16)
             else:
                 lz_c = None
 
@@ -281,16 +558,197 @@ def _gpu_seq_signatures(ids_2d: torch.Tensor) -> torch.Tensor:
 
 
 @dataclass
+class _PinnedSlot:
+    ids: torch.Tensor
+    lp: torch.Tensor
+    mask: torch.Tensor
+    logz: Optional[torch.Tensor] = None
+    done_event: Optional[Any] = None
+
+
+@dataclass
+class _PendingD2HBatch:
+    slot: _PinnedSlot
+    batch_size: int
+    store_logz: bool
+    has_gpu_output: bool
+
+    def wait(self) -> tuple[np.ndarray, np.ndarray, Optional[np.ndarray], np.ndarray]:
+        """Synchronize only this slot's D2H copy event and return host numpy views."""
+        if self.slot.done_event is not None:
+            self.slot.done_event.synchronize()
+        B = self.batch_size
+        mask_np = self.slot.mask[:B].numpy()
+        ids_np = self.slot.ids[:B].numpy()
+        lp_np = self.slot.lp[:B].numpy()
+        logz_np = (
+            self.slot.logz[:B].numpy()
+            if (self.store_logz and self.slot.logz is not None)
+            else None
+        )
+        return ids_np, lp_np, logz_np, mask_np
+
+
+class _PinnedDoubleBuffer:
+    """Double-buffered pinned host + GPU staging slots for non-blocking D2H on a dedicated CUDA stream."""
+
+    def __init__(self, num_slots: int = 2) -> None:
+        self.num_slots = max(2, int(num_slots))
+        self._cursor = 0
+        self._host_slots: list[Optional[_PinnedSlot]] = [None] * self.num_slots
+        self._gpu_slots: list[Optional[tuple[torch.Tensor, torch.Tensor, Optional[torch.Tensor], torch.Tensor]]] = [
+            None
+        ] * self.num_slots
+        self._copy_stream: Optional[Any] = None
+
+    def _get_copy_stream(self, device: torch.device) -> Optional[Any]:
+        if device.type != "cuda":
+            return None
+        if self._copy_stream is None:
+            self._copy_stream = torch.cuda.Stream(device=device)
+        return self._copy_stream
+
+    def next_slot_idx(self) -> int:
+        idx = self._cursor % self.num_slots
+        self._cursor += 1
+        return idx
+
+    def acquire_gpu_slot(
+        self,
+        slot_idx: int,
+        *,
+        batch_size: int,
+        lsteps: int,
+        top_k: int,
+        store_logz: bool,
+        device: torch.device,
+    ) -> tuple[torch.Tensor, torch.Tensor, Optional[torch.Tensor], torch.Tensor]:
+        """Return reusable GPU staging buffers for `slot_idx` (waiting if its previous D2H is still active)."""
+        host_slot = self._host_slots[slot_idx]
+        if host_slot is not None and host_slot.done_event is not None:
+            host_slot.done_event.synchronize()
+
+        existing = self._gpu_slots[slot_idx]
+        if existing is not None:
+            g_ids, g_lp, g_lz, g_mask = existing
+            if (
+                g_ids.device == device
+                and g_ids.shape[0] >= batch_size
+                and g_ids.shape[1] == lsteps
+                and g_ids.shape[2] == top_k
+                and ((not store_logz) or (g_lz is not None and g_lz.shape[0] >= batch_size and g_lz.shape[1] == lsteps))
+            ):
+                g_mask[:batch_size].zero_()
+                return (
+                    g_ids[:batch_size],
+                    g_lp[:batch_size],
+                    g_lz[:batch_size] if (store_logz and g_lz is not None) else None,
+                    g_mask[:batch_size],
+                )
+
+        g_ids = torch.empty((batch_size, lsteps, top_k), dtype=torch.int32, device=device)
+        g_lp = torch.empty((batch_size, lsteps, top_k), dtype=torch.float16, device=device)
+        g_lz = torch.empty((batch_size, lsteps), dtype=torch.float16, device=device) if store_logz else None
+        g_mask = torch.zeros((batch_size,), dtype=torch.bool, device=device)
+        self._gpu_slots[slot_idx] = (g_ids, g_lp, g_lz, g_mask)
+        return g_ids, g_lp, g_lz, g_mask
+
+    def _acquire_host_slot(
+        self,
+        slot_idx: int,
+        *,
+        batch_size: int,
+        lsteps: int,
+        top_k: int,
+        store_logz: bool,
+        pin: bool,
+    ) -> _PinnedSlot:
+        slot = self._host_slots[slot_idx]
+        if slot is not None:
+            if slot.done_event is not None:
+                slot.done_event.synchronize()
+            if (
+                slot.ids.shape[0] >= batch_size
+                and slot.ids.shape[1] == lsteps
+                and slot.ids.shape[2] == top_k
+                and ((not store_logz) or (slot.logz is not None and slot.logz.shape[0] >= batch_size and slot.logz.shape[1] == lsteps))
+            ):
+                return slot
+
+        pin_kw = {"pin_memory": True} if (pin and torch.cuda.is_available()) else {}
+        h_ids = torch.empty((batch_size, lsteps, top_k), dtype=torch.int32, **pin_kw)
+        h_lp = torch.empty((batch_size, lsteps, top_k), dtype=torch.float16, **pin_kw)
+        h_mask = torch.empty((batch_size,), dtype=torch.bool, **pin_kw)
+        h_lz = torch.empty((batch_size, lsteps), dtype=torch.float16, **pin_kw) if store_logz else None
+        slot = _PinnedSlot(ids=h_ids, lp=h_lp, mask=h_mask, logz=h_lz, done_event=None)
+        self._host_slots[slot_idx] = slot
+        return slot
+
+    def enqueue_d2h(
+        self,
+        slot_idx: int,
+        *,
+        out_ids_gpu: torch.Tensor,
+        out_lp_gpu: torch.Tensor,
+        captured_mask_gpu: torch.Tensor,
+        out_logz_gpu: Optional[torch.Tensor] = None,
+    ) -> _PendingD2HBatch:
+        B, lsteps, top_k = out_ids_gpu.shape
+        store_logz = out_logz_gpu is not None
+        is_cuda = out_ids_gpu.is_cuda
+        slot = self._acquire_host_slot(
+            slot_idx,
+            batch_size=B,
+            lsteps=lsteps,
+            top_k=top_k,
+            store_logz=store_logz,
+            pin=is_cuda,
+        )
+        copy_stream = self._get_copy_stream(out_ids_gpu.device)
+        if copy_stream is not None:
+            compute_ready = torch.cuda.Event()
+            compute_ready.record(torch.cuda.current_stream(out_ids_gpu.device))
+            with torch.cuda.stream(copy_stream):
+                copy_stream.wait_event(compute_ready)
+                slot.ids[:B].copy_(out_ids_gpu, non_blocking=True)
+                slot.lp[:B].copy_(out_lp_gpu, non_blocking=True)
+                slot.mask[:B].copy_(captured_mask_gpu, non_blocking=True)
+                if store_logz and out_logz_gpu is not None and slot.logz is not None:
+                    slot.logz[:B].copy_(out_logz_gpu, non_blocking=True)
+                done_ev = torch.cuda.Event()
+                done_ev.record(copy_stream)
+                slot.done_event = done_ev
+        else:
+            slot.ids[:B].copy_(out_ids_gpu.detach())
+            slot.lp[:B].copy_(out_lp_gpu.detach())
+            slot.mask[:B].copy_(captured_mask_gpu.detach())
+            if store_logz and out_logz_gpu is not None and slot.logz is not None:
+                slot.logz[:B].copy_(out_logz_gpu.detach())
+            slot.done_event = None
+        return _PendingD2HBatch(slot=slot, batch_size=B, store_logz=store_logz, has_gpu_output=True)
+
+    def clear(self) -> None:
+        for slot in self._host_slots:
+            if slot is not None and slot.done_event is not None:
+                slot.done_event.synchronize()
+        self._host_slots = [None] * self.num_slots
+        self._gpu_slots = [None] * self.num_slots
+        self._copy_stream = None
+
+
+@dataclass
 class _ActiveBatchCapture:
     input_ids: np.ndarray              # int32 [B, T]
     seq_len: int
     top_k: int
     stride: int
     chunk_size: int
+    slot_idx: int = 0
     target_ids: Optional[np.ndarray] = None
     force_include_gold: bool = False
     store_logz: bool = False
     logz_temperature: float = 1.0
+    compile_lse_kernel: bool = False
     # GPU-resident buffers populated lazily on first forward call (0 D2H syncs during forward).
     batch_ids_gpu: Optional[torch.Tensor] = None
     batch_sigs_gpu: Optional[torch.Tensor] = None
@@ -306,17 +764,68 @@ class _ActiveBatchCapture:
     remaining: int = 0
 
 
+def _match_candidates_gpu(
+    valid_starts: torch.Tensor,
+    cand_ids: torch.Tensor,
+    avail_eq: torch.Tensor,
+    batch_ids_gpu: torch.Tensor,
+    captured_mask_gpu: torch.Tensor,
+) -> tuple[Optional[torch.Tensor], Optional[torch.Tensor]]:
+    """Resolve one-to-one (candidate -> batch_row) matches on GPU.
+
+    Fast path handles unique sequences (99.99% of pretrain batches) in a single vectorized
+    pass with 1 sync instead of 2*M per-sequence `torch.nonzero` syncs. Falls back to exact
+    sequential 1-to-1 matching only when duplicate sequences collide in the same batch.
+    """
+    row_counts = avail_eq.sum(dim=1)
+    col_counts = avail_eq.sum(dim=0)
+    is_unique = bool(((row_counts <= 1).all() & (col_counts <= 1).all()).item())
+    if is_unique:
+        has_sig = row_counts == 1
+        best_b = avail_eq.to(torch.int8).argmax(dim=1)
+        exact = has_sig & (batch_ids_gpu[best_b] == cand_ids).all(dim=-1)
+        matched_m = torch.nonzero(exact, as_tuple=False).squeeze(-1)
+        if matched_m.numel() == 0:
+            return None, None
+        return valid_starts[matched_m], best_b[matched_m]
+
+    # Rare fallback: duplicate sequences in the same batch require 1-to-1 assignment.
+    M = cand_ids.shape[0]
+    matched_m_list: list[torch.Tensor] = []
+    matched_b_list: list[torch.Tensor] = []
+    used_b = captured_mask_gpu.clone()
+    for m in range(M):
+        row_mask = avail_eq[m] & (~used_b)
+        cand_b_idx = torch.nonzero(row_mask, as_tuple=False).squeeze(-1)
+        if cand_b_idx.numel() == 0:
+            continue
+        exact_row = (batch_ids_gpu[cand_b_idx] == cand_ids[m].unsqueeze(0)).all(dim=-1)
+        exact_pos = torch.nonzero(exact_row, as_tuple=False).squeeze(-1)
+        if exact_pos.numel() == 0:
+            continue
+        chosen_b = cand_b_idx[exact_pos[0]]
+        used_b[chosen_b] = True
+        matched_m_list.append(valid_starts[m])
+        matched_b_list.append(chosen_b)
+
+    if not matched_m_list:
+        return None, None
+    return torch.stack(matched_m_list, dim=0), torch.stack(matched_b_list, dim=0)
+
+
 class _VLLMHookCollector:
     """In-process collector driven by a PyTorch forward hook on vLLM's `nn.Module`.
 
     All sequence matching and top-K / LSE gathering run 100% on GPU with zero `.cpu()`
-    D2H syncs inside `_on_forward`; results are copied to host once in `end_batch()`.
+    D2H syncs inside `_on_forward`; results are copied to pinned host buffers on a
+    dedicated CUDA stream via double-buffering in `end_batch_async()` / `end_batch()`.
     """
 
     def __init__(self) -> None:
         self.active: Optional[_ActiveBatchCapture] = None
         self.compute_logits_fn: Optional[Callable[[torch.Tensor], torch.Tensor]] = None
         self.hook_handle: Any = None
+        self._d2h = _PinnedDoubleBuffer(num_slots=2)
 
     def attach(self, model: nn.Module) -> None:
         if self.hook_handle is not None:
@@ -336,6 +845,7 @@ class _VLLMHookCollector:
                 pass
             self.hook_handle = None
         self.active = None
+        self._d2h.clear()
 
     def begin_batch(
         self,
@@ -348,6 +858,7 @@ class _VLLMHookCollector:
         force_include_gold: bool = False,
         store_logz: bool = False,
         logz_temperature: float = 1.0,
+        compile_lse_kernel: bool = False,
     ) -> _ActiveBatchCapture:
         arr = np.ascontiguousarray(input_ids, dtype=np.int32)
         tgt_arr = np.ascontiguousarray(target_ids, dtype=np.int32) if target_ids is not None else None
@@ -358,10 +869,12 @@ class _VLLMHookCollector:
             top_k=top_k,
             stride=stride,
             chunk_size=chunk_size,
+            slot_idx=self._d2h.next_slot_idx(),
             target_ids=tgt_arr,
             force_include_gold=bool(force_include_gold),
             store_logz=bool(store_logz),
             logz_temperature=float(logz_temperature),
+            compile_lse_kernel=bool(compile_lse_kernel),
             captured_ids=[None] * B,
             captured_lp=[None] * B,
             captured_logz=([None] * B) if store_logz else None,
@@ -370,26 +883,36 @@ class _VLLMHookCollector:
         self.active = cap
         return cap
 
-    def end_batch(self) -> _ActiveBatchCapture:
+    def end_batch_async(self) -> tuple[_ActiveBatchCapture, Optional[_PendingD2HBatch]]:
+        """Launch non-blocking D2H into a pinned double-buffer slot on a dedicated CUDA stream."""
         cap = self.active
         self.active = None
         if cap is None:
-            raise RuntimeError("end_batch called without an active capture")
+            raise RuntimeError("end_batch_async called without an active capture")
 
-        B = cap.input_ids.shape[0]
         if cap.captured_mask_gpu is not None and cap.out_ids_gpu is not None and cap.out_lp_gpu is not None:
-            # Single batched D2H transfer at end of batch (0 D2H syncs during forward passes).
-            mask_np = cap.captured_mask_gpu.detach().cpu().numpy()
-            ids_np = cap.out_ids_gpu.detach().cpu().numpy()
-            lp_np = cap.out_lp_gpu.detach().cpu().numpy()
-            logz_np = cap.out_logz_gpu.detach().cpu().numpy() if cap.out_logz_gpu is not None else None
+            pending = self._d2h.enqueue_d2h(
+                cap.slot_idx,
+                out_ids_gpu=cap.out_ids_gpu,
+                out_lp_gpu=cap.out_lp_gpu,
+                captured_mask_gpu=cap.captured_mask_gpu,
+                out_logz_gpu=cap.out_logz_gpu,
+            )
+            return cap, pending
+        return cap, None
+
+    def end_batch(self) -> _ActiveBatchCapture:
+        cap, pending = self.end_batch_async()
+        B = cap.input_ids.shape[0]
+        if pending is not None:
+            ids_np, lp_np, logz_np, mask_np = pending.wait()
             rem = 0
             for b in range(B):
                 if bool(mask_np[b]):
-                    cap.captured_ids[b] = np.ascontiguousarray(ids_np[b])
-                    cap.captured_lp[b] = np.ascontiguousarray(lp_np[b])
+                    cap.captured_ids[b] = np.array(ids_np[b], copy=True)
+                    cap.captured_lp[b] = np.array(lp_np[b], copy=True)
                     if cap.captured_logz is not None and logz_np is not None:
-                        cap.captured_logz[b] = np.ascontiguousarray(logz_np[b])
+                        cap.captured_logz[b] = np.array(logz_np[b], copy=True)
                 else:
                     rem += 1
             cap.remaining = rem
@@ -404,11 +927,18 @@ class _VLLMHookCollector:
         cap.batch_sigs_gpu = _gpu_seq_signatures(cap.batch_ids_gpu)
         if cap.target_ids is not None:
             cap.batch_tgt_gpu = torch.as_tensor(cap.target_ids, dtype=torch.int32, device=device)
-        cap.captured_mask_gpu = torch.zeros((B,), dtype=torch.bool, device=device)
-        cap.out_ids_gpu = torch.empty((B, lsteps, cap.top_k), dtype=torch.int32, device=device)
-        cap.out_lp_gpu = torch.empty((B, lsteps, cap.top_k), dtype=torch.float16, device=device)
-        if cap.store_logz:
-            cap.out_logz_gpu = torch.empty((B, lsteps), dtype=torch.float16, device=device)
+        g_ids, g_lp, g_lz, g_mask = self._d2h.acquire_gpu_slot(
+            cap.slot_idx,
+            batch_size=B,
+            lsteps=lsteps,
+            top_k=cap.top_k,
+            store_logz=cap.store_logz,
+            device=device,
+        )
+        cap.out_ids_gpu = g_ids
+        cap.out_lp_gpu = g_lp
+        cap.out_logz_gpu = g_lz
+        cap.captured_mask_gpu = g_mask
 
     def _on_forward(self, module: nn.Module, args: tuple[Any, ...], kwargs: dict[str, Any], output: Any) -> None:
         cap = self.active
@@ -467,34 +997,16 @@ class _VLLMHookCollector:
         cand_ids = ids_slice[valid_starts.unsqueeze(1) + t_offsets.unsqueeze(0)]  # [M, T]
         cand_sigs = _gpu_seq_signatures(cand_ids)  # [M, 4]
 
-        # Signature pre-filter [M, B] -> exact row verification only for signature hits.
+        # Signature pre-filter [M, B] -> vectorized 1-to-1 exact match on GPU.
         sig_eq = (cand_sigs.unsqueeze(1) == cap.batch_sigs_gpu.unsqueeze(0)).all(dim=-1)  # [M, B]
         avail_eq = sig_eq & (~cap.captured_mask_gpu.unsqueeze(0))
 
-        M = cand_ids.shape[0]
-        # Resolve one-to-one (m -> b) matches on GPU (handles duplicate sequences in a batch).
-        matched_m_list: list[torch.Tensor] = []
-        matched_b_list: list[torch.Tensor] = []
-        used_b = cap.captured_mask_gpu.clone()
-        for m in range(M):
-            row_mask = avail_eq[m] & (~used_b)
-            cand_b_idx = torch.nonzero(row_mask, as_tuple=False).squeeze(-1)
-            if cand_b_idx.numel() == 0:
-                continue
-            exact = (cap.batch_ids_gpu[cand_b_idx] == cand_ids[m].unsqueeze(0)).all(dim=-1)
-            exact_pos = torch.nonzero(exact, as_tuple=False).squeeze(-1)
-            if exact_pos.numel() == 0:
-                continue
-            chosen_b = cand_b_idx[exact_pos[0]]
-            used_b[chosen_b] = True
-            matched_m_list.append(valid_starts[m])
-            matched_b_list.append(chosen_b)
-
-        if not matched_m_list:
+        matched_starts, matched_b = _match_candidates_gpu(
+            valid_starts, cand_ids, avail_eq, cap.batch_ids_gpu, cap.captured_mask_gpu
+        )
+        if matched_starts is None or matched_b is None:
             return
 
-        matched_starts = torch.stack(matched_m_list, dim=0)  # [K_m]
-        matched_b = torch.stack(matched_b_list, dim=0)       # [K_m]
         n_matched = matched_starts.shape[0]
 
         assert self.compute_logits_fn is not None
@@ -517,6 +1029,7 @@ class _VLLMHookCollector:
             force_include_gold=cap.force_include_gold,
             return_logz=cap.store_logz,
             logz_temperature=cap.logz_temperature,
+            compile_lse_kernel=cap.compile_lse_kernel,
         )
         if cap.store_logz:
             ids_gpu, lp_gpu, lz_gpu = topk_res  # type: ignore[misc]
@@ -555,9 +1068,14 @@ class VLLMInProcessHookExtractor:
         enforce_eager: bool = False,
         quantization: str = "",
         dtype: str = "auto",
+        kv_cache_dtype: str = "auto",
+        language_model_only: bool = True,
+        nvfp4_moe_backend: str = "auto",
         tensor_parallel_size: int = 1,
         trust_remote_code: bool = True,
-        lm_head_chunk_size: int = 2048,
+        lm_head_chunk_size: int = 0,
+        vocab_size: int = DEFAULT_VOCAB_SIZE,
+        compile_lse_kernel: bool = False,
     ) -> None:
         if tensor_parallel_size != 1:
             raise ValueError(
@@ -565,42 +1083,112 @@ class VLLMInProcessHookExtractor:
                 "VLLM_ENABLE_V1_MULTIPROCESSING=0 so the forward hook runs in-process."
             )
         # Must be set before vllm imports its v1 engine client.
-        os.environ["VLLM_ENABLE_V1_MULTIPROCESSING"] = "0"
+        configure_blackwell_nvfp4_env(
+            in_process=True,
+            nvfp4_moe_backend=nvfp4_moe_backend,
+            is_nvfp4=is_nvfp4_model(model, quantization),
+        )
 
         from vllm import LLM, SamplingParams
+        try:
+            from vllm.engine.arg_utils import EngineArgs
+        except Exception:
+            EngineArgs = None  # type: ignore[assignment]
 
         self._SamplingParams = SamplingParams
         self.model_name = model
-        self.lm_head_chunk_size = int(lm_head_chunk_size)
+        self.quantization = quantization
+        self.compile_lse_kernel = bool(compile_lse_kernel)
 
-        eff_max_model_len = max(int(max_model_len), int(seq_len) + 16)
-        eff_max_seqs = int(max_num_seqs) if max_num_seqs > 0 else max(64, max_num_batched_tokens // max(1, seq_len))
-
-        llm_kwargs: dict[str, Any] = {
-            "model": model,
-            "max_model_len": eff_max_model_len,
-            "max_num_batched_tokens": int(max_num_batched_tokens),
-            "max_num_seqs": eff_max_seqs,
-            "gpu_memory_utilization": float(gpu_memory_utilization),
-            "enable_prefix_caching": False,
-            "enable_chunked_prefill": False,
-            "enforce_eager": bool(enforce_eager),
-            "dtype": dtype,
-            "tensor_parallel_size": 1,
-            "trust_remote_code": bool(trust_remote_code),
-        }
-        if tokenizer:
-            llm_kwargs["tokenizer"] = tokenizer
-        if quantization:
-            llm_kwargs["quantization"] = quantization
+        llm_kwargs = build_vllm_engine_kwargs(
+            model,
+            tokenizer=tokenizer,
+            seq_len=seq_len,
+            max_model_len=max_model_len,
+            max_num_batched_tokens=max_num_batched_tokens,
+            max_num_seqs=max_num_seqs,
+            gpu_memory_utilization=gpu_memory_utilization,
+            enforce_eager=enforce_eager,
+            quantization=quantization,
+            dtype=dtype,
+            kv_cache_dtype=kv_cache_dtype,
+            language_model_only=language_model_only,
+            enable_chunked_prefill=False,
+            tensor_parallel_size=1,
+            trust_remote_code=trust_remote_code,
+        )
+        llm_kwargs = filter_supported_vllm_kwargs(llm_kwargs, LLM.__init__, EngineArgs)
+        self.llm_kwargs = dict(llm_kwargs)
 
         self.llm = LLM(**llm_kwargs)
         self.model_cls_name = self.llm.apply_model(_install_global_vllm_hook)
+        self.lm_head_chunk_size = (
+            int(lm_head_chunk_size)
+            if int(lm_head_chunk_size) > 0
+            else auto_lm_head_chunk_size(vocab_size=vocab_size)
+        )
         self._sampling_params = self._SamplingParams(
             max_tokens=1,
             temperature=0.0,
             prompt_logprobs=None,
         )
+
+    def extract_batch_async(
+        self,
+        input_ids: np.ndarray,
+        *,
+        top_k: int = DEFAULT_TOP_K,
+        stride: int = 1,
+        target_ids: Optional[np.ndarray] = None,
+        force_include_gold: bool = False,
+        return_logz: bool = False,
+        logz_temperature: float = 1.0,
+    ) -> Callable[[], tuple[np.ndarray, np.ndarray] | tuple[np.ndarray, np.ndarray, np.ndarray]]:
+        """Run prefill on GPU and launch non-blocking D2H into a pinned double-buffer slot.
+
+        Returns a zero-arg `.wait()` callable so the caller can launch the next batch's
+        prefill while the previous batch's D2H transfer completes on the copy stream.
+        """
+        arr = np.ascontiguousarray(input_ids, dtype=np.int32)
+        B = arr.shape[0]
+        _GLOBAL_VLLM_COLLECTOR.begin_batch(
+            arr,
+            top_k=top_k,
+            stride=stride,
+            chunk_size=self.lm_head_chunk_size,
+            target_ids=target_ids,
+            force_include_gold=force_include_gold,
+            store_logz=return_logz,
+            logz_temperature=logz_temperature,
+            compile_lse_kernel=self.compile_lse_kernel,
+        )
+        try:
+            prompts = [{"prompt_token_ids": row.tolist()} for row in arr]
+            self.llm.generate(prompts, self._sampling_params, use_tqdm=False)
+            _, pending = _GLOBAL_VLLM_COLLECTOR.end_batch_async()
+        except BaseException:
+            _GLOBAL_VLLM_COLLECTOR.active = None
+            raise
+
+        def _finalize() -> tuple[np.ndarray, np.ndarray] | tuple[np.ndarray, np.ndarray, np.ndarray]:
+            if pending is None:
+                raise RuntimeError(
+                    f"vLLM hook missed {B}/{B} sequences (no forward hook fired). "
+                    f"Try --enforce-eager or reduce --batch-size so B*T <= --max-num-batched-tokens."
+                )
+            ids_np, lp_np, logz_np, mask_np = pending.wait()
+            if not bool(mask_np.all()):
+                missing = [int(i) for i in range(B) if not bool(mask_np[i])]
+                raise RuntimeError(
+                    f"vLLM hook missed {len(missing)}/{B} sequences (indices={missing[:8]}). "
+                    f"Try --enforce-eager or reduce --batch-size so B*T <= --max-num-batched-tokens."
+                )
+            if return_logz:
+                assert logz_np is not None
+                return ids_np, lp_np, logz_np
+            return ids_np, lp_np
+
+        return _finalize
 
     def extract_batch(
         self,
@@ -613,40 +1201,22 @@ class VLLMInProcessHookExtractor:
         return_logz: bool = False,
         logz_temperature: float = 1.0,
     ) -> tuple[np.ndarray, np.ndarray] | tuple[np.ndarray, np.ndarray, np.ndarray]:
-        arr = np.ascontiguousarray(input_ids, dtype=np.int32)
-        B, T = arr.shape
-        _GLOBAL_VLLM_COLLECTOR.begin_batch(
-            arr,
+        wait_fn = self.extract_batch_async(
+            input_ids,
             top_k=top_k,
             stride=stride,
-            chunk_size=self.lm_head_chunk_size,
             target_ids=target_ids,
             force_include_gold=force_include_gold,
-            store_logz=return_logz,
+            return_logz=return_logz,
             logz_temperature=logz_temperature,
         )
-        try:
-            prompts = [{"prompt_token_ids": row.tolist()} for row in arr]
-            self.llm.generate(prompts, self._sampling_params, use_tqdm=False)
-            cap = _GLOBAL_VLLM_COLLECTOR.end_batch()
-        except BaseException:
-            _GLOBAL_VLLM_COLLECTOR.active = None
-            raise
-
-        if cap.remaining != 0:
-            missing = [i for i, x in enumerate(cap.captured_ids) if x is None]
-            raise RuntimeError(
-                f"vLLM hook missed {cap.remaining}/{B} sequences (indices={missing[:8]}). "
-                f"Try --enforce-eager or reduce --batch-size so B*T <= --max-num-batched-tokens."
-            )
-
-        out_ids = np.stack([x for x in cap.captured_ids if x is not None], axis=0)
-        out_lp = np.stack([x for x in cap.captured_lp if x is not None], axis=0)
+        res = wait_fn()
+        # Copy out of the reusable pinned slot so synchronous callers own their buffers.
         if return_logz:
-            assert cap.captured_logz is not None
-            out_lz = np.stack([x for x in cap.captured_logz if x is not None], axis=0)
-            return out_ids, out_lp, out_lz
-        return out_ids, out_lp
+            ids_np, lp_np, lz_np = res  # type: ignore[misc]
+            return np.array(ids_np, copy=True), np.array(lp_np, copy=True), np.array(lz_np, copy=True)
+        ids_np, lp_np = res  # type: ignore[misc]
+        return np.array(ids_np, copy=True), np.array(lp_np, copy=True)
 
     def close(self) -> None:
         _GLOBAL_VLLM_COLLECTOR.detach()
@@ -671,34 +1241,46 @@ class VLLMPromptLogprobsExtractor:
         enforce_eager: bool = True,
         quantization: str = "",
         dtype: str = "auto",
+        kv_cache_dtype: str = "auto",
+        language_model_only: bool = True,
+        nvfp4_moe_backend: str = "auto",
         tensor_parallel_size: int = 1,
         trust_remote_code: bool = True,
         max_logprobs: int = 16,
     ) -> None:
+        configure_blackwell_nvfp4_env(
+            in_process=False,
+            nvfp4_moe_backend=nvfp4_moe_backend,
+            is_nvfp4=is_nvfp4_model(model, quantization),
+        )
         from vllm import LLM, SamplingParams
+        try:
+            from vllm.engine.arg_utils import EngineArgs
+        except Exception:
+            EngineArgs = None  # type: ignore[assignment]
 
         self._SamplingParams = SamplingParams
         self.model_name = model
-        eff_max_model_len = max(int(max_model_len), int(seq_len) + 16)
-        eff_max_seqs = int(max_num_seqs) if max_num_seqs > 0 else max(64, max_num_batched_tokens // max(1, seq_len))
-
-        llm_kwargs: dict[str, Any] = {
-            "model": model,
-            "max_model_len": eff_max_model_len,
-            "max_num_batched_tokens": int(max_num_batched_tokens),
-            "max_num_seqs": eff_max_seqs,
-            "max_logprobs": int(max_logprobs),
-            "gpu_memory_utilization": float(gpu_memory_utilization),
-            "enable_prefix_caching": False,
-            "enforce_eager": bool(enforce_eager),
-            "dtype": dtype,
-            "tensor_parallel_size": int(tensor_parallel_size),
-            "trust_remote_code": bool(trust_remote_code),
-        }
-        if tokenizer:
-            llm_kwargs["tokenizer"] = tokenizer
-        if quantization:
-            llm_kwargs["quantization"] = quantization
+        llm_kwargs = build_vllm_engine_kwargs(
+            model,
+            tokenizer=tokenizer,
+            seq_len=seq_len,
+            max_model_len=max_model_len,
+            max_num_batched_tokens=max_num_batched_tokens,
+            max_num_seqs=max_num_seqs,
+            gpu_memory_utilization=gpu_memory_utilization,
+            enforce_eager=enforce_eager,
+            quantization=quantization,
+            dtype=dtype,
+            kv_cache_dtype=kv_cache_dtype,
+            language_model_only=language_model_only,
+            enable_chunked_prefill=False,
+            tensor_parallel_size=tensor_parallel_size,
+            trust_remote_code=trust_remote_code,
+            max_logprobs=max_logprobs,
+        )
+        llm_kwargs = filter_supported_vllm_kwargs(llm_kwargs, LLM.__init__, EngineArgs)
+        self.llm_kwargs = dict(llm_kwargs)
         self.llm = LLM(**llm_kwargs)
 
     def extract_batch(
@@ -907,6 +1489,268 @@ def _run_upload_hook(upload_cmd: str, shard_path: Path, delete_after_upload: boo
         shard_path.unlink(missing_ok=True)
 
 
+def _sha256_file(path: Path, chunk_bytes: int = 1024 * 1024) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as f:
+        while True:
+            buf = f.read(chunk_bytes)
+            if not buf:
+                break
+            h.update(buf)
+    return h.hexdigest()
+
+
+class _LogitManifestTracker:
+    """Thread-safe atomic `manifest.json` writer for permanent, reusable teacher logit archives."""
+
+    def __init__(
+        self,
+        out_dir: Path,
+        *,
+        teacher: str,
+        quantization: str,
+        vocab_size: int,
+        seq_len: int,
+        stride: int,
+        top_k: int,
+        gold_included: bool,
+        has_logz: bool,
+        logz_temperature: float,
+    ) -> None:
+        self.out_dir = Path(out_dir)
+        self.manifest_path = self.out_dir / "manifest.json"
+        self.teacher = str(teacher)
+        self.quantization = str(quantization)
+        self.vocab_size = int(vocab_size)
+        self.seq_len = int(seq_len)
+        self.stride = int(stride)
+        self.top_k = int(top_k)
+        self.gold_included = bool(gold_included)
+        self.has_logz = bool(has_logz)
+        self.logz_temperature = float(logz_temperature)
+        self._lock = threading.Lock()
+        self._shards: dict[str, dict[str, Any]] = {}
+        self._load_existing()
+
+    def _load_existing(self) -> None:
+        if not self.manifest_path.exists():
+            return
+        try:
+            data = json.loads(self.manifest_path.read_text(encoding="utf-8"))
+        except Exception:
+            return
+        raw_shards = data.get("shards")
+        if isinstance(raw_shards, list):
+            for entry in raw_shards:
+                if isinstance(entry, dict) and isinstance(entry.get("filename"), str):
+                    self._shards[entry["filename"]] = dict(entry)
+        elif isinstance(raw_shards, dict):
+            for fname, entry in raw_shards.items():
+                if isinstance(entry, dict):
+                    e = dict(entry)
+                    e.setdefault("filename", str(fname))
+                    self._shards[str(fname)] = e
+
+    def record_shard(
+        self,
+        path: Path,
+        hdr: Any,
+        *,
+        raw_bytes: Optional[int] = None,
+        compressed_bytes: Optional[int] = None,
+    ) -> dict[str, Any]:
+        fname = path.name
+        comp_sz = int(compressed_bytes) if compressed_bytes is not None else int(path.stat().st_size)
+        sha256 = _sha256_file(path)
+        entry: dict[str, Any] = {
+            "filename": fname,
+            "format_version": int(hdr.version),
+            "teacher": str(hdr.teacher),
+            "quantization": self.quantization,
+            "vocab_size": int(hdr.vocab_size),
+            "seq_len": int(hdr.seq_len),
+            "stride": int(hdr.stride),
+            "top_k": int(hdr.top_k),
+            "gold_included": bool(hdr.gold_included),
+            "has_logz": bool(hdr.has_logz),
+            "num_seqs": int(hdr.num_seqs),
+            "num_tokens": int(hdr.num_tokens),
+            "num_logit_positions": int(hdr.num_logit_positions),
+            "compressed_bytes": comp_sz,
+            "sha256": sha256,
+        }
+        if raw_bytes is not None:
+            entry["raw_bytes"] = int(raw_bytes)
+        with self._lock:
+            self._shards[fname] = entry
+            self._flush_unlocked()
+        return entry
+
+    def ensure_resumed_shard(self, path: Path, hdr: Any) -> None:
+        fname = path.name
+        with self._lock:
+            existing = self._shards.get(fname)
+            if (
+                existing is not None
+                and existing.get("sha256")
+                and int(existing.get("num_tokens", -1)) == int(hdr.num_tokens)
+                and str(existing.get("teacher", "")) == str(hdr.teacher)
+            ):
+                return
+        self.record_shard(path, hdr)
+
+    def _flush_unlocked(self) -> None:
+        ordered = [self._shards[k] for k in sorted(self._shards.keys())]
+        versions = sorted({int(e.get("format_version", 1)) for e in ordered})
+        payload = {
+            "manifest_version": 1,
+            "teacher": self.teacher,
+            "quantization": self.quantization,
+            "vocab_size": self.vocab_size,
+            "seq_len": self.seq_len,
+            "stride": self.stride,
+            "top_k": self.top_k,
+            "gold_included": self.gold_included,
+            "has_logz": self.has_logz,
+            "logz_temperature": self.logz_temperature,
+            "shard_format_version": versions[-1] if versions else (2 if (self.gold_included or self.has_logz) else 1),
+            "num_shards": len(ordered),
+            "total_seqs": sum(int(e.get("num_seqs", 0)) for e in ordered),
+            "total_tokens": sum(int(e.get("num_tokens", 0)) for e in ordered),
+            "total_compressed_bytes": sum(int(e.get("compressed_bytes", 0)) for e in ordered),
+            "updated_at": datetime.datetime.now(datetime.timezone.utc).isoformat(),
+            "shards": ordered,
+        }
+        encoded = (json.dumps(payload, indent=2) + "\n").encode("utf-8")
+        tmp = self.manifest_path.with_name(
+            f"{self.manifest_path.name}.tmp.{os.getpid()}.{threading.get_ident()}"
+        )
+        try:
+            with tmp.open("wb") as f:
+                f.write(encoded)
+                f.flush()
+                os.fsync(f.fileno())
+            os.replace(tmp, self.manifest_path)
+        except BaseException:
+            if tmp.exists():
+                try:
+                    tmp.unlink()
+                except OSError:
+                    pass
+            raise
+
+
+class _InputShardPrefetcher:
+    """Background prefetcher overlapping `.bin` / `.bin.zst` decompression with GPU extraction."""
+
+    def __init__(
+        self,
+        input_shards: list[Path],
+        out_root: Path,
+        *,
+        seq_len: int,
+        resume: bool,
+        expected_hdr_check: Callable[[Any], bool],
+        prefetch_shards: int = 2,
+    ) -> None:
+        self.input_shards = list(input_shards)
+        self.out_root = Path(out_root)
+        self.seq_len = int(seq_len)
+        self.resume = bool(resume)
+        self.expected_hdr_check = expected_hdr_check
+        self.prefetch_shards = max(0, int(prefetch_shards))
+        self._stop = threading.Event()
+        self._q: Optional[queue.Queue[Any]] = None
+        self._thread: Optional[threading.Thread] = None
+
+    def _prepare_one(self, shard_idx: int, in_path: Path) -> tuple[int, Path, Path, Optional[np.ndarray], Any, Optional[str]]:
+        out_path = self.out_root / _output_shard_name(in_path)
+        resume_note: Optional[str] = None
+        if self.resume and out_path.exists():
+            try:
+                hdr = read_logit_shard_header(out_path)
+                if self.expected_hdr_check(hdr):
+                    return shard_idx, in_path, out_path, None, hdr, None
+                resume_note = (
+                    f"[extract-resume] mismatch on {out_path.name} "
+                    f"(teacher={hdr.teacher!r}); regenerating"
+                )
+            except Exception as err:
+                resume_note = f"[extract-resume] corrupt existing shard {out_path.name} ({err}); regenerating"
+
+        tok_1d = load_input_token_shard(in_path)
+        seqs = pack_token_sequences(tok_1d, seq_len=self.seq_len)
+        return shard_idx, in_path, out_path, seqs, None, resume_note
+
+    def _worker(self) -> None:
+        assert self._q is not None
+        try:
+            for shard_idx, in_path in enumerate(self.input_shards):
+                if self._stop.is_set():
+                    break
+                item = self._prepare_one(shard_idx, in_path)
+                while not self._stop.is_set():
+                    try:
+                        self._q.put(("ok", item), timeout=0.1)
+                        break
+                    except queue.Full:
+                        continue
+        except BaseException as err:
+            while not self._stop.is_set():
+                try:
+                    self._q.put(("err", err), timeout=0.1)
+                    break
+                except queue.Full:
+                    continue
+        finally:
+            while True:
+                try:
+                    self._q.put(("eof", None), timeout=0.1)
+                    break
+                except queue.Full:
+                    if self._stop.is_set():
+                        try:
+                            self._q.get_nowait()
+                        except queue.Empty:
+                            pass
+
+    def __enter__(self) -> "_InputShardPrefetcher":
+        if self.prefetch_shards > 0 and len(self.input_shards) > 1:
+            self._q = queue.Queue(maxsize=self.prefetch_shards)
+            self._thread = threading.Thread(
+                target=self._worker, name="input-shard-prefetcher", daemon=True
+            )
+            self._thread.start()
+        return self
+
+    def __iter__(self):
+        if self._q is None:
+            for shard_idx, in_path in enumerate(self.input_shards):
+                yield self._prepare_one(shard_idx, in_path)
+            return
+        while True:
+            kind, payload = self._q.get()
+            if kind == "eof":
+                return
+            if kind == "err":
+                raise payload
+            yield payload
+
+    def close(self) -> None:
+        self._stop.set()
+        if self._q is not None:
+            while True:
+                try:
+                    self._q.get_nowait()
+                except queue.Empty:
+                    break
+        if self._thread is not None and self._thread.is_alive():
+            self._thread.join(timeout=2.0)
+
+    def __exit__(self, *exc_info: Any) -> None:
+        self.close()
+
+
 def extract_shards(
     extractor: Any,
     input_shards: list[Path],
@@ -921,20 +1765,53 @@ def extract_shards(
     max_tokens: int = 0,
     resume: bool = True,
     zstd_level: int = 1,
-    zstd_threads: int = 0,
+    zstd_threads: int = 4,
     max_pending: int = 8,
+    prefetch_shards: int = 2,
     force_include_gold: bool = False,
     store_logz: bool = False,
     logz_temperature: float = 1.0,
+    quantization: str = "",
     upload_cmd: str = "",
     delete_after_upload: bool = False,
 ) -> dict[str, Any]:
-    """Run offline extraction over `input_shards` and write compressed `.logits.zst` shards."""
+    """Run offline extraction over `input_shards` and write compressed `.logits.zst` shards.
+
+    Preserves all completed shards permanently (atomic `.tmp -> .logits.zst` writes +
+    `manifest.json` with per-shard SHA-256 + `--resume` skipping + optional per-shard
+    sync/upload hook).
+    """
     out_root = Path(out_dir)
     out_root.mkdir(parents=True, exist_ok=True)
 
+    # Inspect extractor.extract_batch signature for optional v2 kwargs & async D2H compatibility.
+    try:
+        eb_params = set(inspect.signature(extractor.extract_batch).parameters.keys())
+    except (TypeError, ValueError):
+        eb_params = set()
+    supports_gold = "force_include_gold" in eb_params and "target_ids" in eb_params
+    supports_logz = "return_logz" in eb_params
+    supports_async_d2h = callable(getattr(extractor, "extract_batch_async", None))
+    eff_gold = bool(force_include_gold and supports_gold)
+    eff_logz = bool(store_logz and supports_logz)
+
+    quant_label = infer_quantization_label(teacher, quantization or getattr(extractor, "quantization", ""))
+    manifest = _LogitManifestTracker(
+        out_root,
+        teacher=teacher,
+        quantization=quant_label,
+        vocab_size=vocab_size,
+        seq_len=seq_len,
+        stride=stride,
+        top_k=top_k,
+        gold_included=eff_gold,
+        has_logz=eff_logz,
+        logz_temperature=logz_temperature,
+    )
+
     def _on_done(path: Path, hdr: Any, raw_sz: int, comp_sz: int) -> None:
         ratio = raw_sz / max(1, comp_sz)
+        manifest.record_shard(path, hdr, raw_bytes=raw_sz, compressed_bytes=comp_sz)
         print(
             f"[extract-write] {path.name} | seqs={hdr.num_seqs} tok={hdr.num_tokens:,} | "
             f"{comp_sz / 1e6:.2f} MB ({ratio:.2f}x zstd)",
@@ -942,6 +1819,7 @@ def extract_shards(
         )
         if upload_cmd:
             _run_upload_hook(upload_cmd, path, delete_after_upload=delete_after_upload)
+            _run_upload_hook(upload_cmd, manifest.manifest_path, delete_after_upload=False)
 
     total_tokens = 0
     total_raw_bytes = 0
@@ -950,59 +1828,52 @@ def extract_shards(
     written_shards = 0
     t_start = time.perf_counter()
 
-    # Inspect extractor.extract_batch signature for optional v2 kwargs compatibility.
-    try:
-        eb_params = set(inspect.signature(extractor.extract_batch).parameters.keys())
-    except (TypeError, ValueError):
-        eb_params = set()
-    supports_gold = "force_include_gold" in eb_params and "target_ids" in eb_params
-    supports_logz = "return_logz" in eb_params
+    def _matches_expected(hdr: Any) -> bool:
+        return (
+            hdr.teacher == teacher
+            and hdr.seq_len == seq_len
+            and hdr.top_k == top_k
+            and hdr.stride == stride
+            and hdr.vocab_size == vocab_size
+            and hdr.gold_included == eff_gold
+            and hdr.has_logz == eff_logz
+        )
 
-    with AsyncLogitShardWriter(
-        zstd_level=zstd_level,
-        zstd_threads=zstd_threads,
-        max_pending=max(1, int(max_pending)),
-        on_shard_complete=_on_done,
-    ) as writer:
-        for shard_idx, in_path in enumerate(input_shards):
+    with (
+        AsyncLogitShardWriter(
+            zstd_level=zstd_level,
+            zstd_threads=zstd_threads,
+            max_pending=max(1, int(max_pending)),
+            on_shard_complete=_on_done,
+        ) as writer,
+        _InputShardPrefetcher(
+            input_shards,
+            out_root,
+            seq_len=seq_len,
+            resume=resume,
+            expected_hdr_check=_matches_expected,
+            prefetch_shards=prefetch_shards,
+        ) as prefetcher,
+    ):
+        for shard_idx, in_path, out_path, seqs, skipped_hdr, resume_note in prefetcher:
             if max_tokens > 0 and total_tokens >= max_tokens:
                 break
 
-            out_path = out_root / _output_shard_name(in_path)
-            if resume and out_path.exists():
-                try:
-                    hdr = read_logit_shard_header(out_path)
-                    if (
-                        hdr.teacher == teacher
-                        and hdr.seq_len == seq_len
-                        and hdr.top_k == top_k
-                        and hdr.stride == stride
-                        and hdr.vocab_size == vocab_size
-                        and hdr.gold_included == bool(force_include_gold and supports_gold)
-                        and hdr.has_logz == bool(store_logz and supports_logz)
-                    ):
-                        skipped_shards += 1
-                        total_tokens += hdr.num_tokens
-                        print(
-                            f"[extract-resume] skipping existing {out_path.name} "
-                            f"({hdr.num_tokens:,} tok, teacher={hdr.teacher})",
-                            flush=True,
-                        )
-                        continue
-                    print(
-                        f"[extract-resume] mismatch on {out_path.name} "
-                        f"(teacher={hdr.teacher!r} vs {teacher!r}); regenerating",
-                        flush=True,
-                    )
-                except Exception as err:
-                    print(
-                        f"[extract-resume] corrupt existing shard {out_path.name} ({err}); regenerating",
-                        flush=True,
-                    )
+            if resume_note:
+                print(resume_note, flush=True)
 
-            tok_1d = load_input_token_shard(in_path)
-            seqs = pack_token_sequences(tok_1d, seq_len=seq_len)
-            if seqs.shape[0] == 0:
+            if skipped_hdr is not None:
+                skipped_shards += 1
+                total_tokens += skipped_hdr.num_tokens
+                manifest.ensure_resumed_shard(out_path, skipped_hdr)
+                print(
+                    f"[extract-resume] skipping existing {out_path.name} "
+                    f"({skipped_hdr.num_tokens:,} tok, teacher={skipped_hdr.teacher})",
+                    flush=True,
+                )
+                continue
+
+            if seqs is None or seqs.shape[0] == 0:
                 continue
 
             if max_tokens > 0:
@@ -1014,30 +1885,66 @@ def extract_shards(
             lsteps = logit_positions_per_seq(seq_len, stride)
             shard_ids = np.empty((n_seqs, lsteps, top_k), dtype=np.int32)
             shard_lp = np.empty((n_seqs, lsteps, top_k), dtype=np.float16)
-            eff_gold = bool(force_include_gold and supports_gold)
-            eff_logz = bool(store_logz and supports_logz)
             shard_logz = np.empty((n_seqs, lsteps), dtype=np.float16) if eff_logz else None
 
             t_shard = time.perf_counter()
-            for s0 in range(0, n_seqs, batch_size):
-                s1 = min(s0 + batch_size, n_seqs)
-                batch_in = seqs[s0:s1, :-1]
-                eb_kwargs: dict[str, Any] = {"top_k": top_k, "stride": stride}
-                if eff_gold:
-                    eb_kwargs["target_ids"] = seqs[s0:s1, 1:]
-                    eb_kwargs["force_include_gold"] = True
-                if eff_logz:
-                    eb_kwargs["return_logz"] = True
-                    eb_kwargs["logz_temperature"] = logz_temperature
-                res = extractor.extract_batch(batch_in, **eb_kwargs)
-                if eff_logz:
-                    b_ids, b_lp, b_lz = res
-                    assert shard_logz is not None
-                    shard_logz[s0:s1] = b_lz
-                else:
-                    b_ids, b_lp = res
-                shard_ids[s0:s1] = b_ids
-                shard_lp[s0:s1] = b_lp
+            if supports_async_d2h:
+                # Double-buffered async D2H overlap: drain batch i-1 after launching batch i.
+                pending_job: Optional[tuple[int, int, Callable[[], Any]]] = None
+                for s0 in range(0, n_seqs, batch_size):
+                    s1 = min(s0 + batch_size, n_seqs)
+                    batch_in = seqs[s0:s1, :-1]
+                    eb_kwargs: dict[str, Any] = {"top_k": top_k, "stride": stride}
+                    if eff_gold:
+                        eb_kwargs["target_ids"] = seqs[s0:s1, 1:]
+                        eb_kwargs["force_include_gold"] = True
+                    if eff_logz:
+                        eb_kwargs["return_logz"] = True
+                        eb_kwargs["logz_temperature"] = logz_temperature
+                    wait_fn = extractor.extract_batch_async(batch_in, **eb_kwargs)
+                    if pending_job is not None:
+                        p0, p1, prev_wait = pending_job
+                        prev_res = prev_wait()
+                        if eff_logz:
+                            b_ids, b_lp, b_lz = prev_res
+                            assert shard_logz is not None
+                            shard_logz[p0:p1] = b_lz
+                        else:
+                            b_ids, b_lp = prev_res
+                        shard_ids[p0:p1] = b_ids
+                        shard_lp[p0:p1] = b_lp
+                    pending_job = (s0, s1, wait_fn)
+                if pending_job is not None:
+                    p0, p1, prev_wait = pending_job
+                    prev_res = prev_wait()
+                    if eff_logz:
+                        b_ids, b_lp, b_lz = prev_res
+                        assert shard_logz is not None
+                        shard_logz[p0:p1] = b_lz
+                    else:
+                        b_ids, b_lp = prev_res
+                    shard_ids[p0:p1] = b_ids
+                    shard_lp[p0:p1] = b_lp
+            else:
+                for s0 in range(0, n_seqs, batch_size):
+                    s1 = min(s0 + batch_size, n_seqs)
+                    batch_in = seqs[s0:s1, :-1]
+                    eb_kwargs = {"top_k": top_k, "stride": stride}
+                    if eff_gold:
+                        eb_kwargs["target_ids"] = seqs[s0:s1, 1:]
+                        eb_kwargs["force_include_gold"] = True
+                    if eff_logz:
+                        eb_kwargs["return_logz"] = True
+                        eb_kwargs["logz_temperature"] = logz_temperature
+                    res = extractor.extract_batch(batch_in, **eb_kwargs)
+                    if eff_logz:
+                        b_ids, b_lp, b_lz = res
+                        assert shard_logz is not None
+                        shard_logz[s0:s1] = b_lz
+                    else:
+                        b_ids, b_lp = res
+                    shard_ids[s0:s1] = b_ids
+                    shard_lp[s0:s1] = b_lp
 
             dt_shard = max(1e-6, time.perf_counter() - t_shard)
             shard_toks = n_seqs * seq_len
@@ -1076,6 +1983,7 @@ def extract_shards(
         "raw_bytes": total_raw_bytes,
         "compressed_bytes": total_comp_bytes,
         "compression_ratio": (total_raw_bytes / total_comp_bytes) if total_comp_bytes > 0 else 0.0,
+        "manifest_path": str(manifest.manifest_path),
     }
 
 
@@ -1105,10 +2013,35 @@ def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
     p.add_argument("--max-num-batched-tokens", type=int, default=131072)
     p.add_argument("--max-num-seqs", type=int, default=0, help="0 = auto from max_num_batched_tokens // seq_len")
     p.add_argument("--max-model-len", type=int, default=0, help="0 = seq_len + 16")
-    p.add_argument("--lm-head-chunk-size", type=int, default=2048, help="Tokens per chunked lm_head + topk call")
+    p.add_argument("--lm-head-chunk-size", type=int, default=2048, help="Tokens per chunked lm_head + topk call (0 = auto-tune for vocab/VRAM)")
     p.add_argument("--gpu-memory-utilization", type=float, default=0.90)
     p.add_argument("--quantization", type=str, default="", help="Optional vLLM --quantization override")
     p.add_argument("--dtype", type=str, default="auto")
+    p.add_argument(
+        "--kv-cache-dtype",
+        type=str,
+        default="auto",
+        help="vLLM KV cache dtype ('auto' selects 'fp8' for NVFP4 on sm_120, never 'nvfp4')",
+    )
+    p.add_argument(
+        "--language-model-only",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Skip vision encoder weights on multimodal Qwen4 models to save VRAM",
+    )
+    p.add_argument(
+        "--nvfp4-moe-backend",
+        type=str,
+        default="auto",
+        choices=["auto", "cutlass", "flashinfer", "marlin"],
+        help="Optional Blackwell sm_120 NVFP4 MoE backend override (default: auto; use 'marlin' as safe fallback)",
+    )
+    p.add_argument(
+        "--compile-lse-kernel",
+        action=argparse.BooleanOptionalAction,
+        default=False,
+        help="Enable torch.compile fusion for the shifted fp32 logsumexp reduction on CUDA",
+    )
     p.add_argument("--teacher-dtype", type=str, default="bf16", choices=["bf16", "auto", "fp8", "int8", "fp32"])
     p.add_argument("--enforce-eager", action=argparse.BooleanOptionalAction, default=False)
     p.add_argument("--trust-remote-code", action=argparse.BooleanOptionalAction, default=True)
@@ -1128,15 +2061,20 @@ def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
     p.add_argument("--max-tokens", type=int, default=0, help="Stop after extracting at least this many tokens (0 = all)")
     p.add_argument("--resume", action=argparse.BooleanOptionalAction, default=True)
     p.add_argument("--zstd-level", type=int, default=1)
-    p.add_argument("--zstd-threads", type=int, default=0)
+    p.add_argument("--zstd-threads", type=int, default=4, help="Multi-threaded zstd compression threads (default: 4, 0 = all cores)")
     p.add_argument("--max-pending", type=int, default=8, help="Max pending shards in async zstd writer queue")
+    p.add_argument("--prefetch-shards", type=int, default=2, help="Background input shard prefetcher queue depth (0 = disable)")
     p.add_argument(
         "--upload-cmd",
         type=str,
         default="",
-        help="Optional shell command run per completed shard (use {path} placeholder or path is appended)",
+        help="Optional shell command run per completed shard + manifest.json (e.g. 'rclone copy {path} remote:dir/' or 'scp {path} user@cp.hkub.us:/dir/')",
     )
-    p.add_argument("--delete-after-upload", action="store_true")
+    p.add_argument(
+        "--delete-after-upload",
+        action="store_true",
+        help="Dangerous: delete local shard after upload (off by default; extracted logits are preserved permanently)",
+    )
     return p.parse_args(argv)
 
 
@@ -1146,7 +2084,9 @@ def main(argv: Optional[list[str]] = None) -> None:
     print(
         f"[extract] backend={args.backend} model={args.model} tokenizer={args.tokenizer or args.model} "
         f"shards={len(input_shards)} seq_len={args.seq_len} stride={args.stride} top_k={args.top_k} "
-        f"batch_size={args.batch_size} max_batched_tokens={args.max_num_batched_tokens}",
+        f"batch_size={args.batch_size} max_batched_tokens={args.max_num_batched_tokens} "
+        f"kv_cache_dtype={args.kv_cache_dtype} lm_only={args.language_model_only} "
+        f"zstd=L{args.zstd_level}/T{args.zstd_threads} prefetch={args.prefetch_shards}",
         flush=True,
     )
 
@@ -1162,8 +2102,13 @@ def main(argv: Optional[list[str]] = None) -> None:
             enforce_eager=args.enforce_eager,
             quantization=args.quantization,
             dtype=args.dtype,
+            kv_cache_dtype=args.kv_cache_dtype,
+            language_model_only=args.language_model_only,
+            nvfp4_moe_backend=args.nvfp4_moe_backend,
             trust_remote_code=args.trust_remote_code,
             lm_head_chunk_size=args.lm_head_chunk_size,
+            vocab_size=args.vocab_size,
+            compile_lse_kernel=args.compile_lse_kernel,
         )
     elif args.backend == "vllm-logprobs":
         extractor = VLLMPromptLogprobsExtractor(
@@ -1177,6 +2122,9 @@ def main(argv: Optional[list[str]] = None) -> None:
             enforce_eager=args.enforce_eager,
             quantization=args.quantization,
             dtype=args.dtype,
+            kv_cache_dtype=args.kv_cache_dtype,
+            language_model_only=args.language_model_only,
+            nvfp4_moe_backend=args.nvfp4_moe_backend,
             trust_remote_code=args.trust_remote_code,
             max_logprobs=max(16, args.top_k),
         )
@@ -1203,9 +2151,11 @@ def main(argv: Optional[list[str]] = None) -> None:
             zstd_level=args.zstd_level,
             zstd_threads=args.zstd_threads,
             max_pending=args.max_pending,
+            prefetch_shards=args.prefetch_shards,
             force_include_gold=args.force_include_gold,
             store_logz=args.store_logz,
             logz_temperature=args.logz_temperature,
+            quantization=args.quantization,
             upload_cmd=args.upload_cmd,
             delete_after_upload=args.delete_after_upload,
         )
@@ -1216,7 +2166,8 @@ def main(argv: Optional[list[str]] = None) -> None:
         f"[extract-done] written={summary['written_shards']} skipped={summary['skipped_shards']} "
         f"tokens={summary['total_tokens']:,} elapsed={summary['elapsed_s']:.1f}s "
         f"throughput={summary['tok_s']:,.0f} tok/s "
-        f"size={summary['compressed_bytes'] / 1e9:.3f} GB ({summary['compression_ratio']:.2f}x zstd)",
+        f"size={summary['compressed_bytes'] / 1e9:.3f} GB ({summary['compression_ratio']:.2f}x zstd) "
+        f"manifest={summary['manifest_path']}",
         flush=True,
     )
 

@@ -775,3 +775,350 @@ def test_train_kd_online_vs_offline_end_to_end_step_parity(tmp_path: Path) -> No
         assert abs(r_on["ce_loss"] - r_off["ce_loss"]) < 1e-3, (r_on, r_off)
         assert abs(r_on["kd_loss"] - r_off["kd_loss"]) < 1e-3, (r_on, r_off)
 
+
+def test_nvfp4_vllm_config_builder_env_and_chunk_autotune(monkeypatch: pytest.MonkeyPatch) -> None:
+    assert etl.DEFAULT_NVFP4_MODEL == "nvidia/Qwen4-35B-A3B-NVFP4"
+    assert etl.is_nvfp4_model("nvidia/Qwen4-35B-A3B-NVFP4") is True
+    assert etl.is_nvfp4_model("Qwen/Qwen4-35B-A3B-FP8") is False
+    assert etl.is_nvfp4_model("custom/model", quantization="modelopt_fp4") is True
+    assert etl.infer_quantization_label("nvidia/Qwen4-35B-A3B-NVFP4") == "NVFP4"
+    assert etl.infer_quantization_label("Qwen/Qwen4-35B-A3B-FP8") == "FP8"
+
+    # Auto-tuned lm_head chunk size for 248k vocab on 96 GiB G4 vs smaller GPUs
+    assert etl.auto_lm_head_chunk_size(248320, dtype=torch.bfloat16, free_vram_bytes=70 * 1024**3) == 4096
+    assert etl.auto_lm_head_chunk_size(248320, dtype=torch.bfloat16, free_vram_bytes=24 * 1024**3) == 2048
+    assert etl.auto_lm_head_chunk_size(248320, dtype=torch.float32, free_vram_bytes=24 * 1024**3) == 1024
+
+    # NVFP4 prefill-only config: minimal max_model_len, fp8 KV cache, language_model_only, no prefix cache
+    kw_nvfp4 = etl.build_vllm_engine_kwargs(
+        "nvidia/Qwen4-35B-A3B-NVFP4",
+        tokenizer=etl.DEFAULT_TOKENIZER_WORKAROUND,
+        seq_len=2048,
+        max_num_batched_tokens=131072,
+    )
+    assert kw_nvfp4["max_model_len"] == 2064
+    assert kw_nvfp4["max_num_seqs"] == 64
+    assert kw_nvfp4["enable_prefix_caching"] is False
+    assert kw_nvfp4["enable_chunked_prefill"] is False
+    assert kw_nvfp4["kv_cache_dtype"] == "fp8"
+    assert kw_nvfp4["language_model_only"] is True
+    assert kw_nvfp4["disable_log_stats"] is True
+    assert kw_nvfp4["tokenizer"] == etl.DEFAULT_TOKENIZER_WORKAROUND
+
+    # Guard sm_120 against crashing nvfp4 KV cache
+    kw_guard = etl.build_vllm_engine_kwargs("nvidia/Qwen4-35B-A3B-NVFP4", kv_cache_dtype="nvfp4")
+    assert kw_guard["kv_cache_dtype"] == "fp8"
+
+    # FP8 fallback preserves auto KV cache when not explicitly overridden
+    kw_fp8 = etl.build_vllm_engine_kwargs("Qwen/Qwen4-35B-A3B-FP8", seq_len=1024, max_num_batched_tokens=131072)
+    assert kw_fp8["max_model_len"] == 1040
+    assert kw_fp8["max_num_seqs"] == 128
+    assert "kv_cache_dtype" not in kw_fp8
+
+    # filter_supported_vllm_kwargs drops unsupported optional kwargs on older vLLM builds
+    def _legacy_engine_args(model, max_model_len=0, max_num_batched_tokens=0, max_num_seqs=0,
+                            gpu_memory_utilization=0.9, enable_prefix_caching=False,
+                            enforce_eager=False, dtype="auto", tensor_parallel_size=1,
+                            trust_remote_code=True, tokenizer=None):
+        pass
+
+    filtered = etl.filter_supported_vllm_kwargs(kw_nvfp4, _legacy_engine_args)
+    assert "language_model_only" not in filtered
+    assert "disable_log_stats" not in filtered
+    assert "kv_cache_dtype" not in filtered
+    assert filtered["model"] == "nvidia/Qwen4-35B-A3B-NVFP4"
+
+    # Blackwell env helper: marlin fallback sets safe flags without clobbering on auto
+    for var in ("VLLM_ENABLE_V1_MULTIPROCESSING", "VLLM_USE_FLASHINFER_MOE_FP4", "VLLM_MOE_FORCE_MARLIN", "VLLM_NVFP4_GEMM_BACKEND"):
+        monkeypatch.delenv(var, raising=False)
+    applied = etl.configure_blackwell_nvfp4_env(in_process=True, nvfp4_moe_backend="marlin", is_nvfp4=True)
+    assert applied["VLLM_ENABLE_V1_MULTIPROCESSING"] == "0"
+    assert applied["VLLM_USE_FLASHINFER_MOE_FP4"] == "0"
+    assert applied["VLLM_MOE_FORCE_MARLIN"] == "1"
+
+
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
+@pytest.mark.parametrize("stride", [1, 2])
+@pytest.mark.parametrize("logz_temp", [1.0, 2.0])
+def test_chunked_lm_head_single_pass_lse_gold_and_logz_parity(
+    dtype: torch.dtype, stride: int, logz_temp: float
+) -> None:
+    torch.manual_seed(2027)
+    B, T, D, V, K = 3, 14, 24, 192, 8
+    h = torch.randn(B, T, D, dtype=dtype)
+    w = torch.randn(V, D, dtype=dtype)
+
+    def lm_head(x: torch.Tensor) -> torch.Tensor:
+        return x @ w.t()
+
+    # Reference in pure fp32
+    full_logits = lm_head(h.reshape(-1, D)).float().view(B, T, V)
+    sel_logits = full_logits[:, 0::stride, :]
+    lse_t1_ref = torch.logsumexp(sel_logits, dim=-1, keepdim=True)
+    lse_t_ref = torch.logsumexp(sel_logits / logz_temp, dim=-1)
+
+    # Mix targets: even positions outside top-K (argmin), odd positions inside top-K (argmax)
+    targets = torch.where(
+        (torch.arange(T).unsqueeze(0) % 2) == 0,
+        full_logits.argmin(dim=-1),
+        full_logits.argmax(dim=-1),
+    )
+
+    # Test single-pass row_max _fused_lse_fp32 across small vocab_chunk=37
+    flat_logits = sel_logits.reshape(-1, V).to(dtype)
+    rmax = flat_logits.max(dim=-1, keepdim=True).values
+    lse_fast = etl._fused_lse_fp32(flat_logits, vocab_chunk=37, row_max=rmax, inv_temperature=1.0 / logz_temp)
+    torch.testing.assert_close(lse_fast.squeeze(-1), lse_t_ref.reshape(-1), atol=2e-2 if dtype == torch.bfloat16 else 1e-5, rtol=1e-2)
+
+    ids, lp, logz = etl.chunked_lm_head_topk(
+        h,
+        lm_head,
+        top_k=K,
+        stride=stride,
+        chunk_size=5,
+        targets=targets,
+        force_include_gold=True,
+        return_logz=True,
+        logz_temperature=logz_temp,
+    )
+    lsteps = ls.logit_positions_per_seq(T, stride)
+    assert ids.shape == (B, lsteps, K)
+    assert lp.shape == (B, lsteps, K)
+    assert logz.shape == (B, lsteps)
+
+    sel_targets = targets[:, 0::stride]
+    for b in range(B):
+        for s in range(lsteps):
+            g = int(sel_targets[b, s].item())
+            row_ids = ids[b, s].tolist()
+            assert g in row_ids
+            slot = row_ids.index(g)
+            expected_lp = float((sel_logits[b, s, g] - lse_t1_ref[b, s, 0]).to(torch.float16).item())
+            assert abs(float(lp[b, s, slot].item()) - expected_lp) <= (5e-2 if dtype == torch.bfloat16 else 1e-2)
+
+    torch.testing.assert_close(
+        logz.float(),
+        lse_t_ref.to(torch.float16).float(),
+        atol=5e-2 if dtype == torch.bfloat16 else 2e-2,
+        rtol=1e-2,
+    )
+
+
+def test_double_buffered_async_d2h_duplicate_seqs_prefetch_and_manifest(tmp_path: Path) -> None:
+    import hashlib
+
+    torch.manual_seed(99)
+    V, D, T, K = 128, 16, 12, 8
+
+    class _MockVLLMModel(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.emb = nn.Embedding(V, D)
+            self.lm_head = nn.Linear(D, V, bias=False)
+
+        def forward(self, input_ids: torch.Tensor, positions: torch.Tensor):
+            return self.emb(input_ids) + 0.01 * positions.float().unsqueeze(-1)
+
+        def compute_logits(self, hidden_states: torch.Tensor) -> torch.Tensor:
+            return self.lm_head(hidden_states)
+
+    model = _MockVLLMModel().eval()
+    collector = etl._VLLMHookCollector()
+    collector.attach(model)
+
+    # Test duplicate sequences in the same batch + double-buffered async slots across 3 batches
+    rng = np.random.default_rng(12)
+    b0 = rng.integers(0, V, size=(4, T), dtype=np.int32)
+    b0[2] = b0[0]  # intentional duplicate sequence
+    b1 = rng.integers(0, V, size=(4, T), dtype=np.int32)
+    b2 = rng.integers(0, V, size=(3, T), dtype=np.int32)
+
+    prev_pending = None
+    prev_expected = None
+    for batch in (b0, b1, b2):
+        B_cur = batch.shape[0]
+        collector.begin_batch(batch, top_k=K, stride=1, chunk_size=7, store_logz=True)
+        in_flat = torch.tensor(batch.reshape(-1), dtype=torch.long)
+        pos_flat = torch.tensor(list(range(T)) * B_cur, dtype=torch.long)
+        with torch.no_grad():
+            model(input_ids=in_flat, positions=pos_flat)
+        _, pending = collector.end_batch_async()
+        assert pending is not None
+        if prev_pending is not None:
+            got_ids, got_lp, got_lz, got_mask = prev_pending.wait()
+            assert bool(got_mask.all())
+            assert np.array_equal(got_ids, prev_expected[0])
+            assert np.array_equal(got_lp, prev_expected[1])
+            assert got_lz is not None and np.array_equal(got_lz, prev_expected[2])
+
+        # Compute direct reference for current batch
+        with torch.no_grad():
+            h_ref = model(in_flat, pos_flat).view(B_cur, T, D)
+            r_ids, r_lp, r_lz = etl.chunked_lm_head_topk(
+                h_ref, model.compute_logits, top_k=K, stride=1, chunk_size=T, return_logz=True
+            )
+        prev_pending = pending
+        prev_expected = (r_ids.numpy(), r_lp.numpy(), r_lz.numpy())
+
+    assert prev_pending is not None and prev_expected is not None
+    got_ids, got_lp, got_lz, got_mask = prev_pending.wait()
+    assert bool(got_mask.all())
+    assert np.array_equal(got_ids, prev_expected[0])
+    assert np.array_equal(got_lp, prev_expected[1])
+    assert got_lz is not None and np.array_equal(got_lz, prev_expected[2])
+    collector.detach()
+
+    # End-to-end extract_shards with compressed .bin.zst inputs, background prefetcher,
+    # async D2H extractor, v2 gold+logz, manifest.json sha256, upload hook, and resume preservation.
+    in_dir = tmp_path / "in_zst"
+    in_dir.mkdir()
+    in_shards: list[Path] = []
+    for s_idx in range(3):
+        raw_toks = rng.integers(0, V, size=(6 * (T + 1),), dtype=np.uint32)
+        p_zst = in_dir / f"shard_{s_idx:03d}.bin.zst"
+        p_zst.write_bytes(ls._zstd_compress_bytes(raw_toks.tobytes(), level=1, threads=1))
+        in_shards.append(p_zst)
+
+    class _AsyncMockExtractor:
+        quantization = "modelopt_fp4"
+
+        def __init__(self) -> None:
+            self.calls = 0
+
+        def extract_batch(self, input_ids, *, top_k=8, stride=1, target_ids=None, force_include_gold=False, return_logz=False, logz_temperature=1.0):
+            return self.extract_batch_async(
+                input_ids, top_k=top_k, stride=stride, target_ids=target_ids,
+                force_include_gold=force_include_gold, return_logz=return_logz, logz_temperature=logz_temperature,
+            )()
+
+        def extract_batch_async(self, input_ids, *, top_k=8, stride=1, target_ids=None, force_include_gold=False, return_logz=False, logz_temperature=1.0):
+            self.calls += 1
+            B_cur, seq_len = input_ids.shape
+            with torch.no_grad():
+                x = torch.as_tensor(input_ids, dtype=torch.long)
+                pos = torch.arange(seq_len, dtype=torch.long).unsqueeze(0).expand(B_cur, -1)
+                h = model(x.reshape(-1), pos.reshape(-1)).view(B_cur, seq_len, D)
+                tgt = torch.as_tensor(target_ids, dtype=torch.long) if target_ids is not None else None
+                res = etl.chunked_lm_head_topk(
+                    h, model.compute_logits, top_k=top_k, stride=stride, chunk_size=7,
+                    targets=tgt, force_include_gold=force_include_gold,
+                    return_logz=return_logz, logz_temperature=logz_temperature,
+                )
+
+            def _wait():
+                if return_logz:
+                    a, b, c = res
+                    return a.numpy(), b.numpy(), c.numpy()
+                a, b = res
+                return a.numpy(), b.numpy()
+
+            return _wait
+
+    out_dir = tmp_path / "out_logits"
+    backup_dir = tmp_path / "backup"
+    backup_dir.mkdir()
+    ex = _AsyncMockExtractor()
+    summary = etl.extract_shards(
+        ex,
+        in_shards,
+        out_dir,
+        teacher="nvidia/Qwen4-35B-A3B-NVFP4",
+        vocab_size=V,
+        seq_len=T,
+        batch_size=2,
+        top_k=K,
+        stride=1,
+        resume=True,
+        zstd_level=1,
+        zstd_threads=4,
+        max_pending=4,
+        prefetch_shards=2,
+        force_include_gold=True,
+        store_logz=True,
+        upload_cmd=f"cp {{path}} {backup_dir}/",
+    )
+    assert summary["written_shards"] == 3
+    assert summary["total_tokens"] == 3 * 6 * T
+    assert ex.calls == 9  # 3 shards x (6 seqs / bs=2)
+
+    # All local shards preserved permanently (never deleted) AND copied to backup_dir
+    for s_idx in range(3):
+        fname = f"shard_{s_idx:03d}.logits.zst"
+        assert (out_dir / fname).exists()
+        assert (backup_dir / fname).exists()
+        loaded = ls.read_logit_shard(out_dir / fname, validate_values=True)
+        assert loaded.header.version == 2
+        assert loaded.header.gold_included is True
+        assert loaded.header.has_logz is True
+        assert loaded.topk_logz is not None
+
+    # manifest.json exists locally + in backup_dir with exact sha256 per shard
+    manifest_p = out_dir / "manifest.json"
+    assert manifest_p.exists()
+    assert (backup_dir / "manifest.json").exists()
+    assert not list(out_dir.glob("*.tmp*"))
+    mdata = json.loads(manifest_p.read_text(encoding="utf-8"))
+    assert mdata["teacher"] == "nvidia/Qwen4-35B-A3B-NVFP4"
+    assert mdata["quantization"] == "NVFP4"
+    assert mdata["stride"] == 1
+    assert mdata["top_k"] == K
+    assert mdata["shard_format_version"] == 2
+    assert mdata["num_shards"] == 3
+    assert mdata["total_tokens"] == 3 * 6 * T
+    for entry in mdata["shards"]:
+        sp = out_dir / entry["filename"]
+        expected_sha = hashlib.sha256(sp.read_bytes()).hexdigest()
+        assert entry["sha256"] == expected_sha
+        assert entry["num_tokens"] == 6 * T
+
+    # Resume skips all 3 shards with 0 extractor calls and preserves manifest.json
+    ex2 = _AsyncMockExtractor()
+    summary2 = etl.extract_shards(
+        ex2,
+        in_shards,
+        out_dir,
+        teacher="nvidia/Qwen4-35B-A3B-NVFP4",
+        vocab_size=V,
+        seq_len=T,
+        batch_size=2,
+        top_k=K,
+        stride=1,
+        resume=True,
+        prefetch_shards=2,
+        force_include_gold=True,
+        store_logz=True,
+    )
+    assert summary2["skipped_shards"] == 3
+    assert summary2["written_shards"] == 0
+    assert ex2.calls == 0
+
+    # Roundtrip into OfflineLogitShardDataset
+    ds = ls.OfflineLogitShardDataset(out_dir, batch_size=3, seq_len=T, shuffle_shards=False, prefetch_batches=2)
+    try:
+        x, y, ids, lp, mask = ds.next_batch()
+        assert x.shape == (3, T) and ids.shape == (3, T, K) and bool(mask.all())
+    finally:
+        ds.close()
+
+
+def test_bench_extract_and_runner_nvfp4_defaults() -> None:
+    import subprocess
+
+    b_args = bench_extract.parse_args([])
+    assert b_args.models == "nvidia/Qwen4-35B-A3B-NVFP4,Qwen/Qwen4-35B-A3B-FP8"
+    assert b_args.strides == "1"
+    assert b_args.seq_lens == "2048"
+    assert b_args.zstd_level == 1
+    assert b_args.zstd_threads == 4
+    assert b_args.language_model_only is True
+
+    script = Path(__file__).resolve().parent.parent / "run_extract_g4.sh"
+    res = subprocess.run(["bash", str(script), "--help"], capture_output=True, text=True)
+    assert res.returncode == 0
+    for flag in ("--bench", "--nvfp4", "--fp8", "--200m", "--max-tokens", "--upload-cmd"):
+        assert flag in res.stdout
+    # Ensure run_extract_g4.sh never passes --delete-after-upload
+    script_text = script.read_text(encoding="utf-8")
+    assert "EXTRA_ARGS+=(--delete-after-upload)" not in script_text
+
+
