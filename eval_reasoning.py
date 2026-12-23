@@ -499,17 +499,35 @@ def _format_chatml_prompt(tokenizer, user_prompt: str) -> list[int]:
     )
 
 
-def _format_hf_prompt(tokenizer, user_prompt: str) -> str:
+def _format_hf_prompt_with_meta(tokenizer, user_prompt: str) -> tuple[str, bool]:
     if getattr(tokenizer, "chat_template", None):
         try:
-            return tokenizer.apply_chat_template(
+            text = tokenizer.apply_chat_template(
                 [{"role": "user", "content": user_prompt}],
                 tokenize=False,
                 add_generation_prompt=True,
             )
+            return text, True
         except Exception:
             pass
-    return user_prompt
+    return user_prompt, False
+
+
+def _format_hf_prompt(tokenizer, user_prompt: str) -> str:
+    text, _ = _format_hf_prompt_with_meta(tokenizer, user_prompt)
+    return text
+
+
+def _hf_should_add_special_tokens(
+    tokenizer, formatted_text: str, used_chat_template: bool
+) -> bool:
+    """Avoid double-BOS when apply_chat_template already emits bos_token."""
+    if not used_chat_template:
+        return True
+    bos_tok = getattr(tokenizer, "bos_token", None)
+    if bos_tok and formatted_text.startswith(bos_tok):
+        return False
+    return True
 
 
 def _sequence_stop_ids(tokenizer, is_chatml: bool) -> set[int]:
@@ -697,16 +715,22 @@ def generate_hf(
         tokenizer.pad_token_id = tokenizer.eos_token_id
     tokenizer.padding_side = "left"
 
-    formatted = [_format_hf_prompt(tokenizer, p) for p in prompts]
+    formatted_meta = [_format_hf_prompt_with_meta(tokenizer, p) for p in prompts]
     outputs: list[str] = []
     bs = max(1, batch_size)
-    for start in range(0, len(formatted), bs):
-        batch_texts = formatted[start : start + bs]
+    for start in range(0, len(formatted_meta), bs):
+        batch_pairs = formatted_meta[start : start + bs]
+        batch_texts = [t for t, _ in batch_pairs]
+        add_special = any(
+            _hf_should_add_special_tokens(tokenizer, t, used)
+            for t, used in batch_pairs
+        )
         enc = tokenizer(
             batch_texts,
             return_tensors="pt",
             padding=True,
             truncation=False,
+            add_special_tokens=add_special,
         )
         input_ids = enc["input_ids"].to(device)
         attention_mask = enc["attention_mask"].to(device)

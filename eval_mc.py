@@ -173,6 +173,21 @@ def load_mc_task(
     return items
 
 
+def _should_prepend_bos(tokenizer) -> Optional[int]:
+    """Return bos_token_id if tokenizer expects a leading BOS token, else None."""
+    if getattr(tokenizer, "add_bos_token", False):
+        bos_id = getattr(tokenizer, "bos_token_id", None)
+        if bos_id is not None:
+            return int(bos_id)
+    return None
+
+
+def _prepend_bos_if_needed(ids: list[int], bos_id: Optional[int]) -> list[int]:
+    if bos_id is not None and (not ids or ids[0] != bos_id):
+        return [bos_id] + ids
+    return ids
+
+
 def _tokenize_completion(
     tokenizer,
     context: str,
@@ -181,9 +196,16 @@ def _tokenize_completion(
     ctx_ids: Optional[list[int]] = None,
 ) -> Optional[tuple[list[int], list[int], int]]:
     """Tokenize (context, completion) -> (inp_ids, tgt_slice, lo) or None if unscorable."""
+    bos_id = _should_prepend_bos(tokenizer)
     if ctx_ids is None:
         ctx_ids = tokenizer.encode(context, add_special_tokens=False)
+    else:
+        ctx_ids = list(ctx_ids)
     full_ids = tokenizer.encode(context + completion, add_special_tokens=False)
+
+    if bos_id is not None:
+        ctx_ids = _prepend_bos_if_needed(ctx_ids, bos_id)
+        full_ids = _prepend_bos_if_needed(full_ids, bos_id)
 
     # Fallback whenever a BPE merge crosses the context/completion boundary
     # (not only when len(full_ids) <= len(ctx_ids)), preventing off-by-one scoring.
@@ -339,6 +361,7 @@ def evaluate_task(
         else:
             eff_ctx = _format_chatml_context(item.context) if chatml else item.context
             ctx_ids = tokenizer.encode(eff_ctx, add_special_tokens=False)
+            ctx_ids = _prepend_bos_if_needed(ctx_ids, _should_prepend_bos(tokenizer))
             for choice_idx, choice in enumerate(item.choices):
                 eff_choice = choice[1:] if (chatml and choice.startswith(" ")) else choice
                 tok = _tokenize_completion(
