@@ -28,6 +28,12 @@ from triton_ce import (
     triton_dual_linear_cross_entropy,
     triton_linear_cross_entropy,
 )
+from triton_kd import (
+    _TritonTopKKDFunction,
+    compute_topk_kd_stats,
+    has_triton_kd,
+    should_use_triton_kd,
+)
 
 
 def has_liger_kernel() -> bool:
@@ -455,34 +461,47 @@ def _kd_chunk_loss(
     alpha: float,
     ignore_index: int,
     kl_mask_c: Optional[torch.Tensor] = None,
+    tail_bucket: bool = False,
+    teacher_logZ_c: Optional[torch.Tensor] = None,
+    kl_mode: str = "forward",
+    skew_alpha: float = 0.5,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """Compute (kl_sum, ce_sum) for a single token chunk."""
+    """Compute (kl_sum, ce_sum) for a single token chunk (differentiable autograd reference)."""
     if temperature <= 0.0:
         raise ValueError(f"temperature must be > 0, got {temperature}")
     if not (0.0 <= alpha <= 1.0):
         raise ValueError(f"alpha must be in [0, 1], got {alpha}")
+    if kl_mode not in ("forward", "skew"):
+        raise ValueError(f"Unknown kl_mode {kl_mode!r}. Expected 'forward' or 'skew'.")
+    if not (0.0 <= skew_alpha < 1.0):
+        raise ValueError(f"skew_alpha must be in [0, 1), got {skew_alpha}")
+
     mm_dtype = _matmul_dtype(x_c, weight)
     with torch.amp.autocast(device_type=x_c.device.type, enabled=False):
         x_mm = x_c if x_c.dtype == mm_dtype else x_c.to(mm_dtype)
         w_mm = weight if weight.dtype == mm_dtype else weight.to(mm_dtype)
         logits_c = F.linear(x_mm, w_mm).float()  # (C, V)
 
-        # Full-vocab normalized student log-probs on teacher's top-K indices
         inv_t = 1.0 / temperature
         if temperature == 1.0:
-            log_z_s = torch.logsumexp(logits_c, dim=-1, keepdim=True)
-            s_topk_logp = logits_c.gather(-1, topk_idx_c) - log_z_s
+            log_z_s = torch.logsumexp(logits_c, dim=-1)
+            s_topk_logits = logits_c.gather(-1, topk_idx_c)
         else:
             s_scaled = logits_c * inv_t
-            log_z_s = torch.logsumexp(s_scaled, dim=-1, keepdim=True)
-            s_topk_logp = s_scaled.gather(-1, topk_idx_c) - log_z_s
+            log_z_s = torch.logsumexp(s_scaled, dim=-1)
+            s_topk_logits = logits_c.gather(-1, topk_idx_c)
             del s_scaled
 
-        t_scaled = topk_logits_c.float() * inv_t
-        t_logp = F.log_softmax(t_scaled, dim=-1)
-        t_probs = t_logp.exp()
-
-        kl_per_tok = (t_probs * (t_logp - s_topk_logp)).sum(dim=-1) * (temperature * temperature)
+        kl_per_tok, _, _ = compute_topk_kd_stats(
+            s_topk_logits=s_topk_logits,
+            lse_t=log_z_s,
+            topk_logits=topk_logits_c,
+            temperature=temperature,
+            tail_bucket=tail_bucket,
+            teacher_logZ=teacher_logZ_c,
+            kl_mode=kl_mode,
+            skew_alpha=skew_alpha,
+        )
 
         if targets_c is not None:
             ce_valid = targets_c != ignore_index
@@ -507,9 +526,8 @@ def _kd_chunk_loss(
 class _ChunkedTopKKDFunction(torch.autograd.Function):
     """Exact analytic chunked top-K KL + CE loss with O(chunk_size * V) transient memory.
 
-    Eliminates per-chunk autograd checkpoint tapes and redundant forward/cross_entropy
-    materializations during backward, cutting transient peak memory ~3-4x vs
-    `checkpoint(_kd_chunk_loss)` while remaining mathematically exact.
+    Supports exact residual tail bucket (`tail_bucket=True` at T=1.0 or with `teacher_logZ`),
+    forward KL and DistiLLM skew-KL (`kl_mode="forward"|"skew"`), optional `targets` and `kl_mask`.
     """
 
     @staticmethod
@@ -521,10 +539,14 @@ class _ChunkedTopKKDFunction(torch.autograd.Function):
         topk_logits: torch.Tensor,
         targets: Optional[torch.Tensor],
         kl_mask: Optional[torch.Tensor],
+        teacher_logZ: Optional[torch.Tensor],
         temperature: float,
         alpha: float,
         chunk_size: int,
         ignore_index: int,
+        tail_bucket: bool,
+        kl_mode: str,
+        skew_alpha: float,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         if temperature <= 0.0:
             raise ValueError(f"temperature must be > 0, got {temperature}")
@@ -534,13 +556,15 @@ class _ChunkedTopKKDFunction(torch.autograd.Function):
             raise ValueError("_ChunkedTopKKDFunction does not support topk_logits.requires_grad=True")
 
         N = x.shape[0]
+        K = topk_idx.shape[1]
         device = x.device
         cs = max(1, int(chunk_size))
         if N == 0:
             zero = torch.zeros((), dtype=torch.float32, device=device)
             denom = torch.ones((), dtype=torch.float32, device=device)
-            empty_probs = torch.empty_like(topk_logits, dtype=torch.float32)
-            ctx.save_for_backward(x, weight, topk_idx, empty_probs, targets, kl_mask, denom, denom)
+            empty_a = torch.empty((0,), dtype=torch.float32, device=device)
+            empty_b = torch.empty((0, K), dtype=torch.float32, device=device)
+            ctx.save_for_backward(x, weight, topk_idx, empty_a, empty_b, targets, kl_mask, denom, denom)
             ctx.temperature = float(temperature)
             ctx.alpha = float(alpha)
             ctx.chunk_size = cs
@@ -549,13 +573,11 @@ class _ChunkedTopKKDFunction(torch.autograd.Function):
 
         mm_dtype = _matmul_dtype(x, weight)
         inv_t = 1.0 / temperature
-        t2 = temperature * temperature
 
         with torch.amp.autocast(device_type=device.type, enabled=False):
             w_mm = weight if weight.dtype == mm_dtype else weight.to(mm_dtype)
-            # Precompute teacher top-K log-probs and probs once on tiny (N, K) tensor.
-            t_logp = F.log_softmax(topk_logits.float() * inv_t, dim=-1)
-            t_probs = t_logp.exp()
+            a_kl_all = torch.empty((N,), dtype=torch.float32, device=device)
+            b_kl_all = torch.empty((N, K), dtype=torch.float32, device=device)
 
             total_kl = torch.zeros((), dtype=torch.float32, device=device)
             total_ce = torch.zeros((), dtype=torch.float32, device=device)
@@ -570,17 +592,25 @@ class _ChunkedTopKKDFunction(torch.autograd.Function):
                 logits_c = F.linear(x_mm, w_mm).float()
 
                 if temperature == 1.0:
-                    log_z_s = torch.logsumexp(logits_c, dim=-1, keepdim=True)
-                    s_topk_logp = logits_c.gather(-1, topk_idx[start:end]) - log_z_s
+                    log_z_s = torch.logsumexp(logits_c, dim=-1)
                 else:
-                    s_scaled = logits_c * inv_t
-                    log_z_s = torch.logsumexp(s_scaled, dim=-1, keepdim=True)
-                    s_topk_logp = s_scaled.gather(-1, topk_idx[start:end]) - log_z_s
-                    del s_scaled
+                    log_z_s = torch.logsumexp(logits_c * inv_t, dim=-1)
+                s_topk_logits = logits_c.gather(-1, topk_idx[start:end])
 
-                kl_per_tok = (
-                    t_probs[start:end] * (t_logp[start:end] - s_topk_logp)
-                ).sum(dim=-1) * t2
+                t_logz_c = teacher_logZ[start:end] if teacher_logZ is not None else None
+                kl_per_tok, a_c, b_c = compute_topk_kd_stats(
+                    s_topk_logits=s_topk_logits,
+                    lse_t=log_z_s,
+                    topk_logits=topk_logits[start:end],
+                    temperature=temperature,
+                    tail_bucket=tail_bucket,
+                    teacher_logZ=t_logz_c,
+                    kl_mode=kl_mode,
+                    skew_alpha=skew_alpha,
+                )
+                a_kl_all[start:end] = a_c
+                b_kl_all[start:end] = b_c
+
                 if has_targets:
                     t_c = targets[start:end]
                     ce_valid = t_c != ignore_index
@@ -611,7 +641,7 @@ class _ChunkedTopKKDFunction(torch.autograd.Function):
                 else:
                     kl_denom = ce_denom
 
-        ctx.save_for_backward(x, weight, topk_idx, t_probs, targets, kl_mask, kl_denom, ce_denom)
+        ctx.save_for_backward(x, weight, topk_idx, a_kl_all, b_kl_all, targets, kl_mask, kl_denom, ce_denom)
         ctx.temperature = float(temperature)
         ctx.alpha = float(alpha)
         ctx.chunk_size = cs
@@ -621,7 +651,7 @@ class _ChunkedTopKKDFunction(torch.autograd.Function):
 
     @staticmethod
     def backward(ctx, grad_kl: Optional[torch.Tensor], grad_ce: Optional[torch.Tensor]):
-        x, weight, topk_idx, t_probs, targets, kl_mask, kl_denom, ce_denom = ctx.saved_tensors
+        x, weight, topk_idx, a_kl_all, b_kl_all, targets, kl_mask, kl_denom, ce_denom = ctx.saved_tensors
         temperature = ctx.temperature
         alpha = ctx.alpha
         chunk_size = ctx.chunk_size
@@ -636,7 +666,9 @@ class _ChunkedTopKKDFunction(torch.autograd.Function):
         N = x.shape[0]
         if N == 0 or (grad_x is None and grad_w_acc is None) or (grad_kl is None and grad_ce is None):
             grad_w = grad_w_acc.to(weight.dtype) if grad_w_acc is not None else None
-            return grad_x, grad_w, None, None, None, None, None, None, None, None
+            return (
+                grad_x, grad_w, None, None, None, None, None, None, None, None, None, None, None, None
+            )
 
         mm_dtype = _matmul_dtype(x, weight)
         inv_t = 1.0 / temperature
@@ -650,9 +682,10 @@ class _ChunkedTopKKDFunction(torch.autograd.Function):
             w_mm = weight if weight.dtype == mm_dtype else weight.to(mm_dtype)
             kl_scale = (grad_kl.float() * (temperature / kl_denom)) if need_kl else zero_f
             ce_scale = (grad_ce.float() / ce_denom) if need_ce else zero_f
-            # Factor out max_s in fp32 so g_logits stays O(1) before casting to fp16/bf16
-            # (prevents fp16 underflow when denom is large).
-            max_s = torch.maximum(kl_scale.abs(), ce_scale.abs()).clamp(min=1e-30)
+            # Factor out max_s in fp32 so g_logits stays O(1) before casting to fp16/bf16.
+            a_max = (a_kl_all.abs().max() * kl_scale.abs()) if need_kl else zero_f
+            b_max = (b_kl_all.abs().max() * kl_scale.abs()) if (need_kl and b_kl_all.numel() > 0) else zero_f
+            max_s = torch.maximum(torch.maximum(a_max, b_max), ce_scale.abs()).clamp(min=1e-30)
             rel_kl = kl_scale / max_s
             rel_ce = ce_scale / max_s
 
@@ -661,6 +694,8 @@ class _ChunkedTopKKDFunction(torch.autograd.Function):
                 x_c = x[start:end]
                 x_mm = x_c if x_c.dtype == mm_dtype else x_c.to(mm_dtype)
                 logits_c = F.linear(x_mm, w_mm).float()
+                a_c = a_kl_all[start:end].unsqueeze(-1)
+                b_c = b_kl_all[start:end]
 
                 if has_targets:
                     t_c = targets[start:end]
@@ -674,17 +709,19 @@ class _ChunkedTopKKDFunction(torch.autograd.Function):
                     safe_t = t_c.masked_fill(~ce_mask, 0)
                 elif has_kl_mask:
                     kl_mask_f = kl_mask[start:end].to(dtype=torch.float32).unsqueeze(-1)
+                else:
+                    kl_mask_f = None
+
+                kl_w = (kl_mask_f * rel_kl) if kl_mask_f is not None else rel_kl
 
                 if temperature == 1.0:
                     p_s_t = F.softmax(logits_c, dim=-1)
                     del logits_c
                     if need_ce:
                         if need_kl:
-                            g_logits = p_s_t * (kl_mask_f * rel_kl + ce_mask_f * rel_ce)
+                            g_logits = p_s_t * (kl_w * a_c + ce_mask_f * rel_ce)
                             del p_s_t
-                            g_logits.scatter_add_(
-                                1, topk_idx[start:end], -t_probs[start:end] * (kl_mask_f * rel_kl)
-                            )
+                            g_logits.scatter_add_(1, topk_idx[start:end], b_c * kl_w)
                         else:
                             g_logits = p_s_t * (ce_mask_f * rel_ce)
                             del p_s_t
@@ -692,9 +729,9 @@ class _ChunkedTopKKDFunction(torch.autograd.Function):
                             1, safe_t.unsqueeze(1), -(ce_mask_f * rel_ce)
                         )
                     else:
-                        g_logits = p_s_t
-                        g_logits.scatter_add_(1, topk_idx[start:end], -t_probs[start:end])
-                        g_logits.mul_(kl_mask_f * rel_kl if (has_targets or has_kl_mask) else rel_kl)
+                        g_logits = p_s_t * (kl_w * a_c)
+                        del p_s_t
+                        g_logits.scatter_add_(1, topk_idx[start:end], b_c * kl_w)
                 else:
                     if need_ce and need_kl:
                         p_s_t = F.softmax(logits_c * inv_t, dim=-1)
@@ -702,8 +739,8 @@ class _ChunkedTopKKDFunction(torch.autograd.Function):
                         del logits_c
                         g_logits.scatter_add_(1, safe_t.unsqueeze(1), -ce_mask_f)
                         g_logits.mul_(ce_mask_f * rel_ce)
-                        p_s_t.scatter_add_(1, topk_idx[start:end], -t_probs[start:end])
-                        p_s_t.mul_(kl_mask_f * rel_kl)
+                        p_s_t.mul_(kl_w * a_c)
+                        p_s_t.scatter_add_(1, topk_idx[start:end], b_c * kl_w)
                         g_logits.add_(p_s_t)
                         del p_s_t
                     elif need_ce:
@@ -714,9 +751,9 @@ class _ChunkedTopKKDFunction(torch.autograd.Function):
                     else:
                         p_s_t = F.softmax(logits_c * inv_t, dim=-1)
                         del logits_c
-                        g_logits = p_s_t
-                        g_logits.scatter_add_(1, topk_idx[start:end], -t_probs[start:end])
-                        g_logits.mul_(kl_mask_f * rel_kl if (has_targets or has_kl_mask) else rel_kl)
+                        g_logits = p_s_t * (kl_w * a_c)
+                        del p_s_t
+                        g_logits.scatter_add_(1, topk_idx[start:end], b_c * kl_w)
 
                 g_mm = g_logits if g_logits.dtype == mm_dtype else g_logits.to(mm_dtype)
                 del g_logits
@@ -732,7 +769,9 @@ class _ChunkedTopKKDFunction(torch.autograd.Function):
                 grad_w_acc.mul_(max_s)
 
         grad_w = grad_w_acc.to(weight.dtype) if grad_w_acc is not None else None
-        return grad_x, grad_w, None, None, None, None, None, None, None, None
+        return (
+            grad_x, grad_w, None, None, None, None, None, None, None, None, None, None, None, None
+        )
 
 
 def chunked_topk_kd_loss(
@@ -746,21 +785,35 @@ def chunked_topk_kd_loss(
     chunk_size: int = 1024,
     ignore_index: int = -100,
     kl_mask: Optional[torch.Tensor] = None,
+    tail_bucket: bool = False,
+    teacher_logZ: Optional[torch.Tensor] = None,
+    kl_mode: str = "forward",
+    skew_alpha: float = 0.5,
+    backend: str = "auto",
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    """Chunked top-K KL divergence + CE loss with O(chunk_size * V) peak memory.
+    """Chunked/Triton top-K KL divergence + CE loss without full [N, V] logits materialization.
 
     Args:
         hidden_emb: Student pre-projection embeddings (B, T, d_emb) or (N, d_emb).
         weight: Student tied vocab weight (V, d_emb).
         teacher_topk_idx: Teacher top-K token indices (..., K), int64.
-        teacher_topk_logits: Teacher top-K raw logits or logprobs (..., K).
+        teacher_topk_logits: Teacher top-K raw logits or full-vocab logprobs (..., K).
         targets: Optional hard targets (...) for CE term and ignore_index masking.
         temperature: Softmax temperature T for KL divergence (scaled by T^2).
         alpha: Blend weight: loss = alpha * KL + (1 - alpha) * CE.
-        chunk_size: Tokens per chunk (default 1024).
+        chunk_size: Tokens per chunk for PyTorch fallback (default 1024).
         ignore_index: Target index to ignore (default -100).
-        kl_mask: Optional bool mask (...) selecting positions with teacher logits
-            (e.g. stride=2 even tokens) while keeping full-token CE over all valid `targets`.
+        kl_mask: Optional bool mask (...) selecting positions with teacher logits.
+        tail_bucket: If True, compute exact residual tail bucket instead of renormalizing
+            top-K to 1.0 (active when `temperature == 1.0` with full-vocab logprobs, or
+            when `teacher_logZ` is provided; falls back to top-K renormalization otherwise).
+            Defaults to False here for backward compatibility with raw-logit callers;
+            `train_kd.py` and `triton_topk_kd_loss` enable `tail_bucket=True` by default.
+        teacher_logZ: Optional teacher full-vocab logsumexp(z_T / T) of shape (...).
+        kl_mode: `"forward"` (standard forward KL) or `"skew"` (DistiLLM alpha-skew KL).
+        skew_alpha: Mixture weight lambda in [0, 1) when `kl_mode="skew"`.
+        backend: `"auto"` (Triton L2-streaming kernel on CUDA when available, else chunked),
+            `"triton"`, or `"chunked"`.
 
     Returns:
         (total_loss, kl_loss, ce_loss)
@@ -769,6 +822,13 @@ def chunked_topk_kd_loss(
         raise ValueError(f"temperature must be > 0, got {temperature}")
     if not (0.0 <= alpha <= 1.0):
         raise ValueError(f"alpha must be in [0, 1], got {alpha}")
+    if kl_mode not in ("forward", "skew"):
+        raise ValueError(f"Unknown kl_mode {kl_mode!r}. Expected 'forward' or 'skew'.")
+    if not (0.0 <= skew_alpha < 1.0):
+        raise ValueError(f"skew_alpha must be in [0, 1), got {skew_alpha}")
+    mode = backend.lower()
+    if mode not in ("auto", "triton", "chunked"):
+        raise ValueError(f"Unknown kd backend {backend!r}. Expected 'auto', 'triton', or 'chunked'.")
 
     x = hidden_emb.reshape(-1, hidden_emb.shape[-1])
     idx = teacher_topk_idx.reshape(-1, teacher_topk_idx.shape[-1])
@@ -777,6 +837,11 @@ def chunked_topk_kd_loss(
     t_logits = teacher_topk_logits.reshape(-1, teacher_topk_logits.shape[-1])
     t = targets.reshape(-1) if targets is not None else None
     km = kl_mask.reshape(-1).to(dtype=torch.bool, device=x.device) if kl_mask is not None else None
+    t_logz = (
+        teacher_logZ.reshape(-1).to(dtype=torch.float32, device=x.device)
+        if teacher_logZ is not None
+        else None
+    )
 
     N = x.shape[0]
     if N == 0:
@@ -786,6 +851,46 @@ def chunked_topk_kd_loss(
         chunk_size = N
 
     if not t_logits.requires_grad:
+        if mode == "triton":
+            if x.is_cuda and not has_triton_kd():
+                raise RuntimeError("kd backend='triton' requires triton on CUDA (and NO_FUSED_OPS!=1)")
+            if should_use_triton_kd(x, weight):
+                kl_mean, ce_mean = _TritonTopKKDFunction.apply(
+                    x,
+                    weight,
+                    idx,
+                    t_logits,
+                    t,
+                    km,
+                    t_logz,
+                    float(temperature),
+                    float(alpha),
+                    int(ignore_index),
+                    bool(tail_bucket),
+                    str(kl_mode),
+                    float(skew_alpha),
+                )
+                total = alpha * kl_mean + (1.0 - alpha) * ce_mean
+                return total, kl_mean, ce_mean
+        elif mode == "auto" and should_use_triton_kd(x, weight):
+            kl_mean, ce_mean = _TritonTopKKDFunction.apply(
+                x,
+                weight,
+                idx,
+                t_logits,
+                t,
+                km,
+                t_logz,
+                float(temperature),
+                float(alpha),
+                int(ignore_index),
+                bool(tail_bucket),
+                str(kl_mode),
+                float(skew_alpha),
+            )
+            total = alpha * kl_mean + (1.0 - alpha) * ce_mean
+            return total, kl_mean, ce_mean
+
         kl_mean, ce_mean = _ChunkedTopKKDFunction.apply(
             x,
             weight,
@@ -793,10 +898,14 @@ def chunked_topk_kd_loss(
             t_logits,
             t,
             km,
+            t_logz,
             float(temperature),
             float(alpha),
             int(chunk_size),
             int(ignore_index),
+            bool(tail_bucket),
+            str(kl_mode),
+            float(skew_alpha),
         )
         total = alpha * kl_mean + (1.0 - alpha) * ce_mean
         return total, kl_mean, ce_mean
@@ -819,6 +928,7 @@ def chunked_topk_kd_loss(
         tl_c = t_logits[start:end]
         t_c = t[start:end] if t is not None else None
         km_c = km[start:end] if km is not None else None
+        tz_c = t_logz[start:end] if t_logz is not None else None
 
         if x.requires_grad or weight.requires_grad:
             kl_c, ce_c = checkpoint(
@@ -832,11 +942,27 @@ def chunked_topk_kd_loss(
                 alpha,
                 ignore_index,
                 km_c,
+                tail_bucket,
+                tz_c,
+                kl_mode,
+                skew_alpha,
                 use_reentrant=False,
             )
         else:
             kl_c, ce_c = _kd_chunk_loss(
-                x_c, weight, idx_c, tl_c, t_c, temperature, alpha, ignore_index, km_c
+                x_c,
+                weight,
+                idx_c,
+                tl_c,
+                t_c,
+                temperature,
+                alpha,
+                ignore_index,
+                km_c,
+                tail_bucket,
+                tz_c,
+                kl_mode,
+                skew_alpha,
             )
         total_kl = total_kl + kl_c
         total_ce = total_ce + ce_c

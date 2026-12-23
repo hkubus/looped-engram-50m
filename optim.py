@@ -146,6 +146,11 @@ class MuonAdamW(torch.optim.Optimizer):
                     if self.slice_fused_projections
                     else {}
                 )
+                param_split_dims = (
+                    group.get("param_split_dims", {})
+                    if self.slice_fused_projections
+                    else {}
+                )
 
                 active_indices: list[int] = []
                 active_params: list[torch.Tensor] = []
@@ -184,24 +189,26 @@ class MuonAdamW(torch.optim.Optimizer):
                 if wd != 0.0:
                     torch._foreach_mul_(active_params, 1.0 - lr * wd)
 
-                # Zero-copy row-slicing for fused QKV and Gate+Up projections so each logical
-                # projection (Q, K, V, Gate, Up) is orthogonalized independently with exact
-                # Moonlight aspect scaling (exact mathematical parity with unfused Muon,
-                # fewer NS shape buckets, and 27x fewer A@A FLOPs on K/V).
+                # Zero-copy row/col-slicing for fused QKV, Gate+Up, and PreludeGate.gate_proj
+                # so each logical projection (Q, K, V, Gate, Up, h_n, p_normed) is orthogonalized
+                # independently with exact Moonlight aspect scaling.
                 work_pairs: list[tuple[torch.Tensor, torch.Tensor]] = []
                 for p_idx, p, u in zip(active_indices, active_params, updates):
                     splits = param_splits.get(p_idx)
                     if splits is None:
                         splits = param_splits.get(str(p_idx))
                     if splits is not None:
-                        if sum(splits) == p.shape[0]:
+                        split_dim = int(
+                            param_split_dims.get(p_idx, param_split_dims.get(str(p_idx), 0))
+                        )
+                        if split_dim in (0, 1) and sum(splits) == p.shape[split_dim]:
                             work_pairs.extend(
-                                zip(p.split(splits, dim=0), u.split(splits, dim=0))
+                                zip(p.split(splits, dim=split_dim), u.split(splits, dim=split_dim))
                             )
                         else:
                             warnings.warn(
-                                f"Muon param_splits {splits} sums to {sum(splits)} != {p.shape[0]}; "
-                                "orthogonalizing full matrix without slicing.",
+                                f"Muon param_splits {splits} (dim={split_dim}) sums to {sum(splits)} "
+                                f"!= {p.shape[split_dim]}; orthogonalizing full matrix without slicing.",
                                 RuntimeWarning,
                                 stacklevel=2,
                             )
@@ -343,6 +350,18 @@ def _is_embedding_or_non_muon_2d(name: str) -> bool:
     )
 
 
+def _is_no_decay_embedding_or_bias(name: str) -> bool:
+    """Embedding weights and output biases must use weight_decay=0.0 (B3)."""
+    name = _strip_orig_mod(name)
+    return (
+        name.startswith("tok_emb.")
+        or name.startswith("emb_proj_in.")
+        or name.startswith("emb_proj_out.")
+        or "vocab_bias" in name
+        or "lm_head_bias" in name
+    )
+
+
 def build_optimizer(
     model: nn.Module,
     optimizer_name: str = "adamw",
@@ -374,7 +393,13 @@ def build_optimizer(
             name = _strip_orig_mod(raw_name)
             if name.startswith("engram_table."):
                 engram_table_params.append(p)
-            elif p.ndim < 2 or name.endswith(".bias") or "norm" in name or "scales" in name:
+            elif (
+                p.ndim < 2
+                or name.endswith(".bias")
+                or "norm" in name
+                or "scales" in name
+                or _is_no_decay_embedding_or_bias(name)
+            ):
                 no_decay_params.append(p)
             else:
                 decay_params.append(p)
@@ -413,25 +438,42 @@ def build_optimizer(
         )
 
     if opt_name == "muon":
-        # Detect fused QKV and Gate+Up projections so Muon orthogonalizes each logical
-        # matrix independently (exact parity with unfused Muon + faster NS buckets).
-        fused_splits_by_id: dict[int, tuple[int, ...]] = {}
+        # Detect fused QKV, Gate+Up, and PreludeGate.gate_proj so Muon orthogonalizes each
+        # logical matrix independently (exact parity with unfused Muon + faster NS buckets).
+        fused_splits_by_id: dict[int, tuple[int, tuple[int, ...]]] = {}
         for mod in model.modules():
             if hasattr(mod, "qkv_proj") and hasattr(mod, "q_dim") and hasattr(mod, "kv_dim"):
                 qkv_w = getattr(mod.qkv_proj, "weight", None)
                 if isinstance(qkv_w, nn.Parameter):
                     fused_splits_by_id[id(qkv_w)] = (
-                        int(mod.q_dim),
-                        int(mod.kv_dim),
-                        int(mod.kv_dim),
+                        0,
+                        (
+                            int(mod.q_dim),
+                            int(mod.kv_dim),
+                            int(mod.kv_dim),
+                        ),
                     )
             if hasattr(mod, "gate_up_proj") and hasattr(mod, "d_ff"):
                 gu_w = getattr(mod.gate_up_proj, "weight", None)
                 if isinstance(gu_w, nn.Parameter):
-                    fused_splits_by_id[id(gu_w)] = (int(mod.d_ff), int(mod.d_ff))
+                    fused_splits_by_id[id(gu_w)] = (0, (int(mod.d_ff), int(mod.d_ff)))
+            if (
+                hasattr(mod, "gate_proj")
+                and hasattr(mod, "dim")
+                and hasattr(mod, "h_norm")
+                and hasattr(mod, "p_norm")
+            ):
+                gp_w = getattr(mod.gate_proj, "weight", None)
+                if (
+                    isinstance(gp_w, nn.Parameter)
+                    and gp_w.ndim == 2
+                    and gp_w.shape[1] == 2 * int(mod.dim)
+                ):
+                    fused_splits_by_id[id(gp_w)] = (1, (int(mod.dim), int(mod.dim)))
 
         muon_params: list[nn.Parameter] = []
         muon_param_splits: dict[int, tuple[int, ...]] = {}
+        muon_param_split_dims: dict[int, int] = {}
         adam_decay_params: list[nn.Parameter] = []
         adam_no_decay_params: list[nn.Parameter] = []
         engram_table_params = []
@@ -444,9 +486,18 @@ def build_optimizer(
                 engram_table_params.append(p)
             elif p.ndim == 2 and not _is_embedding_or_non_muon_2d(name):
                 if id(p) in fused_splits_by_id:
-                    muon_param_splits[len(muon_params)] = fused_splits_by_id[id(p)]
+                    s_dim, s_sizes = fused_splits_by_id[id(p)]
+                    muon_param_splits[len(muon_params)] = s_sizes
+                    if s_dim != 0:
+                        muon_param_split_dims[len(muon_params)] = s_dim
                 muon_params.append(p)
-            elif p.ndim < 2 or name.endswith(".bias") or "norm" in name or "scales" in name:
+            elif (
+                p.ndim < 2
+                or name.endswith(".bias")
+                or "norm" in name
+                or "scales" in name
+                or _is_no_decay_embedding_or_bias(name)
+            ):
                 adam_no_decay_params.append(p)
             else:
                 adam_decay_params.append(p)
@@ -458,6 +509,7 @@ def build_optimizer(
                     "name": "muon_2d",
                     "params": muon_params,
                     "param_splits": muon_param_splits,
+                    "param_split_dims": muon_param_split_dims,
                     "lr": muon_lr,
                     "base_lr": muon_lr,
                     "weight_decay": muon_weight_decay,
@@ -518,6 +570,7 @@ def build_optimizer(
 def _partition_saved_param_names(
     saved_model_sd: dict[str, torch.Tensor],
     is_muon: bool,
+    legacy_emb_decay: bool = False,
 ) -> dict[str, list[tuple[str, torch.Tensor]]]:
     """Reconstruct build_optimizer param-group membership for a saved state_dict."""
     _buffer_suffixes = ("canon_table", "inv_freq", "cos_cached", "sin_cached")
@@ -530,19 +583,26 @@ def _partition_saved_param_names(
         if any(name.endswith(sfx) for sfx in _buffer_suffixes):
             continue
 
+        is_no_decay = (
+            tensor.ndim < 2
+            or name.endswith(".bias")
+            or "norm" in name
+            or "scales" in name
+            or (not legacy_emb_decay and _is_no_decay_embedding_or_bias(name))
+        )
         if is_muon:
             if name.startswith("engram_table."):
                 gname = "engram_tables"
             elif tensor.ndim == 2 and not _is_embedding_or_non_muon_2d(name):
                 gname = "muon_2d"
-            elif tensor.ndim < 2 or name.endswith(".bias") or "norm" in name or "scales" in name:
+            elif is_no_decay:
                 gname = "adamw_no_decay"
             else:
                 gname = "adamw_decay"
         else:
             if name.startswith("engram_table."):
                 gname = "engram_tables"
-            elif tensor.ndim < 2 or name.endswith(".bias") or "norm" in name or "scales" in name:
+            elif is_no_decay:
                 gname = "backbone_no_decay"
             else:
                 gname = "backbone_decay"
@@ -643,6 +703,7 @@ def load_optimizer_state_compat(
             "nesterov",
             "ns_steps",
             "param_splits",
+            "param_split_dims",
         )
         preserved = [
             {k: g[k] for k in _preserve_keys if k in g}
@@ -661,25 +722,33 @@ def load_optimizer_state_compat(
     )
 
     if saved_model_sd is not None and (is_cur_muon == is_saved_muon):
-        saved_buckets = _partition_saved_param_names(saved_model_sd, is_muon=is_saved_muon)
         old_name_to_state: dict[str, dict[str, Any]] = {}
-        align_ok = True
-
-        for sg in saved_groups:
-            gname = sg.get("name", "")
-            cand = saved_buckets.get(gname, [])
-            sg_pids = sg.get("params", [])
-            if len(cand) != len(sg_pids):
-                align_ok = False
-                break
-            for pid, (pname, ptensor) in zip(sg_pids, cand):
-                st = saved_state.get(pid)
-                if st:
-                    if not _state_matches_shape(st, ptensor.shape):
-                        align_ok = False
-                        break
-                    old_name_to_state[pname] = st
-            if not align_ok:
+        align_ok = False
+        for legacy_emb_decay in (False, True):
+            saved_buckets = _partition_saved_param_names(
+                saved_model_sd, is_muon=is_saved_muon, legacy_emb_decay=legacy_emb_decay
+            )
+            cand_map: dict[str, dict[str, Any]] = {}
+            ok = True
+            for sg in saved_groups:
+                gname = sg.get("name", "")
+                cand = saved_buckets.get(gname, [])
+                sg_pids = sg.get("params", [])
+                if len(cand) != len(sg_pids):
+                    ok = False
+                    break
+                for pid, (pname, ptensor) in zip(sg_pids, cand):
+                    st = saved_state.get(pid)
+                    if st:
+                        if not _state_matches_shape(st, ptensor.shape):
+                            ok = False
+                            break
+                        cand_map[pname] = st
+                if not ok:
+                    break
+            if ok:
+                old_name_to_state = cand_map
+                align_ok = True
                 break
 
         if align_ok:

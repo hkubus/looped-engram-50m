@@ -229,6 +229,32 @@ def _score_hidden_chunks(
     return out_lp
 
 
+def _completion_char_len(completion: str) -> int:
+    """Character length of completion stripped of leading delimiter space (matches lm-eval-harness)."""
+    stripped = completion[1:] if completion.startswith(" ") else completion
+    return max(1, len(stripped))
+
+
+def _format_chatml_context(context: str) -> str:
+    """Wrap raw MC context in ChatML user/assistant prompt for diagnostic eval."""
+    return f"<|im_start|>user\n{context}<|im_end|>\n<|im_start|>assistant\n"
+
+
+def _forward_logits(
+    model, inp: torch.Tensor, num_loops: Optional[int], autocast_ctx
+) -> torch.Tensor:
+    """Run forward pass for either internal looped models or HF CausalLM models."""
+    with autocast_ctx():
+        try:
+            out = model(inp, num_loops=num_loops)
+        except TypeError:
+            try:
+                out = model(input_ids=inp, use_cache=False)
+            except TypeError:
+                out = model(inp)
+    return out.logits if hasattr(out, "logits") else out
+
+
 @torch.inference_mode()
 def score_completion(
     model,
@@ -239,9 +265,14 @@ def score_completion(
     max_seq_len: int,
     num_loops: Optional[int],
     autocast_ctx,
+    chatml: bool = False,
 ) -> tuple[float, float]:
     """Return (sum_logprob, char_normalized_logprob) for completion given context."""
-    tok = _tokenize_completion(tokenizer, context, completion, max_seq_len)
+    eff_context = _format_chatml_context(context) if chatml else context
+    eff_completion = (
+        completion[1:] if (chatml and completion.startswith(" ")) else completion
+    )
+    tok = _tokenize_completion(tokenizer, eff_context, eff_completion, max_seq_len)
     if tok is None:
         return -1e9, -1e9
     inp_ids, tgt_slice, lo = tok
@@ -261,14 +292,12 @@ def score_completion(
         comp_h = out.final_hidden[0, lo:]
         token_lp = _score_hidden_chunks(comp_h, target_slice, tok_emb.weight, autocast_ctx)
     else:
-        with autocast_ctx():
-            out = model(inp, num_loops=num_loops)
-            logits = out.logits[0]  # (T, V)
+        logits = _forward_logits(model, inp, num_loops, autocast_ctx)[0]  # (T, V)
         log_probs = F.log_softmax(logits[lo:].float(), dim=-1)
         token_lp = log_probs.gather(-1, target_slice.unsqueeze(-1)).squeeze(-1)
 
     sum_lp = float(token_lp.sum().item())
-    norm_lp = sum_lp / max(1, len(completion))
+    norm_lp = sum_lp / _completion_char_len(completion)
     return sum_lp, norm_lp
 
 
@@ -285,6 +314,7 @@ def evaluate_task(
     batch_size: int = 64,
     max_tokens_per_batch: int = 16384,
     lm_head_chunk_size: int = 512,
+    chatml: bool = False,
 ) -> dict[str, float]:
     total = len(items)
     t0 = time.perf_counter()
@@ -298,22 +328,33 @@ def evaluate_task(
     for item_idx, item in enumerate(items):
         if task == "winogrande":
             prefix, suffix = item.context.split("<<<OPT>>>", 1)
-            comp_char_len = max(1, len(suffix))
+            comp_char_len = _completion_char_len(suffix)
+            eff_suffix = suffix[1:] if (chatml and suffix.startswith(" ")) else suffix
             for choice_idx, opt in enumerate(item.choices):
-                tok = _tokenize_completion(tokenizer, prefix + opt, suffix, max_seq_len)
+                wg_ctx = _format_chatml_context(prefix + opt) if chatml else (prefix + opt)
+                tok = _tokenize_completion(tokenizer, wg_ctx, eff_suffix, max_seq_len)
                 if tok is not None:
                     inp_ids, tgt_slice, lo = tok
                     entries.append((item_idx, choice_idx, inp_ids, tgt_slice, lo, comp_char_len))
         else:
-            ctx_ids = tokenizer.encode(item.context, add_special_tokens=False)
+            eff_ctx = _format_chatml_context(item.context) if chatml else item.context
+            ctx_ids = tokenizer.encode(eff_ctx, add_special_tokens=False)
             for choice_idx, choice in enumerate(item.choices):
+                eff_choice = choice[1:] if (chatml and choice.startswith(" ")) else choice
                 tok = _tokenize_completion(
-                    tokenizer, item.context, choice, max_seq_len, ctx_ids=ctx_ids
+                    tokenizer, eff_ctx, eff_choice, max_seq_len, ctx_ids=ctx_ids
                 )
                 if tok is not None:
                     inp_ids, tgt_slice, lo = tok
                     entries.append(
-                        (item_idx, choice_idx, inp_ids, tgt_slice, lo, max(1, len(choice)))
+                        (
+                            item_idx,
+                            choice_idx,
+                            inp_ids,
+                            tgt_slice,
+                            lo,
+                            _completion_char_len(choice),
+                        )
                     )
 
     # Sort by sequence length ascending so batched sequences have minimal right-padding.
@@ -376,9 +417,7 @@ def evaluate_task(
                 comp_h, tgts_dev, tok_emb.weight, autocast_ctx, chunk_size=lm_head_chunk_size
             )
         else:
-            with autocast_ctx():
-                out = model(inp_dev, num_loops=num_loops)
-            logits_b = out.logits
+            logits_b = _forward_logits(model, inp_dev, num_loops, autocast_ctx)
             comp_logits = torch.cat(
                 [logits_b[b, lo : len(inp_ids)] for b, (_, _, inp_ids, _, lo, _) in enumerate(batch)],
                 dim=0,
@@ -428,9 +467,56 @@ def load_model_from_checkpoint(
     return model, cfg
 
 
+def load_hf_model(
+    model_name: str,
+    device: torch.device,
+    amp_dtype: torch.dtype,
+    trust_remote_code: bool = False,
+) -> tuple[torch.nn.Module, object, int, dict[str, int]]:
+    """Load a HuggingFace CausalLM (e.g. google/gemma-3-270m-it) for in-house parity eval."""
+    from transformers import AutoModelForCausalLM, AutoTokenizer
+
+    tokenizer = AutoTokenizer.from_pretrained(model_name, trust_remote_code=trust_remote_code)
+    load_dtype = amp_dtype if device.type == "cuda" else torch.float32
+    model = AutoModelForCausalLM.from_pretrained(
+        model_name,
+        torch_dtype=load_dtype,
+        trust_remote_code=trust_remote_code,
+    )
+    model.to(device)
+    model.eval()
+    cfg = getattr(model, "config", None)
+    text_cfg = getattr(cfg, "text_config", cfg) if cfg is not None else None
+    max_seq_len = int(getattr(text_cfg, "max_position_embeddings", 2048) or 2048)
+    max_seq_len = min(max_seq_len, 4096)
+    total_params = sum(p.numel() for p in model.parameters())
+    param_counts = {
+        "total_params": total_params,
+        "backbone_params": total_params,
+        "engram_params": 0,
+    }
+    return model, tokenizer, max_seq_len, param_counts
+
+
 def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
-    p = argparse.ArgumentParser(description="0-shot MC evaluator for 50M models")
+    p = argparse.ArgumentParser(description="0-shot MC evaluator for 50M models and HF baselines")
     p.add_argument("--checkpoint", type=str, default="", help="Path to .pt checkpoint from train.py")
+    p.add_argument(
+        "--hf-model",
+        type=str,
+        default="",
+        help="Optional HuggingFace CausalLM repo/path (e.g. google/gemma-3-270m-it) for parity eval",
+    )
+    p.add_argument(
+        "--chatml",
+        action="store_true",
+        help="Diagnostic mode: wrap prompts in ChatML user/assistant turn format",
+    )
+    p.add_argument(
+        "--trust-remote-code",
+        action="store_true",
+        help="Pass trust_remote_code=True when loading --hf-model",
+    )
     p.add_argument(
         "--variant",
         type=str,
@@ -495,9 +581,21 @@ def main(argv: Optional[list[str]] = None) -> dict:
         else nullcontext
     )
 
-    if args.checkpoint:
+    if args.hf_model:
+        model, tokenizer, max_seq_len, param_counts = load_hf_model(
+            args.hf_model, device, amp_dtype, trust_remote_code=args.trust_remote_code
+        )
+        variant_name = args.hf_model
+        effective_loops = 1
+        num_loops = None
+    elif args.checkpoint:
         model, cfg = load_model_from_checkpoint(Path(args.checkpoint), device)
         tokenizer = load_qwen_tokenizer(cfg.tokenizer_name)
+        max_seq_len = cfg.max_seq_len
+        param_counts = count_parameters(model)
+        variant_name = cfg.variant
+        num_loops = args.num_loops if args.num_loops > 0 else None
+        effective_loops = num_loops or (cfg.default_num_loops if cfg.is_looped else 1)
     else:
         cfg = get_preset_config(args.variant)
         tokenizer = load_qwen_tokenizer(cfg.tokenizer_name)
@@ -510,13 +608,17 @@ def main(argv: Optional[list[str]] = None) -> dict:
             )
         model = build_model(cfg, canon_table=canon_table, load_canon_from_tokenizer=False)
         model.to(device).eval()
-    num_loops = args.num_loops if args.num_loops > 0 else None
+        max_seq_len = cfg.max_seq_len
+        param_counts = count_parameters(model)
+        variant_name = cfg.variant
+        num_loops = args.num_loops if args.num_loops > 0 else None
+        effective_loops = num_loops or (cfg.default_num_loops if cfg.is_looped else 1)
+
     tasks = [t.strip() for t in args.tasks.split(",") if t.strip()]
     limit = args.limit if args.limit > 0 else None
 
-    param_counts = count_parameters(model)
     print(
-        f"[eval_mc] variant={cfg.variant} num_loops={num_loops or cfg.default_num_loops} "
+        f"[eval_mc] variant={variant_name} num_loops={effective_loops} chatml={args.chatml} "
         f"backbone={param_counts['backbone_params']/1e6:.2f}M "
         f"engram={param_counts['engram_params']/1e6:.2f}M device={device}",
         flush=True,
@@ -532,11 +634,12 @@ def main(argv: Optional[list[str]] = None) -> dict:
             task,
             items,
             device,
-            cfg.max_seq_len,
+            max_seq_len,
             num_loops,
             autocast_ctx,
             batch_size=args.batch_size,
             max_tokens_per_batch=args.max_tokens_per_batch,
+            chatml=args.chatml,
         )
         results.append(res)
         print(
@@ -553,9 +656,11 @@ def main(argv: Optional[list[str]] = None) -> dict:
     )
 
     summary = {
-        "variant": cfg.variant,
+        "variant": variant_name,
         "checkpoint": args.checkpoint or None,
-        "num_loops": num_loops or (cfg.default_num_loops if cfg.is_looped else 1),
+        "hf_model": args.hf_model or None,
+        "chatml": bool(args.chatml),
+        "num_loops": effective_loops,
         "param_counts": param_counts,
         "tasks": results,
         "mean_acc": mean_acc,

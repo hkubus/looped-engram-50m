@@ -27,12 +27,13 @@ from typing import Any, Optional
 
 import torch
 import torch.nn as nn
+import torch.nn.functional as F
 
 from config import ModelConfig, QWEN_TOKENIZER_NAME, get_preset_config
 from data import BinShardStream, CUDAStreamPrefetcher, parse_source_weights
 from fp8_utils import apply_fp8_training
 from logit_shards import OfflineLogitShardDataset
-from losses import chunked_topk_kd_loss
+from losses import chunked_linear_cross_entropy, chunked_topk_kd_loss
 from model import build_model, count_parameters, resolve_loop_range
 from optim import build_optimizer, load_optimizer_state_compat
 from tokenizer_utils import load_qwen_tokenizer
@@ -832,12 +833,93 @@ def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
 
     # KD hyperparameters
     p.add_argument("--top-k", type=int, default=64)
-    p.add_argument("--temperature", type=float, default=2.0)
+    p.add_argument(
+        "--temperature",
+        type=float,
+        default=None,
+        help="KD softmax temperature (defaults to 1.0 for --teacher-logits-dir offline shards, else 2.0)",
+    )
     p.add_argument("--alpha", type=float, default=0.7, help="Weight on KL loss; (1-alpha) on CE")
     p.add_argument(
+        "--alpha-end",
+        type=float,
+        default=-1.0,
+        help="Optional end alpha for linear annealing across training (<0 disables annealing)",
+    )
+    p.add_argument(
+        "--tail-bucket",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Include exact residual tail bucket instead of renormalizing top-K at T=1.0 (default: True)",
+    )
+    p.add_argument(
+        "--kl-mode",
+        type=str,
+        default="forward",
+        choices=["forward", "skew"],
+        help="KD divergence: 'forward' (standard KL) or 'skew' (DistiLLM alpha-skew KL)",
+    )
+    p.add_argument(
+        "--skew-alpha",
+        type=float,
+        default=0.5,
+        help="Mixing weight lambda in [0, 1) for DistiLLM --kl-mode skew (default: 0.5)",
+    )
+    p.add_argument(
+        "--kd-backend",
+        type=str,
+        default="auto",
+        choices=["auto", "triton", "chunked"],
+        help="Linear-TopK-KD backend ('auto' uses fused Triton kernel on CUDA)",
+    )
+    p.add_argument(
         "--final-exit-only",
+        dest="final_exit_only",
         action="store_true",
-        help="Apply KD only to final loop exit instead of all loop exits",
+        default=True,
+        help="Apply teacher KD only to final loop exit R (default: True)",
+    )
+    p.add_argument(
+        "--all-exits",
+        dest="final_exit_only",
+        action="store_false",
+        help="Opt-in legacy multi-exit teacher KD across all loop exits",
+    )
+    p.add_argument(
+        "--self-distill-weight",
+        type=float,
+        default=0.0,
+        help="Weight on stop-grad self-distillation from exit R to intermediate exits r < R (default: 0.0)",
+    )
+    p.add_argument(
+        "--self-distill-temp",
+        type=float,
+        default=1.0,
+        help="Temperature for stop-grad self-distillation (default: 1.0)",
+    )
+    p.add_argument(
+        "--self-distill-top-k",
+        type=int,
+        default=16,
+        help="Top-K logits for chunked stop-grad self-distillation (default: 16)",
+    )
+    p.add_argument(
+        "--margin-rank-weight",
+        type=float,
+        default=0.0,
+        help="Weight on detached monotonic margin-rank loss relu(m - (s_R - stop_grad(s_r))) (default: 0.0)",
+    )
+    p.add_argument(
+        "--margin-rank-margin",
+        type=float,
+        default=0.05,
+        help="Margin m (nats) for monotonic margin-rank loss (default: 0.05)",
+    )
+    p.add_argument(
+        "--engram-dropout",
+        type=float,
+        default=None,
+        help="Override checkpoint engram_dropout (e.g. 0.05 for KD; omit to keep checkpoint config)",
     )
     p.add_argument(
         "--min-loops",
@@ -957,7 +1039,50 @@ def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
     p.add_argument("--backup-dir", type=str, default="")
     p.add_argument("--backup-url", type=str, default="")
     p.add_argument("--small-engram-for-test", action="store_true")
-    return p.parse_args(argv)
+    args = p.parse_args(argv)
+    if args.temperature is None:
+        args.temperature = 1.0 if str(args.teacher_logits_dir or "").strip() else 2.0
+    return args
+
+
+@torch.no_grad()
+def _extract_student_topk_logprobs(
+    hidden_emb: torch.Tensor,
+    weight: torch.Tensor,
+    top_k: int,
+    chunk_size: int = 1024,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Chunked stop-grad top-K full-vocab logprobs from final exit hidden states."""
+    orig_shape = hidden_emb.shape[:-1]
+    x = hidden_emb.detach().reshape(-1, hidden_emb.shape[-1])
+    w = weight.detach()
+    N = x.shape[0]
+    V = w.shape[0]
+    k_eff = min(int(top_k), V)
+    cs = max(1, int(chunk_size) if chunk_size > 0 else max(1, N))
+
+    out_idx = torch.empty((N, k_eff), dtype=torch.long, device=x.device)
+    out_lp = torch.empty((N, k_eff), dtype=torch.float32, device=x.device)
+    with torch.amp.autocast(device_type=x.device.type, enabled=False):
+        w_f = w.float()
+        for start in range(0, N, cs):
+            end = min(start + cs, N)
+            logits_c = F.linear(x[start:end].float(), w_f)
+            lse_c = torch.logsumexp(logits_c, dim=-1, keepdim=True)
+            vals_c, idx_c = torch.topk(logits_c, k=k_eff, dim=-1)
+            out_idx[start:end] = idx_c
+            out_lp[start:end] = vals_c - lse_c
+    return out_idx.view(*orig_shape, k_eff), out_lp.view(*orig_shape, k_eff)
+
+
+def _compute_step_alpha(alpha_start: float, alpha_end: float, step: int, total_steps: int) -> float:
+    """Linearly anneal KD alpha from alpha_start (step 1) to alpha_end (total_steps) when alpha_end >= 0."""
+    if alpha_end < 0.0:
+        return float(alpha_start)
+    if total_steps <= 1:
+        return float(alpha_end)
+    frac = min(1.0, max(0.0, float(step - 1) / float(total_steps - 1)))
+    return float(alpha_start) + frac * (float(alpha_end) - float(alpha_start))
 
 
 def train_kd(
@@ -966,11 +1091,36 @@ def train_kd(
     student_overrides: Optional[dict[str, Any]] = None,
     tokenizer=None,
 ) -> dict[str, Any]:
-    """Run Stage 2 online logit KD training loop."""
+    """Run Stage 2 online/offline logit KD training loop."""
+    if args.temperature is None:
+        args.temperature = 1.0 if str(getattr(args, "teacher_logits_dir", "") or "").strip() else 2.0
     if args.temperature <= 0.0:
         raise ValueError(f"temperature must be > 0, got {args.temperature}")
     if not (0.0 <= args.alpha <= 1.0):
         raise ValueError(f"alpha must be in [0, 1], got {args.alpha}")
+    alpha_end = float(getattr(args, "alpha_end", -1.0))
+    if alpha_end >= 0.0 and not (0.0 <= alpha_end <= 1.0):
+        raise ValueError(f"alpha_end must be in [0, 1] (or <0 to disable), got {alpha_end}")
+    kl_mode = str(getattr(args, "kl_mode", "forward"))
+    if kl_mode not in ("forward", "skew"):
+        raise ValueError(f"kl_mode must be 'forward' or 'skew', got {kl_mode!r}")
+    skew_alpha = float(getattr(args, "skew_alpha", 0.5))
+    if not (0.0 <= skew_alpha < 1.0):
+        raise ValueError(f"skew_alpha must be in [0, 1), got {skew_alpha}")
+    use_tail_bucket = bool(getattr(args, "tail_bucket", True))
+    kd_backend = str(getattr(args, "kd_backend", "auto"))
+    self_distill_weight = float(getattr(args, "self_distill_weight", 0.0))
+    self_distill_temp = float(getattr(args, "self_distill_temp", 1.0))
+    self_distill_top_k = int(getattr(args, "self_distill_top_k", 16))
+    margin_rank_weight = float(getattr(args, "margin_rank_weight", 0.0))
+    margin_rank_margin = float(getattr(args, "margin_rank_margin", 0.05))
+    engram_dropout_override = getattr(args, "engram_dropout", None)
+    if self_distill_weight < 0.0 or margin_rank_weight < 0.0:
+        raise ValueError("self_distill_weight and margin_rank_weight must be >= 0")
+    if self_distill_temp <= 0.0:
+        raise ValueError(f"self_distill_temp must be > 0, got {self_distill_temp}")
+    if engram_dropout_override is not None and not (0.0 <= float(engram_dropout_override) < 1.0):
+        raise ValueError(f"engram_dropout must be in [0, 1), got {engram_dropout_override}")
     if args.top_k <= 0:
         raise ValueError(f"top_k must be > 0, got {args.top_k}")
     if args.seq_len <= 0 or args.batch_size <= 0 or args.grad_accum <= 0:
@@ -1022,6 +1172,8 @@ def train_kd(
         cfg.ce_backend = args.ce_backend
         cfg.sdpa_backend = args.sdpa_backend
         cfg.use_fused_ops = not args.no_fused_ops
+        if engram_dropout_override is not None:
+            cfg.engram_dropout = float(engram_dropout_override)
         student = build_model(cfg, load_canon_from_tokenizer=False)
         student.load_state_dict(dict(resume_payload["model_state_dict"]), strict=True)
     elif args.student_ckpt:
@@ -1031,6 +1183,8 @@ def train_kd(
         cfg.ce_backend = args.ce_backend
         cfg.sdpa_backend = args.sdpa_backend
         cfg.use_fused_ops = not args.no_fused_ops
+        if engram_dropout_override is not None:
+            cfg.engram_dropout = float(engram_dropout_override)
         student = build_model(cfg, load_canon_from_tokenizer=False)
         student.load_state_dict(dict(ckpt_payload["model_state_dict"]), strict=True)
     else:
@@ -1045,6 +1199,8 @@ def train_kd(
             ov["engram_3gram_primes"] = (2003, 2011, 2017, 2027)
         if student_overrides:
             ov.update(student_overrides)
+        if engram_dropout_override is not None:
+            ov["engram_dropout"] = float(engram_dropout_override)
         cfg = get_preset_config(args.variant, **ov)
         student = build_model(
             cfg, load_canon_from_tokenizer=(not args.synthetic and tokenizer is None)
@@ -1340,7 +1496,12 @@ def train_kd(
         teacher_desc = args.teacher
     print(
         f"[kd] variant={cfg.variant} teacher={teacher_desc} top_k={args.top_k} "
-        f"T={args.temperature} alpha={args.alpha} loops={loop_min}..{loop_max} "
+        f"T={args.temperature} alpha={args.alpha}"
+        f"{f'->{alpha_end}' if alpha_end >= 0.0 else ''} "
+        f"tail_bucket={use_tail_bucket} kl_mode={kl_mode} "
+        f"final_exit_only={args.final_exit_only} "
+        f"self_distill={self_distill_weight} margin_rank={margin_rank_weight} "
+        f"engram_dropout={cfg.engram_dropout} loops={loop_min}..{loop_max} "
         f"max_trained_loops={cfg.max_trained_loops} teacher_chunked={teacher_chunked} "
         f"teacher_cs={teacher_chunk_size} steps={start_step}->{total_steps} "
         f"device={device}",
@@ -1378,8 +1539,11 @@ def train_kd(
             else:
                 step_num_loops = None
 
+            step_alpha = _compute_step_alpha(args.alpha, alpha_end, step, total_steps)
+
             for _ in range(args.grad_accum):
                 kl_mask: Optional[torch.Tensor] = None
+                teacher_logZ: Optional[torch.Tensor] = None
                 if offline_logits_mode:
                     x, y, topk_idx, topk_logits, kl_mask = prefetcher.next_batch()
                 else:
@@ -1390,13 +1554,24 @@ def train_kd(
                         )
                     else:
                         assert teacher is not None
-                        topk_idx, topk_logits = extract_teacher_topk(
-                            teacher,
-                            x,
-                            top_k=args.top_k,
-                            chunk_size=teacher_chunk_size,
-                            autocast_ctx=teacher_autocast_ctx,
-                        )
+                        need_lse = use_tail_bucket and float(args.temperature) == 1.0
+                        if need_lse:
+                            topk_idx, topk_logits, teacher_logZ = extract_teacher_topk(
+                                teacher,
+                                x,
+                                top_k=args.top_k,
+                                chunk_size=teacher_chunk_size,
+                                autocast_ctx=teacher_autocast_ctx,
+                                return_logsumexp=True,
+                            )
+                        else:
+                            topk_idx, topk_logits = extract_teacher_topk(
+                                teacher,
+                                x,
+                                top_k=args.top_k,
+                                chunk_size=teacher_chunk_size,
+                                autocast_ctx=teacher_autocast_ctx,
+                            )
 
                 if use_inductor_cudagraphs:
                     torch.compiler.cudagraph_mark_step_begin()
@@ -1422,7 +1597,8 @@ def train_kd(
                     step_total = None
                     step_kl = torch.zeros((), dtype=torch.float32, device=device)
                     step_ce = torch.zeros((), dtype=torch.float32, device=device)
-                    for h_emb_r, w_r in zip(exits_to_use, weights):
+                    final_ce_for_margin: Optional[torch.Tensor] = None
+                    for idx_e, (h_emb_r, w_r) in enumerate(zip(exits_to_use, weights)):
                         tot_r, kl_r, ce_r = chunked_topk_kd_loss(
                             h_emb_r,
                             raw_student.tok_emb.weight,
@@ -1430,15 +1606,76 @@ def train_kd(
                             topk_logits,
                             targets=y,
                             temperature=args.temperature,
-                            alpha=args.alpha,
+                            alpha=step_alpha,
                             chunk_size=args.ce_chunk_size,
                             kl_mask=kl_mask,
+                            tail_bucket=use_tail_bucket,
+                            teacher_logZ=teacher_logZ,
+                            kl_mode=kl_mode,
+                            skew_alpha=skew_alpha,
+                            backend=kd_backend,
                         )
+                        if idx_e == len(exits_to_use) - 1:
+                            final_ce_for_margin = ce_r
                         step_total = (w_r * tot_r) if step_total is None else (step_total + w_r * tot_r)
                         step_kl.add_(kl_r.detach().float(), alpha=w_r)
                         step_ce.add_(ce_r.detach().float(), alpha=w_r)
 
                     assert step_total is not None
+
+                    # B4: optional stop-grad self-distillation from exit R to intermediate exits r < R
+                    if self_distill_weight > 0.0 and len(h_exits) > 1:
+                        self_idx, self_lp = _extract_student_topk_logprobs(
+                            h_exits[-1],
+                            raw_student.tok_emb.weight,
+                            top_k=self_distill_top_k,
+                            chunk_size=args.ce_chunk_size,
+                        )
+                        n_early = len(h_exits) - 1
+                        sd_sum = torch.zeros((), dtype=torch.float32, device=device)
+                        for h_emb_early in h_exits[:-1]:
+                            _, sd_kl_r, _ = chunked_topk_kd_loss(
+                                h_emb_early,
+                                raw_student.tok_emb.weight,
+                                self_idx,
+                                self_lp,
+                                targets=y,
+                                temperature=self_distill_temp,
+                                alpha=1.0,
+                                chunk_size=args.ce_chunk_size,
+                                tail_bucket=(self_distill_temp == 1.0),
+                                backend=kd_backend,
+                            )
+                            sd_sum = sd_sum + sd_kl_r
+                        step_total = step_total + self_distill_weight * (sd_sum / float(n_early))
+
+                    # B4: optional detached monotonic margin-rank loss relu(m - (s_R - stop_grad(s_r)))
+                    # where s_r = -ce_r, so m - (s_R - stop_grad(s_r)) = m + ce_R - stop_grad(ce_r).
+                    if margin_rank_weight > 0.0 and len(h_exits) > 1:
+                        if final_ce_for_margin is None or step_alpha >= 1.0:
+                            ce_R = chunked_linear_cross_entropy(
+                                h_exits[-1],
+                                raw_student.tok_emb.weight,
+                                y,
+                                chunk_size=args.ce_chunk_size,
+                                backend=args.ce_backend,
+                            )
+                        else:
+                            ce_R = final_ce_for_margin
+                        n_early = len(h_exits) - 1
+                        mr_sum = torch.zeros((), dtype=torch.float32, device=device)
+                        for h_emb_early in h_exits[:-1]:
+                            with torch.no_grad():
+                                ce_r_det = chunked_linear_cross_entropy(
+                                    h_emb_early.detach(),
+                                    raw_student.tok_emb.weight.detach(),
+                                    y,
+                                    chunk_size=args.ce_chunk_size,
+                                    backend=args.ce_backend,
+                                )
+                            mr_sum = mr_sum + F.relu(margin_rank_margin + ce_R - ce_r_det)
+                        step_total = step_total + margin_rank_weight * (mr_sum / float(n_early))
+
                     loss_scaled = step_total * inv_grad_accum
 
                 if scaler.is_enabled():
