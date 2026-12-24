@@ -29,6 +29,11 @@ from eval_reasoning import (
     format_task_prompt,
     normalize_number,
 )
+from reasoning_tasks import (
+    ContaminationFilter,
+    SYNTHETIC_TASK_FAMILIES,
+    generate_verifiable_example,
+)
 from tokenizer_utils import load_qwen_tokenizer
 
 
@@ -76,8 +81,9 @@ def format_gsm8k_row(
     row: dict[str, Any],
     tokenizer,
     min_think_tokens: int = 15,
-    max_think_tokens: int = 150,
+    max_think_tokens: int = 1024,
     include_format_hint: bool = True,
+    contamination_filter: Optional[ContaminationFilter] = None,
 ) -> Optional[tuple[dict[str, Any], int, int]]:
     """Format one `openai/gsm8k` row into `<think>...</think>\\n#### <num>`."""
     q = _clean_text(row.get("question"))
@@ -85,6 +91,8 @@ def format_gsm8k_row(
     if not q or not raw_a or "####" not in raw_a:
         return None
     if _has_forbidden_tokens(q) or _has_forbidden_tokens(raw_a):
+        return None
+    if contamination_filter is not None and contamination_filter.is_contaminated(q):
         return None
 
     idx = raw_a.rfind("####")
@@ -117,8 +125,9 @@ def format_metamath_row(
     row: dict[str, Any],
     tokenizer,
     min_think_tokens: int = 15,
-    max_think_tokens: int = 150,
+    max_think_tokens: int = 1024,
     include_format_hint: bool = True,
+    contamination_filter: Optional[ContaminationFilter] = None,
 ) -> Optional[tuple[dict[str, Any], int, int]]:
     """Format one `meta-math/MetaMathQA` row into `<think>...</think>\\n#### <num>`."""
     q = _clean_text(row.get("query"))
@@ -126,6 +135,8 @@ def format_metamath_row(
     if not q or not resp:
         return None
     if _has_forbidden_tokens(q) or _has_forbidden_tokens(resp):
+        return None
+    if contamination_filter is not None and contamination_filter.is_contaminated(q):
         return None
 
     matches = list(_META_ANS_RE.finditer(resp))
@@ -166,8 +177,9 @@ def format_orca_math_row(
     row: dict[str, Any],
     tokenizer,
     min_think_tokens: int = 15,
-    max_think_tokens: int = 150,
+    max_think_tokens: int = 1024,
     include_format_hint: bool = True,
+    contamination_filter: Optional[ContaminationFilter] = None,
 ) -> Optional[tuple[dict[str, Any], int, int]]:
     """Format one `microsoft/orca-math-word-problems-200k` row into `<think>...</think>\\n#### <num>`."""
     q = _clean_text(row.get("question"))
@@ -177,6 +189,8 @@ def format_orca_math_row(
     if _has_forbidden_tokens(q) or _has_forbidden_tokens(raw_a):
         return None
     if "<think>" in raw_a.lower() or "</think>" in raw_a.lower():
+        return None
+    if contamination_filter is not None and contamination_filter.is_contaminated(q):
         return None
 
     ans = extract_numeric_answer(raw_a)
@@ -208,13 +222,61 @@ def format_orca_math_row(
     return rec, think_toks, total_toks
 
 
+def format_svamp_row(
+    row: dict[str, Any],
+    tokenizer,
+    min_think_tokens: int = 10,
+    max_think_tokens: int = 1024,
+    include_format_hint: bool = True,
+    contamination_filter: Optional[ContaminationFilter] = None,
+) -> Optional[tuple[dict[str, Any], int, int]]:
+    """Format one `ChilleD/SVAMP` train row into `<think>...</think>\\n#### <num>`."""
+    q = _clean_text(row.get("question_concat"))
+    if not q:
+        body = _clean_text(row.get("Body"))
+        ques = _clean_text(row.get("Question"))
+        q = f"{body} {ques}".strip()
+    eq = _clean_text(row.get("Equation"))
+    ans = normalize_number(_clean_text(row.get("Answer")))
+    if not q or not eq or ans is None:
+        return None
+    if _has_forbidden_tokens(q) or _has_forbidden_tokens(eq):
+        return None
+    if contamination_filter is not None and contamination_filter.is_contaminated(q):
+        return None
+
+    steps = (
+        f"Identify the quantities in the problem and set up the equation.\n"
+        f"Equation: {eq} = {ans}.\n"
+        f"So the final answer is {ans}."
+    )
+    think_toks = count_tokens(tokenizer, steps)
+    if think_toks < min_think_tokens or think_toks > max_think_tokens:
+        return None
+
+    user_prompt = format_task_prompt("svamp", q) if include_format_hint else q
+    assistant_text = format_think_response(steps, f"#### {ans}")
+    total_toks = count_tokens(tokenizer, user_prompt) + count_tokens(tokenizer, assistant_text) + 12
+
+    rec = {
+        "messages": [
+            {"role": "user", "content": user_prompt},
+            {"role": "assistant", "content": assistant_text},
+        ],
+        "source": "svamp_train",
+        "has_think": True,
+    }
+    return rec, think_toks, total_toks
+
+
 def format_sciq_row(
     row: dict[str, Any],
     tokenizer,
     rng: random.Random,
     min_think_tokens: int = 15,
-    max_think_tokens: int = 150,
+    max_think_tokens: int = 1024,
     num_options: int = 3,
+    contamination_filter: Optional[ContaminationFilter] = None,
 ) -> Optional[tuple[dict[str, Any], int, int]]:
     """Format one `allenai/sciq` row as 3-way (BBH-aligned, default) or 4-way MC reasoning."""
     if num_options not in (3, 4):
@@ -234,6 +296,8 @@ def format_sciq_row(
     if any(_has_forbidden_tokens(s) for s in (q, support, correct, *distractors)):
         return None
     if "<think>" in support.lower() or "</think>" in support.lower():
+        return None
+    if contamination_filter is not None and contamination_filter.is_contaminated(q):
         return None
 
     think_toks = count_tokens(tokenizer, support)
@@ -435,6 +499,7 @@ def _iter_gsm8k(
     min_think_tokens: int,
     max_think_tokens: int,
     seed: int,
+    contamination_filter: Optional[ContaminationFilter] = None,
 ) -> Iterator[tuple[dict[str, Any], int, int]]:
     from datasets import load_dataset
 
@@ -450,6 +515,7 @@ def _iter_gsm8k(
             min_think_tokens=min_think_tokens,
             max_think_tokens=max_think_tokens,
             include_format_hint=True,
+            contamination_filter=contamination_filter,
         )
         if item is None:
             continue
@@ -459,12 +525,82 @@ def _iter_gsm8k(
             break
 
 
+def _iter_svamp_train(
+    tokenizer,
+    limit: int,
+    min_think_tokens: int,
+    max_think_tokens: int,
+    seed: int,
+    contamination_filter: Optional[ContaminationFilter] = None,
+) -> Iterator[tuple[dict[str, Any], int, int]]:
+    from datasets import load_dataset
+
+    if limit <= 0:
+        return
+    ds = load_dataset("ChilleD/SVAMP", split="train", streaming=True)
+    ds = ds.shuffle(seed=seed, buffer_size=1000)
+    emitted = 0
+    for row in ds:
+        item = format_svamp_row(
+            row,
+            tokenizer,
+            min_think_tokens=min(min_think_tokens, 10),
+            max_think_tokens=max_think_tokens,
+            include_format_hint=True,
+            contamination_filter=contamination_filter,
+        )
+        if item is None:
+            continue
+        yield item
+        emitted += 1
+        if emitted >= limit:
+            break
+
+
+def _iter_synthetic_reasoning(
+    tokenizer,
+    limit: int,
+    min_think_tokens: int,
+    max_think_tokens: int,
+    seed: int,
+    contamination_filter: Optional[ContaminationFilter] = None,
+    families: tuple[str, ...] = SYNTHETIC_TASK_FAMILIES,
+) -> Iterator[tuple[dict[str, Any], int, int]]:
+    """Yield verified, contamination-free synthetic CoT traces across all reasoning families."""
+    if limit <= 0:
+        return
+    rng = random.Random(seed + 777)
+    emitted = 0
+    attempts = 0
+    max_attempts = max(limit * 6, 1000)
+    while emitted < limit and attempts < max_attempts:
+        attempts += 1
+        fam = families[emitted % len(families)]
+        ex = generate_verifiable_example(
+            rng,
+            family=fam,
+            contamination_filter=contamination_filter,
+        )
+        rec = ex.to_sft_record(source_prefix="synth")
+        think_toks = count_tokens(tokenizer, ex.think)
+        if think_toks < min(min_think_tokens, 10) or think_toks > max_think_tokens:
+            continue
+        tot_toks = (
+            count_tokens(tokenizer, rec["messages"][0]["content"])
+            + count_tokens(tokenizer, rec["messages"][1]["content"])
+            + 12
+        )
+        yield rec, think_toks, tot_toks
+        emitted += 1
+
+
 def _iter_metamath(
     tokenizer,
     limit: int,
     min_think_tokens: int,
     max_think_tokens: int,
     seed: int,
+    contamination_filter: Optional[ContaminationFilter] = None,
 ) -> Iterator[tuple[dict[str, Any], int, int]]:
     from datasets import load_dataset
 
@@ -480,6 +616,7 @@ def _iter_metamath(
             min_think_tokens=min_think_tokens,
             max_think_tokens=max_think_tokens,
             include_format_hint=True,
+            contamination_filter=contamination_filter,
         )
         if item is None:
             continue
@@ -495,6 +632,7 @@ def _iter_orca_math(
     min_think_tokens: int,
     max_think_tokens: int,
     seed: int,
+    contamination_filter: Optional[ContaminationFilter] = None,
 ) -> Iterator[tuple[dict[str, Any], int, int]]:
     from datasets import load_dataset
 
@@ -510,6 +648,7 @@ def _iter_orca_math(
             min_think_tokens=min_think_tokens,
             max_think_tokens=max_think_tokens,
             include_format_hint=True,
+            contamination_filter=contamination_filter,
         )
         if item is None:
             continue
@@ -526,6 +665,7 @@ def _iter_sciq(
     max_think_tokens: int,
     seed: int,
     num_options: int = 3,
+    contamination_filter: Optional[ContaminationFilter] = None,
 ) -> Iterator[tuple[dict[str, Any], int, int]]:
     from datasets import load_dataset
 
@@ -543,6 +683,7 @@ def _iter_sciq(
             min_think_tokens=min_think_tokens,
             max_think_tokens=max_think_tokens,
             num_options=num_options,
+            contamination_filter=contamination_filter,
         )
         if item is None:
             continue
@@ -657,159 +798,247 @@ def build_sft_reasoning_dataset(
     smoltalk_ratio: float = 0.25,
     mc_replay_ratio: float = 0.15,
     pretrain_replay_ratio: float = 0.10,
+    synth_reasoning_frac: float = 0.35,
     sciq_num_options: int = 3,
     min_think_tokens: int = 15,
-    max_think_tokens: int = 150,
+    max_think_tokens: int = 1024,
     max_chat_tokens: int = 1024,
     max_chat_assistant_tokens: int = 512,
     max_pretrain_tokens: int = 512,
     shuffle_buffer_size: int = 2000,
     seed: int = 42,
+    eval_cache_dir: str = "",
+    contamination_filter: Optional[ContaminationFilter] = None,
+    offline_synth_only: bool = False,
     tokenizer=None,
 ) -> dict[str, Any]:
-    """Stream, filter, interleave, and write the curated Stage 3 SFT JSONL mix.
+    """Stream, filter, interleave, and write the curated Stage 3 SFT v2 JSONL mix.
 
-    Default mix (B5): 50% reasoning + 25% SmolTalk + 15% raw MC completion replay
-    + 10% FineWeb-Edu pretraining replay.
+    Default mix (B5 + SFT v2):
+      - 50% reasoning (35% verified synthetic arithmetic/word_math/bool_logic/navigation/
+        object_tracking + GSM8K train + SVAMP train + 3-option SciQ + MetaMathQA + Orca-Math,
+        supporting `<think>` budgets up to 1024 tokens with zero eval contamination)
+      - 25% SmolTalk general chat
+      - 15% raw MC completion replay
+      - 10% FineWeb-Edu pretraining replay
     """
     if tokenizer is None:
         tokenizer = load_qwen_tokenizer()
 
-    ratios = [
-        max(0.0, float(reasoning_ratio)),
-        max(0.0, float(smoltalk_ratio)),
-        max(0.0, float(mc_replay_ratio)),
-        max(0.0, float(pretrain_replay_ratio)),
-    ]
-    ratio_sum = sum(ratios)
-    if ratio_sum <= 0.0:
-        raise ValueError("Sum of dataset mix ratios must be > 0")
-    ratios = [r / ratio_sum for r in ratios]
+    if contamination_filter is None and eval_cache_dir:
+        contamination_filter = ContaminationFilter()
+        loaded_eval = contamination_filter.load_eval_cache_dir(eval_cache_dir)
+        print(
+            f"[prepare_sft] loaded {loaded_eval:,d} eval prompts from {eval_cache_dir} "
+            f"for zero-contamination filtering",
+            flush=True,
+        )
 
-    target_reasoning = int(round(total_examples * ratios[0]))
-    target_chat = int(round(total_examples * ratios[1]))
-    target_mc_replay = int(round(total_examples * ratios[2]))
-    target_pretrain_replay = max(0, total_examples - target_reasoning - target_chat - target_mc_replay)
-
-    # Reasoning quotas: take all passing gsm8k + sciq, split remainder across metamath & orca_math.
-    q_gsm8k = min(7_500, int(round(target_reasoning * 0.13)))
-    q_sciq = min(7_500, int(round(target_reasoning * 0.12)))
-    rem_reason = max(0, target_reasoning - q_gsm8k - q_sciq)
-    q_metamath = rem_reason // 2
-    q_orca = rem_reason - q_metamath
-    # Allow metamath / orca_math headroom so shortfalls in gsm8k/sciq are topped up to target_reasoning.
-    headroom = q_gsm8k + q_sciq
-
-    # General chat quotas across SmolTalk configs.
-    q_everyday = min(2_260, int(round(target_chat * 0.04)))
-    q_constraints = min(4_000, int(round(target_chat * 0.07)))
-    q_rewrite = min(4_000, int(round(target_chat * 0.07)))
-    q_summarize = min(4_000, int(round(target_chat * 0.07)))
-    rem_chat = max(0, target_chat - q_everyday - q_constraints - q_rewrite - q_summarize)
-    q_magpie = int(round(rem_chat * 0.75))
-    q_openhermes = max(0, rem_chat - q_magpie)
-
-    reasoning_iters: list[tuple[str, Iterator[tuple[dict[str, Any], int, int]]]] = [
-        ("gsm8k", _iter_gsm8k(tokenizer, q_gsm8k, min_think_tokens, max_think_tokens, seed + 1)),
-        (
-            "sciq",
-            _iter_sciq(
-                tokenizer,
-                q_sciq,
-                min_think_tokens,
-                max_think_tokens,
-                seed + 2,
-                num_options=sciq_num_options,
+    if offline_synth_only:
+        target_reasoning = int(total_examples)
+        target_chat = 0
+        target_mc_replay = 0
+        target_pretrain_replay = 0
+        ratios = [1.0, 0.0, 0.0, 0.0]
+        reasoning_iters: list[tuple[str, Iterator[tuple[dict[str, Any], int, int]]]] = [
+            (
+                "synth_reasoning",
+                _iter_synthetic_reasoning(
+                    tokenizer,
+                    target_reasoning,
+                    min_think_tokens,
+                    max_think_tokens,
+                    seed + 5,
+                    contamination_filter=contamination_filter,
+                ),
             ),
-        ),
-        (
-            "metamath",
-            _iter_metamath(
-                tokenizer, q_metamath + headroom, min_think_tokens, max_think_tokens, seed + 3
-            ),
-        ),
-        (
-            "orca_math",
-            _iter_orca_math(
-                tokenizer, q_orca + headroom, min_think_tokens, max_think_tokens, seed + 4
-            ),
-        ),
-    ]
+        ]
+        chat_iters: list[tuple[str, Iterator[tuple[dict[str, Any], int, int]]]] = []
+    else:
+        ratios = [
+            max(0.0, float(reasoning_ratio)),
+            max(0.0, float(smoltalk_ratio)),
+            max(0.0, float(mc_replay_ratio)),
+            max(0.0, float(pretrain_replay_ratio)),
+        ]
+        ratio_sum = sum(ratios)
+        if ratio_sum <= 0.0:
+            raise ValueError("Sum of dataset mix ratios must be > 0")
+        ratios = [r / ratio_sum for r in ratios]
 
-    chat_iters: list[tuple[str, Iterator[tuple[dict[str, Any], int, int]]]] = [
-        (
-            "smoltalk_everyday",
-            _iter_smoltalk_subset(
-                tokenizer,
-                "everyday-conversations",
+        target_reasoning = int(round(total_examples * ratios[0]))
+        target_chat = int(round(total_examples * ratios[1]))
+        target_mc_replay = int(round(total_examples * ratios[2]))
+        target_pretrain_replay = max(
+            0, total_examples - target_reasoning - target_chat - target_mc_replay
+        )
+
+        # Reasoning quotas: verified synthetic skill families + GSM8K/SVAMP/SciQ train + MetaMath/Orca.
+        synth_frac = min(1.0, max(0.0, float(synth_reasoning_frac)))
+        q_synth = int(round(target_reasoning * synth_frac))
+        hf_reason = max(0, target_reasoning - q_synth)
+        q_gsm8k = min(7_500, int(round(hf_reason * 0.18)))
+        q_svamp = min(700, int(round(hf_reason * 0.05)))
+        q_sciq = min(7_500, int(round(hf_reason * 0.15)))
+        rem_reason = max(0, hf_reason - q_gsm8k - q_svamp - q_sciq)
+        q_metamath = rem_reason // 2
+        q_orca = rem_reason - q_metamath
+        # Allow metamath / orca_math headroom so shortfalls in gsm8k/svamp/sciq are topped up.
+        headroom = q_gsm8k + q_svamp + q_sciq
+
+        # General chat quotas across SmolTalk configs.
+        q_everyday = min(2_260, int(round(target_chat * 0.04)))
+        q_constraints = min(4_000, int(round(target_chat * 0.07)))
+        q_rewrite = min(4_000, int(round(target_chat * 0.07)))
+        q_summarize = min(4_000, int(round(target_chat * 0.07)))
+        rem_chat = max(0, target_chat - q_everyday - q_constraints - q_rewrite - q_summarize)
+        q_magpie = int(round(rem_chat * 0.75))
+        q_openhermes = max(0, rem_chat - q_magpie)
+
+        reasoning_iters = [
+            (
+                "synth_reasoning",
+                _iter_synthetic_reasoning(
+                    tokenizer,
+                    q_synth,
+                    min_think_tokens,
+                    max_think_tokens,
+                    seed + 5,
+                    contamination_filter=contamination_filter,
+                ),
+            ),
+            (
+                "gsm8k",
+                _iter_gsm8k(
+                    tokenizer,
+                    q_gsm8k,
+                    min_think_tokens,
+                    max_think_tokens,
+                    seed + 1,
+                    contamination_filter=contamination_filter,
+                ),
+            ),
+            (
+                "svamp_train",
+                _iter_svamp_train(
+                    tokenizer,
+                    q_svamp,
+                    min_think_tokens,
+                    max_think_tokens,
+                    seed + 6,
+                    contamination_filter=contamination_filter,
+                ),
+            ),
+            (
+                "sciq",
+                _iter_sciq(
+                    tokenizer,
+                    q_sciq,
+                    min_think_tokens,
+                    max_think_tokens,
+                    seed + 2,
+                    num_options=sciq_num_options,
+                    contamination_filter=contamination_filter,
+                ),
+            ),
+            (
+                "metamath",
+                _iter_metamath(
+                    tokenizer,
+                    q_metamath + headroom,
+                    min_think_tokens,
+                    max_think_tokens,
+                    seed + 3,
+                    contamination_filter=contamination_filter,
+                ),
+            ),
+            (
+                "orca_math",
+                _iter_orca_math(
+                    tokenizer,
+                    q_orca + headroom,
+                    min_think_tokens,
+                    max_think_tokens,
+                    seed + 4,
+                    contamination_filter=contamination_filter,
+                ),
+            ),
+        ]
+
+        chat_iters = [
+            (
                 "smoltalk_everyday",
-                q_everyday,
-                max_chat_tokens,
-                max_chat_assistant_tokens,
-                seed + 11,
+                _iter_smoltalk_subset(
+                    tokenizer,
+                    "everyday-conversations",
+                    "smoltalk_everyday",
+                    q_everyday,
+                    max_chat_tokens,
+                    max_chat_assistant_tokens,
+                    seed + 11,
+                ),
             ),
-        ),
-        (
-            "smoltalk_constraints",
-            _iter_smoltalk_subset(
-                tokenizer,
-                "smol-constraints",
+            (
                 "smoltalk_constraints",
-                q_constraints,
-                max_chat_tokens,
-                max_chat_assistant_tokens,
-                seed + 12,
+                _iter_smoltalk_subset(
+                    tokenizer,
+                    "smol-constraints",
+                    "smoltalk_constraints",
+                    q_constraints,
+                    max_chat_tokens,
+                    max_chat_assistant_tokens,
+                    seed + 12,
+                ),
             ),
-        ),
-        (
-            "smoltalk_rewrite",
-            _iter_smoltalk_subset(
-                tokenizer,
-                "smol-rewrite",
+            (
                 "smoltalk_rewrite",
-                q_rewrite,
-                max_chat_tokens,
-                max_chat_assistant_tokens,
-                seed + 13,
+                _iter_smoltalk_subset(
+                    tokenizer,
+                    "smol-rewrite",
+                    "smoltalk_rewrite",
+                    q_rewrite,
+                    max_chat_tokens,
+                    max_chat_assistant_tokens,
+                    seed + 13,
+                ),
             ),
-        ),
-        (
-            "smoltalk_summarize",
-            _iter_smoltalk_subset(
-                tokenizer,
-                "smol-summarize",
+            (
                 "smoltalk_summarize",
-                q_summarize,
-                max_chat_tokens,
-                max_chat_assistant_tokens,
-                seed + 14,
+                _iter_smoltalk_subset(
+                    tokenizer,
+                    "smol-summarize",
+                    "smoltalk_summarize",
+                    q_summarize,
+                    max_chat_tokens,
+                    max_chat_assistant_tokens,
+                    seed + 14,
+                ),
             ),
-        ),
-        (
-            "smoltalk_magpie",
-            _iter_smoltalk_subset(
-                tokenizer,
-                "smol-magpie-ultra",
+            (
                 "smoltalk_magpie",
-                q_magpie + 5_000,
-                max_chat_tokens,
-                max_chat_assistant_tokens,
-                seed + 15,
+                _iter_smoltalk_subset(
+                    tokenizer,
+                    "smol-magpie-ultra",
+                    "smoltalk_magpie",
+                    q_magpie + 5_000,
+                    max_chat_tokens,
+                    max_chat_assistant_tokens,
+                    seed + 15,
+                ),
             ),
-        ),
-        (
-            "smoltalk_openhermes",
-            _iter_smoltalk_subset(
-                tokenizer,
-                "openhermes-100k",
+            (
                 "smoltalk_openhermes",
-                q_openhermes + 5_000,
-                max_chat_tokens,
-                max_chat_assistant_tokens,
-                seed + 16,
+                _iter_smoltalk_subset(
+                    tokenizer,
+                    "openhermes-100k",
+                    "smoltalk_openhermes",
+                    q_openhermes + 5_000,
+                    max_chat_tokens,
+                    max_chat_assistant_tokens,
+                    seed + 16,
+                ),
             ),
-        ),
-    ]
+        ]
 
     def _round_robin_pool(
         pool: list[tuple[str, Iterator[tuple[dict[str, Any], int, int]]]],
@@ -980,14 +1209,31 @@ def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
     p.add_argument("--smoltalk-ratio", type=float, default=0.25)
     p.add_argument("--mc-replay-ratio", type=float, default=0.15)
     p.add_argument("--pretrain-replay-ratio", type=float, default=0.10)
+    p.add_argument(
+        "--synth-reasoning-frac",
+        type=float,
+        default=0.35,
+        help="Fraction of the reasoning pool from verified synthetic arithmetic/word/bool/nav/track3 generators",
+    )
     p.add_argument("--sciq-num-options", type=int, default=3, choices=[3, 4])
     p.add_argument("--min-think-tokens", type=int, default=15)
-    p.add_argument("--max-think-tokens", type=int, default=150)
+    p.add_argument("--max-think-tokens", type=int, default=1024)
     p.add_argument("--max-chat-tokens", type=int, default=1024)
     p.add_argument("--max-chat-assistant-tokens", type=int, default=512)
     p.add_argument("--max-pretrain-tokens", type=int, default=512)
     p.add_argument("--shuffle-buffer", type=int, default=2000)
     p.add_argument("--seed", type=int, default=42)
+    p.add_argument(
+        "--eval-cache-dir",
+        type=str,
+        default="",
+        help="Optional eval_reasoning.py cache dir for strict zero-contamination filtering",
+    )
+    p.add_argument(
+        "--offline-synth-only",
+        action="store_true",
+        help="Generate 100% offline verified synthetic reasoning dataset without HF downloads",
+    )
     return p.parse_args(argv)
 
 
@@ -1000,6 +1246,7 @@ def main(argv: Optional[list[str]] = None) -> None:
         smoltalk_ratio=args.smoltalk_ratio,
         mc_replay_ratio=args.mc_replay_ratio,
         pretrain_replay_ratio=args.pretrain_replay_ratio,
+        synth_reasoning_frac=args.synth_reasoning_frac,
         sciq_num_options=args.sciq_num_options,
         min_think_tokens=args.min_think_tokens,
         max_think_tokens=args.max_think_tokens,
@@ -1008,6 +1255,8 @@ def main(argv: Optional[list[str]] = None) -> None:
         max_pretrain_tokens=args.max_pretrain_tokens,
         shuffle_buffer_size=args.shuffle_buffer,
         seed=args.seed,
+        eval_cache_dir=args.eval_cache_dir,
+        offline_synth_only=args.offline_synth_only,
     )
 
 

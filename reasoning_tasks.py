@@ -1,0 +1,1075 @@
+"""Programmatic verifiable reasoning tasks, contamination filter, and GRPO reward suite.
+
+Provides 100% offline, contamination-free, verified step-by-step reasoning generators
+covering all five `eval_reasoning.py` skill families without ever touching eval splits:
+  - `arithmetic`: multi-step integer arithmetic & nested order-of-operations
+  - `word_math`: grade-school math word problems (SVAMP / GSM8K style)
+  - `bool_logic`: boolean expression AST evaluation (BBH boolean_expressions style)
+  - `navigation`: 2D grid navigation & coordinate/facing tracking (BBH navigate style)
+  - `object_tracking`: 3-object pairwise swap tracking (BBH tracking_shuffled_objects_3 style)
+
+Each generator supports difficulty tiers (`easy`, `medium`, `hard`) so easy problems
+produce concise ~50-200 token `<think>` traces while hard problems produce deeper
+step-by-step scratchpad + self-verification traces up to ~512-1024 tokens.
+
+Also provides:
+  - `ContaminationFilter`: exact normalized hash + n-gram shingle overlap filter against
+    eval test sets (SVAMP, GSM8K, BBH).
+  - Verifiable GRPO reward suite: exact-answer reward, clean `<think>...</think>` +
+    answer format reward, adaptive-length shaping, and anti-loop / anti-truncation guard.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import random
+import re
+from collections import Counter
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any, Iterable, Optional
+
+from eval_reasoning import (
+    extract_answer,
+    format_task_prompt,
+    is_correct,
+    normalize_number,
+    parse_bbh_options,
+    strip_thinking,
+)
+
+
+SYNTHETIC_TASK_FAMILIES = (
+    "arithmetic",
+    "word_math",
+    "bool_logic",
+    "navigation",
+    "object_tracking",
+)
+
+# Map synthetic task family -> eval_reasoning.py task type for prompt/extractor alignment.
+FAMILY_TO_EVAL_TASK = {
+    "arithmetic": "gsm8k",
+    "word_math": "gsm8k",
+    "bool_logic": "bbh_bool",
+    "navigation": "bbh_nav",
+    "object_tracking": "bbh_track3",
+}
+
+
+@dataclass
+class VerifiableExample:
+    """One verifiable reasoning prompt with ground-truth answer and reference CoT."""
+
+    family: str
+    eval_task: str
+    question: str
+    prompt: str
+    think: str
+    final_answer: str
+    target: str
+    difficulty: str = "medium"
+    options: dict[str, str] = field(default_factory=dict)
+
+    def to_sft_record(self, source_prefix: str = "synth") -> dict[str, Any]:
+        assistant = f"<think>\n{self.think.strip()}\n</think>\n{self.final_answer.strip()}"
+        return {
+            "messages": [
+                {"role": "user", "content": self.prompt},
+                {"role": "assistant", "content": assistant},
+            ],
+            "source": f"{source_prefix}_{self.family}",
+            "difficulty": self.difficulty,
+            "has_think": True,
+        }
+
+
+# ---------------------------------------------------------------------------
+# Strict zero-contamination filter
+# ---------------------------------------------------------------------------
+
+
+_NORM_WS_RE = re.compile(r"\s+")
+_NORM_PUNCT_RE = re.compile(r"[^a-z0-9\s]")
+
+
+def normalize_for_contamination(text: str) -> str:
+    """Lowercase, strip punctuation, and collapse whitespace for contamination checks."""
+    s = _NORM_PUNCT_RE.sub(" ", (text or "").lower())
+    return _NORM_WS_RE.sub(" ", s).strip()
+
+
+def _word_shingles(norm_text: str, n: int = 8) -> set[str]:
+    words = norm_text.split()
+    if len(words) < n:
+        return {norm_text} if norm_text else set()
+    return {" ".join(words[i : i + n]) for i in range(len(words) - n + 1)}
+
+
+class ContaminationFilter:
+    """Exact + n-gram shingle contamination guard against eval test sets."""
+
+    def __init__(
+        self,
+        ngram_size: int = 8,
+        overlap_threshold: float = 0.75,
+    ) -> None:
+        self.ngram_size = max(3, int(ngram_size))
+        self.overlap_threshold = float(overlap_threshold)
+        self._exact_hashes: set[str] = set()
+        self._shingle_to_docs: dict[str, list[int]] = {}
+        self._doc_shingle_counts: list[int] = []
+        self.num_eval_items = 0
+
+    def add_eval_text(self, text: str) -> None:
+        norm = normalize_for_contamination(text)
+        if not norm:
+            return
+        h = hashlib.sha256(norm.encode("utf-8")).hexdigest()
+        if h in self._exact_hashes:
+            return
+        self._exact_hashes.add(h)
+        shingles = _word_shingles(norm, self.ngram_size)
+        doc_id = len(self._doc_shingle_counts)
+        self._doc_shingle_counts.append(len(shingles))
+        for sh in shingles:
+            self._shingle_to_docs.setdefault(sh, []).append(doc_id)
+        self.num_eval_items += 1
+
+    def add_eval_texts(self, texts: Iterable[str]) -> int:
+        before = self.num_eval_items
+        for t in texts:
+            self.add_eval_text(t)
+        return self.num_eval_items - before
+
+    def load_eval_cache_dir(self, cache_dir: str | Path) -> int:
+        """Load cached `eval_reasoning.py` JSON files (svamp.json, gsm8k.json, bbh_*.json)."""
+        p = Path(cache_dir)
+        if not p.is_dir():
+            return 0
+        added = 0
+        for jf in sorted(p.glob("*.json")):
+            try:
+                rows = json.loads(jf.read_text(encoding="utf-8"))
+            except (OSError, json.JSONDecodeError):
+                continue
+            if not isinstance(rows, list):
+                continue
+            for row in rows:
+                if isinstance(row, dict) and row.get("prompt"):
+                    before = self.num_eval_items
+                    self.add_eval_text(str(row["prompt"]))
+                    added += self.num_eval_items - before
+        return added
+
+    def is_contaminated(self, text: str) -> bool:
+        """Return True if `text` exactly matches or heavily overlaps any eval prompt."""
+        if self.num_eval_items == 0:
+            return False
+        norm = normalize_for_contamination(text)
+        if not norm:
+            return False
+        h = hashlib.sha256(norm.encode("utf-8")).hexdigest()
+        if h in self._exact_hashes:
+            return True
+        shingles = _word_shingles(norm, self.ngram_size)
+        if not shingles:
+            return False
+        hits: Counter[int] = Counter()
+        for sh in shingles:
+            doc_ids = self._shingle_to_docs.get(sh)
+            if doc_ids:
+                for did in doc_ids:
+                    hits[did] += 1
+        if not hits:
+            return False
+        n_q = len(shingles)
+        for did, cnt in hits.items():
+            denom = max(1, min(n_q, self._doc_shingle_counts[did]))
+            if (cnt / denom) >= self.overlap_threshold:
+                return True
+        return False
+
+
+# ---------------------------------------------------------------------------
+# 1. Programmatic Arithmetic Generator
+# ---------------------------------------------------------------------------
+
+
+def _eval_binary(op: str, a: int, b: int) -> int:
+    if op == "+":
+        return a + b
+    if op == "-":
+        return a - b
+    if op == "*":
+        return a * b
+    raise ValueError(f"Unsupported op: {op}")
+
+
+def generate_arithmetic_example(
+    rng: random.Random,
+    difficulty: str = "medium",
+) -> VerifiableExample:
+    """Generate a multi-step arithmetic problem with verified step-by-step CoT."""
+    if difficulty == "easy":
+        n_terms = rng.randint(2, 3)
+        a = rng.randint(12, 180)
+        b = rng.randint(5, 95)
+        op1 = rng.choice(["+", "-", "*"])
+        if op1 == "*":
+            a = rng.randint(6, 35)
+            b = rng.randint(3, 19)
+        val1 = _eval_binary(op1, a, b)
+        if n_terms == 2:
+            expr = f"{a} {op1} {b}"
+            ans = val1
+            think = (
+                f"Compute {a} {op1} {b}.\n"
+                f"Step 1: {a} {op1} {b} = {ans}.\n"
+                f"The result is {ans}."
+            )
+        else:
+            op2 = rng.choice(["+", "-"])
+            c = rng.randint(4, 90)
+            ans = _eval_binary(op2, val1, c)
+            expr = f"({a} {op1} {b}) {op2} {c}"
+            think = (
+                f"Evaluate inside parentheses first.\n"
+                f"Step 1: {a} {op1} {b} = {val1}.\n"
+                f"Step 2: {val1} {op2} {c} = {ans}.\n"
+                f"So the answer is {ans}."
+            )
+    elif difficulty == "medium":
+        a, b = rng.randint(10, 45), rng.randint(3, 18)
+        c, d = rng.randint(8, 35), rng.randint(2, 14)
+        op_l = rng.choice(["+", "-", "*"])
+        op_r = rng.choice(["+", "-", "*"])
+        op_mid = rng.choice(["+", "-"])
+        v_l = _eval_binary(op_l, a, b)
+        v_r = _eval_binary(op_r, c, d)
+        v_mid = _eval_binary(op_mid, v_l, v_r)
+        e = rng.randint(5, 80)
+        op_tail = rng.choice(["+", "-"])
+        ans = _eval_binary(op_tail, v_mid, e)
+        expr = f"({a} {op_l} {b}) {op_mid} ({c} {op_r} {d}) {op_tail} {e}"
+        think = (
+            f"Break the expression into sub-expressions and evaluate each one.\n"
+            f"Step 1: Left parentheses: {a} {op_l} {b} = {v_l}.\n"
+            f"Step 2: Right parentheses: {c} {op_r} {d} = {v_r}.\n"
+            f"Step 3: Combine them: {v_l} {op_mid} {v_r} = {v_mid}.\n"
+            f"Step 4: Apply the final term: {v_mid} {op_tail} {e} = {ans}.\n"
+            f"Check: ({v_l}) {op_mid} ({v_r}) {op_tail} {e} = {ans}."
+        )
+    else:
+        # Hard: nested multi-stage arithmetic with explicit digit/reverse verification
+        n_groups = rng.randint(3, 4)
+        group_exprs: list[str] = []
+        group_vals: list[int] = []
+        steps: list[str] = ["Evaluate each bracketed group carefully, then combine left to right."]
+        for gi in range(n_groups):
+            x = rng.randint(11, 59)
+            y = rng.randint(3, 19)
+            z = rng.randint(4, 35)
+            op_a = rng.choice(["*", "+", "-"])
+            op_b = rng.choice(["+", "-"])
+            v1 = _eval_binary(op_a, x, y)
+            v2 = _eval_binary(op_b, v1, z)
+            g_str = f"(({x} {op_a} {y}) {op_b} {z})"
+            group_exprs.append(g_str)
+            group_vals.append(v2)
+            steps.append(
+                f"Group {gi + 1}: {g_str}\n"
+                f"  - Inner: {x} {op_a} {y} = {v1}\n"
+                f"  - Outer: {v1} {op_b} {z} = {v2}"
+            )
+        ops = [rng.choice(["+", "-"]) for _ in range(n_groups - 1)]
+        expr = group_exprs[0]
+        running = group_vals[0]
+        steps.append(f"Now combine the group results starting from {running}:")
+        for gi in range(1, n_groups):
+            op = ops[gi - 1]
+            expr = f"{expr} {op} {group_exprs[gi]}"
+            nxt = _eval_binary(op, running, group_vals[gi])
+            steps.append(f"  - Combine step {gi}: {running} {op} {group_vals[gi]} = {nxt}")
+            running = nxt
+        ans = running
+        # Explicit verification pass
+        check_terms = [str(group_vals[0])]
+        for gi in range(1, n_groups):
+            check_terms.append(f"{ops[gi - 1]} {group_vals[gi]}")
+        steps.append(f"Verification: {' '.join(check_terms)} = {ans}. Confirmed.")
+        think = "\n".join(steps)
+
+    q = f"Compute the exact value of: {expr}"
+    prompt = format_task_prompt("gsm8k", q)
+    ans_str = str(ans)
+    return VerifiableExample(
+        family="arithmetic",
+        eval_task="gsm8k",
+        question=q,
+        prompt=prompt,
+        think=think,
+        final_answer=f"#### {ans_str}",
+        target=ans_str,
+        difficulty=difficulty,
+    )
+
+
+# ---------------------------------------------------------------------------
+# 2. Programmatic Word-Problem Generator (SVAMP / GSM8K style)
+# ---------------------------------------------------------------------------
+
+
+_NAMES = (
+    "Maya", "Liam", "Noah", "Elena", "Omar", "Priya", "Lucas", "Hana",
+    "Mateo", "Sofia", "Tariq", "Nora", "Devon", "Chloe", "Kofi", "Amina",
+)
+_ITEMS = (
+    ("notebooks", "notebook"),
+    ("apples", "apple"),
+    ("marbles", "marble"),
+    ("stickers", "sticker"),
+    ("pencils", "pencil"),
+    ("muffins", "muffin"),
+    ("books", "book"),
+    ("beads", "bead"),
+    ("tickets", "ticket"),
+    ("cards", "card"),
+)
+
+
+def generate_word_math_example(
+    rng: random.Random,
+    difficulty: str = "medium",
+) -> VerifiableExample:
+    """Generate a verified grade-school word problem with step-by-step CoT."""
+    name = rng.choice(_NAMES)
+    plural, singular = rng.choice(_ITEMS)
+
+    if difficulty == "easy":
+        tmpl = rng.randint(0, 2)
+        if tmpl == 0:
+            # Start + buy - give away
+            start = rng.randint(15, 85)
+            bought = rng.randint(8, 45)
+            gave = rng.randint(5, start + bought - 3)
+            after_buy = start + bought
+            ans = after_buy - gave
+            q = (
+                f"{name} had {start} {plural}. {name} bought {bought} more {plural} "
+                f"and then gave {gave} {plural} to a friend. How many {plural} does {name} have now?"
+            )
+            think = (
+                f"Start with {start} {plural}.\n"
+                f"After buying {bought} more: {start} + {bought} = {after_buy}.\n"
+                f"After giving away {gave}: {after_buy} - {gave} = {ans}."
+            )
+        elif tmpl == 1:
+            # Boxes * per_box + extra
+            boxes = rng.randint(3, 12)
+            per_box = rng.randint(4, 15)
+            extra = rng.randint(2, 25)
+            in_boxes = boxes * per_box
+            ans = in_boxes + extra
+            q = (
+                f"{name} has {boxes} boxes with {per_box} {plural} in each box, "
+                f"plus {extra} loose {plural}. How many {plural} does {name} have in total?"
+            )
+            think = (
+                f"Count the {plural} inside the boxes: {boxes} * {per_box} = {in_boxes}.\n"
+                f"Add the {extra} loose {plural}: {in_boxes} + {extra} = {ans}."
+            )
+        else:
+            # Equal sharing
+            groups = rng.randint(3, 9)
+            each = rng.randint(4, 18)
+            total = groups * each
+            q = (
+                f"{name} collected {total} {plural} and divided them equally into {groups} bags. "
+                f"How many {plural} are in each bag?"
+            )
+            ans = each
+            think = (
+                f"Divide {total} {plural} equally among {groups} bags.\n"
+                f"{total} / {groups} = {ans} {plural} per bag."
+            )
+    elif difficulty == "medium":
+        tmpl = rng.randint(0, 2)
+        if tmpl == 0:
+            # Shopping with change
+            n1 = rng.randint(2, 7)
+            p1 = rng.randint(3, 14)
+            n2 = rng.randint(2, 6)
+            p2 = rng.randint(2, 12)
+            cost1 = n1 * p1
+            cost2 = n2 * p2
+            total_cost = cost1 + cost2
+            paid = total_cost + rng.randint(5, 40)
+            ans = paid - total_cost
+            other_plural, _ = rng.choice([it for it in _ITEMS if it[0] != plural])
+            q = (
+                f"{name} bought {n1} {plural} at ${p1} each and {n2} {other_plural} at ${p2} each. "
+                f"{name} paid with ${paid}. How much change in dollars did {name} receive?"
+            )
+            think = (
+                f"Find the cost of each item type.\n"
+                f"Cost of {plural}: {n1} * {p1} = {cost1} dollars.\n"
+                f"Cost of {other_plural}: {n2} * {p2} = {cost2} dollars.\n"
+                f"Total cost: {cost1} + {cost2} = {total_cost} dollars.\n"
+                f"Change from ${paid}: {paid} - {total_cost} = {ans} dollars.\n"
+                f"Check: {total_cost} + {ans} = {paid}."
+            )
+        elif tmpl == 1:
+            # Two-stage rate / production
+            rate1 = rng.randint(5, 16)
+            hrs1 = rng.randint(2, 5)
+            rate2 = rng.randint(4, 14)
+            hrs2 = rng.randint(2, 5)
+            part1 = rate1 * hrs1
+            part2 = rate2 * hrs2
+            ans = part1 + part2
+            q = (
+                f"A workshop makes {rate1} {plural} per hour for {hrs1} hours in the morning, "
+                f"and {rate2} {plural} per hour for {hrs2} hours in the afternoon. "
+                f"How many {plural} does it make in total?"
+            )
+            think = (
+                f"Morning output: {rate1} * {hrs1} = {part1} {plural}.\n"
+                f"Afternoon output: {rate2} * {hrs2} = {part2} {plural}.\n"
+                f"Total output: {part1} + {part2} = {ans} {plural}."
+            )
+        else:
+            # Comparison + total
+            base = rng.randint(12, 48)
+            mult = rng.randint(2, 4)
+            offset = rng.randint(3, 19)
+            second = base * mult - offset
+            ans = base + second
+            other = rng.choice([nm for nm in _NAMES if nm != name])
+            q = (
+                f"{name} has {base} {plural}. {other} has {offset} fewer than {mult} times "
+                f"as many {plural} as {name}. How many {plural} do they have together?"
+            )
+            think = (
+                f"{name} has {base} {plural}.\n"
+                f"{mult} times {name}'s count is {mult} * {base} = {base * mult}.\n"
+                f"{other} has {offset} fewer than that: {base * mult} - {offset} = {second}.\n"
+                f"Together they have {base} + {second} = {ans} {plural}."
+            )
+    else:
+        # Hard: multi-day inventory / discount / restock + explicit verification
+        days = rng.randint(3, 4)
+        init_stock = rng.randint(80, 180)
+        stock = init_stock
+        day_lines: list[str] = []
+        think_lines: list[str] = [
+            f"Track the store's inventory of {plural} day by day, starting from {init_stock}."
+        ]
+        total_sold = 0
+        total_restocked = 0
+        for d in range(1, days + 1):
+            sold = rng.randint(12, min(45, max(15, stock - 10)))
+            restock = rng.randint(10, 40)
+            after_sale = stock - sold
+            after_restock = after_sale + restock
+            day_lines.append(f"On day {d}, it sells {sold} {plural} and receives a shipment of {restock} {plural}.")
+            think_lines.append(
+                f"Day {d}: start = {stock}.\n"
+                f"  - After selling {sold}: {stock} - {sold} = {after_sale}.\n"
+                f"  - After receiving {restock}: {after_sale} + {restock} = {after_restock}."
+            )
+            stock = after_restock
+            total_sold += sold
+            total_restocked += restock
+
+        pack_size = rng.choice([2, 4, 5])
+        # Make final answer cleanly ask for remaining stock minus a reserve or total value
+        price = rng.randint(2, 9)
+        reserve = rng.randint(5, min(25, stock - 5))
+        sellable = stock - reserve
+        ans = sellable * price
+        q = (
+            f"A shop starts with {init_stock} {plural}. "
+            + " ".join(day_lines)
+            + f" At the end, the shop sets aside {reserve} {plural} as reserve and sells the rest "
+            f"at ${price} per {singular}. How many dollars does the shop earn from selling the rest?"
+        )
+        think_lines.append(
+            f"Verification via totals: initial {init_stock} - total sold {total_sold} + "
+            f"total restocked {total_restocked} = {init_stock - total_sold + total_restocked}, "
+            f"matching {stock}."
+        )
+        think_lines.append(f"Subtract the {reserve} reserve {plural}: {stock} - {reserve} = {sellable} {plural} to sell.")
+        think_lines.append(f"Revenue at ${price} each: {sellable} * {price} = {ans} dollars.")
+        think = "\n".join(think_lines)
+
+    prompt = format_task_prompt("gsm8k", q)
+    ans_str = str(ans)
+    return VerifiableExample(
+        family="word_math",
+        eval_task="gsm8k",
+        question=q,
+        prompt=prompt,
+        think=think,
+        final_answer=f"#### {ans_str}",
+        target=ans_str,
+        difficulty=difficulty,
+    )
+
+
+# ---------------------------------------------------------------------------
+# 3. Programmatic Boolean Expression Generator (BBH boolean_expressions style)
+# ---------------------------------------------------------------------------
+
+
+def _build_bool_ast(rng: random.Random, depth: int) -> tuple[Any, bool]:
+    if depth <= 0:
+        val = rng.choice([True, False])
+        return ("lit", val), val
+    kind = rng.choices(["not", "and", "or"], weights=[0.25, 0.375, 0.375], k=1)[0]
+    if kind == "not":
+        child, cval = _build_bool_ast(rng, depth - 1)
+        return ("not", child), (not cval)
+    l_depth = depth - 1
+    r_depth = rng.randint(0, depth - 1)
+    if rng.random() < 0.5:
+        l_depth, r_depth = r_depth, l_depth
+    left, lval = _build_bool_ast(rng, l_depth)
+    right, rval = _build_bool_ast(rng, r_depth)
+    val = (lval and rval) if kind == "and" else (lval or rval)
+    return (kind, left, right), val
+
+
+def _format_bool_ast(node: Any, is_root: bool = True) -> str:
+    kind = node[0]
+    if kind == "lit":
+        return "True" if node[1] else "False"
+    if kind == "not":
+        inner = _format_bool_ast(node[1], is_root=False)
+        s = f"not {inner}"
+        return s if is_root else f"( {s} )"
+    l_str = _format_bool_ast(node[1], is_root=False)
+    r_str = _format_bool_ast(node[2], is_root=False)
+    s = f"{l_str} {kind} {r_str}"
+    return s if is_root else f"( {s} )"
+
+
+def _trace_bool_ast(node: Any, steps: list[str]) -> bool:
+    kind = node[0]
+    if kind == "lit":
+        return bool(node[1])
+    if kind == "not":
+        v = _trace_bool_ast(node[1], steps)
+        res = not v
+        steps.append(f"Evaluate `not {v}` -> {res}.")
+        return res
+    lv = _trace_bool_ast(node[1], steps)
+    rv = _trace_bool_ast(node[2], steps)
+    res = (lv and rv) if kind == "and" else (lv or rv)
+    steps.append(f"Evaluate `{lv} {kind} {rv}` -> {res}.")
+    return res
+
+
+def generate_bool_logic_example(
+    rng: random.Random,
+    difficulty: str = "medium",
+) -> VerifiableExample:
+    """Generate a boolean expression with verified inside-out reduction CoT."""
+    depth = {"easy": 2, "medium": 3, "hard": 4}.get(difficulty, 3)
+    ast_node, ans_val = _build_bool_ast(rng, depth)
+    expr = _format_bool_ast(ast_node, is_root=True)
+    eval_steps: list[str] = []
+    verified = _trace_bool_ast(ast_node, eval_steps)
+    assert verified == ans_val
+
+    think_lines = [f"Simplify `{expr}` from the innermost sub-expressions outward:"]
+    for i, st in enumerate(eval_steps, 1):
+        think_lines.append(f"Step {i}: {st}")
+    if difficulty == "hard":
+        think_lines.append(
+            f"Double-check the top-level operator: final value is {'True' if ans_val else 'False'}."
+        )
+    else:
+        think_lines.append(f"Therefore, the expression evaluates to {'True' if ans_val else 'False'}.")
+
+    q = f"{expr} is"
+    prompt = format_task_prompt("bbh_bool", q)
+    ans_str = "True" if ans_val else "False"
+    return VerifiableExample(
+        family="bool_logic",
+        eval_task="bbh_bool",
+        question=q,
+        prompt=prompt,
+        think="\n".join(think_lines),
+        final_answer=ans_str,
+        target=ans_str,
+        difficulty=difficulty,
+    )
+
+
+# ---------------------------------------------------------------------------
+# 4. Programmatic 2D Navigation Generator (BBH navigate style)
+# ---------------------------------------------------------------------------
+
+
+_DIRS = ("North", "East", "South", "West")
+_DIR_DELTAS = {
+    "North": (0, 1),
+    "East": (1, 0),
+    "South": (0, -1),
+    "West": (-1, 0),
+}
+
+
+def generate_navigation_example(
+    rng: random.Random,
+    difficulty: str = "medium",
+) -> VerifiableExample:
+    """Generate a 2D navigation state-tracking problem with verified (x, y, facing) CoT."""
+    n_steps = {
+        "easy": rng.randint(3, 4),
+        "medium": rng.randint(5, 7),
+        "hard": rng.randint(8, 10),
+    }.get(difficulty, 6)
+    always_forward = rng.random() < 0.40
+    # Balance Yes and No targets (~50/50) so the model cannot exploit class imbalance.
+    want_return = rng.random() < 0.50
+
+    x, y = 0, 0
+    facing_idx = 0  # 0=North, 1=East, 2=South, 3=West
+    instrs: list[str] = []
+    think_lines: list[str] = [
+        "Start at position (0, 0) facing North (+y is North, +x is East)."
+        if not always_forward
+        else "Start at position (0, 0), always facing North (+y forward, -y backward, +x right, -x left)."
+    ]
+
+    def _apply_rel_move(direction_word: str, dist: int) -> None:
+        nonlocal x, y
+        if always_forward:
+            rel_map = {"forward": (0, 1), "backward": (0, -1), "right": (1, 0), "left": (-1, 0)}
+            dx, dy = rel_map[direction_word]
+        else:
+            offset_map = {"forward": 0, "right": 1, "backward": 2, "left": 3}
+            move_dir = _DIRS[(facing_idx + offset_map[direction_word]) % 4]
+            dx, dy = _DIR_DELTAS[move_dir]
+        x += dx * dist
+        y += dy * dist
+
+    # Generate first (n_steps - 2) random steps, then optionally close the loop if want_return.
+    n_free = max(1, n_steps - (2 if want_return else 0))
+    for step_i in range(1, n_free + 1):
+        if not always_forward and rng.random() < 0.35:
+            turn = rng.choice(["Turn left.", "Turn right.", "Turn around."])
+            if turn == "Turn left.":
+                facing_idx = (facing_idx - 1) % 4
+            elif turn == "Turn right.":
+                facing_idx = (facing_idx + 1) % 4
+            else:
+                facing_idx = (facing_idx + 2) % 4
+            instrs.append(turn)
+            think_lines.append(
+                f"Step {step_i}: {turn} Now at ({x}, {y}) facing {_DIRS[facing_idx]}."
+            )
+        else:
+            dist = rng.randint(1, 6)
+            d_word = rng.choice(["forward", "backward", "left", "right"]) if always_forward else "forward"
+            unit = "step" if dist == 1 else "steps"
+            txt = f"Take {dist} {unit} {d_word}."
+            _apply_rel_move(d_word, dist)
+            instrs.append(txt)
+            face_note = "" if always_forward else f" facing {_DIRS[facing_idx]}"
+            think_lines.append(f"Step {step_i}: {txt} Position becomes ({x}, {y}){face_note}.")
+
+    if want_return:
+        # Emit exact canceling moves so final position is guaranteed (0, 0).
+        if always_forward:
+            if x != 0:
+                d_word = "left" if x > 0 else "right"
+                dist = abs(x)
+                unit = "step" if dist == 1 else "steps"
+                txt = f"Take {dist} {unit} {d_word}."
+                _apply_rel_move(d_word, dist)
+                instrs.append(txt)
+                think_lines.append(f"Step {len(instrs)}: {txt} Position becomes ({x}, {y}).")
+            if y != 0:
+                d_word = "backward" if y > 0 else "forward"
+                dist = abs(y)
+                unit = "step" if dist == 1 else "steps"
+                txt = f"Take {dist} {unit} {d_word}."
+                _apply_rel_move(d_word, dist)
+                instrs.append(txt)
+                think_lines.append(f"Step {len(instrs)}: {txt} Position becomes ({x}, {y}).")
+        else:
+            # Turn to cancel x, then turn to cancel y.
+            for target_dir_name, dist in [
+                ("West" if x > 0 else "East", abs(x)),
+                ("South" if y > 0 else "North", abs(y)),
+            ]:
+                if dist == 0:
+                    continue
+                target_idx = _DIRS.index(target_dir_name)
+                diff = (target_idx - facing_idx) % 4
+                if diff == 1:
+                    turn = "Turn right."
+                elif diff == 2:
+                    turn = "Turn around."
+                elif diff == 3:
+                    turn = "Turn left."
+                else:
+                    turn = ""
+                if turn:
+                    facing_idx = target_idx
+                    instrs.append(turn)
+                    think_lines.append(
+                        f"Step {len(instrs)}: {turn} Now at ({x}, {y}) facing {_DIRS[facing_idx]}."
+                    )
+                unit = "step" if dist == 1 else "steps"
+                txt = f"Take {dist} {unit} forward."
+                _apply_rel_move("forward", dist)
+                instrs.append(txt)
+                think_lines.append(
+                    f"Step {len(instrs)}: {txt} Position becomes ({x}, {y}) facing {_DIRS[facing_idx]}."
+                )
+
+    returned = (x == 0 and y == 0)
+    ans_str = "Yes" if returned else "No"
+    if difficulty == "hard":
+        think_lines.append(
+            f"Final coordinates are ({x}, {y}). "
+            f"Check if x == 0 ({x == 0}) and y == 0 ({y == 0}) -> {ans_str}."
+        )
+    else:
+        think_lines.append(
+            f"Final position is ({x}, {y}), which is "
+            f"{'the starting point (0, 0)' if returned else 'not (0, 0)'}. Answer: {ans_str}."
+        )
+
+    prefix = (
+        "If you follow these instructions, do you return to the starting point? "
+        + ("Always face forward. " if always_forward else "")
+    )
+    q = prefix + " ".join(instrs)
+    prompt = format_task_prompt("bbh_nav", q)
+    return VerifiableExample(
+        family="navigation",
+        eval_task="bbh_nav",
+        question=q,
+        prompt=prompt,
+        think="\n".join(think_lines),
+        final_answer=ans_str,
+        target=ans_str,
+        difficulty=difficulty,
+    )
+
+
+# ---------------------------------------------------------------------------
+# 5. Programmatic 3-Object Swap Tracking Generator (BBH track3 style)
+# ---------------------------------------------------------------------------
+
+
+_TRACK_SCENARIOS = (
+    ("playing a game", "ball", ["red ball", "blue ball", "green ball", "yellow ball", "white ball"]),
+    ("in a book club", "book", ["Moby Dick", "The Odyssey", "Dune", "Hamlet", "1984"]),
+    ("at a gift exchange", "gift", ["red present", "gold box", "silver bag", "blue ribbon", "green parcel"]),
+    ("trying on hats", "hat", ["red cap", "blue beret", "green beanie", "black fedora", "white sunhat"]),
+)
+
+
+def generate_object_tracking_example(
+    rng: random.Random,
+    difficulty: str = "medium",
+) -> VerifiableExample:
+    """Generate a 3-object swap tracking problem with verified state-table CoT."""
+    n_swaps = {
+        "easy": rng.randint(2, 3),
+        "medium": rng.randint(4, 5),
+        "hard": rng.randint(6, 8),
+    }.get(difficulty, 4)
+
+    people = rng.sample(_NAMES, 3)
+    activity, item_noun, item_pool = rng.choice(_TRACK_SCENARIOS)
+    items = rng.sample(item_pool, 3)
+
+    state = dict(zip(people, items))
+    init_desc = (
+        f"{people[0]}, {people[1]}, and {people[2]} are {activity}. "
+        f"At the start, {people[0]} has the {state[people[0]]}, "
+        f"{people[1]} has the {state[people[1]]}, and "
+        f"{people[2]} has the {state[people[2]]}."
+    )
+
+    swap_sentences: list[str] = []
+    think_lines: list[str] = [
+        f"Initial state: {people[0]}={state[people[0]]}, {people[1]}={state[people[1]]}, {people[2]}={state[people[2]]}."
+    ]
+    prev_pair: Optional[tuple[str, str]] = None
+    for si in range(1, n_swaps + 1):
+        p1, p2 = rng.sample(people, 2)
+        if prev_pair is not None and {p1, p2} == set(prev_pair):
+            # Avoid immediate back-and-forth duplicate swap
+            others = [p for p in people if p not in prev_pair]
+            p2 = others[0]
+        prev_pair = (p1, p2)
+        state[p1], state[p2] = state[p2], state[p1]
+        swap_sentences.append(f"Next, {p1} and {p2} trade their {item_noun}s.")
+        think_lines.append(
+            f"Swap {si} ({p1} <-> {p2}): "
+            f"{people[0]}={state[people[0]]}, {people[1]}={state[people[1]]}, {people[2]}={state[people[2]]}."
+        )
+
+    queried = rng.choice(people)
+    correct_item = state[queried]
+    opt_items = list(items)
+    rng.shuffle(opt_items)
+    letters = ("A", "B", "C")
+    correct_letter = letters[opt_items.index(correct_item)]
+    opts_str = "\n".join(f"({ltr}) the {itm}" for ltr, itm in zip(letters, opt_items))
+
+    q = (
+        f"{init_desc} "
+        + " ".join(swap_sentences)
+        + f" At the end, {queried} has\nOptions:\n{opts_str}"
+    )
+    if difficulty == "hard":
+        think_lines.append(
+            f"Verify final assignment for {queried}: {queried} holds the {correct_item}."
+        )
+        think_lines.append(
+            f"Match against options: ({correct_letter}) is 'the {correct_item}'."
+        )
+    else:
+        think_lines.append(
+            f"At the end, {queried} has the {correct_item}, which is option ({correct_letter})."
+        )
+
+    prompt = format_task_prompt("bbh_track3", q)
+    options = parse_bbh_options(q)
+    ans_str = f"({correct_letter})"
+    return VerifiableExample(
+        family="object_tracking",
+        eval_task="bbh_track3",
+        question=q,
+        prompt=prompt,
+        think="\n".join(think_lines),
+        final_answer=ans_str,
+        target=ans_str,
+        difficulty=difficulty,
+        options=options,
+    )
+
+
+_GENERATORS = {
+    "arithmetic": generate_arithmetic_example,
+    "word_math": generate_word_math_example,
+    "bool_logic": generate_bool_logic_example,
+    "navigation": generate_navigation_example,
+    "object_tracking": generate_object_tracking_example,
+}
+
+
+def generate_verifiable_example(
+    rng: random.Random,
+    family: Optional[str] = None,
+    difficulty: Optional[str] = None,
+    contamination_filter: Optional[ContaminationFilter] = None,
+    max_retries: int = 16,
+) -> VerifiableExample:
+    """Generate one contamination-free verifiable reasoning example."""
+    for _ in range(max_retries):
+        fam = family or rng.choice(SYNTHETIC_TASK_FAMILIES)
+        if fam not in _GENERATORS:
+            raise ValueError(f"Unknown synthetic task family: {fam}")
+        diff = difficulty or rng.choices(["easy", "medium", "hard"], weights=[0.35, 0.40, 0.25], k=1)[0]
+        ex = _GENERATORS[fam](rng, difficulty=diff)
+        if contamination_filter is None or not contamination_filter.is_contaminated(ex.question):
+            return ex
+    raise RuntimeError("Failed to generate a non-contaminated synthetic example after retries")
+
+
+# ---------------------------------------------------------------------------
+# Verifiable GRPO Reward Suite (Correctness + Format + Adaptive Length + Anti-Loop)
+# ---------------------------------------------------------------------------
+
+
+_OPEN_THINK_RE = re.compile(r"<think>", re.IGNORECASE)
+_CLOSE_THINK_RE = re.compile(r"</think>", re.IGNORECASE)
+_FINAL_HASH_NUM_RE = re.compile(r"####\s*[^\n]+")
+
+
+@dataclass
+class RewardBreakdown:
+    """Decomposed reward for a single GRPO rollout."""
+
+    total: float
+    correct: bool
+    correct_reward: float
+    format_ok: bool
+    format_reward: float
+    length_penalty: float
+    loop_detected: bool
+    unclosed_think: bool
+    loop_penalty: float
+    pred: Optional[str]
+    think_tokens: int
+    total_tokens: int
+
+
+def detect_repetition_loop(
+    text: str,
+    ngram_size: int = 8,
+    max_ngram_repeats: int = 5,
+    min_words_for_ratio: int = 60,
+    min_unique_ngram_ratio: float = 0.35,
+) -> bool:
+    """Detect degenerate n-gram or line repetition loops inside a generated response."""
+    if not text:
+        return False
+    # 1. Identical non-trivial line repeated >= 4 times
+    lines = [ln.strip() for ln in text.splitlines() if len(ln.strip()) >= 16]
+    if lines:
+        top_line_cnt = Counter(lines).most_common(1)[0][1]
+        if top_line_cnt >= 4:
+            return True
+
+    # 2. Word n-gram repetition check (8-grams repeated >= 5 times catches stuck loops
+    #    without false-positiving on legitimate 8-10 step navigation/state-tracking traces)
+    words = re.findall(r"\S+", text.lower())
+    if len(words) < ngram_size * 2:
+        return False
+    ngrams = [tuple(words[i : i + ngram_size]) for i in range(len(words) - ngram_size + 1)]
+    counts = Counter(ngrams)
+    if counts.most_common(1)[0][1] >= max_ngram_repeats:
+        return True
+
+    # 3. Low unique n-gram diversity on longer responses (catches subtle multi-sentence cycles)
+    if len(words) >= min_words_for_ratio:
+        uniq_ratio = len(counts) / max(1, len(ngrams))
+        if uniq_ratio < min_unique_ngram_ratio:
+            return True
+    return False
+
+
+def analyze_think_format(eval_task: str, response: str) -> tuple[bool, bool, str]:
+    """Check `<think>...</think>` structure and task-specific final answer format.
+
+    Returns:
+      (format_ok, unclosed_think, think_inner_text)
+    """
+    text = response or ""
+    opens = list(_OPEN_THINK_RE.finditer(text))
+    closes = list(_CLOSE_THINK_RE.finditer(text))
+    if not opens:
+        return False, False, ""
+    if not closes or closes[-1].start() < opens[-1].end():
+        return False, True, text[opens[0].end() :].strip()
+    if len(opens) != 1 or len(closes) != 1:
+        # Multiple nested/reopened think blocks are messy
+        return False, False, text[opens[0].end() : closes[0].start()].strip()
+
+    think_inner = text[opens[0].end() : closes[0].start()].strip()
+    if len(think_inner) < 4:
+        return False, False, think_inner
+
+    tail = strip_thinking(text).strip()
+    if not tail:
+        return False, False, think_inner
+
+    if eval_task in ("gsm8k", "svamp"):
+        fmt_ok = bool(_FINAL_HASH_NUM_RE.search(tail))
+    elif eval_task == "bbh_bool":
+        fmt_ok = tail.splitlines()[-1].strip().rstrip(".") in ("True", "False")
+    elif eval_task == "bbh_nav":
+        fmt_ok = tail.splitlines()[-1].strip().rstrip(".") in ("Yes", "No")
+    elif eval_task == "bbh_track3":
+        fmt_ok = bool(re.fullmatch(r"\([ABC]\)\.?", tail.splitlines()[-1].strip()))
+    else:
+        fmt_ok = bool(tail)
+    return fmt_ok, False, think_inner
+
+
+def score_grpo_response(
+    eval_task: str,
+    response: str,
+    target: str,
+    *,
+    options: Optional[dict[str, str]] = None,
+    response_token_count: Optional[int] = None,
+    think_token_count: Optional[int] = None,
+    format_bonus: float = 0.15,
+    soft_think_tokens: int = 200,
+    max_think_tokens: int = 1024,
+    max_length_penalty: float = 0.15,
+    loop_penalty_value: float = -0.5,
+) -> RewardBreakdown:
+    """Compute programmatic GRPO reward with format, adaptive-length, and anti-loop shaping.
+
+    Rules:
+      - Exact answer correctness: `+1.0` (verified via `eval_reasoning.extract_answer` + `is_correct`).
+      - Clean format (`<think>...</think>` + expected answer format): `+format_bonus` (default `+0.15`).
+      - Adaptive-length shaping: on *correct* answers whose `<think>` length exceeds
+        `soft_think_tokens` (default 200), apply a smooth linear penalty up to `max_length_penalty`
+        (default `0.15`) at `max_think_tokens` (1024). Easy problems are encouraged to finish
+        concisely (~100-250 tok), while hard problems still receive +0.85..+1.0 net reward!
+      - Anti-loop / anti-truncation guard: repetitive n-gram looping or an unclosed/truncated
+        `<think>` block immediately returns `loop_penalty_value` (default `-0.5`) with zero
+        correctness/format credit.
+    """
+    fmt_ok, unclosed_think, think_inner = analyze_think_format(eval_task, response)
+    loop_detected = detect_repetition_loop(response)
+
+    est_total_toks = (
+        int(response_token_count)
+        if response_token_count is not None
+        else len(re.findall(r"\S+", response or ""))
+    )
+    est_think_toks = (
+        int(think_token_count)
+        if think_token_count is not None
+        else len(re.findall(r"\S+", think_inner))
+    )
+
+    pred = extract_answer(eval_task, response, options or {})
+    correct = is_correct(eval_task, pred, target)
+
+    if unclosed_think or loop_detected:
+        return RewardBreakdown(
+            total=float(loop_penalty_value),
+            correct=False,
+            correct_reward=0.0,
+            format_ok=False,
+            format_reward=0.0,
+            length_penalty=0.0,
+            loop_detected=loop_detected,
+            unclosed_think=unclosed_think,
+            loop_penalty=float(loop_penalty_value),
+            pred=pred,
+            think_tokens=est_think_toks,
+            total_tokens=est_total_toks,
+        )
+
+    correct_r = 1.0 if correct else 0.0
+    fmt_r = float(format_bonus) if fmt_ok else 0.0
+
+    len_pen = 0.0
+    if correct and est_think_toks > soft_think_tokens and max_length_penalty > 0.0:
+        span = max(1, max_think_tokens - soft_think_tokens)
+        frac = min(1.0, (est_think_toks - soft_think_tokens) / float(span))
+        len_pen = float(max_length_penalty) * frac
+
+    total = correct_r + fmt_r - len_pen
+    return RewardBreakdown(
+        total=total,
+        correct=correct,
+        correct_reward=correct_r,
+        format_ok=fmt_ok,
+        format_reward=fmt_r,
+        length_penalty=len_pen,
+        loop_detected=False,
+        unclosed_think=False,
+        loop_penalty=0.0,
+        pred=pred,
+        think_tokens=est_think_toks,
+        total_tokens=est_total_toks,
+    )

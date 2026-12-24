@@ -1,0 +1,1302 @@
+"""Stage 4 GRPO (Group Relative Policy Optimization) RL trainer with verifiable rewards.
+
+Features:
+  - Fast batched rollout generation using `LoopedKVCache` (supports variable `num_loops`,
+    `max_new_tokens` up to 1024, temperature/top-p sampling, stop on `<|im_end|>`).
+  - Programmatic verifiable reward suite via `reasoning_tasks.py` (arithmetic, word math,
+    boolean logic, 2D navigation, 3-object tracking, plus optional contamination-filtered
+    verifiable JSONL prompts):
+      * Exact-answer correctness reward (`+1.0`)
+      * Clean format reward (`<think>...</think>` + expected answer format)
+      * Adaptive-length shaping (light penalty on correct answers over soft budget so easy
+        problems stay concise ~100-250 tok while hard problems keep up to 1024 tok)
+      * Anti-loop / anti-truncation guard (negative reward on repetitive n-gram looping or
+        unclosed/truncated `<think>` blocks)
+  - Group-relative advantage normalization with zero-variance group skipping.
+  - Clipped GRPO/PPO surrogate objective + optional unbiased k3 KL penalty to a frozen
+    reference policy (memory-efficient: shares frozen Engram table and keeps zero ref
+    optimizer states; chunked per-token log-prob projection over the 248k vocabulary).
+  - `--engram-lr-mult 0.0` (freezes Engram), gradient checkpointing (`loop`/`full`/`every2`/
+    `mlp`), microbatching, `--resume auto`, and periodic verifiable eval logging.
+"""
+
+from __future__ import annotations
+
+import argparse
+import copy
+import inspect
+import json
+import math
+import random
+import time
+from contextlib import nullcontext
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any, Optional
+
+import torch
+import torch.nn as nn
+
+from config import (
+    ModelConfig,
+    QWEN_EOT_TOKEN_ID,
+    QWEN_IM_END_TOKEN_ID,
+    QWEN_IM_START_TOKEN_ID,
+    get_preset_config,
+)
+from eval_reasoning import (
+    _format_chatml_prompt,
+    extract_numeric_answer,
+    format_task_prompt,
+    normalize_number,
+)
+from model import (
+    build_model,
+    count_parameters,
+    resolve_loop_range,
+)
+from optim import build_optimizer, load_optimizer_state_compat
+from reasoning_tasks import (
+    ContaminationFilter,
+    RewardBreakdown,
+    SYNTHETIC_TASK_FAMILIES,
+    VerifiableExample,
+    generate_verifiable_example,
+    score_grpo_response,
+)
+from tokenizer_utils import load_qwen_tokenizer
+from train import (
+    backup_checkpoint,
+    find_resume_checkpoint,
+    get_lr_multiplier,
+    link_or_copy_checkpoint,
+    rotate_step_checkpoints,
+    save_checkpoint,
+    set_seed,
+    unwrap_model,
+)
+
+
+# ---------------------------------------------------------------------------
+# Prompt pool (programmatic synthetic + optional verifiable JSONL)
+# ---------------------------------------------------------------------------
+
+
+@dataclass
+class GRPOPrompt:
+    """One verifiable prompt for GRPO rollout generation and scoring."""
+
+    family: str
+    eval_task: str
+    prompt: str
+    target: str
+    options: dict[str, str] = field(default_factory=dict)
+    difficulty: str = "medium"
+
+
+class VerifiablePromptPool:
+    """Streams contamination-free verifiable prompts for Stage 4 GRPO."""
+
+    def __init__(
+        self,
+        *,
+        families: tuple[str, ...] = SYNTHETIC_TASK_FAMILIES,
+        family_weights: Optional[dict[str, float]] = None,
+        prompt_jsonl: str = "",
+        jsonl_prob: float = 0.4,
+        contamination_filter: Optional[ContaminationFilter] = None,
+        seed: int = 42,
+    ) -> None:
+        self.families = tuple(families) if families else SYNTHETIC_TASK_FAMILIES
+        self.family_weights = [
+            float((family_weights or {}).get(f, 1.0)) for f in self.families
+        ]
+        self.contamination_filter = contamination_filter
+        self.rng = random.Random(seed)
+        self.jsonl_prob = float(jsonl_prob)
+        self.jsonl_prompts: list[GRPOPrompt] = []
+
+        if prompt_jsonl:
+            self._load_prompt_jsonl(Path(prompt_jsonl))
+
+    def _load_prompt_jsonl(self, path: Path) -> None:
+        with path.open("r", encoding="utf-8") as f:
+            for line in f:
+                if not line.strip():
+                    continue
+                rec = json.loads(line)
+                q = str(rec.get("question", rec.get("prompt", ""))).strip()
+                if not q:
+                    continue
+                if self.contamination_filter is not None and self.contamination_filter.is_contaminated(q):
+                    continue
+                eval_task = str(rec.get("eval_task", rec.get("task", "gsm8k"))).strip()
+                raw_target = str(rec.get("target", rec.get("answer", ""))).strip()
+                if eval_task in ("gsm8k", "svamp"):
+                    norm = normalize_number(raw_target) or extract_numeric_answer(raw_target)
+                    if norm is None:
+                        continue
+                    target = norm
+                else:
+                    if not raw_target:
+                        continue
+                    target = raw_target
+                prompt_text = (
+                    str(rec["formatted_prompt"])
+                    if rec.get("formatted_prompt")
+                    else format_task_prompt(eval_task, q)
+                )
+                opts = rec.get("options") if isinstance(rec.get("options"), dict) else {}
+                self.jsonl_prompts.append(
+                    GRPOPrompt(
+                        family=str(rec.get("source", eval_task)),
+                        eval_task=eval_task,
+                        prompt=prompt_text,
+                        target=target,
+                        options={str(k): str(v) for k, v in opts.items()},
+                        difficulty=str(rec.get("difficulty", "medium")),
+                    )
+                )
+
+    def sample(self, n: int) -> list[GRPOPrompt]:
+        out: list[GRPOPrompt] = []
+        for _ in range(n):
+            if self.jsonl_prompts and self.rng.random() < self.jsonl_prob:
+                out.append(self.rng.choice(self.jsonl_prompts))
+                continue
+            fam = self.rng.choices(self.families, weights=self.family_weights, k=1)[0]
+            ex: VerifiableExample = generate_verifiable_example(
+                self.rng,
+                family=fam,
+                contamination_filter=self.contamination_filter,
+            )
+            out.append(
+                GRPOPrompt(
+                    family=ex.family,
+                    eval_task=ex.eval_task,
+                    prompt=ex.prompt,
+                    target=ex.target,
+                    options=dict(ex.options),
+                    difficulty=ex.difficulty,
+                )
+            )
+        return out
+
+
+# ---------------------------------------------------------------------------
+# Sampling helpers & fast batched LoopedKVCache rollout generation
+# ---------------------------------------------------------------------------
+
+
+def _sample_next_token(
+    logits: torch.Tensor,
+    temperature: float = 0.8,
+    top_p: float = 0.95,
+    generator: Optional[torch.Generator] = None,
+) -> torch.Tensor:
+    """Sample next token IDs `(B,)` from `(B, V)` logits with temperature + nucleus top-p."""
+    if temperature <= 0.0:
+        return torch.argmax(logits, dim=-1)
+
+    scaled = logits.float() / float(temperature)
+    if 0.0 < top_p < 1.0:
+        sorted_logits, sorted_idx = torch.sort(scaled, dim=-1, descending=True)
+        sorted_probs = torch.softmax(sorted_logits, dim=-1)
+        cum_probs = torch.cumsum(sorted_probs, dim=-1)
+        # Keep the first token above threshold so at least 1 token is always kept.
+        remove_mask = (cum_probs - sorted_probs) > float(top_p)
+        sorted_logits = sorted_logits.masked_fill(remove_mask, float("-inf"))
+        probs = torch.softmax(sorted_logits, dim=-1)
+        picked_sorted = torch.multinomial(probs, num_samples=1, generator=generator)
+        return sorted_idx.gather(-1, picked_sorted).squeeze(-1)
+
+    probs = torch.softmax(scaled, dim=-1)
+    return torch.multinomial(probs, num_samples=1, generator=generator).squeeze(-1)
+
+
+def _resolve_stop_ids(tokenizer) -> tuple[set[int], int]:
+    stop_ids: set[int] = set()
+    eos_id = getattr(tokenizer, "eos_token_id", None)
+    if isinstance(eos_id, int) and eos_id >= 0:
+        stop_ids.add(int(eos_id))
+    for tok_str, fallback in (
+        ("<|im_end|>", QWEN_IM_END_TOKEN_ID),
+        ("<|endoftext|>", QWEN_EOT_TOKEN_ID),
+    ):
+        tid = tokenizer.convert_tokens_to_ids(tok_str)
+        if isinstance(tid, int) and tid >= 0:
+            stop_ids.add(int(tid))
+        elif fallback is not None and fallback < getattr(tokenizer, "vocab_size", fallback + 1):
+            stop_ids.add(int(fallback))
+    pad_id = getattr(tokenizer, "pad_token_id", None)
+    if not isinstance(pad_id, int) or pad_id < 0:
+        pad_id = QWEN_EOT_TOKEN_ID if QWEN_EOT_TOKEN_ID in stop_ids else (next(iter(stop_ids), 0))
+    return stop_ids, int(pad_id)
+
+
+@torch.no_grad()
+def generate_rollouts_batch(
+    model: nn.Module,
+    tokenizer,
+    prompt_ids_list: list[list[int]],
+    *,
+    max_new_tokens: int = 512,
+    max_seq_len: int = 2048,
+    num_loops: Optional[int] = None,
+    temperature: float = 0.8,
+    top_p: float = 0.95,
+    device: torch.device = torch.device("cpu"),
+    autocast_ctx=nullcontext,
+    generator: Optional[torch.Generator] = None,
+) -> list[list[int]]:
+    """Fast batched rollout generation using `LoopedKVCache` for equal-length prompts.
+
+    All entries in `prompt_ids_list` must have identical length (e.g., `G` copies of the
+    same prompt or length-bucketed prompts) because `model.py` has no `attention_mask`.
+    Stops each row on `<|im_end|>` / `<|endoftext|>` / `eos_token_id` and terminates the
+    batch as soon as all rows finish.
+    """
+    if not prompt_ids_list:
+        return []
+    prompt_len = len(prompt_ids_list[0])
+    if any(len(p) != prompt_len for p in prompt_ids_list):
+        raise ValueError("All prompts in generate_rollouts_batch must share exact token length")
+
+    bsz = len(prompt_ids_list)
+    stop_ids, pad_id = _resolve_stop_ids(tokenizer)
+    steps = min(int(max_new_tokens), max(1, int(max_seq_len) - prompt_len))
+
+    raw_model = unwrap_model(model)
+    fwd_params = inspect.signature(raw_model.forward).parameters
+    supports_kv_cache = ("use_cache" in fwd_params) and ("past_key_values" in fwd_params)
+    supports_loops = "num_loops" in fwd_params
+
+    was_training = model.training
+    model.eval()
+    try:
+        seq = torch.tensor(prompt_ids_list, dtype=torch.long, device=device)
+        generated: list[list[int]] = [[] for _ in range(bsz)]
+        finished = [False] * bsz
+        past_kv = None
+
+        for step_idx in range(steps):
+            with autocast_ctx():
+                if supports_kv_cache:
+                    model_in = seq if step_idx == 0 else next_inp
+                    kw: dict[str, Any] = {
+                        "past_key_values": past_kv,
+                        "use_cache": True,
+                        "return_logits": True,
+                    }
+                    if supports_loops and num_loops is not None:
+                        kw["num_loops"] = num_loops
+                    out = model(model_in, **kw)
+                    past_kv = out.past_key_values
+                    last_logits = out.logits[:, -1, :]
+                else:
+                    kw = {"num_loops": num_loops} if (supports_loops and num_loops is not None) else {}
+                    out = model(seq, **kw)
+                    last_logits = out.logits[:, -1, :]
+
+            sampled = _sample_next_token(
+                last_logits, temperature=temperature, top_p=top_p, generator=generator
+            )
+            sampled_list = sampled.tolist()
+
+            next_tokens: list[int] = []
+            for i in range(bsz):
+                if finished[i]:
+                    next_tokens.append(pad_id)
+                    continue
+                tok_id = int(sampled_list[i])
+                generated[i].append(tok_id)
+                if tok_id in stop_ids:
+                    finished[i] = True
+                next_tokens.append(tok_id)
+
+            if all(finished):
+                break
+
+            next_inp = torch.tensor(next_tokens, dtype=torch.long, device=device).unsqueeze(1)
+            if not supports_kv_cache:
+                seq = torch.cat([seq, next_inp], dim=1)
+        return generated
+    finally:
+        if was_training:
+            model.train()
+
+
+@torch.no_grad()
+def generate_grouped_rollouts(
+    model: nn.Module,
+    tokenizer,
+    prompts: list[GRPOPrompt],
+    *,
+    group_size: int = 4,
+    rollout_batch_size: int = 8,
+    max_new_tokens: int = 512,
+    max_seq_len: int = 2048,
+    num_loops: Optional[int] = None,
+    temperature: float = 0.8,
+    top_p: float = 0.95,
+    device: torch.device = torch.device("cpu"),
+    autocast_ctx=nullcontext,
+    generator: Optional[torch.Generator] = None,
+) -> tuple[list[list[int]], list[list[list[int]]]]:
+    """Generate `group_size` rollouts per prompt using exact-length batching + `LoopedKVCache`.
+
+    Returns:
+      (prompt_id_list, grouped_completion_ids)
+      where `grouped_completion_ids[p_idx]` has `group_size` completion token-id lists.
+    """
+    max_prompt_len = max(1, int(max_seq_len) - min(int(max_new_tokens), max(1, int(max_seq_len) // 2)))
+    prompt_id_list: list[list[int]] = []
+    for pr in prompts:
+        ids = _format_chatml_prompt(tokenizer, pr.prompt)
+        if len(ids) > max_prompt_len:
+            ids = ids[-max_prompt_len:]
+        prompt_id_list.append(ids)
+
+    # Expand each prompt `group_size` times and bucket by exact prompt length.
+    buckets: dict[int, list[tuple[int, int, list[int]]]] = {}
+    for p_idx, p_ids in enumerate(prompt_id_list):
+        for g_idx in range(group_size):
+            buckets.setdefault(len(p_ids), []).append((p_idx, g_idx, p_ids))
+
+    grouped: list[list[list[int]]] = [[[] for _ in range(group_size)] for _ in prompts]
+    bs = max(1, int(rollout_batch_size))
+
+    for _, items in buckets.items():
+        for start in range(0, len(items), bs):
+            chunk = items[start : start + bs]
+            batch_prompts = [c[2] for c in chunk]
+            comps = generate_rollouts_batch(
+                model,
+                tokenizer,
+                batch_prompts,
+                max_new_tokens=max_new_tokens,
+                max_seq_len=max_seq_len,
+                num_loops=num_loops,
+                temperature=temperature,
+                top_p=top_p,
+                device=device,
+                autocast_ctx=autocast_ctx,
+                generator=generator,
+            )
+            for (p_idx, g_idx, _), comp_ids in zip(chunk, comps):
+                grouped[p_idx][g_idx] = comp_ids
+
+    return prompt_id_list, grouped
+
+
+# ---------------------------------------------------------------------------
+# Chunked per-token log-probabilities & GRPO/PPO clipped surrogate loss
+# ---------------------------------------------------------------------------
+
+
+def compute_completion_logprobs(
+    model: nn.Module,
+    prompt_ids: list[int],
+    completion_ids: list[int],
+    *,
+    num_loops: Optional[int] = None,
+    device: torch.device = torch.device("cpu"),
+    autocast_ctx=nullcontext,
+    logprob_chunk_size: int = 128,
+) -> torch.Tensor:
+    """Compute exact per-token log P(comp_t | prompt, comp_{<t}) in chunks over vocab.
+
+    Uses `return_final_hidden=True` and chunks the `(T_comp, d_emb) -> (T_comp, vocab_size)`
+    projection so peak VRAM stays tiny even with the 248k Qwen vocabulary.
+    """
+    if not completion_ids:
+        return torch.zeros((0,), dtype=torch.float32, device=device)
+
+    full_ids = prompt_ids + completion_ids
+    p_len = len(prompt_ids)
+    c_len = len(completion_ids)
+    x = torch.tensor(full_ids[:-1], dtype=torch.long, device=device).unsqueeze(0)
+    y_comp = torch.tensor(completion_ids, dtype=torch.long, device=device)
+
+    raw_model = unwrap_model(model)
+    fwd_params = inspect.signature(raw_model.forward).parameters
+    supports_loops = "num_loops" in fwd_params
+    supports_final_h = "return_final_hidden" in fwd_params
+
+    with autocast_ctx():
+        if supports_final_h and hasattr(raw_model, "_project_logits_from_emb"):
+            kw: dict[str, Any] = {
+                "return_logits": False,
+                "return_final_hidden": True,
+            }
+            if supports_loops and num_loops is not None:
+                kw["num_loops"] = num_loops
+            out = model(x, **kw)
+            h_comp = out.final_hidden[0, p_len - 1 : p_len - 1 + c_len, :]  # (C, d_emb)
+            cs = max(1, int(logprob_chunk_size))
+            chunks: list[torch.Tensor] = []
+            for start in range(0, c_len, cs):
+                end = min(start + cs, c_len)
+                logits_c = raw_model._project_logits_from_emb(h_comp[start:end]).float()
+                tgt_c = y_comp[start:end]
+                tgt_logits = logits_c.gather(-1, tgt_c.unsqueeze(-1)).squeeze(-1)
+                lse = torch.logsumexp(logits_c, dim=-1)
+                chunks.append(tgt_logits - lse)
+            return torch.cat(chunks, dim=0)
+        else:
+            kw = {"num_loops": num_loops} if (supports_loops and num_loops is not None) else {}
+            out = model(x, **kw)
+            logits_comp = out.logits[0, p_len - 1 : p_len - 1 + c_len, :].float()
+            tgt_logits = logits_comp.gather(-1, y_comp.unsqueeze(-1)).squeeze(-1)
+            lse = torch.logsumexp(logits_comp, dim=-1)
+            return tgt_logits - lse
+
+
+def compute_group_advantages(
+    rewards: list[float],
+    *,
+    norm_by_std: bool = True,
+    eps: float = 1e-6,
+    adv_clip: float = 5.0,
+) -> list[float]:
+    """Compute group-relative advantages for one prompt's `G` rollouts.
+
+    Returns all zeros when reward variance is negligible (prevents dividing by ~0 or
+    updating on uninformative all-correct / all-wrong groups).
+    """
+    n = len(rewards)
+    if n <= 1:
+        return [0.0] * n
+    mean_r = sum(rewards) / float(n)
+    var_r = sum((r - mean_r) ** 2 for r in rewards) / float(n)
+    std_r = math.sqrt(var_r)
+    if std_r < eps:
+        return [0.0] * n
+    denom = (std_r + eps) if norm_by_std else 1.0
+    out: list[float] = []
+    for r in rewards:
+        adv = (r - mean_r) / denom
+        if adv_clip > 0.0:
+            adv = max(-adv_clip, min(adv_clip, adv))
+        out.append(float(adv))
+    return out
+
+
+def compute_grpo_token_loss(
+    new_logp: torch.Tensor,
+    old_logp: torch.Tensor,
+    advantage: float | torch.Tensor,
+    *,
+    ref_logp: Optional[torch.Tensor] = None,
+    clip_eps: float = 0.2,
+    kl_coef: float = 0.02,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Compute clipped GRPO/PPO surrogate loss + unbiased k3 KL penalty for one completion.
+
+    Returns:
+      (mean_loss, mean_kl, clip_frac)
+    """
+    if new_logp.numel() == 0:
+        z = torch.zeros((), dtype=torch.float32, device=new_logp.device)
+        return z, z, z
+
+    adv = (
+        advantage.to(device=new_logp.device, dtype=torch.float32)
+        if isinstance(advantage, torch.Tensor)
+        else torch.tensor(float(advantage), dtype=torch.float32, device=new_logp.device)
+    )
+    log_ratio = (new_logp.float() - old_logp.detach().float()).clamp(min=-20.0, max=20.0)
+    ratio = torch.exp(log_ratio)
+    clipped_ratio = torch.clamp(ratio, 1.0 - float(clip_eps), 1.0 + float(clip_eps))
+
+    surr1 = ratio * adv
+    surr2 = clipped_ratio * adv
+    pg_loss = -torch.minimum(surr1, surr2)
+
+    clipped = ((ratio < (1.0 - float(clip_eps))) | (ratio > (1.0 + float(clip_eps)))).float()
+    clip_frac = clipped.mean()
+
+    if ref_logp is not None and kl_coef > 0.0:
+        # Unbiased, non-negative Schulman k3 KL estimator: exp(r) - r - 1 where r = log(p_ref / p_new)
+        ref_diff = (ref_logp.detach().float() - new_logp.float()).clamp(min=-20.0, max=20.0)
+        kl_per_tok = torch.exp(ref_diff) - ref_diff - 1.0
+        mean_kl = kl_per_tok.mean()
+        total_loss = (pg_loss + float(kl_coef) * kl_per_tok).mean()
+    else:
+        mean_kl = torch.zeros((), dtype=torch.float32, device=new_logp.device)
+        total_loss = pg_loss.mean()
+
+    return total_loss, mean_kl, clip_frac
+
+
+# ---------------------------------------------------------------------------
+# Memory-efficient frozen reference policy
+# ---------------------------------------------------------------------------
+
+
+def build_frozen_ref_model(
+    policy_model: nn.Module,
+    cfg: ModelConfig,
+    *,
+    device: torch.device,
+    ref_dtype: torch.dtype,
+    share_engram: bool = True,
+) -> nn.Module:
+    """Create a frozen inference-only reference copy without extra optimizer states.
+
+    When `share_engram=True` (valid whenever `engram_lr_mult == 0.0`), the reference model
+    shares the policy's frozen `engram_table` module so zero duplicate Engram memory is used.
+    """
+    raw_policy = unwrap_model(policy_model)
+    ref_cfg = copy.deepcopy(cfg)
+    ref_cfg.engram_dropout = 0.0
+    ref_model = build_model(ref_cfg, load_canon_from_tokenizer=False)
+    ref_model.load_state_dict(raw_policy.state_dict(), strict=True)
+
+    if share_engram and getattr(raw_policy, "engram_table", None) is not None:
+        ref_model.engram_table = raw_policy.engram_table
+
+    ref_model.set_grad_checkpointing("none")
+    ref_model.eval()
+    for p in ref_model.parameters():
+        p.requires_grad_(False)
+
+    # Move non-shared parameters to target device/dtype
+    if share_engram and getattr(ref_model, "engram_table", None) is not None:
+        engram_mod = ref_model.engram_table
+        ref_model.engram_table = None
+        ref_model.to(device=device, dtype=ref_dtype)
+        ref_model.engram_table = engram_mod
+    else:
+        ref_model.to(device=device, dtype=ref_dtype)
+    return ref_model
+
+
+# ---------------------------------------------------------------------------
+# Periodic verifiable evaluation
+# ---------------------------------------------------------------------------
+
+
+@torch.no_grad()
+def evaluate_grpo_policy(
+    model: nn.Module,
+    tokenizer,
+    eval_prompts: list[GRPOPrompt],
+    *,
+    max_new_tokens: int = 512,
+    max_seq_len: int = 2048,
+    num_loops: Optional[int] = None,
+    rollout_batch_size: int = 8,
+    device: torch.device = torch.device("cpu"),
+    autocast_ctx=nullcontext,
+    soft_think_tokens: int = 200,
+    max_think_tokens: int = 1024,
+) -> dict[str, Any]:
+    """Run greedy evaluation on a fixed held-out synthetic verifiable eval set."""
+    if not eval_prompts:
+        return {}
+    _, grouped = generate_grouped_rollouts(
+        model,
+        tokenizer,
+        eval_prompts,
+        group_size=1,
+        rollout_batch_size=rollout_batch_size,
+        max_new_tokens=max_new_tokens,
+        max_seq_len=max_seq_len,
+        num_loops=num_loops,
+        temperature=0.0,
+        top_p=1.0,
+        device=device,
+        autocast_ctx=autocast_ctx,
+    )
+    n = len(eval_prompts)
+    n_correct = 0
+    n_fmt = 0
+    n_loop = 0
+    n_unclosed = 0
+    think_toks_sum = 0
+    reward_sum = 0.0
+    per_fam: dict[str, list[int]] = {}
+
+    for pr, comps in zip(eval_prompts, grouped):
+        comp_ids = comps[0]
+        text = tokenizer.decode(comp_ids, skip_special_tokens=False)
+        rb = score_grpo_response(
+            pr.eval_task,
+            text,
+            pr.target,
+            options=pr.options,
+            response_token_count=len(comp_ids),
+            soft_think_tokens=soft_think_tokens,
+            max_think_tokens=max_think_tokens,
+        )
+        n_correct += int(rb.correct)
+        n_fmt += int(rb.format_ok)
+        n_loop += int(rb.loop_detected)
+        n_unclosed += int(rb.unclosed_think)
+        think_toks_sum += rb.think_tokens
+        reward_sum += rb.total
+        per_fam.setdefault(pr.family, []).append(int(rb.correct))
+
+    return {
+        "n": n,
+        "acc": round(n_correct / max(1, n), 4),
+        "format_rate": round(n_fmt / max(1, n), 4),
+        "loop_rate": round(n_loop / max(1, n), 4),
+        "unclosed_rate": round(n_unclosed / max(1, n), 4),
+        "mean_think_tokens": round(think_toks_sum / max(1, n), 1),
+        "mean_reward": round(reward_sum / max(1, n), 4),
+        "per_family_acc": {
+            fam: round(sum(v) / max(1, len(v)), 4) for fam, v in sorted(per_fam.items())
+        },
+    }
+
+
+# ---------------------------------------------------------------------------
+# CLI & main GRPO training loop
+# ---------------------------------------------------------------------------
+
+
+def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
+    p = argparse.ArgumentParser(description="Stage 4 GRPO RL trainer with verifiable rewards")
+    p.add_argument("--ckpt", type=str, default="", help="Starting SFT checkpoint .pt")
+    p.add_argument(
+        "--variant",
+        type=str,
+        default="looped_engram_50m",
+        choices=["plain_50m", "looped_50m", "looped_engram_50m"],
+    )
+    p.add_argument("--out-dir", type=str, default="runs/grpo")
+    p.add_argument("--seed", type=int, default=42)
+
+    # Rollout & prompt settings
+    p.add_argument("--max-steps", type=int, default=500)
+    p.add_argument("--prompts-per-step", type=int, default=4)
+    p.add_argument("--group-size", type=int, default=4, help="Number of rollouts G per prompt")
+    p.add_argument("--rollout-batch-size", type=int, default=8)
+    p.add_argument("--max-new-tokens", type=int, default=512)
+    p.add_argument("--max-seq-len", type=int, default=2048)
+    p.add_argument("--temperature", type=float, default=0.8)
+    p.add_argument("--top-p", type=float, default=0.95)
+    p.add_argument(
+        "--task-families",
+        type=str,
+        default=",".join(SYNTHETIC_TASK_FAMILIES),
+        help="Comma-separated synthetic verifiable task families",
+    )
+    p.add_argument(
+        "--prompt-jsonl",
+        type=str,
+        default="",
+        help="Optional verifiable prompt JSONL (e.g. GSM8K/SVAMP train) to mix with synthetic tasks",
+    )
+    p.add_argument("--jsonl-prob", type=float, default=0.4)
+    p.add_argument(
+        "--eval-cache-dir",
+        type=str,
+        default="",
+        help="Optional eval_reasoning.py cache dir for strict zero-contamination filtering",
+    )
+
+    # Reward shaping
+    p.add_argument("--format-bonus", type=float, default=0.15)
+    p.add_argument("--soft-think-tokens", type=int, default=200)
+    p.add_argument("--max-think-tokens", type=int, default=1024)
+    p.add_argument("--max-length-penalty", type=float, default=0.15)
+    p.add_argument("--loop-penalty", type=float, default=-0.5)
+
+    # GRPO / PPO optimization
+    p.add_argument("--grpo-epochs", type=int, default=1)
+    p.add_argument("--clip-eps", type=float, default=0.2)
+    p.add_argument("--kl-coef", type=float, default=0.02)
+    p.add_argument("--adv-clip", type=float, default=5.0)
+    p.add_argument(
+        "--norm-adv-by-std",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Normalize group advantages by group std (default: True)",
+    )
+    p.add_argument("--logprob-chunk-size", type=int, default=128)
+    p.add_argument("--ref-on-cpu", action="store_true", help="Keep frozen reference model on CPU")
+    p.add_argument("--optimizer", type=str, default="adamw", choices=["adamw", "muon"])
+    p.add_argument("--lr", type=float, default=5e-6)
+    p.add_argument("--muon-lr", type=float, default=5e-5)
+    p.add_argument("--muon-wd", type=float, default=0.0)
+    p.add_argument("--muon-momentum", type=float, default=0.95)
+    p.add_argument("--weight-decay", type=float, default=0.0)
+    p.add_argument("--lr-schedule", type=str, default="cosine", choices=["wsd", "cosine"])
+    p.add_argument("--wsd-decay-shape", type=str, default="linear", choices=["linear", "cosine"])
+    p.add_argument("--min-lr-ratio", type=float, default=0.1)
+    p.add_argument("--warmup-frac", type=float, default=0.05)
+    p.add_argument("--decay-frac", type=float, default=0.20)
+    p.add_argument(
+        "--engram-lr-mult",
+        type=float,
+        default=0.0,
+        help="Engram table LR multiplier during GRPO (default: 0.0 freezes Engram)",
+    )
+    p.add_argument("--engram-wd", type=float, default=0.0)
+    p.add_argument("--engram-dropout", type=float, default=0.0)
+    p.add_argument("--grad-clip", type=float, default=1.0)
+
+    # Loops & runtime
+    p.add_argument("--min-loops", type=int, default=0)
+    p.add_argument("--max-loops", type=int, default=0)
+    p.add_argument("--eval-loops", type=int, default=0, help="Loops for periodic eval (0 = max_loops)")
+    p.add_argument("--dtype", type=str, default="bf16", choices=["bf16", "fp16", "fp32"])
+    p.add_argument("--grad-checkpoint", action="store_true")
+    p.add_argument(
+        "--grad-checkpoint-mode",
+        type=str,
+        default="none",
+        choices=["none", "mlp", "every2", "full", "loop"],
+    )
+    p.add_argument(
+        "--sdpa-backend",
+        type=str,
+        default="auto",
+        choices=["auto", "cudnn", "flash", "efficient", "math"],
+    )
+    p.add_argument("--no-fused-ops", action="store_true")
+    p.add_argument("--device", type=str, default="auto", choices=["auto", "cuda", "cpu"])
+    p.add_argument("--log-every", type=int, default=5)
+    p.add_argument("--eval-every", type=int, default=50)
+    p.add_argument("--eval-samples", type=int, default=25)
+    p.add_argument("--save-every", type=int, default=100)
+    p.add_argument("--keep-last-ckpts", type=int, default=3)
+    p.add_argument("--resume", type=str, default="")
+    p.add_argument("--backup-dir", type=str, default="")
+    p.add_argument("--backup-url", type=str, default="")
+    p.add_argument("--small-engram-for-test", action="store_true")
+    return p.parse_args(argv)
+
+
+def train_grpo(
+    args: argparse.Namespace,
+    tokenizer=None,
+    model_overrides: Optional[dict[str, Any]] = None,
+) -> dict[str, Any]:
+    set_seed(args.seed)
+
+    if args.device == "auto":
+        device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    else:
+        device = torch.device(args.device)
+
+    use_cuda = device.type == "cuda"
+    if use_cuda:
+        torch.set_float32_matmul_precision("high")
+        torch.backends.cuda.matmul.allow_tf32 = True
+        torch.backends.cudnn.allow_tf32 = True
+    if use_cuda and args.dtype == "bf16":
+        amp_dtype = torch.bfloat16
+    elif use_cuda and args.dtype == "fp16":
+        amp_dtype = torch.float16
+    else:
+        amp_dtype = torch.float32
+
+    use_amp = use_cuda and amp_dtype in (torch.bfloat16, torch.float16)
+    autocast_ctx = (
+        (lambda: torch.amp.autocast(device_type="cuda", dtype=amp_dtype))
+        if use_amp
+        else nullcontext
+    )
+    scaler = torch.amp.GradScaler("cuda", enabled=(use_cuda and amp_dtype == torch.float16))
+
+    out_dir = Path(args.out_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    resume_path = find_resume_checkpoint(out_dir, args.resume)
+    resume_payload = (
+        torch.load(resume_path, map_location="cpu", weights_only=False)
+        if resume_path is not None
+        else None
+    )
+
+    engram_dropout = float(getattr(args, "engram_dropout", 0.0))
+    if resume_payload is not None:
+        cfg = ModelConfig.from_dict(resume_payload["config"])
+        cfg.sdpa_backend = args.sdpa_backend
+        cfg.use_fused_ops = not args.no_fused_ops
+        cfg.engram_dropout = engram_dropout
+        model = build_model(cfg, load_canon_from_tokenizer=False)
+        model.load_state_dict(dict(resume_payload["model_state_dict"]), strict=True)
+    elif args.ckpt:
+        ckpt_payload = torch.load(Path(args.ckpt), map_location="cpu", weights_only=False)
+        cfg = ModelConfig.from_dict(ckpt_payload["config"])
+        cfg.sdpa_backend = args.sdpa_backend
+        cfg.use_fused_ops = not args.no_fused_ops
+        cfg.engram_dropout = engram_dropout
+        model = build_model(cfg, load_canon_from_tokenizer=False)
+        model.load_state_dict(dict(ckpt_payload["model_state_dict"]), strict=True)
+        print(f"[grpo] loaded starting policy weights from {args.ckpt}", flush=True)
+    else:
+        ov: dict[str, Any] = {
+            "sdpa_backend": args.sdpa_backend,
+            "use_fused_ops": not args.no_fused_ops,
+            "engram_dropout": engram_dropout,
+        }
+        if args.small_engram_for_test:
+            ov["engram_2gram_primes"] = (1009, 1013, 1019, 1021)
+            ov["engram_3gram_primes"] = (2003, 2011, 2017, 2027)
+        if model_overrides:
+            ov.update(model_overrides)
+        cfg = get_preset_config(args.variant, **ov)
+        model = build_model(cfg, load_canon_from_tokenizer=False)
+
+    if getattr(model, "engram_table", None) is not None:
+        model.engram_table.dropout.p = engram_dropout
+
+    ckpt_mode = args.grad_checkpoint_mode
+    if args.grad_checkpoint and ckpt_mode == "none":
+        ckpt_mode = "loop" if cfg.is_looped else "full"
+
+    req_min_loops = args.min_loops
+    req_max_loops = args.max_loops
+    if (
+        resume_payload is not None
+        and req_min_loops == 0
+        and req_max_loops == 0
+        and "loop_range" in resume_payload
+    ):
+        lr_saved = resume_payload["loop_range"]
+        req_min_loops = int(lr_saved.get("min", 0))
+        req_max_loops = int(lr_saved.get("max", 0))
+    loop_min, loop_max = resolve_loop_range(cfg, req_min_loops, req_max_loops)
+    eval_loops = args.eval_loops if args.eval_loops > 0 else loop_max
+
+    model.set_grad_checkpointing(ckpt_mode)
+    model.set_sdpa_backend(args.sdpa_backend)
+    model.set_fused_ops(not args.no_fused_ops)
+    model.to(device)
+    param_counts = count_parameters(model)
+
+    if tokenizer is None:
+        tokenizer = load_qwen_tokenizer(cfg.tokenizer_name)
+
+    # Build frozen reference policy when KL penalty is active.
+    ref_model: Optional[nn.Module] = None
+    ref_device = torch.device("cpu") if args.ref_on_cpu else device
+    ref_dtype = torch.float32 if ref_device.type == "cpu" else amp_dtype
+    if args.kl_coef > 0.0:
+        # If resuming, prefer initial --ckpt weights as reference if provided; else current weights.
+        if resume_payload is not None and args.ckpt:
+            init_payload = torch.load(Path(args.ckpt), map_location="cpu", weights_only=False)
+            ref_cfg = ModelConfig.from_dict(init_payload["config"])
+            ref_cfg.sdpa_backend = args.sdpa_backend
+            ref_cfg.use_fused_ops = not args.no_fused_ops
+            ref_cfg.engram_dropout = 0.0
+            ref_model = build_model(ref_cfg, load_canon_from_tokenizer=False)
+            ref_model.load_state_dict(dict(init_payload["model_state_dict"]), strict=True)
+            share_engram_resume = (
+                args.engram_lr_mult == 0.0
+                and ref_device == device
+                and getattr(model, "engram_table", None) is not None
+            )
+            if share_engram_resume:
+                ref_model.engram_table = model.engram_table
+            ref_model.set_grad_checkpointing("none")
+            ref_model.eval()
+            for p in ref_model.parameters():
+                p.requires_grad_(False)
+            if share_engram_resume:
+                em = ref_model.engram_table
+                ref_model.engram_table = None
+                ref_model.to(device=ref_device, dtype=ref_dtype)
+                ref_model.engram_table = em
+            else:
+                ref_model.to(device=ref_device, dtype=ref_dtype)
+        else:
+            ref_model = build_frozen_ref_model(
+                model,
+                cfg,
+                device=ref_device,
+                ref_dtype=ref_dtype,
+                share_engram=(args.engram_lr_mult == 0.0 and ref_device == device),
+            )
+
+    optimizer = build_optimizer(
+        model,
+        optimizer_name=args.optimizer,
+        lr=args.lr,
+        muon_lr=args.muon_lr,
+        weight_decay=args.weight_decay,
+        muon_weight_decay=args.muon_wd,
+        engram_lr_mult=args.engram_lr_mult,
+        engram_weight_decay=args.engram_wd,
+        muon_momentum=args.muon_momentum,
+        use_fused_adamw=use_cuda,
+    )
+
+    start_step = 0
+    tokens_seen = 0
+    if resume_payload is not None:
+        opt_status = load_optimizer_state_compat(
+            optimizer,
+            resume_payload["optimizer_state_dict"],
+            unwrap_model(model),
+            saved_model_sd=resume_payload.get("model_state_dict"),
+        )
+        if scaler.is_enabled() and "scaler_state_dict" in resume_payload:
+            scaler.load_state_dict(resume_payload["scaler_state_dict"])
+        start_step = int(resume_payload.get("step", 0))
+        tokens_seen = int(resume_payload.get("tokens_seen", 0))
+        rng_state = resume_payload.get("rng_state")
+        if rng_state is not None:
+            if "python" in rng_state:
+                random.setstate(rng_state["python"])
+            if "torch" in rng_state:
+                torch.set_rng_state(rng_state["torch"])
+            if use_cuda and rng_state.get("cuda") is not None:
+                torch.cuda.set_rng_state_all(rng_state["cuda"])
+        print(
+            f"[grpo-resume] loaded {resume_path} at step={start_step} opt_state={opt_status}",
+            flush=True,
+        )
+
+    contamination_filter: Optional[ContaminationFilter] = None
+    if args.eval_cache_dir:
+        contamination_filter = ContaminationFilter()
+        loaded = contamination_filter.load_eval_cache_dir(args.eval_cache_dir)
+        print(f"[grpo] loaded {loaded:,d} eval prompts for zero-contamination guard", flush=True)
+
+    families = tuple(f.strip() for f in args.task_families.split(",") if f.strip())
+    pool = VerifiablePromptPool(
+        families=families,
+        prompt_jsonl=args.prompt_jsonl,
+        jsonl_prob=args.jsonl_prob,
+        contamination_filter=contamination_filter,
+        seed=args.seed + start_step,
+    )
+
+    # Fixed held-out synthetic eval set (distinct seed so it never overlaps train prompts)
+    eval_pool = VerifiablePromptPool(
+        families=families,
+        contamination_filter=contamination_filter,
+        seed=args.seed + 999_999,
+    )
+    eval_prompts = eval_pool.sample(args.eval_samples) if args.eval_every > 0 and args.eval_samples > 0 else []
+
+    total_steps = max(1, int(args.max_steps))
+    warmup_steps = int(total_steps * args.warmup_frac)
+    decay_steps = int(total_steps * args.decay_frac)
+    metrics_path = out_dir / "metrics_grpo.jsonl"
+
+    eff_max_seq_len = min(int(args.max_seq_len), int(cfg.max_seq_len))
+    print(
+        f"[grpo] variant={cfg.variant} steps={start_step}->{total_steps} "
+        f"prompts={args.prompts_per_step}xG={args.group_size} max_new={args.max_new_tokens} "
+        f"loops={loop_min}..{loop_max} kl_coef={args.kl_coef} ckpt={ckpt_mode} device={device}",
+        flush=True,
+    )
+
+    rollout_gen = torch.Generator(device=device)
+    rollout_gen.manual_seed(args.seed + 10_000 + start_step)
+
+    reward_history: list[float] = []
+    loss_history: list[float] = []
+    eval_history: list[dict[str, Any]] = []
+    t_log = time.perf_counter()
+
+    for step in range(start_step + 1, total_steps + 1):
+        lr_mult = get_lr_multiplier(
+            args.lr_schedule,
+            step - 1,
+            total_steps,
+            warmup_steps,
+            decay_steps,
+            args.min_lr_ratio,
+            wsd_decay_shape=args.wsd_decay_shape,
+        )
+        for group in optimizer.param_groups:
+            group["lr"] = float(group.get("base_lr", args.lr)) * lr_mult
+
+        step_num_loops: Optional[int] = (
+            (random.randint(loop_min, loop_max) if loop_max > loop_min else loop_min)
+            if cfg.is_looped
+            else None
+        )
+
+        # 1. Sample verifiable prompts & generate G rollouts per prompt with LoopedKVCache
+        prompts = pool.sample(args.prompts_per_step)
+        prompt_id_list, grouped_comps = generate_grouped_rollouts(
+            model,
+            tokenizer,
+            prompts,
+            group_size=args.group_size,
+            rollout_batch_size=args.rollout_batch_size,
+            max_new_tokens=args.max_new_tokens,
+            max_seq_len=eff_max_seq_len,
+            num_loops=step_num_loops,
+            temperature=args.temperature,
+            top_p=args.top_p,
+            device=device,
+            autocast_ctx=autocast_ctx,
+            generator=rollout_gen,
+        )
+
+        # 2. Score every rollout with verifiable reward suite & compute group-relative advantages
+        rollout_items: list[tuple[list[int], list[int], float, RewardBreakdown]] = []
+        all_rewards: list[float] = []
+        n_correct = 0
+        n_fmt = 0
+        n_loop = 0
+        n_unclosed = 0
+        step_comp_tokens = 0
+
+        for pr, p_ids, comps in zip(prompts, prompt_id_list, grouped_comps):
+            group_rbs: list[RewardBreakdown] = []
+            group_rewards: list[float] = []
+            for comp_ids in comps:
+                step_comp_tokens += len(comp_ids)
+                text = tokenizer.decode(comp_ids, skip_special_tokens=False)
+                rb = score_grpo_response(
+                    pr.eval_task,
+                    text,
+                    pr.target,
+                    options=pr.options,
+                    response_token_count=len(comp_ids),
+                    format_bonus=args.format_bonus,
+                    soft_think_tokens=args.soft_think_tokens,
+                    max_think_tokens=args.max_think_tokens,
+                    max_length_penalty=args.max_length_penalty,
+                    loop_penalty_value=args.loop_penalty,
+                )
+                group_rbs.append(rb)
+                group_rewards.append(rb.total)
+                all_rewards.append(rb.total)
+                n_correct += int(rb.correct)
+                n_fmt += int(rb.format_ok)
+                n_loop += int(rb.loop_detected)
+                n_unclosed += int(rb.unclosed_think)
+
+            advs = compute_group_advantages(
+                group_rewards,
+                norm_by_std=args.norm_adv_by_std,
+                adv_clip=args.adv_clip,
+            )
+            for comp_ids, adv, rb in zip(comps, advs, group_rbs):
+                if comp_ids and (abs(adv) > 1e-8 or args.kl_coef > 0.0):
+                    rollout_items.append((p_ids, comp_ids, adv, rb))
+
+        tokens_seen += step_comp_tokens
+        mean_reward = sum(all_rewards) / max(1, len(all_rewards))
+        reward_history.append(mean_reward)
+
+        # 3. Precompute old_logprobs & ref_logprobs (no_grad) before PPO/GRPO update epochs
+        model.eval()
+        cached_rollouts: list[tuple[list[int], list[int], float, torch.Tensor, Optional[torch.Tensor]]] = []
+        with torch.no_grad():
+            for p_ids, comp_ids, adv, _ in rollout_items:
+                old_lp = compute_completion_logprobs(
+                    model,
+                    p_ids,
+                    comp_ids,
+                    num_loops=step_num_loops,
+                    device=device,
+                    autocast_ctx=autocast_ctx,
+                    logprob_chunk_size=args.logprob_chunk_size,
+                ).detach()
+                ref_lp: Optional[torch.Tensor] = None
+                if ref_model is not None and args.kl_coef > 0.0:
+                    ref_ac = (
+                        (lambda: torch.amp.autocast(device_type="cuda", dtype=ref_dtype))
+                        if (ref_device.type == "cuda" and ref_dtype in (torch.bfloat16, torch.float16))
+                        else nullcontext
+                    )
+                    ref_lp = compute_completion_logprobs(
+                        ref_model,
+                        p_ids,
+                        comp_ids,
+                        num_loops=step_num_loops,
+                        device=ref_device,
+                        autocast_ctx=ref_ac,
+                        logprob_chunk_size=args.logprob_chunk_size,
+                    ).to(device=device).detach()
+                cached_rollouts.append((p_ids, comp_ids, adv, old_lp, ref_lp))
+
+        # 4. Clipped GRPO policy updates (microbatched 1 sequence at a time to fit 10 GiB VRAM)
+        model.train()
+        step_loss_val = 0.0
+        step_kl_val = 0.0
+        step_clip_val = 0.0
+        n_updates = 0
+
+        if cached_rollouts:
+            denom = float(len(cached_rollouts))
+            for _ in range(max(1, int(args.grpo_epochs))):
+                optimizer.zero_grad(set_to_none=True)
+                ep_loss = 0.0
+                ep_kl = 0.0
+                ep_clip = 0.0
+                for p_ids, comp_ids, adv, old_lp, ref_lp in cached_rollouts:
+                    new_lp = compute_completion_logprobs(
+                        model,
+                        p_ids,
+                        comp_ids,
+                        num_loops=step_num_loops,
+                        device=device,
+                        autocast_ctx=autocast_ctx,
+                        logprob_chunk_size=args.logprob_chunk_size,
+                    )
+                    item_loss, item_kl, item_clip = compute_grpo_token_loss(
+                        new_lp,
+                        old_lp,
+                        adv,
+                        ref_logp=ref_lp,
+                        clip_eps=args.clip_eps,
+                        kl_coef=args.kl_coef,
+                    )
+                    scaled_loss = item_loss / denom
+                    if scaler.is_enabled():
+                        scaler.scale(scaled_loss).backward()
+                    else:
+                        scaled_loss.backward()
+                    ep_loss += float(item_loss.detach().item()) / denom
+                    ep_kl += float(item_kl.detach().item()) / denom
+                    ep_clip += float(item_clip.detach().item()) / denom
+
+                step_ok = True
+                if args.grad_clip > 0:
+                    if scaler.is_enabled():
+                        scaler.unscale_(optimizer)
+                    total_norm = torch.nn.utils.clip_grad_norm_(model.parameters(), args.grad_clip)
+                    if not scaler.is_enabled() and not bool(torch.isfinite(total_norm).item()):
+                        step_ok = False
+                        print(
+                            f"[grpo-warn] step={step} non-finite grad_norm={total_norm}; skipping",
+                            flush=True,
+                        )
+                if step_ok:
+                    if scaler.is_enabled():
+                        scaler.step(optimizer)
+                        scaler.update()
+                    else:
+                        optimizer.step()
+                else:
+                    optimizer.zero_grad(set_to_none=True)
+
+                step_loss_val += ep_loss
+                step_kl_val += ep_kl
+                step_clip_val += ep_clip
+                n_updates += 1
+
+        if n_updates > 0:
+            step_loss_val /= n_updates
+            step_kl_val /= n_updates
+            step_clip_val /= n_updates
+        loss_history.append(step_loss_val)
+
+        # 5. Logging
+        if step % args.log_every == 0 or step == start_step + 1 or step == total_steps:
+            dt = max(1e-6, time.perf_counter() - t_log)
+            n_tot = max(1, len(all_rewards))
+            cur_lr = optimizer.param_groups[0]["lr"]
+            rec = {
+                "step": step,
+                "tokens_seen": tokens_seen,
+                "grpo_loss": round(step_loss_val, 5),
+                "mean_reward": round(mean_reward, 4),
+                "acc": round(n_correct / n_tot, 4),
+                "format_rate": round(n_fmt / n_tot, 4),
+                "loop_rate": round(n_loop / n_tot, 4),
+                "unclosed_rate": round(n_unclosed / n_tot, 4),
+                "kl": round(step_kl_val, 5),
+                "clip_frac": round(step_clip_val, 4),
+                "active_rollouts": len(cached_rollouts),
+                "num_loops": step_num_loops if step_num_loops is not None else 1,
+                "lr": cur_lr,
+                "sec": round(dt, 2),
+            }
+            print(
+                f"[grpo] step {step:5d}/{total_steps} | rew {mean_reward:+.3f} | "
+                f"acc {rec['acc']*100:5.1f}% | fmt {rec['format_rate']*100:5.1f}% | "
+                f"loop {rec['loop_rate']*100:4.1f}% | kl {step_kl_val:.4f} | "
+                f"loss {step_loss_val:+.4f} | lr {cur_lr:.2e}",
+                flush=True,
+            )
+            with metrics_path.open("a", encoding="utf-8") as f:
+                f.write(json.dumps(rec) + "\n")
+            t_log = time.perf_counter()
+
+        # 6. Periodic held-out verifiable eval
+        if eval_prompts and args.eval_every > 0 and (step % args.eval_every == 0 or step == total_steps):
+            ev = evaluate_grpo_policy(
+                model,
+                tokenizer,
+                eval_prompts,
+                max_new_tokens=args.max_new_tokens,
+                max_seq_len=eff_max_seq_len,
+                num_loops=eval_loops if cfg.is_looped else None,
+                rollout_batch_size=args.rollout_batch_size,
+                device=device,
+                autocast_ctx=autocast_ctx,
+                soft_think_tokens=args.soft_think_tokens,
+                max_think_tokens=args.max_think_tokens,
+            )
+            ev["step"] = step
+            eval_history.append(ev)
+            print(
+                f"[grpo-eval] step {step:5d} | acc {ev['acc']*100:5.1f}% | "
+                f"fmt {ev['format_rate']*100:5.1f}% | loop {ev['loop_rate']*100:4.1f}% | "
+                f"think_tok {ev['mean_think_tokens']:.1f} | rew {ev['mean_reward']:+.3f}",
+                flush=True,
+            )
+            with metrics_path.open("a", encoding="utf-8") as f:
+                f.write(json.dumps({"eval": ev}) + "\n")
+
+        # 7. Checkpointing
+        if args.save_every > 0 and step % args.save_every == 0:
+            step_ckpt = out_dir / f"ckpt_step_{step}.pt"
+            latest_ckpt = out_dir / "ckpt_latest.pt"
+            save_checkpoint(
+                step_ckpt,
+                model,
+                optimizer,
+                cfg,
+                step,
+                tokens_seen,
+                None,
+                param_counts,
+                scaler=scaler,
+                extra_meta={"loop_range": {"min": loop_min, "max": loop_max}, "stage": "grpo"},
+            )
+            link_or_copy_checkpoint(step_ckpt, latest_ckpt)
+            if args.backup_dir or args.backup_url:
+                backup_checkpoint(latest_ckpt, backup_dir=args.backup_dir, backup_url=args.backup_url)
+            rotate_step_checkpoints(out_dir, args.keep_last_ckpts)
+
+    final_ckpt = out_dir / "ckpt_final.pt"
+    if total_steps > start_step or not final_ckpt.exists():
+        save_checkpoint(
+            final_ckpt,
+            model,
+            optimizer,
+            cfg,
+            total_steps,
+            tokens_seen,
+            None,
+            param_counts,
+            scaler=scaler,
+            backup_dir=args.backup_dir,
+            backup_url=args.backup_url,
+            extra_meta={"loop_range": {"min": loop_min, "max": loop_max}, "stage": "grpo"},
+        )
+        link_or_copy_checkpoint(final_ckpt, out_dir / "ckpt_latest.pt")
+
+    return {
+        "final_checkpoint": str(final_ckpt),
+        "steps": total_steps,
+        "tokens_seen": tokens_seen,
+        "reward_history": reward_history,
+        "loss_history": loss_history,
+        "eval_history": eval_history,
+    }
+
+
+def main(argv: Optional[list[str]] = None) -> None:
+    args = parse_args(argv)
+    train_grpo(args)
+
+
+if __name__ == "__main__":
+    main()
