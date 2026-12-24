@@ -659,6 +659,13 @@ def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
     p.add_argument("--muon-wd", type=float, default=0.01)
     p.add_argument("--muon-momentum", type=float, default=0.95)
     p.add_argument("--lr-schedule", type=str, default="cosine", choices=["wsd", "cosine"])
+    p.add_argument(
+        "--wsd-decay-shape",
+        type=str,
+        default="linear",
+        choices=["linear", "cosine"],
+        help="Decay shape for WSD schedule (default: linear)",
+    )
     p.add_argument("--min-lr-ratio", type=float, default=0.05)
     p.add_argument("--weight-decay", type=float, default=0.01)
     p.add_argument(
@@ -699,7 +706,7 @@ def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
         "--grad-checkpoint-mode",
         type=str,
         default="none",
-        choices=["none", "mlp", "every2", "full"],
+        choices=["none", "mlp", "every2", "full", "loop"],
     )
     p.add_argument(
         "--ce-backend",
@@ -738,6 +745,19 @@ def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
         default=0,
         help="Maximum loop count for variable-loop SFT (0 = fixed model default_num_loops)",
     )
+    p.add_argument(
+        "--loop-schedule",
+        type=str,
+        default="uniform",
+        choices=["uniform", "high_weighted", "curriculum"],
+        help="How to sample loop count R in [min_loops, max_loops] per step (default: uniform)",
+    )
+    p.add_argument(
+        "--assistant-only",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Supervise assistant tokens only (default: True)",
+    )
     p.add_argument("--device", type=str, default="auto", choices=["auto", "cuda", "cpu"])
     p.add_argument("--log-every", type=int, default=10)
     p.add_argument("--save-every", type=int, default=250)
@@ -747,11 +767,44 @@ def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
         default=3,
         help="Maximum number of ckpt_step_*.pt files to retain (<=0 keeps all)",
     )
+    p.add_argument(
+        "--keep-decay-ckpts",
+        action="store_true",
+        help="Preserve checkpoints saved during WSD decay phase (for WiSE-FT / model souping)",
+    )
     p.add_argument("--resume", type=str, default="")
     p.add_argument("--backup-dir", type=str, default="")
     p.add_argument("--backup-url", type=str, default="")
     p.add_argument("--small-engram-for-test", action="store_true")
     return p.parse_args(argv)
+
+
+def _sample_step_loops(
+    loop_min: int,
+    loop_max: int,
+    step: int,
+    total_steps: int,
+    schedule: str = "uniform",
+) -> int:
+    """Sample loop count R in [loop_min, loop_max] for a training step."""
+    if loop_max <= loop_min:
+        return int(loop_min)
+    choices = list(range(loop_min, loop_max + 1))
+    if schedule == "high_weighted":
+        # Weight higher loop counts proportionally to R so deeper reasoning loops get more updates.
+        return random.choices(choices, weights=[float(r) for r in choices], k=1)[0]
+    if schedule == "curriculum":
+        frac = min(1.0, max(0.0, float(step - 1) / float(max(1, total_steps - 1))))
+        if frac < 0.5:
+            # First half: linearly unlock from loop_min up to loop_max.
+            hi = loop_min + int(round((loop_max - loop_min) * (frac * 2.0)))
+            hi = max(loop_min, min(loop_max, hi))
+            return random.randint(loop_min, hi)
+        # Second half: bias toward upper half of [loop_min, loop_max] while retaining lower loops.
+        mid = (loop_min + loop_max) // 2
+        weights = [1.0 if r < mid else 2.5 for r in choices]
+        return random.choices(choices, weights=weights, k=1)[0]
+    return random.randint(loop_min, loop_max)
 
 
 def train_sft(
@@ -946,6 +999,7 @@ def train_sft(
         seed=args.seed,
         pin_memory=use_cuda,
         prefetch_batches=args.prefetch_batches if use_cuda else 0,
+        assistant_only=bool(getattr(args, "assistant_only", True)),
     )
     if resume_payload is not None and "data_state" in resume_payload:
         stream.load_state_dict(resume_payload["data_state"])
@@ -991,9 +1045,20 @@ def train_sft(
     ]
 
     try:
+        wsd_decay_shape = str(getattr(args, "wsd_decay_shape", "linear"))
+        loop_schedule = str(getattr(args, "loop_schedule", "uniform"))
+        keep_decay_ckpts = bool(getattr(args, "keep_decay_ckpts", False))
+        decay_start_step = max(1, total_steps - decay_steps) if args.lr_schedule == "wsd" else total_steps + 1
+
         for step in range(start_step + 1, total_steps + 1):
             lr_mult = get_lr_multiplier(
-                args.lr_schedule, step - 1, total_steps, warmup_steps, decay_steps, args.min_lr_ratio
+                args.lr_schedule,
+                step - 1,
+                total_steps,
+                warmup_steps,
+                decay_steps,
+                args.min_lr_ratio,
+                wsd_decay_shape=wsd_decay_shape,
             )
             for group in optimizer.param_groups:
                 group["lr"] = float(group.get("base_lr", args.lr)) * lr_mult
@@ -1001,8 +1066,8 @@ def train_sft(
             optimizer.zero_grad(set_to_none=True)
             accum_loss = torch.zeros((), dtype=torch.float32, device=device)
             if cfg.is_looped:
-                step_num_loops: Optional[int] = (
-                    random.randint(loop_min, loop_max) if loop_max > loop_min else loop_min
+                step_num_loops: Optional[int] = _sample_step_loops(
+                    loop_min, loop_max, step, total_steps, schedule=loop_schedule
                 )
             else:
                 step_num_loops = None
@@ -1136,7 +1201,8 @@ def train_sft(
                     backup_checkpoint(
                         latest_ckpt, backup_dir=args.backup_dir, backup_url=args.backup_url
                     )
-                rotate_step_checkpoints(out_dir, args.keep_last_ckpts)
+                if not (keep_decay_ckpts and step >= decay_start_step):
+                    rotate_step_checkpoints(out_dir, args.keep_last_ckpts)
 
         final_ckpt = out_dir / "ckpt_final.pt"
         if total_steps > start_step or not final_ckpt.exists():
