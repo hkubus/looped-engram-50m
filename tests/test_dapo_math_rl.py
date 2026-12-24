@@ -806,6 +806,37 @@ def test_mc_and_pretrain_replay_contamination_and_math100m_quota(monkeypatch):
     assert psr._is_record_contaminated({"messages": [{"role": "user", "content": eval_text}]}, cf) is True
     assert psr._is_record_contaminated({"raw_prompt": "What color is the sky?", "raw_completion": " blue"}, cf) is False
 
+    # P0-3: PIQA uses parquet-backed mirror tuple matching eval_mc.py (avoids datasets>=5 script crash)
+    piqa_entry = next(src for src in psr.MC_REPLAY_SOURCES if src[3] == "mc_replay_piqa")
+    assert piqa_entry[0] == ("baber/piqa", "lighteval/piqa", "ybisk/piqa")
+
+    # Verify _iter_single_mc_source mirror fallback when first mirror raises
+    import datasets as hf_datasets
+
+    tried_repos: list[str] = []
+
+    class _FakeStreamDS:
+        def shuffle(self, seed=42, buffer_size=2000):
+            return [
+                {"goal": "How to boil water?", "sol1": "Heat it on a stove", "sol2": "Freeze it", "label": 0}
+            ]
+
+    def _fake_load_dataset(repo, name=None, split="train", streaming=True):
+        tried_repos.append(repo)
+        if repo == "baber/piqa":
+            raise RuntimeError("transient mirror error")
+        return _FakeStreamDS()
+
+    monkeypatch.setattr(hf_datasets, "load_dataset", _fake_load_dataset)
+    fb_items = list(
+        psr._iter_single_mc_source(
+            piqa_entry[0], None, "train", "mc_replay_piqa", tok, seed=42, contamination_filter=cf
+        )
+    )
+    assert tried_repos == ["baber/piqa", "lighteval/piqa"]
+    assert len(fb_items) == 1
+    assert fb_items[0][0]["raw_completion"].strip() == "Heat it on a stove"
+
     # P0-3: MC_REPLAY_SOURCES total capacity exceeds math-100m 60,000 target and backfills cleanly
     total_mc_cap = sum(src[4] for src in psr.MC_REPLAY_SOURCES)
     math100m_mc_target = int(round(psr.SFT_PRESETS["math-100m"]["total_examples"] * psr.SFT_PRESETS["math-100m"]["mc_replay_ratio"]))

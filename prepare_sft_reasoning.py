@@ -882,9 +882,10 @@ def _iter_sciq(
 
 # Clean MC train sources with known approximate train split sizes (total ~76k rows,
 # comfortably covering `math-100m`'s 60k MC replay target with backfill headroom).
-MC_REPLAY_SOURCES: tuple[tuple[str, Optional[str], str, str, int], ...] = (
+# Prefer parquet-backed PIQA mirrors first (datasets>=3 dropped legacy scripts like ybisk/piqa).
+MC_REPLAY_SOURCES: tuple[tuple[str | tuple[str, ...], Optional[str], str, str, int], ...] = (
     ("Rowan/hellaswag", None, "train", "mc_replay_hellaswag", 39_905),
-    ("ybisk/piqa", None, "train", "mc_replay_piqa", 16_113),
+    (("baber/piqa", "lighteval/piqa", "ybisk/piqa"), None, "train", "mc_replay_piqa", 16_113),
     ("allenai/sciq", None, "train", "mc_replay_sciq", 11_679),
     ("allenai/openbookqa", "main", "train", "mc_replay_openbookqa", 4_957),
     ("allenai/ai2_arc", "ARC-Easy", "train", "mc_replay_arc_easy", 2_251),
@@ -893,7 +894,7 @@ MC_REPLAY_SOURCES: tuple[tuple[str, Optional[str], str, str, int], ...] = (
 
 
 def _iter_single_mc_source(
-    repo: str,
+    repo: str | tuple[str, ...],
     cfg_name: Optional[str],
     split: str,
     tag: str,
@@ -904,7 +905,18 @@ def _iter_single_mc_source(
 ) -> Iterator[tuple[dict[str, Any], int, int]]:
     from datasets import load_dataset
 
-    ds = load_dataset(repo, name=cfg_name, split=split, streaming=True)
+    candidates = (repo,) if isinstance(repo, str) else tuple(repo)
+    ds = None
+    last_err: Optional[Exception] = None
+    for cand in candidates:
+        try:
+            ds = load_dataset(cand, name=cfg_name, split=split, streaming=True)
+            break
+        except Exception as err:
+            last_err = err
+    if ds is None:
+        raise RuntimeError(f"Failed to load MC replay dataset {candidates}: {last_err}")
+
     ds = ds.shuffle(seed=seed, buffer_size=2000)
     for row in ds:
         item = format_mc_replay_row(
