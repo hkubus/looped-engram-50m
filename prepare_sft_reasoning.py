@@ -32,9 +32,38 @@ from eval_reasoning import (
 from reasoning_tasks import (
     ContaminationFilter,
     SYNTHETIC_TASK_FAMILIES,
+    TIER_FAMILIES,
     generate_verifiable_example,
 )
 from tokenizer_utils import load_qwen_tokenizer
+
+
+SFT_PRESETS: dict[str, dict[str, Any]] = {
+    "default": {
+        "total_examples": 120_000,
+        "reasoning_ratio": 0.50,
+        "smoltalk_ratio": 0.25,
+        "mc_replay_ratio": 0.15,
+        "pretrain_replay_ratio": 0.10,
+        "synth_reasoning_frac": 0.35,
+        "math_synth_weight": 1.0,
+        "use_tiered_synth": False,
+        "target_tokens_min": 18_000_000,
+        "target_tokens_max": 35_000_000,
+    },
+    "math-100m": {
+        "total_examples": 400_000,
+        "reasoning_ratio": 0.55,
+        "smoltalk_ratio": 0.20,
+        "mc_replay_ratio": 0.15,
+        "pretrain_replay_ratio": 0.10,
+        "synth_reasoning_frac": 0.30,
+        "math_synth_weight": 2.5,
+        "use_tiered_synth": True,
+        "target_tokens_min": 80_000_000,
+        "target_tokens_max": 100_000_000,
+    },
+}
 
 
 _CALC_TAG_RE = re.compile(r"<<[^<>]*>>")
@@ -656,6 +685,8 @@ def _iter_synthetic_reasoning(
     seed: int,
     contamination_filter: Optional[ContaminationFilter] = None,
     families: tuple[str, ...] = SYNTHETIC_TASK_FAMILIES,
+    use_tiered_synth: bool = False,
+    math_synth_weight: float = 1.0,
 ) -> Iterator[tuple[dict[str, Any], int, int]]:
     """Yield verified, contamination-free synthetic CoT traces across all reasoning families."""
     if limit <= 0:
@@ -664,17 +695,33 @@ def _iter_synthetic_reasoning(
     emitted = 0
     attempts = 0
     max_attempts = max(limit * 6, 1000)
+    min_tok_floor = 4 if use_tiered_synth else min(min_think_tokens, 10)
     while emitted < limit and attempts < max_attempts:
         attempts += 1
-        fam = families[emitted % len(families)]
-        ex = generate_verifiable_example(
-            rng,
-            family=fam,
-            contamination_filter=contamination_filter,
-        )
+        if use_tiered_synth:
+            tier = rng.choices([1, 2, 3], weights=[0.30, 0.40, 0.30], k=1)[0]
+            allowed = [f for f in families if f in TIER_FAMILIES[tier]] or list(families)
+            weights = [
+                float(math_synth_weight) if f in ("arithmetic", "word_math") else 1.0
+                for f in allowed
+            ]
+            fam = rng.choices(allowed, weights=weights, k=1)[0]
+            ex = generate_verifiable_example(
+                rng,
+                family=fam,
+                tier=tier,
+                contamination_filter=contamination_filter,
+            )
+        else:
+            fam = families[emitted % len(families)]
+            ex = generate_verifiable_example(
+                rng,
+                family=fam,
+                contamination_filter=contamination_filter,
+            )
         rec = ex.to_sft_record(source_prefix="synth")
         think_toks = count_tokens(tokenizer, ex.think)
-        if think_toks < min(min_think_tokens, 10) or think_toks > max_think_tokens:
+        if think_toks < min_tok_floor or think_toks > max_think_tokens:
             continue
         tot_toks = (
             count_tokens(tokenizer, rec["messages"][0]["content"])
@@ -945,12 +992,12 @@ def _round_robin_pool(
 
 def build_sft_reasoning_dataset(
     out_path: Path,
-    total_examples: int = 120_000,
-    reasoning_ratio: float = 0.50,
-    smoltalk_ratio: float = 0.25,
-    mc_replay_ratio: float = 0.15,
-    pretrain_replay_ratio: float = 0.10,
-    synth_reasoning_frac: float = 0.35,
+    total_examples: Optional[int] = None,
+    reasoning_ratio: Optional[float] = None,
+    smoltalk_ratio: Optional[float] = None,
+    mc_replay_ratio: Optional[float] = None,
+    pretrain_replay_ratio: Optional[float] = None,
+    synth_reasoning_frac: Optional[float] = None,
     sciq_num_options: int = 3,
     min_think_tokens: int = 15,
     max_think_tokens: int = 1024,
@@ -962,18 +1009,36 @@ def build_sft_reasoning_dataset(
     eval_cache_dir: str = "",
     contamination_filter: Optional[ContaminationFilter] = None,
     offline_synth_only: bool = False,
+    preset: str = "default",
+    use_tiered_synth: Optional[bool] = None,
+    math_synth_weight: Optional[float] = None,
     tokenizer=None,
 ) -> dict[str, Any]:
     """Stream, filter, interleave, and write the curated Stage 3 SFT v2 JSONL mix.
 
-    Default mix (B5 + SFT v2):
-      - 50% reasoning (35% verified synthetic arithmetic/word_math/bool_logic/navigation/
-        object_tracking + GSM8K train + SVAMP train + 3-option SciQ + MetaMathQA + Orca-Math,
-        supporting `<think>` budgets up to 1024 tokens with zero eval contamination)
-      - 25% SmolTalk general chat
-      - 15% raw MC completion replay
-      - 10% FineWeb-Edu pretraining replay
+    Presets:
+      - `default`: 120k examples (~25-30M tok), 50% reasoning / 25% SmolTalk / 15% MC / 10% pretrain
+      - `math-100m`: 400k examples (~80-100M tok), 55% math-heavy reasoning (SVAMP + GSM8K +
+        MetaMath + Orca-Math + tiered synthetic math/logic) / 20% SmolTalk / 15% MC / 10% pretrain
     """
+    if preset not in SFT_PRESETS:
+        raise ValueError(f"Unknown SFT preset: {preset!r} (expected one of {sorted(SFT_PRESETS)})")
+    p_cfg = SFT_PRESETS[preset]
+    total_examples_val = int(p_cfg["total_examples"] if total_examples is None else total_examples)
+    reasoning_ratio_val = float(p_cfg["reasoning_ratio"] if reasoning_ratio is None else reasoning_ratio)
+    smoltalk_ratio_val = float(p_cfg["smoltalk_ratio"] if smoltalk_ratio is None else smoltalk_ratio)
+    mc_replay_ratio_val = float(p_cfg["mc_replay_ratio"] if mc_replay_ratio is None else mc_replay_ratio)
+    pretrain_replay_ratio_val = float(
+        p_cfg["pretrain_replay_ratio"] if pretrain_replay_ratio is None else pretrain_replay_ratio
+    )
+    synth_reasoning_frac_val = float(
+        p_cfg["synth_reasoning_frac"] if synth_reasoning_frac is None else synth_reasoning_frac
+    )
+    use_tiered_val = bool(p_cfg["use_tiered_synth"] if use_tiered_synth is None else use_tiered_synth)
+    math_synth_weight_val = float(
+        p_cfg["math_synth_weight"] if math_synth_weight is None else math_synth_weight
+    )
+
     if tokenizer is None:
         tokenizer = load_qwen_tokenizer()
 
@@ -987,12 +1052,12 @@ def build_sft_reasoning_dataset(
         )
 
     if offline_synth_only:
-        target_reasoning = int(total_examples)
+        target_reasoning = int(total_examples_val)
         target_chat = 0
         target_mc_replay = 0
         target_pretrain_replay = 0
         ratios = [1.0, 0.0, 0.0, 0.0]
-        reasoning_iters: list[tuple[str, Iterator[tuple[dict[str, Any], int, int]]]] = [
+        reasoning_iters: list[tuple[Any, ...]] = [
             (
                 "synth_reasoning",
                 _iter_synthetic_reasoning(
@@ -1002,36 +1067,38 @@ def build_sft_reasoning_dataset(
                     max_think_tokens,
                     seed + 5,
                     contamination_filter=contamination_filter,
+                    use_tiered_synth=use_tiered_val,
+                    math_synth_weight=math_synth_weight_val,
                 ),
             ),
         ]
-        chat_iters: list[tuple[str, Iterator[tuple[dict[str, Any], int, int]]]] = []
+        chat_iters: list[tuple[Any, ...]] = []
     else:
         ratios = [
-            max(0.0, float(reasoning_ratio)),
-            max(0.0, float(smoltalk_ratio)),
-            max(0.0, float(mc_replay_ratio)),
-            max(0.0, float(pretrain_replay_ratio)),
+            max(0.0, reasoning_ratio_val),
+            max(0.0, smoltalk_ratio_val),
+            max(0.0, mc_replay_ratio_val),
+            max(0.0, pretrain_replay_ratio_val),
         ]
         ratio_sum = sum(ratios)
         if ratio_sum <= 0.0:
             raise ValueError("Sum of dataset mix ratios must be > 0")
         ratios = [r / ratio_sum for r in ratios]
 
-        target_reasoning = int(round(total_examples * ratios[0]))
-        target_chat = int(round(total_examples * ratios[1]))
-        target_mc_replay = int(round(total_examples * ratios[2]))
+        target_reasoning = int(round(total_examples_val * ratios[0]))
+        target_chat = int(round(total_examples_val * ratios[1]))
+        target_mc_replay = int(round(total_examples_val * ratios[2]))
         target_pretrain_replay = max(
-            0, total_examples - target_reasoning - target_chat - target_mc_replay
+            0, total_examples_val - target_reasoning - target_chat - target_mc_replay
         )
 
         # Reasoning quotas: verified synthetic skill families + GSM8K/SVAMP/SciQ train + MetaMath/Orca.
-        synth_frac = min(1.0, max(0.0, float(synth_reasoning_frac)))
+        synth_frac = min(1.0, max(0.0, synth_reasoning_frac_val))
         q_synth = int(round(target_reasoning * synth_frac))
         hf_reason = max(0, target_reasoning - q_synth)
         q_gsm8k = min(7_500, int(round(hf_reason * 0.18)))
-        q_svamp = min(700, int(round(hf_reason * 0.05)))
-        q_sciq = min(7_500, int(round(hf_reason * 0.15)))
+        q_svamp = min(700, max(700, int(round(hf_reason * 0.05))) if preset == "math-100m" and hf_reason >= 700 else int(round(hf_reason * 0.05)))
+        q_sciq = min(5_000 if preset == "math-100m" else 7_500, int(round(hf_reason * (0.05 if preset == "math-100m" else 0.15))))
         rem_reason = max(0, hf_reason - q_gsm8k - q_svamp - q_sciq)
         q_metamath = rem_reason // 2
         q_orca = rem_reason - q_metamath
@@ -1057,6 +1124,8 @@ def build_sft_reasoning_dataset(
                     max_think_tokens,
                     seed + 5,
                     contamination_filter=contamination_filter,
+                    use_tiered_synth=use_tiered_val,
+                    math_synth_weight=math_synth_weight_val,
                 ),
                 q_synth,
             ),
@@ -1219,9 +1288,11 @@ def build_sft_reasoning_dataset(
     buf: list[str] = []
     source_counts: Counter[str] = Counter()
     source_tokens: Counter[str] = Counter()
+    tier_counts: Counter[str] = Counter()
     think_lengths: list[int] = []
     total_written = 0
     total_tokens = 0
+    contamination_hits = 0
     t0 = time.perf_counter()
 
     def _emit_line(f_out, line: str) -> None:
@@ -1262,10 +1333,21 @@ def build_sft_reasoning_dataset(
                     active_streams.pop(pick_idx)
                     continue
 
+                if contamination_filter is not None and rec.get("messages"):
+                    user_msg = next(
+                        (m.get("content", "") for m in rec["messages"] if m.get("role") == "user"),
+                        "",
+                    )
+                    if user_msg and contamination_filter.is_contaminated(user_msg):
+                        contamination_hits += 1
+                        continue
+
                 pool_emitted[pool_name] += 1
                 src = rec["source"]
                 source_counts[src] += 1
                 source_tokens[src] += tot_toks
+                if "tier" in rec:
+                    tier_counts[str(rec["tier"])] += 1
                 total_tokens += tot_toks
                 if think_toks > 0:
                     think_lengths.append(think_toks)
@@ -1275,7 +1357,7 @@ def build_sft_reasoning_dataset(
                 if total_written % 20_000 == 0:
                     dt = max(1e-6, time.perf_counter() - t0)
                     print(
-                        f"[prepare_sft] {total_written:,d}/{total_examples:,d} examples "
+                        f"[prepare_sft] {total_written:,d}/{total_examples_val:,d} examples "
                         f"({total_tokens / 1e6:.1f}M est tokens, {total_written / dt:,.0f} ex/s)",
                         flush=True,
                     )
@@ -1311,13 +1393,16 @@ def build_sft_reasoning_dataset(
     }
     stats = {
         "output_path": str(out_path),
+        "preset": preset,
         "total_examples": total_written,
         "reasoning_examples": reasoning_count,
         "chat_examples": chat_count,
         "reasoning_frac": round(reasoning_count / max(1, total_written), 4),
         "est_total_tokens": total_tokens,
+        "contamination_hits": contamination_hits,
         "source_counts": dict(sorted(source_counts.items())),
         "source_tokens": dict(sorted(source_tokens.items())),
+        "tier_counts": dict(sorted(tier_counts.items())),
         "think_token_stats": think_stats,
         "elapsed_sec": round(time.perf_counter() - t0, 1),
     }
@@ -1351,20 +1436,27 @@ def build_sft_reasoning_dataset(
 def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
     p = argparse.ArgumentParser(description="Prepare Stage 3 Reasoning SFT JSONL dataset")
     p.add_argument(
+        "--preset",
+        type=str,
+        default="default",
+        choices=sorted(SFT_PRESETS.keys()),
+        help="Dataset mix preset ('default' or 'math-100m' targeting ~80-100M math-heavy tokens)",
+    )
+    p.add_argument(
         "--out",
         type=str,
         default="/var/tmp/le50m_sft/sft_reasoning_mix.jsonl",
         help="Output JSONL path",
     )
-    p.add_argument("--total-examples", type=int, default=120_000)
-    p.add_argument("--reasoning-ratio", type=float, default=0.50)
-    p.add_argument("--smoltalk-ratio", type=float, default=0.25)
-    p.add_argument("--mc-replay-ratio", type=float, default=0.15)
-    p.add_argument("--pretrain-replay-ratio", type=float, default=0.10)
+    p.add_argument("--total-examples", type=int, default=None)
+    p.add_argument("--reasoning-ratio", type=float, default=None)
+    p.add_argument("--smoltalk-ratio", type=float, default=None)
+    p.add_argument("--mc-replay-ratio", type=float, default=None)
+    p.add_argument("--pretrain-replay-ratio", type=float, default=None)
     p.add_argument(
         "--synth-reasoning-frac",
         type=float,
-        default=0.35,
+        default=None,
         help="Fraction of the reasoning pool from verified synthetic arithmetic/word/bool/nav/track3 generators",
     )
     p.add_argument("--sciq-num-options", type=int, default=3, choices=[3, 4])
@@ -1386,7 +1478,23 @@ def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
         action="store_true",
         help="Generate 100% offline verified synthetic reasoning dataset without HF downloads",
     )
-    return p.parse_args(argv)
+    args = p.parse_args(argv)
+    p_cfg = SFT_PRESETS[args.preset]
+    if args.total_examples is None:
+        args.total_examples = int(p_cfg["total_examples"])
+    if args.reasoning_ratio is None:
+        args.reasoning_ratio = float(p_cfg["reasoning_ratio"])
+    if args.smoltalk_ratio is None:
+        args.smoltalk_ratio = float(p_cfg["smoltalk_ratio"])
+    if args.mc_replay_ratio is None:
+        args.mc_replay_ratio = float(p_cfg["mc_replay_ratio"])
+    if args.pretrain_replay_ratio is None:
+        args.pretrain_replay_ratio = float(p_cfg["pretrain_replay_ratio"])
+    if args.synth_reasoning_frac is None:
+        args.synth_reasoning_frac = float(p_cfg["synth_reasoning_frac"])
+    args.use_tiered_synth = bool(p_cfg["use_tiered_synth"])
+    args.math_synth_weight = float(p_cfg["math_synth_weight"])
+    return args
 
 
 def main(argv: Optional[list[str]] = None) -> None:
@@ -1409,6 +1517,9 @@ def main(argv: Optional[list[str]] = None) -> None:
         seed=args.seed,
         eval_cache_dir=args.eval_cache_dir,
         offline_synth_only=args.offline_synth_only,
+        preset=args.preset,
+        use_tiered_synth=args.use_tiered_synth,
+        math_synth_weight=args.math_synth_weight,
     )
 
 

@@ -647,9 +647,16 @@ def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
     p.add_argument("--out-dir", type=str, default="runs/sft")
     p.add_argument("--seed", type=int, default=42)
     p.add_argument("--seq-len", type=int, default=2048)
+    p.add_argument(
+        "--preset",
+        type=str,
+        default="default",
+        choices=["default", "math-100m"],
+        help="SFT training preset ('math-100m' sets 100M token budget, WSD schedule, loop grad-ckpt, curriculum loops)",
+    )
     p.add_argument("--batch-size", type=int, default=4)
     p.add_argument("--grad-accum", type=int, default=8)
-    p.add_argument("--max-tokens", type=int, default=200_000_000)
+    p.add_argument("--max-tokens", type=int, default=None)
     p.add_argument("--max-steps", type=int, default=0)
 
     # Data
@@ -665,7 +672,7 @@ def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
     p.add_argument("--muon-lr", type=float, default=2e-4)
     p.add_argument("--muon-wd", type=float, default=0.01)
     p.add_argument("--muon-momentum", type=float, default=0.95)
-    p.add_argument("--lr-schedule", type=str, default="cosine", choices=["wsd", "cosine"])
+    p.add_argument("--lr-schedule", type=str, default=None, choices=["wsd", "cosine"])
     p.add_argument(
         "--wsd-decay-shape",
         type=str,
@@ -712,7 +719,7 @@ def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
     p.add_argument(
         "--grad-checkpoint-mode",
         type=str,
-        default="none",
+        default=None,
         choices=["none", "mlp", "every2", "full", "loop"],
     )
     p.add_argument(
@@ -755,7 +762,7 @@ def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
     p.add_argument(
         "--loop-schedule",
         type=str,
-        default="uniform",
+        default=None,
         choices=["uniform", "high_weighted", "curriculum"],
         help="How to sample loop count R in [min_loops, max_loops] per step (default: uniform)",
     )
@@ -783,7 +790,26 @@ def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
     p.add_argument("--backup-dir", type=str, default="")
     p.add_argument("--backup-url", type=str, default="")
     p.add_argument("--small-engram-for-test", action="store_true")
-    return p.parse_args(argv)
+    args = p.parse_args(argv)
+    if args.preset == "math-100m":
+        if args.max_tokens is None:
+            args.max_tokens = 100_000_000
+        if args.lr_schedule is None:
+            args.lr_schedule = "wsd"
+        if args.grad_checkpoint_mode is None:
+            args.grad_checkpoint_mode = "loop"
+        if args.loop_schedule is None:
+            args.loop_schedule = "curriculum"
+    else:
+        if args.max_tokens is None:
+            args.max_tokens = 200_000_000
+        if args.lr_schedule is None:
+            args.lr_schedule = "cosine"
+        if args.grad_checkpoint_mode is None:
+            args.grad_checkpoint_mode = "none"
+        if args.loop_schedule is None:
+            args.loop_schedule = "uniform"
+    return args
 
 
 def _sample_step_loops(

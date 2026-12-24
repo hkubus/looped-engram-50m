@@ -71,6 +71,7 @@ class VerifiableExample:
     target: str
     difficulty: str = "medium"
     options: dict[str, str] = field(default_factory=dict)
+    tier: int = 2
 
     def to_sft_record(self, source_prefix: str = "synth") -> dict[str, Any]:
         assistant = f"<think>\n{self.think.strip()}\n</think>\n{self.final_answer.strip()}"
@@ -81,6 +82,7 @@ class VerifiableExample:
             ],
             "source": f"{source_prefix}_{self.family}",
             "difficulty": self.difficulty,
+            "tier": self.tier,
             "has_think": True,
         }
 
@@ -958,6 +960,237 @@ _GENERATORS = {
     "object_tracking": generate_object_tracking_example,
 }
 
+# Explicit easy-to-hard curriculum tiers:
+#   tier=1: 1-step arithmetic & simple single-op word problems
+#   tier=2: 2-step SVAMP-style word problems & simple equations/logic
+#   tier=3: multi-step GSM8K-style, BBH bool/nav/track3
+TIER_FAMILIES: dict[int, tuple[str, ...]] = {
+    1: ("arithmetic", "word_math"),
+    2: ("arithmetic", "word_math", "bool_logic"),
+    3: SYNTHETIC_TASK_FAMILIES,
+}
+
+
+def curriculum_tier_weights(step_frac: float) -> tuple[float, float, float]:
+    """Return `(w_tier1, w_tier2, w_tier3)` sampling weights for `step_frac` in `[0, 1]`.
+
+    - First 30% (`0.0 -> 0.30`): mostly tier 1 + 2 (90% -> 75%) so a 50M model gets
+      >0% pass@8 immediately instead of hitting a zero-variance wall.
+    - Mid-run (`0.30 -> 0.70`): smoothly ramps to the full tier 1+2+3 mix.
+    - Final 30% (`0.70 -> 1.00`): full mix `(0.15, 0.35, 0.50)` retaining easy/medium
+      tasks to prevent forgetting while emphasizing GSM8K/BBH difficulty.
+    """
+    f = max(0.0, min(1.0, float(step_frac)))
+    if f <= 0.30:
+        t = f / 0.30
+        w1 = 0.55 + (0.35 - 0.55) * t
+        w2 = 0.35 + (0.40 - 0.35) * t
+        w3 = 0.10 + (0.25 - 0.10) * t
+    elif f <= 0.70:
+        t = (f - 0.30) / 0.40
+        w1 = 0.35 + (0.15 - 0.35) * t
+        w2 = 0.40 + (0.35 - 0.40) * t
+        w3 = 0.25 + (0.50 - 0.25) * t
+    else:
+        w1, w2, w3 = 0.15, 0.35, 0.50
+    return (round(w1, 6), round(w2, 6), round(w3, 6))
+
+
+def _generate_tier1_arithmetic(rng: random.Random) -> VerifiableExample:
+    """Tier 1: single-operation integer arithmetic (`a op b`)."""
+    op = rng.choice(["+", "-", "*"])
+    if op == "+":
+        a = rng.randint(5, 95)
+        b = rng.randint(4, 85)
+    elif op == "-":
+        a = rng.randint(20, 120)
+        b = rng.randint(4, a - 1)
+    else:
+        a = rng.randint(3, 19)
+        b = rng.randint(2, 12)
+    ans = _eval_binary(op, a, b)
+    q = f"Compute the exact value of: {a} {op} {b}"
+    think = (
+        f"Compute {a} {op} {b}.\n"
+        f"{a} {op} {b} = {ans}.\n"
+        f"The answer is {ans}."
+    )
+    ans_str = str(ans)
+    return VerifiableExample(
+        family="arithmetic",
+        eval_task="gsm8k",
+        question=q,
+        prompt=format_task_prompt("gsm8k", q),
+        think=think,
+        final_answer=f"#### {ans_str}",
+        target=ans_str,
+        difficulty="easy",
+        tier=1,
+    )
+
+
+def _generate_tier1_word_math(rng: random.Random) -> VerifiableExample:
+    """Tier 1: single-operation word problem (add, subtract, multiply, or exact divide)."""
+    name = rng.choice(_NAMES)
+    plural, singular = rng.choice(_ITEMS)
+    tmpl = rng.randint(0, 3)
+    if tmpl == 0:
+        a = rng.randint(8, 65)
+        b = rng.randint(5, 45)
+        ans = a + b
+        q = f"{name} had {a} {plural} and bought {b} more {plural}. How many {plural} does {name} have now?"
+        think = f"Add the starting count and the bought count: {a} + {b} = {ans}."
+    elif tmpl == 1:
+        a = rng.randint(20, 90)
+        b = rng.randint(4, a - 2)
+        ans = a - b
+        q = f"{name} had {a} {plural} and gave {b} {plural} to a friend. How many {plural} does {name} have left?"
+        think = f"Subtract the {plural} given away: {a} - {b} = {ans}."
+    elif tmpl == 2:
+        boxes = rng.randint(2, 12)
+        per_box = rng.randint(3, 12)
+        ans = boxes * per_box
+        q = f"{name} has {boxes} boxes with {per_box} {plural} in each box. How many {plural} does {name} have in total?"
+        think = f"Multiply the number of boxes by {plural} per box: {boxes} * {per_box} = {ans}."
+    else:
+        groups = rng.randint(2, 9)
+        each = rng.randint(3, 15)
+        total = groups * each
+        ans = each
+        q = f"{name} divided {total} {plural} equally into {groups} bags. How many {plural} are in each bag?"
+        think = f"Divide {total} {plural} equally into {groups} bags: {total} / {groups} = {ans}."
+
+    ans_str = str(ans)
+    return VerifiableExample(
+        family="word_math",
+        eval_task="gsm8k",
+        question=q,
+        prompt=format_task_prompt("gsm8k", q),
+        think=think,
+        final_answer=f"#### {ans_str}",
+        target=ans_str,
+        difficulty="easy",
+        tier=1,
+    )
+
+
+def _generate_tier2_arithmetic(rng: random.Random) -> VerifiableExample:
+    """Tier 2: two-step arithmetic or simple linear equation (`a * x + b = c`)."""
+    if rng.random() < 0.35:
+        a = rng.randint(2, 9)
+        x_val = rng.randint(3, 18)
+        b = rng.randint(4, 35)
+        c = a * x_val + b
+        q = f"Solve for x: {a} * x + {b} = {c}"
+        rhs_sub = c - b
+        think = (
+            f"Subtract {b} from both sides: {c} - {b} = {rhs_sub}.\n"
+            f"Divide by {a}: {rhs_sub} / {a} = {x_val}.\n"
+            f"So x = {x_val}."
+        )
+        ans_str = str(x_val)
+        return VerifiableExample(
+            family="arithmetic",
+            eval_task="gsm8k",
+            question=q,
+            prompt=format_task_prompt("gsm8k", q),
+            think=think,
+            final_answer=f"#### {ans_str}",
+            target=ans_str,
+            difficulty="medium",
+            tier=2,
+        )
+
+    op1 = rng.choice(["+", "-", "*"])
+    op2 = rng.choice(["+", "-"])
+    if op1 == "*":
+        a = rng.randint(4, 20)
+        b = rng.randint(3, 12)
+    else:
+        a = rng.randint(15, 95)
+        b = rng.randint(6, 55)
+    v1 = _eval_binary(op1, a, b)
+    c = rng.randint(4, 65)
+    ans = _eval_binary(op2, v1, c)
+    expr = f"({a} {op1} {b}) {op2} {c}"
+    q = f"Compute the exact value of: {expr}"
+    think = (
+        f"Evaluate inside parentheses first.\n"
+        f"Step 1: {a} {op1} {b} = {v1}.\n"
+        f"Step 2: {v1} {op2} {c} = {ans}.\n"
+        f"So the answer is {ans}."
+    )
+    ans_str = str(ans)
+    return VerifiableExample(
+        family="arithmetic",
+        eval_task="gsm8k",
+        question=q,
+        prompt=format_task_prompt("gsm8k", q),
+        think=think,
+        final_answer=f"#### {ans_str}",
+        target=ans_str,
+        difficulty="medium",
+        tier=2,
+    )
+
+
+def _generate_tier2_word_math(rng: random.Random) -> VerifiableExample:
+    """Tier 2: two-step SVAMP-style word problem."""
+    ex = generate_word_math_example(rng, difficulty="easy")
+    ex.tier = 2
+    ex.difficulty = "medium"
+    return ex
+
+
+def generate_tiered_example(
+    rng: random.Random,
+    tier: int,
+    family: Optional[str] = None,
+    contamination_filter: Optional[ContaminationFilter] = None,
+    max_retries: int = 16,
+) -> VerifiableExample:
+    """Generate one contamination-free verifiable example for explicit curriculum `tier` (1, 2, or 3)."""
+    tier_i = int(tier)
+    if tier_i not in TIER_FAMILIES:
+        raise ValueError(f"Unsupported curriculum tier: {tier!r} (expected 1, 2, or 3)")
+    allowed_fams = TIER_FAMILIES[tier_i]
+
+    for _ in range(max_retries):
+        fam = family or rng.choice(allowed_fams)
+        if fam not in _GENERATORS:
+            raise ValueError(f"Unknown synthetic task family: {fam}")
+
+        if tier_i == 1:
+            if fam == "arithmetic":
+                ex = _generate_tier1_arithmetic(rng)
+            elif fam == "word_math":
+                ex = _generate_tier1_word_math(rng)
+            else:
+                ex = _GENERATORS[fam](rng, difficulty="easy")
+                ex.tier = 1
+        elif tier_i == 2:
+            if fam == "arithmetic":
+                ex = _generate_tier2_arithmetic(rng)
+            elif fam == "word_math":
+                ex = _generate_tier2_word_math(rng)
+            elif fam == "bool_logic":
+                ex = generate_bool_logic_example(rng, difficulty="easy")
+                ex.tier = 2
+            else:
+                ex = _GENERATORS[fam](rng, difficulty="easy")
+                ex.tier = 2
+        else:
+            if fam in ("arithmetic", "word_math", "bool_logic"):
+                diff = rng.choices(["medium", "hard"], weights=[0.55, 0.45], k=1)[0]
+            else:
+                diff = rng.choices(["easy", "medium", "hard"], weights=[0.25, 0.45, 0.30], k=1)[0]
+            ex = _GENERATORS[fam](rng, difficulty=diff)
+            ex.tier = 3
+
+        if contamination_filter is None or not contamination_filter.is_contaminated(ex.question):
+            return ex
+    raise RuntimeError("Failed to generate a non-contaminated tiered synthetic example after retries")
+
 
 def generate_verifiable_example(
     rng: random.Random,
@@ -965,14 +1198,24 @@ def generate_verifiable_example(
     difficulty: Optional[str] = None,
     contamination_filter: Optional[ContaminationFilter] = None,
     max_retries: int = 16,
+    tier: Optional[int] = None,
 ) -> VerifiableExample:
     """Generate one contamination-free verifiable reasoning example."""
+    if tier is not None:
+        return generate_tiered_example(
+            rng,
+            tier=tier,
+            family=family,
+            contamination_filter=contamination_filter,
+            max_retries=max_retries,
+        )
     for _ in range(max_retries):
         fam = family or rng.choice(SYNTHETIC_TASK_FAMILIES)
         if fam not in _GENERATORS:
             raise ValueError(f"Unknown synthetic task family: {fam}")
         diff = difficulty or rng.choices(["easy", "medium", "hard"], weights=[0.35, 0.40, 0.25], k=1)[0]
         ex = _GENERATORS[fam](rng, difficulty=diff)
+        ex.tier = {"easy": 1, "medium": 2, "hard": 3}.get(diff, 2)
         if contamination_filter is None or not contamination_filter.is_contaminated(ex.question):
             return ex
     raise RuntimeError("Failed to generate a non-contaminated synthetic example after retries")
@@ -1004,6 +1247,7 @@ class RewardBreakdown:
     pred: Optional[str]
     think_tokens: int
     total_tokens: int
+    partial_credit: float = 0.0
 
 
 _CHAR_SINGLE_REPEAT_RE = re.compile(r"(.)\1{23,}")
@@ -1102,12 +1346,145 @@ def analyze_think_format(eval_task: str, response: str) -> tuple[bool, bool, str
     return fmt_ok, False, think_inner
 
 
+_PROMPT_NUM_RE = re.compile(r"(?<![A-Za-z0-9_])[-+]?(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?(?![A-Za-z0-9_])")
+_BIN_EQ_RE = re.compile(
+    r"(?<![A-Za-z0-9_])"
+    r"([-+]?(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?)"
+    r"\s*([+\-*/×÷])\s*"
+    r"([-+]?(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?)"
+    r"\s*=\s*"
+    r"([-+]?(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?)"
+    r"(?![A-Za-z0-9_])"
+)
+
+
+def _parse_float_clean(raw: str) -> Optional[float]:
+    try:
+        val = float(raw.replace(",", ""))
+    except ValueError:
+        return None
+    if val != val or abs(val) > 1e12:  # reject NaN / Inf / huge values
+        return None
+    return val
+
+
+def _num_in_set(val: float, known: list[float], tol: float = 1e-6) -> bool:
+    return any(abs(val - k) <= tol for k in known)
+
+
+def compute_math_partial_credit(
+    prompt: str,
+    think_inner: str,
+    *,
+    max_partial_credit: float = 0.15,
+) -> float:
+    """Compute small, anti-hack intermediate-step partial credit for wrong math responses.
+
+    Strictly capped at `<= min(0.15, max_partial_credit)`. Only rewards verifiable,
+    non-trivial binary arithmetic equations grounded in the prompt's numbers (or values
+    derived from them in earlier verified steps).
+
+    Anti-hack guards:
+      - Ignores trivial identities (`+0`, `-0`, `*1`, `/1`, `*0`, `0+`, `0*`, `0/`).
+      - Ignores copied prompt numbers without a valid binary operation.
+      - Requires operands to be grounded in prompt/derived numbers (both operands when
+        prompt has >= 2 numbers; >= 1 operand with a non-trivial result when prompt has 1).
+      - Rejects equation spam (> 12 equations, > 2 irrelevant equations, or more wrong
+        equations than verified relevant equations).
+      - Deduplicates identical equations so repeating a valid step yields no extra credit.
+    """
+    cap = min(0.15, max(0.0, float(max_partial_credit)))
+    if cap <= 0.0 or not prompt or not think_inner:
+        return 0.0
+
+    stripped_prompt = strip_task_prompt_wrapper(prompt)
+    prompt_nums: list[float] = []
+    for m in _PROMPT_NUM_RE.finditer(stripped_prompt):
+        v = _parse_float_clean(m.group(0))
+        if v is not None and not _num_in_set(v, prompt_nums):
+            prompt_nums.append(v)
+    if not prompt_nums:
+        return 0.0
+
+    eq_matches = list(_BIN_EQ_RE.finditer(think_inner))
+    if not eq_matches or len(eq_matches) > 12:
+        return 0.0
+
+    known_vals = list(prompt_nums)
+    require_both = len(prompt_nums) >= 2
+    seen_valid: set[tuple[str, float, float, float]] = set()
+    n_wrong = 0
+    n_irrelevant = 0
+
+    for m in eq_matches:
+        a = _parse_float_clean(m.group(1))
+        raw_op = m.group(2)
+        b = _parse_float_clean(m.group(3))
+        rhs = _parse_float_clean(m.group(4))
+        if a is None or b is None or rhs is None:
+            continue
+        op = "*" if raw_op == "×" else ("/" if raw_op == "÷" else raw_op)
+
+        # Reject trivial identity / annihilator equations
+        if (
+            (op in ("+", "-") and (abs(a) < 1e-9 or abs(b) < 1e-9))
+            or (op == "*" and (abs(a) < 1e-9 or abs(b) < 1e-9 or abs(a - 1.0) < 1e-9 or abs(b - 1.0) < 1e-9))
+            or (op == "/" and (abs(a) < 1e-9 or abs(b) < 1e-9 or abs(b - 1.0) < 1e-9))
+        ):
+            n_irrelevant += 1
+            continue
+
+        # Check arithmetic exactness
+        if op == "+":
+            expected = a + b
+        elif op == "-":
+            expected = a - b
+        elif op == "*":
+            expected = a * b
+        else:
+            if abs(b) < 1e-9:
+                n_wrong += 1
+                continue
+            expected = a / b
+
+        if abs(expected - rhs) > 1e-4 * max(1.0, abs(expected)):
+            n_wrong += 1
+            continue
+
+        # Check grounding in prompt / previously derived values
+        a_in = _num_in_set(a, known_vals)
+        b_in = _num_in_set(b, known_vals)
+        grounded = (a_in and b_in) if require_both else (a_in or b_in)
+        if not grounded or abs(rhs - a) < 1e-9 or abs(rhs - b) < 1e-9:
+            n_irrelevant += 1
+            continue
+
+        canon = (
+            (op, round(min(a, b), 6), round(max(a, b), 6), round(rhs, 6))
+            if op in ("+", "*")
+            else (op, round(a, 6), round(b, 6), round(rhs, 6))
+        )
+        seen_valid.add(canon)
+        if not _num_in_set(rhs, known_vals):
+            known_vals.append(rhs)
+
+    n_valid = len(seen_valid)
+    if n_valid == 0:
+        return 0.0
+    if n_irrelevant > 2 or n_wrong > n_valid:
+        return 0.0
+
+    # 1 verified relevant step -> 50% of cap (0.075); >= 2 steps -> 100% of cap (0.15).
+    return min(cap, cap * 0.5 * float(n_valid))
+
+
 def score_grpo_response(
     eval_task: str,
     response: str,
     target: str,
     *,
     options: Optional[dict[str, str]] = None,
+    prompt: str = "",
     response_token_count: Optional[int] = None,
     think_token_count: Optional[int] = None,
     format_bonus: float = 0.15,
@@ -1115,19 +1492,22 @@ def score_grpo_response(
     max_think_tokens: int = 1024,
     max_length_penalty: float = 0.15,
     loop_penalty_value: float = -0.5,
+    max_partial_credit: float = 0.15,
 ) -> RewardBreakdown:
-    """Compute programmatic GRPO reward with format, adaptive-length, and anti-loop shaping.
+    """Compute programmatic GRPO reward with format, adaptive-length, partial-credit, and anti-loop shaping.
 
     Rules:
       - Exact answer correctness: `+1.0` (verified via `eval_reasoning.extract_answer` + `is_correct`).
       - Clean format (`<think>...</think>` + expected answer format): `+format_bonus` (default `+0.15`).
+      - Intermediate-step partial credit (math tasks only, wrong final answer, valid format,
+        no looping/truncation, and `prompt` provided): up to `+0.15` for verifiable relevant
+        arithmetic steps grounded in prompt numbers.
       - Adaptive-length shaping: on *correct* answers whose `<think>` length exceeds
         `soft_think_tokens` (default 200), apply a smooth linear penalty up to `max_length_penalty`
-        (default `0.15`) at `max_think_tokens` (1024). Easy problems are encouraged to finish
-        concisely (~100-250 tok), while hard problems still receive +0.85..+1.0 net reward!
+        at `max_think_tokens` (1024).
       - Anti-loop / anti-truncation guard: repetitive n-gram looping or an unclosed/truncated
-        `<think>` block immediately returns `loop_penalty_value` (default `-0.5`) with zero
-        correctness/format credit.
+        `<think>` block immediately returns `loop_penalty_value` with zero correctness/format/
+        partial-credit reward.
     """
     fmt_ok, unclosed_think, think_inner = analyze_think_format(eval_task, response)
     loop_detected = detect_repetition_loop(response)
@@ -1160,10 +1540,25 @@ def score_grpo_response(
             pred=pred,
             think_tokens=est_think_toks,
             total_tokens=est_total_toks,
+            partial_credit=0.0,
         )
 
     correct_r = 1.0 if correct else 0.0
     fmt_r = float(format_bonus) if fmt_ok else 0.0
+
+    partial_r = 0.0
+    if (
+        (not correct)
+        and fmt_ok
+        and eval_task in ("gsm8k", "svamp")
+        and prompt
+        and max_partial_credit > 0.0
+    ):
+        partial_r = compute_math_partial_credit(
+            prompt,
+            think_inner,
+            max_partial_credit=max_partial_credit,
+        )
 
     len_pen = 0.0
     if correct and est_think_toks > soft_think_tokens and max_length_penalty > 0.0:
@@ -1171,7 +1566,7 @@ def score_grpo_response(
         frac = min(1.0, (est_think_toks - soft_think_tokens) / float(span))
         len_pen = float(max_length_penalty) * frac
 
-    total = correct_r + fmt_r - len_pen
+    total = correct_r + fmt_r + partial_r - len_pen
     return RewardBreakdown(
         total=total,
         correct=correct,
@@ -1185,4 +1580,5 @@ def score_grpo_response(
         pred=pred,
         think_tokens=est_think_toks,
         total_tokens=est_total_toks,
+        partial_credit=partial_r,
     )

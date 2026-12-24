@@ -61,8 +61,10 @@ from reasoning_tasks import (
     ContaminationFilter,
     RewardBreakdown,
     SYNTHETIC_TASK_FAMILIES,
+    TIER_FAMILIES,
     VerifiableExample,
     analyze_think_format,
+    curriculum_tier_weights,
     generate_verifiable_example,
     score_grpo_response,
 )
@@ -94,6 +96,7 @@ class GRPOPrompt:
     target: str
     options: dict[str, str] = field(default_factory=dict)
     difficulty: str = "medium"
+    tier: int = 2
 
 
 class VerifiablePromptPool:
@@ -107,13 +110,16 @@ class VerifiablePromptPool:
         prompt_jsonl: str = "",
         jsonl_prob: float = 0.4,
         contamination_filter: Optional[ContaminationFilter] = None,
+        use_curriculum: bool = True,
         seed: int = 42,
     ) -> None:
         self.families = tuple(families) if families else SYNTHETIC_TASK_FAMILIES
-        self.family_weights = [
-            float((family_weights or {}).get(f, 1.0)) for f in self.families
-        ]
+        self.family_weight_map = {
+            f: float((family_weights or {}).get(f, 1.0)) for f in self.families
+        }
+        self.family_weights = [self.family_weight_map[f] for f in self.families]
         self.contamination_filter = contamination_filter
+        self.use_curriculum = bool(use_curriculum)
         self.rng = random.Random(seed)
         self.jsonl_prob = float(jsonl_prob)
         self.jsonl_prompts: list[GRPOPrompt] = []
@@ -149,6 +155,7 @@ class VerifiablePromptPool:
                     else format_task_prompt(eval_task, q)
                 )
                 opts = rec.get("options") if isinstance(rec.get("options"), dict) else {}
+                default_tier = 2 if eval_task == "svamp" else 3
                 self.jsonl_prompts.append(
                     GRPOPrompt(
                         family=str(rec.get("source", eval_task)),
@@ -157,21 +164,49 @@ class VerifiablePromptPool:
                         target=target,
                         options={str(k): str(v) for k, v in opts.items()},
                         difficulty=str(rec.get("difficulty", "medium")),
+                        tier=int(rec.get("tier", default_tier)),
                     )
                 )
 
-    def sample(self, n: int) -> list[GRPOPrompt]:
+    def sample(self, n: int, step_frac: Optional[float] = None) -> list[GRPOPrompt]:
         out: list[GRPOPrompt] = []
+        tier_weights = (
+            curriculum_tier_weights(step_frac)
+            if (self.use_curriculum and step_frac is not None)
+            else None
+        )
         for _ in range(n):
             if self.jsonl_prompts and self.rng.random() < self.jsonl_prob:
-                out.append(self.rng.choice(self.jsonl_prompts))
-                continue
-            fam = self.rng.choices(self.families, weights=self.family_weights, k=1)[0]
-            ex: VerifiableExample = generate_verifiable_example(
-                self.rng,
-                family=fam,
-                contamination_filter=self.contamination_filter,
-            )
+                if tier_weights is not None:
+                    picked_tier = self.rng.choices([1, 2, 3], weights=tier_weights, k=1)[0]
+                    tier_cands = [p for p in self.jsonl_prompts if p.tier <= picked_tier]
+                    if tier_cands:
+                        out.append(self.rng.choice(tier_cands))
+                        continue
+                else:
+                    out.append(self.rng.choice(self.jsonl_prompts))
+                    continue
+
+            if tier_weights is not None:
+                tier = self.rng.choices([1, 2, 3], weights=tier_weights, k=1)[0]
+                allowed = [f for f in self.families if f in TIER_FAMILIES[tier]]
+                if not allowed:
+                    allowed = list(self.families)
+                w = [self.family_weight_map[f] for f in allowed]
+                fam = self.rng.choices(allowed, weights=w, k=1)[0]
+                ex: VerifiableExample = generate_verifiable_example(
+                    self.rng,
+                    family=fam,
+                    tier=tier,
+                    contamination_filter=self.contamination_filter,
+                )
+            else:
+                fam = self.rng.choices(self.families, weights=self.family_weights, k=1)[0]
+                ex = generate_verifiable_example(
+                    self.rng,
+                    family=fam,
+                    contamination_filter=self.contamination_filter,
+                )
             out.append(
                 GRPOPrompt(
                     family=ex.family,
@@ -180,6 +215,7 @@ class VerifiablePromptPool:
                     target=ex.target,
                     options=dict(ex.options),
                     difficulty=ex.difficulty,
+                    tier=ex.tier,
                 )
             )
         return out
@@ -469,27 +505,54 @@ def compute_completion_logprobs(
             return tgt_logits - lse
 
 
+def is_zero_variance_group(rewards: list[float], tol: float = 1e-6) -> bool:
+    """Return True if a group has <= 1 rollout or identical rewards (`max(r) - min(r) < tol`)."""
+    if len(rewards) <= 1:
+        return True
+    return (max(rewards) - min(rewards)) < float(tol)
+
+
 def compute_group_advantages(
     rewards: list[float],
     *,
-    norm_by_std: bool = True,
+    adv_norm: Optional[str] = None,
+    norm_by_std: Optional[bool] = None,
     eps: float = 1e-6,
     adv_clip: float = 5.0,
 ) -> list[float]:
     """Compute group-relative advantages for one prompt's `G` rollouts.
 
-    Returns all zeros when reward variance is negligible (prevents dividing by ~0 or
-    updating on uninformative all-correct / all-wrong groups).
+    Supports:
+      - `adv_norm="dr_grpo"` (default): `A_i = r_i - mean(r)` (no `/ std(r)` explosion).
+      - `adv_norm="std"` (or legacy `norm_by_std=True`): `A_i = (r_i - mean(r)) / (std(r) + eps)`.
+
+    Returns all zeros when reward spread is negligible (`max(r) - min(r) < eps`).
     """
     n = len(rewards)
-    if n <= 1:
+    if is_zero_variance_group(rewards, tol=eps):
         return [0.0] * n
+    if adv_norm is not None:
+        if adv_norm == "dr_grpo":
+            use_std = False
+        elif adv_norm == "std":
+            use_std = True
+        else:
+            raise ValueError(f"Unsupported adv_norm: {adv_norm!r} (expected 'dr_grpo' or 'std')")
+    elif norm_by_std is not None:
+        use_std = bool(norm_by_std)
+    else:
+        use_std = False
+
     mean_r = sum(rewards) / float(n)
-    var_r = sum((r - mean_r) ** 2 for r in rewards) / float(n)
-    std_r = math.sqrt(var_r)
-    if std_r < eps:
-        return [0.0] * n
-    denom = (std_r + eps) if norm_by_std else 1.0
+    if use_std:
+        var_r = sum((r - mean_r) ** 2 for r in rewards) / float(n)
+        std_r = math.sqrt(var_r)
+        if std_r < eps:
+            return [0.0] * n
+        denom = std_r + eps
+    else:
+        denom = 1.0
+
     out: list[float] = []
     for r in rewards:
         adv = (r - mean_r) / denom
@@ -506,16 +569,39 @@ def compute_grpo_token_loss(
     *,
     ref_logp: Optional[torch.Tensor] = None,
     clip_eps: float = 0.2,
+    clip_low: Optional[float] = None,
+    clip_high: Optional[float] = None,
     kl_coef: float = 0.02,
+    loss_norm: str = "token_mean",
+    max_new_tokens: Optional[int] = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    """Compute clipped GRPO/PPO surrogate loss + unbiased k3 KL penalty for one completion.
+    """Compute DAPO Clip-Higher / Dr. GRPO surrogate loss + unbiased k3 KL penalty.
+
+    Args:
+      clip_low / clip_high: Asymmetric DAPO Clip-Higher bounds (`[1 - clip_low, 1 + clip_high]`).
+        Defaults to `clip_eps` when unset for backward compatibility.
+      loss_norm:
+        - `"token_mean"`: divide per-token loss sum by completion length `|o_i|`.
+        - `"const_max_len"`: Dr. GRPO fixed-constant normalization (`sum / max_new_tokens`),
+          which when averaged over `G` rollouts per group equals `sum / (G * max_new_tokens)`
+          and removes length bias between short and long wrong answers.
 
     Returns:
-      (mean_loss, mean_kl, clip_frac)
+      (loss, mean_kl, clip_frac)
     """
     if new_logp.numel() == 0:
         z = torch.zeros((), dtype=torch.float32, device=new_logp.device)
         return z, z, z
+
+    if loss_norm not in ("token_mean", "const_max_len"):
+        raise ValueError(f"Unsupported loss_norm: {loss_norm!r}")
+    if loss_norm == "const_max_len" and (max_new_tokens is None or int(max_new_tokens) <= 0):
+        raise ValueError("max_new_tokens must be a positive int when loss_norm='const_max_len'")
+
+    eff_low = float(clip_eps if clip_low is None else clip_low)
+    eff_high = float(clip_eps if clip_high is None else clip_high)
+    low_bound = 1.0 - eff_low
+    high_bound = 1.0 + eff_high
 
     adv = (
         advantage.to(device=new_logp.device, dtype=torch.float32)
@@ -524,13 +610,13 @@ def compute_grpo_token_loss(
     )
     log_ratio = (new_logp.float() - old_logp.detach().float()).clamp(min=-20.0, max=20.0)
     ratio = torch.exp(log_ratio)
-    clipped_ratio = torch.clamp(ratio, 1.0 - float(clip_eps), 1.0 + float(clip_eps))
+    clipped_ratio = torch.clamp(ratio, low_bound, high_bound)
 
     surr1 = ratio * adv
     surr2 = clipped_ratio * adv
     pg_loss = -torch.minimum(surr1, surr2)
 
-    clipped = ((ratio < (1.0 - float(clip_eps))) | (ratio > (1.0 + float(clip_eps)))).float()
+    clipped = ((ratio < low_bound) | (ratio > high_bound)).float()
     clip_frac = clipped.mean()
 
     if ref_logp is not None and kl_coef > 0.0:
@@ -538,12 +624,155 @@ def compute_grpo_token_loss(
         ref_diff = (ref_logp.detach().float() - new_logp.float()).clamp(min=-20.0, max=20.0)
         kl_per_tok = torch.exp(ref_diff) - ref_diff - 1.0
         mean_kl = kl_per_tok.mean()
-        total_loss = (pg_loss + float(kl_coef) * kl_per_tok).mean()
+        per_tok_total = pg_loss + float(kl_coef) * kl_per_tok
     else:
         mean_kl = torch.zeros((), dtype=torch.float32, device=new_logp.device)
-        total_loss = pg_loss.mean()
+        per_tok_total = pg_loss
+
+    if loss_norm == "const_max_len":
+        total_loss = per_tok_total.sum() / float(max_new_tokens)
+    else:
+        total_loss = per_tok_total.mean()
 
     return total_loss, mean_kl, clip_frac
+
+
+def collect_dynamic_rollout_groups(
+    pool: VerifiablePromptPool,
+    *,
+    n_slots: int,
+    max_resample_attempts: int = 4,
+    step_frac: Optional[float] = None,
+    generate_fn,
+    score_fn,
+    zero_var_tol: float = 1e-6,
+) -> dict[str, Any]:
+    """DAPO dynamic sampling: resample prompts for zero-variance groups up to `max_resample_attempts`.
+
+    Each of the `n_slots` prompt slots gets 1 initial attempt plus up to `max_resample_attempts`
+    resamples whenever `max(r) - min(r) < zero_var_tol`. Slots that remain zero-variance after
+    all attempts are skipped so they never inject zero-gradient waste or NaNs.
+    """
+    effective_groups: list[tuple[GRPOPrompt, list[int], list[list[int]], list[RewardBreakdown], list[float]]] = []
+    all_rewards: list[float] = []
+    zero_var_skipped = 0
+    total_comp_tokens = 0
+    n_correct = 0
+    n_fmt = 0
+    n_loop = 0
+    n_unclosed = 0
+
+    pending = max(0, int(n_slots))
+    total_rounds = 1 + max(0, int(max_resample_attempts))
+    for _ in range(total_rounds):
+        if pending <= 0:
+            break
+        prompts = pool.sample(pending, step_frac=step_frac)
+        prompt_id_list, grouped_comps = generate_fn(prompts)
+        next_pending = 0
+        for pr, p_ids, comps in zip(prompts, prompt_id_list, grouped_comps):
+            group_rbs: list[RewardBreakdown] = []
+            group_rewards: list[float] = []
+            for comp_ids in comps:
+                total_comp_tokens += len(comp_ids)
+                rb = score_fn(pr, comp_ids)
+                group_rbs.append(rb)
+                group_rewards.append(rb.total)
+                all_rewards.append(rb.total)
+                n_correct += int(rb.correct)
+                n_fmt += int(rb.format_ok)
+                n_loop += int(rb.loop_detected)
+                n_unclosed += int(rb.unclosed_think)
+
+            if is_zero_variance_group(group_rewards, tol=zero_var_tol):
+                zero_var_skipped += 1
+                next_pending += 1
+            else:
+                effective_groups.append((pr, p_ids, comps, group_rbs, group_rewards))
+        pending = next_pending
+
+    return {
+        "effective_groups": effective_groups,
+        "zero_var_skipped": zero_var_skipped,
+        "all_rewards": all_rewards,
+        "total_comp_tokens": total_comp_tokens,
+        "n_correct": n_correct,
+        "n_fmt": n_fmt,
+        "n_loop": n_loop,
+        "n_unclosed": n_unclosed,
+    }
+
+
+def accumulate_grpo_microbatch_grads(
+    model: nn.Module,
+    cached_rollouts: list[tuple[list[int], list[int], float, torch.Tensor, Optional[torch.Tensor]]],
+    *,
+    denom: float,
+    rollout_micro_batch: int = 1,
+    num_loops: Optional[int] = None,
+    device: torch.device = torch.device("cpu"),
+    autocast_ctx=nullcontext,
+    logprob_chunk_size: int = 128,
+    clip_low: float = 0.2,
+    clip_high: float = 0.28,
+    kl_coef: float = 0.02,
+    loss_norm: str = "const_max_len",
+    max_new_tokens: int = 512,
+    scaler: Optional[torch.amp.GradScaler] = None,
+) -> tuple[float, float, float]:
+    """Microbatched logprob forward + backward gradient accumulation over `cached_rollouts`.
+
+    Produces mathematically identical gradients for any `rollout_micro_batch >= 1` while
+    bounding peak activation memory so `G=8` fits comfortably inside 10 GiB VRAM.
+    """
+    if not cached_rollouts or denom <= 0.0:
+        return 0.0, 0.0, 0.0
+
+    mb_size = max(1, int(rollout_micro_batch))
+    ep_loss = 0.0
+    ep_kl = 0.0
+    ep_clip = 0.0
+    n_items = float(len(cached_rollouts))
+    use_scaler = scaler is not None and scaler.is_enabled()
+
+    for start in range(0, len(cached_rollouts), mb_size):
+        chunk = cached_rollouts[start : start + mb_size]
+        mb_loss: Optional[torch.Tensor] = None
+        for p_ids, comp_ids, adv, old_lp, ref_lp in chunk:
+            new_lp = compute_completion_logprobs(
+                model,
+                p_ids,
+                comp_ids,
+                num_loops=num_loops,
+                device=device,
+                autocast_ctx=autocast_ctx,
+                logprob_chunk_size=logprob_chunk_size,
+            )
+            item_loss, item_kl, item_clip = compute_grpo_token_loss(
+                new_lp,
+                old_lp,
+                adv,
+                ref_logp=ref_lp,
+                clip_low=clip_low,
+                clip_high=clip_high,
+                kl_coef=kl_coef,
+                loss_norm=loss_norm,
+                max_new_tokens=max_new_tokens,
+            )
+            scaled = item_loss / denom
+            mb_loss = scaled if mb_loss is None else (mb_loss + scaled)
+            ep_loss += float(item_loss.detach().item()) / denom
+            ep_kl += float(item_kl.detach().item()) / n_items
+            ep_clip += float(item_clip.detach().item()) / n_items
+
+        if mb_loss is not None:
+            if use_scaler:
+                assert scaler is not None
+                scaler.scale(mb_loss).backward()
+            else:
+                mb_loss.backward()
+
+    return ep_loss, ep_kl, ep_clip
 
 
 # ---------------------------------------------------------------------------
@@ -706,8 +935,20 @@ def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
     # Rollout & prompt settings
     p.add_argument("--max-steps", type=int, default=500)
     p.add_argument("--prompts-per-step", type=int, default=4)
-    p.add_argument("--group-size", type=int, default=4, help="Number of rollouts G per prompt")
+    p.add_argument("--group-size", type=int, default=8, help="Number of rollouts G per prompt (default: 8)")
     p.add_argument("--rollout-batch-size", type=int, default=8)
+    p.add_argument(
+        "--rollout-micro-batch",
+        type=int,
+        default=1,
+        help="Rollouts per microbatched backward pass for logprob accumulation (default: 1)",
+    )
+    p.add_argument(
+        "--max-resample-attempts",
+        type=int,
+        default=4,
+        help="DAPO dynamic sampling: max prompt resamples per zero-variance slot (default: 4)",
+    )
     p.add_argument("--max-new-tokens", type=int, default=512)
     p.add_argument("--max-seq-len", type=int, default=2048)
     p.add_argument("--temperature", type=float, default=0.8)
@@ -717,6 +958,13 @@ def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
         type=str,
         default=",".join(SYNTHETIC_TASK_FAMILIES),
         help="Comma-separated synthetic verifiable task families",
+    )
+    p.add_argument(
+        "--curriculum",
+        type=str,
+        default="tiered",
+        choices=["tiered", "off"],
+        help="Easy-to-hard math curriculum schedule (default: tiered)",
     )
     p.add_argument(
         "--prompt-jsonl",
@@ -736,19 +984,51 @@ def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
     p.add_argument("--format-bonus", type=float, default=0.15)
     p.add_argument("--soft-think-tokens", type=int, default=200)
     p.add_argument("--max-think-tokens", type=int, default=1024)
-    p.add_argument("--max-length-penalty", type=float, default=0.15)
-    p.add_argument("--loop-penalty", type=float, default=-0.5)
+    p.add_argument("--max-length-penalty", type=float, default=0.05)
+    p.add_argument("--loop-penalty", type=float, default=-0.6)
+    p.add_argument("--max-partial-credit", type=float, default=0.15)
 
-    # GRPO / PPO optimization
+    # DAPO / Dr. GRPO optimization
     p.add_argument("--grpo-epochs", type=int, default=1)
-    p.add_argument("--clip-eps", type=float, default=0.2)
+    p.add_argument(
+        "--clip-low",
+        type=float,
+        default=None,
+        help="DAPO Clip-Higher lower clip epsilon (default: 0.2)",
+    )
+    p.add_argument(
+        "--clip-high",
+        type=float,
+        default=None,
+        help="DAPO Clip-Higher upper clip epsilon (default: 0.28)",
+    )
+    p.add_argument(
+        "--clip-eps",
+        type=float,
+        default=None,
+        help="Legacy symmetric clip epsilon (overrides unset --clip-low/--clip-high)",
+    )
     p.add_argument("--kl-coef", type=float, default=0.02)
     p.add_argument("--adv-clip", type=float, default=5.0)
     p.add_argument(
+        "--adv-norm",
+        type=str,
+        default="dr_grpo",
+        choices=["dr_grpo", "std"],
+        help="Advantage normalization: 'dr_grpo' (r - mean(r)) or 'std' ((r - mean(r)) / std(r))",
+    )
+    p.add_argument(
+        "--loss-norm",
+        type=str,
+        default="const_max_len",
+        choices=["token_mean", "const_max_len"],
+        help="Token loss normalization: Dr. GRPO 'const_max_len' (G * max_new_tokens) or 'token_mean'",
+    )
+    p.add_argument(
         "--norm-adv-by-std",
         action=argparse.BooleanOptionalAction,
-        default=True,
-        help="Normalize group advantages by group std (default: True)",
+        default=None,
+        help="Legacy alias for --adv-norm std / dr_grpo",
     )
     p.add_argument("--logprob-chunk-size", type=int, default=128)
     p.add_argument("--ref-on-cpu", action="store_true", help="Keep frozen reference model on CPU")
@@ -802,7 +1082,18 @@ def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
     p.add_argument("--backup-dir", type=str, default="")
     p.add_argument("--backup-url", type=str, default="")
     p.add_argument("--small-engram-for-test", action="store_true")
-    return p.parse_args(argv)
+    args = p.parse_args(argv)
+    if args.clip_low is None:
+        args.clip_low = float(args.clip_eps) if args.clip_eps is not None else 0.2
+    if args.clip_high is None:
+        args.clip_high = float(args.clip_eps) if args.clip_eps is not None else 0.28
+    if args.clip_eps is None:
+        args.clip_eps = float(args.clip_low)
+    if args.norm_adv_by_std is not None:
+        args.adv_norm = "std" if args.norm_adv_by_std else "dr_grpo"
+    else:
+        args.norm_adv_by_std = args.adv_norm == "std"
+    return args
 
 
 def train_grpo(
@@ -1000,11 +1291,13 @@ def train_grpo(
         print(f"[grpo] loaded {loaded:,d} eval prompts for zero-contamination guard", flush=True)
 
     families = tuple(f.strip() for f in args.task_families.split(",") if f.strip())
+    use_curriculum = getattr(args, "curriculum", "tiered") == "tiered"
     pool = VerifiablePromptPool(
         families=families,
         prompt_jsonl=args.prompt_jsonl,
         jsonl_prob=args.jsonl_prob,
         contamination_filter=contamination_filter,
+        use_curriculum=use_curriculum,
         seed=args.seed + start_step,
     )
 
@@ -1012,6 +1305,7 @@ def train_grpo(
     eval_pool = VerifiablePromptPool(
         families=families,
         contamination_filter=contamination_filter,
+        use_curriculum=False,
         seed=args.seed + 999_999,
     )
     eval_prompts = eval_pool.sample(args.eval_samples) if args.eval_every > 0 and args.eval_samples > 0 else []
@@ -1022,10 +1316,20 @@ def train_grpo(
     metrics_path = out_dir / "metrics_grpo.jsonl"
 
     eff_max_seq_len = min(int(args.max_seq_len), int(cfg.max_seq_len))
+    adv_norm = str(getattr(args, "adv_norm", "dr_grpo"))
+    loss_norm = str(getattr(args, "loss_norm", "const_max_len"))
+    clip_low = float(getattr(args, "clip_low", getattr(args, "clip_eps", 0.2)))
+    clip_high = float(getattr(args, "clip_high", getattr(args, "clip_eps", 0.28)))
+    max_resample_attempts = int(getattr(args, "max_resample_attempts", 4))
+    rollout_micro_batch = max(1, int(getattr(args, "rollout_micro_batch", 1)))
+    max_partial_credit = float(getattr(args, "max_partial_credit", 0.15))
+
     print(
         f"[grpo] variant={cfg.variant} steps={start_step}->{total_steps} "
         f"prompts={args.prompts_per_step}xG={args.group_size} max_new={args.max_new_tokens} "
-        f"loops={loop_min}..{loop_max} kl_coef={args.kl_coef} ckpt={ckpt_mode} device={device}",
+        f"loops={loop_min}..{loop_max} adv={adv_norm} loss={loss_norm} "
+        f"clip=[{clip_low:.2f},{clip_high:.2f}] resample={max_resample_attempts} "
+        f"kl_coef={args.kl_coef} ckpt={ckpt_mode} device={device}",
         flush=True,
     )
 
@@ -1035,6 +1339,8 @@ def train_grpo(
     reward_history: list[float] = []
     loss_history: list[float] = []
     eval_history: list[dict[str, Any]] = []
+    zero_var_skipped_history: list[int] = []
+    effective_groups_history: list[int] = []
     t_log = time.perf_counter()
 
     for step in range(start_step + 1, total_steps + 1):
@@ -1055,74 +1361,83 @@ def train_grpo(
             if cfg.is_looped
             else None
         )
-
-        # 1. Sample verifiable prompts & generate G rollouts per prompt with LoopedKVCache
-        prompts = pool.sample(args.prompts_per_step)
-        prompt_id_list, grouped_comps = generate_grouped_rollouts(
-            model,
-            tokenizer,
-            prompts,
-            group_size=args.group_size,
-            rollout_batch_size=args.rollout_batch_size,
-            max_new_tokens=args.max_new_tokens,
-            max_seq_len=eff_max_seq_len,
-            num_loops=step_num_loops,
-            temperature=args.temperature,
-            top_p=args.top_p,
-            device=device,
-            autocast_ctx=autocast_ctx,
-            generator=rollout_gen,
+        step_frac = (
+            ((step - 1) / float(max(1, total_steps - 1)) if total_steps > 1 else 0.0)
+            if use_curriculum
+            else None
         )
 
-        # 2. Score every rollout with verifiable reward suite & compute group-relative advantages
+        # 1-2. DAPO dynamic sampling: sample prompts, generate G rollouts, score & filter zero-var groups
+        def _gen_fn(batch_prompts: list[GRPOPrompt]) -> tuple[list[list[int]], list[list[list[int]]]]:
+            return generate_grouped_rollouts(
+                model,
+                tokenizer,
+                batch_prompts,
+                group_size=args.group_size,
+                rollout_batch_size=args.rollout_batch_size,
+                max_new_tokens=args.max_new_tokens,
+                max_seq_len=eff_max_seq_len,
+                num_loops=step_num_loops,
+                temperature=args.temperature,
+                top_p=args.top_p,
+                device=device,
+                autocast_ctx=autocast_ctx,
+                generator=rollout_gen,
+            )
+
+        def _score_fn(pr: GRPOPrompt, comp_ids: list[int]) -> RewardBreakdown:
+            text = tokenizer.decode(comp_ids, skip_special_tokens=False)
+            think_toks = _count_think_bpe_tokens(tokenizer, text)
+            return score_grpo_response(
+                pr.eval_task,
+                text,
+                pr.target,
+                options=pr.options,
+                prompt=pr.prompt,
+                response_token_count=len(comp_ids),
+                think_token_count=think_toks,
+                format_bonus=args.format_bonus,
+                soft_think_tokens=args.soft_think_tokens,
+                max_think_tokens=args.max_think_tokens,
+                max_length_penalty=args.max_length_penalty,
+                loop_penalty_value=args.loop_penalty,
+                max_partial_credit=max_partial_credit,
+            )
+
+        dyn = collect_dynamic_rollout_groups(
+            pool,
+            n_slots=args.prompts_per_step,
+            max_resample_attempts=max_resample_attempts,
+            step_frac=step_frac,
+            generate_fn=_gen_fn,
+            score_fn=_score_fn,
+        )
+        effective_groups_list = dyn["effective_groups"]
+        zero_var_skipped = int(dyn["zero_var_skipped"])
+        n_effective_groups = len(effective_groups_list)
+        all_rewards = dyn["all_rewards"]
+        n_correct = int(dyn["n_correct"])
+        n_fmt = int(dyn["n_fmt"])
+        n_loop = int(dyn["n_loop"])
+        n_unclosed = int(dyn["n_unclosed"])
+        step_comp_tokens = int(dyn["total_comp_tokens"])
+
         rollout_items: list[tuple[list[int], list[int], float, RewardBreakdown]] = []
-        all_rewards: list[float] = []
-        n_correct = 0
-        n_fmt = 0
-        n_loop = 0
-        n_unclosed = 0
-        step_comp_tokens = 0
-
-        for pr, p_ids, comps in zip(prompts, prompt_id_list, grouped_comps):
-            group_rbs: list[RewardBreakdown] = []
-            group_rewards: list[float] = []
-            for comp_ids in comps:
-                step_comp_tokens += len(comp_ids)
-                text = tokenizer.decode(comp_ids, skip_special_tokens=False)
-                think_toks = _count_think_bpe_tokens(tokenizer, text)
-                rb = score_grpo_response(
-                    pr.eval_task,
-                    text,
-                    pr.target,
-                    options=pr.options,
-                    response_token_count=len(comp_ids),
-                    think_token_count=think_toks,
-                    format_bonus=args.format_bonus,
-                    soft_think_tokens=args.soft_think_tokens,
-                    max_think_tokens=args.max_think_tokens,
-                    max_length_penalty=args.max_length_penalty,
-                    loop_penalty_value=args.loop_penalty,
-                )
-                group_rbs.append(rb)
-                group_rewards.append(rb.total)
-                all_rewards.append(rb.total)
-                n_correct += int(rb.correct)
-                n_fmt += int(rb.format_ok)
-                n_loop += int(rb.loop_detected)
-                n_unclosed += int(rb.unclosed_think)
-
+        for _, p_ids, comps, group_rbs, group_rewards in effective_groups_list:
             advs = compute_group_advantages(
                 group_rewards,
-                norm_by_std=args.norm_adv_by_std,
+                adv_norm=adv_norm,
                 adv_clip=args.adv_clip,
             )
             for comp_ids, adv, rb in zip(comps, advs, group_rbs):
-                if comp_ids and (abs(adv) > 1e-8 or args.kl_coef > 0.0):
+                if comp_ids:
                     rollout_items.append((p_ids, comp_ids, adv, rb))
 
         tokens_seen += step_comp_tokens
         mean_reward = sum(all_rewards) / max(1, len(all_rewards))
         reward_history.append(mean_reward)
+        zero_var_skipped_history.append(zero_var_skipped)
+        effective_groups_history.append(n_effective_groups)
 
         # 3. Precompute old_logprobs & ref_logprobs (no_grad) before PPO/GRPO update epochs
         model.eval()
@@ -1156,46 +1471,37 @@ def train_grpo(
                     ).to(device=device).detach()
                 cached_rollouts.append((p_ids, comp_ids, adv, old_lp, ref_lp))
 
-        # 4. Clipped GRPO policy updates (microbatched 1 sequence at a time to fit 10 GiB VRAM)
+        # 4. Clipped DAPO / Dr. GRPO policy updates (microbatched logprob accumulation)
         model.train()
         step_loss_val = 0.0
         step_kl_val = 0.0
         step_clip_val = 0.0
         n_updates = 0
 
-        if cached_rollouts:
-            denom = float(len(cached_rollouts))
+        if cached_rollouts and n_effective_groups > 0:
+            denom = (
+                float(n_effective_groups * args.group_size)
+                if loss_norm == "const_max_len"
+                else float(len(cached_rollouts))
+            )
             for _ in range(max(1, int(args.grpo_epochs))):
                 optimizer.zero_grad(set_to_none=True)
-                ep_loss = 0.0
-                ep_kl = 0.0
-                ep_clip = 0.0
-                for p_ids, comp_ids, adv, old_lp, ref_lp in cached_rollouts:
-                    new_lp = compute_completion_logprobs(
-                        model,
-                        p_ids,
-                        comp_ids,
-                        num_loops=step_num_loops,
-                        device=device,
-                        autocast_ctx=autocast_ctx,
-                        logprob_chunk_size=args.logprob_chunk_size,
-                    )
-                    item_loss, item_kl, item_clip = compute_grpo_token_loss(
-                        new_lp,
-                        old_lp,
-                        adv,
-                        ref_logp=ref_lp,
-                        clip_eps=args.clip_eps,
-                        kl_coef=args.kl_coef,
-                    )
-                    scaled_loss = item_loss / denom
-                    if scaler.is_enabled():
-                        scaler.scale(scaled_loss).backward()
-                    else:
-                        scaled_loss.backward()
-                    ep_loss += float(item_loss.detach().item()) / denom
-                    ep_kl += float(item_kl.detach().item()) / denom
-                    ep_clip += float(item_clip.detach().item()) / denom
+                ep_loss, ep_kl, ep_clip = accumulate_grpo_microbatch_grads(
+                    model,
+                    cached_rollouts,
+                    denom=denom,
+                    rollout_micro_batch=rollout_micro_batch,
+                    num_loops=step_num_loops,
+                    device=device,
+                    autocast_ctx=autocast_ctx,
+                    logprob_chunk_size=args.logprob_chunk_size,
+                    clip_low=clip_low,
+                    clip_high=clip_high,
+                    kl_coef=args.kl_coef,
+                    loss_norm=loss_norm,
+                    max_new_tokens=args.max_new_tokens,
+                    scaler=scaler,
+                )
 
                 step_ok = True
                 if args.grad_clip > 0:
@@ -1245,6 +1551,8 @@ def train_grpo(
                 "kl": round(step_kl_val, 5),
                 "clip_frac": round(step_clip_val, 4),
                 "active_rollouts": len(cached_rollouts),
+                "effective_groups": n_effective_groups,
+                "zero_var_skipped": zero_var_skipped,
                 "num_loops": step_num_loops if step_num_loops is not None else 1,
                 "lr": cur_lr,
                 "sec": round(dt, 2),
@@ -1252,7 +1560,8 @@ def train_grpo(
             print(
                 f"[grpo] step {step:5d}/{total_steps} | rew {mean_reward:+.3f} | "
                 f"acc {rec['acc']*100:5.1f}% | fmt {rec['format_rate']*100:5.1f}% | "
-                f"loop {rec['loop_rate']*100:4.1f}% | kl {step_kl_val:.4f} | "
+                f"loop {rec['loop_rate']*100:4.1f}% | eff_g {n_effective_groups}/{args.prompts_per_step} "
+                f"(skip {zero_var_skipped}) | kl {step_kl_val:.4f} | "
                 f"loss {step_loss_val:+.4f} | lr {cur_lr:.2e}",
                 flush=True,
             )
@@ -1332,6 +1641,8 @@ def train_grpo(
         "reward_history": reward_history,
         "loss_history": loss_history,
         "eval_history": eval_history,
+        "zero_var_skipped_history": zero_var_skipped_history,
+        "effective_groups_history": effective_groups_history,
     }
 
 
