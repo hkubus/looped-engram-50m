@@ -135,6 +135,7 @@ def test_dapo_cli_defaults():
     assert args.group_size == 8
     assert args.rollout_micro_batch == 1
     assert args.max_resample_attempts == 4
+    assert args.grpo_epochs == 2
     assert args.adv_norm == "dr_grpo"
     assert args.loss_norm == "const_max_len"
     assert args.clip_low == pytest.approx(0.2)
@@ -142,7 +143,7 @@ def test_dapo_cli_defaults():
     assert args.max_length_penalty == pytest.approx(0.05)
     assert args.loop_penalty == pytest.approx(-0.6)
     assert args.engram_lr_mult == pytest.approx(0.0)
-    assert args.max_partial_credit == pytest.approx(0.15)
+    assert args.max_partial_credit == pytest.approx(0.0)
     assert args.curriculum == "tiered"
 
 
@@ -244,6 +245,7 @@ def test_dynamic_sampling_bounded_retries_and_all_skipped_no_nan(tmp_path: Path)
     assert out["effective_groups_history"] == [0]
     assert out["zero_var_skipped_history"] == [4]  # 2 slots * (1 initial + 1 resample)
     assert out["loss_history"] == [0.0]
+    assert out["opt_steps"] == 0
     assert math.isfinite(out["reward_history"][0])
 
     # Confirm weights did NOT change (optimizer step was cleanly skipped)
@@ -251,10 +253,11 @@ def test_dynamic_sampling_bounded_retries_and_all_skipped_no_nan(tmp_path: Path)
     for k, v in init_sd.items():
         assert torch.equal(saved["model_state_dict"][k], v), f"Weight {k} changed on all-zero-var step!"
 
-    # Confirm metrics JSONL logged effective_groups & zero_var_skipped
+    # Confirm metrics JSONL logged effective_groups, zero_var_skipped, and opt_step == 0
     rec = json.loads((out_dir / "metrics_grpo.jsonl").read_text(encoding="utf-8").strip().splitlines()[0])
     assert rec["effective_groups"] == 0
     assert rec["zero_var_skipped"] == 4
+    assert rec["opt_step"] == 0
 
 
 # ---------------------------------------------------------------------------
@@ -364,6 +367,82 @@ def test_dapo_clip_higher_asymmetric_bounds():
     loss_lo_ok.backward()
     assert float(cf_lo_ok.item()) == pytest.approx(0.0)
     assert float(new_lp_lo_ok.grad.abs().sum().item()) > 0.0
+
+    # Case E (P1-5 sign-aware clip_frac): adv > 0 with ratio < 0.80 is NOT clipped by min(surr1, surr2)
+    new_lp_pos_lo = (old_lp + math.log(0.60)).clone().detach().requires_grad_(True)
+    loss_pl, _, cf_pl = train_grpo.compute_grpo_token_loss(
+        new_lp_pos_lo, old_lp, advantage=1.0, clip_low=0.2, clip_high=0.28, kl_coef=0.0
+    )
+    loss_pl.backward()
+    assert float(cf_pl.item()) == pytest.approx(0.0)
+    assert float(new_lp_pos_lo.grad.abs().sum().item()) > 0.0
+
+    # Case F (P1-5 sign-aware clip_frac): adv < 0 with ratio > 1.28 is NOT clipped by min(surr1, surr2)
+    new_lp_neg_hi = (old_lp + math.log(1.50)).clone().detach().requires_grad_(True)
+    loss_nh, _, cf_nh = train_grpo.compute_grpo_token_loss(
+        new_lp_neg_hi, old_lp, advantage=-1.0, clip_low=0.2, clip_high=0.28, kl_coef=0.0
+    )
+    loss_nh.backward()
+    assert float(cf_nh.item()) == pytest.approx(0.0)
+    assert float(new_lp_neg_hi.grad.abs().sum().item()) > 0.0
+
+
+def test_grpo_epochs_2_ratio_divergence_and_prefill_hidden_only():
+    torch.manual_seed(7)
+    cfg = _tiny_looped_cfg()
+    model = LoopedTransformer(cfg)
+    optimizer = torch.optim.AdamW(model.parameters(), lr=5e-3)
+
+    prompt_ids = [2, 20, 21, 22, 3]
+    comp_a = [4, 30, 31, 5, 7, 32, 3]
+    comp_b = [4, 40, 41, 5, 7, 42, 3]
+    model.eval()
+    with torch.no_grad():
+        old_a = train_grpo.compute_completion_logprobs(model, prompt_ids, comp_a, num_loops=2).detach()
+        old_b = train_grpo.compute_completion_logprobs(model, prompt_ids, comp_b, num_loops=2).detach()
+    cached = [
+        (prompt_ids, comp_a, 0.5, old_a, None),
+        (prompt_ids, comp_b, -0.5, old_b, None),
+    ]
+
+    # Epoch 0: ratio == 1.0 before step; after step, epoch 1 has ratio != 1.0!
+    model.train()
+    optimizer.zero_grad(set_to_none=True)
+    train_grpo.accumulate_grpo_microbatch_grads(
+        model, cached, denom=2.0, num_loops=2, clip_low=0.2, clip_high=0.28, kl_coef=0.0,
+        loss_norm="const_max_len", max_new_tokens=16,
+    )
+    optimizer.step()
+
+    with torch.no_grad():
+        new_a_ep1 = train_grpo.compute_completion_logprobs(model, prompt_ids, comp_a, num_loops=2)
+        ratio_ep1 = torch.exp(new_a_ep1 - old_a)
+    assert not torch.allclose(ratio_ep1, torch.ones_like(ratio_ep1), atol=1e-4)
+
+    # Prefill optimization check (P1-3): step_idx=0 uses return_logits=False & return_final_hidden=True
+    import functools
+
+    tok = _TinyTokenizer(vocab_size=256)
+    seen_kwargs: list[dict] = []
+    orig_forward = model.forward
+
+    @functools.wraps(orig_forward)
+    def spy_forward(*args, **kwargs):
+        seen_kwargs.append(dict(kwargs))
+        return orig_forward(*args, **kwargs)
+
+    model.forward = spy_forward  # type: ignore[method-assign]
+    try:
+        gen = torch.Generator(device="cpu").manual_seed(19)
+        comps = train_grpo.generate_rollouts_batch(
+            model, tok, [prompt_ids, prompt_ids], max_new_tokens=4, max_seq_len=64,
+            num_loops=2, temperature=0.8, top_p=0.95, generator=gen,
+        )
+    finally:
+        model.forward = orig_forward  # type: ignore[method-assign]
+    assert len(comps) == 2
+    assert seen_kwargs[0]["return_logits"] is False
+    assert seen_kwargs[0]["return_final_hidden"] is True
 
 
 # ---------------------------------------------------------------------------
@@ -580,6 +659,42 @@ def test_partial_credit_genuine_steps_and_anti_hacking():
     rb_bool = rt.score_grpo_response("bbh_bool", "<think>\n15 + 8 = 23.\n</think>\nTrue", "False", prompt=bool_prompt)
     assert rb_bool.partial_credit == 0.0
 
+    # 13. Adversarial P0-1: self-canceling `a - a = 0` and `a / a = 1` -> 0.0
+    self_cancel = "<think>\n15 - 15 = 0. 8 / 8 = 1.\n</think>\n#### 1"
+    rb_cancel = rt.score_grpo_response("gsm8k", self_cancel, "18", prompt=prompt)
+    assert rb_cancel.partial_credit == 0.0
+
+    # 14. Adversarial P0-1: self-doubling chain from 1 prompt number (`15 + 15 = 30; 30 + 15 = 45`) -> 0.0
+    self_double = "<think>\n15 + 15 = 30. 30 + 15 = 45.\n</think>\n#### 45"
+    rb_double = rt.score_grpo_response("gsm8k", self_double, "18", prompt=prompt)
+    assert rb_double.partial_credit == 0.0
+
+    # 15. Adversarial P0-1: wrong-op operand pair reuse (`17 + 9 = 26; 17 - 9 = 8`) -> 0.0
+    pair_prompt = er.format_task_prompt("gsm8k", "A box has 17 red balls and 9 blue balls. What is 17 * 9?")
+    pair_reuse = "<think>\n17 + 9 = 26. 17 - 9 = 8.\n</think>\n#### 26"
+    rb_pair = rt.score_grpo_response("gsm8k", pair_reuse, "153", prompt=pair_prompt)
+    assert rb_pair.partial_credit == 0.0
+
+    # 16. Adversarial P0-1: even a SINGLE unrelated spam equation (`1 + 1 = 2`) zeroes partial credit
+    single_spam = "<think>\n1 + 1 = 2. 15 + 8 = 23.\n</think>\n#### 19"
+    rb_single_spam = rt.score_grpo_response("gsm8k", single_spam, "18", prompt=prompt)
+    assert rb_single_spam.partial_credit == 0.0
+
+    # 17. P1-6: multi-op valid equation (`15 + 8 - 5 = 18`) evaluated cleanly (not misparsed as 8 - 5 = 18 wrong)
+    multi_op = "<think>\nCompute directly: 15 + 8 - 5 = 18.\nOops I wrote 19.\n</think>\n#### 19"
+    rb_multi = rt.score_grpo_response("gsm8k", multi_op, "18", prompt=prompt)
+    assert rb_multi.partial_credit == pytest.approx(0.075, abs=1e-6)
+
+    # 18. P0-1: tier == 1 disables partial credit completely
+    rb_tier1 = rt.score_grpo_response("gsm8k", resp_1step, "18", prompt=prompt, tier=1)
+    assert rb_tier1.partial_credit == 0.0
+
+    # 19. P1-6: tier-2 word_math always generates genuine 2-step problems (never 1-step)
+    rng_t2 = random.Random(314)
+    for _ in range(30):
+        ex_t2 = rt.generate_tiered_example(rng_t2, tier=2, family="word_math")
+        assert "Step 1:" in ex_t2.think and "Step 2:" in ex_t2.think
+
 
 # ---------------------------------------------------------------------------
 # 7. Stage 3 SFT `--preset math-100m` Config & Zero-Contamination Checks
@@ -606,12 +721,14 @@ def test_math_100m_preset_config_and_contamination_guard(tmp_path: Path):
     assert p_cfg["target_tokens_min"] == 80_000_000
     assert p_cfg["target_tokens_max"] == 100_000_000
 
-    # train_sft CLI preset config
+    # train_sft CLI preset config (P1-6: includes min_loops=4, max_loops=8 for curriculum)
     sft_args = train_sft.parse_args(["--preset", "math-100m"])
     assert sft_args.max_tokens == 100_000_000
     assert sft_args.lr_schedule == "wsd"
     assert sft_args.grad_checkpoint_mode == "loop"
     assert sft_args.loop_schedule == "curriculum"
+    assert sft_args.min_loops == 4
+    assert sft_args.max_loops == 8
     assert sft_args.engram_lr_mult == 0.0
 
     # Offline build with preset="math-100m" and eval cache contamination guard
@@ -657,3 +774,59 @@ def test_math_100m_preset_config_and_contamination_guard(tmp_path: Path):
     for line in out_jsonl.read_text(encoding="utf-8").splitlines():
         rec = json.loads(line)
         assert not cf.is_contaminated(rec["messages"][0]["content"])
+
+
+def test_mc_and_pretrain_replay_contamination_and_math100m_quota(monkeypatch):
+    tok = _TinyTokenizer(vocab_size=256)
+    cf = rt.ContaminationFilter(ngram_size=5, overlap_threshold=0.70)
+    eval_text = "Natalia sold clips to 48 of her friends in April and half as many in May."
+    cf.add_eval_text(eval_text)
+
+    # P0-2: format_mc_replay_row rejects contaminated rows (and supports OpenBookQA/ARC schema)
+    contam_mc = {"question": eval_text, "correct_answer": "72"}
+    assert psr.format_mc_replay_row(contam_mc, tok, contamination_filter=cf) is None
+
+    clean_obqa = {
+        "question_stem": "Which force pulls objects toward the center of Earth?",
+        "choices": {"label": ["A", "B", "C", "D"], "text": ["magnetism", "gravity", "friction", "inertia"]},
+        "answerKey": "B",
+    }
+    obqa_res = psr.format_mc_replay_row(clean_obqa, tok, source_tag="mc_replay_openbookqa", contamination_filter=cf)
+    assert obqa_res is not None
+    assert obqa_res[0]["raw_completion"].strip() == "gravity"
+
+    # P0-2: format_pretrain_replay_row rejects contaminated text
+    long_contam = eval_text + " " + " ".join(f"extra{i}" for i in range(80))
+    assert psr.format_pretrain_replay_row({"text": long_contam}, tok, min_tokens=10, contamination_filter=cf) is None
+
+    # P0-2: outer guard catches raw_prompt, raw_completion, text, and messages
+    assert psr._is_record_contaminated({"raw_prompt": eval_text, "raw_completion": " 72"}, cf) is True
+    assert psr._is_record_contaminated({"raw_prompt": "Q:", "raw_completion": f" {eval_text}"}, cf) is True
+    assert psr._is_record_contaminated({"text": eval_text}, cf) is True
+    assert psr._is_record_contaminated({"messages": [{"role": "user", "content": eval_text}]}, cf) is True
+    assert psr._is_record_contaminated({"raw_prompt": "What color is the sky?", "raw_completion": " blue"}, cf) is False
+
+    # P0-3: MC_REPLAY_SOURCES total capacity exceeds math-100m 60,000 target and backfills cleanly
+    total_mc_cap = sum(src[4] for src in psr.MC_REPLAY_SOURCES)
+    math100m_mc_target = int(round(psr.SFT_PRESETS["math-100m"]["total_examples"] * psr.SFT_PRESETS["math-100m"]["mc_replay_ratio"]))
+    assert math100m_mc_target == 60_000
+    assert total_mc_cap > math100m_mc_target
+
+    # Simulate uneven source sizes (small sources exhaust early, large source backfills to full limit)
+    fake_sizes = {
+        "mc_replay_hellaswag": 40,
+        "mc_replay_piqa": 10,
+        "mc_replay_sciq": 5,
+        "mc_replay_openbookqa": 2,
+        "mc_replay_arc_easy": 2,
+        "mc_replay_arc_challenge": 1,
+    }
+
+    def fake_single_src(repo, cfg_name, split, tag, tokenizer, seed, max_total_tokens=512, contamination_filter=None):
+        for i in range(fake_sizes[tag]):
+            yield ({"raw_prompt": f"{tag} q{i}", "raw_completion": " ans", "source": tag, "has_think": False}, 0, 10)
+
+    monkeypatch.setattr(psr, "_iter_single_mc_source", fake_single_src)
+    emitted = list(psr._iter_mc_replay(tok, limit=55, seed=42, contamination_filter=cf))
+    assert len(emitted) == 55
+    assert sum(1 for rec, _, _ in emitted if rec["source"] == "mc_replay_hellaswag") == 35

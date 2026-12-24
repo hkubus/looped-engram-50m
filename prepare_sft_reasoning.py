@@ -462,11 +462,12 @@ def format_mc_replay_row(
     tokenizer,
     source_tag: str = "mc_replay",
     max_total_tokens: int = 512,
+    contamination_filter: Optional[ContaminationFilter] = None,
 ) -> Optional[tuple[dict[str, Any], int, int]]:
     """Format a raw MC-format completion replay example (no ChatML wrappers, matching eval_mc.py).
 
     Accepts rows with (`question` + `correct_answer`), (`ctx` + `endings` + `label`),
-    or (`goal` + `sol1`/`sol2` + `label`).
+    (`goal` + `sol1`/`sol2` + `label`), or (`question`/`question_stem` + `choices` + `answerKey`).
     """
     prompt = ""
     completion = ""
@@ -499,11 +500,31 @@ def format_mc_replay_row(
             if ans:
                 prompt = f"Question: {goal}\nAnswer:"
                 completion = f" {ans}"
+    elif ("question_stem" in row or "question" in row) and isinstance(row.get("choices"), dict) and row.get("answerKey"):
+        q = _clean_text(row.get("question_stem") or row.get("question"))
+        choices = row["choices"]
+        labels = choices.get("label")
+        texts = choices.get("text")
+        ans_key = _clean_text(row.get("answerKey"))
+        if q and isinstance(labels, list) and isinstance(texts, list) and ans_key in labels:
+            idx = labels.index(ans_key)
+            if 0 <= idx < len(texts):
+                ans = _clean_text(texts[idx])
+                if ans:
+                    prompt = f"Question: {q}\nAnswer:"
+                    completion = f" {ans}"
 
     if not prompt or not completion:
         return None
     if _has_forbidden_tokens(prompt) or _has_forbidden_tokens(completion):
         return None
+    if contamination_filter is not None:
+        if (
+            contamination_filter.is_contaminated(prompt)
+            or contamination_filter.is_contaminated(completion)
+            or contamination_filter.is_contaminated(f"{prompt}{completion}")
+        ):
+            return None
     total_toks = count_tokens(tokenizer, prompt) + count_tokens(tokenizer, completion)
     if total_toks < 4 or total_toks > max_total_tokens:
         return None
@@ -523,10 +544,13 @@ def format_pretrain_replay_row(
     source_tag: str = "fineweb_edu_replay",
     min_tokens: int = 64,
     max_tokens: int = 512,
+    contamination_filter: Optional[ContaminationFilter] = None,
 ) -> Optional[tuple[dict[str, Any], int, int]]:
     """Format a raw FineWeb-Edu pretraining replay snippet (no ChatML wrappers)."""
     text = _clean_text(row.get("text"))
     if not text or _has_forbidden_tokens(text):
+        return None
+    if contamination_filter is not None and contamination_filter.is_contaminated(text):
         return None
     toks = tokenizer.encode(text, add_special_tokens=False)
     if len(toks) < min_tokens:
@@ -536,12 +560,37 @@ def format_pretrain_replay_row(
         text = tokenizer.decode(toks, skip_special_tokens=False)
         if not text or _has_forbidden_tokens(text):
             return None
+        if contamination_filter is not None and contamination_filter.is_contaminated(text):
+            return None
     rec = {
         "text": text,
         "source": source_tag,
         "has_think": False,
     }
     return rec, 0, len(toks)
+
+
+def _is_record_contaminated(rec: dict[str, Any], contamination_filter: ContaminationFilter) -> bool:
+    """Check all text payload fields (`messages`, `raw_prompt`, `raw_completion`, `text`) for contamination."""
+    msgs = rec.get("messages")
+    if isinstance(msgs, list):
+        for m in msgs:
+            if isinstance(m, dict) and m.get("role") == "user":
+                content = m.get("content", "")
+                if content and contamination_filter.is_contaminated(content):
+                    return True
+    raw_prompt = rec.get("raw_prompt")
+    raw_comp = rec.get("raw_completion")
+    if raw_prompt and contamination_filter.is_contaminated(str(raw_prompt)):
+        return True
+    if raw_comp and contamination_filter.is_contaminated(str(raw_comp)):
+        return True
+    if raw_prompt and raw_comp and contamination_filter.is_contaminated(f"{raw_prompt}{raw_comp}"):
+        return True
+    text = rec.get("text")
+    if text and contamination_filter.is_contaminated(str(text)):
+        return True
+    return False
 
 
 def format_smoltalk_row(
@@ -831,42 +880,74 @@ def _iter_sciq(
             break
 
 
+# Clean MC train sources with known approximate train split sizes (total ~76k rows,
+# comfortably covering `math-100m`'s 60k MC replay target with backfill headroom).
+MC_REPLAY_SOURCES: tuple[tuple[str, Optional[str], str, str, int], ...] = (
+    ("Rowan/hellaswag", None, "train", "mc_replay_hellaswag", 39_905),
+    ("ybisk/piqa", None, "train", "mc_replay_piqa", 16_113),
+    ("allenai/sciq", None, "train", "mc_replay_sciq", 11_679),
+    ("allenai/openbookqa", "main", "train", "mc_replay_openbookqa", 4_957),
+    ("allenai/ai2_arc", "ARC-Easy", "train", "mc_replay_arc_easy", 2_251),
+    ("allenai/ai2_arc", "ARC-Challenge", "train", "mc_replay_arc_challenge", 1_119),
+)
+
+
+def _iter_single_mc_source(
+    repo: str,
+    cfg_name: Optional[str],
+    split: str,
+    tag: str,
+    tokenizer,
+    seed: int,
+    max_total_tokens: int = 512,
+    contamination_filter: Optional[ContaminationFilter] = None,
+) -> Iterator[tuple[dict[str, Any], int, int]]:
+    from datasets import load_dataset
+
+    ds = load_dataset(repo, name=cfg_name, split=split, streaming=True)
+    ds = ds.shuffle(seed=seed, buffer_size=2000)
+    for row in ds:
+        item = format_mc_replay_row(
+            row,
+            tokenizer,
+            source_tag=tag,
+            max_total_tokens=max_total_tokens,
+            contamination_filter=contamination_filter,
+        )
+        if item is not None:
+            yield item
+
+
 def _iter_mc_replay(
     tokenizer,
     limit: int,
     seed: int,
     max_total_tokens: int = 512,
+    contamination_filter: Optional[ContaminationFilter] = None,
 ) -> Iterator[tuple[dict[str, Any], int, int]]:
-    from datasets import load_dataset
+    """Stream contamination-filtered MC replay across multiple train sets with full backfill.
 
+    Uses proportional primary quotas without artificial per-source hard caps so larger
+    sources (`hellaswag`, `piqa`, `sciq`) seamlessly backfill any shortfall up to `limit`.
+    """
     if limit <= 0:
         return
-    sources = [
-        ("Rowan/hellaswag", None, "train", "mc_replay_hellaswag"),
-        ("allenai/sciq", None, "train", "mc_replay_sciq"),
-    ]
-    per_src = max(1, (limit + len(sources) - 1) // len(sources))
-    emitted = 0
-    for idx, (repo, cfg_name, split, tag) in enumerate(sources):
-        if emitted >= limit:
-            break
-        ds = load_dataset(repo, name=cfg_name, split=split, streaming=True)
-        ds = ds.shuffle(seed=seed + 400 + idx, buffer_size=2000)
-        src_emitted = 0
-        for row in ds:
-            item = format_mc_replay_row(
-                row,
-                tokenizer,
-                source_tag=tag,
-                max_total_tokens=max_total_tokens,
-            )
-            if item is None:
-                continue
-            yield item
-            emitted += 1
-            src_emitted += 1
-            if emitted >= limit or src_emitted >= per_src:
-                break
+    total_cap = sum(src[4] for src in MC_REPLAY_SOURCES)
+    pool: list[tuple[Any, ...]] = []
+    for idx, (repo, cfg_name, split, tag, approx_n) in enumerate(MC_REPLAY_SOURCES):
+        primary_quota = min(approx_n, max(1, int(round(limit * (approx_n / float(total_cap))))))
+        it = _iter_single_mc_source(
+            repo,
+            cfg_name,
+            split,
+            tag,
+            tokenizer,
+            seed=seed + 400 + idx,
+            max_total_tokens=max_total_tokens,
+            contamination_filter=contamination_filter,
+        )
+        pool.append((tag, it, primary_quota))
+    yield from _round_robin_pool(pool, limit)
 
 
 def _iter_pretrain_replay(
@@ -874,6 +955,7 @@ def _iter_pretrain_replay(
     limit: int,
     seed: int,
     max_tokens: int = 512,
+    contamination_filter: Optional[ContaminationFilter] = None,
 ) -> Iterator[tuple[dict[str, Any], int, int]]:
     from datasets import load_dataset
 
@@ -888,6 +970,7 @@ def _iter_pretrain_replay(
             tokenizer,
             source_tag="fineweb_edu_replay",
             max_tokens=max_tokens,
+            contamination_filter=contamination_filter,
         )
         if item is None:
             continue
@@ -1275,9 +1358,18 @@ def build_sft_reasoning_dataset(
 
     reason_stream = _round_robin_pool(reasoning_iters, target_reasoning)
     chat_stream = _round_robin_pool(chat_iters, target_chat)
-    mc_replay_stream = _iter_mc_replay(tokenizer, target_mc_replay, seed=seed)
+    mc_replay_stream = _iter_mc_replay(
+        tokenizer,
+        target_mc_replay,
+        seed=seed,
+        contamination_filter=contamination_filter,
+    )
     pretrain_replay_stream = _iter_pretrain_replay(
-        tokenizer, target_pretrain_replay, seed=seed, max_tokens=max_pretrain_tokens
+        tokenizer,
+        target_pretrain_replay,
+        seed=seed,
+        max_tokens=max_pretrain_tokens,
+        contamination_filter=contamination_filter,
     )
 
     out_path = Path(out_path)
@@ -1333,14 +1425,9 @@ def build_sft_reasoning_dataset(
                     active_streams.pop(pick_idx)
                     continue
 
-                if contamination_filter is not None and rec.get("messages"):
-                    user_msg = next(
-                        (m.get("content", "") for m in rec["messages"] if m.get("role") == "user"),
-                        "",
-                    )
-                    if user_msg and contamination_filter.is_contaminated(user_msg):
-                        contamination_hits += 1
-                        continue
+                if contamination_filter is not None and _is_record_contaminated(rec, contamination_filter):
+                    contamination_hits += 1
+                    continue
 
                 pool_emitted[pool_name] += 1
                 src = rec["source"]

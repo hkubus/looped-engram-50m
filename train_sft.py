@@ -800,6 +800,9 @@ def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
             args.grad_checkpoint_mode = "loop"
         if args.loop_schedule is None:
             args.loop_schedule = "curriculum"
+        if args.min_loops == 0 and args.max_loops == 0:
+            args.min_loops = 4
+            args.max_loops = 8
     else:
         if args.max_tokens is None:
             args.max_tokens = 200_000_000

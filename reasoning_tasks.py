@@ -1135,11 +1135,70 @@ def _generate_tier2_arithmetic(rng: random.Random) -> VerifiableExample:
 
 
 def _generate_tier2_word_math(rng: random.Random) -> VerifiableExample:
-    """Tier 2: two-step SVAMP-style word problem."""
-    ex = generate_word_math_example(rng, difficulty="easy")
-    ex.tier = 2
-    ex.difficulty = "medium"
-    return ex
+    """Tier 2: genuine two-step SVAMP-style word problem (never 1-step)."""
+    name = rng.choice(_NAMES)
+    plural, _ = rng.choice(_ITEMS)
+    tmpl = rng.randint(0, 2)
+    if tmpl == 0:
+        # 2-step: start + bought - gave
+        start = rng.randint(15, 85)
+        bought = rng.randint(8, 45)
+        gave = rng.randint(5, start + bought - 3)
+        after_buy = start + bought
+        ans = after_buy - gave
+        q = (
+            f"{name} had {start} {plural}. {name} bought {bought} more {plural} "
+            f"and then gave {gave} {plural} to a friend. How many {plural} does {name} have now?"
+        )
+        think = (
+            f"Start with {start} {plural}.\n"
+            f"Step 1: After buying {bought} more: {start} + {bought} = {after_buy}.\n"
+            f"Step 2: After giving away {gave}: {after_buy} - {gave} = {ans}."
+        )
+    elif tmpl == 1:
+        # 2-step: boxes * per_box + extra
+        boxes = rng.randint(3, 12)
+        per_box = rng.randint(4, 15)
+        extra = rng.randint(2, 25)
+        in_boxes = boxes * per_box
+        ans = in_boxes + extra
+        q = (
+            f"{name} has {boxes} boxes with {per_box} {plural} in each box, "
+            f"plus {extra} loose {plural}. How many {plural} does {name} have in total?"
+        )
+        think = (
+            f"Step 1: Count the {plural} inside the boxes: {boxes} * {per_box} = {in_boxes}.\n"
+            f"Step 2: Add the {extra} loose {plural}: {in_boxes} + {extra} = {ans}."
+        )
+    else:
+        # 2-step: collect from two piles then divide equally
+        groups = rng.randint(3, 8)
+        each = rng.randint(4, 15)
+        total = groups * each
+        part1 = rng.randint(5, total - 5)
+        part2 = total - part1
+        ans = each
+        q = (
+            f"{name} collected {part1} {plural} in the morning and {part2} {plural} in the afternoon, "
+            f"then divided all of them equally into {groups} bags. How many {plural} are in each bag?"
+        )
+        think = (
+            f"Step 1: Find the total {plural}: {part1} + {part2} = {total}.\n"
+            f"Step 2: Divide equally into {groups} bags: {total} / {groups} = {ans}."
+        )
+
+    ans_str = str(ans)
+    return VerifiableExample(
+        family="word_math",
+        eval_task="gsm8k",
+        question=q,
+        prompt=format_task_prompt("gsm8k", q),
+        think=think,
+        final_answer=f"#### {ans_str}",
+        target=ans_str,
+        difficulty="medium",
+        tier=2,
+    )
 
 
 def generate_tiered_example(
@@ -1347,15 +1406,15 @@ def analyze_think_format(eval_task: str, response: str) -> tuple[bool, bool, str
 
 
 _PROMPT_NUM_RE = re.compile(r"(?<![A-Za-z0-9_])[-+]?(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?(?![A-Za-z0-9_])")
-_BIN_EQ_RE = re.compile(
-    r"(?<![A-Za-z0-9_])"
-    r"([-+]?(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?)"
-    r"\s*([+\-*/×÷])\s*"
-    r"([-+]?(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?)"
+_NUM_TOKEN_PAT = r"(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?"
+_ARITH_EQ_RE = re.compile(
+    r"(?<![A-Za-z0-9_./×÷])"
+    r"([-+]?" + _NUM_TOKEN_PAT + r"(?:\s*[+\-*/×÷]\s*[-+]?" + _NUM_TOKEN_PAT + r")+)"
     r"\s*=\s*"
-    r"([-+]?(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?)"
+    r"([-+]?" + _NUM_TOKEN_PAT + r")"
     r"(?![A-Za-z0-9_])"
 )
+_ARITH_TERM_RE = re.compile(r"[-+]?" + _NUM_TOKEN_PAT + r"|[+\-*/×÷]")
 
 
 def _parse_float_clean(raw: str) -> Optional[float]:
@@ -1368,8 +1427,76 @@ def _parse_float_clean(raw: str) -> Optional[float]:
     return val
 
 
-def _num_in_set(val: float, known: list[float], tol: float = 1e-6) -> bool:
-    return any(abs(val - k) <= tol for k in known)
+def _eval_arith_chain(lhs_str: str) -> Optional[tuple[list[float], list[str], float]]:
+    """Safely parse and evaluate an arithmetic expression chain `n0 op1 n1 [op2 n2 ...]`."""
+    tokens: list[str] = []
+    pos = 0
+    s = lhs_str.strip()
+    expect_num = True
+    while pos < len(s):
+        while pos < len(s) and s[pos].isspace():
+            pos += 1
+        if pos >= len(s):
+            break
+        if expect_num:
+            m = re.match(r"[-+]?" + _NUM_TOKEN_PAT, s[pos:])
+            if not m:
+                return None
+            tokens.append(m.group(0))
+            pos += len(m.group(0))
+            expect_num = False
+        else:
+            ch = s[pos]
+            if ch not in "+-*/×÷":
+                return None
+            tokens.append("*" if ch == "×" else ("/" if ch == "÷" else ch))
+            pos += 1
+            expect_num = True
+
+    if expect_num or len(tokens) < 3:
+        return None
+
+    nums: list[float] = []
+    ops: list[str] = []
+    for i, tok in enumerate(tokens):
+        if i % 2 == 0:
+            v = _parse_float_clean(tok)
+            if v is None:
+                return None
+            nums.append(v)
+        else:
+            ops.append(tok)
+
+    # Standard operator precedence: * and / left-to-right, then + and - left-to-right.
+    val_stack = [nums[0]]
+    op_stack: list[str] = []
+    for op, nxt in zip(ops, nums[1:]):
+        if op == "*":
+            val_stack[-1] = val_stack[-1] * nxt
+        elif op == "/":
+            if abs(nxt) < 1e-9:
+                return None
+            val_stack[-1] = val_stack[-1] / nxt
+        else:
+            op_stack.append(op)
+            val_stack.append(nxt)
+
+    res = val_stack[0]
+    for op, nxt in zip(op_stack, val_stack[1:]):
+        res = (res + nxt) if op == "+" else (res - nxt)
+
+    if res != res or abs(res) > 1e12:
+        return None
+    return nums, ops, res
+
+
+def _find_known_sources(
+    val: float, known_entries: list[tuple[float, frozenset[int]]], tol: float = 1e-6
+) -> Optional[frozenset[int]]:
+    for kv, srcs in known_entries:
+        if abs(val - kv) <= tol:
+            return srcs
+    return None
 
 
 def compute_math_partial_credit(
@@ -1377,101 +1504,149 @@ def compute_math_partial_credit(
     think_inner: str,
     *,
     max_partial_credit: float = 0.15,
+    tier: Optional[int] = None,
 ) -> float:
-    """Compute small, anti-hack intermediate-step partial credit for wrong math responses.
+    """Compute small, hardened anti-hack intermediate-step partial credit for wrong math responses.
 
-    Strictly capped at `<= min(0.15, max_partial_credit)`. Only rewards verifiable,
-    non-trivial binary arithmetic equations grounded in the prompt's numbers (or values
-    derived from them in earlier verified steps).
+    Strictly capped at `<= min(0.15, max_partial_credit)`. Disabled on `tier == 1` (1-step
+    problems). Only rewards verifiable, non-trivial arithmetic equations grounded in the
+    prompt's numbers (or values derived from them in earlier verified steps).
 
     Anti-hack guards:
-      - Ignores trivial identities (`+0`, `-0`, `*1`, `/1`, `*0`, `0+`, `0*`, `0/`).
-      - Ignores copied prompt numbers without a valid binary operation.
-      - Requires operands to be grounded in prompt/derived numbers (both operands when
-        prompt has >= 2 numbers; >= 1 operand with a non-trivial result when prompt has 1).
-      - Rejects equation spam (> 12 equations, > 2 irrelevant equations, or more wrong
-        equations than verified relevant equations).
-      - Deduplicates identical equations so repeating a valid step yields no extra credit.
+      - Disabled on `tier == 1`.
+      - Parses full multi-op equations (`15 + 8 - 5 = 18`) with standard precedence instead
+        of misparsing tails as wrong binary equations.
+      - Rejects trivial identities (`+0`, `-0`, `*1`, `/1`, `*0`, `0+`, `0*`, `0/`),
+        self-canceling ops (`a - a = 0`, `a / a = 1`), and trivial results `rhs in {0, 1}`.
+      - Disallows reusing the same unordered operand pair across multiple equations/ops
+        (blocks `17 + 9 = 26; 17 - 9 = 8`) and disallows self-doubling chains from a single
+        prompt number (`a + a = 2a; 2a + a = 3a`).
+      - Requires `n_irrelevant == 0` (any unrelated/spam/trivial equation yields `0.0`).
+      - Rejects equation spam (> 12 equations or more wrong equations than verified ones).
     """
     cap = min(0.15, max(0.0, float(max_partial_credit)))
-    if cap <= 0.0 or not prompt or not think_inner:
+    if cap <= 0.0 or tier == 1 or not prompt or not think_inner:
         return 0.0
 
     stripped_prompt = strip_task_prompt_wrapper(prompt)
     prompt_nums: list[float] = []
     for m in _PROMPT_NUM_RE.finditer(stripped_prompt):
         v = _parse_float_clean(m.group(0))
-        if v is not None and not _num_in_set(v, prompt_nums):
+        if v is not None and not any(abs(v - p) <= 1e-6 for p in prompt_nums):
             prompt_nums.append(v)
     if not prompt_nums:
         return 0.0
 
-    eq_matches = list(_BIN_EQ_RE.finditer(think_inner))
+    eq_matches = list(_ARITH_EQ_RE.finditer(think_inner))
     if not eq_matches or len(eq_matches) > 12:
         return 0.0
 
-    known_vals = list(prompt_nums)
-    require_both = len(prompt_nums) >= 2
-    seen_valid: set[tuple[str, float, float, float]] = set()
+    # Track (value, frozenset_of_prompt_indices) to enforce multi-source grounding.
+    known_entries: list[tuple[float, frozenset[int]]] = [
+        (val, frozenset({idx})) for idx, val in enumerate(prompt_nums)
+    ]
+    require_multi_prompt = len(prompt_nums) >= 2
+    seen_valid: set[tuple[tuple[str, ...], tuple[float, ...], float]] = set()
+    seen_operand_sets: set[tuple[float, ...]] = set()
     n_wrong = 0
     n_irrelevant = 0
 
     for m in eq_matches:
-        a = _parse_float_clean(m.group(1))
-        raw_op = m.group(2)
-        b = _parse_float_clean(m.group(3))
-        rhs = _parse_float_clean(m.group(4))
-        if a is None or b is None or rhs is None:
+        lhs_str = m.group(1)
+        rhs = _parse_float_clean(m.group(2))
+        if rhs is None:
             continue
-        op = "*" if raw_op == "×" else ("/" if raw_op == "÷" else raw_op)
 
-        # Reject trivial identity / annihilator equations
-        if (
-            (op in ("+", "-") and (abs(a) < 1e-9 or abs(b) < 1e-9))
-            or (op == "*" and (abs(a) < 1e-9 or abs(b) < 1e-9 or abs(a - 1.0) < 1e-9 or abs(b - 1.0) < 1e-9))
-            or (op == "/" and (abs(a) < 1e-9 or abs(b) < 1e-9 or abs(b - 1.0) < 1e-9))
-        ):
+        parsed = _eval_arith_chain(lhs_str)
+        if parsed is None:
+            n_wrong += 1
+            continue
+        nums, ops, expected = parsed
+
+        # Reject trivial identities, self-canceling ops (a - a, a / a), and trivial rhs in {0, 1}
+        is_trivial = False
+        if abs(rhs) < 1e-9 or abs(rhs - 1.0) < 1e-9:
+            is_trivial = True
+        for op, a, b in zip(ops, nums[:-1], nums[1:]):
+            if op in ("+", "-") and (abs(a) < 1e-9 or abs(b) < 1e-9):
+                is_trivial = True
+                break
+            if op == "*" and (
+                abs(a) < 1e-9 or abs(b) < 1e-9 or abs(a - 1.0) < 1e-9 or abs(b - 1.0) < 1e-9
+            ):
+                is_trivial = True
+                break
+            if op == "/" and (abs(a) < 1e-9 or abs(b) < 1e-9 or abs(b - 1.0) < 1e-9):
+                is_trivial = True
+                break
+            if op in ("-", "/") and abs(a - b) < 1e-9:
+                is_trivial = True
+                break
+            # Disallow self-doubling (`a + a = 2a`)
+            if op == "+" and abs(a - b) < 1e-9:
+                is_trivial = True
+                break
+        if is_trivial:
             n_irrelevant += 1
             continue
 
         # Check arithmetic exactness
-        if op == "+":
-            expected = a + b
-        elif op == "-":
-            expected = a - b
-        elif op == "*":
-            expected = a * b
-        else:
-            if abs(b) < 1e-9:
-                n_wrong += 1
-                continue
-            expected = a / b
-
         if abs(expected - rhs) > 1e-4 * max(1.0, abs(expected)):
             n_wrong += 1
             continue
 
-        # Check grounding in prompt / previously derived values
-        a_in = _num_in_set(a, known_vals)
-        b_in = _num_in_set(b, known_vals)
-        grounded = (a_in and b_in) if require_both else (a_in or b_in)
-        if not grounded or abs(rhs - a) < 1e-9 or abs(rhs - b) < 1e-9:
+        # Reject equations whose result equals one of their operands (no-op step)
+        if any(abs(rhs - x) < 1e-9 for x in nums):
             n_irrelevant += 1
             continue
 
-        canon = (
-            (op, round(min(a, b), 6), round(max(a, b), 6), round(rhs, 6))
-            if op in ("+", "*")
-            else (op, round(a, 6), round(b, 6), round(rhs, 6))
-        )
+        # Check grounding & provenance in prompt / previously derived values
+        operand_sources = [_find_known_sources(x, known_entries) for x in nums]
+        if require_multi_prompt:
+            if any(s is None for s in operand_sources):
+                n_irrelevant += 1
+                continue
+            union_srcs: set[int] = set()
+            for s in operand_sources:
+                assert s is not None
+                union_srcs.update(s)
+            # Must combine >= 2 distinct prompt numbers (blocks a + a = 2a; 2a + a = 3a)
+            if len(union_srcs) < 2:
+                n_irrelevant += 1
+                continue
+            # Require distinct operands in binary equations
+            if len(nums) == 2 and abs(nums[0] - nums[1]) < 1e-9:
+                n_irrelevant += 1
+                continue
+            rhs_sources = frozenset(union_srcs)
+        else:
+            # Single-number prompt: require >= 1 grounded operand and disallow chaining
+            # two values derived from that same single prompt number (blocks 2a + a = 3a)
+            grounded_count = sum(1 for s in operand_sources if s is not None)
+            if grounded_count == 0 or grounded_count == len(nums):
+                n_irrelevant += 1
+                continue
+            rhs_sources = frozenset({0})
+
+        # Disallow reusing the same unordered operand pair across multiple ops/equations
+        # (blocks `17 + 9 = 26; 17 - 9 = 8` spam)
+        operand_key = tuple(sorted(round(x, 6) for x in nums))
+        canon = (tuple(ops), operand_key, round(rhs, 6))
+        if canon in seen_valid:
+            continue
+        if operand_key in seen_operand_sets:
+            n_irrelevant += 1
+            continue
+
+        seen_operand_sets.add(operand_key)
         seen_valid.add(canon)
-        if not _num_in_set(rhs, known_vals):
-            known_vals.append(rhs)
+        if _find_known_sources(rhs, known_entries) is None:
+            known_entries.append((rhs, rhs_sources))
 
     n_valid = len(seen_valid)
     if n_valid == 0:
         return 0.0
-    if n_irrelevant > 2 or n_wrong > n_valid:
+    if n_irrelevant > 0 or n_wrong > n_valid:
         return 0.0
 
     # 1 verified relevant step -> 50% of cap (0.075); >= 2 steps -> 100% of cap (0.15).
@@ -1485,6 +1660,7 @@ def score_grpo_response(
     *,
     options: Optional[dict[str, str]] = None,
     prompt: str = "",
+    tier: Optional[int] = None,
     response_token_count: Optional[int] = None,
     think_token_count: Optional[int] = None,
     format_bonus: float = 0.15,
@@ -1500,8 +1676,8 @@ def score_grpo_response(
       - Exact answer correctness: `+1.0` (verified via `eval_reasoning.extract_answer` + `is_correct`).
       - Clean format (`<think>...</think>` + expected answer format): `+format_bonus` (default `+0.15`).
       - Intermediate-step partial credit (math tasks only, wrong final answer, valid format,
-        no looping/truncation, and `prompt` provided): up to `+0.15` for verifiable relevant
-        arithmetic steps grounded in prompt numbers.
+        no looping/truncation, `tier != 1`, and `prompt` provided): up to `+0.15` for verifiable
+        relevant arithmetic steps grounded in prompt numbers.
       - Adaptive-length shaping: on *correct* answers whose `<think>` length exceeds
         `soft_think_tokens` (default 200), apply a smooth linear penalty up to `max_length_penalty`
         at `max_think_tokens` (1024).
@@ -1551,6 +1727,7 @@ def score_grpo_response(
         (not correct)
         and fmt_ok
         and eval_task in ("gsm8k", "svamp")
+        and tier != 1
         and prompt
         and max_partial_credit > 0.0
     ):
@@ -1558,6 +1735,7 @@ def score_grpo_response(
             prompt,
             think_inner,
             max_partial_credit=max_partial_credit,
+            tier=tier,
         )
 
     len_pen = 0.0

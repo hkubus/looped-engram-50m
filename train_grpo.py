@@ -308,6 +308,9 @@ def generate_rollouts_batch(
     fwd_params = inspect.signature(raw_model.forward).parameters
     supports_kv_cache = ("use_cache" in fwd_params) and ("past_key_values" in fwd_params)
     supports_loops = "num_loops" in fwd_params
+    supports_final_h = ("return_final_hidden" in fwd_params) and hasattr(
+        raw_model, "_project_logits_from_emb"
+    )
 
     was_training = model.training
     model.eval()
@@ -321,16 +324,31 @@ def generate_rollouts_batch(
             with autocast_ctx():
                 if supports_kv_cache:
                     model_in = seq if step_idx == 0 else next_inp
-                    kw: dict[str, Any] = {
-                        "past_key_values": past_kv,
-                        "use_cache": True,
-                        "return_logits": True,
-                    }
-                    if supports_loops and num_loops is not None:
-                        kw["num_loops"] = num_loops
-                    out = model(model_in, **kw)
-                    past_kv = out.past_key_values
-                    last_logits = out.logits[:, -1, :]
+                    if step_idx == 0 and supports_final_h:
+                        # Prefill optimization: project only the final prompt token hidden state
+                        # instead of materializing (B, T_prompt, vocab_size) logits.
+                        kw: dict[str, Any] = {
+                            "past_key_values": past_kv,
+                            "use_cache": True,
+                            "return_logits": False,
+                            "return_final_hidden": True,
+                        }
+                        if supports_loops and num_loops is not None:
+                            kw["num_loops"] = num_loops
+                        out = model(model_in, **kw)
+                        past_kv = out.past_key_values
+                        last_logits = raw_model._project_logits_from_emb(out.final_hidden[:, -1, :])
+                    else:
+                        kw = {
+                            "past_key_values": past_kv,
+                            "use_cache": True,
+                            "return_logits": True,
+                        }
+                        if supports_loops and num_loops is not None:
+                            kw["num_loops"] = num_loops
+                        out = model(model_in, **kw)
+                        past_kv = out.past_key_values
+                        last_logits = out.logits[:, -1, :]
                 else:
                     kw = {"num_loops": num_loops} if (supports_loops and num_loops is not None) else {}
                     out = model(seq, **kw)
@@ -616,7 +634,8 @@ def compute_grpo_token_loss(
     surr2 = clipped_ratio * adv
     pg_loss = -torch.minimum(surr1, surr2)
 
-    clipped = ((ratio < low_bound) | (ratio > high_bound)).float()
+    # Advantage-sign-aware clip fraction: only count tokens where the clipped branch is active.
+    clipped = (((adv > 0.0) & (ratio > high_bound)) | ((adv < 0.0) & (ratio < low_bound))).float()
     clip_frac = clipped.mean()
 
     if ref_logp is not None and kl_coef > 0.0:
@@ -720,57 +739,52 @@ def accumulate_grpo_microbatch_grads(
     max_new_tokens: int = 512,
     scaler: Optional[torch.amp.GradScaler] = None,
 ) -> tuple[float, float, float]:
-    """Microbatched logprob forward + backward gradient accumulation over `cached_rollouts`.
+    """Microbatched logprob forward + immediate per-item backward gradient accumulation.
 
-    Produces mathematically identical gradients for any `rollout_micro_batch >= 1` while
-    bounding peak activation memory so `G=8` fits comfortably inside 10 GiB VRAM.
+    Calls `.backward()` immediately on each rollout item so at most 1 autograd graph is live
+    at any time (preventing OOM on 10 GiB VRAM even for `G=8` and any `rollout_micro_batch`),
+    while producing mathematically identical accumulated gradients.
     """
     if not cached_rollouts or denom <= 0.0:
         return 0.0, 0.0, 0.0
 
-    mb_size = max(1, int(rollout_micro_batch))
+    _ = max(1, int(rollout_micro_batch))
     ep_loss = 0.0
     ep_kl = 0.0
     ep_clip = 0.0
     n_items = float(len(cached_rollouts))
     use_scaler = scaler is not None and scaler.is_enabled()
 
-    for start in range(0, len(cached_rollouts), mb_size):
-        chunk = cached_rollouts[start : start + mb_size]
-        mb_loss: Optional[torch.Tensor] = None
-        for p_ids, comp_ids, adv, old_lp, ref_lp in chunk:
-            new_lp = compute_completion_logprobs(
-                model,
-                p_ids,
-                comp_ids,
-                num_loops=num_loops,
-                device=device,
-                autocast_ctx=autocast_ctx,
-                logprob_chunk_size=logprob_chunk_size,
-            )
-            item_loss, item_kl, item_clip = compute_grpo_token_loss(
-                new_lp,
-                old_lp,
-                adv,
-                ref_logp=ref_lp,
-                clip_low=clip_low,
-                clip_high=clip_high,
-                kl_coef=kl_coef,
-                loss_norm=loss_norm,
-                max_new_tokens=max_new_tokens,
-            )
-            scaled = item_loss / denom
-            mb_loss = scaled if mb_loss is None else (mb_loss + scaled)
-            ep_loss += float(item_loss.detach().item()) / denom
-            ep_kl += float(item_kl.detach().item()) / n_items
-            ep_clip += float(item_clip.detach().item()) / n_items
-
-        if mb_loss is not None:
-            if use_scaler:
-                assert scaler is not None
-                scaler.scale(mb_loss).backward()
-            else:
-                mb_loss.backward()
+    for p_ids, comp_ids, adv, old_lp, ref_lp in cached_rollouts:
+        new_lp = compute_completion_logprobs(
+            model,
+            p_ids,
+            comp_ids,
+            num_loops=num_loops,
+            device=device,
+            autocast_ctx=autocast_ctx,
+            logprob_chunk_size=logprob_chunk_size,
+        )
+        item_loss, item_kl, item_clip = compute_grpo_token_loss(
+            new_lp,
+            old_lp,
+            adv,
+            ref_logp=ref_lp,
+            clip_low=clip_low,
+            clip_high=clip_high,
+            kl_coef=kl_coef,
+            loss_norm=loss_norm,
+            max_new_tokens=max_new_tokens,
+        )
+        scaled = item_loss / denom
+        if use_scaler:
+            assert scaler is not None
+            scaler.scale(scaled).backward()
+        else:
+            scaled.backward()
+        ep_loss += float(item_loss.detach().item()) / denom
+        ep_kl += float(item_kl.detach().item()) / n_items
+        ep_clip += float(item_clip.detach().item()) / n_items
 
     return ep_loss, ep_kl, ep_clip
 
@@ -986,10 +1000,20 @@ def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
     p.add_argument("--max-think-tokens", type=int, default=1024)
     p.add_argument("--max-length-penalty", type=float, default=0.05)
     p.add_argument("--loop-penalty", type=float, default=-0.6)
-    p.add_argument("--max-partial-credit", type=float, default=0.15)
+    p.add_argument(
+        "--max-partial-credit",
+        type=float,
+        default=0.0,
+        help="Optional hardened intermediate-step partial credit cap for tier>=2 math (default: 0.0)",
+    )
 
     # DAPO / Dr. GRPO optimization
-    p.add_argument("--grpo-epochs", type=int, default=1)
+    p.add_argument(
+        "--grpo-epochs",
+        type=int,
+        default=2,
+        help="PPO/DAPO policy epochs per rollout batch (default: 2 so Clip-Higher is active)",
+    )
     p.add_argument(
         "--clip-low",
         type=float,
@@ -1138,6 +1162,13 @@ def train_grpo(
     )
 
     engram_dropout = float(getattr(args, "engram_dropout", 0.0))
+    if engram_dropout > 0.0:
+        print(
+            f"[grpo-warn] engram_dropout={engram_dropout} breaks old_logp/new_logp parity "
+            f"across eval/train modes; forcing engram_dropout=0.0 during GRPO.",
+            flush=True,
+        )
+        engram_dropout = 0.0
     if resume_payload is not None:
         cfg = ModelConfig.from_dict(resume_payload["config"])
         cfg.sdpa_backend = args.sdpa_backend
@@ -1322,14 +1353,15 @@ def train_grpo(
     clip_high = float(getattr(args, "clip_high", getattr(args, "clip_eps", 0.28)))
     max_resample_attempts = int(getattr(args, "max_resample_attempts", 4))
     rollout_micro_batch = max(1, int(getattr(args, "rollout_micro_batch", 1)))
-    max_partial_credit = float(getattr(args, "max_partial_credit", 0.15))
+    max_partial_credit = float(getattr(args, "max_partial_credit", 0.0))
+    opt_step = int(resume_payload.get("opt_step", start_step)) if resume_payload is not None else start_step
 
     print(
         f"[grpo] variant={cfg.variant} steps={start_step}->{total_steps} "
         f"prompts={args.prompts_per_step}xG={args.group_size} max_new={args.max_new_tokens} "
         f"loops={loop_min}..{loop_max} adv={adv_norm} loss={loss_norm} "
-        f"clip=[{clip_low:.2f},{clip_high:.2f}] resample={max_resample_attempts} "
-        f"kl_coef={args.kl_coef} ckpt={ckpt_mode} device={device}",
+        f"clip=[{clip_low:.2f},{clip_high:.2f}] epochs={args.grpo_epochs} "
+        f"resample={max_resample_attempts} kl_coef={args.kl_coef} ckpt={ckpt_mode} device={device}",
         flush=True,
     )
 
@@ -1344,9 +1376,11 @@ def train_grpo(
     t_log = time.perf_counter()
 
     for step in range(start_step + 1, total_steps + 1):
+        # Drive LR schedule and curriculum strictly from `opt_step` so skipped zero-var steps
+        # do not advance LR decay or curriculum progression.
         lr_mult = get_lr_multiplier(
             args.lr_schedule,
-            step - 1,
+            opt_step,
             total_steps,
             warmup_steps,
             decay_steps,
@@ -1362,7 +1396,7 @@ def train_grpo(
             else None
         )
         step_frac = (
-            ((step - 1) / float(max(1, total_steps - 1)) if total_steps > 1 else 0.0)
+            (min(1.0, opt_step / float(max(1, total_steps - 1))) if total_steps > 1 else 0.0)
             if use_curriculum
             else None
         )
@@ -1394,6 +1428,7 @@ def train_grpo(
                 pr.target,
                 options=pr.options,
                 prompt=pr.prompt,
+                tier=pr.tier,
                 response_token_count=len(comp_ids),
                 think_token_count=think_toks,
                 format_bonus=args.format_bonus,
@@ -1477,6 +1512,7 @@ def train_grpo(
         step_kl_val = 0.0
         step_clip_val = 0.0
         n_updates = 0
+        step_did_opt = False
 
         if cached_rollouts and n_effective_groups > 0:
             denom = (
@@ -1520,6 +1556,7 @@ def train_grpo(
                         scaler.update()
                     else:
                         optimizer.step()
+                    step_did_opt = True
                 else:
                     optimizer.zero_grad(set_to_none=True)
 
@@ -1527,6 +1564,9 @@ def train_grpo(
                 step_kl_val += ep_kl
                 step_clip_val += ep_clip
                 n_updates += 1
+
+        if step_did_opt:
+            opt_step += 1
 
         if n_updates > 0:
             step_loss_val /= n_updates
@@ -1541,6 +1581,7 @@ def train_grpo(
             cur_lr = optimizer.param_groups[0]["lr"]
             rec = {
                 "step": step,
+                "opt_step": opt_step,
                 "tokens_seen": tokens_seen,
                 "grpo_loss": round(step_loss_val, 5),
                 "mean_reward": round(mean_reward, 4),
@@ -1609,7 +1650,7 @@ def train_grpo(
                 None,
                 param_counts,
                 scaler=scaler,
-                extra_meta={"loop_range": {"min": loop_min, "max": loop_max}, "stage": "grpo"},
+                extra_meta={"loop_range": {"min": loop_min, "max": loop_max}, "stage": "grpo", "opt_step": opt_step},
             )
             link_or_copy_checkpoint(step_ckpt, latest_ckpt)
             if args.backup_dir or args.backup_url:
@@ -1630,13 +1671,14 @@ def train_grpo(
             scaler=scaler,
             backup_dir=args.backup_dir,
             backup_url=args.backup_url,
-            extra_meta={"loop_range": {"min": loop_min, "max": loop_max}, "stage": "grpo"},
+            extra_meta={"loop_range": {"min": loop_min, "max": loop_max}, "stage": "grpo", "opt_step": opt_step},
         )
         link_or_copy_checkpoint(final_ckpt, out_dir / "ckpt_latest.pt")
 
     return {
         "final_checkpoint": str(final_ckpt),
         "steps": total_steps,
+        "opt_steps": opt_step,
         "tokens_seen": tokens_seen,
         "reward_history": reward_history,
         "loss_history": loss_history,
