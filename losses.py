@@ -105,13 +105,14 @@ class _ChunkedLinearCEFunction(torch.autograd.Function):
         targets: torch.Tensor,
         chunk_size: int,
         ignore_index: int,
+        bias: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
-        # x: (N, D), weight: (V, D), targets: (N,)
+        # x: (N, D), weight: (V, D), targets: (N,), optional bias: (V,)
         N = x.shape[0]
         device = x.device
         if N == 0:
             denom = torch.ones((), dtype=torch.float32, device=device)
-            ctx.save_for_backward(x, weight, targets, denom)
+            ctx.save_for_backward(x, weight, targets, denom, bias)
             ctx.chunk_size = max(1, int(chunk_size))
             ctx.ignore_index = int(ignore_index)
             return torch.zeros((), dtype=torch.float32, device=device)
@@ -120,6 +121,7 @@ class _ChunkedLinearCEFunction(torch.autograd.Function):
         mm_dtype = _matmul_dtype(x, weight)
         with torch.amp.autocast(device_type=device.type, enabled=False):
             w_mm = weight if weight.dtype == mm_dtype else weight.to(mm_dtype)
+            b_mm = (bias if bias.dtype == mm_dtype else bias.to(mm_dtype)) if bias is not None else None
             total_loss = torch.zeros((), dtype=torch.float32, device=device)
 
             for start in range(0, N, cs):
@@ -127,7 +129,7 @@ class _ChunkedLinearCEFunction(torch.autograd.Function):
                 x_c = x[start:end]
                 t_c = targets[start:end]
                 x_mm = x_c if x_c.dtype == mm_dtype else x_c.to(mm_dtype)
-                logits_c = F.linear(x_mm, w_mm).float()
+                logits_c = F.linear(x_mm, w_mm, b_mm).float()
                 loss_c = F.cross_entropy(
                     logits_c, t_c, ignore_index=ignore_index, reduction="sum"
                 )
@@ -137,7 +139,7 @@ class _ChunkedLinearCEFunction(torch.autograd.Function):
             valid_count = (targets != ignore_index).sum().to(dtype=torch.float32)
             denom = valid_count.clamp(min=1.0)
 
-        ctx.save_for_backward(x, weight, targets, denom)
+        ctx.save_for_backward(x, weight, targets, denom, bias)
         ctx.chunk_size = cs
         ctx.ignore_index = int(ignore_index)
 
@@ -145,7 +147,7 @@ class _ChunkedLinearCEFunction(torch.autograd.Function):
 
     @staticmethod
     def backward(ctx, grad_output: torch.Tensor):
-        x, weight, targets, denom = ctx.saved_tensors
+        x, weight, targets, denom, bias = ctx.saved_tensors
         chunk_size = ctx.chunk_size
         ignore_index = ctx.ignore_index
 
@@ -155,14 +157,21 @@ class _ChunkedLinearCEFunction(torch.autograd.Function):
             if ctx.needs_input_grad[1]
             else None
         )
+        grad_b_acc = (
+            torch.zeros(bias.shape, dtype=torch.float32, device=bias.device)
+            if (bias is not None and ctx.needs_input_grad[5])
+            else None
+        )
         N = x.shape[0]
-        if N == 0 or (grad_x is None and grad_w_acc is None):
+        if N == 0 or (grad_x is None and grad_w_acc is None and grad_b_acc is None):
             grad_w = grad_w_acc.to(weight.dtype) if grad_w_acc is not None else None
-            return grad_x, grad_w, None, None, None
+            grad_b = grad_b_acc.to(bias.dtype) if (grad_b_acc is not None and bias is not None) else None
+            return grad_x, grad_w, None, None, None, grad_b
 
         mm_dtype = _matmul_dtype(x, weight)
         with torch.amp.autocast(device_type=x.device.type, enabled=False):
             w_mm = weight if weight.dtype == mm_dtype else weight.to(mm_dtype)
+            b_mm = (bias if bias.dtype == mm_dtype else bias.to(mm_dtype)) if bias is not None else None
             scale = grad_output.float() / denom
 
             for start in range(0, N, chunk_size):
@@ -174,7 +183,7 @@ class _ChunkedLinearCEFunction(torch.autograd.Function):
 
                 x_c = x[start:end]
                 x_mm = x_c if x_c.dtype == mm_dtype else x_c.to(mm_dtype)
-                logits_c = F.linear(x_mm, w_mm).float()
+                logits_c = F.linear(x_mm, w_mm, b_mm).float()
                 probs_c = F.softmax(logits_c, dim=-1)
                 del logits_c
 
@@ -183,6 +192,8 @@ class _ChunkedLinearCEFunction(torch.autograd.Function):
                 probs_c.scatter_add_(1, safe_t.unsqueeze(1), -mask_f)
                 probs_c.mul_(mask_f)
 
+                if grad_b_acc is not None:
+                    grad_b_acc.add_(probs_c.sum(dim=0))
                 probs_mm = probs_c if probs_c.dtype == mm_dtype else probs_c.to(mm_dtype)
                 if grad_x is not None:
                     grad_x[start:end] = ((probs_mm @ w_mm).float() * scale).to(x.dtype)
@@ -194,9 +205,12 @@ class _ChunkedLinearCEFunction(torch.autograd.Function):
 
             if grad_w_acc is not None:
                 grad_w_acc.mul_(scale)
+            if grad_b_acc is not None:
+                grad_b_acc.mul_(scale)
 
         grad_w = grad_w_acc.to(weight.dtype) if grad_w_acc is not None else None
-        return grad_x, grad_w, None, None, None
+        grad_b = grad_b_acc.to(bias.dtype) if (grad_b_acc is not None and bias is not None) else None
+        return grad_x, grad_w, None, None, None, grad_b
 
 
 def _should_use_liger(x: torch.Tensor, weight: torch.Tensor, use_liger: bool) -> bool:
@@ -286,6 +300,7 @@ def chunked_linear_cross_entropy(
     use_cce: bool = True,
     cce_impl: str = "torch_compile",
     backend: str = "auto",
+    bias: Optional[torch.Tensor] = None,
 ) -> torch.Tensor:
     """Compute exact cross-entropy from pre-projection embeddings without full [N, V] logits.
 
@@ -299,6 +314,7 @@ def chunked_linear_cross_entropy(
         use_cce: Use Apple's cut-cross-entropy when available on CUDA (bf16/fp16).
         cce_impl: CCE backend implementation (default 'torch_compile').
         backend: Explicit backend override ('auto'|'triton'|'cce'|'cce_torch_compile'|'chunked'|'liger').
+        bias: Optional 1D vocabulary bias of shape (V,).
 
     Returns:
         Scalar mean cross-entropy loss over non-ignored tokens.
@@ -310,11 +326,14 @@ def chunked_linear_cross_entropy(
     if mode == "triton":
         if x.is_cuda and not has_triton_ce():
             raise RuntimeError("ce_backend='triton' requires triton on CUDA")
-        return triton_linear_cross_entropy(x, weight, t, ignore_index=int(ignore_index))
+        return triton_linear_cross_entropy(x, weight, t, ignore_index=int(ignore_index), bias=bias)
     if mode == "chunked":
         cs = int(chunk_size) if chunk_size > 0 else max(1, x.shape[0])
-        return _ChunkedLinearCEFunction.apply(x, weight, t, cs, int(ignore_index))
+        return _ChunkedLinearCEFunction.apply(x, weight, t, cs, int(ignore_index), bias)
     if mode == "liger":
+        if bias is not None:
+            cs = int(chunk_size) if chunk_size > 0 else max(1, x.shape[0])
+            return _ChunkedLinearCEFunction.apply(x, weight, t, cs, int(ignore_index), bias)
         if _liger_flce is None or not x.is_cuda:
             raise RuntimeError("ce_backend='liger' requires liger_kernel on CUDA")
         if x.shape[0] == 0 or not bool((t != ignore_index).any()):
@@ -327,6 +346,9 @@ def chunked_linear_cross_entropy(
         )
         return loss.float()
     if mode in ("cce", "cce_torch_compile"):
+        if bias is not None:
+            cs = int(chunk_size) if chunk_size > 0 else max(1, x.shape[0])
+            return _ChunkedLinearCEFunction.apply(x, weight, t, cs, int(ignore_index), bias)
         if _cce_linear_ce is None or not x.is_cuda:
             raise RuntimeError(f"ce_backend={mode!r} requires cut_cross_entropy on CUDA")
         if _matmul_dtype(x, weight) not in (torch.bfloat16, torch.float16):
@@ -346,9 +368,9 @@ def chunked_linear_cross_entropy(
         )
 
     if _should_use_triton_ce(x, weight):
-        return triton_linear_cross_entropy(x, weight, t, ignore_index=int(ignore_index))
+        return triton_linear_cross_entropy(x, weight, t, ignore_index=int(ignore_index), bias=bias)
 
-    if _should_use_liger(x, weight, use_liger):
+    if bias is None and _should_use_liger(x, weight, use_liger):
         if x.shape[0] == 0 or not bool((t != ignore_index).any()):
             return _ZeroLossFunction.apply(x, weight)
         loss = _liger_flce(
@@ -360,7 +382,8 @@ def chunked_linear_cross_entropy(
         return loss.float()
 
     if (
-        use_cce
+        bias is None
+        and use_cce
         and _cce_linear_ce is not None
         and x.is_cuda
         and _matmul_dtype(x, weight) in (torch.bfloat16, torch.float16)
@@ -376,7 +399,7 @@ def chunked_linear_cross_entropy(
 
     if chunk_size <= 0:
         chunk_size = max(1, x.shape[0])
-    return _ChunkedLinearCEFunction.apply(x, weight, t, int(chunk_size), int(ignore_index))
+    return _ChunkedLinearCEFunction.apply(x, weight, t, int(chunk_size), int(ignore_index), bias)
 
 
 def dual_linear_cross_entropy(
@@ -390,6 +413,7 @@ def dual_linear_cross_entropy(
     use_cce: bool = True,
     cce_impl: str = "torch_compile",
     backend: str = "auto",
+    bias: Optional[torch.Tensor] = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Compute cross-entropy for two exits sharing (weight, targets).
 
@@ -420,11 +444,11 @@ def dual_linear_cross_entropy(
         if x1.is_cuda and not has_triton_ce():
             raise RuntimeError("ce_backend='triton' requires triton on CUDA")
         return triton_dual_linear_cross_entropy(
-            hidden_emb_1, hidden_emb_2, weight, targets, ignore_index=int(ignore_index)
+            hidden_emb_1, hidden_emb_2, weight, targets, ignore_index=int(ignore_index), bias=bias
         )
     if mode == "auto" and _should_use_triton_ce(x1, weight):
         return triton_dual_linear_cross_entropy(
-            hidden_emb_1, hidden_emb_2, weight, targets, ignore_index=int(ignore_index)
+            hidden_emb_1, hidden_emb_2, weight, targets, ignore_index=int(ignore_index), bias=bias
         )
     loss_1 = chunked_linear_cross_entropy(
         hidden_emb_1,
@@ -436,6 +460,7 @@ def dual_linear_cross_entropy(
         use_cce=use_cce,
         cce_impl=cce_impl,
         backend=backend,
+        bias=bias,
     )
     loss_2 = chunked_linear_cross_entropy(
         hidden_emb_2,
@@ -447,6 +472,7 @@ def dual_linear_cross_entropy(
         use_cce=use_cce,
         cce_impl=cce_impl,
         backend=backend,
+        bias=bias,
     )
     return loss_1, loss_2
 
@@ -465,6 +491,7 @@ def _kd_chunk_loss(
     teacher_logZ_c: Optional[torch.Tensor] = None,
     kl_mode: str = "forward",
     skew_alpha: float = 0.5,
+    bias: Optional[torch.Tensor] = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Compute (kl_sum, ce_sum) for a single token chunk (differentiable autograd reference)."""
     if temperature <= 0.0:
@@ -480,7 +507,8 @@ def _kd_chunk_loss(
     with torch.amp.autocast(device_type=x_c.device.type, enabled=False):
         x_mm = x_c if x_c.dtype == mm_dtype else x_c.to(mm_dtype)
         w_mm = weight if weight.dtype == mm_dtype else weight.to(mm_dtype)
-        logits_c = F.linear(x_mm, w_mm).float()  # (C, V)
+        b_mm = (bias if bias.dtype == mm_dtype else bias.to(mm_dtype)) if bias is not None else None
+        logits_c = F.linear(x_mm, w_mm, b_mm).float()  # (C, V)
 
         inv_t = 1.0 / temperature
         if temperature == 1.0:
@@ -547,6 +575,7 @@ class _ChunkedTopKKDFunction(torch.autograd.Function):
         tail_bucket: bool,
         kl_mode: str,
         skew_alpha: float,
+        bias: Optional[torch.Tensor] = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         if temperature <= 0.0:
             raise ValueError(f"temperature must be > 0, got {temperature}")
@@ -564,7 +593,7 @@ class _ChunkedTopKKDFunction(torch.autograd.Function):
             denom = torch.ones((), dtype=torch.float32, device=device)
             empty_a = torch.empty((0,), dtype=torch.float32, device=device)
             empty_b = torch.empty((0, K), dtype=torch.float32, device=device)
-            ctx.save_for_backward(x, weight, topk_idx, empty_a, empty_b, targets, kl_mask, denom, denom)
+            ctx.save_for_backward(x, weight, topk_idx, empty_a, empty_b, targets, kl_mask, denom, denom, bias)
             ctx.temperature = float(temperature)
             ctx.alpha = float(alpha)
             ctx.chunk_size = cs
@@ -576,6 +605,7 @@ class _ChunkedTopKKDFunction(torch.autograd.Function):
 
         with torch.amp.autocast(device_type=device.type, enabled=False):
             w_mm = weight if weight.dtype == mm_dtype else weight.to(mm_dtype)
+            b_mm = (bias if bias.dtype == mm_dtype else bias.to(mm_dtype)) if bias is not None else None
             a_kl_all = torch.empty((N,), dtype=torch.float32, device=device)
             b_kl_all = torch.empty((N, K), dtype=torch.float32, device=device)
 
@@ -589,7 +619,7 @@ class _ChunkedTopKKDFunction(torch.autograd.Function):
                 end = min(start + cs, N)
                 x_c = x[start:end]
                 x_mm = x_c if x_c.dtype == mm_dtype else x_c.to(mm_dtype)
-                logits_c = F.linear(x_mm, w_mm).float()
+                logits_c = F.linear(x_mm, w_mm, b_mm).float()
 
                 if temperature == 1.0:
                     log_z_s = torch.logsumexp(logits_c, dim=-1)
@@ -641,7 +671,7 @@ class _ChunkedTopKKDFunction(torch.autograd.Function):
                 else:
                     kl_denom = ce_denom
 
-        ctx.save_for_backward(x, weight, topk_idx, a_kl_all, b_kl_all, targets, kl_mask, kl_denom, ce_denom)
+        ctx.save_for_backward(x, weight, topk_idx, a_kl_all, b_kl_all, targets, kl_mask, kl_denom, ce_denom, bias)
         ctx.temperature = float(temperature)
         ctx.alpha = float(alpha)
         ctx.chunk_size = cs
@@ -651,7 +681,7 @@ class _ChunkedTopKKDFunction(torch.autograd.Function):
 
     @staticmethod
     def backward(ctx, grad_kl: Optional[torch.Tensor], grad_ce: Optional[torch.Tensor]):
-        x, weight, topk_idx, a_kl_all, b_kl_all, targets, kl_mask, kl_denom, ce_denom = ctx.saved_tensors
+        x, weight, topk_idx, a_kl_all, b_kl_all, targets, kl_mask, kl_denom, ce_denom, bias = ctx.saved_tensors
         temperature = ctx.temperature
         alpha = ctx.alpha
         chunk_size = ctx.chunk_size
@@ -663,11 +693,21 @@ class _ChunkedTopKKDFunction(torch.autograd.Function):
             if ctx.needs_input_grad[1]
             else None
         )
+        grad_b_acc = (
+            torch.zeros(bias.shape, dtype=torch.float32, device=bias.device)
+            if (bias is not None and ctx.needs_input_grad[14])
+            else None
+        )
         N = x.shape[0]
-        if N == 0 or (grad_x is None and grad_w_acc is None) or (grad_kl is None and grad_ce is None):
+        if (
+            N == 0
+            or (grad_x is None and grad_w_acc is None and grad_b_acc is None)
+            or (grad_kl is None and grad_ce is None)
+        ):
             grad_w = grad_w_acc.to(weight.dtype) if grad_w_acc is not None else None
+            grad_b = grad_b_acc.to(bias.dtype) if (grad_b_acc is not None and bias is not None) else None
             return (
-                grad_x, grad_w, None, None, None, None, None, None, None, None, None, None, None, None
+                grad_x, grad_w, None, None, None, None, None, None, None, None, None, None, None, None, grad_b
             )
 
         mm_dtype = _matmul_dtype(x, weight)
@@ -680,6 +720,7 @@ class _ChunkedTopKKDFunction(torch.autograd.Function):
 
         with torch.amp.autocast(device_type=x.device.type, enabled=False):
             w_mm = weight if weight.dtype == mm_dtype else weight.to(mm_dtype)
+            b_mm = (bias if bias.dtype == mm_dtype else bias.to(mm_dtype)) if bias is not None else None
             kl_scale = (grad_kl.float() * (temperature / kl_denom)) if need_kl else zero_f
             ce_scale = (grad_ce.float() / ce_denom) if need_ce else zero_f
             # Factor out max_s in fp32 so g_logits stays O(1) before casting to fp16/bf16.
@@ -693,7 +734,7 @@ class _ChunkedTopKKDFunction(torch.autograd.Function):
                 end = min(start + chunk_size, N)
                 x_c = x[start:end]
                 x_mm = x_c if x_c.dtype == mm_dtype else x_c.to(mm_dtype)
-                logits_c = F.linear(x_mm, w_mm).float()
+                logits_c = F.linear(x_mm, w_mm, b_mm).float()
                 a_c = a_kl_all[start:end].unsqueeze(-1)
                 b_c = b_kl_all[start:end]
 
@@ -755,6 +796,8 @@ class _ChunkedTopKKDFunction(torch.autograd.Function):
                         del p_s_t
                         g_logits.scatter_add_(1, topk_idx[start:end], b_c * kl_w)
 
+                if grad_b_acc is not None:
+                    grad_b_acc.add_(g_logits.sum(dim=0))
                 g_mm = g_logits if g_logits.dtype == mm_dtype else g_logits.to(mm_dtype)
                 del g_logits
                 if grad_x is not None:
@@ -767,10 +810,13 @@ class _ChunkedTopKKDFunction(torch.autograd.Function):
 
             if grad_w_acc is not None:
                 grad_w_acc.mul_(max_s)
+            if grad_b_acc is not None:
+                grad_b_acc.mul_(max_s)
 
         grad_w = grad_w_acc.to(weight.dtype) if grad_w_acc is not None else None
+        grad_b = grad_b_acc.to(bias.dtype) if (grad_b_acc is not None and bias is not None) else None
         return (
-            grad_x, grad_w, None, None, None, None, None, None, None, None, None, None, None, None
+            grad_x, grad_w, None, None, None, None, None, None, None, None, None, None, None, None, grad_b
         )
 
 
@@ -790,6 +836,7 @@ def chunked_topk_kd_loss(
     kl_mode: str = "forward",
     skew_alpha: float = 0.5,
     backend: str = "auto",
+    bias: Optional[torch.Tensor] = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """Chunked/Triton top-K KL divergence + CE loss without full [N, V] logits materialization.
 
@@ -851,7 +898,7 @@ def chunked_topk_kd_loss(
         chunk_size = N
 
     if not t_logits.requires_grad:
-        if mode == "triton":
+        if bias is None and mode == "triton":
             if x.is_cuda and not has_triton_kd():
                 raise RuntimeError("kd backend='triton' requires triton on CUDA (and NO_FUSED_OPS!=1)")
             if should_use_triton_kd(x, weight):
@@ -872,7 +919,7 @@ def chunked_topk_kd_loss(
                 )
                 total = alpha * kl_mean + (1.0 - alpha) * ce_mean
                 return total, kl_mean, ce_mean
-        elif mode == "auto" and should_use_triton_kd(x, weight):
+        elif bias is None and mode == "auto" and should_use_triton_kd(x, weight):
             kl_mean, ce_mean = _TritonTopKKDFunction.apply(
                 x,
                 weight,
@@ -906,6 +953,7 @@ def chunked_topk_kd_loss(
             bool(tail_bucket),
             str(kl_mode),
             float(skew_alpha),
+            bias,
         )
         total = alpha * kl_mean + (1.0 - alpha) * ce_mean
         return total, kl_mean, ce_mean
@@ -930,7 +978,7 @@ def chunked_topk_kd_loss(
         km_c = km[start:end] if km is not None else None
         tz_c = t_logz[start:end] if t_logz is not None else None
 
-        if x.requires_grad or weight.requires_grad:
+        if x.requires_grad or weight.requires_grad or (bias is not None and bias.requires_grad):
             kl_c, ce_c = checkpoint(
                 _kd_chunk_loss,
                 x_c,
@@ -946,6 +994,7 @@ def chunked_topk_kd_loss(
                 tz_c,
                 kl_mode,
                 skew_alpha,
+                bias,
                 use_reentrant=False,
             )
         else:
@@ -963,6 +1012,7 @@ def chunked_topk_kd_loss(
                 tz_c,
                 kl_mode,
                 skew_alpha,
+                bias,
             )
         total_kl = total_kl + kl_c
         total_ce = total_ce + ce_c

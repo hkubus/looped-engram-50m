@@ -59,6 +59,7 @@ if HAS_TRITON:
         D: tl.constexpr,
         D_HALF: tl.constexpr,
         BLOCK_N: tl.constexpr,
+        PER_HEAD_WEIGHT: tl.constexpr,
     ):
         pid_n = tl.program_id(0)
         h = tl.program_id(1)
@@ -83,9 +84,16 @@ if HAS_TRITON:
             rstd = tl.rsqrt(sum_sq * (1.0 / D) + eps)
 
             if h < H_Q:
-                w = tl.load(QW_ptr + d_offs).to(tl.float32)
+                if PER_HEAD_WEIGHT:
+                    w = tl.load(QW_ptr + h_i64 * D + d_offs).to(tl.float32)
+                else:
+                    w = tl.load(QW_ptr + d_offs).to(tl.float32)
             else:
-                w = tl.load(KW_ptr + d_offs).to(tl.float32)
+                if PER_HEAD_WEIGHT:
+                    hk_w = (h - H_Q).to(tl.int64)
+                    w = tl.load(KW_ptr + hk_w * D + d_offs).to(tl.float32)
+                else:
+                    w = tl.load(KW_ptr + d_offs).to(tl.float32)
             w_even, w_odd = tl.split(tl.reshape(w, [D_HALF, 2]))
 
             half_offs = tl.arange(0, D_HALF)
@@ -157,6 +165,7 @@ if HAS_TRITON:
         NEEDS_DQKV: tl.constexpr,
         NEEDS_DQW: tl.constexpr,
         NEEDS_DKW: tl.constexpr,
+        PER_HEAD_WEIGHT: tl.constexpr,
     ):
         pid_n = tl.program_id(0)
         h = tl.program_id(1)
@@ -168,7 +177,10 @@ if HAS_TRITON:
 
         if h < H_Q:
             if NEEDS_DQKV or NEEDS_DQW:
-                w = tl.load(QW_ptr + d_offs).to(tl.float32)
+                if PER_HEAD_WEIGHT:
+                    w = tl.load(QW_ptr + h_i64 * D + d_offs).to(tl.float32)
+                else:
+                    w = tl.load(QW_ptr + d_offs).to(tl.float32)
                 w_even, w_odd = tl.split(tl.reshape(w, [D_HALF, 2]))
                 dw_even_acc = tl.zeros([D_HALF], dtype=tl.float32)
                 dw_odd_acc = tl.zeros([D_HALF], dtype=tl.float32)
@@ -234,7 +246,10 @@ if HAS_TRITON:
         elif h < H_Q + H_KV:
             if NEEDS_DQKV or NEEDS_DKW:
                 hk_i64 = (h - H_Q).to(tl.int64)
-                w = tl.load(KW_ptr + d_offs).to(tl.float32)
+                if PER_HEAD_WEIGHT:
+                    w = tl.load(KW_ptr + hk_i64 * D + d_offs).to(tl.float32)
+                else:
+                    w = tl.load(KW_ptr + d_offs).to(tl.float32)
                 w_even, w_odd = tl.split(tl.reshape(w, [D_HALF, 2]))
                 dw_even_acc = tl.zeros([D_HALF], dtype=tl.float32)
                 dw_odd_acc = tl.zeros([D_HALF], dtype=tl.float32)
@@ -397,32 +412,48 @@ if HAS_TRITON:
         stride_h,
         eps,
         BLOCK_D: tl.constexpr,
+        SINGLE_PASS: tl.constexpr,
     ):
         row = tl.program_id(0).to(tl.int64)
-        sum_sq = tl.zeros([], dtype=tl.float32)
-
-        # Pass 1: tiled residual add + store H_out + sum_sq reduction (avoids idle lanes for non-pow2 D).
-        for d_start in range(0, D, BLOCK_D):
-            d_offs = d_start + tl.arange(0, BLOCK_D)
+        if SINGLE_PASS:
+            d_offs = tl.arange(0, BLOCK_D)
             d_mask = d_offs < D
             x = tl.load(X_ptr + row * stride_x + d_offs, mask=d_mask, other=0.0).to(tl.float32)
             res = tl.load(RES_ptr + row * stride_res + d_offs, mask=d_mask, other=0.0).to(tl.float32)
             h_cast = (x + res).to(H_OUT_ptr.dtype.element_ty)
             tl.store(H_OUT_ptr + row * stride_h + d_offs, h_cast, mask=d_mask)
             h_f = h_cast.to(tl.float32)
-            sum_sq += tl.sum(h_f * h_f, axis=0)
-
-        rstd = tl.rsqrt(sum_sq * inv_d + eps)
-        tl.store(RSTD_ptr + row, rstd)
-
-        # Pass 2: normalize L1-resident H_out with weight W.
-        for d_start in range(0, D, BLOCK_D):
-            d_offs = d_start + tl.arange(0, BLOCK_D)
-            d_mask = d_offs < D
-            h_f = tl.load(H_OUT_ptr + row * stride_h + d_offs, mask=d_mask, other=0.0).to(tl.float32)
+            sum_sq = tl.sum(h_f * h_f, axis=0)
+            rstd = tl.rsqrt(sum_sq * inv_d + eps)
+            tl.store(RSTD_ptr + row, rstd)
             w = tl.load(W_ptr + d_offs, mask=d_mask, other=0.0).to(tl.float32)
             y = (h_f * rstd * w).to(Y_ptr.dtype.element_ty)
             tl.store(Y_ptr + row * stride_y + d_offs, y, mask=d_mask)
+        else:
+            sum_sq = tl.zeros([], dtype=tl.float32)
+
+            # Pass 1: tiled residual add + store H_out + sum_sq reduction.
+            for d_start in range(0, D, BLOCK_D):
+                d_offs = d_start + tl.arange(0, BLOCK_D)
+                d_mask = d_offs < D
+                x = tl.load(X_ptr + row * stride_x + d_offs, mask=d_mask, other=0.0).to(tl.float32)
+                res = tl.load(RES_ptr + row * stride_res + d_offs, mask=d_mask, other=0.0).to(tl.float32)
+                h_cast = (x + res).to(H_OUT_ptr.dtype.element_ty)
+                tl.store(H_OUT_ptr + row * stride_h + d_offs, h_cast, mask=d_mask)
+                h_f = h_cast.to(tl.float32)
+                sum_sq += tl.sum(h_f * h_f, axis=0)
+
+            rstd = tl.rsqrt(sum_sq * inv_d + eps)
+            tl.store(RSTD_ptr + row, rstd)
+
+            # Pass 2: normalize L1-resident H_out with weight W.
+            for d_start in range(0, D, BLOCK_D):
+                d_offs = d_start + tl.arange(0, BLOCK_D)
+                d_mask = d_offs < D
+                h_f = tl.load(H_OUT_ptr + row * stride_h + d_offs, mask=d_mask, other=0.0).to(tl.float32)
+                w = tl.load(W_ptr + d_offs, mask=d_mask, other=0.0).to(tl.float32)
+                y = (h_f * rstd * w).to(Y_ptr.dtype.element_ty)
+                tl.store(Y_ptr + row * stride_y + d_offs, y, mask=d_mask)
 
     @triton.jit
     def _add_rms_norm_bwd_kernel(
@@ -445,39 +476,29 @@ if HAS_TRITON:
         HAS_DH_IN: tl.constexpr,
         NEEDS_DH: tl.constexpr,
         NEEDS_DW: tl.constexpr,
+        SINGLE_PASS: tl.constexpr,
     ):
         pid = tl.program_id(0)
         pid_i64 = pid.to(tl.int64)
 
-        for row in range(pid, N, NUM_PROGS):
-            row_i64 = row.to(tl.int64)
-            rstd = tl.load(RSTD_ptr + row_i64)
+        if SINGLE_PASS:
+            d_offs = tl.arange(0, BLOCK_D)
+            d_mask = d_offs < D
+            w = tl.load(W_ptr + d_offs, mask=d_mask, other=0.0).to(tl.float32)
+            dw_acc = tl.zeros([BLOCK_D], dtype=tl.float32)
 
-            dot = tl.zeros([], dtype=tl.float32)
-            if NEEDS_DH:
-                for d_start in range(0, D, BLOCK_D):
-                    d_offs = d_start + tl.arange(0, BLOCK_D)
-                    d_mask = d_offs < D
-                    h_f = tl.load(H_ptr + row_i64 * stride_h + d_offs, mask=d_mask, other=0.0).to(tl.float32)
-                    dy_f = tl.load(DY_ptr + row_i64 * stride_dy + d_offs, mask=d_mask, other=0.0).to(tl.float32)
-                    w = tl.load(W_ptr + d_offs, mask=d_mask, other=0.0).to(tl.float32)
-                    dot += tl.sum(dy_f * w * h_f, axis=0)
-                dot = dot * inv_d
-
-            for d_start in range(0, D, BLOCK_D):
-                d_offs = d_start + tl.arange(0, BLOCK_D)
-                d_mask = d_offs < D
+            for row in range(pid, N, NUM_PROGS):
+                row_i64 = row.to(tl.int64)
+                rstd = tl.load(RSTD_ptr + row_i64)
                 h_f = tl.load(H_ptr + row_i64 * stride_h + d_offs, mask=d_mask, other=0.0).to(tl.float32)
                 dy_f = tl.load(DY_ptr + row_i64 * stride_dy + d_offs, mask=d_mask, other=0.0).to(tl.float32)
 
                 if NEEDS_DW:
-                    dw_ptrs = DW_PART_ptr + pid_i64 * D + d_offs
-                    dw_prev = tl.load(dw_ptrs, mask=d_mask, other=0.0)
-                    tl.store(dw_ptrs, dw_prev + dy_f * h_f * rstd, mask=d_mask)
+                    dw_acc += dy_f * h_f * rstd
 
                 if NEEDS_DH:
-                    w = tl.load(W_ptr + d_offs, mask=d_mask, other=0.0).to(tl.float32)
                     dyw = dy_f * w
+                    dot = tl.sum(dyw * h_f, axis=0) * inv_d
                     dh = rstd * (dyw - h_f * (rstd * rstd * dot))
                     if HAS_DH_IN:
                         dh_in = tl.load(
@@ -489,6 +510,50 @@ if HAS_TRITON:
                         dh.to(DH_OUT_ptr.dtype.element_ty),
                         mask=d_mask,
                     )
+
+            if NEEDS_DW:
+                tl.store(DW_PART_ptr + pid_i64 * D + d_offs, dw_acc, mask=d_mask)
+        else:
+            for row in range(pid, N, NUM_PROGS):
+                row_i64 = row.to(tl.int64)
+                rstd = tl.load(RSTD_ptr + row_i64)
+
+                dot = tl.zeros([], dtype=tl.float32)
+                if NEEDS_DH:
+                    for d_start in range(0, D, BLOCK_D):
+                        d_offs = d_start + tl.arange(0, BLOCK_D)
+                        d_mask = d_offs < D
+                        h_f = tl.load(H_ptr + row_i64 * stride_h + d_offs, mask=d_mask, other=0.0).to(tl.float32)
+                        dy_f = tl.load(DY_ptr + row_i64 * stride_dy + d_offs, mask=d_mask, other=0.0).to(tl.float32)
+                        w = tl.load(W_ptr + d_offs, mask=d_mask, other=0.0).to(tl.float32)
+                        dot += tl.sum(dy_f * w * h_f, axis=0)
+                    dot = dot * inv_d
+
+                for d_start in range(0, D, BLOCK_D):
+                    d_offs = d_start + tl.arange(0, BLOCK_D)
+                    d_mask = d_offs < D
+                    h_f = tl.load(H_ptr + row_i64 * stride_h + d_offs, mask=d_mask, other=0.0).to(tl.float32)
+                    dy_f = tl.load(DY_ptr + row_i64 * stride_dy + d_offs, mask=d_mask, other=0.0).to(tl.float32)
+
+                    if NEEDS_DW:
+                        dw_ptrs = DW_PART_ptr + pid_i64 * D + d_offs
+                        dw_prev = tl.load(dw_ptrs, mask=d_mask, other=0.0)
+                        tl.store(dw_ptrs, dw_prev + dy_f * h_f * rstd, mask=d_mask)
+
+                    if NEEDS_DH:
+                        w = tl.load(W_ptr + d_offs, mask=d_mask, other=0.0).to(tl.float32)
+                        dyw = dy_f * w
+                        dh = rstd * (dyw - h_f * (rstd * rstd * dot))
+                        if HAS_DH_IN:
+                            dh_in = tl.load(
+                                DH_IN_ptr + row_i64 * stride_dhin + d_offs, mask=d_mask, other=0.0
+                            ).to(tl.float32)
+                            dh = dh + dh_in
+                        tl.store(
+                            DH_OUT_ptr + row_i64 * stride_dhout + d_offs,
+                            dh.to(DH_OUT_ptr.dtype.element_ty),
+                            mask=d_mask,
+                        )
 
 
 def _apply_rope_interleaved_fp32(
@@ -575,12 +640,14 @@ def _qkv_qk_norm_rope_bwd_ref(
     du_k = _inv_rope_interleaved_fp32(dk.float(), cos_f, sin_f)
 
     if needs_dqw:
-        dq_w = (du_q * q_f * q_rstd.unsqueeze(-1)).sum(dim=(0, 1, 2)).to(dtype=q_weight.dtype)
+        sum_dims_q = (0, 1) if q_weight.ndim == 2 else (0, 1, 2)
+        dq_w = (du_q * q_f * q_rstd.unsqueeze(-1)).sum(dim=sum_dims_q).to(dtype=q_weight.dtype)
     else:
         dq_w = torch.empty((0,), dtype=q_weight.dtype, device=q_weight.device)
 
     if needs_dkw:
-        dk_w = (du_k * k_f * k_rstd.unsqueeze(-1)).sum(dim=(0, 1, 2)).to(dtype=k_weight.dtype)
+        sum_dims_k = (0, 1) if k_weight.ndim == 2 else (0, 1, 2)
+        dk_w = (du_k * k_f * k_rstd.unsqueeze(-1)).sum(dim=sum_dims_k).to(dtype=k_weight.dtype)
     else:
         dk_w = torch.empty((0,), dtype=k_weight.dtype, device=k_weight.device)
 
@@ -625,9 +692,16 @@ def _qkv_qk_norm_rope_fwd_op(
         raise ValueError(
             f"qkv last dim {last_dim} != (n_heads + 2*n_kv_heads)*head_dim ({h_tot * head_dim})"
         )
-    if q_weight.shape != (head_dim,) or k_weight.shape != (head_dim,):
+    per_head = q_weight.ndim == 2 and k_weight.ndim == 2
+    if per_head:
+        if q_weight.shape != (n_heads, head_dim) or k_weight.shape != (n_kv_heads, head_dim):
+            raise ValueError(
+                f"per-head q_weight/k_weight must have shapes ({n_heads}, {head_dim}) and "
+                f"({n_kv_heads}, {head_dim}), got {tuple(q_weight.shape)} and {tuple(k_weight.shape)}"
+            )
+    elif q_weight.shape != (head_dim,) or k_weight.shape != (head_dim,):
         raise ValueError(
-            f"q_weight/k_weight must have shape ({head_dim},), got "
+            f"q_weight/k_weight must have shape ({head_dim},) or (n_heads, {head_dim}), got "
             f"{tuple(q_weight.shape)} and {tuple(k_weight.shape)}"
         )
     device = qkv.device
@@ -690,6 +764,7 @@ def _qkv_qk_norm_rope_fwd_op(
         D=head_dim,
         D_HALF=head_dim // 2,
         BLOCK_N=block_n,
+        PER_HEAD_WEIGHT=per_head,
         num_warps=4,
     )
     return q_out, k_out, v_out, q_rstd, k_rstd
@@ -821,6 +896,7 @@ def _qkv_qk_norm_rope_bwd_op(
         else torch.empty((1,), dtype=torch.float32, device=device)
     )
 
+    per_head = q_weight.ndim == 2 and k_weight.ndim == 2
     grid = (num_n_blocks, h_tot)
     _qkv_qk_norm_rope_bwd_kernel[grid](
         qkv_c,
@@ -848,20 +924,27 @@ def _qkv_qk_norm_rope_bwd_op(
         NEEDS_DQKV=needs_dqkv,
         NEEDS_DQW=needs_dqw,
         NEEDS_DKW=needs_dkw,
+        PER_HEAD_WEIGHT=per_head,
         num_warps=4,
     )
 
     dq_out = dqkv if needs_dqkv else torch.empty((0,), dtype=qkv.dtype, device=device)
-    dq_w = (
-        dwq_part.sum(dim=0).to(dtype=q_weight.dtype)
-        if needs_dqw
-        else torch.empty((0,), dtype=q_weight.dtype, device=device)
-    )
-    dk_w = (
-        dwk_part.sum(dim=0).to(dtype=k_weight.dtype)
-        if needs_dkw
-        else torch.empty((0,), dtype=k_weight.dtype, device=device)
-    )
+    if needs_dqw:
+        dq_w = (
+            dwq_part.view(num_n_blocks, n_heads, head_dim).sum(dim=0)
+            if per_head
+            else dwq_part.sum(dim=0)
+        ).to(dtype=q_weight.dtype)
+    else:
+        dq_w = torch.empty((0,), dtype=q_weight.dtype, device=device)
+    if needs_dkw:
+        dk_w = (
+            dwk_part.view(num_n_blocks, n_kv_heads, head_dim).sum(dim=0)
+            if per_head
+            else dwk_part.sum(dim=0)
+        ).to(dtype=k_weight.dtype)
+    else:
+        dk_w = torch.empty((0,), dtype=k_weight.dtype, device=device)
     return dq_out, dq_w, dk_w
 
 
@@ -1160,9 +1243,9 @@ def _fused_add_rms_norm_fwd_op(
     rstd_1d = torch.empty((N,), dtype=torch.float32, device=device)
 
     if N > 0:
-        # Use BLOCK_D=128 grid-stride tiling so D=576/768 never wastes 43.8%/25% lanes in BLOCK_D=1024.
-        block_d = min(128, triton.next_power_of_2(D))
-        num_warps = 4
+        single_pass = D <= 1024
+        block_d = triton.next_power_of_2(D) if single_pass else 128
+        num_warps = 8 if block_d >= 1024 else 4
         _add_rms_norm_fwd_kernel[(N,)](
             x_2d,
             res_2d,
@@ -1179,6 +1262,7 @@ def _fused_add_rms_norm_fwd_op(
             h_2d.stride(0),
             eps,
             BLOCK_D=block_d,
+            SINGLE_PASS=single_pass,
             num_warps=num_warps,
         )
 
@@ -1251,15 +1335,21 @@ def _fused_add_rms_norm_bwd_op(
     dh_2d = torch.empty_like(h_2d) if needs_dh else torch.empty((1,), dtype=h_out.dtype, device=device)
     stride_dhout = dh_2d.stride(0) if needs_dh else 0
 
-    num_progs = min(N, 512)
+    single_pass = D <= 1024
+    # 752 = 4x Blackwell sm_120 (188 SMs) for clean wave occupancy with register dw_acc.
+    num_progs = min(N, 752)
     dw_part = (
-        torch.zeros((num_progs, D), dtype=torch.float32, device=device)
-        if needs_dw
-        else torch.empty((1,), dtype=torch.float32, device=device)
+        torch.empty((num_progs, D), dtype=torch.float32, device=device)
+        if (needs_dw and single_pass)
+        else (
+            torch.zeros((num_progs, D), dtype=torch.float32, device=device)
+            if needs_dw
+            else torch.empty((1,), dtype=torch.float32, device=device)
+        )
     )
 
-    block_d = min(128, triton.next_power_of_2(D))
-    num_warps = 4
+    block_d = triton.next_power_of_2(D) if single_pass else 128
+    num_warps = 8 if block_d >= 1024 else 4
     _add_rms_norm_bwd_kernel[(num_progs,)](
         h_2d,
         w_c,
@@ -1280,6 +1370,7 @@ def _fused_add_rms_norm_bwd_op(
         HAS_DH_IN=has_dh_in,
         NEEDS_DH=needs_dh,
         NEEDS_DW=needs_dw,
+        SINGLE_PASS=single_pass,
         num_warps=num_warps,
     )
 

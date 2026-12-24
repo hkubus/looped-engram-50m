@@ -197,18 +197,41 @@ class EngramTableV2(EngramTable):
         self.engram_1gram = bool(engram_1gram)
         self.use_splitmix64 = bool(engram_splitmix64)
         if self.engram_1gram:
-            if self.canon_table.is_meta:
-                n_canon = self.vocab_size + 1
-            else:
-                n_canon = int(self.canon_table.max().item()) + 1
-            self.table_1gram = nn.Embedding(n_canon, self.d_head)
+            # Always size table_1gram to vocab_size + 1 so checkpoint load_state_dict(strict=True)
+            # never fails across tokenizer vs identity canon_table on resume/KD/eval.
+            self.table_1gram = nn.Embedding(self.vocab_size + 1, self.d_head)
             nn.init.normal_(self.table_1gram.weight, mean=0.0, std=init_std)
             self.engram_dim = self.n_heads * self.d_head + self.d_head
         else:
             self.table_1gram = None
 
-    def forward(self, input_ids: torch.Tensor) -> torch.Tensor:
-        return _engram_table_forward_with_cache(self, input_ids, cache=None)
+    def _load_from_state_dict(
+        self,
+        state_dict,
+        prefix,
+        local_metadata,
+        strict,
+        missing_keys,
+        unexpected_keys,
+        error_msgs,
+    ) -> None:
+        if self.table_1gram is not None:
+            k = prefix + "table_1gram.weight"
+            if k in state_dict:
+                w = state_dict[k]
+                expected_rows = self.vocab_size + 1
+                if w.ndim == 2 and w.shape[1] == self.d_head and w.shape[0] < expected_rows:
+                    padded = torch.zeros((expected_rows, self.d_head), dtype=w.dtype, device=w.device)
+                    padded[: w.shape[0]] = w
+                    state_dict[k] = padded
+        super()._load_from_state_dict(
+            state_dict, prefix, local_metadata, strict, missing_keys, unexpected_keys, error_msgs
+        )
+
+    def forward(
+        self, input_ids: torch.Tensor, eot_token_id: Optional[int] = None
+    ) -> torch.Tensor:
+        return _engram_table_forward_with_cache(self, input_ids, cache=None, eot_token_id=eot_token_id)
 
 
 class EngramGateV2(EngramGate):
@@ -248,13 +271,15 @@ def _engram_table_forward_with_cache(
     table: EngramTable,
     input_ids: torch.Tensor,
     cache: Optional[LoopedKVCache] = None,
+    eot_token_id: Optional[int] = None,
 ) -> torch.Tensor:
     """Run EngramTable (v1 or v2) with optional 2-token canonical history ring buffer."""
     if cache is None and type(table) is EngramTable:
-        return table(input_ids)
+        return table(input_ids, eot_token_id=eot_token_id)
 
     c0 = table._canonicalize(input_ids)  # (B, T), int64
     B, T = c0.shape
+    eot_id = table.eot_token_id if eot_token_id is None else int(eot_token_id)
     if cache is not None:
         hist = cache.engram_canon_history
         if hist is None:
@@ -263,11 +288,27 @@ def _engram_table_forward_with_cache(
         c2 = c_ext[:, 0:T]
         c1 = c_ext[:, 1 : T + 1]
         c0_cur = c_ext[:, 2 : T + 2]
-        cache.engram_canon_history = c_ext[:, -2:].detach()
+        if eot_id is not None:
+            is_eot = input_ids.eq(eot_id)
+            eot_m1 = F.pad(is_eot[:, :-1], (1, 0), value=False)[:, :T]
+            eot_m2 = F.pad(is_eot[:, :-2], (2, 0), value=False)[:, :T]
+            c1 = c1.masked_fill(eot_m1, 0)
+            c2 = c2.masked_fill(eot_m1 | eot_m2, 0)
+            # Zero out EOT positions in saved history so next chunk doesn't bleed across EOT.
+            c_saved = c0.masked_fill(is_eot, 0)
+            cache.engram_canon_history = torch.cat((hist, c_saved), dim=1)[:, -2:].detach()
+        else:
+            cache.engram_canon_history = c_ext[:, -2:].detach()
     else:
         c0_cur = c0
         c1 = F.pad(c0[:, :-1], (1, 0), value=0)[:, :T]
         c2 = F.pad(c0[:, :-2], (2, 0), value=0)[:, :T]
+        if eot_id is not None:
+            is_eot = input_ids.eq(eot_id)
+            eot_m1 = F.pad(is_eot[:, :-1], (1, 0), value=False)[:, :T]
+            eot_m2 = F.pad(is_eot[:, :-2], (2, 0), value=False)[:, :T]
+            c1 = c1.masked_fill(eot_m1, 0)
+            c2 = c2.masked_fill(eot_m1 | eot_m2, 0)
 
     h = (
         (c2.unsqueeze(-1) * table._hash_m_c2)
@@ -395,6 +436,9 @@ class RotaryEmbedding(nn.Module):
         self._typed_cache_key: Optional[tuple[torch.dtype, torch.device, int]] = None
         self._cos_typed: Optional[torch.Tensor] = None
         self._sin_typed: Optional[torch.Tensor] = None
+        self._nope_cache_key: Optional[tuple[torch.dtype, torch.device, int]] = None
+        self._cos_nope: Optional[torch.Tensor] = None
+        self._sin_nope: Optional[torch.Tensor] = None
         self._build_cache(max_seq_len)
 
     def _build_cache(self, seq_len: int) -> None:
@@ -411,6 +455,22 @@ class RotaryEmbedding(nn.Module):
         self._typed_cache_key = None
         self._cos_typed = None
         self._sin_typed = None
+        self._nope_cache_key = None
+        self._cos_nope = None
+        self._sin_nope = None
+
+    def nope(self, seq_len: int, dtype: torch.dtype) -> tuple[torch.Tensor, torch.Tensor]:
+        """Return cached identity (cos=1, sin=0) buffers for NoPE layers without per-step allocs."""
+        if seq_len > self._cached_len:
+            self._build_cache(seq_len)
+        key = (dtype, self.cos_cached.device, self._cached_len)
+        if self._nope_cache_key != key or self._cos_nope is None or self._sin_nope is None:
+            shape = self.cos_cached.shape
+            dev = self.cos_cached.device
+            self._cos_nope = torch.ones(shape, dtype=dtype, device=dev)
+            self._sin_nope = torch.zeros(shape, dtype=dtype, device=dev)
+            self._nope_cache_key = key
+        return self._cos_nope[:, :seq_len, :, :], self._sin_nope[:, :seq_len, :, :]
 
     def forward(
         self, seq_len: int, dtype: torch.dtype, offset: int = 0
@@ -563,8 +623,8 @@ class GQAAttention(nn.Module):
         B, T, _ = x.shape
         qkv = self.qkv_proj(x)
 
-        if self.use_fused_ops and not self.per_head_qk_norm:
-            # Single-pass QKV split + QK RMSNorm + interleaved RoPE in BTHD layout.
+        if self.use_fused_ops:
+            # Single-pass QKV split + QK RMSNorm (shared or per-head) + interleaved RoPE in BTHD layout.
             q, k, v = fused_qkv_qk_norm_rope(
                 qkv,
                 self.q_norm.weight,
@@ -592,7 +652,7 @@ class GQAAttention(nn.Module):
         v_raw_out = v if return_v else None
         if v_residual is not None and v_res_lambda is not None:
             lam = v_res_lambda.to(dtype=v.dtype)
-            v = (1.0 - lam) * v + lam * v_residual.to(dtype=v.dtype)
+            v = torch.lerp(v, v_residual.to(dtype=v.dtype), lam)
 
         past_len = 0
         if kv_cache is not None and cache_key is not None:
@@ -993,14 +1053,13 @@ class BaseFactorizedLM(nn.Module):
     ) -> torch.Tensor:
         h_emb = self.project_emb(h)
         cs = self.cfg.ce_chunk_size if chunk_size is None else int(chunk_size)
-        if self.vocab_bias is not None:
-            return self._chunked_ce_with_bias(h_emb, targets, chunk_size=cs)
         return chunked_linear_cross_entropy(
             h_emb,
             self.tok_emb.weight,
             targets,
             chunk_size=cs,
             backend=getattr(self.cfg, "ce_backend", "auto"),
+            bias=self.vocab_bias,
         )
 
     @staticmethod
@@ -1142,8 +1201,7 @@ class PlainTransformer(BaseFactorizedLM):
         h = self.embed_tokens(input_ids)
         cos, sin = self.rope(T, h.dtype, offset=offset)
         nope_set = set(getattr(self.cfg, "nope_layer_indices", ()))
-        cos_nope = torch.ones_like(cos) if nope_set else None
-        sin_nope = torch.zeros_like(sin) if nope_set else None
+        cos_nope, sin_nope = self.rope.nope(T, h.dtype) if nope_set else (None, None)
 
         residual: Optional[torch.Tensor] = None
         for l_idx, layer in enumerate(self.layers):
@@ -1176,8 +1234,6 @@ class PlainTransformer(BaseFactorizedLM):
         if targets is not None:
             if logits is not None:
                 loss = self._ce_loss(logits, targets)
-            elif self.vocab_bias is not None:
-                loss = self._chunked_ce_with_bias(h_emb, targets)
             else:
                 loss = chunked_linear_cross_entropy(
                     h_emb,
@@ -1185,6 +1241,7 @@ class PlainTransformer(BaseFactorizedLM):
                     targets,
                     chunk_size=self.cfg.ce_chunk_size,
                     backend=getattr(self.cfg, "ce_backend", "auto"),
+                    bias=self.vocab_bias,
                 )
         else:
             loss = None
@@ -1410,8 +1467,7 @@ class LoopedTransformer(BaseFactorizedLM):
 
         h = self.embed_tokens(input_ids)
         cos, sin = self.rope(T, h.dtype, offset=offset)
-        cos_nope = torch.ones_like(cos) if nope_set else None
-        sin_nope = torch.zeros_like(sin) if nope_set else None
+        cos_nope, sin_nope = self.rope.nope(T, h.dtype) if nope_set else (None, None)
 
         # Engram O(1) vectorized single-table lookup performed once per sequence, cast once.
         if self.use_engram and self.engram_table is not None:
@@ -1679,49 +1735,43 @@ class LoopedTransformer(BaseFactorizedLM):
 
         # Pair pending exits to stream the 30.3 MiB vocab weight matrix ONCE per pair.
         ce_backend = getattr(self.cfg, "ce_backend", "auto")
-        if self.vocab_bias is not None:
-            for w_r, h_r, is_last_r in pending_ce:
-                loss_r = self._chunked_ce_with_bias(h_r, targets)
-                total_loss = (w_r * loss_r) if total_loss is None else (total_loss + w_r * loss_r)
-                exit_losses.append(loss_r.detach())
-                if is_last_r:
-                    final_loss = loss_r
-        else:
-            ce_idx = 0
-            while ce_idx + 1 < len(pending_ce):
-                w_a, h_a, is_last_a = pending_ce[ce_idx]
-                w_b, h_b, is_last_b = pending_ce[ce_idx + 1]
-                loss_a, loss_b = dual_linear_cross_entropy(
-                    h_a,
-                    h_b,
-                    self.tok_emb.weight,
-                    targets,
-                    chunk_size=self.cfg.ce_chunk_size,
-                    backend=ce_backend,
-                )
-                pair_loss = w_a * loss_a + w_b * loss_b
-                total_loss = pair_loss if total_loss is None else (total_loss + pair_loss)
-                exit_losses.append(loss_a.detach())
-                exit_losses.append(loss_b.detach())
-                if is_last_a:
-                    final_loss = loss_a
-                if is_last_b:
-                    final_loss = loss_b
-                ce_idx += 2
+        ce_idx = 0
+        while ce_idx + 1 < len(pending_ce):
+            w_a, h_a, is_last_a = pending_ce[ce_idx]
+            w_b, h_b, is_last_b = pending_ce[ce_idx + 1]
+            loss_a, loss_b = dual_linear_cross_entropy(
+                h_a,
+                h_b,
+                self.tok_emb.weight,
+                targets,
+                chunk_size=self.cfg.ce_chunk_size,
+                backend=ce_backend,
+                bias=self.vocab_bias,
+            )
+            pair_loss = w_a * loss_a + w_b * loss_b
+            total_loss = pair_loss if total_loss is None else (total_loss + pair_loss)
+            exit_losses.append(loss_a.detach())
+            exit_losses.append(loss_b.detach())
+            if is_last_a:
+                final_loss = loss_a
+            if is_last_b:
+                final_loss = loss_b
+            ce_idx += 2
 
-            if ce_idx < len(pending_ce):
-                w_r, h_r, is_last_r = pending_ce[ce_idx]
-                loss_r = chunked_linear_cross_entropy(
-                    h_r,
-                    self.tok_emb.weight,
-                    targets,
-                    chunk_size=self.cfg.ce_chunk_size,
-                    backend=ce_backend,
-                )
-                total_loss = (w_r * loss_r) if total_loss is None else (total_loss + w_r * loss_r)
-                exit_losses.append(loss_r.detach())
-                if is_last_r:
-                    final_loss = loss_r
+        if ce_idx < len(pending_ce):
+            w_r, h_r, is_last_r = pending_ce[ce_idx]
+            loss_r = chunked_linear_cross_entropy(
+                h_r,
+                self.tok_emb.weight,
+                targets,
+                chunk_size=self.cfg.ce_chunk_size,
+                backend=ce_backend,
+                bias=self.vocab_bias,
+            )
+            total_loss = (w_r * loss_r) if total_loss is None else (total_loss + w_r * loss_r)
+            exit_losses.append(loss_r.detach())
+            if is_last_r:
+                final_loss = loss_r
 
         if final_logits_ce is not None:
             w_f, loss_f = final_logits_ce

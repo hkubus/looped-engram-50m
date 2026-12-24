@@ -30,6 +30,7 @@ shards are always standard `.zst` frames compatible with `zstd -d`.
 
 from __future__ import annotations
 
+import hashlib
 import os
 import queue
 import random
@@ -37,7 +38,8 @@ import shutil
 import struct
 import subprocess
 import threading
-from dataclasses import dataclass
+from concurrent.futures import Future, ThreadPoolExecutor
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Optional
 
@@ -254,6 +256,7 @@ class LogitShardData:
     topk_ids: np.ndarray         # int32 [num_seqs, logit_steps, top_k]
     topk_logprobs: np.ndarray    # float16 [num_seqs, logit_steps, top_k]
     topk_logz: Optional[np.ndarray] = None  # optional v2 float16 [num_seqs, logit_steps]
+    _raw_buf: Optional[bytes] = field(default=None, repr=False, compare=False)
 
 
 def _normalize_write_arrays(
@@ -341,7 +344,7 @@ def _normalize_write_arrays(
     return tok_primary, tok_secondary, ids_np, lp_np, num_seqs, seq_len, top_k, flags
 
 
-def serialize_logit_shard(
+def _prepare_logit_shard_parts(
     *,
     teacher: str,
     vocab_size: int = DEFAULT_VOCAB_SIZE,
@@ -355,8 +358,8 @@ def serialize_logit_shard(
     gold_included: bool = False,
     compact_stride2: bool = False,
     version: Optional[int] = None,
-) -> tuple[LogitShardHeader, bytes]:
-    """Pack header and arrays into a single uncompressed binary buffer (v1 or v2)."""
+) -> tuple[LogitShardHeader, list[bytes | memoryview], int]:
+    """Validate arrays and build zero-copy byte/memoryview parts for streaming write."""
     tok_primary, tok_secondary, ids_np, lp_np, num_seqs, seq_len, top_k, flags = (
         _normalize_write_arrays(
             input_ids=input_ids if input_ids is not None else np.empty((0, 0), dtype=np.int32),
@@ -413,14 +416,143 @@ def serialize_logit_shard(
         num_logit_positions=int(expected_pos),
         flags=flags,
     )
-    parts = [hdr.pack(), tok_primary.tobytes()]
+    parts: list[bytes | memoryview] = [hdr.pack(), memoryview(tok_primary).cast("B")]
     if tok_secondary is not None:
-        parts.append(tok_secondary.tobytes())
-    parts.append(ids_np.tobytes())
-    parts.append(lp_np.tobytes())
+        parts.append(memoryview(tok_secondary).cast("B"))
+    parts.append(memoryview(ids_np).cast("B"))
+    parts.append(memoryview(lp_np).cast("B"))
     if logz_np is not None:
-        parts.append(logz_np.tobytes())
+        parts.append(memoryview(logz_np).cast("B"))
+    total_raw = sum(len(p) for p in parts)
+    return hdr, parts, total_raw
+
+
+def serialize_logit_shard(
+    *,
+    teacher: str,
+    vocab_size: int = DEFAULT_VOCAB_SIZE,
+    stride: int = 1,
+    topk_ids: np.ndarray | torch.Tensor,
+    topk_logprobs: np.ndarray | torch.Tensor,
+    tokens: Optional[np.ndarray | torch.Tensor] = None,
+    input_ids: Optional[np.ndarray | torch.Tensor] = None,
+    target_ids: Optional[np.ndarray | torch.Tensor] = None,
+    topk_logz: Optional[np.ndarray | torch.Tensor] = None,
+    gold_included: bool = False,
+    compact_stride2: bool = False,
+    version: Optional[int] = None,
+) -> tuple[LogitShardHeader, bytes]:
+    """Pack header and arrays into a single uncompressed binary buffer (v1 or v2)."""
+    hdr, parts, _ = _prepare_logit_shard_parts(
+        teacher=teacher,
+        vocab_size=vocab_size,
+        stride=stride,
+        topk_ids=topk_ids,
+        topk_logprobs=topk_logprobs,
+        tokens=tokens,
+        input_ids=input_ids,
+        target_ids=target_ids,
+        topk_logz=topk_logz,
+        gold_included=gold_included,
+        compact_stride2=compact_stride2,
+        version=version,
+    )
     return hdr, b"".join(parts)
+
+
+class _HashingFileWriter:
+    """Thin file wrapper that computes incremental SHA-256 and byte count during streaming write."""
+
+    def __init__(self, f: Any) -> None:
+        self._f = f
+        self._hasher = hashlib.sha256()
+        self.bytes_written = 0
+
+    def write(self, data: bytes | bytearray | memoryview) -> int:
+        n = self._f.write(data)
+        self._hasher.update(data)
+        self.bytes_written += len(data)
+        return n
+
+    def flush(self) -> None:
+        self._f.flush()
+
+    def hexdigest(self) -> str:
+        return self._hasher.hexdigest()
+
+
+def write_logit_shard_with_sha256(
+    path: str | Path,
+    *,
+    teacher: str,
+    vocab_size: int = DEFAULT_VOCAB_SIZE,
+    stride: int = 1,
+    topk_ids: np.ndarray | torch.Tensor,
+    topk_logprobs: np.ndarray | torch.Tensor,
+    tokens: Optional[np.ndarray | torch.Tensor] = None,
+    input_ids: Optional[np.ndarray | torch.Tensor] = None,
+    target_ids: Optional[np.ndarray | torch.Tensor] = None,
+    topk_logz: Optional[np.ndarray | torch.Tensor] = None,
+    gold_included: bool = False,
+    compact_stride2: bool = False,
+    version: Optional[int] = None,
+    zstd_level: int = 1,
+    zstd_threads: int = 0,
+) -> tuple[LogitShardHeader, int, int, str]:
+    """Stream-compress and atomically write a `.zst` logit shard (`*.tmp -> *.zst`).
+
+    Avoids multi-GB `.tobytes()` / `b"".join()` copies and computes SHA-256 incrementally
+    without re-reading the compressed shard from disk.
+    Returns `(header, uncompressed_bytes, compressed_bytes, sha256_hex)`.
+    """
+    dst = Path(path)
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    hdr, parts, total_raw = _prepare_logit_shard_parts(
+        teacher=teacher,
+        vocab_size=vocab_size,
+        stride=stride,
+        topk_ids=topk_ids,
+        topk_logprobs=topk_logprobs,
+        tokens=tokens,
+        input_ids=input_ids,
+        target_ids=target_ids,
+        topk_logz=topk_logz,
+        gold_included=gold_included,
+        compact_stride2=compact_stride2,
+        version=version,
+    )
+    tmp = dst.with_name(dst.name + f".tmp.{os.getpid()}.{threading.get_ident()}")
+    try:
+        if _zstd is not None:
+            eff_threads = -1 if int(zstd_threads) == 0 else int(zstd_threads)
+            cctx = _zstd.ZstdCompressor(level=int(zstd_level), threads=eff_threads)
+            with tmp.open("wb") as raw_f:
+                hw = _HashingFileWriter(raw_f)
+                with cctx.stream_writer(hw, size=total_raw, closefd=False) as zw:
+                    for part in parts:
+                        if len(part) > 0:
+                            zw.write(part)
+                raw_f.flush()
+                os.fsync(raw_f.fileno())
+                comp_sz = hw.bytes_written
+                sha256_hex = hw.hexdigest()
+        else:
+            compressed = _zstd_compress_bytes(b"".join(parts), level=zstd_level, threads=zstd_threads)
+            sha256_hex = hashlib.sha256(compressed).hexdigest()
+            comp_sz = len(compressed)
+            with tmp.open("wb") as f:
+                f.write(compressed)
+                f.flush()
+                os.fsync(f.fileno())
+        os.replace(tmp, dst)
+    except BaseException:
+        if tmp.exists():
+            try:
+                tmp.unlink()
+            except OSError:
+                pass
+        raise
+    return hdr, total_raw, comp_sz, sha256_hex
 
 
 def write_logit_shard(
@@ -445,9 +577,8 @@ def write_logit_shard(
 
     Returns `(header, uncompressed_bytes, compressed_bytes)`.
     """
-    dst = Path(path)
-    dst.parent.mkdir(parents=True, exist_ok=True)
-    hdr, raw = serialize_logit_shard(
+    hdr, raw_sz, comp_sz, _ = write_logit_shard_with_sha256(
+        path,
         teacher=teacher,
         vocab_size=vocab_size,
         stride=stride,
@@ -460,23 +591,10 @@ def write_logit_shard(
         gold_included=gold_included,
         compact_stride2=compact_stride2,
         version=version,
+        zstd_level=zstd_level,
+        zstd_threads=zstd_threads,
     )
-    compressed = _zstd_compress_bytes(raw, level=zstd_level, threads=zstd_threads)
-    tmp = dst.with_name(dst.name + f".tmp.{os.getpid()}.{threading.get_ident()}")
-    try:
-        with tmp.open("wb") as f:
-            f.write(compressed)
-            f.flush()
-            os.fsync(f.fileno())
-        os.replace(tmp, dst)
-    except BaseException:
-        if tmp.exists():
-            try:
-                tmp.unlink()
-            except OSError:
-                pass
-        raise
-    return hdr, len(raw), len(compressed)
+    return hdr, raw_sz, comp_sz
 
 
 def read_logit_shard(
@@ -515,35 +633,23 @@ def read_logit_shard(
     pos = offset
     if hdr.explicit_targets:
         half = num_seqs * seq_len * 4
-        input_ids = np.frombuffer(mv[pos : pos + half], dtype="<i4").reshape(num_seqs, seq_len).copy()
+        input_ids = np.frombuffer(mv[pos : pos + half], dtype="<i4").reshape(num_seqs, seq_len)
         pos += half
-        target_ids = np.frombuffer(mv[pos : pos + half], dtype="<i4").reshape(num_seqs, seq_len).copy()
+        target_ids = np.frombuffer(mv[pos : pos + half], dtype="<i4").reshape(num_seqs, seq_len)
         pos += half
     else:
         tokens = np.frombuffer(mv[pos : pos + tok_bytes], dtype="<i4").reshape(num_seqs, seq_len + 1)
-        input_ids = np.ascontiguousarray(tokens[:, :-1])
-        target_ids = np.ascontiguousarray(tokens[:, 1:])
+        input_ids = tokens[:, :-1]
+        target_ids = tokens[:, 1:]
         pos += tok_bytes
 
-    topk_ids = (
-        np.frombuffer(mv[pos : pos + ids_bytes], dtype="<i4")
-        .reshape(num_seqs, lsteps, top_k)
-        .copy()
-    )
+    topk_ids = np.frombuffer(mv[pos : pos + ids_bytes], dtype="<i4").reshape(num_seqs, lsteps, top_k)
     pos += ids_bytes
-    topk_logprobs = (
-        np.frombuffer(mv[pos : pos + lp_bytes], dtype="<f2")
-        .reshape(num_seqs, lsteps, top_k)
-        .copy()
-    )
+    topk_logprobs = np.frombuffer(mv[pos : pos + lp_bytes], dtype="<f2").reshape(num_seqs, lsteps, top_k)
     pos += lp_bytes
     topk_logz: Optional[np.ndarray] = None
     if hdr.has_logz:
-        topk_logz = (
-            np.frombuffer(mv[pos : pos + logz_bytes], dtype="<f2")
-            .reshape(num_seqs, lsteps)
-            .copy()
-        )
+        topk_logz = np.frombuffer(mv[pos : pos + logz_bytes], dtype="<f2").reshape(num_seqs, lsteps)
         pos += logz_bytes
 
     if validate_values and n_pos > 0 and top_k > 0:
@@ -561,6 +667,7 @@ def read_logit_shard(
         topk_ids=topk_ids,
         topk_logprobs=topk_logprobs,
         topk_logz=topk_logz,
+        _raw_buf=raw,
     )
 
 
@@ -598,12 +705,17 @@ class AsyncLogitShardWriter:
         self._q: queue.Queue[Optional[dict[str, Any]]] = queue.Queue(maxsize=max(1, int(max_pending)))
         self._error: Optional[BaseException] = None
         self._written: list[tuple[Path, LogitShardHeader, int, int]] = []
+        self._sha256_by_path: dict[Path, str] = {}
         self._lock = threading.Lock()
         self._closed = False
         self._thread = threading.Thread(
             target=self._worker, name="logit-shard-zstd-writer", daemon=True
         )
         self._thread.start()
+
+    def get_sha256(self, path: Path) -> Optional[str]:
+        with self._lock:
+            return self._sha256_by_path.get(Path(path))
 
     def _raise_if_failed(self) -> None:
         if self._error is not None:
@@ -617,7 +729,7 @@ class AsyncLogitShardWriter:
                 return
             try:
                 path = Path(item["path"])
-                hdr, raw_sz, comp_sz = write_logit_shard(
+                hdr, raw_sz, comp_sz, sha256_hex = write_logit_shard_with_sha256(
                     path,
                     teacher=item["teacher"],
                     vocab_size=item["vocab_size"],
@@ -636,6 +748,7 @@ class AsyncLogitShardWriter:
                 )
                 with self._lock:
                     self._written.append((path, hdr, raw_sz, comp_sz))
+                    self._sha256_by_path[path] = sha256_hex
                 if self.on_shard_complete is not None:
                     self.on_shard_complete(path, hdr, raw_sz, comp_sz)
             except BaseException as err:
@@ -795,6 +908,15 @@ class OfflineLogitShardDataset:
         self._seq_offset = 0
         self._current_shard: Optional[LogitShardData] = None
         self._current_shard_path: Optional[Path] = None
+        self._lookahead_pool: Optional[ThreadPoolExecutor] = (
+            ThreadPoolExecutor(max_workers=1, thread_name_prefix="logit-shard-lookahead")
+            if len(self.shard_paths) > 1
+            else None
+        )
+        self._lookahead_path: Optional[Path] = None
+        self._lookahead_future: Optional[Future[LogitShardData]] = None
+        self._pin_ring: Optional[list[tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]]] = None
+        self._pin_ring_idx = 0
         self._last_consumed_state = self._snapshot_state_unlocked()
 
         self._stop_event = threading.Event()
@@ -811,6 +933,37 @@ class OfflineLogitShardDataset:
             "seq_offset": self._seq_offset,
         }
 
+    def _peek_next_shard_path_unlocked(self) -> Optional[Path]:
+        if len(self.shard_paths) <= 1:
+            return None
+        next_idx = self._order_idx + 1
+        if next_idx < len(self._order):
+            return self.shard_paths[self._order[next_idx]]
+        next_order = list(range(len(self.shard_paths)))
+        if self.shuffle_shards:
+            rng = random.Random(self.seed + self._epoch + 1)
+            rng.shuffle(next_order)
+        return self.shard_paths[next_order[0]]
+
+    def _schedule_lookahead_unlocked(self) -> None:
+        if self._lookahead_pool is None:
+            return
+        next_path = self._peek_next_shard_path_unlocked()
+        if next_path is None or next_path == self._current_shard_path:
+            return
+        if self._lookahead_path == next_path and self._lookahead_future is not None:
+            return
+        self._lookahead_path = next_path
+        self._lookahead_future = self._lookahead_pool.submit(
+            read_logit_shard, next_path, validate_values=self.validate_values
+        )
+
+    def _clear_lookahead_unlocked(self) -> None:
+        if self._lookahead_future is not None:
+            self._lookahead_future.cancel()
+        self._lookahead_future = None
+        self._lookahead_path = None
+
     def _ensure_shard_loaded_unlocked(self) -> LogitShardData:
         if self._order_idx >= len(self._order):
             self._epoch += 1
@@ -825,7 +978,13 @@ class OfflineLogitShardDataset:
 
         path = self.shard_paths[self._order[self._order_idx]]
         if self._current_shard is None or self._current_shard_path != path:
-            shard = read_logit_shard(path, validate_values=self.validate_values)
+            if self._lookahead_future is not None and self._lookahead_path == path:
+                fut = self._lookahead_future
+                self._lookahead_future = None
+                self._lookahead_path = None
+                shard = fut.result()
+            else:
+                shard = read_logit_shard(path, validate_values=self.validate_values)
             if shard.header.vocab_size != self.vocab_size:
                 raise ValueError(
                     f"Shard {path} vocab_size={shard.header.vocab_size} != expected {self.vocab_size}"
@@ -840,7 +999,72 @@ class OfflineLogitShardDataset:
                 )
             self._current_shard = shard
             self._current_shard_path = path
+            self._schedule_lookahead_unlocked()
         return self._current_shard
+
+    def _acquire_batch_buffers_unlocked(
+        self, B: int, T: int, T_logits: int, K: int, full_overwrite: bool
+    ) -> tuple[
+        torch.Tensor,
+        torch.Tensor,
+        torch.Tensor,
+        torch.Tensor,
+        torch.Tensor,
+        np.ndarray,
+        np.ndarray,
+        np.ndarray,
+        np.ndarray,
+        np.ndarray,
+    ]:
+        if self.pin_memory and torch.cuda.is_available():
+            if self._pin_ring is None:
+                # Ring sized >= prefetch queue depth + 2 in-flight GPU/builder slots so
+                # tensors are never overwritten while still in H2D copy or queue.
+                ring_size = max(self.prefetch_batches, 1) + 2
+                self._pin_ring = [
+                    (
+                        torch.empty((B, T), dtype=torch.int64, pin_memory=True),
+                        torch.empty((B, T), dtype=torch.int64, pin_memory=True),
+                        torch.empty((B, T_logits, K), dtype=torch.int64, pin_memory=True),
+                        torch.empty((B, T_logits, K), dtype=torch.float32, pin_memory=True),
+                        torch.empty((B, T), dtype=torch.bool, pin_memory=True),
+                    )
+                    for _ in range(ring_size)
+                ]
+            t_x, t_y, t_ids, t_lp, t_mask = self._pin_ring[self._pin_ring_idx]
+            self._pin_ring_idx = (self._pin_ring_idx + 1) % len(self._pin_ring)
+            x_out = t_x.numpy()
+            y_out = t_y.numpy()
+            ids_out = t_ids.numpy()
+            lp_out = t_lp.numpy()
+            mask_out = t_mask.numpy()
+            if not full_overwrite:
+                ids_out.fill(0)
+                lp_out.fill(0.0)
+                mask_out.fill(False)
+            return t_x, t_y, t_ids, t_lp, t_mask, x_out, y_out, ids_out, lp_out, mask_out
+
+        x_out = np.empty((B, T), dtype=np.int64)
+        y_out = np.empty((B, T), dtype=np.int64)
+        if full_overwrite:
+            ids_out = np.empty((B, T_logits, K), dtype=np.int64)
+            lp_out = np.empty((B, T_logits, K), dtype=np.float32)
+        else:
+            ids_out = np.zeros((B, T_logits, K), dtype=np.int64)
+            lp_out = np.zeros((B, T_logits, K), dtype=np.float32)
+        mask_out = np.empty((B, T), dtype=np.bool_) if self.stride == 1 else np.zeros((B, T), dtype=np.bool_)
+        return (
+            torch.from_numpy(x_out),
+            torch.from_numpy(y_out),
+            torch.from_numpy(ids_out),
+            torch.from_numpy(lp_out),
+            torch.from_numpy(mask_out),
+            x_out,
+            y_out,
+            ids_out,
+            lp_out,
+            mask_out,
+        )
 
     def _build_batch_unlocked(
         self,
@@ -850,12 +1074,11 @@ class OfflineLogitShardDataset:
         K = self.top_k
         use_compact = self.compact_stride2 and self.stride == 2
         T_logits = logit_positions_per_seq(T, 2) if use_compact else T
+        full_overwrite = (self.stride == 1) or use_compact
 
-        x_out = np.empty((B, T), dtype=np.int64)
-        y_out = np.empty((B, T), dtype=np.int64)
-        ids_out = np.zeros((B, T_logits, K), dtype=np.int64)
-        lp_out = np.zeros((B, T_logits, K), dtype=np.float32)
-        mask_out = np.zeros((B, T), dtype=np.bool_)
+        t_x, t_y, t_ids, t_lp, t_mask, x_out, y_out, ids_out, lp_out, mask_out = (
+            self._acquire_batch_buffers_unlocked(B, T, T_logits, K, full_overwrite)
+        )
 
         filled = 0
         while filled < B:
@@ -882,21 +1105,17 @@ class OfflineLogitShardDataset:
             n_lsteps = logit_positions_per_seq(T, stride)
             if stride == 1:
                 ids_out[filled : filled + take, :T] = shard.topk_ids[s0:s1, :T]
-                lp_out[filled : filled + take, :T] = shard.topk_logprobs[s0:s1, :T].astype(np.float32)
+                lp_out[filled : filled + take, :T] = shard.topk_logprobs[s0:s1, :T]
                 mask_out[filled : filled + take, :T] = y_slice != self.ignore_index
             elif use_compact:
                 # Compact stride-2: keep (B, ceil(T/2), K) without zero-padded odd slots.
                 ids_out[filled : filled + take, :n_lsteps] = shard.topk_ids[s0:s1, :n_lsteps]
-                lp_out[filled : filled + take, :n_lsteps] = shard.topk_logprobs[s0:s1, :n_lsteps].astype(
-                    np.float32
-                )
+                lp_out[filled : filled + take, :n_lsteps] = shard.topk_logprobs[s0:s1, :n_lsteps]
                 mask_out[filled : filled + take, 0:T:2] = y_slice[:, 0:T:2] != self.ignore_index
             else:
                 # stride == 2: logits stored at even positions 0, 2, 4, ...
                 ids_out[filled : filled + take, 0:T:2] = shard.topk_ids[s0:s1, :n_lsteps]
-                lp_out[filled : filled + take, 0:T:2] = shard.topk_logprobs[s0:s1, :n_lsteps].astype(
-                    np.float32
-                )
+                lp_out[filled : filled + take, 0:T:2] = shard.topk_logprobs[s0:s1, :n_lsteps]
                 mask_out[filled : filled + take, 0:T:2] = y_slice[:, 0:T:2] != self.ignore_index
 
             filled += take
@@ -906,17 +1125,6 @@ class OfflineLogitShardDataset:
                 self._current_shard = None
                 self._current_shard_path = None
 
-        t_x = torch.from_numpy(x_out)
-        t_y = torch.from_numpy(y_out)
-        t_ids = torch.from_numpy(ids_out)
-        t_lp = torch.from_numpy(lp_out)
-        t_mask = torch.from_numpy(mask_out)
-        if self.pin_memory and torch.cuda.is_available():
-            t_x = t_x.pin_memory()
-            t_y = t_y.pin_memory()
-            t_ids = t_ids.pin_memory()
-            t_lp = t_lp.pin_memory()
-            t_mask = t_mask.pin_memory()
         return t_x, t_y, t_ids, t_lp, t_mask
 
     def _start_prefetch(self) -> None:
@@ -1014,12 +1222,19 @@ class OfflineLogitShardDataset:
             self._seq_offset = int(state.get("seq_offset", 0))
             self._current_shard = None
             self._current_shard_path = None
+            self._clear_lookahead_unlocked()
             self._last_consumed_state = self._snapshot_state_unlocked()
         if was_prefetching:
             self._start_prefetch()
 
     def close(self) -> None:
         self._stop_prefetch()
+        with self._lock:
+            self._clear_lookahead_unlocked()
+            pool = self._lookahead_pool
+            self._lookahead_pool = None
+        if pool is not None:
+            pool.shutdown(wait=False, cancel_futures=True)
 
     def __enter__(self) -> "OfflineLogitShardDataset":
         return self

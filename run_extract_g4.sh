@@ -16,6 +16,11 @@
 #   DATA_PATH=data/shards OUT_DIR=data/logits_qwen4_nvfp4 \
 #     UPLOAD_CMD='rsync -az {path} user@cp.hkub.us:/data/le50m-logits/' \
 #     ./run_extract_g4.sh --nvfp4 --200m
+#
+#   # 4) Run 1B-token NVFP4 extraction with resume + per-shard backup to cp.hkub.us:
+#   DATA_PATH=data/shards OUT_DIR=data/logits_qwen4_nvfp4_1b \
+#     UPLOAD_CMD='rsync -az {path} user@cp.hkub.us:/data/le50m-logits/' \
+#     ./run_extract_g4.sh --nvfp4 --1b
 set -euo pipefail
 
 MODEL="${MODEL:-nvidia/Qwen4-35B-A3B-NVFP4}"
@@ -26,7 +31,7 @@ OUT_DIR="${OUT_DIR:-data/logits_qwen4}"
 SEQ_LEN="${SEQ_LEN:-2048}"
 STRIDE="${STRIDE:-1}"
 TOP_K="${TOP_K:-8}"
-MAX_BATCHED_TOKENS="${MAX_BATCHED_TOKENS:-131072}"
+MAX_BATCHED_TOKENS="${MAX_BATCHED_TOKENS:-65536}"
 BATCH_SIZE="${BATCH_SIZE:-}"
 LM_HEAD_CHUNK="${LM_HEAD_CHUNK:-4096}"
 GPU_MEM_UTIL="${GPU_MEM_UTIL:-0.90}"
@@ -36,7 +41,7 @@ NVFP4_MOE_BACKEND="${NVFP4_MOE_BACKEND:-auto}"
 COMPILE_LSE="${COMPILE_LSE:-0}"
 ZSTD_LEVEL="${ZSTD_LEVEL:-1}"
 ZSTD_THREADS="${ZSTD_THREADS:-4}"
-MAX_PENDING="${MAX_PENDING:-8}"
+MAX_PENDING="${MAX_PENDING:-2}"
 PREFETCH_SHARDS="${PREFETCH_SHARDS:-2}"
 ENFORCE_EAGER="${ENFORCE_EAGER:-0}"
 FORCE_INCLUDE_GOLD="${FORCE_INCLUDE_GOLD:-1}"
@@ -52,13 +57,14 @@ while [[ $# -gt 0 ]]; do
     -h|--help)
       cat <<EOF
 Usage:
-  ./run_extract_g4.sh [--bench] [--nvfp4|--fp8] [--200m|--max-tokens N] [--upload-cmd CMD] [extra args...]
+  ./run_extract_g4.sh [--bench] [--nvfp4|--fp8] [--200m|--1b|--max-tokens N] [--upload-cmd CMD] [extra args...]
 
 Flags:
   --bench               Run 60s NVFP4 vs FP8 stride=1 benchmark (bench_extract.py)
   --nvfp4               Use nvidia/Qwen4-35B-A3B-NVFP4 teacher (default)
   --fp8                 Use Qwen/Qwen4-35B-A3B-FP8 teacher fallback
   --200m                Cap extraction at 200,000,000 tokens (200M KD proof test)
+  --1b                  Cap extraction at 1,000,000,000 tokens (1B offline KD archive)
   --max-tokens N        Cap extraction at N tokens (0 = all shards)
   --upload-cmd CMD      Per-shard sync/backup hook (e.g. 'rsync -az {path} user@cp.hkub.us:/dir/' or 'rclone copy {path} gdrive:le50m-logits/')
 
@@ -99,6 +105,10 @@ EOF
       ;;
     --200m)
       MAX_TOKENS="200000000"
+      shift
+      ;;
+    --1b)
+      MAX_TOKENS="1000000000"
       shift
       ;;
     --max-tokens)

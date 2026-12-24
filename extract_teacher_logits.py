@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import argparse
 import datetime
+import gc
 import hashlib
 import inspect
 import json
@@ -256,6 +257,46 @@ def filter_supported_vllm_kwargs(
     return out
 
 
+try:
+    import triton as _triton
+    import triton.language as _tl
+
+    _HAS_TRITON_LSE = True
+except Exception:
+    _triton = None
+    _tl = None
+    _HAS_TRITON_LSE = False
+
+
+if _HAS_TRITON_LSE:
+
+    @_triton.jit
+    def _triton_shifted_sum_exp_kernel(
+        LOGITS_ptr,
+        SAFE_MAX_ptr,
+        OUT_ptr,
+        N,
+        V,
+        stride_n,
+        stride_v,
+        inv_t,
+        BLOCK_V: _tl.constexpr,
+    ):
+        row = _tl.program_id(0).to(_tl.int64)
+        if row >= N:
+            return
+        m = _tl.load(SAFE_MAX_ptr + row).to(_tl.float32)
+        acc = _tl.zeros([], dtype=_tl.float32)
+        base = LOGITS_ptr + row * stride_n
+        for v0 in range(0, V, BLOCK_V):
+            offs = v0 + _tl.arange(0, BLOCK_V)
+            mask = offs < V
+            x = _tl.load(base + offs * stride_v, mask=mask, other=-float("inf")).to(_tl.float32)
+            val = x * inv_t - m
+            acc += _tl.sum(_tl.where(mask, _tl.exp(val), 0.0), axis=0)
+        _tl.store(OUT_ptr + row, m + _tl.log(acc))
+
+
 def _sum_exp_shifted_eager(logits_slice: torch.Tensor, row_max: torch.Tensor, inv_t: float) -> torch.Tensor:
     if inv_t == 1.0:
         return torch.exp(logits_slice.float() - row_max).sum(dim=-1, keepdim=True)
@@ -290,8 +331,8 @@ def _fused_lse_fp32(
     """Compute exact fp32 `logsumexp(logits * inv_temperature, dim=-1, keepdim=True)`.
 
     When `row_max` (precomputed from `torch.topk`) is provided, executes a single-pass
-    shifted `sum(exp(x - row_max))` across vocab chunks (halving HBM reads vs two-pass
-    per-chunk `logsumexp`) without ever materializing a full `[N, V]` fp32 copy.
+    shifted `sum(exp(x - row_max))` (using a zero-intermediate Triton kernel on CUDA when
+    available, or chunked PyTorch fallback) without materializing a full `[N, V]` fp32 copy.
     """
     inv_t = float(inv_temperature)
     V = logits.shape[-1]
@@ -299,6 +340,23 @@ def _fused_lse_fp32(
     if row_max is not None:
         scaled_max = row_max.float() if inv_t == 1.0 else (row_max.float() * inv_t)
         safe_max = torch.where(torch.isfinite(scaled_max), scaled_max, torch.zeros_like(scaled_max))
+        if _HAS_TRITON_LSE and logits.is_cuda and logits.ndim == 2 and logits.shape[0] > 0:
+            N = logits.shape[0]
+            out = torch.empty((N, 1), dtype=torch.float32, device=logits.device)
+            safe_max_1d = safe_max.reshape(N).contiguous()
+            _triton_shifted_sum_exp_kernel[(N,)](
+                logits,
+                safe_max_1d,
+                out,
+                N,
+                V,
+                logits.stride(0),
+                logits.stride(1),
+                inv_t,
+                BLOCK_V=2048,
+                num_warps=8,
+            )
+            return out
         sum_exp_fn = _get_sum_exp_fn(bool(compile_kernel and logits.is_cuda))
         if logits.dtype == torch.float32 and V <= vocab_chunk:
             exp_sum = sum_exp_fn(logits, safe_max, inv_t)
@@ -923,10 +981,17 @@ class _VLLMHookCollector:
             return
         B = cap.input_ids.shape[0]
         lsteps = logit_positions_per_seq(cap.seq_len, cap.stride)
-        cap.batch_ids_gpu = torch.as_tensor(cap.input_ids, dtype=torch.int32, device=device)
+        if device.type == "cuda":
+            in_t = torch.from_numpy(np.ascontiguousarray(cap.input_ids, dtype=np.int32)).pin_memory()
+            cap.batch_ids_gpu = in_t.to(device=device, non_blocking=True)
+            if cap.target_ids is not None:
+                tgt_t = torch.from_numpy(np.ascontiguousarray(cap.target_ids, dtype=np.int32)).pin_memory()
+                cap.batch_tgt_gpu = tgt_t.to(device=device, non_blocking=True)
+        else:
+            cap.batch_ids_gpu = torch.as_tensor(cap.input_ids, dtype=torch.int32, device=device)
+            if cap.target_ids is not None:
+                cap.batch_tgt_gpu = torch.as_tensor(cap.target_ids, dtype=torch.int32, device=device)
         cap.batch_sigs_gpu = _gpu_seq_signatures(cap.batch_ids_gpu)
-        if cap.target_ids is not None:
-            cap.batch_tgt_gpu = torch.as_tensor(cap.target_ids, dtype=torch.int32, device=device)
         g_ids, g_lp, g_lz, g_mask = self._d2h.acquire_gpu_slot(
             cap.slot_idx,
             batch_size=B,
@@ -956,7 +1021,11 @@ class _VLLMHookCollector:
             return
 
         # Handle multimodal MRoPE positions (shape [3, N] -> take row 0).
-        pos_1d = pos_t[0] if pos_t.ndim == 2 else pos_t.reshape(-1)
+        pos_1d = (
+            pos_t[0].reshape(-1)
+            if (pos_t.ndim == 2 and pos_t.shape[0] > 0 and pos_t.shape[0] <= 4)
+            else pos_t.reshape(-1)
+        )
         ids_1d = in_ids_t.reshape(-1)
 
         n_tok = min(int(ids_1d.shape[0]), int(pos_1d.shape[0]), int(hidden.shape[0]))
@@ -975,22 +1044,32 @@ class _VLLMHookCollector:
         pos_slice = pos_1d[:n_tok]
         ids_slice = ids_1d[:n_tok].to(dtype=torch.int32)
 
-        # GPU-side prefill span discovery (zero .cpu() D2H syncs).
-        starts = torch.nonzero(pos_slice == 0, as_tuple=False).squeeze(-1)
-        if starts.numel() == 0:
-            return
-        ends = starts + T
-        in_bounds = ends <= n_tok
-        safe_end_idx = (ends - 1).clamp(max=n_tok - 1)
-        is_full_prefill = in_bounds & (pos_slice[safe_end_idx] == (T - 1))
-        if starts.numel() > 1:
-            no_overlap = torch.ones_like(is_full_prefill)
-            no_overlap[:-1] = starts[1:] >= ends[:-1]
-            is_full_prefill = is_full_prefill & no_overlap
+        # Fast-path for contiguous full-batch prefill (enable_chunked_prefill=False):
+        # avoids two torch.nonzero / boolean-mask CPU-GPU syncs when n_tok == B * T.
+        B = cap.input_ids.shape[0]
+        valid_starts: Optional[torch.Tensor] = None
+        if n_tok == B * T:
+            cand_starts = torch.arange(0, n_tok, T, device=device, dtype=torch.long)
+            if bool(((pos_slice[cand_starts] == 0) & (pos_slice[cand_starts + (T - 1)] == (T - 1))).all().item()):
+                valid_starts = cand_starts
 
-        valid_starts = starts[is_full_prefill]
-        if valid_starts.numel() == 0:
-            return
+        if valid_starts is None:
+            # General GPU-side prefill span discovery.
+            starts = torch.nonzero(pos_slice == 0, as_tuple=False).squeeze(-1)
+            if starts.numel() == 0:
+                return
+            ends = starts + T
+            in_bounds = ends <= n_tok
+            safe_end_idx = (ends - 1).clamp(max=n_tok - 1)
+            is_full_prefill = in_bounds & (pos_slice[safe_end_idx] == (T - 1))
+            if starts.numel() > 1:
+                no_overlap = torch.ones_like(is_full_prefill)
+                no_overlap[:-1] = starts[1:] >= ends[:-1]
+                is_full_prefill = is_full_prefill & no_overlap
+
+            valid_starts = starts[is_full_prefill]
+            if valid_starts.numel() == 0:
+                return
 
         # Gather candidate [M, T] token IDs on GPU and match against batch sequences on GPU.
         t_offsets = torch.arange(T, device=device, dtype=torch.long)
@@ -1220,7 +1299,27 @@ class VLLMInProcessHookExtractor:
 
     def close(self) -> None:
         _GLOBAL_VLLM_COLLECTOR.detach()
-        del self.llm
+        llm = getattr(self, "llm", None)
+        if llm is not None:
+            try:
+                engine = getattr(llm, "llm_engine", None)
+                engine_core = getattr(engine, "engine_core", None) if engine is not None else None
+                if engine_core is not None and callable(getattr(engine_core, "shutdown", None)):
+                    engine_core.shutdown()
+            except Exception:
+                pass
+            del self.llm
+        try:
+            from vllm.distributed.parallel_state import (
+                destroy_distributed_environment,
+                destroy_model_parallel,
+            )
+
+            destroy_model_parallel()
+            destroy_distributed_environment()
+        except Exception:
+            pass
+        gc.collect()
         if torch.cuda.is_available():
             torch.cuda.empty_cache()
 
@@ -1318,7 +1417,27 @@ class VLLMPromptLogprobsExtractor:
         return out_ids, out_lp
 
     def close(self) -> None:
-        del self.llm
+        llm = getattr(self, "llm", None)
+        if llm is not None:
+            try:
+                engine = getattr(llm, "llm_engine", None)
+                engine_core = getattr(engine, "engine_core", None) if engine is not None else None
+                if engine_core is not None and callable(getattr(engine_core, "shutdown", None)):
+                    engine_core.shutdown()
+            except Exception:
+                pass
+            del self.llm
+        try:
+            from vllm.distributed.parallel_state import (
+                destroy_distributed_environment,
+                destroy_model_parallel,
+            )
+
+            destroy_model_parallel()
+            destroy_distributed_environment()
+        except Exception:
+            pass
+        gc.collect()
         if torch.cuda.is_available():
             torch.cuda.empty_cache()
 
@@ -1558,10 +1677,15 @@ class _LogitManifestTracker:
         *,
         raw_bytes: Optional[int] = None,
         compressed_bytes: Optional[int] = None,
+        sha256: Optional[str] = None,
+        truncated: bool = False,
+        expected_full_seqs: Optional[int] = None,
+        uploaded: Optional[bool] = None,
     ) -> dict[str, Any]:
         fname = path.name
         comp_sz = int(compressed_bytes) if compressed_bytes is not None else int(path.stat().st_size)
-        sha256 = _sha256_file(path)
+        if not sha256:
+            sha256 = _sha256_file(path)
         entry: dict[str, Any] = {
             "filename": fname,
             "format_version": int(hdr.version),
@@ -1578,13 +1702,40 @@ class _LogitManifestTracker:
             "num_logit_positions": int(hdr.num_logit_positions),
             "compressed_bytes": comp_sz,
             "sha256": sha256,
+            "truncated": bool(truncated),
         }
+        if expected_full_seqs is not None:
+            entry["expected_full_seqs"] = int(expected_full_seqs)
+        if uploaded is not None:
+            entry["uploaded"] = bool(uploaded)
         if raw_bytes is not None:
             entry["raw_bytes"] = int(raw_bytes)
         with self._lock:
             self._shards[fname] = entry
             self._flush_unlocked()
         return entry
+
+    def mark_uploaded(self, path: Path, uploaded: bool = True) -> None:
+        fname = path.name
+        with self._lock:
+            entry = self._shards.get(fname)
+            if entry is not None:
+                entry["uploaded"] = bool(uploaded)
+                self._flush_unlocked()
+
+    def is_uploaded(self, path: Path) -> bool:
+        with self._lock:
+            entry = self._shards.get(path.name)
+            if entry is None:
+                return False
+            return bool(entry.get("uploaded", False))
+
+    def is_truncated(self, path: Path) -> bool:
+        with self._lock:
+            entry = self._shards.get(path.name)
+            if entry is None:
+                return False
+            return bool(entry.get("truncated", False))
 
     def ensure_resumed_shard(self, path: Path, hdr: Any) -> None:
         fname = path.name
@@ -1651,6 +1802,7 @@ class _InputShardPrefetcher:
         seq_len: int,
         resume: bool,
         expected_hdr_check: Callable[[Any], bool],
+        is_truncated_check: Optional[Callable[[Path], bool]] = None,
         prefetch_shards: int = 2,
     ) -> None:
         self.input_shards = list(input_shards)
@@ -1658,6 +1810,7 @@ class _InputShardPrefetcher:
         self.seq_len = int(seq_len)
         self.resume = bool(resume)
         self.expected_hdr_check = expected_hdr_check
+        self.is_truncated_check = is_truncated_check
         self.prefetch_shards = max(0, int(prefetch_shards))
         self._stop = threading.Event()
         self._q: Optional[queue.Queue[Any]] = None
@@ -1667,16 +1820,22 @@ class _InputShardPrefetcher:
         out_path = self.out_root / _output_shard_name(in_path)
         resume_note: Optional[str] = None
         if self.resume and out_path.exists():
-            try:
-                hdr = read_logit_shard_header(out_path)
-                if self.expected_hdr_check(hdr):
-                    return shard_idx, in_path, out_path, None, hdr, None
+            if self.is_truncated_check is not None and self.is_truncated_check(out_path):
                 resume_note = (
-                    f"[extract-resume] mismatch on {out_path.name} "
-                    f"(teacher={hdr.teacher!r}); regenerating"
+                    f"[extract-resume] existing shard {out_path.name} was truncated by an earlier "
+                    f"--max-tokens cap; regenerating"
                 )
-            except Exception as err:
-                resume_note = f"[extract-resume] corrupt existing shard {out_path.name} ({err}); regenerating"
+            else:
+                try:
+                    hdr = read_logit_shard_header(out_path)
+                    if self.expected_hdr_check(hdr):
+                        return shard_idx, in_path, out_path, None, hdr, None
+                    resume_note = (
+                        f"[extract-resume] mismatch on {out_path.name} "
+                        f"(teacher={hdr.teacher!r}); regenerating"
+                    )
+                except Exception as err:
+                    resume_note = f"[extract-resume] corrupt existing shard {out_path.name} ({err}); regenerating"
 
         tok_1d = load_input_token_shard(in_path)
         seqs = pack_token_sequences(tok_1d, seq_len=self.seq_len)
@@ -1766,7 +1925,7 @@ def extract_shards(
     resume: bool = True,
     zstd_level: int = 1,
     zstd_threads: int = 4,
-    max_pending: int = 8,
+    max_pending: int = 2,
     prefetch_shards: int = 2,
     force_include_gold: bool = False,
     store_logz: bool = False,
@@ -1809,17 +1968,119 @@ def extract_shards(
         logz_temperature=logz_temperature,
     )
 
+    class _AsyncUploadWorker:
+        """Dedicated background upload thread with retry+backoff so network blips never stall/crash extraction."""
+
+        def __init__(
+            self,
+            cmd: str,
+            delete_after: bool,
+            manifest_tracker: _LogitManifestTracker,
+            max_retries: int = 4,
+            base_delay: float = 2.0,
+        ) -> None:
+            self._cmd = cmd
+            self._delete_after = delete_after
+            self._manifest = manifest_tracker
+            self._max_retries = max(1, int(max_retries))
+            self._base_delay = float(base_delay)
+            self._q: queue.Queue[Optional[tuple[Path, Path]]] = queue.Queue()
+            self._failed_uploads: list[tuple[Path, str]] = []
+            self._thread: Optional[threading.Thread] = None
+            if self._cmd:
+                self._thread = threading.Thread(
+                    target=self._worker, name="logit-shard-uploader", daemon=True
+                )
+                self._thread.start()
+
+        def _run_with_retry(self, target: Path, delete_after: bool) -> None:
+            last_err: Optional[BaseException] = None
+            for attempt in range(self._max_retries):
+                try:
+                    _run_upload_hook(self._cmd, target, delete_after_upload=delete_after)
+                    return
+                except BaseException as err:
+                    last_err = err
+                    if attempt + 1 < self._max_retries:
+                        delay = min(30.0, self._base_delay * (2 ** attempt))
+                        print(
+                            f"[extract-upload] retry {attempt + 1}/{self._max_retries - 1} for {target.name} "
+                            f"in {delay:.1f}s ({err})",
+                            flush=True,
+                        )
+                        time.sleep(delay)
+            assert last_err is not None
+            raise last_err
+
+        def _worker(self) -> None:
+            while True:
+                item = self._q.get()
+                if item is None:
+                    self._q.task_done()
+                    return
+                shard_path, manifest_path = item
+                try:
+                    self._run_with_retry(shard_path, delete_after=self._delete_after)
+                    self._manifest.mark_uploaded(shard_path, True)
+                    self._run_with_retry(manifest_path, delete_after=False)
+                except BaseException as err:
+                    self._manifest.mark_uploaded(shard_path, False)
+                    self._failed_uploads.append((shard_path, str(err)))
+                    print(
+                        f"[extract-upload] WARNING: failed to upload {shard_path.name} after "
+                        f"{self._max_retries} attempts ({err}); marked uploaded=false in manifest.json "
+                        f"for --resume retry",
+                        flush=True,
+                    )
+                finally:
+                    self._q.task_done()
+
+        def submit(self, shard_path: Path, manifest_path: Path) -> None:
+            if not self._cmd:
+                return
+            self._q.put((shard_path, manifest_path))
+
+        def close(self) -> None:
+            if self._thread is not None:
+                self._q.put(None)
+                self._q.join()
+                self._thread.join(timeout=60.0)
+                self._thread = None
+
+        def __enter__(self) -> "_AsyncUploadWorker":
+            return self
+
+        def __exit__(self, *exc_info: Any) -> None:
+            self.close()
+
+    writer_ref: list[Optional[AsyncLogitShardWriter]] = [None]
+    shard_trunc_meta: dict[Path, tuple[bool, int]] = {}
+    shard_trunc_lock = threading.Lock()
+    uploader = _AsyncUploadWorker(upload_cmd, delete_after_upload, manifest)
+
     def _on_done(path: Path, hdr: Any, raw_sz: int, comp_sz: int) -> None:
         ratio = raw_sz / max(1, comp_sz)
-        manifest.record_shard(path, hdr, raw_bytes=raw_sz, compressed_bytes=comp_sz)
+        precomputed_sha = writer_ref[0].get_sha256(path) if writer_ref[0] is not None else None
+        with shard_trunc_lock:
+            is_trunc, full_seqs = shard_trunc_meta.pop(path, (False, int(hdr.num_seqs)))
+        manifest.record_shard(
+            path,
+            hdr,
+            raw_bytes=raw_sz,
+            compressed_bytes=comp_sz,
+            sha256=precomputed_sha,
+            truncated=is_trunc,
+            expected_full_seqs=full_seqs,
+            uploaded=False if upload_cmd else None,
+        )
         print(
             f"[extract-write] {path.name} | seqs={hdr.num_seqs} tok={hdr.num_tokens:,} | "
-            f"{comp_sz / 1e6:.2f} MB ({ratio:.2f}x zstd)",
+            f"{comp_sz / 1e6:.2f} MB ({ratio:.2f}x zstd)"
+            f"{' [truncated]' if is_trunc else ''}",
             flush=True,
         )
         if upload_cmd:
-            _run_upload_hook(upload_cmd, path, delete_after_upload=delete_after_upload)
-            _run_upload_hook(upload_cmd, manifest.manifest_path, delete_after_upload=False)
+            uploader.submit(path, manifest.manifest_path)
 
     total_tokens = 0
     total_raw_bytes = 0
@@ -1840,6 +2101,7 @@ def extract_shards(
         )
 
     with (
+        uploader,
         AsyncLogitShardWriter(
             zstd_level=zstd_level,
             zstd_threads=zstd_threads,
@@ -1852,9 +2114,11 @@ def extract_shards(
             seq_len=seq_len,
             resume=resume,
             expected_hdr_check=_matches_expected,
+            is_truncated_check=manifest.is_truncated,
             prefetch_shards=prefetch_shards,
         ) as prefetcher,
     ):
+        writer_ref[0] = writer
         for shard_idx, in_path, out_path, seqs, skipped_hdr, resume_note in prefetcher:
             if max_tokens > 0 and total_tokens >= max_tokens:
                 break
@@ -1866,6 +2130,12 @@ def extract_shards(
                 skipped_shards += 1
                 total_tokens += skipped_hdr.num_tokens
                 manifest.ensure_resumed_shard(out_path, skipped_hdr)
+                if upload_cmd and not manifest.is_uploaded(out_path):
+                    print(
+                        f"[extract-resume] retrying pending upload for {out_path.name}",
+                        flush=True,
+                    )
+                    uploader.submit(out_path, manifest.manifest_path)
                 print(
                     f"[extract-resume] skipping existing {out_path.name} "
                     f"({skipped_hdr.num_tokens:,} tok, teacher={skipped_hdr.teacher})",
@@ -1876,10 +2146,13 @@ def extract_shards(
             if seqs is None or seqs.shape[0] == 0:
                 continue
 
+            full_num_seqs = int(seqs.shape[0])
+            is_truncated = False
             if max_tokens > 0:
                 rem_seqs = max(1, (max_tokens - total_tokens + seq_len - 1) // seq_len)
                 if seqs.shape[0] > rem_seqs:
                     seqs = seqs[:rem_seqs]
+                    is_truncated = True
 
             n_seqs = seqs.shape[0]
             lsteps = logit_positions_per_seq(seq_len, stride)
@@ -1888,10 +2161,28 @@ def extract_shards(
             shard_logz = np.empty((n_seqs, lsteps), dtype=np.float16) if eff_logz else None
 
             t_shard = time.perf_counter()
+            t_last_prog = t_shard
+            n_batches = (n_seqs + batch_size - 1) // batch_size
+            prog_interval = max(1, min(32, max(1, n_batches // 8)))
+
+            def _maybe_log_progress(batch_idx: int, done_seqs: int) -> None:
+                nonlocal t_last_prog
+                now = time.perf_counter()
+                if (batch_idx + 1) < n_batches and ((batch_idx + 1) % prog_interval == 0 or (now - t_last_prog) >= 30.0):
+                    dt_so_far = max(1e-6, now - t_shard)
+                    tok_so_far = done_seqs * seq_len
+                    print(
+                        f"[extract-prog] shard {shard_idx + 1}/{len(input_shards)} ({in_path.name}) | "
+                        f"batch {batch_idx + 1}/{n_batches} ({100.0 * done_seqs / max(1, n_seqs):.1f}%) | "
+                        f"{tok_so_far / dt_so_far:,.0f} tok/s",
+                        flush=True,
+                    )
+                    t_last_prog = now
+
             if supports_async_d2h:
                 # Double-buffered async D2H overlap: drain batch i-1 after launching batch i.
                 pending_job: Optional[tuple[int, int, Callable[[], Any]]] = None
-                for s0 in range(0, n_seqs, batch_size):
+                for b_idx, s0 in enumerate(range(0, n_seqs, batch_size)):
                     s1 = min(s0 + batch_size, n_seqs)
                     batch_in = seqs[s0:s1, :-1]
                     eb_kwargs: dict[str, Any] = {"top_k": top_k, "stride": stride}
@@ -1914,6 +2205,7 @@ def extract_shards(
                         shard_ids[p0:p1] = b_ids
                         shard_lp[p0:p1] = b_lp
                     pending_job = (s0, s1, wait_fn)
+                    _maybe_log_progress(b_idx, s1)
                 if pending_job is not None:
                     p0, p1, prev_wait = pending_job
                     prev_res = prev_wait()
@@ -1926,7 +2218,7 @@ def extract_shards(
                     shard_ids[p0:p1] = b_ids
                     shard_lp[p0:p1] = b_lp
             else:
-                for s0 in range(0, n_seqs, batch_size):
+                for b_idx, s0 in enumerate(range(0, n_seqs, batch_size)):
                     s1 = min(s0 + batch_size, n_seqs)
                     batch_in = seqs[s0:s1, :-1]
                     eb_kwargs = {"top_k": top_k, "stride": stride}
@@ -1945,11 +2237,14 @@ def extract_shards(
                         b_ids, b_lp = res
                     shard_ids[s0:s1] = b_ids
                     shard_lp[s0:s1] = b_lp
+                    _maybe_log_progress(b_idx, s1)
 
             dt_shard = max(1e-6, time.perf_counter() - t_shard)
             shard_toks = n_seqs * seq_len
             total_tokens += shard_toks
             written_shards += 1
+            with shard_trunc_lock:
+                shard_trunc_meta[out_path] = (is_truncated, full_num_seqs)
             print(
                 f"[extract] shard {shard_idx + 1}/{len(input_shards)} ({in_path.name}) | "
                 f"{shard_toks:,} tok in {dt_shard:.2f}s ({shard_toks / dt_shard:,.0f} tok/s)",
@@ -2062,7 +2357,7 @@ def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
     p.add_argument("--resume", action=argparse.BooleanOptionalAction, default=True)
     p.add_argument("--zstd-level", type=int, default=1)
     p.add_argument("--zstd-threads", type=int, default=4, help="Multi-threaded zstd compression threads (default: 4, 0 = all cores)")
-    p.add_argument("--max-pending", type=int, default=8, help="Max pending shards in async zstd writer queue")
+    p.add_argument("--max-pending", type=int, default=2, help="Max pending shards in async zstd writer queue")
     p.add_argument("--prefetch-shards", type=int, default=2, help="Background input shard prefetcher queue depth (0 = disable)")
     p.add_argument(
         "--upload-cmd",

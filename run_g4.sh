@@ -31,9 +31,10 @@ KD_TOKENS="${KD_TOKENS:-2000000000}"
 SFT_TOKENS="${SFT_TOKENS:-200000000}"
 PRETRAIN_BS="${PRETRAIN_BS:-64}"
 PRETRAIN_GA="${PRETRAIN_GA:-2}"
-KD_BS="${KD_BS:-8}"
-KD_GA="${KD_GA:-8}"
-KD_CKPT_MODE="${KD_CKPT_MODE:-mlp}"
+KD_BS="${KD_BS:-}"
+KD_GA="${KD_GA:-}"
+KD_CKPT_MODE="${KD_CKPT_MODE:-}"
+KD_TEMP="${KD_TEMP:-}"
 KD_CE_CHUNK_SIZE="${KD_CE_CHUNK_SIZE:-1024}"
 KD_TEACHER_CHUNK_SIZE="${KD_TEACHER_CHUNK_SIZE:-1024}"
 KD_TEACHER_ATTN_IMPL="${KD_TEACHER_ATTN_IMPL:-sdpa}"
@@ -381,6 +382,16 @@ fi
 TEACHER_LOGITS_ARGS=()
 if [[ -n "$TEACHER_LOGITS_DIR" ]]; then
   TEACHER_LOGITS_ARGS=(--teacher-logits-dir "$TEACHER_LOGITS_DIR")
+  # Offline logit shards have 0 GiB teacher VRAM and exact tail_bucket requires T=1.0.
+  KD_BS="${KD_BS:-32}"
+  KD_GA="${KD_GA:-2}"
+  KD_CKPT_MODE="${KD_CKPT_MODE:-none}"
+  KD_TEMP="${KD_TEMP:-1.0}"
+else
+  KD_BS="${KD_BS:-8}"
+  KD_GA="${KD_GA:-8}"
+  KD_CKPT_MODE="${KD_CKPT_MODE:-mlp}"
+  KD_TEMP="${KD_TEMP:-2.0}"
 fi
 
 EXTRA_TRAIN_ARGS=()
@@ -491,7 +502,7 @@ if [[ "$SKIP_KD" -eq 0 ]]; then
     --muon-lr 1e-3 \
     --muon-wd 0.03 \
     --top-k 64 \
-    --temperature 2.0 \
+    --temperature "$KD_TEMP" \
     --alpha 0.7 \
     --min-loops "$KD_MIN_LOOPS" \
     --max-loops "$KD_MAX_LOOPS" \

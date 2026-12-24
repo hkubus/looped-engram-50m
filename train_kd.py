@@ -789,7 +789,14 @@ def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
         "--variant",
         type=str,
         default="looped_engram_50m",
-        choices=["plain_50m", "looped_50m", "looped_engram_50m"],
+        choices=[
+            "plain_50m",
+            "looped_50m",
+            "looped_engram_50m",
+            "looped_engram_50m_v15",
+            "looped_engram_100m_v2b",
+            "looped_engram_100m_v2c",
+        ],
         help="Used only if --student-ckpt is empty",
     )
     p.add_argument("--teacher", type=str, default=DEFAULT_KD_TEACHER)
@@ -983,7 +990,7 @@ def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
         "--grad-checkpoint-mode",
         type=str,
         default="none",
-        choices=["none", "mlp", "every2", "full"],
+        choices=["none", "mlp", "every2", "loop", "full"],
     )
     p.add_argument(
         "--ce-backend",
@@ -1174,7 +1181,8 @@ def train_kd(
         cfg.use_fused_ops = not args.no_fused_ops
         if engram_dropout_override is not None:
             cfg.engram_dropout = float(engram_dropout_override)
-        student = build_model(cfg, load_canon_from_tokenizer=False)
+        saved_canon = resume_payload["model_state_dict"].get("engram_table.canon_table")
+        student = build_model(cfg, canon_table=saved_canon, load_canon_from_tokenizer=False)
         student.load_state_dict(dict(resume_payload["model_state_dict"]), strict=True)
     elif args.student_ckpt:
         ckpt_payload = torch.load(Path(args.student_ckpt), map_location="cpu", weights_only=False)
@@ -1185,8 +1193,10 @@ def train_kd(
         cfg.use_fused_ops = not args.no_fused_ops
         if engram_dropout_override is not None:
             cfg.engram_dropout = float(engram_dropout_override)
-        student = build_model(cfg, load_canon_from_tokenizer=False)
+        saved_canon = ckpt_payload["model_state_dict"].get("engram_table.canon_table")
+        student = build_model(cfg, canon_table=saved_canon, load_canon_from_tokenizer=False)
         student.load_state_dict(dict(ckpt_payload["model_state_dict"]), strict=True)
+        del ckpt_payload
     else:
         ov: dict[str, Any] = {
             "ce_chunk_size": args.ce_chunk_size,
@@ -1224,18 +1234,27 @@ def train_kd(
         if loop_max > prev_max_trained:
             # Warm-start newly unlocked loop slots from the last trained slot so
             # newly activated depths start smooth instead of random/untrained.
-            if prev_max_trained >= 1 and hasattr(student, "loop_step_emb"):
+            # Guard against v2 fourier_film models where loop_step_emb is None.
+            loop_step_emb = getattr(student, "loop_step_emb", None)
+            loop_attn_scales = getattr(student, "loop_attn_scales", None)
+            loop_ffn_scales = getattr(student, "loop_ffn_scales", None)
+            if (
+                prev_max_trained >= 1
+                and loop_step_emb is not None
+                and loop_attn_scales is not None
+                and loop_ffn_scales is not None
+            ):
                 with torch.no_grad():
                     src_slot = prev_max_trained - 1
                     for dst_slot in range(prev_max_trained, loop_max):
-                        student.loop_step_emb.weight[dst_slot].copy_(
-                            student.loop_step_emb.weight[src_slot]
+                        loop_step_emb.weight[dst_slot].copy_(
+                            loop_step_emb.weight[src_slot]
                         )
-                        student.loop_attn_scales[dst_slot].copy_(
-                            student.loop_attn_scales[src_slot]
+                        loop_attn_scales[dst_slot].copy_(
+                            loop_attn_scales[src_slot]
                         )
-                        student.loop_ffn_scales[dst_slot].copy_(
-                            student.loop_ffn_scales[src_slot]
+                        loop_ffn_scales[dst_slot].copy_(
+                            loop_ffn_scales[src_slot]
                         )
             cfg.max_trained_loops = loop_max
             student.cfg.max_trained_loops = loop_max
@@ -1494,8 +1513,20 @@ def train_kd(
         teacher_desc = f"vllm:{vllm_teacher.model}@{vllm_teacher.endpoint_url}"
     else:
         teacher_desc = args.teacher
+    effective_top_k = (
+        int(offline_stream.top_k)
+        if (offline_logits_mode and offline_stream is not None)
+        else int(args.top_k)
+    )
+    if use_tail_bucket and float(args.temperature) != 1.0:
+        print(
+            f"[kd] WARNING: --tail-bucket is enabled but temperature={args.temperature} != 1.0 "
+            f"(without teacher_logZ, exact tail_bucket is disabled and falls back to top-K "
+            f"renormalization; use --temperature 1.0 for exact residual tail-bucket KD).",
+            flush=True,
+        )
     print(
-        f"[kd] variant={cfg.variant} teacher={teacher_desc} top_k={args.top_k} "
+        f"[kd] variant={cfg.variant} teacher={teacher_desc} top_k={effective_top_k} "
         f"T={args.temperature} alpha={args.alpha}"
         f"{f'->{alpha_end}' if alpha_end >= 0.0 else ''} "
         f"tail_bucket={use_tail_bucket} kl_mode={kl_mode} "
@@ -1576,16 +1607,27 @@ def train_kd(
                 if use_inductor_cudagraphs:
                     torch.compiler.cudagraph_mark_step_begin()
 
+                want_all_exits = (
+                    (not args.final_exit_only)
+                    or self_distill_weight > 0.0
+                    or margin_rank_weight > 0.0
+                )
+                student_vocab_bias = getattr(raw_student, "vocab_bias", None)
                 with autocast_ctx():
                     out = student(
                         x,
                         targets=None,
                         num_loops=step_num_loops,
                         return_logits=False,
-                        return_exit_hiddens=True,
+                        return_exit_hiddens=want_all_exits,
+                        return_final_hidden=not want_all_exits,
                     )
-                    h_exits = out.exit_hiddens
-                    assert h_exits is not None and len(h_exits) >= 1
+                    if want_all_exits:
+                        h_exits = out.exit_hiddens
+                        assert h_exits is not None and len(h_exits) >= 1
+                    else:
+                        assert out.final_hidden is not None
+                        h_exits = [out.final_hidden]
 
                     if args.final_exit_only or len(h_exits) == 1:
                         exits_to_use = [h_exits[-1]]
@@ -1614,6 +1656,7 @@ def train_kd(
                             kl_mode=kl_mode,
                             skew_alpha=skew_alpha,
                             backend=kd_backend,
+                            bias=student_vocab_bias,
                         )
                         if idx_e == len(exits_to_use) - 1:
                             final_ce_for_margin = ce_r
@@ -1694,37 +1737,52 @@ def train_kd(
                 grad_norm_t = torch.nn.utils.clip_grad_norm_(student.parameters(), args.grad_clip)
 
             step_skipped = False
+            is_log_step = (
+                (args.log_every > 0 and step % args.log_every == 0)
+                or step == start_step + 1
+                or step == total_steps
+            )
+            cached_log_vals: Optional[tuple[float, float, float]] = None
             if scaler.is_enabled():
                 scaler.step(optimizer)
                 scaler.update()
             else:
                 should_check_finite = (
                     bool(getattr(args, "check_finite_grads", False))
-                    or (args.log_every > 0 and step % args.log_every == 0)
+                    or is_log_step
                     or (args.save_every > 0 and step % args.save_every == 0)
-                    or step == start_step + 1
-                    or step == total_steps
                 )
-                if (
-                    should_check_finite
-                    and grad_norm_t is not None
-                    and not bool(torch.isfinite(grad_norm_t))
-                ):
-                    skipped_steps += 1
-                    step_skipped = True
-                    print(
-                        f"[kd] warning: non-finite grad_norm at step {step}; "
-                        f"skipping optimizer step (skipped_steps={skipped_steps})",
-                        flush=True,
-                    )
+                if should_check_finite and grad_norm_t is not None:
+                    if is_log_step:
+                        # Fuse grad_norm finiteness check and loss readout into a single D2H sync.
+                        l_v, kl_v, ce_v, gn_v = torch.stack(
+                            (accum_loss, accum_kl, accum_ce, grad_norm_t.detach().float())
+                        ).tolist()
+                        cached_log_vals = (float(l_v), float(kl_v), float(ce_v))
+                        is_finite_grad = math.isfinite(float(gn_v))
+                    else:
+                        is_finite_grad = bool(torch.isfinite(grad_norm_t))
+                    if not is_finite_grad:
+                        skipped_steps += 1
+                        step_skipped = True
+                        print(
+                            f"[kd] warning: non-finite grad_norm at step {step}; "
+                            f"skipping optimizer step (skipped_steps={skipped_steps})",
+                            flush=True,
+                        )
+                    else:
+                        optimizer.step()
                 else:
                     optimizer.step()
 
             tokens_seen += tokens_per_step
             tokens_since_log += tokens_per_step
 
-            if step % args.log_every == 0 or step == start_step + 1 or step == total_steps:
-                loss_val, kl_val, ce_val = torch.stack((accum_loss, accum_kl, accum_ce)).tolist()
+            if is_log_step:
+                if cached_log_vals is not None:
+                    loss_val, kl_val, ce_val = cached_log_vals
+                else:
+                    loss_val, kl_val, ce_val = torch.stack((accum_loss, accum_kl, accum_ce)).tolist()
                 loss_history.append(float(loss_val))
                 dt = max(1e-6, time.perf_counter() - t_log)
                 tok_s = tokens_since_log / dt

@@ -62,6 +62,18 @@ if HAS_TRITON:
             return
 
         row_id = tl.load(ROW_IDS_ptr + pid).to(tl.int64)
+        g_row = row_id if G_INDEXED_BY_ROW_ID else pid.to(tl.int64)
+
+        # Skip explicit zero-grad rows in registers (eliminates host sync nz.all()).
+        has_nz = tl.zeros([], dtype=tl.int32)
+        for d_start in range(0, D, BLOCK_D):
+            d_offs = d_start + tl.arange(0, BLOCK_D)
+            d_mask = d_offs < D
+            g_chk = tl.load(G_ptr + g_row * stride_g + d_offs, mask=d_mask, other=0.0).to(tl.float32)
+            has_nz = has_nz | tl.sum((g_chk != 0.0).to(tl.int32), axis=0)
+        if has_nz == 0:
+            return
+
         step = tl.load(STEP_ptr + row_id).to(tl.int64) + 1
         tl.store(STEP_ptr + row_id, step)
 
@@ -73,8 +85,6 @@ if HAS_TRITON:
         bc2 = 1.0 - tl.exp2(step_f * log2_b2)
         step_size = lr / bc1
         inv_sqrt_bc2 = tl.rsqrt(bc2)
-
-        g_row = row_id if G_INDEXED_BY_ROW_ID else pid.to(tl.int64)
 
         for d_start in range(0, D, BLOCK_D):
             d_offs = d_start + tl.arange(0, BLOCK_D)
@@ -101,6 +111,66 @@ if HAS_TRITON:
             tl.store(p_ptrs, p.to(P_ptr.dtype.element_ty), mask=d_mask)
             tl.store(m_ptrs, m.to(M_ptr.dtype.element_ty), mask=d_mask)
             tl.store(v_ptrs, v.to(V_ptr.dtype.element_ty), mask=d_mask)
+
+    @triton.jit
+    def _row_sparse_adamw_dense_kernel(
+        P_ptr,
+        G_ptr,
+        M_ptr,
+        V_ptr,
+        STEP_ptr,
+        num_rows,
+        D,
+        stride_p,
+        stride_g,
+        stride_m,
+        stride_v,
+        lr,
+        beta1,
+        beta2,
+        eps,
+        weight_decay,
+        BLOCK_D: tl.constexpr,
+    ):
+        """Zero-sync dense-grad row-sparse AdamW: skips dormant rows without .nonzero()."""
+        row_id = tl.program_id(0).to(tl.int64)
+        if row_id >= num_rows:
+            return
+
+        d_offs = tl.arange(0, BLOCK_D)
+        d_mask = d_offs < D
+        g = tl.load(G_ptr + row_id * stride_g + d_offs, mask=d_mask, other=0.0).to(tl.float32)
+        if tl.sum((g != 0.0).to(tl.int32), axis=0) == 0:
+            return
+
+        step = tl.load(STEP_ptr + row_id).to(tl.int64) + 1
+        tl.store(STEP_ptr + row_id, step)
+
+        step_f = step.to(tl.float32)
+        bc1 = 1.0 - tl.exp2(step_f * tl.log2(beta1))
+        bc2 = 1.0 - tl.exp2(step_f * tl.log2(beta2))
+        step_size = lr / bc1
+        inv_sqrt_bc2 = tl.rsqrt(bc2)
+
+        p_ptrs = P_ptr + row_id * stride_p + d_offs
+        m_ptrs = M_ptr + row_id * stride_m + d_offs
+        v_ptrs = V_ptr + row_id * stride_v + d_offs
+
+        p = tl.load(p_ptrs, mask=d_mask, other=0.0).to(tl.float32)
+        m = tl.load(m_ptrs, mask=d_mask, other=0.0).to(tl.float32)
+        v = tl.load(v_ptrs, mask=d_mask, other=0.0).to(tl.float32)
+
+        if weight_decay != 0.0:
+            p = p * (1.0 - lr * weight_decay)
+
+        m = beta1 * m + (1.0 - beta1) * g
+        v = beta2 * v + (1.0 - beta2) * (g * g)
+        denom = tl.sqrt(v) * inv_sqrt_bc2 + eps
+        p = p - step_size * (m / denom)
+
+        tl.store(p_ptrs, p.to(P_ptr.dtype.element_ty), mask=d_mask)
+        tl.store(m_ptrs, m.to(M_ptr.dtype.element_ty), mask=d_mask)
+        tl.store(v_ptrs, v.to(V_ptr.dtype.element_ty), mask=d_mask)
 
 
 def _row_sparse_adamw_pytorch(
@@ -211,13 +281,42 @@ class RowSparseAdamW(Optimizer):
                 exp_avg_sq: torch.Tensor = state["exp_avg_sq"]
                 row_step: torch.Tensor = state["row_step"]
 
+                use_triton = HAS_TRITON and p.is_cuda and grad.is_cuda
+                if (not grad.is_sparse) and use_triton and p.shape[1] <= 128:
+                    # Zero-sync GPU fast path for dense Engram gradients (no .nonzero() host sync).
+                    D = p.shape[1]
+                    block_d = max(16, 1 << (D - 1).bit_length())
+                    g_arg = grad.contiguous()
+                    num_rows = p.shape[0]
+                    _row_sparse_adamw_dense_kernel[(num_rows,)](
+                        p.data,
+                        g_arg,
+                        exp_avg,
+                        exp_avg_sq,
+                        row_step,
+                        num_rows,
+                        D,
+                        p.data.stride(0),
+                        g_arg.stride(0),
+                        exp_avg.stride(0),
+                        exp_avg_sq.stride(0),
+                        lr,
+                        beta1,
+                        beta2,
+                        eps,
+                        wd,
+                        BLOCK_D=block_d,
+                        num_warps=2 if block_d <= 32 else 4,
+                    )
+                    continue
+
                 if grad.is_sparse:
                     g_coal = grad.coalesce()
                     active_rows = g_coal.indices()[0].to(dtype=torch.int64).contiguous()
                     active_grads = g_coal.values().contiguous()
                     g_indexed_by_row_id = False
-                    # Filter out explicit zero rows in sparse COO values if any
-                    if active_rows.numel() > 0:
+                    # Only filter explicit zero rows on CPU/PyTorch fallback; Triton skips them in registers.
+                    if (not use_triton) and active_rows.numel() > 0:
                         nz = (active_grads != 0).any(dim=-1)
                         if not bool(nz.all()):
                             active_rows = active_rows[nz].contiguous()
@@ -234,7 +333,6 @@ class RowSparseAdamW(Optimizer):
                 if num_active == 0:
                     continue
 
-                use_triton = HAS_TRITON and p.is_cuda and grad.is_cuda
                 if use_triton:
                     D = p.shape[1]
                     block_d = min(128, max(16, 1 << (D - 1).bit_length()))
@@ -259,7 +357,7 @@ class RowSparseAdamW(Optimizer):
                         wd,
                         G_INDEXED_BY_ROW_ID=g_indexed_by_row_id,
                         BLOCK_D=block_d,
-                        num_warps=4,
+                        num_warps=2 if block_d <= 32 else 4,
                     )
                 else:
                     g_sel = (

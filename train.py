@@ -659,7 +659,14 @@ def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
         "--variant",
         type=str,
         default="looped_engram_50m",
-        choices=["plain_50m", "looped_50m", "looped_engram_50m"],
+        choices=[
+            "plain_50m",
+            "looped_50m",
+            "looped_engram_50m",
+            "looped_engram_50m_v15",
+            "looped_engram_100m_v2b",
+            "looped_engram_100m_v2c",
+        ],
     )
     p.add_argument("--out-dir", type=str, default="runs/default")
     p.add_argument("--seed", type=int, default=42)
@@ -696,6 +703,11 @@ def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
     )
     p.add_argument("--warmup-frac", type=float, default=0.05)
     p.add_argument("--decay-frac", type=float, default=0.15)
+    p.add_argument(
+        "--stop-before-decay",
+        action="store_true",
+        help="For WSD schedule, save ckpt_stable_end.pt at the end of the stable plateau and stop before decay",
+    )
 
     # Precision & performance
     p.add_argument("--dtype", type=str, default="bf16", choices=["bf16", "fp16", "fp32"])
@@ -735,8 +747,8 @@ def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
         "--grad-checkpoint-mode",
         type=str,
         default="none",
-        choices=["none", "mlp", "every2", "full"],
-        help="Selective activation checkpointing mode (none|mlp|every2|full)",
+        choices=["none", "mlp", "every2", "loop", "full"],
+        help="Selective activation checkpointing mode (none|mlp|every2|loop|full)",
     )
     p.add_argument("--ce-chunk-size", type=int, default=1024, help="Chunk size for linear CE loss")
     p.add_argument(
@@ -883,7 +895,12 @@ def train(args: argparse.Namespace) -> dict:
         cfg = get_preset_config(args.variant, **overrides)
 
     load_canon = (resume_payload is None) and (not args.synthetic)
-    model = build_model(cfg, load_canon_from_tokenizer=load_canon)
+    saved_canon = (
+        resume_payload["model_state_dict"].get("engram_table.canon_table")
+        if resume_payload is not None
+        else None
+    )
+    model = build_model(cfg, canon_table=saved_canon, load_canon_from_tokenizer=load_canon)
     if resume_payload is not None:
         model.load_state_dict(dict(resume_payload["model_state_dict"]), strict=True)
     # Decouple runtime --cudagraphs dropout override from saved checkpoint config provenance.
@@ -1237,6 +1254,7 @@ def train(args: argparse.Namespace) -> dict:
             tokens_since_log += tokens_per_step
 
             # Save WSD stable-end checkpoint right before decay begins (ideal Stage 2 KD branch point)
+            stopped_before_decay = False
             if (
                 args.lr_schedule == "wsd"
                 and decay_steps > 0
@@ -1245,8 +1263,9 @@ def train(args: argparse.Namespace) -> dict:
                 and step == decay_start
             ):
                 saved_stable_end = True
+                stable_ckpt = out_dir / "ckpt_stable_end.pt"
                 save_checkpoint(
-                    out_dir / "ckpt_stable_end.pt",
+                    stable_ckpt,
                     model,
                     optimizer,
                     cfg,
@@ -1261,6 +1280,14 @@ def train(args: argparse.Namespace) -> dict:
                     backup_url=args.backup_url,
                     extra_meta=fp8_meta,
                 )
+                if getattr(args, "stop_before_decay", False):
+                    link_or_copy_checkpoint(stable_ckpt, out_dir / "ckpt_latest.pt")
+                    print(
+                        f"[train] --stop-before-decay reached at step {step}/{total_steps} "
+                        f"(tok={tokens_seen:,}); saved {stable_ckpt.name} and stopping before WSD decay.",
+                        flush=True,
+                    )
+                    stopped_before_decay = True
 
             if is_log_step:
                 if cached_log_losses is not None:
@@ -1361,32 +1388,40 @@ def train(args: argparse.Namespace) -> dict:
                 if not (getattr(args, "keep_decay_ckpts", False) and in_wsd_decay):
                     rotate_step_checkpoints(out_dir, args.keep_last_ckpts)
 
-        final_ckpt = out_dir / "ckpt_final.pt"
-        if total_steps > start_step or not final_ckpt.exists():
-            save_checkpoint(
-                final_ckpt,
-                model,
-                optimizer,
-                cfg,
-                max(start_step, total_steps),
-                tokens_seen,
-                last_val_ppl,
-                param_counts,
-                best_val_ppl=best_val_ppl,
-                data_state=_get_data_state(),
-                scaler=scaler,
-                backup_dir=args.backup_dir,
-                backup_url=args.backup_url,
-                extra_meta=fp8_meta,
-            )
-            link_or_copy_checkpoint(final_ckpt, out_dir / "ckpt_latest.pt")
+            if stopped_before_decay:
+                break
+
+        if getattr(args, "stop_before_decay", False) and saved_stable_end:
+            final_ckpt = out_dir / "ckpt_stable_end.pt"
+            actual_steps = decay_start
+        else:
+            final_ckpt = out_dir / "ckpt_final.pt"
+            actual_steps = total_steps
+            if total_steps > start_step or not final_ckpt.exists():
+                save_checkpoint(
+                    final_ckpt,
+                    model,
+                    optimizer,
+                    cfg,
+                    max(start_step, total_steps),
+                    tokens_seen,
+                    last_val_ppl,
+                    param_counts,
+                    best_val_ppl=best_val_ppl,
+                    data_state=_get_data_state(),
+                    scaler=scaler,
+                    backup_dir=args.backup_dir,
+                    backup_url=args.backup_url,
+                    extra_meta=fp8_meta,
+                )
+                link_or_copy_checkpoint(final_ckpt, out_dir / "ckpt_latest.pt")
     finally:
         prefetcher.close()
 
     return {
         "final_checkpoint": str(final_ckpt),
         "tokens_seen": tokens_seen,
-        "steps": total_steps,
+        "steps": actual_steps,
         "last_val_ppl": last_val_ppl,
         "param_counts": param_counts,
     }

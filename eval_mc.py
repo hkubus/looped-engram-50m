@@ -559,7 +559,14 @@ def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
         "--variant",
         type=str,
         default="looped_engram_50m",
-        choices=["plain_50m", "looped_50m", "looped_engram_50m"],
+        choices=[
+            "plain_50m",
+            "looped_50m",
+            "looped_engram_50m",
+            "looped_engram_50m_v15",
+            "looped_engram_100m_v2b",
+            "looped_engram_100m_v2c",
+        ],
         help="Used only if --checkpoint is omitted",
     )
     p.add_argument(

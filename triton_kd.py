@@ -218,24 +218,36 @@ if HAS_TRITON:
         triton.Config({"BLOCK_N": 16, "BLOCK_V": 16}, num_warps=4, num_stages=2),
         triton.Config({"BLOCK_N": 32, "BLOCK_V": 32}, num_warps=4, num_stages=2),
         triton.Config({"BLOCK_N": 64, "BLOCK_V": 64}, num_warps=4, num_stages=2),
+        triton.Config({"BLOCK_N": 64, "BLOCK_V": 64}, num_warps=4, num_stages=3),
         triton.Config({"BLOCK_N": 64, "BLOCK_V": 128}, num_warps=4, num_stages=2),
         triton.Config({"BLOCK_N": 128, "BLOCK_V": 64}, num_warps=4, num_stages=2),
+        triton.Config({"BLOCK_N": 128, "BLOCK_V": 64}, num_warps=4, num_stages=3),
         triton.Config({"BLOCK_N": 128, "BLOCK_V": 128}, num_warps=4, num_stages=2),
         triton.Config({"BLOCK_N": 128, "BLOCK_V": 128}, num_warps=4, num_stages=3),
         triton.Config({"BLOCK_N": 128, "BLOCK_V": 256}, num_warps=8, num_stages=2),
+        triton.Config({"BLOCK_N": 128, "BLOCK_V": 256}, num_warps=8, num_stages=3),
+        triton.Config({"BLOCK_N": 256, "BLOCK_V": 128}, num_warps=8, num_stages=3),
+        triton.Config({"BLOCK_N": 256, "BLOCK_V": 128}, num_warps=8, num_stages=4),
         triton.Config({"BLOCK_N": 64, "BLOCK_V": 256}, num_warps=4, num_stages=2),
+        triton.Config({"BLOCK_N": 64, "BLOCK_V": 256}, num_warps=4, num_stages=3),
     ]
 
     _KD_DW_CONFIGS = [
         triton.Config({"BLOCK_V": 16, "BLOCK_N": 16}, num_warps=4, num_stages=2),
         triton.Config({"BLOCK_V": 32, "BLOCK_N": 32}, num_warps=4, num_stages=2),
         triton.Config({"BLOCK_V": 64, "BLOCK_N": 64}, num_warps=4, num_stages=2),
+        triton.Config({"BLOCK_V": 64, "BLOCK_N": 64}, num_warps=4, num_stages=3),
         triton.Config({"BLOCK_V": 64, "BLOCK_N": 128}, num_warps=4, num_stages=2),
         triton.Config({"BLOCK_V": 128, "BLOCK_N": 64}, num_warps=4, num_stages=2),
+        triton.Config({"BLOCK_V": 128, "BLOCK_N": 64}, num_warps=4, num_stages=3),
         triton.Config({"BLOCK_V": 128, "BLOCK_N": 128}, num_warps=4, num_stages=2),
         triton.Config({"BLOCK_V": 128, "BLOCK_N": 128}, num_warps=4, num_stages=3),
         triton.Config({"BLOCK_V": 128, "BLOCK_N": 256}, num_warps=8, num_stages=2),
+        triton.Config({"BLOCK_V": 128, "BLOCK_N": 256}, num_warps=8, num_stages=3),
         triton.Config({"BLOCK_V": 256, "BLOCK_N": 128}, num_warps=8, num_stages=2),
+        triton.Config({"BLOCK_V": 256, "BLOCK_N": 128}, num_warps=8, num_stages=3),
+        triton.Config({"BLOCK_V": 256, "BLOCK_N": 128}, num_warps=8, num_stages=4),
+        triton.Config({"BLOCK_V": 64, "BLOCK_N": 256}, num_warps=4, num_stages=3),
     ]
 
     def _make_kd_smem_pruner(*, is_dw: bool):
@@ -846,6 +858,9 @@ class _TritonTopKKDFunction(torch.autograd.Function):
             ctx.save_for_backward(
                 x, weight, topk_idx, targets, kl_mask, empty_f, empty_f, empty_f, empty_k, zero, zero
             )
+            ctx.x_dtype = x.dtype
+            ctx.w_dtype = weight.dtype
+            ctx.mm_dtype = _matmul_dtype(x, weight)
             ctx.temperature = float(temperature)
             ctx.alpha = float(alpha)
             ctx.ignore_index = int(ignore_index)
@@ -965,8 +980,11 @@ class _TritonTopKKDFunction(torch.autograd.Function):
                 ce_sum = torch.zeros((), dtype=torch.float32, device=device)
 
         ctx.save_for_backward(
-            x, weight, idx_c, targets, kl_mask, lse2_t, lse2_1, a_kl, b_kl, kl_denom, ce_denom
+            x_mm, w_mm, idx_c, targets, kl_mask, lse2_t, lse2_1, a_kl, b_kl, kl_denom, ce_denom
         )
+        ctx.x_dtype = x.dtype
+        ctx.w_dtype = weight.dtype
+        ctx.mm_dtype = mm_dtype
         ctx.temperature = float(temperature)
         ctx.alpha = float(alpha)
         ctx.ignore_index = int(ignore_index)
@@ -976,8 +994,8 @@ class _TritonTopKKDFunction(torch.autograd.Function):
     @staticmethod
     def backward(ctx, grad_kl: Optional[torch.Tensor], grad_ce: Optional[torch.Tensor]):
         (
-            x,
-            weight,
+            x_mm,
+            w_mm,
             idx_c,
             targets,
             kl_mask,
@@ -988,25 +1006,25 @@ class _TritonTopKKDFunction(torch.autograd.Function):
             kl_denom,
             ce_denom,
         ) = ctx.saved_tensors
+        x_dtype = ctx.x_dtype
+        w_dtype = ctx.w_dtype
+        mm_dtype = ctx.mm_dtype
         temperature = ctx.temperature
         alpha = ctx.alpha
         ignore_index = ctx.ignore_index
 
         needs_dx = bool(ctx.needs_input_grad[0])
         needs_dw = bool(ctx.needs_input_grad[1])
-        N, D = x.shape
-        V, _ = weight.shape
+        N, D = x_mm.shape
+        V, _ = w_mm.shape
         K = idx_c.shape[1]
 
         if N == 0 or V == 0 or (not needs_dx and not needs_dw) or (grad_kl is None and grad_ce is None):
-            dx = torch.zeros_like(x) if needs_dx else None
-            dw = torch.zeros_like(weight) if needs_dw else None
+            dx = torch.zeros((N, D), dtype=x_dtype, device=x_mm.device) if needs_dx else None
+            dw = torch.zeros((V, D), dtype=w_dtype, device=w_mm.device) if needs_dw else None
             return dx, dw, None, None, None, None, None, None, None, None, None, None, None
 
-        device = x.device
-        mm_dtype = _matmul_dtype(x, weight)
-        x_mm = (x if x.dtype == mm_dtype else x.to(mm_dtype)).contiguous()
-        w_mm = (weight if weight.dtype == mm_dtype else weight.to(mm_dtype)).contiguous()
+        device = x_mm.device
         is_temp_one = float(temperature) == 1.0
         inv_t = 1.0 / float(temperature)
         has_targets = targets is not None
@@ -1084,15 +1102,20 @@ class _TritonTopKKDFunction(torch.autograd.Function):
                     NEED_CE=need_ce,
                 )
                 # Sparse top-K contribution: sum_k b_kl_eff[n, k] * W[idx[n, k]]
+                # Chunked vectorized gather avoids 4*K Python-loop kernel launches & K passes over dx_fp32.
                 if need_kl and K > 0:
-                    for k in range(K):
-                        w_k = w_mm.index_select(0, idx_c[:, k]).float()
-                        dx_fp32.add_(b_kl_eff[:, k : k + 1] * w_k)
+                    sp_chunk = max(1, min(N, (16384 * 8) // max(1, K)))
+                    for s0 in range(0, N, sp_chunk):
+                        s1 = min(s0 + sp_chunk, N)
+                        w_sel = w_mm[idx_c[s0:s1]].float()  # [C, K, D]
+                        dx_fp32[s0:s1].add_(
+                            (b_kl_eff[s0:s1].unsqueeze(-1) * w_sel).sum(dim=1)
+                        )
                 # Sparse CE target contribution: -a_ce_eff[n] * W[target_n]
                 if need_ce and safe_t is not None:
                     w_t = w_mm.index_select(0, safe_t).float()
                     dx_fp32.sub_(a_ce_eff.unsqueeze(-1) * w_t)
-                dx = dx_fp32.to(x.dtype)
+                dx = dx_fp32.to(x_dtype)
 
             dw: Optional[torch.Tensor] = None
             if needs_dw:
@@ -1128,11 +1151,14 @@ class _TritonTopKKDFunction(torch.autograd.Function):
                 )
                 x_fp32 = x_mm.float()
                 if need_kl and K > 0:
-                    for k in range(K):
-                        dw_fp32.index_add_(0, idx_c[:, k], b_kl_eff[:, k : k + 1] * x_fp32)
+                    sp_chunk = max(1, min(N, (16384 * 8) // max(1, K)))
+                    for s0 in range(0, N, sp_chunk):
+                        s1 = min(s0 + sp_chunk, N)
+                        vals = (b_kl_eff[s0:s1].unsqueeze(-1) * x_fp32[s0:s1].unsqueeze(1)).reshape(-1, D)
+                        dw_fp32.index_add_(0, idx_c[s0:s1].reshape(-1), vals)
                 if need_ce and safe_t is not None:
                     dw_fp32.index_add_(0, safe_t, -(a_ce_eff.unsqueeze(-1) * x_fp32))
-                dw = dw_fp32.to(weight.dtype)
+                dw = dw_fp32.to(w_dtype)
 
         return dx, dw, None, None, None, None, None, None, None, None, None, None, None
 

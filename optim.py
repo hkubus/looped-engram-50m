@@ -398,6 +398,7 @@ def build_optimizer(
                 or name.endswith(".bias")
                 or "norm" in name
                 or "scales" in name
+                or "v_res_lambdas" in name
                 or _is_no_decay_embedding_or_bias(name)
             ):
                 no_decay_params.append(p)
@@ -484,6 +485,15 @@ def build_optimizer(
             name = _strip_orig_mod(raw_name)
             if name.startswith("engram_table."):
                 engram_table_params.append(p)
+            elif (
+                p.ndim < 2
+                or name.endswith(".bias")
+                or "norm" in name
+                or "scales" in name
+                or "v_res_lambdas" in name
+                or _is_no_decay_embedding_or_bias(name)
+            ):
+                adam_no_decay_params.append(p)
             elif p.ndim == 2 and not _is_embedding_or_non_muon_2d(name):
                 if id(p) in fused_splits_by_id:
                     s_dim, s_sizes = fused_splits_by_id[id(p)]
@@ -491,14 +501,6 @@ def build_optimizer(
                     if s_dim != 0:
                         muon_param_split_dims[len(muon_params)] = s_dim
                 muon_params.append(p)
-            elif (
-                p.ndim < 2
-                or name.endswith(".bias")
-                or "norm" in name
-                or "scales" in name
-                or _is_no_decay_embedding_or_bias(name)
-            ):
-                adam_no_decay_params.append(p)
             else:
                 adam_decay_params.append(p)
 
@@ -588,15 +590,16 @@ def _partition_saved_param_names(
             or name.endswith(".bias")
             or "norm" in name
             or "scales" in name
+            or "v_res_lambdas" in name
             or (not legacy_emb_decay and _is_no_decay_embedding_or_bias(name))
         )
         if is_muon:
             if name.startswith("engram_table."):
                 gname = "engram_tables"
-            elif tensor.ndim == 2 and not _is_embedding_or_non_muon_2d(name):
-                gname = "muon_2d"
             elif is_no_decay:
                 gname = "adamw_no_decay"
+            elif tensor.ndim == 2 and not _is_embedding_or_non_muon_2d(name):
+                gname = "muon_2d"
             else:
                 gname = "adamw_decay"
         else:

@@ -367,7 +367,7 @@ def test_extract_shards_resume_checks_teacher_id_and_zero_cpu_sync_in_hook(tmp_p
     args = etl.parse_args(["--data-path", str(shard_bin), "--out-dir", str(out_dir)])
     assert args.enforce_eager is False
     assert args.zstd_level == 1
-    assert args.max_pending == 8
+    assert args.max_pending == 2
     assert args.seq_len == 2048
     assert args.max_num_batched_tokens == 131072
 
@@ -655,8 +655,8 @@ def test_run_g4_and_run_extract_g4_scripts_flags_and_defaults():
 
     ext_text = (REPO_ROOT / "run_extract_g4.sh").read_text(encoding="utf-8")
     assert 'SEQ_LEN="${SEQ_LEN:-2048}"' in ext_text
-    assert 'MAX_BATCHED_TOKENS="${MAX_BATCHED_TOKENS:-131072}"' in ext_text
+    assert 'MAX_BATCHED_TOKENS="${MAX_BATCHED_TOKENS:-65536}"' in ext_text
     assert 'ZSTD_LEVEL="${ZSTD_LEVEL:-1}"' in ext_text
-    assert 'MAX_PENDING="${MAX_PENDING:-8}"' in ext_text
+    assert 'MAX_PENDING="${MAX_PENDING:-2}"' in ext_text
     assert "--no-enforce-eager" in ext_text
     assert "--force-include-gold" in ext_text
