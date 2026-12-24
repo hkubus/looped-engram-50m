@@ -146,7 +146,8 @@ def test_eval_mc_batched_vs_unbatched_exact_parity(variant: str):
                     -1, tgt[lo:].unsqueeze(-1)
                 ).squeeze(-1)
                 ref_raw = float(lp.sum().item())
-                ref_norm = ref_raw / max(1, len(ch))
+                ref_char_len = max(1, len(ch[1:] if ch.startswith(" ") else ch))
+                ref_norm = ref_raw / ref_char_len
                 assert abs(s_raw - ref_raw) < 1e-4
                 assert abs(s_norm - ref_norm) < 1e-4
 

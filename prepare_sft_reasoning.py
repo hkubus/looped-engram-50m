@@ -173,6 +173,97 @@ def format_metamath_row(
     return rec, think_toks, total_toks
 
 
+_ORCA_SELF_CHECK_RE = re.compile(
+    r"\b(?:check|verify|verifying|verification|confirm|sanity|double[\s-]?check)\b",
+    re.IGNORECASE,
+)
+_ORCA_FRAC_OR_RATIO_RE = re.compile(r"(?:\d\s*/\s*\d|\\frac\b|\d\s*:\s*\d|\bratio\b)", re.IGNORECASE)
+_ORCA_NUM_RE = re.compile(r"(?<!\w)[-+]?(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?(?!\w)")
+_ORCA_ANS_CLAUSE_RE = re.compile(
+    r"(?:final\s+answer|the\s+answer|answer|result|total)\s*(?:is|:)\s*([^\n.;]+)",
+    re.IGNORECASE,
+)
+
+
+def _extract_strict_orca_answer(raw_a: str) -> Optional[str]:
+    """Strictly validate and extract a single unambiguous numeric answer from Orca-Math.
+
+    Rejects ambiguous fractions, ratios, self-check/verification endings, and multi-number
+    concluding sentences where fragile last-number regexes would grab the wrong target.
+    """
+    text = (raw_a or "").strip()
+    if not text:
+        return None
+
+    # 1. Explicit `#### <answer>` line: must normalize cleanly to a single number.
+    hash_matches = re.findall(r"####\s*([^\n]+)", text)
+    if hash_matches:
+        cand = hash_matches[-1].strip()
+        if _ORCA_FRAC_OR_RATIO_RE.search(cand):
+            return None
+        return normalize_number(cand)
+
+    # 2. Explicit `\boxed{...}`: reject fractions/ratios and require clean numeric value.
+    if "\\boxed{" in text:
+        idx = text.rfind("\\boxed{")
+        start = idx + len("\\boxed{")
+        depth = 1
+        pos = start
+        while pos < len(text) and depth > 0:
+            if text[pos] == "{":
+                depth += 1
+            elif text[pos] == "}":
+                depth -= 1
+            pos += 1
+        if depth != 0:
+            return None
+        boxed = text[start : pos - 1].strip()
+        if _ORCA_FRAC_OR_RATIO_RE.search(boxed):
+            return None
+        return normalize_number(boxed)
+
+    # 3. Concluding non-empty line / sentence validation.
+    lines = [ln.strip() for ln in text.splitlines() if ln.strip()]
+    if not lines:
+        return None
+    last_line = lines[-1]
+    # Split on sentence-ending punctuation followed by whitespace (avoid splitting decimals).
+    sentences = [s.strip() for s in re.split(r"(?<=[.!?])\s+", last_line) if s.strip()]
+    last_sent = sentences[-1] if sentences else last_line
+
+    if _ORCA_SELF_CHECK_RE.search(last_sent) or _ORCA_SELF_CHECK_RE.search(last_line):
+        return None
+    if _ORCA_FRAC_OR_RATIO_RE.search(last_sent):
+        return None
+
+    # If the final sentence contains an equation (`=`), validate its RHS has a single number.
+    if "=" in last_sent:
+        rhs = last_sent.rsplit("=", 1)[1].strip()
+        if _ORCA_FRAC_OR_RATIO_RE.search(rhs):
+            return None
+        rhs_nums = _ORCA_NUM_RE.findall(rhs)
+        if len(rhs_nums) != 1:
+            return None
+        return normalize_number(rhs_nums[0])
+
+    # Explicit concluding clause (`the answer is 42`, `total: 15`) with a single number.
+    ans_clauses = _ORCA_ANS_CLAUSE_RE.findall(last_sent)
+    if ans_clauses:
+        clause = ans_clauses[-1].strip()
+        if _ORCA_FRAC_OR_RATIO_RE.search(clause):
+            return None
+        clause_nums = _ORCA_NUM_RE.findall(clause)
+        if len(clause_nums) != 1:
+            return None
+        return normalize_number(clause_nums[0])
+
+    # Otherwise, require an unambiguous single numeric value in the final sentence.
+    sent_nums = _ORCA_NUM_RE.findall(last_sent)
+    if len(sent_nums) != 1:
+        return None
+    return normalize_number(sent_nums[0])
+
+
 def format_orca_math_row(
     row: dict[str, Any],
     tokenizer,
@@ -193,7 +284,7 @@ def format_orca_math_row(
     if contamination_filter is not None and contamination_filter.is_contaminated(q):
         return None
 
-    ans = extract_numeric_answer(raw_a)
+    ans = _extract_strict_orca_answer(raw_a)
     if ans is None:
         return None
 
@@ -791,6 +882,67 @@ def _iter_smoltalk_subset(
             break
 
 
+def _round_robin_pool(
+    pool: list[tuple[Any, ...]],
+    cap: int,
+) -> Iterator[tuple[dict[str, Any], int, int]]:
+    """Interleave iterators while enforcing primary quotas before shortfall backfill.
+
+    Each entry is `(name, iterator)` or `(name, iterator, primary_quota)`.
+    Phase 1 round-robins across entries until each reaches its `primary_quota` (or exhausts).
+    Phase 2 backfills any remaining shortfall up to `cap` from iterators that still have
+    headroom beyond their primary quota.
+    """
+    if cap <= 0:
+        return
+    primary: list[list[Any]] = []
+    backfill: list[tuple[str, Iterator[tuple[dict[str, Any], int, int]]]] = []
+    for entry in pool:
+        if len(entry) == 2:
+            name, it = entry
+            quota: Optional[int] = None
+        else:
+            name, it, quota = entry[0], entry[1], entry[2]
+        if quota is not None and quota <= 0:
+            backfill.append((name, it))
+        else:
+            primary.append([name, it, quota, 0])
+
+    emitted = 0
+    idx = 0
+    while primary and emitted < cap:
+        pos = idx % len(primary)
+        slot = primary[pos]
+        name, it, quota, cnt = slot
+        try:
+            item = next(it)
+        except StopIteration:
+            primary.pop(pos)
+            continue
+        yield item
+        emitted += 1
+        cnt += 1
+        slot[3] = cnt
+        if quota is not None and cnt >= quota:
+            primary.pop(pos)
+            backfill.append((name, it))
+        else:
+            idx = pos + 1
+
+    b_idx = 0
+    while backfill and emitted < cap:
+        pos = b_idx % len(backfill)
+        _, it = backfill[pos]
+        try:
+            item = next(it)
+        except StopIteration:
+            backfill.pop(pos)
+            continue
+        yield item
+        emitted += 1
+        b_idx = pos + 1
+
+
 def build_sft_reasoning_dataset(
     out_path: Path,
     total_examples: int = 120_000,
@@ -906,6 +1058,7 @@ def build_sft_reasoning_dataset(
                     seed + 5,
                     contamination_filter=contamination_filter,
                 ),
+                q_synth,
             ),
             (
                 "gsm8k",
@@ -917,6 +1070,7 @@ def build_sft_reasoning_dataset(
                     seed + 1,
                     contamination_filter=contamination_filter,
                 ),
+                q_gsm8k,
             ),
             (
                 "svamp_train",
@@ -928,6 +1082,7 @@ def build_sft_reasoning_dataset(
                     seed + 6,
                     contamination_filter=contamination_filter,
                 ),
+                q_svamp,
             ),
             (
                 "sciq",
@@ -940,6 +1095,7 @@ def build_sft_reasoning_dataset(
                     num_options=sciq_num_options,
                     contamination_filter=contamination_filter,
                 ),
+                q_sciq,
             ),
             (
                 "metamath",
@@ -951,6 +1107,7 @@ def build_sft_reasoning_dataset(
                     seed + 3,
                     contamination_filter=contamination_filter,
                 ),
+                q_metamath,
             ),
             (
                 "orca_math",
@@ -962,6 +1119,7 @@ def build_sft_reasoning_dataset(
                     seed + 4,
                     contamination_filter=contamination_filter,
                 ),
+                q_orca,
             ),
         ]
 
@@ -977,6 +1135,7 @@ def build_sft_reasoning_dataset(
                     max_chat_assistant_tokens,
                     seed + 11,
                 ),
+                q_everyday,
             ),
             (
                 "smoltalk_constraints",
@@ -989,6 +1148,7 @@ def build_sft_reasoning_dataset(
                     max_chat_assistant_tokens,
                     seed + 12,
                 ),
+                q_constraints,
             ),
             (
                 "smoltalk_rewrite",
@@ -1001,6 +1161,7 @@ def build_sft_reasoning_dataset(
                     max_chat_assistant_tokens,
                     seed + 13,
                 ),
+                q_rewrite,
             ),
             (
                 "smoltalk_summarize",
@@ -1013,6 +1174,7 @@ def build_sft_reasoning_dataset(
                     max_chat_assistant_tokens,
                     seed + 14,
                 ),
+                q_summarize,
             ),
             (
                 "smoltalk_magpie",
@@ -1025,6 +1187,7 @@ def build_sft_reasoning_dataset(
                     max_chat_assistant_tokens,
                     seed + 15,
                 ),
+                q_magpie,
             ),
             (
                 "smoltalk_openhermes",
@@ -1037,26 +1200,9 @@ def build_sft_reasoning_dataset(
                     max_chat_assistant_tokens,
                     seed + 16,
                 ),
+                q_openhermes,
             ),
         ]
-
-    def _round_robin_pool(
-        pool: list[tuple[str, Iterator[tuple[dict[str, Any], int, int]]]],
-        cap: int,
-    ) -> Iterator[tuple[dict[str, Any], int, int]]:
-        active = list(pool)
-        emitted = 0
-        idx = 0
-        while active and emitted < cap:
-            name, it = active[idx % len(active)]
-            try:
-                item = next(it)
-            except StopIteration:
-                active.pop(idx % len(active))
-                continue
-            yield item
-            emitted += 1
-            idx += 1
 
     reason_stream = _round_robin_pool(reasoning_iters, target_reasoning)
     chat_stream = _round_robin_pool(chat_iters, target_chat)
@@ -1138,7 +1284,13 @@ def build_sft_reasoning_dataset(
             for line in buf:
                 f_out.write(line)
             buf.clear()
-        os.replace(tmp_path, out_path)
+        if total_written > 0:
+            os.replace(tmp_path, out_path)
+        else:
+            print(
+                f"[prepare_sft] WARNING: 0 examples written; preserving existing {out_path}",
+                flush=True,
+            )
     finally:
         if tmp_path.exists():
             try:

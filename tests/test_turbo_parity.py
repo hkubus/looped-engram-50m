@@ -1072,12 +1072,14 @@ def test_muon_sliced_projections_parity_and_unfused_resume(tmp_path: Path):
     # Build separate parameter mirrors for every logical matrix in muon_2d
     muon_group = next(g for g in opt_fused.param_groups if g.get("use_muon", False))
     splits_map = muon_group["param_splits"]
+    split_dims_map = muon_group.get("param_split_dims", {})
     assert len(splits_map) > 0
 
     unfused_params: list[nn.Parameter] = []
     for idx, p in enumerate(muon_group["params"]):
         if idx in splits_map:
-            for chunk in p.detach().split(splits_map[idx], dim=0):
+            s_dim = split_dims_map.get(idx, 0)
+            for chunk in p.detach().split(splits_map[idx], dim=s_dim):
                 unfused_params.append(nn.Parameter(chunk.clone()))
         else:
             unfused_params.append(nn.Parameter(p.detach().clone()))
@@ -1110,7 +1112,8 @@ def test_muon_sliced_projections_parity_and_unfused_resume(tmp_path: Path):
         for idx, p in enumerate(muon_group["params"]):
             assert p.grad is not None
             if idx in splits_map:
-                for g_chunk in p.grad.split(splits_map[idx], dim=0):
+                s_dim = split_dims_map.get(idx, 0)
+                for g_chunk in p.grad.split(splits_map[idx], dim=s_dim):
                     unfused_params[u_cursor].grad = g_chunk.clone()
                     u_cursor += 1
             else:
@@ -1123,9 +1126,10 @@ def test_muon_sliced_projections_parity_and_unfused_resume(tmp_path: Path):
     u_cursor = 0
     for idx, p in enumerate(muon_group["params"]):
         if idx in splits_map:
+            s_dim = split_dims_map.get(idx, 0)
             n_parts = len(splits_map[idx])
             reassembled = torch.cat(
-                [unfused_params[u_cursor + j].detach() for j in range(n_parts)], dim=0
+                [unfused_params[u_cursor + j].detach() for j in range(n_parts)], dim=s_dim
             )
             u_cursor += n_parts
             assert torch.allclose(p.detach(), reassembled, atol=1e-5, rtol=1e-5)

@@ -295,8 +295,13 @@ def _engram_table_forward_with_cache(
             c1 = c1.masked_fill(eot_m1, 0)
             c2 = c2.masked_fill(eot_m1 | eot_m2, 0)
             # Zero out EOT positions in saved history so next chunk doesn't bleed across EOT.
+            # When the chunk tail is EOT, also zero the preceding history slot so c2 does
+            # not bleed across EOT into position 0 of the next cached chunk.
             c_saved = c0.masked_fill(is_eot, 0)
-            cache.engram_canon_history = torch.cat((hist, c_saved), dim=1)[:, -2:].detach()
+            new_hist = torch.cat((hist, c_saved), dim=1)[:, -2:]
+            if T > 0:
+                new_hist = new_hist.masked_fill(is_eot[:, -1:].to(dtype=torch.bool), 0)
+            cache.engram_canon_history = new_hist.detach()
         else:
             cache.engram_canon_history = c_ext[:, -2:].detach()
     else:

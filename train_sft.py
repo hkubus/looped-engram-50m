@@ -635,7 +635,14 @@ def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
         "--variant",
         type=str,
         default="looped_engram_50m",
-        choices=["plain_50m", "looped_50m", "looped_engram_50m"],
+        choices=[
+            "plain_50m",
+            "looped_50m",
+            "looped_engram_50m",
+            "looped_engram_50m_v15",
+            "looped_engram_100m_v2b",
+            "looped_engram_100m_v2c",
+        ],
     )
     p.add_argument("--out-dir", type=str, default="runs/sft")
     p.add_argument("--seed", type=int, default=42)
@@ -914,16 +921,22 @@ def train_sft(
         if loop_max > prev_max_trained:
             # Warm-start newly unlocked loop conditioning slots from last trained slot
             # so Stage 3 doesn't inject untrained random noise vectors into a pretrained backbone.
-            with torch.no_grad():
-                src_idx = prev_max_trained - 1
-                for slot in range(prev_max_trained, min(loop_max, cfg.max_loops)):
-                    if hasattr(model, "loop_step_emb"):
-                        model.loop_step_emb.weight[slot].copy_(model.loop_step_emb.weight[src_idx])
-                    if hasattr(model, "loop_attn_scales"):
-                        model.loop_attn_scales[slot].copy_(model.loop_attn_scales[src_idx])
-                    if hasattr(model, "loop_ffn_scales"):
-                        model.loop_ffn_scales[slot].copy_(model.loop_ffn_scales[src_idx])
+            # Guard against v2 fourier_film models where loop_step_emb is None.
+            loop_step_emb = getattr(model, "loop_step_emb", None)
+            loop_attn_scales = getattr(model, "loop_attn_scales", None)
+            loop_ffn_scales = getattr(model, "loop_ffn_scales", None)
+            if prev_max_trained >= 1:
+                with torch.no_grad():
+                    src_idx = prev_max_trained - 1
+                    for slot in range(prev_max_trained, min(loop_max, cfg.max_loops)):
+                        if loop_step_emb is not None:
+                            loop_step_emb.weight[slot].copy_(loop_step_emb.weight[src_idx])
+                        if loop_attn_scales is not None:
+                            loop_attn_scales[slot].copy_(loop_attn_scales[src_idx])
+                        if loop_ffn_scales is not None:
+                            loop_ffn_scales[slot].copy_(loop_ffn_scales[src_idx])
             cfg.max_trained_loops = loop_max
+            model.cfg.max_trained_loops = loop_max
 
     model.set_grad_checkpointing(ckpt_mode)
     model.set_sdpa_backend(args.sdpa_backend)
@@ -940,6 +953,12 @@ def train_sft(
 
     if tokenizer is None:
         tokenizer = load_qwen_tokenizer(cfg.tokenizer_name)
+
+    if args.engram_lr_mult == 0.0:
+        engram_mod = getattr(model, "engram_table", None)
+        if engram_mod is not None:
+            for p in engram_mod.parameters():
+                p.requires_grad_(False)
 
     optimizer = build_optimizer(
         model,

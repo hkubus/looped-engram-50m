@@ -36,6 +36,7 @@ from typing import Any, Optional
 
 import torch
 import torch.nn as nn
+import torch.utils.checkpoint
 
 from config import (
     ModelConfig,
@@ -61,6 +62,7 @@ from reasoning_tasks import (
     RewardBreakdown,
     SYNTHETIC_TASK_FAMILIES,
     VerifiableExample,
+    analyze_think_format,
     generate_verifiable_example,
     score_grpo_response,
 )
@@ -435,13 +437,28 @@ def compute_completion_logprobs(
             h_comp = out.final_hidden[0, p_len - 1 : p_len - 1 + c_len, :]  # (C, d_emb)
             cs = max(1, int(logprob_chunk_size))
             chunks: list[torch.Tensor] = []
+
+            def _chunk_logp(h_slice: torch.Tensor, tgt_slice: torch.Tensor) -> torch.Tensor:
+                logits_c = raw_model._project_logits_from_emb(h_slice).float()
+                tgt_logits = logits_c.gather(-1, tgt_slice.unsqueeze(-1)).squeeze(-1)
+                lse = torch.logsumexp(logits_c, dim=-1)
+                return tgt_logits - lse
+
+            use_ckpt = torch.is_grad_enabled()
             for start in range(0, c_len, cs):
                 end = min(start + cs, c_len)
-                logits_c = raw_model._project_logits_from_emb(h_comp[start:end]).float()
-                tgt_c = y_comp[start:end]
-                tgt_logits = logits_c.gather(-1, tgt_c.unsqueeze(-1)).squeeze(-1)
-                lse = torch.logsumexp(logits_c, dim=-1)
-                chunks.append(tgt_logits - lse)
+                h_slice = h_comp[start:end]
+                tgt_slice = y_comp[start:end]
+                if use_ckpt:
+                    lp_c = torch.utils.checkpoint.checkpoint(
+                        _chunk_logp,
+                        h_slice,
+                        tgt_slice,
+                        use_reentrant=False,
+                    )
+                else:
+                    lp_c = _chunk_logp(h_slice, tgt_slice)
+                chunks.append(lp_c)
             return torch.cat(chunks, dim=0)
         else:
             kw = {"num_loops": num_loops} if (supports_loops and num_loops is not None) else {}
@@ -577,6 +594,14 @@ def build_frozen_ref_model(
 # ---------------------------------------------------------------------------
 
 
+def _count_think_bpe_tokens(tokenizer, text: str) -> int:
+    """Count exact BPE tokens inside `<think>...</think>` using the policy tokenizer."""
+    _, _, think_inner = analyze_think_format("gsm8k", text)
+    if not think_inner:
+        return 0
+    return len(tokenizer.encode(think_inner, add_special_tokens=False))
+
+
 @torch.no_grad()
 def evaluate_grpo_policy(
     model: nn.Module,
@@ -621,12 +646,14 @@ def evaluate_grpo_policy(
     for pr, comps in zip(eval_prompts, grouped):
         comp_ids = comps[0]
         text = tokenizer.decode(comp_ids, skip_special_tokens=False)
+        think_toks = _count_think_bpe_tokens(tokenizer, text)
         rb = score_grpo_response(
             pr.eval_task,
             text,
             pr.target,
             options=pr.options,
             response_token_count=len(comp_ids),
+            think_token_count=think_toks,
             soft_think_tokens=soft_think_tokens,
             max_think_tokens=max_think_tokens,
         )
@@ -664,7 +691,14 @@ def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
         "--variant",
         type=str,
         default="looped_engram_50m",
-        choices=["plain_50m", "looped_50m", "looped_engram_50m"],
+        choices=[
+            "plain_50m",
+            "looped_50m",
+            "looped_engram_50m",
+            "looped_engram_50m_v15",
+            "looped_engram_100m_v2b",
+            "looped_engram_100m_v2c",
+        ],
     )
     p.add_argument("--out-dir", type=str, default="runs/grpo")
     p.add_argument("--seed", type=int, default=42)
@@ -914,6 +948,12 @@ def train_grpo(
                 share_engram=(args.engram_lr_mult == 0.0 and ref_device == device),
             )
 
+    if args.engram_lr_mult == 0.0:
+        engram_mod = getattr(model, "engram_table", None)
+        if engram_mod is not None:
+            for p in engram_mod.parameters():
+                p.requires_grad_(False)
+
     optimizer = build_optimizer(
         model,
         optimizer_name=args.optimizer,
@@ -1049,12 +1089,14 @@ def train_grpo(
             for comp_ids in comps:
                 step_comp_tokens += len(comp_ids)
                 text = tokenizer.decode(comp_ids, skip_special_tokens=False)
+                think_toks = _count_think_bpe_tokens(tokenizer, text)
                 rb = score_grpo_response(
                     pr.eval_task,
                     text,
                     pr.target,
                     options=pr.options,
                     response_token_count=len(comp_ids),
+                    think_token_count=think_toks,
                     format_bonus=args.format_bonus,
                     soft_think_tokens=args.soft_think_tokens,
                     max_think_tokens=args.max_think_tokens,

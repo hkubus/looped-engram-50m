@@ -1791,6 +1791,102 @@ class _LogitManifestTracker:
             raise
 
 
+class _AsyncUploadWorker:
+    """Dedicated background upload thread with retry+backoff so network blips never stall/crash extraction."""
+
+    def __init__(
+        self,
+        cmd: str,
+        delete_after: bool,
+        manifest_tracker: _LogitManifestTracker,
+        max_retries: int = 4,
+        base_delay: float = 2.0,
+    ) -> None:
+        self._cmd = cmd
+        self._delete_after = delete_after
+        self._manifest = manifest_tracker
+        self._max_retries = max(1, int(max_retries))
+        self._base_delay = float(base_delay)
+        self._q: queue.Queue[Optional[tuple[Path, Path]]] = queue.Queue()
+        self._failed_uploads: list[tuple[Path, str]] = []
+        self._thread: Optional[threading.Thread] = None
+        if self._cmd:
+            self._thread = threading.Thread(
+                target=self._worker, name="logit-shard-uploader", daemon=True
+            )
+            self._thread.start()
+
+    def _run_with_retry(self, target: Path, delete_after: bool) -> None:
+        last_err: Optional[BaseException] = None
+        for attempt in range(self._max_retries):
+            try:
+                _run_upload_hook(self._cmd, target, delete_after_upload=delete_after)
+                return
+            except BaseException as err:
+                last_err = err
+                if attempt + 1 < self._max_retries:
+                    delay = min(30.0, self._base_delay * (2 ** attempt))
+                    print(
+                        f"[extract-upload] retry {attempt + 1}/{self._max_retries - 1} for {target.name} "
+                        f"in {delay:.1f}s ({err})",
+                        flush=True,
+                    )
+                    time.sleep(delay)
+        assert last_err is not None
+        raise last_err
+
+    def _worker(self) -> None:
+        while True:
+            item = self._q.get()
+            if item is None:
+                self._q.task_done()
+                return
+            shard_path, manifest_path = item
+            try:
+                self._run_with_retry(shard_path, delete_after=self._delete_after)
+                self._manifest.mark_uploaded(shard_path, True)
+            except BaseException as err:
+                self._manifest.mark_uploaded(shard_path, False)
+                self._failed_uploads.append((shard_path, str(err)))
+                print(
+                    f"[extract-upload] WARNING: failed to upload {shard_path.name} after "
+                    f"{self._max_retries} attempts ({err}); marked uploaded=false in manifest.json "
+                    f"for --resume retry",
+                    flush=True,
+                )
+            else:
+                try:
+                    self._run_with_retry(manifest_path, delete_after=False)
+                except BaseException as err:
+                    self._failed_uploads.append((manifest_path, str(err)))
+                    print(
+                        f"[extract-upload] WARNING: shard {shard_path.name} uploaded and marked "
+                        f"uploaded=true, but failed to upload {manifest_path.name} after "
+                        f"{self._max_retries} attempts ({err})",
+                        flush=True,
+                    )
+            finally:
+                self._q.task_done()
+
+    def submit(self, shard_path: Path, manifest_path: Path) -> None:
+        if not self._cmd:
+            return
+        self._q.put((shard_path, manifest_path))
+
+    def close(self) -> None:
+        if self._thread is not None:
+            self._q.put(None)
+            self._q.join()
+            self._thread.join(timeout=60.0)
+            self._thread = None
+
+    def __enter__(self) -> "_AsyncUploadWorker":
+        return self
+
+    def __exit__(self, *exc_info: Any) -> None:
+        self.close()
+
+
 class _InputShardPrefetcher:
     """Background prefetcher overlapping `.bin` / `.bin.zst` decompression with GPU extraction."""
 
@@ -1967,91 +2063,6 @@ def extract_shards(
         has_logz=eff_logz,
         logz_temperature=logz_temperature,
     )
-
-    class _AsyncUploadWorker:
-        """Dedicated background upload thread with retry+backoff so network blips never stall/crash extraction."""
-
-        def __init__(
-            self,
-            cmd: str,
-            delete_after: bool,
-            manifest_tracker: _LogitManifestTracker,
-            max_retries: int = 4,
-            base_delay: float = 2.0,
-        ) -> None:
-            self._cmd = cmd
-            self._delete_after = delete_after
-            self._manifest = manifest_tracker
-            self._max_retries = max(1, int(max_retries))
-            self._base_delay = float(base_delay)
-            self._q: queue.Queue[Optional[tuple[Path, Path]]] = queue.Queue()
-            self._failed_uploads: list[tuple[Path, str]] = []
-            self._thread: Optional[threading.Thread] = None
-            if self._cmd:
-                self._thread = threading.Thread(
-                    target=self._worker, name="logit-shard-uploader", daemon=True
-                )
-                self._thread.start()
-
-        def _run_with_retry(self, target: Path, delete_after: bool) -> None:
-            last_err: Optional[BaseException] = None
-            for attempt in range(self._max_retries):
-                try:
-                    _run_upload_hook(self._cmd, target, delete_after_upload=delete_after)
-                    return
-                except BaseException as err:
-                    last_err = err
-                    if attempt + 1 < self._max_retries:
-                        delay = min(30.0, self._base_delay * (2 ** attempt))
-                        print(
-                            f"[extract-upload] retry {attempt + 1}/{self._max_retries - 1} for {target.name} "
-                            f"in {delay:.1f}s ({err})",
-                            flush=True,
-                        )
-                        time.sleep(delay)
-            assert last_err is not None
-            raise last_err
-
-        def _worker(self) -> None:
-            while True:
-                item = self._q.get()
-                if item is None:
-                    self._q.task_done()
-                    return
-                shard_path, manifest_path = item
-                try:
-                    self._run_with_retry(shard_path, delete_after=self._delete_after)
-                    self._manifest.mark_uploaded(shard_path, True)
-                    self._run_with_retry(manifest_path, delete_after=False)
-                except BaseException as err:
-                    self._manifest.mark_uploaded(shard_path, False)
-                    self._failed_uploads.append((shard_path, str(err)))
-                    print(
-                        f"[extract-upload] WARNING: failed to upload {shard_path.name} after "
-                        f"{self._max_retries} attempts ({err}); marked uploaded=false in manifest.json "
-                        f"for --resume retry",
-                        flush=True,
-                    )
-                finally:
-                    self._q.task_done()
-
-        def submit(self, shard_path: Path, manifest_path: Path) -> None:
-            if not self._cmd:
-                return
-            self._q.put((shard_path, manifest_path))
-
-        def close(self) -> None:
-            if self._thread is not None:
-                self._q.put(None)
-                self._q.join()
-                self._thread.join(timeout=60.0)
-                self._thread = None
-
-        def __enter__(self) -> "_AsyncUploadWorker":
-            return self
-
-        def __exit__(self, *exc_info: Any) -> None:
-            self.close()
 
     writer_ref: list[Optional[AsyncLogitShardWriter]] = [None]
     shard_trunc_meta: dict[Path, tuple[bool, int]] = {}

@@ -93,6 +93,40 @@ class VerifiableExample:
 _NORM_WS_RE = re.compile(r"\s+")
 _NORM_PUNCT_RE = re.compile(r"[^a-z0-9\s]")
 
+_TASK_PROMPT_PREFIXES = (
+    re.compile(
+        r"^\s*Evaluate the following boolean expression\.\s*"
+        r"Respond with True or False on the last line\.\s*",
+        re.IGNORECASE,
+    ),
+)
+_TASK_PROMPT_SUFFIXES = (
+    re.compile(
+        r"\s*Provide the final numeric answer on the last line after '#### '\.?\s*$",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"\s*Respond with Yes or No on the last line\.?\s*$",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"\s*Respond with only the correct option letter,\s*e\.g\.\s*\(A\),\s*\(B\),\s*or\s*\(C\),\s*on the last line\.?\s*$",
+        re.IGNORECASE,
+    ),
+)
+
+
+def strip_task_prompt_wrapper(text: str) -> str:
+    """Strip `eval_reasoning.format_task_prompt` instruction prefix/suffix wrappers."""
+    s = (text or "").strip()
+    if not s:
+        return ""
+    for pat in _TASK_PROMPT_PREFIXES:
+        s = pat.sub("", s)
+    for pat in _TASK_PROMPT_SUFFIXES:
+        s = pat.sub("", s)
+    return s.strip()
+
 
 def normalize_for_contamination(text: str) -> str:
     """Lowercase, strip punctuation, and collapse whitespace for contamination checks."""
@@ -108,7 +142,7 @@ def _word_shingles(norm_text: str, n: int = 8) -> set[str]:
 
 
 class ContaminationFilter:
-    """Exact + n-gram shingle contamination guard against eval test sets."""
+    """Exact + n-gram shingle + short-item contamination guard against eval test sets."""
 
     def __init__(
         self,
@@ -120,22 +154,37 @@ class ContaminationFilter:
         self._exact_hashes: set[str] = set()
         self._shingle_to_docs: dict[str, list[int]] = {}
         self._doc_shingle_counts: list[int] = []
+        # Normalized short eval texts (< ngram_size words) for word-boundary substring fallback.
+        self._short_eval_norms: dict[str, int] = {}
         self.num_eval_items = 0
 
-    def add_eval_text(self, text: str) -> None:
-        norm = normalize_for_contamination(text)
+    def _index_normalized(self, norm: str) -> bool:
         if not norm:
-            return
+            return False
         h = hashlib.sha256(norm.encode("utf-8")).hexdigest()
         if h in self._exact_hashes:
-            return
+            return False
         self._exact_hashes.add(h)
+        words = norm.split()
+        if len(words) < self.ngram_size:
+            self._short_eval_norms[norm] = len(words)
         shingles = _word_shingles(norm, self.ngram_size)
         doc_id = len(self._doc_shingle_counts)
         self._doc_shingle_counts.append(len(shingles))
         for sh in shingles:
             self._shingle_to_docs.setdefault(sh, []).append(doc_id)
-        self.num_eval_items += 1
+        return True
+
+    def add_eval_text(self, text: str) -> None:
+        raw_norm = normalize_for_contamination(text)
+        stripped_norm = normalize_for_contamination(strip_task_prompt_wrapper(text))
+        added_any = False
+        if raw_norm:
+            added_any = self._index_normalized(raw_norm) or added_any
+        if stripped_norm and stripped_norm != raw_norm:
+            added_any = self._index_normalized(stripped_norm) or added_any
+        if added_any:
+            self.num_eval_items += 1
 
     def add_eval_texts(self, texts: Iterable[str]) -> int:
         before = self.num_eval_items
@@ -157,22 +206,51 @@ class ContaminationFilter:
             if not isinstance(rows, list):
                 continue
             for row in rows:
-                if isinstance(row, dict) and row.get("prompt"):
-                    before = self.num_eval_items
-                    self.add_eval_text(str(row["prompt"]))
-                    added += self.num_eval_items - before
+                if not isinstance(row, dict):
+                    continue
+                candidates: list[str] = []
+                if row.get("prompt"):
+                    candidates.append(str(row["prompt"]))
+                if row.get("question"):
+                    candidates.append(str(row["question"]))
+                if not candidates:
+                    continue
+                added_row = False
+                for cand in candidates:
+                    raw_norm = normalize_for_contamination(cand)
+                    stripped_norm = normalize_for_contamination(strip_task_prompt_wrapper(cand))
+                    if raw_norm:
+                        added_row = self._index_normalized(raw_norm) or added_row
+                    if stripped_norm and stripped_norm != raw_norm:
+                        added_row = self._index_normalized(stripped_norm) or added_row
+                if added_row:
+                    self.num_eval_items += 1
+                    added += 1
         return added
 
-    def is_contaminated(self, text: str) -> bool:
-        """Return True if `text` exactly matches or heavily overlaps any eval prompt."""
-        if self.num_eval_items == 0:
-            return False
-        norm = normalize_for_contamination(text)
+    def _is_norm_contaminated(self, norm: str) -> bool:
         if not norm:
             return False
         h = hashlib.sha256(norm.encode("utf-8")).hexdigest()
         if h in self._exact_hashes:
             return True
+        q_words = norm.split()
+        q_len = len(q_words)
+        # Fallback for short (< ngram_size words) eval prompts such as bbh_bool or short math:
+        # check word-boundary containment when the short eval prompt accounts for a meaningful
+        # fraction of the query (catches wrapped/prefixed variants without false-positiving
+        # on unrelated longer problems).
+        if self._short_eval_norms and q_len > 0:
+            padded_q = f" {norm} "
+            for short_norm, short_len in self._short_eval_norms.items():
+                if short_len < 3:
+                    continue
+                if short_len <= q_len:
+                    if (short_len / float(q_len)) >= 0.25 and f" {short_norm} " in padded_q:
+                        return True
+                elif q_len >= 4 and (q_len / float(short_len)) >= 0.75:
+                    if f" {norm} " in f" {short_norm} ":
+                        return True
         shingles = _word_shingles(norm, self.ngram_size)
         if not shingles:
             return False
@@ -189,6 +267,18 @@ class ContaminationFilter:
             denom = max(1, min(n_q, self._doc_shingle_counts[did]))
             if (cnt / denom) >= self.overlap_threshold:
                 return True
+        return False
+
+    def is_contaminated(self, text: str) -> bool:
+        """Return True if `text` exactly matches or heavily overlaps any eval prompt."""
+        if self.num_eval_items == 0:
+            return False
+        norm = normalize_for_contamination(text)
+        if self._is_norm_contaminated(norm):
+            return True
+        stripped_norm = normalize_for_contamination(strip_task_prompt_wrapper(text))
+        if stripped_norm and stripped_norm != norm:
+            return self._is_norm_contaminated(stripped_norm)
         return False
 
 
@@ -916,6 +1006,10 @@ class RewardBreakdown:
     total_tokens: int
 
 
+_CHAR_SINGLE_REPEAT_RE = re.compile(r"(.)\1{23,}")
+_CHAR_SUBSTR_REPEAT_RE = re.compile(r"(.{2,80}?)\1{4,}")
+
+
 def detect_repetition_loop(
     text: str,
     ngram_size: int = 8,
@@ -923,9 +1017,17 @@ def detect_repetition_loop(
     min_words_for_ratio: int = 60,
     min_unique_ngram_ratio: float = 0.35,
 ) -> bool:
-    """Detect degenerate n-gram or line repetition loops inside a generated response."""
+    """Detect degenerate n-gram, line, or character/substring repetition loops."""
     if not text:
         return False
+    # 0. Character-level / repeated-substring loop check (catches single-line / no-space loops
+    #    that otherwise bypass word-based n-gram checks)
+    if _CHAR_SINGLE_REPEAT_RE.search(text):
+        return True
+    for m in _CHAR_SUBSTR_REPEAT_RE.finditer(text):
+        if len(m.group(0)) >= 30 and m.group(1).strip():
+            return True
+
     # 1. Identical non-trivial line repeated >= 4 times
     lines = [ln.strip() for ln in text.splitlines() if len(ln.strip()) >= 16]
     if lines:
@@ -933,9 +1035,19 @@ def detect_repetition_loop(
         if top_line_cnt >= 4:
             return True
 
-    # 2. Word n-gram repetition check (8-grams repeated >= 5 times catches stuck loops
-    #    without false-positiving on legitimate 8-10 step navigation/state-tracking traces)
+    # 2. Long single-token (no-space) character n-gram repetition check
     words = re.findall(r"\S+", text.lower())
+    for tok in words:
+        if len(tok) >= 64:
+            c_ngrams = [tok[i : i + 8] for i in range(len(tok) - 7)]
+            c_counts = Counter(c_ngrams)
+            if c_counts.most_common(1)[0][1] >= max_ngram_repeats:
+                return True
+            if (len(c_counts) / max(1, len(c_ngrams))) < min_unique_ngram_ratio:
+                return True
+
+    # 3. Word n-gram repetition check (8-grams repeated >= 5 times catches stuck loops
+    #    without false-positiving on legitimate 8-10 step navigation/state-tracking traces)
     if len(words) < ngram_size * 2:
         return False
     ngrams = [tuple(words[i : i + ngram_size]) for i in range(len(words) - ngram_size + 1)]
@@ -943,7 +1055,7 @@ def detect_repetition_loop(
     if counts.most_common(1)[0][1] >= max_ngram_repeats:
         return True
 
-    # 3. Low unique n-gram diversity on longer responses (catches subtle multi-sentence cycles)
+    # 4. Low unique n-gram diversity on longer responses (catches subtle multi-sentence cycles)
     if len(words) >= min_words_for_ratio:
         uniq_ratio = len(counts) / max(1, len(ngrams))
         if uniq_ratio < min_unique_ngram_ratio:
@@ -977,7 +1089,8 @@ def analyze_think_format(eval_task: str, response: str) -> tuple[bool, bool, str
         return False, False, think_inner
 
     if eval_task in ("gsm8k", "svamp"):
-        fmt_ok = bool(_FINAL_HASH_NUM_RE.search(tail))
+        hash_matches = re.findall(r"####\s*([^\n]+)", tail)
+        fmt_ok = bool(hash_matches) and (normalize_number(hash_matches[-1].strip()) is not None)
     elif eval_task == "bbh_bool":
         fmt_ok = tail.splitlines()[-1].strip().rstrip(".") in ("True", "False")
     elif eval_task == "bbh_nav":
