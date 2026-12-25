@@ -1,0 +1,1497 @@
+#!/usr/bin/env python3
+"""Interactive terminal REPL and minimal web UI for chatting with Kairo-50M checkpoints.
+
+Supports SFT, GRPO, KD, and Stage 1 checkpoints saved by this repo (`ckpt_final.pt`,
+`ckpt_step_*.pt`, etc.), auto-detecting `ModelConfig`, handling bf16/fp16/fp32 and
+CUDA/CPU placement, and optionally offloading Engram lookup tables to CPU when VRAM
+is tight.
+
+Uses `LoopedKVCache` for fast token-by-token autoregressive streaming with temperature,
+top-p, top-k, repetition penalty, stop tokens (`<|im_end|>`, `<|endoftext|>`, EOS),
+and live `<think>...</think>` styling or collapsible web blocks.
+"""
+
+from __future__ import annotations
+
+import argparse
+import functools
+import inspect
+import json
+import os
+import pickle
+import signal
+import sys
+import threading
+import time
+import warnings
+from contextlib import nullcontext
+from dataclasses import dataclass, field
+from http import HTTPStatus
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from typing import Any, Callable, Iterator, Optional
+
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+
+from config import (
+    ModelConfig,
+    QWEN_EOT_TOKEN_ID,
+    QWEN_IM_END_TOKEN_ID,
+    QWEN_IM_START_TOKEN_ID,
+)
+import model as model_mod
+from model import LoopedKVCache, build_model, count_parameters
+from tokenizer_utils import load_qwen_tokenizer
+
+
+ANSI_RESET = "\033[0m"
+ANSI_DIM = "\033[2m"
+ANSI_CYAN = "\033[36m"
+ANSI_GREEN = "\033[32m"
+ANSI_YELLOW = "\033[33m"
+ANSI_RED = "\033[31m"
+ANSI_BOLD = "\033[1m"
+ANSI_THINK = "\033[2;3m"  # dim + italic
+
+
+# ---------------------------------------------------------------------------
+# Checkpoint loading & placement
+# ---------------------------------------------------------------------------
+
+
+def _safe_torch_load(path: Path | str, map_location: Any = "cpu") -> Any:
+    """Load a PyTorch checkpoint preferring weights_only=True with legacy fallback."""
+    try:
+        return torch.load(path, map_location=map_location, weights_only=True)
+    except (pickle.UnpicklingError, RuntimeError) as exc:
+        warnings.warn(
+            f"weights_only=True torch.load failed for {path} ({exc}); "
+            "falling back to weights_only=False for legacy checkpoint compatibility.",
+            RuntimeWarning,
+            stacklevel=2,
+        )
+        return torch.load(path, map_location=map_location, weights_only=False)
+
+
+def _strip_state_dict_prefixes(state_dict: dict[str, torch.Tensor]) -> dict[str, torch.Tensor]:
+    """Strip common DataParallel/torch.compile wrapper prefixes from state dict keys."""
+    cleaned: dict[str, torch.Tensor] = {}
+    for k, v in state_dict.items():
+        nk = k
+        while nk.startswith(("_orig_mod.", "module.")):
+            if nk.startswith("_orig_mod."):
+                nk = nk[len("_orig_mod.") :]
+            else:
+                nk = nk[len("module.") :]
+        cleaned[nk] = v
+    return cleaned
+
+
+def resolve_device(device_arg: str = "auto") -> torch.device:
+    arg = (device_arg or "auto").strip().lower()
+    if arg == "auto":
+        return torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    if arg.startswith("cuda") and not torch.cuda.is_available():
+        warnings.warn("CUDA requested but not available; falling back to CPU.", RuntimeWarning)
+        return torch.device("cpu")
+    return torch.device(arg)
+
+
+def resolve_dtype(dtype_arg: str, device: torch.device) -> torch.dtype:
+    arg = (dtype_arg or "auto").strip().lower()
+    if arg == "auto":
+        if device.type == "cuda":
+            if torch.cuda.is_bf16_supported():
+                return torch.bfloat16
+            return torch.float16
+        return torch.float32
+    mapping = {
+        "bf16": torch.bfloat16,
+        "bfloat16": torch.bfloat16,
+        "fp16": torch.float16,
+        "float16": torch.float16,
+        "fp32": torch.float32,
+        "float32": torch.float32,
+    }
+    if arg not in mapping:
+        raise ValueError(f"Unsupported --dtype {dtype_arg!r}. Use auto, bf16, fp16, or fp32.")
+    dt = mapping[arg]
+    if device.type == "cpu" and dt == torch.float16:
+        warnings.warn("fp16 on CPU is slow/unsupported for some ops; using fp32.", RuntimeWarning)
+        return torch.float32
+    return dt
+
+
+def _estimate_engram_table_bytes(model: nn.Module) -> int:
+    eng = getattr(model, "engram_table", None)
+    if eng is None:
+        return 0
+    total = 0
+    for p in eng.parameters():
+        total += p.numel() * p.element_size()
+    for b in eng.buffers():
+        total += b.numel() * b.element_size()
+    return total
+
+
+def _install_engram_cpu_offload_hook() -> None:
+    """Wrap model._engram_table_forward_with_cache once so CPU-resident Engram tables work with CUDA inputs."""
+    if getattr(model_mod, "_chat_engram_offload_wrapped", False):
+        return
+    orig_fn = model_mod._engram_table_forward_with_cache
+
+    def _wrapped(table, input_ids: torch.Tensor, cache=None, eot_token_id=None):
+        tbl_dev = table.table.weight.device
+        inp_dev = input_ids.device
+        if tbl_dev == inp_dev:
+            return orig_fn(table, input_ids, cache=cache, eot_token_id=eot_token_id)
+        # Keep hash buffers & canon_table on CPU alongside table.weight; move only small token IDs.
+        ids_cpu = input_ids.to(device=tbl_dev, non_blocking=False)
+        saved_hist = None
+        if cache is not None and cache.engram_canon_history is not None:
+            saved_hist = cache.engram_canon_history
+            if saved_hist.device != tbl_dev:
+                cache.engram_canon_history = saved_hist.to(device=tbl_dev)
+        out_cpu = orig_fn(table, ids_cpu, cache=cache, eot_token_id=eot_token_id)
+        return out_cpu.to(device=inp_dev, non_blocking=False)
+
+    model_mod._engram_table_forward_with_cache = _wrapped
+    model_mod._chat_engram_offload_wrapped = True
+
+
+def _move_model_with_engram_placement(
+    model: nn.Module,
+    device: torch.device,
+    dtype: torch.dtype,
+    engram_device_arg: str = "auto",
+) -> str:
+    """Place backbone on `device`/`dtype` and Engram table on GPU or CPU.
+
+    Returns the effective engram placement string (`"gpu"`, `"cpu"`, or `"none"`).
+    """
+    eng = getattr(model, "engram_table", None)
+    if eng is None:
+        model.to(device=device, dtype=dtype)
+        return "none"
+
+    mode = (engram_device_arg or "auto").strip().lower()
+    if device.type == "cpu":
+        model.to(device=device, dtype=dtype)
+        return "cpu"
+
+    if mode == "auto":
+        # Cast model first on CPU so estimated size reflects target dtype.
+        eng_bytes = sum(p.numel() * dtype.itemsize for p in eng.parameters())
+        try:
+            free_bytes, _ = torch.cuda.mem_get_info(device)
+        except Exception:
+            free_bytes = 0
+        # Keep >= 1.5 GiB headroom for KV cache, activations, and CUDA context.
+        keep_on_gpu = free_bytes >= eng_bytes + int(1.5 * (1024**3))
+        eff_eng = "gpu" if keep_on_gpu else "cpu"
+    elif mode in ("gpu", "cuda"):
+        eff_eng = "gpu"
+    elif mode == "cpu":
+        eff_eng = "cpu"
+    else:
+        raise ValueError(f"Unsupported --engram-device {engram_device_arg!r}. Use auto, gpu, or cpu.")
+
+    if eff_eng == "gpu":
+        model.to(device=device, dtype=dtype)
+        return "gpu"
+
+    # Offload only EngramTable to CPU; move backbone + gates to GPU.
+    model.to(device=device, dtype=dtype)
+    eng.to(device=torch.device("cpu"))
+    # Keep table weights in fp32 on CPU for fast/accurate embedding gather on x86.
+    if hasattr(eng, "table") and eng.table.weight.dtype == torch.float16:
+        eng.table.to(dtype=torch.float32)
+    if getattr(eng, "table_1gram", None) is not None and eng.table_1gram.weight.dtype == torch.float16:
+        eng.table_1gram.to(dtype=torch.float32)
+    _install_engram_cpu_offload_hook()
+    return "cpu"
+
+
+def load_checkpoint(
+    ckpt_path: Path | str,
+    device_arg: str = "auto",
+    dtype_arg: str = "auto",
+    engram_device_arg: str = "auto",
+    *,
+    strict: bool = True,
+) -> tuple[nn.Module, ModelConfig, dict[str, Any]]:
+    """Load a Kairo-50M checkpoint (SFT/GRPO/KD/Stage1) and return (model, cfg, info)."""
+    path = Path(ckpt_path)
+    if not path.is_file():
+        raise FileNotFoundError(f"Checkpoint not found: {path}")
+
+    device = resolve_device(device_arg)
+    dtype = resolve_dtype(dtype_arg, device)
+
+    payload = _safe_torch_load(path, map_location="cpu")
+    if not isinstance(payload, dict) or "config" not in payload:
+        raise ValueError(
+            f"Checkpoint {path} is missing a 'config' dictionary required to rebuild the model."
+        )
+    if "model_state_dict" not in payload:
+        raise ValueError(f"Checkpoint {path} is missing 'model_state_dict'.")
+
+    cfg = ModelConfig.from_dict(payload["config"])
+    model = build_model(cfg, load_canon_from_tokenizer=False)
+    state_dict = _strip_state_dict_prefixes(payload["model_state_dict"])
+    model.load_state_dict(state_dict, strict=strict)
+
+    engram_placement = _move_model_with_engram_placement(
+        model, device=device, dtype=dtype, engram_device_arg=engram_device_arg
+    )
+    model.eval()
+
+    param_counts = count_parameters(model)
+    step = payload.get("step")
+    info = {
+        "checkpoint": str(path),
+        "variant": cfg.variant,
+        "step": step,
+        "device": str(device),
+        "dtype": str(dtype).replace("torch.", ""),
+        "engram_device": engram_placement,
+        "engram_table_mb": round(_estimate_engram_table_bytes(model) / (1024**2), 1),
+        "is_looped": bool(cfg.is_looped),
+        "default_loops": int(cfg.default_num_loops) if cfg.is_looped else 1,
+        "max_loops": int(cfg.max_loops) if cfg.is_looped else 1,
+        "max_seq_len": int(cfg.max_seq_len),
+        "vocab_size": int(cfg.vocab_size),
+        "params": param_counts,
+    }
+    return model, cfg, info
+
+
+# ---------------------------------------------------------------------------
+# Prompt formatting & special tokens
+# ---------------------------------------------------------------------------
+
+
+def resolve_special_id(tokenizer, token_str: str, fallback: int) -> int:
+    tid = tokenizer.convert_tokens_to_ids(token_str)
+    unk_id = getattr(tokenizer, "unk_token_id", None)
+    if isinstance(tid, int) and tid >= 0 and (unk_id is None or tid != unk_id):
+        return int(tid)
+    return int(fallback)
+
+
+def get_stop_token_ids(tokenizer, raw: bool = False) -> set[int]:
+    stops: set[int] = set()
+    eos = getattr(tokenizer, "eos_token_id", None)
+    if eos is not None:
+        if isinstance(eos, int):
+            stops.add(int(eos))
+        else:
+            stops.update(int(x) for x in eos)
+    if not raw:
+        stops.add(resolve_special_id(tokenizer, "<|im_end|>", QWEN_IM_END_TOKEN_ID))
+        stops.add(resolve_special_id(tokenizer, "<|endoftext|>", QWEN_EOT_TOKEN_ID))
+    return stops
+
+
+def format_chat_prompt_ids(
+    tokenizer,
+    messages: list[dict[str, str]],
+    *,
+    raw: bool = False,
+    system_prompt: Optional[str] = None,
+    max_prompt_len: Optional[int] = None,
+) -> list[int]:
+    """Format conversation history into exact Qwen ChatML token IDs matching `train_sft.py`.
+
+    In ChatML mode (`raw=False`):
+      `<|im_start|>role\\ncontent<|im_end|>\\n...<|im_start|>assistant\\n`
+    In raw mode (`raw=True`):
+      Encodes the latest user message directly with no ChatML wrappers.
+
+    When `max_prompt_len` is given and exceeded, drops oldest non-system turn pairs
+    first, then middle-truncates the remaining user body while keeping ChatML headers.
+    """
+    if raw:
+        if not messages:
+            return []
+        last_user = ""
+        for msg in reversed(messages):
+            if msg.get("role") == "user":
+                last_user = str(msg.get("content", ""))
+                break
+        if not last_user:
+            last_user = str(messages[-1].get("content", ""))
+        ids = tokenizer.encode(last_user, add_special_tokens=False)
+        if max_prompt_len is not None and len(ids) > max_prompt_len:
+            ids = ids[-max_prompt_len:]
+        return ids
+
+    im_start = resolve_special_id(tokenizer, "<|im_start|>", QWEN_IM_START_TOKEN_ID)
+    im_end = resolve_special_id(tokenizer, "<|im_end|>", QWEN_IM_END_TOKEN_ID)
+    nl_ids = tokenizer.encode("\n", add_special_tokens=False)
+
+    conv: list[dict[str, str]] = []
+    if system_prompt and system_prompt.strip():
+        if not messages or messages[0].get("role") != "system":
+            conv.append({"role": "system", "content": system_prompt.strip()})
+    for m in messages:
+        role = str(m.get("role", "user")).strip().lower().replace("\n", " ")
+        content = str(m.get("content", ""))
+        if role:
+            conv.append({"role": role, "content": content})
+
+    def _encode_turn(role: str, content: str) -> list[int]:
+        header = [im_start] + tokenizer.encode(f"{role}\n", add_special_tokens=False)
+        body = tokenizer.encode(content, add_special_tokens=False)
+        # Prevent special-token injection inside user/assistant text from splitting turns.
+        if im_start in body or im_end in body:
+            body = [t for t in body if t != im_start and t != im_end]
+        return header + body + [im_end] + nl_ids
+
+    assistant_prefix = [im_start] + tokenizer.encode("assistant\n", add_special_tokens=False)
+
+    if max_prompt_len is None:
+        ids: list[int] = []
+        for m in conv:
+            ids.extend(_encode_turn(m["role"], m["content"]))
+        ids.extend(assistant_prefix)
+        return ids
+
+    # Build with oldest non-system history dropped first when over budget.
+    has_sys = bool(conv and conv[0]["role"] == "system")
+    sys_turn = _encode_turn(conv[0]["role"], conv[0]["content"]) if has_sys else []
+    rest = conv[1:] if has_sys else conv
+    encoded_rest = [_encode_turn(m["role"], m["content"]) for m in rest]
+
+    while len(encoded_rest) > 1:
+        total = len(sys_turn) + sum(len(t) for t in encoded_rest) + len(assistant_prefix)
+        if total <= max_prompt_len:
+            break
+        encoded_rest.pop(0)
+
+    full = sys_turn + [tok for t in encoded_rest for tok in t] + assistant_prefix
+    if len(full) <= max_prompt_len:
+        return full
+
+    # Even the single last turn exceeds budget: keep system + headers + tail of user body.
+    if encoded_rest and rest:
+        last_role = rest[-1]["role"]
+        header = [im_start] + tokenizer.encode(f"{last_role}\n", add_special_tokens=False)
+        body = tokenizer.encode(rest[-1]["content"], add_special_tokens=False)
+        if im_start in body or im_end in body:
+            body = [t for t in body if t != im_start and t != im_end]
+        closing = [im_end] + nl_ids + assistant_prefix
+        overhead = len(sys_turn) + len(header) + len(closing)
+        budget = max_prompt_len - overhead
+        if budget > 0:
+            head_n = budget // 2
+            tail_n = budget - head_n
+            trunc_body = (body[:head_n] + body[-tail_n:]) if tail_n > 0 else body[:head_n]
+            return sys_turn + header + trunc_body + closing
+    return full[-max_prompt_len:]
+
+
+# ---------------------------------------------------------------------------
+# Sampling & streaming generation
+# ---------------------------------------------------------------------------
+
+
+@dataclass
+class GenerationConfig:
+    temperature: float = 0.7
+    top_p: float = 0.9
+    top_k: int = 50
+    repetition_penalty: float = 1.1
+    max_new_tokens: int = 512
+    num_loops: Optional[int] = None
+    raw: bool = False
+    stop_ids: set[int] = field(default_factory=set)
+
+
+@dataclass
+class GenerationStats:
+    tokens: int
+    seconds: float
+    tok_per_sec: float
+    num_loops: int
+    stop_reason: str
+
+
+def sample_next_token(
+    logits: torch.Tensor,
+    *,
+    generated_ids: Optional[list[int]] = None,
+    temperature: float = 0.7,
+    top_p: float = 0.9,
+    top_k: int = 50,
+    repetition_penalty: float = 1.0,
+) -> int:
+    """Sample a single token ID from 1D logits with repetition penalty, top-k, and top-p."""
+    scores = logits.float().clone()
+    if repetition_penalty is not None and repetition_penalty != 1.0 and generated_ids:
+        seen = torch.tensor(sorted(set(generated_ids)), dtype=torch.long, device=scores.device)
+        seen = seen[(seen >= 0) & (seen < scores.shape[-1])]
+        if seen.numel() > 0:
+            vals = scores[seen]
+            scores[seen] = torch.where(
+                vals > 0, vals / repetition_penalty, vals * repetition_penalty
+            )
+
+    if temperature is None or temperature <= 0.0:
+        return int(torch.argmax(scores).item())
+
+    scores = scores / float(temperature)
+
+    if top_k is not None and top_k > 0 and top_k < scores.shape[-1]:
+        kth_vals, _ = torch.topk(scores, int(top_k))
+        min_val = kth_vals[-1]
+        scores = scores.masked_fill(scores < min_val, float("-inf"))
+
+    if top_p is not None and 0.0 < top_p < 1.0:
+        sorted_scores, sorted_idx = torch.sort(scores, descending=True)
+        probs = F.softmax(sorted_scores, dim=-1)
+        cum_probs = torch.cumsum(probs, dim=-1)
+        # Keep at least the highest-probability token.
+        remove_mask = cum_probs > float(top_p)
+        remove_mask[1:] = remove_mask[:-1].clone()
+        remove_mask[0] = False
+        sorted_scores = sorted_scores.masked_fill(remove_mask, float("-inf"))
+        scores = torch.full_like(scores, float("-inf"))
+        scores.scatter_(0, sorted_idx, sorted_scores)
+
+    probs = F.softmax(scores, dim=-1)
+    if not torch.isfinite(probs).any() or probs.sum() <= 0:
+        return int(torch.argmax(logits).item())
+    return int(torch.multinomial(probs, num_samples=1).item())
+
+
+def _make_autocast_ctx(device: torch.device, dtype: torch.dtype):
+    if device.type == "cuda" and dtype in (torch.bfloat16, torch.float16):
+        return functools.partial(torch.amp.autocast, device_type="cuda", dtype=dtype)
+    return nullcontext
+
+
+class IncrementalDecoder:
+    """Decode BPE token IDs incrementally without splitting multi-byte UTF-8 sequences."""
+
+    def __init__(self, tokenizer) -> None:
+        self.tokenizer = tokenizer
+        self.ids: list[int] = []
+        self.emitted: str = ""
+
+    def push(self, token_id: int) -> str:
+        self.ids.append(int(token_id))
+        decoded = self.tokenizer.decode(self.ids, skip_special_tokens=False)
+        # Hold back trailing replacement char while a multi-byte UTF-8 sequence completes.
+        if decoded.endswith("\ufffd"):
+            return ""
+        if decoded.startswith(self.emitted):
+            delta = decoded[len(self.emitted) :]
+            self.emitted = decoded
+            return delta
+        # Fallback if decode normalized earlier prefix.
+        delta = decoded[min(len(self.emitted), len(decoded)) :]
+        self.emitted = decoded
+        return delta
+
+    def flush(self) -> str:
+        decoded = self.tokenizer.decode(self.ids, skip_special_tokens=False)
+        if len(decoded) > len(self.emitted):
+            delta = decoded[len(self.emitted) :]
+            self.emitted = decoded
+            return delta
+        return ""
+
+
+class ThinkStreamParser:
+    """Split a live text stream into `("think", text)` and `("text", text)` chunks."""
+
+    OPEN_TAG = "<think>"
+    CLOSE_TAG = "</think>"
+
+    def __init__(self) -> None:
+        self.in_think: bool = False
+        self.buf: str = ""
+
+    def _longest_partial_tag_suffix(self, text: str, tag: str) -> int:
+        low = text.lower()
+        max_len = min(len(tag) - 1, len(low))
+        for n in range(max_len, 0, -1):
+            if tag.startswith(low[-n:]):
+                return n
+        return 0
+
+    def push(self, chunk: str) -> list[tuple[str, str]]:
+        if not chunk:
+            return []
+        self.buf += chunk
+        out: list[tuple[str, str]] = []
+        while self.buf:
+            tag = self.CLOSE_TAG if self.in_think else self.OPEN_TAG
+            low = self.buf.lower()
+            idx = low.find(tag)
+            if idx != -1:
+                if idx > 0:
+                    out.append(("think" if self.in_think else "text", self.buf[:idx]))
+                self.buf = self.buf[idx + len(tag) :]
+                self.in_think = not self.in_think
+                continue
+            hold = self._longest_partial_tag_suffix(self.buf, tag)
+            emit_len = len(self.buf) - hold
+            if emit_len > 0:
+                out.append(("think" if self.in_think else "text", self.buf[:emit_len]))
+                self.buf = self.buf[emit_len:]
+            break
+        return out
+
+    def flush(self) -> list[tuple[str, str]]:
+        if not self.buf:
+            return []
+        kind = "think" if self.in_think else "text"
+        text = self.buf
+        self.buf = ""
+        return [(kind, text)]
+
+
+@torch.no_grad()
+def stream_generate(
+    model: nn.Module,
+    tokenizer,
+    prompt_ids: list[int],
+    gen_cfg: GenerationConfig,
+    cfg: ModelConfig,
+    device: torch.device,
+    dtype: torch.dtype,
+    *,
+    cancel_event: Optional[threading.Event] = None,
+    on_stats: Optional[Callable[[GenerationStats], None]] = None,
+) -> Iterator[str]:
+    """Stream generated text deltas token-by-token using `LoopedKVCache`.
+
+    Calls `on_stats(GenerationStats)` once generation finishes (normal stop, max tokens,
+    or cancel).
+    """
+    if not prompt_ids:
+        raise ValueError("prompt_ids must be non-empty")
+
+    max_seq_len = int(cfg.max_seq_len)
+    if len(prompt_ids) >= max_seq_len:
+        prompt_ids = prompt_ids[-(max_seq_len - 1) :]
+    avail = max(1, max_seq_len - len(prompt_ids))
+    max_steps = min(max(1, int(gen_cfg.max_new_tokens)), avail)
+
+    stop_ids = set(gen_cfg.stop_ids) if gen_cfg.stop_ids else get_stop_token_ids(
+        tokenizer, raw=gen_cfg.raw
+    )
+    eff_loops = (
+        int(gen_cfg.num_loops)
+        if gen_cfg.num_loops is not None and cfg.is_looped
+        else (int(cfg.default_num_loops) if cfg.is_looped else 1)
+    )
+    call_loops: Optional[int] = eff_loops if cfg.is_looped else None
+
+    fwd_params = inspect.signature(model.forward).parameters
+    supports_kv_cache = ("use_cache" in fwd_params) and ("past_key_values" in fwd_params)
+    supports_final_hidden = (
+        ("return_logits" in fwd_params)
+        and ("return_final_hidden" in fwd_params)
+        and callable(getattr(model, "_project_logits_from_emb", None))
+    )
+
+    past_key_values = LoopedKVCache(max_seq_len=max_seq_len) if supports_kv_cache else None
+    step_input = torch.tensor([prompt_ids], dtype=torch.long, device=device)
+    full_seq = step_input
+
+    autocast_ctx = _make_autocast_ctx(device, dtype)
+    decoder = IncrementalDecoder(tokenizer)
+    generated_ids: list[int] = []
+    stop_reason = "length"
+    t0 = time.perf_counter()
+
+    for _ in range(max_steps):
+        if cancel_event is not None and cancel_event.is_set():
+            stop_reason = "cancelled"
+            break
+
+        with autocast_ctx():
+            if supports_kv_cache and supports_final_hidden:
+                out = model(
+                    step_input,
+                    num_loops=call_loops,
+                    return_logits=False,
+                    return_final_hidden=True,
+                    past_key_values=past_key_values,
+                    use_cache=True,
+                )
+                past_key_values = getattr(out, "past_key_values", past_key_values)
+                next_logits = model._project_logits_from_emb(
+                    out.final_hidden[:, -1:, :]
+                ).squeeze(0).squeeze(0)
+            elif supports_kv_cache:
+                out = model(
+                    step_input,
+                    num_loops=call_loops,
+                    past_key_values=past_key_values,
+                    use_cache=True,
+                )
+                past_key_values = getattr(out, "past_key_values", past_key_values)
+                next_logits = out.logits[0, -1, :]
+            elif supports_final_hidden:
+                out = model(
+                    full_seq,
+                    num_loops=call_loops,
+                    return_logits=False,
+                    return_final_hidden=True,
+                )
+                next_logits = model._project_logits_from_emb(
+                    out.final_hidden[:, -1:, :]
+                ).squeeze(0).squeeze(0)
+            else:
+                out = model(full_seq, num_loops=call_loops)
+                next_logits = out.logits[0, -1, :]
+
+        tok = sample_next_token(
+            next_logits,
+            generated_ids=generated_ids,
+            temperature=gen_cfg.temperature,
+            top_p=gen_cfg.top_p,
+            top_k=gen_cfg.top_k,
+            repetition_penalty=gen_cfg.repetition_penalty,
+        )
+
+        if tok in stop_ids:
+            stop_reason = "stop"
+            break
+
+        generated_ids.append(tok)
+        delta = decoder.push(tok)
+        if delta:
+            yield delta
+
+        next_tok_t = torch.tensor([[tok]], dtype=torch.long, device=device)
+        if supports_kv_cache and past_key_values is not None:
+            step_input = next_tok_t
+        else:
+            full_seq = torch.cat([full_seq, next_tok_t], dim=1)
+            step_input = full_seq
+
+    tail = decoder.flush()
+    if tail:
+        yield tail
+
+    dt = max(1e-6, time.perf_counter() - t0)
+    n_tok = len(generated_ids)
+    stats = GenerationStats(
+        tokens=n_tok,
+        seconds=round(dt, 3),
+        tok_per_sec=round(n_tok / dt, 1),
+        num_loops=eff_loops,
+        stop_reason=stop_reason,
+    )
+    if on_stats is not None:
+        on_stats(stats)
+
+
+# ---------------------------------------------------------------------------
+# Terminal REPL
+# ---------------------------------------------------------------------------
+
+
+@dataclass
+class ReplState:
+    messages: list[dict[str, str]] = field(default_factory=list)
+    loops: int = 4
+    max_loops: int = 8
+    is_looped: bool = True
+    temperature: float = 0.7
+    top_p: float = 0.9
+    top_k: int = 50
+    rep_penalty: float = 1.1
+    max_new_tokens: int = 512
+    show_think: bool = True
+    raw: bool = False
+    system_prompt: Optional[str] = None
+
+
+def handle_slash_command(line: str, state: ReplState) -> tuple[bool, str, bool]:
+    """Process a REPL slash command.
+
+    Returns `(handled, message, should_quit)`.
+    """
+    stripped = line.strip()
+    if not stripped.startswith("/"):
+        return False, "", False
+
+    parts = stripped.split(maxsplit=1)
+    cmd = parts[0].lower()
+    arg = parts[1].strip() if len(parts) > 1 else ""
+
+    if cmd in ("/quit", "/exit"):
+        return True, "bye.", True
+
+    if cmd == "/reset":
+        state.messages.clear()
+        return True, "history cleared.", False
+
+    if cmd == "/loops":
+        if not arg:
+            return True, f"loops={state.loops} (max {state.max_loops})", False
+        if not state.is_looped:
+            return True, "model is not looped; /loops has no effect.", False
+        try:
+            n = int(arg)
+        except ValueError:
+            return True, f"invalid loop count: {arg!r} (expected integer 1..{state.max_loops})", False
+        if n < 1 or n > state.max_loops:
+            return True, f"loop count {n} out of range 1..{state.max_loops}", False
+        state.loops = n
+        return True, f"loops set to {n}", False
+
+    if cmd == "/temp":
+        if not arg:
+            return True, f"temp={state.temperature}", False
+        try:
+            val = float(arg)
+        except ValueError:
+            return True, f"invalid temperature: {arg!r} (expected float >= 0)", False
+        if val < 0.0:
+            return True, "temperature must be >= 0 (0 = greedy).", False
+        state.temperature = val
+        return True, f"temperature set to {val}", False
+
+    if cmd == "/think":
+        low = arg.lower()
+        if not low:
+            return True, f"think={'on' if state.show_think else 'off'}", False
+        if low in ("on", "true", "1", "show"):
+            state.show_think = True
+            return True, "think display on", False
+        if low in ("off", "false", "0", "hide"):
+            state.show_think = False
+            return True, "think display off", False
+        return True, f"invalid /think value: {arg!r} (use on|off)", False
+
+    if cmd == "/raw":
+        low = arg.lower()
+        if not low:
+            return True, f"raw={'on' if state.raw else 'off'}", False
+        if low in ("on", "true", "1"):
+            state.raw = True
+            return True, "raw prompt mode on", False
+        if low in ("off", "false", "0"):
+            state.raw = False
+            return True, "raw prompt mode off", False
+        return True, f"invalid /raw value: {arg!r} (use on|off)", False
+
+    if cmd == "/help":
+        return (
+            True,
+            "commands: /reset, /loops N, /temp X, /think on|off, /raw on|off, /quit",
+            False,
+        )
+
+    return True, f"unknown command: {cmd} (try /help)", False
+
+
+def _color(text: str, code: str, use_color: bool) -> str:
+    return f"{code}{text}{ANSI_RESET}" if use_color else text
+
+
+def run_repl(
+    model: nn.Module,
+    tokenizer,
+    cfg: ModelConfig,
+    info: dict[str, Any],
+    state: ReplState,
+    *,
+    use_color: bool = True,
+) -> None:
+    device = torch.device(info["device"])
+    dtype = getattr(torch, info["dtype"])
+    p_total = info["params"]["total_params"] / 1e6
+    p_bb = info["params"]["backbone_params"] / 1e6
+    step_str = f" step={info['step']}" if info.get("step") is not None else ""
+    banner = (
+        f"kairo-50m chat | {info['variant']}{step_str} | "
+        f"{p_bb:.1f}M backbone ({p_total:.1f}M total) | "
+        f"{info['device']} {info['dtype']} engram={info['engram_device']} | "
+        f"loops={state.loops}/{state.max_loops} temp={state.temperature}"
+    )
+    print(_color(banner, ANSI_BOLD, use_color))
+    print(_color("type /help for commands, /quit to exit.", ANSI_DIM, use_color))
+
+    while True:
+        try:
+            prompt_label = _color("\nyou> ", ANSI_GREEN + ANSI_BOLD, use_color)
+            user_text = input(prompt_label)
+        except (EOFError, KeyboardInterrupt):
+            print()
+            break
+
+        if not user_text.strip():
+            continue
+
+        handled, msg, should_quit = handle_slash_command(user_text, state)
+        if handled:
+            if msg:
+                print(_color(msg, ANSI_YELLOW, use_color))
+            if should_quit:
+                break
+            continue
+
+        state.messages.append({"role": "user", "content": user_text})
+        max_prompt_len = max(1, cfg.max_seq_len - min(state.max_new_tokens, cfg.max_seq_len // 2))
+        prompt_ids = format_chat_prompt_ids(
+            tokenizer,
+            state.messages,
+            raw=state.raw,
+            system_prompt=state.system_prompt,
+            max_prompt_len=max_prompt_len,
+        )
+        gen_cfg = GenerationConfig(
+            temperature=state.temperature,
+            top_p=state.top_p,
+            top_k=state.top_k,
+            repetition_penalty=state.rep_penalty,
+            max_new_tokens=state.max_new_tokens,
+            num_loops=state.loops if state.is_looped else None,
+            raw=state.raw,
+            stop_ids=get_stop_token_ids(tokenizer, raw=state.raw),
+        )
+
+        cancel_event = threading.Event()
+        prev_sigint = signal.getsignal(signal.SIGINT)
+
+        def _on_sigint(_sig, _frame):
+            cancel_event.set()
+
+        signal.signal(signal.SIGINT, _on_sigint)
+        print(_color("kairo> ", ANSI_CYAN + ANSI_BOLD, use_color), end="", flush=True)
+
+        full_reply_parts: list[str] = []
+        parser = ThinkStreamParser()
+        stats_holder: list[GenerationStats] = []
+        suppressed_think_notice = False
+
+        try:
+            for chunk in stream_generate(
+                model,
+                tokenizer,
+                prompt_ids,
+                gen_cfg,
+                cfg,
+                device,
+                dtype,
+                cancel_event=cancel_event,
+                on_stats=stats_holder.append,
+            ):
+                full_reply_parts.append(chunk)
+                for kind, seg in parser.push(chunk):
+                    if kind == "think":
+                        if state.show_think:
+                            print(_color(seg, ANSI_THINK, use_color), end="", flush=True)
+                        elif not suppressed_think_notice:
+                            print(_color("[thinking hidden] ", ANSI_DIM, use_color), end="", flush=True)
+                            suppressed_think_notice = True
+                    else:
+                        print(seg, end="", flush=True)
+
+            for kind, seg in parser.flush():
+                if kind == "think":
+                    if state.show_think:
+                        print(_color(seg, ANSI_THINK, use_color), end="", flush=True)
+                else:
+                    print(seg, end="", flush=True)
+        finally:
+            signal.signal(signal.SIGINT, prev_sigint)
+
+        print()
+        reply_text = "".join(full_reply_parts)
+        if not state.raw and reply_text:
+            state.messages.append({"role": "assistant", "content": reply_text})
+        elif state.raw:
+            state.messages.clear()
+
+        if stats_holder:
+            st = stats_holder[0]
+            stat_line = (
+                f"[{st.tokens} tok | {st.seconds:.2f}s | {st.tok_per_sec:.1f} tok/s "
+                f"| loops={st.num_loops} | {st.stop_reason}]"
+            )
+            print(_color(stat_line, ANSI_DIM, use_color))
+
+
+# ---------------------------------------------------------------------------
+# Minimal dark-mode SSE web server (stdlib only)
+# ---------------------------------------------------------------------------
+
+
+WEB_HTML = r"""<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Kairo-50M Chat</title>
+<style>
+  :root {
+    color-scheme: dark;
+    --bg: #0f1115;
+    --panel: #161a22;
+    --border: #262c38;
+    --text: #e6e9ef;
+    --muted: #8b93a7;
+    --accent: #6ea8fe;
+    --user-bg: #1f2a3d;
+    --bot-bg: #161a22;
+    --think-bg: #11151c;
+  }
+  * { box-sizing: border-box; }
+  html, body { height: 100%; margin: 0; background: var(--bg); color: var(--text); font: 15px/1.5 -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; }
+  body { display: flex; flex-direction: column; }
+  header {
+    display: flex; flex-wrap: wrap; gap: 10px 14px; align-items: center; justify-content: space-between;
+    padding: 10px 16px; background: var(--panel); border-bottom: 1px solid var(--border);
+  }
+  .brand { font-weight: 600; font-size: 15px; }
+  .meta { color: var(--muted); font-size: 12px; margin-left: 8px; }
+  .controls { display: flex; flex-wrap: wrap; gap: 10px; align-items: center; font-size: 13px; color: var(--muted); }
+  .controls label { display: flex; align-items: center; gap: 5px; }
+  .controls input[type="number"] {
+    width: 64px; background: var(--bg); color: var(--text); border: 1px solid var(--border);
+    border-radius: 6px; padding: 3px 6px; font-size: 13px;
+  }
+  button {
+    background: var(--bg); color: var(--text); border: 1px solid var(--border);
+    border-radius: 6px; padding: 5px 10px; font-size: 13px; cursor: pointer;
+  }
+  button:hover { border-color: var(--accent); }
+  button.primary { background: #1e3a5f; border-color: #2f5e99; color: #dbeafe; }
+  button:disabled { opacity: 0.5; cursor: not-allowed; }
+  main { flex: 1; overflow-y: auto; padding: 18px 16px; display: flex; flex-direction: column; gap: 12px; max-width: 860px; width: 100%; margin: 0 auto; }
+  .msg { padding: 10px 14px; border-radius: 10px; border: 1px solid var(--border); white-space: pre-wrap; word-wrap: break-word; }
+  .msg.user { background: var(--user-bg); align-self: flex-end; max-width: 85%; }
+  .msg.assistant { background: var(--bot-bg); align-self: flex-start; max-width: 92%; width: 100%; }
+  details.think {
+    margin-bottom: 8px; background: var(--think-bg); border: 1px solid var(--border);
+    border-radius: 8px; padding: 6px 10px; color: var(--muted); font-size: 13px;
+  }
+  details.think summary { cursor: pointer; user-select: none; color: #9aa5b8; font-weight: 500; }
+  details.think .think-body { margin-top: 6px; white-space: pre-wrap; font-style: italic; }
+  .stats { margin-top: 6px; font-size: 11px; color: var(--muted); }
+  footer {
+    border-top: 1px solid var(--border); background: var(--panel); padding: 10px 16px;
+  }
+  form { max-width: 860px; margin: 0 auto; display: flex; gap: 8px; align-items: flex-end; }
+  textarea {
+    flex: 1; min-height: 44px; max-height: 180px; resize: vertical;
+    background: var(--bg); color: var(--text); border: 1px solid var(--border);
+    border-radius: 8px; padding: 10px 12px; font: inherit;
+  }
+  textarea:focus { outline: none; border-color: var(--accent); }
+</style>
+</head>
+<body>
+<header>
+  <div>
+    <span class="brand">Kairo-50M</span>
+    <span class="meta" id="model-meta">loading...</span>
+  </div>
+  <div class="controls">
+    <label>loops <input id="loops" type="number" min="1" max="8" value="4"></label>
+    <label>temp <input id="temp" type="number" min="0" max="2" step="0.05" value="0.7"></label>
+    <label>max <input id="max_tokens" type="number" min="16" max="2048" step="32" value="512"></label>
+    <label><input id="raw" type="checkbox"> raw</label>
+    <button id="stop-btn" type="button" disabled>stop</button>
+    <button id="reset-btn" type="button">reset</button>
+  </div>
+</header>
+<main id="chat"></main>
+<footer>
+  <form id="form">
+    <textarea id="input" placeholder="message Kairo-50M (Enter to send, Shift+Enter for newline)"></textarea>
+    <button id="send-btn" class="primary" type="submit">send</button>
+  </form>
+</footer>
+<script>
+const chatEl = document.getElementById('chat');
+const formEl = document.getElementById('form');
+const inputEl = document.getElementById('input');
+const sendBtn = document.getElementById('send-btn');
+const stopBtn = document.getElementById('stop-btn');
+const resetBtn = document.getElementById('reset-btn');
+const loopsEl = document.getElementById('loops');
+const tempEl = document.getElementById('temp');
+const maxEl = document.getElementById('max_tokens');
+const rawEl = document.getElementById('raw');
+const metaEl = document.getElementById('model-meta');
+
+let history = [];
+let controller = null;
+
+async function loadInfo() {
+  try {
+    const r = await fetch('/api/info');
+    const info = await r.json();
+    metaEl.textContent = `${info.variant} · ${info.device} ${info.dtype} · engram=${info.engram_device}`;
+    loopsEl.max = info.max_loops;
+    loopsEl.value = info.default_loops;
+    if (info.defaults) {
+      tempEl.value = info.defaults.temperature;
+      maxEl.value = info.defaults.max_new_tokens;
+    }
+  } catch (e) {
+    metaEl.textContent = 'failed to load model info';
+  }
+}
+
+function addUserMsg(text) {
+  const el = document.createElement('div');
+  el.className = 'msg user';
+  el.textContent = text;
+  chatEl.appendChild(el);
+  chatEl.scrollTop = chatEl.scrollHeight;
+}
+
+function createAssistantMsg() {
+  const el = document.createElement('div');
+  el.className = 'msg assistant';
+  const body = document.createElement('div');
+  const stats = document.createElement('div');
+  stats.className = 'stats';
+  el.appendChild(body);
+  el.appendChild(stats);
+  chatEl.appendChild(el);
+  chatEl.scrollTop = chatEl.scrollHeight;
+  return { el, body, stats };
+}
+
+function renderAssistantContent(body, text) {
+  const openTag = '<think>';
+  const closeTag = '</think>';
+  body.innerHTML = '';
+  let pos = 0;
+  while (pos < text.length) {
+    const openIdx = text.toLowerCase().indexOf(openTag, pos);
+    if (openIdx === -1) {
+      const span = document.createElement('span');
+      span.textContent = text.slice(pos);
+      body.appendChild(span);
+      break;
+    }
+    if (openIdx > pos) {
+      const span = document.createElement('span');
+      span.textContent = text.slice(pos, openIdx);
+      body.appendChild(span);
+    }
+    const closeIdx = text.toLowerCase().indexOf(closeTag, openIdx + openTag.length);
+    const details = document.createElement('details');
+    details.className = 'think';
+    const summary = document.createElement('summary');
+    const tb = document.createElement('div');
+    tb.className = 'think-body';
+    if (closeIdx === -1) {
+      summary.textContent = 'thinking...';
+      details.open = true;
+      tb.textContent = text.slice(openIdx + openTag.length);
+      details.appendChild(summary);
+      details.appendChild(tb);
+      body.appendChild(details);
+      break;
+    } else {
+      summary.textContent = 'thought';
+      tb.textContent = text.slice(openIdx + openTag.length, closeIdx).trim();
+      details.appendChild(summary);
+      details.appendChild(tb);
+      body.appendChild(details);
+      pos = closeIdx + closeTag.length;
+    }
+  }
+}
+
+inputEl.addEventListener('keydown', (e) => {
+  if (e.key === 'Enter' && !e.shiftKey) {
+    e.preventDefault();
+    formEl.requestSubmit();
+  }
+});
+
+stopBtn.addEventListener('click', () => {
+  if (controller) controller.abort();
+});
+
+resetBtn.addEventListener('click', async () => {
+  if (controller) controller.abort();
+  history = [];
+  chatEl.innerHTML = '';
+  await fetch('/api/reset', { method: 'POST' });
+});
+
+formEl.addEventListener('submit', async (e) => {
+  e.preventDefault();
+  const text = inputEl.value.trim();
+  if (!text || controller) return;
+  inputEl.value = '';
+  addUserMsg(text);
+  const raw = rawEl.checked;
+  const reqMessages = raw ? [{ role: 'user', content: text }] : [...history, { role: 'user', content: text }];
+  if (!raw) history.push({ role: 'user', content: text });
+
+  const ui = createAssistantMsg();
+  controller = new AbortController();
+  sendBtn.disabled = true;
+  stopBtn.disabled = false;
+  let fullText = '';
+
+  try {
+    const resp = await fetch('/api/chat', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      signal: controller.signal,
+      body: JSON.stringify({
+        messages: reqMessages,
+        loops: parseInt(loopsEl.value, 10) || undefined,
+        temperature: parseFloat(tempEl.value),
+        max_new_tokens: parseInt(maxEl.value, 10) || 512,
+        raw,
+      }),
+    });
+    if (!resp.ok) {
+      ui.body.textContent = `error: HTTP ${resp.status}`;
+      return;
+    }
+    const reader = resp.body.getReader();
+    const dec = new TextDecoder();
+    let buf = '';
+    while (true) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      buf += dec.decode(value, { stream: true });
+      const parts = buf.split('\n\n');
+      buf = parts.pop() || '';
+      for (const block of parts) {
+        for (const line of block.split('\n')) {
+          if (!line.startsWith('data: ')) continue;
+          const ev = JSON.parse(line.slice(6));
+          if (ev.type === 'token') {
+            fullText += ev.text;
+            renderAssistantContent(ui.body, fullText);
+            chatEl.scrollTop = chatEl.scrollHeight;
+          } else if (ev.type === 'stats') {
+            ui.stats.textContent = `${ev.tokens} tok · ${ev.seconds.toFixed(2)}s · ${ev.tok_per_sec.toFixed(1)} tok/s · loops=${ev.num_loops} · ${ev.stop_reason}`;
+          } else if (ev.type === 'error') {
+            ui.stats.textContent = `error: ${ev.error}`;
+          }
+        }
+      }
+    }
+    if (!raw && fullText) history.push({ role: 'assistant', content: fullText });
+  } catch (err) {
+    if (err.name === 'AbortError') {
+      ui.stats.textContent = 'stopped';
+    } else {
+      ui.stats.textContent = `error: ${err.message}`;
+    }
+  } finally {
+    controller = null;
+    sendBtn.disabled = false;
+    stopBtn.disabled = true;
+    inputEl.focus();
+  }
+});
+
+loadInfo();
+</script>
+</body>
+</html>
+"""
+
+
+class ChatWebServer(ThreadingHTTPServer):
+    """ThreadingHTTPServer holding model state and a generation lock."""
+
+    allow_reuse_address = True
+
+    def __init__(
+        self,
+        server_address: tuple[str, int],
+        model: nn.Module,
+        tokenizer,
+        cfg: ModelConfig,
+        info: dict[str, Any],
+        defaults: ReplState,
+    ) -> None:
+        self.model = model
+        self.tokenizer = tokenizer
+        self.cfg = cfg
+        self.info = info
+        self.defaults = defaults
+        self.gen_lock = threading.Lock()
+        super().__init__(server_address, ChatRequestHandler)
+
+
+class ChatRequestHandler(BaseHTTPRequestHandler):
+    server: ChatWebServer
+
+    def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
+        return
+
+    def _send_json(self, payload: dict[str, Any], status: int = HTTPStatus.OK) -> None:
+        raw = json.dumps(payload).encode("utf-8")
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(raw)))
+        self.end_headers()
+        self.wfile.write(raw)
+
+    def _send_sse(self, event: dict[str, Any]) -> None:
+        data = f"data: {json.dumps(event)}\n\n".encode("utf-8")
+        self.wfile.write(data)
+        self.wfile.flush()
+
+    def do_GET(self) -> None:  # noqa: N802
+        if self.path == "/" or self.path.startswith("/?"):
+            raw = WEB_HTML.encode("utf-8")
+            self.send_response(HTTPStatus.OK)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+            return
+
+        if self.path == "/api/info":
+            payload = dict(self.server.info)
+            payload["default_loops"] = self.server.defaults.loops
+            payload["defaults"] = {
+                "temperature": self.server.defaults.temperature,
+                "top_p": self.server.defaults.top_p,
+                "top_k": self.server.defaults.top_k,
+                "repetition_penalty": self.server.defaults.rep_penalty,
+                "max_new_tokens": self.server.defaults.max_new_tokens,
+            }
+            self._send_json(payload)
+            return
+
+        self._send_json({"error": "not found"}, status=HTTPStatus.NOT_FOUND)
+
+    def do_POST(self) -> None:  # noqa: N802
+        if self.path == "/api/reset":
+            self._send_json({"ok": True})
+            return
+
+        if self.path != "/api/chat":
+            self._send_json({"error": "not found"}, status=HTTPStatus.NOT_FOUND)
+            return
+
+        try:
+            length = int(self.headers.get("Content-Length", "0"))
+            body = json.loads(self.rfile.read(length).decode("utf-8") or "{}")
+        except Exception as err:
+            self._send_json({"error": f"invalid JSON: {err}"}, status=HTTPStatus.BAD_REQUEST)
+            return
+
+        messages = body.get("messages")
+        if not isinstance(messages, list) or not messages:
+            self._send_json({"error": "messages must be a non-empty list"}, status=HTTPStatus.BAD_REQUEST)
+            return
+
+        raw_mode = bool(body.get("raw", self.server.defaults.raw))
+        temp = float(body.get("temperature", self.server.defaults.temperature))
+        top_p = float(body.get("top_p", self.server.defaults.top_p))
+        top_k = int(body.get("top_k", self.server.defaults.top_k))
+        rep_penalty = float(body.get("repetition_penalty", self.server.defaults.rep_penalty))
+        max_new_tokens = int(body.get("max_new_tokens", self.server.defaults.max_new_tokens))
+        req_loops = body.get("loops", self.server.defaults.loops)
+        loops: Optional[int] = None
+        if self.server.cfg.is_looped and req_loops is not None:
+            loops = max(1, min(int(req_loops), int(self.server.cfg.max_loops)))
+
+        max_prompt_len = max(
+            1, self.server.cfg.max_seq_len - min(max_new_tokens, self.server.cfg.max_seq_len // 2)
+        )
+        prompt_ids = format_chat_prompt_ids(
+            self.server.tokenizer,
+            messages,
+            raw=raw_mode,
+            system_prompt=self.server.defaults.system_prompt,
+            max_prompt_len=max_prompt_len,
+        )
+        gen_cfg = GenerationConfig(
+            temperature=max(0.0, temp),
+            top_p=top_p,
+            top_k=top_k,
+            repetition_penalty=rep_penalty,
+            max_new_tokens=max(1, max_new_tokens),
+            num_loops=loops,
+            raw=raw_mode,
+            stop_ids=get_stop_token_ids(self.server.tokenizer, raw=raw_mode),
+        )
+
+        self.send_response(HTTPStatus.OK)
+        self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+        self.send_header("Cache-Control", "no-cache")
+        self.send_header("Connection", "close")
+        self.end_headers()
+
+        device = torch.device(self.server.info["device"])
+        dtype = getattr(torch, self.server.info["dtype"])
+        cancel_event = threading.Event()
+        stats_holder: list[GenerationStats] = []
+
+        with self.server.gen_lock:
+            try:
+                for chunk in stream_generate(
+                    self.server.model,
+                    self.server.tokenizer,
+                    prompt_ids,
+                    gen_cfg,
+                    self.server.cfg,
+                    device,
+                    dtype,
+                    cancel_event=cancel_event,
+                    on_stats=stats_holder.append,
+                ):
+                    self._send_sse({"type": "token", "text": chunk})
+                if stats_holder:
+                    st = stats_holder[0]
+                    self._send_sse(
+                        {
+                            "type": "stats",
+                            "tokens": st.tokens,
+                            "seconds": st.seconds,
+                            "tok_per_sec": st.tok_per_sec,
+                            "num_loops": st.num_loops,
+                            "stop_reason": st.stop_reason,
+                        }
+                    )
+                self._send_sse({"type": "done"})
+            except (BrokenPipeError, ConnectionResetError):
+                cancel_event.set()
+            except Exception as err:
+                try:
+                    self._send_sse({"type": "error", "error": str(err)})
+                except (BrokenPipeError, ConnectionResetError):
+                    pass
+
+
+def run_web(
+    model: nn.Module,
+    tokenizer,
+    cfg: ModelConfig,
+    info: dict[str, Any],
+    state: ReplState,
+    host: str = "127.0.0.1",
+    port: int = 7860,
+) -> None:
+    server = ChatWebServer((host, port), model, tokenizer, cfg, info, state)
+    print(f"kairo-50m web chat listening on http://{host}:{port}")
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        print("\nshutting down...")
+    finally:
+        server.server_close()
+
+
+# ---------------------------------------------------------------------------
+# CLI entry point
+# ---------------------------------------------------------------------------
+
+
+def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
+    p = argparse.ArgumentParser(
+        description="Interactive chat CLI and minimal dark-mode web UI for Kairo-50M checkpoints."
+    )
+    p.add_argument(
+        "--checkpoint",
+        "-c",
+        type=str,
+        required=True,
+        help="Path to checkpoint (.pt) from SFT, GRPO, KD, or Stage 1.",
+    )
+    p.add_argument(
+        "--device",
+        type=str,
+        default="auto",
+        help="Device to run backbone on: auto, cuda, or cpu (default: auto).",
+    )
+    p.add_argument(
+        "--dtype",
+        type=str,
+        default="auto",
+        help="Model dtype: auto, bf16, fp16, or fp32 (default: auto).",
+    )
+    p.add_argument(
+        "--engram-device",
+        type=str,
+        default="auto",
+        help="Engram table placement: auto, gpu, or cpu (default: auto).",
+    )
+    p.add_argument(
+        "--loops",
+        type=int,
+        default=None,
+        help="Loop count override (defaults to checkpoint default_num_loops).",
+    )
+    p.add_argument("--temp", "--temperature", dest="temperature", type=float, default=0.7)
+    p.add_argument("--top-p", type=float, default=0.9)
+    p.add_argument("--top-k", type=int, default=50)
+    p.add_argument("--rep-penalty", type=float, default=1.1)
+    p.add_argument("--max-new-tokens", type=int, default=512)
+    p.add_argument("--system", type=str, default=None, help="Optional system prompt.")
+    p.add_argument("--raw", action="store_true", help="Disable ChatML wrapping.")
+    p.add_argument("--no-think", action="store_true", help="Hide <think>...</think> blocks in terminal.")
+    p.add_argument("--no-color", action="store_true", help="Disable ANSI colors in terminal.")
+    p.add_argument("--web", action="store_true", help="Serve minimal dark-mode web UI via SSE.")
+    p.add_argument("--host", type=str, default="127.0.0.1")
+    p.add_argument("--port", type=int, default=7860)
+    return p.parse_args(argv)
+
+
+def main(argv: Optional[list[str]] = None) -> int:
+    args = parse_args(argv)
+    model, cfg, info = load_checkpoint(
+        args.checkpoint,
+        device_arg=args.device,
+        dtype_arg=args.dtype,
+        engram_device_arg=args.engram_device,
+    )
+    tokenizer = load_qwen_tokenizer(cfg.tokenizer_name)
+
+    if cfg.is_looped:
+        if args.loops is not None:
+            if args.loops < 1 or args.loops > cfg.max_loops:
+                raise ValueError(f"--loops {args.loops} out of range 1..{cfg.max_loops}")
+            eff_loops = args.loops
+        else:
+            eff_loops = int(cfg.default_num_loops)
+        max_loops = int(cfg.max_loops)
+    else:
+        eff_loops = 1
+        max_loops = 1
+
+    state = ReplState(
+        loops=eff_loops,
+        max_loops=max_loops,
+        is_looped=bool(cfg.is_looped),
+        temperature=args.temperature,
+        top_p=args.top_p,
+        top_k=args.top_k,
+        rep_penalty=args.rep_penalty,
+        max_new_tokens=args.max_new_tokens,
+        show_think=not args.no_think,
+        raw=args.raw,
+        system_prompt=args.system,
+    )
+
+    if args.web:
+        run_web(model, tokenizer, cfg, info, state, host=args.host, port=args.port)
+    else:
+        use_color = (not args.no_color) and sys.stdout.isatty()
+        run_repl(model, tokenizer, cfg, info, state, use_color=use_color)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
