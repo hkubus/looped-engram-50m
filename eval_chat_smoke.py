@@ -1,0 +1,360 @@
+#!/usr/bin/env python3
+"""Qualitative chat sanity-check suite for Kairo-50M/100M SFT checkpoints.
+
+Runs a fixed set of ~16 diverse prompts (casual greetings with no system prompt,
+multi-turn follow-ups, short explanations, instruction following, and basic
+math/logic) using `chat.py`'s exact ChatML formatting and KV-cached generation,
+and dumps human-readable Markdown + machine-readable JSON reports.
+
+Usage:
+  python eval_chat_smoke.py --checkpoint runs/sft_chat40m/ckpt_final.pt --out runs/sft_chat40m/chat_smoke.md
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any, Optional, Sequence
+
+import torch
+import torch.nn as nn
+
+import chat
+from config import ModelConfig
+from prepare_sft_reasoning import is_slop_chat_text
+from tokenizer_utils import load_qwen_tokenizer
+
+
+@dataclass(frozen=True)
+class SmokePrompt:
+    id: str
+    category: str
+    turns: tuple[str, ...]
+    system_prompt: Optional[str] = None
+
+
+CHAT_SMOKE_PROMPTS: tuple[SmokePrompt, ...] = (
+    # Casual greetings (zero system prompt - catches robotic essay fallback)
+    SmokePrompt("casual_whats_up", "casual", ("what's up",)),
+    SmokePrompt("casual_hi_how", "casual", ("hi how are you?",)),
+    SmokePrompt("casual_joke", "casual", ("hey! tell me a quick joke.",)),
+    # Multi-turn follow-ups (zero system prompt)
+    SmokePrompt(
+        "multi_pet_dog",
+        "multi_turn",
+        (
+            "I'm thinking about getting a pet dog.",
+            "Which breed is best for a small apartment?",
+        ),
+    ),
+    SmokePrompt(
+        "multi_memory",
+        "multi_turn",
+        (
+            "My favorite color is blue.",
+            "What did I just say my favorite color is?",
+        ),
+    ),
+    # Short explanations
+    SmokePrompt(
+        "explain_gravity",
+        "explanation",
+        ("Explain what gravity is in two simple sentences.",),
+    ),
+    SmokePrompt(
+        "explain_sky",
+        "explanation",
+        ("Why is the sky blue? Keep it brief.",),
+    ),
+    SmokePrompt(
+        "explain_ram_storage",
+        "explanation",
+        ("What is the difference between RAM and storage?",),
+    ),
+    # Instruction following & formatting
+    SmokePrompt(
+        "instr_bullets",
+        "instruction",
+        ("List exactly 3 healthy breakfast ideas as bullet points.",),
+    ),
+    SmokePrompt(
+        "instr_rewrite",
+        "instruction",
+        ("Rewrite this to sound more polite: 'Send me the report now.'",),
+    ),
+    SmokePrompt(
+        "instr_summarize",
+        "instruction",
+        (
+            "Summarize in one sentence: The library will close early at 5 PM on Friday "
+            "for roof repairs and reopen Monday at 9 AM.",
+        ),
+    ),
+    SmokePrompt(
+        "instr_system_prompt",
+        "instruction",
+        ("What is photosynthesis?",),
+        system_prompt="You are a concise, friendly assistant who answers in one sentence.",
+    ),
+    # Basic math & logic
+    SmokePrompt("math_mul", "math_logic", ("What is 17 * 6?",)),
+    SmokePrompt(
+        "math_train",
+        "math_logic",
+        ("A train leaves at 2:00 PM and travels at 60 mph. How far does it travel by 4:30 PM?",),
+    ),
+    SmokePrompt(
+        "logic_roses",
+        "math_logic",
+        (
+            "If all roses are flowers and some flowers fade quickly, "
+            "can we conclude that all roses fade quickly?",
+        ),
+    ),
+    SmokePrompt(
+        "math_apples",
+        "math_logic",
+        ("Sarah has 12 apples. She gives 4 to Tom and buys 7 more. How many apples does she have now?",),
+    ),
+)
+
+
+def _format_markdown_report(summary: dict[str, Any]) -> str:
+    lines: list[str] = [
+        "# Chat Smoke Eval Report",
+        "",
+        f"- checkpoint: `{summary.get('checkpoint', 'in-memory')}`",
+        f"- variant: `{summary.get('variant', 'unknown')}` | loops: `{summary.get('loops')}` | temp: `{summary.get('temperature')}`",
+        f"- prompts: `{summary['n_prompts']}` | turns: `{summary['n_turns']}` | "
+        f"empty: `{summary['n_empty']}` | slop: `{summary['n_slop']}` | "
+        f"truncated: `{summary['n_truncated']}` | avg_tokens: `{summary['avg_tokens']}`",
+        "",
+    ]
+    for item in summary["results"]:
+        lines.append(f"## [{item['category']}] {item['id']}")
+        if item.get("system_prompt"):
+            lines.append(f"**System:** {item['system_prompt']}")
+            lines.append("")
+        for t in item["turns"]:
+            flags: list[str] = []
+            if t["is_empty"]:
+                flags.append("EMPTY")
+            if t["is_slop"]:
+                flags.append("SLOP")
+            if t["stop_reason"] == "length":
+                flags.append("TRUNCATED")
+            if t["has_think"]:
+                flags.append("THINK")
+            flag_str = f" | flags: {', '.join(flags)}" if flags else ""
+            lines.append(f"**User:** {t['user']}")
+            lines.append("")
+            lines.append(f"**Assistant:** {t['assistant']}")
+            lines.append("")
+            lines.append(
+                f"_({t['tokens']} tok, {t['seconds']:.2f}s, stop={t['stop_reason']}{flag_str})_"
+            )
+            lines.append("")
+    return "\n".join(lines).rstrip() + "\n"
+
+
+def run_chat_smoke_eval(
+    model: nn.Module,
+    tokenizer,
+    cfg: ModelConfig,
+    *,
+    device: torch.device,
+    dtype: torch.dtype,
+    prompts: Sequence[SmokePrompt] = CHAT_SMOKE_PROMPTS,
+    temperature: float = 0.0,
+    top_p: float = 0.9,
+    top_k: int = 50,
+    repetition_penalty: float = 1.1,
+    max_new_tokens: int = 192,
+    loops: Optional[int] = None,
+    checkpoint_label: str = "in-memory",
+    out_md: Optional[Path | str] = None,
+    out_json: Optional[Path | str] = None,
+) -> dict[str, Any]:
+    """Run qualitative chat smoke prompts and optionally write Markdown + JSON reports."""
+    model.eval()
+    eff_loops: Optional[int] = None
+    if cfg.is_looped:
+        raw_loops = int(cfg.default_num_loops) if loops is None else int(loops)
+        eff_loops = max(1, min(raw_loops, int(cfg.max_loops)))
+
+    stop_ids = chat.get_stop_token_ids(tokenizer, raw=False)
+    gen_cfg = chat.GenerationConfig(
+        temperature=max(0.0, float(temperature)),
+        top_p=float(top_p),
+        top_k=int(top_k),
+        repetition_penalty=float(repetition_penalty),
+        max_new_tokens=max(1, int(max_new_tokens)),
+        num_loops=eff_loops,
+        raw=False,
+        stop_ids=stop_ids,
+    )
+    max_prompt_len = max(1, int(cfg.max_seq_len) - min(gen_cfg.max_new_tokens, int(cfg.max_seq_len) // 2))
+
+    results: list[dict[str, Any]] = []
+    n_turns = 0
+    n_empty = 0
+    n_slop = 0
+    n_truncated = 0
+    total_tokens = 0
+
+    for sp in prompts:
+        history: list[dict[str, str]] = []
+        turn_records: list[dict[str, Any]] = []
+        for user_text in sp.turns:
+            history.append({"role": "user", "content": user_text})
+            prompt_ids = chat.format_chat_prompt_ids(
+                tokenizer,
+                history,
+                raw=False,
+                system_prompt=sp.system_prompt,
+                max_prompt_len=max_prompt_len,
+            )
+            stats_holder: list[chat.GenerationStats] = []
+            chunks = list(
+                chat.stream_generate(
+                    model,
+                    tokenizer,
+                    prompt_ids,
+                    gen_cfg,
+                    cfg,
+                    device,
+                    dtype,
+                    on_stats=stats_holder.append,
+                )
+            )
+            reply = "".join(chunks).strip()
+            st = stats_holder[0] if stats_holder else chat.GenerationStats(0, 0.0, 0.0, eff_loops or 1, "unknown")
+            history.append({"role": "assistant", "content": reply})
+
+            is_empty = len(reply) == 0
+            is_slop = is_slop_chat_text(reply)
+            has_think = "<think>" in reply.lower()
+            n_turns += 1
+            total_tokens += st.tokens
+            if is_empty:
+                n_empty += 1
+            if is_slop:
+                n_slop += 1
+            if st.stop_reason == "length":
+                n_truncated += 1
+
+            turn_records.append(
+                {
+                    "user": user_text,
+                    "assistant": reply,
+                    "tokens": st.tokens,
+                    "seconds": round(st.seconds, 3),
+                    "stop_reason": st.stop_reason,
+                    "is_empty": is_empty,
+                    "is_slop": is_slop,
+                    "has_think": has_think,
+                }
+            )
+
+        results.append(
+            {
+                "id": sp.id,
+                "category": sp.category,
+                "system_prompt": sp.system_prompt,
+                "turns": turn_records,
+            }
+        )
+
+    summary: dict[str, Any] = {
+        "checkpoint": str(checkpoint_label),
+        "variant": cfg.variant,
+        "loops": eff_loops if cfg.is_looped else 1,
+        "temperature": float(temperature),
+        "max_new_tokens": int(max_new_tokens),
+        "n_prompts": len(prompts),
+        "n_turns": n_turns,
+        "n_empty": n_empty,
+        "n_slop": n_slop,
+        "n_truncated": n_truncated,
+        "avg_tokens": round(total_tokens / max(1, n_turns), 1),
+        "results": results,
+    }
+
+    md_text = _format_markdown_report(summary)
+    if out_md is not None:
+        md_path = Path(out_md)
+        md_path.parent.mkdir(parents=True, exist_ok=True)
+        md_path.write_text(md_text, encoding="utf-8")
+    if out_json is not None:
+        json_path = Path(out_json)
+        json_path.parent.mkdir(parents=True, exist_ok=True)
+        json_path.write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8")
+    summary["markdown"] = md_text
+    return summary
+
+
+def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
+    p = argparse.ArgumentParser(description="Run qualitative chat smoke eval on a Kairo checkpoint.")
+    p.add_argument("--checkpoint", "-c", type=str, required=True, help="Checkpoint .pt path")
+    p.add_argument("--device", type=str, default="auto")
+    p.add_argument("--dtype", type=str, default="auto")
+    p.add_argument("--engram-device", type=str, default="auto")
+    p.add_argument("--loops", type=int, default=None)
+    p.add_argument("--temp", "--temperature", dest="temperature", type=float, default=0.0)
+    p.add_argument("--top-p", type=float, default=0.9)
+    p.add_argument("--top-k", type=int, default=50)
+    p.add_argument("--rep-penalty", type=float, default=1.1)
+    p.add_argument("--max-new-tokens", type=int, default=192)
+    p.add_argument("--out", type=str, default="", help="Optional output Markdown report path")
+    p.add_argument("--out-json", type=str, default="", help="Optional output JSON report path")
+    return p.parse_args(argv)
+
+
+def main(argv: Optional[list[str]] = None) -> int:
+    args = parse_args(argv)
+    model, cfg, info = chat.load_checkpoint(
+        args.checkpoint,
+        device_arg=args.device,
+        dtype_arg=args.dtype,
+        engram_device_arg=args.engram_device,
+    )
+    tokenizer = load_qwen_tokenizer(cfg.tokenizer_name)
+    device = torch.device(info["device"])
+    dtype = getattr(torch, info["dtype"])
+
+    out_md = Path(args.out) if args.out else None
+    out_json = Path(args.out_json) if args.out_json else (
+        out_md.with_suffix(".json") if out_md is not None else None
+    )
+
+    summary = run_chat_smoke_eval(
+        model,
+        tokenizer,
+        cfg,
+        device=device,
+        dtype=dtype,
+        temperature=args.temperature,
+        top_p=args.top_p,
+        top_k=args.top_k,
+        repetition_penalty=args.rep_penalty,
+        max_new_tokens=args.max_new_tokens,
+        loops=args.loops,
+        checkpoint_label=args.checkpoint,
+        out_md=out_md,
+        out_json=out_json,
+    )
+    if out_md is None:
+        print(summary["markdown"])
+    else:
+        print(
+            f"[chat-smoke] wrote {out_md} "
+            f"(prompts={summary['n_prompts']} turns={summary['n_turns']} "
+            f"slop={summary['n_slop']} empty={summary['n_empty']} avg_tok={summary['avg_tokens']})"
+        )
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

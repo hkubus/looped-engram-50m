@@ -666,8 +666,11 @@ def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
         "--preset",
         type=str,
         default="default",
-        choices=["default", "math-100m"],
-        help="SFT training preset ('math-100m' sets 100M token budget, WSD schedule, loop grad-ckpt, curriculum loops)",
+        choices=["default", "math-100m", "chat-40m"],
+        help=(
+            "SFT training preset ('math-100m': 100M tok WSD + curriculum loops; "
+            "'chat-40m': 40M tok WSD + 1.5e-5 LR + uniform 4..8 loops for balanced chat+reasoning)"
+        ),
     )
     p.add_argument("--batch-size", type=int, default=4)
     p.add_argument("--grad-accum", type=int, default=8)
@@ -683,7 +686,7 @@ def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
 
     # Optimization
     p.add_argument("--optimizer", type=str, default="adamw", choices=["adamw", "muon"])
-    p.add_argument("--lr", type=float, default=2e-5)
+    p.add_argument("--lr", type=float, default=None)
     p.add_argument("--muon-lr", type=float, default=2e-4)
     p.add_argument("--muon-wd", type=float, default=0.01)
     p.add_argument("--muon-momentum", type=float, default=0.95)
@@ -805,10 +808,17 @@ def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
     p.add_argument("--backup-dir", type=str, default="")
     p.add_argument("--backup-url", type=str, default="")
     p.add_argument("--small-engram-for-test", action="store_true")
+    p.add_argument(
+        "--chat-smoke-eval",
+        action="store_true",
+        help="Run eval_chat_smoke.py after SFT finishes and dump chat_smoke.md/json in out-dir",
+    )
     args = p.parse_args(argv)
     if args.preset == "math-100m":
         if args.max_tokens is None:
             args.max_tokens = 100_000_000
+        if args.lr is None:
+            args.lr = 2e-5
         if args.lr_schedule is None:
             args.lr_schedule = "wsd"
         if args.grad_checkpoint_mode is None:
@@ -820,9 +830,27 @@ def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
         if args.min_loops == 0 and args.max_loops == 0:
             args.min_loops = 4
             args.max_loops = 8
+    elif args.preset == "chat-40m":
+        if args.max_tokens is None:
+            args.max_tokens = 40_000_000
+        if args.lr is None:
+            args.lr = 1.5e-5
+        if args.lr_schedule is None:
+            args.lr_schedule = "wsd"
+        if args.grad_checkpoint_mode is None:
+            args.grad_checkpoint_mode = "loop"
+        if args.deep_supervision is None:
+            args.deep_supervision = "stochastic"
+        if args.loop_schedule is None:
+            args.loop_schedule = "uniform"
+        if args.min_loops == 0 and args.max_loops == 0:
+            args.min_loops = 4
+            args.max_loops = 8
     else:
         if args.max_tokens is None:
             args.max_tokens = 200_000_000
+        if args.lr is None:
+            args.lr = 2e-5
         if args.lr_schedule is None:
             args.lr_schedule = "cosine"
         if args.grad_checkpoint_mode is None:
@@ -1351,12 +1379,39 @@ def train_sft(
             link_or_copy_checkpoint(final_ckpt, out_dir / "ckpt_latest.pt")
     finally:
         prefetcher.close()
-    return {
+
+    smoke_summary: Optional[dict[str, Any]] = None
+    if bool(getattr(args, "chat_smoke_eval", False)) and final_ckpt.exists():
+        from eval_chat_smoke import run_chat_smoke_eval
+
+        eval_model = unwrap_model(model)
+        eval_model.eval()
+        smoke_summary = run_chat_smoke_eval(
+            eval_model,
+            tokenizer,
+            cfg,
+            device=device,
+            dtype=amp_dtype,
+            out_md=out_dir / "chat_smoke.md",
+            out_json=out_dir / "chat_smoke.json",
+            loops=loop_min if cfg.is_looped else None,
+        )
+        print(
+            f"[sft-smoke] wrote {out_dir / 'chat_smoke.md'} "
+            f"(prompts={smoke_summary['n_prompts']} slop={smoke_summary['n_slop']} "
+            f"empty={smoke_summary['n_empty']})",
+            flush=True,
+        )
+
+    result = {
         "final_checkpoint": str(final_ckpt),
         "steps": total_steps,
         "tokens_seen": tokens_seen,
         "loss_history": loss_history,
     }
+    if smoke_summary is not None:
+        result["chat_smoke"] = smoke_summary
+    return result
 
 
 def main() -> None:
