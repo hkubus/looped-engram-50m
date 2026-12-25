@@ -44,6 +44,12 @@ if str(_REPO_ROOT) not in sys.path:
 
 SECRET_ENV_VARS = ("CP_HKUB_TOKEN", "CP_HKUB_AUTH", "CP_HKUB_USER", "CP_HKUB_PASS", "HF_TOKEN")
 
+CP_DEFAULT_USER = "kubus"
+CP_PASS_CANDIDATES = (
+    Path("/kaggle/input/le50m-cp-cred/cp_pass"),
+    Path("/kaggle/input/datasets/xiboon/le50m-cp-cred/cp_pass"),
+)
+
 # From docs/JAX_TPU_PORT_HANDOFF.md (checkpoint upload target for Stage 1).
 DEFAULT_BACKUP_URL = "https://cp.hkub.us/le50m/kairo100m_v2_stage1"
 
@@ -85,16 +91,58 @@ STAGE1_DEFAULT_ARGS = [
 # ---------------------------------------------------------------------------
 
 
+def load_copyparty_dataset_creds() -> list[str]:
+    """Load copyparty basic-auth password from mounted Kaggle dataset ``le50m-cp-cred``.
+
+    Sets ``CP_HKUB_USER`` and ``CP_HKUB_PASS`` in env without ever printing values.
+    Returns the env var names populated.
+    """
+    if os.environ.get("CP_HKUB_PASS"):
+        return []
+    pass_path: Optional[Path] = None
+    for cand in CP_PASS_CANDIDATES:
+        if cand.is_file():
+            pass_path = cand
+            break
+    if pass_path is None:
+        ki = Path("/kaggle/input")
+        if ki.is_dir():
+            for p in ki.rglob("cp_pass"):
+                if p.is_file():
+                    pass_path = p
+                    break
+    if pass_path is None:
+        return []
+    try:
+        pw = pass_path.read_text(encoding="utf-8").strip()
+    except OSError:
+        return []
+    if not pw:
+        return []
+    loaded: list[str] = []
+    if not os.environ.get("CP_HKUB_USER"):
+        os.environ["CP_HKUB_USER"] = CP_DEFAULT_USER
+        loaded.append("CP_HKUB_USER")
+    os.environ["CP_HKUB_PASS"] = pw
+    loaded.append("CP_HKUB_PASS")
+    return loaded
+
+
 def load_kaggle_secrets() -> list[str]:
-    """Load Kaggle Secrets into env vars. Returns the NAMES loaded (never values)."""
+    """Load Kaggle Secrets (and mounted cp_pass dataset) into env vars.
+
+    Returns the NAMES loaded (never values).
+    """
     loaded: list[str] = []
     try:
         from kaggle_secrets import UserSecretsClient
     except ImportError:
+        loaded.extend(load_copyparty_dataset_creds())
         return loaded
     try:
         client = UserSecretsClient()
     except Exception:
+        loaded.extend(load_copyparty_dataset_creds())
         return loaded
     for name in SECRET_ENV_VARS:
         if os.environ.get(name):
@@ -106,6 +154,7 @@ def load_kaggle_secrets() -> list[str]:
         if value:
             os.environ[name] = value
             loaded.append(name)
+    loaded.extend(load_copyparty_dataset_creds())
     return loaded
 
 
@@ -344,6 +393,11 @@ def build_parser() -> argparse.ArgumentParser:
         formatter_class=argparse.ArgumentDefaultsHelpFormatter,
     )
     p.add_argument("--smoke-test", action="store_true", help="Run the synthetic benchmark instead of training")
+    p.add_argument(
+        "--ablate-and-pretrain",
+        action="store_true",
+        help="Run combined v2b vs v2c 200M ablation -> auto-pick winner -> Stage 1 pretrain",
+    )
     p.add_argument("--smoke-steps", type=int, default=100)
     p.add_argument("--smoke-batch-size", type=int, default=8)
     p.add_argument("--smoke-seq-len", type=int, default=128)
@@ -384,6 +438,29 @@ def run_kaggle_session(argv: Optional[list[str]] = None) -> int:
 
     if args.smoke_test:
         return run_smoke_test(args)
+
+    if args.ablate_and_pretrain:
+        from jax_pretrain import ablate_and_pretrain
+
+        ab_fwd: list[str] = []
+        if args.data_path:
+            ab_fwd += ["--data-path", args.data_path]
+        ab_fwd += [
+            "--out-dir", args.out_dir,
+            "--max-wall-minutes", str(args.max_wall_mins),
+            "--export-pt" if args.export_pt else "--no-export-pt",
+        ]
+        if args.shard_engram:
+            ab_fwd.append("--shard-engram")
+        if args.backup_url:
+            ab_fwd += ["--stage1-backup-url", args.backup_url]
+        ab_fwd += unknown
+        print(
+            f"[kaggle] launching ablate_and_pretrain (out_dir={args.out_dir}, "
+            f"max_wall_minutes={args.max_wall_mins})",
+            flush=True,
+        )
+        return ablate_and_pretrain.main(ab_fwd)
 
     from jax_pretrain import train_tpu
 
