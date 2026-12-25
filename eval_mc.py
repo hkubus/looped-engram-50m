@@ -9,12 +9,14 @@ from __future__ import annotations
 
 import argparse
 import json
+import pickle
 import re
 import time
+import warnings
 from contextlib import nullcontext
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Optional
+from typing import Any, Optional
 
 import torch
 import torch.nn.functional as F
@@ -400,6 +402,7 @@ def evaluate_task(
 
     raw_scores: list[list[float]] = [[-1e9] * len(item.choices) for item in items]
     norm_scores: list[list[float]] = [[-1e9] * len(item.choices) for item in items]
+    scored_choices: list[list[bool]] = [[False] * len(item.choices) for item in items]
 
     # Pre-tokenize all (item, choice) pairs once (encoding shared context once per item).
     # Entry: (item_idx, choice_idx, inp_ids, tgt_slice, lo, comp_char_len)
@@ -526,14 +529,21 @@ def evaluate_task(
             s_raw_f = float(s_raw)
             raw_scores[item_idx][choice_idx] = s_raw_f
             norm_scores[item_idx][choice_idx] = s_raw_f / comp_char_len
+            scored_choices[item_idx][choice_idx] = True
 
     correct = 0
     correct_norm = 0
     for item_idx, item in enumerate(items):
         r_sc = raw_scores[item_idx]
         n_sc = norm_scores[item_idx]
-        pred = max(range(len(r_sc)), key=lambda i: r_sc[i])
-        pred_norm = max(range(len(n_sc)), key=lambda i: n_sc[i])
+        if not any(scored_choices[item_idx]) or not r_sc or max(r_sc) <= -1e8:
+            pred = -1
+        else:
+            pred = max(range(len(r_sc)), key=lambda i: r_sc[i])
+        if not any(scored_choices[item_idx]) or not n_sc or max(n_sc) <= -1e8:
+            pred_norm = -1
+        else:
+            pred_norm = max(range(len(n_sc)), key=lambda i: n_sc[i])
         if pred == item.label:
             correct += 1
         if pred_norm == item.label:
@@ -549,10 +559,23 @@ def evaluate_task(
     }
 
 
+def _safe_torch_load(path: Path | str, map_location: Any = "cpu") -> Any:
+    try:
+        return torch.load(path, map_location=map_location, weights_only=True)
+    except (pickle.UnpicklingError, RuntimeError) as exc:
+        warnings.warn(
+            f"weights_only=True torch.load failed for {path} ({exc}); "
+            "falling back to weights_only=False for legacy checkpoint compatibility.",
+            RuntimeWarning,
+            stacklevel=2,
+        )
+        return torch.load(path, map_location=map_location, weights_only=False)
+
+
 def load_model_from_checkpoint(
     ckpt_path: Path, device: torch.device
 ) -> tuple[torch.nn.Module, ModelConfig]:
-    payload = torch.load(ckpt_path, map_location="cpu", weights_only=False)
+    payload = _safe_torch_load(ckpt_path, map_location="cpu")
     cfg = ModelConfig.from_dict(payload["config"])
     model = build_model(cfg, load_canon_from_tokenizer=False)
     model.load_state_dict(payload["model_state_dict"], strict=True)

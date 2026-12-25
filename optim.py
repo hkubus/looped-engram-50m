@@ -428,6 +428,14 @@ def build_optimizer(
 
     Every param group stores `base_lr` so LR schedules can scale each group uniformly.
     """
+    if engram_sparse_adamw and float(engram_weight_decay) > 0.0:
+        warnings.warn(
+            f"engram_sparse_adamw=True with engram_weight_decay={engram_weight_decay} > 0.0 "
+            "only applies decoupled weight decay to active rows touched in a step (unlike dense "
+            "AdamW, which decays untouched rows every step). Consider engram_weight_decay=0.0.",
+            UserWarning,
+            stacklevel=2,
+        )
     opt_name = optimizer_name.lower()
     if opt_name == "adamw":
         decay_params: list[nn.Parameter] = []
@@ -742,6 +750,22 @@ def _clone_state_entry(st: dict[str, Any]) -> dict[str, Any]:
     return {k: (v.clone() if isinstance(v, torch.Tensor) else v) for k, v in st.items()}
 
 
+def _load_state_dict_preserving_row_step(
+    optimizer: torch.optim.Optimizer,
+    sd: dict[str, Any],
+) -> None:
+    preserve_ctx = getattr(torch.optim, "preserve_state_dtype_on_load", None)
+    if callable(preserve_ctx):
+        with preserve_ctx(True):
+            optimizer.load_state_dict(sd)
+    else:
+        optimizer.load_state_dict(sd)
+    for st in optimizer.state.values():
+        if isinstance(st, dict) and isinstance(st.get("row_step"), torch.Tensor):
+            if st["row_step"].dtype != torch.int64:
+                st["row_step"] = st["row_step"].to(dtype=torch.int64)
+
+
 def load_optimizer_state_compat(
     optimizer: torch.optim.Optimizer,
     saved_opt_sd: dict[str, Any],
@@ -810,7 +834,7 @@ def load_optimizer_state_compat(
             {k: g[k] for k in _preserve_keys if k in g}
             for g in optimizer.param_groups
         ]
-        optimizer.load_state_dict(saved_opt_sd)
+        _load_state_dict_preserving_row_step(optimizer, saved_opt_sd)
         for g, saved_h in zip(optimizer.param_groups, preserved):
             g.update(saved_h)
         return "exact"
@@ -942,7 +966,7 @@ def load_optimizer_state_compat(
                         reset += 1
 
             cur_sd["state"] = new_state
-            optimizer.load_state_dict(cur_sd)
+            _load_state_dict_preserving_row_step(optimizer, cur_sd)
             return f"fused_migrated (matched={matched}, fused={fused}, reset={reset})"
 
     # 3. Safe fallback: clear mismatched optimizer buffers while keeping model/step/data resume.

@@ -1,0 +1,1137 @@
+"""Stage 1 pretraining driver: pure JAX + Optax on Kaggle TPU v5e-8.
+
+Implements the training loop for the pure-JAX port (see
+``docs/JAX_TPU_PORT_HANDOFF.md``):
+
+- modern ``jax.jit`` + ``NamedSharding`` data parallelism over a 1D ``("data",)``
+  mesh (NO ``pmap``); works on 1 CPU, 8 simulated CPU devices, and 8 TPU v5e chips;
+- optional ``--shard-engram`` FSDP-style row sharding of divisible Engram tables
+  (``PartitionSpec("data", None)``) with matching optimizer-state leaves;
+- gradient accumulation via ``jax.lax.scan`` over microbatches inside one XLA
+  program (fresh dropout RNG split per microbatch), with a no-scan fast path for
+  ``--grad-accum 1``;
+- Optax MuonAdamW + WSD/cosine LR schedule with automatic pre-decay
+  ``ckpt_stable_end.pt`` export (same convention as ``train.py``);
+- periodic JIT-compiled validation, JSONL metrics + clean console lines
+  (loss, lr, grad_norm, tok/s, step_ms, approximate MFU, live/peak HBM);
+- Kaggle 9h session safety: ``--max-wall-mins`` cutoff, SIGINT/SIGTERM graceful
+  handler, atomic resume checkpoints, ``--resume auto|path|url``, async upload to
+  ``--backup-url``, and ``--keep-last`` disk rotation for the 20 GB limit.
+
+``.pt`` exports match ``train.py``'s checkpoint payload so
+``build_model(cfg).load_state_dict(ckpt["model_state_dict"], strict=True)``
+works out-of-the-box for Stage 2 KD / Stage 3 SFT / Stage 4 DAPO-GRPO / evals.
+"""
+
+from __future__ import annotations
+
+import argparse
+import ast
+import json
+import math
+import os
+import shutil
+import signal
+import sys
+import time
+from pathlib import Path
+from typing import Any, Optional
+
+import numpy as np
+
+_REPO_ROOT = Path(__file__).resolve().parent.parent
+if str(_REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(_REPO_ROOT))
+
+import jax
+import jax.numpy as jnp
+import optax
+from jax.sharding import Mesh, NamedSharding, PartitionSpec
+
+from config import ModelConfig, get_preset_config
+from jax_pretrain import checkpoint as ckpt
+from jax_pretrain.data import (
+    PrefetchingDataLoader,
+    StreamingShardStream,
+    SyntheticTokenStream,
+)
+from jax_pretrain.engram_cpu import EngramCPUHasher, load_or_build_canon_table
+from jax_pretrain.losses import compute_multi_exit_loss
+from jax_pretrain.model import count_parameters, init_params
+from jax_pretrain.optim import (
+    build_optimizer,
+    get_decay_start_step,
+    get_lr_multiplier,
+    make_lr_schedule,
+)
+
+_BATCH_FIELDS = ("input_ids", "target_ids", "engram_indices", "engram_signs", "engram_c0")
+
+
+# ---------------------------------------------------------------------------
+# --override-config parsing (commas inside brackets/quotes are respected)
+# ---------------------------------------------------------------------------
+
+
+def _split_top_level(spec: str) -> list[str]:
+    parts: list[str] = []
+    cur = ""
+    depth = 0
+    quote: Optional[str] = None
+    for ch in spec:
+        if quote is not None:
+            cur += ch
+            if ch == quote:
+                quote = None
+            continue
+        if ch in ("'", '"'):
+            quote = ch
+            cur += ch
+        elif ch in "([{":
+            depth += 1
+            cur += ch
+        elif ch in ")]}":
+            depth -= 1
+            cur += ch
+        elif ch == "," and depth == 0:
+            parts.append(cur)
+            cur = ""
+        else:
+            cur += ch
+    if cur.strip():
+        parts.append(cur)
+    return [p.strip() for p in parts if p.strip()]
+
+
+def _parse_override_config(spec: str) -> dict[str, Any]:
+    """Parse ``--override-config k=v,...`` into a dict of ModelConfig overrides."""
+    out: dict[str, Any] = {}
+    if not spec:
+        return out
+    for part in _split_top_level(spec):
+        if "=" not in part:
+            raise ValueError(f"Invalid --override-config entry {part!r}; expected key=value")
+        key, raw = part.split("=", 1)
+        key = key.strip()
+        if not key:
+            raise ValueError(f"Empty key in --override-config entry {part!r}")
+        try:
+            out[key] = ast.literal_eval(raw.strip())
+        except (ValueError, SyntaxError) as exc:
+            raise ValueError(f"Cannot parse value for {key!r}: {raw!r} ({exc})") from exc
+    return out
+
+
+# ---------------------------------------------------------------------------
+# Sharding layout (1D data mesh, modern NamedSharding, no pmap)
+# ---------------------------------------------------------------------------
+
+
+class _Sharding:
+    """Mesh + NamedSharding layout for data-parallel training.
+
+    - batch arrays ``(B, ...)`` use ``PartitionSpec("data")`` (axis 0 sharded,
+      trailing axes replicated);
+    - stacked microbatch arrays ``(G, B, ...)`` use ``PartitionSpec(None, "data")``;
+    - params / optimizer state are replicated except optionally Engram table rows
+      (``PartitionSpec("data", None)``) when ``--shard-engram`` is on, the table is
+      2D, and ``shape[0] % n_dev == 0`` (e.g. ``table.weight`` with 6,250,272 rows is
+      divisible by 8 while ``table_1gram.weight`` with vocab+1 rows usually is not and
+      therefore stays replicated).
+    """
+
+    def __init__(self, params: dict[str, jax.Array], shard_engram: bool) -> None:
+        self.devices = np.asarray(jax.devices())
+        self.n_dev = int(len(self.devices))
+        self.mesh = Mesh(self.devices, ("data",))
+        self.replicated = NamedSharding(self.mesh, PartitionSpec())
+        self.data = NamedSharding(self.mesh, PartitionSpec("data"))
+        self.micro = NamedSharding(self.mesh, PartitionSpec(None, "data"))
+        self.engram_rows = NamedSharding(self.mesh, PartitionSpec("data", None))
+
+        self.params: dict[str, NamedSharding] = {}
+        self.shardable_keys: set[str] = set()
+        self.shardable_param_shapes: dict[str, tuple[int, ...]] = {}
+        self.sharded_param_names: list[str] = []
+        for name, p in params.items():
+            if (
+                shard_engram
+                and self.n_dev > 1
+                and name.startswith("engram_table.")
+                and p.ndim == 2
+                and int(p.shape[0]) % self.n_dev == 0
+            ):
+                self.params[name] = self.engram_rows
+                self.shardable_keys.add(name)
+                self.shardable_param_shapes[name] = tuple(int(s) for s in p.shape)
+                self.sharded_param_names.append(name)
+            else:
+                self.params[name] = self.replicated
+
+    def opt_state_sharding(self, opt_state: Any) -> Any:
+        """Sharding pytree for optimizer state: leaves located under a pytree key
+        in ``self.shardable_keys`` (with matching 2D shape) are row-sharded;
+        everything else (including unrelated params sharing the same 2D shape or
+        non-dict containers) stays replicated."""
+
+        def leaf_fn(path: tuple[Any, ...], leaf: Any) -> NamedSharding:
+            if not self.shardable_keys:
+                return self.replicated
+            shape = getattr(leaf, "shape", None)
+            if shape is None or len(shape) != 2:
+                return self.replicated
+            leaf_shape = tuple(int(s) for s in shape)
+            for entry in path:
+                key = getattr(entry, "key", None)
+                if isinstance(key, str) and key in self.shardable_keys:
+                    if leaf_shape == self.shardable_param_shapes[key]:
+                        return self.engram_rows
+            return self.replicated
+
+        return jax.tree_util.tree_map_with_path(leaf_fn, opt_state)
+
+    def put_params(self, params: dict[str, jax.Array]) -> dict[str, jax.Array]:
+        return {k: jax.device_put(v, self.params[k]) for k, v in params.items()}
+
+    def put_opt_state(self, opt_state: Any, sharding_tree: Any) -> Any:
+        return jax.tree_util.tree_map(
+            lambda leaf, sh: jax.device_put(leaf, sh), opt_state, sharding_tree
+        )
+
+
+# ---------------------------------------------------------------------------
+# JIT-compiled train / eval steps
+# ---------------------------------------------------------------------------
+
+
+def _make_train_step(
+    cfg: ModelConfig,
+    tx: Any,
+    *,
+    grad_accum: int,
+    compute_dtype: Any,
+    remat_core: bool,
+    deep_supervision: str,
+    ce_chunk_size: int,
+    num_loops: Optional[int],
+    sharding: _Sharding,
+    opt_sharding_tree: Any,
+) -> Any:
+    """Build the JIT-compiled train step.
+
+    Returns a function ``(params, opt_state, rng_key, batch) -> (params, opt_state,
+    rng_key, metrics)``. With ``grad_accum > 1`` the batch arrays carry a leading
+    microbatch axis ``(G, B, ...)`` and gradients are accumulated in FP32 inside one
+    ``jax.lax.scan``; each microbatch gets a fresh split of ``rng_key`` so Engram
+    dropout masks differ across microbatches.
+    """
+
+    def loss_fn(params: dict[str, jax.Array], mb: dict[str, jax.Array], key: jax.Array):
+        total_loss, aux = compute_multi_exit_loss(
+            params,
+            cfg,
+            mb["input_ids"],
+            mb["target_ids"],
+            engram_indices=mb.get("engram_indices"),
+            engram_signs=mb.get("engram_signs"),
+            engram_c0=mb.get("engram_c0"),
+            rng_key=key,
+            training=True,
+            num_loops=num_loops,
+            compute_dtype=compute_dtype,
+            remat_core=remat_core,
+            deep_supervision=deep_supervision,
+            chunk_size=ce_chunk_size,
+        )
+        return total_loss, aux
+
+    grad_fn = jax.value_and_grad(loss_fn, has_aux=True)
+
+    def _apply(grads, params, opt_state, loss, final_loss):
+        grad_norm = optax.global_norm(grads)
+        finite = jnp.isfinite(loss) & jnp.isfinite(final_loss) & jnp.isfinite(grad_norm)
+        updates, new_opt_state = tx.update(grads, opt_state, params)
+        # NaN/Inf guard: a non-finite step never corrupts params or optimizer state.
+        updates = jax.tree_util.tree_map(
+            lambda u: jnp.where(finite, u, jnp.zeros_like(u)), updates
+        )
+        new_opt_state = jax.tree_util.tree_map(
+            lambda n, o: jnp.where(finite, n, o), new_opt_state, opt_state
+        )
+        new_params = optax.apply_updates(params, updates)
+        metrics = {
+            "loss": loss,
+            "final_loss": final_loss,
+            "grad_norm": grad_norm,
+            "finite": finite,
+        }
+        return new_params, new_opt_state, metrics
+
+    if grad_accum == 1:
+
+        def step_impl(params, opt_state, rng_key, mb):
+            rng_key, subkey = jax.random.split(rng_key)
+            (loss, aux), grads = grad_fn(params, mb, subkey)
+            new_params, new_opt_state, metrics = _apply(
+                grads, params, opt_state, loss, aux["final_loss"]
+            )
+            return new_params, new_opt_state, rng_key, metrics
+
+        batch_sharding = sharding.data
+    else:
+
+        def step_impl(params, opt_state, rng_key, mbs):
+            def body(carry, mb):
+                grad_acc, key = carry
+                key, subkey = jax.random.split(key)  # fresh dropout RNG per microbatch
+                (loss, aux), g = grad_fn(params, mb, subkey)
+                grad_acc = jax.tree_util.tree_map(jnp.add, grad_acc, g)
+                return (grad_acc, key), (loss, aux["final_loss"])
+
+            init_carry = (jax.tree_util.tree_map(jnp.zeros_like, params), rng_key)
+            (grads, rng_key), (losses, final_losses) = jax.lax.scan(body, init_carry, mbs)
+            grads = jax.tree_util.tree_map(lambda g: g / float(grad_accum), grads)
+            new_params, new_opt_state, metrics = _apply(
+                grads, params, opt_state, jnp.mean(losses), jnp.mean(final_losses)
+            )
+            return new_params, new_opt_state, rng_key, metrics
+
+        batch_sharding = sharding.micro
+
+    return jax.jit(
+        step_impl,
+        in_shardings=(
+            sharding.params,
+            opt_sharding_tree,
+            sharding.replicated,
+            batch_sharding,
+        ),
+        out_shardings=(
+            sharding.params,
+            opt_sharding_tree,
+            sharding.replicated,
+            sharding.replicated,
+        ),
+        donate_argnums=(0, 1),
+    )
+
+
+def _make_eval_step(
+    cfg: ModelConfig,
+    *,
+    compute_dtype: Any,
+    ce_chunk_size: int,
+    num_loops: Optional[int],
+    sharding: _Sharding,
+) -> Any:
+    """JIT-compiled validation step (final exit only, no dropout, no remat)."""
+
+    def eval_impl(params, mb):
+        loss, _aux = compute_multi_exit_loss(
+            params,
+            cfg,
+            mb["input_ids"],
+            mb["target_ids"],
+            engram_indices=mb.get("engram_indices"),
+            engram_signs=mb.get("engram_signs"),
+            engram_c0=mb.get("engram_c0"),
+            rng_key=None,
+            training=False,
+            num_loops=num_loops,
+            compute_dtype=compute_dtype,
+            remat_core=False,
+            deep_supervision="final_only",
+            chunk_size=ce_chunk_size,
+        )
+        return loss
+
+    return jax.jit(
+        eval_impl,
+        in_shardings=(sharding.params, sharding.data),
+        out_shardings=sharding.replicated,
+    )
+
+
+# ---------------------------------------------------------------------------
+# Telemetry helpers
+# ---------------------------------------------------------------------------
+
+
+def _estimate_flops_per_token(
+    cfg: ModelConfig, params: dict[str, jax.Array], num_loops: Optional[int], deep_supervision: str
+) -> float:
+    """Approximate matmul FLOPs per token (fwd+bwd) for the MFU denominator.
+
+    Core-loop weights are reused ``R`` times per token, so they are counted ``R``
+    times; Engram table rows are gathers (not matmuls) and excluded; the tied
+    vocabulary projection is counted once per supervised exit.
+    """
+    counts = count_parameters(params)
+    p_table = counts["engram_table_params"]
+    p_core = sum(int(p.size) for k, p in params.items() if k.startswith("core."))
+    p_other = counts["total_params"] - p_table - p_core
+    R = int(num_loops) if num_loops else int(cfg.default_num_loops)
+    n_exits = R if deep_supervision == "full" else 1
+    flops = 6.0 * float(p_other + p_core * R)
+    flops += 6.0 * float(cfg.vocab_size) * float(cfg.d_emb) * float(n_exits)
+    return flops
+
+
+def _detect_peak_tflops_per_chip(dtype_name: str) -> Optional[float]:
+    """Peak dense TFLOPS per chip for MFU, only when known (TPU v5e BF16)."""
+    try:
+        kind = str(getattr(jax.devices()[0], "device_kind", "") or "")
+    except Exception:
+        return None
+    if "v5e" in kind and dtype_name == "bf16":
+        return 197e12  # TPU v5e dense BF16 per chip (~1576 TFLOPS per v5e-8)
+    return None
+
+
+def _hbm_used_bytes() -> Optional[int]:
+    """Live HBM bytes of device 0 via memory_stats(), guarded (CPU returns None)."""
+    try:
+        stats = jax.devices()[0].memory_stats()
+        if isinstance(stats, dict):
+            used = stats.get("bytes_in_use")
+            if used is not None:
+                return int(used)
+    except Exception:
+        pass
+    return None
+
+
+def _to_host_numpy(x: Any) -> Any:
+    """Bring a (possibly multi-device sharded) JAX array to a host numpy array."""
+    if isinstance(x, np.ndarray) or isinstance(x, (bool, int, float, complex)):
+        return x
+    try:
+        return np.asarray(jax.device_get(x))
+    except Exception:
+        return np.asarray(jax.device_put(x, jax.devices()[0]))
+
+
+# ---------------------------------------------------------------------------
+# CLI
+# ---------------------------------------------------------------------------
+
+
+def build_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(
+        description="Pure JAX + Optax Stage 1 pretraining on Kaggle TPU v5e-8.",
+        formatter_class=argparse.ArgumentDefaultsHelpFormatter,
+    )
+    # config / data
+    p.add_argument("--config-variant", "--variant", dest="config_variant", default="looped_engram_100m_v2b")
+    p.add_argument(
+        "--override-config",
+        default="",
+        help="Comma-separated ModelConfig key=value overrides, e.g. "
+        "'dim=192,n_heads=4,engram_2gram_primes=(89,97,101,103)'",
+    )
+    p.add_argument("--data-path", default=os.environ.get("JAX_PRETRAIN_DATA_PATH", ""))
+    p.add_argument("--source-weights", default="", help="e.g. 'fineweb=0.6,math=0.2,code=0.2'")
+    p.add_argument("--synthetic", action="store_true", help="Use deterministic synthetic tokens")
+    p.add_argument("--out-dir", default="runs/jax_stage1")
+    p.add_argument("--seed", type=int, default=42)
+    p.add_argument("--num-workers", type=int, default=1, help="Data prefetch threads (1 = exact resume)")
+    p.add_argument("--prefetch-batches", type=int, default=4)
+    # batching
+    p.add_argument("--batch-size", type=int, default=8, help="GLOBAL batch size per micro-step (must be divisible by device count)")
+    p.add_argument("--seq-len", type=int, default=2048)
+    p.add_argument("--grad-accum", type=int, default=1)
+    # steps / LR schedule
+    p.add_argument("--max-steps", type=int, default=0, help="Override step count if > 0")
+    p.add_argument("--max-tokens", type=int, default=20_000_000_000)
+    p.add_argument("--lr-schedule", default="wsd", choices=["wsd", "cosine"])
+    p.add_argument("--warmup-frac", type=float, default=0.05)
+    p.add_argument("--decay-frac", type=float, default=0.15)
+    p.add_argument("--min-lr-ratio", type=float, default=0.1)
+    p.add_argument("--wsd-decay-shape", default="linear", choices=["linear", "cosine"])
+    # optimizer (mirrors train.py / optim.py defaults)
+    p.add_argument("--optimizer", default="muon", choices=["muon", "adamw"])
+    p.add_argument("--lr", type=float, default=6e-4)
+    p.add_argument("--muon-lr", type=float, default=2e-3)
+    p.add_argument("--weight-decay", type=float, default=0.1)
+    p.add_argument("--muon-wd", type=float, default=0.03)
+    p.add_argument("--engram-lr-mult", type=float, default=5.0)
+    p.add_argument("--engram-wd", type=float, default=0.0)
+    p.add_argument("--beta1", type=float, default=0.9)
+    p.add_argument("--beta2", type=float, default=0.95)
+    p.add_argument("--eps", type=float, default=1e-8)
+    p.add_argument("--muon-momentum", type=float, default=0.95)
+    p.add_argument("--ns-steps", type=int, default=5)
+    p.add_argument("--grad-clip", type=float, default=1.0, help="0 disables global grad clipping")
+    # model compute
+    p.add_argument("--dtype", default="bf16", choices=["bf16", "fp32"], help="Matmul/activation compute dtype (master weights stay FP32)")
+    p.add_argument("--remat-core", action=argparse.BooleanOptionalAction, default=True)
+    p.add_argument("--ce-chunk-size", type=int, default=1024)
+    p.add_argument("--deep-supervision", default="full", choices=["full", "final_only"])
+    p.add_argument("--num-loops", type=int, default=0, help="0 => cfg.default_num_loops")
+    p.add_argument("--shard-engram", action="store_true", help="FSDP-style row sharding of divisible Engram tables across the data mesh axis")
+    # logging / eval / checkpointing
+    p.add_argument("--log-every", type=int, default=10)
+    p.add_argument("--eval-every", type=int, default=200, help="0 disables validation")
+    p.add_argument("--eval-batches", type=int, default=8)
+    p.add_argument("--ckpt-every", type=int, default=500, help="0 disables periodic checkpoints")
+    p.add_argument("--max-wall-mins", type=float, default=510, help="Kaggle wall-clock cutoff in minutes (0 disables)")
+    p.add_argument("--resume", default="", help="'' | 'auto' | local path | http(s) URL")
+    p.add_argument("--backup-url", default="", help="HTTP PUT base URL for async checkpoint upload")
+    p.add_argument("--backup-dir", default="", help="Optional local directory to mirror checkpoints")
+    p.add_argument("--keep-last", type=int, default=1)
+    p.add_argument("--export-pt", action=argparse.BooleanOptionalAction, default=True, help="Export PyTorch .pt checkpoints")
+    p.add_argument("--export-unfused", action=argparse.BooleanOptionalAction, default=False)
+    p.add_argument("--canon-table-path", default="")
+    p.add_argument("--allow-tokenizer-build", action="store_true")
+    p.add_argument(
+        "--max-nan-steps",
+        type=int,
+        default=10,
+        help="Consecutive non-finite steps tolerated before aborting (0 aborts on first NaN)",
+    )
+    p.add_argument("--peak-tflops-per-chip", type=float, default=0.0, help="MFU denominator override (0 = auto-detect)")
+    return p
+
+
+# ---------------------------------------------------------------------------
+# Main training driver
+# ---------------------------------------------------------------------------
+
+
+def main(argv: Optional[list[str]] = None) -> int:
+    t_wall0 = time.monotonic()
+    args = build_parser().parse_args(argv)
+    out_dir = Path(args.out_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+
+    # --- config -------------------------------------------------------------
+    overrides = _parse_override_config(args.override_config)
+    cfg = get_preset_config(args.config_variant, **overrides)
+    if args.seq_len > int(cfg.max_seq_len):
+        print(
+            f"[train_tpu] warning: --seq-len {args.seq_len} > cfg.max_seq_len {cfg.max_seq_len}",
+            flush=True,
+        )
+    num_loops = args.num_loops if args.num_loops > 0 else None
+    compute_dtype = jnp.bfloat16 if args.dtype == "bf16" else jnp.float32
+
+    n_dev = jax.device_count()
+    if args.batch_size % n_dev != 0:
+        raise SystemExit(
+            f"--batch-size {args.batch_size} must be divisible by jax.device_count()={n_dev}"
+        )
+    if args.grad_accum < 1:
+        raise SystemExit("--grad-accum must be >= 1")
+
+    tokens_per_step = args.batch_size * args.seq_len * args.grad_accum
+    if args.max_steps > 0:
+        total_steps = int(args.max_steps)
+    else:
+        total_steps = max(1, math.ceil(args.max_tokens / tokens_per_step))
+    warmup_steps = int(round(total_steps * args.warmup_frac))
+    decay_steps = int(round(total_steps * args.decay_frac))
+    decay_start = get_decay_start_step(total_steps, warmup_steps, decay_steps)
+
+    kinds = sorted({str(getattr(d, "device_kind", type(d).__name__)) for d in jax.devices()})
+    print(
+        f"[train_tpu] jax={jax.__version__} backend={jax.default_backend()} "
+        f"devices={n_dev} kinds={kinds}",
+        flush=True,
+    )
+    print(
+        f"[train_tpu] variant={args.config_variant} total_steps={total_steps} "
+        f"warmup={warmup_steps} decay={decay_steps} decay_start={decay_start} "
+        f"tokens/step={tokens_per_step:,} dtype={args.dtype} grad_accum={args.grad_accum}",
+        flush=True,
+    )
+
+    # --- params / resume (load resume checkpoint BEFORE building data loader so
+    #     restored canon_table is used for EngramCPUHasher & eval batches) ------
+    rng_key = jax.random.PRNGKey(args.seed)
+    start_step = 0
+    tokens_seen = 0
+    saved_opt_state = None
+    saved_data_state = None
+    resumed_val_ppl: Optional[float] = None
+    resumed_best_val_ppl: Optional[float] = None
+    canon_table = None
+
+    resume_spec = args.resume.strip()
+    is_auto_resume = resume_spec.lower() == "auto"
+    ckpt_path: Optional[Path] = None
+    if resume_spec:
+        try:
+            ckpt_path = ckpt.download_checkpoint(
+                resume_spec, out_dir, backup_url=args.backup_url or None
+            )
+        except FileNotFoundError:
+            if not is_auto_resume:
+                raise
+            ckpt_path = None
+        if ckpt_path is None and is_auto_resume:
+            print(
+                "[train_tpu] --resume auto: no checkpoint found locally or remotely; starting fresh.",
+                flush=True,
+            )
+
+    if ckpt_path is not None:
+        state = ckpt.load_jax_checkpoint(ckpt_path)
+        params = state["params"]
+        if state.get("config") is not None and state["config"] != cfg.to_dict():
+            print(
+                "[train_tpu] warning: checkpoint config differs from the current "
+                "--config-variant/--override-config; continuing with the current config",
+                flush=True,
+            )
+        saved_opt_state = state.get("opt_state")
+        if state.get("rng_key") is not None:
+            rng_key = state["rng_key"]
+        start_step = int(state.get("step") or 0)
+        tokens_seen = int(state.get("tokens_seen") or 0)
+        saved_data_state = state.get("data_state")
+        if state.get("val_ppl") is not None:
+            resumed_val_ppl = float(state["val_ppl"])
+        if state.get("best_val_ppl") is not None:
+            resumed_best_val_ppl = float(state["best_val_ppl"])
+        if cfg.use_engram and state.get("canon_table") is not None:
+            canon_table = np.asarray(state["canon_table"], dtype=np.int64)
+            print(
+                f"[train_tpu] restored canon_table from checkpoint (shape={canon_table.shape})",
+                flush=True,
+            )
+        print(
+            f"[train_tpu] resumed from {ckpt_path} at step {start_step} "
+            f"(tokens_seen={tokens_seen:,})",
+            flush=True,
+        )
+    else:
+        rng_key, init_key = jax.random.split(rng_key)
+        params = init_params(cfg, init_key)
+
+    param_counts = count_parameters(params)
+    print(f"[train_tpu] params: {param_counts}", flush=True)
+
+    # --- data ---------------------------------------------------------------
+    if cfg.use_engram:
+        if canon_table is None:
+            canon_table = load_or_build_canon_table(
+                cfg, args.canon_table_path or None, args.allow_tokenizer_build
+            )
+        is_identity = bool(
+            canon_table.shape == (cfg.vocab_size,)
+            and np.array_equal(
+                canon_table, np.arange(1, cfg.vocab_size + 1, dtype=np.int64)
+            )
+        )
+        n_unique_canon = int(np.unique(canon_table).size)
+        canon_kind = "IDENTITY fallback" if is_identity else "REAL canonicalization"
+        print(
+            f"[train_tpu] engram canon_table: {canon_kind} "
+            f"(shape={canon_table.shape}, unique_ids={n_unique_canon:,})",
+            flush=True,
+        )
+
+    want_eval = args.eval_every > 0 and args.eval_batches > 0
+    if args.synthetic:
+        stream = SyntheticTokenStream(cfg.vocab_size, args.seq_len, args.batch_size, seed=args.seed)
+    else:
+        if not args.data_path:
+            raise SystemExit("--data-path is required unless --synthetic is set")
+        stream = StreamingShardStream(
+            args.data_path,
+            args.seq_len,
+            args.batch_size,
+            seed=args.seed,
+            val_batches=args.eval_batches if want_eval else 0,
+            source_weights=args.source_weights or None,
+            vocab_size=cfg.vocab_size,
+        )
+    if saved_data_state is not None:
+        stream.load_state_dict(saved_data_state)
+
+    loader = None
+    uploader = None
+    metrics_file = None
+    step = start_step
+    stop_reason = "completed"
+    try:
+        loader = PrefetchingDataLoader(
+            stream,
+            cfg=cfg,
+            use_engram=bool(cfg.use_engram),
+            canon_table=canon_table,
+            prefetch_batches=args.prefetch_batches,
+            num_workers=args.num_workers,
+        )
+
+        # --- optimizer ----------------------------------------------------------
+        lr_schedule_fn = make_lr_schedule(
+            args.lr_schedule,
+            total_steps,
+            warmup_steps,
+            decay_steps,
+            args.min_lr_ratio,
+            args.wsd_decay_shape,
+        )
+        tx, _param_labels = build_optimizer(
+            cfg,
+            params,
+            optimizer_name=args.optimizer,
+            lr=args.lr,
+            muon_lr=args.muon_lr,
+            weight_decay=args.weight_decay,
+            muon_weight_decay=args.muon_wd,
+            engram_lr_mult=args.engram_lr_mult,
+            engram_weight_decay=args.engram_wd,
+            betas=(args.beta1, args.beta2),
+            eps=args.eps,
+            muon_momentum=args.muon_momentum,
+            ns_steps=args.ns_steps,
+            grad_clip_norm=args.grad_clip,
+            lr_schedule_fn=lr_schedule_fn,
+        )
+        opt_state = saved_opt_state if saved_opt_state is not None else tx.init(params)
+
+        # --- sharding -----------------------------------------------------------
+        sharding = _Sharding(params, args.shard_engram)
+        if sharding.sharded_param_names:
+            print(
+                f"[train_tpu] --shard-engram: row-sharding {sharding.sharded_param_names} "
+                f"(+ matching optimizer state) across {sharding.n_dev} devices",
+                flush=True,
+            )
+        elif args.shard_engram:
+            print(
+                "[train_tpu] --shard-engram requested but no Engram table row count is "
+                f"divisible by {sharding.n_dev} devices; all params stay replicated",
+                flush=True,
+            )
+        params = sharding.put_params(params)
+        opt_sharding_tree = sharding.opt_state_sharding(opt_state)
+        opt_state = sharding.put_opt_state(opt_state, opt_sharding_tree)
+        rng_key = jax.device_put(rng_key, sharding.replicated)
+
+        # --- compiled steps -----------------------------------------------------
+        train_step = _make_train_step(
+            cfg,
+            tx,
+            grad_accum=args.grad_accum,
+            compute_dtype=compute_dtype,
+            remat_core=args.remat_core,
+            deep_supervision=args.deep_supervision,
+            ce_chunk_size=args.ce_chunk_size,
+            num_loops=num_loops,
+            sharding=sharding,
+            opt_sharding_tree=opt_sharding_tree,
+        )
+        eval_step = (
+            _make_eval_step(
+                cfg,
+                compute_dtype=compute_dtype,
+                ce_chunk_size=args.ce_chunk_size,
+                num_loops=num_loops,
+                sharding=sharding,
+            )
+            if want_eval
+            else None
+        )
+
+        # --- eval batches (held on device) ---------------------------------------
+        eval_batches: list[dict[str, jax.Array]] = []
+        if eval_step is not None:
+            raw: list[tuple[np.ndarray, np.ndarray]] = []
+            if getattr(stream, "val_data", None):
+                raw = list(stream.val_data[: args.eval_batches])
+            else:
+                eval_stream = SyntheticTokenStream(
+                    cfg.vocab_size, args.seq_len, args.batch_size, seed=args.seed + 1
+                )
+                raw = [eval_stream.next_batch() for _ in range(args.eval_batches)]
+            hasher = EngramCPUHasher(cfg, canon_table=canon_table) if cfg.use_engram else None
+            for x, y in raw:
+                fields = {
+                    "input_ids": np.ascontiguousarray(x, dtype=np.int32),
+                    "target_ids": np.ascontiguousarray(y, dtype=np.int32),
+                }
+                if hasher is not None:
+                    eb = hasher.hash_batch(fields["input_ids"])
+                    if eb.indices is not None:
+                        fields["engram_indices"] = eb.indices
+                    if eb.signs is not None:
+                        fields["engram_signs"] = eb.signs
+                    if eb.c0 is not None:
+                        fields["engram_c0"] = eb.c0
+                eval_batches.append(
+                    {k: jax.device_put(v, sharding.data) for k, v in fields.items()}
+                )
+
+        # --- batch fetch ----------------------------------------------------------
+        def fetch_step_batch() -> dict[str, jax.Array]:
+            if args.grad_accum == 1:
+                b = loader.next_batch()
+                fields = {
+                    f: np.asarray(getattr(b, f))
+                    for f in _BATCH_FIELDS
+                    if getattr(b, f) is not None
+                }
+                return {k: jax.device_put(v, sharding.data) for k, v in fields.items()}
+            batches = [loader.next_batch() for _ in range(args.grad_accum)]
+            fields = {}
+            for f in _BATCH_FIELDS:
+                vals = [getattr(b, f) for b in batches]
+                if vals[0] is None:
+                    continue
+                fields[f] = np.stack([np.asarray(v) for v in vals], axis=0)
+            return {k: jax.device_put(v, sharding.micro) for k, v in fields.items()}
+
+        # --- checkpointing helpers ------------------------------------------------
+        uploader = ckpt.AsyncCheckpointUploader() if args.backup_url else None
+
+        def _upload(local_path: Path, remote_name: str) -> None:
+            if uploader is not None and args.backup_url:
+                uploader.submit(local_path, args.backup_url.rstrip("/") + "/" + remote_name)
+
+        def _link_or_copy(src: Path, dst: Path) -> None:
+            tmp = dst.with_name(f"{dst.name}.{os.getpid()}.tmp")
+            try:
+                try:
+                    os.link(src, tmp)
+                except OSError:
+                    shutil.copy2(src, tmp)
+                os.replace(tmp, dst)
+            except Exception:
+                try:
+                    tmp.unlink(missing_ok=True)
+                except OSError:
+                    pass
+                raise
+
+        def _data_state() -> Any:
+            try:
+                return loader.state_dict()
+            except Exception:
+                return None
+
+        def _host_params() -> dict[str, np.ndarray]:
+            return {k: _to_host_numpy(v) for k, v in params.items()}
+
+        def _host_opt_state() -> Any:
+            return jax.tree_util.tree_map(_to_host_numpy, opt_state)
+
+        def save_resume_checkpoint(step: int, tokens: int, val_ppl, best_val_ppl) -> Path:
+            tar_path = out_dir / f"ckpt_step_{step}.tar"
+            ckpt.save_jax_checkpoint(
+                tar_path,
+                _host_params(),
+                _host_opt_state(),
+                cfg,
+                step=step,
+                tokens_seen=tokens,
+                val_ppl=val_ppl,
+                best_val_ppl=best_val_ppl,
+                rng_key=rng_key,
+                data_state=_data_state(),
+                param_counts=param_counts,
+                canon_table=canon_table,
+                export_pt=False,
+            )
+            _link_or_copy(tar_path, out_dir / "ckpt_latest_jax.tar")
+            _upload(tar_path, "ckpt_latest_jax.tar")
+            if args.backup_dir:
+                ckpt.backup_checkpoint(tar_path, backup_dir=args.backup_dir)
+            protected = uploader.pending_paths() if uploader is not None else None
+            ckpt.cleanup_old_checkpoints(
+                out_dir, keep_last=args.keep_last, protected_paths=protected
+            )
+            return tar_path
+
+        def export_pt_file(path: Path, step: int, tokens: int, val_ppl, best_val_ppl) -> bool:
+            try:
+                ckpt.export_pytorch_checkpoint(
+                    path,
+                    _host_params(),
+                    cfg,
+                    step=step,
+                    tokens_seen=tokens,
+                    val_ppl=val_ppl,
+                    best_val_ppl=best_val_ppl,
+                    param_counts=param_counts,
+                    canon_table=canon_table,
+                    unfused=args.export_unfused,
+                )
+                return True
+            except Exception as exc:
+                print(
+                    f"[train_tpu] warning: failed to export {path.name}: {exc}", flush=True
+                )
+                return False
+
+        def save_stable_end(step: int, tokens: int, val_ppl, best_val_ppl) -> None:
+            saved: list[str] = []
+            if args.export_pt:
+                pt_path = out_dir / "ckpt_stable_end.pt"
+                if export_pt_file(pt_path, step, tokens, val_ppl, best_val_ppl):
+                    _upload(pt_path, "ckpt_stable_end.pt")
+                    saved.append(pt_path.name)
+            if not saved or args.backup_url:
+                tar_path = out_dir / "ckpt_stable_end_jax.tar"
+                ckpt.save_jax_checkpoint(
+                    tar_path,
+                    _host_params(),
+                    _host_opt_state(),
+                    cfg,
+                    step=step,
+                    tokens_seen=tokens,
+                    val_ppl=val_ppl,
+                    best_val_ppl=best_val_ppl,
+                    rng_key=rng_key,
+                    data_state=_data_state(),
+                    param_counts=param_counts,
+                    canon_table=canon_table,
+                    export_pt=False,
+                )
+                _upload(tar_path, "ckpt_stable_end_jax.tar")
+                saved.append(tar_path.name)
+            print(
+                f"[train_tpu] WSD stable-end reached at step {step}/{total_steps}; "
+                f"saved {saved} (pre-decay Stage 2 branch point)",
+                flush=True,
+            )
+
+        # --- metrics ---------------------------------------------------------------
+        metrics_file = open(out_dir / "metrics.jsonl", "a", buffering=1)
+        flops_per_token = _estimate_flops_per_token(cfg, params, num_loops, args.deep_supervision)
+        peak_tflops = (
+            args.peak_tflops_per_chip
+            if args.peak_tflops_per_chip > 0
+            else _detect_peak_tflops_per_chip(args.dtype)
+        )
+        hbm_peak = 0
+        last_val_ppl: Optional[float] = resumed_val_ppl
+        best_val_ppl: Optional[float] = resumed_best_val_ppl
+
+        def log_step(step, tokens, loss, final_loss, grad_norm, dt, lr_mult) -> None:
+            nonlocal hbm_peak
+            tok_s = tokens_per_step / dt if dt > 0 else 0.0
+            mfu = None
+            if peak_tflops and dt > 0:
+                mfu = (flops_per_token * tokens_per_step / dt) / (peak_tflops * sharding.n_dev)
+            hbm = _hbm_used_bytes()
+            if hbm is not None:
+                hbm_peak = max(hbm_peak, hbm)
+            elapsed_mins = (time.monotonic() - t_wall0) / 60.0
+            rec = {
+                "step": step,
+                "tokens_seen": tokens,
+                "loss": loss,
+                "final_loss": final_loss,
+                "lr": args.lr * lr_mult,
+                "muon_lr": args.muon_lr * lr_mult,
+                "grad_norm": grad_norm,
+                "tok_per_s": tok_s,
+                "step_ms": dt * 1000.0,
+                "mfu": mfu,
+                "hbm_used_mb": (hbm / 2**20) if hbm is not None else None,
+                "hbm_peak_mb": (hbm_peak / 2**20) if hbm_peak else None,
+                "wall_mins": elapsed_mins,
+            }
+            metrics_file.write(json.dumps(rec) + "\n")
+            mfu_s = f"{mfu:.3f}" if mfu is not None else "n/a"
+            hbm_s = f"{hbm / 2**30:.2f}GiB" if hbm is not None else "n/a"
+            print(
+                f"[step {step}/{total_steps}] loss={loss:.4f} final={final_loss:.4f} "
+                f"lr={args.lr * lr_mult:.2e} gn={grad_norm:.3f} tok/s={tok_s:,.0f} "
+                f"step_ms={dt * 1000:.0f} mfu={mfu_s} hbm={hbm_s} "
+                f"tokens={tokens:,} elapsed={elapsed_mins:.1f}m",
+                flush=True,
+            )
+
+        def run_eval() -> tuple[float, float]:
+            losses = [float(eval_step(params, mb)) for mb in eval_batches]
+            val_loss = sum(losses) / max(1, len(losses))
+            return val_loss, math.exp(min(val_loss, 80.0))
+
+        # --- signals ----------------------------------------------------------------
+        stop_flag = {"requested": False}
+
+        def _signal_handler(signum, _frame) -> None:
+            stop_flag["requested"] = True
+            print(
+                f"[train_tpu] signal {signum} received; saving and exiting after the current step",
+                flush=True,
+            )
+
+        signal.signal(signal.SIGINT, _signal_handler)
+        signal.signal(signal.SIGTERM, _signal_handler)
+
+        # --- training loop -----------------------------------------------------------
+        saved_stable_end = start_step >= decay_start
+        consecutive_nan_steps = 0
+        skipped_nan_steps = 0
+        while step < total_steps:
+            if stop_flag["requested"]:
+                stop_reason = "signal"
+                break
+            elapsed_mins = (time.monotonic() - t_wall0) / 60.0
+            if args.max_wall_mins > 0 and elapsed_mins >= args.max_wall_mins:
+                stop_reason = "wall"
+                break
+
+            t0 = time.perf_counter()
+            mb = fetch_step_batch()
+            params, opt_state, rng_key, metrics = train_step(params, opt_state, rng_key, mb)
+            # Single host sync + boolean transfer; avoids 4 transfers on non-log steps.
+            finite = bool(metrics["finite"])
+            dt = time.perf_counter() - t0
+
+            if not finite:
+                consecutive_nan_steps += 1
+                skipped_nan_steps += 1
+                loss = float(metrics["loss"])
+                final_loss = float(metrics["final_loss"])
+                grad_norm = float(metrics["grad_norm"])
+                print(
+                    f"[train_tpu] WARNING: non-finite loss/grad after step {step} "
+                    f"(loss={loss}, final_loss={final_loss}, grad_norm={grad_norm}; "
+                    f"consecutive_nan={consecutive_nan_steps}/{args.max_nan_steps}, "
+                    f"total_skipped={skipped_nan_steps}); "
+                    "params and optimizer state were rolled back by the in-step guard.",
+                    flush=True,
+                )
+                if consecutive_nan_steps > args.max_nan_steps:
+                    print(
+                        f"[train_tpu] FATAL: exceeded --max-nan-steps={args.max_nan_steps} "
+                        f"at step {step}; saving checkpoint and aborting.",
+                        flush=True,
+                    )
+                    stop_reason = "nan"
+                    break
+                continue
+
+            consecutive_nan_steps = 0
+            step += 1
+            tokens_seen += tokens_per_step
+
+            should_log = args.log_every > 0 and (
+                step % args.log_every == 0
+                or step == total_steps
+                or step == start_step + 1
+            )
+            if should_log:
+                loss = float(metrics["loss"])
+                final_loss = float(metrics["final_loss"])
+                grad_norm = float(metrics["grad_norm"])
+                lr_mult = get_lr_multiplier(
+                    args.lr_schedule,
+                    step - 1,
+                    total_steps,
+                    warmup_steps,
+                    decay_steps,
+                    args.min_lr_ratio,
+                    args.wsd_decay_shape,
+                )
+                log_step(step, tokens_seen, loss, final_loss, grad_norm, dt, lr_mult)
+
+            if eval_step is not None and step % args.eval_every == 0:
+                val_loss, val_ppl = run_eval()
+                last_val_ppl = val_ppl
+                if best_val_ppl is None or val_ppl < best_val_ppl:
+                    best_val_ppl = val_ppl
+                print(
+                    f"[eval] step={step} val_loss={val_loss:.4f} val_ppl={val_ppl:.2f} "
+                    f"best={best_val_ppl:.2f}",
+                    flush=True,
+                )
+                metrics_file.write(
+                    json.dumps(
+                        {
+                            "step": step,
+                            "tokens_seen": tokens_seen,
+                            "val_loss": val_loss,
+                            "val_ppl": val_ppl,
+                            "wall_mins": (time.monotonic() - t_wall0) / 60.0,
+                        }
+                    )
+                    + "\n"
+                )
+
+            if (
+                not saved_stable_end
+                and args.lr_schedule == "wsd"
+                and decay_steps > 0
+                and decay_start > 0
+                and step == decay_start
+            ):
+                saved_stable_end = True
+                save_stable_end(step, tokens_seen, last_val_ppl, best_val_ppl)
+
+            if args.ckpt_every > 0 and step % args.ckpt_every == 0 and step < total_steps:
+                save_resume_checkpoint(step, tokens_seen, last_val_ppl, best_val_ppl)
+                print(f"[train_tpu] periodic checkpoint at step {step}", flush=True)
+
+        # --- final save ---------------------------------------------------------
+        if step > start_step or stop_reason != "completed":
+            save_resume_checkpoint(step, tokens_seen, last_val_ppl, best_val_ppl)
+            if args.export_pt:
+                pt_path = out_dir / "ckpt_latest.pt"
+                if export_pt_file(pt_path, step, tokens_seen, last_val_ppl, best_val_ppl):
+                    _upload(pt_path, "ckpt_latest.pt")
+    finally:
+        if uploader is not None:
+            try:
+                ok = uploader.wait_all(timeout=600)
+                print(f"[train_tpu] checkpoint uploads finished ok={ok}", flush=True)
+            except Exception as exc:
+                print(
+                    f"[train_tpu] warning: failed while waiting for uploads: {exc}",
+                    flush=True,
+                )
+            finally:
+                try:
+                    uploader.close()
+                except Exception:
+                    pass
+        if metrics_file is not None:
+            try:
+                metrics_file.close()
+            except Exception:
+                pass
+        if loader is not None:
+            try:
+                loader.close()
+            except Exception:
+                pass
+
+    elapsed_mins = (time.monotonic() - t_wall0) / 60.0
+    if stop_reason == "wall":
+        print(
+            f"[train_tpu] wall-clock cutoff reached ({elapsed_mins:.1f}m >= "
+            f"{args.max_wall_mins}m); final resume checkpoint + .pt export saved at "
+            f"step {step} (tokens_seen={tokens_seen:,}); exiting cleanly.",
+            flush=True,
+        )
+        return 0
+    if stop_reason == "signal":
+        print(
+            f"[train_tpu] interrupted; final checkpoint saved at step {step} "
+            f"(tokens_seen={tokens_seen:,}); exiting cleanly.",
+            flush=True,
+        )
+        return 0
+    if stop_reason == "nan":
+        print(
+            f"[train_tpu] aborting due to non-finite loss at step {step}; "
+            "checkpoint saved for inspection.",
+            flush=True,
+        )
+        return 1
+    print(
+        f"[train_tpu] training complete: step {step}/{total_steps} "
+        f"tokens_seen={tokens_seen:,} elapsed={elapsed_mins:.1f}m",
+        flush=True,
+    )
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

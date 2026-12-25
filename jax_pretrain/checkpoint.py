@@ -1,0 +1,1292 @@
+"""JAX <-> PyTorch checkpoint conversion, pure-JAX checkpoint save/load, and cp.hkub.us upload/resume.
+
+Part of the pure JAX + Optax Stage 1 pretrain port (see docs/JAX_TPU_PORT_HANDOFF.md).
+
+Design notes:
+  - ``jax_params`` is a flat ``dict[str, jax.Array]`` of FP32 master weights whose keys and
+    shapes match PyTorch ``LoopedTransformer.state_dict()`` / ``PlainTransformer.state_dict()``
+    (trainable float params only; ``engram_table.canon_table`` is NOT part of ``jax_params`` —
+    it travels separately as an int64 numpy array).
+  - PyTorch is imported lazily inside functions so pure-JAX environments (Kaggle TPU) can use
+    every checkpointing feature except direct ``.pt`` export.
+  - Optimizer state is serialized via ``jax.tree_util.tree_flatten`` + pickled treedef so ANY
+    Optax optimizer state round-trips bit-for-bit.
+  - All writes are atomic (unique tmp file + fsync + os.replace) so a Kaggle session kill
+    mid-save never corrupts a checkpoint.
+  - Credentials for cp.hkub.us are read from env vars (``CP_HKUB_TOKEN`` / ``CP_HKUB_AUTH`` /
+    ``CP_HKUB_USER`` + ``CP_HKUB_PASS``) and are NEVER printed to logs.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import pickle
+import queue
+import shutil
+import subprocess
+import tarfile
+import tempfile
+import threading
+import urllib.parse
+import uuid
+from pathlib import Path
+from typing import Any, Iterable, Optional
+
+import numpy as np
+
+CHECKPOINT_FORMAT_VERSION = 1
+
+_CKPT_STEP_RE_PREFIX = "ckpt_step_"
+_JAX_TAR_SUFFIXES = (".tar.gz", ".tgz", ".tar")
+
+
+# ---------------------------------------------------------------------------
+# Small helpers
+# ---------------------------------------------------------------------------
+
+
+def _unique_tmp_path(target: Path) -> Path:
+    return target.with_name(f"{target.name}.{os.getpid()}.{uuid.uuid4().hex[:8]}.tmp")
+
+
+def _atomic_write_bytes(path: Path, data: bytes) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = _unique_tmp_path(path)
+    try:
+        with open(tmp, "wb") as f:
+            f.write(data)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, path)
+    except Exception:
+        try:
+            tmp.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
+
+
+def _to_jsonable(obj: Any) -> Any:
+    """Recursively convert tuples/numpy scalars/arrays to JSON-safe structures."""
+    if isinstance(obj, dict):
+        return {str(k): _to_jsonable(v) for k, v in obj.items()}
+    if isinstance(obj, (list, tuple)):
+        return [_to_jsonable(v) for v in obj]
+    if isinstance(obj, np.ndarray):
+        return [_to_jsonable(v) for v in obj.tolist()]
+    if isinstance(obj, np.generic):
+        return obj.item()
+    if isinstance(obj, (str, int, float, bool)) or obj is None:
+        return obj
+    return str(obj)
+
+
+def _from_jsonable(obj: Any) -> Any:
+    """Inverse of _to_jsonable for structures that must be tuples (e.g. random state)."""
+    if isinstance(obj, dict):
+        return {k: _from_jsonable(v) for k, v in obj.items()}
+    if isinstance(obj, list):
+        return tuple(_from_jsonable(v) for v in obj)
+    return obj
+
+
+def _strip_wrapper_prefixes(key: str) -> str:
+    """Strip torch.compile (``_orig_mod.``) / DDP (``module.``) prefixes, repeatedly."""
+    changed = True
+    while changed:
+        changed = False
+        for prefix in ("_orig_mod.", "module."):
+            if key.startswith(prefix):
+                key = key[len(prefix):]
+                changed = True
+    return key
+
+
+# ---------------------------------------------------------------------------
+# Env credentials (never logged)
+# ---------------------------------------------------------------------------
+
+_CRED_ENV_VARS = ("CP_HKUB_TOKEN", "CP_HKUB_AUTH", "CP_HKUB_USER", "CP_HKUB_PASS")
+
+
+def _env_auth_headers() -> dict[str, str]:
+    headers: dict[str, str] = {}
+    token = os.environ.get("CP_HKUB_TOKEN")
+    if token:
+        headers["Authorization"] = f"Bearer {token}"
+    elif os.environ.get("CP_HKUB_AUTH"):
+        headers["Authorization"] = os.environ["CP_HKUB_AUTH"]
+    return headers
+
+
+def _env_auth_tuple() -> Optional[tuple[str, str]]:
+    user = os.environ.get("CP_HKUB_USER")
+    if user:
+        return (user, os.environ.get("CP_HKUB_PASS", ""))
+    return None
+
+
+def _sanitize_message(msg: str) -> str:
+    """Remove any credential values from a message before logging."""
+    for var in _CRED_ENV_VARS:
+        val = os.environ.get(var)
+        if val:
+            msg = msg.replace(val, "***")
+    return msg
+
+
+# ---------------------------------------------------------------------------
+# 1. JAX <-> PyTorch state_dict conversion
+# ---------------------------------------------------------------------------
+
+
+def _param_to_numpy(value: Any) -> np.ndarray:
+    """Bring a JAX array (or numpy array) to host as a numpy array."""
+    import jax
+
+    if isinstance(value, np.ndarray):
+        return value
+    return np.asarray(jax.device_get(value))
+
+
+def jax_params_to_torch_state_dict(
+    params: dict[str, Any],
+    cfg: Any,
+    canon_table: Optional[np.ndarray] = None,
+    unfused: bool = False,
+    dtype: str = "fp32",
+) -> dict[str, Any]:
+    """Convert flat JAX params to a PyTorch ``state_dict`` loadable with ``strict=True``.
+
+    Args:
+        params: flat dict of JAX arrays (FP32 master weights), keys matching the PyTorch
+            ``state_dict()`` (fused format, no ``engram_table.canon_table``).
+        cfg: ModelConfig (duck-typed: needs ``use_engram``, ``vocab_size``, ``n_heads``,
+            ``head_dim``, ``n_kv_heads``, ``d_ff``, ``engram_2gram_primes``,
+            ``engram_3gram_primes``).
+        canon_table: optional int64 array of shape ``(vocab_size,)``; defaults to the
+            identity table ``arange(1, vocab_size + 1)``.
+        unfused: if True, split ``.attn.qkv_proj.weight`` -> q/k/v_proj,
+            ``.ffn.gate_up_proj.weight`` -> gate/up_proj, and
+            ``engram_table.table.weight`` -> ``tables_2gram.*`` / ``tables_3gram.*``,
+            exactly matching ``model.convert_state_dict_to_unfused``.
+        dtype: "fp32" or "bf16" for the float tensors.
+
+    Returns:
+        dict[str, torch.Tensor] ready for ``build_model(cfg).load_state_dict(sd, strict=True)``.
+    """
+    import torch
+
+    if dtype not in ("fp32", "bf16"):
+        raise ValueError(f"dtype must be 'fp32' or 'bf16', got {dtype!r}")
+
+    sd: dict[str, torch.Tensor] = {}
+    for k, v in params.items():
+        if k.endswith("engram_table.canon_table"):
+            continue  # canon table is added explicitly below
+        arr = np.ascontiguousarray(_param_to_numpy(v))
+        if not np.issubdtype(arr.dtype, np.floating):
+            arr = arr.astype(np.float32)
+        if not arr.flags.writeable:
+            # jax.device_get returns read-only arrays; torch.from_numpy on those is
+            # undefined behavior if the tensor is ever written to.
+            arr = arr.copy()
+        t = torch.from_numpy(arr)
+        sd[k] = t.to(torch.bfloat16) if dtype == "bf16" else t.to(torch.float32)
+
+    if bool(getattr(cfg, "use_engram", False)):
+        vocab_size = int(cfg.vocab_size)
+        if canon_table is None:
+            canon = np.arange(1, vocab_size + 1, dtype=np.int64)
+        else:
+            canon = np.asarray(canon_table, dtype=np.int64)
+        if canon.shape != (vocab_size,):
+            raise ValueError(f"canon_table shape {canon.shape} != ({vocab_size},)")
+        if not canon.flags.writeable:
+            canon = canon.copy()
+        sd["engram_table.canon_table"] = torch.from_numpy(np.ascontiguousarray(canon))
+
+    if unfused:
+        sd = _unfuse_state_dict_torch(sd, cfg)
+    return sd
+
+
+def _unfuse_state_dict_torch(sd: dict[str, Any], cfg: Any) -> dict[str, Any]:
+    """Mirror of model.convert_state_dict_to_unfused (operates on torch tensors)."""
+    q_dim = int(cfg.n_heads) * int(cfg.head_dim)
+    kv_dim = int(cfg.n_kv_heads) * int(cfg.head_dim)
+    d_ff = int(cfg.d_ff)
+    out = dict(sd)
+    for k in list(out.keys()):
+        if k.endswith(".attn.qkv_proj.weight"):
+            prefix = k[: -len("qkv_proj.weight")]
+            w_qkv = out.pop(k)
+            w_q, w_k, w_v = w_qkv.split((q_dim, kv_dim, kv_dim), dim=0)
+            out[prefix + "q_proj.weight"] = w_q.contiguous()
+            out[prefix + "k_proj.weight"] = w_k.contiguous()
+            out[prefix + "v_proj.weight"] = w_v.contiguous()
+        elif k.endswith(".ffn.gate_up_proj.weight"):
+            prefix = k[: -len("gate_up_proj.weight")]
+            w_gu = out.pop(k)
+            w_g, w_u = w_gu.split((d_ff, d_ff), dim=0)
+            out[prefix + "gate_proj.weight"] = w_g.contiguous()
+            out[prefix + "up_proj.weight"] = w_u.contiguous()
+
+    for k in list(out.keys()):
+        if k == "engram_table.table.weight" or k.endswith(".engram_table.table.weight"):
+            ep = k[: -len("engram_table.table.weight")]
+            w_tbl = out.pop(k)
+            sizes = list(cfg.engram_2gram_primes) + list(cfg.engram_3gram_primes)
+            if sum(sizes) != w_tbl.shape[0]:
+                raise ValueError(
+                    f"Cannot unfuse {k}: sum(engram primes)={sum(sizes)} != rows={w_tbl.shape[0]}"
+                )
+            chunks = w_tbl.split(sizes, dim=0)
+            n2 = len(cfg.engram_2gram_primes)
+            for i in range(n2):
+                out[f"{ep}engram_table.tables_2gram.{i}.weight"] = chunks[i].contiguous()
+            for j in range(len(cfg.engram_3gram_primes)):
+                out[f"{ep}engram_table.tables_3gram.{j}.weight"] = chunks[n2 + j].contiguous()
+    return out
+
+
+def _fuse_state_dict_torch(sd: dict[str, Any]) -> dict[str, Any]:
+    """Mirror of model.convert_state_dict_to_fused (operates on torch tensors)."""
+    import torch
+
+    out = dict(sd)
+    for k in list(out.keys()):
+        if k.endswith(".attn.q_proj.weight"):
+            prefix = k[: -len("q_proj.weight")]
+            kk = prefix + "k_proj.weight"
+            vk = prefix + "v_proj.weight"
+            qkv_k = prefix + "qkv_proj.weight"
+            if qkv_k not in out and kk in out and vk in out:
+                out[qkv_k] = torch.cat((out.pop(k), out.pop(kk), out.pop(vk)), dim=0)
+        elif k.endswith(".ffn.gate_proj.weight"):
+            prefix = k[: -len("gate_proj.weight")]
+            uk = prefix + "up_proj.weight"
+            gu_k = prefix + "gate_up_proj.weight"
+            if gu_k not in out and uk in out:
+                out[gu_k] = torch.cat((out.pop(k), out.pop(uk)), dim=0)
+
+    # Fuse legacy 8-table Engram embeddings (tables_2gram.*, tables_3gram.*) -> table.weight
+    eng_prefixes: set[str] = set()
+    for k in out:
+        for marker in ("engram_table.tables_2gram.", "engram_table.tables_3gram."):
+            idx = k.find(marker)
+            if idx != -1 and k.endswith(".weight"):
+                eng_prefixes.add(k[:idx])
+    for ep in sorted(eng_prefixes):
+        fused_k = f"{ep}engram_table.table.weight"
+        p2 = f"{ep}engram_table.tables_2gram."
+        p3 = f"{ep}engram_table.tables_3gram."
+        t2_keys = sorted(
+            (
+                k
+                for k in out
+                if k.startswith(p2)
+                and k.endswith(".weight")
+                and k[len(p2): -len(".weight")].isdigit()
+            ),
+            key=lambda s: int(s[len(p2): -len(".weight")]),
+        )
+        t3_keys = sorted(
+            (
+                k
+                for k in out
+                if k.startswith(p3)
+                and k.endswith(".weight")
+                and k[len(p3): -len(".weight")].isdigit()
+            ),
+            key=lambda s: int(s[len(p3): -len(".weight")]),
+        )
+        legacy_eng = t2_keys + t3_keys
+        if not legacy_eng:
+            continue
+        if fused_k in out:
+            for k in legacy_eng:
+                out.pop(k, None)
+        else:
+            out[fused_k] = torch.cat([out.pop(k) for k in legacy_eng], dim=0)
+    return out
+
+
+def torch_state_dict_to_jax_params(
+    state_dict: dict[str, Any],
+    cfg: Any = None,
+) -> tuple[dict[str, Any], Optional[np.ndarray]]:
+    """Convert a PyTorch ``state_dict`` to flat FP32 JAX params + optional canon table.
+
+    Handles ``_orig_mod.`` / ``module.`` wrapper prefixes, fuses legacy unfused keys
+    (q/k/v_proj -> qkv_proj, gate/up_proj -> gate_up_proj, tables_2gram/3gram ->
+    engram_table.table.weight), extracts ``engram_table.canon_table`` as int64 numpy,
+    and keeps only floating-point tensors (trainable params).
+
+    Returns:
+        ``(jax_params_fp32, canon_table_np_or_None)``.
+    """
+    import jax.numpy as jnp
+
+    stripped: dict[str, Any] = {}
+    for k, v in state_dict.items():
+        stripped[_strip_wrapper_prefixes(k)] = v
+
+    fused = _fuse_state_dict_torch(stripped)
+
+    def _tensor_to_np(v: Any) -> np.ndarray:
+        if hasattr(v, "detach"):
+            import torch
+
+            v_cpu = v.detach().cpu()
+            if v_cpu.dtype == torch.bfloat16:
+                return v_cpu.float().numpy().copy()
+            return v_cpu.numpy().copy()
+        return np.array(v, copy=True)
+
+    canon_table: Optional[np.ndarray] = None
+    params: dict[str, Any] = {}
+    for k, v in fused.items():
+        if k.endswith("engram_table.canon_table"):
+            arr = _tensor_to_np(v)
+            canon_table = np.array(arr, dtype=np.int64, copy=True)
+            continue
+        arr = _tensor_to_np(v)
+        if not np.issubdtype(arr.dtype, np.floating):
+            continue  # skip non-trainable integer buffers
+        params[k] = jnp.array(np.ascontiguousarray(arr), dtype=jnp.float32, copy=True)
+    return params, canon_table
+
+
+# ---------------------------------------------------------------------------
+# 2. PyTorch .pt export (lazy torch import)
+# ---------------------------------------------------------------------------
+
+
+def export_pytorch_checkpoint(
+    path: str | Path,
+    params: dict[str, Any],
+    cfg: Any,
+    *,
+    step: int,
+    tokens_seen: int,
+    val_ppl: Optional[float] = None,
+    best_val_ppl: Optional[float] = None,
+    param_counts: Optional[dict[str, int]] = None,
+    canon_table: Optional[np.ndarray] = None,
+    unfused: bool = False,
+    dtype: str = "fp32",
+    optimizer_state_dict: Any = None,
+    data_state: Optional[dict[str, Any]] = None,
+    rng_state: Any = None,
+    extra_meta: Optional[dict[str, Any]] = None,
+    backup_dir: str = "",
+    backup_url: str = "",
+) -> Path:
+    """Atomically write a PyTorch ``.pt`` weights + metadata checkpoint from JAX params.
+
+    Exports model weights, config, and training metadata compatible with downstream
+    PyTorch consumers: Stage 2 KD, Stage 3 SFT, Stage 4 GRPO, ``eval_mc.py``, and
+    ``eval_reasoning.py`` (via ``build_model(cfg).load_state_dict(ckpt["model_state_dict"], strict=True)``).
+
+    Note: By default (``optimizer_state_dict=None``), this export does NOT include
+    PyTorch optimizer state and is therefore NOT intended for full PyTorch
+    optimizer-state resume via ``train.py --resume``. For Stage 1 JAX/TPU resume
+    with full Optax state, use ``save_jax_checkpoint`` (``.tar`` / directory).
+
+    Payload schema::
+
+        {"config": cfg.to_dict(), "model_state_dict": sd, "step": step,
+         "tokens_seen": tokens_seen, "val_ppl": val_ppl, "best_val_ppl": best_val_ppl,
+         "param_counts": param_counts, ...}
+
+    ``torch`` is imported lazily inside this function. Returns the written path.
+    """
+    import torch
+
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    sd = jax_params_to_torch_state_dict(
+        params, cfg, canon_table=canon_table, unfused=unfused, dtype=dtype
+    )
+    payload: dict[str, Any] = {
+        "config": cfg.to_dict() if hasattr(cfg, "to_dict") else dict(cfg),
+        "model_state_dict": sd,
+        "step": int(step),
+        "tokens_seen": int(tokens_seen),
+        "val_ppl": val_ppl,
+        "best_val_ppl": best_val_ppl,
+        "param_counts": param_counts or {},
+    }
+    if optimizer_state_dict is not None:
+        payload["optimizer_state_dict"] = optimizer_state_dict
+    if data_state is not None:
+        payload["data_state"] = data_state
+    if rng_state is not None:
+        payload["rng_state"] = rng_state
+    if extra_meta:
+        payload.update(extra_meta)
+
+    tmp_path = _unique_tmp_path(path)
+    try:
+        with open(tmp_path, "wb") as f:
+            torch.save(payload, f)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp_path, path)
+    except Exception:
+        try:
+            tmp_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
+
+    if backup_dir or backup_url:
+        backup_checkpoint(path, backup_dir=backup_dir, backup_url=backup_url)
+    return path
+
+
+def backup_checkpoint(path: Path, backup_dir: str = "", backup_url: str = "") -> None:
+    """Optionally copy checkpoint to backup_dir or HTTP PUT to backup_url (non-fatal).
+
+    Mirrors ``train.backup_checkpoint``; credentials come from env vars and are never logged.
+    """
+    path = Path(path)
+    if backup_dir:
+        tmp_dst: Optional[Path] = None
+        try:
+            dst_dir = Path(backup_dir)
+            dst_dir.mkdir(parents=True, exist_ok=True)
+            final_dst = dst_dir / path.name
+            tmp_dst = _unique_tmp_path(final_dst)
+            shutil.copy2(path, tmp_dst)
+            os.replace(tmp_dst, final_dst)
+        except Exception as err:
+            if tmp_dst is not None:
+                try:
+                    tmp_dst.unlink(missing_ok=True)
+                except OSError:
+                    pass
+            print(f"[backup-dir] warning: failed to copy {path.name}: {err}", flush=True)
+
+    if backup_url:
+        try:
+            _http_put_file(path, _join_url(backup_url, path.name), timeout=300)
+        except Exception as err:
+            print(
+                f"[backup-url] warning: failed to upload {path.name}: "
+                f"{_sanitize_message(str(err))}",
+                flush=True,
+            )
+
+
+def _join_url(base_url: str, name: str) -> str:
+    parts = urllib.parse.urlsplit(base_url)
+    new_path = parts.path.rstrip("/") + "/" + urllib.parse.quote(name)
+    return urllib.parse.urlunsplit((parts.scheme, parts.netloc, new_path, parts.query, parts.fragment))
+
+
+# ---------------------------------------------------------------------------
+# 3. Optimizer state (Optax pytree) serialization
+# ---------------------------------------------------------------------------
+
+
+def _save_opt_state(path: Path, opt_state: Any) -> dict[str, Any]:
+    """Flatten an Optax state pytree to npz leaves + pickled treedef (bit-for-bit restore)."""
+    import jax
+
+    leaves, treedef = jax.tree_util.tree_flatten(opt_state)
+    arrays: dict[str, np.ndarray] = {}
+    leaf_meta: list[dict[str, Any]] = []
+    for i, leaf in enumerate(leaves):
+        py_type: Optional[str] = None
+        if isinstance(leaf, bool):
+            arr, py_type = np.asarray(leaf), "bool"
+        elif isinstance(leaf, int):
+            arr, py_type = np.asarray(leaf), "int"
+        elif isinstance(leaf, float):
+            arr, py_type = np.asarray(leaf), "float"
+        elif isinstance(leaf, complex):
+            arr, py_type = np.asarray(leaf), "complex"
+        else:
+            arr = np.asarray(_param_to_numpy(leaf))
+        arrays[f"leaf_{i:06d}"] = arr
+        leaf_meta.append(
+            {
+                "dtype": str(arr.dtype),
+                "shape": list(arr.shape),
+                "py_type": py_type,
+            }
+        )
+    treedef_bytes = pickle.dumps(treedef)
+    arrays["__treedef__"] = np.frombuffer(treedef_bytes, dtype=np.uint8)
+    arrays["__leaf_meta__"] = np.frombuffer(
+        json.dumps(leaf_meta).encode("utf-8"), dtype=np.uint8
+    )
+    tmp = _unique_tmp_path(path)
+    try:
+        with open(tmp, "wb") as f:
+            np.savez(f, **arrays)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, path)
+    except Exception:
+        try:
+            tmp.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
+    return {
+        "num_leaves": len(leaves),
+        "treedef_pickle_sha256": hashlib.sha256(treedef_bytes).hexdigest(),
+        "treedef_pickle_bytes": len(treedef_bytes),
+    }
+
+
+def _load_opt_state(path: Path) -> Any:
+    """Restore an Optax state pytree saved by ``_save_opt_state``."""
+    import jax
+    import jax.numpy as jnp
+
+    with np.load(path, allow_pickle=False) as data:
+        treedef = pickle.loads(data["__treedef__"].tobytes())
+        leaf_meta = json.loads(data["__leaf_meta__"].tobytes().decode("utf-8"))
+        leaves: list[Any] = []
+        for i, meta in enumerate(leaf_meta):
+            arr = data[f"leaf_{i:06d}"]
+            py_type = meta.get("py_type")
+            if py_type == "bool":
+                leaves.append(bool(arr))
+            elif py_type == "int":
+                leaves.append(int(arr))
+            elif py_type == "float":
+                leaves.append(float(arr))
+            elif py_type == "complex":
+                leaves.append(complex(arr))
+            else:
+                leaves.append(jnp.asarray(arr))
+    return jax.tree_util.tree_unflatten(treedef, leaves)
+
+
+# ---------------------------------------------------------------------------
+# 4. RNG key serialization
+# ---------------------------------------------------------------------------
+
+
+def _serialize_rng_key(rng_key: Any) -> Optional[dict[str, Any]]:
+    if rng_key is None:
+        return None
+    import jax
+
+    typed = False
+    try:
+        typed = bool(jax.dtypes.issubdtype(rng_key.dtype, jax.dtypes.prng_key))
+    except Exception:
+        typed = False
+    if typed:
+        data = np.asarray(jax.device_get(jax.random.key_data(rng_key)))
+    else:
+        data = np.asarray(_param_to_numpy(rng_key))
+    return {
+        "typed": typed,
+        "dtype": str(data.dtype),
+        "shape": list(data.shape),
+        "data": _to_jsonable(data),
+    }
+
+
+def _deserialize_rng_key(spec: Optional[dict[str, Any]]) -> Any:
+    if not spec:
+        return None
+    import jax
+    import jax.numpy as jnp
+
+    data = jnp.asarray(np.asarray(spec["data"], dtype=np.uint32)).reshape(tuple(spec["shape"]))
+    if spec.get("typed"):
+        return jax.random.wrap_key_data(data)
+    return data
+
+
+# ---------------------------------------------------------------------------
+# 5. Full JAX training checkpoint save & load
+# ---------------------------------------------------------------------------
+
+
+def _save_params_file(dir_path: Path, params: dict[str, Any]) -> str:
+    """Save params as safetensors (preferred) or npz fallback. Returns the filename used."""
+    arrays = {k: np.ascontiguousarray(_param_to_numpy(v)) for k, v in params.items()}
+    st_path = dir_path / "params.safetensors"
+    try:
+        from safetensors.numpy import save_file as st_save_file
+
+        tmp = _unique_tmp_path(st_path)
+        try:
+            st_save_file(arrays, str(tmp))
+            os.replace(tmp, st_path)
+        except Exception:
+            try:
+                tmp.unlink(missing_ok=True)
+            except OSError:
+                pass
+            raise
+        return "params.safetensors"
+    except Exception:
+        npz_path = dir_path / "params.npz"
+        tmp = _unique_tmp_path(npz_path)
+        try:
+            with open(tmp, "wb") as f:
+                np.savez(f, **arrays)
+                f.flush()
+                os.fsync(f.fileno())
+            os.replace(tmp, npz_path)
+        except Exception:
+            try:
+                tmp.unlink(missing_ok=True)
+            except OSError:
+                pass
+            raise
+        return "params.npz"
+
+
+def _load_params_file(dir_path: Path, meta: dict[str, Any]) -> dict[str, np.ndarray]:
+    name = meta.get("files", {}).get("params", "params.safetensors")
+    path = dir_path / name
+    if not path.exists():
+        # Fall back to whichever file is present.
+        for candidate in ("params.safetensors", "params.npz"):
+            if (dir_path / candidate).exists():
+                path = dir_path / candidate
+                break
+    if path.name.endswith(".safetensors"):
+        from safetensors.numpy import load_file as st_load_file
+
+        return dict(st_load_file(str(path)))
+    with np.load(path, allow_pickle=False) as data:
+        return {k: data[k] for k in data.files}
+
+
+def _save_jax_checkpoint_dir(
+    dir_path: Path,
+    params: dict[str, Any],
+    opt_state: Any,
+    cfg: Any,
+    *,
+    step: int,
+    tokens_seen: int,
+    val_ppl: Optional[float],
+    best_val_ppl: Optional[float],
+    rng_key: Any,
+    data_state: Optional[dict[str, Any]],
+    param_counts: Optional[dict[str, int]],
+    canon_table: Optional[np.ndarray],
+    export_pt: bool,
+    pt_filename: str,
+    pt_unfused: bool,
+    pt_dtype: str,
+    optimizer_state_dict: Any,
+    extra_meta: Optional[dict[str, Any]],
+) -> None:
+    dir_path.mkdir(parents=True, exist_ok=True)
+
+    meta: dict[str, Any] = {
+        "format": "jax_pretrain_checkpoint",
+        "format_version": CHECKPOINT_FORMAT_VERSION,
+        "config": cfg.to_dict() if (cfg is not None and hasattr(cfg, "to_dict")) else None,
+        "step": int(step),
+        "tokens_seen": int(tokens_seen),
+        "val_ppl": val_ppl,
+        "best_val_ppl": best_val_ppl,
+        "param_counts": param_counts or {},
+        "rng_key": _serialize_rng_key(rng_key),
+        "data_state": _to_jsonable(data_state) if data_state is not None else None,
+        "files": {},
+    }
+
+    meta["files"]["params"] = _save_params_file(dir_path, params)
+
+    if opt_state is not None:
+        opt_info = _save_opt_state(dir_path / "opt_state.npz", opt_state)
+        meta["files"]["opt_state"] = "opt_state.npz"
+        meta["opt_treedef_spec"] = opt_info
+    else:
+        meta["opt_treedef_spec"] = None
+
+    if canon_table is not None:
+        canon = np.asarray(canon_table, dtype=np.int64)
+        tmp = _unique_tmp_path(dir_path / "canon_table.npy")
+        try:
+            with open(tmp, "wb") as f:
+                np.save(f, canon)
+                f.flush()
+                os.fsync(f.fileno())
+            os.replace(tmp, dir_path / "canon_table.npy")
+        except Exception:
+            try:
+                tmp.unlink(missing_ok=True)
+            except OSError:
+                pass
+            raise
+        meta["files"]["canon_table"] = "canon_table.npy"
+
+    if export_pt:
+        if cfg is None:
+            raise ValueError("export_pt=True requires cfg")
+        try:
+            export_pytorch_checkpoint(
+                dir_path / pt_filename,
+                params,
+                cfg,
+                step=step,
+                tokens_seen=tokens_seen,
+                val_ppl=val_ppl,
+                best_val_ppl=best_val_ppl,
+                param_counts=param_counts,
+                canon_table=canon_table,
+                unfused=pt_unfused,
+                dtype=pt_dtype,
+                optimizer_state_dict=optimizer_state_dict,
+                data_state=data_state,
+            )
+            meta["files"]["model_pt"] = pt_filename
+        except ImportError as err:
+            meta["files"]["model_pt"] = None
+            meta["pt_export_error"] = _sanitize_message(str(err))
+            print(
+                f"[ckpt] warning: PyTorch not available, skipping {pt_filename} export: "
+                f"{_sanitize_message(str(err))}",
+                flush=True,
+            )
+
+    if extra_meta:
+        meta["extra"] = _to_jsonable(extra_meta)
+
+    _atomic_write_bytes(
+        dir_path / "meta.json",
+        json.dumps(meta, indent=2, sort_keys=True).encode("utf-8"),
+    )
+
+
+def _tar_directory(src_dir: Path, tar_path: Path) -> None:
+    tar_path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = _unique_tmp_path(tar_path)
+    mode = "w:gz" if tar_path.name.endswith((".tar.gz", ".tgz")) else "w"
+    try:
+        with tarfile.open(tmp, mode) as tf:
+            for f in sorted(src_dir.rglob("*")):
+                if f.is_file():
+                    tf.add(f, arcname=str(f.relative_to(src_dir)))
+        os.replace(tmp, tar_path)
+    except Exception:
+        try:
+            tmp.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
+
+
+def _extract_tar(tar_path: Path, dst_dir: Path) -> None:
+    with tarfile.open(tar_path) as tf:
+        try:
+            tf.extractall(dst_dir, filter="data")
+        except TypeError:  # Python < 3.12 has no filter argument
+            for m in tf.getmembers():
+                parts = m.name.split("/")
+                if m.name.startswith("/") or ".." in parts:
+                    raise ValueError(f"Unsafe tar member path: {m.name!r}")
+            tf.extractall(dst_dir)
+
+
+def save_jax_checkpoint(
+    path: str | Path,
+    params: dict[str, Any],
+    opt_state: Any = None,
+    cfg: Any = None,
+    *,
+    step: int,
+    tokens_seen: int,
+    val_ppl: Optional[float] = None,
+    best_val_ppl: Optional[float] = None,
+    rng_key: Any = None,
+    data_state: Optional[dict[str, Any]] = None,
+    param_counts: Optional[dict[str, int]] = None,
+    canon_table: Optional[np.ndarray] = None,
+    export_pt: bool = False,
+    pt_filename: str = "model.pt",
+    pt_unfused: bool = False,
+    pt_dtype: str = "fp32",
+    optimizer_state_dict: Any = None,
+    extra_meta: Optional[dict[str, Any]] = None,
+) -> Path:
+    """Save a full JAX training checkpoint (params + Optax state + meta) atomically.
+
+    ``path`` may be:
+      - a directory (created if missing): writes ``params.safetensors`` (or ``params.npz``),
+        ``opt_state.npz``, ``canon_table.npy`` (if given), ``meta.json``, and optionally
+        ``model.pt`` (PyTorch export) inside it;
+      - a ``.tar`` / ``.tar.gz`` file: builds the same file set in a temp dir and packs
+        it into a single archive ( convenient for cp.hkub.us upload as
+        ``ckpt_latest_jax.tar``).
+
+    Returns the path written.
+    """
+    path = Path(path)
+    is_tar = path.name.endswith((".tar", ".tar.gz", ".tgz"))
+    if is_tar:
+        tmp_dir = Path(tempfile.mkdtemp(prefix="jax_ckpt_build_"))
+        try:
+            _save_jax_checkpoint_dir(
+                tmp_dir, params, opt_state, cfg,
+                step=step, tokens_seen=tokens_seen, val_ppl=val_ppl,
+                best_val_ppl=best_val_ppl, rng_key=rng_key, data_state=data_state,
+                param_counts=param_counts, canon_table=canon_table, export_pt=export_pt,
+                pt_filename=pt_filename, pt_unfused=pt_unfused, pt_dtype=pt_dtype,
+                optimizer_state_dict=optimizer_state_dict, extra_meta=extra_meta,
+            )
+            _tar_directory(tmp_dir, path)
+        finally:
+            shutil.rmtree(tmp_dir, ignore_errors=True)
+    else:
+        if path.exists() and path.is_file():
+            raise ValueError(f"Checkpoint path {path} exists and is a file (not a .tar)")
+        _save_jax_checkpoint_dir(
+            path, params, opt_state, cfg,
+            step=step, tokens_seen=tokens_seen, val_ppl=val_ppl,
+            best_val_ppl=best_val_ppl, rng_key=rng_key, data_state=data_state,
+            param_counts=param_counts, canon_table=canon_table, export_pt=export_pt,
+            pt_filename=pt_filename, pt_unfused=pt_unfused, pt_dtype=pt_dtype,
+            optimizer_state_dict=optimizer_state_dict, extra_meta=extra_meta,
+        )
+    return path
+
+
+def load_jax_checkpoint(
+    path: str | Path,
+    *,
+    load_opt_state: bool = True,
+    device: Any = None,
+) -> dict[str, Any]:
+    """Load a checkpoint written by ``save_jax_checkpoint`` (directory or .tar archive).
+
+    Returns a dict with keys: ``params`` (dict[str, jax.Array]), ``opt_state`` (restored
+    Optax pytree or None), ``canon_table`` (int64 numpy or None), ``rng_key`` (restored
+    JAX PRNG key or None), ``meta`` (raw meta.json dict), ``config``, ``step``,
+    ``tokens_seen``, ``val_ppl``, ``best_val_ppl``, ``param_counts``, ``data_state``,
+    and ``path``.
+    """
+    import jax
+    import jax.numpy as jnp
+
+    path = Path(path)
+    tmp_dir: Optional[Path] = None
+    if path.is_file() and path.name.endswith((".tar", ".tar.gz", ".tgz")):
+        tmp_dir = Path(tempfile.mkdtemp(prefix="jax_ckpt_extract_"))
+        try:
+            _extract_tar(path, tmp_dir)
+            root = tmp_dir
+            # Support archives that wrap everything in a single top-level directory.
+            children = [c for c in root.iterdir()]
+            if len(children) == 1 and children[0].is_dir():
+                root = children[0]
+            return _load_jax_checkpoint_dir(root, path, load_opt_state, device)
+        finally:
+            shutil.rmtree(tmp_dir, ignore_errors=True)
+    if not path.is_dir():
+        raise FileNotFoundError(f"JAX checkpoint not found or unsupported: {path}")
+    return _load_jax_checkpoint_dir(path, path, load_opt_state, device)
+
+
+def _load_jax_checkpoint_dir(
+    root: Path,
+    original_path: Path,
+    load_opt_state: bool,
+    device: Any,
+) -> dict[str, Any]:
+    import jax
+    import jax.numpy as jnp
+
+    meta_path = root / "meta.json"
+    if not meta_path.is_file():
+        raise FileNotFoundError(f"meta.json not found in checkpoint {root}")
+    meta = json.loads(meta_path.read_text(encoding="utf-8"))
+
+    params_np = _load_params_file(root, meta)
+    if device is not None:
+        params = {k: jax.device_put(jnp.asarray(v), device) for k, v in params_np.items()}
+    else:
+        params = {k: jnp.asarray(v) for k, v in params_np.items()}
+
+    opt_state = None
+    if load_opt_state and (root / "opt_state.npz").is_file():
+        opt_state = _load_opt_state(root / "opt_state.npz")
+
+    canon_table = None
+    if (root / "canon_table.npy").is_file():
+        canon_table = np.load(root / "canon_table.npy", allow_pickle=False)
+
+    return {
+        "params": params,
+        "opt_state": opt_state,
+        "canon_table": canon_table,
+        "rng_key": _deserialize_rng_key(meta.get("rng_key")),
+        "meta": meta,
+        "config": meta.get("config"),
+        "step": meta.get("step"),
+        "tokens_seen": meta.get("tokens_seen"),
+        "val_ppl": meta.get("val_ppl"),
+        "best_val_ppl": meta.get("best_val_ppl"),
+        "param_counts": meta.get("param_counts"),
+        "data_state": meta.get("data_state"),
+        "path": str(original_path),
+    }
+
+
+# ---------------------------------------------------------------------------
+# 6. HTTP transport (upload / download) — credentials from env, never logged
+# ---------------------------------------------------------------------------
+
+
+def _http_put_file(local_path: str | Path, remote_url: str, timeout: float = 600) -> None:
+    """HTTP PUT a local file to remote_url. Uses requests, falls back to curl.
+
+    Credentials are read from CP_HKUB_TOKEN / CP_HKUB_AUTH / CP_HKUB_USER+CP_HKUB_PASS
+    and passed via headers or curl stdin config (never via command-line arguments).
+    """
+    local_path = Path(local_path)
+    try:
+        import requests
+    except ImportError:
+        _curl_put_file(local_path, remote_url, timeout)
+        return
+    headers = _env_auth_headers()
+    auth = _env_auth_tuple()
+    with open(local_path, "rb") as f:
+        resp = requests.put(remote_url, data=f, headers=headers, auth=auth, timeout=timeout)
+    resp.raise_for_status()
+
+
+def _curl_put_file(local_path: Path, remote_url: str, timeout: float) -> None:
+    cfg_lines: list[str] = []
+    token = os.environ.get("CP_HKUB_TOKEN")
+    if token:
+        cfg_lines.append(f'header = "Authorization: Bearer {token}"')
+    elif os.environ.get("CP_HKUB_AUTH"):
+        cfg_lines.append(f'header = "Authorization: {os.environ["CP_HKUB_AUTH"]}"')
+    user = os.environ.get("CP_HKUB_USER")
+    if user:
+        cfg_lines.append(f'user = "{user}:{os.environ.get("CP_HKUB_PASS", "")}"')
+    cmd = [
+        "curl", "-fsS", "-T", str(local_path), "-o", "/dev/null",
+        "--max-time", str(int(timeout)), remote_url,
+    ]
+    stdin_data: Optional[bytes] = None
+    if cfg_lines:
+        cmd += ["--config", "-"]
+        stdin_data = ("\n".join(cfg_lines) + "\n").encode("utf-8")
+    subprocess.run(
+        cmd,
+        input=stdin_data,
+        check=True,
+        timeout=timeout + 30,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.PIPE,
+    )
+
+
+def _http_download_to_file(
+    url: str,
+    dst_path: Path,
+    auth_headers: Optional[dict[str, str]] = None,
+    timeout: float = 300,
+    chunk_size: int = 1 << 20,
+) -> Path:
+    """Stream-download url to dst_path atomically (unique tmp + os.replace)."""
+    dst_path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = _unique_tmp_path(dst_path)
+    headers = dict(auth_headers) if auth_headers else _env_auth_headers()
+    auth = None if auth_headers else _env_auth_tuple()
+    try:
+        import requests
+
+        with requests.get(url, stream=True, headers=headers, auth=auth, timeout=timeout) as resp:
+            resp.raise_for_status()
+            with open(tmp, "wb") as f:
+                for chunk in resp.iter_content(chunk_size=chunk_size):
+                    if chunk:
+                        f.write(chunk)
+                f.flush()
+                os.fsync(f.fileno())
+        os.replace(tmp, dst_path)
+    except Exception:
+        try:
+            tmp.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
+    return dst_path
+
+
+class AsyncCheckpointUploader:
+    """Background-thread HTTP PUT uploader for cp.hkub.us (Kaggle 20 GB disk safe).
+
+    Usage::
+
+        with AsyncCheckpointUploader() as up:
+            up.submit("/kaggle/working/ckpt_latest_jax.tar",
+                      "https://cp.hkub.us/le50m/kairo100m_v2_stage1/ckpt_latest_jax.tar")
+            ...
+            ok = up.wait_all(timeout=300)
+
+    Credentials come from env vars (CP_HKUB_TOKEN / CP_HKUB_AUTH / CP_HKUB_USER +
+    CP_HKUB_PASS) and are never printed to logs.
+    """
+
+    def __init__(self, max_workers: int = 1, upload_timeout: float = 600) -> None:
+        if max_workers < 1:
+            raise ValueError("max_workers must be >= 1")
+        self._upload_timeout = float(upload_timeout)
+        self._queue: queue.Queue = queue.Queue()
+        self._lock = threading.Lock()
+        self._pending = 0
+        self._pending_path_counts: dict[Path, int] = {}
+        self._errors: list[str] = []
+        self._idle = threading.Event()
+        self._idle.set()
+        self._closed = False
+        self._threads = [
+            threading.Thread(target=self._worker, daemon=True, name=f"ckpt-upload-{i}")
+            for i in range(max_workers)
+        ]
+        for t in self._threads:
+            t.start()
+
+    def submit(self, local_path: str | Path, remote_url: str) -> None:
+        """Queue a file for background upload (non-blocking)."""
+        resolved = Path(local_path).resolve()
+        with self._lock:
+            if self._closed:
+                raise RuntimeError("AsyncCheckpointUploader is closed")
+            self._pending += 1
+            self._pending_path_counts[resolved] = (
+                self._pending_path_counts.get(resolved, 0) + 1
+            )
+            self._idle.clear()
+        self._queue.put((str(local_path), resolved, str(remote_url)))
+
+    def pending_paths(self) -> set[Path]:
+        """Return resolved local file paths currently queued or in-flight for upload."""
+        with self._lock:
+            return set(self._pending_path_counts.keys())
+
+    def _worker(self) -> None:
+        while True:
+            item = self._queue.get()
+            try:
+                if item is None:
+                    return
+                local_path, resolved_path, remote_url = item
+                try:
+                    _http_put_file(local_path, remote_url, timeout=self._upload_timeout)
+                except Exception as exc:
+                    msg = _sanitize_message(
+                        f"upload failed for {Path(local_path).name} -> {remote_url}: {exc}"
+                    )
+                    with self._lock:
+                        self._errors.append(msg)
+                    print(f"[ckpt-upload] warning: {msg}", flush=True)
+                finally:
+                    with self._lock:
+                        cnt = self._pending_path_counts.get(resolved_path, 0) - 1
+                        if cnt <= 0:
+                            self._pending_path_counts.pop(resolved_path, None)
+                        else:
+                            self._pending_path_counts[resolved_path] = cnt
+                        self._pending -= 1
+                        if self._pending <= 0:
+                            self._pending = 0
+                            self._idle.set()
+            finally:
+                self._queue.task_done()
+
+    def wait_all(self, timeout: Optional[float] = None) -> bool:
+        """Block until all submitted uploads finish. Returns True iff none failed."""
+        finished = self._idle.wait(timeout)
+        with self._lock:
+            has_errors = bool(self._errors)
+        return bool(finished and not has_errors)
+
+    @property
+    def errors(self) -> list[str]:
+        with self._lock:
+            return list(self._errors)
+
+    @property
+    def pending(self) -> int:
+        with self._lock:
+            return self._pending
+
+    def close(self) -> None:
+        with self._lock:
+            self._closed = True
+        for _ in self._threads:
+            self._queue.put(None)
+        for t in self._threads:
+            t.join(timeout=5.0)
+
+    def __enter__(self) -> "AsyncCheckpointUploader":
+        return self
+
+    def __exit__(self, *exc_info: Any) -> None:
+        self.close()
+
+
+# ---------------------------------------------------------------------------
+# 7. Resume download & local cleanup
+# ---------------------------------------------------------------------------
+
+
+def _numeric_step_checkpoints(out_dir: Path) -> list[tuple[int, Path]]:
+    """Find finalized JAX ``ckpt_step_<N>`` checkpoints and return ``[(step, path)]`` sorted.
+
+    Only matches valid finalized JAX checkpoint artifacts:
+      - ``ckpt_step_<N>.tar``, ``ckpt_step_<N>.tar.gz``, ``ckpt_step_<N>.tgz`` files
+      - ``ckpt_step_<N>`` directories
+
+    Never matches ``.tmp`` partial files or PyTorch ``.pt`` exports.
+    """
+    out: list[tuple[int, Path, float]] = []
+    if not out_dir.is_dir():
+        return []
+    for p in out_dir.iterdir():
+        name = p.name
+        if not name.startswith(_CKPT_STEP_RE_PREFIX):
+            continue
+        rest = name[len(_CKPT_STEP_RE_PREFIX):]
+        step_str: Optional[str] = None
+        if p.is_dir():
+            if rest.isdigit():
+                step_str = rest
+        elif p.is_file():
+            for sfx in _JAX_TAR_SUFFIXES:
+                if rest.endswith(sfx):
+                    cand = rest[: -len(sfx)]
+                    if cand.isdigit():
+                        step_str = cand
+                    break
+        if step_str is not None:
+            try:
+                mtime = p.stat().st_mtime
+            except OSError:
+                continue
+            out.append((int(step_str), p, mtime))
+    out.sort(key=lambda tup: (tup[0], tup[2]))
+    return [(tup[0], tup[1]) for tup in out]
+
+
+def find_latest_checkpoint(out_dir: str | Path) -> Optional[Path]:
+    """Return the newest local JAX checkpoint (ckpt_latest_jax* first, then highest ckpt_step_N).
+
+    Never returns ``.pt`` exports or ``.tmp`` files.
+    """
+    out_dir = Path(out_dir)
+    for name in (
+        "ckpt_latest_jax.tar",
+        "ckpt_latest_jax.tar.gz",
+        "ckpt_latest_jax.tgz",
+    ):
+        p = out_dir / name
+        if p.is_file():
+            return p
+    latest_dir = out_dir / "ckpt_latest"
+    if latest_dir.is_dir():
+        return latest_dir
+    step_ckpts = _numeric_step_checkpoints(out_dir)
+    if step_ckpts:
+        return step_ckpts[-1][1]
+    return None
+
+
+def download_checkpoint(
+    url_or_path: str,
+    dst_dir: str | Path,
+    auth_headers: Optional[dict[str, str]] = None,
+    backup_url: Optional[str] = None,
+    timeout: float = 300,
+) -> Optional[Path]:
+    """Resolve ``--resume <url_or_path>`` to a local JAX checkpoint Path (or None for ``"auto"``).
+
+    - ``http(s)://...``: stream-download atomically into ``dst_dir`` (env credentials
+      used when ``auth_headers`` is None; never logged).
+    - ``"auto"``: search ``dst_dir`` for ``ckpt_latest_jax.tar`` / ``ckpt_latest_jax.tar.gz`` /
+      ``ckpt_latest_jax.tgz`` / ``ckpt_latest`` dir / newest finalized ``ckpt_step_*``;
+      if nothing local and ``backup_url`` is given, try ``<backup_url>/ckpt_latest_jax.tar``,
+      ``.tar.gz``, and ``.tgz``. Returns ``None`` if no checkpoint exists locally or remotely
+      (never falls back to ``.pt`` files).
+    - otherwise: treated as a local path (raises ``FileNotFoundError`` if missing).
+    """
+    dst_dir = Path(dst_dir)
+    dst_dir.mkdir(parents=True, exist_ok=True)
+    s = str(url_or_path).strip()
+
+    if s.startswith("http://") or s.startswith("https://"):
+        name = Path(urllib.parse.urlsplit(s).path).name or "checkpoint.tar"
+        return _http_download_to_file(s, dst_dir / name, auth_headers=auth_headers, timeout=timeout)
+
+    if s.lower() == "auto":
+        found = find_latest_checkpoint(dst_dir)
+        if found is not None:
+            return found
+        if backup_url:
+            base = backup_url.rstrip("/")
+            for name in ("ckpt_latest_jax.tar", "ckpt_latest_jax.tar.gz", "ckpt_latest_jax.tgz"):
+                try:
+                    return _http_download_to_file(
+                        f"{base}/{name}", dst_dir / name,
+                        auth_headers=auth_headers, timeout=timeout,
+                    )
+                except Exception:
+                    continue
+        return None
+
+    p = Path(s).expanduser()
+    if not p.exists():
+        raise FileNotFoundError(f"Resume checkpoint not found: {p}")
+    return p.resolve()
+
+
+def cleanup_old_checkpoints(
+    out_dir: str | Path,
+    keep_last: int = 1,
+    protected_paths: Optional[Iterable[str | Path]] = None,
+) -> list[Path]:
+    """Delete all but the newest ``keep_last`` finalized ``ckpt_step_*`` checkpoints in ``out_dir``.
+
+    Keeps ``ckpt_latest*`` files untouched (they are the resume pointers), ignores
+    ``.tmp`` and ``.pt`` files, and never deletes any path in ``protected_paths``
+    (e.g. files queued or in-flight in ``AsyncCheckpointUploader``). Returns the
+    list of deleted paths. Keeps /kaggle/working well under the 20 GB limit.
+    """
+    out_dir = Path(out_dir)
+    if keep_last <= 0:
+        return []
+    protected: set[Path] = set()
+    if protected_paths:
+        for pp in protected_paths:
+            protected.add(Path(pp).resolve())
+    step_ckpts = _numeric_step_checkpoints(out_dir)
+    if len(step_ckpts) <= keep_last:
+        return []
+    deleted: list[Path] = []
+    for _, p in step_ckpts[:-keep_last]:
+        if p.resolve() in protected:
+            continue
+        try:
+            if p.is_dir():
+                shutil.rmtree(p)
+            else:
+                p.unlink()
+            deleted.append(p)
+        except OSError as err:
+            print(f"[ckpt-rotate] warning: failed to delete {p.name}: {err}", flush=True)
+    return deleted

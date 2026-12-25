@@ -593,7 +593,7 @@ def _qkv_qk_norm_rope_fwd_ref(
     q_raw, k_raw, v_raw = qkv.split((q_dim, kv_dim, kv_dim), dim=-1)
     q_raw = q_raw.view(B, T, n_heads, head_dim)
     k_raw = k_raw.view(B, T, n_kv_heads, head_dim)
-    v_out = v_raw.view(B, T, n_kv_heads, head_dim).contiguous()
+    v_out = v_raw.view(B, T, n_kv_heads, head_dim).clone(memory_format=torch.contiguous_format)
 
     q_f = q_raw.float()
     k_f = k_raw.float()

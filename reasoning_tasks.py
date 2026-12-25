@@ -178,14 +178,9 @@ class ContaminationFilter:
         return True
 
     def add_eval_text(self, text: str) -> None:
-        raw_norm = normalize_for_contamination(text)
         stripped_norm = normalize_for_contamination(strip_task_prompt_wrapper(text))
-        added_any = False
-        if raw_norm:
-            added_any = self._index_normalized(raw_norm) or added_any
-        if stripped_norm and stripped_norm != raw_norm:
-            added_any = self._index_normalized(stripped_norm) or added_any
-        if added_any:
+        target_norm = stripped_norm or normalize_for_contamination(text)
+        if target_norm and self._index_normalized(target_norm):
             self.num_eval_items += 1
 
     def add_eval_texts(self, texts: Iterable[str]) -> int:
@@ -219,12 +214,10 @@ class ContaminationFilter:
                     continue
                 added_row = False
                 for cand in candidates:
-                    raw_norm = normalize_for_contamination(cand)
                     stripped_norm = normalize_for_contamination(strip_task_prompt_wrapper(cand))
-                    if raw_norm:
-                        added_row = self._index_normalized(raw_norm) or added_row
-                    if stripped_norm and stripped_norm != raw_norm:
-                        added_row = self._index_normalized(stripped_norm) or added_row
+                    target_norm = stripped_norm or normalize_for_contamination(cand)
+                    if target_norm:
+                        added_row = self._index_normalized(target_norm) or added_row
                 if added_row:
                     self.num_eval_items += 1
                     added += 1
@@ -275,13 +268,9 @@ class ContaminationFilter:
         """Return True if `text` exactly matches or heavily overlaps any eval prompt."""
         if self.num_eval_items == 0:
             return False
-        norm = normalize_for_contamination(text)
-        if self._is_norm_contaminated(norm):
-            return True
         stripped_norm = normalize_for_contamination(strip_task_prompt_wrapper(text))
-        if stripped_norm and stripped_norm != norm:
-            return self._is_norm_contaminated(stripped_norm)
-        return False
+        target_norm = stripped_norm or normalize_for_contamination(text)
+        return self._is_norm_contaminated(target_norm)
 
 
 # ---------------------------------------------------------------------------
@@ -1206,7 +1195,7 @@ def generate_tiered_example(
     tier: int,
     family: Optional[str] = None,
     contamination_filter: Optional[ContaminationFilter] = None,
-    max_retries: int = 16,
+    max_retries: int = 256,
 ) -> VerifiableExample:
     """Generate one contamination-free verifiable example for explicit curriculum `tier` (1, 2, or 3)."""
     tier_i = int(tier)
@@ -1256,7 +1245,7 @@ def generate_verifiable_example(
     family: Optional[str] = None,
     difficulty: Optional[str] = None,
     contamination_filter: Optional[ContaminationFilter] = None,
-    max_retries: int = 16,
+    max_retries: int = 256,
     tier: Optional[int] = None,
 ) -> VerifiableExample:
     """Generate one contamination-free verifiable reasoning example."""
@@ -1494,6 +1483,29 @@ def _eval_arith_chain(lhs_str: str) -> Optional[tuple[list[float], list[str], fl
     return nums, ops, res
 
 
+_SINGLE_NUM_ALLOWED_CONSTANTS: tuple[float, ...] = (
+    0.1,
+    0.25,
+    0.5,
+    2.0,
+    3.0,
+    4.0,
+    5.0,
+    6.0,
+    7.0,
+    10.0,
+    12.0,
+    24.0,
+    60.0,
+    100.0,
+    1000.0,
+)
+
+
+def _is_standard_math_constant(val: float, tol: float = 1e-6) -> bool:
+    return any(abs(val - c) <= tol for c in _SINGLE_NUM_ALLOWED_CONSTANTS)
+
+
 def _find_known_sources(
     val: float, known_entries: list[tuple[float, frozenset[int]]], tol: float = 1e-6
 ) -> Optional[frozenset[int]]:
@@ -1641,10 +1653,18 @@ def compute_math_partial_credit(
                 continue
             rhs_sources = frozenset(union_srcs)
         else:
-            # Single-number prompt: require >= 1 grounded operand and disallow chaining
-            # two values derived from that same single prompt number (blocks 2a + a = 3a)
+            # Single-number prompt: require >= 1 grounded operand, disallow chaining two
+            # values derived from that same single prompt number (blocks 2a + a = 3a), AND
+            # require every ungrounded operand to be a standard small math/unit constant
+            # (blocks invented arbitrary equations like `5 + 137 = 142`).
             grounded_count = sum(1 for s in operand_sources if s is not None)
             if grounded_count == 0 or grounded_count == len(nums):
+                n_irrelevant += 1
+                continue
+            if any(
+                (s is None and not _is_standard_math_constant(x))
+                for x, s in zip(nums, operand_sources)
+            ):
                 n_irrelevant += 1
                 continue
             rhs_sources = frozenset({0})

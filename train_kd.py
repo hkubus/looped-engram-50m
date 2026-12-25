@@ -22,6 +22,7 @@ import math
 import random
 import time
 import urllib.parse
+import warnings
 from contextlib import nullcontext
 from pathlib import Path
 from typing import Any, Optional
@@ -1445,6 +1446,7 @@ def train_kd(
     sft_assistant_only = bool(getattr(args, "sft_assistant_only", True))
     offline_stream: Optional[OfflineLogitShardDataset] = None
     offline_has_logz = False
+    offline_use_logz = False
     if offline_logits_mode:
         offline_kwargs: dict[str, Any] = dict(
             logits_dir=teacher_logits_dir,
@@ -1470,6 +1472,27 @@ def train_kd(
             offline_has_logz = bool(offline_stream.has_logz) and bool(
                 offline_kwargs.get("return_logz", False)
             )
+        offline_use_logz = offline_has_logz
+        if offline_has_logz and float(args.temperature) != 1.0:
+            shard_logz_temp = getattr(offline_stream, "logz_temperature", None)
+            if (
+                shard_logz_temp is not None
+                and abs(float(shard_logz_temp) - float(args.temperature)) > 1e-4
+            ):
+                warnings.warn(
+                    f"Offline logit shards have logz_temperature={shard_logz_temp} != "
+                    f"--temperature {args.temperature}; disabling teacher_logZ and falling back "
+                    f"to top-K renormalization.",
+                    UserWarning,
+                    stacklevel=2,
+                )
+                print(
+                    f"[kd] WARNING: offline shard logz_temperature={shard_logz_temp} != "
+                    f"--temperature {args.temperature}; disabling teacher_logZ and falling back "
+                    f"to top-K renormalization.",
+                    flush=True,
+                )
+                offline_use_logz = False
         train_stream: Any = offline_stream
         val_batches = []
         if args.data_path:
@@ -1590,7 +1613,7 @@ def train_kd(
         if (offline_logits_mode and offline_stream is not None)
         else int(args.top_k)
     )
-    if use_tail_bucket and float(args.temperature) != 1.0 and not offline_has_logz:
+    if use_tail_bucket and float(args.temperature) != 1.0 and not offline_use_logz:
         print(
             f"[kd] WARNING: --tail-bucket is enabled but temperature={args.temperature} != 1.0 "
             f"(without teacher_logZ, exact tail_bucket is disabled and falls back to top-K "
@@ -1643,22 +1666,67 @@ def train_kd(
                 step_num_loops = None
 
             step_alpha = _compute_step_alpha(args.alpha, alpha_end, step, total_steps)
+            use_token_weighted_accum = (args.grad_accum > 1) and (
+                (not offline_logits_mode)
+                or bool(getattr(offline_stream, "explicit_targets", False))
+            )
+            prefetched_mbs: Optional[list[Any]] = None
+            micro_ce_weights: Optional[list[torch.Tensor]] = None
+            micro_kl_weights: Optional[list[torch.Tensor]] = None
+            if use_token_weighted_accum:
+                prefetched_mbs = [prefetcher.next_batch() for _ in range(args.grad_accum)]
+                ce_counts: list[torch.Tensor] = []
+                kl_counts: list[torch.Tensor] = []
+                for mb_item in prefetched_mbs:
+                    if offline_logits_mode:
+                        y_mb = mb_item[1]
+                        km_mb = mb_item[4]
+                        ce_valid_mb = y_mb != -100
+                        n_ce_mb = ce_valid_mb.sum().to(torch.float32)
+                        n_kl_mb = (
+                            (ce_valid_mb & km_mb).sum().to(torch.float32)
+                            if km_mb is not None
+                            else n_ce_mb
+                        )
+                    else:
+                        y_mb = mb_item[1]
+                        n_ce_mb = (y_mb != -100).sum().to(torch.float32)
+                        n_kl_mb = n_ce_mb
+                    ce_counts.append(n_ce_mb)
+                    kl_counts.append(n_kl_mb)
+                step_ce_total = torch.stack(ce_counts).sum().clamp(min=1.0)
+                step_kl_total = torch.stack(kl_counts).sum().clamp(min=1.0)
+                micro_ce_weights = [c / step_ce_total for c in ce_counts]
+                micro_kl_weights = [c / step_kl_total for c in kl_counts]
 
-            for _ in range(args.grad_accum):
+            for mb_idx in range(args.grad_accum):
                 kl_mask: Optional[torch.Tensor] = None
                 teacher_logZ: Optional[torch.Tensor] = None
                 if offline_logits_mode:
-                    batch_items = prefetcher.next_batch()
+                    batch_items = (
+                        prefetched_mbs[mb_idx]
+                        if prefetched_mbs is not None
+                        else prefetcher.next_batch()
+                    )
                     if len(batch_items) == 6:
                         x, y, topk_idx, topk_logits, kl_mask, raw_logz = batch_items
-                        # Offline shards store full-vocab log-probabilities at T=1.0; only pass
-                        # teacher_logZ when T != 1.0 so T=1.0 never double-subtracts logZ_1.
-                        if raw_logz is not None and float(args.temperature) != 1.0:
+                        # Offline shards store full-vocab log-probabilities at T=1.0 and
+                        # relative logZ_T = logsumexp((z - lse_1) / T); only pass teacher_logZ
+                        # when T != 1.0 and shard logz_temperature matches args.temperature.
+                        if (
+                            raw_logz is not None
+                            and offline_use_logz
+                            and float(args.temperature) != 1.0
+                        ):
                             teacher_logZ = raw_logz
                     else:
                         x, y, topk_idx, topk_logits, kl_mask = batch_items
                 else:
-                    x, y = prefetcher.next_batch()
+                    x, y = (
+                        prefetched_mbs[mb_idx]
+                        if prefetched_mbs is not None
+                        else prefetcher.next_batch()
+                    )
                     if vllm_teacher is not None:
                         topk_idx, topk_logits = vllm_teacher.extract_topk(
                             x, top_k=args.top_k, targets=y
@@ -1693,6 +1761,12 @@ def train_kd(
                     or margin_rank_weight > 0.0
                 )
                 student_vocab_bias = getattr(raw_student, "vocab_bias", None)
+                mb_ce_w: float | torch.Tensor = (
+                    micro_ce_weights[mb_idx] if micro_ce_weights is not None else inv_grad_accum
+                )
+                mb_kl_w: float | torch.Tensor = (
+                    micro_kl_weights[mb_idx] if micro_kl_weights is not None else inv_grad_accum
+                )
                 with autocast_ctx():
                     out = student(
                         x,
@@ -1716,7 +1790,7 @@ def train_kd(
                         exits_to_use = h_exits
                         weights = raw_student._get_exit_weights(len(h_exits))
 
-                    step_total = None
+                    step_total_scaled = None
                     step_kl = torch.zeros((), dtype=torch.float32, device=device)
                     step_ce = torch.zeros((), dtype=torch.float32, device=device)
                     final_ce_for_margin: Optional[torch.Tensor] = None
@@ -1740,11 +1814,21 @@ def train_kd(
                         )
                         if idx_e == len(exits_to_use) - 1:
                             final_ce_for_margin = ce_r
-                        step_total = (w_r * tot_r) if step_total is None else (step_total + w_r * tot_r)
+                        if use_token_weighted_accum and offline_logits_mode:
+                            exit_scaled = w_r * (
+                                step_alpha * kl_r * mb_kl_w + (1.0 - step_alpha) * ce_r * mb_ce_w
+                            )
+                        else:
+                            exit_scaled = (w_r * tot_r) * mb_ce_w
+                        step_total_scaled = (
+                            exit_scaled
+                            if step_total_scaled is None
+                            else (step_total_scaled + exit_scaled)
+                        )
                         step_kl.add_(kl_r.detach().float(), alpha=w_r)
                         step_ce.add_(ce_r.detach().float(), alpha=w_r)
 
-                    assert step_total is not None
+                    assert step_total_scaled is not None
 
                     # B4: optional stop-grad self-distillation from exit R to intermediate exits r < R
                     if self_distill_weight > 0.0 and len(h_exits) > 1:
@@ -1772,7 +1856,9 @@ def train_kd(
                                 bias=student_vocab_bias,
                             )
                             sd_sum = sd_sum + sd_kl_r
-                        step_total = step_total + self_distill_weight * (sd_sum / float(n_early))
+                        step_total_scaled = step_total_scaled + (
+                            self_distill_weight * (sd_sum / float(n_early)) * mb_ce_w
+                        )
 
                     # B4: optional detached monotonic margin-rank loss relu(m - (s_R - stop_grad(s_r)))
                     # where s_r = -ce_r, so m - (s_R - stop_grad(s_r)) = m + ce_R - stop_grad(ce_r).
@@ -1806,18 +1892,20 @@ def train_kd(
                                     bias=det_vocab_bias,
                                 )
                             mr_sum = mr_sum + F.relu(margin_rank_margin + ce_R - ce_r_det)
-                        step_total = step_total + margin_rank_weight * (mr_sum / float(n_early))
+                        step_total_scaled = step_total_scaled + (
+                            margin_rank_weight * (mr_sum / float(n_early)) * mb_ce_w
+                        )
 
-                    loss_scaled = step_total * inv_grad_accum
+                    loss_scaled = step_total_scaled
 
                 if scaler.is_enabled():
                     scaler.scale(loss_scaled).backward()
                 else:
                     loss_scaled.backward()
 
-                accum_loss.add_(step_total.detach().float(), alpha=inv_grad_accum)
-                accum_kl.add_(step_kl, alpha=inv_grad_accum)
-                accum_ce.add_(step_ce, alpha=inv_grad_accum)
+                accum_loss.add_(loss_scaled.detach().float())
+                accum_kl.add_(step_kl * mb_kl_w)
+                accum_ce.add_(step_ce * mb_ce_w)
 
             grad_norm_t: Optional[torch.Tensor] = None
             if args.grad_clip > 0:

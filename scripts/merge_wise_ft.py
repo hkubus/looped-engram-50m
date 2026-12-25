@@ -18,6 +18,7 @@ checkpoint after checking shape/value consistency. Checkpoint metadata (`config`
 from __future__ import annotations
 
 import argparse
+import math
 import os
 import warnings
 from pathlib import Path
@@ -32,11 +33,13 @@ def normalize_weights(weights: Sequence[float], n: int) -> list[float]:
     if n <= 0:
         raise ValueError("Must provide at least one checkpoint to merge")
     w = [float(x) for x in weights]
+    if not all(math.isfinite(x) for x in w):
+        raise ValueError(f"Merge weights must be finite, got {w}")
     if any(x < 0.0 for x in w):
         raise ValueError(f"Merge weights must be non-negative, got {w}")
     total = sum(w)
-    if total <= 0.0:
-        raise ValueError(f"Sum of merge weights must be > 0, got {total}")
+    if not math.isfinite(total) or total <= 0.0:
+        raise ValueError(f"Sum of merge weights must be finite and > 0, got {total}")
     return [x / total for x in w]
 
 
@@ -99,6 +102,8 @@ def merge_state_dicts(
 _STRUCTURAL_CONFIG_KEYS: tuple[str, ...] = (
     "variant",
     "vocab_size",
+    "eot_token_id",
+    "tokenizer_name",
     "d_emb",
     "dim",
     "n_heads",
@@ -136,6 +141,7 @@ _STRUCTURAL_CONFIG_KEYS: tuple[str, ...] = (
 )
 
 _DEFAULT_STRUCTURAL_VALUES: dict[str, Any] = {
+    "eot_token_id": None,
     "engram_1gram": False,
     "engram_splitmix64": False,
     "engram_loop_gate_bias": False,
@@ -209,8 +215,8 @@ def merge_checkpoints(
         if len(paths) != 2:
             raise ValueError(f"WiSE-FT --alpha requires exactly 2 checkpoints, got {len(paths)}")
         a = float(alpha)
-        if not (0.0 <= a <= 1.0):
-            raise ValueError(f"alpha must be in [0, 1], got {a}")
+        if not math.isfinite(a) or not (0.0 <= a <= 1.0):
+            raise ValueError(f"alpha must be finite and in [0, 1], got {a}")
         norm_w = [1.0 - a, a]
         mode = "wise_ft"
     else:

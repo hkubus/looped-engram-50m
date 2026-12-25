@@ -1262,15 +1262,25 @@ class BaseFactorizedLM(nn.Module):
         )
 
     @staticmethod
-    def _ce_loss(logits: torch.Tensor, targets: torch.Tensor) -> torch.Tensor:
+    def _ce_loss(
+        logits: torch.Tensor,
+        targets: torch.Tensor,
+        z_loss_weight: float = 0.0,
+    ) -> torch.Tensor:
+        flat_logits = logits.reshape(-1, logits.size(-1)).float()
         flat_targets = targets.reshape(-1)
         loss_sum = F.cross_entropy(
-            logits.reshape(-1, logits.size(-1)).float(),
+            flat_logits,
             flat_targets,
             ignore_index=-100,
             reduction="sum",
         )
-        valid_count = (flat_targets != -100).sum()
+        valid_mask = flat_targets != -100
+        z_w = float(z_loss_weight)
+        if z_w != 0.0:
+            lse = torch.logsumexp(flat_logits, dim=-1)
+            loss_sum = loss_sum + (z_w * (lse * lse) * valid_mask.to(dtype=loss_sum.dtype)).sum()
+        valid_count = valid_mask.sum()
         return loss_sum / valid_count.clamp(min=1).to(dtype=loss_sum.dtype)
 
     def set_grad_checkpointing(self, enabled: bool | str) -> None:
@@ -1436,7 +1446,11 @@ class PlainTransformer(BaseFactorizedLM):
         logits = self._project_logits_from_emb(h_emb) if return_logits else None
         if targets is not None:
             if logits is not None:
-                loss = self._ce_loss(logits, targets)
+                loss = self._ce_loss(
+                    logits,
+                    targets,
+                    z_loss_weight=float(getattr(self.cfg, "z_loss_weight", 0.0)),
+                )
             else:
                 loss = chunked_linear_cross_entropy(
                     h_emb,
@@ -1498,10 +1512,10 @@ class LoopedTransformer(BaseFactorizedLM):
                 torch.ones(cfg.max_loops, cfg.n_core_layers, cfg.dim)
             )
 
-        # Optional ResFormer value residual lambdas (init 0.0 => exact identity at start)
+        # Optional ResFormer value residual lambdas (init 0.05 => small non-zero mixing with live step-0 grads)
         if getattr(cfg, "use_value_residual", False):
             self.v_res_lambdas: Optional[nn.Parameter] = nn.Parameter(
-                torch.zeros(cfg.max_loops, cfg.n_core_layers)
+                torch.full((cfg.max_loops, cfg.n_core_layers), 0.05)
             )
         else:
             self.v_res_lambdas = None
@@ -1931,7 +1945,14 @@ class LoopedTransformer(BaseFactorizedLM):
                         assert w_r is not None
                         if is_last and return_logits:
                             final_logits = self._project_logits_from_emb(h_emb_r)
-                            final_logits_ce = (w_r, self._ce_loss(final_logits, targets))
+                            final_logits_ce = (
+                                w_r,
+                                self._ce_loss(
+                                    final_logits,
+                                    targets,
+                                    z_loss_weight=float(getattr(self.cfg, "z_loss_weight", 0.0)),
+                                ),
+                            )
                         else:
                             pending_ce.append((w_r, h_emb_r, is_last))
                     elif is_last and return_logits:
@@ -2230,12 +2251,34 @@ def get_optimizer_param_groups(
     no_decay_params: list[nn.Parameter] = []
     engram_table_params: list[nn.Parameter] = []
 
-    for name, p in model.named_parameters():
+    for raw_name, p in model.named_parameters():
         if not p.requires_grad:
             continue
+        name = raw_name
+        while name.startswith(("_orig_mod.", "module.")):
+            name = name[len("_orig_mod."):] if name.startswith("_orig_mod.") else name[len("module."):]
         if name.startswith("engram_table."):
             engram_table_params.append(p)
-        elif p.ndim < 2 or name.endswith(".bias") or "norm" in name or "scales" in name:
+        elif (
+            p.ndim < 2
+            or name.endswith(".bias")
+            or "norm" in name
+            or "scales" in name
+            or "v_res_lambdas" in name
+            or name.startswith(
+                (
+                    "tok_emb.",
+                    "emb_proj_in.",
+                    "emb_proj_out.",
+                    "step_cond.",
+                )
+            )
+            or "vocab_bias" in name
+            or "lm_head_bias" in name
+            or ".attn.gate_proj." in name
+            or name.startswith("attn.gate_proj.")
+            or name.endswith(".attn.gate_proj")
+        ):
             no_decay_params.append(p)
         else:
             decay_params.append(p)

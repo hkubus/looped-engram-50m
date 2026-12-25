@@ -1,0 +1,461 @@
+"""Pure NumPy CPU precomputation of Engram hash indices, Count-Sketch signs, and 1-gram canonical IDs.
+
+Bit-for-bit match with PyTorch ``EngramTable`` (``engram.py``) and ``EngramTableV2``
+(``model.py`` ``_engram_table_forward_with_cache``) across ALL sequences including
+those containing ``eot_token_id`` and ``T=1, 2``.
+
+Critical implementation note — 64-bit overflow semantics:
+PyTorch uses signed ``int64`` two's-complement wraparound multiplication. NumPy
+``np.int64`` multiplication also wraps but emits RuntimeWarning and is technically
+UB. We compute everything in ``np.uint64`` instead: unsigned multiplication mod 2^64
+produces the *identical bit pattern* as signed two's-complement wraparound, without
+warnings or UB. After every operation we mask with ``& 0x7FFFFFFFFFFFFFFF`` exactly
+like PyTorch, keeping ``h`` non-negative in ``[0, 2^63 - 1]`` so that ``% primes``
+matches ``torch.remainder(h, primes)`` bit-for-bit and ``h >> N`` (logical shift on
+uint64) matches PyTorch's arithmetic shift on non-negative int64.
+
+No PyTorch dependency is required at runtime (e.g. on Kaggle TPU). PyTorch is only
+used optionally to load ``.pt`` canon-table caches when available.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+import logging
+from pathlib import Path
+from typing import Optional, Sequence
+import warnings
+
+import numpy as np
+
+logger = logging.getLogger(__name__)
+
+# Must match tokenizer_utils.CANON_CACHE_VERSION so stale .cache/canon_table_*.pt
+# files (e.g. v1/v2 caches without version=="v3") are rejected.
+CANON_CACHE_VERSION = "v3"
+
+# ---------------------------------------------------------------------------
+# Constants — must match engram.py and model.py exactly.
+# ---------------------------------------------------------------------------
+
+# Distinct large odd int64 multipliers for multiplicative-XOR hashing across heads.
+_HASH_M1 = (
+    0x9E3779B97F4A7C15 & 0x7FFFFFFFFFFFFFFF,
+    0xBF58476D1CE4E5B9 & 0x7FFFFFFFFFFFFFFF,
+    0x94D049BB133111EB & 0x7FFFFFFFFFFFFFFF,
+    0xD6E8FEB86659FD93 & 0x7FFFFFFFFFFFFFFF,
+    0xA5A3564E27F8862D & 0x7FFFFFFFFFFFFFFF,
+    0x5851F42D4C957F2D & 0x7FFFFFFFFFFFFFFF,
+    0x2545F4914F6CDD1D & 0x7FFFFFFFFFFFFFFF,
+    0x4CF5AD432745937F & 0x7FFFFFFFFFFFFFFF,
+)
+_HASH_M2 = (
+    0xC6A4A7935BD1E995 & 0x7FFFFFFFFFFFFFFF,
+    0x9E3779B185EBCA87 & 0x7FFFFFFFFFFFFFFF,
+    0xC2B2AE3D27D4EB4F & 0x7FFFFFFFFFFFFFFF,
+    0x165667B19E3779F9 & 0x7FFFFFFFFFFFFFFF,
+    0x85EBCA77C2B2AE63 & 0x7FFFFFFFFFFFFFFF,
+    0x27D4EB2F165667C5 & 0x7FFFFFFFFFFFFFFF,
+    0x94D049BB133111ED & 0x7FFFFFFFFFFFFFFF,
+    0xD6E8FEB86659FD95 & 0x7FFFFFFFFFFFFFFF,
+)
+_HASH_M3 = (
+    0x369DEA0F31A53F85 & 0x7FFFFFFFFFFFFFFF,
+    0xDB4F0B9175AE2165 & 0x7FFFFFFFFFFFFFFF,
+    0xB7E151628AED2A6B & 0x7FFFFFFFFFFFFFFF,
+    0xF1BBCDC8F1BBCDC9 & 0x7FFFFFFFFFFFFFFF,
+    0x6A09E667F3BCC909 & 0x7FFFFFFFFFFFFFFF,
+    0xBB67AE8584CAA73B & 0x7FFFFFFFFFFFFFFF,
+    0x3C6EF372FE94F82B & 0x7FFFFFFFFFFFFFFF,
+    0xA54FF53A5F1D36F1 & 0x7FFFFFFFFFFFFFFF,
+)
+
+_INT64_POS_MASK = 0x7FFFFFFFFFFFFFFF
+
+# SplitMix64 finalizer constants (model.py).
+_SPLITMIX_C1 = 0xBF58476D1CE4E5B9 & 0x7FFFFFFFFFFFFFFF
+_SPLITMIX_C2 = 0x94D049BB133111EB & 0x7FFFFFFFFFFFFFFF
+
+# NumPy uint64 scalars for warning-free wraparound arithmetic.
+_U64_POS_MASK = np.uint64(_INT64_POS_MASK)
+_U64_SPLITMIX_C1 = np.uint64(_SPLITMIX_C1)
+_U64_SPLITMIX_C2 = np.uint64(_SPLITMIX_C2)
+
+
+# ---------------------------------------------------------------------------
+# Public API
+# ---------------------------------------------------------------------------
+
+
+@dataclass
+class EngramBatch:
+    """Precomputed Engram inputs for a batch of token sequences.
+
+    Attributes:
+        indices: int32 array of shape ``(B, T, n_heads)`` — concatenated table row
+            indices for all 2-gram and 3-gram heads (with per-head offsets applied).
+        signs: Optional int8 array of shape ``(B, T, n_heads)`` with values in
+            ``{-1, +1}`` — Count-Sketch sign flips. ``None`` when disabled.
+        c0: Optional int32 array of shape ``(B, T)`` — 1-gram canonical token IDs.
+            ``None`` when ``engram_1gram=False``.
+    """
+
+    indices: np.ndarray
+    signs: Optional[np.ndarray]
+    c0: Optional[np.ndarray]
+
+
+def make_identity_canon_table(vocab_size: int) -> np.ndarray:
+    """Identity canonicalization table shifted by +1 (0 reserved for pad).
+
+    Matches ``EngramTable``'s default when ``canon_table=None``:
+    ``torch.arange(1, vocab_size + 1, dtype=torch.int64)``.
+    """
+    return np.arange(1, vocab_size + 1, dtype=np.int64)
+
+
+def _try_load_canon_table_path(
+    path: Path,
+    vocab_size: int,
+    *,
+    expected_tokenizer_name: Optional[str] = None,
+    require_cache_version: bool = False,
+) -> Optional[np.ndarray]:
+    """Load a canon table from ``.npy`` or ``.pt`` (if torch available). Returns None on failure.
+
+    When ``require_cache_version=True`` (used for ``.cache/canon_table_*.pt`` scans),
+    ``.pt`` payloads MUST be dicts with ``payload.get("version") == CANON_CACHE_VERSION``
+    and, when both ``expected_tokenizer_name`` and ``payload.get("tokenizer_name")``
+    are present, they must match. Even when ``require_cache_version=False`` (explicit
+    user path), if a ``.pt`` dict contains a ``version`` or ``tokenizer_name`` field
+    that explicitly mismatches, it is rejected.
+    """
+    if not path.exists():
+        return None
+    suffix = path.suffix.lower()
+    if suffix == ".npy":
+        try:
+            arr = np.load(str(path), allow_pickle=False)
+            if arr.shape == (vocab_size,):
+                return arr.astype(np.int64)
+        except Exception:
+            pass
+        return None
+    if suffix == ".pt":
+        try:
+            import torch  # noqa: F401 — optional, only for .pt cache loading
+
+            payload = torch.load(str(path), map_location="cpu", weights_only=True)
+            if isinstance(payload, dict):
+                cached_ver = payload.get("version")
+                if require_cache_version:
+                    if cached_ver != CANON_CACHE_VERSION:
+                        return None
+                elif cached_ver is not None and cached_ver != CANON_CACHE_VERSION:
+                    return None
+                cached_tok = payload.get("tokenizer_name")
+                if expected_tokenizer_name and cached_tok and cached_tok != expected_tokenizer_name:
+                    return None
+                if "table" not in payload:
+                    return None
+                table = payload["table"]
+            else:
+                if require_cache_version:
+                    return None
+                table = payload
+            arr = table.cpu().numpy() if hasattr(table, "cpu") else np.asarray(table)
+            if arr.shape == (vocab_size,):
+                return arr.astype(np.int64)
+        except Exception:
+            pass
+        return None
+    return None
+
+
+def load_or_build_canon_table(
+    cfg: "ModelConfig",
+    canon_table_path: Optional[str] = None,
+    allow_tokenizer_build: bool = False,
+    *,
+    strict: bool = False,
+) -> np.ndarray:
+    """Load or build the token_id -> canonical_id lookup table.
+
+    Priority:
+      1. Explicit ``canon_table_path`` (``.npy`` or ``.pt``). If explicitly provided
+         (truthy) and missing, raises ``FileNotFoundError``; if invalid/mismatched,
+         raises ``ValueError`` (never silently falls back to identity).
+      2. Default cache dir (``.cache/canon_table_*.npy`` then ``.pt``), rejecting
+         stale/mismatched ``.pt`` caches (requires ``version == CANON_CACHE_VERSION``,
+         matching ``tokenizer_name`` when both are present, and ``shape == (vocab_size,)``).
+      3. Build via ``tokenizer_utils.build_canonicalization_table`` if
+         ``allow_tokenizer_build=True``.
+      4. Identity fallback: ``make_identity_canon_table(cfg.vocab_size)`` — raises
+         ``RuntimeError`` if ``strict=True``, otherwise emits a loud ``RuntimeWarning``
+         and logs a warning so identity fallback is never silent.
+
+    Returns an int64 array of shape ``(vocab_size,)``.
+    """
+    vocab_size = cfg.vocab_size
+    expected_tok = getattr(cfg, "tokenizer_name", None)
+
+    # 1. Explicit path (must exist and be valid; never silently fall back).
+    if canon_table_path:
+        explicit_path = Path(canon_table_path)
+        if not explicit_path.exists():
+            raise FileNotFoundError(
+                f"Explicit canon_table_path does not exist: {explicit_path}"
+            )
+        result = _try_load_canon_table_path(
+            explicit_path,
+            vocab_size,
+            expected_tokenizer_name=expected_tok,
+            require_cache_version=False,
+        )
+        if result is None:
+            raise ValueError(
+                f"Failed to load valid canon table from {explicit_path} "
+                f"(expected shape ({vocab_size},), version={CANON_CACHE_VERSION!r}, "
+                f"tokenizer_name={expected_tok!r})"
+            )
+        return result
+
+    # 2. Default cache directory next to repo root.
+    cache_dir = Path(__file__).resolve().parent.parent / ".cache"
+    if cache_dir.is_dir():
+        for pattern, req_ver in (("canon_table_*.npy", False), ("canon_table_*.pt", True)):
+            for candidate in sorted(cache_dir.glob(pattern)):
+                result = _try_load_canon_table_path(
+                    candidate,
+                    vocab_size,
+                    expected_tokenizer_name=expected_tok,
+                    require_cache_version=req_ver,
+                )
+                if result is not None:
+                    return result
+
+    # 3. Build via tokenizer (requires transformers + torch).
+    if allow_tokenizer_build:
+        try:
+            import sys
+
+            repo_root = str(Path(__file__).resolve().parent.parent)
+            if repo_root not in sys.path:
+                sys.path.insert(0, repo_root)
+            from tokenizer_utils import build_canonicalization_table
+
+            table, _num_canon = build_canonicalization_table(
+                vocab_size=vocab_size,
+                tokenizer_name=cfg.tokenizer_name,
+            )
+            return table.cpu().numpy().astype(np.int64)
+        except Exception as exc:
+            logger.warning(
+                "build_canonicalization_table failed (%s: %s); falling back.",
+                type(exc).__name__,
+                exc,
+            )
+
+    # 4. Identity fallback (never silent).
+    msg = (
+        f"[engram_cpu] WARNING: No valid {CANON_CACHE_VERSION} canonicalization table found "
+        f"for vocab_size={vocab_size} (tokenizer={expected_tok!r}); falling back to "
+        "identity canonicalization table (NFKC/case/whitespace folding disabled!). "
+        "Pass --canon-table-path or --allow-tokenizer-build for production runs."
+    )
+    if strict:
+        raise RuntimeError(msg)
+    warnings.warn(msg, RuntimeWarning, stacklevel=2)
+    logger.warning("%s", msg)
+    return make_identity_canon_table(vocab_size)
+
+
+class EngramCPUHasher:
+    """Precomputes Engram hash indices, Count-Sketch signs, and 1-gram canonical IDs.
+
+    Bit-for-bit match with PyTorch ``EngramTable`` / ``EngramTableV2`` forward pass
+    (the index/sign computation portion, before the embedding lookup).
+
+    All hash arithmetic uses ``np.uint64`` to replicate PyTorch's signed int64
+    two's-complement wraparound multiplication without RuntimeWarning or UB.
+    """
+
+    def __init__(
+        self,
+        cfg: "ModelConfig",
+        canon_table: Optional[np.ndarray] = None,
+    ) -> None:
+        self.cfg = cfg
+        self.vocab_size = cfg.vocab_size
+        self.eot_token_id = cfg.eot_token_id
+        self.use_splitmix64 = bool(cfg.engram_splitmix64)
+        self.use_count_sketch = bool(cfg.engram_count_sketch)
+        self.engram_1gram = bool(cfg.engram_1gram)
+
+        self.primes_2gram = tuple(int(p) for p in cfg.engram_2gram_primes)
+        self.primes_3gram = tuple(int(p) for p in cfg.engram_3gram_primes)
+        self.all_primes = self.primes_2gram + self.primes_3gram
+        self.n_heads_2gram = len(self.primes_2gram)
+        self.n_heads_3gram = len(self.primes_3gram)
+        self.n_heads = self.n_heads_2gram + self.n_heads_3gram
+        self.total_rows = sum(self.all_primes)
+        if self.total_rows >= (1 << 31):
+            raise ValueError(
+                f"Engram total_rows ({self.total_rows}) >= 2^31; "
+                "indices would silently overflow int32."
+            )
+
+        # Canon table.
+        if canon_table is None:
+            canon_table = make_identity_canon_table(self.vocab_size)
+        canon_table = np.asarray(canon_table, dtype=np.int64)
+        if canon_table.shape != (self.vocab_size,):
+            raise ValueError(
+                f"canon_table shape {canon_table.shape} != ({self.vocab_size},)"
+            )
+        self.canon_table = canon_table
+
+        # Precompute multiplier arrays (uint64) matching EngramTable.__init__ exactly.
+        m_c2 = [0] * self.n_heads_2gram + [
+            _HASH_M1[(idx + 4) % len(_HASH_M1)] for idx in range(self.n_heads_3gram)
+        ]
+        m_c1 = [
+            _HASH_M1[idx % len(_HASH_M1)] for idx in range(self.n_heads_2gram)
+        ] + [
+            _HASH_M2[(idx + 4) % len(_HASH_M2)] for idx in range(self.n_heads_3gram)
+        ]
+        m_c0 = [
+            _HASH_M2[idx % len(_HASH_M2)] for idx in range(self.n_heads_2gram)
+        ] + [
+            _HASH_M3[idx % len(_HASH_M3)] for idx in range(self.n_heads_3gram)
+        ]
+        self._m_c2 = np.array(m_c2, dtype=np.uint64)
+        self._m_c1 = np.array(m_c1, dtype=np.uint64)
+        self._m_c0 = np.array(m_c0, dtype=np.uint64)
+
+        # Prime moduli and concatenated row offsets.
+        offsets: list[int] = []
+        running = 0
+        for p in self.all_primes:
+            offsets.append(running)
+            running += p
+        self._primes = np.array(self.all_primes, dtype=np.uint64)
+        self._offsets = np.array(offsets, dtype=np.uint64)
+
+    def _canonicalize(self, input_ids: np.ndarray) -> np.ndarray:
+        """Map token IDs to canonical IDs via the canon table. Returns int64 (B, T)."""
+        return self.canon_table[input_ids]
+
+    def hash_batch(self, input_ids: np.ndarray) -> EngramBatch:
+        """Compute Engram indices, signs, and 1-gram IDs for a batch.
+
+        Args:
+            input_ids: int array of shape ``(B, T)`` with values in
+                ``[0, vocab_size)``.
+
+        Returns:
+            ``EngramBatch`` with ``indices`` (B, T, n_heads) int32, ``signs``
+            (B, T, n_heads) int8 or None, and ``c0`` (B, T) int32 or None.
+        """
+        input_ids = np.asarray(input_ids)
+        if input_ids.ndim != 2:
+            raise ValueError(f"input_ids must be 2D (B, T), got shape {input_ids.shape}")
+        B, T = input_ids.shape
+
+        # --- Canonicalize and build causal 2-gram/3-gram contexts ---
+        c0 = self._canonicalize(input_ids)  # (B, T) int64
+
+        # Strictly causal left-shifts with zero-padding (safe for T=1, T=2).
+        c1 = np.zeros_like(c0)
+        if T >= 2:
+            c1[:, 1:] = c0[:, :-1]
+        c2 = np.zeros_like(c0)
+        if T >= 3:
+            c2[:, 2:] = c0[:, :-2]
+
+        # EOT document-boundary mask reset (matches engram.py / model.py exactly).
+        if self.eot_token_id is not None:
+            is_eot = input_ids == self.eot_token_id  # (B, T) bool
+            eot_m1 = np.zeros_like(is_eot)
+            if T >= 2:
+                eot_m1[:, 1:] = is_eot[:, :-1]
+            eot_m2 = np.zeros_like(is_eot)
+            if T >= 3:
+                eot_m2[:, 2:] = is_eot[:, :-2]
+            c1[eot_m1] = 0
+            c2[eot_m1 | eot_m2] = 0
+
+        # --- Multi-head hash: uint64 wraparound arithmetic (bit-identical to int64) ---
+        c0_u64 = c0.astype(np.uint64)
+        c1_u64 = c1.astype(np.uint64)
+        c2_u64 = c2.astype(np.uint64)
+
+        h = (
+            (c2_u64[:, :, None] * self._m_c2[None, None, :])
+            ^ (c1_u64[:, :, None] * self._m_c1[None, None, :])
+            ^ (c0_u64[:, :, None] * self._m_c0[None, None, :])
+        ) & _U64_POS_MASK  # (B, T, n_heads) uint64, values in [0, 2^63-1]
+
+        # --- SplitMix64 finalizer (model.py _engram_table_forward_with_cache) ---
+        if self.use_splitmix64:
+            h = (h ^ (h >> np.uint64(30))) & _U64_POS_MASK
+            h = (h * _U64_SPLITMIX_C1) & _U64_POS_MASK
+            h = (h ^ (h >> np.uint64(27))) & _U64_POS_MASK
+            h = (h * _U64_SPLITMIX_C2) & _U64_POS_MASK
+            h = (h ^ (h >> np.uint64(31))) & _U64_POS_MASK
+
+        # --- Table indices: h % primes + offsets ---
+        # h is uint64 in [0, 2^63-1]; primes are small positive uint64.
+        # uint64 modulo matches torch.remainder(h, primes) for non-negative h.
+        indices = ((h % self._primes[None, None, :]) + self._offsets[None, None, :]).astype(np.int32)
+
+        # --- Count-Sketch signs: 1 - 2 * ((h >> 61) & 1) ---
+        signs: Optional[np.ndarray] = None
+        if self.use_count_sketch:
+            top_bit = ((h >> np.uint64(61)) & np.uint64(1)).astype(np.int8)
+            signs = (np.int8(1) - np.int8(2) * top_bit).astype(np.int8)
+
+        # --- 1-gram canonical IDs (NOT EOT-masked, matches c0_cur in model.py) ---
+        c0_out: Optional[np.ndarray] = None
+        if self.engram_1gram:
+            c0_out = c0.astype(np.int32)
+
+        return EngramBatch(indices=indices, signs=signs, c0=c0_out)
+
+    def __call__(self, input_ids: np.ndarray) -> EngramBatch:
+        return self.hash_batch(input_ids)
+
+
+def compute_engram_inputs(
+    input_ids: np.ndarray,
+    cfg: "ModelConfig",
+    canon_table: Optional[np.ndarray] = None,
+) -> EngramBatch:
+    """Convenience function: one-shot Engram input precomputation for a batch."""
+    hasher = EngramCPUHasher(cfg, canon_table=canon_table)
+    return hasher.hash_batch(input_ids)
+
+
+# ---------------------------------------------------------------------------
+# ModelConfig import (repo root on sys.path)
+# ---------------------------------------------------------------------------
+
+
+def _import_model_config():
+    """Import ModelConfig from the repo root, adding it to sys.path if needed."""
+    import sys
+
+    try:
+        from config import ModelConfig
+
+        return ModelConfig
+    except ImportError:
+        repo_root = str(Path(__file__).resolve().parent.parent)
+        if repo_root not in sys.path:
+            sys.path.insert(0, repo_root)
+        from config import ModelConfig
+
+        return ModelConfig
+
+
+ModelConfig = _import_model_config()

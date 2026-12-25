@@ -896,9 +896,14 @@ def test_chunked_lm_head_single_pass_lse_gold_and_logz_parity(
             expected_lp = float((sel_logits[b, s, g] - lse_t1_ref[b, s, 0]).to(torch.float16).item())
             assert abs(float(lp[b, s, slot].item()) - expected_lp) <= (5e-2 if dtype == torch.bfloat16 else 1e-2)
 
+    expected_rel_logz = (
+        torch.zeros_like(lse_t_ref)
+        if abs(logz_temp - 1.0) < 1e-6
+        else (lse_t_ref - lse_t1_ref.squeeze(-1) / logz_temp)
+    )
     torch.testing.assert_close(
         logz.float(),
-        lse_t_ref.to(torch.float16).float(),
+        expected_rel_logz.to(torch.float16).float(),
         atol=5e-2 if dtype == torch.bfloat16 else 2e-2,
         rtol=1e-2,
     )

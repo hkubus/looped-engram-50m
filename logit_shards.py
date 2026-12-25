@@ -31,6 +31,7 @@ shards are always standard `.zst` frames compatible with `zstd -d`.
 from __future__ import annotations
 
 import hashlib
+import json
 import os
 import queue
 import random
@@ -894,6 +895,10 @@ class OfflineLogitShardDataset:
         self.shard_seq_len = first_hdr.seq_len
         self.seq_len = int(seq_len) if (seq_len is not None and seq_len > 0) else first_hdr.seq_len
         self._has_logz = bool(first_hdr.has_logz)
+        self._first_flags = int(first_hdr.flags)
+        self._compact_stride2_flag = bool(first_hdr.compact_stride2)
+        self.explicit_targets = bool(first_hdr.explicit_targets)
+        self.logz_temperature: Optional[float] = self._probe_manifest_logz_temperature()
 
         if expected_vocab_size is not None and int(expected_vocab_size) != self.vocab_size:
             raise ValueError(
@@ -936,11 +941,30 @@ class OfflineLogitShardDataset:
         self._pin_ring_idx = 0
         self._last_consumed_state = self._snapshot_state_unlocked()
 
-        self._stop_event = threading.Event()
+        self._stop_event: Optional[threading.Event] = None
         self._queue: Optional[queue.Queue[Any]] = None
         self._thread: Optional[threading.Thread] = None
         if self.prefetch_batches > 0:
             self._start_prefetch()
+
+    def _probe_manifest_logz_temperature(self) -> Optional[float]:
+        manifest_dir = self.logits_dir if self.logits_dir.is_dir() else self.logits_dir.parent
+        manifest_path = manifest_dir / "manifest.json"
+        if not manifest_path.is_file():
+            return None
+        try:
+            data = json.loads(manifest_path.read_text(encoding="utf-8"))
+        except Exception:
+            return None
+        if not isinstance(data, dict):
+            return None
+        val = data.get("logz_temperature")
+        if val is None:
+            return None
+        try:
+            return float(val)
+        except (TypeError, ValueError):
+            return None
 
     @property
     def has_logz(self) -> bool:
@@ -1006,17 +1030,34 @@ class OfflineLogitShardDataset:
                 shard = fut.result()
             else:
                 shard = read_logit_shard(path, validate_values=self.validate_values)
-            if shard.header.vocab_size != self.vocab_size:
+            hdr = shard.header
+            if hdr.vocab_size != self.vocab_size:
                 raise ValueError(
-                    f"Shard {path} vocab_size={shard.header.vocab_size} != expected {self.vocab_size}"
+                    f"Shard {path} vocab_size={hdr.vocab_size} != expected {self.vocab_size}"
                 )
-            if shard.header.top_k != self.top_k:
+            if hdr.top_k != self.top_k:
                 raise ValueError(
-                    f"Shard {path} top_k={shard.header.top_k} != expected {self.top_k}"
+                    f"Shard {path} top_k={hdr.top_k} != expected {self.top_k}"
                 )
-            if shard.header.seq_len < self.seq_len:
+            if hdr.seq_len < self.seq_len:
                 raise ValueError(
-                    f"Shard {path} seq_len={shard.header.seq_len} < requested {self.seq_len}"
+                    f"Shard {path} seq_len={hdr.seq_len} < requested {self.seq_len}"
+                )
+            if hdr.stride != self.stride:
+                raise ValueError(
+                    f"Shard {path} stride={hdr.stride} != expected {self.stride}"
+                )
+            if hdr.has_logz != self._has_logz:
+                raise ValueError(
+                    f"Shard {path} has_logz={hdr.has_logz} != expected {self._has_logz}"
+                )
+            if hdr.compact_stride2 != self._compact_stride2_flag:
+                raise ValueError(
+                    f"Shard {path} compact_stride2={hdr.compact_stride2} != expected {self._compact_stride2_flag}"
+                )
+            if hdr.teacher != self.teacher:
+                raise ValueError(
+                    f"Shard {path} teacher={hdr.teacher!r} != expected {self.teacher!r}"
                 )
             self._current_shard = shard
             self._current_shard_path = path
@@ -1199,45 +1240,57 @@ class OfflineLogitShardDataset:
         return t_x, t_y, t_ids, t_lp, t_mask
 
     def _start_prefetch(self) -> None:
-        self._stop_event.clear()
-        self._queue = queue.Queue(maxsize=self.prefetch_batches)
+        stop_ev = threading.Event()
+        q: queue.Queue[Any] = queue.Queue(maxsize=self.prefetch_batches)
+        self._stop_event = stop_ev
+        self._queue = q
         self._thread = threading.Thread(
-            target=self._prefetch_loop, name="offline-logit-prefetch", daemon=True
+            target=self._prefetch_loop,
+            args=(stop_ev, q),
+            name="offline-logit-prefetch",
+            daemon=True,
         )
         self._thread.start()
 
     def _stop_prefetch(self) -> None:
-        self._stop_event.set()
+        stop_ev = self._stop_event
         q = self._queue
+        t = self._thread
+        if stop_ev is not None:
+            stop_ev.set()
         if q is not None:
             while True:
                 try:
                     q.get_nowait()
                 except queue.Empty:
                     break
-        if self._thread is not None:
-            self._thread.join(timeout=5.0)
-            self._thread = None
+        if t is not None and t.is_alive():
+            t.join(timeout=5.0)
+        self._stop_event = None
+        self._thread = None
         self._queue = None
 
-    def _prefetch_loop(self) -> None:
-        assert self._queue is not None
-        while not self._stop_event.is_set():
+    def _prefetch_loop(
+        self,
+        stop_ev: threading.Event,
+        q: queue.Queue[Any],
+    ) -> None:
+        while not stop_ev.is_set():
             try:
                 with self._lock:
                     batch = self._build_batch_unlocked()
                     state = self._snapshot_state_unlocked()
             except BaseException as err:
-                while not self._stop_event.is_set():
+                while not stop_ev.is_set():
                     try:
-                        self._queue.put(("err", err), timeout=0.1)
+                        q.put(("err", err), timeout=0.1)
                         break
                     except queue.Full:
                         continue
                 return
-            while not self._stop_event.is_set():
+            while not stop_ev.is_set():
                 try:
-                    self._queue.put(("ok", (batch, state)), timeout=0.1)
+                    q.put(("ok", (batch, state)), timeout=0.1)
                     break
                 except queue.Full:
                     continue

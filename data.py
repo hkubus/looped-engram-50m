@@ -703,7 +703,10 @@ class CUDAStreamPrefetcher:
         self._reap_inflight_cpu()
         cpu_batch, st = self._fetch_cpu()
         with torch.cuda.stream(self._copy_stream):
-            gpu_batch = tuple(t.to(self.device, non_blocking=True) for t in cpu_batch)
+            gpu_batch = tuple(
+                None if t is None else t.to(self.device, non_blocking=True)
+                for t in cpu_batch
+            )
             ev = torch.cuda.Event()
             ev.record(self._copy_stream)
         self._inflight_cpu.append((cpu_batch, ev))
@@ -718,12 +721,14 @@ class CUDAStreamPrefetcher:
             self._next_state = None
             self._inflight_cpu.clear()
 
-    def next_batch(self) -> tuple[torch.Tensor, ...]:
+    def next_batch(self) -> tuple[Optional[torch.Tensor], ...]:
         if not self.use_cuda_stream:
             cpu_batch, st = self._fetch_cpu()
             self._last_consumed_state = st
             return tuple(
-                t.to(self.device, non_blocking=True) if t.device != self.device else t
+                None
+                if t is None
+                else (t.to(self.device, non_blocking=True) if t.device != self.device else t)
                 for t in cpu_batch
             )
 
@@ -736,7 +741,8 @@ class CUDAStreamPrefetcher:
         gpu_batch = self._next_gpu_batch
         consumed_state = self._next_state
         for t in gpu_batch:
-            t.record_stream(cur_stream)
+            if t is not None:
+                t.record_stream(cur_stream)
         self._next_gpu_batch = None
         self._next_state = None
         # Immediately overlap next H2D copy with GPU compute on `gpu_batch`.

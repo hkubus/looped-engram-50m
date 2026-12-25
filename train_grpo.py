@@ -27,8 +27,10 @@ import copy
 import inspect
 import json
 import math
+import pickle
 import random
 import time
+import warnings
 from contextlib import nullcontext
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -46,6 +48,7 @@ from config import (
     get_preset_config,
 )
 from eval_reasoning import (
+    _format_and_truncate_chatml_prompt,
     _format_chatml_prompt,
     extract_numeric_answer,
     format_task_prompt,
@@ -306,8 +309,10 @@ def generate_rollouts_batch(
     same prompt or length-bucketed prompts) because `model.py` has no `attention_mask`.
     Keeps `finished` flags and sampled token/logprob buffers on-device (checking all-finished
     every 8 steps) so there are zero per-token D2H syncs. When `return_logprobs=True`, also
-    captures exact per-token float32 policy logprobs from the sampling logits, eliminating the
-    redundant full-sequence `old_logprobs` re-forward pass.
+    captures exact per-token float32 policy logprobs under the temperature-scaled softmax
+    `log_softmax(logits / temperature)` (matching `compute_completion_logprobs(..., temperature=...)`
+    and TRL/verl GRPO/DAPO; note nucleus top-p truncation is not baked into policy logprobs),
+    eliminating the redundant full-sequence `old_logprobs` re-forward pass.
     """
     if not prompt_ids_list:
         return ([], []) if return_logprobs else []
@@ -400,8 +405,13 @@ def generate_rollouts_batch(
             tok_out = torch.where(finished, pad_tensor, sampled)
             token_buf[:, step_idx] = tok_out
             if logprob_buf is not None:
-                lse = torch.logsumexp(last_logits_f, dim=-1)
-                tok_lp = last_logits_f.gather(-1, sampled.unsqueeze(-1)).squeeze(-1) - lse
+                lp_logits = (
+                    last_logits_f / float(temperature)
+                    if (temperature > 0.0 and temperature != 1.0)
+                    else last_logits_f
+                )
+                lse = torch.logsumexp(lp_logits, dim=-1)
+                tok_lp = lp_logits.gather(-1, sampled.unsqueeze(-1)).squeeze(-1) - lse
                 logprob_buf[:, step_idx] = torch.where(finished, zero_lp, tok_lp)
 
             gen_lens.add_(active.to(dtype=torch.long))
@@ -462,9 +472,9 @@ def generate_grouped_rollouts(
     max_prompt_len = max(1, int(max_seq_len) - min(int(max_new_tokens), max(1, int(max_seq_len) // 2)))
     prompt_id_list: list[list[int]] = []
     for pr in prompts:
-        ids = _format_chatml_prompt(tokenizer, pr.prompt)
-        if len(ids) > max_prompt_len:
-            ids = ids[-max_prompt_len:]
+        ids = _format_and_truncate_chatml_prompt(
+            tokenizer, pr.prompt, max_prompt_len, warn_prefix="[grpo]"
+        )
         prompt_id_list.append(ids)
 
     # Expand each prompt `group_size` times and bucket by exact prompt length.
@@ -533,11 +543,13 @@ def compute_completion_logprobs(
     device: torch.device = torch.device("cpu"),
     autocast_ctx=nullcontext,
     logprob_chunk_size: int = 128,
+    temperature: float = 1.0,
 ) -> torch.Tensor:
-    """Compute exact per-token log P(comp_t | prompt, comp_{<t}) in chunks over vocab.
+    """Compute exact per-token log P_T(comp_t | prompt, comp_{<t}) in chunks over vocab.
 
     Uses `return_final_hidden=True` and chunks the `(T_comp, d_emb) -> (T_comp, vocab_size)`
-    projection so peak VRAM stays tiny even with the 248k Qwen vocabulary.
+    projection so peak VRAM stays tiny even with the 248k Qwen vocabulary. When
+    `temperature > 0` and `!= 1.0`, divides logits by `temperature` (matching TRL/verl).
     """
     if not completion_ids:
         return torch.zeros((0,), dtype=torch.float32, device=device)
@@ -547,6 +559,8 @@ def compute_completion_logprobs(
     c_len = len(completion_ids)
     x = torch.tensor(full_ids[:-1], dtype=torch.long, device=device).unsqueeze(0)
     y_comp = torch.tensor(completion_ids, dtype=torch.long, device=device)
+    scale_temp = temperature > 0.0 and temperature != 1.0
+    temp_f = float(temperature) if scale_temp else 1.0
 
     raw_model = unwrap_model(model)
     fwd_params = inspect.signature(raw_model.forward).parameters
@@ -568,6 +582,8 @@ def compute_completion_logprobs(
 
             def _chunk_logp(h_slice: torch.Tensor, tgt_slice: torch.Tensor) -> torch.Tensor:
                 logits_c = raw_model._project_logits_from_emb(h_slice).float()
+                if scale_temp:
+                    logits_c = logits_c / temp_f
                 tgt_logits = logits_c.gather(-1, tgt_slice.unsqueeze(-1)).squeeze(-1)
                 lse = torch.logsumexp(logits_c, dim=-1)
                 return tgt_logits - lse
@@ -592,6 +608,8 @@ def compute_completion_logprobs(
             kw = {"num_loops": num_loops} if (supports_loops and num_loops is not None) else {}
             out = model(x, **kw)
             logits_comp = out.logits[0, p_len - 1 : p_len - 1 + c_len, :].float()
+            if scale_temp:
+                logits_comp = logits_comp / temp_f
             tgt_logits = logits_comp.gather(-1, y_comp.unsqueeze(-1)).squeeze(-1)
             lse = torch.logsumexp(logits_comp, dim=-1)
             return tgt_logits - lse
@@ -607,12 +625,14 @@ def compute_completion_logprobs_batch(
     autocast_ctx=nullcontext,
     logprob_chunk_size: int = 128,
     pad_id: int = 0,
+    temperature: float = 1.0,
 ) -> list[torch.Tensor]:
     """Compute exact per-token completion logprobs for a right-padded micro-batch in ONE forward.
 
     Right-padding with `pad_id` (default 0) is strictly causally invariant for Plain, Looped,
     and Engram models (causal SDPA, causal Conv1D, and causal n-gram hashing). Only actual
-    completion hidden states are projected through the 248k-vocab LM head in chunks.
+    completion hidden states are projected through the 248k-vocab LM head in chunks. When
+    `temperature > 0` and `!= 1.0`, divides logits by `temperature` (matching TRL/verl).
     """
     n_items = len(prompt_ids_batch)
     if n_items != len(completion_ids_batch):
@@ -645,6 +665,8 @@ def compute_completion_logprobs_batch(
         s + [pad_id] * (max_len - len(s)) if len(s) < max_len else s for s in inp_seqs
     ]
     x_batch = torch.tensor(padded_rows, dtype=torch.long, device=device)
+    scale_temp = temperature > 0.0 and temperature != 1.0
+    temp_f = float(temperature) if scale_temp else 1.0
 
     raw_model = unwrap_model(model)
     fwd_params = inspect.signature(raw_model.forward).parameters
@@ -676,6 +698,8 @@ def compute_completion_logprobs_batch(
 
             def _chunk_logp(h_slice: torch.Tensor, tgt_slice: torch.Tensor) -> torch.Tensor:
                 logits_c = raw_model._project_logits_from_emb(h_slice).float()
+                if scale_temp:
+                    logits_c = logits_c / temp_f
                 tgt_logits = logits_c.gather(-1, tgt_slice.unsqueeze(-1)).squeeze(-1)
                 lse = torch.logsumexp(logits_c, dim=-1)
                 return tgt_logits - lse
@@ -704,6 +728,8 @@ def compute_completion_logprobs_batch(
             offset = 0
             for b, (p_len, c_len) in enumerate(spans):
                 logits_comp = out.logits[b, p_len - 1 : p_len - 1 + c_len, :].float()
+                if scale_temp:
+                    logits_comp = logits_comp / temp_f
                 y_c = y_flat[offset : offset + c_len]
                 offset += c_len
                 tgt_logits = logits_comp.gather(-1, y_c.unsqueeze(-1)).squeeze(-1)
@@ -832,7 +858,7 @@ def compute_grpo_token_loss(
 
     if ref_logp is not None and kl_coef > 0.0:
         # Unbiased, non-negative Schulman k3 KL estimator: exp(r) - r - 1 where r = log(p_ref / p_new)
-        ref_diff = (ref_logp.detach().float() - new_logp.float()).clamp(min=-20.0, max=20.0)
+        ref_diff = (ref_logp.detach().float() - new_logp.float()).clamp(min=-20.0, max=10.0)
         kl_per_tok = torch.exp(ref_diff) - ref_diff - 1.0
         mean_kl = kl_per_tok.mean()
         per_tok_total = pg_loss + float(kl_coef) * kl_per_tok
@@ -972,6 +998,7 @@ def accumulate_grpo_microbatch_grads(
     loss_norm: str = "const_max_len",
     max_new_tokens: int = 512,
     scaler: Optional[torch.amp.GradScaler] = None,
+    temperature: float = 1.0,
 ) -> tuple[float, float, float]:
     """Microbatched logprob forward + backward gradient accumulation honoring `rollout_micro_batch`.
 
@@ -1010,6 +1037,7 @@ def accumulate_grpo_microbatch_grads(
                     device=device,
                     autocast_ctx=autocast_ctx,
                     logprob_chunk_size=logprob_chunk_size,
+                    temperature=temperature,
                 )
             ]
         else:
@@ -1021,6 +1049,7 @@ def accumulate_grpo_microbatch_grads(
                 device=device,
                 autocast_ctx=autocast_ctx,
                 logprob_chunk_size=logprob_chunk_size,
+                temperature=temperature,
             )
 
         mb_loss: Optional[torch.Tensor] = None
@@ -1125,6 +1154,10 @@ def evaluate_grpo_policy(
     autocast_ctx=nullcontext,
     soft_think_tokens: int = 200,
     max_think_tokens: int = 1024,
+    format_bonus: float = 0.15,
+    max_length_penalty: float = 0.15,
+    loop_penalty_value: float = -0.5,
+    max_partial_credit: float = 0.0,
 ) -> dict[str, Any]:
     """Run greedy evaluation on a fixed held-out synthetic verifiable eval set."""
     if not eval_prompts:
@@ -1161,10 +1194,16 @@ def evaluate_grpo_policy(
             text,
             pr.target,
             options=pr.options,
+            prompt=pr.prompt,
+            tier=pr.tier,
             response_token_count=len(comp_ids),
             think_token_count=think_toks,
+            format_bonus=format_bonus,
             soft_think_tokens=soft_think_tokens,
             max_think_tokens=max_think_tokens,
+            max_length_penalty=max_length_penalty,
+            loop_penalty_value=loop_penalty_value,
+            max_partial_credit=max_partial_credit,
         )
         n_correct += int(rb.correct)
         n_fmt += int(rb.format_ok)
@@ -1396,6 +1435,19 @@ def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
     return args
 
 
+def _safe_torch_load(path: Path | str, map_location: Any = "cpu") -> Any:
+    try:
+        return torch.load(path, map_location=map_location, weights_only=True)
+    except (pickle.UnpicklingError, RuntimeError) as exc:
+        warnings.warn(
+            f"weights_only=True torch.load failed for {path} ({exc}); "
+            "falling back to weights_only=False for legacy checkpoint compatibility.",
+            RuntimeWarning,
+            stacklevel=2,
+        )
+        return torch.load(path, map_location=map_location, weights_only=False)
+
+
 def train_grpo(
     args: argparse.Namespace,
     tokenizer=None,
@@ -1432,7 +1484,7 @@ def train_grpo(
     out_dir.mkdir(parents=True, exist_ok=True)
     resume_path = find_resume_checkpoint(out_dir, args.resume)
     resume_payload = (
-        torch.load(resume_path, map_location="cpu", weights_only=False)
+        _safe_torch_load(resume_path, map_location="cpu")
         if resume_path is not None
         else None
     )
@@ -1453,7 +1505,7 @@ def train_grpo(
         model = build_model(cfg, load_canon_from_tokenizer=False)
         model.load_state_dict(dict(resume_payload["model_state_dict"]), strict=True)
     elif args.ckpt:
-        ckpt_payload = torch.load(Path(args.ckpt), map_location="cpu", weights_only=False)
+        ckpt_payload = _safe_torch_load(Path(args.ckpt), map_location="cpu")
         cfg = ModelConfig.from_dict(ckpt_payload["config"])
         cfg.sdpa_backend = args.sdpa_backend
         cfg.use_fused_ops = not args.no_fused_ops
@@ -1590,7 +1642,7 @@ def train_grpo(
                     f"Reference checkpoint {ref_ckpt_path!r} required for kl_coef={args.kl_coef} "
                     f"does not exist."
                 )
-            init_payload = torch.load(ref_ckpt_p, map_location="cpu", weights_only=False)
+            init_payload = _safe_torch_load(ref_ckpt_p, map_location="cpu")
             ref_cfg = ModelConfig.from_dict(init_payload["config"])
             ref_cfg.sdpa_backend = args.sdpa_backend
             ref_cfg.use_fused_ops = not args.no_fused_ops
@@ -1866,6 +1918,7 @@ def train_grpo(
 
         # 3. Reuse sampling-captured old_logprobs (with batched fallback if absent) &
         #    compute batched ref_logprobs when KL penalty is active.
+        eff_temp = float(args.temperature) if args.temperature > 0.0 else 1.0
         model.eval()
         cached_rollouts: list[
             tuple[list[int], list[int], float, torch.Tensor, Optional[torch.Tensor]]
@@ -1891,6 +1944,7 @@ def train_grpo(
                         device=device,
                         autocast_ctx=autocast_ctx,
                         logprob_chunk_size=args.logprob_chunk_size,
+                        temperature=eff_temp,
                     )
                     for i, lp in zip(idxs, batch_lps):
                         old_lp_list[i] = lp.detach()
@@ -1912,6 +1966,7 @@ def train_grpo(
                         device=ref_device,
                         autocast_ctx=ref_ac,
                         logprob_chunk_size=args.logprob_chunk_size,
+                        temperature=eff_temp,
                     )
                     for offset, rlp in enumerate(batch_ref_lps):
                         ref_lp_list[start + offset] = rlp.to(device=device).detach()
@@ -1953,6 +2008,7 @@ def train_grpo(
                     loss_norm=loss_norm,
                     max_new_tokens=args.max_new_tokens,
                     scaler=scaler,
+                    temperature=eff_temp,
                 )
 
                 step_ok = True
@@ -1966,13 +2022,28 @@ def train_grpo(
                             f"[grpo-warn] step={step} non-finite grad_norm={total_norm}; skipping",
                             flush=True,
                         )
+                elif not scaler.is_enabled():
+                    grads = [p.grad for p in model.parameters() if p.grad is not None]
+                    if grads:
+                        total_norm = torch.linalg.vector_norm(
+                            torch.stack([torch.linalg.vector_norm(g.detach().float()) for g in grads])
+                        )
+                        if not bool(torch.isfinite(total_norm).item()):
+                            step_ok = False
+                            print(
+                                f"[grpo-warn] step={step} non-finite grad_norm={total_norm}; skipping",
+                                flush=True,
+                            )
                 if step_ok:
                     if scaler.is_enabled():
+                        scale_before = scaler.get_scale()
                         scaler.step(optimizer)
                         scaler.update()
+                        if scaler.get_scale() >= scale_before:
+                            step_did_opt = True
                     else:
                         optimizer.step()
-                    step_did_opt = True
+                        step_did_opt = True
                 else:
                     optimizer.zero_grad(set_to_none=True)
 
@@ -2049,6 +2120,10 @@ def train_grpo(
                 autocast_ctx=autocast_ctx,
                 soft_think_tokens=args.soft_think_tokens,
                 max_think_tokens=args.max_think_tokens,
+                format_bonus=args.format_bonus,
+                max_length_penalty=args.max_length_penalty,
+                loop_penalty_value=args.loop_penalty,
+                max_partial_credit=max_partial_credit,
             )
             ev["step"] = step
             eval_history.append(ev)

@@ -151,9 +151,9 @@ class ModelConfig:
                 )
         if self.eot_token_id is not None:
             self.eot_token_id = int(self.eot_token_id)
-            if self.eot_token_id < 0:
+            if self.eot_token_id < 0 or self.eot_token_id >= self.vocab_size:
                 raise ValueError(
-                    f"eot_token_id ({self.eot_token_id}) must be non-negative"
+                    f"eot_token_id ({self.eot_token_id}) must be in [0, {self.vocab_size})"
                 )
         if not math.isfinite(self.z_loss_weight) or self.z_loss_weight < 0.0:
             raise ValueError(
@@ -331,6 +331,9 @@ def looped_engram_50m_v15(**overrides: Any) -> ModelConfig:
     kwargs.update(overrides)
     if "eot_token_id" not in overrides and kwargs.get("vocab_size", QWEN_VOCAB_SIZE) <= QWEN_EOT_TOKEN_ID:
         kwargs["eot_token_id"] = None
+    if "nope_layer_indices" not in overrides:
+        n_core = int(kwargs.get("n_core_layers", 0))
+        kwargs["nope_layer_indices"] = tuple(i for i in kwargs.get("nope_layer_indices", ()) if 0 <= i < n_core)
     return ModelConfig(**kwargs)
 
 
@@ -363,6 +366,9 @@ def looped_engram_100m_v2b(**overrides: Any) -> ModelConfig:
     kwargs.update(overrides)
     if "eot_token_id" not in overrides and kwargs.get("vocab_size", QWEN_VOCAB_SIZE) <= QWEN_EOT_TOKEN_ID:
         kwargs["eot_token_id"] = None
+    if "nope_layer_indices" not in overrides:
+        n_core = int(kwargs.get("n_core_layers", 0))
+        kwargs["nope_layer_indices"] = tuple(i for i in kwargs.get("nope_layer_indices", ()) if 0 <= i < n_core)
     return ModelConfig(**kwargs)
 
 
@@ -395,4 +401,7 @@ def looped_engram_100m_v2c(**overrides: Any) -> ModelConfig:
     kwargs.update(overrides)
     if "eot_token_id" not in overrides and kwargs.get("vocab_size", QWEN_VOCAB_SIZE) <= QWEN_EOT_TOKEN_ID:
         kwargs["eot_token_id"] = None
+    if "nope_layer_indices" not in overrides:
+        n_core = int(kwargs.get("n_core_layers", 0))
+        kwargs["nope_layer_indices"] = tuple(i for i in kwargs.get("nope_layer_indices", ()) if 0 <= i < n_core)
     return ModelConfig(**kwargs)

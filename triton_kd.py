@@ -140,7 +140,7 @@ def compute_topk_kd_stats(
         else:
             # Offline shards and vLLM store full-vocab log-probabilities at T=1.0.
             t_logp_raw = tl_f
-        valid_k = tl_f > -1e3
+        valid_k = (tl_f > -1e3) if teacher_logZ is None else (t_logp_raw > -1e3)
         t_probs_raw = torch.where(valid_k, t_logp_raw.exp(), torch.zeros_like(t_logp_raw))
         m_t_raw = t_probs_raw.sum(dim=-1)
         # Guard against tiny fp16/bf16 rounding where sum(exp(lp_i)) > 1.0.
@@ -496,6 +496,7 @@ if HAS_TRITON:
         IDX_ptr,
         OUT_ptr,
         N,
+        V,
         K,
         D,
         stride_xn,
@@ -520,18 +521,21 @@ if HAS_TRITON:
 
         x_ptrs = X_ptr + n.to(tl.int64) * stride_xn + d_offs.to(tl.int64) * stride_xd
         idx_val = tl.load(IDX_ptr + n.to(tl.int64) * stride_in + k.to(tl.int64) * stride_ik).to(tl.int64)
-        w_ptrs = W_ptr + idx_val * stride_wv + d_offs.to(tl.int64) * stride_wd
+        in_bounds = (idx_val >= 0) & (idx_val < V)
+        safe_idx = tl.where(in_bounds, idx_val, 0)
+        w_ptrs = W_ptr + safe_idx * stride_wv + d_offs.to(tl.int64) * stride_wd
+        w_mask = d_mask & in_bounds
 
         if EVEN_D:
             xv = tl.load(x_ptrs).to(tl.float32)
-            wv = tl.load(w_ptrs).to(tl.float32)
         else:
             xv = tl.load(x_ptrs, mask=d_mask, other=0.0).to(tl.float32)
-            wv = tl.load(w_ptrs, mask=d_mask, other=0.0).to(tl.float32)
+        wv = tl.load(w_ptrs, mask=w_mask, other=0.0).to(tl.float32)
 
         dot_val = tl.sum(xv * wv, axis=0)
         if HAS_BIAS:
-            dot_val = dot_val + tl.load(B_ptr + idx_val).to(tl.float32)
+            dot_val = dot_val + tl.load(B_ptr + safe_idx, mask=in_bounds, other=0.0).to(tl.float32)
+        dot_val = tl.where(in_bounds, dot_val, 0.0)
         tl.store(OUT_ptr + n.to(tl.int64) * stride_on + k.to(tl.int64) * stride_ok, dot_val)
 
     @triton.autotune(
@@ -1000,6 +1004,7 @@ class _TritonTopKKDFunction(torch.autograd.Function):
                     idx_c,
                     s_topk_logits,
                     N,
+                    V,
                     K,
                     D,
                     x_mm.stride(0),
@@ -1130,9 +1135,11 @@ class _TritonTopKKDFunction(torch.autograd.Function):
                 )
                 safe_t = None
 
+            idx_valid = (idx_c >= 0) & (idx_c < V)
+            safe_idx_c = idx_c.clamp(0, max(V - 1, 0))
             a_kl_eff = (kl_valid_f * a_kl * kl_scale).contiguous()
             a_ce_eff = (ce_valid_f * ce_scale).contiguous() if need_ce else torch.zeros((N,), dtype=torch.float32, device=device)
-            b_kl_eff = (kl_valid_f.unsqueeze(-1) * b_kl * kl_scale).contiguous()
+            b_kl_eff = (kl_valid_f.unsqueeze(-1) * b_kl * idx_valid.to(torch.float32) * kl_scale).contiguous()
 
             max_s = torch.maximum(a_kl_eff.abs().max(), a_ce_eff.abs().max()).clamp(min=1e-30)
             rel_a_kl = (a_kl_eff / max_s).contiguous()
@@ -1187,7 +1194,7 @@ class _TritonTopKKDFunction(torch.autograd.Function):
                     sp_chunk = max(1, min(N, (16384 * 8) // max(1, K)))
                     for s0 in range(0, N, sp_chunk):
                         s1 = min(s0 + sp_chunk, N)
-                        w_sel = w_mm[idx_c[s0:s1]].float()  # [C, K, D]
+                        w_sel = w_mm[safe_idx_c[s0:s1]].float()  # [C, K, D]
                         dx_fp32[s0:s1].add_(
                             (b_kl_eff[s0:s1].unsqueeze(-1) * w_sel).sum(dim=1)
                         )
@@ -1251,13 +1258,13 @@ class _TritonTopKKDFunction(torch.autograd.Function):
                         for s0 in range(0, N, sp_chunk):
                             s1 = min(s0 + sp_chunk, N)
                             vals = (b_kl_eff[s0:s1].unsqueeze(-1) * x_fp32[s0:s1].unsqueeze(1)).reshape(-1, D)
-                            dw_fp32.index_add_(0, idx_c[s0:s1].reshape(-1), vals)
+                            dw_fp32.index_add_(0, safe_idx_c[s0:s1].reshape(-1), vals)
                     if need_ce and safe_t is not None:
                         dw_fp32.index_add_(0, safe_t, -(a_ce_eff.unsqueeze(-1) * x_fp32))
                     dw = dw_fp32.to(w_dtype)
                 if want_db and bias is not None:
                     if need_kl and K > 0:
-                        db_fp32.index_add_(0, idx_c.reshape(-1), b_kl_eff.reshape(-1))
+                        db_fp32.index_add_(0, safe_idx_c.reshape(-1), b_kl_eff.reshape(-1))
                     if need_ce and safe_t is not None:
                         db_fp32.index_add_(0, safe_t, -a_ce_eff)
                     db = db_fp32.to(bias.dtype)

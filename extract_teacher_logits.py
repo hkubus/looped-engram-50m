@@ -32,6 +32,7 @@ import shlex
 import subprocess
 import threading
 import time
+import warnings
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable, Optional
@@ -40,6 +41,7 @@ import numpy as np
 import torch
 import torch.nn as nn
 
+from data import _is_val_stem
 from logit_shards import (
     DEFAULT_TOP_K,
     DEFAULT_VOCAB_SIZE,
@@ -513,15 +515,20 @@ def chunked_lm_head_topk(
                 lp_c[:, -1] = torch.where(need_insert, gold_lp, lp_c[:, -1])
 
             if return_logz:
-                if abs(float(logz_temperature) - 1.0) < 1e-6:
-                    lz_c = lse_c.squeeze(-1).to(torch.float16)
+                T_lz = float(logz_temperature)
+                if abs(T_lz - 1.0) < 1e-6:
+                    lz_c = torch.zeros_like(lse_c.squeeze(-1), dtype=torch.float16)
                 else:
-                    lz_c = _fused_lse_fp32(
+                    lse_t_c = _fused_lse_fp32(
                         logits_c,
                         row_max=row_max_c,
-                        inv_temperature=1.0 / float(logz_temperature),
+                        inv_temperature=1.0 / T_lz,
                         compile_kernel=compile_lse_kernel,
-                    ).squeeze(-1).to(torch.float16)
+                    )
+                    # Store logZ_T relative to the stored T=1 log-probs (lp_k = z_k - lse_1):
+                    # logsumexp((z - lse_1) / T) = logsumexp(z / T) - lse_1 / T,
+                    # so `lp_k / T - lz_c == z_k / T - lse_T == log p_T(k)` is exact at every T.
+                    lz_c = (lse_t_c - lse_c / T_lz).squeeze(-1).to(torch.float16)
             else:
                 lz_c = None
 
@@ -1550,20 +1557,106 @@ class HFChunkedExtractor:
         pass
 
 
+def _input_shard_stem(path: Path) -> str:
+    name = path.name
+    if name.endswith(".bin.zst"):
+        return name[:-8]
+    if name.endswith(".bin"):
+        return name[:-4]
+    return path.stem
+
+
+def _collect_manifest_val_paths(root_dir: Path) -> set[Path]:
+    """Return resolved validation shard paths declared in `<root_dir>/manifest.json` (if any)."""
+    manifest_file = root_dir / "manifest.json"
+    if not manifest_file.is_file():
+        return set()
+    try:
+        data = json.loads(manifest_file.read_text(encoding="utf-8"))
+    except Exception:
+        return set()
+    if not isinstance(data, dict):
+        return set()
+
+    val_paths: set[Path] = set()
+
+    def _add_entry(raw: Any) -> None:
+        fp: Optional[str] = None
+        if isinstance(raw, str):
+            fp = raw
+        elif isinstance(raw, dict):
+            cand = raw.get("path") or raw.get("file") or raw.get("filename") or raw.get("name")
+            if isinstance(cand, str):
+                fp = cand
+        if not fp:
+            return
+        cand_p = Path(fp)
+        resolved = cand_p.resolve() if cand_p.is_absolute() else (root_dir / cand_p).resolve()
+        val_paths.add(resolved)
+        if resolved.name.lower().endswith(".zst"):
+            val_paths.add(resolved.with_name(resolved.name[:-4]))
+        elif resolved.name.lower().endswith(".bin"):
+            val_paths.add(resolved.with_name(resolved.name + ".zst"))
+
+    for key in ("val_shards", "validation_shards"):
+        entries = data.get(key)
+        if isinstance(entries, list):
+            for entry in entries:
+                _add_entry(entry)
+
+    shards = data.get("shards")
+    if isinstance(shards, list):
+        for entry in shards:
+            if not isinstance(entry, dict):
+                continue
+            split = str(entry.get("split", "")).strip().lower()
+            if split in ("val", "valid", "validation") or bool(entry.get("is_val", False)):
+                _add_entry(entry)
+
+    return val_paths
+
+
+def _has_explicit_val_shards(data_path: str | Path) -> bool:
+    """Return True if `data_path` directory declares or contains explicit validation shards."""
+    p = Path(data_path)
+    if not p.is_dir():
+        return False
+    manifest_vals = _collect_manifest_val_paths(p)
+    if any(vp.is_file() for vp in manifest_vals):
+        return True
+    for pattern in ("*.bin", "*.bin.zst"):
+        for f in p.rglob(pattern):
+            if f.is_file() and _is_val_stem(_input_shard_stem(f)):
+                return True
+    return False
+
+
 def discover_input_token_shards(data_path: str | Path) -> list[Path]:
-    """Discover pre-tokenized `.bin` or `.bin.zst` input shards in sorted order."""
+    """Discover pre-tokenized `.bin` or `.bin.zst` training shards in sorted order (excluding val shards)."""
     p = Path(data_path)
     if p.is_file():
         return [p.resolve()]
     if not p.is_dir():
         raise FileNotFoundError(f"Input token shard path not found: {data_path!r}")
-    bins = sorted(f.resolve() for f in p.rglob("*.bin") if f.is_file())
+    excluded_vals = _collect_manifest_val_paths(p)
+
+    def _is_train_shard(f: Path) -> bool:
+        if not f.is_file():
+            return False
+        res = f.resolve()
+        if res in excluded_vals:
+            return False
+        if _is_val_stem(_input_shard_stem(f)):
+            return False
+        return True
+
+    bins = sorted(f.resolve() for f in p.rglob("*.bin") if _is_train_shard(f))
     if bins:
         return bins
-    zsts = sorted(f.resolve() for f in p.rglob("*.bin.zst") if f.is_file())
+    zsts = sorted(f.resolve() for f in p.rglob("*.bin.zst") if _is_train_shard(f))
     if zsts:
         return zsts
-    raise FileNotFoundError(f"No .bin or .bin.zst shards found in {data_path!r}")
+    raise FileNotFoundError(f"No training .bin or .bin.zst shards found in {data_path!r}")
 
 
 def load_input_token_shard(path: Path) -> np.ndarray:
@@ -1586,14 +1679,16 @@ def pack_token_sequences(tokens_1d: np.ndarray, seq_len: int) -> np.ndarray:
     return np.ascontiguousarray(tokens_1d[: n_seqs * span].reshape(n_seqs, span), dtype=np.int32)
 
 
-def _output_shard_name(input_path: Path) -> str:
-    name = input_path.name
-    if name.endswith(".bin.zst"):
-        stem = name[:-8]
-    elif name.endswith(".bin"):
-        stem = name[:-4]
-    else:
-        stem = input_path.stem
+def _output_shard_name(input_path: Path, input_root: Optional[Path] = None) -> str:
+    stem = _input_shard_stem(input_path)
+    if input_root is not None:
+        try:
+            rel_parent = input_path.resolve().parent.relative_to(Path(input_root).resolve())
+            if rel_parent != Path(".") and rel_parent.parts:
+                prefix = "__".join(rel_parent.parts)
+                return f"{prefix}__{stem}.logits.zst"
+        except ValueError:
+            pass
     return f"{stem}.logits.zst"
 
 
@@ -1697,6 +1792,7 @@ class _LogitManifestTracker:
             "top_k": int(hdr.top_k),
             "gold_included": bool(hdr.gold_included),
             "has_logz": bool(hdr.has_logz),
+            "logz_temperature": self.logz_temperature,
             "num_seqs": int(hdr.num_seqs),
             "num_tokens": int(hdr.num_tokens),
             "num_logit_positions": int(hdr.num_logit_positions),
@@ -1900,6 +1996,8 @@ class _InputShardPrefetcher:
         expected_hdr_check: Callable[[Any], bool],
         is_truncated_check: Optional[Callable[[Path], bool]] = None,
         prefetch_shards: int = 2,
+        input_root: Optional[Path] = None,
+        skip_val_reserve_tokens: int = 0,
     ) -> None:
         self.input_shards = list(input_shards)
         self.out_root = Path(out_root)
@@ -1908,12 +2006,14 @@ class _InputShardPrefetcher:
         self.expected_hdr_check = expected_hdr_check
         self.is_truncated_check = is_truncated_check
         self.prefetch_shards = max(0, int(prefetch_shards))
+        self.input_root = Path(input_root).resolve() if input_root is not None else None
+        self.skip_val_reserve_tokens = max(0, int(skip_val_reserve_tokens))
         self._stop = threading.Event()
         self._q: Optional[queue.Queue[Any]] = None
         self._thread: Optional[threading.Thread] = None
 
     def _prepare_one(self, shard_idx: int, in_path: Path) -> tuple[int, Path, Path, Optional[np.ndarray], Any, Optional[str]]:
-        out_path = self.out_root / _output_shard_name(in_path)
+        out_path = self.out_root / _output_shard_name(in_path, self.input_root)
         resume_note: Optional[str] = None
         if self.resume and out_path.exists():
             if self.is_truncated_check is not None and self.is_truncated_check(out_path):
@@ -1934,6 +2034,17 @@ class _InputShardPrefetcher:
                     resume_note = f"[extract-resume] corrupt existing shard {out_path.name} ({err}); regenerating"
 
         tok_1d = load_input_token_shard(in_path)
+        if shard_idx == 0 and self.skip_val_reserve_tokens > 0:
+            span = self.seq_len + 1
+            if int(tok_1d.shape[0]) > self.skip_val_reserve_tokens + span:
+                tok_1d = tok_1d[self.skip_val_reserve_tokens :]
+            else:
+                warnings.warn(
+                    f"First shard {in_path} ({int(tok_1d.shape[0])} tokens) is too small to skip "
+                    f"val reserve ({self.skip_val_reserve_tokens} tokens); keeping all tokens.",
+                    RuntimeWarning,
+                    stacklevel=2,
+                )
         seqs = pack_token_sequences(tok_1d, seq_len=self.seq_len)
         return shard_idx, in_path, out_path, seqs, None, resume_note
 
@@ -2029,6 +2140,8 @@ def extract_shards(
     quantization: str = "",
     upload_cmd: str = "",
     delete_after_upload: bool = False,
+    input_root: Optional[Path] = None,
+    skip_val_reserve_tokens: int = 0,
 ) -> dict[str, Any]:
     """Run offline extraction over `input_shards` and write compressed `.logits.zst` shards.
 
@@ -2111,6 +2224,15 @@ def extract_shards(
             and hdr.has_logz == eff_logz
         )
 
+    eff_input_root: Optional[Path] = Path(input_root).resolve() if input_root is not None else None
+    if eff_input_root is None and len(input_shards) > 1:
+        parents = [p.resolve().parent for p in input_shards]
+        if len(set(parents)) > 1:
+            try:
+                eff_input_root = Path(os.path.commonpath([str(pr) for pr in parents]))
+            except ValueError:
+                eff_input_root = None
+
     with (
         uploader,
         AsyncLogitShardWriter(
@@ -2127,6 +2249,8 @@ def extract_shards(
             expected_hdr_check=_matches_expected,
             is_truncated_check=manifest.is_truncated,
             prefetch_shards=prefetch_shards,
+            input_root=eff_input_root,
+            skip_val_reserve_tokens=skip_val_reserve_tokens,
         ) as prefetcher,
     ):
         writer_ref[0] = writer
@@ -2377,6 +2501,15 @@ def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
         help="Optional shell command run per completed shard + manifest.json (e.g. 'rclone copy {path} remote:dir/' or 'scp {path} user@cp.hkub.us:/dir/')",
     )
     p.add_argument(
+        "--skip-val-reserve-tokens",
+        type=int,
+        default=None,
+        help="Leading tokens to skip on shard 0 to stay disjoint from BinShardStream's implicit "
+        "val reserve when no explicit val shards exist (default: auto-match val_batches*val_batch_size*(seq_len+1); 0 to disable)",
+    )
+    p.add_argument("--val-batches", type=int, default=16, help="Val batches for auto --skip-val-reserve-tokens (default: 16)")
+    p.add_argument("--val-batch-size", type=int, default=8, help="Val batch size for auto --skip-val-reserve-tokens (default: 8)")
+    p.add_argument(
         "--delete-after-upload",
         action="store_true",
         help="Dangerous: delete local shard after upload (off by default; extracted logits are preserved permanently)",
@@ -2386,7 +2519,17 @@ def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
 
 def main(argv: Optional[list[str]] = None) -> None:
     args = parse_args(argv)
+    data_path_obj = Path(args.data_path)
+    input_root = data_path_obj.resolve() if data_path_obj.is_dir() else None
     input_shards = discover_input_token_shards(args.data_path)
+    if args.skip_val_reserve_tokens is not None:
+        skip_val_reserve = max(0, int(args.skip_val_reserve_tokens))
+    elif data_path_obj.is_dir() and not _has_explicit_val_shards(data_path_obj):
+        skip_val_reserve = max(
+            0, int(args.val_batches) * int(args.val_batch_size) * (int(args.seq_len) + 1)
+        )
+    else:
+        skip_val_reserve = 0
     print(
         f"[extract] backend={args.backend} model={args.model} tokenizer={args.tokenizer or args.model} "
         f"shards={len(input_shards)} seq_len={args.seq_len} stride={args.stride} top_k={args.top_k} "
@@ -2464,6 +2607,8 @@ def main(argv: Optional[list[str]] = None) -> None:
             quantization=args.quantization,
             upload_cmd=args.upload_cmd,
             delete_after_upload=args.delete_after_upload,
+            input_root=input_root,
+            skip_val_reserve_tokens=skip_val_reserve,
         )
     finally:
         extractor.close()

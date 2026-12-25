@@ -127,23 +127,30 @@ class _ChunkedLinearCEFunction(torch.autograd.Function):
             b_mm = (bias if bias.dtype == mm_dtype else bias.to(mm_dtype)) if bias is not None else None
             total_loss = torch.zeros((), dtype=torch.float32, device=device)
 
+            V = weight.shape[0]
             for start in range(0, N, cs):
                 end = min(start + cs, N)
                 x_c = x[start:end]
                 t_c = targets[start:end]
+                valid_c = (t_c != ignore_index) & (t_c >= 0) & (t_c < V)
+                t_safe = t_c.masked_fill(~valid_c, ignore_index)
                 x_mm = x_c if x_c.dtype == mm_dtype else x_c.to(mm_dtype)
                 logits_c = F.linear(x_mm, w_mm, b_mm).float()
                 loss_c = F.cross_entropy(
-                    logits_c, t_c, ignore_index=ignore_index, reduction="sum"
+                    logits_c, t_safe, ignore_index=ignore_index, reduction="sum"
                 )
                 if z_w != 0.0:
-                    mask = (t_c != ignore_index).to(dtype=torch.float32)
+                    mask = valid_c.to(dtype=torch.float32)
                     lse_c = torch.logsumexp(logits_c, dim=-1)
                     loss_c = loss_c + (z_w * (lse_c * lse_c) * mask).sum()
                 del logits_c
                 total_loss = total_loss + loss_c
 
-            valid_count = (targets != ignore_index).sum().to(dtype=torch.float32)
+            valid_count = (
+                ((targets != ignore_index) & (targets >= 0) & (targets < V))
+                .sum()
+                .to(dtype=torch.float32)
+            )
             denom = valid_count.clamp(min=1.0)
 
         ctx.save_for_backward(x, weight, targets, denom, bias)
@@ -184,10 +191,11 @@ class _ChunkedLinearCEFunction(torch.autograd.Function):
             b_mm = (bias if bias.dtype == mm_dtype else bias.to(mm_dtype)) if bias is not None else None
             scale = grad_output.float() / denom
 
+            V = weight.shape[0]
             for start in range(0, N, chunk_size):
                 end = min(start + chunk_size, N)
                 t_c = targets[start:end]
-                mask = t_c != ignore_index
+                mask = (t_c != ignore_index) & (t_c >= 0) & (t_c < V)
                 safe_t = t_c.masked_fill(~mask, 0)
                 mask_f = mask.to(dtype=torch.float32).unsqueeze(-1)
 
@@ -576,12 +584,14 @@ def _kd_chunk_loss(
         )
 
         if targets_c is not None:
-            ce_valid = targets_c != ignore_index
+            V = weight.shape[0]
+            ce_valid = (targets_c != ignore_index) & (targets_c >= 0) & (targets_c < V)
             kl_valid = (ce_valid & kl_mask_c) if kl_mask_c is not None else ce_valid
             kl_sum = (kl_per_tok * kl_valid.float()).sum()
             if alpha < 1.0:
+                t_safe = targets_c.masked_fill(~ce_valid, ignore_index)
                 ce_sum = F.cross_entropy(
-                    logits_c, targets_c, ignore_index=ignore_index, reduction="sum"
+                    logits_c, t_safe, ignore_index=ignore_index, reduction="sum"
                 )
             else:
                 ce_sum = torch.zeros((), dtype=torch.float32, device=x_c.device)
@@ -686,13 +696,15 @@ class _ChunkedTopKKDFunction(torch.autograd.Function):
                 b_kl_all[start:end] = b_c
 
                 if has_targets:
+                    V = weight.shape[0]
                     t_c = targets[start:end]
-                    ce_valid = t_c != ignore_index
+                    ce_valid = (t_c != ignore_index) & (t_c >= 0) & (t_c < V)
                     kl_valid = (ce_valid & kl_mask[start:end]) if has_kl_mask else ce_valid
                     total_kl = total_kl + (kl_per_tok * kl_valid.float()).sum()
                     if need_ce:
+                        t_safe = t_c.masked_fill(~ce_valid, ignore_index)
                         total_ce = total_ce + F.cross_entropy(
-                            logits_c, t_c, ignore_index=ignore_index, reduction="sum"
+                            logits_c, t_safe, ignore_index=ignore_index, reduction="sum"
                         )
                 else:
                     if has_kl_mask:
@@ -702,7 +714,8 @@ class _ChunkedTopKKDFunction(torch.autograd.Function):
                 del logits_c
 
             if has_targets:
-                ce_valid_all = targets != ignore_index
+                V = weight.shape[0]
+                ce_valid_all = (targets != ignore_index) & (targets >= 0) & (targets < V)
                 ce_denom = ce_valid_all.sum().to(dtype=torch.float32).clamp(min=1.0)
                 if has_kl_mask:
                     kl_denom = (ce_valid_all & kl_mask).sum().to(dtype=torch.float32).clamp(min=1.0)
@@ -783,8 +796,9 @@ class _ChunkedTopKKDFunction(torch.autograd.Function):
                 b_c = b_kl_all[start:end]
 
                 if has_targets:
+                    V = weight.shape[0]
                     t_c = targets[start:end]
-                    ce_mask = t_c != ignore_index
+                    ce_mask = (t_c != ignore_index) & (t_c >= 0) & (t_c < V)
                     ce_mask_f = ce_mask.to(dtype=torch.float32).unsqueeze(-1)
                     kl_mask_f = (
                         (ce_mask & kl_mask[start:end]).to(dtype=torch.float32).unsqueeze(-1)
@@ -1010,7 +1024,8 @@ def chunked_topk_kd_loss(
         return total, kl_mean, ce_mean
 
     if t is not None:
-        ce_valid_all = t != ignore_index
+        V = weight.shape[0]
+        ce_valid_all = (t != ignore_index) & (t >= 0) & (t < V)
         ce_denom = ce_valid_all.sum().to(dtype=torch.float32).clamp(min=1.0)
         kl_denom = (ce_valid_all & km).sum().to(dtype=torch.float32).clamp(min=1.0) if km is not None else ce_denom
     else:

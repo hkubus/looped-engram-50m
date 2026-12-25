@@ -26,6 +26,7 @@ import json
 import random
 import re
 import time
+import warnings
 from collections import defaultdict
 from contextlib import nullcontext
 from dataclasses import dataclass, field
@@ -60,6 +61,7 @@ SPECIAL_END_TOKENS = (
     "</s>",
     "<|end|>",
     "<|eot_id|>",
+    "<pad>",
 )
 
 
@@ -82,11 +84,16 @@ def strip_thinking(text: str) -> str:
     if not text:
         return ""
 
-    # If a closing </think> tag exists, keep only content after the last one.
+    # If a closing </think> tag exists, ensure no later unclosed <think> follows it,
+    # then keep only content after the last </think>.
+    open_matches = list(re.finditer(r"<think>", text, flags=re.IGNORECASE))
     close_matches = list(re.finditer(r"</think>", text, flags=re.IGNORECASE))
     if close_matches:
+        if open_matches and close_matches[-1].start() < open_matches[-1].end():
+            # A subsequent <think> block opened after the last </think> and never closed.
+            return ""
         cleaned = text[close_matches[-1].end() :]
-    elif re.search(r"<think>", text, flags=re.IGNORECASE):
+    elif open_matches:
         # Unclosed <think> block: model never produced a final answer.
         return ""
     else:
@@ -843,12 +850,57 @@ def _format_chatml_prompt(tokenizer, user_prompt: str) -> list[int]:
     im_end = _resolve_special_id(tokenizer, "<|im_end|>", QWEN_IM_END_TOKEN_ID)
     return (
         [im_start]
-        + tokenizer.encode(f"user\n{user_prompt}", add_special_tokens=False)
+        + tokenizer.encode("user\n", add_special_tokens=False)
+        + tokenizer.encode(user_prompt, add_special_tokens=False)
         + [im_end]
         + tokenizer.encode("\n", add_special_tokens=False)
         + [im_start]
         + tokenizer.encode("assistant\n", add_special_tokens=False)
     )
+
+
+def _format_and_truncate_chatml_prompt(
+    tokenizer,
+    user_prompt: str,
+    max_prompt_len: int,
+    *,
+    warn_prefix: str = "[chatml]",
+) -> list[int]:
+    """Format a ChatML user prompt and truncate only the user body if over `max_prompt_len`.
+
+    Preserves the `<|im_start|>user\\n` prefix and `<|im_end|>\\n<|im_start|>assistant\\n`
+    closing turn (truncating the middle of the user body so both setup and final format
+    instructions stay intact) and logs a warning whenever truncation occurs.
+    """
+    im_start = _resolve_special_id(tokenizer, "<|im_start|>", QWEN_IM_START_TOKEN_ID)
+    im_end = _resolve_special_id(tokenizer, "<|im_end|>", QWEN_IM_END_TOKEN_ID)
+    prefix_ids = [im_start] + tokenizer.encode("user\n", add_special_tokens=False)
+    body_ids = tokenizer.encode(user_prompt, add_special_tokens=False)
+    suffix_ids = (
+        [im_end]
+        + tokenizer.encode("\n", add_special_tokens=False)
+        + [im_start]
+        + tokenizer.encode("assistant\n", add_special_tokens=False)
+    )
+    full_ids = prefix_ids + body_ids + suffix_ids
+    if len(full_ids) <= max_prompt_len:
+        return full_ids
+
+    warnings.warn(
+        f"{warn_prefix} prompt length {len(full_ids)} exceeds max_prompt_len={max_prompt_len}; "
+        "truncating user body while preserving ChatML headers.",
+        RuntimeWarning,
+        stacklevel=2,
+    )
+    budget = max_prompt_len - len(prefix_ids) - len(suffix_ids)
+    if budget > 0:
+        head_n = budget // 2
+        tail_n = budget - head_n
+        trunc_body = (body_ids[:head_n] + body_ids[-tail_n:]) if tail_n > 0 else body_ids[:head_n]
+        return prefix_ids + trunc_body + suffix_ids
+    if budget == 0:
+        return prefix_ids + suffix_ids
+    return full_ids[-max_prompt_len:]
 
 
 def _resolve_enable_thinking(
@@ -985,7 +1037,7 @@ def _generate_custom_exact_batch(
     finished = [False] * bsz
     in_think = [False] * bsz
     think_tokens = [0] * bsz
-    forced_close = [False] * bsz
+    last_think_event_pos = [0] * bsz
     pending_force: list[list[int]] = [[] for _ in range(bsz)]
 
     import inspect
@@ -1047,7 +1099,8 @@ def _generate_custom_exact_batch(
                 append_col.append(pad_id)
                 continue
 
-            if pending_force[i]:
+            from_pending = bool(pending_force[i])
+            if from_pending:
                 tok = pending_force[i].pop(0)
             else:
                 tok = int(next_ids[i])
@@ -1060,23 +1113,35 @@ def _generate_custom_exact_batch(
             generated[i].append(tok)
             append_col.append(tok)
 
-            # Track <think>...</think> state lazily via suffix decode only when needed.
-            if max_think_tokens > 0 and not forced_close[i]:
+            if from_pending:
+                # Advance event marker past forced </think>\n tokens so prior tags are not re-matched.
+                last_think_event_pos[i] = len(generated[i])
+                continue
+
+            # Track <think>...</think> state lazily via suffix decode only after the last tag event.
+            # Re-arms automatically if a second <think> opens after an earlier </think>, enforcing
+            # the cumulative `max_think_tokens` budget across all think blocks.
+            if max_think_tokens > 0:
+                tail_start = max(last_think_event_pos[i], len(generated[i]) - 6)
+                tail_text = tokenizer.decode(generated[i][tail_start:], skip_special_tokens=False)
+                tail_low = tail_text.lower()
                 if not in_think[i]:
-                    tail_text = tokenizer.decode(generated[i][-6:], skip_special_tokens=False)
-                    if "<think>" in tail_text.lower():
+                    if "<think>" in tail_low:
                         in_think[i] = True
-                        think_tokens[i] = 0
+                        last_think_event_pos[i] = len(generated[i])
+                        if think_tokens[i] >= max_think_tokens:
+                            in_think[i] = False
+                            if think_close_ids:
+                                pending_force[i].extend(think_close_ids)
                 else:
-                    tail_text = tokenizer.decode(generated[i][-6:], skip_special_tokens=False)
-                    if "</think>" in tail_text.lower():
+                    if "</think>" in tail_low:
                         in_think[i] = False
-                        forced_close[i] = True
+                        last_think_event_pos[i] = len(generated[i])
                     else:
                         think_tokens[i] += 1
                         if think_tokens[i] >= max_think_tokens:
-                            forced_close[i] = True
                             in_think[i] = False
+                            last_think_event_pos[i] = len(generated[i])
                             if think_close_ids:
                                 pending_force[i].extend(think_close_ids)
 
@@ -1104,10 +1169,15 @@ def generate_custom(
     autocast_ctx,
 ) -> list[str]:
     """Generate greedy completions for custom 50M models with length-exact batching."""
-    encoded = [_format_chatml_prompt(tokenizer, p) for p in prompts]
-    # Truncate from the left only if prompt alone leaves no room for output.
+    # Truncate only the user prompt body if prompt alone leaves no room for output,
+    # preserving ChatML header/assistant turn boundaries.
     max_prompt_len = max(1, max_seq_len - min(max_new_tokens, max_seq_len // 2))
-    encoded = [ids[-max_prompt_len:] if len(ids) > max_prompt_len else ids for ids in encoded]
+    encoded = [
+        _format_and_truncate_chatml_prompt(
+            tokenizer, p, max_prompt_len, warn_prefix="[eval_reasoning]"
+        )
+        for p in prompts
+    ]
 
     buckets: dict[int, list[tuple[int, list[int]]]] = defaultdict(list)
     for idx, ids in enumerate(encoded):
@@ -1153,6 +1223,44 @@ def _hf_stop_token_ids(model, tokenizer) -> set[int]:
     return stops
 
 
+def _trim_hf_generated_row(
+    row_ids: list[int],
+    stop_ids: set[int],
+    pad_token_id: Optional[int],
+) -> tuple[list[int], bool]:
+    """Truncate a batched HF generation row at the first stop or pad token ID.
+
+    Returns `(trimmed_ids, hit_stop)` so batched right-padding (e.g. Gemma-3 `<pad>`
+    tokens distinct from `<eos>`/`<end_of_turn>`) never leaks into decoded outputs or
+    Phase-2 token-ID continuations.
+    """
+    trimmed: list[int] = []
+    hit_stop = False
+    for tid in row_ids:
+        if tid in stop_ids or (pad_token_id is not None and tid == pad_token_id):
+            hit_stop = True
+            break
+        trimmed.append(tid)
+    return trimmed, hit_stop
+
+
+def _decode_hf_trimmed_rows(
+    tokenizer,
+    token_rows: list[list[int]],
+) -> list[str]:
+    """Decode trimmed HF token rows preserving `<think>` tags while stripping trailing pad strings."""
+    decoded = tokenizer.batch_decode(token_rows, skip_special_tokens=False)
+    pad_tok = getattr(tokenizer, "pad_token", None)
+    if isinstance(pad_tok, str) and pad_tok:
+        cleaned: list[str] = []
+        for txt in decoded:
+            while txt.endswith(pad_tok):
+                txt = txt[: -len(pad_tok)]
+            cleaned.append(txt)
+        return cleaned
+    return decoded
+
+
 @torch.no_grad()
 def generate_hf(
     model,
@@ -1167,10 +1275,15 @@ def generate_hf(
     """Batched greedy generation for HuggingFace AutoModelForCausalLM baselines.
 
     When `max_think_tokens > 0` and `< max_new_tokens`, runs a two-phase generate:
-    Phase 1 generates up to `max_think_tokens` tokens; any unfinished sequence still
-    inside an unclosed `<think>` block has `</think>\\n` appended before Phase 2
-    generates the remaining `max_new_tokens - max_think_tokens` answer tokens
-    (matching custom generation's think-budget cap).
+    Phase 1 generates up to `phase1_max = min(max_new_tokens, max_think_tokens)` total
+    tokens (exact for prompts that open `<think>` in the chat template such as Qwen3.5,
+    and an upper bound when a model opens `<think>` late inside Phase 1, since batched
+    `model.generate` shares a uniform Phase-1 cap across the batch). Any unfinished
+    sequence still inside an unclosed `<think>` block has `</think>\\n` token IDs
+    concatenated directly onto its Phase-1 token IDs (avoiding string re-tokenization
+    BPE boundary skew) before Phase 2 generates the remaining `phase2_max` answer tokens;
+    unfinished sequences that already closed (or never opened) `<think>` seamlessly
+    continue from their exact Phase-1 token IDs.
     """
     if tokenizer.pad_token_id is None:
         tokenizer.pad_token_id = tokenizer.eos_token_id
@@ -1178,9 +1291,12 @@ def generate_hf(
 
     resolved_thinking = _resolve_enable_thinking(tokenizer, enable_thinking)
     stop_ids = _hf_stop_token_ids(model, tokenizer)
+    pad_id = tokenizer.pad_token_id
     use_two_phase = max_think_tokens > 0 and max_think_tokens < max_new_tokens
     phase1_max = min(max_new_tokens, max_think_tokens) if use_two_phase else max_new_tokens
     phase2_max = max_new_tokens - phase1_max if use_two_phase else 0
+    close_tag_str = "</think>\n"
+    close_tag_ids = tokenizer.encode(close_tag_str, add_special_tokens=False) if use_two_phase else []
 
     formatted_meta = [
         _format_hf_prompt_with_meta(tokenizer, p, enable_thinking=resolved_thinking)
@@ -1212,11 +1328,18 @@ def generate_hf(
             attention_mask=attention_mask,
             max_new_tokens=phase1_max,
             do_sample=False,
-            pad_token_id=tokenizer.pad_token_id,
+            pad_token_id=pad_id,
         )
         new_tokens = gen_ids[:, prompt_len:]
-        # Keep special tokens during decode so <think>/</think> tags are preserved if present.
-        decoded = tokenizer.batch_decode(new_tokens, skip_special_tokens=False)
+        trimmed_rows_1: list[list[int]] = []
+        hit_stop_1: list[bool] = []
+        for i in range(new_tokens.shape[0]):
+            t_ids, stopped = _trim_hf_generated_row(new_tokens[i].tolist(), stop_ids, pad_id)
+            trimmed_rows_1.append(t_ids)
+            hit_stop_1.append(stopped)
+        # Keep special tokens during decode so <think>/</think> tags are preserved if present,
+        # while stripping trailing pad/stop tokens from batched rows.
+        decoded = _decode_hf_trimmed_rows(tokenizer, trimmed_rows_1)
 
         if not use_two_phase or new_tokens.shape[1] < phase1_max or phase2_max <= 0:
             for txt, opened in zip(decoded, unclosed_think):
@@ -1226,20 +1349,20 @@ def generate_hf(
                     outputs.append(txt)
             continue
 
-        # Phase 2: continue unfinished items, force-closing unclosed <think> with </think>\n.
+        # Phase 2: continue unfinished items using exact token-ID concatenation
+        # (prompt_ids_i + gen1_ids_i [+ close_tag_ids]) to avoid BPE boundary corruption.
         batch_out: list[str] = [""] * len(batch_pairs)
         cont_indices: list[int] = []
-        cont_prompts: list[str] = []
-        cont_used_tpl: list[bool] = []
+        cont_id_seqs: list[list[int]] = []
         cont_prefixes: list[str] = []
 
-        for i, ((base_text, used_tpl), txt1, opened) in enumerate(
-            zip(batch_pairs, decoded, unclosed_think)
+        input_ids_cpu = input_ids.tolist()
+        attn_mask_cpu = attention_mask.tolist()
+
+        for i, (txt1, opened, gen1_ids, stopped_id) in enumerate(
+            zip(decoded, unclosed_think, trimmed_rows_1, hit_stop_1)
         ):
-            row_ids = new_tokens[i].tolist()
-            hit_stop = any(tid in stop_ids for tid in row_ids) or any(
-                tok in txt1 for tok in SPECIAL_END_TOKENS
-            )
+            hit_stop = stopped_id or any(tok in txt1 for tok in SPECIAL_END_TOKENS)
             if hit_stop:
                 if opened and "</think>" not in txt1.lower():
                     batch_out[i] = "<think>\n" + txt1
@@ -1247,34 +1370,34 @@ def generate_hf(
                     batch_out[i] = txt1
                 continue
 
+            prompt_ids_i = [
+                tid for tid, m in zip(input_ids_cpu[i], attn_mask_cpu[i]) if m != 0
+            ]
             full_think_state = ("<think>\n" + txt1) if opened else txt1
             still_thinking = _prompt_has_unclosed_think(full_think_state)
             if still_thinking:
-                close_tag = "</think>\n"
-                cont_prompts.append(base_text + txt1 + close_tag)
+                cont_id_seqs.append(prompt_ids_i + gen1_ids + close_tag_ids)
                 cont_prefixes.append(
-                    ("<think>\n" if opened else "") + txt1 + close_tag
+                    ("<think>\n" if opened else "") + txt1 + close_tag_str
                 )
             else:
-                cont_prompts.append(base_text + txt1)
+                cont_id_seqs.append(prompt_ids_i + gen1_ids)
                 cont_prefixes.append(txt1)
             cont_indices.append(i)
-            cont_used_tpl.append(used_tpl)
 
         if cont_indices:
-            add_special_2 = any(
-                _hf_should_add_special_tokens(tokenizer, t, used)
-                for t, used in zip(cont_prompts, cont_used_tpl)
-            )
-            enc2 = tokenizer(
-                cont_prompts,
-                return_tensors="pt",
-                padding=True,
-                truncation=False,
-                add_special_tokens=add_special_2,
-            )
-            input_ids_2 = enc2["input_ids"].to(device)
-            attention_mask_2 = enc2["attention_mask"].to(device)
+            max_len_2 = max(len(seq_ids) for seq_ids in cont_id_seqs)
+            pad_fill_2 = int(pad_id) if pad_id is not None else 0
+            padded_ids_2 = [
+                [pad_fill_2] * (max_len_2 - len(seq_ids)) + seq_ids
+                for seq_ids in cont_id_seqs
+            ]
+            attn_mask_2 = [
+                [0] * (max_len_2 - len(seq_ids)) + [1] * len(seq_ids)
+                for seq_ids in cont_id_seqs
+            ]
+            input_ids_2 = torch.tensor(padded_ids_2, dtype=torch.long, device=device)
+            attention_mask_2 = torch.tensor(attn_mask_2, dtype=torch.long, device=device)
             prompt_len_2 = input_ids_2.shape[1]
 
             gen_ids_2 = model.generate(
@@ -1282,10 +1405,14 @@ def generate_hf(
                 attention_mask=attention_mask_2,
                 max_new_tokens=phase2_max,
                 do_sample=False,
-                pad_token_id=tokenizer.pad_token_id,
+                pad_token_id=pad_id,
             )
             new_tokens_2 = gen_ids_2[:, prompt_len_2:]
-            decoded_2 = tokenizer.batch_decode(new_tokens_2, skip_special_tokens=False)
+            trimmed_rows_2 = [
+                _trim_hf_generated_row(new_tokens_2[j].tolist(), stop_ids, pad_id)[0]
+                for j in range(new_tokens_2.shape[0])
+            ]
+            decoded_2 = _decode_hf_trimmed_rows(tokenizer, trimmed_rows_2)
             for idx_local, prefix_txt, txt2 in zip(cont_indices, cont_prefixes, decoded_2):
                 batch_out[idx_local] = prefix_txt + txt2
 

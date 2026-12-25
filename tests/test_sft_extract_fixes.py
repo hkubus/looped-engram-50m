@@ -306,7 +306,8 @@ def test_chunked_lm_head_topk_gold_force_inclusion_and_logz(dtype: torch.dtype):
                 # Missing gold target replaced rank-K (last) slot
                 assert slot == K - 1
 
-    torch.testing.assert_close(logz.float(), lse_ref.to(torch.float16).float(), atol=5e-2, rtol=1e-2)
+    # Relative logZ stored for stored T=1 log-probs at logz_temperature=1.0 is 0.0.
+    torch.testing.assert_close(logz.float(), torch.zeros_like(lse_ref), atol=1e-4, rtol=1e-4)
 
 
 def test_extract_shards_resume_checks_teacher_id_and_zero_cpu_sync_in_hook(tmp_path: Path):

@@ -333,7 +333,7 @@ def test_v2_arch_flags_and_gradient_flow():
 
     # Check key initializations
     assert torch.all(model.vocab_bias == 0.0)
-    assert torch.all(model.v_res_lambdas == 0.0)
+    assert torch.allclose(model.v_res_lambdas, torch.full_like(model.v_res_lambdas, 0.05))
     assert model.core[0].attn.q_norm.weight.shape == (cfg.n_heads, cfg.head_dim)
     assert model.core[0].attn.k_norm.weight.shape == (cfg.n_kv_heads, cfg.head_dim)
     assert torch.all(model.core[0].attn.gate_proj.bias == 1.0)

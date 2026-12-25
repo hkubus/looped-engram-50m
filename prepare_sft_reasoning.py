@@ -20,6 +20,7 @@ import os
 import random
 import re
 import time
+import warnings
 from collections import Counter
 from pathlib import Path
 from typing import Any, Iterator, Optional
@@ -48,7 +49,7 @@ except ImportError:
         return text
 
 
-DEFAULT_EVAL_CACHE_DIR = "data/eval_cache"
+DEFAULT_EVAL_CACHE_DIR = "data/reasoning_cache"
 
 
 SFT_PRESETS: dict[str, dict[str, Any]] = {
@@ -1122,6 +1123,7 @@ def build_sft_reasoning_dataset(
     max_chat_tokens: int = 1024,
     max_chat_assistant_tokens: int = 512,
     max_pretrain_tokens: int = 512,
+    max_total_tokens: int = 2048,
     shuffle_buffer_size: int = 2000,
     seed: int = 42,
     eval_cache_dir: Optional[str] = None,
@@ -1164,11 +1166,33 @@ def build_sft_reasoning_dataset(
     if disable_contamination_filter:
         contamination_filter = None
     elif contamination_filter is None:
-        eff_eval_cache_dir = eval_cache_dir
-        if eff_eval_cache_dir is None:
-            eff_eval_cache_dir = (
-                DEFAULT_EVAL_CACHE_DIR if Path(DEFAULT_EVAL_CACHE_DIR).is_dir() else ""
+        eff_eval_cache_dir = ""
+        if eval_cache_dir is not None and eval_cache_dir != "":
+            if not Path(eval_cache_dir).is_dir():
+                raise FileNotFoundError(
+                    f"Explicit eval_cache_dir does not exist: {eval_cache_dir!r}"
+                )
+            eff_eval_cache_dir = eval_cache_dir
+        elif eval_cache_dir is None:
+            if Path(DEFAULT_EVAL_CACHE_DIR).is_dir():
+                eff_eval_cache_dir = DEFAULT_EVAL_CACHE_DIR
+            else:
+                msg = (
+                    f"Default eval cache dir {DEFAULT_EVAL_CACHE_DIR!r} does not exist; "
+                    "contamination filtering is INACTIVE! Pass --eval-cache-dir <dir> or "
+                    "--no-contamination-filter to explicitly disable it."
+                )
+                warnings.warn(msg, RuntimeWarning, stacklevel=2)
+                print(f"[prepare_sft] WARNING: {msg}", flush=True)
+        else:
+            msg = (
+                "eval_cache_dir is empty while contamination filtering is enabled; "
+                "contamination filtering is INACTIVE! Pass --eval-cache-dir <dir> or "
+                "--no-contamination-filter to explicitly disable it."
             )
+            warnings.warn(msg, RuntimeWarning, stacklevel=2)
+            print(f"[prepare_sft] WARNING: {msg}", flush=True)
+
         if eff_eval_cache_dir:
             contamination_filter = ContaminationFilter()
             loaded_eval = contamination_filter.load_eval_cache_dir(eff_eval_cache_dir)
@@ -1429,6 +1453,7 @@ def build_sft_reasoning_dataset(
     total_written = 0
     total_tokens = 0
     contamination_hits = 0
+    overlength_skipped = 0
     t0 = time.perf_counter()
 
     def _emit_line(f_out, line: str) -> None:
@@ -1471,6 +1496,9 @@ def build_sft_reasoning_dataset(
 
                 if contamination_filter is not None and _is_record_contaminated(rec, contamination_filter):
                     contamination_hits += 1
+                    continue
+                if max_total_tokens > 0 and tot_toks > max_total_tokens:
+                    overlength_skipped += 1
                     continue
 
                 pool_emitted[pool_name] += 1
@@ -1531,6 +1559,7 @@ def build_sft_reasoning_dataset(
         "reasoning_frac": round(reasoning_count / max(1, total_written), 4),
         "est_total_tokens": total_tokens,
         "contamination_hits": contamination_hits,
+        "overlength_skipped": overlength_skipped,
         "source_counts": dict(sorted(source_counts.items())),
         "source_tokens": dict(sorted(source_tokens.items())),
         "tier_counts": dict(sorted(tier_counts.items())),
@@ -1596,6 +1625,12 @@ def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
     p.add_argument("--max-chat-tokens", type=int, default=1024)
     p.add_argument("--max-chat-assistant-tokens", type=int, default=512)
     p.add_argument("--max-pretrain-tokens", type=int, default=512)
+    p.add_argument(
+        "--max-total-tokens",
+        type=int,
+        default=2048,
+        help="Filter out examples exceeding this total token length (0 = disabled; default: 2048)",
+    )
     p.add_argument("--shuffle-buffer", type=int, default=2000)
     p.add_argument("--seed", type=int, default=42)
     p.add_argument(
@@ -1620,10 +1655,16 @@ def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
     args = p.parse_args(argv)
     if args.no_contamination_filter:
         args.eval_cache_dir = ""
-    elif args.eval_cache_dir is None:
-        args.eval_cache_dir = (
-            DEFAULT_EVAL_CACHE_DIR if Path(DEFAULT_EVAL_CACHE_DIR).is_dir() else ""
-        )
+    elif args.eval_cache_dir is not None:
+        if not args.eval_cache_dir or not Path(args.eval_cache_dir).is_dir():
+            raise FileNotFoundError(
+                f"Explicit --eval-cache-dir does not exist: {args.eval_cache_dir!r}"
+            )
+    else:
+        if Path(DEFAULT_EVAL_CACHE_DIR).is_dir():
+            args.eval_cache_dir = DEFAULT_EVAL_CACHE_DIR
+        else:
+            args.eval_cache_dir = None
     p_cfg = SFT_PRESETS[args.preset]
     if args.total_examples is None:
         args.total_examples = int(p_cfg["total_examples"])
@@ -1658,6 +1699,7 @@ def main(argv: Optional[list[str]] = None) -> None:
         max_chat_tokens=args.max_chat_tokens,
         max_chat_assistant_tokens=args.max_chat_assistant_tokens,
         max_pretrain_tokens=args.max_pretrain_tokens,
+        max_total_tokens=args.max_total_tokens,
         shuffle_buffer_size=args.shuffle_buffer,
         seed=args.seed,
         eval_cache_dir=args.eval_cache_dir,

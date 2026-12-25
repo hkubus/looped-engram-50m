@@ -12,10 +12,12 @@ from __future__ import annotations
 
 import argparse
 import json
+import pickle
 import queue
 import random
 import threading
 import time
+import warnings
 from contextlib import nullcontext
 from pathlib import Path
 from typing import Any, Iterable, Iterator, Optional
@@ -198,9 +200,10 @@ def pack_sft_sequences(
 
     Never splits a conversation across two blocks (so no block ever starts mid-assistant-turn
     with orphaned supervised tokens). Conversations longer than `seq_len + 1` are truncated
-    from the start and skipped if the truncated prefix has no supervised tokens. Any trailing
-    space in a flushed block is padded with `pad_id` (defaulting to `separator_id`) and `-100`
-    labels.
+    from the start (keeping the last `seq_len + 1` tokens so the closing `</think>`, final
+    answer, and `<|im_end|>` are preserved), falling back to a window ending at the last
+    supervised token if the tail contains no supervised targets. Any trailing space in a
+    flushed block is padded with `pad_id` (defaulting to `separator_id`) and `-100` labels.
     """
     chunk_len = seq_len + 1
     fill_id = int(separator_id if pad_id is None else pad_id)
@@ -231,24 +234,36 @@ def pack_sft_sequences(
         if len(ids) != len(mask):
             raise ValueError(f"Mismatched lengths: ids={len(ids)} vs mask={len(mask)}")
 
-        # Truncate overly long conversations cleanly (never starting mid-assistant-turn).
+        # Truncate overly long conversations while preserving both the opening
+        # ChatML header (x[0] == <|im_start|>, y[0] == -100) and the assistant tail
+        # (</think>, final answer, <|im_end|>) so we never train unclosed traces.
         if len(ids) > chunk_len:
-            if any(mask[1:chunk_len]):
-                ids = ids[:chunk_len]
-                mask = mask[:chunk_len]
-            elif any(mask[1:]):
-                # Prompt prefix exceeds seq_len: window around the first supervised token
-                # (index >= 1, since index 0 can never be a target) while keeping at least
-                # 1 preceding prompt token so mask[0] is False and the turn is preserved.
+            if any(mask[1:]):
                 first_sup = mask.index(True, 1)
-                turn_end = first_sup
-                while turn_end < len(mask) and mask[turn_end]:
-                    turn_end += 1
-                end = min(len(ids), max(chunk_len, min(turn_end, first_sup + max(1, chunk_len // 2))))
-                start = min(max(0, end - chunk_len), first_sup - 1)
-                end = min(len(ids), start + chunk_len)
-                ids = ids[start:end]
-                mask = list(mask[start:end])
+                last_sup = len(mask) - 1 - mask[::-1].index(True)
+                tail_len = len(ids) - first_sup
+                if tail_len <= chunk_len - 2:
+                    prefix_keep = chunk_len - tail_len
+                    ids = list(ids[:prefix_keep]) + list(ids[first_sup:])
+                    mask = list(mask[:prefix_keep]) + list(mask[first_sup:])
+                elif chunk_len >= 3:
+                    # Assistant turn alone exceeds chunk_len - 2: preserve opening header
+                    # tokens plus the trailing window ending at the assistant tail.
+                    header_n = min(2, first_sup)
+                    keep_tail = chunk_len - header_n
+                    if any(mask[-keep_tail:]):
+                        t_ids = list(ids[-keep_tail:])
+                        t_mask = list(mask[-keep_tail:])
+                    else:
+                        end = min(len(ids), max(keep_tail, last_sup + 1))
+                        start = max(header_n, end - keep_tail)
+                        t_ids = list(ids[start:end])
+                        t_mask = list(mask[start:end])
+                    ids = list(ids[:header_n]) + t_ids
+                    mask = [False] * header_n + t_mask
+                else:
+                    ids = list(ids[-chunk_len:])
+                    mask = list(mask[-chunk_len:])
                 if mask and mask[0]:
                     mask[0] = False
             else:
@@ -847,6 +862,19 @@ def _sample_step_loops(
     return random.randint(loop_min, loop_max)
 
 
+def _safe_torch_load(path: Path | str, map_location: Any = "cpu") -> Any:
+    try:
+        return torch.load(path, map_location=map_location, weights_only=True)
+    except (pickle.UnpicklingError, RuntimeError) as exc:
+        warnings.warn(
+            f"weights_only=True torch.load failed for {path} ({exc}); "
+            "falling back to weights_only=False for legacy checkpoint compatibility.",
+            RuntimeWarning,
+            stacklevel=2,
+        )
+        return torch.load(path, map_location=map_location, weights_only=False)
+
+
 def train_sft(
     args: argparse.Namespace,
     tokenizer=None,
@@ -883,7 +911,7 @@ def train_sft(
     out_dir.mkdir(parents=True, exist_ok=True)
     resume_path = find_resume_checkpoint(out_dir, args.resume)
     resume_payload = (
-        torch.load(resume_path, map_location="cpu", weights_only=False)
+        _safe_torch_load(resume_path, map_location="cpu")
         if resume_path is not None
         else None
     )
@@ -899,7 +927,7 @@ def train_sft(
         model = build_model(cfg, load_canon_from_tokenizer=False)
         model.load_state_dict(dict(resume_payload["model_state_dict"]), strict=True)
     elif args.ckpt:
-        ckpt_payload = torch.load(Path(args.ckpt), map_location="cpu", weights_only=False)
+        ckpt_payload = _safe_torch_load(Path(args.ckpt), map_location="cpu")
         cfg = ModelConfig.from_dict(ckpt_payload["config"])
         cfg.ce_chunk_size = args.ce_chunk_size
         cfg.ce_backend = args.ce_backend

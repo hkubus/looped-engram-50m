@@ -364,8 +364,9 @@ class RowSparseAdamW(Optimizer):
     """Row-sparse AdamW optimizer with per-row step counters and Triton CUDA acceleration.
 
     Updates ONLY unique rows with non-zero gradients. For `weight_decay=0.0`, updates on
-    active rows match dense `torch.optim.AdamW` to floating-point precision while leaving
-    inactive rows untouched (zero HBM traffic and zero stale-row bias-correction shock).
+    active rows match dense `torch.optim.AdamW` to floating-point precision when updated
+    across consecutive steps, while leaving inactive rows untouched (zero HBM traffic and
+    zero stale-row bias-correction shock).
     """
 
     def __init__(
