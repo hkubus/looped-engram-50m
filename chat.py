@@ -42,7 +42,7 @@ from config import (
     QWEN_IM_START_TOKEN_ID,
 )
 import model as model_mod
-from model import LoopedKVCache, build_model, count_parameters
+from model import LoopedKVCache, apply_loopcd_logits, build_model, count_parameters
 from tokenizer_utils import load_qwen_tokenizer
 
 
@@ -408,6 +408,10 @@ class GenerationConfig:
     num_loops: Optional[int] = None
     raw: bool = False
     stop_ids: set[int] = field(default_factory=set)
+    loopcd_mode: str = "none"
+    loopcd_early_loop: int = 1
+    loopcd_alpha: float = 0.0
+    loopcd_beta: float = 0.0
 
 
 @dataclass
@@ -599,6 +603,15 @@ def stream_generate(
         and ("return_final_hidden" in fwd_params)
         and callable(getattr(model, "_project_logits_from_emb", None))
     )
+    supports_loopcd = ("loopcd_mode" in fwd_params) and cfg.is_looped
+    loopcd_kwargs: dict[str, Any] = {}
+    if supports_loopcd and gen_cfg.loopcd_mode != "none":
+        loopcd_kwargs = {
+            "loopcd_mode": gen_cfg.loopcd_mode,
+            "loopcd_early_loop": int(gen_cfg.loopcd_early_loop),
+            "loopcd_alpha": float(gen_cfg.loopcd_alpha),
+            "loopcd_beta": float(gen_cfg.loopcd_beta),
+        }
 
     past_key_values = LoopedKVCache(max_seq_len=max_seq_len) if supports_kv_cache else None
     step_input = torch.tensor([prompt_ids], dtype=torch.long, device=device)
@@ -624,17 +637,30 @@ def stream_generate(
                     return_final_hidden=True,
                     past_key_values=past_key_values,
                     use_cache=True,
+                    **loopcd_kwargs,
                 )
                 past_key_values = getattr(out, "past_key_values", past_key_values)
                 next_logits = model._project_logits_from_emb(
                     out.final_hidden[:, -1:, :]
                 ).squeeze(0).squeeze(0)
+                early_hidden = getattr(out, "loopcd_early_hidden", None)
+                if early_hidden is not None:
+                    early_logits = model._project_logits_from_emb(
+                        early_hidden[:, -1:, :]
+                    ).squeeze(0).squeeze(0)
+                    next_logits = apply_loopcd_logits(
+                        next_logits,
+                        early_logits,
+                        alpha=gen_cfg.loopcd_alpha,
+                        beta=gen_cfg.loopcd_beta,
+                    )
             elif supports_kv_cache:
                 out = model(
                     step_input,
                     num_loops=call_loops,
                     past_key_values=past_key_values,
                     use_cache=True,
+                    **loopcd_kwargs,
                 )
                 past_key_values = getattr(out, "past_key_values", past_key_values)
                 next_logits = out.logits[0, -1, :]
@@ -644,12 +670,24 @@ def stream_generate(
                     num_loops=call_loops,
                     return_logits=False,
                     return_final_hidden=True,
+                    **loopcd_kwargs,
                 )
                 next_logits = model._project_logits_from_emb(
                     out.final_hidden[:, -1:, :]
                 ).squeeze(0).squeeze(0)
+                early_hidden = getattr(out, "loopcd_early_hidden", None)
+                if early_hidden is not None:
+                    early_logits = model._project_logits_from_emb(
+                        early_hidden[:, -1:, :]
+                    ).squeeze(0).squeeze(0)
+                    next_logits = apply_loopcd_logits(
+                        next_logits,
+                        early_logits,
+                        alpha=gen_cfg.loopcd_alpha,
+                        beta=gen_cfg.loopcd_beta,
+                    )
             else:
-                out = model(full_seq, num_loops=call_loops)
+                out = model(full_seq, num_loops=call_loops, **loopcd_kwargs)
                 next_logits = out.logits[0, -1, :]
 
         tok = sample_next_token(
@@ -713,6 +751,10 @@ class ReplState:
     show_think: bool = True
     raw: bool = False
     system_prompt: Optional[str] = None
+    loopcd_mode: str = "none"
+    loopcd_early_loop: int = 1
+    loopcd_alpha: float = 0.0
+    loopcd_beta: float = 0.0
 
 
 def handle_slash_command(line: str, state: ReplState) -> tuple[bool, str, bool]:
@@ -859,6 +901,10 @@ def run_repl(
             num_loops=state.loops if state.is_looped else None,
             raw=state.raw,
             stop_ids=get_stop_token_ids(tokenizer, raw=state.raw),
+            loopcd_mode=state.loopcd_mode,
+            loopcd_early_loop=state.loopcd_early_loop,
+            loopcd_alpha=state.loopcd_alpha,
+            loopcd_beta=state.loopcd_beta,
         )
 
         cancel_event = threading.Event()
@@ -1326,6 +1372,10 @@ class ChatRequestHandler(BaseHTTPRequestHandler):
             num_loops=loops,
             raw=raw_mode,
             stop_ids=get_stop_token_ids(self.server.tokenizer, raw=raw_mode),
+            loopcd_mode=str(body.get("loopcd_mode", self.server.defaults.loopcd_mode)),
+            loopcd_early_loop=int(body.get("loopcd_early_loop", self.server.defaults.loopcd_early_loop)),
+            loopcd_alpha=float(body.get("loopcd_alpha", self.server.defaults.loopcd_alpha)),
+            loopcd_beta=float(body.get("loopcd_beta", self.server.defaults.loopcd_beta)),
         )
 
         self.send_response(HTTPStatus.OK)
@@ -1439,6 +1489,31 @@ def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
     p.add_argument("--top-k", type=int, default=50)
     p.add_argument("--rep-penalty", type=float, default=1.1)
     p.add_argument("--max-new-tokens", type=int, default=512)
+    p.add_argument(
+        "--loopcd-mode",
+        type=str,
+        default="none",
+        choices=["none", "logits", "hidden"],
+        help="Loop-wise Contrastive Decoding mode: none, logits, or hidden (default: none).",
+    )
+    p.add_argument(
+        "--loopcd-early-loop",
+        type=int,
+        default=1,
+        help="1-indexed early reference loop b in [1, loops-1] for LoopCD (default: 1).",
+    )
+    p.add_argument(
+        "--loopcd-alpha",
+        type=float,
+        default=0.0,
+        help="LoopCD contrast strength alpha >= 0 (default: 0.0).",
+    )
+    p.add_argument(
+        "--loopcd-beta",
+        type=float,
+        default=0.0,
+        help="Optional adaptive plausibility cutoff beta in [0, 1] for LoopCD-Logits (default: 0.0).",
+    )
     p.add_argument("--system", type=str, default=None, help="Optional system prompt.")
     p.add_argument("--raw", action="store_true", help="Disable ChatML wrapping.")
     p.add_argument("--no-think", action="store_true", help="Hide <think>...</think> blocks in terminal.")
@@ -1483,6 +1558,10 @@ def main(argv: Optional[list[str]] = None) -> int:
         show_think=not args.no_think,
         raw=args.raw,
         system_prompt=args.system,
+        loopcd_mode=args.loopcd_mode,
+        loopcd_early_loop=args.loopcd_early_loop,
+        loopcd_alpha=args.loopcd_alpha,
+        loopcd_beta=args.loopcd_beta,
     )
 
     if args.web:

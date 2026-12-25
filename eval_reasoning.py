@@ -39,7 +39,7 @@ import torch
 
 from config import QWEN_EOT_TOKEN_ID, QWEN_IM_END_TOKEN_ID, QWEN_IM_START_TOKEN_ID
 from eval_mc import load_model_from_checkpoint
-from model import LoopedKVCache, count_parameters
+from model import LoopedKVCache, apply_loopcd_logits, count_parameters
 from tokenizer_utils import load_qwen_tokenizer
 
 
@@ -1013,6 +1013,11 @@ def _generate_custom_exact_batch(
     num_loops: Optional[int],
     device: torch.device,
     autocast_ctx,
+    *,
+    loopcd_mode: str = "none",
+    loopcd_early_loop: int = 1,
+    loopcd_alpha: float = 0.0,
+    loopcd_beta: float = 0.0,
 ) -> list[str]:
     """Exact greedy generation for a batch of prompts sharing the same token length.
 
@@ -1049,6 +1054,15 @@ def _generate_custom_exact_batch(
         and ("return_final_hidden" in fwd_params)
         and callable(getattr(model, "_project_logits_from_emb", None))
     )
+    supports_loopcd = ("loopcd_mode" in fwd_params) and (num_loops is not None)
+    loopcd_kwargs: dict[str, Any] = {}
+    if supports_loopcd and loopcd_mode != "none":
+        loopcd_kwargs = {
+            "loopcd_mode": loopcd_mode,
+            "loopcd_early_loop": int(loopcd_early_loop),
+            "loopcd_alpha": float(loopcd_alpha),
+            "loopcd_beta": float(loopcd_beta),
+        }
     past_key_values = LoopedKVCache(max_seq_len=max_seq_len) if supports_kv_cache else None
     step_input = seq
 
@@ -1064,17 +1078,30 @@ def _generate_custom_exact_batch(
                     return_final_hidden=True,
                     past_key_values=past_key_values,
                     use_cache=True,
+                    **loopcd_kwargs,
                 )
                 past_key_values = getattr(out, "past_key_values", past_key_values)
                 next_logits = model._project_logits_from_emb(
                     out.final_hidden[:, -1:, :]
                 ).squeeze(1)
+                early_hidden = getattr(out, "loopcd_early_hidden", None)
+                if early_hidden is not None:
+                    early_logits = model._project_logits_from_emb(
+                        early_hidden[:, -1:, :]
+                    ).squeeze(1)
+                    next_logits = apply_loopcd_logits(
+                        next_logits,
+                        early_logits,
+                        alpha=loopcd_alpha,
+                        beta=loopcd_beta,
+                    )
             elif supports_kv_cache:
                 out = model(
                     step_input,
                     num_loops=num_loops,
                     past_key_values=past_key_values,
                     use_cache=True,
+                    **loopcd_kwargs,
                 )
                 past_key_values = getattr(out, "past_key_values", past_key_values)
                 next_logits = out.logits[:, -1, :]
@@ -1084,12 +1111,24 @@ def _generate_custom_exact_batch(
                     num_loops=num_loops,
                     return_logits=False,
                     return_final_hidden=True,
+                    **loopcd_kwargs,
                 )
                 next_logits = model._project_logits_from_emb(
                     out.final_hidden[:, -1:, :]
                 ).squeeze(1)
+                early_hidden = getattr(out, "loopcd_early_hidden", None)
+                if early_hidden is not None:
+                    early_logits = model._project_logits_from_emb(
+                        early_hidden[:, -1:, :]
+                    ).squeeze(1)
+                    next_logits = apply_loopcd_logits(
+                        next_logits,
+                        early_logits,
+                        alpha=loopcd_alpha,
+                        beta=loopcd_beta,
+                    )
             else:
-                out = model(seq, num_loops=num_loops)
+                out = model(seq, num_loops=num_loops, **loopcd_kwargs)
                 next_logits = out.logits[:, -1, :]
         next_ids = next_logits.argmax(dim=-1).tolist()
 
@@ -1167,6 +1206,11 @@ def generate_custom(
     batch_size: int,
     device: torch.device,
     autocast_ctx,
+    *,
+    loopcd_mode: str = "none",
+    loopcd_early_loop: int = 1,
+    loopcd_alpha: float = 0.0,
+    loopcd_beta: float = 0.0,
 ) -> list[str]:
     """Generate greedy completions for custom 50M models with length-exact batching."""
     # Truncate only the user prompt body if prompt alone leaves no room for output,
@@ -1201,6 +1245,10 @@ def generate_custom(
                 num_loops=num_loops,
                 device=device,
                 autocast_ctx=autocast_ctx,
+                loopcd_mode=loopcd_mode,
+                loopcd_early_loop=loopcd_early_loop,
+                loopcd_alpha=loopcd_alpha,
+                loopcd_beta=loopcd_beta,
             )
             for idx, txt in zip(chunk_idxs, texts):
                 outputs[idx] = txt
@@ -1490,6 +1538,31 @@ def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
         help="Comma-separated loop counts for looped checkpoints, e.g. 4,6,8",
     )
     p.add_argument(
+        "--loopcd-mode",
+        type=str,
+        default="none",
+        choices=["none", "logits", "hidden"],
+        help="Loop-wise Contrastive Decoding mode: none, logits, or hidden (default: none)",
+    )
+    p.add_argument(
+        "--loopcd-early-loop",
+        type=int,
+        default=1,
+        help="1-indexed early reference loop b in [1, num_loops-1] for LoopCD (default: 1)",
+    )
+    p.add_argument(
+        "--loopcd-alpha",
+        type=float,
+        default=0.0,
+        help="LoopCD contrast strength alpha >= 0 (default: 0.0)",
+    )
+    p.add_argument(
+        "--loopcd-beta",
+        type=float,
+        default=0.0,
+        help="Optional adaptive plausibility cutoff beta in [0, 1] for LoopCD-Logits (default: 0.0)",
+    )
+    p.add_argument(
         "--max-think-tokens",
         type=int,
         default=512,
@@ -1596,9 +1669,14 @@ def main(argv: Optional[list[str]] = None) -> dict[str, Any]:
 
         runs: list[dict[str, Any]] = []
         for n_loops in loop_list:
+            loopcd_tag = (
+                f" loopcd={args.loopcd_mode}(b={args.loopcd_early_loop},a={args.loopcd_alpha},beta={args.loopcd_beta})"
+                if args.loopcd_mode != "none"
+                else ""
+            )
             print(
                 f"[eval_reasoning] ckpt={args.checkpoint} variant={cfg.variant} "
-                f"num_loops={n_loops} max_think={args.max_think_tokens} "
+                f"num_loops={n_loops}{loopcd_tag} max_think={args.max_think_tokens} "
                 f"backbone={param_counts['backbone_params']/1e6:.2f}M device={device}",
                 flush=True,
             )
@@ -1617,6 +1695,10 @@ def main(argv: Optional[list[str]] = None) -> dict[str, Any]:
                     batch_size=args.batch_size,
                     device=device,
                     autocast_ctx=autocast_ctx,
+                    loopcd_mode=args.loopcd_mode,
+                    loopcd_early_loop=args.loopcd_early_loop,
+                    loopcd_alpha=args.loopcd_alpha,
+                    loopcd_beta=args.loopcd_beta,
                 )
                 dt = time.perf_counter() - t0
                 res = score_task_outputs(task, items, raw_outputs, dt, save_preds=args.save_preds)
@@ -1631,6 +1713,10 @@ def main(argv: Optional[list[str]] = None) -> dict[str, Any]:
             runs.append(
                 {
                     "num_loops": n_loops,
+                    "loopcd_mode": args.loopcd_mode,
+                    "loopcd_early_loop": args.loopcd_early_loop,
+                    "loopcd_alpha": args.loopcd_alpha,
+                    "loopcd_beta": args.loopcd_beta,
                     "mean_acc": mean_acc,
                     "tasks": task_results,
                 }

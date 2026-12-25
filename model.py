@@ -113,7 +113,37 @@ class ModelOutput:
     exit_losses: Optional[list[torch.Tensor]] = None
     exit_hiddens: Optional[list[torch.Tensor]] = None
     final_hidden: Optional[torch.Tensor] = None
+    loopcd_early_hidden: Optional[torch.Tensor] = None
     past_key_values: Optional[LoopedKVCache] = None
+
+
+def apply_loopcd_logits(
+    final_logits: torch.Tensor,
+    early_logits: torch.Tensor,
+    *,
+    alpha: float,
+    beta: float = 0.0,
+) -> torch.Tensor:
+    """Apply LoopCD-Logits (arXiv:2610.02185 Eq. 3) with optional plausibility cutoff.
+
+    Computes ``z' = z_R + alpha * (z_R - z_b)`` in float32 and optionally masks tokens
+    with ``p_R(v) < beta * max_w p_R(w)`` to ``-inf`` when ``beta > 0``.
+    """
+    if alpha < 0.0:
+        raise ValueError(f"loopcd_alpha must be >= 0, got {alpha}")
+    if beta < 0.0 or beta > 1.0:
+        raise ValueError(f"loopcd_beta must be in [0, 1], got {beta}")
+    if alpha == 0.0 and beta == 0.0:
+        return final_logits
+    z_f = final_logits.float()
+    z_e = early_logits.float()
+    guided = z_f + float(alpha) * (z_f - z_e)
+    if beta > 0.0:
+        log_cutoff = math.log(float(beta))
+        max_zf = z_f.max(dim=-1, keepdim=True).values
+        plausible = (z_f - max_zf) >= log_cutoff
+        guided = guided.masked_fill(~plausible, float("-inf"))
+    return guided.to(dtype=final_logits.dtype)
 
 
 class PerHeadRMSNorm(nn.Module):
@@ -1663,11 +1693,33 @@ class LoopedTransformer(BaseFactorizedLM):
         aux_exit: int | torch.Tensor = -1,
         past_key_values: Optional[LoopedKVCache] = None,
         use_cache: bool = False,
+        loopcd_mode: str = "none",
+        loopcd_early_loop: int = 1,
+        loopcd_alpha: float = 0.0,
+        loopcd_beta: float = 0.0,
     ) -> ModelOutput:
         _, T = input_ids.shape
         R = self.cfg.default_num_loops if num_loops is None else int(num_loops)
         if R < 1:
             raise ValueError(f"num_loops must be >= 1, got {R}")
+
+        if loopcd_mode not in ("none", "logits", "hidden"):
+            raise ValueError(
+                f"loopcd_mode must be one of 'none', 'logits', 'hidden', got {loopcd_mode!r}"
+            )
+        if loopcd_alpha < 0.0:
+            raise ValueError(f"loopcd_alpha must be >= 0, got {loopcd_alpha}")
+        if loopcd_beta < 0.0 or loopcd_beta > 1.0:
+            raise ValueError(f"loopcd_beta must be in [0, 1], got {loopcd_beta}")
+        loopcd_active = (loopcd_mode != "none") and (
+            loopcd_alpha > 0.0 or (loopcd_mode == "logits" and loopcd_beta > 0.0)
+        )
+        loopcd_early_r = int(loopcd_early_loop) - 1
+        if loopcd_active and not (0 <= loopcd_early_r < R - 1):
+            raise ValueError(
+                f"loopcd_early_loop must be in [1, num_loops - 1] "
+                f"(got {loopcd_early_loop} for num_loops={R})"
+            )
 
         cache = past_key_values
         if use_cache and cache is None:
@@ -1768,6 +1820,8 @@ class LoopedTransformer(BaseFactorizedLM):
         exit_hiddens: list[torch.Tensor] = []
         final_logits: Optional[torch.Tensor] = None
         final_hidden: Optional[torch.Tensor] = None
+        loopcd_early_state: Optional[torch.Tensor] = None
+        loopcd_early_hidden: Optional[torch.Tensor] = None
         pending_ce: list[tuple[Any, torch.Tensor, bool]] = []
         final_logits_ce: Optional[tuple[Any, torch.Tensor]] = None
 
@@ -1888,6 +1942,9 @@ class LoopedTransformer(BaseFactorizedLM):
             block_counter += len(self.core)
 
             is_last = r == R - 1
+            if loopcd_active and loopcd_mode == "hidden" and r == loopcd_early_r:
+                loopcd_early_state = h if residual is None else (h + residual)
+
             if deep_supervision == "full":
                 want_loss = targets is not None
                 w_r = exit_weights[r] if want_loss else None
@@ -1923,28 +1980,68 @@ class LoopedTransformer(BaseFactorizedLM):
             else:
                 raise ValueError(f"Unknown deep_supervision mode: {deep_supervision}")
 
+            need_loopcd_early = (
+                loopcd_active
+                and loopcd_mode == "logits"
+                and r == loopcd_early_r
+                and (return_logits or return_final_hidden)
+            )
             need_exit = (
                 want_loss
                 or return_exit_hiddens
+                or need_loopcd_early
                 or (is_last and (return_logits or return_final_hidden))
             )
             if need_exit:
+                h_for_exit, res_for_exit = h, residual
+                if (
+                    is_last
+                    and loopcd_active
+                    and loopcd_mode == "hidden"
+                    and loopcd_early_state is not None
+                ):
+                    h_final_state = h if residual is None else (h + residual)
+                    h_for_exit = (
+                        h_final_state.float()
+                        + float(loopcd_alpha)
+                        * (h_final_state.float() - loopcd_early_state.float())
+                    ).to(dtype=h_final_state.dtype)
+                    res_for_exit = None
                 if coda_free_inter and not is_last:
-                    h_exit, res_exit = h, residual
+                    h_exit, res_exit = h_for_exit, res_for_exit
                 else:
                     h_exit, res_exit = self._run_coda_residual(
-                        h, residual, cos, sin, kv_cache=cache, loop_idx=r
+                        h_for_exit, res_for_exit, cos, sin, kv_cache=cache, loop_idx=r
                     )
-                if want_loss or return_exit_hiddens or (is_last and return_final_hidden):
+                if (
+                    want_loss
+                    or return_exit_hiddens
+                    or need_loopcd_early
+                    or (is_last and return_final_hidden)
+                ):
                     h_emb_r = self.project_emb_residual(h_exit, res_exit)
                     if is_last and return_final_hidden:
                         final_hidden = h_emb_r
+                    if need_loopcd_early:
+                        loopcd_early_hidden = h_emb_r
                     if return_exit_hiddens:
                         exit_hiddens.append(h_emb_r)
                     if want_loss:
                         assert w_r is not None
                         if is_last and return_logits:
                             final_logits = self._project_logits_from_emb(h_emb_r)
+                            if (
+                                loopcd_active
+                                and loopcd_mode == "logits"
+                                and loopcd_early_hidden is not None
+                            ):
+                                early_logits = self._project_logits_from_emb(loopcd_early_hidden)
+                                final_logits = apply_loopcd_logits(
+                                    final_logits,
+                                    early_logits,
+                                    alpha=loopcd_alpha,
+                                    beta=loopcd_beta,
+                                )
                             final_logits_ce = (
                                 w_r,
                                 self._ce_loss(
@@ -1957,10 +2054,34 @@ class LoopedTransformer(BaseFactorizedLM):
                             pending_ce.append((w_r, h_emb_r, is_last))
                     elif is_last and return_logits:
                         final_logits = self._project_logits_from_emb(h_emb_r)
+                        if (
+                            loopcd_active
+                            and loopcd_mode == "logits"
+                            and loopcd_early_hidden is not None
+                        ):
+                            early_logits = self._project_logits_from_emb(loopcd_early_hidden)
+                            final_logits = apply_loopcd_logits(
+                                final_logits,
+                                early_logits,
+                                alpha=loopcd_alpha,
+                                beta=loopcd_beta,
+                            )
                 elif is_last and return_logits:
                     final_logits = self._project_logits_from_emb(
                         self.project_emb_residual(h_exit, res_exit)
                     )
+                    if (
+                        loopcd_active
+                        and loopcd_mode == "logits"
+                        and loopcd_early_hidden is not None
+                    ):
+                        early_logits = self._project_logits_from_emb(loopcd_early_hidden)
+                        final_logits = apply_loopcd_logits(
+                            final_logits,
+                            early_logits,
+                            alpha=loopcd_alpha,
+                            beta=loopcd_beta,
+                        )
 
         if cache is not None:
             cache.advance(T)
@@ -2032,6 +2153,11 @@ class LoopedTransformer(BaseFactorizedLM):
             exit_losses=exit_losses if targets is not None else None,
             exit_hiddens=exit_hiddens if return_exit_hiddens else None,
             final_hidden=final_hidden,
+            loopcd_early_hidden=(
+                loopcd_early_hidden
+                if (loopcd_active and loopcd_mode == "logits" and return_final_hidden)
+                else None
+            ),
             past_key_values=cache if use_cache else None,
         )
 

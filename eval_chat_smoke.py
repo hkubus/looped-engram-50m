@@ -122,11 +122,18 @@ CHAT_SMOKE_PROMPTS: tuple[SmokePrompt, ...] = (
 
 
 def _format_markdown_report(summary: dict[str, Any]) -> str:
+    loopcd_mode = summary.get("loopcd_mode", "none")
+    loopcd_info = (
+        f" | loopcd: `{loopcd_mode}(b={summary.get('loopcd_early_loop')}, "
+        f"a={summary.get('loopcd_alpha')}, beta={summary.get('loopcd_beta')})`"
+        if loopcd_mode != "none"
+        else ""
+    )
     lines: list[str] = [
         "# Chat Smoke Eval Report",
         "",
         f"- checkpoint: `{summary.get('checkpoint', 'in-memory')}`",
-        f"- variant: `{summary.get('variant', 'unknown')}` | loops: `{summary.get('loops')}` | temp: `{summary.get('temperature')}`",
+        f"- variant: `{summary.get('variant', 'unknown')}` | loops: `{summary.get('loops')}` | temp: `{summary.get('temperature')}`{loopcd_info}",
         f"- prompts: `{summary['n_prompts']}` | turns: `{summary['n_turns']}` | "
         f"empty: `{summary['n_empty']}` | slop: `{summary['n_slop']}` | "
         f"truncated: `{summary['n_truncated']}` | avg_tokens: `{summary['avg_tokens']}`",
@@ -173,6 +180,10 @@ def run_chat_smoke_eval(
     repetition_penalty: float = 1.1,
     max_new_tokens: int = 192,
     loops: Optional[int] = None,
+    loopcd_mode: str = "none",
+    loopcd_early_loop: int = 1,
+    loopcd_alpha: float = 0.0,
+    loopcd_beta: float = 0.0,
     checkpoint_label: str = "in-memory",
     out_md: Optional[Path | str] = None,
     out_json: Optional[Path | str] = None,
@@ -194,6 +205,10 @@ def run_chat_smoke_eval(
         num_loops=eff_loops,
         raw=False,
         stop_ids=stop_ids,
+        loopcd_mode=str(loopcd_mode),
+        loopcd_early_loop=int(loopcd_early_loop),
+        loopcd_alpha=float(loopcd_alpha),
+        loopcd_beta=float(loopcd_beta),
     )
     max_prompt_len = max(1, int(cfg.max_seq_len) - min(gen_cfg.max_new_tokens, int(cfg.max_seq_len) // 2))
 
@@ -271,6 +286,10 @@ def run_chat_smoke_eval(
         "checkpoint": str(checkpoint_label),
         "variant": cfg.variant,
         "loops": eff_loops if cfg.is_looped else 1,
+        "loopcd_mode": str(loopcd_mode),
+        "loopcd_early_loop": int(loopcd_early_loop),
+        "loopcd_alpha": float(loopcd_alpha),
+        "loopcd_beta": float(loopcd_beta),
         "temperature": float(temperature),
         "max_new_tokens": int(max_new_tokens),
         "n_prompts": len(prompts),
@@ -302,6 +321,15 @@ def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
     p.add_argument("--dtype", type=str, default="auto")
     p.add_argument("--engram-device", type=str, default="auto")
     p.add_argument("--loops", type=int, default=None)
+    p.add_argument(
+        "--loopcd-mode",
+        type=str,
+        default="none",
+        choices=["none", "logits", "hidden"],
+    )
+    p.add_argument("--loopcd-early-loop", type=int, default=1)
+    p.add_argument("--loopcd-alpha", type=float, default=0.0)
+    p.add_argument("--loopcd-beta", type=float, default=0.0)
     p.add_argument("--temp", "--temperature", dest="temperature", type=float, default=0.0)
     p.add_argument("--top-p", type=float, default=0.9)
     p.add_argument("--top-k", type=int, default=50)
@@ -341,6 +369,10 @@ def main(argv: Optional[list[str]] = None) -> int:
         repetition_penalty=args.rep_penalty,
         max_new_tokens=args.max_new_tokens,
         loops=args.loops,
+        loopcd_mode=args.loopcd_mode,
+        loopcd_early_loop=args.loopcd_early_loop,
+        loopcd_alpha=args.loopcd_alpha,
+        loopcd_beta=args.loopcd_beta,
         checkpoint_label=args.checkpoint,
         out_md=out_md,
         out_json=out_json,
