@@ -587,7 +587,7 @@ def test_partial_credit_genuine_steps_and_anti_hacking():
 
     # 1. Genuine 1-step relevant progress (wrong final answer 19 != 18) -> +0.075 partial credit
     resp_1step = "<think>\nFirst add: 15 + 8 = 23.\nThen subtract: 23 - 5 = 19.\n</think>\n#### 19"
-    rb_1 = rt.score_grpo_response("gsm8k", resp_1step, "18", prompt=prompt)
+    rb_1 = rt.score_grpo_response("gsm8k", resp_1step, "18", prompt=prompt, max_partial_credit=0.15)
     assert rb_1.correct is False
     assert rb_1.format_ok is True
     assert 0.0 < rb_1.partial_credit <= 0.15
@@ -596,97 +596,97 @@ def test_partial_credit_genuine_steps_and_anti_hacking():
 
     # 2. Genuine 2-step relevant progress (wrong final copy 19 != 18) -> capped at +0.15
     resp_2step = "<think>\nStep 1: 15 + 8 = 23.\nStep 2: 23 - 5 = 18.\nOops I wrote 19.\n</think>\n#### 19"
-    rb_2 = rt.score_grpo_response("gsm8k", resp_2step, "18", prompt=prompt)
+    rb_2 = rt.score_grpo_response("gsm8k", resp_2step, "18", prompt=prompt, max_partial_credit=0.15)
     assert rb_2.partial_credit == pytest.approx(0.15, abs=1e-6)
     assert rb_2.partial_credit <= 0.15
     assert rb_2.total < 1.0  # strictly much smaller than exact match
 
     # 3. Exact match gets 0.0 partial credit (never double-counted on top of +1.0)
     resp_exact = "<think>\n15 + 8 = 23. 23 - 5 = 18.\n</think>\n#### 18"
-    rb_exact = rt.score_grpo_response("gsm8k", resp_exact, "18", prompt=prompt)
+    rb_exact = rt.score_grpo_response("gsm8k", resp_exact, "18", prompt=prompt, max_partial_credit=0.15)
     assert rb_exact.correct is True
     assert rb_exact.partial_credit == 0.0
     assert rb_exact.total == pytest.approx(1.15, abs=1e-6)
 
     # 4. Anti-hack: spam unrelated equations -> 0.0 partial credit
     spam = "<think>\n1 + 1 = 2. 2 + 2 = 4. 3 + 3 = 6.\n</think>\n#### 99"
-    rb_spam = rt.score_grpo_response("gsm8k", spam, "18", prompt=prompt)
+    rb_spam = rt.score_grpo_response("gsm8k", spam, "18", prompt=prompt, max_partial_credit=0.15)
     assert rb_spam.partial_credit == 0.0
 
     # 5. Anti-hack: spam equations mixed with 1 valid prompt equation -> 0.0 partial credit
     mixed_spam = "<think>\n1 + 1 = 2. 2 + 2 = 4. 3 + 3 = 6. 15 + 8 = 23.\n</think>\n#### 99"
-    rb_mixed = rt.score_grpo_response("gsm8k", mixed_spam, "18", prompt=prompt)
+    rb_mixed = rt.score_grpo_response("gsm8k", mixed_spam, "18", prompt=prompt, max_partial_credit=0.15)
     assert rb_mixed.partial_credit == 0.0
 
     # 6. Anti-hack: copied prompt numbers without binary ops -> 0.0 partial credit
     copied = "<think>\nThe numbers are 15, 8, and 5. 15 = 15. 8 = 8.\n</think>\n#### 15"
-    rb_copied = rt.score_grpo_response("gsm8k", copied, "18", prompt=prompt)
+    rb_copied = rt.score_grpo_response("gsm8k", copied, "18", prompt=prompt, max_partial_credit=0.15)
     assert rb_copied.partial_credit == 0.0
 
     # 7. Anti-hack: trivial identity equations (+0, *1) -> 0.0 partial credit
     trivial = "<think>\n15 + 0 = 15. 8 * 1 = 8. 5 - 0 = 5.\n</think>\n#### 15"
-    rb_trivial = rt.score_grpo_response("gsm8k", trivial, "18", prompt=prompt)
+    rb_trivial = rt.score_grpo_response("gsm8k", trivial, "18", prompt=prompt, max_partial_credit=0.15)
     assert rb_trivial.partial_credit == 0.0
 
     # 8. Anti-hack: repeating the same valid equation does not stack credit
     repeated_eq = "<think>\n15 + 8 = 23. Also 8 + 15 = 23.\n</think>\n#### 23"
-    rb_rep = rt.score_grpo_response("gsm8k", repeated_eq, "18", prompt=prompt)
+    rb_rep = rt.score_grpo_response("gsm8k", repeated_eq, "18", prompt=prompt, max_partial_credit=0.15)
     assert rb_rep.partial_credit == pytest.approx(0.075, abs=1e-6)
 
     # 9. Anti-hack: looping with valid equations -> negative loop penalty, 0.0 partial credit
     loop_resp = "<think>\n15 + 8 = 23. " + " ".join(["let us recheck the same step now"] * 8) + "\n</think>\n#### 19"
-    rb_loop = rt.score_grpo_response("gsm8k", loop_resp, "18", prompt=prompt, loop_penalty_value=-0.6)
+    rb_loop = rt.score_grpo_response("gsm8k", loop_resp, "18", prompt=prompt, loop_penalty_value=-0.6, max_partial_credit=0.15)
     assert rb_loop.loop_detected is True
     assert rb_loop.partial_credit == 0.0
     assert rb_loop.total == pytest.approx(-0.6, abs=1e-6)
 
     # 10. Anti-hack: truncated/unclosed <think> with valid equations -> negative penalty, 0.0 partial credit
     trunc_resp = "<think>\n15 + 8 = 23. 23 - 5 = 18. still thinking..."
-    rb_trunc = rt.score_grpo_response("gsm8k", trunc_resp, "18", prompt=prompt, loop_penalty_value=-0.6)
+    rb_trunc = rt.score_grpo_response("gsm8k", trunc_resp, "18", prompt=prompt, loop_penalty_value=-0.6, max_partial_credit=0.15)
     assert rb_trunc.unclosed_think is True
     assert rb_trunc.partial_credit == 0.0
     assert rb_trunc.total == pytest.approx(-0.6, abs=1e-6)
 
     # 11. Anti-hack: bad format (no #### <num>) -> 0.0 partial credit
     bad_fmt = "<think>\n15 + 8 = 23. 23 - 5 = 18.\n</think>\nThe answer is nineteen"
-    rb_bad_fmt = rt.score_grpo_response("gsm8k", bad_fmt, "18", prompt=prompt)
+    rb_bad_fmt = rt.score_grpo_response("gsm8k", bad_fmt, "18", prompt=prompt, max_partial_credit=0.15)
     assert rb_bad_fmt.format_ok is False
     assert rb_bad_fmt.partial_credit == 0.0
     assert rb_bad_fmt.total == 0.0
 
     # 12. Non-math task -> 0.0 partial credit
     bool_prompt = er.format_task_prompt("bbh_bool", "True and False is")
-    rb_bool = rt.score_grpo_response("bbh_bool", "<think>\n15 + 8 = 23.\n</think>\nTrue", "False", prompt=bool_prompt)
+    rb_bool = rt.score_grpo_response("bbh_bool", "<think>\n15 + 8 = 23.\n</think>\nTrue", "False", prompt=bool_prompt, max_partial_credit=0.15)
     assert rb_bool.partial_credit == 0.0
 
     # 13. Adversarial P0-1: self-canceling `a - a = 0` and `a / a = 1` -> 0.0
     self_cancel = "<think>\n15 - 15 = 0. 8 / 8 = 1.\n</think>\n#### 1"
-    rb_cancel = rt.score_grpo_response("gsm8k", self_cancel, "18", prompt=prompt)
+    rb_cancel = rt.score_grpo_response("gsm8k", self_cancel, "18", prompt=prompt, max_partial_credit=0.15)
     assert rb_cancel.partial_credit == 0.0
 
     # 14. Adversarial P0-1: self-doubling chain from 1 prompt number (`15 + 15 = 30; 30 + 15 = 45`) -> 0.0
     self_double = "<think>\n15 + 15 = 30. 30 + 15 = 45.\n</think>\n#### 45"
-    rb_double = rt.score_grpo_response("gsm8k", self_double, "18", prompt=prompt)
+    rb_double = rt.score_grpo_response("gsm8k", self_double, "18", prompt=prompt, max_partial_credit=0.15)
     assert rb_double.partial_credit == 0.0
 
     # 15. Adversarial P0-1: wrong-op operand pair reuse (`17 + 9 = 26; 17 - 9 = 8`) -> 0.0
     pair_prompt = er.format_task_prompt("gsm8k", "A box has 17 red balls and 9 blue balls. What is 17 * 9?")
     pair_reuse = "<think>\n17 + 9 = 26. 17 - 9 = 8.\n</think>\n#### 26"
-    rb_pair = rt.score_grpo_response("gsm8k", pair_reuse, "153", prompt=pair_prompt)
+    rb_pair = rt.score_grpo_response("gsm8k", pair_reuse, "153", prompt=pair_prompt, max_partial_credit=0.15)
     assert rb_pair.partial_credit == 0.0
 
     # 16. Adversarial P0-1: even a SINGLE unrelated spam equation (`1 + 1 = 2`) zeroes partial credit
     single_spam = "<think>\n1 + 1 = 2. 15 + 8 = 23.\n</think>\n#### 19"
-    rb_single_spam = rt.score_grpo_response("gsm8k", single_spam, "18", prompt=prompt)
+    rb_single_spam = rt.score_grpo_response("gsm8k", single_spam, "18", prompt=prompt, max_partial_credit=0.15)
     assert rb_single_spam.partial_credit == 0.0
 
     # 17. P1-6: multi-op valid equation (`15 + 8 - 5 = 18`) evaluated cleanly (not misparsed as 8 - 5 = 18 wrong)
     multi_op = "<think>\nCompute directly: 15 + 8 - 5 = 18.\nOops I wrote 19.\n</think>\n#### 19"
-    rb_multi = rt.score_grpo_response("gsm8k", multi_op, "18", prompt=prompt)
+    rb_multi = rt.score_grpo_response("gsm8k", multi_op, "18", prompt=prompt, max_partial_credit=0.15)
     assert rb_multi.partial_credit == pytest.approx(0.075, abs=1e-6)
 
     # 18. P0-1: tier == 1 disables partial credit completely
-    rb_tier1 = rt.score_grpo_response("gsm8k", resp_1step, "18", prompt=prompt, tier=1)
+    rb_tier1 = rt.score_grpo_response("gsm8k", resp_1step, "18", prompt=prompt, tier=1, max_partial_credit=0.15)
     assert rb_tier1.partial_credit == 0.0
 
     # 19. P1-6: tier-2 word_math always generates genuine 2-step problems (never 1-step)

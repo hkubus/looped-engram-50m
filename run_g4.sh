@@ -29,12 +29,17 @@ ABLATION_TOKENS="${ABLATION_TOKENS:-200000000}"
 PRETRAIN_TOKENS="${PRETRAIN_TOKENS:-15000000000}"
 KD_TOKENS="${KD_TOKENS:-2000000000}"
 SFT_TOKENS="${SFT_TOKENS:-200000000}"
-PRETRAIN_BS="${PRETRAIN_BS:-64}"
-PRETRAIN_GA="${PRETRAIN_GA:-2}"
+PRETRAIN_BS="${PRETRAIN_BS:-}"
+PRETRAIN_GA="${PRETRAIN_GA:-}"
+PRETRAIN_CKPT_MODE="${PRETRAIN_CKPT_MODE:-}"
+OPTIMIZER="${OPTIMIZER:-muon}"
+COMPILE_OPTIMIZER="${COMPILE_OPTIMIZER:-1}"
+ENGRAM_SPARSE_ADAMW="${ENGRAM_SPARSE_ADAMW:-}"
 KD_BS="${KD_BS:-}"
 KD_GA="${KD_GA:-}"
 KD_CKPT_MODE="${KD_CKPT_MODE:-}"
 KD_TEMP="${KD_TEMP:-}"
+KD_ENGRAM_LR_MULT="${KD_ENGRAM_LR_MULT:-3.0}"
 KD_CE_CHUNK_SIZE="${KD_CE_CHUNK_SIZE:-1024}"
 KD_TEACHER_CHUNK_SIZE="${KD_TEACHER_CHUNK_SIZE:-1024}"
 KD_TEACHER_ATTN_IMPL="${KD_TEACHER_ATTN_IMPL:-sdpa}"
@@ -43,6 +48,9 @@ KD_MAX_LOOPS="${KD_MAX_LOOPS:-8}"
 SFT_BS="${SFT_BS:-32}"
 SFT_GA="${SFT_GA:-2}"
 SFT_CKPT_MODE="${SFT_CKPT_MODE:-none}"
+SFT_KD_BS="${SFT_KD_BS:-}"
+SFT_KD_GA="${SFT_KD_GA:-}"
+SFT_KD_CKPT_MODE="${SFT_KD_CKPT_MODE:-}"
 SFT_CE_CHUNK_SIZE="${SFT_CE_CHUNK_SIZE:-16384}"
 SFT_DEEP_SUPERVISION="${SFT_DEEP_SUPERVISION:-stochastic}"
 SFT_MIN_LOOPS="${SFT_MIN_LOOPS:-4}"
@@ -52,7 +60,7 @@ SFT_ENGRAM_LR_MULT="${SFT_ENGRAM_LR_MULT:-0.0}"
 SFT_DATA="${SFT_DATA:-}"
 USE_SFT_KD="${USE_SFT_KD:-0}"
 EVAL_LOOPS="${EVAL_LOOPS:-2 4 6 8}"
-CKPT_MODE="${CKPT_MODE:-none}"
+CKPT_MODE="${CKPT_MODE:-}"
 COMPILE_MODE="${COMPILE_MODE:-default}"
 CE_BACKEND="${CE_BACKEND:-triton}"
 USE_FP8="${USE_FP8:-0}"
@@ -158,6 +166,29 @@ while [[ $# -gt 0 ]]; do
     *) echo "Unknown argument: $1" >&2; usage; exit 1 ;;
   esac
 done
+
+# Resolve variant-aware defaults AFTER CLI arg parsing so --variant takes effect.
+IS_100M_VARIANT=0
+case "$VARIANT" in
+  looped_engram_100m_v2b|looped_engram_100m_v2c)
+    IS_100M_VARIANT=1
+    ;;
+esac
+
+if [[ "$IS_100M_VARIANT" -eq 1 ]]; then
+  # 100M v2 variants (dim=768, 2+8+2) use safer BS=32, GA=4 (same 262k tok/step), mlp ckpt,
+  # and RowSparseAdamW for Engram tables unless explicitly overridden via env vars.
+  PRETRAIN_BS="${PRETRAIN_BS:-32}"
+  PRETRAIN_GA="${PRETRAIN_GA:-4}"
+  PRETRAIN_CKPT_MODE="${PRETRAIN_CKPT_MODE:-${CKPT_MODE:-mlp}}"
+  ENGRAM_SPARSE_ADAMW="${ENGRAM_SPARSE_ADAMW:-1}"
+else
+  PRETRAIN_BS="${PRETRAIN_BS:-64}"
+  PRETRAIN_GA="${PRETRAIN_GA:-2}"
+  PRETRAIN_CKPT_MODE="${PRETRAIN_CKPT_MODE:-${CKPT_MODE:-none}}"
+  ENGRAM_SPARSE_ADAMW="${ENGRAM_SPARSE_ADAMW:-0}"
+fi
+CKPT_MODE="${CKPT_MODE:-none}"
 
 PYTHON="${PYTHON:-python3}"
 PIP=("$PYTHON" -m pip)
@@ -394,6 +425,29 @@ else
   KD_TEMP="${KD_TEMP:-2.0}"
 fi
 
+# SFT online logit KD runs live teacher inference (HF or vLLM), not offline shards:
+# default safely to KD_BS/KD_GA/KD_CKPT_MODE (or online-safe 8/8/mlp if Stage 2 used offline
+# shards without vLLM) unless explicitly overridden via SFT_KD_BS/SFT_KD_GA/SFT_KD_CKPT_MODE.
+if [[ -n "$TEACHER_LOGITS_DIR" && -z "$TEACHER_VLLM_URL" ]]; then
+  SFT_KD_BS="${SFT_KD_BS:-8}"
+  SFT_KD_GA="${SFT_KD_GA:-8}"
+  SFT_KD_CKPT_MODE="${SFT_KD_CKPT_MODE:-mlp}"
+else
+  SFT_KD_BS="${SFT_KD_BS:-$KD_BS}"
+  SFT_KD_GA="${SFT_KD_GA:-$KD_GA}"
+  SFT_KD_CKPT_MODE="${SFT_KD_CKPT_MODE:-$KD_CKPT_MODE}"
+fi
+
+OPT_EXTRA_ARGS=()
+if [[ "$OPTIMIZER" == "muon" && "$COMPILE_OPTIMIZER" -eq 1 ]]; then
+  OPT_EXTRA_ARGS+=(--compile-optimizer)
+fi
+
+ENGRAM_SPARSE_ARGS=()
+if [[ "$ENGRAM_SPARSE_ADAMW" -eq 1 ]]; then
+  ENGRAM_SPARSE_ARGS=(--engram-sparse-adamw)
+fi
+
 EXTRA_TRAIN_ARGS=()
 if [[ "$USE_CUDAGRAPHS" -eq 1 ]]; then
   EXTRA_TRAIN_ARGS+=(--cudagraphs)
@@ -413,7 +467,7 @@ if [[ "$SKIP_ABLATION" -eq 0 ]]; then
     "$PYTHON" train.py \
       --variant "$v" \
       --out-dir "$RUN_ROOT/ablation/$v" \
-      --optimizer muon \
+      --optimizer "$OPTIMIZER" \
       --lr-schedule wsd \
       --muon-lr 2e-3 \
       --muon-wd 0.03 \
@@ -429,6 +483,8 @@ if [[ "$SKIP_ABLATION" -eq 0 ]]; then
       --ce-chunk-size 16384 \
       --keep-last-ckpts 3 \
       --resume auto \
+      ${OPT_EXTRA_ARGS[@]+"${OPT_EXTRA_ARGS[@]}"} \
+      ${ENGRAM_SPARSE_ARGS[@]+"${ENGRAM_SPARSE_ARGS[@]}"} \
       ${FP8_ARGS[@]+"${FP8_ARGS[@]}"} \
       ${EXTRA_TRAIN_ARGS[@]+"${EXTRA_TRAIN_ARGS[@]}"} \
       ${DATA_ARGS[@]+"${DATA_ARGS[@]}"} \
@@ -439,12 +495,12 @@ fi
 # 4. Phase 2 full pretraining (15B-20B tokens, WSD + Muon)
 PRETRAIN_DIR="$RUN_ROOT/pretrain/$VARIANT"
 if [[ "$SKIP_PRETRAIN" -eq 0 ]]; then
-  echo "[g4] running Phase 2 pretraining ($VARIANT, $PRETRAIN_TOKENS tokens)..."
+  echo "[g4] running Phase 2 pretraining ($VARIANT, $PRETRAIN_TOKENS tokens, bs=$PRETRAIN_BS, ga=$PRETRAIN_GA, ckpt=$PRETRAIN_CKPT_MODE)..."
   stage_backup_args "pretrain"
   "$PYTHON" train.py \
     --variant "$VARIANT" \
     --out-dir "$PRETRAIN_DIR" \
-    --optimizer muon \
+    --optimizer "$OPTIMIZER" \
     --lr-schedule wsd \
     --lr 6e-4 \
     --muon-lr 2e-3 \
@@ -454,7 +510,7 @@ if [[ "$SKIP_PRETRAIN" -eq 0 ]]; then
     --batch-size "$PRETRAIN_BS" \
     --grad-accum "$PRETRAIN_GA" \
     --dtype bf16 \
-    --grad-checkpoint-mode "$CKPT_MODE" \
+    --grad-checkpoint-mode "$PRETRAIN_CKPT_MODE" \
     --compile-mode "$COMPILE_MODE" \
     --ce-backend "$CE_BACKEND" \
     --deep-supervision stochastic \
@@ -463,6 +519,8 @@ if [[ "$SKIP_PRETRAIN" -eq 0 ]]; then
     --save-every 500 \
     --keep-last-ckpts 3 \
     --resume auto \
+    ${OPT_EXTRA_ARGS[@]+"${OPT_EXTRA_ARGS[@]}"} \
+    ${ENGRAM_SPARSE_ARGS[@]+"${ENGRAM_SPARSE_ARGS[@]}"} \
     ${FP8_ARGS[@]+"${FP8_ARGS[@]}"} \
     ${EXTRA_TRAIN_ARGS[@]+"${EXTRA_TRAIN_ARGS[@]}"} \
     ${DATA_ARGS[@]+"${DATA_ARGS[@]}"} \
@@ -496,11 +554,12 @@ if [[ "$SKIP_KD" -eq 0 ]]; then
     --teacher "$TEACHER" \
     --teacher-dtype "$TEACHER_DTYPE" \
     --out-dir "$KD_DIR" \
-    --optimizer muon \
+    --optimizer "$OPTIMIZER" \
     --lr-schedule cosine \
     --lr 3e-4 \
     --muon-lr 1e-3 \
     --muon-wd 0.03 \
+    --engram-lr-mult "$KD_ENGRAM_LR_MULT" \
     --top-k 64 \
     --temperature "$KD_TEMP" \
     --alpha 0.7 \
@@ -521,6 +580,8 @@ if [[ "$SKIP_KD" -eq 0 ]]; then
     --save-every 250 \
     --keep-last-ckpts 3 \
     --resume auto \
+    ${OPT_EXTRA_ARGS[@]+"${OPT_EXTRA_ARGS[@]}"} \
+    ${ENGRAM_SPARSE_ARGS[@]+"${ENGRAM_SPARSE_ARGS[@]}"} \
     ${TEACHER_LOGITS_ARGS[@]+"${TEACHER_LOGITS_ARGS[@]}"} \
     ${TEACHER_VLLM_ARGS[@]+"${TEACHER_VLLM_ARGS[@]}"} \
     ${FUSED_OPS_ARGS[@]+"${FUSED_OPS_ARGS[@]}"} \
@@ -547,7 +608,7 @@ if [[ "$SKIP_SFT" -eq 0 ]]; then
       echo "[g4] ERROR: --sft-kd requires --sft-data PATH (or SFT_DATA env var)" >&2
       exit 1
     fi
-    echo "[g4] running Stage 3 SFT online logit KD from $TEACHER${TEACHER_VLLM_URL:+ via vLLM $TEACHER_VLLM_URL} ($SFT_TOKENS tokens, loops=$SFT_MIN_LOOPS..$SFT_MAX_LOOPS, data=$SFT_DATA)..."
+    echo "[g4] running Stage 3 SFT online logit KD from $TEACHER${TEACHER_VLLM_URL:+ via vLLM $TEACHER_VLLM_URL} ($SFT_TOKENS tokens, loops=$SFT_MIN_LOOPS..$SFT_MAX_LOOPS, bs=$SFT_KD_BS, ga=$SFT_KD_GA, ckpt=$SFT_KD_CKPT_MODE, data=$SFT_DATA)..."
     "$PYTHON" train_kd.py \
       --student-ckpt "$SFT_START_CKPT" \
       --teacher "$TEACHER" \
@@ -566,10 +627,10 @@ if [[ "$SKIP_SFT" -eq 0 ]]; then
       --max-loops "$SFT_MAX_LOOPS" \
       --max-tokens "$SFT_TOKENS" \
       --seq-len "$SEQ_LEN" \
-      --batch-size "$KD_BS" \
-      --grad-accum "$KD_GA" \
+      --batch-size "$SFT_KD_BS" \
+      --grad-accum "$SFT_KD_GA" \
       --dtype bf16 \
-      --grad-checkpoint-mode "$KD_CKPT_MODE" \
+      --grad-checkpoint-mode "$SFT_KD_CKPT_MODE" \
       --compile-mode "$COMPILE_MODE" \
       --ce-backend "$CE_BACKEND" \
       --ce-chunk-size "$KD_CE_CHUNK_SIZE" \

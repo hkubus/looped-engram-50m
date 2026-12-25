@@ -7,6 +7,8 @@ Supports head-to-head comparison across:
       * bbh_bool   (boolean_expressions, True/False)
       * bbh_nav    (navigate, Yes/No)
       * bbh_track3 (tracking_shuffled_objects_three_objects, (A)/(B)/(C) or option text)
+  - MATH-500 (HuggingFaceH4/MATH-500, test split, boxed symbolic/numeric match)
+  - MMLU-Pro (TIGER-Lab/MMLU-Pro, test split, (A)-(J) choice match)
 
 Features:
   - Local `--checkpoint` evaluation across multiple loop counts (e.g. `--num-loops 4,6,8`)
@@ -28,6 +30,7 @@ from collections import defaultdict
 from contextlib import nullcontext
 from dataclasses import dataclass, field
 from decimal import Decimal, InvalidOperation
+from fractions import Fraction
 from pathlib import Path
 from typing import Any, Optional
 
@@ -35,11 +38,13 @@ import torch
 
 from config import QWEN_EOT_TOKEN_ID, QWEN_IM_END_TOKEN_ID, QWEN_IM_START_TOKEN_ID
 from eval_mc import load_model_from_checkpoint
-from model import count_parameters
+from model import LoopedKVCache, count_parameters
 from tokenizer_utils import load_qwen_tokenizer
 
 
 ALL_TASKS = ("svamp", "gsm8k", "bbh_bool", "bbh_nav", "bbh_track3")
+EXTRA_TASKS = ("math500", "mmlu_pro")
+SUPPORTED_TASKS = ALL_TASKS + EXTRA_TASKS
 
 BBH_SUBSETS = {
     "bbh_bool": "boolean_expressions",
@@ -293,6 +298,290 @@ def extract_bbh_choice_answer(
     return None
 
 
+def extract_mmlu_pro_choice_answer(
+    text: str, options: Optional[dict[str, str]] = None
+) -> Optional[str]:
+    """Extract `(A)`..`(J)` (or matched option text) from cleaned output for MMLU-Pro."""
+    cleaned = strip_thinking(text)
+    if not cleaned:
+        return None
+
+    valid_letters = (
+        "".join(sorted(k.upper() for k in options.keys() if len(k) == 1 and "A" <= k.upper() <= "J"))
+        if options
+        else "ABCDEFGHIJ"
+    )
+    if not valid_letters:
+        valid_letters = "ABCDEFGHIJ"
+    cls = f"[{valid_letters}{valid_letters.lower()}]"
+
+    # 1. \boxed{(A)} or \boxed{A} or \boxed{option text}
+    boxed = _extract_last_boxed(cleaned)
+    if boxed is not None:
+        m = re.search(rf"^\s*\(?({cls})\)?\s*\.?\s*$", boxed)
+        if m:
+            return f"({m.group(1).upper()})"
+        m_all = re.findall(rf"\(({cls})\)", boxed)
+        if m_all:
+            return f"({m_all[-1].upper()})"
+        if options:
+            b_low = boxed.strip().lower().rstrip(".")
+            for letter, opt_text in options.items():
+                if b_low == opt_text.strip().lower().rstrip("."):
+                    return f"({letter.upper()})"
+
+    # 2. Explicit `(A)`..`(J)` anywhere (take last).
+    paren_matches = re.findall(rf"\(({cls})\)", cleaned)
+    if paren_matches:
+        return f"({paren_matches[-1].upper()})"
+
+    # 3. `answer is D` / standalone line `D` / `D.` / `D)`.
+    lines = [ln.strip() for ln in cleaned.splitlines() if ln.strip()]
+    for line in reversed(lines):
+        m = re.match(
+            rf"^\s*(?:the\s+)?(?:final\s+)?(?:answer|option|choice)?\s*(?:is|:)?\s*\(?({cls})\)?\s*\.?\s*$",
+            line,
+            flags=re.IGNORECASE,
+        )
+        if m:
+            return f"({m.group(1).upper()})"
+        m_tail = re.findall(
+            rf"(?:final\s+answer|the\s+answer|answer|option|choice)\s*(?:is|:)\s*\(?({cls})\)?(?:\b|$)",
+            line,
+            flags=re.IGNORECASE,
+        )
+        if m_tail:
+            return f"({m_tail[-1].upper()})"
+
+    # 4. Option text match (prefer last-occurring exact match).
+    if options:
+        best_pos = -1
+        best_letter: Optional[str] = None
+        for letter, opt_text in options.items():
+            opt = opt_text.strip()
+            if not opt:
+                continue
+            pat = re.compile(rf"(?<!\w){re.escape(opt)}(?!\w)", flags=re.IGNORECASE)
+            matches = list(pat.finditer(cleaned))
+            if matches:
+                pos = matches[-1].end()
+                if pos > best_pos:
+                    best_pos = pos
+                    best_letter = letter.upper()
+        if best_letter is not None:
+            return f"({best_letter})"
+
+    return None
+
+
+def _strip_outer_latex_wrappers(expr: str) -> str:
+    """Strip surrounding math delimiters, \\text{}, \\left/\\right, and spacing macros."""
+    s = str(expr).strip()
+    if not s:
+        return ""
+    for prefix, suffix in (("\\(", "\\)"), ("\\[", "\\]"), ("$$", "$$"), ("$", "$")):
+        if s.startswith(prefix) and s.endswith(suffix) and len(s) >= len(prefix) + len(suffix):
+            s = s[len(prefix) : len(s) - len(suffix)].strip()
+    s = s.replace("\\displaystyle", "").replace("\\left", "").replace("\\right", "")
+    s = re.sub(r"\\(?:,|;|!|:|quad|qquad)\b", "", s)
+    s = s.replace("\\,", "").replace("\\;", "").replace("\\!", "").replace("\\:", "")
+    # Unwrap simple \text{...} / \mathrm{...} / \textbf{...}
+    while True:
+        m = re.match(r"^\\(?:text|mathrm|textbf|mathbf)\{([^{}]*)\}$", s)
+        if not m:
+            break
+        s = m.group(1).strip()
+    return s.strip().rstrip(".")
+
+
+def normalize_math_expr(expr: str) -> str:
+    """Normalize a MATH-500 LaTeX/numeric expression to a canonical string."""
+    s = _strip_outer_latex_wrappers(expr)
+    if not s:
+        return ""
+    s = s.replace("\\dfrac", "\\frac").replace("\\tfrac", "\\frac")
+    s = re.sub(r"\\frac\s*([0-9a-zA-Z])\s*([0-9a-zA-Z])", r"\\frac{\1}{\2}", s)
+    s = re.sub(r"\\sqrt\s*([0-9a-zA-Z])(?![a-zA-Z0-9])", r"\\sqrt{\1}", s)
+    s = s.replace("−", "-").replace("×", "*").replace("\\times", "*").replace("\\cdot", "*")
+    s = s.replace("\\%", "%")
+    s = re.sub(r"\s+", "", s)
+    # Remove thousands commas inside pure numbers (preserve tuples like (1,2)).
+    if not (s.startswith("(") and s.endswith(")")):
+        s = re.sub(r"(?<=\d),(?=\d{3}(?:\D|$))", "", s)
+    return s
+
+
+def _parse_math_fraction(expr: str) -> Optional[Fraction]:
+    """Parse exact rational / decimal / simple \\frac{a}{b} expressions into Fraction."""
+    s = normalize_math_expr(expr)
+    if not s:
+        return None
+    if s.endswith("%"):
+        s = s[:-1]
+    if not s:
+        return None
+    # \frac{a}{b} or -\frac{a}{b}
+    m_frac = re.match(r"^([-+]?)\\frac\{([-+]?\d+(?:\.\d+)?)\}\{([-+]?\d+(?:\.\d+)?)\}$", s)
+    if m_frac:
+        sign = -1 if m_frac.group(1) == "-" else 1
+        try:
+            num = Fraction(m_frac.group(2))
+            den = Fraction(m_frac.group(3))
+            if den != 0:
+                return sign * (num / den)
+        except (ValueError, ZeroDivisionError):
+            return None
+    # Plain a/b
+    m_slash = re.match(r"^([-+]?\d+(?:\.\d+)?)/([-+]?\d+(?:\.\d+)?)$", s)
+    if m_slash:
+        try:
+            num = Fraction(m_slash.group(1))
+            den = Fraction(m_slash.group(2))
+            if den != 0:
+                return num / den
+        except (ValueError, ZeroDivisionError):
+            return None
+    # Plain decimal / integer
+    if re.match(r"^[-+]?\d+(?:\.\d+)?$", s):
+        try:
+            return Fraction(s)
+        except ValueError:
+            return None
+    return None
+
+
+def _latex_frac_to_py(s: str) -> str:
+    """Convert nested \\frac{a}{b} into ((a)/(b)) for sympy parsing."""
+    marker = "\\frac{"
+    while True:
+        idx = s.find(marker)
+        if idx == -1:
+            return s
+        # Parse numerator brace group
+        p = idx + len(marker)
+        depth = 1
+        while p < len(s) and depth > 0:
+            if s[p] == "{":
+                depth += 1
+            elif s[p] == "}":
+                depth -= 1
+            p += 1
+        if depth != 0 or p >= len(s) or s[p] != "{":
+            return s
+        num = s[idx + len(marker) : p - 1]
+        # Parse denominator brace group
+        p2 = p + 1
+        depth = 1
+        while p2 < len(s) and depth > 0:
+            if s[p2] == "{":
+                depth += 1
+            elif s[p2] == "}":
+                depth -= 1
+            p2 += 1
+        if depth != 0:
+            return s
+        den = s[p + 1 : p2 - 1]
+        s = s[:idx] + f"(({num})/({den}))" + s[p2:]
+
+
+def _try_sympy_equal(pred_norm: str, tgt_norm: str) -> Optional[bool]:
+    """Optional sympy symbolic equivalence check; returns None if sympy unavailable or unparseable."""
+    try:
+        import sympy
+        from sympy.parsing.sympy_parser import (
+            implicit_multiplication_application,
+            parse_expr,
+            standard_transformations,
+        )
+    except Exception:
+        return None
+
+    def _to_sympy(expr: str):
+        e = _latex_frac_to_py(expr)
+        e = e.replace("\\sqrt{", "sqrt(")
+        # Convert remaining LaTeX braces from sqrt{...} or ^{...}
+        e = e.replace("{", "(").replace("}", ")")
+        e = e.replace("^", "**")
+        e = e.replace("\\pi", "pi").replace("\\infty", "oo")
+        e = re.sub(r"\\(sin|cos|tan|log|ln|exp)", r"\1", e)
+        transformations = standard_transformations + (implicit_multiplication_application,)
+        return parse_expr(e, transformations=transformations, evaluate=True)
+
+    try:
+        s1 = _to_sympy(pred_norm)
+        s2 = _to_sympy(tgt_norm)
+        diff = sympy.simplify(s1 - s2)
+        if diff == 0:
+            return True
+        if diff.is_number:
+            return abs(complex(diff.evalf())) < 1e-6
+        return False
+    except Exception:
+        return None
+
+
+def extract_math_answer(text: str) -> Optional[str]:
+    """Extract final MATH-500 answer from \\boxed{...} or fallback tail patterns."""
+    cleaned = strip_thinking(text)
+    if not cleaned:
+        return None
+
+    boxed = _extract_last_boxed(cleaned)
+    if boxed is not None:
+        val = _strip_outer_latex_wrappers(boxed)
+        if val:
+            return val
+
+    hash_matches = re.findall(r"####\s*([^\n]+)", cleaned)
+    if hash_matches:
+        val = _strip_outer_latex_wrappers(hash_matches[-1])
+        if val:
+            return val
+
+    lines = [ln.strip() for ln in cleaned.splitlines() if ln.strip()]
+    for line in reversed(lines):
+        ans_m = re.findall(
+            r"(?:final\s+answer|the\s+answer|answer)\s*(?:is|:)\s*([^\n]+)",
+            line,
+            flags=re.IGNORECASE,
+        )
+        if ans_m:
+            val = _strip_outer_latex_wrappers(ans_m[-1])
+            if val:
+                return val
+
+    if lines:
+        val = _strip_outer_latex_wrappers(lines[-1])
+        if val:
+            return val
+    return None
+
+
+def math_answers_equal(prediction: str, target: str) -> bool:
+    """Compare two MATH-500 answers using canonical LaTeX, exact Fraction, and sympy fallback."""
+    p_norm = normalize_math_expr(prediction)
+    t_norm = normalize_math_expr(target)
+    if not p_norm or not t_norm:
+        return False
+    if p_norm.lower() == t_norm.lower():
+        return True
+
+    p_frac = _parse_math_fraction(p_norm)
+    t_frac = _parse_math_fraction(t_norm)
+    if p_frac is not None and t_frac is not None:
+        return p_frac == t_frac
+
+    p_num = normalize_number(p_norm)
+    t_num = normalize_number(t_norm)
+    if p_num is not None and t_num is not None:
+        return p_num == t_num
+
+    sym_eq = _try_sympy_equal(p_norm, t_norm)
+    if sym_eq is not None:
+        return sym_eq
+    return False
+
+
 def extract_answer(
     task: str, text: str, options: Optional[dict[str, str]] = None
 ) -> Optional[str]:
@@ -305,6 +594,10 @@ def extract_answer(
         return extract_yes_no_answer(text)
     if task == "bbh_track3":
         return extract_bbh_choice_answer(text, options=options)
+    if task == "math500":
+        return extract_math_answer(text)
+    if task == "mmlu_pro":
+        return extract_mmlu_pro_choice_answer(text, options=options)
     raise ValueError(f"Unknown task {task!r}")
 
 
@@ -317,6 +610,12 @@ def is_correct(
         pred_n = normalize_number(prediction)
         tgt_n = normalize_number(target)
         return pred_n is not None and tgt_n is not None and pred_n == tgt_n
+    if task == "math500":
+        return math_answers_equal(prediction, target)
+    if task == "mmlu_pro":
+        p_let = prediction.strip().strip("()").upper()
+        t_let = target.strip().strip("()").upper()
+        return bool(p_let) and p_let == t_let
     return prediction.strip().lower() == target.strip().lower()
 
 
@@ -352,16 +651,27 @@ def format_task_prompt(task: str, raw_question: str) -> str:
             f"{q}\n"
             "Respond with only the correct option letter, e.g. (A), (B), or (C), on the last line."
         )
+    if task == "math500":
+        return f"{q}\nPut your final answer within \\boxed{{}}."
+    if task == "mmlu_pro":
+        return (
+            f"{q}\n"
+            "Respond with only the correct option letter, e.g. (A) through (J), on the last line."
+        )
     raise ValueError(f"Unknown task {task!r}")
 
 
 def _parse_task_list(tasks_arg: str) -> list[str]:
     if not tasks_arg or tasks_arg.strip().lower() == "all":
         return list(ALL_TASKS)
+    if tasks_arg.strip().lower() == "all_extended":
+        return list(SUPPORTED_TASKS)
     out = [t.strip() for t in tasks_arg.split(",") if t.strip()]
     for t in out:
-        if t not in ALL_TASKS:
-            raise ValueError(f"Unknown task {t!r}. Expected one of: {', '.join(ALL_TASKS)}")
+        if t not in SUPPORTED_TASKS:
+            raise ValueError(
+                f"Unknown task {t!r}. Expected one of: {', '.join(SUPPORTED_TASKS)}"
+            )
     return out
 
 
@@ -411,6 +721,48 @@ def _download_task_full(task: str) -> list[ReasoningItem]:
                     item_id=f"{task}-{idx}",
                     prompt=format_task_prompt(task, q),
                     target=tgt,
+                    options=opts,
+                )
+            )
+    elif task == "math500":
+        ds = load_dataset("HuggingFaceH4/MATH-500", split="test")
+        for idx, row in enumerate(ds):
+            q = str(row["problem"]).strip()
+            ans = str(row["answer"]).strip()
+            if not q or not ans:
+                continue
+            items.append(
+                ReasoningItem(
+                    task=task,
+                    item_id=str(row.get("unique_id", f"math500-{idx}")),
+                    prompt=format_task_prompt(task, q),
+                    target=ans,
+                )
+            )
+    elif task == "mmlu_pro":
+        ds = load_dataset("TIGER-Lab/MMLU-Pro", split="test")
+        for idx, row in enumerate(ds):
+            q = str(row["question"]).strip()
+            raw_opts = list(row.get("options") or [])
+            ans_letter = str(row.get("answer", "")).strip().upper()
+            if not q or not raw_opts or not ans_letter:
+                continue
+            opts: dict[str, str] = {}
+            opt_lines: list[str] = []
+            for oi, opt_text in enumerate(raw_opts):
+                if oi >= 10:
+                    break
+                letter = chr(ord("A") + oi)
+                clean_opt = str(opt_text).strip()
+                opts[letter] = clean_opt
+                opt_lines.append(f"({letter}) {clean_opt}")
+            q_with_opts = f"{q}\nOptions:\n" + "\n".join(opt_lines)
+            items.append(
+                ReasoningItem(
+                    task=task,
+                    item_id=str(row.get("question_id", f"mmlu_pro-{idx}")),
+                    prompt=format_task_prompt(task, q_with_opts),
+                    target=f"({ans_letter})",
                     options=opts,
                 )
             )
@@ -499,18 +851,43 @@ def _format_chatml_prompt(tokenizer, user_prompt: str) -> list[int]:
     )
 
 
+def _resolve_enable_thinking(
+    tokenizer, enable_thinking: str | bool | None
+) -> Optional[bool]:
+    """Resolve `--enable-thinking` mode against tokenizer chat_template.
+
+    When `enable_thinking` is `'auto'` or `None`, inspects `tokenizer.chat_template`:
+    if the template references `enable_thinking` (e.g. Qwen3.5), explicitly resolves
+    to `True` so Qwen3.5's `else` branch does not silently emit `<think>\\n\\n</think>\\n\\n`
+    and disable thinking. Otherwise returns `None` (omit kwarg).
+    """
+    if isinstance(enable_thinking, bool):
+        return enable_thinking
+    if isinstance(enable_thinking, str):
+        low = enable_thinking.strip().lower()
+        if low == "true":
+            return True
+        if low == "false":
+            return False
+    tpl = getattr(tokenizer, "chat_template", None)
+    if isinstance(tpl, str) and "enable_thinking" in tpl:
+        return True
+    return None
+
+
 def _format_hf_prompt_with_meta(
     tokenizer,
     user_prompt: str,
     enable_thinking: Optional[bool] = None,
 ) -> tuple[str, bool]:
+    resolved_thinking = _resolve_enable_thinking(tokenizer, enable_thinking)
     if getattr(tokenizer, "chat_template", None):
         kwargs: dict[str, Any] = {
             "tokenize": False,
             "add_generation_prompt": True,
         }
-        if enable_thinking is not None:
-            kwargs["enable_thinking"] = enable_thinking
+        if resolved_thinking is not None:
+            kwargs["enable_thinking"] = resolved_thinking
         try:
             text = tokenizer.apply_chat_template(
                 [{"role": "user", "content": user_prompt}],
@@ -518,7 +895,7 @@ def _format_hf_prompt_with_meta(
             )
             return text, True
         except TypeError:
-            if enable_thinking is not None:
+            if resolved_thinking is not None:
                 try:
                     text = tokenizer.apply_chat_template(
                         [{"role": "user", "content": user_prompt}],
@@ -615,24 +992,53 @@ def _generate_custom_exact_batch(
 
     fwd_params = inspect.signature(model.forward).parameters
     supports_kv_cache = ("use_cache" in fwd_params) and ("past_key_values" in fwd_params)
-    past_key_values = None
+    supports_final_hidden = (
+        ("return_logits" in fwd_params)
+        and ("return_final_hidden" in fwd_params)
+        and callable(getattr(model, "_project_logits_from_emb", None))
+    )
+    past_key_values = LoopedKVCache(max_seq_len=max_seq_len) if supports_kv_cache else None
     step_input = seq
 
     for _ in range(steps):
         if all(finished):
             break
         with autocast_ctx():
-            if supports_kv_cache:
+            if supports_kv_cache and supports_final_hidden:
+                out = model(
+                    step_input,
+                    num_loops=num_loops,
+                    return_logits=False,
+                    return_final_hidden=True,
+                    past_key_values=past_key_values,
+                    use_cache=True,
+                )
+                past_key_values = getattr(out, "past_key_values", past_key_values)
+                next_logits = model._project_logits_from_emb(
+                    out.final_hidden[:, -1:, :]
+                ).squeeze(1)
+            elif supports_kv_cache:
                 out = model(
                     step_input,
                     num_loops=num_loops,
                     past_key_values=past_key_values,
                     use_cache=True,
                 )
-                past_key_values = getattr(out, "past_key_values", None)
+                past_key_values = getattr(out, "past_key_values", past_key_values)
+                next_logits = out.logits[:, -1, :]
+            elif supports_final_hidden:
+                out = model(
+                    seq,
+                    num_loops=num_loops,
+                    return_logits=False,
+                    return_final_hidden=True,
+                )
+                next_logits = model._project_logits_from_emb(
+                    out.final_hidden[:, -1:, :]
+                ).squeeze(1)
             else:
                 out = model(seq, num_loops=num_loops)
-            next_logits = out.logits[:, -1, :]
+                next_logits = out.logits[:, -1, :]
         next_ids = next_logits.argmax(dim=-1).tolist()
 
         append_col: list[int] = []
@@ -731,6 +1137,22 @@ def generate_custom(
     return outputs
 
 
+def _hf_stop_token_ids(model, tokenizer) -> set[int]:
+    stops: set[int] = set()
+    for src in (
+        getattr(tokenizer, "eos_token_id", None),
+        getattr(getattr(model, "generation_config", None), "eos_token_id", None),
+        getattr(getattr(model, "config", None), "eos_token_id", None),
+    ):
+        if src is None:
+            continue
+        if isinstance(src, int):
+            stops.add(src)
+        elif isinstance(src, (list, tuple, set)):
+            stops.update(int(x) for x in src if x is not None)
+    return stops
+
+
 @torch.no_grad()
 def generate_hf(
     model,
@@ -740,14 +1162,28 @@ def generate_hf(
     batch_size: int,
     device: torch.device,
     enable_thinking: Optional[bool] = None,
+    max_think_tokens: int = 0,
 ) -> list[str]:
-    """Batched greedy generation for HuggingFace AutoModelForCausalLM baselines."""
+    """Batched greedy generation for HuggingFace AutoModelForCausalLM baselines.
+
+    When `max_think_tokens > 0` and `< max_new_tokens`, runs a two-phase generate:
+    Phase 1 generates up to `max_think_tokens` tokens; any unfinished sequence still
+    inside an unclosed `<think>` block has `</think>\\n` appended before Phase 2
+    generates the remaining `max_new_tokens - max_think_tokens` answer tokens
+    (matching custom generation's think-budget cap).
+    """
     if tokenizer.pad_token_id is None:
         tokenizer.pad_token_id = tokenizer.eos_token_id
     tokenizer.padding_side = "left"
 
+    resolved_thinking = _resolve_enable_thinking(tokenizer, enable_thinking)
+    stop_ids = _hf_stop_token_ids(model, tokenizer)
+    use_two_phase = max_think_tokens > 0 and max_think_tokens < max_new_tokens
+    phase1_max = min(max_new_tokens, max_think_tokens) if use_two_phase else max_new_tokens
+    phase2_max = max_new_tokens - phase1_max if use_two_phase else 0
+
     formatted_meta = [
-        _format_hf_prompt_with_meta(tokenizer, p, enable_thinking=enable_thinking)
+        _format_hf_prompt_with_meta(tokenizer, p, enable_thinking=resolved_thinking)
         for p in prompts
     ]
     outputs: list[str] = []
@@ -774,18 +1210,86 @@ def generate_hf(
         gen_ids = model.generate(
             input_ids=input_ids,
             attention_mask=attention_mask,
-            max_new_tokens=max_new_tokens,
+            max_new_tokens=phase1_max,
             do_sample=False,
             pad_token_id=tokenizer.pad_token_id,
         )
         new_tokens = gen_ids[:, prompt_len:]
         # Keep special tokens during decode so <think>/</think> tags are preserved if present.
         decoded = tokenizer.batch_decode(new_tokens, skip_special_tokens=False)
-        for txt, opened in zip(decoded, unclosed_think):
-            if opened and "</think>" not in txt.lower():
-                outputs.append("<think>\n" + txt)
+
+        if not use_two_phase or new_tokens.shape[1] < phase1_max or phase2_max <= 0:
+            for txt, opened in zip(decoded, unclosed_think):
+                if opened and "</think>" not in txt.lower():
+                    outputs.append("<think>\n" + txt)
+                else:
+                    outputs.append(txt)
+            continue
+
+        # Phase 2: continue unfinished items, force-closing unclosed <think> with </think>\n.
+        batch_out: list[str] = [""] * len(batch_pairs)
+        cont_indices: list[int] = []
+        cont_prompts: list[str] = []
+        cont_used_tpl: list[bool] = []
+        cont_prefixes: list[str] = []
+
+        for i, ((base_text, used_tpl), txt1, opened) in enumerate(
+            zip(batch_pairs, decoded, unclosed_think)
+        ):
+            row_ids = new_tokens[i].tolist()
+            hit_stop = any(tid in stop_ids for tid in row_ids) or any(
+                tok in txt1 for tok in SPECIAL_END_TOKENS
+            )
+            if hit_stop:
+                if opened and "</think>" not in txt1.lower():
+                    batch_out[i] = "<think>\n" + txt1
+                else:
+                    batch_out[i] = txt1
+                continue
+
+            full_think_state = ("<think>\n" + txt1) if opened else txt1
+            still_thinking = _prompt_has_unclosed_think(full_think_state)
+            if still_thinking:
+                close_tag = "</think>\n"
+                cont_prompts.append(base_text + txt1 + close_tag)
+                cont_prefixes.append(
+                    ("<think>\n" if opened else "") + txt1 + close_tag
+                )
             else:
-                outputs.append(txt)
+                cont_prompts.append(base_text + txt1)
+                cont_prefixes.append(txt1)
+            cont_indices.append(i)
+            cont_used_tpl.append(used_tpl)
+
+        if cont_indices:
+            add_special_2 = any(
+                _hf_should_add_special_tokens(tokenizer, t, used)
+                for t, used in zip(cont_prompts, cont_used_tpl)
+            )
+            enc2 = tokenizer(
+                cont_prompts,
+                return_tensors="pt",
+                padding=True,
+                truncation=False,
+                add_special_tokens=add_special_2,
+            )
+            input_ids_2 = enc2["input_ids"].to(device)
+            attention_mask_2 = enc2["attention_mask"].to(device)
+            prompt_len_2 = input_ids_2.shape[1]
+
+            gen_ids_2 = model.generate(
+                input_ids=input_ids_2,
+                attention_mask=attention_mask_2,
+                max_new_tokens=phase2_max,
+                do_sample=False,
+                pad_token_id=tokenizer.pad_token_id,
+            )
+            new_tokens_2 = gen_ids_2[:, prompt_len_2:]
+            decoded_2 = tokenizer.batch_decode(new_tokens_2, skip_special_tokens=False)
+            for idx_local, prefix_txt, txt2 in zip(cont_indices, cont_prefixes, decoded_2):
+                batch_out[idx_local] = prefix_txt + txt2
+
+        outputs.extend(batch_out)
     return outputs
 
 
@@ -861,27 +1365,32 @@ def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
     p.add_argument(
         "--max-think-tokens",
         type=int,
-        default=128,
-        help="Cap on tokens inside <think>...</think> before forcing </think>",
+        default=512,
+        help="Cap on tokens inside <think>...</think> before forcing </think> (default: 512)",
     )
     p.add_argument(
         "--max-new-tokens",
         type=int,
-        default=256,
-        help="Maximum newly generated tokens per problem",
+        default=1024,
+        help="Maximum newly generated tokens per problem (default: 1024)",
     )
     p.add_argument(
         "--enable-thinking",
         type=str,
         default="auto",
         choices=["auto", "true", "false"],
-        help="For --hf-model chat templates: pass enable_thinking=True/False, or auto (omit)",
+        help="For --hf-model chat templates: true, false, or auto (passes True if template supports enable_thinking)",
+    )
+    p.add_argument(
+        "--trust-remote-code",
+        action="store_true",
+        help="Pass trust_remote_code=True when loading --hf-model",
     )
     p.add_argument(
         "--tasks",
         type=str,
         default="all",
-        help=f"Comma-separated tasks or 'all' ({','.join(ALL_TASKS)})",
+        help=f"Comma-separated tasks or 'all' ({','.join(ALL_TASKS)}; extra: {','.join(EXTRA_TASKS)})",
     )
     p.add_argument("--limit", type=int, default=200, help="Max items per task (0 = full split)")
     p.add_argument("--seed", type=int, default=42, help="Seed for deterministic subsetting")
@@ -1014,23 +1523,21 @@ def main(argv: Optional[list[str]] = None) -> dict[str, Any]:
     else:
         from transformers import AutoModelForCausalLM, AutoTokenizer
 
-        enable_thinking: Optional[bool]
-        if args.enable_thinking == "true":
-            enable_thinking = True
-        elif args.enable_thinking == "false":
-            enable_thinking = False
-        else:
-            enable_thinking = None
-
+        tokenizer = AutoTokenizer.from_pretrained(
+            args.hf_model, trust_remote_code=args.trust_remote_code
+        )
+        enable_thinking = _resolve_enable_thinking(tokenizer, args.enable_thinking)
         print(
             f"[eval_reasoning] hf_model={args.hf_model} dtype={amp_dtype} "
-            f"enable_thinking={args.enable_thinking} device={device}",
+            f"enable_thinking={args.enable_thinking} (resolved={enable_thinking}) "
+            f"max_think={args.max_think_tokens} max_new={args.max_new_tokens} "
+            f"trust_remote_code={args.trust_remote_code} device={device}",
             flush=True,
         )
-        tokenizer = AutoTokenizer.from_pretrained(args.hf_model)
         model = AutoModelForCausalLM.from_pretrained(
             args.hf_model,
             torch_dtype=amp_dtype,
+            trust_remote_code=args.trust_remote_code,
         )
         model.to(device)
         model.eval()
@@ -1047,6 +1554,7 @@ def main(argv: Optional[list[str]] = None) -> dict[str, Any]:
                 batch_size=args.batch_size,
                 device=device,
                 enable_thinking=enable_thinking,
+                max_think_tokens=args.max_think_tokens,
             )
             dt = time.perf_counter() - t0
             res = score_task_outputs(task, items, raw_outputs, dt, save_preds=args.save_preds)
@@ -1062,6 +1570,8 @@ def main(argv: Optional[list[str]] = None) -> dict[str, Any]:
             "mode": "hf_model",
             "hf_model": args.hf_model,
             "enable_thinking": args.enable_thinking,
+            "enable_thinking_resolved": enable_thinking,
+            "max_think_tokens": args.max_think_tokens,
             "max_new_tokens": args.max_new_tokens,
             "limit": args.limit,
             "seed": args.seed,

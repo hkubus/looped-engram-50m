@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from dataclasses import asdict, dataclass, field, fields
 import math
-from typing import Any
+from typing import Any, Optional
 
 
 QWEN_VOCAB_SIZE = 248_320
@@ -66,6 +66,8 @@ class ModelConfig:
     engram_splitmix64: bool = False  # SplitMix64 hash finalizer (opt-in v1.5/v2)
     engram_loop_gate_bias: bool = False  # per-loop gate_bias[r] + gate_temp[r] (opt-in v1.5/v2)
     engram_zero_init_conv: bool = False  # zero-init ONLY dw_conv.weight + gate bias -1.0 (opt-in v1.5/v2)
+    engram_count_sketch: bool = False  # +/-1 Count-Sketch hash signs for zero-mean collision noise
+    eot_token_id: Optional[int] = None  # document-boundary token ID for Engram/Conv EOT reset
     tokenizer_name: str = QWEN_TOKENIZER_NAME
 
     # Opt-in v1.5/v2 architecture upgrades (all default OFF to match v1 431fae9 bit-identically)
@@ -80,6 +82,7 @@ class ModelConfig:
     nope_layer_indices: tuple[int, ...] = ()
     depth_scaled_init: bool = False
     coda_free_intermediate_exits: bool = False
+    z_loss_weight: float = 0.0
 
     # Initialization
     init_std: float = 0.02
@@ -140,6 +143,22 @@ class ModelConfig:
         self.engram_2gram_primes = tuple(int(p) for p in self.engram_2gram_primes)
         self.engram_3gram_primes = tuple(int(p) for p in self.engram_3gram_primes)
         self.nope_layer_indices = tuple(int(i) for i in self.nope_layer_indices)
+        max_nope_layers = self.n_core_layers if self.is_looped else self.n_layers
+        for idx in self.nope_layer_indices:
+            if not (0 <= idx < max_nope_layers):
+                raise ValueError(
+                    f"nope_layer_indices entry {idx} out of bounds [0, {max_nope_layers})"
+                )
+        if self.eot_token_id is not None:
+            self.eot_token_id = int(self.eot_token_id)
+            if self.eot_token_id < 0:
+                raise ValueError(
+                    f"eot_token_id ({self.eot_token_id}) must be non-negative"
+                )
+        if not math.isfinite(self.z_loss_weight) or self.z_loss_weight < 0.0:
+            raise ValueError(
+                f"z_loss_weight must be finite and non-negative, got {self.z_loss_weight}"
+            )
         if self.step_cond_type not in ("discrete", "fourier_film"):
             raise ValueError(
                 f"step_cond_type must be 'discrete' or 'fourier_film', got {self.step_cond_type!r}"
@@ -274,11 +293,14 @@ def _v2_arch_defaults() -> dict[str, Any]:
         per_head_qk_norm=True,
         nope_layer_indices=(5,),
         depth_scaled_init=True,
-        coda_free_intermediate_exits=True,
+        coda_free_intermediate_exits=False,
+        eot_token_id=QWEN_EOT_TOKEN_ID,
         engram_1gram=True,
         engram_splitmix64=True,
+        engram_count_sketch=True,
         engram_loop_gate_bias=True,
         engram_zero_init_conv=True,
+        z_loss_weight=1e-4,
     )
 
 
@@ -307,11 +329,15 @@ def looped_engram_50m_v15(**overrides: Any) -> ModelConfig:
         **_v2_arch_defaults(),
     )
     kwargs.update(overrides)
+    if "eot_token_id" not in overrides and kwargs.get("vocab_size", QWEN_VOCAB_SIZE) <= QWEN_EOT_TOKEN_ID:
+        kwargs["eot_token_id"] = None
     return ModelConfig(**kwargs)
 
 
 def looped_engram_100m_v2b(**overrides: Any) -> ModelConfig:
     """100M v2-B Deep-Core blueprint (dim=768, 12Q/4KV, d_ff=1792, d_emb=128, 2+8+2, 103M Engram)."""
+    v2 = _v2_arch_defaults()
+    v2["nope_layer_indices"] = (3, 7)
     kwargs: dict[str, Any] = dict(
         variant="looped_engram_100m_v2b",
         is_looped=True,
@@ -332,14 +358,18 @@ def looped_engram_100m_v2b(**overrides: Any) -> ModelConfig:
         engram_conv_kernel=4,
         engram_in_core=True,
         engram_core_layer_idx=3,
-        **_v2_arch_defaults(),
+        **v2,
     )
     kwargs.update(overrides)
+    if "eot_token_id" not in overrides and kwargs.get("vocab_size", QWEN_VOCAB_SIZE) <= QWEN_EOT_TOKEN_ID:
+        kwargs["eot_token_id"] = None
     return ModelConfig(**kwargs)
 
 
 def looped_engram_100m_v2c(**overrides: Any) -> ModelConfig:
     """100M v2-C Max-Core blueprint (dim=768, 12Q/4KV, d_ff=2304, d_emb=64+b_v, 2+8+2, 103M Engram)."""
+    v2 = _v2_arch_defaults()
+    v2["nope_layer_indices"] = (3, 7)
     kwargs: dict[str, Any] = dict(
         variant="looped_engram_100m_v2c",
         is_looped=True,
@@ -360,7 +390,9 @@ def looped_engram_100m_v2c(**overrides: Any) -> ModelConfig:
         engram_conv_kernel=4,
         engram_in_core=True,
         engram_core_layer_idx=3,
-        **_v2_arch_defaults(),
+        **v2,
     )
     kwargs.update(overrides)
+    if "eot_token_id" not in overrides and kwargs.get("vocab_size", QWEN_VOCAB_SIZE) <= QWEN_EOT_TOKEN_ID:
+        kwargs["eot_token_id"] = None
     return ModelConfig(**kwargs)

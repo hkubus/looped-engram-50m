@@ -96,6 +96,103 @@ def merge_state_dicts(
     return merged
 
 
+_STRUCTURAL_CONFIG_KEYS: tuple[str, ...] = (
+    "variant",
+    "vocab_size",
+    "d_emb",
+    "dim",
+    "n_heads",
+    "n_kv_heads",
+    "d_ff",
+    "rope_theta",
+    "norm_eps",
+    "is_looped",
+    "n_layers",
+    "n_prelude_layers",
+    "n_core_layers",
+    "n_coda_layers",
+    "max_loops",
+    "use_engram",
+    "engram_d_head",
+    "engram_2gram_primes",
+    "engram_3gram_primes",
+    "engram_conv_kernel",
+    "engram_in_core",
+    "engram_core_layer_idx",
+    "engram_1gram",
+    "engram_splitmix64",
+    "engram_loop_gate_bias",
+    "engram_count_sketch",
+    "skip_prelude_gate_r0",
+    "step_cond_type",
+    "vocab_bias",
+    "use_canon_ac",
+    "use_gated_attn",
+    "use_value_residual",
+    "use_peri_ln",
+    "per_head_qk_norm",
+    "nope_layer_indices",
+    "coda_free_intermediate_exits",
+)
+
+_DEFAULT_STRUCTURAL_VALUES: dict[str, Any] = {
+    "engram_1gram": False,
+    "engram_splitmix64": False,
+    "engram_loop_gate_bias": False,
+    "engram_count_sketch": False,
+    "skip_prelude_gate_r0": False,
+    "step_cond_type": "discrete",
+    "vocab_bias": False,
+    "use_canon_ac": False,
+    "use_gated_attn": False,
+    "use_value_residual": False,
+    "use_peri_ln": False,
+    "per_head_qk_norm": False,
+    "nope_layer_indices": (),
+    "coda_free_intermediate_exits": False,
+}
+
+
+def _norm_cfg_val(val: Any) -> Any:
+    if isinstance(val, list):
+        return tuple(val)
+    return val
+
+
+def validate_configs_compatible(
+    payloads: Sequence[dict[str, Any]],
+    paths: Sequence[Path],
+) -> None:
+    """Validate that all merged checkpoints share identical structural model config."""
+    if len(payloads) <= 1:
+        return
+    base_cfg = payloads[0].get("config")
+    for idx, (p, pl) in enumerate(zip(paths[1:], payloads[1:]), start=1):
+        other_cfg = pl.get("config")
+        if base_cfg is None and other_cfg is None:
+            continue
+        if not isinstance(base_cfg, dict) or not isinstance(other_cfg, dict):
+            raise ValueError(
+                f"Config presence/type mismatch between {paths[0]} ({type(base_cfg).__name__}) "
+                f"and {p} ({type(other_cfg).__name__})"
+            )
+        mismatches: list[str] = []
+        for key in _STRUCTURAL_CONFIG_KEYS:
+            in_base = key in base_cfg
+            in_other = key in other_cfg
+            if not in_base and not in_other:
+                continue
+            v0 = _norm_cfg_val(base_cfg[key]) if in_base else _DEFAULT_STRUCTURAL_VALUES.get(key)
+            vi = _norm_cfg_val(other_cfg[key]) if in_other else _DEFAULT_STRUCTURAL_VALUES.get(key)
+            if v0 != vi:
+                mismatches.append(f"{key}: {v0!r} != {vi!r}")
+        if mismatches:
+            raise ValueError(
+                f"Structural config mismatch between {paths[0]} and {p} (index {idx}): "
+                + "; ".join(mismatches)
+            )
+
+
 def merge_checkpoints(
     ckpt_paths: Sequence[str | Path],
     out_path: str | Path,
@@ -121,6 +218,7 @@ def merge_checkpoints(
         mode = "soup"
 
     payloads = [torch.load(p, map_location="cpu", weights_only=False) for p in paths]
+    validate_configs_compatible(payloads, paths)
     state_dicts = []
     for p, pl in zip(paths, payloads):
         if "model_state_dict" not in pl:
@@ -135,7 +233,32 @@ def merge_checkpoints(
     for k, v in base_pl.items():
         if k in ("model_state_dict", "optimizer_state_dict", "scaler_state_dict", "data_state", "rng_state"):
             continue
-        out_payload[k] = v
+        out_payload[k] = dict(v) if k == "config" and isinstance(v, dict) else v
+
+    # Propagate max(max_trained_loops) across merged checkpoint configs so merging a base R=4
+    # checkpoint with an expanded R=8 checkpoint does not clamp the merged model back to R=4.
+    if isinstance(out_payload.get("config"), dict):
+        trained_loop_vals: list[int] = []
+        any_explicit_mtl = False
+        for pl in payloads:
+            cfg_d = pl.get("config")
+            if not isinstance(cfg_d, dict):
+                continue
+            mtl = int(cfg_d.get("max_trained_loops") or 0)
+            if mtl > 0:
+                any_explicit_mtl = True
+                trained_loop_vals.append(mtl)
+            else:
+                dnl = int(cfg_d.get("default_num_loops") or 0)
+                if dnl > 0:
+                    trained_loop_vals.append(dnl)
+        if any_explicit_mtl and trained_loop_vals:
+            max_mtl = max(trained_loop_vals)
+            max_loops_cap = int(out_payload["config"].get("max_loops") or 0)
+            if max_loops_cap > 0:
+                max_mtl = min(max_mtl, max_loops_cap)
+            out_payload["config"]["max_trained_loops"] = max_mtl
+
     out_payload["model_state_dict"] = merged_sd
     out_payload["merge_meta"] = {
         "mode": mode,
@@ -144,6 +267,11 @@ def merge_checkpoints(
         "alpha": float(alpha) if alpha is not None else None,
         "source_steps": [pl.get("step") for pl in payloads],
         "source_tokens_seen": [pl.get("tokens_seen") for pl in payloads],
+        "max_trained_loops": (
+            out_payload["config"].get("max_trained_loops")
+            if isinstance(out_payload.get("config"), dict)
+            else None
+        ),
     }
 
     dst = Path(out_path)

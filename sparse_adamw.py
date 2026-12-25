@@ -218,6 +218,148 @@ def _row_sparse_adamw_pytorch(
     exp_avg_sq.index_copy_(0, active_rows, v_rows.to(dtype=exp_avg_sq.dtype))
 
 
+def _triton_num_warps(block_d: int) -> int:
+    return 2 if block_d <= 32 else (4 if block_d <= 64 else 8)
+
+
+def row_sparse_adamw_step_param(
+    p: torch.Tensor,
+    state: dict,
+    lr: float,
+    beta1: float,
+    beta2: float,
+    eps: float,
+    weight_decay: float,
+) -> None:
+    """Perform a single row-sparse AdamW update on a 2D embedding parameter in-place.
+
+    Supports both dense 2D gradients and PyTorch sparse COO gradients, updating only
+    rows with non-zero gradients and maintaining per-row step counters in `state["row_step"]`.
+    """
+    grad = p.grad
+    if grad is None:
+        return
+    if p.ndim != 2:
+        raise ValueError(
+            f"RowSparseAdamW expects 2D row-embedding parameters, got shape {tuple(p.shape)}"
+        )
+
+    if len(state) == 0:
+        state["exp_avg"] = torch.zeros_like(p, dtype=torch.float32)
+        state["exp_avg_sq"] = torch.zeros_like(p, dtype=torch.float32)
+        state["row_step"] = torch.zeros(
+            (p.shape[0],), dtype=torch.int64, device=p.device
+        )
+    elif "row_step" not in state:
+        s_val = state.pop("step", 0)
+        init_step = int(s_val.item()) if isinstance(s_val, torch.Tensor) else int(s_val)
+        state["row_step"] = torch.full(
+            (p.shape[0],), init_step, dtype=torch.int64, device=p.device
+        )
+
+    exp_avg: torch.Tensor = state["exp_avg"]
+    exp_avg_sq: torch.Tensor = state["exp_avg_sq"]
+    row_step: torch.Tensor = state["row_step"]
+
+    use_triton = HAS_TRITON and p.is_cuda and grad.is_cuda
+    if (not grad.is_sparse) and use_triton and p.shape[1] <= 128:
+        # Zero-sync GPU fast path for dense Engram gradients (no .nonzero() host sync).
+        D = p.shape[1]
+        block_d = max(16, 1 << (D - 1).bit_length())
+        g_arg = grad.contiguous()
+        num_rows = p.shape[0]
+        _row_sparse_adamw_dense_kernel[(num_rows,)](
+            p.data,
+            g_arg,
+            exp_avg,
+            exp_avg_sq,
+            row_step,
+            num_rows,
+            D,
+            p.data.stride(0),
+            g_arg.stride(0),
+            exp_avg.stride(0),
+            exp_avg_sq.stride(0),
+            lr,
+            beta1,
+            beta2,
+            eps,
+            weight_decay,
+            BLOCK_D=block_d,
+            num_warps=_triton_num_warps(block_d),
+        )
+        return
+
+    if grad.is_sparse:
+        g_coal = grad.coalesce()
+        active_rows = g_coal.indices()[0].to(dtype=torch.int64).contiguous()
+        active_grads = g_coal.values().contiguous()
+        g_indexed_by_row_id = False
+        # Only filter explicit zero rows on CPU/PyTorch fallback; Triton skips them in registers.
+        if (not use_triton) and active_rows.numel() > 0:
+            nz = (active_grads != 0).any(dim=-1)
+            if not bool(nz.all()):
+                active_rows = active_rows[nz].contiguous()
+                active_grads = active_grads[nz].contiguous()
+    else:
+        active_rows = (grad != 0).any(dim=-1).nonzero(as_tuple=False).squeeze(-1)
+        if active_rows.numel() == 0:
+            return
+        active_rows = active_rows.to(dtype=torch.int64).contiguous()
+        active_grads = grad
+        g_indexed_by_row_id = True
+
+    num_active = int(active_rows.numel())
+    if num_active == 0:
+        return
+
+    if use_triton:
+        D = p.shape[1]
+        block_d = min(128, max(16, 1 << (D - 1).bit_length()))
+        g_arg = active_grads.contiguous()
+        _row_sparse_adamw_kernel[(num_active,)](
+            p.data,
+            g_arg,
+            exp_avg,
+            exp_avg_sq,
+            row_step,
+            active_rows,
+            num_active,
+            D,
+            p.data.stride(0),
+            g_arg.stride(0),
+            exp_avg.stride(0),
+            exp_avg_sq.stride(0),
+            lr,
+            beta1,
+            beta2,
+            eps,
+            weight_decay,
+            G_INDEXED_BY_ROW_ID=g_indexed_by_row_id,
+            BLOCK_D=block_d,
+            num_warps=_triton_num_warps(block_d),
+        )
+    else:
+        g_sel = (
+            active_grads.index_select(0, active_rows)
+            if g_indexed_by_row_id
+            else active_grads
+        )
+        _row_sparse_adamw_pytorch(
+            p,
+            active_rows,
+            g_sel,
+            exp_avg,
+            exp_avg_sq,
+            row_step,
+            lr=lr,
+            beta1=beta1,
+            beta2=beta2,
+            eps=eps,
+            weight_decay=weight_decay,
+        )
+
+
 class RowSparseAdamW(Optimizer):
     """Row-sparse AdamW optimizer with per-row step counters and Triton CUDA acceleration.
 
@@ -261,122 +403,16 @@ class RowSparseAdamW(Optimizer):
             wd = float(group["weight_decay"])
 
             for p in group["params"]:
-                grad = p.grad
-                if grad is None:
+                if p.grad is None:
                     continue
-                if p.ndim != 2:
-                    raise ValueError(
-                        f"RowSparseAdamW expects 2D row-embedding parameters, got shape {tuple(p.shape)}"
-                    )
-
-                state = self.state[p]
-                if len(state) == 0:
-                    state["exp_avg"] = torch.zeros_like(p, dtype=torch.float32)
-                    state["exp_avg_sq"] = torch.zeros_like(p, dtype=torch.float32)
-                    state["row_step"] = torch.zeros(
-                        (p.shape[0],), dtype=torch.int64, device=p.device
-                    )
-
-                exp_avg: torch.Tensor = state["exp_avg"]
-                exp_avg_sq: torch.Tensor = state["exp_avg_sq"]
-                row_step: torch.Tensor = state["row_step"]
-
-                use_triton = HAS_TRITON and p.is_cuda and grad.is_cuda
-                if (not grad.is_sparse) and use_triton and p.shape[1] <= 128:
-                    # Zero-sync GPU fast path for dense Engram gradients (no .nonzero() host sync).
-                    D = p.shape[1]
-                    block_d = max(16, 1 << (D - 1).bit_length())
-                    g_arg = grad.contiguous()
-                    num_rows = p.shape[0]
-                    _row_sparse_adamw_dense_kernel[(num_rows,)](
-                        p.data,
-                        g_arg,
-                        exp_avg,
-                        exp_avg_sq,
-                        row_step,
-                        num_rows,
-                        D,
-                        p.data.stride(0),
-                        g_arg.stride(0),
-                        exp_avg.stride(0),
-                        exp_avg_sq.stride(0),
-                        lr,
-                        beta1,
-                        beta2,
-                        eps,
-                        wd,
-                        BLOCK_D=block_d,
-                        num_warps=2 if block_d <= 32 else 4,
-                    )
-                    continue
-
-                if grad.is_sparse:
-                    g_coal = grad.coalesce()
-                    active_rows = g_coal.indices()[0].to(dtype=torch.int64).contiguous()
-                    active_grads = g_coal.values().contiguous()
-                    g_indexed_by_row_id = False
-                    # Only filter explicit zero rows on CPU/PyTorch fallback; Triton skips them in registers.
-                    if (not use_triton) and active_rows.numel() > 0:
-                        nz = (active_grads != 0).any(dim=-1)
-                        if not bool(nz.all()):
-                            active_rows = active_rows[nz].contiguous()
-                            active_grads = active_grads[nz].contiguous()
-                else:
-                    active_rows = (grad != 0).any(dim=-1).nonzero(as_tuple=False).squeeze(-1)
-                    if active_rows.numel() == 0:
-                        continue
-                    active_rows = active_rows.to(dtype=torch.int64).contiguous()
-                    active_grads = grad
-                    g_indexed_by_row_id = True
-
-                num_active = int(active_rows.numel())
-                if num_active == 0:
-                    continue
-
-                if use_triton:
-                    D = p.shape[1]
-                    block_d = min(128, max(16, 1 << (D - 1).bit_length()))
-                    g_arg = active_grads.contiguous()
-                    _row_sparse_adamw_kernel[(num_active,)](
-                        p.data,
-                        g_arg,
-                        exp_avg,
-                        exp_avg_sq,
-                        row_step,
-                        active_rows,
-                        num_active,
-                        D,
-                        p.data.stride(0),
-                        g_arg.stride(0),
-                        exp_avg.stride(0),
-                        exp_avg_sq.stride(0),
-                        lr,
-                        beta1,
-                        beta2,
-                        eps,
-                        wd,
-                        G_INDEXED_BY_ROW_ID=g_indexed_by_row_id,
-                        BLOCK_D=block_d,
-                        num_warps=2 if block_d <= 32 else 4,
-                    )
-                else:
-                    g_sel = (
-                        active_grads.index_select(0, active_rows)
-                        if g_indexed_by_row_id
-                        else active_grads
-                    )
-                    _row_sparse_adamw_pytorch(
-                        p,
-                        active_rows,
-                        g_sel,
-                        exp_avg,
-                        exp_avg_sq,
-                        row_step,
-                        lr=lr,
-                        beta1=beta1,
-                        beta2=beta2,
-                        eps=eps,
-                        weight_decay=wd,
-                    )
+                row_sparse_adamw_step_param(
+                    p,
+                    self.state[p],
+                    lr=lr,
+                    beta1=beta1,
+                    beta2=beta2,
+                    eps=eps,
+                    weight_decay=wd,
+                )
 
         return loss

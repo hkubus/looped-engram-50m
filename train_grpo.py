@@ -52,6 +52,7 @@ from eval_reasoning import (
     normalize_number,
 )
 from model import (
+    LoopedKVCache,
     build_model,
     count_parameters,
     resolve_loop_range,
@@ -231,6 +232,7 @@ def _sample_next_token(
     temperature: float = 0.8,
     top_p: float = 0.95,
     generator: Optional[torch.Generator] = None,
+    top_k_prefilter: int = 256,
 ) -> torch.Tensor:
     """Sample next token IDs `(B,)` from `(B, V)` logits with temperature + nucleus top-p."""
     if temperature <= 0.0:
@@ -238,8 +240,18 @@ def _sample_next_token(
 
     scaled = logits.float() / float(temperature)
     if 0.0 < top_p < 1.0:
-        sorted_logits, sorted_idx = torch.sort(scaled, dim=-1, descending=True)
-        sorted_probs = torch.softmax(sorted_logits, dim=-1)
+        vocab_size = scaled.shape[-1]
+        k = min(int(top_k_prefilter), vocab_size) if top_k_prefilter > 0 else vocab_size
+        if k < vocab_size:
+            # Pre-filter top-k candidates before nucleus masking to avoid sorting all 248k logits.
+            full_lse = torch.logsumexp(scaled, dim=-1, keepdim=True)
+            sorted_logits, sorted_idx = torch.topk(
+                scaled, k=k, dim=-1, largest=True, sorted=True
+            )
+            sorted_probs = torch.exp(sorted_logits - full_lse)
+        else:
+            sorted_logits, sorted_idx = torch.sort(scaled, dim=-1, descending=True)
+            sorted_probs = torch.softmax(sorted_logits, dim=-1)
         cum_probs = torch.cumsum(sorted_probs, dim=-1)
         # Keep the first token above threshold so at least 1 token is always kept.
         remove_mask = (cum_probs - sorted_probs) > float(top_p)
@@ -286,16 +298,19 @@ def generate_rollouts_batch(
     device: torch.device = torch.device("cpu"),
     autocast_ctx=nullcontext,
     generator: Optional[torch.Generator] = None,
-) -> list[list[int]]:
-    """Fast batched rollout generation using `LoopedKVCache` for equal-length prompts.
+    return_logprobs: bool = False,
+) -> list[list[int]] | tuple[list[list[int]], list[torch.Tensor]]:
+    """Fast batched rollout generation using pre-allocated `LoopedKVCache` for equal-length prompts.
 
     All entries in `prompt_ids_list` must have identical length (e.g., `G` copies of the
     same prompt or length-bucketed prompts) because `model.py` has no `attention_mask`.
-    Stops each row on `<|im_end|>` / `<|endoftext|>` / `eos_token_id` and terminates the
-    batch as soon as all rows finish.
+    Keeps `finished` flags and sampled token/logprob buffers on-device (checking all-finished
+    every 8 steps) so there are zero per-token D2H syncs. When `return_logprobs=True`, also
+    captures exact per-token float32 policy logprobs from the sampling logits, eliminating the
+    redundant full-sequence `old_logprobs` re-forward pass.
     """
     if not prompt_ids_list:
-        return []
+        return ([], []) if return_logprobs else []
     prompt_len = len(prompt_ids_list[0])
     if any(len(p) != prompt_len for p in prompt_ids_list):
         raise ValueError("All prompts in generate_rollouts_batch must share exact token length")
@@ -303,6 +318,12 @@ def generate_rollouts_batch(
     bsz = len(prompt_ids_list)
     stop_ids, pad_id = _resolve_stop_ids(tokenizer)
     steps = min(int(max_new_tokens), max(1, int(max_seq_len) - prompt_len))
+    if steps <= 0:
+        empty_toks: list[list[int]] = [[] for _ in range(bsz)]
+        if return_logprobs:
+            empty_lps = [torch.zeros((0,), dtype=torch.float32, device=device) for _ in range(bsz)]
+            return empty_toks, empty_lps
+        return empty_toks
 
     raw_model = unwrap_model(model)
     fwd_params = inspect.signature(raw_model.forward).parameters
@@ -316,9 +337,25 @@ def generate_rollouts_batch(
     model.eval()
     try:
         seq = torch.tensor(prompt_ids_list, dtype=torch.long, device=device)
-        generated: list[list[int]] = [[] for _ in range(bsz)]
-        finished = [False] * bsz
-        past_kv = None
+        token_buf = torch.full((bsz, steps), pad_id, dtype=torch.long, device=device)
+        logprob_buf: Optional[torch.Tensor] = (
+            torch.zeros((bsz, steps), dtype=torch.float32, device=device)
+            if return_logprobs
+            else None
+        )
+        finished = torch.zeros((bsz,), dtype=torch.bool, device=device)
+        gen_lens = torch.zeros((bsz,), dtype=torch.long, device=device)
+        pad_tensor = torch.full((bsz,), pad_id, dtype=torch.long, device=device)
+        zero_lp = torch.zeros((bsz,), dtype=torch.float32, device=device)
+        stop_ids_t = (
+            torch.tensor(sorted(stop_ids), dtype=torch.long, device=device)
+            if stop_ids
+            else torch.empty((0,), dtype=torch.long, device=device)
+        )
+        past_kv: Optional[LoopedKVCache] = (
+            LoopedKVCache(max_seq_len=prompt_len + steps) if supports_kv_cache else None
+        )
+        steps_run = 0
 
         for step_idx in range(steps):
             with autocast_ctx():
@@ -354,28 +391,41 @@ def generate_rollouts_batch(
                     out = model(seq, **kw)
                     last_logits = out.logits[:, -1, :]
 
+            last_logits_f = last_logits.float()
             sampled = _sample_next_token(
-                last_logits, temperature=temperature, top_p=top_p, generator=generator
+                last_logits_f, temperature=temperature, top_p=top_p, generator=generator
             )
-            sampled_list = sampled.tolist()
 
-            next_tokens: list[int] = []
-            for i in range(bsz):
-                if finished[i]:
-                    next_tokens.append(pad_id)
-                    continue
-                tok_id = int(sampled_list[i])
-                generated[i].append(tok_id)
-                if tok_id in stop_ids:
-                    finished[i] = True
-                next_tokens.append(tok_id)
+            active = ~finished
+            tok_out = torch.where(finished, pad_tensor, sampled)
+            token_buf[:, step_idx] = tok_out
+            if logprob_buf is not None:
+                lse = torch.logsumexp(last_logits_f, dim=-1)
+                tok_lp = last_logits_f.gather(-1, sampled.unsqueeze(-1)).squeeze(-1) - lse
+                logprob_buf[:, step_idx] = torch.where(finished, zero_lp, tok_lp)
 
-            if all(finished):
-                break
+            gen_lens.add_(active.to(dtype=torch.long))
+            if stop_ids_t.numel() > 0:
+                is_stop = (sampled.unsqueeze(-1) == stop_ids_t.unsqueeze(0)).any(dim=-1)
+                finished = finished | is_stop
 
-            next_inp = torch.tensor(next_tokens, dtype=torch.long, device=device).unsqueeze(1)
+            steps_run = step_idx + 1
+            if (steps_run % 8 == 0) and (steps_run < steps):
+                if bool(finished.all().item()):
+                    break
+
+            next_inp = tok_out.unsqueeze(1)
             if not supports_kv_cache:
                 seq = torch.cat([seq, next_inp], dim=1)
+
+        # Single D2H transfer after decode finishes
+        tokens_cpu = token_buf[:, :steps_run].tolist()
+        lens_cpu = gen_lens.tolist()
+        generated = [tokens_cpu[i][: int(lens_cpu[i])] for i in range(bsz)]
+        if return_logprobs:
+            assert logprob_buf is not None
+            lp_slices = [logprob_buf[i, : int(lens_cpu[i])].detach() for i in range(bsz)]
+            return generated, lp_slices
         return generated
     finally:
         if was_training:
@@ -398,12 +448,16 @@ def generate_grouped_rollouts(
     device: torch.device = torch.device("cpu"),
     autocast_ctx=nullcontext,
     generator: Optional[torch.Generator] = None,
-) -> tuple[list[list[int]], list[list[list[int]]]]:
+    return_logprobs: bool = False,
+) -> (
+    tuple[list[list[int]], list[list[list[int]]]]
+    | tuple[list[list[int]], list[list[list[int]]], list[list[torch.Tensor]]]
+):
     """Generate `group_size` rollouts per prompt using exact-length batching + `LoopedKVCache`.
 
     Returns:
-      (prompt_id_list, grouped_completion_ids)
-      where `grouped_completion_ids[p_idx]` has `group_size` completion token-id lists.
+      (prompt_id_list, grouped_completion_ids) when `return_logprobs=False`, or
+      (prompt_id_list, grouped_completion_ids, grouped_logprobs) when `return_logprobs=True`.
     """
     max_prompt_len = max(1, int(max_seq_len) - min(int(max_new_tokens), max(1, int(max_seq_len) // 2)))
     prompt_id_list: list[list[int]] = []
@@ -420,13 +474,21 @@ def generate_grouped_rollouts(
             buckets.setdefault(len(p_ids), []).append((p_idx, g_idx, p_ids))
 
     grouped: list[list[list[int]]] = [[[] for _ in range(group_size)] for _ in prompts]
+    grouped_lps: Optional[list[list[torch.Tensor]]] = (
+        [
+            [torch.zeros((0,), dtype=torch.float32, device=device) for _ in range(group_size)]
+            for _ in prompts
+        ]
+        if return_logprobs
+        else None
+    )
     bs = max(1, int(rollout_batch_size))
 
     for _, items in buckets.items():
         for start in range(0, len(items), bs):
             chunk = items[start : start + bs]
             batch_prompts = [c[2] for c in chunk]
-            comps = generate_rollouts_batch(
+            res = generate_rollouts_batch(
                 model,
                 tokenizer,
                 batch_prompts,
@@ -438,10 +500,22 @@ def generate_grouped_rollouts(
                 device=device,
                 autocast_ctx=autocast_ctx,
                 generator=generator,
+                return_logprobs=return_logprobs,
             )
-            for (p_idx, g_idx, _), comp_ids in zip(chunk, comps):
-                grouped[p_idx][g_idx] = comp_ids
+            if return_logprobs:
+                assert grouped_lps is not None
+                comps, comp_lps = res  # type: ignore[misc]
+                for (p_idx, g_idx, _), comp_ids, lp in zip(chunk, comps, comp_lps):
+                    grouped[p_idx][g_idx] = comp_ids
+                    grouped_lps[p_idx][g_idx] = lp
+            else:
+                comps = res  # type: ignore[assignment]
+                for (p_idx, g_idx, _), comp_ids in zip(chunk, comps):
+                    grouped[p_idx][g_idx] = comp_ids
 
+    if return_logprobs:
+        assert grouped_lps is not None
+        return prompt_id_list, grouped, grouped_lps
     return prompt_id_list, grouped
 
 
@@ -521,6 +595,124 @@ def compute_completion_logprobs(
             tgt_logits = logits_comp.gather(-1, y_comp.unsqueeze(-1)).squeeze(-1)
             lse = torch.logsumexp(logits_comp, dim=-1)
             return tgt_logits - lse
+
+
+def compute_completion_logprobs_batch(
+    model: nn.Module,
+    prompt_ids_batch: list[list[int]],
+    completion_ids_batch: list[list[int]],
+    *,
+    num_loops: Optional[int] = None,
+    device: torch.device = torch.device("cpu"),
+    autocast_ctx=nullcontext,
+    logprob_chunk_size: int = 128,
+    pad_id: int = 0,
+) -> list[torch.Tensor]:
+    """Compute exact per-token completion logprobs for a right-padded micro-batch in ONE forward.
+
+    Right-padding with `pad_id` (default 0) is strictly causally invariant for Plain, Looped,
+    and Engram models (causal SDPA, causal Conv1D, and causal n-gram hashing). Only actual
+    completion hidden states are projected through the 248k-vocab LM head in chunks.
+    """
+    n_items = len(prompt_ids_batch)
+    if n_items != len(completion_ids_batch):
+        raise ValueError("prompt_ids_batch and completion_ids_batch must have identical length")
+    if n_items == 0:
+        return []
+
+    results: list[Optional[torch.Tensor]] = [None] * n_items
+    active_indices: list[int] = []
+    inp_seqs: list[list[int]] = []
+    spans: list[tuple[int, int]] = []
+    comp_targets: list[list[int]] = []
+
+    for idx, (p_ids, comp_ids) in enumerate(zip(prompt_ids_batch, completion_ids_batch)):
+        if not comp_ids:
+            results[idx] = torch.zeros((0,), dtype=torch.float32, device=device)
+            continue
+        full_ids = p_ids + comp_ids
+        inp = full_ids[:-1]
+        active_indices.append(idx)
+        inp_seqs.append(inp)
+        spans.append((len(p_ids), len(comp_ids)))
+        comp_targets.append(comp_ids)
+
+    if not active_indices:
+        return [r for r in results if r is not None]
+
+    max_len = max(len(s) for s in inp_seqs)
+    padded_rows = [
+        s + [pad_id] * (max_len - len(s)) if len(s) < max_len else s for s in inp_seqs
+    ]
+    x_batch = torch.tensor(padded_rows, dtype=torch.long, device=device)
+
+    raw_model = unwrap_model(model)
+    fwd_params = inspect.signature(raw_model.forward).parameters
+    supports_loops = "num_loops" in fwd_params
+    supports_final_h = "return_final_hidden" in fwd_params
+
+    comp_lens = [c_len for _, c_len in spans]
+    y_flat = torch.tensor(
+        [tok for c_ids in comp_targets for tok in c_ids], dtype=torch.long, device=device
+    )
+
+    with autocast_ctx():
+        if supports_final_h and hasattr(raw_model, "_project_logits_from_emb"):
+            kw: dict[str, Any] = {
+                "return_logits": False,
+                "return_final_hidden": True,
+            }
+            if supports_loops and num_loops is not None:
+                kw["num_loops"] = num_loops
+            out = model(x_batch, **kw)
+            h_slices = [
+                out.final_hidden[b, p_len - 1 : p_len - 1 + c_len, :]
+                for b, (p_len, c_len) in enumerate(spans)
+            ]
+            h_flat = torch.cat(h_slices, dim=0)
+            total_c = h_flat.shape[0]
+            cs = max(1, int(logprob_chunk_size))
+            chunks: list[torch.Tensor] = []
+
+            def _chunk_logp(h_slice: torch.Tensor, tgt_slice: torch.Tensor) -> torch.Tensor:
+                logits_c = raw_model._project_logits_from_emb(h_slice).float()
+                tgt_logits = logits_c.gather(-1, tgt_slice.unsqueeze(-1)).squeeze(-1)
+                lse = torch.logsumexp(logits_c, dim=-1)
+                return tgt_logits - lse
+
+            use_ckpt = torch.is_grad_enabled()
+            for start in range(0, total_c, cs):
+                end = min(start + cs, total_c)
+                h_slice = h_flat[start:end]
+                tgt_slice = y_flat[start:end]
+                if use_ckpt:
+                    lp_c = torch.utils.checkpoint.checkpoint(
+                        _chunk_logp,
+                        h_slice,
+                        tgt_slice,
+                        use_reentrant=False,
+                    )
+                else:
+                    lp_c = _chunk_logp(h_slice, tgt_slice)
+                chunks.append(lp_c)
+            lp_flat = torch.cat(chunks, dim=0)
+            split_lps = list(torch.split(lp_flat, comp_lens))
+        else:
+            kw = {"num_loops": num_loops} if (supports_loops and num_loops is not None) else {}
+            out = model(x_batch, **kw)
+            split_lps = []
+            offset = 0
+            for b, (p_len, c_len) in enumerate(spans):
+                logits_comp = out.logits[b, p_len - 1 : p_len - 1 + c_len, :].float()
+                y_c = y_flat[offset : offset + c_len]
+                offset += c_len
+                tgt_logits = logits_comp.gather(-1, y_c.unsqueeze(-1)).squeeze(-1)
+                lse = torch.logsumexp(logits_comp, dim=-1)
+                split_lps.append(tgt_logits - lse)
+
+    for idx, lp in zip(active_indices, split_lps):
+        results[idx] = lp
+    return [r for r in results if r is not None]
 
 
 def is_zero_variance_group(rewards: list[float], tol: float = 1e-6) -> bool:
@@ -666,15 +858,25 @@ def collect_dynamic_rollout_groups(
     score_fn,
     zero_var_tol: float = 1e-6,
 ) -> dict[str, Any]:
-    """DAPO dynamic sampling: resample prompts for zero-variance groups up to `max_resample_attempts`.
+    """DAPO dynamic sampling: resample prompts for zero-variance / all-0 / all-1 groups.
 
     Each of the `n_slots` prompt slots gets 1 initial attempt plus up to `max_resample_attempts`
-    resamples whenever `max(r) - min(r) < zero_var_tol`. Slots that remain zero-variance after
-    all attempts are skipped so they never inject zero-gradient waste or NaNs.
+    resamples whenever a group has negligible reward spread (`is_zero_variance_group`) OR lacks
+    correctness variance (`not (0 < sum(rb.correct) < G)`, preventing all-wrong or all-correct
+    format/length shaping collapse). Reported `all_rewards`, `n_correct`, and `total_comp_tokens`
+    are accumulated strictly from accepted groups while discarded attempts are tracked separately.
     """
-    effective_groups: list[tuple[GRPOPrompt, list[int], list[list[int]], list[RewardBreakdown], list[float]]] = []
+    effective_groups: list[
+        tuple[GRPOPrompt, list[int], list[list[int]], list[RewardBreakdown], list[float]]
+    ] = []
+    effective_group_old_logprobs: list[Optional[list[torch.Tensor]]] = []
     all_rewards: list[float] = []
     zero_var_skipped = 0
+    discarded_groups = 0
+    total_resample_attempts = 0
+    discarded_comp_tokens = 0
+    discarded_correct = 0
+    discarded_rollouts = 0
     total_comp_tokens = 0
     n_correct = 0
     n_fmt = 0
@@ -683,36 +885,68 @@ def collect_dynamic_rollout_groups(
 
     pending = max(0, int(n_slots))
     total_rounds = 1 + max(0, int(max_resample_attempts))
-    for _ in range(total_rounds):
+    for round_idx in range(total_rounds):
         if pending <= 0:
             break
+        if round_idx > 0:
+            total_resample_attempts += pending
         prompts = pool.sample(pending, step_frac=step_frac)
-        prompt_id_list, grouped_comps = generate_fn(prompts)
+        gen_out = generate_fn(prompts)
+        if len(gen_out) == 3:
+            prompt_id_list, grouped_comps, grouped_old_lps = gen_out
+        else:
+            prompt_id_list, grouped_comps = gen_out
+            grouped_old_lps = None
+
         next_pending = 0
-        for pr, p_ids, comps in zip(prompts, prompt_id_list, grouped_comps):
+        for g_idx, (pr, p_ids, comps) in enumerate(zip(prompts, prompt_id_list, grouped_comps)):
             group_rbs: list[RewardBreakdown] = []
             group_rewards: list[float] = []
+            group_comp_tokens = 0
+            group_correct = 0
+            group_fmt = 0
+            group_loop = 0
+            group_unclosed = 0
             for comp_ids in comps:
-                total_comp_tokens += len(comp_ids)
+                group_comp_tokens += len(comp_ids)
                 rb = score_fn(pr, comp_ids)
                 group_rbs.append(rb)
                 group_rewards.append(rb.total)
-                all_rewards.append(rb.total)
-                n_correct += int(rb.correct)
-                n_fmt += int(rb.format_ok)
-                n_loop += int(rb.loop_detected)
-                n_unclosed += int(rb.unclosed_think)
+                group_correct += int(rb.correct)
+                group_fmt += int(rb.format_ok)
+                group_loop += int(rb.loop_detected)
+                group_unclosed += int(rb.unclosed_think)
 
-            if is_zero_variance_group(group_rewards, tol=zero_var_tol):
+            has_correctness_var = 0 < group_correct < len(group_rbs)
+            if is_zero_variance_group(group_rewards, tol=zero_var_tol) or not has_correctness_var:
                 zero_var_skipped += 1
+                discarded_groups += 1
+                discarded_comp_tokens += group_comp_tokens
+                discarded_correct += group_correct
+                discarded_rollouts += len(group_rbs)
                 next_pending += 1
             else:
+                total_comp_tokens += group_comp_tokens
+                all_rewards.extend(group_rewards)
+                n_correct += group_correct
+                n_fmt += group_fmt
+                n_loop += group_loop
+                n_unclosed += group_unclosed
                 effective_groups.append((pr, p_ids, comps, group_rbs, group_rewards))
+                effective_group_old_logprobs.append(
+                    grouped_old_lps[g_idx] if grouped_old_lps is not None else None
+                )
         pending = next_pending
 
     return {
         "effective_groups": effective_groups,
+        "effective_group_old_logprobs": effective_group_old_logprobs,
         "zero_var_skipped": zero_var_skipped,
+        "discarded_groups": discarded_groups,
+        "total_resample_attempts": total_resample_attempts,
+        "discarded_comp_tokens": discarded_comp_tokens,
+        "discarded_correct": discarded_correct,
+        "discarded_rollouts": discarded_rollouts,
         "all_rewards": all_rewards,
         "total_comp_tokens": total_comp_tokens,
         "n_correct": n_correct,
@@ -739,52 +973,81 @@ def accumulate_grpo_microbatch_grads(
     max_new_tokens: int = 512,
     scaler: Optional[torch.amp.GradScaler] = None,
 ) -> tuple[float, float, float]:
-    """Microbatched logprob forward + immediate per-item backward gradient accumulation.
+    """Microbatched logprob forward + backward gradient accumulation honoring `rollout_micro_batch`.
 
-    Calls `.backward()` immediately on each rollout item so at most 1 autograd graph is live
-    at any time (preventing OOM on 10 GiB VRAM even for `G=8` and any `rollout_micro_batch`),
-    while producing mathematically identical accumulated gradients.
+    Sorts rollouts by total sequence length ascending to minimize right-padding, runs ONE
+    batched forward per micro-batch of size `rollout_micro_batch`, and calls `.backward()`
+    immediately per micro-batch so peak VRAM scales with `rollout_micro_batch` while
+    producing mathematically identical accumulated gradients across any micro-batch size.
     """
     if not cached_rollouts or denom <= 0.0:
         return 0.0, 0.0, 0.0
 
-    _ = max(1, int(rollout_micro_batch))
+    mb_size = max(1, int(rollout_micro_batch))
     ep_loss = 0.0
     ep_kl = 0.0
     ep_clip = 0.0
     n_items = float(len(cached_rollouts))
     use_scaler = scaler is not None and scaler.is_enabled()
 
-    for p_ids, comp_ids, adv, old_lp, ref_lp in cached_rollouts:
-        new_lp = compute_completion_logprobs(
-            model,
-            p_ids,
-            comp_ids,
-            num_loops=num_loops,
-            device=device,
-            autocast_ctx=autocast_ctx,
-            logprob_chunk_size=logprob_chunk_size,
-        )
-        item_loss, item_kl, item_clip = compute_grpo_token_loss(
-            new_lp,
-            old_lp,
-            adv,
-            ref_logp=ref_lp,
-            clip_low=clip_low,
-            clip_high=clip_high,
-            kl_coef=kl_coef,
-            loss_norm=loss_norm,
-            max_new_tokens=max_new_tokens,
-        )
-        scaled = item_loss / denom
-        if use_scaler:
-            assert scaler is not None
-            scaler.scale(scaled).backward()
+    # Order by total sequence length so right-padding inside each micro-batch is minimal.
+    ordered = (
+        sorted(cached_rollouts, key=lambda item: len(item[0]) + len(item[1]))
+        if mb_size > 1 and len(cached_rollouts) > 1
+        else cached_rollouts
+    )
+
+    for start in range(0, len(ordered), mb_size):
+        chunk = ordered[start : start + mb_size]
+        if len(chunk) == 1:
+            p_ids, comp_ids, adv, old_lp, ref_lp = chunk[0]
+            new_lps = [
+                compute_completion_logprobs(
+                    model,
+                    p_ids,
+                    comp_ids,
+                    num_loops=num_loops,
+                    device=device,
+                    autocast_ctx=autocast_ctx,
+                    logprob_chunk_size=logprob_chunk_size,
+                )
+            ]
         else:
-            scaled.backward()
-        ep_loss += float(item_loss.detach().item()) / denom
-        ep_kl += float(item_kl.detach().item()) / n_items
-        ep_clip += float(item_clip.detach().item()) / n_items
+            new_lps = compute_completion_logprobs_batch(
+                model,
+                [c[0] for c in chunk],
+                [c[1] for c in chunk],
+                num_loops=num_loops,
+                device=device,
+                autocast_ctx=autocast_ctx,
+                logprob_chunk_size=logprob_chunk_size,
+            )
+
+        mb_loss: Optional[torch.Tensor] = None
+        for (_, _, adv, old_lp, ref_lp), new_lp in zip(chunk, new_lps):
+            item_loss, item_kl, item_clip = compute_grpo_token_loss(
+                new_lp,
+                old_lp,
+                adv,
+                ref_logp=ref_lp,
+                clip_low=clip_low,
+                clip_high=clip_high,
+                kl_coef=kl_coef,
+                loss_norm=loss_norm,
+                max_new_tokens=max_new_tokens,
+            )
+            scaled = item_loss / denom
+            mb_loss = scaled if mb_loss is None else (mb_loss + scaled)
+            ep_loss += float(item_loss.detach().item()) / denom
+            ep_kl += float(item_kl.detach().item()) / n_items
+            ep_clip += float(item_clip.detach().item()) / n_items
+
+        if mb_loss is not None:
+            if use_scaler:
+                assert scaler is not None
+                scaler.scale(mb_loss).backward()
+            else:
+                mb_loss.backward()
 
     return ep_loss, ep_kl, ep_clip
 
@@ -799,14 +1062,17 @@ def build_frozen_ref_model(
     cfg: ModelConfig,
     *,
     device: torch.device,
-    ref_dtype: torch.dtype,
+    ref_dtype: torch.dtype = torch.float32,
     share_engram: bool = True,
 ) -> nn.Module:
-    """Create a frozen inference-only reference copy without extra optimizer states.
+    """Create a frozen FP32 inference-only reference copy without extra optimizer states.
 
-    When `share_engram=True` (valid whenever `engram_lr_mult == 0.0`), the reference model
-    shares the policy's frozen `engram_table` module so zero duplicate Engram memory is used.
+    Weights are kept in FP32 (so autocast handles mixed-precision matmuls without permanently
+    quantizing reference weights/norms to BF16/FP16). When `share_engram=True` (valid whenever
+    `engram_lr_mult == 0.0`), the reference model shares the policy's frozen `engram_table`
+    module so zero duplicate Engram memory is used.
     """
+    _ = ref_dtype  # kept for backward-compatible signature; weights stay FP32 under autocast
     raw_policy = unwrap_model(policy_model)
     ref_cfg = copy.deepcopy(cfg)
     ref_cfg.engram_dropout = 0.0
@@ -821,14 +1087,14 @@ def build_frozen_ref_model(
     for p in ref_model.parameters():
         p.requires_grad_(False)
 
-    # Move non-shared parameters to target device/dtype
+    # Keep non-shared reference weights in FP32 on target device (autocast runs mixed precision).
     if share_engram and getattr(ref_model, "engram_table", None) is not None:
         engram_mod = ref_model.engram_table
         ref_model.engram_table = None
-        ref_model.to(device=device, dtype=ref_dtype)
+        ref_model.to(device=device, dtype=torch.float32)
         ref_model.engram_table = engram_mod
     else:
-        ref_model.to(device=device, dtype=ref_dtype)
+        ref_model.to(device=device, dtype=torch.float32)
     return ref_model
 
 
@@ -1032,7 +1298,12 @@ def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
         default=None,
         help="Legacy symmetric clip epsilon (overrides unset --clip-low/--clip-high)",
     )
-    p.add_argument("--kl-coef", type=float, default=0.02)
+    p.add_argument(
+        "--kl-coef",
+        type=float,
+        default=0.0,
+        help="KL penalty coefficient against frozen reference policy (default: 0.0 for exact DAPO/Dr. GRPO)",
+    )
     p.add_argument("--adv-clip", type=float, default=5.0)
     p.add_argument(
         "--adv-norm",
@@ -1102,6 +1373,11 @@ def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
     p.add_argument("--eval-samples", type=int, default=25)
     p.add_argument("--save-every", type=int, default=100)
     p.add_argument("--keep-last-ckpts", type=int, default=3)
+    p.add_argument(
+        "--keep-decay-ckpts",
+        action="store_true",
+        help="Preserve checkpoints saved during WSD decay phase (for WiSE-FT / model souping)",
+    )
     p.add_argument("--resume", type=str, default="")
     p.add_argument("--backup-dir", type=str, default="")
     p.add_argument("--backup-url", type=str, default="")
@@ -1218,6 +1494,68 @@ def train_grpo(
         req_min_loops = int(lr_saved.get("min", 0))
         req_max_loops = int(lr_saved.get("max", 0))
     loop_min, loop_max = resolve_loop_range(cfg, req_min_loops, req_max_loops)
+    if cfg.is_looped:
+        prev_max_trained = (
+            cfg.max_trained_loops if cfg.max_trained_loops > 0 else cfg.default_num_loops
+        )
+        if loop_max > prev_max_trained:
+            loop_step_emb = getattr(model, "loop_step_emb", None)
+            loop_attn_scales = getattr(model, "loop_attn_scales", None)
+            loop_ffn_scales = getattr(model, "loop_ffn_scales", None)
+            v_res_lambdas = getattr(model, "v_res_lambdas", None)
+            engram_core_gate = getattr(model, "engram_core_gate", None)
+            loop_gate_bias = (
+                getattr(engram_core_gate, "loop_gate_bias", None)
+                if engram_core_gate is not None
+                else None
+            )
+            loop_gate_temp = (
+                getattr(engram_core_gate, "loop_gate_temp", None)
+                if engram_core_gate is not None
+                else None
+            )
+            if prev_max_trained >= 1:
+                with torch.no_grad():
+                    src_idx = prev_max_trained - 1
+                    for slot in range(prev_max_trained, min(loop_max, cfg.max_loops)):
+                        if (
+                            loop_step_emb is not None
+                            and src_idx < loop_step_emb.weight.shape[0]
+                            and slot < loop_step_emb.weight.shape[0]
+                        ):
+                            loop_step_emb.weight[slot].copy_(loop_step_emb.weight[src_idx])
+                        if (
+                            loop_attn_scales is not None
+                            and src_idx < loop_attn_scales.shape[0]
+                            and slot < loop_attn_scales.shape[0]
+                        ):
+                            loop_attn_scales[slot].copy_(loop_attn_scales[src_idx])
+                        if (
+                            loop_ffn_scales is not None
+                            and src_idx < loop_ffn_scales.shape[0]
+                            and slot < loop_ffn_scales.shape[0]
+                        ):
+                            loop_ffn_scales[slot].copy_(loop_ffn_scales[src_idx])
+                        if (
+                            v_res_lambdas is not None
+                            and src_idx < v_res_lambdas.shape[0]
+                            and slot < v_res_lambdas.shape[0]
+                        ):
+                            v_res_lambdas[slot].copy_(v_res_lambdas[src_idx])
+                        if (
+                            loop_gate_bias is not None
+                            and src_idx < loop_gate_bias.shape[0]
+                            and slot < loop_gate_bias.shape[0]
+                        ):
+                            loop_gate_bias[slot].copy_(loop_gate_bias[src_idx])
+                        if (
+                            loop_gate_temp is not None
+                            and src_idx < loop_gate_temp.shape[0]
+                            and slot < loop_gate_temp.shape[0]
+                        ):
+                            loop_gate_temp[slot].copy_(loop_gate_temp[src_idx])
+            cfg.max_trained_loops = max(cfg.max_trained_loops, loop_max)
+            model.cfg.max_trained_loops = cfg.max_trained_loops
     eval_loops = args.eval_loops if args.eval_loops > 0 else loop_max
 
     model.set_grad_checkpointing(ckpt_mode)
@@ -1229,14 +1567,30 @@ def train_grpo(
     if tokenizer is None:
         tokenizer = load_qwen_tokenizer(cfg.tokenizer_name)
 
-    # Build frozen reference policy when KL penalty is active.
+    # Track reference checkpoint path for deterministic KL resume.
+    saved_ref_ckpt_path = (
+        str(resume_payload.get("ref_ckpt_path") or "") if resume_payload is not None else ""
+    )
+    ref_ckpt_path = str(args.ckpt) if args.ckpt else saved_ref_ckpt_path
+
+    # Build frozen FP32 reference policy when KL penalty is active.
     ref_model: Optional[nn.Module] = None
     ref_device = torch.device("cpu") if args.ref_on_cpu else device
-    ref_dtype = torch.float32 if ref_device.type == "cpu" else amp_dtype
     if args.kl_coef > 0.0:
-        # If resuming, prefer initial --ckpt weights as reference if provided; else current weights.
-        if resume_payload is not None and args.ckpt:
-            init_payload = torch.load(Path(args.ckpt), map_location="cpu", weights_only=False)
+        if resume_payload is not None:
+            if not ref_ckpt_path:
+                raise ValueError(
+                    "Cannot resume GRPO with kl_coef > 0 without a reference checkpoint: "
+                    "pass --ckpt <initial_sft_ckpt> or resume from a checkpoint with saved "
+                    "'ref_ckpt_path'."
+                )
+            ref_ckpt_p = Path(ref_ckpt_path)
+            if not ref_ckpt_p.is_file():
+                raise FileNotFoundError(
+                    f"Reference checkpoint {ref_ckpt_path!r} required for kl_coef={args.kl_coef} "
+                    f"does not exist."
+                )
+            init_payload = torch.load(ref_ckpt_p, map_location="cpu", weights_only=False)
             ref_cfg = ModelConfig.from_dict(init_payload["config"])
             ref_cfg.sdpa_backend = args.sdpa_backend
             ref_cfg.use_fused_ops = not args.no_fused_ops
@@ -1257,16 +1611,16 @@ def train_grpo(
             if share_engram_resume:
                 em = ref_model.engram_table
                 ref_model.engram_table = None
-                ref_model.to(device=ref_device, dtype=ref_dtype)
+                ref_model.to(device=ref_device, dtype=torch.float32)
                 ref_model.engram_table = em
             else:
-                ref_model.to(device=ref_device, dtype=ref_dtype)
+                ref_model.to(device=ref_device, dtype=torch.float32)
         else:
             ref_model = build_frozen_ref_model(
                 model,
                 cfg,
                 device=ref_device,
-                ref_dtype=ref_dtype,
+                ref_dtype=torch.float32,
                 share_engram=(args.engram_lr_mult == 0.0 and ref_device == device),
             )
 
@@ -1292,13 +1646,17 @@ def train_grpo(
     start_step = 0
     tokens_seen = 0
     if resume_payload is not None:
-        opt_status = load_optimizer_state_compat(
-            optimizer,
-            resume_payload["optimizer_state_dict"],
-            unwrap_model(model),
-            saved_model_sd=resume_payload.get("model_state_dict"),
-        )
-        if scaler.is_enabled() and "scaler_state_dict" in resume_payload:
+        saved_opt_sd = resume_payload.get("optimizer_state_dict")
+        if saved_opt_sd is not None:
+            opt_status = load_optimizer_state_compat(
+                optimizer,
+                saved_opt_sd,
+                unwrap_model(model),
+                saved_model_sd=resume_payload.get("model_state_dict"),
+            )
+        else:
+            opt_status = "fresh (no optimizer_state_dict in checkpoint)"
+        if scaler.is_enabled() and resume_payload.get("scaler_state_dict") is not None:
             scaler.load_state_dict(resume_payload["scaler_state_dict"])
         start_step = int(resume_payload.get("step", 0))
         tokens_seen = int(resume_payload.get("tokens_seen", 0))
@@ -1331,6 +1689,8 @@ def train_grpo(
         use_curriculum=use_curriculum,
         seed=args.seed + start_step,
     )
+    if resume_payload is not None and resume_payload.get("pool_rng_state") is not None:
+        pool.rng.setstate(resume_payload["pool_rng_state"])
 
     # Fixed held-out synthetic eval set (distinct seed so it never overlaps train prompts)
     eval_pool = VerifiablePromptPool(
@@ -1367,6 +1727,17 @@ def train_grpo(
 
     rollout_gen = torch.Generator(device=device)
     rollout_gen.manual_seed(args.seed + 10_000 + start_step)
+    if resume_payload is not None:
+        saved_rg_state = resume_payload.get("rollout_gen_state")
+        if isinstance(saved_rg_state, torch.Tensor):
+            saved_rg_state = saved_rg_state.to(device="cpu", dtype=torch.uint8)
+            if saved_rg_state.numel() == rollout_gen.get_state().numel():
+                rollout_gen.set_state(saved_rg_state)
+
+    keep_decay_ckpts = bool(getattr(args, "keep_decay_ckpts", False))
+    decay_start_step = (
+        max(1, total_steps - decay_steps) if args.lr_schedule == "wsd" else total_steps + 1
+    )
 
     reward_history: list[float] = []
     loss_history: list[float] = []
@@ -1401,8 +1772,11 @@ def train_grpo(
             else None
         )
 
-        # 1-2. DAPO dynamic sampling: sample prompts, generate G rollouts, score & filter zero-var groups
-        def _gen_fn(batch_prompts: list[GRPOPrompt]) -> tuple[list[list[int]], list[list[list[int]]]]:
+        # 1-2. DAPO dynamic sampling: sample prompts, generate G rollouts (+ exact old_logprobs),
+        #      score & filter zero-var / all-0 / all-1 groups.
+        def _gen_fn(
+            batch_prompts: list[GRPOPrompt],
+        ) -> tuple[list[list[int]], list[list[list[int]]], list[list[torch.Tensor]]]:
             return generate_grouped_rollouts(
                 model,
                 tokenizer,
@@ -1417,7 +1791,8 @@ def train_grpo(
                 device=device,
                 autocast_ctx=autocast_ctx,
                 generator=rollout_gen,
-            )
+                return_logprobs=True,
+            )  # type: ignore[return-value]
 
         def _score_fn(pr: GRPOPrompt, comp_ids: list[int]) -> RewardBreakdown:
             text = tokenizer.decode(comp_ids, skip_special_tokens=False)
@@ -1448,7 +1823,10 @@ def train_grpo(
             score_fn=_score_fn,
         )
         effective_groups_list = dyn["effective_groups"]
+        effective_old_lps = dyn.get("effective_group_old_logprobs")
         zero_var_skipped = int(dyn["zero_var_skipped"])
+        discarded_groups = int(dyn.get("discarded_groups", zero_var_skipped))
+        total_resample_attempts = int(dyn.get("total_resample_attempts", 0))
         n_effective_groups = len(effective_groups_list)
         all_rewards = dyn["all_rewards"]
         n_correct = int(dyn["n_correct"])
@@ -1457,16 +1835,28 @@ def train_grpo(
         n_unclosed = int(dyn["n_unclosed"])
         step_comp_tokens = int(dyn["total_comp_tokens"])
 
-        rollout_items: list[tuple[list[int], list[int], float, RewardBreakdown]] = []
-        for _, p_ids, comps, group_rbs, group_rewards in effective_groups_list:
+        rollout_items: list[
+            tuple[list[int], list[int], float, RewardBreakdown, Optional[torch.Tensor]]
+        ] = []
+        for g_i, (_, p_ids, comps, group_rbs, group_rewards) in enumerate(effective_groups_list):
             advs = compute_group_advantages(
                 group_rewards,
                 adv_norm=adv_norm,
                 adv_clip=args.adv_clip,
             )
-            for comp_ids, adv, rb in zip(comps, advs, group_rbs):
+            g_old_lps = (
+                effective_old_lps[g_i]
+                if (effective_old_lps is not None and g_i < len(effective_old_lps))
+                else None
+            )
+            for c_i, (comp_ids, adv, rb) in enumerate(zip(comps, advs, group_rbs)):
                 if comp_ids:
-                    rollout_items.append((p_ids, comp_ids, adv, rb))
+                    pre_old_lp = (
+                        g_old_lps[c_i]
+                        if (g_old_lps is not None and c_i < len(g_old_lps))
+                        else None
+                    )
+                    rollout_items.append((p_ids, comp_ids, adv, rb, pre_old_lp))
 
         tokens_seen += step_comp_tokens
         mean_reward = sum(all_rewards) / max(1, len(all_rewards))
@@ -1474,36 +1864,62 @@ def train_grpo(
         zero_var_skipped_history.append(zero_var_skipped)
         effective_groups_history.append(n_effective_groups)
 
-        # 3. Precompute old_logprobs & ref_logprobs (no_grad) before PPO/GRPO update epochs
+        # 3. Reuse sampling-captured old_logprobs (with batched fallback if absent) &
+        #    compute batched ref_logprobs when KL penalty is active.
         model.eval()
-        cached_rollouts: list[tuple[list[int], list[int], float, torch.Tensor, Optional[torch.Tensor]]] = []
+        cached_rollouts: list[
+            tuple[list[int], list[int], float, torch.Tensor, Optional[torch.Tensor]]
+        ] = []
         with torch.no_grad():
-            for p_ids, comp_ids, adv, _ in rollout_items:
-                old_lp = compute_completion_logprobs(
-                    model,
-                    p_ids,
-                    comp_ids,
-                    num_loops=step_num_loops,
-                    device=device,
-                    autocast_ctx=autocast_ctx,
-                    logprob_chunk_size=args.logprob_chunk_size,
-                ).detach()
-                ref_lp: Optional[torch.Tensor] = None
-                if ref_model is not None and args.kl_coef > 0.0:
-                    ref_ac = (
-                        (lambda: torch.amp.autocast(device_type="cuda", dtype=ref_dtype))
-                        if (ref_device.type == "cuda" and ref_dtype in (torch.bfloat16, torch.float16))
-                        else nullcontext
+            old_lp_list: list[Optional[torch.Tensor]] = [
+                (
+                    pre_lp.to(device=device, dtype=torch.float32).detach()
+                    if (pre_lp is not None and pre_lp.numel() == len(comp_ids))
+                    else None
+                )
+                for _, comp_ids, _, _, pre_lp in rollout_items
+            ]
+            missing_old_idx = [i for i, lp in enumerate(old_lp_list) if lp is None]
+            if missing_old_idx:
+                for start in range(0, len(missing_old_idx), rollout_micro_batch):
+                    idxs = missing_old_idx[start : start + rollout_micro_batch]
+                    batch_lps = compute_completion_logprobs_batch(
+                        model,
+                        [rollout_items[i][0] for i in idxs],
+                        [rollout_items[i][1] for i in idxs],
+                        num_loops=step_num_loops,
+                        device=device,
+                        autocast_ctx=autocast_ctx,
+                        logprob_chunk_size=args.logprob_chunk_size,
                     )
-                    ref_lp = compute_completion_logprobs(
+                    for i, lp in zip(idxs, batch_lps):
+                        old_lp_list[i] = lp.detach()
+
+            ref_lp_list: list[Optional[torch.Tensor]] = [None] * len(rollout_items)
+            if ref_model is not None and args.kl_coef > 0.0 and rollout_items:
+                ref_ac = (
+                    (lambda: torch.amp.autocast(device_type="cuda", dtype=amp_dtype))
+                    if (ref_device.type == "cuda" and use_amp)
+                    else nullcontext
+                )
+                for start in range(0, len(rollout_items), rollout_micro_batch):
+                    chunk_items = rollout_items[start : start + rollout_micro_batch]
+                    batch_ref_lps = compute_completion_logprobs_batch(
                         ref_model,
-                        p_ids,
-                        comp_ids,
+                        [it[0] for it in chunk_items],
+                        [it[1] for it in chunk_items],
                         num_loops=step_num_loops,
                         device=ref_device,
                         autocast_ctx=ref_ac,
                         logprob_chunk_size=args.logprob_chunk_size,
-                    ).to(device=device).detach()
+                    )
+                    for offset, rlp in enumerate(batch_ref_lps):
+                        ref_lp_list[start + offset] = rlp.to(device=device).detach()
+
+            for (p_ids, comp_ids, adv, _, _), old_lp, ref_lp in zip(
+                rollout_items, old_lp_list, ref_lp_list
+            ):
+                assert old_lp is not None
                 cached_rollouts.append((p_ids, comp_ids, adv, old_lp, ref_lp))
 
         # 4. Clipped DAPO / Dr. GRPO policy updates (microbatched logprob accumulation)
@@ -1567,6 +1983,13 @@ def train_grpo(
 
         if step_did_opt:
             opt_step += 1
+        elif n_effective_groups == 0:
+            print(
+                f"[grpo-skip] step={step} 0/{args.prompts_per_step} effective groups after "
+                f"{total_resample_attempts} resample(s) ({discarded_groups} discarded); "
+                f"skipping optimizer step (zero advantage)",
+                flush=True,
+            )
 
         if n_updates > 0:
             step_loss_val /= n_updates
@@ -1594,6 +2017,8 @@ def train_grpo(
                 "active_rollouts": len(cached_rollouts),
                 "effective_groups": n_effective_groups,
                 "zero_var_skipped": zero_var_skipped,
+                "discarded_groups": discarded_groups,
+                "total_resample_attempts": total_resample_attempts,
                 "num_loops": step_num_loops if step_num_loops is not None else 1,
                 "lr": cur_lr,
                 "sec": round(dt, 2),
@@ -1650,12 +2075,20 @@ def train_grpo(
                 None,
                 param_counts,
                 scaler=scaler,
-                extra_meta={"loop_range": {"min": loop_min, "max": loop_max}, "stage": "grpo", "opt_step": opt_step},
+                extra_meta={
+                    "loop_range": {"min": loop_min, "max": loop_max},
+                    "stage": "grpo",
+                    "opt_step": opt_step,
+                    "ref_ckpt_path": ref_ckpt_path,
+                    "rollout_gen_state": rollout_gen.get_state().cpu(),
+                    "pool_rng_state": pool.rng.getstate(),
+                },
             )
             link_or_copy_checkpoint(step_ckpt, latest_ckpt)
             if args.backup_dir or args.backup_url:
                 backup_checkpoint(latest_ckpt, backup_dir=args.backup_dir, backup_url=args.backup_url)
-            rotate_step_checkpoints(out_dir, args.keep_last_ckpts)
+            if not (keep_decay_ckpts and step >= decay_start_step):
+                rotate_step_checkpoints(out_dir, args.keep_last_ckpts)
 
     final_ckpt = out_dir / "ckpt_final.pt"
     if total_steps > start_step or not final_ckpt.exists():
@@ -1671,7 +2104,14 @@ def train_grpo(
             scaler=scaler,
             backup_dir=args.backup_dir,
             backup_url=args.backup_url,
-            extra_meta={"loop_range": {"min": loop_min, "max": loop_max}, "stage": "grpo", "opt_step": opt_step},
+            extra_meta={
+                "loop_range": {"min": loop_min, "max": loop_max},
+                "stage": "grpo",
+                "opt_step": opt_step,
+                "ref_ckpt_path": ref_ckpt_path,
+                "rollout_gen_state": rollout_gen.get_state().cpu(),
+                "pool_rng_state": pool.rng.getstate(),
+            },
         )
         link_or_copy_checkpoint(final_ckpt, out_dir / "ckpt_latest.pt")
 

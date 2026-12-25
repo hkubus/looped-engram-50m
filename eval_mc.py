@@ -1,4 +1,4 @@
-"""Fast 0-shot public multiple-choice evaluator (HellaSwag, PIQA, ARC-Easy, WinoGrande).
+"""Fast 0-shot public multiple-choice evaluator (HellaSwag, PIQA, ARC-Easy, ARC-Challenge, WinoGrande).
 
 Reports both standard `acc` (sum log-prob) and `acc_norm` (character-length normalized
 log-prob, matching lm-evaluation-harness). Supports `--num-loops` override (e.g. R=2, 4, 6)
@@ -47,6 +47,8 @@ def load_mc_task_from_bundle(
     if task == "arc_easy":
         # Prefer test split (matching HF evaluation) if present, else validation split.
         candidates = ["arc_easy_test.jsonl", "arc_easy.jsonl"]
+    elif task == "arc_challenge":
+        candidates = ["arc_challenge_test.jsonl", "arc_challenge.jsonl"]
 
     jsonl_path: Optional[Path] = None
     for name in candidates:
@@ -127,8 +129,9 @@ def load_mc_task(
             if limit and len(items) >= limit:
                 break
 
-    elif task == "arc_easy":
-        ds = load_dataset("allenai/ai2_arc", "ARC-Easy", split="test")
+    elif task in ("arc_easy", "arc_challenge"):
+        subset = "ARC-Easy" if task == "arc_easy" else "ARC-Challenge"
+        ds = load_dataset("allenai/ai2_arc", subset, split="test")
         for row in ds:
             ctx = f"Question: {row['question']}\nAnswer:"
             labels = row["choices"]["label"]
@@ -168,7 +171,9 @@ def load_mc_task(
             if limit and len(items) >= limit:
                 break
     else:
-        raise ValueError(f"Unknown task {task!r}. Expected: hellaswag, piqa, arc_easy, winogrande")
+        raise ValueError(
+            f"Unknown task {task!r}. Expected: hellaswag, piqa, arc_easy, arc_challenge, winogrande"
+        )
 
     return items
 
@@ -250,17 +255,23 @@ def _score_hidden_chunks(
     lm_weight: torch.Tensor,
     autocast_ctx,
     chunk_size: int = 512,
+    lm_bias: Optional[torch.Tensor] = None,
 ) -> torch.Tensor:
     """Compute exact fp32 log-probs for completion hidden states only (skips context LM head)."""
     M = comp_h.shape[0]
     if M == 0:
         return torch.empty((0,), dtype=torch.float32, device=comp_h.device)
     cs = max(1, int(chunk_size))
+    bias = (
+        lm_bias.to(dtype=comp_h.dtype, device=comp_h.device)
+        if lm_bias is not None and (lm_bias.dtype != comp_h.dtype or lm_bias.device != comp_h.device)
+        else lm_bias
+    )
     out_lp = torch.empty((M,), dtype=torch.float32, device=comp_h.device)
     for start in range(0, M, cs):
         end = min(start + cs, M)
         with autocast_ctx():
-            logits = F.linear(comp_h[start:end], lm_weight)
+            logits = F.linear(comp_h[start:end], lm_weight, bias)
         log_probs = F.log_softmax(logits.float(), dim=-1)
         out_lp[start:end] = log_probs.gather(-1, comp_tgts[start:end].unsqueeze(-1)).squeeze(-1)
     return out_lp
@@ -272,8 +283,36 @@ def _completion_char_len(completion: str) -> int:
     return max(1, len(stripped))
 
 
-def _format_chatml_context(context: str) -> str:
-    """Wrap raw MC context in ChatML user/assistant prompt for diagnostic eval."""
+def _format_chatml_context(context: str, tokenizer=None) -> str:
+    """Wrap raw MC context in a chat user/assistant prompt for diagnostic eval.
+
+    When `tokenizer` exposes a chat template (e.g. HF models like Qwen3.5 or Gemma-3),
+    formats via `tokenizer.apply_chat_template(..., add_generation_prompt=True,
+    enable_thinking=False)` with a safe TypeError fallback when `enable_thinking` is
+    unsupported, avoiding raw ChatML that leaves Qwen3.5 expecting `<think>\\n`.
+    """
+    apply_fn = getattr(tokenizer, "apply_chat_template", None) if tokenizer is not None else None
+    has_template = getattr(tokenizer, "chat_template", None) if tokenizer is not None else None
+    if callable(apply_fn) and (has_template or not hasattr(tokenizer, "chat_template")):
+        messages = [{"role": "user", "content": context}]
+        try:
+            return apply_fn(
+                messages,
+                tokenize=False,
+                add_generation_prompt=True,
+                enable_thinking=False,
+            )
+        except TypeError:
+            try:
+                return apply_fn(
+                    messages,
+                    tokenize=False,
+                    add_generation_prompt=True,
+                )
+            except Exception:
+                pass
+        except Exception:
+            pass
     return f"<|im_start|>user\n{context}<|im_end|>\n<|im_start|>assistant\n"
 
 
@@ -305,7 +344,7 @@ def score_completion(
     chatml: bool = False,
 ) -> tuple[float, float]:
     """Return (sum_logprob, char_normalized_logprob) for completion given context."""
-    eff_context = _format_chatml_context(context) if chatml else context
+    eff_context = _format_chatml_context(context, tokenizer=tokenizer) if chatml else context
     eff_completion = (
         completion[1:] if (chatml and completion.startswith(" ")) else completion
     )
@@ -319,6 +358,7 @@ def score_completion(
 
     tok_emb = getattr(model, "tok_emb", None)
     if tok_emb is not None:
+        lm_bias = getattr(model, "vocab_bias", None)
         with autocast_ctx():
             out = model(
                 inp,
@@ -327,7 +367,9 @@ def score_completion(
                 return_final_hidden=True,
             )
         comp_h = out.final_hidden[0, lo:]
-        token_lp = _score_hidden_chunks(comp_h, target_slice, tok_emb.weight, autocast_ctx)
+        token_lp = _score_hidden_chunks(
+            comp_h, target_slice, tok_emb.weight, autocast_ctx, lm_bias=lm_bias
+        )
     else:
         logits = _forward_logits(model, inp, num_loops, autocast_ctx)[0]  # (T, V)
         log_probs = F.log_softmax(logits[lo:].float(), dim=-1)
@@ -368,13 +410,21 @@ def evaluate_task(
             comp_char_len = _completion_char_len(suffix)
             eff_suffix = suffix[1:] if (chatml and suffix.startswith(" ")) else suffix
             for choice_idx, opt in enumerate(item.choices):
-                wg_ctx = _format_chatml_context(prefix + opt) if chatml else (prefix + opt)
+                wg_ctx = (
+                    _format_chatml_context(prefix + opt, tokenizer=tokenizer)
+                    if chatml
+                    else (prefix + opt)
+                )
                 tok = _tokenize_completion(tokenizer, wg_ctx, eff_suffix, max_seq_len)
                 if tok is not None:
                     inp_ids, tgt_slice, lo = tok
                     entries.append((item_idx, choice_idx, inp_ids, tgt_slice, lo, comp_char_len))
         else:
-            eff_ctx = _format_chatml_context(item.context) if chatml else item.context
+            eff_ctx = (
+                _format_chatml_context(item.context, tokenizer=tokenizer)
+                if chatml
+                else item.context
+            )
             ctx_ids = tokenizer.encode(eff_ctx, add_special_tokens=False)
             ctx_ids = _prepend_bos_if_needed(ctx_ids, _should_prepend_bos(tokenizer))
             for choice_idx, choice in enumerate(item.choices):
@@ -402,6 +452,7 @@ def evaluate_task(
     eff_bs = max(1, int(batch_size))
     eff_max_toks = max(1, int(max_tokens_per_batch))
     tok_emb = getattr(model, "tok_emb", None)
+    lm_bias = getattr(model, "vocab_bias", None) if tok_emb is not None else None
     use_cuda = device.type == "cuda"
 
     idx = 0
@@ -452,7 +503,12 @@ def evaluate_task(
                 dim=0,
             )
             all_lp = _score_hidden_chunks(
-                comp_h, tgts_dev, tok_emb.weight, autocast_ctx, chunk_size=lm_head_chunk_size
+                comp_h,
+                tgts_dev,
+                tok_emb.weight,
+                autocast_ctx,
+                chunk_size=lm_head_chunk_size,
+                lm_bias=lm_bias,
             )
         else:
             logits_b = _forward_logits(model, inp_dev, num_loops, autocast_ctx)
@@ -573,7 +629,7 @@ def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
         "--tasks",
         type=str,
         default="hellaswag,piqa,arc_easy,winogrande",
-        help="Comma-separated list of tasks",
+        help="Comma-separated list of tasks (supported: hellaswag, piqa, arc_easy, arc_challenge, winogrande)",
     )
     p.add_argument(
         "--bundle-dir",

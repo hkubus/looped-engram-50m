@@ -1382,6 +1382,10 @@ def analyze_think_format(eval_task: str, response: str) -> tuple[bool, bool, str
     if len(opens) != 1 or len(closes) != 1:
         # Multiple nested/reopened think blocks are messy
         return False, False, text[opens[0].end() : closes[0].start()].strip()
+    if opens[0].start() != len(text) - len(text.lstrip()):
+        # Require <think> to open at the start of the response so pre-<think> CoT
+        # cannot earn full format_bonus with tiny think_tokens and bypass length_penalty.
+        return False, False, text[opens[0].end() : closes[0].start()].strip()
 
     think_inner = text[opens[0].end() : closes[0].start()].strip()
     if len(think_inner) < 4:
@@ -1548,6 +1552,7 @@ def compute_math_partial_credit(
     require_multi_prompt = len(prompt_nums) >= 2
     seen_valid: set[tuple[tuple[str, ...], tuple[float, ...], float]] = set()
     seen_operand_sets: set[tuple[float, ...]] = set()
+    seen_source_sets: set[frozenset[int]] = set()
     n_wrong = 0
     n_irrelevant = 0
 
@@ -1618,6 +1623,22 @@ def compute_math_partial_credit(
             if len(nums) == 2 and abs(nums[0] - nums[1]) < 1e-9:
                 n_irrelevant += 1
                 continue
+            # Close operand-chaining loophole (e.g. `a + b = c; c + b = d`):
+            # every operand in the equation must contribute at least one source prompt number
+            # not already contained in the other operands' provenance.
+            redundant_chain = False
+            for op_i, src_i in enumerate(operand_sources):
+                assert src_i is not None
+                other_srcs: set[int] = set()
+                for op_j, src_j in enumerate(operand_sources):
+                    if op_j != op_i and src_j is not None:
+                        other_srcs.update(src_j)
+                if src_i.issubset(other_srcs):
+                    redundant_chain = True
+                    break
+            if redundant_chain:
+                n_irrelevant += 1
+                continue
             rhs_sources = frozenset(union_srcs)
         else:
             # Single-number prompt: require >= 1 grounded operand and disallow chaining
@@ -1628,17 +1649,18 @@ def compute_math_partial_credit(
                 continue
             rhs_sources = frozenset({0})
 
-        # Disallow reusing the same unordered operand pair across multiple ops/equations
-        # (blocks `17 + 9 = 26; 17 - 9 = 8` spam)
+        # Disallow reusing the same unordered operand pair or the same prompt-source signature
+        # across multiple ops/equations (blocks `17 + 9 = 26; 17 - 9 = 8` and `a + b = c; c + b = d`).
         operand_key = tuple(sorted(round(x, 6) for x in nums))
         canon = (tuple(ops), operand_key, round(rhs, 6))
         if canon in seen_valid:
             continue
-        if operand_key in seen_operand_sets:
+        if operand_key in seen_operand_sets or rhs_sources in seen_source_sets:
             n_irrelevant += 1
             continue
 
         seen_operand_sets.add(operand_key)
+        seen_source_sets.add(rhs_sources)
         seen_valid.add(canon)
         if _find_known_sources(rhs, known_entries) is None:
             known_entries.append((rhs, rhs_sources))
@@ -1668,7 +1690,7 @@ def score_grpo_response(
     max_think_tokens: int = 1024,
     max_length_penalty: float = 0.15,
     loop_penalty_value: float = -0.5,
-    max_partial_credit: float = 0.15,
+    max_partial_credit: float = 0.0,
 ) -> RewardBreakdown:
     """Compute programmatic GRPO reward with format, adaptive-length, partial-credit, and anti-loop shaping.
 

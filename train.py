@@ -695,11 +695,22 @@ def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
     p.add_argument("--engram-lr-mult", type=float, default=5.0)
     p.add_argument("--engram-wd", type=float, default=0.0)
     p.add_argument("--engram-dropout", type=float, default=0.1)
+    p.add_argument(
+        "--engram-sparse-adamw",
+        action="store_true",
+        help="Use RowSparseAdamW for engram_table.* parameters (updates active rows only)",
+    )
+    p.add_argument(
+        "--z-loss-weight",
+        type=float,
+        default=None,
+        help="Optional logit z-loss weight override (default: keep preset config value)",
+    )
     p.add_argument("--grad-clip", type=float, default=1.0)
     p.add_argument(
         "--check-finite-grads",
         action="store_true",
-        help="Check grad_norm finiteness on every step (adds a host sync; default checks on log/save steps only)",
+        help="Deprecated compatibility flag (non-finite grad_norm checks now run on every step)",
     )
     p.add_argument("--warmup-frac", type=float, default=0.05)
     p.add_argument("--decay-frac", type=float, default=0.15)
@@ -826,6 +837,20 @@ def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
     return p.parse_args(argv)
 
 
+def _compute_grad_norm(params: list[nn.Parameter], device: torch.device) -> torch.Tensor:
+    """Compute total L2 gradient norm over a parameter list without host syncs."""
+    dense_grads = [p.grad for p in params if p.grad is not None and not p.grad.is_sparse]
+    sparse_grads = [p.grad for p in params if p.grad is not None and p.grad.is_sparse]
+    parts: list[torch.Tensor] = []
+    if dense_grads:
+        parts.extend(n.float() for n in torch._foreach_norm(dense_grads, 2.0))
+    for g in sparse_grads:
+        parts.append(g.coalesce().values().float().norm(2))
+    if not parts:
+        return torch.zeros((), dtype=torch.float32, device=device)
+    return torch.linalg.vector_norm(torch.stack(parts))
+
+
 def train(args: argparse.Namespace) -> dict:
     if args.seq_len <= 0 or args.batch_size <= 0 or args.grad_accum <= 0:
         raise ValueError(
@@ -839,6 +864,9 @@ def train(args: argparse.Namespace) -> dict:
         raise ValueError(f"min_lr_ratio must be in [0, 1], got {args.min_lr_ratio}")
     if not (0.0 <= args.seq_warmup_frac <= 1.0):
         raise ValueError(f"seq_warmup_frac must be in [0, 1], got {args.seq_warmup_frac}")
+    z_loss_override = getattr(args, "z_loss_weight", None)
+    if z_loss_override is not None and (not math.isfinite(float(z_loss_override)) or float(z_loss_override) < 0.0):
+        raise ValueError(f"z_loss_weight must be finite and >= 0, got {z_loss_override}")
 
     set_seed(args.seed)
 
@@ -876,6 +904,8 @@ def train(args: argparse.Namespace) -> dict:
     }
     if args.num_loops > 0:
         overrides["default_num_loops"] = args.num_loops
+    if z_loss_override is not None:
+        overrides["z_loss_weight"] = float(z_loss_override)
     if args.small_engram_for_test:
         overrides["engram_2gram_primes"] = (1009, 1013, 1019, 1021)
         overrides["engram_3gram_primes"] = (2003, 2011, 2017, 2027)
@@ -891,6 +921,8 @@ def train(args: argparse.Namespace) -> dict:
         cfg.ce_backend = args.ce_backend
         cfg.sdpa_backend = args.sdpa_backend
         cfg.use_fused_ops = not args.no_fused_ops
+        if z_loss_override is not None:
+            cfg.z_loss_weight = float(z_loss_override)
     else:
         cfg = get_preset_config(args.variant, **overrides)
 
@@ -953,6 +985,7 @@ def train(args: argparse.Namespace) -> dict:
         muon_momentum=args.muon_momentum,
         use_fused_adamw=use_cuda,
         compile_muon_ns=args.compile_optimizer,
+        engram_sparse_adamw=bool(getattr(args, "engram_sparse_adamw", False)),
     )
 
     start_step = 0
@@ -1102,6 +1135,19 @@ def train(args: argparse.Namespace) -> dict:
     def _get_data_state() -> Optional[dict[str, Any]]:
         return prefetcher.state_dict()
 
+    backbone_clip_params: list[nn.Parameter] = []
+    engram_clip_params: list[nn.Parameter] = []
+    for raw_name, p in unwrap_model(model).named_parameters():
+        if not p.requires_grad:
+            continue
+        clean_name = raw_name
+        while clean_name.startswith(("_orig_mod.", "module.")):
+            clean_name = clean_name.split(".", 1)[1]
+        if clean_name.startswith("engram_table."):
+            engram_clip_params.append(p)
+        else:
+            backbone_clip_params.append(p)
+
     model.train()
     t_log = time.perf_counter()
     tokens_since_log = 0
@@ -1205,10 +1251,23 @@ def train(args: argparse.Namespace) -> dict:
                 accum_final_loss.add_(final_t.detach().float(), alpha=inv_grad_accum)
 
             grad_norm_t: Optional[torch.Tensor] = None
+            engram_grad_norm_t: Optional[torch.Tensor] = None
             if args.grad_clip > 0:
                 if scaler.is_enabled():
                     scaler.unscale_(optimizer)
-                grad_norm_t = torch.nn.utils.clip_grad_norm_(model.parameters(), args.grad_clip)
+                if backbone_clip_params:
+                    grad_norm_t = torch.nn.utils.clip_grad_norm_(
+                        backbone_clip_params, args.grad_clip
+                    )
+                if engram_clip_params:
+                    engram_grad_norm_t = torch.nn.utils.clip_grad_norm_(
+                        engram_clip_params, args.grad_clip
+                    )
+            elif not scaler.is_enabled():
+                if backbone_clip_params:
+                    grad_norm_t = _compute_grad_norm(backbone_clip_params, device)
+                if engram_clip_params:
+                    engram_grad_norm_t = _compute_grad_norm(engram_clip_params, device)
 
             step_skipped = False
             is_log_step = (
@@ -1217,26 +1276,57 @@ def train(args: argparse.Namespace) -> dict:
                 or step == total_steps
             )
             cached_log_losses: Optional[tuple[float, float]] = None
+            cached_grad_norm: Optional[float] = None
+            cached_engram_grad_norm: Optional[float] = None
             if scaler.is_enabled():
                 scaler.step(optimizer)
                 scaler.update()
             else:
-                should_check_finite = (
-                    bool(getattr(args, "check_finite_grads", False))
-                    or is_log_step
-                    or (args.save_every > 0 and step % args.save_every == 0)
-                )
-                if should_check_finite and grad_norm_t is not None:
+                if grad_norm_t is not None or engram_grad_norm_t is not None:
                     if is_log_step:
                         # Fuse grad_norm finiteness check and loss readout into a single
-                        # device-to-host sync so optimizer.step() can overlap with logging.
-                        l_v, f_v, gn_v = torch.stack(
-                            (accum_loss, accum_final_loss, grad_norm_t.detach().float())
-                        ).tolist()
-                        cached_log_losses = (float(l_v), float(f_v))
-                        is_finite_grad = math.isfinite(float(gn_v))
+                        # device-to-host sync so logging and step guarding share one transfer.
+                        if grad_norm_t is not None and engram_grad_norm_t is not None:
+                            l_v, f_v, gn_v, egn_v = torch.stack(
+                                (
+                                    accum_loss,
+                                    accum_final_loss,
+                                    grad_norm_t.detach().float(),
+                                    engram_grad_norm_t.detach().float(),
+                                )
+                            ).tolist()
+                            cached_log_losses = (float(l_v), float(f_v))
+                            cached_grad_norm = float(gn_v)
+                            cached_engram_grad_norm = float(egn_v)
+                            is_finite_grad = math.isfinite(cached_grad_norm) and math.isfinite(
+                                cached_engram_grad_norm
+                            )
+                        elif grad_norm_t is not None:
+                            l_v, f_v, gn_v = torch.stack(
+                                (accum_loss, accum_final_loss, grad_norm_t.detach().float())
+                            ).tolist()
+                            cached_log_losses = (float(l_v), float(f_v))
+                            cached_grad_norm = float(gn_v)
+                            is_finite_grad = math.isfinite(cached_grad_norm)
+                        else:
+                            assert engram_grad_norm_t is not None
+                            l_v, f_v, egn_v = torch.stack(
+                                (accum_loss, accum_final_loss, engram_grad_norm_t.detach().float())
+                            ).tolist()
+                            cached_log_losses = (float(l_v), float(f_v))
+                            cached_engram_grad_norm = float(egn_v)
+                            is_finite_grad = math.isfinite(cached_engram_grad_norm)
                     else:
-                        is_finite_grad = bool(torch.isfinite(grad_norm_t))
+                        if grad_norm_t is not None and engram_grad_norm_t is not None:
+                            finite_t = torch.isfinite(grad_norm_t) & torch.isfinite(
+                                engram_grad_norm_t
+                            )
+                        elif grad_norm_t is not None:
+                            finite_t = torch.isfinite(grad_norm_t)
+                        else:
+                            assert engram_grad_norm_t is not None
+                            finite_t = torch.isfinite(engram_grad_norm_t)
+                        is_finite_grad = bool(finite_t.item())
                     if not is_finite_grad:
                         skipped_steps += 1
                         step_skipped = True
@@ -1294,6 +1384,10 @@ def train(args: argparse.Namespace) -> dict:
                     loss_val, final_loss_val = cached_log_losses
                 else:
                     loss_val, final_loss_val = torch.stack((accum_loss, accum_final_loss)).tolist()
+                if cached_grad_norm is None and grad_norm_t is not None:
+                    cached_grad_norm = float(grad_norm_t.detach().float().item())
+                if cached_engram_grad_norm is None and engram_grad_norm_t is not None:
+                    cached_engram_grad_norm = float(engram_grad_norm_t.detach().float().item())
                 dt = max(1e-6, time.perf_counter() - t_log)
                 tok_s = tokens_since_log / dt
                 cur_lr = optimizer.param_groups[0]["lr"]
@@ -1306,12 +1400,21 @@ def train(args: argparse.Namespace) -> dict:
                     "tok_s": round(tok_s, 1),
                     "skipped_steps": skipped_steps,
                 }
+                if cached_grad_norm is not None:
+                    record["grad_norm"] = round(cached_grad_norm, 4)
+                if cached_engram_grad_norm is not None:
+                    record["engram_grad_norm"] = round(cached_engram_grad_norm, 4)
                 if step_skipped:
                     record["step_skipped"] = True
+                gn_str = ""
+                if cached_grad_norm is not None:
+                    gn_str += f" | gn {cached_grad_norm:.3f}"
+                if cached_engram_grad_norm is not None:
+                    gn_str += f" | eng_gn {cached_engram_grad_norm:.3f}"
                 print(
                     f"step {step:6d}/{total_steps} | tok {tokens_seen:11,d} | "
                     f"loss {loss_val:.4f} (final {final_loss_val:.4f}) | "
-                    f"lr {cur_lr:.2e} | {tok_s:,.0f} tok/s",
+                    f"lr {cur_lr:.2e}{gn_str} | {tok_s:,.0f} tok/s",
                     flush=True,
                 )
                 with metrics_path.open("a", encoding="utf-8") as f:

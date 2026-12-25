@@ -37,6 +37,19 @@ from reasoning_tasks import (
 )
 from tokenizer_utils import load_qwen_tokenizer
 
+try:
+    from eval_mc import _clean_hellaswag
+except ImportError:
+    def _clean_hellaswag(text: str) -> str:
+        text = text.strip()
+        text = text.replace(" [title]", ". ")
+        text = re.sub(r"\[.*?\]", "", text)
+        text = text.replace("  ", " ")
+        return text
+
+
+DEFAULT_EVAL_CACHE_DIR = "data/eval_cache"
+
 
 SFT_PRESETS: dict[str, dict[str, Any]] = {
     "default": {
@@ -477,15 +490,25 @@ def format_mc_replay_row(
         if q and ans:
             prompt = f"Question: {q}\nAnswer:"
             completion = f" {ans}"
-    elif "ctx" in row and "endings" in row and row.get("label") is not None:
-        ctx = _clean_text(row.get("ctx"))
+    elif ("ctx" in row or "ctx_a" in row) and "endings" in row and row.get("label") is not None:
+        activity_label = _clean_text(row.get("activity_label"))
+        ctx_a = _clean_text(row.get("ctx_a"))
+        ctx_b = _clean_text(row.get("ctx_b"))
+        if ctx_a or ctx_b:
+            raw_ctx = f"{ctx_a} {ctx_b.capitalize()}".strip() if ctx_b else ctx_a
+        else:
+            raw_ctx = _clean_text(row.get("ctx"))
+        if raw_ctx and activity_label:
+            ctx = _clean_hellaswag(f"{activity_label}: {raw_ctx}")
+        else:
+            ctx = _clean_hellaswag(raw_ctx) if raw_ctx else ""
         endings = row.get("endings")
         try:
             lbl = int(row["label"])
         except (TypeError, ValueError):
             lbl = -1
         if ctx and isinstance(endings, list) and 0 <= lbl < len(endings):
-            ans = _clean_text(endings[lbl])
+            ans = _clean_hellaswag(_clean_text(endings[lbl]))
             if ans:
                 prompt = ctx
                 completion = f" {ans}"
@@ -1101,8 +1124,9 @@ def build_sft_reasoning_dataset(
     max_pretrain_tokens: int = 512,
     shuffle_buffer_size: int = 2000,
     seed: int = 42,
-    eval_cache_dir: str = "",
+    eval_cache_dir: Optional[str] = None,
     contamination_filter: Optional[ContaminationFilter] = None,
+    disable_contamination_filter: bool = False,
     offline_synth_only: bool = False,
     preset: str = "default",
     use_tiered_synth: Optional[bool] = None,
@@ -1137,14 +1161,22 @@ def build_sft_reasoning_dataset(
     if tokenizer is None:
         tokenizer = load_qwen_tokenizer()
 
-    if contamination_filter is None and eval_cache_dir:
-        contamination_filter = ContaminationFilter()
-        loaded_eval = contamination_filter.load_eval_cache_dir(eval_cache_dir)
-        print(
-            f"[prepare_sft] loaded {loaded_eval:,d} eval prompts from {eval_cache_dir} "
-            f"for zero-contamination filtering",
-            flush=True,
-        )
+    if disable_contamination_filter:
+        contamination_filter = None
+    elif contamination_filter is None:
+        eff_eval_cache_dir = eval_cache_dir
+        if eff_eval_cache_dir is None:
+            eff_eval_cache_dir = (
+                DEFAULT_EVAL_CACHE_DIR if Path(DEFAULT_EVAL_CACHE_DIR).is_dir() else ""
+            )
+        if eff_eval_cache_dir:
+            contamination_filter = ContaminationFilter()
+            loaded_eval = contamination_filter.load_eval_cache_dir(eff_eval_cache_dir)
+            print(
+                f"[prepare_sft] loaded {loaded_eval:,d} eval prompts from {eff_eval_cache_dir} "
+                f"for zero-contamination filtering",
+                flush=True,
+            )
 
     if offline_synth_only:
         target_reasoning = int(total_examples_val)
@@ -1569,8 +1601,16 @@ def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
     p.add_argument(
         "--eval-cache-dir",
         type=str,
-        default="",
-        help="Optional eval_reasoning.py cache dir for strict zero-contamination filtering",
+        default=None,
+        help=(
+            "eval_reasoning.py cache dir for strict zero-contamination filtering "
+            f"(defaults to {DEFAULT_EVAL_CACHE_DIR!r} when that directory exists)"
+        ),
+    )
+    p.add_argument(
+        "--no-contamination-filter",
+        action="store_true",
+        help="Explicitly disable eval-cache contamination filtering",
     )
     p.add_argument(
         "--offline-synth-only",
@@ -1578,6 +1618,12 @@ def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
         help="Generate 100% offline verified synthetic reasoning dataset without HF downloads",
     )
     args = p.parse_args(argv)
+    if args.no_contamination_filter:
+        args.eval_cache_dir = ""
+    elif args.eval_cache_dir is None:
+        args.eval_cache_dir = (
+            DEFAULT_EVAL_CACHE_DIR if Path(DEFAULT_EVAL_CACHE_DIR).is_dir() else ""
+        )
     p_cfg = SFT_PRESETS[args.preset]
     if args.total_examples is None:
         args.total_examples = int(p_cfg["total_examples"])
@@ -1615,6 +1661,7 @@ def main(argv: Optional[list[str]] = None) -> None:
         shuffle_buffer_size=args.shuffle_buffer,
         seed=args.seed,
         eval_cache_dir=args.eval_cache_dir,
+        disable_contamination_filter=args.no_contamination_filter,
         offline_synth_only=args.offline_synth_only,
         preset=args.preset,
         use_tiered_synth=args.use_tiered_synth,

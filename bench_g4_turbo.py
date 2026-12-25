@@ -39,7 +39,11 @@ from fused_ops import (
     fused_swiglu,
     has_triton_fused_ops,
 )
-from losses import chunked_linear_cross_entropy, has_cut_cross_entropy
+from losses import (
+    chunked_linear_cross_entropy,
+    chunked_topk_kd_loss,
+    has_cut_cross_entropy,
+)
 from model import GQAAttention, RotaryEmbedding, SwiGLU, apply_rope, build_model
 from optim import MuonAdamW, build_optimizer
 from train import StaticStepCUDAGraphRunner
@@ -124,14 +128,16 @@ def _flush_l2(device: torch.device, mib: int = 160) -> None:
     torch.cuda.synchronize(device)
 
 
-def verify_cuda_parity(device: torch.device) -> dict[str, Any]:
+def verify_cuda_parity(device: torch.device, variant: str = "looped_engram_50m") -> dict[str, Any]:
     """Verify exact forward + backward gradient parity on CUDA before running benchmarks."""
-    print("\n=== 1. CUDA Numerical Parity Gate ===", flush=True)
+    print(f"\n=== 1. CUDA Numerical Parity Gate ({variant}) ===", flush=True)
     torch.manual_seed(42)
     report: dict[str, Any] = {}
+    cfg_t = get_preset_config(variant)
+    use_vocab_bias = bool(getattr(cfg_t, "vocab_bias", False))
 
     # A. Single-exit Triton Linear-CE vs F.cross_entropy (fp32 and bf16)
-    N, D, V = 2048, 64, 16384
+    N, D, V = 2048, cfg_t.d_emb, 16384
     t = torch.randint(0, V, (N,), device=device)
     t[:64] = -100
 
@@ -141,27 +147,48 @@ def verify_cuda_parity(device: torch.device) -> dict[str, Any]:
     ]:
         x_ref = torch.randn(N, D, device=device, dtype=torch.float32, requires_grad=True)
         w_ref = torch.randn(V, D, device=device, dtype=torch.float32, requires_grad=True)
-        l_ref = F.cross_entropy(F.linear(x_ref, w_ref), t, ignore_index=-100)
+        b_ref = (
+            torch.randn(V, device=device, dtype=torch.float32, requires_grad=True)
+            if use_vocab_bias
+            else None
+        )
+        l_ref = F.cross_entropy(F.linear(x_ref, w_ref, b_ref), t, ignore_index=-100)
         (l_ref * 0.3).backward()
 
         x_tri = x_ref.detach().to(x_dtype).clone().requires_grad_(True)
         w_tri = w_ref.detach().to(w_dtype).clone().requires_grad_(True)
-        l_tri = triton_linear_cross_entropy(x_tri, w_tri, t, ignore_index=-100)
+        b_tri = (
+            b_ref.detach().to(w_dtype).clone().requires_grad_(True)
+            if b_ref is not None
+            else None
+        )
+        l_tri = triton_linear_cross_entropy(x_tri, w_tri, t, ignore_index=-100, bias=b_tri)
         (l_tri * 0.3).backward()
 
         loss_diff = float((l_tri.float() - l_ref.float()).abs().item())
         dx_diff = float((x_tri.grad.float() - x_ref.grad.float()).abs().max().item())
         dw_diff = float((w_tri.grad.float() - w_ref.grad.float()).abs().max().item())
-        ok = (loss_diff <= loss_tol) and (dx_diff <= grad_tol) and (dw_diff <= grad_tol)
+        db_diff = (
+            float((b_tri.grad.float() - b_ref.grad.float()).abs().max().item())
+            if (b_tri is not None and b_ref is not None)
+            else 0.0
+        )
+        ok = (
+            (loss_diff <= loss_tol)
+            and (dx_diff <= grad_tol)
+            and (dw_diff <= grad_tol)
+            and (db_diff <= grad_tol)
+        )
         report[f"triton_ce_{label}"] = {
             "loss_diff": loss_diff,
             "dx_max_diff": dx_diff,
             "dw_max_diff": dw_diff,
+            "db_max_diff": db_diff,
             "pass": ok,
         }
         print(
             f"  triton_ce      [{label:10s}] loss_diff={loss_diff:.2e} "
-            f"dx_max={dx_diff:.2e} dw_max={dw_diff:.2e} -> {'PASS' if ok else 'FAIL'}",
+            f"dx_max={dx_diff:.2e} dw_max={dw_diff:.2e} db_max={db_diff:.2e} -> {'PASS' if ok else 'FAIL'}",
             flush=True,
         )
         if not ok:
@@ -175,14 +202,26 @@ def verify_cuda_parity(device: torch.device) -> dict[str, Any]:
         x1_r = torch.randn(N, D, device=device, dtype=torch.float32, requires_grad=True)
         x2_r = torch.randn(N, D, device=device, dtype=torch.float32, requires_grad=True)
         w_r = torch.randn(V, D, device=device, dtype=torch.float32, requires_grad=True)
-        l1_r = F.cross_entropy(F.linear(x1_r, w_r), t, ignore_index=-100)
-        l2_r = F.cross_entropy(F.linear(x2_r, w_r), t, ignore_index=-100)
+        b_r = (
+            torch.randn(V, device=device, dtype=torch.float32, requires_grad=True)
+            if use_vocab_bias
+            else None
+        )
+        l1_r = F.cross_entropy(F.linear(x1_r, w_r, b_r), t, ignore_index=-100)
+        l2_r = F.cross_entropy(F.linear(x2_r, w_r, b_r), t, ignore_index=-100)
         (0.3 * l1_r + 1.0 * l2_r).backward()
 
         x1_d = x1_r.detach().to(x_dtype).clone().requires_grad_(True)
         x2_d = x2_r.detach().to(x_dtype).clone().requires_grad_(True)
         w_d = w_r.detach().to(w_dtype).clone().requires_grad_(True)
-        l1_d, l2_d = triton_dual_linear_cross_entropy(x1_d, x2_d, w_d, t, ignore_index=-100)
+        b_d = (
+            b_r.detach().to(w_dtype).clone().requires_grad_(True)
+            if b_r is not None
+            else None
+        )
+        l1_d, l2_d = triton_dual_linear_cross_entropy(
+            x1_d, x2_d, w_d, t, ignore_index=-100, bias=b_d
+        )
         (0.3 * l1_d + 1.0 * l2_d).backward()
 
         l_diff = max(
@@ -194,16 +233,27 @@ def verify_cuda_parity(device: torch.device) -> dict[str, Any]:
             float((x2_d.grad.float() - x2_r.grad.float()).abs().max().item()),
         )
         dw_diff = float((w_d.grad.float() - w_r.grad.float()).abs().max().item())
-        ok = (l_diff <= loss_tol) and (dx_diff <= grad_tol) and (dw_diff <= grad_tol)
+        db_diff = (
+            float((b_d.grad.float() - b_r.grad.float()).abs().max().item())
+            if (b_d is not None and b_r is not None)
+            else 0.0
+        )
+        ok = (
+            (l_diff <= loss_tol)
+            and (dx_diff <= grad_tol)
+            and (dw_diff <= grad_tol)
+            and (db_diff <= grad_tol)
+        )
         report[f"triton_dual_ce_{label}"] = {
             "loss_diff": l_diff,
             "dx_max_diff": dx_diff,
             "dw_max_diff": dw_diff,
+            "db_max_diff": db_diff,
             "pass": ok,
         }
         print(
             f"  triton_dual_ce [{label:10s}] loss_diff={l_diff:.2e} "
-            f"dx_max={dx_diff:.2e} dw_max={dw_diff:.2e} -> {'PASS' if ok else 'FAIL'}",
+            f"dx_max={dx_diff:.2e} dw_max={dw_diff:.2e} db_max={db_diff:.2e} -> {'PASS' if ok else 'FAIL'}",
             flush=True,
         )
         if not ok:
@@ -211,15 +261,85 @@ def verify_cuda_parity(device: torch.device) -> dict[str, Any]:
                 f"CUDA Dual Triton CE parity failed for {label}: {report[f'triton_dual_ce_{label}']}"
             )
 
+    # B2. Top-K KD parity (with vocab_bias when variant enables vocab_bias=True)
+    N_kd, V_kd, K_kd = 256, 4096, 32
+    t_kd = torch.randint(0, V_kd, (N_kd,), device=device)
+    t_kd[:16] = -100
+    topk_idx = torch.stack([torch.randperm(V_kd, device=device)[:K_kd] for _ in range(N_kd)], dim=0)
+    topk_logits = torch.randn(N_kd, K_kd, device=device, dtype=torch.float32)
+
+    xk_ref = torch.randn(N_kd, D, device=device, dtype=torch.float32, requires_grad=True)
+    wk_ref = torch.randn(V_kd, D, device=device, dtype=torch.float32, requires_grad=True)
+    bk_ref = (
+        torch.randn(V_kd, device=device, dtype=torch.float32, requires_grad=True)
+        if use_vocab_bias
+        else None
+    )
+    tot_ref, _, _ = chunked_topk_kd_loss(
+        xk_ref,
+        wk_ref,
+        topk_idx,
+        topk_logits,
+        targets=t_kd,
+        temperature=2.0,
+        alpha=0.7,
+        chunk_size=128,
+        backend="chunked",
+        bias=bk_ref,
+    )
+    tot_ref.backward()
+
+    xk_tri = xk_ref.detach().clone().requires_grad_(True)
+    wk_tri = wk_ref.detach().clone().requires_grad_(True)
+    bk_tri = bk_ref.detach().clone().requires_grad_(True) if bk_ref is not None else None
+    tot_tri, _, _ = chunked_topk_kd_loss(
+        xk_tri,
+        wk_tri,
+        topk_idx,
+        topk_logits,
+        targets=t_kd,
+        temperature=2.0,
+        alpha=0.7,
+        chunk_size=128,
+        backend="auto",
+        bias=bk_tri,
+    )
+    tot_tri.backward()
+    kd_loss_diff = float((tot_tri.float() - tot_ref.float()).abs().item())
+    kd_dx_diff = float((xk_tri.grad.float() - xk_ref.grad.float()).abs().max().item())
+    kd_dw_diff = float((wk_tri.grad.float() - wk_ref.grad.float()).abs().max().item())
+    kd_db_diff = (
+        float((bk_tri.grad.float() - bk_ref.grad.float()).abs().max().item())
+        if (bk_tri is not None and bk_ref is not None)
+        else 0.0
+    )
+    ok_kd = (kd_loss_diff <= 1e-4) and (kd_dx_diff <= 1e-4) and (kd_dw_diff <= 1e-4) and (kd_db_diff <= 1e-4)
+    report["topk_kd_fp32"] = {
+        "loss_diff": kd_loss_diff,
+        "dx_max_diff": kd_dx_diff,
+        "dw_max_diff": kd_dw_diff,
+        "db_max_diff": kd_db_diff,
+        "bias": use_vocab_bias,
+        "pass": ok_kd,
+    }
+    print(
+        f"  topk_kd        [{'fp32':10s}] loss_diff={kd_loss_diff:.2e} "
+        f"dx_max={kd_dx_diff:.2e} dw_max={kd_dw_diff:.2e} db_max={kd_db_diff:.2e} -> {'PASS' if ok_kd else 'FAIL'}",
+        flush=True,
+    )
+    if not ok_kd:
+        raise AssertionError(f"CUDA Top-K KD parity failed: {report['topk_kd_fp32']}")
+
     # C. Fused Triton QKV+QK-Norm+RoPE and Fused SwiGLU parity (fp32 + bf16)
-    cfg_t = get_preset_config("looped_engram_50m")
     rope = RotaryEmbedding(cfg_t.head_dim, 256, cfg_t.rope_theta).to(device)
     B_t, T_t = 4, 128
+    qw_shape = (cfg_t.n_heads, cfg_t.head_dim) if cfg_t.per_head_qk_norm else (cfg_t.head_dim,)
+    kw_shape = (cfg_t.n_kv_heads, cfg_t.head_dim) if cfg_t.per_head_qk_norm else (cfg_t.head_dim,)
     for label, dt, tol in [("fp32", torch.float32, 1e-4), ("bf16", torch.bfloat16, 2e-2)]:
         qkv_dim = (cfg_t.n_heads + 2 * cfg_t.n_kv_heads) * cfg_t.head_dim
         qkv_a = torch.randn(B_t, T_t, qkv_dim, device=device, dtype=dt, requires_grad=True)
-        qw_a = torch.randn(cfg_t.head_dim, device=device, dtype=torch.float32, requires_grad=True)
-        kw_a = torch.randn(cfg_t.head_dim, device=device, dtype=torch.float32, requires_grad=True)
+        qw_a = torch.randn(qw_shape, device=device, dtype=torch.float32, requires_grad=True)
+        kw_a = torch.randn(kw_shape, device=device, dtype=torch.float32, requires_grad=True)
         cos, sin = rope(T_t, dt)
 
         q_a, k_a, v_a = fused_qkv_qk_norm_rope(
@@ -236,16 +356,12 @@ def verify_cuda_parity(device: torch.device) -> dict[str, Any]:
         q_dim = cfg_t.n_heads * cfg_t.head_dim
         kv_dim = cfg_t.n_kv_heads * cfg_t.head_dim
         qr, kr, vr = qkv_b.split((q_dim, kv_dim, kv_dim), dim=-1)
-        q_b = apply_rope(
-            F.rms_norm(qr.view(B_t, T_t, cfg_t.n_heads, cfg_t.head_dim), (cfg_t.head_dim,), qw_b, cfg_t.norm_eps),
-            cos.float(),
-            sin.float(),
-        )
-        k_b = apply_rope(
-            F.rms_norm(kr.view(B_t, T_t, cfg_t.n_kv_heads, cfg_t.head_dim), (cfg_t.head_dim,), kw_b, cfg_t.norm_eps),
-            cos.float(),
-            sin.float(),
-        )
+        qr_v = qr.view(B_t, T_t, cfg_t.n_heads, cfg_t.head_dim)
+        kr_v = kr.view(B_t, T_t, cfg_t.n_kv_heads, cfg_t.head_dim)
+        q_normed = qr_v * torch.rsqrt(qr_v.pow(2).mean(dim=-1, keepdim=True) + cfg_t.norm_eps) * qw_b
+        k_normed = kr_v * torch.rsqrt(kr_v.pow(2).mean(dim=-1, keepdim=True) + cfg_t.norm_eps) * kw_b
+        q_b = apply_rope(q_normed, cos.float(), sin.float())
+        k_b = apply_rope(k_normed, cos.float(), sin.float())
         v_b = vr.view(B_t, T_t, cfg_t.n_kv_heads, cfg_t.head_dim)
         (q_b * gq.float()).sum().add((k_b * gk.float()).sum()).add((v_b * gv.float()).sum()).backward()
 
@@ -341,8 +457,8 @@ def verify_cuda_parity(device: torch.device) -> dict[str, Any]:
         engram_3gram_primes=(2003, 2011, 2017, 2027),
         ce_chunk_size=128,
     )
-    m_fast = build_model("looped_engram_50m", load_canon_from_tokenizer=False, engram_dropout=0.0, **ov).to(device)
-    m_ref = build_model("looped_engram_50m", load_canon_from_tokenizer=False, engram_dropout=0.0, **ov).to(device)
+    m_fast = build_model(variant, load_canon_from_tokenizer=False, engram_dropout=0.0, **ov).to(device)
+    m_ref = build_model(variant, load_canon_from_tokenizer=False, engram_dropout=0.0, **ov).to(device)
     m_ref.load_state_dict(m_fast.state_dict())
 
     opt_fast = build_optimizer(m_fast, optimizer_name="muon", lr=6e-4, muon_lr=2e-3, use_fused_adamw=True)
@@ -374,18 +490,29 @@ def verify_cuda_parity(device: torch.device) -> dict[str, Any]:
     return report
 
 
-def bench_ce_micro(device: torch.device, N: int = 65536, D: int = 64, V: int = 248320, iters: int = 10) -> list[dict[str, Any]]:
-    """Standalone Linear-CE microbenchmark including single-exit vs dual-exit single-pass Triton CE."""
-    print(f"\n=== 2. Standalone Linear-CE Microbenchmark (N={N:,}, D={D}, V={V:,}, bf16) ===", flush=True)
+def bench_ce_micro(
+    device: torch.device,
+    N: int = 65536,
+    D: int = 64,
+    V: int = 248320,
+    iters: int = 10,
+    use_bias: bool = False,
+) -> list[dict[str, Any]]:
+    """Standalone Linear-CE & Top-K KD microbenchmark including dual-exit single-pass Triton CE."""
+    print(
+        f"\n=== 2. Standalone Linear-CE/KD Microbenchmark (N={N:,}, D={D}, V={V:,}, bias={use_bias}, bf16) ===",
+        flush=True,
+    )
     x1 = torch.randn(N, D, device=device, dtype=torch.bfloat16, requires_grad=True)
     x2 = torch.randn(N, D, device=device, dtype=torch.bfloat16, requires_grad=True)
     w = torch.randn(V, D, device=device, dtype=torch.float32, requires_grad=True)
+    b = torch.randn(V, device=device, dtype=torch.float32, requires_grad=True) if use_bias else None
     t = torch.randint(0, V, (N,), device=device)
 
     rows = []
     # Single-exit backends
     backends: list[tuple[str, int]] = [("triton", 16384)]
-    if has_cut_cross_entropy():
+    if not use_bias and has_cut_cross_entropy():
         backends.append(("cce", 16384))
         backends.append(("cce_torch_compile", 16384))
     backends.append(("chunked", 4096))
@@ -399,7 +526,9 @@ def bench_ce_micro(device: torch.device, N: int = 65536, D: int = 64, V: int = 2
             for _ in range(3):
                 x1.grad = None
                 w.grad = None
-                loss = chunked_linear_cross_entropy(x1, w, t, chunk_size=cs, backend=name)
+                if b is not None:
+                    b.grad = None
+                loss = chunked_linear_cross_entropy(x1, w, t, chunk_size=cs, backend=name, bias=b)
                 loss.backward()
             torch.cuda.synchronize(device)
             torch.cuda.reset_peak_memory_stats(device)
@@ -410,7 +539,9 @@ def bench_ce_micro(device: torch.device, N: int = 65536, D: int = 64, V: int = 2
             for _ in range(iters):
                 x1.grad = None
                 w.grad = None
-                loss = chunked_linear_cross_entropy(x1, w, t, chunk_size=cs, backend=name)
+                if b is not None:
+                    b.grad = None
+                loss = chunked_linear_cross_entropy(x1, w, t, chunk_size=cs, backend=name, bias=b)
                 loss.backward()
             ev_e.record()
             torch.cuda.synchronize(device)
@@ -418,11 +549,11 @@ def bench_ce_micro(device: torch.device, N: int = 65536, D: int = 64, V: int = 2
             ms = ev_s.elapsed_time(ev_e) / iters
             tok_s = N / (ms * 1e-3)
             peak_mib = torch.cuda.max_memory_allocated(device) / (1024**2)
-            row = {"backend": name, "chunk_size": cs, "ms": round(ms, 2), "tok_s": round(tok_s, 1), "peak_mib": round(peak_mib, 1)}
+            row = {"backend": name, "chunk_size": cs, "bias": use_bias, "ms": round(ms, 2), "tok_s": round(tok_s, 1), "peak_mib": round(peak_mib, 1)}
             rows.append(row)
             print(f"  {name:22s} | {ms:7.2f} ms | {tok_s/1e3:7.1f}k tok/s | {peak_mib:8.1f} MiB peak", flush=True)
         except Exception as err:
-            rows.append({"backend": name, "error": str(err)})
+            rows.append({"backend": name, "bias": use_bias, "error": str(err)})
             print(f"  {name:22s} | ERROR: {err}", flush=True)
 
     # Dual-exit comparison: 2x single triton vs 1x single-pass dual triton
@@ -433,11 +564,13 @@ def bench_ce_micro(device: torch.device, N: int = 65536, D: int = 64, V: int = 2
         torch.cuda.reset_peak_memory_stats(device)
         for _ in range(3):
             x1.grad = x2.grad = w.grad = None
+            if b is not None:
+                b.grad = None
             if use_dual:
-                l1, l2 = triton_dual_linear_cross_entropy(x1, x2, w, t)
+                l1, l2 = triton_dual_linear_cross_entropy(x1, x2, w, t, bias=b)
             else:
-                l1 = triton_linear_cross_entropy(x1, w, t)
-                l2 = triton_linear_cross_entropy(x2, w, t)
+                l1 = triton_linear_cross_entropy(x1, w, t, bias=b)
+                l2 = triton_linear_cross_entropy(x2, w, t, bias=b)
             (0.3 * l1 + l2).backward()
         torch.cuda.synchronize(device)
         torch.cuda.reset_peak_memory_stats(device)
@@ -447,11 +580,13 @@ def bench_ce_micro(device: torch.device, N: int = 65536, D: int = 64, V: int = 2
         ev_s.record()
         for _ in range(iters):
             x1.grad = x2.grad = w.grad = None
+            if b is not None:
+                b.grad = None
             if use_dual:
-                l1, l2 = triton_dual_linear_cross_entropy(x1, x2, w, t)
+                l1, l2 = triton_dual_linear_cross_entropy(x1, x2, w, t, bias=b)
             else:
-                l1 = triton_linear_cross_entropy(x1, w, t)
-                l2 = triton_linear_cross_entropy(x2, w, t)
+                l1 = triton_linear_cross_entropy(x1, w, t, bias=b)
+                l2 = triton_linear_cross_entropy(x2, w, t, bias=b)
             (0.3 * l1 + l2).backward()
         ev_e.record()
         torch.cuda.synchronize(device)
@@ -459,25 +594,78 @@ def bench_ce_micro(device: torch.device, N: int = 65536, D: int = 64, V: int = 2
         ms = ev_s.elapsed_time(ev_e) / iters
         tok_s = N / (ms * 1e-3)
         peak_mib = torch.cuda.max_memory_allocated(device) / (1024**2)
-        rows.append({"backend": dual_label, "ms": round(ms, 2), "tok_s": round(tok_s, 1), "peak_mib": round(peak_mib, 1)})
+        rows.append({"backend": dual_label, "bias": use_bias, "ms": round(ms, 2), "tok_s": round(tok_s, 1), "peak_mib": round(peak_mib, 1)})
         print(f"  {dual_label:22s} | {ms:7.2f} ms | {tok_s/1e3:7.1f}k tok/s | {peak_mib:8.1f} MiB peak", flush=True)
 
-    del x1, x2, w, t
+    # Top-K KD microbenchmark (respects vocab_bias when enabled on variant)
+    K_kd = 64
+    topk_idx = torch.randint(0, V, (N, K_kd), device=device, dtype=torch.long)
+    topk_logits = torch.randn(N, K_kd, device=device, dtype=torch.float32)
+    gc.collect()
+    torch.cuda.empty_cache()
+    _flush_l2(device)
+    torch.cuda.reset_peak_memory_stats(device)
+    try:
+        for _ in range(2):
+            x1.grad = w.grad = None
+            if b is not None:
+                b.grad = None
+            kd_tot, _, _ = chunked_topk_kd_loss(
+                x1, w, topk_idx, topk_logits, targets=t, temperature=1.0, alpha=0.7, backend="auto", bias=b
+            )
+            kd_tot.backward()
+        torch.cuda.synchronize(device)
+        torch.cuda.reset_peak_memory_stats(device)
+        ev_s = torch.cuda.Event(enable_timing=True)
+        ev_e = torch.cuda.Event(enable_timing=True)
+        ev_s.record()
+        for _ in range(iters):
+            x1.grad = w.grad = None
+            if b is not None:
+                b.grad = None
+            kd_tot, _, _ = chunked_topk_kd_loss(
+                x1, w, topk_idx, topk_logits, targets=t, temperature=1.0, alpha=0.7, backend="auto", bias=b
+            )
+            kd_tot.backward()
+        ev_e.record()
+        torch.cuda.synchronize(device)
+        ms = ev_s.elapsed_time(ev_e) / iters
+        tok_s = N / (ms * 1e-3)
+        peak_mib = torch.cuda.max_memory_allocated(device) / (1024**2)
+        rows.append({"backend": "kd_topk_auto", "bias": use_bias, "ms": round(ms, 2), "tok_s": round(tok_s, 1), "peak_mib": round(peak_mib, 1)})
+        print(f"  {'kd_topk_auto':22s} | {ms:7.2f} ms | {tok_s/1e3:7.1f}k tok/s | {peak_mib:8.1f} MiB peak", flush=True)
+    except Exception as err:
+        rows.append({"backend": "kd_topk_auto", "bias": use_bias, "error": str(err)})
+        print(f"  {'kd_topk_auto':22s} | ERROR: {err}", flush=True)
+
+    del x1, x2, w, b, t, topk_idx, topk_logits
     gc.collect()
     torch.cuda.empty_cache()
     return rows
 
 
-def bench_fused_ops_micro(device: torch.device, B: int = 32, T: int = 2048, iters: int = 20) -> dict[str, float]:
-    """Microbenchmark fused Triton Add+RMSNorm, QK-Norm+RoPE & SwiGLU vs unfused PyTorch ops (28 layers)."""
-    print(f"\n=== 3. Fused Add+RMSNorm, QK-Norm+RoPE & SwiGLU Microbenchmark (B={B}, T={T}, x28 layers) ===", flush=True)
-    cfg = get_preset_config("looped_engram_50m")
+def bench_fused_ops_micro(
+    device: torch.device,
+    B: int = 32,
+    T: int = 2048,
+    iters: int = 20,
+    variant: str = "looped_engram_50m",
+) -> dict[str, float]:
+    """Microbenchmark fused Triton Add+RMSNorm, QK-Norm+RoPE & SwiGLU vs unfused PyTorch ops."""
+    cfg = get_preset_config(variant)
+    eff_layers = float(cfg.effective_layers)
+    print(
+        f"\n=== 3. Fused Add+RMSNorm, QK-Norm+RoPE & SwiGLU Microbenchmark ({variant}, B={B}, T={T}, x{int(eff_layers)} layers) ===",
+        flush=True,
+    )
     rope = RotaryEmbedding(cfg.head_dim, T, cfg.rope_theta).to(device)
     cos, sin = rope(T, torch.bfloat16)
 
     qkv = torch.randn(B, T, (cfg.n_heads + 2 * cfg.n_kv_heads) * cfg.head_dim, device=device, dtype=torch.bfloat16, requires_grad=True)
-    qw = torch.ones(cfg.head_dim, device=device, dtype=torch.float32, requires_grad=True)
-    kw = torch.ones(cfg.head_dim, device=device, dtype=torch.float32, requires_grad=True)
+    qw_shape = (cfg.n_heads, cfg.head_dim) if cfg.per_head_qk_norm else (cfg.head_dim,)
+    kw_shape = (cfg.n_kv_heads, cfg.head_dim) if cfg.per_head_qk_norm else (cfg.head_dim,)
+    qw = torch.ones(qw_shape, device=device, dtype=torch.float32, requires_grad=True)
+    kw = torch.ones(kw_shape, device=device, dtype=torch.float32, requires_grad=True)
     gu = torch.randn(B, T, 2 * cfg.d_ff, device=device, dtype=torch.bfloat16, requires_grad=True)
     x_res = torch.randn(B, T, cfg.dim, device=device, dtype=torch.bfloat16, requires_grad=True)
     r_res = torch.randn(B, T, cfg.dim, device=device, dtype=torch.bfloat16, requires_grad=True)
@@ -505,9 +693,15 @@ def bench_fused_ops_micro(device: torch.device, B: int = 32, T: int = 2048, iter
                 with torch.amp.autocast("cuda", enabled=False):
                     y2 = F.rms_norm(h2, (cfg.dim,), rw.to(torch.bfloat16), cfg.norm_eps)
                 qr, kr, vr = qkv.split((q_dim, kv_dim, kv_dim), dim=-1)
+                qr_v = qr.view(B, T, cfg.n_heads, cfg.head_dim)
+                kr_v = kr.view(B, T, cfg.n_kv_heads, cfg.head_dim)
                 with torch.amp.autocast("cuda", enabled=False):
-                    qn = F.rms_norm(qr.view(B, T, cfg.n_heads, cfg.head_dim), (cfg.head_dim,), qw.to(torch.bfloat16), cfg.norm_eps)
-                    kn = F.rms_norm(kr.view(B, T, cfg.n_kv_heads, cfg.head_dim), (cfg.head_dim,), kw.to(torch.bfloat16), cfg.norm_eps)
+                    if cfg.per_head_qk_norm:
+                        qn = (qr_v.float() * torch.rsqrt(qr_v.float().pow(2).mean(dim=-1, keepdim=True) + cfg.norm_eps) * qw).to(torch.bfloat16)
+                        kn = (kr_v.float() * torch.rsqrt(kr_v.float().pow(2).mean(dim=-1, keepdim=True) + cfg.norm_eps) * kw).to(torch.bfloat16)
+                    else:
+                        qn = F.rms_norm(qr_v, (cfg.head_dim,), qw.to(torch.bfloat16), cfg.norm_eps)
+                        kn = F.rms_norm(kr_v, (cfg.head_dim,), kw.to(torch.bfloat16), cfg.norm_eps)
                 q = apply_rope(qn, cos, sin)
                 k = apply_rope(kn, cos, sin)
                 v = vr.view(B, T, cfg.n_kv_heads, cfg.head_dim)
@@ -527,8 +721,8 @@ def bench_fused_ops_micro(device: torch.device, B: int = 32, T: int = 2048, iter
         ev_e.record()
         torch.cuda.synchronize(device)
         ms_layer = ev_s.elapsed_time(ev_e) / iters
-        results[label] = round(ms_layer * 28.0, 2)
-        print(f"  {label:22s} | {ms_layer:6.3f} ms/layer | {ms_layer*28:6.2f} ms / 28 layers", flush=True)
+        results[label] = round(ms_layer * eff_layers, 2)
+        print(f"  {label:22s} | {ms_layer:6.3f} ms/layer | {ms_layer*eff_layers:6.2f} ms / {int(eff_layers)} layers", flush=True)
 
     del qkv, qw, kw, gu, x_res, r_res, rw, rope
     gc.collect()
@@ -536,9 +730,13 @@ def bench_fused_ops_micro(device: torch.device, B: int = 32, T: int = 2048, iter
     return results
 
 
-def bench_optimizer_micro(device: torch.device, iters: int = 10) -> dict[str, float]:
+def bench_optimizer_micro(
+    device: torch.device,
+    iters: int = 10,
+    variant: str = "looped_engram_50m",
+) -> dict[str, float]:
     """Compare unbatched Muon + non-fused AdamW vs batched Muon + fused CUDA AdamW."""
-    print("\n=== 4. Standalone MuonAdamW Optimizer Step Microbenchmark ===", flush=True)
+    print(f"\n=== 4. Standalone MuonAdamW Optimizer Step Microbenchmark ({variant}) ===", flush=True)
     results: dict[str, float] = {}
     for label, batched_ns, fused_adamw in [
         ("legacy_unbatched", False, False),
@@ -546,7 +744,7 @@ def bench_optimizer_micro(device: torch.device, iters: int = 10) -> dict[str, fl
     ]:
         gc.collect()
         torch.cuda.empty_cache()
-        m = build_model("looped_engram_50m", load_canon_from_tokenizer=False).to(device)
+        m = build_model(variant, load_canon_from_tokenizer=False).to(device)
         opt = build_optimizer(m, optimizer_name="muon", lr=6e-4, muon_lr=2e-3, use_fused_adamw=fused_adamw)
         assert isinstance(opt, MuonAdamW)
         opt.batched_ns = batched_ns
@@ -594,6 +792,7 @@ def _run_e2e_config(
     steps: int,
     gpu_tflops_fp32acc: float,
     gpu_tflops_bf16acc: float,
+    variant: str = "looped_engram_50m",
 ) -> AblationRow:
     gc.collect()
     torch.cuda.empty_cache()
@@ -617,7 +816,7 @@ def _run_e2e_config(
 
     try:
         cfg = get_preset_config(
-            "looped_engram_50m",
+            variant,
             ce_chunk_size=ce_chunk_size,
             ce_backend=ce_backend,
             use_fused_ops=use_fused_ops,
@@ -653,7 +852,7 @@ def _run_e2e_config(
         cg_runner = (
             StaticStepCUDAGraphRunner(
                 model=model,
-                is_looped=True,
+                is_looped=cfg.is_looped,
                 deep_supervision=deep_supervision,
                 device=device,
                 autocast_ctx=autocast_ctx,
@@ -762,7 +961,21 @@ def _run_e2e_config(
 
 
 def main() -> None:
-    p = argparse.ArgumentParser(description="G4 Blackwell throughput ablation for looped_engram_50m")
+    p = argparse.ArgumentParser(description="G4 Blackwell throughput ablation benchmark")
+    p.add_argument(
+        "--variant",
+        type=str,
+        default="looped_engram_50m",
+        choices=[
+            "plain_50m",
+            "looped_50m",
+            "looped_engram_50m",
+            "looped_engram_50m_v15",
+            "looped_engram_100m_v2b",
+            "looped_engram_100m_v2c",
+        ],
+        help="Model variant to benchmark (default: looped_engram_50m)",
+    )
     p.add_argument("--seq-len", type=int, default=2048)
     p.add_argument("--deep-supervision", type=str, default="stochastic", choices=["final_only", "stochastic", "full"])
     p.add_argument("--warmup", type=int, default=4)
@@ -772,6 +985,8 @@ def main() -> None:
     p.add_argument("--skip-micro", action="store_true")
     p.add_argument("--json-out", type=str, default="")
     args = p.parse_args()
+    variant = args.variant
+    cfg_v = get_preset_config(variant)
 
     if not torch.cuda.is_available():
         raise SystemExit("CUDA is required to run bench_g4_turbo.py (run on Colab G4).")
@@ -783,28 +998,41 @@ def main() -> None:
 
     props = torch.cuda.get_device_properties(device)
     print(
-        f"[g4-bench] GPU={props.name} sm={props.major}{props.minor} "
+        f"[g4-bench] variant={variant} GPU={props.name} sm={props.major}{props.minor} "
         f"vram={props.total_memory / 1024**3:.1f} GiB | "
         f"torch={torch.__version__} triton={has_triton_ce()} fused_ops={has_triton_fused_ops()} "
         f"cce={has_cut_cross_entropy()}",
         flush=True,
     )
 
-    # Print FP8 layer alignment audit for looped_engram_50m
-    fp8_audit = audit_fp8_layers(build_model("looped_engram_50m", load_canon_from_tokenizer=False))
+    # Print FP8 layer alignment audit for selected variant
+    fp8_audit = audit_fp8_layers(build_model(variant, load_canon_from_tokenizer=False))
     print(
-        f"[fp8-audit] eligible={fp8_audit['converted']} skipped={fp8_audit['skipped']} "
+        f"[fp8-audit] variant={variant} eligible={fp8_audit['converted']} skipped={fp8_audit['skipped']} "
         f"aligned16={fp8_audit['aligned_16']} aligned32={fp8_audit['aligned_32']}",
         flush=True,
     )
 
-    parity = verify_cuda_parity(device)
-    ce_micro = [] if args.skip_micro else bench_ce_micro(device)
-    fused_micro = {} if args.skip_micro else bench_fused_ops_micro(device)
-    opt_micro = {} if args.skip_micro else bench_optimizer_micro(device)
+    parity = verify_cuda_parity(device, variant=variant)
+    ce_micro = (
+        []
+        if args.skip_micro
+        else bench_ce_micro(
+            device,
+            D=cfg_v.d_emb,
+            V=cfg_v.vocab_size,
+            use_bias=bool(getattr(cfg_v, "vocab_bias", False)),
+        )
+    )
+    fused_micro = {} if args.skip_micro else bench_fused_ops_micro(device, variant=variant)
+    opt_micro = {} if args.skip_micro else bench_optimizer_micro(device, variant=variant)
 
-    print(f"\n=== 5. End-to-End looped_engram_50m Ablation (T={args.seq_len}, ds={args.deep_supervision}) ===", flush=True)
-    cce_fallback = "cce_torch_compile" if has_cut_cross_entropy() else "chunked"
+    print(f"\n=== 5. End-to-End {variant} Ablation (T={args.seq_len}, ds={args.deep_supervision}) ===", flush=True)
+    cce_fallback = (
+        "cce_torch_compile"
+        if (has_cut_cross_entropy() and not getattr(cfg_v, "vocab_bias", False))
+        else "chunked"
+    )
 
     # (name, bs, seq_len, ce_backend, cs, ckpt, compile_mode, fused_ops, cudagraphs, fp8_recipe, batched_opt)
     configs = [
@@ -852,6 +1080,7 @@ def main() -> None:
             steps=args.steps,
             gpu_tflops_fp32acc=args.gpu_tflops_fp32acc,
             gpu_tflops_bf16acc=args.gpu_tflops_bf16acc,
+            variant=variant,
         )
         ablation_rows.append(r)
         if r.status == "ok":
@@ -865,6 +1094,7 @@ def main() -> None:
 
     if args.json_out:
         payload = {
+            "variant": variant,
             "gpu": props.name,
             "fp8_audit": {k: v for k, v in fp8_audit.items() if k not in ("selected_layers", "skipped_layers")},
             "parity": parity,

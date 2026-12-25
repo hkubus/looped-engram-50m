@@ -347,10 +347,39 @@ def test_v2_arch_flags_and_gradient_flow():
     assert torch.all(model.engram_core_gate.loop_gate_bias == -1.0)
     assert torch.all(model.engram_core_gate.loop_gate_temp == 1.0)
 
-    # Depth-scaled init check: o_proj std should be noticeably smaller than init_std
-    expected_resid_std = cfg.init_std / math.sqrt(2.0 * cfg.effective_layers)
-    assert model.core[0].attn.o_proj.weight.std().item() < cfg.init_std * 0.7
-    assert expected_resid_std < cfg.init_std
+    # Depth-scaled init check under use_peri_ln=True (P0-1):
+    # post_attn_norm / post_ffn_norm carry 1/sqrt(2*L_eff) scaling while o_proj stays flat,
+    # and emb_proj_in produces ~unit-RMS h_0 so token embeddings are not drowned by Peri-LN.
+    expected_depth_factor = 1.0 / math.sqrt(2.0 * cfg.effective_layers)
+    assert expected_depth_factor < 1.0
+    torch.testing.assert_close(
+        model.core[0].post_attn_norm.weight,
+        torch.full_like(model.core[0].post_attn_norm.weight, expected_depth_factor),
+        atol=1e-6,
+        rtol=1e-6,
+    )
+    torch.testing.assert_close(
+        model.core[0].post_ffn_norm.weight,
+        torch.full_like(model.core[0].post_ffn_norm.weight, expected_depth_factor),
+        atol=1e-6,
+        rtol=1e-6,
+    )
+    assert model.core[0].attn.o_proj.weight.std().item() > cfg.init_std * 0.7
+
+    ids_init = torch.randint(0, cfg.vocab_size, (4, 16))
+    with torch.no_grad():
+        h0 = model.embed_tokens(ids_init)
+        h0_rms = float(h0.float().pow(2).mean().sqrt().item())
+    assert 0.5 <= h0_rms <= 1.8, f"Expected ~unit-RMS h_0 under use_peri_ln=True, got {h0_rms}"
+
+    # When use_peri_ln=False and depth_scaled_init=True, linear o_proj depth scaling still holds.
+    cfg_no_peri = _tiny_looped_cfg(
+        use_engram=False,
+        use_peri_ln=False,
+        depth_scaled_init=True,
+    )
+    model_no_peri = LoopedTransformer(cfg_no_peri)
+    assert model_no_peri.core[0].attn.o_proj.weight.std().item() < cfg_no_peri.init_std * 0.7
 
     # Forward + backward with R=18 (> max_loops=16) proving Fourier FiLM has no clamp!
     ids = torch.randint(0, cfg.vocab_size, (2, 8))

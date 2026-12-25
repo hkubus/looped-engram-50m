@@ -839,12 +839,15 @@ def discover_logit_shards(logits_dir: str | Path) -> list[Path]:
 class OfflineLogitShardDataset:
     """Fast streaming/prefetch reader over compressed offline teacher logit shards.
 
-    Yields `(input_ids, target_ids, topk_ids, topk_logprobs, kl_mask)`:
+    Yields `(input_ids, target_ids, topk_ids, topk_logprobs, kl_mask)` by default, or
+    `(input_ids, target_ids, topk_ids, topk_logprobs, kl_mask, teacher_logz)` when
+    `return_logz=True`:
       - `input_ids`     : (B, T) int64
       - `target_ids`    : (B, T) int64
-      - `topk_ids`      : (B, T, K) int64
-      - `topk_logprobs` : (B, T, K) float32
+      - `topk_ids`      : (B, T_logits, K) int64
+      - `topk_logprobs` : (B, T_logits, K) float32
       - `kl_mask`       : (B, T) bool  (True on positions with teacher logits and target != ignore_index)
+      - `teacher_logz`  : Optional (B, T_logits) float32 (only when `return_logz=True`; `None` if shard lacks logZ)
 
     Handles both `stride=1` (every token) and `stride=2` (even positions `0, 2, 4, ...`)
     seamlessly, with background shard decompression + batch prefetching and exact
@@ -865,6 +868,7 @@ class OfflineLogitShardDataset:
         expected_vocab_size: Optional[int] = None,
         validate_values: bool = False,
         compact_stride2: bool = False,
+        return_logz: bool = False,
     ) -> None:
         if batch_size <= 0:
             raise ValueError(f"batch_size must be > 0, got {batch_size}")
@@ -878,6 +882,7 @@ class OfflineLogitShardDataset:
         self.ignore_index = int(ignore_index)
         self.validate_values = bool(validate_values)
         self.compact_stride2 = bool(compact_stride2)
+        self.return_logz = bool(return_logz)
 
         # Probe first shard header for metadata & compatibility checks.
         first_hdr = read_logit_shard_header(self.shard_paths[0])
@@ -888,6 +893,7 @@ class OfflineLogitShardDataset:
         self.stride = first_hdr.stride
         self.shard_seq_len = first_hdr.seq_len
         self.seq_len = int(seq_len) if (seq_len is not None and seq_len > 0) else first_hdr.seq_len
+        self._has_logz = bool(first_hdr.has_logz)
 
         if expected_vocab_size is not None and int(expected_vocab_size) != self.vocab_size:
             raise ValueError(
@@ -915,7 +921,18 @@ class OfflineLogitShardDataset:
         )
         self._lookahead_path: Optional[Path] = None
         self._lookahead_future: Optional[Future[LogitShardData]] = None
-        self._pin_ring: Optional[list[tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]]] = None
+        self._pin_ring: Optional[
+            list[
+                tuple[
+                    torch.Tensor,
+                    torch.Tensor,
+                    torch.Tensor,
+                    torch.Tensor,
+                    torch.Tensor,
+                    Optional[torch.Tensor],
+                ]
+            ]
+        ] = None
         self._pin_ring_idx = 0
         self._last_consumed_state = self._snapshot_state_unlocked()
 
@@ -924,6 +941,10 @@ class OfflineLogitShardDataset:
         self._thread: Optional[threading.Thread] = None
         if self.prefetch_batches > 0:
             self._start_prefetch()
+
+    @property
+    def has_logz(self) -> bool:
+        return self._has_logz
 
     def _snapshot_state_unlocked(self) -> dict[str, Any]:
         return {
@@ -1010,12 +1031,15 @@ class OfflineLogitShardDataset:
         torch.Tensor,
         torch.Tensor,
         torch.Tensor,
+        Optional[torch.Tensor],
         np.ndarray,
         np.ndarray,
         np.ndarray,
         np.ndarray,
         np.ndarray,
+        Optional[np.ndarray],
     ]:
+        alloc_logz = self.return_logz and self._has_logz
         if self.pin_memory and torch.cuda.is_available():
             if self._pin_ring is None:
                 # Ring sized >= prefetch queue depth + 2 in-flight GPU/builder slots so
@@ -1028,30 +1052,53 @@ class OfflineLogitShardDataset:
                         torch.empty((B, T_logits, K), dtype=torch.int64, pin_memory=True),
                         torch.empty((B, T_logits, K), dtype=torch.float32, pin_memory=True),
                         torch.empty((B, T), dtype=torch.bool, pin_memory=True),
+                        (
+                            torch.empty((B, T_logits), dtype=torch.float32, pin_memory=True)
+                            if alloc_logz
+                            else None
+                        ),
                     )
                     for _ in range(ring_size)
                 ]
-            t_x, t_y, t_ids, t_lp, t_mask = self._pin_ring[self._pin_ring_idx]
+            t_x, t_y, t_ids, t_lp, t_mask, t_logz = self._pin_ring[self._pin_ring_idx]
             self._pin_ring_idx = (self._pin_ring_idx + 1) % len(self._pin_ring)
             x_out = t_x.numpy()
             y_out = t_y.numpy()
             ids_out = t_ids.numpy()
             lp_out = t_lp.numpy()
             mask_out = t_mask.numpy()
+            logz_out = t_logz.numpy() if t_logz is not None else None
             if not full_overwrite:
                 ids_out.fill(0)
                 lp_out.fill(0.0)
                 mask_out.fill(False)
-            return t_x, t_y, t_ids, t_lp, t_mask, x_out, y_out, ids_out, lp_out, mask_out
+                if logz_out is not None:
+                    logz_out.fill(0.0)
+            return (
+                t_x,
+                t_y,
+                t_ids,
+                t_lp,
+                t_mask,
+                t_logz,
+                x_out,
+                y_out,
+                ids_out,
+                lp_out,
+                mask_out,
+                logz_out,
+            )
 
         x_out = np.empty((B, T), dtype=np.int64)
         y_out = np.empty((B, T), dtype=np.int64)
         if full_overwrite:
             ids_out = np.empty((B, T_logits, K), dtype=np.int64)
             lp_out = np.empty((B, T_logits, K), dtype=np.float32)
+            logz_out = np.empty((B, T_logits), dtype=np.float32) if alloc_logz else None
         else:
             ids_out = np.zeros((B, T_logits, K), dtype=np.int64)
             lp_out = np.zeros((B, T_logits, K), dtype=np.float32)
+            logz_out = np.zeros((B, T_logits), dtype=np.float32) if alloc_logz else None
         mask_out = np.empty((B, T), dtype=np.bool_) if self.stride == 1 else np.zeros((B, T), dtype=np.bool_)
         return (
             torch.from_numpy(x_out),
@@ -1059,16 +1106,18 @@ class OfflineLogitShardDataset:
             torch.from_numpy(ids_out),
             torch.from_numpy(lp_out),
             torch.from_numpy(mask_out),
+            torch.from_numpy(logz_out) if logz_out is not None else None,
             x_out,
             y_out,
             ids_out,
             lp_out,
             mask_out,
+            logz_out,
         )
 
     def _build_batch_unlocked(
         self,
-    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    ) -> tuple[Any, ...]:
         B = self.batch_size
         T = self.seq_len
         K = self.top_k
@@ -1076,9 +1125,21 @@ class OfflineLogitShardDataset:
         T_logits = logit_positions_per_seq(T, 2) if use_compact else T
         full_overwrite = (self.stride == 1) or use_compact
 
-        t_x, t_y, t_ids, t_lp, t_mask, x_out, y_out, ids_out, lp_out, mask_out = (
-            self._acquire_batch_buffers_unlocked(B, T, T_logits, K, full_overwrite)
-        )
+        (
+            t_x,
+            t_y,
+            t_ids,
+            t_lp,
+            t_mask,
+            t_logz,
+            x_out,
+            y_out,
+            ids_out,
+            lp_out,
+            mask_out,
+            logz_out,
+        ) = self._acquire_batch_buffers_unlocked(B, T, T_logits, K, full_overwrite)
+        batch_has_logz = logz_out is not None
 
         filled = 0
         while filled < B:
@@ -1103,20 +1164,28 @@ class OfflineLogitShardDataset:
 
             stride = shard.header.stride
             n_lsteps = logit_positions_per_seq(T, stride)
+            if batch_has_logz and shard.topk_logz is None:
+                batch_has_logz = False
             if stride == 1:
                 ids_out[filled : filled + take, :T] = shard.topk_ids[s0:s1, :T]
                 lp_out[filled : filled + take, :T] = shard.topk_logprobs[s0:s1, :T]
                 mask_out[filled : filled + take, :T] = y_slice != self.ignore_index
+                if batch_has_logz and logz_out is not None and shard.topk_logz is not None:
+                    logz_out[filled : filled + take, :T] = shard.topk_logz[s0:s1, :T]
             elif use_compact:
                 # Compact stride-2: keep (B, ceil(T/2), K) without zero-padded odd slots.
                 ids_out[filled : filled + take, :n_lsteps] = shard.topk_ids[s0:s1, :n_lsteps]
                 lp_out[filled : filled + take, :n_lsteps] = shard.topk_logprobs[s0:s1, :n_lsteps]
                 mask_out[filled : filled + take, 0:T:2] = y_slice[:, 0:T:2] != self.ignore_index
+                if batch_has_logz and logz_out is not None and shard.topk_logz is not None:
+                    logz_out[filled : filled + take, :n_lsteps] = shard.topk_logz[s0:s1, :n_lsteps]
             else:
                 # stride == 2: logits stored at even positions 0, 2, 4, ...
                 ids_out[filled : filled + take, 0:T:2] = shard.topk_ids[s0:s1, :n_lsteps]
                 lp_out[filled : filled + take, 0:T:2] = shard.topk_logprobs[s0:s1, :n_lsteps]
                 mask_out[filled : filled + take, 0:T:2] = y_slice[:, 0:T:2] != self.ignore_index
+                if batch_has_logz and logz_out is not None and shard.topk_logz is not None:
+                    logz_out[filled : filled + take, 0:T:2] = shard.topk_logz[s0:s1, :n_lsteps]
 
             filled += take
             if self._seq_offset >= shard.header.num_seqs:
@@ -1125,6 +1194,8 @@ class OfflineLogitShardDataset:
                 self._current_shard = None
                 self._current_shard_path = None
 
+        if self.return_logz:
+            return t_x, t_y, t_ids, t_lp, t_mask, (t_logz if batch_has_logz else None)
         return t_x, t_y, t_ids, t_lp, t_mask
 
     def _start_prefetch(self) -> None:
@@ -1174,7 +1245,7 @@ class OfflineLogitShardDataset:
     def next_batch_with_state(
         self,
     ) -> tuple[
-        tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor],
+        tuple[Any, ...],
         dict[str, Any],
     ]:
         if self._queue is not None:
@@ -1192,7 +1263,7 @@ class OfflineLogitShardDataset:
 
     def next_batch(
         self,
-    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    ) -> tuple[Any, ...]:
         batch, _ = self.next_batch_with_state()
         return batch
 

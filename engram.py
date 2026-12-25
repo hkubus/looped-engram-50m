@@ -93,11 +93,13 @@ class EngramTable(nn.Module):
         canon_table: Optional[torch.Tensor] = None,
         init_std: float = 0.02,
         eot_token_id: Optional[int] = None,
+        use_count_sketch: bool = False,
     ) -> None:
         super().__init__()
         self.vocab_size = vocab_size
         self.d_head = d_head
         self.eot_token_id = None if eot_token_id is None else int(eot_token_id)
+        self.use_count_sketch = bool(use_count_sketch)
         self.primes_2gram = tuple(int(p) for p in primes_2gram)
         self.primes_3gram = tuple(int(p) for p in primes_3gram)
         self.all_primes = self.primes_2gram + self.primes_3gram
@@ -235,7 +237,12 @@ class EngramTable(nn.Module):
         indices = torch.remainder(h, self._table_primes) + self._table_offsets
         if self.total_rows < (1 << 31):
             indices = indices.to(dtype=torch.int32)
-        engram = F.embedding(indices, self.table.weight).reshape(B, T, self.engram_dim)
+        gathered = F.embedding(indices, self.table.weight)
+        if self.use_count_sketch:
+            # Count-Sketch +/-1 sign flip from top hash bit for zero-mean collision noise.
+            signs = (1 - 2 * ((h >> 61) & 1)).to(dtype=gathered.dtype).unsqueeze(-1)
+            gathered = gathered * signs
+        engram = gathered.reshape(B, T, self.engram_dim)
         return self.dropout(engram)
 
 

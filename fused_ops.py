@@ -1168,6 +1168,42 @@ def fused_swiglu(gate_up: torch.Tensor) -> torch.Tensor:
 # ---------------------------------------------------------------------------
 
 
+_DEVICE_ADD_RMS_MAX_PROGS: dict[int, int] = {}
+
+
+def _get_add_rms_max_progs(device: torch.device) -> int:
+    """Return cached 4 * multi_processor_count per CUDA device (CUDA-graph safe, 0 hot-loop overhead)."""
+    dev_idx = 0 if device.index is None else int(device.index)
+    cached = _DEVICE_ADD_RMS_MAX_PROGS.get(dev_idx)
+    if cached is None:
+        sm_count = int(torch.cuda.get_device_properties(device).multi_processor_count)
+        cached = max(1, 4 * sm_count)
+        _DEVICE_ADD_RMS_MAX_PROGS[dev_idx] = cached
+    return cached
+
+
+def _select_add_rms_norm_config(D: int) -> Tuple[bool, int, int]:
+    """Choose (single_pass, block_d, num_warps) for fused_add_rms_norm.
+
+    Avoids wasting lanes on non-power-of-2 hidden dims > 512 (e.g. D=576 or D=768, where
+    single-pass BLOCK_D=1024 leaves 25-44% of lanes idle) by using multi-pass tiling with
+    a divisor power-of-2 tile (BLOCK_D=256 for D=768 -> 3x256, BLOCK_D=64 for D=576 -> 9x64,
+    or BLOCK_D=256 fallback).
+    """
+    if D <= 512 or (D <= 1024 and _is_pow2(D)):
+        next_p2 = triton.next_power_of_2(D) if HAS_TRITON else (1 << max(0, D - 1).bit_length())
+        block_d = max(16, int(next_p2))
+        num_warps = 8 if block_d >= 1024 else 4
+        return True, block_d, num_warps
+    if D % 256 == 0:
+        return False, 256, 4
+    if D % 128 == 0:
+        return False, 128, 4
+    if D % 64 == 0:
+        return False, 64, 2
+    return False, 256, 4
+
+
 def _add_rms_norm_fwd_ref(
     x: torch.Tensor,
     residual: torch.Tensor,
@@ -1243,9 +1279,7 @@ def _fused_add_rms_norm_fwd_op(
     rstd_1d = torch.empty((N,), dtype=torch.float32, device=device)
 
     if N > 0:
-        single_pass = D <= 1024
-        block_d = triton.next_power_of_2(D) if single_pass else 128
-        num_warps = 8 if block_d >= 1024 else 4
+        single_pass, block_d, num_warps = _select_add_rms_norm_config(D)
         _add_rms_norm_fwd_kernel[(N,)](
             x_2d,
             res_2d,
@@ -1335,9 +1369,9 @@ def _fused_add_rms_norm_bwd_op(
     dh_2d = torch.empty_like(h_2d) if needs_dh else torch.empty((1,), dtype=h_out.dtype, device=device)
     stride_dhout = dh_2d.stride(0) if needs_dh else 0
 
-    single_pass = D <= 1024
-    # 752 = 4x Blackwell sm_120 (188 SMs) for clean wave occupancy with register dw_acc.
-    num_progs = min(N, 752)
+    single_pass, block_d, num_warps = _select_add_rms_norm_config(D)
+    # 4x SM count cached per device index for clean wave occupancy across GPU generations.
+    num_progs = min(N, _get_add_rms_max_progs(device))
     dw_part = (
         torch.empty((num_progs, D), dtype=torch.float32, device=device)
         if (needs_dw and single_pass)
@@ -1348,8 +1382,6 @@ def _fused_add_rms_norm_bwd_op(
         )
     )
 
-    block_d = triton.next_power_of_2(D) if single_pass else 128
-    num_warps = 8 if block_d >= 1024 else 4
     _add_rms_norm_bwd_kernel[(num_progs,)](
         h_2d,
         w_c,

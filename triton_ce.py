@@ -23,6 +23,7 @@ Design tailored for Blackwell (sm_120, 128 MiB L2 cache, 188 SMs, Triton 3.8.0):
 
 from __future__ import annotations
 
+import os
 from typing import Optional, Tuple
 
 import torch
@@ -39,7 +40,8 @@ except ImportError:
 
 
 def has_triton_ce() -> bool:
-    return HAS_TRITON
+    """Return True when Triton is installed and fused ops are not disabled via NO_FUSED_OPS=1."""
+    return HAS_TRITON and os.environ.get("NO_FUSED_OPS", "0") != "1"
 
 
 def _next_pow2(n: int) -> int:
@@ -1742,7 +1744,7 @@ def _triton_linear_ce_fwd_op(
         and targets.device == device
         and (bias is None or bias.device == device)
     )
-    if (not HAS_TRITON) or (not same_cuda):
+    if (not has_triton_ce()) or (not same_cuda):
         return _tiled_online_fwd_impl(
             x, weight, targets, ignore_index, z_loss_weight=float(z_loss_weight), bias=bias
         )
@@ -1845,7 +1847,7 @@ def _triton_linear_ce_bwd_op(
         and grad_output.device == device
         and (bias is None or bias.device == device)
     )
-    if (not HAS_TRITON) or (not same_cuda):
+    if (not has_triton_ce()) or (not same_cuda):
         return _tiled_online_bwd_impl(
             grad_output,
             x,
@@ -2131,7 +2133,7 @@ def _triton_dual_linear_ce_fwd_op(
         and targets.device == device
         and (bias is None or bias.device == device)
     )
-    if (not HAS_TRITON) or (not same_cuda):
+    if (not has_triton_ce()) or (not same_cuda):
         return _tiled_dual_online_fwd_impl(
             x1, x2, weight, targets, ignore_index, z_loss_weight=float(z_loss_weight), bias=bias
         )
@@ -2252,7 +2254,7 @@ def _triton_dual_linear_ce_bwd_op(
         and grad_loss2.device == device
         and (bias is None or bias.device == device)
     )
-    if (not HAS_TRITON) or (not same_cuda):
+    if (not has_triton_ce()) or (not same_cuda):
         return _tiled_dual_online_bwd_impl(
             grad_loss1,
             grad_loss2,

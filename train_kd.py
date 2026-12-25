@@ -16,6 +16,7 @@ from __future__ import annotations
 import argparse
 import gc
 import http.client
+import inspect
 import json
 import math
 import random
@@ -32,7 +33,11 @@ import torch.nn.functional as F
 from config import ModelConfig, QWEN_TOKENIZER_NAME, get_preset_config
 from data import BinShardStream, CUDAStreamPrefetcher, parse_source_weights
 from fp8_utils import apply_fp8_training
-from logit_shards import OfflineLogitShardDataset
+from logit_shards import (
+    OfflineLogitShardDataset,
+    discover_logit_shards,
+    read_logit_shard_header,
+)
 from losses import chunked_linear_cross_entropy, chunked_topk_kd_loss
 from model import build_model, count_parameters, resolve_loop_range
 from optim import build_optimizer, load_optimizer_state_compat
@@ -869,8 +874,8 @@ def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
     p.add_argument(
         "--skew-alpha",
         type=float,
-        default=0.5,
-        help="Mixing weight lambda in [0, 1) for DistiLLM --kl-mode skew (default: 0.5)",
+        default=0.1,
+        help="Mixing weight lambda in [0, 1) for DistiLLM --kl-mode skew (default: 0.1)",
     )
     p.add_argument(
         "--kd-backend",
@@ -966,11 +971,16 @@ def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
     p.add_argument("--weight-decay", type=float, default=0.1)
     p.add_argument("--engram-lr-mult", type=float, default=3.0)
     p.add_argument("--engram-wd", type=float, default=0.0)
+    p.add_argument(
+        "--engram-sparse-adamw",
+        action="store_true",
+        help="Use row-sparse AdamW for Engram embedding tables (when supported by build_optimizer)",
+    )
     p.add_argument("--grad-clip", type=float, default=1.0)
     p.add_argument(
         "--check-finite-grads",
         action="store_true",
-        help="Check grad_norm finiteness on every step (adds a host sync; default checks on log/save steps only)",
+        help="Compatibility flag (grad_norm finiteness is always checked on every optimizer step)",
     )
     p.add_argument("--warmup-frac", type=float, default=0.03)
     p.add_argument("--decay-frac", type=float, default=0.20)
@@ -1042,6 +1052,11 @@ def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
         default=3,
         help="Maximum number of ckpt_step_*.pt files to retain (<=0 keeps all)",
     )
+    p.add_argument(
+        "--keep-decay-ckpts",
+        action="store_true",
+        help="Preserve all ckpt_step_*.pt files saved during WSD decay phase for model souping",
+    )
     p.add_argument("--resume", type=str, default="")
     p.add_argument("--backup-dir", type=str, default="")
     p.add_argument("--backup-url", type=str, default="")
@@ -1058,11 +1073,13 @@ def _extract_student_topk_logprobs(
     weight: torch.Tensor,
     top_k: int,
     chunk_size: int = 1024,
+    vocab_bias: Optional[torch.Tensor] = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Chunked stop-grad top-K full-vocab logprobs from final exit hidden states."""
     orig_shape = hidden_emb.shape[:-1]
     x = hidden_emb.detach().reshape(-1, hidden_emb.shape[-1])
     w = weight.detach()
+    b = vocab_bias.detach() if vocab_bias is not None else None
     N = x.shape[0]
     V = w.shape[0]
     k_eff = min(int(top_k), V)
@@ -1072,9 +1089,10 @@ def _extract_student_topk_logprobs(
     out_lp = torch.empty((N, k_eff), dtype=torch.float32, device=x.device)
     with torch.amp.autocast(device_type=x.device.type, enabled=False):
         w_f = w.float()
+        b_f = b.float() if b is not None else None
         for start in range(0, N, cs):
             end = min(start + cs, N)
-            logits_c = F.linear(x[start:end].float(), w_f)
+            logits_c = F.linear(x[start:end].float(), w_f, b_f)
             lse_c = torch.logsumexp(logits_c, dim=-1, keepdim=True)
             vals_c, idx_c = torch.topk(logits_c, k=k_eff, dim=-1)
             out_idx[start:end] = idx_c
@@ -1111,7 +1129,7 @@ def train_kd(
     kl_mode = str(getattr(args, "kl_mode", "forward"))
     if kl_mode not in ("forward", "skew"):
         raise ValueError(f"kl_mode must be 'forward' or 'skew', got {kl_mode!r}")
-    skew_alpha = float(getattr(args, "skew_alpha", 0.5))
+    skew_alpha = float(getattr(args, "skew_alpha", 0.1))
     if not (0.0 <= skew_alpha < 1.0):
         raise ValueError(f"skew_alpha must be in [0, 1), got {skew_alpha}")
     use_tail_bucket = bool(getattr(args, "tail_bucket", True))
@@ -1238,24 +1256,53 @@ def train_kd(
             loop_step_emb = getattr(student, "loop_step_emb", None)
             loop_attn_scales = getattr(student, "loop_attn_scales", None)
             loop_ffn_scales = getattr(student, "loop_ffn_scales", None)
-            if (
-                prev_max_trained >= 1
-                and loop_step_emb is not None
-                and loop_attn_scales is not None
-                and loop_ffn_scales is not None
-            ):
+            v_res_lambdas = getattr(student, "v_res_lambdas", None)
+            engram_core_gate = getattr(student, "engram_core_gate", None)
+            loop_gate_bias = (
+                getattr(engram_core_gate, "loop_gate_bias", None)
+                if engram_core_gate is not None
+                else None
+            )
+            loop_gate_temp = (
+                getattr(engram_core_gate, "loop_gate_temp", None)
+                if engram_core_gate is not None
+                else None
+            )
+            if prev_max_trained >= 1:
                 with torch.no_grad():
                     src_slot = prev_max_trained - 1
-                    for dst_slot in range(prev_max_trained, loop_max):
-                        loop_step_emb.weight[dst_slot].copy_(
-                            loop_step_emb.weight[src_slot]
-                        )
-                        loop_attn_scales[dst_slot].copy_(
-                            loop_attn_scales[src_slot]
-                        )
-                        loop_ffn_scales[dst_slot].copy_(
-                            loop_ffn_scales[src_slot]
-                        )
+                    if (
+                        loop_step_emb is not None
+                        and loop_attn_scales is not None
+                        and loop_ffn_scales is not None
+                    ):
+                        cap = min(loop_max, loop_step_emb.weight.shape[0])
+                        if src_slot < cap:
+                            for dst_slot in range(prev_max_trained, cap):
+                                loop_step_emb.weight[dst_slot].copy_(
+                                    loop_step_emb.weight[src_slot]
+                                )
+                                loop_attn_scales[dst_slot].copy_(
+                                    loop_attn_scales[src_slot]
+                                )
+                                loop_ffn_scales[dst_slot].copy_(
+                                    loop_ffn_scales[src_slot]
+                                )
+                    if v_res_lambdas is not None:
+                        cap_v = min(loop_max, v_res_lambdas.shape[0])
+                        if src_slot < cap_v:
+                            for dst_slot in range(prev_max_trained, cap_v):
+                                v_res_lambdas[dst_slot].copy_(v_res_lambdas[src_slot])
+                    if loop_gate_bias is not None:
+                        cap_b = min(loop_max, loop_gate_bias.shape[0])
+                        if src_slot < cap_b:
+                            for dst_slot in range(prev_max_trained, cap_b):
+                                loop_gate_bias[dst_slot].copy_(loop_gate_bias[src_slot])
+                    if loop_gate_temp is not None:
+                        cap_t = min(loop_max, loop_gate_temp.shape[0])
+                        if src_slot < cap_t:
+                            for dst_slot in range(prev_max_trained, cap_t):
+                                loop_gate_temp[dst_slot].copy_(loop_gate_temp[src_slot])
             cfg.max_trained_loops = loop_max
             student.cfg.max_trained_loops = loop_max
 
@@ -1324,8 +1371,13 @@ def train_kd(
         teacher_chunked = _resolve_teacher_backbone_and_head(teacher) is not None
         teacher_autocast_ctx = _build_teacher_autocast_ctx(teacher, args.teacher_dtype, use_cuda)
 
-    optimizer = build_optimizer(
-        student,
+    if args.engram_lr_mult == 0.0:
+        engram_mod = getattr(student, "engram_table", None)
+        if engram_mod is not None:
+            for p in engram_mod.parameters():
+                p.requires_grad_(False)
+
+    opt_kwargs: dict[str, Any] = dict(
         optimizer_name=args.optimizer,
         lr=args.lr,
         muon_lr=args.muon_lr,
@@ -1337,6 +1389,9 @@ def train_kd(
         use_fused_adamw=use_cuda,
         compile_muon_ns=args.compile_optimizer,
     )
+    if "engram_sparse_adamw" in inspect.signature(build_optimizer).parameters:
+        opt_kwargs["engram_sparse_adamw"] = bool(getattr(args, "engram_sparse_adamw", False))
+    optimizer = build_optimizer(student, **opt_kwargs)
 
     start_step = 0
     tokens_seen = 0
@@ -1384,12 +1439,14 @@ def train_kd(
     )
     warmup_steps = int(total_steps * args.warmup_frac)
     decay_steps = int(total_steps * args.decay_frac)
+    decay_start = max(warmup_steps, total_steps - decay_steps)
 
     sft_data_path = str(getattr(args, "sft_data", "") or "")
     sft_assistant_only = bool(getattr(args, "sft_assistant_only", True))
     offline_stream: Optional[OfflineLogitShardDataset] = None
+    offline_has_logz = False
     if offline_logits_mode:
-        offline_stream = OfflineLogitShardDataset(
+        offline_kwargs: dict[str, Any] = dict(
             logits_dir=teacher_logits_dir,
             batch_size=args.batch_size,
             seq_len=args.seq_len,
@@ -1398,6 +1455,21 @@ def train_kd(
             pin_memory=use_cuda,
             expected_vocab_size=cfg.vocab_size,
         )
+        if "return_logz" in inspect.signature(OfflineLogitShardDataset.__init__).parameters:
+            try:
+                _probe_shards = discover_logit_shards(teacher_logits_dir)
+                if _probe_shards and all(
+                    read_logit_shard_header(p).has_logz for p in _probe_shards
+                ):
+                    offline_kwargs["return_logz"] = True
+                    offline_has_logz = True
+            except Exception:
+                pass
+        offline_stream = OfflineLogitShardDataset(**offline_kwargs)
+        if hasattr(offline_stream, "has_logz"):
+            offline_has_logz = bool(offline_stream.has_logz) and bool(
+                offline_kwargs.get("return_logz", False)
+            )
         train_stream: Any = offline_stream
         val_batches = []
         if args.data_path:
@@ -1518,7 +1590,7 @@ def train_kd(
         if (offline_logits_mode and offline_stream is not None)
         else int(args.top_k)
     )
-    if use_tail_bucket and float(args.temperature) != 1.0:
+    if use_tail_bucket and float(args.temperature) != 1.0 and not offline_has_logz:
         print(
             f"[kd] WARNING: --tail-bucket is enabled but temperature={args.temperature} != 1.0 "
             f"(without teacher_logZ, exact tail_bucket is disabled and falls back to top-K "
@@ -1576,7 +1648,15 @@ def train_kd(
                 kl_mask: Optional[torch.Tensor] = None
                 teacher_logZ: Optional[torch.Tensor] = None
                 if offline_logits_mode:
-                    x, y, topk_idx, topk_logits, kl_mask = prefetcher.next_batch()
+                    batch_items = prefetcher.next_batch()
+                    if len(batch_items) == 6:
+                        x, y, topk_idx, topk_logits, kl_mask, raw_logz = batch_items
+                        # Offline shards store full-vocab log-probabilities at T=1.0; only pass
+                        # teacher_logZ when T != 1.0 so T=1.0 never double-subtracts logZ_1.
+                        if raw_logz is not None and float(args.temperature) != 1.0:
+                            teacher_logZ = raw_logz
+                    else:
+                        x, y, topk_idx, topk_logits, kl_mask = batch_items
                 else:
                     x, y = prefetcher.next_batch()
                     if vllm_teacher is not None:
@@ -1673,6 +1753,7 @@ def train_kd(
                             raw_student.tok_emb.weight,
                             top_k=self_distill_top_k,
                             chunk_size=args.ce_chunk_size,
+                            vocab_bias=student_vocab_bias,
                         )
                         n_early = len(h_exits) - 1
                         sd_sum = torch.zeros((), dtype=torch.float32, device=device)
@@ -1688,6 +1769,7 @@ def train_kd(
                                 chunk_size=args.ce_chunk_size,
                                 tail_bucket=(self_distill_temp == 1.0),
                                 backend=kd_backend,
+                                bias=student_vocab_bias,
                             )
                             sd_sum = sd_sum + sd_kl_r
                         step_total = step_total + self_distill_weight * (sd_sum / float(n_early))
@@ -1702,11 +1784,17 @@ def train_kd(
                                 y,
                                 chunk_size=args.ce_chunk_size,
                                 backend=args.ce_backend,
+                                bias=student_vocab_bias,
                             )
                         else:
                             ce_R = final_ce_for_margin
                         n_early = len(h_exits) - 1
                         mr_sum = torch.zeros((), dtype=torch.float32, device=device)
+                        det_vocab_bias = (
+                            student_vocab_bias.detach()
+                            if student_vocab_bias is not None
+                            else None
+                        )
                         for h_emb_early in h_exits[:-1]:
                             with torch.no_grad():
                                 ce_r_det = chunked_linear_cross_entropy(
@@ -1715,6 +1803,7 @@ def train_kd(
                                     y,
                                     chunk_size=args.ce_chunk_size,
                                     backend=args.ce_backend,
+                                    bias=det_vocab_bias,
                                 )
                             mr_sum = mr_sum + F.relu(margin_rank_margin + ce_R - ce_r_det)
                         step_total = step_total + margin_rank_weight * (mr_sum / float(n_early))
@@ -1735,6 +1824,12 @@ def train_kd(
                 if scaler.is_enabled():
                     scaler.unscale_(optimizer)
                 grad_norm_t = torch.nn.utils.clip_grad_norm_(student.parameters(), args.grad_clip)
+            elif not scaler.is_enabled():
+                grads = [p.grad for p in student.parameters() if p.grad is not None]
+                if grads:
+                    grad_norm_t = torch.linalg.vector_norm(
+                        torch.stack([g.detach().float().norm() for g in grads])
+                    )
 
             step_skipped = False
             is_log_step = (
@@ -1747,12 +1842,7 @@ def train_kd(
                 scaler.step(optimizer)
                 scaler.update()
             else:
-                should_check_finite = (
-                    bool(getattr(args, "check_finite_grads", False))
-                    or is_log_step
-                    or (args.save_every > 0 and step % args.save_every == 0)
-                )
-                if should_check_finite and grad_norm_t is not None:
+                if grad_norm_t is not None:
                     if is_log_step:
                         # Fuse grad_norm finiteness check and loss readout into a single D2H sync.
                         l_v, kl_v, ce_v, gn_v = torch.stack(
@@ -1761,10 +1851,11 @@ def train_kd(
                         cached_log_vals = (float(l_v), float(kl_v), float(ce_v))
                         is_finite_grad = math.isfinite(float(gn_v))
                     else:
-                        is_finite_grad = bool(torch.isfinite(grad_norm_t))
+                        is_finite_grad = bool(torch.isfinite(grad_norm_t).item())
                     if not is_finite_grad:
                         skipped_steps += 1
                         step_skipped = True
+                        optimizer.zero_grad(set_to_none=True)
                         print(
                             f"[kd] warning: non-finite grad_norm at step {step}; "
                             f"skipping optimizer step (skipped_steps={skipped_steps})",
@@ -1874,7 +1965,13 @@ def train_kd(
                     backup_checkpoint(
                         latest_ckpt, backup_dir=args.backup_dir, backup_url=args.backup_url
                     )
-                rotate_step_checkpoints(out_dir, args.keep_last_ckpts)
+                in_wsd_decay = (
+                    args.lr_schedule == "wsd"
+                    and decay_steps > 0
+                    and step >= decay_start
+                )
+                if not (getattr(args, "keep_decay_ckpts", False) and in_wsd_decay):
+                    rotate_step_checkpoints(out_dir, args.keep_last_ckpts)
 
         final_ckpt = out_dir / "ckpt_final.pt"
         if total_steps > start_step or not final_ckpt.exists():

@@ -15,6 +15,8 @@ import torch
 import torch.nn as nn
 from torch.optim import _functional as opt_F
 
+from sparse_adamw import row_sparse_adamw_step_param
+
 
 def zeropower_via_newtonschulz5(G: torch.Tensor, steps: int = 5) -> torch.Tensor:
     """Orthogonalize a 2D matrix via 5-step quintic Newton-Schulz iteration."""
@@ -104,6 +106,7 @@ class MuonAdamW(torch.optim.Optimizer):
             eps=eps,
             weight_decay=weight_decay,
             use_muon=False,
+            row_sparse=False,
         )
         # Honor `muon_lr` for direct callers that pass `use_muon=True` groups without explicit `lr`.
         raw_params = list(params)
@@ -134,6 +137,7 @@ class MuonAdamW(torch.optim.Optimizer):
 
         for group in self.param_groups:
             use_muon = bool(group.get("use_muon", False))
+            row_sparse = bool(group.get("row_sparse", False))
             lr = float(group["lr"])
             wd = float(group["weight_decay"])
 
@@ -252,6 +256,21 @@ class MuonAdamW(torch.optim.Optimizer):
                         orth = zeropower_via_newtonschulz5(u_s, steps=ns_steps)
                         scale = 0.2 * math.sqrt(max(p_s.shape[0], p_s.shape[1]))
                         p_s.add_(orth, alpha=-lr * scale)
+            elif row_sparse:
+                beta1, beta2 = float(group["betas"][0]), float(group["betas"][1])
+                eps = float(group["eps"])
+                for p in group["params"]:
+                    if p.grad is None:
+                        continue
+                    row_sparse_adamw_step_param(
+                        p,
+                        self.state[p],
+                        lr=lr,
+                        beta1=beta1,
+                        beta2=beta2,
+                        eps=eps,
+                        weight_decay=wd,
+                    )
             else:
                 beta1, beta2 = group["betas"]
                 eps = float(group["eps"])
@@ -342,6 +361,21 @@ def _strip_orig_mod(name: str) -> str:
 def _is_embedding_or_non_muon_2d(name: str) -> bool:
     name = _strip_orig_mod(name)
     return (
+        name.startswith("engram_")
+        or name.startswith("tok_emb.")
+        or name.startswith("emb_proj_in.")
+        or name.startswith("emb_proj_out.")
+        or name.startswith("loop_step_emb.")
+        or name.startswith("step_cond.")
+        or ".attn.gate_proj." in name
+        or name.startswith("attn.gate_proj.")
+        or name.endswith(".attn.gate_proj")
+    )
+
+
+def _is_legacy_embedding_or_non_muon_2d(name: str) -> bool:
+    name = _strip_orig_mod(name)
+    return (
         name.startswith("engram_table.")
         or name.startswith("tok_emb.")
         or name.startswith("emb_proj_in.")
@@ -362,6 +396,18 @@ def _is_no_decay_embedding_or_bias(name: str) -> bool:
     )
 
 
+def _is_no_decay_gate_or_cond(name: str) -> bool:
+    """Zero-init step/FiLM projections and attention output gates must use AdamW with weight_decay=0.0."""
+    name = _strip_orig_mod(name)
+    return (
+        name.startswith("step_cond.step_proj.")
+        or name.startswith("step_cond.film_proj.")
+        or ".attn.gate_proj." in name
+        or name.startswith("attn.gate_proj.")
+        or name.endswith(".attn.gate_proj")
+    )
+
+
 def build_optimizer(
     model: nn.Module,
     optimizer_name: str = "adamw",
@@ -376,6 +422,7 @@ def build_optimizer(
     muon_momentum: float = 0.95,
     use_fused_adamw: bool = False,
     compile_muon_ns: bool = False,
+    engram_sparse_adamw: bool = False,
 ) -> torch.optim.Optimizer:
     """Build either AdamW or Muon+AdamW hybrid optimizer with clean param groups.
 
@@ -400,11 +447,13 @@ def build_optimizer(
                 or "scales" in name
                 or "v_res_lambdas" in name
                 or _is_no_decay_embedding_or_bias(name)
+                or _is_no_decay_gate_or_cond(name)
             ):
                 no_decay_params.append(p)
             else:
                 decay_params.append(p)
 
+        use_row_sparse_engram = bool(engram_sparse_adamw and engram_table_params)
         groups: list[dict[str, Any]] = [
             {
                 "name": "backbone_decay",
@@ -412,6 +461,7 @@ def build_optimizer(
                 "lr": lr,
                 "base_lr": lr,
                 "weight_decay": weight_decay,
+                **({"use_muon": False, "row_sparse": False} if use_row_sparse_engram else {}),
             },
             {
                 "name": "backbone_no_decay",
@@ -419,6 +469,7 @@ def build_optimizer(
                 "lr": lr,
                 "base_lr": lr,
                 "weight_decay": 0.0,
+                **({"use_muon": False, "row_sparse": False} if use_row_sparse_engram else {}),
             },
         ]
         if engram_table_params:
@@ -429,7 +480,21 @@ def build_optimizer(
                     "lr": lr * engram_lr_mult,
                     "base_lr": lr * engram_lr_mult,
                     "weight_decay": engram_weight_decay,
+                    **({"use_muon": False, "row_sparse": True} if use_row_sparse_engram else {}),
                 }
+            )
+        if use_row_sparse_engram:
+            return MuonAdamW(
+                groups,
+                lr=lr,
+                muon_lr=lr,
+                betas=betas,
+                eps=eps,
+                weight_decay=weight_decay,
+                use_fused_adamw=(use_fused_adamw and torch.cuda.is_available()),
+                batched_ns=False,
+                compile_ns=False,
+                slice_fused_projections=False,
             )
         return torch.optim.AdamW(
             groups,
@@ -492,6 +557,7 @@ def build_optimizer(
                 or "scales" in name
                 or "v_res_lambdas" in name
                 or _is_no_decay_embedding_or_bias(name)
+                or _is_no_decay_gate_or_cond(name)
             ):
                 adam_no_decay_params.append(p)
             elif p.ndim == 2 and not _is_embedding_or_non_muon_2d(name):
@@ -516,6 +582,7 @@ def build_optimizer(
                     "base_lr": muon_lr,
                     "weight_decay": muon_weight_decay,
                     "use_muon": True,
+                    "row_sparse": False,
                     "momentum": muon_momentum,
                 }
             )
@@ -528,6 +595,7 @@ def build_optimizer(
                     "base_lr": lr,
                     "weight_decay": weight_decay,
                     "use_muon": False,
+                    "row_sparse": False,
                 }
             )
         if adam_no_decay_params:
@@ -539,6 +607,7 @@ def build_optimizer(
                     "base_lr": lr,
                     "weight_decay": 0.0,
                     "use_muon": False,
+                    "row_sparse": False,
                 }
             )
         if engram_table_params:
@@ -550,6 +619,7 @@ def build_optimizer(
                     "base_lr": lr * engram_lr_mult,
                     "weight_decay": engram_weight_decay,
                     "use_muon": False,
+                    "row_sparse": bool(engram_sparse_adamw),
                 }
             )
         return MuonAdamW(
@@ -573,10 +643,14 @@ def _partition_saved_param_names(
     saved_model_sd: dict[str, torch.Tensor],
     is_muon: bool,
     legacy_emb_decay: bool = False,
+    legacy_gate_cond: bool = False,
 ) -> dict[str, list[tuple[str, torch.Tensor]]]:
     """Reconstruct build_optimizer param-group membership for a saved state_dict."""
     _buffer_suffixes = ("canon_table", "inv_freq", "cos_cached", "sin_cached")
     buckets: dict[str, list[tuple[str, torch.Tensor]]] = {}
+    non_muon_fn = (
+        _is_legacy_embedding_or_non_muon_2d if legacy_gate_cond else _is_embedding_or_non_muon_2d
+    )
 
     for raw_name, tensor in saved_model_sd.items():
         name = _strip_orig_mod(raw_name)
@@ -592,13 +666,14 @@ def _partition_saved_param_names(
             or "scales" in name
             or "v_res_lambdas" in name
             or (not legacy_emb_decay and _is_no_decay_embedding_or_bias(name))
+            or (not legacy_gate_cond and _is_no_decay_gate_or_cond(name))
         )
         if is_muon:
             if name.startswith("engram_table."):
                 gname = "engram_tables"
             elif is_no_decay:
                 gname = "adamw_no_decay"
-            elif tensor.ndim == 2 and not _is_embedding_or_non_muon_2d(name):
+            elif tensor.ndim == 2 and not non_muon_fn(name):
                 gname = "muon_2d"
             else:
                 gname = "adamw_decay"
@@ -631,6 +706,9 @@ def _fuse_state_entries(
                 cat = torch.cat(vals, dim=0)
             except RuntimeError:
                 return None
+            if k == "row_step" and len(expected_shape) == 2 and cat.shape == (expected_shape[0],):
+                fused[k] = cat
+                continue
             if cat.shape != expected_shape:
                 return None
             fused[k] = cat
@@ -641,10 +719,23 @@ def _fuse_state_entries(
 
 
 def _state_matches_shape(st: dict[str, Any], expected_shape: torch.Size) -> bool:
-    for v in st.values():
-        if isinstance(v, torch.Tensor) and v.ndim >= 1 and v.shape != expected_shape:
-            return False
+    for k, v in st.items():
+        if isinstance(v, torch.Tensor) and v.ndim >= 1:
+            if k == "row_step" and len(expected_shape) == 2 and v.shape == (expected_shape[0],):
+                continue
+            if v.shape != expected_shape:
+                return False
     return True
+
+
+def _state_compatible_with_group(st: dict[str, Any], group: dict[str, Any]) -> bool:
+    if not st:
+        return False
+    if bool(group.get("use_muon", False)):
+        return "momentum_buffer" in st
+    if bool(group.get("row_sparse", False)):
+        return "exp_avg" in st and "exp_avg_sq" in st
+    return "exp_avg" in st and "exp_avg_sq" in st and "step" in st
 
 
 def _clone_state_entry(st: dict[str, Any]) -> dict[str, Any]:
@@ -682,12 +773,18 @@ def load_optimizer_state_compat(
             if bool(sg.get("use_muon", False)) != bool(cg.get("use_muon", False)):
                 exact_match = False
                 break
+            if bool(sg.get("row_sparse", False)) != bool(cg.get("row_sparse", False)):
+                exact_match = False
+                break
             if len(sg.get("params", [])) != len(cg["params"]):
                 exact_match = False
                 break
             for pid, p in zip(sg["params"], cg["params"]):
                 st = saved_state.get(pid)
-                if st and not _state_matches_shape(st, p.shape):
+                if st and (
+                    not _state_matches_shape(st, p.shape)
+                    or not _state_compatible_with_group(st, cg)
+                ):
                     exact_match = False
                     break
             if not exact_match:
@@ -695,7 +792,7 @@ def load_optimizer_state_compat(
 
     if exact_match:
         # Preserve current CLI hyperparameters (lr, base_lr, weight_decay, betas, eps,
-        # momentum, param_splits) instead of letting saved group dicts overwrite them.
+        # momentum, param_splits, row_sparse) instead of letting saved group dicts overwrite them.
         _preserve_keys = (
             "lr",
             "base_lr",
@@ -707,6 +804,7 @@ def load_optimizer_state_compat(
             "ns_steps",
             "param_splits",
             "param_split_dims",
+            "row_sparse",
         )
         preserved = [
             {k: g[k] for k in _preserve_keys if k in g}
@@ -718,7 +816,10 @@ def load_optimizer_state_compat(
         return "exact"
 
     # 2. Attempt name-based state fusion from saved_model_sd (unfused -> fused resume).
-    is_cur_muon = isinstance(optimizer, MuonAdamW)
+    is_cur_muon = any(
+        bool(g.get("use_muon", False)) or g.get("name") == "muon_2d"
+        for g in optimizer.param_groups
+    )
     is_saved_muon = any(
         bool(g.get("use_muon", False)) or g.get("name") == "muon_2d"
         for g in saved_groups
@@ -727,31 +828,37 @@ def load_optimizer_state_compat(
     if saved_model_sd is not None and (is_cur_muon == is_saved_muon):
         old_name_to_state: dict[str, dict[str, Any]] = {}
         align_ok = False
-        for legacy_emb_decay in (False, True):
-            saved_buckets = _partition_saved_param_names(
-                saved_model_sd, is_muon=is_saved_muon, legacy_emb_decay=legacy_emb_decay
-            )
-            cand_map: dict[str, dict[str, Any]] = {}
-            ok = True
-            for sg in saved_groups:
-                gname = sg.get("name", "")
-                cand = saved_buckets.get(gname, [])
-                sg_pids = sg.get("params", [])
-                if len(cand) != len(sg_pids):
-                    ok = False
+        for legacy_gate_cond in (False, True):
+            for legacy_emb_decay in (False, True):
+                saved_buckets = _partition_saved_param_names(
+                    saved_model_sd,
+                    is_muon=is_saved_muon,
+                    legacy_emb_decay=legacy_emb_decay,
+                    legacy_gate_cond=legacy_gate_cond,
+                )
+                cand_map: dict[str, dict[str, Any]] = {}
+                ok = True
+                for sg in saved_groups:
+                    gname = sg.get("name", "")
+                    cand = saved_buckets.get(gname, [])
+                    sg_pids = sg.get("params", [])
+                    if len(cand) != len(sg_pids):
+                        ok = False
+                        break
+                    for pid, (pname, ptensor) in zip(sg_pids, cand):
+                        st = saved_state.get(pid)
+                        if st:
+                            if not _state_matches_shape(st, ptensor.shape):
+                                ok = False
+                                break
+                            cand_map[pname] = st
+                    if not ok:
+                        break
+                if ok:
+                    old_name_to_state = cand_map
+                    align_ok = True
                     break
-                for pid, (pname, ptensor) in zip(sg_pids, cand):
-                    st = saved_state.get(pid)
-                    if st:
-                        if not _state_matches_shape(st, ptensor.shape):
-                            ok = False
-                            break
-                        cand_map[pname] = st
-                if not ok:
-                    break
-            if ok:
-                old_name_to_state = cand_map
-                align_ok = True
+            if align_ok:
                 break
 
         if align_ok:
@@ -792,8 +899,10 @@ def load_optimizer_state_compat(
             for cg, cg_sd in zip(optimizer.param_groups, cur_sd["param_groups"]):
                 for p, new_pid in zip(cg["params"], cg_sd["params"]):
                     pname = param_id_to_name.get(id(p), "")
-                    if pname in old_name_to_state and _state_matches_shape(
-                        old_name_to_state[pname], p.shape
+                    if (
+                        pname in old_name_to_state
+                        and _state_matches_shape(old_name_to_state[pname], p.shape)
+                        and _state_compatible_with_group(old_name_to_state[pname], cg)
                     ):
                         new_state[new_pid] = _clone_state_entry(old_name_to_state[pname])
                         matched += 1
@@ -826,7 +935,7 @@ def load_optimizer_state_compat(
                             [old_name_to_state[n] for n in legacy_eng_names], p.shape
                         )
 
-                    if fused_st is not None:
+                    if fused_st is not None and _state_compatible_with_group(fused_st, cg):
                         new_state[new_pid] = fused_st
                         fused += 1
                     else:

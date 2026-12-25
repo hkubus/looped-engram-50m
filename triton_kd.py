@@ -321,6 +321,7 @@ if HAS_TRITON:
     def _linear_kd_fwd_kernel(
         X_ptr,
         W_ptr,
+        B_ptr,
         T_ptr,
         LSE2_T_ptr,
         LSE2_1_ptr,
@@ -343,6 +344,7 @@ if HAS_TRITON:
         USE_IEEE: tl.constexpr,
         IS_TEMP_ONE: tl.constexpr,
         NEED_CE: tl.constexpr,
+        HAS_BIAS: tl.constexpr,
     ):
         LOG2E: tl.constexpr = 1.4426950408889634
         LN2: tl.constexpr = 0.6931471805599453
@@ -412,6 +414,21 @@ if HAS_TRITON:
             else:
                 logits = tl.dot(x_tile, tl.trans(w_tile), out_dtype=tl.float32)
 
+            if HAS_BIAS:
+                if EVEN_V:
+                    b_tile = tl.load(
+                        B_ptr + v_start + v_init, eviction_policy="evict_last"
+                    ).to(tl.float32)
+                else:
+                    v_mask = (v_start + v_init) < V
+                    b_tile = tl.load(
+                        B_ptr + v_start + v_init,
+                        mask=v_mask,
+                        other=0.0,
+                        eviction_policy="evict_last",
+                    ).to(tl.float32)
+                logits = logits + b_tile[None, :]
+
             if not EVEN_V:
                 v_mask = (v_start + v_init) < V
                 logits = tl.where(v_mask[None, :], logits, float("-inf"))
@@ -462,6 +479,9 @@ if HAS_TRITON:
             else:
                 w_target = tl.load(wt_ptrs, mask=valid[:, None] & d_mask[None, :], other=0.0)
             target_logit = tl.sum(x_tile.to(tl.float32) * w_target.to(tl.float32), axis=1)
+            if HAS_BIAS:
+                b_target = tl.load(B_ptr + safe_t, mask=valid, other=0.0).to(tl.float32)
+                target_logit = target_logit + b_target
             ce_loss_i = tl.where(valid, lse2_1 * LN2 - target_logit, 0.0)
             tl.store(CE_LOSS_ptr + n_offs, ce_loss_i, mask=n_mask)
             if not IS_TEMP_ONE:
@@ -472,6 +492,7 @@ if HAS_TRITON:
     def _gather_topk_logits_kernel(
         X_ptr,
         W_ptr,
+        B_ptr,
         IDX_ptr,
         OUT_ptr,
         N,
@@ -487,6 +508,7 @@ if HAS_TRITON:
         stride_ok,
         D_PAD: tl.constexpr,
         EVEN_D: tl.constexpr,
+        HAS_BIAS: tl.constexpr,
     ):
         pid = tl.program_id(0)
         n = pid // K
@@ -508,6 +530,8 @@ if HAS_TRITON:
             wv = tl.load(w_ptrs, mask=d_mask, other=0.0).to(tl.float32)
 
         dot_val = tl.sum(xv * wv, axis=0)
+        if HAS_BIAS:
+            dot_val = dot_val + tl.load(B_ptr + idx_val).to(tl.float32)
         tl.store(OUT_ptr + n.to(tl.int64) * stride_on + k.to(tl.int64) * stride_ok, dot_val)
 
     @triton.autotune(
@@ -519,6 +543,7 @@ if HAS_TRITON:
     def _linear_kd_dx_kernel(
         X_ptr,
         W_ptr,
+        B_ptr,
         LSE2_T_ptr,
         LSE2_1_ptr,
         REL_A_KL_ptr,
@@ -545,6 +570,7 @@ if HAS_TRITON:
         USE_IEEE: tl.constexpr,
         IS_TEMP_ONE: tl.constexpr,
         NEED_CE: tl.constexpr,
+        HAS_BIAS: tl.constexpr,
     ):
         LOG2E: tl.constexpr = 1.4426950408889634
 
@@ -617,6 +643,20 @@ if HAS_TRITON:
                 )
             else:
                 logits = tl.dot(x_tile, tl.trans(w_tile), out_dtype=tl.float32)
+            if HAS_BIAS:
+                if EVEN_V:
+                    b_tile = tl.load(
+                        B_ptr + v_start + v_init, eviction_policy="evict_last"
+                    ).to(tl.float32)
+                else:
+                    v_mask = (v_start + v_init) < V
+                    b_tile = tl.load(
+                        B_ptr + v_start + v_init,
+                        mask=v_mask,
+                        other=0.0,
+                        eviction_policy="evict_last",
+                    ).to(tl.float32)
+                logits = logits + b_tile[None, :]
             if not EVEN_V:
                 v_mask = (v_start + v_init) < V
                 logits = tl.where(v_mask[None, :], logits, float("-inf"))
@@ -671,12 +711,14 @@ if HAS_TRITON:
     def _linear_kd_dw_kernel(
         X_ptr,
         W_ptr,
+        B_ptr,
         LSE2_T_ptr,
         LSE2_1_ptr,
         REL_A_KL_ptr,
         REL_A_CE_ptr,
         MAX_S_ptr,
         DW_ptr,
+        DB_ptr,
         N,
         V,
         D,
@@ -697,6 +739,9 @@ if HAS_TRITON:
         USE_IEEE: tl.constexpr,
         IS_TEMP_ONE: tl.constexpr,
         NEED_CE: tl.constexpr,
+        HAS_BIAS: tl.constexpr,
+        NEEDS_DW: tl.constexpr,
+        NEEDS_DB: tl.constexpr,
     ):
         LOG2E: tl.constexpr = 1.4426950408889634
 
@@ -724,8 +769,13 @@ if HAS_TRITON:
                 other=0.0,
                 eviction_policy="evict_first",
             )
+        if HAS_BIAS:
+            b_tile = tl.load(
+                B_ptr + v_offs, mask=v_mask, other=0.0, eviction_policy="evict_first"
+            ).to(tl.float32)
 
         dw_acc = tl.zeros([BLOCK_V, D_PAD], dtype=tl.float32)
+        db_acc = tl.zeros([BLOCK_V], dtype=tl.float32)
 
         n_init = tl.arange(0, BLOCK_N)
         x_ptrs = (
@@ -783,6 +833,8 @@ if HAS_TRITON:
                 )
             else:
                 logits = tl.dot(w_tile, tl.trans(x_tile), out_dtype=tl.float32)
+            if HAS_BIAS:
+                logits = logits + b_tile[:, None]
 
             if IS_TEMP_ONE:
                 p_t = tl.exp2(logits * LOG2E - lse2_t[None, :])
@@ -797,33 +849,39 @@ if HAS_TRITON:
                     p_1 = tl.exp2(logits * LOG2E - lse2_1[None, :])
                     coeff = coeff + rel_a_ce[None, :] * p_1
 
-            if PROB_SCALE != 1.0:
-                coeff_cast = (coeff * PROB_SCALE).to(w_tile.dtype)
-            else:
-                coeff_cast = coeff.to(w_tile.dtype)
+            if NEEDS_DB:
+                db_acc += tl.sum(coeff, axis=1)
+            if NEEDS_DW:
+                if PROB_SCALE != 1.0:
+                    coeff_cast = (coeff * PROB_SCALE).to(w_tile.dtype)
+                else:
+                    coeff_cast = coeff.to(w_tile.dtype)
 
-            if USE_IEEE:
-                dw_acc = tl.dot(
-                    coeff_cast, x_tile, acc=dw_acc, input_precision="ieee", out_dtype=tl.float32
-                )
-            else:
-                dw_acc = tl.dot(coeff_cast, x_tile, acc=dw_acc, out_dtype=tl.float32)
+                if USE_IEEE:
+                    dw_acc = tl.dot(
+                        coeff_cast, x_tile, acc=dw_acc, input_precision="ieee", out_dtype=tl.float32
+                    )
+                else:
+                    dw_acc = tl.dot(coeff_cast, x_tile, acc=dw_acc, out_dtype=tl.float32)
             x_ptrs += x_step
 
-        if PROB_SCALE != 1.0:
-            dw_out = dw_acc * ((1.0 / PROB_SCALE) * max_s)
-        else:
-            dw_out = dw_acc * max_s
+        if NEEDS_DW:
+            if PROB_SCALE != 1.0:
+                dw_out = dw_acc * ((1.0 / PROB_SCALE) * max_s)
+            else:
+                dw_out = dw_acc * max_s
 
-        dw_ptrs = (
-            DW_ptr
-            + v_offs[:, None].to(tl.int64) * stride_dwv
-            + d_offs[None, :].to(tl.int64) * stride_dwd
-        )
-        if EVEN_D:
-            tl.store(dw_ptrs, dw_out, mask=v_mask[:, None])
-        else:
-            tl.store(dw_ptrs, dw_out, mask=v_mask[:, None] & d_mask[None, :])
+            dw_ptrs = (
+                DW_ptr
+                + v_offs[:, None].to(tl.int64) * stride_dwv
+                + d_offs[None, :].to(tl.int64) * stride_dwd
+            )
+            if EVEN_D:
+                tl.store(dw_ptrs, dw_out, mask=v_mask[:, None])
+            else:
+                tl.store(dw_ptrs, dw_out, mask=v_mask[:, None] & d_mask[None, :])
+        if NEEDS_DB:
+            tl.store(DB_ptr + v_offs, db_acc * max_s, mask=v_mask)
 
 
 class _TritonTopKKDFunction(torch.autograd.Function):
@@ -845,18 +903,21 @@ class _TritonTopKKDFunction(torch.autograd.Function):
         tail_bucket: bool,
         kl_mode: str,
         skew_alpha: float,
+        bias: Optional[torch.Tensor] = None,
     ) -> Tuple[torch.Tensor, torch.Tensor]:
         N, D = x.shape
         V, _ = weight.shape
         K = topk_idx.shape[1]
         device = x.device
+        if bias is not None and (bias.ndim != 1 or bias.shape[0] != V):
+            raise ValueError(f"Bias shape mismatch: bias.shape={tuple(bias.shape)} vs V={V}")
 
         if N == 0 or V == 0:
             zero = torch.zeros((), dtype=torch.float32, device=device)
             empty_f = torch.empty((0,), dtype=torch.float32, device=device)
             empty_k = torch.empty((0, K), dtype=torch.float32, device=device)
             ctx.save_for_backward(
-                x, weight, topk_idx, targets, kl_mask, empty_f, empty_f, empty_f, empty_k, zero, zero
+                x, weight, topk_idx, targets, kl_mask, empty_f, empty_f, empty_f, empty_k, zero, zero, bias
             )
             ctx.x_dtype = x.dtype
             ctx.w_dtype = weight.dtype
@@ -869,6 +930,8 @@ class _TritonTopKKDFunction(torch.autograd.Function):
         mm_dtype = _matmul_dtype(x, weight)
         x_mm = (x if x.dtype == mm_dtype else x.to(mm_dtype)).contiguous()
         w_mm = (weight if weight.dtype == mm_dtype else weight.to(mm_dtype)).contiguous()
+        has_bias = bias is not None
+        b_arg = bias.contiguous() if bias is not None else w_mm
         idx_c = (topk_idx if topk_idx.dtype == torch.long else topk_idx.long()).contiguous()
         has_targets = targets is not None
         need_ce = has_targets and (alpha < 1.0)
@@ -904,6 +967,7 @@ class _TritonTopKKDFunction(torch.autograd.Function):
             _linear_kd_fwd_kernel[grid_n](
                 x_mm,
                 w_mm,
+                b_arg,
                 t_c,
                 lse2_t,
                 lse2_1,
@@ -924,6 +988,7 @@ class _TritonTopKKDFunction(torch.autograd.Function):
                 USE_IEEE=use_ieee,
                 IS_TEMP_ONE=is_temp_one,
                 NEED_CE=need_ce,
+                HAS_BIAS=has_bias,
             )
 
             s_topk_logits = torch.empty((N, K), dtype=torch.float32, device=device)
@@ -931,6 +996,7 @@ class _TritonTopKKDFunction(torch.autograd.Function):
                 _gather_topk_logits_kernel[(N * K,)](
                     x_mm,
                     w_mm,
+                    b_arg,
                     idx_c,
                     s_topk_logits,
                     N,
@@ -946,6 +1012,7 @@ class _TritonTopKKDFunction(torch.autograd.Function):
                     s_topk_logits.stride(1),
                     D_PAD=d_pad,
                     EVEN_D=even_d,
+                    HAS_BIAS=has_bias,
                 )
 
             ln2 = 0.6931471805599453
@@ -980,7 +1047,7 @@ class _TritonTopKKDFunction(torch.autograd.Function):
                 ce_sum = torch.zeros((), dtype=torch.float32, device=device)
 
         ctx.save_for_backward(
-            x_mm, w_mm, idx_c, targets, kl_mask, lse2_t, lse2_1, a_kl, b_kl, kl_denom, ce_denom
+            x_mm, w_mm, idx_c, targets, kl_mask, lse2_t, lse2_1, a_kl, b_kl, kl_denom, ce_denom, bias
         )
         ctx.x_dtype = x.dtype
         ctx.w_dtype = weight.dtype
@@ -1005,6 +1072,7 @@ class _TritonTopKKDFunction(torch.autograd.Function):
             b_kl,
             kl_denom,
             ce_denom,
+            bias,
         ) = ctx.saved_tensors
         x_dtype = ctx.x_dtype
         w_dtype = ctx.w_dtype
@@ -1015,14 +1083,22 @@ class _TritonTopKKDFunction(torch.autograd.Function):
 
         needs_dx = bool(ctx.needs_input_grad[0])
         needs_dw = bool(ctx.needs_input_grad[1])
+        want_db = (bias is not None) and (len(ctx.needs_input_grad) > 13) and bool(ctx.needs_input_grad[13])
         N, D = x_mm.shape
         V, _ = w_mm.shape
         K = idx_c.shape[1]
 
-        if N == 0 or V == 0 or (not needs_dx and not needs_dw) or (grad_kl is None and grad_ce is None):
+        if (
+            N == 0
+            or V == 0
+            or (not needs_dx and not needs_dw and not want_db)
+            or (grad_kl is None and grad_ce is None)
+        ):
             dx = torch.zeros((N, D), dtype=x_dtype, device=x_mm.device) if needs_dx else None
             dw = torch.zeros((V, D), dtype=w_dtype, device=w_mm.device) if needs_dw else None
-            return dx, dw, None, None, None, None, None, None, None, None, None, None, None
+            db = torch.zeros_like(bias) if (want_db and bias is not None) else None
+            grads = (dx, dw, None, None, None, None, None, None, None, None, None, None, None, db)
+            return grads[: len(ctx.needs_input_grad)]
 
         device = x_mm.device
         is_temp_one = float(temperature) == 1.0
@@ -1030,6 +1106,8 @@ class _TritonTopKKDFunction(torch.autograd.Function):
         has_targets = targets is not None
         need_ce = has_targets and (alpha < 1.0) and (grad_ce is not None)
         need_kl = grad_kl is not None
+        has_bias = bias is not None
+        b_arg = bias.contiguous() if bias is not None else w_mm
 
         with torch.amp.autocast(device_type=device.type, enabled=False):
             zero_f = torch.zeros((), dtype=torch.float32, device=device)
@@ -1076,6 +1154,7 @@ class _TritonTopKKDFunction(torch.autograd.Function):
                 _linear_kd_dx_kernel[grid_n](
                     x_mm,
                     w_mm,
+                    b_arg,
                     lse2_t,
                     lse2_1,
                     rel_a_kl,
@@ -1100,6 +1179,7 @@ class _TritonTopKKDFunction(torch.autograd.Function):
                     USE_IEEE=use_ieee,
                     IS_TEMP_ONE=is_temp_one,
                     NEED_CE=need_ce,
+                    HAS_BIAS=has_bias,
                 )
                 # Sparse top-K contribution: sum_k b_kl_eff[n, k] * W[idx[n, k]]
                 # Chunked vectorized gather avoids 4*K Python-loop kernel launches & K passes over dx_fp32.
@@ -1118,18 +1198,30 @@ class _TritonTopKKDFunction(torch.autograd.Function):
                 dx = dx_fp32.to(x_dtype)
 
             dw: Optional[torch.Tensor] = None
-            if needs_dw:
-                dw_fp32 = torch.empty((V, D), dtype=torch.float32, device=device)
+            db: Optional[torch.Tensor] = None
+            if needs_dw or want_db:
+                dw_fp32 = (
+                    torch.empty((V, D), dtype=torch.float32, device=device)
+                    if needs_dw
+                    else torch.empty((1, 1), dtype=torch.float32, device=device)
+                )
+                db_fp32 = (
+                    torch.empty((V,), dtype=torch.float32, device=device)
+                    if want_db
+                    else torch.empty((1,), dtype=torch.float32, device=device)
+                )
                 grid_v = lambda meta: (triton.cdiv(V, meta["BLOCK_V"]),)
                 _linear_kd_dw_kernel[grid_v](
                     x_mm,
                     w_mm,
+                    b_arg,
                     lse2_t,
                     lse2_1,
                     rel_a_kl,
                     rel_a_ce,
                     max_s_buf,
                     dw_fp32,
+                    db_fp32,
                     N,
                     V,
                     D,
@@ -1148,22 +1240,37 @@ class _TritonTopKKDFunction(torch.autograd.Function):
                     USE_IEEE=use_ieee,
                     IS_TEMP_ONE=is_temp_one,
                     NEED_CE=need_ce,
+                    HAS_BIAS=has_bias,
+                    NEEDS_DW=needs_dw,
+                    NEEDS_DB=want_db,
                 )
-                x_fp32 = x_mm.float()
-                if need_kl and K > 0:
-                    sp_chunk = max(1, min(N, (16384 * 8) // max(1, K)))
-                    for s0 in range(0, N, sp_chunk):
-                        s1 = min(s0 + sp_chunk, N)
-                        vals = (b_kl_eff[s0:s1].unsqueeze(-1) * x_fp32[s0:s1].unsqueeze(1)).reshape(-1, D)
-                        dw_fp32.index_add_(0, idx_c[s0:s1].reshape(-1), vals)
-                if need_ce and safe_t is not None:
-                    dw_fp32.index_add_(0, safe_t, -(a_ce_eff.unsqueeze(-1) * x_fp32))
-                dw = dw_fp32.to(w_dtype)
+                if needs_dw:
+                    x_fp32 = x_mm.float()
+                    if need_kl and K > 0:
+                        sp_chunk = max(1, min(N, (16384 * 8) // max(1, K)))
+                        for s0 in range(0, N, sp_chunk):
+                            s1 = min(s0 + sp_chunk, N)
+                            vals = (b_kl_eff[s0:s1].unsqueeze(-1) * x_fp32[s0:s1].unsqueeze(1)).reshape(-1, D)
+                            dw_fp32.index_add_(0, idx_c[s0:s1].reshape(-1), vals)
+                    if need_ce and safe_t is not None:
+                        dw_fp32.index_add_(0, safe_t, -(a_ce_eff.unsqueeze(-1) * x_fp32))
+                    dw = dw_fp32.to(w_dtype)
+                if want_db and bias is not None:
+                    if need_kl and K > 0:
+                        db_fp32.index_add_(0, idx_c.reshape(-1), b_kl_eff.reshape(-1))
+                    if need_ce and safe_t is not None:
+                        db_fp32.index_add_(0, safe_t, -a_ce_eff)
+                    db = db_fp32.to(bias.dtype)
 
-        return dx, dw, None, None, None, None, None, None, None, None, None, None, None
+        grads = (dx, dw, None, None, None, None, None, None, None, None, None, None, None, db)
+        return grads[: len(ctx.needs_input_grad)]
 
 
-def should_use_triton_kd(x: torch.Tensor, weight: torch.Tensor) -> bool:
+def should_use_triton_kd(
+    x: torch.Tensor,
+    weight: torch.Tensor,
+    bias: Optional[torch.Tensor] = None,
+) -> bool:
     """Return True when the fused L2-streaming Triton Linear-TopK-KD kernel should be used."""
     return (
         has_triton_kd()
@@ -1173,6 +1280,10 @@ def should_use_triton_kd(x: torch.Tensor, weight: torch.Tensor) -> bool:
         and weight.ndim == 2
         and x.shape[-1] == weight.shape[1]
         and weight.shape[1] <= 256
+        and (
+            bias is None
+            or (bias.is_cuda and bias.device == x.device and bias.ndim == 1 and bias.shape[0] == weight.shape[0])
+        )
     )
 
 
@@ -1191,6 +1302,7 @@ def triton_topk_kd_loss(
     teacher_logZ: Optional[torch.Tensor] = None,
     kl_mode: str = "forward",
     skew_alpha: float = 0.5,
+    bias: Optional[torch.Tensor] = None,
 ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """Fused L2-streaming Triton Linear-TopK-KD loss with automatic CPU/non-Triton fallback.
 
@@ -1205,6 +1317,10 @@ def triton_topk_kd_loss(
         raise ValueError(f"Unknown kl_mode {kl_mode!r}. Expected 'forward' or 'skew'.")
     if not (0.0 <= skew_alpha < 1.0):
         raise ValueError(f"skew_alpha must be in [0, 1), got {skew_alpha}")
+    if bias is not None and (bias.ndim != 1 or bias.shape[0] != weight.shape[0]):
+        raise ValueError(
+            f"Bias shape mismatch: bias.shape={tuple(bias.shape)} vs V={weight.shape[0]}"
+        )
 
     x = hidden_emb.reshape(-1, hidden_emb.shape[-1])
     idx = teacher_topk_idx.reshape(-1, teacher_topk_idx.shape[-1])
@@ -1215,7 +1331,7 @@ def triton_topk_kd_loss(
     km = kl_mask.reshape(-1).to(dtype=torch.bool, device=x.device) if kl_mask is not None else None
     t_logz = teacher_logZ.reshape(-1).to(dtype=torch.float32, device=x.device) if teacher_logZ is not None else None
 
-    if should_use_triton_kd(x, weight) and not t_logits.requires_grad:
+    if should_use_triton_kd(x, weight, bias=bias) and not t_logits.requires_grad:
         kl_mean, ce_mean = _TritonTopKKDFunction.apply(
             x,
             weight,
@@ -1230,6 +1346,7 @@ def triton_topk_kd_loss(
             bool(tail_bucket),
             str(kl_mode),
             float(skew_alpha),
+            bias,
         )
         total = alpha * kl_mean + (1.0 - alpha) * ce_mean
         return total, kl_mean, ce_mean
@@ -1252,4 +1369,5 @@ def triton_topk_kd_loss(
         kl_mode=kl_mode,
         skew_alpha=skew_alpha,
         backend="chunked",
+        bias=bias,
     )

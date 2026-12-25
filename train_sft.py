@@ -699,7 +699,7 @@ def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
     p.add_argument(
         "--check-finite-grads",
         action="store_true",
-        help="Check grad_norm finiteness on every step (adds a host sync; default checks on log/save steps only)",
+        help="Deprecated no-op flag: grad_norm finiteness is now always checked on every optimizer step",
     )
     p.add_argument("--warmup-frac", type=float, default=0.05)
     p.add_argument("--decay-frac", type=float, default=0.20)
@@ -744,7 +744,7 @@ def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
     p.add_argument(
         "--deep-supervision",
         type=str,
-        default="full",
+        default=None,
         choices=["full", "stochastic", "final_only"],
     )
     p.add_argument(
@@ -798,6 +798,8 @@ def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
             args.lr_schedule = "wsd"
         if args.grad_checkpoint_mode is None:
             args.grad_checkpoint_mode = "loop"
+        if args.deep_supervision is None:
+            args.deep_supervision = "stochastic"
         if args.loop_schedule is None:
             args.loop_schedule = "curriculum"
         if args.min_loops == 0 and args.max_loops == 0:
@@ -810,6 +812,8 @@ def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
             args.lr_schedule = "cosine"
         if args.grad_checkpoint_mode is None:
             args.grad_checkpoint_mode = "none"
+        if args.deep_supervision is None:
+            args.deep_supervision = "full"
         if args.loop_schedule is None:
             args.loop_schedule = "uniform"
     return args
@@ -954,16 +958,58 @@ def train_sft(
             loop_step_emb = getattr(model, "loop_step_emb", None)
             loop_attn_scales = getattr(model, "loop_attn_scales", None)
             loop_ffn_scales = getattr(model, "loop_ffn_scales", None)
+            v_res_lambdas = getattr(model, "v_res_lambdas", None)
+            engram_core_gate = getattr(model, "engram_core_gate", None)
+            loop_gate_bias = (
+                getattr(engram_core_gate, "loop_gate_bias", None)
+                if engram_core_gate is not None
+                else None
+            )
+            loop_gate_temp = (
+                getattr(engram_core_gate, "loop_gate_temp", None)
+                if engram_core_gate is not None
+                else None
+            )
             if prev_max_trained >= 1:
                 with torch.no_grad():
                     src_idx = prev_max_trained - 1
                     for slot in range(prev_max_trained, min(loop_max, cfg.max_loops)):
-                        if loop_step_emb is not None:
+                        if (
+                            loop_step_emb is not None
+                            and src_idx < loop_step_emb.weight.shape[0]
+                            and slot < loop_step_emb.weight.shape[0]
+                        ):
                             loop_step_emb.weight[slot].copy_(loop_step_emb.weight[src_idx])
-                        if loop_attn_scales is not None:
+                        if (
+                            loop_attn_scales is not None
+                            and src_idx < loop_attn_scales.shape[0]
+                            and slot < loop_attn_scales.shape[0]
+                        ):
                             loop_attn_scales[slot].copy_(loop_attn_scales[src_idx])
-                        if loop_ffn_scales is not None:
+                        if (
+                            loop_ffn_scales is not None
+                            and src_idx < loop_ffn_scales.shape[0]
+                            and slot < loop_ffn_scales.shape[0]
+                        ):
                             loop_ffn_scales[slot].copy_(loop_ffn_scales[src_idx])
+                        if (
+                            v_res_lambdas is not None
+                            and src_idx < v_res_lambdas.shape[0]
+                            and slot < v_res_lambdas.shape[0]
+                        ):
+                            v_res_lambdas[slot].copy_(v_res_lambdas[src_idx])
+                        if (
+                            loop_gate_bias is not None
+                            and src_idx < loop_gate_bias.shape[0]
+                            and slot < loop_gate_bias.shape[0]
+                        ):
+                            loop_gate_bias[slot].copy_(loop_gate_bias[src_idx])
+                        if (
+                            loop_gate_temp is not None
+                            and src_idx < loop_gate_temp.shape[0]
+                            and slot < loop_gate_temp.shape[0]
+                        ):
+                            loop_gate_temp[slot].copy_(loop_gate_temp[src_idx])
             cfg.max_trained_loops = loop_max
             model.cfg.max_trained_loops = loop_max
 
@@ -1006,13 +1052,17 @@ def train_sft(
     start_step = 0
     tokens_seen = 0
     if resume_payload is not None:
-        opt_resume_status = load_optimizer_state_compat(
-            optimizer,
-            resume_payload["optimizer_state_dict"],
-            unwrap_model(model),
-            saved_model_sd=resume_payload.get("model_state_dict"),
-        )
-        if scaler.is_enabled() and "scaler_state_dict" in resume_payload:
+        saved_opt_sd = resume_payload.get("optimizer_state_dict")
+        if saved_opt_sd is not None:
+            opt_resume_status = load_optimizer_state_compat(
+                optimizer,
+                saved_opt_sd,
+                unwrap_model(model),
+                saved_model_sd=resume_payload.get("model_state_dict"),
+            )
+        else:
+            opt_resume_status = "fresh (no optimizer_state_dict in checkpoint)"
+        if scaler.is_enabled() and resume_payload.get("scaler_state_dict") is not None:
             scaler.load_state_dict(resume_payload["scaler_state_dict"])
         start_step = int(resume_payload.get("step", 0))
         tokens_seen = int(resume_payload.get("tokens_seen", 0))
@@ -1174,23 +1224,24 @@ def train_sft(
                 if scaler.is_enabled():
                     scaler.unscale_(optimizer)
                 total_norm = torch.nn.utils.clip_grad_norm_(model.parameters(), args.grad_clip)
-                should_check_finite = (
-                    bool(getattr(args, "check_finite_grads", False))
-                    or (args.log_every > 0 and step % args.log_every == 0)
-                    or (args.save_every > 0 and step % args.save_every == 0)
-                    or step == start_step + 1
-                    or step == total_steps
-                )
-                if (
-                    not scaler.is_enabled()
-                    and should_check_finite
-                    and not bool(torch.isfinite(total_norm).item())
-                ):
+                if not scaler.is_enabled() and not bool(torch.isfinite(total_norm).item()):
                     step_ok = False
                     print(
                         f"[sft-warn] step={step} non-finite grad_norm={total_norm}; skipping step",
                         flush=True,
                     )
+            elif not scaler.is_enabled():
+                grads = [p.grad for p in model.parameters() if p.grad is not None]
+                if grads:
+                    total_norm = torch.linalg.vector_norm(
+                        torch.stack([torch.linalg.vector_norm(g.detach().float()) for g in grads])
+                    )
+                    if not bool(torch.isfinite(total_norm).item()):
+                        step_ok = False
+                        print(
+                            f"[sft-warn] step={step} non-finite grad_norm={total_norm}; skipping step",
+                            flush=True,
+                        )
 
             if step_ok:
                 if scaler.is_enabled():
