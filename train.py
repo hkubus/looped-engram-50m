@@ -858,6 +858,18 @@ def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
     p.add_argument("--backup-url", type=str, default="", help="Optional HTTP PUT base URL to upload checkpoints (e.g. copyparty)")
     p.add_argument("--num-loops", type=int, default=0, help="Override default_num_loops if > 0")
     p.add_argument(
+        "--no-quad-rbf-head",
+        action="store_true",
+        help="Disable Signed Hermite-2 Quad-RBF output head (sets use_quad_rbf_head=False)",
+    )
+    p.add_argument(
+        "--engram-version",
+        type=int,
+        default=None,
+        choices=[1, 2, 4],
+        help="Optional override for ModelConfig.engram_version (1, 2, or 4)",
+    )
+    p.add_argument(
         "--small-engram-for-test",
         action="store_true",
         help="Shrink Engram prime sizes for fast CPU smoke testing (never use for real runs)",
@@ -932,6 +944,10 @@ def train(args: argparse.Namespace) -> dict:
     }
     if args.num_loops > 0:
         overrides["default_num_loops"] = args.num_loops
+    if getattr(args, "no_quad_rbf_head", False):
+        overrides["use_quad_rbf_head"] = False
+    if getattr(args, "engram_version", None) is not None:
+        overrides["engram_version"] = int(args.engram_version)
     if z_loss_override is not None:
         overrides["z_loss_weight"] = float(z_loss_override)
     if args.small_engram_for_test:

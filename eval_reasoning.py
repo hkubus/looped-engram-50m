@@ -37,6 +37,7 @@ from typing import Any, Optional
 
 import torch
 
+from chat import ThinkLoopBreaker, sample_next_token
 from config import QWEN_EOT_TOKEN_ID, QWEN_IM_END_TOKEN_ID, QWEN_IM_START_TOKEN_ID
 from eval_mc import load_model_from_checkpoint
 from model import LoopedKVCache, apply_loopcd_logits, count_parameters
@@ -1018,6 +1019,21 @@ def _generate_custom_exact_batch(
     loopcd_early_loop: int = 1,
     loopcd_alpha: float = 0.0,
     loopcd_beta: float = 0.0,
+    temperature: float = 0.0,
+    top_p: float = 0.9,
+    top_k: int = 50,
+    min_p: float = 0.0,
+    repetition_penalty: float = 1.0,
+    dry_multiplier: float = 0.0,
+    dry_base: float = 1.75,
+    dry_allowed_length: int = 2,
+    dry_range: int = 256,
+    xtc_probability: float = 0.0,
+    xtc_threshold: float = 0.1,
+    think_loop_breaker: bool = False,
+    think_loop_window: int = 24,
+    think_loop_threshold: float = 0.55,
+    think_loop_streak: int = 3,
 ) -> list[str]:
     """Exact greedy generation for a batch of prompts sharing the same token length.
 
@@ -1053,6 +1069,26 @@ def _generate_custom_exact_batch(
         ("return_logits" in fwd_params)
         and ("return_final_hidden" in fwd_params)
         and callable(getattr(model, "_project_logits_from_emb", None))
+        and not bool(getattr(model, "use_quad_rbf_head", False))
+    )
+    use_tier0_sampler = (
+        float(temperature) > 0.0
+        or float(repetition_penalty) != 1.0
+        or float(dry_multiplier) > 0.0
+        or float(xtc_probability) > 0.0
+        or (0.0 < float(min_p) < 1.0)
+    )
+    loop_breakers = (
+        [
+            ThinkLoopBreaker(
+                window=think_loop_window,
+                repeat_threshold=think_loop_threshold,
+                streak_limit=think_loop_streak,
+            )
+            for _ in range(bsz)
+        ]
+        if think_loop_breaker
+        else None
     )
     supports_loopcd = ("loopcd_mode" in fwd_params) and (num_loops is not None)
     loopcd_kwargs: dict[str, Any] = {}
@@ -1130,7 +1166,30 @@ def _generate_custom_exact_batch(
             else:
                 out = model(seq, num_loops=num_loops, **loopcd_kwargs)
                 next_logits = out.logits[:, -1, :]
-        next_ids = next_logits.argmax(dim=-1).tolist()
+        if use_tier0_sampler:
+            next_ids = [
+                pad_id
+                if finished[i]
+                else sample_next_token(
+                    next_logits[i],
+                    generated_ids=generated[i],
+                    temperature=temperature,
+                    top_p=top_p,
+                    top_k=top_k,
+                    min_p=min_p,
+                    repetition_penalty=repetition_penalty,
+                    dry_multiplier=dry_multiplier,
+                    dry_base=dry_base,
+                    dry_allowed_length=dry_allowed_length,
+                    dry_range=dry_range,
+                    xtc_probability=xtc_probability,
+                    xtc_threshold=xtc_threshold,
+                    in_think=in_think[i],
+                )
+                for i in range(bsz)
+            ]
+        else:
+            next_ids = next_logits.argmax(dim=-1).tolist()
 
         append_col: list[int] = []
         for i in range(bsz):
@@ -1176,11 +1235,19 @@ def _generate_custom_exact_batch(
                     if "</think>" in tail_low:
                         in_think[i] = False
                         last_think_event_pos[i] = len(generated[i])
+                        if loop_breakers is not None:
+                            loop_breakers[i].reset()
                     else:
                         think_tokens[i] += 1
-                        if think_tokens[i] >= max_think_tokens:
+                        tripped_breaker = (
+                            loop_breakers is not None
+                            and loop_breakers[i].update(tok, in_think=True)
+                        )
+                        if think_tokens[i] >= max_think_tokens or tripped_breaker:
                             in_think[i] = False
                             last_think_event_pos[i] = len(generated[i])
+                            if loop_breakers is not None:
+                                loop_breakers[i].reset()
                             if think_close_ids:
                                 pending_force[i].extend(think_close_ids)
 
@@ -1211,8 +1278,23 @@ def generate_custom(
     loopcd_early_loop: int = 1,
     loopcd_alpha: float = 0.0,
     loopcd_beta: float = 0.0,
+    temperature: float = 0.0,
+    top_p: float = 0.9,
+    top_k: int = 50,
+    min_p: float = 0.0,
+    repetition_penalty: float = 1.0,
+    dry_multiplier: float = 0.0,
+    dry_base: float = 1.75,
+    dry_allowed_length: int = 2,
+    dry_range: int = 256,
+    xtc_probability: float = 0.0,
+    xtc_threshold: float = 0.1,
+    think_loop_breaker: bool = False,
+    think_loop_window: int = 24,
+    think_loop_threshold: float = 0.55,
+    think_loop_streak: int = 3,
 ) -> list[str]:
-    """Generate greedy completions for custom 50M models with length-exact batching."""
+    """Generate completions for custom 50M models with length-exact batching."""
     # Truncate only the user prompt body if prompt alone leaves no room for output,
     # preserving ChatML header/assistant turn boundaries.
     max_prompt_len = max(1, max_seq_len - min(max_new_tokens, max_seq_len // 2))
@@ -1249,6 +1331,21 @@ def generate_custom(
                 loopcd_early_loop=loopcd_early_loop,
                 loopcd_alpha=loopcd_alpha,
                 loopcd_beta=loopcd_beta,
+                temperature=temperature,
+                top_p=top_p,
+                top_k=top_k,
+                min_p=min_p,
+                repetition_penalty=repetition_penalty,
+                dry_multiplier=dry_multiplier,
+                dry_base=dry_base,
+                dry_allowed_length=dry_allowed_length,
+                dry_range=dry_range,
+                xtc_probability=xtc_probability,
+                xtc_threshold=xtc_threshold,
+                think_loop_breaker=think_loop_breaker,
+                think_loop_window=think_loop_window,
+                think_loop_threshold=think_loop_threshold,
+                think_loop_streak=think_loop_streak,
             )
             for idx, txt in zip(chunk_idxs, texts):
                 outputs[idx] = txt
@@ -1541,8 +1638,8 @@ def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
         "--loopcd-mode",
         type=str,
         default="none",
-        choices=["none", "logits", "hidden"],
-        help="Loop-wise Contrastive Decoding mode: none, logits, or hidden (default: none)",
+        choices=["none", "logits", "hidden", "hidden_ortho"],
+        help="Loop-wise Contrastive Decoding mode: none, logits, hidden, or hidden_ortho (default: none)",
     )
     p.add_argument(
         "--loopcd-early-loop",
@@ -1562,6 +1659,25 @@ def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
         default=0.0,
         help="Optional adaptive plausibility cutoff beta in [0, 1] for LoopCD-Logits (default: 0.0)",
     )
+    p.add_argument("--temp", "--temperature", dest="temperature", type=float, default=0.0)
+    p.add_argument("--top-p", type=float, default=0.9)
+    p.add_argument("--top-k", type=int, default=50)
+    p.add_argument("--min-p", type=float, default=0.0)
+    p.add_argument("--rep-penalty", "--repetition-penalty", dest="repetition_penalty", type=float, default=1.0)
+    p.add_argument("--dry-multiplier", type=float, default=0.0)
+    p.add_argument("--dry-base", type=float, default=1.75)
+    p.add_argument("--dry-allowed-length", type=int, default=2)
+    p.add_argument("--dry-range", type=int, default=256)
+    p.add_argument("--xtc-probability", type=float, default=0.0)
+    p.add_argument("--xtc-threshold", type=float, default=0.1)
+    p.add_argument(
+        "--think-loop-breaker",
+        action="store_true",
+        help="Force-close runaway <think> loops using ThinkLoopBreaker",
+    )
+    p.add_argument("--think-loop-window", type=int, default=24)
+    p.add_argument("--think-loop-threshold", type=float, default=0.55)
+    p.add_argument("--think-loop-streak", type=int, default=3)
     p.add_argument(
         "--max-think-tokens",
         type=int,
@@ -1699,6 +1815,21 @@ def main(argv: Optional[list[str]] = None) -> dict[str, Any]:
                     loopcd_early_loop=args.loopcd_early_loop,
                     loopcd_alpha=args.loopcd_alpha,
                     loopcd_beta=args.loopcd_beta,
+                    temperature=args.temperature,
+                    top_p=args.top_p,
+                    top_k=args.top_k,
+                    min_p=args.min_p,
+                    repetition_penalty=args.repetition_penalty,
+                    dry_multiplier=args.dry_multiplier,
+                    dry_base=args.dry_base,
+                    dry_allowed_length=args.dry_allowed_length,
+                    dry_range=args.dry_range,
+                    xtc_probability=args.xtc_probability,
+                    xtc_threshold=args.xtc_threshold,
+                    think_loop_breaker=args.think_loop_breaker,
+                    think_loop_window=args.think_loop_window,
+                    think_loop_threshold=args.think_loop_threshold,
+                    think_loop_streak=args.think_loop_streak,
                 )
                 dt = time.perf_counter() - t0
                 res = score_task_outputs(task, items, raw_outputs, dt, save_preds=args.save_preds)
@@ -1717,6 +1848,15 @@ def main(argv: Optional[list[str]] = None) -> dict[str, Any]:
                     "loopcd_early_loop": args.loopcd_early_loop,
                     "loopcd_alpha": args.loopcd_alpha,
                     "loopcd_beta": args.loopcd_beta,
+                    "temperature": args.temperature,
+                    "top_p": args.top_p,
+                    "top_k": args.top_k,
+                    "min_p": args.min_p,
+                    "repetition_penalty": args.repetition_penalty,
+                    "dry_multiplier": args.dry_multiplier,
+                    "xtc_probability": args.xtc_probability,
+                    "xtc_threshold": args.xtc_threshold,
+                    "think_loop_breaker": bool(args.think_loop_breaker),
                     "mean_acc": mean_acc,
                     "tasks": task_results,
                 }

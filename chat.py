@@ -419,6 +419,10 @@ class GenerationConfig:
     loopcd_early_loop: int = 1
     loopcd_alpha: float = 0.0
     loopcd_beta: float = 0.0
+    think_loop_breaker: bool = False
+    think_loop_window: int = 24
+    think_loop_threshold: float = 0.55
+    think_loop_streak: int = 3
 
 
 @dataclass
@@ -757,6 +761,7 @@ def stream_generate(
         ("return_logits" in fwd_params)
         and ("return_final_hidden" in fwd_params)
         and callable(getattr(model, "_project_logits_from_emb", None))
+        and not bool(getattr(model, "use_quad_rbf_head", False))
     )
     supports_loopcd = ("loopcd_mode" in fwd_params) and cfg.is_looped
     loopcd_kwargs: dict[str, Any] = {}
@@ -775,6 +780,21 @@ def stream_generate(
     autocast_ctx = _make_autocast_ctx(device, dtype)
     decoder = IncrementalDecoder(tokenizer)
     think_tracker = ThinkStreamParser()
+    loop_breaker = (
+        ThinkLoopBreaker(
+            window=gen_cfg.think_loop_window,
+            repeat_threshold=gen_cfg.think_loop_threshold,
+            streak_limit=gen_cfg.think_loop_streak,
+        )
+        if gen_cfg.think_loop_breaker
+        else None
+    )
+    think_close_ids = (
+        tokenizer.encode("</think>\n", add_special_tokens=False)
+        if loop_breaker is not None
+        else []
+    )
+    pending_force: list[int] = []
     generated_ids: list[int] = []
     stop_reason = "length"
     t0 = time.perf_counter()
@@ -846,22 +866,26 @@ def stream_generate(
                 out = model(full_seq, num_loops=call_loops, **loopcd_kwargs)
                 next_logits = out.logits[0, -1, :]
 
-        tok = sample_next_token(
-            next_logits,
-            generated_ids=generated_ids,
-            temperature=gen_cfg.temperature,
-            top_p=gen_cfg.top_p,
-            top_k=gen_cfg.top_k,
-            min_p=gen_cfg.min_p,
-            repetition_penalty=gen_cfg.repetition_penalty,
-            dry_multiplier=gen_cfg.dry_multiplier,
-            dry_base=gen_cfg.dry_base,
-            dry_allowed_length=gen_cfg.dry_allowed_length,
-            dry_range=gen_cfg.dry_range,
-            xtc_probability=gen_cfg.xtc_probability,
-            xtc_threshold=gen_cfg.xtc_threshold,
-            in_think=think_tracker.in_think,
-        )
+        from_pending = bool(pending_force)
+        if from_pending:
+            tok = pending_force.pop(0)
+        else:
+            tok = sample_next_token(
+                next_logits,
+                generated_ids=generated_ids,
+                temperature=gen_cfg.temperature,
+                top_p=gen_cfg.top_p,
+                top_k=gen_cfg.top_k,
+                min_p=gen_cfg.min_p,
+                repetition_penalty=gen_cfg.repetition_penalty,
+                dry_multiplier=gen_cfg.dry_multiplier,
+                dry_base=gen_cfg.dry_base,
+                dry_allowed_length=gen_cfg.dry_allowed_length,
+                dry_range=gen_cfg.dry_range,
+                xtc_probability=gen_cfg.xtc_probability,
+                xtc_threshold=gen_cfg.xtc_threshold,
+                in_think=think_tracker.in_think,
+            )
 
         if tok in stop_ids:
             stop_reason = "stop"
@@ -872,6 +896,18 @@ def stream_generate(
         if delta:
             think_tracker.push(delta)
             yield delta
+
+        if (
+            not from_pending
+            and loop_breaker is not None
+            and loop_breaker.update(tok, in_think=think_tracker.in_think)
+        ):
+            loop_breaker.reset()
+            if think_close_ids:
+                pending_force.extend(think_close_ids)
+            else:
+                stop_reason = "think_loop_breaker"
+                break
 
         next_tok_t = torch.tensor([[tok]], dtype=torch.long, device=device)
         if supports_kv_cache and past_key_values is not None:
@@ -911,7 +947,11 @@ class ReplState:
     temperature: float = 0.7
     top_p: float = 0.9
     top_k: int = 50
+    min_p: float = 0.0
     rep_penalty: float = 1.1
+    dry_multiplier: float = 0.0
+    xtc_probability: float = 0.0
+    xtc_threshold: float = 0.1
     max_new_tokens: int = 512
     show_think: bool = True
     raw: bool = False
@@ -920,6 +960,7 @@ class ReplState:
     loopcd_early_loop: int = 1
     loopcd_alpha: float = 0.0
     loopcd_beta: float = 0.0
+    think_loop_breaker: bool = False
 
 
 def handle_slash_command(line: str, state: ReplState) -> tuple[bool, str, bool]:
@@ -1061,7 +1102,11 @@ def run_repl(
             temperature=state.temperature,
             top_p=state.top_p,
             top_k=state.top_k,
+            min_p=state.min_p,
             repetition_penalty=state.rep_penalty,
+            dry_multiplier=state.dry_multiplier,
+            xtc_probability=state.xtc_probability,
+            xtc_threshold=state.xtc_threshold,
             max_new_tokens=state.max_new_tokens,
             num_loops=state.loops if state.is_looped else None,
             raw=state.raw,
@@ -1070,6 +1115,7 @@ def run_repl(
             loopcd_early_loop=state.loopcd_early_loop,
             loopcd_alpha=state.loopcd_alpha,
             loopcd_beta=state.loopcd_beta,
+            think_loop_breaker=state.think_loop_breaker,
         )
 
         cancel_event = threading.Event()
@@ -1652,14 +1698,19 @@ def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
     p.add_argument("--temp", "--temperature", dest="temperature", type=float, default=0.7)
     p.add_argument("--top-p", type=float, default=0.9)
     p.add_argument("--top-k", type=int, default=50)
-    p.add_argument("--rep-penalty", type=float, default=1.1)
+    p.add_argument("--min-p", type=float, default=0.0)
+    p.add_argument("--rep-penalty", "--repetition-penalty", dest="rep_penalty", type=float, default=1.1)
+    p.add_argument("--dry-multiplier", type=float, default=0.0)
+    p.add_argument("--xtc-probability", type=float, default=0.0)
+    p.add_argument("--xtc-threshold", type=float, default=0.1)
+    p.add_argument("--think-loop-breaker", action="store_true", help="Abort runaway <think> loops via ThinkLoopBreaker.")
     p.add_argument("--max-new-tokens", type=int, default=512)
     p.add_argument(
         "--loopcd-mode",
         type=str,
         default="none",
-        choices=["none", "logits", "hidden"],
-        help="Loop-wise Contrastive Decoding mode: none, logits, or hidden (default: none).",
+        choices=["none", "logits", "hidden", "hidden_ortho"],
+        help="Loop-wise Contrastive Decoding mode: none, logits, hidden, or hidden_ortho (default: none).",
     )
     p.add_argument(
         "--loopcd-early-loop",
@@ -1718,7 +1769,11 @@ def main(argv: Optional[list[str]] = None) -> int:
         temperature=args.temperature,
         top_p=args.top_p,
         top_k=args.top_k,
+        min_p=args.min_p,
         rep_penalty=args.rep_penalty,
+        dry_multiplier=args.dry_multiplier,
+        xtc_probability=args.xtc_probability,
+        xtc_threshold=args.xtc_threshold,
         max_new_tokens=args.max_new_tokens,
         show_think=not args.no_think,
         raw=args.raw,
@@ -1727,6 +1782,7 @@ def main(argv: Optional[list[str]] = None) -> int:
         loopcd_early_loop=args.loopcd_early_loop,
         loopcd_alpha=args.loopcd_alpha,
         loopcd_beta=args.loopcd_beta,
+        think_loop_breaker=args.think_loop_breaker,
     )
 
     if args.web:

@@ -129,11 +129,21 @@ def _format_markdown_report(summary: dict[str, Any]) -> str:
         if loopcd_mode != "none"
         else ""
     )
+    decoding_parts: list[str] = [f"rep={summary.get('repetition_penalty', 1.1)}"]
+    if summary.get("min_p", 0.0) > 0.0:
+        decoding_parts.append(f"min_p={summary.get('min_p')}")
+    if summary.get("dry_multiplier", 0.0) > 0.0:
+        decoding_parts.append(f"dry={summary.get('dry_multiplier')}")
+    if summary.get("xtc_probability", 0.0) > 0.0:
+        decoding_parts.append(f"xtc={summary.get('xtc_probability')}")
+    if summary.get("think_loop_breaker", False):
+        decoding_parts.append("think_loop_breaker=on")
+    decoding_info = f" | decoding: `{', '.join(decoding_parts)}`"
     lines: list[str] = [
         "# Chat Smoke Eval Report",
         "",
         f"- checkpoint: `{summary.get('checkpoint', 'in-memory')}`",
-        f"- variant: `{summary.get('variant', 'unknown')}` | loops: `{summary.get('loops')}` | temp: `{summary.get('temperature')}`{loopcd_info}",
+        f"- variant: `{summary.get('variant', 'unknown')}` | loops: `{summary.get('loops')}` | temp: `{summary.get('temperature')}`{loopcd_info}{decoding_info}",
         f"- prompts: `{summary['n_prompts']}` | turns: `{summary['n_turns']}` | "
         f"empty: `{summary['n_empty']}` | slop: `{summary['n_slop']}` | "
         f"truncated: `{summary['n_truncated']}` | avg_tokens: `{summary['avg_tokens']}`",
@@ -177,7 +187,18 @@ def run_chat_smoke_eval(
     temperature: float = 0.0,
     top_p: float = 0.9,
     top_k: int = 50,
+    min_p: float = 0.0,
     repetition_penalty: float = 1.1,
+    dry_multiplier: float = 0.0,
+    dry_base: float = 1.75,
+    dry_allowed_length: int = 2,
+    dry_range: int = 256,
+    xtc_probability: float = 0.0,
+    xtc_threshold: float = 0.1,
+    think_loop_breaker: bool = False,
+    think_loop_window: int = 24,
+    think_loop_threshold: float = 0.55,
+    think_loop_streak: int = 3,
     max_new_tokens: int = 192,
     loops: Optional[int] = None,
     loopcd_mode: str = "none",
@@ -200,7 +221,14 @@ def run_chat_smoke_eval(
         temperature=max(0.0, float(temperature)),
         top_p=float(top_p),
         top_k=int(top_k),
+        min_p=float(min_p),
         repetition_penalty=float(repetition_penalty),
+        dry_multiplier=float(dry_multiplier),
+        dry_base=float(dry_base),
+        dry_allowed_length=int(dry_allowed_length),
+        dry_range=int(dry_range),
+        xtc_probability=float(xtc_probability),
+        xtc_threshold=float(xtc_threshold),
         max_new_tokens=max(1, int(max_new_tokens)),
         num_loops=eff_loops,
         raw=False,
@@ -209,6 +237,10 @@ def run_chat_smoke_eval(
         loopcd_early_loop=int(loopcd_early_loop),
         loopcd_alpha=float(loopcd_alpha),
         loopcd_beta=float(loopcd_beta),
+        think_loop_breaker=bool(think_loop_breaker),
+        think_loop_window=int(think_loop_window),
+        think_loop_threshold=float(think_loop_threshold),
+        think_loop_streak=int(think_loop_streak),
     )
     max_prompt_len = max(1, int(cfg.max_seq_len) - min(gen_cfg.max_new_tokens, int(cfg.max_seq_len) // 2))
 
@@ -291,6 +323,17 @@ def run_chat_smoke_eval(
         "loopcd_alpha": float(loopcd_alpha),
         "loopcd_beta": float(loopcd_beta),
         "temperature": float(temperature),
+        "top_p": float(top_p),
+        "top_k": int(top_k),
+        "min_p": float(min_p),
+        "repetition_penalty": float(repetition_penalty),
+        "dry_multiplier": float(dry_multiplier),
+        "dry_base": float(dry_base),
+        "dry_allowed_length": int(dry_allowed_length),
+        "dry_range": int(dry_range),
+        "xtc_probability": float(xtc_probability),
+        "xtc_threshold": float(xtc_threshold),
+        "think_loop_breaker": bool(think_loop_breaker),
         "max_new_tokens": int(max_new_tokens),
         "n_prompts": len(prompts),
         "n_turns": n_turns,
@@ -325,7 +368,7 @@ def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
         "--loopcd-mode",
         type=str,
         default="none",
-        choices=["none", "logits", "hidden"],
+        choices=["none", "logits", "hidden", "hidden_ortho"],
     )
     p.add_argument("--loopcd-early-loop", type=int, default=1)
     p.add_argument("--loopcd-alpha", type=float, default=0.0)
@@ -333,7 +376,18 @@ def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
     p.add_argument("--temp", "--temperature", dest="temperature", type=float, default=0.0)
     p.add_argument("--top-p", type=float, default=0.9)
     p.add_argument("--top-k", type=int, default=50)
-    p.add_argument("--rep-penalty", type=float, default=1.1)
+    p.add_argument("--min-p", type=float, default=0.0)
+    p.add_argument("--rep-penalty", "--repetition-penalty", dest="repetition_penalty", type=float, default=1.1)
+    p.add_argument("--dry-multiplier", type=float, default=0.0)
+    p.add_argument("--dry-base", type=float, default=1.75)
+    p.add_argument("--dry-allowed-length", type=int, default=2)
+    p.add_argument("--dry-range", type=int, default=256)
+    p.add_argument("--xtc-probability", type=float, default=0.0)
+    p.add_argument("--xtc-threshold", type=float, default=0.1)
+    p.add_argument("--think-loop-breaker", action="store_true")
+    p.add_argument("--think-loop-window", type=int, default=24)
+    p.add_argument("--think-loop-threshold", type=float, default=0.55)
+    p.add_argument("--think-loop-streak", type=int, default=3)
     p.add_argument("--max-new-tokens", type=int, default=192)
     p.add_argument("--out", type=str, default="", help="Optional output Markdown report path")
     p.add_argument("--out-json", type=str, default="", help="Optional output JSON report path")
@@ -366,7 +420,18 @@ def main(argv: Optional[list[str]] = None) -> int:
         temperature=args.temperature,
         top_p=args.top_p,
         top_k=args.top_k,
-        repetition_penalty=args.rep_penalty,
+        min_p=args.min_p,
+        repetition_penalty=args.repetition_penalty,
+        dry_multiplier=args.dry_multiplier,
+        dry_base=args.dry_base,
+        dry_allowed_length=args.dry_allowed_length,
+        dry_range=args.dry_range,
+        xtc_probability=args.xtc_probability,
+        xtc_threshold=args.xtc_threshold,
+        think_loop_breaker=args.think_loop_breaker,
+        think_loop_window=args.think_loop_window,
+        think_loop_threshold=args.think_loop_threshold,
+        think_loop_streak=args.think_loop_streak,
         max_new_tokens=args.max_new_tokens,
         loops=args.loops,
         loopcd_mode=args.loopcd_mode,
