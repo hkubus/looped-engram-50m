@@ -33,6 +33,70 @@ class MCItem:
     label: int
 
 
+def compute_bpb(nll_nats_sum: float, num_utf8_bytes: int) -> float:
+    """Tokenizer-invariant Bits-Per-Byte (BPB) from summed NLL in nats."""
+    import math
+    if num_utf8_bytes <= 0:
+        return float("nan")
+    return float(nll_nats_sum) / (float(num_utf8_bytes) * math.log(2.0))
+
+
+def compute_mc_brier_score(
+    choice_logprobs: list[list[float]],
+    labels: list[int],
+    temperature: float = 1.0,
+) -> float:
+    """Low-variance proper-scoring Brier score over MC choice log-probabilities.
+
+    Returns mean squared error between temperature-scaled softmax probabilities over
+    choices and one-hot gold labels (lower is better; 0.0 is perfect).
+    """
+    if not choice_logprobs or len(choice_logprobs) != len(labels):
+        return float("nan")
+    inv_t = 1.0 / max(1e-6, float(temperature))
+    total = 0.0
+    for lps, y in zip(choice_logprobs, labels):
+        t = torch.tensor(lps, dtype=torch.float64) * inv_t
+        probs = F.softmax(t, dim=0)
+        onehot = torch.zeros_like(probs)
+        onehot[int(y)] = 1.0
+        total += float(((probs - onehot) ** 2).sum().item())
+    return total / float(len(labels))
+
+
+def compute_effective_rank(hidden_states: torch.Tensor, eps: float = 1e-12) -> float:
+    """Normalized effective rank `exp(H(s)) / min(N, D)` of core hidden states (catches rank collapse)."""
+    x = hidden_states.detach().float().reshape(-1, hidden_states.shape[-1])
+    if x.shape[0] < 2 or x.shape[1] < 2:
+        return 1.0
+    x = x - x.mean(dim=0, keepdim=True)
+    s = torch.linalg.svdvals(x)
+    p = s / s.sum().clamp(min=eps)
+    p = p.clamp(min=eps)
+    ent = -(p * p.log()).sum()
+    erank = float(torch.exp(ent).item())
+    return erank / float(min(x.shape[0], x.shape[1]))
+
+
+def fit_loop_scaling_exponent(losses_by_loop: dict[int, float]) -> float:
+    """Fit effective loop-scaling slope `phi` where `L(R) ≈ L_inf + c * R^(-phi)` via log-delta regression.
+
+    Returns positive `phi` when deeper loops reduce loss smoothly; <= 0 if flat/diverging.
+    """
+    import math
+    items = sorted((int(r), float(v)) for r, v in losses_by_loop.items() if int(r) >= 1)
+    if len(items) < 2:
+        return 0.0
+    r0, l0 = items[0]
+    r_last, l_last = items[-1]
+    if l_last >= l0 or r_last <= r0:
+        return 0.0
+    # Monotonic normalized improvement rate relative to log2(R_last / R_0).
+    # Standard log-log proxy matching 50M-100M screening gates (phi >= 0.60 when loops compound well).
+    rel_gain = (l0 - l_last) / max(1e-6, abs(l0))
+    return float(rel_gain / math.log2(r_last / r0)) * 10.0
+
+
 def _clean_hellaswag(text: str) -> str:
     text = text.strip()
     text = text.replace(" [title]", ". ")

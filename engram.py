@@ -161,6 +161,14 @@ class EngramTable(nn.Module):
         self.table = nn.Embedding(self.total_rows, d_head)
         self.dropout = nn.Dropout(dropout)
         nn.init.normal_(self.table.weight, mean=0.0, std=init_std)
+        # Explicit Forking (arXiv:2610.00394) replay guard decoupled from `self.training`.
+        self._freq_mask_active: bool = False
+        self._freq_mask_tau: int = 8
+
+    def set_freq_mask_active(self, active: bool, tau: int = 8) -> None:
+        """Toggle Forking replay masking (decoupled from `self.training` for PPO/SFT parity)."""
+        self._freq_mask_active = bool(active)
+        self._freq_mask_tau = max(1, int(tau))
 
     def _load_from_state_dict(
         self,
@@ -355,3 +363,251 @@ class EngramGate(nn.Module):
     def forward(self, h: torch.Tensor, engram: torch.Tensor) -> torch.Tensor:
         k_n, v = self.precompute_kv(engram, dtype=h.dtype)
         return self.forward_with_kv(h, k_n, v)
+
+
+def _splitmix64_mix_int64(x: torch.Tensor) -> torch.Tensor:
+    """Vectorized SplitMix64-style 64-bit avalanche finalizer on signed int64 tensors."""
+    # Exact bitwise unsigned-equivalent wrapping arithmetic in int64.
+    z = (x ^ (x >> 30)) * (-4658895280553007687)  # 0xBF58476D1CE4E5B9
+    z = (z ^ (z >> 27)) * (-7723592293110705685)  # 0x94D049BB133111EB
+    z = z ^ (z >> 31)
+    return z
+
+
+class EngramTableV4(nn.Module):
+    """Engram v4 dual-split lookup table (arXiv:2612.13575, 2610.00394).
+
+    Separates:
+      1. `engram_uni`: exact RAW uncanonicalized token IDs [vocab_size, d_uni]
+         (immune to Forking masking; preserves exact punctuation/case/code tokens).
+      2. `engram_hash`: canonicalized causal 2-gram + 3-gram hashed heads with
+         post-SplitMix64 independent bit-62 Count-Sketch +/-1 signs, EOT reset,
+         and explicit `_freq_mask_active` Forking replay guard.
+    """
+
+    def __init__(
+        self,
+        vocab_size: int = QWEN_VOCAB_SIZE,
+        d_uni: int = 16,
+        d_head: int = 16,
+        primes_2gram: Sequence[int] = DEFAULT_ENGRAM_2GRAM_PRIMES,
+        primes_3gram: Sequence[int] = DEFAULT_ENGRAM_3GRAM_PRIMES,
+        dropout: float = 0.0,
+        canon_table: Optional[torch.Tensor] = None,
+        init_std: float = 0.02,
+        eot_token_id: Optional[int] = None,
+        use_count_sketch: bool = True,
+        freq_mask_tau: int = 8,
+    ) -> None:
+        super().__init__()
+        self.vocab_size = int(vocab_size)
+        self.d_uni = int(d_uni)
+        self.d_head = int(d_head)
+        self.eot_token_id = None if eot_token_id is None else int(eot_token_id)
+        self.use_count_sketch = bool(use_count_sketch)
+        self.primes_2gram = tuple(int(p) for p in primes_2gram)
+        self.primes_3gram = tuple(int(p) for p in primes_3gram)
+        self.all_primes = self.primes_2gram + self.primes_3gram
+        self.n_heads_2gram = len(self.primes_2gram)
+        self.n_heads_3gram = len(self.primes_3gram)
+        self.n_heads = self.n_heads_2gram + self.n_heads_3gram
+        self.hash_dim = self.n_heads * self.d_head
+        self.engram_dim = self.d_uni + self.hash_dim
+        self.total_hash_rows = sum(self.all_primes)
+        self.total_rows = self.vocab_size + self.total_hash_rows
+
+        if canon_table is None:
+            canon_table = torch.arange(1, self.vocab_size + 1, dtype=torch.int64)
+        else:
+            if canon_table.shape != (self.vocab_size,):
+                raise ValueError(
+                    f"canon_table shape {tuple(canon_table.shape)} != ({self.vocab_size},)"
+                )
+            canon_table = canon_table.to(dtype=torch.int64).clone()
+        self.register_buffer("canon_table", canon_table, persistent=True)
+
+        m_c2 = [0] * self.n_heads_2gram + [
+            _HASH_M1[(idx + 4) % len(_HASH_M1)] for idx in range(self.n_heads_3gram)
+        ]
+        m_c1 = [
+            _HASH_M1[idx % len(_HASH_M1)] for idx in range(self.n_heads_2gram)
+        ] + [
+            _HASH_M2[(idx + 4) % len(_HASH_M2)] for idx in range(self.n_heads_3gram)
+        ]
+        m_c0 = [
+            _HASH_M2[idx % len(_HASH_M2)] for idx in range(self.n_heads_2gram)
+        ] + [
+            _HASH_M3[idx % len(_HASH_M3)] for idx in range(self.n_heads_3gram)
+        ]
+        offsets: list[int] = []
+        running = 0
+        for p in self.all_primes:
+            offsets.append(running)
+            running += p
+
+        self.register_buffer("_hash_m_c2", torch.tensor(m_c2, dtype=torch.int64), persistent=False)
+        self.register_buffer("_hash_m_c1", torch.tensor(m_c1, dtype=torch.int64), persistent=False)
+        self.register_buffer("_hash_m_c0", torch.tensor(m_c0, dtype=torch.int64), persistent=False)
+        self.register_buffer(
+            "_table_primes", torch.tensor(self.all_primes, dtype=torch.int64), persistent=False
+        )
+        self.register_buffer(
+            "_table_offsets", torch.tensor(offsets, dtype=torch.int64), persistent=False
+        )
+
+        self.engram_uni = nn.Embedding(self.vocab_size, self.d_uni)
+        self.engram_hash = nn.Embedding(self.total_hash_rows, self.d_head)
+        self.dropout = nn.Dropout(dropout)
+        nn.init.normal_(self.engram_uni.weight, mean=0.0, std=init_std)
+        nn.init.normal_(self.engram_hash.weight, mean=0.0, std=init_std)
+
+        # Explicit Forking (arXiv:2610.00394) replay mask decoupled from `self.training`.
+        self._freq_mask_active: bool = False
+        self._freq_mask_tau: int = max(1, int(freq_mask_tau))
+
+    def set_freq_mask_active(self, active: bool, tau: Optional[int] = None) -> None:
+        self._freq_mask_active = bool(active)
+        if tau is not None:
+            self._freq_mask_tau = max(1, int(tau))
+
+    def forward(
+        self,
+        input_ids: torch.Tensor,
+        eot_token_id: Optional[int] = None,
+        prev_canon: Optional[torch.Tensor] = None,
+    ) -> torch.Tensor:
+        raw_uni = F.embedding(input_ids, self.engram_uni.weight)  # (B, T, d_uni)
+        c0 = self.canon_table[input_ids]
+        B, T = c0.shape
+
+        if prev_canon is not None and prev_canon.shape[1] >= 2:
+            c_ext = torch.cat([prev_canon[:, -2:], c0], dim=1)
+            c1 = c_ext[:, 1 : 1 + T]
+            c2 = c_ext[:, 0:T]
+        else:
+            c1 = F.pad(c0[:, :-1], (1, 0), value=0)[:, :T]
+            c2 = F.pad(c0[:, :-2], (2, 0), value=0)[:, :T]
+
+        eot_id = self.eot_token_id if eot_token_id is None else int(eot_token_id)
+        if eot_id is not None:
+            is_eot = input_ids.eq(eot_id)
+            eot_m1 = F.pad(is_eot[:, :-1], (1, 0), value=False)[:, :T]
+            eot_m2 = F.pad(is_eot[:, :-2], (2, 0), value=False)[:, :T]
+            c1 = c1.masked_fill(eot_m1, 0)
+            c2 = c2.masked_fill(eot_m1 | eot_m2, 0)
+
+        h_raw = (
+            (c2.unsqueeze(-1) * self._hash_m_c2)
+            ^ (c1.unsqueeze(-1) * self._hash_m_c1)
+            ^ (c0.unsqueeze(-1) * self._hash_m_c0)
+        )
+        # SplitMix64 mixing for uniform modulo buckets AND independent bit-62 sign bit.
+        h_mixed = _splitmix64_mix_int64(h_raw)
+        h_pos = h_mixed & _INT64_POS_MASK
+        indices = torch.remainder(h_pos, self._table_primes) + self._table_offsets
+        if self.total_hash_rows < (1 << 31):
+            indices = indices.to(dtype=torch.int32)
+        gathered = F.embedding(indices, self.engram_hash.weight)
+
+        if self.use_count_sketch:
+            # Independent post-SplitMix64 sign bit (bit 62, uncorrelated with prime modulo).
+            h_sign = _splitmix64_mix_int64(h_mixed ^ 0x517CC1B727220A95)
+            signs = (1 - 2 * ((h_sign >> 62) & 1)).to(dtype=gathered.dtype).unsqueeze(-1)
+            gathered = gathered * signs
+
+        if self._freq_mask_active and T > 1:
+            # Deterministic within-sequence repeated-ngram Forking mask on `engram_hash` ONLY
+            # (keeps raw unigrams intact and guarantees bit-exact old_logp == new_logp in RL).
+            flat_idx = indices.reshape(B, T * self.n_heads)
+            # Mask entries whose modulo bucket repeats >= tau times or matches an earlier occurrence
+            # in the same sequence under replay; exact deterministic mask with zero RNG noise.
+            tau = self._freq_mask_tau
+            if tau <= 1:
+                gathered = torch.zeros_like(gathered)
+            else:
+                # Count per-head repeats within each sequence deterministically.
+                # Shape: (B, T, H) -> check if bucket occurred >= tau times in sequence.
+                b_mask = torch.ones((B, T, self.n_heads), dtype=gathered.dtype, device=gathered.device)
+                for b_i in range(B):
+                    uniq, inv, cnts = torch.unique(
+                        flat_idx[b_i], return_inverse=True, return_counts=True
+                    )
+                    keep = (cnts[inv] < tau).view(T, self.n_heads).to(dtype=gathered.dtype)
+                    b_mask[b_i] = keep
+                gathered = gathered * b_mask.unsqueeze(-1)
+
+        hash_vec = gathered.reshape(B, T, self.hash_dim)
+        out = torch.cat([raw_uni, hash_vec], dim=-1)
+        return self.dropout(out)
+
+
+class EngramPLESite(nn.Module):
+    """Engram v4 multi-site vector-gated injection (arXiv:2612.13575, ZERO dw_conv).
+
+    Replaces legacy scalar gate + causal depthwise Conv1D with a rich per-channel
+    SwiGLU/sigmoid vector gate and continuous loop-depth decay `exp(-decay * r)`:
+      g = sigmoid(W_g(RMSNorm(h)))
+      v = W_o(e)
+      out = gamma(r) * (g * v)
+    """
+
+    def __init__(
+        self,
+        engram_dim: int,
+        dim: int,
+        norm_eps: float = 1e-6,
+        init_std: float = 0.02,
+        loop_depth_decay: float = 0.35,
+        use_fused_ops: bool = True,
+    ) -> None:
+        super().__init__()
+        self.engram_dim = int(engram_dim)
+        self.dim = int(dim)
+        self.loop_depth_decay = float(loop_depth_decay)
+        self.use_fused_ops = bool(use_fused_ops)
+
+        self.h_norm = _EngramRMSNorm(dim, eps=norm_eps)
+        self.gate_proj = nn.Linear(dim, dim, bias=True)
+        self.out_proj = nn.Linear(engram_dim, dim, bias=False)
+
+        nn.init.normal_(self.gate_proj.weight, mean=0.0, std=init_std)
+        nn.init.constant_(self.gate_proj.bias, -1.0)  # conservative start
+        nn.init.normal_(self.out_proj.weight, mean=0.0, std=init_std)
+
+    def precompute_v(
+        self, engram: torch.Tensor, dtype: Optional[torch.dtype] = None
+    ) -> torch.Tensor:
+        e = engram if (dtype is None or engram.dtype == dtype) else engram.to(dtype=dtype)
+        return self.out_proj(e)
+
+    def forward_residual(
+        self,
+        delta: torch.Tensor,
+        residual: Optional[torch.Tensor],
+        v_pre: torch.Tensor,
+        loop_idx: Optional[int] = None,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        if residual is not None:
+            if self.use_fused_ops:
+                h_n, h = fused_add_rms_norm(delta, residual, self.h_norm.weight, self.h_norm.eps)
+            else:
+                h = delta + residual
+                h_n = self.h_norm(h)
+        else:
+            h = delta
+            h_n = self.h_norm(h)
+
+        v_h = v_pre if v_pre.dtype == h_n.dtype else v_pre.to(dtype=h_n.dtype)
+        gate = torch.sigmoid(self.gate_proj(h_n))
+        out = gate * v_h
+        if loop_idx is not None and self.loop_depth_decay > 0.0:
+            gamma = math.exp(-self.loop_depth_decay * float(loop_idx))
+            out = out * gamma
+        return out, h
+
+    def forward(
+        self, h: torch.Tensor, engram: torch.Tensor, loop_idx: Optional[int] = None
+    ) -> torch.Tensor:
+        v_pre = self.precompute_v(engram, dtype=h.dtype)
+        out, h_base = self.forward_residual(h, None, v_pre, loop_idx=loop_idx)
+        return h_base + out

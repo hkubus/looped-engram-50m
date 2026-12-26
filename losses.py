@@ -1087,3 +1087,46 @@ def chunked_topk_kd_loss(
     ce_mean = total_ce / ce_denom
     total = alpha * kl_mean + (1.0 - alpha) * ce_mean
     return total, kl_mean, ce_mean
+
+
+def abkd_topk_divergence(
+    student_logits: torch.Tensor,
+    teacher_topk_idx: torch.Tensor,
+    teacher_topk_logprobs: torch.Tensor,
+    *,
+    alpha_ab: float = 0.7,
+    beta_ab: float = 0.3,
+    se_kd_keep_frac: float = 1.0,
+    eps: float = 1e-7,
+) -> torch.Tensor:
+    """ABKD alpha-beta divergence (arXiv:2505.04560 Def. 4.1) over top-K teacher probabilities.
+
+    Interpolates smoothly between forward KL (alpha->1, beta->0) and mode-seeking mass
+    allocation (alpha=0.7, beta=0.3 default for 50M-100M capacity-gap KD) with optional
+    SE-KD top-p% teacher-entropy token filtering.
+    """
+    a = float(alpha_ab)
+    b = float(beta_ab)
+    if a <= 0.0 or b <= 0.0:
+        raise ValueError(f"abkd_topk_divergence requires alpha_ab > 0 and beta_ab > 0, got ({a}, {b})")
+
+    s_logp_full = F.log_softmax(student_logits.float(), dim=-1)
+    idx = teacher_topk_idx.long()
+    s_lp = s_logp_full.gather(-1, idx)
+    q = s_lp.exp().clamp(min=eps)
+    p = teacher_topk_logprobs.float().exp().clamp(min=eps)
+    p = p / p.sum(dim=-1, keepdim=True).clamp(min=eps)
+    q = q / q.sum(dim=-1, keepdim=True).clamp(min=eps)
+
+    ab_sum = a + b
+    term = (p.pow(a) * q.pow(b)) - (a / ab_sum) * p.pow(ab_sum) - (b / ab_sum) * q.pow(ab_sum)
+    div_per_tok = (-term.sum(dim=-1) / (a * b)).clamp(min=0.0)
+
+    if 0.0 < se_kd_keep_frac < 1.0 and div_per_tok.numel() > 1:
+        import math
+        ent = -(p * p.log()).sum(dim=-1).reshape(-1)
+        flat_div = div_per_tok.reshape(-1)
+        k_keep = max(1, int(math.ceil(flat_div.numel() * float(se_kd_keep_frac))))
+        _, top_i = torch.topk(ent, k_keep, largest=True, sorted=False)
+        return flat_div[top_i].mean()
+    return div_per_tok.mean()

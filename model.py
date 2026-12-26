@@ -20,7 +20,7 @@ import torch.nn.functional as F
 from torch.utils.checkpoint import checkpoint
 
 from config import ModelConfig, get_preset_config
-from engram import EngramGate, EngramTable
+from engram import EngramGate, EngramPLESite, EngramTable, EngramTableV4
 from fused_ops import fused_add_rms_norm, fused_qkv_qk_norm_rope, fused_swiglu
 from losses import chunked_linear_cross_entropy, dual_linear_cross_entropy
 from tokenizer_utils import build_canonicalization_table
@@ -37,6 +37,7 @@ class LoopedKVCache:
 
     kv: dict[tuple[Any, ...], tuple[torch.Tensor, torch.Tensor]]
     conv_states: dict[tuple[Any, ...], torch.Tensor]
+    conv_eot_states: dict[tuple[Any, ...], torch.Tensor]
     engram_canon_history: Optional[torch.Tensor] = None
     seq_len: int = 0
     max_seq_len: int = 0
@@ -104,6 +105,37 @@ class LoopedKVCache:
     def advance(self, n_tokens: int) -> None:
         self.seq_len += int(n_tokens)
 
+    def snapshot(self) -> dict[str, Any]:
+        """Take a lightweight lossless snapshot for speculative decoding rollback (LoopSkim/LoopMax)."""
+        return {
+            "kv_lens": dict(self._kv_lens),
+            "conv_states": {k: v.clone() for k, v in self.conv_states.items()},
+            "conv_eot_states": {k: v.clone() for k, v in self.conv_eot_states.items()},
+            "engram_canon_history": (
+                None if self.engram_canon_history is None else self.engram_canon_history.clone()
+            ),
+            "seq_len": int(self.seq_len),
+            "num_loops": self.num_loops,
+        }
+
+    def rollback(self, snap: dict[str, Any]) -> None:
+        """Restore cache pointers and ring buffers to a prior `snapshot()` without reallocating KV."""
+        self._kv_lens = dict(snap["kv_lens"])
+        self.kv = {}
+        for k, bufs in list(self._kv_bufs.items()):
+            cur_len = self._kv_lens.get(k, 0)
+            if cur_len > 0:
+                k_buf, v_buf = bufs
+                self.kv[k] = (k_buf[:, :, :cur_len, :], v_buf[:, :, :cur_len, :])
+            else:
+                self._kv_bufs.pop(k, None)
+        self.conv_states = {k: v.clone() for k, v in snap["conv_states"].items()}
+        self.conv_eot_states = {k: v.clone() for k, v in snap["conv_eot_states"].items()}
+        eh = snap["engram_canon_history"]
+        self.engram_canon_history = None if eh is None else eh.clone()
+        self.seq_len = int(snap["seq_len"])
+        self.num_loops = snap["num_loops"]
+
 
 @dataclass
 class ModelOutput:
@@ -112,9 +144,193 @@ class ModelOutput:
     final_loss: Optional[torch.Tensor] = None
     exit_losses: Optional[list[torch.Tensor]] = None
     exit_hiddens: Optional[list[torch.Tensor]] = None
+    core_states: Optional[list[torch.Tensor]] = None
     final_hidden: Optional[torch.Tensor] = None
     loopcd_early_hidden: Optional[torch.Tensor] = None
     past_key_values: Optional[LoopedKVCache] = None
+
+
+def apply_loopcd_hidden_orthogonal(
+    final_hidden: torch.Tensor,
+    early_hidden: torch.Tensor,
+    *,
+    alpha: float,
+    eps: float = 1e-6,
+) -> torch.Tensor:
+    """Adaptive Orthogonal LoopCD-Hidden (arXiv:2610.02185 App. F.2).
+
+    Projects `final_hidden` orthogonal to `early_hidden` so contrastive steering amplifies
+    genuinely new deep-loop semantic directions without double-Coda latency:
+      h_cd = h_R + alpha * (h_R - (<h_R, h_e> / (||h_e||^2 + eps)) * h_e)
+    """
+    if alpha < 0.0:
+        raise ValueError(f"loopcd_alpha must be >= 0, got {alpha}")
+    if alpha == 0.0:
+        return final_hidden
+    hf = final_hidden.float()
+    he = early_hidden.float()
+    dot = (hf * he).sum(dim=-1, keepdim=True)
+    he_sq = (he * he).sum(dim=-1, keepdim=True).clamp(min=eps)
+    h_orth = hf - (dot / he_sq) * he
+    return (hf + float(alpha) * h_orth).to(dtype=final_hidden.dtype)
+
+
+class _PowLUM3Fn(torch.autograd.Function):
+    """Exact division-free PowLU (m=3, arXiv:2605.25704) gated activation.
+
+    Computes y = phi_3(g) * u where:
+      phi_3(g) = a(g) * sigmoid(g)
+      a(g) = 2^(p(g) * log2(g)) for g > 0, else g;  p(g) = 3 / (sqrt(g) + 1)
+    Backward uses the division-free identity:
+      a'(g) = p * 2^((p - 1) * log2(g)) * (1 - 0.5 * ln(2) * sqrt(g) * q * log2(g))
+    guaranteeing 0 NaNs / 0 Infs across all 65,280 finite BF16 values.
+    """
+
+    @staticmethod
+    def forward(ctx, gate: torch.Tensor, up: torch.Tensor) -> torch.Tensor:
+        g = gate.float()
+        u = up.float()
+        pos = g > 0.0
+        g_pos = torch.where(pos, g, torch.ones_like(g))
+        s = torch.sqrt(g_pos)
+        q = 1.0 / (s + 1.0)
+        p = 3.0 * q
+        log2_g = torch.log2(g_pos)
+        a_pos = torch.exp2(p * log2_g)
+        a = torch.where(pos, a_pos, g)
+        sig = torch.sigmoid(g)
+        phi = a * sig
+        y = phi * u
+        ctx.save_for_backward(gate, up)
+        return y.to(dtype=gate.dtype)
+
+    @staticmethod
+    def backward(ctx, grad_out: torch.Tensor):
+        gate, up = ctx.saved_tensors
+        g = gate.float()
+        u = up.float()
+        dy = grad_out.float()
+        pos = g > 0.0
+        g_pos = torch.where(pos, g, torch.ones_like(g))
+        s = torch.sqrt(g_pos)
+        q = 1.0 / (s + 1.0)
+        p = 3.0 * q
+        log2_g = torch.log2(g_pos)
+        a_pos = torch.exp2(p * log2_g)
+        a = torch.where(pos, a_pos, g)
+        sig = torch.sigmoid(g)
+        phi = a * sig
+
+        # Division-free derivative a'(g) for g > 0 (0 NaN/Inf even at 2^-133 BF16 subnormals).
+        # Clamp exponent for tiny subnormals so exp2 never overflows.
+        exp_arg = ((p - 1.0) * log2_g).clamp(min=-126.0, max=80.0)
+        a_prime_pos = p * torch.exp2(exp_arg) * (1.0 - 0.34657359027997264 * s * q * log2_g)
+        a_prime = torch.where(pos, a_prime_pos, torch.ones_like(g))
+        phi_prime = a_prime * sig + a * sig * (1.0 - sig)
+
+        d_up = (dy * phi).to(dtype=up.dtype)
+        d_gate = (dy * u * phi_prime).to(dtype=gate.dtype)
+        return d_gate, d_up
+
+
+def powlu_m3_gated(gate: torch.Tensor, up: torch.Tensor) -> torch.Tensor:
+    """Apply bounded PowLU (m=3) gated activation `phi_3(gate) * up`."""
+    return _PowLUM3Fn.apply(gate, up)
+
+
+def olt_tangential_project(d: torch.Tensor, z: torch.Tensor, eps: float = 1e-6) -> torch.Tensor:
+    """Orthogonal Looped Transformer (arXiv:2612.24410 Eqs. 2-3) tangential residual update.
+
+    Removes radial component along reference residual `z`:
+      d_perp = d - (<d, z> / (||z||^2 + eps)) * z
+    Strictly non-expansive (||d_perp|| <= ||d||).
+    """
+    df = d.float()
+    zf = z.float()
+    dot = (df * zf).sum(dim=-1, keepdim=True)
+    z_sq = (zf * zf).sum(dim=-1, keepdim=True) + float(eps)
+    return (df - (dot / z_sq) * zf).to(dtype=d.dtype)
+
+
+class ConformalG2StepConditioner(nn.Module):
+    """Unified Asymptotically Autonomous Blockwise-Conformal G=2 Step Conditioning
+    (arXiv:2610.14030 + 2611.07226).
+
+    Replaces both `PreludeGate` and per-channel `FourierStepConditioner` (~1.0M params)
+    with ~63K-84K conformal-safe parameters:
+      - G=2 group-tied asymptotically autonomous RMSNorm scales: s_g(r) = 1 + delta_g * exp(-0.5*r)
+      - Single loop-exit planar rotation Q(r) = +_i R(theta_i(r)) with theta_i(r) = w_i * exp(-0.5*r)
+        (strictly orthogonal, preserving Toeplitz defect D(32) < 1e-5 for R=4->32 extrapolation)
+      - Lightweight G=2 scalar prelude anchor blend (2 params).
+    """
+
+    def __init__(self, dim: int, n_core_layers: int) -> None:
+        super().__init__()
+        if dim % 2 != 0:
+            raise ValueError(f"ConformalG2StepConditioner requires even dim, got {dim}")
+        self.dim = int(dim)
+        self.half_dim = self.dim // 2
+        self.n_core_layers = int(n_core_layers)
+
+        # Group-tied scales: (n_core_layers, 2) for attn and ffn (zero-init -> identity 1.0)
+        self.attn_delta = nn.Parameter(torch.zeros(n_core_layers, 2))
+        self.ffn_delta = nn.Parameter(torch.zeros(n_core_layers, 2))
+        # Planar rotation frequencies for dim//2 2x2 Givens blocks (zero-init -> exact identity R(0)=I)
+        self.rot_omega = nn.Parameter(torch.zeros(self.half_dim))
+        # G=2 prelude injection logits (init -2.0 -> small conservative anchor blend ~0.12)
+        self.prelude_logit = nn.Parameter(torch.full((2,), -2.0))
+        # Decay rate parameter (softplus around 0.5)
+        self.decay_raw = nn.Parameter(torch.tensor(0.0))
+
+    def _decay(self, loop_idx: int) -> torch.Tensor:
+        rate = F.softplus(self.decay_raw) * 0.72134752  # softplus(0) * 1/ln(2) == 0.5
+        return torch.exp(-rate * float(loop_idx))
+
+    def get_scales(self, loop_idx: int, dtype: torch.dtype) -> tuple[torch.Tensor, torch.Tensor]:
+        dec = self._decay(loop_idx)
+        # (n_core_layers, 2) -> broadcast each group across half_dim -> (n_core_layers, dim)
+        a_g = 1.0 + 0.5 * torch.tanh(self.attn_delta) * dec
+        f_g = 1.0 + 0.5 * torch.tanh(self.ffn_delta) * dec
+        attn_s = torch.cat(
+            [
+                a_g[:, 0:1].expand(self.n_core_layers, self.half_dim),
+                a_g[:, 1:2].expand(self.n_core_layers, self.half_dim),
+            ],
+            dim=-1,
+        ).to(dtype=dtype)
+        ffn_s = torch.cat(
+            [
+                f_g[:, 0:1].expand(self.n_core_layers, self.half_dim),
+                f_g[:, 1:2].expand(self.n_core_layers, self.half_dim),
+            ],
+            dim=-1,
+        ).to(dtype=dtype)
+        return attn_s, ffn_s
+
+    def blend_prelude(
+        self, h: torch.Tensor, h_prelude: torch.Tensor, loop_idx: int
+    ) -> torch.Tensor:
+        if loop_idx == 0:
+            return h
+        dec = self._decay(loop_idx)
+        g = torch.sigmoid(self.prelude_logit) * dec  # (2,)
+        g_vec = torch.cat(
+            [g[0:1].expand(self.half_dim), g[1:2].expand(self.half_dim)], dim=0
+        ).to(dtype=h.dtype)
+        return torch.lerp(h, h_prelude, g_vec)
+
+    def apply_exit_rotation(self, h: torch.Tensor, loop_idx: int) -> torch.Tensor:
+        """Apply strictly orthogonal planar Givens rotation Q(r) at loop exit."""
+        dec = self._decay(loop_idx)
+        theta = (self.rot_omega * dec).to(dtype=torch.float32)
+        c = torch.cos(theta)
+        s = torch.sin(theta)
+        hf = h.float()
+        x0 = hf[..., 0::2]
+        x1 = hf[..., 1::2]
+        y0 = x0 * c - x1 * s
+        y1 = x0 * s + x1 * c
+        return torch.stack((y0, y1), dim=-1).flatten(-2).to(dtype=h.dtype)
 
 
 def apply_loopcd_logits(
@@ -890,13 +1106,20 @@ class GQAAttention(nn.Module):
 
 
 class SwiGLU(nn.Module):
-    """SwiGLU FFN with fused gate+up linear projection and optional fused Triton SwiGLU."""
+    """SwiGLU / PowLU (m=3, arXiv:2605.25704) FFN with fused gate+up projection."""
 
-    def __init__(self, dim: int, d_ff: int, use_fused_ops: bool = True) -> None:
+    def __init__(
+        self,
+        dim: int,
+        d_ff: int,
+        use_fused_ops: bool = True,
+        use_powlu: bool = False,
+    ) -> None:
         super().__init__()
         self.dim = dim
         self.d_ff = d_ff
         self.use_fused_ops = bool(use_fused_ops)
+        self.use_powlu = bool(use_powlu)
         self.gate_up_proj = nn.Linear(dim, 2 * d_ff, bias=False)
         self.down_proj = nn.Linear(d_ff, dim, bias=False)
 
@@ -923,6 +1146,9 @@ class SwiGLU(nn.Module):
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         gate_up = self.gate_up_proj(x)
+        if self.use_powlu:
+            gate, up = gate_up.chunk(2, dim=-1)
+            return self.down_proj(powlu_m3_gated(gate, up))
         if self.use_fused_ops:
             return self.down_proj(fused_swiglu(gate_up))
         gate, up = gate_up.chunk(2, dim=-1)
@@ -932,19 +1158,48 @@ class SwiGLU(nn.Module):
 class TransformerBlock(nn.Module):
     def __init__(self, cfg: ModelConfig, is_core: bool = False) -> None:
         super().__init__()
+        self.is_core = bool(is_core)
         self.use_fused_ops = bool(getattr(cfg, "use_fused_ops", True))
         self.use_peri_ln = bool(getattr(cfg, "use_peri_ln", False))
         self.use_canon_ac = bool(getattr(cfg, "use_canon_ac", False)) and is_core
+        self.use_olt = bool(getattr(cfg, "use_olt", False)) and is_core
+        self.use_deltaloop = bool(getattr(cfg, "use_deltaloop", False)) and is_core
         self.attn_norm = RMSNorm(cfg.dim, eps=cfg.norm_eps)
         self.attn = GQAAttention(cfg)
         self.ffn_norm = RMSNorm(cfg.dim, eps=cfg.norm_eps)
-        self.ffn = SwiGLU(cfg.dim, cfg.d_ff, use_fused_ops=self.use_fused_ops)
+        self.ffn = SwiGLU(
+            cfg.dim,
+            cfg.d_ff,
+            use_fused_ops=self.use_fused_ops,
+            use_powlu=bool(getattr(cfg, "use_powlu", False)),
+        )
+        # DeltaLoop (arXiv:2612.22671) MUST delete core post_attn_norm so Peri-LN does not
+        # re-normalize away DeltaLoop's channel gate g^(r) and Loop-muP scale s_l.
         if self.use_peri_ln:
-            self.post_attn_norm: Optional[RMSNorm] = RMSNorm(cfg.dim, eps=cfg.norm_eps)
+            self.post_attn_norm: Optional[RMSNorm] = (
+                None if self.use_deltaloop else RMSNorm(cfg.dim, eps=cfg.norm_eps)
+            )
             self.post_ffn_norm: Optional[RMSNorm] = RMSNorm(cfg.dim, eps=cfg.norm_eps)
         else:
             self.post_attn_norm = None
             self.post_ffn_norm = None
+
+        if self.use_deltaloop:
+            r_ref = int(getattr(cfg, "loop_mup_r_ref", 0))
+            n_core = max(1, int(getattr(cfg, "n_core_layers", 1)))
+            init_s = (1.0 / (r_ref * math.sqrt(2.0 * n_core))) if r_ref > 0 else 1.0
+            self.delta_erasure_logit = nn.Parameter(torch.zeros(cfg.n_heads))
+            self.delta_gate_down = nn.Linear(cfg.dim, 16, bias=False)
+            self.delta_gate_up = nn.Linear(16, cfg.dim, bias=True)
+            self.delta_loop_scale = nn.Parameter(torch.tensor(init_s))
+            nn.init.normal_(self.delta_gate_down.weight, mean=0.0, std=cfg.init_std)
+            nn.init.zeros_(self.delta_gate_up.weight)
+            nn.init.zeros_(self.delta_gate_up.bias)  # 2 * sigmoid(0) = 1.0 identity start
+        else:
+            self.delta_erasure_logit = None
+            self.delta_gate_down = None
+            self.delta_gate_up = None
+            self.delta_loop_scale = None
         if self.use_canon_ac:
             self.canon_a: Optional[CausalDepthwiseConv1d] = CausalDepthwiseConv1d(cfg.dim, kernel_size=4)
             self.canon_c: Optional[CausalDepthwiseConv1d] = CausalDepthwiseConv1d(cfg.dim, kernel_size=4)
@@ -1023,7 +1278,16 @@ class TransformerBlock(nn.Module):
         if self.post_attn_norm is not None:
             attn_out = self.post_attn_norm(attn_out)
 
-        if self.use_fused_ops:
+        if self.use_deltaloop and self.delta_gate_down is not None and self.delta_gate_up is not None:
+            # DeltaLoop (arXiv:2612.22671): rank-16 channel gate g^(r) in (0, 2)^d + Loop-muP scale s_l.
+            # Soft temporal erasure against current residual direction prevents repetitive loop writes.
+            g_ch = 2.0 * torch.sigmoid(self.delta_gate_up(F.silu(self.delta_gate_down(attn_in))))
+            attn_out = attn_out * g_ch * self.delta_loop_scale.to(dtype=attn_out.dtype)
+
+        if self.use_olt:
+            attn_out = olt_tangential_project(attn_out, res)
+
+        if self.use_fused_ops and not self.use_olt:
             ffn_in, res = fused_add_rms_norm(
                 attn_out,
                 res,
@@ -1063,6 +1327,8 @@ class TransformerBlock(nn.Module):
             ffn_out = self.ffn(ffn_in)
             if self.post_ffn_norm is not None:
                 ffn_out = self.post_ffn_norm(ffn_out)
+        if self.use_olt:
+            ffn_out = olt_tangential_project(ffn_out, res)
         if return_v:
             assert v_out is not None
             return ffn_out, res, v_out
@@ -1160,6 +1426,15 @@ class BaseFactorizedLM(nn.Module):
         self.tok_emb = nn.Embedding(cfg.vocab_size, cfg.d_emb)
         self.emb_proj_in = nn.Linear(cfg.d_emb, cfg.dim, bias=False)
         self.emb_proj_out = nn.Linear(cfg.dim, cfg.d_emb, bias=False)
+        self.use_quad_rbf_head = bool(getattr(cfg, "use_quad_rbf_head", False))
+        if self.use_quad_rbf_head:
+            # Signed Hermite-2 Quad-RBF output head (reuses single W_out, +37K-49K params):
+            # z_v = <x, w_v> + c_det * <q, w_v^2 - sigma^2> + b_v  (lifts single-softmax rank 65 -> 129)
+            self.emb_proj_quad: Optional[nn.Linear] = nn.Linear(cfg.dim, cfg.d_emb, bias=False)
+            self.quad_c_det: Optional[nn.Parameter] = nn.Parameter(torch.tensor(0.05))
+        else:
+            self.emb_proj_quad = None
+            self.quad_c_det = None
         if getattr(cfg, "vocab_bias", False):
             self.vocab_bias: Optional[nn.Parameter] = nn.Parameter(torch.zeros(cfg.vocab_size))
         else:
@@ -1200,7 +1475,20 @@ class BaseFactorizedLM(nn.Module):
             elif isinstance(mod, RMSNorm) and (
                 name.endswith(".post_attn_norm") or name.endswith(".post_ffn_norm")
             ):
-                nn.init.constant_(mod.weight, depth_factor if depth_scaled else 1.0)
+                r_ref = int(getattr(self.cfg, "loop_mup_r_ref", 0))
+                if r_ref > 0 and name.startswith("core."):
+                    n_core = max(1, int(getattr(self.cfg, "n_core_layers", 1)))
+                    nn.init.constant_(mod.weight, 1.0 / (r_ref * math.sqrt(2.0 * n_core)))
+                else:
+                    nn.init.constant_(mod.weight, depth_factor if depth_scaled else 1.0)
+        if self.use_quad_rbf_head and self.emb_proj_quad is not None:
+            nn.init.normal_(self.emb_proj_quad.weight, mean=0.0, std=1.0 / math.sqrt(self.cfg.dim))
+        # Preserve DeltaLoop identity-start gate_up & Loop-muP scale after generic linear init.
+        for mod in self.modules():
+            if isinstance(mod, TransformerBlock) and mod.use_deltaloop:
+                if mod.delta_gate_up is not None:
+                    nn.init.zeros_(mod.delta_gate_up.weight)
+                    nn.init.zeros_(mod.delta_gate_up.bias)
         if use_peri_ln:
             # Scale h_0 = emb_proj_in(tok_emb(x)) to unit RMS so Peri-LN residual additions
             # do not drown input token embeddings to -40 dB SNR (P0-1).
@@ -1240,11 +1528,75 @@ class BaseFactorizedLM(nn.Module):
         h = hidden if residual is None else (hidden + residual)
         return self.project_emb(h)
 
-    def _project_logits_from_emb(self, h_emb: torch.Tensor) -> torch.Tensor:
+    def project_emb_and_quad(
+        self, hidden: torch.Tensor, residual: Optional[torch.Tensor]
+    ) -> tuple[torch.Tensor, Optional[torch.Tensor]]:
+        """Project final normalized hidden state to `(h_emb, q_emb)` (q_emb is None unless Quad-RBF)."""
+        if residual is not None and getattr(self.cfg, "use_fused_ops", True):
+            normed, _ = fused_add_rms_norm(
+                hidden, residual, self.final_norm.weight, self.final_norm.eps
+            )
+        else:
+            h = hidden if residual is None else (hidden + residual)
+            normed = self.final_norm(h)
+        h_emb = self.emb_proj_out(normed)
+        q_emb = self.emb_proj_quad(normed) if (self.use_quad_rbf_head and self.emb_proj_quad is not None) else None
+        return h_emb, q_emb
+
+    def _project_logits_from_emb(
+        self, h_emb: torch.Tensor, q_emb: Optional[torch.Tensor] = None
+    ) -> torch.Tensor:
         bias = self.vocab_bias
         if bias is not None and bias.dtype != h_emb.dtype:
             bias = bias.to(dtype=h_emb.dtype)
-        return F.linear(h_emb, self.tok_emb.weight, bias)
+        w = self.tok_emb.weight
+        logits = F.linear(h_emb, w, bias)
+        if self.use_quad_rbf_head and q_emb is not None and self.quad_c_det is not None:
+            # Signed Hermite-2 Quad-RBF: z_v += c_det * <q, w_v^2 - mean(w^2)>
+            w_f = w.float()
+            w_sq = w_f * w_f
+            w_h2 = (w_sq - w_sq.mean(dim=0, keepdim=True)).to(dtype=q_emb.dtype)
+            c_det = self.quad_c_det.to(dtype=logits.dtype)
+            logits = logits + c_det * F.linear(q_emb, w_h2)
+        return logits
+
+    def _chunked_quad_rbf_ce(
+        self,
+        h_emb: torch.Tensor,
+        q_emb: torch.Tensor,
+        targets: torch.Tensor,
+        chunk_size: Optional[int] = None,
+        z_loss_weight: float = 0.0,
+    ) -> torch.Tensor:
+        """Memory-safe chunked CE for Signed Hermite-2 Quad-RBF (never materializes full [N, V])."""
+        cs = self.cfg.ce_chunk_size if chunk_size is None else int(chunk_size)
+        flat_h = h_emb.reshape(-1, h_emb.shape[-1])
+        flat_q = q_emb.reshape(-1, q_emb.shape[-1])
+        flat_t = targets.reshape(-1)
+        n_tok = flat_h.shape[0]
+        w = self.tok_emb.weight
+        w_f = w.float()
+        w_sq = w_f * w_f
+        w_h2 = (w_sq - w_sq.mean(dim=0, keepdim=True)).to(dtype=flat_q.dtype)
+        b = self.vocab_bias
+        if b is not None and b.dtype != flat_h.dtype:
+            b = b.to(dtype=flat_h.dtype)
+        c_det = self.quad_c_det.float() if self.quad_c_det is not None else 0.05
+        loss_sum = torch.zeros((), dtype=torch.float32, device=flat_h.device)
+        for start in range(0, n_tok, cs):
+            end = min(start + cs, n_tok)
+            logits_c = (
+                F.linear(flat_h[start:end], w, b).float()
+                + c_det * F.linear(flat_q[start:end], w_h2).float()
+            )
+            t_c = flat_t[start:end]
+            loss_sum = loss_sum + F.cross_entropy(logits_c, t_c, ignore_index=-100, reduction="sum")
+            if z_loss_weight > 0.0:
+                valid = (t_c != -100).float()
+                lse = torch.logsumexp(logits_c, dim=-1)
+                loss_sum = loss_sum + float(z_loss_weight) * ((lse * lse) * valid).sum()
+        valid_count = (flat_t != -100).sum().clamp(min=1).to(dtype=torch.float32)
+        return loss_sum / valid_count
 
     def project_logits(self, h: torch.Tensor) -> torch.Tensor:
         return self._project_logits_from_emb(self.project_emb(h))
@@ -1525,9 +1877,15 @@ class LoopedTransformer(BaseFactorizedLM):
 
         self.step_cond_type = getattr(cfg, "step_cond_type", "discrete")
         if self.step_cond_type == "fourier_film":
-            self.step_cond: Optional[FourierStepConditioner] = FourierStepConditioner(
+            self.step_cond: Optional[nn.Module] = FourierStepConditioner(
                 cfg.dim, cfg.n_core_layers, n_freqs=32
             )
+            self.loop_step_emb = None
+            self.loop_attn_scales = None
+            self.loop_ffn_scales = None
+        elif self.step_cond_type == "conformal_g2":
+            # Unified Conformal-G2 step conditioner (deletes PreludeGate & per-channel FourierFiLM!)
+            self.step_cond = ConformalG2StepConditioner(cfg.dim, cfg.n_core_layers)
             self.loop_step_emb = None
             self.loop_attn_scales = None
             self.loop_ffn_scales = None
@@ -1550,19 +1908,20 @@ class LoopedTransformer(BaseFactorizedLM):
         else:
             self.v_res_lambdas = None
 
-        # Huginn-style gated prelude input injection at each loop iteration
-        self.prelude_gate = PreludeGate(cfg.dim, norm_eps=cfg.norm_eps, init_std=cfg.init_std)
+        # Huginn-style gated prelude input injection (deleted under conformal_g2 -> saves ~0.66M-1.18M)
+        if self.step_cond_type == "conformal_g2":
+            self.prelude_gate: Optional[PreludeGate] = None
+        else:
+            self.prelude_gate = PreludeGate(cfg.dim, norm_eps=cfg.norm_eps, init_std=cfg.init_std)
 
-        # Optional DeepSeek-style Engram conditional memory
+        # Optional DeepSeek-style Engram conditional memory (v1/v2 or v4 multi-site PLE)
         self.use_engram = cfg.use_engram
+        self.engram_version = int(getattr(cfg, "engram_version", 2))
         if self.use_engram:
-            use_engram_table_v2 = bool(
-                getattr(cfg, "engram_1gram", False)
-                or getattr(cfg, "engram_splitmix64", False)
-            )
-            if use_engram_table_v2:
-                self.engram_table: Optional[EngramTable] = EngramTableV2(
+            if self.engram_version == 4:
+                self.engram_table: Optional[nn.Module] = EngramTableV4(
                     vocab_size=cfg.vocab_size,
+                    d_uni=cfg.engram_d_head,
                     d_head=cfg.engram_d_head,
                     primes_2gram=cfg.engram_2gram_primes,
                     primes_3gram=cfg.engram_3gram_primes,
@@ -1570,64 +1929,102 @@ class LoopedTransformer(BaseFactorizedLM):
                     canon_table=canon_table,
                     init_std=cfg.init_std,
                     eot_token_id=getattr(cfg, "eot_token_id", None),
-                    use_count_sketch=bool(getattr(cfg, "engram_count_sketch", False)),
-                    engram_1gram=bool(getattr(cfg, "engram_1gram", False)),
-                    engram_splitmix64=bool(getattr(cfg, "engram_splitmix64", False)),
+                    use_count_sketch=bool(getattr(cfg, "engram_count_sketch", True)),
+                    freq_mask_tau=int(getattr(cfg, "engram_freq_mask_tau", 8)),
                 )
-            else:
-                self.engram_table = EngramTable(
-                    vocab_size=cfg.vocab_size,
-                    d_head=cfg.engram_d_head,
-                    primes_2gram=cfg.engram_2gram_primes,
-                    primes_3gram=cfg.engram_3gram_primes,
-                    dropout=cfg.engram_dropout,
-                    canon_table=canon_table,
-                    init_std=cfg.init_std,
-                    eot_token_id=getattr(cfg, "eot_token_id", None),
-                    use_count_sketch=bool(getattr(cfg, "engram_count_sketch", False)),
-                )
-
-            use_engram_gate_v2 = bool(
-                getattr(cfg, "engram_loop_gate_bias", False)
-                or getattr(cfg, "engram_zero_init_conv", False)
-            )
-            if use_engram_gate_v2:
-                self.engram_post_prelude: Optional[EngramGate] = EngramGateV2(
+                decay = float(getattr(cfg, "engram_loop_depth_decay", 0.35))
+                self.engram_post_prelude: Optional[nn.Module] = EngramPLESite(
                     engram_dim=self.engram_table.engram_dim,
                     dim=cfg.dim,
-                    conv_kernel=cfg.engram_conv_kernel,
                     norm_eps=cfg.norm_eps,
                     init_std=cfg.init_std,
+                    loop_depth_decay=0.0,
                     use_fused_ops=getattr(cfg, "use_fused_ops", True),
-                    engram_loop_gate_bias=False,
-                    engram_zero_init_conv=bool(getattr(cfg, "engram_zero_init_conv", False)),
-                    max_loops=cfg.max_loops,
                 )
                 if cfg.engram_in_core:
-                    self.engram_core_gate: Optional[EngramGate] = EngramGateV2(
+                    self.engram_core_gate: Optional[nn.Module] = EngramPLESite(
+                        engram_dim=self.engram_table.engram_dim,
+                        dim=cfg.dim,
+                        norm_eps=cfg.norm_eps,
+                        init_std=cfg.init_std,
+                        loop_depth_decay=decay,
+                        use_fused_ops=getattr(cfg, "use_fused_ops", True),
+                    )
+                else:
+                    self.engram_core_gate = None
+                self.engram_pre_coda: Optional[nn.Module] = EngramPLESite(
+                    engram_dim=self.engram_table.engram_dim,
+                    dim=cfg.dim,
+                    norm_eps=cfg.norm_eps,
+                    init_std=cfg.init_std,
+                    loop_depth_decay=decay,
+                    use_fused_ops=getattr(cfg, "use_fused_ops", True),
+                )
+            else:
+                self.engram_pre_coda = None
+                use_engram_table_v2 = bool(
+                    getattr(cfg, "engram_1gram", False)
+                    or getattr(cfg, "engram_splitmix64", False)
+                )
+                if use_engram_table_v2:
+                    self.engram_table = EngramTableV2(
+                        vocab_size=cfg.vocab_size,
+                        d_head=cfg.engram_d_head,
+                        primes_2gram=cfg.engram_2gram_primes,
+                        primes_3gram=cfg.engram_3gram_primes,
+                        dropout=cfg.engram_dropout,
+                        canon_table=canon_table,
+                        init_std=cfg.init_std,
+                        eot_token_id=getattr(cfg, "eot_token_id", None),
+                        use_count_sketch=bool(getattr(cfg, "engram_count_sketch", False)),
+                        engram_1gram=bool(getattr(cfg, "engram_1gram", False)),
+                        engram_splitmix64=bool(getattr(cfg, "engram_splitmix64", False)),
+                    )
+                else:
+                    self.engram_table = EngramTable(
+                        vocab_size=cfg.vocab_size,
+                        d_head=cfg.engram_d_head,
+                        primes_2gram=cfg.engram_2gram_primes,
+                        primes_3gram=cfg.engram_3gram_primes,
+                        dropout=cfg.engram_dropout,
+                        canon_table=canon_table,
+                        init_std=cfg.init_std,
+                        eot_token_id=getattr(cfg, "eot_token_id", None),
+                        use_count_sketch=bool(getattr(cfg, "engram_count_sketch", False)),
+                    )
+
+                use_engram_gate_v2 = bool(
+                    getattr(cfg, "engram_loop_gate_bias", False)
+                    or getattr(cfg, "engram_zero_init_conv", False)
+                )
+                if use_engram_gate_v2:
+                    self.engram_post_prelude = EngramGateV2(
                         engram_dim=self.engram_table.engram_dim,
                         dim=cfg.dim,
                         conv_kernel=cfg.engram_conv_kernel,
                         norm_eps=cfg.norm_eps,
                         init_std=cfg.init_std,
                         use_fused_ops=getattr(cfg, "use_fused_ops", True),
-                        engram_loop_gate_bias=bool(getattr(cfg, "engram_loop_gate_bias", False)),
+                        engram_loop_gate_bias=False,
                         engram_zero_init_conv=bool(getattr(cfg, "engram_zero_init_conv", False)),
                         max_loops=cfg.max_loops,
                     )
+                    if cfg.engram_in_core:
+                        self.engram_core_gate = EngramGateV2(
+                            engram_dim=self.engram_table.engram_dim,
+                            dim=cfg.dim,
+                            conv_kernel=cfg.engram_conv_kernel,
+                            norm_eps=cfg.norm_eps,
+                            init_std=cfg.init_std,
+                            use_fused_ops=getattr(cfg, "use_fused_ops", True),
+                            engram_loop_gate_bias=bool(getattr(cfg, "engram_loop_gate_bias", False)),
+                            engram_zero_init_conv=bool(getattr(cfg, "engram_zero_init_conv", False)),
+                            max_loops=cfg.max_loops,
+                        )
+                    else:
+                        self.engram_core_gate = None
                 else:
-                    self.engram_core_gate = None
-            else:
-                self.engram_post_prelude = EngramGate(
-                    engram_dim=self.engram_table.engram_dim,
-                    dim=cfg.dim,
-                    conv_kernel=cfg.engram_conv_kernel,
-                    norm_eps=cfg.norm_eps,
-                    init_std=cfg.init_std,
-                    use_fused_ops=getattr(cfg, "use_fused_ops", True),
-                )
-                if cfg.engram_in_core:
-                    self.engram_core_gate = EngramGate(
+                    self.engram_post_prelude = EngramGate(
                         engram_dim=self.engram_table.engram_dim,
                         dim=cfg.dim,
                         conv_kernel=cfg.engram_conv_kernel,
@@ -1635,16 +2032,27 @@ class LoopedTransformer(BaseFactorizedLM):
                         init_std=cfg.init_std,
                         use_fused_ops=getattr(cfg, "use_fused_ops", True),
                     )
-                else:
-                    self.engram_core_gate = None
+                    if cfg.engram_in_core:
+                        self.engram_core_gate = EngramGate(
+                            engram_dim=self.engram_table.engram_dim,
+                            dim=cfg.dim,
+                            conv_kernel=cfg.engram_conv_kernel,
+                            norm_eps=cfg.norm_eps,
+                            init_std=cfg.init_std,
+                            use_fused_ops=getattr(cfg, "use_fused_ops", True),
+                        )
+                    else:
+                        self.engram_core_gate = None
         else:
             self.engram_table = None
             self.engram_post_prelude = None
             self.engram_core_gate = None
+            self.engram_pre_coda = None
 
         self._init_backbone_weights()
         # Re-apply explicit PreludeGate bias (-1.0) after generic init.
-        nn.init.constant_(self.prelude_gate.gate_proj.bias, -1.0)
+        if self.prelude_gate is not None:
+            nn.init.constant_(self.prelude_gate.gate_proj.bias, -1.0)
 
     def _get_exit_weights(self, num_loops: int) -> list[float]:
         if num_loops == 1:
@@ -1654,7 +2062,14 @@ class LoopedTransformer(BaseFactorizedLM):
         else:
             # Smooth geometric ramp emphasizing the final loop.
             raw = [2.0 ** i for i in range(num_loops)]
+        r_min_sup = max(0, int(getattr(self.cfg, "r_min_sup", 0)))
+        if r_min_sup > 0 and r_min_sup < num_loops:
+            for i in range(r_min_sup):
+                raw[i] = 0.0
         total = sum(raw)
+        if total <= 0.0:
+            raw = [0.0] * (num_loops - 1) + [1.0]
+            total = 1.0
         return [w / total for w in raw]
 
     def _run_coda_residual(
@@ -1688,6 +2103,7 @@ class LoopedTransformer(BaseFactorizedLM):
         num_loops: Optional[int] = None,
         return_logits: Optional[bool] = None,
         return_exit_hiddens: bool = False,
+        return_core_states: bool = False,
         return_final_hidden: bool = False,
         deep_supervision: str = "full",
         aux_exit: int | torch.Tensor = -1,
@@ -1703,9 +2119,9 @@ class LoopedTransformer(BaseFactorizedLM):
         if R < 1:
             raise ValueError(f"num_loops must be >= 1, got {R}")
 
-        if loopcd_mode not in ("none", "logits", "hidden"):
+        if loopcd_mode not in ("none", "logits", "hidden", "hidden_ortho"):
             raise ValueError(
-                f"loopcd_mode must be one of 'none', 'logits', 'hidden', got {loopcd_mode!r}"
+                f"loopcd_mode must be one of 'none', 'logits', 'hidden', 'hidden_ortho', got {loopcd_mode!r}"
             )
         if loopcd_alpha < 0.0:
             raise ValueError(f"loopcd_alpha must be >= 0, got {loopcd_alpha}")
@@ -1756,9 +2172,22 @@ class LoopedTransformer(BaseFactorizedLM):
 
         # Engram O(1) vectorized single-table lookup performed once per sequence, cast once.
         if self.use_engram and self.engram_table is not None:
-            engram = _engram_table_forward_with_cache(
-                self.engram_table, input_ids, cache=cache, eot_token_id=eot_id
-            ).to(dtype=h.dtype)
+            if isinstance(self.engram_table, EngramTableV4):
+                prev_c = cache.engram_canon_history if cache is not None else None
+                engram = self.engram_table(
+                    input_ids, eot_token_id=eot_id, prev_canon=prev_c
+                ).to(dtype=h.dtype)
+                if cache is not None:
+                    c_cur = self.engram_table.canon_table[input_ids]
+                    if prev_c is not None:
+                        c_all = torch.cat([prev_c, c_cur], dim=1)
+                    else:
+                        c_all = c_cur
+                    cache.engram_canon_history = c_all[:, -2:].detach()
+            else:
+                engram = _engram_table_forward_with_cache(
+                    self.engram_table, input_ids, cache=cache, eot_token_id=eot_id
+                ).to(dtype=h.dtype)
         else:
             engram = None
 
@@ -1786,43 +2215,65 @@ class LoopedTransformer(BaseFactorizedLM):
 
         if self.use_engram and self.engram_post_prelude is not None:
             assert engram is not None
-            pp_k_n, pp_v = self.engram_post_prelude.precompute_kv(engram, dtype=h.dtype)
-            pp_ckey = ("engram_post_prelude",) if cache is not None else None
-            conv_out, h_base = _engram_gate_forward_residual(
-                self.engram_post_prelude,
-                h,
-                residual,
-                pp_k_n,
-                pp_v,
-                cache=cache,
-                cache_key=pp_ckey,
-                loop_idx=None,
-                eot_mask=eot_mask,
-            )
-            h = h_base + conv_out
-            residual = None
+            if isinstance(self.engram_post_prelude, EngramPLESite):
+                pp_v = self.engram_post_prelude.precompute_v(engram, dtype=h.dtype)
+                ple_out, h_base = self.engram_post_prelude.forward_residual(
+                    h, residual, pp_v, loop_idx=None
+                )
+                h = h_base + ple_out
+                residual = None
+            else:
+                pp_k_n, pp_v = self.engram_post_prelude.precompute_kv(engram, dtype=h.dtype)
+                pp_ckey = ("engram_post_prelude",) if cache is not None else None
+                conv_out, h_base = _engram_gate_forward_residual(
+                    self.engram_post_prelude,
+                    h,
+                    residual,
+                    pp_k_n,
+                    pp_v,
+                    cache=cache,
+                    cache_key=pp_ckey,
+                    loop_idx=None,
+                    eot_mask=eot_mask,
+                )
+                h = h_base + conv_out
+                residual = None
         elif residual is not None:
             h = h + residual
             residual = None
 
         h_prelude = h
-        p_normed, p_logit = self.prelude_gate.precompute_prelude(h_prelude)
+        if self.prelude_gate is not None:
+            p_normed, p_logit = self.prelude_gate.precompute_prelude(h_prelude)
+        else:
+            p_normed, p_logit = None, None
+        core_ple_v: Optional[torch.Tensor] = None
+        pre_coda_ple_v: Optional[torch.Tensor] = None
         if self.use_engram and self.engram_core_gate is not None:
             assert engram is not None
-            core_k_n, core_v = self.engram_core_gate.precompute_kv(engram, dtype=h.dtype)
+            if isinstance(self.engram_core_gate, EngramPLESite):
+                core_ple_v = self.engram_core_gate.precompute_v(engram, dtype=h.dtype)
+                core_k_n, core_v = None, None
+            else:
+                core_k_n, core_v = self.engram_core_gate.precompute_kv(engram, dtype=h.dtype)
         else:
             core_k_n, core_v = None, None
+        if self.use_engram and getattr(self, "engram_pre_coda", None) is not None:
+            assert engram is not None
+            pre_coda_ple_v = self.engram_pre_coda.precompute_v(engram, dtype=h.dtype)
 
         exit_weights = self._get_exit_weights(R) if targets is not None else None
         total_loss: Optional[torch.Tensor] = None
         final_loss: Optional[torch.Tensor] = None
         exit_losses: list[torch.Tensor] = []
         exit_hiddens: list[torch.Tensor] = []
+        core_states: list[torch.Tensor] = []
         final_logits: Optional[torch.Tensor] = None
         final_hidden: Optional[torch.Tensor] = None
         loopcd_early_state: Optional[torch.Tensor] = None
         loopcd_early_hidden: Optional[torch.Tensor] = None
-        pending_ce: list[tuple[Any, torch.Tensor, bool]] = []
+        loopcd_early_quad: Optional[torch.Tensor] = None
+        pending_ce: list[tuple[Any, torch.Tensor, Optional[torch.Tensor], bool]] = []
         final_logits_ce: Optional[tuple[Any, torch.Tensor]] = None
 
         use_tensor_aux = (
@@ -1842,8 +2293,27 @@ class LoopedTransformer(BaseFactorizedLM):
 
         block_counter = 0
         for r in range(R):
-            if self.step_cond is not None:
+            if isinstance(self.step_cond, ConformalG2StepConditioner):
+                r_attn_scales, r_ffn_scales = self.step_cond.get_scales(r, h.dtype)
+                h_cur = h if residual is None else (h + residual)
+                h = self.step_cond.blend_prelude(h_cur, h_prelude, r)
+                residual = None
+            elif self.step_cond is not None:
                 step_vec, r_attn_scales, r_ffn_scales = self.step_cond(r, h.dtype)
+                if skip_gate_r0 and r == 0:
+                    h = (h if residual is None else (h + residual)) + step_vec
+                    residual = None
+                else:
+                    assert self.prelude_gate is not None
+                    h = self.prelude_gate.forward_with_prelude(
+                        h + step_vec,
+                        h_prelude,
+                        p_normed,
+                        p_logit,
+                        residual=residual,
+                        use_fused_ops=use_fused,
+                    )
+                    residual = None
             else:
                 assert self.loop_step_emb is not None
                 assert self.loop_attn_scales is not None
@@ -1852,22 +2322,20 @@ class LoopedTransformer(BaseFactorizedLM):
                 step_vec = self.loop_step_emb.weight[r_idx].to(dtype=h.dtype)
                 r_attn_scales = self.loop_attn_scales[r_idx]
                 r_ffn_scales = self.loop_ffn_scales[r_idx]
-
-            # Inject loop-step embedding, then Huginn-style gated prelude input injection
-            # (optional skip at r=0 where h == h_prelude).
-            if skip_gate_r0 and r == 0:
-                h = (h if residual is None else (h + residual)) + step_vec
-                residual = None
-            else:
-                h = self.prelude_gate.forward_with_prelude(
-                    h + step_vec,
-                    h_prelude,
-                    p_normed,
-                    p_logit,
-                    residual=residual,
-                    use_fused_ops=use_fused,
-                )
-                residual = None
+                if skip_gate_r0 and r == 0:
+                    h = (h if residual is None else (h + residual)) + step_vec
+                    residual = None
+                else:
+                    assert self.prelude_gate is not None
+                    h = self.prelude_gate.forward_with_prelude(
+                        h + step_vec,
+                        h_prelude,
+                        p_normed,
+                        p_logit,
+                        residual=residual,
+                        use_fused_ops=use_fused,
+                    )
+                    residual = None
 
             def _run_core_loop(
                 h_loop: torch.Tensor,
@@ -1904,6 +2372,14 @@ class LoopedTransformer(BaseFactorizedLM):
                         eot_mask=eot_mask,
                     )
                     if (
+                        core_ple_v is not None
+                        and isinstance(self.engram_core_gate, EngramPLESite)
+                        and l_idx == core_inject_idx
+                    ):
+                        hl, rl = self.engram_core_gate.forward_residual(
+                            hl, rl, core_ple_v, loop_idx=r_local
+                        )
+                    elif (
                         core_k_n is not None
                         and self.engram_core_gate is not None
                         and l_idx == core_inject_idx
@@ -1941,12 +2417,20 @@ class LoopedTransformer(BaseFactorizedLM):
                 )
             block_counter += len(self.core)
 
+            if isinstance(self.step_cond, ConformalG2StepConditioner):
+                h_post = h if residual is None else (h + residual)
+                h = self.step_cond.apply_exit_rotation(h_post, r)
+                residual = None
+
+            if return_core_states:
+                core_states.append(h if residual is None else (h + residual))
+
             is_last = r == R - 1
-            if loopcd_active and loopcd_mode == "hidden" and r == loopcd_early_r:
+            if loopcd_active and loopcd_mode in ("hidden", "hidden_ortho") and r == loopcd_early_r:
                 loopcd_early_state = h if residual is None else (h + residual)
 
             if deep_supervision == "full":
-                want_loss = targets is not None
+                want_loss = (targets is not None) and (exit_weights is not None) and (exit_weights[r] > 0.0)
                 w_r = exit_weights[r] if want_loss else None
             elif deep_supervision == "stochastic":
                 if is_last and targets is not None:
@@ -1997,16 +2481,25 @@ class LoopedTransformer(BaseFactorizedLM):
                 if (
                     is_last
                     and loopcd_active
-                    and loopcd_mode == "hidden"
+                    and loopcd_mode in ("hidden", "hidden_ortho")
                     and loopcd_early_state is not None
                 ):
                     h_final_state = h if residual is None else (h + residual)
-                    h_for_exit = (
-                        h_final_state.float()
-                        + float(loopcd_alpha)
-                        * (h_final_state.float() - loopcd_early_state.float())
-                    ).to(dtype=h_final_state.dtype)
+                    if loopcd_mode == "hidden_ortho":
+                        h_for_exit = apply_loopcd_hidden_orthogonal(
+                            h_final_state, loopcd_early_state, alpha=loopcd_alpha
+                        )
+                    else:
+                        h_for_exit = (
+                            h_final_state.float()
+                            + float(loopcd_alpha)
+                            * (h_final_state.float() - loopcd_early_state.float())
+                        ).to(dtype=h_final_state.dtype)
                     res_for_exit = None
+                if pre_coda_ple_v is not None and isinstance(getattr(self, "engram_pre_coda", None), EngramPLESite):
+                    h_for_exit, res_for_exit = self.engram_pre_coda.forward_residual(
+                        h_for_exit, res_for_exit, pre_coda_ple_v, loop_idx=r
+                    )
                 if coda_free_inter and not is_last:
                     h_exit, res_exit = h_for_exit, res_for_exit
                 else:
@@ -2019,23 +2512,26 @@ class LoopedTransformer(BaseFactorizedLM):
                     or need_loopcd_early
                     or (is_last and return_final_hidden)
                 ):
-                    h_emb_r = self.project_emb_residual(h_exit, res_exit)
+                    h_emb_r, q_emb_r = self.project_emb_and_quad(h_exit, res_exit)
                     if is_last and return_final_hidden:
                         final_hidden = h_emb_r
                     if need_loopcd_early:
                         loopcd_early_hidden = h_emb_r
+                        loopcd_early_quad = q_emb_r
                     if return_exit_hiddens:
                         exit_hiddens.append(h_emb_r)
                     if want_loss:
                         assert w_r is not None
                         if is_last and return_logits:
-                            final_logits = self._project_logits_from_emb(h_emb_r)
+                            final_logits = self._project_logits_from_emb(h_emb_r, q_emb_r)
                             if (
                                 loopcd_active
                                 and loopcd_mode == "logits"
                                 and loopcd_early_hidden is not None
                             ):
-                                early_logits = self._project_logits_from_emb(loopcd_early_hidden)
+                                early_logits = self._project_logits_from_emb(
+                                    loopcd_early_hidden, loopcd_early_quad
+                                )
                                 final_logits = apply_loopcd_logits(
                                     final_logits,
                                     early_logits,
@@ -2051,15 +2547,17 @@ class LoopedTransformer(BaseFactorizedLM):
                                 ),
                             )
                         else:
-                            pending_ce.append((w_r, h_emb_r, is_last))
+                            pending_ce.append((w_r, h_emb_r, q_emb_r, is_last))
                     elif is_last and return_logits:
-                        final_logits = self._project_logits_from_emb(h_emb_r)
+                        final_logits = self._project_logits_from_emb(h_emb_r, q_emb_r)
                         if (
                             loopcd_active
                             and loopcd_mode == "logits"
                             and loopcd_early_hidden is not None
                         ):
-                            early_logits = self._project_logits_from_emb(loopcd_early_hidden)
+                            early_logits = self._project_logits_from_emb(
+                                loopcd_early_hidden, loopcd_early_quad
+                            )
                             final_logits = apply_loopcd_logits(
                                 final_logits,
                                 early_logits,
@@ -2067,15 +2565,16 @@ class LoopedTransformer(BaseFactorizedLM):
                                 beta=loopcd_beta,
                             )
                 elif is_last and return_logits:
-                    final_logits = self._project_logits_from_emb(
-                        self.project_emb_residual(h_exit, res_exit)
-                    )
+                    h_emb_last, q_emb_last = self.project_emb_and_quad(h_exit, res_exit)
+                    final_logits = self._project_logits_from_emb(h_emb_last, q_emb_last)
                     if (
                         loopcd_active
                         and loopcd_mode == "logits"
                         and loopcd_early_hidden is not None
                     ):
-                        early_logits = self._project_logits_from_emb(loopcd_early_hidden)
+                        early_logits = self._project_logits_from_emb(
+                            loopcd_early_hidden, loopcd_early_quad
+                        )
                         final_logits = apply_loopcd_logits(
                             final_logits,
                             early_logits,
@@ -2093,52 +2592,63 @@ class LoopedTransformer(BaseFactorizedLM):
                 h_exit_aux, res_exit_aux = self._run_coda_residual(
                     aux_hidden_selected, None, cos, sin
                 )
-            h_emb_aux = self.project_emb_residual(h_exit_aux, res_exit_aux)
+            h_emb_aux, q_emb_aux = self.project_emb_and_quad(h_exit_aux, res_exit_aux)
             aux_valid_w = ((aux_exit >= 0) & (aux_exit < R - 1)).to(dtype=torch.float32) * 0.3
-            pending_ce.insert(0, (aux_valid_w, h_emb_aux, False))
+            pending_ce.insert(0, (aux_valid_w, h_emb_aux, q_emb_aux, False))
 
         # Pair pending exits to stream the 30.3 MiB vocab weight matrix ONCE per pair.
         ce_backend = getattr(self.cfg, "ce_backend", "auto")
         z_loss_w = float(getattr(self.cfg, "z_loss_weight", 0.0))
-        ce_idx = 0
-        while ce_idx + 1 < len(pending_ce):
-            w_a, h_a, is_last_a = pending_ce[ce_idx]
-            w_b, h_b, is_last_b = pending_ce[ce_idx + 1]
-            loss_a, loss_b = dual_linear_cross_entropy(
-                h_a,
-                h_b,
-                self.tok_emb.weight,
-                targets,
-                chunk_size=self.cfg.ce_chunk_size,
-                backend=ce_backend,
-                bias=self.vocab_bias,
-                z_loss_weight=z_loss_w,
-            )
-            pair_loss = w_a * loss_a + w_b * loss_b
-            total_loss = pair_loss if total_loss is None else (total_loss + pair_loss)
-            exit_losses.append(loss_a.detach())
-            exit_losses.append(loss_b.detach())
-            if is_last_a:
-                final_loss = loss_a
-            if is_last_b:
-                final_loss = loss_b
-            ce_idx += 2
+        if self.use_quad_rbf_head:
+            for w_r, h_r, q_r, is_last_r in pending_ce:
+                assert q_r is not None
+                loss_r = self._chunked_quad_rbf_ce(
+                    h_r, q_r, targets, chunk_size=self.cfg.ce_chunk_size, z_loss_weight=z_loss_w
+                )
+                total_loss = (w_r * loss_r) if total_loss is None else (total_loss + w_r * loss_r)
+                exit_losses.append(loss_r.detach())
+                if is_last_r:
+                    final_loss = loss_r
+        else:
+            ce_idx = 0
+            while ce_idx + 1 < len(pending_ce):
+                w_a, h_a, _, is_last_a = pending_ce[ce_idx]
+                w_b, h_b, _, is_last_b = pending_ce[ce_idx + 1]
+                loss_a, loss_b = dual_linear_cross_entropy(
+                    h_a,
+                    h_b,
+                    self.tok_emb.weight,
+                    targets,
+                    chunk_size=self.cfg.ce_chunk_size,
+                    backend=ce_backend,
+                    bias=self.vocab_bias,
+                    z_loss_weight=z_loss_w,
+                )
+                pair_loss = w_a * loss_a + w_b * loss_b
+                total_loss = pair_loss if total_loss is None else (total_loss + pair_loss)
+                exit_losses.append(loss_a.detach())
+                exit_losses.append(loss_b.detach())
+                if is_last_a:
+                    final_loss = loss_a
+                if is_last_b:
+                    final_loss = loss_b
+                ce_idx += 2
 
-        if ce_idx < len(pending_ce):
-            w_r, h_r, is_last_r = pending_ce[ce_idx]
-            loss_r = chunked_linear_cross_entropy(
-                h_r,
-                self.tok_emb.weight,
-                targets,
-                chunk_size=self.cfg.ce_chunk_size,
-                backend=ce_backend,
-                bias=self.vocab_bias,
-                z_loss_weight=z_loss_w,
-            )
-            total_loss = (w_r * loss_r) if total_loss is None else (total_loss + w_r * loss_r)
-            exit_losses.append(loss_r.detach())
-            if is_last_r:
-                final_loss = loss_r
+            if ce_idx < len(pending_ce):
+                w_r, h_r, _, is_last_r = pending_ce[ce_idx]
+                loss_r = chunked_linear_cross_entropy(
+                    h_r,
+                    self.tok_emb.weight,
+                    targets,
+                    chunk_size=self.cfg.ce_chunk_size,
+                    backend=ce_backend,
+                    bias=self.vocab_bias,
+                    z_loss_weight=z_loss_w,
+                )
+                total_loss = (w_r * loss_r) if total_loss is None else (total_loss + w_r * loss_r)
+                exit_losses.append(loss_r.detach())
+                if is_last_r:
+                    final_loss = loss_r
 
         if final_logits_ce is not None:
             w_f, loss_f = final_logits_ce
@@ -2152,6 +2662,7 @@ class LoopedTransformer(BaseFactorizedLM):
             final_loss=final_loss,
             exit_losses=exit_losses if targets is not None else None,
             exit_hiddens=exit_hiddens if return_exit_hiddens else None,
+            core_states=core_states if return_core_states else None,
             final_hidden=final_hidden,
             loopcd_early_hidden=(
                 loopcd_early_hidden

@@ -72,7 +72,7 @@ class ModelConfig:
 
     # Opt-in v1.5/v2 architecture upgrades (all default OFF to match v1 431fae9 bit-identically)
     skip_prelude_gate_r0: bool = False
-    step_cond_type: str = "discrete"  # "discrete" (v1) or "fourier_film" (32-freq Fourier + AdaLN-Zero)
+    step_cond_type: str = "discrete"  # "discrete" (v1), "fourier_film" (v1.5/v2), or "conformal_g2" (v4)
     vocab_bias: bool = False
     use_canon_ac: bool = False
     use_gated_attn: bool = False
@@ -83,6 +83,17 @@ class ModelConfig:
     depth_scaled_init: bool = False
     coda_free_intermediate_exits: bool = False
     z_loss_weight: float = 0.0
+
+    # Opt-in v4 research upgrades (all default OFF for 100% legacy checkpoint compatibility)
+    r_min_sup: int = 0  # >=1 excludes r=0 (R=1) from deep supervision (arXiv:2611.29704)
+    use_powlu: bool = False  # PowLU (m=3) bounded SwiGLU activation (arXiv:2605.25704)
+    use_olt: bool = False  # Orthogonal Looped Transformer tangential core residual (arXiv:2612.24410)
+    use_deltaloop: bool = False  # DeltaLoop pre-W_O erasure + rank-16 gate, skips core post_attn_norm (arXiv:2612.22671)
+    use_quad_rbf_head: bool = False  # Signed Hermite-2 Quad-RBF output head reusing single W_out (W_quad: dim->d_emb)
+    loop_mup_r_ref: int = 0  # Fixed R_ref Loop-muP residual scaling 1/(R_ref*sqrt(2K)) (arXiv:2606.18524)
+    engram_version: int = 2  # 2=EngramV1/V2, 4=EngramTableV4 + multi-site EngramPLESite (arXiv:2612.13575)
+    engram_loop_depth_decay: float = 0.35  # exp(-decay * r) loop-depth decay for EngramPLESite
+    engram_freq_mask_tau: int = 8  # Forking (arXiv:2610.00394) replay masking threshold on engram_hash
 
     # Initialization
     init_std: float = 0.02
@@ -159,10 +170,14 @@ class ModelConfig:
             raise ValueError(
                 f"z_loss_weight must be finite and non-negative, got {self.z_loss_weight}"
             )
-        if self.step_cond_type not in ("discrete", "fourier_film"):
+        if self.step_cond_type not in ("discrete", "fourier_film", "conformal_g2"):
             raise ValueError(
-                f"step_cond_type must be 'discrete' or 'fourier_film', got {self.step_cond_type!r}"
+                f"step_cond_type must be 'discrete', 'fourier_film', or 'conformal_g2', got {self.step_cond_type!r}"
             )
+        if self.r_min_sup < 0:
+            raise ValueError(f"r_min_sup must be non-negative, got {self.r_min_sup}")
+        if self.engram_version not in (1, 2, 4):
+            raise ValueError(f"engram_version must be 1, 2, or 4, got {self.engram_version}")
 
     @property
     def head_dim(self) -> int:
@@ -265,11 +280,15 @@ def get_preset_config(variant: str, **overrides: Any) -> ModelConfig:
         return looped_engram_100m_v2b(**overrides)
     elif variant == "looped_engram_100m_v2c":
         return looped_engram_100m_v2c(**overrides)
+    elif variant == "looped_engram_50m_v4":
+        return looped_engram_50m_v4(**overrides)
+    elif variant == "looped_engram_100m_v4":
+        return looped_engram_100m_v4(**overrides)
     else:
         raise ValueError(
             f"Unknown variant {variant!r}. Expected one of: 'plain_50m', 'looped_50m', "
             "'looped_engram_50m', 'looped_engram_50m_v15', 'looped_engram_100m_v2b', "
-            "'looped_engram_100m_v2c'."
+            "'looped_engram_100m_v2c', 'looped_engram_50m_v4', 'looped_engram_100m_v4'."
         )
 
     if overrides:
@@ -337,6 +356,98 @@ def looped_engram_50m_v15(**overrides: Any) -> ModelConfig:
     return ModelConfig(**kwargs)
 
 
+def _v4_arch_defaults() -> dict[str, Any]:
+    """Crowned Run-3 v4-Flagship defaults (all <=200M-verified core + Engram v4 + Quad-RBF)."""
+    d = _v2_arch_defaults()
+    d.update(
+        dict(
+            step_cond_type="conformal_g2",
+            exit_weights=(0.0, 0.15, 0.30, 0.55),
+            r_min_sup=1,
+            use_powlu=True,
+            use_olt=True,
+            use_deltaloop=True,
+            use_quad_rbf_head=True,
+            loop_mup_r_ref=4,
+            engram_version=4,
+            engram_loop_depth_decay=0.35,
+            engram_freq_mask_tau=8,
+        )
+    )
+    return d
+
+
+def looped_engram_50m_v4(**overrides: Any) -> ModelConfig:
+    """50M v4-Flagship (2+6xR+2, dim=576, 9Q/3KV, 32-aligned d_ff=1472, Quad-RBF W_64, Engram v4)."""
+    kwargs: dict[str, Any] = dict(
+        variant="looped_engram_50m_v4",
+        is_looped=True,
+        n_prelude_layers=2,
+        n_core_layers=6,
+        n_coda_layers=2,
+        default_num_loops=4,
+        d_emb=64,
+        dim=576,
+        n_heads=9,
+        n_kv_heads=3,
+        d_ff=1472,
+        use_engram=True,
+        engram_d_head=16,
+        engram_2gram_primes=DEFAULT_ENGRAM_2GRAM_PRIMES,
+        engram_3gram_primes=DEFAULT_ENGRAM_3GRAM_PRIMES,
+        engram_dropout=0.1,
+        engram_conv_kernel=1,
+        engram_in_core=True,
+        engram_core_layer_idx=2,
+        **_v4_arch_defaults(),
+    )
+    kwargs.update(overrides)
+    if "eot_token_id" not in overrides and kwargs.get("vocab_size", QWEN_VOCAB_SIZE) <= QWEN_EOT_TOKEN_ID:
+        kwargs["eot_token_id"] = None
+    if "engram_core_layer_idx" not in overrides:
+        n_core = max(1, int(kwargs.get("n_core_layers", 1)))
+        kwargs["engram_core_layer_idx"] = min(int(kwargs.get("engram_core_layer_idx", 0)), n_core - 1)
+    if "nope_layer_indices" not in overrides:
+        n_core = int(kwargs.get("n_core_layers", 0))
+        kwargs["nope_layer_indices"] = tuple(i for i in kwargs.get("nope_layer_indices", ()) if 0 <= i < n_core)
+    return ModelConfig(**kwargs)
+
+
+def looped_engram_100m_v4(**overrides: Any) -> ModelConfig:
+    """100M v4-Flagship (1+10xR+1, dim=768, 12Q/4KV, d_ff=2304, Quad-RBF W_64, Engram v4)."""
+    v4 = _v4_arch_defaults()
+    v4["nope_layer_indices"] = (4, 9)
+    kwargs: dict[str, Any] = dict(
+        variant="looped_engram_100m_v4",
+        is_looped=True,
+        n_prelude_layers=1,
+        n_core_layers=10,
+        n_coda_layers=1,
+        default_num_loops=4,
+        d_emb=64,
+        dim=768,
+        n_heads=12,
+        n_kv_heads=4,
+        d_ff=2304,
+        use_engram=True,
+        engram_d_head=16,
+        engram_2gram_primes=DEFAULT_ENGRAM_2GRAM_PRIMES,
+        engram_3gram_primes=DEFAULT_ENGRAM_3GRAM_PRIMES,
+        engram_dropout=0.1,
+        engram_conv_kernel=1,
+        engram_in_core=True,
+        engram_core_layer_idx=4,
+        **v4,
+    )
+    kwargs.update(overrides)
+    if "eot_token_id" not in overrides and kwargs.get("vocab_size", QWEN_VOCAB_SIZE) <= QWEN_EOT_TOKEN_ID:
+        kwargs["eot_token_id"] = None
+    if "nope_layer_indices" not in overrides:
+        n_core = int(kwargs.get("n_core_layers", 0))
+        kwargs["nope_layer_indices"] = tuple(i for i in kwargs.get("nope_layer_indices", ()) if 0 <= i < n_core)
+    return ModelConfig(**kwargs)
+
+
 def looped_engram_100m_v2b(**overrides: Any) -> ModelConfig:
     """100M v2-B Deep-Core blueprint (dim=768, 12Q/4KV, d_ff=1792, d_emb=128, 2+8+2, 103M Engram)."""
     v2 = _v2_arch_defaults()
@@ -372,6 +483,98 @@ def looped_engram_100m_v2b(**overrides: Any) -> ModelConfig:
     return ModelConfig(**kwargs)
 
 
+def _v4_arch_defaults() -> dict[str, Any]:
+    """Crowned Run-3 v4-Flagship defaults (all <=200M-verified core + Engram v4 + Quad-RBF)."""
+    d = _v2_arch_defaults()
+    d.update(
+        dict(
+            step_cond_type="conformal_g2",
+            exit_weights=(0.0, 0.15, 0.30, 0.55),
+            r_min_sup=1,
+            use_powlu=True,
+            use_olt=True,
+            use_deltaloop=True,
+            use_quad_rbf_head=True,
+            loop_mup_r_ref=4,
+            engram_version=4,
+            engram_loop_depth_decay=0.35,
+            engram_freq_mask_tau=8,
+        )
+    )
+    return d
+
+
+def looped_engram_50m_v4(**overrides: Any) -> ModelConfig:
+    """50M v4-Flagship (2+6xR+2, dim=576, 9Q/3KV, 32-aligned d_ff=1472, Quad-RBF W_64, Engram v4)."""
+    kwargs: dict[str, Any] = dict(
+        variant="looped_engram_50m_v4",
+        is_looped=True,
+        n_prelude_layers=2,
+        n_core_layers=6,
+        n_coda_layers=2,
+        default_num_loops=4,
+        d_emb=64,
+        dim=576,
+        n_heads=9,
+        n_kv_heads=3,
+        d_ff=1472,
+        use_engram=True,
+        engram_d_head=16,
+        engram_2gram_primes=DEFAULT_ENGRAM_2GRAM_PRIMES,
+        engram_3gram_primes=DEFAULT_ENGRAM_3GRAM_PRIMES,
+        engram_dropout=0.1,
+        engram_conv_kernel=1,
+        engram_in_core=True,
+        engram_core_layer_idx=2,
+        **_v4_arch_defaults(),
+    )
+    kwargs.update(overrides)
+    if "eot_token_id" not in overrides and kwargs.get("vocab_size", QWEN_VOCAB_SIZE) <= QWEN_EOT_TOKEN_ID:
+        kwargs["eot_token_id"] = None
+    if "engram_core_layer_idx" not in overrides:
+        n_core = max(1, int(kwargs.get("n_core_layers", 1)))
+        kwargs["engram_core_layer_idx"] = min(int(kwargs.get("engram_core_layer_idx", 0)), n_core - 1)
+    if "nope_layer_indices" not in overrides:
+        n_core = int(kwargs.get("n_core_layers", 0))
+        kwargs["nope_layer_indices"] = tuple(i for i in kwargs.get("nope_layer_indices", ()) if 0 <= i < n_core)
+    return ModelConfig(**kwargs)
+
+
+def looped_engram_100m_v4(**overrides: Any) -> ModelConfig:
+    """100M v4-Flagship (1+10xR+1, dim=768, 12Q/4KV, d_ff=2304, Quad-RBF W_64, Engram v4)."""
+    v4 = _v4_arch_defaults()
+    v4["nope_layer_indices"] = (4, 9)
+    kwargs: dict[str, Any] = dict(
+        variant="looped_engram_100m_v4",
+        is_looped=True,
+        n_prelude_layers=1,
+        n_core_layers=10,
+        n_coda_layers=1,
+        default_num_loops=4,
+        d_emb=64,
+        dim=768,
+        n_heads=12,
+        n_kv_heads=4,
+        d_ff=2304,
+        use_engram=True,
+        engram_d_head=16,
+        engram_2gram_primes=DEFAULT_ENGRAM_2GRAM_PRIMES,
+        engram_3gram_primes=DEFAULT_ENGRAM_3GRAM_PRIMES,
+        engram_dropout=0.1,
+        engram_conv_kernel=1,
+        engram_in_core=True,
+        engram_core_layer_idx=4,
+        **v4,
+    )
+    kwargs.update(overrides)
+    if "eot_token_id" not in overrides and kwargs.get("vocab_size", QWEN_VOCAB_SIZE) <= QWEN_EOT_TOKEN_ID:
+        kwargs["eot_token_id"] = None
+    if "nope_layer_indices" not in overrides:
+        n_core = int(kwargs.get("n_core_layers", 0))
+        kwargs["nope_layer_indices"] = tuple(i for i in kwargs.get("nope_layer_indices", ()) if 0 <= i < n_core)
+    return ModelConfig(**kwargs)
+
+
 def looped_engram_100m_v2c(**overrides: Any) -> ModelConfig:
     """100M v2-C Max-Core blueprint (dim=768, 12Q/4KV, d_ff=2304, d_emb=64+b_v, 2+8+2, 103M Engram)."""
     v2 = _v2_arch_defaults()
@@ -397,6 +600,98 @@ def looped_engram_100m_v2c(**overrides: Any) -> ModelConfig:
         engram_in_core=True,
         engram_core_layer_idx=3,
         **v2,
+    )
+    kwargs.update(overrides)
+    if "eot_token_id" not in overrides and kwargs.get("vocab_size", QWEN_VOCAB_SIZE) <= QWEN_EOT_TOKEN_ID:
+        kwargs["eot_token_id"] = None
+    if "nope_layer_indices" not in overrides:
+        n_core = int(kwargs.get("n_core_layers", 0))
+        kwargs["nope_layer_indices"] = tuple(i for i in kwargs.get("nope_layer_indices", ()) if 0 <= i < n_core)
+    return ModelConfig(**kwargs)
+
+
+def _v4_arch_defaults() -> dict[str, Any]:
+    """Crowned Run-3 v4-Flagship defaults (all <=200M-verified core + Engram v4 + Quad-RBF)."""
+    d = _v2_arch_defaults()
+    d.update(
+        dict(
+            step_cond_type="conformal_g2",
+            exit_weights=(0.0, 0.15, 0.30, 0.55),
+            r_min_sup=1,
+            use_powlu=True,
+            use_olt=True,
+            use_deltaloop=True,
+            use_quad_rbf_head=True,
+            loop_mup_r_ref=4,
+            engram_version=4,
+            engram_loop_depth_decay=0.35,
+            engram_freq_mask_tau=8,
+        )
+    )
+    return d
+
+
+def looped_engram_50m_v4(**overrides: Any) -> ModelConfig:
+    """50M v4-Flagship (2+6xR+2, dim=576, 9Q/3KV, 32-aligned d_ff=1472, Quad-RBF W_64, Engram v4)."""
+    kwargs: dict[str, Any] = dict(
+        variant="looped_engram_50m_v4",
+        is_looped=True,
+        n_prelude_layers=2,
+        n_core_layers=6,
+        n_coda_layers=2,
+        default_num_loops=4,
+        d_emb=64,
+        dim=576,
+        n_heads=9,
+        n_kv_heads=3,
+        d_ff=1472,
+        use_engram=True,
+        engram_d_head=16,
+        engram_2gram_primes=DEFAULT_ENGRAM_2GRAM_PRIMES,
+        engram_3gram_primes=DEFAULT_ENGRAM_3GRAM_PRIMES,
+        engram_dropout=0.1,
+        engram_conv_kernel=1,
+        engram_in_core=True,
+        engram_core_layer_idx=2,
+        **_v4_arch_defaults(),
+    )
+    kwargs.update(overrides)
+    if "eot_token_id" not in overrides and kwargs.get("vocab_size", QWEN_VOCAB_SIZE) <= QWEN_EOT_TOKEN_ID:
+        kwargs["eot_token_id"] = None
+    if "engram_core_layer_idx" not in overrides:
+        n_core = max(1, int(kwargs.get("n_core_layers", 1)))
+        kwargs["engram_core_layer_idx"] = min(int(kwargs.get("engram_core_layer_idx", 0)), n_core - 1)
+    if "nope_layer_indices" not in overrides:
+        n_core = int(kwargs.get("n_core_layers", 0))
+        kwargs["nope_layer_indices"] = tuple(i for i in kwargs.get("nope_layer_indices", ()) if 0 <= i < n_core)
+    return ModelConfig(**kwargs)
+
+
+def looped_engram_100m_v4(**overrides: Any) -> ModelConfig:
+    """100M v4-Flagship (1+10xR+1, dim=768, 12Q/4KV, d_ff=2304, Quad-RBF W_64, Engram v4)."""
+    v4 = _v4_arch_defaults()
+    v4["nope_layer_indices"] = (4, 9)
+    kwargs: dict[str, Any] = dict(
+        variant="looped_engram_100m_v4",
+        is_looped=True,
+        n_prelude_layers=1,
+        n_core_layers=10,
+        n_coda_layers=1,
+        default_num_loops=4,
+        d_emb=64,
+        dim=768,
+        n_heads=12,
+        n_kv_heads=4,
+        d_ff=2304,
+        use_engram=True,
+        engram_d_head=16,
+        engram_2gram_primes=DEFAULT_ENGRAM_2GRAM_PRIMES,
+        engram_3gram_primes=DEFAULT_ENGRAM_3GRAM_PRIMES,
+        engram_dropout=0.1,
+        engram_conv_kernel=1,
+        engram_in_core=True,
+        engram_core_layer_idx=4,
+        **v4,
     )
     kwargs.update(overrides)
     if "eot_token_id" not in overrides and kwargs.get("vocab_size", QWEN_VOCAB_SIZE) <= QWEN_EOT_TOKEN_ID:

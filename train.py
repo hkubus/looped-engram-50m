@@ -666,6 +666,8 @@ def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
             "looped_engram_50m_v15",
             "looped_engram_100m_v2b",
             "looped_engram_100m_v2c",
+            "looped_engram_50m_v4",
+            "looped_engram_100m_v4",
         ],
     )
     p.add_argument("--out-dir", type=str, default="runs/default")
@@ -699,6 +701,32 @@ def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
         "--engram-sparse-adamw",
         action="store_true",
         help="Use RowSparseAdamW for engram_table.* parameters (updates active rows only)",
+    )
+    p.add_argument(
+        "--engram-lazy-lion",
+        action="store_true",
+        help="Use zero-sync BF16 Row-Sparse Lazy Lion for engram_table.* (-75%% opt VRAM, arXiv:2612.13575)",
+    )
+    p.add_argument(
+        "--muon-gs",
+        action="store_true",
+        help="Use MuonGS Gram-Schmidt radial projection (wd=0, arXiv:2610.37647)",
+    )
+    p.add_argument(
+        "--muon-pe6",
+        action="store_true",
+        help="Use 6-step Polar Express orthogonalization instead of NS5 in Muon",
+    )
+    p.add_argument(
+        "--samuon-gamma",
+        type=float,
+        default=1.0,
+        help="SAMuon-lite bulk spectral boost gamma (>1.0, e.g. 2.5, arXiv:2608.25990)",
+    )
+    p.add_argument(
+        "--strict-opt-resume",
+        action="store_true",
+        help="Fail-closed on optimizer state mismatch during resume (arXiv:2612.40610)",
     )
     p.add_argument(
         "--z-loss-weight",
@@ -986,6 +1014,10 @@ def train(args: argparse.Namespace) -> dict:
         use_fused_adamw=use_cuda,
         compile_muon_ns=args.compile_optimizer,
         engram_sparse_adamw=bool(getattr(args, "engram_sparse_adamw", False)),
+        use_muon_gs=bool(getattr(args, "muon_gs", False)),
+        use_pe6=bool(getattr(args, "muon_pe6", False)),
+        samuon_gamma=float(getattr(args, "samuon_gamma", 1.0)),
+        engram_lazy_lion=bool(getattr(args, "engram_lazy_lion", False)),
     )
 
     start_step = 0
@@ -999,6 +1031,7 @@ def train(args: argparse.Namespace) -> dict:
             resume_payload["optimizer_state_dict"],
             unwrap_model(model),
             saved_model_sd=resume_payload.get("model_state_dict"),
+            strict_manifest=bool(getattr(args, "strict_opt_resume", False)),
         )
         if scaler.is_enabled() and "scaler_state_dict" in resume_payload:
             scaler.load_state_dict(resume_payload["scaler_state_dict"])
@@ -1208,9 +1241,11 @@ def train(args: argparse.Namespace) -> dict:
 
                 if cfg.is_looped:
                     global_micro = (step - 1) * args.grad_accum + micro_idx
-                    if args.deep_supervision == "stochastic" and cfg.default_num_loops > 1:
+                    r_min_sup = max(0, int(getattr(cfg, "r_min_sup", 0)))
+                    n_aux_choices = cfg.default_num_loops - 1 - r_min_sup
+                    if args.deep_supervision == "stochastic" and n_aux_choices > 0:
                         if global_micro % 4 == 0:
-                            aux_exit = (global_micro // 4) % (cfg.default_num_loops - 1)
+                            aux_exit = r_min_sup + ((global_micro // 4) % n_aux_choices)
                         else:
                             aux_exit = -1
                     else:

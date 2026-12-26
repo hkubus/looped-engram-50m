@@ -29,7 +29,7 @@ from dataclasses import dataclass, field
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from typing import Any, Callable, Iterator, Optional
+from typing import Any, Callable, Iterator, Optional, Sequence
 
 import torch
 import torch.nn as nn
@@ -403,7 +403,14 @@ class GenerationConfig:
     temperature: float = 0.7
     top_p: float = 0.9
     top_k: int = 50
+    min_p: float = 0.0
     repetition_penalty: float = 1.1
+    dry_multiplier: float = 0.0
+    dry_base: float = 1.75
+    dry_allowed_length: int = 2
+    dry_range: int = 256
+    xtc_probability: float = 0.0
+    xtc_threshold: float = 0.1
     max_new_tokens: int = 512
     num_loops: Optional[int] = None
     raw: bool = False
@@ -423,6 +430,123 @@ class GenerationStats:
     stop_reason: str
 
 
+def apply_dry_penalty(
+    scores: torch.Tensor,
+    generated_ids: Sequence[int],
+    *,
+    multiplier: float = 0.8,
+    base: float = 1.75,
+    allowed_length: int = 2,
+    range_limit: int = 256,
+) -> torch.Tensor:
+    """Apply DRY (Don't Repeat Yourself, arXiv:2608.22761) suffix-match logit penalty.
+
+    For each candidate token `v` that immediately followed a previous occurrence of the
+    trailing suffix of length `n >= allowed_length`, subtracts `multiplier * base^(n - L)`.
+    """
+    if multiplier <= 0.0 or not generated_ids:
+        return scores
+    seq = list(generated_ids[-max(1, int(range_limit)) :])
+    n_seq = len(seq)
+    if n_seq < 2:
+        return scores
+    last_tok = seq[-1]
+    min_len = max(1, int(allowed_length))
+    max_match_by_tok: dict[int, int] = {}
+    # Find earlier occurrences of `last_tok` and walk backward to measure suffix match length.
+    for i in range(n_seq - 2, -1, -1):
+        if seq[i] != last_tok:
+            continue
+        next_tok = seq[i + 1]
+        match_len = 1
+        while (i - match_len) >= 0 and seq[i - match_len] == seq[n_seq - 1 - match_len]:
+            match_len += 1
+        if match_len >= min_len:
+            prev = max_match_by_tok.get(next_tok, 0)
+            if match_len > prev:
+                max_match_by_tok[next_tok] = match_len
+    if not max_match_by_tok:
+        return scores
+    vocab = scores.shape[-1]
+    for tok, mlen in max_match_by_tok.items():
+        if 0 <= tok < vocab:
+            exp_pow = min(mlen - min_len, 20)
+            scores[tok] = scores[tok] - float(multiplier) * (float(base) ** exp_pow)
+    return scores
+
+
+def apply_xtc_filter(
+    scores: torch.Tensor,
+    *,
+    threshold: float = 0.1,
+    probability: float = 0.5,
+    in_think: bool = False,
+) -> torch.Tensor:
+    """Apply think-gated XTC (Exclude Top Choices, arXiv:2608.22758).
+
+    Automatically disabled while inside `<think>...</think>` to protect reasoning chains.
+    Removes all tokens above `threshold` probability except the least probable one above
+    the threshold (so greedy clichés are suppressed while keeping plausible alternatives).
+    """
+    if in_think or probability <= 0.0 or threshold <= 0.0 or threshold >= 0.5:
+        return scores
+    if probability < 1.0 and float(torch.rand(()).item()) >= float(probability):
+        return scores
+    probs = F.softmax(scores, dim=-1)
+    above = torch.nonzero(probs >= float(threshold), as_tuple=False).squeeze(-1)
+    if above.numel() < 2:
+        return scores
+    above_probs = probs[above]
+    order = torch.argsort(above_probs, descending=True)
+    # Exclude all high-probability tokens except the lowest-probability one above threshold.
+    drop_idx = above[order[:-1]]
+    scores = scores.clone()
+    scores[drop_idx] = float("-inf")
+    return scores
+
+
+class ThinkLoopBreaker:
+    """Lightweight CUSUM / rolling n-gram repeat detector (arXiv:2601.05693, 2504.14218).
+
+    Tracks rolling 1-gram uniqueness + exact suffix loop streaks inside `<think>` so
+    generation can cleanly abort runaway reasoning loops before exhausting max_new_tokens.
+    """
+
+    def __init__(self, window: int = 24, repeat_threshold: float = 0.55, streak_limit: int = 3) -> None:
+        self.window = max(8, int(window))
+        self.repeat_threshold = float(repeat_threshold)
+        self.streak_limit = max(1, int(streak_limit))
+        self._buf: list[int] = []
+        self._streak: int = 0
+
+    def reset(self) -> None:
+        self._buf.clear()
+        self._streak = 0
+
+    def update(self, token_id: int, *, in_think: bool = True) -> bool:
+        """Push one token and return True if a runaway `<think>` loop is detected."""
+        if not in_think:
+            self.reset()
+            return False
+        self._buf.append(int(token_id))
+        if len(self._buf) < self.window:
+            return False
+        tail = self._buf[-self.window :]
+        repeat_score = 1.0 - (len(set(tail)) / float(self.window))
+        # Also detect exact periodic repetition of period p in [2, window//2].
+        periodic = False
+        half = self.window // 2
+        for p in range(2, half + 1):
+            if tail[-p:] == tail[-2 * p : -p]:
+                periodic = True
+                break
+        if repeat_score >= self.repeat_threshold or periodic:
+            self._streak += 1
+        else:
+            self._streak = max(0, self._streak - 1)
+        return self._streak >= self.streak_limit
+
+
 def sample_next_token(
     logits: torch.Tensor,
     *,
@@ -430,10 +554,27 @@ def sample_next_token(
     temperature: float = 0.7,
     top_p: float = 0.9,
     top_k: int = 50,
+    min_p: float = 0.0,
     repetition_penalty: float = 1.0,
+    dry_multiplier: float = 0.0,
+    dry_base: float = 1.75,
+    dry_allowed_length: int = 2,
+    dry_range: int = 256,
+    xtc_probability: float = 0.0,
+    xtc_threshold: float = 0.1,
+    in_think: bool = False,
 ) -> int:
-    """Sample a single token ID from 1D logits with repetition penalty, top-k, and top-p."""
+    """Sample a single token ID from 1D logits with DRY, rep-penalty, Min-P, XTC, top-k, and top-p."""
     scores = logits.float().clone()
+    if dry_multiplier > 0.0 and generated_ids:
+        scores = apply_dry_penalty(
+            scores,
+            generated_ids,
+            multiplier=dry_multiplier,
+            base=dry_base,
+            allowed_length=dry_allowed_length,
+            range_limit=dry_range,
+        )
     if repetition_penalty is not None and repetition_penalty != 1.0 and generated_ids:
         seen = torch.tensor(sorted(set(generated_ids)), dtype=torch.long, device=scores.device)
         seen = seen[(seen >= 0) & (seen < scores.shape[-1])]
@@ -447,6 +588,20 @@ def sample_next_token(
         return int(torch.argmax(scores).item())
 
     scores = scores / float(temperature)
+
+    if xtc_probability > 0.0:
+        scores = apply_xtc_filter(
+            scores,
+            threshold=xtc_threshold,
+            probability=xtc_probability,
+            in_think=in_think,
+        )
+
+    if min_p is not None and 0.0 < min_p < 1.0:
+        probs_mp = F.softmax(scores, dim=-1)
+        max_p = probs_mp.max()
+        cutoff = float(min_p) * max_p
+        scores = scores.masked_fill(probs_mp < cutoff, float("-inf"))
 
     if top_k is not None and top_k > 0 and top_k < scores.shape[-1]:
         kth_vals, _ = torch.topk(scores, int(top_k))
@@ -619,6 +774,7 @@ def stream_generate(
 
     autocast_ctx = _make_autocast_ctx(device, dtype)
     decoder = IncrementalDecoder(tokenizer)
+    think_tracker = ThinkStreamParser()
     generated_ids: list[int] = []
     stop_reason = "length"
     t0 = time.perf_counter()
@@ -696,7 +852,15 @@ def stream_generate(
             temperature=gen_cfg.temperature,
             top_p=gen_cfg.top_p,
             top_k=gen_cfg.top_k,
+            min_p=gen_cfg.min_p,
             repetition_penalty=gen_cfg.repetition_penalty,
+            dry_multiplier=gen_cfg.dry_multiplier,
+            dry_base=gen_cfg.dry_base,
+            dry_allowed_length=gen_cfg.dry_allowed_length,
+            dry_range=gen_cfg.dry_range,
+            xtc_probability=gen_cfg.xtc_probability,
+            xtc_threshold=gen_cfg.xtc_threshold,
+            in_think=think_tracker.in_think,
         )
 
         if tok in stop_ids:
@@ -706,6 +870,7 @@ def stream_generate(
         generated_ids.append(tok)
         delta = decoder.push(tok)
         if delta:
+            think_tracker.push(delta)
             yield delta
 
         next_tok_t = torch.tensor([[tok]], dtype=torch.long, device=device)

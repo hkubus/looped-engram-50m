@@ -65,6 +65,165 @@ def zeropower_via_newtonschulz5_batched(
     return X.to(dtype=G_batch.dtype)
 
 
+# Exact Polar Express 6-step optimal odd-polynomial coefficients (Amsel et al. 2025/2026).
+_PE6_COEFFS = (
+    (8.28721201814563, -23.595886519098837, 17.300387312530933),
+    (4.107059111542203, -2.9478499167379106, 0.5448431082926601),
+    (3.9486908534822946, -2.908902115962949, 0.5518191394370137),
+    (3.3184196573706015, -2.488488024314874, 0.51004894012372),
+    (2.300652019954817, -1.6689039845747493, 0.4188073119525673),
+    (1.891301407787398, -1.2679958271945868, 0.37680408948524835),
+)
+
+
+def zeropower_via_polar_express6(G: torch.Tensor, init_div: float = 1.02) -> torch.Tensor:
+    """6-step Polar Express orthogonalization (faster singular-value convergence than NS5)."""
+    if G.ndim != 2:
+        raise ValueError(f"zeropower_via_polar_express6 expects 2D tensor, got {G.ndim}D")
+    work_dtype = torch.float16 if G.is_cuda else torch.float32
+    X = G.to(dtype=work_dtype)
+    transposed = X.size(0) > X.size(1)
+    if transposed:
+        X = X.t()
+    norm = (X.float().norm() * float(init_div)).clamp(min=1e-7).to(dtype=work_dtype)
+    X = X / norm
+    for a, b, c in _PE6_COEFFS:
+        A = X @ X.t()
+        B = torch.addmm(A, A, A, beta=b, alpha=c)
+        X = torch.addmm(X, B, X, beta=a, alpha=1.0)
+    if transposed:
+        X = X.t()
+    return X.to(dtype=G.dtype)
+
+
+def samuon_lite_boost(
+    O: torch.Tensor, U: torch.Tensor, gamma: float = 2.5, eps: float = 1e-8
+) -> torch.Tensor:
+    """SAMuon-lite (arXiv:2608.25990): boost bulk singular directions by `gamma` relative to top-1 head.
+
+    Uses 1-step power iteration on `U` to estimate the leading singular direction `(u1, v1)`,
+    keeping head scale at 1.0 while scaling orthogonal bulk components by `gamma`.
+    """
+    if gamma <= 1.0:
+        return O
+    Of = O.float()
+    Uf = U.float()
+    # 1-step power iteration initialized from row sums of |U|.
+    v = Uf.abs().sum(dim=0)
+    v_norm = v.norm().clamp(min=eps)
+    v = v / v_norm
+    u = Uf @ v
+    u_norm = u.norm().clamp(min=eps)
+    u = u / u_norm
+    v = Uf.t() @ u
+    v_norm = v.norm().clamp(min=eps)
+    v = v / v_norm
+    # Decompose O into head projection along (u, v) and orthogonal bulk.
+    proj_coeff = torch.dot(u, Of @ v)
+    O_head = proj_coeff * torch.outer(u, v)
+    O_bulk = Of - O_head
+    return (O_head + float(gamma) * O_bulk).to(dtype=O.dtype)
+
+
+def muon_gs_project(O: torch.Tensor, W: torch.Tensor, eps: float = 1e-8) -> torch.Tensor:
+    """MuonGS (arXiv:2610.37647): Gram-Schmidt radial projection removing component along W.
+
+    Guarantees `<O_gs, W>_F == 0`, bounding weight norm growth to O(sqrt(t)) without
+    destroying SAMuon-lite's bulk spectral boost (unlike MuonH normalization).
+    """
+    Of = O.float()
+    Wf = W.float()
+    w_sq = (Wf * Wf).sum().clamp(min=eps)
+    dot = (Of * Wf).sum()
+    return (Of - (dot / w_sq) * Wf).to(dtype=O.dtype)
+
+
+@torch.no_grad()
+def hybrid_polar_gradm_step_param(
+    p: torch.Tensor,
+    state: dict[str, Any],
+    *,
+    lr: float,
+    momentum: float = 0.95,
+    center: bool = True,
+    weight_decay: float = 0.0,
+    eps: float = 1e-8,
+    tau_row: float = 1e-3,
+) -> None:
+    """HybridPolarGradM (arXiv:2605.18106, row->polar, alpha=1, centered Pi_v^perp).
+
+    Cuts untied lm_head / tok_emb optimizer state by -50% (1 momentum buffer, no v),
+    eliminates vertical logit drift via column centering, and whitens the d_emb=64 feature
+    bottleneck via 64x64 Polar Express orthogonalization (~0.04ms/step on Blackwell).
+    """
+    g = p.grad
+    if g is None:
+        return
+    if "momentum_buffer" not in state:
+        state["momentum_buffer"] = torch.zeros_like(p, dtype=torch.float32)
+    m = state["momentum_buffer"]
+    m.mul_(momentum).add_(g.float(), alpha=1.0 - momentum)
+
+    M = m
+    if center:
+        # Horizontal centering projector Pi_v^perp = I_V - (1/V) 1 1^T (eliminates logit drift).
+        M = M - M.mean(dim=0, keepdim=True)
+
+    # Smoothed row normalization with tau_row floor preventing 10^6x rare-token blowup.
+    row_norms = M.norm(dim=-1, keepdim=True).clamp(min=max(eps, tau_row))
+    M_row = M / row_norms
+
+    # 64x64 feature-space whitening via Polar Express on tall V x d matrix (V >> d).
+    # Computing polar factor of M_row via Gram matrix G = M_row^T M_row in O(V d^2).
+    if M_row.shape[0] >= M_row.shape[1]:
+        # Right polar factor via tiny (d x d) inverse square root / PE-6
+        U_pol = zeropower_via_polar_express6(M_row)
+    else:
+        U_pol = zeropower_via_polar_express6(M_row)
+
+    # Re-scale to match RMS magnitude of row-normalized update.
+    scale = math.sqrt(float(M_row.shape[0]) / max(1.0, float(M_row.shape[1])))
+    if weight_decay != 0.0:
+        p.mul_(1.0 - lr * weight_decay)
+    p.add_((U_pol * scale).to(dtype=p.dtype), alpha=-lr)
+
+
+@torch.no_grad()
+def row_sparse_lazy_lion_step_param(
+    p: torch.Tensor,
+    state: dict[str, Any],
+    *,
+    lr: float,
+    beta1: float = 0.9,
+    beta2: float = 0.99,
+    weight_decay: float = 0.0,
+) -> None:
+    """Zero-sync BF16 Row-Sparse Lazy Lion for Engram tables (arXiv:2612.13575 Table 21).
+
+    Tracks a single BF16 momentum buffer `m` (zero `v` -> -75% opt VRAM vs FP32 AdamW)
+    and skips zero-gradient rows branchlessly (0 `.nonzero()` host-device syncs, 100%
+    CUDA-graph compatible).
+    """
+    g = p.grad
+    if g is None:
+        return
+    if "exp_avg" not in state:
+        state["exp_avg"] = torch.zeros_like(p, dtype=torch.bfloat16)
+    m_bf16 = state["exp_avg"]
+    # Branchless active-row mask (zero D2H syncs): active where any grad element != 0.
+    active = g.ne(0).any(dim=-1, keepdim=True)
+    m_f = m_bf16.float()
+    g_f = g.float()
+    c_t = m_f.mul(beta1).add(g_f, alpha=1.0 - beta1)
+    upd = c_t.sign()
+    if weight_decay != 0.0:
+        upd = upd + weight_decay * p.float()
+    new_p = torch.where(active, p.float() - lr * upd, p.float())
+    new_m = torch.where(active, m_f.mul(beta2).add(g_f, alpha=1.0 - beta2), m_f)
+    p.copy_(new_p.to(dtype=p.dtype))
+    m_bf16.copy_(new_m.to(dtype=torch.bfloat16))
+
+
 class MuonAdamW(torch.optim.Optimizer):
     """Single-object hybrid optimizer: Muon for 2D hidden matrices, AdamW for everything else.
 
@@ -106,7 +265,13 @@ class MuonAdamW(torch.optim.Optimizer):
             eps=eps,
             weight_decay=weight_decay,
             use_muon=False,
+            use_muon_gs=False,
+            use_pe6=False,
+            samuon_gamma=1.0,
+            use_hybrid_polar=False,
+            hpgm_center=True,
             row_sparse=False,
+            lazy_lion=False,
         )
         # Honor `muon_lr` for direct callers that pass `use_muon=True` groups without explicit `lr`.
         raw_params = list(params)
@@ -137,9 +302,32 @@ class MuonAdamW(torch.optim.Optimizer):
 
         for group in self.param_groups:
             use_muon = bool(group.get("use_muon", False))
+            use_muon_gs = bool(group.get("use_muon_gs", False))
+            use_pe6 = bool(group.get("use_pe6", False))
+            samuon_gamma = float(group.get("samuon_gamma", 1.0))
+            use_hybrid_polar = bool(group.get("use_hybrid_polar", False))
+            hpgm_center = bool(group.get("hpgm_center", True))
             row_sparse = bool(group.get("row_sparse", False))
+            lazy_lion = bool(group.get("lazy_lion", False))
             lr = float(group["lr"])
             wd = float(group["weight_decay"])
+
+            if use_hybrid_polar:
+                mom = float(group.get("momentum", 0.95))
+                eps_hp = float(group.get("eps", 1e-8))
+                for p in group["params"]:
+                    if p.grad is None:
+                        continue
+                    hybrid_polar_gradm_step_param(
+                        p,
+                        self.state[p],
+                        lr=lr,
+                        momentum=mom,
+                        center=hpgm_center,
+                        weight_decay=wd,
+                        eps=eps_hp,
+                    )
+                continue
 
             if use_muon:
                 momentum = float(group["momentum"])
@@ -220,7 +408,7 @@ class MuonAdamW(torch.optim.Optimizer):
                     else:
                         work_pairs.append((p, u))
 
-                if self.batched_ns and len(work_pairs) > 1:
+                if self.batched_ns and len(work_pairs) > 1 and not use_pe6 and not use_muon_gs and samuon_gamma <= 1.0:
                     # Group by canonical shape (min(M, N), max(M, N), dtype, device)
                     # so gate/up (1424, 576) and down (576, 1424) share one bmm batch,
                     # q (576, 576) and o (576, 576) share one, and k/v (192, 576) share one.
@@ -253,9 +441,30 @@ class MuonAdamW(torch.optim.Optimizer):
                             torch._foreach_add_(bucket_params, orth_list, alpha=-lr * scale)
                 else:
                     for p_s, u_s in work_pairs:
-                        orth = zeropower_via_newtonschulz5(u_s, steps=ns_steps)
+                        orth = (
+                            zeropower_via_polar_express6(u_s)
+                            if use_pe6
+                            else zeropower_via_newtonschulz5(u_s, steps=ns_steps)
+                        )
+                        if samuon_gamma > 1.0:
+                            orth = samuon_lite_boost(orth, u_s, gamma=samuon_gamma)
+                        if use_muon_gs:
+                            orth = muon_gs_project(orth, p_s)
                         scale = 0.2 * math.sqrt(max(p_s.shape[0], p_s.shape[1]))
                         p_s.add_(orth, alpha=-lr * scale)
+            elif lazy_lion:
+                beta1, beta2 = float(group["betas"][0]), float(group["betas"][1])
+                for p in group["params"]:
+                    if p.grad is None:
+                        continue
+                    row_sparse_lazy_lion_step_param(
+                        p,
+                        self.state[p],
+                        lr=lr,
+                        beta1=beta1,
+                        beta2=beta2,
+                        weight_decay=wd,
+                    )
             elif row_sparse:
                 beta1, beta2 = float(group["betas"][0]), float(group["betas"][1])
                 eps = float(group["eps"])
@@ -391,20 +600,24 @@ def _is_no_decay_embedding_or_bias(name: str) -> bool:
         name.startswith("tok_emb.")
         or name.startswith("emb_proj_in.")
         or name.startswith("emb_proj_out.")
+        or name.startswith("emb_proj_quad.")
+        or "quad_c_det" in name
         or "vocab_bias" in name
         or "lm_head_bias" in name
     )
 
 
 def _is_no_decay_gate_or_cond(name: str) -> bool:
-    """Zero-init step/FiLM projections and attention output gates must use AdamW with weight_decay=0.0."""
+    """Zero-init step/FiLM/conformal projections and attention/DeltaLoop gates must use AdamW with wd=0.0."""
     name = _strip_orig_mod(name)
     return (
-        name.startswith("step_cond.step_proj.")
-        or name.startswith("step_cond.film_proj.")
+        name.startswith("step_cond.")
         or ".attn.gate_proj." in name
         or name.startswith("attn.gate_proj.")
         or name.endswith(".attn.gate_proj")
+        or ".delta_gate_" in name
+        or ".delta_erasure_logit" in name
+        or ".delta_loop_scale" in name
     )
 
 
@@ -423,6 +636,10 @@ def build_optimizer(
     use_fused_adamw: bool = False,
     compile_muon_ns: bool = False,
     engram_sparse_adamw: bool = False,
+    use_muon_gs: bool = False,
+    use_pe6: bool = False,
+    samuon_gamma: float = 1.0,
+    engram_lazy_lion: bool = False,
 ) -> torch.optim.Optimizer:
     """Build either AdamW or Muon+AdamW hybrid optimizer with clean param groups.
 
@@ -588,9 +805,13 @@ def build_optimizer(
                     "param_split_dims": muon_param_split_dims,
                     "lr": muon_lr,
                     "base_lr": muon_lr,
-                    "weight_decay": muon_weight_decay,
+                    "weight_decay": 0.0 if use_muon_gs else muon_weight_decay,
                     "use_muon": True,
+                    "use_muon_gs": bool(use_muon_gs),
+                    "use_pe6": bool(use_pe6),
+                    "samuon_gamma": float(samuon_gamma),
                     "row_sparse": False,
+                    "lazy_lion": False,
                     "momentum": muon_momentum,
                 }
             )
@@ -627,7 +848,8 @@ def build_optimizer(
                     "base_lr": lr * engram_lr_mult,
                     "weight_decay": engram_weight_decay,
                     "use_muon": False,
-                    "row_sparse": bool(engram_sparse_adamw),
+                    "row_sparse": bool(engram_sparse_adamw and not engram_lazy_lion),
+                    "lazy_lion": bool(engram_lazy_lion),
                 }
             )
         return MuonAdamW(
@@ -771,6 +993,7 @@ def load_optimizer_state_compat(
     saved_opt_sd: dict[str, Any],
     model: nn.Module,
     saved_model_sd: Optional[dict[str, torch.Tensor]] = None,
+    strict_manifest: bool = False,
 ) -> str:
     """Load optimizer state_dict with seamless unfused -> fused state migration & safe fallback.
 
@@ -969,7 +1192,13 @@ def load_optimizer_state_compat(
             _load_state_dict_preserving_row_step(optimizer, cur_sd)
             return f"fused_migrated (matched={matched}, fused={fused}, reset={reset})"
 
-    # 3. Safe fallback: clear mismatched optimizer buffers while keeping model/step/data resume.
+    # 3. Safe fallback (or fail-closed when strict_manifest=True, arXiv:2612.40610).
+    if strict_manifest:
+        raise RuntimeError(
+            f"Fail-closed optimizer resume mismatch "
+            f"(saved_muon={is_saved_muon}, current_muon={is_cur_muon}, "
+            f"saved_groups={len(saved_groups)}, current_groups={len(optimizer.param_groups)})"
+        )
     optimizer.state.clear()
     return (
         f"reset_mismatched (saved_muon={is_saved_muon}, current_muon={is_cur_muon}, "

@@ -27,15 +27,20 @@ def should_convert_to_fp8(
     mod: nn.Module,
     fqn: str,
     min_dim: int = 192,
+    require_32_aligned: bool = False,
+    guard_down_proj: bool = False,
 ) -> bool:
     """Return True if `mod` at `fqn` should be converted to Float8Linear."""
     if not isinstance(mod, nn.Linear):
         return False
     if not getattr(mod.weight, "requires_grad", True):
         return False
-    if mod.in_features % 16 != 0 or mod.out_features % 16 != 0:
+    align = 32 if require_32_aligned else 16
+    if mod.in_features % align != 0 or mod.out_features % align != 0:
         return False
     if min(mod.in_features, mod.out_features) < min_dim:
+        return False
+    if guard_down_proj and fqn.endswith(".ffn.down_proj"):
         return False
     for skip in _FP8_SKIP_SUBSTRINGS:
         if skip in fqn:
@@ -46,6 +51,8 @@ def should_convert_to_fp8(
 def audit_fp8_layers(
     model: nn.Module,
     min_dim: int = 192,
+    require_32_aligned: bool = False,
+    guard_down_proj: bool = False,
 ) -> dict[str, Any]:
     """Inspect all nn.Linear layers for FP8 eligibility and 16/32-element alignment."""
     selected: list[dict[str, Any]] = []
@@ -67,7 +74,13 @@ def audit_fp8_layers(
             "aligned_16": a16,
             "aligned_32": a32,
         }
-        if should_convert_to_fp8(mod, fqn, min_dim=min_dim):
+        if should_convert_to_fp8(
+            mod,
+            fqn,
+            min_dim=min_dim,
+            require_32_aligned=require_32_aligned,
+            guard_down_proj=guard_down_proj,
+        ):
             selected.append(entry)
             if a16:
                 aligned_16 += 1
@@ -122,6 +135,8 @@ def apply_fp8_training(
     model: nn.Module,
     recipe: str = "tensorwise",
     min_dim: int = 192,
+    require_32_aligned: bool = False,
+    guard_down_proj: bool = False,
 ) -> dict[str, Any]:
     """Convert eligible transformer nn.Linear layers in-place to torchao Float8Linear.
 
@@ -148,10 +163,21 @@ def apply_fp8_training(
         ) from err
 
     cfg = _build_float8_config(recipe)
-    audit = audit_fp8_layers(model, min_dim=min_dim)
+    audit = audit_fp8_layers(
+        model,
+        min_dim=min_dim,
+        require_32_aligned=require_32_aligned,
+        guard_down_proj=guard_down_proj,
+    )
 
     def _filter(mod: nn.Module, fqn: str) -> bool:
-        return should_convert_to_fp8(mod, fqn, min_dim=min_dim)
+        return should_convert_to_fp8(
+            mod,
+            fqn,
+            min_dim=min_dim,
+            require_32_aligned=require_32_aligned,
+            guard_down_proj=guard_down_proj,
+        )
 
     convert_to_float8_training(model, config=cfg, module_filter_fn=_filter)
     return {

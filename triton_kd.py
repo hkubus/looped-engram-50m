@@ -179,7 +179,7 @@ def compute_topk_kd_stats(
                 zero_n,
             )
             kl_per_tok = (kl_topk + kl_tail) * t2
-            gamma = torch.where(tail_active, tau_t / q_s, zero_n)
+            gamma = torch.where(tail_active, (tau_t / q_s).clamp(max=100.0), zero_n)
             a_kl = m_t - gamma * m_s
             b_kl = (gamma.unsqueeze(-1) * s_topk_probs * valid_k_f) - t_probs
         else:
@@ -202,7 +202,7 @@ def compute_topk_kd_stats(
                 zero_n,
             )
             kl_per_tok = (kl_topk + kl_tail) * t2
-            gamma = torch.where(tail_active, (one_m_lam * tau_t) / mix_tail, zero_n)
+            gamma = torch.where(tail_active, ((one_m_lam * tau_t) / mix_tail).clamp(max=100.0), zero_n)
             a_kl = w_k.sum(dim=-1) - gamma * m_s
             b_kl = (gamma.unsqueeze(-1) * s_topk_probs * valid_k_f) - w_k
         else:

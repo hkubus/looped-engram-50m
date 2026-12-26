@@ -242,24 +242,19 @@ def merge_checkpoints(
         out_payload[k] = dict(v) if k == "config" and isinstance(v, dict) else v
 
     # Propagate max(max_trained_loops) across merged checkpoint configs so merging a base R=4
-    # checkpoint with an expanded R=8 checkpoint does not clamp the merged model back to R=4.
+    # checkpoint with an expanded R=8 checkpoint does not clamp the merged model back to R=4,
+    # while never letting an unset (0) checkpoint's default_num_loops artificially inflate max_mtl.
     if isinstance(out_payload.get("config"), dict):
-        trained_loop_vals: list[int] = []
-        any_explicit_mtl = False
+        explicit_mtls: list[int] = []
         for pl in payloads:
             cfg_d = pl.get("config")
             if not isinstance(cfg_d, dict):
                 continue
             mtl = int(cfg_d.get("max_trained_loops") or 0)
             if mtl > 0:
-                any_explicit_mtl = True
-                trained_loop_vals.append(mtl)
-            else:
-                dnl = int(cfg_d.get("default_num_loops") or 0)
-                if dnl > 0:
-                    trained_loop_vals.append(dnl)
-        if any_explicit_mtl and trained_loop_vals:
-            max_mtl = max(trained_loop_vals)
+                explicit_mtls.append(mtl)
+        if explicit_mtls:
+            max_mtl = max(explicit_mtls)
             max_loops_cap = int(out_payload["config"].get("max_loops") or 0)
             if max_loops_cap > 0:
                 max_mtl = min(max_mtl, max_loops_cap)
