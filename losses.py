@@ -239,6 +239,363 @@ class _ChunkedLinearCEFunction(torch.autograd.Function):
         return grads[: len(ctx.needs_input_grad)]
 
 
+def quad_rbf_weight_h2(weight: torch.Tensor, out_dtype: torch.dtype) -> torch.Tensor:
+    """Hermite-2 quad weight `w_h2 = w^2 - mean_dim0(w^2)` cast to `out_dtype`.
+
+    Shared by the reference logits path, the chunked autograd function, and the Triton
+    kernels so all three compute the identical Signed Hermite-2 Quad-RBF term
+    `z_v += c_det * <q, w_v^2 - mean(w^2)>`.
+    """
+    w_f = weight.float()
+    w_sq = w_f * w_f
+    return (w_sq - w_sq.mean(dim=0, keepdim=True)).to(dtype=out_dtype)
+
+
+class _ChunkedQuadRBFCEFunction(torch.autograd.Function):
+    """Exact chunked Signed Hermite-2 Quad-RBF + cross-entropy with O(chunk_size * V) memory.
+
+    Logits per token: `z_v = <h, w_v> + b_v + c_det * <q, w2_v>` where
+    `w2_v = w_v^2 - mean_u(w_u^2)` (Hermite-2 head reusing the tied vocab weight).
+
+    Forward streams chunks of `chunk_size` tokens and keeps only fp32 `[N]` LSE + the
+    per-chunk loss; backward recomputes each chunk's logits from the saved inputs
+    (chunked-with-recompute), so peak activation memory scales with `chunk_size * V`
+    instead of `N * V`. Works on CPU and CUDA, with or without Triton, and stays
+    compatible with torch.compile (plain tensor ops inside a custom autograd.Function).
+    """
+
+    @staticmethod
+    def forward(
+        ctx,
+        h: torch.Tensor,
+        q: torch.Tensor,
+        weight: torch.Tensor,
+        weight_h2: torch.Tensor,
+        c_det: torch.Tensor,
+        targets: torch.Tensor,
+        chunk_size: int,
+        ignore_index: int,
+        bias: Optional[torch.Tensor] = None,
+        z_loss_weight: float = 0.0,
+        h2_from_weight: bool = True,
+    ) -> torch.Tensor:
+        # h, q: (N, D); weight, weight_h2: (V, D); c_det: scalar; targets: (N,)
+        N = h.shape[0]
+        device = h.device
+        z_w = float(z_loss_weight)
+        cs = max(1, int(chunk_size))
+        if N == 0:
+            denom = torch.ones((), dtype=torch.float32, device=device)
+            ctx.save_for_backward(h, q, weight, weight_h2, c_det, targets, denom, bias)
+            ctx.chunk_size = cs
+            ctx.ignore_index = int(ignore_index)
+            ctx.z_loss_weight = z_w
+            ctx.h2_from_weight = bool(h2_from_weight)
+            return torch.zeros((), dtype=torch.float32, device=device)
+
+        mm_dtype = _matmul_dtype(h, weight)
+        with torch.amp.autocast(device_type=device.type, enabled=False):
+            w_mm = weight if weight.dtype == mm_dtype else weight.to(mm_dtype)
+            w2_mm = weight_h2 if weight_h2.dtype == mm_dtype else weight_h2.to(mm_dtype)
+            b_mm = (bias if bias.dtype == mm_dtype else bias.to(mm_dtype)) if bias is not None else None
+            c_f = c_det.float()
+            total_loss = torch.zeros((), dtype=torch.float32, device=device)
+
+            V = weight.shape[0]
+            for start in range(0, N, cs):
+                end = min(start + cs, N)
+                t_c = targets[start:end]
+                valid_c = (t_c != ignore_index) & (t_c >= 0) & (t_c < V)
+                if not bool(valid_c.any()):
+                    continue
+                t_safe = t_c.masked_fill(~valid_c, ignore_index)
+                h_mm = h[start:end] if h.dtype == mm_dtype else h[start:end].to(mm_dtype)
+                q_mm = q[start:end] if q.dtype == mm_dtype else q[start:end].to(mm_dtype)
+                logits_c = (
+                    F.linear(h_mm, w_mm, b_mm).float()
+                    + c_f * F.linear(q_mm, w2_mm).float()
+                )
+                loss_c = F.cross_entropy(
+                    logits_c, t_safe, ignore_index=ignore_index, reduction="sum"
+                )
+                if z_w != 0.0:
+                    mask = valid_c.to(dtype=torch.float32)
+                    lse_c = torch.logsumexp(logits_c, dim=-1)
+                    loss_c = loss_c + (z_w * (lse_c * lse_c) * mask).sum()
+                del logits_c
+                total_loss = total_loss + loss_c
+
+            valid_count = (
+                ((targets != ignore_index) & (targets >= 0) & (targets < V))
+                .sum()
+                .to(dtype=torch.float32)
+            )
+            denom = valid_count.clamp(min=1.0)
+
+        ctx.save_for_backward(h, q, weight, weight_h2, c_det, targets, denom, bias)
+        ctx.chunk_size = cs
+        ctx.ignore_index = int(ignore_index)
+        ctx.z_loss_weight = z_w
+        ctx.h2_from_weight = bool(h2_from_weight)
+        return total_loss / denom
+
+    @staticmethod
+    def backward(ctx, grad_output: torch.Tensor):
+        h, q, weight, weight_h2, c_det, targets, denom, bias = ctx.saved_tensors
+        chunk_size = ctx.chunk_size
+        ignore_index = ctx.ignore_index
+        z_w = float(ctx.z_loss_weight)
+
+        needs_dh = bool(ctx.needs_input_grad[0])
+        needs_dq = bool(ctx.needs_input_grad[1])
+        needs_dw = bool(ctx.needs_input_grad[2])
+        needs_dw2 = bool(ctx.needs_input_grad[3])
+        needs_dc = bool(ctx.needs_input_grad[4])
+        needs_db = (bias is not None) and (len(ctx.needs_input_grad) > 8) and bool(ctx.needs_input_grad[8])
+        h2_from_weight = bool(getattr(ctx, "h2_from_weight", True))
+        # When weight_h2 was passed detached (cached buffer), needs_dw2=False and the
+        # outer autograd graph cannot apply the chain rule through w2 = f(w). In that
+        # case we compute dL/dw2 internally and apply the chain rule manually.
+        # When weight_h2 requires grad (computed differentiably outside), the outer
+        # graph handles the chain rule via the returned grad_w2, so we must NOT
+        # apply it manually here (would double-count).
+        need_w2_for_chain = h2_from_weight and needs_dw and not needs_dw2
+
+        grad_h = torch.zeros_like(h) if needs_dh else None
+        grad_q = torch.zeros_like(q) if needs_dq else None
+        grad_w_acc = (
+            torch.zeros(weight.shape, dtype=torch.float32, device=weight.device) if needs_dw else None
+        )
+        grad_w2_acc = (
+            torch.zeros(weight_h2.shape, dtype=torch.float32, device=weight_h2.device)
+            if (needs_dw2 or need_w2_for_chain)
+            else None
+        )
+        grad_c_acc = (
+            torch.zeros((), dtype=torch.float32, device=c_det.device) if needs_dc else None
+        )
+        grad_b_acc = (
+            torch.zeros(bias.shape, dtype=torch.float32, device=bias.device) if needs_db else None
+        )
+
+        N = h.shape[0]
+        if N == 0 or not any(
+            g is not None
+            for g in (grad_h, grad_q, grad_w_acc, grad_w2_acc, grad_c_acc, grad_b_acc)
+        ):
+            return _quad_ce_grads(
+                grad_h, grad_q, grad_w_acc, grad_w2_acc, grad_c_acc, grad_b_acc,
+                h, q, weight, weight_h2, c_det, bias, ctx.needs_input_grad,
+            )
+
+        mm_dtype = _matmul_dtype(h, weight)
+        with torch.amp.autocast(device_type=h.device.type, enabled=False):
+            w_mm = weight if weight.dtype == mm_dtype else weight.to(mm_dtype)
+            w2_mm = weight_h2 if weight_h2.dtype == mm_dtype else weight_h2.to(mm_dtype)
+            b_mm = (bias if bias.dtype == mm_dtype else bias.to(mm_dtype)) if bias is not None else None
+            c_f = c_det.float()
+            scale = grad_output.float() / denom
+
+            V = weight.shape[0]
+            for start in range(0, N, chunk_size):
+                end = min(start + chunk_size, N)
+                t_c = targets[start:end]
+                mask = (t_c != ignore_index) & (t_c >= 0) & (t_c < V)
+                if not bool(mask.any()):
+                    continue
+                safe_t = t_c.masked_fill(~mask, 0)
+                mask_f = mask.to(dtype=torch.float32).unsqueeze(-1)
+
+                h_c = h[start:end]
+                q_c = q[start:end]
+                h_mm = h_c if h_c.dtype == mm_dtype else h_c.to(mm_dtype)
+                q_mm = q_c if q_c.dtype == mm_dtype else q_c.to(mm_dtype)
+                logits_c = (
+                    F.linear(h_mm, w_mm, b_mm).float()
+                    + c_f * F.linear(q_mm, w2_mm).float()
+                )
+                if z_w != 0.0:
+                    lse_c = torch.logsumexp(logits_c, dim=-1)
+                    probs_c = torch.exp(logits_c - lse_c.unsqueeze(-1))
+                    del logits_c
+                    # d(z_w * lse^2)/dz_v = 2 * z_w * lse * p_v
+                    probs_c.mul_((1.0 + 2.0 * z_w * lse_c).unsqueeze(-1))
+                else:
+                    probs_c = F.softmax(logits_c, dim=-1)
+                    del logits_c
+
+                # dL/dlogits = (probs * z_factor - one_hot(target)) * mask
+                probs_c.scatter_add_(1, safe_t.unsqueeze(1), -mask_f)
+                probs_c.mul_(mask_f)
+
+                if grad_b_acc is not None:
+                    grad_b_acc.add_(probs_c.sum(dim=0))
+                if grad_c_acc is not None:
+                    # dL/dc_det = sum_n <dL/dz_n, <q_n, w2_v>> = sum over chunk of
+                    # (probs_c @ w2_mm) * q_c summed elementwise.
+                    grad_c_acc.add_(((probs_c @ w2_mm.float()) * q_c.float()).sum())
+
+                probs_mm = probs_c if probs_c.dtype == mm_dtype else probs_c.to(mm_dtype)
+                if grad_h is not None:
+                    grad_h[start:end] = ((probs_mm @ w_mm).float() * scale).to(h.dtype)
+                if grad_q is not None:
+                    grad_q[start:end] = (
+                        (c_f * (probs_mm @ w2_mm)).float() * scale
+                    ).to(q.dtype)
+                if grad_w_acc is not None:
+                    if mm_dtype == torch.float32:
+                        grad_w_acc.addmm_(probs_mm.t(), h_mm)
+                    else:
+                        grad_w_acc.add_((probs_mm.t() @ h_mm).float())
+                if grad_w2_acc is not None:
+                    weighted = probs_c * c_f
+                    weighted_mm = (
+                        weighted if weighted.dtype == mm_dtype else weighted.to(mm_dtype)
+                    )
+                    if mm_dtype == torch.float32:
+                        grad_w2_acc.addmm_(weighted_mm.t(), q_mm)
+                    else:
+                        grad_w2_acc.add_((weighted_mm.t() @ q_mm).float())
+
+            if grad_w_acc is not None:
+                grad_w_acc.mul_(scale)
+            if grad_w2_acc is not None:
+                grad_w2_acc.mul_(scale)
+            if grad_c_acc is not None:
+                grad_c_acc.mul_(scale)
+            if grad_b_acc is not None:
+                grad_b_acc.mul_(scale)
+
+        # Chain rule through `weight_h2 = w^2 - mean_dim0(w^2)`:
+        #   dL/dw[u,d] += 2*w[u,d]*g_w2[u,d] - (2*w[u,d]/V) * sum_v g_w2[v,d]
+        # Only applied when weight_h2 was passed DETACHED (need_w2_for_chain=True).
+        # When weight_h2 requires grad, the outer autograd graph applies the chain
+        # rule via the returned grad_w2, so applying it here would double-count.
+        if need_w2_for_chain and grad_w_acc is not None and grad_w2_acc is not None:
+            w_f = weight.float()
+            V = weight.shape[0]
+            colsum = grad_w2_acc.sum(dim=0, keepdim=True)  # (1, D)
+            grad_w_acc.add_(2.0 * w_f * grad_w2_acc - (2.0 / V) * w_f * colsum)
+            grad_w2_acc = None  # don't return it; it was only for the chain rule
+
+        return _quad_ce_grads(
+            grad_h, grad_q, grad_w_acc, grad_w2_acc, grad_c_acc, grad_b_acc,
+            h, q, weight, weight_h2, c_det, bias, ctx.needs_input_grad,
+        )
+
+
+def _quad_ce_grads(
+    grad_h, grad_q, grad_w_acc, grad_w2_acc, grad_c_acc, grad_b_acc,
+    h, q, weight, weight_h2, c_det, bias, needs_input_grad,
+):
+    """Cast accumulated fp32 grads back to input dtypes and build the backward tuple."""
+    grad_w = grad_w_acc.to(weight.dtype) if grad_w_acc is not None else None
+    grad_w2 = grad_w2_acc.to(weight_h2.dtype) if grad_w2_acc is not None else None
+    grad_c = grad_c_acc.to(c_det.dtype) if grad_c_acc is not None else None
+    grad_b = grad_b_acc.to(bias.dtype) if (grad_b_acc is not None and bias is not None) else None
+    grads = (grad_h, grad_q, grad_w, grad_w2, grad_c, None, None, None, grad_b, None, None)
+    return grads[: len(needs_input_grad)]
+
+
+def chunked_quad_rbf_cross_entropy(
+    hidden_emb: torch.Tensor,
+    quad_emb: torch.Tensor,
+    weight: torch.Tensor,
+    targets: torch.Tensor,
+    *,
+    weight_h2: Optional[torch.Tensor] = None,
+    c_det: Optional[torch.Tensor] = None,
+    chunk_size: int = 1024,
+    ignore_index: int = -100,
+    backend: str = "auto",
+    bias: Optional[torch.Tensor] = None,
+    z_loss_weight: float = 0.0,
+    h2_from_weight: bool = True,
+) -> torch.Tensor:
+    """Memory-efficient Signed Hermite-2 Quad-RBF + cross-entropy without full [N, V] logits.
+
+    Computes exactly `CE(h @ W^T + b + c_det * (q @ W2^T), targets)` with
+    `W2 = W^2 - mean_dim0(W^2)`, where peak activation memory scales with
+    `chunk_size * V` (default 1024-2048 tokens) instead of `B * T * V`.
+
+    Args:
+        hidden_emb: Linear head embedding (..., D), e.g. (B, T, d_emb).
+        quad_emb: Quad-RBF head embedding (..., D) from `emb_proj_quad(normed)`.
+        weight: Tied vocab weight (V, D) (`tok_emb.weight`).
+        targets: Target token ids (...), ignore_index marks padded positions.
+        weight_h2: Optional precomputed Hermite-2 weight (V, D); computed from `weight`
+            when None. Pass a cached buffer to avoid recomputing `W^2` every step.
+        c_det: Scalar quad coefficient (defaults to 0.05 when None).
+        chunk_size: Tokens per chunk for the PyTorch fallback path.
+        ignore_index: Target index to ignore.
+        backend: 'auto' (Triton fused kernel on CUDA when available, else chunked
+            autograd), 'triton', or 'chunked'.
+        bias: Optional vocab bias (V,).
+        z_loss_weight: Optional z-loss coefficient adding `z_loss_weight * lse^2`.
+
+    Returns:
+        Scalar mean cross-entropy over non-ignored tokens (fp32).
+    """
+    h = hidden_emb.reshape(-1, hidden_emb.shape[-1])
+    q = quad_emb.reshape(-1, quad_emb.shape[-1])
+    t = targets.reshape(-1)
+    if h.shape != q.shape:
+        raise ValueError(
+            f"chunked_quad_rbf_cross_entropy shape mismatch: h {tuple(h.shape)} vs q {tuple(q.shape)}"
+        )
+    if h.shape[1] != weight.shape[1]:
+        raise ValueError(
+            f"Embedding dim mismatch: h.shape[1]={h.shape[1]} vs weight.shape[1]={weight.shape[1]}"
+        )
+    if t.shape[0] != h.shape[0]:
+        raise ValueError(
+            f"Batch size mismatch: targets.shape[0]={t.shape[0]} vs h.shape[0]={h.shape[0]}"
+        )
+    if weight_h2 is None:
+        weight_h2 = quad_rbf_weight_h2(weight, q.dtype)
+    if c_det is None:
+        c_det = torch.zeros((), dtype=torch.float32, device=h.device) + 0.05
+    elif not isinstance(c_det, torch.Tensor):
+        c_det = torch.tensor(float(c_det), dtype=torch.float32, device=h.device)
+
+    mode = backend.lower()
+    z_w = float(z_loss_weight)
+    if mode == "triton":
+        from triton_ce import has_triton_ce, triton_quad_rbf_cross_entropy
+
+        if h.is_cuda and not has_triton_ce():
+            raise RuntimeError("ce_backend='triton' requires triton on CUDA")
+        return triton_quad_rbf_cross_entropy(
+            h, q, weight, t,
+            weight_h2=weight_h2, c_det=c_det,
+            ignore_index=int(ignore_index), z_loss_weight=z_w, bias=bias,
+        )
+    if mode == "auto":
+        from triton_ce import has_triton_ce, triton_quad_rbf_cross_entropy
+
+        if (
+            has_triton_ce()
+            and h.is_cuda
+            and weight.is_cuda
+            and weight.device == h.device
+            and weight.shape[1] <= 256
+        ):
+            return triton_quad_rbf_cross_entropy(
+                h, q, weight, t,
+                weight_h2=weight_h2, c_det=c_det,
+                ignore_index=int(ignore_index), z_loss_weight=z_w, bias=bias,
+            )
+    elif mode != "chunked":
+        raise ValueError(
+            f"Unknown quad CE backend {backend!r}. Expected auto|triton|chunked."
+        )
+
+    cs = int(chunk_size) if chunk_size > 0 else max(1, h.shape[0])
+    return _ChunkedQuadRBFCEFunction.apply(
+        h, q, weight, weight_h2, c_det, t, cs, int(ignore_index), bias, z_w, bool(h2_from_weight)
+    )
+
+
 def _should_use_liger(x: torch.Tensor, weight: torch.Tensor, use_liger: bool) -> bool:
     """Skip liger_kernel when weight.shape[1] < 256.
 
@@ -544,8 +901,15 @@ def _kd_chunk_loss(
     kl_mode: str = "forward",
     skew_alpha: float = 0.5,
     bias: Optional[torch.Tensor] = None,
+    quad_c: Optional[torch.Tensor] = None,
+    weight_h2: Optional[torch.Tensor] = None,
+    c_det: Optional[torch.Tensor] = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """Compute (kl_sum, ce_sum) for a single token chunk (differentiable autograd reference)."""
+    """Compute (kl_sum, ce_sum) for a single token chunk (differentiable autograd reference).
+
+    When `quad_c`, `weight_h2`, and `c_det` are provided, the student logits include the
+    Signed Hermite-2 Quad-RBF term: `z_v = <x, w_v> + b_v + c_det * <q, w2_v>`.
+    """
     if temperature <= 0.0:
         raise ValueError(f"temperature must be > 0, got {temperature}")
     if not (0.0 <= alpha <= 1.0):
@@ -561,6 +925,10 @@ def _kd_chunk_loss(
         w_mm = weight if weight.dtype == mm_dtype else weight.to(mm_dtype)
         b_mm = (bias if bias.dtype == mm_dtype else bias.to(mm_dtype)) if bias is not None else None
         logits_c = F.linear(x_mm, w_mm, b_mm).float()  # (C, V)
+        if quad_c is not None and weight_h2 is not None and c_det is not None:
+            q_mm = quad_c if quad_c.dtype == mm_dtype else quad_c.to(mm_dtype)
+            w2_mm = weight_h2 if weight_h2.dtype == mm_dtype else weight_h2.to(mm_dtype)
+            logits_c = logits_c + c_det.float() * F.linear(q_mm, w2_mm).float()
 
         inv_t = 1.0 / temperature
         if temperature == 1.0:
@@ -895,6 +1263,9 @@ def chunked_topk_kd_loss(
     skew_alpha: float = 0.5,
     backend: str = "auto",
     bias: Optional[torch.Tensor] = None,
+    quad_emb: Optional[torch.Tensor] = None,
+    weight_h2: Optional[torch.Tensor] = None,
+    c_det: Optional[torch.Tensor] = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """Chunked/Triton top-K KL divergence + CE loss without full [N, V] logits materialization.
 
@@ -919,6 +1290,12 @@ def chunked_topk_kd_loss(
         skew_alpha: Mixture weight lambda in [0, 1) when `kl_mode="skew"`.
         backend: `"auto"` (Triton L2-streaming kernel on CUDA when available, else chunked),
             `"triton"`, or `"chunked"`.
+        quad_emb: Optional Quad-RBF head embedding (..., d_emb). When provided together
+            with `weight_h2` and `c_det`, the student logits include the Signed Hermite-2
+            Quad-RBF term `c_det * <q, w2_v>`. Uses the checkpointed chunked path
+            (autograd handles dq and the dw chain rule through w2 = f(w) naturally).
+        weight_h2: Optional precomputed Hermite-2 weight (V, d_emb) for the quad term.
+        c_det: Optional scalar quad coefficient.
 
     Returns:
         (total_loss, kl_loss, ce_loss)
@@ -948,12 +1325,72 @@ def chunked_topk_kd_loss(
         else None
     )
 
+    # Quad-RBF path: when quad_emb and c_det are provided, route to the
+    # checkpointed chunked implementation so autograd handles dq and the dw chain
+    # rule through w2 = f(w) naturally. The Triton KD kernel does not yet support
+    # the quad term, so we always use the chunked path here.
+    use_quad = quad_emb is not None and c_det is not None
+    if use_quad:
+        q = quad_emb.reshape(-1, quad_emb.shape[-1])
+        if q.shape != x.shape:
+            raise ValueError(
+                f"quad_emb shape {tuple(q.shape)} != hidden_emb shape {tuple(x.shape)}"
+            )
+        if not isinstance(c_det, torch.Tensor):
+            c_det = torch.tensor(float(c_det), dtype=torch.float32, device=x.device)
+        # Compute w2 differentiably from weight so the chain rule flows through autograd.
+        if weight_h2 is None:
+            weight_h2 = quad_rbf_weight_h2(weight, q.dtype)
+
     N = x.shape[0]
     if N == 0:
         zero = torch.zeros((), dtype=torch.float32, device=x.device)
         return zero, zero.clone(), zero.clone()
     if chunk_size <= 0:
         chunk_size = N
+
+    if use_quad:
+        # Checkpointed chunked path with quad logits (memory-efficient backward).
+        if t is not None:
+            V = weight.shape[0]
+            ce_valid_all = (t != ignore_index) & (t >= 0) & (t < V)
+            ce_denom = ce_valid_all.sum().to(dtype=torch.float32).clamp(min=1.0)
+            kl_denom = (ce_valid_all & km).sum().to(dtype=torch.float32).clamp(min=1.0) if km is not None else ce_denom
+        else:
+            ce_denom = torch.tensor(float(N), dtype=torch.float32, device=x.device).clamp(min=1.0)
+            kl_denom = km.sum().to(dtype=torch.float32).clamp(min=1.0) if km is not None else ce_denom
+
+        total_kl = torch.zeros((), dtype=torch.float32, device=x.device)
+        total_ce = torch.zeros((), dtype=torch.float32, device=x.device)
+        for start in range(0, N, chunk_size):
+            end = min(start + chunk_size, N)
+            kl_c, ce_c = checkpoint(
+                _kd_chunk_loss,
+                x[start:end],
+                weight,
+                idx[start:end],
+                t_logits[start:end],
+                t[start:end] if t is not None else None,
+                temperature,
+                alpha,
+                ignore_index,
+                km[start:end] if km is not None else None,
+                tail_bucket,
+                t_logz[start:end] if t_logz is not None else None,
+                kl_mode,
+                skew_alpha,
+                bias,
+                q[start:end],
+                weight_h2,
+                c_det,
+                use_reentrant=False,
+            )
+            total_kl = total_kl + kl_c
+            total_ce = total_ce + ce_c
+        kl_mean = total_kl / kl_denom
+        ce_mean = total_ce / ce_denom
+        total = alpha * kl_mean + (1.0 - alpha) * ce_mean
+        return total, kl_mean, ce_mean
 
     if mode == "triton":
         if t_logits.requires_grad:
