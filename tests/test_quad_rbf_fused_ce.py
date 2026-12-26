@@ -514,22 +514,35 @@ def test_model_non_quad_no_quad_hiddens():
 
 
 def test_quad_weight_h2_cache_invalidation():
-    """The _quad_weight_h2 cache must invalidate when tok_emb.weight changes."""
+    """The _quad_weight_h2 cache must invalidate when tok_emb.weight changes.
+
+    Cache is only active under no_grad (inference). During training (grad enabled,
+    weight requires_grad) the cache is bypassed because the cached tensor would
+    retain its autograd graph, causing 'backward through the graph a second time'
+    on the next micro-step when grad_accum > 1.
+    """
     from model import LoopedTransformer
 
     torch.manual_seed(42)
     cfg = _tiny_v4_cfg()
     model = LoopedTransformer(cfg)
 
-    w2_a = model._quad_weight_h2(torch.float32)
-    w2_b = model._quad_weight_h2(torch.float32)
-    assert w2_a is w2_b  # cache hit
-
-    # Simulate optimizer step (in-place update bumps _version)
+    # --- inference mode (no_grad): cache is active ---
     with torch.no_grad():
+        w2_a = model._quad_weight_h2(torch.float32)
+        w2_b = model._quad_weight_h2(torch.float32)
+        assert w2_a is w2_b  # cache hit
+
+        # Simulate optimizer step (in-place update bumps _version)
         model.tok_emb.weight.add_(0.01)
-    w2_c = model._quad_weight_h2(torch.float32)
-    assert w2_c is not w2_a  # cache miss after update
-    # Verify correctness
-    expected = quad_rbf_weight_h2(model.tok_emb.weight, torch.float32)
-    assert torch.allclose(w2_c, expected)
+        w2_c = model._quad_weight_h2(torch.float32)
+        assert w2_c is not w2_a  # cache miss after update
+        # Verify correctness
+        expected = quad_rbf_weight_h2(model.tok_emb.weight, torch.float32)
+        assert torch.allclose(w2_c, expected)
+
+    # --- training mode (grad enabled): cache is bypassed ---
+    w2_d = model._quad_weight_h2(torch.float32)
+    w2_e = model._quad_weight_h2(torch.float32)
+    assert w2_d is not w2_e  # no cache hit during training
+    assert torch.allclose(w2_d, w2_e)  # but values are identical

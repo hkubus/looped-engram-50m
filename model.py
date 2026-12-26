@@ -1600,7 +1600,15 @@ class BaseFactorizedLM(nn.Module):
         compile then fuses into the graph.
         """
         w = self.tok_emb.weight
-        if not torch.compiler.is_compiling():
+        # Bypass cache during training: the cached tensor retains its autograd graph,
+        # which is freed after the first micro-step's backward. Reusing it on the next
+        # micro-step (grad_accum > 1) causes "backward through the graph a second time".
+        # The cache is only safe for inference (no grad) where the graph is never built.
+        use_cache = (
+            not torch.compiler.is_compiling()
+            and not (torch.is_grad_enabled() and w.requires_grad)
+        )
+        if use_cache:
             cache = getattr(self, "_quad_w_h2_cache", None)
             if (
                 cache is not None
@@ -1611,7 +1619,7 @@ class BaseFactorizedLM(nn.Module):
             ):
                 return cache[3]
         w_h2 = quad_rbf_weight_h2(w, out_dtype)
-        if not torch.compiler.is_compiling():
+        if use_cache:
             self._quad_w_h2_cache = (w._version, w.dtype, out_dtype, w_h2)
         return w_h2
 

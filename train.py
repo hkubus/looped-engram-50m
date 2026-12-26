@@ -870,6 +870,11 @@ def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
         help="Optional override for ModelConfig.engram_version (1, 2, or 4)",
     )
     p.add_argument(
+        "--no-engram",
+        action="store_true",
+        help="Disable Engram conditional memory (sets use_engram=False); keeps all other arch flags",
+    )
+    p.add_argument(
         "--small-engram-for-test",
         action="store_true",
         help="Shrink Engram prime sizes for fast CPU smoke testing (never use for real runs)",
@@ -946,6 +951,8 @@ def train(args: argparse.Namespace) -> dict:
         overrides["default_num_loops"] = args.num_loops
     if getattr(args, "no_quad_rbf_head", False):
         overrides["use_quad_rbf_head"] = False
+    if getattr(args, "no_engram", False):
+        overrides["use_engram"] = False
     if getattr(args, "engram_version", None) is not None:
         overrides["engram_version"] = int(args.engram_version)
     if z_loss_override is not None:
