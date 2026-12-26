@@ -16,7 +16,7 @@ import jax
 import jax.numpy as jnp
 
 from config import ModelConfig
-from jax_pretrain.model import forward_exits
+from jax_pretrain.model import _quad_rbf_w_h2, forward_exits
 
 
 def chunked_linear_cross_entropy_jax(
@@ -131,6 +131,97 @@ def chunked_linear_cross_entropy_jax(
     return total_loss / jnp.maximum(valid_count, 1.0)
 
 
+def chunked_quad_rbf_cross_entropy_jax(
+    h_emb: jax.Array,
+    q_emb: jax.Array,
+    tok_emb_weight: jax.Array,
+    quad_c_det: jax.Array,
+    targets: jax.Array,
+    vocab_bias: Optional[jax.Array] = None,
+    chunk_size: int = 1024,
+    ignore_index: int = -100,
+    z_loss_weight: float = 0.0,
+    compute_dtype: jnp.dtype = jnp.bfloat16,
+) -> jax.Array:
+    """Memory-safe chunked CE for the Signed Hermite-2 Quad-RBF head.
+
+    Per chunk: ``logits = linear(h, W, b) + c_det * linear(q, w_h2)`` where
+    ``w_h2 = W^2 - mean_over_vocab(W^2)`` (FP32), matching
+    ``LoopedTransformer._chunked_quad_rbf_ce`` in model.py. Same chunking /
+    sharding strategy as ``chunked_linear_cross_entropy_jax``.
+    """
+    cs = max(1, int(chunk_size))
+    z_w = float(z_loss_weight)
+
+    if h_emb.ndim == 3 and targets.ndim == 2:
+        B, T, D = h_emb.shape
+        x = h_emb
+        q = q_emb
+        t = targets
+    else:
+        D = h_emb.shape[-1]
+        x = h_emb.reshape(1, -1, D)
+        q = q_emb.reshape(1, -1, q_emb.shape[-1])
+        t = targets.reshape(1, -1)
+        B, T, _ = x.shape
+
+    if B == 0 or T == 0:
+        return jnp.zeros((), dtype=jnp.float32)
+
+    t_chunk = min(T, max(1, cs // max(1, B)))
+    n_chunks = (T + t_chunk - 1) // t_chunk
+    t_padded = n_chunks * t_chunk
+    if t_padded > T:
+        x = jnp.pad(x, ((0, 0), (0, t_padded - T), (0, 0)))
+        q = jnp.pad(q, ((0, 0), (0, t_padded - T), (0, 0)))
+        t = jnp.pad(t, ((0, 0), (0, t_padded - T)), constant_values=ignore_index)
+
+    x_chunks = jnp.swapaxes(x.reshape(B, n_chunks, t_chunk, D), 0, 1)
+    q_chunks = jnp.swapaxes(q.reshape(B, n_chunks, t_chunk, q.shape[-1]), 0, 1)
+    t_chunks = jnp.swapaxes(t.reshape(B, n_chunks, t_chunk), 0, 1)
+
+    w = tok_emb_weight  # (V, D) FP32 master
+    w_h2 = _quad_rbf_w_h2(w, jnp.float32)  # (V, D) FP32
+    b = vocab_bias
+    c_det = quad_c_det.astype(jnp.float32)
+    mm_dtype = compute_dtype
+
+    def chunk_loss_fn(x_c: jax.Array, q_c: jax.Array, t_c: jax.Array) -> jax.Array:
+        logits = jnp.einsum(
+            "btd,vd->btv", x_c.astype(mm_dtype), w.astype(mm_dtype),
+            preferred_element_type=jnp.float32,
+        )
+        if b is not None:
+            logits = logits + b.astype(jnp.float32)
+        quad = jnp.einsum(
+            "btd,vd->btv", q_c.astype(mm_dtype), w_h2.astype(mm_dtype),
+            preferred_element_type=jnp.float32,
+        )
+        logits = logits + c_det * quad
+        lse = jax.scipy.special.logsumexp(logits, axis=-1)
+        mask = (t_c != ignore_index).astype(jnp.float32)
+        safe_t = jnp.where(t_c != ignore_index, t_c, 0)
+        target_logit = jnp.take_along_axis(logits, safe_t[..., None], axis=-1).squeeze(-1)
+        ce = (lse - target_logit) * mask
+        loss_per_b = jnp.sum(ce, axis=1)
+        if z_w != 0.0:
+            loss_per_b = loss_per_b + jnp.sum(z_w * (lse**2) * mask, axis=1)
+        return loss_per_b
+
+    chunk_loss_ckpt = jax.checkpoint(chunk_loss_fn)
+
+    def scan_body(carry: jax.Array, inputs: tuple[jax.Array, jax.Array, jax.Array]) -> tuple[jax.Array, None]:
+        x_c, q_c, t_c = inputs
+        return carry + chunk_loss_ckpt(x_c, q_c, t_c), None
+
+    init_carry = jnp.zeros_like(t[:, 0], dtype=jnp.float32)
+    total_loss_per_b, _ = jax.lax.scan(scan_body, init_carry, (x_chunks, q_chunks, t_chunks))
+
+    total_loss = jnp.sum(total_loss_per_b)
+    valid_count = jnp.sum((t != ignore_index).astype(jnp.float32))
+    return total_loss / jnp.maximum(valid_count, 1.0)
+
+
 def compute_multi_exit_loss(
     params: dict[str, jax.Array],
     cfg: ModelConfig,
@@ -174,24 +265,52 @@ def compute_multi_exit_loss(
     )
 
     exit_h_embs = exits["exit_h_embs"]
+    exit_q_embs = exits.get("exit_q_embs")
     exit_weights = exits["exit_weights"]
 
+    use_quad = bool(getattr(cfg, "use_quad_rbf_head", False)) and exit_q_embs is not None \
+        and any(q is not None for q in exit_q_embs)
+
+    # Match PyTorch LoopedTransformer.forward: exits with zero weight (e.g. r <
+    # r_min_sup under v4) get no CE computed and contribute nothing to the loss.
     losses = []
-    for h_emb in exit_h_embs:
-        loss = chunked_linear_cross_entropy_jax(
-            h_emb,
-            tok_emb_weight,
-            targets,
-            vocab_bias=vocab_bias,
-            chunk_size=cs,
-            ignore_index=-100,
-            z_loss_weight=z_w,
-            compute_dtype=compute_dtype,
-        )
+    kept_weights = []
+    for i, h_emb in enumerate(exit_h_embs):
+        w_r = float(exit_weights[i])
+        if w_r <= 0.0:
+            continue
+        if use_quad:
+            q_emb = exit_q_embs[i]
+            if q_emb is None:
+                raise ValueError("Quad-RBF head enabled but an exit has no q_emb")
+            loss = chunked_quad_rbf_cross_entropy_jax(
+                h_emb,
+                q_emb,
+                tok_emb_weight,
+                params["quad_c_det"],
+                targets,
+                vocab_bias=vocab_bias,
+                chunk_size=cs,
+                ignore_index=-100,
+                z_loss_weight=z_w,
+                compute_dtype=compute_dtype,
+            )
+        else:
+            loss = chunked_linear_cross_entropy_jax(
+                h_emb,
+                tok_emb_weight,
+                targets,
+                vocab_bias=vocab_bias,
+                chunk_size=cs,
+                ignore_index=-100,
+                z_loss_weight=z_w,
+                compute_dtype=compute_dtype,
+            )
         losses.append(loss)
+        kept_weights.append(w_r)
 
     exit_losses = jnp.stack(losses)
-    weights = jnp.array(exit_weights, dtype=jnp.float32)
+    weights = jnp.array(kept_weights, dtype=jnp.float32)
     total_loss = jnp.sum(weights * exit_losses)
     final_loss = losses[-1]
 

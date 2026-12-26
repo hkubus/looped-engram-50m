@@ -89,6 +89,43 @@ def _rope_cache(cfg: ModelConfig, seq_len: int) -> tuple[jax.Array, jax.Array]:
     return cos, sin
 
 
+def _powlu_m3_gated(gate: jax.Array, up: jax.Array) -> jax.Array:
+    """Division-free PowLU (m=3, arXiv:2605.25704) gated activation ``phi_3(gate) * up``.
+
+    ``phi_3(g) = a(g) * sigmoid(g)`` with ``a(g) = 2^(p(g) * log2(g))`` for ``g > 0``
+    (else ``a(g) = g``) and ``p(g) = 3 / (sqrt(g) + 1)``. All math in FP32, cast back
+    to ``gate.dtype``. Matches ``_PowLUM3Fn.forward`` in model.py; the backward is the
+    analytic derivative of the same function (JAX autodiff), which is exactly what
+    ``_PowLUM3Fn.backward`` computes.
+    """
+    g = gate.astype(jnp.float32)
+    u = up.astype(jnp.float32)
+    pos = g > 0.0
+    g_pos = jnp.where(pos, g, jnp.ones_like(g))
+    s = jnp.sqrt(g_pos)
+    q = 1.0 / (s + 1.0)
+    p = 3.0 * q
+    log2_g = jnp.log2(g_pos)
+    a_pos = jnp.exp2(p * log2_g)
+    a = jnp.where(pos, a_pos, g)
+    sig = jax.nn.sigmoid(g)
+    phi = a * sig
+    return (phi * u).astype(gate.dtype)
+
+
+def _olt_tangential_project(d: jax.Array, z: jax.Array, eps: float = 1e-6) -> jax.Array:
+    """OLT (arXiv:2612.24410 Eqs. 2-3) tangential residual update, FP32 compute.
+
+    ``d_perp = d - (<d, z> / (||z||^2 + eps)) * z``. Strictly non-expansive.
+    Matches ``olt_tangential_project`` in model.py.
+    """
+    df = d.astype(jnp.float32)
+    zf = z.astype(jnp.float32)
+    dot = jnp.sum(df * zf, axis=-1, keepdims=True)
+    z_sq = jnp.sum(zf * zf, axis=-1, keepdims=True) + float(eps)
+    return (df - (dot / z_sq) * zf).astype(d.dtype)
+
+
 def _causal_dw_conv1d(
     x: jax.Array,
     weight: jax.Array,
@@ -319,6 +356,9 @@ def _block_forward_residual(
     ``(ffn_out, res, v_out)`` when ``return_v=True``.
     """
     use_canon = cfg.use_canon_ac and is_core
+    use_olt = bool(getattr(cfg, "use_olt", False)) and is_core
+    use_deltaloop = bool(getattr(cfg, "use_deltaloop", False)) and is_core
+    use_powlu = bool(getattr(cfg, "use_powlu", False))
 
     res = hidden + residual
     attn_in = _rms_norm(res, params[prefix + "attn_norm.weight"], cfg.norm_eps, scale=attn_scale)
@@ -352,8 +392,25 @@ def _block_forward_residual(
         attn_out = attn_result
         v_out = None
 
-    if cfg.use_peri_ln:
+    # DeltaLoop (arXiv:2612.22671) deletes core post_attn_norm so Peri-LN does not
+    # re-normalize away the channel gate g^(r) and Loop-muP scale s_l.
+    if cfg.use_peri_ln and not use_deltaloop:
         attn_out = _rms_norm(attn_out, params[prefix + "post_attn_norm.weight"], cfg.norm_eps)
+
+    if use_deltaloop:
+        # rank-16 channel gate g^(r) in (0, 2)^dim + Loop-muP scale s_l.
+        g_ch = 2.0 * jax.nn.sigmoid(
+            _linear(
+                jax.nn.silu(_linear(attn_in, params[prefix + "delta_gate_down.weight"], None, compute_dtype)),
+                params[prefix + "delta_gate_up.weight"],
+                params[prefix + "delta_gate_up.bias"],
+                compute_dtype,
+            )
+        )
+        attn_out = attn_out * g_ch.astype(attn_out.dtype) * params[prefix + "delta_loop_scale"].astype(attn_out.dtype)
+
+    if use_olt:
+        attn_out = _olt_tangential_project(attn_out, res)
 
     res = res + attn_out
     ffn_in = _rms_norm(res, params[prefix + "ffn_norm.weight"], cfg.norm_eps, scale=ffn_scale)
@@ -370,10 +427,17 @@ def _block_forward_residual(
 
     gate_up = _linear(ffn_in, params[prefix + "ffn.gate_up_proj.weight"], None, compute_dtype)
     gate, up = jnp.split(gate_up, 2, axis=-1)
-    ffn_out = _linear(jax.nn.silu(gate) * up, params[prefix + "ffn.down_proj.weight"], None, compute_dtype)
+    if use_powlu:
+        ffn_act = _powlu_m3_gated(gate, up)
+    else:
+        ffn_act = jax.nn.silu(gate) * up
+    ffn_out = _linear(ffn_act, params[prefix + "ffn.down_proj.weight"], None, compute_dtype)
 
     if cfg.use_peri_ln:
         ffn_out = _rms_norm(ffn_out, params[prefix + "post_ffn_norm.weight"], cfg.norm_eps)
+
+    if use_olt:
+        ffn_out = _olt_tangential_project(ffn_out, res)
 
     if return_v:
         return ffn_out, res, v_out
@@ -485,6 +549,107 @@ def _prelude_gate_forward(
 
 
 # ---------------------------------------------------------------------------
+# Conformal-G2 step conditioner (v4)
+# ---------------------------------------------------------------------------
+
+
+def _conformal_g2_decay(params: dict[str, jax.Array], loop_idx: int) -> jax.Array:
+    """``exp(-softplus(decay_raw) * 0.72134752 * loop_idx)`` (FP32 scalar)."""
+    rate = jax.nn.softplus(params["step_cond.decay_raw"].astype(jnp.float32)) * 0.72134752
+    return jnp.exp(-rate * float(loop_idx))
+
+
+def _conformal_g2_get_scales(
+    params: dict[str, jax.Array], cfg: ModelConfig, loop_idx: int
+) -> tuple[jax.Array, jax.Array]:
+    """ConformalG2StepConditioner.get_scales: ``(attn_scales, ffn_scales)`` each
+    ``(n_core_layers, dim)`` FP32, group-tied G=2 halves."""
+    dec = _conformal_g2_decay(params, loop_idx)
+    half = cfg.dim // 2
+    a_g = 1.0 + 0.5 * jnp.tanh(params["step_cond.attn_delta"].astype(jnp.float32)) * dec
+    f_g = 1.0 + 0.5 * jnp.tanh(params["step_cond.ffn_delta"].astype(jnp.float32)) * dec
+
+    def expand(g: jax.Array) -> jax.Array:
+        return jnp.concatenate(
+            [jnp.broadcast_to(g[:, 0:1], (cfg.n_core_layers, half)),
+             jnp.broadcast_to(g[:, 1:2], (cfg.n_core_layers, half))],
+            axis=-1,
+        )
+
+    return expand(a_g), expand(f_g)
+
+
+def _conformal_g2_blend_prelude(
+    params: dict[str, jax.Array], cfg: ModelConfig, h: jax.Array, h_prelude: jax.Array, loop_idx: int
+) -> jax.Array:
+    """ConformalG2StepConditioner.blend_prelude (r==0 -> identity), FP32 lerp."""
+    if loop_idx == 0:
+        return h
+    dec = _conformal_g2_decay(params, loop_idx)
+    g = jax.nn.sigmoid(params["step_cond.prelude_logit"].astype(jnp.float32)) * dec  # (2,)
+    half = cfg.dim // 2
+    g_vec = jnp.concatenate(
+        [jnp.broadcast_to(g[0:1], (half,)), jnp.broadcast_to(g[1:2], (half,))], axis=0
+    )
+    out_dtype = h.dtype
+    return (h.astype(jnp.float32) + g_vec.astype(jnp.float32) * (h_prelude.astype(jnp.float32) - h.astype(jnp.float32))).astype(out_dtype)
+
+
+def _conformal_g2_apply_exit_rotation(
+    params: dict[str, jax.Array], h: jax.Array, loop_idx: int
+) -> jax.Array:
+    """ConformalG2StepConditioner.apply_exit_rotation: strictly orthogonal planar
+    Givens rotation Q(r) on interleaved even/odd channel pairs, FP32 compute."""
+    dec = _conformal_g2_decay(params, loop_idx)
+    theta = (params["step_cond.rot_omega"].astype(jnp.float32) * dec).astype(jnp.float32)
+    c = jnp.cos(theta)
+    s = jnp.sin(theta)
+    hf = h.astype(jnp.float32)
+    x0 = hf[..., 0::2]
+    x1 = hf[..., 1::2]
+    y0 = x0 * c - x1 * s
+    y1 = x0 * s + x1 * c
+    out = jnp.stack((y0, y1), axis=-1).reshape(hf.shape)
+    return out.astype(h.dtype)
+
+
+# ---------------------------------------------------------------------------
+# Engram v4 PLE site (multi-site vector-gated injection, zero dw_conv)
+# ---------------------------------------------------------------------------
+
+
+def _ple_precompute_v(
+    params: dict[str, jax.Array], prefix: str, engram: jax.Array, compute_dtype: jnp.dtype
+) -> jax.Array:
+    """EngramPLESite.precompute_v: ``out_proj(engram)`` once per sequence."""
+    return _linear(engram, params[prefix + "out_proj.weight"], None, compute_dtype)
+
+
+def _ple_forward_residual(
+    params: dict[str, jax.Array],
+    prefix: str,
+    cfg: ModelConfig,
+    delta: jax.Array,
+    residual: jax.Array,
+    v_pre: jax.Array,
+    loop_idx: Optional[int] = None,
+    loop_depth_decay: float = 0.0,
+) -> tuple[jax.Array, jax.Array]:
+    """EngramPLESite.forward_residual (non-fused). Returns ``(out, h)`` where
+    ``h = delta + residual``; the caller adds ``h + out`` and clears the residual."""
+    h = delta + residual
+    h_n = _rms_norm(h, params[prefix + "h_norm.weight"], cfg.norm_eps)
+    gate = jax.nn.sigmoid(
+        _linear(h_n, params[prefix + "gate_proj.weight"], params[prefix + "gate_proj.bias"], jnp.float32)
+    )
+    v_h = v_pre.astype(h_n.dtype)
+    out = gate.astype(v_h.dtype) * v_h
+    if loop_idx is not None and loop_depth_decay > 0.0:
+        out = out * math.exp(-float(loop_depth_decay) * float(loop_idx))
+    return out, h
+
+
+# ---------------------------------------------------------------------------
 # Fourier step conditioner
 # ---------------------------------------------------------------------------
 
@@ -532,6 +697,26 @@ def _project_emb(params: dict[str, jax.Array], cfg: ModelConfig, h: jax.Array, c
     return _linear(h_n, params["emb_proj_out.weight"], None, compute_dtype)
 
 
+def _project_emb_and_quad(
+    params: dict[str, jax.Array], cfg: ModelConfig, h: jax.Array, compute_dtype: jnp.dtype
+) -> tuple[jax.Array, Optional[jax.Array]]:
+    """project_emb_and_quad: ``(h_emb, q_emb)``; ``q_emb`` is None unless Quad-RBF."""
+    h_n = _rms_norm(h, params["final_norm.weight"], cfg.norm_eps)
+    h_emb = _linear(h_n, params["emb_proj_out.weight"], None, compute_dtype)
+    q_emb = None
+    if getattr(cfg, "use_quad_rbf_head", False) and "emb_proj_quad.weight" in params:
+        q_emb = _linear(h_n, params["emb_proj_quad.weight"], None, compute_dtype)
+    return h_emb, q_emb
+
+
+def _quad_rbf_w_h2(tok_emb_weight: jax.Array, q_dtype: jnp.dtype) -> jax.Array:
+    """Signed Hermite-2 Quad-RBF vocab term: ``w^2 - mean_over_vocab(w^2)`` (FP32
+    compute, cast to ``q_dtype``), matching ``_project_logits_from_emb`` in model.py."""
+    w_f = tok_emb_weight.astype(jnp.float32)
+    w_sq = w_f * w_f
+    return (w_sq - jnp.mean(w_sq, axis=0, keepdims=True)).astype(q_dtype)
+
+
 def _lookup_engram(
     params: dict[str, jax.Array],
     cfg: ModelConfig,
@@ -569,6 +754,43 @@ def _lookup_engram(
     return engram.astype(out_dtype)
 
 
+def _lookup_engram_v4(
+    params: dict[str, jax.Array],
+    cfg: ModelConfig,
+    input_ids: jax.Array,
+    engram_indices: jax.Array,
+    engram_signs: Optional[jax.Array],
+    rng_key: Optional[jax.Array],
+    training: bool,
+    out_dtype: jnp.dtype,
+) -> jax.Array:
+    """EngramTableV4 lookup from precomputed CPU hash indices/signs.
+
+    Dual split (arXiv:2612.13575): ``engram_uni`` gathers RAW (uncanonicalized)
+    ``input_ids`` and is immune to the Forking replay mask; ``engram_hash`` gathers
+    the canonicalized 2-gram/3-gram heads with post-SplitMix64 bit-62 Count-Sketch
+    signs. Output is ``cat([raw_uni, hash_vec], axis=-1)`` (raw unigram FIRST),
+    matching ``EngramTableV4.forward`` in engram.py. ``engram_c0`` is unused for v4.
+    """
+    raw_uni = params["engram_table.engram_uni.weight"][input_ids]  # (B, T, d_uni)
+    table = params["engram_table.engram_hash.weight"]  # (total_hash_rows, d_head)
+    gathered = table[engram_indices]  # (B, T, n_heads, d_head)
+    if engram_signs is not None:
+        gathered = gathered * engram_signs[..., None].astype(gathered.dtype)
+    B, T = input_ids.shape[0], input_ids.shape[1]
+    n_heads = engram_indices.shape[2]
+    d_head = table.shape[1]
+    hash_vec = gathered.reshape(B, T, n_heads * d_head)
+    engram = jnp.concatenate([raw_uni, hash_vec], axis=-1)
+
+    if training and rng_key is not None and cfg.engram_dropout > 0.0:
+        keep_prob = 1.0 - cfg.engram_dropout
+        mask = jax.random.bernoulli(rng_key, keep_prob, engram.shape)
+        engram = engram * mask.astype(engram.dtype) / keep_prob
+
+    return engram.astype(out_dtype)
+
+
 # ---------------------------------------------------------------------------
 # Exit weights
 # ---------------------------------------------------------------------------
@@ -581,7 +803,14 @@ def _get_exit_weights(cfg: ModelConfig, num_loops: int) -> list[float]:
         raw = list(cfg.exit_weights)
     else:
         raw = [2.0**i for i in range(num_loops)]
+    r_min_sup = max(0, int(getattr(cfg, "r_min_sup", 0)))
+    if 0 < r_min_sup < num_loops:
+        for i in range(r_min_sup):
+            raw[i] = 0.0
     total = sum(raw)
+    if total <= 0.0:
+        raw = [0.0] * (num_loops - 1) + [1.0]
+        total = 1.0
     return [w / total for w in raw]
 
 
@@ -639,8 +868,16 @@ def _init_params_impl(cfg: ModelConfig, rng_key: jax.Array) -> dict[str, jax.Arr
     if cfg.vocab_bias:
         params["vocab_bias"] = zeros((cfg.vocab_size,))
     params["final_norm.weight"] = ones((dim,))
+    if getattr(cfg, "use_quad_rbf_head", False):
+        params["emb_proj_quad.weight"] = normal((d_emb, dim), 1.0 / math.sqrt(dim))
+        params["quad_c_det"] = full((), 0.05)
 
     # --- Transformer blocks ---
+    use_deltaloop = bool(getattr(cfg, "use_deltaloop", False))
+    r_ref = int(getattr(cfg, "loop_mup_r_ref", 0))
+    n_core = max(1, int(cfg.n_core_layers))
+    mup_scale = (1.0 / (r_ref * math.sqrt(2.0 * n_core))) if r_ref > 0 else None
+
     def init_block(prefix: str, is_core: bool) -> None:
         params[prefix + "attn_norm.weight"] = ones((dim,))
         params[prefix + "attn.qkv_proj.weight"] = normal((q_dim + 2 * kv_dim, dim), std)
@@ -657,10 +894,23 @@ def _init_params_impl(cfg: ModelConfig, rng_key: jax.Array) -> dict[str, jax.Arr
         params[prefix + "ffn_norm.weight"] = ones((dim,))
         params[prefix + "ffn.gate_up_proj.weight"] = normal((2 * d_ff, dim), std)
         params[prefix + "ffn.down_proj.weight"] = normal((dim, d_ff), resid_std)
+        block_deltaloop = use_deltaloop and is_core
         if use_peri_ln:
             post_init = depth_factor if depth_scaled else 1.0
-            params[prefix + "post_attn_norm.weight"] = full((dim,), post_init)
+            if mup_scale is not None and is_core:
+                post_init = mup_scale
+            # DeltaLoop deletes core post_attn_norm ( Peri-LN would renormalize away
+            # the channel gate and Loop-muP scale); post_ffn_norm always present.
+            if not block_deltaloop:
+                params[prefix + "post_attn_norm.weight"] = full((dim,), post_init)
             params[prefix + "post_ffn_norm.weight"] = full((dim,), post_init)
+        if block_deltaloop:
+            init_s = mup_scale if mup_scale is not None else 1.0
+            params[prefix + "delta_erasure_logit"] = zeros((n_heads,))
+            params[prefix + "delta_gate_down.weight"] = normal((16, dim), std)
+            params[prefix + "delta_gate_up.weight"] = zeros((dim, 16))
+            params[prefix + "delta_gate_up.bias"] = zeros((dim,))
+            params[prefix + "delta_loop_scale"] = full((), init_s)
         if cfg.use_canon_ac and is_core:
             params[prefix + "canon_a.dw_conv.weight"] = zeros((dim, 1, 4))
             params[prefix + "canon_a.dw_conv.bias"] = zeros((dim,))
@@ -688,6 +938,15 @@ def _init_params_impl(cfg: ModelConfig, rng_key: jax.Array) -> dict[str, jax.Arr
             params["step_cond.step_proj.bias"] = zeros((dim,))
             params["step_cond.film_proj.weight"] = zeros((2 * cfg.n_core_layers * dim, d_feat))
             params["step_cond.film_proj.bias"] = zeros((2 * cfg.n_core_layers * dim,))
+        elif cfg.step_cond_type == "conformal_g2":
+            # Unified Conformal-G2 step conditioner (deletes PreludeGate & FourierFiLM).
+            if dim % 2 != 0:
+                raise ValueError(f"ConformalG2StepConditioner requires even dim, got {dim}")
+            params["step_cond.attn_delta"] = zeros((cfg.n_core_layers, 2))
+            params["step_cond.ffn_delta"] = zeros((cfg.n_core_layers, 2))
+            params["step_cond.rot_omega"] = zeros((dim // 2,))
+            params["step_cond.prelude_logit"] = full((2,), -2.0)
+            params["step_cond.decay_raw"] = zeros(())
         else:
             params["loop_step_emb.weight"] = normal((cfg.max_loops, dim), std)
             params["loop_attn_scales"] = ones((cfg.max_loops, cfg.n_core_layers, dim))
@@ -698,13 +957,36 @@ def _init_params_impl(cfg: ModelConfig, rng_key: jax.Array) -> dict[str, jax.Arr
             # has live non-zero gradients from step 0 (matching PyTorch model.py).
             params["v_res_lambdas"] = full((cfg.max_loops, cfg.n_core_layers), 0.05)
 
-        params["prelude_gate.h_norm.weight"] = ones((dim,))
-        params["prelude_gate.p_norm.weight"] = ones((dim,))
-        params["prelude_gate.gate_proj.weight"] = normal((dim, 2 * dim), std)
-        params["prelude_gate.gate_proj.bias"] = full((dim,), -1.0)
+        if cfg.step_cond_type != "conformal_g2":
+            params["prelude_gate.h_norm.weight"] = ones((dim,))
+            params["prelude_gate.p_norm.weight"] = ones((dim,))
+            params["prelude_gate.gate_proj.weight"] = normal((dim, 2 * dim), std)
+            params["prelude_gate.gate_proj.bias"] = full((dim,), -1.0)
 
     # --- Engram params ---
-    if cfg.use_engram:
+    engram_version = int(getattr(cfg, "engram_version", 2))
+    if cfg.use_engram and engram_version == 4:
+        # EngramTableV4 dual split + multi-site EngramPLESite (arXiv:2612.13575).
+        n_heads_total = len(cfg.engram_2gram_primes) + len(cfg.engram_3gram_primes)
+        total_hash_rows = sum(cfg.engram_2gram_primes) + sum(cfg.engram_3gram_primes)
+        d_head = cfg.engram_d_head
+        d_uni = cfg.engram_d_head
+        engram_dim = d_uni + n_heads_total * d_head
+
+        params["engram_table.engram_uni.weight"] = normal((cfg.vocab_size, d_uni), std)
+        params["engram_table.engram_hash.weight"] = normal((total_hash_rows, d_head), std)
+
+        def init_ple_site(prefix: str) -> None:
+            params[prefix + "h_norm.weight"] = ones((dim,))
+            params[prefix + "gate_proj.weight"] = normal((dim, dim), std)
+            params[prefix + "gate_proj.bias"] = full((dim,), -1.0)
+            params[prefix + "out_proj.weight"] = normal((dim, engram_dim), std)
+
+        init_ple_site("engram_post_prelude.")
+        if cfg.engram_in_core:
+            init_ple_site("engram_core_gate.")
+        init_ple_site("engram_pre_coda.")
+    elif cfg.use_engram:
         n_heads_2g = len(cfg.engram_2gram_primes)
         n_heads_3g = len(cfg.engram_3gram_primes)
         n_heads_total = n_heads_2g + n_heads_3g
@@ -830,10 +1112,17 @@ def forward_exits(
 
     Returns a dict with:
       - ``"exit_h_embs"``: list of ``(B, T, d_emb)`` arrays (one per supervised exit)
+      - ``"exit_q_embs"``: list of ``(B, T, d_emb)`` quad projections (None entries
+        when the Quad-RBF head is disabled)
       - ``"final_h_emb"``: ``(B, T, d_emb)``
+      - ``"final_q_emb"``: ``(B, T, d_emb)`` or None
       - ``"exit_weights"``: list of normalized float weights for ``exit_h_embs``
     """
     B, T = input_ids.shape
+    engram_version = int(getattr(cfg, "engram_version", 2))
+    use_conformal_g2 = cfg.is_looped and cfg.step_cond_type == "conformal_g2"
+    use_quad = bool(getattr(cfg, "use_quad_rbf_head", False))
+    ple_decay = float(getattr(cfg, "engram_loop_depth_decay", 0.35))
 
     # --- Plain (non-looped) transformer ---
     if not cfg.is_looped:
@@ -855,10 +1144,12 @@ def forward_exits(
             h = ffn_out
 
         h_final = h + residual
-        h_emb = _project_emb(params, cfg, h_final, compute_dtype)
+        h_emb, q_emb = _project_emb_and_quad(params, cfg, h_final, compute_dtype)
         return {
             "exit_h_embs": [h_emb],
+            "exit_q_embs": [q_emb],
             "final_h_emb": h_emb,
+            "final_q_emb": q_emb,
             "exit_weights": [1.0],
         }
 
@@ -884,9 +1175,14 @@ def forward_exits(
     if cfg.use_engram:
         if engram_indices is None:
             raise ValueError("engram_indices must be provided when cfg.use_engram=True")
-        engram = _lookup_engram(
-            params, cfg, engram_indices, engram_signs, engram_c0, rng_key, training, h.dtype
-        )
+        if engram_version == 4:
+            engram = _lookup_engram_v4(
+                params, cfg, input_ids, engram_indices, engram_signs, rng_key, training, h.dtype
+            )
+        else:
+            engram = _lookup_engram(
+                params, cfg, engram_indices, engram_signs, engram_c0, rng_key, training, h.dtype
+            )
 
     # --- Prelude ---
     residual = jnp.zeros_like(h)
@@ -903,8 +1199,15 @@ def forward_exits(
         else:
             h, residual = result
 
-    # --- Engram post-prelude gate ---
-    if cfg.use_engram and engram is not None and "engram_post_prelude.k_proj.weight" in params:
+    # --- Engram post-prelude injection ---
+    if cfg.use_engram and engram is not None and engram_version == 4:
+        pp_v = _ple_precompute_v(params, "engram_post_prelude.", engram, compute_dtype)
+        ple_out, h_base = _ple_forward_residual(
+            params, "engram_post_prelude.", cfg, h, residual, pp_v, loop_idx=None, loop_depth_decay=0.0
+        )
+        h = h_base + ple_out
+        residual = jnp.zeros_like(h)
+    elif cfg.use_engram and engram is not None and "engram_post_prelude.k_proj.weight" in params:
         pp_k_n, pp_v = _engram_precompute_kv(params, "engram_post_prelude.", cfg, engram, compute_dtype)
         conv_out, h_base = _engram_gate_forward(
             params, "engram_post_prelude.", cfg, h, residual, pp_k_n, pp_v,
@@ -917,23 +1220,41 @@ def forward_exits(
         residual = jnp.zeros_like(h)
 
     h_prelude = h
-    _, p_logit = _prelude_gate_precompute(params, cfg, h_prelude, compute_dtype)
+    p_logit = None
+    if not use_conformal_g2:
+        _, p_logit = _prelude_gate_precompute(params, cfg, h_prelude, compute_dtype)
 
+    # Engram core / pre-coda precompute.
     core_k_n = None
     core_v = None
-    if cfg.use_engram and engram is not None and "engram_core_gate.k_proj.weight" in params:
-        core_k_n, core_v = _engram_precompute_kv(params, "engram_core_gate.", cfg, engram, compute_dtype)
+    core_ple_v = None
+    pre_coda_ple_v = None
+    if cfg.use_engram and engram is not None:
+        if engram_version == 4:
+            if cfg.engram_in_core and "engram_core_gate.out_proj.weight" in params:
+                core_ple_v = _ple_precompute_v(params, "engram_core_gate.", engram, compute_dtype)
+            if "engram_pre_coda.out_proj.weight" in params:
+                pre_coda_ple_v = _ple_precompute_v(params, "engram_pre_coda.", engram, compute_dtype)
+        elif "engram_core_gate.k_proj.weight" in params:
+            core_k_n, core_v = _engram_precompute_kv(params, "engram_core_gate.", cfg, engram, compute_dtype)
 
     exit_weights_list = _get_exit_weights(cfg, R)
     core_inject_idx = cfg.engram_core_layer_idx
 
     exit_h_embs: list[jax.Array] = []
+    exit_q_embs: list[Optional[jax.Array]] = []
     exit_weights_out: list[float] = []
     final_h_emb = None
+    final_q_emb = None
 
     for r in range(R):
         # --- Step conditioning ---
-        if cfg.step_cond_type == "fourier_film":
+        if use_conformal_g2:
+            r_attn_scales, r_ffn_scales = _conformal_g2_get_scales(params, cfg, r)
+            h_cur = h + residual
+            h = _conformal_g2_blend_prelude(params, cfg, h_cur, h_prelude, r)
+            residual = jnp.zeros_like(h)
+        elif cfg.step_cond_type == "fourier_film":
             step_vec, r_attn_scales, r_ffn_scales = _fourier_step_cond(params, cfg, r, h.dtype)
         else:
             r_idx = min(r, max_trained - 1, cfg.max_loops - 1)
@@ -941,15 +1262,16 @@ def forward_exits(
             r_attn_scales = params["loop_attn_scales"][r_idx]  # (n_core, dim)
             r_ffn_scales = params["loop_ffn_scales"][r_idx]
 
-        # --- Prelude gate injection ---
-        if skip_gate_r0 and r == 0:
-            h = h + residual + step_vec
-            residual = jnp.zeros_like(h)
-        else:
-            h = _prelude_gate_forward(
-                params, cfg, h + step_vec, h_prelude, p_logit, residual, compute_dtype
-            )
-            residual = jnp.zeros_like(h)
+        # --- Prelude gate injection (skipped under conformal_g2) ---
+        if not use_conformal_g2:
+            if skip_gate_r0 and r == 0:
+                h = h + residual + step_vec
+                residual = jnp.zeros_like(h)
+            else:
+                h = _prelude_gate_forward(
+                    params, cfg, h + step_vec, h_prelude, p_logit, residual, compute_dtype
+                )
+                residual = jnp.zeros_like(h)
 
         # --- Core loop ---
         r_v_idx = min(r, max_trained - 1, cfg.max_loops - 1)
@@ -975,22 +1297,33 @@ def forward_exits(
                     v_residual=v_res, v_res_lambda=v_lam,
                     eot_mask=eot_mask, is_core=True, use_splash_attn=use_splash_attn,
                 )
-                if (
-                    core_k_n is not None
-                    and l_idx == core_inject_idx
-                ):
-                    conv_out, h_base = _engram_gate_forward(
-                        params, "engram_core_gate.", cfg, hl, rl, core_k_n, core_v,
-                        eot_mask, loop_idx=r, max_trained_loops=max_trained,
-                    )
-                    hl = conv_out
-                    rl = h_base
+                if l_idx == core_inject_idx:
+                    if core_ple_v is not None:
+                        ple_out, h_base = _ple_forward_residual(
+                            params, "engram_core_gate.", cfg, hl, rl, core_ple_v,
+                            loop_idx=r, loop_depth_decay=ple_decay,
+                        )
+                        hl = h_base + ple_out
+                        rl = jnp.zeros_like(hl)
+                    elif core_k_n is not None:
+                        conv_out, h_base = _engram_gate_forward(
+                            params, "engram_core_gate.", cfg, hl, rl, core_k_n, core_v,
+                            eot_mask, loop_idx=r, max_trained_loops=max_trained,
+                        )
+                        hl = conv_out
+                        rl = h_base
             return hl, rl
 
         if remat_core and training:
             h, residual = jax.checkpoint(_run_core_loop)(h, residual)
         else:
             h, residual = _run_core_loop(h, residual)
+
+        # --- Conformal-G2 loop-exit rotation ---
+        if use_conformal_g2:
+            h_post = h + residual
+            h = _conformal_g2_apply_exit_rotation(params, h_post, r)
+            residual = jnp.zeros_like(h)
 
         # --- Exit handling ---
         is_last = r == R - 1
@@ -1004,8 +1337,16 @@ def forward_exits(
             raise ValueError(f"Unknown deep_supervision mode: {deep_supervision!r}")
 
         if want_exit:
-            # Run coda for this exit (skip intermediate coda when coda_free_intermediate_exits=True).
             h_exit, res_exit = h, residual
+            # Engram v4 pre-coda PLE site (before coda, at every supervised exit).
+            if pre_coda_ple_v is not None:
+                ple_out, h_base = _ple_forward_residual(
+                    params, "engram_pre_coda.", cfg, h_exit, res_exit, pre_coda_ple_v,
+                    loop_idx=r, loop_depth_decay=ple_decay,
+                )
+                h_exit = h_base + ple_out
+                res_exit = jnp.zeros_like(h_exit)
+            # Run coda for this exit (skip intermediate coda when coda_free_intermediate_exits=True).
             if not (getattr(cfg, "coda_free_intermediate_exits", False) and not is_last):
                 for l_idx in range(cfg.n_coda_layers):
                     prefix = f"coda.{l_idx}."
@@ -1013,11 +1354,13 @@ def forward_exits(
                         params, prefix, cfg, h_exit, res_exit, cos, sin, compute_dtype,
                         is_core=False, use_splash_attn=use_splash_attn,
                     )
-            h_emb_r = _project_emb(params, cfg, h_exit + res_exit, compute_dtype)
+            h_emb_r, q_emb_r = _project_emb_and_quad(params, cfg, h_exit + res_exit, compute_dtype)
             exit_h_embs.append(h_emb_r)
+            exit_q_embs.append(q_emb_r)
             exit_weights_out.append(w_r)
             if is_last:
                 final_h_emb = h_emb_r
+                final_q_emb = q_emb_r
 
     if final_h_emb is None:
         # Should not happen for valid deep_supervision modes, but guard anyway.
@@ -1028,13 +1371,16 @@ def forward_exits(
                 params, prefix, cfg, h_exit, res_exit, cos, sin, compute_dtype,
                 is_core=False, use_splash_attn=use_splash_attn,
             )
-        final_h_emb = _project_emb(params, cfg, h_exit + res_exit, compute_dtype)
+        final_h_emb, final_q_emb = _project_emb_and_quad(params, cfg, h_exit + res_exit, compute_dtype)
         exit_h_embs = [final_h_emb]
+        exit_q_embs = [final_q_emb]
         exit_weights_out = [1.0]
 
     return {
         "exit_h_embs": exit_h_embs,
+        "exit_q_embs": exit_q_embs,
         "final_h_emb": final_h_emb,
+        "final_q_emb": final_q_emb,
         "exit_weights": exit_weights_out,
     }
 
@@ -1044,13 +1390,23 @@ def project_logits(
     cfg: ModelConfig,
     h_emb: jax.Array,
     compute_dtype: jnp.dtype = jnp.float32,
+    q_emb: Optional[jax.Array] = None,
 ) -> jax.Array:
     """Project ``(B, T, d_emb)`` embeddings to ``(B, T, V)`` logits (tied embeddings).
+
+    With the Quad-RBF head enabled and ``q_emb`` given, adds the Signed Hermite-2
+    term ``c_det * <q_emb, w_v^2 - mean_over_vocab(w^2)>`` (matching
+    ``_project_logits_from_emb`` in model.py).
 
     For parity tests / small evals only — never materialize this during training.
     """
     bias = params.get("vocab_bias")
-    return _linear(h_emb, params["tok_emb.weight"], bias, compute_dtype)
+    logits = _linear(h_emb, params["tok_emb.weight"], bias, compute_dtype)
+    if q_emb is not None and "quad_c_det" in params:
+        w_h2 = _quad_rbf_w_h2(params["tok_emb.weight"], q_emb.dtype)
+        c_det = params["quad_c_det"].astype(logits.dtype)
+        logits = logits + c_det * _linear(q_emb, w_h2, None, compute_dtype)
+    return logits
 
 
 def forward_logits(
@@ -1075,5 +1431,5 @@ def forward_logits(
         use_splash_attn=use_splash_attn,
     )
     final_h = exits["final_h_emb"]
-    logits = project_logits(params, cfg, final_h, compute_dtype)
+    logits = project_logits(params, cfg, final_h, compute_dtype, q_emb=exits.get("final_q_emb"))
     return logits, final_h

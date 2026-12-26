@@ -134,20 +134,24 @@ def _is_no_decay_embedding_or_bias(name: str) -> bool:
         name.startswith("tok_emb.")
         or name.startswith("emb_proj_in.")
         or name.startswith("emb_proj_out.")
+        or name.startswith("emb_proj_quad.")
+        or "quad_c_det" in name
         or "vocab_bias" in name
         or "lm_head_bias" in name
     )
 
 
 def _is_no_decay_gate_or_cond(name: str) -> bool:
-    """Zero-init step/FiLM projections and attention output gates must use AdamW with weight_decay=0.0."""
+    """Zero-init step/FiLM/conformal projections and attention/DeltaLoop gates must use AdamW with wd=0.0."""
     name = _strip_orig_mod(name)
     return (
-        name.startswith("step_cond.step_proj.")
-        or name.startswith("step_cond.film_proj.")
+        name.startswith("step_cond.")
         or ".attn.gate_proj." in name
         or name.startswith("attn.gate_proj.")
         or name.endswith(".attn.gate_proj")
+        or ".delta_gate_" in name
+        or ".delta_erasure_logit" in name
+        or ".delta_loop_scale" in name
     )
 
 
@@ -516,6 +520,76 @@ def _make_muon_transform(
 
 
 # ---------------------------------------------------------------------------
+# Row-sparse Lazy Lion (BF16 single-momentum, zero-sync) Optax transform
+# ---------------------------------------------------------------------------
+
+
+class _LazyLionState(NamedTuple):
+    count: jax.Array
+    exp_avg: dict[str, jax.Array]  # BF16 momentum buffers
+
+
+def _make_lazy_lion_transform(
+    *,
+    lr_schedule: Any,
+    beta1: float,
+    beta2: float,
+    weight_decay: float,
+    member_names: tuple[str, ...],
+) -> optax.GradientTransformation:
+    """Zero-sync BF16 Row-Sparse Lazy Lion for Engram tables (arXiv:2612.13575).
+
+    Exact port of ``optim.py::row_sparse_lazy_lion_step_param``:
+
+        active = (g != 0).any(dim=-1, keepdim=True)     # branchless row mask
+        c_t    = m * beta1 + (1 - beta1) * g
+        upd    = sign(c_t) (+ weight_decay * p when wd != 0)
+        p_new  = where(active, p - lr * upd, p)
+        m_new  = where(active, m * beta2 + (1 - beta2) * g, m)   # BF16 state
+
+    Single BF16 momentum buffer (no `v`) -> -75% optimizer VRAM vs FP32 AdamW.
+    """
+    member_names = tuple(member_names)
+    beta1 = float(beta1)
+    beta2 = float(beta2)
+    weight_decay = float(weight_decay)
+
+    def init_fn(params: dict[str, jax.Array]) -> _LazyLionState:
+        return _LazyLionState(
+            count=jnp.zeros([], jnp.int32),
+            exp_avg={k: jnp.zeros_like(params[k], dtype=jnp.bfloat16) for k in member_names},
+        )
+
+    def update_fn(
+        updates: dict[str, jax.Array],
+        state: _LazyLionState,
+        params: Optional[dict[str, jax.Array]] = None,
+    ) -> tuple[dict[str, jax.Array], _LazyLionState]:
+        lr_t = lr_schedule(state.count) if callable(lr_schedule) else lr_schedule
+        if params is None and weight_decay != 0.0:
+            raise ValueError("Lazy Lion update requires `params` when weight_decay != 0.")
+        new_updates: dict[str, jax.Array] = {}
+        new_exp_avg: dict[str, jax.Array] = {}
+        for k in member_names:
+            g = updates[k].astype(jnp.float32)
+            p = params[k].astype(jnp.float32)
+            m = state.exp_avg[k].astype(jnp.float32)
+            active = jnp.any(g != 0.0, axis=-1, keepdims=True)
+            c_t = m * beta1 + (1.0 - beta1) * g
+            upd = jnp.sign(c_t)
+            if weight_decay != 0.0:
+                upd = upd + weight_decay * p
+            p_new = jnp.where(active, p - lr_t * upd, p)
+            m_new = jnp.where(active, m * beta2 + (1.0 - beta2) * g, m)
+            # Optax applies updates as p + update; emit the delta.
+            new_updates[k] = (p_new - p).astype(params[k].dtype)
+            new_exp_avg[k] = m_new.astype(jnp.bfloat16)
+        return new_updates, _LazyLionState(count=state.count + 1, exp_avg=new_exp_avg)
+
+    return optax.GradientTransformation(init_fn, update_fn)
+
+
+# ---------------------------------------------------------------------------
 # Grouped transform: dispatch a flat dict[str, Array] to per-group inner txs
 # ---------------------------------------------------------------------------
 
@@ -625,6 +699,7 @@ def build_optimizer(
     grad_clip_norm: float = 0.0,
     lr_schedule_fn: Optional[Callable[[Any], Any]] = None,
     per_group_grad_clip: bool = True,
+    engram_lazy_lion: bool = False,
 ) -> tuple[optax.GradientTransformation, dict[str, str]]:
     """Build the JAX/Optax equivalent of `optim.py::build_optimizer`.
 
@@ -685,7 +760,18 @@ def build_optimizer(
 
     inner_txs: dict[str, optax.GradientTransformation] = {}
     if "engram_tables" in group_members:
-        inner_txs["engram_tables"] = adamw_tx(lr * float(engram_lr_mult), engram_weight_decay)
+        if engram_lazy_lion:
+            # BF16 row-sparse Lazy Lion (arXiv:2612.13575): betas from the group
+            # (beta1, beta2) exactly like the PyTorch MuonAdamW lazy_lion dispatch.
+            inner_txs["engram_tables"] = _make_lazy_lion_transform(
+                lr_schedule=group_lr(lr * float(engram_lr_mult)),
+                beta1=b1,
+                beta2=b2,
+                weight_decay=float(engram_weight_decay),
+                member_names=group_members["engram_tables"],
+            )
+        else:
+            inner_txs["engram_tables"] = adamw_tx(lr * float(engram_lr_mult), engram_weight_decay)
     if opt_name == "muon":
         if "adamw_no_decay" in group_members:
             inner_txs["adamw_no_decay"] = adamw_tx(lr, 0.0)

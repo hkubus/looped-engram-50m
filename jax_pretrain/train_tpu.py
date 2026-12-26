@@ -456,6 +456,8 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--muon-wd", type=float, default=0.03)
     p.add_argument("--engram-lr-mult", type=float, default=5.0)
     p.add_argument("--engram-wd", type=float, default=0.0)
+    p.add_argument("--engram-lazy-lion", action="store_true",
+                   help="BF16 row-sparse Lazy Lion for Engram tables (arXiv:2612.13575, -75%% opt VRAM)")
     p.add_argument("--beta1", type=float, default=0.9)
     p.add_argument("--beta2", type=float, default=0.95)
     p.add_argument("--eps", type=float, default=1e-8)
@@ -689,6 +691,7 @@ def main(argv: Optional[list[str]] = None) -> int:
             ns_steps=args.ns_steps,
             grad_clip_norm=args.grad_clip,
             lr_schedule_fn=lr_schedule_fn,
+            engram_lazy_lion=bool(getattr(args, "engram_lazy_lion", False)),
         )
         opt_state = saved_opt_state if saved_opt_state is not None else tx.init(params)
 

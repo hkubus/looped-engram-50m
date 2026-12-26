@@ -81,6 +81,32 @@ _U64_POS_MASK = np.uint64(_INT64_POS_MASK)
 _U64_SPLITMIX_C1 = np.uint64(_SPLITMIX_C1)
 _U64_SPLITMIX_C2 = np.uint64(_SPLITMIX_C2)
 
+# EngramTableV4 (engram.py) constants. v4 uses SIGNED int64 arithmetic shifts in
+# `_splitmix64_mix_int64` (a quirk vs standard SplitMix64, which uses logical
+# shifts on uint64): for negative intermediate values the two differ, so the v4
+# path must replicate signed int64 semantics exactly (np.int64 arithmetic shifts
+# + two's-complement wraparound multiplication, warnings suppressed).
+_V4_SPLITMIX_C1 = np.int64(-4658895280553007687)   # 0xBF58476D1CE4E5B9 as signed int64
+_V4_SPLITMIX_C2 = np.int64(-7723592293110705685)   # 0x94D049BB133111EB as signed int64
+_V4_SIGN_XOR = np.int64(0x517CC1B727220A95)         # post-SplitMix64 sign-domain separator
+_V4_POS_MASK = np.int64(0x7FFFFFFFFFFFFFFF)
+
+
+def _splitmix64_mix_int64_v4(x: np.ndarray) -> np.ndarray:
+    """Exact port of ``engram.py::_splitmix64_mix_int64`` (EngramTableV4).
+
+    Signed int64 wraparound multiplication with ARITHMETIC right shifts (matching
+    PyTorch int64 semantics; differs from standard SplitMix64's logical shifts
+    whenever an intermediate value is negative). NumPy int64 multiply wraps
+    identically but warns, so warnings are suppressed locally.
+    """
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", RuntimeWarning)
+        z = (x ^ (x >> 30)) * _V4_SPLITMIX_C1
+        z = (z ^ (z >> 27)) * _V4_SPLITMIX_C2
+        z = z ^ (z >> 31)
+    return z
+
 
 # ---------------------------------------------------------------------------
 # Public API
@@ -288,6 +314,7 @@ class EngramCPUHasher:
         self.cfg = cfg
         self.vocab_size = cfg.vocab_size
         self.eot_token_id = cfg.eot_token_id
+        self.engram_version = int(getattr(cfg, "engram_version", 2))
         self.use_splitmix64 = bool(cfg.engram_splitmix64)
         self.use_count_sketch = bool(cfg.engram_count_sketch)
         self.engram_1gram = bool(cfg.engram_1gram)
@@ -315,7 +342,9 @@ class EngramCPUHasher:
             )
         self.canon_table = canon_table
 
-        # Precompute multiplier arrays (uint64) matching EngramTable.__init__ exactly.
+        # Precompute multiplier arrays matching the table __init__ exactly.
+        # v1/v2 store them as uint64 (masked to 63 bits); v4 stores them as signed
+        # int64 (same positive values, but products wrap in signed int64).
         m_c2 = [0] * self.n_heads_2gram + [
             _HASH_M1[(idx + 4) % len(_HASH_M1)] for idx in range(self.n_heads_3gram)
         ]
@@ -329,9 +358,14 @@ class EngramCPUHasher:
         ] + [
             _HASH_M3[idx % len(_HASH_M3)] for idx in range(self.n_heads_3gram)
         ]
-        self._m_c2 = np.array(m_c2, dtype=np.uint64)
-        self._m_c1 = np.array(m_c1, dtype=np.uint64)
-        self._m_c0 = np.array(m_c0, dtype=np.uint64)
+        if self.engram_version == 4:
+            self._m_c2 = np.array(m_c2, dtype=np.int64)
+            self._m_c1 = np.array(m_c1, dtype=np.int64)
+            self._m_c0 = np.array(m_c0, dtype=np.int64)
+        else:
+            self._m_c2 = np.array(m_c2, dtype=np.uint64)
+            self._m_c1 = np.array(m_c1, dtype=np.uint64)
+            self._m_c0 = np.array(m_c0, dtype=np.uint64)
 
         # Prime moduli and concatenated row offsets.
         offsets: list[int] = []
@@ -339,8 +373,12 @@ class EngramCPUHasher:
         for p in self.all_primes:
             offsets.append(running)
             running += p
-        self._primes = np.array(self.all_primes, dtype=np.uint64)
-        self._offsets = np.array(offsets, dtype=np.uint64)
+        if self.engram_version == 4:
+            self._primes = np.array(self.all_primes, dtype=np.int64)
+            self._offsets = np.array(offsets, dtype=np.int64)
+        else:
+            self._primes = np.array(self.all_primes, dtype=np.uint64)
+            self._offsets = np.array(offsets, dtype=np.uint64)
 
     def _canonicalize(self, input_ids: np.ndarray) -> np.ndarray:
         """Map token IDs to canonical IDs via the canon table. Returns int64 (B, T)."""
@@ -384,6 +422,35 @@ class EngramCPUHasher:
                 eot_m2[:, 2:] = is_eot[:, :-2]
             c1[eot_m1] = 0
             c2[eot_m1 | eot_m2] = 0
+
+        # --- Multi-head hash ---
+        if self.engram_version == 4:
+            # EngramTableV4: signed int64 wraparound products + XOR (NO pos-mask),
+            # then the signed-shift SplitMix64 finalizer (always applied in v4),
+            # h_pos = h_mixed & 0x7FFF..., indices = h_pos % primes + offsets,
+            # and independent post-SplitMix64 bit-62 Count-Sketch signs.
+            with warnings.catch_warnings():
+                warnings.simplefilter("ignore", RuntimeWarning)
+                h_raw = (
+                    (c2[:, :, None] * self._m_c2[None, None, :])
+                    ^ (c1[:, :, None] * self._m_c1[None, None, :])
+                    ^ (c0[:, :, None] * self._m_c0[None, None, :])
+                )
+            h_mixed = _splitmix64_mix_int64_v4(h_raw)
+            h_pos = h_mixed & _V4_POS_MASK
+            indices = (
+                np.mod(h_pos, self._primes[None, None, :]) + self._offsets[None, None, :]
+            ).astype(np.int32)
+
+            signs: Optional[np.ndarray] = None
+            if self.use_count_sketch:
+                h_sign = _splitmix64_mix_int64_v4(h_mixed ^ _V4_SIGN_XOR)
+                top_bit = ((h_sign >> 62) & 1).astype(np.int8)
+                signs = (np.int8(1) - np.int8(2) * top_bit).astype(np.int8)
+
+            # v4 gathers the RAW unigram table from input_ids directly (handled in
+            # the model), so no canonical 1-gram ids are emitted.
+            return EngramBatch(indices=indices, signs=signs, c0=None)
 
         # --- Multi-head hash: uint64 wraparound arithmetic (bit-identical to int64) ---
         c0_u64 = c0.astype(np.uint64)
