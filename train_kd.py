@@ -1779,22 +1779,37 @@ def train_kd(
                     if want_all_exits:
                         h_exits = out.exit_hiddens
                         assert h_exits is not None and len(h_exits) >= 1
+                        q_exits = out.exit_quad_hiddens
                     else:
                         assert out.final_hidden is not None
                         h_exits = [out.final_hidden]
+                        q_exits = [out.final_quad_hidden] if out.final_quad_hidden is not None else None
+
+                    # Quad-RBF head: pass quad embeddings + shared w2/c_det to the KD loss
+                    # so the student logits include c_det * <q, w_v^2 - mean(w^2)>.
+                    student_quad_w2 = None
+                    student_quad_c = None
+                    if q_exits is not None and len(q_exits) == len(h_exits):
+                        student_quad_c = getattr(raw_student, "quad_c_det", None)
+                        if student_quad_c is not None:
+                            student_quad_w2 = raw_student._quad_weight_h2(h_exits[0].dtype)
+                    else:
+                        q_exits = None
 
                     if args.final_exit_only or len(h_exits) == 1:
                         exits_to_use = [h_exits[-1]]
+                        q_to_use = [q_exits[-1]] if q_exits is not None else [None]
                         weights = [1.0]
                     else:
                         exits_to_use = h_exits
+                        q_to_use = q_exits if q_exits is not None else [None] * len(h_exits)
                         weights = raw_student._get_exit_weights(len(h_exits))
 
                     step_total_scaled = None
                     step_kl = torch.zeros((), dtype=torch.float32, device=device)
                     step_ce = torch.zeros((), dtype=torch.float32, device=device)
                     final_ce_for_margin: Optional[torch.Tensor] = None
-                    for idx_e, (h_emb_r, w_r) in enumerate(zip(exits_to_use, weights)):
+                    for idx_e, (h_emb_r, q_emb_r, w_r) in enumerate(zip(exits_to_use, q_to_use, weights)):
                         tot_r, kl_r, ce_r = chunked_topk_kd_loss(
                             h_emb_r,
                             raw_student.tok_emb.weight,
@@ -1811,6 +1826,9 @@ def train_kd(
                             skew_alpha=skew_alpha,
                             backend=kd_backend,
                             bias=student_vocab_bias,
+                            quad_emb=q_emb_r,
+                            weight_h2=student_quad_w2,
+                            c_det=student_quad_c,
                         )
                         if idx_e == len(exits_to_use) - 1:
                             final_ce_for_margin = ce_r

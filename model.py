@@ -22,7 +22,12 @@ from torch.utils.checkpoint import checkpoint
 from config import ModelConfig, get_preset_config
 from engram import EngramGate, EngramPLESite, EngramTable, EngramTableV4
 from fused_ops import fused_add_rms_norm, fused_qkv_qk_norm_rope, fused_swiglu
-from losses import chunked_linear_cross_entropy, dual_linear_cross_entropy
+from losses import (
+    chunked_linear_cross_entropy,
+    chunked_quad_rbf_cross_entropy,
+    dual_linear_cross_entropy,
+    quad_rbf_weight_h2,
+)
 from tokenizer_utils import build_canonicalization_table
 
 
@@ -144,8 +149,10 @@ class ModelOutput:
     final_loss: Optional[torch.Tensor] = None
     exit_losses: Optional[list[torch.Tensor]] = None
     exit_hiddens: Optional[list[torch.Tensor]] = None
+    exit_quad_hiddens: Optional[list[torch.Tensor]] = None
     core_states: Optional[list[torch.Tensor]] = None
     final_hidden: Optional[torch.Tensor] = None
+    final_quad_hidden: Optional[torch.Tensor] = None
     loopcd_early_hidden: Optional[torch.Tensor] = None
     past_key_values: Optional[LoopedKVCache] = None
 
@@ -1304,7 +1311,12 @@ class TransformerBlock(nn.Module):
         if self.use_olt:
             attn_out = olt_tangential_project(attn_out, res)
 
-        if self.use_fused_ops and not self.use_olt:
+        if self.use_fused_ops:
+            # OLT is applied to attn_out BEFORE the residual add (it only depends on
+            # attn_out and the incoming res), so the fused add+RMSNorm still applies
+            # and the second OLT projection uses the fused op's `res` output.
+            # This keeps v4 (use_olt=True) on the same fused path as v15 instead of
+            # falling back to a separate materialized `res + attn_out` + unfused norm.
             ffn_in, res = fused_add_rms_norm(
                 attn_out,
                 res,
@@ -1324,6 +1336,8 @@ class TransformerBlock(nn.Module):
                 ffn_out = self.ffn(ffn_in)
             if self.post_ffn_norm is not None:
                 ffn_out = self.post_ffn_norm(ffn_out)
+            if self.use_olt:
+                ffn_out = olt_tangential_project(ffn_out, res)
             if return_v:
                 assert v_out is not None
                 return ffn_out, res, v_out
@@ -1570,12 +1584,36 @@ class BaseFactorizedLM(nn.Module):
         logits = F.linear(h_emb, w, bias)
         if self.use_quad_rbf_head and q_emb is not None and self.quad_c_det is not None:
             # Signed Hermite-2 Quad-RBF: z_v += c_det * <q, w_v^2 - mean(w^2)>
-            w_f = w.float()
-            w_sq = w_f * w_f
-            w_h2 = (w_sq - w_sq.mean(dim=0, keepdim=True)).to(dtype=q_emb.dtype)
+            w_h2 = self._quad_weight_h2(q_emb.dtype)
             c_det = self.quad_c_det.to(dtype=logits.dtype)
             logits = logits + c_det * F.linear(q_emb, w_h2)
         return logits
+
+    def _quad_weight_h2(self, out_dtype: torch.dtype) -> torch.Tensor:
+        """Cached Hermite-2 quad weight `w^2 - mean(w^2)` (invalidated when W changes).
+
+        Computing `W^2` for V=248,320 x D=64 in fp32 every call costs a full [V, D]
+        read + square + mean-reduce + cast per exit per step; caching the result keyed
+        on the weight's `_version` removes that overhead while staying correct under
+        optimizer updates (in-place ops bump `_version`). Under torch.compile the cache
+        is bypassed (tensor._version is not traceable) and W2 is recomputed, which
+        compile then fuses into the graph.
+        """
+        w = self.tok_emb.weight
+        if not torch.compiler.is_compiling():
+            cache = getattr(self, "_quad_w_h2_cache", None)
+            if (
+                cache is not None
+                and cache[0] == w._version
+                and cache[1] == w.dtype
+                and cache[2] == out_dtype
+                and cache[3].device == w.device
+            ):
+                return cache[3]
+        w_h2 = quad_rbf_weight_h2(w, out_dtype)
+        if not torch.compiler.is_compiling():
+            self._quad_w_h2_cache = (w._version, w.dtype, out_dtype, w_h2)
+        return w_h2
 
     def _chunked_quad_rbf_ce(
         self,
@@ -1585,37 +1623,33 @@ class BaseFactorizedLM(nn.Module):
         chunk_size: Optional[int] = None,
         z_loss_weight: float = 0.0,
     ) -> torch.Tensor:
-        """Memory-safe chunked CE for Signed Hermite-2 Quad-RBF (never materializes full [N, V])."""
+        """Memory-safe fused/chunked CE for Signed Hermite-2 Quad-RBF (never materializes full [N, V]).
+
+        Dispatches to the Triton fused quad-RBF CE kernel on CUDA (streams W and W2
+        once per pass, O(1) extra HBM) or to the chunked-with-recompute autograd
+        function elsewhere; peak activation memory scales with ce_chunk_size * V.
+        """
         cs = self.cfg.ce_chunk_size if chunk_size is None else int(chunk_size)
-        flat_h = h_emb.reshape(-1, h_emb.shape[-1])
-        flat_q = q_emb.reshape(-1, q_emb.shape[-1])
-        flat_t = targets.reshape(-1)
-        n_tok = flat_h.shape[0]
-        w = self.tok_emb.weight
-        w_f = w.float()
-        w_sq = w_f * w_f
-        w_h2 = (w_sq - w_sq.mean(dim=0, keepdim=True)).to(dtype=flat_q.dtype)
-        b = self.vocab_bias
-        if b is not None and b.dtype != flat_h.dtype:
-            b = b.to(dtype=flat_h.dtype)
-        c_det = self.quad_c_det.float() if self.quad_c_det is not None else 0.05
-        loss_sum = torch.zeros((), dtype=torch.float32, device=flat_h.device)
-        for start in range(0, n_tok, cs):
-            end = min(start + cs, n_tok)
-            logits_c = (
-                F.linear(flat_h[start:end], w, b).float()
-                + c_det * F.linear(flat_q[start:end], w_h2).float()
-            )
-            t_c = flat_t[start:end]
-            loss_sum = loss_sum + F.cross_entropy(logits_c, t_c, ignore_index=-100, reduction="sum")
-            if z_loss_weight > 0.0:
-                valid = (t_c != -100).float()
-                lse = torch.logsumexp(logits_c, dim=-1)
-                loss_sum = loss_sum + float(z_loss_weight) * ((lse * lse) * valid).sum()
-        valid_count = (flat_t != -100).sum().clamp(min=1).to(dtype=torch.float32)
-        return loss_sum / valid_count
+        c_det = self.quad_c_det if self.quad_c_det is not None else 0.05
+        return chunked_quad_rbf_cross_entropy(
+            h_emb,
+            q_emb,
+            self.tok_emb.weight,
+            targets,
+            weight_h2=self._quad_weight_h2(q_emb.dtype),
+            c_det=c_det,
+            chunk_size=cs,
+            backend=getattr(self.cfg, "ce_backend", "auto"),
+            bias=self.vocab_bias,
+            z_loss_weight=float(z_loss_weight),
+        )
 
     def project_logits(self, h: torch.Tensor) -> torch.Tensor:
+        if self.use_quad_rbf_head and self.emb_proj_quad is not None:
+            normed = self.final_norm(h)
+            h_emb = self.emb_proj_out(normed)
+            q_emb = self.emb_proj_quad(normed)
+            return self._project_logits_from_emb(h_emb, q_emb)
         return self._project_logits_from_emb(self.project_emb(h))
 
     def _chunked_ce_with_bias(
@@ -1841,13 +1875,21 @@ class PlainTransformer(BaseFactorizedLM):
                 and (not return_final_hidden)
             )
 
-        h_emb = self.project_emb_residual(h, residual)
-        logits = self._project_logits_from_emb(h_emb) if return_logits else None
+        h_emb, q_emb = self.project_emb_and_quad(h, residual)
+        logits = self._project_logits_from_emb(h_emb, q_emb) if return_logits else None
         if targets is not None:
             if logits is not None:
                 loss = self._ce_loss(
                     logits,
                     targets,
+                    z_loss_weight=float(getattr(self.cfg, "z_loss_weight", 0.0)),
+                )
+            elif self.use_quad_rbf_head and q_emb is not None:
+                loss = self._chunked_quad_rbf_ce(
+                    h_emb,
+                    q_emb,
+                    targets,
+                    chunk_size=self.cfg.ce_chunk_size,
                     z_loss_weight=float(getattr(self.cfg, "z_loss_weight", 0.0)),
                 )
             else:
@@ -2290,9 +2332,11 @@ class LoopedTransformer(BaseFactorizedLM):
         final_loss: Optional[torch.Tensor] = None
         exit_losses: list[torch.Tensor] = []
         exit_hiddens: list[torch.Tensor] = []
+        exit_quad_hiddens: list[torch.Tensor] = []
         core_states: list[torch.Tensor] = []
         final_logits: Optional[torch.Tensor] = None
         final_hidden: Optional[torch.Tensor] = None
+        final_quad_hidden: Optional[torch.Tensor] = None
         loopcd_early_state: Optional[torch.Tensor] = None
         loopcd_early_hidden: Optional[torch.Tensor] = None
         loopcd_early_quad: Optional[torch.Tensor] = None
@@ -2538,11 +2582,14 @@ class LoopedTransformer(BaseFactorizedLM):
                     h_emb_r, q_emb_r = self.project_emb_and_quad(h_exit, res_exit)
                     if is_last and return_final_hidden:
                         final_hidden = h_emb_r
+                        final_quad_hidden = q_emb_r
                     if need_loopcd_early:
                         loopcd_early_hidden = h_emb_r
                         loopcd_early_quad = q_emb_r
                     if return_exit_hiddens:
                         exit_hiddens.append(h_emb_r)
+                        if q_emb_r is not None:
+                            exit_quad_hiddens.append(q_emb_r)
                     if want_loss:
                         assert w_r is not None
                         if is_last and return_logits:
@@ -2688,8 +2735,14 @@ class LoopedTransformer(BaseFactorizedLM):
             final_loss=final_loss,
             exit_losses=exit_losses if targets is not None else None,
             exit_hiddens=exit_hiddens if return_exit_hiddens else None,
+            exit_quad_hiddens=(
+                exit_quad_hiddens
+                if (return_exit_hiddens and len(exit_quad_hiddens) == len(exit_hiddens))
+                else None
+            ),
             core_states=core_states if return_core_states else None,
             final_hidden=final_hidden,
+            final_quad_hidden=final_quad_hidden,
             loopcd_early_hidden=(
                 loopcd_early_hidden
                 if (loopcd_active and loopcd_mode == "logits" and return_final_hidden)
