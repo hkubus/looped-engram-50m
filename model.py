@@ -317,7 +317,7 @@ class ConformalG2StepConditioner(nn.Module):
         g_vec = torch.cat(
             [g[0:1].expand(self.half_dim), g[1:2].expand(self.half_dim)], dim=0
         ).to(dtype=h.dtype)
-        return torch.lerp(h, h_prelude, g_vec)
+        return _lerp_fp32(h, h_prelude, g_vec)
 
     def apply_exit_rotation(self, h: torch.Tensor, loop_idx: int) -> torch.Tensor:
         """Apply strictly orthogonal planar Givens rotation Q(r) at loop exit."""
@@ -333,28 +333,45 @@ class ConformalG2StepConditioner(nn.Module):
         return torch.stack((y0, y1), dim=-1).flatten(-2).to(dtype=h.dtype)
 
 
+def _lerp_fp32(a: torch.Tensor, b: torch.Tensor, w: torch.Tensor) -> torch.Tensor:
+    """torch.lerp with all args promoted to fp32 (PyTorch >= 2.14 strict dtype checking).
+
+    Under autocast, ``h_prelude`` may stay fp32 while ``h_in``/``g`` are bf16; pre-2.14
+    torch.lerp silently promoted, 2.14+ raises. Computing in fp32 and casting back to
+    ``a.dtype`` preserves exact pre-2.14 semantics and matches eager vs compiled.
+    """
+    out_dtype = a.dtype
+    return torch.lerp(a.float(), b.float(), w.float()).to(dtype=out_dtype)
+
+
 def apply_loopcd_logits(
     final_logits: torch.Tensor,
     early_logits: torch.Tensor,
     *,
     alpha: float,
     beta: float = 0.0,
+    for_sampling: bool = False,
 ) -> torch.Tensor:
     """Apply LoopCD-Logits (arXiv:2610.02185 Eq. 3) with optional plausibility cutoff.
 
-    Computes ``z' = z_R + alpha * (z_R - z_b)`` in float32 and optionally masks tokens
-    with ``p_R(v) < beta * max_w p_R(w)`` to ``-inf`` when ``beta > 0``.
+    Computes ``z' = z_R + alpha * (z_R - z_b)`` in float32. When ``beta > 0`` the
+    plausibility truncation (mask tokens with ``p_R(v) < beta * max_w p_R(w)`` to
+    ``-inf``) is applied **only** when ``for_sampling=True`` (generation paths:
+    chat.py / eval_reasoning sampling). Scoring/eval paths (log-prob scoring, NLL/BPB,
+    Brier, MC accuracy, training CE) must never receive ``-inf`` on gold tokens, so
+    they call with the default ``for_sampling=False`` and get the unmasked guided
+    logits (a safe, non-destructive fallback).
     """
     if alpha < 0.0:
         raise ValueError(f"loopcd_alpha must be >= 0, got {alpha}")
     if beta < 0.0 or beta > 1.0:
         raise ValueError(f"loopcd_beta must be in [0, 1], got {beta}")
-    if alpha == 0.0 and beta == 0.0:
+    if alpha == 0.0 and (beta == 0.0 or not for_sampling):
         return final_logits
     z_f = final_logits.float()
     z_e = early_logits.float()
     guided = z_f + float(alpha) * (z_f - z_e)
-    if beta > 0.0:
+    if beta > 0.0 and for_sampling:
         log_cutoff = math.log(float(beta))
         max_zf = z_f.max(dim=-1, keepdim=True).values
         plausible = (z_f - max_zf) >= log_cutoff
@@ -1065,7 +1082,7 @@ class GQAAttention(nn.Module):
         v_raw_out = v if return_v else None
         if v_residual is not None and v_res_lambda is not None:
             lam = v_res_lambda.to(dtype=v.dtype)
-            v = torch.lerp(v, v_residual.to(dtype=v.dtype), lam)
+            v = _lerp_fp32(v, v_residual, lam)
 
         past_len = 0
         if kv_cache is not None and cache_key is not None:
@@ -1405,7 +1422,7 @@ class PreludeGate(nn.Module):
             )
         else:
             g = torch.sigmoid(self.gate_proj(torch.cat([h_n, p_normed], dim=-1)))
-        return torch.lerp(h_in, h_prelude, g)
+        return _lerp_fp32(h_in, h_prelude, g)
 
     def forward(self, h: torch.Tensor, h_prelude: torch.Tensor) -> torch.Tensor:
         p_n, p_logit = self.precompute_prelude(h_prelude)
@@ -2113,6 +2130,7 @@ class LoopedTransformer(BaseFactorizedLM):
         loopcd_early_loop: int = 1,
         loopcd_alpha: float = 0.0,
         loopcd_beta: float = 0.0,
+        loopcd_mask_plausibility: bool = False,
     ) -> ModelOutput:
         _, T = input_ids.shape
         R = self.cfg.default_num_loops if num_loops is None else int(num_loops)
@@ -2131,11 +2149,16 @@ class LoopedTransformer(BaseFactorizedLM):
             loopcd_alpha > 0.0 or (loopcd_mode == "logits" and loopcd_beta > 0.0)
         )
         loopcd_early_r = int(loopcd_early_loop) - 1
-        if loopcd_active and not (0 <= loopcd_early_r < R - 1):
-            raise ValueError(
-                f"loopcd_early_loop must be in [1, num_loops - 1] "
-                f"(got {loopcd_early_loop} for num_loops={R})"
-            )
+        if loopcd_active:
+            # Clamp instead of raising: with R=2 there is no valid early loop in
+            # [1, R-1]; fall back to the earliest loop (r=0) so eval/scoring with
+            # loopcd_early_loop=1 never crashes. Out-of-range values are clamped
+            # into [0, R-2] (for R >= 2); R=1 has no early exit so LoopCD is inert.
+            if R < 2:
+                loopcd_active = False
+                loopcd_early_r = 0
+            else:
+                loopcd_early_r = min(max(loopcd_early_r, 0), R - 2)
 
         cache = past_key_values
         if use_cache and cache is None:
@@ -2537,6 +2560,7 @@ class LoopedTransformer(BaseFactorizedLM):
                                     early_logits,
                                     alpha=loopcd_alpha,
                                     beta=loopcd_beta,
+                                    for_sampling=loopcd_mask_plausibility,
                                 )
                             final_logits_ce = (
                                 w_r,
@@ -2563,6 +2587,7 @@ class LoopedTransformer(BaseFactorizedLM):
                                 early_logits,
                                 alpha=loopcd_alpha,
                                 beta=loopcd_beta,
+                                for_sampling=loopcd_mask_plausibility,
                             )
                 elif is_last and return_logits:
                     h_emb_last, q_emb_last = self.project_emb_and_quad(h_exit, res_exit)
@@ -2580,6 +2605,7 @@ class LoopedTransformer(BaseFactorizedLM):
                             early_logits,
                             alpha=loopcd_alpha,
                             beta=loopcd_beta,
+                            for_sampling=loopcd_mask_plausibility,
                         )
 
         if cache is not None:

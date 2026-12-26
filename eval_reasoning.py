@@ -1098,6 +1098,8 @@ def _generate_custom_exact_batch(
             "loopcd_early_loop": int(loopcd_early_loop),
             "loopcd_alpha": float(loopcd_alpha),
             "loopcd_beta": float(loopcd_beta),
+            # generation path: plausibility truncation to -inf is safe here
+            "loopcd_mask_plausibility": True,
         }
     past_key_values = LoopedKVCache(max_seq_len=max_seq_len) if supports_kv_cache else None
     step_input = seq
@@ -1130,6 +1132,7 @@ def _generate_custom_exact_batch(
                         early_logits,
                         alpha=loopcd_alpha,
                         beta=loopcd_beta,
+                        for_sampling=True,
                     )
             elif supports_kv_cache:
                 out = model(
@@ -1162,6 +1165,7 @@ def _generate_custom_exact_batch(
                         early_logits,
                         alpha=loopcd_alpha,
                         beta=loopcd_beta,
+                        for_sampling=True,
                     )
             else:
                 out = model(seq, num_loops=num_loops, **loopcd_kwargs)

@@ -771,6 +771,8 @@ def stream_generate(
             "loopcd_early_loop": int(gen_cfg.loopcd_early_loop),
             "loopcd_alpha": float(gen_cfg.loopcd_alpha),
             "loopcd_beta": float(gen_cfg.loopcd_beta),
+            # generation path: plausibility truncation to -inf is safe here
+            "loopcd_mask_plausibility": True,
         }
 
     past_key_values = LoopedKVCache(max_seq_len=max_seq_len) if supports_kv_cache else None
@@ -829,6 +831,7 @@ def stream_generate(
                         early_logits,
                         alpha=gen_cfg.loopcd_alpha,
                         beta=gen_cfg.loopcd_beta,
+                        for_sampling=True,
                     )
             elif supports_kv_cache:
                 out = model(
@@ -861,6 +864,7 @@ def stream_generate(
                         early_logits,
                         alpha=gen_cfg.loopcd_alpha,
                         beta=gen_cfg.loopcd_beta,
+                        for_sampling=True,
                     )
             else:
                 out = model(full_seq, num_loops=call_loops, **loopcd_kwargs)
