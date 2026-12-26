@@ -657,6 +657,8 @@ def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
             "looped_engram_50m_v15",
             "looped_engram_100m_v2b",
             "looped_engram_100m_v2c",
+            "looped_engram_50m_v4",
+            "looped_engram_100m_v4",
         ],
     )
     p.add_argument("--out-dir", type=str, default="runs/sft")
@@ -666,10 +668,12 @@ def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
         "--preset",
         type=str,
         default="default",
-        choices=["default", "math-100m", "chat-40m"],
+        choices=["default", "math-100m", "chat-40m", "stage3a", "stage3b"],
         help=(
             "SFT training preset ('math-100m': 100M tok WSD + curriculum loops; "
-            "'chat-40m': 40M tok WSD + 1.5e-5 LR + uniform 4..8 loops for balanced chat+reasoning)"
+            "'chat-40m': 40M tok WSD + 1.5e-5 LR + uniform 4..8 loops for balanced chat+reasoning; "
+            "'stage3a': 60M tok general-instruct WSD, 1.5e-5 LR, uniform R=4..8; "
+            "'stage3b': 80M tok distilled-reasoning WSD, 1e-5 LR, high_weighted R=4..8)"
         ),
     )
     p.add_argument("--batch-size", type=int, default=4)
@@ -805,6 +809,15 @@ def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
         help="Preserve checkpoints saved during WSD decay phase (for WiSE-FT / model souping)",
     )
     p.add_argument("--resume", type=str, default="")
+    p.add_argument(
+        "--stage-tag",
+        type=str,
+        default="",
+        help=(
+            "Free-form stage label (e.g. 'stage3a', 'stage3b') recorded in checkpoint "
+            "extra_meta['stage'] so the 3a -> 3b handoff is auditable."
+        ),
+    )
     p.add_argument("--backup-dir", type=str, default="")
     p.add_argument("--backup-url", type=str, default="")
     p.add_argument("--small-engram-for-test", action="store_true")
@@ -846,6 +859,45 @@ def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
         if args.min_loops == 0 and args.max_loops == 0:
             args.min_loops = 4
             args.max_loops = 8
+    elif args.preset == "stage3a":
+        # Stage 3a General Instruct: moderate budget, gentle LR, uniform loops.
+        if args.max_tokens is None:
+            args.max_tokens = 60_000_000
+        if args.lr is None:
+            args.lr = 1.5e-5
+        if args.lr_schedule is None:
+            args.lr_schedule = "wsd"
+        if args.grad_checkpoint_mode is None:
+            args.grad_checkpoint_mode = "loop"
+        if args.deep_supervision is None:
+            args.deep_supervision = "stochastic"
+        if args.loop_schedule is None:
+            args.loop_schedule = "uniform"
+        if args.min_loops == 0 and args.max_loops == 0:
+            args.min_loops = 4
+            args.max_loops = 8
+        if not args.stage_tag:
+            args.stage_tag = "stage3a"
+    elif args.preset == "stage3b":
+        # Stage 3b Distilled Reasoning: starts from the Stage 3a checkpoint via --ckpt
+        # (fresh optimizer + fresh LR schedule), lower LR, loop schedule biased to deep R.
+        if args.max_tokens is None:
+            args.max_tokens = 80_000_000
+        if args.lr is None:
+            args.lr = 1e-5
+        if args.lr_schedule is None:
+            args.lr_schedule = "wsd"
+        if args.grad_checkpoint_mode is None:
+            args.grad_checkpoint_mode = "loop"
+        if args.deep_supervision is None:
+            args.deep_supervision = "stochastic"
+        if args.loop_schedule is None:
+            args.loop_schedule = "high_weighted"
+        if args.min_loops == 0 and args.max_loops == 0:
+            args.min_loops = 4
+            args.max_loops = 8
+        if not args.stage_tag:
+            args.stage_tag = "stage3b"
     else:
         if args.max_tokens is None:
             args.max_tokens = 200_000_000
@@ -938,6 +990,15 @@ def train_sft(
     out_dir = Path(args.out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
     resume_path = find_resume_checkpoint(out_dir, args.resume)
+    if resume_path is not None and args.ckpt:
+        # Stage-handoff hazard: --ckpt means "start a NEW stage from these weights with a
+        # fresh optimizer/LR schedule", but a resume payload would silently override that
+        # and continue the old stage's optimizer state and step counter. Refuse loudly.
+        raise ValueError(
+            f"--ckpt {args.ckpt} conflicts with --resume {args.resume!r} resolving to "
+            f"{resume_path}. For a stage handoff (e.g. Stage 3a -> 3b) pass --ckpt with a "
+            "FRESH --out-dir (or --resume ''), so the optimizer and LR schedule restart cleanly."
+        )
     resume_payload = (
         _safe_torch_load(resume_path, map_location="cpu")
         if resume_path is not None
@@ -964,8 +1025,11 @@ def train_sft(
         cfg.engram_dropout = engram_dropout
         model = build_model(cfg, load_canon_from_tokenizer=False)
         model.load_state_dict(dict(ckpt_payload["model_state_dict"]), strict=True)
+        src_stage = ckpt_payload.get("stage", "")
         print(
-            f"[sft] loaded weights from {args.ckpt} (Stage 2 optimizer state discarded; fresh optimizer)",
+            f"[sft] loaded weights from {args.ckpt}"
+            + (f" (source stage={src_stage})" if src_stage else "")
+            + " (Stage 2/3a optimizer state discarded; fresh optimizer + LR schedule)",
             flush=True,
         )
     else:
@@ -1349,7 +1413,10 @@ def train_sft(
                     param_counts,
                     data_state=prefetcher.state_dict(),
                     scaler=scaler,
-                    extra_meta={"loop_range": {"min": loop_min, "max": loop_max}},
+                    extra_meta={
+                        "loop_range": {"min": loop_min, "max": loop_max},
+                        **({"stage": args.stage_tag} if getattr(args, "stage_tag", "") else {}),
+                    },
                 )
                 link_or_copy_checkpoint(step_ckpt, latest_ckpt)
                 if args.backup_dir or args.backup_url:
@@ -1374,7 +1441,10 @@ def train_sft(
                 scaler=scaler,
                 backup_dir=args.backup_dir,
                 backup_url=args.backup_url,
-                extra_meta={"loop_range": {"min": loop_min, "max": loop_max}},
+                extra_meta={
+                    "loop_range": {"min": loop_min, "max": loop_max},
+                    **({"stage": args.stage_tag} if getattr(args, "stage_tag", "") else {}),
+                },
             )
             link_or_copy_checkpoint(final_ckpt, out_dir / "ckpt_latest.pt")
     finally:

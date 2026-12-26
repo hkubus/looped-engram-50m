@@ -354,8 +354,10 @@ def test_train_sft_periodic_ckpt_loop_range_and_rng_order(tmp_path: Path):
     rng_pos = src.index('rng_state = resume_payload.get("rng_state")')
     assert rng_pos > prefetch_pos, "RNG state must be restored AFTER prefetcher initialization"
 
-    # Both periodic and final checkpoints should pass extra_meta with loop_range
-    assert src.count('extra_meta={"loop_range": {"min": loop_min, "max": loop_max}}') >= 2
+    # Both periodic and final checkpoints should pass extra_meta with loop_range.
+    # Shape-agnostic count: the extra_meta literal may carry additional keys
+    # (e.g. the stage tag added for the Stage 3a -> 3b handoff).
+    assert src.count('"loop_range": {"min": loop_min, "max": loop_max}') >= 2
 
 
 # ---------------------------------------------------------------------------
