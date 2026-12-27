@@ -1020,7 +1020,7 @@ def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
     p.add_argument(
         "--tasks",
         type=str,
-        default="hellaswag,piqa,arc_easy,winogrande",
+        default="hellaswag,piqa,arc_easy,arc_challenge,winogrande",
         help="Comma-separated list of tasks (supported: hellaswag, piqa, arc_easy, arc_challenge, winogrande)",
     )
     p.add_argument(
