@@ -2854,9 +2854,57 @@ if HAS_TRITON:
     def _prune_multi_dw_configs(configs, named_args, **kwargs):
         return _make_smem_pruner(is_dw=True, is_dual=True, is_quad=True)(configs, named_args, **kwargs)
 
+    # -----------------------------------------------------------------------
+    # Multi-exit (E_EXITS <= 4) W-streaming Quad-RBF CE kernels (gate_r2 P0-A).
+    #
+    # Triton compiler rules honored here (verified against triton-lang/triton
+    # code_generator.py): NO python lists / .append() inside @triton.jit, NO
+    # subscript stores or augassign on list elements, and NO method calls on
+    # tl.static_range loop variables (they are python ints / constexprs). Per-exit
+    # state lives in explicit per-exit variables guarded by constexpr
+    # `if E_EXITS >= k:` branches; exit pointer offsets use plain python-int
+    # arithmetic (constexpr * runtime-int is folded by the compiler).
+    # -----------------------------------------------------------------------
+
+    _MULTI_FWD_DX_CONFIGS = [
+        triton.Config({"BLOCK_N": 16, "BLOCK_V": 16}, num_warps=4, num_stages=2),
+        triton.Config({"BLOCK_N": 32, "BLOCK_V": 16}, num_warps=4, num_stages=2),
+        triton.Config({"BLOCK_N": 16, "BLOCK_V": 32}, num_warps=4, num_stages=2),
+        triton.Config({"BLOCK_N": 32, "BLOCK_V": 32}, num_warps=4, num_stages=2),
+        triton.Config({"BLOCK_N": 64, "BLOCK_V": 32}, num_warps=4, num_stages=2),
+        triton.Config({"BLOCK_N": 32, "BLOCK_V": 64}, num_warps=4, num_stages=2),
+        triton.Config({"BLOCK_N": 64, "BLOCK_V": 64}, num_warps=4, num_stages=2),
+        triton.Config({"BLOCK_N": 32, "BLOCK_V": 128}, num_warps=4, num_stages=2),
+        triton.Config({"BLOCK_N": 64, "BLOCK_V": 128}, num_warps=4, num_stages=2),
+        triton.Config({"BLOCK_N": 128, "BLOCK_V": 64}, num_warps=8, num_stages=2),
+        triton.Config({"BLOCK_N": 64, "BLOCK_V": 256}, num_warps=4, num_stages=2),
+    ]
+
+    _MULTI_DW_CONFIGS = [
+        triton.Config({"BLOCK_V": 16, "BLOCK_N": 16}, num_warps=4, num_stages=2),
+        triton.Config({"BLOCK_V": 32, "BLOCK_N": 16}, num_warps=4, num_stages=2),
+        triton.Config({"BLOCK_V": 16, "BLOCK_N": 32}, num_warps=4, num_stages=2),
+        triton.Config({"BLOCK_V": 32, "BLOCK_N": 32}, num_warps=4, num_stages=2),
+        triton.Config({"BLOCK_V": 64, "BLOCK_N": 32}, num_warps=4, num_stages=2),
+        triton.Config({"BLOCK_V": 32, "BLOCK_N": 64}, num_warps=4, num_stages=2),
+        triton.Config({"BLOCK_V": 64, "BLOCK_N": 64}, num_warps=4, num_stages=2),
+        triton.Config({"BLOCK_V": 128, "BLOCK_N": 32}, num_warps=4, num_stages=2),
+        triton.Config({"BLOCK_V": 128, "BLOCK_N": 64}, num_warps=8, num_stages=2),
+        triton.Config({"BLOCK_V": 64, "BLOCK_N": 128}, num_warps=4, num_stages=2),
+        triton.Config({"BLOCK_V": 128, "BLOCK_N": 128}, num_warps=8, num_stages=2),
+        triton.Config({"BLOCK_V": 256, "BLOCK_N": 128}, num_warps=8, num_stages=2),
+    ]
+
+    def _prune_multi_fwd_dx_configs(configs, named_args, **kwargs):
+        return _make_smem_pruner(is_dw=False, is_dual=True, is_quad=True)(configs, named_args, **kwargs)
+
+    def _prune_multi_dw_configs(configs, named_args, **kwargs):
+        return _make_smem_pruner(is_dw=True, is_dual=True, is_quad=True)(configs, named_args, **kwargs)
+
+
     @triton.autotune(
         configs=_MULTI_FWD_DX_CONFIGS,
-        key=["N_BUCKET", "V", "D_PAD", "E_EXITS"],
+        key=["N_BUCKET", "V", "D_PAD", "E_EXITS", "FP8_MODE"],
         prune_configs_by={"early_config_prune": _prune_multi_fwd_dx_configs},
     )
     @triton.jit
@@ -2909,50 +2957,144 @@ if HAS_TRITON:
         # w2 = w^2 - mean_dim0(w^2) on the fly from the streamed W tile + [D] mean vector.
         w2_mean = tl.load(W2Mean_ptr + d_offs, mask=d_mask, other=0.0).to(tl.float32)
 
-        # Per-exit resident tiles and online-softmax state.
-        h_tiles = []
-        q_tiles = []
-        h_scales = []
-        q_scales = []
-        ms = []
-        ls = []
-        for e in tl.static_range(E_EXITS):
+        # Per-exit resident tiles and online-softmax state. Exit pointer offsets
+        # use plain python-int arithmetic on the constexpr exit index (no
+        # `.to(tl.int64)` on static_range loop variables, which are python ints).
+        if E_EXITS >= 1:
             h_ptrs = (
-                H_ptr
-                + e.to(tl.int64) * stride_hen
+                H_ptr + 0 * stride_hen
                 + n_offs[:, None].to(tl.int64) * stride_hd
                 + d_offs[None, :].to(tl.int64)
             )
             q_ptrs = (
-                Q_ptr
-                + e.to(tl.int64) * stride_qen
+                Q_ptr + 0 * stride_qen
                 + n_offs[:, None].to(tl.int64) * stride_qd
                 + d_offs[None, :].to(tl.int64)
             )
             if EVEN_D:
-                h_tile = tl.load(h_ptrs, mask=n_mask[:, None], other=0.0, eviction_policy="evict_first")
-                q_tile = tl.load(q_ptrs, mask=n_mask[:, None], other=0.0, eviction_policy="evict_first")
+                h_tile0 = tl.load(h_ptrs, mask=n_mask[:, None], other=0.0, eviction_policy="evict_first")
+                q_tile0 = tl.load(q_ptrs, mask=n_mask[:, None], other=0.0, eviction_policy="evict_first")
             else:
-                h_tile = tl.load(
+                h_tile0 = tl.load(
                     h_ptrs, mask=n_mask[:, None] & d_mask[None, :], other=0.0, eviction_policy="evict_first"
                 )
-                q_tile = tl.load(
+                q_tile0 = tl.load(
                     q_ptrs, mask=n_mask[:, None] & d_mask[None, :], other=0.0, eviction_policy="evict_first"
                 )
             if FP8_MODE:
-                # Per-tile absmax scaling into e4m3 range with fp32 dequant scale.
-                h_absmax = tl.max(tl.abs(h_tile.to(tl.float32)))
-                q_absmax = tl.max(tl.abs(q_tile.to(tl.float32)))
-                h_scale = tl.where(h_absmax > 0.0, h_absmax / FP8_MAX, 1.0)
-                q_scale = tl.where(q_absmax > 0.0, q_absmax / FP8_MAX, 1.0)
-                h_tile = (h_tile.to(tl.float32) / h_scale).to(tl.float8e4nv)
-                q_tile = (q_tile.to(tl.float32) / q_scale).to(tl.float8e4nv)
-                h_scales.append(h_scale)
-                q_scales.append(q_scale)
-            h_tiles.append(h_tile)
-            q_tiles.append(q_tile)
-            ms.append(tl.full([BLOCK_N], float("-inf"), dtype=tl.float32))
-            ls.append(tl.zeros([BLOCK_N], dtype=tl.float32))
+                h_absmax0 = tl.max(tl.abs(h_tile0.to(tl.float32)))
+                q_absmax0 = tl.max(tl.abs(q_tile0.to(tl.float32)))
+                h_scale0 = tl.where(h_absmax0 > 0.0, h_absmax0 / FP8_MAX, 1.0)
+                q_scale0 = tl.where(q_absmax0 > 0.0, q_absmax0 / FP8_MAX, 1.0)
+                h_tile0 = (h_tile0.to(tl.float32) / h_scale0).to(tl.float8e4nv)
+                q_tile0 = (q_tile0.to(tl.float32) / q_scale0).to(tl.float8e4nv)
+            else:
+                h_scale0 = 1.0
+                q_scale0 = 1.0
+            m0 = tl.full([BLOCK_N], float("-inf"), dtype=tl.float32)
+            l0 = tl.zeros([BLOCK_N], dtype=tl.float32)
+
+        if E_EXITS >= 2:
+            h_ptrs = (
+                H_ptr + 1 * stride_hen
+                + n_offs[:, None].to(tl.int64) * stride_hd
+                + d_offs[None, :].to(tl.int64)
+            )
+            q_ptrs = (
+                Q_ptr + 1 * stride_qen
+                + n_offs[:, None].to(tl.int64) * stride_qd
+                + d_offs[None, :].to(tl.int64)
+            )
+            if EVEN_D:
+                h_tile1 = tl.load(h_ptrs, mask=n_mask[:, None], other=0.0, eviction_policy="evict_first")
+                q_tile1 = tl.load(q_ptrs, mask=n_mask[:, None], other=0.0, eviction_policy="evict_first")
+            else:
+                h_tile1 = tl.load(
+                    h_ptrs, mask=n_mask[:, None] & d_mask[None, :], other=0.0, eviction_policy="evict_first"
+                )
+                q_tile1 = tl.load(
+                    q_ptrs, mask=n_mask[:, None] & d_mask[None, :], other=0.0, eviction_policy="evict_first"
+                )
+            if FP8_MODE:
+                h_absmax1 = tl.max(tl.abs(h_tile1.to(tl.float32)))
+                q_absmax1 = tl.max(tl.abs(q_tile1.to(tl.float32)))
+                h_scale1 = tl.where(h_absmax1 > 0.0, h_absmax1 / FP8_MAX, 1.0)
+                q_scale1 = tl.where(q_absmax1 > 0.0, q_absmax1 / FP8_MAX, 1.0)
+                h_tile1 = (h_tile1.to(tl.float32) / h_scale1).to(tl.float8e4nv)
+                q_tile1 = (q_tile1.to(tl.float32) / q_scale1).to(tl.float8e4nv)
+            else:
+                h_scale1 = 1.0
+                q_scale1 = 1.0
+            m1 = tl.full([BLOCK_N], float("-inf"), dtype=tl.float32)
+            l1 = tl.zeros([BLOCK_N], dtype=tl.float32)
+
+        if E_EXITS >= 3:
+            h_ptrs = (
+                H_ptr + 2 * stride_hen
+                + n_offs[:, None].to(tl.int64) * stride_hd
+                + d_offs[None, :].to(tl.int64)
+            )
+            q_ptrs = (
+                Q_ptr + 2 * stride_qen
+                + n_offs[:, None].to(tl.int64) * stride_qd
+                + d_offs[None, :].to(tl.int64)
+            )
+            if EVEN_D:
+                h_tile2 = tl.load(h_ptrs, mask=n_mask[:, None], other=0.0, eviction_policy="evict_first")
+                q_tile2 = tl.load(q_ptrs, mask=n_mask[:, None], other=0.0, eviction_policy="evict_first")
+            else:
+                h_tile2 = tl.load(
+                    h_ptrs, mask=n_mask[:, None] & d_mask[None, :], other=0.0, eviction_policy="evict_first"
+                )
+                q_tile2 = tl.load(
+                    q_ptrs, mask=n_mask[:, None] & d_mask[None, :], other=0.0, eviction_policy="evict_first"
+                )
+            if FP8_MODE:
+                h_absmax2 = tl.max(tl.abs(h_tile2.to(tl.float32)))
+                q_absmax2 = tl.max(tl.abs(q_tile2.to(tl.float32)))
+                h_scale2 = tl.where(h_absmax2 > 0.0, h_absmax2 / FP8_MAX, 1.0)
+                q_scale2 = tl.where(q_absmax2 > 0.0, q_absmax2 / FP8_MAX, 1.0)
+                h_tile2 = (h_tile2.to(tl.float32) / h_scale2).to(tl.float8e4nv)
+                q_tile2 = (q_tile2.to(tl.float32) / q_scale2).to(tl.float8e4nv)
+            else:
+                h_scale2 = 1.0
+                q_scale2 = 1.0
+            m2 = tl.full([BLOCK_N], float("-inf"), dtype=tl.float32)
+            l2 = tl.zeros([BLOCK_N], dtype=tl.float32)
+
+        if E_EXITS >= 4:
+            h_ptrs = (
+                H_ptr + 3 * stride_hen
+                + n_offs[:, None].to(tl.int64) * stride_hd
+                + d_offs[None, :].to(tl.int64)
+            )
+            q_ptrs = (
+                Q_ptr + 3 * stride_qen
+                + n_offs[:, None].to(tl.int64) * stride_qd
+                + d_offs[None, :].to(tl.int64)
+            )
+            if EVEN_D:
+                h_tile3 = tl.load(h_ptrs, mask=n_mask[:, None], other=0.0, eviction_policy="evict_first")
+                q_tile3 = tl.load(q_ptrs, mask=n_mask[:, None], other=0.0, eviction_policy="evict_first")
+            else:
+                h_tile3 = tl.load(
+                    h_ptrs, mask=n_mask[:, None] & d_mask[None, :], other=0.0, eviction_policy="evict_first"
+                )
+                q_tile3 = tl.load(
+                    q_ptrs, mask=n_mask[:, None] & d_mask[None, :], other=0.0, eviction_policy="evict_first"
+                )
+            if FP8_MODE:
+                h_absmax3 = tl.max(tl.abs(h_tile3.to(tl.float32)))
+                q_absmax3 = tl.max(tl.abs(q_tile3.to(tl.float32)))
+                h_scale3 = tl.where(h_absmax3 > 0.0, h_absmax3 / FP8_MAX, 1.0)
+                q_scale3 = tl.where(q_absmax3 > 0.0, q_absmax3 / FP8_MAX, 1.0)
+                h_tile3 = (h_tile3.to(tl.float32) / h_scale3).to(tl.float8e4nv)
+                q_tile3 = (q_tile3.to(tl.float32) / q_scale3).to(tl.float8e4nv)
+            else:
+                h_scale3 = 1.0
+                q_scale3 = 1.0
+            m3 = tl.full([BLOCK_N], float("-inf"), dtype=tl.float32)
+            l3 = tl.zeros([BLOCK_N], dtype=tl.float32)
 
         v_init = tl.arange(0, BLOCK_V)
         w_ptrs = (
@@ -3000,26 +3142,19 @@ if HAS_TRITON:
                         B_ptr + v_start + v_init, mask=v_mask, other=0.0, eviction_policy="evict_last"
                     ).to(tl.float32)
 
-            for e in tl.static_range(E_EXITS):
-                h_tile = h_tiles[e]
-                q_tile = q_tiles[e]
+            if E_EXITS >= 1:
                 if FP8_MODE:
-                    # acc= chained logit fusion with fp32 accumulation:
-                    #   acc = dot(h_fp8, w_fp8.T) * (h_scale * w_scale)
-                    #   acc = dot(q_fp8, w2_fp8.T, acc=acc) * (c_det * q_scale * w2_scale)
-                    acc = tl.dot(h_tile, wt, out_dtype=tl.float32)
-                    acc = acc * (h_scales[e] * w_scale)
-                    quad = tl.dot(q_tile, w2t, out_dtype=tl.float32)
-                    logits = acc + (c_det_v * q_scales[e] * w2_scale) * quad
+                    acc = tl.dot(h_tile0, wt, out_dtype=tl.float32)
+                    acc = acc * (h_scale0 * w_scale)
+                    quad = tl.dot(q_tile0, w2t, out_dtype=tl.float32)
+                    logits = acc + (c_det_v * q_scale0 * w2_scale) * quad
                 elif USE_IEEE:
-                    # acc= chained logit fusion (fp32 path): fold c_det into q with a
-                    # single fp32 rounding, then accumulate both dots into one accumulator.
-                    acc = tl.dot(h_tile, wt, input_precision="ieee", out_dtype=tl.float32)
-                    acc = tl.dot(q_tile * c_det_v, w2t, acc=acc, input_precision="ieee", out_dtype=tl.float32)
+                    acc = tl.dot(h_tile0, wt, input_precision="ieee", out_dtype=tl.float32)
+                    acc = tl.dot(q_tile0 * c_det_v, w2t, acc=acc, input_precision="ieee", out_dtype=tl.float32)
                     logits = acc
                 else:
-                    acc = tl.dot(h_tile, wt, out_dtype=tl.float32)
-                    quad = tl.dot(q_tile, w2t, out_dtype=tl.float32)
+                    acc = tl.dot(h_tile0, wt, out_dtype=tl.float32)
+                    quad = tl.dot(q_tile0, w2t, out_dtype=tl.float32)
                     logits = acc + c_det_v * quad
                 if HAS_BIAS:
                     logits = logits + b_tile[None, :]
@@ -3028,10 +3163,88 @@ if HAS_TRITON:
                     logits = tl.where(v_mask[None, :], logits, float("-inf"))
 
                 l_2 = logits * LOG2E
-                m_new = tl.maximum(ms[e], tl.max(l_2, axis=1))
-                alpha = tl.where(m_new == float("-inf"), 0.0, tl.exp2(ms[e] - m_new))
-                ls[e] = ls[e] * alpha + tl.sum(tl.exp2(l_2 - m_new[:, None]), axis=1)
-                ms[e] = m_new
+                m_new = tl.maximum(m0, tl.max(l_2, axis=1))
+                alpha = tl.where(m_new == float("-inf"), 0.0, tl.exp2(m0 - m_new))
+                l0 = l0 * alpha + tl.sum(tl.exp2(l_2 - m_new[:, None]), axis=1)
+                m0 = m_new
+
+            if E_EXITS >= 2:
+                if FP8_MODE:
+                    acc = tl.dot(h_tile1, wt, out_dtype=tl.float32)
+                    acc = acc * (h_scale1 * w_scale)
+                    quad = tl.dot(q_tile1, w2t, out_dtype=tl.float32)
+                    logits = acc + (c_det_v * q_scale1 * w2_scale) * quad
+                elif USE_IEEE:
+                    acc = tl.dot(h_tile1, wt, input_precision="ieee", out_dtype=tl.float32)
+                    acc = tl.dot(q_tile1 * c_det_v, w2t, acc=acc, input_precision="ieee", out_dtype=tl.float32)
+                    logits = acc
+                else:
+                    acc = tl.dot(h_tile1, wt, out_dtype=tl.float32)
+                    quad = tl.dot(q_tile1, w2t, out_dtype=tl.float32)
+                    logits = acc + c_det_v * quad
+                if HAS_BIAS:
+                    logits = logits + b_tile[None, :]
+                if not EVEN_V:
+                    v_mask = (v_start + v_init) < V
+                    logits = tl.where(v_mask[None, :], logits, float("-inf"))
+
+                l_2 = logits * LOG2E
+                m_new = tl.maximum(m1, tl.max(l_2, axis=1))
+                alpha = tl.where(m_new == float("-inf"), 0.0, tl.exp2(m1 - m_new))
+                l1 = l1 * alpha + tl.sum(tl.exp2(l_2 - m_new[:, None]), axis=1)
+                m1 = m_new
+
+            if E_EXITS >= 3:
+                if FP8_MODE:
+                    acc = tl.dot(h_tile2, wt, out_dtype=tl.float32)
+                    acc = acc * (h_scale2 * w_scale)
+                    quad = tl.dot(q_tile2, w2t, out_dtype=tl.float32)
+                    logits = acc + (c_det_v * q_scale2 * w2_scale) * quad
+                elif USE_IEEE:
+                    acc = tl.dot(h_tile2, wt, input_precision="ieee", out_dtype=tl.float32)
+                    acc = tl.dot(q_tile2 * c_det_v, w2t, acc=acc, input_precision="ieee", out_dtype=tl.float32)
+                    logits = acc
+                else:
+                    acc = tl.dot(h_tile2, wt, out_dtype=tl.float32)
+                    quad = tl.dot(q_tile2, w2t, out_dtype=tl.float32)
+                    logits = acc + c_det_v * quad
+                if HAS_BIAS:
+                    logits = logits + b_tile[None, :]
+                if not EVEN_V:
+                    v_mask = (v_start + v_init) < V
+                    logits = tl.where(v_mask[None, :], logits, float("-inf"))
+
+                l_2 = logits * LOG2E
+                m_new = tl.maximum(m2, tl.max(l_2, axis=1))
+                alpha = tl.where(m_new == float("-inf"), 0.0, tl.exp2(m2 - m_new))
+                l2 = l2 * alpha + tl.sum(tl.exp2(l_2 - m_new[:, None]), axis=1)
+                m2 = m_new
+
+            if E_EXITS >= 4:
+                if FP8_MODE:
+                    acc = tl.dot(h_tile3, wt, out_dtype=tl.float32)
+                    acc = acc * (h_scale3 * w_scale)
+                    quad = tl.dot(q_tile3, w2t, out_dtype=tl.float32)
+                    logits = acc + (c_det_v * q_scale3 * w2_scale) * quad
+                elif USE_IEEE:
+                    acc = tl.dot(h_tile3, wt, input_precision="ieee", out_dtype=tl.float32)
+                    acc = tl.dot(q_tile3 * c_det_v, w2t, acc=acc, input_precision="ieee", out_dtype=tl.float32)
+                    logits = acc
+                else:
+                    acc = tl.dot(h_tile3, wt, out_dtype=tl.float32)
+                    quad = tl.dot(q_tile3, w2t, out_dtype=tl.float32)
+                    logits = acc + c_det_v * quad
+                if HAS_BIAS:
+                    logits = logits + b_tile[None, :]
+                if not EVEN_V:
+                    v_mask = (v_start + v_init) < V
+                    logits = tl.where(v_mask[None, :], logits, float("-inf"))
+
+                l_2 = logits * LOG2E
+                m_new = tl.maximum(m3, tl.max(l_2, axis=1))
+                alpha = tl.where(m_new == float("-inf"), 0.0, tl.exp2(m3 - m_new))
+                l3 = l3 * alpha + tl.sum(tl.exp2(l_2 - m_new[:, None]), axis=1)
+                m3 = m_new
 
             w_ptrs += w_step
 
@@ -3054,26 +3267,78 @@ if HAS_TRITON:
         if HAS_BIAS:
             b_target = tl.load(B_ptr + safe_t, mask=valid, other=0.0).to(tl.float32)
 
-        for e in tl.static_range(E_EXITS):
+        if E_EXITS >= 1:
             if FP8_MODE:
-                h_f = h_tiles[e].to(tl.float32) * h_scales[e]
-                q_f = q_tiles[e].to(tl.float32) * q_scales[e]
+                h_f = h_tile0.to(tl.float32) * h_scale0
+                q_f = q_tile0.to(tl.float32) * q_scale0
             else:
-                h_f = h_tiles[e].to(tl.float32)
-                q_f = q_tiles[e].to(tl.float32)
+                h_f = h_tile0.to(tl.float32)
+                q_f = q_tile0.to(tl.float32)
             tlogit = tl.sum(h_f * w_target_f, axis=1)
             tlogit += c_det_v * tl.sum(q_f * w2_target_f, axis=1)
             if HAS_BIAS:
                 tlogit = tlogit + b_target
-            lse = ms[e] + tl.log2(ls[e])
+            lse = m0 + tl.log2(l0)
             lse_e = lse * LN2
             loss_i = tl.where(valid, lse_e - tlogit + z_loss_weight * (lse_e * lse_e), 0.0)
-            tl.store(LSE_ptr + e.to(tl.int64) * stride_lse_e + n_offs, tl.where(valid, lse, float("inf")), mask=n_mask)
-            tl.store(LOSS_ptr + e.to(tl.int64) * stride_loss_e + n_offs, loss_i, mask=n_mask)
+            tl.store(LSE_ptr + 0 * stride_lse_e + n_offs, tl.where(valid, lse, float("inf")), mask=n_mask)
+            tl.store(LOSS_ptr + 0 * stride_loss_e + n_offs, loss_i, mask=n_mask)
+
+        if E_EXITS >= 2:
+            if FP8_MODE:
+                h_f = h_tile1.to(tl.float32) * h_scale1
+                q_f = q_tile1.to(tl.float32) * q_scale1
+            else:
+                h_f = h_tile1.to(tl.float32)
+                q_f = q_tile1.to(tl.float32)
+            tlogit = tl.sum(h_f * w_target_f, axis=1)
+            tlogit += c_det_v * tl.sum(q_f * w2_target_f, axis=1)
+            if HAS_BIAS:
+                tlogit = tlogit + b_target
+            lse = m1 + tl.log2(l1)
+            lse_e = lse * LN2
+            loss_i = tl.where(valid, lse_e - tlogit + z_loss_weight * (lse_e * lse_e), 0.0)
+            tl.store(LSE_ptr + 1 * stride_lse_e + n_offs, tl.where(valid, lse, float("inf")), mask=n_mask)
+            tl.store(LOSS_ptr + 1 * stride_loss_e + n_offs, loss_i, mask=n_mask)
+
+        if E_EXITS >= 3:
+            if FP8_MODE:
+                h_f = h_tile2.to(tl.float32) * h_scale2
+                q_f = q_tile2.to(tl.float32) * q_scale2
+            else:
+                h_f = h_tile2.to(tl.float32)
+                q_f = q_tile2.to(tl.float32)
+            tlogit = tl.sum(h_f * w_target_f, axis=1)
+            tlogit += c_det_v * tl.sum(q_f * w2_target_f, axis=1)
+            if HAS_BIAS:
+                tlogit = tlogit + b_target
+            lse = m2 + tl.log2(l2)
+            lse_e = lse * LN2
+            loss_i = tl.where(valid, lse_e - tlogit + z_loss_weight * (lse_e * lse_e), 0.0)
+            tl.store(LSE_ptr + 2 * stride_lse_e + n_offs, tl.where(valid, lse, float("inf")), mask=n_mask)
+            tl.store(LOSS_ptr + 2 * stride_loss_e + n_offs, loss_i, mask=n_mask)
+
+        if E_EXITS >= 4:
+            if FP8_MODE:
+                h_f = h_tile3.to(tl.float32) * h_scale3
+                q_f = q_tile3.to(tl.float32) * q_scale3
+            else:
+                h_f = h_tile3.to(tl.float32)
+                q_f = q_tile3.to(tl.float32)
+            tlogit = tl.sum(h_f * w_target_f, axis=1)
+            tlogit += c_det_v * tl.sum(q_f * w2_target_f, axis=1)
+            if HAS_BIAS:
+                tlogit = tlogit + b_target
+            lse = m3 + tl.log2(l3)
+            lse_e = lse * LN2
+            loss_i = tl.where(valid, lse_e - tlogit + z_loss_weight * (lse_e * lse_e), 0.0)
+            tl.store(LSE_ptr + 3 * stride_lse_e + n_offs, tl.where(valid, lse, float("inf")), mask=n_mask)
+            tl.store(LOSS_ptr + 3 * stride_loss_e + n_offs, loss_i, mask=n_mask)
+
 
     @triton.autotune(
         configs=_MULTI_FWD_DX_CONFIGS,
-        key=["N_BUCKET", "V", "D_PAD", "E_EXITS"],
+        key=["N_BUCKET", "V", "D_PAD", "E_EXITS", "FP8_MODE"],
         prune_configs_by={"early_config_prune": _prune_multi_fwd_dx_configs},
         reset_to_zero=["DC_ptr"],
     )
@@ -3135,54 +3400,149 @@ if HAS_TRITON:
 
         w2_mean = tl.load(W2Mean_ptr + d_offs, mask=d_mask, other=0.0).to(tl.float32)
 
-        h_tiles = []
-        q_tiles = []
-        h_scales = []
-        q_scales = []
-        lse_es = []
-        scale_es = []
-        dh_accs = []
-        dq_accs = []
-        for e in tl.static_range(E_EXITS):
-            scale_e = tl.load(SCALE_ptr + e.to(tl.int64))
-            lse_e = tl.load(LSE_ptr + e.to(tl.int64) * stride_lse_e + n_offs, mask=n_mask, other=float("inf"))
+        if E_EXITS >= 1:
+            scale0 = tl.load(SCALE_ptr + 0)
+            lse0 = tl.load(LSE_ptr + 0 * stride_lse_e + n_offs, mask=n_mask, other=float("inf"))
             h_ptrs = (
-                H_ptr
-                + e.to(tl.int64) * stride_hen
+                H_ptr + 0 * stride_hen
                 + n_offs[:, None].to(tl.int64) * stride_hd
                 + d_offs[None, :].to(tl.int64)
             )
             q_ptrs = (
-                Q_ptr
-                + e.to(tl.int64) * stride_qen
+                Q_ptr + 0 * stride_qen
                 + n_offs[:, None].to(tl.int64) * stride_qd
                 + d_offs[None, :].to(tl.int64)
             )
             if EVEN_D:
-                h_tile = tl.load(h_ptrs, mask=n_mask[:, None], other=0.0, eviction_policy="evict_first")
-                q_tile = tl.load(q_ptrs, mask=n_mask[:, None], other=0.0, eviction_policy="evict_first")
+                h_tile0 = tl.load(h_ptrs, mask=n_mask[:, None], other=0.0, eviction_policy="evict_first")
+                q_tile0 = tl.load(q_ptrs, mask=n_mask[:, None], other=0.0, eviction_policy="evict_first")
             else:
-                h_tile = tl.load(
+                h_tile0 = tl.load(
                     h_ptrs, mask=n_mask[:, None] & d_mask[None, :], other=0.0, eviction_policy="evict_first"
                 )
-                q_tile = tl.load(
+                q_tile0 = tl.load(
                     q_ptrs, mask=n_mask[:, None] & d_mask[None, :], other=0.0, eviction_policy="evict_first"
                 )
             if FP8_MODE:
-                h_absmax = tl.max(tl.abs(h_tile.to(tl.float32)))
-                q_absmax = tl.max(tl.abs(q_tile.to(tl.float32)))
-                h_scale = tl.where(h_absmax > 0.0, h_absmax / FP8_MAX, 1.0)
-                q_scale = tl.where(q_absmax > 0.0, q_absmax / FP8_MAX, 1.0)
-                h_tile = (h_tile.to(tl.float32) / h_scale).to(tl.float8e4nv)
-                q_tile = (q_tile.to(tl.float32) / q_scale).to(tl.float8e4nv)
-                h_scales.append(h_scale)
-                q_scales.append(q_scale)
-            h_tiles.append(h_tile)
-            q_tiles.append(q_tile)
-            lse_es.append(lse_e)
-            scale_es.append(scale_e)
-            dh_accs.append(tl.zeros([BLOCK_N, D_PAD], dtype=tl.float32))
-            dq_accs.append(tl.zeros([BLOCK_N, D_PAD], dtype=tl.float32))
+                h_absmax0 = tl.max(tl.abs(h_tile0.to(tl.float32)))
+                q_absmax0 = tl.max(tl.abs(q_tile0.to(tl.float32)))
+                h_scale0 = tl.where(h_absmax0 > 0.0, h_absmax0 / FP8_MAX, 1.0)
+                q_scale0 = tl.where(q_absmax0 > 0.0, q_absmax0 / FP8_MAX, 1.0)
+                h_tile0 = (h_tile0.to(tl.float32) / h_scale0).to(tl.float8e4nv)
+                q_tile0 = (q_tile0.to(tl.float32) / q_scale0).to(tl.float8e4nv)
+            else:
+                h_scale0 = 1.0
+                q_scale0 = 1.0
+            dh_acc0 = tl.zeros([BLOCK_N, D_PAD], dtype=tl.float32)
+            dq_acc0 = tl.zeros([BLOCK_N, D_PAD], dtype=tl.float32)
+
+        if E_EXITS >= 2:
+            scale1 = tl.load(SCALE_ptr + 1)
+            lse1 = tl.load(LSE_ptr + 1 * stride_lse_e + n_offs, mask=n_mask, other=float("inf"))
+            h_ptrs = (
+                H_ptr + 1 * stride_hen
+                + n_offs[:, None].to(tl.int64) * stride_hd
+                + d_offs[None, :].to(tl.int64)
+            )
+            q_ptrs = (
+                Q_ptr + 1 * stride_qen
+                + n_offs[:, None].to(tl.int64) * stride_qd
+                + d_offs[None, :].to(tl.int64)
+            )
+            if EVEN_D:
+                h_tile1 = tl.load(h_ptrs, mask=n_mask[:, None], other=0.0, eviction_policy="evict_first")
+                q_tile1 = tl.load(q_ptrs, mask=n_mask[:, None], other=0.0, eviction_policy="evict_first")
+            else:
+                h_tile1 = tl.load(
+                    h_ptrs, mask=n_mask[:, None] & d_mask[None, :], other=0.0, eviction_policy="evict_first"
+                )
+                q_tile1 = tl.load(
+                    q_ptrs, mask=n_mask[:, None] & d_mask[None, :], other=0.0, eviction_policy="evict_first"
+                )
+            if FP8_MODE:
+                h_absmax1 = tl.max(tl.abs(h_tile1.to(tl.float32)))
+                q_absmax1 = tl.max(tl.abs(q_tile1.to(tl.float32)))
+                h_scale1 = tl.where(h_absmax1 > 0.0, h_absmax1 / FP8_MAX, 1.0)
+                q_scale1 = tl.where(q_absmax1 > 0.0, q_absmax1 / FP8_MAX, 1.0)
+                h_tile1 = (h_tile1.to(tl.float32) / h_scale1).to(tl.float8e4nv)
+                q_tile1 = (q_tile1.to(tl.float32) / q_scale1).to(tl.float8e4nv)
+            else:
+                h_scale1 = 1.0
+                q_scale1 = 1.0
+            dh_acc1 = tl.zeros([BLOCK_N, D_PAD], dtype=tl.float32)
+            dq_acc1 = tl.zeros([BLOCK_N, D_PAD], dtype=tl.float32)
+
+        if E_EXITS >= 3:
+            scale2 = tl.load(SCALE_ptr + 2)
+            lse2 = tl.load(LSE_ptr + 2 * stride_lse_e + n_offs, mask=n_mask, other=float("inf"))
+            h_ptrs = (
+                H_ptr + 2 * stride_hen
+                + n_offs[:, None].to(tl.int64) * stride_hd
+                + d_offs[None, :].to(tl.int64)
+            )
+            q_ptrs = (
+                Q_ptr + 2 * stride_qen
+                + n_offs[:, None].to(tl.int64) * stride_qd
+                + d_offs[None, :].to(tl.int64)
+            )
+            if EVEN_D:
+                h_tile2 = tl.load(h_ptrs, mask=n_mask[:, None], other=0.0, eviction_policy="evict_first")
+                q_tile2 = tl.load(q_ptrs, mask=n_mask[:, None], other=0.0, eviction_policy="evict_first")
+            else:
+                h_tile2 = tl.load(
+                    h_ptrs, mask=n_mask[:, None] & d_mask[None, :], other=0.0, eviction_policy="evict_first"
+                )
+                q_tile2 = tl.load(
+                    q_ptrs, mask=n_mask[:, None] & d_mask[None, :], other=0.0, eviction_policy="evict_first"
+                )
+            if FP8_MODE:
+                h_absmax2 = tl.max(tl.abs(h_tile2.to(tl.float32)))
+                q_absmax2 = tl.max(tl.abs(q_tile2.to(tl.float32)))
+                h_scale2 = tl.where(h_absmax2 > 0.0, h_absmax2 / FP8_MAX, 1.0)
+                q_scale2 = tl.where(q_absmax2 > 0.0, q_absmax2 / FP8_MAX, 1.0)
+                h_tile2 = (h_tile2.to(tl.float32) / h_scale2).to(tl.float8e4nv)
+                q_tile2 = (q_tile2.to(tl.float32) / q_scale2).to(tl.float8e4nv)
+            else:
+                h_scale2 = 1.0
+                q_scale2 = 1.0
+            dh_acc2 = tl.zeros([BLOCK_N, D_PAD], dtype=tl.float32)
+            dq_acc2 = tl.zeros([BLOCK_N, D_PAD], dtype=tl.float32)
+
+        if E_EXITS >= 4:
+            scale3 = tl.load(SCALE_ptr + 3)
+            lse3 = tl.load(LSE_ptr + 3 * stride_lse_e + n_offs, mask=n_mask, other=float("inf"))
+            h_ptrs = (
+                H_ptr + 3 * stride_hen
+                + n_offs[:, None].to(tl.int64) * stride_hd
+                + d_offs[None, :].to(tl.int64)
+            )
+            q_ptrs = (
+                Q_ptr + 3 * stride_qen
+                + n_offs[:, None].to(tl.int64) * stride_qd
+                + d_offs[None, :].to(tl.int64)
+            )
+            if EVEN_D:
+                h_tile3 = tl.load(h_ptrs, mask=n_mask[:, None], other=0.0, eviction_policy="evict_first")
+                q_tile3 = tl.load(q_ptrs, mask=n_mask[:, None], other=0.0, eviction_policy="evict_first")
+            else:
+                h_tile3 = tl.load(
+                    h_ptrs, mask=n_mask[:, None] & d_mask[None, :], other=0.0, eviction_policy="evict_first"
+                )
+                q_tile3 = tl.load(
+                    q_ptrs, mask=n_mask[:, None] & d_mask[None, :], other=0.0, eviction_policy="evict_first"
+                )
+            if FP8_MODE:
+                h_absmax3 = tl.max(tl.abs(h_tile3.to(tl.float32)))
+                q_absmax3 = tl.max(tl.abs(q_tile3.to(tl.float32)))
+                h_scale3 = tl.where(h_absmax3 > 0.0, h_absmax3 / FP8_MAX, 1.0)
+                q_scale3 = tl.where(q_absmax3 > 0.0, q_absmax3 / FP8_MAX, 1.0)
+                h_tile3 = (h_tile3.to(tl.float32) / h_scale3).to(tl.float8e4nv)
+                q_tile3 = (q_tile3.to(tl.float32) / q_scale3).to(tl.float8e4nv)
+            else:
+                h_scale3 = 1.0
+                q_scale3 = 1.0
+            dh_acc3 = tl.zeros([BLOCK_N, D_PAD], dtype=tl.float32)
+            dq_acc3 = tl.zeros([BLOCK_N, D_PAD], dtype=tl.float32)
 
         v_init = tl.arange(0, BLOCK_V)
         w_ptrs = (
@@ -3219,9 +3579,6 @@ if HAS_TRITON:
                 # accumulation dequantizes to fp32 so the e5m2/e4m3 tile dtypes
                 # never mix inside one tl.dot (sm_120 requires matching operand
                 # dtypes). W/W2 are dequantized with their per-tile scales.
-                # P0-1 fix: w_absmax/w2_absmax/w_scale/w2_scale/w_mm/w2_mm must be
-                # assigned in the FP8 branch too (they were only assigned in the
-                # else branch, so FP8_MODE hit undefined variables at compile time).
                 w_absmax = tl.max(tl.abs(w_tile.to(tl.float32)))
                 w2_absmax = tl.max(tl.abs(w2_tile.to(tl.float32)))
                 w_scale = tl.where(w_absmax > 0.0, w_absmax / FP8_MAX, 1.0)
@@ -3238,46 +3595,157 @@ if HAS_TRITON:
                 w_fp32 = w_tile.to(tl.float32)
                 w2_fp32 = w2_tile.to(tl.float32)
 
-            for e in tl.static_range(E_EXITS):
-                h_tile = h_tiles[e]
-                q_tile = q_tiles[e]
+            if E_EXITS >= 1:
                 if FP8_MODE:
-                    acc = tl.dot(h_tile, tl.trans(w_mm), out_dtype=tl.float32)
-                    acc = acc * (h_scales[e] * w_scale)
-                    quad = tl.dot(q_tile, tl.trans(w2_mm), out_dtype=tl.float32)
-                    logits = acc + (c_det_v * q_scales[e] * w2_scale) * quad
+                    acc = tl.dot(h_tile0, tl.trans(w_mm), out_dtype=tl.float32)
+                    acc = acc * (h_scale0 * w_scale)
+                    quad = tl.dot(q_tile0, tl.trans(w2_mm), out_dtype=tl.float32)
+                    logits = acc + (c_det_v * q_scale0 * w2_scale) * quad
                 elif USE_IEEE:
-                    logits = tl.dot(h_tile, tl.trans(w_mm), input_precision="ieee", out_dtype=tl.float32)
-                    logits += c_det_v * tl.dot(q_tile, tl.trans(w2_mm), input_precision="ieee", out_dtype=tl.float32)
+                    logits = tl.dot(h_tile0, tl.trans(w_mm), input_precision="ieee", out_dtype=tl.float32)
+                    logits += c_det_v * tl.dot(q_tile0, tl.trans(w2_mm), input_precision="ieee", out_dtype=tl.float32)
                 else:
-                    logits = tl.dot(h_tile, tl.trans(w_mm), out_dtype=tl.float32)
-                    logits += c_det_v * tl.dot(q_tile, tl.trans(w2_mm), out_dtype=tl.float32)
+                    logits = tl.dot(h_tile0, tl.trans(w_mm), out_dtype=tl.float32)
+                    logits += c_det_v * tl.dot(q_tile0, tl.trans(w2_mm), out_dtype=tl.float32)
                 if HAS_BIAS:
                     logits = logits + b_tile[None, :]
                 if not EVEN_V:
                     v_mask = (v_start + v_init) < V
                     logits = tl.where(v_mask[None, :], logits, float("-inf"))
-                p = tl.exp2(logits * LOG2E - lse_es[e][:, None])
+                p = tl.exp2(logits * LOG2E - lse0[:, None])
                 if FP8_MODE:
                     # Row-scaled e5m2 probability tiles: per-row absmax keeps peaky
-                    # softmax gradients inside e5m2 range (verified cos(dH)=0.99966,
-                    # cos(dW)=0.99946 on Kairo-50M shapes). The e5m2 rounding is
+                    # softmax gradients inside e5m2 range. The e5m2 rounding is
                     # applied here; the accumulation dot runs in fp32 against the
                     # dequantized W tile so operand dtypes never mix.
                     p_absmax = tl.max(tl.abs(p), axis=1)
                     p_scale = tl.where(p_absmax > 0.0, p_absmax / E5M2_MAX, 1.0)
                     p_fp8 = (p / p_scale[:, None]).to(tl.float8e5)
                     p_c = p_fp8.to(tl.float32) * p_scale[:, None]
-                    dh_accs[e] = dh_accs[e] + tl.dot(p_c, w_fp32, out_dtype=tl.float32)
-                    dq_accs[e] = dq_accs[e] + tl.dot(p_c, w2_fp32, out_dtype=tl.float32)
+                    dh_acc0 = dh_acc0 + tl.dot(p_c, w_fp32, out_dtype=tl.float32)
+                    dq_acc0 = dq_acc0 + tl.dot(p_c, w2_fp32, out_dtype=tl.float32)
                 else:
                     p_c = (p * PROB_SCALE).to(w_tile.dtype) if PROB_SCALE != 1.0 else p.to(w_tile.dtype)
                     if USE_IEEE:
-                        dh_accs[e] = tl.dot(p_c, w_tile, acc=dh_accs[e], input_precision="ieee", out_dtype=tl.float32)
-                        dq_accs[e] = tl.dot(p_c, w2_tile, acc=dq_accs[e], input_precision="ieee", out_dtype=tl.float32)
+                        dh_acc0 = tl.dot(p_c, w_tile, acc=dh_acc0, input_precision="ieee", out_dtype=tl.float32)
+                        dq_acc0 = tl.dot(p_c, w2_tile, acc=dq_acc0, input_precision="ieee", out_dtype=tl.float32)
                     else:
-                        dh_accs[e] = tl.dot(p_c, w_tile, acc=dh_accs[e], out_dtype=tl.float32)
-                        dq_accs[e] = tl.dot(p_c, w2_tile, acc=dq_accs[e], out_dtype=tl.float32)
+                        dh_acc0 = tl.dot(p_c, w_tile, acc=dh_acc0, out_dtype=tl.float32)
+                        dq_acc0 = tl.dot(p_c, w2_tile, acc=dq_acc0, out_dtype=tl.float32)
+
+            if E_EXITS >= 2:
+                if FP8_MODE:
+                    acc = tl.dot(h_tile1, tl.trans(w_mm), out_dtype=tl.float32)
+                    acc = acc * (h_scale1 * w_scale)
+                    quad = tl.dot(q_tile1, tl.trans(w2_mm), out_dtype=tl.float32)
+                    logits = acc + (c_det_v * q_scale1 * w2_scale) * quad
+                elif USE_IEEE:
+                    logits = tl.dot(h_tile1, tl.trans(w_mm), input_precision="ieee", out_dtype=tl.float32)
+                    logits += c_det_v * tl.dot(q_tile1, tl.trans(w2_mm), input_precision="ieee", out_dtype=tl.float32)
+                else:
+                    logits = tl.dot(h_tile1, tl.trans(w_mm), out_dtype=tl.float32)
+                    logits += c_det_v * tl.dot(q_tile1, tl.trans(w2_mm), out_dtype=tl.float32)
+                if HAS_BIAS:
+                    logits = logits + b_tile[None, :]
+                if not EVEN_V:
+                    v_mask = (v_start + v_init) < V
+                    logits = tl.where(v_mask[None, :], logits, float("-inf"))
+                p = tl.exp2(logits * LOG2E - lse1[:, None])
+                if FP8_MODE:
+                    # Row-scaled e5m2 probability tiles: per-row absmax keeps peaky
+                    # softmax gradients inside e5m2 range. The e5m2 rounding is
+                    # applied here; the accumulation dot runs in fp32 against the
+                    # dequantized W tile so operand dtypes never mix.
+                    p_absmax = tl.max(tl.abs(p), axis=1)
+                    p_scale = tl.where(p_absmax > 0.0, p_absmax / E5M2_MAX, 1.0)
+                    p_fp8 = (p / p_scale[:, None]).to(tl.float8e5)
+                    p_c = p_fp8.to(tl.float32) * p_scale[:, None]
+                    dh_acc1 = dh_acc1 + tl.dot(p_c, w_fp32, out_dtype=tl.float32)
+                    dq_acc1 = dq_acc1 + tl.dot(p_c, w2_fp32, out_dtype=tl.float32)
+                else:
+                    p_c = (p * PROB_SCALE).to(w_tile.dtype) if PROB_SCALE != 1.0 else p.to(w_tile.dtype)
+                    if USE_IEEE:
+                        dh_acc1 = tl.dot(p_c, w_tile, acc=dh_acc1, input_precision="ieee", out_dtype=tl.float32)
+                        dq_acc1 = tl.dot(p_c, w2_tile, acc=dq_acc1, input_precision="ieee", out_dtype=tl.float32)
+                    else:
+                        dh_acc1 = tl.dot(p_c, w_tile, acc=dh_acc1, out_dtype=tl.float32)
+                        dq_acc1 = tl.dot(p_c, w2_tile, acc=dq_acc1, out_dtype=tl.float32)
+
+            if E_EXITS >= 3:
+                if FP8_MODE:
+                    acc = tl.dot(h_tile2, tl.trans(w_mm), out_dtype=tl.float32)
+                    acc = acc * (h_scale2 * w_scale)
+                    quad = tl.dot(q_tile2, tl.trans(w2_mm), out_dtype=tl.float32)
+                    logits = acc + (c_det_v * q_scale2 * w2_scale) * quad
+                elif USE_IEEE:
+                    logits = tl.dot(h_tile2, tl.trans(w_mm), input_precision="ieee", out_dtype=tl.float32)
+                    logits += c_det_v * tl.dot(q_tile2, tl.trans(w2_mm), input_precision="ieee", out_dtype=tl.float32)
+                else:
+                    logits = tl.dot(h_tile2, tl.trans(w_mm), out_dtype=tl.float32)
+                    logits += c_det_v * tl.dot(q_tile2, tl.trans(w2_mm), out_dtype=tl.float32)
+                if HAS_BIAS:
+                    logits = logits + b_tile[None, :]
+                if not EVEN_V:
+                    v_mask = (v_start + v_init) < V
+                    logits = tl.where(v_mask[None, :], logits, float("-inf"))
+                p = tl.exp2(logits * LOG2E - lse2[:, None])
+                if FP8_MODE:
+                    # Row-scaled e5m2 probability tiles: per-row absmax keeps peaky
+                    # softmax gradients inside e5m2 range. The e5m2 rounding is
+                    # applied here; the accumulation dot runs in fp32 against the
+                    # dequantized W tile so operand dtypes never mix.
+                    p_absmax = tl.max(tl.abs(p), axis=1)
+                    p_scale = tl.where(p_absmax > 0.0, p_absmax / E5M2_MAX, 1.0)
+                    p_fp8 = (p / p_scale[:, None]).to(tl.float8e5)
+                    p_c = p_fp8.to(tl.float32) * p_scale[:, None]
+                    dh_acc2 = dh_acc2 + tl.dot(p_c, w_fp32, out_dtype=tl.float32)
+                    dq_acc2 = dq_acc2 + tl.dot(p_c, w2_fp32, out_dtype=tl.float32)
+                else:
+                    p_c = (p * PROB_SCALE).to(w_tile.dtype) if PROB_SCALE != 1.0 else p.to(w_tile.dtype)
+                    if USE_IEEE:
+                        dh_acc2 = tl.dot(p_c, w_tile, acc=dh_acc2, input_precision="ieee", out_dtype=tl.float32)
+                        dq_acc2 = tl.dot(p_c, w2_tile, acc=dq_acc2, input_precision="ieee", out_dtype=tl.float32)
+                    else:
+                        dh_acc2 = tl.dot(p_c, w_tile, acc=dh_acc2, out_dtype=tl.float32)
+                        dq_acc2 = tl.dot(p_c, w2_tile, acc=dq_acc2, out_dtype=tl.float32)
+
+            if E_EXITS >= 4:
+                if FP8_MODE:
+                    acc = tl.dot(h_tile3, tl.trans(w_mm), out_dtype=tl.float32)
+                    acc = acc * (h_scale3 * w_scale)
+                    quad = tl.dot(q_tile3, tl.trans(w2_mm), out_dtype=tl.float32)
+                    logits = acc + (c_det_v * q_scale3 * w2_scale) * quad
+                elif USE_IEEE:
+                    logits = tl.dot(h_tile3, tl.trans(w_mm), input_precision="ieee", out_dtype=tl.float32)
+                    logits += c_det_v * tl.dot(q_tile3, tl.trans(w2_mm), input_precision="ieee", out_dtype=tl.float32)
+                else:
+                    logits = tl.dot(h_tile3, tl.trans(w_mm), out_dtype=tl.float32)
+                    logits += c_det_v * tl.dot(q_tile3, tl.trans(w2_mm), out_dtype=tl.float32)
+                if HAS_BIAS:
+                    logits = logits + b_tile[None, :]
+                if not EVEN_V:
+                    v_mask = (v_start + v_init) < V
+                    logits = tl.where(v_mask[None, :], logits, float("-inf"))
+                p = tl.exp2(logits * LOG2E - lse3[:, None])
+                if FP8_MODE:
+                    # Row-scaled e5m2 probability tiles: per-row absmax keeps peaky
+                    # softmax gradients inside e5m2 range. The e5m2 rounding is
+                    # applied here; the accumulation dot runs in fp32 against the
+                    # dequantized W tile so operand dtypes never mix.
+                    p_absmax = tl.max(tl.abs(p), axis=1)
+                    p_scale = tl.where(p_absmax > 0.0, p_absmax / E5M2_MAX, 1.0)
+                    p_fp8 = (p / p_scale[:, None]).to(tl.float8e5)
+                    p_c = p_fp8.to(tl.float32) * p_scale[:, None]
+                    dh_acc3 = dh_acc3 + tl.dot(p_c, w_fp32, out_dtype=tl.float32)
+                    dq_acc3 = dq_acc3 + tl.dot(p_c, w2_fp32, out_dtype=tl.float32)
+                else:
+                    p_c = (p * PROB_SCALE).to(w_tile.dtype) if PROB_SCALE != 1.0 else p.to(w_tile.dtype)
+                    if USE_IEEE:
+                        dh_acc3 = tl.dot(p_c, w_tile, acc=dh_acc3, input_precision="ieee", out_dtype=tl.float32)
+                        dq_acc3 = tl.dot(p_c, w2_tile, acc=dq_acc3, input_precision="ieee", out_dtype=tl.float32)
+                    else:
+                        dh_acc3 = tl.dot(p_c, w_tile, acc=dh_acc3, out_dtype=tl.float32)
+                        dq_acc3 = tl.dot(p_c, w2_tile, acc=dq_acc3, out_dtype=tl.float32)
 
             w_ptrs += w_step
 
@@ -3298,27 +3766,23 @@ if HAS_TRITON:
         w2_target = (w_target.to(tl.float32) * w_target.to(tl.float32) - w2_mean[None, :]).to(w_target.dtype)
 
         dc_total = tl.zeros([BLOCK_N], dtype=tl.float32)
-        for e in tl.static_range(E_EXITS):
-            scale_e = scale_es[e]
-            lse_e = lse_es[e]
-            zf_e = tl.where(valid, 1.0 + 2.0 * z_loss_weight * (lse_e * LN2), 0.0)
+        if E_EXITS >= 1:
+            zf = tl.where(valid, 1.0 + 2.0 * z_loss_weight * (lse0 * LN2), 0.0)
             if FP8_MODE:
-                dh_raw = dh_accs[e] * zf_e[:, None] - w_target.to(tl.float32)
-                dq_raw = c_det_v * (dq_accs[e] * zf_e[:, None]) - c_det_v * w2_target.to(tl.float32)
+                dh_raw = dh_acc0 * zf[:, None] - w_target.to(tl.float32)
+                dq_raw = c_det_v * (dq_acc0 * zf[:, None]) - c_det_v * w2_target.to(tl.float32)
             else:
-                dh_raw = dh_accs[e] * inv_prob_scale * zf_e[:, None] - w_target.to(tl.float32)
-                dq_raw = c_det_v * (dq_accs[e] * inv_prob_scale * zf_e[:, None]) - c_det_v * w2_target.to(tl.float32)
-            dh_out = tl.where(valid[:, None], dh_raw * scale_e, 0.0)
-            dq_out = tl.where(valid[:, None], dq_raw * scale_e, 0.0)
+                dh_raw = dh_acc0 * inv_prob_scale * zf[:, None] - w_target.to(tl.float32)
+                dq_raw = c_det_v * (dq_acc0 * inv_prob_scale * zf[:, None]) - c_det_v * w2_target.to(tl.float32)
+            dh_out = tl.where(valid[:, None], dh_raw * scale0, 0.0)
+            dq_out = tl.where(valid[:, None], dq_raw * scale0, 0.0)
             dh_ptrs = (
-                DH_ptr
-                + e.to(tl.int64) * stride_dhen
+                DH_ptr + 0 * stride_dhen
                 + n_offs[:, None].to(tl.int64) * stride_dhd
                 + d_offs[None, :].to(tl.int64)
             )
             dq_ptrs = (
-                DQ_ptr
-                + e.to(tl.int64) * stride_dqen
+                DQ_ptr + 0 * stride_dqen
                 + n_offs[:, None].to(tl.int64) * stride_dqd
                 + d_offs[None, :].to(tl.int64)
             )
@@ -3334,20 +3798,141 @@ if HAS_TRITON:
                 )
             if NEED_DC:
                 if FP8_MODE:
-                    q_f = q_tiles[e].to(tl.float32) * q_scales[e]
-                    dc_dense = tl.sum(q_f * dq_accs[e], axis=1) * zf_e
+                    q_f = q_tile0.to(tl.float32) * q_scale0
+                    dc_dense = tl.sum(q_f * dq_acc0, axis=1) * zf
                 else:
-                    q_f = q_tiles[e].to(tl.float32)
-                    dc_dense = tl.sum(q_f * (dq_accs[e] * inv_prob_scale), axis=1) * zf_e
+                    q_f = q_tile0.to(tl.float32)
+                    dc_dense = tl.sum(q_f * (dq_acc0 * inv_prob_scale), axis=1) * zf
                 dc_target = tl.sum(q_f * w2_target.to(tl.float32), axis=1)
-                dc_total += tl.where(valid, (dc_dense - dc_target) * scale_e, 0.0)
+                dc_total += tl.where(valid, (dc_dense - dc_target) * scale0, 0.0)
+
+        if E_EXITS >= 2:
+            zf = tl.where(valid, 1.0 + 2.0 * z_loss_weight * (lse1 * LN2), 0.0)
+            if FP8_MODE:
+                dh_raw = dh_acc1 * zf[:, None] - w_target.to(tl.float32)
+                dq_raw = c_det_v * (dq_acc1 * zf[:, None]) - c_det_v * w2_target.to(tl.float32)
+            else:
+                dh_raw = dh_acc1 * inv_prob_scale * zf[:, None] - w_target.to(tl.float32)
+                dq_raw = c_det_v * (dq_acc1 * inv_prob_scale * zf[:, None]) - c_det_v * w2_target.to(tl.float32)
+            dh_out = tl.where(valid[:, None], dh_raw * scale1, 0.0)
+            dq_out = tl.where(valid[:, None], dq_raw * scale1, 0.0)
+            dh_ptrs = (
+                DH_ptr + 1 * stride_dhen
+                + n_offs[:, None].to(tl.int64) * stride_dhd
+                + d_offs[None, :].to(tl.int64)
+            )
+            dq_ptrs = (
+                DQ_ptr + 1 * stride_dqen
+                + n_offs[:, None].to(tl.int64) * stride_dqd
+                + d_offs[None, :].to(tl.int64)
+            )
+            if EVEN_D:
+                tl.store(dh_ptrs, dh_out.to(DH_ptr.dtype.element_ty), mask=n_mask[:, None])
+                tl.store(dq_ptrs, dq_out.to(DQ_ptr.dtype.element_ty), mask=n_mask[:, None])
+            else:
+                tl.store(
+                    dh_ptrs, dh_out.to(DH_ptr.dtype.element_ty), mask=n_mask[:, None] & d_mask[None, :]
+                )
+                tl.store(
+                    dq_ptrs, dq_out.to(DQ_ptr.dtype.element_ty), mask=n_mask[:, None] & d_mask[None, :]
+                )
+            if NEED_DC:
+                if FP8_MODE:
+                    q_f = q_tile1.to(tl.float32) * q_scale1
+                    dc_dense = tl.sum(q_f * dq_acc1, axis=1) * zf
+                else:
+                    q_f = q_tile1.to(tl.float32)
+                    dc_dense = tl.sum(q_f * (dq_acc1 * inv_prob_scale), axis=1) * zf
+                dc_target = tl.sum(q_f * w2_target.to(tl.float32), axis=1)
+                dc_total += tl.where(valid, (dc_dense - dc_target) * scale1, 0.0)
+
+        if E_EXITS >= 3:
+            zf = tl.where(valid, 1.0 + 2.0 * z_loss_weight * (lse2 * LN2), 0.0)
+            if FP8_MODE:
+                dh_raw = dh_acc2 * zf[:, None] - w_target.to(tl.float32)
+                dq_raw = c_det_v * (dq_acc2 * zf[:, None]) - c_det_v * w2_target.to(tl.float32)
+            else:
+                dh_raw = dh_acc2 * inv_prob_scale * zf[:, None] - w_target.to(tl.float32)
+                dq_raw = c_det_v * (dq_acc2 * inv_prob_scale * zf[:, None]) - c_det_v * w2_target.to(tl.float32)
+            dh_out = tl.where(valid[:, None], dh_raw * scale2, 0.0)
+            dq_out = tl.where(valid[:, None], dq_raw * scale2, 0.0)
+            dh_ptrs = (
+                DH_ptr + 2 * stride_dhen
+                + n_offs[:, None].to(tl.int64) * stride_dhd
+                + d_offs[None, :].to(tl.int64)
+            )
+            dq_ptrs = (
+                DQ_ptr + 2 * stride_dqen
+                + n_offs[:, None].to(tl.int64) * stride_dqd
+                + d_offs[None, :].to(tl.int64)
+            )
+            if EVEN_D:
+                tl.store(dh_ptrs, dh_out.to(DH_ptr.dtype.element_ty), mask=n_mask[:, None])
+                tl.store(dq_ptrs, dq_out.to(DQ_ptr.dtype.element_ty), mask=n_mask[:, None])
+            else:
+                tl.store(
+                    dh_ptrs, dh_out.to(DH_ptr.dtype.element_ty), mask=n_mask[:, None] & d_mask[None, :]
+                )
+                tl.store(
+                    dq_ptrs, dq_out.to(DQ_ptr.dtype.element_ty), mask=n_mask[:, None] & d_mask[None, :]
+                )
+            if NEED_DC:
+                if FP8_MODE:
+                    q_f = q_tile2.to(tl.float32) * q_scale2
+                    dc_dense = tl.sum(q_f * dq_acc2, axis=1) * zf
+                else:
+                    q_f = q_tile2.to(tl.float32)
+                    dc_dense = tl.sum(q_f * (dq_acc2 * inv_prob_scale), axis=1) * zf
+                dc_target = tl.sum(q_f * w2_target.to(tl.float32), axis=1)
+                dc_total += tl.where(valid, (dc_dense - dc_target) * scale2, 0.0)
+
+        if E_EXITS >= 4:
+            zf = tl.where(valid, 1.0 + 2.0 * z_loss_weight * (lse3 * LN2), 0.0)
+            if FP8_MODE:
+                dh_raw = dh_acc3 * zf[:, None] - w_target.to(tl.float32)
+                dq_raw = c_det_v * (dq_acc3 * zf[:, None]) - c_det_v * w2_target.to(tl.float32)
+            else:
+                dh_raw = dh_acc3 * inv_prob_scale * zf[:, None] - w_target.to(tl.float32)
+                dq_raw = c_det_v * (dq_acc3 * inv_prob_scale * zf[:, None]) - c_det_v * w2_target.to(tl.float32)
+            dh_out = tl.where(valid[:, None], dh_raw * scale3, 0.0)
+            dq_out = tl.where(valid[:, None], dq_raw * scale3, 0.0)
+            dh_ptrs = (
+                DH_ptr + 3 * stride_dhen
+                + n_offs[:, None].to(tl.int64) * stride_dhd
+                + d_offs[None, :].to(tl.int64)
+            )
+            dq_ptrs = (
+                DQ_ptr + 3 * stride_dqen
+                + n_offs[:, None].to(tl.int64) * stride_dqd
+                + d_offs[None, :].to(tl.int64)
+            )
+            if EVEN_D:
+                tl.store(dh_ptrs, dh_out.to(DH_ptr.dtype.element_ty), mask=n_mask[:, None])
+                tl.store(dq_ptrs, dq_out.to(DQ_ptr.dtype.element_ty), mask=n_mask[:, None])
+            else:
+                tl.store(
+                    dh_ptrs, dh_out.to(DH_ptr.dtype.element_ty), mask=n_mask[:, None] & d_mask[None, :]
+                )
+                tl.store(
+                    dq_ptrs, dq_out.to(DQ_ptr.dtype.element_ty), mask=n_mask[:, None] & d_mask[None, :]
+                )
+            if NEED_DC:
+                if FP8_MODE:
+                    q_f = q_tile3.to(tl.float32) * q_scale3
+                    dc_dense = tl.sum(q_f * dq_acc3, axis=1) * zf
+                else:
+                    q_f = q_tile3.to(tl.float32)
+                    dc_dense = tl.sum(q_f * (dq_acc3 * inv_prob_scale), axis=1) * zf
+                dc_target = tl.sum(q_f * w2_target.to(tl.float32), axis=1)
+                dc_total += tl.where(valid, (dc_dense - dc_target) * scale3, 0.0)
 
         if NEED_DC:
             tl.atomic_add(DC_ptr, tl.sum(dc_total))
 
+
     @triton.autotune(
         configs=_MULTI_DW_CONFIGS,
-        key=["N_BUCKET", "V", "D_PAD", "E_EXITS"],
+        key=["N_BUCKET", "V", "D_PAD", "E_EXITS", "FP8_MODE"],
         prune_configs_by={"early_config_prune": _prune_multi_dw_configs},
     )
     @triton.jit
@@ -3410,9 +3995,14 @@ if HAS_TRITON:
         d_mask = d_offs < D
 
         max_s = tl.load(MAXS_ptr)
-        r_es = []
-        for e in tl.static_range(E_EXITS):
-            r_es.append(tl.load(R_ptr + e.to(tl.int64)))
+        if E_EXITS >= 1:
+            r0 = tl.load(R_ptr + 0)
+        if E_EXITS >= 2:
+            r1 = tl.load(R_ptr + 1)
+        if E_EXITS >= 3:
+            r2 = tl.load(R_ptr + 2)
+        if E_EXITS >= 4:
+            r3 = tl.load(R_ptr + 3)
 
         w2_mean = tl.load(W2Mean_ptr + d_offs, mask=d_mask, other=0.0).to(tl.float32)
 
@@ -3452,23 +4042,66 @@ if HAS_TRITON:
             w2_mm = w2_tile
 
         n_init = tl.arange(0, BLOCK_N)
-        h_ptrs_list = []
-        q_ptrs_list = []
-        lse_ptrs_list = []
-        for e in tl.static_range(E_EXITS):
-            h_ptrs_list.append(
-                H_ptr
-                + e.to(tl.int64) * stride_hen
+        if E_EXITS >= 1:
+            h_ptrs = (
+                H_ptr + 0 * stride_hen
                 + n_init[:, None].to(tl.int64) * stride_hd
                 + d_offs[None, :].to(tl.int64)
             )
-            q_ptrs_list.append(
-                Q_ptr
-                + e.to(tl.int64) * stride_qen
+            q_ptrs = (
+                Q_ptr + 0 * stride_qen
                 + n_init[:, None].to(tl.int64) * stride_qd
                 + d_offs[None, :].to(tl.int64)
             )
-            lse_ptrs_list.append(LSE_ptr + e.to(tl.int64) * stride_lse_e + n_init)
+            lse_ptrs = LSE_ptr + 0 * stride_lse_e + n_init
+            h_ptrs0 = h_ptrs
+            q_ptrs0 = q_ptrs
+            lse_ptrs0 = lse_ptrs
+        if E_EXITS >= 2:
+            h_ptrs = (
+                H_ptr + 1 * stride_hen
+                + n_init[:, None].to(tl.int64) * stride_hd
+                + d_offs[None, :].to(tl.int64)
+            )
+            q_ptrs = (
+                Q_ptr + 1 * stride_qen
+                + n_init[:, None].to(tl.int64) * stride_qd
+                + d_offs[None, :].to(tl.int64)
+            )
+            lse_ptrs = LSE_ptr + 1 * stride_lse_e + n_init
+            h_ptrs1 = h_ptrs
+            q_ptrs1 = q_ptrs
+            lse_ptrs1 = lse_ptrs
+        if E_EXITS >= 3:
+            h_ptrs = (
+                H_ptr + 2 * stride_hen
+                + n_init[:, None].to(tl.int64) * stride_hd
+                + d_offs[None, :].to(tl.int64)
+            )
+            q_ptrs = (
+                Q_ptr + 2 * stride_qen
+                + n_init[:, None].to(tl.int64) * stride_qd
+                + d_offs[None, :].to(tl.int64)
+            )
+            lse_ptrs = LSE_ptr + 2 * stride_lse_e + n_init
+            h_ptrs2 = h_ptrs
+            q_ptrs2 = q_ptrs
+            lse_ptrs2 = lse_ptrs
+        if E_EXITS >= 4:
+            h_ptrs = (
+                H_ptr + 3 * stride_hen
+                + n_init[:, None].to(tl.int64) * stride_hd
+                + d_offs[None, :].to(tl.int64)
+            )
+            q_ptrs = (
+                Q_ptr + 3 * stride_qen
+                + n_init[:, None].to(tl.int64) * stride_qd
+                + d_offs[None, :].to(tl.int64)
+            )
+            lse_ptrs = LSE_ptr + 3 * stride_lse_e + n_init
+            h_ptrs3 = h_ptrs
+            q_ptrs3 = q_ptrs
+            lse_ptrs3 = lse_ptrs
         h_step = BLOCK_N * stride_hd
         # P0-2 fix: q advances by the TOKEN stride (stride_qd), not the exit stride
         # (stride_qen). Using stride_qen made the pointer jump by BLOCK_N * N * D
@@ -3481,26 +4114,26 @@ if HAS_TRITON:
                 n_mask = None
             else:
                 n_mask = (n_start + n_init) < N
-            for e in tl.static_range(E_EXITS):
+            if E_EXITS >= 1:
                 if EVEN_N and EVEN_D:
-                    lse_e = tl.load(lse_ptrs_list[e], eviction_policy="evict_last")
-                    h_tile = tl.load(h_ptrs_list[e], eviction_policy="evict_last")
-                    q_tile = tl.load(q_ptrs_list[e], eviction_policy="evict_last")
+                    lse_e = tl.load(lse_ptrs0, eviction_policy="evict_last")
+                    h_tile = tl.load(h_ptrs0, eviction_policy="evict_last")
+                    q_tile = tl.load(q_ptrs0, eviction_policy="evict_last")
                 elif EVEN_N:
-                    lse_e = tl.load(lse_ptrs_list[e], eviction_policy="evict_last")
-                    h_tile = tl.load(h_ptrs_list[e], mask=d_mask[None, :], other=0.0, eviction_policy="evict_last")
-                    q_tile = tl.load(q_ptrs_list[e], mask=d_mask[None, :], other=0.0, eviction_policy="evict_last")
+                    lse_e = tl.load(lse_ptrs0, eviction_policy="evict_last")
+                    h_tile = tl.load(h_ptrs0, mask=d_mask[None, :], other=0.0, eviction_policy="evict_last")
+                    q_tile = tl.load(q_ptrs0, mask=d_mask[None, :], other=0.0, eviction_policy="evict_last")
                 else:
-                    lse_e = tl.load(lse_ptrs_list[e], mask=n_mask, other=float("inf"), eviction_policy="evict_last")
+                    lse_e = tl.load(lse_ptrs0, mask=n_mask, other=float("inf"), eviction_policy="evict_last")
                     if EVEN_D:
-                        h_tile = tl.load(h_ptrs_list[e], mask=n_mask[:, None], other=0.0, eviction_policy="evict_last")
-                        q_tile = tl.load(q_ptrs_list[e], mask=n_mask[:, None], other=0.0, eviction_policy="evict_last")
+                        h_tile = tl.load(h_ptrs0, mask=n_mask[:, None], other=0.0, eviction_policy="evict_last")
+                        q_tile = tl.load(q_ptrs0, mask=n_mask[:, None], other=0.0, eviction_policy="evict_last")
                     else:
                         h_tile = tl.load(
-                            h_ptrs_list[e], mask=n_mask[:, None] & d_mask[None, :], other=0.0, eviction_policy="evict_last"
+                            h_ptrs0, mask=n_mask[:, None] & d_mask[None, :], other=0.0, eviction_policy="evict_last"
                         )
                         q_tile = tl.load(
-                            q_ptrs_list[e], mask=n_mask[:, None] & d_mask[None, :], other=0.0, eviction_policy="evict_last"
+                            q_ptrs0, mask=n_mask[:, None] & d_mask[None, :], other=0.0, eviction_policy="evict_last"
                         )
                 if FP8_MODE:
                     h_absmax = tl.max(tl.abs(h_tile.to(tl.float32)))
@@ -3527,7 +4160,7 @@ if HAS_TRITON:
                 if z_loss_weight != 0.0:
                     zf = tl.where(lse_e < 1e30, 1.0 + 2.0 * z_loss_weight * (lse_e * LN2), 0.0)
                     p_raw = p_raw * zf[None, :]
-                r_e = r_es[e]
+                r_e = r0
                 if NEEDS_DB:
                     db_acc += tl.sum(p_raw * r_e, axis=1)
                 if NEEDS_DW:
@@ -3563,18 +4196,284 @@ if HAS_TRITON:
                         else:
                             dw2_acc = tl.dot(p2_c, q_tile, acc=dw2_acc, out_dtype=tl.float32)
 
-            for e in tl.static_range(E_EXITS):
-                h_ptrs_list[e] += h_step
-                q_ptrs_list[e] += q_step
-                lse_ptrs_list[e] += BLOCK_N
+            if E_EXITS >= 2:
+                if EVEN_N and EVEN_D:
+                    lse_e = tl.load(lse_ptrs1, eviction_policy="evict_last")
+                    h_tile = tl.load(h_ptrs1, eviction_policy="evict_last")
+                    q_tile = tl.load(q_ptrs1, eviction_policy="evict_last")
+                elif EVEN_N:
+                    lse_e = tl.load(lse_ptrs1, eviction_policy="evict_last")
+                    h_tile = tl.load(h_ptrs1, mask=d_mask[None, :], other=0.0, eviction_policy="evict_last")
+                    q_tile = tl.load(q_ptrs1, mask=d_mask[None, :], other=0.0, eviction_policy="evict_last")
+                else:
+                    lse_e = tl.load(lse_ptrs1, mask=n_mask, other=float("inf"), eviction_policy="evict_last")
+                    if EVEN_D:
+                        h_tile = tl.load(h_ptrs1, mask=n_mask[:, None], other=0.0, eviction_policy="evict_last")
+                        q_tile = tl.load(q_ptrs1, mask=n_mask[:, None], other=0.0, eviction_policy="evict_last")
+                    else:
+                        h_tile = tl.load(
+                            h_ptrs1, mask=n_mask[:, None] & d_mask[None, :], other=0.0, eviction_policy="evict_last"
+                        )
+                        q_tile = tl.load(
+                            q_ptrs1, mask=n_mask[:, None] & d_mask[None, :], other=0.0, eviction_policy="evict_last"
+                        )
+                if FP8_MODE:
+                    h_absmax = tl.max(tl.abs(h_tile.to(tl.float32)))
+                    q_absmax = tl.max(tl.abs(q_tile.to(tl.float32)))
+                    h_scale = tl.where(h_absmax > 0.0, h_absmax / FP8_MAX, 1.0)
+                    q_scale = tl.where(q_absmax > 0.0, q_absmax / FP8_MAX, 1.0)
+                    h_mm = (h_tile.to(tl.float32) / h_scale).to(tl.float8e4nv)
+                    q_mm = (q_tile.to(tl.float32) / q_scale).to(tl.float8e4nv)
+                    acc = tl.dot(w_mm, tl.trans(h_mm), out_dtype=tl.float32)
+                    acc = acc * (w_scale * h_scale)
+                    quad = tl.dot(w2_mm, tl.trans(q_mm), out_dtype=tl.float32)
+                    logits = acc + (c_det_v * w2_scale * q_scale) * quad
+                elif USE_IEEE:
+                    logits = tl.dot(w_tile, tl.trans(h_tile), input_precision="ieee", out_dtype=tl.float32)
+                    logits += c_det_v * tl.dot(w2_tile, tl.trans(q_tile), input_precision="ieee", out_dtype=tl.float32)
+                else:
+                    logits = tl.dot(w_tile, tl.trans(h_tile), out_dtype=tl.float32)
+                    logits += c_det_v * tl.dot(w2_tile, tl.trans(q_tile), out_dtype=tl.float32)
+                if HAS_BIAS:
+                    logits = logits + b_tile[:, None]
+
+                # Ignored and OOB tokens have lse = +inf, so exp2(-inf) == 0.0 automatically.
+                p_raw = tl.exp2(logits * LOG2E - lse_e[None, :])
+                if z_loss_weight != 0.0:
+                    zf = tl.where(lse_e < 1e30, 1.0 + 2.0 * z_loss_weight * (lse_e * LN2), 0.0)
+                    p_raw = p_raw * zf[None, :]
+                r_e = r1
+                if NEEDS_DB:
+                    db_acc += tl.sum(p_raw * r_e, axis=1)
+                if NEEDS_DW:
+                    if FP8_MODE:
+                        # Row-scaled e5m2 grad tiles (per-v-row absmax over tokens);
+                        # the e5m2 rounding is applied to the grad tile, then the
+                        # accumulation dot runs in fp32 against the dequantized h
+                        # tile so operand dtypes never mix inside one tl.dot.
+                        p_absmax = tl.max(tl.abs(p_raw * r_e), axis=1)
+                        p_scale = tl.where(p_absmax > 0.0, p_absmax / E5M2_MAX, 1.0)
+                        p_fp8 = ((p_raw * r_e) / p_scale[:, None]).to(tl.float8e5)
+                        p_c = p_fp8.to(tl.float32) * p_scale[:, None]
+                        h_fp32 = h_mm.to(tl.float32) * h_scale
+                        dw_acc += tl.dot(p_c, h_fp32, out_dtype=tl.float32)
+                    else:
+                        p_c = (p_raw * (r_e * PROB_SCALE)).to(w_tile.dtype)
+                        if USE_IEEE:
+                            dw_acc = tl.dot(p_c, h_tile, acc=dw_acc, input_precision="ieee", out_dtype=tl.float32)
+                        else:
+                            dw_acc = tl.dot(p_c, h_tile, acc=dw_acc, out_dtype=tl.float32)
+                if NEEDS_DW2 or FUSE_DW2:
+                    if FP8_MODE:
+                        p2_absmax = tl.max(tl.abs(p_raw * (c_det_v * r_e)), axis=1)
+                        p2_scale = tl.where(p2_absmax > 0.0, p2_absmax / E5M2_MAX, 1.0)
+                        p2_fp8 = ((p_raw * (c_det_v * r_e)) / p2_scale[:, None]).to(tl.float8e5)
+                        p2_c = p2_fp8.to(tl.float32) * p2_scale[:, None]
+                        q_fp32 = q_mm.to(tl.float32) * q_scale
+                        dw2_acc += tl.dot(p2_c, q_fp32, out_dtype=tl.float32)
+                    else:
+                        p2_c = (p_raw * (c_det_v * r_e * PROB_SCALE)).to(w_tile.dtype)
+                        if USE_IEEE:
+                            dw2_acc = tl.dot(p2_c, q_tile, acc=dw2_acc, input_precision="ieee", out_dtype=tl.float32)
+                        else:
+                            dw2_acc = tl.dot(p2_c, q_tile, acc=dw2_acc, out_dtype=tl.float32)
+
+            if E_EXITS >= 3:
+                if EVEN_N and EVEN_D:
+                    lse_e = tl.load(lse_ptrs2, eviction_policy="evict_last")
+                    h_tile = tl.load(h_ptrs2, eviction_policy="evict_last")
+                    q_tile = tl.load(q_ptrs2, eviction_policy="evict_last")
+                elif EVEN_N:
+                    lse_e = tl.load(lse_ptrs2, eviction_policy="evict_last")
+                    h_tile = tl.load(h_ptrs2, mask=d_mask[None, :], other=0.0, eviction_policy="evict_last")
+                    q_tile = tl.load(q_ptrs2, mask=d_mask[None, :], other=0.0, eviction_policy="evict_last")
+                else:
+                    lse_e = tl.load(lse_ptrs2, mask=n_mask, other=float("inf"), eviction_policy="evict_last")
+                    if EVEN_D:
+                        h_tile = tl.load(h_ptrs2, mask=n_mask[:, None], other=0.0, eviction_policy="evict_last")
+                        q_tile = tl.load(q_ptrs2, mask=n_mask[:, None], other=0.0, eviction_policy="evict_last")
+                    else:
+                        h_tile = tl.load(
+                            h_ptrs2, mask=n_mask[:, None] & d_mask[None, :], other=0.0, eviction_policy="evict_last"
+                        )
+                        q_tile = tl.load(
+                            q_ptrs2, mask=n_mask[:, None] & d_mask[None, :], other=0.0, eviction_policy="evict_last"
+                        )
+                if FP8_MODE:
+                    h_absmax = tl.max(tl.abs(h_tile.to(tl.float32)))
+                    q_absmax = tl.max(tl.abs(q_tile.to(tl.float32)))
+                    h_scale = tl.where(h_absmax > 0.0, h_absmax / FP8_MAX, 1.0)
+                    q_scale = tl.where(q_absmax > 0.0, q_absmax / FP8_MAX, 1.0)
+                    h_mm = (h_tile.to(tl.float32) / h_scale).to(tl.float8e4nv)
+                    q_mm = (q_tile.to(tl.float32) / q_scale).to(tl.float8e4nv)
+                    acc = tl.dot(w_mm, tl.trans(h_mm), out_dtype=tl.float32)
+                    acc = acc * (w_scale * h_scale)
+                    quad = tl.dot(w2_mm, tl.trans(q_mm), out_dtype=tl.float32)
+                    logits = acc + (c_det_v * w2_scale * q_scale) * quad
+                elif USE_IEEE:
+                    logits = tl.dot(w_tile, tl.trans(h_tile), input_precision="ieee", out_dtype=tl.float32)
+                    logits += c_det_v * tl.dot(w2_tile, tl.trans(q_tile), input_precision="ieee", out_dtype=tl.float32)
+                else:
+                    logits = tl.dot(w_tile, tl.trans(h_tile), out_dtype=tl.float32)
+                    logits += c_det_v * tl.dot(w2_tile, tl.trans(q_tile), out_dtype=tl.float32)
+                if HAS_BIAS:
+                    logits = logits + b_tile[:, None]
+
+                # Ignored and OOB tokens have lse = +inf, so exp2(-inf) == 0.0 automatically.
+                p_raw = tl.exp2(logits * LOG2E - lse_e[None, :])
+                if z_loss_weight != 0.0:
+                    zf = tl.where(lse_e < 1e30, 1.0 + 2.0 * z_loss_weight * (lse_e * LN2), 0.0)
+                    p_raw = p_raw * zf[None, :]
+                r_e = r2
+                if NEEDS_DB:
+                    db_acc += tl.sum(p_raw * r_e, axis=1)
+                if NEEDS_DW:
+                    if FP8_MODE:
+                        # Row-scaled e5m2 grad tiles (per-v-row absmax over tokens);
+                        # the e5m2 rounding is applied to the grad tile, then the
+                        # accumulation dot runs in fp32 against the dequantized h
+                        # tile so operand dtypes never mix inside one tl.dot.
+                        p_absmax = tl.max(tl.abs(p_raw * r_e), axis=1)
+                        p_scale = tl.where(p_absmax > 0.0, p_absmax / E5M2_MAX, 1.0)
+                        p_fp8 = ((p_raw * r_e) / p_scale[:, None]).to(tl.float8e5)
+                        p_c = p_fp8.to(tl.float32) * p_scale[:, None]
+                        h_fp32 = h_mm.to(tl.float32) * h_scale
+                        dw_acc += tl.dot(p_c, h_fp32, out_dtype=tl.float32)
+                    else:
+                        p_c = (p_raw * (r_e * PROB_SCALE)).to(w_tile.dtype)
+                        if USE_IEEE:
+                            dw_acc = tl.dot(p_c, h_tile, acc=dw_acc, input_precision="ieee", out_dtype=tl.float32)
+                        else:
+                            dw_acc = tl.dot(p_c, h_tile, acc=dw_acc, out_dtype=tl.float32)
+                if NEEDS_DW2 or FUSE_DW2:
+                    if FP8_MODE:
+                        p2_absmax = tl.max(tl.abs(p_raw * (c_det_v * r_e)), axis=1)
+                        p2_scale = tl.where(p2_absmax > 0.0, p2_absmax / E5M2_MAX, 1.0)
+                        p2_fp8 = ((p_raw * (c_det_v * r_e)) / p2_scale[:, None]).to(tl.float8e5)
+                        p2_c = p2_fp8.to(tl.float32) * p2_scale[:, None]
+                        q_fp32 = q_mm.to(tl.float32) * q_scale
+                        dw2_acc += tl.dot(p2_c, q_fp32, out_dtype=tl.float32)
+                    else:
+                        p2_c = (p_raw * (c_det_v * r_e * PROB_SCALE)).to(w_tile.dtype)
+                        if USE_IEEE:
+                            dw2_acc = tl.dot(p2_c, q_tile, acc=dw2_acc, input_precision="ieee", out_dtype=tl.float32)
+                        else:
+                            dw2_acc = tl.dot(p2_c, q_tile, acc=dw2_acc, out_dtype=tl.float32)
+
+            if E_EXITS >= 4:
+                if EVEN_N and EVEN_D:
+                    lse_e = tl.load(lse_ptrs3, eviction_policy="evict_last")
+                    h_tile = tl.load(h_ptrs3, eviction_policy="evict_last")
+                    q_tile = tl.load(q_ptrs3, eviction_policy="evict_last")
+                elif EVEN_N:
+                    lse_e = tl.load(lse_ptrs3, eviction_policy="evict_last")
+                    h_tile = tl.load(h_ptrs3, mask=d_mask[None, :], other=0.0, eviction_policy="evict_last")
+                    q_tile = tl.load(q_ptrs3, mask=d_mask[None, :], other=0.0, eviction_policy="evict_last")
+                else:
+                    lse_e = tl.load(lse_ptrs3, mask=n_mask, other=float("inf"), eviction_policy="evict_last")
+                    if EVEN_D:
+                        h_tile = tl.load(h_ptrs3, mask=n_mask[:, None], other=0.0, eviction_policy="evict_last")
+                        q_tile = tl.load(q_ptrs3, mask=n_mask[:, None], other=0.0, eviction_policy="evict_last")
+                    else:
+                        h_tile = tl.load(
+                            h_ptrs3, mask=n_mask[:, None] & d_mask[None, :], other=0.0, eviction_policy="evict_last"
+                        )
+                        q_tile = tl.load(
+                            q_ptrs3, mask=n_mask[:, None] & d_mask[None, :], other=0.0, eviction_policy="evict_last"
+                        )
+                if FP8_MODE:
+                    h_absmax = tl.max(tl.abs(h_tile.to(tl.float32)))
+                    q_absmax = tl.max(tl.abs(q_tile.to(tl.float32)))
+                    h_scale = tl.where(h_absmax > 0.0, h_absmax / FP8_MAX, 1.0)
+                    q_scale = tl.where(q_absmax > 0.0, q_absmax / FP8_MAX, 1.0)
+                    h_mm = (h_tile.to(tl.float32) / h_scale).to(tl.float8e4nv)
+                    q_mm = (q_tile.to(tl.float32) / q_scale).to(tl.float8e4nv)
+                    acc = tl.dot(w_mm, tl.trans(h_mm), out_dtype=tl.float32)
+                    acc = acc * (w_scale * h_scale)
+                    quad = tl.dot(w2_mm, tl.trans(q_mm), out_dtype=tl.float32)
+                    logits = acc + (c_det_v * w2_scale * q_scale) * quad
+                elif USE_IEEE:
+                    logits = tl.dot(w_tile, tl.trans(h_tile), input_precision="ieee", out_dtype=tl.float32)
+                    logits += c_det_v * tl.dot(w2_tile, tl.trans(q_tile), input_precision="ieee", out_dtype=tl.float32)
+                else:
+                    logits = tl.dot(w_tile, tl.trans(h_tile), out_dtype=tl.float32)
+                    logits += c_det_v * tl.dot(w2_tile, tl.trans(q_tile), out_dtype=tl.float32)
+                if HAS_BIAS:
+                    logits = logits + b_tile[:, None]
+
+                # Ignored and OOB tokens have lse = +inf, so exp2(-inf) == 0.0 automatically.
+                p_raw = tl.exp2(logits * LOG2E - lse_e[None, :])
+                if z_loss_weight != 0.0:
+                    zf = tl.where(lse_e < 1e30, 1.0 + 2.0 * z_loss_weight * (lse_e * LN2), 0.0)
+                    p_raw = p_raw * zf[None, :]
+                r_e = r3
+                if NEEDS_DB:
+                    db_acc += tl.sum(p_raw * r_e, axis=1)
+                if NEEDS_DW:
+                    if FP8_MODE:
+                        # Row-scaled e5m2 grad tiles (per-v-row absmax over tokens);
+                        # the e5m2 rounding is applied to the grad tile, then the
+                        # accumulation dot runs in fp32 against the dequantized h
+                        # tile so operand dtypes never mix inside one tl.dot.
+                        p_absmax = tl.max(tl.abs(p_raw * r_e), axis=1)
+                        p_scale = tl.where(p_absmax > 0.0, p_absmax / E5M2_MAX, 1.0)
+                        p_fp8 = ((p_raw * r_e) / p_scale[:, None]).to(tl.float8e5)
+                        p_c = p_fp8.to(tl.float32) * p_scale[:, None]
+                        h_fp32 = h_mm.to(tl.float32) * h_scale
+                        dw_acc += tl.dot(p_c, h_fp32, out_dtype=tl.float32)
+                    else:
+                        p_c = (p_raw * (r_e * PROB_SCALE)).to(w_tile.dtype)
+                        if USE_IEEE:
+                            dw_acc = tl.dot(p_c, h_tile, acc=dw_acc, input_precision="ieee", out_dtype=tl.float32)
+                        else:
+                            dw_acc = tl.dot(p_c, h_tile, acc=dw_acc, out_dtype=tl.float32)
+                if NEEDS_DW2 or FUSE_DW2:
+                    if FP8_MODE:
+                        p2_absmax = tl.max(tl.abs(p_raw * (c_det_v * r_e)), axis=1)
+                        p2_scale = tl.where(p2_absmax > 0.0, p2_absmax / E5M2_MAX, 1.0)
+                        p2_fp8 = ((p_raw * (c_det_v * r_e)) / p2_scale[:, None]).to(tl.float8e5)
+                        p2_c = p2_fp8.to(tl.float32) * p2_scale[:, None]
+                        q_fp32 = q_mm.to(tl.float32) * q_scale
+                        dw2_acc += tl.dot(p2_c, q_fp32, out_dtype=tl.float32)
+                    else:
+                        p2_c = (p_raw * (c_det_v * r_e * PROB_SCALE)).to(w_tile.dtype)
+                        if USE_IEEE:
+                            dw2_acc = tl.dot(p2_c, q_tile, acc=dw2_acc, input_precision="ieee", out_dtype=tl.float32)
+                        else:
+                            dw2_acc = tl.dot(p2_c, q_tile, acc=dw2_acc, out_dtype=tl.float32)
+
+            if E_EXITS >= 1:
+                h_ptrs0 += h_step
+                q_ptrs0 += q_step
+                lse_ptrs0 += BLOCK_N
+            if E_EXITS >= 2:
+                h_ptrs1 += h_step
+                q_ptrs1 += q_step
+                lse_ptrs1 += BLOCK_N
+            if E_EXITS >= 3:
+                h_ptrs2 += h_step
+                q_ptrs2 += q_step
+                lse_ptrs2 += BLOCK_N
+            if E_EXITS >= 4:
+                h_ptrs3 += h_step
+                q_ptrs3 += q_step
+                lse_ptrs3 += BLOCK_N
+
+        # P1-A fix: PROB_SCALE division is guarded by FP8_MODE. The FP8 loop
+        # accumulates unscaled fp32 dots (matching the dx kernel), so dividing
+        # by PROB_SCALE there would shrink dW/dW2 by PROB_SCALE (256x on fp16).
+        if FP8_MODE:
+            acc_scale = 1.0
+        else:
+            acc_scale = 1.0 / PROB_SCALE
 
         if FUSE_DW2:
             # Fused DW2 chain rule in registers (c_det already folded into dw2_acc):
             #   dw_out = dw_dense + 2*w*g_w2_dense - (2*w/V)*colsum_full
-            g_w2_dense = (dw2_acc * (1.0 / PROB_SCALE)) * max_s
+            g_w2_dense = (dw2_acc * acc_scale) * max_s
             colsum = tl.load(COLSUM_ptr + d_offs, mask=d_mask, other=0.0).to(tl.float32)
             w_f = w_tile.to(tl.float32)
-            dw_out = (dw_acc * (1.0 / PROB_SCALE)) * max_s + 2.0 * w_f * g_w2_dense - (2.0 / V) * w_f * colsum[None, :]
+            dw_out = (dw_acc * acc_scale) * max_s + 2.0 * w_f * g_w2_dense - (2.0 / V) * w_f * colsum[None, :]
             dw_ptrs = (
                 DW_ptr
                 + v_offs[:, None].to(tl.int64) * stride_dwv
@@ -3585,7 +4484,7 @@ if HAS_TRITON:
             else:
                 tl.store(dw_ptrs, dw_out, mask=v_mask[:, None] & d_mask[None, :])
         elif NEEDS_DW:
-            dw_out = (dw_acc * (1.0 / PROB_SCALE)) * max_s
+            dw_out = (dw_acc * acc_scale) * max_s
             dw_ptrs = (
                 DW_ptr
                 + v_offs[:, None].to(tl.int64) * stride_dwv
@@ -3596,7 +4495,7 @@ if HAS_TRITON:
             else:
                 tl.store(dw_ptrs, dw_out, mask=v_mask[:, None] & d_mask[None, :])
         if NEEDS_DW2:
-            dw2_out = (dw2_acc * (1.0 / PROB_SCALE)) * max_s
+            dw2_out = (dw2_acc * acc_scale) * max_s
             dw2_ptrs = (
                 DW2_ptr
                 + v_offs[:, None].to(tl.int64) * stride_dw2v
@@ -3608,6 +4507,7 @@ if HAS_TRITON:
                 tl.store(dw2_ptrs, dw2_out, mask=v_mask[:, None] & d_mask[None, :])
         if NEEDS_DB:
             tl.store(DB_ptr + v_offs, db_acc * max_s, mask=v_mask)
+
 
 
 # ---------------------------------------------------------------------------
@@ -6434,6 +7334,15 @@ def triton_quad_rbf_cross_entropy(
 _FP8_E4M3_MAX = 448.0
 _FP8_E5M2_MAX = 57344.0
 
+# The multi-exit fused kernels (_multi_quad_rbf_ce_{fwd,dx,dw}_kernel) unroll the
+# per-exit state into explicit variables guarded by `if E_EXITS >= k:` constexpr
+# branches (gate_r2 P0-A: python lists / .append() / subscript stores are not
+# compilable inside @triton.jit). 4 covers every caller in this repo:
+# config.default_num_loops=4 (v4 ds=full R=4 r_min_sup=1 -> 3 active exits),
+# losses.dual_quad_rbf_cross_entropy fp8 path (E=2), and triton_quad_rbf_cross_
+# entropy fp8 path (E=1).
+_MAX_MULTI_EXITS = 4
+
 
 def fp8_tile_scale(tile: torch.Tensor, fp8_max: float) -> torch.Tensor:
     """Per-tile absmax scale factor: `scale = absmax / fp8_max` (1.0 when absmax == 0).
@@ -6712,6 +7621,10 @@ def _triton_multi_quad_rbf_ce_fwd_op(
         raise ValueError(f"Bias shape mismatch: bias.shape={tuple(bias.shape)} vs V={weight.shape[0]}")
     if E < 1:
         raise ValueError("Expected at least one exit")
+    if E > _MAX_MULTI_EXITS:
+        raise ValueError(
+            f"multi-exit kernels support at most {_MAX_MULTI_EXITS} exits, got E={E}"
+        )
 
     device = h.device
     same_cuda = (
@@ -6844,6 +7757,10 @@ def _triton_multi_quad_rbf_ce_bwd_op(
 ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     device = h.device
     E, N, D = h.shape
+    if E > _MAX_MULTI_EXITS:
+        raise ValueError(
+            f"multi-exit kernels support at most {_MAX_MULTI_EXITS} exits, got E={E}"
+        )
     V, _ = weight.shape
     b_dtype = bias.dtype if bias is not None else weight.dtype
     c_dtype = c_det.dtype

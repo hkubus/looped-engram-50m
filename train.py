@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import argparse
 import errno
+import inspect
 import json
 import math
 import os
@@ -1365,6 +1366,21 @@ def train(args: argparse.Namespace) -> dict:
     accum_final_loss = torch.zeros((), dtype=torch.float32, device=device)
     inv_grad_accum = 1.0 / float(args.grad_accum)
     skipped_steps = 0
+
+    # P1-D: step wrapper that forwards the device-side non-finite flag to
+    # optimizers whose step() accepts found_inf (MuonAdamW). The flag stays a
+    # device tensor end to end -- no host readback, no sync. Other optimizers
+    # (plain AdamW) keep the plain call; their non-finite protection is the
+    # P0-6 grad zeroing above plus GradScaler's own skip when AMP is on.
+    _step_takes_found_inf = "found_inf" in inspect.signature(optimizer.step).parameters
+    step_nonfinite: Optional[torch.Tensor] = None
+
+    def _optimizer_step() -> None:
+        if _step_takes_found_inf:
+            optimizer.step(found_inf=step_nonfinite)
+        else:
+            optimizer.step()
+
     fp8_meta = {
         "fp8": {
             "enabled": bool(args.fp8),
@@ -1474,6 +1490,14 @@ def train(args: argparse.Namespace) -> dict:
 
             grad_norm_t: Optional[torch.Tensor] = None
             engram_grad_norm_t: Optional[torch.Tensor] = None
+            # P1-D: device-side flag, True when ANY clip group's grad norm is
+            # non-finite. Both groups are cross-masked (a NaN in the engram grads
+            # must not let the backbone step on stale momentum, and vice versa)
+            # and the flag is passed to MuonAdamW.step(found_inf=...) so the
+            # optimizer step is an exact no-op: stale momentum + weight decay
+            # cannot drift weights on a skipped step. Stays on device: zero
+            # host syncs on non-log steps. Reset every iteration.
+            step_nonfinite = None
             if args.grad_clip > 0:
                 if scaler.is_enabled():
                     scaler.unscale_(optimizer)
@@ -1485,6 +1509,9 @@ def train(args: argparse.Namespace) -> dict:
                 ]
                 if clip_groups:
                     norms = combined_grad_norms(clip_groups, device)
+                    # P1-D: cross-mask -- one shared finite flag for ALL groups.
+                    finite = torch.isfinite(torch.stack([n.float() for n in norms])).all()
+                    step_nonfinite = ~finite
                     for params, total_norm in zip(clip_groups, norms):
                         # P0-6 fix: non-finite total_norm (NaN/Inf grads) must produce
                         # a ZERO update, never bake NaN into weights. Two parts:
@@ -1495,8 +1522,8 @@ def train(args: argparse.Namespace) -> dict:
                         #     also masked_fill_ the grads with the broadcast device-side
                         #     finite flag, which overwrites NaN/Inf with 0.0 (a true
                         #     selection, not a multiplication). Both stay on device:
-                        #     zero host syncs.
-                        finite = torch.isfinite(total_norm)
+                        #     zero host syncs. P1-D: `finite` is the CROSS-GROUP flag
+                        #     (all groups masked when any group is non-finite).
                         clip_coef = args.grad_clip / (total_norm + 1e-6)
                         clip_coef_clamped = torch.clamp(clip_coef, max=1.0)
                         clip_coef_clamped = torch.where(
@@ -1545,8 +1572,10 @@ def train(args: argparse.Namespace) -> dict:
                 ]
                 if norm_groups:
                     norms = combined_grad_norms(norm_groups, device)
+                    # P1-D: cross-mask -- one shared finite flag for ALL groups.
+                    finite = torch.isfinite(torch.stack([n.float() for n in norms])).all()
+                    step_nonfinite = ~finite
                     for params, total_norm in zip(norm_groups, norms):
-                        finite = torch.isfinite(total_norm)
                         not_finite = ~finite
                         dense_grads = [
                             p.grad
@@ -1570,6 +1599,10 @@ def train(args: argparse.Namespace) -> dict:
             cached_log_losses: Optional[tuple[float, float]] = None
             cached_grad_norm: Optional[float] = None
             cached_engram_grad_norm: Optional[float] = None
+            # P1-D: hand the device-side finite flag straight to the optimizer
+            # step (MuonAdamW.step(found_inf=...)) so a non-finite step is an
+            # exact no-op -- no stale-momentum / weight-decay drift -- with ZERO
+            # host syncs: the flag stays a device tensor end to end.
             if scaler.is_enabled():
                 scaler.step(optimizer)
                 scaler.update()
@@ -1618,16 +1651,15 @@ def train(args: argparse.Namespace) -> dict:
                             flush=True,
                         )
                     else:
-                        optimizer.step()
+                        _optimizer_step()
                 else:
-                    # Non-log step: step directly with zero host syncs. The device-side
-                    # finite guard (P0-6) already zeroed any non-finite grads above
-                    # (via the where(isfinite(norm), coef, 0) mask on clip_coef for
-                    # --grad-clip > 0, or the zero_coef mask for --grad-clip 0), so
-                    # NaN/Inf can never reach optimizer.step() and corrupt weights.
-                    # The host only reads grad norms on log steps (for logging + the
-                    # skip-step warning), same as before.
-                    optimizer.step()
+                    # Non-log step: step directly with zero host syncs. The
+                    # device-side finite guard (P0-6) zeroed any non-finite grads
+                    # above, and P1-D passes the same device-side flag to
+                    # MuonAdamW.step(found_inf=...) so a non-finite step is an
+                    # exact no-op (no NaN baking, no stale momentum / weight-decay
+                    # drift) without reading the flag back to the host.
+                    _optimizer_step()
 
             tokens_seen += tokens_per_step
             tokens_since_log += tokens_per_step

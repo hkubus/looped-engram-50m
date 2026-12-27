@@ -2901,9 +2901,21 @@ def _engram_v4_hash_indices_op(
     B, T = c0.shape
     H = int(n_heads)
     device = c0.device
+    # P1-C: check the devices of ALL tensor inputs, not just c0 (mixed-device
+    # inputs would launch the kernel with host pointers and crash on CUDA).
+    same_device = (
+        c1.device == device
+        and c2.device == device
+        and m_c0.device == device
+        and m_c1.device == device
+        and m_c2.device == device
+        and primes.device == device
+        and offsets.device == device
+    )
     use_triton = (
         HAS_TRITON
         and c0.is_cuda
+        and same_device
         and c0.dtype == torch.int64
     )
     if not use_triton:
@@ -2916,7 +2928,15 @@ def _engram_v4_hash_indices_op(
 
     N = B * T
     indices = torch.empty((N, H), dtype=torch.int64, device=device)
-    signs = torch.empty((N, H), dtype=torch.float32, device=device)
+    # P0-B: when use_count_sketch=False the kernel skips the SIGN_ptr stores, so
+    # torch.empty would return uninitialized VRAM that fused_engram_v4_hash_gather
+    # then multiplies into the embeddings. Return exact ones instead (the gather
+    # also skips the multiply, but the op must never hand out uninitialized memory).
+    signs = (
+        torch.empty((N, H), dtype=torch.float32, device=device)
+        if use_count_sketch
+        else torch.ones((N, H), dtype=torch.float32, device=device)
+    )
     if N == 0:
         return indices.view(B, T, H), signs.view(B, T, H)
     BLOCK_T = 64
@@ -2998,7 +3018,11 @@ def fused_engram_v4_hash_gather(
         bool(use_count_sketch), H,
     )
     gathered = F.embedding(indices.reshape(-1), table_weight)
-    gathered = gathered * signs.reshape(-1, 1).to(dtype=gathered.dtype)
+    # P0-B: skip the sign multiply entirely when count-sketch is off (the signs
+    # buffer is exact ones in that case, so this is numerically identical and
+    # avoids reading a buffer the kernel never wrote).
+    if use_count_sketch:
+        gathered = gathered * signs.reshape(-1, 1).to(dtype=gathered.dtype)
     return gathered.view(B, T, H * D)
 
 
@@ -3116,19 +3140,24 @@ def _fused_ple_residual_op(
         HAS_TRITON
         and same_cuda
         and dim <= 1024
+        and dim >= 16
         and (dim & (dim - 1)) == 0
         and N > 0
     )
     if not use_triton:
         return ple_residual_ref(h_n, v, gate_weight, gate_bias, gamma).reshape(orig_shape)
 
-    out = torch.empty_like(h2)
+    # P1-B: never empty_like(h2) -- a transposed 2D input would leak non-contiguous
+    # strides into the row-major kernel stores. Allocate a fresh contiguous buffer.
+    h2 = h2.contiguous()
+    v2 = v2.contiguous()
+    out = torch.empty(h2.shape, device=h2.device, dtype=h2.dtype)
     BLOCK_N = 32
     BLOCK_D = 64 if dim >= 64 else dim
     grid = (triton.cdiv(N, BLOCK_N), triton.cdiv(dim, BLOCK_D))
     _ple_residual_kernel[grid](
-        h2.contiguous(),
-        v2.contiguous(),
+        h2,
+        v2,
         gate_weight.contiguous(),
         gate_bias.contiguous() if gate_bias is not None else gate_weight,
         out,
@@ -3156,7 +3185,10 @@ def _fused_ple_residual_fake(
 
 def _ple_residual_setup_context(ctx, inputs, output):
     h_n, v, gate_weight, gate_bias, gamma = inputs
-    ctx.save_for_backward(h_n, v, gate_weight, gate_bias, output)
+    # P2-A: `output` is not saved -- _ple_residual_backward recomputes the gate
+    # from (h_n, gate_weight, gate_bias) and never reads it, so saving it only
+    # wasted (B, T, D) VRAM per PLE site per loop.
+    ctx.save_for_backward(h_n, v, gate_weight, gate_bias)
     ctx.gamma = float(gamma)
     ctx.has_bias = gate_bias is not None
 
@@ -3172,7 +3204,7 @@ def _ple_residual_backward(ctx, grad_out):
       db  = sum(da, over all but last dim)
     Computed in fp32 for numerical parity with the eager reference, then cast back.
     """
-    h_n, v, gate_weight, gate_bias, out = ctx.saved_tensors
+    h_n, v, gate_weight, gate_bias = ctx.saved_tensors
     gamma = float(ctx.gamma)
     needs_dh = bool(ctx.needs_input_grad[0])
     needs_dv = bool(ctx.needs_input_grad[1])

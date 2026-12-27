@@ -304,11 +304,35 @@ class MuonAdamW(torch.optim.Optimizer):
         )
 
     @torch.no_grad()
-    def step(self, closure=None):
+    def step(self, closure=None, found_inf: Optional[torch.Tensor] = None):
+        """Single optimizer step.
+
+        P1-D (gate_r2): `found_inf` is an optional device-side 0-d tensor
+        (1.0 = skip this step, 0.0 = step normally) so a non-finite-grad step
+        can be an EXACT no-op with zero host syncs: stale momentum and
+        decoupled weight decay would otherwise still move weights after the
+        grads themselves were zeroed. The muon path gates the momentum-buffer
+        update, the weight-decay factor, and the orthogonalized update with
+        device-side where/mul on `found_inf`; the adamw path forwards
+        `found_inf` to the fused adamw kernel (which skips params AND state
+        exactly) or, on the non-fused fallback, scales the grads by
+        (1 - found_inf).
+        """
         loss = None
         if closure is not None:
             with torch.enable_grad():
                 loss = closure()
+
+        skip = None
+        keep = None
+        if found_inf is not None:
+            # normalize to a float32 0-d tensor: torch's fused adamw wrapper
+            # subtracts found_inf from the (float) step counters to undo its
+            # +1 on skipped steps, so a bool flag would raise
+            # "expected scalar type Float but found Bool".
+            found_inf = found_inf.reshape(()).to(dtype=torch.float32)
+            skip = found_inf.to(dtype=torch.bool)
+            keep = 1.0 - found_inf
 
         for group in self.param_groups:
             use_muon = bool(group.get("use_muon", False))
@@ -321,6 +345,16 @@ class MuonAdamW(torch.optim.Optimizer):
             lazy_lion = bool(group.get("lazy_lion", False))
             lr = float(group["lr"])
             wd = float(group["weight_decay"])
+
+            # P1-D: group types whose step functions cannot consume a device-side
+            # skip flag (hybrid_polar, lazy_lion, row_sparse -- opt-in flags, not
+            # the default training config) get their grads scaled by the
+            # device-side keep factor instead, which zeroes the gradient-driven
+            # part of their update on a skipped step.
+            if keep is not None and (use_hybrid_polar or lazy_lion or row_sparse):
+                for p in group["params"]:
+                    if p.grad is not None:
+                        p.grad.mul_(keep)
 
             if use_hybrid_polar:
                 mom = float(group.get("momentum", 0.95))
@@ -380,16 +414,40 @@ class MuonAdamW(torch.optim.Optimizer):
                 if not active_params:
                     continue
 
-                # Foreach momentum update & decoupled weight decay on full fused tensors
-                torch._foreach_mul_(active_bufs, momentum)
-                torch._foreach_add_(active_bufs, active_grads)
+                # Foreach momentum update & decoupled weight decay on full fused tensors.
+                # P1-D: when found_inf is provided, gate every mutation with the
+                # device-side skip flag so a skipped step is an exact no-op
+                # (weights AND momentum buffers untouched, zero host syncs).
+                if skip is not None:
+                    new_bufs = torch._foreach_add(
+                        torch._foreach_mul(active_bufs, momentum), active_grads
+                    )
+                    torch._foreach_copy_(
+                        active_bufs,
+                        [
+                            torch.where(skip, buf, new_buf)
+                            for buf, new_buf in zip(active_bufs, new_bufs)
+                        ],
+                    )
+                else:
+                    torch._foreach_mul_(active_bufs, momentum)
+                    torch._foreach_add_(active_bufs, active_grads)
                 updates = (
                     torch._foreach_add(active_grads, active_bufs, alpha=momentum)
                     if nesterov
                     else active_bufs
                 )
+                if keep is not None:
+                    updates = [u * keep for u in updates]
                 if wd != 0.0:
-                    torch._foreach_mul_(active_params, 1.0 - lr * wd)
+                    if keep is not None:
+                        # decoupled wd factor gated by the device-side keep flag:
+                        # 1 - lr*wd*keep == 1.0 (no-op) when the step is skipped.
+                        wd_factor = 1.0 - lr * wd * keep
+                        for p in active_params:
+                            p.mul_(wd_factor)
+                    else:
+                        torch._foreach_mul_(active_params, 1.0 - lr * wd)
 
                 # Zero-copy row/col-slicing for fused QKV, Gate+Up, and PreludeGate.gate_proj
                 # so each logical projection (Q, K, V, Gate, Up, h_n, p_normed) is orthogonalized
@@ -521,14 +579,28 @@ class MuonAdamW(torch.optim.Optimizer):
 
                 same_device = len({p.device for p in params_with_grad}) == 1
                 all_cuda = same_device and params_with_grad[0].is_cuda
-                use_fused = (
-                    self.use_fused_adamw
-                    and all_cuda
-                    and all(
-                        p.dtype in (torch.float32, torch.bfloat16, torch.float16)
-                        for p in params_with_grad
-                    )
+                fused_dtypes_ok = all(
+                    p.dtype in (torch.float32, torch.bfloat16, torch.float16)
+                    for p in params_with_grad
                 )
+                # P1-D: found_inf is only honored by the fused (single-tensor)
+                # adamw kernel; the foreach kernel hard-rejects it. When a
+                # device-side skip flag is provided, prefer the fused kernel
+                # (CPU fused adamw exists since torch 2.x) so the skip is an
+                # exact no-op for params AND state; otherwise fall back to
+                # scaling the grads by (1 - found_inf).
+                fused_supported = (
+                    same_device
+                    and fused_dtypes_ok
+                    and params_with_grad[0].device.type in ("cuda", "cpu")
+                )
+                use_fused = (
+                    (self.use_fused_adamw and all_cuda and fused_dtypes_ok)
+                    or (found_inf is not None and fused_supported)
+                )
+                adamw_found_inf = found_inf if (found_inf is not None and use_fused) else None
+                if found_inf is not None and not use_fused and keep is not None:
+                    grads = [g * keep for g in grads]
                 # Keep step tensors on CUDA when all params are on the same CUDA device so
                 # non-fused AdamW is also CUDAGraph-capturable without host-device syncs.
                 use_cuda_steps = use_fused or all_cuda
@@ -570,6 +642,7 @@ class MuonAdamW(torch.optim.Optimizer):
                     weight_decay=wd,
                     eps=eps,
                     maximize=False,
+                    found_inf=adamw_found_inf,
                 )
 
         return loss
@@ -1009,6 +1082,22 @@ def _partition_saved_param_names(
     return buckets
 
 
+def _state_dir0_size(st: dict[str, Any]) -> Optional[int]:
+    """Row count (dim-0 size) of an optimizer state entry's parameter-shaped tensor.
+
+    P2-B: state entries are dicts, not tensors -- reading `.shape[0]` off the dict
+    itself raised AttributeError when resuming legacy unfused q/k/v + gate state
+    into qkv_gate_proj. Pick the first param-shaped (ndim >= 1) tensor, honoring
+    the row_step special case like _state_matches_shape does.
+    """
+    for k, v in st.items():
+        if isinstance(v, torch.Tensor) and v.ndim >= 1:
+            if k == "row_step":
+                continue
+            return int(v.shape[0])
+    return None
+
+
 def _fuse_state_entries(
     states: list[dict[str, Any]],
     expected_shape: torch.Size,
@@ -1275,12 +1364,18 @@ def load_optimizer_state_compat(
                         if qkv_src in old_name_to_state:
                             qkv_st = old_name_to_state[qkv_src]
                         elif all(n in old_name_to_state for n in (qk, kk, vk)):
+                            # P2-B: old_name_to_state[gate_src] is a state dict, not a
+                            # tensor; take the gate row count from its param-shaped
+                            # tensor via _state_dir0_size.
+                            qkv_rows: Optional[int] = None
+                            if gate_src in old_name_to_state:
+                                gate_rows = _state_dir0_size(old_name_to_state[gate_src])
+                                if gate_rows is not None and p.shape[0] > gate_rows:
+                                    qkv_rows = p.shape[0] - gate_rows
                             qkv_st = _fuse_state_entries(
                                 [old_name_to_state[n] for n in (qk, kk, vk)],
-                                torch.Size(
-                                    [p.shape[0] - old_name_to_state[gate_src].shape[0], p.shape[1]]
-                                )
-                                if gate_src in old_name_to_state
+                                torch.Size([qkv_rows, p.shape[1]])
+                                if qkv_rows is not None
                                 else p.shape,
                             )
                         if qkv_st is not None and gate_src in old_name_to_state:

@@ -214,13 +214,17 @@ def test_p0_2_no_other_exit_token_stride_swaps_in_dx_dw():
         # for 2D, stride_*d for the [E,N,D] multi-exit layout), never the exit stride
         # (stride_*en) for per-token advancement.
         # Pattern: <var>_step = BLOCK_<X> * stride_<something>
+        # P2-C (gate_r2): the capture group must be (\w+)_step so var_name is the
+        # variable name without the "_step" suffix; the old (\w+_step) captured
+        # e.g. "q_step" and compared it against "q_step"/"h_step" incorrectly,
+        # making the check vacuous.
         for m in re.finditer(r"(\w+)_step\s*=\s*BLOCK_\w+\s*\*\s*(stride_\w+)", ksrc):
             var_name, stride_name = m.group(1), m.group(2)
             # q/h pointer steps advance over tokens: must use token stride (qd/hd),
             # not exit stride (qen/hen).
-            if var_name in ("q_step", "h_step"):
+            if var_name in ("q", "h"):
                 assert not stride_name.endswith("en"), (
-                    f"P0-2: {kernel_name} {var_name} uses exit stride {stride_name} "
+                    f"P0-2: {kernel_name} {var_name}_step uses exit stride {stride_name} "
                     f"(should be token stride)"
                 )
 
@@ -1322,8 +1326,11 @@ def test_p2_1_powlu_ref_backward_clamps_to_zero():
     dgu = _powlu_m3_bwd_ref(dy, gate_up)
     d_gate = dgu[0, :2]
     assert torch.isfinite(d_gate).all()
-    assert (d_gate.abs() < 1e-10).all(), (
-        f"P2-1: ref d_gate at tiny g should be ~0, got {d_gate}"
+    # P2-C (gate_r2): assert EXACT zero, not < 1e-10. The old bug produced
+    # ~3.5e-38 at g=1e-30, which still satisfied < 1e-10 and let the test pass
+    # with the clamp fully reverted (mutant check proved it).
+    assert (d_gate == 0.0).all(), (
+        f"P2-1: ref d_gate at tiny g must clamp to exactly 0.0, got {d_gate}"
     )
 
 

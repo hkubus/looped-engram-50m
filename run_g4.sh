@@ -186,9 +186,11 @@ esac
 # RTX5090=1, G4_96GB=1) always win over auto-detection.
 GPU_NAME="$(nvidia-smi --query-gpu=name --format=csv,noheader 2>/dev/null | head -1 || true)"
 GPU_VRAM_MB="$(nvidia-smi --query-gpu=memory.total --format=csv,noheader,nounits 2>/dev/null | head -1 || true)"
-# P2-3 fix: guard against non-numeric nvidia-smi output before using -lt/-ge/-gt.
-# Without this, a non-numeric GPU_VRAM_MB (e.g. "N/A", empty, error text) makes bash
-# -lt fail with "integer expression expected" and silently skips the preset detection.
+# P2-3/P2-D fix: trim whitespace, then guard against non-numeric nvidia-smi output
+# before using -lt/-ge/-gt. Without this, a non-numeric GPU_VRAM_MB (e.g. "N/A",
+# empty, error text, or " 32607 MiB"-style padded output) makes bash -lt fail with
+# "integer expression expected" and silently skips the preset detection.
+GPU_VRAM_MB="$(echo "$GPU_VRAM_MB" | tr -d '[:space:]')"
 if ! [[ "$GPU_VRAM_MB" =~ ^[0-9]+$ ]]; then
   GPU_VRAM_MB=0
 fi
