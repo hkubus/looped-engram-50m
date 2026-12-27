@@ -97,6 +97,10 @@ gpu_image = (
         str(REPO_ROOT / "logit_shards.py"),
         remote_path="/app/logit_shards.py",
     )
+    .add_local_file(
+        str(REPO_ROOT / "data.py"),
+        remote_path="/app/data.py",
+    )
 )
 
 
@@ -124,6 +128,35 @@ def _cp_list_files(base_url: str, pw: str | None = None) -> dict[str, int]:
     return {f["href"]: int(f["sz"]) for f in data.get("files", [])}
 
 
+def _cp_free_gib(pw: str | None = None) -> float | None:
+    import re
+    import requests
+
+    headers = _cp_auth_header(pw) if pw else {}
+    r = requests.get(f"{CP_BASE}/?ls", headers=headers, timeout=30)
+    r.raise_for_status()
+    srvinf = str(r.json().get("srvinf", ""))
+    m = re.search(r"([0-9]+(?:\.[0-9]+)?)\s*(KiB|MiB|GiB|TiB|KB|MB|GB|TB)\s+free", srvinf)
+    if not m:
+        return None
+    val = float(m.group(1))
+    unit = m.group(2)
+    scale = {
+        "KiB": 1 / (1024 * 1024),
+        "MiB": 1 / 1024,
+        "GiB": 1.0,
+        "TiB": 1024.0,
+        "KB": 1000 / (1024**3),
+        "MB": 1000**2 / (1024**3),
+        "GB": 1000**3 / (1024**3),
+        "TB": 1000**4 / (1024**3),
+    }[unit]
+    return val * scale
+
+
+MIN_FREE_GIB = 12.0
+
+
 def _cp_put_file(local_path: Path, remote_name: str, pw: str, *, max_retries: int = 4) -> None:
     import requests
 
@@ -133,8 +166,12 @@ def _cp_put_file(local_path: Path, remote_name: str, pw: str, *, max_retries: in
     last_err: Exception | None = None
     for attempt in range(max_retries):
         try:
+            # Remove any existing partial file first so copyparty doesn't rename retries.
+            del_r = requests.delete(url, headers=headers, timeout=30)
+            if del_r.status_code not in (200, 204, 404):
+                del_r.raise_for_status()
             with local_path.open("rb") as f:
-                r = requests.put(url, data=f, headers=headers, timeout=(30, 1800))
+                r = requests.put(url, data=f, headers=headers, timeout=(60, 7200))
             r.raise_for_status()
             remote_files = _cp_list_files(CP_LOGITS_BASE, pw)
             remote_sz = remote_files.get(remote_name, -1)
@@ -314,7 +351,13 @@ def upload_shard_from_volume(out_name: str, entry: dict[str, Any]) -> dict[str, 
     if not src.exists():
         raise FileNotFoundError(f"Staged shard not found on volume: {src}")
     t0 = time.monotonic()
-    print(f"[cpu-upload] uploading {out_name} ({src.stat().st_size / 1e9:.3f} GB)...", flush=True)
+    free_gib = _cp_free_gib(pw)
+    if free_gib is not None and free_gib < MIN_FREE_GIB:
+        raise RuntimeError(
+            f"cp.hkub.us free space guard triggered before uploading {out_name}: "
+            f"{free_gib:.2f} GiB free < {MIN_FREE_GIB:.1f} GiB minimum (shard kept on volume)"
+        )
+    print(f"[cpu-upload] uploading {out_name} ({src.stat().st_size / 1e9:.3f} GB, cp_free={free_gib if free_gib is not None else 'unknown'} GiB)...", flush=True)
     _cp_put_file(src, out_name, pw)
     updated_manifest = _cp_merge_and_put_manifest(entry, pw)
     src.unlink(missing_ok=True)
@@ -484,6 +527,15 @@ def run_gpu_extract(
         lsteps = logit_positions_per_seq(seq_len, stride)
 
         for idx, name in enumerate(targets):
+            free_gib = _cp_free_gib(pw)
+            if free_gib is not None and free_gib < MIN_FREE_GIB:
+                print(
+                    f"[space-guard] stopping cleanly before {name}: "
+                    f"{free_gib:.2f} GiB free < {MIN_FREE_GIB:.1f} GiB minimum",
+                    flush=True,
+                )
+                stopped_for_budget = True
+                break
             elapsed = time.monotonic() - t_container
             remaining = budget_seconds - elapsed
             if elapsed >= budget_seconds or (idx > 0 and remaining < est_shard_s * 0.90):

@@ -585,6 +585,10 @@ def test_multi_exit_ce_fused_kernel_parity_cuda(E):
     h, q, w, c, t, b = _make_multi_ce_inputs(E=E, V=512, D=64, N=129, seed=51)
     h, q, w, b = h.cuda(), q.cuda(), w.cuda(), b.cuda()
     c, t = c.cuda(), t.cuda()
+    # .cuda() creates non-leaf tensors; retain_grad() so .grad is populated after backward.
+    for tensor in (h, q, w, b):
+        if tensor is not None and tensor.requires_grad:
+            tensor.retain_grad()
     multi = triton_quad_rbf_multi_cross_entropy(h, q, w, t, c_det=c, bias=b)
     singles = torch.stack([
         triton_quad_rbf_cross_entropy(h[e], q[e], w, t, c_det=c, bias=b)

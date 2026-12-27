@@ -3037,12 +3037,33 @@ def ple_residual_ref(
     gate_bias: torch.Tensor | None,
     gamma: float,
 ) -> torch.Tensor:
-    """Reference PLE residual: gamma * sigmoid(h_n @ W_g^T + b_g) * v."""
-    gate = torch.sigmoid(F.linear(h_n, gate_weight, gate_bias))
-    out = gate * v
+    """Reference PLE residual: gamma * sigmoid(h_n @ W_g^T + b_g) * v.
+
+    Handles mixed dtypes (e.g. bf16 activations under autocast with fp32 weights)
+    by computing in fp32 and casting back, matching the triton kernel's behavior.
+    For fp32/fp64 inputs, computes in the input dtype to preserve gradcheck precision.
+    """
+    out_dtype = h_n.dtype
+    # Only upcast to fp32 when inputs are lower precision (bf16/fp16).
+    # fp32/fp64 inputs keep their dtype for gradcheck compatibility.
+    if h_n.dtype in (torch.float16, torch.bfloat16) or gate_weight.dtype in (torch.float16, torch.bfloat16):
+        compute_dtype = torch.float32
+        h_c = h_n.to(compute_dtype)
+        w_c = gate_weight.to(compute_dtype)
+        b_c = gate_bias.to(compute_dtype) if gate_bias is not None else None
+        v_c = v.to(compute_dtype)
+    else:
+        # Same-dtype or fp32/fp64: compute directly, but ensure dtype consistency.
+        compute_dtype = h_n.dtype
+        h_c = h_n
+        w_c = gate_weight.to(compute_dtype) if gate_weight.dtype != compute_dtype else gate_weight
+        b_c = gate_bias.to(compute_dtype) if gate_bias is not None and gate_bias.dtype != compute_dtype else gate_bias
+        v_c = v.to(compute_dtype) if v.dtype != compute_dtype else v
+    gate = torch.sigmoid(F.linear(h_c, w_c, b_c))
+    out = gate * v_c
     if gamma != 1.0:
         out = out * gamma
-    return out
+    return out.to(out_dtype) if out.dtype != out_dtype else out
 
 
 if HAS_TRITON:

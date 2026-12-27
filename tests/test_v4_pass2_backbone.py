@@ -181,10 +181,13 @@ def test_qkv_gate_fused_forward_parity():
     qkv_r = F.linear(x, w[:qkv_rows], None)  # no bias on qkv rows
     gate_r = F.linear(x, w[qkv_rows:], None)  # raw GEMM: no bias yet
 
-    assert torch.equal(qkv_f, qkv_r)
-    assert torch.equal(gate_f, gate_r)
+    # GEMM outputs may differ by 1 ulp on CPU (MKL/oneDNN vectorization differences
+    # between fused and sliced GEMM shapes). Use assert_close with tight tolerance
+    # instead of bitwise equal. On CUDA these are typically bitwise identical.
+    torch.testing.assert_close(qkv_f, qkv_r, rtol=1e-5, atol=1e-6)
+    torch.testing.assert_close(gate_f, gate_r, rtol=1e-5, atol=1e-6)
     # gate bias is added in forward() after slicing:
-    assert torch.equal(gate_f + b, F.linear(x, w[qkv_rows:], b))
+    torch.testing.assert_close(gate_f + b, F.linear(x, w[qkv_rows:], b), rtol=1e-5, atol=1e-6)
 
     # slice-view properties
     assert torch.equal(attn.qkv_proj.weight, w[:qkv_rows])

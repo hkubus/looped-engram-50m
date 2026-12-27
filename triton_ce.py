@@ -2279,19 +2279,17 @@ if HAS_TRITON:
         # whenever that exit is computed at all (probs feed every gradient), so the
         # tile loads are guarded only by COMPUTE_DA/COMPUTE_DB. only the accumulation
         # dots and the stores are per-output guarded.
-        LOAD_HA = COMPUTE_DA
-        LOAD_QA = COMPUTE_DA
-        LOAD_HB = COMPUTE_DB
-        LOAD_QB = COMPUTE_DB
-        ACC_DHA = COMPUTE_DA and NEEDS_DHA
-        ACC_DQA = COMPUTE_DA and (NEEDS_DQA or NEEDS_DC)
-        ACC_DHB = COMPUTE_DB and NEEDS_DHB
-        ACC_DQB = COMPUTE_DB and (NEEDS_DQB or NEEDS_DC)
+        # NOTE: do not alias COMPUTE_DA/COMPUTE_DB into intermediate variables
+        # (e.g. `LOAD_HA = COMPUTE_DA`) -- triton 3.8 fails to propagate the
+        # constexpr through the alias, causing "ha_tile is not defined" at
+        # compile time when the aliased guard is skipped but the direct guard
+        # is not. Use COMPUTE_DA/COMPUTE_DB directly in all guards.
+        # ACC_* guards are also inlined below for the same reason.
 
         if COMPUTE_DA:
             scale_a = tl.load(SCALEA_ptr)
             lse_a = tl.load(LSEA_ptr + n_offs, mask=n_mask, other=float("inf"))
-            if LOAD_HA:
+            if COMPUTE_DA:
                 ha_ptrs = (
                     HA_ptr
                     + n_offs[:, None].to(tl.int64) * stride_han
@@ -2303,7 +2301,7 @@ if HAS_TRITON:
                     ha_tile = tl.load(
                         ha_ptrs, mask=n_mask[:, None] & d_mask[None, :], other=0.0, eviction_policy="evict_first"
                     )
-            if LOAD_QA:
+            if COMPUTE_DA:
                 qa_ptrs = (
                     QA_ptr
                     + n_offs[:, None].to(tl.int64) * stride_qan
@@ -2315,15 +2313,15 @@ if HAS_TRITON:
                     qa_tile = tl.load(
                         qa_ptrs, mask=n_mask[:, None] & d_mask[None, :], other=0.0, eviction_policy="evict_first"
                     )
-            if ACC_DHA:
+            if COMPUTE_DA and NEEDS_DHA:
                 dha_acc = tl.zeros([BLOCK_N, D_PAD], dtype=tl.float32)
-            if ACC_DQA:
+            if COMPUTE_DA and (NEEDS_DQA or NEEDS_DC):
                 dqa_acc = tl.zeros([BLOCK_N, D_PAD], dtype=tl.float32)
 
         if COMPUTE_DB:
             scale_b = tl.load(SCALEB_ptr)
             lse_b = tl.load(LSEB_ptr + n_offs, mask=n_mask, other=float("inf"))
-            if LOAD_HB:
+            if COMPUTE_DB:
                 hb_ptrs = (
                     HB_ptr
                     + n_offs[:, None].to(tl.int64) * stride_hbn
@@ -2335,7 +2333,7 @@ if HAS_TRITON:
                     hb_tile = tl.load(
                         hb_ptrs, mask=n_mask[:, None] & d_mask[None, :], other=0.0, eviction_policy="evict_first"
                     )
-            if LOAD_QB:
+            if COMPUTE_DB:
                 qb_ptrs = (
                     QB_ptr
                     + n_offs[:, None].to(tl.int64) * stride_qbn
@@ -2347,9 +2345,9 @@ if HAS_TRITON:
                     qb_tile = tl.load(
                         qb_ptrs, mask=n_mask[:, None] & d_mask[None, :], other=0.0, eviction_policy="evict_first"
                     )
-            if ACC_DHB:
+            if COMPUTE_DB and NEEDS_DHB:
                 dhb_acc = tl.zeros([BLOCK_N, D_PAD], dtype=tl.float32)
-            if ACC_DQB:
+            if COMPUTE_DB and (NEEDS_DQB or NEEDS_DC):
                 dqb_acc = tl.zeros([BLOCK_N, D_PAD], dtype=tl.float32)
 
         v_init = tl.arange(0, BLOCK_V)
@@ -2398,12 +2396,12 @@ if HAS_TRITON:
                     logits_a = tl.where(v_mask[None, :], logits_a, float("-inf"))
                 pa = tl.exp2(logits_a * LOG2E - lse_a[:, None])
                 pa_c = (pa * PROB_SCALE).to(w_tile.dtype) if PROB_SCALE != 1.0 else pa.to(w_tile.dtype)
-                if ACC_DHA:
+                if COMPUTE_DA and NEEDS_DHA:
                     if USE_IEEE:
                         dha_acc = tl.dot(pa_c, w_tile, acc=dha_acc, input_precision="ieee", out_dtype=tl.float32)
                     else:
                         dha_acc = tl.dot(pa_c, w_tile, acc=dha_acc, out_dtype=tl.float32)
-                if ACC_DQA:
+                if COMPUTE_DA and (NEEDS_DQA or NEEDS_DC):
                     if USE_IEEE:
                         dqa_acc = tl.dot(pa_c, w2_tile, acc=dqa_acc, input_precision="ieee", out_dtype=tl.float32)
                     else:
@@ -2424,12 +2422,12 @@ if HAS_TRITON:
                     logits_b = tl.where(v_mask[None, :], logits_b, float("-inf"))
                 pb = tl.exp2(logits_b * LOG2E - lse_b[:, None])
                 pb_c = (pb * PROB_SCALE).to(w_tile.dtype) if PROB_SCALE != 1.0 else pb.to(w_tile.dtype)
-                if ACC_DHB:
+                if COMPUTE_DB and NEEDS_DHB:
                     if USE_IEEE:
                         dhb_acc = tl.dot(pb_c, w_tile, acc=dhb_acc, input_precision="ieee", out_dtype=tl.float32)
                     else:
                         dhb_acc = tl.dot(pb_c, w_tile, acc=dhb_acc, out_dtype=tl.float32)
-                if ACC_DQB:
+                if COMPUTE_DB and (NEEDS_DQB or NEEDS_DC):
                     if USE_IEEE:
                         dqb_acc = tl.dot(pb_c, w2_tile, acc=dqb_acc, input_precision="ieee", out_dtype=tl.float32)
                     else:
@@ -2444,12 +2442,9 @@ if HAS_TRITON:
 
         # Target-row gathers are per-output as well: only gather w_target when some
         # exit needs a dh output, and w2_target only when some dq/dc output needs it.
-        NEED_WT = (COMPUTE_DA and NEEDS_DHA) or (COMPUTE_DB and NEEDS_DHB)
-        NEED_W2T = (
-            (COMPUTE_DA and (NEEDS_DQA or NEEDS_DC))
-            or (COMPUTE_DB and (NEEDS_DQB or NEEDS_DC))
-        )
-        if NEED_WT or NEED_W2T:
+        # NOTE: constexpr aliases (NEED_WT/NEED_W2T) are inlined below because
+        # triton 3.8 does not propagate constexpr through variable assignment.
+        if (COMPUTE_DA and NEEDS_DHA) or (COMPUTE_DB and NEEDS_DHB) or (COMPUTE_DA and (NEEDS_DQA or NEEDS_DC)) or (COMPUTE_DB and (NEEDS_DQB or NEEDS_DC)):
             wt_ptrs = (
                 W_ptr
                 + safe_t[:, None].to(tl.int64) * stride_wv
@@ -2459,7 +2454,7 @@ if HAS_TRITON:
                 w_target = tl.load(wt_ptrs, mask=valid[:, None], other=0.0)
             else:
                 w_target = tl.load(wt_ptrs, mask=valid[:, None] & d_mask[None, :], other=0.0)
-            if NEED_W2T:
+            if (COMPUTE_DA and (NEEDS_DQA or NEEDS_DC)) or (COMPUTE_DB and (NEEDS_DQB or NEEDS_DC)):
                 w2_target = (w_target.to(tl.float32) * w_target.to(tl.float32) - w2_mean[None, :]).to(w_target.dtype)
 
         if COMPUTE_DA:
