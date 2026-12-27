@@ -469,8 +469,12 @@ def test_model_quad_grads_flow_to_emb_proj_quad_and_c_det():
     out.loss.backward()
 
     assert model.emb_proj_quad is not None
-    assert model.emb_proj_quad.weight.grad is not None
-    assert model.emb_proj_quad.weight.grad.abs().max().item() > 0
+    # Pass 2B: emb_proj_quad is a slice view of the fused emb_proj_out_quad parameter;
+    # grads flow to the quad rows of the fused weight.
+    fused_w = model.emb_proj_out_quad.weight
+    assert fused_w.grad is not None
+    quad_grad = fused_w.grad[model.cfg.d_emb :]
+    assert quad_grad.abs().max().item() > 0
     assert model.quad_c_det is not None
     assert model.quad_c_det.grad is not None
     assert model.quad_c_det.grad.abs().item() > 0

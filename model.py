@@ -1052,7 +1052,22 @@ class GQAAttention(nn.Module):
         self.use_gated_attn = bool(getattr(cfg, "use_gated_attn", False))
 
         # Fused QKV linear: 1 wider GEMM (dim -> q_dim + 2*kv_dim) instead of 3 small GEMMs.
-        self.qkv_proj = nn.Linear(self.dim, self.q_dim + 2 * self.kv_dim, bias=False)
+        # Pass 2B: when attn_gate is enabled, the gate projection is fused into the
+        # same GEMM (`qkv_gate_proj`, dim -> q_dim + 2*kv_dim + n_heads, with bias on
+        # the gate rows only); `qkv_proj` / `gate_proj` remain as slice-view properties
+        # so existing checkpoints, Muon param_splits, and param-group rules are preserved.
+        if self.use_gated_attn:
+            self.qkv_gate_proj = nn.Linear(
+                self.dim, self.q_dim + 2 * self.kv_dim + self.n_heads, bias=True
+            )
+            with torch.no_grad():
+                nn.init.zeros_(self.qkv_gate_proj.bias)
+                nn.init.constant_(
+                    self.qkv_gate_proj.bias[self.q_dim + 2 * self.kv_dim :], 1.0
+                )
+        else:
+            self.qkv_proj = nn.Linear(self.dim, self.q_dim + 2 * self.kv_dim, bias=False)
+            self.qkv_gate_proj: Optional[nn.Linear] = None
         self.o_proj = nn.Linear(self.q_dim, self.dim, bias=False)
 
         if self.per_head_qk_norm:
@@ -1062,12 +1077,44 @@ class GQAAttention(nn.Module):
             self.q_norm = RMSNorm(self.head_dim, eps=cfg.norm_eps)
             self.k_norm = RMSNorm(self.head_dim, eps=cfg.norm_eps)
 
-        if self.use_gated_attn:
-            self.gate_proj: Optional[nn.Linear] = nn.Linear(self.dim, self.n_heads, bias=True)
-            nn.init.normal_(self.gate_proj.weight, mean=0.0, std=cfg.init_std)
-            nn.init.constant_(self.gate_proj.bias, 1.0)
-        else:
-            self.gate_proj = None
+    @property
+    def qkv_proj(self) -> nn.Linear:
+        """Slice view of the fused `qkv_gate_proj` (rows [0, q_dim + 2*kv_dim), no bias).
+
+        When attn_gate is disabled, a real `qkv_proj` module is registered instead and
+        this property returns it directly (dynamo-compatible via _modules lookup).
+        """
+        modules = self.__dict__.get("_modules", {})
+        real = modules.get("qkv_proj")
+        if real is not None:
+            return real
+        fused = modules.get("qkv_gate_proj")
+        if fused is None:
+            raise AttributeError("qkv_proj")
+        return _LinearSliceView(fused, 0, self.q_dim + 2 * self.kv_dim)
+
+    @qkv_proj.setter
+    def qkv_proj(self, value: nn.Linear) -> None:
+        # Non-gated configs assign a real nn.Linear here during __init__.
+        self.__dict__.setdefault("_modules", {})["qkv_proj"] = value
+
+    @property
+    def gate_proj(self) -> Optional[nn.Linear]:
+        """Slice view of the fused `qkv_gate_proj` gate rows (with bias), or None."""
+        modules = self.__dict__.get("_modules", {})
+        real = modules.get("gate_proj")
+        if real is not None:
+            return real
+        fused = modules.get("qkv_gate_proj")
+        if fused is None:
+            return None
+        return _LinearSliceView(fused, self.q_dim + 2 * self.kv_dim, self.n_heads)
+
+    @gate_proj.setter
+    def gate_proj(self, value: Optional[nn.Linear]) -> None:
+        # Legacy assignment path; ignored when the fused module exists (read-only view).
+        if value is not None:
+            self.__dict__.setdefault("_modules", {})["gate_proj"] = value
 
     def _load_from_state_dict(
         self,
@@ -1079,7 +1126,8 @@ class GQAAttention(nn.Module):
         unexpected_keys,
         error_msgs,
     ) -> None:
-        # Seamlessly load legacy unfused (q_proj, k_proj, v_proj) checkpoints.
+        # Seamlessly load legacy unfused (q_proj, k_proj, v_proj) checkpoints and
+        # legacy (qkv_proj + gate_proj) checkpoints into the fused qkv_gate_proj.
         # PyTorch's load_state_dict() shallow-copies state_dict before descending so
         # _load_from_state_dict can rewrite keys in-place for child modules.
         qkv_k = prefix + "qkv_proj.weight"
@@ -1090,6 +1138,34 @@ class GQAAttention(nn.Module):
                 state_dict[qkv_k] = torch.cat(
                     (state_dict.pop(qk), state_dict.pop(kk), state_dict.pop(vk)), dim=0
                 )
+        fused_k = prefix + "qkv_gate_proj.weight"
+        fused_b = prefix + "qkv_gate_proj.bias"
+        gate_w, gate_b = prefix + "gate_proj.weight", prefix + "gate_proj.bias"
+        if fused_k not in state_dict and qkv_k in state_dict and gate_w in state_dict:
+            w_qkv, w_g = state_dict[qkv_k], state_dict[gate_w]
+            b_g = state_dict.get(gate_b)
+            if (
+                w_qkv.ndim == 2
+                and w_g.ndim == 2
+                and w_qkv.shape[1] == w_g.shape[1] == self.dim
+                and w_qkv.shape[0] == self.q_dim + 2 * self.kv_dim
+                and w_g.shape[0] == self.n_heads
+            ):
+                state_dict[fused_k] = torch.cat(
+                    (state_dict.pop(qkv_k), state_dict.pop(gate_w)), dim=0
+                )
+                if b_g is not None:
+                    state_dict[fused_b] = torch.cat(
+                        (
+                            torch.zeros(
+                                self.q_dim + 2 * self.kv_dim,
+                                dtype=b_g.dtype,
+                                device=b_g.device,
+                            ),
+                            state_dict.pop(gate_b),
+                        ),
+                        dim=0,
+                    )
         super()._load_from_state_dict(
             state_dict, prefix, local_metadata, strict, missing_keys, unexpected_keys, error_msgs
         )
@@ -1106,7 +1182,14 @@ class GQAAttention(nn.Module):
         return_v: bool = False,
     ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
         B, T, _ = x.shape
-        qkv = self.qkv_proj(x)
+        gate_logits: Optional[torch.Tensor] = None
+        if self.qkv_gate_proj is not None:
+            # Pass 2B: ONE fused GEMM produces qkv + attn gate logits; split afterward.
+            fused = self.qkv_gate_proj(x)
+            qkv = fused[..., : self.q_dim + 2 * self.kv_dim]
+            gate_logits = fused[..., self.q_dim + 2 * self.kv_dim :]
+        else:
+            qkv = self.qkv_proj(x)
 
         if self.use_fused_ops:
             # Single-pass QKV split + QK RMSNorm (shared or per-head) + interleaved RoPE in BTHD layout.
@@ -1166,11 +1249,11 @@ class GQAAttention(nn.Module):
             is_causal=is_causal,
             attn_mask=attn_mask,
         )
-        if self.gate_proj is not None:
+        if gate_logits is not None:
             # Apply output gate AFTER transpose: gate is (B, H, T, 1) broadcast over
             # head_dim, so multiplying post-transpose (B, T, H, D) avoids materializing
             # the transposed gate tensor (~4.8 GiB HBM/fwd saved at scale).
-            gate = torch.sigmoid(self.gate_proj(x)).view(B, T, self.n_heads, 1)
+            gate = torch.sigmoid(gate_logits).view(B, T, self.n_heads, 1)
             out = out.transpose(1, 2) * gate
         else:
             out = out.transpose(1, 2)
@@ -1510,6 +1593,47 @@ class PreludeGate(nn.Module):
         return self.forward_with_prelude(h, h_prelude, p_n, p_logit)
 
 
+class _LinearSliceView:
+    """Read-only row-slice view of a fused nn.Linear weight, mimicking the nn.Linear API.
+
+    Used for fused projections (Pass 2B): `emb_proj_out` / `emb_proj_quad` are slices of
+    the single `emb_proj_out_quad` parameter, and `attn.gate_proj` is a slice of the fused
+    `qkv_gate_proj`. The view is NOT an nn.Module, so it never appears in
+    `named_modules()` / `state_dict()`; the fused parameter keeps one canonical key.
+    """
+
+    __slots__ = ("_fused", "_start", "_size")
+
+    def __init__(self, fused: nn.Linear, start: int, size: int) -> None:
+        self._fused = fused
+        self._start = int(start)
+        self._size = int(size)
+
+    @property
+    def weight(self) -> torch.Tensor:
+        return self._fused.weight[self._start : self._start + self._size]
+
+    @property
+    def bias(self) -> Optional[torch.Tensor]:
+        b = self._fused.bias
+        if b is None:
+            return None
+        return b[self._start : self._start + self._size]
+
+    @property
+    def in_features(self) -> int:
+        return self._fused.in_features
+
+    @property
+    def out_features(self) -> int:
+        return self._size
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return F.linear(x, self.weight, self.bias)
+
+    __call__ = forward
+
+
 class BaseFactorizedLM(nn.Module):
     """Shared factorized tied input/output embeddings and RoPE utilities."""
 
@@ -1523,15 +1647,19 @@ class BaseFactorizedLM(nn.Module):
 
         self.tok_emb = nn.Embedding(cfg.vocab_size, cfg.d_emb)
         self.emb_proj_in = nn.Linear(cfg.d_emb, cfg.dim, bias=False)
-        self.emb_proj_out = nn.Linear(cfg.dim, cfg.d_emb, bias=False)
         self.use_quad_rbf_head = bool(getattr(cfg, "use_quad_rbf_head", False))
         if self.use_quad_rbf_head:
             # Signed Hermite-2 Quad-RBF output head (reuses single W_out, +37K-49K params):
             # z_v = <x, w_v> + c_det * <q, w_v^2 - sigma^2> + b_v  (lifts single-softmax rank 65 -> 129)
-            self.emb_proj_quad: Optional[nn.Linear] = nn.Linear(cfg.dim, cfg.d_emb, bias=False)
+            # Pass 2B: `emb_proj_out` (h) and `emb_proj_quad` (q) are fused into ONE
+            # `emb_proj_out_quad` GEMM (dim -> 2*d_emb); the `emb_proj_out` / `emb_proj_quad`
+            # names remain as read-only slice-view properties so existing checkpoints,
+            # optimizer state migration, and param-group rules keep working unchanged.
+            self.emb_proj_out_quad = nn.Linear(cfg.dim, 2 * cfg.d_emb, bias=False)
             self.quad_c_det: Optional[nn.Parameter] = nn.Parameter(torch.tensor(0.05))
         else:
-            self.emb_proj_quad = None
+            self.emb_proj_out = nn.Linear(cfg.dim, cfg.d_emb, bias=False)
+            self.emb_proj_out_quad: Optional[nn.Linear] = None
             self.quad_c_det = None
         if getattr(cfg, "vocab_bias", False):
             self.vocab_bias: Optional[nn.Parameter] = nn.Parameter(torch.zeros(cfg.vocab_size))
@@ -1539,6 +1667,79 @@ class BaseFactorizedLM(nn.Module):
             self.vocab_bias = None
         self.final_norm = RMSNorm(cfg.dim, eps=cfg.norm_eps)
         self.rope = RotaryEmbedding(cfg.head_dim, cfg.max_seq_len, cfg.rope_theta)
+
+    @property
+    def emb_proj_out(self) -> nn.Linear:
+        """Slice view of the fused `emb_proj_out_quad` weight (rows [0, d_emb)).
+
+        Returns a lightweight `_LinearSliceView` (not a registered submodule) so the
+        fused parameter keeps a single canonical state_dict key while legacy code
+        paths (`emb_proj_out.weight`, FP8 filters, init) keep working unchanged.
+        When the quad head is disabled, a real `emb_proj_out` module is registered
+        instead and this property returns it directly.
+        """
+        modules = self.__dict__.get("_modules", {})
+        real = modules.get("emb_proj_out")
+        if real is not None:
+            return real
+        fused = modules.get("emb_proj_out_quad")
+        if fused is None:
+            raise AttributeError("emb_proj_out")
+        return _LinearSliceView(fused, 0, self.cfg.d_emb)
+
+    @emb_proj_out.setter
+    def emb_proj_out(self, value: nn.Linear) -> None:
+        # Non-quad configs assign a real nn.Linear here during __init__.
+        self.__dict__.setdefault("_modules", {})["emb_proj_out"] = value
+
+    @property
+    def emb_proj_quad(self) -> Optional[nn.Linear]:
+        """Slice view of the fused `emb_proj_out_quad` weight (rows [d_emb, 2*d_emb))."""
+        modules = self.__dict__.get("_modules", {})
+        real = modules.get("emb_proj_quad")
+        if real is not None:
+            return real
+        fused = modules.get("emb_proj_out_quad")
+        if fused is None:
+            return None
+        return _LinearSliceView(fused, self.cfg.d_emb, self.cfg.d_emb)
+
+    @emb_proj_quad.setter
+    def emb_proj_quad(self, value: Optional[nn.Linear]) -> None:
+        # Legacy assignment path (pre-fusion checkpoints / external code); ignored when
+        # the fused module exists since the property is a read-only view of it.
+        if value is not None:
+            self.__dict__.setdefault("_modules", {})["emb_proj_quad"] = value
+
+    def _load_from_state_dict(
+        self,
+        state_dict,
+        prefix,
+        local_metadata,
+        strict,
+        missing_keys,
+        unexpected_keys,
+        error_msgs,
+    ) -> None:
+        # Seamlessly load legacy unfused (emb_proj_out + emb_proj_quad) checkpoints
+        # into the fused emb_proj_out_quad parameter (Pass 2B).
+        fused_k = prefix + "emb_proj_out_quad.weight"
+        out_k = prefix + "emb_proj_out.weight"
+        quad_k = prefix + "emb_proj_quad.weight"
+        if fused_k not in state_dict and out_k in state_dict and quad_k in state_dict:
+            w_out, w_quad = state_dict[out_k], state_dict[quad_k]
+            if (
+                w_out.ndim == 2
+                and w_quad.ndim == 2
+                and w_out.shape == w_quad.shape
+                and w_out.shape[1] == self.cfg.dim
+            ):
+                state_dict[fused_k] = torch.cat(
+                    (state_dict.pop(out_k), state_dict.pop(quad_k)), dim=0
+                )
+        super()._load_from_state_dict(
+            state_dict, prefix, local_metadata, strict, missing_keys, unexpected_keys, error_msgs
+        )
 
     def _init_backbone_weights(self) -> None:
         std = self.cfg.init_std
@@ -1579,14 +1780,28 @@ class BaseFactorizedLM(nn.Module):
                     nn.init.constant_(mod.weight, 1.0 / (r_ref * math.sqrt(2.0 * n_core)))
                 else:
                     nn.init.constant_(mod.weight, depth_factor if depth_scaled else 1.0)
-        if self.use_quad_rbf_head and self.emb_proj_quad is not None:
-            nn.init.normal_(self.emb_proj_quad.weight, mean=0.0, std=1.0 / math.sqrt(self.cfg.dim))
+        if self.use_quad_rbf_head and self.emb_proj_out_quad is not None:
+            # Fused head: out rows keep the generic std init, quad rows use 1/sqrt(dim).
+            with torch.no_grad():
+                w = self.emb_proj_out_quad.weight
+                nn.init.normal_(w[: self.cfg.d_emb], mean=0.0, std=std)
+                nn.init.normal_(
+                    w[self.cfg.d_emb :], mean=0.0, std=1.0 / math.sqrt(self.cfg.dim)
+                )
         # Preserve DeltaLoop identity-start gate_up & Loop-muP scale after generic linear init.
         for mod in self.modules():
             if isinstance(mod, TransformerBlock) and mod.use_deltaloop:
                 if mod.delta_gate_up is not None:
                     nn.init.zeros_(mod.delta_gate_up.weight)
                     nn.init.zeros_(mod.delta_gate_up.bias)
+        # Pass 2B: fused qkv_gate_proj gate rows keep the conservative bias=1.0 init
+        # (the generic linear loop above zeroes the full fused bias).
+        for mod in self.modules():
+            if isinstance(mod, GQAAttention) and mod.qkv_gate_proj is not None:
+                with torch.no_grad():
+                    nn.init.constant_(
+                        mod.qkv_gate_proj.bias[mod.q_dim + 2 * mod.kv_dim :], 1.0
+                    )
         if use_peri_ln:
             # Scale h_0 = emb_proj_in(tok_emb(x)) to unit RMS so Peri-LN residual additions
             # do not drown input token embeddings to -40 dB SNR (P0-1).
@@ -1595,11 +1810,19 @@ class BaseFactorizedLM(nn.Module):
                 mean=0.0,
                 std=1.0 / (max(std, 1e-6) * math.sqrt(self.cfg.d_emb)),
             )
-            nn.init.normal_(
-                self.emb_proj_out.weight,
-                mean=0.0,
-                std=1.0 / math.sqrt(self.cfg.dim),
-            )
+            if self.emb_proj_out_quad is not None:
+                with torch.no_grad():
+                    nn.init.normal_(
+                        self.emb_proj_out_quad.weight[: self.cfg.d_emb],
+                        mean=0.0,
+                        std=1.0 / math.sqrt(self.cfg.dim),
+                    )
+            else:
+                nn.init.normal_(
+                    self.emb_proj_out.weight,
+                    mean=0.0,
+                    std=1.0 / math.sqrt(self.cfg.dim),
+                )
         else:
             # Preserve token embedding variance through the factorized projection (std = 1/sqrt(d_emb)).
             nn.init.normal_(self.emb_proj_in.weight, mean=0.0, std=1.0 / math.sqrt(self.cfg.d_emb))
@@ -1613,6 +1836,9 @@ class BaseFactorizedLM(nn.Module):
         return self.emb_proj_in(self.tok_emb(input_ids))
 
     def project_emb(self, h: torch.Tensor) -> torch.Tensor:
+        if self.emb_proj_out_quad is not None:
+            # Fused head: single GEMM, keep only the h half.
+            return self.emb_proj_out_quad(self.final_norm(h))[..., : self.cfg.d_emb]
         return self.emb_proj_out(self.final_norm(h))
 
     def project_emb_residual(
@@ -1622,6 +1848,8 @@ class BaseFactorizedLM(nn.Module):
             normed, _ = fused_add_rms_norm(
                 hidden, residual, self.final_norm.weight, self.final_norm.eps
             )
+            if self.emb_proj_out_quad is not None:
+                return self.emb_proj_out_quad(normed)[..., : self.cfg.d_emb]
             return self.emb_proj_out(normed)
         h = hidden if residual is None else (hidden + residual)
         return self.project_emb(h)
@@ -1629,7 +1857,12 @@ class BaseFactorizedLM(nn.Module):
     def project_emb_and_quad(
         self, hidden: torch.Tensor, residual: Optional[torch.Tensor]
     ) -> tuple[torch.Tensor, Optional[torch.Tensor]]:
-        """Project final normalized hidden state to `(h_emb, q_emb)` (q_emb is None unless Quad-RBF)."""
+        """Project final normalized hidden state to `(h_emb, q_emb)` (q_emb is None unless Quad-RBF).
+
+        Pass 2B: when the Quad-RBF head is enabled, `emb_proj_out` + `emb_proj_quad`
+        run as ONE fused `emb_proj_out_quad` GEMM (dim -> 2*d_emb) split afterward,
+        instead of 2 separate GEMMs per exit.
+        """
         if residual is not None and getattr(self.cfg, "use_fused_ops", True):
             normed, _ = fused_add_rms_norm(
                 hidden, residual, self.final_norm.weight, self.final_norm.eps
@@ -1637,8 +1870,12 @@ class BaseFactorizedLM(nn.Module):
         else:
             h = hidden if residual is None else (hidden + residual)
             normed = self.final_norm(h)
+        if self.emb_proj_out_quad is not None:
+            fused = self.emb_proj_out_quad(normed)
+            h_emb, q_emb = fused.split(self.cfg.d_emb, dim=-1)
+            return h_emb, q_emb
         h_emb = self.emb_proj_out(normed)
-        q_emb = self.emb_proj_quad(normed) if (self.use_quad_rbf_head and self.emb_proj_quad is not None) else None
+        q_emb = None
         return h_emb, q_emb
 
     def _project_logits_from_emb(
@@ -1767,10 +2004,10 @@ class BaseFactorizedLM(nn.Module):
         )
 
     def project_logits(self, h: torch.Tensor) -> torch.Tensor:
-        if self.use_quad_rbf_head and self.emb_proj_quad is not None:
+        if self.emb_proj_out_quad is not None:
             normed = self.final_norm(h)
-            h_emb = self.emb_proj_out(normed)
-            q_emb = self.emb_proj_quad(normed)
+            fused = self.emb_proj_out_quad(normed)
+            h_emb, q_emb = fused.split(self.cfg.d_emb, dim=-1)
             return self._project_logits_from_emb(h_emb, q_emb)
         return self._project_logits_from_emb(self.project_emb(h))
 
@@ -2929,6 +3166,37 @@ def convert_state_dict_to_fused(
             gu_k = prefix + "gate_up_proj.weight"
             if gu_k not in out and uk in out:
                 out[gu_k] = torch.cat((out.pop(k), out.pop(uk)), dim=0)
+        elif k.endswith("emb_proj_out.weight"):
+            # Pass 2B: fuse legacy emb_proj_out + emb_proj_quad -> emb_proj_out_quad.
+            quad_k = k[: -len("emb_proj_out.weight")] + "emb_proj_quad.weight"
+            fused_k = k[: -len("emb_proj_out.weight")] + "emb_proj_out_quad.weight"
+            if fused_k not in out and quad_k in out:
+                w_out, w_quad = out[quad_k], out[k]
+                if w_out.ndim == 2 and w_quad.ndim == 2 and w_out.shape == w_quad.shape:
+                    out[fused_k] = torch.cat((out.pop(k), out.pop(quad_k)), dim=0)
+        elif k.endswith(".attn.qkv_proj.weight"):
+            # Pass 2B: fuse legacy qkv_proj + attn gate_proj -> qkv_gate_proj.
+            prefix = k[: -len("qkv_proj.weight")]
+            gw_k = prefix + "gate_proj.weight"
+            gb_k = prefix + "gate_proj.bias"
+            fused_w = prefix + "qkv_gate_proj.weight"
+            fused_b = prefix + "qkv_gate_proj.bias"
+            if fused_w not in out and gw_k in out:
+                w_g, w_qkv = out[gw_k], out[k]
+                if w_qkv.ndim == 2 and w_g.ndim == 2 and w_qkv.shape[1] == w_g.shape[1]:
+                    n_qkv_rows = w_qkv.shape[0]
+                    out[fused_w] = torch.cat((out.pop(k), out.pop(gw_k)), dim=0)
+                    if gb_k in out:
+                        b_g = out.pop(gb_k)
+                        out[fused_b] = torch.cat(
+                            (
+                                torch.zeros(
+                                    n_qkv_rows, dtype=b_g.dtype, device=b_g.device
+                                ),
+                                b_g,
+                            ),
+                            dim=0,
+                        )
 
     # Fuse legacy 8-table Engram embeddings (tables_2gram.*, tables_3gram.*) -> table.weight
     # Prefix-agnostic so DDP `module.` and torch.compile `_orig_mod.` wrappers work symmetrically.
@@ -2977,10 +3245,11 @@ def convert_state_dict_to_unfused(
     state_dict: dict[str, torch.Tensor],
     cfg: ModelConfig,
 ) -> dict[str, torch.Tensor]:
-    """Export a fused (qkv_proj, gate_up_proj, single-table engram) state_dict back to legacy unfused format."""
+    """Export a fused (qkv_proj, gate_up_proj, single-table engram, emb_proj_out_quad) state_dict back to legacy unfused format."""
     q_dim = cfg.n_heads * cfg.head_dim
     kv_dim = cfg.n_kv_heads * cfg.head_dim
     d_ff = cfg.d_ff
+    d_emb = cfg.d_emb
     out = dict(state_dict)
     for k in list(out.keys()):
         if k.endswith(".attn.qkv_proj.weight"):
@@ -2996,6 +3265,32 @@ def convert_state_dict_to_unfused(
             w_g, w_u = w_gu.split((d_ff, d_ff), dim=0)
             out[prefix + "gate_proj.weight"] = w_g.contiguous()
             out[prefix + "up_proj.weight"] = w_u.contiguous()
+        elif k.endswith("emb_proj_out_quad.weight"):
+            # Pass 2B: split fused emb_proj_out_quad -> emb_proj_out + emb_proj_quad.
+            prefix = k[: -len("emb_proj_out_quad.weight")]
+            w_fused = out.pop(k)
+            if w_fused.shape[0] == 2 * d_emb:
+                w_out, w_quad = w_fused.split(d_emb, dim=0)
+                out[prefix + "emb_proj_out.weight"] = w_out.contiguous()
+                out[prefix + "emb_proj_quad.weight"] = w_quad.contiguous()
+            else:
+                out[prefix + "emb_proj_out.weight"] = w_fused.contiguous()
+        elif k.endswith(".attn.qkv_gate_proj.weight"):
+            # Pass 2B: split fused qkv_gate_proj -> qkv_proj + gate_proj (+bias).
+            prefix = k[: -len("qkv_gate_proj.weight")]
+            w_fused = out.pop(k)
+            qkv_rows = q_dim + 2 * kv_dim
+            if w_fused.shape[0] > qkv_rows:
+                w_qkv, w_g = w_fused.split((qkv_rows, w_fused.shape[0] - qkv_rows), dim=0)
+                out[prefix + "qkv_proj.weight"] = w_qkv.contiguous()
+                out[prefix + "gate_proj.weight"] = w_g.contiguous()
+                b_key = prefix + "qkv_gate_proj.bias"
+                if b_key in out:
+                    b_fused = out.pop(b_key)
+                    out[prefix + "gate_proj.bias"] = b_fused[qkv_rows:].contiguous()
+            else:
+                out[prefix + "qkv_proj.weight"] = w_fused.contiguous()
+                out.pop(prefix + "qkv_gate_proj.bias", None)
 
     for k in list(out.keys()):
         if k == "engram_table.table.weight" or k.endswith(".engram_table.table.weight"):
@@ -3091,7 +3386,7 @@ def count_parameters(model: nn.Module) -> dict[str, int]:
             engram_fusion_params += n
         else:
             backbone_params += n
-            if name.startswith(("tok_emb.", "emb_proj_in.", "emb_proj_out.")) or name == "vocab_bias":
+            if name.startswith(("tok_emb.", "emb_proj_in.", "emb_proj_out.", "emb_proj_out_quad.")) or name == "vocab_bias":
                 embedding_params += n
             elif name.startswith(("loop_step_emb.", "loop_attn_scales", "loop_ffn_scales", "prelude_gate.", "step_cond.", "v_res_lambdas")):
                 loop_params += n
@@ -3141,6 +3436,7 @@ def get_optimizer_param_groups(
                     "tok_emb.",
                     "emb_proj_in.",
                     "emb_proj_out.",
+                    "emb_proj_out_quad.",
                     "step_cond.",
                 )
             )
@@ -3149,6 +3445,7 @@ def get_optimizer_param_groups(
             or ".attn.gate_proj." in name
             or name.startswith("attn.gate_proj.")
             or name.endswith(".attn.gate_proj")
+            or ".attn.qkv_gate_proj." in name
         ):
             no_decay_params.append(p)
         else:

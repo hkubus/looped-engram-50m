@@ -64,10 +64,12 @@ CKPT_MODE="${CKPT_MODE:-}"
 COMPILE_MODE="${COMPILE_MODE:-default}"
 CE_BACKEND="${CE_BACKEND:-triton}"
 USE_FP8="${USE_FP8:-0}"
-FP8_RECIPE="${FP8_RECIPE:-tensorwise}"
+FP8_RECIPE="${FP8_RECIPE:-auto}"
+USE_FP8_CE="${USE_FP8_CE:-0}"
 USE_CUDAGRAPHS="${USE_CUDAGRAPHS:-0}"
 NO_FUSED_OPS="${NO_FUSED_OPS:-0}"
 SEQ_WARMUP_FRAC="${SEQ_WARMUP_FRAC:-0.0}"
+SDPA_BACKEND="${SDPA_BACKEND:-auto}"
 
 SKIP_DEPS=0
 SKIP_PULL=0
@@ -104,8 +106,10 @@ Usage: ./run_g4.sh [options]
   --backup-dir DIR         Optional local/Drive checkpoint mirror dir
   --backup-url URL         Optional HTTP PUT backup URL (e.g. copyparty)
   --fp8                    Enable Blackwell FP8 linear training (torchao.float8)
-  --fp8-recipe NAME        FP8 recipe: tensorwise|rowwise (default: $FP8_RECIPE)
+  --fp8-recipe NAME        FP8 recipe: auto|tensorwise|rowwise (default: $FP8_RECIPE)
+  --fp8-ce                 Enable FP8 for the cross-entropy / logit path
   --cudagraphs             Enable static per-(shape,aux_exit) CUDA Graph capture
+  --sdpa-backend NAME      SDPA backend: auto|cudnn|flash|efficient|math (default: $SDPA_BACKEND)
   --seq-warmup-frac F      Optional sequence-length warmup fraction (default: $SEQ_WARMUP_FRAC)
   --skip-deps              Skip pip/apt dependency checks
   --skip-pull              Skip downloading shards/eval bundle
@@ -153,7 +157,9 @@ while [[ $# -gt 0 ]]; do
     --backup-url) require_arg "$@"; BACKUP_URL="$2"; shift 2 ;;
     --fp8) USE_FP8=1; shift ;;
     --fp8-recipe) require_arg "$@"; FP8_RECIPE="$2"; shift 2 ;;
+    --fp8-ce) USE_FP8_CE=1; shift ;;
     --cudagraphs) USE_CUDAGRAPHS=1; shift ;;
+    --sdpa-backend) require_arg "$@"; SDPA_BACKEND="$2"; shift 2 ;;
     --seq-warmup-frac) require_arg "$@"; SEQ_WARMUP_FRAC="$2"; shift 2 ;;
     --skip-deps) SKIP_DEPS=1; shift ;;
     --skip-pull) SKIP_PULL=1; shift ;;
@@ -175,6 +181,21 @@ case "$VARIANT" in
     ;;
 esac
 
+# Pass 2B: sm_120 (Blackwell) GPU-aware presets. Detect VRAM and pick safe defaults
+# for the two primary targets. Explicit env vars (PRETRAIN_BS, PRETRAIN_CKPT_MODE,
+# RTX5090=1, G4_96GB=1) always win over auto-detection.
+GPU_NAME="$(nvidia-smi --query-gpu=name --format=csv,noheader 2>/dev/null | head -1 || true)"
+GPU_VRAM_MB="$(nvidia-smi --query-gpu=memory.total --format=csv,noheader,nounits 2>/dev/null | head -1 || true)"
+GPU_VRAM_MB="${GPU_VRAM_MB:-0}"
+
+IS_RTX5090=0
+IS_G4_96GB=0
+if [[ "${RTX5090:-0}" -eq 1 ]] || { [[ "$GPU_NAME" == *"5090"* ]] && [[ "$GPU_VRAM_MB" -lt 49152 ]] && [[ "$GPU_VRAM_MB" -gt 0 ]]; }; then
+  IS_RTX5090=1
+elif [[ "${G4_96GB:-0}" -eq 1 ]] || [[ "$GPU_VRAM_MB" -ge 90000 ]]; then
+  IS_G4_96GB=1
+fi
+
 if [[ "$IS_100M_VARIANT" -eq 1 ]]; then
   # 100M v2 variants (dim=768, 2+8+2) use safer BS=32, GA=4 (same 262k tok/step), mlp ckpt,
   # and RowSparseAdamW for Engram tables unless explicitly overridden via env vars.
@@ -182,6 +203,20 @@ if [[ "$IS_100M_VARIANT" -eq 1 ]]; then
   PRETRAIN_GA="${PRETRAIN_GA:-4}"
   PRETRAIN_CKPT_MODE="${PRETRAIN_CKPT_MODE:-${CKPT_MODE:-mlp}}"
   ENGRAM_SPARSE_ADAMW="${ENGRAM_SPARSE_ADAMW:-1}"
+elif [[ "$IS_RTX5090" -eq 1 ]]; then
+  # Pass 2B preset: RTX 5090 32GB (sm_120) -> bs=16, partial-mlp activation ckpt.
+  PRETRAIN_BS="${PRETRAIN_BS:-16}"
+  PRETRAIN_GA="${PRETRAIN_GA:-4}"
+  PRETRAIN_CKPT_MODE="${PRETRAIN_CKPT_MODE:-${CKPT_MODE:-mlp}}"
+  ENGRAM_SPARSE_ADAMW="${ENGRAM_SPARSE_ADAMW:-0}"
+  echo "[g4] preset: RTX 5090 32GB (sm_120) -> bs=${PRETRAIN_BS}, ga=${PRETRAIN_GA}, ckpt=${PRETRAIN_CKPT_MODE}"
+elif [[ "$IS_G4_96GB" -eq 1 ]]; then
+  # Pass 2B preset: G4 / RTX PRO 6000 96GB (sm_120) -> bs=32, ckpt=none.
+  PRETRAIN_BS="${PRETRAIN_BS:-32}"
+  PRETRAIN_GA="${PRETRAIN_GA:-4}"
+  PRETRAIN_CKPT_MODE="${PRETRAIN_CKPT_MODE:-${CKPT_MODE:-none}}"
+  ENGRAM_SPARSE_ADAMW="${ENGRAM_SPARSE_ADAMW:-0}"
+  echo "[g4] preset: G4 96GB (sm_120) -> bs=${PRETRAIN_BS}, ga=${PRETRAIN_GA}, ckpt=${PRETRAIN_CKPT_MODE}"
 else
   PRETRAIN_BS="${PRETRAIN_BS:-64}"
   PRETRAIN_GA="${PRETRAIN_GA:-2}"
@@ -392,9 +427,38 @@ stage_backup_args() {
   fi
 }
 
+# Pass 2B: resolve FP8 recipe 'auto' -> concrete recipe for sibling scripts
+# (train_kd.py / train_sft.py only accept tensorwise|rowwise, not auto).
+# Looped variants default to rowwise (stable under R>1 weight sharing).
+RESOLVED_FP8_RECIPE="$FP8_RECIPE"
+if [[ "$FP8_RECIPE" == "auto" ]]; then
+  case "$VARIANT" in
+    looped_*|*looped*) RESOLVED_FP8_RECIPE="rowwise" ;;
+    *) RESOLVED_FP8_RECIPE="tensorwise" ;;
+  esac
+fi
+
 FP8_ARGS=()
 if [[ "$USE_FP8" -eq 1 ]]; then
-  FP8_ARGS=(--fp8 --fp8-recipe "$FP8_RECIPE")
+  FP8_ARGS=(--fp8 --fp8-recipe "$RESOLVED_FP8_RECIPE")
+fi
+# --fp8-ce is only understood by train.py (sibling scripts don't parse it yet).
+FP8_CE_ARGS=()
+if [[ "$USE_FP8_CE" -eq 1 ]]; then
+  FP8_CE_ARGS=(--fp8-ce)
+fi
+
+# Pass 2B: when --cudagraphs is enabled together with max-autotune, step down to
+# max-autotune-no-cudagraphs so Inductor's own cudagraph trees do not fight the
+# launcher's static per-(shape,aux_exit) CUDA Graph capture.
+if [[ "$USE_CUDAGRAPHS" -eq 1 && "$COMPILE_MODE" == "max-autotune" ]]; then
+  COMPILE_MODE="max-autotune-no-cudagraphs"
+  echo "[g4] cudagraphs enabled: compile-mode max-autotune -> max-autotune-no-cudagraphs"
+fi
+
+SDPA_ARGS=()
+if [[ "$SDPA_BACKEND" != "auto" ]]; then
+  SDPA_ARGS=(--sdpa-backend "$SDPA_BACKEND")
 fi
 
 FUSED_OPS_ARGS=()
@@ -486,6 +550,8 @@ if [[ "$SKIP_ABLATION" -eq 0 ]]; then
       ${OPT_EXTRA_ARGS[@]+"${OPT_EXTRA_ARGS[@]}"} \
       ${ENGRAM_SPARSE_ARGS[@]+"${ENGRAM_SPARSE_ARGS[@]}"} \
       ${FP8_ARGS[@]+"${FP8_ARGS[@]}"} \
+      ${FP8_CE_ARGS[@]+"${FP8_CE_ARGS[@]}"} \
+      ${SDPA_ARGS[@]+"${SDPA_ARGS[@]}"} \
       ${EXTRA_TRAIN_ARGS[@]+"${EXTRA_TRAIN_ARGS[@]}"} \
       ${DATA_ARGS[@]+"${DATA_ARGS[@]}"} \
       ${STAGE_BACKUP_ARGS[@]+"${STAGE_BACKUP_ARGS[@]}"}
@@ -522,6 +588,8 @@ if [[ "$SKIP_PRETRAIN" -eq 0 ]]; then
     ${OPT_EXTRA_ARGS[@]+"${OPT_EXTRA_ARGS[@]}"} \
     ${ENGRAM_SPARSE_ARGS[@]+"${ENGRAM_SPARSE_ARGS[@]}"} \
     ${FP8_ARGS[@]+"${FP8_ARGS[@]}"} \
+    ${FP8_CE_ARGS[@]+"${FP8_CE_ARGS[@]}"} \
+    ${SDPA_ARGS[@]+"${SDPA_ARGS[@]}"} \
     ${EXTRA_TRAIN_ARGS[@]+"${EXTRA_TRAIN_ARGS[@]}"} \
     ${DATA_ARGS[@]+"${DATA_ARGS[@]}"} \
     ${STAGE_BACKUP_ARGS[@]+"${STAGE_BACKUP_ARGS[@]}"}
@@ -586,6 +654,7 @@ if [[ "$SKIP_KD" -eq 0 ]]; then
     ${TEACHER_VLLM_ARGS[@]+"${TEACHER_VLLM_ARGS[@]}"} \
     ${FUSED_OPS_ARGS[@]+"${FUSED_OPS_ARGS[@]}"} \
     ${FP8_ARGS[@]+"${FP8_ARGS[@]}"} \
+    ${SDPA_ARGS[@]+"${SDPA_ARGS[@]}"} \
     ${DATA_ARGS[@]+"${DATA_ARGS[@]}"} \
     ${STAGE_BACKUP_ARGS[@]+"${STAGE_BACKUP_ARGS[@]}"}
 fi
@@ -643,6 +712,7 @@ if [[ "$SKIP_SFT" -eq 0 ]]; then
       ${TEACHER_VLLM_ARGS[@]+"${TEACHER_VLLM_ARGS[@]}"} \
       ${FUSED_OPS_ARGS[@]+"${FUSED_OPS_ARGS[@]}"} \
       ${FP8_ARGS[@]+"${FP8_ARGS[@]}"} \
+      ${SDPA_ARGS[@]+"${SDPA_ARGS[@]}"} \
       ${STAGE_BACKUP_ARGS[@]+"${STAGE_BACKUP_ARGS[@]}"}
   else
     SFT_DATA_ARGS=()
@@ -675,6 +745,7 @@ if [[ "$SKIP_SFT" -eq 0 ]]; then
       ${SFT_DATA_ARGS[@]+"${SFT_DATA_ARGS[@]}"} \
       ${FUSED_OPS_ARGS[@]+"${FUSED_OPS_ARGS[@]}"} \
       ${FP8_ARGS[@]+"${FP8_ARGS[@]}"} \
+      ${SDPA_ARGS[@]+"${SDPA_ARGS[@]}"} \
       ${STAGE_BACKUP_ARGS[@]+"${STAGE_BACKUP_ARGS[@]}"}
   fi
 fi

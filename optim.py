@@ -585,6 +585,54 @@ def _strip_orig_mod(name: str) -> str:
             return name
 
 
+def combined_grad_norms(
+    param_groups: list[list[nn.Parameter]],
+    device: torch.device,
+) -> list[torch.Tensor]:
+    """Compute total L2 grad norms for multiple parameter groups in ONE foreach pass.
+
+    Pass 2B: replaces per-group `clip_grad_norm_` / `_compute_grad_norm` calls so the
+    hot optimizer step issues a single `torch._foreach_norm` over all dense grads
+    (backbone + engram together) instead of one per group. Zero host syncs: all
+    results stay on-device; callers only read them on log steps.
+
+    Returns one scalar tensor per group, in the same order as `param_groups`.
+    """
+    dense_grads: list[torch.Tensor] = []
+    group_dense_ranges: list[tuple[int, int]] = []
+    group_sparse_grads: list[list[torch.Tensor]] = []
+    for params in param_groups:
+        d_start = len(dense_grads)
+        s_grads: list[torch.Tensor] = []
+        for p in params:
+            g = p.grad
+            if g is None:
+                continue
+            if g.is_sparse:
+                s_grads.append(g)
+            else:
+                dense_grads.append(g)
+        group_dense_ranges.append((d_start, len(dense_grads)))
+        group_sparse_grads.append(s_grads)
+
+    dense_norms = (
+        torch._foreach_norm(dense_grads, 2.0) if dense_grads else []
+    )
+
+    norms_per_group: list[torch.Tensor] = []
+    for (d_start, d_end), s_grads in zip(group_dense_ranges, group_sparse_grads):
+        parts: list[torch.Tensor] = [n.float() for n in dense_norms[d_start:d_end]]
+        for g in s_grads:
+            parts.append(g.coalesce().values().float().norm(2))
+        if not parts:
+            norms_per_group.append(
+                torch.zeros((), dtype=torch.float32, device=device)
+            )
+        else:
+            norms_per_group.append(torch.linalg.vector_norm(torch.stack(parts)))
+    return norms_per_group
+
+
 def _is_embedding_or_non_muon_2d(name: str) -> bool:
     name = _strip_orig_mod(name)
     return (
@@ -592,6 +640,7 @@ def _is_embedding_or_non_muon_2d(name: str) -> bool:
         or name.startswith("tok_emb.")
         or name.startswith("emb_proj_in.")
         or name.startswith("emb_proj_out.")
+        or name.startswith("emb_proj_out_quad.")
         or name.startswith("loop_step_emb.")
         or name.startswith("step_cond.")
         or ".attn.gate_proj." in name
@@ -618,6 +667,7 @@ def _is_no_decay_embedding_or_bias(name: str) -> bool:
         name.startswith("tok_emb.")
         or name.startswith("emb_proj_in.")
         or name.startswith("emb_proj_out.")
+        or name.startswith("emb_proj_out_quad.")
         or name.startswith("emb_proj_quad.")
         or "quad_c_det" in name
         or "vocab_bias" in name
@@ -752,7 +802,26 @@ def build_optimizer(
         # logical matrix independently (exact parity with unfused Muon + faster NS buckets).
         fused_splits_by_id: dict[int, tuple[int, tuple[int, ...]]] = {}
         for mod in model.modules():
-            if hasattr(mod, "qkv_proj") and hasattr(mod, "q_dim") and hasattr(mod, "kv_dim"):
+            # Pass 2B: qkv_gate_proj (fused qkv + attn gate) takes priority over the
+            # qkv_proj slice-view property so the fused Parameter gets 4-way splits.
+            qkv_gate_w = getattr(mod, "qkv_gate_proj", None)
+            qkv_gate_w = getattr(qkv_gate_w, "weight", None) if qkv_gate_w is not None else None
+            if (
+                isinstance(qkv_gate_w, nn.Parameter)
+                and hasattr(mod, "q_dim")
+                and hasattr(mod, "kv_dim")
+                and hasattr(mod, "n_heads")
+            ):
+                fused_splits_by_id[id(qkv_gate_w)] = (
+                    0,
+                    (
+                        int(mod.q_dim),
+                        int(mod.kv_dim),
+                        int(mod.kv_dim),
+                        int(mod.n_heads),
+                    ),
+                )
+            elif hasattr(mod, "qkv_proj") and hasattr(mod, "q_dim") and hasattr(mod, "kv_dim"):
                 qkv_w = getattr(mod.qkv_proj, "weight", None)
                 if isinstance(qkv_w, nn.Parameter):
                     fused_splits_by_id[id(qkv_w)] = (
@@ -1185,6 +1254,89 @@ def load_optimizer_state_compat(
                             prefix + "q_proj.weight",
                             prefix + "k_proj.weight",
                             prefix + "v_proj.weight",
+                        ]
+                        if all(n in old_name_to_state for n in src_names):
+                            fused_st = _fuse_state_entries(
+                                [old_name_to_state[n] for n in src_names], p.shape
+                            )
+                    elif pname.endswith(".attn.qkv_gate_proj.weight"):
+                        # Pass 2B: legacy (qkv_proj + gate_proj) or (q/k/v_proj + gate_proj)
+                        # -> fused qkv_gate_proj. Muon groups keep the qkv momentum buffer
+                        # exactly and zero-init the gate rows (legacy gate was AdamW).
+                        prefix = pname[: -len("qkv_gate_proj.weight")]
+                        gate_src = prefix + "gate_proj.weight"
+                        qkv_src = prefix + "qkv_proj.weight"
+                        qk, kk, vk = (
+                            prefix + "q_proj.weight",
+                            prefix + "k_proj.weight",
+                            prefix + "v_proj.weight",
+                        )
+                        qkv_st: Optional[dict[str, Any]] = None
+                        if qkv_src in old_name_to_state:
+                            qkv_st = old_name_to_state[qkv_src]
+                        elif all(n in old_name_to_state for n in (qk, kk, vk)):
+                            qkv_st = _fuse_state_entries(
+                                [old_name_to_state[n] for n in (qk, kk, vk)],
+                                torch.Size(
+                                    [p.shape[0] - old_name_to_state[gate_src].shape[0], p.shape[1]]
+                                )
+                                if gate_src in old_name_to_state
+                                else p.shape,
+                            )
+                        if qkv_st is not None and gate_src in old_name_to_state:
+                            gate_st = old_name_to_state[gate_src]
+                            fused_st = _fuse_state_entries([qkv_st, gate_st], p.shape)
+                            if fused_st is None and bool(cg.get("use_muon", False)):
+                                # Mixed muon(qkv)/adamw(gate) legacy states: preserve the
+                                # qkv momentum buffer, zero-init the gate rows.
+                                mb = qkv_st.get("momentum_buffer")
+                                if isinstance(mb, torch.Tensor) and mb.ndim == 2:
+                                    gate_rows = p.shape[0] - mb.shape[0]
+                                    if gate_rows > 0:
+                                        fused_st = {
+                                            "momentum_buffer": torch.cat(
+                                                (
+                                                    mb,
+                                                    torch.zeros(
+                                                        gate_rows,
+                                                        p.shape[1],
+                                                        dtype=mb.dtype,
+                                                        device=mb.device,
+                                                    ),
+                                                ),
+                                                dim=0,
+                                            )
+                                        }
+                    elif pname.endswith(".attn.qkv_gate_proj.bias"):
+                        # Pass 2B: legacy gate_proj.bias -> fused bias (qkv rows zero).
+                        prefix = pname[: -len("qkv_gate_proj.bias")]
+                        gb_src = prefix + "gate_proj.bias"
+                        if gb_src in old_name_to_state:
+                            gst = old_name_to_state[gb_src]
+                            fused_st = _fuse_state_entries(
+                                [
+                                    {
+                                        k: (
+                                            torch.zeros(
+                                                p.shape[0] - v.shape[0],
+                                                dtype=v.dtype,
+                                                device=v.device,
+                                            )
+                                            if isinstance(v, torch.Tensor) and v.ndim == 1
+                                            else v
+                                        )
+                                        for k, v in gst.items()
+                                    },
+                                    gst,
+                                ],
+                                p.shape,
+                            )
+                    elif pname.endswith("emb_proj_out_quad.weight"):
+                        # Pass 2B: legacy emb_proj_out + emb_proj_quad -> fused head.
+                        prefix = pname[: -len("emb_proj_out_quad.weight")]
+                        src_names = [
+                            prefix + "emb_proj_out.weight",
+                            prefix + "emb_proj_quad.weight",
                         ]
                         if all(n in old_name_to_state for n in src_names):
                             fused_st = _fuse_state_entries(

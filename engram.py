@@ -22,7 +22,11 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 from config import DEFAULT_ENGRAM_2GRAM_PRIMES, DEFAULT_ENGRAM_3GRAM_PRIMES, QWEN_VOCAB_SIZE
-from fused_ops import fused_add_rms_norm
+from fused_ops import (
+    fused_add_rms_norm,
+    fused_engram_v4_hash_gather,
+    fused_ple_residual,
+)
 
 
 # Distinct large odd int64 multipliers for multiplicative-XOR hashing across heads.
@@ -497,29 +501,33 @@ class EngramTableV4(nn.Module):
             c1 = c1.masked_fill(eot_m1, 0)
             c2 = c2.masked_fill(eot_m1 | eot_m2, 0)
 
-        h_raw = (
-            (c2.unsqueeze(-1) * self._hash_m_c2)
-            ^ (c1.unsqueeze(-1) * self._hash_m_c1)
-            ^ (c0.unsqueeze(-1) * self._hash_m_c0)
-        )
-        # SplitMix64 mixing for uniform modulo buckets AND independent bit-62 sign bit.
-        h_mixed = _splitmix64_mix_int64(h_raw)
-        h_pos = h_mixed & _INT64_POS_MASK
-        indices = torch.remainder(h_pos, self._table_primes) + self._table_offsets
-        if self.total_hash_rows < (1 << 31):
-            indices = indices.to(dtype=torch.int32)
-        gathered = F.embedding(indices, self.engram_hash.weight)
-
-        if self.use_count_sketch:
-            # Independent post-SplitMix64 sign bit (bit 62, uncorrelated with prime modulo).
-            h_sign = _splitmix64_mix_int64(h_mixed ^ 0x517CC1B727220A95)
-            signs = (1 - 2 * ((h_sign >> 62) & 1)).to(dtype=gathered.dtype).unsqueeze(-1)
-            gathered = gathered * signs
-
+        # Pass 2B: fused single-kernel hash+gather+sign on CUDA (bit-exact CPU fallback).
+        # The freq-mask path still needs `indices`, so the eager hash is computed only
+        # when the Forking replay mask is active; otherwise the fused op handles everything.
         if self._freq_mask_active and T > 1:
+            h_raw = (
+                (c2.unsqueeze(-1) * self._hash_m_c2)
+                ^ (c1.unsqueeze(-1) * self._hash_m_c1)
+                ^ (c0.unsqueeze(-1) * self._hash_m_c0)
+            )
+            # SplitMix64 mixing for uniform modulo buckets AND independent bit-62 sign bit.
+            h_mixed = _splitmix64_mix_int64(h_raw)
+            h_pos = h_mixed & _INT64_POS_MASK
+            indices = torch.remainder(h_pos, self._table_primes) + self._table_offsets
+            if self.total_hash_rows < (1 << 31):
+                indices_i32 = indices.to(dtype=torch.int32)
+            else:
+                indices_i32 = indices
+            gathered = F.embedding(indices_i32, self.engram_hash.weight)
+            if self.use_count_sketch:
+                # Independent post-SplitMix64 sign bit (bit 62, uncorrelated with prime modulo).
+                h_sign = _splitmix64_mix_int64(h_mixed ^ 0x517CC1B727220A95)
+                signs = (1 - 2 * ((h_sign >> 62) & 1)).to(dtype=gathered.dtype).unsqueeze(-1)
+                gathered = gathered * signs
+
             # Deterministic within-sequence repeated-ngram Forking mask on `engram_hash` ONLY
             # (keeps raw unigrams intact and guarantees bit-exact old_logp == new_logp in RL).
-            flat_idx = indices.reshape(B, T * self.n_heads)
+            flat_idx = indices_i32.reshape(B, T * self.n_heads)
             # Mask entries whose modulo bucket repeats >= tau times or matches an earlier occurrence
             # in the same sequence under replay; exact deterministic mask with zero RNG noise.
             tau = self._freq_mask_tau
@@ -536,8 +544,23 @@ class EngramTableV4(nn.Module):
                     keep = (cnts[inv] < tau).view(T, self.n_heads).to(dtype=gathered.dtype)
                     b_mask[b_i] = keep
                 gathered = gathered * b_mask.unsqueeze(-1)
+            hash_vec = gathered.reshape(B, T, self.hash_dim)
+        else:
+            hash_vec = fused_engram_v4_hash_gather(
+                c0,
+                c1,
+                c2,
+                self._hash_m_c0,
+                self._hash_m_c1,
+                self._hash_m_c2,
+                self._table_primes,
+                self._table_offsets,
+                self.engram_hash.weight,
+                self.use_count_sketch,
+                self.n_heads,
+                self.d_head,
+            )
 
-        hash_vec = gathered.reshape(B, T, self.hash_dim)
         out = torch.cat([raw_uni, hash_vec], dim=-1)
         return self.dropout(out)
 
@@ -599,11 +622,17 @@ class EngramPLESite(nn.Module):
             h_n = self.h_norm(h)
 
         v_h = v_pre if v_pre.dtype == h_n.dtype else v_pre.to(dtype=h_n.dtype)
-        gate = torch.sigmoid(self.gate_proj(h_n))
-        out = gate * v_h
+        gamma = 1.0
         if loop_idx is not None and self.loop_depth_decay > 0.0:
             gamma = math.exp(-self.loop_depth_decay * float(loop_idx))
-            out = out * gamma
+        # Pass 2B: fused sigmoid(gate_proj(h_n)) * v * gamma (Triton on CUDA, eager fallback).
+        out = fused_ple_residual(
+            h_n,
+            v_h,
+            self.gate_proj.weight,
+            self.gate_proj.bias,
+            gamma,
+        )
         return out, h
 
     def forward(

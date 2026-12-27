@@ -2733,3 +2733,327 @@ def fused_eot_dw_conv1d(
     Registered as a `torch.library.custom_op` for clean torch.compile tracing.
     """
     return _eot_dw_conv1d_fwd_op(x, bitmask, weight, bias, int(kernel_size))
+
+
+# ---------------------------------------------------------------------------
+# Pass 2B: Fused Engram v4 hash + gather + Count-Sketch sign (single Triton kernel)
+# ---------------------------------------------------------------------------
+
+def _splitmix64_mix_ref(x: torch.Tensor) -> torch.Tensor:
+    """Vectorized SplitMix64 finalizer on signed int64 tensors (CPU/CUDA reference).
+
+    Bit-exact with `engram._splitmix64_mix_int64`.
+    """
+    z = (x ^ (x >> 30)) * (-4658895280553007687)  # 0xBF58476D1CE4E5B9
+    z = (z ^ (z >> 27)) * (-7723592293110705685)  # 0x94D049BB133111EB
+    z = z ^ (z >> 31)
+    return z
+
+
+def engram_v4_hash_indices_ref(
+    c0: torch.Tensor,
+    c1: torch.Tensor,
+    c2: torch.Tensor,
+    m_c0: torch.Tensor,
+    m_c1: torch.Tensor,
+    m_c2: torch.Tensor,
+    primes: torch.Tensor,
+    offsets: torch.Tensor,
+    use_count_sketch: bool,
+) -> tuple[torch.Tensor, torch.Tensor | None]:
+    """Reference (eager) Engram v4 hash -> (indices, signs).
+
+    Bit-exact with `EngramTableV4.forward`'s hash path. Returns int64 indices of
+    shape (B, T, H) and optional float signs of shape (B, T, H) (None when
+    `use_count_sketch=False`).
+    """
+    h_raw = (
+        (c2.unsqueeze(-1) * m_c2)
+        ^ (c1.unsqueeze(-1) * m_c1)
+        ^ (c0.unsqueeze(-1) * m_c0)
+    )
+    h_mixed = _splitmix64_mix_ref(h_raw)
+    h_pos = h_mixed & 0x7FFFFFFFFFFFFFFF
+    indices = torch.remainder(h_pos, primes) + offsets
+    signs = None
+    if use_count_sketch:
+        h_sign = _splitmix64_mix_ref(h_mixed ^ 0x517CC1B727220A95)
+        signs = (1 - 2 * ((h_sign >> 62) & 1)).to(dtype=torch.float32)
+    return indices, signs
+
+
+if HAS_TRITON:
+
+    @triton.jit
+    def _splitmix64_mix_triton(z):
+        z = (z ^ (z >> 30)) * (-4658895280553007687)
+        z = (z ^ (z >> 27)) * (-7723592293110705685)
+        z = z ^ (z >> 31)
+        return z
+
+    @triton.jit
+    def _engram_v4_hash_gather_kernel(
+        C0_ptr,
+        C1_ptr,
+        C2_ptr,
+        MC0_ptr,
+        MC1_ptr,
+        MC2_ptr,
+        PRIMES_ptr,
+        OFFSETS_ptr,
+        TABLE_ptr,
+        OUT_ptr,
+        N_TOKENS,
+        H: tl.constexpr,
+        D_HEAD: tl.constexpr,
+        USE_SIGN: tl.constexpr,
+        BLOCK_T: tl.constexpr,
+    ):
+        pid = tl.program_id(0)
+        h = tl.program_id(1)
+        t_offs = pid * BLOCK_T + tl.arange(0, BLOCK_T)
+        t_mask = t_offs < N_TOKENS
+
+        c0 = tl.load(C0_ptr + t_offs, mask=t_mask, other=0).to(tl.int64)
+        c1 = tl.load(C1_ptr + t_offs, mask=t_mask, other=0).to(tl.int64)
+        c2 = tl.load(C2_ptr + t_offs, mask=t_mask, other=0).to(tl.int64)
+        m_c0 = tl.load(MC0_ptr + h).to(tl.int64)
+        m_c1 = tl.load(MC1_ptr + h).to(tl.int64)
+        m_c2 = tl.load(MC2_ptr + h).to(tl.int64)
+
+        h_raw = (c2 * m_c2) ^ (c1 * m_c1) ^ (c0 * m_c0)
+        h_mixed = _splitmix64_mix_triton(h_raw)
+        h_pos = h_mixed & 0x7FFFFFFFFFFFFFFF
+        prime = tl.load(PRIMES_ptr + h).to(tl.int64)
+        offset = tl.load(OFFSETS_ptr + h).to(tl.int64)
+        idx = (h_pos % prime) + offset
+
+        sign = 1.0
+        if USE_SIGN:
+            h_sign = _splitmix64_mix_triton(h_mixed ^ 0x517CC1B727220A95)
+            sign_bit = (h_sign >> 62) & 1
+            sign = 1.0 - 2.0 * sign_bit.to(tl.float32)
+
+        d_offs = tl.arange(0, D_HEAD)
+        row_ptrs = TABLE_ptr + idx.to(tl.int64)[:, None] * D_HEAD + d_offs[None, :]
+        vals = tl.load(row_ptrs, mask=t_mask[:, None], other=0.0)
+        vals = vals * sign
+        out_ptrs = (
+            OUT_ptr
+            + t_offs.to(tl.int64)[:, None] * (H * D_HEAD)
+            + h * D_HEAD
+            + d_offs[None, :]
+        )
+        tl.store(out_ptrs, vals, mask=t_mask[:, None])
+
+
+def fused_engram_v4_hash_gather(
+    c0: torch.Tensor,
+    c1: torch.Tensor,
+    c2: torch.Tensor,
+    m_c0: torch.Tensor,
+    m_c1: torch.Tensor,
+    m_c2: torch.Tensor,
+    primes: torch.Tensor,
+    offsets: torch.Tensor,
+    table_weight: torch.Tensor,
+    use_count_sketch: bool,
+    n_heads: int,
+    d_head: int,
+) -> torch.Tensor:
+    """Fused Engram v4 SplitMix64 hash + table gather + Count-Sketch sign.
+
+    Replaces ~20 eager int64 kernels (mul/xor/shift/remainder/add/gather/sign) with
+    a single Triton kernel on CUDA. Falls back to the bit-exact eager reference on
+    CPU or when Triton is unavailable. Returns (B, T, n_heads * d_head) gathered
+    embeddings with signs applied.
+
+    `c0`, `c1`, `c2` are (B, T) int64 canonical token IDs (causally shifted);
+    `m_c0/m_c1/m_c2`, `primes`, `offsets` are (H,) int64 buffers;
+    `table_weight` is (total_hash_rows, d_head).
+    """
+    B, T = c0.shape
+    H = int(n_heads)
+    D = int(d_head)
+    device = c0.device
+
+    use_triton = (
+        HAS_TRITON
+        and c0.is_cuda
+        and table_weight.is_cuda
+        and c0.dtype == torch.int64
+        and D <= 128
+        and (D & (D - 1)) == 0
+    )
+    if not use_triton:
+        indices, signs = engram_v4_hash_indices_ref(
+            c0, c1, c2, m_c0, m_c1, m_c2, primes, offsets, use_count_sketch
+        )
+        gathered = F.embedding(indices, table_weight)
+        if signs is not None:
+            gathered = gathered * signs.to(dtype=gathered.dtype).unsqueeze(-1)
+        return gathered.reshape(B, T, H * D)
+
+    c0_c = c0.contiguous().view(-1)
+    c1_c = c1.contiguous().view(-1)
+    c2_c = c2.contiguous().view(-1)
+    out = torch.empty(
+        (B * T, H * D), dtype=table_weight.dtype, device=device
+    )
+    N = B * T
+    if N == 0:
+        return out.view(B, T, H * D)
+    BLOCK_T = 64
+    grid = (triton.cdiv(N, BLOCK_T), H)
+    _engram_v4_hash_gather_kernel[grid](
+        c0_c,
+        c1_c,
+        c2_c,
+        m_c0.contiguous(),
+        m_c1.contiguous(),
+        m_c2.contiguous(),
+        primes.contiguous(),
+        offsets.contiguous(),
+        table_weight.contiguous(),
+        out,
+        N,
+        H=H,
+        D_HEAD=D,
+        USE_SIGN=bool(use_count_sketch),
+        BLOCK_T=BLOCK_T,
+        num_warps=4,
+    )
+    return out.view(B, T, H * D)
+
+
+# ---------------------------------------------------------------------------
+# Pass 2B: Fused Engram PLE residual (sigmoid(gate_proj(h_n)) * v * gamma)
+# ---------------------------------------------------------------------------
+
+def ple_residual_ref(
+    h_n: torch.Tensor,
+    v: torch.Tensor,
+    gate_weight: torch.Tensor,
+    gate_bias: torch.Tensor | None,
+    gamma: float,
+) -> torch.Tensor:
+    """Reference PLE residual: gamma * sigmoid(h_n @ W_g^T + b_g) * v."""
+    gate = torch.sigmoid(F.linear(h_n, gate_weight, gate_bias))
+    out = gate * v
+    if gamma != 1.0:
+        out = out * gamma
+    return out
+
+
+if HAS_TRITON:
+
+    @triton.jit
+    def _ple_residual_kernel(
+        HN_ptr,
+        V_ptr,
+        GW_ptr,
+        GB_ptr,
+        OUT_ptr,
+        N,
+        DIM,
+        gamma,
+        HAS_BIAS: tl.constexpr,
+        BLOCK_N: tl.constexpr,
+        BLOCK_D: tl.constexpr,
+    ):
+        pid_n = tl.program_id(0)
+        pid_d = tl.program_id(1)
+        n_offs = pid_n * BLOCK_N + tl.arange(0, BLOCK_N)
+        d_offs = pid_d * BLOCK_D + tl.arange(0, BLOCK_D)
+        n_mask = n_offs < N
+        d_mask = d_offs < DIM
+
+        # gate logit for output channel d: dot(h_n[n, :], W_g[d, :]) + b_g[d]
+        # h_n is (N, DIM) row-major; W_g is (DIM, DIM) row-major (out, in).
+        k_offs = tl.arange(0, BLOCK_D)
+        acc = tl.zeros((BLOCK_N, BLOCK_D), dtype=tl.float32)
+        for k_start in range(0, DIM, BLOCK_D):
+            k_idx = k_start + k_offs
+            k_mask = k_idx < DIM
+            hn_block = tl.load(
+                HN_ptr + n_offs[:, None].to(tl.int64) * DIM + k_idx[None, :],
+                mask=n_mask[:, None] & k_mask[None, :],
+                other=0.0,
+            ).to(tl.float32)
+            # W_g[d, k] for d in d_offs, k in k_idx -> (BLOCK_D, BLOCK_D) tile
+            w_block = tl.load(
+                GW_ptr + d_offs[:, None].to(tl.int64) * DIM + k_idx[None, :],
+                mask=d_mask[:, None] & k_mask[None, :],
+                other=0.0,
+            ).to(tl.float32)
+            acc += tl.dot(hn_block, tl.trans(w_block))
+        if HAS_BIAS:
+            bias = tl.load(GB_ptr + d_offs, mask=d_mask, other=0.0).to(tl.float32)
+            acc += bias[None, :]
+        gate = tl.sigmoid(acc)
+
+        v_block = tl.load(
+            V_ptr + n_offs[:, None].to(tl.int64) * DIM + d_offs[None, :],
+            mask=n_mask[:, None] & d_mask[None, :],
+            other=0.0,
+        ).to(tl.float32)
+        out = gate * v_block * gamma
+        tl.store(
+            OUT_ptr + n_offs[:, None].to(tl.int64) * DIM + d_offs[None, :],
+            out.to(OUT_ptr.dtype.element_ty),
+            mask=n_mask[:, None] & d_mask[None, :],
+        )
+
+
+def fused_ple_residual(
+    h_n: torch.Tensor,
+    v: torch.Tensor,
+    gate_weight: torch.Tensor,
+    gate_bias: torch.Tensor | None,
+    gamma: float = 1.0,
+) -> torch.Tensor:
+    """Fused PLE residual: gamma * sigmoid(gate_proj(h_n)) * v in one Triton kernel.
+
+    `h_n` is (..., dim) RMSNormed hidden, `v` is (..., dim) precomputed out_proj(engram),
+    `gate_weight` is (dim, dim), `gate_bias` is (dim,) or None. Returns (..., dim).
+    Falls back to the eager reference on CPU / non-Triton. Note: this fuses only the
+    pointwise gate*sigmoid*scale chain; the gate GEMM itself stays a cuBLAS call when
+    dim is large (the Triton path targets small/medium dim where a tiled GEMM wins).
+    """
+    orig_shape = h_n.shape
+    dim = orig_shape[-1]
+    h2 = h_n.reshape(-1, dim)
+    v2 = v.reshape(-1, dim)
+    N = h2.shape[0]
+    device = h_n.device
+
+    use_triton = (
+        HAS_TRITON
+        and h_n.is_cuda
+        and gate_weight.is_cuda
+        and dim <= 1024
+        and (dim & (dim - 1)) == 0
+        and N > 0
+    )
+    if not use_triton:
+        return ple_residual_ref(h_n, v, gate_weight, gate_bias, gamma).reshape(orig_shape)
+
+    out = torch.empty_like(h2)
+    BLOCK_N = 32
+    BLOCK_D = 64 if dim >= 64 else dim
+    grid = (triton.cdiv(N, BLOCK_N), triton.cdiv(dim, BLOCK_D))
+    _ple_residual_kernel[grid](
+        h2.contiguous(),
+        v2.contiguous(),
+        gate_weight.contiguous(),
+        gate_bias.contiguous() if gate_bias is not None else gate_weight,
+        out,
+        N,
+        dim,
+        float(gamma),
+        HAS_BIAS=gate_bias is not None,
+        BLOCK_N=BLOCK_N,
+        BLOCK_D=BLOCK_D,
+        num_warps=4,
+    )
+    return out.view(orig_shape)
