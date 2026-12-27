@@ -546,3 +546,296 @@ def test_quad_weight_h2_cache_invalidation():
     w2_e = model._quad_weight_h2(torch.float32)
     assert w2_d is not w2_e  # no cache hit during training
     assert torch.allclose(w2_d, w2_e)  # but values are identical
+
+
+# ---------------------------------------------------------------------------
+# On-the-fly W2 (no [V, D] W2 tensor streamed) + dual-exit quad-RBF CE
+# ---------------------------------------------------------------------------
+
+
+def _make_dual_inputs(V=1000, D=64, N=257, dtype=torch.float32, seed=0, with_bias=True, with_ignore=True):
+    g = torch.Generator().manual_seed(seed)
+    ha = torch.randn(N, D, generator=g, dtype=torch.float32).to(dtype).requires_grad_(True)
+    qa = torch.randn(N, D, generator=g, dtype=torch.float32).to(dtype).requires_grad_(True)
+    hb = torch.randn(N, D, generator=g, dtype=torch.float32).to(dtype).requires_grad_(True)
+    qb = torch.randn(N, D, generator=g, dtype=torch.float32).to(dtype).requires_grad_(True)
+    w = torch.randn(V, D, generator=g, dtype=torch.float32).to(dtype).requires_grad_(True)
+    c = torch.tensor(0.05, dtype=torch.float32, requires_grad=True)
+    t = torch.randint(0, V, (N,), generator=g)
+    if with_ignore:
+        t[3] = -100
+        t[100] = -100
+        t[N - 1] = -100
+    b = torch.randn(V, generator=g, dtype=torch.float32).to(dtype).requires_grad_(True) if with_bias else None
+    return ha, qa, hb, qb, w, c, t, b
+
+
+def test_quad_w2_mean_matches_materialized_h2():
+    """The [D] column-mean vector must reproduce quad_rbf_weight_h2 exactly per tile."""
+    from triton_ce import _quad_w2_mean
+
+    g = torch.Generator().manual_seed(3)
+    for dtype in (torch.float32, torch.bfloat16):
+        w = torch.randn(517, 64, generator=g, dtype=torch.float32).to(dtype)
+        mean = _quad_w2_mean(w, dtype, w.device)
+        assert mean.shape == (64,) and mean.dtype == torch.float32
+        w_mm = w if w.dtype == dtype else w.to(dtype)
+        rebuilt = (w_mm.float() * w_mm.float() - mean.unsqueeze(0)).to(w_mm.dtype)
+        ref = quad_rbf_weight_h2(w, dtype)
+        assert torch.equal(rebuilt, ref), f"on-the-fly w2 mismatch for {dtype}"
+
+
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
+def test_triton_quad_ce_onfly_w2_parity_vs_materialized(dtype):
+    """Single-exit fused path (on-the-fly w2) must match the materialized reference.
+
+    On CUDA this exercises the rewritten Triton kernels that rebuild w2 in registers
+    from W + the [D] mean vector; on CPU it exercises the tiled reference fallback.
+    Checks full dh, dq, dw (incl. w2 chain rule), dc, db parity.
+    """
+    h, q, w, c, t, b = _make_inputs(dtype=dtype, seed=11)
+    ref = _ref_quad_ce(h, q, w, c, t, bias=b)
+    ref.backward()
+    refs = (h.grad.clone(), q.grad.clone(), w.grad.clone(), c.grad.clone(), b.grad.clone())
+
+    _zero_grads(h, q, w, c, b)
+    w2_detached = quad_rbf_weight_h2(w.detach(), q.dtype)
+    loss = triton_quad_rbf_cross_entropy(h, q, w, t, weight_h2=w2_detached, c_det=c, bias=b)
+    loss.backward()
+
+    tol = 1e-4 if dtype == torch.float32 else 5e-2
+    assert torch.allclose(loss.float(), ref.detach().float(), atol=tol), (
+        f"loss diff {(loss.float() - ref.detach().float()).abs().item()}"
+    )
+    for name, got, exp in zip(("dh", "dq", "dw", "dc", "db"), (h.grad, q.grad, w.grad, c.grad, b.grad), refs):
+        assert got is not None, f"{name} grad is None"
+        diff = (got.float() - exp.float()).abs().max().item()
+        scale = exp.float().abs().max().item() + 1e-6
+        assert diff / max(scale, 1.0) < tol, f"{name} rel diff {diff / max(scale, 1.0)}"
+
+
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
+@pytest.mark.parametrize("z_loss_weight", [0.0, 0.01])
+def test_dual_quad_ce_parity_vs_two_single_exit(dtype, z_loss_weight):
+    """Dual-exit quad CE must match two sequential single-exit calls exactly.
+
+    Compares losses and all gradients (dha, dqa, dhb, dqb, dw incl. w2 chain rule,
+    dc, db) between the fused dual path and two independent single-exit calls.
+    """
+    from triton_ce import triton_quad_rbf_dual_cross_entropy
+
+    ha, qa, hb, qb, w, c, t, b = _make_dual_inputs(dtype=dtype, seed=21)
+    w2_detached = quad_rbf_weight_h2(w.detach(), qa.dtype)
+
+    # Reference: two sequential single-exit calls
+    la = triton_quad_rbf_cross_entropy(ha, qa, w, t, weight_h2=w2_detached, c_det=c, bias=b, z_loss_weight=z_loss_weight)
+    lb = triton_quad_rbf_cross_entropy(hb, qb, w, t, weight_h2=w2_detached, c_det=c, bias=b, z_loss_weight=z_loss_weight)
+    (la + lb).backward()
+    refs = (
+        ha.grad.clone(), qa.grad.clone(), hb.grad.clone(), qb.grad.clone(),
+        w.grad.clone(), c.grad.clone(), b.grad.clone() if b is not None else None,
+    )
+    ref_la, ref_lb = la.detach().clone(), lb.detach().clone()
+
+    _zero_grads(ha, qa, hb, qb, w, c, b)
+    da, db_ = triton_quad_rbf_dual_cross_entropy(
+        ha, qa, hb, qb, w, t, weight_h2=w2_detached, c_det=c, bias=b, z_loss_weight=z_loss_weight
+    )
+    (da + db_).backward()
+
+    tol = 1e-4 if dtype == torch.float32 else 5e-2
+    assert torch.allclose(da.float(), ref_la.float(), atol=tol), f"loss_a diff {(da.float() - ref_la.float()).abs().item()}"
+    assert torch.allclose(db_.float(), ref_lb.float(), atol=tol), f"loss_b diff {(db_.float() - ref_lb.float()).abs().item()}"
+    for name, got, exp in zip(
+        ("dha", "dqa", "dhb", "dqb", "dw", "dc", "db"),
+        (ha.grad, qa.grad, hb.grad, qb.grad, w.grad, c.grad, b.grad),
+        refs,
+    ):
+        if exp is None:
+            continue
+        assert got is not None, f"{name} grad is None"
+        diff = (got.float() - exp.float()).abs().max().item()
+        scale = exp.float().abs().max().item() + 1e-6
+        assert diff / max(scale, 1.0) < tol, f"{name} rel diff {diff / max(scale, 1.0)}"
+
+
+def test_dual_quad_ce_losses_impl_parity():
+    """losses.dual_quad_rbf_cross_entropy must match two chunked_quad_rbf_cross_entropy calls."""
+    from losses import dual_quad_rbf_cross_entropy
+
+    ha, qa, hb, qb, w, c, t, b = _make_dual_inputs(seed=33)
+    w2_detached = quad_rbf_weight_h2(w.detach(), qa.dtype)
+
+    la = chunked_quad_rbf_cross_entropy(ha, qa, w, t, weight_h2=w2_detached, c_det=c, chunk_size=64, backend="chunked", bias=b)
+    lb = chunked_quad_rbf_cross_entropy(hb, qb, w, t, weight_h2=w2_detached, c_det=c, chunk_size=64, backend="chunked", bias=b)
+    (la + lb).backward()
+    refs = (ha.grad.clone(), qa.grad.clone(), hb.grad.clone(), qb.grad.clone(), w.grad.clone(), c.grad.clone(), b.grad.clone())
+    ref_la, ref_lb = la.detach().clone(), lb.detach().clone()
+
+    _zero_grads(ha, qa, hb, qb, w, c, b)
+    da, db_ = dual_quad_rbf_cross_entropy(
+        ha, qa, hb, qb, w, t, weight_h2=w2_detached, c_det=c,
+        chunk_size=64, backend="chunked", bias=b,
+    )
+    (da + db_).backward()
+
+    assert torch.allclose(da, ref_la, atol=1e-5)
+    assert torch.allclose(db_, ref_lb, atol=1e-5)
+    for name, got, exp in zip(
+        ("dha", "dqa", "dhb", "dqb", "dw", "dc", "db"),
+        (ha.grad, qa.grad, hb.grad, qb.grad, w.grad, c.grad, b.grad),
+        refs,
+    ):
+        assert got is not None, f"{name} grad is None"
+        diff = (got - exp).abs().max().item()
+        assert diff < 1e-4, f"{name} max diff {diff}"
+
+
+def test_dual_quad_ce_all_ignored_and_empty():
+    """Dual path must be safe for all-ignored targets and empty batches."""
+    from triton_ce import triton_quad_rbf_dual_cross_entropy
+
+    ha, qa, hb, qb, w, c, t, b = _make_dual_inputs(seed=44)
+    t[:] = -100
+    da, db_ = triton_quad_rbf_dual_cross_entropy(ha, qa, hb, qb, w, t, c_det=c, bias=b)
+    assert da.item() == 0.0 and db_.item() == 0.0
+    (da + db_).backward()
+    for tensor in (ha, qa, hb, qb, w, c, b):
+        if tensor.grad is not None:
+            assert tensor.grad.abs().max().item() == 0.0
+
+    ha0 = torch.empty(0, 64, requires_grad=True)
+    qa0 = torch.empty(0, 64, requires_grad=True)
+    hb0 = torch.empty(0, 64, requires_grad=True)
+    qb0 = torch.empty(0, 64, requires_grad=True)
+    w0 = torch.randn(100, 64, requires_grad=True)
+    t0 = torch.empty(0, dtype=torch.long)
+    da0, db0 = triton_quad_rbf_dual_cross_entropy(ha0, qa0, hb0, qb0, w0, t0, c_det=c)
+    assert da0.item() == 0.0 and db0.item() == 0.0
+    (da0 + db0).backward()
+
+
+def test_dual_quad_ce_torch_compile():
+    """The dual quad custom_op + autograd must trace cleanly through torch.compile."""
+    if not hasattr(torch, "compile"):
+        pytest.skip("torch.compile not available")
+    from triton_ce import triton_quad_rbf_dual_cross_entropy
+
+    ha, qa, hb, qb, w, c, t, b = _make_dual_inputs(seed=55, N=128)
+
+    def fn(ha, qa, hb, qb, w, c, t, b):
+        w2 = quad_rbf_weight_h2(w, qa.dtype)
+        da, db_ = triton_quad_rbf_dual_cross_entropy(ha, qa, hb, qb, w, t, weight_h2=w2, c_det=c, bias=b)
+        return da + db_
+
+    eager = fn(ha, qa, hb, qb, w, c, t, b)
+    eager.backward()
+    refs = (ha.grad.clone(), qa.grad.clone(), hb.grad.clone(), qb.grad.clone(), w.grad.clone(), c.grad.clone(), b.grad.clone())
+
+    _zero_grads(ha, qa, hb, qb, w, c, b)
+    compiled = torch.compile(fn, backend="eager")
+    comp = compiled(ha, qa, hb, qb, w, c, t, b)
+    comp.backward()
+
+    assert torch.allclose(eager, comp, atol=1e-5)
+    for got, exp in zip((ha.grad, qa.grad, hb.grad, qb.grad, w.grad, c.grad, b.grad), refs):
+        assert got is not None
+        assert (got - exp).abs().max().item() < 1e-4
+
+
+def test_model_quad_dual_exit_parity():
+    """LoopedTransformer v4 end-to-end: dual-exit pairing must not change losses/grads.
+
+    Compares the model forward+backward with the quad dual-exit path enabled against
+    the same model where pending exits are forced through the single-exit loop
+    (monkeypatched dual_quad_rbf_cross_entropy -> two single calls).
+
+    The model applies engram dropout in train mode, so the RNG state is reseeded
+    before each forward to make the two paths see identical dropout masks.
+    """
+    from model import LoopedTransformer
+    import model as model_mod
+
+    torch.manual_seed(42)
+    cfg = _tiny_v4_cfg()
+    model = LoopedTransformer(cfg)
+    model.train()
+
+    x = torch.randint(0, 256, (2, 16))
+    y = torch.randint(0, 256, (2, 16))
+
+    # Path A: dual-exit pairing active (default after this change)
+    torch.manual_seed(1234)
+    out_a = model(x, targets=y, return_logits=False)
+    assert out_a.loss is not None
+    out_a.loss.backward()
+    grads_a = {
+        n: p.grad.clone() for n, p in model.named_parameters() if p.grad is not None
+    }
+    loss_a = out_a.loss.detach().clone()
+    model.zero_grad(set_to_none=True)
+
+    # Path B: force single-exit loop for quad (pre-change behavior)
+    from losses import chunked_quad_rbf_cross_entropy as single_quad
+
+    def forced_single(h_a, q_a, h_b, q_b, weight, targets, **kw):
+        la = single_quad(h_a, q_a, weight, targets, **kw)
+        lb = single_quad(h_b, q_b, weight, targets, **kw)
+        return la, lb
+
+    orig = model_mod.dual_quad_rbf_cross_entropy
+    model_mod.dual_quad_rbf_cross_entropy = forced_single
+    try:
+        torch.manual_seed(1234)
+        out_b = model(x, targets=y, return_logits=False)
+        assert out_b.loss is not None
+        out_b.loss.backward()
+    finally:
+        model_mod.dual_quad_rbf_cross_entropy = orig
+
+    assert torch.allclose(loss_a, out_b.loss.detach(), atol=1e-5), (
+        f"model loss mismatch: {(loss_a - out_b.loss.detach()).abs().item()}"
+    )
+    grads_b = {
+        n: p.grad.clone() for n, p in model.named_parameters() if p.grad is not None
+    }
+    assert set(grads_a) == set(grads_b), "parameter grad sets differ"
+    for n in grads_a:
+        diff = (grads_a[n] - grads_b[n]).abs().max().item()
+        scale = grads_b[n].abs().max().item() + 1e-6
+        assert diff / max(scale, 1e-6) < 1e-3, f"param {n} rel grad diff {diff / max(scale, 1e-6)}"
+
+
+def test_model_quad_dual_exit_torch_compile():
+    """The v4 model with quad dual-exit CE must trace through torch.compile."""
+    if not hasattr(torch, "compile"):
+        pytest.skip("torch.compile not available")
+    from model import LoopedTransformer
+
+    torch.manual_seed(42)
+    cfg = _tiny_v4_cfg()
+    model = LoopedTransformer(cfg)
+    model.train()
+
+    x = torch.randint(0, 256, (2, 16))
+    y = torch.randint(0, 256, (2, 16))
+
+    def fn(x, y):
+        return model(x, targets=y, return_logits=False).loss
+
+    torch.manual_seed(1234)
+    eager = fn(x, y)
+    eager.backward()
+    ref = model.tok_emb.weight.grad.clone()
+    model.zero_grad(set_to_none=True)
+
+    compiled = torch.compile(fn, backend="eager")
+    torch.manual_seed(1234)
+    comp = compiled(x, y)
+    comp.backward()
+
+    assert torch.allclose(eager, comp, atol=1e-5)
+    assert model.tok_emb.weight.grad is not None
+    diff = (model.tok_emb.weight.grad - ref).abs().max().item()
+    scale = ref.abs().max().item() + 1e-6
+    assert diff / max(scale, 1e-6) < 1e-3, f"compiled tok_emb grad rel diff {diff / max(scale, 1e-6)}"

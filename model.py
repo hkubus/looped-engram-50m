@@ -26,6 +26,7 @@ from losses import (
     chunked_linear_cross_entropy,
     chunked_quad_rbf_cross_entropy,
     dual_linear_cross_entropy,
+    dual_quad_rbf_cross_entropy,
     quad_rbf_weight_h2,
 )
 from tokenizer_utils import build_canonicalization_table
@@ -2681,7 +2682,40 @@ class LoopedTransformer(BaseFactorizedLM):
         ce_backend = getattr(self.cfg, "ce_backend", "auto")
         z_loss_w = float(getattr(self.cfg, "z_loss_weight", 0.0))
         if self.use_quad_rbf_head:
-            for w_r, h_r, q_r, is_last_r in pending_ce:
+            # Pair pending exits to stream the vocab weight matrix ONCE per pair
+            # (w2 is rebuilt in registers from W + the tiny [D] column-mean vector).
+            ce_idx = 0
+            while ce_idx + 1 < len(pending_ce):
+                w_a, h_a, q_a, is_last_a = pending_ce[ce_idx]
+                w_b, h_b, q_b, is_last_b = pending_ce[ce_idx + 1]
+                assert q_a is not None and q_b is not None
+                loss_a, loss_b = dual_quad_rbf_cross_entropy(
+                    h_a,
+                    q_a,
+                    h_b,
+                    q_b,
+                    self.tok_emb.weight,
+                    targets,
+                    weight_h2=self._quad_weight_h2(q_a.dtype),
+                    c_det=self.quad_c_det if self.quad_c_det is not None else 0.05,
+                    chunk_size=self.cfg.ce_chunk_size,
+                    ignore_index=-100,
+                    backend=ce_backend,
+                    bias=self.vocab_bias,
+                    z_loss_weight=z_loss_w,
+                )
+                pair_loss = w_a * loss_a + w_b * loss_b
+                total_loss = pair_loss if total_loss is None else (total_loss + pair_loss)
+                exit_losses.append(loss_a.detach())
+                exit_losses.append(loss_b.detach())
+                if is_last_a:
+                    final_loss = loss_a
+                if is_last_b:
+                    final_loss = loss_b
+                ce_idx += 2
+
+            if ce_idx < len(pending_ce):
+                w_r, h_r, q_r, is_last_r = pending_ce[ce_idx]
                 assert q_r is not None
                 loss_r = self._chunked_quad_rbf_ce(
                     h_r, q_r, targets, chunk_size=self.cfg.ce_chunk_size, z_loss_weight=z_loss_w

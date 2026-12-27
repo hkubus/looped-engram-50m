@@ -886,6 +886,98 @@ def dual_linear_cross_entropy(
     return loss_1, loss_2
 
 
+def dual_quad_rbf_cross_entropy(
+    hidden_emb_a: torch.Tensor,
+    quad_emb_a: torch.Tensor,
+    hidden_emb_b: torch.Tensor,
+    quad_emb_b: torch.Tensor,
+    weight: torch.Tensor,
+    targets: torch.Tensor,
+    *,
+    weight_h2: Optional[torch.Tensor] = None,
+    c_det: Optional[torch.Tensor] = None,
+    chunk_size: int = 1024,
+    ignore_index: int = -100,
+    backend: str = "auto",
+    bias: Optional[torch.Tensor] = None,
+    z_loss_weight: float = 0.0,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Compute Signed Hermite-2 Quad-RBF CE for two exits sharing (weight, targets, c_det).
+
+    When the specialized Triton backend is active (`backend='triton'` or `auto` on CUDA
+    with D<=256), streams the vocab weight matrix ONCE across both exits in forward,
+    dX, and dW via `triton_quad_rbf_dual_cross_entropy` (w2 is rebuilt in registers
+    from W and the tiny [D] column-mean vector, so no [V, D] W2 tensor crosses HBM).
+    Otherwise falls back cleanly to two `chunked_quad_rbf_cross_entropy` calls.
+    """
+    if hidden_emb_a.shape != hidden_emb_b.shape or quad_emb_a.shape != quad_emb_b.shape:
+        raise ValueError(
+            f"dual_quad_rbf_cross_entropy shape mismatch: "
+            f"{tuple(hidden_emb_a.shape)} vs {tuple(hidden_emb_b.shape)}"
+        )
+    if hidden_emb_a.device != hidden_emb_b.device:
+        raise ValueError(
+            f"dual_quad_rbf_cross_entropy device mismatch: "
+            f"{hidden_emb_a.device} vs {hidden_emb_b.device}"
+        )
+
+    h_a = hidden_emb_a.reshape(-1, hidden_emb_a.shape[-1])
+    q_a = quad_emb_a.reshape(-1, quad_emb_a.shape[-1])
+    h_b = hidden_emb_b.reshape(-1, hidden_emb_b.shape[-1])
+    q_b = quad_emb_b.reshape(-1, quad_emb_b.shape[-1])
+    t = targets.reshape(-1)
+    if weight_h2 is None:
+        weight_h2 = quad_rbf_weight_h2(weight, q_a.dtype)
+    if c_det is None:
+        c_det = torch.zeros((), dtype=torch.float32, device=h_a.device) + 0.05
+    elif not isinstance(c_det, torch.Tensor):
+        c_det = torch.tensor(float(c_det), dtype=torch.float32, device=h_a.device)
+
+    mode = backend.lower()
+    z_w = float(z_loss_weight)
+    if mode == "triton":
+        from triton_ce import triton_quad_rbf_dual_cross_entropy
+
+        if h_a.is_cuda and not has_triton_ce():
+            raise RuntimeError("ce_backend='triton' requires triton on CUDA")
+        return triton_quad_rbf_dual_cross_entropy(
+            h_a, q_a, h_b, q_b, weight, t,
+            weight_h2=weight_h2, c_det=c_det,
+            ignore_index=int(ignore_index), z_loss_weight=z_w, bias=bias,
+        )
+    if mode == "auto" and (
+        has_triton_ce()
+        and h_a.is_cuda
+        and weight.is_cuda
+        and weight.device == h_a.device
+        and weight.shape[1] <= 256
+    ):
+        from triton_ce import triton_quad_rbf_dual_cross_entropy
+
+        return triton_quad_rbf_dual_cross_entropy(
+            h_a, q_a, h_b, q_b, weight, t,
+            weight_h2=weight_h2, c_det=c_det,
+            ignore_index=int(ignore_index), z_loss_weight=z_w, bias=bias,
+        )
+    if mode not in ("auto", "chunked"):
+        raise ValueError(
+            f"Unknown quad CE backend {backend!r}. Expected auto|triton|chunked."
+        )
+    loss_a = chunked_quad_rbf_cross_entropy(
+        h_a, q_a, weight, t,
+        weight_h2=weight_h2, c_det=c_det,
+        chunk_size=chunk_size, ignore_index=ignore_index, backend="chunked",
+        bias=bias, z_loss_weight=z_w,
+    )
+    loss_b = chunked_quad_rbf_cross_entropy(
+        h_b, q_b, weight, t,
+        weight_h2=weight_h2, c_det=c_det,
+        chunk_size=chunk_size, ignore_index=ignore_index, backend="chunked",
+        bias=bias, z_loss_weight=z_w,
+    )
+    return loss_a, loss_b
+
+
 def _kd_chunk_loss(
     x_c: torch.Tensor,
     weight: torch.Tensor,
