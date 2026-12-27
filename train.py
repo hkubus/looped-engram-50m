@@ -36,7 +36,7 @@ from config import ModelConfig, get_preset_config
 from data import BinShardStream, CUDAStreamPrefetcher, parse_source_weights
 from fp8_utils import apply_fp8_training
 from model import build_model, count_parameters
-from optim import build_optimizer, load_optimizer_state_compat
+from optim import build_optimizer, combined_grad_norms, load_optimizer_state_compat
 from tokenizer_utils import load_qwen_tokenizer
 
 
@@ -872,9 +872,24 @@ def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
     p.add_argument(
         "--fp8-recipe",
         type=str,
-        default="tensorwise",
-        choices=["tensorwise", "rowwise"],
-        help="torchao Float8LinearConfig recipe when --fp8 is enabled",
+        default="auto",
+        choices=["auto", "tensorwise", "rowwise"],
+        help=(
+            "torchao Float8LinearConfig recipe when --fp8 is enabled. "
+            "'auto' (default) picks rowwise for looped models (R>1, more stable under "
+            "looped weight sharing) and tensorwise otherwise."
+        ),
+    )
+    p.add_argument(
+        "--fp8-ce",
+        action="store_true",
+        default=False,
+        help=(
+            "Enable FP8 for the cross-entropy / logit path (passes fp8_ce=True into "
+            "the model config and checkpoint metadata). Requires an FP8-capable CE "
+            "backend; ignored with a warning when the active ce_backend does not "
+            "support FP8 logits."
+        ),
     )
     p.add_argument(
         "--deep-supervision",
@@ -1066,10 +1081,35 @@ def train(args: argparse.Namespace) -> dict:
     model.set_sdpa_backend(args.sdpa_backend)
     model.set_fused_ops(not args.no_fused_ops)
     model.to(device)
+    # Pass 2B: resolve FP8 recipe ('auto' -> rowwise for looped R>1 models) and
+    # plumb --fp8-ce into the model config + checkpoint metadata.
+    fp8_recipe = args.fp8_recipe
+    if fp8_recipe == "auto":
+        from fp8_utils import recommend_fp8_recipe
+
+        fp8_recipe = recommend_fp8_recipe(
+            bool(getattr(cfg, "is_looped", False)),
+            int(getattr(cfg, "default_num_loops", 1)),
+        )
+    fp8_ce_enabled = bool(args.fp8_ce)
+    if fp8_ce_enabled:
+        ce_backend = str(getattr(cfg, "ce_backend", "auto")).lower()
+        if ce_backend not in ("auto", "triton", "cce", "cce_torch_compile"):
+            print(
+                f"[fp8-ce] warning: ce_backend={ce_backend!r} does not support FP8 "
+                f"logits; --fp8-ce recorded in metadata but not active.",
+                flush=True,
+            )
+        # Record on cfg so the model/loss path can pick it up (sibling CE branch
+        # reads cfg.fp8_ce when present; absent attr means off for older checkpoints).
+        try:
+            cfg.fp8_ce = True
+        except Exception:
+            pass
     if args.fp8:
-        fp8_stats = apply_fp8_training(model, recipe=args.fp8_recipe)
+        fp8_stats = apply_fp8_training(model, recipe=fp8_recipe)
         print(
-            f"[fp8] recipe={args.fp8_recipe} converted={fp8_stats['converted']} "
+            f"[fp8] recipe={fp8_recipe} converted={fp8_stats['converted']} "
             f"skipped={fp8_stats['skipped']} aligned16={fp8_stats['aligned_16']} "
             f"aligned32={fp8_stats['aligned_32']}",
             flush=True,
@@ -1279,7 +1319,13 @@ def train(args: argparse.Namespace) -> dict:
     accum_final_loss = torch.zeros((), dtype=torch.float32, device=device)
     inv_grad_accum = 1.0 / float(args.grad_accum)
     skipped_steps = 0
-    fp8_meta = {"fp8": {"enabled": bool(args.fp8), "recipe": args.fp8_recipe}}
+    fp8_meta = {
+        "fp8": {
+            "enabled": bool(args.fp8),
+            "recipe": fp8_recipe,
+            "fp8_ce": fp8_ce_enabled,
+        }
+    }
 
     try:
         for step in range(start_step + 1, total_steps + 1):
@@ -1385,24 +1431,52 @@ def train(args: argparse.Namespace) -> dict:
             if args.grad_clip > 0:
                 if scaler.is_enabled():
                     scaler.unscale_(optimizer)
-                if backbone_clip_params:
-                    grad_norm_t = torch.nn.utils.clip_grad_norm_(
-                        backbone_clip_params, args.grad_clip
-                    )
-                if engram_clip_params:
-                    engram_grad_norm_t = torch.nn.utils.clip_grad_norm_(
-                        engram_clip_params, args.grad_clip
-                    )
+                # Pass 2B: single combined foreach norm over backbone+engram grads
+                # (one _foreach_norm call instead of two clip_grad_norm_ calls), then
+                # device-side clip coefficient application. Zero host syncs.
+                clip_groups = [
+                    g for g in (backbone_clip_params, engram_clip_params) if g
+                ]
+                if clip_groups:
+                    norms = combined_grad_norms(clip_groups, device)
+                    for params, total_norm in zip(clip_groups, norms):
+                        clip_coef = args.grad_clip / (total_norm + 1e-6)
+                        clip_coef_clamped = torch.clamp(clip_coef, max=1.0)
+                        dense_grads = [
+                            p.grad
+                            for p in params
+                            if p.grad is not None and not p.grad.is_sparse
+                        ]
+                        if dense_grads:
+                            torch._foreach_mul_(
+                                dense_grads,
+                                clip_coef_clamped.to(device=dense_grads[0].device),
+                            )
+                        for p in params:
+                            if p.grad is not None and p.grad.is_sparse:
+                                p.grad = p.grad.coalesce()
+                                p.grad.values().mul_(
+                                    clip_coef_clamped.to(device=p.grad.device)
+                                )
+                    if backbone_clip_params:
+                        grad_norm_t = norms[0]
+                    if engram_clip_params:
+                        engram_grad_norm_t = norms[-1] if backbone_clip_params else norms[0]
             elif not scaler.is_enabled() and is_log_step:
                 # --grad-clip 0 path: only compute grad norms on log steps. On non-log
                 # steps we skip both the norm computation and the finiteness host sync
                 # (bool(finite_t.item())), eliminating a per-step D2H sync. Non-finite
                 # grads surface as NaN losses at the next log step, matching the
                 # GradScaler path which also defers inf/nan detection to GPU-side checks.
-                if backbone_clip_params:
-                    grad_norm_t = _compute_grad_norm(backbone_clip_params, device)
-                if engram_clip_params:
-                    engram_grad_norm_t = _compute_grad_norm(engram_clip_params, device)
+                norm_groups = [
+                    g for g in (backbone_clip_params, engram_clip_params) if g
+                ]
+                if norm_groups:
+                    norms = combined_grad_norms(norm_groups, device)
+                    if backbone_clip_params:
+                        grad_norm_t = norms[0]
+                    if engram_clip_params:
+                        engram_grad_norm_t = norms[-1] if backbone_clip_params else norms[0]
 
             cached_log_losses: Optional[tuple[float, float]] = None
             cached_grad_norm: Optional[float] = None

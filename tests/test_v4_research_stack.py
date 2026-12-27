@@ -188,7 +188,8 @@ def test_v4_model_end_to_end_quad_rbf_rmin_and_kv_rollback():
     assert out.core_states is not None and len(out.core_states) == 4
 
     out.loss.backward()
-    assert model.emb_proj_quad.weight.grad is not None
+    # Pass 2B: emb_proj_quad is a slice view of the fused emb_proj_out_quad parameter.
+    assert model.emb_proj_out_quad.weight.grad is not None
     assert model.quad_c_det.grad is not None
     assert model.core[0].delta_gate_up.weight.grad is not None
 

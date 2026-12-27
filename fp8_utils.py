@@ -4,6 +4,10 @@ Converts eligible 16-aligned transformer nn.Linear layers (fused QKV, O, fused G
 and Down projections) to dynamic FP8 (`tensorwise` or `rowwise`) while skipping
 embedding/head projections, PreludeGate, and Engram K/V projections where FP8 hurts
 quality or adds overhead on small shapes.
+
+Pass 2B: `rowwise` is the recommended default for looped (R>1) models — per-row
+scaling is substantially more stable than `tensorwise` when the same weights are
+applied R times per forward (looped weight sharing amplifies tensorwise scale error).
 """
 
 from __future__ import annotations
@@ -14,6 +18,18 @@ import torch
 import torch.nn as nn
 
 VALID_FP8_RECIPES = ("tensorwise", "rowwise")
+
+
+def recommend_fp8_recipe(is_looped: bool, num_loops: int = 1) -> str:
+    """Return the recommended FP8 recipe for a model configuration.
+
+    `rowwise` for looped models (R > 1): per-row scaling keeps FP8 stable when the
+    same projection weights are applied multiple times per forward pass. `tensorwise`
+    remains available via explicit `--fp8-recipe tensorwise` for non-looped models.
+    """
+    if is_looped and int(num_loops) > 1:
+        return "rowwise"
+    return "tensorwise"
 
 _FP8_SKIP_SUBSTRINGS = (
     "emb_proj_in",
