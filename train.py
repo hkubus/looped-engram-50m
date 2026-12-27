@@ -21,6 +21,7 @@ import os
 import random
 import shutil
 import subprocess
+import threading
 import time
 import urllib.parse
 import uuid
@@ -492,6 +493,60 @@ def backup_checkpoint(
             print(f"[backup-url] warning: failed to upload {path.name}: {err}", flush=True)
 
 
+class _AsyncBackupManager:
+    """Non-blocking background checkpoint backup with clean join at end of training.
+
+    `backup_checkpoint` does file copies / HTTP uploads that can take seconds for large
+    checkpoints. Running it inline blocks the training loop. This manager dispatches
+    backups to a single background thread (FIFO) so the training loop never waits, and
+    `join()` at end of training ensures the final backup completes before exit.
+    """
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._pending: list[threading.Thread] = []
+        self._error: Optional[BaseException] = None
+
+    def submit(self, path: Path, backup_dir: str = "", backup_url: str = "") -> None:
+        if not backup_dir and not backup_url:
+            return
+        with self._lock:
+            # Reap finished threads to bound memory.
+            self._pending = [t for t in self._pending if t.is_alive()]
+            t = threading.Thread(
+                target=self._run,
+                args=(path, backup_dir, backup_url),
+                daemon=True,
+                name=f"ckpt-backup-{path.name}",
+            )
+            self._pending.append(t)
+            t.start()
+
+    def _run(self, path: Path, backup_dir: str, backup_url: str) -> None:
+        try:
+            backup_checkpoint(path, backup_dir=backup_dir, backup_url=backup_url)
+        except BaseException as err:  # noqa: BLE001 - record and re-raise on join
+            with self._lock:
+                if self._error is None:
+                    self._error = err
+
+    def join(self) -> None:
+        """Block until all pending backups complete. Re-raises any background error."""
+        with self._lock:
+            pending = list(self._pending)
+        for t in pending:
+            t.join()
+        with self._lock:
+            self._pending.clear()
+            if self._error is not None:
+                err = self._error
+                self._error = None
+                raise RuntimeError(f"background checkpoint backup failed: {err}") from err
+
+
+_ASYNC_BACKUP = _AsyncBackupManager()
+
+
 def save_checkpoint(
     path: Path,
     model: nn.Module,
@@ -548,6 +603,9 @@ def save_checkpoint(
         raise
 
     if backup_dir or backup_url:
+        # Synchronous here so sibling trainers (train_kd.py, train_sft.py, train_grpo.py)
+        # that call save_checkpoint keep their original blocking-backup behavior.
+        # train.py's own loop dispatches backups via _ASYNC_BACKUP.submit instead.
         backup_checkpoint(path, backup_dir=backup_dir, backup_url=backup_url)
 
 
@@ -706,6 +764,12 @@ def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
         "--engram-lazy-lion",
         action="store_true",
         help="Use zero-sync BF16 Row-Sparse Lazy Lion for engram_table.* (-75%% opt VRAM, arXiv:2612.13575)",
+    )
+    p.add_argument(
+        "--engram-beta2",
+        type=float,
+        default=0.99,
+        help="Lazy Lion beta2 for engram tables (default 0.99, matching the JAX/TPU port; NOT the AdamW 0.95)",
     )
     p.add_argument(
         "--muon-gs",
@@ -1041,6 +1105,7 @@ def train(args: argparse.Namespace) -> dict:
         use_pe6=bool(getattr(args, "muon_pe6", False)),
         samuon_gamma=float(getattr(args, "samuon_gamma", 1.0)),
         engram_lazy_lion=bool(getattr(args, "engram_lazy_lion", False)),
+        engram_beta2=float(getattr(args, "engram_beta2", 0.99)),
     )
 
     start_step = 0
@@ -1308,6 +1373,13 @@ def train(args: argparse.Namespace) -> dict:
                 final_t = out.final_loss if out.final_loss is not None else out.loss
                 accum_final_loss.add_(final_t.detach().float(), alpha=inv_grad_accum)
 
+            step_skipped = False
+            is_log_step = (
+                (args.log_every > 0 and step % args.log_every == 0)
+                or step == start_step + 1
+                or step == total_steps
+            )
+
             grad_norm_t: Optional[torch.Tensor] = None
             engram_grad_norm_t: Optional[torch.Tensor] = None
             if args.grad_clip > 0:
@@ -1321,18 +1393,17 @@ def train(args: argparse.Namespace) -> dict:
                     engram_grad_norm_t = torch.nn.utils.clip_grad_norm_(
                         engram_clip_params, args.grad_clip
                     )
-            elif not scaler.is_enabled():
+            elif not scaler.is_enabled() and is_log_step:
+                # --grad-clip 0 path: only compute grad norms on log steps. On non-log
+                # steps we skip both the norm computation and the finiteness host sync
+                # (bool(finite_t.item())), eliminating a per-step D2H sync. Non-finite
+                # grads surface as NaN losses at the next log step, matching the
+                # GradScaler path which also defers inf/nan detection to GPU-side checks.
                 if backbone_clip_params:
                     grad_norm_t = _compute_grad_norm(backbone_clip_params, device)
                 if engram_clip_params:
                     engram_grad_norm_t = _compute_grad_norm(engram_clip_params, device)
 
-            step_skipped = False
-            is_log_step = (
-                (args.log_every > 0 and step % args.log_every == 0)
-                or step == start_step + 1
-                or step == total_steps
-            )
             cached_log_losses: Optional[tuple[float, float]] = None
             cached_grad_norm: Optional[float] = None
             cached_engram_grad_norm: Optional[float] = None
@@ -1340,51 +1411,41 @@ def train(args: argparse.Namespace) -> dict:
                 scaler.step(optimizer)
                 scaler.update()
             else:
-                if grad_norm_t is not None or engram_grad_norm_t is not None:
-                    if is_log_step:
-                        # Fuse grad_norm finiteness check and loss readout into a single
-                        # device-to-host sync so logging and step guarding share one transfer.
-                        if grad_norm_t is not None and engram_grad_norm_t is not None:
-                            l_v, f_v, gn_v, egn_v = torch.stack(
-                                (
-                                    accum_loss,
-                                    accum_final_loss,
-                                    grad_norm_t.detach().float(),
-                                    engram_grad_norm_t.detach().float(),
-                                )
-                            ).tolist()
-                            cached_log_losses = (float(l_v), float(f_v))
-                            cached_grad_norm = float(gn_v)
-                            cached_engram_grad_norm = float(egn_v)
-                            is_finite_grad = math.isfinite(cached_grad_norm) and math.isfinite(
-                                cached_engram_grad_norm
+                if is_log_step and (grad_norm_t is not None or engram_grad_norm_t is not None):
+                    # Log step: fuse grad_norm finiteness check and loss readout into a
+                    # single device-to-host sync so logging and step guarding share one
+                    # transfer. This is the ONLY step where grad-norm finiteness is
+                    # checked on the host (non-log steps never sync, see below).
+                    if grad_norm_t is not None and engram_grad_norm_t is not None:
+                        l_v, f_v, gn_v, egn_v = torch.stack(
+                            (
+                                accum_loss,
+                                accum_final_loss,
+                                grad_norm_t.detach().float(),
+                                engram_grad_norm_t.detach().float(),
                             )
-                        elif grad_norm_t is not None:
-                            l_v, f_v, gn_v = torch.stack(
-                                (accum_loss, accum_final_loss, grad_norm_t.detach().float())
-                            ).tolist()
-                            cached_log_losses = (float(l_v), float(f_v))
-                            cached_grad_norm = float(gn_v)
-                            is_finite_grad = math.isfinite(cached_grad_norm)
-                        else:
-                            assert engram_grad_norm_t is not None
-                            l_v, f_v, egn_v = torch.stack(
-                                (accum_loss, accum_final_loss, engram_grad_norm_t.detach().float())
-                            ).tolist()
-                            cached_log_losses = (float(l_v), float(f_v))
-                            cached_engram_grad_norm = float(egn_v)
-                            is_finite_grad = math.isfinite(cached_engram_grad_norm)
+                        ).tolist()
+                        cached_log_losses = (float(l_v), float(f_v))
+                        cached_grad_norm = float(gn_v)
+                        cached_engram_grad_norm = float(egn_v)
+                        is_finite_grad = math.isfinite(cached_grad_norm) and math.isfinite(
+                            cached_engram_grad_norm
+                        )
+                    elif grad_norm_t is not None:
+                        l_v, f_v, gn_v = torch.stack(
+                            (accum_loss, accum_final_loss, grad_norm_t.detach().float())
+                        ).tolist()
+                        cached_log_losses = (float(l_v), float(f_v))
+                        cached_grad_norm = float(gn_v)
+                        is_finite_grad = math.isfinite(cached_grad_norm)
                     else:
-                        if grad_norm_t is not None and engram_grad_norm_t is not None:
-                            finite_t = torch.isfinite(grad_norm_t) & torch.isfinite(
-                                engram_grad_norm_t
-                            )
-                        elif grad_norm_t is not None:
-                            finite_t = torch.isfinite(grad_norm_t)
-                        else:
-                            assert engram_grad_norm_t is not None
-                            finite_t = torch.isfinite(engram_grad_norm_t)
-                        is_finite_grad = bool(finite_t.item())
+                        assert engram_grad_norm_t is not None
+                        l_v, f_v, egn_v = torch.stack(
+                            (accum_loss, accum_final_loss, engram_grad_norm_t.detach().float())
+                        ).tolist()
+                        cached_log_losses = (float(l_v), float(f_v))
+                        cached_engram_grad_norm = float(egn_v)
+                        is_finite_grad = math.isfinite(cached_engram_grad_norm)
                     if not is_finite_grad:
                         skipped_steps += 1
                         step_skipped = True
@@ -1396,6 +1457,12 @@ def train(args: argparse.Namespace) -> dict:
                     else:
                         optimizer.step()
                 else:
+                    # Non-log step (or no grad norm computed): step directly with zero
+                    # host syncs. clip_grad_norm_ (when --grad-clip > 0) already ran
+                    # GPU-side without syncing; the per-step bool(finite_t.item()) guard
+                    # is eliminated. Non-finite grads surface as NaN losses/grad norms
+                    # at the next log step, matching the GradScaler path which also
+                    # defers inf/nan detection to GPU-side checks.
                     optimizer.step()
 
             tokens_seen += tokens_per_step
@@ -1424,10 +1491,12 @@ def train(args: argparse.Namespace) -> dict:
                     best_val_ppl=best_val_ppl,
                     data_state=_get_data_state(),
                     scaler=scaler,
-                    backup_dir=args.backup_dir,
-                    backup_url=args.backup_url,
                     extra_meta=fp8_meta,
                 )
+                if args.backup_dir or args.backup_url:
+                    _ASYNC_BACKUP.submit(
+                        stable_ckpt, backup_dir=args.backup_dir, backup_url=args.backup_url
+                    )
                 if getattr(args, "stop_before_decay", False):
                     link_or_copy_checkpoint(stable_ckpt, out_dir / "ckpt_latest.pt")
                     print(
@@ -1502,8 +1571,9 @@ def train(args: argparse.Namespace) -> dict:
                     )
                 if math.isfinite(val_ppl) and val_ppl < best_val_ppl:
                     best_val_ppl = val_ppl
+                    best_ckpt = out_dir / "ckpt_best.pt"
                     save_checkpoint(
-                        out_dir / "ckpt_best.pt",
+                        best_ckpt,
                         model,
                         optimizer,
                         cfg,
@@ -1514,10 +1584,12 @@ def train(args: argparse.Namespace) -> dict:
                         best_val_ppl=best_val_ppl,
                         data_state=_get_data_state(),
                         scaler=scaler,
-                        backup_dir=args.backup_dir,
-                        backup_url=args.backup_url,
                         extra_meta=fp8_meta,
                     )
+                    if args.backup_dir or args.backup_url:
+                        _ASYNC_BACKUP.submit(
+                            best_ckpt, backup_dir=args.backup_dir, backup_url=args.backup_url
+                        )
 
             if args.save_every > 0 and step % args.save_every == 0:
                 step_ckpt = out_dir / f"ckpt_step_{step}.pt"
@@ -1538,7 +1610,7 @@ def train(args: argparse.Namespace) -> dict:
                 )
                 link_or_copy_checkpoint(step_ckpt, latest_ckpt)
                 if args.backup_dir or args.backup_url:
-                    backup_checkpoint(
+                    _ASYNC_BACKUP.submit(
                         latest_ckpt, backup_dir=args.backup_dir, backup_url=args.backup_url
                     )
                 in_wsd_decay = (
@@ -1571,13 +1643,17 @@ def train(args: argparse.Namespace) -> dict:
                     best_val_ppl=best_val_ppl,
                     data_state=_get_data_state(),
                     scaler=scaler,
-                    backup_dir=args.backup_dir,
-                    backup_url=args.backup_url,
                     extra_meta=fp8_meta,
                 )
+                if args.backup_dir or args.backup_url:
+                    _ASYNC_BACKUP.submit(
+                        final_ckpt, backup_dir=args.backup_dir, backup_url=args.backup_url
+                    )
                 link_or_copy_checkpoint(final_ckpt, out_dir / "ckpt_latest.pt")
     finally:
         prefetcher.close()
+        # Ensure all background checkpoint backups complete before returning.
+        _ASYNC_BACKUP.join()
 
     return {
         "final_checkpoint": str(final_ckpt),

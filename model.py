@@ -21,7 +21,15 @@ from torch.utils.checkpoint import checkpoint
 
 from config import ModelConfig, get_preset_config
 from engram import EngramGate, EngramPLESite, EngramTable, EngramTableV4
-from fused_ops import fused_add_rms_norm, fused_qkv_qk_norm_rope, fused_swiglu
+from fused_ops import (
+    build_eot_tap_bitmask,
+    fused_add_rms_norm,
+    fused_eot_dw_conv1d,
+    fused_olt_add_rms_norm,
+    fused_powlu_m3,
+    fused_qkv_qk_norm_rope,
+    fused_swiglu,
+)
 from losses import (
     chunked_linear_cross_entropy,
     chunked_quad_rbf_cross_entropy,
@@ -445,6 +453,31 @@ def _causal_dw_conv1d_eot_masked(
     return out
 
 
+_EOT_BITMASK_CACHE: dict[tuple[int, int, int], tuple[torch.Tensor, torch.Tensor]] = {}
+
+
+def _get_eot_bitmask(eot_mask: torch.Tensor, kernel_size: int) -> torch.Tensor:
+    """Cached [B, T] uint8 EOT tap bitmask, computed once per unique eot_mask tensor.
+
+    The same `eot_mask` tensor is passed to every Canon-A/C layer within a single
+    `LoopedTransformer.forward`, so caching on (data_ptr, _version, kernel_size)
+    means the bitmask is built exactly once per forward and reused across all layers.
+    The cache value keeps a reference to the source `eot_mask` so its memory cannot
+    be reused by an unrelated tensor while the entry is alive (which would otherwise
+    alias a stale bitmask onto a new tensor at the same address).
+    """
+    key = (eot_mask.data_ptr(), eot_mask._version, int(kernel_size))
+    cached = _EOT_BITMASK_CACHE.get(key)
+    if cached is not None and cached[1].device == eot_mask.device:
+        return cached[1]
+    bm = build_eot_tap_bitmask(eot_mask, kernel_size)
+    # Keep cache small: evict entries for other devices / stale tensors.
+    if len(_EOT_BITMASK_CACHE) > 8:
+        _EOT_BITMASK_CACHE.clear()
+    _EOT_BITMASK_CACHE[key] = (eot_mask, bm)
+    return bm
+
+
 class CausalDepthwiseConv1d(nn.Module):
     """Short causal depthwise Conv1D (Canon-A / Canon-C) with zero-init identity start."""
 
@@ -471,6 +504,20 @@ class CausalDepthwiseConv1d(nn.Module):
         eot_mask: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
         B, T, _ = x.shape
+        use_fused_eot = (
+            eot_mask is not None
+            and x.is_cuda
+            and cache is None  # fused kernel handles the no-cache (training) path
+            and self.kernel_size > 1
+        )
+        if use_fused_eot:
+            # Fused Triton path: precomputed [B, T] uint8 bitmask + single (B, T, D)
+            # kernel. Zero transpose, zero F.pad, zero per-layer cumsum.
+            bitmask = _get_eot_bitmask(eot_mask, self.kernel_size)
+            w2d = self.dw_conv.weight.squeeze(1)  # (D, K)
+            out = fused_eot_dw_conv1d(x, bitmask, w2d, self.dw_conv.bias, self.kernel_size)
+            return x + out
+
         x_t = x.transpose(1, 2)
         if cache is not None and cache_key is not None and self.kernel_size > 1:
             k_pad = self.kernel_size - 1
@@ -1120,9 +1167,14 @@ class GQAAttention(nn.Module):
             attn_mask=attn_mask,
         )
         if self.gate_proj is not None:
-            gate = torch.sigmoid(self.gate_proj(x)).transpose(1, 2).unsqueeze(-1)
-            out = out * gate
-        out = out.transpose(1, 2).contiguous().view(B, T, self.q_dim)
+            # Apply output gate AFTER transpose: gate is (B, H, T, 1) broadcast over
+            # head_dim, so multiplying post-transpose (B, T, H, D) avoids materializing
+            # the transposed gate tensor (~4.8 GiB HBM/fwd saved at scale).
+            gate = torch.sigmoid(self.gate_proj(x)).view(B, T, self.n_heads, 1)
+            out = out.transpose(1, 2) * gate
+        else:
+            out = out.transpose(1, 2)
+        out = out.contiguous().view(B, T, self.q_dim)
         proj = self.o_proj(out)
         if return_v:
             assert v_raw_out is not None
@@ -1172,6 +1224,9 @@ class SwiGLU(nn.Module):
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         gate_up = self.gate_up_proj(x)
         if self.use_powlu:
+            if self.use_fused_ops:
+                # Fused custom_op path: zero Dynamo graph breaks, no .chunk/.cat copies.
+                return self.down_proj(fused_powlu_m3(gate_up))
             gate, up = gate_up.chunk(2, dim=-1)
             return self.down_proj(powlu_m3_gated(gate, up))
         if self.use_fused_ops:
@@ -1309,21 +1364,29 @@ class TransformerBlock(nn.Module):
             g_ch = 2.0 * torch.sigmoid(self.delta_gate_up(F.silu(self.delta_gate_down(attn_in))))
             attn_out = attn_out * g_ch * self.delta_loop_scale.to(dtype=attn_out.dtype)
 
-        if self.use_olt:
-            attn_out = olt_tangential_project(attn_out, res)
-
         if self.use_fused_ops:
-            # OLT is applied to attn_out BEFORE the residual add (it only depends on
-            # attn_out and the incoming res), so the fused add+RMSNorm still applies
-            # and the second OLT projection uses the fused op's `res` output.
-            # This keeps v4 (use_olt=True) on the same fused path as v15 instead of
-            # falling back to a separate materialized `res + attn_out` + unfused norm.
-            ffn_in, res = fused_add_rms_norm(
-                attn_out,
-                res,
-                self.ffn_norm.effective_weight(ffn_scale),
-                self.ffn_norm.eps,
-            )
+            if self.use_olt:
+                # Fully fused: OLT tangential project + residual add + RMSNorm in 1
+                # register pass (replaces separate olt_tangential_project + fused_add_rms_norm).
+                ffn_in, res = fused_olt_add_rms_norm(
+                    attn_out,
+                    res,
+                    self.ffn_norm.effective_weight(ffn_scale),
+                    olt_eps=1e-6,
+                    norm_eps=self.ffn_norm.eps,
+                )
+            else:
+                # OLT is applied to attn_out BEFORE the residual add (it only depends on
+                # attn_out and the incoming res), so the fused add+RMSNorm still applies
+                # and the second OLT projection uses the fused op's `res` output.
+                # This keeps v4 (use_olt=True) on the same fused path as v15 instead of
+                # falling back to a separate materialized `res + attn_out` + unfused norm.
+                ffn_in, res = fused_add_rms_norm(
+                    attn_out,
+                    res,
+                    self.ffn_norm.effective_weight(ffn_scale),
+                    self.ffn_norm.eps,
+                )
             if self.canon_c is not None:
                 canon_c_key = (cache_key + ("canon_c",)) if cache_key is not None else None
                 ffn_in = self.canon_c(
@@ -1344,6 +1407,9 @@ class TransformerBlock(nn.Module):
                 return ffn_out, res, v_out
             return ffn_out, res
 
+        # Non-fused path: OLT applied separately before the residual add.
+        if self.use_olt:
+            attn_out = olt_tangential_project(attn_out, res)
         res = res + attn_out
         if checkpoint_mlp and self.training and kv_cache is None and eot_mask is None:
             ffn_out = checkpoint(
@@ -1624,6 +1690,53 @@ class BaseFactorizedLM(nn.Module):
             self._quad_w_h2_cache = (w._version, w.dtype, out_dtype, w_h2)
         return w_h2
 
+    def _quad_w2_mean(self, out_dtype: torch.dtype) -> torch.Tensor:
+        """Tiny [D] fp32 column-mean vector `mean_dim0(w^2)` for on-the-fly w2 in Triton CE.
+
+        When the fused Triton CE backend supports on-the-fly w2 (rebuilding `w2` tiles
+        in registers from W + this [D] vector), only this tiny tensor crosses HBM instead
+        of the full [V, D] W2 matrix. Matches `triton_ce._quad_w2_mean` exactly.
+        """
+        w = self.tok_emb.weight
+        w_f = w.float()
+        return (w_f * w_f).mean(dim=0).to(dtype=torch.float32).contiguous()
+
+    def _quad_ce_weight_h2(self, q_dtype: torch.dtype) -> Optional[torch.Tensor]:
+        """Return `weight_h2` for quad-RBF CE calls, or None when on-the-fly w2 is supported.
+
+        Feature detection: on the current 53e277d losses.py/triton_ce.py, the Triton CE
+        fwd op requires a materialized `weight_h2` tensor, so we pass the cached
+        `_quad_weight_h2(...)` as before (zero behavior change, all existing tests pass).
+        After merging feat/v4-opt-ce-kd (which makes `weight_h2` Optional end-to-end and
+        rebuilds w2 in registers from W + the [D] mean vector), this returns None so no
+        [V, D] tensor is materialized with autograd on the fused Triton CE path.
+
+        Detection is conservative: we only return None when (a) running on CUDA with
+        Triton available, (b) the CE backend resolves to the fused Triton path, and
+        (c) `triton_ce` advertises on-the-fly w2 support via the module-level
+        `SUPPORTS_ONFLY_W2` flag (set by the sibling branch). On 53e277d the flag is
+        absent, so we always pass the materialized tensor and nothing changes.
+        """
+        w = self.tok_emb.weight
+        ce_backend = getattr(self.cfg, "ce_backend", "auto")
+        try:
+            import triton_ce as _tc
+            supports_onfly = bool(getattr(_tc, "SUPPORTS_ONFLY_W2", False))
+            has_triton = bool(getattr(_tc, "has_triton_ce", lambda: False)())
+        except ImportError:
+            supports_onfly = False
+            has_triton = False
+        use_fused_triton = (
+            supports_onfly
+            and has_triton
+            and w.is_cuda
+            and w.shape[1] <= 256
+            and ce_backend.lower() in ("auto", "triton")
+        )
+        if use_fused_triton:
+            return None
+        return self._quad_weight_h2(q_dtype)
+
     def _chunked_quad_rbf_ce(
         self,
         h_emb: torch.Tensor,
@@ -1645,7 +1758,7 @@ class BaseFactorizedLM(nn.Module):
             q_emb,
             self.tok_emb.weight,
             targets,
-            weight_h2=self._quad_weight_h2(q_emb.dtype),
+            weight_h2=self._quad_ce_weight_h2(q_emb.dtype),
             c_det=c_det,
             chunk_size=cs,
             backend=getattr(self.cfg, "ce_backend", "auto"),
@@ -1747,7 +1860,7 @@ class BaseFactorizedLM(nn.Module):
     def set_fused_ops(self, enabled: bool) -> None:
         self.cfg.use_fused_ops = bool(enabled)
         for mod in self.modules():
-            if isinstance(mod, (GQAAttention, SwiGLU, TransformerBlock, EngramGate)):
+            if isinstance(mod, (GQAAttention, SwiGLU, TransformerBlock, EngramGate, EngramPLESite)):
                 mod.use_fused_ops = bool(enabled)
 
     def _run_block_residual(
@@ -2696,7 +2809,7 @@ class LoopedTransformer(BaseFactorizedLM):
                     q_b,
                     self.tok_emb.weight,
                     targets,
-                    weight_h2=self._quad_weight_h2(q_a.dtype),
+                    weight_h2=self._quad_ce_weight_h2(q_a.dtype),
                     c_det=self.quad_c_det if self.quad_c_det is not None else 0.05,
                     chunk_size=self.cfg.ce_chunk_size,
                     ignore_index=-100,

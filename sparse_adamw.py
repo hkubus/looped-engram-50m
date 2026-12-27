@@ -172,6 +172,65 @@ if HAS_TRITON:
         tl.store(m_ptrs, m.to(M_ptr.dtype.element_ty), mask=d_mask)
         tl.store(v_ptrs, v.to(V_ptr.dtype.element_ty), mask=d_mask)
 
+    @triton.jit
+    def _row_sparse_lazy_lion_dense_kernel(
+        P_ptr,
+        G_ptr,
+        M_ptr,
+        CLIP_COEF_ptr,
+        num_rows,
+        D,
+        stride_p,
+        stride_g,
+        stride_m,
+        lr,
+        beta1,
+        beta2,
+        weight_decay,
+        HAS_CLIP_COEF: tl.constexpr,
+        BLOCK_D: tl.constexpr,
+    ):
+        """Zero-sync dense-grad row-sparse Lazy Lion: skips dormant rows in registers.
+
+        Mirrors `row_sparse_lazy_lion_step_param` (optim.py): tracks a single BF16
+        momentum buffer `m`, updates `p` only on rows with any non-zero grad element,
+        and leaves dormant rows bit-exact. `clip_coef` (when provided) is a 0-d GPU
+        scalar tensor read directly from the pointer (no host sync).
+        """
+        row_id = tl.program_id(0).to(tl.int64)
+        if row_id >= num_rows:
+            return
+
+        d_offs = tl.arange(0, BLOCK_D)
+        d_mask = d_offs < D
+        g = tl.load(G_ptr + row_id * stride_g + d_offs, mask=d_mask, other=0.0).to(tl.float32)
+        if tl.sum((g != 0.0).to(tl.int32), axis=0) == 0:
+            return
+
+        if HAS_CLIP_COEF:
+            clip_coef = tl.load(CLIP_COEF_ptr).to(tl.float32)
+        else:
+            clip_coef = 1.0
+        eff_lr = lr * clip_coef
+
+        p_ptrs = P_ptr + row_id * stride_p + d_offs
+        m_ptrs = M_ptr + row_id * stride_m + d_offs
+
+        p = tl.load(p_ptrs, mask=d_mask, other=0.0).to(tl.float32)
+        m = tl.load(m_ptrs, mask=d_mask, other=0.0).to(tl.float32)
+
+        # c_t = beta1 * m + (1 - beta1) * g ; update direction = sign(c_t)
+        c_t = beta1 * m + (1.0 - beta1) * g
+        upd = tl.where(c_t > 0.0, 1.0, tl.where(c_t < 0.0, -1.0, 0.0))
+        if weight_decay != 0.0:
+            upd = upd + weight_decay * p
+        p = p - eff_lr * upd
+        # m = beta2 * m + (1 - beta2) * g  (only on active rows)
+        m = beta2 * m + (1.0 - beta2) * g
+
+        tl.store(p_ptrs, p.to(P_ptr.dtype.element_ty), mask=d_mask)
+        tl.store(m_ptrs, m.to(M_ptr.dtype.element_ty), mask=d_mask)
+
 
 def _row_sparse_adamw_pytorch(
     param: torch.Tensor,
@@ -358,6 +417,99 @@ def row_sparse_adamw_step_param(
             eps=eps,
             weight_decay=weight_decay,
         )
+
+
+def row_sparse_lazy_lion_step_param(
+    p: torch.Tensor,
+    state: dict,
+    *,
+    lr: float,
+    beta1: float = 0.9,
+    beta2: float = 0.99,
+    weight_decay: float = 0.0,
+    clip_coef: Optional[torch.Tensor] = None,
+) -> None:
+    """Zero-sync BF16 row-sparse Lazy Lion step on a 2D embedding parameter in-place.
+
+    Mathematically identical to `optim.row_sparse_lazy_lion_step_param`: tracks a single
+    BF16 momentum buffer `m` in `state["exp_avg"]`, updates `p` only on rows with any
+    non-zero grad element (dormant rows stay bit-exact), and applies
+    `p -= lr * clip_coef * (sign(beta1*m + (1-beta1)*g) + weight_decay * p)` on active rows.
+
+    On CUDA with Triton available and dense 2D grads, dispatches to
+    `_row_sparse_lazy_lion_dense_kernel` (32-row-per-CTA style, zero host syncs, zero
+    intermediate [V, D] temporaries). Falls back to the exact eager PyTorch path
+    otherwise (CPU, no Triton, sparse grads, or non-2D params).
+    """
+    grad = p.grad
+    if grad is None:
+        return
+    if p.ndim != 2:
+        raise ValueError(
+            f"Row-sparse Lazy Lion expects 2D row-embedding parameters, got shape {tuple(p.shape)}"
+        )
+
+    if "exp_avg" not in state:
+        state["exp_avg"] = torch.zeros_like(p, dtype=torch.bfloat16)
+    m_bf16: torch.Tensor = state["exp_avg"]
+
+    use_triton = (
+        HAS_TRITON
+        and p.is_cuda
+        and grad.is_cuda
+        and not grad.is_sparse
+        and grad.device == p.device
+        and m_bf16.device == p.device
+    )
+    if use_triton:
+        D = p.shape[1]
+        block_d = max(16, 1 << (D - 1).bit_length())
+        g_arg = grad.contiguous()
+        num_rows = p.shape[0]
+        has_clip = clip_coef is not None
+        clip_arg = (
+            clip_coef.detach().to(dtype=torch.float32, device=p.device).contiguous()
+            if has_clip
+            else p.data  # dummy pointer, unused when HAS_CLIP_COEF=False
+        )
+        _row_sparse_lazy_lion_dense_kernel[(num_rows,)](
+            p.data,
+            g_arg,
+            m_bf16,
+            clip_arg,
+            num_rows,
+            D,
+            p.data.stride(0),
+            g_arg.stride(0),
+            m_bf16.stride(0),
+            lr,
+            beta1,
+            beta2,
+            weight_decay,
+            HAS_CLIP_COEF=has_clip,
+            BLOCK_D=block_d,
+            num_warps=_triton_num_warps(block_d),
+        )
+        return
+
+    # Exact eager PyTorch fallback (CPU / no Triton / sparse grads).
+    g = grad
+    if g.is_sparse:
+        g = g.coalesce().to_dense()
+    active = g.ne(0).any(dim=-1, keepdim=True)
+    m_f = m_bf16.float()
+    g_f = g.float()
+    c_t = m_f.mul(beta1).add(g_f, alpha=1.0 - beta1)
+    upd = c_t.sign()
+    if weight_decay != 0.0:
+        upd = upd + weight_decay * p.float()
+    eff_lr = lr
+    if clip_coef is not None:
+        eff_lr = lr * float(clip_coef.detach().float().item())
+    new_p = torch.where(active, p.float() - eff_lr * upd, p.float())
+    new_m = torch.where(active, m_f.mul(beta2).add(g_f, alpha=1.0 - beta2), m_f)
+    p.copy_(new_p.to(dtype=p.dtype))
+    m_bf16.copy_(new_m.to(dtype=torch.bfloat16))
 
 
 class RowSparseAdamW(Optimizer):

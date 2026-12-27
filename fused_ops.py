@@ -396,6 +396,104 @@ if HAS_TRITON:
         tl.store(base_dgu + (D_FF + d_offs[None, :]), d_up.to(out_ty), mask=mask)
 
     @triton.jit
+    def _powlu_m3_fwd_kernel(
+        GU_ptr,
+        OUT_ptr,
+        N,
+        D_FF,
+        stride_gun,
+        stride_outn,
+        BLOCK_N: tl.constexpr,
+        BLOCK_D: tl.constexpr,
+    ):
+        """PowLU (m=3) gated activation on fused gate_up: y = phi_3(g) * u.
+
+        phi_3(g) = a(g) * sigmoid(g), a(g) = 2^(p(g)*log2(g)) for g>0 else g,
+        p(g) = 3 / (sqrt(g) + 1). Mirrors `_PowLUM3Fn.forward` in model.py exactly.
+        """
+        pid_n = tl.program_id(0)
+        pid_d = tl.program_id(1)
+        n_offs = pid_n * BLOCK_N + tl.arange(0, BLOCK_N)
+        d_offs = pid_d * BLOCK_D + tl.arange(0, BLOCK_D)
+        mask = (n_offs[:, None] < N) & (d_offs[None, :] < D_FF)
+
+        base_gu = GU_ptr + n_offs[:, None].to(tl.int64) * stride_gun
+        g = tl.load(base_gu + d_offs[None, :], mask=mask, other=0.0).to(tl.float32)
+        u = tl.load(base_gu + (D_FF + d_offs[None, :]), mask=mask, other=0.0).to(tl.float32)
+
+        pos = g > 0.0
+        g_pos = tl.where(pos, g, 1.0)
+        s = tl.sqrt(g_pos)
+        q = 1.0 / (s + 1.0)
+        p = 3.0 * q
+        log2_g = tl.log2(g_pos)
+        a_pos = tl.exp2(p * log2_g)
+        a = tl.where(pos, a_pos, g)
+        sig = tl.sigmoid(g)
+        phi = a * sig
+        y = phi * u
+        out_ptrs = OUT_ptr + n_offs[:, None].to(tl.int64) * stride_outn + d_offs[None, :]
+        tl.store(out_ptrs, y.to(OUT_ptr.dtype.element_ty), mask=mask)
+
+    @triton.jit
+    def _powlu_m3_bwd_kernel(
+        GU_ptr,
+        DY_ptr,
+        DGU_ptr,
+        N,
+        D_FF,
+        stride_gun,
+        stride_dyn,
+        stride_dgun,
+        BLOCK_N: tl.constexpr,
+        BLOCK_D: tl.constexpr,
+    ):
+        """PowLU (m=3) backward: returns d_gate, d_up concatenated along last dim.
+
+        Uses the division-free derivative identity from `_PowLUM3Fn.backward`:
+        a'(g) = p * 2^((p-1)*log2(g)) * (1 - 0.5*ln(2)*sqrt(g)*q*log2(g)) for g > 0.
+        """
+        pid_n = tl.program_id(0)
+        pid_d = tl.program_id(1)
+        n_offs = pid_n * BLOCK_N + tl.arange(0, BLOCK_N)
+        d_offs = pid_d * BLOCK_D + tl.arange(0, BLOCK_D)
+        mask = (n_offs[:, None] < N) & (d_offs[None, :] < D_FF)
+
+        base_gu = GU_ptr + n_offs[:, None].to(tl.int64) * stride_gun
+        g = tl.load(base_gu + d_offs[None, :], mask=mask, other=0.0).to(tl.float32)
+        u = tl.load(base_gu + (D_FF + d_offs[None, :]), mask=mask, other=0.0).to(tl.float32)
+        dy = tl.load(
+            DY_ptr + n_offs[:, None].to(tl.int64) * stride_dyn + d_offs[None, :],
+            mask=mask,
+            other=0.0,
+        ).to(tl.float32)
+
+        pos = g > 0.0
+        g_pos = tl.where(pos, g, 1.0)
+        s = tl.sqrt(g_pos)
+        q = 1.0 / (s + 1.0)
+        p = 3.0 * q
+        log2_g = tl.log2(g_pos)
+        a_pos = tl.exp2(p * log2_g)
+        a = tl.where(pos, a_pos, g)
+        sig = tl.sigmoid(g)
+        phi = a * sig
+
+        # Division-free a'(g); clamp exponent so exp2 never overflows on tiny subnormals.
+        exp_arg = tl.minimum(tl.maximum((p - 1.0) * log2_g, -126.0), 80.0)
+        a_prime_pos = p * tl.exp2(exp_arg) * (1.0 - 0.34657359027997264 * s * q * log2_g)
+        a_prime = tl.where(pos, a_prime_pos, 1.0)
+        phi_prime = a_prime * sig + a * sig * (1.0 - sig)
+
+        d_up = dy * phi
+        d_gate = dy * u * phi_prime
+
+        base_dgu = DGU_ptr + n_offs[:, None].to(tl.int64) * stride_dgun
+        out_ty = DGU_ptr.dtype.element_ty
+        tl.store(base_dgu + d_offs[None, :], d_gate.to(out_ty), mask=mask)
+        tl.store(base_dgu + (D_FF + d_offs[None, :]), d_up.to(out_ty), mask=mask)
+
+    @triton.jit
     def _add_rms_norm_fwd_kernel(
         X_ptr,
         RES_ptr,
@@ -1185,16 +1283,13 @@ def _get_add_rms_max_progs(device: torch.device) -> int:
 def _select_add_rms_norm_config(D: int) -> Tuple[bool, int, int]:
     """Choose (single_pass, block_d, num_warps) for fused_add_rms_norm.
 
-    Avoids wasting lanes on non-power-of-2 hidden dims > 512 (e.g. D=576 or D=768, where
-    single-pass BLOCK_D=1024 leaves 25-44% of lanes idle) by using multi-pass tiling with
-    a divisor power-of-2 tile (BLOCK_D=256 for D=768 -> 3x256, BLOCK_D=64 for D=576 -> 9x64,
-    or BLOCK_D=256 fallback).
+    D <= 1024 (incl. D=576) uses SINGLE_PASS with BLOCK_D=1024, num_warps=4 so the
+    whole row and the backward `dw_acc` stay in registers, eliminating the 2-pass
+    global `DW_PART_ptr` read-modify-write traffic. Larger D falls back to multi-pass
+    tiling with a divisor power-of-2 tile (BLOCK_D=256 for D=2048 -> 8x256, etc.).
     """
-    if D <= 512 or (D <= 1024 and _is_pow2(D)):
-        next_p2 = triton.next_power_of_2(D) if HAS_TRITON else (1 << max(0, D - 1).bit_length())
-        block_d = max(16, int(next_p2))
-        num_warps = 8 if block_d >= 1024 else 4
-        return True, block_d, num_warps
+    if D <= 1024:
+        return True, 1024, 4
     if D % 256 == 0:
         return False, 256, 4
     if D % 128 == 0:
@@ -1501,3 +1596,1140 @@ def fused_add_rms_norm(
         residual = residual.to(dtype=x.dtype)
     y, h_out, _ = _fused_add_rms_norm_fwd_op(x, residual, weight, float(eps))
     return y, h_out
+
+
+# ---------------------------------------------------------------------------
+# Fused PowLU (m=3) on concatenated gate_up (..., 2 * d_ff) -> (..., d_ff)
+# ---------------------------------------------------------------------------
+
+
+def _powlu_m3_fwd_ref(gate_up: torch.Tensor) -> torch.Tensor:
+    """Exact PyTorch reference for PowLU m=3 forward (mirrors `_PowLUM3Fn.forward`)."""
+    gate, up = gate_up.chunk(2, dim=-1)
+    g = gate.float()
+    u = up.float()
+    pos = g > 0.0
+    g_pos = torch.where(pos, g, torch.ones_like(g))
+    s = torch.sqrt(g_pos)
+    q = 1.0 / (s + 1.0)
+    p = 3.0 * q
+    log2_g = torch.log2(g_pos)
+    a_pos = torch.exp2(p * log2_g)
+    a = torch.where(pos, a_pos, g)
+    sig = torch.sigmoid(g)
+    phi = a * sig
+    return (phi * u).to(dtype=gate_up.dtype).contiguous()
+
+
+def _powlu_m3_bwd_ref(dy: torch.Tensor, gate_up: torch.Tensor) -> torch.Tensor:
+    """Exact PyTorch reference for PowLU m=3 backward (mirrors `_PowLUM3Fn.backward`)."""
+    gate, up = gate_up.chunk(2, dim=-1)
+    g = gate.float()
+    u = up.float()
+    dy_f = dy.float()
+    pos = g > 0.0
+    g_pos = torch.where(pos, g, torch.ones_like(g))
+    s = torch.sqrt(g_pos)
+    q = 1.0 / (s + 1.0)
+    p = 3.0 * q
+    log2_g = torch.log2(g_pos)
+    a_pos = torch.exp2(p * log2_g)
+    a = torch.where(pos, a_pos, g)
+    sig = torch.sigmoid(g)
+    phi = a * sig
+    exp_arg = ((p - 1.0) * log2_g).clamp(min=-126.0, max=80.0)
+    a_prime_pos = p * torch.exp2(exp_arg) * (1.0 - 0.34657359027997264 * s * q * log2_g)
+    a_prime = torch.where(pos, a_prime_pos, torch.ones_like(g))
+    phi_prime = a_prime * sig + a * sig * (1.0 - sig)
+    d_up = dy_f * phi
+    d_gate = dy_f * u * phi_prime
+    return torch.cat((d_gate, d_up), dim=-1).to(dtype=gate_up.dtype).contiguous()
+
+
+@torch.library.custom_op("looped_engram::fused_powlu_m3_fwd", mutates_args=())
+def _fused_powlu_m3_fwd_op(gate_up: torch.Tensor) -> torch.Tensor:
+    if gate_up.shape[-1] % 2 != 0:
+        raise ValueError(f"fused_powlu_m3 expects even last dim, got {gate_up.shape[-1]}")
+    if (not HAS_TRITON) or (not gate_up.is_cuda):
+        return _powlu_m3_fwd_ref(gate_up)
+
+    orig_shape = gate_up.shape[:-1]
+    d_ff = gate_up.shape[-1] // 2
+    gu_2d = gate_up.reshape(-1, 2 * d_ff).contiguous()
+    N = gu_2d.shape[0]
+    out = torch.empty((N, d_ff), dtype=gate_up.dtype, device=gate_up.device)
+    if N > 0 and d_ff > 0:
+        block_n, block_d = 16, 256
+        grid = (triton.cdiv(N, block_n), triton.cdiv(d_ff, block_d))
+        _powlu_m3_fwd_kernel[grid](
+            gu_2d,
+            out,
+            N,
+            d_ff,
+            gu_2d.stride(0),
+            out.stride(0),
+            BLOCK_N=block_n,
+            BLOCK_D=block_d,
+            num_warps=4,
+        )
+    return out.view(*orig_shape, d_ff)
+
+
+@_fused_powlu_m3_fwd_op.register_fake
+def _fused_powlu_m3_fwd_fake(gate_up: torch.Tensor) -> torch.Tensor:
+    d_ff = gate_up.shape[-1] // 2
+    return torch.empty((*gate_up.shape[:-1], d_ff), dtype=gate_up.dtype, device=gate_up.device)
+
+
+@torch.library.custom_op("looped_engram::fused_powlu_m3_bwd", mutates_args=())
+def _fused_powlu_m3_bwd_op(dy: torch.Tensor, gate_up: torch.Tensor) -> torch.Tensor:
+    if gate_up.shape[-1] % 2 != 0:
+        raise ValueError(f"fused_powlu_m3 expects even last dim, got {gate_up.shape[-1]}")
+    if (not HAS_TRITON) or (not gate_up.is_cuda) or (dy.device != gate_up.device):
+        return _powlu_m3_bwd_ref(dy, gate_up)
+
+    orig_shape = gate_up.shape
+    d_ff = orig_shape[-1] // 2
+    gu_2d = gate_up.reshape(-1, 2 * d_ff).contiguous()
+    dy_2d = dy.reshape(-1, d_ff).contiguous()
+    N = gu_2d.shape[0]
+    dgu = torch.empty_like(gu_2d)
+    if N > 0 and d_ff > 0:
+        block_n, block_d = 16, 256
+        grid = (triton.cdiv(N, block_n), triton.cdiv(d_ff, block_d))
+        _powlu_m3_bwd_kernel[grid](
+            gu_2d,
+            dy_2d,
+            dgu,
+            N,
+            d_ff,
+            gu_2d.stride(0),
+            dy_2d.stride(0),
+            dgu.stride(0),
+            BLOCK_N=block_n,
+            BLOCK_D=block_d,
+            num_warps=4,
+        )
+    return dgu.view(orig_shape)
+
+
+@_fused_powlu_m3_bwd_op.register_fake
+def _fused_powlu_m3_bwd_fake(dy: torch.Tensor, gate_up: torch.Tensor) -> torch.Tensor:
+    return torch.empty_like(gate_up, memory_format=torch.contiguous_format)
+
+
+def _powlu_m3_setup_context(ctx, inputs, output):
+    (gate_up,) = inputs
+    ctx.set_materialize_grads(False)
+    ctx.save_for_backward(gate_up)
+
+
+def _powlu_m3_backward(ctx, dy):
+    (gate_up,) = ctx.saved_tensors
+    if dy is None or not ctx.needs_input_grad[0]:
+        return (None,)
+    return (_fused_powlu_m3_bwd_op(dy, gate_up),)
+
+
+_fused_powlu_m3_fwd_op.register_autograd(_powlu_m3_backward, setup_context=_powlu_m3_setup_context)
+
+
+def fused_powlu_m3(gate_up: torch.Tensor) -> torch.Tensor:
+    """Compute PowLU m=3 gated activation phi_3(gate) * up on fused gate_up (..., 2*d_ff) -> (..., d_ff).
+
+    Registered as a `torch.library.custom_op` so `torch.compile` traces it with zero graph
+    breaks (unlike the raw `_PowLUM3Fn` autograd.Function). Falls back to the exact eager
+    PyTorch reference on CPU or when Triton is unavailable.
+    """
+    return _fused_powlu_m3_fwd_op(gate_up)
+
+
+# ---------------------------------------------------------------------------
+# Fused OLT tangential project + residual add + RMSNorm
+#   d_perp = d - (<d,z> / (||z||^2 + olt_eps)) * z
+#   h      = z + d_perp
+#   y      = rms_norm(h, weight, norm_eps)
+# Returns (y, h). Single register pass on CUDA (D <= 1024), exact eager fallback.
+# ---------------------------------------------------------------------------
+
+
+def _olt_add_rms_norm_fwd_ref(
+    d: torch.Tensor,
+    z: torch.Tensor,
+    weight: torch.Tensor,
+    olt_eps: float,
+    norm_eps: float,
+) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    df = d.float()
+    zf = z.float()
+    dot = (df * zf).sum(dim=-1, keepdim=True)
+    z_sq = (zf * zf).sum(dim=-1, keepdim=True) + float(olt_eps)
+    coeff = dot / z_sq
+    h_f = zf + df - coeff * zf
+    h_out = h_f.to(dtype=d.dtype).contiguous()
+    rstd = torch.rsqrt(h_f.pow(2).mean(dim=-1) + float(norm_eps))
+    y = (h_f * rstd.unsqueeze(-1) * weight.float()).to(dtype=d.dtype).contiguous()
+    return y, h_out, rstd.contiguous()
+
+
+def _olt_add_rms_norm_bwd_ref(
+    dy: torch.Tensor,
+    dh_in: torch.Tensor,
+    d: torch.Tensor,
+    z: torch.Tensor,
+    h_out: torch.Tensor,
+    weight: torch.Tensor,
+    rstd: torch.Tensor,
+    olt_eps: float,
+    has_dh_in: bool,
+    needs_dd: bool,
+    needs_dz: bool,
+    needs_dw: bool,
+) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    D = h_out.shape[-1]
+    df = d.float()
+    zf = z.float()
+    h_f = h_out.float()
+    dy_f = dy.float()
+    w_f = weight.float()
+    rstd_u = rstd.unsqueeze(-1)
+
+    dot = (df * zf).sum(dim=-1, keepdim=True)
+    z_sq = (zf * zf).sum(dim=-1, keepdim=True) + float(olt_eps)
+    coeff = dot / z_sq
+
+    # RMSNorm backward: total grad wrt h.
+    dyw = dy_f * w_f
+    dot_h = (dyw * h_f).sum(dim=-1, keepdim=True) / float(D)
+    dh = rstd_u * (dyw - h_f * (rstd_u * rstd_u * dot_h))
+    if has_dh_in:
+        dh = dh + dh_in.float()
+
+    if needs_dw:
+        reduce_dims = tuple(range(h_f.ndim - 1))
+        dw = (dy_f * h_f * rstd_u).sum(dim=reduce_dims).to(dtype=weight.dtype)
+    else:
+        dw = torch.empty((0,), dtype=weight.dtype, device=weight.device)
+
+    # OLT backward: chain dh back through h = z + d - coeff * z.
+    gz = (dh * zf).sum(dim=-1, keepdim=True)
+    if needs_dd:
+        dd = (dh - zf * (gz / z_sq)).to(dtype=d.dtype).contiguous()
+    else:
+        dd = torch.empty((0,), dtype=d.dtype, device=d.device)
+    if needs_dz:
+        dz = (dh * (1.0 - coeff) - gz * (df - 2.0 * coeff * zf) / z_sq).to(dtype=z.dtype).contiguous()
+    else:
+        dz = torch.empty((0,), dtype=z.dtype, device=z.device)
+    return dd, dz, dw
+
+
+if HAS_TRITON:
+
+    @triton.jit
+    def _olt_add_rms_norm_fwd_kernel(
+        D_ptr,
+        Z_ptr,
+        W_ptr,
+        Y_ptr,
+        H_OUT_ptr,
+        RSTD_ptr,
+        N,
+        D,
+        inv_d,
+        olt_eps,
+        norm_eps,
+        stride_d,
+        stride_z,
+        stride_y,
+        stride_h,
+        BLOCK_D: tl.constexpr,
+    ):
+        row = tl.program_id(0).to(tl.int64)
+        d_offs = tl.arange(0, BLOCK_D)
+        d_mask = d_offs < D
+
+        d = tl.load(D_ptr + row * stride_d + d_offs, mask=d_mask, other=0.0).to(tl.float32)
+        z = tl.load(Z_ptr + row * stride_z + d_offs, mask=d_mask, other=0.0).to(tl.float32)
+
+        dot = tl.sum(d * z, axis=0)
+        z_sq = tl.sum(z * z, axis=0) + olt_eps
+        coeff = dot / z_sq
+        h_f = z + d - coeff * z
+        h_cast = h_f.to(H_OUT_ptr.dtype.element_ty)
+        tl.store(H_OUT_ptr + row * stride_h + d_offs, h_cast, mask=d_mask)
+
+        # RMSNorm over the fp32 h (matching the eager reference which normalizes in fp32).
+        sum_sq = tl.sum(h_f * h_f, axis=0)
+        rstd = tl.rsqrt(sum_sq * inv_d + norm_eps)
+        tl.store(RSTD_ptr + row, rstd)
+        w = tl.load(W_ptr + d_offs, mask=d_mask, other=0.0).to(tl.float32)
+        y = (h_f * rstd * w).to(Y_ptr.dtype.element_ty)
+        tl.store(Y_ptr + row * stride_y + d_offs, y, mask=d_mask)
+
+    @triton.jit
+    def _olt_add_rms_norm_bwd_kernel(
+        D_ptr,
+        Z_ptr,
+        H_ptr,
+        W_ptr,
+        RSTD_ptr,
+        DY_ptr,
+        DH_IN_ptr,
+        DD_ptr,
+        DZ_ptr,
+        DW_PART_ptr,
+        N,
+        D,
+        inv_d,
+        olt_eps,
+        NUM_PROGS,
+        stride_d,
+        stride_z,
+        stride_h,
+        stride_dy,
+        stride_dhin,
+        stride_dd,
+        stride_dz,
+        BLOCK_D: tl.constexpr,
+        HAS_DH_IN: tl.constexpr,
+        NEEDS_DD: tl.constexpr,
+        NEEDS_DZ: tl.constexpr,
+        NEEDS_DW: tl.constexpr,
+    ):
+        pid = tl.program_id(0)
+        pid_i64 = pid.to(tl.int64)
+        d_offs = tl.arange(0, BLOCK_D)
+        d_mask = d_offs < D
+        w = tl.load(W_ptr + d_offs, mask=d_mask, other=0.0).to(tl.float32)
+        dw_acc = tl.zeros([BLOCK_D], dtype=tl.float32)
+
+        for row in range(pid, N, NUM_PROGS):
+            row_i64 = row.to(tl.int64)
+            rstd = tl.load(RSTD_ptr + row_i64)
+            h_f = tl.load(H_ptr + row_i64 * stride_h + d_offs, mask=d_mask, other=0.0).to(tl.float32)
+            dy_f = tl.load(DY_ptr + row_i64 * stride_dy + d_offs, mask=d_mask, other=0.0).to(tl.float32)
+
+            if NEEDS_DW:
+                dw_acc += dy_f * h_f * rstd
+
+            # RMSNorm backward -> total grad wrt h.
+            dyw = dy_f * w
+            dot_h = tl.sum(dyw * h_f, axis=0) * inv_d
+            dh = rstd * (dyw - h_f * (rstd * rstd * dot_h))
+            if HAS_DH_IN:
+                dh_in = tl.load(
+                    DH_IN_ptr + row_i64 * stride_dhin + d_offs, mask=d_mask, other=0.0
+                ).to(tl.float32)
+                dh = dh + dh_in
+
+            if NEEDS_DD or NEEDS_DZ:
+                d = tl.load(D_ptr + row_i64 * stride_d + d_offs, mask=d_mask, other=0.0).to(tl.float32)
+                z = tl.load(Z_ptr + row_i64 * stride_z + d_offs, mask=d_mask, other=0.0).to(tl.float32)
+                dot = tl.sum(d * z, axis=0)
+                z_sq = tl.sum(z * z, axis=0) + olt_eps
+                coeff = dot / z_sq
+                gz = tl.sum(dh * z, axis=0)
+
+                if NEEDS_DD:
+                    dd = dh - z * (gz / z_sq)
+                    tl.store(
+                        DD_ptr + row_i64 * stride_dd + d_offs,
+                        dd.to(DD_ptr.dtype.element_ty),
+                        mask=d_mask,
+                    )
+                if NEEDS_DZ:
+                    dz = dh * (1.0 - coeff) - gz * (d - 2.0 * coeff * z) / z_sq
+                    tl.store(
+                        DZ_ptr + row_i64 * stride_dz + d_offs,
+                        dz.to(DZ_ptr.dtype.element_ty),
+                        mask=d_mask,
+                    )
+
+        if NEEDS_DW:
+            tl.store(DW_PART_ptr + pid_i64 * D + d_offs, dw_acc, mask=d_mask)
+
+
+@torch.library.custom_op("looped_engram::fused_olt_add_rms_norm_fwd", mutates_args=())
+def _fused_olt_add_rms_norm_fwd_op(
+    d: torch.Tensor,
+    z: torch.Tensor,
+    weight: torch.Tensor,
+    olt_eps: float,
+    norm_eps: float,
+) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    D = d.shape[-1]
+    if D <= 0:
+        raise ValueError(f"fused_olt_add_rms_norm requires D > 0, got {D}")
+    if d.shape != z.shape:
+        raise ValueError(
+            f"fused_olt_add_rms_norm shape mismatch: d={tuple(d.shape)} vs z={tuple(z.shape)}"
+        )
+    if weight.shape != (D,):
+        raise ValueError(f"fused_olt_add_rms_norm weight shape {tuple(weight.shape)} != ({D},)")
+    same_cuda = d.is_cuda and z.device == d.device and weight.device == d.device
+    if (not HAS_TRITON) or (not same_cuda) or D > 1024:
+        return _olt_add_rms_norm_fwd_ref(d, z, weight, olt_eps, norm_eps)
+
+    orig_shape = d.shape
+    d_2d = d.reshape(-1, D).contiguous()
+    z_2d = z.reshape(-1, D).contiguous()
+    w_c = weight.contiguous()
+    N = d_2d.shape[0]
+    device = d.device
+
+    y_2d = torch.empty_like(d_2d)
+    h_2d = torch.empty_like(d_2d)
+    rstd_1d = torch.empty((N,), dtype=torch.float32, device=device)
+
+    if N > 0:
+        _olt_add_rms_norm_fwd_kernel[(N,)](
+            d_2d,
+            z_2d,
+            w_c,
+            y_2d,
+            h_2d,
+            rstd_1d,
+            N,
+            D,
+            1.0 / float(D),
+            float(olt_eps),
+            float(norm_eps),
+            d_2d.stride(0),
+            z_2d.stride(0),
+            y_2d.stride(0),
+            h_2d.stride(0),
+            BLOCK_D=1024,
+            num_warps=4,
+        )
+
+    return y_2d.view(orig_shape), h_2d.view(orig_shape), rstd_1d.view(orig_shape[:-1])
+
+
+@_fused_olt_add_rms_norm_fwd_op.register_fake
+def _fused_olt_add_rms_norm_fwd_fake(
+    d: torch.Tensor,
+    z: torch.Tensor,
+    weight: torch.Tensor,
+    olt_eps: float,
+    norm_eps: float,
+) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    return (
+        torch.empty_like(d, memory_format=torch.contiguous_format),
+        torch.empty_like(d, memory_format=torch.contiguous_format),
+        torch.empty(d.shape[:-1], dtype=torch.float32, device=d.device),
+    )
+
+
+@torch.library.custom_op("looped_engram::fused_olt_add_rms_norm_bwd", mutates_args=())
+def _fused_olt_add_rms_norm_bwd_op(
+    dy: torch.Tensor,
+    dh_in: torch.Tensor,
+    d: torch.Tensor,
+    z: torch.Tensor,
+    h_out: torch.Tensor,
+    weight: torch.Tensor,
+    rstd: torch.Tensor,
+    olt_eps: float,
+    has_dh_in: bool,
+    needs_dd: bool,
+    needs_dz: bool,
+    needs_dw: bool,
+) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    D = h_out.shape[-1]
+    same_cuda = (
+        h_out.is_cuda
+        and dy.device == h_out.device
+        and d.device == h_out.device
+        and z.device == h_out.device
+        and weight.device == h_out.device
+        and rstd.device == h_out.device
+        and (not has_dh_in or dh_in.device == h_out.device)
+    )
+    if (not HAS_TRITON) or (not same_cuda) or D <= 0 or D > 1024:
+        return _olt_add_rms_norm_bwd_ref(
+            dy, dh_in, d, z, h_out, weight, rstd, olt_eps,
+            has_dh_in, needs_dd, needs_dz, needs_dw,
+        )
+
+    orig_shape = h_out.shape
+    h_2d = h_out.reshape(-1, D).contiguous()
+    dy_2d = dy.reshape(-1, D).contiguous()
+    d_2d = d.reshape(-1, D).contiguous()
+    z_2d = z.reshape(-1, D).contiguous()
+    w_c = weight.contiguous()
+    rstd_1d = rstd.reshape(-1).contiguous()
+    N = h_2d.shape[0]
+    device = h_out.device
+
+    if N == 0:
+        empty_d = torch.empty((0,), dtype=d.dtype, device=device)
+        empty_z = torch.empty((0,), dtype=z.dtype, device=device)
+        empty_w = torch.empty((0,), dtype=weight.dtype, device=device)
+        return (
+            torch.zeros_like(d) if needs_dd else empty_d,
+            torch.zeros_like(z) if needs_dz else empty_z,
+            torch.zeros_like(weight) if needs_dw else empty_w,
+        )
+
+    if has_dh_in:
+        dhin_2d = dh_in.reshape(-1, D).contiguous()
+        stride_dhin = dhin_2d.stride(0)
+    else:
+        dhin_2d = torch.empty((1,), dtype=h_out.dtype, device=device)
+        stride_dhin = 0
+
+    dd_2d = torch.empty_like(d_2d) if needs_dd else torch.empty((1,), dtype=d.dtype, device=device)
+    dz_2d = torch.empty_like(z_2d) if needs_dz else torch.empty((1,), dtype=z.dtype, device=device)
+    stride_dd = dd_2d.stride(0) if needs_dd else 0
+    stride_dz = dz_2d.stride(0) if needs_dz else 0
+
+    num_progs = min(N, _get_add_rms_max_progs(device))
+    dw_part = (
+        torch.empty((num_progs, D), dtype=torch.float32, device=device)
+        if needs_dw
+        else torch.empty((1,), dtype=torch.float32, device=device)
+    )
+
+    _olt_add_rms_norm_bwd_kernel[(num_progs,)](
+        d_2d,
+        z_2d,
+        h_2d,
+        w_c,
+        rstd_1d,
+        dy_2d,
+        dhin_2d,
+        dd_2d,
+        dz_2d,
+        dw_part,
+        N,
+        D,
+        1.0 / float(D),
+        float(olt_eps),
+        num_progs,
+        d_2d.stride(0),
+        z_2d.stride(0),
+        h_2d.stride(0),
+        dy_2d.stride(0),
+        stride_dhin,
+        stride_dd,
+        stride_dz,
+        BLOCK_D=1024,
+        HAS_DH_IN=has_dh_in,
+        NEEDS_DD=needs_dd,
+        NEEDS_DZ=needs_dz,
+        NEEDS_DW=needs_dw,
+        num_warps=4,
+    )
+
+    dd_out = dd_2d.view(orig_shape) if needs_dd else torch.empty((0,), dtype=d.dtype, device=device)
+    dz_out = dz_2d.view(orig_shape) if needs_dz else torch.empty((0,), dtype=z.dtype, device=device)
+    dw_out = (
+        dw_part.sum(dim=0).to(dtype=weight.dtype)
+        if needs_dw
+        else torch.empty((0,), dtype=weight.dtype, device=device)
+    )
+    return dd_out, dz_out, dw_out
+
+
+@_fused_olt_add_rms_norm_bwd_op.register_fake
+def _fused_olt_add_rms_norm_bwd_fake(
+    dy: torch.Tensor,
+    dh_in: torch.Tensor,
+    d: torch.Tensor,
+    z: torch.Tensor,
+    h_out: torch.Tensor,
+    weight: torch.Tensor,
+    rstd: torch.Tensor,
+    olt_eps: float,
+    has_dh_in: bool,
+    needs_dd: bool,
+    needs_dz: bool,
+    needs_dw: bool,
+) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    return (
+        torch.empty_like(d, memory_format=torch.contiguous_format)
+        if needs_dd
+        else torch.empty((0,), dtype=d.dtype, device=d.device),
+        torch.empty_like(z, memory_format=torch.contiguous_format)
+        if needs_dz
+        else torch.empty((0,), dtype=z.dtype, device=z.device),
+        torch.empty_like(weight, memory_format=torch.contiguous_format)
+        if needs_dw
+        else torch.empty((0,), dtype=weight.dtype, device=weight.device),
+    )
+
+
+def _olt_add_rms_norm_setup_context(ctx, inputs, output):
+    d, z, weight, olt_eps, _ = inputs
+    _, h_out, rstd = output
+    ctx.save_for_backward(d, z, h_out, weight, rstd)
+    ctx.olt_eps = float(olt_eps)
+
+
+def _olt_add_rms_norm_backward(ctx, dy, dh_in, _grad_rstd):
+    d, z, h_out, weight, rstd = ctx.saved_tensors
+    needs_dd = bool(ctx.needs_input_grad[0])
+    needs_dz = bool(ctx.needs_input_grad[1])
+    needs_dw = bool(ctx.needs_input_grad[2])
+    olt_eps = float(ctx.olt_eps)
+
+    if dy is None:
+        # No grad through y; only the h path (residual stream) contributes.
+        if dh_in is None or not (needs_dd or needs_dz):
+            return None, None, None, None, None
+        # h = z + d - coeff*z ; dh_in flows into both d and z.
+        df = d.float()
+        zf = z.float()
+        dot = (df * zf).sum(dim=-1, keepdim=True)
+        z_sq = (zf * zf).sum(dim=-1, keepdim=True) + olt_eps
+        coeff = dot / z_sq
+        g = dh_in.float()
+        gz = (g * zf).sum(dim=-1, keepdim=True)
+        dd = (g - zf * (gz / z_sq)).to(dtype=d.dtype) if needs_dd else None
+        dz = (g * (1.0 - coeff) - gz * (df - 2.0 * coeff * zf) / z_sq).to(dtype=z.dtype) if needs_dz else None
+        return dd, dz, None, None, None
+
+    has_dh_in = dh_in is not None
+    dh_in_arg = dh_in if has_dh_in else torch.empty((0,), dtype=h_out.dtype, device=h_out.device)
+    dd, dz, dw = _fused_olt_add_rms_norm_bwd_op(
+        dy,
+        dh_in_arg,
+        d,
+        z,
+        h_out,
+        weight,
+        rstd,
+        olt_eps,
+        has_dh_in,
+        needs_dd,
+        needs_dz,
+        needs_dw,
+    )
+    return (
+        dd if needs_dd else None,
+        dz if needs_dz else None,
+        dw if needs_dw else None,
+        None,
+        None,
+    )
+
+
+_fused_olt_add_rms_norm_fwd_op.register_autograd(
+    _olt_add_rms_norm_backward, setup_context=_olt_add_rms_norm_setup_context
+)
+
+
+def fused_olt_add_rms_norm(
+    d: torch.Tensor,
+    z: torch.Tensor,
+    weight: torch.Tensor,
+    olt_eps: float = 1e-6,
+    norm_eps: float = 1e-6,
+) -> Tuple[torch.Tensor, torch.Tensor]:
+    """Fused OLT tangential project + residual add + RMSNorm in one pass.
+
+    Computes `d_perp = d - (<d,z>/(||z||^2+olt_eps)) * z`, `h = z + d_perp`,
+    `y = rms_norm(h, weight, norm_eps)` and returns `(y, h)`. Registered as a
+    `torch.library.custom_op` so `torch.compile` traces it with zero graph breaks.
+    Falls back to the exact eager PyTorch reference on CPU or when Triton is unavailable.
+    """
+    if d.shape != z.shape:
+        raise ValueError(
+            f"fused_olt_add_rms_norm shape mismatch: d={tuple(d.shape)} vs z={tuple(z.shape)}"
+        )
+    if d.ndim < 1 or d.shape[-1] <= 0:
+        raise ValueError(f"fused_olt_add_rms_norm requires non-empty last dim, got {tuple(d.shape)}")
+    if weight.shape != (d.shape[-1],):
+        raise ValueError(
+            f"fused_olt_add_rms_norm weight shape {tuple(weight.shape)} != ({d.shape[-1]},)"
+        )
+    if z.dtype != d.dtype:
+        z = z.to(dtype=d.dtype)
+    y, h_out, _ = _fused_olt_add_rms_norm_fwd_op(d, z, weight, float(olt_eps), float(norm_eps))
+    return y, h_out
+
+
+# ---------------------------------------------------------------------------
+# Fused EOT-masked causal depthwise Conv1D (Canon-A / Canon-C)
+#   Input:  x (B, T, D), eot_bitmask (B, T) uint8 (bit j = tap j crosses EOT),
+#           weight (D, K), bias (D,)
+#   Output: out (B, T, D) where out[b,t,d] = bias[d] + sum_j w[d,j] * x[b,t-(K-1)+j,d]
+#           (tap j=0 is the oldest, j=K-1 the current token; F.conv1d weight layout)
+#           with tap j zeroed when bitmask[b,t] has bit j set.
+#   The bitmask is precomputed ONCE per forward (see `build_eot_tap_bitmask`)
+#   so the kernel needs zero cumsum / zero pad / zero transpose.
+# ---------------------------------------------------------------------------
+
+
+def build_eot_tap_bitmask(eot_mask: torch.Tensor, kernel_size: int) -> torch.Tensor:
+    """Precompute the [B, T] uint8 EOT tap-valid bitmask for the fused dw-conv kernel.
+
+    Tap j (j = 0..K-1) reads `x[b, t-(K-1)+j, :]` (j=0 is the oldest tap, j=K-1 the
+    current token), matching the `F.conv1d` weight layout where `w[:, j]` multiplies
+    that tap. Bit j of `out[b, t]` is SET when tap j must be ZEROED because an EOT
+    token exists strictly between positions t-(K-1)+j and t (inclusive of the tap
+    position, exclusive of t). This matches `_causal_dw_conv1d_eot_masked`:
+    a tap is valid iff `doc_id[t-(K-1)+j] == doc_id[t]` where doc_id counts EOT
+    tokens strictly before each position.
+
+    Runs once per `LoopedTransformer.forward` on the [B, T] bool `eot_mask`.
+    """
+    B, T = eot_mask.shape
+    k = int(kernel_size)
+    device = eot_mask.device
+    eot_i = eot_mask.to(dtype=torch.int32)
+    # doc_id[t] = number of EOT tokens strictly before t.
+    doc_id = F.pad(eot_i[:, :-1].cumsum(dim=1), (1, 0), value=0) if T > 1 else torch.zeros_like(eot_i)
+    # left-pad doc_id with k-1 zeros (positions before sequence start are doc 0,
+    # and x is zero-padded there so those taps contribute 0 anyway).
+    doc_ext = F.pad(doc_id, (k - 1, 0), value=0)  # (B, T + k - 1)
+    cur_doc = doc_ext[:, k - 1:]  # (B, T) doc_id at each output position t
+    mask = torch.zeros((B, T), dtype=torch.uint8, device=device)
+    for j in range(k):
+        tap_doc = doc_ext[:, j:j + T]  # doc_id at position t-(k-1)+j (tap j's source)
+        # tap j is INVALID (bit set) when tap_doc != cur_doc
+        invalid = (tap_doc != cur_doc)
+        mask = mask | (invalid.to(torch.uint8) << j)
+    return mask.contiguous()
+
+
+def _eot_dw_conv1d_fwd_ref(
+    x: torch.Tensor,
+    bitmask: torch.Tensor,
+    weight: torch.Tensor,
+    bias: torch.Tensor,
+    kernel_size: int,
+) -> torch.Tensor:
+    """Exact PyTorch reference for the EOT-masked depthwise conv (B, T, D) layout."""
+    B, T, D = x.shape
+    k = int(kernel_size)
+    w = weight if weight.dtype == x.dtype else weight.to(dtype=x.dtype)
+    b = bias if bias.dtype == x.dtype else bias.to(dtype=x.dtype)
+    # left-pad x with k-1 zeros along T
+    x_ext = F.pad(x.transpose(1, 2), (k - 1, 0), value=0.0)  # (B, D, T + k - 1)
+    out = torch.zeros((B, D, T), dtype=x.dtype, device=x.device)
+    for j in range(k):
+        tap_x = x_ext[:, :, j:j + T]  # (B, D, T) = x[b, t-(k-1)+j, d] (j=0 oldest tap)
+        # bit j set => tap invalid => zero it
+        valid = ((bitmask >> j) & 1 == 0).unsqueeze(1).to(dtype=x.dtype)  # (B, 1, T)
+        out = out + tap_x * valid * w[:, j].view(1, -1, 1)
+    out = out + b.view(1, -1, 1)
+    return out.transpose(1, 2).contiguous()  # (B, T, D)
+
+
+def _eot_dw_conv1d_bwd_ref(
+    dy: torch.Tensor,
+    x: torch.Tensor,
+    bitmask: torch.Tensor,
+    weight: torch.Tensor,
+    kernel_size: int,
+    needs_dx: bool,
+    needs_dw: bool,
+    needs_db: bool,
+) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Exact PyTorch reference backward for the EOT-masked depthwise conv."""
+    B, T, D = x.shape
+    k = int(kernel_size)
+    w = weight if weight.dtype == x.dtype else weight.to(dtype=x.dtype)
+    dy_f = dy.float()
+    x_ext = F.pad(x.transpose(1, 2), (k - 1, 0), value=0.0)  # (B, D, T+k-1)
+    dy_t = dy.transpose(1, 2)  # (B, D, T)
+
+    if needs_dx:
+        dx_ext = torch.zeros_like(x_ext, dtype=torch.float32)
+        for j in range(k):
+            valid = ((bitmask >> j) & 1 == 0).unsqueeze(1).to(torch.float32)  # (B, 1, T)
+            contrib = dy_t * valid * w[:, j].view(1, -1, 1).float()  # (B, D, T)
+            dx_ext[:, :, j:j + T] += contrib
+        dx = dx_ext[:, :, k - 1:].transpose(1, 2).to(dtype=x.dtype).contiguous()
+    else:
+        dx = torch.empty((0,), dtype=x.dtype, device=x.device)
+
+    if needs_dw:
+        dw = torch.zeros((D, k), dtype=torch.float32, device=x.device)
+        for j in range(k):
+            tap_x = x_ext[:, :, j:j + T].float()  # (B, D, T)
+            valid = ((bitmask >> j) & 1 == 0).unsqueeze(1).to(torch.float32)
+            dw[:, j] = (dy_t.float() * valid * tap_x).sum(dim=(0, 2))
+        dw = dw.to(dtype=weight.dtype).contiguous()
+    else:
+        dw = torch.empty((0,), dtype=weight.dtype, device=x.device)
+
+    if needs_db:
+        db = dy_f.sum(dim=(0, 1)).to(dtype=weight.dtype).contiguous()
+    else:
+        db = torch.empty((0,), dtype=weight.dtype, device=x.device)
+
+    return dx, dw, db
+
+
+if HAS_TRITON:
+
+    @triton.jit
+    def _eot_dw_conv1d_fwd_kernel(
+        X_ptr,
+        MASK_ptr,
+        W_ptr,
+        B_ptr,
+        OUT_ptr,
+        B,
+        T,
+        D,
+        stride_xb,
+        stride_xt,
+        stride_mb,
+        stride_mt,
+        stride_ob,
+        stride_ot,
+        K: tl.constexpr,
+        BLOCK_T: tl.constexpr,
+        BLOCK_D: tl.constexpr,
+    ):
+        pid_b = tl.program_id(0)
+        pid_t = tl.program_id(1)
+        pid_d = tl.program_id(2)
+        t_offs = pid_t * BLOCK_T + tl.arange(0, BLOCK_T)
+        d_offs = pid_d * BLOCK_D + tl.arange(0, BLOCK_D)
+        t_mask = t_offs < T
+        d_mask = d_offs < D
+        mask_2d = t_mask[:, None] & d_mask[None, :]
+
+        b_i64 = pid_b.to(tl.int64)
+        # load bitmask row (B, T) -> (BLOCK_T,)
+        m = tl.load(
+            MASK_ptr + b_i64 * stride_mb + t_offs * stride_mt,
+            mask=t_mask,
+            other=0,
+        ).to(tl.uint8)
+
+        # load bias (D,)
+        bias = tl.load(B_ptr + d_offs, mask=d_mask, other=0.0).to(tl.float32)
+        acc = tl.zeros([BLOCK_T, BLOCK_D], dtype=tl.float32) + bias[None, :]
+
+        for j in tl.static_range(K):
+            # tap j valid where bit j of mask is NOT set
+            bit_j = (m >> j) & 1
+            valid = (bit_j == 0).to(tl.float32)  # (BLOCK_T,)
+            # tap j reads x[b, t-(K-1)+j, d] (j=0 oldest tap, j=K-1 current token),
+            # matching build_eot_tap_bitmask bit j and F.conv1d weight layout;
+            # src < 0 is the left zero pad.
+            src_t = t_offs - (K - 1) + j
+            src_mask = (src_t >= 0) & t_mask
+            x_ptrs = (
+                X_ptr
+                + b_i64 * stride_xb
+                + src_t[:, None].to(tl.int64) * stride_xt
+                + d_offs[None, :]
+            )
+            x_val = tl.load(x_ptrs, mask=src_mask[:, None] & d_mask[None, :], other=0.0).to(tl.float32)
+            w_j = tl.load(W_ptr + d_offs * K + j, mask=d_mask, other=0.0).to(tl.float32)
+            acc += x_val * valid[:, None] * w_j[None, :]
+
+        out_ptrs = (
+            OUT_ptr
+            + b_i64 * stride_ob
+            + t_offs[:, None].to(tl.int64) * stride_ot
+            + d_offs[None, :]
+        )
+        tl.store(out_ptrs, acc.to(OUT_ptr.dtype.element_ty), mask=mask_2d)
+
+    @triton.jit
+    def _eot_dw_conv1d_bwd_kernel(
+        DY_ptr,
+        X_ptr,
+        MASK_ptr,
+        W_ptr,
+        DX_ptr,
+        DW_ptr,
+        DB_ptr,
+        B,
+        T,
+        D,
+        stride_dyb,
+        stride_dyt,
+        stride_xb,
+        stride_xt,
+        stride_mb,
+        stride_mt,
+        stride_dxb,
+        stride_dxt,
+        K: tl.constexpr,
+        BLOCK_T: tl.constexpr,
+        BLOCK_D: tl.constexpr,
+        NEEDS_DX: tl.constexpr,
+        NEEDS_DW: tl.constexpr,
+        NEEDS_DB: tl.constexpr,
+    ):
+        pid_b = tl.program_id(0)
+        pid_t = tl.program_id(1)
+        pid_d = tl.program_id(2)
+        t_offs = pid_t * BLOCK_T + tl.arange(0, BLOCK_T)
+        d_offs = pid_d * BLOCK_D + tl.arange(0, BLOCK_D)
+        t_mask = t_offs < T
+        d_mask = d_offs < D
+        mask_2d = t_mask[:, None] & d_mask[None, :]
+
+        b_i64 = pid_b.to(tl.int64)
+        m = tl.load(
+            MASK_ptr + b_i64 * stride_mb + t_offs * stride_mt,
+            mask=t_mask,
+            other=0,
+        ).to(tl.uint8)
+
+        dy_ptrs = (
+            DY_ptr
+            + b_i64 * stride_dyb
+            + t_offs[:, None].to(tl.int64) * stride_dyt
+            + d_offs[None, :]
+        )
+        dy = tl.load(dy_ptrs, mask=mask_2d, other=0.0).to(tl.float32)
+
+        if NEEDS_DB:
+            # atomic add per (b, d-block) ; final reduce over B*T handled by zero-init + atomic
+            db_vals = tl.sum(dy, axis=0)  # (BLOCK_D,)
+            tl.atomic_add(DB_ptr + d_offs, db_vals, mask=d_mask)
+
+        for j in tl.static_range(K):
+            bit_j = (m >> j) & 1
+            valid = (bit_j == 0).to(tl.float32)
+            w_j = tl.load(W_ptr + d_offs * K + j, mask=d_mask, other=0.0).to(tl.float32)
+
+            if NEEDS_DX:
+                # dx[b, t-(K-1)+j, d] += dy[b, t, d] * valid[b, t] * w[d, j]
+                # (adjoint of the fwd tap: out[t] += w[d,j] * x[t-(K-1)+j] * valid[t,j])
+                dst_t = t_offs - (K - 1) + j
+                dst_mask = (dst_t >= 0) & t_mask
+                dx_ptrs = (
+                    DX_ptr
+                    + b_i64 * stride_dxb
+                    + dst_t[:, None].to(tl.int64) * stride_dxt
+                    + d_offs[None, :]
+                )
+                contrib = dy * valid[:, None] * w_j[None, :]
+                tl.atomic_add(dx_ptrs, contrib.to(DX_ptr.dtype.element_ty), mask=dst_mask[:, None] & d_mask[None, :])
+
+            if NEEDS_DW:
+                # dw[d, j] += sum_{b,t} dy[b,t,d] * valid[b,t] * x[b,t-(K-1)+j,d]
+                src_t = t_offs - (K - 1) + j
+                src_mask = (src_t >= 0) & t_mask
+                x_ptrs = (
+                    X_ptr
+                    + b_i64 * stride_xb
+                    + src_t[:, None].to(tl.int64) * stride_xt
+                    + d_offs[None, :]
+                )
+                x_val = tl.load(x_ptrs, mask=src_mask[:, None] & d_mask[None, :], other=0.0).to(tl.float32)
+                dw_vals = tl.sum(dy * valid[:, None] * x_val, axis=0)  # (BLOCK_D,)
+                tl.atomic_add(DW_ptr + d_offs * K + j, dw_vals, mask=d_mask)
+
+
+@torch.library.custom_op("looped_engram::eot_dw_conv1d_fwd", mutates_args=())
+def _eot_dw_conv1d_fwd_op(
+    x: torch.Tensor,
+    bitmask: torch.Tensor,
+    weight: torch.Tensor,
+    bias: torch.Tensor,
+    kernel_size: int,
+) -> torch.Tensor:
+    B, T, D = x.shape
+    k = int(kernel_size)
+    same_cuda = (
+        x.is_cuda
+        and bitmask.device == x.device
+        and weight.device == x.device
+        and bias.device == x.device
+    )
+    if (not HAS_TRITON) or (not same_cuda):
+        return _eot_dw_conv1d_fwd_ref(x, bitmask, weight, bias, k)
+
+    x_c = x.contiguous()
+    m_c = bitmask.contiguous()
+    w_c = weight.contiguous()
+    b_c = bias.contiguous()
+    out = torch.empty_like(x_c)
+    if B > 0 and T > 0 and D > 0:
+        block_t, block_d = 16, 128
+        grid = (B, triton.cdiv(T, block_t), triton.cdiv(D, block_d))
+        _eot_dw_conv1d_fwd_kernel[grid](
+            x_c,
+            m_c,
+            w_c,
+            b_c,
+            out,
+            B,
+            T,
+            D,
+            x_c.stride(0),
+            x_c.stride(1),
+            m_c.stride(0),
+            m_c.stride(1),
+            out.stride(0),
+            out.stride(1),
+            K=k,
+            BLOCK_T=block_t,
+            BLOCK_D=block_d,
+            num_warps=4,
+        )
+    return out
+
+
+@_eot_dw_conv1d_fwd_op.register_fake
+def _eot_dw_conv1d_fwd_fake(
+    x: torch.Tensor,
+    bitmask: torch.Tensor,
+    weight: torch.Tensor,
+    bias: torch.Tensor,
+    kernel_size: int,
+) -> torch.Tensor:
+    return torch.empty_like(x, memory_format=torch.contiguous_format)
+
+
+@torch.library.custom_op("looped_engram::eot_dw_conv1d_bwd", mutates_args=())
+def _eot_dw_conv1d_bwd_op(
+    dy: torch.Tensor,
+    x: torch.Tensor,
+    bitmask: torch.Tensor,
+    weight: torch.Tensor,
+    kernel_size: int,
+    needs_dx: bool,
+    needs_dw: bool,
+    needs_db: bool,
+) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    B, T, D = x.shape
+    k = int(kernel_size)
+    same_cuda = (
+        x.is_cuda
+        and dy.device == x.device
+        and bitmask.device == x.device
+        and weight.device == x.device
+    )
+    if (not HAS_TRITON) or (not same_cuda):
+        return _eot_dw_conv1d_bwd_ref(dy, x, bitmask, weight, k, needs_dx, needs_dw, needs_db)
+
+    dy_c = dy.contiguous()
+    x_c = x.contiguous()
+    m_c = bitmask.contiguous()
+    w_c = weight.contiguous()
+
+    if needs_dx:
+        dx = torch.zeros_like(x_c)
+    else:
+        dx = torch.empty((1,), dtype=x.dtype, device=x.device)
+    if needs_dw:
+        dw = torch.zeros((D, k), dtype=torch.float32, device=x.device)
+    else:
+        dw = torch.empty((1,), dtype=torch.float32, device=x.device)
+    if needs_db:
+        db = torch.zeros((D,), dtype=torch.float32, device=x.device)
+    else:
+        db = torch.empty((1,), dtype=torch.float32, device=x.device)
+
+    if B > 0 and T > 0 and D > 0:
+        block_t, block_d = 16, 128
+        grid = (B, triton.cdiv(T, block_t), triton.cdiv(D, block_d))
+        _eot_dw_conv1d_bwd_kernel[grid](
+            dy_c,
+            x_c,
+            m_c,
+            w_c,
+            dx,
+            dw,
+            db,
+            B,
+            T,
+            D,
+            dy_c.stride(0),
+            dy_c.stride(1),
+            x_c.stride(0),
+            x_c.stride(1),
+            m_c.stride(0),
+            m_c.stride(1),
+            dx.stride(0) if needs_dx else 0,
+            dx.stride(1) if needs_dx else 0,
+            K=k,
+            BLOCK_T=block_t,
+            BLOCK_D=block_d,
+            NEEDS_DX=needs_dx,
+            NEEDS_DW=needs_dw,
+            NEEDS_DB=needs_db,
+            num_warps=4,
+        )
+
+    dx_out = dx if needs_dx else torch.empty((0,), dtype=x.dtype, device=x.device)
+    dw_out = dw.to(dtype=weight.dtype) if needs_dw else torch.empty((0,), dtype=weight.dtype, device=x.device)
+    db_out = db.to(dtype=weight.dtype) if needs_db else torch.empty((0,), dtype=weight.dtype, device=x.device)
+    return dx_out, dw_out, db_out
+
+
+@_eot_dw_conv1d_bwd_op.register_fake
+def _eot_dw_conv1d_bwd_fake(
+    dy: torch.Tensor,
+    x: torch.Tensor,
+    bitmask: torch.Tensor,
+    weight: torch.Tensor,
+    kernel_size: int,
+    needs_dx: bool,
+    needs_dw: bool,
+    needs_db: bool,
+) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    D = x.shape[-1]
+    k = int(kernel_size)
+    return (
+        torch.empty_like(x, memory_format=torch.contiguous_format)
+        if needs_dx
+        else torch.empty((0,), dtype=x.dtype, device=x.device),
+        torch.empty((D, k), dtype=weight.dtype, device=weight.device)
+        if needs_dw
+        else torch.empty((0,), dtype=weight.dtype, device=weight.device),
+        torch.empty((D,), dtype=weight.dtype, device=weight.device)
+        if needs_db
+        else torch.empty((0,), dtype=weight.dtype, device=weight.device),
+    )
+
+
+def _eot_dw_conv1d_setup_context(ctx, inputs, output):
+    x, bitmask, weight, bias, kernel_size = inputs
+    ctx.save_for_backward(x, bitmask, weight)
+    ctx.kernel_size = int(kernel_size)
+
+
+def _eot_dw_conv1d_backward(ctx, dy):
+    x, bitmask, weight = ctx.saved_tensors
+    needs_dx = bool(ctx.needs_input_grad[0])
+    needs_dw = bool(ctx.needs_input_grad[2])
+    needs_db = bool(ctx.needs_input_grad[3])
+    if dy is None or not (needs_dx or needs_dw or needs_db):
+        return None, None, None, None, None
+    dx, dw, db = _eot_dw_conv1d_bwd_op(
+        dy, x, bitmask, weight, ctx.kernel_size, needs_dx, needs_dw, needs_db
+    )
+    return (
+        dx if needs_dx else None,
+        None,
+        dw if needs_dw else None,
+        db if needs_db else None,
+        None,
+    )
+
+
+_eot_dw_conv1d_fwd_op.register_autograd(
+    _eot_dw_conv1d_backward, setup_context=_eot_dw_conv1d_setup_context
+)
+
+
+def fused_eot_dw_conv1d(
+    x: torch.Tensor,
+    bitmask: torch.Tensor,
+    weight: torch.Tensor,
+    bias: torch.Tensor,
+    kernel_size: int,
+) -> torch.Tensor:
+    """Fused EOT-masked causal depthwise Conv1D on (B, T, D) input.
+
+    `bitmask` is the [B, T] uint8 tap-valid mask from `build_eot_tap_bitmask`;
+    bit j set => tap j (x[b, t-(K-1)+j], j=0 oldest) is zeroed for that output position.
+    `weight` is (D, K), `bias` is (D,). Returns (B, T, D).
+    Registered as a `torch.library.custom_op` for clean torch.compile tracing.
+    """
+    return _eot_dw_conv1d_fwd_op(x, bitmask, weight, bias, int(kernel_size))
