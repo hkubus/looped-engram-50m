@@ -117,7 +117,8 @@ class EngramTable(nn.Module):
                 raise ValueError(
                     f"canon_table shape {tuple(canon_table.shape)} != ({vocab_size},)"
                 )
-            canon_table = canon_table.to(dtype=torch.int64).clone()
+            # Accept numpy arrays too (tokenizer_utils now builds tables torch-free).
+            canon_table = torch.as_tensor(canon_table).to(dtype=torch.int64).clone()
         self.register_buffer("canon_table", canon_table, persistent=True)
 
         # Precomputed vectorized hashing multipliers, prime moduli, and concatenated row offsets.
@@ -423,7 +424,7 @@ class EngramTableV4(nn.Module):
                 raise ValueError(
                     f"canon_table shape {tuple(canon_table.shape)} != ({self.vocab_size},)"
                 )
-            canon_table = canon_table.to(dtype=torch.int64).clone()
+            canon_table = torch.as_tensor(canon_table).to(dtype=torch.int64).clone()
         self.register_buffer("canon_table", canon_table, persistent=True)
 
         m_c2 = [0] * self.n_heads_2gram + [

@@ -51,7 +51,11 @@ CP_PASS_CANDIDATES = (
 )
 
 # From docs/JAX_TPU_PORT_HANDOFF.md (checkpoint upload target for Stage 1).
-DEFAULT_BACKUP_URL = "https://cp.hkub.us/le50m/kairo100m_v2_stage1"
+DEFAULT_BACKUP_URL = "https://cp.hkub.us/le50m/kairo100m_v4_stage1"
+
+# Default Stage 1 variant: v4-Flagship (Quad-RBF head + Engram v4 + Conformal-G2
+# + PowLU/OLT/DeltaLoop). Overridden by kaggle_plan.json when present.
+DEFAULT_STAGE1_VARIANT = "looped_engram_100m_v4"
 
 # Small looped_engram_100m_v2b-derived config for the smoke benchmark. Engram prime
 # sums (390 + 890 = 1280 rows) are divisible by 8 so --shard-engram engages on
@@ -66,9 +70,10 @@ SMOKE_OVERRIDE_CONFIG = (
 )
 
 # Stage 1 Kaggle defaults forwarded to train_tpu (extra CLI flags override these
-# because argparse takes the last occurrence of a flag).
+# because argparse takes the last occurrence of a flag). The active variant and
+# extra flags come from kaggle_plan.json when present (git-driven plan).
 STAGE1_DEFAULT_ARGS = [
-    "--config-variant", "looped_engram_100m_v2b",
+    "--config-variant", DEFAULT_STAGE1_VARIANT,
     "--batch-size", "8",
     "--seq-len", "2048",
     "--grad-accum", "8",
@@ -82,6 +87,7 @@ STAGE1_DEFAULT_ARGS = [
     "--log-every", "10",
     "--resume", "auto",
     "--keep-last", "1",
+    "--engram-lazy-lion",
     "--allow-tokenizer-build",
 ]
 
@@ -171,26 +177,27 @@ def _pip_install(packages: list[str], extra_args: Optional[list[str]] = None) ->
 
 
 def ensure_dependencies(export_pt: bool) -> list[str]:
-    """Install lightweight missing deps; never touches jax/jaxlib. Returns installed names."""
+    """Install lightweight missing deps; never touches jax/jaxlib. Returns installed names.
+
+    Deliberately does NOT import or install ``transformers``/``torch`` here:
+    on Kaggle TPU VMs, importing torch/torch_xla inside the JAX process conflicts
+    with JAX over TPU host resources and caused a silent SIGKILL. The canon table
+    is built torch-free (``.npy`` cache) and any ``.pt`` export runs in an isolated
+    subprocess (``python -m jax_pretrain.checkpoint --export-pt-from ...``) that
+    installs its own torch if needed.
+    """
     installed: list[str] = []
     for module, package in (
         ("optax", "optax"),
         ("zstandard", "zstandard"),
         ("safetensors", "safetensors"),
         ("requests", "requests"),
-        ("transformers", "transformers"),
     ):
         try:
             __import__(module)
         except ImportError:
             if _pip_install([package]):
                 installed.append(package)
-    if export_pt:
-        try:
-            import torch  # noqa: F401
-        except ImportError:
-            if _pip_install(["torch"], ["--index-url", "https://download.pytorch.org/whl/cpu"]):
-                installed.append("torch (cpu wheel)")
     return installed
 
 
@@ -424,6 +431,21 @@ def run_kaggle_session(argv: Optional[list[str]] = None) -> int:
     """Callable entrypoint for Kaggle notebooks; returns the process exit code."""
     args, unknown = build_parser().parse_known_args(argv)
 
+    # Git-driven plan: a queued kernel clones origin/main at dequeue time, so
+    # reading kaggle_plan.json here means the run executes whatever plan was
+    # last merged — no kernel re-upload needed. Explicit CLI flags always win
+    # over plan values (they are appended after plan args).
+    from jax_pretrain import plan as plan_mod
+
+    plan = plan_mod.load_plan()
+    if plan:
+        print(
+            f"[kaggle] loaded kaggle_plan.json: mode={plan.get('mode')} "
+            f"stage1_variant={plan.get('stage1_variant')} "
+            f"candidates={plan.get('candidate_variants')}",
+            flush=True,
+        )
+
     loaded = load_kaggle_secrets()
     if loaded:
         print(f"[kaggle] loaded secrets into env: {sorted(loaded)} (values hidden)", flush=True)
@@ -436,13 +458,22 @@ def run_kaggle_session(argv: Optional[list[str]] = None) -> int:
 
     print_tpu_diagnostics()
 
-    if args.smoke_test:
+    # Plan can select the mode when no explicit mode flag was passed.
+    plan_mode = plan_mod.resolve_mode(plan, "")
+    want_smoke = args.smoke_test or (plan_mode == "smoke-test" and not args.ablate_and_pretrain)
+    want_ablate = args.ablate_and_pretrain or (
+        plan_mode == "ablate-and-pretrain" and not args.smoke_test
+    )
+
+    if want_smoke:
         return run_smoke_test(args)
 
-    if args.ablate_and_pretrain:
+    if want_ablate:
         from jax_pretrain import ablate_and_pretrain
 
         ab_fwd: list[str] = []
+        # Plan-provided extra args first; explicit CLI args appended after (last wins).
+        ab_fwd += plan_mod.extra_args_to_cli(plan, phase="ablation")
         if args.data_path:
             ab_fwd += ["--data-path", args.data_path]
         ab_fwd += [
@@ -464,7 +495,12 @@ def run_kaggle_session(argv: Optional[list[str]] = None) -> int:
 
     from jax_pretrain import train_tpu
 
+    stage1_variant = plan_mod.resolve_stage1_variant(plan, DEFAULT_STAGE1_VARIANT)
     fwd = list(STAGE1_DEFAULT_ARGS)
+    # Override the default variant with the plan's stage1_variant if different.
+    if stage1_variant != DEFAULT_STAGE1_VARIANT:
+        fwd[fwd.index("--config-variant") + 1] = stage1_variant
+    fwd += plan_mod.extra_args_to_cli(plan, phase="stage1")
     fwd += [
         "--data-path", args.data_path,
         "--out-dir", args.out_dir,
@@ -477,7 +513,7 @@ def run_kaggle_session(argv: Optional[list[str]] = None) -> int:
     fwd += unknown  # extra CLI flags are forwarded to train_tpu (last occurrence wins)
 
     print(
-        f"[kaggle] launching Stage 1 training (looped_engram_100m_v2b, "
+        f"[kaggle] launching Stage 1 training ({stage1_variant}, "
         f"out_dir={args.out_dir}, max_wall_mins={args.max_wall_mins}, "
         f"resume=auto, backup_url={'set' if args.backup_url else 'off'})",
         flush=True,

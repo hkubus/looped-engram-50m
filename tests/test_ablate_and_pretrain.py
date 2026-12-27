@@ -12,6 +12,18 @@ import pytest
 from jax_pretrain import ablate_and_pretrain as ap
 from jax_pretrain import kaggle_runner as kr
 
+# Explicit v2b/v2c plan for tests that exercise the two-candidate orchestration
+# flow (the repo default plan now targets v4 with a single candidate).
+V2_PLAN: dict[str, Any] = {
+    "version": 1,
+    "mode": "ablate-and-pretrain",
+    "candidate_variants": ["looped_engram_100m_v2b", "looped_engram_100m_v2c"],
+    "stage1_variant": "looped_engram_100m_v2b",
+    "tie_break_preferred": "looped_engram_100m_v2b",
+    "ablation_backup_url": "https://cp.hkub.us/le50m/kairo100m_v2_ablation",
+    "stage1_backup_url": "https://cp.hkub.us/le50m/kairo100m_v2_stage1",
+}
+
 
 # ---------------------------------------------------------------------------
 # Helpers
@@ -105,7 +117,7 @@ class TestSelectWinner:
         res = ap.select_winner([
             _cand("looped_engram_100m_v2c", val_loss=3.50, tok_per_s=100_000.0),
             _cand("looped_engram_100m_v2b", val_loss=3.50, tok_per_s=100_000.0),
-        ])
+        ], preferred_tie_break="looped_engram_100m_v2b")
         assert res["chosen_arch"] == "looped_engram_100m_v2b"
         assert res["selection_reason"] == "tie_break_preferred_looped_engram_100m_v2b"
 
@@ -284,6 +296,7 @@ class TestEndToEndOrchestration:
             train_fn=fake_train,
             upload_fn=fake_upload,
             check_existing_fn=lambda *_a, **_k: None,
+            plan=V2_PLAN,
         )
         assert rc == 0
         assert len(calls) == 3  # v2b, v2c, stage1 continuation
@@ -355,6 +368,7 @@ class TestEndToEndOrchestration:
             train_fn=fake_train,
             upload_fn=lambda *_a: True,
             check_existing_fn=lambda *_a, **_k: None,
+            plan=V2_PLAN,
         )
         assert rc == 0
         assert len(calls) == 2  # only v2b and v2c, Phase C skipped cleanly

@@ -34,6 +34,7 @@ _SUBMODULES = (
     "data",
     "train_tpu",
     "kaggle_runner",
+    "plan",
 )
 
 __all__ = list(_SUBMODULES)

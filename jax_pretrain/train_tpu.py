@@ -401,6 +401,41 @@ def _hbm_used_bytes() -> Optional[int]:
     return None
 
 
+def _host_rss_bytes() -> Optional[int]:
+    """Host resident set size in bytes from /proc/self/status (VmRSS), else None."""
+    try:
+        with open("/proc/self/status", "r", encoding="utf-8") as f:
+            for line in f:
+                if line.startswith("VmRSS:"):
+                    # format: "VmRSS:\t  123456 kB"
+                    parts = line.split()
+                    if len(parts) >= 2:
+                        return int(parts[1]) * 1024
+    except Exception:
+        pass
+    try:
+        import resource
+
+        ru = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
+        # Linux reports KiB, macOS reports bytes.
+        return int(ru * 1024) if sys.platform != "darwin" else int(ru)
+    except Exception:
+        return None
+
+
+def _log_phase(phase: str, t_start: float, t_wall0: float) -> None:
+    """Log a phase boundary with elapsed time and host RSS so Kaggle runs never fly blind."""
+    rss = _host_rss_bytes()
+    rss_s = f"{rss / 2**30:.2f}GiB" if rss is not None else "n/a"
+    hbm = _hbm_used_bytes()
+    hbm_s = f" hbm={hbm / 2**30:.2f}GiB" if hbm is not None else ""
+    print(
+        f"[phase] {phase}: +{time.monotonic() - t_start:.1f}s "
+        f"(wall={((time.monotonic() - t_wall0) / 60.0):.1f}m) host_rss={rss_s}{hbm_s}",
+        flush=True,
+    )
+
+
 def _to_host_numpy(x: Any) -> Any:
     """Bring a (possibly multi-device sharded) JAX array to a host numpy array."""
     if isinstance(x, np.ndarray) or isinstance(x, (bool, int, float, complex)):
@@ -506,6 +541,18 @@ def main(argv: Optional[list[str]] = None) -> int:
     out_dir = Path(args.out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
 
+    # Hard guard: torch/torch_xla must never be imported in the JAX training
+    # process (they conflict with JAX over TPU host resources on Kaggle TPU VMs
+    # and caused a silent SIGKILL). Fail loudly instead of crashing silently.
+    for forbidden in ("torch", "torch_xla"):
+        if forbidden in sys.modules:
+            raise RuntimeError(
+                f"[train_tpu] FATAL: {forbidden!r} is already imported in the JAX "
+                "training process. torch/torch_xla conflict with JAX on TPU VMs. "
+                "Run .pt exports via the isolated subprocess "
+                "(python -m jax_pretrain.checkpoint --export-pt-from ...) instead."
+            )
+
     # --- config -------------------------------------------------------------
     overrides = _parse_override_config(args.override_config)
     cfg = get_preset_config(args.config_variant, **overrides)
@@ -607,8 +654,10 @@ def main(argv: Optional[list[str]] = None) -> int:
             flush=True,
         )
     else:
+        _t_phase = time.monotonic()
         rng_key, init_key = jax.random.split(rng_key)
         params = init_params(cfg, init_key)
+        _log_phase("params init", _t_phase, t_wall0)
 
     param_counts = count_parameters(params)
     print(f"[train_tpu] params: {param_counts}", flush=True)
@@ -616,9 +665,11 @@ def main(argv: Optional[list[str]] = None) -> int:
     # --- data ---------------------------------------------------------------
     if cfg.use_engram:
         if canon_table is None:
+            _t_phase = time.monotonic()
             canon_table = load_or_build_canon_table(
                 cfg, args.canon_table_path or None, args.allow_tokenizer_build
             )
+            _log_phase("canon table", _t_phase, t_wall0)
         is_identity = bool(
             canon_table.shape == (cfg.vocab_size,)
             and np.array_equal(
@@ -657,6 +708,7 @@ def main(argv: Optional[list[str]] = None) -> int:
     step = start_step
     stop_reason = "completed"
     try:
+        _t_phase = time.monotonic()
         loader = PrefetchingDataLoader(
             stream,
             cfg=cfg,
@@ -665,8 +717,10 @@ def main(argv: Optional[list[str]] = None) -> int:
             prefetch_batches=args.prefetch_batches,
             num_workers=args.num_workers,
         )
+        _log_phase("data loader init", _t_phase, t_wall0)
 
         # --- optimizer ----------------------------------------------------------
+        _t_phase = time.monotonic()
         lr_schedule_fn = make_lr_schedule(
             args.lr_schedule,
             total_steps,
@@ -694,8 +748,10 @@ def main(argv: Optional[list[str]] = None) -> int:
             engram_lazy_lion=bool(getattr(args, "engram_lazy_lion", False)),
         )
         opt_state = saved_opt_state if saved_opt_state is not None else tx.init(params)
+        _log_phase("optimizer init", _t_phase, t_wall0)
 
         # --- sharding -----------------------------------------------------------
+        _t_phase = time.monotonic()
         sharding = _Sharding(params, args.shard_engram)
         if sharding.sharded_param_names:
             print(
@@ -713,6 +769,7 @@ def main(argv: Optional[list[str]] = None) -> int:
         opt_sharding_tree = sharding.opt_state_sharding(opt_state)
         opt_state = sharding.put_opt_state(opt_state, opt_sharding_tree)
         rng_key = jax.device_put(rng_key, sharding.replicated)
+        _log_phase("sharding", _t_phase, t_wall0)
 
         # --- compiled steps -----------------------------------------------------
         train_step = _make_train_step(
@@ -849,10 +906,23 @@ def main(argv: Optional[list[str]] = None) -> int:
             return tar_path
 
         def export_pt_file(path: Path, step: int, tokens: int, val_ppl, best_val_ppl) -> bool:
+            """Export a .pt via an isolated subprocess so torch never enters this process.
+
+            torch/torch_xla conflicts with JAX over TPU host resources on Kaggle
+            TPU VMs (this caused the silent t=645s SIGKILL on the v5e-8 run).
+            We write a params-only JAX checkpoint to a temp dir, run
+            ``python -m jax_pretrain.checkpoint --export-pt-from ...`` as a
+            subprocess, then clean up.
+            """
+            import subprocess
+            import tempfile
+
+            tmp_dir = Path(tempfile.mkdtemp(prefix="pt_export_"))
             try:
-                ckpt.export_pytorch_checkpoint(
-                    path,
+                ckpt.save_jax_checkpoint(
+                    tmp_dir,
                     _host_params(),
+                    None,
                     cfg,
                     step=step,
                     tokens_seen=tokens,
@@ -860,14 +930,43 @@ def main(argv: Optional[list[str]] = None) -> int:
                     best_val_ppl=best_val_ppl,
                     param_counts=param_counts,
                     canon_table=canon_table,
-                    unfused=args.export_unfused,
+                    export_pt=False,
                 )
+                cmd = [
+                    sys.executable,
+                    "-m",
+                    "jax_pretrain.checkpoint",
+                    "--export-pt-from",
+                    str(tmp_dir),
+                    "--out",
+                    str(path),
+                    "--dtype",
+                    "fp32",
+                ]
+                if args.export_unfused:
+                    cmd.append("--unfused")
+                proc = subprocess.run(
+                    cmd,
+                    cwd=str(_REPO_ROOT),
+                    capture_output=True,
+                    text=True,
+                    timeout=600,
+                )
+                if proc.returncode != 0:
+                    print(
+                        f"[train_tpu] warning: .pt export subprocess failed rc={proc.returncode}: "
+                        f"{proc.stderr[-500:]}",
+                        flush=True,
+                    )
+                    return False
                 return True
             except Exception as exc:
                 print(
                     f"[train_tpu] warning: failed to export {path.name}: {exc}", flush=True
                 )
                 return False
+            finally:
+                shutil.rmtree(tmp_dir, ignore_errors=True)
 
         def save_stable_end(step: int, tokens: int, val_ppl, best_val_ppl) -> None:
             saved: list[str] = []
@@ -971,6 +1070,7 @@ def main(argv: Optional[list[str]] = None) -> int:
         saved_stable_end = start_step >= decay_start
         consecutive_nan_steps = 0
         skipped_nan_steps = 0
+        first_step_done = False
         while step < total_steps:
             if stop_flag["requested"]:
                 stop_reason = "signal"
@@ -982,7 +1082,19 @@ def main(argv: Optional[list[str]] = None) -> int:
 
             t0 = time.perf_counter()
             mb = fetch_step_batch()
+            if not first_step_done:
+                # First call triggers XLA compilation — log before/after with host RSS
+                # so a silent OOM/SIGKILL during compile is diagnosable from the log.
+                print(
+                    f"[phase] xla compile start (step {step + 1}) host_rss="
+                    f"{(_host_rss_bytes() or 0) / 2**30:.2f}GiB",
+                    flush=True,
+                )
+                _t_compile = time.monotonic()
             params, opt_state, rng_key, metrics = train_step(params, opt_state, rng_key, mb)
+            if not first_step_done:
+                first_step_done = True
+                _log_phase("xla compile + step 1", _t_compile, t_wall0)
             # Single host sync + boolean transfer; avoids 4 transfers on non-log steps.
             finite = bool(metrics["finite"])
             dt = time.perf_counter() - t0

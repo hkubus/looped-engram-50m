@@ -1,0 +1,29 @@
+{
+  "version": 1,
+  "mode": "ablate-and-pretrain",
+  "candidate_variants": ["looped_engram_100m_v4"],
+  "stage1_variant": "looped_engram_100m_v4",
+  "tie_break_preferred": "looped_engram_100m_v4",
+  "data_path": "https://cp.hkub.us/le50m/manifest.json",
+  "ablation_backup_url": "https://cp.hkub.us/le50m/kairo100m_v4_ablation",
+  "stage1_backup_url": "https://cp.hkub.us/le50m/kairo100m_v4_stage1",
+  "ablation_tokens": 200000000,
+  "stage1_max_tokens": 20000000000,
+  "max_wall_minutes": 515.0,
+  "extra_args": {
+    "grad-accum": 8,
+    "engram-lazy-lion": true,
+    "shard-engram": true,
+    "export-pt": true
+  },
+  "phase_overrides": {
+    "ablation": {
+      "extra_args": {
+        "decay-frac": 0.0
+      }
+    },
+    "stage1": {
+      "extra_args": {}
+    }
+  }
+}

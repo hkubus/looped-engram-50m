@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
+import numpy as np
 import pytest
 import torch
 
@@ -104,7 +105,8 @@ def test_tokenizer_canonicalization_table():
     assert QWEN_VOCAB_SIZE == 248_320
     table, num_canon = build_canonicalization_table(tokenizer=tok, vocab_size=QWEN_VOCAB_SIZE)
     assert table.shape == (QWEN_VOCAB_SIZE,)
-    assert table.dtype == torch.int64
+    # builder returns a torch-free int64 numpy array
+    assert table.dtype == np.int64
     assert 100_000 < num_canon < QWEN_VOCAB_SIZE
 
     # Unused padding IDs above len(tok) map to 0

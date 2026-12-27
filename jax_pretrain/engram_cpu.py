@@ -260,7 +260,7 @@ def load_or_build_canon_table(
                 if result is not None:
                     return result
 
-    # 3. Build via tokenizer (requires transformers + torch).
+    # 3. Build via tokenizer (transformers imported lazily; table built torch-free as .npy).
     if allow_tokenizer_build:
         try:
             import sys
@@ -274,7 +274,10 @@ def load_or_build_canon_table(
                 vocab_size=vocab_size,
                 tokenizer_name=cfg.tokenizer_name,
             )
-            return table.cpu().numpy().astype(np.int64)
+            # builder returns an int64 numpy array (torch-free); tolerate legacy tensors.
+            if hasattr(table, "cpu"):
+                table = table.cpu().numpy()
+            return np.asarray(table, dtype=np.int64)
         except Exception as exc:
             logger.warning(
                 "build_canonicalization_table failed (%s: %s); falling back.",

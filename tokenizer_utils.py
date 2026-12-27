@@ -4,15 +4,13 @@ from __future__ import annotations
 
 import hashlib
 import inspect
+import json
 import os
 import unicodedata
 import uuid
 import warnings
 from pathlib import Path
-from typing import Optional
-
-import torch
-from transformers import AutoTokenizer, PreTrainedTokenizerBase
+from typing import Any, Optional
 
 from config import (
     QWEN_FALLBACK_TOKENIZER_NAME,
@@ -31,12 +29,18 @@ def load_qwen_tokenizer(
     model_name: str = QWEN_TOKENIZER_NAME,
     local_files_only: bool = False,
     fallback_name: Optional[str] = QWEN_FALLBACK_TOKENIZER_NAME,
-) -> PreTrainedTokenizerBase:
+) -> Any:
     """Load the Qwen 3.6 BPE tokenizer (248,320 padded vocab alignment).
 
     Tries local cache first, then HF Hub, falling back to `fallback_name`
     (Qwen/Qwen3.5-0.8B, which shares the exact same 248,320 tokenizer) if needed.
+
+    ``transformers`` (which pulls in ``torch``) is imported lazily inside this
+    function so that importing this module never imports torch — critical on
+    Kaggle TPU VMs where torch/torch_xla conflicts with JAX over TPU resources.
     """
+    from transformers import AutoTokenizer
+
     candidates = [model_name]
     if fallback_name and fallback_name != model_name:
         candidates.append(fallback_name)
@@ -74,13 +78,13 @@ def _canonicalize_fn_hash() -> str:
 
 
 def build_canonicalization_table(
-    tokenizer: Optional[PreTrainedTokenizerBase] = None,
+    tokenizer: Optional[Any] = None,
     vocab_size: int = QWEN_VOCAB_SIZE,
     tokenizer_name: str = QWEN_TOKENIZER_NAME,
     cache_dir: Optional[Path] = DEFAULT_CACHE_DIR,
     use_cache: bool = True,
-) -> tuple[torch.Tensor, int]:
-    """Build or load the token_id -> canonical_id lookup table (int64 tensor of shape [vocab_size]).
+) -> tuple[Any, int]:
+    """Build or load the token_id -> canonical_id lookup table (int64 array of shape [vocab_size]).
 
     Mapping conventions (cache version bumped from :v2 to :v3):
       - 0: reserved for sequence-start zero-padding and unused/padding vocab slots (>= len(tokenizer))
@@ -89,12 +93,19 @@ def build_canonicalization_table(
       - 3..num_canonical-1: unique NFKC+lower+strip strings (and distinct special tokens)
 
     Returns:
-      (canon_table, num_canonical_ids)
+      (canon_table, num_canonical_ids) where canon_table is an int64 numpy array.
+
+    This function deliberately avoids importing torch at module level. The table
+    is built and cached as a plain ``.npy`` file; legacy ``.pt`` caches are read
+    via a lazy torch import only when no ``.npy`` cache exists yet.
     """
+    import numpy as np
+
     if tokenizer is None:
         tokenizer = load_qwen_tokenizer(tokenizer_name)
 
     cache_path: Optional[Path] = None
+    npy_cache_path: Optional[Path] = None
     if use_cache and cache_dir is not None:
         special_sig = sorted(set(getattr(tokenizer, "all_special_ids", []) or []))
         fn_sig = _canonicalize_fn_hash()
@@ -104,23 +115,50 @@ def build_canonicalization_table(
             f"len={len(tokenizer)}:sp={special_sig[:32]}",
         ]
         key = hashlib.sha256("|".join(fp_parts).encode("utf-8")).hexdigest()[:12]
-        cache_path = Path(cache_dir) / f"canon_table_{key}.pt"
-        if cache_path.exists():
+        npy_cache_path = Path(cache_dir) / f"canon_table_{key}.npy"
+        meta_path = Path(cache_dir) / f"canon_table_{key}.json"
+        cache_path = Path(cache_dir) / f"canon_table_{key}.pt"  # legacy torch cache
+        if npy_cache_path.exists() and meta_path.exists():
             try:
+                table = np.load(str(npy_cache_path), allow_pickle=False)
+                meta = json.loads(meta_path.read_text(encoding="utf-8"))
+                num_canon = int(meta["num_canonical"])
+                if (
+                    meta.get("version") == CANON_CACHE_VERSION
+                    and meta.get("fn_hash") == fn_sig
+                    and table.shape == (vocab_size,)
+                    and table.dtype == np.int64
+                    and num_canon >= 3
+                    and (vocab_size == 0 or int(table.max()) < num_canon)
+                ):
+                    return table, num_canon
+            except Exception as err:
+                warnings.warn(
+                    f"Ignoring corrupt canonicalization cache {npy_cache_path}: {err}",
+                    RuntimeWarning,
+                    stacklevel=2,
+                )
+        elif cache_path.exists():
+            # Legacy .pt cache: read once via lazy torch import, then migrate to .npy.
+            try:
+                import torch
+
                 payload = torch.load(cache_path, map_location="cpu", weights_only=True)
-                table = payload["table"]
+                table_t = payload["table"]
                 num_canon = int(payload["num_canonical"])
                 cached_ver = payload.get("version")
                 cached_fn = payload.get("fn_hash")
                 if (
                     cached_ver == CANON_CACHE_VERSION
                     and cached_fn == fn_sig
-                    and isinstance(table, torch.Tensor)
-                    and table.shape == (vocab_size,)
-                    and table.dtype == torch.int64
+                    and isinstance(table_t, torch.Tensor)
+                    and table_t.shape == (vocab_size,)
+                    and table_t.dtype == torch.int64
                     and num_canon >= 3
-                    and (vocab_size == 0 or int(table.max().item()) < num_canon)
+                    and (vocab_size == 0 or int(table_t.max().item()) < num_canon)
                 ):
+                    table = table_t.cpu().numpy().astype(np.int64)
+                    _write_npy_cache(npy_cache_path, meta_path, table, num_canon, fn_sig)
                     return table, num_canon
             except Exception as err:
                 warnings.warn(
@@ -139,7 +177,7 @@ def build_canonicalization_table(
         )
     tok_len = min(len(tokenizer), vocab_size)
 
-    table = torch.zeros(vocab_size, dtype=torch.int64)
+    table = np.zeros(vocab_size, dtype=np.int64)
     str_to_cid: dict[str, int] = {}
     next_cid = 3  # 0 = pad/unused, 1 = non-newline whitespace, 2 = newline whitespace
 
@@ -180,25 +218,46 @@ def build_canonicalization_table(
 
     num_canonical = next_cid
 
-    if cache_path is not None:
-        cache_path.parent.mkdir(parents=True, exist_ok=True)
-        tmp_path = cache_path.with_suffix(f".{os.getpid()}.{uuid.uuid4().hex[:8]}.tmp")
-        try:
-            torch.save(
-                {
-                    "table": table,
-                    "num_canonical": num_canonical,
-                    "version": CANON_CACHE_VERSION,
-                    "fn_hash": _canonicalize_fn_hash(),
-                },
-                tmp_path,
-            )
-            os.replace(tmp_path, cache_path)
-        finally:
-            if tmp_path.exists():
-                try:
-                    tmp_path.unlink()
-                except OSError:
-                    pass
+    if npy_cache_path is not None:
+        _write_npy_cache(npy_cache_path, meta_path, table, num_canonical, _canonicalize_fn_hash())
 
     return table, num_canonical
+
+
+def _write_npy_cache(
+    npy_path: Path,
+    meta_path: Path,
+    table: Any,
+    num_canonical: int,
+    fn_sig: str,
+) -> None:
+    """Atomically write the canon table as .npy + .json meta (no torch involved)."""
+    import numpy as np
+
+    npy_path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_npy = npy_path.with_suffix(f".{os.getpid()}.{uuid.uuid4().hex[:8]}.tmp")
+    tmp_meta = meta_path.with_suffix(f".{os.getpid()}.{uuid.uuid4().hex[:8]}.tmp")
+    try:
+        # np.save appends .npy if the filename lacks it; open a file handle to
+        # control the exact path.
+        with open(tmp_npy, "wb") as f:
+            np.save(f, table, allow_pickle=False)
+        tmp_meta.write_text(
+            json.dumps(
+                {
+                    "num_canonical": int(num_canonical),
+                    "version": CANON_CACHE_VERSION,
+                    "fn_hash": fn_sig,
+                }
+            ),
+            encoding="utf-8",
+        )
+        os.replace(tmp_npy, npy_path)
+        os.replace(tmp_meta, meta_path)
+    finally:
+        for p in (tmp_npy, tmp_meta):
+            if p.exists():
+                try:
+                    p.unlink()
+                except OSError:
+                    pass

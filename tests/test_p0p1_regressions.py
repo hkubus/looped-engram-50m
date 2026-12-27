@@ -11,6 +11,7 @@ from pathlib import Path
 from unittest import mock
 
 import pytest
+import numpy as np
 import torch
 
 import fused_ops
@@ -139,7 +140,8 @@ def test_canonicalization_cache_v2_and_consistent_key(tmp_path: Path):
             use_cache=True,
         )
 
-    cache_files = list(tmp_path.glob("canon_table_*.pt"))
+    # Cache is written torch-free as .npy + .json meta.
+    cache_files = list(tmp_path.glob("canon_table_*.npy"))
     assert len(cache_files) == 1
 
     # Passing tokenizer explicitly must hit the exact same cache file (no second file created).
@@ -150,11 +152,11 @@ def test_canonicalization_cache_v2_and_consistent_key(tmp_path: Path):
         cache_dir=tmp_path,
         use_cache=True,
     )
-    assert len(list(tmp_path.glob("canon_table_*.pt"))) == 1
+    assert len(list(tmp_path.glob("canon_table_*.npy"))) == 1
     assert n1 == n2
-    assert torch.equal(t1, t2)
+    np.testing.assert_array_equal(t1, t2)
     # Zero-width format char (\u200b, category Cf) maps to 1 in v2.
-    assert int(t1[3].item()) == 1
+    assert int(t1[3]) == 1
     assert ":v2" in inspect.getsource(tokenizer_utils.build_canonicalization_table)
 
 

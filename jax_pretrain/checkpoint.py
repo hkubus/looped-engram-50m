@@ -1290,3 +1290,57 @@ def cleanup_old_checkpoints(
         except OSError as err:
             print(f"[ckpt-rotate] warning: failed to delete {p.name}: {err}", flush=True)
     return deleted
+
+
+# ---------------------------------------------------------------------------
+# Isolated .pt export CLI (run as a subprocess so torch never enters the
+# JAX training process — torch/torch_xla conflicts with JAX on Kaggle TPU VMs)
+# ---------------------------------------------------------------------------
+
+
+def _export_pt_cli_main(argv: Optional[list[str]] = None) -> int:
+    """CLI: ``python -m jax_pretrain.checkpoint --export-pt-from <jax_ckpt.tar> --out <model.pt>``.
+
+    Loads a JAX checkpoint (``.tar`` or directory) and writes a PyTorch ``.pt``
+    export. Runs in its own process so ``import torch`` here never pollutes the
+    JAX training process.
+    """
+    import argparse
+
+    p = argparse.ArgumentParser(description="Export a JAX checkpoint to PyTorch .pt (isolated subprocess).")
+    p.add_argument("--export-pt-from", required=True, help="Path to JAX checkpoint (.tar or dir)")
+    p.add_argument("--out", required=True, help="Output .pt path")
+    p.add_argument("--unfused", action="store_true", help="Export unfused state dict")
+    p.add_argument("--dtype", default="fp32", choices=["fp32", "bf16"])
+    args = p.parse_args(argv)
+
+    from config import ModelConfig
+
+    data = load_jax_checkpoint(args.export_pt_from, load_opt_state=False)
+    cfg_dict = data.get("config")
+    if isinstance(cfg_dict, dict):
+        cfg = ModelConfig.from_dict(cfg_dict)
+    else:
+        cfg = cfg_dict
+    meta = data.get("meta") or {}
+    export_pytorch_checkpoint(
+        args.out,
+        data["params"],
+        cfg,
+        step=int(meta.get("step") or 0),
+        tokens_seen=int(meta.get("tokens_seen") or 0),
+        val_ppl=meta.get("val_ppl"),
+        best_val_ppl=meta.get("best_val_ppl"),
+        param_counts=meta.get("param_counts"),
+        canon_table=data.get("canon_table"),
+        unfused=args.unfused,
+        dtype=args.dtype,
+    )
+    print(f"[ckpt-export] wrote {args.out}", flush=True)
+    return 0
+
+
+if __name__ == "__main__":
+    import sys as _sys
+
+    _sys.exit(_export_pt_cli_main())

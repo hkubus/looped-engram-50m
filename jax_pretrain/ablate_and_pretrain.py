@@ -49,13 +49,15 @@ if str(_REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(_REPO_ROOT))
 
 from jax_pretrain import checkpoint as ckpt
+from jax_pretrain import plan as plan_mod
 
 DEFAULT_DATA_MANIFEST = "https://cp.hkub.us/le50m/manifest.json"
-DEFAULT_ABLATION_BACKUP_URL = "https://cp.hkub.us/le50m/kairo100m_v2_ablation"
-DEFAULT_STAGE1_BACKUP_URL = "https://cp.hkub.us/le50m/kairo100m_v2_stage1"
+DEFAULT_ABLATION_BACKUP_URL = "https://cp.hkub.us/le50m/kairo100m_v4_ablation"
+DEFAULT_STAGE1_BACKUP_URL = "https://cp.hkub.us/le50m/kairo100m_v4_stage1"
 
-CANDIDATE_VARIANTS = ("looped_engram_100m_v2b", "looped_engram_100m_v2c")
-TIE_BREAK_PREFERRED = "looped_engram_100m_v2b"
+# Default candidates: v4-Flagship. Overridden by kaggle_plan.json when present.
+CANDIDATE_VARIANTS = ("looped_engram_100m_v4",)
+TIE_BREAK_PREFERRED = "looped_engram_100m_v4"
 STAGE1_CKPT_NAMES = ("ckpt_latest_jax.tar", "ckpt_latest_jax.tar.gz", "ckpt_latest_jax.tgz")
 
 
@@ -239,11 +241,14 @@ def build_ablation_train_args(
     ablation_steps: int,
     backup_url: str,
     max_wall_mins: float,
+    plan_extra_args: Optional[list[str]] = None,
 ) -> list[str]:
     """Construct ``train_tpu.main`` argv for a Phase A ablation candidate.
 
     Uses constant/stable WSD LR (``--decay-frac 0.0``) so the winning checkpoint
     can continue straight into Stage 1 pretraining with zero wasted decay tokens.
+    ``plan_extra_args`` (from kaggle_plan.json phase_overrides.ablation) are
+    appended last so they override builder defaults via argparse last-wins.
     """
     argv = [
         "--config-variant", variant,
@@ -281,6 +286,8 @@ def build_ablation_train_args(
         argv += ["--canon-table-path", args.canon_table_path]
     if backup_url:
         argv += ["--backup-url", backup_url.rstrip("/") + "/" + variant]
+    if plan_extra_args:
+        argv += plan_extra_args
     return argv
 
 
@@ -292,8 +299,13 @@ def build_stage1_train_args(
     resume_target: str,
     backup_url: str,
     max_wall_mins: float,
+    plan_extra_args: Optional[list[str]] = None,
 ) -> list[str]:
-    """Construct ``train_tpu.main`` argv for Phase C Stage 1 continuation."""
+    """Construct ``train_tpu.main`` argv for Phase C Stage 1 continuation.
+
+    ``plan_extra_args`` (from kaggle_plan.json phase_overrides.stage1) are
+    appended last so they override builder defaults via argparse last-wins.
+    """
     argv = [
         "--config-variant", variant,
         "--out-dir", str(out_dir),
@@ -331,6 +343,8 @@ def build_stage1_train_args(
         argv += ["--canon-table-path", args.canon_table_path]
     if backup_url:
         argv += ["--backup-url", backup_url.rstrip("/")]
+    if plan_extra_args:
+        argv += plan_extra_args
     return argv
 
 
@@ -537,10 +551,27 @@ def run_ablate_and_pretrain(
     upload_fn: Callable[[Path, str], bool] = _upload_file_safe,
     check_existing_fn: Callable[..., Optional[dict[str, Any]]] = check_existing_stage1_state,
     t_start: Optional[float] = None,
+    plan: Optional[dict[str, Any]] = None,
 ) -> int:
-    """Run Phases A -> B -> C (or resume Phase C directly if already completed)."""
+    """Run Phases A -> B -> C (or resume Phase C directly if already completed).
+
+    ``plan`` overrides the on-disk kaggle_plan.json (used by tests to inject an
+    explicit plan without touching the repo file). When None, the plan is loaded
+    from ``jax_pretrain/kaggle_plan.json``.
+    """
     session_start = time.monotonic() if t_start is None else t_start
-    args = build_parser().parse_args(argv)
+
+    # Resolve the plan first so its scalar fields (backup URLs, token targets,
+    # wall budget) can be applied as overridable defaults: plan args are
+    # prepended to argv, and explicit CLI args (parsed later) win via argparse
+    # last-occurrence-wins.
+    if plan is None:
+        plan = plan_mod.load_plan()
+    plan_scalar_args = plan_mod.scalar_args_to_cli(
+        plan, fields=plan_mod.PLAN_ORCHESTRATOR_FIELDS
+    )
+    effective_argv = list(plan_scalar_args) + list(argv or [])
+    args = build_parser().parse_args(effective_argv)
 
     if train_fn is None:
         from jax_pretrain import train_tpu
@@ -552,6 +583,18 @@ def run_ablate_and_pretrain(
     stage1_dir = out_dir / "stage1"
     ablation_dir.mkdir(parents=True, exist_ok=True)
     stage1_dir.mkdir(parents=True, exist_ok=True)
+
+    # Candidate variants, tie-break, and per-phase extra args come from the
+    # already-loaded plan (see top of function).
+    candidate_variants = plan_mod.resolve_candidates(plan, CANDIDATE_VARIANTS)
+    tie_break = str(plan.get("tie_break_preferred") or TIE_BREAK_PREFERRED)
+    plan_ablation_extra = plan_mod.extra_args_to_cli(plan, phase="ablation")
+    plan_stage1_extra = plan_mod.extra_args_to_cli(plan, phase="stage1")
+    if plan:
+        print(
+            f"[ablate] plan loaded: candidates={candidate_variants} tie_break={tie_break}",
+            flush=True,
+        )
 
     tokens_per_step = args.batch_size * args.seq_len * args.grad_accum
     if args.ablation_steps > 0:
@@ -596,6 +639,7 @@ def run_ablate_and_pretrain(
             resume_target=resume_target,
             backup_url=args.stage1_backup_url,
             max_wall_mins=rem_mins,
+            plan_extra_args=plan_stage1_extra,
         )
         print(
             f"[ablate] Phase C resume: arch={chosen_arch} remaining={rem_mins:.1f}m",
@@ -603,9 +647,9 @@ def run_ablate_and_pretrain(
         )
         return int(train_fn(s1_argv))
 
-    # --- Phase A: Ablation (v2b vs v2c back-to-back) ---
+    # --- Phase A: Ablation (candidates back-to-back) ---
     candidates: list[dict[str, Any]] = []
-    for variant in CANDIDATE_VARIANTS:
+    for variant in candidate_variants:
         rem_mins = remaining_wall_minutes(session_start, args.max_wall_minutes)
         phase_budget = compute_phase_wall_budget(
             rem_mins, reserve_mins=args.ablation_safety_minutes, min_budget_mins=1.0
@@ -638,6 +682,7 @@ def run_ablate_and_pretrain(
             ablation_steps=ablation_steps,
             backup_url=args.ablation_backup_url,
             max_wall_mins=phase_budget,
+            plan_extra_args=plan_ablation_extra,
         )
         print(
             f"[ablate] Phase A start: {variant} steps={ablation_steps} "
@@ -662,7 +707,7 @@ def run_ablate_and_pretrain(
             )
 
     # --- Phase B: Auto-pick winner ---
-    winner = select_winner(candidates)
+    winner = select_winner(candidates, preferred_tie_break=tie_break)
     chosen_arch = winner["chosen_arch"]
     print(
         f"[ablate] Phase B winner: {chosen_arch} "
@@ -700,7 +745,7 @@ def run_ablate_and_pretrain(
 
     # Free disk from losing ablation checkpoint (keeps metrics.jsonl).
     if not args.skip_existing_cleanup:
-        for variant in CANDIDATE_VARIANTS:
+        for variant in candidate_variants:
             if variant == chosen_arch:
                 continue
             loser_dir = ablation_dir / variant
@@ -730,6 +775,7 @@ def run_ablate_and_pretrain(
         resume_target=str(staged_ckpt),
         backup_url=args.stage1_backup_url,
         max_wall_mins=rem_mins,
+        plan_extra_args=plan_stage1_extra,
     )
     print(
         f"[ablate] Phase C start: arch={chosen_arch} resuming={staged_ckpt} "
