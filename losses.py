@@ -551,8 +551,6 @@ def chunked_quad_rbf_cross_entropy(
         raise ValueError(
             f"Batch size mismatch: targets.shape[0]={t.shape[0]} vs h.shape[0]={h.shape[0]}"
         )
-    if weight_h2 is None:
-        weight_h2 = quad_rbf_weight_h2(weight, q.dtype)
     if c_det is None:
         c_det = torch.zeros((), dtype=torch.float32, device=h.device) + 0.05
     elif not isinstance(c_det, torch.Tensor):
@@ -565,6 +563,9 @@ def chunked_quad_rbf_cross_entropy(
 
         if h.is_cuda and not has_triton_ce():
             raise RuntimeError("ce_backend='triton' requires triton on CUDA")
+        # Pass weight_h2 through (possibly None): the fused Triton path rebuilds w2
+        # on the fly from the streamed W tiles + the tiny [D] w2_mean vector, so no
+        # [V, D] tensor or autograd graph is materialized.
         return triton_quad_rbf_cross_entropy(
             h, q, weight, t,
             weight_h2=weight_h2, c_det=c_det,
@@ -590,6 +591,9 @@ def chunked_quad_rbf_cross_entropy(
             f"Unknown quad CE backend {backend!r}. Expected auto|triton|chunked."
         )
 
+    # Chunked path needs the materialized [V, D] w2 tensor.
+    if weight_h2 is None:
+        weight_h2 = quad_rbf_weight_h2(weight, q.dtype)
     cs = int(chunk_size) if chunk_size > 0 else max(1, h.shape[0])
     return _ChunkedQuadRBFCEFunction.apply(
         h, q, weight, weight_h2, c_det, t, cs, int(ignore_index), bias, z_w, bool(h2_from_weight)
@@ -926,8 +930,6 @@ def dual_quad_rbf_cross_entropy(
     h_b = hidden_emb_b.reshape(-1, hidden_emb_b.shape[-1])
     q_b = quad_emb_b.reshape(-1, quad_emb_b.shape[-1])
     t = targets.reshape(-1)
-    if weight_h2 is None:
-        weight_h2 = quad_rbf_weight_h2(weight, q_a.dtype)
     if c_det is None:
         c_det = torch.zeros((), dtype=torch.float32, device=h_a.device) + 0.05
     elif not isinstance(c_det, torch.Tensor):
@@ -963,6 +965,9 @@ def dual_quad_rbf_cross_entropy(
         raise ValueError(
             f"Unknown quad CE backend {backend!r}. Expected auto|triton|chunked."
         )
+    # Chunked fallback needs the materialized [V, D] w2 tensor.
+    if weight_h2 is None:
+        weight_h2 = quad_rbf_weight_h2(weight, q_a.dtype)
     loss_a = chunked_quad_rbf_cross_entropy(
         h_a, q_a, weight, t,
         weight_h2=weight_h2, c_det=c_det,
@@ -1417,10 +1422,13 @@ def chunked_topk_kd_loss(
         else None
     )
 
-    # Quad-RBF path: when quad_emb and c_det are provided, route to the
-    # checkpointed chunked implementation so autograd handles dq and the dw chain
-    # rule through w2 = f(w) naturally. The Triton KD kernel does not yet support
-    # the quad term, so we always use the chunked path here.
+    # Quad-RBF path: when quad_emb and c_det are provided, the student logits include
+    # the Signed Hermite-2 Quad-RBF term c_det * <q, w2_v>. On CUDA with Triton the
+    # fused L2-streaming KD kernel handles the quad term on the fly (w2 rebuilt from
+    # the streamed W tiles + the tiny [D] w2_mean vector, DW2 chain rule fused
+    # in-kernel), so no [chunk, V] fp32 logits and no [V, D] weight_h2 are
+    # materialized. Otherwise fall back to the checkpointed chunked path, where
+    # autograd handles dq and the dw chain rule through w2 = f(w) naturally.
     use_quad = quad_emb is not None and c_det is not None
     if use_quad:
         q = quad_emb.reshape(-1, quad_emb.shape[-1])
@@ -1430,9 +1438,6 @@ def chunked_topk_kd_loss(
             )
         if not isinstance(c_det, torch.Tensor):
             c_det = torch.tensor(float(c_det), dtype=torch.float32, device=x.device)
-        # Compute w2 differentiably from weight so the chain rule flows through autograd.
-        if weight_h2 is None:
-            weight_h2 = quad_rbf_weight_h2(weight, q.dtype)
 
     N = x.shape[0]
     if N == 0:
@@ -1441,7 +1446,42 @@ def chunked_topk_kd_loss(
     if chunk_size <= 0:
         chunk_size = N
 
+    if use_quad and not t_logits.requires_grad:
+        # Fused Triton KD path with on-the-fly w2 (weight_h2 stays None; the kernel
+        # computes the [D] w2_mean itself). Explicit backend="chunked" still forces
+        # the checkpointed fallback below.
+        if mode == "triton" and not should_use_triton_kd(x, weight, bias=bias):
+            raise RuntimeError(
+                "kd backend='triton' requires triton on CUDA with NO_FUSED_OPS!=1 and D <= 256 "
+                "(and matching CUDA bias shape if provided)"
+            )
+        if mode == "triton" or (mode == "auto" and should_use_triton_kd(x, weight, bias=bias)):
+            kl_mean, ce_mean = _TritonTopKKDFunction.apply(
+                x,
+                weight,
+                idx,
+                t_logits,
+                t,
+                km,
+                t_logz,
+                float(temperature),
+                float(alpha),
+                int(ignore_index),
+                bool(tail_bucket),
+                str(kl_mode),
+                float(skew_alpha),
+                bias,
+                q,
+                c_det,
+            )
+            total = alpha * kl_mean + (1.0 - alpha) * ce_mean
+            return total, kl_mean, ce_mean
+
     if use_quad:
+        # Checkpointed chunked fallback with quad logits; materialize w2
+        # differentiably so the chain rule flows through autograd.
+        if weight_h2 is None:
+            weight_h2 = quad_rbf_weight_h2(weight, q.dtype)
         # Checkpointed chunked path with quad logits (memory-efficient backward).
         if t is not None:
             V = weight.shape[0]

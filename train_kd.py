@@ -977,6 +977,11 @@ def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
         action="store_true",
         help="Use row-sparse AdamW for Engram embedding tables (when supported by build_optimizer)",
     )
+    p.add_argument(
+        "--engram-lazy-lion",
+        action="store_true",
+        help="Use zero-sync BF16 Row-Sparse Lazy Lion for engram_table.* (matching train.py)",
+    )
     p.add_argument("--grad-clip", type=float, default=1.0)
     p.add_argument(
         "--check-finite-grads",
@@ -1392,6 +1397,8 @@ def train_kd(
     )
     if "engram_sparse_adamw" in inspect.signature(build_optimizer).parameters:
         opt_kwargs["engram_sparse_adamw"] = bool(getattr(args, "engram_sparse_adamw", False))
+    if "engram_lazy_lion" in inspect.signature(build_optimizer).parameters:
+        opt_kwargs["engram_lazy_lion"] = bool(getattr(args, "engram_lazy_lion", False))
     optimizer = build_optimizer(student, **opt_kwargs)
 
     start_step = 0
@@ -1785,14 +1792,18 @@ def train_kd(
                         h_exits = [out.final_hidden]
                         q_exits = [out.final_quad_hidden] if out.final_quad_hidden is not None else None
 
-                    # Quad-RBF head: pass quad embeddings + shared w2/c_det to the KD loss
-                    # so the student logits include c_det * <q, w_v^2 - mean(w^2)>.
+                    # Quad-RBF head: pass quad embeddings + c_det to the KD loss so
+                    # the student logits include c_det * <q, w_v^2 - mean(w^2)>.
+                    # weight_h2 stays None: the fused Triton KD path rebuilds w2 on
+                    # the fly from the streamed W tiles + the tiny [D] w2_mean vector
+                    # (no [V, D] materialization or autograd graph); the chunked
+                    # fallback materializes it inside chunked_topk_kd_loss.
                     student_quad_w2 = None
                     student_quad_c = None
                     if q_exits is not None and len(q_exits) == len(h_exits):
                         student_quad_c = getattr(raw_student, "quad_c_det", None)
-                        if student_quad_c is not None:
-                            student_quad_w2 = raw_student._quad_weight_h2(h_exits[0].dtype)
+                        if student_quad_c is None:
+                            q_exits = None
                     else:
                         q_exits = None
 
@@ -1809,7 +1820,16 @@ def train_kd(
                     step_kl = torch.zeros((), dtype=torch.float32, device=device)
                     step_ce = torch.zeros((), dtype=torch.float32, device=device)
                     final_ce_for_margin: Optional[torch.Tensor] = None
-                    for idx_e, (h_emb_r, q_emb_r, w_r) in enumerate(zip(exits_to_use, q_to_use, weights)):
+                    # Skip exits whose weight is exactly 0 (e.g. r_min_sup>0 zeroes the
+                    # first r_min_sup exit weights): their loss contributes nothing and
+                    # 0 * NaN/Inf would poison the accumulated total.
+                    active_exits = [
+                        i for i, w in enumerate(weights) if float(w) != 0.0
+                    ] or list(range(len(weights)))
+                    for idx_e in active_exits:
+                        h_emb_r = exits_to_use[idx_e]
+                        q_emb_r = q_to_use[idx_e]
+                        w_r = weights[idx_e]
                         tot_r, kl_r, ce_r = chunked_topk_kd_loss(
                             h_emb_r,
                             raw_student.tok_emb.weight,

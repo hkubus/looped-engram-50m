@@ -845,8 +845,8 @@ class OfflineLogitShardDataset:
     `return_logz=True`:
       - `input_ids`     : (B, T) int64
       - `target_ids`    : (B, T) int64
-      - `topk_ids`      : (B, T_logits, K) int64
-      - `topk_logprobs` : (B, T_logits, K) float32
+      - `topk_ids`      : (B, T_logits, K) int32 (native shard dtype; cast to long on GPU)
+      - `topk_logprobs` : (B, T_logits, K) float16 (native shard dtype; cast to float on GPU)
       - `kl_mask`       : (B, T) bool  (True on positions with teacher logits and target != ignore_index)
       - `teacher_logz`  : Optional (B, T_logits) float32 (only when `return_logz=True`; `None` if shard lacks logZ)
 
@@ -1090,8 +1090,10 @@ class OfflineLogitShardDataset:
                     (
                         torch.empty((B, T), dtype=torch.int64, pin_memory=True),
                         torch.empty((B, T), dtype=torch.int64, pin_memory=True),
-                        torch.empty((B, T_logits, K), dtype=torch.int64, pin_memory=True),
-                        torch.empty((B, T_logits, K), dtype=torch.float32, pin_memory=True),
+                        # topk_ids stay int32 and topk_logprobs fp16 (the native shard
+                        # dtypes) to cut H2D PCIe traffic ~2.7x; consumers cast on GPU.
+                        torch.empty((B, T_logits, K), dtype=torch.int32, pin_memory=True),
+                        torch.empty((B, T_logits, K), dtype=torch.float16, pin_memory=True),
                         torch.empty((B, T), dtype=torch.bool, pin_memory=True),
                         (
                             torch.empty((B, T_logits), dtype=torch.float32, pin_memory=True)
@@ -1133,12 +1135,12 @@ class OfflineLogitShardDataset:
         x_out = np.empty((B, T), dtype=np.int64)
         y_out = np.empty((B, T), dtype=np.int64)
         if full_overwrite:
-            ids_out = np.empty((B, T_logits, K), dtype=np.int64)
-            lp_out = np.empty((B, T_logits, K), dtype=np.float32)
+            ids_out = np.empty((B, T_logits, K), dtype=np.int32)
+            lp_out = np.empty((B, T_logits, K), dtype=np.float16)
             logz_out = np.empty((B, T_logits), dtype=np.float32) if alloc_logz else None
         else:
-            ids_out = np.zeros((B, T_logits, K), dtype=np.int64)
-            lp_out = np.zeros((B, T_logits, K), dtype=np.float32)
+            ids_out = np.zeros((B, T_logits, K), dtype=np.int32)
+            lp_out = np.zeros((B, T_logits, K), dtype=np.float16)
             logz_out = np.zeros((B, T_logits), dtype=np.float32) if alloc_logz else None
         mask_out = np.empty((B, T), dtype=np.bool_) if self.stride == 1 else np.zeros((B, T), dtype=np.bool_)
         return (

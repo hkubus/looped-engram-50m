@@ -839,3 +839,246 @@ def test_model_quad_dual_exit_torch_compile():
     diff = (model.tok_emb.weight.grad - ref).abs().max().item()
     scale = ref.abs().max().item() + 1e-6
     assert diff / max(scale, 1e-6) < 1e-3, f"compiled tok_emb grad rel diff {diff / max(scale, 1e-6)}"
+
+
+# ---------------------------------------------------------------------------
+# Step 2A regression tests: analytic colsum identity, cast-parity w2_mean,
+# weight_h2=None path, non-clobber guard semantics, SMEM estimator gates.
+# ---------------------------------------------------------------------------
+
+
+def _ref_quad_ce_full(h, q, w, c_det, t, bias=None, z_loss_weight=0.0, ignore_index=-100):
+    """Reference quad CE that also returns per-token lse and the valid mask."""
+    w2 = quad_rbf_weight_h2(w, q.dtype)
+    logits = F.linear(h, w, bias).float() + c_det.float() * F.linear(q, w2).float()
+    valid = (t != ignore_index) & (t >= 0) & (t < w.shape[0])
+    lse = torch.logsumexp(logits, dim=-1)
+    loss = F.cross_entropy(logits, t, ignore_index=ignore_index, reduction="mean")
+    if z_loss_weight > 0.0:
+        loss = loss + z_loss_weight * ((lse * lse) * valid.float()).sum() / valid.float().sum().clamp(min=1.0)
+    return loss, logits, lse, valid
+
+
+@pytest.mark.parametrize("z_w", [0.0, 1e-4, 0.01])
+def test_analytic_colsum_identity_vs_autograd(z_w):
+    """colsum[d] = sum_v g_w2[v, d] must equal the analytic form
+
+        scale * c_det * 2*z_w*ln2 * sum_{n valid} lse_2[n] * q[n, d]
+
+    (sum_v p[n, v] == 1 for valid n). At z_w == 0 the true colsum is fp noise only
+    and the analytic form is exactly 0; at z_w > 0 it must match autograd.
+    """
+    h, q, w, c, t, b = _make_inputs(V=101, D=16, N=137, seed=5, with_bias=False)
+    h = h.detach().requires_grad_(True)
+    q = q.detach().requires_grad_(True)
+    w = w.detach().requires_grad_(True)
+    c = c.detach().requires_grad_(True)
+
+    # g_w2 via a graph where w2 is a leaf.
+    w2_leaf = quad_rbf_weight_h2(w.detach(), torch.float32).requires_grad_(True)
+    logits = F.linear(h.detach(), w.detach()).float() + c.detach() * F.linear(q.detach(), w2_leaf).float()
+    valid = (t != -100) & (t >= 0) & (t < w.shape[0])
+    lse = torch.logsumexp(logits, dim=-1)
+    loss = F.cross_entropy(logits, t, ignore_index=-100, reduction="mean")
+    if z_w > 0.0:
+        loss = loss + z_w * ((lse * lse) * valid.float()).sum() / valid.float().sum().clamp(min=1.0)
+    g_w2 = torch.autograd.grad(loss, w2_leaf)[0]
+    colsum_autograd = g_w2.sum(dim=0)
+
+    denom = valid.float().sum().clamp(min=1.0)
+    scale = 1.0 / denom  # grad_output == 1 for the mean loss
+    ln2 = 0.6931471805599453
+    lse_2 = lse.detach() / ln2
+    lse_m = torch.where(valid, lse_2, torch.zeros_like(lse_2))
+    colsum_analytic = (
+        scale * c.detach() * (2.0 * z_w * ln2) * (q.detach() * lse_m.unsqueeze(-1)).sum(dim=0)
+    )
+
+    diff = (colsum_autograd - colsum_analytic).abs().max().item()
+    mag = colsum_autograd.abs().max().item()
+    if z_w == 0.0:
+        # analytically exactly 0; autograd shows only fp cancellation noise
+        assert colsum_analytic.abs().max().item() == 0.0
+        assert mag < 1e-6, f"z_w=0 colsum should be fp noise, got {mag}"
+    else:
+        assert diff < 1e-6 * max(1.0, mag), f"colsum identity diff {diff} (mag {mag})"
+
+
+@pytest.mark.parametrize("cast_dtype", [torch.bfloat16, torch.float16])
+def test_w2_mean_fp32_master_cast_parity(cast_dtype):
+    """With an fp32 master weight cast to bf16/fp16, _quad_w2_mean must be computed
+    from the CAST weight (the same precision the kernels square in registers), so the
+    on-the-fly w2 tiles are internally consistent (zero column mean up to cast
+    rounding) instead of carrying a systematic mean_master - mean_cast offset.
+    """
+    from triton_ce import _quad_w2_mean
+
+    g = torch.Generator().manual_seed(9)
+    w_master = torch.randn(513, 32, generator=g, dtype=torch.float32)
+    mm_dtype = cast_dtype
+    w_mm = w_master.to(mm_dtype)
+
+    mean = _quad_w2_mean(w_master, mm_dtype, w_master.device)
+    # must equal the mean of the CAST weight's squares, exactly
+    expected = (w_mm.float() * w_mm.float()).mean(dim=0)
+    assert torch.equal(mean, expected), "w2_mean must be computed from the cast weight"
+
+    # internal consistency: rebuilt w2 tiles have ~zero column mean
+    rebuilt = (w_mm.float() * w_mm.float() - mean.unsqueeze(0)).to(mm_dtype)
+    col_mean = rebuilt.float().mean(dim=0).abs().max().item()
+    # bf16/fp16 rounding of w^2 gives per-element error ~1e-3 relative; the column
+    # mean of the rounding noise averages down over V=513 rows.
+    assert col_mean < 5e-3, f"rebuilt w2 column mean {col_mean} too large (systematic offset)"
+
+    # the old (buggy) behavior computed the mean from the fp32 master; verify the
+    # two actually differ for this input so the test is meaningful
+    mean_master = (w_master * w_master).mean(dim=0)
+    assert not torch.allclose(mean, mean_master, atol=0.0, rtol=0.0) or torch.equal(
+        w_master, w_mm.float()
+    ), "test input does not distinguish master vs cast means"
+
+
+@pytest.mark.parametrize("z_loss_weight", [0.0, 0.01])
+def test_triton_quad_ce_weight_h2_none_path(z_loss_weight):
+    """weight_h2=None must not materialize a [V, D] tensor in the entry point and must
+    match the materialized reference (loss + all grads) on the CPU fallback path.
+    """
+    h, q, w, c, t, b = _make_inputs(V=257, D=32, N=165, seed=13, dtype=torch.float32)
+    ref = _ref_quad_ce(h, q, w, c, t, bias=b, z_loss_weight=z_loss_weight)
+    ref.backward()
+    refs = (h.grad.clone(), q.grad.clone(), w.grad.clone(), c.grad.clone(), b.grad.clone())
+
+    _zero_grads(h, q, w, c, b)
+    loss = triton_quad_rbf_cross_entropy(
+        h, q, w, t, weight_h2=None, c_det=c, bias=b, z_loss_weight=z_loss_weight
+    )
+    loss.backward()
+
+    assert torch.allclose(loss, ref.detach(), atol=1e-5), f"loss diff {(loss - ref).abs().item()}"
+    for name, got, exp in zip(("dh", "dq", "dw", "dc", "db"), (h.grad, q.grad, w.grad, c.grad, b.grad), refs):
+        assert got is not None, f"{name} grad is None"
+        diff = (got - exp).abs().max().item()
+        assert diff < 1e-4, f"{name} max diff {diff}"
+
+
+def test_dual_quad_ce_weight_h2_none_path():
+    """Dual-exit entry with weight_h2=None matches two single-exit calls."""
+    from triton_ce import triton_quad_rbf_dual_cross_entropy
+
+    g = torch.Generator().manual_seed(17)
+    N, V, D = 33, 129, 16
+    ha = torch.randn(N, D, generator=g, requires_grad=True)
+    qa = torch.randn(N, D, generator=g, requires_grad=True)
+    hb = torch.randn(N, D, generator=g, requires_grad=True)
+    qb = torch.randn(N, D, generator=g, requires_grad=True)
+    w = torch.randn(V, D, generator=g, requires_grad=True)
+    c = torch.tensor(0.05, requires_grad=True)
+    t = torch.randint(0, V, (N,), generator=g)
+    t[0] = -100
+
+    la, lb = triton_quad_rbf_dual_cross_entropy(ha, qa, hb, qb, w, t, weight_h2=None, c_det=c)
+    (la + lb).backward()
+    grads = (ha.grad.clone(), qa.grad.clone(), hb.grad.clone(), qb.grad.clone(), w.grad.clone(), c.grad.clone())
+
+    for tensor in (ha, qa, hb, qb, w, c):
+        tensor.grad = None
+    la2 = triton_quad_rbf_cross_entropy(ha, qa, w, t, weight_h2=None, c_det=c)
+    lb2 = triton_quad_rbf_cross_entropy(hb, qb, w, t, weight_h2=None, c_det=c)
+    (la2 + lb2).backward()
+
+    assert torch.allclose(la, la2, atol=1e-5) and torch.allclose(lb, lb2, atol=1e-5)
+    for name, got, exp in zip(
+        ("dha", "dqa", "dhb", "dqb", "dw", "dc"),
+        (ha.grad, qa.grad, hb.grad, qb.grad, w.grad, c.grad),
+        grads,
+    ):
+        assert got is not None, f"{name} grad is None"
+        diff = (got - exp).abs().max().item()
+        assert diff < 1e-4, f"{name} max diff {diff}"
+
+
+def test_dual_quad_ce_partial_grads_no_clobber():
+    """When only some inputs require grad (needs_dh_a=False, needs_dq_a=True, ...),
+    the backward must not clobber the frozen inputs' storage and must produce the
+    same grads as the all-grad run. On CPU this exercises the reference fallback and
+    the autograd wrapper's needs_* plumbing; the Triton dx kernel guards
+    (NEEDS_DHA/DQA/DHB/DQB) mirror the same contract on CUDA.
+    """
+    from triton_ce import triton_quad_rbf_dual_cross_entropy
+
+    g = torch.Generator().manual_seed(19)
+    N, V, D = 21, 97, 16
+    ha = torch.randn(N, D, generator=g)
+    qa = torch.randn(N, D, generator=g)
+    hb = torch.randn(N, D, generator=g)
+    qb = torch.randn(N, D, generator=g)
+    w = torch.randn(V, D, generator=g)
+    c = torch.tensor(0.05)
+    t = torch.randint(0, V, (N,), generator=g)
+
+    # full-grad reference
+    ha1, qa1, hb1, qb1, w1, c1 = (x.clone().requires_grad_(True) for x in (ha, qa, hb, qb, w, c))
+    la, lb = triton_quad_rbf_dual_cross_entropy(ha1, qa1, hb1, qb1, w1, t, c_det=c1)
+    (la + lb).backward()
+    ref = (qa1.grad.clone(), qb1.grad.clone(), w1.grad.clone())
+
+    # partial: only q_a, q_b, w require grad (needs_dh_a=needs_dh_b=False)
+    ha2 = ha.clone()  # frozen
+    qa2 = qa.clone().requires_grad_(True)
+    hb2 = hb.clone()  # frozen
+    qb2 = qb.clone().requires_grad_(True)
+    w2 = w.clone().requires_grad_(True)
+    ha2_snapshot = ha2.clone()
+    hb2_snapshot = hb2.clone()
+    la, lb = triton_quad_rbf_dual_cross_entropy(ha2, qa2, hb2, qb2, w2, t, c_det=c)
+    (la + lb).backward()
+
+    assert torch.equal(ha2, ha2_snapshot), "frozen h_a storage was clobbered"
+    assert torch.equal(hb2, hb2_snapshot), "frozen h_b storage was clobbered"
+    assert ha2.grad is None and hb2.grad is None
+    for name, got, exp in zip(("dqa", "dqb", "dw"), (qa2.grad, qb2.grad, w2.grad), ref):
+        assert got is not None, f"{name} grad is None"
+        diff = (got - exp).abs().max().item()
+        assert diff < 1e-4, f"{name} max diff {diff}"
+
+
+def test_smem_estimator_dual_quad_dw_counts_four_streams():
+    """The sm_120 SMEM estimator must count FOUR streamed [BLOCK_N, D] tiles for the
+    dual quad dw kernel (ha, qa, hb, qb), so configs over 101,376 B are pruned.
+    """
+    from triton_ce import _estimate_ce_smem_bytes, _SM120_MAX_SMEM_BYTES
+
+    d_pad, elem = 64, 2
+    # dual quad dw: static BLOCK_V rows + 4*BLOCK_N stream rows per stage
+    est = _estimate_ce_smem_bytes(128, 64, d_pad, 2, elem, is_dw=True, is_dual=True, is_quad=True)
+    expected = (64 + 4 * 128 * 2) * d_pad * elem
+    assert est == expected, f"dual quad dw estimate {est} != {expected}"
+
+    # a config that fits under the old 2-stream accounting must now exceed the cap
+    big = _estimate_ce_smem_bytes(256, 256, d_pad, 4, elem, is_dw=True, is_dual=True, is_quad=True)
+    assert big > _SM120_MAX_SMEM_BYTES, "large dual quad dw config must exceed the sm_120 cap"
+
+    # single-exit quad dw counts 2 streams (h, q); linear dual dw counts 2 (ha, hb)
+    single_quad = _estimate_ce_smem_bytes(128, 64, d_pad, 2, elem, is_dw=True, is_dual=False, is_quad=True)
+    assert single_quad == (64 + 2 * 128 * 2) * d_pad * elem
+    dual_linear = _estimate_ce_smem_bytes(128, 64, d_pad, 2, elem, is_dw=True, is_dual=True, is_quad=False)
+    assert dual_linear == (64 + 2 * 128 * 2) * d_pad * elem
+
+
+def test_even_divisible_gate_matches_config_tiles():
+    """EVEN_V/EVEN_N must be true exactly when the size is divisible by every tile
+    value in the kernel's autotune config list (not the old hardcoded % 256).
+    """
+    from triton_ce import _even_divisible
+
+    tiles = [16, 32, 64, 128, 256]
+    assert _even_divisible(256, tiles)
+    assert _even_divisible(512, tiles)
+    assert _even_divisible(96, [16, 32]) and not _even_divisible(96, tiles)
+    # the old gate said True for 768 (% 256 == 0) but 768 % 256 == 0 while a
+    # hypothetical 320-tile config would break; with real tiles 768 is fine, but
+    # 256*3=768 is divisible by all real tiles, so use a case the old gate got wrong:
+    # V=384: old gate False (384 % 256 != 0) though 384 is divisible by 16/32/64/128.
+    assert _even_divisible(384, [16, 32, 64, 128]) and not _even_divisible(384, tiles)
+    assert not _even_divisible(100, tiles)
+    assert _even_divisible(0, tiles)  # degenerate but harmless (N==0 early-returns)
