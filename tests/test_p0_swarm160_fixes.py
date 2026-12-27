@@ -893,23 +893,29 @@ def test_p0_11_merge_wise_ft_max_trained_loops_and_dim_guard(tmp_path: Path):
 
 
 # ---------------------------------------------------------------------------
-# P0-12: fused_add_rms_norm Non-Pow2 Tiling Config & CUDA Parity
+# P0-12: fused_add_rms_norm Tiling Config & CUDA Parity
 # ---------------------------------------------------------------------------
 
 
-def test_p0_12_fused_add_rms_norm_config_zero_idle_lanes():
-    for D in (576, 768):
+def test_p0_12_fused_add_rms_norm_config_single_pass_up_to_1024():
+    # Policy (step 2b spec 3a): D <= 1024 (incl. non-pow2 576/768) uses
+    # SINGLE_PASS with BLOCK_D=1024, num_warps=4 so rows and dw_acc stay in
+    # registers; halving HBM reads on this bandwidth-bound norm beats the
+    # masked idle lanes. Larger D falls back to multi-pass divisor tiles.
+    for D in (512, 576, 768, 1024):
+        single_pass, block_d, num_warps = _select_add_rms_norm_config(D)
+        assert single_pass is True, f"D={D} must be single-pass"
+        assert block_d == 1024, f"D={D} block_d={block_d}, expected 1024"
+        assert num_warps == 4, f"D={D} num_warps={num_warps}, expected 4"
+    for D in (1088, 1152, 1280, 1536, 2048):
         single_pass, block_d, _ = _select_add_rms_norm_config(D)
-        assert single_pass is False
+        assert single_pass is False, f"D={D} must be multi-pass"
         assert D % block_d == 0, f"D={D} not cleanly divisible by block_d={block_d}"
-    assert _select_add_rms_norm_config(768)[1] == 256
-    assert _select_add_rms_norm_config(512)[0] is True
-    assert _select_add_rms_norm_config(1024)[0] is True
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
 @pytest.mark.parametrize("D", [576, 768])
-def test_p0_12_fused_add_rms_norm_cuda_multipass_parity(D: int):
+def test_p0_12_fused_add_rms_norm_cuda_parity(D: int):
     torch.manual_seed(112 + D)
     dev = torch.device("cuda")
     x = torch.randn(4, 17, D, device=dev, dtype=torch.float32, requires_grad=True)
