@@ -39,7 +39,7 @@ from logit_shards import (
     discover_logit_shards,
     read_logit_shard_header,
 )
-from losses import chunked_linear_cross_entropy, chunked_topk_kd_loss
+from losses import chunked_linear_cross_entropy, chunked_topk_kd_loss, chunked_topk_kd_loss_multi
 from model import build_model, count_parameters, resolve_loop_range
 from optim import build_optimizer, load_optimizer_state_compat
 from tokenizer_utils import load_qwen_tokenizer
@@ -1822,16 +1822,25 @@ def train_kd(
                     final_ce_for_margin: Optional[torch.Tensor] = None
                     # Skip exits whose weight is exactly 0 (e.g. r_min_sup>0 zeroes the
                     # first r_min_sup exit weights): their loss contributes nothing and
-                    # 0 * NaN/Inf would poison the accumulated total.
+                    # 0 * NaN/Inf would poison the accumulated total. `weights` are
+                    # Python floats from `_get_exit_weights`, so `float(w)` here is a
+                    # host-side comparison with NO device->host sync.
                     active_exits = [
                         i for i, w in enumerate(weights) if float(w) != 0.0
                     ] or list(range(len(weights)))
-                    for idx_e in active_exits:
-                        h_emb_r = exits_to_use[idx_e]
-                        q_emb_r = q_to_use[idx_e]
-                        w_r = weights[idx_e]
-                        tot_r, kl_r, ce_r = chunked_topk_kd_loss(
-                            h_emb_r,
+                    if len(active_exits) > 1:
+                        # Pass 2: batch all active exits through the multi-exit KD entry
+                        # point (shared host-side prep; on CUDA+Triton the fused
+                        # L2-streaming kernels launch once per exit with W streamed
+                        # through L2 per pass). Numerically identical to the per-exit
+                        # loop below.
+                        h_stack = torch.stack([exits_to_use[i] for i in active_exits])
+                        if q_exits is not None and all(q_to_use[i] is not None for i in active_exits):
+                            q_stack = torch.stack([q_to_use[i] for i in active_exits])
+                        else:
+                            q_stack = None
+                        tot_all, kl_all, ce_all = chunked_topk_kd_loss_multi(
+                            h_stack,
                             raw_student.tok_emb.weight,
                             topk_idx,
                             topk_logits,
@@ -1846,25 +1855,68 @@ def train_kd(
                             skew_alpha=skew_alpha,
                             backend=kd_backend,
                             bias=student_vocab_bias,
-                            quad_emb=q_emb_r,
+                            quad_embs=q_stack,
                             weight_h2=student_quad_w2,
                             c_det=student_quad_c,
                         )
-                        if idx_e == len(exits_to_use) - 1:
-                            final_ce_for_margin = ce_r
-                        if use_token_weighted_accum and offline_logits_mode:
-                            exit_scaled = w_r * (
-                                step_alpha * kl_r * mb_kl_w + (1.0 - step_alpha) * ce_r * mb_ce_w
+                        for pos, idx_e in enumerate(active_exits):
+                            w_r = weights[idx_e]
+                            tot_r, kl_r, ce_r = tot_all[pos], kl_all[pos], ce_all[pos]
+                            if idx_e == len(exits_to_use) - 1:
+                                final_ce_for_margin = ce_r
+                            if use_token_weighted_accum and offline_logits_mode:
+                                exit_scaled = w_r * (
+                                    step_alpha * kl_r * mb_kl_w + (1.0 - step_alpha) * ce_r * mb_ce_w
+                                )
+                            else:
+                                exit_scaled = (w_r * tot_r) * mb_ce_w
+                            step_total_scaled = (
+                                exit_scaled
+                                if step_total_scaled is None
+                                else (step_total_scaled + exit_scaled)
                             )
-                        else:
-                            exit_scaled = (w_r * tot_r) * mb_ce_w
-                        step_total_scaled = (
-                            exit_scaled
-                            if step_total_scaled is None
-                            else (step_total_scaled + exit_scaled)
-                        )
-                        step_kl.add_(kl_r.detach().float(), alpha=w_r)
-                        step_ce.add_(ce_r.detach().float(), alpha=w_r)
+                            step_kl.add_(kl_r.detach().float(), alpha=w_r)
+                            step_ce.add_(ce_r.detach().float(), alpha=w_r)
+                    else:
+                        for idx_e in active_exits:
+                            h_emb_r = exits_to_use[idx_e]
+                            q_emb_r = q_to_use[idx_e]
+                            w_r = weights[idx_e]
+                            tot_r, kl_r, ce_r = chunked_topk_kd_loss(
+                                h_emb_r,
+                                raw_student.tok_emb.weight,
+                                topk_idx,
+                                topk_logits,
+                                targets=y,
+                                temperature=args.temperature,
+                                alpha=step_alpha,
+                                chunk_size=args.ce_chunk_size,
+                                kl_mask=kl_mask,
+                                tail_bucket=use_tail_bucket,
+                                teacher_logZ=teacher_logZ,
+                                kl_mode=kl_mode,
+                                skew_alpha=skew_alpha,
+                                backend=kd_backend,
+                                bias=student_vocab_bias,
+                                quad_emb=q_emb_r,
+                                weight_h2=student_quad_w2,
+                                c_det=student_quad_c,
+                            )
+                            if idx_e == len(exits_to_use) - 1:
+                                final_ce_for_margin = ce_r
+                            if use_token_weighted_accum and offline_logits_mode:
+                                exit_scaled = w_r * (
+                                    step_alpha * kl_r * mb_kl_w + (1.0 - step_alpha) * ce_r * mb_ce_w
+                                )
+                            else:
+                                exit_scaled = (w_r * tot_r) * mb_ce_w
+                            step_total_scaled = (
+                                exit_scaled
+                                if step_total_scaled is None
+                                else (step_total_scaled + exit_scaled)
+                            )
+                            step_kl.add_(kl_r.detach().float(), alpha=w_r)
+                            step_ce.add_(ce_r.detach().float(), alpha=w_r)
 
                     assert step_total_scaled is not None
 

@@ -27,6 +27,7 @@ from triton_ce import (
     has_triton_ce,
     triton_dual_linear_cross_entropy,
     triton_linear_cross_entropy,
+    triton_quad_rbf_multi_cross_entropy,
 )
 from triton_kd import (
     _TritonTopKKDFunction,
@@ -306,8 +307,10 @@ class _ChunkedQuadRBFCEFunction(torch.autograd.Function):
                 end = min(start + cs, N)
                 t_c = targets[start:end]
                 valid_c = (t_c != ignore_index) & (t_c >= 0) & (t_c < V)
-                if not bool(valid_c.any()):
-                    continue
+                # No host sync: fully-ignored chunks contribute exactly zero through the
+                # masked ops below (cross_entropy with ignore_index sums only valid rows,
+                # and the z-loss term is masked by valid_c), so the old
+                # `if not bool(valid_c.any()): continue` device->host sync is removed.
                 t_safe = t_c.masked_fill(~valid_c, ignore_index)
                 h_mm = h[start:end] if h.dtype == mm_dtype else h[start:end].to(mm_dtype)
                 q_mm = q[start:end] if q.dtype == mm_dtype else q[start:end].to(mm_dtype)
@@ -401,8 +404,9 @@ class _ChunkedQuadRBFCEFunction(torch.autograd.Function):
                 end = min(start + chunk_size, N)
                 t_c = targets[start:end]
                 mask = (t_c != ignore_index) & (t_c >= 0) & (t_c < V)
-                if not bool(mask.any()):
-                    continue
+                # No host sync: fully-ignored chunks produce zero gradients through the
+                # mask_f multiplication below, so the old `if not bool(mask.any()): continue`
+                # device->host sync is removed.
                 safe_t = t_c.masked_fill(~mask, 0)
                 mask_f = mask.to(dtype=torch.float32).unsqueeze(-1)
 
@@ -511,6 +515,7 @@ def chunked_quad_rbf_cross_entropy(
     bias: Optional[torch.Tensor] = None,
     z_loss_weight: float = 0.0,
     h2_from_weight: bool = True,
+    fp8_ce: bool = False,
 ) -> torch.Tensor:
     """Memory-efficient Signed Hermite-2 Quad-RBF + cross-entropy without full [N, V] logits.
 
@@ -532,6 +537,11 @@ def chunked_quad_rbf_cross_entropy(
             autograd), 'triton', or 'chunked'.
         bias: Optional vocab bias (V,).
         z_loss_weight: Optional z-loss coefficient adding `z_loss_weight * lse^2`.
+        fp8_ce: Opt-in FP8 tensor-core Triton path (e4m3 forward tiles with per-tile
+            absmax scaling, row-scaled e5m2 backward tiles, fp32 accumulation).
+            Default False keeps full-precision numerics; the chunked fallback
+            ignores the flag and stays exact. When True on CUDA, the single-exit
+            call is routed through the multi-exit fused kernel with E=1.
 
     Returns:
         Scalar mean cross-entropy over non-ignored tokens (fp32).
@@ -570,6 +580,7 @@ def chunked_quad_rbf_cross_entropy(
             h, q, weight, t,
             weight_h2=weight_h2, c_det=c_det,
             ignore_index=int(ignore_index), z_loss_weight=z_w, bias=bias,
+            fp8_ce=fp8_ce,
         )
     if mode == "auto":
         from triton_ce import has_triton_ce, triton_quad_rbf_cross_entropy
@@ -585,6 +596,7 @@ def chunked_quad_rbf_cross_entropy(
                 h, q, weight, t,
                 weight_h2=weight_h2, c_det=c_det,
                 ignore_index=int(ignore_index), z_loss_weight=z_w, bias=bias,
+                fp8_ce=fp8_ce,
             )
     elif mode != "chunked":
         raise ValueError(
@@ -639,6 +651,10 @@ def _chunked_cut_cross_entropy(
 
     valid_mask = targets != ignore_index
     if not bool(valid_mask.any()):
+        # Keep the host sync on this optional-backend path: cut_cross_entropy is not
+        # installed in the test environment, so its all-ignored behavior (exact 0.0 vs
+        # NaN) cannot be verified here, and the _ZeroLossFunction early-out guarantees
+        # exact zero loss and zero grads regardless of the backend's edge-case behavior.
         return _ZeroLossFunction.apply(x, weight)
 
     mm_dtype = _matmul_dtype(x, weight)
@@ -981,6 +997,97 @@ def dual_quad_rbf_cross_entropy(
         bias=bias, z_loss_weight=z_w,
     )
     return loss_a, loss_b
+
+
+def multi_quad_rbf_cross_entropy(
+    hidden_embs: torch.Tensor,
+    quad_embs: torch.Tensor,
+    weight: torch.Tensor,
+    targets: torch.Tensor,
+    *,
+    weight_h2: Optional[torch.Tensor] = None,
+    c_det: Optional[torch.Tensor] = None,
+    chunk_size: int = 1024,
+    ignore_index: int = -100,
+    backend: str = "auto",
+    bias: Optional[torch.Tensor] = None,
+    z_loss_weight: float = 0.0,
+    fp8_ce: bool = False,
+) -> torch.Tensor:
+    """Compute Signed Hermite-2 Quad-RBF CE for E exits sharing (weight, targets, c_det).
+
+    `hidden_embs` / `quad_embs` are stacked [E, ..., D] exit embeddings (e.g. the
+    3 active exits of v4 `ds=full` with `R=4, r_min_sup=1`). When the specialized
+    Triton backend is active (`backend='triton'` or `auto` on CUDA with D<=256),
+    streams the vocab weight matrix ONCE across all E exits in forward, dX, and dW
+    via `triton_quad_rbf_multi_cross_entropy` (w2 is rebuilt in registers from W and
+    the tiny [D] column-mean vector, so no [V, D] W2 tensor crosses HBM). Otherwise
+    falls back cleanly to E `chunked_quad_rbf_cross_entropy` calls stacked into an
+    [E] tensor, which is numerically identical.
+
+    `fp8_ce=True` opts into the FP8 tensor-core Triton path (e4m3 forward tiles with
+    per-tile absmax scaling, row-scaled e5m2 backward tiles, fp32 accumulation).
+    Default False keeps full-precision numerics; the CPU/chunked fallback ignores
+    the flag and stays exact.
+
+    Returns an [E] fp32 tensor of per-exit mean losses.
+    """
+    if hidden_embs.shape != quad_embs.shape:
+        raise ValueError(
+            f"multi_quad_rbf_cross_entropy shape mismatch: "
+            f"{tuple(hidden_embs.shape)} vs {tuple(quad_embs.shape)}"
+        )
+    E = hidden_embs.shape[0]
+    h = hidden_embs.reshape(E, -1, hidden_embs.shape[-1])
+    q = quad_embs.reshape(E, -1, quad_embs.shape[-1])
+    t = targets.reshape(-1)
+    if c_det is None:
+        c_det = torch.zeros((), dtype=torch.float32, device=h.device) + 0.05
+    elif not isinstance(c_det, torch.Tensor):
+        c_det = torch.tensor(float(c_det), dtype=torch.float32, device=h.device)
+
+    mode = backend.lower()
+    z_w = float(z_loss_weight)
+    if mode == "triton":
+        if h.is_cuda and not has_triton_ce():
+            raise RuntimeError("ce_backend='triton' requires triton on CUDA")
+        return triton_quad_rbf_multi_cross_entropy(
+            h, q, weight, t,
+            weight_h2=weight_h2, c_det=c_det,
+            ignore_index=int(ignore_index), z_loss_weight=z_w, bias=bias,
+            fp8_ce=fp8_ce,
+        )
+    if mode == "auto" and (
+        has_triton_ce()
+        and h.is_cuda
+        and weight.is_cuda
+        and weight.device == h.device
+        and weight.shape[1] <= 256
+    ):
+        return triton_quad_rbf_multi_cross_entropy(
+            h, q, weight, t,
+            weight_h2=weight_h2, c_det=c_det,
+            ignore_index=int(ignore_index), z_loss_weight=z_w, bias=bias,
+            fp8_ce=fp8_ce,
+        )
+    if mode not in ("auto", "chunked"):
+        raise ValueError(
+            f"Unknown quad CE backend {backend!r}. Expected auto|triton|chunked."
+        )
+    # Chunked fallback: E independent exact calls (fp8_ce is a Triton-only flag).
+    if weight_h2 is None:
+        weight_h2 = quad_rbf_weight_h2(weight, q.dtype)
+    losses = []
+    for e in range(E):
+        losses.append(
+            chunked_quad_rbf_cross_entropy(
+                h[e], q[e], weight, t,
+                weight_h2=weight_h2, c_det=c_det,
+                chunk_size=chunk_size, ignore_index=ignore_index, backend="chunked",
+                bias=bias, z_loss_weight=z_w,
+            )
+        )
+    return torch.stack(losses)
 
 
 def _kd_chunk_loss(
@@ -1656,6 +1763,125 @@ def chunked_topk_kd_loss(
     ce_mean = total_ce / ce_denom
     total = alpha * kl_mean + (1.0 - alpha) * ce_mean
     return total, kl_mean, ce_mean
+
+
+def chunked_topk_kd_loss_multi(
+    hidden_embs: torch.Tensor,
+    weight: torch.Tensor,
+    teacher_topk_idx: torch.Tensor,
+    teacher_topk_logits: torch.Tensor,
+    targets: Optional[torch.Tensor] = None,
+    temperature: float = 2.0,
+    alpha: float = 0.7,
+    chunk_size: int = 1024,
+    ignore_index: int = -100,
+    kl_mask: Optional[torch.Tensor] = None,
+    tail_bucket: bool = False,
+    teacher_logZ: Optional[torch.Tensor] = None,
+    kl_mode: str = "forward",
+    skew_alpha: float = 0.5,
+    backend: str = "auto",
+    bias: Optional[torch.Tensor] = None,
+    quad_embs: Optional[torch.Tensor] = None,
+    weight_h2: Optional[torch.Tensor] = None,
+    c_det: Optional[torch.Tensor] = None,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Top-K KD + CE loss for E stacked exits sharing (weight, teacher top-K, targets).
+
+    `hidden_embs` is [E, ..., D] and `quad_embs` (when the quad head is active) is
+    likewise [E, ..., D]; quad is uniform across exits (all or none), matching how
+    `train_kd.py` builds the exit lists. Returns (total [E], kl [E], ce [E]) fp32
+    tensors, numerically identical to E independent `chunked_topk_kd_loss` calls.
+
+    backend='auto'/'triton' dispatches to `triton_topk_kd_loss_multi` on CUDA with
+    Triton (shared host-side prep, per-exit fused L2-streaming kernels); otherwise
+    falls back to E exact chunked calls stacked into [E] tensors.
+    """
+    if temperature <= 0.0:
+        raise ValueError(f"temperature must be > 0, got {temperature}")
+    if not (0.0 <= alpha <= 1.0):
+        raise ValueError(f"alpha must be in [0, 1], got {alpha}")
+    if kl_mode not in ("forward", "skew"):
+        raise ValueError(f"Unknown kl_mode {kl_mode!r}. Expected 'forward' or 'skew'.")
+    if not (0.0 <= skew_alpha < 1.0):
+        raise ValueError(f"skew_alpha must be in [0, 1), got {skew_alpha}")
+    mode = backend.lower()
+    if mode not in ("auto", "triton", "chunked"):
+        raise ValueError(f"Unknown kd backend {backend!r}. Expected 'auto', 'triton', or 'chunked'.")
+
+    E = hidden_embs.shape[0]
+    x_all = hidden_embs.reshape(E, -1, hidden_embs.shape[-1])
+    use_quad = quad_embs is not None and c_det is not None
+    if use_quad:
+        q_all = quad_embs.reshape(E, -1, quad_embs.shape[-1])
+        if q_all.shape != x_all.shape:
+            raise ValueError(
+                f"quad_embs shape {tuple(q_all.shape)} != hidden_embs shape {tuple(x_all.shape)}"
+            )
+        if not isinstance(c_det, torch.Tensor):
+            c_det = torch.tensor(float(c_det), dtype=torch.float32, device=x_all.device)
+    else:
+        q_all = None
+
+    if mode in ("auto", "triton") and not teacher_topk_logits.requires_grad:
+        from triton_kd import should_use_triton_kd, triton_topk_kd_loss_multi
+
+        if mode == "triton" and not should_use_triton_kd(x_all[0], weight, bias=bias):
+            raise RuntimeError(
+                "kd backend='triton' requires triton on CUDA with NO_FUSED_OPS!=1 and D <= 256 "
+                "(and matching CUDA bias shape if provided)"
+            )
+        if mode == "triton" or should_use_triton_kd(x_all[0], weight, bias=bias):
+            return triton_topk_kd_loss_multi(
+                x_all,
+                weight,
+                teacher_topk_idx,
+                teacher_topk_logits,
+                targets=targets,
+                temperature=temperature,
+                alpha=alpha,
+                chunk_size=chunk_size,
+                ignore_index=ignore_index,
+                kl_mask=kl_mask,
+                tail_bucket=tail_bucket,
+                teacher_logZ=teacher_logZ,
+                kl_mode=kl_mode,
+                skew_alpha=skew_alpha,
+                bias=bias,
+                quad_embs=q_all,
+                c_det=c_det if use_quad else None,
+            )
+
+    # Chunked fallback: E exact independent calls stacked into [E] tensors.
+    totals = []
+    kls = []
+    ces = []
+    for e in range(E):
+        tot_e, kl_e, ce_e = chunked_topk_kd_loss(
+            x_all[e],
+            weight,
+            teacher_topk_idx,
+            teacher_topk_logits,
+            targets=targets,
+            temperature=temperature,
+            alpha=alpha,
+            chunk_size=chunk_size,
+            ignore_index=ignore_index,
+            kl_mask=kl_mask,
+            tail_bucket=tail_bucket,
+            teacher_logZ=teacher_logZ,
+            kl_mode=kl_mode,
+            skew_alpha=skew_alpha,
+            backend="chunked",
+            bias=bias,
+            quad_emb=q_all[e] if use_quad else None,
+            weight_h2=weight_h2,
+            c_det=c_det if use_quad else None,
+        )
+        totals.append(tot_e)
+        kls.append(kl_e)
+        ces.append(ce_e)
+    return torch.stack(totals), torch.stack(kls), torch.stack(ces)
 
 
 def abkd_topk_divergence(

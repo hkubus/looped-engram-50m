@@ -655,6 +655,123 @@ if HAS_TRITON:
                 mask=n_mask,
             )
 
+    @triton.jit
+    def _gather_topk_logits_kernel_vec(
+        X_ptr,
+        W_ptr,
+        B_ptr,
+        IDX_ptr,
+        OUT_ptr,
+        Q_ptr,
+        W2Mean_ptr,
+        N,
+        V,
+        K,
+        D,
+        c_det,
+        stride_xn,
+        stride_xd,
+        stride_wv,
+        stride_wd,
+        stride_qn,
+        stride_qd,
+        stride_in,
+        stride_ik,
+        stride_on,
+        stride_ok,
+        D_PAD: tl.constexpr,
+        EVEN_D: tl.constexpr,
+        HAS_BIAS: tl.constexpr,
+        HAS_QUAD: tl.constexpr,
+        BLOCK_N: tl.constexpr,
+        BLOCK_K: tl.constexpr,
+    ):
+        # BLOCK_K-vectorized variant of `_gather_topk_logits_kernel` (v4 pass 2):
+        # loads all K top-k indices for a token block as one [BLOCK_N, BLOCK_K] tile
+        # and gathers the W rows as a single [BLOCK_N, BLOCK_K, D_PAD] 3D tile,
+        # replacing the scalar per-k load loop. Tiles are kept small
+        # (BLOCK_N * BLOCK_K * D_PAD bounded) to avoid register/SMEM spill; enable
+        # with KD_VEC_GATHER=1 after GPU validation (default off: the scalar-k
+        # kernel above is the proven production path).
+        pid_n = tl.program_id(0)
+        n_offs = pid_n * BLOCK_N + tl.arange(0, BLOCK_N)
+        k_offs = tl.arange(0, BLOCK_K)
+        n_mask = n_offs < N
+        k_mask = k_offs < K
+        nk_mask = n_mask[:, None] & k_mask[None, :]
+        d_offs = tl.arange(0, D_PAD)
+        d_mask = d_offs < D
+
+        x_ptrs = (
+            X_ptr
+            + n_offs[:, None].to(tl.int64) * stride_xn
+            + d_offs[None, :].to(tl.int64) * stride_xd
+        )
+        if EVEN_D:
+            x_tile = tl.load(x_ptrs, mask=n_mask[:, None], other=0.0).to(tl.float32)
+        else:
+            x_tile = tl.load(
+                x_ptrs, mask=n_mask[:, None] & d_mask[None, :], other=0.0
+            ).to(tl.float32)
+
+        if HAS_QUAD:
+            c_det_v = tl.load(c_det).to(tl.float32)
+            w2_mean = tl.load(W2Mean_ptr + d_offs, mask=d_mask, other=0.0).to(tl.float32)
+            q_ptrs = (
+                Q_ptr
+                + n_offs[:, None].to(tl.int64) * stride_qn
+                + d_offs[None, :].to(tl.int64) * stride_qd
+            )
+            if EVEN_D:
+                q_tile = tl.load(q_ptrs, mask=n_mask[:, None], other=0.0).to(tl.float32)
+            else:
+                q_tile = tl.load(
+                    q_ptrs, mask=n_mask[:, None] & d_mask[None, :], other=0.0
+                ).to(tl.float32)
+
+        # Vectorized index load: one [BLOCK_N, BLOCK_K] tile instead of K scalar loads.
+        idx_vals = tl.load(
+            IDX_ptr
+            + n_offs[:, None].to(tl.int64) * stride_in
+            + k_offs[None, :].to(tl.int64) * stride_ik,
+            mask=nk_mask,
+            other=0,
+        ).to(tl.int64)
+        in_bounds = nk_mask & (idx_vals >= 0) & (idx_vals < V)
+        safe_idx = tl.where(in_bounds, idx_vals, 0)
+
+        # 3D gather of the W rows: [BLOCK_N, BLOCK_K, D_PAD].
+        w_ptrs = (
+            W_ptr
+            + safe_idx[:, :, None].to(tl.int64) * stride_wv
+            + d_offs[None, None, :].to(tl.int64) * stride_wd
+        )
+        if EVEN_D:
+            wv = tl.load(w_ptrs, mask=in_bounds[:, :, None], other=0.0).to(tl.float32)
+        else:
+            wv = tl.load(
+                w_ptrs,
+                mask=in_bounds[:, :, None] & d_mask[None, None, :],
+                other=0.0,
+            ).to(tl.float32)
+
+        # Dot over D for every (n, k) pair at once: [BLOCK_N, BLOCK_K].
+        dot_val = tl.sum(x_tile[:, None, :] * wv, axis=2)
+        if HAS_QUAD:
+            w2v = wv * wv - w2_mean[None, None, :]
+            dot_val = dot_val + c_det_v * tl.sum(q_tile[:, None, :] * w2v, axis=2)
+        if HAS_BIAS:
+            b_vals = tl.load(B_ptr + safe_idx, mask=in_bounds, other=0.0).to(tl.float32)
+            dot_val = dot_val + b_vals
+        dot_val = tl.where(in_bounds, dot_val, 0.0)
+        tl.store(
+            OUT_ptr
+            + n_offs[:, None].to(tl.int64) * stride_on
+            + k_offs[None, :].to(tl.int64) * stride_ok,
+            dot_val,
+            mask=nk_mask,
+        )
+
     @triton.autotune(
         configs=_KD_FWD_DX_CONFIGS,
         key=["N_BUCKET", "V", "D_PAD"],
@@ -1292,36 +1409,72 @@ class _TritonTopKKDFunction(torch.autograd.Function):
 
             s_topk_logits = torch.empty((N, K), dtype=torch.float32, device=device)
             if K > 0:
-                gather_block_n = 128
-                _gather_topk_logits_kernel[(triton.cdiv(N, gather_block_n),)](
-                    x_mm,
-                    w_mm,
-                    b_arg,
-                    idx_c,
-                    s_topk_logits,
-                    q_arg,
-                    w2m_arg,
-                    N,
-                    V,
-                    K,
-                    D,
-                    c_det_c if has_quad else 0.0,
-                    x_mm.stride(0),
-                    x_mm.stride(1),
-                    w_mm.stride(0),
-                    w_mm.stride(1),
-                    q_arg.stride(0),
-                    q_arg.stride(1),
-                    idx_c.stride(0),
-                    idx_c.stride(1),
-                    s_topk_logits.stride(0),
-                    s_topk_logits.stride(1),
-                    D_PAD=d_pad,
-                    EVEN_D=even_d,
-                    HAS_BIAS=has_bias,
-                    HAS_QUAD=has_quad,
-                    BLOCK_N=gather_block_n,
-                )
+                if os.environ.get("KD_VEC_GATHER", "0") == "1":
+                    # BLOCK_K-vectorized gather (v4 pass 2). Opt-in pending GPU
+                    # validation; the scalar-k kernel remains the default.
+                    gather_block_n = 16
+                    gather_block_k = _next_pow2(K)
+                    _gather_topk_logits_kernel_vec[(triton.cdiv(N, gather_block_n),)](
+                        x_mm,
+                        w_mm,
+                        b_arg,
+                        idx_c,
+                        s_topk_logits,
+                        q_arg,
+                        w2m_arg,
+                        N,
+                        V,
+                        K,
+                        D,
+                        c_det_c if has_quad else 0.0,
+                        x_mm.stride(0),
+                        x_mm.stride(1),
+                        w_mm.stride(0),
+                        w_mm.stride(1),
+                        q_arg.stride(0),
+                        q_arg.stride(1),
+                        idx_c.stride(0),
+                        idx_c.stride(1),
+                        s_topk_logits.stride(0),
+                        s_topk_logits.stride(1),
+                        D_PAD=d_pad,
+                        EVEN_D=even_d,
+                        HAS_BIAS=has_bias,
+                        HAS_QUAD=has_quad,
+                        BLOCK_N=gather_block_n,
+                        BLOCK_K=gather_block_k,
+                    )
+                else:
+                    gather_block_n = 128
+                    _gather_topk_logits_kernel[(triton.cdiv(N, gather_block_n),)](
+                        x_mm,
+                        w_mm,
+                        b_arg,
+                        idx_c,
+                        s_topk_logits,
+                        q_arg,
+                        w2m_arg,
+                        N,
+                        V,
+                        K,
+                        D,
+                        c_det_c if has_quad else 0.0,
+                        x_mm.stride(0),
+                        x_mm.stride(1),
+                        w_mm.stride(0),
+                        w_mm.stride(1),
+                        q_arg.stride(0),
+                        q_arg.stride(1),
+                        idx_c.stride(0),
+                        idx_c.stride(1),
+                        s_topk_logits.stride(0),
+                        s_topk_logits.stride(1),
+                        D_PAD=d_pad,
+                        EVEN_D=even_d,
+                        HAS_BIAS=has_bias,
+                        HAS_QUAD=has_quad,
+                        BLOCK_N=gather_block_n,
+                    )
 
             ln2 = 0.6931471805599453
             lse_t_nat = lse2_t * ln2
@@ -1798,3 +1951,192 @@ def triton_topk_kd_loss(
         quad_emb=quad_emb,
         c_det=c_det,
     )
+
+
+# ---------------------------------------------------------------------------
+# Multi-exit (E >= 1) top-K KD entry point (v4 pass 2, stage 2)
+# ---------------------------------------------------------------------------
+#
+# `triton_topk_kd_loss_multi` computes the top-K KD + CE loss for E stacked exits
+# sharing (weight, teacher top-K, targets, masks). On CUDA with Triton it launches
+# the proven per-exit `_TritonTopKKDFunction` once per exit with all host-side
+# preparation (index/mask/logit reshaping, stats) shared across exits; on CPU or
+# without Triton it falls back to E exact `chunked_topk_kd_loss` calls stacked into
+# [E] tensors. A single-pass W-streaming fused multi-exit KD kernel (mirroring the
+# multi-exit CE kernels in triton_ce.py) is deferred: the KD kernels additionally
+# carry the top-K gather, tail-bucket and skew-KL logic, and blind-fusing them
+# without GPU validation risks silent numerical regressions.
+
+
+def triton_topk_kd_loss_multi(
+    hidden_embs: torch.Tensor,
+    weight: torch.Tensor,
+    teacher_topk_idx: torch.Tensor,
+    teacher_topk_logits: torch.Tensor,
+    targets: Optional[torch.Tensor] = None,
+    temperature: float = 1.0,
+    alpha: float = 0.7,
+    chunk_size: int = 1024,
+    ignore_index: int = -100,
+    kl_mask: Optional[torch.Tensor] = None,
+    tail_bucket: bool = True,
+    teacher_logZ: Optional[torch.Tensor] = None,
+    kl_mode: str = "forward",
+    skew_alpha: float = 0.5,
+    bias: Optional[torch.Tensor] = None,
+    quad_embs: Optional[torch.Tensor] = None,
+    c_det: Optional[torch.Tensor] = None,
+) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Top-K KD + CE loss for E stacked exits sharing (weight, teacher top-K, targets).
+
+    `hidden_embs` is [E, ..., D] (quad_embs likewise when the quad head is active).
+    Returns (total [E], kl [E], ce [E]) fp32 tensors, matching E independent calls
+    to `triton_topk_kd_loss`. On CUDA+Triton each exit launches the fused
+    L2-streaming kernel (W is streamed once per exit per pass); the host-side
+    prep is shared. On CPU fall back to the exact chunked path per exit.
+    """
+    if temperature <= 0.0:
+        raise ValueError(f"temperature must be > 0, got {temperature}")
+    if not (0.0 <= alpha <= 1.0):
+        raise ValueError(f"alpha must be in [0, 1], got {alpha}")
+    if kl_mode not in ("forward", "skew"):
+        raise ValueError(f"Unknown kl_mode {kl_mode!r}. Expected 'forward' or 'skew'.")
+    if not (0.0 <= skew_alpha < 1.0):
+        raise ValueError(f"skew_alpha must be in [0, 1), got {skew_alpha}")
+
+    E = hidden_embs.shape[0]
+    x_all = hidden_embs.reshape(E, -1, hidden_embs.shape[-1])
+    idx = teacher_topk_idx.reshape(-1, teacher_topk_idx.shape[-1])
+    if idx.dtype != torch.long:
+        idx = idx.long()
+    t_logits = teacher_topk_logits.reshape(-1, teacher_topk_logits.shape[-1])
+    t = targets.reshape(-1) if targets is not None else None
+    km = kl_mask.reshape(-1).to(dtype=torch.bool, device=x_all.device) if kl_mask is not None else None
+    t_logz = (
+        teacher_logZ.reshape(-1).to(dtype=torch.float32, device=x_all.device)
+        if teacher_logZ is not None
+        else None
+    )
+    use_quad = quad_embs is not None and c_det is not None
+    if use_quad:
+        q_all = quad_embs.reshape(E, -1, quad_embs.shape[-1])
+        if q_all.shape != x_all.shape:
+            raise ValueError(
+                f"quad_embs shape {tuple(q_all.shape)} != hidden_embs shape {tuple(x_all.shape)}"
+            )
+        if not isinstance(c_det, torch.Tensor):
+            c_det = torch.tensor(float(c_det), dtype=torch.float32, device=x_all.device)
+    else:
+        q_all = None
+
+    N = x_all.shape[1]
+    if N == 0:
+        zero = torch.zeros((E,), dtype=torch.float32, device=x_all.device)
+        return zero, zero.clone(), zero.clone()
+
+    use_triton = (
+        should_use_triton_kd(x_all[0], weight, bias=bias)
+        and not t_logits.requires_grad
+    )
+    totals = []
+    kls = []
+    ces = []
+    for e in range(E):
+        x_e = x_all[e]
+        q_e = q_all[e] if use_quad else None
+        if use_triton:
+            kl_mean, ce_mean = _TritonTopKKDFunction.apply(
+                x_e,
+                weight,
+                idx,
+                t_logits,
+                t,
+                km,
+                t_logz,
+                float(temperature),
+                float(alpha),
+                int(ignore_index),
+                bool(tail_bucket),
+                str(kl_mode),
+                float(skew_alpha),
+                bias,
+                q_e,
+                c_det if use_quad else None,
+            )
+        else:
+            from losses import chunked_topk_kd_loss
+
+            _, kl_mean, ce_mean = chunked_topk_kd_loss(
+                x_e,
+                weight,
+                idx,
+                t_logits,
+                targets=t,
+                temperature=temperature,
+                alpha=alpha,
+                chunk_size=chunk_size,
+                ignore_index=ignore_index,
+                kl_mask=km,
+                tail_bucket=tail_bucket,
+                teacher_logZ=t_logz,
+                kl_mode=kl_mode,
+                skew_alpha=skew_alpha,
+                backend="chunked",
+                bias=bias,
+                quad_emb=q_e,
+                c_det=c_det if use_quad else None,
+            )
+        kls.append(kl_mean)
+        ces.append(ce_mean)
+        totals.append(alpha * kl_mean + (1.0 - alpha) * ce_mean)
+    return torch.stack(totals), torch.stack(kls), torch.stack(ces)
+
+
+def gather_topk_logits_ref(
+    x: torch.Tensor,
+    weight: torch.Tensor,
+    topk_idx: torch.Tensor,
+    bias: Optional[torch.Tensor] = None,
+    quad_q: Optional[torch.Tensor] = None,
+    w2_mean: Optional[torch.Tensor] = None,
+    c_det: Optional[torch.Tensor] = None,
+    block_n: int = 16,
+    block_k: Optional[int] = None,
+) -> torch.Tensor:
+    """CPU/PyTorch emulation of the BLOCK_K-vectorized top-K gather kernel.
+
+    Mirrors `_gather_topk_logits_kernel_vec` tile-for-tile: tokens are processed in
+    `block_n` blocks and the K slots in `block_k` tiles (default next-pow2(K)), with
+    out-of-bounds indices masked to zero contribution exactly like the kernel's
+    `in_bounds` guard. Used by the pass-2 tests to validate kernel indexing without
+    a GPU. Returns the [N, K] student top-K logits (fp32).
+    """
+    N, D = x.shape
+    V, _ = weight.shape
+    K = topk_idx.shape[1]
+    device = x.device
+    if block_k is None:
+        block_k = _next_pow2(max(1, K))
+    has_quad = quad_q is not None and c_det is not None and w2_mean is not None
+    c_f = float(c_det.float()) if has_quad else 0.0
+    out = torch.zeros((N, K), dtype=torch.float32, device=device)
+    idx_long = topk_idx if topk_idx.dtype == torch.long else topk_idx.long()
+    for n0 in range(0, N, block_n):
+        n1 = min(n0 + block_n, N)
+        x_tile = x[n0:n1].float()
+        q_tile = quad_q[n0:n1].float() if has_quad else None
+        for k0 in range(0, K, block_k):
+            k1 = min(k0 + block_k, K)
+            idx_tile = idx_long[n0:n1, k0:k1]
+            in_bounds = (idx_tile >= 0) & (idx_tile < V)
+            safe_idx = torch.where(in_bounds, idx_tile, 0)
+            wv = weight[safe_idx].float()  # [C, Kt, D]
+            dot = (x_tile.unsqueeze(1) * wv).sum(dim=-1)
+            if has_quad:
+                w2v = wv * wv - w2_mean.float()
+                dot = dot + c_f * (q_tile.unsqueeze(1) * w2v).sum(dim=-1)
+            if bias is not None:
+                dot = dot + bias[safe_idx].float()
+            dot = torch.where(in_bounds, dot, torch.zeros_like(dot))
+            out[n0:n1, k0:k1] = dot
+    return out
