@@ -921,6 +921,7 @@ def dual_quad_rbf_cross_entropy(
     backend: str = "auto",
     bias: Optional[torch.Tensor] = None,
     z_loss_weight: float = 0.0,
+    fp8_ce: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Compute Signed Hermite-2 Quad-RBF CE for two exits sharing (weight, targets, c_det).
 
@@ -929,6 +930,10 @@ def dual_quad_rbf_cross_entropy(
     dX, and dW via `triton_quad_rbf_dual_cross_entropy` (w2 is rebuilt in registers
     from W and the tiny [D] column-mean vector, so no [V, D] W2 tensor crosses HBM).
     Otherwise falls back cleanly to two `chunked_quad_rbf_cross_entropy` calls.
+
+    `fp8_ce=True` routes through the multi-exit FP8 tensor-core kernel with E=2
+    (e4m3 forward tiles with per-tile absmax scaling, row-scaled e5m2 backward tiles,
+    fp32 accumulation). The CPU/chunked fallback ignores the flag and stays exact.
     """
     if hidden_emb_a.shape != hidden_emb_b.shape or quad_emb_a.shape != quad_emb_b.shape:
         raise ValueError(
@@ -953,6 +958,22 @@ def dual_quad_rbf_cross_entropy(
 
     mode = backend.lower()
     z_w = float(z_loss_weight)
+
+    # Pass 3: fp8_ce routes through the multi-exit kernel (E=2) which carries the
+    # FP8 tensor-core path. The dedicated dual kernels are full-precision only.
+    if fp8_ce and mode in ("triton", "auto") and has_triton_ce() and h_a.is_cuda:
+        from triton_ce import triton_quad_rbf_multi_cross_entropy
+
+        h_stack = torch.stack([h_a, h_b], dim=0)
+        q_stack = torch.stack([q_a, q_b], dim=0)
+        losses = triton_quad_rbf_multi_cross_entropy(
+            h_stack, q_stack, weight, t,
+            weight_h2=weight_h2, c_det=c_det,
+            ignore_index=int(ignore_index), z_loss_weight=z_w, bias=bias,
+            fp8_ce=True,
+        )
+        return losses[0], losses[1]
+
     if mode == "triton":
         from triton_ce import triton_quad_rbf_dual_cross_entropy
 

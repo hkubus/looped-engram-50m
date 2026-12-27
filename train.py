@@ -892,6 +892,15 @@ def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
         ),
     )
     p.add_argument(
+        "--no-fp8-ce",
+        action="store_true",
+        default=False,
+        help=(
+            "Disable FP8 CE even when resuming from a checkpoint that was saved "
+            "with --fp8-ce (for bf16 cooldown transitions)."
+        ),
+    )
+    p.add_argument(
         "--deep-supervision",
         type=str,
         default="full",
@@ -1062,7 +1071,77 @@ def train(args: argparse.Namespace) -> dict:
         if resume_payload is not None
         else None
     )
+
+    # Pass 3: resolve FP8 recipe and detect checkpoint FP8 state BEFORE building the
+    # model, so apply_fp8_training runs BEFORE load_state_dict. This fixes the
+    # fp8->fp8 resume path (Float8Linear state dict keys need Float8Linear modules
+    # to receive them) and enables clean fp8->bf16 cooldown transitions.
+    fp8_recipe = args.fp8_recipe
+    if fp8_recipe == "auto":
+        from fp8_utils import recommend_fp8_recipe
+
+        fp8_recipe = recommend_fp8_recipe(
+            bool(getattr(cfg, "is_looped", False)),
+            int(getattr(cfg, "default_num_loops", 1)),
+        )
+
+    # Detect FP8 checkpoint metadata for cooldown transition handling.
+    ckpt_fp8_meta = (resume_payload or {}).get("fp8", {}) if resume_payload is not None else {}
+    ckpt_had_fp8 = bool(ckpt_fp8_meta.get("enabled", False))
+    ckpt_fp8_ce = bool(ckpt_fp8_meta.get("fp8_ce", False))
+
+    # Pass 3: fp8_ce flag resolution. CLI --fp8-ce enables; --no-fp8-ce disables
+    # (for cooldown); otherwise inherit from checkpoint fp8_meta if present.
+    if args.no_fp8_ce:
+        fp8_ce_enabled = False
+        cfg.fp8_ce = False
+    elif args.fp8_ce:
+        fp8_ce_enabled = True
+        cfg.fp8_ce = True
+    elif resume_payload is not None and ckpt_fp8_ce:
+        fp8_ce_enabled = True
+        cfg.fp8_ce = True
+        print(
+            f"[fp8-ce] resuming checkpoint with fp8_ce=True (from fp8_meta); "
+            f"use --no-fp8-ce to disable for cooldown",
+            flush=True,
+        )
+    else:
+        fp8_ce_enabled = bool(getattr(cfg, "fp8_ce", False))
+    if fp8_ce_enabled:
+        ce_backend = str(getattr(cfg, "ce_backend", "auto")).lower()
+        if ce_backend not in ("auto", "triton", "cce", "cce_torch_compile"):
+            print(
+                f"[fp8-ce] warning: ce_backend={ce_backend!r} does not support FP8 "
+                f"logits; --fp8-ce recorded in metadata but not active.",
+                flush=True,
+            )
+
+    # Pass 3: warn on FP8 checkpoint -> non-FP8 run (cooldown transition).
+    # The state dict from an FP8 checkpoint has Float8Linear keys which won't match
+    # a fresh bf16 model. Detect this and warn clearly.
+    if resume_payload is not None and ckpt_had_fp8 and not args.fp8:
+        print(
+            f"[fp8-cooldown] warning: checkpoint was saved with --fp8 (recipe={ckpt_fp8_meta.get('recipe', '?')}) "
+            f"but this run has --fp8 disabled. Float8Linear state dict keys may not match. "
+            f"If load fails, re-run with --fp8 --fp8-recipe {ckpt_fp8_meta.get('recipe', 'rowwise')} "
+            f"to resume in FP8, or use the fp8->bf16 weight export path.",
+            flush=True,
+        )
+
     model = build_model(cfg, canon_table=saved_canon, load_canon_from_tokenizer=load_canon)
+
+    # Pass 3: apply FP8 conversion BEFORE load_state_dict so Float8Linear modules
+    # exist to receive FP8 checkpoint state dict entries.
+    if args.fp8:
+        fp8_stats = apply_fp8_training(model, recipe=fp8_recipe)
+        print(
+            f"[fp8] recipe={fp8_recipe} converted={fp8_stats['converted']} "
+            f"skipped={fp8_stats['skipped']} aligned16={fp8_stats['aligned_16']} "
+            f"aligned32={fp8_stats['aligned_32']}",
+            flush=True,
+        )
+
     if resume_payload is not None:
         model.load_state_dict(dict(resume_payload["model_state_dict"]), strict=True)
     # Decouple runtime --cudagraphs dropout override from saved checkpoint config provenance.
@@ -1081,39 +1160,6 @@ def train(args: argparse.Namespace) -> dict:
     model.set_sdpa_backend(args.sdpa_backend)
     model.set_fused_ops(not args.no_fused_ops)
     model.to(device)
-    # Pass 2B: resolve FP8 recipe ('auto' -> rowwise for looped R>1 models) and
-    # plumb --fp8-ce into the model config + checkpoint metadata.
-    fp8_recipe = args.fp8_recipe
-    if fp8_recipe == "auto":
-        from fp8_utils import recommend_fp8_recipe
-
-        fp8_recipe = recommend_fp8_recipe(
-            bool(getattr(cfg, "is_looped", False)),
-            int(getattr(cfg, "default_num_loops", 1)),
-        )
-    fp8_ce_enabled = bool(args.fp8_ce)
-    if fp8_ce_enabled:
-        ce_backend = str(getattr(cfg, "ce_backend", "auto")).lower()
-        if ce_backend not in ("auto", "triton", "cce", "cce_torch_compile"):
-            print(
-                f"[fp8-ce] warning: ce_backend={ce_backend!r} does not support FP8 "
-                f"logits; --fp8-ce recorded in metadata but not active.",
-                flush=True,
-            )
-        # Record on cfg so the model/loss path can pick it up (sibling CE branch
-        # reads cfg.fp8_ce when present; absent attr means off for older checkpoints).
-        try:
-            cfg.fp8_ce = True
-        except Exception:
-            pass
-    if args.fp8:
-        fp8_stats = apply_fp8_training(model, recipe=fp8_recipe)
-        print(
-            f"[fp8] recipe={fp8_recipe} converted={fp8_stats['converted']} "
-            f"skipped={fp8_stats['skipped']} aligned16={fp8_stats['aligned_16']} "
-            f"aligned32={fp8_stats['aligned_32']}",
-            flush=True,
-        )
 
     param_counts = count_parameters(model)
     print(

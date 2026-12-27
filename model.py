@@ -1974,6 +1974,10 @@ class BaseFactorizedLM(nn.Module):
             return None
         return self._quad_weight_h2(q_dtype)
 
+    def _fp8_ce_enabled(self) -> bool:
+        """Pass 3: read the fp8_ce flag from config (set by --fp8-ce in train.py)."""
+        return bool(getattr(self.cfg, "fp8_ce", False))
+
     def _chunked_quad_rbf_ce(
         self,
         h_emb: torch.Tensor,
@@ -2000,6 +2004,7 @@ class BaseFactorizedLM(nn.Module):
             chunk_size=cs,
             backend=getattr(self.cfg, "ce_backend", "auto"),
             bias=self.vocab_bias,
+            fp8_ce=self._fp8_ce_enabled(),
             z_loss_weight=float(z_loss_weight),
         )
 
@@ -3031,6 +3036,7 @@ class LoopedTransformer(BaseFactorizedLM):
         # Pair pending exits to stream the 30.3 MiB vocab weight matrix ONCE per pair.
         ce_backend = getattr(self.cfg, "ce_backend", "auto")
         z_loss_w = float(getattr(self.cfg, "z_loss_weight", 0.0))
+        fp8_ce = self._fp8_ce_enabled()
         if self.use_quad_rbf_head:
             # Pair pending exits to stream the vocab weight matrix ONCE per pair
             # (w2 is rebuilt in registers from W + the tiny [D] column-mean vector).
@@ -3053,6 +3059,7 @@ class LoopedTransformer(BaseFactorizedLM):
                     backend=ce_backend,
                     bias=self.vocab_bias,
                     z_loss_weight=z_loss_w,
+                    fp8_ce=fp8_ce,
                 )
                 pair_loss = w_a * loss_a + w_b * loss_b
                 total_loss = pair_loss if total_loss is None else (total_loss + pair_loss)

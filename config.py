@@ -94,6 +94,7 @@ class ModelConfig:
     engram_version: int = 2  # 2=EngramV1/V2, 4=EngramTableV4 + multi-site EngramPLESite (arXiv:2612.13575)
     engram_loop_depth_decay: float = 0.35  # exp(-decay * r) loop-depth decay for EngramPLESite
     engram_freq_mask_tau: int = 8  # Forking (arXiv:2610.00394) replay masking threshold on engram_hash
+    fp8_ce: bool = False  # Pass 3: opt-in FP8 tensor-core Triton CE path (e4m3 fwd, e5m2 bwd tiles)
 
     # Initialization
     init_std: float = 0.02
