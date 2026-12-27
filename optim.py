@@ -15,7 +15,10 @@ import torch
 import torch.nn as nn
 from torch.optim import _functional as opt_F
 
-from sparse_adamw import row_sparse_adamw_step_param
+from sparse_adamw import (
+    row_sparse_adamw_step_param,
+    row_sparse_lazy_lion_step_param as _row_sparse_lazy_lion_step_triton,
+)
 
 
 def zeropower_via_newtonschulz5(G: torch.Tensor, steps: int = 5) -> torch.Tensor:
@@ -80,7 +83,9 @@ def zeropower_via_polar_express6(G: torch.Tensor, init_div: float = 1.02) -> tor
     """6-step Polar Express orthogonalization (faster singular-value convergence than NS5)."""
     if G.ndim != 2:
         raise ValueError(f"zeropower_via_polar_express6 expects 2D tensor, got {G.ndim}D")
-    work_dtype = torch.float16 if G.is_cuda else torch.float32
+    # bf16 on CUDA (matching NS5): fp16's 65504 max would silently overflow to inf/NaN
+    # for large-norm matrices before the fp32 norm guard can rescale them.
+    work_dtype = torch.bfloat16 if G.is_cuda else torch.float32
     X = G.to(dtype=work_dtype)
     transposed = X.size(0) > X.size(1)
     if transposed:
@@ -198,11 +203,16 @@ def row_sparse_lazy_lion_step_param(
     beta2: float = 0.99,
     weight_decay: float = 0.0,
 ) -> None:
-    """Zero-sync BF16 Row-Sparse Lazy Lion for Engram tables (arXiv:2612.13575 Table 21).
+    """Eager reference: zero-sync BF16 Row-Sparse Lazy Lion for Engram tables (arXiv:2612.13575 Table 21).
 
     Tracks a single BF16 momentum buffer `m` (zero `v` -> -75% opt VRAM vs FP32 AdamW)
     and skips zero-gradient rows branchlessly (0 `.nonzero()` host-device syncs, 100%
     CUDA-graph compatible).
+
+    This is the exact PyTorch reference implementation. `MuonAdamW.step` dispatches to
+    `sparse_adamw.row_sparse_lazy_lion_step_param`, which runs the fused Triton kernel
+    on CUDA and falls back to this exact math elsewhere. Tests verify bit-level parity
+    between the two paths.
     """
     g = p.grad
     if g is None:
@@ -453,11 +463,19 @@ class MuonAdamW(torch.optim.Optimizer):
                         scale = 0.2 * math.sqrt(max(p_s.shape[0], p_s.shape[1]))
                         p_s.add_(orth, alpha=-lr * scale)
             elif lazy_lion:
-                beta1, beta2 = float(group["betas"][0]), float(group["betas"][1])
+                # Lazy Lion has its own beta2 default (0.99, matching its docstring and
+                # the JAX/TPU port), NOT the AdamW (0.9, 0.95) group default. Groups built
+                # by build_optimizer carry an explicit "lazy_lion_betas" override; bare
+                # groups without one fall back to the (0.9, 0.99) Lazy Lion defaults.
+                ll_betas = group.get("lazy_lion_betas")
+                if ll_betas is not None:
+                    beta1, beta2 = float(ll_betas[0]), float(ll_betas[1])
+                else:
+                    beta1, beta2 = 0.9, 0.99
                 for p in group["params"]:
                     if p.grad is None:
                         continue
-                    row_sparse_lazy_lion_step_param(
+                    _row_sparse_lazy_lion_step_triton(
                         p,
                         self.state[p],
                         lr=lr,
@@ -640,6 +658,7 @@ def build_optimizer(
     use_pe6: bool = False,
     samuon_gamma: float = 1.0,
     engram_lazy_lion: bool = False,
+    engram_beta2: float = 0.99,
 ) -> torch.optim.Optimizer:
     """Build either AdamW or Muon+AdamW hybrid optimizer with clean param groups.
 
@@ -850,6 +869,9 @@ def build_optimizer(
                     "use_muon": False,
                     "row_sparse": bool(engram_sparse_adamw and not engram_lazy_lion),
                     "lazy_lion": bool(engram_lazy_lion),
+                    # Lazy Lion uses its own beta2 (default 0.99), NOT the AdamW (0.9, 0.95)
+                    # default; store it explicitly so MuonAdamW.step never reads group["betas"].
+                    "lazy_lion_betas": (float(betas[0]), float(engram_beta2)),
                 }
             )
         return MuonAdamW(
@@ -1052,6 +1074,7 @@ def load_optimizer_state_compat(
             "param_splits",
             "param_split_dims",
             "row_sparse",
+            "lazy_lion_betas",
         )
         preserved = [
             {k: g[k] for k in _preserve_keys if k in g}
