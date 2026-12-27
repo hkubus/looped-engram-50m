@@ -7307,7 +7307,11 @@ def triton_quad_rbf_cross_entropy(
             ignore_index=ignore_index, z_loss_weight=z_loss_weight, bias=bias,
             fp8_ce=True,
         )
-        return losses[0]
+        # Clone the select view: returning raw `losses[0]` alongside detached
+        # aliases of the same storage crashes aot_autograd's output_alias_wrapper
+        # with "IndexError: select() cannot be applied to a 0-dim tensor" under
+        # torch.compile. Cloning breaks the alias relationship.
+        return losses[0].clone()
     loss, _, _, _ = _triton_quad_rbf_ce_fwd_op(
         h, q, weight, weight_h2, c_det, t, int(ignore_index), float(z_loss_weight), bias
     )
