@@ -1387,6 +1387,8 @@ if HAS_TRITON:
         LOG2E: tl.constexpr = 1.4426950408889634
         LN2: tl.constexpr = 0.6931471805599453
 
+        c_det_v = tl.load(c_det).to(tl.float32)
+
         pid_n = tl.program_id(0)
         n_offs = pid_n * BLOCK_N + tl.arange(0, BLOCK_N)
         d_offs = tl.arange(0, D_PAD)
@@ -1457,7 +1459,7 @@ if HAS_TRITON:
             else:
                 logits = tl.dot(h_tile, tl.trans(w_tile), out_dtype=tl.float32)
                 quad_logits = tl.dot(q_tile, tl.trans(w2_tile), out_dtype=tl.float32)
-            logits = logits + c_det * quad_logits
+            logits = logits + c_det_v * quad_logits
 
             if HAS_BIAS:
                 if EVEN_V:
@@ -1504,7 +1506,7 @@ if HAS_TRITON:
             w_target = tl.load(wt_ptrs, mask=valid[:, None] & d_mask[None, :], other=0.0)
             w2_target = tl.load(w2t_ptrs, mask=valid[:, None] & d_mask[None, :], other=0.0)
         target_logit = tl.sum(h_tile.to(tl.float32) * w_target.to(tl.float32), axis=1)
-        target_logit += c_det * tl.sum(q_tile.to(tl.float32) * w2_target.to(tl.float32), axis=1)
+        target_logit += c_det_v * tl.sum(q_tile.to(tl.float32) * w2_target.to(tl.float32), axis=1)
         if HAS_BIAS:
             b_target = tl.load(B_ptr + safe_t, mask=valid, other=0.0).to(tl.float32)
             target_logit = target_logit + b_target
@@ -1520,6 +1522,7 @@ if HAS_TRITON:
         configs=_FWD_DX_CONFIGS,
         key=["N_BUCKET", "V", "D_PAD"],
         prune_configs_by={"early_config_prune": _prune_fwd_dx_configs},
+        reset_to_zero=["DC_ptr"],
     )
     @triton.jit
     def _quad_rbf_ce_dx_kernel(
@@ -1567,6 +1570,8 @@ if HAS_TRITON:
     ):
         LOG2E: tl.constexpr = 1.4426950408889634
         LN2: tl.constexpr = 0.6931471805599453
+
+        c_det_v = tl.load(c_det).to(tl.float32)
 
         pid_n = tl.program_id(0)
         n_offs = pid_n * BLOCK_N + tl.arange(0, BLOCK_N)
@@ -1643,7 +1648,7 @@ if HAS_TRITON:
             else:
                 logits = tl.dot(h_tile, tl.trans(w_tile), out_dtype=tl.float32)
                 quad_logits = tl.dot(q_tile, tl.trans(w2_tile), out_dtype=tl.float32)
-            logits = logits + c_det * quad_logits
+            logits = logits + c_det_v * quad_logits
 
             if HAS_BIAS:
                 if EVEN_V:
@@ -1715,7 +1720,7 @@ if HAS_TRITON:
                     dh_ptrs, dh_out.to(DH_ptr.dtype.element_ty), mask=n_mask[:, None] & d_mask[None, :]
                 )
         if NEEDS_DQ:
-            dq_raw = c_det * (dq_acc * inv_prob_scale * z_factor[:, None]) - c_det * w2_target.to(tl.float32)
+            dq_raw = c_det_v * (dq_acc * inv_prob_scale * z_factor[:, None]) - c_det_v * w2_target.to(tl.float32)
             dq_out = tl.where(valid[:, None], dq_raw * scale, 0.0)
             dq_ptrs = (
                 DQ_ptr
@@ -1789,6 +1794,8 @@ if HAS_TRITON:
     ):
         LOG2E: tl.constexpr = 1.4426950408889634
         LN2: tl.constexpr = 0.6931471805599453
+
+        c_det_v = tl.load(c_det).to(tl.float32)
 
         pid_v = tl.program_id(0)
         v_offs = pid_v * BLOCK_V + tl.arange(0, BLOCK_V)
@@ -1871,7 +1878,7 @@ if HAS_TRITON:
             else:
                 logits = tl.dot(w_tile, tl.trans(h_tile), out_dtype=tl.float32)
                 quad_logits = tl.dot(w2_tile, tl.trans(q_tile), out_dtype=tl.float32)
-            logits = logits + c_det * quad_logits
+            logits = logits + c_det_v * quad_logits
             if HAS_BIAS:
                 logits = logits + b_tile[:, None]
 
@@ -1914,7 +1921,7 @@ if HAS_TRITON:
             else:
                 tl.store(dw_ptrs, dw_out, mask=v_mask[:, None] & d_mask[None, :])
         if NEEDS_DW2:
-            dw2_out = (dw2_acc * (1.0 / PROB_SCALE)) * (scale * c_det)
+            dw2_out = (dw2_acc * (1.0 / PROB_SCALE)) * (scale * c_det_v)
             dw2_ptrs = (
                 DW2_ptr
                 + v_offs[:, None].to(tl.int64) * stride_dw2v
