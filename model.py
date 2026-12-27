@@ -239,8 +239,12 @@ class _PowLUM3Fn(torch.autograd.Function):
 
         # Division-free derivative a'(g) for g > 0 (0 NaN/Inf even at 2^-133 BF16 subnormals).
         # Clamp exponent for tiny subnormals so exp2 never overflows.
-        exp_arg = ((p - 1.0) * log2_g).clamp(min=-126.0, max=80.0)
+        # P2-1 fix: when the raw exponent (p-1)*log2(g) < -126, the true derivative
+        # underflows fp32 and must be 0.0, not p * 2^-126 * (large log2_g term).
+        raw_exp_arg = (p - 1.0) * log2_g
+        exp_arg = raw_exp_arg.clamp(min=-126.0, max=80.0)
         a_prime_pos = p * torch.exp2(exp_arg) * (1.0 - 0.34657359027997264 * s * q * log2_g)
+        a_prime_pos = torch.where(raw_exp_arg < -126.0, torch.zeros_like(a_prime_pos), a_prime_pos)
         a_prime = torch.where(pos, a_prime_pos, torch.ones_like(g))
         phi_prime = a_prime * sig + a * sig * (1.0 - sig)
 
@@ -453,38 +457,31 @@ def _causal_dw_conv1d_eot_masked(
     return out
 
 
-_EOT_BITMASK_CACHE: dict[tuple[int, int, int], tuple[torch.Tensor, torch.Tensor]] = {}
-
-
 def _get_eot_bitmask(eot_mask: torch.Tensor, kernel_size: int) -> torch.Tensor:
-    """Cached [B, T] uint8 EOT tap bitmask, computed once per unique eot_mask tensor.
+    """[B, T] uint8 EOT tap bitmask for the fused dw-conv kernel.
 
-    The same `eot_mask` tensor is passed to every Canon-A/C layer within a single
-    `LoopedTransformer.forward`, so caching on (data_ptr, _version, kernel_size)
-    means the bitmask is built exactly once per forward and reused across all layers.
-    The cache value keeps a reference to the source `eot_mask` so its memory cannot
-    be reused by an unrelated tensor while the entry is alive (which would otherwise
-    alias a stale bitmask onto a new tensor at the same address).
+    P1-7 fix: the old code cached on (data_ptr(), _version, kernel_size) in a global
+    python dict, mutating module-level state inside the compiled call path. That is
+    incompatible with zero-graph-break torch.compile (data_ptr/_version are not
+    traceable, and the dict mutation is a side effect dynamo cannot replay).
+
+    The bitmask build is O(B*T*K) tensor ops (cumsum + pad + compare) - negligible
+    next to the conv itself - so we now just compute it inline. This is fully
+    torch.compile-clean: pure tensor ops, no data_ptr, no _version, no global state.
+    If per-forward reuse across Canon-A/C layers is ever needed, the caller can
+    compute it once and pass it down explicitly.
     """
-    key = (eot_mask.data_ptr(), eot_mask._version, int(kernel_size))
-    cached = _EOT_BITMASK_CACHE.get(key)
-    if cached is not None and cached[1].device == eot_mask.device:
-        return cached[1]
-    bm = build_eot_tap_bitmask(eot_mask, kernel_size)
-    # Keep cache small: evict entries for other devices / stale tensors.
-    if len(_EOT_BITMASK_CACHE) > 8:
-        _EOT_BITMASK_CACHE.clear()
-    _EOT_BITMASK_CACHE[key] = (eot_mask, bm)
-    return bm
+    return build_eot_tap_bitmask(eot_mask, kernel_size)
 
 
 class CausalDepthwiseConv1d(nn.Module):
     """Short causal depthwise Conv1D (Canon-A / Canon-C) with zero-init identity start."""
 
-    def __init__(self, dim: int, kernel_size: int = 4) -> None:
+    def __init__(self, dim: int, kernel_size: int = 4, use_fused_ops: bool = True) -> None:
         super().__init__()
         self.dim = dim
         self.kernel_size = kernel_size
+        self.use_fused_ops = bool(use_fused_ops)
         self.dw_conv = nn.Conv1d(
             in_channels=dim,
             out_channels=dim,
@@ -505,7 +502,8 @@ class CausalDepthwiseConv1d(nn.Module):
     ) -> torch.Tensor:
         B, T, _ = x.shape
         use_fused_eot = (
-            eot_mask is not None
+            self.use_fused_ops  # P1-4: --no-fused-ops must disable the CUDA EOT conv
+            and eot_mask is not None
             and x.is_cuda
             and cache is None  # fused kernel handles the no-cache (training) path
             and self.kernel_size > 1
@@ -1033,6 +1031,27 @@ def _run_sdpa(
 class GQAAttention(nn.Module):
     """Grouped-Query Attention with fused QKV, QK-Norm, RoPE, and native SDPA GQA."""
 
+    def __setattr__(self, name: str, value: Any) -> None:
+        # P2-2 fix: nn.Module.__setattr__ intercepts Module/Parameter assignments and
+        # registers them in _modules/_parameters DIRECTLY, bypassing property setters.
+        # So the qkv_proj/gate_proj property setters never run for Module values, and
+        # assigning a real qkv_proj/gate_proj while the fused qkv_gate_proj exists
+        # silently registers an unused submodule (forward uses the fused module, so
+        # the real one gets no gradients). Guard here instead: raise when someone
+        # tries to register qkv_proj/gate_proj while the fused module is present.
+        # The non-gated __init__ path is unaffected because qkv_gate_proj is not yet
+        # a registered module at the time qkv_proj is assigned there.
+        if name in ("qkv_proj", "gate_proj") and isinstance(value, nn.Module):
+            modules = self.__dict__.get("_modules", {})
+            if modules.get("qkv_gate_proj") is not None:
+                raise RuntimeError(
+                    f"cannot assign {name} while fused qkv_gate_proj exists: "
+                    "forward uses the fused module, so a real submodule would be "
+                    "unused (no gradients). Load legacy weights via "
+                    "_load_from_state_dict or convert_state_dict_to_fused instead."
+                )
+        super().__setattr__(name, value)
+
     def __init__(self, cfg: ModelConfig) -> None:
         super().__init__()
         self.dim = cfg.dim
@@ -1053,21 +1072,23 @@ class GQAAttention(nn.Module):
 
         # Fused QKV linear: 1 wider GEMM (dim -> q_dim + 2*kv_dim) instead of 3 small GEMMs.
         # Pass 2B: when attn_gate is enabled, the gate projection is fused into the
-        # same GEMM (`qkv_gate_proj`, dim -> q_dim + 2*kv_dim + n_heads, with bias on
-        # the gate rows only); `qkv_proj` / `gate_proj` remain as slice-view properties
-        # so existing checkpoints, Muon param_splits, and param-group rules are preserved.
+        # same GEMM (`qkv_gate_proj`, dim -> q_dim + 2*kv_dim + n_heads, bias=False);
+        # the gate bias lives in a separate `attn_gate_bias` (n_heads,) parameter that
+        # is added ONLY to the gate slice after splitting `fused`.
+        # P0-5 fix: Q/K/V must stay strictly bias-free during training. The old code
+        # used bias=True on the full fused projection, giving Q/K/V rows trainable
+        # biases that (a) changed the architecture vs the legacy bias-free qkv_proj
+        # after the first optimizer step and (b) were silently dropped on legacy
+        # checkpoint export, making roundtrip lossy.
         if self.use_gated_attn:
             self.qkv_gate_proj = nn.Linear(
-                self.dim, self.q_dim + 2 * self.kv_dim + self.n_heads, bias=True
+                self.dim, self.q_dim + 2 * self.kv_dim + self.n_heads, bias=False
             )
-            with torch.no_grad():
-                nn.init.zeros_(self.qkv_gate_proj.bias)
-                nn.init.constant_(
-                    self.qkv_gate_proj.bias[self.q_dim + 2 * self.kv_dim :], 1.0
-                )
+            self.attn_gate_bias = nn.Parameter(torch.ones(self.n_heads))
         else:
             self.qkv_proj = nn.Linear(self.dim, self.q_dim + 2 * self.kv_dim, bias=False)
             self.qkv_gate_proj: Optional[nn.Linear] = None
+            self.attn_gate_bias: Optional[nn.Parameter] = None
         self.o_proj = nn.Linear(self.q_dim, self.dim, bias=False)
 
         if self.per_head_qk_norm:
@@ -1096,11 +1117,15 @@ class GQAAttention(nn.Module):
     @qkv_proj.setter
     def qkv_proj(self, value: nn.Linear) -> None:
         # Non-gated configs assign a real nn.Linear here during __init__.
+        # Note: for Module values, nn.Module.__setattr__ bypasses this setter and
+        # registers directly in _modules; the P2-2 guard lives in __setattr__ above.
+        # This setter only runs for non-Module values (rare) and plain-attribute
+        # assignment paths that go through object.__setattr__.
         self.__dict__.setdefault("_modules", {})["qkv_proj"] = value
 
     @property
     def gate_proj(self) -> Optional[nn.Linear]:
-        """Slice view of the fused `qkv_gate_proj` gate rows (with bias), or None."""
+        """Slice view of the fused `qkv_gate_proj` gate rows (with `attn_gate_bias`), or None."""
         modules = self.__dict__.get("_modules", {})
         real = modules.get("gate_proj")
         if real is not None:
@@ -1108,11 +1133,19 @@ class GQAAttention(nn.Module):
         fused = modules.get("qkv_gate_proj")
         if fused is None:
             return None
-        return _LinearSliceView(fused, self.q_dim + 2 * self.kv_dim, self.n_heads)
+        # attn_gate_bias is a registered Parameter (lives in _parameters, found via
+        # nn.Module.__getattr__), not a plain __dict__ entry.
+        gate_bias = getattr(self, "attn_gate_bias", None)
+        return _LinearSliceView(
+            fused, self.q_dim + 2 * self.kv_dim, self.n_heads,
+            bias_override=gate_bias,
+        )
 
     @gate_proj.setter
     def gate_proj(self, value: Optional[nn.Linear]) -> None:
-        # Legacy assignment path; ignored when the fused module exists (read-only view).
+        # For Module values, nn.Module.__setattr__ bypasses this setter; the P2-2
+        # guard lives in __setattr__ above. This setter only runs for non-Module
+        # values and plain-attribute assignment paths.
         if value is not None:
             self.__dict__.setdefault("_modules", {})["gate_proj"] = value
 
@@ -1139,7 +1172,11 @@ class GQAAttention(nn.Module):
                     (state_dict.pop(qk), state_dict.pop(kk), state_dict.pop(vk)), dim=0
                 )
         fused_k = prefix + "qkv_gate_proj.weight"
-        fused_b = prefix + "qkv_gate_proj.bias"
+        # P0-5: qkv_gate_proj is bias-free; the gate bias is `attn_gate_bias`.
+        # Accept BOTH the new layout (attn_gate_bias) and the old fused-bias layout
+        # (qkv_gate_proj.bias with zeroed Q/K/V rows) for checkpoint roundtrip.
+        gate_bias_k = prefix + "attn_gate_bias"
+        legacy_fused_b = prefix + "qkv_gate_proj.bias"
         gate_w, gate_b = prefix + "gate_proj.weight", prefix + "gate_proj.bias"
         if fused_k not in state_dict and qkv_k in state_dict and gate_w in state_dict:
             w_qkv, w_g = state_dict[qkv_k], state_dict[gate_w]
@@ -1155,17 +1192,17 @@ class GQAAttention(nn.Module):
                     (state_dict.pop(qkv_k), state_dict.pop(gate_w)), dim=0
                 )
                 if b_g is not None:
-                    state_dict[fused_b] = torch.cat(
-                        (
-                            torch.zeros(
-                                self.q_dim + 2 * self.kv_dim,
-                                dtype=b_g.dtype,
-                                device=b_g.device,
-                            ),
-                            state_dict.pop(gate_b),
-                        ),
-                        dim=0,
-                    )
+                    state_dict[gate_bias_k] = state_dict.pop(gate_b)
+        # Old fused layout: qkv_gate_proj.bias (full length, Q/K/V rows zeroed).
+        # Split off the gate rows into attn_gate_bias and drop the fused bias key.
+        if legacy_fused_b in state_dict and gate_bias_k not in state_dict:
+            b_full = state_dict.pop(legacy_fused_b)
+            qkv_rows = self.q_dim + 2 * self.kv_dim
+            if b_full.ndim == 1 and b_full.shape[0] == qkv_rows + self.n_heads:
+                state_dict[gate_bias_k] = b_full[qkv_rows:].contiguous()
+            else:
+                # Unexpected shape: put it back so strict loading reports it.
+                state_dict[legacy_fused_b] = b_full
         super()._load_from_state_dict(
             state_dict, prefix, local_metadata, strict, missing_keys, unexpected_keys, error_msgs
         )
@@ -1184,10 +1221,14 @@ class GQAAttention(nn.Module):
         B, T, _ = x.shape
         gate_logits: Optional[torch.Tensor] = None
         if self.qkv_gate_proj is not None:
-            # Pass 2B: ONE fused GEMM produces qkv + attn gate logits; split afterward.
+            # Pass 2B: ONE fused bias-free GEMM produces qkv + attn gate pre-bias;
+            # split afterward, then add attn_gate_bias ONLY to the gate slice (P0-5:
+            # Q/K/V stay strictly bias-free).
             fused = self.qkv_gate_proj(x)
             qkv = fused[..., : self.q_dim + 2 * self.kv_dim]
             gate_logits = fused[..., self.q_dim + 2 * self.kv_dim :]
+            if self.attn_gate_bias is not None:
+                gate_logits = gate_logits + self.attn_gate_bias.to(dtype=gate_logits.dtype)
         else:
             qkv = self.qkv_proj(x)
 
@@ -1364,8 +1405,9 @@ class TransformerBlock(nn.Module):
             self.delta_gate_up = None
             self.delta_loop_scale = None
         if self.use_canon_ac:
-            self.canon_a: Optional[CausalDepthwiseConv1d] = CausalDepthwiseConv1d(cfg.dim, kernel_size=4)
-            self.canon_c: Optional[CausalDepthwiseConv1d] = CausalDepthwiseConv1d(cfg.dim, kernel_size=4)
+            _fused = bool(getattr(cfg, "use_fused_ops", True))
+            self.canon_a: Optional[CausalDepthwiseConv1d] = CausalDepthwiseConv1d(cfg.dim, kernel_size=4, use_fused_ops=_fused)
+            self.canon_c: Optional[CausalDepthwiseConv1d] = CausalDepthwiseConv1d(cfg.dim, kernel_size=4, use_fused_ops=_fused)
         else:
             self.canon_a = None
             self.canon_c = None
@@ -1600,14 +1642,25 @@ class _LinearSliceView:
     the single `emb_proj_out_quad` parameter, and `attn.gate_proj` is a slice of the fused
     `qkv_gate_proj`. The view is NOT an nn.Module, so it never appears in
     `named_modules()` / `state_dict()`; the fused parameter keeps one canonical key.
+
+    P0-5: `qkv_gate_proj` is now bias-free; the gate bias lives in the separate
+    `attn_gate_bias` parameter. `_LinearSliceView` accepts an optional `bias_override`
+    tensor so the `gate_proj` view can still expose a `.bias` for legacy compat.
     """
 
-    __slots__ = ("_fused", "_start", "_size")
+    __slots__ = ("_fused", "_start", "_size", "_bias_override")
 
-    def __init__(self, fused: nn.Linear, start: int, size: int) -> None:
+    def __init__(
+        self,
+        fused: nn.Linear,
+        start: int,
+        size: int,
+        bias_override: Optional[torch.Tensor] = None,
+    ) -> None:
         self._fused = fused
         self._start = int(start)
         self._size = int(size)
+        self._bias_override = bias_override
 
     @property
     def weight(self) -> torch.Tensor:
@@ -1615,6 +1668,8 @@ class _LinearSliceView:
 
     @property
     def bias(self) -> Optional[torch.Tensor]:
+        if self._bias_override is not None:
+            return self._bias_override
         b = self._fused.bias
         if b is None:
             return None
@@ -1794,14 +1849,14 @@ class BaseFactorizedLM(nn.Module):
                 if mod.delta_gate_up is not None:
                     nn.init.zeros_(mod.delta_gate_up.weight)
                     nn.init.zeros_(mod.delta_gate_up.bias)
-        # Pass 2B: fused qkv_gate_proj gate rows keep the conservative bias=1.0 init
-        # (the generic linear loop above zeroes the full fused bias).
+        # Pass 2B: fused qkv_gate_proj gate rows keep the conservative bias=1.0 init.
+        # P0-5: the gate bias is the separate `attn_gate_bias` parameter (qkv_gate_proj
+        # is bias-free), already initialized to ones in GQAAttention.__init__.
         for mod in self.modules():
             if isinstance(mod, GQAAttention) and mod.qkv_gate_proj is not None:
                 with torch.no_grad():
-                    nn.init.constant_(
-                        mod.qkv_gate_proj.bias[mod.q_dim + 2 * mod.kv_dim :], 1.0
-                    )
+                    if mod.attn_gate_bias is not None:
+                        nn.init.constant_(mod.attn_gate_bias, 1.0)
         if use_peri_ln:
             # Scale h_0 = emb_proj_in(tok_emb(x)) to unit RMS so Peri-LN residual additions
             # do not drown input token embeddings to -40 dB SNR (P0-1).
@@ -2102,7 +2157,18 @@ class BaseFactorizedLM(nn.Module):
     def set_fused_ops(self, enabled: bool) -> None:
         self.cfg.use_fused_ops = bool(enabled)
         for mod in self.modules():
-            if isinstance(mod, (GQAAttention, SwiGLU, TransformerBlock, EngramGate, EngramPLESite)):
+            if isinstance(
+                mod,
+                (
+                    GQAAttention,
+                    SwiGLU,
+                    TransformerBlock,
+                    EngramGate,
+                    EngramPLESite,
+                    EngramTableV4,
+                    CausalDepthwiseConv1d,
+                ),
+            ):
                 mod.use_fused_ops = bool(enabled)
 
     def _run_block_residual(
@@ -2354,6 +2420,7 @@ class LoopedTransformer(BaseFactorizedLM):
                     eot_token_id=getattr(cfg, "eot_token_id", None),
                     use_count_sketch=bool(getattr(cfg, "engram_count_sketch", True)),
                     freq_mask_tau=int(getattr(cfg, "engram_freq_mask_tau", 8)),
+                    use_fused_ops=bool(getattr(cfg, "use_fused_ops", True)),
                 )
                 decay = float(getattr(cfg, "engram_loop_depth_decay", 0.35))
                 self.engram_post_prelude: Optional[nn.Module] = EngramPLESite(
@@ -3157,8 +3224,16 @@ def convert_state_dict_to_fused(
     """Convert legacy unfused (q/k/v_proj, gate/up_proj, 8-table engram) state_dict to fused format.
 
     Returns a new dict without mutating the input. Already-fused dicts are returned unchanged.
+
+    P1-3 fix: legacy Q/K/V + gate now converts completely to `qkv_gate_proj` in ONE
+    pass. The old code iterated a snapshot of the keys, so a `qkv_proj.weight`
+    created earlier in the same loop (from q/k/v_proj) was never revisited for gate
+    fusion. The q/k/v -> qkv and qkv+gate -> qkv_gate steps are now separate passes.
+    P0-5: the gate bias maps to `attn_gate_bias` (qkv_gate_proj is bias-free).
     """
     out = dict(state_dict)
+
+    # Pass A: legacy q/k/v_proj -> qkv_proj (so pass B can fuse qkv+gate in one go).
     for k in list(out.keys()):
         if k.endswith(".attn.q_proj.weight"):
             prefix = k[: -len("q_proj.weight")]
@@ -3167,7 +3242,9 @@ def convert_state_dict_to_fused(
             qkv_k = prefix + "qkv_proj.weight"
             if qkv_k not in out and kk in out and vk in out:
                 out[qkv_k] = torch.cat((out.pop(k), out.pop(kk), out.pop(vk)), dim=0)
-        elif k.endswith(".ffn.gate_proj.weight"):
+
+    for k in list(out.keys()):
+        if k.endswith(".ffn.gate_proj.weight"):
             prefix = k[: -len("gate_proj.weight")]
             uk = prefix + "up_proj.weight"
             gu_k = prefix + "gate_up_proj.weight"
@@ -3183,27 +3260,18 @@ def convert_state_dict_to_fused(
                     out[fused_k] = torch.cat((out.pop(k), out.pop(quad_k)), dim=0)
         elif k.endswith(".attn.qkv_proj.weight"):
             # Pass 2B: fuse legacy qkv_proj + attn gate_proj -> qkv_gate_proj.
+            # P0-5: qkv_gate_proj is bias-free; gate bias -> `attn_gate_bias`.
             prefix = k[: -len("qkv_proj.weight")]
             gw_k = prefix + "gate_proj.weight"
             gb_k = prefix + "gate_proj.bias"
             fused_w = prefix + "qkv_gate_proj.weight"
-            fused_b = prefix + "qkv_gate_proj.bias"
+            gate_bias_k = prefix + "attn_gate_bias"
             if fused_w not in out and gw_k in out:
                 w_g, w_qkv = out[gw_k], out[k]
                 if w_qkv.ndim == 2 and w_g.ndim == 2 and w_qkv.shape[1] == w_g.shape[1]:
-                    n_qkv_rows = w_qkv.shape[0]
                     out[fused_w] = torch.cat((out.pop(k), out.pop(gw_k)), dim=0)
                     if gb_k in out:
-                        b_g = out.pop(gb_k)
-                        out[fused_b] = torch.cat(
-                            (
-                                torch.zeros(
-                                    n_qkv_rows, dtype=b_g.dtype, device=b_g.device
-                                ),
-                                b_g,
-                            ),
-                            dim=0,
-                        )
+                        out[gate_bias_k] = out.pop(gb_k)
 
     # Fuse legacy 8-table Engram embeddings (tables_2gram.*, tables_3gram.*) -> table.weight
     # Prefix-agnostic so DDP `module.` and torch.compile `_orig_mod.` wrappers work symmetrically.
@@ -3291,13 +3359,20 @@ def convert_state_dict_to_unfused(
                 w_qkv, w_g = w_fused.split((qkv_rows, w_fused.shape[0] - qkv_rows), dim=0)
                 out[prefix + "qkv_proj.weight"] = w_qkv.contiguous()
                 out[prefix + "gate_proj.weight"] = w_g.contiguous()
-                b_key = prefix + "qkv_gate_proj.bias"
-                if b_key in out:
-                    b_fused = out.pop(b_key)
+                # P0-5: gate bias lives in `attn_gate_bias` (new) or the legacy
+                # fused `qkv_gate_proj.bias` (old checkpoints). Export both to
+                # `gate_proj.bias` for an exact legacy roundtrip.
+                gb_new = prefix + "attn_gate_bias"
+                gb_old = prefix + "qkv_gate_proj.bias"
+                if gb_new in out:
+                    out[prefix + "gate_proj.bias"] = out.pop(gb_new).contiguous()
+                elif gb_old in out:
+                    b_fused = out.pop(gb_old)
                     out[prefix + "gate_proj.bias"] = b_fused[qkv_rows:].contiguous()
             else:
                 out[prefix + "qkv_proj.weight"] = w_fused.contiguous()
                 out.pop(prefix + "qkv_gate_proj.bias", None)
+                out.pop(prefix + "attn_gate_bias", None)
 
     for k in list(out.keys()):
         if k == "engram_table.table.weight" or k.endswith(".engram_table.table.weight"):
@@ -3432,6 +3507,19 @@ def get_optimizer_param_groups(
             name = name[len("_orig_mod."):] if name.startswith("_orig_mod.") else name[len("module."):]
         if name.startswith("engram_table."):
             engram_table_params.append(p)
+        elif name.endswith(".attn.attn_gate_bias") or name.endswith("attn_gate_bias"):
+            # P0-5/P1-2: the separate gate bias is 1-D, stays in no-decay (matches
+            # legacy gate_proj.bias grouping).
+            no_decay_params.append(p)
+        elif ".attn.qkv_gate_proj.weight" in name or name.endswith(".attn.qkv_gate_proj.weight"):
+            # P1-2 fix: qkv_gate_proj.weight holds the Q/K/V rows (which legacy
+            # grouped INTO the decay set) plus the gate rows (legacy no-decay).
+            # The old code put the ENTIRE fused weight in no-decay, silently
+            # changing weight decay for Q/K/V vs legacy. Since the parameter cannot
+            # be split across groups, match the dominant/legacy-QKV behavior: put
+            # the fused weight in the DECAY group (same as legacy qkv_proj.weight).
+            # The gate rows are a tiny fraction (n_heads vs q_dim+2*kv_dim rows).
+            decay_params.append(p)
         elif (
             p.ndim < 2
             or name.endswith(".bias")
@@ -3452,7 +3540,6 @@ def get_optimizer_param_groups(
             or ".attn.gate_proj." in name
             or name.startswith("attn.gate_proj.")
             or name.endswith(".attn.gate_proj")
-            or ".attn.qkv_gate_proj." in name
         ):
             no_decay_params.append(p)
         else:

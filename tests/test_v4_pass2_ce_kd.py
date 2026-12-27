@@ -601,12 +601,28 @@ def test_multi_exit_ce_fused_kernel_parity_cuda(E):
 
 @requires_cuda_triton
 def test_multi_exit_ce_fp8_kernel_runs_cuda():
-    """FP8 mode runs on CUDA and stays close to the full-precision result."""
+    """FP8 mode runs on CUDA and stays close to the full-precision result.
+
+    P0-1 (stage 2 gate fix): also calls .backward() and checks gradients flow and
+    are finite -- the old test only checked forward loss cosine, missing the
+    undefined-variable compile crash in the FP8 dx kernel backward path.
+    """
     h, q, w, c, t, b = _make_multi_ce_inputs(E=3, V=512, D=64, N=129, seed=52)
-    h, q, w, b = h.cuda(), q.cuda(), w.cuda(), b.cuda()
+    # Move to CUDA as leaf tensors with requires_grad (`.cuda()` on a requires_grad
+    # tensor yields a non-leaf, so detach first then re-enable grad).
+    h = h.detach().cuda().requires_grad_(True)
+    q = q.detach().cuda().requires_grad_(True)
+    w = w.detach().cuda().requires_grad_(True)
+    b = b.detach().cuda().requires_grad_(True)
     c, t = c.cuda(), t.cuda()
     ref = triton_quad_rbf_multi_cross_entropy(h, q, w, t, c_det=c, bias=b)
     fp8 = triton_quad_rbf_multi_cross_entropy(h, q, w, t, c_det=c, bias=b, fp8_ce=True)
     # FP8 is lossy by design; require only a loose cosine-level agreement here.
     cos = F.cosine_similarity(fp8.flatten(), ref.flatten(), dim=0)
     assert float(cos) > 0.99
+    # P0-1: backward must not crash (undefined vars) and grads must be finite.
+    fp8.sum().backward()
+    assert h.grad is not None and torch.isfinite(h.grad.float()).all()
+    assert q.grad is not None and torch.isfinite(q.grad.float()).all()
+    assert w.grad is not None and torch.isfinite(w.grad.float()).all()
+    assert b.grad is not None and torch.isfinite(b.grad.float()).all()

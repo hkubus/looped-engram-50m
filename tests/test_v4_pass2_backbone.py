@@ -164,24 +164,33 @@ def test_qkv_gate_fused_forward_parity():
     assert attn.qkv_gate_proj is not None
     qkv_rows = attn.q_dim + 2 * attn.kv_dim
     assert attn.qkv_gate_proj.weight.shape == (qkv_rows + attn.n_heads, attn.dim)
+    # P0-5: qkv_gate_proj is bias-free; gate bias is the separate attn_gate_bias.
+    assert attn.qkv_gate_proj.bias is None
+    assert attn.attn_gate_bias is not None
+    assert attn.attn_gate_bias.shape == (attn.n_heads,)
 
     x = torch.randn(2, 7, attn.dim)
     fused = attn.qkv_gate_proj(x)
     qkv_f, gate_f = fused[..., :qkv_rows], fused[..., qkv_rows:]
 
-    # reference: separate GEMMs on the slices
+    # reference: separate GEMMs on the slices. P0-5: qkv_gate_proj is bias-free, so
+    # the RAW GEMM output has no bias on ANY row; attn_gate_bias is added to the gate
+    # slice later in forward() after splitting.
     w = attn.qkv_gate_proj.weight
-    b = attn.qkv_gate_proj.bias
-    qkv_r = F.linear(x, w[:qkv_rows])  # no bias on qkv rows
-    gate_r = F.linear(x, w[qkv_rows:], b[qkv_rows:])
+    b = attn.attn_gate_bias
+    qkv_r = F.linear(x, w[:qkv_rows], None)  # no bias on qkv rows
+    gate_r = F.linear(x, w[qkv_rows:], None)  # raw GEMM: no bias yet
 
     assert torch.equal(qkv_f, qkv_r)
     assert torch.equal(gate_f, gate_r)
+    # gate bias is added in forward() after slicing:
+    assert torch.equal(gate_f + b, F.linear(x, w[qkv_rows:], b))
 
     # slice-view properties
     assert torch.equal(attn.qkv_proj.weight, w[:qkv_rows])
+    assert attn.qkv_proj.bias is None  # P0-5: Q/K/V strictly bias-free
     assert torch.equal(attn.gate_proj.weight, w[qkv_rows:])
-    assert torch.equal(attn.gate_proj.bias, b[qkv_rows:])
+    assert torch.equal(attn.gate_proj.bias, b)
 
 
 def test_qkv_gate_full_attention_parity():
@@ -203,9 +212,9 @@ def test_qkv_gate_full_attention_parity():
         # manual reference with separate GEMMs
         qkv_rows = attn.q_dim + 2 * attn.kv_dim
         w = attn.qkv_gate_proj.weight
-        b = attn.qkv_gate_proj.bias
+        b = attn.attn_gate_bias  # P0-5: separate gate bias
         qkv = F.linear(x, w[:qkv_rows])
-        gate_logits = F.linear(x, w[qkv_rows:], b[qkv_rows:])
+        gate_logits = F.linear(x, w[qkv_rows:], b)
         # verify the gate application matches: sigmoid(gate) applied post-transpose
         assert gate_logits.shape == (2, 7, attn.n_heads)
 
@@ -274,9 +283,9 @@ def test_qkv_gate_muon_param_splits():
     assert splits_map[idx] == expected, f"splits {splits_map[idx]} != {expected}"
     assert sum(splits_map[idx]) == w.shape[0]
 
-    # bias must be in adamw_no_decay, not muon
+    # bias must be in adamw_no_decay, not muon (P0-5: attn_gate_bias, not qkv_gate_proj.bias)
     named = dict(m.named_parameters())
-    bias = named["prelude.0.attn.qkv_gate_proj.bias"]
+    bias = named["prelude.0.attn.attn_gate_bias"]
     group_of = {}
     for g in opt.param_groups:
         for p in g["params"]:
@@ -788,7 +797,7 @@ def test_full_v4_forward_backward_with_fusions():
     named = dict(m.named_parameters())
     assert named["emb_proj_out_quad.weight"].grad is not None
     assert named["prelude.0.attn.qkv_gate_proj.weight"].grad is not None
-    assert named["prelude.0.attn.qkv_gate_proj.bias"].grad is not None
+    assert named["prelude.0.attn.attn_gate_bias"].grad is not None  # P0-5
 
     # grad shapes match param shapes
     for name, p in named.items():

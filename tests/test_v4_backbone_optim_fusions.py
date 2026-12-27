@@ -339,16 +339,24 @@ def test_fused_add_rms_norm_d576_parity():
 
 
 def _eager_olt_add_rms_norm(d, z, w, olt_eps=1e-6, norm_eps=1e-6):
-    """Eager reference: olt_tangential_project + add + rms_norm."""
+    """Eager reference: olt_tangential_project + add + rms_norm.
+
+    P1-6: rstd and y are computed from the ROUNDED h (cast to output dtype and back),
+    matching the fused op's forward/backward-consistent behavior. In fp32 this is a
+    no-op (h is already fp32); in bf16/fp16 it rounds h first so that the rstd used
+    in forward equals what the backward recomputes from the stored rounded h_out.
+    """
     df = d.float()
     zf = z.float()
     dot = (df * zf).sum(dim=-1, keepdim=True)
     z_sq = (zf * zf).sum(dim=-1, keepdim=True) + olt_eps
     d_perp = df - (dot / z_sq) * zf
     h = zf + d_perp
-    rstd = torch.rsqrt(h.pow(2).mean(dim=-1, keepdim=True) + norm_eps)
-    y = (h * rstd * w.float()).to(d.dtype)
-    return y, h.to(d.dtype)
+    h_out = h.to(d.dtype)
+    h_rounded = h_out.float()  # P1-6: rstd from rounded h (fwd/bwd consistent)
+    rstd = torch.rsqrt(h_rounded.pow(2).mean(dim=-1, keepdim=True) + norm_eps)
+    y = (h_rounded * rstd * w.float()).to(d.dtype)
+    return y, h_out
 
 
 def test_fused_olt_add_rms_norm_fwd_parity():

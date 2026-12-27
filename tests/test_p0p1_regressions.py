@@ -339,9 +339,20 @@ def test_no_per_step_grad_norm_sync_on_normal_steps(tmp_path: Path):
     ):
         train.train(args)
 
-    # Only step 1 (start_step+1) and step 5 (total_steps) should sync grad_norm, not steps 2, 3, 4.
-    # On log steps, train.py fuses grad_norm finiteness into the 3-scalar loss .tolist() sync.
-    assert torch_isfinite_calls == 0
+    # P0-6 (stage 2 gate fix): device-side torch.isfinite(total_norm) now runs on
+    # EVERY step (including non-log steps) as part of the NaN/Inf grad guard. This
+    # is intentional and correct: torch.isfinite returns a device tensor and does
+    # NOT cause a host sync. The old assertion (torch_isfinite_calls == 0) encoded
+    # the P0-6 bug itself -- skipping the finiteness check on non-log steps is what
+    # allowed NaN grads to corrupt weights.
+    # 5 steps x 1 grad-norm group (backbone only; plain_50m has no engram) = 5
+    # device-side isfinite calls. None of these sync to host.
+    assert torch_isfinite_calls == 5, (
+        f"expected 5 device-side isfinite guard calls (1 per step), got {torch_isfinite_calls}"
+    )
+    # The real no-host-sync invariant: only step 1 (start_step+1) and step 5
+    # (total_steps) sync grad_norm to the HOST, not steps 2, 3, 4. On log steps,
+    # train.py fuses grad_norm finiteness into the 3-scalar loss .tolist() sync.
     assert fused_grad_norm_sync_calls == 2
 
 

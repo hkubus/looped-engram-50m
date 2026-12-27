@@ -44,6 +44,14 @@ def has_triton_ce() -> bool:
     return HAS_TRITON and os.environ.get("NO_FUSED_OPS", "0") != "1"
 
 
+# P1-1 fix: advertise on-the-fly W2 support. All fused Triton CE entry points
+# (single/dual/multi, fwd+bwd) accept `weight_h2=None` and rebuild w2 tiles in
+# registers from the streamed W tiles plus the tiny [D] `w2_mean` vector, so no
+# [V, D] W2 tensor (and no [V, D] autograd graph) is ever materialized. Verified
+# by tests/test_v4_gate_r1_fixes.py::test_supports_onfly_w2_path_complete.
+SUPPORTS_ONFLY_W2 = True
+
+
 def _next_pow2(n: int) -> int:
     if n <= 1:
         return 1
@@ -3211,6 +3219,15 @@ if HAS_TRITON:
                 # accumulation dequantizes to fp32 so the e5m2/e4m3 tile dtypes
                 # never mix inside one tl.dot (sm_120 requires matching operand
                 # dtypes). W/W2 are dequantized with their per-tile scales.
+                # P0-1 fix: w_absmax/w2_absmax/w_scale/w2_scale/w_mm/w2_mm must be
+                # assigned in the FP8 branch too (they were only assigned in the
+                # else branch, so FP8_MODE hit undefined variables at compile time).
+                w_absmax = tl.max(tl.abs(w_tile.to(tl.float32)))
+                w2_absmax = tl.max(tl.abs(w2_tile.to(tl.float32)))
+                w_scale = tl.where(w_absmax > 0.0, w_absmax / FP8_MAX, 1.0)
+                w2_scale = tl.where(w2_absmax > 0.0, w2_absmax / FP8_MAX, 1.0)
+                w_mm = (w_tile.to(tl.float32) / w_scale).to(tl.float8e4nv)
+                w2_mm = (w2_tile.to(tl.float32) / w2_scale).to(tl.float8e4nv)
                 w_fp32 = w_mm.to(tl.float32) * w_scale
                 w2_fp32 = w2_mm.to(tl.float32) * w2_scale
             else:
@@ -3453,7 +3470,11 @@ if HAS_TRITON:
             )
             lse_ptrs_list.append(LSE_ptr + e.to(tl.int64) * stride_lse_e + n_init)
         h_step = BLOCK_N * stride_hd
-        q_step = BLOCK_N * stride_qen
+        # P0-2 fix: q advances by the TOKEN stride (stride_qd), not the exit stride
+        # (stride_qen). Using stride_qen made the pointer jump by BLOCK_N * N * D
+        # instead of BLOCK_N * D, corrupting dW/dW2 for every token tile after the
+        # first on CUDA multi-exit quad-rbf ce backward.
+        q_step = BLOCK_N * stride_qd
 
         for n_start in range(0, N, BLOCK_N):
             if EVEN_N:

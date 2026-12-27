@@ -1307,30 +1307,34 @@ def load_optimizer_state_compat(
                                                 dim=0,
                                             )
                                         }
-                    elif pname.endswith(".attn.qkv_gate_proj.bias"):
-                        # Pass 2B: legacy gate_proj.bias -> fused bias (qkv rows zero).
-                        prefix = pname[: -len("qkv_gate_proj.bias")]
+                    elif pname.endswith(".attn.attn_gate_bias"):
+                        # P0-5: gate bias is now a standalone `attn_gate_bias` param.
+                        # Legacy gate_proj.bias maps directly (same shape, no fuse).
+                        prefix = pname[: -len("attn_gate_bias")]
                         gb_src = prefix + "gate_proj.bias"
+                        # Also accept the old fused qkv_gate_proj.bias layout:
+                        # take the gate rows (tail) from it.
+                        old_fused_b = prefix + "qkv_gate_proj.bias"
                         if gb_src in old_name_to_state:
                             gst = old_name_to_state[gb_src]
-                            fused_st = _fuse_state_entries(
-                                [
-                                    {
-                                        k: (
-                                            torch.zeros(
-                                                p.shape[0] - v.shape[0],
-                                                dtype=v.dtype,
-                                                device=v.device,
-                                            )
-                                            if isinstance(v, torch.Tensor) and v.ndim == 1
-                                            else v
-                                        )
-                                        for k, v in gst.items()
-                                    },
-                                    gst,
-                                ],
-                                p.shape,
-                            )
+                            if _state_matches_shape(gst, p.shape):
+                                new_state[new_pid] = _clone_state_entry(gst)
+                                matched += 1
+                                continue
+                        if old_fused_b in old_name_to_state:
+                            gst = old_name_to_state[old_fused_b]
+                            for sk, sv in gst.items():
+                                if isinstance(sv, torch.Tensor) and sv.ndim == 1 and sv.shape[0] > p.shape[0]:
+                                    gst[sk] = sv[-p.shape[0]:].contiguous()
+                            if _state_matches_shape(gst, p.shape):
+                                new_state[new_pid] = _clone_state_entry(gst)
+                                matched += 1
+                                continue
+                    elif pname.endswith(".attn.qkv_gate_proj.bias"):
+                        # Legacy fused-bias checkpoints (pre-P0-5): the fused bias no
+                        # longer exists as a parameter. The gate rows were migrated
+                        # into `attn_gate_bias` above; nothing to do here.
+                        continue
                     elif pname.endswith("emb_proj_out_quad.weight"):
                         # Pass 2B: legacy emb_proj_out + emb_proj_quad -> fused head.
                         prefix = pname[: -len("emb_proj_out_quad.weight")]

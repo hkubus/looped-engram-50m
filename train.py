@@ -1486,8 +1486,24 @@ def train(args: argparse.Namespace) -> dict:
                 if clip_groups:
                     norms = combined_grad_norms(clip_groups, device)
                     for params, total_norm in zip(clip_groups, norms):
+                        # P0-6 fix: non-finite total_norm (NaN/Inf grads) must produce
+                        # a ZERO update, never bake NaN into weights. Two parts:
+                        # (1) clamp(nan, max=1.0) is nan, so replace the coef with 0
+                        #     via where(isfinite(norm), coef, 0) -- device-side.
+                        # (2) NaN*0=NaN and inf*0=NaN in IEEE-754, so multiplying
+                        #     grads by a zero coef does NOT clean them. We therefore
+                        #     also masked_fill_ the grads with the broadcast device-side
+                        #     finite flag, which overwrites NaN/Inf with 0.0 (a true
+                        #     selection, not a multiplication). Both stay on device:
+                        #     zero host syncs.
+                        finite = torch.isfinite(total_norm)
                         clip_coef = args.grad_clip / (total_norm + 1e-6)
                         clip_coef_clamped = torch.clamp(clip_coef, max=1.0)
+                        clip_coef_clamped = torch.where(
+                            finite,
+                            clip_coef_clamped,
+                            torch.zeros_like(clip_coef_clamped),
+                        )
                         dense_grads = [
                             p.grad
                             for p in params
@@ -1498,27 +1514,54 @@ def train(args: argparse.Namespace) -> dict:
                                 dense_grads,
                                 clip_coef_clamped.to(device=dense_grads[0].device),
                             )
+                            # Clean residual non-finite values (NaN*0=NaN case).
+                            # masked_fill_ with a 0-d broadcast mask is in-place and
+                            # a no-op when the group norm is finite.
+                            not_finite = ~finite
+                            for g in dense_grads:
+                                g.masked_fill_(not_finite, 0.0)
                         for p in params:
                             if p.grad is not None and p.grad.is_sparse:
                                 p.grad = p.grad.coalesce()
                                 p.grad.values().mul_(
                                     clip_coef_clamped.to(device=p.grad.device)
                                 )
+                                p.grad.values().masked_fill_(~finite, 0.0)
                     if backbone_clip_params:
                         grad_norm_t = norms[0]
                     if engram_clip_params:
                         engram_grad_norm_t = norms[-1] if backbone_clip_params else norms[0]
-            elif not scaler.is_enabled() and is_log_step:
-                # --grad-clip 0 path: only compute grad norms on log steps. On non-log
-                # steps we skip both the norm computation and the finiteness host sync
-                # (bool(finite_t.item())), eliminating a per-step D2H sync. Non-finite
-                # grads surface as NaN losses at the next log step, matching the
-                # GradScaler path which also defers inf/nan detection to GPU-side checks.
+            elif not scaler.is_enabled():
+                # --grad-clip 0 path. P0-6 fix: non-log steps previously skipped the
+                # norm computation entirely, so a NaN/Inf grad flowed straight into
+                # optimizer.step() and corrupted weights for up to log_every steps.
+                # Now we ALWAYS compute the combined norm (device-side, zero host
+                # syncs) and zero out non-finite grads via masked_fill_ with the
+                # broadcast device-side finite flag before the optimizer step.
+                # The host only reads the norm on log steps (for logging + the
+                # skip-step warning), same as before.
                 norm_groups = [
                     g for g in (backbone_clip_params, engram_clip_params) if g
                 ]
                 if norm_groups:
                     norms = combined_grad_norms(norm_groups, device)
+                    for params, total_norm in zip(norm_groups, norms):
+                        finite = torch.isfinite(total_norm)
+                        not_finite = ~finite
+                        dense_grads = [
+                            p.grad
+                            for p in params
+                            if p.grad is not None and not p.grad.is_sparse
+                        ]
+                        # Zero any group whose grad norm is non-finite so NaN/Inf
+                        # never reaches optimizer.step(). masked_fill_ overwrites
+                        # (unlike mul by 0 which leaves NaN*0=NaN). No-op when finite.
+                        for g in dense_grads:
+                            g.masked_fill_(not_finite, 0.0)
+                        for p in params:
+                            if p.grad is not None and p.grad.is_sparse:
+                                p.grad = p.grad.coalesce()
+                                p.grad.values().masked_fill_(not_finite, 0.0)
                     if backbone_clip_params:
                         grad_norm_t = norms[0]
                     if engram_clip_params:
@@ -1577,12 +1620,13 @@ def train(args: argparse.Namespace) -> dict:
                     else:
                         optimizer.step()
                 else:
-                    # Non-log step (or no grad norm computed): step directly with zero
-                    # host syncs. clip_grad_norm_ (when --grad-clip > 0) already ran
-                    # GPU-side without syncing; the per-step bool(finite_t.item()) guard
-                    # is eliminated. Non-finite grads surface as NaN losses/grad norms
-                    # at the next log step, matching the GradScaler path which also
-                    # defers inf/nan detection to GPU-side checks.
+                    # Non-log step: step directly with zero host syncs. The device-side
+                    # finite guard (P0-6) already zeroed any non-finite grads above
+                    # (via the where(isfinite(norm), coef, 0) mask on clip_coef for
+                    # --grad-clip > 0, or the zero_coef mask for --grad-clip 0), so
+                    # NaN/Inf can never reach optimizer.step() and corrupt weights.
+                    # The host only reads grad norms on log steps (for logging + the
+                    # skip-step warning), same as before.
                     optimizer.step()
 
             tokens_seen += tokens_per_step

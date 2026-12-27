@@ -26,6 +26,7 @@ from fused_ops import (
     fused_add_rms_norm,
     fused_engram_v4_hash_gather,
     fused_ple_residual,
+    ple_residual_ref,
 )
 
 
@@ -403,6 +404,7 @@ class EngramTableV4(nn.Module):
         eot_token_id: Optional[int] = None,
         use_count_sketch: bool = True,
         freq_mask_tau: int = 8,
+        use_fused_ops: bool = True,
     ) -> None:
         super().__init__()
         self.vocab_size = int(vocab_size)
@@ -410,6 +412,7 @@ class EngramTableV4(nn.Module):
         self.d_head = int(d_head)
         self.eot_token_id = None if eot_token_id is None else int(eot_token_id)
         self.use_count_sketch = bool(use_count_sketch)
+        self.use_fused_ops = bool(use_fused_ops)
         self.primes_2gram = tuple(int(p) for p in primes_2gram)
         self.primes_3gram = tuple(int(p) for p in primes_3gram)
         self.all_primes = self.primes_2gram + self.primes_3gram
@@ -545,7 +548,9 @@ class EngramTableV4(nn.Module):
                     b_mask[b_i] = keep
                 gathered = gathered * b_mask.unsqueeze(-1)
             hash_vec = gathered.reshape(B, T, self.hash_dim)
-        else:
+        elif self.use_fused_ops:
+            # P0-3: fused_engram_v4_hash_gather is now gradient-correct (hash via
+            # custom_op + differentiable F.embedding gather), safe for training.
             hash_vec = fused_engram_v4_hash_gather(
                 c0,
                 c1,
@@ -560,6 +565,21 @@ class EngramTableV4(nn.Module):
                 self.n_heads,
                 self.d_head,
             )
+        else:
+            # Eager fallback when --no-fused-ops: bit-exact same math via the
+            # reference hash + F.embedding (fully differentiable).
+            from fused_ops import engram_v4_hash_indices_ref
+
+            indices, signs = engram_v4_hash_indices_ref(
+                c0, c1, c2,
+                self._hash_m_c0, self._hash_m_c1, self._hash_m_c2,
+                self._table_primes, self._table_offsets,
+                self.use_count_sketch,
+            )
+            gathered = F.embedding(indices.reshape(-1), self.engram_hash.weight)
+            if signs is not None:
+                gathered = gathered * signs.reshape(-1, 1).to(dtype=gathered.dtype)
+            hash_vec = gathered.view(B, T, self.hash_dim)
 
         out = torch.cat([raw_uni, hash_vec], dim=-1)
         return self.dropout(out)
@@ -625,14 +645,25 @@ class EngramPLESite(nn.Module):
         gamma = 1.0
         if loop_idx is not None and self.loop_depth_decay > 0.0:
             gamma = math.exp(-self.loop_depth_decay * float(loop_idx))
-        # Pass 2B: fused sigmoid(gate_proj(h_n)) * v * gamma (Triton on CUDA, eager fallback).
-        out = fused_ple_residual(
-            h_n,
-            v_h,
-            self.gate_proj.weight,
-            self.gate_proj.bias,
-            gamma,
-        )
+        # Pass 2B: fused sigmoid(gate_proj(h_n)) * v * gamma (Triton on CUDA, eager
+        # fallback). P0-4 fix: gate behind self.use_fused_ops so --no-fused-ops
+        # actually disables the fused path (previously the call was unconditional).
+        if self.use_fused_ops:
+            out = fused_ple_residual(
+                h_n,
+                v_h,
+                self.gate_proj.weight,
+                self.gate_proj.bias,
+                gamma,
+            )
+        else:
+            out = ple_residual_ref(
+                h_n,
+                v_h,
+                self.gate_proj.weight,
+                self.gate_proj.bias,
+                gamma,
+            )
         return out, h
 
     def forward(

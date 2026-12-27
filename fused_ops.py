@@ -13,7 +13,7 @@ Provides zero-graph-break `torch.library.custom_op` ops for the 28-layer unrolle
 
 from __future__ import annotations
 
-from typing import Tuple
+from typing import Optional, Tuple
 
 import torch
 import torch.nn.functional as F
@@ -480,8 +480,13 @@ if HAS_TRITON:
         phi = a * sig
 
         # Division-free a'(g); clamp exponent so exp2 never overflows on tiny subnormals.
-        exp_arg = tl.minimum(tl.maximum((p - 1.0) * log2_g, -126.0), 80.0)
+        # P2-1 fix: when the raw exponent (p-1)*log2(g) < -126, the true derivative
+        # underflows fp32 and must be 0.0, not p * 2^-126 * (large log2_g term) which
+        # overestimates by ~1e22x. Clamp the result to 0 in that regime.
+        raw_exp_arg = (p - 1.0) * log2_g
+        exp_arg = tl.minimum(tl.maximum(raw_exp_arg, -126.0), 80.0)
         a_prime_pos = p * tl.exp2(exp_arg) * (1.0 - 0.34657359027997264 * s * q * log2_g)
+        a_prime_pos = tl.where(raw_exp_arg < -126.0, 0.0, a_prime_pos)
         a_prime = tl.where(pos, a_prime_pos, 1.0)
         phi_prime = a_prime * sig + a * sig * (1.0 - sig)
 
@@ -1637,8 +1642,17 @@ def _powlu_m3_bwd_ref(dy: torch.Tensor, gate_up: torch.Tensor) -> torch.Tensor:
     a = torch.where(pos, a_pos, g)
     sig = torch.sigmoid(g)
     phi = a * sig
-    exp_arg = ((p - 1.0) * log2_g).clamp(min=-126.0, max=80.0)
+    # P2-1 fix: at extreme small g (e.g. g < ~5.9e-20, where (p-1)*log2(g) < -126),
+    # the true derivative a'(g) = p * 2^((p-1)*log2(g)) * (...) underflows toward 0
+    # in fp32. Clamping only the EXPONENT to -126 leaves p * 2^-126 * (large
+    # negative log2_g term) which can be a huge value (~1e22x overestimate). The
+    # correct behavior: when the unclamped exponent is below the fp32 subnormal
+    # range, a'(g) underflows to 0.0, so clamp the RESULT to 0 in that regime.
+    raw_exp_arg = (p - 1.0) * log2_g
+    exp_arg = raw_exp_arg.clamp(min=-126.0, max=80.0)
     a_prime_pos = p * torch.exp2(exp_arg) * (1.0 - 0.34657359027997264 * s * q * log2_g)
+    # Zero out the derivative where the true exponent underflows fp32 (< -126).
+    a_prime_pos = torch.where(raw_exp_arg < -126.0, torch.zeros_like(a_prime_pos), a_prime_pos)
     a_prime = torch.where(pos, a_prime_pos, torch.ones_like(g))
     phi_prime = a_prime * sig + a * sig * (1.0 - sig)
     d_up = dy_f * phi
@@ -1767,8 +1781,13 @@ def _olt_add_rms_norm_fwd_ref(
     coeff = dot / z_sq
     h_f = zf + df - coeff * zf
     h_out = h_f.to(dtype=d.dtype).contiguous()
-    rstd = torch.rsqrt(h_f.pow(2).mean(dim=-1) + float(norm_eps))
-    y = (h_f * rstd.unsqueeze(-1) * weight.float()).to(dtype=d.dtype).contiguous()
+    # P1-6 fix: compute rstd and y from the ROUNDED h_out (cast back to fp32), so
+    # forward and backward use identical values for bf16/fp16. The backward kernel
+    # loads the rounded h_out and the stored rstd; computing rstd from fp32 h_f here
+    # while backward uses rounded h_out caused a rounding mismatch.
+    h_rounded = h_out.float()
+    rstd = torch.rsqrt(h_rounded.pow(2).mean(dim=-1) + float(norm_eps))
+    y = (h_rounded * rstd.unsqueeze(-1) * weight.float()).to(dtype=d.dtype).contiguous()
     return y, h_out, rstd.contiguous()
 
 
@@ -1859,12 +1878,17 @@ if HAS_TRITON:
         h_cast = h_f.to(H_OUT_ptr.dtype.element_ty)
         tl.store(H_OUT_ptr + row * stride_h + d_offs, h_cast, mask=d_mask)
 
-        # RMSNorm over the fp32 h (matching the eager reference which normalizes in fp32).
-        sum_sq = tl.sum(h_f * h_f, axis=0)
+        # P1-6 fix: compute RMSNorm from the ROUNDED h (h_cast back to fp32), not the
+        # fp32 h_f. The backward kernel loads the rounded h_out from H_ptr and uses
+        # the stored rstd; if forward computed rstd from fp32 h_f but backward uses
+        # rounded h_out, the two disagree for bf16/fp16 (rounding mismatch). Using
+        # the rounded h for both rstd and y makes forward/backward exactly consistent.
+        h_rounded = h_cast.to(tl.float32)
+        sum_sq = tl.sum(h_rounded * h_rounded, axis=0)
         rstd = tl.rsqrt(sum_sq * inv_d + norm_eps)
         tl.store(RSTD_ptr + row, rstd)
         w = tl.load(W_ptr + d_offs, mask=d_mask, other=0.0).to(tl.float32)
-        y = (h_f * rstd * w).to(Y_ptr.dtype.element_ty)
+        y = (h_rounded * rstd * w).to(Y_ptr.dtype.element_ty)
         tl.store(Y_ptr + row * stride_y + d_offs, y, mask=d_mask)
 
     @triton.jit
@@ -2792,7 +2816,7 @@ if HAS_TRITON:
         return z
 
     @triton.jit
-    def _engram_v4_hash_gather_kernel(
+    def _engram_v4_hash_indices_kernel(
         C0_ptr,
         C1_ptr,
         C2_ptr,
@@ -2801,14 +2825,21 @@ if HAS_TRITON:
         MC2_ptr,
         PRIMES_ptr,
         OFFSETS_ptr,
-        TABLE_ptr,
-        OUT_ptr,
+        IDX_ptr,
+        SIGN_ptr,
         N_TOKENS,
         H: tl.constexpr,
-        D_HEAD: tl.constexpr,
         USE_SIGN: tl.constexpr,
         BLOCK_T: tl.constexpr,
     ):
+        """Hash-only kernel: writes (indices [N,H] int64, signs [N,H] fp32).
+
+        Split out from the old fused hash+gather kernel so the gather itself can run
+        as a differentiable `F.embedding` (P0-3 fix: the old fused kernel wrote the
+        output with a raw `tl.store`, severing all gradients to `table_weight`).
+        Integer indices and +/-1 signs carry no gradient, so this op needs no
+        autograd formula; the embedding backward scatter-adds into `table_weight`.
+        """
         pid = tl.program_id(0)
         h = tl.program_id(1)
         t_offs = pid * BLOCK_T + tl.arange(0, BLOCK_T)
@@ -2834,17 +2865,101 @@ if HAS_TRITON:
             sign_bit = (h_sign >> 62) & 1
             sign = 1.0 - 2.0 * sign_bit.to(tl.float32)
 
-        d_offs = tl.arange(0, D_HEAD)
-        row_ptrs = TABLE_ptr + idx.to(tl.int64)[:, None] * D_HEAD + d_offs[None, :]
-        vals = tl.load(row_ptrs, mask=t_mask[:, None], other=0.0)
-        vals = vals * sign
-        out_ptrs = (
-            OUT_ptr
-            + t_offs.to(tl.int64)[:, None] * (H * D_HEAD)
-            + h * D_HEAD
-            + d_offs[None, :]
+        tl.store(
+            IDX_ptr + t_offs.to(tl.int64) * H + h,
+            idx,
+            mask=t_mask,
         )
-        tl.store(out_ptrs, vals, mask=t_mask[:, None])
+        if USE_SIGN:
+            tl.store(
+                SIGN_ptr + t_offs.to(tl.int64) * H + h,
+                sign,
+                mask=t_mask,
+            )
+
+
+@torch.library.custom_op("looped_engram::engram_v4_hash_indices", mutates_args=())
+def _engram_v4_hash_indices_op(
+    c0: torch.Tensor,
+    c1: torch.Tensor,
+    c2: torch.Tensor,
+    m_c0: torch.Tensor,
+    m_c1: torch.Tensor,
+    m_c2: torch.Tensor,
+    primes: torch.Tensor,
+    offsets: torch.Tensor,
+    use_count_sketch: bool,
+    n_heads: int,
+) -> Tuple[torch.Tensor, torch.Tensor]:
+    """Triton hash -> (indices [B,T,H] int64, signs [B,T,H] fp32).
+
+    Registered as a custom_op so `torch.compile` traces it with zero graph breaks.
+    The outputs are integer indices and +/-1 signs: neither carries gradient, so no
+    autograd formula is registered (P0-3). The differentiable gather happens outside
+    this op via `F.embedding(indices, table_weight) * signs`.
+    """
+    B, T = c0.shape
+    H = int(n_heads)
+    device = c0.device
+    use_triton = (
+        HAS_TRITON
+        and c0.is_cuda
+        and c0.dtype == torch.int64
+    )
+    if not use_triton:
+        indices, signs = engram_v4_hash_indices_ref(
+            c0, c1, c2, m_c0, m_c1, m_c2, primes, offsets, use_count_sketch
+        )
+        if signs is None:
+            signs = torch.ones((B, T, H), dtype=torch.float32, device=device)
+        return indices, signs
+
+    N = B * T
+    indices = torch.empty((N, H), dtype=torch.int64, device=device)
+    signs = torch.empty((N, H), dtype=torch.float32, device=device)
+    if N == 0:
+        return indices.view(B, T, H), signs.view(B, T, H)
+    BLOCK_T = 64
+    grid = (triton.cdiv(N, BLOCK_T), H)
+    _engram_v4_hash_indices_kernel[grid](
+        c0.contiguous().view(-1),
+        c1.contiguous().view(-1),
+        c2.contiguous().view(-1),
+        m_c0.contiguous(),
+        m_c1.contiguous(),
+        m_c2.contiguous(),
+        primes.contiguous(),
+        offsets.contiguous(),
+        indices,
+        signs,
+        N,
+        H=H,
+        USE_SIGN=bool(use_count_sketch),
+        BLOCK_T=BLOCK_T,
+        num_warps=4,
+    )
+    return indices.view(B, T, H), signs.view(B, T, H)
+
+
+@_engram_v4_hash_indices_op.register_fake
+def _engram_v4_hash_indices_fake(
+    c0: torch.Tensor,
+    c1: torch.Tensor,
+    c2: torch.Tensor,
+    m_c0: torch.Tensor,
+    m_c1: torch.Tensor,
+    m_c2: torch.Tensor,
+    primes: torch.Tensor,
+    offsets: torch.Tensor,
+    use_count_sketch: bool,
+    n_heads: int,
+) -> Tuple[torch.Tensor, torch.Tensor]:
+    B, T = c0.shape
+    H = int(n_heads)
+    return (
+        torch.empty((B, T, H), dtype=torch.int64, device=c0.device),
+        torch.empty((B, T, H), dtype=torch.float32, device=c0.device),
+    )
 
 
 def fused_engram_v4_hash_gather(
@@ -2863,10 +2978,12 @@ def fused_engram_v4_hash_gather(
 ) -> torch.Tensor:
     """Fused Engram v4 SplitMix64 hash + table gather + Count-Sketch sign.
 
-    Replaces ~20 eager int64 kernels (mul/xor/shift/remainder/add/gather/sign) with
-    a single Triton kernel on CUDA. Falls back to the bit-exact eager reference on
-    CPU or when Triton is unavailable. Returns (B, T, n_heads * d_head) gathered
-    embeddings with signs applied.
+    P0-3 fix: the hash (indices + signs) is computed by the `engram_v4_hash_indices`
+    custom_op (integer/sign outputs carry no gradient), then the gather runs as a
+    differentiable `F.embedding(indices, table_weight) * signs`. The old code wrote
+    the gathered output with a raw `tl.store` inside one fused kernel, which severed
+    all gradients to `table_weight` on CUDA. The embedding backward scatter-adds
+    exact gradients into `table_weight`, and the whole path is torch.compile-clean.
 
     `c0`, `c1`, `c2` are (B, T) int64 canonical token IDs (causally shifted);
     `m_c0/m_c1/m_c2`, `primes`, `offsets` are (H,) int64 buffers;
@@ -2875,55 +2992,14 @@ def fused_engram_v4_hash_gather(
     B, T = c0.shape
     H = int(n_heads)
     D = int(d_head)
-    device = c0.device
 
-    use_triton = (
-        HAS_TRITON
-        and c0.is_cuda
-        and table_weight.is_cuda
-        and c0.dtype == torch.int64
-        and D <= 128
-        and (D & (D - 1)) == 0
+    indices, signs = _engram_v4_hash_indices_op(
+        c0, c1, c2, m_c0, m_c1, m_c2, primes, offsets,
+        bool(use_count_sketch), H,
     )
-    if not use_triton:
-        indices, signs = engram_v4_hash_indices_ref(
-            c0, c1, c2, m_c0, m_c1, m_c2, primes, offsets, use_count_sketch
-        )
-        gathered = F.embedding(indices, table_weight)
-        if signs is not None:
-            gathered = gathered * signs.to(dtype=gathered.dtype).unsqueeze(-1)
-        return gathered.reshape(B, T, H * D)
-
-    c0_c = c0.contiguous().view(-1)
-    c1_c = c1.contiguous().view(-1)
-    c2_c = c2.contiguous().view(-1)
-    out = torch.empty(
-        (B * T, H * D), dtype=table_weight.dtype, device=device
-    )
-    N = B * T
-    if N == 0:
-        return out.view(B, T, H * D)
-    BLOCK_T = 64
-    grid = (triton.cdiv(N, BLOCK_T), H)
-    _engram_v4_hash_gather_kernel[grid](
-        c0_c,
-        c1_c,
-        c2_c,
-        m_c0.contiguous(),
-        m_c1.contiguous(),
-        m_c2.contiguous(),
-        primes.contiguous(),
-        offsets.contiguous(),
-        table_weight.contiguous(),
-        out,
-        N,
-        H=H,
-        D_HEAD=D,
-        USE_SIGN=bool(use_count_sketch),
-        BLOCK_T=BLOCK_T,
-        num_warps=4,
-    )
-    return out.view(B, T, H * D)
+    gathered = F.embedding(indices.reshape(-1), table_weight)
+    gathered = gathered * signs.reshape(-1, 1).to(dtype=gathered.dtype)
+    return gathered.view(B, T, H * D)
 
 
 # ---------------------------------------------------------------------------
@@ -3005,20 +3081,22 @@ if HAS_TRITON:
         )
 
 
-def fused_ple_residual(
+@torch.library.custom_op("looped_engram::fused_ple_residual", mutates_args=())
+def _fused_ple_residual_op(
     h_n: torch.Tensor,
     v: torch.Tensor,
     gate_weight: torch.Tensor,
-    gate_bias: torch.Tensor | None,
-    gamma: float = 1.0,
+    gate_bias: Optional[torch.Tensor],
+    gamma: float,
 ) -> torch.Tensor:
-    """Fused PLE residual: gamma * sigmoid(gate_proj(h_n)) * v in one Triton kernel.
+    """Fused PLE residual forward: gamma * sigmoid(h_n @ W_g^T + b_g) * v.
 
-    `h_n` is (..., dim) RMSNormed hidden, `v` is (..., dim) precomputed out_proj(engram),
-    `gate_weight` is (dim, dim), `gate_bias` is (dim,) or None. Returns (..., dim).
-    Falls back to the eager reference on CPU / non-Triton. Note: this fuses only the
-    pointwise gate*sigmoid*scale chain; the gate GEMM itself stays a cuBLAS call when
-    dim is large (the Triton path targets small/medium dim where a tiled GEMM wins).
+    P0-4 fix: registered as a custom_op with an exact autograd backward (see
+    `_ple_residual_backward`), so gradients to `h_n`, `v`, `gate_weight`, and
+    `gate_bias` all flow on CUDA. The old code returned a raw triton-written tensor
+    with no autograd edge, severing every gradient. P1-5 fix: the dispatch now
+    checks the devices of ALL tensor inputs (h_n, v, gate_weight, gate_bias), not
+    just h_n and gate_weight.
     """
     orig_shape = h_n.shape
     dim = orig_shape[-1]
@@ -3027,10 +3105,16 @@ def fused_ple_residual(
     N = h2.shape[0]
     device = h_n.device
 
+    # P1-5: check every tensor input's device, not just h_n / gate_weight.
+    same_cuda = (
+        h_n.is_cuda
+        and v.device == device
+        and gate_weight.device == device
+        and (gate_bias is None or gate_bias.device == device)
+    )
     use_triton = (
         HAS_TRITON
-        and h_n.is_cuda
-        and gate_weight.is_cuda
+        and same_cuda
         and dim <= 1024
         and (dim & (dim - 1)) == 0
         and N > 0
@@ -3057,3 +3141,98 @@ def fused_ple_residual(
         num_warps=4,
     )
     return out.view(orig_shape)
+
+
+@_fused_ple_residual_op.register_fake
+def _fused_ple_residual_fake(
+    h_n: torch.Tensor,
+    v: torch.Tensor,
+    gate_weight: torch.Tensor,
+    gate_bias: Optional[torch.Tensor],
+    gamma: float,
+) -> torch.Tensor:
+    return torch.empty_like(h_n, memory_format=torch.contiguous_format)
+
+
+def _ple_residual_setup_context(ctx, inputs, output):
+    h_n, v, gate_weight, gate_bias, gamma = inputs
+    ctx.save_for_backward(h_n, v, gate_weight, gate_bias, output)
+    ctx.gamma = float(gamma)
+    ctx.has_bias = gate_bias is not None
+
+
+def _ple_residual_backward(ctx, grad_out):
+    """Exact backward for y = gamma * sigmoid(h_n @ W^T + b) * v.
+
+    Let a = h_n @ W^T + b (gate logits), s = sigmoid(a), y = gamma * s * v.
+      dv  = dy * gamma * s
+      da  = dy * gamma * v * s * (1 - s)
+      dh  = da @ W
+      dW  = da^T @ h_n
+      db  = sum(da, over all but last dim)
+    Computed in fp32 for numerical parity with the eager reference, then cast back.
+    """
+    h_n, v, gate_weight, gate_bias, out = ctx.saved_tensors
+    gamma = float(ctx.gamma)
+    needs_dh = bool(ctx.needs_input_grad[0])
+    needs_dv = bool(ctx.needs_input_grad[1])
+    needs_dw = bool(ctx.needs_input_grad[2])
+    needs_db = bool(ctx.needs_input_grad[3]) and ctx.has_bias
+
+    if grad_out is None or not (needs_dh or needs_dv or needs_dw or needs_db):
+        return None, None, None, None, None
+
+    dy = grad_out.float()
+    # Recompute s = sigmoid(h_n @ W^T + b) in fp32 (exact, matches the forward math).
+    h_f = h_n.float()
+    v_f = v.float()
+    w_f = gate_weight.float()
+    a = F.linear(h_f, w_f, gate_bias.float() if gate_bias is not None else None)
+    s = torch.sigmoid(a)
+
+    g = dy * gamma  # common factor
+
+    dv = (g * s).to(dtype=v.dtype) if needs_dv else None
+    da = g * v_f * s * (1.0 - s) if (needs_dh or needs_dw or needs_db) else None
+
+    dh = None
+    dw = None
+    db = None
+    if da is not None:
+        da_2d = da.reshape(-1, da.shape[-1])
+        h_2d = h_f.reshape(-1, h_f.shape[-1])
+        if needs_dh:
+            dh = (da @ w_f).to(dtype=h_n.dtype)
+        if needs_dw:
+            dw = (da_2d.t() @ h_2d).to(dtype=gate_weight.dtype)
+        if needs_db:
+            db = da_2d.sum(dim=0).to(dtype=gate_bias.dtype)
+
+    return dh, dv, dw, db, None
+
+
+_fused_ple_residual_op.register_autograd(
+    _ple_residual_backward, setup_context=_ple_residual_setup_context
+)
+
+
+def fused_ple_residual(
+    h_n: torch.Tensor,
+    v: torch.Tensor,
+    gate_weight: torch.Tensor,
+    gate_bias: torch.Tensor | None,
+    gamma: float = 1.0,
+) -> torch.Tensor:
+    """Fused PLE residual: gamma * sigmoid(gate_proj(h_n)) * v.
+
+    `h_n` is (..., dim) RMSNormed hidden, `v` is (..., dim) precomputed out_proj(engram),
+    `gate_weight` is (dim, dim), `gate_bias` is (dim,) or None. Returns (..., dim).
+    Registered as a torch.library.custom_op with an exact autograd backward, so it is
+    torch.compile-clean and gradient-correct on CUDA (P0-4). Falls back to the eager
+    reference on CPU / non-Triton / mixed-device inputs (P1-5).
+    """
+    if h_n.shape != v.shape:
+        raise ValueError(
+            f"fused_ple_residual shape mismatch: h_n={tuple(h_n.shape)} vs v={tuple(v.shape)}"
+        )
+    return _fused_ple_residual_op(h_n, v, gate_weight, gate_bias, float(gamma))
