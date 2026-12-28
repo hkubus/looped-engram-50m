@@ -15,6 +15,7 @@ import json
 import math
 import pickle
 import re
+import subprocess
 import time
 import warnings
 from contextlib import nullcontext
@@ -25,6 +26,7 @@ from typing import Any, Optional
 import torch
 import torch.nn.functional as F
 
+import eval_probes
 from config import ModelConfig, get_preset_config
 from model import apply_loopcd_logits, build_model, count_parameters
 from tokenizer_utils import build_canonicalization_table, load_qwen_tokenizer
@@ -468,15 +470,50 @@ def _prepend_bos_if_needed(ids: list[int], bos_id: Optional[int]) -> list[int]:
     return ids
 
 
+def _resolve_bos_id(tokenizer, bos_mode: str = "auto") -> Optional[int]:
+    """Resolve the effective BOS token id under `--bos {auto,on,off}`.
+
+      - "auto": legacy tokenizer-driven heuristic (`_should_prepend_bos`).
+      - "on": force `tokenizer.bos_token_id`; raises ValueError when the
+        tokenizer has no BOS token (clear error instead of silent skip).
+      - "off": always None, strictly disabling BOS prepending for BOTH Kairo
+        and HF tokenizers regardless of their defaults.
+    """
+    if bos_mode not in ("auto", "on", "off"):
+        raise ValueError(f"bos_mode must be one of 'auto', 'on', 'off', got {bos_mode!r}")
+    if bos_mode == "off":
+        return None
+    if bos_mode == "on":
+        bos_id = getattr(tokenizer, "bos_token_id", None)
+        if bos_id is None:
+            raise ValueError(
+                "--bos on was requested but this tokenizer has no bos_token_id; "
+                "use --bos auto or --bos off"
+            )
+        return int(bos_id)
+    return _should_prepend_bos(tokenizer)
+
+
 def _tokenize_completion(
     tokenizer,
     context: str,
     completion: str,
     max_seq_len: int,
     ctx_ids: Optional[list[int]] = None,
+    *,
+    bos_mode: str = "auto",
+    counters: Optional[dict[str, Any]] = None,
 ) -> Optional[tuple[list[int], list[int], int]]:
-    """Tokenize (context, completion) -> (inp_ids, tgt_slice, lo) or None if unscorable."""
-    bos_id = _should_prepend_bos(tokenizer)
+    """Tokenize (context, completion) -> (inp_ids, tgt_slice, lo) or None if unscorable.
+
+    `bos_mode` selects BOS handling (see `_resolve_bos_id`); "auto" preserves the
+    legacy tokenizer-driven behavior. When `counters` is given, it is updated with
+    "truncated" (total left-truncations) and "last_truncated" (whether THIS call
+    hit the max_seq_len left-truncation path).
+    """
+    bos_id = _resolve_bos_id(tokenizer, bos_mode)
+    if counters is not None:
+        counters["last_truncated"] = False
     if ctx_ids is None:
         ctx_ids = tokenizer.encode(context, add_special_tokens=False)
     else:
@@ -495,6 +532,9 @@ def _tokenize_completion(
     start_idx = len(ctx_ids)
 
     if len(full_ids) > max_seq_len:
+        if counters is not None:
+            counters["truncated"] = int(counters.get("truncated", 0)) + 1
+            counters["last_truncated"] = True
         overflow = len(full_ids) - max_seq_len
         full_ids = full_ids[overflow:]
         start_idx = max(1, start_idx - overflow)
@@ -519,8 +559,15 @@ def _score_hidden_chunks(
     early_comp_h: Optional[torch.Tensor] = None,
     loopcd_alpha: float = 0.0,
     loopcd_beta: float = 0.0,
+    loopcd_adaptive: bool = False,
+    loopcd_tau: float = 0.3,
 ) -> torch.Tensor:
-    """Compute exact fp32 log-probs for completion hidden states only (skips context LM head)."""
+    """Compute exact fp32 log-probs for completion hidden states only (skips context LM head).
+
+    When `loopcd_adaptive` is set and `early_comp_h` is provided, the LoopCD-Logits
+    contrast uses the cosine-gated per-token alpha from eval_probes instead of the
+    fixed scalar (alpha_t = alpha_0 * clamp((1 - cos(h_R, h_e)) / tau, 0, 1)).
+    """
     M = comp_h.shape[0]
     if M == 0:
         return torch.empty((0,), dtype=torch.float32, device=comp_h.device)
@@ -537,12 +584,24 @@ def _score_hidden_chunks(
             logits = F.linear(comp_h[start:end], lm_weight, bias)
             if early_comp_h is not None:
                 early_logits = F.linear(early_comp_h[start:end], lm_weight, bias)
-                logits = apply_loopcd_logits(
-                    logits,
-                    early_logits,
-                    alpha=loopcd_alpha,
-                    beta=loopcd_beta,
-                )
+                if loopcd_adaptive:
+                    logits = eval_probes.apply_loopcd_logits_gated(
+                        logits,
+                        early_logits,
+                        comp_h[start:end],
+                        early_comp_h[start:end],
+                        alpha0=loopcd_alpha,
+                        tau=loopcd_tau,
+                        beta=loopcd_beta,
+                        for_sampling=False,
+                    )
+                else:
+                    logits = apply_loopcd_logits(
+                        logits,
+                        early_logits,
+                        alpha=loopcd_alpha,
+                        beta=loopcd_beta,
+                    )
         log_probs = F.log_softmax(logits.float(), dim=-1)
         out_lp[start:end] = log_probs.gather(-1, comp_tgts[start:end].unsqueeze(-1)).squeeze(-1)
     return out_lp
@@ -607,6 +666,39 @@ def _build_loopcd_kwargs(
     }
 
 
+def _effective_num_loops(model, num_loops: Optional[int]) -> Optional[int]:
+    """Best-effort R for anchor resolution: explicit override, else model default."""
+    if num_loops is not None:
+        return int(num_loops)
+    cfg = getattr(model, "cfg", None)
+    default_loops = getattr(cfg, "default_num_loops", None)
+    if default_loops is None:
+        return None
+    return int(default_loops)
+
+
+def _resolve_effective_early_loop(
+    model,
+    num_loops: Optional[int],
+    loopcd_early_loop: int,
+    loopcd_anchor: str,
+    loopcd_adaptive: bool,
+) -> int:
+    """Resolve the 1-based LoopCD early anchor under `--loopcd-anchor {auto,fixed,mid}`.
+
+    "auto" maps to "mid" (early_loop = R//2 + 1, the off-by-one fix from swarm
+    posts #12/#14/#17) when cosine-gated adaptive LoopCD is enabled, and to
+    "fixed" (legacy --loopcd-early-loop passthrough) otherwise, keeping existing
+    CLI invocations byte-identical.
+    """
+    anchor = loopcd_anchor
+    if anchor == "auto":
+        anchor = "mid" if loopcd_adaptive else "fixed"
+    return eval_probes.resolve_early_loop(
+        loopcd_early_loop, _effective_num_loops(model, num_loops), anchor
+    )
+
+
 def _forward_logits(
     model,
     inp: torch.Tensor,
@@ -645,13 +737,17 @@ def score_completion(
     loopcd_early_loop: int = 1,
     loopcd_alpha: float = 0.0,
     loopcd_beta: float = 0.0,
+    bos_mode: str = "auto",
+    loopcd_adaptive: bool = False,
+    loopcd_tau: float = 0.3,
+    loopcd_anchor: str = "auto",
 ) -> tuple[float, float]:
     """Return (sum_logprob, char_normalized_logprob) for completion given context."""
     eff_context = _format_chatml_context(context, tokenizer=tokenizer) if chatml else context
     eff_completion = (
         completion[1:] if (chatml and completion.startswith(" ")) else completion
     )
-    tok = _tokenize_completion(tokenizer, eff_context, eff_completion, max_seq_len)
+    tok = _tokenize_completion(tokenizer, eff_context, eff_completion, max_seq_len, bos_mode=bos_mode)
     if tok is None:
         return -1e9, -1e9
     inp_ids, tgt_slice, lo = tok
@@ -659,24 +755,53 @@ def score_completion(
     inp = torch.tensor(inp_ids, dtype=torch.long, device=device).unsqueeze(0)
     target_slice = torch.tensor(tgt_slice, dtype=torch.long, device=device)
 
-    loopcd_kwargs = _build_loopcd_kwargs(
-        model, loopcd_mode, loopcd_early_loop, loopcd_alpha, loopcd_beta
+    early_loop_eff = _resolve_effective_early_loop(
+        model, num_loops, loopcd_early_loop, loopcd_anchor, loopcd_adaptive
+    )
+    adaptive_hidden = (
+        loopcd_adaptive and loopcd_mode == "hidden_ortho"
+    )
+    loopcd_kwargs = (
+        {}
+        if adaptive_hidden
+        else _build_loopcd_kwargs(model, loopcd_mode, early_loop_eff, loopcd_alpha, loopcd_beta)
     )
     tok_emb = getattr(model, "tok_emb", None)
     use_hidden_path = (tok_emb is not None) and not bool(getattr(model, "use_quad_rbf_head", False))
     if use_hidden_path:
         lm_bias = getattr(model, "vocab_bias", None)
+        fwd_extra = dict(loopcd_kwargs)
+        if adaptive_hidden:
+            fwd_extra["return_exit_hiddens"] = True
         with autocast_ctx():
             out = model(
                 inp,
                 num_loops=num_loops,
                 return_logits=False,
                 return_final_hidden=True,
-                **loopcd_kwargs,
+                **fwd_extra,
             )
         comp_h = out.final_hidden[0, lo:]
-        early_hidden = getattr(out, "loopcd_early_hidden", None)
-        early_comp_h = early_hidden[0, lo:] if early_hidden is not None else None
+        early_comp_h = None
+        if adaptive_hidden:
+            exit_hiddens = getattr(out, "exit_hiddens", None)
+            early_r = early_loop_eff - 1
+            if exit_hiddens and 0 <= early_r < len(exit_hiddens):
+                early_comp_h = exit_hiddens[early_r][0, lo:]
+                comp_h = eval_probes.apply_loopcd_hidden_orthogonal_gated(
+                    comp_h, early_comp_h, alpha0=loopcd_alpha, tau=loopcd_tau
+                )
+                early_comp_h = None  # contrast already applied in hidden space
+            else:
+                warnings.warn(
+                    "loopcd_adaptive hidden_ortho: model returned no exit_hiddens; "
+                    "falling back to uncontrasted scoring",
+                    RuntimeWarning,
+                    stacklevel=2,
+                )
+        else:
+            early_hidden = getattr(out, "loopcd_early_hidden", None)
+            early_comp_h = early_hidden[0, lo:] if early_hidden is not None else None
         token_lp = _score_hidden_chunks(
             comp_h,
             target_slice,
@@ -686,6 +811,8 @@ def score_completion(
             early_comp_h=early_comp_h,
             loopcd_alpha=loopcd_alpha,
             loopcd_beta=loopcd_beta,
+            loopcd_adaptive=loopcd_adaptive and not adaptive_hidden,
+            loopcd_tau=loopcd_tau,
         )
     else:
         logits = _forward_logits(model, inp, num_loops, autocast_ctx, loopcd_kwargs=loopcd_kwargs)[0]  # (T, V)
@@ -719,9 +846,25 @@ def evaluate_task(
     compute_bpb_metric: bool = False,
     collect_effective_rank: bool = False,
     max_rank_tokens: int = 2048,
+    bos_mode: str = "auto",
+    collect_preds: bool = False,
+    loopcd_adaptive: bool = False,
+    loopcd_tau: float = 0.3,
+    loopcd_anchor: str = "auto",
 ) -> dict[str, Any]:
     total = len(items)
     t0 = time.perf_counter()
+
+    if loopcd_adaptive and loopcd_mode not in ("hidden_ortho", "logits"):
+        raise ValueError(
+            f"loopcd_adaptive requires loopcd_mode 'hidden_ortho' or 'logits', got {loopcd_mode!r}"
+        )
+    bos_id = _resolve_bos_id(tokenizer, bos_mode)
+    early_loop_eff = _resolve_effective_early_loop(
+        model, num_loops, loopcd_early_loop, loopcd_anchor, loopcd_adaptive
+    )
+    tok_counters: dict[str, Any] = {"truncated": 0, "last_truncated": False}
+    truncated_pairs: set[tuple[int, int]] = set()
 
     raw_scores: list[list[float]] = [[-1e9] * len(item.choices) for item in items]
     norm_scores: list[list[float]] = [[-1e9] * len(item.choices) for item in items]
@@ -744,8 +887,13 @@ def evaluate_task(
                     if chatml
                     else (prefix + opt)
                 )
-                tok = _tokenize_completion(tokenizer, wg_ctx, eff_suffix, max_seq_len)
+                tok = _tokenize_completion(
+                    tokenizer, wg_ctx, eff_suffix, max_seq_len,
+                    bos_mode=bos_mode, counters=tok_counters,
+                )
                 if tok is not None:
+                    if tok_counters.get("last_truncated"):
+                        truncated_pairs.add((item_idx, choice_idx))
                     inp_ids, tgt_slice, lo = tok
                     entries.append(
                         (item_idx, choice_idx, inp_ids, tgt_slice, lo, comp_char_len, comp_bytes)
@@ -757,14 +905,17 @@ def evaluate_task(
                 else item.context
             )
             ctx_ids = tokenizer.encode(eff_ctx, add_special_tokens=False)
-            ctx_ids = _prepend_bos_if_needed(ctx_ids, _should_prepend_bos(tokenizer))
+            ctx_ids = _prepend_bos_if_needed(ctx_ids, bos_id)
             for choice_idx, choice in enumerate(item.choices):
                 eff_choice = choice[1:] if (chatml and choice.startswith(" ")) else choice
                 comp_bytes = len(eff_choice.encode("utf-8"))
                 tok = _tokenize_completion(
-                    tokenizer, eff_ctx, eff_choice, max_seq_len, ctx_ids=ctx_ids
+                    tokenizer, eff_ctx, eff_choice, max_seq_len, ctx_ids=ctx_ids,
+                    bos_mode=bos_mode, counters=tok_counters,
                 )
                 if tok is not None:
+                    if tok_counters.get("last_truncated"):
+                        truncated_pairs.add((item_idx, choice_idx))
                     inp_ids, tgt_slice, lo = tok
                     entries.append(
                         (
@@ -789,11 +940,33 @@ def evaluate_task(
     use_hidden_path = (tok_emb is not None) and (not use_quad_rbf)
     lm_bias = getattr(model, "vocab_bias", None) if use_hidden_path else None
     use_cuda = device.type == "cuda"
-    loopcd_kwargs = _build_loopcd_kwargs(
-        model, loopcd_mode, loopcd_early_loop, loopcd_alpha, loopcd_beta
-    )
+    if loopcd_adaptive and not use_hidden_path:
+        warnings.warn(
+            "loopcd_adaptive requires the hidden scoring path (tok_emb present and "
+            "use_quad_rbf_head False); falling back to fixed-alpha LoopCD for this model",
+            RuntimeWarning,
+            stacklevel=2,
+        )
     fwd_params = inspect.signature(model.forward).parameters
     supports_core_states = "return_core_states" in fwd_params
+    adaptive_hidden = loopcd_adaptive and loopcd_mode == "hidden_ortho" and use_hidden_path
+    if adaptive_hidden and "return_exit_hiddens" not in fwd_params:
+        warnings.warn(
+            "loopcd_adaptive hidden_ortho requires model forward support for "
+            "return_exit_hiddens; falling back to fixed-alpha hidden_ortho",
+            RuntimeWarning,
+            stacklevel=2,
+        )
+        adaptive_hidden = False
+    adaptive_logits = loopcd_adaptive and loopcd_mode == "logits" and use_hidden_path
+    loopcd_kwargs = (
+        {}
+        if adaptive_hidden
+        else _build_loopcd_kwargs(
+            model, loopcd_mode, early_loop_eff, loopcd_alpha, loopcd_beta
+        )
+    )
+    warned_no_exit_hiddens = False
     rank_chunks: list[torch.Tensor] = []
     rank_tokens_collected = 0
 
@@ -836,6 +1009,8 @@ def evaluate_task(
             fwd_extra = dict(loopcd_kwargs)
             if need_rank_now and supports_core_states:
                 fwd_extra["return_core_states"] = True
+            if adaptive_hidden:
+                fwd_extra["return_exit_hiddens"] = True
             with autocast_ctx():
                 out = model(
                     inp_dev,
@@ -849,18 +1024,47 @@ def evaluate_task(
                 [h_final[b, lo : len(inp_ids)] for b, (_, _, inp_ids, _, lo, _, _) in enumerate(batch)],
                 dim=0,
             )
-            early_hidden = getattr(out, "loopcd_early_hidden", None)
-            early_comp_h = (
-                torch.cat(
-                    [
-                        early_hidden[b, lo : len(inp_ids)]
-                        for b, (_, _, inp_ids, _, lo, _, _) in enumerate(batch)
-                    ],
-                    dim=0,
+            early_comp_h = None
+            if adaptive_hidden:
+                # Cosine-gated hidden_ortho applied eval-side on post-coda emb
+                # hiddens (same placement as the eval-side logits-mode contrast):
+                # the model runs uncontrasted and returns per-loop exit hiddens.
+                exit_hiddens = getattr(out, "exit_hiddens", None)
+                early_r = early_loop_eff - 1
+                if exit_hiddens and 0 <= early_r < len(exit_hiddens):
+                    early_full = exit_hiddens[early_r]
+                    early_comp_h = torch.cat(
+                        [
+                            early_full[b, lo : len(inp_ids)]
+                            for b, (_, _, inp_ids, _, lo, _, _) in enumerate(batch)
+                        ],
+                        dim=0,
+                    )
+                    comp_h = eval_probes.apply_loopcd_hidden_orthogonal_gated(
+                        comp_h, early_comp_h, alpha0=loopcd_alpha, tau=loopcd_tau
+                    )
+                    early_comp_h = None  # contrast already applied in hidden space
+                elif not warned_no_exit_hiddens:
+                    warnings.warn(
+                        "loopcd_adaptive hidden_ortho: model returned no usable "
+                        "exit_hiddens; scoring without contrast for these batches",
+                        RuntimeWarning,
+                        stacklevel=2,
+                    )
+                    warned_no_exit_hiddens = True
+            else:
+                early_hidden = getattr(out, "loopcd_early_hidden", None)
+                early_comp_h = (
+                    torch.cat(
+                        [
+                            early_hidden[b, lo : len(inp_ids)]
+                            for b, (_, _, inp_ids, _, lo, _, _) in enumerate(batch)
+                        ],
+                        dim=0,
+                    )
+                    if early_hidden is not None
+                    else None
                 )
-                if early_hidden is not None
-                else None
-            )
             all_lp = _score_hidden_chunks(
                 comp_h,
                 tgts_dev,
@@ -871,6 +1075,8 @@ def evaluate_task(
                 early_comp_h=early_comp_h,
                 loopcd_alpha=loopcd_alpha,
                 loopcd_beta=loopcd_beta,
+                loopcd_adaptive=adaptive_logits,
+                loopcd_tau=loopcd_tau,
             )
             if need_rank_now:
                 core_states = getattr(out, "core_states", None)
@@ -935,6 +1141,8 @@ def evaluate_task(
     gold_nll_nats = 0.0
     gold_utf8_bytes = 0
     gold_tokens = 0
+    preds: list[dict[str, Any]] = []
+    items_fully_unscored = 0
     for item_idx, item in enumerate(items):
         r_sc = raw_scores[item_idx]
         n_sc = norm_scores[item_idx]
@@ -946,10 +1154,29 @@ def evaluate_task(
             pred_norm = -1
         else:
             pred_norm = max(range(len(n_sc)), key=lambda i: n_sc[i])
+        if not any(scored_choices[item_idx]):
+            items_fully_unscored += 1
         if pred == item.label:
             correct += 1
         if pred_norm == item.label:
             correct_norm += 1
+        if collect_preds:
+            preds.append(
+                {
+                    "idx": item_idx,
+                    "gold": int(item.label),
+                    "pred": int(pred),
+                    "pred_norm": int(pred_norm),
+                    "correct": bool(pred == item.label),
+                    "correct_norm": bool(pred_norm == item.label),
+                    "loglikelihoods": [float(v) for v in r_sc],
+                    "loglikelihoods_norm": [float(v) for v in n_sc],
+                    "scored_choices": [bool(v) for v in scored_choices[item_idx]],
+                    "truncated_choices": [
+                        (item_idx, c) in truncated_pairs for c in range(len(item.choices))
+                    ],
+                }
+            )
         if all(scored_choices[item_idx]) and r_sc:
             brier_raw_lps.append(r_sc)
             brier_norm_lps.append(n_sc)
@@ -960,13 +1187,22 @@ def evaluate_task(
             gold_tokens += int(choice_token_lens[item_idx][item.label])
 
     dt = time.perf_counter() - t0
+    n_pairs = sum(len(item.choices) for item in items)
+    n_scored_pairs = sum(sum(1 for v in row if v) for row in scored_choices)
     res: dict[str, Any] = {
         "task": task,
         "n": total,
         "acc": correct / max(1, total),
         "acc_norm": correct_norm / max(1, total),
         "seconds": round(dt, 2),
+        "truncated_count": int(tok_counters.get("truncated", 0)),
+        "unscored_count": int(n_pairs - n_scored_pairs),
+        "items_fully_unscored": int(items_fully_unscored),
+        "bos_mode": str(bos_mode),
+        "bos_effective": bool(bos_id is not None),
     }
+    if collect_preds:
+        res["preds"] = preds
     if compute_brier:
         res["brier"] = compute_mc_brier_score(brier_raw_lps, brier_labels)
         res["brier_norm"] = compute_mc_brier_score(brier_norm_lps, brier_labels)
@@ -1009,6 +1245,7 @@ def evaluate_gen_task(
     loopcd_early_loop: int = 1,
     loopcd_alpha: float = 0.0,
     loopcd_beta: float = 0.0,
+    bos_mode: str = "auto",
 ) -> dict[str, Any]:
     """Exact-continuation generative eval (LAMBADA-style), matching lm-eval-harness
     `loglikelihood` semantics for lambada_openai:
@@ -1024,6 +1261,8 @@ def evaluate_gen_task(
     """
     total = len(items)
     t0 = time.perf_counter()
+    bos_id = _resolve_bos_id(tokenizer, bos_mode)
+    tok_counters: dict[str, Any] = {"truncated": 0, "last_truncated": False}
 
     # Pre-tokenize all (context, target) pairs once (encoding shared context once per item).
     # Entry: (item_idx, inp_ids, tgt_slice, lo)
@@ -1038,8 +1277,11 @@ def evaluate_gen_task(
             item.target[1:] if (chatml and item.target.startswith(" ")) else item.target
         )
         ctx_ids = tokenizer.encode(eff_ctx, add_special_tokens=False)
-        ctx_ids = _prepend_bos_if_needed(ctx_ids, _should_prepend_bos(tokenizer))
-        tok = _tokenize_completion(tokenizer, eff_ctx, eff_target, max_seq_len, ctx_ids=ctx_ids)
+        ctx_ids = _prepend_bos_if_needed(ctx_ids, bos_id)
+        tok = _tokenize_completion(
+            tokenizer, eff_ctx, eff_target, max_seq_len, ctx_ids=ctx_ids,
+            bos_mode=bos_mode, counters=tok_counters,
+        )
         if tok is not None:
             inp_ids, tgt_slice, lo = tok
             entries.append((item_idx, inp_ids, tgt_slice, lo))
@@ -1174,6 +1416,10 @@ def evaluate_gen_task(
         "ppl": _nll_to_ppl(mean_nll) if scored > 0 else float("nan"),
         "mean_target_nll": mean_nll,
         "seconds": round(dt, 2),
+        "truncated_count": int(tok_counters.get("truncated", 0)),
+        "unscored_count": int(total - scored),
+        "bos_mode": str(bos_mode),
+        "bos_effective": bool(bos_id is not None),
     }
     return res
 
@@ -1272,6 +1518,7 @@ def evaluate_loop_scaling(
     loopcd_alpha: float = 0.0,
     loopcd_beta: float = 0.0,
     collect_effective_rank: bool = False,
+    bos_mode: str = "auto",
 ) -> dict[str, Any]:
     """Measure val_loss (and BPB) across R in loops_list and fit loop-scaling exponent phi."""
     sorted_loops = sorted({int(r) for r in loops_list if int(r) >= 1})
@@ -1364,6 +1611,7 @@ def evaluate_loop_scaling(
                 compute_brier=False,
                 compute_bpb_metric=True,
                 collect_effective_rank=collect_effective_rank,
+                bos_mode=bos_mode,
             )
             val_loss_by_loop[r] = float(res_r["gold_val_loss"])
             bpb_by_loop[r] = float(res_r["bpb"])
@@ -1383,6 +1631,233 @@ def evaluate_loop_scaling(
             str(k): v for k, v in effective_rank_by_loop.items()
         }
     return out_dict
+
+
+# ---------------------------------------------------------------------------
+# rigor gate helpers: provenance, save-preds, McNemar, loop ensemble, probes
+# ---------------------------------------------------------------------------
+
+
+def _repo_sha() -> Optional[str]:
+    """Best-effort `git rev-parse --short HEAD` for the repo containing this file."""
+    try:
+        proc = subprocess.run(
+            ["git", "rev-parse", "--short", "HEAD"],
+            cwd=str(Path(__file__).resolve().parent),
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+        if proc.returncode == 0:
+            sha = proc.stdout.strip()
+            return sha or None
+    except (OSError, subprocess.SubprocessError):
+        pass
+    return None
+
+
+def build_provenance(
+    bos_mode: str,
+    tokenizer,
+    max_seq_len: int,
+    task_set: list[str],
+    n_per_task: dict[str, int],
+) -> dict[str, Any]:
+    """Provenance block for the summary JSON (eval parity / rigor gate).
+
+    Records the BOS mode requested, whether BOS was effectively prepended, the
+    BOS token id, the repo sha of the eval code, max_seq_len, the exact task set
+    and per-task n, everything needed to reproduce or invalidate a headline
+    number (swarm posts #28/#29/#31/#33/#37).
+    """
+    try:
+        bos_id = _resolve_bos_id(tokenizer, bos_mode)
+    except ValueError:
+        bos_id = None
+    return {
+        "bos_mode": str(bos_mode),
+        "bos_effective": bool(bos_id is not None),
+        "bos_token_id": int(bos_id) if bos_id is not None else None,
+        "repo_sha": _repo_sha(),
+        "max_seq_len": int(max_seq_len),
+        "task_set": list(task_set),
+        "n_per_task": {str(k): int(v) for k, v in n_per_task.items()},
+    }
+
+
+def save_preds_jsonl(path: str, rows: list[dict[str, Any]]) -> None:
+    """Write per-item prediction rows (one JSON object per line)."""
+    out_path = Path(path)
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    with open(out_path, "w", encoding="utf-8") as fh:
+        for row in rows:
+            fh.write(json.dumps(row) + "\n")
+
+
+def mcnemar_compare_files(
+    path_a: str,
+    path_b: str,
+    *,
+    field: str = "correct",
+    out_json: str = "",
+) -> dict[str, Any]:
+    """Paired McNemar comparison of two --save-preds JSONL files.
+
+    Aligns items by (task, idx) with strict guards (duplicate keys, item-set
+    mismatch, gold mismatch all raise ValueError). Reports discordant counts
+    b/c, delta, the exact two-sided binomial p-value and the continuity-corrected
+    chi2 p-value, overall and per task.
+    """
+    preds_a = eval_probes.load_preds_jsonl(path_a)
+    preds_b = eval_probes.load_preds_jsonl(path_b)
+    result = eval_probes.mcnemar_compare_preds(
+        preds_a, preds_b, field=field, label_a=path_a, label_b=path_b
+    )
+    print(
+        f"[mcnemar] field={field} n={result['n']} b={result['b']} c={result['c']} "
+        f"delta={result['delta']:+.4f} p_exact={result['p_exact']:.4g} "
+        f"p_chi2_corrected={result['p_chi2_corrected']:.4g}",
+        flush=True,
+    )
+    for task, tres in sorted(result["per_task"].items()):
+        print(
+            f"  {task:12s} | n={tres['n']:5d} | b={tres['b']:4d} c={tres['c']:4d} | "
+            f"delta={tres['delta']:+.4f} | p_exact={tres['p_exact']:.4g}",
+            flush=True,
+        )
+    if out_json:
+        out_path = Path(out_json)
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        out_path.write_text(json.dumps(result, indent=2) + "\n", encoding="utf-8")
+    return result
+
+
+def ensemble_combine_task_preds(
+    task: str,
+    runs: list[dict[str, Any]],
+    mode: str = "prob",
+) -> tuple[dict[str, Any], list[dict[str, Any]]]:
+    """Combine per-R evaluate_task results (with preds) into one ensemble result.
+
+    `runs` is one result dict per loop count, each carrying "preds" from
+    evaluate_task(collect_preds=True) and a "num_loops" tag. Combination follows
+    eval_probes.combine_loop_ensemble: prob mode averages per-R softmax
+    distributions over choices (arithmetic mean), logprob mode averages the
+    log-likelihoods (geometric mean). Returns (combined_res, combined_preds).
+    """
+    if not runs:
+        raise ValueError("ensemble_combine_task_preds requires at least one run")
+    loops = [int(r.get("num_loops", 0)) for r in runs]
+    preds_per_run = [r.get("preds", []) for r in runs]
+    n_items = len(preds_per_run[0])
+    for preds in preds_per_run:
+        if len(preds) != n_items:
+            raise ValueError("ensemble runs disagree on item count")
+    combined_preds: list[dict[str, Any]] = []
+    correct = 0
+    correct_norm = 0
+    truncated_union: set[tuple[int, int]] = set()
+    unscored_excluded = 0
+    for item_idx in range(n_items):
+        base = preds_per_run[0][item_idx]
+        gold = int(base["gold"])
+        lls_raw_by_loop = [preds[item_idx]["loglikelihoods"] for preds in preds_per_run]
+        lls_norm_by_loop = [preds[item_idx]["loglikelihoods_norm"] for preds in preds_per_run]
+        comb_raw = eval_probes.combine_loop_ensemble(lls_raw_by_loop, mode)
+        comb_norm = eval_probes.combine_loop_ensemble(lls_norm_by_loop, mode)
+        pred = eval_probes.argmax_with_exclusions(comb_raw)
+        pred_norm = eval_probes.argmax_with_exclusions(comb_norm)
+        n_choices = len(base["loglikelihoods"])
+        for c in range(n_choices):
+            if any(bool(preds[item_idx]["truncated_choices"][c]) for preds in preds_per_run):
+                truncated_union.add((item_idx, c))
+            if comb_raw[c] == float("-inf"):
+                unscored_excluded += 1
+        ok = bool(pred == gold)
+        ok_norm = bool(pred_norm == gold)
+        correct += int(ok)
+        correct_norm += int(ok_norm)
+        combined_preds.append(
+            {
+                "idx": item_idx,
+                "gold": gold,
+                "pred": int(pred),
+                "pred_norm": int(pred_norm),
+                "correct": ok,
+                "correct_norm": ok_norm,
+                "loglikelihoods": [float(v) for v in comb_raw],
+                "loglikelihoods_norm": [float(v) for v in comb_norm],
+                "per_loop_loglikelihoods": {
+                    str(loops[r]): [float(v) for v in lls_raw_by_loop[r]]
+                    for r in range(len(runs))
+                },
+                "scored_choices": [
+                    any(bool(preds[item_idx]["scored_choices"][c]) for preds in preds_per_run)
+                    for c in range(n_choices)
+                ],
+                "truncated_choices": [
+                    (item_idx, c) in truncated_union for c in range(n_choices)
+                ],
+            }
+        )
+    n = max(1, n_items)
+    items_fully_unscored = sum(
+        1 for p in combined_preds if all(v == float("-inf") for v in p["loglikelihoods"])
+    )
+    res: dict[str, Any] = {
+        "task": task,
+        "n": n_items,
+        "acc": correct / n,
+        "acc_norm": correct_norm / n,
+        "seconds": round(sum(float(r.get("seconds", 0.0)) for r in runs), 2),
+        "truncated_count": len(truncated_union),
+        "unscored_count": int(unscored_excluded),
+        "items_fully_unscored": int(items_fully_unscored),
+        "ensemble": {
+            "loops": loops,
+            "mode": str(mode),
+            "per_loop": [
+                {
+                    "num_loops": loops[r],
+                    "acc": float(runs[r].get("acc", float("nan"))),
+                    "acc_norm": float(runs[r].get("acc_norm", float("nan"))),
+                    "truncated_count": int(runs[r].get("truncated_count", 0)),
+                    "unscored_count": int(runs[r].get("unscored_count", 0)),
+                }
+                for r in range(len(runs))
+            ],
+        },
+    }
+    return res, combined_preds
+
+
+def build_probe_batches_from_mc_items(
+    tokenizer,
+    items: list[MCItem],
+    max_seq_len: int,
+    bos_mode: str = "auto",
+    max_items: int = 64,
+) -> list[tuple[torch.Tensor, torch.Tensor]]:
+    """Build (x, y) next-token batches from MC items for the per-loop probe.
+
+    Each item contributes one unpadded sequence: context + gold choice tokenized
+    with the same BOS handling as scoring; x = ids[:-1], y = ids[1:]. Items that
+    tokenize to fewer than 2 tokens are skipped.
+    """
+    bos_id = _resolve_bos_id(tokenizer, bos_mode)
+    batches: list[tuple[torch.Tensor, torch.Tensor]] = []
+    for item in items[: max(1, int(max_items))]:
+        choice = item.choices[item.label] if 0 <= item.label < len(item.choices) else ""
+        ids = tokenizer.encode(item.context + choice, add_special_tokens=False)
+        ids = _prepend_bos_if_needed(ids, bos_id)
+        if len(ids) < 2:
+            continue
+        if len(ids) > max_seq_len:
+            ids = ids[:max_seq_len]
+        x = torch.tensor(ids[:-1], dtype=torch.long).unsqueeze(0)
+        y = torch.tensor(ids[1:], dtype=torch.long).unsqueeze(0)
+        batches.append((x, y))
+    return batches
 
 
 def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
@@ -1511,11 +1986,135 @@ def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
         help="Max padded tokens (B * max_len) per eval batch to bound VRAM",
     )
     p.add_argument("--out-json", type=str, default="", help="Optional path to write JSON results")
+    p.add_argument(
+        "--bos",
+        type=str,
+        default="auto",
+        choices=["auto", "on", "off"],
+        help=(
+            "BOS prepending mode for BOTH Kairo and HF tokenizers: 'auto' keeps the legacy "
+            "tokenizer-driven heuristic, 'on' forces bos_token_id (errors clearly when the "
+            "tokenizer has none), 'off' strictly disables BOS prepending (default: auto)"
+        ),
+    )
+    p.add_argument(
+        "--save-preds",
+        type=str,
+        default="",
+        help="Path to write per-item MC predictions as JSONL (task, idx, gold, pred, correct, loglikelihoods, ...)",
+    )
+    p.add_argument(
+        "--mcnemar-compare",
+        type=str,
+        nargs=2,
+        default=None,
+        metavar=("PREDS_A", "PREDS_B"),
+        help=(
+            "Paired McNemar comparison of two --save-preds JSONL files and exit "
+            "(exact binomial + continuity-corrected chi2, discordant b/c, delta, aligned-item guards)"
+        ),
+    )
+    p.add_argument(
+        "--mcnemar-field",
+        type=str,
+        default="correct",
+        choices=["correct", "correct_norm"],
+        help="Correctness column used by --mcnemar-compare (default: correct)",
+    )
+    p.add_argument(
+        "--loop-ensemble",
+        type=str,
+        default="",
+        help=(
+            "Comma-separated loop counts (e.g. 4,6,8) for zero-retrain loop-count ensembling "
+            "of MC scoring: each R scores every choice and the per-R log-likelihoods are "
+            "combined before argmax (overrides --num-loops for MC tasks)"
+        ),
+    )
+    p.add_argument(
+        "--ensemble-mode",
+        type=str,
+        default="prob",
+        choices=["prob", "logprob"],
+        help=(
+            "Loop-ensemble combination: 'prob' averages per-R softmax distributions over "
+            "choices (arithmetic mean, default), 'logprob' averages log-likelihoods "
+            "(geometric mean / product of experts)"
+        ),
+    )
+    p.add_argument(
+        "--loopcd-adaptive",
+        action="store_true",
+        help=(
+            "Cosine-gated adaptive LoopCD alpha: alpha_t = alpha_0 * clamp((1 - cos(h_R, h_e)) "
+            "/ tau, 0, 1) per token (requires --loopcd-mode hidden_ortho or logits on the "
+            "hidden scoring path)"
+        ),
+    )
+    p.add_argument(
+        "--loopcd-tau",
+        type=float,
+        default=0.3,
+        help="Tau for the cosine-gated adaptive LoopCD alpha (default: 0.3)",
+    )
+    p.add_argument(
+        "--loopcd-anchor",
+        type=str,
+        default="auto",
+        choices=["auto", "fixed", "mid"],
+        help=(
+            "LoopCD early anchor: 'fixed' uses --loopcd-early-loop as-is, 'mid' uses "
+            "early_loop = R//2 + 1 (1-based; the off-by-one fix from swarm posts #12/#14/#17), "
+            "'auto' = 'mid' when --loopcd-adaptive else 'fixed' (default: auto)"
+        ),
+    )
+    p.add_argument(
+        "--probe-loops",
+        type=str,
+        default="",
+        help=(
+            "Comma-separated loop counts (e.g. 2,4,8) for the per-loop diagnostic probe: "
+            "val_loss_by_loop, per-loop erank (SVD entropy) and cosine drift across loops "
+            "on --val-data batches (or MC-item fallback), reported under loop_probe"
+        ),
+    )
     return p.parse_args(argv)
 
 
 def main(argv: Optional[list[str]] = None) -> dict:
     args = parse_args(argv)
+    if args.mcnemar_compare:
+        try:
+            return mcnemar_compare_files(
+                args.mcnemar_compare[0],
+                args.mcnemar_compare[1],
+                field=args.mcnemar_field,
+                out_json=args.out_json,
+            )
+        except ValueError as err:
+            raise SystemExit(f"eval_mc mcnemar: {err}") from err
+    if args.loopcd_adaptive and args.loopcd_mode not in ("hidden_ortho", "logits"):
+        raise SystemExit(
+            "eval_mc: --loopcd-adaptive requires --loopcd-mode hidden_ortho or logits, "
+            f"got {args.loopcd_mode!r}"
+        )
+    ensemble_list = [int(x.strip()) for x in args.loop_ensemble.split(",") if x.strip()]
+    if ensemble_list and any(r < 1 for r in ensemble_list):
+        raise SystemExit("eval_mc: --loop-ensemble loop counts must be >= 1")
+    if ensemble_list and args.num_loops > 0:
+        warnings.warn(
+            "--loop-ensemble overrides --num-loops for MC tasks (generative tasks still use it)",
+            RuntimeWarning,
+            stacklevel=2,
+        )
+    if ensemble_list and args.hf_model:
+        warnings.warn(
+            "--loop-ensemble has no effect for --hf-model (HF forwards do not accept "
+            "num_loops); every ensemble arm will score identically",
+            RuntimeWarning,
+            stacklevel=2,
+        )
+    probe_list = [int(x.strip()) for x in args.probe_loops.split(",") if x.strip()]
     if args.device == "auto":
         device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     else:
@@ -1573,6 +2172,10 @@ def main(argv: Optional[list[str]] = None) -> dict:
         effective_loops = num_loops or (cfg.default_num_loops if cfg.is_looped else 1)
 
     try:
+        bos_id = _resolve_bos_id(tokenizer, args.bos)
+    except ValueError as err:
+        raise SystemExit(f"eval_mc: {err}") from err
+    try:
         tasks = resolve_tasks(args.tasks)
     except ValueError as err:
         raise SystemExit(f"eval_mc: {err}") from err
@@ -1584,19 +2187,27 @@ def main(argv: Optional[list[str]] = None) -> dict:
         int(x.strip()) for x in args.loop_scaling_loops.split(",") if x.strip()
     ]
 
+    early_loop_eff = _resolve_effective_early_loop(
+        model, num_loops, args.loopcd_early_loop, args.loopcd_anchor, args.loopcd_adaptive
+    )
     loopcd_tag = (
-        f" loopcd={args.loopcd_mode}(b={args.loopcd_early_loop},a={args.loopcd_alpha},beta={args.loopcd_beta})"
+        f" loopcd={args.loopcd_mode}(b={early_loop_eff},a={args.loopcd_alpha},beta={args.loopcd_beta}"
+        f"{',adaptive,tau=' + str(args.loopcd_tau) if args.loopcd_adaptive else ''}"
+        f",anchor={args.loopcd_anchor})"
         if args.loopcd_mode != "none"
         else ""
     )
+    ensemble_tag = f" ensemble={ensemble_list}:{args.ensemble_mode}" if ensemble_list else ""
     print(
-        f"[eval_mc] variant={variant_name} num_loops={effective_loops}{loopcd_tag} chatml={args.chatml} "
+        f"[eval_mc] variant={variant_name} num_loops={effective_loops}{loopcd_tag}{ensemble_tag} "
+        f"bos={args.bos}({'on' if bos_id is not None else 'off'},id={bos_id}) chatml={args.chatml} "
         f"backbone={param_counts['backbone_params']/1e6:.2f}M "
         f"engram={param_counts['engram_params']/1e6:.2f}M device={device}",
         flush=True,
     )
 
     results: list[dict[str, Any]] = []
+    all_preds_rows: list[dict[str, Any]] = []
     bundle_dir = Path(args.bundle_dir) if args.bundle_dir else None
     first_mc_task_name = ""
     first_mc_items: Optional[list[MCItem]] = None
@@ -1620,6 +2231,7 @@ def main(argv: Optional[list[str]] = None) -> dict:
                 loopcd_early_loop=args.loopcd_early_loop,
                 loopcd_alpha=args.loopcd_alpha,
                 loopcd_beta=args.loopcd_beta,
+                bos_mode=args.bos,
             )
             results.append(res)
             print(
@@ -1632,26 +2244,76 @@ def main(argv: Optional[list[str]] = None) -> dict:
         if mc_task_count == 0:
             first_mc_task_name = task
             first_mc_items = items[: args.val_mc_limit] if args.val_mc_limit > 0 else items
-        res = evaluate_task(
-            model,
-            tokenizer,
-            task,
-            items,
-            device,
-            max_seq_len,
-            num_loops,
-            autocast_ctx,
-            batch_size=args.batch_size,
-            max_tokens_per_batch=args.max_tokens_per_batch,
-            chatml=args.chatml,
-            loopcd_mode=args.loopcd_mode,
-            loopcd_early_loop=args.loopcd_early_loop,
-            loopcd_alpha=args.loopcd_alpha,
-            loopcd_beta=args.loopcd_beta,
-            compute_brier=want_brier,
-            compute_bpb_metric=want_bpb,
-            collect_effective_rank=(want_erank and mc_task_count == 0),
-        )
+        if ensemble_list:
+            if want_brier or want_bpb or want_erank:
+                warnings.warn(
+                    "--loop-ensemble combines acc/acc_norm only; tier0 metrics "
+                    "(brier/bpb/erank) are skipped in ensemble mode",
+                    RuntimeWarning,
+                    stacklevel=2,
+                )
+            run_results: list[dict[str, Any]] = []
+            for r in ensemble_list:
+                res_r = evaluate_task(
+                    model,
+                    tokenizer,
+                    task,
+                    items,
+                    device,
+                    max_seq_len,
+                    r,
+                    autocast_ctx,
+                    batch_size=args.batch_size,
+                    max_tokens_per_batch=args.max_tokens_per_batch,
+                    chatml=args.chatml,
+                    loopcd_mode=args.loopcd_mode,
+                    loopcd_early_loop=args.loopcd_early_loop,
+                    loopcd_alpha=args.loopcd_alpha,
+                    loopcd_beta=args.loopcd_beta,
+                    compute_brier=False,
+                    compute_bpb_metric=False,
+                    collect_effective_rank=False,
+                    bos_mode=args.bos,
+                    collect_preds=True,
+                    loopcd_adaptive=args.loopcd_adaptive,
+                    loopcd_tau=args.loopcd_tau,
+                    loopcd_anchor=args.loopcd_anchor,
+                )
+                res_r["num_loops"] = r
+                run_results.append(res_r)
+            res, combined_preds = ensemble_combine_task_preds(
+                task, run_results, args.ensemble_mode
+            )
+            if args.save_preds:
+                all_preds_rows.extend({**p, "task": task} for p in combined_preds)
+        else:
+            res = evaluate_task(
+                model,
+                tokenizer,
+                task,
+                items,
+                device,
+                max_seq_len,
+                num_loops,
+                autocast_ctx,
+                batch_size=args.batch_size,
+                max_tokens_per_batch=args.max_tokens_per_batch,
+                chatml=args.chatml,
+                loopcd_mode=args.loopcd_mode,
+                loopcd_early_loop=args.loopcd_early_loop,
+                loopcd_alpha=args.loopcd_alpha,
+                loopcd_beta=args.loopcd_beta,
+                compute_brier=want_brier,
+                compute_bpb_metric=want_bpb,
+                collect_effective_rank=(want_erank and mc_task_count == 0),
+                bos_mode=args.bos,
+                collect_preds=bool(args.save_preds),
+                loopcd_adaptive=args.loopcd_adaptive,
+                loopcd_tau=args.loopcd_tau,
+                loopcd_anchor=args.loopcd_anchor,
+            )
+            if args.save_preds and "preds" in res:
+                all_preds_rows.extend({**p, "task": task} for p in res.pop("preds"))
         res["kind"] = "mc"
         mc_task_count += 1
         results.append(res)
@@ -1662,6 +2324,12 @@ def main(argv: Optional[list[str]] = None) -> dict:
             extras.append(f"bpb={res['bpb']:.4f}")
         if "effective_rank" in res:
             extras.append(f"erank={res['effective_rank']:.4f}")
+        if res.get("truncated_count"):
+            extras.append(f"trunc={res['truncated_count']}")
+        if res.get("unscored_count"):
+            extras.append(f"unscored={res['unscored_count']}")
+        if res.get("ensemble"):
+            extras.append(f"ens={res['ensemble']['mode']}{res['ensemble']['loops']}")
         extra_str = (" | " + " | ".join(extras)) if extras else ""
         print(
             f"  {task:12s} | n={res['n']:4d} | acc={res['acc']*100:5.2f}% | "
@@ -1699,6 +2367,7 @@ def main(argv: Optional[list[str]] = None) -> dict:
             loopcd_alpha=args.loopcd_alpha,
             loopcd_beta=args.loopcd_beta,
             collect_effective_rank=want_erank,
+            bos_mode=args.bos,
         )
         losses_fmt = " ".join(
             f"R={k}:{v:.4f}" for k, v in loop_scaling_summary["val_loss_by_loop"].items()
@@ -1708,6 +2377,64 @@ def main(argv: Optional[list[str]] = None) -> dict:
             f"({loop_scaling_summary['source']})",
             flush=True,
         )
+
+    loop_probe_summary: Optional[dict[str, Any]] = None
+    if probe_list:
+        if args.val_data:
+            from data import BinShardStream
+
+            eff_seq = min(int(args.val_seq_len), int(max_seq_len))
+            stream = BinShardStream(
+                data_path=args.val_data,
+                seq_len=eff_seq,
+                batch_size=max(1, int(args.val_batch_size)),
+                seed=42,
+                val_batches=max(1, int(args.val_batches)),
+                prefetch_batches=1,
+                pin_memory=(device.type == "cuda"),
+            )
+            probe_batches = [(x, y) for x, y in stream.val_data]
+            if hasattr(stream, "close"):
+                stream.close()
+        elif first_mc_items:
+            probe_batches = build_probe_batches_from_mc_items(
+                tokenizer,
+                first_mc_items,
+                max_seq_len,
+                bos_mode=args.bos,
+                max_items=args.val_mc_limit if args.val_mc_limit > 0 else 64,
+            )
+        else:
+            raise SystemExit("eval_mc: --probe-loops requires --val-data or at least one MC task")
+        if not probe_batches:
+            raise SystemExit("eval_mc: --probe-loops produced no usable batches")
+        loop_probe_summary = eval_probes.probe_loop_diagnostics(
+            model, probe_batches, device, autocast_ctx, probe_list
+        )
+        probe_losses_fmt = " ".join(
+            f"R={k}:{v:.4f}" for k, v in loop_probe_summary["val_loss_by_loop"].items()
+        )
+        print(
+            f"  {'LOOP_PROBE':12s} | {probe_losses_fmt} | "
+            f"phi_lsq={loop_probe_summary['phi_lsq']:.4f} | "
+            f"erank_by_loop={loop_probe_summary['erank_by_loop']} | "
+            f"cos_drift={loop_probe_summary['cosine_drift_by_loop']}",
+            flush=True,
+        )
+
+    if args.save_preds:
+        if all_preds_rows:
+            save_preds_jsonl(args.save_preds, all_preds_rows)
+            print(
+                f"[eval_mc] wrote {len(all_preds_rows)} per-item predictions to {args.save_preds}",
+                flush=True,
+            )
+        else:
+            warnings.warn(
+                "--save-preds produced no rows (no MC tasks evaluated?)",
+                RuntimeWarning,
+                stacklevel=2,
+            )
 
     summary: dict[str, Any] = {
         "variant": variant_name,
@@ -1724,6 +2451,16 @@ def main(argv: Optional[list[str]] = None) -> dict:
         "mean_acc": mean_acc if mc_task_count > 0 else None,
         "mean_acc_norm": mean_acc_norm if mc_task_count > 0 else None,
     }
+    n_per_task = {str(r["task"]): int(r["n"]) for r in results}
+    summary.update(build_provenance(args.bos, tokenizer, max_seq_len, tasks, n_per_task))
+    summary["loopcd_early_loop_effective"] = int(early_loop_eff)
+    summary["loopcd_adaptive"] = bool(args.loopcd_adaptive)
+    summary["loopcd_tau"] = float(args.loopcd_tau)
+    summary["loopcd_anchor"] = str(args.loopcd_anchor)
+    if ensemble_list:
+        summary["loop_ensemble"] = {"loops": ensemble_list, "mode": args.ensemble_mode}
+    if loop_probe_summary is not None:
+        summary["loop_probe"] = loop_probe_summary
     if want_brier and results:
         briers = [r["brier"] for r in results if "brier" in r and math.isfinite(r["brier"])]
         briers_norm = [

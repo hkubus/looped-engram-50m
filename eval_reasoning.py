@@ -37,6 +37,7 @@ from typing import Any, Optional
 
 import torch
 
+import eval_probes
 from chat import ThinkLoopBreaker, sample_next_token
 from config import QWEN_EOT_TOKEN_ID, QWEN_IM_END_TOKEN_ID, QWEN_IM_START_TOKEN_ID
 from eval_mc import load_model_from_checkpoint
@@ -1034,6 +1035,9 @@ def _generate_custom_exact_batch(
     think_loop_window: int = 24,
     think_loop_threshold: float = 0.55,
     think_loop_streak: int = 3,
+    loopcd_adaptive: bool = False,
+    loopcd_tau: float = 0.3,
+    loopcd_anchor: str = "auto",
 ) -> list[str]:
     """Exact greedy generation for a batch of prompts sharing the same token length.
 
@@ -1091,11 +1095,23 @@ def _generate_custom_exact_batch(
         else None
     )
     supports_loopcd = ("loopcd_mode" in fwd_params) and (num_loops is not None)
+    if loopcd_adaptive and loopcd_mode != "logits":
+        raise ValueError(
+            "loopcd_adaptive in eval_reasoning generation supports loopcd_mode='logits' "
+            "(cosine-gated alpha on the eval-side logits contrast); for gated "
+            "hidden_ortho scoring use eval_mc.py --loopcd-adaptive"
+        )
+    early_loop_eff = int(loopcd_early_loop)
+    if supports_loopcd and loopcd_mode != "none":
+        anchor = loopcd_anchor
+        if anchor == "auto":
+            anchor = "mid" if loopcd_adaptive else "fixed"
+        early_loop_eff = eval_probes.resolve_early_loop(loopcd_early_loop, num_loops, anchor)
     loopcd_kwargs: dict[str, Any] = {}
     if supports_loopcd and loopcd_mode != "none":
         loopcd_kwargs = {
             "loopcd_mode": loopcd_mode,
-            "loopcd_early_loop": int(loopcd_early_loop),
+            "loopcd_early_loop": int(early_loop_eff),
             "loopcd_alpha": float(loopcd_alpha),
             "loopcd_beta": float(loopcd_beta),
             # generation path: plausibility truncation to -inf is safe here
@@ -1127,13 +1143,26 @@ def _generate_custom_exact_batch(
                     early_logits = model._project_logits_from_emb(
                         early_hidden[:, -1:, :]
                     ).squeeze(1)
-                    next_logits = apply_loopcd_logits(
-                        next_logits,
-                        early_logits,
-                        alpha=loopcd_alpha,
-                        beta=loopcd_beta,
-                        for_sampling=True,
-                    )
+                    if loopcd_adaptive:
+                        # cosine-gated per-token alpha on the eval-side logits contrast
+                        next_logits = eval_probes.apply_loopcd_logits_gated(
+                            next_logits,
+                            early_logits,
+                            out.final_hidden[:, -1:, :],
+                            early_hidden[:, -1:, :],
+                            alpha0=loopcd_alpha,
+                            tau=loopcd_tau,
+                            beta=loopcd_beta,
+                            for_sampling=True,
+                        )
+                    else:
+                        next_logits = apply_loopcd_logits(
+                            next_logits,
+                            early_logits,
+                            alpha=loopcd_alpha,
+                            beta=loopcd_beta,
+                            for_sampling=True,
+                        )
             elif supports_kv_cache:
                 out = model(
                     step_input,
@@ -1160,13 +1189,26 @@ def _generate_custom_exact_batch(
                     early_logits = model._project_logits_from_emb(
                         early_hidden[:, -1:, :]
                     ).squeeze(1)
-                    next_logits = apply_loopcd_logits(
-                        next_logits,
-                        early_logits,
-                        alpha=loopcd_alpha,
-                        beta=loopcd_beta,
-                        for_sampling=True,
-                    )
+                    if loopcd_adaptive:
+                        # cosine-gated per-token alpha on the eval-side logits contrast
+                        next_logits = eval_probes.apply_loopcd_logits_gated(
+                            next_logits,
+                            early_logits,
+                            out.final_hidden[:, -1:, :],
+                            early_hidden[:, -1:, :],
+                            alpha0=loopcd_alpha,
+                            tau=loopcd_tau,
+                            beta=loopcd_beta,
+                            for_sampling=True,
+                        )
+                    else:
+                        next_logits = apply_loopcd_logits(
+                            next_logits,
+                            early_logits,
+                            alpha=loopcd_alpha,
+                            beta=loopcd_beta,
+                            for_sampling=True,
+                        )
             else:
                 out = model(seq, num_loops=num_loops, **loopcd_kwargs)
                 next_logits = out.logits[:, -1, :]
@@ -1297,6 +1339,9 @@ def generate_custom(
     think_loop_window: int = 24,
     think_loop_threshold: float = 0.55,
     think_loop_streak: int = 3,
+    loopcd_adaptive: bool = False,
+    loopcd_tau: float = 0.3,
+    loopcd_anchor: str = "auto",
 ) -> list[str]:
     """Generate completions for custom 50M models with length-exact batching."""
     # Truncate only the user prompt body if prompt alone leaves no room for output,
@@ -1350,6 +1395,9 @@ def generate_custom(
                 think_loop_window=think_loop_window,
                 think_loop_threshold=think_loop_threshold,
                 think_loop_streak=think_loop_streak,
+                loopcd_adaptive=loopcd_adaptive,
+                loopcd_tau=loopcd_tau,
+                loopcd_anchor=loopcd_anchor,
             )
             for idx, txt in zip(chunk_idxs, texts):
                 outputs[idx] = txt
@@ -1420,8 +1468,14 @@ def generate_hf(
     device: torch.device,
     enable_thinking: Optional[bool] = None,
     max_think_tokens: int = 0,
+    temperature: float = 0.0,
+    top_p: float = 1.0,
 ) -> list[str]:
     """Batched greedy generation for HuggingFace AutoModelForCausalLM baselines.
+
+    `temperature > 0` switches both generate phases to sampling
+    (do_sample=True with temperature/top_p) for self-consistency rounds; the
+    default temperature=0.0 keeps the legacy greedy behavior byte-identical.
 
     When `max_think_tokens > 0` and `< max_new_tokens`, runs a two-phase generate:
     Phase 1 generates up to `phase1_max = min(max_new_tokens, max_think_tokens)` total
@@ -1472,12 +1526,21 @@ def generate_hf(
         attention_mask = enc["attention_mask"].to(device)
         prompt_len = input_ids.shape[1]
 
+        gen_kwargs: dict[str, Any] = {}
+        if float(temperature) > 0.0:
+            gen_kwargs = {
+                "do_sample": True,
+                "temperature": float(temperature),
+                "top_p": float(top_p),
+            }
+        else:
+            gen_kwargs = {"do_sample": False}
         gen_ids = model.generate(
             input_ids=input_ids,
             attention_mask=attention_mask,
             max_new_tokens=phase1_max,
-            do_sample=False,
             pad_token_id=pad_id,
+            **gen_kwargs,
         )
         new_tokens = gen_ids[:, prompt_len:]
         trimmed_rows_1: list[list[int]] = []
@@ -1553,8 +1616,8 @@ def generate_hf(
                 input_ids=input_ids_2,
                 attention_mask=attention_mask_2,
                 max_new_tokens=phase2_max,
-                do_sample=False,
                 pad_token_id=pad_id,
+                **gen_kwargs,
             )
             new_tokens_2 = gen_ids_2[:, prompt_len_2:]
             trimmed_rows_2 = [
@@ -1615,6 +1678,168 @@ def score_task_outputs(
     return res
 
 
+def _vote_key(task: str, pred: str) -> str:
+    """Canonical vote-grouping key for an extracted answer (per-task normalization)."""
+    if task in ("svamp", "gsm8k"):
+        norm = normalize_number(pred)
+        return norm if norm is not None else pred.strip()
+    if task == "math500":
+        try:
+            return normalize_math_expr(pred).lower()
+        except Exception:
+            return pred.strip().lower()
+    return pred.strip().lower()
+
+
+def _rollout_hygiene_ok(raw: str) -> bool:
+    """Hygiene gate for one sampled rollout: non-empty after strip_thinking and no degenerate repetition loop."""
+    if not strip_thinking(raw):
+        return False
+    try:
+        from reasoning_tasks import detect_repetition_loop
+
+        if detect_repetition_loop(raw):
+            return False
+    except ImportError:
+        pass
+    return True
+
+
+def vote_sampled_answers(
+    task: str,
+    items: list[ReasoningItem],
+    sampled_outputs: list[list[str]],
+) -> list[dict[str, Any]]:
+    """Majority-vote self-consistency over N sampled rollouts per item.
+
+    `sampled_outputs[r][i]` is the raw generation of round r for item i. Rounds
+    failing hygiene (empty after strip_thinking, or a degenerate repetition loop
+    per reasoning_tasks.detect_repetition_loop) abstain for that item. Votes
+    group extracted answers by the per-task canonical key; the winner is the
+    most-voted key, ties break deterministically toward the key first seen in
+    the earliest round. Items with no valid vote get pred=None (scored wrong,
+    same as a single failed extraction).
+    """
+    if not sampled_outputs:
+        raise ValueError("vote_sampled_answers requires at least one round")
+    n_rounds = len(sampled_outputs)
+    n_items = len(items)
+    for r, round_outputs in enumerate(sampled_outputs):
+        if len(round_outputs) != n_items:
+            raise ValueError(
+                f"round {r} has {len(round_outputs)} outputs for {n_items} items"
+            )
+    results: list[dict[str, Any]] = []
+    for i, item in enumerate(items):
+        counts: dict[str, int] = {}
+        first_seen: dict[str, int] = {}
+        rep_pred: dict[str, Optional[str]] = {}
+        n_filtered = 0
+        for r in range(n_rounds):
+            raw = sampled_outputs[r][i]
+            if not _rollout_hygiene_ok(raw):
+                n_filtered += 1
+                continue
+            pred = extract_answer(task, raw, options=item.options)
+            if pred is None:
+                n_filtered += 1
+                continue
+            key = _vote_key(task, pred)
+            counts[key] = counts.get(key, 0) + 1
+            if key not in first_seen:
+                first_seen[key] = r
+                rep_pred[key] = pred
+        if not counts:
+            results.append(
+                {
+                    "pred": None,
+                    "votes": {},
+                    "n_valid": 0,
+                    "n_filtered": n_filtered,
+                    "winner_count": 0,
+                    "tie": False,
+                }
+            )
+            continue
+        best_count = max(counts.values())
+        tied = [k for k, v in counts.items() if v == best_count]
+        winner = min(tied, key=lambda k: first_seen[k])
+        results.append(
+            {
+                "pred": rep_pred[winner],
+                "votes": dict(counts),
+                "n_valid": sum(counts.values()),
+                "n_filtered": n_filtered,
+                "winner_count": best_count,
+                "tie": len(tied) > 1,
+            }
+        )
+    return results
+
+
+def score_task_outputs_self_consistency(
+    task: str,
+    items: list[ReasoningItem],
+    sampled_outputs: list[list[str]],
+    seconds: float,
+    save_preds: bool = False,
+) -> dict[str, Any]:
+    """Score majority-vote self-consistency predictions (see vote_sampled_answers)."""
+    votes = vote_sampled_answers(task, items, sampled_outputs)
+    correct = 0
+    extracted_count = 0
+    n_ties = 0
+    n_no_vote = 0
+    n_filtered = 0
+    winner_votes_sum = 0
+    preds: list[dict[str, Any]] = []
+    for item_idx, (item, v) in enumerate(zip(items, votes)):
+        pred = v["pred"]
+        if pred is not None:
+            extracted_count += 1
+        else:
+            n_no_vote += 1
+        ok = is_correct(task, pred, item.target)
+        if ok:
+            correct += 1
+        n_ties += int(v["tie"])
+        n_filtered += int(v["n_filtered"])
+        winner_votes_sum += int(v["winner_count"])
+        if save_preds:
+            preds.append(
+                {
+                    "id": item.item_id,
+                    "target": item.target,
+                    "pred": pred,
+                    "correct": ok,
+                    "votes": v["votes"],
+                    "n_valid": v["n_valid"],
+                    "n_filtered": v["n_filtered"],
+                    "winner_count": v["winner_count"],
+                    "tie": v["tie"],
+                    "samples": [round_outputs[item_idx] for round_outputs in sampled_outputs],
+                }
+            )
+    n = len(items)
+    n_rounds = len(sampled_outputs)
+    res: dict[str, Any] = {
+        "task": task,
+        "n": n,
+        "correct": correct,
+        "acc": correct / max(1, n),
+        "extract_rate": extracted_count / max(1, n),
+        "seconds": round(seconds, 2),
+        "samples": n_rounds,
+        "n_ties": n_ties,
+        "n_no_vote": n_no_vote,
+        "n_filtered": n_filtered,
+        "mean_winner_votes": (winner_votes_sum / n) if n else 0.0,
+    }
+    if save_preds:
+        res["predictions"] = preds
+    return res
+
+
 def _resolve_device_and_dtype(device_arg: str, dtype_arg: str) -> tuple[torch.device, torch.dtype]:
     if device_arg == "auto":
         device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
@@ -1662,6 +1887,42 @@ def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
         type=float,
         default=0.0,
         help="Optional adaptive plausibility cutoff beta in [0, 1] for LoopCD-Logits (default: 0.0)",
+    )
+    p.add_argument(
+        "--loopcd-adaptive",
+        action="store_true",
+        help=(
+            "Cosine-gated adaptive LoopCD alpha on the generation-time logits contrast: "
+            "alpha_t = alpha_0 * clamp((1 - cos(h_R, h_e)) / tau, 0, 1) per token "
+            "(requires --loopcd-mode logits)"
+        ),
+    )
+    p.add_argument(
+        "--loopcd-tau",
+        type=float,
+        default=0.3,
+        help="Tau for the cosine-gated adaptive LoopCD alpha (default: 0.3)",
+    )
+    p.add_argument(
+        "--loopcd-anchor",
+        type=str,
+        default="auto",
+        choices=["auto", "fixed", "mid"],
+        help=(
+            "LoopCD early anchor: 'fixed' uses --loopcd-early-loop as-is, 'mid' uses "
+            "early_loop = R//2 + 1 (1-based off-by-one fix), 'auto' = 'mid' when "
+            "--loopcd-adaptive else 'fixed' (default: auto)"
+        ),
+    )
+    p.add_argument(
+        "--samples",
+        type=int,
+        default=1,
+        help=(
+            "Self-consistency samples per item (majority vote over extracted answers; "
+            "N=1 keeps the legacy single-rollout behavior). N>1 requires --temp > 0 "
+            "(default: 1)"
+        ),
     )
     p.add_argument("--temp", "--temperature", dest="temperature", type=float, default=0.0)
     p.add_argument("--top-p", type=float, default=0.9)
@@ -1735,6 +1996,18 @@ def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
 
 def main(argv: Optional[list[str]] = None) -> dict[str, Any]:
     args = parse_args(argv)
+    if int(args.samples) < 1:
+        raise SystemExit("eval_reasoning: --samples must be >= 1")
+    if int(args.samples) > 1 and float(args.temperature) <= 0.0:
+        raise SystemExit(
+            "eval_reasoning: --samples N>1 requires --temp > 0 for diverse rollouts "
+            "(e.g. --samples 8 --temp 0.7)"
+        )
+    if args.loopcd_adaptive and args.loopcd_mode != "logits":
+        raise SystemExit(
+            "eval_reasoning: --loopcd-adaptive requires --loopcd-mode logits "
+            "(for cosine-gated hidden_ortho scoring use eval_mc.py --loopcd-adaptive)"
+        )
     tasks = _parse_task_list(args.tasks)
     cache_dir = Path(args.cache_dir) if args.cache_dir else None
 
@@ -1804,43 +2077,66 @@ def main(argv: Optional[list[str]] = None) -> dict[str, Any]:
             for task in tasks:
                 items = loaded[task]
                 t0 = time.perf_counter()
-                raw_outputs = generate_custom(
-                    model=model,
-                    tokenizer=tokenizer,
-                    prompts=[it.prompt for it in items],
-                    max_new_tokens=args.max_new_tokens,
-                    max_think_tokens=args.max_think_tokens,
-                    max_seq_len=cfg.max_seq_len,
-                    num_loops=n_loops if cfg.is_looped else None,
-                    batch_size=args.batch_size,
-                    device=device,
-                    autocast_ctx=autocast_ctx,
-                    loopcd_mode=args.loopcd_mode,
-                    loopcd_early_loop=args.loopcd_early_loop,
-                    loopcd_alpha=args.loopcd_alpha,
-                    loopcd_beta=args.loopcd_beta,
-                    temperature=args.temperature,
-                    top_p=args.top_p,
-                    top_k=args.top_k,
-                    min_p=args.min_p,
-                    repetition_penalty=args.repetition_penalty,
-                    dry_multiplier=args.dry_multiplier,
-                    dry_base=args.dry_base,
-                    dry_allowed_length=args.dry_allowed_length,
-                    dry_range=args.dry_range,
-                    xtc_probability=args.xtc_probability,
-                    xtc_threshold=args.xtc_threshold,
-                    think_loop_breaker=args.think_loop_breaker,
-                    think_loop_window=args.think_loop_window,
-                    think_loop_threshold=args.think_loop_threshold,
-                    think_loop_streak=args.think_loop_streak,
-                )
+                n_samples = max(1, int(args.samples))
+                sampled_rounds: list[list[str]] = []
+                for round_idx in range(n_samples):
+                    if n_samples > 1:
+                        # deterministic but distinct RNG stream per round
+                        torch.manual_seed(int(args.seed) + 1000003 * round_idx)
+                    sampled_rounds.append(
+                        generate_custom(
+                            model=model,
+                            tokenizer=tokenizer,
+                            prompts=[it.prompt for it in items],
+                            max_new_tokens=args.max_new_tokens,
+                            max_think_tokens=args.max_think_tokens,
+                            max_seq_len=cfg.max_seq_len,
+                            num_loops=n_loops if cfg.is_looped else None,
+                            batch_size=args.batch_size,
+                            device=device,
+                            autocast_ctx=autocast_ctx,
+                            loopcd_mode=args.loopcd_mode,
+                            loopcd_early_loop=args.loopcd_early_loop,
+                            loopcd_alpha=args.loopcd_alpha,
+                            loopcd_beta=args.loopcd_beta,
+                            temperature=args.temperature,
+                            top_p=args.top_p,
+                            top_k=args.top_k,
+                            min_p=args.min_p,
+                            repetition_penalty=args.repetition_penalty,
+                            dry_multiplier=args.dry_multiplier,
+                            dry_base=args.dry_base,
+                            dry_allowed_length=args.dry_allowed_length,
+                            dry_range=args.dry_range,
+                            xtc_probability=args.xtc_probability,
+                            xtc_threshold=args.xtc_threshold,
+                            think_loop_breaker=args.think_loop_breaker,
+                            think_loop_window=args.think_loop_window,
+                            think_loop_threshold=args.think_loop_threshold,
+                            think_loop_streak=args.think_loop_streak,
+                            loopcd_adaptive=args.loopcd_adaptive,
+                            loopcd_tau=args.loopcd_tau,
+                            loopcd_anchor=args.loopcd_anchor,
+                        )
+                    )
                 dt = time.perf_counter() - t0
-                res = score_task_outputs(task, items, raw_outputs, dt, save_preds=args.save_preds)
+                if n_samples > 1:
+                    res = score_task_outputs_self_consistency(
+                        task, items, sampled_rounds, dt, save_preds=args.save_preds
+                    )
+                else:
+                    res = score_task_outputs(
+                        task, items, sampled_rounds[0], dt, save_preds=args.save_preds
+                    )
                 task_results.append(res)
+                sc_tag = (
+                    f" | samples={res['samples']} ties={res['n_ties']} filtered={res['n_filtered']}"
+                    if n_samples > 1
+                    else ""
+                )
                 print(
                     f"  {task:12s} | n={res['n']:4d} | acc={res['acc']*100:5.2f}% | "
-                    f"extract={res['extract_rate']*100:5.1f}% | {res['seconds']:.1f}s",
+                    f"extract={res['extract_rate']*100:5.1f}%{sc_tag} | {res['seconds']:.1f}s",
                     flush=True,
                 )
             mean_acc = sum(r["acc"] for r in task_results) / max(1, len(task_results))
@@ -1852,6 +2148,10 @@ def main(argv: Optional[list[str]] = None) -> dict[str, Any]:
                     "loopcd_early_loop": args.loopcd_early_loop,
                     "loopcd_alpha": args.loopcd_alpha,
                     "loopcd_beta": args.loopcd_beta,
+                    "loopcd_adaptive": bool(args.loopcd_adaptive),
+                    "loopcd_tau": float(args.loopcd_tau),
+                    "loopcd_anchor": str(args.loopcd_anchor),
+                    "samples": int(args.samples),
                     "temperature": args.temperature,
                     "top_p": args.top_p,
                     "top_k": args.top_k,
@@ -1875,6 +2175,7 @@ def main(argv: Optional[list[str]] = None) -> dict[str, Any]:
             "max_new_tokens": args.max_new_tokens,
             "limit": args.limit,
             "seed": args.seed,
+            "samples": int(args.samples),
             "runs": runs,
         }
     else:
@@ -1903,22 +2204,45 @@ def main(argv: Optional[list[str]] = None) -> dict[str, Any]:
         for task in tasks:
             items = loaded[task]
             t0 = time.perf_counter()
-            raw_outputs = generate_hf(
-                model=model,
-                tokenizer=tokenizer,
-                prompts=[it.prompt for it in items],
-                max_new_tokens=args.max_new_tokens,
-                batch_size=args.batch_size,
-                device=device,
-                enable_thinking=enable_thinking,
-                max_think_tokens=args.max_think_tokens,
-            )
+            n_samples = max(1, int(args.samples))
+            sampled_rounds: list[list[str]] = []
+            for round_idx in range(n_samples):
+                if n_samples > 1:
+                    torch.manual_seed(int(args.seed) + 1000003 * round_idx)
+                sampled_rounds.append(
+                    generate_hf(
+                        model=model,
+                        tokenizer=tokenizer,
+                        prompts=[it.prompt for it in items],
+                        max_new_tokens=args.max_new_tokens,
+                        batch_size=args.batch_size,
+                        device=device,
+                        enable_thinking=enable_thinking,
+                        max_think_tokens=args.max_think_tokens,
+                        # legacy invocations (samples=1) keep greedy decoding even
+                        # when --temp is passed; sampling activates for N>1 only
+                        temperature=(float(args.temperature) if n_samples > 1 else 0.0),
+                        top_p=float(args.top_p),
+                    )
+                )
             dt = time.perf_counter() - t0
-            res = score_task_outputs(task, items, raw_outputs, dt, save_preds=args.save_preds)
+            if n_samples > 1:
+                res = score_task_outputs_self_consistency(
+                    task, items, sampled_rounds, dt, save_preds=args.save_preds
+                )
+            else:
+                res = score_task_outputs(
+                    task, items, sampled_rounds[0], dt, save_preds=args.save_preds
+                )
             task_results.append(res)
+            sc_tag = (
+                f" | samples={res['samples']} ties={res['n_ties']} filtered={res['n_filtered']}"
+                if n_samples > 1
+                else ""
+            )
             print(
                 f"  {task:12s} | n={res['n']:4d} | acc={res['acc']*100:5.2f}% | "
-                f"extract={res['extract_rate']*100:5.1f}% | {res['seconds']:.1f}s",
+                f"extract={res['extract_rate']*100:5.1f}%{sc_tag} | {res['seconds']:.1f}s",
                 flush=True,
             )
         mean_acc = sum(r["acc"] for r in task_results) / max(1, len(task_results))
@@ -1932,6 +2256,8 @@ def main(argv: Optional[list[str]] = None) -> dict[str, Any]:
             "max_new_tokens": args.max_new_tokens,
             "limit": args.limit,
             "seed": args.seed,
+            "samples": int(args.samples),
+            "temperature": float(args.temperature),
             "mean_acc": mean_acc,
             "tasks": task_results,
         }
