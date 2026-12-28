@@ -836,3 +836,153 @@ def test_lr_schedule_continuity_across_waves():
     assert lr_at_decay_start > 0.9
     # At the end, LR should be at min_lr_ratio
     assert abs(lr_at_end - 0.05) < 0.01
+
+
+# ---------------------------------------------------------------------------
+# 10. --stages flag for selective pipeline execution
+# ---------------------------------------------------------------------------
+
+
+def test_stages_flag_kd_only(tmp_path: Path):
+    """--stages kd should skip SFT and GRPO."""
+    script = REPO_ROOT / "scripts" / "run_v4_post_stage1_5090.sh"
+
+    stage1_dir = tmp_path / "stage1"
+    stage1_dir.mkdir()
+    (stage1_dir / "STAGE1_DONE").write_text("done")
+    (stage1_dir / "ckpt_final.pt").write_bytes(b"fake")
+
+    logits_dir = tmp_path / "logits"
+    logits_dir.mkdir()
+    manifest = {"shards": [{"filename": f"s{i}.zst", "compressed_bytes": 1_000_000_000, "num_tokens": 100_000_000, "sha256": "abc"} for i in range(4)]}
+    (logits_dir / "manifest.json").write_text(json.dumps(manifest))
+
+    work_root = tmp_path / "work"
+    work_root.mkdir()
+
+    import os
+    env = {**os.environ, **{
+        "STAGE1_DIR": str(stage1_dir),
+        "STAGE1_DONE_MARKER": str(stage1_dir / "STAGE1_DONE"),
+        "STAGE1_CKPT": str(stage1_dir / "ckpt_final.pt"),
+        "WORK_ROOT": str(work_root),
+        "LOGITS_DIR": str(logits_dir),
+        "S3_DATA_DIR": str(tmp_path / "s3data"),
+        "PYTHON": sys.executable,
+    }}
+
+    result = subprocess.run(
+        ["bash", str(script), "--dry-run", "--stages", "kd"],
+        capture_output=True, text=True, env=env, cwd=str(REPO_ROOT), timeout=30,
+    )
+    output = result.stdout + result.stderr
+    assert "stages=kd" in output
+    assert "stage 3" not in output.lower() or "skipping" in output.lower()
+    # Should NOT contain stage 3 or stage 4 execution
+    assert "=== stage 3" not in output
+    assert "=== stage 4" not in output
+
+
+def test_stages_flag_sft_grpo_only(tmp_path: Path):
+    """--stages sft,grpo should skip KD and stage 1 checks."""
+    script = REPO_ROOT / "scripts" / "run_v4_post_stage1_5090.sh"
+
+    # Create fake stage 2 checkpoint (needed for SFT)
+    work_root = tmp_path / "work"
+    (work_root / "stage2_kd").mkdir(parents=True)
+    (work_root / "stage2_kd" / "ckpt_final.pt").write_bytes(b"fake")
+
+    import os
+    env = {**os.environ, **{
+        "WORK_ROOT": str(work_root),
+        "S3_DATA_DIR": str(tmp_path / "s3data"),
+        "PYTHON": sys.executable,
+    }}
+
+    result = subprocess.run(
+        ["bash", str(script), "--dry-run", "--stages", "sft,grpo"],
+        capture_output=True, text=True, env=env, cwd=str(REPO_ROOT), timeout=30,
+    )
+    output = result.stdout + result.stderr
+    assert "stages=sft,grpo" in output
+    assert "skipping stage 1 checks" in output
+    assert "=== stage 2" not in output
+    assert "=== stage 3" in output
+    assert "=== stage 4" in output
+
+
+def test_stages_flag_default_all(tmp_path: Path):
+    """Default (no --stages) should run all stages."""
+    script = REPO_ROOT / "scripts" / "run_v4_post_stage1_5090.sh"
+
+    stage1_dir = tmp_path / "stage1"
+    stage1_dir.mkdir()
+    (stage1_dir / "STAGE1_DONE").write_text("done")
+    (stage1_dir / "ckpt_final.pt").write_bytes(b"fake")
+
+    logits_dir = tmp_path / "logits"
+    logits_dir.mkdir()
+    manifest = {"shards": [{"filename": f"s{i}.zst", "compressed_bytes": 1_000_000_000, "num_tokens": 100_000_000, "sha256": "abc"} for i in range(4)]}
+    (logits_dir / "manifest.json").write_text(json.dumps(manifest))
+
+    work_root = tmp_path / "work"
+    work_root.mkdir()
+
+    import os
+    env = {**os.environ, **{
+        "STAGE1_DIR": str(stage1_dir),
+        "STAGE1_DONE_MARKER": str(stage1_dir / "STAGE1_DONE"),
+        "STAGE1_CKPT": str(stage1_dir / "ckpt_final.pt"),
+        "WORK_ROOT": str(work_root),
+        "LOGITS_DIR": str(logits_dir),
+        "S3_DATA_DIR": str(tmp_path / "s3data"),
+        "PYTHON": sys.executable,
+    }}
+
+    result = subprocess.run(
+        ["bash", str(script), "--dry-run"],
+        capture_output=True, text=True, env=env, cwd=str(REPO_ROOT), timeout=30,
+    )
+    output = result.stdout + result.stderr
+    assert "stages=kd,sft,grpo" in output
+    assert "=== stage 2" in output
+    assert "=== stage 3" in output
+    assert "=== stage 4" in output
+
+
+def test_stages_flag_backup_to_ct131(tmp_path: Path):
+    """--backup-to-ct131 should trigger rsync backup after each stage."""
+    script = REPO_ROOT / "scripts" / "run_v4_post_stage1_5090.sh"
+
+    stage1_dir = tmp_path / "stage1"
+    stage1_dir.mkdir()
+    (stage1_dir / "STAGE1_DONE").write_text("done")
+    (stage1_dir / "ckpt_final.pt").write_bytes(b"fake")
+
+    logits_dir = tmp_path / "logits"
+    logits_dir.mkdir()
+    manifest = {"shards": [{"filename": f"s{i}.zst", "compressed_bytes": 1_000_000_000, "num_tokens": 100_000_000, "sha256": "abc"} for i in range(4)]}
+    (logits_dir / "manifest.json").write_text(json.dumps(manifest))
+
+    work_root = tmp_path / "work"
+    work_root.mkdir()
+
+    import os
+    env = {**os.environ, **{
+        "STAGE1_DIR": str(stage1_dir),
+        "STAGE1_DONE_MARKER": str(stage1_dir / "STAGE1_DONE"),
+        "STAGE1_CKPT": str(stage1_dir / "ckpt_final.pt"),
+        "WORK_ROOT": str(work_root),
+        "LOGITS_DIR": str(logits_dir),
+        "S3_DATA_DIR": str(tmp_path / "s3data"),
+        "PYTHON": sys.executable,
+    }}
+
+    result = subprocess.run(
+        ["bash", str(script), "--dry-run", "--stages", "kd", "--backup-to-ct131"],
+        capture_output=True, text=True, env=env, cwd=str(REPO_ROOT), timeout=30,
+    )
+    output = result.stdout + result.stderr
+    assert "backing up" in output.lower()
+    assert "rsync" in output.lower()
+    assert "ct131" in output.lower()

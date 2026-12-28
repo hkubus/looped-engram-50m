@@ -92,6 +92,10 @@ SKIP_EVALS=0
 STAGE2_ONLY=0
 PROBE=0
 PROBE_STEPS="${PROBE_STEPS:-30}"
+STAGES="${STAGES:-kd,sft,grpo}"  # comma-separated: kd, sft, grpo
+BACKUP_TO_CT131="${BACKUP_TO_CT131:-0}"  # set to 1 to backup KD ckpt to CT131 after stage 2
+CT131_HOST="${CT131_HOST:-ct131}"
+CT131_BACKUP_TARGET="${CT131_BACKUP_TARGET:-/data/le50m/kairo50m_v4_stage2_kd}"
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
@@ -101,11 +105,19 @@ while [[ $# -gt 0 ]]; do
     --skip-stage4) SKIP_STAGE4=1; shift;;
     --skip-evals) SKIP_EVALS=1; shift;;
     --stage2-only) STAGE2_ONLY=1; SKIP_STAGE3=1; SKIP_STAGE4=1; shift;;
+    --stages) STAGES="$2"; shift 2;;
+    --backup-to-ct131) BACKUP_TO_CT131=1; shift;;
     --probe) PROBE=1; shift;;
     --probe-steps) PROBE_STEPS="$2"; shift 2;;
     *) echo "unknown arg: $1" >&2; exit 2;;
   esac
 done
+
+# Parse STAGES into SKIP flags
+# STAGES can be: "kd", "kd,sft,grpo", "sft,grpo", "kd,sft", etc.
+if [[ ",${STAGES}," != *",kd,"* ]]; then SKIP_STAGE2=1; fi
+if [[ ",${STAGES}," != *",sft,"* ]]; then SKIP_STAGE3=1; fi
+if [[ ",${STAGES}," != *",grpo,"* ]]; then SKIP_STAGE4=1; fi
 
 # ----------------------------- helpers -----------------------------
 run() {
@@ -156,30 +168,53 @@ download_shard() {
 preflight() {
   log "=== preflight checks ==="
 
-  if [[ ! -f "$STAGE1_DONE_MARKER" ]]; then
-    die "STAGE1_DONE marker not found at $STAGE1_DONE_MARKER -- Stage 1 must complete first"
-  fi
-  log "STAGE1_DONE marker found: $STAGE1_DONE_MARKER"
-
-  if [[ ! -f "$STAGE1_CKPT" ]]; then
-    die "Stage 1 ckpt_final.pt not found at $STAGE1_CKPT"
-  fi
-  log "Stage 1 checkpoint found: $STAGE1_CKPT ($(du -h "$STAGE1_CKPT" | awk '{print $1}'))"
-
-  # Remind about CT131 backup before allowing Stage 1 shard deletion
-  if [[ -d "$STAGE1_SHARDS_DIR" ]] && [[ -n "$(ls -A "$STAGE1_SHARDS_DIR" 2>/dev/null)" ]]; then
-    warn "Stage 1 .bin shards still present in $STAGE1_SHARDS_DIR"
-    warn "Verify CT131 backup at $CT131_BACKUP_DIR before deleting them:"
-    warn "  ssh ct131 'ls -la $CT131_BACKUP_DIR/'"
-    if [[ "$DRY_RUN" == "0" ]]; then
-      read -r -p "Press Enter to continue (Ctrl-C to abort and verify backup first) ... "
+  # Stage 1 checks only needed if running KD (stage 2)
+  if [[ "$SKIP_STAGE2" == "0" ]]; then
+    if [[ ! -f "$STAGE1_DONE_MARKER" ]]; then
+      die "STAGE1_DONE marker not found at $STAGE1_DONE_MARKER -- Stage 1 must complete first"
     fi
+    log "STAGE1_DONE marker found: $STAGE1_DONE_MARKER"
+
+    if [[ ! -f "$STAGE1_CKPT" ]]; then
+      die "Stage 1 ckpt_final.pt not found at $STAGE1_CKPT"
+    fi
+    log "Stage 1 checkpoint found: $STAGE1_CKPT ($(du -h "$STAGE1_CKPT" | awk '{print $1}'))"
+
+    # Remind about CT131 backup before allowing Stage 1 shard deletion
+    if [[ -d "$STAGE1_SHARDS_DIR" ]] && [[ -n "$(ls -A "$STAGE1_SHARDS_DIR" 2>/dev/null)" ]]; then
+      warn "Stage 1 .bin shards still present in $STAGE1_SHARDS_DIR"
+      warn "Verify CT131 backup at $CT131_BACKUP_DIR before deleting them:"
+      warn "  ssh ct131 'ls -la $CT131_BACKUP_DIR/'"
+      if [[ "$DRY_RUN" == "0" ]]; then
+        read -r -p "Press Enter to continue (Ctrl-C to abort and verify backup first) ... "
+      fi
+    fi
+  else
+    log "skipping stage 1 checks (KD not in stages: $STAGES)"
+  fi
+
+  # Stage 2 checkpoint check needed if running SFT or GRPO without KD
+  if [[ "$SKIP_STAGE2" == "1" ]] && [[ "$SKIP_STAGE3" == "0" ]]; then
+    local stage2_ckpt="$WORK_ROOT/stage2_kd/ckpt_final.pt"
+    if [[ ! -f "$stage2_ckpt" ]]; then
+      die "Stage 2 KD checkpoint not found at $stage2_ckpt -- needed for SFT. Run with --stages kd first or download from CT131."
+    fi
+    log "Stage 2 KD checkpoint found: $stage2_ckpt"
+  fi
+
+  # Stage 3 checkpoint check needed if running GRPO without SFT
+  if [[ "$SKIP_STAGE3" == "1" ]] && [[ "$SKIP_STAGE4" == "0" ]]; then
+    local stage3_ckpt="$WORK_ROOT/stage3/stage3b/ckpt_final.pt"
+    if [[ ! -f "$stage3_ckpt" ]]; then
+      die "Stage 3 SFT checkpoint not found at $stage3_ckpt -- needed for GRPO. Run with --stages sft first or download from CT131."
+    fi
+    log "Stage 3 SFT checkpoint found: $stage3_ckpt"
   fi
 
   local free_gb
   free_gb=$(check_disk_free_gb "$WORK_ROOT")
   log "disk free at $WORK_ROOT: ${free_gb} GB"
-  if [[ "$free_gb" -lt "$DISK_SAFETY_GB" ]]; then
+  if [[ "$free_gb" -lt "$DISK_SAFETY_GB" ]] && [[ "$SKIP_STAGE2" == "0" ]]; then
     die "disk free (${free_gb} GB) below safety threshold (${DISK_SAFETY_GB} GB)"
   fi
 }
@@ -523,10 +558,41 @@ run_evals() {
   done
 }
 
+# ----------------------------- backup to ct131 -----------------------------
+backup_to_ct131() {
+  local src_dir="$1"
+  local stage_name="$2"
+  local target_dir="$CT131_BACKUP_TARGET/$stage_name"
+
+  log "=== backing up $stage_name to ct131:$target_dir ==="
+
+  if [[ "$DRY_RUN" == "1" ]]; then
+    log "[dry-run] would run: rsync -avz --progress $src_dir/ $CT131_HOST:$target_dir/"
+    return 0
+  fi
+
+  if ! command -v rsync &>/dev/null; then
+    die "rsync not found. install it or set BACKUP_TO_CT131=0"
+  fi
+
+  # Create target dir on CT131
+  ssh "$CT131_HOST" "mkdir -p $target_dir" || die "failed to create $target_dir on $CT131_HOST"
+
+  # Sync checkpoints
+  rsync -avz --progress "$src_dir/" "$CT131_HOST:$target_dir/" || \
+    die "rsync failed for $stage_name"
+
+  # Verify checkpoint exists on CT131
+  ssh "$CT131_HOST" "ls -la $target_dir/ckpt_final.pt" || \
+    die "ckpt_final.pt not found on CT131 after backup"
+
+  log "backup verified: $CT131_HOST:$target_dir/ckpt_final.pt"
+}
+
 # ----------------------------- main -----------------------------
 main() {
   log "looped_engram_50m_v4 post-stage-1 pipeline"
-  log "variant=$VARIANT work_root=$WORK_ROOT dry_run=$DRY_RUN"
+  log "variant=$VARIANT work_root=$WORK_ROOT dry_run=$DRY_RUN stages=$STAGES"
 
   preflight
 
@@ -534,6 +600,9 @@ main() {
     run_stage2_kd
     if [[ "$SKIP_EVALS" == "0" ]] && [[ "$DRY_RUN" == "0" ]]; then
       run_evals "after_stage2" "$WORK_ROOT/stage2_kd/ckpt_final.pt"
+    fi
+    if [[ "$BACKUP_TO_CT131" == "1" ]]; then
+      backup_to_ct131 "$WORK_ROOT/stage2_kd" "stage2_kd"
     fi
   fi
 
@@ -547,12 +616,18 @@ main() {
     if [[ "$SKIP_EVALS" == "0" ]] && [[ "$DRY_RUN" == "0" ]]; then
       run_evals "after_stage3" "$WORK_ROOT/stage3/stage3b/ckpt_final.pt"
     fi
+    if [[ "$BACKUP_TO_CT131" == "1" ]]; then
+      backup_to_ct131 "$WORK_ROOT/stage3" "stage3_sft"
+    fi
   fi
 
   if [[ "$SKIP_STAGE4" == "0" ]]; then
     run_stage4_grpo
     if [[ "$SKIP_EVALS" == "0" ]] && [[ "$DRY_RUN" == "0" ]]; then
       run_evals "after_stage4" "$WORK_ROOT/stage4_grpo/ckpt_final.pt"
+    fi
+    if [[ "$BACKUP_TO_CT131" == "1" ]]; then
+      backup_to_ct131 "$WORK_ROOT/stage4_grpo" "stage4_grpo"
     fi
   fi
 
