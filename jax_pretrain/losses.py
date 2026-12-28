@@ -185,7 +185,7 @@ def chunked_quad_rbf_cross_entropy_jax(
     b = vocab_bias
     # Bound c_det to [0, 1] to prevent the 68x drift observed in Stage 1 (#347).
     # Matches the PyTorch _bounded_c_det clamp. JIT-friendly, gradient-preserving.
-    c_det = jnp.clamp(quad_c_det.astype(jnp.float32), min=0.0, max=1.0)
+    c_det = jnp.clip(quad_c_det.astype(jnp.float32), 0.0, 1.0)
     mm_dtype = compute_dtype
 
     def chunk_loss_fn(x_c: jax.Array, q_c: jax.Array, t_c: jax.Array) -> jax.Array:

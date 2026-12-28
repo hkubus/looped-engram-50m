@@ -714,6 +714,7 @@ def _is_embedding_or_non_muon_2d(name: str) -> bool:
         or name.startswith("emb_proj_in.")
         or name.startswith("emb_proj_out.")
         or name.startswith("emb_proj_out_quad.")
+        or name.startswith("emb_proj_quad.")  # P1-4: legacy unfused checkpoints (matches jax_pretrain/optim.py)
         or name.startswith("loop_step_emb.")
         or name.startswith("step_cond.")
         or ".attn.gate_proj." in name
@@ -1165,6 +1166,11 @@ def _state_compatible_with_group(st: dict[str, Any], group: dict[str, Any]) -> b
         return False
     if bool(group.get("use_muon", False)):
         return "momentum_buffer" in st
+    if bool(group.get("lazy_lion", False)):
+        # Lazy Lion keeps a single BF16 `exp_avg` momentum buffer (no exp_avg_sq,
+        # no step). Without this branch the final return below rejects every
+        # lazy_lion state, silently dropping the engram momentum on resume.
+        return "exp_avg" in st
     if bool(group.get("row_sparse", False)):
         return "exp_avg" in st and "exp_avg_sq" in st
     return "exp_avg" in st and "exp_avg_sq" in st and "step" in st

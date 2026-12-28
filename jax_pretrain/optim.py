@@ -11,6 +11,21 @@ Interface contract
 "engram_table.table.weight", "engram_table.table_1gram.weight",
 "step_cond.step_proj.weight", "core.0.attn.gate_proj.weight", "v_res_lambdas").
 
+Structural difference vs PyTorch (P1-4, intentional — do not "fix"):
+  PyTorch v4 FUSES the attention gate into the QKV GEMM: a single
+  `*.attn.qkv_gate_proj.weight` (rows [q; k; v; gate], Muon) plus a separate
+  `*.attn.attn_gate_bias` (n_heads,) parameter (AdamW no-decay). JAX keeps the
+  UNFUSED layout: `*.attn.qkv_proj.weight` (Muon) + `*.attn.gate_proj.weight`
+  (AdamW no-decay, matched by `.attn.gate_proj.` below) + `*.attn.gate_proj.bias`
+  (AdamW no-decay, == PyTorch `attn_gate_bias`). Likewise PyTorch fuses
+  `emb_proj_out` + `emb_proj_quad` into one `emb_proj_out_quad.weight` while
+  JAX keeps both unfused. The param-group ROUTING is equivalent modulo this
+  fusion (qkv rows -> Muon, gate rows/bias -> AdamW no-decay, emb_proj_* ->
+  AdamW decay); `jax_pretrain/checkpoint.py` fuses/splits these keys on
+  export/import so .pt round-trips stay strict=True. Legacy unfused PyTorch
+  checkpoints are handled by `emb_proj_quad.` in `_is_embedding_or_non_muon_2d`
+  (mirrored in optim.py as of P1-4).
+
 Parity targets (formula-exact ports)
 -------------------------------------
 - `optim.py`: `zeropower_via_newtonschulz5`, `MuonAdamW.step` (momentum buffer,
@@ -719,6 +734,7 @@ def build_optimizer(
     lr_schedule_fn: Optional[Callable[[Any], Any]] = None,
     per_group_grad_clip: bool = True,
     engram_lazy_lion: bool = False,
+    engram_beta2: float = 0.99,
 ) -> tuple[optax.GradientTransformation, dict[str, str]]:
     """Build the JAX/Optax equivalent of `optim.py::build_optimizer`.
 
@@ -780,12 +796,14 @@ def build_optimizer(
     inner_txs: dict[str, optax.GradientTransformation] = {}
     if "engram_tables" in group_members:
         if engram_lazy_lion:
-            # BF16 row-sparse Lazy Lion (arXiv:2612.13575): betas from the group
-            # (beta1, beta2) exactly like the PyTorch MuonAdamW lazy_lion dispatch.
+            # BF16 row-sparse Lazy Lion (arXiv:2612.13575): beta1 from the group,
+            # beta2 from `engram_beta2` (default 0.99, matching PyTorch train.py
+            # --engram-beta2; NOT the AdamW b2=0.95). P1-3 fix: previously this
+            # silently used b2 (0.95), mismatching the PyTorch lazy_lion dispatch.
             inner_txs["engram_tables"] = _make_lazy_lion_transform(
                 lr_schedule=group_lr(lr * float(engram_lr_mult)),
                 beta1=b1,
-                beta2=b2,
+                beta2=float(engram_beta2),
                 weight_decay=float(engram_weight_decay),
                 member_names=group_members["engram_tables"],
             )

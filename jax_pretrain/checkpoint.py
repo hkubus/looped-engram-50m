@@ -208,6 +208,11 @@ def jax_params_to_torch_state_dict(
             canon = canon.copy()
         sd["engram_table.canon_table"] = torch.from_numpy(np.ascontiguousarray(canon))
 
+    # Fuse JAX unfused v4 keys (qkv_proj+gate_proj -> qkv_gate_proj,
+    # gate_proj.bias -> attn_gate_bias, emb_proj_out+emb_proj_quad ->
+    # emb_proj_out_quad) so the export loads with strict=True on PyTorch v4.
+    sd = _fuse_jax_unfused_v4_keys(sd, cfg)
+
     if unfused:
         sd = _unfuse_state_dict_torch(sd, cfg)
     return sd
@@ -314,6 +319,72 @@ def _fuse_state_dict_torch(sd: dict[str, Any]) -> dict[str, Any]:
     return out
 
 
+def _split_pt_fused_v4_keys(sd: dict[str, Any], cfg: Any) -> dict[str, Any]:
+    """Split PyTorch fused v4 keys into the JAX unfused layout (PT -> JAX direction).
+
+    PyTorch v4 fuses `qkv_proj` + `gate_proj` into `qkv_gate_proj.weight` (with the
+    gate bias as a separate `attn_gate_bias` parameter) and `emb_proj_out` +
+    `emb_proj_quad` into `emb_proj_out_quad.weight`. JAX keeps all of these unfused.
+    This is the reverse of `_fuse_jax_unfused_v4_keys` below.
+    """
+    import torch
+
+    q_dim = int(cfg.n_heads) * int(cfg.head_dim)
+    kv_dim = int(cfg.n_kv_heads) * int(cfg.head_dim)
+    n_heads = int(cfg.n_heads)
+    d_emb = int(cfg.d_emb)
+    out = dict(sd)
+    for k in list(out.keys()):
+        if k.endswith(".attn.qkv_gate_proj.weight"):
+            prefix = k[: -len("qkv_gate_proj.weight")]
+            w = out.pop(k)
+            qkv_rows = q_dim + 2 * kv_dim
+            out[prefix + "qkv_proj.weight"] = w[:qkv_rows].contiguous()
+            out[prefix + "gate_proj.weight"] = w[qkv_rows:qkv_rows + n_heads].contiguous()
+        elif k.endswith(".attn.attn_gate_bias"):
+            prefix = k[: -len("attn_gate_bias")]
+            out[prefix + "gate_proj.bias"] = out.pop(k)
+        elif k == "emb_proj_out_quad.weight":
+            w = out.pop(k)
+            out["emb_proj_out.weight"] = w[:d_emb].contiguous()
+            out["emb_proj_quad.weight"] = w[d_emb:].contiguous()
+    return out
+
+
+def _fuse_jax_unfused_v4_keys(sd: dict[str, Any], cfg: Any) -> dict[str, Any]:
+    """Fuse JAX unfused v4 keys into the PyTorch fused layout (JAX -> PT direction).
+
+    Reverse of `_split_pt_fused_v4_keys`: concatenates `qkv_proj` + `gate_proj`
+    into `qkv_gate_proj.weight`, renames `gate_proj.bias` -> `attn_gate_bias`,
+    and concatenates `emb_proj_out` + `emb_proj_quad` into `emb_proj_out_quad.weight`.
+    Only applies when the unfused keys are present (v4/gated-attn/quad configs).
+    """
+    import torch
+
+    out = dict(sd)
+    # Pass 1: fuse qkv_proj + gate_proj -> qkv_gate_proj.
+    for k in list(out.keys()):
+        if k.endswith(".attn.qkv_proj.weight"):
+            prefix = k[: -len("qkv_proj.weight")]
+            gate_w = prefix + "gate_proj.weight"
+            fused_k = prefix + "qkv_gate_proj.weight"
+            if gate_w in out and fused_k not in out:
+                out[fused_k] = torch.cat((out.pop(k), out.pop(gate_w)), dim=0)
+    # Pass 2: rename gate_proj.bias -> attn_gate_bias (only where fused qkv exists).
+    for k in list(out.keys()):
+        if k.endswith(".attn.gate_proj.bias"):
+            prefix = k[: -len("gate_proj.bias")]
+            bias_k = prefix + "attn_gate_bias"
+            if prefix + "qkv_gate_proj.weight" in out and bias_k not in out:
+                out[bias_k] = out.pop(k)
+    # Pass 3: fuse emb_proj_out + emb_proj_quad -> emb_proj_out_quad.
+    if "emb_proj_out.weight" in out and "emb_proj_quad.weight" in out and "emb_proj_out_quad.weight" not in out:
+        out["emb_proj_out_quad.weight"] = torch.cat(
+            (out.pop("emb_proj_out.weight"), out.pop("emb_proj_quad.weight")), dim=0
+        )
+    return out
+
+
 def torch_state_dict_to_jax_params(
     state_dict: dict[str, Any],
     cfg: Any = None,
@@ -335,6 +406,10 @@ def torch_state_dict_to_jax_params(
         stripped[_strip_wrapper_prefixes(k)] = v
 
     fused = _fuse_state_dict_torch(stripped)
+    if cfg is not None:
+        # Split PyTorch fused v4 keys (qkv_gate_proj, attn_gate_bias,
+        # emb_proj_out_quad) into the JAX unfused layout.
+        fused = _split_pt_fused_v4_keys(fused, cfg)
 
     def _tensor_to_np(v: Any) -> np.ndarray:
         if hasattr(v, "detach"):

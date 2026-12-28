@@ -407,7 +407,12 @@ def _block_forward_residual(
                 compute_dtype,
             )
         )
-        attn_out = attn_out * g_ch.astype(attn_out.dtype) * params[prefix + "delta_loop_scale"].astype(attn_out.dtype)
+        # P1-2: bound delta_loop_scale to [0, 2] (matches PyTorch model.py clamp).
+        # Init is 0.072 (loop_mup_r_ref=4) or 1.0 fallback; both inside [0, 2].
+        # jnp.clip is JIT-friendly and keeps checkpoint loading unchanged.
+        attn_out = attn_out * g_ch.astype(attn_out.dtype) * jnp.clip(
+            params[prefix + "delta_loop_scale"], 0.0, 2.0
+        ).astype(attn_out.dtype)
 
     if use_olt:
         attn_out = _olt_tangential_project(attn_out, res)
@@ -1060,7 +1065,7 @@ def count_parameters(params: dict[str, jax.Array]) -> dict[str, int]:
             engram_fusion_params += n
         else:
             backbone_params += n
-            if name.startswith(("tok_emb.", "emb_proj_in.", "emb_proj_out.")) or name == "vocab_bias":
+            if name.startswith(("tok_emb.", "emb_proj_in.", "emb_proj_out.", "emb_proj_quad.")) or name == "vocab_bias":
                 embedding_params += n
             elif name.startswith(
                 (
@@ -1386,16 +1391,16 @@ def forward_exits(
 
 
 def _bounded_c_det(params: dict[str, jax.Array], out_dtype: jnp.dtype) -> jax.Array:
-    """Soft-bounded quad_c_det in [0, 1] via clamp (matches PyTorch model.py).
+    """Soft-bounded quad_c_det in [0, 1] via clip (matches PyTorch model.py).
 
     The raw parameter drifted 68x (0.05 -> 3.90) during Stage 1 with no weight
-    decay. jnp.clamp is JIT-friendly, preserves gradients (1.0 inside [0,1],
+    decay. jnp.clip is JIT-friendly, preserves gradients (1.0 inside [0,1],
     0.0 outside), and keeps checkpoint loading unchanged.
     """
     raw = params.get("quad_c_det")
     if raw is None:
         raw = jnp.array(0.05, dtype=jnp.float32)
-    return jnp.clamp(raw, min=0.0, max=1.0).astype(out_dtype)
+    return jnp.clip(raw, 0.0, 1.0).astype(out_dtype)
 
 
 def project_logits(

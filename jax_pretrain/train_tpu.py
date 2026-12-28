@@ -495,6 +495,8 @@ def build_parser() -> argparse.ArgumentParser:
                    help="BF16 row-sparse Lazy Lion for Engram tables (arXiv:2612.13575, -75%% opt VRAM)")
     p.add_argument("--beta1", type=float, default=0.9)
     p.add_argument("--beta2", type=float, default=0.95)
+    p.add_argument("--engram-beta2", type=float, default=0.99,
+                   help="Lazy Lion beta2 for engram tables (default 0.99, matching PyTorch train.py; NOT the AdamW 0.95)")
     p.add_argument("--eps", type=float, default=1e-8)
     p.add_argument("--muon-momentum", type=float, default=0.95)
     p.add_argument("--ns-steps", type=int, default=5)
@@ -748,6 +750,7 @@ def main(argv: Optional[list[str]] = None) -> int:
             grad_clip_norm=args.grad_clip,
             lr_schedule_fn=lr_schedule_fn,
             engram_lazy_lion=bool(getattr(args, "engram_lazy_lion", False)),
+            engram_beta2=float(getattr(args, "engram_beta2", 0.99)),
         )
         opt_state = saved_opt_state if saved_opt_state is not None else tx.init(params)
         _log_phase("optimizer init", _t_phase, t_wall0)

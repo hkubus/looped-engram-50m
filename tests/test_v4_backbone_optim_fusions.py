@@ -225,6 +225,96 @@ def test_muon_adamw_lazy_lion_uses_099():
 
 
 # ---------------------------------------------------------------------------
+# P1-1: Lazy Lion exp_avg momentum preserved across save/resume
+# ---------------------------------------------------------------------------
+
+
+def test_lazy_lion_exp_avg_preserved_across_resume():
+    """P1-1 regression: Lazy Lion `exp_avg` (BF16 momentum) must survive
+    save/resume bit-for-bit. Before the fix, `_state_compatible_with_group`
+    had no `lazy_lion` branch, so every lazy_lion state failed the final
+    `"exp_avg" in st and "exp_avg_sq" in st and "step" in st` check and the
+    104M-param engram momentum was silently dropped on resume.
+
+    Covers: (a) exact-layout resume via `load_optimizer_state_compat`,
+    (b) Phase 1 -> Phase 2 handoff (new optimizer instance, same model).
+    """
+    import copy
+    import torch.nn as nn
+
+    from optim import build_optimizer, load_optimizer_state_compat
+
+    class TinyModel(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.engram_table = nn.Module()
+            self.engram_table.weight = nn.Parameter(torch.randn(64, 32))
+            self.linear = nn.Linear(32, 32)
+
+    torch.manual_seed(42)
+    model = TinyModel()
+    opt = build_optimizer(model, optimizer_name="muon", engram_lazy_lion=True)
+
+    # Run several steps to build up non-trivial momentum.
+    p = model.engram_table.weight
+    for step in range(5):
+        g = torch.randn_like(p)
+        g[::4] = 0.0  # row-sparse pattern
+        p.grad = g
+        model.linear.weight.grad = torch.randn_like(model.linear.weight)
+        model.linear.bias.grad = torch.randn_like(model.linear.bias)
+        opt.step()
+
+    exp_avg_before = opt.state[p]["exp_avg"].clone()
+    assert exp_avg_before.abs().sum() > 0, "momentum buffer is empty before save"
+    assert exp_avg_before.dtype == torch.bfloat16
+
+    # --- (a) exact-layout resume: save state_dict, load into same optimizer ---
+    saved_sd = copy.deepcopy(opt.state_dict())
+    status = load_optimizer_state_compat(opt, saved_sd, model)
+    assert status == "exact", f"expected 'exact' resume, got {status!r}"
+    exp_avg_after = opt.state[p]["exp_avg"]
+    assert torch.equal(exp_avg_after, exp_avg_before), (
+        "Lazy Lion exp_avg not preserved bit-for-bit across exact resume"
+    )
+
+    # --- (b) Phase 1 -> Phase 2 handoff: fresh optimizer, load saved state ---
+    # Deep-copy the saved state so opt2 gets independent tensor storage (a real
+    # checkpoint load from disk always creates fresh tensors).
+    model2 = TinyModel()
+    model2.load_state_dict(model.state_dict())
+    opt2 = build_optimizer(model2, optimizer_name="muon", engram_lazy_lion=True)
+    status2 = load_optimizer_state_compat(
+        opt2, copy.deepcopy(saved_sd), model2, saved_model_sd=model.state_dict()
+    )
+    p2 = model2.engram_table.weight
+    assert "exp_avg" in opt2.state[p2], (
+        f"Lazy Lion exp_avg missing after Phase1->Phase2 handoff (status={status2!r})"
+    )
+    assert torch.equal(opt2.state[p2]["exp_avg"], exp_avg_before), (
+        "Lazy Lion exp_avg not preserved bit-for-bit across Phase1->Phase2 handoff"
+    )
+
+    # --- (c) verify training continues correctly from resumed momentum ---
+    # One more step on the resumed optimizer must match a step on the original.
+    g = torch.randn_like(p)
+    p.grad = g.clone()
+    p2.grad = g.clone()
+    model.linear.weight.grad = torch.randn_like(model.linear.weight)
+    model2.linear.weight.grad = model.linear.weight.grad.clone()
+    model.linear.bias.grad = torch.randn_like(model.linear.bias)
+    model2.linear.bias.grad = model.linear.bias.grad.clone()
+    opt.step()
+    opt2.step()
+    assert torch.equal(p.detach(), p2.detach()), (
+        "post-resume step diverges from original optimizer"
+    )
+    assert torch.equal(opt.state[p]["exp_avg"], opt2.state[p2]["exp_avg"]), (
+        "post-resume momentum diverges from original optimizer"
+    )
+
+
+# ---------------------------------------------------------------------------
 # zeropower_via_polar_express6 bf16
 # ---------------------------------------------------------------------------
 

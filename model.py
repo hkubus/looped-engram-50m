@@ -1486,8 +1486,11 @@ class TransformerBlock(nn.Module):
         if self.use_deltaloop and self.delta_gate_down is not None and self.delta_gate_up is not None:
             # DeltaLoop (arXiv:2612.22671): rank-16 channel gate g^(r) in (0, 2)^d + Loop-muP scale s_l.
             # Soft temporal erasure against current residual direction prevents repetitive loop writes.
+            # P1-2: bound delta_loop_scale to [0, 2] so the Loop-muP scale cannot drift
+            # unbounded (init 0.072 for loop_mup_r_ref=4, 1.0 fallback; both inside [0, 2]).
+            # clamp() is torch.compile-friendly and keeps checkpoint loading unchanged.
             g_ch = 2.0 * torch.sigmoid(self.delta_gate_up(F.silu(self.delta_gate_down(attn_in))))
-            attn_out = attn_out * g_ch * self.delta_loop_scale.to(dtype=attn_out.dtype)
+            attn_out = attn_out * g_ch * self.delta_loop_scale.clamp(0.0, 2.0).to(dtype=attn_out.dtype)
 
         if self.use_fused_ops:
             if self.use_olt:
