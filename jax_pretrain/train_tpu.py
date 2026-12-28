@@ -592,6 +592,8 @@ def build_parser() -> argparse.ArgumentParser:
 def main(argv: Optional[list[str]] = None) -> int:
     t_wall0 = time.monotonic()
     args = build_parser().parse_args(argv)
+    if not (0.0 <= float(args.min_lr_ratio) <= 1.0):
+        raise SystemExit(f"[train_tpu] FATAL: --min-lr-ratio must be in [0, 1], got {args.min_lr_ratio}")
     out_dir = Path(args.out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
 

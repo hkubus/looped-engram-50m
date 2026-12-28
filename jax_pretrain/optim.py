@@ -309,7 +309,7 @@ def wsd_lr_multiplier(
     total_steps: int,
     warmup_steps: int,
     decay_steps: int,
-    min_lr_ratio: float = 0.1,
+    min_lr_ratio: float = 0.0,
     decay_shape: str = "linear",
 ) -> float:
     """Warmup-Stable-Decay (WSD) LR schedule multiplier in [min_lr_ratio, 1.0].
@@ -340,7 +340,7 @@ def cosine_lr_multiplier(
     step: int,
     total_steps: int,
     warmup_steps: int,
-    min_lr_ratio: float = 0.1,
+    min_lr_ratio: float = 0.0,
 ) -> float:
     """Linear warmup + cosine decay LR multiplier in [min_lr_ratio, 1.0].
 
@@ -365,7 +365,7 @@ def get_lr_multiplier(
     total_steps: int,
     warmup_steps: int,
     decay_steps: int,
-    min_lr_ratio: float = 0.1,
+    min_lr_ratio: float = 0.0,
     wsd_decay_shape: str = "linear",
 ) -> float:
     """Verbatim port of `train.py::get_lr_multiplier` (Python float version)."""
@@ -396,7 +396,7 @@ def make_lr_schedule(
     total_steps: int,
     warmup_steps: int,
     decay_steps: int,
-    min_lr_ratio: float = 0.1,
+    min_lr_ratio: float = 0.0,
     wsd_decay_shape: str = "linear",
 ) -> Callable[[Any], jax.Array]:
     """JAX-traceable Optax LR-multiplier schedule matching train.py EXACTLY.

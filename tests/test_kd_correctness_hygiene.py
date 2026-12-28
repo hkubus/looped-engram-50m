@@ -485,9 +485,12 @@ def test_min_lr_ratio_zero_defaults_and_overrides():
     # train_kd keeps its own (stage-2) default but accepts 0.0 cleanly
     assert train_kd.parse_args([]).min_lr_ratio == 0.05
     assert train_kd.parse_args(["--min-lr-ratio", "0.0"]).min_lr_ratio == 0.0
-    # function-level defaults follow the CLI
-    assert train.wsd_lr_multiplier(0, 10, 2, 3) == pytest.approx(train.wsd_lr_multiplier(0, 10, 2, 3, 0.0))
-    assert train.cosine_lr_multiplier(0, 10, 2) == pytest.approx(train.cosine_lr_multiplier(0, 10, 2, 0.0))
+    # function-level defaults follow the CLI and reach exact 0.0 at the FINAL
+    # step (gate P2-8: assert the final step, not warmup step=0)
+    assert train.wsd_lr_multiplier(9, 10, 2, 3) == 0.0
+    assert train.wsd_lr_multiplier(9, 10, 2, 3, 0.0) == 0.0
+    assert train.cosine_lr_multiplier(9, 10, 2) == 0.0
+    assert train.cosine_lr_multiplier(9, 10, 2, 0.0) == 0.0
 
 
 def test_min_lr_ratio_zero_schedule_reaches_exactly_zero():
@@ -585,13 +588,23 @@ def test_ema_checkpoint_save_resume_roundtrip(tmp_path):
     assert "ema_state_dict" in payload and payload["ema_decay"] == 0.9
     assert payload["step"] == 3
 
-    # resume: fresh shadow restored from the checkpoint matches exactly
+    # resume: fresh shadow restored from the checkpoint matches exactly; the CLI
+    # decay wins (gate P2-6): same decay restores silently, a mismatched CLI
+    # decay only warns and is kept
     model2 = nn.Sequential(nn.Linear(8, 8))
-    ema2 = EmaShadow(model2, 0.5)
+    ema2 = EmaShadow(model2, 0.9)
     ema2.load_state_dict(payload["ema_state_dict"], model2)
     assert ema2.decay == 0.9
     for n in ema.shadow:
         assert torch.equal(ema.shadow[n].cpu(), ema2.shadow[n]), n
+
+    model3 = nn.Sequential(nn.Linear(8, 8))
+    ema3 = EmaShadow(model3, 0.5)
+    with pytest.warns(UserWarning, match="decay mismatch"):
+        ema3.load_state_dict(payload["ema_state_dict"], model3)
+    assert ema3.decay == 0.5, "CLI --ema-decay must not be silently overwritten"
+    for n in ema.shadow:
+        assert torch.equal(ema.shadow[n].cpu(), ema3.shadow[n]), n
 
     # backward compat: checkpoints saved without EMA carry no ema keys and still load
     plain_path = tmp_path / "ckpt_plain.pt"
@@ -678,3 +691,235 @@ def test_train_kd_ema_end_to_end_and_resume(tmp_path, capsys):
     shadow2 = ckpt_res["ema_state_dict"]["shadow"]
     assert set(shadow2) == set(shadow)
     assert not all(torch.equal(shadow[k], shadow2[k]) for k in shadow), "EMA shadow did not update on resume"
+
+
+# ---------------------------------------------------------------------------
+# gate-eval-s3 NO-GO regression tests (P0 + P1 + P2)
+# ---------------------------------------------------------------------------
+
+
+def test_abkd_p0_zero_teacher_prob_keeps_penalty_and_gradient():
+    """Gate P0: p == 0 with q > 0 must keep the b/(a+b) * q^(a+b) penalty and its
+    student gradient (the old p^(a+b) * g(q/p) factorization zeroed it)."""
+    student = torch.tensor([[0.0, 0.0]], requires_grad=True)  # softmax = [0.5, 0.5]
+    top_idx = torch.tensor([[0, 1]])
+    # exp(-120) underflows to exactly 0.0 in fp32 but stays a valid slot (>-1e3)
+    top_lp = torch.tensor([[0.0, -120.0]])
+    d = abkd_topk_divergence(student, top_idx, top_lp, alpha_ab=0.7, beta_ab=0.3)
+    assert abs(float(d.detach()) - 0.894036) < 1e-5, f"got {float(d.detach())} (old buggy value: 0.179750)"
+    d.backward()
+    assert student.grad is not None
+    assert bool(torch.isfinite(student.grad).all()), "gradient must be finite"
+    assert bool((student.grad != 0.0).any()), "gradient w.r.t. student logits must be nonzero"
+
+
+def test_abkd_p0_tiny_positive_p_below_eps():
+    """Gate P0: 0 < p < eps must not be shrunk by an eps clamp on p."""
+    student = torch.tensor([[0.0, 0.0]], requires_grad=True)
+    top_idx = torch.tensor([[0, 1]])
+    top_lp = torch.tensor([[0.0, -20.0]])  # p2 = e^-20 ~ 2e-9 < eps = 1e-7
+    d = abkd_topk_divergence(student, top_idx, top_lp, alpha_ab=0.7, beta_ab=0.3)
+    p = F.softmax(torch.tensor([[0.0, -20.0]]).double(), dim=-1)
+    q = F.softmax(torch.tensor([[0.0, 0.0]]).double(), dim=-1)
+    a, b = 0.7, 0.3
+    ab = a + b
+    term = p.pow(a) * q.pow(b) - (a / ab) * p.pow(ab) - (b / ab) * q.pow(ab)
+    ref = float((-term.sum(-1) / (a * b)).clamp(min=0))
+    assert abs(float(d.detach()) - ref) < 1e-6, f"got {float(d.detach())}, fp64 full-vocab ref {ref}"
+    d.backward()
+    assert bool(torch.isfinite(student.grad).all())
+
+
+def test_abkd_alpha_beta_bounds_validated():
+    torch.manual_seed(0)
+    teacher_logits = torch.randn(2, 8)
+    top_lp, top_idx = _teacher_topk(teacher_logits, 4)
+    student = torch.randn(2, 8)
+    with pytest.raises(ValueError, match="alpha_ab > 0"):
+        abkd_topk_divergence(student, top_idx, top_lp, alpha_ab=0.0)
+    with pytest.raises(ValueError, match="alpha_ab > 0"):
+        abkd_topk_divergence(student, top_idx, top_lp, beta_ab=-0.1)
+
+
+def test_bucketed_masses_logz_shape_validation_3d():
+    """Gate P1-2: 3D (B, T, V) + (B, T) logZ must work, must not silently
+    broadcast (2,1,32)+(2,1) to (2,2,32), and bad shapes must raise ValueError."""
+    torch.manual_seed(0)
+    B, T, V, K = 2, 4, 32, 8
+    T_train = 2.0
+    teacher_logits = torch.randn(B, T, V)
+    logZ = torch.logsumexp(teacher_logits / T_train, dim=-1)  # (B, T)
+    raw_top = torch.topk(teacher_logits, K, dim=-1)
+    student = teacher_logits.clone()
+
+    d3 = abkd_topk_divergence(
+        student, raw_top.indices, raw_top.values, temperature=T_train, teacher_logZ=logZ
+    )
+    d2 = abkd_topk_divergence(
+        student.reshape(B * T, V),
+        raw_top.indices.reshape(B * T, K),
+        raw_top.values.reshape(B * T, K),
+        temperature=T_train,
+        teacher_logZ=logZ.reshape(B * T),
+    )
+    assert abs(float(d3) - float(d2)) < 1e-12, "3D must match the flattened 2D computation"
+    assert float(d3) == 0.0, "student == teacher must give exactly 0 in 3D too"
+    r3 = reverse_kl_topk_divergence(
+        student, raw_top.indices, raw_top.values, temperature=T_train, teacher_logZ=logZ
+    )
+    assert r3.shape == (B, T) and bool((r3 == 0.0).all())
+
+    # (2, 1, 32) + (2, 1): the old reshape(-1, 1) silently broadcast to (2, 2, 32)
+    s_small = torch.randn(2, 1, V)
+    lz_small = torch.logsumexp(s_small / T_train, dim=-1)  # (2, 1)
+    top_small = torch.topk(s_small, K, dim=-1)
+    d_small = abkd_topk_divergence(
+        s_small.clone(), top_small.indices, top_small.values,
+        temperature=T_train, teacher_logZ=lz_small,
+    )
+    assert float(d_small) == 0.0
+
+    with pytest.raises(ValueError, match="teacher_logZ shape"):
+        abkd_topk_divergence(
+            student, raw_top.indices, raw_top.values,
+            temperature=T_train, teacher_logZ=logZ.reshape(-1),
+        )
+    with pytest.raises(ValueError, match="teacher_logZ shape"):
+        abkd_topk_divergence(
+            student, raw_top.indices, raw_top.values,
+            temperature=T_train, teacher_logZ=logZ.unsqueeze(-1),
+        )
+
+
+def test_abkd_uniform_tail_parity_arbitrary_ab():
+    """Gate P1-3: with a uniform tail, the bucketed ABKD (with the M^(1-(a+b))
+    tail scale) must equal the exact full-vocab ABKD for arbitrary a+b."""
+    torch.manual_seed(5)
+    V, K, N = 32, 8, 4
+    tl = torch.randn(N, V)
+    top_vals, top_idx = torch.topk(tl, K, dim=-1)
+    tail_mask = torch.ones(N, V, dtype=torch.bool)
+    tail_mask.scatter_(1, top_idx, False)
+    tl[tail_mask] = (top_vals[:, -1:] - 5.0).expand(N, V)[tail_mask]  # uniform teacher tail
+    sl = torch.randn(N, V)
+    sl[tail_mask] = -2.0  # uniform student tail over the teacher's tail set
+    lp = F.log_softmax(tl, dim=-1)
+    tlp, tidx = torch.topk(lp, K, dim=-1)
+    assert torch.equal(tidx, top_idx)
+    for a, b in ((1.0, 1.0), (0.7, 0.3), (0.5, 0.9), (2.0, 0.5)):
+        ab = a + b
+        lp_t = F.log_softmax(tl.double(), dim=-1)
+        lp_s = F.log_softmax(sl.double(), dim=-1)
+        p = lp_t.exp()
+        q = lp_s.exp()
+        term = p.pow(a) * q.pow(b) - (a / ab) * p.pow(ab) - (b / ab) * q.pow(ab)
+        ref = float((-term.sum(-1) / (a * b)).clamp(min=0).mean())
+        got = float(abkd_topk_divergence(sl, tidx, tlp, alpha_ab=a, beta_ab=b))
+        assert abs(got - ref) < 1e-6, f"a={a} b={b}: got {got}, full-vocab ref {ref}"
+
+
+def test_ema_update_after_quad_projection_source_order():
+    """Gate P1-4: ema.update must run after project_quad_c_det_() in both trainers,
+    and both must carry the GradScaler scale-decrease guard."""
+    for fname, proj_call, ema_call in (
+        ("train.py", "raw_train_model.project_quad_c_det_()", "ema.update(raw_train_model)"),
+        ("train_kd.py", "raw_student.project_quad_c_det_()", "ema.update(raw_student)"),
+    ):
+        src = (REPO_ROOT / fname).read_text(encoding="utf-8")
+        assert src.index(proj_call) < src.index(ema_call), (
+            f"{fname}: ema.update must come after project_quad_c_det_()"
+        )
+        assert "scaler_scale_decreased" in src, f"{fname}: missing GradScaler skip guard"
+
+
+def test_gradscaler_scale_decrease_detects_skipped_steps():
+    """Gate P1-4: the ema guard relies on GradScaler semantics -- the scale
+    decreases across scaler.update() exactly when the step was skipped."""
+    torch.manual_seed(0)
+    model = nn.Linear(4, 4)
+    opt = torch.optim.SGD(model.parameters(), lr=0.1)
+    scaler = torch.amp.GradScaler("cpu", enabled=True)
+    x = torch.randn(2, 4)
+    loss = model(x).sum()
+    scaler.scale(loss).backward()
+    s0 = float(scaler.get_scale())
+    scaler.step(opt)
+    scaler.update()
+    assert not (float(scaler.get_scale()) < s0), "finite step must not decrease the scale"
+    model.zero_grad()
+    loss = (model(x) * float("inf")).sum()
+    scaler.scale(loss).backward()
+    s2 = float(scaler.get_scale())
+    scaler.step(opt)
+    scaler.update()
+    assert float(scaler.get_scale()) < s2, "inf grads must decrease the scale (skip signal)"
+
+
+def test_jax_optim_min_lr_ratio_defaults_zero():
+    """Gate P2-5: jax_pretrain/optim.py function defaults aligned to 0.0."""
+    pytest.importorskip("jax")
+    import inspect as _inspect
+
+    from jax_pretrain import optim as joptim
+
+    for fn in (
+        joptim.wsd_lr_multiplier,
+        joptim.cosine_lr_multiplier,
+        joptim.get_lr_multiplier,
+        joptim.make_lr_schedule,
+    ):
+        sig = _inspect.signature(fn)
+        assert sig.parameters["min_lr_ratio"].default == 0.0, fn.__name__
+    assert joptim.wsd_lr_multiplier(9, 10, 2, 3) == 0.0
+    assert joptim.cosine_lr_multiplier(9, 10, 2) == 0.0
+    assert joptim.get_lr_multiplier("cosine", 9, 10, 2, 3) == 0.0
+    fn = joptim.make_lr_schedule("cosine", 10, 2, 3)
+    vals = [float(fn(s)) for s in range(10)]
+    assert min(vals) == 0.0
+
+
+def test_train_tpu_min_lr_ratio_bounds_validation(tmp_path):
+    """Gate P2-5: train_tpu.main must reject out-of-range --min-lr-ratio."""
+    pytest.importorskip("jax")
+    from jax_pretrain import train_tpu
+
+    with pytest.raises(SystemExit, match="min-lr-ratio"):
+        train_tpu.main(["--min-lr-ratio", "1.5"])
+    with pytest.raises(SystemExit, match="min-lr-ratio"):
+        train_tpu.main(["--min-lr-ratio", "-0.1"])
+    # in-range values pass validation and fail later on the torch-import guard,
+    # which proves the bounds check passed
+    with pytest.raises(RuntimeError, match="torch"):
+        train_tpu.main(["--min-lr-ratio", "0.0", "--out-dir", str(tmp_path / "tpu_bounds")])
+
+
+def test_ema_eval_without_decay_warns(tmp_path):
+    """Gate P2-6: --ema-eval with --ema-decay 0.0 must warn in both trainers."""
+    args_kd = train_kd.parse_args([
+        "--ema-eval", "--synthetic", "--device", "cpu",
+        "--resume", str(tmp_path / "nonexistent.pt"), "--out-dir", str(tmp_path / "o1"),
+    ])
+    with pytest.warns(UserWarning, match="--ema-eval requires --ema-decay"):
+        with pytest.raises(FileNotFoundError):
+            train_kd.train_kd(args_kd, student_overrides=_tiny_overrides(64))
+    args_tr = train.parse_args([
+        "--ema-eval", "--synthetic", "--device", "cpu",
+        "--resume", str(tmp_path / "nonexistent.pt"), "--out-dir", str(tmp_path / "o2"),
+    ])
+    with pytest.warns(UserWarning, match="--ema-eval requires --ema-decay"):
+        with pytest.raises(FileNotFoundError):
+            train.train(args_tr)
+
+
+def test_resolve_logz_temperature_invalid_values():
+    """Gate P2-7: non-finite / non-positive / non-numeric shard logz temperatures
+    are treated as unrecorded (disable logz, clamp t->1.0, warn)."""
+    for bad in (float("nan"), float("inf"), float("-inf"), 0.0, -2.0, "abc"):
+        t, use_logz, msg = train_kd._resolve_logz_temperature(3.0, bad, True)
+        assert t == 1.0 and use_logz is False, f"bad={bad!r}: got t={t}, use_logz={use_logz}"
+        assert msg is not None and "invalid" in msg, f"bad={bad!r}: msg={msg!r}"
+    # valid values still clamp/keep as before
+    t, use_logz, msg = train_kd._resolve_logz_temperature(3.0, 2.0, True)
+    assert t == 2.0 and use_logz is True and msg is not None
+    t, use_logz, msg = train_kd._resolve_logz_temperature(2.0, 2.0, True)
+    assert t == 2.0 and use_logz is True and msg is None

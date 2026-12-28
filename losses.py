@@ -1971,8 +1971,14 @@ def _topk_bucketed_masses(
         # s_topk_logits / T - logsumexp(z / T)) so a teacher_logZ computed with
         # torch.logsumexp at the same temperature gives bitwise-exact log-probs
         # when student logits == teacher logits.
+        if tuple(teacher_logZ.shape) != tuple(student_logits.shape[:-1]):
+            raise ValueError(
+                f"teacher_logZ shape {tuple(teacher_logZ.shape)} must equal "
+                f"student_logits.shape[:-1] {tuple(student_logits.shape[:-1])} "
+                f"(per-token logsumexp at the training temperature)"
+            )
         s_logp_k = s_scaled.gather(-1, idx) - torch.logsumexp(s_scaled, dim=-1).unsqueeze(-1)
-        t_logp_k = tl_f * inv_t - teacher_logZ.float().reshape(-1, 1)
+        t_logp_k = tl_f * inv_t - teacher_logZ.float().unsqueeze(-1)
     else:
         # T=1 full-vocab log-prob convention: match F.log_softmax-produced teacher
         # log-probs bitwise when student logits == teacher logits.
@@ -2103,20 +2109,29 @@ def abkd_topk_divergence(
 ) -> torch.Tensor:
     """Tail-bucket-exact ABKD alpha-beta divergence (arXiv:2505.04560 Def. 4.1), scalar mean.
 
-    Buckets are the valid teacher top-K slots plus ONE exact residual tail bucket
+    Buckets are the valid teacher top-K slots plus ONE residual tail bucket
     (previously p and q were renormalized over top-K only, ignoring tail mass -- the
-    b1-style bias). Interpolates smoothly between forward KL (alpha->1, beta->0) and
-    mode-seeking mass allocation (alpha=0.7, beta=0.3 default for 50M-100M capacity-gap
-    KD) with optional SE-KD top-p% teacher-entropy token filtering.
+    b1-style bias). Per bucket the bracket is evaluated directly in fp64 as
+    `f(p, q) = a/(a+b) * p^(a+b) + b/(a+b) * q^(a+b) - p^a * q^b` (>= 0, = 0 iff
+    p == q), so `D_ab = sum f / (a*b)`. Unlike factoring out `p^(a+b)`, the direct
+    form keeps the `b/(a+b) * q^(a+b)` penalty and its student gradient when
+    `p == 0` (peaked teacher tokens whose top-K captures ~all mass, so `tau_t == 0`)
+    and when `0 < p < eps`. Bitwise-equal masses are masked to exact 0.0 (f is
+    minimized at q == p, where the gradient is also 0).
 
-    Per bucket with `r = q / p` the alpha-beta bracket factorizes as
-    `p^(a+b) * g(r)` with `g(r) = r^b - a/(a+b) - (b/(a+b)) * r^(a+b)`, whose maximum
-    over r > 0 is at r = 1, so `D_ab = (1/(a*b)) * sum p^(a+b) * (g(1) - g(r)) >= 0`.
-    `g(1)` is evaluated with the identical tensor expression, so `r == 1` bitwise
-    (student == teacher on that bucket) gives exactly 0.0; the fp32 residual of `g(1)`
-    is absorbed into the constant, matching the analytic divergence to fp32 rounding.
-    Exactly 0 when student == teacher including tail mass; strictly positive when the
-    tail mass differs. `temperature` / `teacher_logZ` follow `_topk_bucketed_masses`.
+    Tail bucket: the M = V - K residual tokens are assumed uniform
+    (`p_j = tau_t / M`, `q_j = q_s / M`); by homogeneity of degree `a+b` their exact
+    sum is `M^(1-(a+b)) * f(tau_t, q_s)`, so the tail term is scaled by
+    `M^(1-(a+b))` (scale 1 when `a+b == 1`, the default 0.7+0.3). When `K == V` no
+    tail tokens exist and the tail term is zeroed. This makes the bucketed
+    divergence exactly equal to the full-vocab ABKD whenever the tail is uniform,
+    for arbitrary `alpha_ab + beta_ab`.
+
+    Interpolates smoothly between forward KL (alpha->1, beta->0) and
+    mode-seeking mass allocation (alpha=0.7, beta=0.3 default for 50M-100M capacity-gap
+    KD) with optional SE-KD top-p% teacher-entropy token filtering. Exactly 0 when
+    student == teacher including tail mass; strictly positive when the tail mass
+    differs. `temperature` / `teacher_logZ` follow `_topk_bucketed_masses`.
     """
     a = float(alpha_ab)
     b = float(beta_ab)
@@ -2136,19 +2151,31 @@ def abkd_topk_divergence(
     b_frac = b / ab
 
     def _ab_terms(p: torch.Tensor, q: torch.Tensor) -> torch.Tensor:
-        # fp64 terms (see reverse_kl_topk_divergence): g has a strict maximum at
-        # r == 1, so g(1) - g(r) is second order in (r - 1) (~1e-14 under fp32 input
-        # rounding) and must resolve against pow() rounding noise.
+        # Direct fp64 bracket (see docstring). pow inputs are floored at a
+        # fp64-tiny value so exact zeros give finite (zero) gradients instead of
+        # inf * 0 = nan; the floor never alters real fp32-sourced masses
+        # (>= ~1e-45 or exactly 0).
+        tiny = 1e-300
         p64 = p.double()
         q64 = q.double()
-        ones = torch.ones_like(p64)
-        g1 = ones.pow(b) - a_frac - b_frac * ones.pow(ab)
-        r = q64.clamp(min=eps) / p64.clamp(min=eps)
-        g_r = r.pow(b) - a_frac - b_frac * r.pow(ab)
-        return p64.pow(ab) * (g1 - g_r)
+        p_pow = p64.clamp(min=tiny)
+        q_pow = q64.clamp(min=tiny)
+        cross = p_pow.pow(a) * q_pow.pow(b)
+        term = a_frac * p_pow.pow(ab) + b_frac * q_pow.pow(ab) - cross
+        return torch.where(p64 == q64, torch.zeros_like(term), term)
 
     term_k = _ab_terms(p_k, q_k)
     term_tail = _ab_terms(tau_t, q_s)
+    # Uniform-tail exactness for arbitrary a+b (see docstring): the M = V - K
+    # residual tokens sum to M^(1-(a+b)) * f(tau_t, q_s). K == V means no tail
+    # tokens exist, so the (fp-rounding-only) tail term is zeroed.
+    V = student_logits.shape[-1]
+    K = teacher_topk_idx.shape[-1]
+    M = V - K
+    if M > 0:
+        term_tail = term_tail * (float(M) ** (1.0 - ab))
+    else:
+        term_tail = torch.zeros_like(term_tail)
     div_per_tok = ((term_k.sum(dim=-1) + term_tail) / (a * b)).clamp(min=0.0)
 
     if 0.0 < se_kd_keep_frac < 1.0 and div_per_tok.numel() > 1:

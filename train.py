@@ -26,6 +26,7 @@ import threading
 import time
 import urllib.parse
 import uuid
+import warnings
 from contextlib import contextmanager, nullcontext
 from pathlib import Path
 from typing import Any, Optional
@@ -600,6 +601,13 @@ class EmaShadow:
         }
 
     def load_state_dict(self, state: dict[str, Any], model: nn.Module) -> None:
+        """Restore shadow params from a checkpoint.
+
+        The CLI --ema-decay always wins: the constructor decay (from the CLI) is
+        kept and a mismatch with the checkpoint's decay only warns, so an
+        explicitly passed decay is never silently overwritten. Only the shadow
+        params are restored.
+        """
         saved = state.get("shadow") or {}
         missing = [n for n in self.shadow if n not in saved]
         if missing:
@@ -607,10 +615,18 @@ class EmaShadow:
                 f"ema_state_dict missing {len(missing)} params, e.g. {missing[:3]} "
                 f"(checkpoint architecture mismatch)"
             )
+        saved_decay = state.get("decay")
+        if saved_decay is not None and abs(float(saved_decay) - self.decay) > 1e-12:
+            warnings.warn(
+                f"ema decay mismatch: checkpoint has decay={float(saved_decay)} but "
+                f"--ema-decay {self.decay} was passed; keeping the CLI value and "
+                f"restoring shadow params only.",
+                UserWarning,
+                stacklevel=2,
+            )
         with torch.no_grad():
             for name, ema in self.shadow.items():
                 ema.copy_(saved[name].to(device=ema.device, dtype=torch.float32))
-        self.decay = float(state.get("decay", self.decay))
 
     @torch.no_grad()
     def copy_to(self, model: nn.Module) -> dict[str, torch.Tensor]:
@@ -1228,6 +1244,13 @@ def train(args: argparse.Namespace) -> dict:
         raise ValueError(f"min_lr_ratio must be in [0, 1], got {args.min_lr_ratio}")
     if not (0.0 <= float(getattr(args, "ema_decay", 0.0)) < 1.0):
         raise ValueError(f"ema_decay must be in [0, 1), got {args.ema_decay}")
+    if bool(getattr(args, "ema_eval", False)) and float(getattr(args, "ema_decay", 0.0)) <= 0.0:
+        warnings.warn(
+            "--ema-eval requires --ema-decay > 0; no EMA shadow is constructed, "
+            "so EMA eval is skipped (gate P2-6).",
+            UserWarning,
+            stacklevel=2,
+        )
     if not (0.0 <= args.seq_warmup_frac <= 1.0):
         raise ValueError(f"seq_warmup_frac must be in [0, 1], got {args.seq_warmup_frac}")
     z_loss_override = getattr(args, "z_loss_weight", None)
@@ -1898,9 +1921,16 @@ def train(args: argparse.Namespace) -> dict:
             # step (MuonAdamW.step(found_inf=...)) so a non-finite step is an
             # exact no-op -- no stale-momentum / weight-decay drift -- with ZERO
             # host syncs: the flag stays a device tensor end to end.
+            scaler_scale_decreased = False
             if scaler.is_enabled():
+                # Gate P1-4: detect GradScaler-skipped steps via the scale
+                # decrease across scaler.update() (read only when EMA is enabled;
+                # zero overhead otherwise).
+                scale_before = float(scaler.get_scale()) if ema is not None else None
                 scaler.step(optimizer)
                 scaler.update()
+                if ema is not None:
+                    scaler_scale_decreased = float(scaler.get_scale()) < scale_before
             else:
                 if is_log_step and (grad_norm_t is not None or engram_grad_norm_t is not None):
                     # Log step: fuse grad_norm finiteness check and loss readout into a
@@ -1956,11 +1986,6 @@ def train(args: argparse.Namespace) -> dict:
                     # drift) without reading the flag back to the host.
                     _optimizer_step()
 
-            # FP32 EMA shadow update after every non-skipped optimizer step (no-op
-            # when --ema-decay 0.0). A skipped non-finite step must not move the shadow.
-            if ema is not None and not step_skipped:
-                ema.update(raw_train_model)
-
             # Quad-RBF guardrail: project the raw quad_c_det parameter back into
             # the gradient-live open interval after every non-skipped optimizer
             # step (device-side, no host sync). A skipped non-finite step must
@@ -1968,6 +1993,19 @@ def train(args: argparse.Namespace) -> dict:
             # recovering instead of pinning at a zero-gradient clamp boundary.
             if not step_skipped and getattr(raw_train_model, "quad_c_det", None) is not None:
                 raw_train_model.project_quad_c_det_()
+
+            # FP32 EMA shadow update, AFTER the quad_c_det projection so the
+            # shadow averages the projected values (gate P1-4). Runs only when
+            # the optimizer step actually applied: host-checked skips
+            # (step_skipped), GradScaler skips (scale decrease across
+            # scaler.update()), and device-side found_inf skips (flag read back
+            # only when EMA is enabled; zero overhead when --ema-decay 0.0).
+            if ema is not None and not step_skipped:
+                ema_step_skipped = scaler_scale_decreased
+                if not ema_step_skipped and step_nonfinite is not None:
+                    ema_step_skipped = bool(step_nonfinite.item())
+                if not ema_step_skipped:
+                    ema.update(raw_train_model)
 
             tokens_seen += tokens_per_step
             tokens_since_log += tokens_per_step

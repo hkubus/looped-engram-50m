@@ -1240,7 +1240,27 @@ def _resolve_logz_temperature(
     temperature = float(temperature)
     if not has_logz or abs(temperature - 1.0) <= 1e-12:
         return temperature, bool(has_logz), None
+    # Gate P2-7: validate the recorded logz temperature; invalid values (NaN,
+    # inf, <= 0, non-numeric) are treated as unrecorded instead of being used.
+    raw_temp = shard_logz_temp
+    if raw_temp is not None:
+        try:
+            shard_logz_temp = float(raw_temp)
+        except (TypeError, ValueError):
+            shard_logz_temp = None
+        if shard_logz_temp is not None and (
+            not math.isfinite(shard_logz_temp) or shard_logz_temp <= 0.0
+        ):
+            shard_logz_temp = None
     if shard_logz_temp is None:
+        if raw_temp is not None:
+            return 1.0, False, (
+                f"offline shards have an invalid logz_temperature={raw_temp!r} (must be "
+                f"finite and > 0); cannot validate it against --temperature {temperature}. "
+                f"Disabling teacher_logZ and clamping --temperature -> 1.0 (top-k "
+                f"logprobs are exact at T=1.0). Re-extract with --store-logz "
+                f"--logz-temperature <T> for exact T!=1.0 KD."
+            )
         return 1.0, False, (
             f"offline shards have logZ but no recorded logz_temperature; cannot validate "
             f"it against --temperature {temperature}. Disabling teacher_logZ and clamping "
@@ -1308,6 +1328,13 @@ def train_kd(
         raise ValueError(f"min_lr_ratio must be in [0, 1], got {args.min_lr_ratio}")
     if not (0.0 <= float(getattr(args, "ema_decay", 0.0)) < 1.0):
         raise ValueError(f"ema_decay must be in [0, 1), got {args.ema_decay}")
+    if bool(getattr(args, "ema_eval", False)) and float(getattr(args, "ema_decay", 0.0)) <= 0.0:
+        warnings.warn(
+            "--ema-eval requires --ema-decay > 0; no EMA shadow is constructed, "
+            "so EMA eval is skipped (gate P2-6).",
+            UserWarning,
+            stacklevel=2,
+        )
 
     set_seed(args.seed)
 
@@ -2248,9 +2275,16 @@ def train_kd(
                 or step == total_steps
             )
             cached_log_vals: Optional[tuple[float, float, float]] = None
+            scaler_scale_decreased = False
             if scaler.is_enabled():
+                # Gate P1-4: detect GradScaler-skipped steps via the scale
+                # decrease across scaler.update() (read only when EMA is enabled;
+                # zero overhead otherwise).
+                scale_before = float(scaler.get_scale()) if ema is not None else None
                 scaler.step(optimizer)
                 scaler.update()
+                if ema is not None:
+                    scaler_scale_decreased = float(scaler.get_scale()) < scale_before
             else:
                 if grad_norm_t is not None:
                     if is_log_step:
@@ -2276,17 +2310,20 @@ def train_kd(
                 else:
                     optimizer.step()
 
-            # FP32 EMA shadow update after every non-skipped optimizer step (no-op
-            # when --ema-decay 0.0). A skipped non-finite step must not move the shadow.
-            if ema is not None and not step_skipped:
-                ema.update(raw_student)
-
             # Quad-RBF guardrail: project the raw quad_c_det parameter back into
             # the gradient-live open interval after every non-skipped optimizer
             # step (matches train.py; a skipped non-finite step must not move the
             # raw value). Device-side, no host sync.
             if not step_skipped and getattr(raw_student, "quad_c_det", None) is not None:
                 raw_student.project_quad_c_det_()
+
+            # FP32 EMA shadow update, AFTER the quad_c_det projection so the
+            # shadow averages the projected values (gate P1-4). Runs only when
+            # the optimizer step actually applied: host-checked skips
+            # (step_skipped) and GradScaler skips (scale decrease across
+            # scaler.update()). No-op when --ema-decay 0.0.
+            if ema is not None and not step_skipped and not scaler_scale_decreased:
+                ema.update(raw_student)
 
             tokens_seen += tokens_per_step
             tokens_since_log += tokens_per_step
