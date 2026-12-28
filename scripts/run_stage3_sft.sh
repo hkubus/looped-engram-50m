@@ -1,5 +1,7 @@
 #!/usr/bin/env bash
 # Stage 3 two-stage SFT runner: Stage 3a (General Instruct) -> eval -> Stage 3b (Distilled Reasoning) -> eval.
+# Optional Stage 3c (--enable-rft): on-policy rejection-sampling RFT from the Stage 3b
+# checkpoint (rollout generation + two-stage filter + low-LR short-budget SFT).
 #
 # Rationale: MobileLLM-R1 showed joint general+reasoning SFT drops GSM8K 68.5 -> 53.1,
 # so Stage 3 MUST be two distinct sequential runs. Stage 3b starts from the Stage 3a
@@ -12,7 +14,7 @@
 #     --stage2-ckpt /path/to/stage2_kd/ckpt_final.pt \
 #     --data-dir /path/to/stage3_data \
 #     --work-root runs/stage3 \
-#     [--skip-3a] [--skip-3b] [--eval-between] [--dry-run]
+#     [--skip-3a] [--skip-3b] [--eval-between] [--enable-rft] [--dry-run]
 #
 # Defaults (overridable via env): see "KNOBS" below.
 set -euo pipefail
@@ -44,6 +46,32 @@ EVAL_TASKS_MC="${EVAL_TASKS_MC:-hellaswag,piqa,arc_easy,winogrande}"
 EVAL_LIMIT="${EVAL_LIMIT:-200}"
 # Extra args passed through to train_sft.py (e.g. "--no-compile --dtype fp32" for CPU smoke)
 SFT_EXTRA_ARGS="${SFT_EXTRA_ARGS:-}"
+# Stage 3c on-policy RFT (OPTIONAL, off by default; enable with --enable-rft or ENABLE_RFT=1).
+# Rollouts are generated from the Stage 3b checkpoint, filtered (trajectory + outcome),
+# optionally mixed with Stage 3a replay, then SFT continues from the 3b ckpt with a
+# FRESH out-dir (fresh optimizer), low LR, and a short token budget.
+ENABLE_RFT="${ENABLE_RFT:-0}"
+S3C_MAX_TOKENS="${S3C_MAX_TOKENS:-20000000}"
+S3C_LR="${S3C_LR:-5e-6}"
+S3C_LR_SCHEDULE="${S3C_LR_SCHEDULE:-wsd}"
+S3C_MIN_LOOPS="${S3C_MIN_LOOPS:-4}"
+S3C_MAX_LOOPS="${S3C_MAX_LOOPS:-8}"
+S3C_LOOP_SCHEDULE="${S3C_LOOP_SCHEDULE:-high_weighted}"
+S3C_GRAD_CKPT_MODE="${S3C_GRAD_CKPT_MODE:-loop}"
+S3C_DEEP_SUPERVISION="${S3C_DEEP_SUPERVISION:-stochastic}"
+RFT_DTYPE="${RFT_DTYPE:-bf16}"
+RFT_BATCH_SIZE="${RFT_BATCH_SIZE:-8}"
+RFT_NUM_SAMPLES="${RFT_NUM_SAMPLES:-8}"
+RFT_TEMPERATURE="${RFT_TEMPERATURE:-0.7}"
+RFT_TOP_P="${RFT_TOP_P:-0.95}"
+RFT_MAX_NEW_TOKENS="${RFT_MAX_NEW_TOKENS:-512}"
+RFT_MAX_PER_PROMPT="${RFT_MAX_PER_PROMPT:-2}"
+RFT_REPLAY_3A_FRAC="${RFT_REPLAY_3A_FRAC:-0.15}"
+RFT_NUM_LOOPS="${RFT_NUM_LOOPS:-}"        # empty = checkpoint default loop count
+RFT_PROMPTS="${RFT_PROMPTS:-}"            # extra comma-separated prompt JSONL files
+RFT_SYNTHETIC="${RFT_SYNTHETIC:-0}"       # offline reasoning_tasks verifiable prompts
+RFT_OUT_DIR="${RFT_OUT_DIR:-}"            # default: DATA_DIR
+RFT_EXTRA_ARGS="${RFT_EXTRA_ARGS:-}"      # extra args for generate_rft_rollouts.py
 # ----------------------------------------------------------------------------------
 
 SKIP_3A=0
@@ -58,6 +86,7 @@ while [[ $# -gt 0 ]]; do
     --skip-3a) SKIP_3A=1; shift;;
     --skip-3b) SKIP_3B=1; shift;;
     --no-eval-between) EVAL_BETWEEN=0; shift;;
+    --enable-rft) ENABLE_RFT=1; shift;;
     --dry-run) DRY_RUN=1; shift;;
     *) echo "unknown arg: $1" >&2; exit 2;;
   esac
@@ -160,6 +189,78 @@ if [[ "$EVAL_BETWEEN" == "1" && "$SKIP_3B" == "0" ]]; then
     --tasks "$EVAL_TASKS_MC" --limit "$EVAL_LIMIT" \
     --out-json "$EVAL_FINAL_DIR/mc.json" || \
     echo "[warn] eval_mc after 3b failed"
+fi
+
+# ----------------------------- Stage 3c: on-policy RFT (optional) -----------------------------
+# Off by default so existing two-stage flows are unchanged. Generates on-policy
+# rollouts from the Stage 3b checkpoint, applies the two-stage filter (trajectory
+# hygiene + outcome verification), optionally mixes Stage 3a replay, then continues
+# SFT from the 3b ckpt with a FRESH out-dir (fresh optimizer + LR schedule), low LR,
+# and a short token budget.
+if [[ "$ENABLE_RFT" == "1" ]]; then
+  SFT_C_DIR="$WORK_ROOT/stage3c_rft"
+  EVAL_3C_DIR="$WORK_ROOT/eval_after_3c"
+  S3B_CKPT="$SFT_B_DIR/ckpt_final.pt"
+  RFT_OUT_DIR="${RFT_OUT_DIR:-$DATA_DIR}"
+  if [[ "$SKIP_3B" == "1" ]]; then
+    echo "=== stage 3b skipped; expecting existing ckpt at $S3B_CKPT for stage 3c ==="
+  fi
+
+  RFT_GEN_ARGS=()
+  [[ -n "$RFT_NUM_LOOPS" ]] && RFT_GEN_ARGS+=(--num-loops "$RFT_NUM_LOOPS")
+  [[ -n "$RFT_PROMPTS" ]] && RFT_GEN_ARGS+=(--prompts "$RFT_PROMPTS")
+  [[ -n "$RFT_SYNTHETIC" && "$RFT_SYNTHETIC" != "0" ]] && RFT_GEN_ARGS+=(--synthetic "$RFT_SYNTHETIC")
+  [[ -n "$RFT_EXTRA_ARGS" ]] && RFT_GEN_ARGS+=($RFT_EXTRA_ARGS)
+
+  echo "=== stage 3c: on-policy rft rollout generation (from $S3B_CKPT) ==="
+  mkdir -p "$RFT_OUT_DIR"
+  run "$PY" scripts/generate_rft_rollouts.py \
+    --ckpt "$S3B_CKPT" \
+    --variant "$VARIANT" \
+    --dtype "$RFT_DTYPE" \
+    --batch-size "$RFT_BATCH_SIZE" \
+    --num-samples "$RFT_NUM_SAMPLES" \
+    --temperature "$RFT_TEMPERATURE" \
+    --top-p "$RFT_TOP_P" \
+    --max-new-tokens "$RFT_MAX_NEW_TOKENS" \
+    --max-per-prompt "$RFT_MAX_PER_PROMPT" \
+    --replay-3a-frac "$RFT_REPLAY_3A_FRAC" \
+    --from-stage3b "$DATA_DIR" \
+    --out-dir "$RFT_OUT_DIR" \
+    "${RFT_GEN_ARGS[@]}"
+
+  echo "=== stage 3c: rft sft (lr=$S3C_LR, max-tokens=$S3C_MAX_TOKENS, from $S3B_CKPT) ==="
+  run "$PY" train_sft.py \
+    --variant "$VARIANT" \
+    --ckpt "$S3B_CKPT" \
+    --sft-data "$RFT_OUT_DIR/stage3c_rft.jsonl" \
+    --out-dir "$SFT_C_DIR" \
+    --seq-len "$SEQ_LEN" \
+    --batch-size "$BATCH_SIZE" \
+    --grad-accum "$GRAD_ACCUM" \
+    --max-tokens "$S3C_MAX_TOKENS" \
+    --lr "$S3C_LR" \
+    --lr-schedule "$S3C_LR_SCHEDULE" \
+    --min-loops "$S3C_MIN_LOOPS" \
+    --max-loops "$S3C_MAX_LOOPS" \
+    --loop-schedule "$S3C_LOOP_SCHEDULE" \
+    --grad-checkpoint-mode "$S3C_GRAD_CKPT_MODE" \
+    --deep-supervision "$S3C_DEEP_SUPERVISION" \
+    --stage-tag stage3c \
+    $SFT_EXTRA_ARGS
+
+  if [[ "$EVAL_BETWEEN" == "1" ]]; then
+    echo "=== eval after stage 3c -> $EVAL_3C_DIR ==="
+    mkdir -p "$EVAL_3C_DIR"
+    run "$PY" eval_reasoning.py --checkpoint "$SFT_C_DIR/ckpt_final.pt" \
+      --tasks "$EVAL_TASKS_REASONING" --limit "$EVAL_LIMIT" \
+      --output "$EVAL_3C_DIR/reasoning.json" || \
+      echo "[warn] eval_reasoning after 3c failed"
+    run "$PY" eval_mc.py --checkpoint "$SFT_C_DIR/ckpt_final.pt" \
+      --tasks "$EVAL_TASKS_MC" --limit "$EVAL_LIMIT" \
+      --out-json "$EVAL_3C_DIR/mc.json" || \
+      echo "[warn] eval_mc after 3c failed"
+  fi
 fi
 
 echo "=== stage 3 pipeline done. artifacts in $WORK_ROOT ==="

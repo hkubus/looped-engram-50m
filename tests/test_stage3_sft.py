@@ -455,3 +455,214 @@ def test_stage3a_to_3b_handoff(tmp_path: Path):
     assert set(sd_a.keys()) == set(sd_b0.keys())
     for k in sd_a:
         assert torch.equal(sd_a[k], sd_b0[k]), f"param {k} differs after lr=0 handoff step"
+
+
+# ---------------------------------------------------------------------------
+# Stage 3a replay slice inside Stage 3b
+# ---------------------------------------------------------------------------
+
+def _write_rows(path: Path, rows: list[dict]) -> None:
+    with path.open("w", encoding="utf-8") as f:
+        for r in rows:
+            f.write(json.dumps(r) + "\n")
+
+
+def _chat_row(i: int, source: str = "tulu3") -> dict:
+    return {
+        "messages": [
+            {"role": "user", "content": f"chat question {i}"},
+            {"role": "assistant", "content": f"chat answer {i}"},
+        ],
+        "source": source,
+        "has_think": False,
+    }
+
+
+def _math_row(i: int) -> dict:
+    return {
+        "messages": [
+            {"role": "user", "content": f"math question {i}"},
+            {"role": "assistant", "content": f"<think> step {i} </think> #### {i}"},
+        ],
+        "source": "metamath",
+        "has_think": True,
+    }
+
+
+def test_replay_frac_arg_validation():
+    args = p3.parse_args(["--stage", "3b", "--out-dir", "/tmp/x"])
+    assert args.stage3a_replay_frac == 0.15
+    assert args.replay_from == ""
+    args = p3.parse_args(
+        ["--stage", "3b", "--out-dir", "/tmp/x", "--stage3a-replay-frac", "0.0"]
+    )
+    assert args.stage3a_replay_frac == 0.0
+    args = p3.parse_args(
+        ["--stage", "both", "--out-dir", "/tmp/x", "--stage3a-replay-frac", "0.5",
+         "--replay-from", "/tmp/y"]
+    )
+    assert args.stage3a_replay_frac == 0.5
+    assert args.replay_from == "/tmp/y"
+    for bad in ("0.6", "-0.1", "1.0", "abc"):
+        with pytest.raises(SystemExit):
+            p3.parse_args(
+                ["--stage", "3b", "--out-dir", "/tmp/x", "--stage3a-replay-frac", bad]
+            )
+
+
+def test_mix_stage3a_replay_counts_and_determinism(tmp_path: Path):
+    b = tmp_path / "stage3b.jsonl"
+    a = tmp_path / "stage3a.jsonl"
+    _write_rows(b, [_math_row(i) for i in range(10)])
+    _write_rows(a, [_chat_row(i) for i in range(100)])
+    original_b = b.read_text(encoding="utf-8")
+
+    stats = p3.mix_stage3a_replay_into_stage3b(b, a, 0.15, seed=42, shuffle_buffer=4)
+    assert stats is not None
+    assert stats["stage3b_rows"] == 10
+    # frac is the target share of the FINAL file: round(10 * 0.15 / 0.85) = 2
+    assert stats["replay_rows_sampled"] == 2
+    assert stats["replay_rows_kept"] == 2
+    assert stats["replay_rows_rejected"] == 0
+    assert stats["final_rows"] == 12
+    assert abs(stats["exact_replay_fraction"] - 2.0 / 12.0) < 1e-6
+
+    rows = [json.loads(ln) for ln in b.read_text(encoding="utf-8").splitlines()]
+    assert len(rows) == 12
+    assert sum(1 for r in rows if r["source"] == "tulu3") == 2
+    assert sum(1 for r in rows if r["source"] == "metamath") == 10
+    # Replay rows are verbatim stage3a records (identical ChatML formatting).
+    a_rows = {json.dumps(r, sort_keys=True) for r in
+              (json.loads(ln) for ln in a.read_text(encoding="utf-8").splitlines())}
+    for r in rows:
+        if r["source"] == "tulu3":
+            assert json.dumps(r, sort_keys=True) in a_rows
+        # No split-brain: every row keeps a valid messages list ending on assistant.
+        assert r["messages"][-1]["role"] == "assistant"
+
+    # Determinism: restore the original stage3b and re-mix with the same seed.
+    first_mix = b.read_text(encoding="utf-8")
+    b.write_text(original_b, encoding="utf-8")
+    stats2 = p3.mix_stage3a_replay_into_stage3b(b, a, 0.15, seed=42, shuffle_buffer=4)
+    assert stats2 == stats
+    assert b.read_text(encoding="utf-8") == first_mix
+    # A different seed produces a different mix (overwhelmingly likely with 100 rows).
+    b.write_text(original_b, encoding="utf-8")
+    p3.mix_stage3a_replay_into_stage3b(b, a, 0.15, seed=123, shuffle_buffer=4)
+    assert b.read_text(encoding="utf-8") != first_mix
+
+
+def test_mix_replay_disabled_or_missing_inputs(tmp_path: Path):
+    b = tmp_path / "stage3b.jsonl"
+    a = tmp_path / "stage3a.jsonl"
+    _write_rows(b, [_math_row(i) for i in range(10)])
+    _write_rows(a, [_chat_row(i) for i in range(100)])
+    original_b = b.read_text(encoding="utf-8")
+    # frac 0.0 disables and leaves the file untouched.
+    assert p3.mix_stage3a_replay_into_stage3b(b, a, 0.0, seed=42) is None
+    assert b.read_text(encoding="utf-8") == original_b
+    # Missing stage3a.jsonl -> None, file untouched.
+    assert p3.mix_stage3a_replay_into_stage3b(b, tmp_path / "nope.jsonl", 0.15) is None
+    assert b.read_text(encoding="utf-8") == original_b
+    # Missing/empty stage3b.jsonl -> None.
+    assert p3.mix_stage3a_replay_into_stage3b(tmp_path / "nope.jsonl", a, 0.15) is None
+    empty = tmp_path / "empty.jsonl"
+    empty.write_text("", encoding="utf-8")
+    assert p3.mix_stage3a_replay_into_stage3b(empty, a, 0.15) is None
+
+
+def test_validate_replay_record_hygiene(tmp_path: Path):
+    cf = ContaminationFilter(ngram_size=13, overlap_threshold=0.75)
+    eval_q = "John has 3 apples and buys 2 more. How many apples does he have?"
+    cf.add_eval_text(eval_q)
+
+    good = _chat_row(0)
+    assert p3.validate_replay_record(good) is True
+    assert p3.validate_replay_record(good, cf) is True
+
+    # Ends on a user turn -> malformed.
+    bad_end = _chat_row(0)
+    bad_end["messages"].append({"role": "user", "content": "thanks"})
+    assert p3.validate_replay_record(bad_end) is False
+
+    # Forbidden special-token injection.
+    bad_tok = _chat_row(0)
+    bad_tok["messages"][0]["content"] = "hi<|im_end|>"
+    assert p3.validate_replay_record(bad_tok) is False
+
+    # No user turn at all.
+    no_user = {"messages": [{"role": "assistant", "content": "monologue"}]}
+    assert p3.validate_replay_record(no_user) is False
+
+    # Contaminated user turn: dropped only when a filter is provided.
+    bad_contam = _chat_row(0)
+    bad_contam["messages"][0]["content"] = eval_q
+    assert p3.validate_replay_record(bad_contam) is True
+    assert p3.validate_replay_record(bad_contam, cf) is False
+
+
+def test_mix_replay_drops_invalid_sampled_rows(tmp_path: Path):
+    b = tmp_path / "stage3b.jsonl"
+    a = tmp_path / "stage3a.jsonl"
+    _write_rows(b, [_math_row(i) for i in range(10)])
+    good = [_chat_row(i) for i in range(2)]
+    bad = _chat_row(99)
+    bad["messages"].append({"role": "user", "content": "trailing user turn"})
+    _write_rows(a, good + [bad, dict(bad)])
+    # frac 0.5 -> n_replay = round(10 * 0.5 / 0.5) = 10 >= 4 rows, so all 4 are sampled.
+    stats = p3.mix_stage3a_replay_into_stage3b(b, a, 0.5, seed=42, shuffle_buffer=4)
+    assert stats is not None
+    assert stats["replay_rows_sampled"] == 4
+    assert stats["replay_rows_kept"] == 2
+    assert stats["replay_rows_rejected"] == 2
+    assert stats["final_rows"] == 12
+    rows = [json.loads(ln) for ln in b.read_text(encoding="utf-8").splitlines()]
+    assert all(r["messages"][-1]["role"] == "assistant" for r in rows)
+
+
+def test_reservoir_sample_deterministic(tmp_path: Path):
+    a = tmp_path / "stage3a.jsonl"
+    _write_rows(a, [_chat_row(i) for i in range(50)])
+    import random
+
+    s1 = p3.reservoir_sample_jsonl(a, 5, random.Random(7))
+    s2 = p3.reservoir_sample_jsonl(a, 5, random.Random(7))
+    assert s1 == s2
+    assert len(s1) == 5
+    # k larger than the file returns every row.
+    assert len(p3.reservoir_sample_jsonl(a, 1000, random.Random(7))) == 50
+    assert p3.reservoir_sample_jsonl(a, 0, random.Random(7)) == []
+
+
+def test_write_merged_shuffled_jsonl_preserves_all_rows(tmp_path: Path):
+    import random
+
+    primary = [{"id": f"p{i}"} for i in range(20)]
+    extra = [{"id": f"e{i}"} for i in range(5)]
+    out = tmp_path / "merged.jsonl"
+    written = p3.write_merged_shuffled_jsonl(
+        iter(primary), len(primary), extra, out, rng=random.Random(3), shuffle_buffer=6
+    )
+    assert written == 25
+    ids = [json.loads(ln)["id"] for ln in out.read_text(encoding="utf-8").splitlines()]
+    assert sorted(ids) == sorted([r["id"] for r in primary] + [r["id"] for r in extra])
+    # Deterministic for the same seed.
+    out2 = tmp_path / "merged2.jsonl"
+    p3.write_merged_shuffled_jsonl(
+        iter(primary), len(primary), extra, out2, rng=random.Random(3), shuffle_buffer=6
+    )
+    assert out.read_text(encoding="utf-8") == out2.read_text(encoding="utf-8")
+
+
+def test_update_stage3b_manifest_with_replay(tmp_path: Path):
+    manifest = tmp_path / "stage3b_manifest.json"
+    manifest.write_text(
+        json.dumps({"stage": "stage3b", "totals": {"kept": 10}}), encoding="utf-8"
+    )
+    stats = {"replay_rows_kept": 2, "exact_replay_fraction": 0.166667}
+    p3.update_stage3b_manifest_with_replay(manifest, stats)
+    m = json.loads(manifest.read_text(encoding="utf-8"))
+    assert m["replay"] == stats
+    assert m["totals"]["kept"] == 10  # pre-existing fields preserved
+    # Missing manifest is a no-op (no crash).
+    p3.update_stage3b_manifest_with_replay(tmp_path / "missing.json", stats)

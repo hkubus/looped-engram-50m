@@ -30,6 +30,15 @@ Output:
   - `<out-dir>/stage3{a,b}_manifest.json`: exact per-source counts, filter pass rates,
     and assistant/total token-length percentiles.
 
+Stage 3a replay inside Stage 3b:
+  - `--stage3a-replay-frac` (default 0.15, range [0.0, 0.5], 0.0 disables) mixes a
+    deterministic general-instruct replay slice from `stage3a.jsonl` (found in
+    `--out-dir` or `--replay-from`) into the freshly built `stage3b.jsonl`, guarding
+    against catastrophic forgetting of 3a chat behavior during 3b. Replay rows are
+    verbatim stage3a records (identical ChatML formatting), re-validated and
+    re-decontaminated, then shuffled with the reasoning rows; exact replay
+    counts/fraction are recorded under `replay` in `stage3b_manifest.json`.
+
 All dataset IDs, configs and splits below were verified live via streaming on ct124
 (datasets 5.2.0). See the module docstring of each `_iter_*` for the schema notes.
 """
@@ -279,11 +288,11 @@ def build_contamination_filter(
     Uses 13-gram shingles by default (tighter than the 8-gram default) since our
     training prompts are short; exact-hash and short-prompt containment still apply.
     """
-    from datasets import load_dataset
-
     cf = ContaminationFilter(ngram_size=ngram_size, overlap_threshold=overlap_threshold)
     for task in eval_tasks:
         try:
+            from datasets import load_dataset
+
             ds_id, config, split, field_fn = _eval_prompt_fields(task)
             ds = load_dataset(ds_id, config, split=split, streaming=True)
             n = 0
@@ -931,8 +940,227 @@ def build_stage_dataset(
 
 
 # ---------------------------------------------------------------------------
+# Stage 3a replay mixing (general-instruct slice inside Stage 3b)
+# ---------------------------------------------------------------------------
+
+def iter_jsonl_rows(path: Path) -> Iterator[dict[str, Any]]:
+    """Yield parsed dict rows from a JSONL file, skipping blank/malformed lines."""
+    with Path(path).open("r", encoding="utf-8") as f:
+        for line in f:
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                rec = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            if isinstance(rec, dict):
+                yield rec
+
+
+def count_jsonl_rows(path: Path) -> int:
+    n = 0
+    with Path(path).open("r", encoding="utf-8") as f:
+        for line in f:
+            if line.strip():
+                n += 1
+    return n
+
+
+def reservoir_sample_jsonl(path: Path, k: int, rng: random.Random) -> list[dict[str, Any]]:
+    """Deterministic reservoir sample of k parsed rows from a JSONL file (O(k) memory)."""
+    if k <= 0:
+        return []
+    reservoir: list[dict[str, Any]] = []
+    for i, rec in enumerate(iter_jsonl_rows(path)):
+        if len(reservoir) < k:
+            reservoir.append(rec)
+        else:
+            j = rng.randint(0, i)
+            if j < k:
+                reservoir[j] = rec
+    return reservoir
+
+
+def validate_replay_record(
+    rec: dict[str, Any],
+    contamination_filter: Optional[ContaminationFilter] = None,
+) -> bool:
+    """Structural + hygiene re-check for a finalized stage3a row reused as replay.
+
+    Replay rows are verbatim copies of already-filtered stage3a output, so ChatML
+    formatting cannot split-brain (same `messages` schema, same turn structure). This
+    guard rejects malformed records and, when a filter is provided, re-verifies
+    decontamination of every user turn so replay never reintroduces eval overlap.
+    """
+    msgs = rec.get("messages")
+    if not isinstance(msgs, list) or len(msgs) < 2:
+        return False
+    has_user = False
+    for m in msgs:
+        if not isinstance(m, dict):
+            return False
+        role = str(m.get("role", "")).strip().lower()
+        content = _clean_text(m.get("content"))
+        if role not in ("system", "user", "assistant") or not content:
+            return False
+        if _has_forbidden_tokens(content):
+            return False
+        if role == "user":
+            has_user = True
+            if contamination_filter is not None and contamination_filter.is_contaminated(content):
+                return False
+    if not has_user:
+        return False
+    return str(msgs[-1].get("role", "")).strip().lower() == "assistant"
+
+
+def write_merged_shuffled_jsonl(
+    primary_rows: Iterable[dict[str, Any]],
+    primary_count: int,
+    extra_rows: list[dict[str, Any]],
+    out_path: Path,
+    *,
+    rng: random.Random,
+    shuffle_buffer: int = 2000,
+) -> int:
+    """Merge a primary row stream + extra rows into one cleanly shuffled JSONL.
+
+    At each step the next row is drawn from the primary stream or the extra pool with
+    probability proportional to the remaining counts, so extra rows interleave
+    uniformly; every buffer flush shuffles before writing (the same scheme the stage
+    builder uses). Memory stays bounded at shuffle_buffer + len(extra_rows). The output
+    is deterministic for a given rng state and input order.
+    """
+    extra = list(extra_rows)
+    rng.shuffle(extra)
+    n_primary_left = int(primary_count)
+    n_extra_left = len(extra)
+    extra_idx = 0
+    primary_iter = iter(primary_rows)
+    buffer: list[dict[str, Any]] = []
+    written = 0
+    out_path = Path(out_path)
+    if out_path.exists():
+        out_path.unlink()
+
+    def _flush() -> None:
+        nonlocal written
+        if not buffer:
+            return
+        rng.shuffle(buffer)
+        with out_path.open("a", encoding="utf-8") as f:
+            for rec in buffer:
+                f.write(json.dumps(rec, ensure_ascii=False) + "\n")
+                written += 1
+        buffer.clear()
+
+    while n_primary_left > 0 or n_extra_left > 0:
+        if n_primary_left > 0 and n_extra_left > 0:
+            take_primary = rng.random() < (n_primary_left / float(n_primary_left + n_extra_left))
+        else:
+            take_primary = n_primary_left > 0
+        if take_primary:
+            try:
+                rec = next(primary_iter)
+            except StopIteration:
+                n_primary_left = 0
+                continue
+            n_primary_left -= 1
+        else:
+            rec = extra[extra_idx]
+            extra_idx += 1
+            n_extra_left -= 1
+        buffer.append(rec)
+        if len(buffer) >= max(1, int(shuffle_buffer)):
+            _flush()
+    _flush()
+    return written
+
+
+def mix_stage3a_replay_into_stage3b(
+    stage3b_path: Path,
+    stage3a_path: Path,
+    frac: float,
+    *,
+    seed: int = 42,
+    shuffle_buffer: int = 2000,
+    contamination_filter: Optional[ContaminationFilter] = None,
+) -> Optional[dict[str, Any]]:
+    """Mix a deterministic stage3a general-instruct replay slice into stage3b.jsonl.
+
+    `frac` is the target replay fraction of the FINAL mixed file, so the number of
+    replay rows drawn is round(n_3b * frac / (1 - frac)). Replay rows are verbatim
+    stage3a records (identical ChatML formatting by construction) and are re-validated
+    before mixing. Returns manifest stats, or None when replay is disabled (frac <= 0)
+    or an input file is missing/empty.
+    """
+    stage3b_path = Path(stage3b_path)
+    stage3a_path = Path(stage3a_path)
+    if frac <= 0.0:
+        return None
+    if not stage3b_path.is_file() or not stage3a_path.is_file():
+        return None
+    n_b = count_jsonl_rows(stage3b_path)
+    if n_b == 0:
+        return None
+    n_replay = int(round(n_b * frac / (1.0 - frac)))
+    sample_rng = random.Random(seed ^ 0x5EED5EED)
+    sampled = reservoir_sample_jsonl(stage3a_path, n_replay, sample_rng)
+    kept: list[dict[str, Any]] = []
+    rejected = 0
+    for rec in sampled:
+        if validate_replay_record(rec, contamination_filter):
+            kept.append(rec)
+        else:
+            rejected += 1
+    merge_rng = random.Random(seed ^ 0xA11CE)
+    tmp_path = stage3b_path.with_name(stage3b_path.name + ".replay-tmp")
+    written = write_merged_shuffled_jsonl(
+        iter_jsonl_rows(stage3b_path), n_b, kept, tmp_path,
+        rng=merge_rng, shuffle_buffer=shuffle_buffer,
+    )
+    tmp_path.replace(stage3b_path)
+    return {
+        "stage3a_replay_frac_requested": frac,
+        "stage3a_source": str(stage3a_path),
+        "stage3b_rows": n_b,
+        "replay_rows_sampled": len(sampled),
+        "replay_rows_kept": len(kept),
+        "replay_rows_rejected": rejected,
+        "final_rows": written,
+        "exact_replay_fraction": round(len(kept) / float(written), 6) if written else 0.0,
+        "seed": seed,
+    }
+
+
+def update_stage3b_manifest_with_replay(
+    manifest_path: Path, replay_stats: dict[str, Any]
+) -> None:
+    """Record exact replay counts/fraction in stage3b_manifest.json under 'replay'."""
+    manifest_path = Path(manifest_path)
+    if not manifest_path.is_file():
+        return
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    manifest["replay"] = replay_stats
+    manifest_path.write_text(json.dumps(manifest, indent=2), encoding="utf-8")
+
+
+# ---------------------------------------------------------------------------
 # CLI
 # ---------------------------------------------------------------------------
+
+def _replay_frac_type(raw: str) -> float:
+    try:
+        val = float(raw)
+    except ValueError:
+        raise argparse.ArgumentTypeError(f"invalid float value: {raw!r}")
+    if not (0.0 <= val <= 0.5):
+        raise argparse.ArgumentTypeError(
+            f"--stage3a-replay-frac must be within [0.0, 0.5] (0.0 disables); got {val}"
+        )
+    return val
+
 
 def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
     p = argparse.ArgumentParser(
@@ -969,6 +1197,15 @@ def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
                    help="Cap eval prompts indexed per task (0 = all).")
     p.add_argument("--decontam-ngram", type=int, default=13)
     p.add_argument("--decontam-threshold", type=float, default=0.75)
+    # Stage 3a replay slice inside Stage 3b
+    p.add_argument("--stage3a-replay-frac", type=_replay_frac_type, default=0.15,
+                   help="Fraction of the FINAL stage3b.jsonl drawn from stage3a.jsonl "
+                        "general-instruct replay (default 0.15; range [0.0, 0.5]; 0.0 disables). "
+                        "Requires stage3a.jsonl in --out-dir or --replay-from. Replay rows are "
+                        "verbatim stage3a records, re-validated and deterministically shuffled "
+                        "with the stage3b reasoning rows.")
+    p.add_argument("--replay-from", type=str, default="",
+                   help="Dir containing the stage3a.jsonl to replay from (default: --out-dir).")
     return p.parse_args(argv)
 
 
@@ -1007,6 +1244,37 @@ def main(argv: Optional[list[str]] = None) -> None:
             filter_slop=not args.no_slop_filter,
             truncate_long_traces=args.truncate_long_traces,
         )
+
+    # Stage 3a replay slice inside the freshly built stage3b.jsonl.
+    if "3b" in stages and args.stage3a_replay_frac > 0.0:
+        replay_dir = Path(args.replay_from) if args.replay_from else out_dir
+        stage3a_path = replay_dir / "stage3a.jsonl"
+        stage3b_path = out_dir / "stage3b.jsonl"
+        if stage3a_path.is_file() and stage3b_path.is_file():
+            replay_stats = mix_stage3a_replay_into_stage3b(
+                stage3b_path,
+                stage3a_path,
+                args.stage3a_replay_frac,
+                seed=args.seed,
+                shuffle_buffer=args.shuffle_buffer,
+                contamination_filter=contamination_filter,
+            )
+            if replay_stats is not None:
+                update_stage3b_manifest_with_replay(
+                    out_dir / "stage3b_manifest.json", replay_stats
+                )
+                print(
+                    f"[stage3b][replay] mixed {replay_stats['replay_rows_kept']} stage3a rows "
+                    f"into stage3b.jsonl (exact replay fraction "
+                    f"{replay_stats['exact_replay_fraction']})",
+                    flush=True,
+                )
+        else:
+            print(
+                f"[stage3b][replay][warn] stage3a.jsonl not found in {replay_dir}; "
+                "skipping replay mixing",
+                flush=True,
+            )
 
     # datasets' streaming iteration prefetches shards on a ThreadPoolExecutor; if a
     # stream was abandoned mid-shard, an in-flight HTTP request can still be running
