@@ -1390,6 +1390,32 @@ def forward_exits(
     }
 
 
+# Post-step projection bounds for the raw `quad_c_det` parameter. Matches
+# model.py's QUAD_C_DET_PROJ_MIN/MAX: the forward read is clipped to [0, 1]
+# (see `_bounded_c_det`), but the raw parameter is projected into the OPEN
+# interval after every optimizer step so it never pins at a bound where the
+# clip gradient vanishes (torch.clamp boundary gradient is exactly 0; jnp.clip
+# gives 0.5 -- parity keeps both frameworks identical).
+QUAD_C_DET_PROJ_MIN = 0.02
+QUAD_C_DET_PROJ_MAX = 0.98
+
+
+def project_quad_c_det(params: dict[str, jax.Array]) -> dict[str, jax.Array]:
+    """Return ``params`` with the raw ``quad_c_det`` clipped into the open interval.
+
+    Called inside the JIT train step after `optax.apply_updates` (matches
+    `BaseFactorizedLM.project_quad_c_det_` in model.py). No-op when the Quad-RBF
+    head is disabled. Legacy checkpoints with out-of-range raw values keep
+    loading unchanged; the forward read stays clipped to [0, 1] regardless.
+    """
+    raw = params.get("quad_c_det")
+    if raw is None:
+        return params
+    out = dict(params)
+    out["quad_c_det"] = jnp.clip(raw, QUAD_C_DET_PROJ_MIN, QUAD_C_DET_PROJ_MAX)
+    return out
+
+
 def _bounded_c_det(params: dict[str, jax.Array], out_dtype: jnp.dtype) -> jax.Array:
     """Soft-bounded quad_c_det in [0, 1] via clip (matches PyTorch model.py).
 

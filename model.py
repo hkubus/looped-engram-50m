@@ -40,6 +40,21 @@ from losses import (
 from tokenizer_utils import build_canonicalization_table
 
 
+# Post-step projection bounds for the raw `quad_c_det` parameter (Quad-RBF head).
+#
+# The forward read is soft-bounded to [0, 1] via clamp (see
+# `BaseFactorizedLM._bounded_c_det`), which keeps legacy checkpoints with
+# out-of-range raw values (Stage 1 drifted 0.05 -> 3.90, 68x, with no weight
+# decay) loading and behaving identically. However, torch.clamp's backward
+# gradient is exactly 0 AT the boundary values 0.0/1.0, and `quad_c_det` sits in
+# the wd=0 optimizer group, so a raw parameter that lands exactly on a bound
+# would be permanently stuck there. Projecting the raw value after every
+# optimizer step into the OPEN interval below keeps it inside the region where
+# gradients flow, so out-of-range raw values recover instead of pinning.
+QUAD_C_DET_PROJ_MIN = 0.02
+QUAD_C_DET_PROJ_MAX = 0.98
+
+
 @dataclass
 class LoopedKVCache:
     """Per-(stage, loop, layer) pre-allocated KV cache plus Engram & Canon-A/C ring buffers.
@@ -1953,6 +1968,22 @@ class BaseFactorizedLM(nn.Module):
             raw = torch.tensor(raw, dtype=out_dtype, device=self.tok_emb.weight.device)
         bounded = torch.clamp(raw, min=0.0, max=1.0)
         return bounded.to(dtype=out_dtype)
+
+    def project_quad_c_det_(self) -> None:
+        """Clamp the raw `quad_c_det` parameter into the open projection interval.
+
+        Called by the Stage 1 trainers after every optimizer step. Device-side
+        only (no host sync). No-op when the Quad-RBF head is disabled. The
+        forward read stays soft-bounded to [0, 1] regardless (see
+        `_bounded_c_det`), so legacy checkpoints with out-of-range raw values
+        keep loading unchanged; this projection just pulls the raw parameter
+        back into the gradient-live region (see QUAD_C_DET_PROJ_MIN/MAX).
+        """
+        raw = self.quad_c_det
+        if raw is None:
+            return
+        with torch.no_grad():
+            raw.clamp_(QUAD_C_DET_PROJ_MIN, QUAD_C_DET_PROJ_MAX)
 
     def _project_logits_from_emb(
         self, h_emb: torch.Tensor, q_emb: Optional[torch.Tensor] = None

@@ -48,7 +48,12 @@ import jax.numpy as jnp
 import optax
 from jax.sharding import Mesh, NamedSharding, PartitionSpec
 
-from config import ModelConfig, get_preset_config
+from config import (
+    ModelConfig,
+    get_preset_config,
+    loop_curriculum_num_loops,
+    resolve_loop_curriculum,
+)
 from jax_pretrain import checkpoint as ckpt
 from jax_pretrain.data import (
     PrefetchingDataLoader,
@@ -57,7 +62,7 @@ from jax_pretrain.data import (
 )
 from jax_pretrain.engram_cpu import EngramCPUHasher, load_or_build_canon_table
 from jax_pretrain.losses import compute_multi_exit_loss
-from jax_pretrain.model import count_parameters, init_params
+from jax_pretrain.model import count_parameters, init_params, project_quad_c_det
 from jax_pretrain.optim import (
     build_optimizer,
     get_decay_start_step,
@@ -259,6 +264,11 @@ def _make_train_step(
             lambda n, o: jnp.where(finite, n, o), new_opt_state, opt_state
         )
         new_params = optax.apply_updates(params, updates)
+        # Quad-RBF guardrail: project the raw quad_c_det parameter back into the
+        # gradient-live open interval after every optimizer step (matches
+        # model.py's post-step projection; keeps legacy out-of-range raw values
+        # recovering instead of pinning at a zero-gradient clip boundary).
+        new_params = project_quad_c_det(new_params)
         metrics = {
             "loss": loss,
             "final_loss": final_loss,
@@ -507,6 +517,43 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--ce-chunk-size", type=int, default=1024)
     p.add_argument("--deep-supervision", default="full", choices=["full", "final_only"])
     p.add_argument("--num-loops", type=int, default=0, help="0 => cfg.default_num_loops")
+    p.add_argument(
+        "--loop-curriculum",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help=(
+            "Progressive loop curriculum: train with r=--loop-curriculum-start-loops for the "
+            "first --loop-curriculum-switch-frac of steps, then r=--loop-curriculum-end-loops "
+            "(default off for fresh runs; inherited from the checkpoint on resume; "
+            "--no-loop-curriculum force-disables it). One XLA train step is compiled per "
+            "phase loop count. The absolute switch step is persisted in checkpoints so "
+            "lease resumes never reset the schedule."
+        ),
+    )
+    p.add_argument(
+        "--loop-curriculum-start-loops",
+        type=int,
+        default=0,
+        help="r during the first curriculum phase (0 = saved value or default 2)",
+    )
+    p.add_argument(
+        "--loop-curriculum-end-loops",
+        type=int,
+        default=0,
+        help="r during the final curriculum phase (0 = saved value or cfg.default_num_loops)",
+    )
+    p.add_argument(
+        "--loop-curriculum-switch-frac",
+        type=float,
+        default=0.0,
+        help="Fraction of total steps after which r switches start->end (0 = saved value or 0.65)",
+    )
+    p.add_argument(
+        "--loop-curriculum-switch-step",
+        type=int,
+        default=0,
+        help="Absolute 1-based step of the r switch (0 = derive from switch-frac; persisted in checkpoints)",
+    )
     p.add_argument("--shard-engram", action="store_true", help="FSDP-style row sharding of divisible Engram tables across the data mesh axis")
     # logging / eval / checkpointing
     p.add_argument("--log-every", type=int, default=10)
@@ -605,6 +652,7 @@ def main(argv: Optional[list[str]] = None) -> int:
     tokens_seen = 0
     saved_opt_state = None
     saved_data_state = None
+    saved_lc_spec: Optional[dict[str, Any]] = None
     resumed_val_ppl: Optional[float] = None
     resumed_best_val_ppl: Optional[float] = None
     canon_table = None
@@ -642,6 +690,7 @@ def main(argv: Optional[list[str]] = None) -> int:
         start_step = int(state.get("step") or 0)
         tokens_seen = int(state.get("tokens_seen") or 0)
         saved_data_state = state.get("data_state")
+        saved_lc_spec = (state.get("meta") or {}).get("extra", {}).get("loop_curriculum")
         if state.get("val_ppl") is not None:
             resumed_val_ppl = float(state["val_ppl"])
         if state.get("best_val_ppl") is not None:
@@ -662,6 +711,30 @@ def main(argv: Optional[list[str]] = None) -> int:
         rng_key, init_key = jax.random.split(rng_key)
         params = init_params(cfg, init_key)
         _log_phase("params init", _t_phase, t_wall0)
+
+    # Progressive loop curriculum (r=start -> r=end). The resolved spec --
+    # including the absolute switch step -- is persisted in every checkpoint, so
+    # resuming across leases (even with a different --max-tokens) never resets
+    # the schedule. num_loops is a static XLA closure, so one train/eval step is
+    # compiled per phase loop count (see the compiled-steps section below).
+    lc_spec = resolve_loop_curriculum(
+        cfg,
+        total_steps,
+        enabled=getattr(args, "loop_curriculum", None),
+        start_loops=int(getattr(args, "loop_curriculum_start_loops", 0) or 0),
+        end_loops=int(getattr(args, "loop_curriculum_end_loops", 0) or 0),
+        switch_frac=float(getattr(args, "loop_curriculum_switch_frac", 0.0) or 0.0),
+        switch_step=int(getattr(args, "loop_curriculum_switch_step", 0) or 0),
+        saved_spec=saved_lc_spec,
+    )
+    if lc_spec is not None:
+        print(
+            f"[train_tpu] loop-curriculum enabled: r={lc_spec['start_loops']} for steps "
+            f"1..{lc_spec['switch_step']} then r={lc_spec['end_loops']} for steps "
+            f"{lc_spec['switch_step'] + 1}..{total_steps} "
+            f"(switch_frac={lc_spec['switch_frac']})",
+            flush=True,
+        )
 
     param_counts = count_parameters(params)
     print(f"[train_tpu] params: {param_counts}", flush=True)
@@ -777,33 +850,48 @@ def main(argv: Optional[list[str]] = None) -> int:
         _log_phase("sharding", _t_phase, t_wall0)
 
         # --- compiled steps -----------------------------------------------------
-        train_step = _make_train_step(
-            cfg,
-            tx,
-            grad_accum=args.grad_accum,
-            compute_dtype=compute_dtype,
-            remat_core=args.remat_core,
-            deep_supervision=args.deep_supervision,
-            ce_chunk_size=args.ce_chunk_size,
-            num_loops=num_loops,
-            sharding=sharding,
-            opt_sharding_tree=opt_sharding_tree,
-        )
-        eval_step = (
-            _make_eval_step(
-                cfg,
-                compute_dtype=compute_dtype,
-                ce_chunk_size=args.ce_chunk_size,
-                num_loops=num_loops,
-                sharding=sharding,
+        # num_loops is a static XLA closure, so with an active loop curriculum we
+        # compile one train/eval step per phase loop count and switch between them
+        # at the persisted absolute switch step (XLA compiles lazily on first use).
+        if lc_spec is not None:
+            r_values: list[Optional[int]] = sorted(
+                {int(lc_spec["start_loops"]), int(lc_spec["end_loops"])}
             )
+        else:
+            r_values = [num_loops]
+        train_steps = {
+            r: _make_train_step(
+                cfg,
+                tx,
+                grad_accum=args.grad_accum,
+                compute_dtype=compute_dtype,
+                remat_core=args.remat_core,
+                deep_supervision=args.deep_supervision,
+                ce_chunk_size=args.ce_chunk_size,
+                num_loops=r,
+                sharding=sharding,
+                opt_sharding_tree=opt_sharding_tree,
+            )
+            for r in r_values
+        }
+        eval_steps = (
+            {
+                r: _make_eval_step(
+                    cfg,
+                    compute_dtype=compute_dtype,
+                    ce_chunk_size=args.ce_chunk_size,
+                    num_loops=r,
+                    sharding=sharding,
+                )
+                for r in r_values
+            }
             if want_eval
-            else None
+            else {}
         )
 
         # --- eval batches (held on device) ---------------------------------------
         eval_batches: list[dict[str, jax.Array]] = []
-        if eval_step is not None:
+        if eval_steps:
             raw: list[tuple[np.ndarray, np.ndarray]] = []
             if getattr(stream, "val_data", None):
                 raw = list(stream.val_data[: args.eval_batches])
@@ -899,6 +987,7 @@ def main(argv: Optional[list[str]] = None) -> int:
                 param_counts=param_counts,
                 canon_table=canon_table,
                 export_pt=False,
+                extra_meta={"loop_curriculum": lc_spec},
             )
             _link_or_copy(tar_path, out_dir / "ckpt_latest_jax.tar")
             _upload(tar_path, "ckpt_latest_jax.tar")
@@ -996,6 +1085,7 @@ def main(argv: Optional[list[str]] = None) -> int:
                     param_counts=param_counts,
                     canon_table=canon_table,
                     export_pt=False,
+                    extra_meta={"loop_curriculum": lc_spec},
                 )
                 _upload(tar_path, "ckpt_stable_end_jax.tar")
                 saved.append(tar_path.name)
@@ -1007,7 +1097,10 @@ def main(argv: Optional[list[str]] = None) -> int:
 
         # --- metrics ---------------------------------------------------------------
         metrics_file = open(out_dir / "metrics.jsonl", "a", buffering=1)
-        flops_per_token = _estimate_flops_per_token(cfg, params, num_loops, args.deep_supervision)
+        # Per-phase FLOPs estimate (MFU depends on the active loop count).
+        flops_per_token = {
+            r: _estimate_flops_per_token(cfg, params, r, args.deep_supervision) for r in r_values
+        }
         peak_tflops = (
             args.peak_tflops_per_chip
             if args.peak_tflops_per_chip > 0
@@ -1017,12 +1110,12 @@ def main(argv: Optional[list[str]] = None) -> int:
         last_val_ppl: Optional[float] = resumed_val_ppl
         best_val_ppl: Optional[float] = resumed_best_val_ppl
 
-        def log_step(step, tokens, loss, final_loss, grad_norm, dt, lr_mult) -> None:
+        def log_step(step, tokens, loss, final_loss, grad_norm, dt, lr_mult, r) -> None:
             nonlocal hbm_peak
             tok_s = tokens_per_step / dt if dt > 0 else 0.0
             mfu = None
             if peak_tflops and dt > 0:
-                mfu = (flops_per_token * tokens_per_step / dt) / (peak_tflops * sharding.n_dev)
+                mfu = (flops_per_token[r] * tokens_per_step / dt) / (peak_tflops * sharding.n_dev)
             hbm = _hbm_used_bytes()
             if hbm is not None:
                 hbm_peak = max(hbm_peak, hbm)
@@ -1042,19 +1135,22 @@ def main(argv: Optional[list[str]] = None) -> int:
                 "hbm_peak_mb": (hbm_peak / 2**20) if hbm_peak else None,
                 "wall_mins": elapsed_mins,
             }
+            if lc_spec is not None:
+                rec["num_loops"] = r
             metrics_file.write(json.dumps(rec) + "\n")
             mfu_s = f"{mfu:.3f}" if mfu is not None else "n/a"
             hbm_s = f"{hbm / 2**30:.2f}GiB" if hbm is not None else "n/a"
+            r_s = f" r={r}" if lc_spec is not None else ""
             print(
                 f"[step {step}/{total_steps}] loss={loss:.4f} final={final_loss:.4f} "
                 f"lr={args.lr * lr_mult:.2e} gn={grad_norm:.3f} tok/s={tok_s:,.0f} "
-                f"step_ms={dt * 1000:.0f} mfu={mfu_s} hbm={hbm_s} "
+                f"step_ms={dt * 1000:.0f} mfu={mfu_s} hbm={hbm_s}{r_s} "
                 f"tokens={tokens:,} elapsed={elapsed_mins:.1f}m",
                 flush=True,
             )
 
-        def run_eval() -> tuple[float, float]:
-            losses = [float(eval_step(params, mb)) for mb in eval_batches]
+        def run_eval(r) -> tuple[float, float]:
+            losses = [float(eval_steps[r](params, mb)) for mb in eval_batches]
             val_loss = sum(losses) / max(1, len(losses))
             return val_loss, math.exp(min(val_loss, 80.0))
 
@@ -1076,6 +1172,11 @@ def main(argv: Optional[list[str]] = None) -> int:
         consecutive_nan_steps = 0
         skipped_nan_steps = 0
         first_step_done = False
+        # Active loop count for the upcoming 1-based step (curriculum-aware).
+        cur_r: Optional[int] = (
+            loop_curriculum_num_loops(lc_spec, start_step + 1) if lc_spec is not None else num_loops
+        )
+        last_r: Optional[int] = cur_r
         while step < total_steps:
             if stop_flag["requested"]:
                 stop_reason = "signal"
@@ -1084,6 +1185,17 @@ def main(argv: Optional[list[str]] = None) -> int:
             if args.max_wall_mins > 0 and elapsed_mins >= args.max_wall_mins:
                 stop_reason = "wall"
                 break
+
+            if lc_spec is not None:
+                new_r = loop_curriculum_num_loops(lc_spec, step + 1)
+                if new_r != cur_r:
+                    print(
+                        f"[train_tpu] loop-curriculum: step {step + 1}/{total_steps}: "
+                        f"r {cur_r} -> {new_r} (xla compiles the new train step on first use)",
+                        flush=True,
+                    )
+                    cur_r = new_r
+            train_step = train_steps[cur_r]
 
             t0 = time.perf_counter()
             mb = fetch_step_batch()
@@ -1131,6 +1243,7 @@ def main(argv: Optional[list[str]] = None) -> int:
             consecutive_nan_steps = 0
             step += 1
             tokens_seen += tokens_per_step
+            last_r = cur_r
 
             should_log = args.log_every > 0 and (
                 step % args.log_every == 0
@@ -1150,10 +1263,10 @@ def main(argv: Optional[list[str]] = None) -> int:
                     args.min_lr_ratio,
                     args.wsd_decay_shape,
                 )
-                log_step(step, tokens_seen, loss, final_loss, grad_norm, dt, lr_mult)
+                log_step(step, tokens_seen, loss, final_loss, grad_norm, dt, lr_mult, last_r)
 
-            if eval_step is not None and step % args.eval_every == 0:
-                val_loss, val_ppl = run_eval()
+            if eval_steps and step % args.eval_every == 0:
+                val_loss, val_ppl = run_eval(last_r)
                 last_val_ppl = val_ppl
                 if best_val_ppl is None or val_ppl < best_val_ppl:
                     best_val_ppl = val_ppl

@@ -519,3 +519,82 @@ def looped_engram_100m_v2c(**overrides: Any) -> ModelConfig:
     return ModelConfig(**kwargs)
 
 
+
+
+# ---------------------------------------------------------------------------
+# Progressive loop curriculum (shared by train.py and jax_pretrain/train_tpu.py)
+# ---------------------------------------------------------------------------
+
+LOOP_CURRICULUM_DEFAULT_START_LOOPS = 2
+LOOP_CURRICULUM_DEFAULT_SWITCH_FRAC = 0.65
+
+
+def resolve_loop_curriculum(
+    cfg: ModelConfig,
+    total_steps: int,
+    *,
+    enabled: Optional[bool] = None,
+    start_loops: int = 0,
+    end_loops: int = 0,
+    switch_frac: float = 0.0,
+    switch_step: int = 0,
+    saved_spec: Optional[dict[str, Any]] = None,
+) -> Optional[dict[str, Any]]:
+    """Resolve the progressive loop curriculum spec (r=start_loops -> r=end_loops).
+
+    Returns None when the curriculum is inactive. ``enabled=None`` means "unset":
+    inherit from ``saved_spec`` when resuming a checkpoint, otherwise off. CLI
+    values left at their unset sentinel (0 / 0.0) fall back to the saved spec,
+    then to the defaults (start=2, end=cfg.default_num_loops, frac=0.65).
+
+    The absolute 1-based ``switch_step`` is persisted inside checkpoints, so
+    resuming across Colab/Kaggle leases -- even with a different --max-tokens --
+    never resets or shifts the loop schedule.
+    """
+    saved = dict(saved_spec or {})
+    if enabled is None:
+        enabled = bool(saved.get("enabled", False))
+    if not enabled or not bool(getattr(cfg, "is_looped", False)):
+        return None
+    start = int(start_loops) or int(saved.get("start_loops", 0)) or LOOP_CURRICULUM_DEFAULT_START_LOOPS
+    end = int(end_loops) or int(saved.get("end_loops", 0)) or int(cfg.default_num_loops)
+    frac = float(switch_frac) or float(saved.get("switch_frac", 0.0)) or LOOP_CURRICULUM_DEFAULT_SWITCH_FRAC
+    abs_switch = int(switch_step) or int(saved.get("switch_step", 0))
+    if abs_switch <= 0:
+        abs_switch = max(1, int(round(int(total_steps) * frac)))
+    if start < 1:
+        raise ValueError(f"loop curriculum start_loops must be >= 1, got {start}")
+    if end < start:
+        raise ValueError(
+            f"loop curriculum end_loops ({end}) must be >= start_loops ({start})"
+        )
+    max_loops = int(getattr(cfg, "max_loops", 0) or 0)
+    if (
+        max_loops > 0
+        and end > max_loops
+        and getattr(cfg, "step_cond_type", "discrete") != "fourier_film"
+    ):
+        raise ValueError(
+            f"loop curriculum end_loops ({end}) exceeds model capacity cfg.max_loops ({max_loops})"
+        )
+    return {
+        "enabled": True,
+        "start_loops": start,
+        "end_loops": end,
+        "switch_frac": frac,
+        "switch_step": abs_switch,
+    }
+
+
+def loop_curriculum_num_loops(spec: Optional[dict[str, Any]], step: int) -> Optional[int]:
+    """Return the loop count for a 1-based training ``step``, or None when inactive.
+
+    Steps ``1..switch_step`` train with ``start_loops``; later steps with
+    ``end_loops``. Pure function of the persisted spec, so train.py and
+    jax_pretrain/train_tpu.py produce identical schedules for the same spec.
+    """
+    if not spec or not spec.get("enabled"):
+        return None
+    if int(step) <= int(spec["switch_step"]):
+        return int(spec["start_loops"])
+    return int(spec["end_loops"])

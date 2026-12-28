@@ -973,6 +973,8 @@ def main() -> None:
             "looped_engram_50m_v15",
             "looped_engram_100m_v2b",
             "looped_engram_100m_v2c",
+            "looped_engram_50m_v4",
+            "looped_engram_100m_v4",
         ],
         help="Model variant to benchmark (default: looped_engram_50m)",
     )

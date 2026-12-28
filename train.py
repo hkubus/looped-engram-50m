@@ -33,10 +33,20 @@ from typing import Any, Optional
 import torch
 import torch.nn as nn
 
-from config import ModelConfig, get_preset_config
+from config import (
+    ModelConfig,
+    get_preset_config,
+    loop_curriculum_num_loops,
+    resolve_loop_curriculum,
+)
 from data import BinShardStream, CUDAStreamPrefetcher, parse_source_weights
 from fp8_utils import apply_fp8_training
-from model import build_model, count_parameters
+from model import (
+    QUAD_C_DET_PROJ_MAX,
+    QUAD_C_DET_PROJ_MIN,
+    build_model,
+    count_parameters,
+)
 from optim import build_optimizer, combined_grad_norms, load_optimizer_state_compat
 from tokenizer_utils import load_qwen_tokenizer
 
@@ -680,8 +690,13 @@ def evaluate_val(
     val_batches: list[tuple[torch.Tensor, torch.Tensor]],
     device: torch.device,
     autocast_ctx,
+    num_loops: Optional[int] = None,
 ) -> tuple[float, float]:
-    """Compute validation cross-entropy loss (final exit) and perplexity."""
+    """Compute validation cross-entropy loss (final exit) and perplexity.
+
+    ``num_loops`` follows the training loop's current curriculum phase so train
+    and eval always measure the same loop count (None = cfg.default_num_loops).
+    """
     if not val_batches:
         print("[eval] warning: val_batches is empty; returning NaN loss/ppl", flush=True)
         return float("nan"), float("nan")
@@ -698,7 +713,7 @@ def evaluate_val(
                 torch.compiler.cudagraph_mark_step_begin()
             with autocast_ctx():
                 if is_looped:
-                    out = model(x, targets=y, deep_supervision="final_only")
+                    out = model(x, targets=y, num_loops=num_loops, deep_supervision="final_only")
                 else:
                     out = model(x, targets=y)
             loss_t = out.final_loss if out.final_loss is not None else out.loss
@@ -904,6 +919,16 @@ def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
         ),
     )
     p.add_argument(
+        "--allow-fp8-ce-with-muon",
+        action="store_true",
+        default=False,
+        help=(
+            "Explicitly allow --fp8-ce on Muon runs. Default: fp8-ce is force-disabled "
+            "on Muon runs because its e5m2 backward grad quantization caused the "
+            "val_loss/grad-norm sawtooth instability on RTX 5090 (#347)."
+        ),
+    )
+    p.add_argument(
         "--deep-supervision",
         type=str,
         default="full",
@@ -949,6 +974,42 @@ def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
     p.add_argument("--backup-url", type=str, default="", help="Optional HTTP PUT base URL to upload checkpoints (e.g. copyparty)")
     p.add_argument("--num-loops", type=int, default=0, help="Override default_num_loops if > 0")
     p.add_argument(
+        "--loop-curriculum",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help=(
+            "Progressive loop curriculum: train with r=--loop-curriculum-start-loops for the "
+            "first --loop-curriculum-switch-frac of steps, then r=--loop-curriculum-end-loops "
+            "(default off for fresh runs; inherited from the checkpoint on resume; "
+            "--no-loop-curriculum force-disables it). The absolute switch step is persisted "
+            "in checkpoints so lease resumes never reset the schedule."
+        ),
+    )
+    p.add_argument(
+        "--loop-curriculum-start-loops",
+        type=int,
+        default=0,
+        help="r during the first curriculum phase (0 = saved value or default 2)",
+    )
+    p.add_argument(
+        "--loop-curriculum-end-loops",
+        type=int,
+        default=0,
+        help="r during the final curriculum phase (0 = saved value or cfg.default_num_loops)",
+    )
+    p.add_argument(
+        "--loop-curriculum-switch-frac",
+        type=float,
+        default=0.0,
+        help="Fraction of total steps after which r switches start->end (0 = saved value or 0.65)",
+    )
+    p.add_argument(
+        "--loop-curriculum-switch-step",
+        type=int,
+        default=0,
+        help="Absolute 1-based step of the r switch (0 = derive from switch-frac; persisted in checkpoints)",
+    )
+    p.add_argument(
         "--no-quad-rbf-head",
         action="store_true",
         help="Disable Signed Hermite-2 Quad-RBF output head (sets use_quad_rbf_head=False)",
@@ -985,6 +1046,69 @@ def _compute_grad_norm(params: list[nn.Parameter], device: torch.device) -> torc
     if not parts:
         return torch.zeros((), dtype=torch.float32, device=device)
     return torch.linalg.vector_norm(torch.stack(parts))
+
+
+def resolve_fp8_ce(
+    args: argparse.Namespace,
+    cfg: ModelConfig,
+    resume_payload: Optional[dict[str, Any]],
+) -> bool:
+    """Resolve the fp8_ce flag: CLI > checkpoint inheritance > config default.
+
+    Returns whether FP8 CE is active and sets ``cfg.fp8_ce`` accordingly.
+    Guardrails:
+      - a ce_backend without FP8-logit support force-disables fp8_ce (previously
+        only warned while leaving the flag set, so metadata claimed FP8 CE was
+        active when it was not);
+      - Muon runs force-disable fp8_ce unless --allow-fp8-ce-with-muon is passed:
+        the e5m2 backward grad quantization in the FP8 CE kernels caused the
+        val_loss/grad-norm sawtooth instability on RTX 5090 (#347).
+    """
+    ckpt_fp8_meta = (resume_payload or {}).get("fp8", {}) if resume_payload is not None else {}
+    ckpt_fp8_ce = bool(ckpt_fp8_meta.get("fp8_ce", False))
+    if args.no_fp8_ce:
+        enabled = False
+    elif args.fp8_ce:
+        enabled = True
+    elif resume_payload is not None and ckpt_fp8_ce:
+        enabled = True
+        print(
+            f"[fp8-ce] resuming checkpoint with fp8_ce=True (from fp8_meta); "
+            f"use --no-fp8-ce to disable for cooldown",
+            flush=True,
+        )
+    else:
+        enabled = bool(getattr(cfg, "fp8_ce", False))
+    if enabled:
+        ce_backend = str(getattr(cfg, "ce_backend", "auto")).lower()
+        if ce_backend not in ("auto", "triton", "cce", "cce_torch_compile"):
+            print(
+                f"[fp8-ce] warning: ce_backend={ce_backend!r} does not support FP8 "
+                f"logits; fp8_ce force-disabled (was previously only warned about).",
+                flush=True,
+            )
+            enabled = False
+        elif str(getattr(args, "optimizer", "adamw")).lower() == "muon" and not bool(
+            getattr(args, "allow_fp8_ce_with_muon", False)
+        ):
+            print(
+                f"[fp8-ce] WARNING: --fp8-ce is disabled by default on Muon runs: the e5m2 "
+                f"backward grad quantization caused the val_loss/gn sawtooth instability "
+                f"on RTX 5090 (#347). Pass --allow-fp8-ce-with-muon to override, or "
+                f"--no-fp8-ce to silence this message.",
+                flush=True,
+            )
+            enabled = False
+        else:
+            print(
+                f"[fp8-ce] WARNING: e5m2 backward grad quantization is active. "
+                f"This was the root cause of val_loss/gn sawtooth instability "
+                f"on RTX 5090 (#347). Use --no-fp8-ce if you see oscillating "
+                f"grad norms or val_loss.",
+                flush=True,
+            )
+    cfg.fp8_ce = bool(enabled)
+    return bool(enabled)
 
 
 def train(args: argparse.Namespace) -> dict:
@@ -1091,42 +1215,9 @@ def train(args: argparse.Namespace) -> dict:
     # Detect FP8 checkpoint metadata for cooldown transition handling.
     ckpt_fp8_meta = (resume_payload or {}).get("fp8", {}) if resume_payload is not None else {}
     ckpt_had_fp8 = bool(ckpt_fp8_meta.get("enabled", False))
-    ckpt_fp8_ce = bool(ckpt_fp8_meta.get("fp8_ce", False))
 
-    # Pass 3: fp8_ce flag resolution. CLI --fp8-ce enables; --no-fp8-ce disables
-    # (for cooldown); otherwise inherit from checkpoint fp8_meta if present.
-    if args.no_fp8_ce:
-        fp8_ce_enabled = False
-        cfg.fp8_ce = False
-    elif args.fp8_ce:
-        fp8_ce_enabled = True
-        cfg.fp8_ce = True
-    elif resume_payload is not None and ckpt_fp8_ce:
-        fp8_ce_enabled = True
-        cfg.fp8_ce = True
-        print(
-            f"[fp8-ce] resuming checkpoint with fp8_ce=True (from fp8_meta); "
-            f"use --no-fp8-ce to disable for cooldown",
-            flush=True,
-        )
-    else:
-        fp8_ce_enabled = bool(getattr(cfg, "fp8_ce", False))
-    if fp8_ce_enabled:
-        ce_backend = str(getattr(cfg, "ce_backend", "auto")).lower()
-        if ce_backend not in ("auto", "triton", "cce", "cce_torch_compile"):
-            print(
-                f"[fp8-ce] warning: ce_backend={ce_backend!r} does not support FP8 "
-                f"logits; --fp8-ce recorded in metadata but not active.",
-                flush=True,
-            )
-        else:
-            print(
-                f"[fp8-ce] WARNING: e5m2 backward grad quantization is active. "
-                f"This was the root cause of val_loss/gn sawtooth instability "
-                f"on RTX 5090 (#347). Use --no-fp8-ce if you see oscillating "
-                f"grad norms or val_loss.",
-                flush=True,
-            )
+    # Pass 3: fp8_ce flag resolution with safety guardrails (see resolve_fp8_ce).
+    fp8_ce_enabled = resolve_fp8_ce(args, cfg, resume_payload)
 
     # Pass 3: warn on FP8 checkpoint -> non-FP8 run (cooldown transition).
     # The state dict from an FP8 checkpoint has Float8Linear keys which won't match
@@ -1155,6 +1246,21 @@ def train(args: argparse.Namespace) -> dict:
 
     if resume_payload is not None:
         model.load_state_dict(dict(resume_payload["model_state_dict"]), strict=True)
+        # Quad-RBF guardrail: legacy Stage 1 checkpoints may carry an out-of-range
+        # raw quad_c_det (drifted 0.05 -> 3.90 with no WD). The forward read clamps
+        # it to [0, 1] and the post-step projection pulls the raw value back into
+        # the gradient-live open interval, so loading stays clean and unchanged.
+        raw_qcd = getattr(unwrap_model(model), "quad_c_det", None)
+        if raw_qcd is not None:
+            raw_val = float(raw_qcd.detach().float().cpu())
+            if raw_val < 0.0 or raw_val > 1.0:
+                print(
+                    f"[quad-c_det] warning: resumed raw value {raw_val:.4f} is outside [0, 1]; "
+                    f"the forward read clamps it to {min(max(raw_val, 0.0), 1.0):.4f} and the "
+                    f"post-step projection pulls the raw parameter into "
+                    f"({QUAD_C_DET_PROJ_MIN}, {QUAD_C_DET_PROJ_MAX}).",
+                    flush=True,
+                )
     # Decouple runtime --cudagraphs dropout override from saved checkpoint config provenance.
     if args.cudagraphs and getattr(model, "engram_table", None) is not None:
         if model.engram_table.dropout.p > 0.0:
@@ -1283,6 +1389,29 @@ def train(args: argparse.Namespace) -> dict:
     decay_steps = int(total_steps * args.decay_frac)
     decay_start = max(warmup_steps, total_steps - decay_steps)
 
+    # Progressive loop curriculum (r=start -> r=end). The resolved spec -- including
+    # the absolute switch step -- is persisted in every checkpoint, so resuming
+    # across leases (even with a different --max-tokens) never resets the schedule.
+    saved_lc_spec = (resume_payload or {}).get("loop_curriculum") if resume_payload is not None else None
+    lc_spec = resolve_loop_curriculum(
+        cfg,
+        total_steps,
+        enabled=getattr(args, "loop_curriculum", None),
+        start_loops=int(getattr(args, "loop_curriculum_start_loops", 0) or 0),
+        end_loops=int(getattr(args, "loop_curriculum_end_loops", 0) or 0),
+        switch_frac=float(getattr(args, "loop_curriculum_switch_frac", 0.0) or 0.0),
+        switch_step=int(getattr(args, "loop_curriculum_switch_step", 0) or 0),
+        saved_spec=saved_lc_spec,
+    )
+    if lc_spec is not None:
+        print(
+            f"[loop-curriculum] enabled: r={lc_spec['start_loops']} for steps "
+            f"1..{lc_spec['switch_step']} then r={lc_spec['end_loops']} for steps "
+            f"{lc_spec['switch_step'] + 1}..{total_steps} "
+            f"(switch_frac={lc_spec['switch_frac']})",
+            flush=True,
+        )
+
     if args.synthetic:
         train_stream = SyntheticTokenStream(
             vocab_size=cfg.vocab_size,
@@ -1396,8 +1525,16 @@ def train(args: argparse.Namespace) -> dict:
             "enabled": bool(args.fp8),
             "recipe": fp8_recipe,
             "fp8_ce": fp8_ce_enabled,
-        }
+        },
+        # Persisted so lease resumes inherit the exact loop schedule (absolute
+        # switch step included) even when --max-tokens changes between leases.
+        "loop_curriculum": lc_spec,
     }
+
+    prev_step_num_loops = loop_curriculum_num_loops(lc_spec, start_step)
+    # Unwrapped handle for the post-step quad_c_det projection (compile wrappers
+    # are stripped; the parameter tensor is shared with the compiled graph).
+    raw_train_model = unwrap_model(model)
 
     try:
         for step in range(start_step + 1, total_steps + 1):
@@ -1434,6 +1571,21 @@ def train(args: argparse.Namespace) -> dict:
                 base = float(group.get("base_lr", args.lr))
                 group["lr"] = base * lr_mult
 
+            # Progressive loop curriculum: resolve this step's loop count from the
+            # persisted spec (pure function of the 1-based step, so resumes are
+            # exact). None means "use cfg.default_num_loops".
+            step_num_loops = loop_curriculum_num_loops(lc_spec, step)
+            cur_num_loops = (
+                int(step_num_loops) if step_num_loops is not None else int(cfg.default_num_loops)
+            )
+            if lc_spec is not None and step_num_loops != prev_step_num_loops:
+                print(
+                    f"[loop-curriculum] step {step}/{total_steps}: r "
+                    f"{prev_step_num_loops} -> {step_num_loops}",
+                    flush=True,
+                )
+            prev_step_num_loops = step_num_loops
+
             if cg_runner is not None:
                 cg_runner.ensure_static_grads()
                 optimizer.zero_grad(set_to_none=False)
@@ -1448,7 +1600,7 @@ def train(args: argparse.Namespace) -> dict:
                 if cfg.is_looped:
                     global_micro = (step - 1) * args.grad_accum + micro_idx
                     r_min_sup = max(0, int(getattr(cfg, "r_min_sup", 0)))
-                    n_aux_choices = cfg.default_num_loops - 1 - r_min_sup
+                    n_aux_choices = cur_num_loops - 1 - r_min_sup
                     if args.deep_supervision == "stochastic" and n_aux_choices > 0:
                         if global_micro % 4 == 0:
                             aux_exit = r_min_sup + ((global_micro // 4) % n_aux_choices)
@@ -1461,7 +1613,8 @@ def train(args: argparse.Namespace) -> dict:
 
                 if cg_runner is not None:
                     loss_det, final_det = cg_runner.run_micro_step(
-                        x, y, aux_exit=aux_exit, loss_scale_val=inv_grad_accum
+                        x, y, aux_exit=aux_exit, loss_scale_val=inv_grad_accum,
+                        num_loops=step_num_loops,
                     )
                     accum_loss.add_(loss_det, alpha=inv_grad_accum)
                     accum_final_loss.add_(final_det, alpha=inv_grad_accum)
@@ -1475,6 +1628,7 @@ def train(args: argparse.Namespace) -> dict:
                         out = model(
                             x,
                             targets=y,
+                            num_loops=step_num_loops,
                             deep_supervision=args.deep_supervision,
                             aux_exit=aux_exit,
                         )
@@ -1671,6 +1825,13 @@ def train(args: argparse.Namespace) -> dict:
                     # drift) without reading the flag back to the host.
                     _optimizer_step()
 
+            # Quad-RBF guardrail: project the raw quad_c_det parameter back into
+            # the gradient-live open interval after every optimizer step (device-
+            # side, no host sync). Keeps legacy out-of-range raw values recovering
+            # instead of pinning at a zero-gradient clamp boundary.
+            if getattr(raw_train_model, "quad_c_det", None) is not None:
+                raw_train_model.project_quad_c_det_()
+
             tokens_seen += tokens_per_step
             tokens_since_log += tokens_per_step
 
@@ -1739,15 +1900,18 @@ def train(args: argparse.Namespace) -> dict:
                     record["engram_grad_norm"] = round(cached_engram_grad_norm, 4)
                 if step_skipped:
                     record["step_skipped"] = True
+                if lc_spec is not None:
+                    record["num_loops"] = cur_num_loops
                 gn_str = ""
                 if cached_grad_norm is not None:
                     gn_str += f" | gn {cached_grad_norm:.3f}"
                 if cached_engram_grad_norm is not None:
                     gn_str += f" | eng_gn {cached_engram_grad_norm:.3f}"
+                r_str = f" | r {cur_num_loops}" if lc_spec is not None else ""
                 print(
                     f"step {step:6d}/{total_steps} | tok {tokens_seen:11,d} | "
                     f"loss {loss_val:.4f} (final {final_loss_val:.4f}) | "
-                    f"lr {cur_lr:.2e}{gn_str} | {tok_s:,.0f} tok/s",
+                    f"lr {cur_lr:.2e}{gn_str}{r_str} | {tok_s:,.0f} tok/s",
                     flush=True,
                 )
                 with metrics_path.open("a", encoding="utf-8") as f:
@@ -1756,7 +1920,9 @@ def train(args: argparse.Namespace) -> dict:
                 tokens_since_log = 0
 
             if (args.eval_every > 0 and step % args.eval_every == 0) or step == total_steps:
-                val_loss, val_ppl = evaluate_val(model, val_batches, device, autocast_ctx)
+                val_loss, val_ppl = evaluate_val(
+                    model, val_batches, device, autocast_ctx, num_loops=step_num_loops
+                )
                 last_val_ppl = val_ppl
                 print(
                     f"[eval] step {step:6d} | tok {tokens_seen:11,d} | "
