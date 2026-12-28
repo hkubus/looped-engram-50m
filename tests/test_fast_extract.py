@@ -738,7 +738,7 @@ def test_train_kd_online_vs_offline_end_to_end_step_parity(tmp_path: Path) -> No
         "--grad-accum", "2",
         "--max-steps", "2",
         "--top-k", str(top_k),
-        "--temperature", "2.0",
+        "--temperature", "1.0",
         "--alpha", "0.7",
         "--min-loops", "2",
         "--max-loops", "2",

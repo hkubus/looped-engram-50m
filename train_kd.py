@@ -1568,6 +1568,25 @@ def train_kd(
                     flush=True,
                 )
                 offline_use_logz = False
+        # P1 fix: when shards have has_logz=False (no logZ stored), the top-k
+        # logprobs are only valid at T=1.0. Using T!=1.0 would silently produce
+        # wrong KD targets. Clamp to 1.0 with a loud warning instead of silently
+        # falling back to top-k renorm at the wrong temperature.
+        if not offline_has_logz and float(args.temperature) != 1.0:
+            print(
+                f"[kd] WARNING: offline shards have has_logz=False (FLAG_HAS_LOGZ not set), "
+                f"so top-k logprobs are only valid at T=1.0. "
+                f"Clamping --temperature {args.temperature} -> 1.0. "
+                f"Re-extract shards with logZ if you need T!=1.0.",
+                flush=True,
+            )
+            warnings.warn(
+                f"Offline shards have has_logz=False; clamping temperature "
+                f"{args.temperature} -> 1.0 (top-k logprobs only valid at T=1.0).",
+                UserWarning,
+                stacklevel=2,
+            )
+            args.temperature = 1.0
         train_stream: Any = offline_stream
         val_batches = []
         if args.data_path:

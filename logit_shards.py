@@ -1361,9 +1361,20 @@ class OfflineLogitShardDataset:
                         saved_pos_to_new_pos[saved_pos] = len(new_order)
                         new_order.append(name_to_idx[name])
                 saved_set = set(saved_names)
-                for i, p in enumerate(self.shard_paths):
-                    if p.name not in saved_set:
-                        new_order.append(i)
+                # Collect unseen shards (new wave-2 shards not in saved order)
+                unseen_indices = [
+                    i for i, p in enumerate(self.shard_paths)
+                    if p.name not in saved_set
+                ]
+                # P0 fix: when shuffle_shards=True, deterministically shuffle
+                # unseen shards so the WSD cooldown doesn't get pure sorted-order
+                # (e.g. all fineweb_edu) data. Uses seed + epoch + 1000 to be
+                # deterministic across resumes but different from the initial
+                # shuffle (seed + epoch).
+                if self.shuffle_shards and len(unseen_indices) > 1:
+                    rng = random.Random(self.seed + self._epoch + 1000)
+                    rng.shuffle(unseen_indices)
+                new_order.extend(unseen_indices)
 
                 if not new_order:
                     # No saved shards match current shards at all: fresh start

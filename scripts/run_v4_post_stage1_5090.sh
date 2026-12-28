@@ -36,9 +36,9 @@ cd "$REPO_ROOT"
 PYTHON="${PYTHON:-python3}"
 VARIANT="${VARIANT:-looped_engram_50m_v4}"
 WORK_ROOT="${WORK_ROOT:-/workspace/le50m/runs/v4_post}"
-STAGE1_DIR="${STAGE1_DIR:-/workspace/le50m/runs/stage1}"
+STAGE1_DIR="${STAGE1_DIR:-/workspace/le50m/runs/v4_stage1}"
 STAGE1_DONE_MARKER="${STAGE1_DONE_MARKER:-$STAGE1_DIR/STAGE1_DONE}"
-STAGE1_CKPT="${STAGE1_CKPT:-$STAGE1_DIR/ckpt_final.pt}"
+STAGE1_CKPT="${STAGE1_CKPT:-$STAGE1_DIR/phase1/ckpt_final.pt}"
 CT131_BACKUP_DIR="${CT131_BACKUP_DIR:-/data/le50m/kairo50m_v4_stage1}"
 STAGE1_SHARDS_DIR="${STAGE1_SHARDS_DIR:-/workspace/le50m/data/shards}"
 
@@ -48,7 +48,7 @@ HF_REPO="${HF_REPO:-hkubus/kairo-dataset}"
 MANIFEST_URL="${MANIFEST_URL:-$LOGITS_BASE_URL/manifest.json}"
 
 DISK_SAFETY_GB="${DISK_SAFETY_GB:-15}"
-WAVE_BYTE_BUDGET="${WAVE_BYTE_BUDGET:-38000000000}"
+WAVE_BYTE_BUDGET="${WAVE_BYTE_BUDGET:-40000000000}"
 NUM_WAVES="${NUM_WAVES:-2}"
 
 # Stage 2 KD hyperparameters
@@ -93,9 +93,11 @@ STAGE2_ONLY=0
 PROBE=0
 PROBE_STEPS="${PROBE_STEPS:-30}"
 STAGES="${STAGES:-kd,sft,grpo}"  # comma-separated: kd, sft, grpo
-BACKUP_TO_CT131="${BACKUP_TO_CT131:-0}"  # set to 1 to backup KD ckpt to CT131 after stage 2
+BACKUP_TO_CT131="${BACKUP_TO_CT131:-0}"  # set to 1 to print pull command for CT131
+BACKUP_UPLOAD_URL="${BACKUP_UPLOAD_URL:-}"  # optional HTTP PUT endpoint for backup
 CT131_HOST="${CT131_HOST:-ct131}"
 CT131_BACKUP_TARGET="${CT131_BACKUP_TARGET:-/data/le50m/kairo50m_v4_stage2_kd}"
+DELETE_STAGE1_SHARDS=0
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
@@ -107,6 +109,7 @@ while [[ $# -gt 0 ]]; do
     --stage2-only) STAGE2_ONLY=1; SKIP_STAGE3=1; SKIP_STAGE4=1; shift;;
     --stages) STAGES="$2"; shift 2;;
     --backup-to-ct131) BACKUP_TO_CT131=1; shift;;
+    --delete-stage1-shards) DELETE_STAGE1_SHARDS=1; shift;;
     --probe) PROBE=1; shift;;
     --probe-steps) PROBE_STEPS="$2"; shift 2;;
     *) echo "unknown arg: $1" >&2; exit 2;;
@@ -180,13 +183,19 @@ preflight() {
     fi
     log "Stage 1 checkpoint found: $STAGE1_CKPT ($(du -h "$STAGE1_CKPT" | awk '{print $1}'))"
 
-    # Remind about CT131 backup before allowing Stage 1 shard deletion
+    # Stage 1 shard deletion: only if explicitly requested via --delete-stage1-shards
     if [[ -d "$STAGE1_SHARDS_DIR" ]] && [[ -n "$(ls -A "$STAGE1_SHARDS_DIR" 2>/dev/null)" ]]; then
-      warn "Stage 1 .bin shards still present in $STAGE1_SHARDS_DIR"
-      warn "Verify CT131 backup at $CT131_BACKUP_DIR before deleting them:"
-      warn "  ssh ct131 'ls -la $CT131_BACKUP_DIR/'"
-      if [[ "$DRY_RUN" == "0" ]]; then
-        read -r -p "Press Enter to continue (Ctrl-C to abort and verify backup first) ... "
+      if [[ "$DELETE_STAGE1_SHARDS" == "1" ]]; then
+        warn "Stage 1 .bin shards present in $STAGE1_SHARDS_DIR and --delete-stage1-shards was passed."
+        warn "Verify CT131 backup at $CT131_BACKUP_DIR before proceeding:"
+        warn "  ssh ct131 'ls -la $CT131_BACKUP_DIR/'"
+        if [[ -t 0 ]] && [[ "$DRY_RUN" == "0" ]]; then
+          read -r -p "Press Enter to delete Stage 1 shards (Ctrl-C to abort) ... "
+        else
+          warn "non-interactive or dry-run: skipping stage 1 shard deletion prompt"
+        fi
+      else
+        log "Stage 1 .bin shards present in $STAGE1_SHARDS_DIR (pass --delete-stage1-shards to remove after backup verification)"
       fi
     fi
   else
@@ -211,6 +220,9 @@ preflight() {
     log "Stage 3 SFT checkpoint found: $stage3_ckpt"
   fi
 
+  # Ensure WORK_ROOT exists before checking disk space
+  mkdir -p "$WORK_ROOT"
+
   local free_gb
   free_gb=$(check_disk_free_gb "$WORK_ROOT")
   log "disk free at $WORK_ROOT: ${free_gb} GB"
@@ -224,9 +236,11 @@ fetch_manifest() {
   local manifest_path="$LOGITS_DIR/manifest.json"
   mkdir -p "$LOGITS_DIR"
   if [[ ! -f "$manifest_path" ]]; then
-    log "fetching manifest from $MANIFEST_URL"
+    log "fetching manifest from $MANIFEST_URL" >&2
     if [[ "$DRY_RUN" == "1" ]]; then
-      log "[dry-run] would fetch: curl -o $manifest_path $MANIFEST_URL"
+      log "[dry-run] would fetch: curl -o $manifest_path $MANIFEST_URL" >&2
+      # In dry-run with no local manifest, print a placeholder path to stdout
+      echo "$manifest_path"
       return 0
     fi
     curl -fsSL -o "$manifest_path" "$MANIFEST_URL" || \
@@ -240,6 +254,14 @@ split_waves() {
   local waves_dir="$WORK_ROOT/waves"
   mkdir -p "$waves_dir"
   log "splitting manifest into $NUM_WAVES waves (budget: $((WAVE_BYTE_BUDGET / 1000000000)) GB/wave)"
+
+  # In dry-run mode with no local manifest, skip the actual split
+  if [[ "$DRY_RUN" == "1" ]] && [[ ! -f "$manifest_path" ]]; then
+    log "[dry-run] manifest not found at $manifest_path, skipping wave split"
+    log "[dry-run] would fetch manifest from $MANIFEST_URL and split into $NUM_WAVES waves"
+    return 0
+  fi
+
   # Always run the splitter (it's read-only on the manifest, just writes wave files)
   # In dry-run mode we write to a temp dir to avoid polluting WORK_ROOT
   local actual_waves_dir="$waves_dir"
@@ -274,6 +296,35 @@ run_stage2_kd() {
   local waves_dir="$WORK_ROOT/waves"
   local total_waves=$NUM_WAVES
 
+  # Pre-compute all wave step counts to fix 1-step wraparound (P1#8).
+  # w0_steps + w1_steps may differ from full_total_steps by 1 due to
+  # integer division. We use the actual sum for the final wave's --max-steps.
+  local tokens_per_step=$((KD_BATCH_SIZE * KD_GRAD_ACCUM * KD_SEQ_LEN))
+  local full_total_steps=$((KD_MAX_TOKENS / tokens_per_step))
+  local -a wave_steps_arr=()
+  local sum_wave_steps=0
+  for ((w = 0; w < total_waves; w++)); do
+    local wf="$waves_dir/wave_${w}.txt"
+    local wtokens=0
+    if [[ -f "$waves_dir/wave_meta.json" ]] && [[ -f "$wf" ]]; then
+      wtokens=$("$PYTHON" -c "import json; meta=json.load(open('$waves_dir/wave_meta.json')); print(meta['waves'][$w]['total_tokens'])" 2>/dev/null || echo 0)
+    fi
+    if [[ "$wtokens" == "0" ]] && [[ -f "$wf" ]]; then
+      local sc=$(wc -l < "$wf")
+      wtokens=$((sc * 99950592))
+    fi
+    local wsteps=$((wtokens / tokens_per_step))
+    wave_steps_arr+=("$wsteps")
+    sum_wave_steps=$((sum_wave_steps + wsteps))
+  done
+  # Use the actual sum of wave steps as the effective total for the last wave.
+  # Keep full_total_steps for --lr-total-steps (LR schedule horizon).
+  local effective_total_steps=$sum_wave_steps
+  if [[ "$effective_total_steps" == "0" ]]; then
+    effective_total_steps=$full_total_steps
+  fi
+  log "wave steps: ${wave_steps_arr[*]} (sum=$sum_wave_steps, full_total=$full_total_steps, effective_total=$effective_total_steps)"
+
   for ((w = 0; w < total_waves; w++)); do
     local wave_file="$waves_dir/wave_${w}.txt"
     if [[ ! -f "$wave_file" ]]; then
@@ -286,12 +337,22 @@ run_stage2_kd() {
 
     log "--- wave $w/$((total_waves - 1)) ---"
 
-    # Check disk before downloading
+    # Check disk before downloading: need free_gb >= wave_gb + DISK_SAFETY_GB
     local free_gb
     free_gb=$(check_disk_free_gb "$LOGITS_DIR")
-    log "disk free before wave $w download: ${free_gb} GB"
-    if [[ "$free_gb" -lt "$DISK_SAFETY_GB" ]] && [[ "$DRY_RUN" == "0" ]]; then
-      die "disk free (${free_gb} GB) below safety threshold (${DISK_SAFETY_GB} GB) before wave $w"
+    # Compute wave size in GB from wave_meta.json
+    local wave_gb=0
+    if [[ -f "$waves_dir/wave_meta.json" ]]; then
+      wave_gb=$("$PYTHON" -c "import json; meta=json.load(open('$waves_dir/wave_meta.json')); print(int(meta['waves'][$w]['total_compressed_bytes'] / 1e9) + 1)")
+    else
+      # Fallback: estimate from shard count (~3 GB each)
+      local shard_count=$(wc -l < "$wave_file")
+      wave_gb=$((shard_count * 3))
+    fi
+    local required_gb=$((wave_gb + DISK_SAFETY_GB))
+    log "disk free before wave $w download: ${free_gb} GB (need ${required_gb} GB = ${wave_gb} GB wave + ${DISK_SAFETY_GB} GB safety)"
+    if [[ "$free_gb" -lt "$required_gb" ]] && [[ "$DRY_RUN" == "0" ]]; then
+      die "disk free (${free_gb} GB) below required (${required_gb} GB = ${wave_gb} GB wave + ${DISK_SAFETY_GB} GB safety) before wave $w"
     fi
 
     # Download wave shards into a wave-specific subdirectory
@@ -343,22 +404,11 @@ PYEOF
     fi
 
     # Compute step counts for proper WSD LR schedule across waves
-    local tokens_per_step=$((KD_BATCH_SIZE * KD_GRAD_ACCUM * KD_SEQ_LEN))
-    local full_total_steps=$((KD_MAX_TOKENS / tokens_per_step))
+    # (pre-computed before the loop to fix 1-step wraparound)
+    local wave_steps=${wave_steps_arr[$w]}
+    local wave_tokens=$((wave_steps * tokens_per_step))
 
-    # Read wave token count from wave_meta.json
-    local wave_tokens wave_steps
-    if [[ -f "$waves_dir/wave_meta.json" ]]; then
-      wave_tokens=$("$PYTHON" -c "import json; meta=json.load(open('$waves_dir/wave_meta.json')); print(meta['waves'][$w]['total_tokens'])")
-      wave_steps=$((wave_tokens / tokens_per_step))
-    else
-      # Fallback: estimate from shard count (each shard ~100M tokens)
-      local shard_count=$(wc -l < "$wave_file")
-      wave_tokens=$((shard_count * 99950592))
-      wave_steps=$((wave_tokens / tokens_per_step))
-    fi
-
-    log "wave $w: $wave_tokens tokens = $wave_steps steps (full run: $full_total_steps steps)"
+    log "wave $w: $wave_tokens tokens = $wave_steps steps (effective total: $effective_total_steps steps)"
 
     # Build the KD command for this wave
     # Key insight: --max-steps controls how many steps THIS wave runs.
@@ -409,7 +459,13 @@ PYEOF
       fi
       # Do NOT pass --student-ckpt: we must resume from the KD checkpoint,
       # not silently restart from Stage 1 if resume fails.
-      kd_args+=(--max-steps "$full_total_steps" --lr-total-steps "$full_total_steps")
+      # Use effective_total_steps (sum of all wave steps) for --max-steps
+      # to avoid 1-step wraparound. Keep full_total_steps for --lr-total-steps.
+      if [[ "$w" -eq $((total_waves - 1)) ]]; then
+        kd_args+=(--max-steps "$effective_total_steps" --lr-total-steps "$full_total_steps")
+      else
+        kd_args+=(--max-steps "$effective_total_steps" --lr-total-steps "$full_total_steps")
+      fi
       log "wave $w resumes from $kd_dir/ckpt_latest.pt (step/LR/optimizer preserved)"
     fi
 
@@ -420,12 +476,27 @@ PYEOF
 
     run "$PYTHON" train_kd.py "${kd_args[@]}"
 
+    # P0 fix: probe mode returns immediately after wave 0.
+    # Do NOT delete wave 0 shards, do NOT download/run wave 1, do NOT write STAGE2_DONE.
+    if [[ "$PROBE" == "1" ]] && [[ "$w" == "0" ]]; then
+      log "probe complete: $PROBE_STEPS steps ran on wave 0. wave 0 shards preserved, wave 1 not started, STAGE2_DONE not written."
+      log "inspect metrics at $kd_dir/metrics_kd.jsonl then re-run without --probe for the full run."
+      return 0
+    fi
+
     # After each wave, verify checkpoint exists
     if [[ "$DRY_RUN" == "0" ]]; then
       if [[ ! -f "$kd_dir/ckpt_latest.pt" ]]; then
         die "wave $w completed but $kd_dir/ckpt_latest.pt not found"
       fi
       log "wave $w checkpoint verified: $kd_dir/ckpt_latest.pt"
+
+      # P1 fix: rename wave-0 ckpt_final.pt to ckpt_wave0_final.pt so a
+      # wave-1 crash never leaves a misleading ckpt_final.pt from wave 0.
+      if [[ "$w" -eq 0 ]] && [[ -f "$kd_dir/ckpt_final.pt" ]]; then
+        mv "$kd_dir/ckpt_final.pt" "$kd_dir/ckpt_wave0_final.pt"
+        log "renamed wave 0 ckpt_final.pt -> ckpt_wave0_final.pt"
+      fi
 
       # Delete wave shards after checkpoint verification (except last wave)
       if [[ "$w" -lt $((total_waves - 1)) ]]; then
@@ -559,34 +630,52 @@ run_evals() {
 }
 
 # ----------------------------- backup to ct131 -----------------------------
+# NOTE: Vast.ai instances cannot SSH to CT131 (LAN unreachable). This function
+# prints a pull command for CT124/CT131 to run FROM their side, or optionally
+# uploads via HTTP PUT if BACKUP_UPLOAD_URL is set.
 backup_to_ct131() {
   local src_dir="$1"
   local stage_name="$2"
   local target_dir="$CT131_BACKUP_TARGET/$stage_name"
 
-  log "=== backing up $stage_name to ct131:$target_dir ==="
+  log "=== backup $stage_name -> ct131:$target_dir ==="
 
-  if [[ "$DRY_RUN" == "1" ]]; then
-    log "[dry-run] would run: rsync -avz --progress $src_dir/ $CT131_HOST:$target_dir/"
+  if [[ -n "$BACKUP_UPLOAD_URL" ]]; then
+    # HTTP PUT upload path (if provided)
+    log "uploading via HTTP PUT to $BACKUP_UPLOAD_URL/$stage_name/"
+    if [[ "$DRY_RUN" == "1" ]]; then
+      log "[dry-run] would run: curl -X PUT --data-binary @file $BACKUP_UPLOAD_URL/$stage_name/ckpt_final.pt"
+      return 0
+    fi
+    for f in "$src_dir"/ckpt_*.pt; do
+      [[ -f "$f" ]] || continue
+      local fname=$(basename "$f")
+      log "  uploading $fname ..."
+      curl -fsSL -X PUT --data-binary "@$f" \
+        "$BACKUP_UPLOAD_URL/$stage_name/$fname" || \
+        warn "failed to upload $fname (continuing)"
+    done
+    log "http upload complete"
     return 0
   fi
 
-  if ! command -v rsync &>/dev/null; then
-    die "rsync not found. install it or set BACKUP_TO_CT131=0"
+  # Default: print pull command for CT124/CT131 to run from their side
+  cat <<EOF
+
+>>> BACKUP REQUIRED: run this FROM ct124 or ct131 (vast.ai cannot push to ct131):
+
+  ssh ct131 'mkdir -p $target_dir'
+  rsync -avz --progress root@ssh5.vast.ai:/workspace/le50m/runs/v4_post/$stage_name/ ct131:$target_dir/
+
+  (replace root@ssh5.vast.ai with the actual vast.ai SSH endpoint, port 36464)
+
+>>> Or from ct124:
+  rsync -avz --progress -e 'ssh -p 36464' root@ssh5.vast.ai:/workspace/le50m/runs/v4_post/$stage_name/ $target_dir/
+
+EOF
+  if [[ "$DRY_RUN" == "0" ]]; then
+    warn "backup not automated: vast.ai cannot reach ct131. run the pull command above before destroying the instance."
   fi
-
-  # Create target dir on CT131
-  ssh "$CT131_HOST" "mkdir -p $target_dir" || die "failed to create $target_dir on $CT131_HOST"
-
-  # Sync checkpoints
-  rsync -avz --progress "$src_dir/" "$CT131_HOST:$target_dir/" || \
-    die "rsync failed for $stage_name"
-
-  # Verify checkpoint exists on CT131
-  ssh "$CT131_HOST" "ls -la $target_dir/ckpt_final.pt" || \
-    die "ckpt_final.pt not found on CT131 after backup"
-
-  log "backup verified: $CT131_HOST:$target_dir/ckpt_final.pt"
 }
 
 # ----------------------------- main -----------------------------
