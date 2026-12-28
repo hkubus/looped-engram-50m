@@ -1196,7 +1196,7 @@ def main(argv: Optional[list[str]] = None) -> int:
     finally:
         if uploader is not None:
             try:
-                ok = uploader.wait_all(timeout=600)
+                ok = uploader.wait_all(timeout=max(600, args.backup_timeout + 60))
                 print(f"[train_tpu] checkpoint uploads finished ok={ok}", flush=True)
             except Exception as exc:
                 print(
