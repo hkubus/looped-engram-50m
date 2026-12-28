@@ -39,6 +39,7 @@ import shutil
 import struct
 import subprocess
 import threading
+import warnings
 from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -1341,6 +1342,13 @@ class OfflineLogitShardDataset:
         if was_prefetching:
             self._stop_prefetch()
         with self._lock:
+            if isinstance(state, dict) and state.get("shard_stream") == "interleaved":
+                raise ValueError(
+                    "Checkpoint data_state uses K-way interleaved shard streaming "
+                    "(InterleavedLogitShardStream); resume with --interleave-shards K (K>1) "
+                    "so the interleaved stream class loads it. Refusing to misparse it as a "
+                    "legacy single-shard cursor."
+                )
             self._epoch = int(state.get("epoch", 0))
             saved_order = state.get("order")
             saved_names = state.get("shard_names")
@@ -1437,6 +1445,978 @@ class OfflineLogitShardDataset:
             pool.shutdown(wait=False, cancel_futures=True)
 
     def __enter__(self) -> "OfflineLogitShardDataset":
+        return self
+
+    def __exit__(self, *exc_info: Any) -> None:
+        self.close()
+
+
+# ---------------------------------------------------------------------------
+# K-way multi-shard interleaved streaming (Stage 2 KD domain mixing)
+# ---------------------------------------------------------------------------
+
+INTERLEAVED_STATE_STREAM = "interleaved"
+INTERLEAVED_STATE_VERSION = 1
+DEFAULT_INTERLEAVE_SHARDS = 4
+MAX_INTERLEAVE_SHARDS = 64
+DEFAULT_CHUNK_TARGET_BYTES = 2 << 20
+
+
+def _probe_manifest_logz_temperature(logits_dir: str | Path) -> Optional[float]:
+    manifest_dir = Path(logits_dir)
+    manifest_dir = manifest_dir if manifest_dir.is_dir() else manifest_dir.parent
+    manifest_path = manifest_dir / "manifest.json"
+    if not manifest_path.is_file():
+        return None
+    try:
+        data = json.loads(manifest_path.read_text(encoding="utf-8"))
+    except Exception:
+        return None
+    if not isinstance(data, dict):
+        return None
+    val = data.get("logz_temperature")
+    if val is None:
+        return None
+    try:
+        return float(val)
+    except (TypeError, ValueError):
+        return None
+
+
+def _validate_shard_compat(
+    hdr: LogitShardHeader,
+    path: Path,
+    *,
+    vocab_size: int,
+    top_k: int,
+    seq_len: int,
+    stride: int,
+    has_logz: bool,
+    compact_stride2: bool,
+    teacher: str,
+) -> None:
+    if hdr.vocab_size != vocab_size:
+        raise ValueError(f"Shard {path} vocab_size={hdr.vocab_size} != expected {vocab_size}")
+    if hdr.top_k != top_k:
+        raise ValueError(f"Shard {path} top_k={hdr.top_k} != expected {top_k}")
+    if hdr.seq_len < seq_len:
+        raise ValueError(f"Shard {path} seq_len={hdr.seq_len} < requested {seq_len}")
+    if hdr.stride != stride:
+        raise ValueError(f"Shard {path} stride={hdr.stride} != expected {stride}")
+    if hdr.has_logz != has_logz:
+        raise ValueError(f"Shard {path} has_logz={hdr.has_logz} != expected {has_logz}")
+    if hdr.compact_stride2 != compact_stride2:
+        raise ValueError(
+            f"Shard {path} compact_stride2={hdr.compact_stride2} != expected {compact_stride2}"
+        )
+    if hdr.teacher != teacher:
+        raise ValueError(f"Shard {path} teacher={hdr.teacher!r} != expected {teacher!r}")
+
+
+def _rng_state_to_list(state: Any) -> Any:
+    if isinstance(state, (tuple, list)):
+        return [_rng_state_to_list(v) for v in state]
+    return state
+
+
+def _rng_state_from_list(state: Any) -> Any:
+    if isinstance(state, list):
+        return tuple(_rng_state_from_list(v) for v in state)
+    return state
+
+
+class _ZstdRegionStream:
+    """Forward-only decompressed byte stream positioned at an absolute offset of a `.zst` shard.
+
+    zstd frames are forward-only, so reaching `offset` costs one decompress-and-discard
+    pass over the preceding bytes (done once at open); afterwards the stream reads
+    sequentially. `close()` releases the zstd reader and the file descriptor promptly.
+    """
+
+    def __init__(self, path: Path, offset: int) -> None:
+        if _zstd is None:
+            raise RuntimeError("chunked shard streaming requires the `zstandard` package")
+        self._f = open(path, "rb")
+        try:
+            self._reader = _zstd.ZstdDecompressor().stream_reader(
+                self._f, read_across_frames=True
+            )
+        except BaseException:
+            self._f.close()
+            raise
+        self._closed = False
+        try:
+            self._skip_exact(int(offset))
+        except BaseException:
+            self.close()
+            raise
+
+    def _skip_exact(self, n: int) -> None:
+        remaining = int(n)
+        while remaining > 0:
+            chunk = self._reader.read(min(1 << 20, remaining))
+            if not chunk:
+                raise ValueError("Truncated logit shard: unexpected EOF while seeking")
+            remaining -= len(chunk)
+
+    def read_exact(self, n: int) -> bytes:
+        n = int(n)
+        if n <= 0:
+            return b""
+        parts: list[bytes] = []
+        got = 0
+        while got < n:
+            chunk = self._reader.read(n - got)
+            if not chunk:
+                raise ValueError("Truncated logit shard: unexpected EOF while reading")
+            parts.append(chunk)
+            got += len(chunk)
+        return b"".join(parts)
+
+    def close(self) -> None:
+        if self._closed:
+            return
+        self._closed = True
+        try:
+            self._reader.close()
+        except Exception:
+            pass
+        try:
+            self._f.close()
+        except Exception:
+            pass
+
+
+class _ShardChunkReader:
+    """Bounded-memory sequential chunk reader for one `.zst` logit shard.
+
+    Serves strictly increasing sequence ranges `[s0, s1)` while holding only
+    O(`chunk_target_bytes`) decompressed bytes per file region in RAM: one forward-only
+    zstd stream per region (tokens / topk ids / topk logprobs / logz), each positioned
+    at its region offset once at open and then read sequentially in chunk-sized
+    buffers. Entire GB-scale shards are never decompressed into RAM. When the
+    `zstandard` package is unavailable it falls back to whole-shard decompression via
+    `read_logit_shard` (same interface, higher memory, `streaming=False`).
+    """
+
+    def __init__(
+        self,
+        path: str | Path,
+        *,
+        validate_values: bool = False,
+        chunk_target_bytes: int = DEFAULT_CHUNK_TARGET_BYTES,
+        want_logz: bool = False,
+        start_seq: int = 0,
+    ) -> None:
+        self.path = Path(path)
+        self.validate_values = bool(validate_values)
+        self._closed = False
+        self._whole: Optional[LogitShardData] = None
+        self._regions: list[dict[str, Any]] = []
+        self._pos = 0
+        if _zstd is None:
+            self._whole = read_logit_shard(self.path, validate_values=validate_values)
+            self.header = self._whole.header
+            self.streaming = False
+            start_seq = int(start_seq)
+            if start_seq < 0 or start_seq > self.header.num_seqs:
+                raise ValueError(
+                    f"start_seq {start_seq} outside [0, {self.header.num_seqs}] for {self.path}"
+                )
+            self._pos = start_seq
+            return
+        self.streaming = True
+        probe = _ZstdRegionStream(self.path, 0)
+        try:
+            fixed = probe.read_exact(HEADER_STRUCT.size)
+            teacher_len = HEADER_STRUCT.unpack_from(fixed, 0)[9]
+            hdr, hdr_end = LogitShardHeader.unpack(fixed + probe.read_exact(teacher_len))
+        finally:
+            probe.close()
+        self.header = hdr
+        num_seqs, seq_len, top_k = hdr.num_seqs, hdr.seq_len, hdr.top_k
+        lsteps = hdr.logit_steps
+        n_pos = hdr.num_logit_positions
+        start_seq = int(start_seq)
+        if start_seq < 0 or start_seq > num_seqs:
+            raise ValueError(f"start_seq {start_seq} outside [0, {num_seqs}] for {self.path}")
+        regions: list[tuple[str, int, int, str]] = []
+        if hdr.explicit_targets:
+            regions.append(("input_ids", hdr_end, seq_len * 4, "<i4"))
+            regions.append(("target_ids", hdr_end + num_seqs * seq_len * 4, seq_len * 4, "<i4"))
+            after_tokens = hdr_end + 2 * num_seqs * seq_len * 4
+        else:
+            regions.append(("tokens", hdr_end, (seq_len + 1) * 4, "<i4"))
+            after_tokens = hdr_end + num_seqs * (seq_len + 1) * 4
+        ids_off = after_tokens
+        regions.append(("topk_ids", ids_off, lsteps * top_k * 4, "<i4"))
+        lp_off = ids_off + n_pos * top_k * 4
+        regions.append(("topk_logprobs", lp_off, lsteps * top_k * 2, "<f2"))
+        if hdr.has_logz and want_logz:
+            logz_off = lp_off + n_pos * top_k * 2
+            regions.append(("topk_logz", logz_off, lsteps * 2, "<f2"))
+        self._pos = start_seq
+        try:
+            for name, region_off, per_seq, dtype in regions:
+                stream = _ZstdRegionStream(self.path, region_off + start_seq * per_seq)
+                chunk_seqs = max(1, min(4096, int(chunk_target_bytes) // max(1, per_seq)))
+                self._regions.append(
+                    {
+                        "name": name,
+                        "stream": stream,
+                        "per_seq": per_seq,
+                        "dtype": dtype,
+                        "chunk_seqs": chunk_seqs,
+                        "buf": bytearray(),
+                        "buf_s0": start_seq,
+                    }
+                )
+        except BaseException:
+            self.close()
+            raise
+
+    @property
+    def num_seqs(self) -> int:
+        return int(self.header.num_seqs)
+
+    @property
+    def buffered_bytes(self) -> int:
+        if self._whole is not None:
+            raw = self._whole._raw_buf
+            return len(raw) if raw is not None else 0
+        return sum(len(r["buf"]) for r in self._regions)
+
+    def _validate_chunk_unlocked(self, name: str, data: bytes, dtype: str) -> None:
+        arr = np.frombuffer(data, dtype=dtype)
+        if arr.size == 0:
+            return
+        if name == "topk_ids":
+            if int(arr.min()) < 0 or int(arr.max()) >= self.header.vocab_size:
+                raise ValueError(
+                    f"Corrupt logit shard {self.path}: topk_ids outside [0, {self.header.vocab_size})"
+                )
+        elif name in ("topk_logprobs", "topk_logz"):
+            if not bool(np.isfinite(arr).all()):
+                raise ValueError(f"Corrupt logit shard {self.path}: non-finite values in {name}")
+
+    def _fill_region_unlocked(self, region: dict[str, Any], upto_seq: int) -> None:
+        per_seq = region["per_seq"]
+        total_seqs = int(self.header.num_seqs)
+        buf: bytearray = region["buf"]
+        while True:
+            buf_end_seq = region["buf_s0"] + len(buf) // per_seq
+            if buf_end_seq >= upto_seq or buf_end_seq >= total_seqs:
+                return
+            consumed = (self._pos - region["buf_s0"]) * per_seq
+            if consumed > 0:
+                del buf[:consumed]
+                region["buf_s0"] = self._pos
+                buf_end_seq = region["buf_s0"] + len(buf) // per_seq
+            want_seqs = min(region["chunk_seqs"], total_seqs - buf_end_seq)
+            if want_seqs <= 0:
+                return
+            data = region["stream"].read_exact(want_seqs * per_seq)
+            if self.validate_values:
+                self._validate_chunk_unlocked(region["name"], data, region["dtype"])
+            buf += data
+
+    def read_seqs(self, s0: int, s1: int) -> dict[str, Optional[np.ndarray]]:
+        """Return arrays for sequences `[s0, s1)`; reads must be strictly sequential."""
+        if self._closed:
+            raise RuntimeError(f"read on closed shard reader: {self.path}")
+        s0 = int(s0)
+        s1 = int(s1)
+        if s0 != self._pos:
+            raise RuntimeError(
+                f"non-sequential read on {self.path}: s0={s0} != current pos {self._pos}"
+            )
+        if s1 <= s0 or s1 > int(self.header.num_seqs):
+            raise ValueError(
+                f"invalid range [{s0}, {s1}) for shard {self.path} with {self.header.num_seqs} seqs"
+            )
+        n = s1 - s0
+        if self._whole is not None:
+            w = self._whole
+            out: dict[str, Optional[np.ndarray]] = {
+                "input_ids": w.input_ids[s0:s1],
+                "target_ids": w.target_ids[s0:s1],
+                "topk_ids": w.topk_ids[s0:s1],
+                "topk_logprobs": w.topk_logprobs[s0:s1],
+                "topk_logz": w.topk_logz[s0:s1] if w.topk_logz is not None else None,
+            }
+            self._pos = s1
+            return out
+        arrays: dict[str, np.ndarray] = {}
+        for region in self._regions:
+            self._fill_region_unlocked(region, s1)
+            per_seq = region["per_seq"]
+            off = (s0 - region["buf_s0"]) * per_seq
+            need = n * per_seq
+            buf: bytearray = region["buf"]
+            if off < 0 or off + need > len(buf):
+                raise ValueError(
+                    f"Truncated logit shard {self.path}: region {region['name']} short read"
+                )
+            arrays[region["name"]] = np.frombuffer(
+                bytes(buf[off : off + need]), dtype=region["dtype"]
+            )
+        self._pos = s1
+        hdr = self.header
+        lsteps = hdr.logit_steps
+        if hdr.explicit_targets:
+            input_ids = arrays["input_ids"].reshape(n, hdr.seq_len)
+            target_ids = arrays["target_ids"].reshape(n, hdr.seq_len)
+        else:
+            tokens = arrays["tokens"].reshape(n, hdr.seq_len + 1)
+            input_ids = tokens[:, :-1]
+            target_ids = tokens[:, 1:]
+        return {
+            "input_ids": input_ids,
+            "target_ids": target_ids,
+            "topk_ids": arrays["topk_ids"].reshape(n, lsteps, hdr.top_k),
+            "topk_logprobs": arrays["topk_logprobs"].reshape(n, lsteps, hdr.top_k),
+            "topk_logz": (
+                arrays["topk_logz"].reshape(n, lsteps) if "topk_logz" in arrays else None
+            ),
+        }
+
+    def close(self) -> None:
+        if self._closed:
+            return
+        self._closed = True
+        for region in self._regions:
+            try:
+                region["stream"].close()
+            except Exception:
+                pass
+        self._regions = []
+        self._whole = None
+
+
+class _InterleaveSlot:
+    __slots__ = ("shard_idx", "reader", "seq_offset")
+
+    def __init__(self, shard_idx: int, reader: _ShardChunkReader, seq_offset: int = 0) -> None:
+        self.shard_idx = int(shard_idx)
+        self.reader = reader
+        self.seq_offset = int(seq_offset)
+
+
+class InterleavedLogitShardStream:
+    """K-way multi-shard interleaved streamer over compressed offline teacher logit shards.
+
+    Unlike `OfflineLogitShardDataset` (which drains one shard to EOF before opening the
+    next), this keeps a pool of up to `interleave_shards` active shard readers and draws
+    every sequence from a uniformly random active slot via a deterministic seeded RNG,
+    so each batch mixes shards/domains while remaining 100% reproducible. When a shard
+    hits EOF its reader is closed immediately and the slot is refilled from the next
+    unopened shard in the shuffled order; when all shards are exhausted the next epoch
+    starts with a fresh `seed + epoch` shuffle and a cleanly refilled pool.
+
+    Memory stays O(K * chunk): each active shard is read through the bounded chunk
+    buffers of `_ShardChunkReader` (never whole-shard decompression when `zstandard` is
+    installed), and all zstd readers/FDs are closed promptly on EOF, reset and close.
+
+    `state_dict()` / `load_state_dict()` capture the full pool state (epoch, shuffled
+    order, next unopened index, per-slot shard + sequence offset, draw-RNG state) so
+    resuming reproduces the exact remaining sequence stream bit-for-bit. Legacy
+    single-shard `data_state` dicts (from `OfflineLogitShardDataset`) load cleanly and
+    are converted to an equivalent pool state that preserves exact epoch coverage.
+
+    Yields the same batch tuples as `OfflineLogitShardDataset`.
+    """
+
+    def __init__(
+        self,
+        logits_dir: str | Path,
+        batch_size: int,
+        seq_len: Optional[int] = None,
+        *,
+        seed: int = 42,
+        shuffle_shards: bool = True,
+        interleave_shards: int = DEFAULT_INTERLEAVE_SHARDS,
+        prefetch_batches: int = 8,
+        pin_memory: bool = False,
+        ignore_index: int = -100,
+        expected_vocab_size: Optional[int] = None,
+        validate_values: bool = False,
+        compact_stride2: bool = False,
+        return_logz: bool = False,
+        chunk_target_bytes: int = DEFAULT_CHUNK_TARGET_BYTES,
+    ) -> None:
+        if batch_size <= 0:
+            raise ValueError(f"batch_size must be > 0, got {batch_size}")
+        self.logits_dir = Path(logits_dir)
+        self.shard_paths = discover_logit_shards(logits_dir)
+        self.batch_size = int(batch_size)
+        self.seed = int(seed)
+        self.shuffle_shards = bool(shuffle_shards)
+        k = int(interleave_shards)
+        if k < 1:
+            raise ValueError(f"interleave_shards must be >= 1, got {k}")
+        if k > MAX_INTERLEAVE_SHARDS:
+            warnings.warn(
+                f"interleave_shards={k} exceeds the sane cap; clamping to {MAX_INTERLEAVE_SHARDS}",
+                UserWarning,
+                stacklevel=2,
+            )
+            k = MAX_INTERLEAVE_SHARDS
+        self.interleave_shards = k
+        self.prefetch_batches = max(0, int(prefetch_batches))
+        self.pin_memory = bool(pin_memory)
+        self.ignore_index = int(ignore_index)
+        self.validate_values = bool(validate_values)
+        self.compact_stride2 = bool(compact_stride2)
+        self.return_logz = bool(return_logz)
+        self.chunk_target_bytes = max(1, int(chunk_target_bytes))
+
+        first_hdr = read_logit_shard_header(self.shard_paths[0])
+        self.teacher = first_hdr.teacher
+        self.teacher_id = first_hdr.teacher
+        self.vocab_size = first_hdr.vocab_size
+        self.top_k = first_hdr.top_k
+        self.stride = first_hdr.stride
+        self.shard_seq_len = first_hdr.seq_len
+        self.seq_len = int(seq_len) if (seq_len is not None and seq_len > 0) else first_hdr.seq_len
+        self._has_logz = bool(first_hdr.has_logz)
+        self._compact_stride2_flag = bool(first_hdr.compact_stride2)
+        self.explicit_targets = bool(first_hdr.explicit_targets)
+        self.logz_temperature: Optional[float] = _probe_manifest_logz_temperature(self.logits_dir)
+
+        if expected_vocab_size is not None and int(expected_vocab_size) != self.vocab_size:
+            raise ValueError(
+                f"Offline logit shard vocab_size ({self.vocab_size}) != student vocab_size ({expected_vocab_size})"
+            )
+        if self.seq_len > self.shard_seq_len:
+            raise ValueError(
+                f"Requested seq_len={self.seq_len} exceeds logit shard seq_len={self.shard_seq_len}"
+            )
+
+        self._pool_size = max(1, min(self.interleave_shards, len(self.shard_paths)))
+        self._lock = threading.Lock()
+        self._epoch = 0
+        self._order = list(range(len(self.shard_paths)))
+        if self.shuffle_shards:
+            rng = random.Random(self.seed + self._epoch)
+            rng.shuffle(self._order)
+        self._next_open = 0
+        self._rng = self._make_draw_rng()
+        self._slots: list[Optional[_InterleaveSlot]] = [None] * self._pool_size
+        self._empty_epoch_streak = 0
+        self._fill_pool_unlocked()
+        self._pin_ring: Optional[list[tuple[Any, ...]]] = None
+        self._pin_ring_idx = 0
+        self._last_consumed_state = self._snapshot_state_unlocked()
+
+        self._stop_event: Optional[threading.Event] = None
+        self._queue: Optional[queue.Queue[Any]] = None
+        self._thread: Optional[threading.Thread] = None
+        if self.prefetch_batches > 0:
+            self._start_prefetch()
+
+    # -- pool management ----------------------------------------------------
+
+    def _make_draw_rng(self) -> random.Random:
+        # String seeding is deterministic across processes/platforms (unlike hash()).
+        return random.Random(f"{self.seed}:{self._epoch}:kd-interleave")
+
+    def _open_shard_unlocked(self, shard_idx: int, seq_offset: int = 0) -> _InterleaveSlot:
+        path = self.shard_paths[shard_idx]
+        hdr = read_logit_shard_header(path)
+        _validate_shard_compat(
+            hdr,
+            path,
+            vocab_size=self.vocab_size,
+            top_k=self.top_k,
+            seq_len=self.seq_len,
+            stride=self.stride,
+            has_logz=self._has_logz,
+            compact_stride2=self._compact_stride2_flag,
+            teacher=self.teacher,
+        )
+        off = min(max(int(seq_offset), 0), int(hdr.num_seqs))
+        reader = _ShardChunkReader(
+            path,
+            validate_values=self.validate_values,
+            chunk_target_bytes=self.chunk_target_bytes,
+            want_logz=self.return_logz,
+            start_seq=off,
+        )
+        return _InterleaveSlot(shard_idx, reader, off)
+
+    def _fill_pool_unlocked(self) -> None:
+        for i in range(len(self._slots)):
+            if self._slots[i] is None and self._next_open < len(self._order):
+                self._slots[i] = self._open_shard_unlocked(self._order[self._next_open])
+                self._next_open += 1
+
+    def _retire_slot_unlocked(self, slot_pos: int) -> None:
+        slot = self._slots[slot_pos]
+        if slot is not None:
+            slot.reader.close()
+            self._slots[slot_pos] = None
+        if self._next_open < len(self._order):
+            self._slots[slot_pos] = self._open_shard_unlocked(self._order[self._next_open])
+            self._next_open += 1
+
+    def _close_all_slots_unlocked(self) -> None:
+        for i, slot in enumerate(self._slots):
+            if slot is not None:
+                slot.reader.close()
+                self._slots[i] = None
+
+    def _advance_epoch_unlocked(self) -> None:
+        self._empty_epoch_streak += 1
+        if self._empty_epoch_streak > 1:
+            raise RuntimeError(
+                "All logit shards appear to contain zero sequences; cannot build a batch"
+            )
+        self._epoch += 1
+        self._order = list(range(len(self.shard_paths)))
+        if self.shuffle_shards:
+            rng = random.Random(self.seed + self._epoch)
+            rng.shuffle(self._order)
+        self._next_open = 0
+        self._rng = self._make_draw_rng()
+        self._fill_pool_unlocked()
+
+    def _draw_slot_unlocked(self) -> int:
+        while True:
+            active = [i for i, s in enumerate(self._slots) if s is not None]
+            if not active:
+                self._advance_epoch_unlocked()
+                continue
+            pick = active[self._rng.randrange(len(active))]
+            slot = self._slots[pick]
+            assert slot is not None
+            if slot.seq_offset >= slot.reader.num_seqs:
+                self._retire_slot_unlocked(pick)
+                continue
+            return pick
+
+    # -- batch building ------------------------------------------------------
+
+    def _acquire_batch_buffers_unlocked(
+        self, B: int, T: int, T_logits: int, K: int, full_overwrite: bool
+    ) -> tuple[Any, ...]:
+        alloc_logz = self.return_logz and self._has_logz
+        if self.pin_memory and torch.cuda.is_available():
+            if self._pin_ring is None:
+                ring_size = max(self.prefetch_batches, 1) + 2
+                self._pin_ring = [
+                    (
+                        torch.empty((B, T), dtype=torch.int64, pin_memory=True),
+                        torch.empty((B, T), dtype=torch.int64, pin_memory=True),
+                        torch.empty((B, T_logits, K), dtype=torch.int32, pin_memory=True),
+                        torch.empty((B, T_logits, K), dtype=torch.float16, pin_memory=True),
+                        torch.empty((B, T), dtype=torch.bool, pin_memory=True),
+                        (
+                            torch.empty((B, T_logits), dtype=torch.float32, pin_memory=True)
+                            if alloc_logz
+                            else None
+                        ),
+                    )
+                    for _ in range(ring_size)
+                ]
+            t_x, t_y, t_ids, t_lp, t_mask, t_logz = self._pin_ring[self._pin_ring_idx]
+            self._pin_ring_idx = (self._pin_ring_idx + 1) % len(self._pin_ring)
+            x_out = t_x.numpy()
+            y_out = t_y.numpy()
+            ids_out = t_ids.numpy()
+            lp_out = t_lp.numpy()
+            mask_out = t_mask.numpy()
+            logz_out = t_logz.numpy() if t_logz is not None else None
+            if not full_overwrite:
+                ids_out.fill(0)
+                lp_out.fill(0.0)
+                mask_out.fill(False)
+                if logz_out is not None:
+                    logz_out.fill(0.0)
+            return (
+                t_x, t_y, t_ids, t_lp, t_mask, t_logz,
+                x_out, y_out, ids_out, lp_out, mask_out, logz_out,
+            )
+
+        x_out = np.empty((B, T), dtype=np.int64)
+        y_out = np.empty((B, T), dtype=np.int64)
+        if full_overwrite:
+            ids_out = np.empty((B, T_logits, K), dtype=np.int32)
+            lp_out = np.empty((B, T_logits, K), dtype=np.float16)
+            logz_out = np.empty((B, T_logits), dtype=np.float32) if alloc_logz else None
+        else:
+            ids_out = np.zeros((B, T_logits, K), dtype=np.int32)
+            lp_out = np.zeros((B, T_logits, K), dtype=np.float16)
+            logz_out = np.zeros((B, T_logits), dtype=np.float32) if alloc_logz else None
+        mask_out = np.empty((B, T), dtype=np.bool_) if self.stride == 1 else np.zeros((B, T), dtype=np.bool_)
+        return (
+            torch.from_numpy(x_out),
+            torch.from_numpy(y_out),
+            torch.from_numpy(ids_out),
+            torch.from_numpy(lp_out),
+            torch.from_numpy(mask_out),
+            torch.from_numpy(logz_out) if logz_out is not None else None,
+            x_out,
+            y_out,
+            ids_out,
+            lp_out,
+            mask_out,
+            logz_out,
+        )
+
+    def _build_batch_unlocked(self) -> tuple[Any, ...]:
+        B = self.batch_size
+        T = self.seq_len
+        K = self.top_k
+        use_compact = self.compact_stride2 and self.stride == 2
+        T_logits = logit_positions_per_seq(T, 2) if use_compact else T
+        full_overwrite = (self.stride == 1) or use_compact
+
+        (
+            t_x, t_y, t_ids, t_lp, t_mask, t_logz,
+            x_out, y_out, ids_out, lp_out, mask_out, logz_out,
+        ) = self._acquire_batch_buffers_unlocked(B, T, T_logits, K, full_overwrite)
+        batch_has_logz = logz_out is not None
+        n_lsteps = logit_positions_per_seq(T, self.stride)
+
+        filled = 0
+        while filled < B:
+            slot_pos = self._draw_slot_unlocked()
+            slot = self._slots[slot_pos]
+            assert slot is not None
+            s0 = slot.seq_offset
+            piece = slot.reader.read_seqs(s0, s0 + 1)
+            slot.seq_offset = s0 + 1
+            self._empty_epoch_streak = 0
+
+            x_row = piece["input_ids"][0, :T]
+            y_row = piece["target_ids"][0, :T]
+            ids_row = piece["topk_ids"][0]
+            lp_row = piece["topk_logprobs"][0]
+            logz_row = piece["topk_logz"]
+            x_out[filled] = x_row
+            y_out[filled] = y_row
+            if batch_has_logz and logz_row is None:
+                batch_has_logz = False
+            if self.stride == 1:
+                ids_out[filled, :T] = ids_row[:T]
+                lp_out[filled, :T] = lp_row[:T]
+                mask_out[filled, :T] = y_row != self.ignore_index
+                if batch_has_logz and logz_out is not None and logz_row is not None:
+                    logz_out[filled, :T] = logz_row[0, :T]
+            elif use_compact:
+                ids_out[filled, :n_lsteps] = ids_row[:n_lsteps]
+                lp_out[filled, :n_lsteps] = lp_row[:n_lsteps]
+                mask_out[filled, 0:T:2] = y_row[0:T:2] != self.ignore_index
+                if batch_has_logz and logz_out is not None and logz_row is not None:
+                    logz_out[filled, :n_lsteps] = logz_row[0, :n_lsteps]
+            else:
+                ids_out[filled, 0:T:2] = ids_row[:n_lsteps]
+                lp_out[filled, 0:T:2] = lp_row[:n_lsteps]
+                mask_out[filled, 0:T:2] = y_row[0:T:2] != self.ignore_index
+                if batch_has_logz and logz_out is not None and logz_row is not None:
+                    logz_out[filled, 0:T:2] = logz_row[0, :n_lsteps]
+            filled += 1
+            if slot.seq_offset >= slot.reader.num_seqs:
+                self._retire_slot_unlocked(slot_pos)
+
+        if self.return_logz:
+            return t_x, t_y, t_ids, t_lp, t_mask, (t_logz if batch_has_logz else None)
+        return t_x, t_y, t_ids, t_lp, t_mask
+
+    # -- prefetch ------------------------------------------------------------
+
+    def _start_prefetch(self) -> None:
+        stop_ev = threading.Event()
+        q: queue.Queue[Any] = queue.Queue(maxsize=self.prefetch_batches)
+        self._stop_event = stop_ev
+        self._queue = q
+        self._thread = threading.Thread(
+            target=self._prefetch_loop,
+            args=(stop_ev, q),
+            name="interleaved-logit-prefetch",
+            daemon=True,
+        )
+        self._thread.start()
+
+    def _stop_prefetch(self) -> None:
+        stop_ev = self._stop_event
+        q = self._queue
+        t = self._thread
+        if stop_ev is not None:
+            stop_ev.set()
+        if q is not None:
+            while True:
+                try:
+                    q.get_nowait()
+                except queue.Empty:
+                    break
+        if t is not None and t.is_alive():
+            t.join(timeout=5.0)
+        self._stop_event = None
+        self._thread = None
+        self._queue = None
+
+    def _prefetch_loop(self, stop_ev: threading.Event, q: queue.Queue[Any]) -> None:
+        while not stop_ev.is_set():
+            try:
+                with self._lock:
+                    batch = self._build_batch_unlocked()
+                    state = self._snapshot_state_unlocked()
+            except BaseException as err:
+                while not stop_ev.is_set():
+                    try:
+                        q.put(("err", err), timeout=0.1)
+                        break
+                    except queue.Full:
+                        continue
+                return
+            while not stop_ev.is_set():
+                try:
+                    q.put(("ok", (batch, state)), timeout=0.1)
+                    break
+                except queue.Full:
+                    continue
+
+    def next_batch_with_state(self) -> tuple[tuple[Any, ...], dict[str, Any]]:
+        if self._queue is not None:
+            kind, payload = self._queue.get()
+            if kind == "err":
+                raise payload
+            batch, state = payload
+            self._last_consumed_state = state
+            return batch, state
+        with self._lock:
+            batch = self._build_batch_unlocked()
+            state = self._snapshot_state_unlocked()
+            self._last_consumed_state = state
+            return batch, state
+
+    def next_batch(self) -> tuple[Any, ...]:
+        batch, _ = self.next_batch_with_state()
+        return batch
+
+    # -- checkpointing --------------------------------------------------------
+
+    def _snapshot_state_unlocked(self) -> dict[str, Any]:
+        return {
+            "shard_stream": INTERLEAVED_STATE_STREAM,
+            "version": INTERLEAVED_STATE_VERSION,
+            "epoch": self._epoch,
+            "order": list(self._order),
+            "shard_names": [self.shard_paths[i].name for i in self._order],
+            "next_open": self._next_open,
+            "interleave_shards": self.interleave_shards,
+            "pool": [
+                (
+                    None
+                    if s is None
+                    else {
+                        "shard": s.shard_idx,
+                        "name": self.shard_paths[s.shard_idx].name,
+                        "seq_offset": s.seq_offset,
+                    }
+                )
+                for s in self._slots
+            ],
+            "rng_state": _rng_state_to_list(self._rng.getstate()),
+        }
+
+    def state_dict(self) -> dict[str, Any]:
+        snap = self._last_consumed_state
+        return {
+            "shard_stream": INTERLEAVED_STATE_STREAM,
+            "version": INTERLEAVED_STATE_VERSION,
+            "epoch": snap["epoch"],
+            "order": list(snap["order"]),
+            "shard_names": list(snap["shard_names"]),
+            "next_open": snap["next_open"],
+            "interleave_shards": snap["interleave_shards"],
+            "pool": [None if e is None else dict(e) for e in snap["pool"]],
+            "rng_state": _rng_state_to_list(snap["rng_state"]),
+        }
+
+    def _fresh_start_unlocked(self) -> None:
+        self._order = list(range(len(self.shard_paths)))
+        if self.shuffle_shards:
+            rng = random.Random(self.seed + self._epoch)
+            rng.shuffle(self._order)
+        self._next_open = 0
+        self._rng = self._make_draw_rng()
+        self._slots = [None] * self._pool_size
+        self._fill_pool_unlocked()
+
+    def _remap_order_by_names_unlocked(
+        self, saved_names: list[Any]
+    ) -> tuple[list[int], dict[int, int]]:
+        """Map a saved shard-name order onto current shards (2-wave resume).
+
+        Returns `(new_order, saved_pos_to_new_pos)`. Surviving saved shards keep their
+        relative order at the front; unseen shards are appended (deterministically
+        shuffled when `shuffle_shards=True`, mirroring the legacy P0 fix).
+        """
+        name_to_idx = {p.name: i for i, p in enumerate(self.shard_paths)}
+        new_order: list[int] = []
+        saved_pos_to_new_pos: dict[int, int] = {}
+        for saved_pos, name in enumerate(saved_names):
+            if name in name_to_idx:
+                saved_pos_to_new_pos[saved_pos] = len(new_order)
+                new_order.append(name_to_idx[name])
+        saved_set = set(saved_names)
+        unseen = [i for i, p in enumerate(self.shard_paths) if p.name not in saved_set]
+        if self.shuffle_shards and len(unseen) > 1:
+            rng = random.Random(self.seed + self._epoch + 1000)
+            rng.shuffle(unseen)
+        new_order.extend(unseen)
+        return new_order, saved_pos_to_new_pos
+
+    def _load_interleaved_state_unlocked(self, state: dict[str, Any]) -> None:
+        self._epoch = int(state.get("epoch", 0))
+        saved_k = int(state.get("interleave_shards", self.interleave_shards) or self.interleave_shards)
+        if saved_k != self.interleave_shards:
+            warnings.warn(
+                f"checkpoint interleave_shards={saved_k} != constructor "
+                f"interleave_shards={self.interleave_shards}; adopting the checkpoint value "
+                "for exact resume",
+                UserWarning,
+                stacklevel=2,
+            )
+            self.interleave_shards = saved_k
+        self._pool_size = max(1, min(self.interleave_shards, len(self.shard_paths)))
+        saved_names = state.get("shard_names")
+        saved_order = state.get("order")
+        saved_next_open = int(state.get("next_open", 0))
+        saved_pool = state.get("pool")
+        name_to_idx = {p.name: i for i, p in enumerate(self.shard_paths)}
+
+        if isinstance(saved_names, list) and len(saved_names) > 0:
+            new_order, saved_pos_to_new_pos = self._remap_order_by_names_unlocked(saved_names)
+            if not new_order:
+                self._fresh_start_unlocked()
+                return
+            self._order = new_order
+            self._next_open = sum(
+                1
+                for p in range(min(max(saved_next_open, 0), len(saved_names)))
+                if p in saved_pos_to_new_pos
+            )
+        elif isinstance(saved_order, list) and len(saved_order) == len(self.shard_paths):
+            self._order = [int(i) for i in saved_order]
+            self._next_open = min(max(saved_next_open, 0), len(self._order))
+        else:
+            self._fresh_start_unlocked()
+            return
+
+        new_slots: list[Optional[_InterleaveSlot]] = [None] * self._pool_size
+        if isinstance(saved_pool, list):
+            for pos, entry in enumerate(saved_pool):
+                if pos >= self._pool_size:
+                    break
+                if not isinstance(entry, dict):
+                    continue
+                name = entry.get("name")
+                idx = name_to_idx.get(name) if isinstance(name, str) else None
+                if idx is None:
+                    sidx = entry.get("shard")
+                    if (
+                        isinstance(sidx, int)
+                        and 0 <= sidx < len(self.shard_paths)
+                        and (name is None or self.shard_paths[sidx].name == name)
+                    ):
+                        idx = sidx
+                if idx is None:
+                    continue  # shard deleted since the checkpoint: slot stays empty
+                new_slots[pos] = self._open_shard_unlocked(idx, int(entry.get("seq_offset", 0)))
+        self._slots = new_slots
+
+        rng_state = state.get("rng_state")
+        if rng_state is not None:
+            try:
+                self._rng.setstate(_rng_state_from_list(rng_state))
+            except Exception:
+                self._rng = self._make_draw_rng()
+        else:
+            self._rng = self._make_draw_rng()
+
+    def _load_legacy_state_unlocked(self, state: dict[str, Any]) -> None:
+        """Convert a legacy single-shard `data_state` dict into an equivalent pool state.
+
+        Everything the legacy cursor had already consumed stays consumed (no drops, no
+        duplicates going forward); the pool is filled from the legacy cursor position
+        onward and mixing starts from there.
+        """
+        self._epoch = int(state.get("epoch", 0))
+        saved_order = state.get("order")
+        saved_names = state.get("shard_names")
+        saved_order_idx = int(state.get("order_idx", 0))
+        saved_seq_offset = int(state.get("seq_offset", 0))
+
+        start_pos = 0
+        start_offset = 0
+        if isinstance(saved_names, list) and len(saved_names) > 0:
+            new_order, saved_pos_to_new_pos = self._remap_order_by_names_unlocked(saved_names)
+            if not new_order:
+                self._fresh_start_unlocked()
+                return
+            self._order = new_order
+            if saved_order_idx in saved_pos_to_new_pos:
+                start_pos = saved_pos_to_new_pos[saved_order_idx]
+                start_offset = saved_seq_offset
+            else:
+                # Current shard was deleted: continue at the next surviving saved shard
+                # (coverage-preserving), else at the first unseen shard, else epoch done.
+                start_pos = len(saved_pos_to_new_pos)
+                for saved_pos in range(saved_order_idx + 1, len(saved_names)):
+                    if saved_pos in saved_pos_to_new_pos:
+                        start_pos = saved_pos_to_new_pos[saved_pos]
+                        break
+                start_offset = 0
+        elif isinstance(saved_order, list) and len(saved_order) == len(self.shard_paths):
+            self._order = [int(i) for i in saved_order]
+            start_pos = min(max(saved_order_idx, 0), len(self._order))
+            start_offset = saved_seq_offset
+        else:
+            self._fresh_start_unlocked()
+            return
+
+        self._rng = self._make_draw_rng()
+        self._slots = [None] * self._pool_size
+        self._next_open = min(start_pos, len(self._order))
+        pos = start_pos
+        for i in range(self._pool_size):
+            if pos >= len(self._order):
+                break
+            off = start_offset if pos == start_pos else 0
+            self._slots[i] = self._open_shard_unlocked(self._order[pos], off)
+            pos += 1
+        self._next_open = pos
+
+    def load_state_dict(self, state: dict[str, Any]) -> None:
+        was_prefetching = self._thread is not None
+        if was_prefetching:
+            self._stop_prefetch()
+        with self._lock:
+            self._close_all_slots_unlocked()
+            if isinstance(state, dict) and state.get("shard_stream") == INTERLEAVED_STATE_STREAM:
+                self._load_interleaved_state_unlocked(state)
+            else:
+                self._load_legacy_state_unlocked(state)
+            self._empty_epoch_streak = 0
+            self._last_consumed_state = self._snapshot_state_unlocked()
+        if was_prefetching:
+            self._start_prefetch()
+
+    # -- lifecycle ------------------------------------------------------------
+
+    @property
+    def has_logz(self) -> bool:
+        return self._has_logz
+
+    def close(self) -> None:
+        self._stop_prefetch()
+        with self._lock:
+            self._close_all_slots_unlocked()
+
+    def __enter__(self) -> "InterleavedLogitShardStream":
         return self
 
     def __exit__(self, *exc_info: Any) -> None:

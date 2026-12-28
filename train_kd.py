@@ -35,6 +35,8 @@ from config import ModelConfig, QWEN_TOKENIZER_NAME, get_preset_config
 from data import BinShardStream, CUDAStreamPrefetcher, parse_source_weights
 from fp8_utils import apply_fp8_training
 from logit_shards import (
+    DEFAULT_INTERLEAVE_SHARDS,
+    InterleavedLogitShardStream,
     OfflineLogitShardDataset,
     discover_logit_shards,
     read_logit_shard_header,
@@ -1116,6 +1118,18 @@ def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
     )
     p.add_argument("--source-weights", type=str, default="")
     p.add_argument("--prefetch-batches", type=int, default=4)
+    p.add_argument(
+        "--interleave-shards",
+        type=int,
+        default=None,
+        help=(
+            "K-way multi-shard interleaving for --teacher-logits-dir streaming: every batch "
+            "mixes up to K active shards via a deterministic seeded RNG (default "
+            f"{DEFAULT_INTERLEAVE_SHARDS} for new runs; 1 = legacy sequential per-shard). "
+            "--resume auto-detects the checkpoint data_state format when this flag is not "
+            "passed explicitly."
+        ),
+    )
     p.add_argument("--dataset", type=str, default="HuggingFaceFW/fineweb-edu")
     p.add_argument("--dataset-config", type=str, default="sample-10BT")
     p.add_argument("--val-batches", type=int, default=8)
@@ -1138,9 +1152,45 @@ def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
     p.add_argument("--backup-url", type=str, default="")
     p.add_argument("--small-engram-for-test", action="store_true")
     args = p.parse_args(argv)
+    args.interleave_shards_explicit = args.interleave_shards is not None
+    if args.interleave_shards is None:
+        args.interleave_shards = DEFAULT_INTERLEAVE_SHARDS
     if args.temperature is None:
         args.temperature = 1.0 if str(args.teacher_logits_dir or "").strip() else 2.0
     return args
+
+
+def _select_offline_shard_stream(
+    args: Any,
+    resume_payload: Optional[dict[str, Any]],
+    num_shards: int,
+) -> tuple[int, type, str]:
+    """Choose `(interleave_k, stream class, note)` for `--teacher-logits-dir` streaming.
+
+    `--interleave-shards` defaults to 4 for new runs; 1 selects the legacy sequential
+    per-shard stream. On `--resume`, when the flag was not passed explicitly, the
+    checkpoint's `data_state` format is auto-detected: legacy single-shard cursors keep
+    the legacy stream (bit-exact wave-1 resume), interleaved cursors restore their
+    saved K. An explicit flag is always honored (the stream classes handle
+    legacy/interleaved state conversion, or fail loudly rather than misparsing).
+    """
+    k = int(getattr(args, "interleave_shards", None) or DEFAULT_INTERLEAVE_SHARDS)
+    explicit = bool(getattr(args, "interleave_shards_explicit", False))
+    data_state = resume_payload.get("data_state") if isinstance(resume_payload, dict) else None
+    note = ""
+    if isinstance(data_state, dict) and not explicit:
+        if data_state.get("shard_stream") == "interleaved":
+            k = int(data_state.get("interleave_shards", k) or k)
+            note = f"resume: interleaved data_state detected; restoring K={k}"
+        else:
+            k = 1
+            note = (
+                "resume: legacy single-shard data_state detected; keeping the sequential "
+                "shard stream for bit-exact resume (pass --interleave-shards K>1 to enable mixing)"
+            )
+    if k <= 1 or num_shards <= 1:
+        return 1, OfflineLogitShardDataset, note
+    return k, InterleavedLogitShardStream, note
 
 
 @torch.no_grad()
@@ -1658,10 +1708,22 @@ def train_kd(
 
     sft_data_path = str(getattr(args, "sft_data", "") or "")
     sft_assistant_only = bool(getattr(args, "sft_assistant_only", True))
-    offline_stream: Optional[OfflineLogitShardDataset] = None
+    offline_stream: Any = None
+    offline_interleave_k = 1
     offline_has_logz = False
     offline_use_logz = False
     if offline_logits_mode:
+        _probe_shards: list[Path] = []
+        try:
+            _probe_shards = discover_logit_shards(teacher_logits_dir)
+        except Exception:
+            _probe_shards = []
+        interleave_k, stream_cls, stream_note = _select_offline_shard_stream(
+            args, resume_payload, len(_probe_shards)
+        )
+        offline_interleave_k = interleave_k
+        if stream_note:
+            print(f"[kd] {stream_note}", flush=True)
         offline_kwargs: dict[str, Any] = dict(
             logits_dir=teacher_logits_dir,
             batch_size=args.batch_size,
@@ -1671,9 +1733,10 @@ def train_kd(
             pin_memory=use_cuda,
             expected_vocab_size=cfg.vocab_size,
         )
-        if "return_logz" in inspect.signature(OfflineLogitShardDataset.__init__).parameters:
+        if stream_cls is InterleavedLogitShardStream:
+            offline_kwargs["interleave_shards"] = interleave_k
+        if "return_logz" in inspect.signature(stream_cls.__init__).parameters:
             try:
-                _probe_shards = discover_logit_shards(teacher_logits_dir)
                 if _probe_shards and all(
                     read_logit_shard_header(p).has_logz for p in _probe_shards
                 ):
@@ -1681,7 +1744,13 @@ def train_kd(
                     offline_has_logz = True
             except Exception:
                 pass
-        offline_stream = OfflineLogitShardDataset(**offline_kwargs)
+        offline_stream = stream_cls(**offline_kwargs)
+        if stream_cls is InterleavedLogitShardStream:
+            print(
+                f"[kd] interleaved shard stream active: K={interleave_k} over "
+                f"{len(_probe_shards)} shards (chunked zstd readers, seeded mixing)",
+                flush=True,
+            )
         if hasattr(offline_stream, "has_logz"):
             offline_has_logz = bool(offline_stream.has_logz) and bool(
                 offline_kwargs.get("return_logz", False)
@@ -1836,6 +1905,7 @@ def train_kd(
         "teacher_logits_dir": teacher_logits_dir,
         "teacher_stride": offline_stream.stride if offline_stream is not None else 1,
         "teacher_top_k": offline_stream.top_k if offline_stream is not None else args.top_k,
+        "shard_interleave": int(offline_interleave_k),
     }
 
     def _kd_ckpt_extra_meta() -> dict[str, Any]:
