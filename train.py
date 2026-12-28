@@ -26,7 +26,8 @@ import threading
 import time
 import urllib.parse
 import uuid
-from contextlib import nullcontext
+import warnings
+from contextlib import contextmanager, nullcontext
 from pathlib import Path
 from typing import Any, Optional
 
@@ -63,7 +64,7 @@ def wsd_lr_multiplier(
     total_steps: int,
     warmup_steps: int,
     decay_steps: int,
-    min_lr_ratio: float = 0.1,
+    min_lr_ratio: float = 0.0,
     decay_shape: str = "linear",
 ) -> float:
     """Warmup-Stable-Decay (WSD) LR schedule multiplier in [min_lr_ratio, 1.0]."""
@@ -91,7 +92,7 @@ def cosine_lr_multiplier(
     step: int,
     total_steps: int,
     warmup_steps: int,
-    min_lr_ratio: float = 0.1,
+    min_lr_ratio: float = 0.0,
 ) -> float:
     """Linear warmup + cosine decay LR multiplier in [min_lr_ratio, 1.0]."""
     if total_steps <= 1:
@@ -113,7 +114,7 @@ def get_lr_multiplier(
     total_steps: int,
     warmup_steps: int,
     decay_steps: int,
-    min_lr_ratio: float = 0.1,
+    min_lr_ratio: float = 0.0,
     wsd_decay_shape: str = "linear",
 ) -> float:
     if schedule == "cosine":
@@ -558,6 +559,100 @@ class _AsyncBackupManager:
 _ASYNC_BACKUP = _AsyncBackupManager()
 
 
+class EmaShadow:
+    """FP32 exponential-moving-average shadow of model parameters (one run/mix only).
+
+    Updated after every non-skipped optimizer step:
+    `ema <- decay * ema + (1 - decay) * param` (foreach mul+add, ~0 extra flops; the
+    shadow itself costs one fp32 param copy, e.g. ~400MB at 100M params). The shadow is
+    always fp32 regardless of param dtype. State travels inside checkpoints under the
+    `ema_state_dict` key (passed via save_checkpoint's extra_meta) and is restored on
+    resume, so leased runs keep the exact shadow. Averaging across disjoint runs/mixes
+    is NOT supported (disjoint merges destroy exclusive facts); use the offline soup
+    path (scripts/merge_wise_ft.py) for cross-checkpoint averaging. When
+    `--ema-decay 0.0` (default) no EmaShadow is constructed and the training loop pays
+    zero overhead (only `is not None` checks).
+    """
+
+    def __init__(self, model: nn.Module, decay: float) -> None:
+        decay = float(decay)
+        if not (0.0 < decay < 1.0):
+            raise ValueError(f"ema decay must be in (0, 1), got {decay}")
+        self.decay = decay
+        self.shadow: dict[str, torch.Tensor] = {
+            name: p.detach().to(torch.float32).clone() for name, p in model.named_parameters()
+        }
+
+    @torch.no_grad()
+    def update(self, model: nn.Module) -> None:
+        params = dict(model.named_parameters())
+        names = list(self.shadow)
+        if not names:
+            return
+        emas = [self.shadow[n] for n in names]
+        ps = [params[n].detach().to(torch.float32) for n in names]
+        torch._foreach_mul_(emas, self.decay)
+        torch._foreach_add_(emas, ps, alpha=1.0 - self.decay)
+
+    def state_dict(self) -> dict[str, Any]:
+        return {
+            "decay": self.decay,
+            "shadow": {k: v.detach().cpu() for k, v in self.shadow.items()},
+        }
+
+    def load_state_dict(self, state: dict[str, Any], model: nn.Module) -> None:
+        """Restore shadow params from a checkpoint.
+
+        The CLI --ema-decay always wins: the constructor decay (from the CLI) is
+        kept and a mismatch with the checkpoint's decay only warns, so an
+        explicitly passed decay is never silently overwritten. Only the shadow
+        params are restored.
+        """
+        saved = state.get("shadow") or {}
+        missing = [n for n in self.shadow if n not in saved]
+        if missing:
+            raise KeyError(
+                f"ema_state_dict missing {len(missing)} params, e.g. {missing[:3]} "
+                f"(checkpoint architecture mismatch)"
+            )
+        saved_decay = state.get("decay")
+        if saved_decay is not None and abs(float(saved_decay) - self.decay) > 1e-12:
+            warnings.warn(
+                f"ema decay mismatch: checkpoint has decay={float(saved_decay)} but "
+                f"--ema-decay {self.decay} was passed; keeping the CLI value and "
+                f"restoring shadow params only.",
+                UserWarning,
+                stacklevel=2,
+            )
+        with torch.no_grad():
+            for name, ema in self.shadow.items():
+                ema.copy_(saved[name].to(device=ema.device, dtype=torch.float32))
+
+    @torch.no_grad()
+    def copy_to(self, model: nn.Module) -> dict[str, torch.Tensor]:
+        """Swap EMA weights into the model in place; returns a backup for restore()."""
+        params = dict(model.named_parameters())
+        backup = {name: p.detach().clone() for name, p in params.items()}
+        for name, ema in self.shadow.items():
+            params[name].copy_(ema.to(device=params[name].device, dtype=params[name].dtype))
+        return backup
+
+    @torch.no_grad()
+    def restore(self, model: nn.Module, backup: dict[str, torch.Tensor]) -> None:
+        params = dict(model.named_parameters())
+        for name, p in params.items():
+            p.copy_(backup[name].to(device=p.device, dtype=p.dtype))
+
+    @contextmanager
+    def applied(self, model: nn.Module):
+        """Context manager: evaluate/export with EMA weights swapped in, then restore."""
+        backup = self.copy_to(model)
+        try:
+            yield
+        finally:
+            self.restore(model, backup)
+
+
 def save_checkpoint(
     path: Path,
     model: nn.Module,
@@ -766,7 +861,28 @@ def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
         choices=["linear", "cosine"],
         help="Decay curve shape for WSD schedule (default: linear; use with --min-lr-ratio 0.0)",
     )
-    p.add_argument("--min-lr-ratio", type=float, default=0.1)
+    p.add_argument(
+        "--min-lr-ratio",
+        type=float,
+        default=0.0,
+        help="Floor of the LR schedule multiplier in [0, 1] (default: 0.0 so WSD/cosine "
+        "decay cleanly to a zero LR at the final step; CLI override preserved)",
+    )
+    p.add_argument(
+        "--ema-decay",
+        type=float,
+        default=0.0,
+        help="FP32 EMA shadow of model weights updated after each optimizer step "
+        "(0.0 disables, e.g. 0.999 ~ 1000-step window). Saved in checkpoints as "
+        "ema_state_dict and restored on --resume. Within one run/mix only; zero "
+        "overhead when disabled.",
+    )
+    p.add_argument(
+        "--ema-eval",
+        action="store_true",
+        help="Also evaluate the EMA shadow weights at eval points (requires --ema-decay "
+        "> 0); logs val_loss_ema/val_ppl_ema alongside the raw-weight metrics.",
+    )
     p.add_argument("--weight-decay", type=float, default=0.1)
     p.add_argument("--engram-lr-mult", type=float, default=5.0)
     p.add_argument("--engram-wd", type=float, default=0.0)
@@ -1126,6 +1242,15 @@ def train(args: argparse.Namespace) -> dict:
         )
     if not (0.0 <= args.min_lr_ratio <= 1.0):
         raise ValueError(f"min_lr_ratio must be in [0, 1], got {args.min_lr_ratio}")
+    if not (0.0 <= float(getattr(args, "ema_decay", 0.0)) < 1.0):
+        raise ValueError(f"ema_decay must be in [0, 1), got {args.ema_decay}")
+    if bool(getattr(args, "ema_eval", False)) and float(getattr(args, "ema_decay", 0.0)) <= 0.0:
+        warnings.warn(
+            "--ema-eval requires --ema-decay > 0; no EMA shadow is constructed, "
+            "so EMA eval is skipped (gate P2-6).",
+            UserWarning,
+            stacklevel=2,
+        )
     if not (0.0 <= args.seq_warmup_frac <= 1.0):
         raise ValueError(f"seq_warmup_frac must be in [0, 1], got {args.seq_warmup_frac}")
     z_loss_override = getattr(args, "z_loss_weight", None)
@@ -1541,6 +1666,30 @@ def train(args: argparse.Namespace) -> dict:
     # are stripped; the parameter tensor is shared with the compiled graph).
     raw_train_model = unwrap_model(model)
 
+    # Optional FP32 EMA shadow (--ema-decay > 0). Zero overhead when disabled: no
+    # shadow tensors are allocated and the loop only pays `is not None` checks.
+    ema: Optional[EmaShadow] = None
+    if float(getattr(args, "ema_decay", 0.0)) > 0.0:
+        ema = EmaShadow(raw_train_model, float(args.ema_decay))
+        if resume_payload is not None and "ema_state_dict" in resume_payload:
+            ema.load_state_dict(resume_payload["ema_state_dict"], raw_train_model)
+            print(
+                f"[ema] restored fp32 shadow from {resume_path} (decay={ema.decay})",
+                flush=True,
+            )
+        else:
+            print(
+                f"[ema] fp32 shadow initialized from current weights (decay={ema.decay})",
+                flush=True,
+            )
+
+    def _ckpt_extra_meta() -> dict[str, Any]:
+        meta = dict(fp8_meta)
+        if ema is not None:
+            meta["ema_state_dict"] = ema.state_dict()
+            meta["ema_decay"] = ema.decay
+        return meta
+
     try:
         for step in range(start_step + 1, total_steps + 1):
             if args.seq_warmup_frac > 0.0:
@@ -1772,9 +1921,16 @@ def train(args: argparse.Namespace) -> dict:
             # step (MuonAdamW.step(found_inf=...)) so a non-finite step is an
             # exact no-op -- no stale-momentum / weight-decay drift -- with ZERO
             # host syncs: the flag stays a device tensor end to end.
+            scaler_scale_decreased = False
             if scaler.is_enabled():
+                # Gate P1-4: detect GradScaler-skipped steps via the scale
+                # decrease across scaler.update() (read only when EMA is enabled;
+                # zero overhead otherwise).
+                scale_before = float(scaler.get_scale()) if ema is not None else None
                 scaler.step(optimizer)
                 scaler.update()
+                if ema is not None:
+                    scaler_scale_decreased = float(scaler.get_scale()) < scale_before
             else:
                 if is_log_step and (grad_norm_t is not None or engram_grad_norm_t is not None):
                     # Log step: fuse grad_norm finiteness check and loss readout into a
@@ -1838,6 +1994,19 @@ def train(args: argparse.Namespace) -> dict:
             if not step_skipped and getattr(raw_train_model, "quad_c_det", None) is not None:
                 raw_train_model.project_quad_c_det_()
 
+            # FP32 EMA shadow update, AFTER the quad_c_det projection so the
+            # shadow averages the projected values (gate P1-4). Runs only when
+            # the optimizer step actually applied: host-checked skips
+            # (step_skipped), GradScaler skips (scale decrease across
+            # scaler.update()), and device-side found_inf skips (flag read back
+            # only when EMA is enabled; zero overhead when --ema-decay 0.0).
+            if ema is not None and not step_skipped:
+                ema_step_skipped = scaler_scale_decreased
+                if not ema_step_skipped and step_nonfinite is not None:
+                    ema_step_skipped = bool(step_nonfinite.item())
+                if not ema_step_skipped:
+                    ema.update(raw_train_model)
+
             tokens_seen += tokens_per_step
             tokens_since_log += tokens_per_step
 
@@ -1864,7 +2033,7 @@ def train(args: argparse.Namespace) -> dict:
                     best_val_ppl=best_val_ppl,
                     data_state=_get_data_state(),
                     scaler=scaler,
-                    extra_meta=fp8_meta,
+                    extra_meta=_ckpt_extra_meta(),
                 )
                 if args.backup_dir or args.backup_url:
                     _ASYNC_BACKUP.submit(
@@ -1947,6 +2116,30 @@ def train(args: argparse.Namespace) -> dict:
                         )
                         + "\n"
                     )
+                if ema is not None and bool(getattr(args, "ema_eval", False)):
+                    # Optional EMA-weight eval (--ema-eval): swap the fp32 shadow in,
+                    # evaluate, restore raw weights. No effect when --ema-decay 0.0.
+                    with ema.applied(raw_train_model):
+                        ema_val_loss, ema_val_ppl = evaluate_val(
+                            model, val_batches, device, autocast_ctx, num_loops=step_num_loops
+                        )
+                    print(
+                        f"[eval-ema] step {step:6d} | tok {tokens_seen:11,d} | "
+                        f"val_loss_ema {ema_val_loss:.4f} | val_ppl_ema {ema_val_ppl:.2f}",
+                        flush=True,
+                    )
+                    with metrics_path.open("a", encoding="utf-8") as f:
+                        f.write(
+                            json.dumps(
+                                {
+                                    "step": step,
+                                    "tokens_seen": tokens_seen,
+                                    "val_loss_ema": round(ema_val_loss, 4),
+                                    "val_ppl_ema": round(ema_val_ppl, 2),
+                                }
+                            )
+                            + "\n"
+                        )
                 if math.isfinite(val_ppl) and val_ppl < best_val_ppl:
                     best_val_ppl = val_ppl
                     best_ckpt = out_dir / "ckpt_best.pt"
@@ -1962,7 +2155,7 @@ def train(args: argparse.Namespace) -> dict:
                         best_val_ppl=best_val_ppl,
                         data_state=_get_data_state(),
                         scaler=scaler,
-                        extra_meta=fp8_meta,
+                        extra_meta=_ckpt_extra_meta(),
                     )
                     if args.backup_dir or args.backup_url:
                         _ASYNC_BACKUP.submit(
@@ -1984,7 +2177,7 @@ def train(args: argparse.Namespace) -> dict:
                     best_val_ppl=best_val_ppl,
                     data_state=_get_data_state(),
                     scaler=scaler,
-                    extra_meta=fp8_meta,
+                    extra_meta=_ckpt_extra_meta(),
                 )
                 link_or_copy_checkpoint(step_ckpt, latest_ckpt)
                 if args.backup_dir or args.backup_url:
@@ -2021,7 +2214,7 @@ def train(args: argparse.Namespace) -> dict:
                     best_val_ppl=best_val_ppl,
                     data_state=_get_data_state(),
                     scaler=scaler,
-                    extra_meta=fp8_meta,
+                    extra_meta=_ckpt_extra_meta(),
                 )
                 if args.backup_dir or args.backup_url:
                     _ASYNC_BACKUP.submit(

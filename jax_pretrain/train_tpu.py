@@ -492,7 +492,9 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--lr-schedule", default="wsd", choices=["wsd", "cosine"])
     p.add_argument("--warmup-frac", type=float, default=0.05)
     p.add_argument("--decay-frac", type=float, default=0.15)
-    p.add_argument("--min-lr-ratio", type=float, default=0.1)
+    p.add_argument("--min-lr-ratio", type=float, default=0.0,
+                   help="Floor of the LR schedule multiplier in [0, 1] (default 0.0 so WSD/cosine "
+                        "decay cleanly to a zero LR at the final step; CLI override preserved)")
     p.add_argument("--wsd-decay-shape", default="linear", choices=["linear", "cosine"])
     # optimizer (mirrors train.py / optim.py defaults)
     p.add_argument("--optimizer", default="muon", choices=["muon", "adamw"])
@@ -590,6 +592,8 @@ def build_parser() -> argparse.ArgumentParser:
 def main(argv: Optional[list[str]] = None) -> int:
     t_wall0 = time.monotonic()
     args = build_parser().parse_args(argv)
+    if not (0.0 <= float(args.min_lr_ratio) <= 1.0):
+        raise SystemExit(f"[train_tpu] FATAL: --min-lr-ratio must be in [0, 1], got {args.min_lr_ratio}")
     out_dir = Path(args.out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
 

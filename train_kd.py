@@ -45,6 +45,7 @@ from optim import build_optimizer, load_optimizer_state_compat
 from tokenizer_utils import load_qwen_tokenizer
 from train_sft import PackedSFTStream
 from train import (
+    EmaShadow,
     FineWebEduStream,
     SyntheticTokenStream,
     backup_checkpoint,
@@ -404,6 +405,7 @@ def extract_teacher_topk(
     chunk_size: int = 1024,
     autocast_ctx=nullcontext,
     return_logsumexp: bool = False,
+    logsumexp_temperature: float = 1.0,
 ) -> tuple[torch.Tensor, torch.Tensor] | tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """Run frozen teacher (text-only) and return (topk_indices, topk_logits) of shape (B, T, K).
 
@@ -414,8 +416,15 @@ def extract_teacher_topk(
     [B, T, V] fp32 upcast.
 
     When `return_logsumexp=True`, also returns exact per-token `logsumexp` of shape (B, T)
-    computed in fp32 per chunk without materializing full logits.
+    computed in fp32 per chunk without materializing full logits. `logsumexp_temperature`
+    scales the logits before the reduction: the returned value is
+    `logsumexp(z / logsumexp_temperature)`, i.e. the teacher logZ at that temperature,
+    so online KD at training temperature T != 1.0 can pass it as `teacher_logZ` and keep
+    the exact residual tail bucket (at the default 1.0 the computation is bitwise
+    identical to the historical T=1 logsumexp).
     """
+    if logsumexp_temperature <= 0.0:
+        raise ValueError(f"logsumexp_temperature must be > 0, got {logsumexp_temperature}")
     B, T = input_ids.shape
     out_dev = input_ids.device
     if B == 0 or T == 0:
@@ -469,7 +478,12 @@ def extract_teacher_topk(
                     topk_vals[start:end] = vals_c.float().to(out_dev, non_blocking=True)
                     if return_logsumexp:
                         assert lse_out is not None
-                        lse_c = torch.logsumexp(logits_c.float(), dim=-1)
+                        if abs(float(logsumexp_temperature) - 1.0) <= 1e-12:
+                            lse_c = torch.logsumexp(logits_c.float(), dim=-1)
+                        else:
+                            lse_c = torch.logsumexp(
+                                logits_c.float() * (1.0 / float(logsumexp_temperature)), dim=-1
+                            )
                         lse_out[start:end] = lse_c.to(out_dev, non_blocking=True)
                 assert topk_idx is not None and topk_vals is not None
                 topk_idx = topk_idx.view(B, T, -1)
@@ -488,7 +502,12 @@ def extract_teacher_topk(
             topk_idx = idx_raw.to(out_dev)
             topk_vals = vals_raw.float().to(out_dev)
             if return_logsumexp:
-                lse_out = torch.logsumexp(logits.float(), dim=-1).to(out_dev)
+                if abs(float(logsumexp_temperature) - 1.0) <= 1e-12:
+                    lse_out = torch.logsumexp(logits.float(), dim=-1).to(out_dev)
+                else:
+                    lse_out = torch.logsumexp(
+                        logits.float() * (1.0 / float(logsumexp_temperature)), dim=-1
+                    ).to(out_dev)
 
     # Convert tiny (B, T, K) inference tensors to regular tensors so downstream autograd/checkpoint
     # can safely save them for backward.
@@ -878,7 +897,12 @@ def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
         "--skew-alpha",
         type=float,
         default=0.1,
-        help="Mixing weight lambda in [0, 1) for DistiLLM --kl-mode skew (default: 0.1)",
+        help="Lambda in [0, 1) for DistiLLM --kl-mode skew: D_KL(p_T || lambda*p_T + "
+        "(1-lambda)*p_S) with p_T = teacher (arXiv:2402.03898 sec 3.1, lambda = the paper's "
+        "alpha; gradient scales by (1-lambda), so larger lambda weakens KD toward 0 at "
+        "lambda -> 1). Paper-recommended default 0.1; ablate {0.05, 0.1, 0.2, 0.35}. "
+        "Note: doc ranges like [0.5, 0.9] use the complementary student-weight convention "
+        "and map to lambda in [0.1, 0.5] here.",
     )
     p.add_argument(
         "--kd-backend",
@@ -970,7 +994,28 @@ def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
     p.add_argument("--muon-wd", type=float, default=0.03)
     p.add_argument("--muon-momentum", type=float, default=0.95)
     p.add_argument("--lr-schedule", type=str, default="cosine", choices=["wsd", "cosine"])
-    p.add_argument("--min-lr-ratio", type=float, default=0.05)
+    p.add_argument(
+        "--min-lr-ratio",
+        type=float,
+        default=0.05,
+        help="Floor of the LR schedule multiplier in [0, 1] (0.0 lets cosine/WSD decay "
+        "cleanly to a zero LR at the final step; CLI override preserved)",
+    )
+    p.add_argument(
+        "--ema-decay",
+        type=float,
+        default=0.0,
+        help="FP32 EMA shadow of student weights updated after each optimizer step "
+        "(0.0 disables, e.g. 0.999 ~ 1000-step window). Saved in checkpoints as "
+        "ema_state_dict and restored on --resume. Within one run/mix only; zero "
+        "overhead when disabled.",
+    )
+    p.add_argument(
+        "--ema-eval",
+        action="store_true",
+        help="Also evaluate the EMA shadow weights at eval points (requires --ema-decay "
+        "> 0); logs val_loss_ema/val_ppl_ema alongside the raw-weight metrics.",
+    )
     p.add_argument("--weight-decay", type=float, default=0.1)
     p.add_argument("--engram-lr-mult", type=float, default=3.0)
     p.add_argument("--engram-wd", type=float, default=0.0)
@@ -1173,6 +1218,66 @@ def _resolve_fp8_ce(cfg: Any, args: Any) -> None:
         cfg.fp8_ce = False
 
 
+def _resolve_logz_temperature(
+    temperature: float,
+    shard_logz_temp: Optional[float],
+    has_logz: bool,
+) -> tuple[float, bool, Optional[str]]:
+    """Resolve (effective_temperature, use_logz, warning_message) for offline shards.
+
+    A shard logZ stored at T_s is only exact at T_s (relative-logz trick:
+    `lp_k / T - logZ_T == log p_T(k)`); using it at a different training temperature
+    breaks normalization (sum_v exp(lp_v/T - logZ_Ts) != 1), and disabling logZ at
+    T != 1 would silently fall back to biased top-K renormalization (the b1 bias).
+    Therefore:
+      - logz_temperature mismatch -> clamp the training temperature to the shard
+        logz_temperature and KEEP using logZ (exact tail-bucket KD at that T);
+      - logZ present but logz_temperature unrecorded -> cannot validate: disable
+        logZ and clamp T -> 1.0 (top-k logprobs are exact at T=1.0);
+      - matching temperature (or T == 1.0, where logZ is not needed) -> unchanged.
+    The has_logz=False case is handled by the caller's separate clamp to T=1.0.
+    """
+    temperature = float(temperature)
+    if not has_logz or abs(temperature - 1.0) <= 1e-12:
+        return temperature, bool(has_logz), None
+    # Gate P2-7: validate the recorded logz temperature; invalid values (NaN,
+    # inf, <= 0, non-numeric) are treated as unrecorded instead of being used.
+    raw_temp = shard_logz_temp
+    if raw_temp is not None:
+        try:
+            shard_logz_temp = float(raw_temp)
+        except (TypeError, ValueError):
+            shard_logz_temp = None
+        if shard_logz_temp is not None and (
+            not math.isfinite(shard_logz_temp) or shard_logz_temp <= 0.0
+        ):
+            shard_logz_temp = None
+    if shard_logz_temp is None:
+        if raw_temp is not None:
+            return 1.0, False, (
+                f"offline shards have an invalid logz_temperature={raw_temp!r} (must be "
+                f"finite and > 0); cannot validate it against --temperature {temperature}. "
+                f"Disabling teacher_logZ and clamping --temperature -> 1.0 (top-k "
+                f"logprobs are exact at T=1.0). Re-extract with --store-logz "
+                f"--logz-temperature <T> for exact T!=1.0 KD."
+            )
+        return 1.0, False, (
+            f"offline shards have logZ but no recorded logz_temperature; cannot validate "
+            f"it against --temperature {temperature}. Disabling teacher_logZ and clamping "
+            f"--temperature -> 1.0 (top-k logprobs are exact at T=1.0). Re-extract with "
+            f"--store-logz --logz-temperature <T> for exact T!=1.0 KD."
+        )
+    if abs(float(shard_logz_temp) - temperature) > 1e-4:
+        return float(shard_logz_temp), True, (
+            f"offline shard logz_temperature={shard_logz_temp} != --temperature "
+            f"{temperature}; clamping --temperature -> {shard_logz_temp} to keep "
+            f"teacher_logZ exact (a shard logZ is only exact at its stored temperature; "
+            f"no top-K renorm). Re-extract with --logz-temperature {temperature} if you "
+            f"need a different T."
+        )
+    return temperature, True, None
+
+
 def train_kd(
     args: argparse.Namespace,
     teacher_model: Optional[nn.Module] = None,
@@ -1216,6 +1321,19 @@ def train_kd(
     if args.warmup_frac < 0.0 or args.decay_frac < 0.0 or (args.warmup_frac + args.decay_frac) > 1.0 + 1e-9:
         raise ValueError(
             f"Invalid LR fractions: warmup_frac={args.warmup_frac}, decay_frac={args.decay_frac}"
+        )
+    if not (0.0 <= float(args.min_lr_ratio) <= 1.0):
+        # 0.0 is allowed so cosine/WSD schedules can decay cleanly to a zero LR at the
+        # final step (CLI override preserved); matches train.py's validation.
+        raise ValueError(f"min_lr_ratio must be in [0, 1], got {args.min_lr_ratio}")
+    if not (0.0 <= float(getattr(args, "ema_decay", 0.0)) < 1.0):
+        raise ValueError(f"ema_decay must be in [0, 1), got {args.ema_decay}")
+    if bool(getattr(args, "ema_eval", False)) and float(getattr(args, "ema_decay", 0.0)) <= 0.0:
+        warnings.warn(
+            "--ema-eval requires --ema-decay > 0; no EMA shadow is constructed, "
+            "so EMA eval is skipped (gate P2-6).",
+            UserWarning,
+            stacklevel=2,
         )
 
     set_seed(args.seed)
@@ -1437,6 +1555,27 @@ def train_kd(
         teacher_chunked = _resolve_teacher_backbone_and_head(teacher) is not None
         teacher_autocast_ctx = _build_teacher_autocast_ctx(teacher, args.teacher_dtype, use_cuda)
 
+    if vllm_teacher is not None and float(args.temperature) != 1.0:
+        # vLLM /v1/completions returns prompt log-probs at T=1.0 only (the API exposes
+        # no full-vocab logZ), so T != 1.0 cannot be exact: without teacher_logZ the
+        # tail bucket deactivates and the loss silently falls back to biased top-K
+        # renormalization at the wrong temperature (the b1 bias). Clamp to T=1.0 with
+        # a loud warning, matching the offline no-logz path; use the HF teacher path
+        # (which computes logZ at the training temperature) for exact T != 1.0 KD.
+        warnings.warn(
+            f"vLLM teacher provides T=1.0 log-probs only (no logZ); clamping "
+            f"--temperature {args.temperature} -> 1.0 to keep KD exact (no top-K "
+            f"renorm at the wrong temperature).",
+            UserWarning,
+            stacklevel=2,
+        )
+        print(
+            f"[kd] WARNING: vllm teacher logprobs are T=1.0 only (no logZ); clamping "
+            f"--temperature {args.temperature} -> 1.0.",
+            flush=True,
+        )
+        args.temperature = 1.0
+
     if args.engram_lr_mult == 0.0:
         engram_mod = getattr(student, "engram_table", None)
         if engram_mod is not None:
@@ -1550,24 +1689,13 @@ def train_kd(
         offline_use_logz = offline_has_logz
         if offline_has_logz and float(args.temperature) != 1.0:
             shard_logz_temp = getattr(offline_stream, "logz_temperature", None)
-            if (
-                shard_logz_temp is not None
-                and abs(float(shard_logz_temp) - float(args.temperature)) > 1e-4
-            ):
-                warnings.warn(
-                    f"Offline logit shards have logz_temperature={shard_logz_temp} != "
-                    f"--temperature {args.temperature}; disabling teacher_logZ and falling back "
-                    f"to top-K renormalization.",
-                    UserWarning,
-                    stacklevel=2,
-                )
-                print(
-                    f"[kd] WARNING: offline shard logz_temperature={shard_logz_temp} != "
-                    f"--temperature {args.temperature}; disabling teacher_logZ and falling back "
-                    f"to top-K renormalization.",
-                    flush=True,
-                )
-                offline_use_logz = False
+            new_temp, offline_use_logz, warn_msg = _resolve_logz_temperature(
+                float(args.temperature), shard_logz_temp, offline_has_logz
+            )
+            if warn_msg is not None:
+                warnings.warn(warn_msg, UserWarning, stacklevel=2)
+                print(f"[kd] WARNING: {warn_msg}", flush=True)
+            args.temperature = new_temp
         # P1 fix: when shards have has_logz=False (no logZ stored), the top-k
         # logprobs are only valid at T=1.0. Using T!=1.0 would silently produce
         # wrong KD targets. Clamp to 1.0 with a loud warning instead of silently
@@ -1677,6 +1805,23 @@ def train_kd(
             if use_cuda and rng_state.get("cuda") is not None:
                 torch.cuda.set_rng_state_all(rng_state["cuda"])
 
+    # Optional FP32 EMA shadow (--ema-decay > 0). Zero overhead when disabled: no
+    # shadow tensors are allocated and the loop only pays `is not None` checks.
+    ema: Optional[EmaShadow] = None
+    if float(getattr(args, "ema_decay", 0.0)) > 0.0:
+        ema = EmaShadow(raw_student, float(args.ema_decay))
+        if resume_payload is not None and "ema_state_dict" in resume_payload:
+            ema.load_state_dict(resume_payload["ema_state_dict"], raw_student)
+            print(
+                f"[ema] restored fp32 shadow from {resume_path} (decay={ema.decay})",
+                flush=True,
+            )
+        else:
+            print(
+                f"[ema] fp32 shadow initialized from current weights (decay={ema.decay})",
+                flush=True,
+            )
+
     kd_extra_meta = {
         "loop_range": {"min": loop_min, "max": loop_max},
         "fp8": {"enabled": bool(args.fp8), "recipe": args.fp8_recipe},
@@ -1693,6 +1838,13 @@ def train_kd(
         "teacher_top_k": offline_stream.top_k if offline_stream is not None else args.top_k,
     }
 
+    def _kd_ckpt_extra_meta() -> dict[str, Any]:
+        meta = dict(kd_extra_meta)
+        if ema is not None:
+            meta["ema_state_dict"] = ema.state_dict()
+            meta["ema_decay"] = ema.decay
+        return meta
+
     if offline_stream is not None:
         teacher_desc = (
             f"offline:{offline_stream.teacher}"
@@ -1707,10 +1859,20 @@ def train_kd(
         if (offline_logits_mode and offline_stream is not None)
         else int(args.top_k)
     )
-    if use_tail_bucket and float(args.temperature) != 1.0 and not offline_use_logz:
+    # Safety net: after the temperature clamps above, T != 1.0 without teacher_logZ
+    # should be unreachable (offline no-logz shards clamp T -> 1.0, logz-temperature
+    # mismatches clamp T -> shard logz_temperature, vllm clamps T -> 1.0, and the
+    # online HF teacher computes logZ at the training temperature whenever the tail
+    # bucket is active). Warn loudly if a future code path reintroduces the b1 renorm.
+    if (
+        use_tail_bucket
+        and float(args.temperature) != 1.0
+        and not offline_use_logz
+        and offline_logits_mode
+    ):
         print(
             f"[kd] WARNING: --tail-bucket is enabled but temperature={args.temperature} != 1.0 "
-            f"(without teacher_logZ, exact tail_bucket is disabled and falls back to top-K "
+            f"without teacher_logZ (exact tail_bucket is disabled and falls back to top-K "
             f"renormalization; use --temperature 1.0 for exact residual tail-bucket KD).",
             flush=True,
         )
@@ -1827,7 +1989,12 @@ def train_kd(
                         )
                     else:
                         assert teacher is not None
-                        need_lse = use_tail_bucket and float(args.temperature) == 1.0
+                        # P2 (swarm post #6 gap b): compute the teacher logZ at the
+                        # TRAINING temperature whenever the tail bucket is active, so
+                        # online KD at T != 1.0 keeps the exact residual tail bucket.
+                        # Previously logZ was only computed at T == 1.0, so the online
+                        # default T=2.0 silently ran biased top-K renormalization.
+                        need_lse = use_tail_bucket
                         if need_lse:
                             topk_idx, topk_logits, teacher_logZ = extract_teacher_topk(
                                 teacher,
@@ -1836,6 +2003,7 @@ def train_kd(
                                 chunk_size=teacher_chunk_size,
                                 autocast_ctx=teacher_autocast_ctx,
                                 return_logsumexp=True,
+                                logsumexp_temperature=float(args.temperature),
                             )
                         else:
                             topk_idx, topk_logits = extract_teacher_topk(
@@ -2107,9 +2275,16 @@ def train_kd(
                 or step == total_steps
             )
             cached_log_vals: Optional[tuple[float, float, float]] = None
+            scaler_scale_decreased = False
             if scaler.is_enabled():
+                # Gate P1-4: detect GradScaler-skipped steps via the scale
+                # decrease across scaler.update() (read only when EMA is enabled;
+                # zero overhead otherwise).
+                scale_before = float(scaler.get_scale()) if ema is not None else None
                 scaler.step(optimizer)
                 scaler.update()
+                if ema is not None:
+                    scaler_scale_decreased = float(scaler.get_scale()) < scale_before
             else:
                 if grad_norm_t is not None:
                     if is_log_step:
@@ -2141,6 +2316,14 @@ def train_kd(
             # raw value). Device-side, no host sync.
             if not step_skipped and getattr(raw_student, "quad_c_det", None) is not None:
                 raw_student.project_quad_c_det_()
+
+            # FP32 EMA shadow update, AFTER the quad_c_det projection so the
+            # shadow averages the projected values (gate P1-4). Runs only when
+            # the optimizer step actually applied: host-checked skips
+            # (step_skipped) and GradScaler skips (scale decrease across
+            # scaler.update()). No-op when --ema-decay 0.0.
+            if ema is not None and not step_skipped and not scaler_scale_decreased:
+                ema.update(raw_student)
 
             tokens_seen += tokens_per_step
             tokens_since_log += tokens_per_step
@@ -2198,6 +2381,30 @@ def train_kd(
                             )
                             + "\n"
                         )
+                    if ema is not None and bool(getattr(args, "ema_eval", False)):
+                        # Optional EMA-weight eval (--ema-eval): swap the fp32 shadow
+                        # in, evaluate, restore raw weights. No effect when ema is None.
+                        with ema.applied(raw_student):
+                            ema_val_loss, ema_val_ppl = evaluate_val(
+                                student, val_batches, device, autocast_ctx
+                            )
+                        print(
+                            f"[kd-eval-ema] step {step:6d} | val_loss_ema {ema_val_loss:.4f} | "
+                            f"val_ppl_ema {ema_val_ppl:.2f}",
+                            flush=True,
+                        )
+                        with metrics_path.open("a", encoding="utf-8") as f:
+                            f.write(
+                                json.dumps(
+                                    {
+                                        "step": step,
+                                        "tokens_seen": tokens_seen,
+                                        "val_loss_ema": round(ema_val_loss, 4),
+                                        "val_ppl_ema": round(ema_val_ppl, 2),
+                                    }
+                                )
+                                + "\n"
+                            )
                     if math.isfinite(val_ppl) and val_ppl < best_val_ppl:
                         best_val_ppl = val_ppl
                         save_checkpoint(
@@ -2214,7 +2421,7 @@ def train_kd(
                             scaler=scaler,
                             backup_dir=args.backup_dir,
                             backup_url=args.backup_url,
-                            extra_meta=kd_extra_meta,
+                            extra_meta=_kd_ckpt_extra_meta(),
                         )
                 else:
                     print(f"[kd-eval] warning: skipping eval at step {step} (val_batches is empty)", flush=True)
@@ -2234,7 +2441,7 @@ def train_kd(
                     best_val_ppl=best_val_ppl,
                     data_state=_get_data_state(),
                     scaler=scaler,
-                    extra_meta=kd_extra_meta,
+                    extra_meta=_kd_ckpt_extra_meta(),
                 )
                 link_or_copy_checkpoint(step_ckpt, latest_ckpt)
                 if args.backup_dir or args.backup_url:
@@ -2265,7 +2472,7 @@ def train_kd(
                 scaler=scaler,
                 backup_dir=args.backup_dir,
                 backup_url=args.backup_url,
-                extra_meta=kd_extra_meta,
+                extra_meta=_kd_ckpt_extra_meta(),
             )
             link_or_copy_checkpoint(final_ckpt, out_dir / "ckpt_latest.pt")
     finally:
