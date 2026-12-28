@@ -1170,7 +1170,9 @@ def _state_compatible_with_group(st: dict[str, Any], group: dict[str, Any]) -> b
         # Lazy Lion keeps a single BF16 `exp_avg` momentum buffer (no exp_avg_sq,
         # no step). Without this branch the final return below rejects every
         # lazy_lion state, silently dropping the engram momentum on resume.
-        return "exp_avg" in st
+        # Must also reject AdamW/row_sparse states (which have exp_avg_sq) so an
+        # AdamW checkpoint is never mistaken for a Lazy Lion state.
+        return "exp_avg" in st and "exp_avg_sq" not in st
     if bool(group.get("row_sparse", False)):
         return "exp_avg" in st and "exp_avg_sq" in st
     return "exp_avg" in st and "exp_avg_sq" in st and "step" in st
@@ -1184,16 +1186,53 @@ def _load_state_dict_preserving_row_step(
     optimizer: torch.optim.Optimizer,
     sd: dict[str, Any],
 ) -> None:
+    # Snapshot the saved state dtypes per param so we can restore them after load
+    # when torch.optim.preserve_state_dtype_on_load is unavailable (older torch)
+    # -- without it, load_state_dict casts bf16 state (e.g. Lazy Lion exp_avg) to
+    # the param dtype (fp32), silently doubling optimizer VRAM and changing math.
+    saved_dtypes: dict[int, dict[str, torch.dtype]] = {}
+    saved_state = sd.get("state", {})
+    for pid, st in saved_state.items():
+        if isinstance(st, dict):
+            saved_dtypes[int(pid)] = {
+                k: v.dtype for k, v in st.items() if isinstance(v, torch.Tensor)
+            }
+
     preserve_ctx = getattr(torch.optim, "preserve_state_dtype_on_load", None)
     if callable(preserve_ctx):
         with preserve_ctx(True):
             optimizer.load_state_dict(sd)
     else:
         optimizer.load_state_dict(sd)
+
+    # Restore saved dtypes for state tensors that load_state_dict may have cast.
+    # Map saved param ids -> current params via the param_groups ordering.
+    cur_params: list[torch.Tensor] = []
+    for g in optimizer.param_groups:
+        cur_params.extend(g["params"])
+    saved_groups = sd.get("param_groups", [])
+    saved_order: list[int] = []
+    for sg in saved_groups:
+        saved_order.extend(int(pid) for pid in sg.get("params", []))
     for st in optimizer.state.values():
-        if isinstance(st, dict) and isinstance(st.get("row_step"), torch.Tensor):
+        if not isinstance(st, dict):
+            continue
+        if isinstance(st.get("row_step"), torch.Tensor):
             if st["row_step"].dtype != torch.int64:
                 st["row_step"] = st["row_step"].to(dtype=torch.int64)
+    # Walk current params in order; match to saved ids by position within groups.
+    if len(saved_order) == len(cur_params):
+        for pid, p in zip(saved_order, cur_params):
+            st = optimizer.state.get(p)
+            if not isinstance(st, dict):
+                continue
+            dtypes = saved_dtypes.get(pid)
+            if not dtypes:
+                continue
+            for k, dt in dtypes.items():
+                v = st.get(k)
+                if isinstance(v, torch.Tensor) and v.dtype != dt and v.dtype.is_floating_point and dt.is_floating_point:
+                    st[k] = v.to(dtype=dt)
 
 
 def load_optimizer_state_compat(
@@ -1231,6 +1270,18 @@ def load_optimizer_state_compat(
             if bool(sg.get("row_sparse", False)) != bool(cg.get("row_sparse", False)):
                 exact_match = False
                 break
+            if bool(sg.get("lazy_lion", False)) != bool(cg.get("lazy_lion", False)):
+                exact_match = False
+                break
+            if bool(sg.get("use_muon_gs", False)) != bool(cg.get("use_muon_gs", False)):
+                exact_match = False
+                break
+            if bool(sg.get("use_pe6", False)) != bool(cg.get("use_pe6", False)):
+                exact_match = False
+                break
+            if float(sg.get("samuon_gamma", 1.0)) != float(cg.get("samuon_gamma", 1.0)):
+                exact_match = False
+                break
             if len(sg.get("params", [])) != len(cg["params"]):
                 exact_match = False
                 break
@@ -1260,7 +1311,11 @@ def load_optimizer_state_compat(
             "param_splits",
             "param_split_dims",
             "row_sparse",
+            "lazy_lion",
             "lazy_lion_betas",
+            "use_muon_gs",
+            "use_pe6",
+            "samuon_gamma",
         )
         preserved = [
             {k: g[k] for k in _preserve_keys if k in g}

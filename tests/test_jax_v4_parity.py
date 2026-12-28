@@ -708,13 +708,131 @@ def test_v4_lazy_lion_step_parity():
     engram_state = new_state.groups["engram_tables"]
     assert engram_state.exp_avg["engram_table.engram_uni.weight"].dtype == jnp.bfloat16
 
+    # exp_avg values must match between PyTorch and JAX after stepping (not just
+    # weights) -- a future beta2 mismatch would silently drift momentum otherwise.
+    pt_param_by_name = {n: p for n, p in pt_model.named_parameters()}
+    for k in engram_state.exp_avg:
+        jax_m = np.array(engram_state.exp_avg[k], dtype=np.float32)
+        pt_p = pt_param_by_name[k]
+        pt_st = pt_opt.state[pt_p]
+        assert "exp_avg" in pt_st, f"pt lazy lion state missing exp_avg for {k}"
+        assert "exp_avg_sq" not in pt_st, f"pt lazy lion state has exp_avg_sq for {k}"
+        pt_m = pt_st["exp_avg"].detach().float().numpy()
+        assert pt_st["exp_avg"].dtype == torch.bfloat16, (
+            f"pt exp_avg dtype {pt_st['exp_avg'].dtype} != bfloat16 for {k}"
+        )
+        m_diff = float(np.max(np.abs(pt_m - jax_m)))
+        assert m_diff == 0.0, f"exp_avg mismatch on {k}: max diff {m_diff}"
+
     # untouched rows bit-identical on both sides
     key = "engram_table.engram_uni.weight"
     w_before = pt_before[key].numpy()
     w_pt = pt_post[key]
     assert np.array_equal(w_pt[::3], w_before[::3]), "pt touched zero-grad rows"
     assert np.array_equal(jax_after[key][::3], w_before[::3]), "jax touched zero-grad rows"
-    print(f"  [OK] lazy lion 1-step max diff {max_diff:.2e} (worst={worst}), bf16 state, rows bit-identical")
+    print(f"  [OK] lazy lion 1-step max diff {max_diff:.2e} (worst={worst}), bf16 state, rows bit-identical, exp_avg bit-identical")
+
+
+# ---------------------------------------------------------------------------
+# P0 regression: BF16 Lazy Lion opt_state must survive a checkpoint round-trip
+# ---------------------------------------------------------------------------
+
+
+def test_v4_lazy_lion_checkpoint_opt_state_roundtrip(tmp_path):
+    """P0-1 regression: saving + reloading a v4 JAX checkpoint whose optimizer
+    is Lazy Lion (BF16 exp_avg) must restore opt_state bit-for-bit -- np.savez
+    stores bfloat16 leaves as raw ``|V2`` void arrays, and the loader must view
+    them back as bfloat16 before ``jnp.asarray`` (otherwise every resume crashes
+    with ``TypeError: Dtype |V2 is not a valid JAX array type``).
+
+    Also verifies a clean post-resume training step produces finite updates.
+    """
+    import optax
+
+    from jax_pretrain.checkpoint import load_jax_checkpoint, save_jax_checkpoint
+
+    cfg = _small_v4_cfg("looped_engram_50m_v4")
+    pt_model = build_model(cfg, load_canon_from_tokenizer=False)
+    jax_params = _copy_weights(pt_model, init_params(cfg, jax.random.PRNGKey(0)), cfg)
+
+    tx, _labels = jax_build_optimizer(
+        cfg, jax_params, optimizer_name="muon", lr=6e-4, muon_lr=2e-3,
+        engram_lr_mult=5.0, engram_weight_decay=0.0,
+        betas=(0.9, 0.99), engram_lazy_lion=True, engram_beta2=0.99,
+    )
+    opt_state = tx.init(jax_params)
+
+    # Confirm the Lazy Lion state really carries BF16 exp_avg leaves.
+    engram_state = opt_state.groups["engram_tables"]
+    assert engram_state.exp_avg["engram_table.engram_uni.weight"].dtype == jnp.bfloat16
+
+    # Two real steps so exp_avg is non-trivial (non-zero momentum).
+    rng = np.random.default_rng(11)
+    grads_np = {}
+    for k in jax_params:
+        if k.startswith("engram_table."):
+            g = rng.normal(size=jax_params[k].shape).astype(np.float32)
+            g[::3] = 0.0
+            grads_np[k] = g
+        else:
+            grads_np[k] = np.zeros(jax_params[k].shape, dtype=np.float32)
+    grads = {k: jnp.array(v) for k, v in grads_np.items()}
+    params = jax_params
+    for _ in range(2):
+        updates, opt_state = tx.update(grads, opt_state, params)
+        params = optax.apply_updates(params, updates)
+
+    # Snapshot the pre-save opt_state leaves (with dtypes) for comparison.
+    pre_leaves, pre_treedef = jax.tree_util.tree_flatten(opt_state)
+    pre_meta = [(str(np.asarray(jax.device_get(l)).dtype), np.asarray(jax.device_get(l)).shape)
+                for l in pre_leaves]
+
+    ckpt_dir = tmp_path / "ckpt_lazy_lion"
+    save_jax_checkpoint(
+        ckpt_dir, params, opt_state, cfg,
+        step=2, tokens_seen=1234, rng_key=jax.random.PRNGKey(7),
+    )
+
+    res = load_jax_checkpoint(ckpt_dir)
+    assert res["opt_state"] is not None, "opt_state missing after reload"
+
+    post_leaves, post_treedef = jax.tree_util.tree_flatten(res["opt_state"])
+    assert str(pre_treedef) == str(post_treedef), "opt treedef mismatch after reload"
+    assert len(pre_leaves) == len(post_leaves)
+    bf16_checked = 0
+    for i, (a, b) in enumerate(zip(pre_leaves, post_leaves)):
+        a_np = np.asarray(jax.device_get(a))
+        b_np = np.asarray(jax.device_get(b))
+        # dtype must be restored exactly (this is the P0-1 crash: |V2 void dtype)
+        assert str(a_np.dtype) == str(b_np.dtype), (
+            f"leaf {i}: dtype {a_np.dtype} != {b_np.dtype} after reload"
+        )
+        assert a_np.shape == b_np.shape, f"leaf {i}: shape mismatch"
+        if str(a_np.dtype) == "bfloat16":
+            bf16_checked += 1
+            # bit-for-bit: compare raw bytes
+            assert a_np.tobytes() == b_np.tobytes(), f"leaf {i}: bf16 bytes differ"
+        else:
+            assert np.array_equal(a_np, b_np), f"leaf {i}: values differ"
+    assert bf16_checked > 0, "no bfloat16 leaves found in opt_state -- test is not exercising the P0-1 path"
+
+    # params must also round-trip exactly
+    for k in params:
+        assert np.array_equal(
+            np.asarray(res["params"][k]), np.asarray(params[k])
+        ), f"param {k} differs after reload"
+
+    # Clean post-resume training step: updates must be finite and opt_state usable.
+    resumed_state = res["opt_state"]
+    resumed_params = res["params"]
+    updates, new_state = tx.update(grads, resumed_state, resumed_params)
+    new_params = optax.apply_updates(resumed_params, updates)
+    for k in new_params:
+        arr = np.asarray(new_params[k])
+        assert np.all(np.isfinite(arr)), f"post-resume param {k} has non-finite values"
+    new_engram = new_state.groups["engram_tables"]
+    assert new_engram.exp_avg["engram_table.engram_uni.weight"].dtype == jnp.bfloat16
+    print(f"  [OK] lazy lion checkpoint round-trip: {bf16_checked} bf16 leaves bit-exact, post-resume step finite")
 
 
 # ---------------------------------------------------------------------------

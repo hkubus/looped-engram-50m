@@ -314,6 +314,163 @@ def test_lazy_lion_exp_avg_preserved_across_resume():
     )
 
 
+def test_lazy_lion_state_compat_rejects_adamw_state():
+    """P2-1 regression: `_state_compatible_with_group` must not accept an
+    AdamW/row_sparse state (which has `exp_avg_sq`) as a Lazy Lion state.
+    Before the fix, the lazy_lion branch only checked `"exp_avg" in st`, so an
+    AdamW checkpoint resumed into a lazy_lion group would be silently accepted
+    and then misinterpreted.
+    """
+    from optim import _state_compatible_with_group
+
+    lazy_lion_group = {"lazy_lion": True}
+    adamw_group = {"lazy_lion": False, "row_sparse": False}
+    row_sparse_group = {"row_sparse": True}
+
+    # A genuine Lazy Lion state: single exp_avg, no exp_avg_sq, no step.
+    ll_state = {"exp_avg": torch.zeros(4, 4, dtype=torch.bfloat16)}
+    assert _state_compatible_with_group(ll_state, lazy_lion_group)
+
+    # An AdamW state has exp_avg + exp_avg_sq + step -- must NOT match lazy_lion.
+    adamw_state = {
+        "exp_avg": torch.zeros(4, 4),
+        "exp_avg_sq": torch.zeros(4, 4),
+        "step": torch.tensor(1.0),
+    }
+    assert not _state_compatible_with_group(adamw_state, lazy_lion_group), (
+        "AdamW state accepted as Lazy Lion state"
+    )
+    # ...but must match the AdamW group.
+    assert _state_compatible_with_group(adamw_state, adamw_group)
+
+    # A row_sparse AdamW state (exp_avg + exp_avg_sq, no step) must not match
+    # lazy_lion either.
+    rs_state = {"exp_avg": torch.zeros(4, 4), "exp_avg_sq": torch.zeros(4, 4)}
+    assert not _state_compatible_with_group(rs_state, lazy_lion_group), (
+        "row_sparse state accepted as Lazy Lion state"
+    )
+    assert _state_compatible_with_group(rs_state, row_sparse_group)
+
+
+def test_lazy_lion_exp_avg_bf16_dtype_preserved_without_torch_preserve_ctx():
+    """P2-1 regression: `_load_state_dict_preserving_row_step` must preserve the
+    BF16 dtype of Lazy Lion `exp_avg` even when
+    `torch.optim.preserve_state_dtype_on_load` is unavailable (older torch).
+    Without the fix, `load_state_dict` casts bf16 state to the param dtype
+    (fp32), silently doubling optimizer VRAM and changing the update math.
+    """
+    import copy
+    import torch.nn as nn
+
+    from optim import build_optimizer, load_optimizer_state_compat
+    import optim as optim_mod
+
+    class TinyModel(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.engram_table = nn.Module()
+            self.engram_table.weight = nn.Parameter(torch.randn(64, 32))
+            self.linear = nn.Linear(32, 32)
+
+    torch.manual_seed(123)
+    model = TinyModel()
+    opt = build_optimizer(model, optimizer_name="muon", engram_lazy_lion=True)
+
+    p = model.engram_table.weight
+    for _ in range(3):
+        g = torch.randn_like(p)
+        g[::4] = 0.0
+        p.grad = g
+        model.linear.weight.grad = torch.randn_like(model.linear.weight)
+        model.linear.bias.grad = torch.randn_like(model.linear.bias)
+        opt.step()
+
+    exp_avg_before = opt.state[p]["exp_avg"].clone()
+    assert exp_avg_before.dtype == torch.bfloat16
+    saved_sd = copy.deepcopy(opt.state_dict())
+
+    # Simulate an older torch without preserve_state_dtype_on_load by hiding it.
+    original_ctx = getattr(torch.optim, "preserve_state_dtype_on_load", None)
+    try:
+        # Monkeypatch: remove the context manager so the fallback path runs.
+        delattr(torch.optim, "preserve_state_dtype_on_load")
+        # Also verify the attribute is really gone from the module namespace.
+        assert not hasattr(torch.optim, "preserve_state_dtype_on_load")
+
+        model2 = TinyModel()
+        model2.load_state_dict(model.state_dict())
+        opt2 = build_optimizer(model2, optimizer_name="muon", engram_lazy_lion=True)
+        status = load_optimizer_state_compat(
+            opt2, copy.deepcopy(saved_sd), model2, saved_model_sd=model.state_dict()
+        )
+        p2 = model2.engram_table.weight
+        assert "exp_avg" in opt2.state[p2], f"exp_avg missing (status={status!r})"
+        assert opt2.state[p2]["exp_avg"].dtype == torch.bfloat16, (
+            f"exp_avg dtype {opt2.state[p2]['exp_avg'].dtype} != bfloat16 "
+            "after resume without preserve_state_dtype_on_load"
+        )
+        assert torch.equal(opt2.state[p2]["exp_avg"], exp_avg_before), (
+            "exp_avg values not preserved bit-for-bit without preserve ctx"
+        )
+    finally:
+        # Restore the original context manager.
+        if original_ctx is not None:
+            torch.optim.preserve_state_dtype_on_load = original_ctx
+
+
+def test_lazy_lion_resume_rejects_adamw_checkpoint():
+    """P2-1 end-to-end: resuming an AdamW checkpoint into a Lazy Lion optimizer
+    must not silently accept the AdamW state as Lazy Lion state. The
+    `exact_match` path must reject it (lazy_lion flag mismatch + state compat),
+    falling through to a clean reset rather than corrupting the momentum.
+    """
+    import copy
+    import torch.nn as nn
+
+    from optim import build_optimizer, load_optimizer_state_compat
+
+    class TinyModel(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.engram_table = nn.Module()
+            self.engram_table.weight = nn.Parameter(torch.randn(64, 32))
+            self.linear = nn.Linear(32, 32)
+
+    torch.manual_seed(7)
+    model = TinyModel()
+
+    # Train with plain AdamW (no lazy lion) to produce an AdamW checkpoint.
+    opt_adamw = build_optimizer(model, optimizer_name="muon", engram_lazy_lion=False)
+    p = model.engram_table.weight
+    for _ in range(3):
+        p.grad = torch.randn_like(p)
+        model.linear.weight.grad = torch.randn_like(model.linear.weight)
+        model.linear.bias.grad = torch.randn_like(model.linear.bias)
+        opt_adamw.step()
+    adamw_sd = copy.deepcopy(opt_adamw.state_dict())
+    # Sanity: the engram param state has exp_avg_sq (AdamW), not lazy lion.
+    assert "exp_avg_sq" in opt_adamw.state[p], "expected AdamW state with exp_avg_sq"
+
+    # Now try to resume that AdamW checkpoint into a Lazy Lion optimizer.
+    model2 = TinyModel()
+    model2.load_state_dict(model.state_dict())
+    opt_ll = build_optimizer(model2, optimizer_name="muon", engram_lazy_lion=True)
+    status = load_optimizer_state_compat(
+        opt_ll, copy.deepcopy(adamw_sd), model2, saved_model_sd=model.state_dict()
+    )
+    p2 = model2.engram_table.weight
+    st = opt_ll.state.get(p2, {})
+    # Must NOT have accepted the AdamW exp_avg_sq state as a lazy lion state.
+    # Either the state was reset (empty) or it has only exp_avg (no exp_avg_sq).
+    assert "exp_avg_sq" not in st, (
+        f"AdamW exp_avg_sq leaked into Lazy Lion resume (status={status!r})"
+    )
+    # The exact-match path must not have been taken (lazy_lion flag differs).
+    assert status != "exact", (
+        "AdamW checkpoint incorrectly matched as exact for Lazy Lion optimizer"
+    )
+
+
 # ---------------------------------------------------------------------------
 # zeropower_via_polar_express6 bf16
 # ---------------------------------------------------------------------------

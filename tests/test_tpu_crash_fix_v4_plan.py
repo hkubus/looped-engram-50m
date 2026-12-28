@@ -358,6 +358,131 @@ def test_build_stage1_train_args_accepts_plan_extra():
 
 
 # ---------------------------------------------------------------------------
+# P0-2 regression: kaggle_runner must not forward train_tpu flags to the
+# ablate_and_pretrain orchestrator parser (exit code 2 crash at startup)
+# ---------------------------------------------------------------------------
+
+
+def test_kaggle_runner_ab_fwd_parses_with_orchestrator_parser():
+    """P0-2 regression: kaggle_runner used to append
+    ``plan_mod.extra_args_to_cli(plan, phase="ablation")`` (emitting
+    ``--engram-lazy-lion --decay-frac 0.0``) onto ``ab_fwd``, which
+    ``ablate_and_pretrain.build_parser()`` rejects with exit code 2
+    (``unrecognized arguments``). The orchestrator reads kaggle_plan.json
+    itself and routes those extras to the train_tpu argv, so the runner must
+    not forward them. This test simulates the runner constructing ``ab_fwd``
+    from the real kaggle_plan.json and parses it with the orchestrator parser.
+    """
+    from jax_pretrain import ablate_and_pretrain as ap
+    from jax_pretrain import kaggle_runner as kr
+    from jax_pretrain import plan as plan_mod
+    from jax_pretrain import train_tpu
+
+    plan = plan_mod.load_plan()
+    assert plan, "kaggle_plan.json missing or invalid"
+    assert plan_mod.resolve_mode(plan, "") == "ablate-and-pretrain"
+
+    # The plan's ablation extra args include train_tpu-only flags.
+    plan_ablation_extra = plan_mod.extra_args_to_cli(plan, phase="ablation")
+    assert "--engram-lazy-lion" in plan_ablation_extra
+    assert "--decay-frac" in plan_ablation_extra
+
+    # Reproduce the OLD crash: forwarding plan extras to the orchestrator parser.
+    try:
+        ap.build_parser().parse_args(plan_ablation_extra)
+        pytest.fail("orchestrator parser accepted train_tpu flags -- crash not reproduced")
+    except SystemExit as e:
+        assert e.code == 2, f"expected exit code 2, got {e.code}"
+
+    # Now simulate the NEW runner code path: build ab_fwd the way run_kaggle_session
+    # does and verify the orchestrator parser accepts it.
+    args, unknown = kr.build_parser().parse_known_args([])
+
+    orch_parser = ap.build_parser()
+    orch_flags = {opt for a in orch_parser._actions for opt in a.option_strings}
+    tpu_parser = train_tpu.build_parser()
+    tpu_flag_takes_value = {
+        opt: a.nargs != 0 for a in tpu_parser._actions for opt in a.option_strings
+    }
+
+    def _orch_only(tokens):
+        kept, skip = [], False
+        for tok in tokens:
+            if skip:
+                skip = False
+                continue
+            if tok.startswith("--"):
+                flag = tok.split("=", 1)[0]
+                if flag not in orch_flags:
+                    skip = ("=" not in tok) and tpu_flag_takes_value.get(flag, False)
+                    continue
+            kept.append(tok)
+        return kept
+
+    ab_fwd: list[str] = []
+    if args.data_path:
+        ab_fwd += ["--data-path", args.data_path]
+    ab_fwd += [
+        "--out-dir", args.out_dir,
+        "--max-wall-minutes", str(args.max_wall_mins),
+        "--export-pt" if args.export_pt else "--no-export-pt",
+    ]
+    if args.shard_engram:
+        ab_fwd.append("--shard-engram")
+    if args.backup_url:
+        ab_fwd += ["--stage1-backup-url", args.backup_url]
+    ab_fwd += _orch_only(unknown)
+
+    # Even if plan extras were (incorrectly) appended, the filter drops them.
+    ab_fwd += _orch_only(plan_ablation_extra)
+
+    parsed = ap.build_parser().parse_args(ab_fwd)  # must not raise SystemExit(2)
+    assert parsed.out_dir == args.out_dir
+
+
+def test_kaggle_runner_ab_fwd_drops_train_tpu_flags_with_warning(capsys):
+    """Runner filters unknown CLI flags down to orchestrator-accepted ones and
+    warns about dropped train_tpu flags instead of crashing. Boolean train_tpu
+    flags (--engram-lazy-lion) take no value; scalar ones (--decay-frac) do."""
+    from jax_pretrain import ablate_and_pretrain as ap
+    from jax_pretrain import train_tpu
+
+    orch_parser = ap.build_parser()
+    orch_flags = {opt for a in orch_parser._actions for opt in a.option_strings}
+    tpu_parser = train_tpu.build_parser()
+    tpu_flag_takes_value = {
+        opt: a.nargs != 0 for a in tpu_parser._actions for opt in a.option_strings
+    }
+
+    def _orch_only(tokens):
+        kept, dropped, skip = [], [], False
+        for tok in tokens:
+            if skip:
+                skip = False
+                continue
+            if tok.startswith("--"):
+                flag = tok.split("=", 1)[0]
+                if flag not in orch_flags:
+                    dropped.append(flag)
+                    skip = ("=" not in tok) and tpu_flag_takes_value.get(flag, False)
+                    continue
+            kept.append(tok)
+        return kept, dropped
+
+    # train_tpu flags mixed with orchestrator flags.
+    # --engram-lazy-lion is boolean (no value), --decay-frac takes a value.
+    tokens = ["--engram-lazy-lion", "--decay-frac", "0.0", "--synthetic", "--seed", "123"]
+    kept, dropped = _orch_only(tokens)
+    assert "--engram-lazy-lion" in dropped
+    assert "--decay-frac" in dropped
+    # both train_tpu flags and the decay-frac value must be gone; orchestrator
+    # flags must survive intact
+    assert kept == ["--synthetic", "--seed", "123"], f"kept={kept}"
+    # the kept tokens must parse cleanly with the orchestrator parser
+    ap.build_parser().parse_args(kept)
+
+
+# ---------------------------------------------------------------------------
 # 4. compile + step smoke test with phase/RSS logging
 # ---------------------------------------------------------------------------
 

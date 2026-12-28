@@ -620,6 +620,37 @@ def _save_opt_state(path: Path, opt_state: Any) -> dict[str, Any]:
     }
 
 
+def _restore_leaf_dtype(arr: np.ndarray, dtype_str: str) -> np.ndarray:
+    """Reinterpret a raw npz leaf as the dtype recorded at save time.
+
+    ``np.savez`` cannot represent extended dtypes (``ml_dtypes.bfloat16`` etc.):
+    it writes them as raw opaque bytes (``|V2``) and ``np.load`` hands them back
+    with that void dtype, which ``jnp.asarray`` rejects. ``leaf_meta`` recorded
+    the true dtype string at save time, so view the buffer back as that dtype.
+    """
+    if dtype_str in ("bfloat16", "float8_e4m3fn", "float8_e5m2", "float4_e2m1fn"):
+        try:
+            import ml_dtypes
+
+            target = np.dtype(dtype_str)
+        except (ImportError, TypeError):
+            target = None
+        if target is not None and arr.dtype != target:
+            if arr.dtype.kind == "V" and arr.dtype.itemsize == target.itemsize:
+                return arr.view(target)
+            return arr.astype(target)
+    elif arr.dtype.kind == "V":
+        # Unknown void dtype: try the recorded dtype string directly.
+        try:
+            target = np.dtype(dtype_str)
+        except TypeError:
+            return arr
+        if arr.dtype.itemsize == target.itemsize:
+            return arr.view(target)
+        return arr.astype(target)
+    return arr
+
+
 def _load_opt_state(path: Path) -> Any:
     """Restore an Optax state pytree saved by ``_save_opt_state``."""
     import jax
@@ -641,6 +672,7 @@ def _load_opt_state(path: Path) -> Any:
             elif py_type == "complex":
                 leaves.append(complex(arr))
             else:
+                arr = _restore_leaf_dtype(arr, str(meta.get("dtype", "")))
                 leaves.append(jnp.asarray(arr))
     return jax.tree_util.tree_unflatten(treedef, leaves)
 
@@ -739,7 +771,17 @@ def _load_params_file(dir_path: Path, meta: dict[str, Any]) -> dict[str, np.ndar
 
         return dict(st_load_file(str(path)))
     with np.load(path, allow_pickle=False) as data:
-        return {k: data[k] for k in data.files}
+        out: dict[str, np.ndarray] = {}
+        for k in data.files:
+            arr = data[k]
+            if arr.dtype.kind == "V":
+                raise ValueError(
+                    f"params.npz leaf {k!r} has unsupported void dtype {arr.dtype} "
+                    "(npz cannot store bfloat16/float8); re-save the checkpoint so "
+                    "params go through the safetensors path"
+                )
+            out[k] = arr
+        return out
 
 
 def _save_jax_checkpoint_dir(

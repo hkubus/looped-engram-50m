@@ -470,10 +470,63 @@ def run_kaggle_session(argv: Optional[list[str]] = None) -> int:
 
     if want_ablate:
         from jax_pretrain import ablate_and_pretrain
+        from jax_pretrain import train_tpu
+
+        # The orchestrator (ablate_and_pretrain) reads kaggle_plan.json itself and
+        # applies plan extra_args to the train_tpu argv it builds per phase -- so
+        # train_tpu-level flags (e.g. --engram-lazy-lion, --decay-frac) must NOT be
+        # forwarded here: build_parser() would reject them with exit code 2.
+        # Only forward flags the orchestrator parser actually accepts.
+        orch_parser = ablate_and_pretrain.build_parser()
+        orch_flags = {
+            opt
+            for action in orch_parser._actions
+            for opt in action.option_strings
+        }
+        # Look up dropped flags in the train_tpu parser to learn their arity
+        # (whether they consume a separate value token) so we drop the right
+        # number of tokens. Flags with nargs == 0 (store_true/store_false/
+        # BooleanOptionalAction/etc.) take no separate value.
+        try:
+            tpu_parser = train_tpu.build_parser()
+            tpu_flag_takes_value: dict[str, bool] = {
+                opt: action.nargs != 0
+                for action in tpu_parser._actions
+                for opt in action.option_strings
+            }
+        except Exception:
+            tpu_flag_takes_value = {}
+
+        def _orch_only(tokens: list[str]) -> list[str]:
+            kept: list[str] = []
+            dropped: list[str] = []
+            skip_next = False
+            for tok in tokens:
+                if skip_next:
+                    skip_next = False
+                    continue
+                if tok.startswith("--"):
+                    flag = tok.split("=", 1)[0]
+                    if flag not in orch_flags:
+                        dropped.append(flag)
+                        if "=" in tok:
+                            skip_next = False  # value is inline (--flag=value)
+                        else:
+                            # Unknown flag: consult train_tpu parser for arity.
+                            # Default to consuming a value only if train_tpu says so.
+                            skip_next = tpu_flag_takes_value.get(flag, False)
+                        continue
+                kept.append(tok)
+            if dropped:
+                print(
+                    f"[kaggle] warning: dropping flags not accepted by "
+                    f"ablate_and_pretrain (they belong to train_tpu; set them in "
+                    f"kaggle_plan.json extra_args instead): {dropped}",
+                    flush=True,
+                )
+            return kept
 
         ab_fwd: list[str] = []
-        # Plan-provided extra args first; explicit CLI args appended after (last wins).
-        ab_fwd += plan_mod.extra_args_to_cli(plan, phase="ablation")
         if args.data_path:
             ab_fwd += ["--data-path", args.data_path]
         ab_fwd += [
@@ -485,7 +538,7 @@ def run_kaggle_session(argv: Optional[list[str]] = None) -> int:
             ab_fwd.append("--shard-engram")
         if args.backup_url:
             ab_fwd += ["--stage1-backup-url", args.backup_url]
-        ab_fwd += unknown
+        ab_fwd += _orch_only(unknown)
         print(
             f"[kaggle] launching ablate_and_pretrain (out_dir={args.out_dir}, "
             f"max_wall_minutes={args.max_wall_mins})",
