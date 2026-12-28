@@ -17,6 +17,8 @@ from __future__ import annotations
 import json
 import math
 import string
+import sys
+import types
 from contextlib import nullcontext
 from types import SimpleNamespace
 
@@ -921,16 +923,22 @@ def test_evaluate_task_adaptive_hidden_ortho_end_to_end():
     # invariant: adaptive with alpha0=0 must equal the loopcd=none baseline exactly
     baseline_model = _HiddenToyLM(tok.vocab_size, seed=8, default_loops=4).eval()
     baseline = eval_mc.evaluate_task(
-        baseline_model, tok, "piqa", items, torch.device("cpu"), 64, 4, nullcontext
+        baseline_model, tok, "piqa", items, torch.device("cpu"), 64, 4, nullcontext,
+        collect_preds=True,
     )
     adaptive_zero_model = _HiddenToyLM(tok.vocab_size, seed=8, default_loops=4).eval()
     adaptive_zero = eval_mc.evaluate_task(
         adaptive_zero_model, tok, "piqa", items, torch.device("cpu"), 64, 4, nullcontext,
         loopcd_mode="hidden_ortho", loopcd_alpha=0.0, loopcd_adaptive=True,
+        collect_preds=True,
     )
     assert adaptive_zero["acc"] == pytest.approx(baseline["acc"])
     assert adaptive_zero["acc_norm"] == pytest.approx(baseline["acc_norm"])
-    assert adaptive_zero["preds"] if "preds" in adaptive_zero else True
+    # per-item log-likelihoods are bit-identical to the uncontrasted baseline
+    assert len(adaptive_zero["preds"]) == len(baseline["preds"])
+    for pa, pb in zip(adaptive_zero["preds"], baseline["preds"]):
+        assert pa["loglikelihoods"] == pytest.approx(pb["loglikelihoods"])
+        assert pa["pred"] == pb["pred"]
 
 
 def test_evaluate_task_anchor_mid_reaches_model_kwargs():
@@ -1124,3 +1132,505 @@ def test_eval_mc_main_plain_path_save_preds_no_ensemble(monkeypatch, tmp_path):
     assert len(rows) == 2
     assert "per_loop_loglikelihoods" not in rows[0]
     assert rows[0]["task"] == "piqa" and "loglikelihoods" in rows[0]
+
+
+# ---------------------------------------------------------------------------
+# gate regression tests (P0/P1/P2 fixes on 9c38a5d)
+# ---------------------------------------------------------------------------
+
+
+def test_mcnemar_exact_binomial_large_n_no_overflow():
+    # P0-1: n=1075 previously crashed with OverflowError / underflowed 0.5**n
+    p_near = eval_probes._exact_binomial_two_sided(540, 535)
+    assert 0.0 < p_near < 1.0
+    assert p_near == pytest.approx(0.9029073124144081, abs=1e-9)
+    p_lopsided = eval_probes._exact_binomial_two_sided(100, 975)
+    assert 0.0 < p_lopsided < 1e-100  # significant, but never underflows to 0.0
+    assert eval_probes._exact_binomial_two_sided(5000, 5000) == 1.0
+    p_big = eval_probes._exact_binomial_two_sided(4000, 6000)
+    assert 0.0 < p_big < 1e-50
+    # small-n cross-check against the direct combinatorial computation
+    for b, c in [(3, 1), (1, 1), (0, 5), (10, 2), (7, 7)]:
+        n = b + c
+        k = min(b, c)
+        direct = min(1.0, 2.0 * sum(math.comb(n, i) for i in range(k + 1)) * (0.5 ** n))
+        assert eval_probes._exact_binomial_two_sided(b, c) == pytest.approx(direct, abs=1e-12)
+
+
+def test_mcnemar_chi2_continuity_correction_clamps_before_squaring():
+    # P0-2: b=1, c=1 previously gave chi2=0.5, p=0.4795; must be chi2=0, p=1
+    chi2, p = eval_probes._mcnemar_chi2_corrected(1, 1)
+    assert chi2 == 0.0 and p == 1.0
+    chi2, p = eval_probes._mcnemar_chi2_corrected(2, 1)  # |2-1|-1 = 0
+    assert chi2 == 0.0 and p == 1.0
+    chi2, p = eval_probes._mcnemar_chi2_corrected(3, 1)
+    assert chi2 == pytest.approx(0.25)
+    assert p == pytest.approx(math.erfc(math.sqrt(0.125)))
+    r = eval_probes.mcnemar_paired([True, False], [False, True])  # b=1, c=1
+    assert r["chi2_corrected"] == 0.0 and r["p_chi2_corrected"] == 1.0
+
+
+def test_argmax_with_exclusions_nan_guard():
+    # P2-11: NaN at index 0 must not win through the best_idx == -1 path
+    assert eval_probes.argmax_with_exclusions([float("nan"), -1.0]) == 1
+    assert eval_probes.argmax_with_exclusions([float("nan")]) == -1
+    assert eval_probes.argmax_with_exclusions([float("-inf"), -2.0, float("nan")]) == 1
+
+
+class _PlainToyLM(torch.nn.Module):
+    """PlainTransformer-style mock: no return_core_states kwarg, no **kw."""
+
+    def __init__(self, vocab_size: int, d: int = 8) -> None:
+        super().__init__()
+        self.emb = torch.nn.Embedding(vocab_size, d)
+        self.head = torch.nn.Linear(d, vocab_size)
+
+    def forward(self, input_ids, targets=None, num_loops=None, return_logits=None):
+        h = self.emb(input_ids)
+        logits = self.head(h)
+        out = SimpleNamespace(logits=logits)
+        if targets is not None:
+            out.loss = F.cross_entropy(
+                logits.reshape(-1, logits.shape[-1]).float(), targets.reshape(-1)
+            )
+        return out
+
+
+def test_probe_capability_guard_rejects_plain_models():
+    # P0-3: PlainTransformer / HF-style forwards must fail descriptively, not TypeError
+    tok = _CharTok()
+    model = _PlainToyLM(tok.vocab_size).eval()
+    batches = [(torch.randint(0, 50, (1, 8)), torch.randint(0, 50, (1, 8)))]
+    with pytest.raises(ValueError, match="does not support"):
+        eval_probes.probe_loop_diagnostics(
+            model, batches, torch.device("cpu"), nullcontext, [2, 4]
+        )
+
+    class _TypeErrorModel(torch.nn.Module):
+        def forward(self, x, **kw):
+            raise TypeError("unexpected keyword argument 'return_core_states'")
+
+    with pytest.raises(ValueError, match="rejected the probe forward kwargs"):
+        eval_probes.probe_loop_diagnostics(
+            _TypeErrorModel(), batches, torch.device("cpu"), nullcontext, [2]
+        )
+
+
+def test_main_probe_loops_exits_cleanly_on_unsupported_model(monkeypatch):
+    tok = _CharTok()
+    model = _PlainToyLM(tok.vocab_size).eval()
+    _mock_main_loading(monkeypatch, tok, model, _mc_items(2))
+    with pytest.raises(SystemExit, match="probe-loops"):
+        eval_mc.main(["--checkpoint", "fake.pt", "--tasks", "piqa", "--probe-loops", "2,4"])
+
+
+class _QuadToyLM(_MainToyLM):
+    """Quad-RBF v4 flagship mock: tok_emb present but use_quad_rbf_head disables the hidden path."""
+
+    def __init__(self, vocab_size: int, d: int = 8, seed: int = 0) -> None:
+        super().__init__(vocab_size, d=d, seed=seed)
+        self.tok_emb = self.emb
+        self.use_quad_rbf_head = True
+
+
+def test_quad_rbf_adaptive_logs_effective_false():
+    # P1-4: quad-rbf flagships disable use_hidden_path; adaptive must log effective=False
+    tok = _CharTok()
+    model = _QuadToyLM(tok.vocab_size, seed=31).eval()
+    items = _mc_items(2)
+    with pytest.warns(RuntimeWarning, match="loopcd_adaptive"):
+        res = eval_mc.evaluate_task(
+            model, tok, "piqa", items, torch.device("cpu"), 64, 4, nullcontext,
+            loopcd_mode="hidden_ortho", loopcd_alpha=0.5, loopcd_adaptive=True,
+        )
+    assert res["loopcd_adaptive_requested"] is True
+    assert res["loopcd_adaptive_effective"] is False
+
+
+def test_main_summary_adaptive_effective_false_on_quad_rbf(monkeypatch):
+    tok = _CharTok()
+    model = _QuadToyLM(tok.vocab_size, seed=32).eval()
+    _mock_main_loading(monkeypatch, tok, model, _mc_items(2))
+    with pytest.warns(RuntimeWarning):
+        summary = eval_mc.main([
+            "--checkpoint", "fake.pt", "--tasks", "piqa",
+            "--loopcd-mode", "hidden_ortho", "--loopcd-alpha", "0.5", "--loopcd-adaptive",
+        ])
+    assert summary["loopcd_adaptive_requested"] is True
+    assert summary["loopcd_adaptive_effective"] is False
+    assert summary["loopcd_adaptive"] is False  # effective value, not the request
+
+
+class _LogitsLoopcdToyLM(torch.nn.Module):
+    """Logits-path mock WITH explicit loopcd params (no tok_emb -> no hidden path)."""
+
+    def __init__(self, vocab_size: int, d: int = 8, seed: int = 0) -> None:
+        super().__init__()
+        g = torch.Generator().manual_seed(seed)
+        self.emb = torch.nn.Embedding(vocab_size, d)
+        self.head = torch.nn.Linear(d, vocab_size)
+        with torch.no_grad():
+            self.emb.weight.copy_(torch.randn(vocab_size, d, generator=g) * 0.1)
+            self.head.weight.copy_(torch.randn(vocab_size, d, generator=g) * 0.1)
+            self.head.bias.copy_(torch.randn(vocab_size, generator=g) * 0.1)
+        self.seen_loopcd: dict = {}
+
+    def forward(self, inp, num_loops=None, return_logits=True, loopcd_mode=None,
+                loopcd_early_loop=1, loopcd_alpha=0.0, loopcd_beta=0.0, **kw):
+        if loopcd_mode is not None:
+            self.seen_loopcd = {
+                "loopcd_mode": loopcd_mode,
+                "loopcd_early_loop": loopcd_early_loop,
+                "loopcd_alpha": loopcd_alpha,
+            }
+        h = self.emb(inp)
+        return SimpleNamespace(logits=self.head(h))
+
+
+def test_score_completion_adaptive_falls_back_without_dropping_loopcd():
+    # P1-5: adaptive+hidden_ortho on a logits-path model must warn and still pass
+    # fixed-alpha LoopCD kwargs to the model (previously dropped silently)
+    tok = _CharTok()
+    model = _LogitsLoopcdToyLM(tok.vocab_size, seed=33).eval()
+    with pytest.warns(RuntimeWarning, match="falling back to fixed-alpha"):
+        sum_lp, norm_lp = eval_mc.score_completion(
+            model, tok, "abc", " de", torch.device("cpu"), 64, 2, nullcontext,
+            loopcd_mode="hidden_ortho", loopcd_alpha=0.5, loopcd_adaptive=True,
+        )
+    assert model.seen_loopcd.get("loopcd_mode") == "hidden_ortho"
+    assert model.seen_loopcd.get("loopcd_alpha") == 0.5
+    assert math.isfinite(sum_lp) and math.isfinite(norm_lp)
+
+
+def test_probe_batches_winogrande_sentinel_substituted():
+    # P1-6: <<<OPT>>> must never leak into probe sequences
+    tok = _CharTok()
+    item = eval_mc.MCItem(
+        context="the cat <<<OPT>>> sat down", choices=[" sleeps", " runs"], label=0
+    )
+    batches = eval_mc.build_probe_batches_from_mc_items(tok, [item], 64, task="winogrande")
+    assert len(batches) == 1
+    x, y = batches[0]
+    full = x[0].tolist() + [int(y[0, -1].item())]
+    decoded = tok.decode(full)
+    assert "<<<OPT>>>" not in decoded
+    # prefix keeps its trailing space and the choice its leading space, exactly
+    # like evaluate_task's prefix + opt concatenation
+    assert decoded == "the cat  sleeps sat down"
+
+
+def test_save_preds_jsonl_rfc8259_and_atomic(tmp_path):
+    # P1-7/P2-13: -inf must not serialize as -Infinity; write must be atomic
+    path = tmp_path / "preds.jsonl"
+    rows = [{
+        "task": "piqa", "idx": 0, "gold": 0, "pred": 0, "correct": True,
+        "loglikelihoods": [float("-inf"), -1.5, float("nan")],
+        "nested": {"vals": [float("inf"), 1.0]},
+    }]
+    eval_mc.save_preds_jsonl(str(path), rows)
+    text = path.read_text(encoding="utf-8")
+    assert "Infinity" not in text and "NaN" not in text
+    assert not (tmp_path / "preds.jsonl.tmp").exists()  # atomic replace left no tmp
+
+    def _bad_const(x):
+        raise ValueError(f"non-RFC-8259 constant {x}")
+
+    loaded = [json.loads(line, parse_constant=_bad_const) for line in text.splitlines()]
+    assert loaded[0]["loglikelihoods"] == [None, -1.5, None]
+    assert loaded[0]["nested"]["vals"] == [None, 1.0]
+
+
+def test_ensemble_scored_choices_require_all_participating_runs():
+    # P1-7: scored_choices uses all() across participating runs, not any()
+    def _pred(scored, lls):
+        return {
+            "idx": 0, "gold": 0, "pred": 0, "pred_norm": 0, "correct": True,
+            "correct_norm": True, "loglikelihoods": lls,
+            "loglikelihoods_norm": lls, "scored_choices": scored,
+            "truncated_choices": [False] * len(scored),
+        }
+
+    run_a = {"num_loops": 4, "acc": 1.0, "acc_norm": 1.0, "seconds": 1.0,
+             "truncated_count": 0, "unscored_count": 0,
+             "preds": [_pred([True, True], [-1.0, -2.0])]}
+    run_b = {"num_loops": 8, "acc": 1.0, "acc_norm": 1.0, "seconds": 1.0,
+             "truncated_count": 0, "unscored_count": 1,
+             "preds": [_pred([False, True], [-1e9, -0.5])]}
+    res, preds = eval_mc.ensemble_combine_task_preds("piqa", [run_a, run_b], "logprob")
+    # choice 0 unscored at R=8 -> excluded -> scored_choices[0] False under all()
+    assert preds[0]["scored_choices"] == [False, True]
+    assert preds[0]["loglikelihoods"][0] == float("-inf")
+    # an abstaining run (all choices unscored) does not force exclusion
+    run_c = {"num_loops": 6, "acc": 0.0, "acc_norm": 0.0, "seconds": 1.0,
+             "truncated_count": 0, "unscored_count": 2,
+             "preds": [_pred([False, False], [-1e9, -1e9])]}
+    res2, preds2 = eval_mc.ensemble_combine_task_preds("piqa", [run_a, run_c], "logprob")
+    assert preds2[0]["scored_choices"] == [True, True]
+    assert preds2[0]["loglikelihoods"] == pytest.approx([-1.0, -2.0])
+
+
+def test_vote_key_math500_canonicalizes_equivalent_forms():
+    # P1-9: \frac{1}{2}, 0.5, 1/2 must share one vote key
+    k_frac = eval_reasoning._vote_key("math500", "\\frac{1}{2}")
+    k_dec = eval_reasoning._vote_key("math500", "0.5")
+    k_slash = eval_reasoning._vote_key("math500", "1/2")
+    assert k_frac == k_dec == k_slash == "num:0.5"
+    assert eval_reasoning._vote_key("math500", "\\frac{1}{3}") == "frac:1/3"
+
+
+def test_vote_clustering_merges_equivalent_math_answers():
+    items = [
+        eval_reasoning.ReasoningItem(task="math500", item_id="m0", prompt="p", target="0.5"),
+    ]
+    rounds = [
+        ["reasoning \\boxed{\\frac{1}{2}}"],
+        ["reasoning \\boxed{0.5}"],
+        ["reasoning \\boxed{1/2}"],
+        ["reasoning \\boxed{0.25}"],
+    ]
+    votes = eval_reasoning.vote_sampled_answers("math500", items, rounds)
+    assert votes[0]["winner_count"] == 3  # three equivalent forms cluster together
+    assert votes[0]["n_valid"] == 4
+    assert votes[0]["pred"] == "\\frac{1}{2}"  # earliest round's representative
+    res = eval_reasoning.score_task_outputs_self_consistency("math500", items, rounds, 1.0)
+    assert res["acc"] == pytest.approx(1.0)  # voted answer equals target 0.5
+
+
+def test_vote_clustering_numeric_normalization():
+    items = _reasoning_items(["42"])
+    rounds = [["#### 42"], ["#### 42.0"], ["#### 42"]]
+    votes = eval_reasoning.vote_sampled_answers("gsm8k", items, rounds)
+    assert votes[0]["winner_count"] == 3
+    assert votes[0]["tie"] is False
+
+
+class _CountingTok(_CharTok):
+    def __init__(self, **kw):
+        super().__init__(**kw)
+        self.special_encode_calls = 0
+
+    def encode(self, text, add_special_tokens=False):
+        if add_special_tokens:
+            self.special_encode_calls += 1
+        return super().encode(text, add_special_tokens=add_special_tokens)
+
+
+def test_resolve_bos_id_cached_per_tokenizer():
+    # P2-12: the auto heuristic's encode("a") probe runs once per tokenizer, not per item
+    tok = _CountingTok(bos_token_id=2, add_bos_token=False, post_processor_bos=True)
+    eval_mc._tokenize_completion(tok, "abc", "de", 32, bos_mode="auto")
+    eval_mc._tokenize_completion(tok, "fgh", "ij", 32, bos_mode="auto")
+    eval_mc._tokenize_completion(tok, "klm", "no", 32, bos_mode="auto")
+    assert tok.special_encode_calls == 1  # single cached probe, not 3
+
+
+class _TemplateBosTok(_CharTok):
+    """Tokenizer whose chat template injects a literal <bos> into the text."""
+
+    def __init__(self, **kw):
+        super().__init__(bos_token_id=2, **kw)
+
+    def encode(self, text, add_special_tokens=False):
+        ids: list[int] = []
+        i = 0
+        while i < len(text):
+            if text.startswith("<bos>", i):
+                ids.append(2)
+                i += len("<bos>")
+            else:
+                ids.extend(super().encode(text[i], add_special_tokens=False))
+                i += 1
+        return ids
+
+    def apply_chat_template(self, messages, tokenize=False, add_generation_prompt=True, **kw):
+        return "<bos>" + messages[0]["content"] + "<eos>"
+
+
+def test_bos_off_strips_template_injected_bos():
+    # P2-12: --bos off --chatml on a Gemma-style template must really remove BOS
+    tok = _TemplateBosTok()
+    ctx = eval_mc._format_chatml_context("hello", tokenizer=tok)
+    assert ctx.startswith("<bos>")
+    ids_on, _, _ = eval_mc._tokenize_completion(tok, ctx, " world", 64, bos_mode="on")
+    ids_off, _, _ = eval_mc._tokenize_completion(tok, ctx, " world", 64, bos_mode="off")
+    assert ids_on[0] == 2 and ids_on.count(2) == 1
+    assert 2 not in ids_off
+
+
+def test_evaluate_gen_task_threads_adaptive_loopcd():
+    # P1-8: evaluate_gen_task must honor --loopcd-adaptive/tau/anchor
+    tok = _CharTok()
+    model = _HiddenToyLM(tok.vocab_size, seed=41, default_loops=4).eval()
+    items = [
+        eval_mc.GenItem(context="the cat", target=" sat"),
+        eval_mc.GenItem(context="he ran", target=" fast"),
+    ]
+    res = eval_mc.evaluate_gen_task(
+        model, tok, "lambada", items, torch.device("cpu"), 64, 4, nullcontext,
+        loopcd_mode="hidden_ortho", loopcd_alpha=0.5, loopcd_adaptive=True,
+        loopcd_tau=0.3, loopcd_anchor="auto",
+    )
+    assert model.seen["return_exit_hiddens"] is True
+    assert model.seen["loopcd_mode"] is None
+    assert res["loopcd_adaptive_requested"] is True
+    assert res["loopcd_adaptive_effective"] is True
+    # quad-rbf flagship: effective False + explicit warning
+    qmodel = _QuadToyLM(tok.vocab_size, seed=41).eval()
+    with pytest.warns(RuntimeWarning, match="loopcd_adaptive"):
+        qres = eval_mc.evaluate_gen_task(
+            qmodel, tok, "lambada", items, torch.device("cpu"), 64, 4, nullcontext,
+            loopcd_mode="hidden_ortho", loopcd_alpha=0.5, loopcd_adaptive=True,
+        )
+    assert qres["loopcd_adaptive_requested"] is True
+    assert qres["loopcd_adaptive_effective"] is False
+
+
+def test_evaluate_loop_scaling_threads_anchor_and_adaptive():
+    # P1-8: loop scaling must resolve the anchor per R and thread adaptive flags
+    tok = _CharTok()
+    items = _mc_items(3)
+    model = _HiddenToyLM(tok.vocab_size, seed=42, default_loops=4).eval()
+    out = eval_mc.evaluate_loop_scaling(
+        model, tok, [4], torch.device("cpu"), 64, nullcontext,
+        fallback_task="piqa", fallback_items=items,
+        loopcd_mode="hidden_ortho", loopcd_alpha=0.5, loopcd_anchor="mid",
+    )
+    # mid anchor at R=4 -> early_loop = R//2 + 1 = 3 reaches the model
+    assert model.seen["loopcd_early_loop"] == 3
+    assert out["loopcd_adaptive_requested"] is False
+    assert out["loopcd_adaptive_effective"] is False
+    model2 = _HiddenToyLM(tok.vocab_size, seed=42, default_loops=4).eval()
+    out2 = eval_mc.evaluate_loop_scaling(
+        model2, tok, [4], torch.device("cpu"), 64, nullcontext,
+        fallback_task="piqa", fallback_items=items,
+        loopcd_mode="hidden_ortho", loopcd_alpha=0.5, loopcd_adaptive=True,
+    )
+    assert out2["loopcd_adaptive_requested"] is True
+    assert out2["loopcd_adaptive_effective"] is True
+
+
+def test_loopcd_adaptive_effective_helper():
+    # P1-4 (eval_reasoning): capability helper must distinguish capable models
+    assert eval_reasoning._loopcd_adaptive_effective(object(), 4, "logits", True) is False
+    assert eval_reasoning._loopcd_adaptive_effective(object(), 4, "hidden_ortho", True) is False
+    assert eval_reasoning._loopcd_adaptive_effective(object(), None, "logits", True) is False
+    assert eval_reasoning._loopcd_adaptive_effective(object(), 4, "logits", False) is False
+
+    class _GenCapable(torch.nn.Module):
+        use_quad_rbf_head = False
+
+        def forward(self, inp, num_loops=None, return_logits=True,
+                    return_final_hidden=False, loopcd_mode=None, **kw):
+            return SimpleNamespace(
+                logits=torch.zeros(inp.shape[0], inp.shape[1], 10), final_hidden=None
+            )
+
+        def _project_logits_from_emb(self, h):
+            return h
+
+    assert eval_reasoning._loopcd_adaptive_effective(_GenCapable(), 4, "logits", True) is True
+
+    class _QuadGen(_GenCapable):
+        use_quad_rbf_head = True
+
+    assert eval_reasoning._loopcd_adaptive_effective(_QuadGen(), 4, "logits", True) is False
+
+
+def test_eval_reasoning_main_logs_adaptive_requested_vs_effective(monkeypatch):
+    # P1-4/P1-10: runs log requested vs effective adaptive + the effective anchor
+    items = _reasoning_items(["42"])
+    cfg = SimpleNamespace(
+        variant="test", is_looped=True, default_num_loops=4, max_seq_len=64,
+        tokenizer_name="fake",
+    )
+
+    class _NoHiddenModel:
+        def forward(self, inp, num_loops=None, return_logits=True, **kw):
+            return SimpleNamespace(logits=torch.zeros(inp.shape[0], inp.shape[1], 10))
+
+    monkeypatch.setattr(
+        eval_reasoning, "load_model_from_checkpoint", lambda p, d: (_NoHiddenModel(), cfg)
+    )
+    monkeypatch.setattr(eval_reasoning, "load_qwen_tokenizer", lambda name: object())
+    monkeypatch.setattr(
+        eval_reasoning, "count_parameters",
+        lambda m: {"backbone_params": 1, "engram_params": 0, "total_params": 1},
+    )
+    monkeypatch.setattr(
+        eval_reasoning, "load_reasoning_task",
+        lambda task, limit=0, seed=0, cache_dir=None: items,
+    )
+    monkeypatch.setattr(eval_reasoning, "generate_custom", lambda **kw: ["#### 42"])
+    summary = eval_reasoning.main([
+        "--checkpoint", "fake.pt", "--tasks", "gsm8k",
+        "--loopcd-mode", "logits", "--loopcd-alpha", "0.5", "--loopcd-adaptive",
+    ])
+    run = summary["runs"][0]
+    assert run["loopcd_adaptive_requested"] is True
+    assert run["loopcd_adaptive_effective"] is False
+    assert run["loopcd_adaptive"] is False
+    assert run["loopcd_early_loop_effective"] == 3  # auto+adaptive -> mid anchor R//2+1
+
+
+def test_hf_supports_min_p_guard():
+    assert eval_reasoning._hf_supports_min_p(
+        SimpleNamespace(generation_config=SimpleNamespace(min_p=0.1))
+    ) is True
+    assert eval_reasoning._hf_supports_min_p(
+        SimpleNamespace(generation_config=SimpleNamespace())
+    ) is False
+    assert eval_reasoning._hf_supports_min_p(SimpleNamespace()) is False
+
+
+def test_eval_reasoning_hf_summary_reports_effective_temperature(monkeypatch):
+    # P1-10: --hf-model --samples 1 --temp 0.7 must report temperature 0.0 (greedy),
+    # and sampling knobs (top-k / rep-penalty / min-p) must reach generate_hf when N>1
+    items = _reasoning_items(["42"])
+    fake_transformers = types.ModuleType("transformers")
+
+    class _FakeTok:
+        chat_template = None
+
+    class _FakeModel:
+        def to(self, device):
+            return self
+
+        def eval(self):
+            return self
+
+    fake_transformers.AutoTokenizer = SimpleNamespace(
+        from_pretrained=lambda *a, **k: _FakeTok()
+    )
+    fake_transformers.AutoModelForCausalLM = SimpleNamespace(
+        from_pretrained=lambda *a, **k: _FakeModel()
+    )
+    monkeypatch.setitem(sys.modules, "transformers", fake_transformers)
+    monkeypatch.setattr(
+        eval_reasoning, "load_reasoning_task",
+        lambda task, limit=0, seed=0, cache_dir=None: items,
+    )
+    captured: list[dict] = []
+
+    def fake_generate_hf(**kwargs):
+        captured.append(dict(kwargs))
+        return ["#### 42"]
+
+    monkeypatch.setattr(eval_reasoning, "generate_hf", fake_generate_hf)
+    summary = eval_reasoning.main([
+        "--hf-model", "fake/model", "--tasks", "gsm8k", "--samples", "1", "--temp", "0.7",
+    ])
+    assert summary["temperature"] == 0.0  # effective: greedy despite --temp 0.7
+    assert summary["temperature_requested"] == pytest.approx(0.7)
+    assert captured[0]["temperature"] == 0.0
+    # samples>1: sampling activates and the CLI sampling knobs reach generate_hf
+    captured.clear()
+    summary2 = eval_reasoning.main([
+        "--hf-model", "fake/model", "--tasks", "gsm8k", "--samples", "3", "--temp", "0.7",
+        "--top-k", "17", "--rep-penalty", "1.2", "--min-p", "0.05",
+    ])
+    assert summary2["temperature"] == pytest.approx(0.7)
+    assert len(captured) == 3
+    assert captured[0]["temperature"] == pytest.approx(0.7)
+    assert captured[0]["top_k"] == 17
+    assert captured[0]["repetition_penalty"] == pytest.approx(1.2)
+    assert captured[0]["min_p"] == pytest.approx(0.05)

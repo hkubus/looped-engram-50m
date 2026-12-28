@@ -23,6 +23,7 @@ Contents:
 
 from __future__ import annotations
 
+import inspect
 import math
 from typing import Any, Optional, Sequence
 
@@ -96,6 +97,36 @@ def fit_loop_scaling_least_squares(losses_by_loop: dict[int, float]) -> float:
     return float(-slope)
 
 
+def _require_probe_capabilities(model) -> None:
+    """Raise a descriptive ValueError when `model` cannot run the loop probe forward.
+
+    The probe calls model(x, targets=y, num_loops=r, return_logits=False,
+    return_core_states=True). Models lacking any of these kwargs (PlainTransformer
+    has no return_core_states; HF CausalLMs have no num_loops/return_core_states)
+    are rejected up front with a clear message instead of a raw TypeError.
+    """
+    try:
+        params = inspect.signature(model.forward).parameters
+    except (TypeError, ValueError) as exc:
+        raise ValueError(
+            f"probe_loop_diagnostics: cannot inspect forward signature of "
+            f"{type(model).__name__}: {exc}"
+        ) from exc
+    accepts_kwargs = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
+    missing = [
+        name
+        for name in ("targets", "num_loops", "return_core_states")
+        if name not in params and not accepts_kwargs
+    ]
+    if missing:
+        raise ValueError(
+            f"probe_loop_diagnostics: model {type(model).__name__} does not support "
+            f"the required forward kwargs {missing}; loop probing requires a looped "
+            "Kairo-style checkpoint model (use --checkpoint, not --hf-model or a "
+            "plain_50m variant)"
+        )
+
+
 @torch.inference_mode()
 def probe_loop_diagnostics(
     model,
@@ -131,6 +162,11 @@ def probe_loop_diagnostics(
         raise ValueError("probe_loop_diagnostics requires at least one batch")
     states_r = int(states_loop) if states_loop is not None else sorted_loops[-1]
 
+    # capability guard: the probe needs targets/num_loops/return_core_states kwargs.
+    # PlainTransformer (no return_core_states) and HF CausalLMs (no num_loops /
+    # return_core_states) must fail with a descriptive error, not a raw TypeError.
+    _require_probe_capabilities(model)
+
     total_tokens = sum(int(y.numel()) for _, y in batches)
     val_loss_by_loop: dict[int, float] = {}
     erank_final_by_loop: dict[int, float] = {}
@@ -145,14 +181,21 @@ def probe_loop_diagnostics(
         for x_cpu, y_cpu in batches:
             x = x_cpu.to(device)
             y = y_cpu.to(device)
-            with autocast_ctx():
-                out = model(
-                    x,
-                    targets=y,
-                    num_loops=r,
-                    return_logits=False,
-                    return_core_states=True,
-                )
+            try:
+                with autocast_ctx():
+                    out = model(
+                        x,
+                        targets=y,
+                        num_loops=r,
+                        return_logits=False,
+                        return_core_states=True,
+                    )
+            except TypeError as exc:
+                raise ValueError(
+                    f"probe_loop_diagnostics: model {type(model).__name__} rejected the "
+                    f"probe forward kwargs (targets/num_loops/return_core_states): {exc}. "
+                    "loop probing requires a looped Kairo-style checkpoint model."
+                ) from exc
             loss_t = getattr(out, "final_loss", None)
             if loss_t is None:
                 loss_t = getattr(out, "loss", None)
@@ -402,12 +445,16 @@ def combine_loop_ensemble(lls_by_loop: Sequence[Sequence[float]], mode: str = "p
 
 
 def argmax_with_exclusions(scores: Sequence[float]) -> int:
-    """Argmax over combined scores; -1 when every choice is excluded (-inf)."""
+    """Argmax over combined scores; -1 when every choice is excluded.
+
+    Excluded (-inf) and NaN entries never win; NaN is skipped explicitly so a
+    NaN at index 0 cannot become the argmax through the best_idx == -1 path.
+    """
     best_idx = -1
     best_val = float("-inf")
     for i, v in enumerate(scores):
         fv = float(v)
-        if fv == float("-inf"):
+        if math.isnan(fv) or fv == float("-inf"):
             continue
         if best_idx == -1 or fv > best_val:
             best_idx = i
@@ -421,22 +468,36 @@ def argmax_with_exclusions(scores: Sequence[float]) -> int:
 
 
 def _exact_binomial_two_sided(b: int, c: int) -> float:
-    """Two-sided exact McNemar p-value: 2 * P(X <= min(b,c)) for X ~ Bin(b+c, 0.5)."""
+    """Two-sided exact McNemar p-value: 2 * P(X <= min(b,c)) for X ~ Bin(b+c, 0.5).
+
+    Computed entirely in log-space (math.lgamma + logsumexp) so arbitrary n
+    (10,000+) neither overflows math.comb nor underflows 0.5**n to 0.0.
+    """
     n = b + c
     if n == 0:
         return 1.0
     k = min(b, c)
-    tail = sum(math.comb(n, i) for i in range(0, k + 1)) * (0.5**n)
-    return min(1.0, 2.0 * tail)
+    log_half_n = -float(n) * math.log(2.0)
+    log_terms = [
+        math.lgamma(n + 1) - math.lgamma(i + 1) - math.lgamma(n - i + 1) + log_half_n
+        for i in range(0, k + 1)
+    ]
+    max_log = max(log_terms)
+    log_tail = max_log + math.log(sum(math.exp(t - max_log) for t in log_terms))
+    # guard against fp rounding pushing the probability slightly above 1
+    return min(1.0, max(0.0, 2.0 * math.exp(log_tail)))
 
 
 def _mcnemar_chi2_corrected(b: int, c: int) -> tuple[float, float]:
-    """Continuity-corrected McNemar chi2 and its p-value (1 dof, via erfc)."""
+    """Continuity-corrected McNemar chi2 and its p-value (1 dof, via erfc).
+
+    The continuity correction clamps |b - c| - 1 at 0 BEFORE squaring, so
+    |b - c| <= 1 yields chi2 = 0.0 and p = 1.0 (no correction overreach).
+    """
     n = b + c
     if n == 0:
         return 0.0, 1.0
-    chi2 = (abs(b - c) - 1.0) ** 2 / n
-    chi2 = max(0.0, chi2)
+    chi2 = (max(0.0, abs(b - c) - 1.0) ** 2) / n
     p = math.erfc(math.sqrt(chi2 / 2.0))
     return chi2, min(1.0, max(0.0, p))
 

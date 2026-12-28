@@ -22,6 +22,7 @@ Features:
 from __future__ import annotations
 
 import argparse
+import inspect
 import json
 import random
 import re
@@ -30,7 +31,7 @@ import warnings
 from collections import defaultdict
 from contextlib import nullcontext
 from dataclasses import dataclass, field
-from decimal import Decimal, InvalidOperation
+from decimal import Decimal, InvalidOperation, getcontext
 from fractions import Fraction
 from pathlib import Path
 from typing import Any, Optional
@@ -1005,6 +1006,32 @@ def _sequence_stop_ids(tokenizer, is_chatml: bool) -> set[int]:
 
 
 @torch.no_grad()
+def _loopcd_adaptive_effective(model, num_loops: Optional[int], loopcd_mode: str, loopcd_adaptive: bool) -> bool:
+    """Whether cosine-gated adaptive LoopCD can actually run for this model.
+
+    The gated contrast is applied eval-side on the generation path only in the
+    supports_final_hidden branches (return_final_hidden + _project_logits_from_emb,
+    no use_quad_rbf_head) with loopcd_mode='logits'. Quad-RBF v4 flagships and
+    plain/HF models fall back to fixed-alpha LoopCD and must log effective=False.
+    """
+    if not loopcd_adaptive or loopcd_mode != "logits" or num_loops is None:
+        return False
+    forward = getattr(model, "forward", None)
+    if forward is None:
+        return False
+    try:
+        fwd_params = inspect.signature(forward).parameters
+    except (TypeError, ValueError):
+        return False
+    supports_final_hidden = (
+        ("return_logits" in fwd_params)
+        and ("return_final_hidden" in fwd_params)
+        and callable(getattr(model, "_project_logits_from_emb", None))
+        and not bool(getattr(model, "use_quad_rbf_head", False))
+    )
+    return bool(supports_final_hidden and "loopcd_mode" in fwd_params)
+
+
 def _generate_custom_exact_batch(
     model: torch.nn.Module,
     tokenizer,
@@ -1117,6 +1144,17 @@ def _generate_custom_exact_batch(
             # generation path: plausibility truncation to -inf is safe here
             "loopcd_mask_plausibility": True,
         }
+    if loopcd_adaptive and not _loopcd_adaptive_effective(
+        model, num_loops, loopcd_mode, loopcd_adaptive
+    ):
+        warnings.warn(
+            "loopcd_adaptive is not effective for this model on the generation path "
+            "(needs return_final_hidden + _project_logits_from_emb without "
+            "use_quad_rbf_head, and loopcd_mode='logits'); falling back to "
+            "fixed-alpha LoopCD",
+            RuntimeWarning,
+            stacklevel=2,
+        )
     past_key_values = LoopedKVCache(max_seq_len=max_seq_len) if supports_kv_cache else None
     step_input = seq
 
@@ -1459,6 +1497,12 @@ def _decode_hf_trimmed_rows(
 
 
 @torch.no_grad()
+def _hf_supports_min_p(model) -> bool:
+    """True when the model's generation config accepts min_p (transformers >= 4.41)."""
+    gen_cfg = getattr(model, "generation_config", None)
+    return gen_cfg is not None and hasattr(gen_cfg, "min_p")
+
+
 def generate_hf(
     model,
     tokenizer,
@@ -1470,12 +1514,16 @@ def generate_hf(
     max_think_tokens: int = 0,
     temperature: float = 0.0,
     top_p: float = 1.0,
+    top_k: int = 0,
+    repetition_penalty: float = 1.0,
+    min_p: float = 0.0,
 ) -> list[str]:
     """Batched greedy generation for HuggingFace AutoModelForCausalLM baselines.
 
     `temperature > 0` switches both generate phases to sampling
-    (do_sample=True with temperature/top_p) for self-consistency rounds; the
-    default temperature=0.0 keeps the legacy greedy behavior byte-identical.
+    (do_sample=True with temperature/top_p, plus top_k / repetition_penalty /
+    min_p when set and supported); the default temperature=0.0 keeps the legacy
+    greedy behavior byte-identical.
 
     When `max_think_tokens > 0` and `< max_new_tokens`, runs a two-phase generate:
     Phase 1 generates up to `phase1_max = min(max_new_tokens, max_think_tokens)` total
@@ -1533,6 +1581,12 @@ def generate_hf(
                 "temperature": float(temperature),
                 "top_p": float(top_p),
             }
+            if int(top_k) > 0:
+                gen_kwargs["top_k"] = int(top_k)
+            if float(repetition_penalty) != 1.0:
+                gen_kwargs["repetition_penalty"] = float(repetition_penalty)
+            if float(min_p) > 0.0 and _hf_supports_min_p(model):
+                gen_kwargs["min_p"] = float(min_p)
         else:
             gen_kwargs = {"do_sample": False}
         gen_ids = model.generate(
@@ -1678,17 +1732,70 @@ def score_task_outputs(
     return res
 
 
+def _canonical_numeric_key(value: Fraction) -> str:
+    """Canonical key for an exact rational: 'num:<decimal>' when the decimal
+    terminates, else 'frac:<p>/<q>'. Makes \\frac{1}{2}, 0.5 and 1/2 share a key.
+    """
+    if value.denominator == 1:
+        return f"num:{value.numerator}"
+    d = value.denominator
+    for p in (2, 5):
+        while d % p == 0:
+            d //= p
+    if d == 1:
+        # denominator only has factors 2 and 5 -> exact terminating decimal
+        getcontext().prec = 60
+        dec = Decimal(value.numerator) / Decimal(value.denominator)
+        s = format(dec.normalize(), "f")
+        if "." in s:
+            s = s.rstrip("0").rstrip(".")
+        return f"num:{s}"
+    return f"frac:{value.numerator}/{value.denominator}"
+
+
 def _vote_key(task: str, pred: str) -> str:
-    """Canonical vote-grouping key for an extracted answer (per-task normalization)."""
+    """Canonical vote-grouping key for an extracted answer (per-task normalization).
+
+    math500 answers that parse as exact rationals (\\frac{a}{b}, a/b, plain
+    decimals) canonicalize to one key, so equivalent forms like \\frac{1}{2},
+    0.5 and 1/2 cluster together instead of splitting the vote.
+    """
     if task in ("svamp", "gsm8k"):
         norm = normalize_number(pred)
         return norm if norm is not None else pred.strip()
     if task == "math500":
         try:
-            return normalize_math_expr(pred).lower()
+            frac = _parse_math_fraction(pred)
         except Exception:
-            return pred.strip().lower()
+            frac = None
+        if frac is not None:
+            return _canonical_numeric_key(frac)
+        try:
+            return "expr:" + normalize_math_expr(pred).lower()
+        except Exception:
+            return "expr:" + pred.strip().lower()
     return pred.strip().lower()
+
+
+def _answers_equivalent(task: str, a: str, b: str) -> bool:
+    """Task-aware equivalence between two extracted answers.
+
+    Reuses the repo's own verifiers (math_answers_equal for math500,
+    normalize_number for numeric tasks, letter match for mmlu_pro) so voting
+    clusters mathematically equivalent answers instead of splitting on strings.
+    """
+    if task == "math500":
+        return math_answers_equal(a, b)
+    if task in ("svamp", "gsm8k"):
+        na, nb = normalize_number(a), normalize_number(b)
+        if na is not None and nb is not None:
+            return na == nb
+        return a.strip() == b.strip()
+    if task == "mmlu_pro":
+        pa = a.strip().strip("()").upper()
+        pb = b.strip().strip("()").upper()
+        return bool(pa) and pa == pb
+    return a.strip().lower() == b.strip().lower()
 
 
 def _rollout_hygiene_ok(raw: str) -> bool:
@@ -1714,11 +1821,13 @@ def vote_sampled_answers(
 
     `sampled_outputs[r][i]` is the raw generation of round r for item i. Rounds
     failing hygiene (empty after strip_thinking, or a degenerate repetition loop
-    per reasoning_tasks.detect_repetition_loop) abstain for that item. Votes
-    group extracted answers by the per-task canonical key; the winner is the
-    most-voted key, ties break deterministically toward the key first seen in
-    the earliest round. Items with no valid vote get pred=None (scored wrong,
-    same as a single failed extraction).
+    per reasoning_tasks.detect_repetition_loop) abstain for that item. Votes are
+    clustered by task-aware answer equivalence (_answers_equivalent, reusing
+    math_answers_equal / normalize_number), so equivalent forms like \\frac{1}{2},
+    0.5 and 1/2 count as one answer. The winner is the largest cluster; ties
+    break deterministically toward the cluster first seen in the earliest round.
+    Items with no valid vote get pred=None (scored wrong, same as a single
+    failed extraction).
     """
     if not sampled_outputs:
         raise ValueError("vote_sampled_answers requires at least one round")
@@ -1731,9 +1840,7 @@ def vote_sampled_answers(
             )
     results: list[dict[str, Any]] = []
     for i, item in enumerate(items):
-        counts: dict[str, int] = {}
-        first_seen: dict[str, int] = {}
-        rep_pred: dict[str, Optional[str]] = {}
+        clusters: list[dict[str, Any]] = []  # {rep, count, first_seen}
         n_filtered = 0
         for r in range(n_rounds):
             raw = sampled_outputs[r][i]
@@ -1744,12 +1851,13 @@ def vote_sampled_answers(
             if pred is None:
                 n_filtered += 1
                 continue
-            key = _vote_key(task, pred)
-            counts[key] = counts.get(key, 0) + 1
-            if key not in first_seen:
-                first_seen[key] = r
-                rep_pred[key] = pred
-        if not counts:
+            for cl in clusters:
+                if _answers_equivalent(task, cl["rep"], pred):
+                    cl["count"] += 1
+                    break
+            else:
+                clusters.append({"rep": pred, "count": 1, "first_seen": r})
+        if not clusters:
             results.append(
                 {
                     "pred": None,
@@ -1761,14 +1869,14 @@ def vote_sampled_answers(
                 }
             )
             continue
-        best_count = max(counts.values())
-        tied = [k for k, v in counts.items() if v == best_count]
-        winner = min(tied, key=lambda k: first_seen[k])
+        best_count = max(cl["count"] for cl in clusters)
+        tied = [cl for cl in clusters if cl["count"] == best_count]
+        winner = min(tied, key=lambda cl: cl["first_seen"])
         results.append(
             {
-                "pred": rep_pred[winner],
-                "votes": dict(counts),
-                "n_valid": sum(counts.values()),
+                "pred": winner["rep"],
+                "votes": {cl["rep"]: cl["count"] for cl in clusters},
+                "n_valid": sum(cl["count"] for cl in clusters),
                 "n_filtered": n_filtered,
                 "winner_count": best_count,
                 "tie": len(tied) > 1,
@@ -2062,8 +2170,20 @@ def main(argv: Optional[list[str]] = None) -> dict[str, Any]:
 
         runs: list[dict[str, Any]] = []
         for n_loops in loop_list:
+            gen_num_loops = n_loops if cfg.is_looped else None
+            anchor = args.loopcd_anchor
+            if anchor == "auto":
+                anchor = "mid" if args.loopcd_adaptive else "fixed"
+            early_loop_eff = eval_probes.resolve_early_loop(
+                args.loopcd_early_loop, gen_num_loops, anchor
+            )
+            adaptive_eff = _loopcd_adaptive_effective(
+                model, gen_num_loops, args.loopcd_mode, args.loopcd_adaptive
+            )
             loopcd_tag = (
-                f" loopcd={args.loopcd_mode}(b={args.loopcd_early_loop},a={args.loopcd_alpha},beta={args.loopcd_beta})"
+                f" loopcd={args.loopcd_mode}(b={early_loop_eff},a={args.loopcd_alpha},beta={args.loopcd_beta}"
+                f"{',adaptive,tau=' + str(args.loopcd_tau) if args.loopcd_adaptive else ''}"
+                f",anchor={args.loopcd_anchor},adaptive_effective={adaptive_eff})"
                 if args.loopcd_mode != "none"
                 else ""
             )
@@ -2146,9 +2266,12 @@ def main(argv: Optional[list[str]] = None) -> dict[str, Any]:
                     "num_loops": n_loops,
                     "loopcd_mode": args.loopcd_mode,
                     "loopcd_early_loop": args.loopcd_early_loop,
+                    "loopcd_early_loop_effective": int(early_loop_eff),
                     "loopcd_alpha": args.loopcd_alpha,
                     "loopcd_beta": args.loopcd_beta,
-                    "loopcd_adaptive": bool(args.loopcd_adaptive),
+                    "loopcd_adaptive_requested": bool(args.loopcd_adaptive),
+                    "loopcd_adaptive_effective": bool(adaptive_eff),
+                    "loopcd_adaptive": bool(adaptive_eff),
                     "loopcd_tau": float(args.loopcd_tau),
                     "loopcd_anchor": str(args.loopcd_anchor),
                     "samples": int(args.samples),
@@ -2223,6 +2346,9 @@ def main(argv: Optional[list[str]] = None) -> dict[str, Any]:
                         # when --temp is passed; sampling activates for N>1 only
                         temperature=(float(args.temperature) if n_samples > 1 else 0.0),
                         top_p=float(args.top_p),
+                        top_k=int(args.top_k),
+                        repetition_penalty=float(args.repetition_penalty),
+                        min_p=float(args.min_p),
                     )
                 )
             dt = time.perf_counter() - t0
@@ -2257,7 +2383,8 @@ def main(argv: Optional[list[str]] = None) -> dict[str, Any]:
             "limit": args.limit,
             "seed": args.seed,
             "samples": int(args.samples),
-            "temperature": float(args.temperature),
+            "temperature": float(args.temperature) if int(args.samples) > 1 else 0.0,
+            "temperature_requested": float(args.temperature),
             "mean_acc": mean_acc,
             "tasks": task_results,
         }
