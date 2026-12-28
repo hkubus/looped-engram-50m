@@ -1517,8 +1517,17 @@ def chunked_topk_kd_loss(
             Defaults to False here for backward compatibility with raw-logit callers;
             `train_kd.py` and `triton_topk_kd_loss` enable `tail_bucket=True` by default.
         teacher_logZ: Optional teacher full-vocab logsumexp(z_T / T) of shape (...).
+            Must be computed at the SAME temperature as `temperature`; a logZ stored
+            at a different temperature violates normalization (sum_v exp(lp_v/T - logZ) != 1).
         kl_mode: `"forward"` (standard forward KL) or `"skew"` (DistiLLM alpha-skew KL).
-        skew_alpha: Mixture weight lambda in [0, 1) when `kl_mode="skew"`.
+        skew_alpha: Mixture weight lambda in [0, 1) when `kl_mode="skew"`. DistiLLM
+            (arXiv:2402.03898 sec 3.1) defines alpha-SKL(p, q) = D_KL(p || alpha*p +
+            (1-alpha)*q) with p = teacher, so lambda is the paper's alpha and the
+            gradient coefficient scales by (1 - lambda): larger lambda weakens KD
+            toward exactly 0 at lambda -> 1. The paper's recommended value is 0.1
+            (also the train_kd.py CLI default); the docs' "[0.5, 0.9]" range uses the
+            complementary student-weight convention and maps to lambda in [0.1, 0.5].
+            Recommended ablation values: {0.05, 0.1, 0.2, 0.35}.
         backend: `"auto"` (Triton L2-streaming kernel on CUDA when available, else chunked),
             `"triton"`, or `"chunked"`.
         quad_emb: Optional Quad-RBF head embedding (..., d_emb). When provided together
@@ -1911,6 +1920,175 @@ def chunked_topk_kd_loss_multi(
     return torch.stack(totals), torch.stack(kls), torch.stack(ces)
 
 
+def _topk_bucketed_masses(
+    student_logits: torch.Tensor,
+    teacher_topk_idx: torch.Tensor,
+    teacher_topk_logprobs: torch.Tensor,
+    *,
+    temperature: float = 1.0,
+    teacher_logZ: Optional[torch.Tensor] = None,
+    eps: float = 1e-7,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Bucketed (top-K + exact residual tail) teacher/student masses, fp32.
+
+    Returns `(s_logp_k, t_logp_k, p_k, q_k, tau_t, q_s, valid_k)`:
+      - `s_logp_k`, `t_logp_k` (N, K): student/teacher log-probs on the teacher top-K
+        slots at `temperature` (renormalization-guard adjusted, see below).
+      - `p_k`, `q_k` (N, K): teacher/student probabilities on the valid top-K slots
+        (0 on padded/invalid slots).
+      - `tau_t`, `q_s` (N,): exact residual tail masses `1 - sum_k p_k`, `1 - sum_k q_k`.
+      - `valid_k` (N, K) bool: False on padded slots (log-prob <= -1e3).
+
+    Teacher convention (mirrors `triton_kd.compute_topk_kd_stats`):
+      - `teacher_logZ is None`: `teacher_topk_logprobs` must be full-vocab log-probs at
+        T=1.0 and `temperature` must be 1.0. At any other temperature the teacher tail
+        mass cannot be recovered from top-K T=1 log-probs, so we raise instead of
+        silently renormalizing (which violates normalization and biases the loss).
+      - `teacher_logZ` given: `teacher_topk_logprobs` are raw teacher logits and
+        `teacher_logZ` must be `logsumexp(z_T / temperature)` at the SAME temperature
+        (a logZ stored at a different temperature breaks normalization).
+
+    Both sides get the same `sum(exp(lp)) > 1` fp-rounding guard (clamp the renorm at
+    min 1.0), so bitwise-identical inputs give bitwise-identical bucketed masses and
+    the divergences built on them are exactly 0 at student == teacher.
+    """
+    if temperature <= 0.0:
+        raise ValueError(f"temperature must be > 0, got {temperature}")
+    if teacher_logZ is None and abs(float(temperature) - 1.0) > 1e-12:
+        raise ValueError(
+            "teacher_logZ is required for temperature != 1.0: top-K log-probs stored at "
+            "T=1.0 cannot be re-normalized at another temperature without violating "
+            "normalization. Pass teacher_logZ = logsumexp(z_T / T) at the training "
+            "temperature (or clamp the training temperature to the shard logz_temperature)."
+        )
+    idx = teacher_topk_idx.long()
+    tl_f = teacher_topk_logprobs.float()
+    inv_t = 1.0 / float(temperature)
+    s_f = student_logits.float()
+    s_scaled = s_f if abs(float(temperature) - 1.0) <= 1e-12 else s_f * inv_t
+    if teacher_logZ is not None:
+        # Raw-logit convention: mirror compute_topk_kd_stats (s_topk_logp =
+        # s_topk_logits / T - logsumexp(z / T)) so a teacher_logZ computed with
+        # torch.logsumexp at the same temperature gives bitwise-exact log-probs
+        # when student logits == teacher logits.
+        s_logp_k = s_scaled.gather(-1, idx) - torch.logsumexp(s_scaled, dim=-1).unsqueeze(-1)
+        t_logp_k = tl_f * inv_t - teacher_logZ.float().reshape(-1, 1)
+    else:
+        # T=1 full-vocab log-prob convention: match F.log_softmax-produced teacher
+        # log-probs bitwise when student logits == teacher logits.
+        s_logp_k = F.log_softmax(s_scaled, dim=-1).gather(-1, idx)
+        t_logp_k = tl_f
+    valid_k = t_logp_k > -1e3
+
+    p_raw = torch.where(valid_k, t_logp_k.exp(), torch.zeros_like(t_logp_k))
+    m_t_raw = p_raw.sum(dim=-1)
+    t_renorm = m_t_raw.clamp(min=1.0)
+    p_k = p_raw / t_renorm.unsqueeze(-1)
+    t_logp_k = t_logp_k - t_renorm.log().unsqueeze(-1)
+    tau_t = (1.0 - m_t_raw.clamp(max=1.0)).clamp(min=0.0)
+
+    q_raw = torch.where(valid_k, s_logp_k.exp(), torch.zeros_like(s_logp_k))
+    m_s_raw = q_raw.sum(dim=-1)
+    s_renorm = m_s_raw.clamp(min=1.0)
+    q_k = q_raw / s_renorm.unsqueeze(-1)
+    s_logp_k = s_logp_k - s_renorm.log().unsqueeze(-1)
+    q_s = (1.0 - m_s_raw.clamp(max=1.0)).clamp(min=0.0)
+    return s_logp_k, t_logp_k, p_k, q_k, tau_t, q_s, valid_k
+
+
+def reverse_kl_topk_divergence(
+    student_logits: torch.Tensor,
+    teacher_topk_idx: torch.Tensor,
+    teacher_topk_logprobs: torch.Tensor,
+    *,
+    temperature: float = 1.0,
+    teacher_logZ: Optional[torch.Tensor] = None,
+    eps: float = 1e-7,
+) -> torch.Tensor:
+    """Tail-bucket-exact reverse KL `D_KL(p_S || p_T)` per token, shape (N,), fp32, >= 0.
+
+    Buckets are the valid teacher top-K slots plus ONE exact residual tail bucket, so
+    the divergence is exactly 0 iff student and teacher agree on every top-K probability
+    AND on the tail mass (no top-K renormalization bias), and strictly positive when
+    the tail mass differs. It lower-bounds the full-vocab reverse KL (tail tokens are
+    coarsened into a single bucket; log-sum inequality). Log-probs are floored at
+    `log(eps)` so the result is always finite.
+    """
+    s_logp_k, t_logp_k, p_k, q_k, tau_t, q_s, valid_k = _topk_bucketed_masses(
+        student_logits,
+        teacher_topk_idx,
+        teacher_topk_logprobs,
+        temperature=temperature,
+        teacher_logZ=teacher_logZ,
+        eps=eps,
+    )
+    import math
+
+    # Terms in fp64: near student == teacher the true divergence is second order in
+    # the probability ratio (~1e-14 under fp32 input rounding), which fp32 ulp near
+    # 1.0 (~6e-8) would swamp and leave randomly signed. fp64 keeps it strictly >= 0.
+    log_eps = math.log(eps)
+    s64 = s_logp_k.double()
+    t64 = t_logp_k.double()
+    q64 = q_k.double()
+    diff_k = s64.clamp(min=log_eps) - t64.clamp(min=log_eps)
+    term_k = torch.where(valid_k & (q64 > 0.0), q64 * diff_k, torch.zeros_like(q64))
+    q_s64 = q_s.double()
+    tau_t64 = tau_t.double()
+    log_q_s = torch.log(q_s64.clamp(min=eps))
+    log_tau_t = torch.log(tau_t64.clamp(min=eps))
+    term_tail = torch.where(q_s64 > 0.0, q_s64 * (log_q_s - log_tau_t), torch.zeros_like(q_s64))
+    return (term_k.sum(dim=-1) + term_tail).clamp(min=0.0).float()
+
+
+def jsd_topk_divergence(
+    student_logits: torch.Tensor,
+    teacher_topk_idx: torch.Tensor,
+    teacher_topk_logprobs: torch.Tensor,
+    *,
+    temperature: float = 1.0,
+    teacher_logZ: Optional[torch.Tensor] = None,
+    eps: float = 1e-7,
+) -> torch.Tensor:
+    """Tail-bucket-exact Jensen-Shannon divergence per token, shape (N,), fp32, >= 0.
+
+    `JSD = 0.5 * KL(p_T || m) + 0.5 * KL(p_S || m)` with `m = 0.5 * (p_T + p_S)` computed
+    per bucket (valid top-K slots + one exact residual tail bucket). Exactly 0 iff
+    student and teacher agree on every top-K probability AND the tail mass; strictly
+    positive when the tail mass differs. Each KL term uses `-a * log1p((m - a) / a)`,
+    which is exactly 0 when `m == a` bitwise (fp: `0.5 * (x + x) == x` exactly), so
+    student == teacher gives exactly 0.0 rather than fp noise.
+    """
+    s_logp_k, t_logp_k, p_k, q_k, tau_t, q_s, valid_k = _topk_bucketed_masses(
+        student_logits,
+        teacher_topk_idx,
+        teacher_topk_logprobs,
+        temperature=temperature,
+        teacher_logZ=teacher_logZ,
+        eps=eps,
+    )
+
+    def _kl_to_mix(a: torch.Tensor, m: torch.Tensor) -> torch.Tensor:
+        safe_a = torch.where(a > 0.0, a, torch.ones_like(a))
+        ratio = (m - a) / safe_a
+        return torch.where(a > 0.0, -a * torch.log1p(ratio), torch.zeros_like(a))
+
+    # fp64 terms (see reverse_kl_topk_divergence): the near-equality residual is
+    # second order (~1e-14) and must resolve against rounding noise.
+    p64 = p_k.double()
+    q64 = q_k.double()
+    tau64 = tau_t.double()
+    qs64 = q_s.double()
+    m_k = 0.5 * (p64 + q64)
+    m_tail = 0.5 * (tau64 + qs64)
+    div = 0.5 * (
+        (_kl_to_mix(p64, m_k) + _kl_to_mix(q64, m_k)).sum(dim=-1)
+        + _kl_to_mix(tau64, m_tail)
+        + _kl_to_mix(qs64, m_tail)
+    )
+    return div.clamp(min=0.0).float()
+
+
 def abkd_topk_divergence(
     student_logits: torch.Tensor,
     teacher_topk_idx: torch.Tensor,
@@ -1920,35 +2098,71 @@ def abkd_topk_divergence(
     beta_ab: float = 0.3,
     se_kd_keep_frac: float = 1.0,
     eps: float = 1e-7,
+    temperature: float = 1.0,
+    teacher_logZ: Optional[torch.Tensor] = None,
 ) -> torch.Tensor:
-    """ABKD alpha-beta divergence (arXiv:2505.04560 Def. 4.1) over top-K teacher probabilities.
+    """Tail-bucket-exact ABKD alpha-beta divergence (arXiv:2505.04560 Def. 4.1), scalar mean.
 
-    Interpolates smoothly between forward KL (alpha->1, beta->0) and mode-seeking mass
-    allocation (alpha=0.7, beta=0.3 default for 50M-100M capacity-gap KD) with optional
-    SE-KD top-p% teacher-entropy token filtering.
+    Buckets are the valid teacher top-K slots plus ONE exact residual tail bucket
+    (previously p and q were renormalized over top-K only, ignoring tail mass -- the
+    b1-style bias). Interpolates smoothly between forward KL (alpha->1, beta->0) and
+    mode-seeking mass allocation (alpha=0.7, beta=0.3 default for 50M-100M capacity-gap
+    KD) with optional SE-KD top-p% teacher-entropy token filtering.
+
+    Per bucket with `r = q / p` the alpha-beta bracket factorizes as
+    `p^(a+b) * g(r)` with `g(r) = r^b - a/(a+b) - (b/(a+b)) * r^(a+b)`, whose maximum
+    over r > 0 is at r = 1, so `D_ab = (1/(a*b)) * sum p^(a+b) * (g(1) - g(r)) >= 0`.
+    `g(1)` is evaluated with the identical tensor expression, so `r == 1` bitwise
+    (student == teacher on that bucket) gives exactly 0.0; the fp32 residual of `g(1)`
+    is absorbed into the constant, matching the analytic divergence to fp32 rounding.
+    Exactly 0 when student == teacher including tail mass; strictly positive when the
+    tail mass differs. `temperature` / `teacher_logZ` follow `_topk_bucketed_masses`.
     """
     a = float(alpha_ab)
     b = float(beta_ab)
     if a <= 0.0 or b <= 0.0:
         raise ValueError(f"abkd_topk_divergence requires alpha_ab > 0 and beta_ab > 0, got ({a}, {b})")
 
-    s_logp_full = F.log_softmax(student_logits.float(), dim=-1)
-    idx = teacher_topk_idx.long()
-    s_lp = s_logp_full.gather(-1, idx)
-    q = s_lp.exp().clamp(min=eps)
-    p = teacher_topk_logprobs.float().exp().clamp(min=eps)
-    p = p / p.sum(dim=-1, keepdim=True).clamp(min=eps)
-    q = q / q.sum(dim=-1, keepdim=True).clamp(min=eps)
+    s_logp_k, t_logp_k, p_k, q_k, tau_t, q_s, valid_k = _topk_bucketed_masses(
+        student_logits,
+        teacher_topk_idx,
+        teacher_topk_logprobs,
+        temperature=temperature,
+        teacher_logZ=teacher_logZ,
+        eps=eps,
+    )
+    ab = a + b
+    a_frac = a / ab
+    b_frac = b / ab
 
-    ab_sum = a + b
-    term = (p.pow(a) * q.pow(b)) - (a / ab_sum) * p.pow(ab_sum) - (b / ab_sum) * q.pow(ab_sum)
-    div_per_tok = (-term.sum(dim=-1) / (a * b)).clamp(min=0.0)
+    def _ab_terms(p: torch.Tensor, q: torch.Tensor) -> torch.Tensor:
+        # fp64 terms (see reverse_kl_topk_divergence): g has a strict maximum at
+        # r == 1, so g(1) - g(r) is second order in (r - 1) (~1e-14 under fp32 input
+        # rounding) and must resolve against pow() rounding noise.
+        p64 = p.double()
+        q64 = q.double()
+        ones = torch.ones_like(p64)
+        g1 = ones.pow(b) - a_frac - b_frac * ones.pow(ab)
+        r = q64.clamp(min=eps) / p64.clamp(min=eps)
+        g_r = r.pow(b) - a_frac - b_frac * r.pow(ab)
+        return p64.pow(ab) * (g1 - g_r)
+
+    term_k = _ab_terms(p_k, q_k)
+    term_tail = _ab_terms(tau_t, q_s)
+    div_per_tok = ((term_k.sum(dim=-1) + term_tail) / (a * b)).clamp(min=0.0)
 
     if 0.0 < se_kd_keep_frac < 1.0 and div_per_tok.numel() > 1:
         import math
-        ent = -(p * p.log()).sum(dim=-1).reshape(-1)
+
+        # Teacher entropy over the full bucketed distribution (top-K + tail bucket).
+        p64 = p_k.double()
+        tau64 = tau_t.double()
+        ent = -(
+            (p64 * p64.clamp(min=eps).log()).sum(dim=-1)
+            + tau64 * tau64.clamp(min=eps).log()
+        ).reshape(-1)
         flat_div = div_per_tok.reshape(-1)
         k_keep = max(1, int(math.ceil(flat_div.numel() * float(se_kd_keep_frac))))
         _, top_i = torch.topk(ent, k_keep, largest=True, sorted=False)
-        return flat_div[top_i].mean()
-    return div_per_tok.mean()
+        return flat_div[top_i].mean().float()
+    return div_per_tok.mean().float()

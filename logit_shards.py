@@ -65,7 +65,10 @@ FLAG_GOLD_INCLUDED = 1 << 2
 FLAG_COMPACT_STRIDE2 = 1 << 3
 
 DEFAULT_VOCAB_SIZE = 248320
-DEFAULT_TOP_K = 8
+# Recommended extraction width (swarm post #6 p5 / post #44 rank 6): k=16 keeps the
+# bucketed-KL lower-bound gap small at ~26 GB/1B tok with stride=2. Explicit --top-k
+# overrides (and existing shards with their own header top_k) are unaffected.
+DEFAULT_TOP_K = 16
 
 
 def has_zstandard() -> bool:

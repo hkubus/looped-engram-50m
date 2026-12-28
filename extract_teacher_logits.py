@@ -2438,7 +2438,13 @@ def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
     p.add_argument("--vocab-size", type=int, default=DEFAULT_VOCAB_SIZE)
     p.add_argument("--seq-len", type=int, default=2048, choices=[512, 1024, 2048, 4096])
     p.add_argument("--stride", type=int, default=1, choices=[1, 2], help="1=every token, 2=even tokens only (2x faster lm_head)")
-    p.add_argument("--top-k", type=int, default=DEFAULT_TOP_K)
+    p.add_argument(
+        "--top-k",
+        type=int,
+        default=DEFAULT_TOP_K,
+        help=f"Top-K logits per position (default: {DEFAULT_TOP_K}, recommended; explicit "
+        f"values and existing shards keep working)",
+    )
     p.add_argument("--batch-size", type=int, default=64, help="Sequences per prefill batch (default: 64)")
     p.add_argument("--max-num-batched-tokens", type=int, default=131072)
     p.add_argument("--max-num-seqs", type=int, default=0, help="0 = auto from max_num_batched_tokens // seq_len")
@@ -2478,16 +2484,26 @@ def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
     p.add_argument(
         "--force-include-gold",
         action=argparse.BooleanOptionalAction,
-        default=False,
-        help="Ensure gold next-token target is included in top-K (replaces rank-K slot when missing, +0 bytes)",
+        default=True,
+        help="Ensure gold next-token target is included in top-K (replaces rank-K slot when missing, +0 bytes). "
+        "Default: True (recommended); override with --no-force-include-gold.",
     )
     p.add_argument(
         "--store-logz",
         action=argparse.BooleanOptionalAction,
-        default=False,
-        help="Store optional per-position float16 logZ_T in v2 shard format",
+        default=True,
+        help="Store optional per-position float16 logZ_T in v2 shard format. Default: True "
+        "(recommended: enables exact tail-bucket KD at the training temperature via the "
+        "relative-logz trick); override with --no-store-logz.",
     )
-    p.add_argument("--logz-temperature", type=float, default=1.0)
+    p.add_argument(
+        "--logz-temperature",
+        type=float,
+        default=1.0,
+        help="Temperature T for the stored logZ_T = logsumexp(z / T) (relative to the stored "
+        "T=1 log-probs). Must match the intended KD training temperature for exact T!=1.0 KD; "
+        "train_kd.py clamps --temperature to this value on mismatch.",
+    )
     p.add_argument("--max-tokens", type=int, default=0, help="Stop after extracting at least this many tokens (0 = all)")
     p.add_argument("--resume", action=argparse.BooleanOptionalAction, default=True)
     p.add_argument("--zstd-level", type=int, default=1)
