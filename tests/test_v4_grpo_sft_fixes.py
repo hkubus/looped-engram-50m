@@ -555,30 +555,51 @@ def test_p1_10_messages_format_prompt_rows(tmp_path: Path):
             "source": "stage3a_replay",
         },
         {
+            # unsupported eval_task "mc" must be DROPPED at load (P1-5)
             "messages": [{"role": "user", "content": "Capital of France?"}],
             "target": "Paris",
             "eval_task": "mc",
             "options": {"A": "Paris", "B": "London", "C": "Berlin"},
         },
+        {
+            # supported MC-style task keeps options (P1-5)
+            "messages": [{"role": "user", "content": "Pick the odd one out."}],
+            "target": "(B)",
+            "eval_task": "bbh_track3",
+            "options": {"A": "cat", "B": "run", "C": "dog"},
+        },
         {"messages": [{"role": "user", "content": "no target anywhere"}]},  # skipped
         {"question": "flat row still works?", "target": "42", "eval_task": "gsm8k"},
+        # numeric target 0 must be preserved (truthiness bug, P1-5)
+        {"question": "zero target?", "target": 0, "eval_task": "gsm8k"},
+        # prose assistant turn containing "case20" must NOT be falsely flagged (P0)
+        {
+            "messages": [
+                {"role": "user", "content": "Compute the value."},
+                {"role": "assistant", "content": "see case20 and line100 for details\n#### 7"},
+            ],
+            "source": "prose_replay",
+        },
     ]
     jsonl.write_text("\n".join(json.dumps(r) for r in rows), encoding="utf-8")
     pool = train_grpo.VerifiablePromptPool(
         families=("arithmetic",), prompt_jsonl=str(jsonl), seed=3
     )
-    assert len(pool.jsonl_prompts) == 3
+    assert len(pool.jsonl_prompts) == 5  # mc row + no-target row dropped
     by_family = {p.family: p for p in pool.jsonl_prompts}
     replay = by_family["stage3a_replay"]
     assert replay.prompt.startswith("What is 2+2?")  # default eval_task gsm8k formats it
     assert replay.target == "4"  # normalized from the assistant turn's #### 4
-    mc = next(p for p in pool.jsonl_prompts if p.eval_task == "mc")
-    assert mc.target == "Paris"
-    assert mc.prompt == "Capital of France?"  # unknown task falls back to the raw question
-    assert mc.options == {"A": "Paris", "B": "London", "C": "Berlin"}
-    flat = by_family["gsm8k"]  # flat row: family defaults to eval_task
+    track = next(p for p in pool.jsonl_prompts if p.eval_task == "bbh_track3")
+    assert track.target == "(B)"
+    assert track.options == {"A": "cat", "B": "run", "C": "dog"}
+    assert all(p.eval_task != "mc" for p in pool.jsonl_prompts)
+    flat = next(p for p in pool.jsonl_prompts if p.prompt.startswith("flat row still works?"))
     assert flat.target == "42"
-    assert flat.prompt.startswith("flat row still works?")
+    zero = next(p for p in pool.jsonl_prompts if p.prompt.startswith("zero target?"))
+    assert zero.target == "0"  # numeric 0 preserved, not dropped by truthiness
+    prose = by_family["prose_replay"]
+    assert prose.target == "7"  # extracted from prose; 'case20'/'line100' not flagged
 
 
 def test_p1_10_cli_defaults_microbatch_and_mask_overlong():
@@ -742,7 +763,7 @@ def test_p1_1_shell_script_syntax_and_handoff_precedence(tmp_path: Path):
     assert "--kl-coef 0.02" in cmd
 
 
-def test_p1_1_shell_crash_resume_omits_ckpt(tmp_path: Path):
+def test_p1_3_shell_crash_resume_always_passes_ckpt(tmp_path: Path):
     work = tmp_path / "v4post"
     (work / "stage3" / "stage3b").mkdir(parents=True)
     (work / "stage3" / "stage3b" / "ckpt_final.pt").touch()
@@ -751,8 +772,28 @@ def test_p1_1_shell_crash_resume_omits_ckpt(tmp_path: Path):
     (grpo_dir / "ckpt_latest.pt").touch()
     out = _run_shell_dry_run(work)
     cmd = _grpo_cmd_line(out)
-    assert "--ckpt" not in cmd, "crash-resume must not pass --ckpt (P1-2 guard)"
+    # P1-3: --ckpt is ALWAYS passed, even on crash-resume; the train_grpo stale-resume
+    # guard validates it against the checkpoint's recorded source_ckpt_path.
+    assert f"--ckpt {work}/stage3/stage3b/ckpt_final.pt" in cmd
     assert "--resume auto" in cmd
+    assert "crash-resume" in out
+
+
+def test_p1_3_shell_resume_glob_ignores_backup_ckpts(tmp_path: Path):
+    work = tmp_path / "v4post"
+    (work / "stage3" / "stage3b").mkdir(parents=True)
+    (work / "stage3" / "stage3b" / "ckpt_final.pt").touch()
+    grpo_dir = work / "stage4_grpo"
+    grpo_dir.mkdir()
+    # backup-style checkpoint must NOT count as a resume (numeric glob only)
+    (grpo_dir / "ckpt_step_bak.pt").touch()
+    out = _run_shell_dry_run(work)
+    assert "crash-resume" not in out
+    cmd = _grpo_cmd_line(out)
+    assert f"--ckpt {work}/stage3/stage3b/ckpt_final.pt" in cmd
+    # numeric step checkpoint DOES count as a resume
+    (grpo_dir / "ckpt_step_5.pt").touch()
+    out = _run_shell_dry_run(work)
     assert "crash-resume" in out
 
 
@@ -760,7 +801,9 @@ def test_p1_4_eval_loops_cover_r4_r6_r8():
     text = SHELL_SCRIPT.read_text(encoding="utf-8")
     assert 'EVAL_LOOPS="${EVAL_LOOPS:-4 6 8}"' in text
     assert "for r in $EVAL_LOOPS" in text
-    assert '--num-loops "$r"' in text
+    # P2-11: both eval scripts receive --num-loops "$r" inside the loop (no spot missed)
+    assert text.count('--num-loops "$r"') == 2
+    assert "eval_mc.py" in text and "eval_reasoning.py" in text
 
 
 # ---------------------------------------------------------------------------
@@ -964,3 +1007,256 @@ def test_p1_length_penalty_post_think_cot_bypass():
     tail10 = "<think>\n2+2=4\n</think>\n" + " ".join(f"t{i}" for i in range(10)) + "\n#### 4"
     rb_10 = rt.score_grpo_response("gsm8k", tail10, "4", **kw)
     assert rb_10.format_reward == 0.15
+
+
+# ---------------------------------------------------------------------------
+# gate-eval-s3 NO-GO regressions (P0 + P1 + P2 items)
+# ---------------------------------------------------------------------------
+
+
+def test_p0_sci_guard_finditer_power_and_prose():
+    # finditer catches every occurrence: the SECOND token is the dangerous one
+    assert rt.is_safe_numeric_input("1e1 + 1e999999") is False
+    assert rt.has_dangerous_numerics("1e1 + 1e999999") is True
+    assert rt.is_safe_numeric_input("1e-500000") is False
+    assert rt.has_dangerous_numerics("compute 1e-500000 now") is True
+    # preceding-digit requirement: prose words are never falsely flagged
+    assert rt.is_safe_numeric_input("case20") is True
+    assert rt.is_safe_numeric_input("line100") is True
+    assert rt.has_dangerous_numerics("see case20 and line100 for details") is False
+    assert rt.safe_normalize_number("case20") is None  # Decimal rejects it, no crash
+    # power towers and long digit runs are rejected before sympy/Decimal see them
+    assert rt.has_dangerous_numerics("10**50000") is True
+    assert rt.has_dangerous_numerics("2^{99999}") is True
+    assert rt.has_dangerous_numerics("2^99999") is True
+    assert rt.has_dangerous_numerics("9" * 100) is True
+    assert rt.has_dangerous_numerics("10**999") is False  # 3-digit exponent is fine
+    assert rt.has_dangerous_numerics("#### 42") is False
+    # response-level guard inside score_grpo_response (incl. the math500 sympy path)
+    rb = rt.score_grpo_response("math500", "<think>\\nx\\n</think>\\n\\boxed{10**50000}", "1")
+    assert rb.correct is False and rb.format_ok is False and rb.total == 0.0
+    rb2 = rt.score_grpo_response("gsm8k", "<think>\\nx\\n</think>\\n#### 1e1 + 1e999999", "2")
+    assert rb2.correct is False and rb2.total == 0.0
+    # dangerous TARGET is rejected before is_correct/sympy too
+    rb3 = rt.score_grpo_response("math500", "<think>\\nx\\n</think>\\n\\boxed{1}", "10**50000")
+    assert rb3.correct is False
+
+
+def test_p1_2_non_think_bypass_variants():
+    kw = dict(
+        response_token_count=400,
+        think_token_count=5,
+        soft_think_tokens=5,
+        max_think_tokens=100,
+        max_length_penalty=0.15,
+        format_bonus=0.15,
+        max_partial_credit=0.15,
+        prompt="Maya had 15 apples. She bought 8 more. How many now?",
+        tier=2,
+    )
+    filler = " ".join(f"w{i}" for i in range(100))
+    # double </think>: CoT hidden between the tags
+    double_close = "<think>\n2+2=4\n</think>\n" + filler + "\n</think>\n#### 4"
+    rb = rt.score_grpo_response("gsm8k", double_close, "4", **kw)
+    assert rb.format_ok is False and rb.format_reward == 0.0
+    # pre-<think> CoT
+    pre = filler + "\n<think>\n2+2=4\n</think>\n#### 4"
+    rb = rt.score_grpo_response("gsm8k", pre, "4", **kw)
+    assert rb.format_ok is False and rb.format_reward == 0.0
+    # no <think> at all: full text counts, length penalty applies to correct answers
+    no_think = filler + "\n#### 4"
+    rb = rt.score_grpo_response("gsm8k", no_think, "4", **kw)
+    assert rb.correct is True
+    assert rb.format_ok is False
+    assert rb.length_penalty > 0.0
+    # partial credit is gated on the effective format flag
+    wrong_double = "<think>\n15+8=23\n</think>\n" + filler + "\n</think>\n#### 19"
+    rb = rt.score_grpo_response("gsm8k", wrong_double, "18", **kw)
+    assert rb.correct is False and rb.partial_credit == 0.0 and rb.format_ok is False
+    # valid single-block response with a short answer line is unaffected
+    clean = "<think>\n15 + 8 = 23. 23 - 5 = 18.\n</think>\n#### 18"
+    rb = rt.score_grpo_response("gsm8k", clean, "18", **kw)
+    assert rb.correct is True and rb.format_ok is True and rb.format_reward == 0.15
+
+
+def test_p1_4_resume_empty_source_raises_and_source_ckpt_saved(tmp_path: Path):
+    tok = _TinyTokenizer()
+    ckpt_a = tmp_path / "A.pt"
+    _save_tiny_ckpt(ckpt_a, seed=1)
+    out_dir = tmp_path / "grpo"
+    out_dir.mkdir()
+    # hand-crafted resume payload with NO recorded source (pre-guard checkpoint style)
+    torch.save({"step": 3, "config": {}}, out_dir / "ckpt_latest.pt")
+    args = train_grpo.parse_args(
+        ["--ckpt", str(ckpt_a), "--resume", "auto"] + _grpo_base_args(out_dir, 4)
+    )
+    with pytest.raises(ValueError, match="records no source"):
+        train_grpo.train_grpo(args, tokenizer=tok)
+    # omitting --ckpt does not trigger the guard (metadata restores the anchor)
+    # (fails later on the empty config, which proves the guard itself passed)
+    args2 = train_grpo.parse_args(["--resume", "auto"] + _grpo_base_args(out_dir, 4))
+    with pytest.raises(Exception) as excinfo:
+        train_grpo.train_grpo(args2, tokenizer=tok)
+    assert "records no source" not in str(excinfo.value)
+
+
+def test_p1_4_source_ckpt_path_saved_in_checkpoints(tmp_path: Path):
+    tok = _TinyTokenizer()
+    ckpt_a = tmp_path / "A.pt"
+    _save_tiny_ckpt(ckpt_a, seed=1)
+    out_dir = tmp_path / "grpo"
+    args = train_grpo.parse_args(["--ckpt", str(ckpt_a)] + _grpo_base_args(out_dir, 1))
+    train_grpo.train_grpo(args, tokenizer=tok)
+    saved = torch.load(out_dir / "ckpt_final.pt", map_location="cpu", weights_only=False)
+    assert saved.get("source_ckpt_path") == str(ckpt_a)
+    assert saved.get("ref_ckpt_path") == str(ckpt_a)
+
+
+def test_p1_6_prepare_sft_fail_closed_decontam(tmp_path: Path):
+    tok = _TinyTokenizer()
+    empty_cache = tmp_path / "empty_cache"
+    empty_cache.mkdir()
+    out_jsonl = tmp_path / "out.jsonl"
+    # active decontam with an empty index must abort (fail closed)
+    with pytest.raises(ValueError, match="loaded 0 eval prompts"):
+        psr.build_sft_reasoning_dataset(
+            out_path=out_jsonl,
+            total_examples=4,
+            eval_cache_dir=str(empty_cache),
+            offline_synth_only=True,
+            tokenizer=tok,
+        )
+    # explicit opt-out keeps working
+    stats = psr.build_sft_reasoning_dataset(
+        out_path=out_jsonl,
+        total_examples=4,
+        eval_cache_dir=str(empty_cache),
+        disable_contamination_filter=True,
+        offline_synth_only=True,
+        tokenizer=tok,
+    )
+    assert stats["total_examples"] == 4
+    # corrupted JSON in the cache dir raises loudly when fail_closed
+    bad_cache = tmp_path / "bad_cache"
+    bad_cache.mkdir()
+    (bad_cache / "gsm8k.json").write_text("{not valid json", encoding="utf-8")
+    cf_closed = rt.ContaminationFilter(fail_closed=True)
+    with pytest.raises(ValueError, match="Corrupted eval cache file"):
+        cf_closed.load_eval_cache_dir(bad_cache)
+    cf_open = rt.ContaminationFilter()
+    assert cf_open.load_eval_cache_dir(bad_cache) == 0  # legacy: silently skipped
+
+
+def test_p1_7_plain_transformer_exports_final_quad_hidden():
+    from config import ModelConfig
+    from model import PlainTransformer
+
+    torch.manual_seed(0)
+    cfg = ModelConfig(
+        variant="plain_50m",
+        vocab_size=256,
+        d_emb=32,
+        dim=64,
+        n_heads=4,
+        n_kv_heads=2,
+        d_ff=128,
+        n_layers=2,
+        max_seq_len=64,
+        is_looped=False,
+        use_quad_rbf_head=True,
+        use_fused_ops=False,
+    )
+    model = PlainTransformer(cfg)
+    assert model.use_quad_rbf_head and model.quad_c_det is not None
+    with torch.no_grad():
+        model.quad_c_det.fill_(0.5)
+    model.eval()
+    x = torch.randint(0, 256, (2, 12))
+    with torch.no_grad():
+        out = model(x, return_logits=False, return_final_hidden=True)
+        assert out.final_hidden is not None
+        assert out.final_quad_hidden is not None
+        assert out.final_quad_hidden.shape == out.final_hidden.shape
+        # non-quad plain models still export None
+        # and the exported pair reproduces the full-logits path exactly
+        full = model(x, return_logits=True).logits.float()
+        proj = model._project_logits_from_emb(
+            out.final_hidden[:, -1, :], out.final_quad_hidden[:, -1, :]
+        ).float()
+        torch.testing.assert_close(proj, full[:, -1, :], atol=1e-5, rtol=1e-5)
+        # train_grpo's chunked logp path works on PlainTransformer quad models too
+        prompt = [2, 20, 21, 3]
+        comp = [4, 30, 5, 3]
+        lp = train_grpo.compute_completion_logprobs(model, prompt, comp, logprob_chunk_size=2)
+        full_ids = prompt + comp
+        xf = torch.tensor(full_ids[:-1], dtype=torch.long).unsqueeze(0)
+        fl = model(xf, return_logits=True).logits[0].float()
+        p_len = len(prompt)
+        expected = torch.stack(
+            [F.log_softmax(fl[p_len - 1 + i], dim=-1)[t] for i, t in enumerate(comp)]
+        )
+        torch.testing.assert_close(lp, expected, atol=1e-5, rtol=1e-5)
+
+
+def test_p2_aux_gate_skipped_below_r_min_sup():
+    x = torch.randint(0, 256, (2, 10))
+    y = torch.randint(0, 256, (2, 10))
+
+    def count_gate_calls(cfg) -> int:
+        torch.manual_seed(0)
+        model = LoopedTransformer(cfg)
+        model.train()
+        model.engram_table.dropout.p = 0.0
+        calls = {"n": 0}
+        orig = model.engram_pre_coda.forward_residual
+
+        def counting(*a, **k):
+            calls["n"] += 1
+            return orig(*a, **k)
+
+        model.engram_pre_coda.forward_residual = counting
+        # v4, R=4, aux_exit=2: aux-eligible r are {1,2} with r_min_sup=1 (r=0 is the
+        # weight-0 placeholder region) plus the main final-exit gate call at r=3.
+        model(x, targets=y, num_loops=4, deep_supervision="stochastic", aux_exit=torch.tensor(2))
+        return calls["n"]
+
+    # r_min_sup=1: gate runs at r=1,2 (aux) + r=3 (main final exit) = 3 calls;
+    # r=0 is skipped entirely (weight-0 region below the floor).
+    assert count_gate_calls(_tiny_v4_cfg()) == 3
+    # r_min_sup=0: r=0 becomes aux-eligible too -> one extra gate call = 4.
+    assert count_gate_calls(_tiny_v4_cfg(r_min_sup=0)) == 4
+
+
+def test_p2_unclosed_rate_unfiltered_and_discarded_accounting():
+    pool = train_grpo.VerifiablePromptPool(families=("arithmetic",), seed=19)
+
+    def gen_fn(prompts):
+        # rollout 0: unclosed (excluded by masking); rollouts 1-3: clean, zero variance
+        comps = [[[4, 30, 5, 7, 31, 32], [4, 30, 3], [4, 31, 3], [4, 32, 3]] for _ in prompts]
+        return [[2, 20, 3] for _ in prompts], comps
+
+    def score_fn(pr, comp_ids):
+        if comp_ids == [4, 30, 5, 7, 31, 32]:
+            return _make_rb(-0.6, unclosed=True)
+        return _make_rb(0.15)
+
+    res = train_grpo.collect_dynamic_rollout_groups(
+        pool,
+        n_slots=1,
+        max_resample_attempts=0,
+        step_frac=0.0,
+        generate_fn=gen_fn,
+        score_fn=score_fn,
+        mask_overlong=True,
+        max_new_tokens=6,
+        stop_ids={3},
+    )
+    # unclosed counted over ALL generated rollouts even though masking excluded it
+    assert res["n_generated"] == 4
+    assert res["n_generated_unclosed"] == 1
+    assert res["overlong_excluded_rollouts"] == 1
+    # zero-variance discard counts every generated rollout of the group (consistent
+    # with the all-excluded branch), not only the kept ones
+    assert len(res["effective_groups"]) == 0
+    assert res["discarded_rollouts"] == 4
+    assert res["discarded_groups"] == 1

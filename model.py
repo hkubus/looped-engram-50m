@@ -2393,6 +2393,9 @@ class PlainTransformer(BaseFactorizedLM):
             exit_losses=[loss.detach()] if loss is not None else None,
             exit_hiddens=[h_emb] if return_exit_hiddens else None,
             final_hidden=h_emb if return_final_hidden else None,
+            # P1-7: export the quad hidden too (matching LoopedTransformer.forward) so
+            # quad-RBF PlainTransformer callers can project logits with the q term.
+            final_quad_hidden=(q_emb if return_final_hidden else None),
             past_key_values=cache if use_cache else None,
         )
 
@@ -2994,33 +2997,51 @@ class LoopedTransformer(BaseFactorizedLM):
                     want_loss = True
                     w_r = 1.0
                 elif use_tensor_aux:
-                    h_state_r = h if residual is None else (h + residual)
                     # P1-3a: apply the SAME engram_pre_coda gate + loop_idx as the main
                     # exit path (see the `need_exit` block below) so the tensor-aux exit
                     # supervises head(coda(gate_r(h_r))) exactly like inference-time
                     # intermediate exits. The gate runs per loop r with a python-int
                     # loop_idx (torch.compile-friendly: no tensor->int sync) and the
                     # result is selected via torch.where exactly like h_state_r.
-                    if pre_coda_ple_v is not None and isinstance(
+                    # P2-9: skip per-r work that can never be selected with non-zero
+                    # weight: exits below r_min_sup are masked to weight 0, and the
+                    # pre-coda gate is only computed when it exists and r >= r_min_sup.
+                    gate_active = pre_coda_ple_v is not None and isinstance(
                         getattr(self, "engram_pre_coda", None), EngramPLESite
-                    ):
-                        aux_gate_out_r, aux_gate_base_r = self.engram_pre_coda.forward_residual(
-                            h, residual, pre_coda_ple_v, loop_idx=r
-                        )
-                    else:
-                        aux_gate_out_r, aux_gate_base_r = h_state_r, None
-                    if r == 0:
-                        aux_hidden_selected = aux_gate_out_r
-                        aux_residual_selected = aux_gate_base_r
-                    else:
-                        assert aux_hidden_selected is not None
-                        aux_hidden_selected = torch.where(
-                            aux_exit == r, aux_gate_out_r, aux_hidden_selected
-                        )
-                        if aux_gate_base_r is not None:
-                            aux_residual_selected = torch.where(
-                                aux_exit == r, aux_gate_base_r, aux_residual_selected
+                    )
+                    if r == 0 and not (gate_active and r >= r_min_sup):
+                        # Placeholder carry for the weight-0 region below r_min_sup.
+                        h_state_r = h if residual is None else (h + residual)
+                        aux_hidden_selected = h_state_r
+                        aux_residual_selected = None
+                    elif r >= r_min_sup:
+                        if gate_active:
+                            aux_gate_out_r, aux_gate_base_r = self.engram_pre_coda.forward_residual(
+                                h, residual, pre_coda_ple_v, loop_idx=r
                             )
+                        else:
+                            h_state_r = h if residual is None else (h + residual)
+                            aux_gate_out_r, aux_gate_base_r = h_state_r, None
+                        if r == 0:
+                            aux_hidden_selected = aux_gate_out_r
+                            aux_residual_selected = aux_gate_base_r
+                        else:
+                            assert aux_hidden_selected is not None
+                            aux_hidden_selected = torch.where(
+                                aux_exit == r, aux_gate_out_r, aux_hidden_selected
+                            )
+                            if aux_gate_base_r is not None:
+                                # The carry may still be None when every r below
+                                # r_min_sup was skipped (weight-0 region); seed it with
+                                # zeros, which is only ever selected for masked exits.
+                                carry = (
+                                    aux_residual_selected
+                                    if aux_residual_selected is not None
+                                    else torch.zeros_like(aux_gate_base_r)
+                                )
+                                aux_residual_selected = torch.where(
+                                    aux_exit == r, aux_gate_base_r, carry
+                                )
                     want_loss = False
                     w_r = None
                 elif (

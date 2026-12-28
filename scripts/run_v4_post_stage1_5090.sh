@@ -620,12 +620,15 @@ run_stage4_grpo() {
   local grpo_dir="$WORK_ROOT/stage4_grpo"
   mkdir -p "$grpo_dir"
 
-  # P1-2: train_grpo.py refuses --ckpt combined with an existing --resume checkpoint
-  # (silent stale-resume / KL ref-anchor switch). Pass --ckpt only for a FRESH start;
-  # on crash-resume the KL reference anchor is restored from checkpoint metadata.
+  # P1-3/P1-4: always pass --ckpt "$sft_ckpt", even on crash-resume. train_grpo.py
+  # permits re-passing the IDENTICAL --ckpt (recorded as source_ckpt_path in every
+  # checkpoint) while raising ValueError on a DIFFERENT one, so a newer Stage 3
+  # artifact appearing mid-run fails loudly instead of being silently adopted.
+  # The resume-detection glob matches only numeric step checkpoints
+  # (ckpt_step_[0-9]*.pt), never backups like ckpt_step_bak.pt.
   local have_resume=0
   local f
-  for f in "$grpo_dir/ckpt_latest.pt" "$grpo_dir"/ckpt_step_*.pt; do
+  for f in "$grpo_dir/ckpt_latest.pt" "$grpo_dir"/ckpt_step_[0-9]*.pt; do
     if [[ -f "$f" ]]; then have_resume=1; break; fi
   done
 
@@ -645,11 +648,10 @@ run_stage4_grpo() {
     --save-every 50
     --keep-last-ckpts 3
     --resume auto
+    --ckpt "$sft_ckpt"
   )
   if [[ "$have_resume" == "1" ]]; then
-    log "stage 4: existing checkpoint in $grpo_dir -> crash-resume without --ckpt (kl ref anchor from ckpt metadata, kl_coef=$GRPO_KL_COEF)"
-  else
-    grpo_cmd+=(--ckpt "$sft_ckpt")
+    log "stage 4: existing checkpoint in $grpo_dir -> crash-resume with identical --ckpt $sft_ckpt (stale-resume guard validates it against ckpt metadata, kl_coef=$GRPO_KL_COEF)"
   fi
   run "${grpo_cmd[@]}"
 

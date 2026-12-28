@@ -69,6 +69,7 @@ from reasoning_tasks import (
     analyze_think_format,
     curriculum_tier_weights,
     generate_verifiable_example,
+    has_dangerous_numerics,
     is_safe_numeric_input,
     safe_normalize_number,
     score_grpo_response,
@@ -89,6 +90,22 @@ from train import (
 # ---------------------------------------------------------------------------
 # Prompt pool (programmatic synthetic + optional verifiable JSONL)
 # ---------------------------------------------------------------------------
+
+# eval_task values the verifiable reward can actually score (extract_answer dispatch).
+# JSONL rows with any other task (e.g. "mc") are dropped at load instead of being
+# accepted and scored as format-only noise.
+SUPPORTED_VERIFIABLE_EVAL_TASKS = frozenset(
+    {"gsm8k", "svamp", "bbh_bool", "bbh_nav", "bbh_track3", "math500", "mmlu_pro"}
+)
+
+
+def _first_present_str(rec: dict[str, Any], keys: tuple[str, ...]) -> str:
+    """First present, non-empty string value among `keys` (preserves numeric 0)."""
+    for k in keys:
+        v = rec.get(k)
+        if v is not None and str(v).strip() != "":
+            return str(v).strip()
+    return ""
 
 
 @dataclass
@@ -133,12 +150,15 @@ class VerifiablePromptPool:
             self._load_prompt_jsonl(Path(prompt_jsonl))
 
     def _load_prompt_jsonl(self, path: Path) -> None:
+        n_dropped_task = 0
+        n_dropped_target = 0
         with path.open("r", encoding="utf-8") as f:
             for line in f:
                 if not line.strip():
                     continue
                 rec = json.loads(line)
                 messages = rec.get("messages")
+                target_from_prose = False
                 if isinstance(messages, list) and messages:
                     # P1-12: accept ChatML `messages`-format rows (Stage 3a / MC replay
                     # JSONL) in the RL prompt pool. The question is the final user turn;
@@ -148,10 +168,10 @@ class VerifiablePromptPool:
                     norm = self._normalize_messages_row(rec, messages)
                     if norm is None:
                         continue
-                    q, raw_target, prompt_text = norm
+                    q, raw_target, prompt_text, target_from_prose = norm
                 else:
                     q = str(rec.get("question", rec.get("prompt", ""))).strip()
-                    raw_target = str(rec.get("target", rec.get("answer", ""))).strip()
+                    raw_target = _first_present_str(rec, ("target", "answer"))
                     prompt_text = (
                         str(rec["formatted_prompt"]) if rec.get("formatted_prompt") else ""
                     )
@@ -160,10 +180,24 @@ class VerifiablePromptPool:
                 if self.contamination_filter is not None and self.contamination_filter.is_contaminated(q):
                     continue
                 eval_task = str(rec.get("eval_task", rec.get("task", "gsm8k"))).strip()
+                if eval_task not in SUPPORTED_VERIFIABLE_EVAL_TASKS:
+                    # Unsupported task (e.g. "mc"): drop instead of accepting and
+                    # scoring format-only noise.
+                    n_dropped_task += 1
+                    continue
                 if eval_task in ("gsm8k", "svamp"):
+                    if target_from_prose:
+                        # Prose assistant turn: extract the numeric candidate first
+                        # (regex-based, crash-safe), then guard the EXTRACTED string,
+                        # never the raw prose (which may contain words like "case20").
+                        try:
+                            raw_target = extract_numeric_answer(raw_target) or ""
+                        except Exception:
+                            raw_target = ""
                     # P1 reward-DoS: reject degenerate numeric targets (e.g. '1e999999')
                     # cleanly instead of crashing in normalize_number at load time.
                     if not is_safe_numeric_input(raw_target):
+                        n_dropped_target += 1
                         continue
                     norm = safe_normalize_number(raw_target)
                     if norm is None:
@@ -172,18 +206,19 @@ class VerifiablePromptPool:
                         except Exception:
                             norm = None
                     if norm is None:
+                        n_dropped_target += 1
                         continue
                     target = norm
                 else:
-                    if not raw_target:
+                    if not raw_target or has_dangerous_numerics(raw_target):
+                        # Empty or sympy-DoS target (e.g. '10**50000' for math500).
+                        n_dropped_target += 1
                         continue
                     target = raw_target
                 if not prompt_text:
                     try:
                         prompt_text = format_task_prompt(eval_task, q)
                     except ValueError:
-                        # Unknown eval task (e.g. MC replay messages rows): fall back to
-                        # the raw question; the ChatML wrapper still formats it.
                         prompt_text = q
                 opts = rec.get("options") if isinstance(rec.get("options"), dict) else {}
                 default_tier = 2 if eval_task == "svamp" else 3
@@ -198,14 +233,22 @@ class VerifiablePromptPool:
                         tier=int(rec.get("tier", default_tier)),
                     )
                 )
+        if n_dropped_task or n_dropped_target:
+            print(
+                f"[grpo] prompt-jsonl {path}: dropped {n_dropped_task} unsupported-task "
+                f"row(s) and {n_dropped_target} degenerate-target row(s)",
+                flush=True,
+            )
 
     @staticmethod
     def _normalize_messages_row(
         rec: dict[str, Any], messages: list[Any]
-    ) -> Optional[tuple[str, str, str]]:
-        """Normalize a ChatML `messages` row to `(question, raw_target, prompt_text)`.
+    ) -> Optional[tuple[str, str, str, bool]]:
+        """Normalize a ChatML `messages` row to `(question, raw_target, prompt_text, from_prose)`.
 
-        Returns None when no verifiable target can be derived from the row.
+        `from_prose` is True when the target came from the raw assistant turn (prose)
+        rather than an explicit answer field. Returns None when no verifiable target
+        can be derived from the row.
         """
         turns = [
             (str(m.get("role", "")), str(m.get("content", "")))
@@ -216,17 +259,19 @@ class VerifiablePromptPool:
         if not user_turns:
             return None
         q = user_turns[-1].strip()
-        raw_target = str(
-            rec.get("target") or rec.get("answer") or rec.get("gold") or ""
-        ).strip()
+        # Explicit None/empty checks so a numeric `target: 0` is preserved (truthiness
+        # bugs would silently drop it via `or` chains).
+        raw_target = _first_present_str(rec, ("target", "answer", "gold"))
+        from_prose = False
         if not raw_target:
             assistant_turns = [c for r, c in turns if r == "assistant" and c.strip()]
             if assistant_turns:
                 raw_target = assistant_turns[-1].strip()
+                from_prose = True
         if not raw_target:
             return None
         prompt_text = str(rec["formatted_prompt"]) if rec.get("formatted_prompt") else ""
-        return q, raw_target, prompt_text
+        return q, raw_target, prompt_text, from_prose
 
     def sample(self, n: int, step_frac: Optional[float] = None) -> list[GRPOPrompt]:
         out: list[GRPOPrompt] = []
@@ -1066,6 +1111,7 @@ def collect_dynamic_rollout_groups(
     n_unclosed = 0
     n_generated = 0
     n_generated_correct = 0
+    n_generated_unclosed = 0
     overlong_excluded_rollouts = 0
     overlong_excluded_groups = 0
 
@@ -1105,6 +1151,7 @@ def collect_dynamic_rollout_groups(
                 scored_rbs.append(rb)
                 n_generated += 1
                 n_generated_correct += int(rb.correct)
+                n_generated_unclosed += int(rb.unclosed_think)
 
             # Overlong/unclosed masking: exclude truncated rollouts from the group's
             # loss & stats; group statistics are recomputed over included rollouts only.
@@ -1146,11 +1193,13 @@ def collect_dynamic_rollout_groups(
                 next_pending += 1
             elif is_zero_variance_group(kept_rewards, tol=zero_var_tol):
                 # True DAPO zero-reward-variance filter (shaped-reward spread is kept).
+                # Accounting matches the all-excluded branch: count every generated
+                # rollout of the discarded group, not only the kept ones.
                 zero_var_skipped += 1
                 discarded_groups += 1
-                discarded_comp_tokens += group_comp_tokens
-                discarded_correct += group_correct
-                discarded_rollouts += len(kept_rbs)
+                discarded_comp_tokens += sum(len(c) for c in comps)
+                discarded_correct += sum(int(rb.correct) for rb in scored_rbs)
+                discarded_rollouts += len(comps)
                 next_pending += 1
             else:
                 total_comp_tokens += group_comp_tokens
@@ -1182,6 +1231,7 @@ def collect_dynamic_rollout_groups(
         "n_unclosed": n_unclosed,
         "n_generated": n_generated,
         "n_generated_correct": n_generated_correct,
+        "n_generated_unclosed": n_generated_unclosed,
         "overlong_excluded_rollouts": overlong_excluded_rollouts,
         "overlong_excluded_groups": overlong_excluded_groups,
     }
@@ -1767,23 +1817,36 @@ def train_grpo(
         else None
     )
     if resume_path is not None and args.ckpt and resume_payload is not None:
-        # P1-2: stale-resume guard (ported from train_sft.py:1038-1045). `--ckpt` means
+        # P1-2/P1-4: stale-resume guard (ported from train_sft.py:1038-1045). `--ckpt` means
         # "start a NEW stage from these weights with a fresh optimizer/LR schedule", but a
         # resume payload silently overrides it for the policy weights and, with kl_coef > 0,
         # silently switches the KL reference anchor to args.ckpt. Refuse loudly when --ckpt
         # conflicts with the checkpoint this run originally started from (recorded as
-        # ref_ckpt_path in every checkpoint); re-passing the SAME --ckpt is idempotent and
-        # stays allowed so crash-resume keeps working.
-        saved_init_ckpt = str(resume_payload.get("ref_ckpt_path") or "")
-        if saved_init_ckpt and not _same_path(saved_init_ckpt, args.ckpt):
+        # source_ckpt_path/ref_ckpt_path in every checkpoint), or when the resumed
+        # checkpoint records no source at all; re-passing the SAME --ckpt is idempotent
+        # and stays allowed so crash-resume keeps working.
+        saved_source_ckpt = str(resume_payload.get("source_ckpt_path") or "")
+        saved_ref_ckpt = str(resume_payload.get("ref_ckpt_path") or "")
+        recorded_init_ckpt = saved_source_ckpt or saved_ref_ckpt
+        if not recorded_init_ckpt:
+            raise ValueError(
+                f"--ckpt {args.ckpt} was passed together with --resume {args.resume!r} "
+                f"resolving to {resume_path}, but that checkpoint records no source "
+                f"checkpoint (missing source_ckpt_path/ref_ckpt_path). A resume would "
+                f"silently ignore --ckpt for the policy weights and adopt it as the KL "
+                f"reference anchor. Re-run without --ckpt (the anchor is restored from "
+                f"checkpoint metadata) or start a FRESH --out-dir."
+            )
+        if not _same_path(recorded_init_ckpt, args.ckpt):
             raise ValueError(
                 f"--ckpt {args.ckpt} conflicts with --resume {args.resume!r} resolving to "
-                f"{resume_path}: this run originally started from {saved_init_ckpt} "
-                f"(saved ref_ckpt_path). A resume silently ignores --ckpt for the policy "
-                f"weights and, with kl_coef > 0, would silently switch the KL reference "
-                f"anchor. For a stage handoff pass --ckpt with a FRESH --out-dir (or "
-                f"--resume ''); to crash-resume, re-pass the SAME --ckpt or omit --ckpt "
-                f"entirely (the reference anchor is restored from checkpoint metadata)."
+                f"{resume_path}: this run originally started from {recorded_init_ckpt} "
+                f"(saved source_ckpt_path/ref_ckpt_path). A resume silently ignores --ckpt "
+                f"for the policy weights and, with kl_coef > 0, would silently switch the "
+                f"KL reference anchor. For a stage handoff pass --ckpt with a FRESH "
+                f"--out-dir (or --resume ''); to crash-resume, re-pass the SAME --ckpt or "
+                f"omit --ckpt entirely (the reference anchor is restored from checkpoint "
+                f"metadata)."
             )
 
     engram_dropout = float(getattr(args, "engram_dropout", 0.0))
@@ -1919,11 +1982,18 @@ def train_grpo(
     if tokenizer is None:
         tokenizer = load_qwen_tokenizer(cfg.tokenizer_name)
 
-    # Track reference checkpoint path for deterministic KL resume.
+    # Track reference + source checkpoint paths for deterministic KL resume and
+    # stale-resume validation (source_ckpt_path is recorded even when kl_coef == 0).
     saved_ref_ckpt_path = (
         str(resume_payload.get("ref_ckpt_path") or "") if resume_payload is not None else ""
     )
+    saved_source_ckpt_path = (
+        str(resume_payload.get("source_ckpt_path") or "") if resume_payload is not None else ""
+    )
     ref_ckpt_path = str(args.ckpt) if args.ckpt else saved_ref_ckpt_path
+    source_ckpt_path = (
+        str(args.ckpt) if args.ckpt else (saved_source_ckpt_path or saved_ref_ckpt_path)
+    )
 
     # Build frozen FP32 reference policy when KL penalty is active.
     ref_model: Optional[nn.Module] = None
@@ -2204,6 +2274,7 @@ def train_grpo(
         step_comp_tokens = int(dyn["total_comp_tokens"])
         n_generated = int(dyn.get("n_generated", 0))
         n_generated_correct = int(dyn.get("n_generated_correct", 0))
+        n_generated_unclosed = int(dyn.get("n_generated_unclosed", 0))
         overlong_excluded_rollouts = int(dyn.get("overlong_excluded_rollouts", 0))
 
         # P1-10: consecutive-skip warning so a low-solve-rate deadlock cannot stay silent.
@@ -2420,7 +2491,10 @@ def train_grpo(
                 "acc_unfiltered": round(n_generated_correct / max(1, n_generated), 4),
                 "format_rate": round(n_fmt / n_tot, 4),
                 "loop_rate": round(n_loop / n_tot, 4),
-                "unclosed_rate": round(n_unclosed / n_tot, 4),
+                # True unclosed rate over ALL generated rollouts (even when
+                # --mask-overlong excludes them from the accepted-group stats).
+                "unclosed_rate": round(n_generated_unclosed / max(1, n_generated), 4),
+                "unclosed_rate_accepted": round(n_unclosed / n_tot, 4),
                 "kl": round(step_kl_val, 5),
                 "clip_frac": round(step_clip_val, 4),
                 "active_rollouts": len(cached_rollouts),
@@ -2495,6 +2569,7 @@ def train_grpo(
                     "stage": "grpo",
                     "opt_step": opt_step,
                     "ref_ckpt_path": ref_ckpt_path,
+                    "source_ckpt_path": source_ckpt_path,
                     "rollout_gen_state": rollout_gen.get_state().cpu(),
                     "pool_rng_state": pool.rng.getstate(),
                 },
@@ -2524,6 +2599,7 @@ def train_grpo(
                 "stage": "grpo",
                 "opt_step": opt_step,
                 "ref_ckpt_path": ref_ckpt_path,
+                "source_ckpt_path": source_ckpt_path,
                 "rollout_gen_state": rollout_gen.get_state().cpu(),
                 "pool_rng_state": pool.rng.getstate(),
             },

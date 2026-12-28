@@ -1448,8 +1448,19 @@ def build_sft_reasoning_dataset(
             print(f"[prepare_sft] WARNING: {msg}", flush=True)
 
         if eff_eval_cache_dir:
-            contamination_filter = ContaminationFilter()
+            # P1-6: fail closed. When decontamination is active (explicit or default
+            # eval cache dir), an index that loads 0 eval items must abort instead of
+            # silently disabling the guard; --no-contamination-filter is the explicit
+            # opt-out (handled above via disable_contamination_filter).
+            contamination_filter = ContaminationFilter(fail_closed=True)
             loaded_eval = contamination_filter.load_eval_cache_dir(eff_eval_cache_dir)
+            if loaded_eval <= 0:
+                raise ValueError(
+                    f"eval cache dir {eff_eval_cache_dir!r} loaded 0 eval prompts; the "
+                    f"contamination guard would be silently INACTIVE. Pass a directory "
+                    f"with eval_reasoning.py JSON caches via --eval-cache-dir, or pass "
+                    f"--no-contamination-filter to explicitly disable decontamination."
+                )
             print(
                 f"[prepare_sft] loaded {loaded_eval:,d} eval prompts from {eff_eval_cache_dir} "
                 f"for zero-contamination filtering",
