@@ -140,6 +140,26 @@ stage 3c knobs (env-overridable): `S3C_MAX_TOKENS` (20m), `S3C_LR` (5e-6),
 `RFT_BATCH_SIZE` (8), `RFT_DTYPE` (bf16), `RFT_NUM_LOOPS` (ckpt default),
 `RFT_PROMPTS`, `RFT_SYNTHETIC` (0), `RFT_OUT_DIR` (default: data dir).
 
+hardening (adversarial gate fixes):
+- decode is memory-safe: only active rows are forwarded per step under
+  `torch.inference_mode()` with `return_logits=false, return_final_hidden=true`;
+  only the `(active, d_emb)` last-token hidden states (+ `final_quad_hidden` when
+  present) are projected via `model._project_logits_from_emb`, so no full-sequence
+  `(b, t, v)` logits tensor (tens of gib with the 248k vocab) is ever allocated.
+- `--from-stage3b` mining is strict: only numeric-math sources
+  (`metamath`, `orca_math`, `openmath_cot`) or rows with explicit answer/task
+  fields, and only when the assistant turn shows an explicit `#### <num>` or
+  numeric `\boxed{...}` answer. stage3a replay chat rows and opencode rows are
+  never mined as math prompts, and there is no bare last-number fallback.
+  questions already containing `#### `/`\boxed{` are never double-wrapped.
+- rollouts are decoded with `skip_special_tokens=false` (matching
+  `eval_reasoning.py`) so leaked special tokens stay visible to the
+  forbidden-token filter; `<think>` tags must strictly alternate (reversed,
+  nested, stray, or unclosed tags are rejected).
+- `kept_rows == 0` exits non-zero with a diagnostic manifest and writes no
+  0-byte `stage3c_rft.jsonl` (override with `--allow-empty`); the runner also
+  guards `[ -s stage3c_rft.jsonl ]` before invoking `train_sft.py` for stage 3c.
+
 ## recommended hyperparameters (50m/100m v4)
 
 | knob | stage 3a (general) | stage 3b (reasoning) | stage 3c (rft, optional) |

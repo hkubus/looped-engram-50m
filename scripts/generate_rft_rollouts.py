@@ -8,22 +8,34 @@ low-LR SFT from the Stage 3b checkpoint.
 
 Design notes:
   - Prompts come from JSONL files with ground-truth answers (`--prompts`), from a
-    built `stage3b.jsonl` (`--from-stage3b DIR`; the user turn is the prompt and the
-    answer is extracted from the assistant turn), and/or from the offline
+    built `stage3b.jsonl` (`--from-stage3b DIR`; strict mining: only numeric-math
+    sources {metamath, orca_math, openmath_cot} or rows with explicit answer/task
+    fields, and only when the assistant turn shows an explicit `#### <num>` or
+    numeric `\boxed{...}` answer — stage3a replay chat rows and opencode rows are
+    never mined as math prompts), and/or from the offline
     `reasoning_tasks.py` verifiable generators (`--synthetic N`). Every prompt is
     decontaminated against the eval sets via
     `prepare_stage3_sft.build_contamination_filter` (same index the Stage 3 builder
     uses) unless `--no-decontam` is passed.
   - Generation reuses the exact eval-time prompt contract
-    (`eval_reasoning.format_task_prompt`) and ChatML formatting
+    (`eval_reasoning.format_task_prompt`, never double-wrapping questions that
+    already carry `#### `/`\boxed{` instructions) and ChatML formatting
     (`chat.format_chat_prompt_ids`), so rollouts are on-policy for both training
     and evaluation. Batched right-padded full-forward sampling
     (`generate_batch_rollouts`) keeps the GPU busy; causal attention makes
-    right-padding exact (pads are never attended).
+    right-padding exact. Decode is memory-safe: only active rows are forwarded
+    under `torch.inference_mode()` with `return_logits=False,
+    return_final_hidden=True`, and only the `(len(active), d_emb)` last-token
+    hidden states (plus `final_quad_hidden` when present) are projected to logits
+    via `model._project_logits_from_emb` — no full-sequence `(B, T, V)` logits
+    tensor is ever allocated. Rollouts are decoded with
+    `skip_special_tokens=False` (matching `eval_reasoning.py`) so leaked special
+    tokens stay visible to the trajectory filter.
   - Trajectory filter reuses the Stage 3 hygiene suite
     (`prepare_stage3_sft.has_degenerate_repetition` / `is_slop_chat_text` /
     forbidden-token scan) plus `reasoning_tasks.detect_repetition_loop`, a length
-    cap, and malformed `<think>` balance checks.
+    cap, and strict `<think>` tag balance (rejects unclosed, reversed, and nested
+    tags).
   - Outcome filter reuses the eval oracle (`eval_reasoning.extract_answer` +
     `is_correct`, the same verifiers `reasoning_tasks.score_grpo_response` uses).
     Up to `--max-per-prompt` correct traces are kept per prompt, preferring the
@@ -31,6 +43,8 @@ Design notes:
   - `--replay-3a-frac` (default 0.15) mixes a deterministic Stage 3a
     general-instruct replay slice into the output (same helper as the Stage 3b
     replay mixing in `prepare_stage3_sft.py`).
+  - `kept_rows == 0` is a hard failure (non-zero exit, diagnostic manifest, no
+    0-byte output file) unless `--allow-empty` is passed explicitly.
 
 Manifest (`stage3c_rft_manifest.json`) records: prompts_seen, total_rollouts,
 pass_at_1 (correct_rollouts / total_rollouts), pass_at_n (prompts with >=1 correct
@@ -61,6 +75,7 @@ from eval_reasoning import (  # noqa: E402
     extract_answer,
     format_task_prompt,
     is_correct,
+    normalize_number,
 )
 from reasoning_tasks import (  # noqa: E402
     ContaminationFilter,
@@ -87,15 +102,46 @@ class RFTPrompt:
     source: str = "jsonl"
 
 
+# Sources whose stage3b rows are trusted to be numeric-math problems when mining
+# prompts from a built stage3b.jsonl. General-chat sources (stage3a replay rows:
+# tulu3, smoltalk, ...) and code sources (opencode) are NEVER mined as math
+# prompts unless the row carries explicit answer/task fields.
+_RFT_NUMERIC_MATH_SOURCES = frozenset({"metamath", "orca_math", "openmath_cot"})
+
+_HASH_ANSWER_RE = re.compile(r"####\s*([^\n]+)")
+
+
+def _extract_explicit_numeric_answer(text: str) -> Optional[str]:
+    """Explicit `#### <num>` or numeric `\\boxed{...}` answer only.
+
+    Never falls back to a bare last-number scan: general chat and code rows must
+    never be turned into fake math prompts (P0).
+    """
+    if not text:
+        return None
+    for m in reversed(list(_HASH_ANSWER_RE.finditer(text))):
+        val = normalize_number(m.group(1).strip())
+        if val is not None:
+            return val
+    for raw in reversed(p3._BOXED_RE.findall(text)):
+        val = normalize_number(raw.strip())
+        if val is not None:
+            return val
+    return None
+
+
 def normalize_prompt_record(rec: dict[str, Any]) -> Optional[RFTPrompt]:
     """Normalize a JSONL row into an RFTPrompt.
 
     Supports two shapes:
       - flat: {"prompt"|"question"|"query", "answer"|"target"|"final_answer",
-               "task"?, "options"?, "source"?}
-      - messages (stage3a/3b SFT rows): the first user turn is the prompt; the
-        answer comes from an explicit answer/target field or is extracted from
-        the last assistant turn (#### / last number).
+               "task"?, "options"?, "source"?} (explicitly annotated pairs).
+      - messages (stage3a/3b SFT rows): the first user turn is the prompt. Mining
+        is strict (P0): the source must be in _RFT_NUMERIC_MATH_SOURCES or the row
+        must carry explicit answer/task fields, AND the assistant turn must show
+        an explicit `#### <num>` or numeric `\\boxed{...}` answer. There is NO
+        bare last-number fallback, so stage3a replay chat rows and opencode rows
+        are skipped instead of becoming bogus gsm8k prompts.
     """
     if not isinstance(rec, dict):
         return None
@@ -118,23 +164,27 @@ def normalize_prompt_record(rec: dict[str, Any]) -> Optional[RFTPrompt]:
                 assistant_text = content
         if not question:
             return None
-        answer = str(
+        source = str(rec.get("source") or "messages")
+        explicit_answer = str(
             rec.get("answer") or rec.get("target") or rec.get("final_answer") or ""
         ).strip()
-        if not answer and assistant_text:
-            from eval_reasoning import extract_numeric_answer
-
-            answer = extract_numeric_answer(assistant_text) or ""
-            if not answer:
-                answer = p3._last_number(assistant_text[-300:]) or ""
-        if not answer:
+        explicit_task = bool(str(rec.get("task") or "").strip())
+        allowed_source = (
+            source in _RFT_NUMERIC_MATH_SOURCES or bool(explicit_answer) or explicit_task
+        )
+        if not allowed_source:
             return None
+        assistant_answer = _extract_explicit_numeric_answer(assistant_text)
+        if assistant_answer is None:
+            # No explicit #### / numeric boxed answer in the assistant turn.
+            return None
+        answer = explicit_answer or assistant_answer
         return RFTPrompt(
             question=question,
             answer=answer,
             task=task,
             options=options,
-            source=str(rec.get("source") or "messages"),
+            source=source,
         )
 
     question = str(
@@ -229,21 +279,50 @@ def load_prompts(
 
 
 def build_generation_prompt(rp: RFTPrompt, *, wrap: bool = True) -> str:
-    """Exact prompt text shown to the model (eval contract when `wrap` is on)."""
-    if wrap and rp.task in SUPPORTED_TASKS:
+    """Exact prompt text shown to the model (eval contract when `wrap` is on).
+
+    Never double-wraps a question that already carries an explicit answer-format
+    instruction (`#### ` or `\boxed{`).
+    """
+    q = rp.question
+    if (
+        wrap
+        and rp.task in SUPPORTED_TASKS
+        and "#### " not in q
+        and "\\boxed{" not in q
+    ):
         try:
-            return format_task_prompt(rp.task, rp.question)
+            return format_task_prompt(rp.task, q)
         except ValueError:
             pass
-    return rp.question
+    return q
 
 
 # ---------------------------------------------------------------------------
 # Two-stage filter: trajectory hygiene, then outcome verification
 # ---------------------------------------------------------------------------
 
-_THINK_OPEN_RE = re.compile(r"<think>", re.IGNORECASE)
-_THINK_CLOSE_RE = re.compile(r"</think>", re.IGNORECASE)
+_THINK_TAG_RE = re.compile(r"<(/?)think>", re.IGNORECASE)
+
+
+def _think_tags_balanced(text: str) -> bool:
+    """Strict `<think>` tag balance: tags must alternate open/close, open first.
+
+    Rejects unclosed blocks, stray or reversed closes (`</think>...<think>`), and
+    nested opens (`<think><think>`). Sequential sibling blocks
+    (`<think>a</think>...<think>b</think>`) remain allowed.
+    """
+    inside = False
+    for m in _THINK_TAG_RE.finditer(text or ""):
+        if m.group(1):  # closing tag
+            if not inside:
+                return False
+            inside = False
+        else:  # opening tag
+            if inside:
+                return False
+            inside = True
+    return not inside
 
 
 def _word_count(text: str) -> int:
@@ -273,9 +352,7 @@ def trajectory_filter(
         return False, "slop"
     if p3.has_degenerate_repetition(cleaned) or detect_repetition_loop(cleaned):
         return False, "repetition_loop"
-    opens = len(_THINK_OPEN_RE.findall(cleaned))
-    closes = len(_THINK_CLOSE_RE.findall(cleaned))
-    if opens != closes:
+    if not _think_tags_balanced(cleaned):
         return False, "malformed_think"
     return True, "ok"
 
@@ -354,6 +431,28 @@ def filter_prompt_rollouts(
 # Batched rollout generation (GPU-ready)
 # ---------------------------------------------------------------------------
 
+def _supports_hidden_logits_path(model) -> bool:
+    """True when the model can return final hidden states instead of full logits.
+
+    Mirrors the capability probe in `eval_reasoning._generate_custom_exact_batch`,
+    but WITHOUT excluding Quad-RBF heads: `LoopedTransformer.forward` returns
+    `final_quad_hidden` alongside `final_hidden` when `return_final_hidden=True`
+    (model.py), and `_project_logits_from_emb(h_emb, q_emb)` reproduces the exact
+    full-forward logits for both plain and Quad-RBF heads.
+    """
+    import inspect
+
+    try:
+        params = inspect.signature(model.forward).parameters
+    except (TypeError, ValueError, AttributeError):
+        return False
+    return (
+        "return_logits" in params
+        and "return_final_hidden" in params
+        and callable(getattr(model, "_project_logits_from_emb", None))
+    )
+
+
 def generate_batch_rollouts(
     model,
     batch_prompt_ids: list[list[int]],
@@ -372,10 +471,19 @@ def generate_batch_rollouts(
 ) -> list[list[list[int]]]:
     """Sample `num_samples` continuations per prompt with one batched forward per step.
 
-    Rows are right-padded to the longest sequence in the batch; because attention
-    is causal, pad positions are never attended, so per-row logits at each row's
-    last real position are exact. Returns, per prompt, a list of `num_samples`
-    generated token-id sequences (stop tokens are not included).
+    Memory-safe decode: each step forwards ONLY the still-active rows under
+    `torch.inference_mode()`, and when the model supports it requests
+    `return_logits=False, return_final_hidden=True` so no full-sequence
+    `(B, T, V)` logits tensor is ever allocated (with the 248k vocab that is tens
+    of GiB per step). Only the `(len(active), d_emb)` last-token hidden states are
+    gathered at each active row's OWN last real position (plus `final_quad_hidden`
+    when present) and projected to `(len(active), V)` logits via
+    `model._project_logits_from_emb` (~31 MiB for 64 active rows). Rows are
+    right-padded to the longest active sequence; because attention is causal, pad
+    positions are never attended, so per-row logits at each row's last real
+    position are exact. Models without the hidden-state path fall back to full
+    logits, still restricted to the active rows. Returns, per prompt, a list of
+    `num_samples` generated token-id sequences (stop tokens are not included).
     """
     import torch
 
@@ -386,6 +494,7 @@ def generate_batch_rollouts(
     num_samples = max(1, int(num_samples))
     stop = set(stop_ids or ())
     device = device or torch.device("cpu")
+    hidden_path = _supports_hidden_logits_path(model)
 
     seqs: list[list[int]] = []
     for prompt_ids in batch_prompt_ids:
@@ -398,7 +507,10 @@ def generate_batch_rollouts(
     finished = [False] * n_rows
 
     for _step in range(max(0, int(max_new_tokens))):
-        active = [r for r in range(n_rows) if not finished[r]]
+        active = [r for r in range(n_rows) if not finished[r] and seqs[r]]
+        for r in range(n_rows):
+            if not finished[r] and not seqs[r]:
+                finished[r] = True
         if not active:
             break
         width = max(len(seqs[r]) for r in active)
@@ -406,24 +518,48 @@ def generate_batch_rollouts(
             for r in active:
                 finished[r] = True
             break
-        input_ids = torch.full((n_rows, width), int(pad_id), dtype=torch.long, device=device)
-        for r in active:
+        n_active = len(active)
+        # Forward ONLY the active rows (finished rows are dropped from the batch).
+        input_ids = torch.full((n_active, width), int(pad_id), dtype=torch.long, device=device)
+        for i, r in enumerate(active):
             s = seqs[r]
-            if s:
-                input_ids[r, : len(s)] = torch.tensor(s, dtype=torch.long, device=device)
-        with torch.no_grad():
-            out = model(input_ids, num_loops=num_loops)
-        logits = getattr(out, "logits", None)
-        if logits is None:
-            logits = out[0] if isinstance(out, (tuple, list)) else out
-        for r in active:
-            pos = len(seqs[r]) - 1
-            if pos < 0:
-                finished[r] = True
-                continue
-            row_logits = logits[r, pos, :]
+            input_ids[i, : len(s)] = torch.tensor(s, dtype=torch.long, device=device)
+        rows_idx = torch.arange(n_active, device=device)
+        pos_idx = torch.tensor([len(seqs[r]) - 1 for r in active], dtype=torch.long, device=device)
+
+        with torch.inference_mode():
+            step_logits = None
+            if hidden_path:
+                out = model(
+                    input_ids,
+                    num_loops=num_loops,
+                    return_logits=False,
+                    return_final_hidden=True,
+                )
+                final_hidden = getattr(out, "final_hidden", None)
+                if final_hidden is not None:
+                    # Gather ONLY each active row's last-real-position hidden state.
+                    h_last = final_hidden[rows_idx, pos_idx]  # (A, d_emb)
+                    quad_hidden = getattr(out, "final_quad_hidden", None)
+                    q_last = quad_hidden[rows_idx, pos_idx] if quad_hidden is not None else None
+                    step_logits = model._project_logits_from_emb(h_last, q_last)  # (A, V)
+            if step_logits is None:
+                # Fallback for models without the hidden-state path: full logits,
+                # but still only for the active rows, gathered at each row's own
+                # last real position.
+                out = model(input_ids, num_loops=num_loops)
+                full = getattr(out, "logits", None)
+                if full is None:
+                    full = out[0] if isinstance(out, (tuple, list)) else out
+                if full is None:
+                    raise RuntimeError(
+                        "model returned neither final_hidden nor logits; cannot decode"
+                    )
+                step_logits = full[rows_idx, pos_idx]  # (A, V)
+
+        for i, r in enumerate(active):
             tok = sample_next_token(
-                row_logits,
+                step_logits[i],
                 generated_ids=generated[r],
                 temperature=temperature,
                 top_p=top_p,
@@ -446,10 +582,17 @@ def generate_batch_rollouts(
 
 
 def _decode_ids(tokenizer, ids: list[int]) -> str:
+    """Decode generated ids WITHOUT stripping special tokens.
+
+    Matches `eval_reasoning.py`'s generation decode (`skip_special_tokens=False`):
+    stop tokens are already excluded from the generated ids, so any special token
+    that appears in the decoded text is a genuine leak that the trajectory
+    filter's forbidden-token scan must see (P1).
+    """
     if not ids:
         return ""
     try:
-        return tokenizer.decode(ids, skip_special_tokens=True)
+        return tokenizer.decode(ids, skip_special_tokens=False)
     except TypeError:
         return tokenizer.decode(ids)
 
@@ -686,10 +829,19 @@ def run_rft(args, *, generator=None, contamination_filter=_UNSET) -> dict[str, A
         )
 
     # Optional Stage 3a replay slice mixed into the RFT output.
+    # P1: kept_rows == 0 is a hard failure (non-zero exit) unless --allow-empty was
+    # passed explicitly; no 0-byte stage3c_rft.jsonl is left behind, but a
+    # diagnostic manifest is always written.
+    abort_empty = (not kept_records) and (not getattr(args, "allow_empty", False))
     replay_stats: dict[str, Any]
     out_path = out_dir / "stage3c_rft.jsonl"
     frac = float(args.replay_3a_frac)
-    if frac > 0.0 and kept_records:
+    if abort_empty:
+        replay_stats = {
+            "status": "aborted_kept_rows_zero",
+            "replay_3a_frac_requested": frac,
+        }
+    elif frac > 0.0 and kept_records:
         stage3a_path = _resolve_stage3a_path(args)
         if stage3a_path is not None:
             n_replay = int(round(len(kept_records) * frac / (1.0 - frac)))
@@ -773,6 +925,14 @@ def run_rft(args, *, generator=None, contamination_filter=_UNSET) -> dict[str, A
     }
     manifest_path = out_dir / "stage3c_rft_manifest.json"
     manifest_path.write_text(json.dumps(manifest, indent=2), encoding="utf-8")
+    if abort_empty:
+        raise SystemExit(
+            f"error: kept_rows == 0 after filtering {total_rollouts} rollouts from "
+            f"{prompts_seen} prompts (pass@1={manifest['pass_at_1']:.4f}, "
+            f"pass@{args.num_samples}={manifest['pass_at_n']:.4f}); refusing to write an "
+            f"empty {out_path}. diagnostic manifest: {manifest_path}. "
+            f"pass --allow-empty to override."
+        )
     print(f"[rft] wrote {len(kept_records)} kept rows -> {out_path}", flush=True)
     print(f"[rft] manifest -> {manifest_path}", flush=True)
     return manifest
@@ -817,6 +977,9 @@ def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
                    help="Max kept correct traces per prompt (shortest preferred).")
     p.add_argument("--max-rollout-tokens", type=int, default=None,
                    help="Trajectory-filter length cap (default: --max-new-tokens).")
+    p.add_argument("--allow-empty", action="store_true",
+                   help="Allow kept_rows == 0 to exit 0 and write an empty "
+                        "stage3c_rft.jsonl (default: hard failure with a diagnostic).")
     # Replay
     p.add_argument("--replay-3a-frac", type=p3._replay_frac_type, default=0.15,
                    help="Fraction of the FINAL stage3c_rft.jsonl drawn from stage3a.jsonl "

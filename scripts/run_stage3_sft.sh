@@ -230,6 +230,12 @@ if [[ "$ENABLE_RFT" == "1" ]]; then
     "${RFT_GEN_ARGS[@]}"
 
   echo "=== stage 3c: rft sft (lr=$S3C_LR, max-tokens=$S3C_MAX_TOKENS, from $S3B_CKPT) ==="
+  # P1 guard: never invoke train_sft.py on a missing/empty stage3c_rft.jsonl
+  # (kept_rows == 0). skipped under --dry-run, where no files exist yet.
+  if [[ "$DRY_RUN" != "1" && ! -s "$RFT_OUT_DIR/stage3c_rft.jsonl" ]]; then
+    echo "error: $RFT_OUT_DIR/stage3c_rft.jsonl is missing or empty (kept_rows == 0); refusing to run stage 3c sft on empty data" >&2
+    exit 3
+  fi
   run "$PY" train_sft.py \
     --variant "$VARIANT" \
     --ckpt "$S3B_CKPT" \

@@ -564,15 +564,15 @@ def test_rft_cli_defaults():
 # run_stage3_sft.sh --dry-run wiring
 # ---------------------------------------------------------------------------
 
-def _run_runner(tmp_path: Path, extra_args: list[str], env: dict | None = None):
+def _run_runner(tmp_path: Path, extra_args: list[str], env: dict | None = None,
+                dry_run: bool = True):
     cmd = [
         "bash", str(REPO_ROOT / "scripts" / "run_stage3_sft.sh"),
         "--variant", "looped_engram_50m_v4",
         "--stage2-ckpt", str(tmp_path / "s2.pt"),
         "--data-dir", str(tmp_path / "data"),
         "--work-root", str(tmp_path / "w"),
-        "--dry-run",
-    ] + extra_args
+    ] + (["--dry-run"] if dry_run else []) + extra_args
     import os
 
     full_env = dict(os.environ)
@@ -644,3 +644,432 @@ def test_run_stage3_sft_sh_dry_run_rft_knob_overrides(tmp_path: Path):
     sft = [ln for ln in out.splitlines() if "train_sft.py" in ln and "stage3c" in ln][0]
     assert "--lr 1e-6" in sft
     assert "--max-tokens 5000000" in sft
+
+
+# ---------------------------------------------------------------------------
+# P0 regression: no full-vocab (B, T, V) logits allocation during decode
+# ---------------------------------------------------------------------------
+
+def _tiny_v4_model():
+    torch.manual_seed(0)
+    cfg = get_preset_config("looped_engram_50m_v4", **_tiny_v4_overrides())
+    model = build_model(cfg, load_canon_from_tokenizer=False)
+    model.eval()
+    return model, cfg
+
+
+def test_generate_batch_rollouts_never_allocates_full_sequence_logits():
+    """P0: decode must use return_logits=False + last-hidden projection only."""
+    import functools
+
+    model, cfg = _tiny_v4_model()
+    vocab = cfg.vocab_size
+    d_emb = cfg.d_emb
+
+    forward_calls: list[dict] = []
+    orig_forward = model.forward
+
+    @functools.wraps(orig_forward)
+    def spy_forward(*args, **kwargs):
+        out = orig_forward(*args, **kwargs)
+        logits = getattr(out, "logits", None)
+        forward_calls.append({
+            "kwargs": dict(kwargs),
+            "logits_shape": None if logits is None else tuple(logits.shape),
+            "final_hidden_shape": (
+                None
+                if getattr(out, "final_hidden", None) is None
+                else tuple(out.final_hidden.shape)
+            ),
+        })
+        return out
+
+    model.forward = spy_forward
+
+    proj_inputs: list[tuple] = []
+    orig_proj = model._project_logits_from_emb
+
+    @functools.wraps(orig_proj)
+    def spy_proj(h, q=None):
+        proj_inputs.append((tuple(h.shape), None if q is None else tuple(q.shape)))
+        return orig_proj(h, q)
+
+    model._project_logits_from_emb = spy_proj
+
+    out = rft.generate_batch_rollouts(
+        model,
+        [[1, 2, 3], [4, 5]],
+        num_samples=2,
+        temperature=0.0,
+        max_new_tokens=3,
+        num_loops=2,
+        stop_ids=set(),
+        pad_id=0,
+        device=torch.device("cpu"),
+        max_seq_len=64,
+    )
+    assert len(out) == 2 and all(len(p) == 2 for p in out)
+    assert forward_calls, "model was never called"
+    for call in forward_calls:
+        # Hidden-state path requested: no full logits ever computed.
+        assert call["kwargs"].get("return_logits") is False
+        assert call["kwargs"].get("return_final_hidden") is True
+        # No (B, T, V) logits tensor was allocated by any forward.
+        assert call["logits_shape"] is None
+        # final_hidden is (A, T, d_emb), never (A, T, V).
+        assert call["final_hidden_shape"] is not None
+        assert call["final_hidden_shape"][-1] == d_emb
+        assert call["final_hidden_shape"][-1] != vocab
+    # The projection only ever saw (A, d_emb) last-token vectors (A <= 4 rows).
+    assert proj_inputs, "_project_logits_from_emb was never called"
+    for h_shape, q_shape in proj_inputs:
+        assert len(h_shape) == 2
+        assert h_shape[1] == d_emb
+        assert 1 <= h_shape[0] <= 4
+        if q_shape is not None:
+            assert q_shape == h_shape
+
+
+def test_hidden_path_logits_parity_with_full_forward():
+    """P0: gathered last-hidden projection must match full-forward logits exactly."""
+    model, cfg = _tiny_v4_model()
+    prompts = [[1, 2, 3], [4, 5]]  # different lengths: exercises per-row positions
+    width = max(len(p) for p in prompts)
+    pad_id = 0
+    ids = torch.full((2, width), pad_id, dtype=torch.long)
+    for i, p in enumerate(prompts):
+        ids[i, : len(p)] = torch.tensor(p, dtype=torch.long)
+    pos = torch.tensor([len(p) - 1 for p in prompts], dtype=torch.long)
+    rows = torch.arange(2)
+
+    with torch.inference_mode():
+        # Hidden path (what generate_batch_rollouts now does).
+        out = model(ids, num_loops=2, return_logits=False, return_final_hidden=True)
+        assert out.logits is None
+        h_last = out.final_hidden[rows, pos]
+        q = getattr(out, "final_quad_hidden", None)
+        q_last = q[rows, pos] if q is not None else None
+        hidden_logits = model._project_logits_from_emb(h_last, q_last)
+        # Reference: full-forward logits at each row's own last real position.
+        full = model(ids, num_loops=2, return_logits=True).logits
+        ref_logits = full[rows, pos]
+
+    assert hidden_logits.shape == ref_logits.shape == (2, cfg.vocab_size)
+    assert torch.allclose(hidden_logits.float(), ref_logits.float(), atol=1e-4)
+    assert (hidden_logits.argmax(dim=-1) == ref_logits.argmax(dim=-1)).all()
+
+
+def test_generate_batch_rollouts_argmax_parity_single_row():
+    """P0: end-to-end greedy step matches a full-forward argmax reference."""
+    model, _cfg = _tiny_v4_model()
+    prompt = [1, 2, 3]
+    out = rft.generate_batch_rollouts(
+        model,
+        [prompt],
+        num_samples=1,
+        temperature=0.0,
+        max_new_tokens=1,
+        num_loops=2,
+        stop_ids=set(),
+        pad_id=0,
+        device=torch.device("cpu"),
+        max_seq_len=64,
+    )
+    with torch.inference_mode():
+        ref = model(
+            torch.tensor([prompt], dtype=torch.long), num_loops=2, return_logits=True
+        ).logits[0, -1].argmax().item()
+    assert out == [[[ref]]]
+
+
+def test_generate_batch_rollouts_drops_finished_rows_from_batch():
+    """P0: only active rows are forwarded once some rows have stopped."""
+    vocab = 16
+
+    class _StopEarlyModel:
+        """Row 0 stops immediately; row 1 keeps generating. Records batch sizes."""
+
+        def __init__(self):
+            self.batch_sizes = []
+
+        def __call__(self, input_ids, num_loops=None):
+            self.batch_sizes.append(int(input_ids.shape[0]))
+            b, t = input_ids.shape
+            logits = torch.full((b, t, vocab), -1e9)
+            # First call: row 0 emits stop (3), row 1 emits 7. Later: everyone emits 7.
+            if len(self.batch_sizes) == 1:
+                logits[0, :, 3] = 1e9
+                logits[1, :, 7] = 1e9
+            else:
+                logits[:, :, 7] = 1e9
+            return SimpleNamespace(logits=logits)
+
+    model = _StopEarlyModel()
+    out = rft.generate_batch_rollouts(
+        model,
+        [[1, 2], [3, 4]],
+        num_samples=1,
+        temperature=0.0,
+        max_new_tokens=3,
+        stop_ids={3},
+        pad_id=0,
+        device=torch.device("cpu"),
+        max_seq_len=64,
+    )
+    assert out[0] == [[]]          # row 0 stopped immediately
+    assert out[1] == [[7, 7, 7]]   # row 1 generated the full budget
+    # After row 0 finished, later forwards only contain the 1 active row.
+    assert model.batch_sizes == [2, 1, 1]
+
+
+# ---------------------------------------------------------------------------
+# P0 regression: stage3b mining never turns chat/code rows into math prompts
+# ---------------------------------------------------------------------------
+
+def _msg_row(user: str, assistant: str, source: str, **extra) -> dict:
+    rec = {
+        "messages": [
+            {"role": "user", "content": user},
+            {"role": "assistant", "content": assistant},
+        ],
+        "source": source,
+    }
+    rec.update(extra)
+    return rec
+
+
+def test_mining_skips_stage3a_replay_and_opencode_rows(tmp_path: Path):
+    """P0: tulu3/smoltalk replay rows and opencode rows must not be mined."""
+    rows = [
+        _msg_row("What is 2+2?", "<think>2+2=4</think>\n#### 4", "metamath"),
+        _msg_row("How many apples?", "He has 3. #### 3", "orca_math"),
+        _msg_row("Solve for x.", "<think>x=4</think>\n\\boxed{4}", "openmath_cot"),
+        # stage3a replay chat rows (numbers in text must NOT become answers):
+        _msg_row("How are you?", "I am fine, thanks! I have 5 cats.", "tulu3"),
+        _msg_row("Tell me a joke.", "Why did the chicken cross the road? 7 times.", "smoltalk"),
+        # opencode row: code full of numbers, no explicit math answer:
+        _msg_row(
+            "Write a function to add two numbers.",
+            "<think>plan</think>\n```python\ndef add(a, b):\n    return a + b  # 3 lines\n```",
+            "opencode",
+        ),
+        # non-allowlist messages source without explicit fields:
+        _msg_row("What is 3+3?", "<think>3+3=6</think>\n#### 6", "nemotron_math"),
+    ]
+    f = _write_jsonl(tmp_path / "stage3b.jsonl", rows)
+    prompts = rft.load_prompts([str(f)], seed=42, verbose=False)
+    questions = {p.question for p in prompts}
+    assert questions == {"What is 2+2?", "How many apples?", "Solve for x."}
+    assert all(p.task == "gsm8k" for p in prompts)
+
+
+def test_mining_requires_explicit_answer_format_no_last_number_fallback():
+    """P0: no bare last-number fallback; explicit #### / numeric boxed required."""
+    # allowlist source but no explicit answer format in the assistant turn.
+    assert rft.normalize_prompt_record(
+        _msg_row("q?", "the result is 42", "metamath")
+    ) is None
+    # explicit answer field but assistant turn lacks #### / boxed (strict AND).
+    assert rft.normalize_prompt_record(
+        _msg_row("q?", "the result is 42", "tulu3", answer="42")
+    ) is None
+    # explicit answer field AND explicit #### in assistant: mined, explicit wins.
+    rp = rft.normalize_prompt_record(
+        _msg_row("q?", "work\n#### 41", "tulu3", answer="42")
+    )
+    assert rp is not None and rp.answer == "42"
+    # explicit task field opens a non-allowlist source when #### is present.
+    rp2 = rft.normalize_prompt_record(
+        _msg_row("q?", "work\n#### 7", "my_custom_source", task="gsm8k")
+    )
+    assert rp2 is not None and rp2.answer == "7"
+    # non-numeric boxed does not count as an explicit numeric answer.
+    assert rft.normalize_prompt_record(
+        _msg_row("q?", "<think>x</think>\n\\boxed{x + 1}", "openmath_cot")
+    ) is None
+    # numeric boxed counts.
+    rp3 = rft.normalize_prompt_record(
+        _msg_row("q?", "<think>x</think>\n\\boxed{42}", "openmath_cot")
+    )
+    assert rp3 is not None and rp3.answer == "42"
+
+
+def test_mining_end_to_end_from_mixed_stage3b(tmp_path: Path):
+    """P0: --from-stage3b on a replay-mixed stage3b.jsonl only mines math rows."""
+    stage3b = _write_jsonl(tmp_path / "stage3b.jsonl", [
+        _msg_row("What is 2+2?", "<think>2+2=4</think>\n#### 4", "metamath"),
+        _msg_row("How are you?", "Great, I ate 5 pies.", "tulu3"),  # replay row
+        _msg_row("Write add.", "```python\ndef add(a,b): return a+b\n```", "opencode"),
+    ])
+    args = rft.parse_args([
+        "--ckpt", str(tmp_path / "unused.pt"),
+        "--out-dir", str(tmp_path / "out"),
+        "--from-stage3b", str(tmp_path),
+        "--no-decontam",
+        "--replay-3a-frac", "0.0",
+        "--batch-size", "2",
+        "--num-samples", "2",
+    ])
+    seen_prompts: list[str] = []
+
+    def script(prompt: str) -> list[str]:
+        seen_prompts.append(prompt)
+        return ["#### 4", "#### 5"]
+
+    manifest = rft.run_rft(args, generator=_StubGenerator(script), contamination_filter=None)
+    assert manifest["prompts_seen"] == 1
+    assert manifest["prompt_sources"] == {"metamath": 1}
+    assert len(seen_prompts) == 1
+    assert "2+2" in seen_prompts[0]
+    assert all("How are you" not in p and "Write add" not in p for p in seen_prompts)
+
+
+def test_build_generation_prompt_never_double_wraps():
+    """P0: questions already carrying #### / boxed instructions are not re-wrapped."""
+    rp = rft.RFTPrompt(
+        question="What is 2+2?\nProvide the final numeric answer on the last line after '#### '.",
+        answer="4",
+        task="gsm8k",
+    )
+    assert rft.build_generation_prompt(rp, wrap=True) == rp.question
+    rp2 = rft.RFTPrompt(question="Solve x.\nPut your final answer within \\boxed{}.", answer="4", task="math500")
+    assert rft.build_generation_prompt(rp2, wrap=True) == rp2.question
+    rp3 = rft.RFTPrompt(question="What is 2+2?", answer="4", task="gsm8k")
+    wrapped = rft.build_generation_prompt(rp3, wrap=True)
+    assert wrapped != rp3.question and "#### " in wrapped
+    assert wrapped.count("#### ") == 1
+
+
+# ---------------------------------------------------------------------------
+# P1 regression: decode keeps special tokens so the filter can catch leaks
+# ---------------------------------------------------------------------------
+
+def test_decode_ids_preserves_special_tokens_for_filter():
+    """P1: _decode_ids must not strip special tokens (eval_reasoning parity)."""
+
+    class _LeakyTokenizer:
+        def __init__(self):
+            self.calls: list[bool] = []
+
+        def decode(self, ids, skip_special_tokens=True):
+            self.calls.append(bool(skip_special_tokens))
+            parts = ["<|im_end|>" if i == 99 else f"tok{i}" for i in ids]
+            if skip_special_tokens:
+                parts = [p for p in parts if not p.startswith("<|")]
+            return " ".join(parts)
+
+    tok = _LeakyTokenizer()
+    text = rft._decode_ids(tok, [1, 99, 2])
+    assert tok.calls == [False]  # skip_special_tokens=False, matching eval_reasoning
+    assert "<|im_end|>" in text
+    # ...and the trajectory filter now actually sees the leak and rejects it.
+    ok, reason = rft.trajectory_filter(text, max_tokens=512)
+    assert (ok, reason) == (False, "forbidden_token")
+    assert rft._decode_ids(tok, []) == ""
+
+
+# ---------------------------------------------------------------------------
+# P1 regression: kept_rows == 0 is a hard failure, shell guards empty output
+# ---------------------------------------------------------------------------
+
+def _all_wrong_script(prompt: str) -> list[str]:
+    return ["#### 999", "#### 998", "wait wait wait wait wait wait wait"]
+
+
+def test_run_rft_kept_rows_zero_exits_nonzero(tmp_path: Path):
+    """P1: zero kept rows -> SystemExit, diagnostic manifest, no 0-byte jsonl."""
+    prompts_file = _write_jsonl(tmp_path / "prompts.jsonl", [
+        {"prompt": "What is 2+2?", "answer": "4", "task": "gsm8k"},
+    ])
+    args = rft.parse_args(_rft_args(tmp_path, prompts_file, []))
+    with pytest.raises(SystemExit) as exc:
+        rft.run_rft(args, generator=_StubGenerator(_all_wrong_script),
+                    contamination_filter=None)
+    assert exc.value.code != 0
+    assert "kept_rows == 0" in str(exc.value)
+    # No 0-byte stage3c_rft.jsonl left behind...
+    assert not (tmp_path / "out" / "stage3c_rft.jsonl").exists()
+    # ...but the diagnostic manifest is written.
+    manifest = json.loads((tmp_path / "out" / "stage3c_rft_manifest.json").read_text())
+    assert manifest["kept_rows"] == 0
+    assert manifest["replay"]["status"] == "aborted_kept_rows_zero"
+
+
+def test_run_rft_allow_empty_opt_in(tmp_path: Path):
+    """P1: --allow-empty explicitly permits the zero-kept-rows outcome."""
+    prompts_file = _write_jsonl(tmp_path / "prompts.jsonl", [
+        {"prompt": "What is 2+2?", "answer": "4", "task": "gsm8k"},
+    ])
+    args = rft.parse_args(_rft_args(tmp_path, prompts_file, ["--allow-empty"]))
+    manifest = rft.run_rft(args, generator=_StubGenerator(_all_wrong_script),
+                           contamination_filter=None)
+    assert manifest["kept_rows"] == 0
+    out_file = tmp_path / "out" / "stage3c_rft.jsonl"
+    assert out_file.exists() and out_file.read_text() == ""
+
+
+def _write_stub_python(path: Path) -> Path:
+    stub = path / "stub_python.sh"
+    stub.write_text("#!/usr/bin/env bash\nexit 0\n")
+    stub.chmod(0o755)
+    return stub
+
+
+def test_run_stage3_sft_sh_refuses_empty_stage3c_file(tmp_path: Path):
+    """P1: the runner guards [ -s stage3c_rft.jsonl ] before train_sft.py."""
+    stub = _write_stub_python(tmp_path)
+    data_dir = tmp_path / "data"
+    data_dir.mkdir()
+    rft_out = tmp_path / "rftout"
+    rft_out.mkdir()
+    (rft_out / "stage3c_rft.jsonl").write_text("")  # empty: kept_rows == 0
+    res = _run_runner(tmp_path, ["--enable-rft"], env={
+        "PYTHON": str(stub),
+        "RFT_OUT_DIR": str(rft_out),
+    }, dry_run=False)
+    assert res.returncode == 3
+    assert "missing or empty" in res.stderr
+
+
+def test_run_stage3_sft_sh_accepts_nonempty_stage3c_file(tmp_path: Path):
+    """P1: a non-empty stage3c_rft.jsonl passes the guard (stubbed python)."""
+    stub = _write_stub_python(tmp_path)
+    data_dir = tmp_path / "data"
+    data_dir.mkdir()
+    rft_out = tmp_path / "rftout"
+    rft_out.mkdir()
+    (rft_out / "stage3c_rft.jsonl").write_text(
+        json.dumps({"messages": [{"role": "user", "content": "q"},
+                                 {"role": "assistant", "content": "a"}]}) + "\n"
+    )
+    res = _run_runner(tmp_path, ["--enable-rft"], env={
+        "PYTHON": str(stub),
+        "RFT_OUT_DIR": str(rft_out),
+    }, dry_run=False)
+    assert res.returncode == 0, res.stderr
+
+
+# ---------------------------------------------------------------------------
+# P2 regression: strict <think> tag balance
+# ---------------------------------------------------------------------------
+
+def test_trajectory_filter_strict_think_balance():
+    """P2: reversed, nested, stray, and unclosed think tags are all rejected."""
+    cases = {
+        "</think><think>x": False,                 # reversed
+        "<think><think>x</think>": False,          # nested opens
+        "<think>x</think></think>": False,         # double close
+        "x</think>": False,                         # stray close
+        "<think>x": False,                         # unclosed
+        "<think>x</think>": True,                  # balanced
+        "<think>a</think> mid <think>b</think>": True,  # sequential siblings ok
+        "no tags at all": True,
+        "": False,                                 # empty (different reason)
+    }
+    for text, expected_ok in cases.items():
+        ok, _reason = rft.trajectory_filter(text, max_tokens=512)
+        assert ok is expected_ok, f"{text!r}: expected ok={expected_ok}"
+    # Rejected tag cases specifically report malformed_think.
+    for text in ("</think><think>x", "<think><think>x</think>", "x</think>", "<think>x"):
+        ok, reason = rft.trajectory_filter(text, max_tokens=512)
+        assert (ok, reason) == (False, "malformed_think")
