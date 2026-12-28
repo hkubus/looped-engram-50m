@@ -17,14 +17,14 @@
 # Environment variables (all optional, sensible defaults provided):
 #   VAST_HOST          -- ssh target (default: root@ssh5.vast.ai:36464)
 #   WORK_ROOT          -- base dir for runs (default: /workspace/le50m/runs/v4_post)
-#   STAGE1_DIR         -- Stage 1 output dir (default: /workspace/le50m/runs/stage1)
+#   STAGE1_DIR         -- Stage 1 output dir (default: /workspace/le50m/runs/v4_stage1)
 #   STAGE1_DONE_MARKER -- marker file (default: $STAGE1_DIR/STAGE1_DONE)
 #   CT131_BACKUP_DIR   -- CT131 backup path for verification reminder
 #   LOGITS_BASE_URL    -- base URL for logit shards (default: https://cp.hkub.us/le50m/logits_qwen4_nvfp4_s1)
 #   LOGITS_DIR         -- local dir for logit shards (default: /workspace/le50m/data/logits_qwen4_nvfp4_s1)
 #   HF_REPO            -- HuggingFace repo fallback (default: hkubus/kairo-dataset)
 #   DISK_SAFETY_GB     -- min free GB before downloading a wave (default: 15)
-#   WAVE_BYTE_BUDGET   -- max compressed bytes per wave (default: 38000000000 = 38 GB)
+#   WAVE_BYTE_BUDGET   -- max compressed bytes per wave (default: 40000000000 = 40 GB)
 #
 set -euo pipefail
 
@@ -191,8 +191,16 @@ preflight() {
         warn "  ssh ct131 'ls -la $CT131_BACKUP_DIR/'"
         if [[ -t 0 ]] && [[ "$DRY_RUN" == "0" ]]; then
           read -r -p "Press Enter to delete Stage 1 shards (Ctrl-C to abort) ... "
+          # P1 fix: actually delete the shards after confirmation
+          log "deleting Stage 1 .bin shards from $STAGE1_SHARDS_DIR"
+          rm -f "$STAGE1_SHARDS_DIR"/*.bin
+          log "deleted $(ls "$STAGE1_SHARDS_DIR"/*.bin 2>/dev/null | wc -l) remaining .bin files (0 expected)"
+        elif [[ "$DRY_RUN" == "0" ]]; then
+          # Non-interactive but not dry-run: delete without prompt (flag was explicit)
+          log "non-interactive: deleting Stage 1 .bin shards from $STAGE1_SHARDS_DIR (--delete-stage1-shards was explicit)"
+          rm -f "$STAGE1_SHARDS_DIR"/*.bin
         else
-          warn "non-interactive or dry-run: skipping stage 1 shard deletion prompt"
+          log "[dry-run] would delete Stage 1 .bin shards from $STAGE1_SHARDS_DIR"
         fi
       else
         log "Stage 1 .bin shards present in $STAGE1_SHARDS_DIR (pass --delete-stage1-shards to remove after backup verification)"
@@ -451,7 +459,13 @@ PYEOF
       # Wave 0: start fresh from Stage 1 ckpt, run wave_steps steps,
       # but LR schedule spans full_total_steps
       kd_args+=(--student-ckpt "$STAGE1_CKPT")
-      kd_args+=(--max-steps "$wave_steps" --lr-total-steps "$full_total_steps")
+      # P2 fix: probe mode replaces wave_steps with PROBE_STEPS (no duplicate --max-steps)
+      if [[ "$PROBE" == "1" ]]; then
+        log "probe mode: running $PROBE_STEPS steps only for wave 0"
+        kd_args+=(--max-steps "$PROBE_STEPS" --lr-total-steps "$full_total_steps")
+      else
+        kd_args+=(--max-steps "$wave_steps" --lr-total-steps "$full_total_steps")
+      fi
     else
       # Wave 1+: MUST resume from wave 0 checkpoint. Fail fast if missing.
       if [[ "$DRY_RUN" == "0" ]] && [[ ! -f "$kd_dir/ckpt_latest.pt" ]]; then
@@ -461,17 +475,8 @@ PYEOF
       # not silently restart from Stage 1 if resume fails.
       # Use effective_total_steps (sum of all wave steps) for --max-steps
       # to avoid 1-step wraparound. Keep full_total_steps for --lr-total-steps.
-      if [[ "$w" -eq $((total_waves - 1)) ]]; then
-        kd_args+=(--max-steps "$effective_total_steps" --lr-total-steps "$full_total_steps")
-      else
-        kd_args+=(--max-steps "$effective_total_steps" --lr-total-steps "$full_total_steps")
-      fi
+      kd_args+=(--max-steps "$effective_total_steps" --lr-total-steps "$full_total_steps")
       log "wave $w resumes from $kd_dir/ckpt_latest.pt (step/LR/optimizer preserved)"
-    fi
-
-    if [[ "$PROBE" == "1" ]] && [[ "$w" == "0" ]]; then
-      log "probe mode: running $PROBE_STEPS steps only for wave 0"
-      kd_args+=(--max-steps "$PROBE_STEPS")
     fi
 
     run "$PYTHON" train_kd.py "${kd_args[@]}"
@@ -687,6 +692,13 @@ main() {
 
   if [[ "$SKIP_STAGE2" == "0" ]]; then
     run_stage2_kd
+    # P0 fix: probe mode must stop the entire pipeline after stage 2 wave 0.
+    # run_stage2_kd already returns early, but main() would still run evals,
+    # stage 3, and stage 4 without this check.
+    if [[ "$PROBE" == "1" ]]; then
+      log "probe mode: stopping pipeline after stage 2 wave 0"
+      return 0
+    fi
     if [[ "$SKIP_EVALS" == "0" ]] && [[ "$DRY_RUN" == "0" ]]; then
       run_evals "after_stage2" "$WORK_ROOT/stage2_kd/ckpt_final.pt"
     fi

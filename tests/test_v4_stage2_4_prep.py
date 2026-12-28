@@ -1121,7 +1121,9 @@ def test_wave1_shuffle_shards_false_stays_sorted(tmp_path: Path):
 
 def test_probe_does_not_delete_shards_or_write_marker(tmp_path: Path):
     """P0#6: --probe must return after wave 0 without deleting shards,
-    without starting wave 1, and without writing STAGE2_DONE.
+    without starting wave 1, without running evals/stage3/stage4,
+    and without writing STAGE2_DONE. Uses default --stages (all stages)
+    to verify main() also stops.
     """
     script = REPO_ROOT / "scripts" / "run_v4_post_stage1_5090.sh"
 
@@ -1155,47 +1157,109 @@ def test_probe_does_not_delete_shards_or_write_marker(tmp_path: Path):
         "PYTHON": sys.executable,
     }}
 
+    # Use default --stages (all stages) to verify main() also stops after probe
     result = subprocess.run(
-        ["bash", str(script), "--dry-run", "--stages", "kd", "--probe"],
+        ["bash", str(script), "--dry-run", "--probe"],
         capture_output=True, text=True, env=env, cwd=str(REPO_ROOT), timeout=30,
     )
     output = result.stdout + result.stderr
 
     # Probe message should appear
     assert "probe" in output.lower()
-    # Should NOT see wave 1 download commands
-    assert "wave_1" not in output or "wave 1" not in output.lower() or "probe complete" in output.lower()
-    # STAGE2_DONE should NOT be written (check filesystem)
+    # main() should print the probe stop message
+    assert "stopping pipeline after stage 2 wave 0" in output.lower()
+
+    # Wave 1 must NOT be downloaded or started.
+    # Check for wave 1 download commands (not just the string "wave_1" which
+    # appears in splitter output like "wave_1.txt")
+    assert "--- wave 1/" not in output
+    # Count "would download" lines: should only be wave 0 shards (12 in this manifest)
+    download_lines = [l for l in output.split("\n") if "would download" in l]
+    # All downloads should be to wave_0 directory
+    for line in download_lines:
+        assert "wave_0" in line, f"unexpected download line: {line}"
+
+    # eval_mc must NOT run
+    assert "eval_mc" not in output
+
+    # Stage 3 must NOT run
+    assert "=== stage 3" not in output
+
+    # Stage 4 must NOT run
+    assert "=== stage 4" not in output
+
+    # STAGE2_DONE must NOT be written
     assert not (work_root / "STAGE2_DONE").exists()
 
 
 def test_has_logz_false_temperature_lock(tmp_path: Path):
     """P1#10: has_logz=False with temperature != 1.0 must clamp to 1.0
-    with a loud warning (not silently fall back to top-k renorm at wrong T).
+    with a loud UserWarning. Uses a real train_kd() call to verify.
     """
+    import warnings
+    import train_kd as tk
+
     shard_dir = tmp_path / "shards"
     shard_dir.mkdir()
 
     # Write a shard WITHOUT logz (has_logz=False is the default)
-    _write_tiny_logit_shard(shard_dir / "shard_0.logits.zst", seed=0)
+    _write_tiny_logit_shard(shard_dir / "shard_0.logits.zst", seed=0, vocab_size=256, seq_len=16, top_k=8)
 
     # Verify the shard indeed has has_logz=False
     hdr = ls.read_logit_shard_header(shard_dir / "shard_0.logits.zst")
     assert hdr.has_logz is False
 
-    # Verify the clamp code exists in train_kd.py source
-    import inspect
-    source = inspect.getsource(sys.modules['train_kd'])
-    assert "has_logz=False" in source
-    assert "Clamping" in source or "clamping" in source.lower()
-    assert "args.temperature = 1.0" in source
+    # Create a tiny student checkpoint
+    ckpt_path = _make_tiny_v4_ckpt(tmp_path / "stage1.pt", step=0)
 
-    # Also verify the dataset reports has_logz=False
-    ds = ls.OfflineLogitShardDataset(
-        shard_dir, batch_size=2, seq_len=16, shuffle_shards=False, prefetch_batches=0
-    )
-    assert ds.has_logz is False
-    ds.close()
+    # Run train_kd with --temperature 2.0 on has_logz=False shards.
+    # Should clamp to 1.0 and emit UserWarning.
+    kd_out = tmp_path / "kd_out"
+    args = kd_parse_args([
+        "--student-ckpt", str(ckpt_path),
+        "--teacher-logits-dir", str(shard_dir),
+        "--out-dir", str(kd_out),
+        "--temperature", "2.0",
+        "--top-k", "8",
+        "--seq-len", "16",
+        "--batch-size", "2",
+        "--grad-accum", "1",
+        "--max-steps", "1",
+        "--device", "cpu",
+        "--dtype", "fp32",
+        "--no-compile",
+        "--no-fused-ops",
+        "--ce-chunk-size", "8",
+        "--optimizer", "adamw",
+        "--lr", "1e-3",
+        "--min-loops", "4",
+        "--max-loops", "4",
+        "--log-every", "1",
+        "--eval-every", "0",
+        "--save-every", "1",
+        "--val-batches", "0",
+        "--seed", "42",
+    ])
+
+    with warnings.catch_warnings(record=True) as w:
+        warnings.simplefilter("always")
+        result = tk.train_kd(args)
+
+    # Verify UserWarning was emitted about clamping
+    clamp_warnings = [x for x in w if "clamping" in str(x.message).lower() or "has_logz" in str(x.message).lower()]
+    assert len(clamp_warnings) > 0, f"expected clamp UserWarning, got: {[str(x.message) for x in w]}"
+
+    # Verify args.temperature was clamped to 1.0
+    assert args.temperature == 1.0, f"temperature was not clamped: {args.temperature}"
+
+    # Verify training ran successfully
+    assert result["steps"] == 1
+
+    # Verify saved checkpoint config has temperature 1.0 (if stored)
+    saved = torch.load(kd_out / "ckpt_final.pt", map_location="cpu", weights_only=False)
+    # The temperature may be stored in extra_meta or config; check both
+    if "temperature" in saved.get("config", {}):
+        assert saved["config"]["temperature"] == 1.0
 
 
 def test_default_stage1_paths():
