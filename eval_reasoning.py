@@ -128,36 +128,55 @@ def _extract_last_boxed(text: str) -> Optional[str]:
     return text[start : pos - 1].strip()
 
 
+_PLAIN_DECIMAL_RE = re.compile(r"^[+-]?(?:\d+(?:\.\d*)?|\.\d+)$")
+_SCI_DECIMAL_RE = re.compile(r"^([+-]?(?:\d+(?:\.\d*)?|\.\d+))[eE]([+-]?\d+)$")
+# Strict guards (Addendum a): cap the input length and the scientific-notation
+# exponent so a degenerate rollout (e.g. "1e999999" or "1e-999999") can never make
+# Decimal/int/format materialize millions of digits (hang/OOM/ValueError).
+_MAX_NUMBER_CHARS = 64
+_MAX_SCI_EXPONENT = 12
+
+
 def normalize_number(raw: str) -> Optional[str]:
-    """Normalize a numeric string (commas, $, trailing .0) into canonical Decimal string."""
-    if raw is None:
-        return None
-    s = str(raw).strip()
-    if not s:
-        return None
-    s = s.replace(",", "").replace("$", "").replace("€", "").replace("£", "").replace(" ", "")
-    s = s.strip("\"'()[]{}")
-    if s.endswith("%"):
-        s = s[:-1]
-    if s.endswith("."):
-        s = s[:-1]
-    if not s:
-        return None
+    """Normalize a numeric string (commas, $, trailing .0) into canonical Decimal string.
+
+    Hardened (Addendum a): non-plain-decimal input (huge exponents, NaN/Infinity,
+    hex, ...), over-long strings, and any internal error return None instead of
+    raising or hanging, so GRPO/eval can never crash on a malicious rollout.
+    """
     try:
+        if raw is None:
+            return None
+        s = str(raw).strip()
+        if not s or len(s) > _MAX_NUMBER_CHARS:
+            return None
+        s = s.replace(",", "").replace("$", "").replace("€", "").replace("£", "").replace(" ", "")
+        s = s.strip("\"'()[]{}")
+        if s.endswith("%"):
+            s = s[:-1]
+        if s.endswith("."):
+            s = s[:-1]
+        if not s or len(s) > _MAX_NUMBER_CHARS:
+            return None
+        if not _PLAIN_DECIMAL_RE.match(s):
+            # Allow scientific notation only with a small, bounded exponent.
+            m = _SCI_DECIMAL_RE.match(s)
+            if not m or abs(int(m.group(2))) > _MAX_SCI_EXPONENT:
+                return None
         val = Decimal(s)
-    except InvalidOperation:
+        if not val.is_finite():
+            return None
+        if val == 0:
+            return "0"
+        if val == val.to_integral_value():
+            return str(int(val))
+        # Remove trailing fractional zeros without switching to scientific notation.
+        normalized = format(val.normalize(), "f")
+        if "." in normalized:
+            normalized = normalized.rstrip("0").rstrip(".")
+        return normalized or "0"
+    except Exception:
         return None
-    if not val.is_finite():
-        return None
-    if val == 0:
-        return "0"
-    if val == val.to_integral_value():
-        return str(int(val))
-    # Remove trailing fractional zeros without switching to scientific notation.
-    normalized = format(val.normalize(), "f")
-    if "." in normalized:
-        normalized = normalized.rstrip("0").rstrip(".")
-    return normalized or "0"
 
 
 _NUM_RE = re.compile(r"[-+]?(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?")
@@ -209,22 +228,41 @@ def extract_numeric_answer(text: str) -> Optional[str]:
     return _last_number_in(cleaned)
 
 
+_BOOL_KEYWORD_RE = re.compile(r"\b(true|false)\b", re.IGNORECASE)
+_BOOL_NEGATOR_RE = re.compile(r"(?:\bnot|\bnever|\bno|n't|\bhardly|\bbarely)[\s,;:!?]*$", re.IGNORECASE)
+
+
+def _extract_bool_polarity(text: str) -> Optional[str]:
+    """Last True/False keyword in `text`, negation-aware (Addendum d).
+
+    A final keyword directly governed by a negator ("not true", "isn't false",
+    "never true") is NOT read as the bare keyword: the polarity is flipped, so
+    "the claim is not true" extracts `False` instead of mis-extracting `True`.
+    """
+    matches = list(_BOOL_KEYWORD_RE.finditer(text))
+    if not matches:
+        return None
+    last = matches[-1]
+    keyword = last.group(1).lower()
+    prefix = text[: last.start()]
+    if _BOOL_NEGATOR_RE.search(prefix):
+        keyword = "false" if keyword == "true" else "true"
+    return keyword.capitalize()
+
+
 def extract_bool_answer(text: str) -> Optional[str]:
-    """Extract `True` or `False` from cleaned output."""
+    """Extract `True` or `False` from cleaned output (negation-aware, Addendum d)."""
     cleaned = strip_thinking(text)
     if not cleaned:
         return None
 
     boxed = _extract_last_boxed(cleaned)
     if boxed is not None:
-        m = re.findall(r"\b(true|false)\b", boxed, flags=re.IGNORECASE)
-        if m:
-            return m[-1].capitalize()
+        m = _extract_bool_polarity(boxed)
+        if m is not None:
+            return m
 
-    matches = re.findall(r"\b(true|false)\b", cleaned, flags=re.IGNORECASE)
-    if not matches:
-        return None
-    return matches[-1].capitalize()
+    return _extract_bool_polarity(cleaned)
 
 
 def extract_yes_no_answer(text: str) -> Optional[str]:
@@ -1725,6 +1763,9 @@ def score_task_outputs(
         "correct": correct,
         "acc": correct / max(1, n),
         "extract_rate": extracted_count / max(1, n),
+        "extracted": extracted_count,
+        # Addendum (b): accuracy conditioned on successful extraction.
+        "acc_given_extracted": (correct / extracted_count) if extracted_count > 0 else 0.0,
         "seconds": round(seconds, 2),
     }
     if save_preds:
@@ -1936,6 +1977,9 @@ def score_task_outputs_self_consistency(
         "correct": correct,
         "acc": correct / max(1, n),
         "extract_rate": extracted_count / max(1, n),
+        "extracted": extracted_count,
+        # Addendum (b): accuracy conditioned on successful extraction.
+        "acc_given_extracted": (correct / extracted_count) if extracted_count > 0 else 0.0,
         "seconds": round(seconds, 2),
         "samples": n_rounds,
         "n_ties": n_ties,
@@ -2260,6 +2304,9 @@ def main(argv: Optional[list[str]] = None) -> dict[str, Any]:
                     flush=True,
                 )
             mean_acc = sum(r["acc"] for r in task_results) / max(1, len(task_results))
+            mean_acc_given_extracted = sum(
+                r.get("acc_given_extracted", 0.0) for r in task_results
+            ) / max(1, len(task_results))
             print(f"  {'MEAN':12s} | acc={mean_acc*100:5.2f}%", flush=True)
             runs.append(
                 {
@@ -2285,6 +2332,7 @@ def main(argv: Optional[list[str]] = None) -> dict[str, Any]:
                     "xtc_threshold": args.xtc_threshold,
                     "think_loop_breaker": bool(args.think_loop_breaker),
                     "mean_acc": mean_acc,
+                    "mean_acc_given_extracted": mean_acc_given_extracted,
                     "tasks": task_results,
                 }
             )
@@ -2372,6 +2420,9 @@ def main(argv: Optional[list[str]] = None) -> dict[str, Any]:
                 flush=True,
             )
         mean_acc = sum(r["acc"] for r in task_results) / max(1, len(task_results))
+        mean_acc_given_extracted = sum(
+            r.get("acc_given_extracted", 0.0) for r in task_results
+        ) / max(1, len(task_results))
         print(f"  {'MEAN':12s} | acc={mean_acc*100:5.2f}%", flush=True)
         summary = {
             "mode": "hf_model",
@@ -2386,6 +2437,7 @@ def main(argv: Optional[list[str]] = None) -> dict[str, Any]:
             "temperature": float(args.temperature) if int(args.samples) > 1 else 0.0,
             "temperature_requested": float(args.temperature),
             "mean_acc": mean_acc,
+            "mean_acc_given_extracted": mean_acc_given_extracted,
             "tasks": task_results,
         }
 

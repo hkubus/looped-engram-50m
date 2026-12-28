@@ -128,6 +128,7 @@ def format_chatml_with_mask(
     newline_ids: Optional[list[int]] = None,
     role_header_cache: Optional[dict[str, list[int]]] = None,
     assistant_only: bool = True,
+    supervise_last_assistant_only: bool = False,
 ) -> tuple[list[int], list[bool]]:
     """Tokenize a multi-turn conversation in Qwen ChatML with assistant-only loss mask.
 
@@ -139,6 +140,10 @@ def format_chatml_with_mask(
       loss_mask[i] is True ONLY for tokens belonging to assistant content and the
       assistant turn's closing <|im_end|>. When `assistant_only=False`, all non-padding
       conversation tokens are supervised.
+
+    When `supervise_last_assistant_only=True` (and `assistant_only=True`), only the
+    FINAL assistant turn is supervised; earlier assistant turns (e.g. unverified
+    multi-turn RFT history) are masked to -100 like user turns.
     """
     if im_start_id is None:
         im_start_id = _resolve_special_id(tokenizer, "<|im_start|>", QWEN_IM_START_TOKEN_ID)
@@ -148,14 +153,23 @@ def format_chatml_with_mask(
     if newline_ids is None:
         newline_ids = tokenizer.encode("\n", add_special_tokens=False)
 
+    last_assistant_idx = -1
+    if supervise_last_assistant_only and assistant_only:
+        for i, m in enumerate(messages):
+            if str(m.get("role", "")).strip().lower() == "assistant":
+                last_assistant_idx = i
+
     token_ids: list[int] = []
     loss_mask: list[bool] = []
 
-    for msg in messages:
+    for msg_idx, msg in enumerate(messages):
         role = msg["role"].strip().lower().replace("\n", " ")
         content = msg["content"]
         is_assistant = role == "assistant"
         supervise_turn = is_assistant if assistant_only else True
+        if supervise_last_assistant_only and assistant_only and is_assistant and msg_idx != last_assistant_idx:
+            # Unverified history assistant turn: never supervise it.
+            supervise_turn = False
 
         content_ids = tokenizer.encode(content, add_special_tokens=False)
         # Prevent special-token injection inside content from terminating turns mid-message.
@@ -190,20 +204,119 @@ def format_chatml_with_mask(
     return token_ids, loss_mask
 
 
+def _truncate_sft_conversation(
+    ids: list[int],
+    mask: list[bool],
+    chunk_len: int,
+    im_start_id: int = QWEN_IM_START_TOKEN_ID,
+) -> tuple[list[int], list[bool]]:
+    """Truncate one over-long conversation to <= chunk_len tokens on TURN boundaries.
+
+    P1-9: the old splice cut at the first supervised token, which dropped the
+    assistant header (`<|im_start|>assistant\n`) and could start the kept tail
+    mid-turn, splicing supervised tokens onto the wrong predecessor. Now:
+      - every kept segment starts at a turn boundary (an `<|im_start|>` token or
+        the conversation start), so an assistant header is never dropped and no
+        kept segment begins mid-turn;
+      - whole turns are kept whenever they fit (leading context turns plus the
+        supervised suffix turns);
+      - a single oversized turn is truncated as its full header plus a trailing
+        window of its own content (the window directly follows the header).
+
+    Returns (ids, mask); empty lists when no supervised target survives.
+    """
+    if len(ids) <= chunk_len:
+        return ids, mask
+    if not any(mask[1:]):
+        return [], []
+    first_sup = mask.index(True, 1)
+    last_sup = len(mask) - 1 - mask[::-1].index(True)
+    # Turn boundaries: every <|im_start|> opens a new turn.
+    bounds = [i for i, tok in enumerate(ids) if tok == im_start_id]
+    if not bounds or bounds[0] > 0:
+        bounds.insert(0, 0)
+    bounds.append(len(ids))
+    # Turn containing the first supervised token.
+    t0 = 0
+    for i in range(len(bounds) - 1):
+        if bounds[i] <= first_sup < bounds[i + 1]:
+            t0 = i
+            break
+    seg_start = bounds[t0]
+    header_len = first_sup - seg_start  # header tokens ahead of the first supervised token
+    suffix_len = len(ids) - seg_start
+
+    def _prepend_leading_turns(
+        cur_ids: list[int], cur_mask: list[bool], used: int
+    ) -> tuple[list[int], list[bool]]:
+        budget = chunk_len - used
+        keep = 0
+        for i in range(t0):
+            turn_len = bounds[i + 1] - bounds[i]
+            if keep + turn_len <= budget:
+                keep += turn_len
+            else:
+                break
+        if keep:
+            return list(ids[:keep]) + cur_ids, list(mask[:keep]) + cur_mask
+        return cur_ids, cur_mask
+
+    if suffix_len <= chunk_len:
+        # The whole supervised suffix fits: prepend as many whole leading turns as fit.
+        new_ids, new_mask = _prepend_leading_turns(
+            list(ids[seg_start:]), list(mask[seg_start:]), suffix_len
+        )
+    else:
+        # Suffix too long: keep whole turns from t0 while they fit ...
+        acc = 0
+        k = t0
+        while k < len(bounds) - 1 and acc + (bounds[k + 1] - bounds[k]) <= chunk_len:
+            acc += bounds[k + 1] - bounds[k]
+            k += 1
+        if k > t0:
+            new_ids, new_mask = _prepend_leading_turns(
+                list(ids[bounds[t0]:bounds[k]]), list(mask[bounds[t0]:bounds[k]]), acc
+            )
+        elif header_len < chunk_len:
+            # Single oversized turn: keep its full header plus a trailing window of
+            # its own content ending at the last supervised token.
+            keep_tail = chunk_len - header_len
+            turn_end = bounds[t0 + 1]
+            end = min(turn_end, max(last_sup + 1, seg_start + header_len + keep_tail))
+            start = max(seg_start + header_len, end - keep_tail)
+            new_ids = list(ids[seg_start:first_sup]) + list(ids[start:end])
+            new_mask = list(mask[seg_start:first_sup]) + list(mask[start:end])
+        else:
+            # Pathological header (>= chunk_len): last-resort window ending at the
+            # last supervised token so a supervised target survives when possible.
+            end = min(len(ids), max(last_sup + 1, chunk_len))
+            start = max(0, end - chunk_len)
+            new_ids = list(ids[start:end])
+            new_mask = list(mask[start:end])
+    if new_mask and new_mask[0]:
+        new_mask[0] = False
+    return new_ids, new_mask
+
+
 def pack_sft_sequences(
     examples: Iterable[tuple[list[int], list[bool]]],
     seq_len: int,
     separator_id: int = QWEN_EOT_TOKEN_ID,
     pad_id: Optional[int] = None,
+    im_start_id: int = QWEN_IM_START_TOKEN_ID,
 ) -> Iterator[tuple[torch.Tensor, torch.Tensor]]:
     """Pack variable-length (token_ids, loss_mask) conversations on whole-conversation boundaries.
 
     Never splits a conversation across two blocks (so no block ever starts mid-assistant-turn
     with orphaned supervised tokens). Conversations longer than `seq_len + 1` are truncated
-    from the start (keeping the last `seq_len + 1` tokens so the closing `</think>`, final
-    answer, and `<|im_end|>` are preserved), falling back to a window ending at the last
-    supervised token if the tail contains no supervised targets. Any trailing space in a
+    on turn boundaries (see `_truncate_sft_conversation`: the assistant header is never
+    dropped and no kept segment starts mid-turn). Any trailing space in a
     flushed block is padded with `pad_id` (defaulting to `separator_id`) and `-100` labels.
+
+    WARNING: packing places multiple documents in one block and the model applies
+    full causal attention across the whole block (no document masking), so tokens
+    of one document attend to previous documents. Use `iter_padded_sft_sequences`
+    (the --no-pack default) when that cross-document contamination is not wanted.
     """
     chunk_len = seq_len + 1
     fill_id = int(separator_id if pad_id is None else pad_id)
@@ -234,41 +347,10 @@ def pack_sft_sequences(
         if len(ids) != len(mask):
             raise ValueError(f"Mismatched lengths: ids={len(ids)} vs mask={len(mask)}")
 
-        # Truncate overly long conversations while preserving both the opening
-        # ChatML header (x[0] == <|im_start|>, y[0] == -100) and the assistant tail
-        # (</think>, final answer, <|im_end|>) so we never train unclosed traces.
+        # Truncate overly long conversations on turn boundaries (P1-9): the
+        # assistant header is never dropped and no kept segment starts mid-turn.
         if len(ids) > chunk_len:
-            if any(mask[1:]):
-                first_sup = mask.index(True, 1)
-                last_sup = len(mask) - 1 - mask[::-1].index(True)
-                tail_len = len(ids) - first_sup
-                if tail_len <= chunk_len - 2:
-                    prefix_keep = chunk_len - tail_len
-                    ids = list(ids[:prefix_keep]) + list(ids[first_sup:])
-                    mask = list(mask[:prefix_keep]) + list(mask[first_sup:])
-                elif chunk_len >= 3:
-                    # Assistant turn alone exceeds chunk_len - 2: preserve opening header
-                    # tokens plus the trailing window ending at the assistant tail.
-                    header_n = min(2, first_sup)
-                    keep_tail = chunk_len - header_n
-                    if any(mask[-keep_tail:]):
-                        t_ids = list(ids[-keep_tail:])
-                        t_mask = list(mask[-keep_tail:])
-                    else:
-                        end = min(len(ids), max(keep_tail, last_sup + 1))
-                        start = max(header_n, end - keep_tail)
-                        t_ids = list(ids[start:end])
-                        t_mask = list(mask[start:end])
-                    ids = list(ids[:header_n]) + t_ids
-                    mask = [False] * header_n + t_mask
-                else:
-                    ids = list(ids[-chunk_len:])
-                    mask = list(mask[-chunk_len:])
-                if mask and mask[0]:
-                    mask[0] = False
-            else:
-                ids = []
-                mask = []
+            ids, mask = _truncate_sft_conversation(ids, mask, chunk_len, im_start_id)
 
         # Ensure index 0 is never supervised regardless of packing position.
         if mask and mask[0]:
@@ -312,6 +394,59 @@ def pack_sft_sequences(
         blk = _make_block(buf_ids, buf_mask)
         if blk is not None:
             yield blk
+
+
+def iter_padded_sft_sequences(
+    examples: Iterable[tuple[list[int], list[bool]]],
+    seq_len: int,
+    pad_id: int = QWEN_EOT_TOKEN_ID,
+    im_start_id: int = QWEN_IM_START_TOKEN_ID,
+) -> Iterator[tuple[torch.Tensor, torch.Tensor]]:
+    """Yield ONE right-padded block per conversation (no cross-document packing).
+
+    Addendum (e): this is the default SFT batching mode. Each block contains a
+    single document, so causal attention can never flow between different
+    conversations (packed blocks have no document masking in model.py). Over-long
+    conversations are truncated with the same turn-boundary rules as
+    `pack_sft_sequences`; conversations with no supervised target are skipped.
+    """
+    chunk_len = seq_len + 1
+    fill_id = int(pad_id)
+    skipped_since_yield = 0
+    for ids, mask in examples:
+        if not ids:
+            continue
+        if len(ids) != len(mask):
+            raise ValueError(f"Mismatched lengths: ids={len(ids)} vs mask={len(mask)}")
+        if len(ids) > chunk_len:
+            ids, mask = _truncate_sft_conversation(ids, mask, chunk_len, im_start_id)
+        # Ensure index 0 is never supervised regardless of position.
+        if mask and mask[0]:
+            mask = list(mask)
+            mask[0] = False
+        # Skip conversations that contribute no supervised assistant target.
+        if not ids or not any(mask[1:]):
+            skipped_since_yield += 1
+            if skipped_since_yield >= 10_000:
+                raise ValueError(
+                    f"Skipped {skipped_since_yield} consecutive SFT examples with no supervised "
+                    f"tokens fitting seq_len={seq_len}."
+                )
+            continue
+        skipped_since_yield = 0
+        if len(ids) < chunk_len:
+            pad_n = chunk_len - len(ids)
+            ids = list(ids) + [fill_id] * pad_n
+            mask = list(mask) + [False] * pad_n
+        else:
+            ids = list(ids[:chunk_len])
+            mask = list(mask[:chunk_len])
+        x = torch.tensor(ids[:-1], dtype=torch.long)
+        y = torch.tensor(
+            [tok if keep else -100 for tok, keep in zip(ids[1:], mask[1:])],
+            dtype=torch.long,
+        )
+        yield x, y
 
 
 def encode_sft_record(
@@ -359,6 +494,7 @@ def encode_sft_record(
         newline_ids=newline_ids,
         role_header_cache=role_header_cache,
         assistant_only=assistant_only,
+        supervise_last_assistant_only=bool(record.get("supervise_last_assistant_only", False)),
     )
 
 
@@ -428,6 +564,7 @@ class PackedSFTStream:
         pin_memory: bool = False,
         prefetch_batches: int = 0,
         assistant_only: bool = True,
+        pack: bool = True,
     ) -> None:
         self.tokenizer = tokenizer
         self.seq_len = int(seq_len)
@@ -440,6 +577,10 @@ class PackedSFTStream:
         self.pin_memory = bool(pin_memory)
         self.prefetch_batches = max(0, int(prefetch_batches))
         self.assistant_only = bool(assistant_only)
+        # pack=True packs multiple documents per block (cross-document attention
+        # contamination: model.py has no document masking); pack=False yields one
+        # padded block per conversation (the --no-pack default).
+        self.pack = bool(pack)
         pad_id = getattr(tokenizer, "pad_token_id", None)
         if pad_id is None:
             pad_id = QWEN_EOT_TOKEN_ID
@@ -488,12 +629,21 @@ class PackedSFTStream:
                     continue
                 yield ids, mask
 
-        self._pack_iter = pack_sft_sequences(
-            _encoded_iter(),
-            seq_len=self.seq_len,
-            separator_id=self.pad_id,
-            pad_id=self.pad_id,
-        )
+        if self.pack:
+            self._pack_iter = pack_sft_sequences(
+                _encoded_iter(),
+                seq_len=self.seq_len,
+                separator_id=self.pad_id,
+                pad_id=self.pad_id,
+                im_start_id=self._im_start_id,
+            )
+        else:
+            self._pack_iter = iter_padded_sft_sequences(
+                _encoded_iter(),
+                seq_len=self.seq_len,
+                pad_id=self.pad_id,
+                im_start_id=self._im_start_id,
+            )
 
     def _next_packed_item_unlocked(self) -> tuple[torch.Tensor, torch.Tensor]:
         try:
@@ -641,6 +791,30 @@ class PackedSFTStream:
 
     def __exit__(self, *exc_info: Any) -> None:
         self.close()
+
+
+def _sample_aux_exit_index(
+    cfg,
+    deep_supervision: str,
+    step_num_loops: int,
+    global_micro: int,
+) -> int:
+    """Stochastic aux_exit index for one micro-step, mirroring train.py (P1-3b).
+
+    Exits below `cfg.r_min_sup` are NEVER supervised: choices are drawn from
+    [r_min_sup, step_num_loops - 2] (n_aux_choices = step_num_loops - 1 - r_min_sup),
+    and -1 (final-exit only) is returned when deep supervision is off, when no
+    aux choice exists (n_aux_choices <= 0), or on non-sampling micro-steps.
+    """
+    if step_num_loops <= 1:
+        return -1
+    r_min_sup = max(0, int(getattr(cfg, "r_min_sup", 0)))
+    n_aux_choices = step_num_loops - 1 - r_min_sup
+    if deep_supervision == "stochastic" and n_aux_choices > 0:
+        if global_micro % 4 == 0:
+            return r_min_sup + ((global_micro // 4) % n_aux_choices)
+        return -1
+    return -1
 
 
 def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
@@ -815,6 +989,18 @@ def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
         action=argparse.BooleanOptionalAction,
         default=True,
         help="Supervise assistant tokens only (default: True)",
+    )
+    p.add_argument(
+        "--pack",
+        action=argparse.BooleanOptionalAction,
+        default=False,
+        help=(
+            "Pack multiple conversations into each fixed-length block (default: False, "
+            "i.e. --no-pack: one padded block per conversation). WARNING: model.py applies "
+            "full causal attention across the whole block with no document masking, so "
+            "--pack lets tokens of one document attend to previous documents in the same "
+            "block (cross-document contamination). Only enable when that is acceptable."
+        ),
     )
     p.add_argument("--device", type=str, default="auto", choices=["auto", "cuda", "cpu"])
     p.add_argument("--log-every", type=int, default=10)
@@ -1239,8 +1425,13 @@ def train_sft(
                             and slot < loop_gate_temp.shape[0]
                         ):
                             loop_gate_temp[slot].copy_(loop_gate_temp[src_idx])
-            cfg.max_trained_loops = loop_max
-            model.cfg.max_trained_loops = loop_max
+            # P1-13: clamp to cfg.max_loops. fourier_film configs may train with
+            # loop_max > max_loops (resolve_loop_range allows it), but saving
+            # max_trained_loops > max_loops makes the checkpoint fail ModelConfig
+            # from_dict validation ("must be in [0, max_loops]") on reload.
+            trained_loops = min(loop_max, int(cfg.max_loops))
+            cfg.max_trained_loops = trained_loops
+            model.cfg.max_trained_loops = trained_loops
 
     model.set_grad_checkpointing(ckpt_mode)
     model.set_sdpa_backend(args.sdpa_backend)
@@ -1315,6 +1506,21 @@ def train_sft(
         )
         model = torch.compile(model, mode=args.compile_mode)
 
+    if args.pack:
+        warnings.warn(
+            "train_sft --pack: sequence packing is enabled WITHOUT document-level attention "
+            "masking (model.py applies full causal attention across the whole block), so "
+            "tokens of one document attend to previous documents packed into the same "
+            "block (cross-document contamination). The default --no-pack yields isolated "
+            "per-sample padded batches.",
+            RuntimeWarning,
+            stacklevel=2,
+        )
+        print(
+            "[sft-warn] --pack enabled without doc masking: cross-document attention "
+            "contamination is possible (default is --no-pack)",
+            flush=True,
+        )
     stream = PackedSFTStream(
         tokenizer=tokenizer,
         seq_len=args.seq_len,
@@ -1327,6 +1533,7 @@ def train_sft(
         pin_memory=use_cuda,
         prefetch_batches=args.prefetch_batches if use_cuda else 0,
         assistant_only=bool(getattr(args, "assistant_only", True)),
+        pack=bool(getattr(args, "pack", False)),
     )
     if resume_payload is not None and "data_state" in resume_payload:
         stream.load_state_dict(resume_payload["data_state"])
@@ -1411,14 +1618,12 @@ def train_sft(
                 if cfg.is_looped:
                     assert step_num_loops is not None
                     global_micro = (step - 1) * args.grad_accum + micro_idx
-                    if args.deep_supervision == "stochastic" and step_num_loops > 1:
-                        aux_exit_idx = (
-                            (global_micro // 4) % (step_num_loops - 1)
-                            if (global_micro % 4 == 0)
-                            else -1
-                        )
-                    else:
-                        aux_exit_idx = -1
+                    aux_exit_idx = _sample_aux_exit_index(
+                        cfg,
+                        str(args.deep_supervision),
+                        int(step_num_loops),
+                        global_micro,
+                    )
                     aux_exit_arg: int | torch.Tensor = (
                         aux_exit_tensors[aux_exit_idx] if aux_exit_idx >= 0 else -1
                     )

@@ -44,6 +44,14 @@ EVAL_BETWEEN="${EVAL_BETWEEN:-1}"
 EVAL_TASKS_REASONING="${EVAL_TASKS_REASONING:-svamp,gsm8k,bbh_bool,bbh_nav,bbh_track3}"
 EVAL_TASKS_MC="${EVAL_TASKS_MC:-hellaswag,piqa,arc_easy,winogrande}"
 EVAL_LIMIT="${EVAL_LIMIT:-200}"
+# P1-4: multi-loop eval spec so r=4->r=8 monotonicity is ALWAYS measured in
+# Stage 3 evals. eval_reasoning.py accepts --num-loops as a comma-separated
+# list; eval_mc.py's --num-loops is a SINGLE int, so its multi-loop form is
+# --loop-ensemble (per-loop accs feed the r=8 monotonicity gate in
+# merge_wise_ft.py --eval-gate).
+EVAL_NUM_LOOPS="${EVAL_NUM_LOOPS:-4,6,8}"
+EVAL_REASONING_LOOP_ARGS=(--num-loops "$EVAL_NUM_LOOPS")
+EVAL_MC_LOOP_ARGS=(--loop-ensemble "$EVAL_NUM_LOOPS")
 # Extra args passed through to train_sft.py (e.g. "--no-compile --dtype fp32" for CPU smoke)
 SFT_EXTRA_ARGS="${SFT_EXTRA_ARGS:-}"
 # Stage 3c on-policy RFT (OPTIONAL, off by default; enable with --enable-rft or ENABLE_RFT=1).
@@ -84,10 +92,19 @@ RFT_EXTRA_ARGS="${RFT_EXTRA_ARGS:-}"      # extra args for generate_rft_rollouts
 # (exit 3) also falls back. Existing flows are untouched while this is off.
 ENABLE_WISE_FT="${ENABLE_WISE_FT:-0}"
 WISE_FT_ALPHA="${WISE_FT_ALPHA:-0.3}"
-WISE_FT_ENGRAM_ALPHA="${WISE_FT_ENGRAM_ALPHA:-}"        # empty = same alpha as backbone
-WISE_FT_KEEP_ENGRAM_FROM="${WISE_FT_KEEP_ENGRAM_FROM:-}" # empty = merge engram too; base|ft|N
+WISE_FT_ENGRAM_ALPHA="${WISE_FT_ENGRAM_ALPHA:-}"        # empty = keep engram from ft (default below)
+WISE_FT_KEEP_ENGRAM_FROM="${WISE_FT_KEEP_ENGRAM_FROM:-}" # base|ft|N; defaults to "ft" when WISE_FT_ENGRAM_ALPHA is empty
 WISE_FT_MIN_ENGRAM_RETENTION="${WISE_FT_MIN_ENGRAM_RETENTION:-0.80}"
 WISE_FT_EVAL_TOL="${WISE_FT_EVAL_TOL:-0.0}"
+WISE_FT_EVAL_LOOP_TOL="${WISE_FT_EVAL_LOOP_TOL:-}"      # empty = same as WISE_FT_EVAL_TOL
+# P1-4: when no explicit engram alpha is configured, default to keeping the
+# Engram tables verbatim from the fine-tuned checkpoint (--keep-engram-from ft).
+# Blindly averaging them at WISE_FT_ALPHA (0.3) can fail the exclusive-fact
+# retention gate; an explicit WISE_FT_ENGRAM_ALPHA or WISE_FT_KEEP_ENGRAM_FROM
+# always wins.
+if [[ -z "$WISE_FT_ENGRAM_ALPHA" ]]; then
+  WISE_FT_KEEP_ENGRAM_FROM="${WISE_FT_KEEP_ENGRAM_FROM:-ft}"
+fi
 # ----------------------------------------------------------------------------------
 
 SKIP_3A=0
@@ -164,10 +181,12 @@ if [[ "$EVAL_BETWEEN" == "1" ]]; then
   mkdir -p "$EVAL_MID_DIR"
   run "$PY" eval_reasoning.py --checkpoint "$S3A_CKPT" \
     --tasks "$EVAL_TASKS_REASONING" --limit "$EVAL_LIMIT" \
+    "${EVAL_REASONING_LOOP_ARGS[@]}" \
     --output "$EVAL_MID_DIR/reasoning.json" || \
     echo "[warn] eval_reasoning after 3a failed (continuing)"
   run "$PY" eval_mc.py --checkpoint "$S3A_CKPT" \
     --tasks "$EVAL_TASKS_MC" --limit "$EVAL_LIMIT" \
+    "${EVAL_MC_LOOP_ARGS[@]}" \
     --out-json "$EVAL_MID_DIR/mc.json" || \
     echo "[warn] eval_mc after 3a failed (continuing)"
 fi
@@ -200,10 +219,12 @@ if [[ "$EVAL_BETWEEN" == "1" && "$SKIP_3B" == "0" ]]; then
   mkdir -p "$EVAL_FINAL_DIR"
   run "$PY" eval_reasoning.py --checkpoint "$SFT_B_DIR/ckpt_final.pt" \
     --tasks "$EVAL_TASKS_REASONING" --limit "$EVAL_LIMIT" \
+    "${EVAL_REASONING_LOOP_ARGS[@]}" \
     --output "$EVAL_FINAL_DIR/reasoning.json" || \
     echo "[warn] eval_reasoning after 3b failed"
   run "$PY" eval_mc.py --checkpoint "$SFT_B_DIR/ckpt_final.pt" \
     --tasks "$EVAL_TASKS_MC" --limit "$EVAL_LIMIT" \
+    "${EVAL_MC_LOOP_ARGS[@]}" \
     --out-json "$EVAL_FINAL_DIR/mc.json" || \
     echo "[warn] eval_mc after 3b failed"
 fi
@@ -277,10 +298,12 @@ if [[ "$ENABLE_RFT" == "1" ]]; then
     mkdir -p "$EVAL_3C_DIR"
     run "$PY" eval_reasoning.py --checkpoint "$SFT_C_DIR/ckpt_final.pt" \
       --tasks "$EVAL_TASKS_REASONING" --limit "$EVAL_LIMIT" \
+      "${EVAL_REASONING_LOOP_ARGS[@]}" \
       --output "$EVAL_3C_DIR/reasoning.json" || \
       echo "[warn] eval_reasoning after 3c failed"
     run "$PY" eval_mc.py --checkpoint "$SFT_C_DIR/ckpt_final.pt" \
       --tasks "$EVAL_TASKS_MC" --limit "$EVAL_LIMIT" \
+      "${EVAL_MC_LOOP_ARGS[@]}" \
       --out-json "$EVAL_3C_DIR/mc.json" || \
       echo "[warn] eval_mc after 3c failed"
   fi
@@ -313,6 +336,10 @@ if [[ "$ENABLE_WISE_FT" == "1" ]]; then
   )
   [[ -n "$WISE_FT_ENGRAM_ALPHA" ]] && MERGE_ARGS+=(--engram-alpha "$WISE_FT_ENGRAM_ALPHA")
   [[ -n "$WISE_FT_KEEP_ENGRAM_FROM" ]] && MERGE_ARGS+=(--keep-engram-from "$WISE_FT_KEEP_ENGRAM_FROM")
+  # Eval-gate args: headline tolerance plus the optional r=4->r=8 monotonicity
+  # tolerance (P1-4; empty WISE_FT_EVAL_LOOP_TOL = same as WISE_FT_EVAL_TOL).
+  GATE_ARGS=(--eval-tol "$WISE_FT_EVAL_TOL")
+  [[ -n "$WISE_FT_EVAL_LOOP_TOL" ]] && GATE_ARGS+=(--eval-loop-tol "$WISE_FT_EVAL_LOOP_TOL")
 
   # Reuse the baseline evals the pipeline already produced for FINAL_STAGE_CKPT
   # (avoids running them twice when EVAL_BETWEEN=1).
@@ -337,28 +364,32 @@ if [[ "$ENABLE_WISE_FT" == "1" ]]; then
     run "$PY" scripts/merge_wise_ft.py "${MERGE_ARGS[@]}"
     run "$PY" eval_reasoning.py --checkpoint "$MERGE_DIR/ckpt_wise.pt" \
       --tasks "$EVAL_TASKS_REASONING" --limit "$EVAL_LIMIT" \
+      "${EVAL_REASONING_LOOP_ARGS[@]}" \
       --output "$CAND_EVAL_DIR/reasoning.json"
     run "$PY" eval_mc.py --checkpoint "$MERGE_DIR/ckpt_wise.pt" \
       --tasks "$EVAL_TASKS_MC" --limit "$EVAL_LIMIT" \
+      "${EVAL_MC_LOOP_ARGS[@]}" \
       --out-json "$CAND_EVAL_DIR/mc.json"
     if [[ -n "$BASELINE_REUSE_DIR" ]]; then
       echo "+ reuse baseline evals from $BASELINE_REUSE_DIR"
     else
       run "$PY" eval_reasoning.py --checkpoint "$FINAL_STAGE_CKPT" \
         --tasks "$EVAL_TASKS_REASONING" --limit "$EVAL_LIMIT" \
+        "${EVAL_REASONING_LOOP_ARGS[@]}" \
         --output "$BASE_EVAL_DIR/reasoning.json"
       run "$PY" eval_mc.py --checkpoint "$FINAL_STAGE_CKPT" \
         --tasks "$EVAL_TASKS_MC" --limit "$EVAL_LIMIT" \
+        "${EVAL_MC_LOOP_ARGS[@]}" \
         --out-json "$BASE_EVAL_DIR/mc.json"
     fi
     run "$PY" scripts/merge_wise_ft.py --eval-gate \
       --candidate-eval-json "$CAND_EVAL_DIR/reasoning.json" \
       --baseline-eval-json "${BASELINE_REUSE_DIR:-$BASE_EVAL_DIR}/reasoning.json" \
-      --eval-tol "$WISE_FT_EVAL_TOL"
+      "${GATE_ARGS[@]}"
     run "$PY" scripts/merge_wise_ft.py --eval-gate \
       --candidate-eval-json "$CAND_EVAL_DIR/mc.json" \
       --baseline-eval-json "${BASELINE_REUSE_DIR:-$BASE_EVAL_DIR}/mc.json" \
-      --eval-tol "$WISE_FT_EVAL_TOL"
+      "${GATE_ARGS[@]}"
     echo "[wise-ft] dry-run: would promote $MERGE_DIR/ckpt_wise.pt -> $WORK_ROOT/ckpt_best.pt only if the retention gate and both eval gates pass; otherwise fall back to $FINAL_STAGE_CKPT"
   elif [[ ! -f "$S3A_CKPT" || ! -f "$FINAL_STAGE_CKPT" ]]; then
     echo "[wise-ft] SKIP: base ($S3A_CKPT) or final stage ckpt ($FINAL_STAGE_CKPT) missing; no merge attempted"
@@ -376,12 +407,14 @@ if [[ "$ENABLE_WISE_FT" == "1" ]]; then
       gate_ok=1
       if ! run "$PY" eval_reasoning.py --checkpoint "$MERGE_DIR/ckpt_wise.pt" \
         --tasks "$EVAL_TASKS_REASONING" --limit "$EVAL_LIMIT" \
+        "${EVAL_REASONING_LOOP_ARGS[@]}" \
         --output "$CAND_EVAL_DIR/reasoning.json"; then
         echo "[wise-ft] REJECT: candidate reasoning eval command failed"
         gate_ok=0
       fi
       if ! run "$PY" eval_mc.py --checkpoint "$MERGE_DIR/ckpt_wise.pt" \
         --tasks "$EVAL_TASKS_MC" --limit "$EVAL_LIMIT" \
+        "${EVAL_MC_LOOP_ARGS[@]}" \
         --out-json "$CAND_EVAL_DIR/mc.json"; then
         echo "[wise-ft] REJECT: candidate mc eval command failed"
         gate_ok=0
@@ -392,12 +425,14 @@ if [[ "$ENABLE_WISE_FT" == "1" ]]; then
       else
         if ! run "$PY" eval_reasoning.py --checkpoint "$FINAL_STAGE_CKPT" \
           --tasks "$EVAL_TASKS_REASONING" --limit "$EVAL_LIMIT" \
+          "${EVAL_REASONING_LOOP_ARGS[@]}" \
           --output "$BASE_EVAL_DIR/reasoning.json"; then
           echo "[wise-ft] REJECT: baseline reasoning eval command failed"
           gate_ok=0
         fi
         if ! run "$PY" eval_mc.py --checkpoint "$FINAL_STAGE_CKPT" \
           --tasks "$EVAL_TASKS_MC" --limit "$EVAL_LIMIT" \
+          "${EVAL_MC_LOOP_ARGS[@]}" \
           --out-json "$BASE_EVAL_DIR/mc.json"; then
           echo "[wise-ft] REJECT: baseline mc eval command failed"
           gate_ok=0
@@ -409,7 +444,7 @@ if [[ "$ENABLE_WISE_FT" == "1" ]]; then
             if ! run "$PY" scripts/merge_wise_ft.py --eval-gate \
               --candidate-eval-json "$CAND_EVAL_DIR/$eval_kind.json" \
               --baseline-eval-json "$BASE_EVAL_DIR/$eval_kind.json" \
-              --eval-tol "$WISE_FT_EVAL_TOL"; then
+              "${GATE_ARGS[@]}"; then
               gate_ok=0
             fi
           else
