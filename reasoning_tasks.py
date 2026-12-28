@@ -1294,6 +1294,62 @@ def generate_verifiable_example(
 
 _OPEN_THINK_RE = re.compile(r"<think>", re.IGNORECASE)
 _CLOSE_THINK_RE = re.compile(r"</think>", re.IGNORECASE)
+
+# P1 reward-DoS guard: `Decimal("1e999999")` is finite, so eval_reasoning.normalize_number
+# proceeds to `str(int(val))`, which raises ValueError (int_max_str_digits) or OOMs while
+# materializing the integer. Numeric inputs beyond these bounds are rejected as "no number".
+_MAX_SAFE_NUMERIC_CHARS = 64
+_MAX_SAFE_SCI_EXPONENT = 16
+_SCIENTIFIC_NOTATION_RE = re.compile(r"[eE][-+]?\d+")
+_NUMERIC_CHARS_RE = re.compile(r"^[\s\d.,+$€£%()\[\]{}\"'-]+$")
+
+
+def is_safe_numeric_input(raw: Any) -> bool:
+    """True when `raw` is small enough to normalize without DoS/crash risk.
+
+    Rejects scientific notation with huge exponents (e.g. `1e999999`) and over-long
+    numeric-looking strings (>64 chars of digits/punctuation). Long prose is left alone
+    (Decimal rejects it harmlessly with InvalidOperation).
+    """
+    s = str(raw).strip()
+    if not s:
+        return False
+    m = _SCIENTIFIC_NOTATION_RE.search(s)
+    if m is not None:
+        try:
+            exponent = int(m.group(0)[1:])
+        except ValueError:
+            return False
+        if abs(exponent) > _MAX_SAFE_SCI_EXPONENT:
+            return False
+    if len(s) > _MAX_SAFE_NUMERIC_CHARS and _NUMERIC_CHARS_RE.match(s):
+        return False
+    return True
+
+
+def safe_normalize_number(raw: Any) -> Optional[str]:
+    """`normalize_number` guarded against degenerate huge/scientific inputs.
+
+    Returns None (treated as "no numeric answer") instead of raising ValueError or
+    OOMing on inputs like `1e999999` or 10k-digit strings.
+    """
+    if raw is None:
+        return None
+    s = str(raw).strip()
+    if not is_safe_numeric_input(s):
+        return None
+    try:
+        return normalize_number(s)
+    except Exception:
+        return None
+
+
+def _post_think_tail_words(text: str) -> int:
+    """Word count after the last `</think>` (the CoT length-penalty bypass region)."""
+    closes = list(_CLOSE_THINK_RE.finditer(text or ""))
+    if not closes:
+        return 0
+    return len(text[closes[-1].end() :].split())
 _FINAL_HASH_NUM_RE = re.compile(r"####\s*[^\n]+")
 
 
@@ -1404,7 +1460,9 @@ def analyze_think_format(eval_task: str, response: str) -> tuple[bool, bool, str
 
     if eval_task in ("gsm8k", "svamp"):
         hash_matches = re.findall(r"####\s*([^\n]+)", tail)
-        fmt_ok = bool(hash_matches) and (normalize_number(hash_matches[-1].strip()) is not None)
+        fmt_ok = bool(hash_matches) and (
+            safe_normalize_number(hash_matches[-1].strip()) is not None
+        )
     elif eval_task == "bbh_bool":
         fmt_ok = tail.splitlines()[-1].strip().rstrip(".") in ("True", "False")
     elif eval_task == "bbh_nav":
@@ -1729,6 +1787,7 @@ def score_grpo_response(
     max_length_penalty: float = 0.15,
     loop_penalty_value: float = -0.5,
     max_partial_credit: float = 0.0,
+    max_post_think_tail_words: int = 32,
 ) -> RewardBreakdown:
     """Compute programmatic GRPO reward with format, adaptive-length, partial-credit, and anti-loop shaping.
 
@@ -1741,9 +1800,15 @@ def score_grpo_response(
       - Adaptive-length shaping: on *correct* answers whose `<think>` length exceeds
         `soft_think_tokens` (default 200), apply a smooth linear penalty up to `max_length_penalty`
         at `max_think_tokens` (1024).
+      - Post-`</think>` CoT bypass guard: reasoning hidden after `</think>` beyond
+        `max_post_think_tail_words` (default 32) forfeits the format bonus and the excess
+        tail words count toward the length penalty, so the policy cannot dodge length
+        shaping by moving CoT out of the `<think>` block.
       - Anti-loop / anti-truncation guard: repetitive n-gram looping or an unclosed/truncated
         `<think>` block immediately returns `loop_penalty_value` with zero correctness/format/
         partial-credit reward.
+      - Degenerate numeric inputs (e.g. `#### 1e999999`) never raise: extraction and
+        correctness fall back to no-answer instead of crashing the run.
     """
     fmt_ok, unclosed_think, think_inner = analyze_think_format(eval_task, response)
     loop_detected = detect_repetition_loop(response)
@@ -1759,8 +1824,13 @@ def score_grpo_response(
         else len(re.findall(r"\S+", think_inner))
     )
 
-    pred = extract_answer(eval_task, response, options or {})
-    correct = is_correct(eval_task, pred, target)
+    try:
+        pred = extract_answer(eval_task, response, options or {})
+        correct = is_correct(eval_task, pred, target)
+    except Exception:
+        # Degenerate input (huge exponents, unknown task, ...) must never crash scoring.
+        pred = None
+        correct = False
 
     if unclosed_think or loop_detected:
         return RewardBreakdown(
@@ -1780,7 +1850,12 @@ def score_grpo_response(
         )
 
     correct_r = 1.0 if correct else 0.0
-    fmt_r = float(format_bonus) if fmt_ok else 0.0
+    # P1 length-penalty bypass: CoT placed after </think> used to keep the full format
+    # bonus with zero length penalty. Deny the format bonus when the post-</think> tail
+    # exceeds the cap and count the excess tail words toward the length penalty.
+    tail_words = _post_think_tail_words(response)
+    tail_excess_words = max(0, tail_words - int(max_post_think_tail_words))
+    fmt_r = float(format_bonus) if (fmt_ok and tail_excess_words == 0) else 0.0
 
     partial_r = 0.0
     if (
@@ -1799,9 +1874,10 @@ def score_grpo_response(
         )
 
     len_pen = 0.0
-    if correct and est_think_toks > soft_think_tokens and max_length_penalty > 0.0:
+    len_basis_toks = est_think_toks + tail_excess_words
+    if correct and len_basis_toks > soft_think_tokens and max_length_penalty > 0.0:
         span = max(1, max_think_tokens - soft_think_tokens)
-        frac = min(1.0, (est_think_toks - soft_think_tokens) / float(span))
+        frac = min(1.0, (len_basis_toks - soft_think_tokens) / float(span))
         len_pen = float(max_length_penalty) * frac
 
     total = correct_r + fmt_r + partial_r - len_pen

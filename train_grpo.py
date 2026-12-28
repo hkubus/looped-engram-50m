@@ -52,7 +52,6 @@ from eval_reasoning import (
     _format_chatml_prompt,
     extract_numeric_answer,
     format_task_prompt,
-    normalize_number,
 )
 from model import (
     LoopedKVCache,
@@ -70,6 +69,8 @@ from reasoning_tasks import (
     analyze_think_format,
     curriculum_tier_weights,
     generate_verifiable_example,
+    is_safe_numeric_input,
+    safe_normalize_number,
     score_grpo_response,
 )
 from tokenizer_utils import load_qwen_tokenizer
@@ -160,7 +161,16 @@ class VerifiablePromptPool:
                     continue
                 eval_task = str(rec.get("eval_task", rec.get("task", "gsm8k"))).strip()
                 if eval_task in ("gsm8k", "svamp"):
-                    norm = normalize_number(raw_target) or extract_numeric_answer(raw_target)
+                    # P1 reward-DoS: reject degenerate numeric targets (e.g. '1e999999')
+                    # cleanly instead of crashing in normalize_number at load time.
+                    if not is_safe_numeric_input(raw_target):
+                        continue
+                    norm = safe_normalize_number(raw_target)
+                    if norm is None:
+                        try:
+                            norm = extract_numeric_answer(raw_target)
+                        except Exception:
+                            norm = None
                     if norm is None:
                         continue
                     target = norm
@@ -959,6 +969,30 @@ def compute_grpo_token_loss(
     return total_loss, mean_kl, clip_frac
 
 
+def _penalty_reward_breakdown(penalty: Optional[float]) -> RewardBreakdown:
+    """Safe RewardBreakdown for a rollout whose scoring raised an exception.
+
+    Uses the loop-penalty value (default -0.6) so a degenerate rollout is penalized
+    instead of crashing the run; flagged loop_detected so it stays visible in stats
+    without triggering overlong masking exclusion.
+    """
+    total = float(penalty) if penalty is not None else -0.6
+    return RewardBreakdown(
+        total=total,
+        correct=False,
+        correct_reward=0.0,
+        format_ok=False,
+        format_reward=0.0,
+        length_penalty=0.0,
+        loop_detected=True,
+        unclosed_think=False,
+        loop_penalty=total,
+        pred=None,
+        think_tokens=0,
+        total_tokens=0,
+    )
+
+
 def is_overlong_rollout(
     comp_ids: list[int],
     rb: RewardBreakdown,
@@ -999,6 +1033,7 @@ def collect_dynamic_rollout_groups(
     mask_overlong: bool = False,
     max_new_tokens: Optional[int] = None,
     stop_ids: Optional[set[int]] = None,
+    score_error_penalty: Optional[float] = None,
 ) -> dict[str, Any]:
     """DAPO dynamic sampling: resample prompts for zero-reward-variance groups.
 
@@ -1055,7 +1090,18 @@ def collect_dynamic_rollout_groups(
             # rollout (accepted + discarded + overlong-excluded).
             scored_rbs: list[RewardBreakdown] = []
             for comp_ids in comps:
-                rb = score_fn(pr, comp_ids)
+                try:
+                    rb = score_fn(pr, comp_ids)
+                except Exception as exc:
+                    # P1 reward-DoS: a degenerate rollout (e.g. ending in '#### 1e999999')
+                    # must never crash the GRPO run; assign the safe penalty score.
+                    warnings.warn(
+                        f"[grpo] score_fn raised {type(exc).__name__} ({exc}); "
+                        f"assigning penalty reward {score_error_penalty}",
+                        RuntimeWarning,
+                        stacklevel=2,
+                    )
+                    rb = _penalty_reward_breakdown(score_error_penalty)
                 scored_rbs.append(rb)
                 n_generated += 1
                 n_generated_correct += int(rb.correct)
@@ -1348,22 +1394,32 @@ def evaluate_grpo_policy(
         comp_ids = comps[0]
         text = tokenizer.decode(comp_ids, skip_special_tokens=False)
         think_toks = _count_think_bpe_tokens(tokenizer, text)
-        rb = score_grpo_response(
-            pr.eval_task,
-            text,
-            pr.target,
-            options=pr.options,
-            prompt=pr.prompt,
-            tier=pr.tier,
-            response_token_count=len(comp_ids),
-            think_token_count=think_toks,
-            format_bonus=format_bonus,
-            soft_think_tokens=soft_think_tokens,
-            max_think_tokens=max_think_tokens,
-            max_length_penalty=max_length_penalty,
-            loop_penalty_value=loop_penalty_value,
-            max_partial_credit=max_partial_credit,
-        )
+        try:
+            rb = score_grpo_response(
+                pr.eval_task,
+                text,
+                pr.target,
+                options=pr.options,
+                prompt=pr.prompt,
+                tier=pr.tier,
+                response_token_count=len(comp_ids),
+                think_token_count=think_toks,
+                format_bonus=format_bonus,
+                soft_think_tokens=soft_think_tokens,
+                max_think_tokens=max_think_tokens,
+                max_length_penalty=max_length_penalty,
+                loop_penalty_value=loop_penalty_value,
+                max_partial_credit=max_partial_credit,
+            )
+        except Exception as exc:
+            # P1 reward-DoS: degenerate eval rollouts must not crash the run either.
+            warnings.warn(
+                f"[grpo-eval] scoring raised {type(exc).__name__} ({exc}); "
+                f"assigning penalty reward {loop_penalty_value}",
+                RuntimeWarning,
+                stacklevel=2,
+            )
+            rb = _penalty_reward_breakdown(loop_penalty_value)
         n_correct += int(rb.correct)
         n_fmt += int(rb.format_ok)
         n_loop += int(rb.loop_detected)
@@ -2132,6 +2188,7 @@ def train_grpo(
             mask_overlong=mask_overlong,
             max_new_tokens=args.max_new_tokens,
             stop_ids=rollout_stop_ids,
+            score_error_penalty=args.loop_penalty,
         )
         effective_groups_list = dyn["effective_groups"]
         effective_old_lps = dyn.get("effective_group_old_logprobs")

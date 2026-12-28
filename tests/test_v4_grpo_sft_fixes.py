@@ -834,3 +834,133 @@ def test_p1_11_think_budget_defaults_to_512():
     ):
         sig = inspect.signature(fn)
         assert sig.parameters["max_think_tokens"].default == 512, fn.__name__
+
+
+# ---------------------------------------------------------------------------
+# P1 reward-DoS guard (sft-rl-20 addendum #44): degenerate numerics never crash
+# ---------------------------------------------------------------------------
+
+
+def test_p1_reward_dos_huge_exponent_never_crashes():
+    from eval_reasoning import normalize_number as _raw_normalize_number
+
+    # hazard documentation: the unguarded path really does raise on '#### 1e999999'
+    with pytest.raises(ValueError):
+        _raw_normalize_number("1e999999")
+
+    # the guard rejects dangerous inputs cleanly and keeps normal ones working
+    assert rt.safe_normalize_number("1e999999") is None
+    assert rt.safe_normalize_number("1e999999999999") is None
+    assert rt.safe_normalize_number("1e-999999") is None
+    assert rt.safe_normalize_number("9" * 100) is None
+    assert rt.safe_normalize_number("") is None
+    assert rt.safe_normalize_number(None) is None
+    assert rt.safe_normalize_number("42") == "42"
+    assert rt.safe_normalize_number("1,000") == "1000"
+    assert rt.safe_normalize_number("3.14") == "3.14"
+    assert rt.safe_normalize_number("1e3") == "1000"  # small exponents stay allowed
+    assert rt.is_safe_numeric_input("1e999999") is False
+    assert rt.is_safe_numeric_input("42") is True
+
+    # analyze_think_format must not raise on a '#### 1e999999' rollout tail
+    fmt_ok, unclosed, _ = rt.analyze_think_format(
+        "gsm8k", "<think>\n2+2=4\n</think>\n#### 1e999999"
+    )
+    assert fmt_ok is False and unclosed is False
+
+    # score_grpo_response must not raise either (unknown tasks included)
+    rb = rt.score_grpo_response(
+        "gsm8k",
+        "<think>\n2+2=4\n</think>\n#### 1e999999",
+        "4",
+        response_token_count=10,
+        think_token_count=5,
+    )
+    assert rb.correct is False and rb.total == 0.0
+    rb_unknown = rt.score_grpo_response("mc", "<think>\nx\n</think>\nParis", "Paris")
+    assert rb_unknown.correct is False
+
+
+def test_p1_reward_dos_score_fn_exception_becomes_penalty():
+    pool = train_grpo.VerifiablePromptPool(families=("arithmetic",), seed=17)
+
+    def gen_fn(prompts):
+        return [[2, 20, 3] for _ in prompts], [[[4, 30, 3], [4, 31, 3]] for _ in prompts]
+
+    def score_fn(pr, comp_ids):
+        if comp_ids == [4, 30, 3]:
+            raise ValueError("Exceeds the limit (4300 digits) for integer string conversion")
+        return _make_rb(0.15)
+
+    with pytest.warns(RuntimeWarning, match="score_fn raised"):
+        res = train_grpo.collect_dynamic_rollout_groups(
+            pool,
+            n_slots=1,
+            max_resample_attempts=0,
+            step_frac=0.0,
+            generate_fn=gen_fn,
+            score_fn=score_fn,
+            score_error_penalty=-0.6,
+        )
+    # the crashed rollout got the safe penalty score and the group still trained
+    assert len(res["effective_groups"]) == 1
+    _, _, _, _, rewards = res["effective_groups"][0]
+    assert rewards == [-0.6, 0.15]
+    assert res["n_generated"] == 2
+    assert res["n_generated_correct"] == 0
+
+
+def test_p1_reward_dos_jsonl_target_rejected_cleanly(tmp_path: Path):
+    jsonl = tmp_path / "prompts.jsonl"
+    rows = [
+        {"question": "degenerate target", "target": "1e999999", "eval_task": "gsm8k"},
+        {"question": "huge digit target", "target": "9" * 100, "eval_task": "gsm8k"},
+        {"question": "normal target", "target": "42", "eval_task": "gsm8k"},
+    ]
+    jsonl.write_text("\n".join(json.dumps(r) for r in rows), encoding="utf-8")
+    pool = train_grpo.VerifiablePromptPool(
+        families=("arithmetic",), prompt_jsonl=str(jsonl), seed=3
+    )
+    assert len(pool.jsonl_prompts) == 1
+    assert pool.jsonl_prompts[0].target == "42"
+
+
+# ---------------------------------------------------------------------------
+# P1 length-penalty bypass (sft-rl-20 addendum #44): post-</think> CoT
+# ---------------------------------------------------------------------------
+
+
+def test_p1_length_penalty_post_think_cot_bypass():
+    clean = "<think>\n2+2=4\n</think>\n#### 4"
+    filler = " ".join(f"w{i}" for i in range(300))  # unique words: no loop detector hit
+    bypass = "<think>\n2+2=4\n</think>\n" + filler + "\n#### 4"
+    small_tail = "<think>\n2+2=4\n</think>\nso the answer is\n#### 4"
+    kw = dict(
+        response_token_count=400,
+        think_token_count=5,
+        soft_think_tokens=5,
+        max_think_tokens=100,
+        max_length_penalty=0.15,
+        format_bonus=0.15,
+    )
+    rb_clean = rt.score_grpo_response("gsm8k", clean, "4", **kw)
+    rb_bypass = rt.score_grpo_response("gsm8k", bypass, "4", **kw)
+    rb_small = rt.score_grpo_response("gsm8k", small_tail, "4", **kw)
+
+    # clean and small-tail responses are unaffected
+    assert rb_clean.correct and rb_clean.format_reward == 0.15 and rb_clean.length_penalty == 0.0
+    assert rb_small.correct and rb_small.format_reward == 0.15 and rb_small.length_penalty == 0.0
+
+    # the bypass loses the format bonus AND eats the length penalty
+    assert rb_bypass.correct is True
+    assert rb_bypass.format_reward == 0.0
+    assert rb_bypass.length_penalty > 0.0
+    assert rb_bypass.total < rb_clean.total
+
+    # default cap is 32 words; a 40-word tail already triggers the guard
+    tail40 = "<think>\n2+2=4\n</think>\n" + " ".join(f"t{i}" for i in range(40)) + "\n#### 4"
+    rb_40 = rt.score_grpo_response("gsm8k", tail40, "4", **kw)
+    assert rb_40.format_reward == 0.0
+    tail10 = "<think>\n2+2=4\n</think>\n" + " ".join(f"t{i}" for i in range(10)) + "\n#### 4"
+    rb_10 = rt.score_grpo_response("gsm8k", tail10, "4", **kw)
+    assert rb_10.format_reward == 0.15
