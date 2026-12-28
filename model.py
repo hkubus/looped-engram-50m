@@ -2833,6 +2833,13 @@ class LoopedTransformer(BaseFactorizedLM):
             and isinstance(aux_exit, torch.Tensor)
         )
         aux_hidden_selected: Optional[torch.Tensor] = None
+        # P1-3a: residual-stream partner of `aux_hidden_selected` (the pre-coda gate
+        # returns `(gate_out, base)`; both must be selected per-r like the main exit path).
+        aux_residual_selected: Optional[torch.Tensor] = None
+        # P1-3a/P1-3b: lower bound for supervised exits (v4 sets r_min_sup=1 so exit 0 is
+        # never supervised); enforced model-side because train_sft samples aux_exit in
+        # [0, R-2] without honoring it.
+        r_min_sup = max(0, int(getattr(self.cfg, "r_min_sup", 0)))
 
         core_inject_idx = self.cfg.engram_core_layer_idx
         max_trained = (
@@ -2988,19 +2995,38 @@ class LoopedTransformer(BaseFactorizedLM):
                     w_r = 1.0
                 elif use_tensor_aux:
                     h_state_r = h if residual is None else (h + residual)
+                    # P1-3a: apply the SAME engram_pre_coda gate + loop_idx as the main
+                    # exit path (see the `need_exit` block below) so the tensor-aux exit
+                    # supervises head(coda(gate_r(h_r))) exactly like inference-time
+                    # intermediate exits. The gate runs per loop r with a python-int
+                    # loop_idx (torch.compile-friendly: no tensor->int sync) and the
+                    # result is selected via torch.where exactly like h_state_r.
+                    if pre_coda_ple_v is not None and isinstance(
+                        getattr(self, "engram_pre_coda", None), EngramPLESite
+                    ):
+                        aux_gate_out_r, aux_gate_base_r = self.engram_pre_coda.forward_residual(
+                            h, residual, pre_coda_ple_v, loop_idx=r
+                        )
+                    else:
+                        aux_gate_out_r, aux_gate_base_r = h_state_r, None
                     if r == 0:
-                        aux_hidden_selected = h_state_r
+                        aux_hidden_selected = aux_gate_out_r
+                        aux_residual_selected = aux_gate_base_r
                     else:
                         assert aux_hidden_selected is not None
                         aux_hidden_selected = torch.where(
-                            aux_exit == r, h_state_r, aux_hidden_selected
+                            aux_exit == r, aux_gate_out_r, aux_hidden_selected
                         )
+                        if aux_gate_base_r is not None:
+                            aux_residual_selected = torch.where(
+                                aux_exit == r, aux_gate_base_r, aux_residual_selected
+                            )
                     want_loss = False
                     w_r = None
                 elif (
                     targets is not None
                     and not isinstance(aux_exit, torch.Tensor)
-                    and aux_exit >= 0
+                    and aux_exit >= r_min_sup
                     and r == aux_exit
                 ):
                     want_loss = True
@@ -3142,14 +3168,18 @@ class LoopedTransformer(BaseFactorizedLM):
             cache.advance(T)
 
         if use_tensor_aux and aux_hidden_selected is not None:
+            # P1-3a: the selected pair mirrors the main exit path: (gate_out, base) when
+            # the engram_pre_coda gate is active (v4), else (h_state, None) as before.
             if coda_free_inter:
-                h_exit_aux, res_exit_aux = aux_hidden_selected, None
+                h_exit_aux, res_exit_aux = aux_hidden_selected, aux_residual_selected
             else:
                 h_exit_aux, res_exit_aux = self._run_coda_residual(
-                    aux_hidden_selected, None, cos, sin
+                    aux_hidden_selected, aux_residual_selected, cos, sin
                 )
             h_emb_aux, q_emb_aux = self.project_emb_and_quad(h_exit_aux, res_exit_aux)
-            aux_valid_w = ((aux_exit >= 0) & (aux_exit < R - 1)).to(dtype=torch.float32) * 0.3
+            # P1-3b: enforce the cfg.r_min_sup lower bound on aux exits (v4: r_min_sup=1
+            # so exit 0 is never supervised), matching _get_exit_weights / train.py.
+            aux_valid_w = ((aux_exit >= r_min_sup) & (aux_exit < R - 1)).to(dtype=torch.float32) * 0.3
             pending_ce.insert(0, (aux_valid_w, h_emb_aux, q_emb_aux, False))
 
         # Pair pending exits to stream the 30.3 MiB vocab weight matrix ONCE per pair.

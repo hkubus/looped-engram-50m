@@ -144,15 +144,22 @@ def _word_shingles(norm_text: str, n: int = 8) -> set[str]:
 
 
 class ContaminationFilter:
-    """Exact + n-gram shingle + short-item contamination guard against eval test sets."""
+    """Exact + n-gram shingle + short-item contamination guard against eval test sets.
+
+    When `fail_closed=True`, an empty index (zero eval items loaded) makes
+    `is_contaminated` raise instead of silently returning False, so an explicitly
+    requested decontamination step cannot fail open to `num_eval_items == 0`.
+    """
 
     def __init__(
         self,
         ngram_size: int = 8,
         overlap_threshold: float = 0.75,
+        fail_closed: bool = False,
     ) -> None:
         self.ngram_size = max(3, int(ngram_size))
         self.overlap_threshold = float(overlap_threshold)
+        self.fail_closed = bool(fail_closed)
         self._exact_hashes: set[str] = set()
         self._shingle_to_docs: dict[str, list[int]] = {}
         self._doc_shingle_counts: list[int] = []
@@ -265,8 +272,19 @@ class ContaminationFilter:
         return False
 
     def is_contaminated(self, text: str) -> bool:
-        """Return True if `text` exactly matches or heavily overlaps any eval prompt."""
+        """Return True if `text` exactly matches or heavily overlaps any eval prompt.
+
+        Fails closed (raises ValueError) when `fail_closed=True` and the index is empty,
+        instead of silently treating every prompt as clean.
+        """
         if self.num_eval_items == 0:
+            if self.fail_closed:
+                raise ValueError(
+                    "ContaminationFilter index is empty (num_eval_items == 0) but "
+                    "fail_closed=True: the decontamination guard would silently pass "
+                    "every prompt. Load eval items first or construct the filter with "
+                    "fail_closed=False to explicitly disable the guard."
+                )
             return False
         stripped_norm = normalize_for_contamination(strip_task_prompt_wrapper(text))
         target_norm = stripped_norm or normalize_for_contamination(text)

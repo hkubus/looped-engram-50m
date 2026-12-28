@@ -1,0 +1,836 @@
+"""Regression tests for the v4 GRPO/SFT P0/P1 fixes (le50m-sft-rl-review swarm 2026-12-28).
+
+Covers:
+  P0-1   Quad-RBF logprob parity: cached rollout old_logp vs teacher-forced new_logp
+         at r=4 and r=8 on a real tiny use_quad_rbf_head=True v4 model with
+         quad_c_det=0.5, non-zero quad_c_det / q-projection gradients in a Stage-4
+         GRPO step, and a dropping-q mutant that must show a large discrepancy.
+  P1-2   stale-resume guard: --resume with an existing checkpoint plus a conflicting
+         --ckpt raises ValueError; re-passing the same --ckpt or omitting it works.
+  P1-10  DAPO zero-reward-variance-only filter (shaped-reward groups keep training),
+         overlong/unclosed rollout masking with recomputed denominators, messages-format
+         prompt rows, --rollout-micro-batch default 4.
+  P1-3a  v4 tensor-aux exit applies the engram_pre_coda gate with per-r loop_idx
+         (parity with the int aux / main exit path) and enforces the r_min_sup floor;
+         non-v4 models stay backward compatible.
+  P1-1/4/12  scripts/run_v4_post_stage1_5090.sh: stage3 final artifact precedence
+         (3c rft > wise-ft ckpt_best > 3b final), --kl-coef 0.01, eval loops 4 6 8,
+         crash-resume without --ckpt.
+  P1-6   decontam fail-closed (empty index raises instead of passing everything).
+  P1-11  unified 512 max think-token budget in prepare_sft_reasoning.py.
+"""
+
+from __future__ import annotations
+
+import inspect
+import json
+import subprocess
+from pathlib import Path
+
+import pytest
+import torch
+import torch.nn.functional as F
+
+import prepare_sft_reasoning as psr
+import reasoning_tasks as rt
+import train_grpo
+from config import get_preset_config, looped_engram_50m_v4
+from model import LoopedTransformer
+from reasoning_tasks import ContaminationFilter, RewardBreakdown
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+SHELL_SCRIPT = REPO_ROOT / "scripts" / "run_v4_post_stage1_5090.sh"
+
+
+# ---------------------------------------------------------------------------
+# helpers
+# ---------------------------------------------------------------------------
+
+
+class _TinyTokenizer:
+    """Deterministic round-trip tokenizer for offline GRPO CPU tests."""
+
+    def __init__(self, vocab_size: int = 256) -> None:
+        self.vocab_size = vocab_size
+        self.pad_token_id = 0
+        self.eos_token_id = 1
+        self._tok2id: dict[str, int] = {
+            "<|endoftext|>": 0,
+            "<eos>": 1,
+            "<|im_start|>": 2,
+            "<|im_end|>": 3,
+            "<think>": 4,
+            "</think>": 5,
+            "\n": 6,
+            "####": 7,
+        }
+
+    def convert_tokens_to_ids(self, tok: str) -> int:
+        return self._tok2id.get(tok, -1)
+
+    def encode(self, text: str, add_special_tokens: bool = False) -> list[int]:
+        ids: list[int] = []
+        for piece in text.split():
+            if piece in self._tok2id:
+                ids.append(self._tok2id[piece])
+            else:
+                h = sum((i + 1) * ord(ch) for i, ch in enumerate(piece))
+                ids.append(16 + (h % (self.vocab_size - 16)))
+        return ids or ([6] if "\n" in text else [])
+
+    def decode(self, ids: list[int], skip_special_tokens: bool = False) -> str:
+        return " ".join(str(i) for i in ids)
+
+
+def _tiny_v4_cfg(**overrides):
+    """Real v4 preset (Quad-RBF head + Engram v4 + r_min_sup=1), shrunk for CPU."""
+    base = dict(
+        vocab_size=256,
+        d_emb=32,
+        dim=64,
+        n_heads=4,
+        n_kv_heads=2,
+        d_ff=128,
+        n_prelude_layers=1,
+        n_core_layers=2,
+        n_coda_layers=1,
+        default_num_loops=4,
+        max_loops=8,
+        max_seq_len=128,
+        engram_2gram_primes=(101,),
+        engram_3gram_primes=(103,),
+        engram_dropout=0.0,
+        ce_chunk_size=16,
+    )
+    base.update(overrides)
+    return looped_engram_50m_v4(**base)
+
+
+def _tiny_v4_model(c_det: float = 0.5, seed: int = 0) -> LoopedTransformer:
+    torch.manual_seed(seed)
+    cfg = _tiny_v4_cfg()
+    model = LoopedTransformer(cfg)
+    assert model.use_quad_rbf_head and model.quad_c_det is not None
+    with torch.no_grad():
+        model.quad_c_det.fill_(c_det)
+    model.engram_table.dropout.p = 0.0
+    return model
+
+
+def _tiny_nonv4_cfg(**overrides):
+    base = dict(
+        vocab_size=256,
+        d_emb=16,
+        dim=32,
+        n_heads=4,
+        n_kv_heads=2,
+        d_ff=64,
+        max_seq_len=160,
+        n_prelude_layers=1,
+        n_core_layers=1,
+        n_coda_layers=1,
+        default_num_loops=2,
+        max_loops=4,
+        engram_d_head=4,
+        engram_2gram_primes=(53, 59),
+        engram_3gram_primes=(61, 67),
+        engram_core_layer_idx=0,
+        use_fused_ops=False,
+        engram_dropout=0.0,
+        ce_chunk_size=16,
+    )
+    base.update(overrides)
+    return get_preset_config("looped_engram_50m", **base)
+
+
+def _make_rb(total: float, *, correct: bool = False, unclosed: bool = False) -> RewardBreakdown:
+    return RewardBreakdown(
+        total=total,
+        correct=correct,
+        correct_reward=1.0 if correct else 0.0,
+        format_ok=True,
+        format_reward=0.15,
+        length_penalty=0.0,
+        loop_detected=False,
+        unclosed_think=unclosed,
+        loop_penalty=0.0,
+        pred=None,
+        think_tokens=10,
+        total_tokens=10,
+    )
+
+
+# ---------------------------------------------------------------------------
+# P0-1: Quad-RBF logprob parity
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("num_loops", [4, 8])
+def test_p0_1_cached_rollout_logp_matches_teacher_forced(num_loops: int):
+    """Cached KV-cache rollout old_logp must match full teacher-forced new_logp
+    per-token on a real quad v4 model (epoch-0 ratio == 1.0000 for all t >= 0)."""
+    model = _tiny_v4_model(c_det=0.5).eval()
+    tok = _TinyTokenizer()
+    prompt = [2, 20, 21, 22, 3]
+    gen = torch.Generator(device="cpu").manual_seed(123)
+    comps, old_lps = train_grpo.generate_rollouts_batch(
+        model,
+        tok,
+        [prompt, prompt],
+        max_new_tokens=12,
+        max_seq_len=64,
+        num_loops=num_loops,
+        temperature=0.8,
+        top_p=0.95,
+        device=torch.device("cpu"),
+        generator=gen,
+        return_logprobs=True,
+    )
+    assert any(len(c) > 0 for c in comps)
+    for comp, old_lp in zip(comps, old_lps):
+        if not comp:
+            continue
+        new_lp = train_grpo.compute_completion_logprobs(
+            model,
+            prompt,
+            comp,
+            num_loops=num_loops,
+            logprob_chunk_size=5,
+            temperature=0.8,
+        )
+        assert new_lp.shape == old_lp.shape
+        max_diff = (new_lp - old_lp.to(new_lp.device)).abs().max().item()
+        assert max_diff < 1e-4, f"r={num_loops} cached-vs-full logp parity broken: {max_diff}"
+        # epoch-0 importance ratio is 1.0000 for every token
+        ratio = torch.exp(new_lp - old_lp.to(new_lp.device))
+        assert (ratio - 1.0).abs().max().item() < 1e-3
+
+
+def test_p0_1_chunked_logp_matches_full_logits_path_quad():
+    """The chunked hidden-projection logp paths must equal the model's own
+    quad-inclusive full-logits path (single and batched variants)."""
+    model = _tiny_v4_model(c_det=0.5).eval()
+    prompt = [2, 20, 21, 22, 3]
+    comps = [[4, 30, 31, 5, 7, 33, 3], [4, 31, 5, 3]]
+    num_loops = 4
+    full_ids = prompt + comps[0]
+    x = torch.tensor(full_ids[:-1], dtype=torch.long).unsqueeze(0)
+    with torch.no_grad():
+        full_logits = model(x, num_loops=num_loops, return_logits=True).logits[0].float() / 0.8
+        p_len = len(prompt)
+        expected = torch.stack(
+            [
+                F.log_softmax(full_logits[p_len - 1 + i], dim=-1)[t]
+                for i, t in enumerate(comps[0])
+            ]
+        )
+        got_single = train_grpo.compute_completion_logprobs(
+            model, prompt, comps[0], num_loops=num_loops, logprob_chunk_size=3, temperature=0.8
+        )
+        got_batch = train_grpo.compute_completion_logprobs_batch(
+            model,
+            [prompt, prompt],
+            comps,
+            num_loops=num_loops,
+            logprob_chunk_size=3,
+            temperature=0.8,
+        )
+    torch.testing.assert_close(got_single, expected, atol=1e-5, rtol=1e-5)
+    torch.testing.assert_close(got_batch[0], expected, atol=1e-5, rtol=1e-5)
+    assert got_batch[1].shape == (len(comps[1]),)
+
+
+def test_p0_1_dropping_q_mutant_breaks_parity():
+    """Proves the parity test exercises the quad term: omitting q_emb must cause a
+    large per-token logp discrepancy at quad_c_det=0.5."""
+    model = _tiny_v4_model(c_det=0.5).eval()
+    prompt = [2, 20, 21, 22, 3]
+    comp = [4, 30, 31, 5, 7, 33, 3]
+    full_ids = prompt + comp
+    x = torch.tensor(full_ids[:-1], dtype=torch.long).unsqueeze(0)
+    p_len = len(prompt)
+    with torch.no_grad():
+        out = model(x, num_loops=4, return_logits=False, return_final_hidden=True)
+        assert out.final_quad_hidden is not None
+        h = out.final_hidden[0, p_len - 1 : p_len - 1 + len(comp)]
+        q = out.final_quad_hidden[0, p_len - 1 : p_len - 1 + len(comp)]
+        logits_with = model._project_logits_from_emb(h, q).float() / 0.8
+        logits_without = model._project_logits_from_emb(h, None).float() / 0.8
+        y = torch.tensor(comp)
+        lp_with = logits_with.gather(-1, y.unsqueeze(-1)).squeeze(-1) - torch.logsumexp(
+            logits_with, dim=-1
+        )
+        lp_without = logits_without.gather(-1, y.unsqueeze(-1)).squeeze(-1) - torch.logsumexp(
+            logits_without, dim=-1
+        )
+        fixed = train_grpo.compute_completion_logprobs(
+            model, prompt, comp, num_loops=4, logprob_chunk_size=3, temperature=0.8
+        )
+    mutant_diff = (lp_with - lp_without).abs().max().item()
+    fixed_diff = (fixed - lp_with).abs().max().item()
+    # the fixed path reproduces the quad-inclusive logps exactly...
+    assert fixed_diff < 1e-5
+    # ...while dropping q is off by orders of magnitude more than the 1e-4 parity bound
+    assert mutant_diff > 1e-3, f"mutant discrepancy too small to guard the quad term: {mutant_diff}"
+    assert mutant_diff > 100 * max(fixed_diff, 1e-12)
+
+
+def test_p0_1_quad_c_det_and_q_projection_receive_grads_in_grpo_step():
+    """A Stage-4 GRPO microbatch step must send non-zero gradient to quad_c_det and
+    to the q slice of the fused emb_proj_out_quad weight."""
+    model = _tiny_v4_model(c_det=0.5, seed=0)
+    model.train()
+    tok = _TinyTokenizer()
+    prompt = [2, 20, 21, 22, 3]
+    gen = torch.Generator(device="cpu").manual_seed(7)
+    comps, old_lps = train_grpo.generate_rollouts_batch(
+        model,
+        tok,
+        [prompt, prompt],
+        max_new_tokens=10,
+        max_seq_len=64,
+        num_loops=4,
+        temperature=0.8,
+        top_p=0.95,
+        device=torch.device("cpu"),
+        generator=gen,
+        return_logprobs=True,
+    )
+    cached = []
+    for i, (comp, lp) in enumerate(zip(comps, old_lps)):
+        assert len(comp) > 0
+        adv = 1.0 if i == 0 else -1.0
+        # small logp offset simulates a stale (epoch > 0) policy
+        cached.append((prompt, comp, adv, (lp + 0.05).detach(), None))
+    model.zero_grad(set_to_none=True)
+    train_grpo.accumulate_grpo_microbatch_grads(
+        model,
+        cached,
+        denom=float(len(cached)),
+        rollout_micro_batch=2,
+        num_loops=4,
+        device=torch.device("cpu"),
+        logprob_chunk_size=4,
+        clip_low=0.2,
+        clip_high=0.28,
+        kl_coef=0.0,
+        loss_norm="const_max_len",
+        max_new_tokens=10,
+        temperature=0.8,
+    )
+    assert model.quad_c_det.grad is not None
+    assert model.quad_c_det.grad.abs().item() > 0, "quad_c_det received zero GRPO gradient"
+    fused_w = model.emb_proj_out_quad.weight
+    assert fused_w.grad is not None
+    q_grad = fused_w.grad[model.cfg.d_emb :]
+    assert q_grad.abs().max().item() > 0, "q projection slice received zero GRPO gradient"
+
+
+# ---------------------------------------------------------------------------
+# P1-2: stale-resume guard
+# ---------------------------------------------------------------------------
+
+
+def _save_tiny_ckpt(path: Path, seed: int, perturb: float = 0.0) -> None:
+    torch.manual_seed(seed)
+    cfg = _tiny_nonv4_cfg()
+    model = LoopedTransformer(cfg)
+    if perturb:
+        with torch.no_grad():
+            for p in model.parameters():
+                p.add_(perturb)
+    torch.save(
+        {"config": cfg.to_dict(), "model_state_dict": model.state_dict(), "step": 0}, path
+    )
+
+
+def _grpo_base_args(out_dir: Path, max_steps: int) -> list[str]:
+    return [
+        "--out-dir", str(out_dir),
+        "--device", "cpu",
+        "--dtype", "fp32",
+        "--no-fused-ops",
+        "--max-steps", str(max_steps),
+        "--prompts-per-step", "1",
+        "--group-size", "2",
+        "--max-new-tokens", "6",
+        "--max-seq-len", "128",
+        "--kl-coef", "0.02",
+        "--log-every", "1",
+        "--eval-every", "0",
+        "--save-every", "1",
+        "--temperature", "1.0",
+    ]
+
+
+def test_p1_2_resume_conflicting_ckpt_raises_but_same_ckpt_resumes(tmp_path: Path):
+    tok = _TinyTokenizer()
+    ckpt_a = tmp_path / "A.pt"
+    ckpt_b = tmp_path / "B.pt"
+    _save_tiny_ckpt(ckpt_a, seed=1)
+    _save_tiny_ckpt(ckpt_b, seed=2, perturb=0.01)
+    out_dir = tmp_path / "grpo"
+
+    # initial run from A (kl_coef > 0 records ref_ckpt_path=A in every checkpoint)
+    args = train_grpo.parse_args(["--ckpt", str(ckpt_a)] + _grpo_base_args(out_dir, 1))
+    train_grpo.train_grpo(args, tokenizer=tok)
+    assert (out_dir / "ckpt_latest.pt").is_file()
+
+    # resume with a CONFLICTING --ckpt must raise a clear ValueError
+    with pytest.raises(ValueError, match="conflicts with --resume"):
+        bad = train_grpo.parse_args(
+            ["--ckpt", str(ckpt_b), "--resume", "auto"] + _grpo_base_args(out_dir, 2)
+        )
+        train_grpo.train_grpo(bad, tokenizer=tok)
+
+    # re-passing the SAME --ckpt is idempotent and must keep working
+    same = train_grpo.parse_args(
+        ["--ckpt", str(ckpt_a), "--resume", "auto"] + _grpo_base_args(out_dir, 2)
+    )
+    res = train_grpo.train_grpo(same, tokenizer=tok)
+    assert res["steps"] == 2
+
+    # omitting --ckpt on resume restores the KL ref anchor from checkpoint metadata
+    none_ckpt = train_grpo.parse_args(["--resume", "auto"] + _grpo_base_args(out_dir, 3))
+    res = train_grpo.train_grpo(none_ckpt, tokenizer=tok)
+    assert res["steps"] == 3
+
+
+# ---------------------------------------------------------------------------
+# P1-10: DAPO filter, overlong masking, messages rows, CLI defaults
+# ---------------------------------------------------------------------------
+
+
+def _collect_with_rewards(round_rewards: list[list[list[float]]], **kwargs):
+    """Drive collect_dynamic_rollout_groups with scripted per-round group rewards."""
+    pool = train_grpo.VerifiablePromptPool(families=("arithmetic",), seed=7)
+    call_idx = {"round": 0}
+    cursor: dict[int, list[float]] = {}
+
+    def gen_fn(prompts):
+        r_idx = call_idx["round"]
+        call_idx["round"] += 1
+        p_ids = [[2, 20, 21, 3] for _ in prompts]
+        comps = []
+        for s_i, pr in enumerate(prompts):
+            cursor[id(pr)] = list(round_rewards[r_idx][s_i])
+            comps.append([[4, 30, 5, 3] for _ in range(len(round_rewards[r_idx][s_i]))])
+        return p_ids, comps
+
+    def score_fn(pr, comp_ids):
+        r = cursor[id(pr)].pop(0)
+        return _make_rb(r, correct=(r >= 1.0))
+
+    res = train_grpo.collect_dynamic_rollout_groups(
+        pool,
+        n_slots=len(round_rewards[0]),
+        max_resample_attempts=kwargs.pop("max_resample_attempts", 0),
+        step_frac=0.0,
+        generate_fn=gen_fn,
+        score_fn=score_fn,
+        **kwargs,
+    )
+    return res
+
+
+def test_p1_10_dapo_filter_keeps_shaped_reward_groups():
+    """All-wrong groups with shaped-reward spread must train (old code discarded them);
+    only true zero-reward-variance groups are filtered."""
+    # slot 0: all wrong but shaped spread -> ACCEPTED now (was discarded pre-fix)
+    # slot 1: identical rewards -> zero variance -> discarded
+    res = _collect_with_rewards(
+        [[[0.15, 0.0, 0.15, -0.6], [0.15, 0.15, 0.15, 0.15]]]
+    )
+    assert len(res["effective_groups"]) == 1
+    assert res["zero_var_skipped"] == 1
+    assert res["n_correct"] == 0  # accepted group is all-wrong
+    # unfiltered accuracy covers ALL generated rollouts (accepted + discarded)
+    assert res["n_generated"] == 8
+    assert res["n_generated_correct"] == 0
+
+
+def test_p1_10_zero_variance_still_filtered_and_resampled():
+    res = _collect_with_rewards(
+        [
+            [[0.0, 0.0, 0.0, 0.0], [1.15, 0.15, 0.15, 0.15]],
+            [[0.15, 0.0, 0.15, -0.6]],
+        ],
+        max_resample_attempts=4,
+    )
+    assert len(res["effective_groups"]) == 2
+    assert res["zero_var_skipped"] == 1
+    assert res["n_generated"] == 12  # 8 + 4 rollouts over two rounds
+
+
+def test_is_overlong_rollout_unit():
+    rb_ok = _make_rb(0.15)
+    rb_unclosed = _make_rb(-0.6, unclosed=True)
+    stop = {3}
+    # unclosed think block is always overlong
+    assert train_grpo.is_overlong_rollout([4, 5], rb_unclosed, max_new_tokens=6, stop_ids=stop)
+    # hit the cap without a stop token -> truncated
+    assert train_grpo.is_overlong_rollout([4, 30, 5, 7, 31, 32], rb_ok, max_new_tokens=6, stop_ids=stop)
+    # hit the cap but finished with a stop token -> clean
+    assert not train_grpo.is_overlong_rollout([4, 30, 5, 7, 31, 3], rb_ok, max_new_tokens=6, stop_ids=stop)
+    # below the cap -> clean
+    assert not train_grpo.is_overlong_rollout([4, 30, 3], rb_ok, max_new_tokens=6, stop_ids=stop)
+    # no cap configured -> only unclosed counts
+    assert not train_grpo.is_overlong_rollout([4] * 99, rb_ok, max_new_tokens=None, stop_ids=stop)
+
+
+def test_p1_10_overlong_masking_excludes_from_group_stats():
+    pool = train_grpo.VerifiablePromptPool(families=("arithmetic",), seed=11)
+
+    def gen_fn(prompts):
+        p_ids = [[2, 20, 3] for _ in prompts]
+        # rollout 0: clean short; rollout 1: hit cap w/o stop; rollout 2: unclosed; rollout 3: clean
+        comps = [[[4, 30, 3], [4, 30, 5, 7, 31, 32], [4, 30, 5, 7, 31, 32], [4, 31, 3]] for _ in prompts]
+        return p_ids, comps
+
+    def score_fn(pr, comp_ids):
+        if comp_ids == [4, 30, 3]:
+            return _make_rb(1.15, correct=True)
+        if comp_ids == [4, 31, 3]:
+            return _make_rb(0.15, correct=False)
+        return _make_rb(-0.6, unclosed=True)
+
+    res = train_grpo.collect_dynamic_rollout_groups(
+        pool,
+        n_slots=1,
+        max_resample_attempts=0,
+        step_frac=0.0,
+        generate_fn=gen_fn,
+        score_fn=score_fn,
+        mask_overlong=True,
+        max_new_tokens=6,
+        stop_ids={3},
+    )
+    # both cap-hitting rollouts are unclosed here; the two clean ones are kept
+    assert res["overlong_excluded_rollouts"] == 2
+    assert len(res["effective_groups"]) == 1
+    _, _, kept_comps, kept_rbs, kept_rewards = res["effective_groups"][0]
+    assert kept_comps == [[4, 30, 3], [4, 31, 3]]
+    assert kept_rewards == [1.15, 0.15]
+    assert res["n_correct"] == 1  # stats recomputed over included rollouts only
+    assert res["n_generated"] == 4  # unfiltered count still covers all four
+
+
+def test_p1_10_overlong_all_excluded_edge_case():
+    pool = train_grpo.VerifiablePromptPool(families=("arithmetic",), seed=13)
+
+    def gen_fn(prompts):
+        return [[2, 20, 3] for _ in prompts], [[[4, 30, 5, 7, 31, 32]] * 4 for _ in prompts]
+
+    def score_fn(pr, comp_ids):
+        return _make_rb(-0.6, unclosed=True)
+
+    res = train_grpo.collect_dynamic_rollout_groups(
+        pool,
+        n_slots=1,
+        max_resample_attempts=2,
+        step_frac=0.0,
+        generate_fn=gen_fn,
+        score_fn=score_fn,
+        mask_overlong=True,
+        max_new_tokens=6,
+        stop_ids={3},
+    )
+    # every rollout excluded -> group discarded cleanly, no crash, no NaN stats
+    assert len(res["effective_groups"]) == 0
+    assert res["overlong_excluded_groups"] == 3  # 1 initial + 2 resamples
+    assert res["overlong_excluded_rollouts"] == 12
+    assert res["all_rewards"] == []
+    assert res["n_generated"] == 12
+
+
+def test_p1_10_messages_format_prompt_rows(tmp_path: Path):
+    jsonl = tmp_path / "prompts.jsonl"
+    rows = [
+        {
+            "messages": [
+                {"role": "system", "content": "You are helpful."},
+                {"role": "user", "content": "What is 2+2?"},
+                {"role": "assistant", "content": "<think>\\n2+2=4\\n</think>\\n#### 4"},
+            ],
+            "source": "stage3a_replay",
+        },
+        {
+            "messages": [{"role": "user", "content": "Capital of France?"}],
+            "target": "Paris",
+            "eval_task": "mc",
+            "options": {"A": "Paris", "B": "London", "C": "Berlin"},
+        },
+        {"messages": [{"role": "user", "content": "no target anywhere"}]},  # skipped
+        {"question": "flat row still works?", "target": "42", "eval_task": "gsm8k"},
+    ]
+    jsonl.write_text("\n".join(json.dumps(r) for r in rows), encoding="utf-8")
+    pool = train_grpo.VerifiablePromptPool(
+        families=("arithmetic",), prompt_jsonl=str(jsonl), seed=3
+    )
+    assert len(pool.jsonl_prompts) == 3
+    by_family = {p.family: p for p in pool.jsonl_prompts}
+    replay = by_family["stage3a_replay"]
+    assert replay.prompt.startswith("What is 2+2?")  # default eval_task gsm8k formats it
+    assert replay.target == "4"  # normalized from the assistant turn's #### 4
+    mc = next(p for p in pool.jsonl_prompts if p.eval_task == "mc")
+    assert mc.target == "Paris"
+    assert mc.prompt == "Capital of France?"  # unknown task falls back to the raw question
+    assert mc.options == {"A": "Paris", "B": "London", "C": "Berlin"}
+    flat = by_family["gsm8k"]  # flat row: family defaults to eval_task
+    assert flat.target == "42"
+    assert flat.prompt.startswith("flat row still works?")
+
+
+def test_p1_10_cli_defaults_microbatch_and_mask_overlong():
+    args = train_grpo.parse_args([])
+    assert args.rollout_micro_batch == 4  # bumped from 1 for throughput
+    assert args.mask_overlong is True
+    args = train_grpo.parse_args(["--rollout-micro-batch", "2", "--no-mask-overlong"])
+    assert args.rollout_micro_batch == 2  # explicit override preserved
+    assert args.mask_overlong is False
+
+
+# ---------------------------------------------------------------------------
+# P1-3a: v4 aux-exit pre-coda gate + r_min_sup floor
+# ---------------------------------------------------------------------------
+
+
+def _amplify_pre_coda_gate(model: LoopedTransformer) -> None:
+    """Open the engram_pre_coda gate wide so skipping it is loudly visible."""
+    with torch.no_grad():
+        model.engram_pre_coda.gate_proj.bias.fill_(4.0)
+        model.engram_pre_coda.out_proj.weight.mul_(20.0)
+
+
+def test_p1_3a_v4_tensor_aux_matches_int_aux_pre_coda_gate():
+    """The tensor-aux exit must supervise the same gated function as the main exit
+    path (int aux_exit): identical aux CE at every valid exit r."""
+    torch.manual_seed(0)
+    model = LoopedTransformer(_tiny_v4_cfg())
+    assert model.engram_pre_coda is not None  # v4 only
+    assert model.cfg.r_min_sup == 1
+    model.train()
+    model.engram_table.dropout.p = 0.0
+    _amplify_pre_coda_gate(model)
+    x = torch.randint(0, 256, (2, 10))
+    y = torch.randint(0, 256, (2, 10))
+    R = 4
+    for k in (1, 2):
+        o_int = model(x, targets=y, num_loops=R, deep_supervision="stochastic", aux_exit=k)
+        o_ten = model(
+            x,
+            targets=y,
+            num_loops=R,
+            deep_supervision="stochastic",
+            aux_exit=torch.tensor(k, dtype=torch.long),
+        )
+        # exit_losses[0] is the unweighted aux CE in both paths
+        assert len(o_int.exit_losses) == 2 and len(o_ten.exit_losses) == 2
+        aux_diff = abs(o_int.exit_losses[0].item() - o_ten.exit_losses[0].item())
+        assert aux_diff < 1e-6, f"aux exit r={k} pre-coda gate parity broken: {aux_diff}"
+        assert abs(o_int.loss.item() - o_ten.loss.item()) < 1e-5
+    # the gate actually matters: aux CE differs across r (per-r loop_idx gamma decay)
+    o1 = model(x, targets=y, num_loops=R, deep_supervision="stochastic", aux_exit=1)
+    o2 = model(x, targets=y, num_loops=R, deep_supervision="stochastic", aux_exit=2)
+    assert abs(o1.exit_losses[0].item() - o2.exit_losses[0].item()) > 1e-4
+
+
+def test_p1_3a_r_min_sup_floor_on_aux_exits():
+    """v4 (r_min_sup=1): aux_exit=0 must contribute zero loss in both int and tensor
+    paths. Non-v4 (r_min_sup=0): exit 0 stays supervised and paths stay consistent."""
+    torch.manual_seed(0)
+    v4 = LoopedTransformer(_tiny_v4_cfg())
+    v4.train()
+    v4.engram_table.dropout.p = 0.0
+    x = torch.randint(0, 256, (2, 10))
+    y = torch.randint(0, 256, (2, 10))
+    R = 4
+    o_none = v4(x, targets=y, num_loops=R, deep_supervision="stochastic", aux_exit=-1)
+    o_int0 = v4(x, targets=y, num_loops=R, deep_supervision="stochastic", aux_exit=0)
+    o_ten0 = v4(
+        x, targets=y, num_loops=R, deep_supervision="stochastic",
+        aux_exit=torch.tensor(0, dtype=torch.long),
+    )
+    assert abs(o_int0.loss.item() - o_none.loss.item()) < 1e-6, "int aux exit 0 supervised below r_min_sup"
+    assert abs(o_ten0.loss.item() - o_none.loss.item()) < 1e-6, "tensor aux exit 0 supervised below r_min_sup"
+    # a valid aux exit (r=2 >= r_min_sup) still contributes
+    o_int2 = v4(x, targets=y, num_loops=R, deep_supervision="stochastic", aux_exit=2)
+    assert abs(o_int2.loss.item() - o_none.loss.item()) > 1e-3
+
+    # non-v4 backward compatibility: r_min_sup=0 keeps exit 0 supervised, paths agree
+    torch.manual_seed(0)
+    nonv4 = LoopedTransformer(_tiny_nonv4_cfg(default_num_loops=4, max_loops=8))
+    assert nonv4.cfg.r_min_sup == 0
+    assert getattr(nonv4, "engram_pre_coda", None) is None
+    nonv4.train()
+    nonv4.engram_table.dropout.p = 0.0
+    n_none = nonv4(x, targets=y, num_loops=R, deep_supervision="stochastic", aux_exit=-1)
+    n_int0 = nonv4(x, targets=y, num_loops=R, deep_supervision="stochastic", aux_exit=0)
+    n_ten0 = nonv4(
+        x, targets=y, num_loops=R, deep_supervision="stochastic",
+        aux_exit=torch.tensor(0, dtype=torch.long),
+    )
+    assert abs(n_int0.loss.item() - n_ten0.loss.item()) < 1e-5
+    assert abs(n_int0.loss.item() - n_none.loss.item()) > 1e-3, "non-v4 exit 0 must stay supervised"
+
+
+# ---------------------------------------------------------------------------
+# P1-1 / P1-4 / P1-12: shell script handoff, KL coef, eval loops
+# ---------------------------------------------------------------------------
+
+
+def _run_shell_dry_run(work_root: Path, extra_env: dict[str, str] | None = None) -> str:
+    env = {"WORK_ROOT": str(work_root), "PATH": "/usr/bin:/bin:/usr/local/bin"}
+    import os
+
+    full_env = dict(os.environ)
+    full_env.update(env)
+    if extra_env:
+        full_env.update(extra_env)
+    proc = subprocess.run(
+        ["bash", str(SHELL_SCRIPT), "--dry-run", "--skip-stage2", "--skip-stage3"],
+        capture_output=True,
+        text=True,
+        cwd=REPO_ROOT,
+        env=full_env,
+        timeout=120,
+    )
+    return proc.stdout + proc.stderr
+
+
+def _grpo_cmd_line(output: str) -> str:
+    for line in output.splitlines():
+        if line.startswith("+") and "train_grpo.py" in line:
+            return line
+    raise AssertionError(f"no train_grpo.py command in output:\n{output[-2000:]}")
+
+
+def test_p1_1_shell_script_syntax_and_handoff_precedence(tmp_path: Path):
+    syntax = subprocess.run(
+        ["bash", "-n", str(SHELL_SCRIPT)], capture_output=True, text=True, timeout=60
+    )
+    assert syntax.returncode == 0, syntax.stderr
+
+    work = tmp_path / "v4post"
+    stage3 = work / "stage3"
+    (stage3 / "stage3b").mkdir(parents=True)
+    (stage3 / "stage3b" / "ckpt_final.pt").touch()
+
+    # only stage3b exists -> stage3b final
+    out = _run_shell_dry_run(work)
+    cmd = _grpo_cmd_line(out)
+    assert f"--ckpt {stage3}/stage3b/ckpt_final.pt" in cmd
+    assert "--kl-coef 0.01" in cmd  # P1-12: real KL anchor by default
+
+    # WiSE-FT promoted ckpt_best.pt outranks stage3b
+    (stage3 / "ckpt_best.pt").touch()
+    out = _run_shell_dry_run(work)
+    assert f"--ckpt {stage3}/ckpt_best.pt" in _grpo_cmd_line(out)
+
+    # stage3c RFT final outranks everything
+    (stage3 / "stage3c_rft").mkdir()
+    (stage3 / "stage3c_rft" / "ckpt_final.pt").touch()
+    out = _run_shell_dry_run(work)
+    assert f"--ckpt {stage3}/stage3c_rft/ckpt_final.pt" in _grpo_cmd_line(out)
+
+    # explicit env override wins over the precedence list
+    custom = work / "custom.pt"
+    custom.touch()
+    out = _run_shell_dry_run(work, {"STAGE3_FINAL_CKPT": str(custom), "GRPO_KL_COEF": "0.02"})
+    cmd = _grpo_cmd_line(out)
+    assert f"--ckpt {custom}" in cmd
+    assert "--kl-coef 0.02" in cmd
+
+
+def test_p1_1_shell_crash_resume_omits_ckpt(tmp_path: Path):
+    work = tmp_path / "v4post"
+    (work / "stage3" / "stage3b").mkdir(parents=True)
+    (work / "stage3" / "stage3b" / "ckpt_final.pt").touch()
+    grpo_dir = work / "stage4_grpo"
+    grpo_dir.mkdir()
+    (grpo_dir / "ckpt_latest.pt").touch()
+    out = _run_shell_dry_run(work)
+    cmd = _grpo_cmd_line(out)
+    assert "--ckpt" not in cmd, "crash-resume must not pass --ckpt (P1-2 guard)"
+    assert "--resume auto" in cmd
+    assert "crash-resume" in out
+
+
+def test_p1_4_eval_loops_cover_r4_r6_r8():
+    text = SHELL_SCRIPT.read_text(encoding="utf-8")
+    assert 'EVAL_LOOPS="${EVAL_LOOPS:-4 6 8}"' in text
+    assert "for r in $EVAL_LOOPS" in text
+    assert '--num-loops "$r"' in text
+
+
+# ---------------------------------------------------------------------------
+# P1-6: decontam fail-closed
+# ---------------------------------------------------------------------------
+
+
+def test_p1_6_fail_closed_filter_raises_on_empty_index():
+    # backward compatible default: empty index passes everything (opt-in guard)
+    open_filter = ContaminationFilter()
+    assert open_filter.is_contaminated("anything at all") is False
+    # fail-closed: empty index raises instead of silently disabling the guard
+    closed = ContaminationFilter(fail_closed=True)
+    with pytest.raises(ValueError, match="num_eval_items == 0"):
+        closed.is_contaminated("anything at all")
+    # once items are loaded the fail-closed filter works normally
+    closed.add_eval_text("what is 2+2?")
+    assert closed.is_contaminated("what is 2+2?") is True
+    assert closed.is_contaminated("a completely different question about weather") is False
+
+
+def test_p1_6_train_grpo_refuses_empty_eval_cache_dir(tmp_path: Path):
+    tok = _TinyTokenizer()
+    ckpt = tmp_path / "init.pt"
+    _save_tiny_ckpt(ckpt, seed=5)
+    empty_cache = tmp_path / "empty_eval_cache"
+    empty_cache.mkdir()
+    args = train_grpo.parse_args(
+        ["--ckpt", str(ckpt), "--eval-cache-dir", str(empty_cache)]
+        + _grpo_base_args(tmp_path / "grpo", 1)
+    )
+    with pytest.raises(ValueError, match="loaded 0 eval prompts"):
+        train_grpo.train_grpo(args, tokenizer=tok)
+
+
+def test_p1_6_fail_closed_filter_with_real_cache_dir(tmp_path: Path):
+    cache = tmp_path / "eval_cache"
+    cache.mkdir()
+    (cache / "gsm8k.json").write_text(
+        json.dumps([{"question": "natalia sold clips for 2 dollars each"}]), encoding="utf-8"
+    )
+    f = ContaminationFilter(fail_closed=True)
+    loaded = f.load_eval_cache_dir(cache)
+    assert loaded == 1
+    assert f.is_contaminated("natalia sold clips for 2 dollars each") is True
+    assert f.is_contaminated("unrelated arithmetic word problem") is False
+
+
+# ---------------------------------------------------------------------------
+# P1-11: unified 512 think-token budget
+# ---------------------------------------------------------------------------
+
+
+def test_p1_11_think_budget_defaults_to_512():
+    assert psr.SFT_PRESETS["default"]["max_think_tokens"] == 512
+    assert psr.SFT_PRESETS["math-100m"]["max_think_tokens"] == 512
+    # chat-40m was already below the budget and stays unchanged
+    assert psr.SFT_PRESETS["chat-40m"]["max_think_tokens"] == 384
+    args = psr.parse_args(["--out", str(Path("/tmp/x.jsonl"))])
+    assert args.max_think_tokens == 512
+    # CLI override preserved
+    args = psr.parse_args(["--out", "/tmp/x.jsonl", "--max-think-tokens", "768"])
+    assert args.max_think_tokens == 768
+    # row formatter defaults aligned
+    for fn in (
+        psr.format_gsm8k_row,
+        psr.format_metamath_row,
+        psr.format_orca_math_row,
+        psr.format_svamp_row,
+        psr.format_sciq_row,
+    ):
+        sig = inspect.signature(fn)
+        assert sig.parameters["max_think_tokens"].default == 512, fn.__name__

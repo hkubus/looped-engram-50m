@@ -76,12 +76,17 @@ S3B_MAX_TOKENS="${S3B_MAX_TOKENS:-80000000}"
 # Stage 4 GRPO
 GRPO_MAX_STEPS="${GRPO_MAX_STEPS:-150}"
 GRPO_MAX_THINK_TOKENS="${GRPO_MAX_THINK_TOKENS:-1024}"
+# P1-12: real KL anchor against the Stage 3 checkpoint so RL cannot drift on MC evals.
+GRPO_KL_COEF="${GRPO_KL_COEF:-0.01}"
+# P1-1: optional explicit override for the Stage 3 final artifact handed to Stage 4.
+STAGE3_FINAL_CKPT="${STAGE3_FINAL_CKPT:-}"
 
 # Evals
 EVAL_TASKS_MC="${EVAL_TASKS_MC:-hellaswag,piqa,arc_easy,arc_challenge,winogrande}"
 EVAL_TASKS_REASONING="${EVAL_TASKS_REASONING:-svamp,gsm8k,bbh_bool,bbh_nav,bbh_track3}"
 EVAL_LIMIT="${EVAL_LIMIT:-200}"
-EVAL_LOOPS="${EVAL_LOOPS:-4 8}"
+# P1-4: evaluate r=4, r=6 AND r=8 so r=4->r=8 monotonicity inversions are visible to gates.
+EVAL_LOOPS="${EVAL_LOOPS:-4 6 8}"
 
 # ----------------------------- arg parsing -----------------------------
 DRY_RUN=0
@@ -221,11 +226,12 @@ preflight() {
 
   # Stage 3 checkpoint check needed if running GRPO without SFT
   if [[ "$SKIP_STAGE3" == "1" ]] && [[ "$SKIP_STAGE4" == "0" ]]; then
-    local stage3_ckpt="$WORK_ROOT/stage3/stage3b/ckpt_final.pt"
+    local stage3_ckpt
+    stage3_ckpt="$(resolve_stage3_final_ckpt)" || true
     if [[ ! -f "$stage3_ckpt" ]]; then
-      die "Stage 3 SFT checkpoint not found at $stage3_ckpt -- needed for GRPO. Run with --stages sft first or download from CT131."
+      die "Stage 3 final checkpoint not found at $stage3_ckpt -- needed for GRPO. Run with --stages sft first or download from CT131."
     fi
-    log "Stage 3 SFT checkpoint found: $stage3_ckpt"
+    log "Stage 3 final checkpoint found: $stage3_ckpt"
   fi
 
   # Ensure WORK_ROOT exists before checking disk space
@@ -568,33 +574,84 @@ run_stage3_sft() {
   fi
 }
 
+# ----------------------------- stage 3 final artifact resolution -----------------------------
+# P1-1: post-Stage-3 evals and Stage 4 GRPO must consume the REAL Stage 3 final artifact
+# instead of hardcoding stage3b/ckpt_final.pt. Precedence (highest first):
+#   1. stage3c RFT final   ($WORK_ROOT/stage3/stage3c_rft/ckpt_final.pt) if RFT ran
+#   2. WiSE-FT promoted     ($WORK_ROOT/stage3/ckpt_best.pt or stage3b/ckpt_best.pt)
+#   3. stage3b final        ($WORK_ROOT/stage3/stage3b/ckpt_final.pt)
+# STAGE3_FINAL_CKPT env overrides everything. Prints the resolved path on stdout.
+resolve_stage3_final_ckpt() {
+  if [[ -n "$STAGE3_FINAL_CKPT" ]]; then
+    echo "$STAGE3_FINAL_CKPT"
+    return 0
+  fi
+  local candidates=(
+    "$WORK_ROOT/stage3/stage3c_rft/ckpt_final.pt"
+    "$WORK_ROOT/stage3/stage3c/ckpt_final.pt"
+    "$WORK_ROOT/stage3/ckpt_best.pt"
+    "$WORK_ROOT/stage3/stage3b/ckpt_best.pt"
+    "$WORK_ROOT/stage3/stage3b/ckpt_final.pt"
+  )
+  local c
+  for c in "${candidates[@]}"; do
+    if [[ -f "$c" ]]; then
+      echo "$c"
+      return 0
+    fi
+  done
+  # Nothing exists yet (dry-run / pre-stage3): fall back to the stage3b path so the
+  # pipeline logs stay stable; callers still fail fast on the missing file.
+  echo "$WORK_ROOT/stage3/stage3b/ckpt_final.pt"
+  return 1
+}
+
 # ----------------------------- stage 4: GRPO -----------------------------
 run_stage4_grpo() {
   log "=== stage 4: GRPO RL (DAPO/Dr.GRPO) ==="
 
-  local sft_ckpt="$WORK_ROOT/stage3/stage3b/ckpt_final.pt"
+  local sft_ckpt
+  sft_ckpt="$(resolve_stage3_final_ckpt)" || true
+  log "stage 3 final artifact -> $sft_ckpt (precedence: 3c rft > wise-ft ckpt_best > 3b final)"
   if [[ ! -f "$sft_ckpt" ]] && [[ "$DRY_RUN" == "0" ]]; then
-    die "stage 3b checkpoint not found: $sft_ckpt"
+    die "stage 3 final checkpoint not found: $sft_ckpt"
   fi
 
   local grpo_dir="$WORK_ROOT/stage4_grpo"
   mkdir -p "$grpo_dir"
 
-  run "$PYTHON" train_grpo.py \
-    --ckpt "$sft_ckpt" \
-    --variant "$VARIANT" \
-    --out-dir "$grpo_dir" \
-    --max-steps "$GRPO_MAX_STEPS" \
-    --max-think-tokens "$GRPO_MAX_THINK_TOKENS" \
-    --min-loops "$KD_MIN_LOOPS" \
-    --max-loops "$KD_MAX_LOOPS" \
-    --dtype bf16 \
-    --no-fp8-ce \
-    --lr 5e-6 \
-    --lr-schedule cosine \
-    --save-every 50 \
-    --keep-last-ckpts 3 \
+  # P1-2: train_grpo.py refuses --ckpt combined with an existing --resume checkpoint
+  # (silent stale-resume / KL ref-anchor switch). Pass --ckpt only for a FRESH start;
+  # on crash-resume the KL reference anchor is restored from checkpoint metadata.
+  local have_resume=0
+  local f
+  for f in "$grpo_dir/ckpt_latest.pt" "$grpo_dir"/ckpt_step_*.pt; do
+    if [[ -f "$f" ]]; then have_resume=1; break; fi
+  done
+
+  local grpo_cmd=(
+    "$PYTHON" train_grpo.py
+    --variant "$VARIANT"
+    --out-dir "$grpo_dir"
+    --max-steps "$GRPO_MAX_STEPS"
+    --max-think-tokens "$GRPO_MAX_THINK_TOKENS"
+    --min-loops "$KD_MIN_LOOPS"
+    --max-loops "$KD_MAX_LOOPS"
+    --dtype bf16
+    --no-fp8-ce
+    --lr 5e-6
+    --lr-schedule cosine
+    --kl-coef "$GRPO_KL_COEF"
+    --save-every 50
+    --keep-last-ckpts 3
     --resume auto
+  )
+  if [[ "$have_resume" == "1" ]]; then
+    log "stage 4: existing checkpoint in $grpo_dir -> crash-resume without --ckpt (kl ref anchor from ckpt metadata, kl_coef=$GRPO_KL_COEF)"
+  else
+    grpo_cmd+=(--ckpt "$sft_ckpt")
+  fi
+  run "${grpo_cmd[@]}"
 
   if [[ "$DRY_RUN" == "0" ]]; then
     touch "$WORK_ROOT/STAGE4_DONE"
@@ -715,7 +772,10 @@ main() {
   if [[ "$SKIP_STAGE3" == "0" ]]; then
     run_stage3_sft
     if [[ "$SKIP_EVALS" == "0" ]] && [[ "$DRY_RUN" == "0" ]]; then
-      run_evals "after_stage3" "$WORK_ROOT/stage3/stage3b/ckpt_final.pt"
+      local s3_final
+      s3_final="$(resolve_stage3_final_ckpt)" || true
+      log "post-stage-3 evals resolve final artifact -> $s3_final"
+      run_evals "after_stage3" "$s3_final"
     fi
     if [[ "$BACKUP_TO_CT131" == "1" ]]; then
       backup_to_ct131 "$WORK_ROOT/stage3" "stage3_sft"
