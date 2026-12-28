@@ -13,6 +13,7 @@ import math
 import string
 import sys
 import types
+import warnings
 from contextlib import nullcontext
 from pathlib import Path
 from types import SimpleNamespace
@@ -163,7 +164,7 @@ def test_parse_args_tasks_flag_accepts_presets():
 # ---------------------------------------------------------------------------
 
 
-def test_sciq_bundle_loading_prefers_validation(tmp_path: Path):
+def test_sciq_bundle_loading_prefers_test_split(tmp_path: Path):
     _write_jsonl(
         tmp_path / "sciq.jsonl",
         [
@@ -184,18 +185,20 @@ def test_sciq_bundle_loading_prefers_validation(tmp_path: Path):
         [{"context": "T\nQuestion: Q3?\nAnswer:", "choices": [" 1", " 2", " 3", " 4"], "label": 3}],
     )
     items = eval_mc.load_mc_task_from_bundle("sciq", tmp_path)
-    assert len(items) == 2  # sciq.jsonl (validation) preferred over sciq_test.jsonl
-    assert items[0].context == "Support text.\nQuestion: Q1?\nAnswer:"
-    assert items[0].choices == [" a", " b", " c", " d"]
+    # sciq_test.jsonl (test split) preferred: lm-eval-harness evaluates sciq on
+    # test_split when defined (ConfigurableTask.eval_docs prefers test_docs).
+    assert len(items) == 1
+    assert items[0].context == "T\nQuestion: Q3?\nAnswer:"
+    assert items[0].choices == [" 1", " 2", " 3", " 4"]
     assert items[0].label == 3
 
     limited = eval_mc.load_mc_task_from_bundle("sciq", tmp_path, limit=1)
     assert len(limited) == 1
 
-    # Fallback to sciq_test.jsonl when sciq.jsonl is absent.
-    (tmp_path / "sciq.jsonl").unlink()
+    # Fallback to sciq.jsonl (validation) when sciq_test.jsonl is absent.
+    (tmp_path / "sciq_test.jsonl").unlink()
     items = eval_mc.load_mc_task_from_bundle("sciq", tmp_path)
-    assert len(items) == 1 and items[0].context.startswith("T\n")
+    assert len(items) == 2 and items[0].context == "Support text.\nQuestion: Q1?\nAnswer:"
 
 
 def test_sciq_bundle_validation_errors(tmp_path: Path):
@@ -206,7 +209,20 @@ def test_sciq_bundle_validation_errors(tmp_path: Path):
     with pytest.raises(ValueError, match="out of range"):
         eval_mc.load_mc_task_from_bundle("sciq", tmp_path)
 
+    # A malformed preferred sciq_test.jsonl raises even when sciq.jsonl is valid.
+    _write_jsonl(
+        tmp_path / "sciq.jsonl",
+        [{"context": "c", "choices": [" a", " b"], "label": 0}],
+    )
+    _write_jsonl(
+        tmp_path / "sciq_test.jsonl",
+        [{"context": "c", "choices": [" a", " b"], "label": 7}],
+    )
+    with pytest.raises(ValueError, match="out of range"):
+        eval_mc.load_mc_task_from_bundle("sciq", tmp_path)
+
     (tmp_path / "sciq.jsonl").unlink()
+    (tmp_path / "sciq_test.jsonl").unlink()
     with pytest.raises(FileNotFoundError, match="sciq"):
         eval_mc.load_mc_task_from_bundle("sciq", tmp_path)
 
@@ -233,7 +249,9 @@ def test_sciq_hf_loader_matches_lm_eval_prompt(monkeypatch):
 
     def handler(repo, args, kwargs):
         assert repo == "allenai/sciq"
-        assert kwargs.get("split") == "validation"
+        # harness evaluates sciq on test_split when defined (sciq.yaml sets
+        # test_split: test; ConfigurableTask.eval_docs prefers test_docs)
+        assert kwargs.get("split") == "test"
         return rows
 
     _install_fake_datasets(monkeypatch, handler)
@@ -374,7 +392,7 @@ def test_lambada_hf_loader_split_semantics(monkeypatch):
     assert items[2].target == " b"
 
 
-def test_lambada_hf_loader_fallback_repo(monkeypatch):
+def test_lambada_hf_loader_fallback_repo_warns(monkeypatch):
     def handler(repo, args, kwargs):
         if repo == "EleutherAI/lambada_openai":
             raise RuntimeError("offline")
@@ -383,10 +401,24 @@ def test_lambada_hf_loader_fallback_repo(monkeypatch):
         return [{"text": "fallback works here"}]
 
     _install_fake_datasets(monkeypatch, handler)
-    items = eval_mc.load_gen_task("lambada")
+    with pytest.warns(RuntimeWarning, match="fell back to cimec/lambada"):
+        items = eval_mc.load_gen_task("lambada")
     assert len(items) == 1
     assert items[0].context == "fallback works"
     assert items[0].target == " here"
+
+
+def test_lambada_hf_loader_primary_repo_no_warning(monkeypatch):
+    def handler(repo, args, kwargs):
+        assert repo == "EleutherAI/lambada_openai"
+        return [{"text": "primary source row"}]
+
+    _install_fake_datasets(monkeypatch, handler)
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")  # any RuntimeWarning would fail the test
+        items = eval_mc.load_gen_task("lambada")
+    assert len(items) == 1
+    assert items[0].target == " row"
 
 
 def test_load_gen_task_rejects_unknown_task():
@@ -459,6 +491,50 @@ def test_evaluate_gen_task_unscorable_items():
     assert res["n_scored"] == 1  # empty item excluded from ppl
     assert 0.0 <= res["acc"] <= 0.5  # unscorable counts as acc failure
     assert math.isfinite(res["ppl"])
+
+
+def test_nll_to_ppl_overflow_clamp():
+    """math.exp overflows above ~709.78; the clamp must return inf instead of raising."""
+    assert eval_mc._nll_to_ppl(800.0) == float("inf")  # reviewer case: mean_nll = 800
+    assert eval_mc._nll_to_ppl(709.5) == float("inf")
+    assert eval_mc._nll_to_ppl(1000.0) == float("inf")
+    assert eval_mc._nll_to_ppl(float("inf")) == float("inf")
+    assert eval_mc._nll_to_ppl(709.0) == pytest.approx(math.exp(709.0))
+    assert math.isfinite(eval_mc._nll_to_ppl(709.0))
+    assert eval_mc._nll_to_ppl(0.0) == pytest.approx(1.0)
+    assert eval_mc._nll_to_ppl(-5.0) == pytest.approx(math.exp(-5.0))
+    assert math.isnan(eval_mc._nll_to_ppl(float("nan")))
+
+
+def test_evaluate_gen_task_ppl_overflow_clamped_end_to_end():
+    """A hostile model (huge negative target logprobs) must yield ppl=inf, not OverflowError."""
+
+    class _HostileLM(torch.nn.Module):
+        """Argmax is always token 1; every other token gets logprob ~ -1000."""
+
+        def __init__(self, vocab_size: int) -> None:
+            super().__init__()
+            self.vocab_size = vocab_size
+
+        def forward(self, inp, num_loops=None, return_logits=True, **kw):
+            B, T = inp.shape
+            logits = torch.zeros(B, T, self.vocab_size)
+            logits[:, :, 1] = 1000.0
+            return SimpleNamespace(logits=logits)
+
+    tok = _CharTokenizer()
+    model = _HostileLM(tok.vocab_size).eval()
+    items = [
+        eval_mc.GenItem(context="The cat", target=" sat"),
+        eval_mc.GenItem(context="He opened", target=" the"),
+    ]
+    res = eval_mc.evaluate_gen_task(
+        model, tok, "lambada", items, torch.device("cpu"), 64, None, nullcontext
+    )
+    assert res["n_scored"] == 2
+    assert res["mean_target_nll"] > 709.0
+    assert res["ppl"] == float("inf")
+    assert res["acc"] == 0.0  # argmax (token 1) never equals a target char token
 
 
 def test_evaluate_gen_task_loopcd_kwargs_passed():

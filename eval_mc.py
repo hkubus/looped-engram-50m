@@ -180,8 +180,10 @@ def load_mc_task_from_bundle(
     elif task == "arc_challenge":
         candidates = ["arc_challenge_test.jsonl", "arc_challenge.jsonl"]
     elif task == "sciq":
-        # Prefer the validation split (lm-eval-harness reference split for sciq).
-        candidates = ["sciq.jsonl", "sciq_test.jsonl"]
+        # Prefer the test split: lm-eval-harness evaluates sciq on test_split when
+        # defined (ConfigurableTask.eval_docs returns test_docs() first, and
+        # sciq.yaml sets test_split: test), else fall back to validation.
+        candidates = ["sciq_test.jsonl", "sciq.jsonl"]
 
     jsonl_path: Optional[Path] = None
     for name in candidates:
@@ -334,8 +336,11 @@ def load_mc_task(
         #   doc_to_text: "{{support.lstrip()}}\nQuestion: {{question}}\nAnswer:"
         #   doc_to_choice: [distractor1, distractor2, distractor3, correct_answer]
         #   doc_to_target: 3
+        # sciq.yaml defines test_split: test, and the harness evaluates on the test
+        # split when one is defined (ConfigurableTask.eval_docs prefers test_docs),
+        # so the reference split here is "test" (1000 items).
         # Choices carry a leading space per this repo's MC convention (piqa/arc).
-        ds = load_dataset("allenai/sciq", split="validation")
+        ds = load_dataset("allenai/sciq", split="test")
         for row in ds:
             support = str(row["support"]).lstrip()
             ctx = f"{support}\nQuestion: {row['question']}\nAnswer:"
@@ -409,6 +414,14 @@ def load_gen_task(
                     ds = load_dataset(repo, split="test")
                 else:
                     ds = load_dataset(repo, subset, split="test")
+                if last_err is not None:
+                    warnings.warn(
+                        f"EleutherAI/lambada_openai failed ({last_err!r}); fell back to "
+                        f"{repo}" + (f" (config {subset!r})" if subset else "") +
+                        " - item text may differ from the lm-eval-harness reference dataset",
+                        RuntimeWarning,
+                        stacklevel=2,
+                    )
                 break
             except Exception as err:
                 last_err = err
@@ -969,6 +982,15 @@ def evaluate_task(
     return res
 
 
+def _nll_to_ppl(mean_nll: float) -> float:
+    """exp(mean_nll) with an overflow clamp.
+
+    math.exp raises OverflowError for inputs above ~709.78 (float64 max exp),
+    which untrained/hostile models can easily exceed on generative targets.
+    """
+    return float("inf") if mean_nll > 709.0 else float(math.exp(mean_nll))
+
+
 @torch.inference_mode()
 def evaluate_gen_task(
     model,
@@ -1131,11 +1153,12 @@ def evaluate_gen_task(
             lp_out = log_probs.gather(-1, tgts_dev.unsqueeze(-1)).squeeze(-1)
             greedy_out = comp_logits_f.argmax(dim=-1) == tgts_dev
 
-        # Single device-to-host sync per batch instead of per sequence.
-        seq_lps = [float(seg.sum().item()) for seg in lp_out.split(seg_lens)]
-        seq_greedy = [bool(seg.all().item()) for seg in greedy_out.split(seg_lens)]
+        # Batched device-to-host syncs: one .tolist() per quantity per batch
+        # instead of 2 * B per-item .item() syncs.
+        seq_lps = torch.stack([seg.sum() for seg in lp_out.split(seg_lens)]).tolist()
+        seq_greedy = torch.stack([seg.all() for seg in greedy_out.split(seg_lens)]).tolist()
         for (_, _, _, _), s_lp, s_greedy in zip(batch, seq_lps, seq_greedy):
-            nll_sum += -s_lp
+            nll_sum += -float(s_lp)
             scored += 1
             if s_greedy:
                 correct += 1
@@ -1148,7 +1171,7 @@ def evaluate_gen_task(
         "n": total,
         "n_scored": scored,
         "acc": correct / max(1, total),
-        "ppl": float(math.exp(mean_nll)) if scored > 0 else float("nan"),
+        "ppl": _nll_to_ppl(mean_nll) if scored > 0 else float("nan"),
         "mean_target_nll": mean_nll,
         "seconds": round(dt, 2),
     }
