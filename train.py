@@ -1081,7 +1081,11 @@ def resolve_fp8_ce(
         enabled = bool(getattr(cfg, "fp8_ce", False))
     if enabled:
         ce_backend = str(getattr(cfg, "ce_backend", "auto")).lower()
-        if ce_backend not in ("auto", "triton", "cce", "cce_torch_compile"):
+        # fp8_ce is only honored by the Triton quad-CE kernels in explicit
+        # "triton" mode and eligible "auto" mode (losses.py:583,599,964); cce /
+        # cce_torch_compile / chunked / liger never receive the flag, so allowing
+        # them here would record fp8_ce as active while it is silently inert.
+        if ce_backend not in ("auto", "triton"):
             print(
                 f"[fp8-ce] warning: ce_backend={ce_backend!r} does not support FP8 "
                 f"logits; fp8_ce force-disabled (was previously only warned about).",
@@ -1402,6 +1406,7 @@ def train(args: argparse.Namespace) -> dict:
         switch_frac=float(getattr(args, "loop_curriculum_switch_frac", 0.0) or 0.0),
         switch_step=int(getattr(args, "loop_curriculum_switch_step", 0) or 0),
         saved_spec=saved_lc_spec,
+        decay_start=decay_start,
     )
     if lc_spec is not None:
         print(
@@ -1826,10 +1831,11 @@ def train(args: argparse.Namespace) -> dict:
                     _optimizer_step()
 
             # Quad-RBF guardrail: project the raw quad_c_det parameter back into
-            # the gradient-live open interval after every optimizer step (device-
-            # side, no host sync). Keeps legacy out-of-range raw values recovering
-            # instead of pinning at a zero-gradient clamp boundary.
-            if getattr(raw_train_model, "quad_c_det", None) is not None:
+            # the gradient-live open interval after every non-skipped optimizer
+            # step (device-side, no host sync). A skipped non-finite step must
+            # not move the raw value. Keeps legacy out-of-range raw values
+            # recovering instead of pinning at a zero-gradient clamp boundary.
+            if not step_skipped and getattr(raw_train_model, "quad_c_det", None) is not None:
                 raw_train_model.project_quad_c_det_()
 
             tokens_seen += tokens_per_step

@@ -539,6 +539,7 @@ def resolve_loop_curriculum(
     switch_frac: float = 0.0,
     switch_step: int = 0,
     saved_spec: Optional[dict[str, Any]] = None,
+    decay_start: int = 0,
 ) -> Optional[dict[str, Any]]:
     """Resolve the progressive loop curriculum spec (r=start_loops -> r=end_loops).
 
@@ -550,7 +551,19 @@ def resolve_loop_curriculum(
     The absolute 1-based ``switch_step`` is persisted inside checkpoints, so
     resuming across Colab/Kaggle leases -- even with a different --max-tokens --
     never resets or shifts the loop schedule.
+
+    Validation: an explicit ``switch_frac`` must lie in (0, 1) (0.0 is the unset
+    sentinel) and an explicit ``switch_step`` must be >= 0; the resolved frac is
+    re-checked against (0, 1) so a corrupt saved spec cannot slip through. When
+    ``decay_start`` is given and the switch lands inside the LR decay phase, a
+    warning is logged (switching r mid-decay confounds the decay curve).
     """
+    if not (0.0 <= float(switch_frac) < 1.0):
+        raise ValueError(
+            f"loop curriculum switch_frac must be in [0, 1) (0.0 = unset), got {switch_frac}"
+        )
+    if int(switch_step) < 0:
+        raise ValueError(f"loop curriculum switch_step must be >= 0, got {switch_step}")
     saved = dict(saved_spec or {})
     if enabled is None:
         enabled = bool(saved.get("enabled", False))
@@ -559,9 +572,20 @@ def resolve_loop_curriculum(
     start = int(start_loops) or int(saved.get("start_loops", 0)) or LOOP_CURRICULUM_DEFAULT_START_LOOPS
     end = int(end_loops) or int(saved.get("end_loops", 0)) or int(cfg.default_num_loops)
     frac = float(switch_frac) or float(saved.get("switch_frac", 0.0)) or LOOP_CURRICULUM_DEFAULT_SWITCH_FRAC
+    if not (0.0 < frac < 1.0):
+        raise ValueError(f"loop curriculum switch_frac must be in (0, 1), got {frac}")
     abs_switch = int(switch_step) or int(saved.get("switch_step", 0))
-    if abs_switch <= 0:
+    if abs_switch < 0:
+        raise ValueError(f"loop curriculum switch_step must be >= 0, got {abs_switch}")
+    if abs_switch == 0:
         abs_switch = max(1, int(round(int(total_steps) * frac)))
+    if int(decay_start) > 0 and abs_switch >= int(decay_start):
+        print(
+            f"[loop-curriculum] warning: switch_step {abs_switch} >= decay_start "
+            f"{int(decay_start)}; the r switch lands inside the LR decay phase "
+            f"and confounds the decay curve",
+            flush=True,
+        )
     if start < 1:
         raise ValueError(f"loop curriculum start_loops must be >= 1, got {start}")
     if end < start:

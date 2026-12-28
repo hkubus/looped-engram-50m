@@ -27,6 +27,7 @@ from __future__ import annotations
 
 import argparse
 import ast
+import gc
 import json
 import math
 import os
@@ -726,6 +727,7 @@ def main(argv: Optional[list[str]] = None) -> int:
         switch_frac=float(getattr(args, "loop_curriculum_switch_frac", 0.0) or 0.0),
         switch_step=int(getattr(args, "loop_curriculum_switch_step", 0) or 0),
         saved_spec=saved_lc_spec,
+        decay_start=decay_start,
     )
     if lc_spec is not None:
         print(
@@ -1194,6 +1196,15 @@ def main(argv: Optional[list[str]] = None) -> int:
                         f"r {cur_r} -> {new_r} (xla compiles the new train step on first use)",
                         flush=True,
                     )
+                    # Evict the retired phase's XLA executables BEFORE the new
+                    # phase compiles: the r=2 and r=4 executables must not stay
+                    # simultaneously resident in HBM (16 GiB/chip on TPU v5e).
+                    # Dropping the dict entries + the local reference lets the
+                    # executable buffers be freed by gc before the next compile.
+                    train_steps.pop(cur_r, None)
+                    eval_steps.pop(cur_r, None)
+                    train_step = None
+                    gc.collect()
                     cur_r = new_r
             train_step = train_steps[cur_r]
 

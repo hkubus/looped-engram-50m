@@ -602,6 +602,27 @@ def test_fp8_ce_flag_precedence_and_backend_guard():
     assert cfg2.fp8_ce is False
 
 
+def test_fp8_ce_allowlist_restricted_to_auto_triton():
+    """P2 review fix: fp8_ce is only honored by the Triton quad-CE kernels in
+    explicit 'triton' mode and eligible 'auto' mode (losses.py:583,599,964);
+    cce / cce_torch_compile never receive the flag, so they must be rejected
+    here instead of recording fp8_ce as active while silently inert."""
+    from train import resolve_fp8_ce
+
+    for backend in ("cce", "cce_torch_compile", "chunked", "liger"):
+        cfg = _tiny_v4_cfg()
+        cfg.ce_backend = backend
+        cfg.fp8_ce = False
+        assert resolve_fp8_ce(_fp8_args(fp8_ce=True), cfg, None) is False, backend
+        assert cfg.fp8_ce is False, backend
+    for backend in ("auto", "triton"):
+        cfg = _tiny_v4_cfg()
+        cfg.ce_backend = backend
+        cfg.fp8_ce = False
+        assert resolve_fp8_ce(_fp8_args(fp8_ce=True, optimizer="adamw"), cfg, None) is True, backend
+        assert cfg.fp8_ce is True, backend
+
+
 def test_aot_eager_compile_with_fp8ce_disabled_cpu():
     """CPU aot_eager regression check: the bf16/exact CE path (fp8_ce=False, as
     enforced for --fp8 --no-fp8-ce runs) compiles and backprops cleanly."""
@@ -685,3 +706,106 @@ def test_bench_g4_turbo_cli_accepts_v4_variants(variant: str):
     out = proc.stdout + proc.stderr
     assert "invalid choice" not in out
     assert "CUDA is required" in out
+
+
+# ---------------------------------------------------------------------------
+# adversarial review round 2: stages 2/3/4 quad_c_det guardrails
+# ---------------------------------------------------------------------------
+
+
+def test_train_kd_passes_bounded_c_det_to_kd_loss():
+    """P1 review fix: train_kd.py must feed the KD loss the BOUNDED c_det read
+    (raw_student._bounded_c_det), not the raw unbounded parameter, so a drifted
+    legacy Stage 1 checkpoint (raw 3.90) cannot run KD with c_det=3.90."""
+    src = (_REPO_ROOT / "train_kd.py").read_text()
+    assert "raw_student._bounded_c_det(" in src
+    assert 'student_quad_c = getattr(raw_student, "quad_c_det", None)' not in src
+
+
+def test_kd_loss_bounded_c_det_matches_clamp_and_differs_from_raw():
+    """Functional proof that the bound matters: KD loss with the bounded read of
+    a drifted raw value (3.90 -> 1.0) equals c_det=1.0 and differs from raw 3.90."""
+    from losses import chunked_topk_kd_loss
+
+    cfg = _tiny_v4_cfg()
+    model = build_model(cfg, load_canon_from_tokenizer=False)
+    V, D = cfg.vocab_size, cfg.d_emb
+    g = torch.Generator().manual_seed(0)
+    h = torch.randn(2, 8, D, generator=g)
+    q = torch.randn(2, 8, D, generator=g)
+    w = model.tok_emb.weight.detach()
+    K = 8
+    topk_logits = torch.randn(2, 8, K, generator=g)
+    topk_idx = torch.randint(0, V, (2, 8, K), generator=g)
+    y = torch.randint(0, V, (2, 8), generator=g)
+
+    def kd(c_det):
+        tot, _kl, _ce = chunked_topk_kd_loss(
+            h, w, topk_idx, topk_logits, targets=y, temperature=1.0, alpha=0.7,
+            chunk_size=16, backend="chunked", quad_emb=q, weight_h2=None, c_det=c_det,
+        )
+        return tot.detach()
+
+    with torch.no_grad():
+        model.quad_c_det.fill_(3.90)
+        bounded = model._bounded_c_det(torch.float32)
+    assert float(bounded) == 1.0
+    loss_bounded = kd(bounded)
+    loss_one = kd(torch.tensor(1.0))
+    loss_raw = kd(torch.tensor(3.90))
+    assert torch.allclose(loss_bounded, loss_one)
+    assert not torch.allclose(loss_bounded, loss_raw)
+
+
+def test_stage_2_3_4_trainers_project_quad_c_det_after_step():
+    """P1 review fix: train_kd.py / train_sft.py / train_grpo.py must call
+    project_quad_c_det_() after non-skipped optimizer steps, and train.py must
+    skip the projection on skipped non-finite steps."""
+    for fname in ("train_kd.py", "train_sft.py", "train_grpo.py"):
+        src = (_REPO_ROOT / fname).read_text()
+        assert "project_quad_c_det_()" in src, fname
+    kd_src = (_REPO_ROOT / "train_kd.py").read_text()
+    assert "if not step_skipped and getattr(raw_student" in kd_src
+    sft_src = (_REPO_ROOT / "train_sft.py").read_text()
+    assert "if step_ok:" in sft_src and "raw_model.project_quad_c_det_()" in sft_src
+    grpo_src = (_REPO_ROOT / "train_grpo.py").read_text()
+    assert "if step_did_opt:" in grpo_src and "raw_model.project_quad_c_det_()" in grpo_src
+    train_src = (_REPO_ROOT / "train.py").read_text()
+    assert "if not step_skipped and getattr(raw_train_model" in train_src
+
+
+def test_loop_curriculum_switch_frac_and_step_validation():
+    """P2 review fix: explicit switch_frac outside [0,1) and negative
+    switch_step are rejected; a corrupt saved frac is re-checked."""
+    cfg = _tiny_v4_cfg()
+    with pytest.raises(ValueError):
+        resolve_loop_curriculum(cfg, 100, enabled=True, switch_frac=1.5)
+    with pytest.raises(ValueError):
+        resolve_loop_curriculum(cfg, 100, enabled=True, switch_frac=1.0)
+    with pytest.raises(ValueError):
+        resolve_loop_curriculum(cfg, 100, enabled=True, switch_frac=-0.2)
+    with pytest.raises(ValueError):
+        resolve_loop_curriculum(cfg, 100, enabled=True, switch_step=-3)
+    # 0.0 remains the unset sentinel (falls back to the default 0.65)
+    spec = resolve_loop_curriculum(cfg, 100, enabled=True, switch_frac=0.0)
+    assert spec["switch_frac"] == 0.65
+    # corrupt saved spec (frac outside (0,1)) is rejected on resume
+    bad_saved = {"enabled": True, "start_loops": 2, "end_loops": 4,
+                 "switch_frac": 2.0, "switch_step": 0}
+    with pytest.raises(ValueError):
+        resolve_loop_curriculum(cfg, 100, enabled=None, saved_spec=bad_saved)
+
+
+def test_loop_curriculum_warns_when_switch_inside_decay(capsys):
+    """P2 review fix: log a warning when the r switch lands inside the LR decay
+    phase (switch_step >= decay_start); silent when it lands before."""
+    cfg = _tiny_v4_cfg()
+    spec = resolve_loop_curriculum(cfg, 100, enabled=True, switch_frac=0.5,
+                                   decay_start=80)
+    assert spec["switch_step"] == 50
+    assert "warning" not in capsys.readouterr().out
+    spec = resolve_loop_curriculum(cfg, 100, enabled=True, switch_frac=0.9,
+                                   decay_start=80)
+    assert spec["switch_step"] == 90
+    out = capsys.readouterr().out
+    assert "[loop-curriculum] warning" in out and "decay_start" in out

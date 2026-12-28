@@ -1888,8 +1888,12 @@ def train_kd(
                     student_quad_w2 = None
                     student_quad_c = None
                     if q_exits is not None and len(q_exits) == len(h_exits):
-                        student_quad_c = getattr(raw_student, "quad_c_det", None)
-                        if student_quad_c is None:
+                        if getattr(raw_student, "quad_c_det", None) is not None:
+                            # Bounded read (matches model._project_logits_from_emb):
+                            # a drifted legacy Stage 1 raw value (e.g. 3.90) must not
+                            # scale the KD logits with an unbounded c_det.
+                            student_quad_c = raw_student._bounded_c_det(torch.float32)
+                        else:
                             q_exits = None
                     else:
                         q_exits = None
@@ -2130,6 +2134,13 @@ def train_kd(
                         optimizer.step()
                 else:
                     optimizer.step()
+
+            # Quad-RBF guardrail: project the raw quad_c_det parameter back into
+            # the gradient-live open interval after every non-skipped optimizer
+            # step (matches train.py; a skipped non-finite step must not move the
+            # raw value). Device-side, no host sync.
+            if not step_skipped and getattr(raw_student, "quad_c_det", None) is not None:
+                raw_student.project_quad_c_det_()
 
             tokens_seen += tokens_per_step
             tokens_since_log += tokens_per_step

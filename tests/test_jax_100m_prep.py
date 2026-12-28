@@ -7,6 +7,8 @@ Mirrors tests/test_v4_100m_prep.py for jax_pretrain/. Runs on CPU.
 
 from __future__ import annotations
 
+from pathlib import Path
+
 import numpy as np
 import pytest
 
@@ -14,6 +16,8 @@ jax = pytest.importorskip("jax")
 import jax.numpy as jnp
 
 from config import ModelConfig, get_preset_config, loop_curriculum_num_loops, resolve_loop_curriculum
+
+_REPO_ROOT = Path(__file__).resolve().parent.parent
 
 
 def _tiny_v4_cfg(**overrides) -> ModelConfig:
@@ -244,3 +248,65 @@ def test_jax_checkpoint_persists_loop_curriculum_spec(tmp_path):
     # and the resumed schedule is identical at every step
     for s in (1, 65, 66, 100):
         assert loop_curriculum_num_loops(saved, s) == loop_curriculum_num_loops(spec, s)
+
+
+def test_jax_curriculum_switch_evicts_retired_executables():
+    """P1 review fix: at the curriculum switch, train_tpu.main() must evict the
+    retired phase's XLA executables (train_steps.pop / eval_steps.pop /
+    gc.collect()) before the new phase compiles, so r=2 and r=4 executables do
+    not stay simultaneously resident in HBM. mirrors the main() switch logic.
+    """
+    import gc
+
+    from jax_pretrain.model import init_params
+    from jax_pretrain.train_tpu import _make_eval_step
+
+    src = (_REPO_ROOT / "jax_pretrain" / "train_tpu.py").read_text()
+    assert "train_steps.pop(cur_r, None)" in src
+    assert "eval_steps.pop(cur_r, None)" in src
+    assert "gc.collect()" in src
+
+    cfg = _tiny_v4_cfg()
+    params = init_params(cfg, jax.random.PRNGKey(0))
+    spec = resolve_loop_curriculum(cfg, 4, enabled=True, switch_frac=0.5)
+    assert spec["switch_step"] == 2
+    r_values = sorted({spec["start_loops"], spec["end_loops"]})
+    steps, params, opt_state, sharding = _make_tiny_train_steps(cfg, params, r_values)
+    eval_steps = {
+        r: _make_eval_step(
+            cfg,
+            compute_dtype=jnp.float32,
+            ce_chunk_size=cfg.ce_chunk_size,
+            num_loops=r,
+            sharding=sharding,
+        )
+        for r in r_values
+    }
+
+    key = jax.random.PRNGKey(3)
+    mb = _tiny_mb(cfg, sharding)
+    cur_r = loop_curriculum_num_loops(spec, 1)
+    # phase 1: steps 1..2 at r=2
+    for s in (1, 2):
+        r = loop_curriculum_num_loops(spec, s)
+        params, opt_state, key, metrics = steps[r](params, opt_state, key, mb)
+        assert bool(metrics["finite"])
+
+    # switch at step 3, mirroring train_tpu.main(): evict retired executables
+    new_r = loop_curriculum_num_loops(spec, 3)
+    assert new_r != cur_r
+    retired_r = cur_r
+    steps.pop(retired_r, None)
+    eval_steps.pop(retired_r, None)
+    train_step = None
+    gc.collect()
+    cur_r = new_r
+    assert retired_r not in steps and retired_r not in eval_steps
+    assert new_r in steps and new_r in eval_steps
+
+    # the new phase compiles and runs cleanly after the eviction
+    train_step = steps[cur_r]
+    params, opt_state, key, metrics = train_step(params, opt_state, key, mb)
+    assert bool(metrics["finite"])
+    val = eval_steps[cur_r](params, mb)
+    assert bool(jnp.isfinite(val))

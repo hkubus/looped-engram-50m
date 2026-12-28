@@ -1417,6 +1417,13 @@ def train_sft(
                     scaler.update()
                 else:
                     optimizer.step()
+                # Quad-RBF guardrail: project the raw quad_c_det parameter back
+                # into the gradient-live open interval after every optimizer step
+                # (matches train.py; skipped steps must not move the raw value).
+                # Device-side, no host sync.
+                raw_model = unwrap_model(model)
+                if getattr(raw_model, "quad_c_det", None) is not None:
+                    raw_model.project_quad_c_det_()
             else:
                 optimizer.zero_grad(set_to_none=True)
 
