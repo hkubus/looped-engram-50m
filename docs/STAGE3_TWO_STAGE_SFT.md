@@ -35,6 +35,17 @@ python scripts/prepare_stage3_sft.py --stage both --out-dir data/stage3 \
 - outputs: `stage3a.jsonl` / `stage3b.jsonl` (directly consumable by
   `train_sft.py --sft-data`) plus `stage3{a,b}_manifest.json` with exact per-source
   counts, pass rates, and token-length percentiles.
+- stage 3a replay inside stage 3b: `--stage3a-replay-frac` (default `0.15`, range
+  `[0.0, 0.5]`, `0.0` disables) mixes a deterministic general-instruct replay slice
+  from `stage3a.jsonl` (found in `--out-dir` or `--replay-from DIR`) into the freshly
+  built `stage3b.jsonl`, guarding against catastrophic forgetting of 3a chat behavior
+  during 3b. the frac is the target replay share of the final mixed file, so
+  `n_replay = round(n_3b * frac / (1 - frac))`. replay rows are verbatim stage3a
+  records (identical chatml formatting, no split-brain system/turn mismatch),
+  re-validated and re-decontaminated, then shuffled with the reasoning rows via a
+  seeded proportional merge + shuffle buffer (bounded memory, deterministic per
+  `--seed`). exact replay counts/fraction are recorded under `replay` in
+  `stage3b_manifest.json`.
 
 verified live sources (streamed on ct124, datasets 5.2.0):
 
@@ -69,18 +80,99 @@ an existing stage checkpoint.
 the `stage3a` / `stage3b` presets in `train_sft.py` set these defaults automatically;
 the runner passes them explicitly so the shell script is self-documenting.
 
+## step 3 (optional): stage 3c on-policy rejection-sampling rft
+
+`--enable-rft` (or `ENABLE_RFT=1`) appends a third stage after 3b: on-policy
+rejection-sampling rft. it is off by default, so existing two-stage flows and
+`--dry-run` output are unchanged.
+
+```
+stage 3b ckpt --> generate_rft_rollouts.py (n rollouts/prompt, two-stage filter)
+                --> stage3c_rft.jsonl (+ 3a replay slice) --> train_sft.py
+                    (from 3b ckpt, fresh out-dir/optimizer, lr 5e-6, 20m tok) --> eval
+```
+
+1. rollout generation (`scripts/generate_rft_rollouts.py`): loads the stage 3b
+   checkpoint (`--ckpt`, `--variant`, `--num-loops`, `--dtype bf16`, `--batch-size`)
+   and samples `--num-samples 8` rollouts per prompt at `--temperature 0.7`
+   `--top-p 0.95` `--max-new-tokens 512`, batched on gpu (right-padded full-forward
+   sampling; causal attention makes padding exact). prompts come from
+   `--from-stage3b DIR` (mines `stage3b.jsonl`: user turn = prompt, answer extracted
+   from the assistant turn), `--prompts` jsonl files with ground-truth answers, and/or
+   `--synthetic N` offline `reasoning_tasks.py` verifiable examples. every prompt is
+   decontaminated against the eval sets with the same `ContaminationFilter` index the
+   stage 3 builder uses (`--no-decontam` to skip, not recommended). prompts are sent
+   with the exact eval-time wrapper (`eval_reasoning.format_task_prompt`) and chatml
+   formatting, so rollouts are on-policy for training and eval.
+2. two-stage filter:
+   - trajectory: forbidden special tokens, length cap, slop openers, degenerate
+     repetition / n-gram loop detection (reuses the stage 3 hygiene suite +
+     `reasoning_tasks.detect_repetition_loop`), malformed `<think>` balance.
+   - outcome: final answer extracted and verified against the oracle with the eval
+     contract (`eval_reasoning.extract_answer` + `is_correct`). up to
+     `--max-per-prompt 2` correct traces are kept per prompt, preferring the shortest
+     clean correct trace so the 50m learns concise reasoning.
+3. output: `stage3c_rft.jsonl` + `stage3c_rft_manifest.json` (`prompts_seen`,
+   `total_rollouts`, `pass_at_1` = correct rollouts / total rollouts, `pass_at_n` =
+   prompts with >=1 correct / prompts seen, `traj_rejected`, `outcome_rejected`,
+   `kept_rows`, `correct_overflow`, reject reasons, token-length percentiles).
+   `--replay-3a-frac 0.15` (default) mixes a deterministic stage 3a replay slice into
+   the output with the same helper as the 3b replay mixing.
+4. stage 3c sft: `train_sft.py` starts from the stage 3b ckpt via `--ckpt` with a
+   fresh out-dir (fresh optimizer + lr schedule), `--lr 5e-6`,
+   `--max-tokens 20000000`, `--stage-tag stage3c`, wsd schedule, loops 4..8
+   high_weighted. no `train_sft.py` preset is needed; the runner passes every knob
+   explicitly.
+
+```bash
+bash scripts/run_stage3_sft.sh \
+  --variant looped_engram_50m_v4 \
+  --stage2-ckpt runs/stage2_kd/ckpt_final.pt \
+  --data-dir data/stage3 \
+  --work-root runs/stage3 \
+  --enable-rft
+```
+
+stage 3c knobs (env-overridable): `S3C_MAX_TOKENS` (20m), `S3C_LR` (5e-6),
+`S3C_LR_SCHEDULE` (wsd), `S3C_MIN/MAX_LOOPS` (4..8), `S3C_LOOP_SCHEDULE`
+(high_weighted), `RFT_NUM_SAMPLES` (8), `RFT_TEMPERATURE` (0.7), `RFT_TOP_P` (0.95),
+`RFT_MAX_NEW_TOKENS` (512), `RFT_MAX_PER_PROMPT` (2), `RFT_REPLAY_3A_FRAC` (0.15),
+`RFT_BATCH_SIZE` (8), `RFT_DTYPE` (bf16), `RFT_NUM_LOOPS` (ckpt default),
+`RFT_PROMPTS`, `RFT_SYNTHETIC` (0), `RFT_OUT_DIR` (default: data dir).
+
+hardening (adversarial gate fixes):
+- decode is memory-safe: only active rows are forwarded per step under
+  `torch.inference_mode()` with `return_logits=false, return_final_hidden=true`;
+  only the `(active, d_emb)` last-token hidden states (+ `final_quad_hidden` when
+  present) are projected via `model._project_logits_from_emb`, so no full-sequence
+  `(b, t, v)` logits tensor (tens of gib with the 248k vocab) is ever allocated.
+- `--from-stage3b` mining is strict: only numeric-math sources
+  (`metamath`, `orca_math`, `openmath_cot`) or rows with explicit answer/task
+  fields, and only when the assistant turn shows an explicit `#### <num>` or
+  numeric `\boxed{...}` answer. stage3a replay chat rows and opencode rows are
+  never mined as math prompts, and there is no bare last-number fallback.
+  questions already containing `#### `/`\boxed{` are never double-wrapped.
+- rollouts are decoded with `skip_special_tokens=false` (matching
+  `eval_reasoning.py`) so leaked special tokens stay visible to the
+  forbidden-token filter; `<think>` tags must strictly alternate (reversed,
+  nested, stray, or unclosed tags are rejected).
+- `kept_rows == 0` exits non-zero with a diagnostic manifest and writes no
+  0-byte `stage3c_rft.jsonl` (override with `--allow-empty`); the runner also
+  guards `[ -s stage3c_rft.jsonl ]` before invoking `train_sft.py` for stage 3c.
+
 ## recommended hyperparameters (50m/100m v4)
 
-| knob | stage 3a (general) | stage 3b (reasoning) |
-|---|---|---|
-| token budget | 60m | 80m |
-| peak lr | 1.5e-5 | 1e-5 (lower: protect 3a chat behavior) |
-| schedule | wsd (5% warmup, 20% decay) | wsd |
-| loops R | 4..8 uniform | 4..8 high_weighted (bias to deep R) |
-| deep supervision | stochastic | stochastic |
-| grad checkpoint | loop | loop |
-| engram lr mult | 0.0 (frozen) | 0.0 (frozen) |
-| max assistant tokens (data) | 512 | 768 |
+| knob | stage 3a (general) | stage 3b (reasoning) | stage 3c (rft, optional) |
+|---|---|---|---|
+| token budget | 60m | 80m | 20m |
+| peak lr | 1.5e-5 | 1e-5 (lower: protect 3a chat behavior) | 5e-6 (lowest: polish only) |
+| schedule | wsd (5% warmup, 20% decay) | wsd | wsd |
+| loops R | 4..8 uniform | 4..8 high_weighted (bias to deep R) | 4..8 high_weighted |
+| deep supervision | stochastic | stochastic | stochastic |
+| grad checkpoint | loop | loop | loop |
+| engram lr mult | 0.0 (frozen) | 0.0 (frozen) | 0.0 (frozen) |
+| max assistant tokens (data) | 512 | 768 | 512 (rollout cap) |
+| data | general instruct | distilled reasoning | on-policy verified rollouts + 15% 3a replay |
 
 run `eval_reasoning.py` + `eval_mc.py` between 3a and 3b (the runner does this by
 default) and compare against the stage 2 baseline before committing to 3b; if 3a dropped
@@ -89,9 +181,14 @@ reasoning sharply, lower `S3A_LR` or `S3A_MAX_TOKENS` and rebuild.
 ## tests
 
 ```bash
-python -m pytest tests/test_stage3_sft.py -q
+python -m pytest tests/test_stage3_sft.py tests/test_stage3_rft.py -q
 ```
 
 covers stage 3a/3b filtering, trace-length caps, degenerate repetition, decontamination,
 chatml formatting, a v4 synthetic smoke step, and the 3a -> 3b handoff (weights carry
-over, optimizer/lr reset, `--ckpt`+`--resume` conflict refused).
+over, optimizer/lr reset, `--ckpt`+`--resume` conflict refused), plus the stage 3a
+replay mixing (determinism, exact fraction accounting, manifest recording, hygiene
+re-validation) and the stage 3c rft pipeline (prompt normalization, trajectory +
+outcome filtering with a stub model, batched rollout sampling, replay mixing,
+manifest accounting, and `run_stage3_sft.sh --dry-run` with and without
+`--enable-rft`).

@@ -15,7 +15,7 @@ All three variants share factorized tied input/output embeddings (`vocab=248,320
 - `train.py`: Phase 2 pretraining with pre-tokenized `uint32` `.bin` memmap shards (`data.py`, weighted multi-source mixing + async prefetch), HF streaming fallback, WSD / Cosine LR schedules (saves `ckpt_stable_end.pt`), Muon+AdamW hybrid optimizer (`optim.py`), atomic checkpointing + `--resume auto`, and `--backup-dir` / `--backup-url` hooks.
 - `train_kd.py`: Stage 2 online logit KD from `Qwen/Qwen3.6-35B-A3B` (`bf16`/`fp8`/`int8`), chunked top-K (`K=64`) KL + CE loss, multi-exit KD for looped models.
 - `train_sft.py`: Stage 3 SFT with Qwen 3.6 ChatML formatting, strict assistant-only loss masking, sequence packing, and JSONL / HF dataset loaders.
-- `eval_mc.py`: 0-shot MC evaluator (`hellaswag`, `piqa`, `arc_easy`, `winogrande`) supporting local `--bundle-dir` JSONL bundles and variable loop depth (`R=2, 4, 6`).
+- `eval_mc.py`: 0-shot evaluator (`hellaswag`, `piqa`, `arc_easy`, `arc_challenge`, `winogrande`, `sciq` MC tasks plus generative `lambada`) supporting local `--bundle-dir` JSONL bundles, `--tasks all`/`full7` presets, and variable loop depth (`R=2, 4, 6`).
 - `run_g4.sh`: One-command Colab G4 (RTX PRO 6000 Blackwell, 96 GB VRAM) launcher.
 
 ## Quickstart

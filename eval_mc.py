@@ -1,8 +1,10 @@
-"""Fast 0-shot public multiple-choice evaluator (HellaSwag, PIQA, ARC-Easy, ARC-Challenge, WinoGrande).
+"""Fast 0-shot public evaluator (HellaSwag, PIQA, ARC-Easy, ARC-Challenge, WinoGrande, SciQ, LAMBADA).
 
-Reports both standard `acc` (sum log-prob) and `acc_norm` (character-length normalized
-log-prob, matching lm-evaluation-harness). Supports `--num-loops` override (e.g. R=2, 4, 6)
-for test-time compute scaling on looped models.
+MC tasks report both standard `acc` (sum log-prob) and `acc_norm` (character-length normalized
+log-prob, matching lm-evaluation-harness). The generative LAMBADA task reports exact greedy
+continuation match (`acc`, lm-eval `is_greedy` semantics) and word-level `ppl`, on its own
+summary line so the MC `MEAN` stays comparable with earlier runs. Supports `--num-loops`
+override (e.g. R=2, 4, 6) for test-time compute scaling on looped models.
 """
 
 from __future__ import annotations
@@ -33,6 +35,66 @@ class MCItem:
     context: str
     choices: list[str]
     label: int
+
+
+@dataclass
+class GenItem:
+    """Generative exact-continuation item (LAMBADA final-word prediction).
+
+    `target` is the continuation string exactly as scored, including any leading
+    space (matches lm-eval-harness `doc_to_target` for lambada_openai).
+    """
+
+    context: str
+    target: str
+
+
+MC_TASKS: tuple[str, ...] = (
+    "hellaswag",
+    "piqa",
+    "arc_easy",
+    "arc_challenge",
+    "winogrande",
+    "sciq",
+)
+GEN_TASKS: tuple[str, ...] = ("lambada",)
+TASK_ALIASES: dict[str, str] = {"lambada_openai": "lambada"}
+TASK_PRESETS: dict[str, tuple[str, ...]] = {
+    "all": MC_TASKS + GEN_TASKS,
+    "full7": MC_TASKS + GEN_TASKS,
+}
+DEFAULT_TASKS: str = "hellaswag,piqa,arc_easy,arc_challenge,winogrande"
+
+
+def resolve_tasks(tasks_arg: str) -> list[str]:
+    """Parse a --tasks value into a normalized task list.
+
+    Supports comma-separated names, the `all` / `full7` presets, and alias
+    normalization (e.g. `lambada_openai` -> `lambada`). Raises ValueError on
+    unknown or empty selections.
+    """
+    known = set(MC_TASKS) | set(GEN_TASKS)
+    out: list[str] = []
+    for raw in str(tasks_arg).split(","):
+        name = raw.strip()
+        if not name:
+            continue
+        if name in TASK_PRESETS:
+            for preset_task in TASK_PRESETS[name]:
+                if preset_task not in out:
+                    out.append(preset_task)
+            continue
+        name = TASK_ALIASES.get(name, name)
+        if name not in known:
+            raise ValueError(
+                f"Unknown task {name!r}. Expected one of: {', '.join(MC_TASKS + GEN_TASKS)} "
+                f"or preset: {', '.join(sorted(TASK_PRESETS))}"
+            )
+        if name not in out:
+            out.append(name)
+    if not out:
+        raise ValueError("No tasks selected (empty --tasks value)")
+    return out
 
 
 def compute_bpb(nll_nats_sum: float, num_utf8_bytes: int) -> float:
@@ -117,6 +179,11 @@ def load_mc_task_from_bundle(
         candidates = ["arc_easy_test.jsonl", "arc_easy.jsonl"]
     elif task == "arc_challenge":
         candidates = ["arc_challenge_test.jsonl", "arc_challenge.jsonl"]
+    elif task == "sciq":
+        # Prefer the test split: lm-eval-harness evaluates sciq on test_split when
+        # defined (ConfigurableTask.eval_docs returns test_docs() first, and
+        # sciq.yaml sets test_split: test), else fall back to validation.
+        candidates = ["sciq_test.jsonl", "sciq.jsonl"]
 
     jsonl_path: Optional[Path] = None
     for name in candidates:
@@ -151,6 +218,53 @@ def load_mc_task_from_bundle(
             if task == "winogrande" and "<<<OPT>>>" not in ctx_str:
                 raise ValueError(f"{jsonl_path}:{lineno}: winogrande context missing '<<<OPT>>>'")
             items.append(MCItem(context=ctx_str, choices=choices, label=label))
+            if limit and len(items) >= limit:
+                break
+    return items
+
+
+def load_gen_task_from_bundle(
+    task: str, bundle_dir: Path, limit: Optional[int] = None
+) -> list[GenItem]:
+    """Load standardized GenItem records from a local JSONL eval bundle directory.
+
+    JSONL schema: one {"context": str, "target": str} object per line, where
+    `target` is the exact continuation string as scored (leading space included).
+    """
+    candidates = [f"{task}.jsonl"]
+    if task == "lambada":
+        candidates = ["lambada_openai.jsonl", "lambada.jsonl"]
+
+    jsonl_path: Optional[Path] = None
+    for name in candidates:
+        p = bundle_dir / name
+        if p.is_file():
+            jsonl_path = p
+            break
+    if jsonl_path is None:
+        raise FileNotFoundError(
+            f"Task {task!r} not found in bundle_dir {bundle_dir} (tried {candidates})"
+        )
+
+    items: list[GenItem] = []
+    with jsonl_path.open("r", encoding="utf-8") as f:
+        for lineno, line in enumerate(f, start=1):
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                row = json.loads(line)
+            except json.JSONDecodeError as err:
+                raise ValueError(f"Malformed JSON in {jsonl_path}:{lineno}: {err}") from err
+            if "context" not in row or "target" not in row:
+                raise ValueError(
+                    f"{jsonl_path}:{lineno}: generative rows need 'context' and 'target' keys"
+                )
+            context = str(row["context"])
+            target = str(row["target"])
+            if not target:
+                raise ValueError(f"{jsonl_path}:{lineno}: empty 'target' string")
+            items.append(GenItem(context=context, target=target))
             if limit and len(items) >= limit:
                 break
     return items
@@ -217,6 +331,29 @@ def load_mc_task(
             if limit and len(items) >= limit:
                 break
 
+    elif task == "sciq":
+        # lm-eval-harness sciq (lm_eval/tasks/sciq/sciq.yaml):
+        #   doc_to_text: "{{support.lstrip()}}\nQuestion: {{question}}\nAnswer:"
+        #   doc_to_choice: [distractor1, distractor2, distractor3, correct_answer]
+        #   doc_to_target: 3
+        # sciq.yaml defines test_split: test, and the harness evaluates on the test
+        # split when one is defined (ConfigurableTask.eval_docs prefers test_docs),
+        # so the reference split here is "test" (1000 items).
+        # Choices carry a leading space per this repo's MC convention (piqa/arc).
+        ds = load_dataset("allenai/sciq", split="test")
+        for row in ds:
+            support = str(row["support"]).lstrip()
+            ctx = f"{support}\nQuestion: {row['question']}\nAnswer:"
+            choices = [
+                " " + str(row["distractor1"]),
+                " " + str(row["distractor2"]),
+                " " + str(row["distractor3"]),
+                " " + str(row["correct_answer"]),
+            ]
+            items.append(MCItem(context=ctx, choices=choices, label=3))
+            if limit and len(items) >= limit:
+                break
+
     elif task == "winogrande":
         ds = load_dataset("allenai/winogrande", "winogrande_xl", split="validation")
         for row in ds:
@@ -240,9 +377,64 @@ def load_mc_task(
                 break
     else:
         raise ValueError(
-            f"Unknown task {task!r}. Expected: hellaswag, piqa, arc_easy, arc_challenge, winogrande"
+            f"Unknown task {task!r}. Expected MC tasks: {', '.join(MC_TASKS)} "
+            f"(generative tasks via load_gen_task: {', '.join(GEN_TASKS)})"
         )
 
+    return items
+
+
+def load_gen_task(
+    task: str,
+    limit: Optional[int] = None,
+    bundle_dir: Optional[Path] = None,
+) -> list[GenItem]:
+    """Load a generative exact-continuation benchmark from local JSONL bundle or HF Hub."""
+    if task not in GEN_TASKS:
+        raise ValueError(
+            f"Unknown generative task {task!r}. Expected: {', '.join(GEN_TASKS)}"
+        )
+    if bundle_dir is not None:
+        return load_gen_task_from_bundle(task, bundle_dir, limit=limit)
+
+    from datasets import load_dataset
+
+    items: list[GenItem] = []
+
+    if task == "lambada":
+        # lm-eval-harness lambada_openai (lm_eval/tasks/lambada/lambada_openai.yaml):
+        #   dataset: EleutherAI/lambada_openai (default config), test split (5153 items)
+        #   doc_to_text: "{{text.split(' ')[:-1]|join(' ')}}"
+        #   doc_to_target: "{{' '+text.split(' ')[-1]}}"
+        ds = None
+        last_err: Optional[Exception] = None
+        for repo, subset in (("EleutherAI/lambada_openai", None), ("cimec/lambada", "en")):
+            try:
+                if subset is None:
+                    ds = load_dataset(repo, split="test")
+                else:
+                    ds = load_dataset(repo, subset, split="test")
+                if last_err is not None:
+                    warnings.warn(
+                        f"EleutherAI/lambada_openai failed ({last_err!r}); fell back to "
+                        f"{repo}" + (f" (config {subset!r})" if subset else "") +
+                        " - item text may differ from the lm-eval-harness reference dataset",
+                        RuntimeWarning,
+                        stacklevel=2,
+                    )
+                break
+            except Exception as err:
+                last_err = err
+        if ds is None:
+            raise RuntimeError(f"Failed to load LAMBADA dataset: {last_err}")
+        for row in ds:
+            text = str(row["text"])
+            parts = text.split(" ")
+            items.append(
+                GenItem(context=" ".join(parts[:-1]), target=" " + parts[-1])
+            )
+            if limit and len(items) >= limit:
+                break
     return items
 
 
@@ -790,6 +982,217 @@ def evaluate_task(
     return res
 
 
+def _nll_to_ppl(mean_nll: float) -> float:
+    """exp(mean_nll) with an overflow clamp.
+
+    math.exp raises OverflowError for inputs above ~709.78 (float64 max exp),
+    which untrained/hostile models can easily exceed on generative targets.
+    """
+    return float("inf") if mean_nll > 709.0 else float(math.exp(mean_nll))
+
+
+@torch.inference_mode()
+def evaluate_gen_task(
+    model,
+    tokenizer,
+    task: str,
+    items: list[GenItem],
+    device: torch.device,
+    max_seq_len: int,
+    num_loops: Optional[int],
+    autocast_ctx,
+    batch_size: int = 64,
+    max_tokens_per_batch: int = 16384,
+    lm_head_chunk_size: int = 512,
+    chatml: bool = False,
+    loopcd_mode: str = "none",
+    loopcd_early_loop: int = 1,
+    loopcd_alpha: float = 0.0,
+    loopcd_beta: float = 0.0,
+) -> dict[str, Any]:
+    """Exact-continuation generative eval (LAMBADA-style), matching lm-eval-harness
+    `loglikelihood` semantics for lambada_openai:
+
+    - `acc`: fraction of items where every target token equals the greedy argmax
+      (harness `is_greedy = (argmax(logits) == cont_tokens).all()`), computed
+      teacher-forced in a single forward pass per item.
+    - `ppl`: exp(mean over scored items of the target continuation NLL), matching
+      the harness `perplexity` aggregation `exp(-mean(per-doc logprob))`.
+
+    Items that cannot be tokenized/scored count as `acc` failures and are excluded
+    from `ppl` (reported via `n_scored`).
+    """
+    total = len(items)
+    t0 = time.perf_counter()
+
+    # Pre-tokenize all (context, target) pairs once (encoding shared context once per item).
+    # Entry: (item_idx, inp_ids, tgt_slice, lo)
+    entries: list[tuple[int, list[int], list[int], int]] = []
+    for item_idx, item in enumerate(items):
+        eff_ctx = (
+            _format_chatml_context(item.context, tokenizer=tokenizer)
+            if chatml
+            else item.context
+        )
+        eff_target = (
+            item.target[1:] if (chatml and item.target.startswith(" ")) else item.target
+        )
+        ctx_ids = tokenizer.encode(eff_ctx, add_special_tokens=False)
+        ctx_ids = _prepend_bos_if_needed(ctx_ids, _should_prepend_bos(tokenizer))
+        tok = _tokenize_completion(tokenizer, eff_ctx, eff_target, max_seq_len, ctx_ids=ctx_ids)
+        if tok is not None:
+            inp_ids, tgt_slice, lo = tok
+            entries.append((item_idx, inp_ids, tgt_slice, lo))
+
+    # Sort by sequence length ascending so batched sequences have minimal right-padding.
+    entries.sort(key=lambda e: len(e[1]))
+
+    eff_bs = max(1, int(batch_size))
+    eff_max_toks = max(1, int(max_tokens_per_batch))
+    tok_emb = getattr(model, "tok_emb", None)
+    use_hidden_path = (tok_emb is not None) and (not bool(getattr(model, "use_quad_rbf_head", False)))
+    lm_bias = getattr(model, "vocab_bias", None) if use_hidden_path else None
+    loopcd_kwargs = _build_loopcd_kwargs(
+        model, loopcd_mode, loopcd_early_loop, loopcd_alpha, loopcd_beta
+    )
+
+    correct = 0
+    scored = 0
+    nll_sum = 0.0
+    idx = 0
+    n_entries = len(entries)
+    while idx < n_entries:
+        batch: list[tuple[int, list[int], list[int], int]] = []
+        max_len = 0
+        while idx < n_entries and len(batch) < eff_bs:
+            cand = entries[idx]
+            cand_len = len(cand[1])
+            new_max = max(max_len, cand_len)
+            if batch and (len(batch) + 1) * new_max > eff_max_toks:
+                break
+            batch.append(cand)
+            max_len = new_max
+            idx += 1
+
+        B = len(batch)
+        inp_cpu = torch.zeros((B, max_len), dtype=torch.long)
+        flat_tgts: list[int] = []
+        seg_lens: list[int] = []
+        for b, (_, inp_ids, tgt_slice, _) in enumerate(batch):
+            seq_len = len(inp_ids)
+            inp_cpu[b, :seq_len] = torch.tensor(inp_ids, dtype=torch.long)
+            flat_tgts.extend(tgt_slice)
+            seg_lens.append(len(tgt_slice))
+        inp_dev = inp_cpu.to(device)
+        tgts_dev = torch.tensor(flat_tgts, dtype=torch.long, device=device)
+
+        if use_hidden_path:
+            with autocast_ctx():
+                out = model(
+                    inp_dev,
+                    num_loops=num_loops,
+                    return_logits=False,
+                    return_final_hidden=True,
+                    **loopcd_kwargs,
+                )
+            h_final = out.final_hidden  # (B, max_len, d_emb)
+            comp_h = torch.cat(
+                [h_final[b, lo : len(inp_ids)] for b, (_, inp_ids, _, lo) in enumerate(batch)],
+                dim=0,
+            )
+            early_hidden = getattr(out, "loopcd_early_hidden", None)
+            early_comp_h = (
+                torch.cat(
+                    [
+                        early_hidden[b, lo : len(inp_ids)]
+                        for b, (_, inp_ids, _, lo) in enumerate(batch)
+                    ],
+                    dim=0,
+                )
+                if early_hidden is not None
+                else None
+            )
+            bias = (
+                lm_bias.to(dtype=comp_h.dtype, device=comp_h.device)
+                if lm_bias is not None
+                and (lm_bias.dtype != comp_h.dtype or lm_bias.device != comp_h.device)
+                else lm_bias
+            )
+            M = comp_h.shape[0]
+            cs = max(1, int(lm_head_chunk_size))
+            lp_out = torch.empty((M,), dtype=torch.float32, device=comp_h.device)
+            greedy_out = torch.empty((M,), dtype=torch.bool, device=comp_h.device)
+            for start in range(0, M, cs):
+                end = min(start + cs, M)
+                with autocast_ctx():
+                    logits = F.linear(comp_h[start:end], tok_emb.weight, bias)
+                    if early_comp_h is not None:
+                        early_logits = F.linear(early_comp_h[start:end], tok_emb.weight, bias)
+                        logits = apply_loopcd_logits(
+                            logits,
+                            early_logits,
+                            alpha=loopcd_alpha,
+                            beta=loopcd_beta,
+                        )
+                logits_f = logits.float()
+                log_probs = F.log_softmax(logits_f, dim=-1)
+                lp_out[start:end] = log_probs.gather(
+                    -1, tgts_dev[start:end].unsqueeze(-1)
+                ).squeeze(-1)
+                greedy_out[start:end] = logits_f.argmax(dim=-1) == tgts_dev[start:end]
+        else:
+            logits_b = _forward_logits(
+                model, inp_dev, num_loops, autocast_ctx, loopcd_kwargs=loopcd_kwargs
+            )
+            comp_logits = torch.cat(
+                [logits_b[b, lo : len(inp_ids)] for b, (_, inp_ids, _, lo) in enumerate(batch)],
+                dim=0,
+            )
+            comp_logits_f = comp_logits.float()
+            log_probs = F.log_softmax(comp_logits_f, dim=-1)
+            lp_out = log_probs.gather(-1, tgts_dev.unsqueeze(-1)).squeeze(-1)
+            greedy_out = comp_logits_f.argmax(dim=-1) == tgts_dev
+
+        # Batched device-to-host syncs: one .tolist() per quantity per batch
+        # instead of 2 * B per-item .item() syncs.
+        seq_lps = torch.stack([seg.sum() for seg in lp_out.split(seg_lens)]).tolist()
+        seq_greedy = torch.stack([seg.all() for seg in greedy_out.split(seg_lens)]).tolist()
+        for (_, _, _, _), s_lp, s_greedy in zip(batch, seq_lps, seq_greedy):
+            nll_sum += -float(s_lp)
+            scored += 1
+            if s_greedy:
+                correct += 1
+
+    dt = time.perf_counter() - t0
+    mean_nll = nll_sum / scored if scored > 0 else float("nan")
+    res: dict[str, Any] = {
+        "task": task,
+        "kind": "generative",
+        "n": total,
+        "n_scored": scored,
+        "acc": correct / max(1, total),
+        "ppl": _nll_to_ppl(mean_nll) if scored > 0 else float("nan"),
+        "mean_target_nll": mean_nll,
+        "seconds": round(dt, 2),
+    }
+    return res
+
+
+def compute_mc_means(results: list[dict[str, Any]]) -> tuple[float, float]:
+    """Mean acc/acc_norm over MC-task results only.
+
+    Generative tasks (e.g. lambada) report on their own lines and are excluded
+    here so the MC `MEAN` stays comparable with earlier runs.
+    """
+    mc = [r for r in results if r.get("kind", "mc") == "mc"]
+    if not mc:
+        return float("nan"), float("nan")
+    return (
+        sum(float(r["acc"]) for r in mc) / len(mc),
+        sum(float(r["acc_norm"]) for r in mc) / len(mc),
+    )
+
+
 def _safe_torch_load(path: Path | str, map_location: Any = "cpu") -> Any:
     try:
         return torch.load(path, map_location=map_location, weights_only=True)
@@ -1020,8 +1423,12 @@ def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
     p.add_argument(
         "--tasks",
         type=str,
-        default="hellaswag,piqa,arc_easy,arc_challenge,winogrande",
-        help="Comma-separated list of tasks (supported: hellaswag, piqa, arc_easy, arc_challenge, winogrande)",
+        default=DEFAULT_TASKS,
+        help=(
+            "Comma-separated tasks (supported: hellaswag, piqa, arc_easy, arc_challenge, "
+            "winogrande, sciq, lambada/lambada_openai) or preset: all, full7 "
+            f"(default: {DEFAULT_TASKS})"
+        ),
     )
     p.add_argument(
         "--bundle-dir",
@@ -1165,7 +1572,10 @@ def main(argv: Optional[list[str]] = None) -> dict:
         num_loops = args.num_loops if args.num_loops > 0 else None
         effective_loops = num_loops or (cfg.default_num_loops if cfg.is_looped else 1)
 
-    tasks = [t.strip() for t in args.tasks.split(",") if t.strip()]
+    try:
+        tasks = resolve_tasks(args.tasks)
+    except ValueError as err:
+        raise SystemExit(f"eval_mc: {err}") from err
     limit = args.limit if args.limit > 0 else None
     want_bpb = bool(args.bpb or args.tier0_metrics)
     want_brier = bool(args.brier or args.tier0_metrics)
@@ -1188,13 +1598,40 @@ def main(argv: Optional[list[str]] = None) -> dict:
 
     results: list[dict[str, Any]] = []
     bundle_dir = Path(args.bundle_dir) if args.bundle_dir else None
-    first_task_items: Optional[list[MCItem]] = None
-    first_task_name = ""
-    for task_idx, task in enumerate(tasks):
+    first_mc_task_name = ""
+    first_mc_items: Optional[list[MCItem]] = None
+    mc_task_count = 0
+    for task in tasks:
+        if task in GEN_TASKS:
+            gen_items = load_gen_task(task, limit=limit, bundle_dir=bundle_dir)
+            res = evaluate_gen_task(
+                model,
+                tokenizer,
+                task,
+                gen_items,
+                device,
+                max_seq_len,
+                num_loops,
+                autocast_ctx,
+                batch_size=args.batch_size,
+                max_tokens_per_batch=args.max_tokens_per_batch,
+                chatml=args.chatml,
+                loopcd_mode=args.loopcd_mode,
+                loopcd_early_loop=args.loopcd_early_loop,
+                loopcd_alpha=args.loopcd_alpha,
+                loopcd_beta=args.loopcd_beta,
+            )
+            results.append(res)
+            print(
+                f"  {task:12s} | n={res['n']:4d} | acc={res['acc']*100:5.2f}% | "
+                f"ppl={res['ppl']:.3f} | {res['seconds']:.1f}s",
+                flush=True,
+            )
+            continue
         items = load_mc_task(task, limit=limit, bundle_dir=bundle_dir)
-        if task_idx == 0:
-            first_task_name = task
-            first_task_items = items[: args.val_mc_limit] if args.val_mc_limit > 0 else items
+        if mc_task_count == 0:
+            first_mc_task_name = task
+            first_mc_items = items[: args.val_mc_limit] if args.val_mc_limit > 0 else items
         res = evaluate_task(
             model,
             tokenizer,
@@ -1213,8 +1650,10 @@ def main(argv: Optional[list[str]] = None) -> dict:
             loopcd_beta=args.loopcd_beta,
             compute_brier=want_brier,
             compute_bpb_metric=want_bpb,
-            collect_effective_rank=(want_erank and task_idx == 0),
+            collect_effective_rank=(want_erank and mc_task_count == 0),
         )
+        res["kind"] = "mc"
+        mc_task_count += 1
         results.append(res)
         extras: list[str] = []
         if "brier" in res:
@@ -1230,12 +1669,12 @@ def main(argv: Optional[list[str]] = None) -> dict:
             flush=True,
         )
 
-    mean_acc = sum(r["acc"] for r in results) / max(1, len(results))
-    mean_acc_norm = sum(r["acc_norm"] for r in results) / max(1, len(results))
-    print(
-        f"  {'MEAN':12s} | acc={mean_acc*100:5.2f}% | acc_norm={mean_acc_norm*100:5.2f}%",
-        flush=True,
-    )
+    mean_acc, mean_acc_norm = compute_mc_means(results)
+    if mc_task_count > 0:
+        print(
+            f"  {'MEAN':12s} | acc={mean_acc*100:5.2f}% | acc_norm={mean_acc_norm*100:5.2f}%",
+            flush=True,
+        )
 
     loop_scaling_summary: Optional[dict[str, Any]] = None
     if loop_scaling_list:
@@ -1250,8 +1689,8 @@ def main(argv: Optional[list[str]] = None) -> dict:
             val_batches=args.val_batches,
             val_seq_len=args.val_seq_len,
             val_batch_size=args.val_batch_size,
-            fallback_task=first_task_name,
-            fallback_items=first_task_items,
+            fallback_task=first_mc_task_name,
+            fallback_items=first_mc_items,
             batch_size=args.batch_size,
             max_tokens_per_batch=args.max_tokens_per_batch,
             chatml=args.chatml,
@@ -1282,8 +1721,8 @@ def main(argv: Optional[list[str]] = None) -> dict:
         "loopcd_beta": args.loopcd_beta,
         "param_counts": param_counts,
         "tasks": results,
-        "mean_acc": mean_acc,
-        "mean_acc_norm": mean_acc_norm,
+        "mean_acc": mean_acc if mc_task_count > 0 else None,
+        "mean_acc_norm": mean_acc_norm if mc_task_count > 0 else None,
     }
     if want_brier and results:
         briers = [r["brier"] for r in results if "brier" in r and math.isfinite(r["brier"])]
