@@ -514,6 +514,8 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--max-wall-mins", type=float, default=510, help="Kaggle wall-clock cutoff in minutes (0 disables)")
     p.add_argument("--resume", default="", help="'' | 'auto' | local path | http(s) URL")
     p.add_argument("--backup-url", default="", help="HTTP PUT base URL for async checkpoint upload")
+    p.add_argument("--backup-timeout", type=float, default=1800,
+                   help="Per-file checkpoint upload timeout in seconds (>=1800 for 1 GB+ checkpoints)")
     p.add_argument("--backup-dir", default="", help="Optional local directory to mirror checkpoints")
     p.add_argument("--keep-last", type=int, default=1)
     p.add_argument("--export-pt", action=argparse.BooleanOptionalAction, default=True, help="Export PyTorch .pt checkpoints")
@@ -845,7 +847,7 @@ def main(argv: Optional[list[str]] = None) -> int:
             return {k: jax.device_put(v, sharding.micro) for k, v in fields.items()}
 
         # --- checkpointing helpers ------------------------------------------------
-        uploader = ckpt.AsyncCheckpointUploader() if args.backup_url else None
+        uploader = ckpt.AsyncCheckpointUploader(upload_timeout=args.backup_timeout) if args.backup_url else None
 
         def _upload(local_path: Path, remote_name: str) -> None:
             if uploader is not None and args.backup_url:

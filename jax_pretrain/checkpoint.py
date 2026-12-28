@@ -473,7 +473,7 @@ def backup_checkpoint(path: Path, backup_dir: str = "", backup_url: str = "") ->
 
     if backup_url:
         try:
-            _http_put_file(path, _join_url(backup_url, path.name), timeout=300)
+            _http_put_file(path, _join_url(backup_url, path.name), timeout=1800)
         except Exception as err:
             print(
                 f"[backup-url] warning: failed to upload {path.name}: "
@@ -1042,7 +1042,7 @@ class AsyncCheckpointUploader:
     CP_HKUB_PASS) and are never printed to logs.
     """
 
-    def __init__(self, max_workers: int = 1, upload_timeout: float = 600) -> None:
+    def __init__(self, max_workers: int = 1, upload_timeout: float = 1800) -> None:
         if max_workers < 1:
             raise ValueError("max_workers must be >= 1")
         self._upload_timeout = float(upload_timeout)
