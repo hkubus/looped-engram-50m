@@ -66,6 +66,16 @@ class RetentionGateError(ValueError):
     """Raised when a merged checkpoint fails the exclusive-fact retention gate."""
 
 
+def _find_nonfinite_keys(sd: dict[str, torch.Tensor]) -> list[str]:
+    """Return float-tensor keys containing NaN or Inf (empty when all finite)."""
+    bad: list[str] = []
+    for k, v in sd.items():
+        if isinstance(v, torch.Tensor) and v.is_floating_point():
+            if not bool(torch.isfinite(v).all().item()):
+                bad.append(k)
+    return bad
+
+
 def engram_exclusive_retention(
     source_sds: Sequence[dict[str, torch.Tensor]],
     merged_sd: dict[str, torch.Tensor],
@@ -75,6 +85,7 @@ def engram_exclusive_retention(
     retain_cosine: float = 0.90,
     retain_drift: float = 0.35,
     min_row_norm: float = 1e-12,
+    chunk_rows: int = 4096,
 ) -> dict[str, Any]:
     """Probe how many source-exclusive Engram rows the merged state dict retains.
 
@@ -85,15 +96,23 @@ def engram_exclusive_retention(
 
       - For every floating-point Engram key, each row (dim-0 slice; a 1-D tensor
         counts as one row) is owned by the source with the largest row norm
-        (ties break toward the later source, i.e. the fine-tuned one in WiSE-FT).
+        (ties break toward the later source, i.e. the fine-tuned one in WiSE-FT;
+        implemented as a flip+argmax so no additive epsilon can overwhelm tiny
+        norms).
       - A row is EXCLUSIVE when its owner norm is >= `min_row_norm` and at least
         one other source disagrees with the owner's direction
         (cosine <= `exclusive_cosine_max`). Rows all sources agree on carry no
         exclusive knowledge and are not counted.
-      - An exclusive row is RETAINED when the merged row stays close to its owner:
-        cosine(merged, owner) >= `retain_cosine` OR relative drift
-        |merged - owner| / |owner| <= `retain_drift`.
+      - An exclusive row is RETAINED only when the merged row stays close to its
+        owner in BOTH direction and magnitude: cosine(merged, owner) >=
+        `retain_cosine` AND relative drift |merged - owner| / |owner| <=
+        `retain_drift`. (Cosine alone is scale-invariant, so a row shrunk to
+        0.1% of its magnitude would otherwise pass.)
+      - Non-finite (NaN/Inf) values in any probed source or merged tensor raise
+        `RetentionGateError` immediately instead of silently dropping rows from
+        the contested set.
 
+    Rows are processed in chunks of `chunk_rows` to bound peak CPU memory.
     Returns a dict with `retention` in [0, 1] (1.0 when no exclusive rows exist:
     vacuous pass), plus exact counters and per-key breakdowns for the manifest.
     """
@@ -104,6 +123,8 @@ def engram_exclusive_retention(
         norm_w = [1.0 / n] * n
     else:
         norm_w = normalize_weights(source_weights, n)
+    if chunk_rows < 1:
+        raise ValueError(f"chunk_rows must be >= 1, got {chunk_rows}")
 
     per_key: dict[str, Any] = {}
     total_contested = 0
@@ -131,6 +152,19 @@ def engram_exclusive_retention(
         if merged_t.shape != ref.shape:
             continue
 
+        # Non-finite weights must fail loudly, never silently skip rows.
+        for idx, t in enumerate(tensors):
+            if not bool(torch.isfinite(t).all().item()):
+                raise RetentionGateError(
+                    f"non-finite (NaN/Inf) values in source checkpoint {idx} tensor {key!r}; "
+                    f"refusing to evaluate retention on corrupted weights"
+                )
+        if not bool(torch.isfinite(merged_t).all().item()):
+            raise RetentionGateError(
+                f"non-finite (NaN/Inf) values in merged tensor {key!r}; "
+                f"refusing to evaluate retention on corrupted weights"
+            )
+
         # Normalize every tensor to [R, D] rows (1-D tensors become a single row).
         if ref.dim() == 1:
             tensors = [t.unsqueeze(0) for t in tensors]
@@ -141,37 +175,47 @@ def engram_exclusive_retention(
         stacked = torch.stack(tensors, dim=0)  # [S, R, D]
         s_count, r_count, _ = stacked.shape
 
-        norms = stacked.norm(dim=-1)  # [S, R]
-        # Owner = largest row norm; ties break toward the later source index.
-        # Computed in float64 so the tie-break epsilon survives (float32 cannot
-        # represent 1 + 1e-9).
-        tie_break = torch.arange(s_count, dtype=torch.float64).unsqueeze(1) * 1e-9
-        owner_idx = (norms.to(torch.float64) + tie_break).argmax(dim=0)  # [R]
-        owner_norm = norms.max(dim=0).values  # [R]
-        rows_arange = torch.arange(r_count)
-        owner_rows = stacked[owner_idx, rows_arange]  # [R, D]
+        n_contested = 0
+        n_retained = 0
+        for start in range(0, r_count, chunk_rows):
+            end = min(start + chunk_rows, r_count)
+            chunk = stacked[:, start:end, :]  # [S, r, D]
+            merged_chunk = merged_t[start:end, :]  # [r, D]
+            r_chunk = end - start
 
-        # Cosine of every source row against its owner row.
-        stacked_n = stacked / stacked.norm(dim=-1, keepdim=True).clamp(min=1e-12)
-        owner_n = owner_rows / owner_rows.norm(dim=-1, keepdim=True).clamp(min=1e-12)
-        cos_to_owner = torch.einsum("srd,rd->sr", stacked_n, owner_n)  # [S, R]
-        # Min cosine over the NON-owner sources (owner itself always cosines 1.0).
-        owner_mask = torch.zeros_like(cos_to_owner, dtype=torch.bool)
-        owner_mask[owner_idx, rows_arange] = True
-        masked = cos_to_owner.masked_fill(owner_mask, float("inf"))
-        min_other_cos = masked.min(dim=0).values  # [R]; inf when S == 1
+            norms = chunk.norm(dim=-1)  # [S, r]
+            # Owner = largest row norm; ties break toward the LATER source index
+            # via flip+argmax (no additive epsilon, so tiny norms are never
+            # overwhelmed by a tie-break constant).
+            owner_idx = (s_count - 1) - norms.flip(0).argmax(dim=0)  # [r]
+            owner_norm = norms.max(dim=0).values  # [r]
+            rows_arange = torch.arange(r_chunk)
+            owner_rows = chunk[owner_idx, rows_arange]  # [r, D]
 
-        contested = (owner_norm >= min_row_norm) & (min_other_cos <= exclusive_cosine_max)
-        if s_count < 2:
-            contested = torch.zeros_like(contested)
+            # Cosine of every source row against its owner row.
+            chunk_n = chunk / chunk.norm(dim=-1, keepdim=True).clamp(min=1e-12)
+            owner_n = owner_rows / owner_rows.norm(dim=-1, keepdim=True).clamp(min=1e-12)
+            cos_to_owner = torch.einsum("srd,rd->sr", chunk_n, owner_n)  # [S, r]
+            # Min cosine over the NON-owner sources (owner itself cosines 1.0).
+            owner_mask = torch.zeros_like(cos_to_owner, dtype=torch.bool)
+            owner_mask[owner_idx, rows_arange] = True
+            masked = cos_to_owner.masked_fill(owner_mask, float("inf"))
+            min_other_cos = masked.min(dim=0).values  # [r]; inf when S == 1
 
-        merged_n = merged_t / merged_t.norm(dim=-1, keepdim=True).clamp(min=1e-12)
-        cos_merged = torch.einsum("rd,rd->r", merged_n, owner_n)
-        rel_drift = (merged_t - owner_rows).norm(dim=-1) / owner_norm.clamp(min=1e-12)
-        retained = (cos_merged >= retain_cosine) | (rel_drift <= retain_drift)
+            contested = (owner_norm >= min_row_norm) & (min_other_cos <= exclusive_cosine_max)
+            if s_count < 2:
+                contested = torch.zeros_like(contested)
 
-        n_contested = int(contested.sum().item())
-        n_retained = int((contested & retained).sum().item())
+            merged_n = merged_chunk / merged_chunk.norm(dim=-1, keepdim=True).clamp(min=1e-12)
+            cos_merged = torch.einsum("rd,rd->r", merged_n, owner_n)
+            rel_drift = (merged_chunk - owner_rows).norm(dim=-1) / owner_norm.clamp(min=1e-12)
+            # BOTH direction (cosine) and magnitude (relative drift) must hold:
+            # cosine alone is scale-invariant and would pass destroyed rows.
+            retained = (cos_merged >= retain_cosine) & (rel_drift <= retain_drift)
+
+            n_contested += int(contested.sum().item())
+            n_retained += int((contested & retained).sum().item())
+
         total_contested += n_contested
         total_retained += n_retained
         per_key[key] = {
@@ -190,6 +234,7 @@ def engram_exclusive_retention(
         "exclusive_cosine_max": exclusive_cosine_max,
         "retain_cosine": retain_cosine,
         "retain_drift": retain_drift,
+        "chunk_rows": chunk_rows,
         "source_weights": [round(w, 6) for w in norm_w],
         "per_key": per_key,
     }
@@ -259,7 +304,11 @@ def merge_state_dicts(
                 # selected source instead of always taking the base checkpoint.
                 src_idx = max(range(n), key=lambda i: key_w[i])
                 ref_t = state_dicts[src_idx][k]
-            for idx, sd in enumerate(state_dicts[1:], start=1):
+            # Check EVERY source against the selected buffer (including index 0
+            # when src_idx != 0), so a diverging buffer is never silently skipped.
+            for idx, sd in enumerate(state_dicts):
+                if idx == src_idx:
+                    continue
                 if not torch.equal(sd[k], ref_t):
                     warnings.warn(
                         f"Non-floating buffer {k!r} differs at checkpoint {idx}; keeping "
@@ -310,6 +359,14 @@ _STRUCTURAL_CONFIG_KEYS: tuple[str, ...] = (
     "per_head_qk_norm",
     "nope_layer_indices",
     "coda_free_intermediate_exits",
+    # v4 architecture flags (config.py ModelConfig defaults mirrored below).
+    "use_powlu",
+    "use_olt",
+    "use_deltaloop",
+    "use_quad_rbf_head",
+    "loop_mup_r_ref",
+    "engram_version",
+    "engram_loop_depth_decay",
 )
 
 _DEFAULT_STRUCTURAL_VALUES: dict[str, Any] = {
@@ -328,6 +385,13 @@ _DEFAULT_STRUCTURAL_VALUES: dict[str, Any] = {
     "per_head_qk_norm": False,
     "nope_layer_indices": (),
     "coda_free_intermediate_exits": False,
+    "use_powlu": False,
+    "use_olt": False,
+    "use_deltaloop": False,
+    "use_quad_rbf_head": False,
+    "loop_mup_r_ref": 0,
+    "engram_version": 2,
+    "engram_loop_depth_decay": 0.35,
 }
 
 
@@ -405,6 +469,7 @@ def merge_checkpoints(
     min_engram_retention: float = 0.80,
     engram_alpha: Optional[float] = None,
     keep_engram_from: Optional[str | int] = None,
+    retention_chunk_rows: int = 4096,
 ) -> dict[str, Any]:
     """Load N checkpoints, merge their `model_state_dict`, and atomically save to `out_path`.
 
@@ -418,6 +483,13 @@ def merge_checkpoints(
         the fraction of source-exclusive Engram rows the merged checkpoint
         retains; below this gate (default 0.80; 0.0 disables) a
         `RetentionGateError` is raised and NO output file is written.
+
+    Memory hygiene: heavy non-model payload keys (optimizer/scaler/data/rng
+    state) are dropped immediately after each load, and the retention probe
+    processes rows in chunks of `retention_chunk_rows`, so peak CPU RAM stays
+    bounded by the model weights themselves rather than full training payloads.
+    Non-finite (NaN/Inf) weights in any source or in the merged result raise
+    `RetentionGateError` immediately.
     """
     paths = [Path(p) for p in ckpt_paths]
     if not paths:
@@ -461,15 +533,39 @@ def merge_checkpoints(
             return engram_w
         return None
 
-    payloads = [torch.load(p, map_location="cpu", weights_only=False) for p in paths]
-    validate_configs_compatible(payloads, paths)
-    state_dicts = []
-    for p, pl in zip(paths, payloads):
+    # Load one checkpoint at a time and drop heavy non-model payload keys
+    # (optimizer/scaler/data/rng state) immediately so peak RAM stays bounded
+    # by the model weights instead of full training payloads.
+    _HEAVY_KEYS = ("optimizer_state_dict", "scaler_state_dict", "data_state", "rng_state")
+    metas: list[dict[str, Any]] = []
+    state_dicts: list[dict[str, torch.Tensor]] = []
+    for p in paths:
+        pl = torch.load(p, map_location="cpu", weights_only=False)
         if "model_state_dict" not in pl:
             raise KeyError(f"Checkpoint {p} missing 'model_state_dict'")
         state_dicts.append(pl["model_state_dict"])
+        metas.append({k: v for k, v in pl.items() if k not in _HEAVY_KEYS and k != "model_state_dict"})
+        del pl
+
+    validate_configs_compatible(metas, paths)
+
+    # Non-finite weights must fail immediately, never merge silently.
+    for p, sd in zip(paths, state_dicts):
+        bad = _find_nonfinite_keys(sd)
+        if bad:
+            raise RetentionGateError(
+                f"non-finite (NaN/Inf) values in {p} tensors {bad[:5]}; refusing to merge "
+                f"corrupted weights"
+            )
 
     merged_sd = merge_state_dicts(state_dicts, norm_w, key_weight_fn=key_weight_fn)
+
+    bad_merged = _find_nonfinite_keys(merged_sd)
+    if bad_merged:
+        raise RetentionGateError(
+            f"non-finite (NaN/Inf) values produced in merged tensors {bad_merged[:5]}; "
+            f"refusing to write {out_path}"
+        )
 
     # Exclusive-fact retention gate (arXiv:2612.30467): probe BEFORE writing
     # anything so a rejected merge leaves no artifact behind.
@@ -478,7 +574,9 @@ def merge_checkpoints(
         is_engram_key(k) and isinstance(v, torch.Tensor) and v.is_floating_point()
         for k, v in state_dicts[0].items()
     ):
-        retention_probe = engram_exclusive_retention(state_dicts, merged_sd, norm_w)
+        retention_probe = engram_exclusive_retention(
+            state_dicts, merged_sd, norm_w, chunk_rows=retention_chunk_rows
+        )
         if min_engram_retention > 0.0 and retention_probe["retention"] < min_engram_retention:
             raise RetentionGateError(
                 f"engram exclusive-fact retention {retention_probe['retention']:.4f} "
@@ -490,12 +588,10 @@ def merge_checkpoints(
             )
 
 
-    # Preserve metadata from the first (base) checkpoint, omitting heavy optimizer/scaler state.
-    base_pl = payloads[0]
+    # Preserve metadata from the first (base) checkpoint (heavy keys already dropped).
+    base_pl = metas[0]
     out_payload: dict[str, Any] = {}
     for k, v in base_pl.items():
-        if k in ("model_state_dict", "optimizer_state_dict", "scaler_state_dict", "data_state", "rng_state"):
-            continue
         out_payload[k] = dict(v) if k == "config" and isinstance(v, dict) else v
 
     # Propagate max(max_trained_loops) across merged checkpoint configs so merging a base R=4
@@ -503,7 +599,7 @@ def merge_checkpoints(
     # while never letting an unset (0) checkpoint's default_num_loops artificially inflate max_mtl.
     if isinstance(out_payload.get("config"), dict):
         explicit_mtls: list[int] = []
-        for pl in payloads:
+        for pl in metas:
             cfg_d = pl.get("config")
             if not isinstance(cfg_d, dict):
                 continue
@@ -527,8 +623,8 @@ def merge_checkpoints(
         "keep_engram_from": (keep_idx if keep_engram_from is not None else None),
         "min_engram_retention": float(min_engram_retention),
         "engram_retention": retention_probe,
-        "source_steps": [pl.get("step") for pl in payloads],
-        "source_tokens_seen": [pl.get("tokens_seen") for pl in payloads],
+        "source_steps": [pl.get("step") for pl in metas],
+        "source_tokens_seen": [pl.get("tokens_seen") for pl in metas],
         "max_trained_loops": (
             out_payload["config"].get("max_trained_loops")
             if isinstance(out_payload.get("config"), dict)
@@ -675,6 +771,13 @@ def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
         "exit 3) when the merged checkpoint retains less than this fraction of "
         "source-exclusive Engram rows (default 0.80; 0.0 disables).",
     )
+    p.add_argument(
+        "--retention-chunk-rows",
+        type=int,
+        default=4096,
+        help="Row chunk size for the fp32 retention probe (bounds peak CPU RAM; "
+        "default 4096).",
+    )
     # Eval gate mode
     p.add_argument(
         "--eval-gate",
@@ -728,6 +831,7 @@ def main(argv: Optional[list[str]] = None) -> int:
                 args.out,
                 alpha=alpha,
                 min_engram_retention=args.min_engram_retention,
+                retention_chunk_rows=args.retention_chunk_rows,
                 engram_alpha=args.engram_alpha,
                 keep_engram_from=args.keep_engram_from,
             )
@@ -738,6 +842,7 @@ def main(argv: Optional[list[str]] = None) -> int:
                 weights=args.weights,
                 alpha=args.alpha,
                 min_engram_retention=args.min_engram_retention,
+                retention_chunk_rows=args.retention_chunk_rows,
                 engram_alpha=args.engram_alpha,
                 keep_engram_from=args.keep_engram_from,
             )

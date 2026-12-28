@@ -81,9 +81,13 @@ from reasoning_tasks import ContaminationFilter  # noqa: E402
 _FORBIDDEN_SUBSTRINGS = ("<|im_start|>", "<|im_end|>", "<|endoftext|>")
 _CALC_TAG_RE = re.compile(r"<<[^<>]*>>")
 _THINK_BLOCK_RE = re.compile(r"<think>\s*(.*?)\s*</think>", re.DOTALL | re.IGNORECASE)
-_BOXED_RE = re.compile(r"\\boxed\{([^{}]*)\}")
 _META_ANS_RE = re.compile(r"the\s+answer\s+is\s*:?\s*", re.IGNORECASE)
 _NUM_RE = re.compile(r"[-+]?(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?")
+# Whole-string plain number (int/decimal, optional commas/sign/currency): these can
+# use the `#### <num>` gsm8k contract. Anything else (fractions like "1/2", latex
+# like "\frac{1}{2}", expressions) must stay verbatim in \boxed{...} form because
+# the numeric extractors corrupt them (e.g. "1/2" -> "2").
+_PLAIN_NUMBER_RE = re.compile(r"^[-+]?\$?[\d,]*\.?\d+\$?$")
 _CODE_FENCE_RE = re.compile(r"```[a-zA-Z0-9_+-]*\n(.*?)```", re.DOTALL)
 
 # Degenerate repetition: same short line repeated many times, or a repeated word cycle.
@@ -523,10 +527,60 @@ def _truncate_text_to_tokens(tokenizer, text: str, max_tokens: int) -> str:
     return best.rstrip() if best else text[: max_tokens * 4]
 
 
+def _extract_all_boxed(text: str) -> list[str]:
+    """Return the contents of every \\boxed{...} in text, in order.
+
+    Brace-depth parser (same algorithm as eval_reasoning._extract_last_boxed):
+    the old flat regex `\\boxed\{([^{}]*)\}` could not match nested braces and
+    silently corrupted answers like `\boxed{\frac{1}{2}}` (dropped the box and
+    let a later `_last_number` scan turn "1/2" into "2").
+    """
+    out: list[str] = []
+    marker = "\\boxed{"
+    pos = 0
+    text = text or ""
+    while True:
+        idx = text.find(marker, pos)
+        if idx == -1:
+            break
+        start = idx + len(marker)
+        depth = 1
+        i = start
+        while i < len(text) and depth > 0:
+            ch = text[i]
+            if ch == "{":
+                depth += 1
+            elif ch == "}":
+                depth -= 1
+            i += 1
+        if depth != 0:
+            break  # unbalanced: stop, keep what was cleanly extracted so far
+        out.append(text[start : i - 1].strip())
+        pos = i
+    return out
+
+
 def _extract_boxed_answer(text: str) -> Optional[str]:
-    """Return the last \\boxed{...} content in text, or None."""
-    matches = _BOXED_RE.findall(text or "")
-    return matches[-1].strip() if matches else None
+    """Return the last \\boxed{...} content in text (brace-depth aware), or None."""
+    matches = _extract_all_boxed(text)
+    return matches[-1] if matches else None
+
+
+def _exact_answer_string(text: str) -> Optional[str]:
+    """Return the stripped text when it is a clean, self-contained answer string.
+
+    Accepts plain numbers, simple fractions ("1/2"), and compact space-free
+    expressions/latex ("\\frac{1}{2}", "x^2", "2\\pi"). Returns None for prose
+    so callers can fall back to numeric extraction.
+    """
+    s = (text or "").strip()
+    if not s:
+        return None
+    if _PLAIN_NUMBER_RE.match(s):
+        return s
+    if " " not in s and len(s) <= 64:
+        return s
+    return None
 
 
 def format_openmath_row(
@@ -567,10 +621,16 @@ def format_openmath_row(
     if boxed:
         final_answer = f"\\boxed{{{boxed}}}"
     else:
-        ans = _last_number(expected) or _last_number(solution[-500:])
-        if ans is None:
-            return None
-        final_answer = f"#### {ans}"
+        exact = _exact_answer_string(expected)
+        if exact is not None and not _PLAIN_NUMBER_RE.match(exact):
+            # Fraction / compact expression (e.g. "1/2", "\frac{1}{2}"): preserve
+            # verbatim in boxed form; the numeric #### contract would corrupt it.
+            final_answer = f"\\boxed{{{exact}}}"
+        else:
+            ans = _last_number(exact if exact is not None else expected) or _last_number(solution[-500:])
+            if ans is None:
+                return None
+            final_answer = f"#### {ans}"
 
     if truncate_long_traces:
         # Keep a bounded prefix of the trace (sentence boundary) + the final answer,
@@ -659,14 +719,20 @@ def format_openr1_row(
     if has_degenerate_repetition(solution):
         return None
     # Keep the solution as-is when it already ends with a boxed answer; otherwise
-    # append one from the `answer` field when it is a clean numeric.
+    # append one from the `answer` field, preserving exact fractions/expressions
+    # verbatim (the numeric fallback would corrupt "1/2" -> "2").
     if "\\boxed{" in solution:
         assistant_text = solution
     else:
-        ans = _last_number(_clean_text(row.get("answer"))) or _last_number(solution[-300:])
-        if ans is None:
-            return None
-        assistant_text = f"{solution}\n\\boxed{{{ans}}}"
+        answer_field = _clean_text(row.get("answer"))
+        exact = _exact_answer_string(answer_field)
+        if exact is not None and not _PLAIN_NUMBER_RE.match(exact):
+            assistant_text = f"{solution}\n\\boxed{{{exact}}}"
+        else:
+            ans = _last_number(exact if exact is not None else answer_field) or _last_number(solution[-300:])
+            if ans is None:
+                return None
+            assistant_text = f"{solution}\n\\boxed{{{ans}}}"
     msgs = [
         {"role": "user", "content": problem},
         {"role": "assistant", "content": assistant_text},
@@ -793,31 +859,51 @@ def _gt_orca_math(row: dict[str, Any]) -> Optional[tuple[str, str]]:
 
 
 def _gt_openmath(row: dict[str, Any]) -> Optional[tuple[str, str]]:
-    """OpenMathReasoning: gold = `expected_answer`; a boxed solution answer that
-    contradicts it is exactly what this check catches."""
+    """OpenMathReasoning: gold = `expected_answer` verbatim (never `_last_number`,
+    which corrupts fractions like "1/2" -> "2").
+
+    When the solution carries its own \boxed answer, the gold is still the
+    dataset's `expected_answer` so a contradicting box is caught. When
+    `expected_answer` is missing there is NO ground truth: return None
+    (verify_no_gold) instead of comparing the model's own answer against
+    itself. Mirrors format_openmath_row's fallback chain exactly.
+    """
     expected = _clean_text(row.get("expected_answer"))
     solution = _clean_text(row.get("generated_solution"))
+    if not expected:
+        # No ground truth at all: never compare the model's own answer (boxed or
+        # solution-tail number) against itself; drop as verify_no_gold.
+        return None
     boxed = _extract_boxed_answer(solution)
     if boxed:
-        gold = _last_number(expected) or (expected.strip() if expected else None) or boxed
-        return ("math500", gold)
-    ans = _last_number(expected)
-    return ("gsm8k", ans) if ans is not None else None
+        return ("math500", expected.strip())
+    exact = _exact_answer_string(expected)
+    if exact is not None and not _PLAIN_NUMBER_RE.match(exact):
+        return ("math500", exact)
+    ans = _last_number(exact if exact is not None else expected) or _last_number(solution[-500:])
+    if ans is None:
+        return None
+    return ("gsm8k", ans)
 
 
 def _gt_openr1(row: dict[str, Any]) -> Optional[tuple[str, str]]:
-    """OpenR1-Math: gold = the `answer` field; a boxed solution that contradicts
-    it is dropped."""
+    """OpenR1-Math: gold = the `answer` field verbatim; a boxed solution that
+    contradicts it is dropped. Mirrors format_openr1_row's append chain exactly
+    (fractions/expressions stay verbatim instead of `_last_number` corruption).
+    """
     answer = _clean_text(row.get("answer"))
     solution = _clean_text(row.get("solution"))
     if not answer:
         return None
     if "\\boxed{" in solution:
-        return ("math500", answer)
-    ans = _last_number(answer)
-    if ans is not None:
-        return ("gsm8k", ans)
-    return ("math500", answer)
+        return ("math500", answer.strip())
+    exact = _exact_answer_string(answer)
+    if exact is not None and not _PLAIN_NUMBER_RE.match(exact):
+        return ("math500", exact)
+    ans = _last_number(exact if exact is not None else answer) or _last_number(solution[-300:])
+    if ans is None:
+        return None
+    return ("gsm8k", ans)
 
 
 _STAGE3B_GROUND_TRUTH: dict[str, Callable[[dict[str, Any]], Optional[tuple[str, str]]]] = {

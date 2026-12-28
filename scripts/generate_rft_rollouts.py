@@ -49,6 +49,11 @@ Design notes:
   - `--multi-turn` keeps multi-turn history: the last user turn becomes the
     prompt, prior turns are preserved verbatim in the generation conversation and
     the written record, and the final turn is still verified against the oracle.
+    History turns are role/content-validated and decontamination-checked at mining
+    time, a top-level `answer` field is authoritative (prompt-only rows are
+    allowed), and generation MUST condition on the same history that is written
+    (`generate_chat` is required; legacy single-turn generators fail loudly
+    instead of emitting records whose context was never seen by the model).
   - `kept_rows == 0` is a hard failure (non-zero exit, diagnostic manifest, no
     0-byte output file) unless `--allow-empty` is passed explicitly.
 
@@ -132,7 +137,7 @@ def _extract_explicit_numeric_answer(text: str) -> Optional[str]:
         val = normalize_number(m.group(1).strip())
         if val is not None:
             return val
-    for raw in reversed(p3._BOXED_RE.findall(text)):
+    for raw in reversed(p3._extract_all_boxed(text)):
         val = normalize_number(raw.strip())
         if val is not None:
             return val
@@ -216,11 +221,19 @@ def normalize_prompt_record(
         )
         if not allowed_source:
             return None
-        assistant_answer = _extract_explicit_numeric_answer(assistant_text)
-        if assistant_answer is None:
-            # No explicit #### / numeric boxed answer in the assistant turn.
-            return None
-        answer = explicit_answer or assistant_answer
+        if explicit_answer:
+            # A top-level annotated answer is authoritative: the assistant turn does
+            # not need to restate it, so prompt-only multi-turn rows (e.g.
+            # [u1, a1, u2] + "answer": "7") are valid RFT prompts. The strict P0
+            # source gating above still applies (explicit_answer itself satisfies
+            # allowed_source, so only annotated rows take this path).
+            answer = explicit_answer
+        else:
+            assistant_answer = _extract_explicit_numeric_answer(assistant_text)
+            if assistant_answer is None:
+                # No explicit #### / numeric boxed answer in the assistant turn.
+                return None
+            answer = assistant_answer
         return RFTPrompt(
             question=question,
             answer=answer,
@@ -860,23 +873,20 @@ def run_rft(args, *, generator=None, contamination_filter=_UNSET) -> dict[str, A
     prompt_sources: Counter[str] = Counter()
 
     chunk_size = max(1, int(args.batch_size))
-    warned_mt_fallback = False
     for i in range(0, len(prompts), chunk_size):
         chunk = prompts[i : i + chunk_size]
         gen_prompts = [build_generation_prompt(rp, wrap=wrap) for rp in chunk]
         if multi_turn:
             conversations = [build_generation_messages(rp, wrap=wrap) for rp in chunk]
-            if hasattr(generator, "generate_chat"):
-                chunk_rollouts = generator.generate_chat(conversations)
-            else:
-                if not warned_mt_fallback:
-                    print(
-                        "[rft][warn] --multi-turn set but the generator has no "
-                        "generate_chat(); falling back to final-question-only prompts",
-                        flush=True,
-                    )
-                    warned_mt_fallback = True
-                chunk_rollouts = generator.generate(gen_prompts)
+            if not hasattr(generator, "generate_chat"):
+                # Fail clearly instead of silently writing records whose history
+                # was never conditioned on (train/eval mismatch).
+                raise ValueError(
+                    "--multi-turn requires a generator with generate_chat() so the "
+                    "preserved history is actually conditioned on during generation; "
+                    "refusing to emit multi-turn records the model never saw"
+                )
+            chunk_rollouts = generator.generate_chat(conversations)
         else:
             chunk_rollouts = generator.generate(gen_prompts)
         for rp, gen_prompt, rollouts in zip(chunk, gen_prompts, chunk_rollouts):

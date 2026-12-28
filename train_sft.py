@@ -966,6 +966,32 @@ def _sample_step_loops(
     return random.randint(loop_min, loop_max)
 
 
+def _strip_wrapper_prefixes(sd: dict[str, Any]) -> dict[str, Any]:
+    """Strip torch.compile (`_orig_mod.`) and DDP (`module.`) key prefixes.
+
+    Checkpoints saved from compiled/wrapped models carry prefixed state-dict keys
+    that fail a strict load into the unwrapped model. Strips repeatedly (nested
+    wrappers) and refuses key collisions after stripping.
+    """
+    prefixes = ("_orig_mod.", "module.")
+    out: dict[str, Any] = {}
+    for k, v in sd.items():
+        nk = k
+        changed = True
+        while changed:
+            changed = False
+            for p in prefixes:
+                if nk.startswith(p):
+                    nk = nk[len(p):]
+                    changed = True
+        if nk in out:
+            raise ValueError(
+                f"key collision after stripping wrapper prefixes: {k!r} -> {nk!r}"
+            )
+        out[nk] = v
+    return out
+
+
 def _safe_torch_load(path: Path | str, map_location: Any = "cpu") -> Any:
     try:
         return torch.load(path, map_location=map_location, weights_only=True)
@@ -1074,7 +1100,9 @@ def train_sft(
         cfg.engram_dropout = engram_dropout
         _resolve_fp8_ce(cfg, args)
         model = build_model(cfg, load_canon_from_tokenizer=False)
-        model.load_state_dict(dict(resume_payload["model_state_dict"]), strict=True)
+        model.load_state_dict(
+            _strip_wrapper_prefixes(dict(resume_payload["model_state_dict"])), strict=True
+        )
     elif args.ckpt:
         ckpt_payload = _safe_torch_load(Path(args.ckpt), map_location="cpu")
         cfg = ModelConfig.from_dict(ckpt_payload["config"])
@@ -1085,7 +1113,9 @@ def train_sft(
         cfg.engram_dropout = engram_dropout
         _resolve_fp8_ce(cfg, args)
         model = build_model(cfg, load_canon_from_tokenizer=False)
-        model.load_state_dict(dict(ckpt_payload["model_state_dict"]), strict=True)
+        model.load_state_dict(
+            _strip_wrapper_prefixes(dict(ckpt_payload["model_state_dict"])), strict=True
+        )
         src_stage = ckpt_payload.get("stage", "")
         src_merge = ckpt_payload.get("merge_meta")
         init_from_meta = {

@@ -869,10 +869,14 @@ def test_mining_requires_explicit_answer_format_no_last_number_fallback():
     assert rft.normalize_prompt_record(
         _msg_row("q?", "the result is 42", "metamath")
     ) is None
-    # explicit answer field but assistant turn lacks #### / boxed (strict AND).
-    assert rft.normalize_prompt_record(
+    # explicit answer field is authoritative even when the assistant turn lacks
+    # #### / boxed (intentional change per gate P1-10: prompt-only rows carrying a
+    # top-level "answer" are valid RFT prompts; the no-answer-anywhere case above
+    # still returns None, so the no-last-number-fallback P0 guarantee holds).
+    rp_explicit = rft.normalize_prompt_record(
         _msg_row("q?", "the result is 42", "tulu3", answer="42")
-    ) is None
+    )
+    assert rp_explicit is not None and rp_explicit.answer == "42"
     # explicit answer field AND explicit #### in assistant: mined, explicit wins.
     rp = rft.normalize_prompt_record(
         _msg_row("q?", "work\n#### 41", "tulu3", answer="42")
