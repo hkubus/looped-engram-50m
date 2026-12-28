@@ -42,7 +42,18 @@ Design notes:
     shortest clean correct trace so the 50M learns concise reasoning.
   - `--replay-3a-frac` (default 0.15) mixes a deterministic Stage 3a
     general-instruct replay slice into the output (same helper as the Stage 3b
-    replay mixing in `prepare_stage3_sft.py`).
+    replay mixing in `prepare_stage3_sft.py`). Replay rows are re-validated with
+    the full hygiene suite (`--replay-full-hygiene`, default on) and draws are
+    topped up from the pool after filtering so the written ratio meets the target
+    whenever enough valid rows exist (`replay_target_met` records shortfalls).
+  - `--multi-turn` keeps multi-turn history: the last user turn becomes the
+    prompt, prior turns are preserved verbatim in the generation conversation and
+    the written record, and the final turn is still verified against the oracle.
+    History turns are role/content-validated and decontamination-checked at mining
+    time, a top-level `answer` field is authoritative (prompt-only rows are
+    allowed), and generation MUST condition on the same history that is written
+    (`generate_chat` is required; legacy single-turn generators fail loudly
+    instead of emitting records whose context was never seen by the model).
   - `kept_rows == 0` is a hard failure (non-zero exit, diagnostic manifest, no
     0-byte output file) unless `--allow-empty` is passed explicitly.
 
@@ -100,6 +111,9 @@ class RFTPrompt:
     task: str = "gsm8k"
     options: dict[str, str] = field(default_factory=dict)
     source: str = "jsonl"
+    # Multi-turn slice (--multi-turn): verbatim message turns BEFORE the final user
+    # turn, preserved in both the generation prompt and the written SFT record.
+    history: list[dict[str, str]] = field(default_factory=list)
 
 
 # Sources whose stage3b rows are trusted to be numeric-math problems when mining
@@ -123,14 +137,16 @@ def _extract_explicit_numeric_answer(text: str) -> Optional[str]:
         val = normalize_number(m.group(1).strip())
         if val is not None:
             return val
-    for raw in reversed(p3._BOXED_RE.findall(text)):
+    for raw in reversed(p3._extract_all_boxed(text)):
         val = normalize_number(raw.strip())
         if val is not None:
             return val
     return None
 
 
-def normalize_prompt_record(rec: dict[str, Any]) -> Optional[RFTPrompt]:
+def normalize_prompt_record(
+    rec: dict[str, Any], *, multi_turn: bool = False
+) -> Optional[RFTPrompt]:
     """Normalize a JSONL row into an RFTPrompt.
 
     Supports two shapes:
@@ -142,6 +158,11 @@ def normalize_prompt_record(rec: dict[str, Any]) -> Optional[RFTPrompt]:
         an explicit `#### <num>` or numeric `\\boxed{...}` answer. There is NO
         bare last-number fallback, so stage3a replay chat rows and opencode rows
         are skipped instead of becoming bogus gsm8k prompts.
+
+    With `multi_turn=True`, messages rows mine the LAST user turn as the prompt
+    and keep every prior turn as `history` (multi-turn RFT slice: history kept,
+    final turn verified). The oracle answer still comes from explicit fields or
+    the final assistant turn's explicit answer, under the same strict P0 rules.
     """
     if not isinstance(rec, dict):
         return None
@@ -153,15 +174,41 @@ def normalize_prompt_record(rec: dict[str, Any]) -> Optional[RFTPrompt]:
     if isinstance(msgs, list) and msgs:
         question = ""
         assistant_text = ""
-        for m in msgs:
-            if not isinstance(m, dict):
-                continue
-            role = str(m.get("role", "")).strip().lower()
-            content = p3._clean_text(m.get("content"))
-            if role == "user" and not question:
-                question = content
-            elif role == "assistant":
-                assistant_text = content
+        history: list[dict[str, str]] = []
+        if multi_turn:
+            # Locate the last user turn; everything before it is preserved history.
+            last_user_idx = -1
+            for i, m in enumerate(msgs):
+                if not isinstance(m, dict):
+                    continue
+                if str(m.get("role", "")).strip().lower() == "user":
+                    last_user_idx = i
+            if last_user_idx < 0:
+                return None
+            for m in msgs[:last_user_idx]:
+                if not isinstance(m, dict):
+                    return None
+                role = str(m.get("role", "")).strip().lower()
+                content = p3._clean_text(m.get("content"))
+                if role not in ("system", "user", "assistant") or not content:
+                    return None
+                history.append({"role": role, "content": content})
+            question = p3._clean_text(msgs[last_user_idx].get("content"))
+            for m in msgs[last_user_idx + 1:]:
+                if not isinstance(m, dict):
+                    continue
+                if str(m.get("role", "")).strip().lower() == "assistant":
+                    assistant_text = p3._clean_text(m.get("content"))
+        else:
+            for m in msgs:
+                if not isinstance(m, dict):
+                    continue
+                role = str(m.get("role", "")).strip().lower()
+                content = p3._clean_text(m.get("content"))
+                if role == "user" and not question:
+                    question = content
+                elif role == "assistant":
+                    assistant_text = content
         if not question:
             return None
         source = str(rec.get("source") or "messages")
@@ -174,17 +221,26 @@ def normalize_prompt_record(rec: dict[str, Any]) -> Optional[RFTPrompt]:
         )
         if not allowed_source:
             return None
-        assistant_answer = _extract_explicit_numeric_answer(assistant_text)
-        if assistant_answer is None:
-            # No explicit #### / numeric boxed answer in the assistant turn.
-            return None
-        answer = explicit_answer or assistant_answer
+        if explicit_answer:
+            # A top-level annotated answer is authoritative: the assistant turn does
+            # not need to restate it, so prompt-only multi-turn rows (e.g.
+            # [u1, a1, u2] + "answer": "7") are valid RFT prompts. The strict P0
+            # source gating above still applies (explicit_answer itself satisfies
+            # allowed_source, so only annotated rows take this path).
+            answer = explicit_answer
+        else:
+            assistant_answer = _extract_explicit_numeric_answer(assistant_text)
+            if assistant_answer is None:
+                # No explicit #### / numeric boxed answer in the assistant turn.
+                return None
+            answer = assistant_answer
         return RFTPrompt(
             question=question,
             answer=answer,
             task=task,
             options=options,
             source=source,
+            history=history,
         )
 
     question = str(
@@ -215,12 +271,15 @@ def load_prompts(
     max_prompts: int = 0,
     seed: int = 42,
     synthetic: int = 0,
+    multi_turn: bool = False,
     verbose: bool = True,
 ) -> list[RFTPrompt]:
     """Load, decontaminate, dedup, and deterministically shuffle RFT prompts.
 
     `synthetic > 0` additionally draws that many offline verifiable examples from
     `reasoning_tasks.generate_verifiable_example` (contamination-checked).
+    With `multi_turn=True`, messages rows keep their history (last user turn is
+    the prompt) and every user turn in the history is decontamination-checked.
     """
     seen: set[str] = set()
     prompts: list[RFTPrompt] = []
@@ -233,13 +292,25 @@ def load_prompts(
         n_in = 0
         for rec in p3.iter_jsonl_rows(path):
             n_in += 1
-            rp = normalize_prompt_record(rec)
+            rp = normalize_prompt_record(rec, multi_turn=multi_turn)
             if rp is None:
                 continue
             key = _prompt_key(rp.question)
+            if rp.history:
+                key = _prompt_key(
+                    json.dumps(rp.history, sort_keys=True) + "\n" + rp.question
+                )
             if key in seen:
                 continue
-            if contamination_filter is not None and contamination_filter.is_contaminated(rp.question):
+            contaminated = contamination_filter is not None and (
+                contamination_filter.is_contaminated(rp.question)
+                or any(
+                    m.get("role") == "user"
+                    and contamination_filter.is_contaminated(m.get("content", ""))
+                    for m in rp.history
+                )
+            )
+            if contaminated:
                 continue
             seen.add(key)
             prompts.append(rp)
@@ -296,6 +367,17 @@ def build_generation_prompt(rp: RFTPrompt, *, wrap: bool = True) -> str:
         except ValueError:
             pass
     return q
+
+
+def build_generation_messages(rp: RFTPrompt, *, wrap: bool = True) -> list[dict[str, str]]:
+    """Full ChatML conversation for generation: preserved history + final user turn.
+
+    Single-turn prompts (empty history) produce exactly the legacy
+    `[{"role": "user", "content": <wrapped question>}]` conversation.
+    """
+    msgs = [dict(m) for m in rp.history]
+    msgs.append({"role": "user", "content": build_generation_prompt(rp, wrap=wrap)})
+    return msgs
 
 
 # ---------------------------------------------------------------------------
@@ -652,18 +734,27 @@ class RolloutGenerator:
 
     def generate(self, prompts: list[str]) -> list[list[str]]:
         """Generate `num_samples` decoded rollouts per prompt (batched internally)."""
+        conversations = [[{"role": "user", "content": p}] for p in prompts]
+        return self.generate_chat(conversations)
+
+    def generate_chat(self, conversations: list[list[dict[str, str]]]) -> list[list[str]]:
+        """Generate rollouts for full ChatML conversations (multi-turn aware).
+
+        Each conversation is formatted with `chat.format_chat_prompt_ids` exactly
+        like the SFT/eval path, so multi-turn history is preserved on-policy.
+        """
         import chat
 
         all_results: list[list[str]] = []
-        for i in range(0, len(prompts), self.batch_size):
-            chunk = prompts[i : i + self.batch_size]
+        for i in range(0, len(conversations), self.batch_size):
+            chunk = conversations[i : i + self.batch_size]
             ids_batch = [
                 chat.format_chat_prompt_ids(
                     self.tokenizer,
-                    [{"role": "user", "content": p}],
+                    conv,
                     max_prompt_len=self.max_prompt_len,
                 )
-                for p in chunk
+                for conv in chunk
             ]
             batched = generate_batch_rollouts(
                 self.model,
@@ -736,12 +827,14 @@ def run_rft(args, *, generator=None, contamination_filter=_UNSET) -> dict[str, A
         prompt_files.extend(p for p in args.prompts.split(",") if p.strip())
     if args.from_stage3b:
         prompt_files.append(str(Path(args.from_stage3b) / "stage3b.jsonl"))
+    multi_turn = bool(getattr(args, "multi_turn", False))
     prompts = load_prompts(
         prompt_files,
         contamination_filter=cf,
         max_prompts=args.max_prompts,
         seed=args.seed,
         synthetic=args.synthetic,
+        multi_turn=multi_turn,
     )
     if not prompts:
         raise SystemExit("error: no usable RFT prompts (check --prompts/--from-stage3b/--synthetic)")
@@ -783,7 +876,19 @@ def run_rft(args, *, generator=None, contamination_filter=_UNSET) -> dict[str, A
     for i in range(0, len(prompts), chunk_size):
         chunk = prompts[i : i + chunk_size]
         gen_prompts = [build_generation_prompt(rp, wrap=wrap) for rp in chunk]
-        chunk_rollouts = generator.generate(gen_prompts)
+        if multi_turn:
+            conversations = [build_generation_messages(rp, wrap=wrap) for rp in chunk]
+            if not hasattr(generator, "generate_chat"):
+                # Fail clearly instead of silently writing records whose history
+                # was never conditioned on (train/eval mismatch).
+                raise ValueError(
+                    "--multi-turn requires a generator with generate_chat() so the "
+                    "preserved history is actually conditioned on during generation; "
+                    "refusing to emit multi-turn records the model never saw"
+                )
+            chunk_rollouts = generator.generate_chat(conversations)
+        else:
+            chunk_rollouts = generator.generate(gen_prompts)
         for rp, gen_prompt, rollouts in zip(chunk, gen_prompts, chunk_rollouts):
             res = filter_prompt_rollouts(
                 rollouts,
@@ -807,18 +912,20 @@ def run_rft(args, *, generator=None, contamination_filter=_UNSET) -> dict[str, A
             all_lens.extend(res["all_lens"])
             prompt_sources[rp.source] += 1
             for text in res["kept"]:
+                out_msgs: list[dict[str, str]] = [dict(m) for m in rp.history]
+                out_msgs.append({"role": "user", "content": gen_prompt})
+                out_msgs.append({"role": "assistant", "content": text})
                 kept_records.append(
                     {
-                        "messages": [
-                            {"role": "user", "content": gen_prompt},
-                            {"role": "assistant", "content": text},
-                        ],
+                        "messages": out_msgs,
                         "source": f"rft_{rp.task}",
                         "has_think": "<think>" in text.lower(),
                         "rft": {
                             "task": rp.task,
                             "target": rp.answer,
                             "prompt_source": rp.source,
+                            "multi_turn": bool(rp.history),
+                            "history_turns": len(rp.history),
                         },
                     }
                 )
@@ -845,11 +952,35 @@ def run_rft(args, *, generator=None, contamination_filter=_UNSET) -> dict[str, A
         stage3a_path = _resolve_stage3a_path(args)
         if stage3a_path is not None:
             n_replay = int(round(len(kept_records) * frac / (1.0 - frac)))
-            sampled = p3.reservoir_sample_jsonl(
-                stage3a_path, n_replay, random.Random(args.seed ^ 0x5EED5EED)
+            full_hygiene = bool(getattr(args, "replay_full_hygiene", True))
+
+            def validate_fn(rec: dict[str, Any]) -> bool:
+                return p3.validate_replay_record(
+                    rec,
+                    cf,
+                    full_hygiene=full_hygiene,
+                    tokenizer=getattr(generator, "tokenizer", None),
+                    max_assistant_tokens=getattr(args, "max_rollout_tokens", None)
+                    or args.max_new_tokens,
+                    max_total_tokens=None,
+                )
+
+            draw = p3.sample_valid_replay_rows(
+                stage3a_path,
+                n_replay,
+                random.Random(args.seed ^ 0x5EED5EED),
+                validate_fn,
+                top_up=True,
             )
-            kept_replay = [r for r in sampled if p3.validate_replay_record(r, cf)]
-            rejected = len(sampled) - len(kept_replay)
+            kept_replay: list[dict[str, Any]] = draw["kept"]
+            rejected = int(draw["rejected"]) + int(draw["topup_rejected"])
+            if not draw["target_met"]:
+                print(
+                    f"[rft][replay][warn] replay target NOT met: kept {len(kept_replay)}/"
+                    f"{n_replay} valid stage3a rows (pool exhausted after hygiene "
+                    f"filtering); exact replay fraction will fall below {frac}",
+                    flush=True,
+                )
             tmp_path = out_dir / "stage3c_rft.jsonl.replay-tmp"
             written = p3.write_merged_shuffled_jsonl(
                 iter(kept_records),
@@ -864,9 +995,15 @@ def run_rft(args, *, generator=None, contamination_filter=_UNSET) -> dict[str, A
                 "status": "mixed",
                 "replay_3a_frac_requested": frac,
                 "stage3a_source": str(stage3a_path),
-                "replay_rows_sampled": len(sampled),
+                "replay_rows_sampled": draw["sampled"],
                 "replay_rows_kept": len(kept_replay),
                 "replay_rows_rejected": rejected,
+                "replay_rows_topup_sampled": draw["topup_sampled"],
+                "replay_rows_topup_kept": draw["topup_kept"],
+                "replay_rows_topup_rejected": draw["topup_rejected"],
+                "replay_target": n_replay,
+                "replay_target_met": bool(draw["target_met"]),
+                "full_hygiene": full_hygiene,
                 "rft_rows": len(kept_records),
                 "final_rows": written,
                 "exact_replay_fraction": round(len(kept_replay) / float(written), 6)
@@ -965,6 +1102,11 @@ def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
     p.add_argument("--max-prompts", type=int, default=0, help="Cap prompts (0 = all).")
     p.add_argument("--no-prompt-wrapper", action="store_true",
                    help="Send the raw question instead of the eval-task prompt wrapper.")
+    p.add_argument("--multi-turn", action="store_true",
+                   help="Multi-turn RFT slice: mine the LAST user turn of messages rows as "
+                        "the prompt and preserve all prior turns as history in both the "
+                        "generation conversation and the written SFT record (final turn "
+                        "still verified against the oracle answer).")
     # Sampling
     p.add_argument("--num-samples", type=int, default=8)
     p.add_argument("--temperature", type=float, default=0.7)
@@ -988,6 +1130,12 @@ def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
                    help="Explicit path to the stage3a.jsonl to replay from.")
     p.add_argument("--replay-from", type=str, default="",
                    help="Dir containing stage3a.jsonl to replay from.")
+    p.add_argument("--replay-full-hygiene", action=argparse.BooleanOptionalAction, default=True,
+                   help="Re-apply the full build-time hygiene suite (english, slop, "
+                        "repetition, length caps) to replay rows (default: True). Replay "
+                        "draws are topped up from the stage3a pool after hygiene filtering "
+                        "so the written replay ratio meets --replay-3a-frac whenever the "
+                        "pool has enough valid rows.")
     # Decontamination
     p.add_argument("--no-decontam", action="store_true")
     p.add_argument("--eval-tasks", type=str, default=",".join(p3.DEFAULT_EVAL_TASKS))

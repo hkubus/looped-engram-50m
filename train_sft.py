@@ -703,7 +703,16 @@ def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
         help="Decay shape for WSD schedule (default: linear)",
     )
     p.add_argument("--min-lr-ratio", type=float, default=0.05)
-    p.add_argument("--weight-decay", type=float, default=0.01)
+    p.add_argument(
+        "--weight-decay",
+        type=float,
+        default=0.0,
+        help=(
+            "AdamW weight decay for SFT (default 0.0 per the NICHE SFT spec, "
+            "docs/NICHE_RESEARCH_SWARM_3RUNS.md: SFT should not decay weights toward "
+            "zero; pass --weight-decay 0.01 to restore the old default)"
+        ),
+    )
     p.add_argument(
         "--engram-lr-mult",
         type=float,
@@ -924,6 +933,8 @@ def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
             args.deep_supervision = "full"
         if args.loop_schedule is None:
             args.loop_schedule = "uniform"
+    if not (0.0 <= args.min_lr_ratio <= 1.0):
+        p.error(f"--min-lr-ratio must be within [0.0, 1.0]; got {args.min_lr_ratio}")
     return args
 
 
@@ -953,6 +964,32 @@ def _sample_step_loops(
         weights = [1.0 if r < mid else 2.5 for r in choices]
         return random.choices(choices, weights=weights, k=1)[0]
     return random.randint(loop_min, loop_max)
+
+
+def _strip_wrapper_prefixes(sd: dict[str, Any]) -> dict[str, Any]:
+    """Strip torch.compile (`_orig_mod.`) and DDP (`module.`) key prefixes.
+
+    Checkpoints saved from compiled/wrapped models carry prefixed state-dict keys
+    that fail a strict load into the unwrapped model. Strips repeatedly (nested
+    wrappers) and refuses key collisions after stripping.
+    """
+    prefixes = ("_orig_mod.", "module.")
+    out: dict[str, Any] = {}
+    for k, v in sd.items():
+        nk = k
+        changed = True
+        while changed:
+            changed = False
+            for p in prefixes:
+                if nk.startswith(p):
+                    nk = nk[len(p):]
+                    changed = True
+        if nk in out:
+            raise ValueError(
+                f"key collision after stripping wrapper prefixes: {k!r} -> {nk!r}"
+            )
+        out[nk] = v
+    return out
 
 
 def _safe_torch_load(path: Path | str, map_location: Any = "cpu") -> Any:
@@ -1051,6 +1088,9 @@ def train_sft(
     )
 
     engram_dropout = float(getattr(args, "engram_dropout", 0.0))
+    # Audit trail for iterative rounds (--ckpt handoffs): recorded into every
+    # checkpoint this run writes so RFT/RL iterations stay traceable.
+    init_from_meta: dict[str, Any] = {}
     if resume_payload is not None:
         cfg = ModelConfig.from_dict(resume_payload["config"])
         cfg.ce_chunk_size = args.ce_chunk_size
@@ -1060,7 +1100,9 @@ def train_sft(
         cfg.engram_dropout = engram_dropout
         _resolve_fp8_ce(cfg, args)
         model = build_model(cfg, load_canon_from_tokenizer=False)
-        model.load_state_dict(dict(resume_payload["model_state_dict"]), strict=True)
+        model.load_state_dict(
+            _strip_wrapper_prefixes(dict(resume_payload["model_state_dict"])), strict=True
+        )
     elif args.ckpt:
         ckpt_payload = _safe_torch_load(Path(args.ckpt), map_location="cpu")
         cfg = ModelConfig.from_dict(ckpt_payload["config"])
@@ -1071,12 +1113,31 @@ def train_sft(
         cfg.engram_dropout = engram_dropout
         _resolve_fp8_ce(cfg, args)
         model = build_model(cfg, load_canon_from_tokenizer=False)
-        model.load_state_dict(dict(ckpt_payload["model_state_dict"]), strict=True)
+        model.load_state_dict(
+            _strip_wrapper_prefixes(dict(ckpt_payload["model_state_dict"])), strict=True
+        )
         src_stage = ckpt_payload.get("stage", "")
+        src_merge = ckpt_payload.get("merge_meta")
+        init_from_meta = {
+            "ckpt": str(args.ckpt),
+            "step": int(ckpt_payload.get("step", 0) or 0),
+            "tokens_seen": int(ckpt_payload.get("tokens_seen", 0) or 0),
+            "stage": src_stage,
+            "merge_mode": (
+                src_merge.get("mode") if isinstance(src_merge, dict) else None
+            ),
+        }
         print(
             f"[sft] loaded weights from {args.ckpt}"
             + (f" (source stage={src_stage})" if src_stage else "")
-            + " (Stage 2/3a optimizer state discarded; fresh optimizer + LR schedule)",
+            + (
+                f" (source step={init_from_meta['step']}, "
+                f"tokens_seen={init_from_meta['tokens_seen']}, "
+                f"merge_mode={init_from_meta['merge_mode']})"
+                if init_from_meta["step"] or init_from_meta["merge_mode"]
+                else ""
+            )
+            + " (optimizer state discarded; fresh optimizer + LR schedule for this round)",
             flush=True,
         )
     else:
@@ -1471,6 +1532,7 @@ def train_sft(
                     extra_meta={
                         "loop_range": {"min": loop_min, "max": loop_max},
                         **({"stage": args.stage_tag} if getattr(args, "stage_tag", "") else {}),
+                        **({"init_from": init_from_meta} if init_from_meta else {}),
                     },
                 )
                 link_or_copy_checkpoint(step_ckpt, latest_ckpt)
@@ -1499,6 +1561,7 @@ def train_sft(
                 extra_meta={
                     "loop_range": {"min": loop_min, "max": loop_max},
                     **({"stage": args.stage_tag} if getattr(args, "stage_tag", "") else {}),
+                    **({"init_from": init_from_meta} if init_from_meta else {}),
                 },
             )
             link_or_copy_checkpoint(final_ckpt, out_dir / "ckpt_latest.pt")
