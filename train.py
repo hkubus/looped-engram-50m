@@ -889,7 +889,9 @@ def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
             "Enable FP8 for the cross-entropy / logit path (passes fp8_ce=True into "
             "the model config and checkpoint metadata). Requires an FP8-capable CE "
             "backend; ignored with a warning when the active ce_backend does not "
-            "support FP8 logits."
+            "support FP8 logits. WARNING: e5m2 backward grad quantization was the "
+            "root cause of val_loss/gn sawtooth instability on RTX 5090 (#347). "
+            "Keep disabled (default) unless verified stable on your workload."
         ),
     )
     p.add_argument(
@@ -1115,6 +1117,14 @@ def train(args: argparse.Namespace) -> dict:
             print(
                 f"[fp8-ce] warning: ce_backend={ce_backend!r} does not support FP8 "
                 f"logits; --fp8-ce recorded in metadata but not active.",
+                flush=True,
+            )
+        else:
+            print(
+                f"[fp8-ce] WARNING: e5m2 backward grad quantization is active. "
+                f"This was the root cause of val_loss/gn sawtooth instability "
+                f"on RTX 5090 (#347). Use --no-fp8-ce if you see oscillating "
+                f"grad norms or val_loss.",
                 flush=True,
             )
 

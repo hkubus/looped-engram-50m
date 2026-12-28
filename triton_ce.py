@@ -7287,6 +7287,12 @@ def triton_quad_rbf_cross_entropy(
     per-tile absmax scaling, row-scaled e5m2 backward gradient tiles, fp32
     accumulation) by routing through the multi-exit fused kernel with E=1.
     Default False keeps the full-precision single-exit kernels.
+
+    WARNING: the e5m2 backward gradient quantization in this path was identified
+    as the root cause of a repeating val_loss/grad-norm sawtooth instability
+    on RTX 5090 (issue #347). e5m2 has only 2 mantissa bits, which destroys
+    gradient precision for the CE backward pass. Keep fp8_ce=False (the default)
+    unless you have verified stability on your specific workload.
     """
     h = hidden_emb.reshape(-1, hidden_emb.shape[-1])
     q = quad_emb.reshape(-1, quad_emb.shape[-1])

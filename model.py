@@ -1933,6 +1933,24 @@ class BaseFactorizedLM(nn.Module):
         q_emb = None
         return h_emb, q_emb
 
+    def _bounded_c_det(self, out_dtype: torch.dtype) -> torch.Tensor:
+        """Soft-bounded quad_c_det in [0, 1] via clamp.
+
+        The raw parameter is unbounded and drifted 68x (0.05 -> 3.90) during
+        Stage 1 with no weight decay on it. torch.clamp is compile-friendly,
+        preserves gradients (gradient is 1.0 inside [0,1], 0.0 outside), and
+        keeps checkpoint loading unchanged (the raw parameter value is stored
+        as-is; only the forward read is bounded).
+
+        Bound range [0.0, 1.0]: c_det scales the Hermite-2 correction term;
+        values above 1.0 destabilize the logit distribution.
+        """
+        raw = self.quad_c_det if self.quad_c_det is not None else 0.05
+        if not isinstance(raw, torch.Tensor):
+            raw = torch.tensor(raw, dtype=out_dtype, device=self.tok_emb.weight.device)
+        bounded = torch.clamp(raw, min=0.0, max=1.0)
+        return bounded.to(dtype=out_dtype)
+
     def _project_logits_from_emb(
         self, h_emb: torch.Tensor, q_emb: Optional[torch.Tensor] = None
     ) -> torch.Tensor:
@@ -1944,7 +1962,7 @@ class BaseFactorizedLM(nn.Module):
         if self.use_quad_rbf_head and q_emb is not None and self.quad_c_det is not None:
             # Signed Hermite-2 Quad-RBF: z_v += c_det * <q, w_v^2 - mean(w^2)>
             w_h2 = self._quad_weight_h2(q_emb.dtype)
-            c_det = self.quad_c_det.to(dtype=logits.dtype)
+            c_det = self._bounded_c_det(logits.dtype)
             logits = logits + c_det * F.linear(q_emb, w_h2)
         return logits
 
@@ -2048,7 +2066,7 @@ class BaseFactorizedLM(nn.Module):
         function elsewhere; peak activation memory scales with ce_chunk_size * V.
         """
         cs = self.cfg.ce_chunk_size if chunk_size is None else int(chunk_size)
-        c_det = self.quad_c_det if self.quad_c_det is not None else 0.05
+        c_det = self._bounded_c_det(h_emb.dtype)
         return chunked_quad_rbf_cross_entropy(
             h_emb,
             q_emb,
@@ -3120,7 +3138,7 @@ class LoopedTransformer(BaseFactorizedLM):
                     self.tok_emb.weight,
                     targets,
                     weight_h2=self._quad_ce_weight_h2(q_a.dtype),
-                    c_det=self.quad_c_det if self.quad_c_det is not None else 0.05,
+                    c_det=self._bounded_c_det(q_a.dtype),
                     chunk_size=self.cfg.ce_chunk_size,
                     ignore_index=-100,
                     backend=ce_backend,

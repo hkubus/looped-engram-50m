@@ -734,17 +734,37 @@ def _is_legacy_embedding_or_non_muon_2d(name: str) -> bool:
 
 
 def _is_no_decay_embedding_or_bias(name: str) -> bool:
-    """Embedding weights and output biases must use weight_decay=0.0 (B3)."""
+    """Embedding tables, scalar head coefficients and output biases use weight_decay=0.0 (B3).
+
+    2D projection matrices (emb_proj_in, emb_proj_out, emb_proj_out_quad, emb_proj_quad)
+    are NOT matched here: they are full-rank linear layers and must receive proper
+    weight decay. They were accidentally matched by the "emb" substring in earlier
+    versions, causing unbounded std growth (4.4x observed on emb_proj_in.weight).
+    Use `_is_legacy_emb_proj_no_decay` for checkpoint-resume compatibility with
+    runs saved under the old grouping.
+    """
     name = _strip_orig_mod(name)
     return (
         name.startswith("tok_emb.")
-        or name.startswith("emb_proj_in.")
-        or name.startswith("emb_proj_out.")
-        or name.startswith("emb_proj_out_quad.")
-        or name.startswith("emb_proj_quad.")
         or "quad_c_det" in name
         or "vocab_bias" in name
         or "lm_head_bias" in name
+    )
+
+
+def _is_legacy_emb_proj_no_decay(name: str) -> bool:
+    """Old (buggy) grouping: 2D emb_proj_* matrices were in the wd=0 group.
+
+    Used only by `_partition_saved_param_names` when reconstructing param-group
+    membership for checkpoints saved before the fix, so optimizer state can be
+    matched by name during resume.
+    """
+    name = _strip_orig_mod(name)
+    return (
+        name.startswith("emb_proj_in.")
+        or name.startswith("emb_proj_out.")
+        or name.startswith("emb_proj_out_quad.")
+        or name.startswith("emb_proj_quad.")
     )
 
 
@@ -1038,6 +1058,7 @@ def _partition_saved_param_names(
     is_muon: bool,
     legacy_emb_decay: bool = False,
     legacy_gate_cond: bool = False,
+    legacy_emb_proj_no_decay: bool = False,
 ) -> dict[str, list[tuple[str, torch.Tensor]]]:
     """Reconstruct build_optimizer param-group membership for a saved state_dict."""
     _buffer_suffixes = ("canon_table", "inv_freq", "cos_cached", "sin_cached")
@@ -1061,6 +1082,7 @@ def _partition_saved_param_names(
             or "v_res_lambdas" in name
             or (not legacy_emb_decay and _is_no_decay_embedding_or_bias(name))
             or (not legacy_gate_cond and _is_no_decay_gate_or_cond(name))
+            or (legacy_emb_proj_no_decay and _is_legacy_emb_proj_no_decay(name))
         )
         if is_muon:
             if name.startswith("engram_table."):
@@ -1258,33 +1280,37 @@ def load_optimizer_state_compat(
         align_ok = False
         for legacy_gate_cond in (False, True):
             for legacy_emb_decay in (False, True):
-                saved_buckets = _partition_saved_param_names(
-                    saved_model_sd,
-                    is_muon=is_saved_muon,
-                    legacy_emb_decay=legacy_emb_decay,
-                    legacy_gate_cond=legacy_gate_cond,
-                )
-                cand_map: dict[str, dict[str, Any]] = {}
-                ok = True
-                for sg in saved_groups:
-                    gname = sg.get("name", "")
-                    cand = saved_buckets.get(gname, [])
-                    sg_pids = sg.get("params", [])
-                    if len(cand) != len(sg_pids):
-                        ok = False
+                for legacy_emb_proj_nd in (False, True):
+                    saved_buckets = _partition_saved_param_names(
+                        saved_model_sd,
+                        is_muon=is_saved_muon,
+                        legacy_emb_decay=legacy_emb_decay,
+                        legacy_gate_cond=legacy_gate_cond,
+                        legacy_emb_proj_no_decay=legacy_emb_proj_nd,
+                    )
+                    cand_map: dict[str, dict[str, Any]] = {}
+                    ok = True
+                    for sg in saved_groups:
+                        gname = sg.get("name", "")
+                        cand = saved_buckets.get(gname, [])
+                        sg_pids = sg.get("params", [])
+                        if len(cand) != len(sg_pids):
+                            ok = False
+                            break
+                        for pid, (pname, ptensor) in zip(sg_pids, cand):
+                            st = saved_state.get(pid)
+                            if st:
+                                if not _state_matches_shape(st, ptensor.shape):
+                                    ok = False
+                                    break
+                                cand_map[pname] = st
+                        if not ok:
+                            break
+                    if ok:
+                        old_name_to_state = cand_map
+                        align_ok = True
                         break
-                    for pid, (pname, ptensor) in zip(sg_pids, cand):
-                        st = saved_state.get(pid)
-                        if st:
-                            if not _state_matches_shape(st, ptensor.shape):
-                                ok = False
-                                break
-                            cand_map[pname] = st
-                    if not ok:
-                        break
-                if ok:
-                    old_name_to_state = cand_map
-                    align_ok = True
+                if align_ok:
                     break
             if align_ok:
                 break

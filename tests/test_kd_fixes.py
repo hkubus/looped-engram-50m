@@ -350,6 +350,13 @@ def test_b2_triton_kd_cuda_parity_vs_chunked_ref(temperature: float, tail_bucket
 
 @pytest.mark.parametrize("opt_name", ["adamw", "muon"])
 def test_b3_embeddings_have_zero_weight_decay(opt_name: str):
+    """B3: tok_emb (embedding table) has wd=0.0; emb_proj_* 2D projections get proper WD.
+
+    Updated for #347 fix: emb_proj_in/emb_proj_out/emb_proj_out_quad are full-rank
+    2D linear projections and must receive weight decay. They were accidentally
+    matched by the "emb" substring in _is_no_decay_embedding_or_bias, causing
+    4.4x unbounded std growth on emb_proj_in.weight during Stage 1.
+    """
     model = build_model("looped_engram_50m", load_canon_from_tokenizer=False, **_TINY_CFG)
     opt = optim.build_optimizer(model, optimizer_name=opt_name, lr=1e-3, weight_decay=0.1)
 
@@ -360,9 +367,15 @@ def test_b3_embeddings_have_zero_weight_decay(opt_name: str):
             wd_by_id[id(p)] = float(g["weight_decay"])
             muon_by_id[id(p)] = bool(g.get("use_muon", False))
 
-    for p in (model.tok_emb.weight, model.emb_proj_in.weight, model.emb_proj_out.weight):
-        assert wd_by_id[id(p)] == 0.0
-        assert muon_by_id[id(p)] is False  # kept in AdamW, not Muon
+    # tok_emb stays in the no-decay group (it is the tied embedding table)
+    assert wd_by_id[id(model.tok_emb.weight)] == 0.0
+    assert muon_by_id[id(model.tok_emb.weight)] is False
+
+    # emb_proj_* 2D projections now get proper weight decay (the #347 fix)
+    assert wd_by_id[id(model.emb_proj_in.weight)] == 0.1
+    assert muon_by_id[id(model.emb_proj_in.weight)] is False  # still AdamW, not Muon
+    assert wd_by_id[id(model.emb_proj_out.weight)] == 0.1
+    assert muon_by_id[id(model.emb_proj_out.weight)] is False
 
 
 def test_b3_prelude_gate_proj_col_split_exact_parity():

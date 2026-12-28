@@ -1385,6 +1385,19 @@ def forward_exits(
     }
 
 
+def _bounded_c_det(params: dict[str, jax.Array], out_dtype: jnp.dtype) -> jax.Array:
+    """Soft-bounded quad_c_det in [0, 1] via clamp (matches PyTorch model.py).
+
+    The raw parameter drifted 68x (0.05 -> 3.90) during Stage 1 with no weight
+    decay. jnp.clamp is JIT-friendly, preserves gradients (1.0 inside [0,1],
+    0.0 outside), and keeps checkpoint loading unchanged.
+    """
+    raw = params.get("quad_c_det")
+    if raw is None:
+        raw = jnp.array(0.05, dtype=jnp.float32)
+    return jnp.clamp(raw, min=0.0, max=1.0).astype(out_dtype)
+
+
 def project_logits(
     params: dict[str, jax.Array],
     cfg: ModelConfig,
@@ -1404,7 +1417,7 @@ def project_logits(
     logits = _linear(h_emb, params["tok_emb.weight"], bias, compute_dtype)
     if q_emb is not None and "quad_c_det" in params:
         w_h2 = _quad_rbf_w_h2(params["tok_emb.weight"], q_emb.dtype)
-        c_det = params["quad_c_det"].astype(logits.dtype)
+        c_det = _bounded_c_det(params, logits.dtype)
         logits = logits + c_det * _linear(q_emb, w_h2, None, compute_dtype)
     return logits
 

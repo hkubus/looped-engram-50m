@@ -119,6 +119,8 @@ def _is_embedding_or_non_muon_2d(name: str) -> bool:
         or name.startswith("tok_emb.")
         or name.startswith("emb_proj_in.")
         or name.startswith("emb_proj_out.")
+        or name.startswith("emb_proj_out_quad.")
+        or name.startswith("emb_proj_quad.")
         or name.startswith("loop_step_emb.")
         or name.startswith("step_cond.")
         or ".attn.gate_proj." in name
@@ -128,16 +130,33 @@ def _is_embedding_or_non_muon_2d(name: str) -> bool:
 
 
 def _is_no_decay_embedding_or_bias(name: str) -> bool:
-    """Embedding weights and output biases must use weight_decay=0.0 (B3)."""
+    """Embedding tables, scalar head coefficients and output biases use weight_decay=0.0 (B3).
+
+    2D projection matrices (emb_proj_in, emb_proj_out, emb_proj_quad) are NOT
+    matched here: they are full-rank linear layers and must receive proper weight
+    decay. They were accidentally matched by the "emb" substring in earlier
+    versions, causing unbounded std growth. Matches the PyTorch optim.py fix.
+    """
     name = _strip_orig_mod(name)
     return (
         name.startswith("tok_emb.")
-        or name.startswith("emb_proj_in.")
-        or name.startswith("emb_proj_out.")
-        or name.startswith("emb_proj_quad.")
         or "quad_c_det" in name
         or "vocab_bias" in name
         or "lm_head_bias" in name
+    )
+
+
+def _is_legacy_emb_proj_no_decay(name: str) -> bool:
+    """Old (buggy) grouping: 2D emb_proj_* matrices were in the wd=0 group.
+
+    Kept for parity with the PyTorch optim.py legacy resume path.
+    """
+    name = _strip_orig_mod(name)
+    return (
+        name.startswith("emb_proj_in.")
+        or name.startswith("emb_proj_out.")
+        or name.startswith("emb_proj_out_quad.")
+        or name.startswith("emb_proj_quad.")
     )
 
 
