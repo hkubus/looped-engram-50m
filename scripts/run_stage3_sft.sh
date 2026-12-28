@@ -14,7 +14,7 @@
 #     --stage2-ckpt /path/to/stage2_kd/ckpt_final.pt \
 #     --data-dir /path/to/stage3_data \
 #     --work-root runs/stage3 \
-#     [--skip-3a] [--skip-3b] [--eval-between] [--enable-rft] [--dry-run]
+#     [--skip-3a] [--skip-3b] [--eval-between] [--enable-rft] [--enable-wise-ft] [--dry-run]
 #
 # Defaults (overridable via env): see "KNOBS" below.
 set -euo pipefail
@@ -72,6 +72,22 @@ RFT_PROMPTS="${RFT_PROMPTS:-}"            # extra comma-separated prompt JSONL f
 RFT_SYNTHETIC="${RFT_SYNTHETIC:-0}"       # offline reasoning_tasks verifiable prompts
 RFT_OUT_DIR="${RFT_OUT_DIR:-}"            # default: DATA_DIR
 RFT_EXTRA_ARGS="${RFT_EXTRA_ARGS:-}"      # extra args for generate_rft_rollouts.py
+# Eval-gated WiSE-FT merge (OPTIONAL, off by default; enable with --enable-wise-ft or
+# ENABLE_WISE_FT=1). After the final stage, builds ONE WiSE-FT candidate between the
+# Stage 3a checkpoint (base) and the final stage checkpoint (3b, or 3c when RFT ran),
+# guarded by the engram exclusive-fact retention gate (merge_wise_ft.py
+# --min-engram-retention, default 0.80; blind averaging can destroy 33-49% of
+# exclusive facts, docs/NICHE_RESEARCH_SWARM_3RUNS.md). The candidate is then evaled
+# (reasoning + MC) and PROMOTED to $WORK_ROOT/ckpt_best.pt only when it matches the
+# unmerged baseline within WISE_FT_EVAL_TOL on both evals; otherwise the unmerged
+# checkpoint is copied there instead (automatic fallback). A merge-gate rejection
+# (exit 3) also falls back. Existing flows are untouched while this is off.
+ENABLE_WISE_FT="${ENABLE_WISE_FT:-0}"
+WISE_FT_ALPHA="${WISE_FT_ALPHA:-0.3}"
+WISE_FT_ENGRAM_ALPHA="${WISE_FT_ENGRAM_ALPHA:-}"        # empty = same alpha as backbone
+WISE_FT_KEEP_ENGRAM_FROM="${WISE_FT_KEEP_ENGRAM_FROM:-}" # empty = merge engram too; base|ft|N
+WISE_FT_MIN_ENGRAM_RETENTION="${WISE_FT_MIN_ENGRAM_RETENTION:-0.80}"
+WISE_FT_EVAL_TOL="${WISE_FT_EVAL_TOL:-0.0}"
 # ----------------------------------------------------------------------------------
 
 SKIP_3A=0
@@ -87,6 +103,7 @@ while [[ $# -gt 0 ]]; do
     --skip-3b) SKIP_3B=1; shift;;
     --no-eval-between) EVAL_BETWEEN=0; shift;;
     --enable-rft) ENABLE_RFT=1; shift;;
+    --enable-wise-ft) ENABLE_WISE_FT=1; shift;;
     --dry-run) DRY_RUN=1; shift;;
     *) echo "unknown arg: $1" >&2; exit 2;;
   esac
@@ -266,6 +283,82 @@ if [[ "$ENABLE_RFT" == "1" ]]; then
       --tasks "$EVAL_TASKS_MC" --limit "$EVAL_LIMIT" \
       --out-json "$EVAL_3C_DIR/mc.json" || \
       echo "[warn] eval_mc after 3c failed"
+  fi
+fi
+
+# ----------------------------- Eval-gated WiSE-FT merge (optional) -----------------------------
+# Off by default. Builds ONE WiSE-FT candidate (Stage 3a ckpt as base, final stage
+# ckpt as ft), guarded by the engram exclusive-fact retention gate, then evals the
+# candidate against the unmerged baseline (reasoning + MC). PROMOTE only when both
+# evals match within WISE_FT_EVAL_TOL; every failure path (retention-gate rejection,
+# eval regression, missing eval json) falls back to the unmerged checkpoint.
+# Result is published at $WORK_ROOT/ckpt_best.pt either way.
+if [[ "$ENABLE_WISE_FT" == "1" ]]; then
+  MERGE_DIR="$WORK_ROOT/wise_ft"
+  FINAL_STAGE_CKPT="$SFT_B_DIR/ckpt_final.pt"
+  if [[ "$ENABLE_RFT" == "1" ]]; then
+    FINAL_STAGE_CKPT="$WORK_ROOT/stage3c_rft/ckpt_final.pt"
+  fi
+  mkdir -p "$MERGE_DIR"
+  if [[ ! -f "$S3A_CKPT" || ! -f "$FINAL_STAGE_CKPT" ]]; then
+    echo "[wise-ft] SKIP: base ($S3A_CKPT) or final stage ckpt ($FINAL_STAGE_CKPT) missing; no merge attempted"
+    if [[ -f "$FINAL_STAGE_CKPT" ]]; then
+      run cp "$FINAL_STAGE_CKPT" "$WORK_ROOT/ckpt_best.pt"
+    fi
+  else
+    MERGE_ARGS=(
+      --base-ckpt "$S3A_CKPT"
+      --ft-ckpt "$FINAL_STAGE_CKPT"
+      --alpha "$WISE_FT_ALPHA"
+      --min-engram-retention "$WISE_FT_MIN_ENGRAM_RETENTION"
+      --out "$MERGE_DIR/ckpt_wise.pt"
+    )
+    [[ -n "$WISE_FT_ENGRAM_ALPHA" ]] && MERGE_ARGS+=(--engram-alpha "$WISE_FT_ENGRAM_ALPHA")
+    [[ -n "$WISE_FT_KEEP_ENGRAM_FROM" ]] && MERGE_ARGS+=(--keep-engram-from "$WISE_FT_KEEP_ENGRAM_FROM")
+    echo "=== wise-ft candidate: base=$S3A_CKPT ft=$FINAL_STAGE_CKPT alpha=$WISE_FT_ALPHA min-engram-retention=$WISE_FT_MIN_ENGRAM_RETENTION ==="
+    if run "$PY" scripts/merge_wise_ft.py "${MERGE_ARGS[@]}"; then
+      CAND_EVAL_DIR="$MERGE_DIR/eval_candidate"
+      BASE_EVAL_DIR="$MERGE_DIR/eval_baseline"
+      mkdir -p "$CAND_EVAL_DIR" "$BASE_EVAL_DIR"
+      run "$PY" eval_reasoning.py --checkpoint "$MERGE_DIR/ckpt_wise.pt" \
+        --tasks "$EVAL_TASKS_REASONING" --limit "$EVAL_LIMIT" \
+        --output "$CAND_EVAL_DIR/reasoning.json" || \
+        echo "[wise-ft][warn] candidate reasoning eval failed"
+      run "$PY" eval_mc.py --checkpoint "$MERGE_DIR/ckpt_wise.pt" \
+        --tasks "$EVAL_TASKS_MC" --limit "$EVAL_LIMIT" \
+        --out-json "$CAND_EVAL_DIR/mc.json" || \
+        echo "[wise-ft][warn] candidate mc eval failed"
+      run "$PY" eval_reasoning.py --checkpoint "$FINAL_STAGE_CKPT" \
+        --tasks "$EVAL_TASKS_REASONING" --limit "$EVAL_LIMIT" \
+        --output "$BASE_EVAL_DIR/reasoning.json" || \
+        echo "[wise-ft][warn] baseline reasoning eval failed"
+      run "$PY" eval_mc.py --checkpoint "$FINAL_STAGE_CKPT" \
+        --tasks "$EVAL_TASKS_MC" --limit "$EVAL_LIMIT" \
+        --out-json "$BASE_EVAL_DIR/mc.json" || \
+        echo "[wise-ft][warn] baseline mc eval failed"
+      gate_ok=1
+      for eval_kind in reasoning mc; do
+        if [[ -f "$CAND_EVAL_DIR/$eval_kind.json" && -f "$BASE_EVAL_DIR/$eval_kind.json" ]]; then
+          run "$PY" scripts/merge_wise_ft.py --eval-gate \
+            --candidate-eval-json "$CAND_EVAL_DIR/$eval_kind.json" \
+            --baseline-eval-json "$BASE_EVAL_DIR/$eval_kind.json" \
+            --eval-tol "$WISE_FT_EVAL_TOL" || gate_ok=0
+        else
+          echo "[wise-ft] REJECT: missing $eval_kind eval json; falling back to unmerged checkpoint"
+          gate_ok=0
+        fi
+      done
+      if [[ "$gate_ok" == "1" ]]; then
+        echo "[wise-ft] PROMOTE: candidate passed retention + eval gates -> $WORK_ROOT/ckpt_best.pt"
+        run cp "$MERGE_DIR/ckpt_wise.pt" "$WORK_ROOT/ckpt_best.pt"
+      else
+        echo "[wise-ft] FALLBACK: eval gate failed; keeping unmerged checkpoint -> $WORK_ROOT/ckpt_best.pt"
+        run cp "$FINAL_STAGE_CKPT" "$WORK_ROOT/ckpt_best.pt"
+      fi
+    else
+      echo "[wise-ft] FALLBACK: merge rejected by the engram retention gate (or failed); keeping unmerged checkpoint -> $WORK_ROOT/ckpt_best.pt"
+      run cp "$FINAL_STAGE_CKPT" "$WORK_ROOT/ckpt_best.pt"
+    fi
   fi
 fi
 

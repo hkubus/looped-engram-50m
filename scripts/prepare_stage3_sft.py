@@ -35,9 +35,21 @@ Stage 3a replay inside Stage 3b:
     deterministic general-instruct replay slice from `stage3a.jsonl` (found in
     `--out-dir` or `--replay-from`) into the freshly built `stage3b.jsonl`, guarding
     against catastrophic forgetting of 3a chat behavior during 3b. Replay rows are
-    verbatim stage3a records (identical ChatML formatting), re-validated and
-    re-decontaminated, then shuffled with the reasoning rows; exact replay
-    counts/fraction are recorded under `replay` in `stage3b_manifest.json`.
+    verbatim stage3a records (identical ChatML formatting), re-validated with the
+    full build-time hygiene suite (`--replay-full-hygiene`, default on) and
+    re-decontaminated, then shuffled with the reasoning rows. Draws are TOPPED UP
+    from the stage3a pool after hygiene filtering so the written replay ratio meets
+    the requested target whenever the pool has enough valid rows; if the pool is
+    exhausted the manifest records `replay_target_met: false` and a warning is
+    printed (never silent). Exact replay counts/fraction are recorded under
+    `replay` in `stage3b_manifest.json`.
+
+Outcome verification:
+  - `--verify-outcomes` re-checks every Stage 3b row that carries a ground-truth
+    answer (metamath, orca_math, openmath_cot, openr1_math) with the exact
+    eval_reasoning.extract_answer / is_correct verifiers, dropping rows whose
+    formatted answer is wrong or unextractable (per-source `verify_*` counters in
+    the manifest). Sources without ground truth (opencode, nemotron) are skipped.
 
 All dataset IDs, configs and splits below were verified live via streaming on ct124
 (datasets 5.2.0). See the module docstring of each `_iter_*` for the schema notes.
@@ -749,6 +761,136 @@ def format_orca_math_row(
 
 
 # ---------------------------------------------------------------------------
+# Outcome verification (--verify-outcomes)
+# ---------------------------------------------------------------------------
+# Reuses the EXACT eval verifiers (eval_reasoning.extract_answer / is_correct) on
+# Stage 3b sources that carry ground-truth answers, dropping rows whose formatted
+# assistant answer cannot be extracted or contradicts the source's gold answer.
+# Sources without ground truth (opencode: never executed; nemotron: answer only
+# inside messages) are skipped and counted, never dropped.
+
+
+def _gt_metamath(row: dict[str, Any]) -> Optional[tuple[str, str]]:
+    """MetaMathQA: gold = the numeric answer tail of the response itself."""
+    resp = _clean_text(row.get("response"))
+    matches = list(_META_ANS_RE.finditer(resp))
+    if not matches:
+        return None
+    tail = resp[matches[-1].end():].strip()
+    if not tail:
+        return None
+    ans = _last_number(tail.splitlines()[0].strip().rstrip("."))
+    return ("gsm8k", ans) if ans is not None else None
+
+
+def _gt_orca_math(row: dict[str, Any]) -> Optional[tuple[str, str]]:
+    """orca-math-word-problems: gold = numeric result at the end of `answer`."""
+    a = _clean_text(row.get("answer"))
+    if not a:
+        return None
+    ans = _last_number(a[-200:])
+    return ("gsm8k", ans) if ans is not None else None
+
+
+def _gt_openmath(row: dict[str, Any]) -> Optional[tuple[str, str]]:
+    """OpenMathReasoning: gold = `expected_answer`; a boxed solution answer that
+    contradicts it is exactly what this check catches."""
+    expected = _clean_text(row.get("expected_answer"))
+    solution = _clean_text(row.get("generated_solution"))
+    boxed = _extract_boxed_answer(solution)
+    if boxed:
+        gold = _last_number(expected) or (expected.strip() if expected else None) or boxed
+        return ("math500", gold)
+    ans = _last_number(expected)
+    return ("gsm8k", ans) if ans is not None else None
+
+
+def _gt_openr1(row: dict[str, Any]) -> Optional[tuple[str, str]]:
+    """OpenR1-Math: gold = the `answer` field; a boxed solution that contradicts
+    it is dropped."""
+    answer = _clean_text(row.get("answer"))
+    solution = _clean_text(row.get("solution"))
+    if not answer:
+        return None
+    if "\\boxed{" in solution:
+        return ("math500", answer)
+    ans = _last_number(answer)
+    if ans is not None:
+        return ("gsm8k", ans)
+    return ("math500", answer)
+
+
+_STAGE3B_GROUND_TRUTH: dict[str, Callable[[dict[str, Any]], Optional[tuple[str, str]]]] = {
+    "metamath": _gt_metamath,
+    "orca_math": _gt_orca_math,
+    "openmath_cot": _gt_openmath,
+    "openr1_math": _gt_openr1,
+}
+
+
+def _load_eval_verifiers() -> tuple[Callable, Callable]:
+    """Import the exact eval verifiers lazily (only when --verify-outcomes is on)."""
+    from eval_reasoning import extract_answer, is_correct
+
+    return extract_answer, is_correct
+
+
+def verify_formatted_outcome(
+    source_tag: str,
+    raw_row: dict[str, Any],
+    rec: dict[str, Any],
+    reject_reasons: Counter,
+    verify_stats: dict[str, int],
+    *,
+    extract_answer_fn: Optional[Callable] = None,
+    is_correct_fn: Optional[Callable] = None,
+) -> bool:
+    """Verify one formatted Stage 3b record against its source ground truth.
+
+    Returns True when the row may be kept. Drop reasons are counted under
+    `verify_*` keys in `reject_reasons`; passes/skips are counted in
+    `verify_stats`. Sources without a ground-truth extractor are always kept
+    (counted as skipped_no_gt_source).
+    """
+    gt_fn = _STAGE3B_GROUND_TRUTH.get(source_tag)
+    if gt_fn is None:
+        verify_stats["skipped_no_gt_source"] += 1
+        return True
+    gt = gt_fn(raw_row)
+    if gt is None:
+        reject_reasons["verify_no_gold"] += 1
+        verify_stats["dropped_no_gold"] += 1
+        return False
+    task, gold = gt
+    if extract_answer_fn is None or is_correct_fn is None:
+        extract_answer_fn, is_correct_fn = _load_eval_verifiers()
+    msgs = rec.get("messages")
+    assistant_text = ""
+    if isinstance(msgs, list):
+        for m in msgs:
+            if isinstance(m, dict) and str(m.get("role", "")).strip().lower() == "assistant":
+                assistant_text = _clean_text(m.get("content"))
+    try:
+        pred = extract_answer_fn(task, assistant_text)
+    except Exception:
+        pred = None
+    if pred is None:
+        reject_reasons["verify_no_pred"] += 1
+        verify_stats["dropped_no_pred"] += 1
+        return False
+    try:
+        correct = bool(is_correct_fn(task, pred, gold))
+    except Exception:
+        correct = False
+    if not correct:
+        reject_reasons["verify_wrong"] += 1
+        verify_stats["dropped_wrong"] += 1
+        return False
+    verify_stats["passed"] += 1
+    return True
+
+
+# ---------------------------------------------------------------------------
 # Stage source registries
 # ---------------------------------------------------------------------------
 
@@ -794,6 +936,7 @@ def build_stage_dataset(
     english_only: bool = True,
     filter_slop: bool = True,
     truncate_long_traces: bool = False,
+    verify_outcomes: bool = False,
     verbose: bool = True,
 ) -> dict[str, Any]:
     """Stream all sources for one stage, filter, shuffle-buffer, and write JSONL + manifest."""
@@ -820,9 +963,20 @@ def build_stage_dataset(
         "max_assistant_tokens": max_assistant_tokens,
         "max_total_tokens": max_total_tokens,
         "truncate_long_traces": truncate_long_traces,
+        "verify_outcomes": verify_outcomes,
         "sources": {},
         "totals": {},
     }
+    verify_stats = {
+        "passed": 0,
+        "dropped_wrong": 0,
+        "dropped_no_pred": 0,
+        "dropped_no_gold": 0,
+        "skipped_no_gt_source": 0,
+    }
+    extract_answer_fn = is_correct_fn = None
+    if verify_outcomes:
+        extract_answer_fn, is_correct_fn = _load_eval_verifiers()
     total_seen = 0
     total_kept = 0
     assistant_lens: list[int] = []
@@ -888,6 +1042,16 @@ def build_stage_dataset(
                     reject_reasons["filtered"] += 1
                     continue
                 rec, a_tok, t_tok = out
+                if verify_outcomes and not verify_formatted_outcome(
+                    tag,
+                    row,
+                    rec,
+                    reject_reasons,
+                    verify_stats,
+                    extract_answer_fn=extract_answer_fn,
+                    is_correct_fn=is_correct_fn,
+                ):
+                    continue
                 buffer.append((rec, a_tok, t_tok))
                 src_kept += 1
                 if len(buffer) >= shuffle_buffer:
@@ -932,6 +1096,8 @@ def build_stage_dataset(
     stats["eval_items_indexed"] = (
         contamination_filter.num_eval_items if contamination_filter is not None else 0
     )
+    if verify_outcomes:
+        stats["verify"] = verify_stats
     manifest_path.write_text(json.dumps(stats, indent=2), encoding="utf-8")
     if verbose:
         print(f"[stage{stage}] wrote {total_kept} records -> {jsonl_path}", flush=True)
@@ -982,9 +1148,106 @@ def reservoir_sample_jsonl(path: Path, k: int, rng: random.Random) -> list[dict[
     return reservoir
 
 
+def _reservoir_sample_indexed_jsonl(
+    path: Path, k: int, rng: random.Random
+) -> tuple[list[int], list[dict[str, Any]]]:
+    """Reservoir sample of k parsed rows, returning (row indices, rows)."""
+    idxs: list[int] = []
+    rows: list[dict[str, Any]] = []
+    for i, rec in enumerate(iter_jsonl_rows(path)):
+        if len(rows) < k:
+            idxs.append(i)
+            rows.append(rec)
+        else:
+            j = rng.randint(0, i)
+            if j < k:
+                idxs[j] = i
+                rows[j] = rec
+    return idxs, rows
+
+
+def sample_valid_replay_rows(
+    path: Path,
+    k: int,
+    rng: random.Random,
+    validate_fn: Callable[[dict[str, Any]], bool],
+    *,
+    top_up: bool = True,
+) -> dict[str, Any]:
+    """Draw up to `k` VALID replay rows from a stage3a JSONL pool.
+
+    Phase 1 draws a deterministic reservoir sample of `k` rows and validates each
+    (hygiene revalidation). Phase 2 (when `top_up` and phase 1 kept fewer than `k`
+    valid rows) streams the pool again and reservoir-samples the shortfall from
+    rows NOT already drawn, validating each candidate — so hygiene filtering can
+    no longer silently drop the replay share below its target: the kept count is
+    min(k, number of valid rows in the pool). When the pool itself cannot meet
+    the target, `target_met` is False and callers must log it loudly.
+
+    Returns kept rows plus exact counters (initial draw vs top-up separated).
+    """
+    empty = {
+        "kept": [],
+        "sampled": 0,
+        "rejected": 0,
+        "topup_sampled": 0,
+        "topup_kept": 0,
+        "topup_rejected": 0,
+        "target": k,
+        "target_met": k <= 0,
+    }
+    if k <= 0:
+        return empty
+    drawn_idx, drawn_rows = _reservoir_sample_indexed_jsonl(path, k, rng)
+    kept: list[dict[str, Any]] = []
+    rejected = 0
+    for rec in drawn_rows:
+        if validate_fn(rec):
+            kept.append(rec)
+        else:
+            rejected += 1
+    topup_sampled = topup_kept = topup_rejected = 0
+    if top_up and len(kept) < k:
+        need = k - len(kept)
+        drawn_set = set(drawn_idx)
+        cand_rows: list[dict[str, Any]] = []
+        valid_seen = 0
+        for i, rec in enumerate(iter_jsonl_rows(path)):
+            if i in drawn_set:
+                continue
+            topup_sampled += 1
+            if not validate_fn(rec):
+                topup_rejected += 1
+                continue
+            valid_seen += 1
+            if len(cand_rows) < need:
+                cand_rows.append(rec)
+            else:
+                j = rng.randint(0, valid_seen - 1)
+                if j < need:
+                    cand_rows[j] = rec
+        kept.extend(cand_rows)
+        topup_kept = len(cand_rows)
+    return {
+        "kept": kept,
+        "sampled": len(drawn_rows),
+        "rejected": rejected,
+        "topup_sampled": topup_sampled,
+        "topup_kept": topup_kept,
+        "topup_rejected": topup_rejected,
+        "target": k,
+        "target_met": len(kept) >= k,
+    }
+
+
 def validate_replay_record(
     rec: dict[str, Any],
     contamination_filter: Optional[ContaminationFilter] = None,
+    *,
+    full_hygiene: bool = False,
+    tokenizer=None,
+    max_assistant_tokens: Optional[int] = None,
+    max_total_tokens: Optional[int] = None,
 ) -> bool:
     """Structural + hygiene re-check for a finalized stage3a row reused as replay.
 
@@ -992,11 +1255,17 @@ def validate_replay_record(
     formatting cannot split-brain (same `messages` schema, same turn structure). This
     guard rejects malformed records and, when a filter is provided, re-verifies
     decontamination of every user turn so replay never reintroduces eval overlap.
+
+    With `full_hygiene=True` the BUILD-TIME hygiene suite is re-applied as well
+    (english ratio, AI-slop openers on assistant turns, degenerate repetition, and
+    token-length caps when a tokenizer + limits are given), closing the gap where
+    replay rows skipped slop/english/repetition/length re-checks.
     """
     msgs = rec.get("messages")
     if not isinstance(msgs, list) or len(msgs) < 2:
         return False
     has_user = False
+    total_toks = 0
     for m in msgs:
         if not isinstance(m, dict):
             return False
@@ -1006,9 +1275,25 @@ def validate_replay_record(
             return False
         if _has_forbidden_tokens(content):
             return False
+        if full_hygiene:
+            if not _is_mostly_english(content):
+                return False
+            if role == "system" and _VERBOSE_SYSTEM_RE.search(content):
+                return False
+            if role == "assistant":
+                if is_slop_chat_text(content) or has_degenerate_repetition(content):
+                    return False
         if role == "user":
             has_user = True
             if contamination_filter is not None and contamination_filter.is_contaminated(content):
+                return False
+        if full_hygiene and tokenizer is not None:
+            n_tok = count_tokens(tokenizer, content)
+            if role == "assistant":
+                if n_tok < 1 or (max_assistant_tokens is not None and n_tok > max_assistant_tokens):
+                    return False
+            total_toks += n_tok + 6  # ChatML header/im_end/newline overhead per turn
+            if max_total_tokens is not None and total_toks > max_total_tokens:
                 return False
     if not has_user:
         return False
@@ -1086,13 +1371,22 @@ def mix_stage3a_replay_into_stage3b(
     seed: int = 42,
     shuffle_buffer: int = 2000,
     contamination_filter: Optional[ContaminationFilter] = None,
+    full_hygiene: bool = False,
+    tokenizer=None,
+    max_assistant_tokens: Optional[int] = None,
+    max_total_tokens: Optional[int] = None,
+    top_up: bool = True,
 ) -> Optional[dict[str, Any]]:
     """Mix a deterministic stage3a general-instruct replay slice into stage3b.jsonl.
 
     `frac` is the target replay fraction of the FINAL mixed file, so the number of
     replay rows drawn is round(n_3b * frac / (1 - frac)). Replay rows are verbatim
     stage3a records (identical ChatML formatting by construction) and are re-validated
-    before mixing. Returns manifest stats, or None when replay is disabled (frac <= 0)
+    before mixing; with `top_up=True` (default) the draw is topped up from the
+    remaining pool after hygiene filtering so the written replay ratio meets the
+    requested target whenever the pool has enough valid rows. When the pool cannot
+    meet the target, `replay_target_met` is False and a warning is printed (never
+    silent). Returns manifest stats, or None when replay is disabled (frac <= 0)
     or an input file is missing/empty.
     """
     stage3b_path = Path(stage3b_path)
@@ -1105,15 +1399,28 @@ def mix_stage3a_replay_into_stage3b(
     if n_b == 0:
         return None
     n_replay = int(round(n_b * frac / (1.0 - frac)))
+
+    def validate_fn(rec: dict[str, Any]) -> bool:
+        return validate_replay_record(
+            rec,
+            contamination_filter,
+            full_hygiene=full_hygiene,
+            tokenizer=tokenizer,
+            max_assistant_tokens=max_assistant_tokens,
+            max_total_tokens=max_total_tokens,
+        )
+
     sample_rng = random.Random(seed ^ 0x5EED5EED)
-    sampled = reservoir_sample_jsonl(stage3a_path, n_replay, sample_rng)
-    kept: list[dict[str, Any]] = []
-    rejected = 0
-    for rec in sampled:
-        if validate_replay_record(rec, contamination_filter):
-            kept.append(rec)
-        else:
-            rejected += 1
+    draw = sample_valid_replay_rows(stage3a_path, n_replay, sample_rng, validate_fn, top_up=top_up)
+    kept: list[dict[str, Any]] = draw["kept"]
+    rejected = int(draw["rejected"]) + int(draw["topup_rejected"])
+    if not draw["target_met"]:
+        print(
+            f"[stage3b][replay][warn] replay target NOT met: kept {len(kept)}/{n_replay} "
+            f"valid stage3a rows (pool exhausted after hygiene filtering); exact replay "
+            f"fraction will fall below the requested {frac}",
+            flush=True,
+        )
     merge_rng = random.Random(seed ^ 0xA11CE)
     tmp_path = stage3b_path.with_name(stage3b_path.name + ".replay-tmp")
     written = write_merged_shuffled_jsonl(
@@ -1121,15 +1428,22 @@ def mix_stage3a_replay_into_stage3b(
         rng=merge_rng, shuffle_buffer=shuffle_buffer,
     )
     tmp_path.replace(stage3b_path)
+    exact_frac = round(len(kept) / float(written), 6) if written else 0.0
     return {
         "stage3a_replay_frac_requested": frac,
         "stage3a_source": str(stage3a_path),
         "stage3b_rows": n_b,
-        "replay_rows_sampled": len(sampled),
+        "replay_rows_sampled": draw["sampled"],
         "replay_rows_kept": len(kept),
         "replay_rows_rejected": rejected,
+        "replay_rows_topup_sampled": draw["topup_sampled"],
+        "replay_rows_topup_kept": draw["topup_kept"],
+        "replay_rows_topup_rejected": draw["topup_rejected"],
+        "replay_target": n_replay,
+        "replay_target_met": bool(draw["target_met"]),
+        "full_hygiene": bool(full_hygiene),
         "final_rows": written,
-        "exact_replay_fraction": round(len(kept) / float(written), 6) if written else 0.0,
+        "exact_replay_fraction": exact_frac,
         "seed": seed,
     }
 
@@ -1183,6 +1497,11 @@ def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
     p.add_argument("--shuffle-buffer", type=int, default=2000)
     p.add_argument("--no-slop-filter", action="store_true")
     p.add_argument("--no-english-only", action="store_true")
+    p.add_argument("--verify-outcomes", action="store_true",
+                   help="Verify Stage 3b rows against their source ground-truth answers "
+                        "using the exact eval_reasoning.extract_answer/is_correct verifiers; "
+                        "rows with wrong or unextractable answers are dropped with clear "
+                        "per-source counters (sources without ground truth are skipped).")
     p.add_argument("--truncate-long-traces", action="store_true",
                    help="Instead of rejecting over-long reasoning traces, keep a bounded "
                         "prefix (sentence boundary) plus the final answer. Off by default: "
@@ -1206,6 +1525,13 @@ def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
                         "with the stage3b reasoning rows.")
     p.add_argument("--replay-from", type=str, default="",
                    help="Dir containing the stage3a.jsonl to replay from (default: --out-dir).")
+    p.add_argument("--replay-full-hygiene", action=argparse.BooleanOptionalAction, default=True,
+                   help="Re-apply the full build-time hygiene suite (english, slop, "
+                        "repetition, token-length caps) to replay rows, not just the "
+                        "structural/decontamination checks (default: True). Replay draws "
+                        "are always topped up from the stage3a pool after hygiene "
+                        "filtering so the written replay ratio meets --stage3a-replay-frac "
+                        "whenever the pool has enough valid rows.")
     return p.parse_args(argv)
 
 
@@ -1243,6 +1569,7 @@ def main(argv: Optional[list[str]] = None) -> None:
             english_only=not args.no_english_only,
             filter_slop=not args.no_slop_filter,
             truncate_long_traces=args.truncate_long_traces,
+            verify_outcomes=args.verify_outcomes,
         )
 
     # Stage 3a replay slice inside the freshly built stage3b.jsonl.
@@ -1251,6 +1578,8 @@ def main(argv: Optional[list[str]] = None) -> None:
         stage3a_path = replay_dir / "stage3a.jsonl"
         stage3b_path = out_dir / "stage3b.jsonl"
         if stage3a_path.is_file() and stage3b_path.is_file():
+            # Re-apply the same assistant-token cap the 3b build used for replay rows.
+            replay_max_assistant = args.max_assistant_tokens if args.max_assistant_tokens is not None else 768
             replay_stats = mix_stage3a_replay_into_stage3b(
                 stage3b_path,
                 stage3a_path,
@@ -1258,6 +1587,11 @@ def main(argv: Optional[list[str]] = None) -> None:
                 seed=args.seed,
                 shuffle_buffer=args.shuffle_buffer,
                 contamination_filter=contamination_filter,
+                full_hygiene=args.replay_full_hygiene,
+                tokenizer=tokenizer,
+                max_assistant_tokens=replay_max_assistant,
+                max_total_tokens=args.max_total_tokens,
+                top_up=True,
             )
             if replay_stats is not None:
                 update_stage3b_manifest_with_replay(
@@ -1266,7 +1600,8 @@ def main(argv: Optional[list[str]] = None) -> None:
                 print(
                     f"[stage3b][replay] mixed {replay_stats['replay_rows_kept']} stage3a rows "
                     f"into stage3b.jsonl (exact replay fraction "
-                    f"{replay_stats['exact_replay_fraction']})",
+                    f"{replay_stats['exact_replay_fraction']}, target "
+                    f"{'met' if replay_stats['replay_target_met'] else 'NOT MET - pool exhausted'})",
                     flush=True,
                 )
         else:
