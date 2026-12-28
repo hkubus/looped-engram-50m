@@ -1,0 +1,563 @@
+#!/usr/bin/env bash
+# run_v4_post_stage1_5090.sh -- Post-Stage-1 pipeline runner for looped_engram_50m_v4
+# on Vast.ai RTX 5090 (instance 68413112).
+#
+# Pipeline:
+#   0. Preflight: STAGE1_DONE marker + ckpt_final.pt + CT131 backup verification
+#   1. Stage 2 KD: 2.5B tokens Qwen4 NVFP4 offline logit KD in 2 disk-safe waves
+#      (wave 1 -> checkpoint -> verify -> delete wave 1 shards -> wave 2 -> checkpoint)
+#   2. Stage 3 SFT: two-stage (3a general instruct -> 3b distilled reasoning)
+#   3. Stage 4 GRPO: DAPO/Dr.GRPO RL fine-tuning
+#   4. Evals: eval_mc.py + eval_reasoning.py at R=4 and R=8 after each stage
+#
+# Usage:
+#   bash scripts/run_v4_post_stage1_5090.sh [--dry-run] [--skip-stage2] [--skip-stage3] \
+#       [--skip-stage4] [--skip-evals] [--stage2-only] [--probe]
+#
+# Environment variables (all optional, sensible defaults provided):
+#   VAST_HOST          -- ssh target (default: root@ssh5.vast.ai:36464)
+#   WORK_ROOT          -- base dir for runs (default: /workspace/le50m/runs/v4_post)
+#   STAGE1_DIR         -- Stage 1 output dir (default: /workspace/le50m/runs/stage1)
+#   STAGE1_DONE_MARKER -- marker file (default: $STAGE1_DIR/STAGE1_DONE)
+#   CT131_BACKUP_DIR   -- CT131 backup path for verification reminder
+#   LOGITS_BASE_URL    -- base URL for logit shards (default: https://cp.hkub.us/le50m/logits_qwen4_nvfp4_s1)
+#   LOGITS_DIR         -- local dir for logit shards (default: /workspace/le50m/data/logits_qwen4_nvfp4_s1)
+#   HF_REPO            -- HuggingFace repo fallback (default: hkubus/kairo-dataset)
+#   DISK_SAFETY_GB     -- min free GB before downloading a wave (default: 15)
+#   WAVE_BYTE_BUDGET   -- max compressed bytes per wave (default: 38000000000 = 38 GB)
+#
+set -euo pipefail
+
+SCRIPT_DIR="$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")" && pwd)"
+REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
+cd "$REPO_ROOT"
+
+# ----------------------------- configuration -----------------------------
+PYTHON="${PYTHON:-python3}"
+VARIANT="${VARIANT:-looped_engram_50m_v4}"
+WORK_ROOT="${WORK_ROOT:-/workspace/le50m/runs/v4_post}"
+STAGE1_DIR="${STAGE1_DIR:-/workspace/le50m/runs/stage1}"
+STAGE1_DONE_MARKER="${STAGE1_DONE_MARKER:-$STAGE1_DIR/STAGE1_DONE}"
+STAGE1_CKPT="${STAGE1_CKPT:-$STAGE1_DIR/ckpt_final.pt}"
+CT131_BACKUP_DIR="${CT131_BACKUP_DIR:-/data/le50m/kairo50m_v4_stage1}"
+STAGE1_SHARDS_DIR="${STAGE1_SHARDS_DIR:-/workspace/le50m/data/shards}"
+
+LOGITS_BASE_URL="${LOGITS_BASE_URL:-https://cp.hkub.us/le50m/logits_qwen4_nvfp4_s1}"
+LOGITS_DIR="${LOGITS_DIR:-/workspace/le50m/data/logits_qwen4_nvfp4_s1}"
+HF_REPO="${HF_REPO:-hkubus/kairo-dataset}"
+MANIFEST_URL="${MANIFEST_URL:-$LOGITS_BASE_URL/manifest.json}"
+
+DISK_SAFETY_GB="${DISK_SAFETY_GB:-15}"
+WAVE_BYTE_BUDGET="${WAVE_BYTE_BUDGET:-38000000000}"
+NUM_WAVES="${NUM_WAVES:-2}"
+
+# Stage 2 KD hyperparameters
+KD_MAX_TOKENS="${KD_MAX_TOKENS:-2498764800}"
+KD_SEQ_LEN="${KD_SEQ_LEN:-2048}"
+KD_BATCH_SIZE="${KD_BATCH_SIZE:-4}"
+KD_GRAD_ACCUM="${KD_GRAD_ACCUM:-8}"
+KD_LR="${KD_LR:-3e-4}"
+KD_MUON_LR="${KD_MUON_LR:-1e-3}"
+KD_MIN_LOOPS="${KD_MIN_LOOPS:-4}"
+KD_MAX_LOOPS="${KD_MAX_LOOPS:-8}"
+KD_TEMPERATURE="${KD_TEMPERATURE:-1.0}"
+KD_ALPHA="${KD_ALPHA:-0.7}"
+KD_LR_SCHEDULE="${KD_LR_SCHEDULE:-wsd}"
+KD_WARMUP_FRAC="${KD_WARMUP_FRAC:-0.03}"
+KD_DECAY_FRAC="${KD_DECAY_FRAC:-0.20}"
+KD_SAVE_EVERY="${KD_SAVE_EVERY:-500}"
+KD_EVAL_EVERY="${KD_EVAL_EVERY:-0}"
+
+# Stage 3 SFT
+S3_DATA_DIR="${S3_DATA_DIR:-/workspace/le50m/data/stage3}"
+S3A_MAX_TOKENS="${S3A_MAX_TOKENS:-60000000}"
+S3B_MAX_TOKENS="${S3B_MAX_TOKENS:-80000000}"
+
+# Stage 4 GRPO
+GRPO_MAX_STEPS="${GRPO_MAX_STEPS:-150}"
+GRPO_MAX_THINK_TOKENS="${GRPO_MAX_THINK_TOKENS:-1024}"
+
+# Evals
+EVAL_TASKS_MC="${EVAL_TASKS_MC:-hellaswag,piqa,arc_easy,arc_challenge,winogrande}"
+EVAL_TASKS_REASONING="${EVAL_TASKS_REASONING:-svamp,gsm8k,bbh_bool,bbh_nav,bbh_track3}"
+EVAL_LIMIT="${EVAL_LIMIT:-200}"
+EVAL_LOOPS="${EVAL_LOOPS:-4 8}"
+
+# ----------------------------- arg parsing -----------------------------
+DRY_RUN=0
+SKIP_STAGE2=0
+SKIP_STAGE3=0
+SKIP_STAGE4=0
+SKIP_EVALS=0
+STAGE2_ONLY=0
+PROBE=0
+PROBE_STEPS="${PROBE_STEPS:-30}"
+
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --dry-run) DRY_RUN=1; shift;;
+    --skip-stage2) SKIP_STAGE2=1; shift;;
+    --skip-stage3) SKIP_STAGE3=1; shift;;
+    --skip-stage4) SKIP_STAGE4=1; shift;;
+    --skip-evals) SKIP_EVALS=1; shift;;
+    --stage2-only) STAGE2_ONLY=1; SKIP_STAGE3=1; SKIP_STAGE4=1; shift;;
+    --probe) PROBE=1; shift;;
+    --probe-steps) PROBE_STEPS="$2"; shift 2;;
+    *) echo "unknown arg: $1" >&2; exit 2;;
+  esac
+done
+
+# ----------------------------- helpers -----------------------------
+run() {
+  echo "+ $*"
+  if [[ "$DRY_RUN" == "1" ]]; then return 0; fi
+  "$@"
+}
+
+log() { echo "[v4-post] $*"; }
+warn() { echo "[v4-post] WARNING: $*" >&2; }
+die() { echo "[v4-post] ERROR: $*" >&2; exit 1; }
+
+check_disk_free_gb() {
+  local path="$1"
+  local free_gb
+  free_gb=$(df -BG "$path" | tail -1 | awk '{print $4}' | tr -d 'G')
+  echo "$free_gb"
+}
+
+verify_shard_sha256() {
+  local file="$1" expected="$2"
+  local actual
+  actual=$(sha256sum "$file" | awk '{print $1}')
+  if [[ "$actual" != "$expected" ]]; then
+    warn "sha256 mismatch for $file: expected $expected, got $actual"
+    return 1
+  fi
+  return 0
+}
+
+download_shard() {
+  local filename="$1" dest_dir="$2"
+  local url="$LOGITS_BASE_URL/$filename"
+  local dest="$dest_dir/$filename"
+  if [[ -f "$dest" ]]; then
+    log "shard $filename already exists, skipping download"
+    return 0
+  fi
+  log "downloading $filename from $url"
+  if command -v aria2c &>/dev/null; then
+    aria2c -x 8 -s 8 -c --dir="$dest_dir" --out="$filename" "$url"
+  else
+    curl -C - -o "$dest" "$url"
+  fi
+}
+
+# ----------------------------- preflight -----------------------------
+preflight() {
+  log "=== preflight checks ==="
+
+  if [[ ! -f "$STAGE1_DONE_MARKER" ]]; then
+    die "STAGE1_DONE marker not found at $STAGE1_DONE_MARKER -- Stage 1 must complete first"
+  fi
+  log "STAGE1_DONE marker found: $STAGE1_DONE_MARKER"
+
+  if [[ ! -f "$STAGE1_CKPT" ]]; then
+    die "Stage 1 ckpt_final.pt not found at $STAGE1_CKPT"
+  fi
+  log "Stage 1 checkpoint found: $STAGE1_CKPT ($(du -h "$STAGE1_CKPT" | awk '{print $1}'))"
+
+  # Remind about CT131 backup before allowing Stage 1 shard deletion
+  if [[ -d "$STAGE1_SHARDS_DIR" ]] && [[ -n "$(ls -A "$STAGE1_SHARDS_DIR" 2>/dev/null)" ]]; then
+    warn "Stage 1 .bin shards still present in $STAGE1_SHARDS_DIR"
+    warn "Verify CT131 backup at $CT131_BACKUP_DIR before deleting them:"
+    warn "  ssh ct131 'ls -la $CT131_BACKUP_DIR/'"
+    if [[ "$DRY_RUN" == "0" ]]; then
+      read -r -p "Press Enter to continue (Ctrl-C to abort and verify backup first) ... "
+    fi
+  fi
+
+  local free_gb
+  free_gb=$(check_disk_free_gb "$WORK_ROOT")
+  log "disk free at $WORK_ROOT: ${free_gb} GB"
+  if [[ "$free_gb" -lt "$DISK_SAFETY_GB" ]]; then
+    die "disk free (${free_gb} GB) below safety threshold (${DISK_SAFETY_GB} GB)"
+  fi
+}
+
+# ----------------------------- manifest + wave split -----------------------------
+fetch_manifest() {
+  local manifest_path="$LOGITS_DIR/manifest.json"
+  mkdir -p "$LOGITS_DIR"
+  if [[ ! -f "$manifest_path" ]]; then
+    log "fetching manifest from $MANIFEST_URL"
+    if [[ "$DRY_RUN" == "1" ]]; then
+      log "[dry-run] would fetch: curl -o $manifest_path $MANIFEST_URL"
+      return 0
+    fi
+    curl -fsSL -o "$manifest_path" "$MANIFEST_URL" || \
+      die "failed to fetch manifest from $MANIFEST_URL"
+  fi
+  echo "$manifest_path"
+}
+
+split_waves() {
+  local manifest_path="$1"
+  local waves_dir="$WORK_ROOT/waves"
+  mkdir -p "$waves_dir"
+  log "splitting manifest into $NUM_WAVES waves (budget: $((WAVE_BYTE_BUDGET / 1000000000)) GB/wave)"
+  # Always run the splitter (it's read-only on the manifest, just writes wave files)
+  # In dry-run mode we write to a temp dir to avoid polluting WORK_ROOT
+  local actual_waves_dir="$waves_dir"
+  if [[ "$DRY_RUN" == "1" ]]; then
+    actual_waves_dir="$(mktemp -d)/waves"
+    mkdir -p "$actual_waves_dir"
+    log "[dry-run] wave files will be written to $actual_waves_dir (not $waves_dir)"
+  fi
+  "$PYTHON" "$SCRIPT_DIR/split_logit_manifest.py" \
+    --manifest "$manifest_path" \
+    --out-dir "$actual_waves_dir" \
+    --num-waves "$NUM_WAVES" \
+    --wave-byte-budget "$WAVE_BYTE_BUDGET"
+  if [[ "$DRY_RUN" == "1" ]]; then
+    # Copy wave files to WORK_ROOT so the rest of the script can read them
+    cp "$actual_waves_dir"/wave_*.txt "$waves_dir/" 2>/dev/null || true
+    cp "$actual_waves_dir"/wave_meta.json "$waves_dir/" 2>/dev/null || true
+  fi
+}
+
+# ----------------------------- stage 2: KD in 2 waves -----------------------------
+run_stage2_kd() {
+  log "=== stage 2: Qwen4 NVFP4 offline logit KD (2.5B tokens, 2 waves) ==="
+
+  local kd_dir="$WORK_ROOT/stage2_kd"
+  mkdir -p "$kd_dir"
+
+  local manifest_path
+  manifest_path=$(fetch_manifest)
+  split_waves "$manifest_path"
+
+  local waves_dir="$WORK_ROOT/waves"
+  local total_waves=$NUM_WAVES
+
+  for ((w = 0; w < total_waves; w++)); do
+    local wave_file="$waves_dir/wave_${w}.txt"
+    if [[ ! -f "$wave_file" ]]; then
+      if [[ "$DRY_RUN" == "1" ]]; then
+        log "[dry-run] wave $w file would be: $wave_file"
+        continue
+      fi
+      die "wave file not found: $wave_file (run split_waves first)"
+    fi
+
+    log "--- wave $w/$((total_waves - 1)) ---"
+
+    # Check disk before downloading
+    local free_gb
+    free_gb=$(check_disk_free_gb "$LOGITS_DIR")
+    log "disk free before wave $w download: ${free_gb} GB"
+    if [[ "$free_gb" -lt "$DISK_SAFETY_GB" ]] && [[ "$DRY_RUN" == "0" ]]; then
+      die "disk free (${free_gb} GB) below safety threshold (${DISK_SAFETY_GB} GB) before wave $w"
+    fi
+
+    # Download wave shards into a wave-specific subdirectory
+    local wave_dir="$LOGITS_DIR/wave_$w"
+    mkdir -p "$wave_dir"
+
+    while IFS= read -r shard_name; do
+      [[ -z "$shard_name" ]] && continue
+      if [[ "$DRY_RUN" == "1" ]]; then
+        log "[dry-run] would download: $shard_name -> $wave_dir/"
+      else
+        download_shard "$shard_name" "$wave_dir"
+      fi
+    done < "$wave_file"
+
+    # Verify sha256 against manifest
+    if [[ "$DRY_RUN" == "0" ]]; then
+      log "verifying sha256 for wave $w shards..."
+      "$PYTHON" - "$manifest_path" "$wave_dir" "$wave_file" <<'PYEOF'
+import json, sys, hashlib
+from pathlib import Path
+manifest_path, wave_dir, wave_file = sys.argv[1], Path(sys.argv[2]), Path(sys.argv[3])
+data = json.loads(Path(manifest_path).read_text())
+shard_map = {s["filename"]: s for s in data["shards"]}
+names = [l.strip() for l in wave_file.read_text().splitlines() if l.strip()]
+failures = []
+for name in names:
+    f = wave_dir / name
+    if not f.is_file():
+        failures.append(f"{name}: MISSING")
+        continue
+    expected = shard_map.get(name, {}).get("sha256", "")
+    if not expected:
+        continue
+    h = hashlib.sha256()
+    with open(f, "rb") as fp:
+        for chunk in iter(lambda: fp.read(1 << 24), b""):
+            h.update(chunk)
+    actual = h.hexdigest()
+    if actual != expected:
+        failures.append(f"{name}: sha256 {actual} != {expected}")
+    else:
+        print(f"  OK {name}")
+if failures:
+    print("FAILURES:", *failures, sep="\n  ", file=sys.stderr)
+    sys.exit(1)
+print(f"all {len(names)} wave shards verified")
+PYEOF
+    fi
+
+    # Compute step counts for proper WSD LR schedule across waves
+    local tokens_per_step=$((KD_BATCH_SIZE * KD_GRAD_ACCUM * KD_SEQ_LEN))
+    local full_total_steps=$((KD_MAX_TOKENS / tokens_per_step))
+
+    # Read wave token count from wave_meta.json
+    local wave_tokens wave_steps
+    if [[ -f "$waves_dir/wave_meta.json" ]]; then
+      wave_tokens=$("$PYTHON" -c "import json; meta=json.load(open('$waves_dir/wave_meta.json')); print(meta['waves'][$w]['total_tokens'])")
+      wave_steps=$((wave_tokens / tokens_per_step))
+    else
+      # Fallback: estimate from shard count (each shard ~100M tokens)
+      local shard_count=$(wc -l < "$wave_file")
+      wave_tokens=$((shard_count * 99950592))
+      wave_steps=$((wave_tokens / tokens_per_step))
+    fi
+
+    log "wave $w: $wave_tokens tokens = $wave_steps steps (full run: $full_total_steps steps)"
+
+    # Build the KD command for this wave
+    # Key insight: --max-steps controls how many steps THIS wave runs.
+    # --lr-total-steps controls the LR schedule horizon (full run).
+    # This way the WSD schedule spans the full 2.5B tokens across both waves.
+    local kd_args=(
+      --teacher-logits-dir "$wave_dir"
+      --out-dir "$kd_dir"
+      --variant "$VARIANT"
+      --optimizer muon
+      --lr "$KD_LR"
+      --muon-lr "$KD_MUON_LR"
+      --muon-wd 0.03
+      --lr-schedule "$KD_LR_SCHEDULE"
+      --warmup-frac "$KD_WARMUP_FRAC"
+      --decay-frac "$KD_DECAY_FRAC"
+      --min-lr-ratio 0.05
+      --top-k 8
+      --temperature "$KD_TEMPERATURE"
+      --alpha "$KD_ALPHA"
+      --final-exit-only
+      --no-fp8-ce
+      --min-loops "$KD_MIN_LOOPS"
+      --max-loops "$KD_MAX_LOOPS"
+      --seq-len "$KD_SEQ_LEN"
+      --batch-size "$KD_BATCH_SIZE"
+      --grad-accum "$KD_GRAD_ACCUM"
+      --dtype bf16
+      --ce-backend triton
+      --ce-chunk-size 1024
+      --compile-mode default
+      --eval-every "$KD_EVAL_EVERY"
+      --save-every "$KD_SAVE_EVERY"
+      --keep-last-ckpts 3
+      --resume auto
+      --engram-lazy-lion
+    )
+
+    if [[ "$w" -eq 0 ]]; then
+      # Wave 0: start fresh from Stage 1 ckpt, run wave_steps steps,
+      # but LR schedule spans full_total_steps
+      kd_args+=(--student-ckpt "$STAGE1_CKPT")
+      kd_args+=(--max-steps "$wave_steps" --lr-total-steps "$full_total_steps")
+    else
+      # Wave 1+: MUST resume from wave 0 checkpoint. Fail fast if missing.
+      if [[ "$DRY_RUN" == "0" ]] && [[ ! -f "$kd_dir/ckpt_latest.pt" ]]; then
+        die "wave $w requires $kd_dir/ckpt_latest.pt from wave 0 but it does not exist"
+      fi
+      # Do NOT pass --student-ckpt: we must resume from the KD checkpoint,
+      # not silently restart from Stage 1 if resume fails.
+      kd_args+=(--max-steps "$full_total_steps" --lr-total-steps "$full_total_steps")
+      log "wave $w resumes from $kd_dir/ckpt_latest.pt (step/LR/optimizer preserved)"
+    fi
+
+    if [[ "$PROBE" == "1" ]] && [[ "$w" == "0" ]]; then
+      log "probe mode: running $PROBE_STEPS steps only for wave 0"
+      kd_args+=(--max-steps "$PROBE_STEPS")
+    fi
+
+    run "$PYTHON" train_kd.py "${kd_args[@]}"
+
+    # After each wave, verify checkpoint exists
+    if [[ "$DRY_RUN" == "0" ]]; then
+      if [[ ! -f "$kd_dir/ckpt_latest.pt" ]]; then
+        die "wave $w completed but $kd_dir/ckpt_latest.pt not found"
+      fi
+      log "wave $w checkpoint verified: $kd_dir/ckpt_latest.pt"
+
+      # Delete wave shards after checkpoint verification (except last wave)
+      if [[ "$w" -lt $((total_waves - 1)) ]]; then
+        log "deleting wave $w shards from $wave_dir (checkpoint verified)"
+        while IFS= read -r shard_name; do
+          [[ -z "$shard_name" ]] && continue
+          rm -f "$wave_dir/$shard_name"
+          log "  deleted $shard_name"
+        done < "$wave_file"
+        # Also remove the wave directory if empty
+        rmdir "$wave_dir" 2>/dev/null || true
+      fi
+    else
+      log "[dry-run] would verify checkpoint and delete wave $w shards"
+    fi
+  done
+
+  # Final checkpoint
+  if [[ "$DRY_RUN" == "0" ]]; then
+    if [[ -f "$kd_dir/ckpt_final.pt" ]]; then
+      log "stage 2 complete: $kd_dir/ckpt_final.pt"
+      touch "$WORK_ROOT/STAGE2_DONE"
+      log "marker written: $WORK_ROOT/STAGE2_DONE"
+    else
+      # ckpt_final.pt is saved by train_kd.py at end of training
+      # If we ran in waves, the last wave's training saves it
+      if [[ -f "$kd_dir/ckpt_latest.pt" ]]; then
+        cp "$kd_dir/ckpt_latest.pt" "$kd_dir/ckpt_final.pt"
+        log "stage 2 complete (copied ckpt_latest -> ckpt_final): $kd_dir/ckpt_final.pt"
+        touch "$WORK_ROOT/STAGE2_DONE"
+      else
+        die "stage 2 completed but no checkpoint found in $kd_dir"
+      fi
+    fi
+  else
+    log "[dry-run] would write $WORK_ROOT/STAGE2_DONE"
+  fi
+}
+
+# ----------------------------- stage 3: two-stage SFT -----------------------------
+run_stage3_sft() {
+  log "=== stage 3: two-stage SFT (3a general -> 3b reasoning) ==="
+
+  local stage2_ckpt="$WORK_ROOT/stage2_kd/ckpt_final.pt"
+  if [[ ! -f "$stage2_ckpt" ]] && [[ "$DRY_RUN" == "0" ]]; then
+    die "stage 2 checkpoint not found: $stage2_ckpt"
+  fi
+
+  if [[ ! -d "$S3_DATA_DIR" ]] && [[ "$DRY_RUN" == "0" ]]; then
+    die "stage 3 data dir not found: $S3_DATA_DIR (run scripts/prepare_stage3_sft.py first)"
+  fi
+
+  run bash "$SCRIPT_DIR/run_stage3_sft.sh" \
+    --variant "$VARIANT" \
+    --stage2-ckpt "$stage2_ckpt" \
+    --data-dir "$S3_DATA_DIR" \
+    --work-root "$WORK_ROOT/stage3"
+
+  if [[ "$DRY_RUN" == "0" ]]; then
+    touch "$WORK_ROOT/STAGE3_DONE"
+    log "marker written: $WORK_ROOT/STAGE3_DONE"
+  else
+    log "[dry-run] would write $WORK_ROOT/STAGE3_DONE"
+  fi
+}
+
+# ----------------------------- stage 4: GRPO -----------------------------
+run_stage4_grpo() {
+  log "=== stage 4: GRPO RL (DAPO/Dr.GRPO) ==="
+
+  local sft_ckpt="$WORK_ROOT/stage3/stage3b/ckpt_final.pt"
+  if [[ ! -f "$sft_ckpt" ]] && [[ "$DRY_RUN" == "0" ]]; then
+    die "stage 3b checkpoint not found: $sft_ckpt"
+  fi
+
+  local grpo_dir="$WORK_ROOT/stage4_grpo"
+  mkdir -p "$grpo_dir"
+
+  run "$PYTHON" train_grpo.py \
+    --ckpt "$sft_ckpt" \
+    --variant "$VARIANT" \
+    --out-dir "$grpo_dir" \
+    --max-steps "$GRPO_MAX_STEPS" \
+    --max-think-tokens "$GRPO_MAX_THINK_TOKENS" \
+    --min-loops "$KD_MIN_LOOPS" \
+    --max-loops "$KD_MAX_LOOPS" \
+    --dtype bf16 \
+    --no-fp8-ce \
+    --lr 5e-6 \
+    --lr-schedule cosine \
+    --save-every 50 \
+    --keep-last-ckpts 3 \
+    --resume auto
+
+  if [[ "$DRY_RUN" == "0" ]]; then
+    touch "$WORK_ROOT/STAGE4_DONE"
+    log "marker written: $WORK_ROOT/STAGE4_DONE"
+  else
+    log "[dry-run] would write $WORK_ROOT/STAGE4_DONE"
+  fi
+}
+
+# ----------------------------- evals -----------------------------
+run_evals() {
+  local stage_tag="$1"
+  local ckpt="$2"
+  local eval_dir="$WORK_ROOT/evals/$stage_tag"
+  mkdir -p "$eval_dir"
+
+  log "=== evals after $stage_tag (ckpt: $ckpt) ==="
+
+  for r in $EVAL_LOOPS; do
+    log "eval_mc at R=$r"
+    run "$PYTHON" eval_mc.py \
+      --checkpoint "$ckpt" \
+      --tasks "$EVAL_TASKS_MC" \
+      --num-loops "$r" \
+      --limit "$EVAL_LIMIT" \
+      --dtype bf16 \
+      --out-json "$eval_dir/mc_r${r}.json"
+
+    log "eval_reasoning at R=$r"
+    run "$PYTHON" eval_reasoning.py \
+      --checkpoint "$ckpt" \
+      --tasks "$EVAL_TASKS_REASONING" \
+      --num-loops "$r" \
+      --limit "$EVAL_LIMIT" \
+      --dtype bf16 \
+      --output "$eval_dir/reasoning_r${r}.json"
+  done
+}
+
+# ----------------------------- main -----------------------------
+main() {
+  log "looped_engram_50m_v4 post-stage-1 pipeline"
+  log "variant=$VARIANT work_root=$WORK_ROOT dry_run=$DRY_RUN"
+
+  preflight
+
+  if [[ "$SKIP_STAGE2" == "0" ]]; then
+    run_stage2_kd
+    if [[ "$SKIP_EVALS" == "0" ]] && [[ "$DRY_RUN" == "0" ]]; then
+      run_evals "after_stage2" "$WORK_ROOT/stage2_kd/ckpt_final.pt"
+    fi
+  fi
+
+  if [[ "$STAGE2_ONLY" == "1" ]]; then
+    log "stage2-only mode: stopping here"
+    return 0
+  fi
+
+  if [[ "$SKIP_STAGE3" == "0" ]]; then
+    run_stage3_sft
+    if [[ "$SKIP_EVALS" == "0" ]] && [[ "$DRY_RUN" == "0" ]]; then
+      run_evals "after_stage3" "$WORK_ROOT/stage3/stage3b/ckpt_final.pt"
+    fi
+  fi
+
+  if [[ "$SKIP_STAGE4" == "0" ]]; then
+    run_stage4_grpo
+    if [[ "$SKIP_EVALS" == "0" ]] && [[ "$DRY_RUN" == "0" ]]; then
+      run_evals "after_stage4" "$WORK_ROOT/stage4_grpo/ckpt_final.pt"
+    fi
+  fi
+
+  log "=== pipeline complete ==="
+  log "markers: $(ls "$WORK_ROOT"/STAGE*_DONE 2>/dev/null | tr '\n' ' ')"
+}
+
+main "$@"

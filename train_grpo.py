@@ -1246,6 +1246,8 @@ def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
             "looped_engram_50m_v15",
             "looped_engram_100m_v2b",
             "looped_engram_100m_v2c",
+            "looped_engram_50m_v4",
+            "looped_engram_100m_v4",
         ],
     )
     p.add_argument("--out-dir", type=str, default="runs/grpo")
@@ -1406,6 +1408,19 @@ def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
         choices=["auto", "cudnn", "flash", "efficient", "math"],
     )
     p.add_argument("--no-fused-ops", action="store_true")
+    p.add_argument(
+        "--fp8-ce",
+        action="store_true",
+        default=False,
+        help="Enable FP8 tensor-core Triton CE path (e4m3 fwd, e5m2 bwd). "
+        "WARNING: e5m2 backward grad quantization caused val_loss/gn sawtooth "
+        "instability on RTX 5090 (#347). Default is OFF.",
+    )
+    p.add_argument(
+        "--no-fp8-ce",
+        action="store_true",
+        help="Force-disable FP8 CE path even if the loaded checkpoint config has fp8_ce=True.",
+    )
     p.add_argument("--device", type=str, default="auto", choices=["auto", "cuda", "cpu"])
     p.add_argument("--log-every", type=int, default=5)
     p.add_argument("--eval-every", type=int, default=50)
@@ -1446,6 +1461,38 @@ def _safe_torch_load(path: Path | str, map_location: Any = "cpu") -> Any:
             stacklevel=2,
         )
         return torch.load(path, map_location=map_location, weights_only=False)
+
+
+def _resolve_fp8_ce(cfg: Any, args: Any) -> None:
+    """Resolve the fp8_ce flag for KD/SFT/GRPO training scripts.
+
+    Unlike train.py (which defaults to inheriting fp8_ce from checkpoint metadata),
+    KD/SFT/GRPO default to fp8_ce=False because the e5m2 backward grad quantization
+    caused val_loss/gn sawtooth instability on RTX 5090 (#347). The flag must be
+    explicitly opted into via --fp8-ce. --no-fp8-ce force-disables it even when
+    the loaded checkpoint config has fp8_ce=True.
+    """
+    if getattr(args, "no_fp8_ce", False):
+        cfg.fp8_ce = False
+    elif getattr(args, "fp8_ce", False):
+        cfg.fp8_ce = True
+        print(
+            "[fp8-ce] WARNING: e5m2 backward grad quantization is active. "
+            "This was the root cause of val_loss/gn sawtooth instability "
+            "on RTX 5090 (#347). Use --no-fp8-ce if you see oscillating "
+            "grad norms or val_loss.",
+            flush=True,
+        )
+    else:
+        # Default: force OFF for KD/SFT/GRPO regardless of checkpoint config.
+        # Stage 1 may have been run with --fp8-ce; we must not silently inherit it.
+        if bool(getattr(cfg, "fp8_ce", False)):
+            print(
+                "[fp8-ce] checkpoint config had fp8_ce=True; forcing fp8_ce=False "
+                "for KD/SFT/GRPO (e5m2 backward bug #347). Pass --fp8-ce to opt in.",
+                flush=True,
+            )
+        cfg.fp8_ce = False
 
 
 def train_grpo(
@@ -1502,6 +1549,7 @@ def train_grpo(
         cfg.sdpa_backend = args.sdpa_backend
         cfg.use_fused_ops = not args.no_fused_ops
         cfg.engram_dropout = engram_dropout
+        _resolve_fp8_ce(cfg, args)
         model = build_model(cfg, load_canon_from_tokenizer=False)
         model.load_state_dict(dict(resume_payload["model_state_dict"]), strict=True)
     elif args.ckpt:
@@ -1510,6 +1558,7 @@ def train_grpo(
         cfg.sdpa_backend = args.sdpa_backend
         cfg.use_fused_ops = not args.no_fused_ops
         cfg.engram_dropout = engram_dropout
+        _resolve_fp8_ce(cfg, args)
         model = build_model(cfg, load_canon_from_tokenizer=False)
         model.load_state_dict(dict(ckpt_payload["model_state_dict"]), strict=True)
         print(f"[grpo] loaded starting policy weights from {args.ckpt}", flush=True)
@@ -1525,6 +1574,7 @@ def train_grpo(
         if model_overrides:
             ov.update(model_overrides)
         cfg = get_preset_config(args.variant, **ov)
+        _resolve_fp8_ce(cfg, args)
         model = build_model(cfg, load_canon_from_tokenizer=False)
 
     if getattr(model, "engram_table", None) is not None:

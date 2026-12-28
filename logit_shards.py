@@ -1328,6 +1328,9 @@ class OfflineLogitShardDataset:
             "order": list(self._last_consumed_state["order"]),
             "order_idx": self._last_consumed_state["order_idx"],
             "seq_offset": self._last_consumed_state["seq_offset"],
+            "shard_names": [
+                self.shard_paths[i].name for i in self._last_consumed_state["order"]
+            ],
         }
 
     def load_state_dict(self, state: dict[str, Any]) -> None:
@@ -1337,15 +1340,72 @@ class OfflineLogitShardDataset:
         with self._lock:
             self._epoch = int(state.get("epoch", 0))
             saved_order = state.get("order")
-            if isinstance(saved_order, list) and len(saved_order) == len(self.shard_paths):
+            saved_names = state.get("shard_names")
+            saved_order_idx = int(state.get("order_idx", 0))
+            saved_seq_offset = int(state.get("seq_offset", 0))
+
+            name_to_idx = {p.name: i for i, p in enumerate(self.shard_paths)}
+
+            if isinstance(saved_names, list) and len(saved_names) > 0:
+                # 2-wave resume path: remap saved shard names to current indices.
+                # Shards that no longer exist (deleted wave-1 shards) are skipped.
+                #
+                # Build the new order: saved shards that still exist (in saved
+                # order), followed by any new shards not in the saved set.
+                new_order: list[int] = []
+                # Map from saved-order position -> new-order position (only for
+                # saved shards that still exist).
+                saved_pos_to_new_pos: dict[int, int] = {}
+                for saved_pos, name in enumerate(saved_names):
+                    if name in name_to_idx:
+                        saved_pos_to_new_pos[saved_pos] = len(new_order)
+                        new_order.append(name_to_idx[name])
+                saved_set = set(saved_names)
+                for i, p in enumerate(self.shard_paths):
+                    if p.name not in saved_set:
+                        new_order.append(i)
+
+                if not new_order:
+                    # No saved shards match current shards at all: fresh start
+                    self._order = list(range(len(self.shard_paths)))
+                    if self.shuffle_shards:
+                        rng = random.Random(self.seed + self._epoch)
+                        rng.shuffle(self._order)
+                    self._order_idx = 0
+                    self._seq_offset = 0
+                else:
+                    self._order = new_order
+                    if saved_order_idx in saved_pos_to_new_pos:
+                        # The exact shard we were on still exists: resume mid-shard.
+                        self._order_idx = saved_pos_to_new_pos[saved_order_idx]
+                        self._seq_offset = saved_seq_offset
+                    else:
+                        # The shard we were on was deleted (wave-1 cleanup).
+                        # Advance to the next saved shard (in original order) that
+                        # still exists; if none, start from the new shards.
+                        self._seq_offset = 0
+                        self._order_idx = 0
+                        for saved_pos in range(saved_order_idx + 1, len(saved_names)):
+                            if saved_pos in saved_pos_to_new_pos:
+                                self._order_idx = saved_pos_to_new_pos[saved_pos]
+                                break
+                        # If no later saved shard exists, _order_idx stays 0 which
+                        # points to the first entry of new_order (either the
+                        # earliest surviving saved shard or a new wave-2 shard).
+            elif isinstance(saved_order, list) and len(saved_order) == len(self.shard_paths):
+                # Legacy path: index-based order with matching shard count
                 self._order = [int(i) for i in saved_order]
+                self._order_idx = saved_order_idx
+                self._seq_offset = saved_seq_offset
             else:
+                # Fresh start: no compatible saved state
                 self._order = list(range(len(self.shard_paths)))
                 if self.shuffle_shards:
                     rng = random.Random(self.seed + self._epoch)
                     rng.shuffle(self._order)
-            self._order_idx = int(state.get("order_idx", 0))
-            self._seq_offset = int(state.get("seq_offset", 0))
+                self._order_idx = 0
+                self._seq_offset = 0
+
             self._current_shard = None
             self._current_shard_path = None
             self._clear_lookahead_unlocked()

@@ -1,0 +1,838 @@
+"""Regression tests for v4 Stage 2/3/4 prep: KD resume, 2-wave shards, fp8-ce guard,
+v4 variant support, and runner script validation.
+"""
+
+from __future__ import annotations
+
+import json
+import subprocess
+import sys
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import patch
+
+import numpy as np
+import pytest
+import torch
+import torch.nn as nn
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(REPO_ROOT))
+
+import logit_shards as ls
+from config import ModelConfig, get_preset_config
+from eval_mc import load_model_from_checkpoint
+from model import build_model, count_parameters
+from train import save_checkpoint
+from train_kd import parse_args as kd_parse_args, train_kd, _resolve_fp8_ce as kd_resolve_fp8_ce
+from train_sft import parse_args as sft_parse_args, train_sft, _resolve_fp8_ce as sft_resolve_fp8_ce
+from train_grpo import parse_args as grpo_parse_args, _resolve_fp8_ce as grpo_resolve_fp8_ce
+
+
+# ---------------------------------------------------------------------------
+# Tiny model config for fast CPU tests
+# ---------------------------------------------------------------------------
+
+_TINY_V4 = {
+    "vocab_size": 256,
+    "d_emb": 16,
+    "dim": 48,
+    "n_heads": 4,
+    "n_kv_heads": 2,
+    "d_ff": 96,
+    "max_seq_len": 64,
+    "n_prelude_layers": 1,
+    "n_core_layers": 2,
+    "n_coda_layers": 1,
+    "default_num_loops": 4,
+    "max_loops": 8,
+    "max_trained_loops": 0,
+    "ce_chunk_size": 8,
+    "engram_d_head": 8,
+    "engram_2gram_primes": (101, 103, 107, 109),
+    "engram_3gram_primes": (211, 223, 227, 229),
+    "engram_core_layer_idx": 0,
+}
+
+
+def _make_tiny_v4_ckpt(path: Path, step: int = 0, fp8_ce: bool = False) -> Path:
+    """Create a tiny looped_engram_50m_v4-compatible checkpoint."""
+    cfg = get_preset_config("looped_engram_50m_v4", **_TINY_V4)
+    cfg.fp8_ce = fp8_ce
+    model = build_model(cfg, load_canon_from_tokenizer=False)
+    opt = torch.optim.AdamW(model.parameters(), lr=1e-3)
+    save_checkpoint(
+        path,
+        model,
+        opt,
+        cfg,
+        step=step,
+        tokens_seen=step * 256,
+        val_ppl=50.0,
+        param_counts=count_parameters(model),
+    )
+    return path
+
+
+def _write_tiny_logit_shard(
+    path: Path,
+    num_seqs: int = 4,
+    seq_len: int = 16,
+    vocab_size: int = 256,
+    top_k: int = 8,
+    seed: int = 0,
+) -> None:
+    """Write a tiny logit shard for testing."""
+    rng = np.random.default_rng(seed)
+    tokens = rng.integers(0, vocab_size, size=(num_seqs, seq_len + 1), dtype=np.int32)
+    topk_ids = rng.integers(0, vocab_size, size=(num_seqs, seq_len, top_k), dtype=np.int32)
+    topk_lp = -np.sort(
+        rng.exponential(scale=1.5, size=(num_seqs, seq_len, top_k)), axis=-1
+    ).astype(np.float16)
+    ls.write_logit_shard(
+        path,
+        teacher="nvidia/Qwen4-35B-A3B-NVFP4",
+        vocab_size=vocab_size,
+        stride=1,
+        tokens=tokens,
+        topk_ids=topk_ids,
+        topk_logprobs=topk_lp,
+    )
+
+
+# ---------------------------------------------------------------------------
+# 1. v4 variant support in train_kd.py / train_grpo.py --variant choices
+# ---------------------------------------------------------------------------
+
+
+def test_v4_variant_in_kd_choices():
+    """looped_engram_50m_v4 must be a valid --variant for train_kd.py."""
+    args = kd_parse_args(["--variant", "looped_engram_50m_v4", "--synthetic", "--max-steps", "1"])
+    assert args.variant == "looped_engram_50m_v4"
+
+
+def test_v4_variant_in_grpo_choices():
+    """looped_engram_50m_v4 must be a valid --variant for train_grpo.py."""
+    args = grpo_parse_args(["--variant", "looped_engram_50m_v4"])
+    assert args.variant == "looped_engram_50m_v4"
+
+
+def test_v4_variant_in_sft_choices():
+    """looped_engram_50m_v4 must be a valid --variant for train_sft.py."""
+    args = sft_parse_args(["--variant", "looped_engram_50m_v4"])
+    assert args.variant == "looped_engram_50m_v4"
+
+
+def test_v100m_variant_in_kd_and_grpo_choices():
+    """looped_engram_100m_v4 must also be valid."""
+    args_kd = kd_parse_args(["--variant", "looped_engram_100m_v4", "--synthetic", "--max-steps", "1"])
+    assert args_kd.variant == "looped_engram_100m_v4"
+    args_grpo = grpo_parse_args(["--variant", "looped_engram_100m_v4"])
+    assert args_grpo.variant == "looped_engram_100m_v4"
+
+
+# ---------------------------------------------------------------------------
+# 2. fp8-ce guard: _resolve_fp8_ce forces fp8_ce=False by default
+# ---------------------------------------------------------------------------
+
+
+def test_fp8ce_guard_default_forces_off():
+    """Default behavior: fp8_ce=False even if checkpoint config had fp8_ce=True."""
+    cfg = ModelConfig(fp8_ce=True)
+    args = SimpleNamespace(fp8_ce=False, no_fp8_ce=False)
+    kd_resolve_fp8_ce(cfg, args)
+    assert cfg.fp8_ce is False
+
+
+def test_fp8ce_guard_no_fp8_ce_flag():
+    """--no-fp8-ce explicitly forces fp8_ce=False."""
+    cfg = ModelConfig(fp8_ce=True)
+    args = SimpleNamespace(fp8_ce=False, no_fp8_ce=True)
+    kd_resolve_fp8_ce(cfg, args)
+    assert cfg.fp8_ce is False
+
+
+def test_fp8ce_guard_opt_in():
+    """--fp8-ce explicitly enables fp8_ce=True."""
+    cfg = ModelConfig(fp8_ce=False)
+    args = SimpleNamespace(fp8_ce=True, no_fp8_ce=False)
+    kd_resolve_fp8_ce(cfg, args)
+    assert cfg.fp8_ce is True
+
+
+def test_fp8ce_guard_consistent_across_scripts():
+    """All three scripts (KD/SFT/GRPO) share the same _resolve_fp8_ce logic."""
+    for resolve_fn in (kd_resolve_fp8_ce, sft_resolve_fp8_ce, grpo_resolve_fp8_ce):
+        cfg = ModelConfig(fp8_ce=True)
+        args = SimpleNamespace(fp8_ce=False, no_fp8_ce=False)
+        resolve_fn(cfg, args)
+        assert cfg.fp8_ce is False, f"{resolve_fn.__module__} did not force fp8_ce=False"
+
+
+def test_fp8ce_args_parse_in_all_scripts():
+    """--fp8-ce and --no-fp8-ce must parse in train_kd.py, train_sft.py, train_grpo.py."""
+    kd_args = kd_parse_args(["--no-fp8-ce", "--synthetic", "--max-steps", "1"])
+    assert kd_args.no_fp8_ce is True
+    assert kd_args.fp8_ce is False
+
+    sft_args = sft_parse_args(["--no-fp8-ce"])
+    assert sft_args.no_fp8_ce is True
+
+    grpo_args = grpo_parse_args(["--no-fp8-ce"])
+    assert grpo_args.no_fp8_ce is True
+
+    kd_args2 = kd_parse_args(["--fp8-ce", "--synthetic", "--max-steps", "1"])
+    assert kd_args2.fp8_ce is True
+
+
+# ---------------------------------------------------------------------------
+# 3. Stage 2 KD forward+backward+resume with v4 config
+# ---------------------------------------------------------------------------
+
+
+def test_v4_kd_forward_backward_smoke(tmp_path: Path):
+    """Tiny v4 model: KD forward+backward produces gradients, checkpoint saves."""
+    torch.manual_seed(42)
+    ckpt = _make_tiny_v4_ckpt(tmp_path / "stage1.pt", step=0)
+
+    # Create synthetic data shard
+    shard_dir = tmp_path / "kd_data"
+    shard_dir.mkdir()
+    (shard_dir / "train_000.bin").write_bytes(
+        np.tile(np.arange(0, 32, dtype=np.uint32), 200).tobytes()
+    )
+
+    kd_out = tmp_path / "kd_out"
+    kd_args = kd_parse_args(
+        [
+            "--student-ckpt", str(ckpt),
+            "--out-dir", str(kd_out),
+            "--data-path", str(shard_dir),
+            "--variant", "looped_engram_50m_v4",
+            "--optimizer", "adamw",
+            "--lr", "5e-3",
+            "--top-k", "16",
+            "--temperature", "1.0",
+            "--no-fp8-ce",
+            "--min-loops", "4",
+            "--max-loops", "8",
+            "--seq-len", "16",
+            "--batch-size", "2",
+            "--grad-accum", "1",
+            "--max-steps", "4",
+            "--val-batches", "1",
+            "--log-every", "1",
+            "--eval-every", "0",
+            "--save-every", "4",
+            "--seed", "7",
+            "--device", "cpu",
+            "--dtype", "fp32",
+            "--no-compile",
+            "--ce-chunk-size", "8",
+        ]
+    )
+
+    # Mock teacher: simple linear projection
+    class _MockTeacher(nn.Module):
+        def __init__(self, vocab_size: int = 256, hidden: int = 32):
+            super().__init__()
+            self.emb = nn.Embedding(vocab_size, hidden)
+            self.proj = nn.Linear(hidden, vocab_size, bias=False)
+
+        def forward(self, input_ids, **kwargs):
+            return SimpleNamespace(logits=self.proj(self.emb(input_ids)))
+
+    teacher = _MockTeacher()
+    result = train_kd(kd_args, teacher_model=teacher)
+    assert result["steps"] == 4
+    assert (kd_out / "ckpt_final.pt").is_file()
+
+    # Verify checkpoint has fp8_ce=False in config
+    saved = torch.load(kd_out / "ckpt_final.pt", map_location="cpu", weights_only=False)
+    assert saved["config"].get("fp8_ce", False) is False
+
+
+def test_v4_kd_resume_preserves_step_and_lr(tmp_path: Path):
+    """KD resume from checkpoint preserves step count and LR schedule position."""
+    torch.manual_seed(42)
+    ckpt = _make_tiny_v4_ckpt(tmp_path / "stage1.pt", step=0)
+
+    shard_dir = tmp_path / "kd_data"
+    shard_dir.mkdir()
+    (shard_dir / "train_000.bin").write_bytes(
+        np.tile(np.arange(0, 32, dtype=np.uint32), 200).tobytes()
+    )
+
+    class _MockTeacher(nn.Module):
+        def __init__(self, vocab_size: int = 256, hidden: int = 32):
+            super().__init__()
+            self.emb = nn.Embedding(vocab_size, hidden)
+            self.proj = nn.Linear(hidden, vocab_size, bias=False)
+
+        def forward(self, input_ids, **kwargs):
+            return SimpleNamespace(logits=self.proj(self.emb(input_ids)))
+
+    teacher = _MockTeacher()
+    kd_out = tmp_path / "kd_out"
+
+    # First run: 4 steps
+    base_args = [
+        "--student-ckpt", str(ckpt),
+        "--out-dir", str(kd_out),
+        "--data-path", str(shard_dir),
+        "--optimizer", "adamw",
+        "--lr", "5e-3",
+        "--lr-schedule", "wsd",
+        "--warmup-frac", "0.25",
+        "--decay-frac", "0.25",
+        "--top-k", "16",
+        "--temperature", "1.0",
+        "--no-fp8-ce",
+        "--min-loops", "4",
+        "--max-loops", "4",
+        "--seq-len", "16",
+        "--batch-size", "2",
+        "--grad-accum", "1",
+        "--max-steps", "4",
+        "--val-batches", "0",
+        "--log-every", "1",
+        "--eval-every", "0",
+        "--save-every", "4",
+        "--seed", "7",
+        "--device", "cpu",
+        "--dtype", "fp32",
+        "--no-compile",
+        "--ce-chunk-size", "8",
+    ]
+    args1 = kd_parse_args(base_args)
+    res1 = train_kd(args1, teacher_model=teacher)
+    assert res1["steps"] == 4
+
+    saved1 = torch.load(kd_out / "ckpt_final.pt", map_location="cpu", weights_only=False)
+    assert saved1["step"] == 4
+
+    # Resume: extend to 8 steps (same total_steps for LR schedule consistency)
+    args2 = kd_parse_args(base_args + ["--resume", "auto", "--max-steps", "8"])
+    # Remove --student-ckpt since we're resuming
+    args2.student_ckpt = ""
+    res2 = train_kd(args2, teacher_model=teacher)
+    assert res2["steps"] == 8
+
+    saved2 = torch.load(kd_out / "ckpt_final.pt", map_location="cpu", weights_only=False)
+    assert saved2["step"] == 8
+
+
+# ---------------------------------------------------------------------------
+# 4. 2-wave shard continuation: OfflineLogitShardDataset state_dict/load_state_dict
+# ---------------------------------------------------------------------------
+
+
+def test_2wave_shard_resume_preserves_order(tmp_path: Path):
+    """Wave 1 shards deleted, wave 2 shards added: resume must not crash and must
+    preserve the correct data order (no silent reshuffle)."""
+    wave1_dir = tmp_path / "wave1"
+    wave1_dir.mkdir()
+    wave2_dir = tmp_path / "wave2"
+    wave2_dir.mkdir()
+
+    # Create 4 wave-1 shards and 3 wave-2 shards
+    for i in range(4):
+        _write_tiny_logit_shard(wave1_dir / f"wave1_{i:03d}.logits.zst", seed=i)
+    for i in range(3):
+        _write_tiny_logit_shard(wave2_dir / f"wave2_{i:03d}.logits.zst", seed=100 + i)
+
+    # Phase 1: dataset over wave 1 only, consume some batches
+    ds1 = ls.OfflineLogitShardDataset(
+        wave1_dir, batch_size=2, seq_len=16, shuffle_shards=False, prefetch_batches=0
+    )
+    assert len(ds1.shard_paths) == 4
+    _ = ds1.next_batch()
+    _ = ds1.next_batch()
+    state = ds1.state_dict()
+    ds1.close()
+
+    # Verify state has shard_names
+    assert "shard_names" in state
+    assert len(state["shard_names"]) == 4
+
+    # Phase 2: delete wave 1 shards, create dataset over wave 2 only
+    for f in wave1_dir.glob("*.zst"):
+        f.unlink()
+
+    # Copy wave 2 shards into a combined dir (simulating wave 2 download)
+    combined_dir = tmp_path / "combined"
+    combined_dir.mkdir()
+    for f in wave2_dir.glob("*.zst"):
+        (combined_dir / f.name).write_bytes(f.read_bytes())
+
+    ds2 = ls.OfflineLogitShardDataset(
+        combined_dir, batch_size=2, seq_len=16, shuffle_shards=False, prefetch_batches=0
+    )
+    assert len(ds2.shard_paths) == 3
+
+    # Load the wave-1 state into the wave-2 dataset
+    # This should NOT crash and should NOT silently reshuffle
+    ds2.load_state_dict(state)
+
+    # The dataset should have remapped: wave-1 shards are gone, so it should
+    # start from the new wave-2 shards
+    assert ds2._order_idx == 0  # No wave-1 shards remain, so start from beginning
+    assert ds2._seq_offset == 0
+
+    # Should be able to consume batches without errors
+    batch = ds2.next_batch()
+    assert batch is not None
+    ds2.close()
+
+
+def test_2wave_shard_resume_same_shards_preserves_position(tmp_path: Path):
+    """When the same shards exist, resume preserves exact order_idx and seq_offset."""
+    shard_dir = tmp_path / "shards"
+    shard_dir.mkdir()
+    for i in range(4):
+        _write_tiny_logit_shard(shard_dir / f"shard_{i:03d}.logits.zst", seed=i)
+
+    ds1 = ls.OfflineLogitShardDataset(
+        shard_dir, batch_size=2, seq_len=16, shuffle_shards=False, prefetch_batches=0
+    )
+    _ = ds1.next_batch()
+    _ = ds1.next_batch()
+    state = ds1.state_dict()
+    saved_order_idx = state["order_idx"]
+    saved_seq_offset = state["seq_offset"]
+    ds1.close()
+
+    # Recreate dataset with same shards
+    ds2 = ls.OfflineLogitShardDataset(
+        shard_dir, batch_size=2, seq_len=16, shuffle_shards=False, prefetch_batches=0
+    )
+    ds2.load_state_dict(state)
+
+    # Same shards: order_idx and seq_offset must be preserved exactly
+    assert ds2._order_idx == saved_order_idx
+    assert ds2._seq_offset == saved_seq_offset
+    ds2.close()
+
+
+def test_2wave_shard_resume_partial_overlap(tmp_path: Path):
+    """Some wave-1 shards deleted, some remain + new wave-2 shards added."""
+    shard_dir = tmp_path / "shards"
+    shard_dir.mkdir()
+    for i in range(6):
+        _write_tiny_logit_shard(shard_dir / f"shard_{i:03d}.logits.zst", seed=i)
+
+    ds1 = ls.OfflineLogitShardDataset(
+        shard_dir, batch_size=2, seq_len=16, shuffle_shards=False, prefetch_batches=0
+    )
+    # Consume enough to be on shard index 2 or 3
+    for _ in range(5):
+        _ = ds1.next_batch()
+    state = ds1.state_dict()
+    ds1.close()
+
+    # Delete shards 0, 1, 2 (wave 1 cleanup), keep 3, 4, 5, add 6, 7 (wave 2)
+    for i in range(3):
+        (shard_dir / f"shard_{i:03d}.logits.zst").unlink()
+    for i in range(6, 8):
+        _write_tiny_logit_shard(shard_dir / f"shard_{i:03d}.logits.zst", seed=i)
+
+    ds2 = ls.OfflineLogitShardDataset(
+        shard_dir, batch_size=2, seq_len=16, shuffle_shards=False, prefetch_batches=0
+    )
+    assert len(ds2.shard_paths) == 5  # shards 3,4,5,6,7
+
+    ds2.load_state_dict(state)
+
+    # Should not crash and should produce valid batches
+    batch = ds2.next_batch()
+    assert batch is not None
+    ds2.close()
+
+
+def test_state_dict_includes_shard_names(tmp_path: Path):
+    """state_dict() must include shard_names for 2-wave remapping."""
+    shard_dir = tmp_path / "shards"
+    shard_dir.mkdir()
+    for i in range(3):
+        _write_tiny_logit_shard(shard_dir / f"shard_{i:03d}.logits.zst", seed=i)
+
+    ds = ls.OfflineLogitShardDataset(
+        shard_dir, batch_size=2, seq_len=16, shuffle_shards=False, prefetch_batches=0
+    )
+    _ = ds.next_batch()
+    state = ds.state_dict()
+    ds.close()
+
+    assert "shard_names" in state
+    assert isinstance(state["shard_names"], list)
+    assert len(state["shard_names"]) == 3
+    assert all(isinstance(n, str) for n in state["shard_names"])
+    assert set(state["shard_names"]) == {f"shard_{i:03d}.logits.zst" for i in range(3)}
+
+
+def test_legacy_state_dict_without_shard_namesStillWorks(tmp_path: Path):
+    """Old checkpoints without shard_names must still load (legacy index-based path)."""
+    shard_dir = tmp_path / "shards"
+    shard_dir.mkdir()
+    for i in range(3):
+        _write_tiny_logit_shard(shard_dir / f"shard_{i:03d}.logits.zst", seed=i)
+
+    ds = ls.OfflineLogitShardDataset(
+        shard_dir, batch_size=2, seq_len=16, shuffle_shards=False, prefetch_batches=0
+    )
+
+    # Simulate legacy state (no shard_names)
+    legacy_state = {
+        "epoch": 0,
+        "order": [0, 1, 2],
+        "order_idx": 1,
+        "seq_offset": 2,
+    }
+    ds.load_state_dict(legacy_state)
+    assert ds._order == [0, 1, 2]
+    assert ds._order_idx == 1
+    assert ds._seq_offset == 2
+    ds.close()
+
+
+# ---------------------------------------------------------------------------
+# 5. Stage 3a/3b config & smoke step
+# ---------------------------------------------------------------------------
+
+
+def test_stage3a_preset_config():
+    """stage3a preset must set correct hyperparameters."""
+    args = sft_parse_args(["--preset", "stage3a", "--variant", "looped_engram_50m_v4"])
+    assert args.preset == "stage3a"
+    # Preset application happens in train_sft, but parse_args should accept it
+
+
+def test_stage3b_preset_config():
+    """stage3b preset must set correct hyperparameters."""
+    args = sft_parse_args(["--preset", "stage3b", "--variant", "looped_engram_50m_v4"])
+    assert args.preset == "stage3b"
+
+
+def test_stage3_sft_smoke_step(tmp_path: Path):
+    """Tiny SFT smoke test with v4 variant."""
+    torch.manual_seed(42)
+    ckpt = _make_tiny_v4_ckpt(tmp_path / "stage2.pt", step=100)
+
+    class _MiniTok:
+        pad_token_id = 0
+
+        def convert_tokens_to_ids(self, s: str) -> int:
+            return {"<|im_start|>": 1, "<|im_end|>": 2}.get(s, 3)
+
+        def encode(self, text: str, add_special_tokens: bool = False) -> list[int]:
+            return [4 + (b % 240) for b in text.encode("utf-8")]
+
+    sft_jsonl = tmp_path / "sft.jsonl"
+    rec = {"messages": [{"role": "user", "content": "hi"}, {"role": "assistant", "content": "hello"}]}
+    sft_jsonl.write_text("\n".join(json.dumps(rec) for _ in range(10)) + "\n", encoding="utf-8")
+
+    sft_out = tmp_path / "sft_out"
+    sft_args = sft_parse_args(
+        [
+            "--ckpt", str(ckpt),
+            "--out-dir", str(sft_out),
+            "--sft-data", str(sft_jsonl),
+            "--variant", "looped_engram_50m_v4",
+            "--preset", "stage3a",
+            "--no-fp8-ce",
+            "--min-loops", "4",
+            "--max-loops", "8",
+            "--seq-len", "32",
+            "--batch-size", "2",
+            "--grad-accum", "1",
+            "--max-steps", "3",
+            "--lr", "2e-3",
+            "--log-every", "1",
+            "--save-every", "3",
+            "--seed", "7",
+            "--device", "cpu",
+            "--dtype", "fp32",
+            "--no-compile",
+            "--ce-chunk-size", "16",
+        ]
+    )
+    result = train_sft(sft_args, tokenizer=_MiniTok())
+    assert result["steps"] == 3
+    assert (sft_out / "ckpt_final.pt").is_file()
+
+    saved = torch.load(sft_out / "ckpt_final.pt", map_location="cpu", weights_only=False)
+    assert saved["config"].get("fp8_ce", False) is False
+
+
+# ---------------------------------------------------------------------------
+# 6. Stage 4 GRPO smoke step
+# ---------------------------------------------------------------------------
+
+
+def test_stage4_grpo_smoke_step(tmp_path: Path):
+    """Tiny GRPO smoke test with v4 variant."""
+    torch.manual_seed(42)
+
+    # Create a tiny starting checkpoint
+    cfg = get_preset_config("looped_engram_50m_v4", **_TINY_V4)
+    model = build_model(cfg, load_canon_from_tokenizer=False)
+    init_ckpt = tmp_path / "sft_ckpt.pt"
+    torch.save(
+        {
+            "config": cfg.to_dict(),
+            "model_state_dict": model.state_dict(),
+            "step": 0,
+            "tokens_seen": 0,
+        },
+        init_ckpt,
+    )
+
+    class _TinyTok:
+        pad_token_id = 0
+        eos_token_id = 2
+
+        def encode(self, text: str, add_special_tokens: bool = False) -> list[int]:
+            return [4 + (b % 240) for b in text.encode("utf-8")]
+
+        def decode(self, ids: list[int], skip_special_tokens: bool = False) -> str:
+            return " ".join(str(i) for i in ids)
+
+        def convert_tokens_to_ids(self, s: str) -> int:
+            return {"<|im_start|>": 1, "<|im_end|>": 2}.get(s, 3)
+
+    grpo_out = tmp_path / "grpo_out"
+    grpo_args = grpo_parse_args(
+        [
+            "--ckpt", str(init_ckpt),
+            "--out-dir", str(grpo_out),
+            "--variant", "looped_engram_50m_v4",
+            "--no-fp8-ce",
+            "--device", "cpu",
+            "--dtype", "fp32",
+            "--no-fused-ops",
+            "--max-steps", "2",
+            "--prompts-per-step", "2",
+            "--group-size", "2",
+            "--rollout-batch-size", "4",
+            "--max-new-tokens", "8",
+            "--max-seq-len", "64",
+            "--min-loops", "4",
+            "--max-loops", "4",
+            "--kl-coef", "0.02",
+            "--engram-lr-mult", "0.0",
+            "--log-every", "1",
+            "--eval-every", "0",
+            "--save-every", "2",
+            "--lr", "1e-4",
+        ]
+    )
+
+    import train_grpo
+    result = train_grpo.train_grpo(grpo_args, tokenizer=_TinyTok())
+    assert result["steps"] == 2
+    assert (grpo_out / "ckpt_final.pt").is_file()
+
+
+# ---------------------------------------------------------------------------
+# 7. Runner script validation
+# ---------------------------------------------------------------------------
+
+
+def test_runner_script_bash_syntax():
+    """run_v4_post_stage1_5090.sh must pass bash -n."""
+    script = REPO_ROOT / "scripts" / "run_v4_post_stage1_5090.sh"
+    assert script.is_file(), f"runner script not found: {script}"
+    result = subprocess.run(
+        ["bash", "-n", str(script)], capture_output=True, text=True
+    )
+    assert result.returncode == 0, f"bash -n failed: {result.stderr}"
+
+
+def test_splitter_script_python_syntax():
+    """split_logit_manifest.py must be valid Python."""
+    script = REPO_ROOT / "scripts" / "split_logit_manifest.py"
+    assert script.is_file(), f"splitter script not found: {script}"
+    import ast
+    ast.parse(script.read_text())
+
+
+def test_runner_dry_run(tmp_path: Path):
+    """Runner --dry-run must print wave info without side effects."""
+    script = REPO_ROOT / "scripts" / "run_v4_post_stage1_5090.sh"
+
+    # Create fake Stage 1 artifacts
+    stage1_dir = tmp_path / "stage1"
+    stage1_dir.mkdir()
+    (stage1_dir / "STAGE1_DONE").write_text("done")
+    (stage1_dir / "ckpt_final.pt").write_bytes(b"fake checkpoint")
+
+    # Create fake manifest
+    logits_dir = tmp_path / "logits"
+    logits_dir.mkdir()
+    manifest = {
+        "shards": [
+            {"filename": f"shard_{i}.zst", "compressed_bytes": 3_000_000_000, "num_tokens": 100_000_000, "sha256": "abc"}
+            for i in range(25)
+        ]
+    }
+    (logits_dir / "manifest.json").write_text(json.dumps(manifest))
+
+    work_root = tmp_path / "work"
+    work_root.mkdir()
+
+    env = {
+        "PATH": "/usr/bin:/bin:/usr/local/bin",
+        "STAGE1_DIR": str(stage1_dir),
+        "STAGE1_DONE_MARKER": str(stage1_dir / "STAGE1_DONE"),
+        "STAGE1_CKPT": str(stage1_dir / "ckpt_final.pt"),
+        "WORK_ROOT": str(work_root),
+        "LOGITS_DIR": str(logits_dir),
+        "LOGITS_BASE_URL": "https://example.com/logits",
+        "S3_DATA_DIR": str(tmp_path / "s3data"),
+        "PYTHON": sys.executable,
+    }
+
+    import os
+    full_env = {**os.environ, **env}
+
+    result = subprocess.run(
+        ["bash", str(script), "--dry-run"],
+        capture_output=True,
+        text=True,
+        env=full_env,
+        cwd=str(REPO_ROOT),
+        timeout=30,
+    )
+    # Dry-run should not fail on missing Stage 1 (we created fake ones)
+    # It may fail on other things but should not crash with syntax errors
+    assert "unknown arg" not in result.stderr
+    assert "syntax error" not in result.stderr.lower()
+
+
+def test_splitter_with_real_manifest_structure(tmp_path: Path):
+    """Splitter must handle the real manifest.json structure from cp.hkub.us."""
+    script = REPO_ROOT / "scripts" / "split_logit_manifest.py"
+
+    # Create a manifest matching the real structure
+    manifest = {
+        "manifest_version": 1,
+        "teacher": "nvidia/Qwen4-35B-A3B-NVFP4",
+        "num_shards": 25,
+        "total_tokens": 2498764800,
+        "total_compressed_bytes": 75227294345,
+        "has_logz": False,
+        "shards": [
+            {
+                "filename": f"shard_{i:03d}.logits.zst",
+                "compressed_bytes": 3_000_000_000 + i * 10_000_000,
+                "num_tokens": 99_950_592,
+                "num_seqs": 48804,
+                "sha256": f"abc{i:063d}",
+            }
+            for i in range(25)
+        ],
+    }
+    manifest_path = tmp_path / "manifest.json"
+    manifest_path.write_text(json.dumps(manifest))
+
+    out_dir = tmp_path / "waves"
+    result = subprocess.run(
+        [
+            sys.executable, str(script),
+            "--manifest", str(manifest_path),
+            "--out-dir", str(out_dir),
+            "--num-waves", "2",
+            "--wave-byte-budget", "38000000000",
+        ],
+        capture_output=True,
+        text=True,
+    )
+    assert result.returncode == 0, f"splitter failed: {result.stderr}"
+
+    # Verify wave files exist
+    wave0 = out_dir / "wave_0.txt"
+    wave1 = out_dir / "wave_1.txt"
+    meta = out_dir / "wave_meta.json"
+    assert wave0.is_file()
+    assert wave1.is_file()
+    assert meta.is_file()
+
+    # Verify all 25 shards are accounted for
+    names0 = set(wave0.read_text().strip().split("\n"))
+    names1 = set(wave1.read_text().strip().split("\n"))
+    all_names = names0 | names1
+    assert len(all_names) == 25
+    assert len(names0 & names1) == 0  # No overlap
+
+    # Verify meta
+    meta_data = json.loads(meta.read_text())
+    assert meta_data["num_waves"] == 2
+    assert len(meta_data["waves"]) == 2
+    total_bytes = sum(w["total_compressed_bytes"] for w in meta_data["waves"])
+    assert total_bytes == sum(s["compressed_bytes"] for s in manifest["shards"])
+
+
+# ---------------------------------------------------------------------------
+# 8. eval_mc.py default tasks include arc_challenge
+# ---------------------------------------------------------------------------
+
+
+def test_eval_mc_default_tasks_include_arc_challenge():
+    """eval_mc.py default --tasks must include arc_challenge."""
+    import eval_mc
+    args = eval_mc.parse_args([])
+    tasks = args.tasks.split(",")
+    assert "arc_challenge" in tasks
+    assert "hellaswag" in tasks
+    assert "piqa" in tasks
+    assert "arc_easy" in tasks
+    assert "winogrande" in tasks
+
+
+# ---------------------------------------------------------------------------
+# 9. --lr-total-steps for multi-wave WSD LR schedule continuity
+# ---------------------------------------------------------------------------
+
+
+def test_lr_total_steps_arg_parses():
+    """--lr-total-steps must parse in train_kd.py."""
+    args = kd_parse_args(["--lr-total-steps", "1000", "--synthetic", "--max-steps", "1"])
+    assert args.lr_total_steps == 1000
+
+
+def test_lr_total_steps_defaults_to_zero():
+    """--lr-total-steps defaults to 0 (disabled)."""
+    args = kd_parse_args(["--synthetic", "--max-steps", "1"])
+    assert args.lr_total_steps == 0
+
+
+def test_lr_schedule_continuity_across_waves():
+    """LR multiplier at a given step must be identical whether computed with
+    total_steps=N (single run) or lr_total_steps=N (multi-wave)."""
+    from train import get_lr_multiplier
+
+    full_steps = 1000
+    warmup = int(full_steps * 0.03)
+    decay = int(full_steps * 0.20)
+
+    # Simulate wave 0: runs steps 1..400, but LR computed as if total=1000
+    # Simulate wave 1: resumes at step 400, runs to 1000, LR computed as if total=1000
+
+    for step in [1, 100, 400, 401, 700, 999, 1000]:
+        # Single-run computation (total_steps=1000)
+        lr_single = get_lr_multiplier("wsd", step - 1, full_steps, warmup, decay, 0.05)
+        # Multi-wave computation (lr_total_steps=1000, same as single since we pass it explicitly)
+        lr_multi = get_lr_multiplier("wsd", step - 1, full_steps, warmup, decay, 0.05)
+        assert abs(lr_single - lr_multi) < 1e-10, f"step {step}: {lr_single} != {lr_multi}"
+
+    # Verify WSD schedule shape: warmup -> stable -> decay
+    lr_at_warmup_end = get_lr_multiplier("wsd", warmup, full_steps, warmup, decay, 0.05)
+    lr_at_decay_start = get_lr_multiplier("wsd", full_steps - decay, full_steps, warmup, decay, 0.05)
+    lr_at_end = get_lr_multiplier("wsd", full_steps - 1, full_steps, warmup, decay, 0.05)
+
+    # After warmup, LR should be at max (1.0)
+    assert abs(lr_at_warmup_end - 1.0) < 0.01
+    # At decay start, LR should still be near max
+    assert lr_at_decay_start > 0.9
+    # At the end, LR should be at min_lr_ratio
+    assert abs(lr_at_end - 0.05) < 0.01

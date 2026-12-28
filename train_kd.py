@@ -802,6 +802,8 @@ def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
             "looped_engram_50m_v15",
             "looped_engram_100m_v2b",
             "looped_engram_100m_v2c",
+            "looped_engram_50m_v4",
+            "looped_engram_100m_v4",
         ],
         help="Used only if --student-ckpt is empty",
     )
@@ -990,6 +992,16 @@ def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
     )
     p.add_argument("--warmup-frac", type=float, default=0.03)
     p.add_argument("--decay-frac", type=float, default=0.20)
+    p.add_argument(
+        "--lr-total-steps",
+        type=int,
+        default=0,
+        help="Override the total_steps used for LR schedule computation only. "
+        "When set, the actual training loop still runs for --max-steps/--max-tokens steps, "
+        "but warmup/decay/LR are computed as if the total were --lr-total-steps. "
+        "Use this for multi-wave training where each wave runs a subset of steps "
+        "but the LR schedule must span the full run (e.g. 2-wave KD).",
+    )
 
     # Precision & runtime
     p.add_argument("--dtype", type=str, default="bf16", choices=["bf16", "fp16", "fp32"])
@@ -1022,6 +1034,19 @@ def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
     )
     p.add_argument("--fp8", action="store_true")
     p.add_argument("--fp8-recipe", type=str, default="tensorwise", choices=["tensorwise", "rowwise"])
+    p.add_argument(
+        "--fp8-ce",
+        action="store_true",
+        default=False,
+        help="Enable FP8 tensor-core Triton CE path (e4m3 fwd, e5m2 bwd). "
+        "WARNING: e5m2 backward grad quantization caused val_loss/gn sawtooth "
+        "instability on RTX 5090 (#347). Default is OFF.",
+    )
+    p.add_argument(
+        "--no-fp8-ce",
+        action="store_true",
+        help="Force-disable FP8 CE path even if the loaded checkpoint config has fp8_ce=True.",
+    )
     p.add_argument(
         "--no-fused-ops",
         action="store_true",
@@ -1116,6 +1141,38 @@ def _compute_step_alpha(alpha_start: float, alpha_end: float, step: int, total_s
     return float(alpha_start) + frac * (float(alpha_end) - float(alpha_start))
 
 
+def _resolve_fp8_ce(cfg: Any, args: Any) -> None:
+    """Resolve the fp8_ce flag for KD/SFT/GRPO training scripts.
+
+    Unlike train.py (which defaults to inheriting fp8_ce from checkpoint metadata),
+    KD/SFT/GRPO default to fp8_ce=False because the e5m2 backward grad quantization
+    caused val_loss/gn sawtooth instability on RTX 5090 (#347). The flag must be
+    explicitly opted into via --fp8-ce. --no-fp8-ce force-disables it even when
+    the loaded checkpoint config has fp8_ce=True.
+    """
+    if getattr(args, "no_fp8_ce", False):
+        cfg.fp8_ce = False
+    elif getattr(args, "fp8_ce", False):
+        cfg.fp8_ce = True
+        print(
+            "[fp8-ce] WARNING: e5m2 backward grad quantization is active. "
+            "This was the root cause of val_loss/gn sawtooth instability "
+            "on RTX 5090 (#347). Use --no-fp8-ce if you see oscillating "
+            "grad norms or val_loss.",
+            flush=True,
+        )
+    else:
+        # Default: force OFF for KD/SFT/GRPO regardless of checkpoint config.
+        # Stage 1 may have been run with --fp8-ce; we must not silently inherit it.
+        if bool(getattr(cfg, "fp8_ce", False)):
+            print(
+                "[fp8-ce] checkpoint config had fp8_ce=True; forcing fp8_ce=False "
+                "for KD/SFT/GRPO (e5m2 backward bug #347). Pass --fp8-ce to opt in.",
+                flush=True,
+            )
+        cfg.fp8_ce = False
+
+
 def train_kd(
     args: argparse.Namespace,
     teacher_model: Optional[nn.Module] = None,
@@ -1203,6 +1260,7 @@ def train_kd(
         cfg.ce_backend = args.ce_backend
         cfg.sdpa_backend = args.sdpa_backend
         cfg.use_fused_ops = not args.no_fused_ops
+        _resolve_fp8_ce(cfg, args)
         if engram_dropout_override is not None:
             cfg.engram_dropout = float(engram_dropout_override)
         saved_canon = resume_payload["model_state_dict"].get("engram_table.canon_table")
@@ -1215,6 +1273,7 @@ def train_kd(
         cfg.ce_backend = args.ce_backend
         cfg.sdpa_backend = args.sdpa_backend
         cfg.use_fused_ops = not args.no_fused_ops
+        _resolve_fp8_ce(cfg, args)
         if engram_dropout_override is not None:
             cfg.engram_dropout = float(engram_dropout_override)
         saved_canon = ckpt_payload["model_state_dict"].get("engram_table.canon_table")
@@ -1236,6 +1295,7 @@ def train_kd(
         if engram_dropout_override is not None:
             ov["engram_dropout"] = float(engram_dropout_override)
         cfg = get_preset_config(args.variant, **ov)
+        _resolve_fp8_ce(cfg, args)
         student = build_model(
             cfg, load_canon_from_tokenizer=(not args.synthetic and tokenizer is None)
         )
@@ -1445,9 +1505,17 @@ def train_kd(
         if args.max_steps > 0
         else max(1, args.max_tokens // tokens_per_step)
     )
-    warmup_steps = int(total_steps * args.warmup_frac)
-    decay_steps = int(total_steps * args.decay_frac)
-    decay_start = max(warmup_steps, total_steps - decay_steps)
+    # LR schedule horizon: defaults to total_steps, but can be overridden via
+    # --lr-total-steps for multi-wave training where each wave runs a subset
+    # of steps but the LR schedule must span the full run.
+    lr_total_steps = (
+        int(args.lr_total_steps)
+        if int(getattr(args, "lr_total_steps", 0) or 0) > 0
+        else total_steps
+    )
+    warmup_steps = int(lr_total_steps * args.warmup_frac)
+    decay_steps = int(lr_total_steps * args.decay_frac)
+    decay_start = max(warmup_steps, lr_total_steps - decay_steps)
 
     sft_data_path = str(getattr(args, "sft_data", "") or "")
     sft_assistant_only = bool(getattr(args, "sft_assistant_only", True))
@@ -1656,7 +1724,7 @@ def train_kd(
     try:
         for step in range(start_step + 1, total_steps + 1):
             lr_mult = get_lr_multiplier(
-                args.lr_schedule, step - 1, total_steps, warmup_steps, decay_steps, args.min_lr_ratio
+                args.lr_schedule, step - 1, lr_total_steps, warmup_steps, decay_steps, args.min_lr_ratio
             )
             for group in optimizer.param_groups:
                 group["lr"] = float(group.get("base_lr", args.lr)) * lr_mult
