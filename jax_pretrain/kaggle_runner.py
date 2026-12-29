@@ -429,14 +429,17 @@ def build_parser() -> argparse.ArgumentParser:
 
 def run_kaggle_session(argv: Optional[list[str]] = None) -> int:
     """Callable entrypoint for Kaggle notebooks; returns the process exit code."""
-    args, unknown = build_parser().parse_known_args(argv)
+    raw_argv = list(sys.argv[1:]) if argv is None else list(argv)
+    parser = build_parser()
+    args, unknown = parser.parse_known_args(raw_argv)
 
     # Git-driven plan: a queued kernel clones origin/main at dequeue time, so
     # reading kaggle_plan.json here means the run executes whatever plan was
-    # last merged — no kernel re-upload needed. Explicit CLI flags always win
-    # over plan values (they are appended after plan args).
+    # last merged — no kernel re-upload needed. Precedence is strictly:
+    # [defaults] < [plan scalars & extra_args] < [explicitly-passed CLI flags].
     from jax_pretrain import plan as plan_mod
 
+    explicit = plan_mod.extract_explicit_dests(parser, raw_argv)
     plan = plan_mod.load_plan()
     if plan:
         print(
@@ -526,22 +529,34 @@ def run_kaggle_session(argv: Optional[list[str]] = None) -> int:
                 )
             return kept
 
+        # Only forward flags explicitly passed on the CLI to ablate_and_pretrain
+        # so runner parser defaults (e.g. --max-wall-mins 510, --export-pt,
+        # --out-dir, --backup-url) do not clobber kaggle_plan.json scalars or
+        # extra_args. Precedence inside ablate_and_pretrain is:
+        # [defaults] + [plan scalars & extra_args] + [explicit CLI flags].
         ab_fwd: list[str] = []
-        if args.data_path:
+        if "data_path" in explicit:
             ab_fwd += ["--data-path", args.data_path]
-        ab_fwd += [
-            "--out-dir", args.out_dir,
-            "--max-wall-minutes", str(args.max_wall_mins),
-            "--export-pt" if args.export_pt else "--no-export-pt",
-        ]
-        if args.shard_engram:
+        if "out_dir" in explicit:
+            ab_fwd += ["--out-dir", args.out_dir]
+        if "max_wall_mins" in explicit:
+            ab_fwd += ["--max-wall-minutes", str(args.max_wall_mins)]
+        if "export_pt" in explicit:
+            ab_fwd.append("--export-pt" if args.export_pt else "--no-export-pt")
+        if "shard_engram" in explicit and args.shard_engram:
             ab_fwd.append("--shard-engram")
-        if args.backup_url:
+        if "backup_url" in explicit:
             ab_fwd += ["--stage1-backup-url", args.backup_url]
         ab_fwd += _orch_only(unknown)
+        eff_out_dir = args.out_dir if "out_dir" in explicit else plan.get("out_dir", args.out_dir)
+        eff_wall = (
+            args.max_wall_mins
+            if "max_wall_mins" in explicit
+            else plan.get("max_wall_minutes", args.max_wall_mins)
+        )
         print(
-            f"[kaggle] launching ablate_and_pretrain (out_dir={args.out_dir}, "
-            f"max_wall_minutes={args.max_wall_mins})",
+            f"[kaggle] launching ablate_and_pretrain (out_dir={eff_out_dir}, "
+            f"max_wall_minutes={eff_wall})",
             flush=True,
         )
         return ablate_and_pretrain.main(ab_fwd)
@@ -549,26 +564,51 @@ def run_kaggle_session(argv: Optional[list[str]] = None) -> int:
     from jax_pretrain import train_tpu
 
     stage1_variant = plan_mod.resolve_stage1_variant(plan, DEFAULT_STAGE1_VARIANT)
-    fwd = list(STAGE1_DEFAULT_ARGS)
-    # Override the default variant with the plan's stage1_variant if different.
-    if stage1_variant != DEFAULT_STAGE1_VARIANT:
-        fwd[fwd.index("--config-variant") + 1] = stage1_variant
-    fwd += plan_mod.extra_args_to_cli(plan, phase="stage1")
+    # Strictly enforce: [defaults] + [plan scalars & extra_args] + [explicit CLI flags].
+    fwd: list[str] = list(STAGE1_DEFAULT_ARGS)
+    default_data_path = parser.get_default("data_path")
+    if default_data_path:
+        fwd += ["--data-path", str(default_data_path)]
     fwd += [
-        "--data-path", args.data_path,
-        "--out-dir", args.out_dir,
-        "--backup-url", args.backup_url,
-        "--max-wall-mins", str(args.max_wall_mins),
-        "--export-pt" if args.export_pt else "--no-export-pt",
+        "--out-dir", str(parser.get_default("out_dir")),
+        "--backup-url", str(parser.get_default("backup_url")),
+        "--max-wall-mins", str(parser.get_default("max_wall_mins")),
+        "--export-pt" if parser.get_default("export_pt") else "--no-export-pt",
     ]
-    if args.shard_engram:
+    if plan.get("stage1_variant"):
+        fwd += ["--config-variant", stage1_variant]
+    fwd += plan_mod.plan_to_cli_args(
+        plan, phase="stage1", fields=plan_mod.PLAN_RUNNER_FIELDS
+    )
+    if "data_path" in explicit:
+        fwd += ["--data-path", args.data_path]
+    if "out_dir" in explicit:
+        fwd += ["--out-dir", args.out_dir]
+    if "backup_url" in explicit:
+        fwd += ["--backup-url", args.backup_url]
+    if "max_wall_mins" in explicit:
+        fwd += ["--max-wall-mins", str(args.max_wall_mins)]
+    if "export_pt" in explicit:
+        fwd.append("--export-pt" if args.export_pt else "--no-export-pt")
+    if "shard_engram" in explicit and args.shard_engram:
         fwd.append("--shard-engram")
-    fwd += unknown  # extra CLI flags are forwarded to train_tpu (last occurrence wins)
+    fwd += unknown  # extra explicit CLI flags always win (last occurrence wins)
 
+    eff_out_dir = args.out_dir if "out_dir" in explicit else plan.get("out_dir", args.out_dir)
+    eff_wall = (
+        args.max_wall_mins
+        if "max_wall_mins" in explicit
+        else plan.get("max_wall_mins", plan.get("max_wall_minutes", args.max_wall_mins))
+    )
+    eff_backup = (
+        args.backup_url
+        if "backup_url" in explicit
+        else plan.get("backup_url", plan.get("stage1_backup_url", args.backup_url))
+    )
     print(
         f"[kaggle] launching Stage 1 training ({stage1_variant}, "
-        f"out_dir={args.out_dir}, max_wall_mins={args.max_wall_mins}, "
-        f"resume=auto, backup_url={'set' if args.backup_url else 'off'})",
+        f"out_dir={eff_out_dir}, max_wall_mins={eff_wall}, "
+        f"resume=auto, backup_url={'set' if eff_backup else 'off'})",
         flush=True,
     )
     return train_tpu.main(fwd)

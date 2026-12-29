@@ -1102,7 +1102,10 @@ def main(argv: Optional[list[str]] = None) -> int:
             )
 
         # --- metrics ---------------------------------------------------------------
-        metrics_file = open(out_dir / "metrics.jsonl", "a", buffering=1)
+        # Truncate stale metrics.jsonl on a fresh non-resumed run so crash re-runs
+        # never mix old and new attempt records; append only when resuming.
+        metrics_mode = "a" if ckpt_path is not None else "w"
+        metrics_file = open(out_dir / "metrics.jsonl", metrics_mode, buffering=1)
         # Per-phase FLOPs estimate (MFU depends on the active loop count).
         flops_per_token = {
             r: _estimate_flops_per_token(cfg, params, r, args.deep_supervision) for r in r_values

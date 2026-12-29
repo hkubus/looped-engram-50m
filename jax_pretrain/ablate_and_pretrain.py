@@ -128,7 +128,9 @@ def select_winner(
     Raises ``RuntimeError`` if no candidate is valid.
     """
     valid: list[dict[str, Any]] = []
+    timeout_fallbacks: list[dict[str, Any]] = []
     rejected: list[str] = []
+    rejected_no_eval: list[str] = []
 
     for c in candidates:
         variant = str(c.get("variant", "unknown"))
@@ -137,50 +139,100 @@ def select_winner(
         if rc != 0:
             rejected.append(f"{variant} (exit_code={rc})")
             continue
-        if not is_finite_loss(val_loss):
-            rejected.append(f"{variant} (non-finite val_loss={val_loss!r})")
+        if is_finite_loss(val_loss):
+            valid.append(c)
             continue
-        valid.append(c)
-
-    if not valid:
-        detail = ", ".join(rejected) if rejected else "no candidates provided"
-        raise RuntimeError(f"No valid ablation candidates remained: {detail}")
-
-    def _sort_key(c: dict[str, Any]) -> tuple[float, float, int, str]:
-        vl = float(c["val_loss"])
-        tps_raw = c.get("tok_per_s")
-        tps = float(tps_raw) if is_finite_loss(tps_raw) else -1.0
-        variant = str(c.get("variant", ""))
-        pref = 0 if variant == preferred_tie_break else 1
-        return (vl, -tps, pref, variant)
-
-    winner = min(valid, key=_sort_key)
-    reason = "lowest_val_loss"
-    if len(valid) == 1:
-        reason = "only_valid_candidate"
-    else:
-        ordered = sorted(valid, key=_sort_key)
-        if float(ordered[0]["val_loss"]) == float(ordered[1]["val_loss"]):
-            tps0 = float(ordered[0]["tok_per_s"]) if is_finite_loss(ordered[0].get("tok_per_s")) else -1.0
-            tps1 = float(ordered[1]["tok_per_s"]) if is_finite_loss(ordered[1].get("tok_per_s")) else -1.0
-            if tps0 != tps1:
-                reason = "tie_break_higher_tok_per_s"
+        if val_loss is None:
+            has_train = is_finite_loss(c.get("train_loss"))
+            has_ckpt = bool(c.get("checkpoint_path"))
+            has_progress = int(c.get("steps", 0)) > 0 or int(c.get("tokens_seen", 0)) > 0
+            if has_train or (has_ckpt and has_progress):
+                timeout_fallbacks.append(c)
+                rejected_no_eval.append(f"{variant} (non-finite val_loss=None; timed out before eval)")
             else:
-                reason = f"tie_break_preferred_{preferred_tie_break}"
+                rejected.append(f"{variant} (non-finite val_loss=None)")
+            continue
+        rejected.append(f"{variant} (non-finite val_loss={val_loss!r})")
 
-    return {
-        "chosen_arch": str(winner["variant"]),
-        "winner_val_loss": float(winner["val_loss"]),
-        "winner_tok_per_s": (
-            float(winner["tok_per_s"]) if is_finite_loss(winner.get("tok_per_s")) else None
-        ),
-        "winner_steps": int(winner.get("steps", 0)),
-        "winner_tokens": int(winner.get("tokens_seen", 0)),
-        "winner_checkpoint_path": winner.get("checkpoint_path"),
-        "selection_reason": reason,
-        "rejected": rejected,
-        "candidates": candidates,
-    }
+    if valid:
+        def _sort_key(c: dict[str, Any]) -> tuple[float, float, int, str]:
+            vl = float(c["val_loss"])
+            tps_raw = c.get("tok_per_s")
+            tps = float(tps_raw) if is_finite_loss(tps_raw) else -1.0
+            variant = str(c.get("variant", ""))
+            pref = 0 if variant == preferred_tie_break else 1
+            return (vl, -tps, pref, variant)
+
+        winner = min(valid, key=_sort_key)
+        reason = "lowest_val_loss"
+        if len(valid) == 1:
+            reason = "only_valid_candidate"
+        else:
+            ordered = sorted(valid, key=_sort_key)
+            if float(ordered[0]["val_loss"]) == float(ordered[1]["val_loss"]):
+                tps0 = float(ordered[0]["tok_per_s"]) if is_finite_loss(ordered[0].get("tok_per_s")) else -1.0
+                tps1 = float(ordered[1]["tok_per_s"]) if is_finite_loss(ordered[1].get("tok_per_s")) else -1.0
+                if tps0 != tps1:
+                    reason = "tie_break_higher_tok_per_s"
+                else:
+                    reason = f"tie_break_preferred_{preferred_tie_break}"
+
+        return {
+            "chosen_arch": str(winner["variant"]),
+            "winner_val_loss": float(winner["val_loss"]),
+            "winner_train_loss": (
+                float(winner["train_loss"]) if is_finite_loss(winner.get("train_loss")) else None
+            ),
+            "winner_tok_per_s": (
+                float(winner["tok_per_s"]) if is_finite_loss(winner.get("tok_per_s")) else None
+            ),
+            "winner_steps": int(winner.get("steps", 0)),
+            "winner_tokens": int(winner.get("tokens_seen", 0)),
+            "winner_checkpoint_path": winner.get("checkpoint_path"),
+            "selection_reason": reason,
+            "rejected": rejected + rejected_no_eval,
+            "candidates": candidates,
+        }
+
+    if timeout_fallbacks:
+        # No candidate reached validation eval before hitting wall timeout,
+        # but at least one exited cleanly (rc=0) with progress/checkpoint.
+        def _timeout_sort_key(c: dict[str, Any]) -> tuple[int, float, int, float, int, str]:
+            tl = c.get("train_loss")
+            has_tl = 0 if is_finite_loss(tl) else 1
+            tl_val = float(tl) if is_finite_loss(tl) else float("inf")
+            steps = int(c.get("steps", 0))
+            tps_raw = c.get("tok_per_s")
+            tps = float(tps_raw) if is_finite_loss(tps_raw) else -1.0
+            variant = str(c.get("variant", ""))
+            pref = 0 if variant == preferred_tie_break else 1
+            return (has_tl, tl_val, -steps, -tps, pref, variant)
+
+        winner = min(timeout_fallbacks, key=_timeout_sort_key)
+        w_tl = winner.get("train_loss")
+        reason = (
+            "timeout_fallback_train_loss"
+            if is_finite_loss(w_tl)
+            else "timeout_fallback_checkpoint"
+        )
+        return {
+            "chosen_arch": str(winner["variant"]),
+            "winner_val_loss": None,
+            "winner_train_loss": float(w_tl) if is_finite_loss(w_tl) else None,
+            "winner_tok_per_s": (
+                float(winner["tok_per_s"]) if is_finite_loss(winner.get("tok_per_s")) else None
+            ),
+            "winner_steps": int(winner.get("steps", 0)),
+            "winner_tokens": int(winner.get("tokens_seen", 0)),
+            "winner_checkpoint_path": winner.get("checkpoint_path"),
+            "selection_reason": reason,
+            "rejected": rejected,
+            "candidates": candidates,
+        }
+
+    all_rejected = rejected + rejected_no_eval
+    detail = ", ".join(all_rejected) if all_rejected else "no candidates provided"
+    raise RuntimeError(f"No valid ablation candidates remained: {detail}")
 
 
 def extract_metrics_summary(out_dir: Path, variant: str, exit_code: int) -> dict[str, Any]:
@@ -206,6 +258,11 @@ def extract_metrics_summary(out_dir: Path, variant: str, exit_code: int) -> dict
     val_loss = last_eval.get("val_loss") if last_eval else None
     val_ppl = last_eval.get("val_ppl") if last_eval else None
 
+    finite_train_losses = [
+        float(r["loss"]) for r in train_recs if is_finite_loss(r.get("loss"))
+    ]
+    train_loss = finite_train_losses[-1] if finite_train_losses else None
+
     half = max(0, len(train_recs) // 2)
     steady = [r.get("tok_per_s") for r in train_recs[half:] if is_finite_loss(r.get("tok_per_s"))]
     tok_per_s = (sum(float(x) for x in steady) / len(steady)) if steady else None
@@ -225,12 +282,59 @@ def extract_metrics_summary(out_dir: Path, variant: str, exit_code: int) -> dict
         "exit_code": int(exit_code),
         "val_loss": float(val_loss) if is_finite_loss(val_loss) else val_loss,
         "val_ppl": float(val_ppl) if is_finite_loss(val_ppl) else val_ppl,
+        "train_loss": train_loss,
         "tok_per_s": tok_per_s,
         "steps": last_step,
         "tokens_seen": last_tokens,
         "checkpoint_path": str(ckpt_path) if ckpt_path is not None else None,
         "metrics_path": str(metrics_path),
     }
+
+
+def _partition_by_explicit(
+    items: list[tuple[Optional[str | tuple[str, ...]], list[str]]],
+    explicit_dests: Optional[set[str]],
+) -> tuple[list[str], list[str]]:
+    """Split tagged CLI flag items into (non_explicit_argv, explicit_argv)."""
+    explicit = set(explicit_dests or ())
+    base: list[str] = []
+    explicit_out: list[str] = []
+    for dest, tokens in items:
+        if dest is None:
+            is_exp = False
+        elif isinstance(dest, tuple):
+            is_exp = any(d in explicit for d in dest)
+        else:
+            is_exp = dest in explicit
+        if is_exp:
+            explicit_out.extend(tokens)
+        else:
+            base.extend(tokens)
+    return base, explicit_out
+
+
+def _has_resume_flag(argv: list[str]) -> bool:
+    for i, tok in enumerate(argv):
+        if tok == "--resume" and i + 1 < len(argv) and argv[i + 1].strip():
+            return True
+        if tok.startswith("--resume=") and tok.split("=", 1)[1].strip():
+            return True
+    return False
+
+
+def _clean_candidate_dir(cand_dir: Path) -> None:
+    """Remove stale metrics.jsonl and ckpt_* artifacts before a fresh candidate run."""
+    metrics_path = cand_dir / "metrics.jsonl"
+    if metrics_path.exists():
+        metrics_path.unlink(missing_ok=True)
+    for p in cand_dir.glob("ckpt_*"):
+        try:
+            if p.is_dir():
+                shutil.rmtree(p, ignore_errors=True)
+            else:
+                p.unlink(missing_ok=True)
+        except OSError:
+            pass
 
 
 def build_ablation_train_args(
@@ -242,53 +346,53 @@ def build_ablation_train_args(
     backup_url: str,
     max_wall_mins: float,
     plan_extra_args: Optional[list[str]] = None,
+    explicit_dests: Optional[set[str]] = None,
 ) -> list[str]:
     """Construct ``train_tpu.main`` argv for a Phase A ablation candidate.
 
     Uses constant/stable WSD LR (``--decay-frac 0.0``) so the winning checkpoint
     can continue straight into Stage 1 pretraining with zero wasted decay tokens.
-    ``plan_extra_args`` (from kaggle_plan.json phase_overrides.ablation) are
-    appended last so they override builder defaults via argparse last-wins.
+    Precedence is strictly: ``[defaults] + [plan_extra_args] + [explicit CLI flags]``.
     """
-    argv = [
-        "--config-variant", variant,
-        "--out-dir", str(out_dir),
-        "--seed", str(args.seed),
-        "--batch-size", str(args.batch_size),
-        "--seq-len", str(args.seq_len),
-        "--grad-accum", str(args.grad_accum),
-        "--max-steps", str(ablation_steps),
-        "--optimizer", args.optimizer,
-        "--dtype", args.dtype,
-        "--lr-schedule", "wsd",
-        "--warmup-frac", str(args.ablation_warmup_frac),
-        "--decay-frac", "0.0",
-        "--log-every", str(args.log_every),
-        "--eval-every", str(ablation_steps),
-        "--eval-batches", str(args.eval_batches),
-        "--ckpt-every", "0",
-        "--keep-last", "1",
-        "--max-wall-mins", f"{max_wall_mins:.2f}",
-        "--allow-tokenizer-build",
-        "--export-pt" if args.export_pt else "--no-export-pt",
+    items: list[tuple[Optional[str | tuple[str, ...]], list[str]]] = [
+        (None, ["--config-variant", variant]),
+        ("out_dir", ["--out-dir", str(out_dir)]),
+        ("seed", ["--seed", str(args.seed)]),
+        ("batch_size", ["--batch-size", str(args.batch_size)]),
+        ("seq_len", ["--seq-len", str(args.seq_len)]),
+        ("grad_accum", ["--grad-accum", str(args.grad_accum)]),
+        (("ablation_steps", "ablation_tokens"), ["--max-steps", str(ablation_steps)]),
+        ("optimizer", ["--optimizer", args.optimizer]),
+        ("dtype", ["--dtype", args.dtype]),
+        (None, ["--lr-schedule", "wsd"]),
+        ("ablation_warmup_frac", ["--warmup-frac", str(args.ablation_warmup_frac)]),
+        (None, ["--decay-frac", "0.0"]),
+        ("log_every", ["--log-every", str(args.log_every)]),
+        (("ablation_steps", "ablation_tokens"), ["--eval-every", str(ablation_steps)]),
+        ("eval_batches", ["--eval-batches", str(args.eval_batches)]),
+        (None, ["--ckpt-every", "0"]),
+        (None, ["--keep-last", "1"]),
+        ("max_wall_minutes", ["--max-wall-mins", f"{max_wall_mins:.2f}"]),
+        (None, ["--allow-tokenizer-build"]),
+        ("export_pt", ["--export-pt" if args.export_pt else "--no-export-pt"]),
     ]
     if args.synthetic:
-        argv.append("--synthetic")
+        items.append(("synthetic", ["--synthetic"]))
     else:
-        argv += ["--data-path", args.data_path]
+        items.append(("data_path", ["--data-path", args.data_path]))
     if args.source_weights:
-        argv += ["--source-weights", args.source_weights]
+        items.append(("source_weights", ["--source-weights", args.source_weights]))
     if args.override_config:
-        argv += ["--override-config", args.override_config]
+        items.append(("override_config", ["--override-config", args.override_config]))
     if args.shard_engram:
-        argv.append("--shard-engram")
+        items.append(("shard_engram", ["--shard-engram"]))
     if args.canon_table_path:
-        argv += ["--canon-table-path", args.canon_table_path]
+        items.append(("canon_table_path", ["--canon-table-path", args.canon_table_path]))
     if backup_url:
-        argv += ["--backup-url", backup_url.rstrip("/") + "/" + variant]
-    if plan_extra_args:
-        argv += plan_extra_args
-    return argv
+        items.append(("ablation_backup_url", ["--backup-url", backup_url.rstrip("/") + "/" + variant]))
+
+    base_argv, explicit_argv = _partition_by_explicit(items, explicit_dests)
+    return base_argv + list(plan_extra_args or []) + explicit_argv
 
 
 def build_stage1_train_args(
@@ -300,52 +404,52 @@ def build_stage1_train_args(
     backup_url: str,
     max_wall_mins: float,
     plan_extra_args: Optional[list[str]] = None,
+    explicit_dests: Optional[set[str]] = None,
 ) -> list[str]:
     """Construct ``train_tpu.main`` argv for Phase C Stage 1 continuation.
 
-    ``plan_extra_args`` (from kaggle_plan.json phase_overrides.stage1) are
-    appended last so they override builder defaults via argparse last-wins.
+    Precedence is strictly: ``[defaults] + [plan_extra_args] + [explicit CLI flags]``.
     """
-    argv = [
-        "--config-variant", variant,
-        "--out-dir", str(out_dir),
-        "--seed", str(args.seed),
-        "--batch-size", str(args.batch_size),
-        "--seq-len", str(args.seq_len),
-        "--grad-accum", str(args.grad_accum),
-        "--max-tokens", str(args.stage1_max_tokens),
-        "--optimizer", args.optimizer,
-        "--dtype", args.dtype,
-        "--lr-schedule", "wsd",
-        "--warmup-frac", str(args.stage1_warmup_frac),
-        "--decay-frac", str(args.stage1_decay_frac),
-        "--log-every", str(args.log_every),
-        "--eval-every", str(args.stage1_eval_every),
-        "--eval-batches", str(args.eval_batches),
-        "--ckpt-every", str(args.stage1_ckpt_every),
-        "--keep-last", "1",
-        "--resume", resume_target,
-        "--max-wall-mins", f"{max_wall_mins:.2f}",
-        "--allow-tokenizer-build",
-        "--export-pt" if args.export_pt else "--no-export-pt",
+    items: list[tuple[Optional[str | tuple[str, ...]], list[str]]] = [
+        (None, ["--config-variant", variant]),
+        ("out_dir", ["--out-dir", str(out_dir)]),
+        ("seed", ["--seed", str(args.seed)]),
+        ("batch_size", ["--batch-size", str(args.batch_size)]),
+        ("seq_len", ["--seq-len", str(args.seq_len)]),
+        ("grad_accum", ["--grad-accum", str(args.grad_accum)]),
+        ("stage1_max_tokens", ["--max-tokens", str(args.stage1_max_tokens)]),
+        ("optimizer", ["--optimizer", args.optimizer]),
+        ("dtype", ["--dtype", args.dtype]),
+        (None, ["--lr-schedule", "wsd"]),
+        ("stage1_warmup_frac", ["--warmup-frac", str(args.stage1_warmup_frac)]),
+        ("stage1_decay_frac", ["--decay-frac", str(args.stage1_decay_frac)]),
+        ("log_every", ["--log-every", str(args.log_every)]),
+        ("stage1_eval_every", ["--eval-every", str(args.stage1_eval_every)]),
+        ("eval_batches", ["--eval-batches", str(args.eval_batches)]),
+        ("stage1_ckpt_every", ["--ckpt-every", str(args.stage1_ckpt_every)]),
+        (None, ["--keep-last", "1"]),
+        (None, ["--resume", resume_target]),
+        ("max_wall_minutes", ["--max-wall-mins", f"{max_wall_mins:.2f}"]),
+        (None, ["--allow-tokenizer-build"]),
+        ("export_pt", ["--export-pt" if args.export_pt else "--no-export-pt"]),
     ]
     if args.synthetic:
-        argv.append("--synthetic")
+        items.append(("synthetic", ["--synthetic"]))
     else:
-        argv += ["--data-path", args.data_path]
+        items.append(("data_path", ["--data-path", args.data_path]))
     if args.source_weights:
-        argv += ["--source-weights", args.source_weights]
+        items.append(("source_weights", ["--source-weights", args.source_weights]))
     if args.override_config:
-        argv += ["--override-config", args.override_config]
+        items.append(("override_config", ["--override-config", args.override_config]))
     if args.shard_engram:
-        argv.append("--shard-engram")
+        items.append(("shard_engram", ["--shard-engram"]))
     if args.canon_table_path:
-        argv += ["--canon-table-path", args.canon_table_path]
+        items.append(("canon_table_path", ["--canon-table-path", args.canon_table_path]))
     if backup_url:
-        argv += ["--backup-url", backup_url.rstrip("/")]
-    if plan_extra_args:
-        argv += plan_extra_args
-    return argv
+        items.append(("stage1_backup_url", ["--backup-url", backup_url.rstrip("/")]))
+
+    base_argv, explicit_argv = _partition_by_explicit(items, explicit_dests)
+    return base_argv + list(plan_extra_args or []) + explicit_argv
 
 
 # ---------------------------------------------------------------------------
@@ -570,8 +674,11 @@ def run_ablate_and_pretrain(
     plan_scalar_args = plan_mod.scalar_args_to_cli(
         plan, fields=plan_mod.PLAN_ORCHESTRATOR_FIELDS
     )
-    effective_argv = list(plan_scalar_args) + list(argv or [])
-    args = build_parser().parse_args(effective_argv)
+    raw_argv = list(sys.argv[1:]) if argv is None else list(argv)
+    effective_argv = list(plan_scalar_args) + raw_argv
+    parser = build_parser()
+    args = parser.parse_args(effective_argv)
+    explicit_dests = plan_mod.extract_explicit_dests(parser, raw_argv)
 
     if train_fn is None:
         from jax_pretrain import train_tpu
@@ -640,6 +747,7 @@ def run_ablate_and_pretrain(
             backup_url=args.stage1_backup_url,
             max_wall_mins=rem_mins,
             plan_extra_args=plan_stage1_extra,
+            explicit_dests=explicit_dests,
         )
         print(
             f"[ablate] Phase C resume: arch={chosen_arch} remaining={rem_mins:.1f}m",
@@ -683,7 +791,10 @@ def run_ablate_and_pretrain(
             backup_url=args.ablation_backup_url,
             max_wall_mins=phase_budget,
             plan_extra_args=plan_ablation_extra,
+            explicit_dests=explicit_dests,
         )
+        if not _has_resume_flag(cand_argv):
+            _clean_candidate_dir(cand_dir)
         print(
             f"[ablate] Phase A start: {variant} steps={ablation_steps} "
             f"wall_budget={phase_budget:.1f}m",
@@ -693,7 +804,8 @@ def run_ablate_and_pretrain(
         summary = extract_metrics_summary(cand_dir, variant, rc)
         print(
             f"[ablate] Phase A done: {variant} rc={rc} val_loss={summary['val_loss']} "
-            f"tok/s={summary['tok_per_s']} tokens={summary['tokens_seen']:,}",
+            f"train_loss={summary['train_loss']} tok/s={summary['tok_per_s']} "
+            f"tokens={summary['tokens_seen']:,}",
             flush=True,
         )
         candidates.append(summary)
@@ -709,9 +821,15 @@ def run_ablate_and_pretrain(
     # --- Phase B: Auto-pick winner ---
     winner = select_winner(candidates, preferred_tie_break=tie_break)
     chosen_arch = winner["chosen_arch"]
+    vl_str = (
+        f"{winner['winner_val_loss']:.6f}"
+        if is_finite_loss(winner.get("winner_val_loss"))
+        else "None"
+    )
     print(
         f"[ablate] Phase B winner: {chosen_arch} "
-        f"(val_loss={winner['winner_val_loss']:.6f}, "
+        f"(val_loss={vl_str}, "
+        f"train_loss={winner.get('winner_train_loss')}, "
         f"tok/s={winner['winner_tok_per_s']}, "
         f"reason={winner['selection_reason']}, rejected={winner['rejected']})",
         flush=True,
@@ -776,6 +894,7 @@ def run_ablate_and_pretrain(
         backup_url=args.stage1_backup_url,
         max_wall_mins=rem_mins,
         plan_extra_args=plan_stage1_extra,
+        explicit_dests=explicit_dests,
     )
     print(
         f"[ablate] Phase C start: arch={chosen_arch} resuming={staged_ckpt} "

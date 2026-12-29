@@ -34,8 +34,10 @@ over plan values (argparse last-occurrence-wins).
 
 from __future__ import annotations
 
+import argparse
 import json
 import os
+import sys
 from pathlib import Path
 from typing import Any, Optional
 
@@ -55,15 +57,22 @@ PLAN_ORCHESTRATOR_FIELDS = {
 
 # Fields that map onto kaggle_runner / train_tpu CLI args (used when the runner
 # launches train_tpu directly, not via the orchestrator).
+# Order matters: more specific runner keys (backup_url, max_wall_mins) follow
+# orchestrator aliases (stage1_backup_url, max_wall_minutes) so they win via
+# argparse last-occurrence-wins if both are present in the same plan.
 PLAN_RUNNER_FIELDS = {
     "data_path": "--data-path",
+    "stage1_backup_url": "--backup-url",
     "backup_url": "--backup-url",
+    "max_wall_minutes": "--max-wall-mins",
     "max_wall_mins": "--max-wall-mins",
     "out_dir": "--out-dir",
+    "stage1_max_tokens": "--max-tokens",
 }
 
-# Union for plan_to_cli_args (backward compat).
-_PLAN_CLI_FIELDS = {**PLAN_ORCHESTRATOR_FIELDS, **PLAN_RUNNER_FIELDS}
+# Union for plan_to_cli_args (backward compat: orchestrator flag names win on
+# shared keys such as max_wall_minutes, stage1_backup_url, stage1_max_tokens).
+_PLAN_CLI_FIELDS = {**PLAN_RUNNER_FIELDS, **PLAN_ORCHESTRATOR_FIELDS}
 
 _VALID_MODES = ("ablate-and-pretrain", "pretrain", "smoke-test")
 
@@ -112,15 +121,41 @@ def scalar_args_to_cli(
     return args
 
 
-def plan_to_cli_args(plan: dict[str, Any], *, phase: Optional[str] = None) -> list[str]:
+def plan_to_cli_args(
+    plan: dict[str, Any],
+    *,
+    phase: Optional[str] = None,
+    fields: Optional[dict[str, str]] = None,
+) -> list[str]:
     """Convert a plan dict to CLI args for the runner/orchestrator.
 
     ``phase`` optionally selects ``plan["phase_overrides"][phase]`` whose
     ``extra_args`` are merged on top of the top-level ``extra_args``.
+    ``fields`` selects the scalar field->flag mapping (defaults to
+    ``_PLAN_CLI_FIELDS``; pass ``PLAN_RUNNER_FIELDS`` for direct ``train_tpu``
+    or ``PLAN_ORCHESTRATOR_FIELDS`` for ``ablate_and_pretrain``).
     """
-    args = scalar_args_to_cli(plan)
+    args = scalar_args_to_cli(plan, fields=fields)
     args += extra_args_to_cli(plan, phase=phase)
     return args
+
+
+def extract_explicit_dests(
+    parser: argparse.ArgumentParser, argv: Optional[list[str]]
+) -> set[str]:
+    """Return the set of parser action dests explicitly provided in ``argv``."""
+    raw = list(sys.argv[1:]) if argv is None else list(argv)
+    sentinel = object()
+    saved = [(action, action.default) for action in parser._actions]
+    try:
+        for action, _ in saved:
+            if action.dest != "help":
+                action.default = sentinel
+        ns, _ = parser.parse_known_args(raw)
+        return {k for k, v in vars(ns).items() if v is not sentinel}
+    finally:
+        for action, orig in saved:
+            action.default = orig
 
 
 def extra_args_to_cli(plan: dict[str, Any], *, phase: Optional[str] = None) -> list[str]:
