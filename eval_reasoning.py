@@ -229,15 +229,31 @@ def extract_numeric_answer(text: str) -> Optional[str]:
 
 
 _BOOL_KEYWORD_RE = re.compile(r"\b(true|false)\b", re.IGNORECASE)
-_BOOL_NEGATOR_RE = re.compile(r"(?:\bnot|\bnever|\bno|n't|\bhardly|\bbarely)[\s,;:!?]*$", re.IGNORECASE)
+_CLAUSE_BREAK_RE = re.compile(r"[.!?;,\n\r]")
+_NEGATOR_WORDS = frozenset({
+    "not", "never", "no", "cannot", "cant", "can't", "couldnt", "couldn't",
+    "wont", "won't", "wouldnt", "wouldn't", "isnt", "isn't", "arent", "aren't",
+    "wasnt", "wasn't", "werent", "weren't", "dont", "don't", "doesnt", "doesn't",
+    "didnt", "didn't", "hardly", "barely", "n't",
+})
+_HEDGE_WORDS = frozenset({
+    "always", "necessarily", "sometimes", "usually", "often", "generally",
+    "purely", "entirely", "completely", "totally", "strictly", "technically",
+})
+_NEGATOR_GAP_WORDS = 3  # max words allowed between a negator and the keyword
 
 
 def _extract_bool_polarity(text: str) -> Optional[str]:
-    """Last True/False keyword in `text`, negation-aware (Addendum d).
+    """Last True/False keyword in `text`, clause-bounded and negation-aware (P1-3).
 
-    A final keyword directly governed by a negator ("not true", "isn't false",
-    "never true") is NOT read as the bare keyword: the polarity is flipped, so
-    "the claim is not true" extracts `False` instead of mis-extracting `True`.
+    A final keyword is flipped ONLY when a negator immediately modifies it
+    within the SAME clause ("not true", "isn't true", "is not true",
+    "cannot be true", "never true", "not false"): negation never crosses
+    sentence/clause boundaries, so "No, false." extracts `False`,
+    "Is it false? No, true." extracts `True`, and "No\nTrue" extracts `True`.
+    Double negation cancels ("not not true" -> `True`). Hedged negations
+    ("not always true", "not necessarily true") and "neither true nor false"
+    abstain (None) instead of guessing.
     """
     matches = list(_BOOL_KEYWORD_RE.finditer(text))
     if not matches:
@@ -245,8 +261,27 @@ def _extract_bool_polarity(text: str) -> Optional[str]:
     last = matches[-1]
     keyword = last.group(1).lower()
     prefix = text[: last.start()]
-    if _BOOL_NEGATOR_RE.search(prefix):
-        keyword = "false" if keyword == "true" else "true"
+
+    # "neither true nor false": abstain when the final keyword sits in a
+    # neither/nor construction.
+    clause_start = 0
+    for m in _CLAUSE_BREAK_RE.finditer(prefix):
+        clause_start = m.end()
+    clause = prefix[clause_start:]
+    if re.search(r"\bnor\s*$", clause, re.IGNORECASE) and re.search(
+        r"\bneither\b", prefix, re.IGNORECASE
+    ):
+        return None
+
+    # Same-clause negation analysis on the trailing word window.
+    words = re.findall(r"[a-z']+", clause.lower())
+    window = words[-(1 + _NEGATOR_GAP_WORDS):]
+    negators = [w for w in window if w in _NEGATOR_WORDS]
+    if negators:
+        if any(w in _HEDGE_WORDS for w in window):
+            return None  # hedged negation ("not always true"): abstain
+        if len(negators) % 2 == 1:
+            keyword = "false" if keyword == "true" else "true"
     return keyword.capitalize()
 
 
@@ -532,8 +567,49 @@ def _latex_frac_to_py(s: str) -> str:
         s = s[:idx] + f"(({num})/({den}))" + s[p2:]
 
 
+_SYMPY_MAX_CHARS = 128
+_SYMPY_MAX_SC_EXP = 16
+_SYMPY_MAX_DIGIT_RUN = 64
+_SYMPY_MAX_POWER_EXPONENT_DIGITS = 3
+_SCI_EXP_RE = re.compile(r"[eE]([+-]?)(\d+)")
+_DIGIT_RUN_RE = re.compile(r"\d{" + str(_SYMPY_MAX_DIGIT_RUN + 1) + r",}")
+_POWER_EXPONENT_RE = re.compile(r"(?:\*{2}|\^)\s*\{?\s*([+-]?\d+)")
+_NESTED_POWER_RE = re.compile(r"(?:\*{2}|\^)\s*\{[^{}]*(?:\*{2}|\^)[^{}]*\}")
+
+
+def _sympy_input_safe(s: str) -> bool:
+    """Strict pre-guard before sympy parse_expr (P0-2 DoS/OOM/hang bypass).
+
+    Rejects, BEFORE any parsing/evaluation:
+      - strings longer than _SYMPY_MAX_CHARS,
+      - scientific notation with |exponent| > _SYMPY_MAX_SC_EXP (e.g. 1e999999),
+      - integer/decimal digit runs longer than _SYMPY_MAX_DIGIT_RUN digits,
+      - power operators (`**` / `^`) whose exponent has more than
+        _SYMPY_MAX_POWER_EXPONENT_DIGITS digits (e.g. 10**50000), and
+      - nested exponents (e.g. 9^{9^9}).
+    """
+    if not s or len(s) > _SYMPY_MAX_CHARS:
+        return False
+    for m in _SCI_EXP_RE.finditer(s):
+        digits = m.group(2)
+        if len(digits) > 2 or int(digits) > _SYMPY_MAX_SC_EXP:
+            return False
+    if _DIGIT_RUN_RE.search(s):
+        return False
+    if _NESTED_POWER_RE.search(s):
+        return False
+    for m in _POWER_EXPONENT_RE.finditer(s):
+        if len(m.group(1).lstrip("+-")) > _SYMPY_MAX_POWER_EXPONENT_DIGITS:
+            return False
+    return True
+
+
 def _try_sympy_equal(pred_norm: str, tgt_norm: str) -> Optional[bool]:
     """Optional sympy symbolic equivalence check; returns None if sympy unavailable or unparseable."""
+    # P0-2: hard pre-guard so a degenerate rollout can never reach parse_expr
+    # with a hang/OOM payload (10**50000, 9^{9^9}, 1e-500000, ...).
+    if not _sympy_input_safe(pred_norm) or not _sympy_input_safe(tgt_norm):
+        return None
     try:
         import sympy
         from sympy.parsing.sympy_parser import (
@@ -1773,6 +1849,21 @@ def score_task_outputs(
     return res
 
 
+def _mean_acc_given_extracted(task_results: list[dict[str, Any]]) -> Optional[float]:
+    """Mean acc_given_extracted over tasks that extracted anything (P2-13).
+
+    Tasks with extracted == 0 are EXCLUDED (their 0.0 would drag the mean down
+    for a reason unrelated to answer quality); returns None when no task
+    extracted anything.
+    """
+    aged = [
+        float(r.get("acc_given_extracted", 0.0))
+        for r in task_results
+        if int(r.get("extracted", 0) or 0) > 0
+    ]
+    return (sum(aged) / len(aged)) if aged else None
+
+
 def _canonical_numeric_key(value: Fraction) -> str:
     """Canonical key for an exact rational: 'num:<decimal>' when the decimal
     terminates, else 'frac:<p>/<q>'. Makes \\frac{1}{2}, 0.5 and 1/2 share a key.
@@ -2300,14 +2391,22 @@ def main(argv: Optional[list[str]] = None) -> dict[str, Any]:
                 )
                 print(
                     f"  {task:12s} | n={res['n']:4d} | acc={res['acc']*100:5.2f}% | "
+                    f"acc_given_extracted={res['acc_given_extracted']*100:5.2f}% | "
                     f"extract={res['extract_rate']*100:5.1f}%{sc_tag} | {res['seconds']:.1f}s",
                     flush=True,
                 )
             mean_acc = sum(r["acc"] for r in task_results) / max(1, len(task_results))
-            mean_acc_given_extracted = sum(
-                r.get("acc_given_extracted", 0.0) for r in task_results
-            ) / max(1, len(task_results))
-            print(f"  {'MEAN':12s} | acc={mean_acc*100:5.2f}%", flush=True)
+            mean_acc_given_extracted = _mean_acc_given_extracted(task_results)
+            mean_aged_txt = (
+                f"{mean_acc_given_extracted*100:5.2f}%"
+                if mean_acc_given_extracted is not None
+                else "  None"
+            )
+            print(
+                f"  {'MEAN':12s} | acc={mean_acc*100:5.2f}% | "
+                f"acc_given_extracted={mean_aged_txt}",
+                flush=True,
+            )
             runs.append(
                 {
                     "num_loops": n_loops,
@@ -2416,14 +2515,22 @@ def main(argv: Optional[list[str]] = None) -> dict[str, Any]:
             )
             print(
                 f"  {task:12s} | n={res['n']:4d} | acc={res['acc']*100:5.2f}% | "
+                f"acc_given_extracted={res['acc_given_extracted']*100:5.2f}% | "
                 f"extract={res['extract_rate']*100:5.1f}%{sc_tag} | {res['seconds']:.1f}s",
                 flush=True,
             )
         mean_acc = sum(r["acc"] for r in task_results) / max(1, len(task_results))
-        mean_acc_given_extracted = sum(
-            r.get("acc_given_extracted", 0.0) for r in task_results
-        ) / max(1, len(task_results))
-        print(f"  {'MEAN':12s} | acc={mean_acc*100:5.2f}%", flush=True)
+        mean_acc_given_extracted = _mean_acc_given_extracted(task_results)
+        mean_aged_txt = (
+            f"{mean_acc_given_extracted*100:5.2f}%"
+            if mean_acc_given_extracted is not None
+            else "  None"
+        )
+        print(
+            f"  {'MEAN':12s} | acc={mean_acc*100:5.2f}% | "
+            f"acc_given_extracted={mean_aged_txt}",
+            flush=True,
+        )
         summary = {
             "mode": "hf_model",
             "hf_model": args.hf_model,

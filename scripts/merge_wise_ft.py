@@ -690,21 +690,26 @@ def extract_eval_metric(summary: dict[str, Any]) -> tuple[Optional[str], Optiona
 
 
 def extract_loop_accs(summary: dict[str, Any]) -> dict[int, float]:
-    """Map num_loops -> mean acc from multi-loop eval summary JSONs (P1-4).
+    """Map num_loops -> mean acc from multi-loop eval summary JSONs (P1-4, P2-9).
 
     Supports:
       - eval_reasoning.py --num-loops 4,6,8 output: runs[*].num_loops / mean_acc.
       - eval_mc.py --loop-ensemble 4,6,8 output: tasks[*].ensemble.per_loop[*]
-        (num_loops / acc), averaged over tasks.
-    Returns {} when no multi-loop results are present (single-loop summaries).
+        (num_loops / acc_norm with acc fallback), averaged over tasks.
+    Bool values are rejected (bool is an int subclass). Non-finite accs are
+    skipped, so a NaN/Inf loop result is indistinguishable from a missing one
+    (the eval gate treats both as failures when the baseline has multi-loop
+    results). Returns {} when no multi-loop results are present.
     """
     per_loop: dict[int, list[float]] = {}
     if not isinstance(summary, dict):
         return {}
 
     def _add(nl: Any, acc: Any) -> None:
+        if isinstance(nl, bool) or isinstance(acc, bool):
+            return
         if isinstance(nl, (int, float)) and isinstance(acc, (int, float)):
-            if math.isfinite(float(acc)) and int(nl) >= 1:
+            if math.isfinite(float(acc)) and math.isfinite(float(nl)) and int(nl) >= 1:
                 per_loop.setdefault(int(nl), []).append(float(acc))
 
     runs = summary.get("runs")
@@ -723,8 +728,18 @@ def extract_loop_accs(summary: dict[str, Any]) -> dict[int, float]:
             per = ens.get("per_loop")
             if isinstance(per, list):
                 for pl in per:
-                    if isinstance(pl, dict):
-                        _add(pl.get("num_loops"), pl.get("acc"))
+                    if not isinstance(pl, dict):
+                        continue
+                    # P2-9: prefer acc_norm (matches the eval_mc headline
+                    # metric), fall back to acc.
+                    acc_val = pl.get("acc_norm")
+                    if (
+                        isinstance(acc_val, bool)
+                        or not isinstance(acc_val, (int, float))
+                        or not math.isfinite(float(acc_val))
+                    ):
+                        acc_val = pl.get("acc")
+                    _add(pl.get("num_loops"), acc_val)
     return {k: sum(v) / len(v) for k, v in per_loop.items() if v}
 
 
@@ -734,7 +749,7 @@ def eval_gate_decision(
     *,
     tol: float = 0.0,
     loop_tol: Optional[float] = None,
-    loop_pair: tuple[int, int] = (4, 8),
+    loop_pair: Optional[tuple[int, int]] = None,
 ) -> dict[str, Any]:
     """Decide whether a merged candidate eval matches the unmerged baseline.
 
@@ -742,11 +757,15 @@ def eval_gate_decision(
     candidate >= baseline - tol. Any missing/unparseable metric REJECTS (safe
     default: fall back to the unmerged checkpoint).
 
-    P1-4: when multi-loop results (r=4 and r=8) exist in BOTH summaries, also log
-    and check r=8 monotonicity: the candidate's r=8 acc must not regress vs the
-    baseline's r=8 acc (non-regression vs baseline) and must not drop below its
-    own r=4 acc, each within `loop_tol` (default: `tol`). Single-loop summaries
-    skip the check entirely.
+    P1-4/P1-6 loop monotonicity: when the BASELINE has multi-loop results
+    (>= 2 distinct loop counts), the r_lo -> r_hi pair is auto-detected as
+    (min, max) of the baseline loop counts (or taken from an explicit
+    `loop_pair`), and the candidate MUST have finite results for both: a
+    missing or non-finite candidate loop result FAILS the gate
+    (never silently skips the check). When both sides have the pair, the
+    candidate's r_hi acc must not regress vs the baseline's r_hi acc and must
+    not drop below its own r_lo acc, each within `loop_tol` (default: `tol`).
+    Single-loop baselines skip the check entirely (legacy behavior).
     """
     cand_name, cand_val = extract_eval_metric(candidate)
     base_name, base_val = extract_eval_metric(baseline)
@@ -770,26 +789,53 @@ def eval_gate_decision(
     decision["reason"] = "ok" if promote else "below_baseline"
     decision["delta"] = round(cand_val - base_val, 6)
 
-    # P1-4: r=4 -> r=8 monotonicity check when multi-loop results exist in both.
+    # P1-6: loop monotonicity check. Trigger: baseline has multi-loop results
+    # (or an explicit loop_pair was requested).
     eff_loop_tol = float(tol) if loop_tol is None else float(loop_tol)
-    lo_r, hi_r = int(loop_pair[0]), int(loop_pair[1])
     cand_loops = extract_loop_accs(candidate)
     base_loops = extract_loop_accs(baseline)
-    if lo_r in cand_loops and hi_r in cand_loops and lo_r in base_loops and hi_r in base_loops:
+    pair: Optional[tuple[int, int]] = None
+    if loop_pair is not None and len(loop_pair) == 2:
+        pair = (int(loop_pair[0]), int(loop_pair[1]))
+    elif len(base_loops) >= 2:
+        keys = sorted(base_loops)
+        pair = (keys[0], keys[-1])
+    if pair is not None:
+        lo_r, hi_r = pair
         loop_check: dict[str, Any] = {
             "r_lo": lo_r,
             "r_hi": hi_r,
             "loop_tol": eff_loop_tol,
-            "candidate_r_lo": cand_loops[lo_r],
-            "candidate_r_hi": cand_loops[hi_r],
-            "baseline_r_lo": base_loops[lo_r],
-            "baseline_r_hi": base_loops[hi_r],
-            "candidate_r_hi_minus_r_lo": round(cand_loops[hi_r] - cand_loops[lo_r], 6),
-            "baseline_r_hi_minus_r_lo": round(base_loops[hi_r] - base_loops[lo_r], 6),
-            "candidate_r_hi_minus_baseline_r_hi": round(
-                cand_loops[hi_r] - base_loops[hi_r], 6
-            ),
+            "baseline_loops": sorted(base_loops),
+            "candidate_loops": sorted(cand_loops),
         }
+        missing = [
+            side
+            for side, loops in (("baseline", base_loops), ("candidate", cand_loops))
+            if lo_r not in loops or hi_r not in loops
+        ]
+        if missing:
+            # P1-6: missing (or non-finite, filtered by extract_loop_accs) loop
+            # results on either side MUST fail the gate, never silently skip.
+            loop_check["ok"] = False
+            loop_check["missing"] = missing
+            decision["loop_check"] = loop_check
+            decision["promote"] = False
+            decision["reason"] = "loop_metric_missing:" + "+".join(missing)
+            return decision
+        loop_check.update(
+            {
+                "candidate_r_lo": cand_loops[lo_r],
+                "candidate_r_hi": cand_loops[hi_r],
+                "baseline_r_lo": base_loops[lo_r],
+                "baseline_r_hi": base_loops[hi_r],
+                "candidate_r_hi_minus_r_lo": round(cand_loops[hi_r] - cand_loops[lo_r], 6),
+                "baseline_r_hi_minus_r_lo": round(base_loops[hi_r] - base_loops[lo_r], 6),
+                "candidate_r_hi_minus_baseline_r_hi": round(
+                    cand_loops[hi_r] - base_loops[hi_r], 6
+                ),
+            }
+        )
         mono_ok = bool(cand_loops[hi_r] >= cand_loops[lo_r] - eff_loop_tol)
         nonreg_ok = bool(cand_loops[hi_r] >= base_loops[hi_r] - eff_loop_tol)
         loop_check["monotonic_ok"] = mono_ok
@@ -887,10 +933,21 @@ def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
         type=float,
         default=None,
         help=(
-            "Tolerance for the r=4->r=8 monotonicity check in --eval-gate when "
-            "multi-loop results exist in both eval JSONs (default: same as --eval-tol). "
-            "The candidate's r=8 acc must not regress vs the baseline's r=8 acc and "
-            "must not drop below its own r=4 acc beyond this tolerance."
+            "Tolerance for the loop monotonicity check in --eval-gate when "
+            "multi-loop results exist (default: same as --eval-tol). The "
+            "candidate's r_hi acc must not regress vs the baseline's r_hi acc "
+            "and must not drop below its own r_lo acc beyond this tolerance."
+        ),
+    )
+    p.add_argument(
+        "--eval-loop-pair",
+        type=str,
+        default="",
+        help=(
+            "Explicit 'LO,HI' loop pair for the --eval-gate monotonicity check "
+            "(e.g. '4,8' or '2,4'). Default: auto-detect (min, max) from the "
+            "baseline's multi-loop results. When the baseline has multi-loop "
+            "results, a missing/non-finite candidate loop result REJECTS."
         ),
     )
     return p.parse_args(argv)
@@ -903,12 +960,29 @@ def main(argv: Optional[list[str]] = None) -> int:
         if not args.candidate_eval_json or not args.baseline_eval_json:
             print("error: --eval-gate requires --candidate-eval-json and --baseline-eval-json", file=sys.stderr)
             return 2
+        loop_pair: Optional[tuple[int, int]] = None
+        if args.eval_loop_pair.strip():
+            parts = [p.strip() for p in args.eval_loop_pair.split(",") if p.strip()]
+            if len(parts) != 2:
+                print(
+                    f"error: --eval-loop-pair must be 'LO,HI', got {args.eval_loop_pair!r}",
+                    file=sys.stderr,
+                )
+                return 2
+            try:
+                loop_pair = (int(parts[0]), int(parts[1]))
+            except ValueError:
+                print(
+                    f"error: --eval-loop-pair must be integers, got {args.eval_loop_pair!r}",
+                    file=sys.stderr,
+                )
+                return 2
         with open(args.candidate_eval_json, "r", encoding="utf-8") as f:
             cand = json.load(f)
         with open(args.baseline_eval_json, "r", encoding="utf-8") as f:
             base = json.load(f)
         decision = eval_gate_decision(
-            cand, base, tol=args.eval_tol, loop_tol=args.eval_loop_tol
+            cand, base, tol=args.eval_tol, loop_tol=args.eval_loop_tol, loop_pair=loop_pair
         )
         print(json.dumps(decision, indent=2), flush=True)
         loop_tag = ""

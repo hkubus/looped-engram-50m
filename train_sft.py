@@ -212,16 +212,22 @@ def _truncate_sft_conversation(
 ) -> tuple[list[int], list[bool]]:
     """Truncate one over-long conversation to <= chunk_len tokens on TURN boundaries.
 
-    P1-9: the old splice cut at the first supervised token, which dropped the
-    assistant header (`<|im_start|>assistant\n`) and could start the kept tail
-    mid-turn, splicing supervised tokens onto the wrong predecessor. Now:
+    P1-9/P0-1: the splice must never drop the assistant header and never splice
+    supervised tokens onto an unrelated earlier turn. Rules:
       - every kept segment starts at a turn boundary (an `<|im_start|>` token or
-        the conversation start), so an assistant header is never dropped and no
-        kept segment begins mid-turn;
-      - whole turns are kept whenever they fit (leading context turns plus the
-        supervised suffix turns);
-      - a single oversized turn is truncated as its full header plus a trailing
-        window of its own content (the window directly follows the header).
+        the conversation start);
+      - leading context is retained CONTIGUOUSLY BACKWARDS from the turn
+        immediately preceding the first supervised turn (t0 - 1), so the
+        supervised answer always keeps its own question turn whenever any
+        earlier context is kept (never old_user without new_user);
+      - the opening turn 0 (system prompt) is kept only alongside that
+        contiguous context and only when it fits in the remaining budget;
+      - if the immediate predecessor turn t0 - 1 does not fit alongside the
+        supervised turn, NO earlier context is kept (the record is truncated
+        cleanly instead of splicing onto an unrelated turn);
+      - a single oversized supervised turn is truncated as its full header plus
+        a trailing window of its own content, accompanied only by the immediate
+        predecessor turn when that fits.
 
     Returns (ids, mask); empty lists when no supervised target survives.
     """
@@ -246,49 +252,76 @@ def _truncate_sft_conversation(
     header_len = first_sup - seg_start  # header tokens ahead of the first supervised token
     suffix_len = len(ids) - seg_start
 
-    def _prepend_leading_turns(
-        cur_ids: list[int], cur_mask: list[bool], used: int
-    ) -> tuple[list[int], list[bool]]:
-        budget = chunk_len - used
-        keep = 0
-        for i in range(t0):
-            turn_len = bounds[i + 1] - bounds[i]
-            if keep + turn_len <= budget:
-                keep += turn_len
-            else:
-                break
-        if keep:
-            return list(ids[:keep]) + cur_ids, list(mask[:keep]) + cur_mask
-        return cur_ids, cur_mask
+    def _turn_len(i: int) -> int:
+        return bounds[i + 1] - bounds[i]
+
+    def _context_segments(budget: int) -> list[tuple[int, int]]:
+        """Leading-context token segments: contiguous backward run ending at
+        t0 - 1, plus the opening turn 0 when it fits alongside that run.
+
+        P0-1: the run always ends at t0 - 1, and turn 0 is added only when the
+        run is non-empty, so an earlier user turn is never kept without the
+        supervised turn's own question turn.
+        """
+        if t0 == 0 or budget <= 0:
+            return []
+        remaining = budget
+        j = t0 - 1
+        while j >= 0 and _turn_len(j) <= remaining:
+            remaining -= _turn_len(j)
+            j -= 1
+        run_start = j + 1
+        if run_start > t0 - 1:
+            # Even the immediate predecessor does not fit: keep NO context
+            # rather than splicing onto an unrelated earlier turn.
+            return []
+        segs = [(bounds[run_start], bounds[t0])]
+        if run_start > 0 and _turn_len(0) <= remaining:
+            segs.insert(0, (0, bounds[1]))
+        return segs
+
+    def _build(core_start: int, core_end: int, context_budget: int) -> tuple[list[int], list[bool]]:
+        new_ids: list[int] = []
+        new_mask: list[bool] = []
+        for s, e in _context_segments(context_budget):
+            new_ids.extend(ids[s:e])
+            new_mask.extend(mask[s:e])
+        new_ids.extend(ids[core_start:core_end])
+        new_mask.extend(mask[core_start:core_end])
+        return new_ids, new_mask
 
     if suffix_len <= chunk_len:
-        # The whole supervised suffix fits: prepend as many whole leading turns as fit.
-        new_ids, new_mask = _prepend_leading_turns(
-            list(ids[seg_start:]), list(mask[seg_start:]), suffix_len
-        )
+        # The whole supervised suffix fits: prepend contiguous backward context.
+        new_ids, new_mask = _build(seg_start, len(ids), chunk_len - suffix_len)
     else:
         # Suffix too long: keep whole turns from t0 while they fit ...
         acc = 0
         k = t0
-        while k < len(bounds) - 1 and acc + (bounds[k + 1] - bounds[k]) <= chunk_len:
-            acc += bounds[k + 1] - bounds[k]
+        while k < len(bounds) - 1 and acc + _turn_len(k) <= chunk_len:
+            acc += _turn_len(k)
             k += 1
         if k > t0:
-            new_ids, new_mask = _prepend_leading_turns(
-                list(ids[bounds[t0]:bounds[k]]), list(mask[bounds[t0]:bounds[k]]), acc
-            )
+            new_ids, new_mask = _build(bounds[t0], bounds[k], chunk_len - acc)
         elif header_len < chunk_len:
-            # Single oversized turn: keep its full header plus a trailing window of
-            # its own content ending at the last supervised token.
+            # Single oversized supervised turn: truncate it cleanly (full header
+            # plus a trailing window of its own content ending at the last
+            # supervised token). Only the IMMEDIATE predecessor turn may
+            # accompany it, and only when it fits alongside the truncated turn.
             keep_tail = chunk_len - header_len
             turn_end = bounds[t0 + 1]
             end = min(turn_end, max(last_sup + 1, seg_start + header_len + keep_tail))
             start = max(seg_start + header_len, end - keep_tail)
-            new_ids = list(ids[seg_start:first_sup]) + list(ids[start:end])
-            new_mask = list(mask[seg_start:first_sup]) + list(mask[start:end])
+            core_ids = list(ids[seg_start:first_sup]) + list(ids[start:end])
+            core_mask = list(mask[seg_start:first_sup]) + list(mask[start:end])
+            new_ids, new_mask = [], []
+            if t0 > 0 and _turn_len(t0 - 1) <= chunk_len - len(core_ids):
+                new_ids.extend(ids[bounds[t0 - 1]:bounds[t0]])
+                new_mask.extend(mask[bounds[t0 - 1]:bounds[t0]])
+            new_ids.extend(core_ids)
+            new_mask.extend(core_mask)
         else:
-            # Pathological header (>= chunk_len): last-resort window ending at the
-            # last supervised token so a supervised target survives when possible.
+            # Pathological header (>= chunk_len): last-resort window ending at
+            # the last supervised token, with no context prefix.
             end = min(len(ids), max(last_sup + 1, chunk_len))
             start = max(0, end - chunk_len)
             new_ids = list(ids[start:end])
@@ -401,6 +434,7 @@ def iter_padded_sft_sequences(
     seq_len: int,
     pad_id: int = QWEN_EOT_TOKEN_ID,
     im_start_id: int = QWEN_IM_START_TOKEN_ID,
+    real_lens: Optional[list] = None,
 ) -> Iterator[tuple[torch.Tensor, torch.Tensor]]:
     """Yield ONE right-padded block per conversation (no cross-document packing).
 
@@ -409,6 +443,10 @@ def iter_padded_sft_sequences(
     conversations (packed blocks have no document masking in model.py). Over-long
     conversations are truncated with the same turn-boundary rules as
     `pack_sft_sequences`; conversations with no supervised target are skipped.
+
+    P1-4: when `real_lens` is given, the post-truncation REAL (non-pad) token
+    count of every yielded block is appended to it, so callers can account
+    --max-tokens in real tokens instead of counting right-padding.
     """
     chunk_len = seq_len + 1
     fill_id = int(pad_id)
@@ -434,6 +472,7 @@ def iter_padded_sft_sequences(
                 )
             continue
         skipped_since_yield = 0
+        real_len = len(ids)
         if len(ids) < chunk_len:
             pad_n = chunk_len - len(ids)
             ids = list(ids) + [fill_id] * pad_n
@@ -446,6 +485,8 @@ def iter_padded_sft_sequences(
             [tok if keep else -100 for tok, keep in zip(ids[1:], mask[1:])],
             dtype=torch.long,
         )
+        if real_lens is not None:
+            real_lens.append(real_len)
         yield x, y
 
 
@@ -564,7 +605,7 @@ class PackedSFTStream:
         pin_memory: bool = False,
         prefetch_batches: int = 0,
         assistant_only: bool = True,
-        pack: bool = True,
+        pack: bool = False,
     ) -> None:
         self.tokenizer = tokenizer
         self.seq_len = int(seq_len)
@@ -577,10 +618,13 @@ class PackedSFTStream:
         self.pin_memory = bool(pin_memory)
         self.prefetch_batches = max(0, int(prefetch_batches))
         self.assistant_only = bool(assistant_only)
-        # pack=True packs multiple documents per block (cross-document attention
-        # contamination: model.py has no document masking); pack=False yields one
-        # padded block per conversation (the --no-pack default).
+        # P2-12: default aligns with the CLI (--no-pack). pack=True packs multiple
+        # documents per block (cross-document attention contamination: model.py has
+        # no document masking); pack=False yields one padded block per conversation.
         self.pack = bool(pack)
+        # P1-4: exact REAL (non-pad) tokens pulled so far (no-pack mode only).
+        self.real_tokens_yielded = 0
+        self._real_lens: list = []
         pad_id = getattr(tokenizer, "pad_token_id", None)
         if pad_id is None:
             pad_id = QWEN_EOT_TOKEN_ID
@@ -597,6 +641,8 @@ class PackedSFTStream:
             "batches_yielded": 0,
             "seed": self.seed,
             "epoch": 0,
+            "pack": self.pack,
+            "real_tokens_yielded": 0,
         }
         self._lock = threading.Lock()
         self._prefetch_q: Optional[queue.Queue] = None
@@ -638,23 +684,31 @@ class PackedSFTStream:
                 im_start_id=self._im_start_id,
             )
         else:
+            self._real_lens = []
             self._pack_iter = iter_padded_sft_sequences(
                 _encoded_iter(),
                 seq_len=self.seq_len,
                 pad_id=self.pad_id,
                 im_start_id=self._im_start_id,
+                real_lens=self._real_lens,
             )
 
     def _next_packed_item_unlocked(self) -> tuple[torch.Tensor, torch.Tensor]:
         try:
-            return next(self._pack_iter)
+            item = next(self._pack_iter)
         except StopIteration:
             self.epoch += 1
             self._reset_iter()
             try:
-                return next(self._pack_iter)
+                item = next(self._pack_iter)
             except StopIteration as err:
                 raise ValueError("SFT stream yielded zero packed sequences") from err
+        if not self.pack:
+            # P1-4: consume the real (non-pad) length the generator recorded for
+            # this exact item (producer/consumer are balanced under the lock).
+            real = self._real_lens.pop(0) if self._real_lens else self.seq_len + 1
+            self.real_tokens_yielded += int(real)
+        return item
 
     def _produce_batch_unlocked(self) -> tuple[tuple[torch.Tensor, torch.Tensor], dict[str, Any]]:
         xs: list[torch.Tensor] = []
@@ -669,6 +723,8 @@ class PackedSFTStream:
                 "batches_yielded": self.batches_yielded,
                 "seed": self.seed,
                 "epoch": self.epoch,
+                "pack": self.pack,
+                "real_tokens_yielded": self.real_tokens_yielded,
             }
         bx = torch.stack(xs, dim=0)
         by = torch.stack(ys, dim=0)
@@ -763,6 +819,14 @@ class PackedSFTStream:
     def load_state_dict(self, state: dict[str, Any]) -> None:
         was_prefetching = self._prefetch_thread is not None
         self._stop_prefetch()
+        # P2-12: resuming with a different packing mode than the snapshot is
+        # invalid (the batch layout differs); fail loudly instead of silently
+        # resuming on a different data order.
+        if "pack" in state and bool(state["pack"]) != self.pack:
+            raise ValueError(
+                f"resume data_state pack={state['pack']} does not match stream pack={self.pack}; "
+                f"resume with the same --pack/--no-pack mode as the checkpoint"
+            )
         target_batches = int(state.get("batches_yielded", 0))
         with self._lock:
             if "seed" in state:
@@ -775,10 +839,17 @@ class PackedSFTStream:
                 for _ in range(self.batch_size):
                     self._next_packed_item_unlocked()
                 self.batches_yielded += 1
+            # P1-4: restore the exact real-token counter from the snapshot (the
+            # fast-forward above re-counted the skipped batches; the snapshot
+            # value is authoritative for consumed tokens).
+            if "real_tokens_yielded" in state:
+                self.real_tokens_yielded = int(state["real_tokens_yielded"])
             self._last_consumed_state = {
                 "batches_yielded": self.batches_yielded,
                 "seed": self.seed,
                 "epoch": self.epoch,
+                "pack": self.pack,
+                "real_tokens_yielded": self.real_tokens_yielded,
             }
         if was_prefetching:
             self._start_prefetch()
@@ -1550,11 +1621,48 @@ def train_sft(
                 torch.cuda.set_rng_state_all(rng_state["cuda"])
 
     tokens_per_step = args.batch_size * args.grad_accum * args.seq_len
+    pack_mode = bool(getattr(args, "pack", False))
+    # P1-4: real-token accounting base (resume offset) for no-pack mode. Capture
+    # BEFORE the probe pulls below so the probed batches count toward step 1.
+    real_counter_start = stream.real_tokens_yielded
+    real_base = (tokens_seen - real_counter_start) if not pack_mode else 0
+    real_at_last_log = stream.real_tokens_yielded
+    # P1-4: with --no-pack, right-padding must not count against --max-tokens.
+    # Probe one step of micro-batches up front to measure the real/padded token
+    # ratio, size the schedule from REAL tokens, and reuse the probed batches as
+    # the first step's micro-batches (no data is skipped or double-counted).
+    pre_pulled: list = []
+    real_ratio = 1.0
+    budget_from_real_tokens = (not pack_mode) and args.max_steps <= 0 and args.max_tokens > 0
+    if budget_from_real_tokens:
+        real_before = stream.real_tokens_yielded
+        for _ in range(args.grad_accum):
+            pre_pulled.append(prefetcher.next_batch())
+        real_probe = stream.real_tokens_yielded - real_before
+        padded_probe = sum(int(x.numel()) for x, _ in pre_pulled)
+        if padded_probe > 0:
+            real_ratio = real_probe / float(padded_probe)
+        print(
+            f"[sft] no-pack real-token probe: {real_probe}/{padded_probe} "
+            f"(ratio={real_ratio:.3f}) over one probed step",
+            flush=True,
+        )
+    budget_tokens_per_step = (
+        tokens_per_step
+        if pack_mode
+        else max(1, int(round(tokens_per_step * real_ratio)))
+    )
     total_steps = (
         args.max_steps
         if args.max_steps > 0
-        else max(1, args.max_tokens // tokens_per_step)
+        else max(1, args.max_tokens // budget_tokens_per_step)
     )
+    # P1-4: in no-pack budget mode the loop may extend past the scheduled steps
+    # (LR clamps at its final value) until the REAL token budget is delivered,
+    # capped at 2x the scheduled steps as a runaway guard.
+    hard_cap_steps = total_steps
+    if budget_from_real_tokens:
+        hard_cap_steps = total_steps + max(1, total_steps)
     warmup_steps = int(total_steps * args.warmup_frac)
     decay_steps = int(total_steps * args.decay_frac)
     metrics_path = out_dir / "metrics_sft.jsonl"
@@ -1563,7 +1671,8 @@ def train_sft(
         f"[sft] variant={cfg.variant} steps={start_step}->{total_steps} "
         f"seq_len={args.seq_len} loops={loop_min}..{loop_max} "
         f"max_trained_loops={cfg.max_trained_loops} ce_backend={args.ce_backend} "
-        f"ckpt={ckpt_mode} device={device}",
+        f"ckpt={ckpt_mode} device={device} pack={pack_mode} "
+        f"budget_tok_per_step={budget_tokens_per_step}",
         flush=True,
     )
 
@@ -1584,7 +1693,19 @@ def train_sft(
         keep_decay_ckpts = bool(getattr(args, "keep_decay_ckpts", False))
         decay_start_step = max(1, total_steps - decay_steps) if args.lr_schedule == "wsd" else total_steps + 1
 
-        for step in range(start_step + 1, total_steps + 1):
+        for step in range(start_step + 1, hard_cap_steps + 1):
+            # P1-4: in no-pack budget mode, stop extending once the REAL token
+            # budget is delivered (scheduled steps always run in full).
+            if budget_from_real_tokens and step > total_steps:
+                if tokens_seen >= args.max_tokens:
+                    break
+                if step == total_steps + 1:
+                    print(
+                        f"[sft] real-token budget not yet delivered "
+                        f"({tokens_seen}/{args.max_tokens}); extending past the "
+                        f"scheduled {total_steps} steps (LR clamped at schedule end)",
+                        flush=True,
+                    )
             lr_mult = get_lr_multiplier(
                 args.lr_schedule,
                 step - 1,
@@ -1608,7 +1729,12 @@ def train_sft(
 
             # Prefetch all grad_accum micro-batches for this step so we can compute exact
             # token-level loss normalization across variable-length assistant responses.
-            micro_batches = [prefetcher.next_batch() for _ in range(args.grad_accum)]
+            # P1-4: the probed batches are reused as the first step's micro-batches.
+            micro_batches = []
+            while pre_pulled and len(micro_batches) < args.grad_accum:
+                micro_batches.append(pre_pulled.pop(0))
+            while len(micro_batches) < args.grad_accum:
+                micro_batches.append(prefetcher.next_batch())
             micro_valid_counts = [
                 (y_mb != -100).sum().to(torch.float32) for _, y_mb in micro_batches
             ]
@@ -1693,10 +1819,20 @@ def train_sft(
             else:
                 optimizer.zero_grad(set_to_none=True)
 
-            tokens_seen += tokens_per_step
-            tokens_since_log += tokens_per_step
+            if pack_mode:
+                tokens_seen += tokens_per_step
+                tokens_since_log += tokens_per_step
+            else:
+                # P1-4: count REAL (non-pad) tokens pulled by the stream.
+                tokens_seen = real_base + stream.real_tokens_yielded
+                tokens_since_log = stream.real_tokens_yielded - real_at_last_log
 
-            if step % args.log_every == 0 or step == start_step + 1 or step == total_steps:
+            if (
+                step % args.log_every == 0
+                or step == start_step + 1
+                or step == total_steps
+                or step == hard_cap_steps
+            ):
                 loss_val = float(accum_loss.item())
                 loss_history.append(loss_val)
                 dt = max(1e-6, time.perf_counter() - t_log)
@@ -1710,8 +1846,13 @@ def train_sft(
                     "lr": cur_lr,
                     "tok_s": round(tok_s, 1),
                 }
+                if not pack_mode:
+                    # P1-4: log the real-token accounting explicitly.
+                    rec["real_tokens_seen"] = tokens_seen
+                    rec["token_accounting"] = "real_non_pad"
                 print(
-                    f"[sft] step {step:6d}/{total_steps} | tok {tokens_seen:10,d} | "
+                    f"[sft] step {step:6d}/{total_steps} | tok {tokens_seen:10,d}"
+                    f"{' real' if not pack_mode else ''} | "
                     f"loss {loss_val:.4f} | lr {cur_lr:.2e} | {tok_s:,.0f} tok/s",
                     flush=True,
                 )
@@ -1719,6 +1860,8 @@ def train_sft(
                     f.write(json.dumps(rec) + "\n")
                 t_log = time.perf_counter()
                 tokens_since_log = 0
+                if not pack_mode:
+                    real_at_last_log = stream.real_tokens_yielded
 
             if args.save_every > 0 and step % args.save_every == 0:
                 step_ckpt = out_dir / f"ckpt_step_{step}.pt"

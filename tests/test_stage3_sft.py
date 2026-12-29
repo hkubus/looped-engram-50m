@@ -413,9 +413,10 @@ def test_stage3a_to_3b_handoff(tmp_path: Path):
         ]},
     ])
 
-    # Stage 3a.
+    # Stage 3a. (--pack: this test asserts the PADDED tokens_per_step accounting,
+    # which is the pack=True behavior; the default --no-pack counts real tokens.)
     out_a = tmp_path / "stage3a"
-    args_a = train_sft.parse_args(_sft_args(data_a, out_a, ["--preset", "stage3a"]))
+    args_a = train_sft.parse_args(_sft_args(data_a, out_a, ["--preset", "stage3a", "--pack"]))
     res_a = train_sft.train_sft(args_a, tokenizer=tok, model_overrides=_tiny_v4_overrides())
     ckpt_a = torch.load(res_a["final_checkpoint"], map_location="cpu", weights_only=False)
     assert ckpt_a.get("stage") == "stage3a"
@@ -424,7 +425,7 @@ def test_stage3a_to_3b_handoff(tmp_path: Path):
     # from the checkpoint, exactly like the real handoff).
     out_b = tmp_path / "stage3b"
     args_b = train_sft.parse_args(_sft_args(data_b, out_b, [
-        "--preset", "stage3b", "--ckpt", res_a["final_checkpoint"],
+        "--preset", "stage3b", "--ckpt", res_a["final_checkpoint"], "--pack",
     ]))
     assert args_b.ckpt == res_a["final_checkpoint"]
     res_b = train_sft.train_sft(args_b, tokenizer=tok)
@@ -446,7 +447,7 @@ def test_stage3a_to_3b_handoff(tmp_path: Path):
     # to 3a's final weights (proves the handoff loaded them, not random init).
     out_b0 = tmp_path / "stage3b_lr0"
     args_b0 = train_sft.parse_args(_sft_args(data_b, out_b0, [
-        "--ckpt", res_a["final_checkpoint"], "--lr", "0.0", "--max-steps", "1",
+        "--ckpt", res_a["final_checkpoint"], "--lr", "0.0", "--max-steps", "1", "--pack",
     ]))
     res_b0 = train_sft.train_sft(args_b0, tokenizer=tok)
     ckpt_b0 = torch.load(res_b0["final_checkpoint"], map_location="cpu", weights_only=False)

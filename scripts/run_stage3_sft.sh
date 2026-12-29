@@ -93,17 +93,21 @@ RFT_EXTRA_ARGS="${RFT_EXTRA_ARGS:-}"      # extra args for generate_rft_rollouts
 ENABLE_WISE_FT="${ENABLE_WISE_FT:-0}"
 WISE_FT_ALPHA="${WISE_FT_ALPHA:-0.3}"
 WISE_FT_ENGRAM_ALPHA="${WISE_FT_ENGRAM_ALPHA:-}"        # empty = keep engram from ft (default below)
-WISE_FT_KEEP_ENGRAM_FROM="${WISE_FT_KEEP_ENGRAM_FROM:-}" # base|ft|N; defaults to "ft" when WISE_FT_ENGRAM_ALPHA is empty
 WISE_FT_MIN_ENGRAM_RETENTION="${WISE_FT_MIN_ENGRAM_RETENTION:-0.80}"
 WISE_FT_EVAL_TOL="${WISE_FT_EVAL_TOL:-0.0}"
 WISE_FT_EVAL_LOOP_TOL="${WISE_FT_EVAL_LOOP_TOL:-}"      # empty = same as WISE_FT_EVAL_TOL
-# P1-4: when no explicit engram alpha is configured, default to keeping the
-# Engram tables verbatim from the fine-tuned checkpoint (--keep-engram-from ft).
-# Blindly averaging them at WISE_FT_ALPHA (0.3) can fail the exclusive-fact
-# retention gate; an explicit WISE_FT_ENGRAM_ALPHA or WISE_FT_KEEP_ENGRAM_FROM
-# always wins.
-if [[ -z "$WISE_FT_ENGRAM_ALPHA" ]]; then
-  WISE_FT_KEEP_ENGRAM_FROM="${WISE_FT_KEEP_ENGRAM_FROM:-ft}"
+# P1-4/P1-8: keep-engram default with explicit opt-out. UNSET
+# WISE_FT_KEEP_ENGRAM_FROM defaults to "ft" when no engram alpha is configured
+# (blind averaging at WISE_FT_ALPHA can fail the retention gate); an explicitly
+# EMPTY value or "none" opts out of --keep-engram-from entirely.
+if [[ -z "${WISE_FT_KEEP_ENGRAM_FROM+x}" ]]; then
+  WISE_FT_KEEP_ENGRAM_FROM=""
+  if [[ -z "$WISE_FT_ENGRAM_ALPHA" ]]; then
+    WISE_FT_KEEP_ENGRAM_FROM="ft"
+  fi
+fi
+if [[ "$WISE_FT_KEEP_ENGRAM_FROM" == "none" ]]; then
+  WISE_FT_KEEP_ENGRAM_FROM=""
 fi
 # ----------------------------------------------------------------------------------
 

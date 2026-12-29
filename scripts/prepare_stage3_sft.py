@@ -222,45 +222,71 @@ def _think_tags_balanced(text: str) -> bool:
 
 
 def format_think_response(think_text: str, final_answer: str) -> str:
-    # P2-1: never double-wrap — strip residual <think>/</think> tags from the
-    # inner text so "<think><think>" cannot be produced even when the source
-    # trace carried unbalanced/nested tags.
+    # P2-1/P2-10: never double-wrap — strip residual <think>/</think> tags from
+    # the inner text so "<think><think>" cannot be produced even when the source
+    # trace carried unbalanced/nested tags. An empty trace (after stripping)
+    # is rejected outright instead of emitting an empty <think></think> block.
     inner = _THINK_TAG_STRIP_RE.sub(" ", think_text or "").strip()
+    if not inner:
+        raise ValueError("format_think_response: empty think trace after tag stripping")
     return f"<think>\n{inner}\n</think>\n{final_answer.strip()}"
 
 
 def _last_number(text: str) -> Optional[str]:
-    """Return the last CLEAN plain number in `text`, or None (P1-5).
+    """Return the last CLEAN plain number in `text`, or None (P1-5, gate P1-5).
 
-    Fraction/LaTeX strings ("1/2", "\\frac{1}{2}", "\\boxed{5}") must NOT yield
-    their denominator/numerator: a match glued to '/', '\\', '{', '}' or to a
-    word character is rejected, and the scan continues to earlier matches.
+    Only the LAST number match is considered: if it is not a clean plain
+    number the function returns None (never falls back to an earlier number in
+    the sentence, so "We have 3 apples, so each gets 1/2" returns None, not 3).
+    Rejected as not-clean:
+      - fraction/LaTeX/exponent glue: the nearest non-space character before or
+        after the match is one of / \\ { } ^ * (catches "1/2", "1 / 2", "2+1/2",
+        "\\frac{1}{2}", "\\boxed{5}", "2^3", "10**5"),
+      - word-glued matches ("abc123", "5th"),
+      - digit runs longer than 64 digits (avoids the Python 4300-digit int
+        ValueError on inputs like "9"*5000).
     Callers fall back to exact string / math500 comparison for non-plain answers.
     """
     text = text or ""
-    _FRAC_GLUE = ("/", "\\", "{", "}")
-    for m in reversed(list(_NUM_RE.finditer(text))):
-        start, end = m.span()
-        before = text[start - 1] if start > 0 else ""
-        after = text[end] if end < len(text) else ""
-        # Tuple membership (== check): "" is NOT glued, unlike `"" in "..."`.
-        if before in _FRAC_GLUE or after in _FRAC_GLUE:
-            continue  # part of a fraction / LaTeX construct, not a plain number
-        if before.isalnum() or after.isalnum():
-            continue  # glued to a word (e.g. "abc123", "5th"), not a clean token
-        raw = m.group(0).replace(",", "").replace("$", "")
-        try:
-            from decimal import Decimal, InvalidOperation
+    matches = list(_NUM_RE.finditer(text))
+    if not matches:
+        return None
+    m = matches[-1]
+    start, end = m.span()
+    raw_token = m.group(0)
+    digits = re.sub(r"\D", "", raw_token)
+    if len(digits) > 64:
+        return None
+    # Immediate characters catch word-glued matches ("abc123", "5th").
+    before = text[start - 1] if start > 0 else ""
+    after = text[end] if end < len(text) else ""
+    if before.isalnum() or after.isalnum():
+        return None
+    # Nearest NON-SPACE characters catch spaced fractions/exponents ("1 / 2",
+    # "2 ^ 3") that an immediate-character check would miss.
+    glue = ("/", "\\", "{", "}", "^", "*")
+    i = start - 1
+    while i >= 0 and text[i] in " \t":
+        i -= 1
+    if i >= 0 and text[i] in glue:
+        return None
+    j = end
+    while j < len(text) and text[j] in " \t":
+        j += 1
+    if j < len(text) and text[j] in glue:
+        return None
+    raw = raw_token.replace(",", "").replace("$", "")
+    try:
+        from decimal import Decimal, InvalidOperation
 
-            val = Decimal(raw)
-        except InvalidOperation:
-            continue
+        val = Decimal(raw)
         if not val.is_finite():
-            continue
+            return None
         if val == val.to_integral_value():
             return str(int(val))
         return format(val.normalize(), "f")
-    return None
+    except (InvalidOperation, ValueError, ArithmeticError):
+        return None
 
 
 def _percentile(sorted_vals: list[int], pct: float) -> float:
@@ -382,26 +408,29 @@ def build_contamination_filter(
     overlap_threshold: float = 0.75,
     verbose: bool = True,
     strict_tasks: Iterable[str] = (),
+    allow_partial: bool = False,
 ) -> ContaminationFilter:
     """Build a ContaminationFilter from live HF eval splits (+ optional local cache JSONs).
 
     Uses 13-gram shingles by default (tighter than the 8-gram default) since our
     training prompts are short; exact-hash and short-prompt containment still apply.
 
-    P1-6: tasks listed in `strict_tasks` (the explicitly requested --eval-tasks
-    entries) ABORT LOUDLY when they fail to index (unknown task name, dataset
-    load error, ...); default tasks only warn so one flaky source cannot kill
-    the build.
+    P1-6/P1-7 (fail closed): every requested task must index > 0 rows without
+    exception. A task that fails to index or indexes 0 rows RAISES loudly when
+    it was explicitly requested (strict_tasks) OR when `allow_partial` is False
+    (the default: default tasks are strict too, so a silent partial decontam
+    index cannot happen). Only with allow_partial=True do non-explicit default
+    tasks degrade to a warning. --no-decontam remains the explicit opt-out.
     """
     strict = {str(t).strip() for t in strict_tasks if str(t).strip()}
     cf = ContaminationFilter(ngram_size=ngram_size, overlap_threshold=overlap_threshold)
     for task in eval_tasks:
+        n = 0
         try:
             from datasets import load_dataset
 
             ds_id, config, split, field_fn = _eval_prompt_fields(task)
             ds = load_dataset(ds_id, config, split=split, streaming=True)
-            n = 0
             for row in ds:
                 if limit_per_task and n >= limit_per_task:
                     break
@@ -411,12 +440,16 @@ def build_contamination_filter(
                     n += 1
             if verbose:
                 print(f"[decontam] {task}: indexed {n} eval prompts from {ds_id}/{split}", flush=True)
-        except Exception as exc:  # default tasks: never let one eval source kill the build
-            if task in strict:
+            if n == 0:
+                raise ValueError(f"indexed 0 rows from {ds_id}/{split}")
+        except Exception as exc:
+            if task in strict or not allow_partial:
                 raise ValueError(
-                    f"[decontam] explicitly requested eval task {task!r} failed to index "
-                    f"({type(exc).__name__}: {exc}); aborting instead of silently training "
-                    f"without that decontamination source"
+                    f"[decontam] eval task {task!r} failed to index "
+                    f"({type(exc).__name__}: {exc}); aborting instead of silently "
+                    f"training with a partial decontamination index "
+                    f"(pass --allow-partial-decontam to warn-and-continue for "
+                    f"default tasks, or --no-decontam to opt out entirely)"
                 ) from exc
             print(f"[decontam][warn] {task}: failed to index ({type(exc).__name__}: {exc})", flush=True)
     if eval_cache_dir:
@@ -704,6 +737,10 @@ def format_openmath_row(
         return None
     if contamination_filter is not None and contamination_filter.is_contaminated(problem):
         return None
+    # P2-10: check think-tag balance across the FULL solution, not just the
+    # extracted block (a balanced first block can hide unbalanced trailing tags).
+    if _THINK_TAG_RE.search(solution) and not _think_tags_balanced(solution):
+        return None
     think = extract_think_block(solution)
     if think is None:
         # No explicit think block: use the whole solution as the trace if it is short.
@@ -771,6 +808,10 @@ def format_opencode_row(
     if _has_forbidden_tokens(problem) or _has_forbidden_tokens(output):
         return None
     if contamination_filter is not None and contamination_filter.is_contaminated(problem):
+        return None
+    # P2-10: check think-tag balance across the FULL output, not just the
+    # extracted block.
+    if _THINK_TAG_RE.search(output) and not _think_tags_balanced(output):
         return None
     think = extract_think_block(output)
     if think is None:
@@ -1726,6 +1767,11 @@ def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
     # Decontamination
     p.add_argument("--no-decontam", action="store_true",
                    help="Skip building the eval contamination index (not recommended).")
+    p.add_argument("--allow-partial-decontam", action="store_true",
+                   help="Allow default (non-explicitly-requested) eval tasks to warn-and-"
+                        "continue when they fail to index or index 0 rows. Default: fail "
+                        "closed — every requested task must index > 0 rows or the build "
+                        "aborts (explicitly requested --eval-tasks entries always abort).")
     p.add_argument("--eval-tasks", type=str, default=",".join(DEFAULT_EVAL_TASKS))
     p.add_argument("--eval-cache-dir", type=str, default="",
                    help="Optional dir of eval_reasoning.py cache JSONs to also index.")
@@ -1774,6 +1820,7 @@ def main(argv: Optional[list[str]] = None) -> None:
             ngram_size=args.decontam_ngram,
             overlap_threshold=args.decontam_threshold,
             strict_tasks=tasks if eval_tasks_explicit else (),
+            allow_partial=bool(getattr(args, "allow_partial_decontam", False)),
         )
         if contamination_filter.num_eval_items == 0:
             # P1-6: fail closed — never build SFT data with an empty decontamination

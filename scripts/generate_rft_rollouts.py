@@ -493,28 +493,33 @@ def truncate_conversation_to_prompt_budget(
 def _effective_conversations(
     generator,
     conversations: list[list[dict[str, str]]],
-) -> tuple[list[list[dict[str, str]]], int, int]:
-    """P1-8: apply message-level prompt-budget truncation before generate_chat.
+) -> tuple[list[list[dict[str, str]]], int, int, list[bool]]:
+    """P1-8/P2-11: apply message-level prompt-budget truncation before generation.
 
-    Returns (write_conversations, total_dropped_turns, mid_truncated_count).
+    Returns (write_conversations, total_dropped_turns, mid_truncated_count,
+    overflow_flags) where overflow_flags[i] is True when conversation i hit the
+    pathological overflow path whose conditioned prompt cannot be represented
+    as a verbatim message list (callers must NOT write those records back).
     Generators without a tokenizer/max_prompt_len (test stubs) pass through
     unchanged so legacy behavior is preserved for them.
     """
     tok = getattr(generator, "tokenizer", None)
     max_pl = getattr(generator, "max_prompt_len", None)
     if tok is None or not max_pl:
-        return [[dict(m) for m in c] for c in conversations], 0, 0
+        return [[dict(m) for m in c] for c in conversations], 0, 0, [False] * len(conversations)
     out: list[list[dict[str, str]]] = []
     dropped_total = 0
     mid_count = 0
+    overflow_flags: list[bool] = []
     for conv in conversations:
         eff, info = truncate_conversation_to_prompt_budget(tok, conv, int(max_pl))
         if not eff and conv:
             eff = [dict(conv[-1])]
         dropped_total += int(info.get("dropped_history_turns", 0))
         mid_count += int(bool(info.get("mid_truncated_last_turn")))
+        overflow_flags.append(bool(info.get("overflow_unrepresentable", False)))
         out.append(eff)
-    return out, dropped_total, mid_count
+    return out, dropped_total, mid_count, overflow_flags
 
 
 # ---------------------------------------------------------------------------
@@ -1006,6 +1011,7 @@ def run_rft(args, *, generator=None, contamination_filter=_UNSET) -> dict[str, A
     correct_overflow = 0
     multi_turn_dropped_history_turns = 0
     multi_turn_mid_truncated_prompts = 0
+    overflow_unrepresentable_dropped = 0
     reject_reasons: Counter[str] = Counter()
     kept_lens: list[int] = []
     all_lens: list[int] = []
@@ -1028,18 +1034,27 @@ def run_rft(args, *, generator=None, contamination_filter=_UNSET) -> dict[str, A
             # P1-8: truncate at the message level exactly like
             # chat.format_chat_prompt_ids does internally, so the written records
             # match the history the model actually conditioned on.
-            write_conversations, dropped_turns, mid_truncated = _effective_conversations(
-                generator, conversations
+            write_conversations, dropped_turns, mid_truncated, overflow_flags = (
+                _effective_conversations(generator, conversations)
             )
             multi_turn_dropped_history_turns += dropped_turns
             multi_turn_mid_truncated_prompts += mid_truncated
             chunk_rollouts = generator.generate_chat(write_conversations)
         else:
-            write_conversations = [
-                [{"role": "user", "content": gp}] for gp in gen_prompts
-            ]
-            chunk_rollouts = generator.generate(gen_prompts)
-        for rp, write_conv, rollouts in zip(chunk, write_conversations, chunk_rollouts):
+            # P2-11: single-turn prompts go through the same message-level
+            # truncation so their written records also match the conditioned
+            # prompt (chat.format_chat_prompt_ids truncates over-long prompts).
+            conversations = [[{"role": "user", "content": gp}] for gp in gen_prompts]
+            write_conversations, _dropped, mid_truncated, overflow_flags = (
+                _effective_conversations(generator, conversations)
+            )
+            multi_turn_mid_truncated_prompts += mid_truncated
+            chunk_rollouts = generator.generate(
+                [wc[-1]["content"] if wc else gp for wc, gp in zip(write_conversations, gen_prompts)]
+            )
+        for rp, write_conv, overflow, rollouts in zip(
+            chunk, write_conversations, overflow_flags, chunk_rollouts
+        ):
             res = filter_prompt_rollouts(
                 rollouts,
                 task=rp.task,
@@ -1062,10 +1077,16 @@ def run_rft(args, *, generator=None, contamination_filter=_UNSET) -> dict[str, A
             all_lens.extend(res["all_lens"])
             prompt_sources[rp.source] += 1
             for text in res["kept"]:
+                # P2-11: never write a record whose conditioned prompt cannot be
+                # represented as a verbatim message list (pathological overflow).
+                if overflow:
+                    overflow_unrepresentable_dropped += 1
+                    continue
                 # P1-8: write back the POST-truncation conversation (what the model
                 # actually conditioned on), not the pre-truncation full history.
                 out_msgs: list[dict[str, str]] = [dict(m) for m in write_conv]
                 out_msgs.append({"role": "assistant", "content": text})
+                history_turns = max(0, len(write_conv) - 1)
                 history_assistant_turns = any(
                     str(m.get("role", "")).strip().lower() == "assistant"
                     for m in write_conv[:-1]
@@ -1083,8 +1104,10 @@ def run_rft(args, *, generator=None, contamination_filter=_UNSET) -> dict[str, A
                             "task": rp.task,
                             "target": rp.answer,
                             "prompt_source": rp.source,
-                            "multi_turn": bool(rp.history),
-                            "history_turns": max(0, len(write_conv) - 1),
+                            # P2-11: multi_turn reflects the WRITTEN record (post-
+                            # truncation history), not the mined prompt.
+                            "multi_turn": history_turns > 0,
+                            "history_turns": history_turns,
                         },
                     }
                 )
@@ -1218,6 +1241,9 @@ def run_rft(args, *, generator=None, contamination_filter=_UNSET) -> dict[str, A
         # write back the post-truncation history the model conditioned on).
         "multi_turn_dropped_history_turns": multi_turn_dropped_history_turns,
         "multi_turn_mid_truncated_prompts": multi_turn_mid_truncated_prompts,
+        # P2-11: kept rollouts dropped because their conditioned prompt could not
+        # be represented as a verbatim message list (pathological overflow).
+        "overflow_unrepresentable_dropped": overflow_unrepresentable_dropped,
         "replay": replay_stats,
         "definitions": {
             "pass_at_1": "correct_rollouts / total_rollouts (per-rollout accuracy)",
