@@ -2392,6 +2392,10 @@ class PlainTransformer(BaseFactorizedLM):
             final_loss=loss,
             exit_losses=[loss.detach()] if loss is not None else None,
             exit_hiddens=[h_emb] if return_exit_hiddens else None,
+            # P2 (round 2): export the quad hidden for the exit too, matching
+            # LoopedTransformer.forward, so quad-RBF PlainTransformer callers that
+            # request exit hiddens can project logits with the q term.
+            exit_quad_hiddens=([q_emb] if (return_exit_hiddens and q_emb is not None) else None),
             final_hidden=h_emb if return_final_hidden else None,
             # P1-7: export the quad hidden too (matching LoopedTransformer.forward) so
             # quad-RBF PlainTransformer callers can project logits with the q term.

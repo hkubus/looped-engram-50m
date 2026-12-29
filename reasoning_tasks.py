@@ -1310,10 +1310,24 @@ _MAX_SAFE_SCI_EXPONENT = 16
 # (letter before 'e') are never falsely flagged.
 _SCIENTIFIC_NOTATION_RE = re.compile(r"(?<![A-Za-z0-9_])[-+]?(?:\d+\.?\d*|\.\d+)[eE][-+]?\d+")
 _NUMERIC_CHARS_RE = re.compile(r"^[\s\d.,+$€£%()\[\]{}\"'-]+$")
-# Power towers (`10**50000`, `2^{99999}`) can hang/OOM sympy-based equality checks.
-_DANGEROUS_POWER_RE = re.compile(r"(?:\*\*|\^)\s*\{?\s*[-+]?\d{4,}")
+# Power expressions are judged by exponent MAGNITUDE (not digit count) so legitimate
+# answers like `2^{2024}` stay allowed while `10**(50000)` / `2^{99999}` are rejected.
+_MAX_SAFE_POWER_EXPONENT = 10000
+_POWER_RE = re.compile(r"(?:\*\*|\^)\s*[\(\{]?\s*([-+]?\d+)")
+_NESTED_POWER_RE = re.compile(r"(?:\*\*|\^)\s*[\(\{][^)\}]*[\*\^]")
+# Factorials with large N (N > 200 or 3+ digits) can hang sympy simplification.
+_MAX_SAFE_FACTORIAL_N = 200
+_FACTORIAL_FUNC_RE = re.compile(r"factorial\(\s*([-+]?\d+)\s*\)", re.IGNORECASE)
+_FACTORIAL_BANG_RE = re.compile(r"(\d+)\s*!")
 # Digit runs beyond the int_max_str_digits comfort zone crash str(int(...)).
 _LONG_DIGIT_RUN_RE = re.compile(r"\d{65,}")
+
+
+def _decimal_preprocessed(s: str) -> str:
+    """Mirror eval_reasoning.normalize_number's preprocessing (strips spaces, commas,
+    and currency signs) so guard scans see what Decimal would actually parse:
+    '1 e -100000', '1$e-100000', '1e-1,000,000' all become dangerous tokens."""
+    return s.replace(",", "").replace("$", "").replace("€", "").replace("£", "").replace(" ", "")
 
 
 def _huge_sci_exponent(text: str) -> bool:
@@ -1332,20 +1346,47 @@ def _huge_sci_exponent(text: str) -> bool:
     return False
 
 
+def _dangerous_power(text: str) -> bool:
+    """True for nested powers (`9**(9**9)`, `9^{9^9}`) or huge exponent magnitudes."""
+    if _NESTED_POWER_RE.search(text):
+        return True
+    for m in _POWER_RE.finditer(text):
+        try:
+            if abs(int(m.group(1))) > _MAX_SAFE_POWER_EXPONENT:
+                return True
+        except ValueError:
+            return True
+    return False
+
+
+def _dangerous_factorial(text: str) -> bool:
+    """True for factorial(N) / N! with large N (N > 200 or 3+ digits)."""
+    for regex in (_FACTORIAL_FUNC_RE, _FACTORIAL_BANG_RE):
+        for m in regex.finditer(text):
+            try:
+                n = int(m.group(1))
+            except ValueError:
+                return True
+            if n > _MAX_SAFE_FACTORIAL_N or len(m.group(1).lstrip("+-")) >= 3:
+                return True
+    return False
+
+
 def is_safe_numeric_input(raw: Any) -> bool:
     """True when `raw` is small enough to normalize without DoS/crash risk.
 
-    Rejects scientific notation with huge exponents (e.g. `1e999999`, both signs) and
-    over-long numeric-looking strings (>64 chars of digits/punctuation). Long prose is
-    left alone (Decimal rejects it harmlessly with InvalidOperation), and prose words
-    like "case20" are never flagged (the exponent regex requires a preceding digit).
+    Rejects scientific notation with huge exponents (e.g. `1e999999`, both signs,
+    including whitespace/comma/currency-disguised forms like `1 e -100000` or
+    `1e-1,000,000`) and over-long numeric-looking strings. Long prose is left alone
+    (Decimal rejects it harmlessly with InvalidOperation), and prose words like
+    "case20" are never flagged (the exponent regex requires a preceding digit).
     """
     s = str(raw).strip()
     if not s:
         return False
-    if _huge_sci_exponent(s):
+    if has_dangerous_numerics(s):
         return False
-    if len(s) > _MAX_SAFE_NUMERIC_CHARS and _NUMERIC_CHARS_RE.match(s):
+    if len(_decimal_preprocessed(s)) > _MAX_SAFE_NUMERIC_CHARS and _NUMERIC_CHARS_RE.match(s):
         return False
     return True
 
@@ -1353,17 +1394,26 @@ def is_safe_numeric_input(raw: Any) -> bool:
 def has_dangerous_numerics(text: str) -> bool:
     """True when `text` contains numeric patterns that can OOM/hang reward scoring.
 
-    Covers huge-exponent scientific notation (both signs), power towers with 4+ digit
-    exponents (`10**50000`, `2^{99999}`), and digit runs too long for safe int<->str
-    conversion. Checked before extract_answer/is_correct/sympy ever see the text.
+    Scans both the raw text and its Decimal-preprocessed form (spaces/commas/currency
+    stripped) for: huge-exponent scientific notation (both signs), power towers with
+    huge or nested exponents, large factorials, and over-long digit runs. Scope this to
+    the extracted answer candidate, never the full <think> CoT prose (which may
+    legitimately cite 6.022e23 or 2^{2024}).
     """
     if not text:
         return False
-    if _LONG_DIGIT_RUN_RE.search(text):
-        return True
-    if _DANGEROUS_POWER_RE.search(text):
-        return True
-    return _huge_sci_exponent(text)
+    for variant in (text, _decimal_preprocessed(text)):
+        if not variant:
+            continue
+        if _LONG_DIGIT_RUN_RE.search(variant):
+            return True
+        if _huge_sci_exponent(variant):
+            return True
+        if _dangerous_power(variant):
+            return True
+        if _dangerous_factorial(variant):
+            return True
+    return False
 
 
 def safe_normalize_number(raw: Any) -> Optional[str]:
@@ -1381,6 +1431,68 @@ def safe_normalize_number(raw: Any) -> Optional[str]:
         return normalize_number(s)
     except Exception:
         return None
+
+
+_RAW_HASH_RE = re.compile(r"####\s*([^\n]+)")
+_RAW_BOXED_RE = re.compile(r"\\boxed\{([^{}]*)\}")
+_RAW_ANSWER_IS_RE = re.compile(
+    r"(?:final\s+answer|the\s+answer|answer)\s*(?:is|:)\s*([^\n]+)", re.IGNORECASE
+)
+
+
+_NUMERIC_GUARDED_TASKS = ("gsm8k", "svamp", "math500")
+_PLAIN_NUM_RE = re.compile(r"[-+]?(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?")
+
+
+def tail_has_huge_plain_number(text: str) -> bool:
+    """extract_numeric_answer's answer-is / last-line / _last_number_in fallbacks feed
+    plain digit runs (no exponents) into normalize_number, where a very long run blows
+    up int->str conversion. Scan only the post-think tail (never the <think> CoT)."""
+    cleaned = strip_thinking(text or "")
+    if not cleaned:
+        return False
+    for m in _PLAIN_NUM_RE.finditer(cleaned):
+        digits = re.sub(r"\D", "", _decimal_preprocessed(m.group(0)))
+        if len(digits) > _MAX_SAFE_NUMERIC_CHARS:
+            return True
+    return False
+
+
+def raw_answer_candidate(eval_task: str, response: str) -> str:
+    """Raw answer-candidate substring that downstream normalize_number/sympy would
+    actually evaluate, mirroring each extractor's preference order (pure regex).
+
+    gsm8k/svamp prefer the `####` tail over `\\boxed{}`; math500 prefers `\\boxed{}`
+    over the `####` tail. bbh_*/mmlu_pro never reach numeric evaluation, so they
+    return "" (no guard needed). Scoping the DoS guard to this candidate (instead of
+    the full response) keeps legitimate CoT citations like `6.022e23` or `2^{2024}`
+    inside <think>...</think> from being flagged.
+    """
+    cleaned = strip_thinking(response or "")
+    if not cleaned:
+        return ""
+    if eval_task in ("gsm8k", "svamp"):
+        hash_matches = _RAW_HASH_RE.findall(cleaned)
+        if hash_matches:
+            return hash_matches[-1].strip()
+        boxed = _RAW_BOXED_RE.findall(cleaned)
+        if boxed:
+            return boxed[-1].strip()
+    elif eval_task == "math500":
+        boxed = _RAW_BOXED_RE.findall(cleaned)
+        if boxed:
+            return boxed[-1].strip()
+        hash_matches = _RAW_HASH_RE.findall(cleaned)
+        if hash_matches:
+            return hash_matches[-1].strip()
+    else:
+        return ""
+    lines = [ln.strip() for ln in cleaned.splitlines() if ln.strip()]
+    for line in reversed(lines):
+        ans_m = _RAW_ANSWER_IS_RE.findall(line)
+        if ans_m:
+            return ans_m[-1].strip()
+    return lines[-1] if lines else ""
 
 
 def _non_think_word_count(text: str) -> tuple[int, int]:
@@ -1858,7 +1970,9 @@ def score_grpo_response(
         partial-credit reward.
       - Degenerate numeric inputs (huge exponents, power towers, long digit runs, e.g.
         `#### 1e999999` or `10**50000`) are rejected before extraction/sympy and never
-        raise or hang scoring.
+        raise or hang scoring. The guard scans only the extracted answer candidate (and
+        the gold target), never the full <think> CoT, so legitimate CoT citations like
+        `6.022e23` or `2^{2024}` still score correct when the final answer is clean.
     """
     fmt_ok, unclosed_think, think_inner = analyze_think_format(eval_task, response)
     loop_detected = detect_repetition_loop(response)
@@ -1875,12 +1989,33 @@ def score_grpo_response(
     )
 
     try:
-        if has_dangerous_numerics(response) or has_dangerous_numerics(str(target)):
-            # P0 reward-DoS: huge exponents / power towers / long digit runs must be
-            # rejected BEFORE extract_answer/is_correct/sympy ever see them.
-            pred = None
-            correct = False
-            fmt_ok = False
+        # P0/P1 (round 2): scope the DoS guard to the raw answer *candidate* that
+        # normalize_number/sympy would actually evaluate, never the full response.
+        # A legitimate <think> CoT may cite 6.022e23 / 1.6e-19 / 2^{2024}; only the
+        # extracted candidate (#### tail, \boxed{...} content, answer-is/last line),
+        # the gold target, and post-think plain digit runs are guarded. bbh_*/mmlu_pro
+        # never reach numeric/sympy evaluation, so they skip the guard entirely.
+        if eval_task in _NUMERIC_GUARDED_TASKS:
+            raw_cand = raw_answer_candidate(eval_task, response)
+            gold_raw = str(target).strip()
+            if raw_cand and gold_raw and raw_cand.strip() == gold_raw:
+                # Cheap exact raw match (e.g. math500 gold `2^{2023}`): no numeric
+                # evaluation is needed, so the DoS guard does not apply.
+                pred = raw_cand.strip()
+                correct = True
+            elif (
+                has_dangerous_numerics(raw_cand)
+                or has_dangerous_numerics(gold_raw)
+                or tail_has_huge_plain_number(response)
+            ):
+                # P0 reward-DoS: huge exponents / power towers / long digit runs must be
+                # rejected BEFORE extract_answer/is_correct/sympy ever see them.
+                pred = None
+                correct = False
+                fmt_ok = False
+            else:
+                pred = extract_answer(eval_task, response, options or {})
+                correct = is_correct(eval_task, pred, target)
         else:
             pred = extract_answer(eval_task, response, options or {})
             correct = is_correct(eval_task, pred, target)

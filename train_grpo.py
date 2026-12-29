@@ -50,6 +50,7 @@ from config import (
 from eval_reasoning import (
     _format_and_truncate_chatml_prompt,
     _format_chatml_prompt,
+    extract_answer,
     extract_numeric_answer,
     format_task_prompt,
 )
@@ -71,8 +72,10 @@ from reasoning_tasks import (
     generate_verifiable_example,
     has_dangerous_numerics,
     is_safe_numeric_input,
+    raw_answer_candidate,
     safe_normalize_number,
     score_grpo_response,
+    tail_has_huge_plain_number,
 )
 from tokenizer_utils import load_qwen_tokenizer
 from train import (
@@ -185,15 +188,29 @@ class VerifiablePromptPool:
                     # scoring format-only noise.
                     n_dropped_task += 1
                     continue
+                opts = rec.get("options") if isinstance(rec.get("options"), dict) else {}
+                if target_from_prose:
+                    # P1 (round 2): reduce a prose assistant-turn target to the clean
+                    # task-specific answer BEFORE storage, so raw
+                    # `<think>...</think>\n\\boxed{...}` prose never becomes
+                    # GRPOPrompt.target. Guard the raw candidate FIRST: a
+                    # `#### 1e999999` tail would otherwise be split into the
+                    # harmless-looking target '999999' by extract_numeric_answer.
+                    raw_cand = raw_answer_candidate(eval_task, raw_target)
+                    if has_dangerous_numerics(raw_cand) or tail_has_huge_plain_number(
+                        raw_target
+                    ):
+                        n_dropped_target += 1
+                        continue
+                    try:
+                        extracted = extract_answer(eval_task, raw_target, opts)
+                    except Exception:
+                        extracted = None
+                    if extracted is None or not str(extracted).strip():
+                        n_dropped_target += 1
+                        continue
+                    raw_target = str(extracted).strip()
                 if eval_task in ("gsm8k", "svamp"):
-                    if target_from_prose:
-                        # Prose assistant turn: extract the numeric candidate first
-                        # (regex-based, crash-safe), then guard the EXTRACTED string,
-                        # never the raw prose (which may contain words like "case20").
-                        try:
-                            raw_target = extract_numeric_answer(raw_target) or ""
-                        except Exception:
-                            raw_target = ""
                     # P1 reward-DoS: reject degenerate numeric targets (e.g. '1e999999')
                     # cleanly instead of crashing in normalize_number at load time.
                     if not is_safe_numeric_input(raw_target):
@@ -220,7 +237,6 @@ class VerifiablePromptPool:
                         prompt_text = format_task_prompt(eval_task, q)
                     except ValueError:
                         prompt_text = q
-                opts = rec.get("options") if isinstance(rec.get("options"), dict) else {}
                 default_tier = 2 if eval_task == "svamp" else 3
                 self.jsonl_prompts.append(
                     GRPOPrompt(
@@ -1832,10 +1848,13 @@ def train_grpo(
             raise ValueError(
                 f"--ckpt {args.ckpt} was passed together with --resume {args.resume!r} "
                 f"resolving to {resume_path}, but that checkpoint records no source "
-                f"checkpoint (missing source_ckpt_path/ref_ckpt_path). A resume would "
-                f"silently ignore --ckpt for the policy weights and adopt it as the KL "
-                f"reference anchor. Re-run without --ckpt (the anchor is restored from "
-                f"checkpoint metadata) or start a FRESH --out-dir."
+                f"checkpoint (missing source_ckpt_path/ref_ckpt_path; legacy checkpoint). "
+                f"A resume would silently ignore --ckpt for the policy weights and adopt it "
+                f"as the KL reference anchor. Consistent options: (a) crash-resume WITHOUT "
+                f"--ckpt and with --kl-coef 0 (no KL anchor can be restored from this "
+                f"checkpoint's metadata), or (b) start a FRESH --out-dir with "
+                f"--ckpt <initial_sft_ckpt> so the new run records its source/reference "
+                f"anchor."
             )
         if not _same_path(recorded_init_ckpt, args.ckpt):
             raise ValueError(
@@ -1990,7 +2009,9 @@ def train_grpo(
     saved_source_ckpt_path = (
         str(resume_payload.get("source_ckpt_path") or "") if resume_payload is not None else ""
     )
-    ref_ckpt_path = str(args.ckpt) if args.ckpt else saved_ref_ckpt_path
+    ref_ckpt_path = (
+        str(args.ckpt) if args.ckpt else (saved_ref_ckpt_path or saved_source_ckpt_path)
+    )
     source_ckpt_path = (
         str(args.ckpt) if args.ckpt else (saved_source_ckpt_path or saved_ref_ckpt_path)
     )
@@ -2003,8 +2024,10 @@ def train_grpo(
             if not ref_ckpt_path:
                 raise ValueError(
                     "Cannot resume GRPO with kl_coef > 0 without a reference checkpoint: "
-                    "pass --ckpt <initial_sft_ckpt> or resume from a checkpoint with saved "
-                    "'ref_ckpt_path'."
+                    "this checkpoint records neither 'ref_ckpt_path' nor 'source_ckpt_path' "
+                    "(legacy checkpoint). Resume from a checkpoint that records one of them, "
+                    "or start a FRESH --out-dir with --ckpt <initial_sft_ckpt> (passing "
+                    "--ckpt together with --resume is rejected by the stale-resume guard)."
                 )
             ref_ckpt_p = Path(ref_ckpt_path)
             if not ref_ckpt_p.is_file():

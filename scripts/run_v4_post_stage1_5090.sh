@@ -624,13 +624,24 @@ run_stage4_grpo() {
   # permits re-passing the IDENTICAL --ckpt (recorded as source_ckpt_path in every
   # checkpoint) while raising ValueError on a DIFFERENT one, so a newer Stage 3
   # artifact appearing mid-run fails loudly instead of being silently adopted.
-  # The resume-detection glob matches only numeric step checkpoints
-  # (ckpt_step_[0-9]*.pt), never backups like ckpt_step_bak.pt.
+  # The resume-detection match uses a regex on the basename so only numeric step
+  # checkpoints count (ckpt_step_5.pt); backups/suffixed files like ckpt_step_bak.pt
+  # or ckpt_step_100bak.pt must NOT trigger crash-resume (a bash glob
+  # ckpt_step_[0-9]*.pt would still match ckpt_step_100bak.pt).
   local have_resume=0
-  local f
-  for f in "$grpo_dir/ckpt_latest.pt" "$grpo_dir"/ckpt_step_[0-9]*.pt; do
-    if [[ -f "$f" ]]; then have_resume=1; break; fi
-  done
+  local f base
+  if [[ -f "$grpo_dir/ckpt_latest.pt" ]]; then
+    have_resume=1
+  else
+    for f in "$grpo_dir"/ckpt_step_*.pt; do
+      [[ -f "$f" ]] || continue
+      base="$(basename "$f")"
+      if [[ "$base" =~ ^ckpt_step_[0-9]+\.pt$ ]]; then
+        have_resume=1
+        break
+      fi
+    done
+  fi
 
   local grpo_cmd=(
     "$PYTHON" train_grpo.py

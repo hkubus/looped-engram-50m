@@ -791,7 +791,14 @@ def test_p1_3_shell_resume_glob_ignores_backup_ckpts(tmp_path: Path):
     assert "crash-resume" not in out
     cmd = _grpo_cmd_line(out)
     assert f"--ckpt {work}/stage3/stage3b/ckpt_final.pt" in cmd
+    # P2 (round 2): a numeric-prefix backup like ckpt_step_100bak.pt matched the old
+    # bash glob ckpt_step_[0-9]*.pt; the regex ^ckpt_step_[0-9]+\.pt$ must reject it.
+    (grpo_dir / "ckpt_step_bak.pt").unlink()
+    (grpo_dir / "ckpt_step_100bak.pt").touch()
+    out = _run_shell_dry_run(work)
+    assert "crash-resume" not in out
     # numeric step checkpoint DOES count as a resume
+    (grpo_dir / "ckpt_step_100bak.pt").unlink()
     (grpo_dir / "ckpt_step_5.pt").touch()
     out = _run_shell_dry_run(work)
     assert "crash-resume" in out
@@ -1260,3 +1267,285 @@ def test_p2_unclosed_rate_unfiltered_and_discarded_accounting():
     assert len(res["effective_groups"]) == 0
     assert res["discarded_rollouts"] == 4
     assert res["discarded_groups"] == 1
+
+
+# ---------------------------------------------------------------------------
+# gate-eval-s3 round 2: DoS bypass forms, CoT false positives, messages-row
+# target extraction, PlainTransformer exit_quad_hiddens, ref-ckpt fallback
+# ---------------------------------------------------------------------------
+
+
+def test_r2_p0_dos_bypass_forms_all_caught():
+    # whitespace / comma / currency disguises: normalize_number strips these before
+    # Decimal(s), so the guard must scan the preprocessed form too
+    for sneaky in (
+        "1 e -100000",
+        "1$e-100000",
+        "1e-1,000,000",
+        "1e1,000,000",
+        "1 € e -100000",
+        "1£e999999",
+    ):
+        assert rt.has_dangerous_numerics(sneaky) is True, sneaky
+        assert rt.is_safe_numeric_input(sneaky) is False, sneaky
+    # parenthesized and nested powers
+    for power in ("10**(50000)", "2^(50000)", "9**(9**9)", "9^{9^9}"):
+        assert rt.has_dangerous_numerics(power) is True, power
+    # factorials with large N (N > 200 or 3+ digits)
+    assert rt.has_dangerous_numerics("factorial(1000)") is True
+    assert rt.has_dangerous_numerics("factorial(201)") is True
+    assert rt.has_dangerous_numerics("500!") is True
+    assert rt.has_dangerous_numerics("100!") is True
+    # small factorials / year-style powers / plain numbers stay allowed
+    assert rt.has_dangerous_numerics("5!") is False
+    assert rt.has_dangerous_numerics("factorial(5)") is False
+    assert rt.has_dangerous_numerics("2^{2024}") is False
+    assert rt.has_dangerous_numerics("2^{2023}") is False
+    assert rt.has_dangerous_numerics("10**999") is False
+    assert rt.has_dangerous_numerics("#### 42") is False
+
+
+def test_r2_p0_dos_bypass_never_crashes_scoring():
+    bypasses = (
+        "1 e -100000",
+        "1$e-100000",
+        "1e-1,000,000",
+        "1e1,000,000",
+        "10**(50000)",
+        "2^(50000)",
+        "9**(9**9)",
+        "9^{9^9}",
+        "factorial(1000)",
+        "500!",
+    )
+    for b in bypasses:
+        rb = rt.score_grpo_response("gsm8k", f"<think>\n2+2=4\n</think>\n#### {b}", "4")
+        assert rb.correct is False and rb.total == 0.0, ("gsm8k", b)
+        rb = rt.score_grpo_response(
+            "math500", f"<think>\n2+2=4\n</think>\n\\boxed{{{b}}}", "4"
+        )
+        assert rb.correct is False and rb.total == 0.0, ("math500", b)
+
+
+def test_r2_p1_cot_citations_not_false_flagged():
+    # a valid CoT may cite huge-looking constants; only the final answer candidate
+    # is guarded, never the <think> prose
+    cot = (
+        "<think>\n"
+        "avogadro 6.022e23, electron charge 1.6e-19, and 2^{2024} all appear here.\n"
+        "the result simplifies to one.\n"
+        "</think>\n"
+        "\\boxed{1}"
+    )
+    rb = rt.score_grpo_response("math500", cot, "1")
+    assert rb.correct is True and rb.format_ok is True
+    # wrong but clean final answer: incorrect, yet format is NOT nuked by the CoT
+    rb_wrong = rt.score_grpo_response("math500", cot, "2")
+    assert rb_wrong.correct is False and rb_wrong.format_ok is True
+    # mmlu_pro never reaches numeric/sympy evaluation at all
+    rb_mc = rt.score_grpo_response(
+        "mmlu_pro",
+        "<think>\nsee 6.022e23 and 2^{2024} and case20\n</think>\n(C)",
+        "C",
+        options={"A": "a", "B": "b", "C": "c"},
+    )
+    assert rb_mc.correct is True and rb_mc.format_ok is True
+    # math500 exact raw match with a power-style gold needs no sympy at all
+    rb_exact = rt.score_grpo_response(
+        "math500", "<think>\nderive it step by step\n</think>\n\\boxed{2^{2023}}", "2^{2023}"
+    )
+    assert rb_exact.correct is True
+    # ...while a DIFFERENT dangerous candidate is still rejected
+    rb_bad = rt.score_grpo_response(
+        "math500", "<think>\nderive it step by step\n</think>\n\\boxed{2^{99999}}", "2^{2023}"
+    )
+    assert rb_bad.correct is False
+
+
+def _write_jsonl(path: Path, rows: list[dict]) -> None:
+    with path.open("w", encoding="utf-8") as f:
+        for r in rows:
+            f.write(json.dumps(r) + "\n")
+
+
+def test_r2_p1_messages_rows_store_clean_targets(tmp_path: Path):
+    rows = [
+        {
+            "eval_task": "math500",
+            "messages": [
+                {"role": "user", "content": "Compute 2^10."},
+                {
+                    "role": "assistant",
+                    "content": "<think>\n2^10 = 1024, cites 6.022e23\n</think>\n\\boxed{1024}",
+                },
+            ],
+        },
+        {
+            "eval_task": "bbh_bool",
+            "messages": [
+                {"role": "user", "content": "Is 3 > 2?"},
+                {"role": "assistant", "content": "<think>\n3 is greater than 2\n</think>\nTrue"},
+            ],
+        },
+    ]
+    path = tmp_path / "prompts.jsonl"
+    _write_jsonl(path, rows)
+    pool = train_grpo.VerifiablePromptPool(prompt_jsonl=str(path), jsonl_prob=1.0)
+    assert len(pool.jsonl_prompts) == 2
+    by_task = {p.eval_task: p for p in pool.jsonl_prompts}
+    # clean task-specific targets, never raw <think> prose
+    assert by_task["math500"].target == "1024"
+    assert "<think>" not in by_task["math500"].target
+    assert by_task["bbh_bool"].target == "True"
+    # end-to-end: matching model responses score correct through score_grpo_response
+    rb = rt.score_grpo_response(
+        "math500",
+        "<think>\n2^10 = 1024\n</think>\n\\boxed{1024}",
+        by_task["math500"].target,
+    )
+    assert rb.correct is True
+    rb = rt.score_grpo_response(
+        "bbh_bool", "<think>\n3 > 2\n</think>\nTrue", by_task["bbh_bool"].target
+    )
+    assert rb.correct is True
+
+
+def test_r2_p1_messages_degenerate_prose_rows_dropped(tmp_path: Path):
+    rows = [
+        # `#### 1e999999` must be dropped BEFORE extract_numeric_answer splits it
+        # into the harmless-looking target '999999'
+        {
+            "eval_task": "gsm8k",
+            "messages": [
+                {"role": "user", "content": "What is 2+2?"},
+                {"role": "assistant", "content": "<think>\nadding\n</think>\n#### 1e999999"},
+            ],
+        },
+        {
+            "eval_task": "math500",
+            "messages": [
+                {"role": "user", "content": "Compute something."},
+                {"role": "assistant", "content": "<think>\nx\n</think>\n\\boxed{10**(50000)}"},
+            ],
+        },
+        # clean control row survives
+        {
+            "eval_task": "gsm8k",
+            "messages": [
+                {"role": "user", "content": "What is 6*7?"},
+                {"role": "assistant", "content": "<think>\nmultiply\n</think>\n#### 42"},
+            ],
+        },
+    ]
+    path = tmp_path / "prompts.jsonl"
+    _write_jsonl(path, rows)
+    pool = train_grpo.VerifiablePromptPool(prompt_jsonl=str(path), jsonl_prob=1.0)
+    assert len(pool.jsonl_prompts) == 1
+    assert pool.jsonl_prompts[0].target == "42"
+    assert all(p.target != "999999" for p in pool.jsonl_prompts)
+
+
+def test_r2_p2_plain_transformer_exit_quad_hiddens():
+    from config import ModelConfig
+    from model import PlainTransformer
+
+    def make_cfg(use_quad: bool) -> ModelConfig:
+        return ModelConfig(
+            variant="plain_50m",
+            vocab_size=256,
+            d_emb=32,
+            dim=64,
+            n_heads=4,
+            n_kv_heads=2,
+            d_ff=128,
+            n_layers=2,
+            max_seq_len=64,
+            is_looped=False,
+            use_quad_rbf_head=use_quad,
+            use_fused_ops=False,
+        )
+
+    torch.manual_seed(0)
+    model = PlainTransformer(make_cfg(True))
+    with torch.no_grad():
+        model.quad_c_det.fill_(0.5)
+    model.eval()
+    x = torch.randint(0, 256, (2, 12))
+    with torch.no_grad():
+        out = model(x, return_logits=False, return_exit_hiddens=True, return_final_hidden=True)
+        assert out.exit_hiddens is not None and len(out.exit_hiddens) == 1
+        assert out.exit_quad_hiddens is not None and len(out.exit_quad_hiddens) == 1
+        torch.testing.assert_close(out.exit_quad_hiddens[0], out.final_quad_hidden)
+        # the exported exit pair reproduces the full quad-inclusive logits path
+        full = model(x, return_logits=True).logits.float()
+        proj = model._project_logits_from_emb(
+            out.exit_hiddens[0][:, -1, :], out.exit_quad_hiddens[0][:, -1, :]
+        ).float()
+        torch.testing.assert_close(proj, full[:, -1, :], atol=1e-5, rtol=1e-5)
+        # not requested -> None
+        out2 = model(x, return_logits=False)
+        assert out2.exit_quad_hiddens is None
+        # non-quad plain model exports None even when requested
+        model2 = PlainTransformer(make_cfg(False))
+        model2.eval()
+        out3 = model2(x, return_logits=False, return_exit_hiddens=True)
+        assert out3.exit_hiddens is not None
+        assert out3.exit_quad_hiddens is None
+
+
+def test_r2_p2_ref_ckpt_falls_back_to_source_ckpt(tmp_path: Path):
+    tok = _TinyTokenizer()
+    ckpt_a = tmp_path / "A.pt"
+    _save_tiny_ckpt(ckpt_a, seed=1)
+    out_dir = tmp_path / "grpo"
+    args = train_grpo.parse_args(["--ckpt", str(ckpt_a)] + _grpo_base_args(out_dir, 1))
+    train_grpo.train_grpo(args, tokenizer=tok)
+
+    # simulate a checkpoint that records source_ckpt_path but an EMPTY ref_ckpt_path
+    payload = torch.load(out_dir / "ckpt_latest.pt", map_location="cpu", weights_only=False)
+    assert payload.get("source_ckpt_path") == str(ckpt_a)
+    payload["ref_ckpt_path"] = ""
+    torch.save(payload, out_dir / "ckpt_latest.pt")
+
+    # resume with kl_coef > 0 and no --ckpt: the ref anchor must fall back to
+    # source_ckpt_path instead of raising "Cannot resume GRPO with kl_coef > 0"
+    args2 = train_grpo.parse_args(["--resume", "auto"] + _grpo_base_args(out_dir, 2))
+    res = train_grpo.train_grpo(args2, tokenizer=tok)
+    assert res["steps"] == 2
+    saved = torch.load(out_dir / "ckpt_final.pt", map_location="cpu", weights_only=False)
+    assert saved.get("ref_ckpt_path") == str(ckpt_a)
+
+
+def test_r2_p2_legacy_checkpoint_guidance_consistent(tmp_path: Path):
+    tok = _TinyTokenizer()
+    ckpt_a = tmp_path / "A.pt"
+    _save_tiny_ckpt(ckpt_a, seed=1)
+    out_dir = tmp_path / "grpo"
+    args = train_grpo.parse_args(["--ckpt", str(ckpt_a)] + _grpo_base_args(out_dir, 1))
+    train_grpo.train_grpo(args, tokenizer=tok)
+
+    # strip BOTH source and ref keys -> legacy checkpoint
+    payload = torch.load(out_dir / "ckpt_latest.pt", map_location="cpu", weights_only=False)
+    payload.pop("source_ckpt_path", None)
+    payload.pop("ref_ckpt_path", None)
+    torch.save(payload, out_dir / "ckpt_latest.pt")
+
+    # (a) --resume + --ckpt on a legacy checkpoint: clear ValueError whose guidance
+    # matches the kl_coef>0 error below (FRESH --out-dir, or resume w/o --ckpt at kl 0)
+    with pytest.raises(ValueError, match="records no source") as exc:
+        bad = train_grpo.parse_args(
+            ["--ckpt", str(ckpt_a), "--resume", "auto"] + _grpo_base_args(out_dir, 2)
+        )
+        train_grpo.train_grpo(bad, tokenizer=tok)
+    msg = str(exc.value)
+    assert "FRESH --out-dir" in msg and "--kl-coef 0" in msg
+
+    # (b) --resume without --ckpt but kl_coef > 0 on the same legacy checkpoint:
+    # the error guidance must not tell the user to pass --ckpt with --resume (the
+    # stale-resume guard rejects that combination)
+    with pytest.raises(ValueError, match="neither 'ref_ckpt_path' nor 'source_ckpt_path'") as exc2:
+        bad2 = train_grpo.parse_args(["--resume", "auto"] + _grpo_base_args(out_dir, 2))
+        train_grpo.train_grpo(bad2, tokenizer=tok)
+    msg2 = str(exc2.value)
+    assert "FRESH --out-dir" in msg2
+    assert "pass --ckpt <initial_sft_ckpt> or resume" not in msg2
