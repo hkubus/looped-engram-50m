@@ -8,6 +8,7 @@ hygiene, and an end-to-end train_kd multi-shard resume.
 
 from __future__ import annotations
 
+import gc
 import json
 import os
 import sys
@@ -706,3 +707,526 @@ def test_train_kd_e2e_multishard_interleave_and_resume(tmp_path: Path):
     ckpt3 = torch.load(out_dir3 / "ckpt_latest.pt", map_location="cpu", weights_only=False)
     ds3 = ckpt3.get("data_state") or {}
     assert ds3.get("shard_stream") != "interleaved"
+
+
+# ---------------------------------------------------------------------------
+# gate-eval-s3 NO-GO regression tests (P1 items 1-4, P2 items 5-8)
+# ---------------------------------------------------------------------------
+
+
+def test_resume_shrink_pool_compacts_survivors(tmp_path: Path):
+    """P1.1a: deleting 2 of 4 shards (pool 4->2) must compact the surviving active
+    slots into 0..pool_size-1 instead of dropping them and jumping an epoch."""
+    d = _make_shard_dir(tmp_path, num_shards=4, num_seqs=8)
+    kw = dict(batch_size=4, seq_len=SEQ_LEN, seed=42, prefetch_batches=0, shuffle_shards=False)
+    st = ls.InterleavedLogitShardStream(d, interleave_shards=4, **kw)
+    consumed = []
+    for _ in range(2):
+        consumed.extend(_batch_keys(st.next_batch()))
+    state = st.state_dict()
+    st.close()
+    assert state["epoch"] == 0 and state["next_open"] == 4
+    (d / "shard_1.zst").unlink()
+    (d / "shard_3.zst").unlink()
+
+    st2 = ls.InterleavedLogitShardStream(d, interleave_shards=4, **kw)
+    try:
+        st2.load_state_dict(state)
+        assert st2.state_dict()["epoch"] == 0  # no epoch jump on load
+        assert st2._pool_size == 2
+        active = [s for s in st2._slots if s is not None]
+        assert len(active) == 2  # survivors compacted, none dropped
+        remaining = ({(0, i) for i in range(8)} | {(2, i) for i in range(8)}) - set(consumed)
+        got = []
+        for _ in range(8):
+            if st2.state_dict()["epoch"] != 0:
+                break
+            got.extend(_batch_keys(st2.next_batch()))
+        got_epoch0 = got[: len(remaining)]
+        assert len(got_epoch0) == len(remaining)
+        assert set(got_epoch0) == remaining
+        assert all(v == 1 for v in Counter(got_epoch0).values())
+        assert not (set(got_epoch0) & set(consumed))  # nothing re-consumed
+    finally:
+        st2.close()
+
+
+def test_resume_all_active_deleted_fills_from_unopened(tmp_path: Path):
+    """P1.1b: deleting every active pool shard while epoch-0 shards remain unopened
+    must refill the pool from the unopened queue within epoch 0 (no epoch jump)."""
+    d = _make_shard_dir(tmp_path, num_shards=5, num_seqs=8)
+    kw = dict(batch_size=4, seq_len=SEQ_LEN, seed=42, prefetch_batches=0, shuffle_shards=False)
+    st = ls.InterleavedLogitShardStream(d, interleave_shards=2, **kw)
+    st.next_batch()  # 4 draws: no slot can exhaust yet, pool = shards 0,1
+    state = st.state_dict()
+    st.close()
+    assert state["epoch"] == 0 and state["next_open"] == 2
+    (d / "shard_0.zst").unlink()
+    (d / "shard_1.zst").unlink()
+
+    st2 = ls.InterleavedLogitShardStream(d, interleave_shards=2, **kw)
+    try:
+        st2.load_state_dict(state)
+        assert st2.state_dict()["epoch"] == 0
+        active = [s for s in st2._slots if s is not None]
+        assert len(active) == 2  # refilled from the unopened queue, same epoch
+        expected = {(dom, i) for dom in (2, 3, 4) for i in range(8)}
+        got = []
+        for _ in range(8):
+            if st2.state_dict()["epoch"] != 0:
+                break
+            got.extend(_batch_keys(st2.next_batch()))
+        got_epoch0 = got[:24]
+        assert len(got_epoch0) == 24
+        assert set(got_epoch0) == expected
+        assert all(v == 1 for v in Counter(got_epoch0).values())
+    finally:
+        st2.close()
+
+
+def test_resume_epoch_boundary_with_wave2_shards(tmp_path: Path):
+    """P1.1c: resuming at the exact epoch-0 boundary after wave-2 shards were added
+    must consume the new shards in epoch 0 instead of jumping straight to epoch 1."""
+    d = _make_shard_dir(tmp_path, num_shards=3, num_seqs=8)
+    kw = dict(batch_size=8, seq_len=SEQ_LEN, seed=42, prefetch_batches=0, shuffle_shards=False)
+    st = ls.InterleavedLogitShardStream(d, interleave_shards=2, **kw)
+    for _ in range(3):  # 24 draws = exactly one full epoch
+        st.next_batch()
+    state = st.state_dict()
+    st.close()
+    assert state["epoch"] == 0 and state["next_open"] == 3
+    assert all(e is None for e in state["pool"])  # exact boundary: pool drained
+    for i in (3, 4):  # wave-2 shards arrive
+        _write_domain_shard(d / f"shard_{i}.zst", domain=i, num_seqs=8, seed=i)
+
+    st2 = ls.InterleavedLogitShardStream(d, interleave_shards=2, **kw)
+    try:
+        st2.load_state_dict(state)
+        assert st2.state_dict()["epoch"] == 0
+        active = [s for s in st2._slots if s is not None]
+        assert len(active) == 2  # wave-2 shards opened into the pool in epoch 0
+        got = []
+        for _ in range(2):  # 16 draws = the two wave-2 shards
+            got.extend(_batch_keys(st2.next_batch()))
+        expected = {(3, i) for i in range(8)} | {(4, i) for i in range(8)}
+        assert set(got) == expected
+        assert all(v == 1 for v in Counter(got).values())
+        assert st2.state_dict()["epoch"] == 0  # still epoch 0 after consuming them
+    finally:
+        st2.close()
+
+
+def test_resume_interleaved_checkpoint_single_shard(tmp_path: Path):
+    """P1.2: resuming an interleaved checkpoint when only 1 shard remains must not
+    crash: selection picks the interleaved class and pool_size degrades to 1."""
+    from types import SimpleNamespace
+
+    d = _make_shard_dir(tmp_path, num_shards=1, num_seqs=16)
+    kw = dict(batch_size=4, seq_len=SEQ_LEN, seed=42, prefetch_batches=0, shuffle_shards=False)
+    ref = ls.InterleavedLogitShardStream(d, interleave_shards=4, **kw)
+    for _ in range(2):
+        ref.next_batch()
+    state = ref.state_dict()
+    expected_rest = [ref.next_batch() for _ in range(3)]
+    ref.close()
+
+    args = SimpleNamespace(interleave_shards=4, interleave_shards_explicit=False)
+    k, cls, _ = train_kd._select_offline_shard_stream(args, {"data_state": state}, num_shards=1)
+    assert cls is ls.InterleavedLogitShardStream  # must NOT fall back to legacy
+    st = cls(d, interleave_shards=k, **kw)
+    try:
+        st.load_state_dict(state)  # must not raise
+        for i, batch in enumerate(expected_rest):
+            assert _all_close_tuples(st.next_batch(), batch), f"batch {i}"
+    finally:
+        st.close()
+
+    # explicit interleaved mode with a single shard also selects the interleaved class
+    args2 = SimpleNamespace(interleave_shards=2, interleave_shards_explicit=True)
+    k2, cls2, _ = train_kd._select_offline_shard_stream(args2, None, num_shards=1)
+    assert cls2 is ls.InterleavedLogitShardStream and k2 == 2
+
+
+@pytest.mark.parametrize("cls_kind", ["legacy", "interleaved"])
+@pytest.mark.parametrize("compact", [True, False])
+def test_odd_klmask_positions_never_garbage(tmp_path: Path, cls_kind: str, compact: bool):
+    """P1.3: under stride=2 the builder only writes even kl_mask positions; odd
+    positions must be False even when the buffer arrives pre-filled with True."""
+    d = _make_shard_dir(tmp_path, num_shards=2, num_seqs=8, stride=2)
+    kw = dict(
+        batch_size=4,
+        seq_len=SEQ_LEN,
+        seed=42,
+        prefetch_batches=0,
+        shuffle_shards=False,
+        compact_stride2=compact,
+    )
+    if cls_kind == "legacy":
+        st = ls.OfflineLogitShardDataset(d, **kw)
+    else:
+        st = ls.InterleavedLogitShardStream(d, interleave_shards=2, **kw)
+    try:
+        orig_acquire = st._acquire_batch_buffers_unlocked
+
+        def patched(B, T, T_logits, K, full_overwrite):
+            out = orig_acquire(B, T, T_logits, K, full_overwrite)
+            out[10].fill(True)  # mask_out numpy buffer pre-filled with garbage
+            return out
+
+        st._acquire_batch_buffers_unlocked = patched
+        batch = st._build_batch_unlocked()
+        mask = batch[4].numpy()
+        assert mask.shape == (4, SEQ_LEN)
+        assert not mask[:, 1::2].any(), "odd kl_mask positions must be False"
+        assert mask[:, 0::2].all()  # even positions still reflect the targets
+    finally:
+        st.close()
+
+
+def test_subdirectory_shard_identity_keys(tmp_path: Path):
+    """P1.4: domain_a/shard_0000.zst + domain_b/shard_0000.zst must not collide;
+    keys become root-relative POSIX paths and resume stays bit-exact on both classes."""
+    root = tmp_path / "shards"
+    (root / "domain_a").mkdir(parents=True)
+    (root / "domain_b").mkdir(parents=True)
+    _write_domain_shard(root / "domain_a" / "shard_0000.zst", domain=0, num_seqs=8, seed=0)
+    _write_domain_shard(root / "domain_b" / "shard_0000.zst", domain=1, num_seqs=8, seed=1)
+    _write_domain_shard(root / "domain_a" / "shard_0001.zst", domain=2, num_seqs=8, seed=2)
+
+    kw = dict(batch_size=4, seq_len=SEQ_LEN, seed=42, prefetch_batches=0, shuffle_shards=False)
+    expected_keys = [
+        "domain_a/shard_0000.zst",
+        "domain_a/shard_0001.zst",
+        "domain_b/shard_0000.zst",
+    ]
+    st = ls.InterleavedLogitShardStream(root, interleave_shards=2, **kw)
+    try:
+        assert st._shard_keys == expected_keys
+        for _ in range(2):
+            st.next_batch()
+        state = st.state_dict()
+        assert state["shard_names"] == expected_keys
+        expected_rest = [st.next_batch() for _ in range(3)]
+    finally:
+        st.close()
+
+    st2 = ls.InterleavedLogitShardStream(root, interleave_shards=2, **kw)
+    try:
+        st2.load_state_dict(state)
+        for i, batch in enumerate(expected_rest):
+            assert _all_close_tuples(st2.next_batch(), batch), f"batch {i}"
+    finally:
+        st2.close()
+
+    leg = ls.OfflineLogitShardDataset(root, **kw)
+    try:
+        leg.next_batch()
+        lstate = leg.state_dict()
+        assert lstate["shard_names"] == expected_keys
+        expected_leg = [leg.next_batch() for _ in range(2)]
+    finally:
+        leg.close()
+    leg2 = ls.OfflineLogitShardDataset(root, **kw)
+    try:
+        leg2.load_state_dict(lstate)
+        for i, batch in enumerate(expected_leg):
+            assert _all_close_tuples(leg2.next_batch(), batch), f"legacy batch {i}"
+    finally:
+        leg2.close()
+
+    # flat layouts keep basename keys (backward compatibility with old checkpoints)
+    (tmp_path / "flat").mkdir()
+    flat = _make_shard_dir(tmp_path / "flat", num_shards=2, num_seqs=4)
+    assert ls._shard_identity_keys(sorted(flat.glob("*.zst")), flat) == ["shard_0.zst", "shard_1.zst"]
+
+
+def test_interleave_shards_validation(tmp_path: Path):
+    """P2.5: --interleave-shards < 1 must raise instead of silently becoming K=4
+    or legacy mode."""
+    from types import SimpleNamespace
+
+    with pytest.raises(SystemExit):
+        train_kd.parse_args(["--interleave-shards", "0"])
+    with pytest.raises(SystemExit):
+        train_kd.parse_args(["--interleave-shards", "-3"])
+    with pytest.raises(ValueError):
+        train_kd._select_offline_shard_stream(
+            SimpleNamespace(interleave_shards=0, interleave_shards_explicit=True), None, 4
+        )
+    with pytest.raises(ValueError):
+        train_kd._select_offline_shard_stream(
+            SimpleNamespace(interleave_shards=-2, interleave_shards_explicit=True), None, 4
+        )
+
+
+def test_interleave_shards_cap_clamped():
+    """P2.6: K above the cap is clamped with a warning (parse + selection level)."""
+    from types import SimpleNamespace
+
+    with pytest.warns(UserWarning, match="clamping"):
+        args = train_kd.parse_args(["--interleave-shards", "100000"])
+    assert args.interleave_shards == ls.MAX_INTERLEAVE_SHARDS
+    with pytest.warns(UserWarning, match="clamping"):
+        k, cls, _ = train_kd._select_offline_shard_stream(
+            SimpleNamespace(interleave_shards=10**6, interleave_shards_explicit=True), None, 8
+        )
+    assert k == ls.MAX_INTERLEAVE_SHARDS and cls is ls.InterleavedLogitShardStream
+
+
+def test_explicit_k_overrides_saved_k_on_resume(tmp_path: Path):
+    """P2.6: an explicit smaller K on resume is honored; surplus active slots are
+    parked at the head of the unopened queue with their offsets (no drops/dups)."""
+    d = _make_shard_dir(tmp_path, num_shards=4, num_seqs=8)
+    kw = dict(batch_size=4, seq_len=SEQ_LEN, seed=42, prefetch_batches=0, shuffle_shards=False)
+    st = ls.InterleavedLogitShardStream(d, interleave_shards=4, **kw)
+    consumed = []
+    for _ in range(2):
+        consumed.extend(_batch_keys(st.next_batch()))
+    state = st.state_dict()
+    st.close()
+    assert state["interleave_shards"] == 4
+
+    st2 = ls.InterleavedLogitShardStream(d, interleave_shards=2, adopt_saved_interleave=False, **kw)
+    try:
+        with pytest.warns(UserWarning, match="overrides checkpoint"):
+            st2.load_state_dict(state)
+        assert st2.interleave_shards == 2  # explicit K honored, not the saved 4
+        assert st2._pool_size == 2
+        assert len([s for s in st2._slots if s is not None]) == 2
+        assert len(st2._reopen_offsets) == 2  # surplus parked with their offsets
+        remaining = {(dom, i) for dom in range(4) for i in range(8)} - set(consumed)
+        got = []
+        for _ in range(10):
+            if st2.state_dict()["epoch"] != 0:
+                break
+            got.extend(_batch_keys(st2.next_batch()))
+        got_epoch0 = got[: len(remaining)]
+        assert len(got_epoch0) == len(remaining)
+        assert set(got_epoch0) == remaining
+        assert all(v == 1 for v in Counter(got_epoch0).values())
+    finally:
+        st2.close()
+
+
+def test_saved_k_clamped_on_load(tmp_path: Path):
+    """P2.6: a saved K outside [1, MAX_INTERLEAVE_SHARDS] is clamped cleanly."""
+    d = _make_shard_dir(tmp_path, num_shards=3, num_seqs=8)
+    kw = dict(batch_size=4, seq_len=SEQ_LEN, seed=42, prefetch_batches=0, shuffle_shards=False)
+    st = ls.InterleavedLogitShardStream(d, interleave_shards=2, **kw)
+    st.next_batch()
+    state = st.state_dict()
+    st.close()
+
+    huge = dict(state)
+    huge["interleave_shards"] = 10**6
+    st2 = ls.InterleavedLogitShardStream(d, interleave_shards=2, **kw)
+    try:
+        with pytest.warns(UserWarning):
+            st2.load_state_dict(huge)
+        assert st2.interleave_shards == ls.MAX_INTERLEAVE_SHARDS
+    finally:
+        st2.close()
+
+    zero = dict(state)
+    zero["interleave_shards"] = 0
+    st3 = ls.InterleavedLogitShardStream(d, interleave_shards=2, **kw)
+    try:
+        with pytest.warns(UserWarning):
+            st3.load_state_dict(zero)
+        assert st3.interleave_shards == 1
+        st3.next_batch()  # still functional with pool_size 1
+    finally:
+        st3.close()
+
+
+def test_next_batch_after_close_raises(tmp_path: Path):
+    """P2.7: drawing after close() must raise RuntimeError, not silently reopen."""
+    d = _make_shard_dir(tmp_path, num_shards=2, num_seqs=8)
+    st = ls.InterleavedLogitShardStream(
+        d, batch_size=4, seq_len=SEQ_LEN, seed=42, interleave_shards=2, prefetch_batches=0
+    )
+    st.next_batch()
+    st.close()
+    with pytest.raises(RuntimeError, match="closed"):
+        st.next_batch()
+    with pytest.raises(RuntimeError, match="closed"):
+        st.next_batch_with_state()
+
+
+@pytest.mark.skipif(not Path("/proc/self/fd").is_dir(), reason="requires /proc (linux)")
+def test_del_releases_fds(tmp_path: Path):
+    """P2.7: dropping a stream without close() still releases FDs via __del__."""
+    d = _make_shard_dir(tmp_path, num_shards=3, num_seqs=8)
+    base = _count_fds()
+    st = ls.InterleavedLogitShardStream(
+        d, batch_size=4, seq_len=SEQ_LEN, seed=42, interleave_shards=3, prefetch_batches=0
+    )
+    st.next_batch()
+    assert _count_fds() > base
+    del st
+    gc.collect()
+    assert _count_fds() <= base + 1
+
+
+@pytest.mark.skipif(not Path("/proc/self/fd").is_dir(), reason="requires /proc (linux)")
+def test_partial_open_error_releases_fds(tmp_path: Path):
+    """P2.7: a corrupt shard mid-pool-open must not leak already-opened FDs."""
+    d = _make_shard_dir(tmp_path, num_shards=3, num_seqs=8)
+    (d / "shard_2.zst").write_bytes(b"not-a-zstd-frame")
+    base = _count_fds()
+    with pytest.raises(Exception):
+        ls.InterleavedLogitShardStream(
+            d,
+            batch_size=4,
+            seq_len=SEQ_LEN,
+            seed=42,
+            interleave_shards=3,
+            prefetch_batches=0,
+            shuffle_shards=False,
+        )
+    gc.collect()
+    assert _count_fds() <= base + 1
+
+
+@pytest.mark.skipif(not Path("/proc/self/fd").is_dir(), reason="requires /proc (linux)")
+def test_partial_open_error_on_load_releases_fds(tmp_path: Path):
+    """P2.7: a corrupt pooled shard during load_state_dict must not leak FDs."""
+    d = _make_shard_dir(tmp_path, num_shards=3, num_seqs=8)
+    kw = dict(batch_size=4, seq_len=SEQ_LEN, seed=42, prefetch_batches=0, shuffle_shards=False)
+    st = ls.InterleavedLogitShardStream(d, interleave_shards=3, **kw)
+    st.next_batch()
+    state = st.state_dict()
+    st.close()
+    (d / "shard_1.zst").write_bytes(b"garbage")
+    base = _count_fds()
+    st2 = ls.InterleavedLogitShardStream(d, interleave_shards=3, defer_open=True, **kw)
+    try:
+        with pytest.raises(Exception):
+            st2.load_state_dict(state)
+    finally:
+        st2.close()
+    gc.collect()
+    assert _count_fds() <= base + 1
+
+
+def test_defer_open_lazy_start_and_exact_resume(tmp_path: Path):
+    """P2.8: defer_open constructs without opening shards; the first draw fills the
+    pool lazily (identical to a normal stream) and load_state_dict stays bit-exact."""
+    d = _make_shard_dir(tmp_path, num_shards=3, num_seqs=8)
+    kw = dict(batch_size=4, seq_len=SEQ_LEN, seed=42, prefetch_batches=0, shuffle_shards=False)
+    ref = ls.InterleavedLogitShardStream(d, interleave_shards=2, **kw)
+    expected_first = ref.next_batch()
+    ref.next_batch()
+    state = ref.state_dict()
+    expected_rest = [ref.next_batch() for _ in range(3)]
+    ref.close()
+
+    st = ls.InterleavedLogitShardStream(d, interleave_shards=2, defer_open=True, **kw)
+    try:
+        assert all(s is None for s in st._slots) and st._next_open == 0
+        assert _all_close_tuples(st.next_batch(), expected_first)  # lazy fill, epoch 0
+        assert st.state_dict()["epoch"] == 0
+    finally:
+        st.close()
+
+    st2 = ls.InterleavedLogitShardStream(d, interleave_shards=2, defer_open=True, **kw)
+    try:
+        st2.load_state_dict(state)
+        for i, batch in enumerate(expected_rest):
+            assert _all_close_tuples(st2.next_batch(), batch), f"batch {i}"
+    finally:
+        st2.close()
+
+
+def test_defer_open_no_eager_fds_and_lazy_prefetch(tmp_path: Path):
+    """P2.8: defer_open opens no shard FDs at construction and starts the prefetch
+    thread lazily on the first draw."""
+    d = _make_shard_dir(tmp_path, num_shards=3, num_seqs=8)
+    base = _count_fds() if Path("/proc/self/fd").is_dir() else None
+    st = ls.InterleavedLogitShardStream(
+        d,
+        batch_size=4,
+        seq_len=SEQ_LEN,
+        seed=42,
+        interleave_shards=2,
+        prefetch_batches=2,
+        shuffle_shards=False,
+        defer_open=True,
+    )
+    try:
+        assert st._thread is None  # no prefetch thread before the first draw
+        assert all(s is None for s in st._slots)
+        if base is not None:
+            assert _count_fds() <= base + 1  # no shard FDs opened eagerly
+        batch = st.next_batch()
+        assert st._thread is not None  # prefetch started lazily
+        assert batch[0].shape == (4, SEQ_LEN)
+    finally:
+        st.close()
+
+
+def test_single_header_read_on_open(tmp_path: Path, monkeypatch):
+    """P2.8: opening a shard reads its header once (no extra probe stream)."""
+    d = _make_shard_dir(tmp_path, num_shards=2, num_seqs=8)
+    calls = {"n": 0}
+    orig = ls._ZstdRegionStream
+
+    class CountingStream(orig):
+        def __init__(self, *a, **k):
+            calls["n"] += 1
+            super().__init__(*a, **k)
+
+    monkeypatch.setattr(ls, "_ZstdRegionStream", CountingStream)
+    st = ls.InterleavedLogitShardStream(
+        d,
+        batch_size=4,
+        seq_len=SEQ_LEN,
+        seed=42,
+        interleave_shards=2,
+        prefetch_batches=0,
+        shuffle_shards=False,
+    )
+    try:
+        # 2 shards x 3 regions (tokens/ids/logprobs); a header probe would add 2 more
+        assert calls["n"] == 6
+    finally:
+        st.close()
+
+
+def test_train_kd_e2e_explicit_k_reflected_in_ckpt_meta(tmp_path: Path):
+    """P2.6: explicit --interleave-shards K2 on resume is honored end to end and
+    reflected in the checkpoint's shard_interleave metadata and data_state."""
+    d = _make_shard_dir(tmp_path, num_shards=2, num_seqs=16)
+    ckpt_path = _tiny_student_ckpt(tmp_path / "student.pt")
+    out_dir = tmp_path / "kd_out"
+    common = [
+        "--student-ckpt", str(ckpt_path),
+        "--teacher-logits-dir", str(d),
+        "--out-dir", str(out_dir),
+        "--seq-len", str(SEQ_LEN),
+        "--batch-size", "2",
+        "--grad-accum", "1",
+        "--top-k", str(TOP_K),
+        "--dtype", "fp32",
+        "--device", "cpu",
+        "--no-compile",
+        "--eval-every", "0",
+        "--save-every", "2",
+        "--log-every", "1",
+        "--val-batches", "0",
+        "--seed", "42",
+    ]
+    args1 = train_kd.parse_args(common + ["--max-steps", "2"])
+    res1 = train_kd.train_kd(args1)
+    assert res1["steps"] == 2
+    ckpt1 = torch.load(out_dir / "ckpt_latest.pt", map_location="cpu", weights_only=False)
+    assert ckpt1["data_state"]["interleave_shards"] == 4
+
+    args2 = train_kd.parse_args(
+        common + ["--max-steps", "3", "--resume", "auto", "--interleave-shards", "2"]
+    )
+    res2 = train_kd.train_kd(args2)
+    assert res2["steps"] == 3
+    ckpt2 = torch.load(out_dir / "ckpt_final.pt", map_location="cpu", weights_only=False)
+    assert ckpt2["shard_interleave"] == 2  # explicit K reflected in extra meta
+    assert ckpt2["data_state"]["interleave_shards"] == 2  # and in the stream state

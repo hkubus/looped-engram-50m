@@ -36,6 +36,7 @@ from data import BinShardStream, CUDAStreamPrefetcher, parse_source_weights
 from fp8_utils import apply_fp8_training
 from logit_shards import (
     DEFAULT_INTERLEAVE_SHARDS,
+    MAX_INTERLEAVE_SHARDS,
     InterleavedLogitShardStream,
     OfflineLogitShardDataset,
     discover_logit_shards,
@@ -1155,6 +1156,16 @@ def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
     args.interleave_shards_explicit = args.interleave_shards is not None
     if args.interleave_shards is None:
         args.interleave_shards = DEFAULT_INTERLEAVE_SHARDS
+    elif int(args.interleave_shards) < 1:
+        p.error(f"--interleave-shards must be >= 1, got {args.interleave_shards}")
+    elif int(args.interleave_shards) > MAX_INTERLEAVE_SHARDS:
+        warnings.warn(
+            f"--interleave-shards {args.interleave_shards} exceeds the cap; "
+            f"clamping to {MAX_INTERLEAVE_SHARDS}",
+            UserWarning,
+            stacklevel=2,
+        )
+        args.interleave_shards = MAX_INTERLEAVE_SHARDS
     if args.temperature is None:
         args.temperature = 1.0 if str(args.teacher_logits_dir or "").strip() else 2.0
     return args
@@ -1174,13 +1185,28 @@ def _select_offline_shard_stream(
     saved K. An explicit flag is always honored (the stream classes handle
     legacy/interleaved state conversion, or fail loudly rather than misparsing).
     """
-    k = int(getattr(args, "interleave_shards", None) or DEFAULT_INTERLEAVE_SHARDS)
+    k_raw = getattr(args, "interleave_shards", None)
     explicit = bool(getattr(args, "interleave_shards_explicit", False))
+    k = int(k_raw) if k_raw is not None else DEFAULT_INTERLEAVE_SHARDS
+    if k < 1:
+        raise ValueError(f"--interleave-shards must be >= 1, got {k}")
+    if k > MAX_INTERLEAVE_SHARDS:
+        warnings.warn(
+            f"--interleave-shards {k} exceeds the cap; clamping to {MAX_INTERLEAVE_SHARDS}",
+            UserWarning,
+            stacklevel=2,
+        )
+        k = MAX_INTERLEAVE_SHARDS
     data_state = resume_payload.get("data_state") if isinstance(resume_payload, dict) else None
+    state_interleaved = isinstance(data_state, dict) and data_state.get("shard_stream") == "interleaved"
     note = ""
     if isinstance(data_state, dict) and not explicit:
-        if data_state.get("shard_stream") == "interleaved":
-            k = int(data_state.get("interleave_shards", k) or k)
+        if state_interleaved:
+            try:
+                k = int(data_state.get("interleave_shards", k))
+            except (TypeError, ValueError):
+                k = DEFAULT_INTERLEAVE_SHARDS
+            k = min(max(k, 1), MAX_INTERLEAVE_SHARDS)
             note = f"resume: interleaved data_state detected; restoring K={k}"
         else:
             k = 1
@@ -1188,6 +1214,11 @@ def _select_offline_shard_stream(
                 "resume: legacy single-shard data_state detected; keeping the sequential "
                 "shard stream for bit-exact resume (pass --interleave-shards K>1 to enable mixing)"
             )
+    if state_interleaved or (explicit and k > 1):
+        # interleaved checkpoint (or explicit interleaved mode): always use the
+        # interleaved class, even with a single shard (pool_size degrades to 1 and
+        # the stream stays well-defined instead of crashing on load)
+        return k, InterleavedLogitShardStream, note
     if k <= 1 or num_shards <= 1:
         return 1, OfflineLogitShardDataset, note
     return k, InterleavedLogitShardStream, note
@@ -1735,6 +1766,13 @@ def train_kd(
         )
         if stream_cls is InterleavedLogitShardStream:
             offline_kwargs["interleave_shards"] = interleave_k
+            if isinstance(resume_payload, dict) and "data_state" in resume_payload:
+                # avoid eagerly opening epoch-0 shards that load_state_dict would
+                # immediately close and reopen; an explicit K overrides the saved K
+                offline_kwargs["defer_open"] = True
+                offline_kwargs["adopt_saved_interleave"] = not bool(
+                    getattr(args, "interleave_shards_explicit", False)
+                )
         if "return_logz" in inspect.signature(stream_cls.__init__).parameters:
             try:
                 if _probe_shards and all(
@@ -1905,7 +1943,11 @@ def train_kd(
         "teacher_logits_dir": teacher_logits_dir,
         "teacher_stride": offline_stream.stride if offline_stream is not None else 1,
         "teacher_top_k": offline_stream.top_k if offline_stream is not None else args.top_k,
-        "shard_interleave": int(offline_interleave_k),
+        "shard_interleave": (
+            int(getattr(offline_stream, "interleave_shards", offline_interleave_k))
+            if offline_stream is not None
+            else 1
+        ),
     }
 
     def _kd_ckpt_extra_meta() -> dict[str, Any]:
