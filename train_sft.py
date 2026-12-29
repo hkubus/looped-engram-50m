@@ -373,8 +373,13 @@ def _truncate_sft_conversation(
             pred_ids: list[int] = []
             pred_mask: list[bool] = []
         else:
-            assistant_min = header_len + 1  # header + >=1 supervised token
-            pred_budget = chunk_len - assistant_min
+            # P1-1 round 5: split the budget so the assistant turn keeps a
+            # meaningful share (at least half the chunk, or its full turn when
+            # shorter) instead of handing everything to the predecessor and
+            # leaving a 1-token empty assistant target.
+            asst_turn_len = bounds[t0 + 1] - seg_start
+            want_asst = min(asst_turn_len, max(header_len + 1, chunk_len // 2))
+            pred_budget = chunk_len - want_asst
             if pred_budget <= 0:
                 return None
             pred = _predecessor_tokens(pred_budget)
@@ -1821,12 +1826,24 @@ def train_sft(
     # does not jump; the probe (which measures the ratio at the resume cursor,
     # not at the original run start) is then unnecessary.
     saved_total_steps = None
+    saved_max_tokens = None
     if resume_payload is not None:
         raw_saved = resume_payload.get("total_steps")
         if isinstance(raw_saved, (int, float)) and not isinstance(raw_saved, bool):
             saved_total_steps = int(raw_saved)
+        raw_mt = resume_payload.get("max_tokens")
+        if isinstance(raw_mt, (int, float)) and not isinstance(raw_mt, bool):
+            saved_max_tokens = int(raw_mt)
+    # P2 round 5: only reuse the persisted schedule when the token budget did
+    # NOT change — a different --max-tokens must recompute total_steps.
+    max_tokens_changed = (
+        saved_max_tokens is not None and saved_max_tokens != int(args.max_tokens or 0)
+    )
     reuse_saved_total = (
-        saved_total_steps is not None and saved_total_steps > 0 and args.max_steps <= 0
+        saved_total_steps is not None
+        and saved_total_steps > 0
+        and args.max_steps <= 0
+        and not max_tokens_changed
     )
     if budget_from_real_tokens and not reuse_saved_total:
         real_before = _consumed_real_tokens()
@@ -2084,6 +2101,7 @@ def train_sft(
                     extra_meta={
                         "loop_range": {"min": loop_min, "max": loop_max},
                         "total_steps": total_steps,  # P1-6: LR continuity on resume
+                        "max_tokens": int(args.max_tokens or 0),  # P2 round 5: budget-change detection
                         **({"stage": args.stage_tag} if getattr(args, "stage_tag", "") else {}),
                         **({"init_from": init_from_meta} if init_from_meta else {}),
                     },
@@ -2117,6 +2135,7 @@ def train_sft(
                 extra_meta={
                     "loop_range": {"min": loop_min, "max": loop_max},
                     "total_steps": total_steps,
+                    "max_tokens": int(args.max_tokens or 0),
                     **({"stage": args.stage_tag} if getattr(args, "stage_tag", "") else {}),
                     **({"init_from": init_from_meta} if init_from_meta else {}),
                 },

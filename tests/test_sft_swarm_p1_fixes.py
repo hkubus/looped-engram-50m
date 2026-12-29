@@ -24,6 +24,7 @@ Covers (all on top of aecd324):
 from __future__ import annotations
 
 import json
+import math
 import os
 import subprocess
 import sys
@@ -360,21 +361,20 @@ def test_pack_truncation_p0_1_oversized_user_turn():
     assert out_ids[5:] == asst_t
     assert any(out_mask)
     assert 11 not in out_ids and 12 not in out_ids  # sys turn NOT spliced in
-    # Budget too small for the whole assistant turn + a minimal truncated user
-    # turn, but enough for the windowed path: the user turn is truncated and the
-    # assistant turn is windowed (header + last supervised token) behind it.
+    # Budget fits a minimal truncated user turn + a windowed assistant turn
+    # (P1-1 round 5 budget split: the assistant keeps at least half the chunk):
+    # the user turn is truncated and the assistant turn is windowed behind it.
     out2_ids, out2_mask = train_sft._truncate_sft_conversation(
-        ids, mask, len(asst_t) + 2, _IM, im_end_id=_IE, newline_ids=[_NL]
+        ids, mask, len(asst_t) + 3, _IM, im_end_id=_IE, newline_ids=[_NL]
     )
     assert out2_ids[:5] == [_IM, 13, 139, _IE, _NL]  # truncated user turn first
-    assert len(out2_ids) <= len(asst_t) + 2
+    assert len(out2_ids) <= len(asst_t) + 3
     assert any(out2_mask)
     assert 11 not in out2_ids and 12 not in out2_ids  # sys turn NOT spliced in
-    # Budget too small even for the windowed path (no room for a minimal
-    # truncated user turn ahead of the assistant header): the record is SKIPPED
-    # rather than emitting a userless [asst].
+    # Budget one token smaller: no room for a minimal truncated user turn ahead
+    # of the assistant share -> the record is SKIPPED, never a userless [asst].
     out3_ids, out3_mask = train_sft._truncate_sft_conversation(
-        ids, mask, len(asst_t), _IM, im_end_id=_IE, newline_ids=[_NL]
+        ids, mask, len(asst_t) + 2, _IM, im_end_id=_IE, newline_ids=[_NL]
     )
     assert out3_ids == [] and out3_mask == []
     # Budget fits everything -> no truncation.
@@ -1789,6 +1789,15 @@ def test_final_ckpt_actual_step_and_total_steps_persistence(tmp_path: Path, caps
     args2 = train_sft.parse_args(_tiny_sft_args(data, out, ["--max-tokens", "40", "--resume", "auto"]))
     train_sft.train_sft(args2, tokenizer=tok, model_overrides=_tiny_v4_overrides())
     assert "reusing persisted total_steps=3" in capsys.readouterr().out
+    # P2 round 5: a CHANGED --max-tokens must NOT reuse the persisted schedule.
+    capsys.readouterr()
+    args3 = train_sft.parse_args(_tiny_sft_args(data, out, ["--max-tokens", "80", "--resume", "auto"]))
+    train_sft.train_sft(args3, tokenizer=tok, model_overrides=_tiny_v4_overrides())
+    out3 = capsys.readouterr().out
+    assert "reusing persisted total_steps" not in out3
+    ck3 = torch.load(str(out / "ckpt_final.pt"), map_location="cpu", weights_only=False)
+    assert ck3["max_tokens"] == 80
+    assert ck3["total_steps"] == 80 // 11  # recomputed from the new budget
 
 
 def test_iter_padded_real_len_off_by_one():
@@ -1919,3 +1928,138 @@ def test_openr1_empty_think_block_rejected():
     assert p3.format_openr1_row(whitespace_think, tok) is None
     filled = dict(base_row, solution="<think>\n2+2=4\n</think>\n\\boxed{4}")
     assert p3.format_openr1_row(filled, tok) is not None
+
+
+# ---------------------------------------------------------------------------
+# Gate round 5: P0-1 sympy guard bypasses (left-nested Pow, exp args, compound)
+# ---------------------------------------------------------------------------
+
+
+def test_sympy_round5_hang_payloads_reject_fast():
+    """P0-1 round 5: the previously-hanging payloads must reject in <5ms
+    (all are definitive AST-guard rejects, so sympy is never even imported)."""
+    payloads = [
+        "(((10**100)**100)**100)**100",  # left-nested Pow tower
+        "floor(exp(9999999))",           # unbounded exp inside floor
+        "sin(exp(9999999))",             # unbounded exp inside sin
+        "(x+y+z+w)**100",                # multivariate polynomial expansion
+    ]
+    for payload in payloads:
+        start = time.perf_counter()
+        result = eval_reasoning.math_answers_equal(payload, "1")
+        elapsed = time.perf_counter() - start
+        assert result is False, payload
+        assert elapsed < 0.005, f"{payload!r} took {elapsed * 1000:.1f}ms"
+        assert eval_reasoning._try_sympy_equal(payload, "1") is None
+    # atomic bases keep the wider exponent limit; compound bases are capped at 8
+    assert eval_reasoning._sympy_ast_check("2**100") is True
+    assert eval_reasoning._sympy_ast_check("x**100") is True
+    assert eval_reasoning._sympy_ast_check("(x+1)**2") is True
+    assert eval_reasoning._sympy_ast_check("(x+1)**100") is False
+    assert eval_reasoning._sympy_ast_check("((2**3)**2)") is False
+
+
+# ---------------------------------------------------------------------------
+# Gate round 5: P1-1 windowed single turn must keep a real assistant share
+# ---------------------------------------------------------------------------
+
+
+def test_windowed_single_turn_keeps_substantial_assistant_share():
+    """P1-1 round 5: [user(200), asst(200)] at chunk_len=100 must keep a
+    substantial supervised assistant share, not a 1-token empty target."""
+    im_start, im_end, nl = 248045, 248046, 248047
+    user_turn = [im_start, 11, nl] + list(range(1000, 1000 + 195)) + [im_end, nl]  # 200
+    asst_header = [im_start, 22, nl]                                                # 3
+    asst_turn = asst_header + list(range(2000, 2000 + 195)) + [im_end, nl]          # 200
+    ids = user_turn + asst_turn
+    mask = (
+        [False] * len(user_turn)
+        + [False] * len(asst_header)
+        + [True] * 195
+        + [True, False]  # im_end supervised, trailing newline not
+    )
+    chunk_len = 100
+    out_ids, out_mask = train_sft._truncate_sft_conversation(
+        ids, mask, chunk_len, im_start, im_end_id=im_end, newline_ids=[nl]
+    )
+    assert 0 < len(out_ids) <= chunk_len
+    sup = sum(1 for m in out_mask if m)
+    assert sup >= 20, f"only {sup} supervised assistant tokens kept (empty-target crush)"
+    # the truncated user turn still precedes the intact assistant header
+    assert out_ids[0] == im_start
+    assert im_end in out_ids
+    asst_off = out_ids.index(im_start, 1)
+    assert out_ids[asst_off + 1] == 22 and out_ids[asst_off + 2] == nl
+
+
+# ---------------------------------------------------------------------------
+# Gate round 5: P2-3/P2-4 implicit multiplication + sci-exp digit check
+# ---------------------------------------------------------------------------
+
+
+def test_sympy_implicit_multiplication_round5():
+    """P2 round 5: implicit multiplication resolves through sympy's parser."""
+    pytest.importorskip("sympy")
+    # single-letter variable before "(" is multiplication, not a call
+    assert eval_reasoning.math_answers_equal("x(x+1)", "x^2 + x") is True
+    # adjacent letters/digits resolve through sympy's implicit multiplication
+    assert eval_reasoning.math_answers_equal("2xa", "2*a*x") is True
+    assert eval_reasoning.math_answers_equal("2x", "x*2") is True
+    # denied functions still never reach sympy, even when small
+    assert eval_reasoning._try_sympy_equal("factorial(3)", "6") is None
+    assert eval_reasoning._try_sympy_equal("binomial(4,2)", "6") is None
+
+
+def test_sympy_sci_exp_requires_preceding_digit():
+    """P2 round 5: 'base20 + 1' is a variable name, not scientific notation."""
+    assert eval_reasoning._sympy_input_safe("base20 + 1") is True
+    assert eval_reasoning._sympy_input_safe("1e999999") is False
+    assert eval_reasoning._sympy_input_safe("1e-500000") is False
+    assert eval_reasoning._sympy_input_safe("1e17") is False
+    assert eval_reasoning._sympy_input_safe("1e5") is True
+
+
+# ---------------------------------------------------------------------------
+# Gate round 5: P2-5 bbh_bool pre-verb negators + neither/nor preservation
+# ---------------------------------------------------------------------------
+
+
+def test_bbh_bool_round5_negator_preservation():
+    """P2 round 5: pre-verb negators and neither/nor survive clause breaks."""
+    assert eval_reasoning.extract_bool_answer("It never evaluates to true.") == "False"
+    assert eval_reasoning.extract_bool_answer("This never gives true.") == "False"
+    assert eval_reasoning.extract_bool_answer("It is neither true nor is it false.") is None
+    # round-4 equation cases still hold
+    assert eval_reasoning.extract_bool_answer("not False evaluates to True") == "True"
+    assert eval_reasoning.extract_bool_answer("not True is False") == "False"
+    # clause-boundary cases still hold
+    assert eval_reasoning.extract_bool_answer("he is not sure it is true") == "True"
+    assert eval_reasoning.extract_bool_answer("the claim is not true") == "False"
+    assert eval_reasoning.extract_bool_answer("neither true nor false") is None
+
+
+# ---------------------------------------------------------------------------
+# Gate round 5: P2-7 eval_mc per_loop NaN acc_norm without acc fails closed
+# ---------------------------------------------------------------------------
+
+
+def test_eval_gate_mc_nan_acc_norm_without_acc_fails_closed():
+    """P2 round 7: NaN acc_norm with no acc fallback propagates, never drops."""
+    mc = {"tasks": [{"ensemble": {"per_loop": [
+        {"num_loops": 4, "acc_norm": float("nan")},
+        {"num_loops": 8, "acc_norm": 0.6},
+    ]}}], "mean_acc_norm": 0.5}
+    accs = merge_wise_ft.extract_loop_accs(mc)
+    assert 4 in accs and math.isnan(accs[4]) and accs[8] == 0.6
+    cand = {"tasks": [{"ensemble": {"per_loop": [
+        {"num_loops": 4, "acc_norm": 0.5},
+        {"num_loops": 8, "acc_norm": 0.6},
+    ]}}], "mean_acc_norm": 0.55}
+    dec = merge_wise_ft.eval_gate_decision(cand, mc)
+    assert dec["promote"] is False
+    assert dec["reason"].startswith("loop_metric_missing")
+    # a finite acc fallback still wins over a NaN acc_norm
+    mc_fallback = {"tasks": [{"ensemble": {"per_loop": [
+        {"num_loops": 4, "acc": 0.3, "acc_norm": float("nan")},
+    ]}}]}
+    assert merge_wise_ft.extract_loop_accs(mc_fallback)[4] == pytest.approx(0.3)

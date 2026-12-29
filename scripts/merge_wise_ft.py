@@ -732,15 +732,22 @@ def extract_loop_accs(summary: dict[str, Any]) -> dict[int, float]:
                 for pl in per:
                     if not isinstance(pl, dict):
                         continue
-                    # P2-9: prefer acc_norm (matches the eval_mc headline
-                    # metric), fall back to acc.
+                    # P2-9/P2-7: prefer acc_norm (matches the eval_mc headline
+                    # metric), fall back to acc. A NaN/Inf acc_norm with no
+                    # finite acc fallback must PROPAGATE the NaN (kept by _add)
+                    # so the gate fails closed instead of dropping the loop.
                     acc_val = pl.get("acc_norm")
-                    if (
-                        isinstance(acc_val, bool)
-                        or not isinstance(acc_val, (int, float))
-                        or not math.isfinite(float(acc_val))
-                    ):
+                    if isinstance(acc_val, bool) or not isinstance(acc_val, (int, float)):
                         acc_val = pl.get("acc")
+                    elif not math.isfinite(float(acc_val)):
+                        alt = pl.get("acc")
+                        if (
+                            isinstance(alt, (int, float))
+                            and not isinstance(alt, bool)
+                            and math.isfinite(float(alt))
+                        ):
+                            acc_val = alt
+                        # else: keep the NaN/Inf so the gate fails closed.
                     _add(pl.get("num_loops"), acc_val)
     return {k: sum(v) / len(v) for k, v in per_loop.items() if v}
 
