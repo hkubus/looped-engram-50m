@@ -579,6 +579,12 @@ def merge_checkpoints(
 
     # Exclusive-fact retention gate (arXiv:2612.30467): probe BEFORE writing
     # anything so a rejected merge leaves no artifact behind.
+    # When --keep-engram-from ft (or an explicit soup source) is set, Engram keys
+    # are copied verbatim from that source (zero cross-source averaging), so exempt
+    # those keys from self-rejection under the cross-source retention gate (e.g. when
+    # SFT weight decay slightly lowers ft norms below base norms). Keeping "base" in
+    # WiSE-FT still checks against discarding ft-exclusive facts unless
+    # --min-engram-retention 0 is passed explicitly.
     retention_probe: Optional[dict[str, Any]] = None
     if min_engram_retention > 0.0 or any(
         is_engram_key(k) and isinstance(v, torch.Tensor) and v.is_floating_point()
@@ -587,15 +593,44 @@ def merge_checkpoints(
         retention_probe = engram_exclusive_retention(
             state_dicts, merged_sd, norm_w, chunk_rows=retention_chunk_rows
         )
-        if min_engram_retention > 0.0 and retention_probe["retention"] < min_engram_retention:
-            raise RetentionGateError(
-                f"engram exclusive-fact retention {retention_probe['retention']:.4f} "
-                f"< required {min_engram_retention:.4f} "
-                f"({retention_probe['retained_rows']}/{retention_probe['contested_rows']} "
-                f"exclusive rows retained); refusing to write {out_path}. "
-                f"Use --keep-engram-from base|ft or --engram-alpha to control Engram "
-                f"merging explicitly, or --min-engram-retention 0 to disable the gate."
+        exempt_keep = keep_idx is not None and not (mode == "wise_ft" and keep_idx == 0)
+        if exempt_keep:
+            retention_probe["gate_exempt"] = True
+            retention_probe["keep_engram_from"] = str(keep_engram_from)
+            retention_probe["gate_passed"] = True
+        else:
+            retention_probe["gate_exempt"] = False
+            gate_passed = (
+                min_engram_retention <= 0.0
+                or retention_probe["retention"] >= min_engram_retention
             )
+            retention_probe["gate_passed"] = gate_passed
+            if not gate_passed:
+                if keep_idx is not None:
+                    guidance = (
+                        f"--keep-engram-from {keep_engram_from!r} discarded fine-tuned Engram rows. "
+                        f"Pass --keep-engram-from ft to preserve fine-tuned Engram weights verbatim, "
+                        f"or pass --min-engram-retention 0 to explicitly discard them."
+                    )
+                elif engram_alpha is not None:
+                    guidance = (
+                        f"Adjust --engram-alpha (currently {engram_alpha}) closer to 1.0, "
+                        f"pass --keep-engram-from ft to copy fine-tuned Engram weights verbatim "
+                        f"(exempting them from the averaging retention gate), or "
+                        f"pass --min-engram-retention 0 to disable the gate."
+                    )
+                else:
+                    guidance = (
+                        "Pass --keep-engram-from ft to copy fine-tuned Engram weights verbatim "
+                        "(exempting them from the averaging retention gate), adjust "
+                        "--engram-alpha, or pass --min-engram-retention 0 to disable the gate."
+                    )
+                raise RetentionGateError(
+                    f"engram exclusive-fact retention {retention_probe['retention']:.4f} "
+                    f"< required {min_engram_retention:.4f} "
+                    f"({retention_probe['retained_rows']}/{retention_probe['contested_rows']} "
+                    f"exclusive rows retained); refusing to write {out_path}. {guidance}"
+                )
 
 
     # Preserve metadata from the first (base) checkpoint (heavy keys already dropped).

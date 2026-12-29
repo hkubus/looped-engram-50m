@@ -157,25 +157,139 @@ def _cp_free_gib(pw: str | None = None) -> float | None:
 MIN_FREE_GIB = 12.0
 
 
+def _shard_output_name(input_name: str) -> str:
+    """Derive `.logits.zst` output filename cleanly for `.bin.zst`, `.zst`, `.bin`, or arbitrary names."""
+    if input_name.endswith(".bin.zst"):
+        return input_name[: -len(".bin.zst")] + ".logits.zst"
+    if input_name.endswith(".zst"):
+        return input_name[: -len(".zst")] + ".logits.zst"
+    if input_name.endswith(".bin"):
+        return input_name[: -len(".bin")] + ".logits.zst"
+    return f"{input_name}.logits.zst"
+
+
+def _is_valid_sha256_hex(val: Any) -> bool:
+    return (
+        isinstance(val, str)
+        and len(val) == 64
+        and all(c in "0123456789abcdefABCDEF" for c in val)
+    )
+
+
+def _cp_get_manifest(pw: str | None = None) -> dict[str, Any] | None:
+    import requests
+
+    url = f"{CP_LOGITS_BASE}/manifest.json"
+    headers = _cp_auth_header(pw) if pw else {}
+    r = requests.get(url, headers=headers, timeout=30)
+    if r.status_code == 404:
+        return None
+    r.raise_for_status()
+    data = r.json()
+    return data if isinstance(data, dict) else None
+
+
+def _filter_pending_remote_shards(
+    targets: list[str],
+    remote_logits: dict[str, int],
+    remote_manifest: dict[str, Any] | None,
+    *,
+    expected_teacher: str = MODEL_REPO,
+    expected_top_k: int = 8,
+    expected_stride: int = 1,
+) -> tuple[list[str], list[str]]:
+    """Return `(pending, skipped)` gating remote resume on remote manifest.json verification.
+
+    A target shard is skipped only if its derived `.logits.zst` file exists remotely AND
+    matches a non-truncated remote `manifest.json` entry on `compressed_bytes`, `teacher`,
+    `top_k`, `stride`, and a valid 64-hex `sha256`.
+    """
+    manifest_by_name: dict[str, dict[str, Any]] = {}
+    if isinstance(remote_manifest, dict):
+        for entry in remote_manifest.get("shards", []):
+            if isinstance(entry, dict) and isinstance(entry.get("filename"), str):
+                manifest_by_name[entry["filename"]] = entry
+
+    pending: list[str] = []
+    skipped: list[str] = []
+    for s in targets:
+        out_name = _shard_output_name(s)
+        remote_sz = remote_logits.get(out_name)
+        entry = manifest_by_name.get(out_name)
+        if remote_sz is None or entry is None:
+            if remote_sz is not None and entry is None:
+                print(
+                    f"[gpu] remote shard {out_name} ({remote_sz:,} B) missing from manifest.json; will re-extract",
+                    flush=True,
+                )
+            pending.append(s)
+            continue
+
+        try:
+            comp_bytes = int(entry.get("compressed_bytes", -1))
+            entry_top_k = int(entry.get("top_k", -1))
+            entry_stride = int(entry.get("stride", -1))
+        except (TypeError, ValueError):
+            comp_bytes, entry_top_k, entry_stride = -1, -1, -1
+
+        entry_teacher = entry.get("teacher")
+        entry_sha = entry.get("sha256")
+        is_truncated = bool(entry.get("truncated", False))
+
+        valid = (
+            not is_truncated
+            and comp_bytes > 0
+            and int(remote_sz) == comp_bytes
+            and entry_teacher == expected_teacher
+            and entry_top_k == int(expected_top_k)
+            and entry_stride == int(expected_stride)
+            and _is_valid_sha256_hex(entry_sha)
+        )
+        if valid:
+            print(
+                f"[gpu] skipping verified remote shard {out_name} "
+                f"({remote_sz:,} B, sha256={entry_sha[:12]}...)",
+                flush=True,
+            )
+            skipped.append(s)
+        else:
+            print(
+                f"[gpu] remote shard {out_name} failed manifest verification "
+                f"(remote_sz={remote_sz}, manifest_sz={comp_bytes}, teacher={entry_teacher!r}, "
+                f"top_k={entry_top_k}, stride={entry_stride}, truncated={is_truncated}, "
+                f"sha_ok={_is_valid_sha256_hex(entry_sha)}); will re-extract",
+                flush=True,
+            )
+            pending.append(s)
+    return pending, skipped
+
+
 def _cp_put_file(local_path: Path, remote_name: str, pw: str, *, max_retries: int = 4) -> None:
     import requests
+
+    if not local_path.is_file():
+        raise FileNotFoundError(f"Local shard missing before upload: {local_path}")
 
     url = f"{CP_LOGITS_BASE}/{remote_name}"
     headers = _cp_auth_header(pw)
     local_sz = local_path.stat().st_size
     last_err: Exception | None = None
+    put_ok = False
     for attempt in range(max_retries):
         try:
-            # Remove any existing partial file first so copyparty doesn't rename retries.
-            del_r = requests.delete(url, headers=headers, timeout=30)
-            if del_r.status_code not in (200, 204, 404):
-                del_r.raise_for_status()
-            with local_path.open("rb") as f:
-                r = requests.put(url, data=f, headers=headers, timeout=(60, 7200))
-            r.raise_for_status()
+            if not put_ok:
+                # Remove any existing partial file first so copyparty doesn't rename retries.
+                del_r = requests.delete(url, headers=headers, timeout=30)
+                if del_r.status_code not in (200, 204, 404):
+                    del_r.raise_for_status()
+                with local_path.open("rb") as f:
+                    r = requests.put(url, data=f, headers=headers, timeout=(60, 7200))
+                r.raise_for_status()
+                put_ok = True
             remote_files = _cp_list_files(CP_LOGITS_BASE, pw)
             remote_sz = remote_files.get(remote_name, -1)
             if remote_sz != local_sz:
+                put_ok = False
                 raise RuntimeError(
                     f"size mismatch after upload for {remote_name}: local={local_sz} remote={remote_sz}"
                 )
@@ -190,48 +304,92 @@ def _cp_put_file(local_path: Path, remote_name: str, pw: str, *, max_retries: in
     raise last_err
 
 
-def _cp_merge_and_put_manifest(new_entry: dict[str, Any], pw: str, *, max_retries: int = 4) -> dict[str, Any]:
+def _cp_merge_and_put_manifest(
+    new_entry: dict[str, Any],
+    pw: str,
+    *,
+    max_retries: int = 4,
+    backup_dir: Path | None = None,
+) -> dict[str, Any]:
     import requests
+    import tempfile
 
     url = f"{CP_LOGITS_BASE}/manifest.json"
     headers = _cp_auth_header(pw)
-    last_err: Exception | None = None
+
+    # Phase 1: Fetch and merge ONCE before any DELETE so a transient PUT failure never
+    # re-GETs a 404 or wipes the remote manifest.
+    orig_manifest: dict[str, Any] | None = None
+    fetch_err: Exception | None = None
     for attempt in range(max_retries):
         try:
             r = requests.get(url, headers=headers, timeout=30)
             r.raise_for_status()
-            manifest = r.json()
-            shards_by_name: dict[str, dict[str, Any]] = {}
-            for entry in manifest.get("shards", []):
-                if isinstance(entry, dict) and isinstance(entry.get("filename"), str):
-                    shards_by_name[entry["filename"]] = entry
-            shards_by_name[new_entry["filename"]] = new_entry
-            ordered = [shards_by_name[k] for k in sorted(shards_by_name.keys())]
-            versions = sorted({int(e.get("format_version", 1)) for e in ordered})
-            manifest.update(
-                {
-                    "manifest_version": 1,
-                    "shard_format_version": versions[-1] if versions else 2,
-                    "num_shards": len(ordered),
-                    "total_seqs": sum(int(e.get("num_seqs", 0)) for e in ordered),
-                    "total_tokens": sum(int(e.get("num_tokens", 0)) for e in ordered),
-                    "total_compressed_bytes": sum(int(e.get("compressed_bytes", 0)) for e in ordered),
-                    "updated_at": datetime.datetime.now(datetime.timezone.utc).isoformat(),
-                    "shards": ordered,
-                }
-            )
-            payload = (json.dumps(manifest, indent=2) + "\n").encode("utf-8")
-            # copyparty renames duplicates on PUT unless the existing file is deleted first.
-            del_r = requests.delete(url, headers=headers, timeout=30)
-            if del_r.status_code not in (200, 204, 404):
-                del_r.raise_for_status()
-            put_r = requests.put(url, data=payload, headers=headers, timeout=60)
-            put_r.raise_for_status()
+            orig_manifest = r.json()
+            break
+        except Exception as e:
+            fetch_err = e
+            if attempt + 1 < max_retries:
+                time.sleep(min(20.0, 2.0 * (2**attempt)))
+    if orig_manifest is None:
+        assert fetch_err is not None
+        raise fetch_err
+
+    # Persist a local pre-delete backup of the original manifest before modifying remote state.
+    bdir = backup_dir
+    if bdir is None:
+        bdir = (CACHE_ROOT / "manifest_backups") if CACHE_ROOT.exists() else (Path(tempfile.gettempdir()) / "modal_extract_manifest_backups")
+    backup_path: Path | None = None
+    try:
+        bdir.mkdir(parents=True, exist_ok=True)
+        ts = datetime.datetime.now(datetime.timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
+        backup_path = bdir / f"manifest.pre_delete.{ts}.json"
+        backup_path.write_text(json.dumps(orig_manifest, indent=2) + "\n", encoding="utf-8")
+    except Exception as backup_err:
+        print(f"[manifest] warning: failed to write local pre-delete backup: {backup_err}", flush=True)
+        backup_path = None
+
+    manifest = dict(orig_manifest)
+    shards_by_name: dict[str, dict[str, Any]] = {}
+    for entry in manifest.get("shards", []):
+        if isinstance(entry, dict) and isinstance(entry.get("filename"), str):
+            shards_by_name[entry["filename"]] = entry
+    shards_by_name[new_entry["filename"]] = new_entry
+    ordered = [shards_by_name[k] for k in sorted(shards_by_name.keys())]
+    versions = sorted({int(e.get("format_version", 1)) for e in ordered})
+    manifest.update(
+        {
+            "manifest_version": 1,
+            "shard_format_version": versions[-1] if versions else 2,
+            "num_shards": len(ordered),
+            "total_seqs": sum(int(e.get("num_seqs", 0)) for e in ordered),
+            "total_tokens": sum(int(e.get("num_tokens", 0)) for e in ordered),
+            "total_compressed_bytes": sum(int(e.get("compressed_bytes", 0)) for e in ordered),
+            "updated_at": datetime.datetime.now(datetime.timezone.utc).isoformat(),
+            "shards": ordered,
+        }
+    )
+    payload = (json.dumps(manifest, indent=2) + "\n").encode("utf-8")
+
+    # Phase 2: Delete + PUT + verify using the in-memory merged payload (never re-GET orig_manifest).
+    last_err: Exception | None = None
+    put_ok = False
+    for attempt in range(max_retries):
+        try:
+            if not put_ok:
+                # copyparty renames duplicates on PUT unless the existing file is deleted first.
+                del_r = requests.delete(url, headers=headers, timeout=30)
+                if del_r.status_code not in (200, 204, 404):
+                    del_r.raise_for_status()
+                put_r = requests.put(url, data=payload, headers=headers, timeout=60)
+                put_r.raise_for_status()
+                put_ok = True
             # Re-fetch to verify persisted JSON matches num_shards.
             chk = requests.get(url, headers=headers, timeout=30)
             chk.raise_for_status()
             chk_data = chk.json()
             if chk_data.get("num_shards") != len(ordered):
+                put_ok = False
                 raise RuntimeError(
                     f"manifest verify mismatch: expected num_shards={len(ordered)} got {chk_data.get('num_shards')}"
                 )
@@ -241,6 +399,11 @@ def _cp_merge_and_put_manifest(new_entry: dict[str, Any], pw: str, *, max_retrie
             if attempt + 1 < max_retries:
                 time.sleep(min(20.0, 2.0 * (2**attempt)))
     assert last_err is not None
+    if backup_path is not None:
+        raise RuntimeError(
+            f"Failed to upload merged manifest.json after {max_retries} attempts "
+            f"(pre-delete backup saved at {backup_path}): {last_err}"
+        ) from last_err
     raise last_err
 
 
@@ -429,13 +592,15 @@ def run_gpu_extract(
     targets = shard_names or TARGET_SHARDS
     if smoke_batches == 0 and skip_existing_remote:
         remote_logits = _cp_list_files(CP_LOGITS_BASE, pw)
-        pending = []
-        for s in targets:
-            out_name = s.replace(".bin.zst", ".logits.zst")
-            if out_name in remote_logits and remote_logits[out_name] > 2_000_000_000:
-                print(f"[gpu] skipping already-uploaded remote shard {out_name} ({remote_logits[out_name]:,} B)", flush=True)
-            else:
-                pending.append(s)
+        remote_manifest = _cp_get_manifest(pw)
+        pending, _skipped = _filter_pending_remote_shards(
+            targets,
+            remote_logits,
+            remote_manifest,
+            expected_teacher=MODEL_REPO,
+            expected_top_k=8,
+            expected_stride=1,
+        )
         targets = pending
         if not targets:
             print("[gpu] all target shards already uploaded!", flush=True)
@@ -548,7 +713,7 @@ def run_gpu_extract(
                 break
 
             in_path = INPUT_DIR / name
-            out_name = name.replace(".bin.zst", ".logits.zst")
+            out_name = _shard_output_name(name)
             out_path = out_dir / out_name
             print(f"[extract] === shard {idx + 1}/{len(targets)}: {name} -> {out_name} ===", flush=True)
 

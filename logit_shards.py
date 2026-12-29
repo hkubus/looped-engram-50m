@@ -1441,19 +1441,21 @@ class OfflineLogitShardDataset:
                         # The exact shard we were on still exists: resume mid-shard.
                         self._order_idx = saved_pos_to_new_pos[saved_order_idx]
                         self._seq_offset = saved_seq_offset
+                    elif saved_order_idx >= len(saved_names):
+                        # Exact epoch boundary: mark epoch exhausted so next read
+                        # increments `_epoch` instead of replaying the previous epoch.
+                        self._order_idx = len(self._order)
+                        self._seq_offset = 0
                     else:
                         # The shard we were on was deleted (wave-1 cleanup).
                         # Advance to the next saved shard (in original order) that
-                        # still exists; if none, start from the new shards.
+                        # still exists; if none, start from unseen shards (or end of epoch).
                         self._seq_offset = 0
-                        self._order_idx = 0
+                        self._order_idx = len(saved_pos_to_new_pos)
                         for saved_pos in range(saved_order_idx + 1, len(saved_names)):
                             if saved_pos in saved_pos_to_new_pos:
                                 self._order_idx = saved_pos_to_new_pos[saved_pos]
                                 break
-                        # If no later saved shard exists, _order_idx stays 0 which
-                        # points to the first entry of new_order (either the
-                        # earliest surviving saved shard or a new wave-2 shard).
             elif isinstance(saved_order, list) and len(saved_order) == len(self.shard_paths):
                 # Legacy path: index-based order with matching shard count
                 self._order = [int(i) for i in saved_order]

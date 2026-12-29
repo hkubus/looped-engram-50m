@@ -601,6 +601,8 @@ def _finalize_chatml_record(
                 return None
         if role == "assistant" and has_degenerate_repetition(content):
             return None
+        if contamination_filter is not None and contamination_filter.is_contaminated(content):
+            return None
         n_tok = count_tokens(tokenizer, content)
         if role == "assistant":
             if n_tok < 1 or n_tok > max_assistant_tokens:
@@ -608,8 +610,6 @@ def _finalize_chatml_record(
             assistant_toks += n_tok
             has_assistant = True
         elif role == "user":
-            if contamination_filter is not None and contamination_filter.is_contaminated(content):
-                return None
             has_user = True
         total_toks += n_tok + 6  # ChatML header/im_end/newline overhead per turn
         if total_toks > max_total_tokens:

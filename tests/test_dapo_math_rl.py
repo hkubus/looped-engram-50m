@@ -133,7 +133,7 @@ def _make_rb(total: float, correct: bool = False, fmt_ok: bool = True) -> rt.Rew
 def test_dapo_cli_defaults():
     args = train_grpo.parse_args([])
     assert args.group_size == 8
-    assert args.rollout_micro_batch == 1
+    assert args.rollout_micro_batch == 4
     assert args.max_resample_attempts == 4
     assert args.grpo_epochs == 2
     assert args.adv_norm == "dr_grpo"

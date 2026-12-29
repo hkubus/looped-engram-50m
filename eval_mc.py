@@ -567,7 +567,10 @@ def _tokenize_completion(
             counters["truncated"] = int(counters.get("truncated", 0)) + 1
             counters["last_truncated"] = True
         overflow = len(full_ids) - max_seq_len
-        full_ids = full_ids[overflow:]
+        if bos_id is not None and full_ids[0] == bos_id and max_seq_len >= 2:
+            full_ids = [bos_id] + full_ids[overflow + 1 :]
+        else:
+            full_ids = full_ids[overflow:]
         start_idx = max(1, start_idx - overflow)
 
     if len(full_ids) < 2 or start_idx >= len(full_ids):
@@ -1692,40 +1695,67 @@ def evaluate_loop_scaling(
                     tokenizer.decode(row, skip_special_tokens=False).encode("utf-8")
                 )
 
-        for r in sorted_loops:
-            nll_nats_sum = 0.0
-            rank_chunks: list[torch.Tensor] = []
-            rank_tokens = 0
-            # resolve the LoopCD anchor per R (mid anchor = R//2 + 1 depends on R)
-            early_loop_eff_r = _resolve_effective_early_loop(
-                model, r, loopcd_early_loop, loopcd_anchor, loopcd_adaptive
-            )
-            loopcd_kwargs_r = _build_loopcd_kwargs(
-                model, loopcd_mode, early_loop_eff_r, loopcd_alpha, loopcd_beta
-            )
-            for x_cpu, y_cpu in batches:
-                x = x_cpu.to(device, non_blocking=(device.type == "cuda"))
-                y = y_cpu.to(device, non_blocking=(device.type == "cuda"))
-                extra = dict(loopcd_kwargs_r)
-                need_rank = collect_effective_rank and rank_tokens < 2048
-                if need_rank and supports_core_states:
-                    extra["return_core_states"] = True
-                with autocast_ctx():
-                    out = model(x, targets=y, num_loops=r, return_logits=False, **extra)
-                loss_t = out.final_loss if getattr(out, "final_loss", None) is not None else out.loss
-                nll_nats_sum += float(loss_t.float().item()) * int(y.numel())
-                if need_rank:
-                    core_states = getattr(out, "core_states", None)
-                    if core_states and len(core_states) > 0:
-                        flat_h = core_states[-1].reshape(-1, core_states[-1].shape[-1])
-                        take = flat_h[: (2048 - rank_tokens)].detach().float().cpu()
-                        rank_chunks.append(take)
-                        rank_tokens += int(take.shape[0])
-            mean_loss = nll_nats_sum / max(1, total_tokens)
-            val_loss_by_loop[r] = mean_loss
-            bpb_by_loop[r] = compute_bpb(nll_nats_sum, total_utf8_bytes)
-            if rank_chunks:
-                effective_rank_by_loop[r] = compute_effective_rank(torch.cat(rank_chunks, dim=0))
+        cfg_obj = getattr(model, "cfg", None)
+        has_z_loss = cfg_obj is not None and hasattr(cfg_obj, "z_loss_weight")
+        orig_z_loss = getattr(cfg_obj, "z_loss_weight", None) if has_z_loss else None
+        want_logits = loopcd_mode == "logits"
+        if has_z_loss:
+            cfg_obj.z_loss_weight = 0.0
+        try:
+            for r in sorted_loops:
+                nll_nats_sum = 0.0
+                rank_chunks: list[torch.Tensor] = []
+                rank_tokens = 0
+                # resolve the LoopCD anchor per R (mid anchor = R//2 + 1 depends on R)
+                early_loop_eff_r = _resolve_effective_early_loop(
+                    model, r, loopcd_early_loop, loopcd_anchor, loopcd_adaptive
+                )
+                loopcd_kwargs_r = _build_loopcd_kwargs(
+                    model, loopcd_mode, early_loop_eff_r, loopcd_alpha, loopcd_beta
+                )
+                for x_cpu, y_cpu in batches:
+                    x = x_cpu.to(device, non_blocking=(device.type == "cuda"))
+                    y = y_cpu.to(device, non_blocking=(device.type == "cuda"))
+                    extra = dict(loopcd_kwargs_r)
+                    need_rank = collect_effective_rank and rank_tokens < 2048
+                    if need_rank and supports_core_states:
+                        extra["return_core_states"] = True
+                    with autocast_ctx():
+                        out = model(
+                            x,
+                            targets=y,
+                            num_loops=r,
+                            return_logits=want_logits,
+                            **extra,
+                        )
+                    logits_t = getattr(out, "logits", None) if want_logits else None
+                    if logits_t is not None:
+                        nll_nats_sum += float(
+                            F.cross_entropy(
+                                logits_t.reshape(-1, logits_t.size(-1)).float(),
+                                y.reshape(-1),
+                                ignore_index=-100,
+                                reduction="sum",
+                            ).item()
+                        )
+                    else:
+                        loss_t = out.final_loss if getattr(out, "final_loss", None) is not None else out.loss
+                        nll_nats_sum += float(loss_t.float().item()) * int(y.numel())
+                    if need_rank:
+                        core_states = getattr(out, "core_states", None)
+                        if core_states and len(core_states) > 0:
+                            flat_h = core_states[-1].reshape(-1, core_states[-1].shape[-1])
+                            take = flat_h[: (2048 - rank_tokens)].detach().float().cpu()
+                            rank_chunks.append(take)
+                            rank_tokens += int(take.shape[0])
+                mean_loss = nll_nats_sum / max(1, total_tokens)
+                val_loss_by_loop[r] = mean_loss
+                bpb_by_loop[r] = compute_bpb(nll_nats_sum, total_utf8_bytes)
+                if rank_chunks:
+                    effective_rank_by_loop[r] = compute_effective_rank(torch.cat(rank_chunks, dim=0))
+        finally:
+            if has_z_loss:
+                cfg_obj.z_loss_weight = orig_z_loss
         source = "val_data"
     else:
         if not fallback_items or not fallback_task:
@@ -1895,7 +1925,10 @@ def mcnemar_compare_files(
     if out_json:
         out_path = Path(out_json)
         out_path.parent.mkdir(parents=True, exist_ok=True)
-        out_path.write_text(json.dumps(result, indent=2) + "\n", encoding="utf-8")
+        out_path.write_text(
+            json.dumps(_json_safe(result), indent=2, allow_nan=False) + "\n",
+            encoding="utf-8",
+        )
     return result
 
 
@@ -2699,7 +2732,8 @@ def main(argv: Optional[list[str]] = None) -> dict:
     if want_bpb and results:
         tot_nats = sum(float(r.get("gold_nll_nats", 0.0)) for r in results)
         tot_bytes = sum(int(r.get("gold_utf8_bytes", 0)) for r in results)
-        summary["bpb"] = compute_bpb(tot_nats, tot_bytes)
+        if tot_bytes > 0:
+            summary["bpb"] = compute_bpb(tot_nats, tot_bytes)
     if want_erank:
         eranks = [
             r["effective_rank"]
@@ -2724,7 +2758,10 @@ def main(argv: Optional[list[str]] = None) -> dict:
     if args.out_json:
         out_path = Path(args.out_json)
         out_path.parent.mkdir(parents=True, exist_ok=True)
-        out_path.write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8")
+        out_path.write_text(
+            json.dumps(_json_safe(summary), indent=2, allow_nan=False) + "\n",
+            encoding="utf-8",
+        )
     return summary
 
 

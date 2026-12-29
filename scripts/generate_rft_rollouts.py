@@ -218,9 +218,7 @@ def normalize_prompt_record(
         if not question:
             return None
         source = str(rec.get("source") or "messages")
-        explicit_answer = str(
-            rec.get("answer") or rec.get("target") or rec.get("final_answer") or ""
-        ).strip()
+        explicit_answer = _first_present_str(rec, ("answer", "target", "final_answer"))
         explicit_task = bool(str(rec.get("task") or "").strip())
         allowed_source = (
             source in _RFT_NUMERIC_MATH_SOURCES or bool(explicit_answer) or explicit_task
@@ -249,12 +247,8 @@ def normalize_prompt_record(
             history=history,
         )
 
-    question = str(
-        rec.get("prompt") or rec.get("question") or rec.get("query") or ""
-    ).strip()
-    answer = str(
-        rec.get("answer") or rec.get("target") or rec.get("final_answer") or ""
-    ).strip()
+    question = _first_present_str(rec, ("prompt", "question", "query"))
+    answer = _first_present_str(rec, ("answer", "target", "final_answer"))
     if not question or not answer:
         return None
     return RFTPrompt(
@@ -264,6 +258,15 @@ def normalize_prompt_record(
         options=options,
         source=str(rec.get("source") or "jsonl"),
     )
+
+
+def _first_present_str(rec: dict[str, Any], keys: tuple[str, ...]) -> str:
+    """First present, non-empty string value among `keys` (preserves numeric 0)."""
+    for k in keys:
+        v = rec.get(k)
+        if v is not None and str(v).strip() != "":
+            return str(v).strip()
+    return ""
 
 
 def _prompt_key(question: str) -> str:
@@ -1064,8 +1067,6 @@ def run_rft(args, *, generator=None, contamination_filter=_UNSET) -> dict[str, A
                 max_tokens=max_rollout_tokens,
                 count_tokens=count_tokens,
             )
-            prompts_seen += 1
-            total_rollouts += len(rollouts)
             traj_rejected += res["traj_rejected"]
             outcome_rejected += res["outcome_rejected"]
             correct_overflow += res["correct_overflow"]
@@ -1073,12 +1074,13 @@ def run_rft(args, *, generator=None, contamination_filter=_UNSET) -> dict[str, A
             all_lens.extend(res["all_lens"])
             prompt_sources[rp.source] += 1
             if overflow:
-                # P2-12: a record whose conditioned prompt cannot be represented
-                # as a verbatim message list is dropped; it must NOT inflate the
-                # correctness or kept-length statistics (only generation/filter
-                # counters above still count it).
+                # P2-12 / P2-072: a record whose conditioned prompt cannot be represented
+                # as a verbatim message list is dropped; it must NOT inflate correctness
+                # stats or deflate pass@1 / pass@n denominators (`prompts_seen`, `total_rollouts`).
                 overflow_unrepresentable_dropped += len(res["kept"])
                 continue
+            prompts_seen += 1
+            total_rollouts += len(rollouts)
             correct_rollouts += res["correct_total"]
             if res["correct_total"] > 0:
                 prompts_with_any_correct += 1

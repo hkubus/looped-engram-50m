@@ -535,6 +535,7 @@ def test_p1_prepare_sft_zero_rows_preserves_existing_file(tmp_path: Path):
         out_path=out_path,
         total_examples=0,
         offline_synth_only=True,
+        disable_contamination_filter=True,
         tokenizer=_SimpleWordTok(),
     )
     assert stats["total_examples"] == 0

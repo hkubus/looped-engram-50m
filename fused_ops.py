@@ -2531,7 +2531,7 @@ if HAS_TRITON:
                     + d_offs[None, :]
                 )
                 contrib = dy * valid[:, None] * w_j[None, :]
-                tl.atomic_add(dx_ptrs, contrib.to(DX_ptr.dtype.element_ty), mask=dst_mask[:, None] & d_mask[None, :])
+                tl.atomic_add(dx_ptrs, contrib, mask=dst_mask[:, None] & d_mask[None, :])
 
             if NEEDS_DW:
                 # dw[d, j] += sum_{b,t} dy[b,t,d] * valid[b,t] * x[b,t-(K-1)+j,d]
@@ -2637,9 +2637,9 @@ def _eot_dw_conv1d_bwd_op(
     w_c = weight.contiguous()
 
     if needs_dx:
-        dx = torch.zeros_like(x_c)
+        dx = torch.zeros_like(x_c, dtype=torch.float32)
     else:
-        dx = torch.empty((1,), dtype=x.dtype, device=x.device)
+        dx = torch.empty((1,), dtype=torch.float32, device=x.device)
     if needs_dw:
         dw = torch.zeros((D, k), dtype=torch.float32, device=x.device)
     else:
@@ -2680,7 +2680,7 @@ def _eot_dw_conv1d_bwd_op(
             num_warps=4,
         )
 
-    dx_out = dx if needs_dx else torch.empty((0,), dtype=x.dtype, device=x.device)
+    dx_out = dx.to(dtype=x.dtype) if needs_dx else torch.empty((0,), dtype=x.dtype, device=x.device)
     dw_out = dw.to(dtype=weight.dtype) if needs_dw else torch.empty((0,), dtype=weight.dtype, device=x.device)
     db_out = db.to(dtype=weight.dtype) if needs_db else torch.empty((0,), dtype=weight.dtype, device=x.device)
     return dx_out, dw_out, db_out

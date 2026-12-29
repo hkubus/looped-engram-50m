@@ -1690,8 +1690,40 @@ def train(args: argparse.Namespace) -> dict:
             meta["ema_decay"] = ema.decay
         return meta
 
+    already_stopped_before_decay = (
+        bool(getattr(args, "stop_before_decay", False))
+        and args.lr_schedule == "wsd"
+        and decay_steps > 0
+        and decay_start > 0
+        and start_step >= decay_start
+    )
+
     try:
-        for step in range(start_step + 1, total_steps + 1):
+        if already_stopped_before_decay:
+            stable_ckpt = out_dir / "ckpt_stable_end.pt"
+            if not stable_ckpt.exists():
+                save_checkpoint(
+                    stable_ckpt,
+                    model,
+                    optimizer,
+                    cfg,
+                    start_step,
+                    tokens_seen,
+                    last_val_ppl,
+                    param_counts,
+                    best_val_ppl=best_val_ppl,
+                    data_state=_get_data_state(),
+                    scaler=scaler,
+                    extra_meta=_ckpt_extra_meta(),
+                )
+                link_or_copy_checkpoint(stable_ckpt, out_dir / "ckpt_latest.pt")
+            print(
+                f"[train] --stop-before-decay already reached on resume "
+                f"(start_step={start_step} >= decay_start={decay_start}); skipping training loop.",
+                flush=True,
+            )
+        step_iter = () if already_stopped_before_decay else range(start_step + 1, total_steps + 1)
+        for step in step_iter:
             if args.seq_warmup_frac > 0.0:
                 next_seq, next_bs = get_curriculum_seq_batch(
                     step=step,
@@ -2195,9 +2227,9 @@ def train(args: argparse.Namespace) -> dict:
             if stopped_before_decay:
                 break
 
-        if getattr(args, "stop_before_decay", False) and saved_stable_end:
+        if getattr(args, "stop_before_decay", False) and (saved_stable_end or already_stopped_before_decay):
             final_ckpt = out_dir / "ckpt_stable_end.pt"
-            actual_steps = decay_start
+            actual_steps = max(start_step, decay_start) if already_stopped_before_decay else decay_start
         else:
             final_ckpt = out_dir / "ckpt_final.pt"
             actual_steps = total_steps

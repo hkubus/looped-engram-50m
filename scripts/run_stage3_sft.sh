@@ -96,10 +96,12 @@ WISE_FT_ENGRAM_ALPHA="${WISE_FT_ENGRAM_ALPHA:-}"        # empty = keep engram fr
 WISE_FT_MIN_ENGRAM_RETENTION="${WISE_FT_MIN_ENGRAM_RETENTION:-0.80}"
 WISE_FT_EVAL_TOL="${WISE_FT_EVAL_TOL:-0.0}"
 WISE_FT_EVAL_LOOP_TOL="${WISE_FT_EVAL_LOOP_TOL:-}"      # empty = same as WISE_FT_EVAL_TOL
-# P1-4/P1-8: keep-engram default with explicit opt-out. UNSET
-# WISE_FT_KEEP_ENGRAM_FROM defaults to "ft" when no engram alpha is configured
-# (blind averaging at WISE_FT_ALPHA can fail the retention gate); an explicitly
-# EMPTY value or "none" opts out of --keep-engram-from entirely.
+# P1-4/P1-8/P2-063: keep-engram default with explicit opt-out. UNSET
+# WISE_FT_KEEP_ENGRAM_FROM defaults to "ft" when no engram alpha is configured,
+# copying Engram weights verbatim from the fine-tuned checkpoint (exempting them
+# from the cross-source averaging retention gate while still recording probe stats).
+# An explicitly EMPTY value or "none" opts out into blended Engram averaging, where
+# WISE_FT_MIN_ENGRAM_RETENTION enforces the retention gate.
 if [[ -z "${WISE_FT_KEEP_ENGRAM_FROM+x}" ]]; then
   WISE_FT_KEEP_ENGRAM_FROM=""
   if [[ -z "$WISE_FT_ENGRAM_ALPHA" ]]; then

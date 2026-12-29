@@ -719,12 +719,36 @@ class EngramGateV2(EngramGate):
 
 
 def _engram_table_forward_with_cache(
-    table: EngramTable,
+    table: nn.Module,
     input_ids: torch.Tensor,
     cache: Optional[LoopedKVCache] = None,
     eot_token_id: Optional[int] = None,
 ) -> torch.Tensor:
-    """Run EngramTable (v1 or v2) with optional 2-token canonical history ring buffer."""
+    """Run EngramTable (v1, v2, or v4) with optional 2-token canonical history ring buffer."""
+    if isinstance(table, EngramTableV4):
+        prev_c = cache.engram_canon_history if cache is not None else None
+        out = table(input_ids, eot_token_id=eot_token_id, prev_canon=prev_c)
+        if cache is not None:
+            c_cur = table.canon_table[input_ids]
+            B, T = c_cur.shape
+            if prev_c is None:
+                hist = torch.zeros((B, 2), dtype=c_cur.dtype, device=c_cur.device)
+            elif prev_c.shape[1] < 2:
+                hist = F.pad(prev_c, (2 - prev_c.shape[1], 0), value=0)
+            else:
+                hist = prev_c[:, -2:]
+            eot_id = table.eot_token_id if eot_token_id is None else int(eot_token_id)
+            if eot_id is not None:
+                is_eot = input_ids.eq(eot_id)
+                c_saved = c_cur.masked_fill(is_eot, 0)
+                new_hist = torch.cat((hist, c_saved), dim=1)[:, -2:]
+                if T > 0:
+                    new_hist = new_hist.masked_fill(is_eot[:, -1:].to(dtype=torch.bool), 0)
+                cache.engram_canon_history = new_hist.detach()
+            else:
+                cache.engram_canon_history = torch.cat((hist, c_cur), dim=1)[:, -2:].detach()
+        return out
+
     if cache is None and type(table) is EngramTable:
         return table(input_ids, eot_token_id=eot_token_id)
 
@@ -2727,22 +2751,9 @@ class LoopedTransformer(BaseFactorizedLM):
 
         # Engram O(1) vectorized single-table lookup performed once per sequence, cast once.
         if self.use_engram and self.engram_table is not None:
-            if isinstance(self.engram_table, EngramTableV4):
-                prev_c = cache.engram_canon_history if cache is not None else None
-                engram = self.engram_table(
-                    input_ids, eot_token_id=eot_id, prev_canon=prev_c
-                ).to(dtype=h.dtype)
-                if cache is not None:
-                    c_cur = self.engram_table.canon_table[input_ids]
-                    if prev_c is not None:
-                        c_all = torch.cat([prev_c, c_cur], dim=1)
-                    else:
-                        c_all = c_cur
-                    cache.engram_canon_history = c_all[:, -2:].detach()
-            else:
-                engram = _engram_table_forward_with_cache(
-                    self.engram_table, input_ids, cache=cache, eot_token_id=eot_id
-                ).to(dtype=h.dtype)
+            engram = _engram_table_forward_with_cache(
+                self.engram_table, input_ids, cache=cache, eot_token_id=eot_id
+            ).to(dtype=h.dtype)
         else:
             engram = None
 

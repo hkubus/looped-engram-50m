@@ -795,7 +795,9 @@ def test_p0_10_grpo_pre_think_cot_partial_credit_and_all_wrong_group_rejection()
     assert rb_wrong.correct is False
     assert rb_wrong.partial_credit == 0.0
 
-    # 3. collect_dynamic_rollout_groups rejects 0/8 all-wrong groups even with format/length variance.
+    # 3. P1-10 contract: collect_dynamic_rollout_groups keeps all-wrong groups that
+    # have genuine shaped-reward variance (e.g. format_bonus vs loop_penalty), and
+    # rejects only true zero-variance groups (identical rewards across all rollouts).
     class _DummyPool:
         def sample(self, n: int, step_frac=None):
             return [
@@ -813,7 +815,7 @@ def test_p0_10_grpo_pre_think_cot_partial_credit_and_all_wrong_group_rejection()
         comps = [[[i + 10] for i in range(8)] for _ in prompts]
         return p_ids, comps
 
-    # All 8 wrong, but half have format_bonus=0.15 and half have 0.0 / loop_penalty=-0.6.
+    # All 8 wrong, but half have format_bonus=0.15 and half have loop_penalty=-0.6 -> KEPT.
     def _score_all_wrong_with_var(_pr, comp_ids):
         cid = comp_ids[0] - 10
         if cid < 4:
@@ -828,15 +830,33 @@ def test_p0_10_grpo_pre_think_cot_partial_credit_and_all_wrong_group_rejection()
             pred=None, think_tokens=10, total_tokens=15,
         )
 
-    res_all_wrong = train_grpo.collect_dynamic_rollout_groups(
+    res_all_wrong_shaped = train_grpo.collect_dynamic_rollout_groups(
         _DummyPool(),
         n_slots=1,
         max_resample_attempts=1,
         generate_fn=_gen_8,
         score_fn=_score_all_wrong_with_var,
     )
-    assert len(res_all_wrong["effective_groups"]) == 0
-    assert res_all_wrong["zero_var_skipped"] >= 2
+    assert len(res_all_wrong_shaped["effective_groups"]) == 1
+    assert res_all_wrong_shaped["zero_var_skipped"] == 0
+
+    # True zero-variance all-wrong group (identical rewards) IS rejected.
+    def _score_all_wrong_zero_var(_pr, _comp_ids):
+        return RewardBreakdown(
+            total=0.15, correct=False, correct_reward=0.0, format_ok=True, format_reward=0.15,
+            length_penalty=0.0, loop_detected=False, unclosed_think=False, loop_penalty=0.0,
+            pred="5", think_tokens=20, total_tokens=30,
+        )
+
+    res_zero_var = train_grpo.collect_dynamic_rollout_groups(
+        _DummyPool(),
+        n_slots=1,
+        max_resample_attempts=1,
+        generate_fn=_gen_8,
+        score_fn=_score_all_wrong_zero_var,
+    )
+    assert len(res_zero_var["effective_groups"]) == 0
+    assert res_zero_var["zero_var_skipped"] >= 2
 
     # Mixed 1/8 correct + 7/8 wrong group IS kept.
     def _score_mixed(_pr, comp_ids):

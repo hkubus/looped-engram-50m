@@ -488,8 +488,12 @@ class EngramTableV4(nn.Module):
         c0 = self.canon_table[input_ids]
         B, T = c0.shape
 
-        if prev_canon is not None and prev_canon.shape[1] >= 2:
-            c_ext = torch.cat([prev_canon[:, -2:], c0], dim=1)
+        if prev_canon is not None and prev_canon.shape[1] > 0:
+            if prev_canon.shape[1] < 2:
+                prev_2 = F.pad(prev_canon, (2 - prev_canon.shape[1], 0), value=0)
+            else:
+                prev_2 = prev_canon[:, -2:]
+            c_ext = torch.cat([prev_2, c0], dim=1)
             c1 = c_ext[:, 1 : 1 + T]
             c2 = c_ext[:, 0:T]
         else:

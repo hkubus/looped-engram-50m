@@ -145,6 +145,7 @@ def test_sft_v2_offline_build_long_think_and_assistant_masking(tmp_path: Path):
         shuffle_buffer_size=8,
         seed=7,
         offline_synth_only=True,
+        disable_contamination_filter=True,
         tokenizer=tok,
     )
     assert stats["total_examples"] == 30

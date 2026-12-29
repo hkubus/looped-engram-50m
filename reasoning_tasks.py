@@ -1317,17 +1317,18 @@ _POWER_RE = re.compile(r"(?:\*\*|\^)\s*[\(\{]?\s*([-+]?\d+)")
 _NESTED_POWER_RE = re.compile(r"(?:\*\*|\^)\s*[\(\{][^)\}]*[\*\^]")
 # Factorials with large N (N > 200 or 3+ digits) can hang sympy simplification.
 _MAX_SAFE_FACTORIAL_N = 200
-_FACTORIAL_FUNC_RE = re.compile(r"factorial\(\s*([-+]?\d+)\s*\)", re.IGNORECASE)
+_FACTORIAL_FUNC_RE = re.compile(r"factorial\s*\(\s*([-+]?\d+)\s*\)", re.IGNORECASE)
 _FACTORIAL_BANG_RE = re.compile(r"(\d+)\s*!")
 # Digit runs beyond the int_max_str_digits comfort zone crash str(int(...)).
 _LONG_DIGIT_RUN_RE = re.compile(r"\d{65,}")
-# Chained/repeated powers (9**9**9, (10**999)**999) hang sympy even when every
-# individual exponent is small, so >= 2 power operators in one candidate is rejected.
-_CHAINED_POWER_RE = re.compile(r"\*\*|\^")
+# Right-chained power towers without grouping (e.g. `9**9**9`, `a^b^c`).
+_RIGHT_CHAINED_POWER_RE = re.compile(
+    r"(?:\*\*|\^)\s*[-+]?(?:[A-Za-z0-9_.]+)\s*(?:\*\*|\^)"
+)
 # SymPy function calls are only safe for a small whitelist of math basics; any other
-# word( (binomial, gamma, fibonacci, lucas, rf, ff, subfactorial, bell, bernoulli,
-# catalan, harmonic, prime, factorint, summation, product, ...) can hang or explode
-# inside parse_expr(evaluate=True). `factorial` is whitelisted here because
+# attached `word(` (binomial, gamma, fibonacci, lucas, rf, ff, subfactorial, bell,
+# bernoulli, catalan, harmonic, prime, factorint, summation, product, ...) can hang
+# or explode inside parse_expr(evaluate=True). `factorial` is whitelisted here because
 # _dangerous_factorial already rejects it by N magnitude (N > 200 or 3+ digits).
 _SAFE_FUNC_NAMES = frozenset(
     {
@@ -1336,7 +1337,24 @@ _SAFE_FUNC_NAMES = frozenset(
         "factorial",
     }
 )
-_FUNC_CALL_RE = re.compile(r"([A-Za-z]+)\s*\(")
+# Known dangerous SymPy / Python callables that must be rejected even with a space
+# before `(` (e.g. `binomial (200000, 100000)`), while ordinary prose like
+# `So the answer (in dollars) is 11` or `Option (B) 11` stays allowed.
+_DANGEROUS_SPACED_FUNC_NAMES = frozenset(
+    {
+        "fac", "binomial", "gamma", "fibonacci", "lucas", "tribonacci",
+        "rf", "ff", "risingfactorial", "fallingfactorial", "subfactorial",
+        "primorial", "bell", "bernoulli", "catalan", "harmonic", "stirling",
+        "euler", "partition", "npartitions", "multinomial", "mobius",
+        "totient", "divisors", "prime", "primerange", "nextprime", "prevprime",
+        "isprime", "factorint", "summation", "product", "zeta", "polylog",
+        "lerchphi", "hyper", "meijerg", "expand", "simplify", "integrate",
+        "limit", "series", "solve", "nsolve", "evalf", "eval", "exec",
+        "compile", "open", "getattr", "__import__",
+    }
+)
+_ATTACHED_FUNC_CALL_RE = re.compile(r"([A-Za-z_][A-Za-z0-9_]*)\(")
+_SPACED_FUNC_CALL_RE = re.compile(r"\b([A-Za-z_][A-Za-z0-9_]*)\s+\(")
 
 
 def _decimal_preprocessed(s: str) -> str:
@@ -1388,17 +1406,65 @@ def _dangerous_factorial(text: str) -> bool:
     return False
 
 
+def _has_power_op(text: str) -> bool:
+    return "**" in text or "^" in text
+
+
 def _chained_power(text: str) -> bool:
-    """True when a candidate contains >= 2 power operators (chained/repeated powers
-    like 9**9**9 or (10**999)**999), which hang sympy despite small exponents."""
-    return len(_CHAINED_POWER_RE.findall(text)) >= 2
+    """True when a candidate contains chained or nested power operators
+    (e.g. `9**9**9`, `(10**999)**999`, `9^{9^9}`, `9**(9**9)`), which can hang
+    sympy even when every individual exponent is small. Additive or separate
+    powers such as `(x+1)^2 + (x-1)^2` or `x^2 + y^2` are allowed."""
+    if not _has_power_op(text):
+        return False
+    if _RIGHT_CHAINED_POWER_RE.search(text):
+        return True
+    n = len(text)
+    pairs = {"(": ")", "{": "}"}
+    i = 0
+    while i < n:
+        ch = text[i]
+        if ch in pairs:
+            close_ch = pairs[ch]
+            depth = 1
+            j = i + 1
+            while j < n and depth > 0:
+                if text[j] == ch:
+                    depth += 1
+                elif text[j] == close_ch:
+                    depth -= 1
+                j += 1
+            inner = text[i + 1 : j - 1] if depth == 0 else text[i + 1 :]
+            if _has_power_op(inner):
+                # Grouped exponent containing a power: `a**(b**c)`, `a^{b^c}`
+                k = i - 1
+                while k >= 0 and text[k].isspace():
+                    k -= 1
+                if (k >= 0 and text[k] == "^") or (k >= 1 and text[k - 1 : k + 1] == "**"):
+                    return True
+                # Grouped base containing a power raised to another power: `(10**999)**999`
+                if depth == 0:
+                    m = j
+                    while m < n and text[m].isspace():
+                        m += 1
+                    if (m < n and text[m] == "^") or (m + 1 < n and text[m : m + 2] == "**"):
+                        return True
+        i += 1
+    return False
 
 
 def _dangerous_func_call(text: str) -> bool:
-    """True when the text calls any function outside the safe math whitelist
-    (binomial(, gamma(, fibonacci(, factorint(, summation(, or any other word()."""
-    for m in _FUNC_CALL_RE.finditer(text):
+    """True when `text` calls a function outside the safe math whitelist.
+
+    Attached `word(` calls are checked against `_SAFE_FUNC_NAMES`; spaced
+    `word (` sequences are only rejected when `word` is a known dangerous
+    SymPy/Python callable, so ordinary prose such as `the answer (in dollars) is 11`
+    or `Option (B) 11` is never falsely flagged."""
+    for m in _ATTACHED_FUNC_CALL_RE.finditer(text):
         if m.group(1).lower() not in _SAFE_FUNC_NAMES:
+            return True
+    for m in _SPACED_FUNC_CALL_RE.finditer(text):
+        if m.group(1).lower() in _DANGEROUS_SPACED_FUNC_NAMES:
             return True
     return False
 
@@ -1434,6 +1500,10 @@ def has_dangerous_numerics(text: str) -> bool:
     """
     if not text:
         return False
+    # Check function calls on the original text only; _decimal_preprocessed strips
+    # spaces, which would falsely turn prose like "answer (in dollars)" into "answer(".
+    if _dangerous_func_call(text):
+        return True
     for variant in (text, _decimal_preprocessed(text)):
         if not variant:
             continue
@@ -1446,8 +1516,6 @@ def has_dangerous_numerics(text: str) -> bool:
         if _chained_power(variant):
             return True
         if _dangerous_factorial(variant):
-            return True
-        if _dangerous_func_call(variant):
             return True
     return False
 
@@ -1476,27 +1544,29 @@ _RAW_ANSWER_IS_RE = re.compile(
 
 
 def _raw_last_boxed(text: str) -> str:
-    """Content of the last `\\boxed{...}` with balanced-brace depth counting (mirrors
-    eval_reasoning._extract_last_boxed), so nested payloads like `\\boxed{9^{9^9}}`
-    or `\\boxed{\\frac{1}{10^{50000}}}` are extracted whole instead of the guard
-    falling back to a trailing prose line. Returns "" when absent or unbalanced."""
+    """Content of the last balanced `\\boxed{...}` with depth counting (mirrors
+    eval_reasoning._extract_last_boxed), walking backwards over earlier occurrences
+    if the rightmost `\\boxed{` is unclosed. Returns "" when absent or all unbalanced."""
     marker = "\\boxed{"
-    idx = text.rfind(marker)
-    if idx == -1:
-        return ""
-    start = idx + len(marker)
-    depth = 1
-    pos = start
-    while pos < len(text) and depth > 0:
-        ch = text[pos]
-        if ch == "{":
-            depth += 1
-        elif ch == "}":
-            depth -= 1
-        pos += 1
-    if depth != 0:
-        return ""
-    return text[start : pos - 1].strip()
+    search_end = len(text)
+    while search_end > 0:
+        idx = text.rfind(marker, 0, search_end)
+        if idx == -1:
+            return ""
+        start = idx + len(marker)
+        depth = 1
+        pos = start
+        while pos < len(text) and depth > 0:
+            ch = text[pos]
+            if ch == "{":
+                depth += 1
+            elif ch == "}":
+                depth -= 1
+            pos += 1
+        if depth == 0:
+            return text[start : pos - 1].strip()
+        search_end = idx
+    return ""
 
 
 _NUMERIC_GUARDED_TASKS = ("gsm8k", "svamp", "math500")

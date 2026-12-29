@@ -2160,6 +2160,17 @@ def extract_shards(
     supports_gold = "force_include_gold" in eb_params and "target_ids" in eb_params
     supports_logz = "return_logz" in eb_params
     supports_async_d2h = callable(getattr(extractor, "extract_batch_async", None))
+    unsupported_flags: list[str] = []
+    if force_include_gold and not supports_gold:
+        unsupported_flags.append("--force-include-gold (disable with --no-force-include-gold)")
+    if store_logz and not supports_logz:
+        unsupported_flags.append("--store-logz (disable with --no-store-logz)")
+    if unsupported_flags:
+        raise ValueError(
+            f"Extractor {type(extractor).__name__} does not support requested option(s): "
+            + ", ".join(unsupported_flags)
+            + ". Pass the corresponding --no-* flag(s) explicitly or use --backend vllm-hook / --backend hf."
+        )
     eff_gold = bool(force_include_gold and supports_gold)
     eff_logz = bool(store_logz and supports_logz)
 
@@ -2576,6 +2587,17 @@ def main(argv: Optional[list[str]] = None) -> None:
             compile_lse_kernel=args.compile_lse_kernel,
         )
     elif args.backend == "vllm-logprobs":
+        unsupported_cli: list[str] = []
+        if args.force_include_gold:
+            unsupported_cli.append("--force-include-gold (pass --no-force-include-gold)")
+        if args.store_logz:
+            unsupported_cli.append("--store-logz (pass --no-store-logz)")
+        if unsupported_cli:
+            raise ValueError(
+                "--backend vllm-logprobs does not support "
+                + " or ".join(unsupported_cli)
+                + ". Disable them explicitly or use --backend vllm-hook / --backend hf."
+            )
         extractor = VLLMPromptLogprobsExtractor(
             model=args.model,
             tokenizer=args.tokenizer,

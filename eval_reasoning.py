@@ -110,24 +110,31 @@ def strip_thinking(text: str) -> str:
 
 
 def _extract_last_boxed(text: str) -> Optional[str]:
-    """Extract the content of the last \\boxed{...} expression (handles simple nesting)."""
+    """Extract the content of the last balanced \\boxed{...} expression (handles nesting).
+
+    If the rightmost \\boxed{ is unclosed (e.g. due to truncation), walks backwards
+    over earlier \\boxed{ occurrences instead of discarding an earlier complete answer.
+    """
     marker = "\\boxed{"
-    idx = text.rfind(marker)
-    if idx == -1:
-        return None
-    start = idx + len(marker)
-    depth = 1
-    pos = start
-    while pos < len(text) and depth > 0:
-        ch = text[pos]
-        if ch == "{":
-            depth += 1
-        elif ch == "}":
-            depth -= 1
-        pos += 1
-    if depth != 0:
-        return None
-    return text[start : pos - 1].strip()
+    search_end = len(text)
+    while search_end > 0:
+        idx = text.rfind(marker, 0, search_end)
+        if idx == -1:
+            return None
+        start = idx + len(marker)
+        depth = 1
+        pos = start
+        while pos < len(text) and depth > 0:
+            ch = text[pos]
+            if ch == "{":
+                depth += 1
+            elif ch == "}":
+                depth -= 1
+            pos += 1
+        if depth == 0:
+            return text[start : pos - 1].strip()
+        search_end = idx
+    return None
 
 
 _PLAIN_DECIMAL_RE = re.compile(r"^[+-]?(?:\d+(?:\.\d*)?|\.\d+)$")
@@ -1901,7 +1908,7 @@ def _generate_custom_exact_batch(
             # Track <think>...</think> state lazily via suffix decode only after the last tag event.
             # Re-arms automatically if a second <think> opens after an earlier </think>, enforcing
             # the cumulative `max_think_tokens` budget across all think blocks.
-            if max_think_tokens > 0:
+            if max_think_tokens > 0 or loop_breakers is not None:
                 tail_start = max(last_think_event_pos[i], len(generated[i]) - 6)
                 tail_text = tokenizer.decode(generated[i][tail_start:], skip_special_tokens=False)
                 tail_low = tail_text.lower()
@@ -1909,7 +1916,7 @@ def _generate_custom_exact_batch(
                     if "<think>" in tail_low:
                         in_think[i] = True
                         last_think_event_pos[i] = len(generated[i])
-                        if think_tokens[i] >= max_think_tokens:
+                        if max_think_tokens > 0 and think_tokens[i] >= max_think_tokens:
                             in_think[i] = False
                             if think_close_ids:
                                 pending_force[i].extend(think_close_ids)
@@ -1925,7 +1932,8 @@ def _generate_custom_exact_batch(
                             loop_breakers is not None
                             and loop_breakers[i].update(tok, in_think=True)
                         )
-                        if think_tokens[i] >= max_think_tokens or tripped_breaker:
+                        budget_hit = max_think_tokens > 0 and think_tokens[i] >= max_think_tokens
+                        if budget_hit or tripped_breaker:
                             in_think[i] = False
                             last_think_event_pos[i] = len(generated[i])
                             if loop_breakers is not None:

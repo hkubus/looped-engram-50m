@@ -5140,7 +5140,7 @@ def _triton_dual_quad_rbf_ce_fwd_op(
             h_a, q_a, h_b, q_b, weight, weight_h2, c_det, targets, ignore_index,
             z_loss_weight=float(z_loss_weight), bias=bias,
         )
-        return loss_a, loss_b, lse_a, lse_b, denom, torch.empty((0,), dtype=torch.float32, device=device)
+        return loss_a, loss_b, lse_a, lse_b, denom, torch.zeros((weight.shape[1],), dtype=torch.float32, device=device)
 
     N, D = h_a.shape
     V, _ = weight.shape
@@ -5150,7 +5150,7 @@ def _triton_dual_quad_rbf_ce_fwd_op(
         return (
             zero, zero.clone(), inf_lse, inf_lse.clone(),
             torch.ones((), dtype=torch.float32, device=device),
-            torch.empty((0,), dtype=torch.float32, device=device),
+            torch.zeros((D,), dtype=torch.float32, device=device),
         )
 
     mm_dtype = _matmul_dtype(h_a, weight)
@@ -6667,7 +6667,7 @@ def _triton_quad_rbf_ce_fwd_op(
             h, q, weight, weight_h2, c_det, targets, ignore_index,
             z_loss_weight=float(z_loss_weight), bias=bias,
         )
-        return loss, lse_2, denom, torch.empty((0,), dtype=torch.float32, device=device)
+        return loss, lse_2, denom, torch.zeros((weight.shape[1],), dtype=torch.float32, device=device)
 
     N, D = h.shape
     V, _ = weight.shape
@@ -6677,7 +6677,7 @@ def _triton_quad_rbf_ce_fwd_op(
             zero,
             torch.full((N,), float("inf"), dtype=torch.float32, device=device),
             torch.ones((), dtype=torch.float32, device=device),
-            torch.empty((0,), dtype=torch.float32, device=device),
+            torch.zeros((D,), dtype=torch.float32, device=device),
         )
 
     mm_dtype = _matmul_dtype(h, weight)
@@ -7652,7 +7652,7 @@ def _triton_multi_quad_rbf_ce_fwd_op(
             h, q, weight, weight_h2, c_det, targets, ignore_index,
             z_loss_weight=float(z_loss_weight), bias=bias,
         )
-        return losses, lse, denom, torch.empty((0,), dtype=torch.float32, device=device)
+        return losses, lse, denom, torch.zeros((weight.shape[1],), dtype=torch.float32, device=device)
 
     V, _ = weight.shape
     if N == 0 or V == 0:
@@ -7662,7 +7662,7 @@ def _triton_multi_quad_rbf_ce_fwd_op(
             zero,
             inf_lse,
             torch.ones((), dtype=torch.float32, device=device),
-            torch.empty((0,), dtype=torch.float32, device=device),
+            torch.zeros((D,), dtype=torch.float32, device=device),
         )
 
     mm_dtype = _matmul_dtype(h[0], weight)

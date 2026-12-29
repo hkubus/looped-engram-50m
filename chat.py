@@ -136,6 +136,19 @@ def _estimate_engram_table_bytes(model: nn.Module) -> int:
     return total
 
 
+def _engram_table_device(table: nn.Module) -> torch.device:
+    """Return the resident device of any Engram table (v1/v2 `table` or v4 `engram_uni`/`engram_hash`)."""
+    for attr in ("table", "engram_uni", "engram_hash"):
+        sub = getattr(table, attr, None)
+        if sub is not None and getattr(sub, "weight", None) is not None:
+            return sub.weight.device
+    for p in table.parameters():
+        return p.device
+    for b in table.buffers():
+        return b.device
+    return torch.device("cpu")
+
+
 def _install_engram_cpu_offload_hook() -> None:
     """Wrap model._engram_table_forward_with_cache once so CPU-resident Engram tables work with CUDA inputs."""
     if getattr(model_mod, "_chat_engram_offload_wrapped", False):
@@ -143,17 +156,15 @@ def _install_engram_cpu_offload_hook() -> None:
     orig_fn = model_mod._engram_table_forward_with_cache
 
     def _wrapped(table, input_ids: torch.Tensor, cache=None, eot_token_id=None):
-        tbl_dev = table.table.weight.device
+        tbl_dev = _engram_table_device(table)
         inp_dev = input_ids.device
         if tbl_dev == inp_dev:
             return orig_fn(table, input_ids, cache=cache, eot_token_id=eot_token_id)
-        # Keep hash buffers & canon_table on CPU alongside table.weight; move only small token IDs.
+        # Keep hash buffers & canon_table on CPU alongside table weights; move only small token IDs.
         ids_cpu = input_ids.to(device=tbl_dev, non_blocking=False)
-        saved_hist = None
         if cache is not None and cache.engram_canon_history is not None:
-            saved_hist = cache.engram_canon_history
-            if saved_hist.device != tbl_dev:
-                cache.engram_canon_history = saved_hist.to(device=tbl_dev)
+            if cache.engram_canon_history.device != tbl_dev:
+                cache.engram_canon_history = cache.engram_canon_history.to(device=tbl_dev)
         out_cpu = orig_fn(table, ids_cpu, cache=cache, eot_token_id=eot_token_id)
         return out_cpu.to(device=inp_dev, non_blocking=False)
 
@@ -206,10 +217,10 @@ def _move_model_with_engram_placement(
     model.to(device=device, dtype=dtype)
     eng.to(device=torch.device("cpu"))
     # Keep table weights in fp32 on CPU for fast/accurate embedding gather on x86.
-    if hasattr(eng, "table") and eng.table.weight.dtype == torch.float16:
-        eng.table.to(dtype=torch.float32)
-    if getattr(eng, "table_1gram", None) is not None and eng.table_1gram.weight.dtype == torch.float16:
-        eng.table_1gram.to(dtype=torch.float32)
+    for attr in ("table", "table_1gram", "engram_uni", "engram_hash"):
+        sub = getattr(eng, attr, None)
+        if sub is not None and getattr(sub, "weight", None) is not None and sub.weight.dtype == torch.float16:
+            sub.to(dtype=torch.float32)
     _install_engram_cpu_offload_hook()
     return "cpu"
 

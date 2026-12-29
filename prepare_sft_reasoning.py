@@ -775,9 +775,9 @@ def _is_record_contaminated(rec: dict[str, Any], contamination_filter: Contamina
     msgs = rec.get("messages")
     if isinstance(msgs, list):
         for m in msgs:
-            if isinstance(m, dict) and m.get("role") == "user":
+            if isinstance(m, dict):
                 content = m.get("content", "")
-                if content and contamination_filter.is_contaminated(content):
+                if content and contamination_filter.is_contaminated(str(content)):
                     return True
     raw_prompt = rec.get("raw_prompt")
     raw_comp = rec.get("raw_completion")
@@ -1431,21 +1431,16 @@ def build_sft_reasoning_dataset(
             if Path(DEFAULT_EVAL_CACHE_DIR).is_dir():
                 eff_eval_cache_dir = DEFAULT_EVAL_CACHE_DIR
             else:
-                msg = (
-                    f"Default eval cache dir {DEFAULT_EVAL_CACHE_DIR!r} does not exist; "
-                    "contamination filtering is INACTIVE! Pass --eval-cache-dir <dir> or "
+                raise FileNotFoundError(
+                    f"Default eval cache dir {DEFAULT_EVAL_CACHE_DIR!r} does not exist while "
+                    "contamination filtering is enabled. Pass --eval-cache-dir <dir> or "
                     "--no-contamination-filter to explicitly disable it."
                 )
-                warnings.warn(msg, RuntimeWarning, stacklevel=2)
-                print(f"[prepare_sft] WARNING: {msg}", flush=True)
         else:
-            msg = (
-                "eval_cache_dir is empty while contamination filtering is enabled; "
-                "contamination filtering is INACTIVE! Pass --eval-cache-dir <dir> or "
-                "--no-contamination-filter to explicitly disable it."
+            raise FileNotFoundError(
+                "eval_cache_dir is empty while contamination filtering is enabled. "
+                "Pass --eval-cache-dir <dir> or --no-contamination-filter to explicitly disable it."
             )
-            warnings.warn(msg, RuntimeWarning, stacklevel=2)
-            print(f"[prepare_sft] WARNING: {msg}", flush=True)
 
         if eff_eval_cache_dir:
             # P1-6: fail closed. When decontamination is active (explicit or default
