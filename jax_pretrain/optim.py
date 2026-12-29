@@ -103,10 +103,18 @@ def zeropower_via_newtonschulz5(
     # Compute Frobenius norm in fp32 so clamp(min=1e-7) is never rounded to 0 in bf16.
     norm = jnp.maximum(jnp.linalg.norm(X.astype(jnp.float32)), 1e-7).astype(work_dtype)
     X = X / norm
-    for _ in range(int(steps)):
+
+    def _ns_step(X: jax.Array, _: None) -> tuple[jax.Array, None]:
         A = X @ X.T
         B = b * A + c * (A @ A)
-        X = a * X + B @ X
+        return a * X + B @ X, None
+
+    # lax.scan (not a Python unroll) keeps the HLO graph bounded: one loop body
+    # instead of `steps` static copies per Muon matrix. Same op order per
+    # iteration; bitwise-identical to the unrolled loop on the real Muon matrix
+    # shapes under jit (small odd shapes may differ by a few ulps because XLA
+    # compiles while-bodies with different dot fusion than straight-line code).
+    X, _ = jax.lax.scan(_ns_step, X, None, length=int(steps))
     if transposed:
         X = X.T
     return X.astype(G.dtype)

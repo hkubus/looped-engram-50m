@@ -242,9 +242,8 @@ def _splash_causal_gqa_attention(
     return out.astype(q.dtype)
 
 
-def _gqa_attention(
-    params: dict[str, jax.Array],
-    prefix: str,
+def _gqa_attention_p(
+    p: dict[str, jax.Array],
     cfg: ModelConfig,
     x: jax.Array,
     cos: jax.Array,
@@ -255,10 +254,14 @@ def _gqa_attention(
     return_v: bool = False,
     use_splash_attn: bool = False,
 ) -> Any:
-    """GQAAttention forward (non-fused reference path).
+    """GQAAttention forward (non-fused reference path) on relative-key params.
 
-    ``x``: ``(B, T, dim)``. Returns ``(B, T, dim)`` or ``((B,T,dim), v_raw)`` where
-    ``v_raw`` is ``(B, T, n_kv_heads, head_dim)`` captured BEFORE the value-residual lerp.
+    ``p`` keys are relative to the attention prefix (``qkv_proj.weight``,
+    ``q_norm.weight``, ``k_norm.weight``, ``gate_proj.weight``, ``gate_proj.bias``,
+    ``o_proj.weight``) so a single scanned layer body can slice per-layer params
+    dynamically. ``x``: ``(B, T, dim)``. Returns ``(B, T, dim)`` or
+    ``((B,T,dim), v_raw)`` where ``v_raw`` is ``(B, T, n_kv_heads, head_dim)``
+    captured BEFORE the value-residual lerp.
     """
     B, T, _ = x.shape
     n_heads = cfg.n_heads
@@ -267,22 +270,22 @@ def _gqa_attention(
     q_dim = n_heads * head_dim
     kv_dim = n_kv_heads * head_dim
 
-    qkv = _linear(x, params[prefix + "qkv_proj.weight"], None, compute_dtype)
+    qkv = _linear(x, p["qkv_proj.weight"], None, compute_dtype)
     q_raw, k_raw, v_raw = jnp.split(qkv, (q_dim, q_dim + kv_dim), axis=-1)
 
     if cfg.per_head_qk_norm:
         q = _per_head_rms_norm(
-            q_raw.reshape(B, T, n_heads, head_dim), params[prefix + "q_norm.weight"], cfg.norm_eps
+            q_raw.reshape(B, T, n_heads, head_dim), p["q_norm.weight"], cfg.norm_eps
         )
         k = _per_head_rms_norm(
-            k_raw.reshape(B, T, n_kv_heads, head_dim), params[prefix + "k_norm.weight"], cfg.norm_eps
+            k_raw.reshape(B, T, n_kv_heads, head_dim), p["k_norm.weight"], cfg.norm_eps
         )
     else:
         q = _rms_norm(
-            q_raw.reshape(B, T, n_heads, head_dim), params[prefix + "q_norm.weight"], cfg.norm_eps
+            q_raw.reshape(B, T, n_heads, head_dim), p["q_norm.weight"], cfg.norm_eps
         )
         k = _rms_norm(
-            k_raw.reshape(B, T, n_kv_heads, head_dim), params[prefix + "k_norm.weight"], cfg.norm_eps
+            k_raw.reshape(B, T, n_kv_heads, head_dim), p["k_norm.weight"], cfg.norm_eps
         )
 
     q = _apply_rope(q, cos, sin)  # (B, T, H, D)
@@ -315,15 +318,30 @@ def _gqa_attention(
     if cfg.use_gated_attn:
         # Gate logits in FP32; input is `x` (attn_in), same as GQAAttention.forward.
         gate = jax.nn.sigmoid(
-            _linear(x, params[prefix + "gate_proj.weight"], params[prefix + "gate_proj.bias"], jnp.float32)
+            _linear(x, p["gate_proj.weight"], p["gate_proj.bias"], jnp.float32)
         )  # (B, T, H)
         out = out * gate[..., None].astype(out.dtype)
 
     out = out.reshape(B, T, q_dim)
-    proj = _linear(out, params[prefix + "o_proj.weight"], None, compute_dtype)
+    proj = _linear(out, p["o_proj.weight"], None, compute_dtype)
     if return_v:
         return proj, v_raw_out
     return proj
+
+
+def _gqa_attention(
+    params: dict[str, jax.Array],
+    prefix: str,
+    cfg: ModelConfig,
+    x: jax.Array,
+    cos: jax.Array,
+    sin: jax.Array,
+    compute_dtype: jnp.dtype,
+    **kw: Any,
+) -> Any:
+    """Prefix-keyed wrapper around :func:`_gqa_attention_p` (flat-param interface)."""
+    p = {k[len(prefix):]: v for k, v in params.items() if k.startswith(prefix)}
+    return _gqa_attention_p(p, cfg, x, cos, sin, compute_dtype, **kw)
 
 
 # ---------------------------------------------------------------------------
@@ -331,9 +349,8 @@ def _gqa_attention(
 # ---------------------------------------------------------------------------
 
 
-def _block_forward_residual(
-    params: dict[str, jax.Array],
-    prefix: str,
+def _block_forward_p(
+    p: dict[str, jax.Array],
     cfg: ModelConfig,
     hidden: jax.Array,
     residual: jax.Array,
@@ -349,11 +366,14 @@ def _block_forward_residual(
     is_core: bool = False,
     use_splash_attn: bool = False,
 ) -> Any:
-    """TransformerBlock.forward_residual (non-fused path).
+    """TransformerBlock.forward_residual (non-fused path) on relative-key params.
 
-    ``residual`` is always a tensor (pass ``zeros_like(hidden)`` for the None case;
-    ``hidden + 0 == hidden`` bit-exactly in FP32). Returns ``(ffn_out, res)`` or
-    ``(ffn_out, res, v_out)`` when ``return_v=True``.
+    ``p`` keys are relative to the block prefix (``attn_norm.weight``,
+    ``attn.qkv_proj.weight``, ``ffn.gate_up_proj.weight``, ...) so a scanned layer
+    body can slice per-layer params dynamically. ``residual`` is always a tensor
+    (pass ``zeros_like(hidden)`` for the None case; ``hidden + 0 == hidden``
+    bit-exactly in FP32). Returns ``(ffn_out, res)`` or ``(ffn_out, res, v_out)``
+    when ``return_v=True``.
     """
     use_canon = cfg.use_canon_ac and is_core
     use_olt = bool(getattr(cfg, "use_olt", False)) and is_core
@@ -361,21 +381,21 @@ def _block_forward_residual(
     use_powlu = bool(getattr(cfg, "use_powlu", False))
 
     res = hidden + residual
-    attn_in = _rms_norm(res, params[prefix + "attn_norm.weight"], cfg.norm_eps, scale=attn_scale)
+    attn_in = _rms_norm(res, p["attn_norm.weight"], cfg.norm_eps, scale=attn_scale)
 
     if use_canon:
         conv_out = _causal_dw_conv1d(
             attn_in,
-            params[prefix + "canon_a.dw_conv.weight"],
-            params[prefix + "canon_a.dw_conv.bias"],
+            p["canon_a.dw_conv.weight"],
+            p["canon_a.dw_conv.bias"],
             eot_mask,
             4,
         )
         attn_in = attn_in + conv_out
 
-    attn_result = _gqa_attention(
-        params,
-        prefix + "attn.",
+    attn_p = {k[len("attn."):]: v for k, v in p.items() if k.startswith("attn.")}
+    attn_result = _gqa_attention_p(
+        attn_p,
         cfg,
         attn_in,
         cos,
@@ -395,15 +415,15 @@ def _block_forward_residual(
     # DeltaLoop (arXiv:2612.22671) deletes core post_attn_norm so Peri-LN does not
     # re-normalize away the channel gate g^(r) and Loop-muP scale s_l.
     if cfg.use_peri_ln and not use_deltaloop:
-        attn_out = _rms_norm(attn_out, params[prefix + "post_attn_norm.weight"], cfg.norm_eps)
+        attn_out = _rms_norm(attn_out, p["post_attn_norm.weight"], cfg.norm_eps)
 
     if use_deltaloop:
         # rank-16 channel gate g^(r) in (0, 2)^dim + Loop-muP scale s_l.
         g_ch = 2.0 * jax.nn.sigmoid(
             _linear(
-                jax.nn.silu(_linear(attn_in, params[prefix + "delta_gate_down.weight"], None, compute_dtype)),
-                params[prefix + "delta_gate_up.weight"],
-                params[prefix + "delta_gate_up.bias"],
+                jax.nn.silu(_linear(attn_in, p["delta_gate_down.weight"], None, compute_dtype)),
+                p["delta_gate_up.weight"],
+                p["delta_gate_up.bias"],
                 compute_dtype,
             )
         )
@@ -411,35 +431,35 @@ def _block_forward_residual(
         # Init is 0.072 (loop_mup_r_ref=4) or 1.0 fallback; both inside [0, 2].
         # jnp.clip is JIT-friendly and keeps checkpoint loading unchanged.
         attn_out = attn_out * g_ch.astype(attn_out.dtype) * jnp.clip(
-            params[prefix + "delta_loop_scale"], 0.0, 2.0
+            p["delta_loop_scale"], 0.0, 2.0
         ).astype(attn_out.dtype)
 
     if use_olt:
         attn_out = _olt_tangential_project(attn_out, res)
 
     res = res + attn_out
-    ffn_in = _rms_norm(res, params[prefix + "ffn_norm.weight"], cfg.norm_eps, scale=ffn_scale)
+    ffn_in = _rms_norm(res, p["ffn_norm.weight"], cfg.norm_eps, scale=ffn_scale)
 
     if use_canon:
         conv_out = _causal_dw_conv1d(
             ffn_in,
-            params[prefix + "canon_c.dw_conv.weight"],
-            params[prefix + "canon_c.dw_conv.bias"],
+            p["canon_c.dw_conv.weight"],
+            p["canon_c.dw_conv.bias"],
             eot_mask,
             4,
         )
         ffn_in = ffn_in + conv_out
 
-    gate_up = _linear(ffn_in, params[prefix + "ffn.gate_up_proj.weight"], None, compute_dtype)
+    gate_up = _linear(ffn_in, p["ffn.gate_up_proj.weight"], None, compute_dtype)
     gate, up = jnp.split(gate_up, 2, axis=-1)
     if use_powlu:
         ffn_act = _powlu_m3_gated(gate, up)
     else:
         ffn_act = jax.nn.silu(gate) * up
-    ffn_out = _linear(ffn_act, params[prefix + "ffn.down_proj.weight"], None, compute_dtype)
+    ffn_out = _linear(ffn_act, p["ffn.down_proj.weight"], None, compute_dtype)
 
     if cfg.use_peri_ln:
-        ffn_out = _rms_norm(ffn_out, params[prefix + "post_ffn_norm.weight"], cfg.norm_eps)
+        ffn_out = _rms_norm(ffn_out, p["post_ffn_norm.weight"], cfg.norm_eps)
 
     if use_olt:
         ffn_out = _olt_tangential_project(ffn_out, res)
@@ -447,6 +467,22 @@ def _block_forward_residual(
     if return_v:
         return ffn_out, res, v_out
     return ffn_out, res
+
+
+def _block_forward_residual(
+    params: dict[str, jax.Array],
+    prefix: str,
+    cfg: ModelConfig,
+    hidden: jax.Array,
+    residual: jax.Array,
+    cos: jax.Array,
+    sin: jax.Array,
+    compute_dtype: jnp.dtype,
+    **kw: Any,
+) -> Any:
+    """Prefix-keyed wrapper around :func:`_block_forward_p` (flat-param interface)."""
+    p = {k[len(prefix):]: v for k, v in params.items() if k.startswith(prefix)}
+    return _block_forward_p(p, cfg, hidden, residual, cos, sin, compute_dtype, **kw)
 
 
 # ---------------------------------------------------------------------------
@@ -477,7 +513,7 @@ def _engram_gate_forward(
     k_n: jax.Array,
     v: jax.Array,
     eot_mask: Optional[jax.Array],
-    loop_idx: Optional[int] = None,
+    loop_idx: Optional[Any] = None,
     max_trained_loops: Optional[int] = None,
 ) -> tuple[jax.Array, jax.Array]:
     """_engram_gate_forward_residual (non-cache path). Returns ``(conv_out, h)``."""
@@ -495,7 +531,7 @@ def _engram_gate_forward(
         cap = params[loop_gate_bias_key].shape[0]
         if max_trained_loops is not None and max_trained_loops > 0:
             cap = min(cap, int(max_trained_loops))
-        r_c = min(int(loop_idx), cap - 1)
+        r_c = jnp.minimum(jnp.asarray(loop_idx, dtype=jnp.int32), cap - 1)
         temp_pos = 0.1 + jax.nn.softplus(
             params[prefix + "loop_gate_temp"][r_c].astype(jnp.float32) - _SOFTPLUS_TEMP_OFFSET
         )
@@ -558,10 +594,14 @@ def _prelude_gate_forward(
 # ---------------------------------------------------------------------------
 
 
-def _conformal_g2_decay(params: dict[str, jax.Array], loop_idx: int) -> jax.Array:
-    """``exp(-softplus(decay_raw) * 0.72134752 * loop_idx)`` (FP32 scalar)."""
+def _conformal_g2_decay(params: dict[str, jax.Array], loop_idx: Any) -> jax.Array:
+    """``exp(-softplus(decay_raw) * 0.72134752 * loop_idx)`` (FP32 scalar).
+
+    ``loop_idx`` may be a Python int or a traced scan index; the integer is exact
+    in FP32 either way, so the result is bit-identical to the static version.
+    """
     rate = jax.nn.softplus(params["step_cond.decay_raw"].astype(jnp.float32)) * 0.72134752
-    return jnp.exp(-rate * float(loop_idx))
+    return jnp.exp(-rate * jnp.asarray(loop_idx, dtype=jnp.float32))
 
 
 def _conformal_g2_get_scales(
@@ -585,11 +625,13 @@ def _conformal_g2_get_scales(
 
 
 def _conformal_g2_blend_prelude(
-    params: dict[str, jax.Array], cfg: ModelConfig, h: jax.Array, h_prelude: jax.Array, loop_idx: int
+    params: dict[str, jax.Array], cfg: ModelConfig, h: jax.Array, h_prelude: jax.Array, loop_idx: Any
 ) -> jax.Array:
-    """ConformalG2StepConditioner.blend_prelude (r==0 -> identity), FP32 lerp."""
-    if loop_idx == 0:
-        return h
+    """ConformalG2StepConditioner.blend_prelude (r==0 -> identity), FP32 lerp.
+
+    ``loop_idx`` may be traced; the r==0 identity is selected with ``jnp.where``
+    so the result is bit-identical to the static early-return.
+    """
     dec = _conformal_g2_decay(params, loop_idx)
     g = jax.nn.sigmoid(params["step_cond.prelude_logit"].astype(jnp.float32)) * dec  # (2,)
     half = cfg.dim // 2
@@ -597,7 +639,8 @@ def _conformal_g2_blend_prelude(
         [jnp.broadcast_to(g[0:1], (half,)), jnp.broadcast_to(g[1:2], (half,))], axis=0
     )
     out_dtype = h.dtype
-    return (h.astype(jnp.float32) + g_vec.astype(jnp.float32) * (h_prelude.astype(jnp.float32) - h.astype(jnp.float32))).astype(out_dtype)
+    blended = (h.astype(jnp.float32) + g_vec.astype(jnp.float32) * (h_prelude.astype(jnp.float32) - h.astype(jnp.float32))).astype(out_dtype)
+    return jnp.where(jnp.asarray(loop_idx) == 0, h, blended)
 
 
 def _conformal_g2_apply_exit_rotation(
@@ -637,11 +680,16 @@ def _ple_forward_residual(
     delta: jax.Array,
     residual: jax.Array,
     v_pre: jax.Array,
-    loop_idx: Optional[int] = None,
-    loop_depth_decay: float = 0.0,
+    decay_factor: Optional[jax.Array] = None,
 ) -> tuple[jax.Array, jax.Array]:
     """EngramPLESite.forward_residual (non-fused). Returns ``(out, h)`` where
-    ``h = delta + residual``; the caller adds ``h + out`` and clears the residual."""
+    ``h = delta + residual``; the caller adds ``h + out`` and clears the residual.
+
+    ``decay_factor`` is the per-loop depth-decay scalar ``exp(-decay * r)``,
+    precomputed by the caller with the same float64->float32 math as the original
+    ``math.exp(-loop_depth_decay * loop_idx)`` weak-scalar multiply, so results
+    stay bit-identical when ``r`` becomes a traced scan index.
+    """
     h = delta + residual
     h_n = _rms_norm(h, params[prefix + "h_norm.weight"], cfg.norm_eps)
     gate = jax.nn.sigmoid(
@@ -649,8 +697,8 @@ def _ple_forward_residual(
     )
     v_h = v_pre.astype(h_n.dtype)
     out = gate.astype(v_h.dtype) * v_h
-    if loop_idx is not None and loop_depth_decay > 0.0:
-        out = out * math.exp(-float(loop_depth_decay) * float(loop_idx))
+    if decay_factor is not None:
+        out = out * decay_factor.astype(out.dtype)
     return out, h
 
 
@@ -670,7 +718,7 @@ def _fourier_step_cond(
     log_min = math.log(2.0 * math.pi / 64.0)
     log_max = math.log(2.0 * math.pi / 4.0)
     freqs = jnp.exp(jnp.linspace(log_min, log_max, _FOURIER_N_FREQS, dtype=jnp.float32))
-    ang = float(r) * freqs  # (32,)
+    ang = jnp.asarray(r, dtype=jnp.float32) * freqs  # (32,)
     feat = jnp.concatenate([jnp.sin(ang), jnp.cos(ang)], axis=-1)  # (64,)
     h_r = jax.nn.silu(
         _linear(feat, params["step_cond.mlp.0.weight"], params["step_cond.mlp.0.bias"], jnp.float32)
@@ -1208,7 +1256,7 @@ def forward_exits(
     if cfg.use_engram and engram is not None and engram_version == 4:
         pp_v = _ple_precompute_v(params, "engram_post_prelude.", engram, compute_dtype)
         ple_out, h_base = _ple_forward_residual(
-            params, "engram_post_prelude.", cfg, h, residual, pp_v, loop_idx=None, loop_depth_decay=0.0
+            params, "engram_post_prelude.", cfg, h, residual, pp_v
         )
         h = h_base + ple_out
         residual = jnp.zeros_like(h)
@@ -1246,83 +1294,156 @@ def forward_exits(
     exit_weights_list = _get_exit_weights(cfg, R)
     core_inject_idx = cfg.engram_core_layer_idx
 
-    exit_h_embs: list[jax.Array] = []
-    exit_q_embs: list[Optional[jax.Array]] = []
-    exit_weights_out: list[float] = []
-    final_h_emb = None
-    final_q_emb = None
+    # ------------------------------------------------------------------
+    # Scanned recurrence: ``lax.scan`` over r (was a Python-unrolled
+    # ``for r in range(R)``) and ``lax.scan`` over core layers (was an
+    # unrolled ``for l_idx in range(n_core_layers)`` per r). This keeps the
+    # HLO graph bounded (one static body per loop instead of R * n_core
+    # copies) so XLA compilation stays small enough for 8-chip TPU SPMD.
+    # Every per-r Python-float constant is precomputed with the same float64
+    # math and gathered dynamically, and every static per-r branch becomes a
+    # ``jnp.where`` select, so results stay bit-identical to the unrolled loop.
+    # ------------------------------------------------------------------
+    n_core = int(cfg.n_core_layers)
+    ple_decay_arr = jnp.array(
+        [math.exp(-float(ple_decay) * float(r)) for r in range(R)], dtype=jnp.float32
+    ).astype(h.dtype)
+    nope_mask = jnp.array([i in nope_set for i in range(n_core)], dtype=jnp.bool_)
 
-    for r in range(R):
+    # Stack per-layer core params once so the layer loop can slice them with a
+    # traced index inside ``lax.scan`` (the flat param dict is unchanged
+    # externally; the stack is a per-step temporary inside the jitted fn).
+    core_suffixes = sorted({k[len("core.0."):] for k in params if k.startswith("core.0.")})
+    for i in range(1, n_core):
+        if {k[len(f"core.{i}."):] for k in params if k.startswith(f"core.{i}.")} != set(core_suffixes):
+            raise ValueError(f"core layer {i} parameter keys differ from core layer 0")
+    core_stacked = {
+        s: jnp.stack([params[f"core.{i}.{s}"] for i in range(n_core)]) for s in core_suffixes
+    }
+
+    use_quad_out = bool(getattr(cfg, "use_quad_rbf_head", False)) and "emb_proj_quad.weight" in params
+
+    def _core_layers(h_in, res_in, r, r_attn_scales, r_ffn_scales):
+        """Run the n_core layer stack under lax.scan (static injection layer split out)."""
+        r_v_idx = jnp.minimum(jnp.minimum(r, max_trained - 1), cfg.max_loops - 1)
+        v_lam_row = (
+            jax.lax.clamp(0.0, params["v_res_lambdas"][r_v_idx], 1.0) if use_v_res else None
+        )
+
+        def _layer_body(carry, l):
+            hl, rl = carry
+            p = {s: core_stacked[s][l] for s in core_suffixes}
+            l_cos = jnp.where(nope_mask[l], cos_nope, cos)
+            l_sin = jnp.where(nope_mask[l], sin_nope, sin)
+            v_lam = v_lam_row[l] if v_lam_row is not None else None
+            v_res = v_0 if use_v_res else None
+            attn_s = r_attn_scales[l] if r_attn_scales is not None else None
+            ffn_s = r_ffn_scales[l] if r_ffn_scales is not None else None
+            hl, rl = _block_forward_p(
+                p, cfg, hl, rl, l_cos, l_sin, compute_dtype,
+                attn_scale=attn_s, ffn_scale=ffn_s,
+                v_residual=v_res, v_res_lambda=v_lam,
+                eot_mask=eot_mask, is_core=True, use_splash_attn=use_splash_attn,
+            )
+            return (hl, rl), None
+
+        has_inject = (core_ple_v is not None) or (core_k_n is not None)
+        if not has_inject or not (0 <= int(core_inject_idx) < n_core):
+            (hl, rl), _ = jax.lax.scan(_layer_body, (h_in, res_in), jnp.arange(n_core))
+            return hl, rl
+        # Split the scan around the static injection layer so the Engram core
+        # injection is computed exactly once (same runtime work as unrolled).
+        idx = int(core_inject_idx)
+        hl, rl = h_in, res_in
+        if idx > 0:
+            (hl, rl), _ = jax.lax.scan(_layer_body, (hl, rl), jnp.arange(idx))
+        (hl, rl), _ = _layer_body((hl, rl), idx)
+        if core_ple_v is not None:
+            ple_out, h_base = _ple_forward_residual(
+                params, "engram_core_gate.", cfg, hl, rl, core_ple_v,
+                decay_factor=ple_decay_arr[r],
+            )
+            hl = h_base + ple_out
+            rl = jnp.zeros_like(hl)
+        else:
+            conv_out, h_base = _engram_gate_forward(
+                params, "engram_core_gate.", cfg, hl, rl, core_k_n, core_v,
+                eot_mask, loop_idx=r, max_trained_loops=max_trained,
+            )
+            hl = conv_out
+            rl = h_base
+        if idx + 1 < n_core:
+            (hl, rl), _ = jax.lax.scan(_layer_body, (hl, rl), jnp.arange(idx + 1, n_core))
+        return hl, rl
+
+    def _exit_projection(h_in, res_in, r):
+        """Pre-coda PLE site + coda + emb/quad projection for one supervised exit."""
+        h_exit, res_exit = h_in, res_in
+        if pre_coda_ple_v is not None:
+            ple_out, h_base = _ple_forward_residual(
+                params, "engram_pre_coda.", cfg, h_exit, res_exit, pre_coda_ple_v,
+                decay_factor=ple_decay_arr[r],
+            )
+            h_exit = h_base + ple_out
+            res_exit = jnp.zeros_like(h_exit)
+        coda_free = bool(getattr(cfg, "coda_free_intermediate_exits", False))
+        if not coda_free:
+            for l_idx in range(cfg.n_coda_layers):
+                h_exit, res_exit = _block_forward_residual(
+                    params, f"coda.{l_idx}.", cfg, h_exit, res_exit, cos, sin, compute_dtype,
+                    is_core=False, use_splash_attn=use_splash_attn,
+                )
+        else:
+            # coda runs only at the last loop; compute it and select dynamically
+            # (bit-identical: where picks the pre-coda state exactly when skipped).
+            h_c, r_c = h_exit, res_exit
+            for l_idx in range(cfg.n_coda_layers):
+                h_c, r_c = _block_forward_residual(
+                    params, f"coda.{l_idx}.", cfg, h_c, r_c, cos, sin, compute_dtype,
+                    is_core=False, use_splash_attn=use_splash_attn,
+                )
+            is_last = r == (R - 1)
+            h_exit = jnp.where(is_last, h_c, h_exit)
+            res_exit = jnp.where(is_last, r_c, res_exit)
+        return _project_emb_and_quad(params, cfg, h_exit + res_exit, compute_dtype)
+
+    def _loop_body(carry, r):
+        h, residual = carry
         # --- Step conditioning ---
         if use_conformal_g2:
             r_attn_scales, r_ffn_scales = _conformal_g2_get_scales(params, cfg, r)
             h_cur = h + residual
             h = _conformal_g2_blend_prelude(params, cfg, h_cur, h_prelude, r)
             residual = jnp.zeros_like(h)
+            step_vec = None
         elif cfg.step_cond_type == "fourier_film":
             step_vec, r_attn_scales, r_ffn_scales = _fourier_step_cond(params, cfg, r, h.dtype)
         else:
-            r_idx = min(r, max_trained - 1, cfg.max_loops - 1)
+            r_idx = jnp.minimum(jnp.minimum(r, max_trained - 1), cfg.max_loops - 1)
             step_vec = params["loop_step_emb.weight"][r_idx].astype(h.dtype)
             r_attn_scales = params["loop_attn_scales"][r_idx]  # (n_core, dim)
             r_ffn_scales = params["loop_ffn_scales"][r_idx]
 
         # --- Prelude gate injection (skipped under conformal_g2) ---
         if not use_conformal_g2:
-            if skip_gate_r0 and r == 0:
-                h = h + residual + step_vec
-                residual = jnp.zeros_like(h)
+            h_gate = _prelude_gate_forward(
+                params, cfg, h + step_vec, h_prelude, p_logit, residual, compute_dtype
+            )
+            if skip_gate_r0:
+                # r == 0 skips the gate (bit-identical select of the skip branch).
+                h = jnp.where(r == 0, h + residual + step_vec, h_gate)
             else:
-                h = _prelude_gate_forward(
-                    params, cfg, h + step_vec, h_prelude, p_logit, residual, compute_dtype
-                )
-                residual = jnp.zeros_like(h)
+                h = h_gate
+            residual = jnp.zeros_like(h)
 
-        # --- Core loop ---
-        r_v_idx = min(r, max_trained - 1, cfg.max_loops - 1)
-
-        def _run_core_loop(h_in: jax.Array, res_in: jax.Array) -> tuple[jax.Array, jax.Array]:
-            hl, rl = h_in, res_in
-            for l_idx in range(cfg.n_core_layers):
-                prefix = f"core.{l_idx}."
-                l_cos = cos_nope if l_idx in nope_set else cos
-                l_sin = sin_nope if l_idx in nope_set else sin
-                if use_v_res:
-                    # jax.lax.clamp matches PyTorch clamp gradient at boundaries (0 at x==min/max).
-                    v_lam = jax.lax.clamp(0.0, params["v_res_lambdas"][r_v_idx, l_idx], 1.0)
-                    v_res = v_0
-                else:
-                    v_lam = None
-                    v_res = None
-                attn_s = r_attn_scales[l_idx] if r_attn_scales is not None else None
-                ffn_s = r_ffn_scales[l_idx] if r_ffn_scales is not None else None
-                hl, rl = _block_forward_residual(
-                    params, prefix, cfg, hl, rl, l_cos, l_sin, compute_dtype,
-                    attn_scale=attn_s, ffn_scale=ffn_s,
-                    v_residual=v_res, v_res_lambda=v_lam,
-                    eot_mask=eot_mask, is_core=True, use_splash_attn=use_splash_attn,
-                )
-                if l_idx == core_inject_idx:
-                    if core_ple_v is not None:
-                        ple_out, h_base = _ple_forward_residual(
-                            params, "engram_core_gate.", cfg, hl, rl, core_ple_v,
-                            loop_idx=r, loop_depth_decay=ple_decay,
-                        )
-                        hl = h_base + ple_out
-                        rl = jnp.zeros_like(hl)
-                    elif core_k_n is not None:
-                        conv_out, h_base = _engram_gate_forward(
-                            params, "engram_core_gate.", cfg, hl, rl, core_k_n, core_v,
-                            eot_mask, loop_idx=r, max_trained_loops=max_trained,
-                        )
-                        hl = conv_out
-                        rl = h_base
-            return hl, rl
+        # --- Core loop (scanned over layers; remat per r when training) ---
+        def _run_core(h_in, res_in):
+            return _core_layers(h_in, res_in, r, r_attn_scales, r_ffn_scales)
 
         if remat_core and training:
-            h, residual = jax.checkpoint(_run_core_loop)(h, residual)
+            h, residual = jax.checkpoint(_run_core)(h, residual)
         else:
-            h, residual = _run_core_loop(h, residual)
+            h, residual = _run_core(h, residual)
 
         # --- Conformal-G2 loop-exit rotation ---
         if use_conformal_g2:
@@ -1331,52 +1452,33 @@ def forward_exits(
             residual = jnp.zeros_like(h)
 
         # --- Exit handling ---
-        is_last = r == R - 1
         if deep_supervision == "full":
-            want_exit = True
-            w_r = exit_weights_list[r]
-        elif deep_supervision == "final_only":
-            want_exit = is_last
-            w_r = 1.0
-        else:
-            raise ValueError(f"Unknown deep_supervision mode: {deep_supervision!r}")
+            h_emb_r, q_emb_r = _exit_projection(h, residual, r)
+            if use_quad_out:
+                return (h, residual), (h_emb_r, q_emb_r)
+            return (h, residual), h_emb_r
+        return (h, residual), None
 
-        if want_exit:
-            h_exit, res_exit = h, residual
-            # Engram v4 pre-coda PLE site (before coda, at every supervised exit).
-            if pre_coda_ple_v is not None:
-                ple_out, h_base = _ple_forward_residual(
-                    params, "engram_pre_coda.", cfg, h_exit, res_exit, pre_coda_ple_v,
-                    loop_idx=r, loop_depth_decay=ple_decay,
-                )
-                h_exit = h_base + ple_out
-                res_exit = jnp.zeros_like(h_exit)
-            # Run coda for this exit (skip intermediate coda when coda_free_intermediate_exits=True).
-            if not (getattr(cfg, "coda_free_intermediate_exits", False) and not is_last):
-                for l_idx in range(cfg.n_coda_layers):
-                    prefix = f"coda.{l_idx}."
-                    h_exit, res_exit = _block_forward_residual(
-                        params, prefix, cfg, h_exit, res_exit, cos, sin, compute_dtype,
-                        is_core=False, use_splash_attn=use_splash_attn,
-                    )
-            h_emb_r, q_emb_r = _project_emb_and_quad(params, cfg, h_exit + res_exit, compute_dtype)
-            exit_h_embs.append(h_emb_r)
-            exit_q_embs.append(q_emb_r)
-            exit_weights_out.append(w_r)
-            if is_last:
-                final_h_emb = h_emb_r
-                final_q_emb = q_emb_r
+    if deep_supervision not in ("full", "final_only"):
+        raise ValueError(f"Unknown deep_supervision mode: {deep_supervision!r}")
 
-    if final_h_emb is None:
-        # Should not happen for valid deep_supervision modes, but guard anyway.
-        h_exit, res_exit = h, residual
-        for l_idx in range(cfg.n_coda_layers):
-            prefix = f"coda.{l_idx}."
-            h_exit, res_exit = _block_forward_residual(
-                params, prefix, cfg, h_exit, res_exit, cos, sin, compute_dtype,
-                is_core=False, use_splash_attn=use_splash_attn,
+    if deep_supervision == "full":
+        if use_quad_out:
+            (_h, _res), (exit_h_stacked, exit_q_stacked) = jax.lax.scan(
+                _loop_body, (h, residual), jnp.arange(R)
             )
-        final_h_emb, final_q_emb = _project_emb_and_quad(params, cfg, h_exit + res_exit, compute_dtype)
+            exit_h_embs = [exit_h_stacked[i] for i in range(R)]
+            exit_q_embs = [exit_q_stacked[i] for i in range(R)]
+        else:
+            (_h, _res), exit_h_stacked = jax.lax.scan(_loop_body, (h, residual), jnp.arange(R))
+            exit_h_embs = [exit_h_stacked[i] for i in range(R)]
+            exit_q_embs = [None] * R
+        exit_weights_out = list(exit_weights_list)
+        final_h_emb = exit_h_embs[-1]
+        final_q_emb = exit_q_embs[-1]
+    else:
+        (h, residual), _ = jax.lax.scan(_loop_body, (h, residual), jnp.arange(R))
+        final_h_emb, final_q_emb = _exit_projection(h, residual, R - 1)
         exit_h_embs = [final_h_emb]
         exit_q_embs = [final_q_emb]
         exit_weights_out = [1.0]
