@@ -1321,6 +1321,22 @@ _FACTORIAL_FUNC_RE = re.compile(r"factorial\(\s*([-+]?\d+)\s*\)", re.IGNORECASE)
 _FACTORIAL_BANG_RE = re.compile(r"(\d+)\s*!")
 # Digit runs beyond the int_max_str_digits comfort zone crash str(int(...)).
 _LONG_DIGIT_RUN_RE = re.compile(r"\d{65,}")
+# Chained/repeated powers (9**9**9, (10**999)**999) hang sympy even when every
+# individual exponent is small, so >= 2 power operators in one candidate is rejected.
+_CHAINED_POWER_RE = re.compile(r"\*\*|\^")
+# SymPy function calls are only safe for a small whitelist of math basics; any other
+# word( (binomial, gamma, fibonacci, lucas, rf, ff, subfactorial, bell, bernoulli,
+# catalan, harmonic, prime, factorint, summation, product, ...) can hang or explode
+# inside parse_expr(evaluate=True). `factorial` is whitelisted here because
+# _dangerous_factorial already rejects it by N magnitude (N > 200 or 3+ digits).
+_SAFE_FUNC_NAMES = frozenset(
+    {
+        "sqrt", "sin", "cos", "tan", "log", "ln", "exp", "abs",
+        "frac", "dfrac", "tfrac", "left", "right", "text", "mathrm",
+        "factorial",
+    }
+)
+_FUNC_CALL_RE = re.compile(r"([A-Za-z]+)\s*\(")
 
 
 def _decimal_preprocessed(s: str) -> str:
@@ -1372,6 +1388,21 @@ def _dangerous_factorial(text: str) -> bool:
     return False
 
 
+def _chained_power(text: str) -> bool:
+    """True when a candidate contains >= 2 power operators (chained/repeated powers
+    like 9**9**9 or (10**999)**999), which hang sympy despite small exponents."""
+    return len(_CHAINED_POWER_RE.findall(text)) >= 2
+
+
+def _dangerous_func_call(text: str) -> bool:
+    """True when the text calls any function outside the safe math whitelist
+    (binomial(, gamma(, fibonacci(, factorint(, summation(, or any other word()."""
+    for m in _FUNC_CALL_RE.finditer(text):
+        if m.group(1).lower() not in _SAFE_FUNC_NAMES:
+            return True
+    return False
+
+
 def is_safe_numeric_input(raw: Any) -> bool:
     """True when `raw` is small enough to normalize without DoS/crash risk.
 
@@ -1396,9 +1427,10 @@ def has_dangerous_numerics(text: str) -> bool:
 
     Scans both the raw text and its Decimal-preprocessed form (spaces/commas/currency
     stripped) for: huge-exponent scientific notation (both signs), power towers with
-    huge or nested exponents, large factorials, and over-long digit runs. Scope this to
-    the extracted answer candidate, never the full <think> CoT prose (which may
-    legitimately cite 6.022e23 or 2^{2024}).
+    huge, nested, or chained (>= 2 operators) exponents, large factorials, non-
+    whitelisted function calls (binomial(, gamma(, ...), and over-long digit runs.
+    Scope this to the extracted answer candidate, never the full <think> CoT prose
+    (which may legitimately cite 6.022e23 or 2^{2024}).
     """
     if not text:
         return False
@@ -1411,7 +1443,11 @@ def has_dangerous_numerics(text: str) -> bool:
             return True
         if _dangerous_power(variant):
             return True
+        if _chained_power(variant):
+            return True
         if _dangerous_factorial(variant):
+            return True
+        if _dangerous_func_call(variant):
             return True
     return False
 
@@ -1434,10 +1470,33 @@ def safe_normalize_number(raw: Any) -> Optional[str]:
 
 
 _RAW_HASH_RE = re.compile(r"####\s*([^\n]+)")
-_RAW_BOXED_RE = re.compile(r"\\boxed\{([^{}]*)\}")
 _RAW_ANSWER_IS_RE = re.compile(
     r"(?:final\s+answer|the\s+answer|answer)\s*(?:is|:)\s*([^\n]+)", re.IGNORECASE
 )
+
+
+def _raw_last_boxed(text: str) -> str:
+    """Content of the last `\\boxed{...}` with balanced-brace depth counting (mirrors
+    eval_reasoning._extract_last_boxed), so nested payloads like `\\boxed{9^{9^9}}`
+    or `\\boxed{\\frac{1}{10^{50000}}}` are extracted whole instead of the guard
+    falling back to a trailing prose line. Returns "" when absent or unbalanced."""
+    marker = "\\boxed{"
+    idx = text.rfind(marker)
+    if idx == -1:
+        return ""
+    start = idx + len(marker)
+    depth = 1
+    pos = start
+    while pos < len(text) and depth > 0:
+        ch = text[pos]
+        if ch == "{":
+            depth += 1
+        elif ch == "}":
+            depth -= 1
+        pos += 1
+    if depth != 0:
+        return ""
+    return text[start : pos - 1].strip()
 
 
 _NUMERIC_GUARDED_TASKS = ("gsm8k", "svamp", "math500")
@@ -1460,13 +1519,16 @@ def tail_has_huge_plain_number(text: str) -> bool:
 
 def raw_answer_candidate(eval_task: str, response: str) -> str:
     """Raw answer-candidate substring that downstream normalize_number/sympy would
-    actually evaluate, mirroring each extractor's preference order (pure regex).
+    actually evaluate, mirroring each extractor's preference order (pure string
+    scanning, no Decimal/sympy).
 
     gsm8k/svamp prefer the `####` tail over `\\boxed{}`; math500 prefers `\\boxed{}`
-    over the `####` tail. bbh_*/mmlu_pro never reach numeric evaluation, so they
-    return "" (no guard needed). Scoping the DoS guard to this candidate (instead of
-    the full response) keeps legitimate CoT citations like `6.022e23` or `2^{2024}`
-    inside <think>...</think> from being flagged.
+    over the `####` tail. Boxed content is extracted with balanced-brace depth
+    counting (matching eval_reasoning._extract_last_boxed) so nested payloads are
+    seen whole. bbh_*/mmlu_pro never reach numeric evaluation, so they return ""
+    (no guard needed). Scoping the DoS guard to this candidate (instead of the full
+    response) keeps legitimate CoT citations like `6.022e23` or `2^{2024}` inside
+    <think>...</think> from being flagged.
     """
     cleaned = strip_thinking(response or "")
     if not cleaned:
@@ -1475,13 +1537,13 @@ def raw_answer_candidate(eval_task: str, response: str) -> str:
         hash_matches = _RAW_HASH_RE.findall(cleaned)
         if hash_matches:
             return hash_matches[-1].strip()
-        boxed = _RAW_BOXED_RE.findall(cleaned)
+        boxed = _raw_last_boxed(cleaned)
         if boxed:
-            return boxed[-1].strip()
+            return boxed
     elif eval_task == "math500":
-        boxed = _RAW_BOXED_RE.findall(cleaned)
+        boxed = _raw_last_boxed(cleaned)
         if boxed:
-            return boxed[-1].strip()
+            return boxed
         hash_matches = _RAW_HASH_RE.findall(cleaned)
         if hash_matches:
             return hash_matches[-1].strip()

@@ -1549,3 +1549,86 @@ def test_r2_p2_legacy_checkpoint_guidance_consistent(tmp_path: Path):
     msg2 = str(exc2.value)
     assert "FRESH --out-dir" in msg2
     assert "pass --ckpt <initial_sft_ckpt> or resume" not in msg2
+
+
+# ---------------------------------------------------------------------------
+# gate-eval-s3 round 3 (final P0): balanced boxed extraction, chained powers,
+# non-whitelisted sympy function calls
+# ---------------------------------------------------------------------------
+
+
+def test_r3_p0_balanced_boxed_candidate_extraction():
+    # nested-brace boxed payloads must be extracted whole; the old flat regex fell
+    # back to the trailing prose line 'Done.', hiding the payload from the guard
+    cand = rt.raw_answer_candidate("math500", "<think>ok</think>\n\\boxed{9^{9^9}}\nDone.")
+    assert cand == "9^{9^9}"
+    cand = rt.raw_answer_candidate(
+        "math500", "<think>ok</think>\n\\boxed{\\frac{1}{10^{50000}}}\nDone."
+    )
+    assert cand == "\\frac{1}{10^{50000}}"
+    # gsm8k/svamp prefer #### but fall back to the balanced boxed extractor too
+    cand = rt.raw_answer_candidate("gsm8k", "<think>ok</think>\n\\boxed{9^{9^9}}\nDone.")
+    assert cand == "9^{9^9}"
+    # simple boxed content is unchanged
+    cand = rt.raw_answer_candidate("math500", "<think>ok</think>\n\\boxed{1}\nDone.")
+    assert cand == "1"
+
+
+def test_r3_p0_chained_powers_and_sympy_funcs_rejected():
+    # chained/repeated powers: every exponent is small, but >= 2 operators hang sympy
+    assert rt.has_dangerous_numerics("9**9**9") is True
+    assert rt.has_dangerous_numerics("(10**999)**999") is True
+    assert rt.has_dangerous_numerics("9^{9^9}") is True
+    # single powers within magnitude stay allowed
+    assert rt.has_dangerous_numerics("10**999") is False
+    assert rt.has_dangerous_numerics("2^{2024}") is False
+    # non-whitelisted sympy function calls
+    for fn in (
+        "binomial(200000,100000)",
+        "gamma(500000)",
+        "fibonacci(5000000)",
+        "lucas(10**9)",
+        "rf(10**9, 2)",
+        "ff(10**9, 2)",
+        "subfactorial(10**9)",
+        "bell(10**9)",
+        "bernoulli(10**9)",
+        "catalan(10**9)",
+        "harmonic(10**9)",
+        "prime(10**9)",
+        "factorint(2**104729)",
+        "summation(1, (n, 1, 10**9))",
+        "product(1, (n, 1, 10**9))",
+    ):
+        assert rt.has_dangerous_numerics(fn) is True, fn
+    # whitelisted math basics stay allowed
+    assert rt.has_dangerous_numerics("sqrt(4)") is False
+    assert rt.has_dangerous_numerics("sin(x) + cos(x)") is False
+    assert rt.has_dangerous_numerics("\\frac{1}{2}") is False
+    assert rt.has_dangerous_numerics("\\left( x \\right)") is False
+    # factorial keeps its magnitude rule (small N safe, large N rejected)
+    assert rt.has_dangerous_numerics("factorial(5)") is False
+    assert rt.has_dangerous_numerics("factorial(1000)") is True
+
+
+def test_r3_p0_boxed_dos_payloads_rejected_fast():
+    import time
+
+    cases = [
+        "<think>ok</think>\n\\boxed{9^{9^9}}\nDone.",
+        "<think>ok</think>\n\\boxed{\\frac{1}{10^{50000}}}\nDone.",
+        "<think>ok</think>\n\\boxed{9**9**9}",
+        "<think>ok</think>\n\\boxed{(10**999)**999}",
+        "<think>ok</think>\n\\boxed{binomial(200000,100000)}",
+        "<think>ok</think>\n\\boxed{gamma(500000)}",
+        "<think>ok</think>\n\\boxed{fibonacci(5000000)}",
+    ]
+    # warmup outside the timed region
+    rt.score_grpo_response("math500", cases[0], "1")
+    for resp in cases:
+        start = time.perf_counter()
+        rb = rt.score_grpo_response("math500", resp, "1")
+        elapsed = time.perf_counter() - start
+        assert rb.correct is False, resp
+        assert rb.total == 0.0, resp
+        assert elapsed < 0.005, (resp, elapsed)
