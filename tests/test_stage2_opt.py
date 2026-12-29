@@ -19,6 +19,8 @@ from train_kd import (
     _resolve_teacher_backbone_and_head,
     extract_teacher_topk,
     load_teacher_model,
+    parse_args as kd_parse_args,
+    train_kd,
 )
 from train_sft import PackedSFTStream, format_chatml_with_mask
 
@@ -183,7 +185,7 @@ def test_analytic_chunked_topk_kd_loss_matches_reference(
     # Reference path via _kd_chunk_loss over full N
     x2 = x_base.clone().requires_grad_(True)
     w2 = w_base.clone().requires_grad_(True)
-    kl_sum, ce_sum = _kd_chunk_loss(
+    kl_sum, ce_sum, _ = _kd_chunk_loss(
         x2.reshape(-1, D),
         w2,
         t_idx.reshape(-1, K),
@@ -358,3 +360,109 @@ def test_packed_sft_stream_prefetch_parity_and_exact_resume(tmp_path: Path):
     finally:
         s_sync.close()
         s_async.close()
+
+
+def test_train_kd_z_loss_resets_per_step_with_grad_accum(tmp_path: Path):
+    """P1-1 regression: logged z_loss stays per-step across >=3 steps with grad_accum=2.
+
+    Without accum_z.zero_() at step start, z_loss in metrics_kd.jsonl accumulates
+    as 1x, 2x, 3x, 4x across steps instead of matching each step's own z_loss.
+    """
+    torch.manual_seed(7)
+    vocab_size = 64
+    out_dir = tmp_path / "kd_zloss_steps"
+    tiny_overrides = {
+        **_TINY_LOOPED_8,
+        "vocab_size": vocab_size,
+        "default_num_loops": 2,
+        "max_loops": 2,
+        "max_trained_loops": 2,
+        "max_seq_len": 32,
+    }
+    args = kd_parse_args(
+        [
+            "--out-dir", str(out_dir),
+            "--synthetic",
+            "--variant", "looped_engram_50m",
+            "--optimizer", "adamw",
+            "--lr", "1e-4",
+            "--top-k", "8",
+            "--temperature", "1.0",
+            "--alpha", "0.7",
+            "--z-loss-weight", "1e-2",
+            "--min-loops", "2",
+            "--max-loops", "2",
+            "--seq-len", "16",
+            "--batch-size", "2",
+            "--grad-accum", "2",
+            "--max-steps", "4",
+            "--val-batches", "0",
+            "--log-every", "1",
+            "--eval-every", "0",
+            "--save-every", "0",
+            "--seed", "7",
+            "--device", "cpu",
+            "--dtype", "fp32",
+            "--no-compile",
+            "--no-fused-ops",
+            "--ce-chunk-size", "8",
+        ]
+    )
+    teacher = _ChunkableTeacher(vocab_size=vocab_size, hidden_size=16).eval()
+    result = train_kd(args, teacher_model=teacher, student_overrides=tiny_overrides)
+    assert result["steps"] == 4
+
+    records = [
+        json.loads(line)
+        for line in (out_dir / "metrics_kd.jsonl").read_text(encoding="utf-8").splitlines()
+        if line.strip()
+    ]
+    step_recs = [r for r in records if "z_loss" in r]
+    assert [r["step"] for r in step_recs] == [1, 2, 3, 4]
+
+    z_vals = [float(r["z_loss"]) for r in step_recs]
+    assert all(z > 1e-3 for z in z_vals), f"expected non-trivial z_loss, got {z_vals}"
+    # If accum_z were not zeroed each step, step 4 would be ~4x step 1.
+    for rec in step_recs:
+        assert rec["z_loss_weight"] == pytest.approx(1e-2)
+        expected_z = rec["kd_loss"] - (0.7 * rec["kl_loss"] + 0.3 * rec["ce_loss"])
+        assert abs(rec["z_loss"] - expected_z) < 5e-4, (
+            f"step {rec['step']}: logged z_loss={rec['z_loss']} != per-step "
+            f"kd_loss - (0.7*kl + 0.3*ce)={expected_z:.6f}; all z_vals={z_vals}"
+        )
+    assert max(z_vals) < 1.5 * min(z_vals), f"z_loss grew cumulatively across steps: {z_vals}"
+
+
+@pytest.mark.parametrize("bad_val", ["-1e-4", "-1.0", "nan", "inf", "-inf"])
+def test_train_kd_rejects_invalid_z_loss_weight_cli(tmp_path: Path, bad_val: str):
+    """P2-1 regression: negative, NaN, or Inf --z-loss-weight raises ValueError."""
+    args = kd_parse_args(
+        [
+            "--out-dir", str(tmp_path / "kd_bad_zw"),
+            "--synthetic",
+            f"--z-loss-weight={bad_val}",
+            "--max-steps", "1",
+            "--device", "cpu",
+        ]
+    )
+    with pytest.raises(ValueError, match="z_loss_weight"):
+        train_kd(args)
+
+
+@pytest.mark.parametrize("bad_val", [-1e-4, float("nan"), float("inf")])
+def test_train_kd_rejects_invalid_z_loss_weight_from_config(tmp_path: Path, bad_val: float):
+    """P2-1 regression: invalid inherited cfg.z_loss_weight raises ValueError."""
+    args = kd_parse_args(
+        [
+            "--out-dir", str(tmp_path / "kd_bad_cfg_zw"),
+            "--synthetic",
+            "--variant", "looped_engram_50m",
+            "--max-steps", "1",
+            "--val-batches", "0",
+            "--device", "cpu",
+            "--no-compile",
+            "--no-fused-ops",
+        ]
+    )
+    with pytest.raises(ValueError, match="z_loss_weight"):
+        train_kd(args, student_overrides={**_TINY_LOOPED_8, "z_loss_weight": bad_val})

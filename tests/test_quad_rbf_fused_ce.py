@@ -321,7 +321,7 @@ def test_chunked_topk_kd_loss_quad_equivalence():
 
     # Reference: single full-chunk _kd_chunk_loss with quad params
     w2 = quad_rbf_weight_h2(w, torch.float32)
-    kl_sum, ce_sum = _kd_chunk_loss(
+    kl_sum, ce_sum, _ = _kd_chunk_loss(
         h, w, topk_idx, topk_logits, t, 1.0, 0.7, -100,
         None, False, None, "forward", 0.5, None,
         q, w2, c,

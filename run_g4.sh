@@ -39,7 +39,12 @@ KD_BS="${KD_BS:-}"
 KD_GA="${KD_GA:-}"
 KD_CKPT_MODE="${KD_CKPT_MODE:-}"
 KD_TEMP="${KD_TEMP:-}"
-KD_ENGRAM_LR_MULT="${KD_ENGRAM_LR_MULT:-3.0}"
+# Stage 2 KD restart LRs: near the pretrain terminal LRs (muon=2e-4 / adamw=6e-5 /
+# engram=6e-5), not the old muon=1e-3 / adamw=3e-4 / engram=9e-4 shock values.
+KD_LR="${KD_LR:-1e-4}"
+KD_MUON_LR="${KD_MUON_LR:-3e-4}"
+KD_ENGRAM_LR_MULT="${KD_ENGRAM_LR_MULT:-1.0}"
+KD_Z_LOSS_WEIGHT="${KD_Z_LOSS_WEIGHT:-1e-4}"
 KD_CE_CHUNK_SIZE="${KD_CE_CHUNK_SIZE:-1024}"
 KD_TEACHER_CHUNK_SIZE="${KD_TEACHER_CHUNK_SIZE:-1024}"
 KD_TEACHER_ATTN_IMPL="${KD_TEACHER_ATTN_IMPL:-sdpa}"
@@ -632,10 +637,11 @@ if [[ "$SKIP_KD" -eq 0 ]]; then
     --out-dir "$KD_DIR" \
     --optimizer "$OPTIMIZER" \
     --lr-schedule cosine \
-    --lr 3e-4 \
-    --muon-lr 1e-3 \
+    --lr "$KD_LR" \
+    --muon-lr "$KD_MUON_LR" \
     --muon-wd 0.03 \
     --engram-lr-mult "$KD_ENGRAM_LR_MULT" \
+    --z-loss-weight "$KD_Z_LOSS_WEIGHT" \
     --top-k 64 \
     --temperature "$KD_TEMP" \
     --alpha 0.7 \
