@@ -1402,6 +1402,13 @@ def train_kd(
     engram_dropout_override = getattr(args, "engram_dropout", None)
     if self_distill_weight < 0.0 or margin_rank_weight < 0.0:
         raise ValueError("self_distill_weight and margin_rank_weight must be >= 0")
+    z_loss_weight_arg = getattr(args, "z_loss_weight", None)
+    if z_loss_weight_arg is not None:
+        _zw_cli = float(z_loss_weight_arg)
+        if not math.isfinite(_zw_cli) or _zw_cli < 0.0:
+            raise ValueError(
+                f"z_loss_weight must be finite and >= 0, got {z_loss_weight_arg}"
+            )
     if self_distill_temp <= 0.0:
         raise ValueError(f"self_distill_temp must be > 0, got {self_distill_temp}")
     if engram_dropout_override is not None and not (0.0 <= float(engram_dropout_override) < 1.0):
@@ -1514,10 +1521,12 @@ def train_kd(
     # (1e-4 for the v2+ presets) so Stage 2 KD keeps Stage 1's logit bound unless
     # explicitly disabled with --z-loss-weight 0.0.
     z_loss_weight = (
-        float(args.z_loss_weight)
-        if args.z_loss_weight is not None
+        float(z_loss_weight_arg)
+        if z_loss_weight_arg is not None
         else float(getattr(cfg, "z_loss_weight", 0.0) or 0.0)
     )
+    if not math.isfinite(z_loss_weight) or z_loss_weight < 0.0:
+        raise ValueError(f"z_loss_weight must be finite and >= 0, got {z_loss_weight}")
 
     ckpt_mode = args.grad_checkpoint_mode
     if args.grad_checkpoint and ckpt_mode == "none":
@@ -2053,6 +2062,7 @@ def train_kd(
             accum_loss.zero_()
             accum_kl.zero_()
             accum_ce.zero_()
+            accum_z.zero_()
             if cfg.is_looped:
                 step_num_loops: Optional[int] = (
                     random.randint(loop_min, loop_max) if loop_max > loop_min else loop_min

@@ -1380,8 +1380,8 @@ class _TritonTopKKDFunction(torch.autograd.Function):
             empty_f = torch.empty((0,), dtype=torch.float32, device=device)
             empty_k = torch.empty((0, K), dtype=torch.float32, device=device)
             ctx.save_for_backward(
-                x, weight, topk_idx, targets, kl_mask, empty_f, empty_f, empty_f, empty_f, empty_k,
-                zero, zero, bias, quad_q, c_det,
+                x, weight, topk_idx, targets, kl_mask, empty_f, empty_f, empty_f, empty_k,
+                zero, zero, bias, quad_q, c_det, empty_f,
             )
             ctx.x_dtype = x.dtype
             ctx.w_dtype = weight.dtype
@@ -1749,11 +1749,11 @@ class _TritonTopKKDFunction(torch.autograd.Function):
             # or g_c; the dx kernel accumulates the dense part of it.
             want_dq_pre = has_quad and (needs_dq or needs_dc)
             if needs_dx or want_dq_pre:
-                dx_fp32 = (
-                    torch.empty((N, D), dtype=torch.float32, device=device)
-                    if needs_dx
-                    else torch.empty((1, 1), dtype=torch.float32, device=device)
-                )
+                # _linear_kd_dx_kernel stores dx_out unconditionally for every (n, d),
+                # so dx_fp32 must be full (N, D) whenever the kernel launches even when
+                # needs_dx is False and only want_dq_pre is True; dx is still only
+                # cast and returned below when needs_dx is True.
+                dx_fp32 = torch.empty((N, D), dtype=torch.float32, device=device)
                 dq_pre_fp32 = (
                     torch.empty((N, D), dtype=torch.float32, device=device)
                     if want_dq_pre

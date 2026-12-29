@@ -22,6 +22,7 @@ import torch.nn.functional as F
 
 from losses import _kd_chunk_loss, chunked_topk_kd_loss, quad_rbf_weight_h2
 from triton_kd import (
+    _TritonTopKKDFunction,
     _quad_dw2_fuse_enabled,
     compute_topk_kd_stats,
     has_triton_kd,
@@ -524,8 +525,8 @@ def test_kd_z_loss_chunked_reference_parity(quad, temperature, alpha):
     total.backward()
     tol = 2e-4
     assert abs(float(total.detach()) - float(ref_total)) < tol, f"total diff {ctx}"
-    assert abs(float(kl_mean) - float(ref_kl)) < tol, f"kl diff {ctx}"
-    assert abs(float(ce_mean) - float(ref_ce)) < tol, f"ce diff {ctx}"
+    assert abs(float(kl_mean.detach()) - float(ref_kl)) < tol, f"kl diff {ctx}"
+    assert abs(float(ce_mean.detach()) - float(ref_ce)) < tol, f"ce diff {ctx}"
     gots = (x.grad, q.grad if quad else None, w.grad, c.grad if quad else None, b.grad)
     names = ("dx", "dq", "dw", "dc", "db")
     for name, got, exp in zip(names, gots, refs):
@@ -560,10 +561,10 @@ def test_kd_z_loss_no_targets_kl_mask_chunked():
         tail_bucket=False, z_loss_weight=z_w,
     )
     total.backward()
-    assert float(ce_mean) == 0.0
+    assert float(ce_mean.detach()) == 0.0
     tol = 2e-4
     assert abs(float(total.detach()) - float(ref_total)) < tol
-    assert abs(float(kl_mean) - float(ref_kl)) < tol
+    assert abs(float(kl_mean.detach()) - float(ref_kl)) < tol
     for name, got, exp in zip(("dx", "dq", "dw", "dc"), (x.grad, q.grad, w.grad, c.grad), refs):
         assert got is not None, f"{name} grad is None"
         diff = (got.detach().to(torch.float64) - exp).abs().max().item()
@@ -632,8 +633,8 @@ def test_kd_z_loss_triton_reference_parity(quad, temperature, alpha):
     total.backward()
     tol = 2e-3  # triton fp32 dot + exp2 approximations
     assert abs(float(total.detach()) - float(ref_total)) < tol, f"total diff {ctx}"
-    assert abs(float(kl_mean) - float(ref_kl)) < tol, f"kl diff {ctx}"
-    assert abs(float(ce_mean) - float(ref_ce)) < tol, f"ce diff {ctx}"
+    assert abs(float(kl_mean.detach()) - float(ref_kl)) < tol, f"kl diff {ctx}"
+    assert abs(float(ce_mean.detach()) - float(ref_ce)) < tol, f"ce diff {ctx}"
     gots = (x.grad, q.grad if quad else None, w.grad, c.grad if quad else None, b.grad)
     for name, got, exp in zip(("dx", "dq", "dw", "dc", "db"), gots, refs):
         if exp is None:
@@ -741,9 +742,9 @@ def test_quad_c_det_clamping_intact_with_zloss():
     with torch.no_grad():
         model.quad_c_det.fill_(3.90)  # the drifted stage-1 raw value
     bounded = model._bounded_c_det(torch.float32)
-    assert float(bounded) == 1.0, "soft bound must clamp the drifted raw read to [0, 1]"
+    assert float(bounded.detach()) == 1.0, "soft bound must clamp the drifted raw read to [0, 1]"
     model.project_quad_c_det_()
-    raw = float(model.quad_c_det)
+    raw = float(model.quad_c_det.detach())
     # clamp_(0.02, 0.98) is inclusive; allow fp32 representation error on the bounds.
     assert 0.02 - 1e-6 <= raw <= 0.98 + 1e-6, f"raw c_det {raw} not projected into [0.02, 0.98]"
 
@@ -757,3 +758,167 @@ def test_quad_c_det_clamping_intact_with_zloss():
     assert torch.isfinite(total)
     for name, tensor in (("dx", x), ("dw", w), ("dq", q)):
         assert tensor.grad is not None and bool(torch.isfinite(tensor.grad).all()), name
+
+
+@pytest.mark.parametrize("with_bias", [True, False])
+def test_triton_kd_empty_n_save_for_backward_slot_order(with_bias):
+    """P1-2 regression: N==0 save_for_backward tuple must match backward unpack slot-for-slot.
+
+    With an off-by-one 15-tuple, bias received scalar `zero` (RuntimeError on
+    shape mismatch), or with bias=None, q_mm received None so dq/dc silently
+    became None. Exercises _TritonTopKKDFunction.apply directly on CPU (N==0
+    returns before any Triton kernel launch).
+    """
+    V, D, K = 32, 16, 4
+    x = torch.empty((0, D), dtype=torch.float32, requires_grad=True)
+    w = torch.randn((V, D), dtype=torch.float32, requires_grad=True)
+    idx = torch.empty((0, K), dtype=torch.long)
+    tl = torch.empty((0, K), dtype=torch.float32)
+    targets = torch.empty((0,), dtype=torch.long)
+    bias = torch.randn((V,), dtype=torch.float32, requires_grad=True) if with_bias else None
+    quad_q = torch.empty((0, D), dtype=torch.float32, requires_grad=True)
+    c_det = torch.tensor(0.05, dtype=torch.float32, requires_grad=True)
+
+    kl, ce, z = _TritonTopKKDFunction.apply(
+        x,
+        w,
+        idx,
+        tl,
+        targets,
+        None,
+        None,
+        1.0,
+        0.7,
+        -100,
+        True,
+        "forward",
+        0.5,
+        bias,
+        quad_q,
+        c_det,
+        1e-4,
+    )
+    assert float(kl.detach()) == 0.0
+    assert float(ce.detach()) == 0.0
+    assert float(z.detach()) == 0.0
+
+    (kl + ce + z).backward()
+
+    expected = [("x", x), ("weight", w), ("quad_q", quad_q), ("c_det", c_det)]
+    if with_bias:
+        expected.append(("bias", bias))
+    for name, tensor in expected:
+        assert tensor.grad is not None, f"{name}.grad was silently None for N==0"
+        assert tensor.grad.shape == tensor.shape, f"{name}.grad shape mismatch"
+        assert tensor.grad.dtype == tensor.dtype, f"{name}.grad dtype mismatch"
+        assert torch.equal(tensor.grad, torch.zeros_like(tensor)), f"{name}.grad non-zero"
+
+
+def test_triton_kd_dx_buffer_full_shape_when_x_frozen_and_quad_trainable(monkeypatch):
+    """P2-2 regression: dx_fp32 must be allocated (N, D) when needs_dx=False, want_dq_pre=True.
+
+    _linear_kd_dx_kernel unconditionally writes dx_out for every (n, d), so passing
+    a (1, 1) dummy buffer when x is frozen and quad_q/c_det is trainable causes a
+    CUDA OOB write; dx must still be returned as None when needs_dx is False.
+    """
+    from types import SimpleNamespace
+    import triton_kd
+
+    N, V, D, K = 6, 16, 8, 3
+    x_mm = torch.randn(N, D)
+    w_mm = torch.randn(V, D)
+    idx_c = torch.randint(0, V, (N, K))
+    targets = torch.randint(0, V, (N,))
+    lse2_t = torch.zeros(N)
+    lse2_1 = torch.zeros(N)
+    a_kl = torch.ones(N)
+    b_kl = torch.zeros(N, K)
+    kl_denom = torch.tensor(float(N))
+    ce_denom = torch.tensor(float(N))
+    q_mm = torch.randn(N, D)
+    c_det_c = torch.tensor(0.05)
+    w2_mean = (w_mm * w_mm).mean(dim=0)
+
+    captured: dict[str, object] = {}
+
+    class _StubDxKernel:
+        def __getitem__(self, grid):
+            def _launch(*args, **kwargs):
+                dx_buf = args[9]
+                dq_buf = args[10]
+                captured["dx_shape"] = tuple(dx_buf.shape)
+                captured["dq_shape"] = tuple(dq_buf.shape)
+                dx_buf.zero_()
+                dq_buf.fill_(0.25)
+
+            return _launch
+
+    monkeypatch.setattr(triton_kd, "_KD_FWD_DX_CONFIGS", [], raising=False)
+    monkeypatch.setattr(triton_kd, "_KD_DW_CONFIGS", [], raising=False)
+    monkeypatch.setattr(triton_kd, "_linear_kd_dx_kernel", _StubDxKernel(), raising=False)
+    monkeypatch.setattr(
+        triton_kd,
+        "triton",
+        SimpleNamespace(cdiv=lambda a, b: (a + b - 1) // b),
+        raising=False,
+    )
+
+    needs_input_grad = [False] * 17
+    needs_input_grad[14] = True  # quad_q
+    needs_input_grad[15] = True  # c_det
+    ctx = SimpleNamespace(
+        saved_tensors=(
+            x_mm, w_mm, idx_c, targets, None, lse2_t, lse2_1, a_kl, b_kl,
+            kl_denom, ce_denom, None, q_mm, c_det_c, w2_mean,
+        ),
+        x_dtype=torch.float32,
+        w_dtype=torch.float32,
+        mm_dtype=torch.float32,
+        temperature=1.0,
+        alpha=0.7,
+        ignore_index=-100,
+        has_quad=True,
+        z_loss_weight=0.0,
+        needs_input_grad=tuple(needs_input_grad),
+    )
+
+    grads = _TritonTopKKDFunction.backward(
+        ctx, torch.tensor(1.0), torch.tensor(1.0), torch.tensor(0.0)
+    )
+    assert captured["dx_shape"] == (N, D), f"expected full (N, D) dx_fp32, got {captured['dx_shape']}"
+    assert captured["dq_shape"] == (N, D)
+    assert grads[0] is None, "dx must stay None when needs_dx=False"
+    assert grads[14] is not None and grads[14].shape == (N, D)
+    assert grads[15] is not None and grads[15].shape == ()
+
+
+@requires_cuda_triton
+def test_triton_kd_frozen_x_trainable_quad_cuda():
+    """P2-2 CUDA parity: frozen x with trainable quad_q and c_det runs without OOB."""
+    device = torch.device("cuda")
+    x, q, w, c, idx, tl, t, b = _make_kd_inputs(seed=93, with_bias=False)
+    x = x.detach().to(device).requires_grad_(False)
+    w = w.detach().to(device).requires_grad_(False)
+    q = q.detach().to(device).requires_grad_(True)
+    c = c.detach().to(device).requires_grad_(True)
+    idx, tl, t = idx.to(device), tl.to(device), t.to(device)
+
+    _, _, _, refs = _ref_kd_fp64(
+        x, q, w, c, idx, tl, t, None, None,
+        1.0, 0.7, True, "forward", 0.5, 1e-3,
+        w_mm_bf16=False, w2_from_cast_w=False, w2_bf16=False,
+    )
+    total, _, _ = chunked_topk_kd_loss(
+        x, w, idx, tl, targets=t, temperature=1.0, alpha=0.7, chunk_size=16,
+        backend="triton", quad_emb=q, weight_h2=None, c_det=c,
+        tail_bucket=True, z_loss_weight=1e-3,
+    )
+    total.backward()
+    torch.cuda.synchronize()
+    assert x.grad is None
+    assert w.grad is None
+    for name, got, exp in (("dq", q.grad, refs[1]), ("dc", c.grad, refs[3])):
+        assert got is not None, f"{name} grad is None"
+        diff = (got.detach().to(torch.float64) - exp).abs().max().item()
+        scale = exp.abs().max().item() + 1e-6
+        assert diff / max(scale, 1.0) < 2e-3, f"{name} rel diff {diff / max(scale, 1.0)}"
