@@ -25,7 +25,11 @@ These tests pin:
 
 from __future__ import annotations
 
+import json
 import math
+import os
+import subprocess
+import sys
 
 import pytest
 
@@ -195,6 +199,25 @@ def test_ns5_scan_close_on_arbitrary_shapes_and_steps():
             new = jo.zeropower_via_newtonschulz5(G, steps=steps, work_dtype=jnp.float32)
             ref = _ns5_unrolled_ref(G, steps, jnp.float32)
             _assert_tree_close(new, ref, atol=1e-5, rtol=1e-5, path=f"ns5 {shape} steps={steps}")
+
+
+@pytest.mark.parametrize("shape", [(64, 64), (96, 48), (48, 96), (256, 768), (768, 256)])
+@pytest.mark.parametrize("in_dtype", [jnp.float32, jnp.bfloat16])
+@pytest.mark.parametrize("steps", [0, 1, 5])
+def test_ns5_scan_bf16_parity_shapes_and_steps(shape, in_dtype, steps):
+    """Muon NS5 scan with TPU/GPU work_dtype=bf16 matches unrolled ref across square/tall/wide shapes."""
+    rng = np.random.default_rng(2)
+    G = jnp.array(rng.standard_normal(shape), dtype=in_dtype)
+    f_new = jax.jit(lambda x: jo.zeropower_via_newtonschulz5(x, steps=steps, work_dtype=jnp.bfloat16))
+    f_ref = jax.jit(lambda x: _ns5_unrolled_ref(x, steps=steps, work_dtype=jnp.bfloat16))
+    y_new, y_ref = f_new(G), f_ref(G)
+    assert y_new.dtype == in_dtype
+    if steps == 0:
+        _assert_tree_exact(y_new, y_ref, f"ns5 bf16 {shape} in={in_dtype} steps=0")
+    else:
+        _assert_tree_close(
+            y_new, y_ref, atol=5e-3, rtol=2e-2, path=f"ns5 bf16 {shape} in={in_dtype} steps={steps}"
+        )
 
 
 def test_ns5_uses_scan_not_python_unroll():
@@ -577,6 +600,52 @@ def test_forward_exits_multi_trip_within_roundoff_vs_unrolled(ds):
     _assert_tree_close(ga, gb, atol=1e-5, path="grads")
 
 
+@pytest.mark.parametrize("dtype", [jnp.float32, jnp.bfloat16])
+@pytest.mark.parametrize("coda_free", [False, True])
+def test_forward_exits_remat_parity_and_coda_free_cond(dtype, coda_free):
+    """Per-layer + exit checkpointing matches uncheckpointed forward/grads in fp32 & bf16,
+    and coda_free_intermediate_exits skips coda via lax.cond on r < R-1."""
+    cfg = _tiny_v4_cfg(
+        default_num_loops=3,
+        n_core_layers=4,
+        engram_core_layer_idx=1,
+        coda_free_intermediate_exits=coda_free,
+    )
+    params = jm.init_params(cfg, jax.random.PRNGKey(0))
+    mb = _tiny_batch(cfg)
+    key = jax.random.PRNGKey(13)
+
+    if coda_free and dtype == jnp.float32:
+        jp = jax.make_jaxpr(lambda p, k: _exits_new(p, cfg, mb, k, True, "full", True, None, dtype))(
+            params, key
+        )
+        _, hist = _count_jaxpr_eqns(jp)
+        assert hist.get("cond", 0) >= 1, f"expected lax.cond for coda_free_intermediate_exits, got {hist}"
+
+    def loss_new(remat):
+        def _f(p, k):
+            return _multi_exit_loss_from_exits(
+                p, cfg, mb, _exits_new(p, cfg, mb, k, True, "full", remat, None, dtype), compute_dtype=dtype
+            )[0]
+        return _f
+
+    def loss_ref(p, k):
+        return _multi_exit_loss_from_exits(
+            p, cfg, mb, _exits_ref(p, cfg, mb, k, True, "full", True, None, dtype), compute_dtype=dtype
+        )[0]
+
+    vr, gr = jax.jit(jax.value_and_grad(loss_new(True)))(params, key)
+    vn, gn = jax.jit(jax.value_and_grad(loss_new(False)))(params, key)
+    vu, gu = jax.jit(jax.value_and_grad(loss_ref))(params, key)
+
+    atol = 1e-5 if dtype == jnp.float32 else 5e-3
+    rtol = 1e-5 if dtype == jnp.float32 else 2e-2
+    _assert_tree_close(vr, vn, atol=atol, rtol=rtol, path=f"remat_vs_noremat loss {dtype}")
+    _assert_tree_close(gr, gn, atol=atol, rtol=rtol, path=f"remat_vs_noremat grads {dtype}")
+    _assert_tree_close(vr, vu, atol=atol, rtol=rtol, path=f"remat_vs_unrolled loss {dtype}")
+    _assert_tree_close(gr, gu, atol=atol, rtol=rtol, path=f"remat_vs_unrolled grads {dtype}")
+
+
 # ---------------------------------------------------------------------------
 # 4. bounded graph: no python unroll of r / layers / NS steps in the step jaxpr
 # ---------------------------------------------------------------------------
@@ -653,6 +722,87 @@ def test_train_step_jaxpr_bounded_no_unroll():
     )
     print(f"[bounded-graph] step jaxpr eqns={total} scans={hist.get('scan', 0)} "
           f"dots={hist.get('dot_general', 0)} devices={n_dev}")
+
+
+def _measure_8dev_100m_v4_hbm() -> dict[str, float]:
+    """Compile the 8-device 100m_v4 train step and return per-chip memory stats (GiB)."""
+    from config import get_preset_config as _gpc
+    from jax_pretrain.train_tpu import _Sharding, _make_train_step
+
+    assert jax.device_count() == 8, f"expected 8 devices, got {jax.device_count()}"
+    cfg = _gpc("looped_engram_100m_v4")
+    key = jax.random.PRNGKey(0)
+    params_s = jax.eval_shape(lambda k: jm.init_params(cfg, k), key)
+    tx, _ = jo.build_optimizer(
+        cfg, params_s, optimizer_name="muon", ns_steps=5, grad_clip_norm=1.0,
+        engram_lazy_lion=True,
+    )
+    opt_s = jax.eval_shape(tx.init, params_s)
+    sharding = _Sharding(params_s, shard_engram=True)
+    opt_sharding_tree = sharding.opt_state_sharding(opt_s)
+    G, B, T = 8, 8, 2048
+    H = len(cfg.engram_2gram_primes) + len(cfg.engram_3gram_primes)
+    mbs_s = {
+        "input_ids": jax.ShapeDtypeStruct((G, B, T), jnp.int32),
+        "target_ids": jax.ShapeDtypeStruct((G, B, T), jnp.int32),
+        "engram_indices": jax.ShapeDtypeStruct((G, B, T, H), jnp.int32),
+        "engram_signs": jax.ShapeDtypeStruct((G, B, T, H), jnp.int8),
+    }
+    key_s = jax.eval_shape(lambda k: k, key)
+    step = _make_train_step(
+        cfg, tx, grad_accum=8, compute_dtype=jnp.bfloat16, remat_core=True,
+        deep_supervision="full", ce_chunk_size=1024, num_loops=None,
+        sharding=sharding, opt_sharding_tree=opt_sharding_tree,
+    )
+    compiled = step.lower(params_s, opt_s, key_s, mbs_s).compile()
+    ma = compiled.memory_analysis()
+    assert ma is not None, "compiled.memory_analysis() returned None"
+    gb = float(2**30)
+    total = ma.temp_size_in_bytes + ma.argument_size_in_bytes + ma.output_size_in_bytes - ma.alias_size_in_bytes
+    return {
+        "temp_gib": ma.temp_size_in_bytes / gb,
+        "arg_gib": ma.argument_size_in_bytes / gb,
+        "out_gib": ma.output_size_in_bytes / gb,
+        "alias_gib": ma.alias_size_in_bytes / gb,
+        "total_gib": total / gb,
+    }
+
+
+def test_train_step_8device_hbm_under_budget():
+    """Per-chip peak HBM for 8-device looped_engram_100m_v4 (remat_core=True) must stay
+    well below TPU v5e's 16 GiB limit (< 8.0 GiB). Catches scan-transpose activation
+    regressions (e.g. 0d67909's 13.855 GiB when _run_core was checkpointed instead of
+    _layer_body + _exit_projection)."""
+    if jax.device_count() == 8:
+        stats = _measure_8dev_100m_v4_hbm()
+    else:
+        env = os.environ.copy()
+        tokens = [
+            t for t in env.get("XLA_FLAGS", "").split()
+            if not t.startswith("--xla_force_host_platform_device_count")
+        ]
+        tokens.append("--xla_force_host_platform_device_count=8")
+        env["XLA_FLAGS"] = " ".join(tokens)
+        repo_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        code = (
+            "import json; "
+            "from tests.test_jax_xla_compile_fix import _measure_8dev_100m_v4_hbm; "
+            "print(json.dumps(_measure_8dev_100m_v4_hbm()))"
+        )
+        proc = subprocess.run(
+            [sys.executable, "-c", code],
+            cwd=repo_root,
+            env=env,
+            capture_output=True,
+            text=True,
+            check=True,
+            timeout=180,
+        )
+        stats = json.loads(proc.stdout.strip().splitlines()[-1])
+
+    assert stats["total_gib"] < 8.0, (
+        f"per-chip peak HBM regression: {stats['total_gib']:.3f} GiB >= 8.0 GiB ({stats})"
+    )
 
 
 def test_muon_update_jaxpr_uses_scanned_ns5():

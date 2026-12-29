@@ -1347,17 +1347,19 @@ def forward_exits(
             )
             return (hl, rl), None
 
+        layer_fn = jax.checkpoint(_layer_body) if (remat_core and training) else _layer_body
+
         has_inject = (core_ple_v is not None) or (core_k_n is not None)
         if not has_inject or not (0 <= int(core_inject_idx) < n_core):
-            (hl, rl), _ = jax.lax.scan(_layer_body, (h_in, res_in), jnp.arange(n_core))
+            (hl, rl), _ = jax.lax.scan(layer_fn, (h_in, res_in), jnp.arange(n_core))
             return hl, rl
         # Split the scan around the static injection layer so the Engram core
         # injection is computed exactly once (same runtime work as unrolled).
         idx = int(core_inject_idx)
         hl, rl = h_in, res_in
         if idx > 0:
-            (hl, rl), _ = jax.lax.scan(_layer_body, (hl, rl), jnp.arange(idx))
-        (hl, rl), _ = _layer_body((hl, rl), idx)
+            (hl, rl), _ = jax.lax.scan(layer_fn, (hl, rl), jnp.arange(idx))
+        (hl, rl), _ = layer_fn((hl, rl), jnp.int32(idx))
         if core_ple_v is not None:
             ple_out, h_base = _ple_forward_residual(
                 params, "engram_core_gate.", cfg, hl, rl, core_ple_v,
@@ -1373,7 +1375,7 @@ def forward_exits(
             hl = conv_out
             rl = h_base
         if idx + 1 < n_core:
-            (hl, rl), _ = jax.lax.scan(_layer_body, (hl, rl), jnp.arange(idx + 1, n_core))
+            (hl, rl), _ = jax.lax.scan(layer_fn, (hl, rl), jnp.arange(idx + 1, n_core))
         return hl, rl
 
     def _exit_projection(h_in, res_in, r):
@@ -1386,26 +1388,30 @@ def forward_exits(
             )
             h_exit = h_base + ple_out
             res_exit = jnp.zeros_like(h_exit)
+
+        def _run_coda(state):
+            hc, rc = state
+            for l_idx in range(cfg.n_coda_layers):
+                hc, rc = _block_forward_residual(
+                    params, f"coda.{l_idx}.", cfg, hc, rc, cos, sin, compute_dtype,
+                    is_core=False, use_splash_attn=use_splash_attn,
+                )
+            return hc, rc
+
         coda_free = bool(getattr(cfg, "coda_free_intermediate_exits", False))
-        if not coda_free:
-            for l_idx in range(cfg.n_coda_layers):
-                h_exit, res_exit = _block_forward_residual(
-                    params, f"coda.{l_idx}.", cfg, h_exit, res_exit, cos, sin, compute_dtype,
-                    is_core=False, use_splash_attn=use_splash_attn,
-                )
+        if not coda_free or deep_supervision == "final_only" or R == 1:
+            h_exit, res_exit = _run_coda((h_exit, res_exit))
         else:
-            # coda runs only at the last loop; compute it and select dynamically
-            # (bit-identical: where picks the pre-coda state exactly when skipped).
-            h_c, r_c = h_exit, res_exit
-            for l_idx in range(cfg.n_coda_layers):
-                h_c, r_c = _block_forward_residual(
-                    params, f"coda.{l_idx}.", cfg, h_c, r_c, cos, sin, compute_dtype,
-                    is_core=False, use_splash_attn=use_splash_attn,
-                )
-            is_last = r == (R - 1)
-            h_exit = jnp.where(is_last, h_c, h_exit)
-            res_exit = jnp.where(is_last, r_c, res_exit)
+            # Skip coda FLOPs on intermediate exits (r < R - 1); bit-identical to unrolled.
+            h_exit, res_exit = jax.lax.cond(
+                r == (R - 1),
+                _run_coda,
+                lambda state: state,
+                (h_exit, res_exit),
+            )
         return _project_emb_and_quad(params, cfg, h_exit + res_exit, compute_dtype)
+
+    exit_fn = jax.checkpoint(_exit_projection) if (remat_core and training) else _exit_projection
 
     def _loop_body(carry, r):
         h, residual = carry
@@ -1436,14 +1442,8 @@ def forward_exits(
                 h = h_gate
             residual = jnp.zeros_like(h)
 
-        # --- Core loop (scanned over layers; remat per r when training) ---
-        def _run_core(h_in, res_in):
-            return _core_layers(h_in, res_in, r, r_attn_scales, r_ffn_scales)
-
-        if remat_core and training:
-            h, residual = jax.checkpoint(_run_core)(h, residual)
-        else:
-            h, residual = _run_core(h, residual)
+        # --- Core loop (scanned over layers; checkpointed per layer inside _core_layers) ---
+        h, residual = _core_layers(h, residual, r, r_attn_scales, r_ffn_scales)
 
         # --- Conformal-G2 loop-exit rotation ---
         if use_conformal_g2:
@@ -1453,7 +1453,7 @@ def forward_exits(
 
         # --- Exit handling ---
         if deep_supervision == "full":
-            h_emb_r, q_emb_r = _exit_projection(h, residual, r)
+            h_emb_r, q_emb_r = exit_fn(h, residual, r)
             if use_quad_out:
                 return (h, residual), (h_emb_r, q_emb_r)
             return (h, residual), h_emb_r
@@ -1478,7 +1478,7 @@ def forward_exits(
         final_q_emb = exit_q_embs[-1]
     else:
         (h, residual), _ = jax.lax.scan(_loop_body, (h, residual), jnp.arange(R))
-        final_h_emb, final_q_emb = _exit_projection(h, residual, R - 1)
+        final_h_emb, final_q_emb = exit_fn(h, residual, jnp.int32(R - 1))
         exit_h_embs = [final_h_emb]
         exit_q_embs = [final_q_emb]
         exit_weights_out = [1.0]
