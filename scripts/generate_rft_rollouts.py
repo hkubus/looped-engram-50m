@@ -1066,22 +1066,24 @@ def run_rft(args, *, generator=None, contamination_filter=_UNSET) -> dict[str, A
             )
             prompts_seen += 1
             total_rollouts += len(rollouts)
-            correct_rollouts += res["correct_total"]
-            if res["correct_total"] > 0:
-                prompts_with_any_correct += 1
             traj_rejected += res["traj_rejected"]
             outcome_rejected += res["outcome_rejected"]
             correct_overflow += res["correct_overflow"]
             reject_reasons.update(res["reject_reasons"])
-            kept_lens.extend(res["kept_lens"])
             all_lens.extend(res["all_lens"])
             prompt_sources[rp.source] += 1
+            if overflow:
+                # P2-12: a record whose conditioned prompt cannot be represented
+                # as a verbatim message list is dropped; it must NOT inflate the
+                # correctness or kept-length statistics (only generation/filter
+                # counters above still count it).
+                overflow_unrepresentable_dropped += len(res["kept"])
+                continue
+            correct_rollouts += res["correct_total"]
+            if res["correct_total"] > 0:
+                prompts_with_any_correct += 1
+            kept_lens.extend(res["kept_lens"])
             for text in res["kept"]:
-                # P2-11: never write a record whose conditioned prompt cannot be
-                # represented as a verbatim message list (pathological overflow).
-                if overflow:
-                    overflow_unrepresentable_dropped += 1
-                    continue
                 # P1-8: write back the POST-truncation conversation (what the model
                 # actually conditioned on), not the pre-truncation full history.
                 out_msgs: list[dict[str, str]] = [dict(m) for m in write_conv]

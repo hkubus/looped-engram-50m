@@ -22,8 +22,10 @@ Features:
 from __future__ import annotations
 
 import argparse
+import ast
 import inspect
 import json
+import math
 import random
 import re
 import time
@@ -229,7 +231,12 @@ def extract_numeric_answer(text: str) -> Optional[str]:
 
 
 _BOOL_KEYWORD_RE = re.compile(r"\b(true|false)\b", re.IGNORECASE)
-_CLAUSE_BREAK_RE = re.compile(r"[.!?;,\n\r]")
+# Clause breaks: sentence punctuation AND boolean-equation separators so a
+# negator on the LEFT operand never leaks into the final answer
+# ("not False = True" -> True, "not true -> false" -> False, "No: False" -> False).
+_CLAUSE_BREAK_RE = re.compile(r"[.!?;,\n\r:=>]")
+# Word-level clause breaks ("is", "evaluates to", "gives", "yields").
+_CLAUSE_BREAK_WORD_RE = re.compile(r"\b(?:is|evaluates\s+to|gives|yields)\b", re.IGNORECASE)
 _NEGATOR_WORDS = frozenset({
     "not", "never", "no", "cannot", "cant", "can't", "couldnt", "couldn't",
     "wont", "won't", "wouldnt", "wouldn't", "isnt", "isn't", "arent", "aren't",
@@ -243,40 +250,54 @@ _HEDGE_WORDS = frozenset({
 _NEGATOR_GAP_WORDS = 3  # max words allowed between a negator and the keyword
 
 
+def _is_negator(word: str) -> bool:
+    """Negator test incl. any contraction ending in n't (shouldn't, wouldn't,
+    can't, isn't, aren't, doesn't, ... — P2-10)."""
+    return word in _NEGATOR_WORDS or word.endswith("n't")
+
+
 def _extract_bool_polarity(text: str) -> Optional[str]:
-    """Last True/False keyword in `text`, clause-bounded and negation-aware (P1-3).
+    """Last True/False keyword in `text`, clause-bounded and negation-aware (P1-3/P1-4).
 
     A final keyword is flipped ONLY when a negator immediately modifies it
-    within the SAME clause ("not true", "isn't true", "is not true",
+    within the SAME clause ("not true", "isn't true", "shouldn't be true",
     "cannot be true", "never true", "not false"): negation never crosses
     sentence/clause boundaries, so "No, false." extracts `False`,
     "Is it false? No, true." extracts `True`, and "No\nTrue" extracts `True`.
-    Double negation cancels ("not not true" -> `True`). Hedged negations
-    ("not always true", "not necessarily true") and "neither true nor false"
-    abstain (None) instead of guessing.
+    When two or more boolean keywords exist, the analysis window starts strictly
+    AFTER the previous keyword (matches[-2].end()), so a negator attached to a
+    left operand ("not False = True", "not True is False") never leaks into the
+    final answer. Double negation cancels ("not not true" -> `True`). Hedged
+    negations ("not always true") and "neither true nor false" abstain (None).
     """
     matches = list(_BOOL_KEYWORD_RE.finditer(text))
     if not matches:
         return None
     last = matches[-1]
     keyword = last.group(1).lower()
-    prefix = text[: last.start()]
+    # P1-4: slice strictly after the previous boolean match when one exists.
+    window_start = matches[-2].end() if len(matches) >= 2 else 0
+    prefix = text[window_start: last.start()]
 
-    # "neither true nor false": abstain when the final keyword sits in a
-    # neither/nor construction.
+    # Clause start: after the last clause break (char- or word-level).
     clause_start = 0
     for m in _CLAUSE_BREAK_RE.finditer(prefix):
         clause_start = m.end()
+    for m in _CLAUSE_BREAK_WORD_RE.finditer(prefix):
+        clause_start = max(clause_start, m.end())
     clause = prefix[clause_start:]
+
+    # "neither true nor false": abstain when the final keyword sits in a
+    # neither/nor construction (the "neither" may precede the sliced window).
     if re.search(r"\bnor\s*$", clause, re.IGNORECASE) and re.search(
-        r"\bneither\b", prefix, re.IGNORECASE
+        r"\bneither\b", text[: last.start()], re.IGNORECASE
     ):
         return None
 
     # Same-clause negation analysis on the trailing word window.
     words = re.findall(r"[a-z']+", clause.lower())
     window = words[-(1 + _NEGATOR_GAP_WORDS):]
-    negators = [w for w in window if w in _NEGATOR_WORDS]
+    negators = [w for w in window if _is_negator(w)]
     if negators:
         if any(w in _HEDGE_WORDS for w in window):
             return None  # hedged negation ("not always true"): abstain
@@ -571,10 +592,24 @@ _SYMPY_MAX_CHARS = 128
 _SYMPY_MAX_SC_EXP = 16
 _SYMPY_MAX_DIGIT_RUN = 64
 _SYMPY_MAX_POWER_EXPONENT_DIGITS = 3
+_SYMPY_MAX_POWER_EXPONENT = 100  # AST-level: |exponent| must be <= this
 _SCI_EXP_RE = re.compile(r"[eE]([+-]?)(\d+)")
 _DIGIT_RUN_RE = re.compile(r"\d{" + str(_SYMPY_MAX_DIGIT_RUN + 1) + r",}")
-_POWER_EXPONENT_RE = re.compile(r"(?:\*{2}|\^)\s*\{?\s*([+-]?\d+)")
-_NESTED_POWER_RE = re.compile(r"(?:\*{2}|\^)\s*\{[^{}]*(?:\*{2}|\^)[^{}]*\}")
+# Power exponent in braces OR parens: 10**50000, 10**(50000), 2^{2023}, 2^(3).
+_POWER_EXPONENT_RE = re.compile(r"(?:\*{2}|\^)\s*[\(\{]?\s*([+-]?\d+)")
+# Nested exponents in braces OR parens: 9^{9^9}, 9**(9**9).
+_NESTED_POWER_RE = re.compile(r"(?:\*{2}|\^)\s*[\(\{][^\)\}]*(?:\*{2}|\^)[^\)\}]*[\)\}]")
+# Function names that can explode compute/memory inside sympy (P0-2 round 4).
+_SYMPY_DENIED_NAMES = frozenset({
+    "factorial", "fac", "binomial", "gamma", "fibonacci", "rf", "ff",
+    "subfactorial", "primorial", "zeta", "polylog", "lerchphi", "hyper",
+    "meijerg", "bell", "partition", "npartitions", "lucas", "tribonacci",
+})
+# The ONLY functions allowed to appear as calls in a sympy-bound expression.
+_SYMPY_ALLOWED_FUNCS = frozenset({
+    "sqrt", "cbrt", "root", "sin", "cos", "tan", "asin", "acos", "atan",
+    "log", "ln", "exp", "abs", "min", "max", "sign", "floor", "ceiling",
+})
 
 
 def _sympy_input_safe(s: str) -> bool:
@@ -585,8 +620,9 @@ def _sympy_input_safe(s: str) -> bool:
       - scientific notation with |exponent| > _SYMPY_MAX_SC_EXP (e.g. 1e999999),
       - integer/decimal digit runs longer than _SYMPY_MAX_DIGIT_RUN digits,
       - power operators (`**` / `^`) whose exponent has more than
-        _SYMPY_MAX_POWER_EXPONENT_DIGITS digits (e.g. 10**50000), and
-      - nested exponents (e.g. 9^{9^9}).
+        _SYMPY_MAX_POWER_EXPONENT_DIGITS digits (e.g. 10**50000, 10**(50000)), and
+      - nested exponents (e.g. 9^{9^9}, 9**(9**9)).
+    The AST whitelist in `_sympy_ast_safe` is the authoritative second layer.
     """
     if not s or len(s) > _SYMPY_MAX_CHARS:
         return False
@@ -604,11 +640,105 @@ def _sympy_input_safe(s: str) -> bool:
     return True
 
 
+def _sympy_expr_to_py(expr: str) -> str:
+    """Shared LaTeX-ish -> python transform so the AST guard and the sympy
+    parser always inspect the exact same string."""
+    e = _latex_frac_to_py(expr)
+    e = e.replace("\\sqrt{", "sqrt(")
+    # Convert remaining LaTeX braces from sqrt{...} or ^{...}
+    e = e.replace("{", "(").replace("}", ")")
+    e = e.replace("^", "**")
+    e = e.replace("\\pi", "pi").replace("\\infty", "oo")
+    e = re.sub(r"\\(sin|cos|tan|log|ln|exp)", r"\1", e)
+    # Conservative implicit-multiplication insertion ("2sqrt(3)" -> "2*sqrt(3)",
+    # "2x" -> "2*x") so the AST whitelist does not reject legitimate algebra.
+    # Scientific notation ("1e5") and hex ("0x1F") are left untouched.
+    e = re.sub(r"(?<=[\d\)])\s*(?![eE][+-]?\d)(?![xX][0-9a-fA-F])(?=[a-zA-Z\(])", "*", e)
+    return e
+
+
+def _sympy_ast_safe(expr_py: str) -> bool:
+    """AST whitelist guard run on the transformed expression BEFORE any sympy
+    evaluation (P0-2 round 4: closes the evaluate=True bypasses).
+
+    Rejects:
+      - any call whose function is not in _SYMPY_ALLOWED_FUNCS (this kills
+        factorial(50000), binomial(200000,100000), gamma(...), ...),
+      - denylisted names anywhere (even bare, e.g. via implicit multiplication),
+      - operators outside + - * / ** % // (kills <<, >>, @, &, |, bit-xor),
+      - any Pow whose exponent is not a small numeric constant
+        (|exp| <= _SYMPY_MAX_POWER_EXPONENT) or that nests another power
+        (kills 9**(9**9), 2**x, x**y),
+      - integer literals longer than _SYMPY_MAX_DIGIT_RUN digits and
+        non-finite float literals (1e999999 parses to inf),
+      - any other node type (attribute access, subscripts, comparisons,
+        lambdas, containers, keyword args, ...). `!` postfix factorials are
+        syntax errors here and therefore rejected as well.
+    """
+    if not expr_py or len(expr_py) > _SYMPY_MAX_CHARS:
+        return False
+    try:
+        tree = ast.parse(expr_py, mode="eval")
+    except (SyntaxError, ValueError, MemoryError, RecursionError):
+        return False
+    allowed_binops = (ast.Add, ast.Sub, ast.Mult, ast.Div, ast.Pow, ast.Mod, ast.FloorDiv)
+    allowed_nodes = (
+        ast.Expression, ast.UnaryOp, ast.UAdd, ast.USub, ast.Load,
+        ast.Add, ast.Sub, ast.Mult, ast.Div, ast.Pow, ast.Mod, ast.FloorDiv,
+    )
+    for node in ast.walk(tree):
+        if isinstance(node, ast.BinOp):
+            if not isinstance(node.op, allowed_binops):
+                return False
+            if isinstance(node.op, ast.Pow):
+                exp = node.right
+                if isinstance(exp, ast.UnaryOp) and isinstance(exp.op, (ast.UAdd, ast.USub)):
+                    exp = exp.operand
+                if isinstance(exp, ast.Constant) and isinstance(exp.value, bool):
+                    return False
+                if not isinstance(exp, ast.Constant) or not isinstance(exp.value, (int, float)):
+                    return False  # non-constant exponent (x**y, 2**n)
+                if not math.isfinite(float(exp.value)):
+                    return False
+                if abs(float(exp.value)) > _SYMPY_MAX_POWER_EXPONENT:
+                    return False
+                for sub in ast.walk(exp):
+                    if isinstance(sub, ast.BinOp) and isinstance(sub.op, ast.Pow):
+                        return False  # nested power in the exponent
+        elif isinstance(node, ast.Call):
+            func = node.func
+            name = func.id.lower() if isinstance(func, ast.Name) else ""
+            if not name or name not in _SYMPY_ALLOWED_FUNCS or name in _SYMPY_DENIED_NAMES:
+                return False
+        elif isinstance(node, ast.Name):
+            if node.id.lower() in _SYMPY_DENIED_NAMES:
+                return False
+        elif isinstance(node, ast.Constant):
+            v = node.value
+            if isinstance(v, bool) or not isinstance(v, (int, float)):
+                return False
+            if isinstance(v, int) and len(str(abs(v))) > _SYMPY_MAX_DIGIT_RUN:
+                return False
+            if isinstance(v, float) and not math.isfinite(v):
+                return False
+        elif isinstance(node, allowed_nodes):
+            continue
+        else:
+            return False
+    return True
+
+
 def _try_sympy_equal(pred_norm: str, tgt_norm: str) -> Optional[bool]:
     """Optional sympy symbolic equivalence check; returns None if sympy unavailable or unparseable."""
     # P0-2: hard pre-guard so a degenerate rollout can never reach parse_expr
     # with a hang/OOM payload (10**50000, 9^{9^9}, 1e-500000, ...).
     if not _sympy_input_safe(pred_norm) or not _sympy_input_safe(tgt_norm):
+        return None
+    # P0-2 round 4: transform + AST whitelist BEFORE importing sympy, so denied
+    # payloads (factorial/binomial/huge powers) never even pay the import cost.
+    pred_py = _sympy_expr_to_py(pred_norm)
+    tgt_py = _sympy_expr_to_py(tgt_norm)
+    if not _sympy_ast_safe(pred_py) or not _sympy_ast_safe(tgt_py):
         return None
     try:
         import sympy
@@ -620,20 +750,14 @@ def _try_sympy_equal(pred_norm: str, tgt_norm: str) -> Optional[bool]:
     except Exception:
         return None
 
-    def _to_sympy(expr: str):
-        e = _latex_frac_to_py(expr)
-        e = e.replace("\\sqrt{", "sqrt(")
-        # Convert remaining LaTeX braces from sqrt{...} or ^{...}
-        e = e.replace("{", "(").replace("}", ")")
-        e = e.replace("^", "**")
-        e = e.replace("\\pi", "pi").replace("\\infty", "oo")
-        e = re.sub(r"\\(sin|cos|tan|log|ln|exp)", r"\1", e)
+    def _to_sympy(e_py: str):
+        # parse with evaluate=False so nothing is computed during parsing itself.
         transformations = standard_transformations + (implicit_multiplication_application,)
-        return parse_expr(e, transformations=transformations, evaluate=True)
+        return parse_expr(e_py, transformations=transformations, evaluate=False)
 
     try:
-        s1 = _to_sympy(pred_norm)
-        s2 = _to_sympy(tgt_norm)
+        s1 = _to_sympy(pred_py)
+        s2 = _to_sympy(tgt_py)
         diff = sympy.simplify(s1 - s2)
         if diff == 0:
             return True

@@ -233,16 +233,20 @@ def test_pack_truncation_preserves_assistant_header():
         + [True, False]  # im_end supervised, trailing newline not
     )
     chunk_len = 12  # seq_len 11: assistant turn alone (25) exceeds it
-    out_ids, out_mask = train_sft._truncate_sft_conversation(ids, mask, chunk_len, _IM)
+    out_ids, out_mask = train_sft._truncate_sft_conversation(
+        ids, mask, chunk_len, _IM, im_end_id=_IE, newline_ids=[_NL]
+    )
     assert len(out_ids) <= chunk_len
-    # The kept segment starts at the assistant turn boundary (its < |im_start| >).
-    assert out_ids[0] == _IM
+    # P1-5/P2-7: the immediate predecessor (user turn) is reserved FIRST, so the
+    # result is never a userless [assistant] turn.
+    assert out_ids[: len(user_t)] == user_t
     # The full assistant header survives directly ahead of the supervised content.
     header_len = 1 + len(asst_header)
-    assert out_ids[1:header_len] == asst_header
-    assert out_mask[:header_len] == [False] * header_len
+    off = len(user_t)
+    assert out_ids[off] == _IM
+    assert out_ids[off + 1 : off + header_len] == asst_header
+    assert out_mask[off : off + header_len] == [False] * header_len
     # Supervised tail content follows the header (never spliced onto the user turn).
-    assert any(out_mask[header_len:])
     supervised = [t for t, m in zip(out_ids, out_mask) if m]
     assert supervised and all(t in asst_content or t == _IE for t in supervised)
     assert out_mask[0] is False
@@ -273,10 +277,12 @@ def test_pack_truncation_keeps_whole_turns_when_they_fit():
     # there is no truncation at all.
     same_ids, same_mask = train_sft._truncate_sft_conversation(ids, mask, len(ids), _IM)
     assert same_ids == ids and same_mask == mask
-    # Only the assistant turn fits -> kept alone, still starting at its boundary.
-    out3_ids, out3_mask = train_sft._truncate_sft_conversation(ids, mask, len(asst_t), _IM)
-    assert out3_ids == asst_t
-    assert any(out3_mask)
+    # Only the assistant turn fits -> P1-5: never emit a userless [assistant]
+    # turn when a predecessor exists; the record is SKIPPED instead.
+    out3_ids, out3_mask = train_sft._truncate_sft_conversation(
+        ids, mask, len(asst_t), _IM, im_end_id=_IE, newline_ids=[_NL]
+    )
+    assert out3_ids == [] and out3_mask == []
 
 
 def test_pack_truncation_p0_1_five_turn_rft_never_drops_new_user():
@@ -306,20 +312,35 @@ def test_pack_truncation_p0_1_five_turn_rft_never_drops_new_user():
     # follows its own question turn (never old_user).
     assert 14 not in out_ids and 15 not in out_ids and 17 not in out_ids
     assert out_ids[: len(new_user_t)] == new_user_t
-    # Budget fits sys + new_user + new_asst (skipping old turns): system turn 0
-    # may be kept ALONGSIDE the contiguous run ending at new_user.
+    # Budget fits sys + new_user + new_asst (skipping old turns): a SYSTEM turn 0
+    # may be kept ALONGSIDE the contiguous run ending at new_user (P1-5).
     budget2 = len(sys_t) + len(new_user_t) + len(new_asst_t)
-    out2_ids, _ = train_sft._truncate_sft_conversation(ids, mask, budget2, _IM)
+    out2_ids, _ = train_sft._truncate_sft_conversation(
+        ids, mask, budget2, _IM, im_end_id=_IE, newline_ids=[_NL], first_turn_role="system"
+    )
     assert out2_ids == sys_t + new_user_t + new_asst_t
-    # Budget fits ONLY new_asst: no context at all (never splice onto sys/old_user).
-    out3_ids, out3_mask = train_sft._truncate_sft_conversation(ids, mask, len(new_asst_t), _IM)
-    assert out3_ids == new_asst_t
-    assert any(out3_mask)
+    # P1-5: the same budget with a NON-system (or unknown) turn 0 must NOT pin
+    # turn 0 across the gap — only the contiguous backward run is kept.
+    out2b_ids, _ = train_sft._truncate_sft_conversation(
+        ids, mask, budget2, _IM, im_end_id=_IE, newline_ids=[_NL], first_turn_role="user"
+    )
+    assert out2b_ids == new_user_t + new_asst_t
+    out2c_ids, _ = train_sft._truncate_sft_conversation(
+        ids, mask, budget2, _IM, im_end_id=_IE, newline_ids=[_NL]
+    )
+    assert out2c_ids == new_user_t + new_asst_t
+    # Budget fits ONLY new_asst: P1-5 skips the record rather than emitting a
+    # userless [new_asst] turn (never splice onto sys/old_user).
+    out3_ids, out3_mask = train_sft._truncate_sft_conversation(
+        ids, mask, len(new_asst_t), _IM, im_end_id=_IE, newline_ids=[_NL]
+    )
+    assert out3_ids == [] and out3_mask == []
 
 
 def test_pack_truncation_p0_1_oversized_user_turn():
-    """P0-1 reproduced case: [sys, oversized_user, asst] must not splice the
-    answer onto the system turn when the question turn cannot fit."""
+    """P0-1/P1-5 reproduced case: [sys, oversized_user, asst] must not splice the
+    answer onto the system turn when the question turn cannot fit whole: the user
+    turn is TRUNCATED (header + content tail + im_end) or the record is SKIPPED."""
     sys_t = _turn([11], [12])
     big_user_t = _turn([13], list(range(100, 140)))  # 44 tokens, oversized
     asst_t = _turn([14], [20, 21])
@@ -329,12 +350,33 @@ def test_pack_truncation_p0_1_oversized_user_turn():
         + [False] * len(big_user_t)
         + [False, False] + [True, True] + [True, False]
     )
-    # Budget fits sys + asst but not the oversized user turn: the answer must
-    # NOT be spliced onto sys; keep the assistant turn alone (clean truncation).
+    # Budget fits sys + asst but not the oversized user turn whole: the user turn
+    # is truncated to header + last content token + closing, ahead of the answer.
     budget = len(sys_t) + len(asst_t)
-    out_ids, out_mask = train_sft._truncate_sft_conversation(ids, mask, budget, _IM)
-    assert out_ids == asst_t
+    out_ids, out_mask = train_sft._truncate_sft_conversation(
+        ids, mask, budget, _IM, im_end_id=_IE, newline_ids=[_NL]
+    )
+    assert out_ids[:5] == [_IM, 13, 139, _IE, _NL]  # truncated user turn
+    assert out_ids[5:] == asst_t
     assert any(out_mask)
+    assert 11 not in out_ids and 12 not in out_ids  # sys turn NOT spliced in
+    # Budget too small for the whole assistant turn + a minimal truncated user
+    # turn, but enough for the windowed path: the user turn is truncated and the
+    # assistant turn is windowed (header + last supervised token) behind it.
+    out2_ids, out2_mask = train_sft._truncate_sft_conversation(
+        ids, mask, len(asst_t) + 2, _IM, im_end_id=_IE, newline_ids=[_NL]
+    )
+    assert out2_ids[:5] == [_IM, 13, 139, _IE, _NL]  # truncated user turn first
+    assert len(out2_ids) <= len(asst_t) + 2
+    assert any(out2_mask)
+    assert 11 not in out2_ids and 12 not in out2_ids  # sys turn NOT spliced in
+    # Budget too small even for the windowed path (no room for a minimal
+    # truncated user turn ahead of the assistant header): the record is SKIPPED
+    # rather than emitting a userless [asst].
+    out3_ids, out3_mask = train_sft._truncate_sft_conversation(
+        ids, mask, len(asst_t), _IM, im_end_id=_IE, newline_ids=[_NL]
+    )
+    assert out3_ids == [] and out3_mask == []
     # Budget fits everything -> no truncation.
     same_ids, _ = train_sft._truncate_sft_conversation(ids, mask, len(ids), _IM)
     assert same_ids == ids
@@ -1522,6 +1564,10 @@ def test_rft_overflow_unrepresentable_drops_records(tmp_path: Path):
     manifest = rft.run_rft(args, generator=gen, contamination_filter=None)
     assert manifest["kept_rows"] == 0
     assert manifest["overflow_unrepresentable_dropped"] == 1
+    # P2-12: the dropped record must NOT inflate correctness stats (the rollout
+    # "#### 4" IS correct, but the record was never written).
+    assert manifest["correct_rollouts"] == 0
+    assert manifest["prompts_with_any_correct"] == 0
 
 
 # ---------------------------------------------------------------------------
@@ -1540,3 +1586,336 @@ def test_mean_acc_given_extracted_excludes_zero_extraction():
         [{"acc_given_extracted": 0.0, "extracted": 0}]
     ) is None
     assert eval_reasoning._mean_acc_given_extracted([]) is None
+
+
+# ---------------------------------------------------------------------------
+# Gate round 4: P0-1 sympy AST whitelist (evaluate=True bypasses)
+# ---------------------------------------------------------------------------
+
+
+def test_sympy_ast_guard_bypass_payloads_fast():
+    """P0-1: the evaluate=True bypasses must be rejected in <10ms each."""
+    payloads = ["10**(50000)", "9**(9**9)", "factorial(50000)", "binomial(200000,100000)"]
+    for payload in payloads:
+        start = time.perf_counter()
+        result = eval_reasoning.math_answers_equal(payload, "1")
+        elapsed = time.perf_counter() - start
+        assert result is False, payload
+        assert elapsed < 0.010, f"{payload!r} took {elapsed * 1000:.1f}ms"
+        assert eval_reasoning._try_sympy_equal(payload, "1") is None
+    # String guard also catches the paren/brace variants directly.
+    assert eval_reasoning._sympy_input_safe("10**(50000)") is False
+    assert eval_reasoning._sympy_input_safe("9**(9**9)") is False
+    # Exact matches still work without sympy.
+    assert eval_reasoning.math_answers_equal("1/2", "1/2") is True
+    assert eval_reasoning.math_answers_equal("\\frac{1}{2}", "\\frac{1}{2}") is True
+    assert eval_reasoning.math_answers_equal("2^{2023}", "2^{2023}") is True
+
+
+def test_sympy_ast_guard_legit_equivalence_still_works():
+    """P0-1: legitimate symbolic equivalence must still be verified."""
+    pytest.importorskip("sympy")
+    assert eval_reasoning.math_answers_equal("1/2", "0.5") is True
+    assert eval_reasoning.math_answers_equal("(x+1)^2", "x^2+2x+1") is True
+    assert eval_reasoning.math_answers_equal("2\\sqrt{3}", "\\sqrt{12}") is True
+    # Denied functions never reach sympy even when they would be small.
+    assert eval_reasoning._try_sympy_equal("factorial(3)", "6") is None
+    assert eval_reasoning._try_sympy_equal("binomial(4,2)", "6") is None
+
+
+# ---------------------------------------------------------------------------
+# Gate round 4: P0-2 CUDA prefetch race -> consumed-cursor accounting
+# ---------------------------------------------------------------------------
+
+
+def test_prefetch_consumed_cursor_real_token_race(tmp_path: Path):
+    """P0-2: with prefetch_batches>0 the producer runs AHEAD of the consumer;
+    real-token accounting must read the consumed cursor (state_dict), never the
+    live producer counter, or the --max-tokens schedule explodes."""
+    tok = _MockTok()
+    recs = [
+        {"messages": [{"role": "user", "content": f"question number {i}"},
+                      {"role": "assistant", "content": f"answer number {i}"}]}
+        for i in range(8)
+    ]
+    data = _write_jsonl(tmp_path / "sft.jsonl", recs)
+
+    def _deltas(prefetch: int) -> list[int]:
+        stream = train_sft.PackedSFTStream(
+            tok, seq_len=32, batch_size=1, jsonl_path=str(data), seed=7,
+            pack=False, prefetch_batches=prefetch,
+        )
+        try:
+            deltas = []
+            prev = stream.state_dict()["real_tokens_yielded"]
+            for _ in range(3):
+                stream.next_batch()
+                cur = stream.state_dict()["real_tokens_yielded"]
+                deltas.append(cur - prev)
+                prev = cur
+            return deltas
+        finally:
+            stream.close()
+
+    # Consumed-cursor deltas must be IDENTICAL with and without prefetch.
+    assert _deltas(0) == _deltas(4)
+    # Demonstrate the race: producer ahead, consumed cursor unchanged.
+    stream = train_sft.PackedSFTStream(
+        tok, seq_len=32, batch_size=1, jsonl_path=str(data), seed=7,
+        pack=False, prefetch_batches=4,
+    )
+    try:
+        stream.next_batch()
+        consumed = stream.state_dict()["real_tokens_yielded"]
+        time.sleep(0.5)  # let the producer fill the prefetch queue
+        assert stream.state_dict()["real_tokens_yielded"] == consumed  # cursor stable
+        assert stream.real_tokens_yielded > consumed  # producer ran ahead (the race)
+        # A probe-style delta measured on the consumed cursor is exact and sane.
+        before = stream.state_dict()["real_tokens_yielded"]
+        stream.next_batch()
+        probe = stream.state_dict()["real_tokens_yielded"] - before
+        assert 0 < probe <= 32
+        ratio = probe / 32.0
+        total_steps = max(1, 1000 // max(1, int(round(32 * ratio))))
+        assert total_steps < 1000  # no millions-of-steps blowup
+    finally:
+        stream.close()
+
+
+# ---------------------------------------------------------------------------
+# Gate round 4: P1-3 eval-gate CLI must exit 4, never KeyError
+# ---------------------------------------------------------------------------
+
+
+def test_eval_gate_cli_missing_or_nan_loop_exits_4(tmp_path: Path):
+    """P1-3: --eval-gate exits 4 (REJECT) on missing/NaN loop results."""
+    base = _loop_summary(0.50, 0.60, 0.55)
+    bj = tmp_path / "base.json"
+    cj = tmp_path / "cand.json"
+    bj.write_text(json.dumps(base), encoding="utf-8")
+    cand_nan = {"runs": [{"num_loops": 4, "mean_acc": 0.9},
+                         {"num_loops": 8, "mean_acc": float("nan")}], "mean_acc": 0.9}
+    cj.write_text(json.dumps(cand_nan), encoding="utf-8")
+    rc = merge_wise_ft.main(["--eval-gate", "--candidate-eval-json", str(cj),
+                             "--baseline-eval-json", str(bj)])
+    assert rc == 4
+    cand_missing = {"runs": [{"num_loops": 4, "mean_acc": 0.9}], "mean_acc": 0.9}
+    cj.write_text(json.dumps(cand_missing), encoding="utf-8")
+    rc2 = merge_wise_ft.main(["--eval-gate", "--candidate-eval-json", str(cj),
+                              "--baseline-eval-json", str(bj)])
+    assert rc2 == 4
+
+
+# ---------------------------------------------------------------------------
+# Gate round 4: P1-4 + P2-10 bbh_bool equations, colons, n't contractions
+# ---------------------------------------------------------------------------
+
+
+def test_bbh_bool_equation_colon_and_contraction_forms():
+    """P1-4/P2-10: boolean equations, colon forms and n't contractions."""
+    # Negator on the left operand must never leak into the final answer.
+    assert eval_reasoning.extract_bool_answer("not False = True") == "True"
+    assert eval_reasoning.extract_bool_answer("not True = False") == "False"
+    assert eval_reasoning.extract_bool_answer("not True is False") == "False"
+    assert eval_reasoning.extract_bool_answer("not False evaluates to True") == "True"
+    assert eval_reasoning.extract_bool_answer("not true -> false") == "False"
+    assert eval_reasoning.extract_bool_answer("No: False") == "False"
+    assert eval_reasoning.extract_bool_answer("Is it false? No: True") == "True"
+    # n't contractions negate (P2-10).
+    assert eval_reasoning.extract_bool_answer("It shouldn't be true.") == "False"
+    assert eval_reasoning.extract_bool_answer("It wouldn't be false.") == "True"
+    assert eval_reasoning.extract_bool_answer("That can't be true") == "False"
+
+
+# ---------------------------------------------------------------------------
+# Gate round 4: P1-5 non-system turn 0 is never pinned across a gap
+# ---------------------------------------------------------------------------
+
+
+def test_truncation_non_system_turn0_never_pinned():
+    """P1-5: on [u1, a1, u2, a2] a non-system turn 0 must never be spliced ahead
+    of u2 while a1 is dropped; only contiguous backward context is kept."""
+    u1 = _turn([11], [12])                    # 5 tokens
+    a1 = _turn([13], list(range(100, 110)))   # 14 tokens (does not fit)
+    u2 = _turn([14], [15, 16])                # 6 tokens
+    a2 = _turn([17], [20, 21])                # 6 tokens (supervised)
+    ids = u1 + a1 + u2 + a2
+    mask = (
+        [False] * len(u1) + [False] * len(a1) + [False] * len(u2)
+        + [False, False] + [True, True] + [True, False]
+    )
+    # Context budget fits u2 + u1 but NOT u2 + a1: the old code pinned u1 ahead
+    # of u2 (dropping a1). Now: only the contiguous run [u2] is kept.
+    budget = len(u2) + len(u1) + len(a2)
+    out_ids, out_mask = train_sft._truncate_sft_conversation(
+        ids, mask, budget, _IM, im_end_id=_IE, newline_ids=[_NL], first_turn_role="user"
+    )
+    assert out_ids == u2 + a2
+    assert 12 not in out_ids  # u1 content never spliced in
+    assert any(out_mask)
+    # With a SYSTEM turn 0 the pin is allowed (system prompts are global context).
+    out_sys, _ = train_sft._truncate_sft_conversation(
+        ids, mask, budget, _IM, im_end_id=_IE, newline_ids=[_NL], first_turn_role="system"
+    )
+    assert out_sys == u1 + u2 + a2
+
+
+# ---------------------------------------------------------------------------
+# Gate round 4: P1-6 actual step in ckpt_final + total_steps persistence
+# ---------------------------------------------------------------------------
+
+
+def test_final_ckpt_actual_step_and_total_steps_persistence(tmp_path: Path, capsys):
+    """P1-6: ckpt_final saves the ACTUAL last trained step and persists
+    total_steps; resume reuses the persisted total_steps (LR continuity)."""
+    tok = _MockTok()
+    recs = [
+        {"messages": [{"role": "user", "content": f"q{i}"},
+                      {"role": "assistant", "content": f"a{i} #### {i}"}]}
+        for i in range(6)
+    ]
+    data = _write_jsonl(tmp_path / "d.jsonl", recs)
+    out = tmp_path / "out"
+    # ~11 real tokens per step (12-token conversations, seq_len 32): with
+    # --max-tokens 40 the schedule is 3 steps but the loop extends to step 4.
+    args = train_sft.parse_args(_tiny_sft_args(data, out, ["--max-tokens", "40"]))
+    res = train_sft.train_sft(args, tokenizer=tok, model_overrides=_tiny_v4_overrides())
+    ck = torch.load(res["final_checkpoint"], map_location="cpu", weights_only=False)
+    assert ck["step"] == res["steps"] == 4          # ACTUAL last step (not 3)
+    assert ck["total_steps"] == res["total_steps"] == 3  # persisted schedule
+    assert res["steps"] > res["total_steps"]         # extension actually happened
+    # Resume: the persisted total_steps is reused (no new probe sizing).
+    capsys.readouterr()
+    args2 = train_sft.parse_args(_tiny_sft_args(data, out, ["--max-tokens", "40", "--resume", "auto"]))
+    train_sft.train_sft(args2, tokenizer=tok, model_overrides=_tiny_v4_overrides())
+    assert "reusing persisted total_steps=3" in capsys.readouterr().out
+
+
+def test_iter_padded_real_len_off_by_one():
+    """P1-6: real_len counts training-pair tokens (len(ids)-1, capped at seq_len)."""
+    ids = list(range(10, 20))  # 10 tokens, no im_start -> single turn
+    mask = [False] + [True] * 9
+    real_lens: list[int] = []
+    blocks = list(train_sft.iter_padded_sft_sequences(
+        [(ids, mask)], seq_len=32, pad_id=0, real_lens=real_lens
+    ))
+    assert len(blocks) == 1
+    assert real_lens == [9]  # len(ids) - 1, not len(ids)
+    # A conversation exactly filling the chunk caps at seq_len (ratio <= 1.0).
+    ids_full = list(range(10, 10 + 33))
+    mask_full = [False] + [True] * 32
+    real_lens2: list[int] = []
+    blocks2 = list(train_sft.iter_padded_sft_sequences(
+        [(ids_full, mask_full)], seq_len=32, pad_id=0, real_lens=real_lens2
+    ))
+    assert len(blocks2) == 1
+    assert real_lens2 == [32]
+
+
+# ---------------------------------------------------------------------------
+# Gate round 4: P2-8 load_state_dict resets the real-token counter
+# ---------------------------------------------------------------------------
+
+
+def test_stream_load_state_dict_resets_real_counter(tmp_path: Path):
+    """P2-8: load_state_dict resets real_tokens_yielded before fast-forwarding."""
+    tok = _MockTok()
+    recs = [
+        {"messages": [{"role": "user", "content": f"question number {i}"},
+                      {"role": "assistant", "content": f"answer number {i}"}]}
+        for i in range(8)
+    ]
+    data = _write_jsonl(tmp_path / "sft.jsonl", recs)
+    kwargs = dict(seq_len=32, batch_size=1, jsonl_path=str(data), seed=3, pack=False, prefetch_batches=0)
+    stream = train_sft.PackedSFTStream(tok, **kwargs)
+    fresh = train_sft.PackedSFTStream(tok, **kwargs)
+    try:
+        stream.next_batch()
+        stream.next_batch()
+        state = stream.state_dict()
+        legacy = {k: v for k, v in state.items() if k != "real_tokens_yielded"}
+        stream.next_batch()  # pollute the live counter beyond the snapshot
+        stream.load_state_dict(legacy)
+        fresh.load_state_dict(legacy)
+        # Without the reset, the polluted stream would carry stale + re-counted
+        # tokens; both must now equal the pure fast-forward count.
+        assert stream.real_tokens_yielded == fresh.real_tokens_yielded
+        assert stream.state_dict()["real_tokens_yielded"] == fresh.real_tokens_yielded
+    finally:
+        stream.close()
+        fresh.close()
+
+
+# ---------------------------------------------------------------------------
+# Gate round 4: P2-9 bool metrics, loop-pair validation, baseline NaN loops
+# ---------------------------------------------------------------------------
+
+
+def test_extract_eval_metric_rejects_bool_and_loop_pair_validation():
+    """P2-9: bool is never a metric; --eval-loop-pair must satisfy 0 < LO < HI."""
+    assert merge_wise_ft.extract_eval_metric({"mean_acc": True}) == (None, None)
+    assert merge_wise_ft.extract_eval_metric({"mean_acc_norm": False}) == (None, None)
+    assert merge_wise_ft.extract_eval_metric({"runs": [{"mean_acc": True}]}) == (None, None)
+    assert merge_wise_ft.extract_eval_metric({"mean_acc": 0.5}) == ("mean_acc", 0.5)
+    for bad in ("8,4", "0,4", "4,4"):
+        rc = merge_wise_ft.main([
+            "--eval-gate", "--eval-loop-pair", bad,
+            "--candidate-eval-json", "x", "--baseline-eval-json", "y",
+        ])
+        assert rc == 2, bad
+    # Negative LO (passed with '=' so argparse does not treat it as a flag).
+    rc = merge_wise_ft.main([
+        "--eval-gate", "--eval-loop-pair=-1,4",
+        "--candidate-eval-json", "x", "--baseline-eval-json", "y",
+    ])
+    assert rc == 2
+
+
+def test_eval_gate_baseline_nan_loop_fails_cleanly():
+    """P2-9: a NaN loop in the baseline fails the gate, never dropped silently."""
+    base = {"runs": [
+        {"num_loops": 4, "mean_acc": 0.50},
+        {"num_loops": 6, "mean_acc": float("nan")},
+        {"num_loops": 8, "mean_acc": 0.60},
+    ], "mean_acc": 0.55}
+    cand = _loop_summary(0.52, 0.62, 0.57)
+    dec = merge_wise_ft.eval_gate_decision(cand, base)
+    assert dec["promote"] is False
+    assert dec["reason"].startswith("loop_metric_nonfinite")
+    # NaN exactly on the auto-detected pair -> missing-style failure.
+    base2 = _loop_summary(0.50, float("nan"), 0.55)
+    dec2 = merge_wise_ft.eval_gate_decision(cand, base2)
+    assert dec2["promote"] is False
+    assert dec2["reason"].startswith("loop_metric_missing")
+
+
+# ---------------------------------------------------------------------------
+# Gate round 4: P2-11 markdown bold answers + empty think blocks
+# ---------------------------------------------------------------------------
+
+
+def test_last_number_markdown_bold_answer():
+    """P2-11: markdown bold around the final answer is allowed; fraction and
+    exponent rejection is preserved."""
+    assert p3._last_number("The answer is **42**") == "42"
+    assert p3._last_number("The answer is **42**.") == "42"
+    assert p3._last_number("The answer is *42*") == "42"
+    assert p3._last_number("The answer is __42__") == "42"
+    # Fractions / exponents stay rejected even inside bold.
+    assert p3._last_number("The answer is **1/2**") is None
+    assert p3._last_number("The answer is **2^3**") is None
+    assert p3._last_number("2**3") is None
+    assert p3._last_number("10**5") is None
+    assert p3._last_number("We have 3 apples, so each gets 1/2") is None
+
+
+def test_openr1_empty_think_block_rejected():
+    """P2-11: format_openr1_row rejects empty <think> blocks."""
+    tok = _MockTok()
+    base_row = {"problem": "what is 2+2?", "answer": "4"}
+    empty_think = dict(base_row, solution="<think>\n\n</think>\nThe answer is 4.")
+    assert p3.format_openr1_row(empty_think, tok) is None
+    whitespace_think = dict(base_row, solution="<think>   </think>\n\\boxed{4}")
+    assert p3.format_openr1_row(whitespace_think, tok) is None
+    filled = dict(base_row, solution="<think>\n2+2=4\n</think>\n\\boxed{4}")
+    assert p3.format_openr1_row(filled, tok) is not None

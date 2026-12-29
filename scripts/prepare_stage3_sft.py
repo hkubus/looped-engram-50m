@@ -221,6 +221,14 @@ def _think_tags_balanced(text: str) -> bool:
     return not inside
 
 
+def _has_empty_think_block(text: str) -> bool:
+    """True when any `<think>...</think>` block carries no content (P2-11)."""
+    for m in re.finditer(r"<think>(.*?)</think>", text or "", re.IGNORECASE | re.DOTALL):
+        if not m.group(1).strip():
+            return True
+    return False
+
+
 def format_think_response(think_text: str, final_answer: str) -> str:
     # P2-1/P2-10: never double-wrap — strip residual <think>/</think> tags from
     # the inner text so "<think><think>" cannot be produced even when the source
@@ -257,6 +265,19 @@ def _last_number(text: str) -> Optional[str]:
     digits = re.sub(r"\D", "", raw_token)
     if len(digits) > 64:
         return None
+    # P2-11: allow markdown emphasis wrapped around the final answer
+    # ("The answer is **42**" -> "42"). The markers must form a matched pair on
+    # BOTH sides of the number, so exponent/multiplication glue ("2**3",
+    # "10**5", "2 * 3") is still rejected (no closing marker after the number).
+    for marker in ("**", "__", "*", "_"):
+        if (
+            start >= len(marker)
+            and text[start - len(marker) : start] == marker
+            and text[end : end + len(marker)] == marker
+        ):
+            start -= len(marker)
+            end += len(marker)
+            break
     # Immediate characters catch word-glued matches ("abc123", "5th").
     before = text[start - 1] if start > 0 else ""
     after = text[end] if end < len(text) else ""
@@ -866,6 +887,9 @@ def format_openr1_row(
         return None
     # P2-1: never pass through unbalanced/nested think tags.
     if _THINK_TAG_RE.search(solution) and not _think_tags_balanced(solution):
+        return None
+    # P2-11: reject empty <think>\n\n</think> blocks (no reasoning content).
+    if _has_empty_think_block(solution):
         return None
     # Keep the solution as-is when it already ends with a boxed answer; otherwise
     # append one from the `answer` field, preserving exact fractions/expressions

@@ -209,27 +209,36 @@ def _truncate_sft_conversation(
     mask: list[bool],
     chunk_len: int,
     im_start_id: int = QWEN_IM_START_TOKEN_ID,
+    im_end_id: Optional[int] = None,
+    newline_ids: Optional[list[int]] = None,
+    first_turn_role: Optional[str] = None,
 ) -> tuple[list[int], list[bool]]:
     """Truncate one over-long conversation to <= chunk_len tokens on TURN boundaries.
 
-    P1-9/P0-1: the splice must never drop the assistant header and never splice
-    supervised tokens onto an unrelated earlier turn. Rules:
+    P1-9/P0-1/P1-5: the splice must never drop the assistant header, never
+    splice supervised tokens onto an unrelated earlier turn, and never emit a
+    userless `[assistant]` turn when a predecessor turn exists. Rules:
       - every kept segment starts at a turn boundary (an `<|im_start|>` token or
-        the conversation start);
+        the conversation start), so an assistant header is never dropped and no
+        kept segment begins mid-turn;
       - leading context is retained CONTIGUOUSLY BACKWARDS from the turn
         immediately preceding the first supervised turn (t0 - 1), so the
         supervised answer always keeps its own question turn whenever any
         earlier context is kept (never old_user without new_user);
-      - the opening turn 0 (system prompt) is kept only alongside that
-        contiguous context and only when it fits in the remaining budget;
-      - if the immediate predecessor turn t0 - 1 does not fit alongside the
-        supervised turn, NO earlier context is kept (the record is truncated
-        cleanly instead of splicing onto an unrelated turn);
+      - the opening turn 0 is pinned across a gap ONLY when it is a system turn
+        (`first_turn_role == "system"`); a non-system turn 0 is never spliced
+        ahead of a later turn (P1-5);
+      - when the immediate predecessor turn does not fit whole, it is truncated
+        into the remaining budget keeping its header (`<|im_start|>role\n`), a
+        tail window of its content, and its closing (`<|im_end|>` + newline);
+        when even that cannot fit, the record is SKIPPED (empty lists) instead
+        of emitting a userless assistant turn (P1-5);
       - a single oversized supervised turn is truncated as its full header plus
-        a trailing window of its own content, accompanied only by the immediate
-        predecessor turn when that fits.
+        a trailing window of its own content, with the immediate predecessor
+        (whole or truncated) reserved ahead of it.
 
-    Returns (ids, mask); empty lists when no supervised target survives.
+    Returns (ids, mask); empty lists when no supervised target survives or the
+    record must be skipped.
     """
     if len(ids) <= chunk_len:
         return ids, mask
@@ -255,16 +264,85 @@ def _truncate_sft_conversation(
     def _turn_len(i: int) -> int:
         return bounds[i + 1] - bounds[i]
 
-    def _context_segments(budget: int) -> list[tuple[int, int]]:
-        """Leading-context token segments: contiguous backward run ending at
-        t0 - 1, plus the opening turn 0 when it fits alongside that run.
+    ie_id = QWEN_IM_END_TOKEN_ID if im_end_id is None else int(im_end_id)
+    nl_ids = set(newline_ids) if newline_ids else set()
 
-        P0-1: the run always ends at t0 - 1, and turn 0 is added only when the
-        run is non-empty, so an earlier user turn is never kept without the
-        supervised turn's own question turn.
+    def _is_system_turn0() -> bool:
+        # P1-5: only a genuine system turn may be pinned across a context gap.
+        return first_turn_role is not None and str(first_turn_role).strip().lower() == "system"
+
+    def _turn_header_len(s: int, e: int) -> int:
+        """Header tokens of turn [s, e): `<|im_start|>` + role (+ newline)."""
+        # Infer the role-terminating newline from the turn's own closing
+        # structure when newline_ids was not provided (ChatML turns end with
+        # `<|im_end|>` + newline).
+        nl_probe = nl_ids
+        if not nl_probe and e - s >= 2 and ids[e - 2] == ie_id:
+            nl_probe = {ids[e - 1]}
+        limit = min(e, s + 9)
+        for p in range(s + 1, limit):
+            if ids[p] in nl_probe:
+                return p + 1 - s
+        # No role-terminating newline nearby (synthetic encodings):
+        # im_start + the first role token.
+        return min(2, e - s)
+
+    def _turn_closing_start(s: int, e: int) -> Optional[int]:
+        """Start index of the turn's closing run (its last `<|im_end|>` plus any
+        trailing newline tokens). Works with or without newline_ids."""
+        p = e - 1
+        while p >= s and ids[p] != ie_id:
+            p -= 1
+        if p < s:
+            return None  # no im_end token in this turn
+        return p
+
+    def _predecessor_tokens(budget: int) -> Optional[tuple[list[int], list[bool]]]:
+        """Tokens for the immediate predecessor turn t0-1 within `budget`.
+
+        Whole turn when it fits; otherwise a truncated turn keeping the header,
+        a tail window of the content, and the closing. Returns None when the
+        predecessor cannot be represented at all (caller must SKIP the record).
         """
-        if t0 == 0 or budget <= 0:
-            return []
+        s, e = bounds[t0 - 1], bounds[t0]
+        if e - s <= budget:
+            return list(ids[s:e]), list(mask[s:e])
+        h = _turn_header_len(s, e)
+        c_start = _turn_closing_start(s, e)
+        if c_start is None:
+            return None
+        c = e - c_start
+        content_start = s + h
+        if c_start < content_start:
+            return None  # degenerate turn: no content between header and closing
+        if budget < h + c + 1:
+            return None  # cannot fit header + >=1 content token + closing
+        keep_content = budget - h - c
+        content_tail_start = max(content_start, c_start - keep_content)
+        out_ids = (
+            list(ids[s : s + h])
+            + list(ids[content_tail_start:c_start])
+            + list(ids[c_start:e])
+        )
+        out_mask = (
+            list(mask[s : s + h])
+            + list(mask[content_tail_start:c_start])
+            + list(mask[c_start:e])
+        )
+        return out_ids, out_mask
+
+    def _context_tokens(budget: int) -> Optional[tuple[list[int], list[bool]]]:
+        """Leading context ahead of the supervised core.
+
+        Returns None when the record must be SKIPPED (the immediate predecessor
+        turn cannot be represented in the remaining budget). Otherwise the
+        (ids, mask) of the context: a contiguous backwards run of whole turns
+        ending at t0 - 1, plus turn 0 when it is a system turn and fits.
+        """
+        if t0 == 0:
+            return [], []
+        if budget <= 0:
+            return None
         remaining = budget
         j = t0 - 1
         while j >= 0 and _turn_len(j) <= remaining:
@@ -272,53 +350,99 @@ def _truncate_sft_conversation(
             j -= 1
         run_start = j + 1
         if run_start > t0 - 1:
-            # Even the immediate predecessor does not fit: keep NO context
-            # rather than splicing onto an unrelated earlier turn.
-            return []
-        segs = [(bounds[run_start], bounds[t0])]
-        if run_start > 0 and _turn_len(0) <= remaining:
-            segs.insert(0, (0, bounds[1]))
-        return segs
+            # The immediate predecessor does not fit whole: truncate it into
+            # the full budget, or skip the record when even that is impossible.
+            return _predecessor_tokens(budget)
+        out_ids: list[int] = []
+        out_mask: list[bool] = []
+        if run_start > 0 and _is_system_turn0() and _turn_len(0) <= remaining:
+            out_ids.extend(ids[0 : bounds[1]])
+            out_mask.extend(mask[0 : bounds[1]])
+        out_ids.extend(ids[bounds[run_start] : bounds[t0]])
+        out_mask.extend(mask[bounds[run_start] : bounds[t0]])
+        return out_ids, out_mask
 
-    def _build(core_start: int, core_end: int, context_budget: int) -> tuple[list[int], list[bool]]:
-        new_ids: list[int] = []
-        new_mask: list[bool] = []
-        for s, e in _context_segments(context_budget):
-            new_ids.extend(ids[s:e])
-            new_mask.extend(mask[s:e])
-        new_ids.extend(ids[core_start:core_end])
-        new_mask.extend(mask[core_start:core_end])
-        return new_ids, new_mask
+    def _windowed_single_turn() -> Optional[tuple[list[int], list[bool]]]:
+        """Truncate the single supervised turn t0 as full header + trailing
+        content window, with the immediate predecessor (whole or truncated)
+        reserved ahead of it. Returns None when even that cannot fit (caller
+        must then skip the record rather than emit a userless [assistant])."""
+        if header_len >= chunk_len:
+            return None
+        if t0 == 0:
+            pred_ids: list[int] = []
+            pred_mask: list[bool] = []
+        else:
+            assistant_min = header_len + 1  # header + >=1 supervised token
+            pred_budget = chunk_len - assistant_min
+            if pred_budget <= 0:
+                return None
+            pred = _predecessor_tokens(pred_budget)
+            if pred is None:
+                return None
+            pred_ids, pred_mask = pred
+        keep_tail = chunk_len - header_len - len(pred_ids)
+        if keep_tail < 1:
+            return None
+        turn_end = bounds[t0 + 1]
+        end = min(turn_end, max(last_sup + 1, seg_start + header_len + keep_tail))
+        start = max(seg_start + header_len, end - keep_tail)
+        out_ids = pred_ids + list(ids[seg_start:first_sup]) + list(ids[start:end])
+        out_mask = pred_mask + list(mask[seg_start:first_sup]) + list(mask[start:end])
+        return out_ids, out_mask
 
+    # Candidate core: the whole supervised suffix when it fits, otherwise the
+    # maximal run of whole turns from t0. The core is then shrunk from the end
+    # (dropping whole turns) until the immediate predecessor can be represented
+    # ahead of it — a userless [assistant] core is never emitted (P1-5).
+    core_end: Optional[int] = None
     if suffix_len <= chunk_len:
-        # The whole supervised suffix fits: prepend contiguous backward context.
-        new_ids, new_mask = _build(seg_start, len(ids), chunk_len - suffix_len)
+        core_end = len(ids)
     else:
-        # Suffix too long: keep whole turns from t0 while they fit ...
         acc = 0
         k = t0
         while k < len(bounds) - 1 and acc + _turn_len(k) <= chunk_len:
             acc += _turn_len(k)
             k += 1
         if k > t0:
-            new_ids, new_mask = _build(bounds[t0], bounds[k], chunk_len - acc)
-        elif header_len < chunk_len:
-            # Single oversized supervised turn: truncate it cleanly (full header
-            # plus a trailing window of its own content ending at the last
-            # supervised token). Only the IMMEDIATE predecessor turn may
-            # accompany it, and only when it fits alongside the truncated turn.
-            keep_tail = chunk_len - header_len
-            turn_end = bounds[t0 + 1]
-            end = min(turn_end, max(last_sup + 1, seg_start + header_len + keep_tail))
-            start = max(seg_start + header_len, end - keep_tail)
-            core_ids = list(ids[seg_start:first_sup]) + list(ids[start:end])
-            core_mask = list(mask[seg_start:first_sup]) + list(mask[start:end])
-            new_ids, new_mask = [], []
-            if t0 > 0 and _turn_len(t0 - 1) <= chunk_len - len(core_ids):
-                new_ids.extend(ids[bounds[t0 - 1]:bounds[t0]])
-                new_mask.extend(mask[bounds[t0 - 1]:bounds[t0]])
-            new_ids.extend(core_ids)
-            new_mask.extend(core_mask)
+            core_end = bounds[k]
+
+    if core_end is not None:
+        while True:
+            core_len = core_end - seg_start
+            ctx = _context_tokens(chunk_len - core_len)
+            if ctx is not None:
+                new_ids = ctx[0] + list(ids[seg_start:core_end])
+                new_mask = ctx[1] + list(mask[seg_start:core_end])
+                break
+            # No room for the immediate predecessor: drop the core's last whole
+            # turn and retry; skip the record when the core cannot shrink further
+            # without losing every supervised token.
+            shrink_to: Optional[int] = None
+            for i in range(len(bounds) - 1):
+                if bounds[i] <= core_end - 1 < bounds[i + 1]:
+                    if bounds[i] > seg_start:
+                        shrink_to = bounds[i]
+                    break
+            if shrink_to is not None and any(mask[seg_start:shrink_to]):
+                core_end = shrink_to
+                continue
+            # Single-turn core that cannot shrink by whole turns: window-truncate
+            # it with the predecessor reserved; skip when even that is impossible.
+            if core_end == bounds[t0 + 1]:
+                win = _windowed_single_turn()
+                if win is not None:
+                    new_ids, new_mask = win
+                    break
+            return [], []
+    else:
+        # Not even one whole turn from t0 fits: window-truncate the single
+        # supervised turn (predecessor reserved), or skip when impossible.
+        if header_len < chunk_len:
+            win = _windowed_single_turn()
+            if win is None:
+                return [], []
+            new_ids, new_mask = win
         else:
             # Pathological header (>= chunk_len): last-resort window ending at
             # the last supervised token, with no context prefix.
@@ -332,11 +456,13 @@ def _truncate_sft_conversation(
 
 
 def pack_sft_sequences(
-    examples: Iterable[tuple[list[int], list[bool]]],
+    examples: Iterable[tuple],
     seq_len: int,
     separator_id: int = QWEN_EOT_TOKEN_ID,
     pad_id: Optional[int] = None,
     im_start_id: int = QWEN_IM_START_TOKEN_ID,
+    im_end_id: Optional[int] = None,
+    newline_ids: Optional[list[int]] = None,
 ) -> Iterator[tuple[torch.Tensor, torch.Tensor]]:
     """Pack variable-length (token_ids, loss_mask) conversations on whole-conversation boundaries.
 
@@ -374,7 +500,11 @@ def pack_sft_sequences(
         return None
 
     skipped_since_yield = 0
-    for ids, mask in examples:
+    for ex in examples:
+        ids, mask = ex[0], ex[1]
+        # Optional third element: role of the conversation's first turn (used to
+        # pin a system turn 0 across a context gap, P1-5).
+        first_role = ex[2] if len(ex) > 2 else None
         if not ids:
             continue
         if len(ids) != len(mask):
@@ -383,7 +513,10 @@ def pack_sft_sequences(
         # Truncate overly long conversations on turn boundaries (P1-9): the
         # assistant header is never dropped and no kept segment starts mid-turn.
         if len(ids) > chunk_len:
-            ids, mask = _truncate_sft_conversation(ids, mask, chunk_len, im_start_id)
+            ids, mask = _truncate_sft_conversation(
+                ids, mask, chunk_len, im_start_id,
+                im_end_id=im_end_id, newline_ids=newline_ids, first_turn_role=first_role,
+            )
 
         # Ensure index 0 is never supervised regardless of packing position.
         if mask and mask[0]:
@@ -430,11 +563,13 @@ def pack_sft_sequences(
 
 
 def iter_padded_sft_sequences(
-    examples: Iterable[tuple[list[int], list[bool]]],
+    examples: Iterable[tuple],
     seq_len: int,
     pad_id: int = QWEN_EOT_TOKEN_ID,
     im_start_id: int = QWEN_IM_START_TOKEN_ID,
     real_lens: Optional[list] = None,
+    im_end_id: Optional[int] = None,
+    newline_ids: Optional[list[int]] = None,
 ) -> Iterator[tuple[torch.Tensor, torch.Tensor]]:
     """Yield ONE right-padded block per conversation (no cross-document packing).
 
@@ -451,13 +586,18 @@ def iter_padded_sft_sequences(
     chunk_len = seq_len + 1
     fill_id = int(pad_id)
     skipped_since_yield = 0
-    for ids, mask in examples:
+    for ex in examples:
+        ids, mask = ex[0], ex[1]
+        first_role = ex[2] if len(ex) > 2 else None
         if not ids:
             continue
         if len(ids) != len(mask):
             raise ValueError(f"Mismatched lengths: ids={len(ids)} vs mask={len(mask)}")
         if len(ids) > chunk_len:
-            ids, mask = _truncate_sft_conversation(ids, mask, chunk_len, im_start_id)
+            ids, mask = _truncate_sft_conversation(
+                ids, mask, chunk_len, im_start_id,
+                im_end_id=im_end_id, newline_ids=newline_ids, first_turn_role=first_role,
+            )
         # Ensure index 0 is never supervised regardless of position.
         if mask and mask[0]:
             mask = list(mask)
@@ -472,7 +612,9 @@ def iter_padded_sft_sequences(
                 )
             continue
         skipped_since_yield = 0
-        real_len = len(ids)
+        # P1-6: real TRAINING-pair tokens = len(ids) - 1 (x = ids[:-1], y = ids[1:]),
+        # capped at seq_len so the measured real/padded ratio can never exceed 1.0.
+        real_len = min(seq_len, max(0, len(ids) - 1))
         if len(ids) < chunk_len:
             pad_n = chunk_len - len(ids)
             ids = list(ids) + [fill_id] * pad_n
@@ -654,7 +796,7 @@ class PackedSFTStream:
             self._start_prefetch()
 
     def _reset_iter(self) -> None:
-        def _encoded_iter() -> Iterator[tuple[list[int], list[bool]]]:
+        def _encoded_iter() -> Iterator[tuple]:
             for rec in iter_sft_records(
                 jsonl_path=self.jsonl_path,
                 hf_dataset=self.hf_dataset,
@@ -673,7 +815,20 @@ class PackedSFTStream:
                 )
                 if not ids:
                     continue
-                yield ids, mask
+                # P1-5: thread the first turn's role so truncation can pin a
+                # system turn 0 across a context gap (and never a non-system one).
+                first_role = None
+                if isinstance(rec, dict):
+                    is_raw = (
+                        ("raw_prompt" in rec and "raw_completion" in rec)
+                        or "raw_text" in rec
+                        or ("text" in rec and "messages" not in rec and "conversations" not in rec)
+                    )
+                    if not is_raw:
+                        msgs = normalize_messages(rec)
+                        if msgs:
+                            first_role = str(msgs[0].get("role", "")).strip().lower()
+                yield ids, mask, first_role
 
         if self.pack:
             self._pack_iter = pack_sft_sequences(
@@ -682,6 +837,8 @@ class PackedSFTStream:
                 separator_id=self.pad_id,
                 pad_id=self.pad_id,
                 im_start_id=self._im_start_id,
+                im_end_id=self._im_end_id,
+                newline_ids=self._newline_ids,
             )
         else:
             self._real_lens = []
@@ -691,6 +848,8 @@ class PackedSFTStream:
                 pad_id=self.pad_id,
                 im_start_id=self._im_start_id,
                 real_lens=self._real_lens,
+                im_end_id=self._im_end_id,
+                newline_ids=self._newline_ids,
             )
 
     def _next_packed_item_unlocked(self) -> tuple[torch.Tensor, torch.Tensor]:
@@ -706,7 +865,7 @@ class PackedSFTStream:
         if not self.pack:
             # P1-4: consume the real (non-pad) length the generator recorded for
             # this exact item (producer/consumer are balanced under the lock).
-            real = self._real_lens.pop(0) if self._real_lens else self.seq_len + 1
+            real = self._real_lens.pop(0) if self._real_lens else self.seq_len
             self.real_tokens_yielded += int(real)
         return item
 
@@ -833,6 +992,10 @@ class PackedSFTStream:
                 self.seed = int(state["seed"])
             self.epoch = 0
             self.batches_yielded = 0
+            # P2-8: reset the real-token counter BEFORE fast-forwarding so legacy
+            # states (no real_tokens_yielded key) and reused streams never carry
+            # stale counts into the re-counted skip-ahead.
+            self.real_tokens_yielded = 0
             self._reset_iter()
             # Advance packed iterator directly without allocating stacked/pinned batch tensors.
             for _ in range(target_batches):
@@ -1622,11 +1785,31 @@ def train_sft(
 
     tokens_per_step = args.batch_size * args.grad_accum * args.seq_len
     pack_mode = bool(getattr(args, "pack", False))
+
+    def _consumed_real_tokens() -> int:
+        """REAL (non-pad) tokens CONSUMED so far, read from the prefetcher's
+        consumed-cursor snapshot (P0-2 round 4).
+
+        NEVER read `stream.real_tokens_yielded` directly here: with
+        prefetch_batches > 0 the producer thread runs ahead of the consumer,
+        so the live counter counts tokens that have not been trained on yet
+        (a probe delta of 0 then collapses budget_tokens_per_step to 1 and
+        total_steps explodes to max_tokens). `prefetcher.state_dict()` returns
+        the state snapshot of the last batch actually returned by next_batch(),
+        which is exact and race-free on both the CPU and CUDA paths.
+        """
+        st = prefetcher.state_dict()
+        if isinstance(st, dict):
+            v = st.get("real_tokens_yielded", 0)
+            if isinstance(v, (int, float)) and not isinstance(v, bool):
+                return int(v)
+        return 0
+
     # P1-4: real-token accounting base (resume offset) for no-pack mode. Capture
     # BEFORE the probe pulls below so the probed batches count toward step 1.
-    real_counter_start = stream.real_tokens_yielded
+    real_counter_start = _consumed_real_tokens()
     real_base = (tokens_seen - real_counter_start) if not pack_mode else 0
-    real_at_last_log = stream.real_tokens_yielded
+    real_at_last_log = _consumed_real_tokens()
     # P1-4: with --no-pack, right-padding must not count against --max-tokens.
     # Probe one step of micro-batches up front to measure the real/padded token
     # ratio, size the schedule from REAL tokens, and reuse the probed batches as
@@ -1634,11 +1817,22 @@ def train_sft(
     pre_pulled: list = []
     real_ratio = 1.0
     budget_from_real_tokens = (not pack_mode) and args.max_steps <= 0 and args.max_tokens > 0
-    if budget_from_real_tokens:
-        real_before = stream.real_tokens_yielded
+    # P1-6: a resumed run reuses the persisted total_steps so the LR schedule
+    # does not jump; the probe (which measures the ratio at the resume cursor,
+    # not at the original run start) is then unnecessary.
+    saved_total_steps = None
+    if resume_payload is not None:
+        raw_saved = resume_payload.get("total_steps")
+        if isinstance(raw_saved, (int, float)) and not isinstance(raw_saved, bool):
+            saved_total_steps = int(raw_saved)
+    reuse_saved_total = (
+        saved_total_steps is not None and saved_total_steps > 0 and args.max_steps <= 0
+    )
+    if budget_from_real_tokens and not reuse_saved_total:
+        real_before = _consumed_real_tokens()
         for _ in range(args.grad_accum):
             pre_pulled.append(prefetcher.next_batch())
-        real_probe = stream.real_tokens_yielded - real_before
+        real_probe = _consumed_real_tokens() - real_before
         padded_probe = sum(int(x.numel()) for x, _ in pre_pulled)
         if padded_probe > 0:
             real_ratio = real_probe / float(padded_probe)
@@ -1657,6 +1851,13 @@ def train_sft(
         if args.max_steps > 0
         else max(1, args.max_tokens // budget_tokens_per_step)
     )
+    if reuse_saved_total:
+        total_steps = saved_total_steps
+        print(
+            f"[sft-resume] reusing persisted total_steps={total_steps} "
+            f"(LR schedule continuity)",
+            flush=True,
+        )
     # P1-4: in no-pack budget mode the loop may extend past the scheduled steps
     # (LR clamps at its final value) until the REAL token budget is delivered,
     # capped at 2x the scheduled steps as a runaway guard.
@@ -1687,6 +1888,7 @@ def train_sft(
         for i in range(max(1, loop_max))
     ]
 
+    last_step = start_step  # P1-6: actual last TRAINED step (not total_steps)
     try:
         wsd_decay_shape = str(getattr(args, "wsd_decay_shape", "linear"))
         loop_schedule = str(getattr(args, "loop_schedule", "uniform"))
@@ -1706,6 +1908,7 @@ def train_sft(
                         f"scheduled {total_steps} steps (LR clamped at schedule end)",
                         flush=True,
                     )
+            last_step = step
             lr_mult = get_lr_multiplier(
                 args.lr_schedule,
                 step - 1,
@@ -1823,9 +2026,10 @@ def train_sft(
                 tokens_seen += tokens_per_step
                 tokens_since_log += tokens_per_step
             else:
-                # P1-4: count REAL (non-pad) tokens pulled by the stream.
-                tokens_seen = real_base + stream.real_tokens_yielded
-                tokens_since_log = stream.real_tokens_yielded - real_at_last_log
+                # P1-4/P0-2: count REAL (non-pad) tokens CONSUMED (cursor snapshot,
+                # immune to producer-ahead prefetch races).
+                tokens_seen = real_base + _consumed_real_tokens()
+                tokens_since_log = _consumed_real_tokens() - real_at_last_log
 
             if (
                 step % args.log_every == 0
@@ -1861,7 +2065,7 @@ def train_sft(
                 t_log = time.perf_counter()
                 tokens_since_log = 0
                 if not pack_mode:
-                    real_at_last_log = stream.real_tokens_yielded
+                    real_at_last_log = _consumed_real_tokens()
 
             if args.save_every > 0 and step % args.save_every == 0:
                 step_ckpt = out_dir / f"ckpt_step_{step}.pt"
@@ -1879,6 +2083,7 @@ def train_sft(
                     scaler=scaler,
                     extra_meta={
                         "loop_range": {"min": loop_min, "max": loop_max},
+                        "total_steps": total_steps,  # P1-6: LR continuity on resume
                         **({"stage": args.stage_tag} if getattr(args, "stage_tag", "") else {}),
                         **({"init_from": init_from_meta} if init_from_meta else {}),
                     },
@@ -1892,13 +2097,16 @@ def train_sft(
                     rotate_step_checkpoints(out_dir, args.keep_last_ckpts)
 
         final_ckpt = out_dir / "ckpt_final.pt"
-        if total_steps > start_step or not final_ckpt.exists():
+        # P1-6: write the final checkpoint on every clean exit that trained at
+        # least one step (or when it is missing), saving the ACTUAL last trained
+        # step (last_step), never the scheduled total_steps.
+        if last_step > start_step or not final_ckpt.exists():
             save_checkpoint(
                 final_ckpt,
                 model,
                 optimizer,
                 cfg,
-                total_steps,
+                last_step,
                 tokens_seen,
                 None,
                 param_counts,
@@ -1908,6 +2116,7 @@ def train_sft(
                 backup_url=args.backup_url,
                 extra_meta={
                     "loop_range": {"min": loop_min, "max": loop_max},
+                    "total_steps": total_steps,
                     **({"stage": args.stage_tag} if getattr(args, "stage_tag", "") else {}),
                     **({"init_from": init_from_meta} if init_from_meta else {}),
                 },
@@ -1941,7 +2150,8 @@ def train_sft(
 
     result = {
         "final_checkpoint": str(final_ckpt),
-        "steps": total_steps,
+        "steps": last_step,  # P1-6: actual trained steps, not the scheduled total
+        "total_steps": total_steps,
         "tokens_seen": tokens_seen,
         "loss_history": loss_history,
     }

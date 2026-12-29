@@ -673,7 +673,8 @@ def extract_eval_metric(summary: dict[str, Any]) -> tuple[Optional[str], Optiona
         return None, None
     for key in ("mean_acc_norm", "mean_acc"):
         val = summary.get(key)
-        if isinstance(val, (int, float)) and math.isfinite(float(val)):
+        # P2-9: bool is an int subclass — never accept it as a metric.
+        if isinstance(val, (int, float)) and not isinstance(val, bool) and math.isfinite(float(val)):
             return key, float(val)
     runs = summary.get("runs")
     if isinstance(runs, list) and runs:
@@ -682,6 +683,7 @@ def extract_eval_metric(summary: dict[str, Any]) -> tuple[Optional[str], Optiona
             for r in runs
             if isinstance(r, dict)
             and isinstance(r.get("mean_acc"), (int, float))
+            and not isinstance(r.get("mean_acc"), bool)
             and math.isfinite(float(r["mean_acc"]))
         ]
         if vals:
@@ -697,9 +699,9 @@ def extract_loop_accs(summary: dict[str, Any]) -> dict[int, float]:
       - eval_mc.py --loop-ensemble 4,6,8 output: tasks[*].ensemble.per_loop[*]
         (num_loops / acc_norm with acc fallback), averaged over tasks.
     Bool values are rejected (bool is an int subclass). Non-finite accs are
-    skipped, so a NaN/Inf loop result is indistinguishable from a missing one
-    (the eval gate treats both as failures when the baseline has multi-loop
-    results). Returns {} when no multi-loop results are present.
+    KEPT as NaN/Inf entries (P2-9) so the eval gate fails on them cleanly
+    instead of silently dropping the loop. Returns {} when no multi-loop
+    results are present.
     """
     per_loop: dict[int, list[float]] = {}
     if not isinstance(summary, dict):
@@ -709,7 +711,7 @@ def extract_loop_accs(summary: dict[str, Any]) -> dict[int, float]:
         if isinstance(nl, bool) or isinstance(acc, bool):
             return
         if isinstance(nl, (int, float)) and isinstance(acc, (int, float)):
-            if math.isfinite(float(acc)) and math.isfinite(float(nl)) and int(nl) >= 1:
+            if math.isfinite(float(nl)) and int(nl) >= 1:
                 per_loop.setdefault(int(nl), []).append(float(acc))
 
     runs = summary.get("runs")
@@ -809,19 +811,40 @@ def eval_gate_decision(
             "baseline_loops": sorted(base_loops),
             "candidate_loops": sorted(cand_loops),
         }
+        def _finite(loops: dict[int, float], key: int) -> bool:
+            return key in loops and math.isfinite(loops[key])
+
         missing = [
             side
             for side, loops in (("baseline", base_loops), ("candidate", cand_loops))
-            if lo_r not in loops or hi_r not in loops
+            if not _finite(loops, lo_r) or not _finite(loops, hi_r)
         ]
         if missing:
-            # P1-6: missing (or non-finite, filtered by extract_loop_accs) loop
-            # results on either side MUST fail the gate, never silently skip.
+            # P1-6: missing (or non-finite) loop results on either side MUST
+            # fail the gate, never silently skip.
             loop_check["ok"] = False
             loop_check["missing"] = missing
             decision["loop_check"] = loop_check
             decision["promote"] = False
             decision["reason"] = "loop_metric_missing:" + "+".join(missing)
+            return decision
+        # P2-9: any OTHER expected loop that is NaN/Inf also fails the gate
+        # cleanly (extract_loop_accs keeps non-finite entries precisely so they
+        # cannot be dropped silently).
+        nonfinite: list[str] = []
+        for side, loops in (("baseline", base_loops), ("candidate", cand_loops)):
+            for k, v in loops.items():
+                if math.isfinite(v):
+                    continue
+                if side == "baseline" or k in base_loops:
+                    nonfinite.append(side)
+                    break
+        if nonfinite:
+            loop_check["ok"] = False
+            loop_check["nonfinite"] = nonfinite
+            decision["loop_check"] = loop_check
+            decision["promote"] = False
+            decision["reason"] = "loop_metric_nonfinite:" + "+".join(nonfinite)
             return decision
         loop_check.update(
             {
@@ -977,6 +1000,12 @@ def main(argv: Optional[list[str]] = None) -> int:
                     file=sys.stderr,
                 )
                 return 2
+            if not (0 < loop_pair[0] < loop_pair[1]):
+                print(
+                    f"error: --eval-loop-pair must satisfy 0 < LO < HI, got {args.eval_loop_pair!r}",
+                    file=sys.stderr,
+                )
+                return 2
         with open(args.candidate_eval_json, "r", encoding="utf-8") as f:
             cand = json.load(f)
         with open(args.baseline_eval_json, "r", encoding="utf-8") as f:
@@ -988,12 +1017,24 @@ def main(argv: Optional[list[str]] = None) -> int:
         loop_tag = ""
         if "loop_check" in decision:
             lc = decision["loop_check"]
-            loop_tag = (
-                f" loop[r{lc['r_lo']}->{lc['r_hi']}]: "
-                f"cand={lc['candidate_r_lo']:.4f}->{lc['candidate_r_hi']:.4f} "
-                f"base={lc['baseline_r_lo']:.4f}->{lc['baseline_r_hi']:.4f} "
-                f"mono_ok={lc['monotonic_ok']} nonreg_ok={lc['non_regression_ok']}"
-            )
+            r_lo, r_hi = lc.get("r_lo"), lc.get("r_hi")
+            if all(
+                k in lc
+                for k in ("candidate_r_lo", "candidate_r_hi", "baseline_r_lo", "baseline_r_hi")
+            ):
+                loop_tag = (
+                    f" loop[r{r_lo}->{r_hi}]: "
+                    f"cand={lc['candidate_r_lo']:.4f}->{lc['candidate_r_hi']:.4f} "
+                    f"base={lc['baseline_r_lo']:.4f}->{lc['baseline_r_hi']:.4f} "
+                    f"mono_ok={lc.get('monotonic_ok')} nonreg_ok={lc.get('non_regression_ok')}"
+                )
+            else:
+                # P1-3: missing/non-finite loop results must exit cleanly with
+                # REJECT (code 4), never crash with a KeyError.
+                loop_tag = (
+                    f" loop[r{r_lo}->{r_hi}]: INCOMPLETE missing={lc.get('missing')} "
+                    f"nonfinite={lc.get('nonfinite')} ok={lc.get('ok')}"
+                )
         print(
             f"[eval-gate] {'PROMOTE' if decision['promote'] else 'REJECT'}: "
             f"{decision['reason']} "
