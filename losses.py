@@ -1148,8 +1148,10 @@ def _kd_chunk_loss(
         raise ValueError(f"temperature must be > 0, got {temperature}")
     if not (0.0 <= alpha <= 1.0):
         raise ValueError(f"alpha must be in [0, 1], got {alpha}")
-    if kl_mode not in ("forward", "skew"):
-        raise ValueError(f"Unknown kl_mode {kl_mode!r}. Expected 'forward' or 'skew'.")
+    if kl_mode not in ("forward", "skew", "reverse", "jsd"):
+        raise ValueError(
+            f"Unknown kl_mode {kl_mode!r}. Expected 'forward', 'skew', 'reverse', or 'jsd'."
+        )
     if not (0.0 <= skew_alpha < 1.0):
         raise ValueError(f"skew_alpha must be in [0, 1), got {skew_alpha}")
 
@@ -1225,7 +1227,7 @@ class _ChunkedTopKKDFunction(torch.autograd.Function):
     """Exact analytic chunked top-K KL + CE loss with O(chunk_size * V) transient memory.
 
     Supports exact residual tail bucket (`tail_bucket=True` at T=1.0 or with `teacher_logZ`),
-    forward KL and DistiLLM skew-KL (`kl_mode="forward"|"skew"`), optional `targets` and `kl_mask`.
+    forward/skew/reverse KL and JSD (`kl_mode="forward"|"skew"|"reverse"|"jsd"`), optional `targets` and `kl_mask`.
     """
 
     @staticmethod
@@ -1593,7 +1595,7 @@ def chunked_topk_kd_loss(
         teacher_logZ: Optional teacher full-vocab logsumexp(z_T / T) of shape (...).
             Must be computed at the SAME temperature as `temperature`; a logZ stored
             at a different temperature violates normalization (sum_v exp(lp_v/T - logZ) != 1).
-        kl_mode: `"forward"` (standard forward KL) or `"skew"` (DistiLLM alpha-skew KL).
+        kl_mode: `"forward"`, `"skew"` (DistiLLM alpha-skew KL), `"reverse"` (reverse KL), or `"jsd"` (Jensen-Shannon divergence).
         skew_alpha: Mixture weight lambda in [0, 1) when `kl_mode="skew"`. DistiLLM
             (arXiv:2402.03898 sec 3.1) defines alpha-SKL(p, q) = D_KL(p || alpha*p +
             (1-alpha)*q) with p = teacher, so lambda is the paper's alpha and the
@@ -1623,8 +1625,10 @@ def chunked_topk_kd_loss(
         raise ValueError(f"temperature must be > 0, got {temperature}")
     if not (0.0 <= alpha <= 1.0):
         raise ValueError(f"alpha must be in [0, 1], got {alpha}")
-    if kl_mode not in ("forward", "skew"):
-        raise ValueError(f"Unknown kl_mode {kl_mode!r}. Expected 'forward' or 'skew'.")
+    if kl_mode not in ("forward", "skew", "reverse", "jsd"):
+        raise ValueError(
+            f"Unknown kl_mode {kl_mode!r}. Expected 'forward', 'skew', 'reverse', or 'jsd'."
+        )
     if not (0.0 <= skew_alpha < 1.0):
         raise ValueError(f"skew_alpha must be in [0, 1), got {skew_alpha}")
     mode = backend.lower()
@@ -1939,8 +1943,10 @@ def chunked_topk_kd_loss_multi(
         raise ValueError(f"temperature must be > 0, got {temperature}")
     if not (0.0 <= alpha <= 1.0):
         raise ValueError(f"alpha must be in [0, 1], got {alpha}")
-    if kl_mode not in ("forward", "skew"):
-        raise ValueError(f"Unknown kl_mode {kl_mode!r}. Expected 'forward' or 'skew'.")
+    if kl_mode not in ("forward", "skew", "reverse", "jsd"):
+        raise ValueError(
+            f"Unknown kl_mode {kl_mode!r}. Expected 'forward', 'skew', 'reverse', or 'jsd'."
+        )
     if not (0.0 <= skew_alpha < 1.0):
         raise ValueError(f"skew_alpha must be in [0, 1), got {skew_alpha}")
     mode = backend.lower()

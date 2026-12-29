@@ -181,7 +181,7 @@ done
 # Resolve variant-aware defaults AFTER CLI arg parsing so --variant takes effect.
 IS_100M_VARIANT=0
 case "$VARIANT" in
-  looped_engram_100m_v2b|looped_engram_100m_v2c)
+  looped_engram_100m_v2b|looped_engram_100m_v2c|looped_engram_100m_v4)
     IS_100M_VARIANT=1
     ;;
 esac

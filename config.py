@@ -93,6 +93,8 @@ class ModelConfig:
     loop_mup_r_ref: int = 0  # Fixed R_ref Loop-muP residual scaling 1/(R_ref*sqrt(2K)) (arXiv:2606.18524)
     engram_version: int = 2  # 2=EngramV1/V2, 4=EngramTableV4 + multi-site EngramPLESite (arXiv:2612.13575)
     engram_loop_depth_decay: float = 0.35  # exp(-decay * r) loop-depth decay for EngramPLESite
+    engram_pre_coda_loop_decay: Optional[float] = None  # None => inherit engram_loop_depth_decay; 0.0 => full memory at deep exits
+    conformal_decay_floor: float = 0.0  # >=0 lower bound on ConformalG2 exp(-rate*r) decay (0.0 => exact legacy decay)
     engram_freq_mask_tau: int = 8  # Forking (arXiv:2610.00394) replay masking threshold on engram_hash
     fp8_ce: bool = False  # Pass 3: opt-in FP8 tensor-core Triton CE path (e4m3 fwd, e5m2 bwd tiles)
 
@@ -179,6 +181,17 @@ class ModelConfig:
             raise ValueError(f"r_min_sup must be non-negative, got {self.r_min_sup}")
         if self.engram_version not in (1, 2, 4):
             raise ValueError(f"engram_version must be 1, 2, or 4, got {self.engram_version}")
+        if self.engram_pre_coda_loop_decay is not None:
+            self.engram_pre_coda_loop_decay = float(self.engram_pre_coda_loop_decay)
+            if not math.isfinite(self.engram_pre_coda_loop_decay) or self.engram_pre_coda_loop_decay < 0.0:
+                raise ValueError(
+                    f"engram_pre_coda_loop_decay must be finite and >= 0, got {self.engram_pre_coda_loop_decay}"
+                )
+        self.conformal_decay_floor = float(self.conformal_decay_floor)
+        if not math.isfinite(self.conformal_decay_floor) or not (0.0 <= self.conformal_decay_floor <= 1.0):
+            raise ValueError(
+                f"conformal_decay_floor must be finite and in [0, 1], got {self.conformal_decay_floor}"
+            )
 
     @property
     def head_dim(self) -> int:
