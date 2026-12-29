@@ -878,6 +878,15 @@ def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
     )
     p.add_argument("--alpha", type=float, default=0.7, help="Weight on KL loss; (1-alpha) on CE")
     p.add_argument(
+        "--z-loss-weight",
+        type=float,
+        default=None,
+        help="Logit z-loss coefficient on the UNSCALED (T=1) student logits: adds "
+        "z_w * mean_over_valid(logsumexp(z)^2) to the KD total at full weight (not "
+        "blended by alpha). Default: the model config's z_loss_weight (1e-4 for the "
+        "v2+ presets, so Stage 2 keeps Stage 1's logit bound); set 0.0 to disable.",
+    )
+    p.add_argument(
         "--alpha-end",
         type=float,
         default=-1.0,
@@ -1501,6 +1510,15 @@ def train_kd(
             cfg, load_canon_from_tokenizer=(not args.synthetic and tokenizer is None)
         )
 
+    # z-loss: CLI override wins; otherwise inherit the model config's z_loss_weight
+    # (1e-4 for the v2+ presets) so Stage 2 KD keeps Stage 1's logit bound unless
+    # explicitly disabled with --z-loss-weight 0.0.
+    z_loss_weight = (
+        float(args.z_loss_weight)
+        if args.z_loss_weight is not None
+        else float(getattr(cfg, "z_loss_weight", 0.0) or 0.0)
+    )
+
     ckpt_mode = args.grad_checkpoint_mode
     if args.grad_checkpoint and ckpt_mode == "none":
         ckpt_mode = "full"
@@ -2019,6 +2037,7 @@ def train_kd(
     accum_loss = torch.zeros((), dtype=torch.float32, device=device)
     accum_kl = torch.zeros((), dtype=torch.float32, device=device)
     accum_ce = torch.zeros((), dtype=torch.float32, device=device)
+    accum_z = torch.zeros((), dtype=torch.float32, device=device)
     inv_grad_accum = 1.0 / float(args.grad_accum)
     skipped_steps = 0
 
@@ -2198,6 +2217,7 @@ def train_kd(
                     step_total_scaled = None
                     step_kl = torch.zeros((), dtype=torch.float32, device=device)
                     step_ce = torch.zeros((), dtype=torch.float32, device=device)
+                    step_z = torch.zeros((), dtype=torch.float32, device=device)
                     final_ce_for_margin: Optional[torch.Tensor] = None
                     # Skip exits whose weight is exactly 0 (e.g. r_min_sup>0 zeroes the
                     # first r_min_sup exit weights): their loss contributes nothing and
@@ -2237,15 +2257,21 @@ def train_kd(
                             quad_embs=q_stack,
                             weight_h2=student_quad_w2,
                             c_det=student_quad_c,
+                            z_loss_weight=z_loss_weight,
                         )
                         for pos, idx_e in enumerate(active_exits):
                             w_r = weights[idx_e]
                             tot_r, kl_r, ce_r = tot_all[pos], kl_all[pos], ce_all[pos]
+                            # z-loss rides in tot_r at full weight; recover it exactly
+                            # (tot = alpha*kl + (1-alpha)*ce + z by construction) so the
+                            # token-weighted branch below does not silently drop it.
+                            z_r = tot_r - (step_alpha * kl_r + (1.0 - step_alpha) * ce_r)
                             if idx_e == len(exits_to_use) - 1:
                                 final_ce_for_margin = ce_r
                             if use_token_weighted_accum and offline_logits_mode:
                                 exit_scaled = w_r * (
                                     step_alpha * kl_r * mb_kl_w + (1.0 - step_alpha) * ce_r * mb_ce_w
+                                    + z_r * mb_ce_w
                                 )
                             else:
                                 exit_scaled = (w_r * tot_r) * mb_ce_w
@@ -2256,6 +2282,7 @@ def train_kd(
                             )
                             step_kl.add_(kl_r.detach().float(), alpha=w_r)
                             step_ce.add_(ce_r.detach().float(), alpha=w_r)
+                            step_z.add_(z_r.detach().float(), alpha=w_r)
                     else:
                         for idx_e in active_exits:
                             h_emb_r = exits_to_use[idx_e]
@@ -2280,12 +2307,18 @@ def train_kd(
                                 quad_emb=q_emb_r,
                                 weight_h2=student_quad_w2,
                                 c_det=student_quad_c,
+                                z_loss_weight=z_loss_weight,
                             )
+                            # z-loss rides in tot_r at full weight; recover it exactly
+                            # (tot = alpha*kl + (1-alpha)*ce + z by construction) so the
+                            # token-weighted branch below does not silently drop it.
+                            z_r = tot_r - (step_alpha * kl_r + (1.0 - step_alpha) * ce_r)
                             if idx_e == len(exits_to_use) - 1:
                                 final_ce_for_margin = ce_r
                             if use_token_weighted_accum and offline_logits_mode:
                                 exit_scaled = w_r * (
                                     step_alpha * kl_r * mb_kl_w + (1.0 - step_alpha) * ce_r * mb_ce_w
+                                    + z_r * mb_ce_w
                                 )
                             else:
                                 exit_scaled = (w_r * tot_r) * mb_ce_w
@@ -2296,6 +2329,7 @@ def train_kd(
                             )
                             step_kl.add_(kl_r.detach().float(), alpha=w_r)
                             step_ce.add_(ce_r.detach().float(), alpha=w_r)
+                            step_z.add_(z_r.detach().float(), alpha=w_r)
 
                     assert step_total_scaled is not None
 
@@ -2375,6 +2409,7 @@ def train_kd(
                 accum_loss.add_(loss_scaled.detach().float())
                 accum_kl.add_(step_kl * mb_kl_w)
                 accum_ce.add_(step_ce * mb_ce_w)
+                accum_z.add_(step_z * mb_ce_w)
 
             grad_norm_t: Optional[torch.Tensor] = None
             if args.grad_clip > 0:
@@ -2394,7 +2429,7 @@ def train_kd(
                 or step == start_step + 1
                 or step == total_steps
             )
-            cached_log_vals: Optional[tuple[float, float, float]] = None
+            cached_log_vals: Optional[tuple[float, float, float, float]] = None
             scaler_scale_decreased = False
             if scaler.is_enabled():
                 # Gate P1-4: detect GradScaler-skipped steps via the scale
@@ -2409,10 +2444,10 @@ def train_kd(
                 if grad_norm_t is not None:
                     if is_log_step:
                         # Fuse grad_norm finiteness check and loss readout into a single D2H sync.
-                        l_v, kl_v, ce_v, gn_v = torch.stack(
-                            (accum_loss, accum_kl, accum_ce, grad_norm_t.detach().float())
+                        l_v, kl_v, ce_v, z_v, gn_v = torch.stack(
+                            (accum_loss, accum_kl, accum_ce, accum_z, grad_norm_t.detach().float())
                         ).tolist()
-                        cached_log_vals = (float(l_v), float(kl_v), float(ce_v))
+                        cached_log_vals = (float(l_v), float(kl_v), float(ce_v), float(z_v))
                         is_finite_grad = math.isfinite(float(gn_v))
                     else:
                         is_finite_grad = bool(torch.isfinite(grad_norm_t).item())
@@ -2450,9 +2485,11 @@ def train_kd(
 
             if is_log_step:
                 if cached_log_vals is not None:
-                    loss_val, kl_val, ce_val = cached_log_vals
+                    loss_val, kl_val, ce_val, z_val = cached_log_vals
                 else:
-                    loss_val, kl_val, ce_val = torch.stack((accum_loss, accum_kl, accum_ce)).tolist()
+                    loss_val, kl_val, ce_val, z_val = torch.stack(
+                        (accum_loss, accum_kl, accum_ce, accum_z)
+                    ).tolist()
                 loss_history.append(float(loss_val))
                 dt = max(1e-6, time.perf_counter() - t_log)
                 tok_s = tokens_since_log / dt
@@ -2463,6 +2500,8 @@ def train_kd(
                     "kd_loss": round(float(loss_val), 4),
                     "kl_loss": round(float(kl_val), 4),
                     "ce_loss": round(float(ce_val), 4),
+                    "z_loss": round(float(z_val), 6),
+                    "z_loss_weight": z_loss_weight,
                     "num_loops": step_num_loops if step_num_loops is not None else 1,
                     "lr": cur_lr,
                     "tok_s": round(tok_s, 1),
@@ -2472,7 +2511,7 @@ def train_kd(
                     rec["step_skipped"] = True
                 print(
                     f"[kd] step {step:6d}/{total_steps} | tok {tokens_seen:11,d} | "
-                    f"loss {loss_val:.4f} (kl {kl_val:.4f}, ce {ce_val:.4f}) | "
+                    f"loss {loss_val:.4f} (kl {kl_val:.4f}, ce {ce_val:.4f}, z {z_val:.6f}) | "
                     f"lr {cur_lr:.2e} | {tok_s:,.0f} tok/s",
                     flush=True,
                 )

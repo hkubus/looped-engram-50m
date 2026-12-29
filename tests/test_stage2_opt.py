@@ -183,7 +183,7 @@ def test_analytic_chunked_topk_kd_loss_matches_reference(
     # Reference path via _kd_chunk_loss over full N
     x2 = x_base.clone().requires_grad_(True)
     w2 = w_base.clone().requires_grad_(True)
-    kl_sum, ce_sum = _kd_chunk_loss(
+    kl_sum, ce_sum, _ = _kd_chunk_loss(
         x2.reshape(-1, D),
         w2,
         t_idx.reshape(-1, K),

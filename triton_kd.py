@@ -375,6 +375,7 @@ if HAS_TRITON:
         NEED_CE: tl.constexpr,
         HAS_BIAS: tl.constexpr,
         HAS_QUAD: tl.constexpr,
+        HAS_ZLOSS: tl.constexpr,
     ):
         LOG2E: tl.constexpr = 1.4426950408889634
         LN2: tl.constexpr = 0.6931471805599453
@@ -511,7 +512,7 @@ if HAS_TRITON:
                 l_t = l_t * alpha_t + tl.sum(p_t, axis=1)
                 m_t = m_new_t
 
-                if NEED_CE:
+                if NEED_CE or HAS_ZLOSS:
                     logits_12 = logits * LOG2E
                     m_blk_1 = tl.max(logits_12, axis=1)
                     m_new_1 = tl.maximum(m_1, m_blk_1)
@@ -525,8 +526,13 @@ if HAS_TRITON:
         lse2_t = m_t + tl.log2(l_t)
         tl.store(LSE2_T_ptr + n_offs, lse2_t, mask=n_mask)
 
-        if NEED_CE:
+        if NEED_CE or HAS_ZLOSS:
+            # T=1 (un-temperature-scaled) base-2 lse. Needed by the CE loss and by
+            # the z-loss term z_w * logsumexp(z)^2, which must use the UNSCALED
+            # logits z (NOT z / T).
             lse2_1 = lse2_t if IS_TEMP_ONE else (m_1 + tl.log2(l_1))
+
+        if NEED_CE:
             t_tile = tl.load(T_ptr + n_offs, mask=n_mask, other=ignore_index)
             valid = n_mask & (t_tile != ignore_index) & (t_tile >= 0) & (t_tile < V)
             safe_t = tl.where(valid, t_tile, 0).to(tl.int64)
@@ -553,6 +559,10 @@ if HAS_TRITON:
             if not IS_TEMP_ONE:
                 lse2_1_store = tl.where(valid, lse2_1, float("inf"))
                 tl.store(LSE2_1_ptr + n_offs, lse2_1_store, mask=n_mask)
+        elif HAS_ZLOSS and not IS_TEMP_ONE:
+            # No CE term: store the raw finite T=1 lse; the host applies the
+            # z-valid mask (kl_mask or all-ones) when reading it back.
+            tl.store(LSE2_1_ptr + n_offs, lse2_1, mask=n_mask)
 
     @triton.jit
     def _gather_topk_logits_kernel(
@@ -786,6 +796,7 @@ if HAS_TRITON:
         LSE2_1_ptr,
         REL_A_KL_ptr,
         REL_A_CE_ptr,
+        REL_Z_ptr,
         MAX_S_ptr,
         DX_ptr,
         DQ_ptr,
@@ -818,6 +829,7 @@ if HAS_TRITON:
         NEED_CE: tl.constexpr,
         HAS_BIAS: tl.constexpr,
         HAS_QUAD: tl.constexpr,
+        HAS_ZLOSS: tl.constexpr,
         NEEDS_DQ: tl.constexpr,
     ):
         LOG2E: tl.constexpr = 1.4426950408889634
@@ -874,8 +886,10 @@ if HAS_TRITON:
         rel_a_kl = tl.load(REL_A_KL_ptr + n_offs, mask=n_mask, other=0.0)
         if NEED_CE:
             rel_a_ce = tl.load(REL_A_CE_ptr + n_offs, mask=n_mask, other=0.0)
-            if not IS_TEMP_ONE:
-                lse2_1 = tl.load(LSE2_1_ptr + n_offs, mask=n_mask, other=float("inf"))
+        if HAS_ZLOSS:
+            rel_z = tl.load(REL_Z_ptr + n_offs, mask=n_mask, other=0.0)
+        if (NEED_CE or HAS_ZLOSS) and not IS_TEMP_ONE:
+            lse2_1 = tl.load(LSE2_1_ptr + n_offs, mask=n_mask, other=float("inf"))
 
         dx_acc = tl.zeros([BLOCK_N, D_PAD], dtype=tl.float32)
 
@@ -948,12 +962,19 @@ if HAS_TRITON:
                     coeff = (rel_a_kl + rel_a_ce)[:, None] * p_t
                 else:
                     coeff = rel_a_kl[:, None] * p_t
+                if HAS_ZLOSS:
+                    # z-loss grad 2*z_w*lse(z)*softmax(z) folds into the T=1
+                    # softmax weight (at T==1 p_t IS the T=1 softmax).
+                    coeff = coeff + rel_z[:, None] * p_t
             else:
                 p_t = tl.exp2(logits * inv_t_log2e - lse2_t[:, None])
                 coeff = rel_a_kl[:, None] * p_t
-                if NEED_CE:
+                if NEED_CE or HAS_ZLOSS:
                     p_1 = tl.exp2(logits * LOG2E - lse2_1[:, None])
-                    coeff = coeff + rel_a_ce[:, None] * p_1
+                    if NEED_CE:
+                        coeff = coeff + rel_a_ce[:, None] * p_1
+                    if HAS_ZLOSS:
+                        coeff = coeff + rel_z[:, None] * p_1
 
             if PROB_SCALE != 1.0:
                 coeff_cast = (coeff * PROB_SCALE).to(x_tile.dtype)
@@ -1019,6 +1040,7 @@ if HAS_TRITON:
         LSE2_1_ptr,
         REL_A_KL_ptr,
         REL_A_CE_ptr,
+        REL_Z_ptr,
         MAX_S_ptr,
         DW_ptr,
         DB_ptr,
@@ -1050,6 +1072,7 @@ if HAS_TRITON:
         NEED_CE: tl.constexpr,
         HAS_BIAS: tl.constexpr,
         HAS_QUAD: tl.constexpr,
+        HAS_ZLOSS: tl.constexpr,
         NEEDS_DW: tl.constexpr,
         NEEDS_DB: tl.constexpr,
         FUSE_DW2: tl.constexpr,
@@ -1119,8 +1142,10 @@ if HAS_TRITON:
                 rel_a_kl = tl.load(REL_A_KL_ptr + n_offs, eviction_policy="evict_last")
                 if NEED_CE:
                     rel_a_ce = tl.load(REL_A_CE_ptr + n_offs, eviction_policy="evict_last")
-                    if not IS_TEMP_ONE:
-                        lse2_1 = tl.load(LSE2_1_ptr + n_offs, eviction_policy="evict_last")
+                if HAS_ZLOSS:
+                    rel_z = tl.load(REL_Z_ptr + n_offs, eviction_policy="evict_last")
+                if (NEED_CE or HAS_ZLOSS) and not IS_TEMP_ONE:
+                    lse2_1 = tl.load(LSE2_1_ptr + n_offs, eviction_policy="evict_last")
                 x_tile = tl.load(x_ptrs, eviction_policy="evict_last")
                 if HAS_QUAD:
                     q_tile = tl.load(q_ptrs, eviction_policy="evict_last")
@@ -1136,13 +1161,17 @@ if HAS_TRITON:
                     rel_a_ce = tl.load(
                         REL_A_CE_ptr + n_offs, mask=n_mask, other=0.0, eviction_policy="evict_last"
                     )
-                    if not IS_TEMP_ONE:
-                        lse2_1 = tl.load(
-                            LSE2_1_ptr + n_offs,
-                            mask=n_mask,
-                            other=float("inf"),
-                            eviction_policy="evict_last",
-                        )
+                if HAS_ZLOSS:
+                    rel_z = tl.load(
+                        REL_Z_ptr + n_offs, mask=n_mask, other=0.0, eviction_policy="evict_last"
+                    )
+                if (NEED_CE or HAS_ZLOSS) and not IS_TEMP_ONE:
+                    lse2_1 = tl.load(
+                        LSE2_1_ptr + n_offs,
+                        mask=n_mask,
+                        other=float("inf"),
+                        eviction_policy="evict_last",
+                    )
                 if EVEN_D:
                     x_tile = tl.load(
                         x_ptrs, mask=n_mask[:, None], other=0.0, eviction_policy="evict_last"
@@ -1190,12 +1219,19 @@ if HAS_TRITON:
                     coeff = (rel_a_kl + rel_a_ce)[None, :] * p_t
                 else:
                     coeff = rel_a_kl[None, :] * p_t
+                if HAS_ZLOSS:
+                    # z-loss grad 2*z_w*lse(z)*softmax(z) folds into the T=1
+                    # softmax weight (at T==1 p_t IS the T=1 softmax).
+                    coeff = coeff + rel_z[None, :] * p_t
             else:
                 p_t = tl.exp2(logits * inv_t_log2e - lse2_t[None, :])
                 coeff = rel_a_kl[None, :] * p_t
-                if NEED_CE:
+                if NEED_CE or HAS_ZLOSS:
                     p_1 = tl.exp2(logits * LOG2E - lse2_1[None, :])
-                    coeff = coeff + rel_a_ce[None, :] * p_1
+                    if NEED_CE:
+                        coeff = coeff + rel_a_ce[None, :] * p_1
+                    if HAS_ZLOSS:
+                        coeff = coeff + rel_z[None, :] * p_1
 
             if NEEDS_DB:
                 db_acc += tl.sum(coeff, axis=1)
@@ -1267,6 +1303,37 @@ if HAS_TRITON:
             tl.store(DB_ptr + v_offs, db_acc * max_s, mask=v_mask)
 
 
+def _quad_dw2_fuse_enabled(
+    has_quad: bool,
+    needs_dw: bool,
+    w_dtype: Optional[torch.dtype] = None,
+    mm_dtype: Optional[torch.dtype] = None,
+) -> bool:
+    """Whether the fused DW2 chain rule must run for the quad-RBF dW gradient.
+
+    The fused formula `dw = dw_dense + 2*w*g_w2_dense - (2*w/V)*colsum` is the exact
+    straight-through gradient of the cast forward for EVERY (w_dtype, mm_dtype) pair:
+    the kernel streams the same cast `w_mm` the forward used (`w_f = w_tile.float()`)
+    and the host sparse `index_add_` path casts `w_mm` to fp32 the same way, with
+    `w2_mean` computed from `w_mm.float()` in the forward. Gating the fuse on
+    `w_dtype == mm_dtype` silently dropped the entire quad dW chain rule under bf16
+    mixed precision (fp32 master weights + bf16 matmuls): the kernel skipped
+    `2*w*g_w2 - (2*w/V)*colsum` and the host sparse terms lost their `2*c_det*w*q`
+    chain rule, so dW missed 100% of the quad-RBF contribution (measured dw cos
+    0.6077 vs the autograd reference instead of ~0.99995).
+
+    `w_dtype`/`mm_dtype` are accepted for call-site clarity and regression tests but
+    deliberately do NOT affect the decision.
+    """
+    do_fuse = bool(has_quad and needs_dw)
+    if has_quad and needs_dw and not do_fuse:
+        raise RuntimeError(
+            "quad-RBF dW requires the fused DW2 chain rule; refusing to silently drop "
+            "the 2*w*g_w2 - (2*w/V)*colsum contribution"
+        )
+    return do_fuse
+
+
 class _TritonTopKKDFunction(torch.autograd.Function):
     """L2-streaming fused Triton Linear-TopK-KD forward + backward autograd function."""
 
@@ -1289,11 +1356,14 @@ class _TritonTopKKDFunction(torch.autograd.Function):
         bias: Optional[torch.Tensor] = None,
         quad_q: Optional[torch.Tensor] = None,
         c_det: Optional[torch.Tensor] = None,
-    ) -> Tuple[torch.Tensor, torch.Tensor]:
+        z_loss_weight: float = 0.0,
+    ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         N, D = x.shape
         V, _ = weight.shape
         K = topk_idx.shape[1]
         device = x.device
+        z_w = float(z_loss_weight)
+        has_zloss = z_w != 0.0
         if bias is not None and (bias.ndim != 1 or bias.shape[0] != V):
             raise ValueError(f"Bias shape mismatch: bias.shape={tuple(bias.shape)} vs V={V}")
         has_quad = quad_q is not None and c_det is not None
@@ -1310,7 +1380,7 @@ class _TritonTopKKDFunction(torch.autograd.Function):
             empty_f = torch.empty((0,), dtype=torch.float32, device=device)
             empty_k = torch.empty((0, K), dtype=torch.float32, device=device)
             ctx.save_for_backward(
-                x, weight, topk_idx, targets, kl_mask, empty_f, empty_f, empty_f, empty_k,
+                x, weight, topk_idx, targets, kl_mask, empty_f, empty_f, empty_f, empty_f, empty_k,
                 zero, zero, bias, quad_q, c_det,
             )
             ctx.x_dtype = x.dtype
@@ -1320,7 +1390,8 @@ class _TritonTopKKDFunction(torch.autograd.Function):
             ctx.alpha = float(alpha)
             ctx.ignore_index = int(ignore_index)
             ctx.has_quad = bool(has_quad)
-            return zero, zero.clone()
+            ctx.z_loss_weight = z_w
+            return zero, zero.clone(), zero.clone()
 
         mm_dtype = _matmul_dtype(x, weight)
         x_mm = (x if x.dtype == mm_dtype else x.to(mm_dtype)).contiguous()
@@ -1363,7 +1434,7 @@ class _TritonTopKKDFunction(torch.autograd.Function):
         lse2_t = torch.empty((N,), dtype=torch.float32, device=device)
         lse2_1 = (
             lse2_t
-            if (is_temp_one or not need_ce)
+            if (is_temp_one or not (need_ce or has_zloss))
             else torch.empty((N,), dtype=torch.float32, device=device)
         )
         ce_loss_tok = (
@@ -1405,6 +1476,7 @@ class _TritonTopKKDFunction(torch.autograd.Function):
                 NEED_CE=need_ce,
                 HAS_BIAS=has_bias,
                 HAS_QUAD=has_quad,
+                HAS_ZLOSS=has_zloss,
             )
 
             s_topk_logits = torch.empty((N, K), dtype=torch.float32, device=device)
@@ -1507,6 +1579,24 @@ class _TritonTopKKDFunction(torch.autograd.Function):
                     kl_sum = kl_per_tok.sum()
                 ce_sum = torch.zeros((), dtype=torch.float32, device=device)
 
+            if has_zloss:
+                # z-loss on the UN-TEMPERATURE-SCALED (T=1) logits z:
+                #   z_loss = z_w * mean_over_zvalid(logsumexp(z)^2)
+                # lse2_1 is the base-2 T=1 lse (inf-masked on ce-invalid tokens when
+                # the CE term stored it); the where() keeps inf out of the sum.
+                if has_targets:
+                    z_valid = ce_valid
+                elif kl_mask is not None:
+                    z_valid = kl_mask
+                else:
+                    z_valid = torch.ones((N,), dtype=torch.bool, device=device)
+                z_denom = z_valid.sum().to(torch.float32).clamp(min=1.0)
+                lse_nat = lse2_1 * ln2
+                z_sq = torch.where(z_valid, lse_nat * lse_nat, torch.zeros_like(lse_nat))
+                z_loss_mean = (z_w * z_sq.sum()) / z_denom
+            else:
+                z_loss_mean = torch.zeros((), dtype=torch.float32, device=device)
+
         ctx.save_for_backward(
             x_mm, w_mm, idx_c, targets, kl_mask, lse2_t, lse2_1, a_kl, b_kl, kl_denom, ce_denom,
             bias, q_mm, c_det_c, w2_mean,
@@ -1518,11 +1608,17 @@ class _TritonTopKKDFunction(torch.autograd.Function):
         ctx.alpha = float(alpha)
         ctx.ignore_index = int(ignore_index)
         ctx.has_quad = bool(has_quad)
+        ctx.z_loss_weight = z_w
 
-        return kl_sum / kl_denom, ce_sum / ce_denom
+        return kl_sum / kl_denom, ce_sum / ce_denom, z_loss_mean
 
     @staticmethod
-    def backward(ctx, grad_kl: Optional[torch.Tensor], grad_ce: Optional[torch.Tensor]):
+    def backward(
+        ctx,
+        grad_kl: Optional[torch.Tensor],
+        grad_ce: Optional[torch.Tensor],
+        grad_z: Optional[torch.Tensor],
+    ):
         (
             x_mm,
             w_mm,
@@ -1547,6 +1643,7 @@ class _TritonTopKKDFunction(torch.autograd.Function):
         alpha = ctx.alpha
         ignore_index = ctx.ignore_index
         has_quad = bool(getattr(ctx, "has_quad", False)) and q_mm is not None
+        z_w = float(getattr(ctx, "z_loss_weight", 0.0))
 
         needs_dx = bool(ctx.needs_input_grad[0])
         needs_dw = bool(ctx.needs_input_grad[1])
@@ -1561,14 +1658,14 @@ class _TritonTopKKDFunction(torch.autograd.Function):
             N == 0
             or V == 0
             or (not needs_dx and not needs_dw and not want_db and not needs_dq and not needs_dc)
-            or (grad_kl is None and grad_ce is None)
+            or (grad_kl is None and grad_ce is None and grad_z is None)
         ):
             dx = torch.zeros((N, D), dtype=x_dtype, device=x_mm.device) if needs_dx else None
             dw = torch.zeros((V, D), dtype=w_dtype, device=w_mm.device) if needs_dw else None
             db = torch.zeros_like(bias) if (want_db and bias is not None) else None
             dq = torch.zeros((N, D), dtype=x_dtype, device=x_mm.device) if needs_dq else None
             dc = torch.zeros((), dtype=torch.float32, device=x_mm.device) if needs_dc else None
-            grads = (dx, dw, None, None, None, None, None, None, None, None, None, None, None, db, dq, dc)
+            grads = (dx, dw, None, None, None, None, None, None, None, None, None, None, None, db, dq, dc, None)
             return grads[: len(ctx.needs_input_grad)]
 
         device = x_mm.device
@@ -1577,6 +1674,7 @@ class _TritonTopKKDFunction(torch.autograd.Function):
         has_targets = targets is not None
         need_ce = has_targets and (alpha < 1.0) and (grad_ce is not None)
         need_kl = grad_kl is not None
+        has_zloss = (z_w != 0.0) and (grad_z is not None)
         has_bias = bias is not None
         b_arg = bias.contiguous() if bias is not None else w_mm
 
@@ -1592,6 +1690,8 @@ class _TritonTopKKDFunction(torch.autograd.Function):
                 ce_valid_f = ce_valid.to(torch.float32)
                 kl_valid_f = kl_valid.to(torch.float32)
                 safe_t = torch.where(ce_valid, t_c, torch.zeros_like(t_c))
+                # z-loss valid mask: the CE-valid tokens (all trained positions).
+                z_valid_f = ce_valid_f
             else:
                 ce_valid_f = torch.zeros((N,), dtype=torch.float32, device=device)
                 kl_valid_f = (
@@ -1600,6 +1700,8 @@ class _TritonTopKKDFunction(torch.autograd.Function):
                     else torch.ones((N,), dtype=torch.float32, device=device)
                 )
                 safe_t = None
+                # z-loss valid mask: kl_mask positions, or all tokens.
+                z_valid_f = kl_valid_f
 
             idx_valid = (idx_c >= 0) & (idx_c < V)
             safe_idx_c = idx_c.clamp(0, max(V - 1, 0))
@@ -1607,9 +1709,29 @@ class _TritonTopKKDFunction(torch.autograd.Function):
             a_ce_eff = (ce_valid_f * ce_scale).contiguous() if need_ce else torch.zeros((N,), dtype=torch.float32, device=device)
             b_kl_eff = (kl_valid_f.unsqueeze(-1) * b_kl * idx_valid.to(torch.float32) * kl_scale).contiguous()
 
-            max_s = torch.maximum(a_kl_eff.abs().max(), a_ce_eff.abs().max()).clamp(min=1e-30)
+            if has_zloss:
+                # z-loss grad wrt z_i: 2 * z_w * logsumexp(z) * softmax(z)_i / N_zvalid.
+                # NO temperature factor (unlike kl_scale): z-loss lives on the
+                # unscaled T=1 logits. z_scale carries grad_z / z_denom only.
+                z_denom = z_valid_f.sum().clamp(min=1.0)
+                z_scale = grad_z.float() / z_denom
+                ln2 = 0.6931471805599453
+                lse_nat = lse2_1 * ln2  # lse2_1 is base-2; inf on ce-invalid tokens
+                z_coeff = torch.where(
+                    z_valid_f > 0,
+                    2.0 * z_w * lse_nat * z_scale,
+                    torch.zeros_like(lse_nat),
+                ).contiguous()
+            else:
+                z_coeff = torch.zeros((N,), dtype=torch.float32, device=device)
+
+            max_s = torch.maximum(
+                torch.maximum(a_kl_eff.abs().max(), a_ce_eff.abs().max()),
+                z_coeff.abs().max(),
+            ).clamp(min=1e-30)
             rel_a_kl = (a_kl_eff / max_s).contiguous()
             rel_a_ce = (a_ce_eff / max_s).contiguous()
+            rel_z = (z_coeff / max_s).contiguous()
             max_s_buf = max_s.reshape(1).contiguous()
 
             d_pad = max(16, _next_pow2(D))
@@ -1646,6 +1768,7 @@ class _TritonTopKKDFunction(torch.autograd.Function):
                     lse2_1,
                     rel_a_kl,
                     rel_a_ce,
+                    rel_z,
                     max_s_buf,
                     dx_fp32,
                     dq_pre_fp32,
@@ -1676,6 +1799,7 @@ class _TritonTopKKDFunction(torch.autograd.Function):
                     NEED_CE=need_ce,
                     HAS_BIAS=has_bias,
                     HAS_QUAD=has_quad,
+                    HAS_ZLOSS=has_zloss,
                     NEEDS_DQ=want_dq_pre,
                 )
                 # Sparse top-K contribution: sum_k b_kl_eff[n, k] * W[idx[n, k]]
@@ -1719,9 +1843,11 @@ class _TritonTopKKDFunction(torch.autograd.Function):
                 # 2*w*g_w2_dense - (2*w/V)*colsum into dw_out in registers and the
                 # host merges the sparse top-K/CE terms plus their chain rule into
                 # the existing index_add_ calls. No [V, D] g_w2 is materialized.
-                # Only enabled when the kernel's cast w equals weight.float() so the
-                # fused formula matches the reference chain rule exactly.
-                do_fuse = bool(has_quad and needs_dw and (w_dtype == mm_dtype))
+                # Enabled for every (w_dtype, mm_dtype) pair: the kernel and the host
+                # sparse path both read the same cast w_mm the forward used, so the
+                # fused formula is the exact straight-through gradient of the cast
+                # forward even under bf16 mixed precision (fp32 master weights).
+                do_fuse = _quad_dw2_fuse_enabled(has_quad, needs_dw, w_dtype, mm_dtype)
                 dw_fp32 = (
                     torch.empty((V, D), dtype=torch.float32, device=device)
                     if needs_dw
@@ -1737,9 +1863,13 @@ class _TritonTopKKDFunction(torch.autograd.Function):
                     #   colsum[d] = c_det * sum_n (a_kl_eff[n] + sum_k b_kl_eff[n,k]) * q[n,d]
                     # (the a_ce_eff terms cancel between the dense softmax column-sum
                     # and the CE one-hot term; sum_v p_t == sum_v p_1 == 1 for valid n).
+                    # The z-loss term does NOT cancel: sum_v z_coeff[n]*p_1[n,v] ==
+                    # z_coeff[n], so it contributes z_coeff[n] * q[n,d] per token.
                     coef_n = a_kl_eff.clone()
                     if need_kl and K > 0:
                         coef_n = coef_n + b_kl_eff.sum(dim=1)
+                    if has_zloss:
+                        coef_n = coef_n + z_coeff
                     colsum = (c_det_c * (coef_n.unsqueeze(-1) * q_mm.float()).sum(dim=0)).contiguous()
                 else:
                     colsum = torch.empty((1,), dtype=torch.float32, device=device)
@@ -1752,6 +1882,7 @@ class _TritonTopKKDFunction(torch.autograd.Function):
                     lse2_1,
                     rel_a_kl,
                     rel_a_ce,
+                    rel_z,
                     max_s_buf,
                     dw_fp32,
                     db_fp32,
@@ -1781,6 +1912,7 @@ class _TritonTopKKDFunction(torch.autograd.Function):
                     NEED_CE=need_ce,
                     HAS_BIAS=has_bias,
                     HAS_QUAD=has_quad,
+                    HAS_ZLOSS=has_zloss,
                     NEEDS_DW=needs_dw,
                     NEEDS_DB=want_db,
                     FUSE_DW2=do_fuse,
@@ -1825,7 +1957,7 @@ class _TritonTopKKDFunction(torch.autograd.Function):
                         db_fp32.index_add_(0, safe_t, -a_ce_eff)
                     db = db_fp32.to(bias.dtype)
 
-        grads = (dx, dw, None, None, None, None, None, None, None, None, None, None, None, db, dq, dc)
+        grads = (dx, dw, None, None, None, None, None, None, None, None, None, None, None, db, dq, dc, None)
         return grads[: len(ctx.needs_input_grad)]
 
 
@@ -1868,11 +2000,15 @@ def triton_topk_kd_loss(
     bias: Optional[torch.Tensor] = None,
     quad_emb: Optional[torch.Tensor] = None,
     c_det: Optional[torch.Tensor] = None,
+    z_loss_weight: float = 0.0,
 ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """Fused L2-streaming Triton Linear-TopK-KD loss with automatic CPU/non-Triton fallback.
 
     Returns:
         (total_loss, kl_loss, ce_loss)
+
+    `z_loss_weight` adds `z_w * mean_over_valid(logsumexp(z)^2)` on the UNSCALED
+    (T=1) student logits to `total_loss` at full weight (not blended by `alpha`).
     """
     if temperature <= 0.0:
         raise ValueError(f"temperature must be > 0, got {temperature}")
@@ -1908,7 +2044,7 @@ def triton_topk_kd_loss(
         q = None
 
     if should_use_triton_kd(x, weight, bias=bias) and not t_logits.requires_grad:
-        kl_mean, ce_mean = _TritonTopKKDFunction.apply(
+        kl_mean, ce_mean, z_mean = _TritonTopKKDFunction.apply(
             x,
             weight,
             idx,
@@ -1925,8 +2061,9 @@ def triton_topk_kd_loss(
             bias,
             q,
             c_det,
+            float(z_loss_weight),
         )
-        total = alpha * kl_mean + (1.0 - alpha) * ce_mean
+        total = alpha * kl_mean + (1.0 - alpha) * ce_mean + z_mean
         return total, kl_mean, ce_mean
 
     from losses import chunked_topk_kd_loss
@@ -1950,6 +2087,7 @@ def triton_topk_kd_loss(
         bias=bias,
         quad_emb=quad_emb,
         c_det=c_det,
+        z_loss_weight=z_loss_weight,
     )
 
 
@@ -1986,6 +2124,7 @@ def triton_topk_kd_loss_multi(
     bias: Optional[torch.Tensor] = None,
     quad_embs: Optional[torch.Tensor] = None,
     c_det: Optional[torch.Tensor] = None,
+    z_loss_weight: float = 0.0,
 ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """Top-K KD + CE loss for E stacked exits sharing (weight, teacher top-K, targets).
 
@@ -2045,7 +2184,7 @@ def triton_topk_kd_loss_multi(
         x_e = x_all[e]
         q_e = q_all[e] if use_quad else None
         if use_triton:
-            kl_mean, ce_mean = _TritonTopKKDFunction.apply(
+            kl_mean, ce_mean, z_mean = _TritonTopKKDFunction.apply(
                 x_e,
                 weight,
                 idx,
@@ -2062,11 +2201,12 @@ def triton_topk_kd_loss_multi(
                 bias,
                 q_e,
                 c_det if use_quad else None,
+                float(z_loss_weight),
             )
         else:
             from losses import chunked_topk_kd_loss
 
-            _, kl_mean, ce_mean = chunked_topk_kd_loss(
+            tot_mean, kl_mean, ce_mean = chunked_topk_kd_loss(
                 x_e,
                 weight,
                 idx,
@@ -2085,10 +2225,12 @@ def triton_topk_kd_loss_multi(
                 bias=bias,
                 quad_emb=q_e,
                 c_det=c_det if use_quad else None,
+                z_loss_weight=z_loss_weight,
             )
+            z_mean = tot_mean - (alpha * kl_mean + (1.0 - alpha) * ce_mean)
         kls.append(kl_mean)
         ces.append(ce_mean)
-        totals.append(alpha * kl_mean + (1.0 - alpha) * ce_mean)
+        totals.append(alpha * kl_mean + (1.0 - alpha) * ce_mean + z_mean)
     return torch.stack(totals), torch.stack(kls), torch.stack(ces)
 
 

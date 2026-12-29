@@ -56,8 +56,14 @@ KD_MAX_TOKENS="${KD_MAX_TOKENS:-2498764800}"
 KD_SEQ_LEN="${KD_SEQ_LEN:-2048}"
 KD_BATCH_SIZE="${KD_BATCH_SIZE:-4}"
 KD_GRAD_ACCUM="${KD_GRAD_ACCUM:-8}"
-KD_LR="${KD_LR:-3e-4}"
-KD_MUON_LR="${KD_MUON_LR:-1e-3}"
+KD_LR="${KD_LR:-1e-4}"
+KD_MUON_LR="${KD_MUON_LR:-3e-4}"
+# Stage 1 ended at muon=2e-4 / adamw=6e-5 / engram=6e-5; restarting Stage 2 KD at
+# muon=1e-3 / adamw=3e-4 / engram=9e-4 (engram-lr-mult 3.0) shocked the converged
+# weights. Restart near the Stage 1 terminal LRs instead (engram mult 1.0), and keep
+# Stage 1's z-loss (1e-4) wired through the KD loss so logits stay in a bf16-safe range.
+KD_ENGRAM_LR_MULT="${KD_ENGRAM_LR_MULT:-1.0}"
+KD_Z_LOSS_WEIGHT="${KD_Z_LOSS_WEIGHT:-1e-4}"
 KD_MIN_LOOPS="${KD_MIN_LOOPS:-4}"
 KD_MAX_LOOPS="${KD_MAX_LOOPS:-8}"
 KD_TEMPERATURE="${KD_TEMPERATURE:-1.0}"
@@ -436,6 +442,8 @@ PYEOF
       --lr "$KD_LR"
       --muon-lr "$KD_MUON_LR"
       --muon-wd 0.03
+      --engram-lr-mult "$KD_ENGRAM_LR_MULT"
+      --z-loss-weight "$KD_Z_LOSS_WEIGHT"
       --lr-schedule "$KD_LR_SCHEDULE"
       --warmup-frac "$KD_WARMUP_FRAC"
       --decay-frac "$KD_DECAY_FRAC"
