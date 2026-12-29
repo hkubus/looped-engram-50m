@@ -256,8 +256,11 @@ def test_cli_defaults_backward_compatible():
     assert args.mixed_r_values == "4,6,8"
     assert args.loop_cost_coef == pytest.approx(0.0)
     assert args.ema_curriculum is False
-    assert args.ema_curriculum_alpha == pytest.approx(0.1)
-    assert args.ema_target_pass == pytest.approx(0.5)
+    # gate P2-5: None means "not explicitly passed" so checkpoint values apply on
+    # resume unless the CLI overrides them explicitly.
+    assert args.ema_curriculum_alpha is None
+    assert args.ema_target_pass is None
+    assert args.cispo_clip_low == pytest.approx(1.0)  # gate P1-3: upper-only default
     assert args.holdout_frac == pytest.approx(0.0)
     assert args.adv_norm == "dr_grpo"
     # existing defaults untouched
@@ -267,6 +270,19 @@ def test_cli_defaults_backward_compatible():
     # rloo is accepted
     args_rloo = train_grpo.parse_args(["--adv-norm", "rloo"])
     assert args_rloo.adv_norm == "rloo"
+    # gate P1-3/P2-6 validation
+    with pytest.raises(ValueError):
+        train_grpo.parse_args(["--cispo-clip-low", "1.5"])
+    with pytest.raises(ValueError):
+        train_grpo.parse_args(["--cispo-clip-low", "-0.1"])
+    with pytest.raises(ValueError):
+        train_grpo.parse_args(["--ema-curriculum-alpha", "0.0"])
+    with pytest.raises(ValueError):
+        train_grpo.parse_args(["--ema-target-pass", "2.0"])
+    with pytest.raises(ValueError):
+        train_grpo.parse_args(["--holdout-frac", "1.0"])
+    with pytest.raises(ValueError):
+        train_grpo.parse_args(["--holdout-frac", "-0.5"])
 
 
 def test_ratio_mode_seq_hard_gated_on_top_p():
@@ -294,7 +310,7 @@ def test_mixed_r_validation(tmp_path: Path):
     tok = _TinyTokenizer()
     init_ckpt = tmp_path / "init.pt"
     _save_tiny_init_ckpt(init_ckpt)
-    # mixed-r values outside the explicit loop range -> ValueError
+    # gate P2-7: ALL mixed-r values out of range -> ValueError
     args = train_grpo.parse_args(
         _grpo_e2e_args(
             tmp_path / "out",
@@ -303,8 +319,20 @@ def test_mixed_r_validation(tmp_path: Path):
             ["--mixed-r-groups", "--mixed-r-values", "4,6,8"],
         )
     )
-    with pytest.raises(ValueError, match="no value inside the resolved loop range"):
+    with pytest.raises(ValueError, match="outside the resolved loop range"):
         train_grpo.train_grpo(args, tokenizer=tok)
+    # gate P2-7: even PARTIALLY out-of-range values raise (no silent dropping):
+    # 2,3 are inside [2,3] but 8 is not -> must raise, not silently drop 8.
+    args_partial = train_grpo.parse_args(
+        _grpo_e2e_args(
+            tmp_path / "out_partial",
+            init_ckpt,
+            1,
+            ["--mixed-r-groups", "--mixed-r-values", "2,3,8"],
+        )
+    )
+    with pytest.raises(ValueError, match="outside the resolved loop range"):
+        train_grpo.train_grpo(args_partial, tokenizer=tok)
     # non-looped model -> ValueError
     args_plain = train_grpo.parse_args(
         [
@@ -516,16 +544,17 @@ def test_v4_cdet07_mixed_r_token_and_seq_epoch0_losses_match():
 
 
 def test_loop_cost_cancels_at_fixed_r_and_bites_under_mixed_r():
-    # fixed r (both rollouts r=4): loop cost is a constant shift -> still zero
-    # variance -> group filtered exactly like without the coefficient.
+    # fixed r (both rollouts r=4, both correct): loop cost is a constant shift ->
+    # still zero variance -> group filtered exactly like without the coefficient.
     res_fixed = _collect_scripted(
         [[1.0, 1.0]], grouped_rs=[[4, 4]], loop_cost_coef=0.5
     )
     assert res_fixed["effective_groups"] == []
     assert res_fixed["zero_var_skipped"] == 1
 
-    # mixed r (4 vs 8) with identical raw rewards: the loop cost creates spread,
-    # the group is accepted, and advantages assign loop-depth credit.
+    # mixed r (4 vs 8) with identical raw rewards, both CORRECT: the loop cost
+    # creates spread, the group is accepted, and advantages assign loop-depth
+    # credit among correct completions.
     res_mixed = _collect_scripted(
         [[1.0, 1.0]], grouped_rs=[[4, 8]], loop_cost_coef=0.5
     )
@@ -535,6 +564,26 @@ def test_loop_cost_cancels_at_fixed_r_and_bites_under_mixed_r():
     assert res_mixed["effective_group_num_loops"] == [[4, 8]]
     advs = train_grpo.compute_group_advantages(kept_rewards, adv_norm="dr_grpo")
     assert advs == pytest.approx([1.0, -1.0])
+
+    # gate P1-2 regression: an ALL-WRONG mixed-r group with loop_cost_coef > 0
+    # must NOT get fake variance from the loop cost (wrong rollouts are never
+    # shaped) -> zero variance -> DAPO-filtered, zero advantages, no reinforcement
+    # of wrong shallow-r completions.
+    res_all_wrong = _collect_scripted(
+        [[0.15, 0.15, 0.15, 0.15]], grouped_rs=[[4, 4, 8, 8]], loop_cost_coef=0.5
+    )
+    assert res_all_wrong["effective_groups"] == []
+    assert res_all_wrong["zero_var_skipped"] == 1
+
+    # gate P1-2: in a mixed group the WRONG rollout keeps its raw reward even at
+    # deep r (only correct rollouts are loop-cost shaped).
+    res_mixed_correct = _collect_scripted(
+        [[1.0, 0.15]], grouped_rs=[[4, 8]], loop_cost_coef=0.5
+    )
+    assert len(res_mixed_correct["effective_groups"]) == 1
+    kept = res_mixed_correct["effective_groups"][0][4]
+    assert kept[0] == pytest.approx(1.0 - 0.5 * 4)  # correct @ r=4 shaped
+    assert kept[1] == pytest.approx(0.15)  # wrong @ r=8 NOT shaped
 
     # control: mixed r but coef 0 -> raw zero variance -> filtered
     res_control = _collect_scripted(
@@ -630,6 +679,41 @@ def test_ratio_mode_cispo_gradient_survives_outside_trust_region():
     assert torch.allclose(grad, torch.full_like(grad, -1.28 / 3.0), atol=1e-6)
 
 
+def test_cispo_upper_only_clipping_small_ratio_no_amplification():
+    """Gate P1-3 regression: with the default upper-only IS clipping
+    (cispo_clip_low=1.0 -> lower bound 0.0), a token at r=0.05 with A=-1 must get
+    weight 0.05 (gradient scales DOWN with the ratio), not the old 0.8 floor that
+    amplified the gradient ~16x. The old symmetric floor remains available via
+    cispo_clip_low=0.2."""
+    old = torch.zeros(3)
+    new = (old + math.log(0.05)).requires_grad_(True)  # ratio r = 0.05
+
+    # default (upper-only): weight = clamp(0.05, 0.0, 1.28) = 0.05
+    loss, _, cf = train_grpo.compute_grpo_token_loss(
+        new, old, advantage=-1.0, clip_low=0.2, clip_high=0.28, kl_coef=0.0,
+        loss_norm="token_mean", ratio_mode="cispo",
+    )
+    loss.backward()
+    grad = new.grad
+    # d/dnew_t mean_t(-(w * new_t * A)) = -w*A/L = +0.05/3 per token (A=-1)
+    assert torch.allclose(grad, torch.full_like(grad, 0.05 / 3.0), atol=1e-6)
+    # decisively NOT the old 0.8 floor (0.8/3 ~= 0.267, a ~16x amplification)
+    assert float(grad.abs().max()) < 0.1
+    assert float(cf.detach()) == 0.0  # 0.05 is inside [0.0, 1.28]: not clipped
+
+    # explicit legacy floor: cispo_clip_low=0.2 -> lower bound 0.8 -> weight 0.8
+    new_legacy = (old + math.log(0.05)).requires_grad_(True)
+    loss_legacy, _, cf_legacy = train_grpo.compute_grpo_token_loss(
+        new_legacy, old, advantage=-1.0, clip_low=0.2, clip_high=0.28, kl_coef=0.0,
+        loss_norm="token_mean", ratio_mode="cispo", cispo_clip_low=0.2,
+    )
+    loss_legacy.backward()
+    assert torch.allclose(
+        new_legacy.grad, torch.full_like(new_legacy.grad, 0.8 / 3.0), atol=1e-6
+    )
+    assert float(cf_legacy.detach()) == 1.0  # 0.05 < 0.8: clipped at the floor
+
+
 # ---------------------------------------------------------------------------
 # RL-6: EMA band-pass curriculum
 # ---------------------------------------------------------------------------
@@ -637,9 +721,9 @@ def test_ratio_mode_cispo_gradient_survives_outside_trust_region():
 
 def test_ema_curriculum_update_modulate_and_state_roundtrip():
     ema = train_grpo.EMACurriculum(alpha=0.5, target_pass=0.5)
-    ema.update("arithmetic", 1, True)
+    ema.update("arithmetic", 1, 1.0)
     assert ema.stats[("arithmetic", 1)] == pytest.approx(1.0)
-    ema.update("arithmetic", 1, False)
+    ema.update("arithmetic", 1, 0.0)
     assert ema.stats[("arithmetic", 1)] == pytest.approx(0.5)  # 0.5*1 + 0.5*0
     assert ema.counts[("arithmetic", 1)] == 2
 
@@ -650,31 +734,46 @@ def test_ema_curriculum_update_modulate_and_state_roundtrip():
 
     # tier 3 stuck at p=0 (all wrong) -> downweighted; tier 1 unexplored -> kept
     for _ in range(20):
-        ema.update("nav", 3, False)
+        ema.update("nav", 3, 0.0)
     mod = ema.modulate_tier_weights(base)
     assert mod[2] < base[2]
     assert mod[0] == pytest.approx(base[0])
     # a tier sitting exactly at the target keeps full weight
     ema2 = train_grpo.EMACurriculum(alpha=0.5, target_pass=0.5)
-    ema2.update("arithmetic", 2, True)
-    ema2.update("arithmetic", 2, False)
+    ema2.update("arithmetic", 2, 1.0)
+    ema2.update("arithmetic", 2, 0.0)
     assert ema2.stats[("arithmetic", 2)] == pytest.approx(0.5)
     mod2 = ema2.modulate_tier_weights(base)
     assert mod2[1] == pytest.approx(base[1])
 
-    # state dict roundtrip (checkpoint persistence)
+    # state dict roundtrip (checkpoint persistence). gate P2-5: load_state_dict
+    # does NOT overwrite hparams by default (explicit CLI values win on resume).
     sd = ema.state_dict()
     restored = train_grpo.EMACurriculum(alpha=0.9, target_pass=0.1)
     restored.load_state_dict(sd)
-    assert restored.alpha == pytest.approx(ema.alpha)
-    assert restored.target_pass == pytest.approx(ema.target_pass)
+    assert restored.alpha == pytest.approx(0.9)  # constructor value kept
+    assert restored.target_pass == pytest.approx(0.1)
     assert restored.stats == ema.stats
     assert restored.counts == ema.counts
+    # explicit opt-in to adopt checkpoint hparams
+    restored_hp = train_grpo.EMACurriculum(alpha=0.9, target_pass=0.1)
+    restored_hp.load_state_dict(sd, restore_hparams=True)
+    assert restored_hp.alpha == pytest.approx(ema.alpha)
+    assert restored_hp.target_pass == pytest.approx(ema.target_pass)
     # json-safe keys survive a json roundtrip too
     sd_json = json.loads(json.dumps(sd))
     restored2 = train_grpo.EMACurriculum()
     restored2.load_state_dict(sd_json)
     assert restored2.stats == ema.stats
+
+    # gate P2-5: stale removed-family state is pruned
+    ema3 = train_grpo.EMACurriculum(alpha=0.5, target_pass=0.5)
+    ema3.update("arithmetic", 1, 1.0)
+    ema3.update("removed_family", 2, 0.0)
+    n_pruned = ema3.prune_inactive_families({"arithmetic"})
+    assert n_pruned == 1
+    assert ("removed_family", 2) not in ema3.stats
+    assert ("arithmetic", 1) in ema3.stats
 
     with pytest.raises(ValueError):
         train_grpo.EMACurriculum(alpha=0.0)
@@ -684,17 +783,41 @@ def test_ema_curriculum_update_modulate_and_state_roundtrip():
         train_grpo.EMACurriculum(target_pass=1.5)
 
 
-def test_ema_scored_records_cover_all_rollouts_including_discarded():
+def test_ema_group_level_update_is_rollout_order_invariant():
+    """Gate P2-5: EMA updates happen at the prompt-GROUP level (one aggregate pass
+    rate per group), so a 1/8-correct group gives the same observation no matter
+    where the correct rollout sits inside the group."""
+    # same group content, correct rollout first vs last -> identical group record
+    res_first = _collect_scripted([[1.15, 0.15, 0.15, 0.15]])
+    res_last = _collect_scripted([[0.15, 0.15, 0.15, 1.15]])
+    rec_first = res_first["group_pass_records"]
+    rec_last = res_last["group_pass_records"]
+    assert len(rec_first) == len(rec_last) == 1
+    assert rec_first[0][2] == pytest.approx(0.25)  # 1/4 correct
+    assert rec_last[0][2] == pytest.approx(0.25)
+    assert rec_first[0][:2] == rec_last[0][:2]  # same (family, tier)
+
+    # feeding the two orders into fresh EMA states yields identical stats
+    ema_a = train_grpo.EMACurriculum(alpha=0.5, target_pass=0.5)
+    ema_b = train_grpo.EMACurriculum(alpha=0.5, target_pass=0.5)
+    ema_a.update_many_groups(rec_first)
+    ema_b.update_many_groups(rec_last)
+    assert ema_a.stats == ema_b.stats
+    assert ema_a.counts == ema_b.counts
+
+
+def test_ema_group_pass_records_cover_all_groups_including_discarded():
     # slot 0: zero-variance -> discarded; slot 1: spread -> accepted
     res = _collect_scripted([[0.0, 0.0, 0.0, 0.0], [1.15, 0.15, 0.15, 0.15]])
     assert len(res["effective_groups"]) == 1
     assert res["n_generated"] == 8
-    records = res["scored_records"]
-    # ALL scored rollouts are recorded (accepted + discarded): no survivorship bias
-    assert len(records) == 8
-    assert sum(1 for _, _, correct in records if correct) == 1
+    records = res["group_pass_records"]
+    # ONE record per generated group (accepted + discarded): no survivorship bias
+    assert len(records) == 2
+    rates = sorted(r for _, _, r in records)
+    assert rates == pytest.approx([0.0, 0.25])  # 0/4 and 1/4 correct
     assert all(fam == "arithmetic" and tier in (1, 2, 3) for fam, tier, _ in records)
-    # unfiltered raw reward sum over all generated rollouts (RL-7 train reward)
+    # unfiltered raw reward sum over all generated rollouts
     assert res["generated_reward_sum"] == pytest.approx(1.15 + 0.15 * 3)
 
 
@@ -730,6 +853,48 @@ def test_ema_tier_weight_mod_forwarded_to_pool_sample():
     )
     assert len(res["effective_groups"]) == 1
     assert pool.calls == [(1, None)]
+
+
+def test_ema_curriculum_active_when_curriculum_off():
+    """Gate P1-1 regression: with use_curriculum=False (--curriculum off), a
+    tier_weight_mod must still take effect -- starting from UNIFORM base tier
+    weights (1/3, 1/3, 1/3) -- instead of being silently skipped."""
+    seen_bases: list[tuple[float, float, float]] = []
+
+    def recording_mod(base):
+        seen_bases.append(tuple(base))
+        return (1.0, 0.0, 0.0)  # force tier 1 only
+
+    pool = train_grpo.VerifiablePromptPool(
+        families=("arithmetic", "word_math", "bool_logic"), use_curriculum=False, seed=3
+    )
+    sampled = pool.sample(60, tier_weight_mod=recording_mod)
+    # the modulator ran with the UNIFORM base (curriculum off -> no schedule)
+    assert seen_bases, "tier_weight_mod was skipped under use_curriculum=False"
+    assert all(b == pytest.approx((1 / 3, 1 / 3, 1 / 3)) for b in seen_bases)
+    # and its output actually drove sampling: every prompt came from tier 1
+    assert sampled
+    assert all(p.tier == 1 for p in sampled)
+
+    # without the modulator, the non-tiered path produces mixed tiers
+    pool_plain = train_grpo.VerifiablePromptPool(
+        families=("arithmetic", "word_math", "bool_logic"), use_curriculum=False, seed=3
+    )
+    tiers_plain = {p.tier for p in pool_plain.sample(60)}
+    assert len(tiers_plain) > 1
+
+    # with a curriculum schedule the modulator still receives the scheduled base
+    seen_bases2: list[tuple[float, float, float]] = []
+
+    def recording_mod2(base):
+        seen_bases2.append(tuple(base))
+        return base
+
+    pool_sched = train_grpo.VerifiablePromptPool(
+        families=("arithmetic",), use_curriculum=True, seed=3
+    )
+    pool_sched.sample(4, step_frac=0.0, tier_weight_mod=recording_mod2)
+    assert seen_bases2 and seen_bases2[0] != pytest.approx((1 / 3, 1 / 3, 1 / 3))
 
 
 # ---------------------------------------------------------------------------
@@ -781,6 +946,51 @@ def test_holdout_split_deterministic_disjoint_and_never_sampled(tmp_path: Path):
     for p in pool.holdout_prompts:
         bucket = int(hashlib.sha256(p.prompt.encode("utf-8")).hexdigest()[:8], 16) % 10_000
         assert bucket < 2500
+
+
+def test_holdout_split_guards_and_validation(tmp_path: Path):
+    """Gate P1-4a/P2-6: the train split never empties, invalid fractions raise,
+    and eval slices are deterministic seeded subsamples."""
+    # 1-row JSONL with holdout_frac > 0: everything stays in train, holdout empty
+    one = tmp_path / "one.jsonl"
+    _write_prompt_jsonl(one, 1)
+    pool_one = train_grpo.VerifiablePromptPool(
+        prompt_jsonl=str(one), holdout_frac=0.5, seed=1
+    )
+    assert len(pool_one.jsonl_prompts) == 1
+    assert pool_one.holdout_prompts == []
+
+    # tiny sets never lose their last train row, even at extreme fractions
+    for n_rows in (2, 3, 5):
+        f = tmp_path / f"tiny_{n_rows}.jsonl"
+        _write_prompt_jsonl(f, n_rows)
+        pool_t = train_grpo.VerifiablePromptPool(
+            prompt_jsonl=str(f), holdout_frac=0.99, seed=1
+        )
+        assert len(pool_t.jsonl_prompts) >= 1
+        assert len(pool_t.jsonl_prompts) + len(pool_t.holdout_prompts) == n_rows
+
+    # gate P2-6: invalid fractions raise instead of silent clamping
+    with pytest.raises(ValueError):
+        train_grpo.VerifiablePromptPool(prompt_jsonl=str(one), holdout_frac=1.0)
+    with pytest.raises(ValueError):
+        train_grpo.VerifiablePromptPool(prompt_jsonl=str(one), holdout_frac=-0.1)
+    with pytest.raises(ValueError):
+        train_grpo.VerifiablePromptPool(prompt_jsonl=str(one), holdout_frac=1.5)
+
+    # deterministic seeded subsample: stable across calls, capped, order-stable
+    jsonl = tmp_path / "prompts.jsonl"
+    _write_prompt_jsonl(jsonl, 40)
+    pool = train_grpo.VerifiablePromptPool(prompt_jsonl=str(jsonl), seed=1)
+    prompts = pool.jsonl_prompts
+    s1 = train_grpo.VerifiablePromptPool.deterministic_subsample(prompts, 5, seed=42)
+    s2 = train_grpo.VerifiablePromptPool.deterministic_subsample(prompts, 5, seed=42)
+    assert [p.prompt for p in s1] == [p.prompt for p in s2]
+    assert len(s1) == 5
+    # k >= len -> whole list; k <= 0 or empty -> []
+    assert train_grpo.VerifiablePromptPool.deterministic_subsample(prompts, 100, seed=42) == prompts
+    assert train_grpo.VerifiablePromptPool.deterministic_subsample(prompts, 0, seed=42) == []
+    assert train_grpo.VerifiablePromptPool.deterministic_subsample([], 5, seed=42) == []
 
 
 # ---------------------------------------------------------------------------
@@ -841,36 +1051,61 @@ def test_train_grpo_e2e_all_upgrades_combined_and_resume(tmp_path: Path):
     records = _read_metrics(out_dir)
     log_records = [r for r in records if "grpo_loss" in r]
     assert log_records
-    # mixed-r actually sampled per-rollout loop depths inside the resolved range
+    # mixed-r config is active in every log record; gate P2-7: num_loops logs null
+    # under mixed-r (rollout_loops carries the per-rollout truth when groups train;
+    # a random-init tiny model scores all rollouts 0.0, so groups may all be
+    # zero-variance -- the scripted-reward e2e below covers the training path).
     for r in log_records:
         assert r["ratio_mode"] == "cispo"
         assert r["mixed_r_values"] == [2, 3]
+        assert r["num_loops"] is None
         assert set(r["rollout_loops"]) <= {2, 3}
         assert "ema_tier_pass" in r
-    assert any(r["rollout_loops"] for r in log_records), "no mixed-r rollout loops logged"
-    # at least one group trained (loop cost creates spread even at equal raw reward)
-    assert sum(res["effective_groups_history"]) >= 1
 
-    # holdout gap monitor wrote eval records with the gap
+    # gate P1-4b: apples-to-apples holdout gap -- both slices evaluated greedily
+    # under the same protocol, gap = train_slice_eval_reward - holdout_eval_reward
     eval_records = [r["eval"] for r in records if "eval" in r]
     assert eval_records
     gap_records = [e for e in eval_records if "train_minus_holdout_reward_gap" in e]
     assert gap_records, "no holdout gap record"
     for e in gap_records:
         assert e["holdout_n"] >= 1
-        assert e["holdout_mean_reward"] is not None
-        assert e["train_minus_holdout_reward_gap"] is not None
+        assert e["train_slice_n"] >= 1
+        assert e["holdout_eval_reward"] is not None
+        assert e["train_slice_eval_reward"] is not None
+        assert e["train_minus_holdout_reward_gap"] == pytest.approx(
+            e["train_slice_eval_reward"] - e["holdout_eval_reward"], abs=2e-4
+        )
 
-    # EMA state persisted in the checkpoint
+    # EMA state persisted in the checkpoint (explicit CLI alpha respected)
     payload = torch.load(out_dir / "ckpt_final.pt", map_location="cpu", weights_only=False)
     ema_state = payload.get("ema_curriculum_state")
     assert ema_state is not None and ema_state["stats"], "EMA state missing in checkpoint"
+    assert ema_state["alpha"] == pytest.approx(0.5)
     counts_before = sum(ema_state["counts"].values())
     assert counts_before > 0
 
-    # resume: EMA state restored exactly and keeps growing
+    # resume: EMA state restored exactly and keeps growing; gate P2-5: an explicit
+    # CLI --ema-curriculum-alpha override wins over the checkpoint value.
+    extra_resume = [
+        "--mixed-r-groups",
+        "--mixed-r-values", "2,3",
+        "--loop-cost-coef", "0.5",
+        "--ratio-mode", "cispo",
+        "--adv-norm", "rloo",
+        "--ema-curriculum",
+        "--ema-curriculum-alpha", "0.9",
+        "--prompt-jsonl", str(jsonl),
+        "--jsonl-prob", "0.5",
+        "--holdout-frac", "0.3",
+        "--eval-every", "1",
+        "--eval-samples", "2",
+        "--save-every", "1",
+        "--kl-coef", "0.02",
+        "--no-mask-overlong",
+    ]
     args_resume = train_grpo.parse_args(
-        _grpo_e2e_args(out_dir, init_ckpt, 3, ["--resume", "auto"] + extra)
+        _grpo_e2e_args(out_dir, init_ckpt, 3, ["--resume", "auto"] + extra_resume)
     )
     res2 = train_grpo.train_grpo(args_resume, tokenizer=tok)
     assert res2["steps"] == 3
@@ -878,7 +1113,126 @@ def test_train_grpo_e2e_all_upgrades_combined_and_resume(tmp_path: Path):
     assert payload2["step"] == 3
     ema_state2 = payload2.get("ema_curriculum_state")
     assert ema_state2 is not None
+    assert ema_state2["alpha"] == pytest.approx(0.9), "explicit CLI alpha must win on resume"
     counts_after = sum(ema_state2["counts"].values())
     assert counts_after > counts_before, "EMA state did not grow after resume"
     # restored keys are a subset of the grown state (exact resume, no reset)
     assert set(ema_state["stats"]).issubset(set(ema_state2["stats"]))
+
+
+def test_train_grpo_e2e_tiny_jsonl_holdout_guard_and_eval_samples_zero(tmp_path: Path):
+    """Gate P1-4a/P2-6 end-to-end: a 1-row JSONL with --holdout-frac must not empty
+    the train pool or crash (monitor cleanly disabled), and --eval-samples 0 with
+    --holdout-frac disables the gap monitor with a warning instead of evaluating
+    the full holdout slice."""
+    tok = _TinyTokenizer()
+    init_ckpt = tmp_path / "init.pt"
+    _save_tiny_init_ckpt(init_ckpt)
+
+    # 1-row JSONL + holdout_frac 0.5: train keeps the row, holdout is empty
+    one = tmp_path / "one.jsonl"
+    _write_prompt_jsonl(one, 1)
+    out_one = tmp_path / "out_one"
+    args = train_grpo.parse_args(
+        _grpo_e2e_args(
+            out_one,
+            init_ckpt,
+            1,
+            [
+                "--prompt-jsonl", str(one),
+                "--jsonl-prob", "1.0",
+                "--holdout-frac", "0.5",
+                "--eval-every", "1",
+                "--eval-samples", "2",
+                "--kl-coef", "0.0",
+            ],
+        )
+    )
+    res = train_grpo.train_grpo(args, tokenizer=tok)
+    assert res["steps"] == 1
+    records = _read_metrics(out_one)
+    # no holdout gap records (holdout slice empty -> monitor disabled)
+    assert not any("train_minus_holdout_reward_gap" in r.get("eval", {}) for r in records)
+
+    # eval-samples 0 + holdout_frac > 0 on a normal JSONL: monitor disabled cleanly
+    jsonl = tmp_path / "prompts.jsonl"
+    _write_prompt_jsonl(jsonl, 40)
+    out_zero = tmp_path / "out_zero"
+    args_zero = train_grpo.parse_args(
+        _grpo_e2e_args(
+            out_zero,
+            init_ckpt,
+            1,
+            [
+                "--prompt-jsonl", str(jsonl),
+                "--jsonl-prob", "0.5",
+                "--holdout-frac", "0.3",
+                "--eval-every", "1",
+                "--eval-samples", "0",
+                "--kl-coef", "0.0",
+            ],
+        )
+    )
+    res_zero = train_grpo.train_grpo(args_zero, tokenizer=tok)
+    assert res_zero["steps"] == 1
+    records_zero = _read_metrics(out_zero)
+    assert not any("train_minus_holdout_reward_gap" in r.get("eval", {}) for r in records_zero)
+
+
+def test_train_grpo_e2e_mixed_r_training_path_with_scripted_rewards(tmp_path: Path, monkeypatch):
+    """End-to-end mixed-r TRAINING path: a random-init tiny model scores every
+    rollout 0.0 (no format/correctness signal), so raw groups are all zero-variance.
+    Scripting varied rewards through the module-level score function lets real
+    groups train and proves the full path: per-rollout r_i sampling -> rollout
+    items carrying r_i -> r-grouped old/ref/new forwards -> accumulate with
+    6-tuples -> optimizer step, with loop-cost shaping correct rollouts only."""
+    tok = _TinyTokenizer()
+    init_ckpt = tmp_path / "init.pt"
+    _save_tiny_init_ckpt(init_ckpt)
+    out_dir = tmp_path / "out_scripted"
+
+    def fake_score(eval_task, text, target, **kwargs):
+        h = sum(ord(c) for c in text) % 5
+        correct = (h % 2 == 0)
+        total = (1.15 if correct else 0.15) + 0.01 * h
+        return RewardBreakdown(
+            total=total,
+            correct=correct,
+            correct_reward=1.0 if correct else 0.0,
+            format_ok=True,
+            format_reward=0.15,
+            length_penalty=0.0,
+            loop_detected=False,
+            unclosed_think=False,
+            loop_penalty=0.0,
+            pred=None,
+            think_tokens=10,
+            total_tokens=len(text),
+        )
+
+    monkeypatch.setattr(train_grpo, "score_grpo_response", fake_score)
+
+    extra = [
+        "--mixed-r-groups",
+        "--mixed-r-values", "2,3",
+        "--loop-cost-coef", "0.1",
+        "--ratio-mode", "cispo",
+        "--adv-norm", "rloo",
+        "--kl-coef", "0.02",
+        "--no-mask-overlong",
+        "--save-every", "1",
+    ]
+    args = train_grpo.parse_args(_grpo_e2e_args(out_dir, init_ckpt, 2, extra))
+    res = train_grpo.train_grpo(args, tokenizer=tok)
+    assert res["steps"] == 2
+    # real groups trained and the optimizer actually stepped
+    assert sum(res["effective_groups_history"]) >= 1
+    assert res["opt_steps"] >= 1
+    records = _read_metrics(out_dir)
+    log_records = [r for r in records if "grpo_loss" in r]
+    assert log_records
+    assert any(r["rollout_loops"] for r in log_records), "no mixed-r rollout loops logged"
+    for r in log_records:
+        assert r["num_loops"] is None
+        assert set(r["rollout_loops"]) <= {2, 3}
+        assert r["ratio_mode"] == "cispo"

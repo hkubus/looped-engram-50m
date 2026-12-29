@@ -155,6 +155,11 @@ class VerifiablePromptPool:
         # train-vs-holdout reward-gap monitor.
         self.holdout_prompts: list[GRPOPrompt] = []
         self.holdout_frac = float(holdout_frac)
+        if not (0.0 <= self.holdout_frac < 1.0):
+            raise ValueError(
+                f"holdout_frac must be in [0, 1), got {self.holdout_frac} "
+                "(1.0 would hold out the entire prompt pool)"
+            )
 
         if prompt_jsonl:
             self._load_prompt_jsonl(Path(prompt_jsonl))
@@ -167,15 +172,23 @@ class VerifiablePromptPool:
         The split keys on a stable sha256 of the prompt text (not the row index or
         the RNG), so the same prompts land in the holdout slice regardless of file
         row order or seed, and `sample()` can never draw them during training.
+        The train split always keeps at least one prompt: a 1-row JSONL stays
+        entirely in train, and if the hash split would empty the train split, the
+        first holdout row (file order) moves back deterministically.
         """
-        frac = min(max(self.holdout_frac, 0.0), 0.99)
-        threshold = int(round(frac * 10_000))
+        if len(self.jsonl_prompts) <= 1:
+            self.holdout_prompts = []
+            return
+        threshold = int(round(self.holdout_frac * 10_000))
         train: list[GRPOPrompt] = []
         holdout: list[GRPOPrompt] = []
         for pr in self.jsonl_prompts:
             digest = hashlib.sha256(pr.prompt.encode("utf-8")).hexdigest()
             bucket = int(digest[:8], 16) % 10_000
             (holdout if bucket < threshold else train).append(pr)
+        if not train and holdout:
+            # Never let the holdout slice empty the training pool.
+            train.append(holdout.pop(0))
         self.jsonl_prompts = train
         self.holdout_prompts = holdout
         if self.holdout_prompts:
@@ -185,6 +198,19 @@ class VerifiablePromptPool:
                 f"(holdout_frac={self.holdout_frac})",
                 flush=True,
             )
+
+    @staticmethod
+    def deterministic_subsample(
+        prompts: list[GRPOPrompt], k: int, seed: int
+    ) -> list[GRPOPrompt]:
+        """Deterministic seeded subsample of `prompts` (size <= k), stable across
+        resume: same seed + same pool -> same slice, independent of row order
+        effects from RNG state. Used for the holdout / train-slice eval sets."""
+        if k <= 0 or not prompts:
+            return []
+        if len(prompts) <= k:
+            return list(prompts)
+        return random.Random(seed).sample(list(prompts), k)
 
     def _load_prompt_jsonl(self, path: Path) -> None:
         n_dropped_task = 0
@@ -335,9 +361,17 @@ class VerifiablePromptPool:
             if (self.use_curriculum and step_frac is not None)
             else None
         )
-        if tier_weights is not None and tier_weight_mod is not None:
-            # RL-6: EMA band-pass curriculum reweights the base tier weights.
-            tier_weights = tier_weight_mod(tier_weights)
+        if tier_weight_mod is not None:
+            # RL-6 / gate P1-1: the EMA curriculum must actively reweight tiers even
+            # when the base curriculum is off (`--curriculum off` -> tier_weights
+            # None). Start from UNIFORM base tier weights in that case instead of
+            # skipping the modulator (which made --ema-curriculum a silent no-op).
+            base_weights = (
+                tier_weights
+                if tier_weights is not None
+                else (1.0 / 3.0, 1.0 / 3.0, 1.0 / 3.0)
+            )
+            tier_weights = tier_weight_mod(base_weights)
         for _ in range(n):
             if self.jsonl_prompts and self.rng.random() < self.jsonl_prob:
                 if tier_weights is not None:
@@ -392,11 +426,15 @@ class VerifiablePromptPool:
 class EMACurriculum:
     """EMA band-pass difficulty curriculum (swarm review section (2) item 6).
 
-    Tracks a per-`(family, tier)` EMA pass rate updated from ALL scored rollouts
-    (accepted + discarded + overlong-excluded, avoiding the survivorship bias of
-    accepted-only logging) and reweights tier sampling toward the target pass-rate
-    band (`p ~ target_pass`) so wasted all-wrong/all-correct rollouts drop
-    automatically. State persists in the checkpoint payload for exact resume.
+    Tracks a per-`(family, tier)` EMA pass rate updated at the PROMPT-GROUP level
+    (gate P2-5): each generated group contributes ONE observation, its pass rate
+    `n_correct / G` over ALL scored rollouts (accepted + discarded +
+    overlong-excluded, avoiding the survivorship bias of accepted-only logging),
+    so the update is invariant to the order of rollouts inside a group. Tier
+    sampling is reweighted toward the target pass-rate band (`p ~ target_pass`)
+    so wasted all-wrong/all-correct rollouts drop automatically. State persists
+    in the checkpoint payload for exact resume; explicit CLI `--ema-curriculum-alpha`
+    / `--ema-target-pass` overrides win over checkpoint values on resume.
     """
 
     # Gaussian band half-width around the target pass rate: a tier at p=0 or p=1
@@ -413,16 +451,32 @@ class EMACurriculum:
         self.stats: dict[tuple[str, int], float] = {}
         self.counts: dict[tuple[str, int], int] = {}
 
-    def update(self, family: str, tier: int, correct: bool) -> None:
+    def update(self, family: str, tier: int, observation: float) -> None:
+        """One EMA observation in [0, 1] for a (family, tier) key."""
         key = (str(family), int(tier))
-        obs = 1.0 if correct else 0.0
+        obs = min(1.0, max(0.0, float(observation)))
         prev = self.stats.get(key)
         self.stats[key] = obs if prev is None else (1.0 - self.alpha) * prev + self.alpha * obs
         self.counts[key] = self.counts.get(key, 0) + 1
 
-    def update_many(self, records: list[tuple[str, int, bool]]) -> None:
-        for family, tier, correct in records:
-            self.update(family, tier, correct)
+    def update_group(self, family: str, tier: int, group_pass_rate: float) -> None:
+        """Gate P2-5: update from ONE prompt group's aggregate pass rate, making
+        the update invariant to the order of rollouts inside the group."""
+        self.update(family, tier, group_pass_rate)
+
+    def update_many_groups(self, records: list[tuple[str, int, float]]) -> None:
+        for family, tier, pass_rate in records:
+            self.update_group(family, tier, pass_rate)
+
+    def prune_inactive_families(self, active_families: set[str]) -> int:
+        """Drop EMA state for families no longer active (e.g. removed from
+        `--task-families` between runs). Returns the number of keys pruned."""
+        active = {str(f) for f in active_families}
+        stale = [k for k in self.stats if k[0] not in active]
+        for k in stale:
+            del self.stats[k]
+            self.counts.pop(k, None)
+        return len(stale)
 
     def tier_pass_rates(self) -> dict[int, float]:
         """Count-weighted mean EMA pass rate per tier (only tiers with stats)."""
@@ -468,9 +522,17 @@ class EMACurriculum:
             "counts": {json.dumps([k[0], k[1]]): c for k, c in self.counts.items()},
         }
 
-    def load_state_dict(self, sd: dict[str, Any]) -> None:
-        self.alpha = float(sd.get("alpha", self.alpha))
-        self.target_pass = float(sd.get("target_pass", self.target_pass))
+    def load_state_dict(self, sd: dict[str, Any], *, restore_hparams: bool = False) -> None:
+        """Restore EMA stats/counts from a checkpoint.
+
+        Gate P2-5: hyperparameters (alpha / target_pass) are NOT overwritten by
+        default, so explicit CLI `--ema-curriculum-alpha` / `--ema-target-pass`
+        values win on resume; pass `restore_hparams=True` to adopt the checkpoint
+        values explicitly.
+        """
+        if restore_hparams:
+            self.alpha = float(sd.get("alpha", self.alpha))
+            self.target_pass = float(sd.get("target_pass", self.target_pass))
         self.stats = {
             (str(json.loads(k)[0]), int(json.loads(k)[1])): float(v)
             for k, v in (sd.get("stats") or {}).items()
@@ -1146,6 +1208,7 @@ def compute_grpo_token_loss(
     loss_norm: str = "token_mean",
     max_new_tokens: Optional[int] = None,
     ratio_mode: str = "token",
+    cispo_clip_low: Optional[float] = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """Compute DAPO Clip-Higher / Dr. GRPO surrogate loss + unbiased k3 KL penalty.
 
@@ -1166,9 +1229,16 @@ def compute_grpo_token_loss(
           (enforced by the caller): nucleus-mass bias compounds multiplicatively over
           `L` tokens inside a sequence-level ratio.
         - `"cispo"` (arXiv:2506.13585): detached clipped importance weight
-          `clamp(ratio, 1-clip_low, 1+clip_high).detach() * new_logp * adv`, so the
+          `clamp(ratio, cispo_low_bound, 1+clip_high).detach() * new_logp * adv`, so the
           gradient stays active outside the trust region without exploding (the clip
           only scales the per-token logp gradient instead of zeroing it).
+      cispo_clip_low (gate P1-3): lower IS clip for `ratio_mode="cispo"`, as a
+        clip-epsilon like `clip_low` (`cispo_low_bound = 1 - cispo_clip_low`).
+        DEFAULT None -> 1.0 -> `cispo_low_bound = 0.0`, i.e. UPPER-ONLY clipping
+        (MiniMax-M1 CISPO): the detached weight follows the ratio down to 0 as
+        `pi_theta -> 0` instead of being floored at `1 - clip_low = 0.8`, which
+        would amplify negative-advantage gradients ~16x at `r = 0.05`. Pass e.g.
+        0.2 to restore the old symmetric `[0.8, 1+clip_high]` behavior.
 
     Returns:
       (loss, mean_kl, clip_frac)
@@ -1199,16 +1269,23 @@ def compute_grpo_token_loss(
     if ratio_mode == "cispo":
         # CISPO: the clipped importance weight is DETACHED and multiplies the token
         # logp directly, so gradients keep flowing (scaled by the clamped weight)
-        # even for tokens far outside the trust region.
+        # even for tokens far outside the trust region. Gate P1-3: the lower bound
+        # defaults to 0.0 (UPPER-ONLY clipping, MiniMax-M1 style) so the weight
+        # follows the ratio down to 0 as pi_theta -> 0 instead of being floored at
+        # 1 - clip_low = 0.8 (which amplified negative-advantage gradients ~16x at
+        # r = 0.05). cispo_clip_low=0.2 restores the old symmetric [0.8, ...] floor.
+        cispo_low_bound = 1.0 - float(1.0 if cispo_clip_low is None else cispo_clip_low)
         ratio = torch.exp(log_ratio)
-        weight = torch.clamp(ratio, low_bound, high_bound).detach()
+        weight = torch.clamp(ratio, min=cispo_low_bound, max=high_bound).detach()
         pg_loss = -(weight * new_logp.float() * adv)
-        clip_frac = ((ratio > high_bound) | (ratio < low_bound)).float().mean()
+        clip_frac = ((ratio > high_bound) | (ratio < cispo_low_bound)).float().mean()
     else:
         if ratio_mode == "seq":
             # GSPO: one length-normalized log-ratio per SEQUENCE, clipped once at
-            # sequence level, then broadcast to all tokens of the sequence.
-            seq_log_ratio = log_ratio.mean().clamp(min=-20.0, max=20.0)
+            # sequence level, then broadcast to all tokens of the sequence. The mean
+            # of the per-token-clamped log-ratios is already inside [-20, 20], so no
+            # second clamp is needed here (gate P2-7).
+            seq_log_ratio = log_ratio.mean()
             log_ratio = seq_log_ratio.expand_as(log_ratio)
         ratio = torch.exp(log_ratio)
         clipped_ratio = torch.clamp(ratio, low_bound, high_bound)
@@ -1322,16 +1399,21 @@ def collect_dynamic_rollout_groups(
 
     RL-4 (mixed-r groups): when `generate_fn` returns a 4-tuple
     `(prompt_id_list, grouped_comps, grouped_old_lps, grouped_num_loops)`, each rollout
-    carries its own loop depth `r_i`. With `loop_cost_coef > 0` the per-rollout reward
-    used for filtering/advantages becomes `rb.total - loop_cost_coef * r_i`; at fixed r
-    this constant cancels exactly in group-centered advantages (a no-op), while under
-    mixed-r groups it no longer cancels and enables loop-depth credit assignment.
+    carries its own loop depth `r_i`. With `loop_cost_coef > 0` the reward of CORRECT
+    rollouts only (gate P1-2) becomes `rb.total - loop_cost_coef * r_i` for filtering
+    and advantages: at fixed r this constant cancels exactly in group-centered
+    advantages (a no-op), while under mixed-r groups it enables loop-depth credit
+    assignment AMONG CORRECT completions. Wrong rollouts are never loop-cost shaped,
+    so an all-wrong mixed-r group keeps its raw (zero) variance and is still filtered
+    by DAPO instead of reinforcing wrong shallow-r completions.
     `effective_group_num_loops` mirrors `effective_group_old_logprobs`.
 
-    RL-6 (EMA curriculum): `scored_records` lists `(family, tier, correct)` for ALL
-    scored rollouts (accepted + discarded + overlong-excluded, avoiding survivorship
-    bias) and `generated_reward_sum` sums raw `rb.total` over all of them (unfiltered
-    train reward for the RL-7 holdout gap monitor). `tier_weight_mod` is forwarded to
+    RL-6 (EMA curriculum, gate P2-5): `group_pass_records` lists one
+    `(family, tier, pass_rate)` entry per generated prompt group, where `pass_rate`
+    is `n_correct / G` over ALL scored rollouts of that group (accepted + discarded +
+    overlong-excluded, avoiding survivorship bias) -- a group-level aggregate that is
+    invariant to rollout order inside the group. `generated_reward_sum` sums raw
+    `rb.total` over all scored rollouts. `tier_weight_mod` is forwarded to
     `pool.sample` when set (only then, so simple duck-typed pools keep working).
     """
     effective_groups: list[
@@ -1340,7 +1422,7 @@ def collect_dynamic_rollout_groups(
     effective_group_old_logprobs: list[Optional[list[Optional[torch.Tensor]]]] = []
     effective_group_num_loops: list[Optional[list[Optional[int]]]] = []
     all_rewards: list[float] = []
-    scored_records: list[tuple[str, int, bool]] = []
+    group_pass_records: list[tuple[str, int, float]] = []
     generated_reward_sum = 0.0
     zero_var_skipped = 0
     discarded_groups = 0
@@ -1404,8 +1486,18 @@ def collect_dynamic_rollout_groups(
                 n_generated_correct += int(rb.correct)
                 n_generated_unclosed += int(rb.unclosed_think)
                 generated_reward_sum += float(rb.total)
-                # RL-6: EMA curriculum stats cover ALL scored rollouts (no survivorship bias).
-                scored_records.append((pr.family, int(pr.tier), bool(rb.correct)))
+
+            # RL-6 / gate P2-5: ONE group-level EMA observation per generated prompt
+            # group -- the pass rate over ALL scored rollouts of the group (accepted
+            # + discarded + overlong-excluded), invariant to rollout order inside
+            # the group and free of survivorship bias.
+            group_pass_records.append(
+                (
+                    pr.family,
+                    int(pr.tier),
+                    sum(int(rb.correct) for rb in scored_rbs) / max(1, len(scored_rbs)),
+                )
+            )
 
             # Overlong/unclosed masking: exclude truncated rollouts from the group's
             # loss & stats; group statistics are recomputed over included rollouts only.
@@ -1426,12 +1518,14 @@ def collect_dynamic_rollout_groups(
                 r_i = g_rs[c_i] if (g_rs is not None and c_i < len(g_rs)) else None
                 kept_comps.append(comp_ids)
                 kept_rbs.append(rb)
-                # RL-4: loop-cost shaping only bites when per-rollout r is known
-                # (mixed-r groups); at fixed r it is a constant shift that cancels
-                # exactly in group-centered advantages.
+                # RL-4 / gate P1-2: loop-cost shaping applies to CORRECT rollouts
+                # only, and only when per-rollout r is known (mixed-r groups). Wrong
+                # rollouts keep their raw reward so all-wrong groups keep zero
+                # variance and stay DAPO-filtered; at fixed r the constant shift
+                # cancels exactly in group-centered advantages anyway.
                 kept_rewards.append(
                     float(rb.total) - float(loop_cost_coef) * float(r_i)
-                    if (r_i is not None and loop_cost_coef != 0.0)
+                    if (r_i is not None and loop_cost_coef != 0.0 and rb.correct)
                     else float(rb.total)
                 )
                 kept_old_lps.append(
@@ -1484,7 +1578,7 @@ def collect_dynamic_rollout_groups(
         "effective_groups": effective_groups,
         "effective_group_old_logprobs": effective_group_old_logprobs,
         "effective_group_num_loops": effective_group_num_loops,
-        "scored_records": scored_records,
+        "group_pass_records": group_pass_records,
         "generated_reward_sum": generated_reward_sum,
         "zero_var_skipped": zero_var_skipped,
         "discarded_groups": discarded_groups,
@@ -1524,6 +1618,7 @@ def accumulate_grpo_microbatch_grads(
     scaler: Optional[torch.amp.GradScaler] = None,
     temperature: float = 1.0,
     ratio_mode: str = "token",
+    cispo_clip_low: Optional[float] = None,
 ) -> tuple[float, float, float]:
     """Microbatched logprob forward + backward gradient accumulation honoring `rollout_micro_batch`.
 
@@ -1614,6 +1709,7 @@ def accumulate_grpo_microbatch_grads(
                     loss_norm=loss_norm,
                     max_new_tokens=max_new_tokens,
                     ratio_mode=ratio_mode,
+                    cispo_clip_low=cispo_clip_low,
                 )
                 scaled = item_loss / denom
                 mb_loss = scaled if mb_loss is None else (mb_loss + scaled)
@@ -1962,9 +2058,10 @@ def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
         "--loop-cost-coef",
         type=float,
         default=0.0,
-        help="Per-loop-depth reward cost subtracted as loop_cost_coef * r_i from each "
-        "rollout's reward (only bites with --mixed-r-groups; at fixed r it cancels "
-        "exactly in group-centered advantages)",
+        help="Per-loop-depth reward cost subtracted as loop_cost_coef * r_i from CORRECT "
+        "rollouts only (gate P1-2: wrong rollouts are never shaped, so all-wrong groups "
+        "stay zero-variance and DAPO-filtered). Only bites with --mixed-r-groups; at "
+        "fixed r it cancels exactly in group-centered advantages",
     )
     p.add_argument(
         "--ema-curriculum",
@@ -1972,8 +2069,28 @@ def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
         help="EMA band-pass difficulty curriculum: track per-(family, tier) EMA pass "
         "rates from ALL scored rollouts and reweight tier sampling toward the target band",
     )
-    p.add_argument("--ema-curriculum-alpha", type=float, default=0.1)
-    p.add_argument("--ema-target-pass", type=float, default=0.5)
+    p.add_argument(
+        "--ema-curriculum-alpha",
+        type=float,
+        default=None,
+        help="EMA update rate in (0, 1]. Default: 0.1, or the checkpoint value on resume; "
+        "an explicit value here always wins over the checkpoint (gate P2-5)",
+    )
+    p.add_argument(
+        "--ema-target-pass",
+        type=float,
+        default=None,
+        help="Target pass rate in [0, 1] for the EMA band-pass. Default: 0.5, or the "
+        "checkpoint value on resume; an explicit value here always wins (gate P2-5)",
+    )
+    p.add_argument(
+        "--cispo-clip-low",
+        type=float,
+        default=1.0,
+        help="Lower IS clip epsilon for --ratio-mode cispo (cispo_low_bound = 1 - value). "
+        "Default 1.0 -> lower bound 0.0 = UPPER-ONLY clipping (MiniMax-M1 CISPO, gate "
+        "P1-3); pass 0.2 for the old symmetric [0.8, 1+clip_high] floor",
+    )
     p.add_argument(
         "--holdout-frac",
         type=float,
@@ -2074,6 +2191,17 @@ def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
         )
     if not (0.0 <= float(args.holdout_frac) < 1.0):
         raise ValueError(f"--holdout-frac must be in [0, 1), got {args.holdout_frac}")
+    if not (0.0 <= float(args.cispo_clip_low) <= 1.0):
+        raise ValueError(
+            f"--cispo-clip-low must be in [0, 1], got {args.cispo_clip_low} "
+            "(cispo_low_bound = 1 - cispo_clip_low; 1.0 = upper-only clipping)"
+        )
+    if args.ema_curriculum_alpha is not None and not (0.0 < float(args.ema_curriculum_alpha) <= 1.0):
+        raise ValueError(
+            f"--ema-curriculum-alpha must be in (0, 1], got {args.ema_curriculum_alpha}"
+        )
+    if args.ema_target_pass is not None and not (0.0 <= float(args.ema_target_pass) <= 1.0):
+        raise ValueError(f"--ema-target-pass must be in [0, 1], got {args.ema_target_pass}")
     return args
 
 
@@ -2150,6 +2278,14 @@ def train_grpo(
             "nucleus-mass bias compounds multiplicatively over L tokens inside the "
             "sequence-level log-ratio."
         )
+    # Gate P1-3: CISPO lower IS clip epsilon (default 1.0 -> lower bound 0.0 =
+    # upper-only clipping). None means "use the default" for direct callers.
+    cispo_clip_low_raw = getattr(args, "cispo_clip_low", None)
+    cispo_clip_low = (
+        float(cispo_clip_low_raw) if cispo_clip_low_raw is not None else None
+    )
+    if cispo_clip_low is not None and not (0.0 <= cispo_clip_low <= 1.0):
+        raise ValueError(f"cispo_clip_low must be in [0, 1], got {cispo_clip_low}")
 
     if args.device == "auto":
         device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
@@ -2310,14 +2446,15 @@ def train_grpo(
         req_max_loops = max(mixed_r_values)
     loop_min, loop_max = resolve_loop_range(cfg, req_min_loops, req_max_loops)
     if mixed_r_groups:
-        # Explicit --min/--max-loops (or a resumed range) still bound the candidate set.
-        requested_mixed = list(mixed_r_values)
-        mixed_r_values = [v for v in mixed_r_values if loop_min <= v <= loop_max]
-        if not mixed_r_values:
+        # Gate P2-7: RAISE on any out-of-range value instead of silently dropping
+        # it -- a silently dropped value would quietly shrink the mixed-r candidate
+        # set and bias loop-depth sampling.
+        out_of_range = [v for v in mixed_r_values if not (loop_min <= v <= loop_max)]
+        if out_of_range:
             raise ValueError(
-                f"--mixed-r-values {requested_mixed} has no value inside the resolved loop "
-                f"range [{loop_min}, {loop_max}]; adjust --min-loops/--max-loops or "
-                "--mixed-r-values"
+                f"--mixed-r-values {out_of_range} outside the resolved loop range "
+                f"[{loop_min}, {loop_max}] (requested {mixed_r_values}); adjust "
+                "--min-loops/--max-loops or --mixed-r-values"
             )
     if cfg.is_looped:
         prev_max_trained = (
@@ -2549,24 +2686,66 @@ def train_grpo(
         pool.rng.setstate(resume_payload["pool_rng_state"])
 
     # RL-6: EMA band-pass difficulty curriculum (opt-in), restored exactly on resume.
+    # Gate P2-5: explicit CLI --ema-curriculum-alpha / --ema-target-pass win over
+    # checkpoint values; otherwise the checkpoint values are kept, else defaults.
     ema_curriculum: Optional[EMACurriculum] = None
     if bool(getattr(args, "ema_curriculum", False)):
-        ema_curriculum = EMACurriculum(
-            alpha=float(getattr(args, "ema_curriculum_alpha", 0.1)),
-            target_pass=float(getattr(args, "ema_target_pass", 0.5)),
+        saved_ema_state = (
+            resume_payload.get("ema_curriculum_state")
+            if resume_payload is not None
+            else None
         )
-        if resume_payload is not None and resume_payload.get("ema_curriculum_state") is not None:
-            ema_curriculum.load_state_dict(resume_payload["ema_curriculum_state"])
+        cli_alpha = getattr(args, "ema_curriculum_alpha", None)
+        cli_target = getattr(args, "ema_target_pass", None)
+        ema_alpha = (
+            float(cli_alpha)
+            if cli_alpha is not None
+            else float((saved_ema_state or {}).get("alpha", 0.1))
+        )
+        ema_target = (
+            float(cli_target)
+            if cli_target is not None
+            else float((saved_ema_state or {}).get("target_pass", 0.5))
+        )
+        ema_curriculum = EMACurriculum(alpha=ema_alpha, target_pass=ema_target)
+        if saved_ema_state is not None:
+            # Stats/counts only: hparams were resolved above (CLI > ckpt > default).
+            ema_curriculum.load_state_dict(saved_ema_state)
+            # Gate P2-5: drop stale state for families no longer active (e.g. removed
+            # from --task-families between runs); JSONL source families stay active.
+            active_families = set(families) | {p.family for p in pool.jsonl_prompts} | {
+                p.family for p in pool.holdout_prompts
+            }
+            n_pruned = ema_curriculum.prune_inactive_families(active_families)
             print(
                 f"[grpo-resume] restored EMA curriculum state "
-                f"({len(ema_curriculum.stats)} (family, tier) keys)",
+                f"({len(ema_curriculum.stats)} (family, tier) keys, alpha={ema_curriculum.alpha}, "
+                f"target_pass={ema_curriculum.target_pass}, pruned {n_pruned} stale keys)",
                 flush=True,
             )
-    # Cap the periodic holdout eval cost at --eval-samples prompts (deterministic
-    # prefix of the fixed holdout slice).
-    holdout_eval_prompts = list(pool.holdout_prompts)
-    if holdout_eval_prompts and int(getattr(args, "eval_samples", 0)) > 0:
-        holdout_eval_prompts = holdout_eval_prompts[: max(1, int(args.eval_samples))]
+    # Gate P1-4b/P2-6: periodic holdout monitor eval sets. BOTH the holdout slice
+    # and a fixed deterministic train-JSONL slice are evaluated under the exact same
+    # greedy/eval_loops protocol (apples-to-apples gap), capped at --eval-samples and
+    # drawn as deterministic seeded subsamples (stable across resume, not raw row
+    # order). --eval-samples 0 cleanly disables the monitor.
+    holdout_eval_prompts: list[GRPOPrompt] = []
+    train_slice_eval_prompts: list[GRPOPrompt] = []
+    eval_samples_cap = int(getattr(args, "eval_samples", 0))
+    if holdout_frac > 0.0 and pool.holdout_prompts:
+        if eval_samples_cap > 0:
+            cap = max(1, eval_samples_cap)
+            holdout_eval_prompts = VerifiablePromptPool.deterministic_subsample(
+                pool.holdout_prompts, cap, seed=args.seed + 777_777
+            )
+            train_slice_eval_prompts = VerifiablePromptPool.deterministic_subsample(
+                pool.jsonl_prompts, cap, seed=args.seed + 888_888
+            )
+        else:
+            print(
+                "[grpo-warn] --holdout-frac set but --eval-samples 0; disabling the "
+                "holdout reward-gap monitor (pass --eval-samples > 0 to enable it).",
+                flush=True,
+            )
 
     # Fixed held-out synthetic eval set (distinct seed so it never overlaps train prompts)
     eval_pool = VerifiablePromptPool(
@@ -2624,9 +2803,6 @@ def train_grpo(
     eval_history: list[dict[str, Any]] = []
     zero_var_skipped_history: list[int] = []
     effective_groups_history: list[int] = []
-    # RL-7: per-step UNFILTERED mean reward (all generated rollouts) since the last
-    # eval, used for the train-vs-holdout reward-gap monitor.
-    unfiltered_reward_window: list[float] = []
     consecutive_empty_steps = 0
     t_log = time.perf_counter()
 
@@ -2743,9 +2919,11 @@ def train_grpo(
             ),
         )
         if ema_curriculum is not None:
-            # RL-6: update EMA pass rates from ALL scored rollouts (accepted +
-            # discarded + overlong-excluded) to avoid survivorship bias.
-            ema_curriculum.update_many(dyn.get("scored_records") or [])
+            # RL-6 / gate P2-5: update EMA pass rates from GROUP-LEVEL pass rates
+            # (one observation per generated prompt group, covering accepted +
+            # discarded + overlong-excluded rollouts) to avoid survivorship bias
+            # and rollout-order dependence.
+            ema_curriculum.update_many_groups(dyn.get("group_pass_records") or [])
         effective_groups_list = dyn["effective_groups"]
         effective_old_lps = dyn.get("effective_group_old_logprobs")
         effective_rs = dyn.get("effective_group_num_loops")
@@ -2763,10 +2941,6 @@ def train_grpo(
         n_generated_correct = int(dyn.get("n_generated_correct", 0))
         n_generated_unclosed = int(dyn.get("n_generated_unclosed", 0))
         overlong_excluded_rollouts = int(dyn.get("overlong_excluded_rollouts", 0))
-        # RL-7: unfiltered mean reward over ALL generated rollouts this step.
-        generated_reward_sum = float(dyn.get("generated_reward_sum", 0.0))
-        if n_generated > 0:
-            unfiltered_reward_window.append(generated_reward_sum / float(n_generated))
 
         # P1-10: consecutive-skip warning so a low-solve-rate deadlock cannot stay silent.
         if n_effective_groups == 0:
@@ -2915,6 +3089,7 @@ def train_grpo(
                     scaler=scaler,
                     temperature=eff_temp,
                     ratio_mode=ratio_mode,
+                    cispo_clip_low=cispo_clip_low,
                 )
 
                 step_ok = True
@@ -3008,7 +3183,14 @@ def train_grpo(
                 "discarded_groups": discarded_groups,
                 "total_resample_attempts": total_resample_attempts,
                 "overlong_excluded_rollouts": overlong_excluded_rollouts,
-                "num_loops": step_num_loops if step_num_loops is not None else 1,
+                # Gate P2-7: under mixed-r groups the per-step step_num_loops is NOT
+                # what rollouts used (each rollout ran its own r_i), so log null here
+                # and point at rollout_loops instead of a misleading scalar.
+                "num_loops": (
+                    None
+                    if mixed_r_groups
+                    else (step_num_loops if step_num_loops is not None else 1)
+                ),
                 "ratio_mode": ratio_mode,
                 "lr": cur_lr,
                 "sec": round(dt, 2),
@@ -3038,7 +3220,7 @@ def train_grpo(
 
         # 6. Periodic held-out verifiable eval (+ RL-7 train-vs-holdout reward gap)
         eval_due = args.eval_every > 0 and (step % args.eval_every == 0 or step == total_steps)
-        if eval_due and (eval_prompts or holdout_eval_prompts):
+        if eval_due and (eval_prompts or holdout_eval_prompts or train_slice_eval_prompts):
             eval_kw = dict(
                 max_new_tokens=args.max_new_tokens,
                 max_seq_len=eff_max_seq_len,
@@ -3056,31 +3238,30 @@ def train_grpo(
             ev: dict[str, Any] = {}
             if eval_prompts:
                 ev = evaluate_grpo_policy(model, tokenizer, eval_prompts, **eval_kw)
-            if holdout_eval_prompts:
-                # RL-7: holdout reward vs the UNFILTERED train reward window (all
-                # generated rollouts since the last eval) so prompt-pool
-                # memorization shows up immediately as a positive gap.
+            if holdout_eval_prompts and train_slice_eval_prompts:
+                # RL-7 / gate P1-4b: APPLES-TO-APPLES gap. Both the fixed holdout
+                # slice and a fixed deterministic train-JSONL slice are evaluated
+                # under the EXACT same greedy / eval_loops protocol (same eval_kw),
+                # so train_minus_holdout_reward_gap compares like with like and
+                # prompt-pool memorization shows up immediately as a positive gap.
                 hv = evaluate_grpo_policy(model, tokenizer, holdout_eval_prompts, **eval_kw)
+                tv = evaluate_grpo_policy(model, tokenizer, train_slice_eval_prompts, **eval_kw)
                 holdout_reward = float(hv.get("mean_reward", 0.0))
-                train_reward = (
-                    sum(unfiltered_reward_window) / float(len(unfiltered_reward_window))
-                    if unfiltered_reward_window
-                    else float("nan")
-                )
-                gap = train_reward - holdout_reward
+                train_slice_reward = float(tv.get("mean_reward", 0.0))
+                gap = train_slice_reward - holdout_reward
                 ev["holdout_n"] = int(hv.get("n", 0))
                 ev["holdout_acc"] = hv.get("acc")
-                ev["holdout_mean_reward"] = round(holdout_reward, 4)
-                ev["train_unfiltered_mean_reward"] = (
-                    round(train_reward, 4) if train_reward == train_reward else None
-                )
-                ev["train_minus_holdout_reward_gap"] = round(gap, 4) if gap == gap else None
+                ev["holdout_eval_reward"] = round(holdout_reward, 4)
+                ev["train_slice_n"] = int(tv.get("n", 0))
+                ev["train_slice_acc"] = tv.get("acc")
+                ev["train_slice_eval_reward"] = round(train_slice_reward, 4)
+                ev["train_minus_holdout_reward_gap"] = round(gap, 4)
                 print(
-                    f"[grpo-holdout] step {step:5d} | holdout_rew {holdout_reward:+.3f} | "
-                    f"train_rew {train_reward:+.3f} | gap {gap:+.3f} (n={ev['holdout_n']})",
+                    f"[grpo-holdout] step {step:5d} | train_slice_rew {train_slice_reward:+.3f} | "
+                    f"holdout_rew {holdout_reward:+.3f} | gap {gap:+.3f} "
+                    f"(n={ev['train_slice_n']}/{ev['holdout_n']})",
                     flush=True,
                 )
-                unfiltered_reward_window = []
             ev["step"] = step
             if eval_prompts:
                 eval_history.append(ev)
