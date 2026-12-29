@@ -24,7 +24,10 @@ Safe-merge guards (docs/NICHE_RESEARCH_SWARM_3RUNS.md bug #12, arXiv:2612.30467)
     below the gate. A rejected merge writes NO output file and exits non-zero.
   - `--eval-gate` compares two eval summary JSONs (eval_mc.py --out-json /
     eval_reasoning.py --output shapes) so a runner can promote a merged checkpoint
-    only when it matches the unmerged baseline within `--eval-tol`.
+    only when it matches the unmerged baseline within `--eval-tol`. When multi-loop
+    results (r=4 and r=8) exist in both JSONs, it also logs and enforces r=8
+    monotonicity (candidate r=8 non-regression vs baseline r=8 and vs its own r=4,
+    within `--eval-loop-tol`, default = `--eval-tol`).
 """
 
 from __future__ import annotations
@@ -145,25 +148,15 @@ def engram_exclusive_retention(
             if not isinstance(t, torch.Tensor) or t.shape != ref.shape or not t.is_floating_point():
                 skip = True
                 break
-            tensors.append(t.detach().to(dtype=torch.float32))
+            # Keep the ORIGINAL dtype here: rows are sliced per chunk and only the
+            # chunk is upcast to fp32 below (P1: stacking full fp32 copies of
+            # multi-million-row Engram tables up front cost ~2 GB peak RAM).
+            tensors.append(t.detach())
         if skip:
             continue
-        merged_t = merged_sd[key].detach().to(dtype=torch.float32)
+        merged_t = merged_sd[key].detach()
         if merged_t.shape != ref.shape:
             continue
-
-        # Non-finite weights must fail loudly, never silently skip rows.
-        for idx, t in enumerate(tensors):
-            if not bool(torch.isfinite(t).all().item()):
-                raise RetentionGateError(
-                    f"non-finite (NaN/Inf) values in source checkpoint {idx} tensor {key!r}; "
-                    f"refusing to evaluate retention on corrupted weights"
-                )
-        if not bool(torch.isfinite(merged_t).all().item()):
-            raise RetentionGateError(
-                f"non-finite (NaN/Inf) values in merged tensor {key!r}; "
-                f"refusing to evaluate retention on corrupted weights"
-            )
 
         # Normalize every tensor to [R, D] rows (1-D tensors become a single row).
         if ref.dim() == 1:
@@ -172,16 +165,33 @@ def engram_exclusive_retention(
         elif ref.dim() > 2:
             tensors = [t.reshape(t.shape[0], -1) for t in tensors]
             merged_t = merged_t.reshape(merged_t.shape[0], -1)
-        stacked = torch.stack(tensors, dim=0)  # [S, R, D]
-        s_count, r_count, _ = stacked.shape
+        s_count = len(tensors)
+        r_count = int(tensors[0].shape[0])
 
         n_contested = 0
         n_retained = 0
         for start in range(0, r_count, chunk_rows):
             end = min(start + chunk_rows, r_count)
-            chunk = stacked[:, start:end, :]  # [S, r, D]
-            merged_chunk = merged_t[start:end, :]  # [r, D]
+            # Slice rows in the original dtype FIRST, then upcast only this chunk
+            # to fp32: peak memory is bounded by S * chunk_rows * D * 4 bytes.
+            chunk = torch.stack(
+                [t[start:end, :].to(dtype=torch.float32) for t in tensors], dim=0
+            )  # [S, r, D]
+            merged_chunk = merged_t[start:end, :].to(dtype=torch.float32)  # [r, D]
             r_chunk = end - start
+
+            # Non-finite weights must fail loudly, never silently skip rows.
+            for idx in range(s_count):
+                if not bool(torch.isfinite(chunk[idx]).all().item()):
+                    raise RetentionGateError(
+                        f"non-finite (NaN/Inf) values in source checkpoint {idx} tensor {key!r}; "
+                        f"refusing to evaluate retention on corrupted weights"
+                    )
+            if not bool(torch.isfinite(merged_chunk).all().item()):
+                raise RetentionGateError(
+                    f"non-finite (NaN/Inf) values in merged tensor {key!r}; "
+                    f"refusing to evaluate retention on corrupted weights"
+                )
 
             norms = chunk.norm(dim=-1)  # [S, r]
             # Owner = largest row norm; ties break toward the LATER source index
@@ -663,7 +673,8 @@ def extract_eval_metric(summary: dict[str, Any]) -> tuple[Optional[str], Optiona
         return None, None
     for key in ("mean_acc_norm", "mean_acc"):
         val = summary.get(key)
-        if isinstance(val, (int, float)) and math.isfinite(float(val)):
+        # P2-9: bool is an int subclass — never accept it as a metric.
+        if isinstance(val, (int, float)) and not isinstance(val, bool) and math.isfinite(float(val)):
             return key, float(val)
     runs = summary.get("runs")
     if isinstance(runs, list) and runs:
@@ -672,6 +683,7 @@ def extract_eval_metric(summary: dict[str, Any]) -> tuple[Optional[str], Optiona
             for r in runs
             if isinstance(r, dict)
             and isinstance(r.get("mean_acc"), (int, float))
+            and not isinstance(r.get("mean_acc"), bool)
             and math.isfinite(float(r["mean_acc"]))
         ]
         if vals:
@@ -679,17 +691,90 @@ def extract_eval_metric(summary: dict[str, Any]) -> tuple[Optional[str], Optiona
     return None, None
 
 
+def extract_loop_accs(summary: dict[str, Any]) -> dict[int, float]:
+    """Map num_loops -> mean acc from multi-loop eval summary JSONs (P1-4, P2-9).
+
+    Supports:
+      - eval_reasoning.py --num-loops 4,6,8 output: runs[*].num_loops / mean_acc.
+      - eval_mc.py --loop-ensemble 4,6,8 output: tasks[*].ensemble.per_loop[*]
+        (num_loops / acc_norm with acc fallback), averaged over tasks.
+    Bool values are rejected (bool is an int subclass). Non-finite accs are
+    KEPT as NaN/Inf entries (P2-9) so the eval gate fails on them cleanly
+    instead of silently dropping the loop. Returns {} when no multi-loop
+    results are present.
+    """
+    per_loop: dict[int, list[float]] = {}
+    if not isinstance(summary, dict):
+        return {}
+
+    def _add(nl: Any, acc: Any) -> None:
+        if isinstance(nl, bool) or isinstance(acc, bool):
+            return
+        if isinstance(nl, (int, float)) and isinstance(acc, (int, float)):
+            if math.isfinite(float(nl)) and int(nl) >= 1:
+                per_loop.setdefault(int(nl), []).append(float(acc))
+
+    runs = summary.get("runs")
+    if isinstance(runs, list):
+        for r in runs:
+            if isinstance(r, dict):
+                _add(r.get("num_loops"), r.get("mean_acc"))
+    tasks = summary.get("tasks")
+    if isinstance(tasks, list):
+        for t in tasks:
+            if not isinstance(t, dict):
+                continue
+            ens = t.get("ensemble")
+            if not isinstance(ens, dict):
+                continue
+            per = ens.get("per_loop")
+            if isinstance(per, list):
+                for pl in per:
+                    if not isinstance(pl, dict):
+                        continue
+                    # P2-9/P2-7: prefer acc_norm (matches the eval_mc headline
+                    # metric), fall back to acc. A NaN/Inf acc_norm with no
+                    # finite acc fallback must PROPAGATE the NaN (kept by _add)
+                    # so the gate fails closed instead of dropping the loop.
+                    acc_val = pl.get("acc_norm")
+                    if isinstance(acc_val, bool) or not isinstance(acc_val, (int, float)):
+                        acc_val = pl.get("acc")
+                    elif not math.isfinite(float(acc_val)):
+                        alt = pl.get("acc")
+                        if (
+                            isinstance(alt, (int, float))
+                            and not isinstance(alt, bool)
+                            and math.isfinite(float(alt))
+                        ):
+                            acc_val = alt
+                        # else: keep the NaN/Inf so the gate fails closed.
+                    _add(pl.get("num_loops"), acc_val)
+    return {k: sum(v) / len(v) for k, v in per_loop.items() if v}
+
+
 def eval_gate_decision(
     candidate: dict[str, Any],
     baseline: dict[str, Any],
     *,
     tol: float = 0.0,
+    loop_tol: Optional[float] = None,
+    loop_pair: Optional[tuple[int, int]] = None,
 ) -> dict[str, Any]:
     """Decide whether a merged candidate eval matches the unmerged baseline.
 
     PROMOTE when both summaries yield a metric and
     candidate >= baseline - tol. Any missing/unparseable metric REJECTS (safe
     default: fall back to the unmerged checkpoint).
+
+    P1-4/P1-6 loop monotonicity: when the BASELINE has multi-loop results
+    (>= 2 distinct loop counts), the r_lo -> r_hi pair is auto-detected as
+    (min, max) of the baseline loop counts (or taken from an explicit
+    `loop_pair`), and the candidate MUST have finite results for both: a
+    missing or non-finite candidate loop result FAILS the gate
+    (never silently skips the check). When both sides have the pair, the
+    candidate's r_hi acc must not regress vs the baseline's r_hi acc and must
+    not drop below its own r_lo acc, each within `loop_tol` (default: `tol`).
+    Single-loop baselines skip the check entirely (legacy behavior).
     """
     cand_name, cand_val = extract_eval_metric(candidate)
     base_name, base_val = extract_eval_metric(baseline)
@@ -712,6 +797,86 @@ def eval_gate_decision(
     decision["promote"] = promote
     decision["reason"] = "ok" if promote else "below_baseline"
     decision["delta"] = round(cand_val - base_val, 6)
+
+    # P1-6: loop monotonicity check. Trigger: baseline has multi-loop results
+    # (or an explicit loop_pair was requested).
+    eff_loop_tol = float(tol) if loop_tol is None else float(loop_tol)
+    cand_loops = extract_loop_accs(candidate)
+    base_loops = extract_loop_accs(baseline)
+    pair: Optional[tuple[int, int]] = None
+    if loop_pair is not None and len(loop_pair) == 2:
+        pair = (int(loop_pair[0]), int(loop_pair[1]))
+    elif len(base_loops) >= 2:
+        keys = sorted(base_loops)
+        pair = (keys[0], keys[-1])
+    if pair is not None:
+        lo_r, hi_r = pair
+        loop_check: dict[str, Any] = {
+            "r_lo": lo_r,
+            "r_hi": hi_r,
+            "loop_tol": eff_loop_tol,
+            "baseline_loops": sorted(base_loops),
+            "candidate_loops": sorted(cand_loops),
+        }
+        def _finite(loops: dict[int, float], key: int) -> bool:
+            return key in loops and math.isfinite(loops[key])
+
+        missing = [
+            side
+            for side, loops in (("baseline", base_loops), ("candidate", cand_loops))
+            if not _finite(loops, lo_r) or not _finite(loops, hi_r)
+        ]
+        if missing:
+            # P1-6: missing (or non-finite) loop results on either side MUST
+            # fail the gate, never silently skip.
+            loop_check["ok"] = False
+            loop_check["missing"] = missing
+            decision["loop_check"] = loop_check
+            decision["promote"] = False
+            decision["reason"] = "loop_metric_missing:" + "+".join(missing)
+            return decision
+        # P2-9: any OTHER expected loop that is NaN/Inf also fails the gate
+        # cleanly (extract_loop_accs keeps non-finite entries precisely so they
+        # cannot be dropped silently).
+        nonfinite: list[str] = []
+        for side, loops in (("baseline", base_loops), ("candidate", cand_loops)):
+            for k, v in loops.items():
+                if math.isfinite(v):
+                    continue
+                if side == "baseline" or k in base_loops:
+                    nonfinite.append(side)
+                    break
+        if nonfinite:
+            loop_check["ok"] = False
+            loop_check["nonfinite"] = nonfinite
+            decision["loop_check"] = loop_check
+            decision["promote"] = False
+            decision["reason"] = "loop_metric_nonfinite:" + "+".join(nonfinite)
+            return decision
+        loop_check.update(
+            {
+                "candidate_r_lo": cand_loops[lo_r],
+                "candidate_r_hi": cand_loops[hi_r],
+                "baseline_r_lo": base_loops[lo_r],
+                "baseline_r_hi": base_loops[hi_r],
+                "candidate_r_hi_minus_r_lo": round(cand_loops[hi_r] - cand_loops[lo_r], 6),
+                "baseline_r_hi_minus_r_lo": round(base_loops[hi_r] - base_loops[lo_r], 6),
+                "candidate_r_hi_minus_baseline_r_hi": round(
+                    cand_loops[hi_r] - base_loops[hi_r], 6
+                ),
+            }
+        )
+        mono_ok = bool(cand_loops[hi_r] >= cand_loops[lo_r] - eff_loop_tol)
+        nonreg_ok = bool(cand_loops[hi_r] >= base_loops[hi_r] - eff_loop_tol)
+        loop_check["monotonic_ok"] = mono_ok
+        loop_check["non_regression_ok"] = nonreg_ok
+        loop_check["ok"] = mono_ok and nonreg_ok
+        decision["loop_check"] = loop_check
+        if promote and not loop_check["ok"]:
+            decision["promote"] = False
+            decision["reason"] = (
+                "loop_monotonicity" if not mono_ok else "loop_r8_below_baseline"
+            )
     return decision
 
 
@@ -793,6 +958,28 @@ def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
         default=0.0,
         help="Tolerance for --eval-gate: candidate metric may drop by at most this much",
     )
+    p.add_argument(
+        "--eval-loop-tol",
+        type=float,
+        default=None,
+        help=(
+            "Tolerance for the loop monotonicity check in --eval-gate when "
+            "multi-loop results exist (default: same as --eval-tol). The "
+            "candidate's r_hi acc must not regress vs the baseline's r_hi acc "
+            "and must not drop below its own r_lo acc beyond this tolerance."
+        ),
+    )
+    p.add_argument(
+        "--eval-loop-pair",
+        type=str,
+        default="",
+        help=(
+            "Explicit 'LO,HI' loop pair for the --eval-gate monotonicity check "
+            "(e.g. '4,8' or '2,4'). Default: auto-detect (min, max) from the "
+            "baseline's multi-loop results. When the baseline has multi-loop "
+            "results, a missing/non-finite candidate loop result REJECTS."
+        ),
+    )
     return p.parse_args(argv)
 
 
@@ -803,17 +990,63 @@ def main(argv: Optional[list[str]] = None) -> int:
         if not args.candidate_eval_json or not args.baseline_eval_json:
             print("error: --eval-gate requires --candidate-eval-json and --baseline-eval-json", file=sys.stderr)
             return 2
+        loop_pair: Optional[tuple[int, int]] = None
+        if args.eval_loop_pair.strip():
+            parts = [p.strip() for p in args.eval_loop_pair.split(",") if p.strip()]
+            if len(parts) != 2:
+                print(
+                    f"error: --eval-loop-pair must be 'LO,HI', got {args.eval_loop_pair!r}",
+                    file=sys.stderr,
+                )
+                return 2
+            try:
+                loop_pair = (int(parts[0]), int(parts[1]))
+            except ValueError:
+                print(
+                    f"error: --eval-loop-pair must be integers, got {args.eval_loop_pair!r}",
+                    file=sys.stderr,
+                )
+                return 2
+            if not (0 < loop_pair[0] < loop_pair[1]):
+                print(
+                    f"error: --eval-loop-pair must satisfy 0 < LO < HI, got {args.eval_loop_pair!r}",
+                    file=sys.stderr,
+                )
+                return 2
         with open(args.candidate_eval_json, "r", encoding="utf-8") as f:
             cand = json.load(f)
         with open(args.baseline_eval_json, "r", encoding="utf-8") as f:
             base = json.load(f)
-        decision = eval_gate_decision(cand, base, tol=args.eval_tol)
+        decision = eval_gate_decision(
+            cand, base, tol=args.eval_tol, loop_tol=args.eval_loop_tol, loop_pair=loop_pair
+        )
         print(json.dumps(decision, indent=2), flush=True)
+        loop_tag = ""
+        if "loop_check" in decision:
+            lc = decision["loop_check"]
+            r_lo, r_hi = lc.get("r_lo"), lc.get("r_hi")
+            if all(
+                k in lc
+                for k in ("candidate_r_lo", "candidate_r_hi", "baseline_r_lo", "baseline_r_hi")
+            ):
+                loop_tag = (
+                    f" loop[r{r_lo}->{r_hi}]: "
+                    f"cand={lc['candidate_r_lo']:.4f}->{lc['candidate_r_hi']:.4f} "
+                    f"base={lc['baseline_r_lo']:.4f}->{lc['baseline_r_hi']:.4f} "
+                    f"mono_ok={lc.get('monotonic_ok')} nonreg_ok={lc.get('non_regression_ok')}"
+                )
+            else:
+                # P1-3: missing/non-finite loop results must exit cleanly with
+                # REJECT (code 4), never crash with a KeyError.
+                loop_tag = (
+                    f" loop[r{r_lo}->{r_hi}]: INCOMPLETE missing={lc.get('missing')} "
+                    f"nonfinite={lc.get('nonfinite')} ok={lc.get('ok')}"
+                )
         print(
             f"[eval-gate] {'PROMOTE' if decision['promote'] else 'REJECT'}: "
             f"{decision['reason']} "
             f"(candidate={decision['candidate_value']} baseline={decision['baseline_value']} "
-            f"tol={decision['tol']})",
+            f"tol={decision['tol']}){loop_tag}",
             flush=True,
         )
         return 0 if decision["promote"] else 4

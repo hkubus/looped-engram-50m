@@ -577,7 +577,11 @@ def test_build_stage_dataset_verify_outcomes_integration(tmp_path: Path, monkeyp
     stats = p3.build_stage_dataset(
         "3b", tmp_path, tok, verify_outcomes=True, shuffle_buffer=2, verbose=False
     )
-    assert stats["verify"]["passed"] == 2
+    # P1-5: the orca_math pass is circular (gold self-extracted from the same row)
+    # -> counted as extractable_only; only the openmath_cot pass (independent
+    # expected_answer gold) counts as passed.
+    assert stats["verify"]["passed"] == 1
+    assert stats["verify"]["extractable_only"] == 1
     assert stats["verify"]["dropped_wrong"] == 1
     assert stats["verify"]["dropped_no_gold"] == 1
     rows = _read_jsonl(tmp_path / "stage3b.jsonl")
@@ -1647,7 +1651,11 @@ def test_p1_8_e2e_eval_failure_ignores_stale_json(tmp_path: Path):
 
 
 def test_p1_8_e2e_retention_gate_rejection_falls_back(tmp_path: Path):
-    res = _run_runner_wise_ft(tmp_path, {}, perturb_engram=True)
+    # P1-4: the runner now defaults to --keep-engram-from ft when no engram alpha
+    # is configured (verbatim engram copy passes the retention gate even when
+    # perturbed); force engram averaging via WISE_FT_ENGRAM_ALPHA so the perturbed
+    # engram actually trips the retention gate.
+    res = _run_runner_wise_ft(tmp_path, {"WISE_FT_ENGRAM_ALPHA": "0.3"}, perturb_engram=True)
     assert res.returncode == 0, res.stderr
     assert "retention gate" in res.stdout and "FALLBACK" in res.stdout
     best = tmp_path / "run" / "ckpt_best.pt"

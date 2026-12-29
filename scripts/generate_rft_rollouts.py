@@ -54,6 +54,12 @@ Design notes:
     allowed), and generation MUST condition on the same history that is written
     (`generate_chat` is required; legacy single-turn generators fail loudly
     instead of emitting records whose context was never seen by the model).
+    P1-8: when the formatted prompt exceeds the generator's prompt budget,
+    history is truncated at the message level exactly like
+    `chat.format_chat_prompt_ids` (oldest non-system turns dropped first), and
+    the POST-truncation history is what gets written back; prior history
+    assistant turns are marked `supervise_last_assistant_only: true` so
+    train_sft.py never supervises unverified history turns.
   - `kept_rows == 0` is a hard failure (non-zero exit, diagnostic manifest, no
     0-byte output file) unless `--allow-empty` is passed explicitly.
 
@@ -378,6 +384,142 @@ def build_generation_messages(rp: RFTPrompt, *, wrap: bool = True) -> list[dict[
     msgs = [dict(m) for m in rp.history]
     msgs.append({"role": "user", "content": build_generation_prompt(rp, wrap=wrap)})
     return msgs
+
+
+def truncate_conversation_to_prompt_budget(
+    tokenizer,
+    messages: list[dict[str, str]],
+    max_prompt_len: int,
+) -> tuple[list[dict[str, str]], dict[str, Any]]:
+    """Mirror `chat.format_chat_prompt_ids(max_prompt_len=...)` at the MESSAGE level (P1-8).
+
+    chat.py drops the oldest non-system turns while the formatted prompt exceeds
+    `max_prompt_len`, then head+tail-splices the last turn body when even one turn
+    is too long. The old code wrote the PRE-truncation history into the SFT
+    record, so the record could contain turns the model never conditioned on.
+    This helper returns the post-truncation message list that is BOTH formatted
+    for generation and written back, so the record matches the conditioned
+    context exactly. Keep in sync with chat.format_chat_prompt_ids.
+
+    Returns (effective_messages, info) with info keys: dropped_history_turns,
+    mid_truncated_last_turn, overflow_unrepresentable.
+    """
+    import chat as chat_mod
+    from config import QWEN_IM_END_TOKEN_ID, QWEN_IM_START_TOKEN_ID
+
+    max_prompt_len = int(max_prompt_len)
+    im_start = chat_mod.resolve_special_id(tokenizer, "<|im_start|>", QWEN_IM_START_TOKEN_ID)
+    im_end = chat_mod.resolve_special_id(tokenizer, "<|im_end|>", QWEN_IM_END_TOKEN_ID)
+    nl_ids = tokenizer.encode("\n", add_special_tokens=False)
+
+    conv: list[dict[str, str]] = []
+    for m in messages:
+        role = str(m.get("role", "user")).strip().lower().replace("\n", " ")
+        content = str(m.get("content", ""))
+        if role:
+            conv.append({"role": role, "content": content})
+
+    def _encode_turn(role: str, content: str) -> list[int]:
+        header = [im_start] + tokenizer.encode(f"{role}\n", add_special_tokens=False)
+        body = tokenizer.encode(content, add_special_tokens=False)
+        # Prevent special-token injection inside text from splitting turns.
+        if im_start in body or im_end in body:
+            body = [t for t in body if t != im_start and t != im_end]
+        return header + body + [im_end] + nl_ids
+
+    assistant_prefix = [im_start] + tokenizer.encode("assistant\n", add_special_tokens=False)
+
+    has_sys = bool(conv and conv[0]["role"] == "system")
+    sys_msgs = conv[:1] if has_sys else []
+    rest = [dict(m) for m in (conv[1:] if has_sys else conv)]
+    sys_ids = _encode_turn(conv[0]["role"], conv[0]["content"]) if has_sys else []
+    encoded_rest = [_encode_turn(m["role"], m["content"]) for m in rest]
+
+    info: dict[str, Any] = {
+        "dropped_history_turns": 0,
+        "mid_truncated_last_turn": False,
+        "overflow_unrepresentable": False,
+    }
+    # Drop oldest non-system turns while over budget (mirrors chat.py exactly).
+    while len(encoded_rest) > 1:
+        total = len(sys_ids) + sum(len(t) for t in encoded_rest) + len(assistant_prefix)
+        if total <= max_prompt_len:
+            break
+        encoded_rest.pop(0)
+        rest.pop(0)
+        info["dropped_history_turns"] += 1
+
+    full_len = len(sys_ids) + sum(len(t) for t in encoded_rest) + len(assistant_prefix)
+    if full_len <= max_prompt_len:
+        return [dict(m) for m in sys_msgs] + rest, info
+
+    # Even the single remaining turn exceeds the budget: mirror chat.py's
+    # head+tail splice of the last turn body, written back as decoded text.
+    if rest:
+        last = rest[-1]
+        header = [im_start] + tokenizer.encode(f"{last['role']}\n", add_special_tokens=False)
+        body = tokenizer.encode(last["content"], add_special_tokens=False)
+        if im_start in body or im_end in body:
+            body = [t for t in body if t != im_start and t != im_end]
+        closing = [im_end] + nl_ids + assistant_prefix
+        overhead = len(sys_ids) + len(header) + len(closing)
+        budget = max_prompt_len - overhead
+        # Shrink until the re-encoded splice actually fits (decode/encode
+        # round-trip can drift by a few tokens).
+        for shrink in range(9):
+            b = budget - shrink
+            if b <= 0:
+                break
+            head_n = b // 2
+            tail_n = b - head_n
+            trunc_body = (body[:head_n] + body[-tail_n:]) if tail_n > 0 else body[:head_n]
+            spliced = _decode_ids(tokenizer, trunc_body)
+            cand_ids = _encode_turn(last["role"], spliced)
+            if len(sys_ids) + len(cand_ids) + len(assistant_prefix) <= max_prompt_len:
+                info["mid_truncated_last_turn"] = True
+                return [dict(m) for m in sys_msgs] + [
+                    {"role": last["role"], "content": spliced}
+                ], info
+        # Pathological: headers alone exceed the budget. Keep only the final turn
+        # with a tail window of its body (flagged; ChatML structure is broken,
+        # same as chat.py's full[-max_prompt_len:] last-resort fallback).
+        info["overflow_unrepresentable"] = True
+        keep = max(1, max_prompt_len - len(assistant_prefix) - 4)
+        tail = body[-keep:]
+        return [{"role": last["role"], "content": _decode_ids(tokenizer, tail)}], info
+    return [dict(m) for m in sys_msgs] + rest, info
+
+
+def _effective_conversations(
+    generator,
+    conversations: list[list[dict[str, str]]],
+) -> tuple[list[list[dict[str, str]]], int, int, list[bool]]:
+    """P1-8/P2-11: apply message-level prompt-budget truncation before generation.
+
+    Returns (write_conversations, total_dropped_turns, mid_truncated_count,
+    overflow_flags) where overflow_flags[i] is True when conversation i hit the
+    pathological overflow path whose conditioned prompt cannot be represented
+    as a verbatim message list (callers must NOT write those records back).
+    Generators without a tokenizer/max_prompt_len (test stubs) pass through
+    unchanged so legacy behavior is preserved for them.
+    """
+    tok = getattr(generator, "tokenizer", None)
+    max_pl = getattr(generator, "max_prompt_len", None)
+    if tok is None or not max_pl:
+        return [[dict(m) for m in c] for c in conversations], 0, 0, [False] * len(conversations)
+    out: list[list[dict[str, str]]] = []
+    dropped_total = 0
+    mid_count = 0
+    overflow_flags: list[bool] = []
+    for conv in conversations:
+        eff, info = truncate_conversation_to_prompt_budget(tok, conv, int(max_pl))
+        if not eff and conv:
+            eff = [dict(conv[-1])]
+        dropped_total += int(info.get("dropped_history_turns", 0))
+        mid_count += int(bool(info.get("mid_truncated_last_turn")))
+        overflow_flags.append(bool(info.get("overflow_unrepresentable", False)))
+        out.append(eff)
+    return out, dropped_total, mid_count, overflow_flags
 
 
 # ---------------------------------------------------------------------------
@@ -867,6 +1009,9 @@ def run_rft(args, *, generator=None, contamination_filter=_UNSET) -> dict[str, A
     traj_rejected = 0
     outcome_rejected = 0
     correct_overflow = 0
+    multi_turn_dropped_history_turns = 0
+    multi_turn_mid_truncated_prompts = 0
+    overflow_unrepresentable_dropped = 0
     reject_reasons: Counter[str] = Counter()
     kept_lens: list[int] = []
     all_lens: list[int] = []
@@ -886,10 +1031,30 @@ def run_rft(args, *, generator=None, contamination_filter=_UNSET) -> dict[str, A
                     "preserved history is actually conditioned on during generation; "
                     "refusing to emit multi-turn records the model never saw"
                 )
-            chunk_rollouts = generator.generate_chat(conversations)
+            # P1-8: truncate at the message level exactly like
+            # chat.format_chat_prompt_ids does internally, so the written records
+            # match the history the model actually conditioned on.
+            write_conversations, dropped_turns, mid_truncated, overflow_flags = (
+                _effective_conversations(generator, conversations)
+            )
+            multi_turn_dropped_history_turns += dropped_turns
+            multi_turn_mid_truncated_prompts += mid_truncated
+            chunk_rollouts = generator.generate_chat(write_conversations)
         else:
-            chunk_rollouts = generator.generate(gen_prompts)
-        for rp, gen_prompt, rollouts in zip(chunk, gen_prompts, chunk_rollouts):
+            # P2-11: single-turn prompts go through the same message-level
+            # truncation so their written records also match the conditioned
+            # prompt (chat.format_chat_prompt_ids truncates over-long prompts).
+            conversations = [[{"role": "user", "content": gp}] for gp in gen_prompts]
+            write_conversations, _dropped, mid_truncated, overflow_flags = (
+                _effective_conversations(generator, conversations)
+            )
+            multi_turn_mid_truncated_prompts += mid_truncated
+            chunk_rollouts = generator.generate(
+                [wc[-1]["content"] if wc else gp for wc, gp in zip(write_conversations, gen_prompts)]
+            )
+        for rp, write_conv, overflow, rollouts in zip(
+            chunk, write_conversations, overflow_flags, chunk_rollouts
+        ):
             res = filter_prompt_rollouts(
                 rollouts,
                 task=rp.task,
@@ -901,31 +1066,50 @@ def run_rft(args, *, generator=None, contamination_filter=_UNSET) -> dict[str, A
             )
             prompts_seen += 1
             total_rollouts += len(rollouts)
-            correct_rollouts += res["correct_total"]
-            if res["correct_total"] > 0:
-                prompts_with_any_correct += 1
             traj_rejected += res["traj_rejected"]
             outcome_rejected += res["outcome_rejected"]
             correct_overflow += res["correct_overflow"]
             reject_reasons.update(res["reject_reasons"])
-            kept_lens.extend(res["kept_lens"])
             all_lens.extend(res["all_lens"])
             prompt_sources[rp.source] += 1
+            if overflow:
+                # P2-12: a record whose conditioned prompt cannot be represented
+                # as a verbatim message list is dropped; it must NOT inflate the
+                # correctness or kept-length statistics (only generation/filter
+                # counters above still count it).
+                overflow_unrepresentable_dropped += len(res["kept"])
+                continue
+            correct_rollouts += res["correct_total"]
+            if res["correct_total"] > 0:
+                prompts_with_any_correct += 1
+            kept_lens.extend(res["kept_lens"])
             for text in res["kept"]:
-                out_msgs: list[dict[str, str]] = [dict(m) for m in rp.history]
-                out_msgs.append({"role": "user", "content": gen_prompt})
+                # P1-8: write back the POST-truncation conversation (what the model
+                # actually conditioned on), not the pre-truncation full history.
+                out_msgs: list[dict[str, str]] = [dict(m) for m in write_conv]
                 out_msgs.append({"role": "assistant", "content": text})
+                history_turns = max(0, len(write_conv) - 1)
+                history_assistant_turns = any(
+                    str(m.get("role", "")).strip().lower() == "assistant"
+                    for m in write_conv[:-1]
+                )
                 kept_records.append(
                     {
                         "messages": out_msgs,
                         "source": f"rft_{rp.task}",
                         "has_think": "<think>" in text.lower(),
+                        # P1-8: unverified history assistant turns must NOT be
+                        # supervised; train_sft.py honors this flag in loss masking
+                        # (only the final, oracle-verified assistant turn is trained).
+                        "supervise_last_assistant_only": bool(history_assistant_turns),
                         "rft": {
                             "task": rp.task,
                             "target": rp.answer,
                             "prompt_source": rp.source,
-                            "multi_turn": bool(rp.history),
-                            "history_turns": len(rp.history),
+                            # P2-11: multi_turn reflects the WRITTEN record (post-
+                            # truncation history), not the mined prompt.
+                            "multi_turn": history_turns > 0,
+                            "history_turns": history_turns,
                         },
                     }
                 )
@@ -1054,6 +1238,14 @@ def run_rft(args, *, generator=None, contamination_filter=_UNSET) -> dict[str, A
         "kept_assistant_token_percentiles": p3._token_percentiles(kept_lens),
         "rollout_token_percentiles": p3._token_percentiles(all_lens),
         "prompt_sources": dict(prompt_sources),
+        "multi_turn": multi_turn,
+        # P1-8: history turns dropped by the prompt-budget truncation (records
+        # write back the post-truncation history the model conditioned on).
+        "multi_turn_dropped_history_turns": multi_turn_dropped_history_turns,
+        "multi_turn_mid_truncated_prompts": multi_turn_mid_truncated_prompts,
+        # P2-11: kept rollouts dropped because their conditioned prompt could not
+        # be represented as a verbatim message list (pathological overflow).
+        "overflow_unrepresentable_dropped": overflow_unrepresentable_dropped,
         "replay": replay_stats,
         "definitions": {
             "pass_at_1": "correct_rollouts / total_rollouts (per-rollout accuracy)",

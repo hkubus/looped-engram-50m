@@ -50,6 +50,9 @@ Outcome verification:
     eval_reasoning.extract_answer / is_correct verifiers, dropping rows whose
     formatted answer is wrong or unextractable (per-source `verify_*` counters in
     the manifest). Sources without ground truth (opencode, nemotron) are skipped.
+    P1-5: metamath/orca_math golds are self-extracted from the same row (no
+    independent external gold), so their matches are counted as
+    `verify_extractable_only` in the manifest, never as `verify_passed`.
 
 All dataset IDs, configs and splits below were verified live via streaming on ct124
 (datasets 5.2.0). See the module docstring of each `_iter_*` for the schema notes.
@@ -81,6 +84,8 @@ from reasoning_tasks import ContaminationFilter  # noqa: E402
 _FORBIDDEN_SUBSTRINGS = ("<|im_start|>", "<|im_end|>", "<|endoftext|>")
 _CALC_TAG_RE = re.compile(r"<<[^<>]*>>")
 _THINK_BLOCK_RE = re.compile(r"<think>\s*(.*?)\s*</think>", re.DOTALL | re.IGNORECASE)
+_THINK_TAG_RE = re.compile(r"<(/?)think>", re.IGNORECASE)
+_THINK_TAG_STRIP_RE = re.compile(r"</?think>", re.IGNORECASE)
 _META_ANS_RE = re.compile(r"the\s+answer\s+is\s*:?\s*", re.IGNORECASE)
 _NUM_RE = re.compile(r"[-+]?(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?")
 # Whole-string plain number (int/decimal, optional commas/sign/currency): these can
@@ -197,26 +202,112 @@ def extract_think_block(text: str) -> Optional[str]:
     return m.group(1).strip() if m else None
 
 
+def _think_tags_balanced(text: str) -> bool:
+    """Strict `<think>` tag balance: tags must alternate open/close, open first.
+
+    Rejects unclosed blocks, stray or reversed closes, and nested opens
+    (`<think><think>`). Sequential sibling blocks remain allowed.
+    """
+    inside = False
+    for m in _THINK_TAG_RE.finditer(text or ""):
+        if m.group(1):  # closing tag
+            if not inside:
+                return False
+            inside = False
+        else:  # opening tag
+            if inside:
+                return False
+            inside = True
+    return not inside
+
+
+def _has_empty_think_block(text: str) -> bool:
+    """True when any `<think>...</think>` block carries no content (P2-11)."""
+    for m in re.finditer(r"<think>(.*?)</think>", text or "", re.IGNORECASE | re.DOTALL):
+        if not m.group(1).strip():
+            return True
+    return False
+
+
 def format_think_response(think_text: str, final_answer: str) -> str:
-    return f"<think>\n{think_text.strip()}\n</think>\n{final_answer.strip()}"
+    # P2-1/P2-10: never double-wrap — strip residual <think>/</think> tags from
+    # the inner text so "<think><think>" cannot be produced even when the source
+    # trace carried unbalanced/nested tags. An empty trace (after stripping)
+    # is rejected outright instead of emitting an empty <think></think> block.
+    inner = _THINK_TAG_STRIP_RE.sub(" ", think_text or "").strip()
+    if not inner:
+        raise ValueError("format_think_response: empty think trace after tag stripping")
+    return f"<think>\n{inner}\n</think>\n{final_answer.strip()}"
 
 
 def _last_number(text: str) -> Optional[str]:
-    matches = _NUM_RE.findall(text or "")
+    """Return the last CLEAN plain number in `text`, or None (P1-5, gate P1-5).
+
+    Only the LAST number match is considered: if it is not a clean plain
+    number the function returns None (never falls back to an earlier number in
+    the sentence, so "We have 3 apples, so each gets 1/2" returns None, not 3).
+    Rejected as not-clean:
+      - fraction/LaTeX/exponent glue: the nearest non-space character before or
+        after the match is one of / \\ { } ^ * (catches "1/2", "1 / 2", "2+1/2",
+        "\\frac{1}{2}", "\\boxed{5}", "2^3", "10**5"),
+      - word-glued matches ("abc123", "5th"),
+      - digit runs longer than 64 digits (avoids the Python 4300-digit int
+        ValueError on inputs like "9"*5000).
+    Callers fall back to exact string / math500 comparison for non-plain answers.
+    """
+    text = text or ""
+    matches = list(_NUM_RE.finditer(text))
     if not matches:
         return None
-    raw = matches[-1].replace(",", "").replace("$", "")
+    m = matches[-1]
+    start, end = m.span()
+    raw_token = m.group(0)
+    digits = re.sub(r"\D", "", raw_token)
+    if len(digits) > 64:
+        return None
+    # P2-11: allow markdown emphasis wrapped around the final answer
+    # ("The answer is **42**" -> "42"). The markers must form a matched pair on
+    # BOTH sides of the number, so exponent/multiplication glue ("2**3",
+    # "10**5", "2 * 3") is still rejected (no closing marker after the number).
+    for marker in ("**", "__", "*", "_"):
+        if (
+            start >= len(marker)
+            and text[start - len(marker) : start] == marker
+            and text[end : end + len(marker)] == marker
+        ):
+            start -= len(marker)
+            end += len(marker)
+            break
+    # Immediate characters catch word-glued matches ("abc123", "5th").
+    before = text[start - 1] if start > 0 else ""
+    after = text[end] if end < len(text) else ""
+    if before.isalnum() or after.isalnum():
+        return None
+    # Nearest NON-SPACE characters catch spaced fractions/exponents ("1 / 2",
+    # "2 ^ 3") that an immediate-character check would miss.
+    glue = ("/", "\\", "{", "}", "^", "*")
+    i = start - 1
+    while i >= 0 and text[i] in " \t":
+        i -= 1
+    if i >= 0 and text[i] in glue:
+        return None
+    j = end
+    while j < len(text) and text[j] in " \t":
+        j += 1
+    if j < len(text) and text[j] in glue:
+        return None
+    raw = raw_token.replace(",", "").replace("$", "")
     try:
         from decimal import Decimal, InvalidOperation
 
         val = Decimal(raw)
-    except InvalidOperation:
+        if not val.is_finite():
+            return None
+        if val == val.to_integral_value():
+            return str(int(val))
+        return format(val.normalize(), "f")
+    except (InvalidOperation, ValueError, ArithmeticError):
         return None
-    if not val.is_finite():
-        return None
-    if val == val.to_integral_value():
-        return str(int(val))
-    return format(val.normalize(), "f")
 
 
 def _percentile(sorted_vals: list[int], pct: float) -> float:
@@ -277,6 +368,44 @@ def _eval_prompt_fields(task: str) -> tuple[str, Optional[str], str, Callable[[d
         return ("baber/piqa", None, "validation", lambda r: _clean_text(r.get("goal")))
     if task == "arc_easy":
         return ("allenai/ai2_arc", "ARC-Easy", "test", lambda r: _clean_text(r.get("question")))
+    if task == "arc_challenge":
+        return ("allenai/ai2_arc", "ARC-Challenge", "test", lambda r: _clean_text(r.get("question")))
+    if task == "sciq":
+        # Mirror eval_mc.py: ctx = f"{support.lstrip()}\nQuestion: {question}\nAnswer:"
+        # (allenai/sciq test split, the lm-eval-harness reference split).
+        return (
+            "allenai/sciq",
+            None,
+            "test",
+            lambda r: (
+                f"{_clean_text(r.get('support')).lstrip()}\n"
+                f"Question: {_clean_text(r.get('question'))}"
+            ).strip(),
+        )
+    if task == "lambada":
+        # Mirror eval_mc.py load_gen_task: EleutherAI/lambada_openai test split,
+        # context = text minus the final word (the target is the last word).
+        return (
+            "EleutherAI/lambada_openai",
+            None,
+            "test",
+            lambda r: " ".join(str(r.get("text") or "").split(" ")[:-1]),
+        )
+    if task == "math500":
+        # Mirror eval_reasoning.py: HuggingFaceH4/MATH-500 test split, `problem`.
+        return ("HuggingFaceH4/MATH-500", None, "test", lambda r: _clean_text(r.get("problem")))
+    if task == "mmlu_pro":
+        # Mirror eval_reasoning.py: TIGER-Lab/MMLU-Pro test split, question plus
+        # the (A)..(J) options block.
+        def _mmlu_pro_prompt(r: dict) -> str:
+            q = _clean_text(r.get("question"))
+            opts = list(r.get("options") or [])
+            lines = [
+                f"({chr(ord('A') + i)}) {str(o).strip()}" for i, o in enumerate(opts[:10])
+            ]
+            return f"{q}\nOptions:\n" + "\n".join(lines) if lines else q
+
+        return ("TIGER-Lab/MMLU-Pro", None, "test", _mmlu_pro_prompt)
     if task == "winogrande":
         return (
             "allenai/winogrande",
@@ -288,7 +417,8 @@ def _eval_prompt_fields(task: str) -> tuple[str, Optional[str], str, Callable[[d
 
 
 DEFAULT_EVAL_TASKS = ("gsm8k", "svamp", "bbh_bool", "bbh_nav", "bbh_track3",
-                      "hellaswag", "piqa", "arc_easy", "winogrande")
+                      "hellaswag", "piqa", "arc_easy", "arc_challenge", "winogrande",
+                      "sciq", "lambada", "math500", "mmlu_pro")
 
 
 def build_contamination_filter(
@@ -298,20 +428,30 @@ def build_contamination_filter(
     ngram_size: int = 13,
     overlap_threshold: float = 0.75,
     verbose: bool = True,
+    strict_tasks: Iterable[str] = (),
+    allow_partial: bool = False,
 ) -> ContaminationFilter:
     """Build a ContaminationFilter from live HF eval splits (+ optional local cache JSONs).
 
     Uses 13-gram shingles by default (tighter than the 8-gram default) since our
     training prompts are short; exact-hash and short-prompt containment still apply.
+
+    P1-6/P1-7 (fail closed): every requested task must index > 0 rows without
+    exception. A task that fails to index or indexes 0 rows RAISES loudly when
+    it was explicitly requested (strict_tasks) OR when `allow_partial` is False
+    (the default: default tasks are strict too, so a silent partial decontam
+    index cannot happen). Only with allow_partial=True do non-explicit default
+    tasks degrade to a warning. --no-decontam remains the explicit opt-out.
     """
+    strict = {str(t).strip() for t in strict_tasks if str(t).strip()}
     cf = ContaminationFilter(ngram_size=ngram_size, overlap_threshold=overlap_threshold)
     for task in eval_tasks:
+        n = 0
         try:
             from datasets import load_dataset
 
             ds_id, config, split, field_fn = _eval_prompt_fields(task)
             ds = load_dataset(ds_id, config, split=split, streaming=True)
-            n = 0
             for row in ds:
                 if limit_per_task and n >= limit_per_task:
                     break
@@ -321,7 +461,17 @@ def build_contamination_filter(
                     n += 1
             if verbose:
                 print(f"[decontam] {task}: indexed {n} eval prompts from {ds_id}/{split}", flush=True)
-        except Exception as exc:  # never let one eval source kill the build
+            if n == 0:
+                raise ValueError(f"indexed 0 rows from {ds_id}/{split}")
+        except Exception as exc:
+            if task in strict or not allow_partial:
+                raise ValueError(
+                    f"[decontam] eval task {task!r} failed to index "
+                    f"({type(exc).__name__}: {exc}); aborting instead of silently "
+                    f"training with a partial decontamination index "
+                    f"(pass --allow-partial-decontam to warn-and-continue for "
+                    f"default tasks, or --no-decontam to opt out entirely)"
+                ) from exc
             print(f"[decontam][warn] {task}: failed to index ({type(exc).__name__}: {exc})", flush=True)
     if eval_cache_dir:
         added = cf.load_eval_cache_dir(eval_cache_dir)
@@ -608,12 +758,22 @@ def format_openmath_row(
         return None
     if contamination_filter is not None and contamination_filter.is_contaminated(problem):
         return None
+    # P2-10: check think-tag balance across the FULL solution, not just the
+    # extracted block (a balanced first block can hide unbalanced trailing tags).
+    if _THINK_TAG_RE.search(solution) and not _think_tags_balanced(solution):
+        return None
     think = extract_think_block(solution)
     if think is None:
         # No explicit think block: use the whole solution as the trace if it is short.
+        # P2-1: never reuse a solution carrying unbalanced/nested think tags.
+        if _THINK_TAG_RE.search(solution):
+            return None
         think = solution
     think = strip_calc_tags(think)
     if not think or has_degenerate_repetition(think):
+        return None
+    if _THINK_TAG_RE.search(think):
+        # P2-1: residual (nested) think tags inside the extracted trace.
         return None
 
     # Final answer: prefer \boxed{...} from the solution, else a clean numeric.
@@ -670,9 +830,16 @@ def format_opencode_row(
         return None
     if contamination_filter is not None and contamination_filter.is_contaminated(problem):
         return None
+    # P2-10: check think-tag balance across the FULL output, not just the
+    # extracted block.
+    if _THINK_TAG_RE.search(output) and not _think_tags_balanced(output):
+        return None
     think = extract_think_block(output)
     if think is None:
         return None  # require an explicit trace; bare code dumps teach nothing
+    if _THINK_TAG_RE.search(think):
+        # P2-1: residual (nested) think tags inside the extracted trace.
+        return None
     if not think or has_degenerate_repetition(think):
         return None
     code = solution
@@ -718,6 +885,12 @@ def format_openr1_row(
         return None
     if has_degenerate_repetition(solution):
         return None
+    # P2-1: never pass through unbalanced/nested think tags.
+    if _THINK_TAG_RE.search(solution) and not _think_tags_balanced(solution):
+        return None
+    # P2-11: reject empty <think>\n\n</think> blocks (no reasoning content).
+    if _has_empty_think_block(solution):
+        return None
     # Keep the solution as-is when it already ends with a boxed answer; otherwise
     # append one from the `answer` field, preserving exact fractions/expressions
     # verbatim (the numeric fallback would corrupt "1/2" -> "2").
@@ -737,9 +910,12 @@ def format_openr1_row(
         {"role": "user", "content": problem},
         {"role": "assistant", "content": assistant_text},
     ]
+    # P2-1: compute has_think accurately from the final assistant text instead of
+    # hardcoding False (OpenR1 solutions may carry <think> blocks).
+    has_think = bool(_THINK_TAG_RE.search(assistant_text))
     return _finalize_chatml_record(
         msgs, source_tag, tokenizer, max_assistant_tokens, max_total_tokens,
-        contamination_filter, filter_slop=False, english_only=False, has_think=False,
+        contamination_filter, filter_slop=False, english_only=False, has_think=has_think,
     )
 
 
@@ -913,6 +1089,14 @@ _STAGE3B_GROUND_TRUTH: dict[str, Callable[[dict[str, Any]], Optional[tuple[str, 
     "openr1_math": _gt_openr1,
 }
 
+# P1-5: sources whose "gold" is self-extracted from the SAME row text that the
+# formatter turns into the training answer (MetaMath's response tail, OrcaMath's
+# answer field). No independent external gold exists in the row, so a matching
+# verification only proves the formatted answer is extractable and self-consistent
+# (circular), NOT that it is correct. These are counted as `extractable_only`,
+# never as `passed`.
+_CIRCULAR_GT_SOURCES = frozenset({"metamath", "orca_math"})
+
 
 def _load_eval_verifiers() -> tuple[Callable, Callable]:
     """Import the exact eval verifiers lazily (only when --verify-outcomes is on)."""
@@ -937,15 +1121,19 @@ def verify_formatted_outcome(
     `verify_*` keys in `reject_reasons`; passes/skips are counted in
     `verify_stats`. Sources without a ground-truth extractor are always kept
     (counted as skipped_no_gt_source).
+
+    P1-5: metamath/orca_math golds are self-extracted from the same row text
+    (no independent external gold), so a match there is counted as
+    `extractable_only` (extractable + self-consistent), never as `passed`.
     """
     gt_fn = _STAGE3B_GROUND_TRUTH.get(source_tag)
     if gt_fn is None:
-        verify_stats["skipped_no_gt_source"] += 1
+        verify_stats["skipped_no_gt_source"] = verify_stats.get("skipped_no_gt_source", 0) + 1
         return True
     gt = gt_fn(raw_row)
     if gt is None:
         reject_reasons["verify_no_gold"] += 1
-        verify_stats["dropped_no_gold"] += 1
+        verify_stats["dropped_no_gold"] = verify_stats.get("dropped_no_gold", 0) + 1
         return False
     task, gold = gt
     if extract_answer_fn is None or is_correct_fn is None:
@@ -962,7 +1150,7 @@ def verify_formatted_outcome(
         pred = None
     if pred is None:
         reject_reasons["verify_no_pred"] += 1
-        verify_stats["dropped_no_pred"] += 1
+        verify_stats["dropped_no_pred"] = verify_stats.get("dropped_no_pred", 0) + 1
         return False
     try:
         correct = bool(is_correct_fn(task, pred, gold))
@@ -970,9 +1158,14 @@ def verify_formatted_outcome(
         correct = False
     if not correct:
         reject_reasons["verify_wrong"] += 1
-        verify_stats["dropped_wrong"] += 1
+        verify_stats["dropped_wrong"] = verify_stats.get("dropped_wrong", 0) + 1
         return False
-    verify_stats["passed"] += 1
+    if source_tag in _CIRCULAR_GT_SOURCES:
+        # Circular self-extracted gold (P1-5): keep the row but count it as
+        # extractable_only, never as a verified pass.
+        verify_stats["extractable_only"] = verify_stats.get("extractable_only", 0) + 1
+        return True
+    verify_stats["passed"] = verify_stats.get("passed", 0) + 1
     return True
 
 
@@ -1055,6 +1248,7 @@ def build_stage_dataset(
     }
     verify_stats = {
         "passed": 0,
+        "extractable_only": 0,
         "dropped_wrong": 0,
         "dropped_no_pred": 0,
         "dropped_no_gold": 0,
@@ -1587,7 +1781,9 @@ def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
                    help="Verify Stage 3b rows against their source ground-truth answers "
                         "using the exact eval_reasoning.extract_answer/is_correct verifiers; "
                         "rows with wrong or unextractable answers are dropped with clear "
-                        "per-source counters (sources without ground truth are skipped).")
+                        "per-source counters (sources without ground truth are skipped). "
+                        "metamath/orca_math golds are self-extracted from the same row, so "
+                        "their matches count as verify_extractable_only, not verify_passed.")
     p.add_argument("--truncate-long-traces", action="store_true",
                    help="Instead of rejecting over-long reasoning traces, keep a bounded "
                         "prefix (sentence boundary) plus the final answer. Off by default: "
@@ -1595,6 +1791,11 @@ def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
     # Decontamination
     p.add_argument("--no-decontam", action="store_true",
                    help="Skip building the eval contamination index (not recommended).")
+    p.add_argument("--allow-partial-decontam", action="store_true",
+                   help="Allow default (non-explicitly-requested) eval tasks to warn-and-"
+                        "continue when they fail to index or index 0 rows. Default: fail "
+                        "closed — every requested task must index > 0 rows or the build "
+                        "aborts (explicitly requested --eval-tasks entries always abort).")
     p.add_argument("--eval-tasks", type=str, default=",".join(DEFAULT_EVAL_TASKS))
     p.add_argument("--eval-cache-dir", type=str, default="",
                    help="Optional dir of eval_reasoning.py cache JSONs to also index.")
@@ -1631,13 +1832,29 @@ def main(argv: Optional[list[str]] = None) -> None:
     contamination_filter: Optional[ContaminationFilter] = None
     if not args.no_decontam:
         tasks = [t.strip() for t in args.eval_tasks.split(",") if t.strip()]
+        # P1-6: an explicitly requested --eval-tasks entry must index or abort.
+        raw_argv = list(argv) if argv is not None else sys.argv[1:]
+        eval_tasks_explicit = any(
+            a == "--eval-tasks" or a.startswith("--eval-tasks=") for a in raw_argv
+        )
         contamination_filter = build_contamination_filter(
             eval_tasks=tasks,
             eval_cache_dir=args.eval_cache_dir,
             limit_per_task=args.eval_limit_per_task,
             ngram_size=args.decontam_ngram,
             overlap_threshold=args.decontam_threshold,
+            strict_tasks=tasks if eval_tasks_explicit else (),
+            allow_partial=bool(getattr(args, "allow_partial_decontam", False)),
         )
+        if contamination_filter.num_eval_items == 0:
+            # P1-6: fail closed — never build SFT data with an empty decontamination
+            # index unless --no-decontam was passed explicitly.
+            raise SystemExit(
+                "prepare_stage3_sft: decontamination index is EMPTY (num_eval_items == 0); "
+                "failing closed rather than building SFT data with no eval decontamination. "
+                "Fix the eval source indexing (see [decontam] warnings above) or pass "
+                "--no-decontam explicitly to opt out."
+            )
 
     stages = ["3a", "3b"] if args.stage == "both" else [args.stage]
     for stage in stages:
