@@ -1313,8 +1313,8 @@ _NUMERIC_CHARS_RE = re.compile(r"^[\s\d.,+$€£%()\[\]{}\"'-]+$")
 # Power expressions are judged by exponent MAGNITUDE (not digit count) so legitimate
 # answers like `2^{2024}` stay allowed while `10**(50000)` / `2^{99999}` are rejected.
 _MAX_SAFE_POWER_EXPONENT = 10000
-_POWER_RE = re.compile(r"(?:\*\*|\^)\s*[\(\{]?\s*([-+]?\d+)")
-_NESTED_POWER_RE = re.compile(r"(?:\*\*|\^)\s*[\(\{][^)\}]*[\*\^]")
+_POWER_RE = re.compile(r"(?:\*\*|\^)\s*[+-]*\s*[\(\{]?\s*([-+]?\d+)")
+_NESTED_POWER_RE = re.compile(r"(?:\*\*|\^)\s*[+-]*\s*[\(\{][^)\}]*[\*\^]")
 # Factorials with large N (N > 200 or 3+ digits) can hang sympy simplification.
 _MAX_SAFE_FACTORIAL_N = 200
 _FACTORIAL_FUNC_RE = re.compile(r"factorial\s*\(\s*([-+]?\d+)\s*\)", re.IGNORECASE)
@@ -1323,7 +1323,7 @@ _FACTORIAL_BANG_RE = re.compile(r"(\d+)\s*!")
 _LONG_DIGIT_RUN_RE = re.compile(r"\d{65,}")
 # Right-chained power towers without grouping (e.g. `9**9**9`, `a^b^c`).
 _RIGHT_CHAINED_POWER_RE = re.compile(
-    r"(?:\*\*|\^)\s*[-+]?(?:[A-Za-z0-9_.]+)\s*(?:\*\*|\^)"
+    r"(?:\*\*|\^)\s*[+-]*\s*(?:[A-Za-z0-9_.]+)\s*(?:\*\*|\^)"
 )
 # SymPy function calls are only safe for a small whitelist of math basics; any other
 # attached `word(` (binomial, gamma, fibonacci, lucas, rf, ff, subfactorial, bell,
@@ -1342,15 +1342,16 @@ _SAFE_FUNC_NAMES = frozenset(
 # `So the answer (in dollars) is 11` or `Option (B) 11` stays allowed.
 _DANGEROUS_SPACED_FUNC_NAMES = frozenset(
     {
-        "fac", "binomial", "gamma", "fibonacci", "lucas", "tribonacci",
+        "fac", "factorial2", "binomial", "gamma", "fibonacci", "lucas", "tribonacci",
         "rf", "ff", "risingfactorial", "fallingfactorial", "subfactorial",
         "primorial", "bell", "bernoulli", "catalan", "harmonic", "stirling",
-        "euler", "partition", "npartitions", "multinomial", "mobius",
+        "euler", "partition", "partitions", "npartitions", "multinomial", "mobius",
         "totient", "divisors", "prime", "primerange", "nextprime", "prevprime",
-        "isprime", "factorint", "summation", "product", "zeta", "polylog",
-        "lerchphi", "hyper", "meijerg", "expand", "simplify", "integrate",
-        "limit", "series", "solve", "nsolve", "evalf", "eval", "exec",
-        "compile", "open", "getattr", "__import__",
+        "isprime", "factor", "factorint", "sum", "summation", "product", "pow",
+        "poly", "matrix", "zeta", "polylog", "lerchphi", "hyper", "meijerg",
+        "expand", "simplify", "integrate", "integral", "derivative", "limit",
+        "series", "solve", "nsolve", "evalf", "sympify", "parse_expr", "range",
+        "eval", "exec", "compile", "open", "getattr", "__import__",
     }
 )
 _ATTACHED_FUNC_CALL_RE = re.compile(r"([A-Za-z_][A-Za-z0-9_]*)\(")
@@ -1435,20 +1436,22 @@ def _chained_power(text: str) -> bool:
                     depth -= 1
                 j += 1
             inner = text[i + 1 : j - 1] if depth == 0 else text[i + 1 :]
-            if _has_power_op(inner):
-                # Grouped exponent containing a power: `a**(b**c)`, `a^{b^c}`
-                k = i - 1
-                while k >= 0 and text[k].isspace():
-                    k -= 1
-                if (k >= 0 and text[k] == "^") or (k >= 1 and text[k - 1 : k + 1] == "**"):
-                    return True
-                # Grouped base containing a power raised to another power: `(10**999)**999`
-                if depth == 0:
-                    m = j
-                    while m < n and text[m].isspace():
-                        m += 1
-                    if (m < n and text[m] == "^") or (m + 1 < n and text[m : m + 2] == "**"):
-                        return True
+            # Preceding power operator (skipping whitespace and unary +/-): e.g. `9**(9)`, `9**+(9**9)`
+            k = i - 1
+            while k >= 0 and (text[k].isspace() or text[k] in "+-"):
+                k -= 1
+            prev_is_pow = (k >= 0 and text[k] == "^") or (k >= 1 and text[k - 1 : k + 1] == "**")
+            # Trailing power operator: e.g. `(9)**9`, `(10**999)**999`
+            next_is_pow = False
+            if depth == 0:
+                m = j
+                while m < n and text[m].isspace():
+                    m += 1
+                next_is_pow = (m < n and text[m] == "^") or (m + 1 < n and text[m : m + 2] == "**")
+            # Reject both grouped power chains (`9**(9)**9`, `9^{9}^{9}`) and
+            # nested powers inside a grouped base or exponent (`(10**999)**999`, `9**-(9**9)`).
+            if (prev_is_pow and next_is_pow) or (_has_power_op(inner) and (prev_is_pow or next_is_pow)):
+                return True
         i += 1
     return False
 
