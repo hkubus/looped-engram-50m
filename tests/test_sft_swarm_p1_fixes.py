@@ -2005,6 +2005,7 @@ def test_sympy_implicit_multiplication_round5():
     # adjacent letters/digits resolve through sympy's implicit multiplication
     assert eval_reasoning.math_answers_equal("2xa", "2*a*x") is True
     assert eval_reasoning.math_answers_equal("2x", "x*2") is True
+    assert eval_reasoning.math_answers_equal("base20 + 1", "1 + base20") is True
     # denied functions still never reach sympy, even when small
     assert eval_reasoning._try_sympy_equal("factorial(3)", "6") is None
     assert eval_reasoning._try_sympy_equal("binomial(4,2)", "6") is None
@@ -2063,3 +2064,82 @@ def test_eval_gate_mc_nan_acc_norm_without_acc_fails_closed():
         {"num_loops": 4, "acc": 0.3, "acc_norm": float("nan")},
     ]}}]}
     assert merge_wise_ft.extract_loop_accs(mc_fallback)[4] == pytest.approx(0.3)
+
+
+# ---------------------------------------------------------------------------
+# Gate round 6: P0-1 RCE via parse_expr fallback + P0-2 remaining hangs
+# ---------------------------------------------------------------------------
+
+
+def test_sympy_rce_payloads_rejected_no_side_effects(capsys):
+    """P0-1 round 6: RCE reproducers reject fast with zero side effects."""
+    payloads = [
+        "a b + __import__('sys').version_info[0]",
+        "print(12345)",
+        "a b + print(12345)",
+        "eye(2000)",
+        "zeros(2000)",
+        "catalan(50000)",
+        "harmonic(50000)",
+        "a b + eye(2000)",
+        "pow(10, 999999)",
+        "foo.bar",
+        "(1).bit_length",
+        "x.__class__",
+    ]
+    capsys.readouterr()
+    for payload in payloads:
+        start = time.perf_counter()
+        result = eval_reasoning.math_answers_equal(payload, "1")
+        elapsed = time.perf_counter() - start
+        assert result is False, payload
+        assert elapsed < 0.005, f"{payload!r} took {elapsed * 1000:.1f}ms"
+    captured = capsys.readouterr()
+    assert captured.out == "", f"stdout side effect: {captured.out!r}"
+
+
+def test_sympy_unknown_calls_are_definitive_rejects():
+    """P0-1 round 6: unknown ast.Call returns False, never None."""
+    assert eval_reasoning._sympy_ast_check("print(12345)") is False
+    assert eval_reasoning._sympy_ast_check("eye(2000)") is False
+    assert eval_reasoning._sympy_ast_check("pow(10, 999999)") is False
+    assert eval_reasoning._sympy_ast_check("factorial(3)") is False
+    # only python SyntaxError (implicit multiplication) may return None
+    assert eval_reasoning._sympy_ast_check("2xa") is None
+    # single-letter implicit multiplication is rewritten before the check
+    assert eval_reasoning._sympy_expr_to_py("x(x+1)") == "x*(x+1)"
+    # raw pre-filter: attribute access and non-allowlisted calls rejected
+    assert eval_reasoning._sympy_raw_input_ok("foo.bar") is False
+    assert eval_reasoning._sympy_raw_input_ok("(1).bit_length") is False
+    assert eval_reasoning._sympy_raw_input_ok("print(12345)") is False
+    assert eval_reasoning._sympy_raw_input_ok("2*x + 1") is True
+    assert eval_reasoning._sympy_raw_input_ok("0.5 + 1.25") is True
+
+
+def test_sympy_round6_hang_payloads_reject_fast():
+    """P0-2 round 6: compound exp args and multinomial expansions reject fast."""
+    payloads = [
+        "floor(exp(10**10))",
+        "sin(exp(10**10))",
+        "floor(exp(99*99*99))",
+        "sin(exp(99*99*99))",
+        "(a+b+c+d+e+f+g+h)**8",
+        "((a+b+c)**3 + d)**3",
+    ]
+    for payload in payloads:
+        start = time.perf_counter()
+        result = eval_reasoning.math_answers_equal(payload, "1")
+        elapsed = time.perf_counter() - start
+        assert result is False, payload
+        assert elapsed < 0.005, f"{payload!r} took {elapsed * 1000:.1f}ms"
+        assert eval_reasoning._try_sympy_equal(payload, "1") is None
+    # term-bound sanity: small expansions still allowed
+    assert eval_reasoning._sympy_ast_check("(x+1)**2") is True
+    assert eval_reasoning._sympy_ast_check("(a+b)*(c+d)") is True
+    assert eval_reasoning._sympy_ast_check("(a+b+c+d+e+f+g+h)**8") is False
+    # exp arg rules
+    assert eval_reasoning._sympy_ast_check("exp(50)") is True
+    assert eval_reasoning._sympy_ast_check("exp(150)") is False
+    assert eval_reasoning._sympy_ast_check("exp(x)") is True
+    assert eval_reasoning._sympy_ast_check("exp(2**3)") is False
+    assert eval_reasoning._sympy_ast_check("exp(exp(2))") is False
