@@ -50,9 +50,9 @@ from config import (
 from eval_reasoning import (
     _format_and_truncate_chatml_prompt,
     _format_chatml_prompt,
+    extract_answer,
     extract_numeric_answer,
     format_task_prompt,
-    normalize_number,
 )
 from model import (
     LoopedKVCache,
@@ -70,7 +70,12 @@ from reasoning_tasks import (
     analyze_think_format,
     curriculum_tier_weights,
     generate_verifiable_example,
+    has_dangerous_numerics,
+    is_safe_numeric_input,
+    raw_answer_candidate,
+    safe_normalize_number,
     score_grpo_response,
+    tail_has_huge_plain_number,
 )
 from tokenizer_utils import load_qwen_tokenizer
 from train import (
@@ -88,6 +93,22 @@ from train import (
 # ---------------------------------------------------------------------------
 # Prompt pool (programmatic synthetic + optional verifiable JSONL)
 # ---------------------------------------------------------------------------
+
+# eval_task values the verifiable reward can actually score (extract_answer dispatch).
+# JSONL rows with any other task (e.g. "mc") are dropped at load instead of being
+# accepted and scored as format-only noise.
+SUPPORTED_VERIFIABLE_EVAL_TASKS = frozenset(
+    {"gsm8k", "svamp", "bbh_bool", "bbh_nav", "bbh_track3", "math500", "mmlu_pro"}
+)
+
+
+def _first_present_str(rec: dict[str, Any], keys: tuple[str, ...]) -> str:
+    """First present, non-empty string value among `keys` (preserves numeric 0)."""
+    for k in keys:
+        v = rec.get(k)
+        if v is not None and str(v).strip() != "":
+            return str(v).strip()
+    return ""
 
 
 @dataclass
@@ -132,33 +153,90 @@ class VerifiablePromptPool:
             self._load_prompt_jsonl(Path(prompt_jsonl))
 
     def _load_prompt_jsonl(self, path: Path) -> None:
+        n_dropped_task = 0
+        n_dropped_target = 0
         with path.open("r", encoding="utf-8") as f:
             for line in f:
                 if not line.strip():
                     continue
                 rec = json.loads(line)
-                q = str(rec.get("question", rec.get("prompt", ""))).strip()
+                messages = rec.get("messages")
+                target_from_prose = False
+                if isinstance(messages, list) and messages:
+                    # P1-12: accept ChatML `messages`-format rows (Stage 3a / MC replay
+                    # JSONL) in the RL prompt pool. The question is the final user turn;
+                    # the verifiable target comes from an explicit answer field or the
+                    # final assistant turn. Rows with no derivable target are skipped
+                    # (they cannot be scored by the verifiable reward).
+                    norm = self._normalize_messages_row(rec, messages)
+                    if norm is None:
+                        continue
+                    q, raw_target, prompt_text, target_from_prose = norm
+                else:
+                    q = str(rec.get("question", rec.get("prompt", ""))).strip()
+                    raw_target = _first_present_str(rec, ("target", "answer"))
+                    prompt_text = (
+                        str(rec["formatted_prompt"]) if rec.get("formatted_prompt") else ""
+                    )
                 if not q:
                     continue
                 if self.contamination_filter is not None and self.contamination_filter.is_contaminated(q):
                     continue
                 eval_task = str(rec.get("eval_task", rec.get("task", "gsm8k"))).strip()
-                raw_target = str(rec.get("target", rec.get("answer", ""))).strip()
+                if eval_task not in SUPPORTED_VERIFIABLE_EVAL_TASKS:
+                    # Unsupported task (e.g. "mc"): drop instead of accepting and
+                    # scoring format-only noise.
+                    n_dropped_task += 1
+                    continue
+                opts = rec.get("options") if isinstance(rec.get("options"), dict) else {}
+                if target_from_prose:
+                    # P1 (round 2): reduce a prose assistant-turn target to the clean
+                    # task-specific answer BEFORE storage, so raw
+                    # `<think>...</think>\n\\boxed{...}` prose never becomes
+                    # GRPOPrompt.target. Guard the raw candidate FIRST: a
+                    # `#### 1e999999` tail would otherwise be split into the
+                    # harmless-looking target '999999' by extract_numeric_answer.
+                    raw_cand = raw_answer_candidate(eval_task, raw_target)
+                    if has_dangerous_numerics(raw_cand) or tail_has_huge_plain_number(
+                        raw_target
+                    ):
+                        n_dropped_target += 1
+                        continue
+                    try:
+                        extracted = extract_answer(eval_task, raw_target, opts)
+                    except Exception:
+                        extracted = None
+                    if extracted is None or not str(extracted).strip():
+                        n_dropped_target += 1
+                        continue
+                    raw_target = str(extracted).strip()
                 if eval_task in ("gsm8k", "svamp"):
-                    norm = normalize_number(raw_target) or extract_numeric_answer(raw_target)
+                    # P1 reward-DoS: reject degenerate numeric targets (e.g. '1e999999')
+                    # cleanly instead of crashing in normalize_number at load time.
+                    if not is_safe_numeric_input(raw_target):
+                        n_dropped_target += 1
+                        continue
+                    norm = safe_normalize_number(raw_target)
                     if norm is None:
+                        try:
+                            norm = extract_numeric_answer(raw_target)
+                        except Exception:
+                            norm = None
+                    if norm is None:
+                        n_dropped_target += 1
                         continue
                     target = norm
                 else:
-                    if not raw_target:
+                    if not raw_target or has_dangerous_numerics(raw_target):
+                        # Empty or sympy-DoS target (e.g. '10**50000' for math500).
+                        n_dropped_target += 1
                         continue
                     target = raw_target
-                prompt_text = (
-                    str(rec["formatted_prompt"])
-                    if rec.get("formatted_prompt")
-                    else format_task_prompt(eval_task, q)
-                )
-                opts = rec.get("options") if isinstance(rec.get("options"), dict) else {}
+                if not prompt_text:
+                    try:
+                        prompt_text = format_task_prompt(eval_task, q)
+                    except ValueError:
+                        prompt_text = q
                 default_tier = 2 if eval_task == "svamp" else 3
                 self.jsonl_prompts.append(
                     GRPOPrompt(
@@ -171,6 +249,45 @@ class VerifiablePromptPool:
                         tier=int(rec.get("tier", default_tier)),
                     )
                 )
+        if n_dropped_task or n_dropped_target:
+            print(
+                f"[grpo] prompt-jsonl {path}: dropped {n_dropped_task} unsupported-task "
+                f"row(s) and {n_dropped_target} degenerate-target row(s)",
+                flush=True,
+            )
+
+    @staticmethod
+    def _normalize_messages_row(
+        rec: dict[str, Any], messages: list[Any]
+    ) -> Optional[tuple[str, str, str, bool]]:
+        """Normalize a ChatML `messages` row to `(question, raw_target, prompt_text, from_prose)`.
+
+        `from_prose` is True when the target came from the raw assistant turn (prose)
+        rather than an explicit answer field. Returns None when no verifiable target
+        can be derived from the row.
+        """
+        turns = [
+            (str(m.get("role", "")), str(m.get("content", "")))
+            for m in messages
+            if isinstance(m, dict)
+        ]
+        user_turns = [c for r, c in turns if r == "user" and c.strip()]
+        if not user_turns:
+            return None
+        q = user_turns[-1].strip()
+        # Explicit None/empty checks so a numeric `target: 0` is preserved (truthiness
+        # bugs would silently drop it via `or` chains).
+        raw_target = _first_present_str(rec, ("target", "answer", "gold"))
+        from_prose = False
+        if not raw_target:
+            assistant_turns = [c for r, c in turns if r == "assistant" and c.strip()]
+            if assistant_turns:
+                raw_target = assistant_turns[-1].strip()
+                from_prose = True
+        if not raw_target:
+            return None
+        prompt_text = str(rec["formatted_prompt"]) if rec.get("formatted_prompt") else ""
+        return q, raw_target, prompt_text, from_prose
 
     def sample(self, n: int, step_frac: Optional[float] = None) -> list[GRPOPrompt]:
         out: list[GRPOPrompt] = []
@@ -379,7 +496,14 @@ def generate_rollouts_batch(
                             kw["num_loops"] = num_loops
                         out = model(model_in, **kw)
                         past_kv = out.past_key_values
-                        last_logits = raw_model._project_logits_from_emb(out.final_hidden[:, -1, :])
+                        # P0-1: Quad-RBF models must also project the quad hidden state
+                        # (q_emb); otherwise token-0 logits miss the c_det * <q, w^2> term
+                        # and cached old_logp diverges from teacher-forced new_logp.
+                        q_last = getattr(out, "final_quad_hidden", None)
+                        last_logits = raw_model._project_logits_from_emb(
+                            out.final_hidden[:, -1, :],
+                            q_last[:, -1, :] if q_last is not None else None,
+                        )
                     else:
                         kw = {
                             "past_key_values": past_kv,
@@ -577,11 +701,21 @@ def compute_completion_logprobs(
                 kw["num_loops"] = num_loops
             out = model(x, **kw)
             h_comp = out.final_hidden[0, p_len - 1 : p_len - 1 + c_len, :]  # (C, d_emb)
+            # P0-1: thread the Quad-RBF q hidden through the chunked projection so
+            # teacher-forced logprobs include the same quad term as sampling logits.
+            q_full = getattr(out, "final_quad_hidden", None)
+            q_comp = (
+                q_full[0, p_len - 1 : p_len - 1 + c_len, :] if q_full is not None else None
+            )
             cs = max(1, int(logprob_chunk_size))
             chunks: list[torch.Tensor] = []
 
-            def _chunk_logp(h_slice: torch.Tensor, tgt_slice: torch.Tensor) -> torch.Tensor:
-                logits_c = raw_model._project_logits_from_emb(h_slice).float()
+            def _chunk_logp(
+                h_slice: torch.Tensor,
+                q_slice: Optional[torch.Tensor],
+                tgt_slice: torch.Tensor,
+            ) -> torch.Tensor:
+                logits_c = raw_model._project_logits_from_emb(h_slice, q_slice).float()
                 if scale_temp:
                     logits_c = logits_c / temp_f
                 tgt_logits = logits_c.gather(-1, tgt_slice.unsqueeze(-1)).squeeze(-1)
@@ -592,16 +726,18 @@ def compute_completion_logprobs(
             for start in range(0, c_len, cs):
                 end = min(start + cs, c_len)
                 h_slice = h_comp[start:end]
+                q_slice = q_comp[start:end] if q_comp is not None else None
                 tgt_slice = y_comp[start:end]
                 if use_ckpt:
                     lp_c = torch.utils.checkpoint.checkpoint(
                         _chunk_logp,
                         h_slice,
+                        q_slice,
                         tgt_slice,
                         use_reentrant=False,
                     )
                 else:
-                    lp_c = _chunk_logp(h_slice, tgt_slice)
+                    lp_c = _chunk_logp(h_slice, q_slice, tgt_slice)
                 chunks.append(lp_c)
             return torch.cat(chunks, dim=0)
         else:
@@ -692,12 +828,30 @@ def compute_completion_logprobs_batch(
                 for b, (p_len, c_len) in enumerate(spans)
             ]
             h_flat = torch.cat(h_slices, dim=0)
+            # P0-1: thread the Quad-RBF q hidden through the chunked projection so
+            # teacher-forced logprobs include the same quad term as sampling logits.
+            q_full = getattr(out, "final_quad_hidden", None)
+            q_flat = (
+                torch.cat(
+                    [
+                        q_full[b, p_len - 1 : p_len - 1 + c_len, :]
+                        for b, (p_len, c_len) in enumerate(spans)
+                    ],
+                    dim=0,
+                )
+                if q_full is not None
+                else None
+            )
             total_c = h_flat.shape[0]
             cs = max(1, int(logprob_chunk_size))
             chunks: list[torch.Tensor] = []
 
-            def _chunk_logp(h_slice: torch.Tensor, tgt_slice: torch.Tensor) -> torch.Tensor:
-                logits_c = raw_model._project_logits_from_emb(h_slice).float()
+            def _chunk_logp(
+                h_slice: torch.Tensor,
+                q_slice: Optional[torch.Tensor],
+                tgt_slice: torch.Tensor,
+            ) -> torch.Tensor:
+                logits_c = raw_model._project_logits_from_emb(h_slice, q_slice).float()
                 if scale_temp:
                     logits_c = logits_c / temp_f
                 tgt_logits = logits_c.gather(-1, tgt_slice.unsqueeze(-1)).squeeze(-1)
@@ -708,16 +862,18 @@ def compute_completion_logprobs_batch(
             for start in range(0, total_c, cs):
                 end = min(start + cs, total_c)
                 h_slice = h_flat[start:end]
+                q_slice = q_flat[start:end] if q_flat is not None else None
                 tgt_slice = y_flat[start:end]
                 if use_ckpt:
                     lp_c = torch.utils.checkpoint.checkpoint(
                         _chunk_logp,
                         h_slice,
+                        q_slice,
                         tgt_slice,
                         use_reentrant=False,
                     )
                 else:
-                    lp_c = _chunk_logp(h_slice, tgt_slice)
+                    lp_c = _chunk_logp(h_slice, q_slice, tgt_slice)
                 chunks.append(lp_c)
             lp_flat = torch.cat(chunks, dim=0)
             split_lps = list(torch.split(lp_flat, comp_lens))
@@ -874,6 +1030,58 @@ def compute_grpo_token_loss(
     return total_loss, mean_kl, clip_frac
 
 
+def _penalty_reward_breakdown(penalty: Optional[float]) -> RewardBreakdown:
+    """Safe RewardBreakdown for a rollout whose scoring raised an exception.
+
+    Uses the loop-penalty value (default -0.6) so a degenerate rollout is penalized
+    instead of crashing the run; flagged loop_detected so it stays visible in stats
+    without triggering overlong masking exclusion.
+    """
+    total = float(penalty) if penalty is not None else -0.6
+    return RewardBreakdown(
+        total=total,
+        correct=False,
+        correct_reward=0.0,
+        format_ok=False,
+        format_reward=0.0,
+        length_penalty=0.0,
+        loop_detected=True,
+        unclosed_think=False,
+        loop_penalty=total,
+        pred=None,
+        think_tokens=0,
+        total_tokens=0,
+    )
+
+
+def is_overlong_rollout(
+    comp_ids: list[int],
+    rb: RewardBreakdown,
+    *,
+    max_new_tokens: Optional[int] = None,
+    stop_ids: Optional[set[int]] = None,
+) -> bool:
+    """Return True for truncated/unclosed rollouts that overlong masking excludes.
+
+    A rollout counts as overlong when its `<think>` block never closed
+    (`rb.unclosed_think`) or when it hit the `max_new_tokens` cap without emitting a
+    stop token (truncated mid-generation). Such rollouts are excluded from the GRPO
+    loss and group statistics (DAPO overlong masking, arXiv:2503.14476).
+    """
+    if rb.unclosed_think:
+        return True
+    if (
+        max_new_tokens is not None
+        and int(max_new_tokens) > 0
+        and len(comp_ids) >= int(max_new_tokens)
+    ):
+        # Hit the generation cap: only a confirmed stop token proves a clean finish.
+        if stop_ids and comp_ids and comp_ids[-1] in stop_ids:
+            return False
+        return True
+    return False
+
+
 def collect_dynamic_rollout_groups(
     pool: VerifiablePromptPool,
     *,
@@ -883,19 +1091,28 @@ def collect_dynamic_rollout_groups(
     generate_fn,
     score_fn,
     zero_var_tol: float = 1e-6,
+    mask_overlong: bool = False,
+    max_new_tokens: Optional[int] = None,
+    stop_ids: Optional[set[int]] = None,
+    score_error_penalty: Optional[float] = None,
 ) -> dict[str, Any]:
-    """DAPO dynamic sampling: resample prompts for zero-variance / all-0 / all-1 groups.
+    """DAPO dynamic sampling: resample prompts for zero-reward-variance groups.
 
     Each of the `n_slots` prompt slots gets 1 initial attempt plus up to `max_resample_attempts`
-    resamples whenever a group has negligible reward spread (`is_zero_variance_group`) OR lacks
-    correctness variance (`not (0 < sum(rb.correct) < G)`, preventing all-wrong or all-correct
-    format/length shaping collapse). Reported `all_rewards`, `n_correct`, and `total_comp_tokens`
-    are accumulated strictly from accepted groups while discarded attempts are tracked separately.
+    resamples whenever a group has negligible reward spread (`is_zero_variance_group`).
+    P1-10: the hard `0 < n_correct < G` correctness-variance rule is dropped so shaped-reward
+    groups (e.g. all-wrong but different format/length rewards) still train at low solve
+    rates; only true DAPO zero-reward-variance groups are filtered. When `mask_overlong` is
+    on, truncated/unclosed rollouts (`is_overlong_rollout`) are excluded from the group's
+    loss and stats and every denominator is recomputed over the included rollouts only.
+    Reported `all_rewards`, `n_correct`, and `total_comp_tokens` are accumulated strictly
+    from accepted groups while discarded attempts are tracked separately;
+    `n_generated` / `n_generated_correct` cover ALL generated rollouts (unfiltered accuracy).
     """
     effective_groups: list[
         tuple[GRPOPrompt, list[int], list[list[int]], list[RewardBreakdown], list[float]]
     ] = []
-    effective_group_old_logprobs: list[Optional[list[torch.Tensor]]] = []
+    effective_group_old_logprobs: list[Optional[list[Optional[torch.Tensor]]]] = []
     all_rewards: list[float] = []
     zero_var_skipped = 0
     discarded_groups = 0
@@ -908,6 +1125,11 @@ def collect_dynamic_rollout_groups(
     n_fmt = 0
     n_loop = 0
     n_unclosed = 0
+    n_generated = 0
+    n_generated_correct = 0
+    n_generated_unclosed = 0
+    overlong_excluded_rollouts = 0
+    overlong_excluded_groups = 0
 
     pending = max(0, int(n_slots))
     total_rounds = 1 + max(0, int(max_resample_attempts))
@@ -926,41 +1148,85 @@ def collect_dynamic_rollout_groups(
 
         next_pending = 0
         for g_idx, (pr, p_ids, comps) in enumerate(zip(prompts, prompt_id_list, grouped_comps)):
-            group_rbs: list[RewardBreakdown] = []
-            group_rewards: list[float] = []
-            group_comp_tokens = 0
-            group_correct = 0
-            group_fmt = 0
-            group_loop = 0
-            group_unclosed = 0
+            # Score ALL generated rollouts first so unfiltered accuracy covers every
+            # rollout (accepted + discarded + overlong-excluded).
+            scored_rbs: list[RewardBreakdown] = []
             for comp_ids in comps:
-                group_comp_tokens += len(comp_ids)
-                rb = score_fn(pr, comp_ids)
-                group_rbs.append(rb)
-                group_rewards.append(rb.total)
-                group_correct += int(rb.correct)
-                group_fmt += int(rb.format_ok)
-                group_loop += int(rb.loop_detected)
-                group_unclosed += int(rb.unclosed_think)
+                try:
+                    rb = score_fn(pr, comp_ids)
+                except Exception as exc:
+                    # P1 reward-DoS: a degenerate rollout (e.g. ending in '#### 1e999999')
+                    # must never crash the GRPO run; assign the safe penalty score.
+                    warnings.warn(
+                        f"[grpo] score_fn raised {type(exc).__name__} ({exc}); "
+                        f"assigning penalty reward {score_error_penalty}",
+                        RuntimeWarning,
+                        stacklevel=2,
+                    )
+                    rb = _penalty_reward_breakdown(score_error_penalty)
+                scored_rbs.append(rb)
+                n_generated += 1
+                n_generated_correct += int(rb.correct)
+                n_generated_unclosed += int(rb.unclosed_think)
 
-            has_correctness_var = 0 < group_correct < len(group_rbs)
-            if is_zero_variance_group(group_rewards, tol=zero_var_tol) or not has_correctness_var:
+            # Overlong/unclosed masking: exclude truncated rollouts from the group's
+            # loss & stats; group statistics are recomputed over included rollouts only.
+            g_old_lps = grouped_old_lps[g_idx] if grouped_old_lps is not None else None
+            kept_comps: list[list[int]] = []
+            kept_rbs: list[RewardBreakdown] = []
+            kept_rewards: list[float] = []
+            kept_old_lps: list[Optional[torch.Tensor]] = []
+            n_group_overlong = 0
+            for c_i, (comp_ids, rb) in enumerate(zip(comps, scored_rbs)):
+                if mask_overlong and is_overlong_rollout(
+                    comp_ids, rb, max_new_tokens=max_new_tokens, stop_ids=stop_ids
+                ):
+                    n_group_overlong += 1
+                    continue
+                kept_comps.append(comp_ids)
+                kept_rbs.append(rb)
+                kept_rewards.append(rb.total)
+                kept_old_lps.append(
+                    g_old_lps[c_i] if (g_old_lps is not None and c_i < len(g_old_lps)) else None
+                )
+            overlong_excluded_rollouts += n_group_overlong
+
+            group_comp_tokens = sum(len(c) for c in kept_comps)
+            group_correct = sum(int(rb.correct) for rb in kept_rbs)
+            group_fmt = sum(int(rb.format_ok) for rb in kept_rbs)
+            group_loop = sum(int(rb.loop_detected) for rb in kept_rbs)
+            group_unclosed = sum(int(rb.unclosed_think) for rb in kept_rbs)
+
+            if not kept_rbs:
+                # All-excluded edge case: every rollout was overlong/unclosed, so the
+                # group contributes no loss and no stats; resample the slot.
+                overlong_excluded_groups += 1
                 zero_var_skipped += 1
                 discarded_groups += 1
-                discarded_comp_tokens += group_comp_tokens
-                discarded_correct += group_correct
-                discarded_rollouts += len(group_rbs)
+                discarded_comp_tokens += sum(len(c) for c in comps)
+                discarded_correct += sum(int(rb.correct) for rb in scored_rbs)
+                discarded_rollouts += len(comps)
+                next_pending += 1
+            elif is_zero_variance_group(kept_rewards, tol=zero_var_tol):
+                # True DAPO zero-reward-variance filter (shaped-reward spread is kept).
+                # Accounting matches the all-excluded branch: count every generated
+                # rollout of the discarded group, not only the kept ones.
+                zero_var_skipped += 1
+                discarded_groups += 1
+                discarded_comp_tokens += sum(len(c) for c in comps)
+                discarded_correct += sum(int(rb.correct) for rb in scored_rbs)
+                discarded_rollouts += len(comps)
                 next_pending += 1
             else:
                 total_comp_tokens += group_comp_tokens
-                all_rewards.extend(group_rewards)
+                all_rewards.extend(kept_rewards)
                 n_correct += group_correct
                 n_fmt += group_fmt
                 n_loop += group_loop
                 n_unclosed += group_unclosed
-                effective_groups.append((pr, p_ids, comps, group_rbs, group_rewards))
+                effective_groups.append((pr, p_ids, kept_comps, kept_rbs, kept_rewards))
                 effective_group_old_logprobs.append(
-                    grouped_old_lps[g_idx] if grouped_old_lps is not None else None
+                    kept_old_lps if grouped_old_lps is not None else None
                 )
         pending = next_pending
 
@@ -979,6 +1245,11 @@ def collect_dynamic_rollout_groups(
         "n_fmt": n_fmt,
         "n_loop": n_loop,
         "n_unclosed": n_unclosed,
+        "n_generated": n_generated,
+        "n_generated_correct": n_generated_correct,
+        "n_generated_unclosed": n_generated_unclosed,
+        "overlong_excluded_rollouts": overlong_excluded_rollouts,
+        "overlong_excluded_groups": overlong_excluded_groups,
     }
 
 
@@ -1189,22 +1460,32 @@ def evaluate_grpo_policy(
         comp_ids = comps[0]
         text = tokenizer.decode(comp_ids, skip_special_tokens=False)
         think_toks = _count_think_bpe_tokens(tokenizer, text)
-        rb = score_grpo_response(
-            pr.eval_task,
-            text,
-            pr.target,
-            options=pr.options,
-            prompt=pr.prompt,
-            tier=pr.tier,
-            response_token_count=len(comp_ids),
-            think_token_count=think_toks,
-            format_bonus=format_bonus,
-            soft_think_tokens=soft_think_tokens,
-            max_think_tokens=max_think_tokens,
-            max_length_penalty=max_length_penalty,
-            loop_penalty_value=loop_penalty_value,
-            max_partial_credit=max_partial_credit,
-        )
+        try:
+            rb = score_grpo_response(
+                pr.eval_task,
+                text,
+                pr.target,
+                options=pr.options,
+                prompt=pr.prompt,
+                tier=pr.tier,
+                response_token_count=len(comp_ids),
+                think_token_count=think_toks,
+                format_bonus=format_bonus,
+                soft_think_tokens=soft_think_tokens,
+                max_think_tokens=max_think_tokens,
+                max_length_penalty=max_length_penalty,
+                loop_penalty_value=loop_penalty_value,
+                max_partial_credit=max_partial_credit,
+            )
+        except Exception as exc:
+            # P1 reward-DoS: degenerate eval rollouts must not crash the run either.
+            warnings.warn(
+                f"[grpo-eval] scoring raised {type(exc).__name__} ({exc}); "
+                f"assigning penalty reward {loop_penalty_value}",
+                RuntimeWarning,
+                stacklevel=2,
+            )
+            rb = _penalty_reward_breakdown(loop_penalty_value)
         n_correct += int(rb.correct)
         n_fmt += int(rb.format_ok)
         n_loop += int(rb.loop_detected)
@@ -1261,8 +1542,16 @@ def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
     p.add_argument(
         "--rollout-micro-batch",
         type=int,
-        default=1,
-        help="Rollouts per microbatched backward pass for logprob accumulation (default: 1)",
+        default=4,
+        help="Rollouts per microbatched backward pass for logprob accumulation (default: 4)",
+    )
+    p.add_argument(
+        "--mask-overlong",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Exclude truncated/unclosed (overlong) rollouts from the GRPO loss and group "
+        "stats, recomputing denominators over included rollouts (default: True; "
+        "--no-mask-overlong disables)",
     )
     p.add_argument(
         "--max-resample-attempts",
@@ -1463,6 +1752,14 @@ def _safe_torch_load(path: Path | str, map_location: Any = "cpu") -> Any:
         return torch.load(path, map_location=map_location, weights_only=False)
 
 
+def _same_path(a: str, b: str) -> bool:
+    """Compare two checkpoint paths by resolved absolute path (missing files OK)."""
+    try:
+        return Path(a).expanduser().resolve() == Path(b).expanduser().resolve()
+    except OSError:
+        return a == b
+
+
 def _resolve_fp8_ce(cfg: Any, args: Any) -> None:
     """Resolve the fp8_ce flag for KD/SFT/GRPO training scripts.
 
@@ -1535,6 +1832,41 @@ def train_grpo(
         if resume_path is not None
         else None
     )
+    if resume_path is not None and args.ckpt and resume_payload is not None:
+        # P1-2/P1-4: stale-resume guard (ported from train_sft.py:1038-1045). `--ckpt` means
+        # "start a NEW stage from these weights with a fresh optimizer/LR schedule", but a
+        # resume payload silently overrides it for the policy weights and, with kl_coef > 0,
+        # silently switches the KL reference anchor to args.ckpt. Refuse loudly when --ckpt
+        # conflicts with the checkpoint this run originally started from (recorded as
+        # source_ckpt_path/ref_ckpt_path in every checkpoint), or when the resumed
+        # checkpoint records no source at all; re-passing the SAME --ckpt is idempotent
+        # and stays allowed so crash-resume keeps working.
+        saved_source_ckpt = str(resume_payload.get("source_ckpt_path") or "")
+        saved_ref_ckpt = str(resume_payload.get("ref_ckpt_path") or "")
+        recorded_init_ckpt = saved_source_ckpt or saved_ref_ckpt
+        if not recorded_init_ckpt:
+            raise ValueError(
+                f"--ckpt {args.ckpt} was passed together with --resume {args.resume!r} "
+                f"resolving to {resume_path}, but that checkpoint records no source "
+                f"checkpoint (missing source_ckpt_path/ref_ckpt_path; legacy checkpoint). "
+                f"A resume would silently ignore --ckpt for the policy weights and adopt it "
+                f"as the KL reference anchor. Consistent options: (a) crash-resume WITHOUT "
+                f"--ckpt and with --kl-coef 0 (no KL anchor can be restored from this "
+                f"checkpoint's metadata), or (b) start a FRESH --out-dir with "
+                f"--ckpt <initial_sft_ckpt> so the new run records its source/reference "
+                f"anchor."
+            )
+        if not _same_path(recorded_init_ckpt, args.ckpt):
+            raise ValueError(
+                f"--ckpt {args.ckpt} conflicts with --resume {args.resume!r} resolving to "
+                f"{resume_path}: this run originally started from {recorded_init_ckpt} "
+                f"(saved source_ckpt_path/ref_ckpt_path). A resume silently ignores --ckpt "
+                f"for the policy weights and, with kl_coef > 0, would silently switch the "
+                f"KL reference anchor. For a stage handoff pass --ckpt with a FRESH "
+                f"--out-dir (or --resume ''); to crash-resume, re-pass the SAME --ckpt or "
+                f"omit --ckpt entirely (the reference anchor is restored from checkpoint "
+                f"metadata)."
+            )
 
     engram_dropout = float(getattr(args, "engram_dropout", 0.0))
     if engram_dropout > 0.0:
@@ -1669,11 +2001,20 @@ def train_grpo(
     if tokenizer is None:
         tokenizer = load_qwen_tokenizer(cfg.tokenizer_name)
 
-    # Track reference checkpoint path for deterministic KL resume.
+    # Track reference + source checkpoint paths for deterministic KL resume and
+    # stale-resume validation (source_ckpt_path is recorded even when kl_coef == 0).
     saved_ref_ckpt_path = (
         str(resume_payload.get("ref_ckpt_path") or "") if resume_payload is not None else ""
     )
-    ref_ckpt_path = str(args.ckpt) if args.ckpt else saved_ref_ckpt_path
+    saved_source_ckpt_path = (
+        str(resume_payload.get("source_ckpt_path") or "") if resume_payload is not None else ""
+    )
+    ref_ckpt_path = (
+        str(args.ckpt) if args.ckpt else (saved_ref_ckpt_path or saved_source_ckpt_path)
+    )
+    source_ckpt_path = (
+        str(args.ckpt) if args.ckpt else (saved_source_ckpt_path or saved_ref_ckpt_path)
+    )
 
     # Build frozen FP32 reference policy when KL penalty is active.
     ref_model: Optional[nn.Module] = None
@@ -1683,8 +2024,10 @@ def train_grpo(
             if not ref_ckpt_path:
                 raise ValueError(
                     "Cannot resume GRPO with kl_coef > 0 without a reference checkpoint: "
-                    "pass --ckpt <initial_sft_ckpt> or resume from a checkpoint with saved "
-                    "'ref_ckpt_path'."
+                    "this checkpoint records neither 'ref_ckpt_path' nor 'source_ckpt_path' "
+                    "(legacy checkpoint). Resume from a checkpoint that records one of them, "
+                    "or start a FRESH --out-dir with --ckpt <initial_sft_ckpt> (passing "
+                    "--ckpt together with --resume is rejected by the stale-resume guard)."
                 )
             ref_ckpt_p = Path(ref_ckpt_path)
             if not ref_ckpt_p.is_file():
@@ -1777,8 +2120,17 @@ def train_grpo(
 
     contamination_filter: Optional[ContaminationFilter] = None
     if args.eval_cache_dir:
-        contamination_filter = ContaminationFilter()
+        # P1-6: fail closed. An explicitly requested decontam index that loads zero eval
+        # items must abort instead of silently disabling contamination filtering.
+        contamination_filter = ContaminationFilter(fail_closed=True)
         loaded = contamination_filter.load_eval_cache_dir(args.eval_cache_dir)
+        if loaded <= 0:
+            raise ValueError(
+                f"--eval-cache-dir {args.eval_cache_dir!r} loaded 0 eval prompts; the "
+                f"contamination guard would be silently INACTIVE. Pass a directory with "
+                f"eval_reasoning.py JSON caches, or omit --eval-cache-dir to explicitly "
+                f"disable decontamination."
+            )
         print(f"[grpo] loaded {loaded:,d} eval prompts for zero-contamination guard", flush=True)
 
     families = tuple(f.strip() for f in args.task_families.split(",") if f.strip())
@@ -1809,6 +2161,8 @@ def train_grpo(
     metrics_path = out_dir / "metrics_grpo.jsonl"
 
     eff_max_seq_len = min(int(args.max_seq_len), int(cfg.max_seq_len))
+    rollout_stop_ids, _rollout_pad_id = _resolve_stop_ids(tokenizer)
+    mask_overlong = bool(getattr(args, "mask_overlong", True))
     adv_norm = str(getattr(args, "adv_norm", "dr_grpo"))
     loss_norm = str(getattr(args, "loss_norm", "const_max_len"))
     clip_low = float(getattr(args, "clip_low", getattr(args, "clip_eps", 0.2)))
@@ -1846,6 +2200,7 @@ def train_grpo(
     eval_history: list[dict[str, Any]] = []
     zero_var_skipped_history: list[int] = []
     effective_groups_history: list[int] = []
+    consecutive_empty_steps = 0
     t_log = time.perf_counter()
 
     for step in range(start_step + 1, total_steps + 1):
@@ -1923,6 +2278,10 @@ def train_grpo(
             step_frac=step_frac,
             generate_fn=_gen_fn,
             score_fn=_score_fn,
+            mask_overlong=mask_overlong,
+            max_new_tokens=args.max_new_tokens,
+            stop_ids=rollout_stop_ids,
+            score_error_penalty=args.loop_penalty,
         )
         effective_groups_list = dyn["effective_groups"]
         effective_old_lps = dyn.get("effective_group_old_logprobs")
@@ -1936,6 +2295,23 @@ def train_grpo(
         n_loop = int(dyn["n_loop"])
         n_unclosed = int(dyn["n_unclosed"])
         step_comp_tokens = int(dyn["total_comp_tokens"])
+        n_generated = int(dyn.get("n_generated", 0))
+        n_generated_correct = int(dyn.get("n_generated_correct", 0))
+        n_generated_unclosed = int(dyn.get("n_generated_unclosed", 0))
+        overlong_excluded_rollouts = int(dyn.get("overlong_excluded_rollouts", 0))
+
+        # P1-10: consecutive-skip warning so a low-solve-rate deadlock cannot stay silent.
+        if n_effective_groups == 0:
+            consecutive_empty_steps += 1
+            if consecutive_empty_steps >= 3:
+                print(
+                    f"[grpo-warn] step={step} {consecutive_empty_steps} consecutive steps with "
+                    f"0 effective groups (low solve rate / all rollouts overlong); opt_step "
+                    f"frozen at {opt_step} so lr/curriculum do not advance",
+                    flush=True,
+                )
+        else:
+            consecutive_empty_steps = 0
 
         rollout_items: list[
             tuple[list[int], list[int], float, RewardBreakdown, Optional[torch.Tensor]]
@@ -2036,11 +2412,9 @@ def train_grpo(
         step_did_opt = False
 
         if cached_rollouts and n_effective_groups > 0:
-            denom = (
-                float(n_effective_groups * args.group_size)
-                if loss_norm == "const_max_len"
-                else float(len(cached_rollouts))
-            )
+            # P1-10: denominator recomputed over the rollouts actually included in the
+            # loss (after overlong masking) so excluded rollouts never dilute gradients.
+            denom = float(len(cached_rollouts))
             for _ in range(max(1, int(args.grpo_epochs))):
                 optimizer.zero_grad(set_to_none=True)
                 ep_loss, ep_kl, ep_clip = accumulate_grpo_microbatch_grads(
@@ -2137,9 +2511,13 @@ def train_grpo(
                 "grpo_loss": round(step_loss_val, 5),
                 "mean_reward": round(mean_reward, 4),
                 "acc": round(n_correct / n_tot, 4),
+                "acc_unfiltered": round(n_generated_correct / max(1, n_generated), 4),
                 "format_rate": round(n_fmt / n_tot, 4),
                 "loop_rate": round(n_loop / n_tot, 4),
-                "unclosed_rate": round(n_unclosed / n_tot, 4),
+                # True unclosed rate over ALL generated rollouts (even when
+                # --mask-overlong excludes them from the accepted-group stats).
+                "unclosed_rate": round(n_generated_unclosed / max(1, n_generated), 4),
+                "unclosed_rate_accepted": round(n_unclosed / n_tot, 4),
                 "kl": round(step_kl_val, 5),
                 "clip_frac": round(step_clip_val, 4),
                 "active_rollouts": len(cached_rollouts),
@@ -2147,15 +2525,17 @@ def train_grpo(
                 "zero_var_skipped": zero_var_skipped,
                 "discarded_groups": discarded_groups,
                 "total_resample_attempts": total_resample_attempts,
+                "overlong_excluded_rollouts": overlong_excluded_rollouts,
                 "num_loops": step_num_loops if step_num_loops is not None else 1,
                 "lr": cur_lr,
                 "sec": round(dt, 2),
             }
             print(
                 f"[grpo] step {step:5d}/{total_steps} | rew {mean_reward:+.3f} | "
-                f"acc {rec['acc']*100:5.1f}% | fmt {rec['format_rate']*100:5.1f}% | "
+                f"acc {rec['acc']*100:5.1f}% | acc_all {rec['acc_unfiltered']*100:5.1f}% | "
+                f"fmt {rec['format_rate']*100:5.1f}% | "
                 f"loop {rec['loop_rate']*100:4.1f}% | eff_g {n_effective_groups}/{args.prompts_per_step} "
-                f"(skip {zero_var_skipped}) | kl {step_kl_val:.4f} | "
+                f"(skip {zero_var_skipped}, overlong {overlong_excluded_rollouts}) | kl {step_kl_val:.4f} | "
                 f"loss {step_loss_val:+.4f} | lr {cur_lr:.2e}",
                 flush=True,
             )
@@ -2212,6 +2592,7 @@ def train_grpo(
                     "stage": "grpo",
                     "opt_step": opt_step,
                     "ref_ckpt_path": ref_ckpt_path,
+                    "source_ckpt_path": source_ckpt_path,
                     "rollout_gen_state": rollout_gen.get_state().cpu(),
                     "pool_rng_state": pool.rng.getstate(),
                 },
@@ -2241,6 +2622,7 @@ def train_grpo(
                 "stage": "grpo",
                 "opt_step": opt_step,
                 "ref_ckpt_path": ref_ckpt_path,
+                "source_ckpt_path": source_ckpt_path,
                 "rollout_gen_state": rollout_gen.get_state().cpu(),
                 "pool_rng_state": pool.rng.getstate(),
             },

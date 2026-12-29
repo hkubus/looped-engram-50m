@@ -64,7 +64,7 @@ SFT_PRESETS: dict[str, dict[str, Any]] = {
         "use_tiered_synth": False,
         "mc_chatml": False,
         "filter_chat_slop": False,
-        "max_think_tokens": 1024,
+        "max_think_tokens": 512,
         "max_chat_tokens": 1024,
         "max_chat_assistant_tokens": 512,
         "max_total_tokens": 2048,
@@ -82,7 +82,7 @@ SFT_PRESETS: dict[str, dict[str, Any]] = {
         "use_tiered_synth": True,
         "mc_chatml": False,
         "filter_chat_slop": False,
-        "max_think_tokens": 1024,
+        "max_think_tokens": 512,
         "max_chat_tokens": 1024,
         "max_chat_assistant_tokens": 512,
         "max_total_tokens": 2048,
@@ -199,7 +199,7 @@ def format_gsm8k_row(
     row: dict[str, Any],
     tokenizer,
     min_think_tokens: int = 15,
-    max_think_tokens: int = 1024,
+    max_think_tokens: int = 512,
     include_format_hint: bool = True,
     contamination_filter: Optional[ContaminationFilter] = None,
 ) -> Optional[tuple[dict[str, Any], int, int]]:
@@ -243,7 +243,7 @@ def format_metamath_row(
     row: dict[str, Any],
     tokenizer,
     min_think_tokens: int = 15,
-    max_think_tokens: int = 1024,
+    max_think_tokens: int = 512,
     include_format_hint: bool = True,
     contamination_filter: Optional[ContaminationFilter] = None,
 ) -> Optional[tuple[dict[str, Any], int, int]]:
@@ -386,7 +386,7 @@ def format_orca_math_row(
     row: dict[str, Any],
     tokenizer,
     min_think_tokens: int = 15,
-    max_think_tokens: int = 1024,
+    max_think_tokens: int = 512,
     include_format_hint: bool = True,
     contamination_filter: Optional[ContaminationFilter] = None,
 ) -> Optional[tuple[dict[str, Any], int, int]]:
@@ -435,7 +435,7 @@ def format_svamp_row(
     row: dict[str, Any],
     tokenizer,
     min_think_tokens: int = 10,
-    max_think_tokens: int = 1024,
+    max_think_tokens: int = 512,
     include_format_hint: bool = True,
     contamination_filter: Optional[ContaminationFilter] = None,
 ) -> Optional[tuple[dict[str, Any], int, int]]:
@@ -483,7 +483,7 @@ def format_sciq_row(
     tokenizer,
     rng: random.Random,
     min_think_tokens: int = 15,
-    max_think_tokens: int = 1024,
+    max_think_tokens: int = 512,
     num_options: int = 3,
     contamination_filter: Optional[ContaminationFilter] = None,
 ) -> Optional[tuple[dict[str, Any], int, int]]:
@@ -1400,7 +1400,7 @@ def build_sft_reasoning_dataset(
     mc_chatml_val = bool(p_cfg.get("mc_chatml", False))
     filter_chat_slop_val = bool(p_cfg.get("filter_chat_slop", False))
     max_think_tokens_val = int(
-        p_cfg.get("max_think_tokens", 1024) if max_think_tokens is None else max_think_tokens
+        p_cfg.get("max_think_tokens", 512) if max_think_tokens is None else max_think_tokens
     )
     max_chat_tokens_val = int(
         p_cfg.get("max_chat_tokens", 1024) if max_chat_tokens is None else max_chat_tokens
@@ -1448,8 +1448,19 @@ def build_sft_reasoning_dataset(
             print(f"[prepare_sft] WARNING: {msg}", flush=True)
 
         if eff_eval_cache_dir:
-            contamination_filter = ContaminationFilter()
+            # P1-6: fail closed. When decontamination is active (explicit or default
+            # eval cache dir), an index that loads 0 eval items must abort instead of
+            # silently disabling the guard; --no-contamination-filter is the explicit
+            # opt-out (handled above via disable_contamination_filter).
+            contamination_filter = ContaminationFilter(fail_closed=True)
             loaded_eval = contamination_filter.load_eval_cache_dir(eff_eval_cache_dir)
+            if loaded_eval <= 0:
+                raise ValueError(
+                    f"eval cache dir {eff_eval_cache_dir!r} loaded 0 eval prompts; the "
+                    f"contamination guard would be silently INACTIVE. Pass a directory "
+                    f"with eval_reasoning.py JSON caches via --eval-cache-dir, or pass "
+                    f"--no-contamination-filter to explicitly disable decontamination."
+                )
             print(
                 f"[prepare_sft] loaded {loaded_eval:,d} eval prompts from {eff_eval_cache_dir} "
                 f"for zero-contamination filtering",
@@ -2020,7 +2031,15 @@ def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
     )
     p.add_argument("--sciq-num-options", type=int, default=3, choices=[3, 4])
     p.add_argument("--min-think-tokens", type=int, default=15)
-    p.add_argument("--max-think-tokens", type=int, default=None)
+    p.add_argument(
+        "--max-think-tokens",
+        type=int,
+        default=None,
+        help="Max BPE tokens inside <think>...</think> for SFT reasoning rows (default: preset "
+        "value, 512 for default/math-100m). Aligned with the 512-token on-policy budget of "
+        "train_grpo.py / generate_rft_rollouts.py / eval_reasoning.py so SFT never teaches "
+        "unproducible 513-1024-token thinks (P1-11).",
+    )
     p.add_argument("--max-chat-tokens", type=int, default=None)
     p.add_argument("--max-chat-assistant-tokens", type=int, default=None)
     p.add_argument("--max-pretrain-tokens", type=int, default=512)
@@ -2080,7 +2099,7 @@ def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
     args.use_tiered_synth = bool(p_cfg["use_tiered_synth"])
     args.math_synth_weight = float(p_cfg["math_synth_weight"])
     if args.max_think_tokens is None:
-        args.max_think_tokens = int(p_cfg.get("max_think_tokens", 1024))
+        args.max_think_tokens = int(p_cfg.get("max_think_tokens", 512))
     if args.max_chat_tokens is None:
         args.max_chat_tokens = int(p_cfg.get("max_chat_tokens", 1024))
     if args.max_chat_assistant_tokens is None:

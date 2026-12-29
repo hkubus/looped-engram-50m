@@ -144,15 +144,22 @@ def _word_shingles(norm_text: str, n: int = 8) -> set[str]:
 
 
 class ContaminationFilter:
-    """Exact + n-gram shingle + short-item contamination guard against eval test sets."""
+    """Exact + n-gram shingle + short-item contamination guard against eval test sets.
+
+    When `fail_closed=True`, an empty index (zero eval items loaded) makes
+    `is_contaminated` raise instead of silently returning False, so an explicitly
+    requested decontamination step cannot fail open to `num_eval_items == 0`.
+    """
 
     def __init__(
         self,
         ngram_size: int = 8,
         overlap_threshold: float = 0.75,
+        fail_closed: bool = False,
     ) -> None:
         self.ngram_size = max(3, int(ngram_size))
         self.overlap_threshold = float(overlap_threshold)
+        self.fail_closed = bool(fail_closed)
         self._exact_hashes: set[str] = set()
         self._shingle_to_docs: dict[str, list[int]] = {}
         self._doc_shingle_counts: list[int] = []
@@ -198,7 +205,13 @@ class ContaminationFilter:
         for jf in sorted(p.glob("*.json")):
             try:
                 rows = json.loads(jf.read_text(encoding="utf-8"))
-            except (OSError, json.JSONDecodeError):
+            except (OSError, json.JSONDecodeError) as exc:
+                if self.fail_closed:
+                    raise ValueError(
+                        f"Corrupted eval cache file {jf} ({exc}); fail_closed=True refuses "
+                        f"to continue with a partial decontamination index. Fix or remove "
+                        f"the file, or construct the filter with fail_closed=False."
+                    ) from exc
                 continue
             if not isinstance(rows, list):
                 continue
@@ -265,8 +278,19 @@ class ContaminationFilter:
         return False
 
     def is_contaminated(self, text: str) -> bool:
-        """Return True if `text` exactly matches or heavily overlaps any eval prompt."""
+        """Return True if `text` exactly matches or heavily overlaps any eval prompt.
+
+        Fails closed (raises ValueError) when `fail_closed=True` and the index is empty,
+        instead of silently treating every prompt as clean.
+        """
         if self.num_eval_items == 0:
+            if self.fail_closed:
+                raise ValueError(
+                    "ContaminationFilter index is empty (num_eval_items == 0) but "
+                    "fail_closed=True: the decontamination guard would silently pass "
+                    "every prompt. Load eval items first or construct the filter with "
+                    "fail_closed=False to explicitly disable the guard."
+                )
             return False
         stripped_norm = normalize_for_contamination(strip_task_prompt_wrapper(text))
         target_norm = stripped_norm or normalize_for_contamination(text)
@@ -1276,6 +1300,278 @@ def generate_verifiable_example(
 
 _OPEN_THINK_RE = re.compile(r"<think>", re.IGNORECASE)
 _CLOSE_THINK_RE = re.compile(r"</think>", re.IGNORECASE)
+
+# P1 reward-DoS guard: `Decimal("1e999999")` is finite, so eval_reasoning.normalize_number
+# proceeds to `str(int(val))`, which raises ValueError (int_max_str_digits) or OOMs while
+# materializing the integer. Numeric inputs beyond these bounds are rejected as "no number".
+_MAX_SAFE_NUMERIC_CHARS = 64
+_MAX_SAFE_SCI_EXPONENT = 16
+# Scientific notation requires a preceding digit so prose words like "case20"/"line100"
+# (letter before 'e') are never falsely flagged.
+_SCIENTIFIC_NOTATION_RE = re.compile(r"(?<![A-Za-z0-9_])[-+]?(?:\d+\.?\d*|\.\d+)[eE][-+]?\d+")
+_NUMERIC_CHARS_RE = re.compile(r"^[\s\d.,+$€£%()\[\]{}\"'-]+$")
+# Power expressions are judged by exponent MAGNITUDE (not digit count) so legitimate
+# answers like `2^{2024}` stay allowed while `10**(50000)` / `2^{99999}` are rejected.
+_MAX_SAFE_POWER_EXPONENT = 10000
+_POWER_RE = re.compile(r"(?:\*\*|\^)\s*[\(\{]?\s*([-+]?\d+)")
+_NESTED_POWER_RE = re.compile(r"(?:\*\*|\^)\s*[\(\{][^)\}]*[\*\^]")
+# Factorials with large N (N > 200 or 3+ digits) can hang sympy simplification.
+_MAX_SAFE_FACTORIAL_N = 200
+_FACTORIAL_FUNC_RE = re.compile(r"factorial\(\s*([-+]?\d+)\s*\)", re.IGNORECASE)
+_FACTORIAL_BANG_RE = re.compile(r"(\d+)\s*!")
+# Digit runs beyond the int_max_str_digits comfort zone crash str(int(...)).
+_LONG_DIGIT_RUN_RE = re.compile(r"\d{65,}")
+# Chained/repeated powers (9**9**9, (10**999)**999) hang sympy even when every
+# individual exponent is small, so >= 2 power operators in one candidate is rejected.
+_CHAINED_POWER_RE = re.compile(r"\*\*|\^")
+# SymPy function calls are only safe for a small whitelist of math basics; any other
+# word( (binomial, gamma, fibonacci, lucas, rf, ff, subfactorial, bell, bernoulli,
+# catalan, harmonic, prime, factorint, summation, product, ...) can hang or explode
+# inside parse_expr(evaluate=True). `factorial` is whitelisted here because
+# _dangerous_factorial already rejects it by N magnitude (N > 200 or 3+ digits).
+_SAFE_FUNC_NAMES = frozenset(
+    {
+        "sqrt", "sin", "cos", "tan", "log", "ln", "exp", "abs",
+        "frac", "dfrac", "tfrac", "left", "right", "text", "mathrm",
+        "factorial",
+    }
+)
+_FUNC_CALL_RE = re.compile(r"([A-Za-z]+)\s*\(")
+
+
+def _decimal_preprocessed(s: str) -> str:
+    """Mirror eval_reasoning.normalize_number's preprocessing (strips spaces, commas,
+    and currency signs) so guard scans see what Decimal would actually parse:
+    '1 e -100000', '1$e-100000', '1e-1,000,000' all become dangerous tokens."""
+    return s.replace(",", "").replace("$", "").replace("€", "").replace("£", "").replace(" ", "")
+
+
+def _huge_sci_exponent(text: str) -> bool:
+    """True when ANY scientific-notation token in `text` has a huge exponent.
+
+    Iterates every match (finditer), so `1e1 + 1e999999` is caught by the second token.
+    """
+    for m in _SCIENTIFIC_NOTATION_RE.finditer(text):
+        token = m.group(0)
+        idx = max(token.rfind("e"), token.rfind("E"))
+        try:
+            if abs(int(token[idx + 1 :])) > _MAX_SAFE_SCI_EXPONENT:
+                return True
+        except ValueError:
+            return True
+    return False
+
+
+def _dangerous_power(text: str) -> bool:
+    """True for nested powers (`9**(9**9)`, `9^{9^9}`) or huge exponent magnitudes."""
+    if _NESTED_POWER_RE.search(text):
+        return True
+    for m in _POWER_RE.finditer(text):
+        try:
+            if abs(int(m.group(1))) > _MAX_SAFE_POWER_EXPONENT:
+                return True
+        except ValueError:
+            return True
+    return False
+
+
+def _dangerous_factorial(text: str) -> bool:
+    """True for factorial(N) / N! with large N (N > 200 or 3+ digits)."""
+    for regex in (_FACTORIAL_FUNC_RE, _FACTORIAL_BANG_RE):
+        for m in regex.finditer(text):
+            try:
+                n = int(m.group(1))
+            except ValueError:
+                return True
+            if n > _MAX_SAFE_FACTORIAL_N or len(m.group(1).lstrip("+-")) >= 3:
+                return True
+    return False
+
+
+def _chained_power(text: str) -> bool:
+    """True when a candidate contains >= 2 power operators (chained/repeated powers
+    like 9**9**9 or (10**999)**999), which hang sympy despite small exponents."""
+    return len(_CHAINED_POWER_RE.findall(text)) >= 2
+
+
+def _dangerous_func_call(text: str) -> bool:
+    """True when the text calls any function outside the safe math whitelist
+    (binomial(, gamma(, fibonacci(, factorint(, summation(, or any other word()."""
+    for m in _FUNC_CALL_RE.finditer(text):
+        if m.group(1).lower() not in _SAFE_FUNC_NAMES:
+            return True
+    return False
+
+
+def is_safe_numeric_input(raw: Any) -> bool:
+    """True when `raw` is small enough to normalize without DoS/crash risk.
+
+    Rejects scientific notation with huge exponents (e.g. `1e999999`, both signs,
+    including whitespace/comma/currency-disguised forms like `1 e -100000` or
+    `1e-1,000,000`) and over-long numeric-looking strings. Long prose is left alone
+    (Decimal rejects it harmlessly with InvalidOperation), and prose words like
+    "case20" are never flagged (the exponent regex requires a preceding digit).
+    """
+    s = str(raw).strip()
+    if not s:
+        return False
+    if has_dangerous_numerics(s):
+        return False
+    if len(_decimal_preprocessed(s)) > _MAX_SAFE_NUMERIC_CHARS and _NUMERIC_CHARS_RE.match(s):
+        return False
+    return True
+
+
+def has_dangerous_numerics(text: str) -> bool:
+    """True when `text` contains numeric patterns that can OOM/hang reward scoring.
+
+    Scans both the raw text and its Decimal-preprocessed form (spaces/commas/currency
+    stripped) for: huge-exponent scientific notation (both signs), power towers with
+    huge, nested, or chained (>= 2 operators) exponents, large factorials, non-
+    whitelisted function calls (binomial(, gamma(, ...), and over-long digit runs.
+    Scope this to the extracted answer candidate, never the full <think> CoT prose
+    (which may legitimately cite 6.022e23 or 2^{2024}).
+    """
+    if not text:
+        return False
+    for variant in (text, _decimal_preprocessed(text)):
+        if not variant:
+            continue
+        if _LONG_DIGIT_RUN_RE.search(variant):
+            return True
+        if _huge_sci_exponent(variant):
+            return True
+        if _dangerous_power(variant):
+            return True
+        if _chained_power(variant):
+            return True
+        if _dangerous_factorial(variant):
+            return True
+        if _dangerous_func_call(variant):
+            return True
+    return False
+
+
+def safe_normalize_number(raw: Any) -> Optional[str]:
+    """`normalize_number` guarded against degenerate huge/scientific inputs.
+
+    Returns None (treated as "no numeric answer") instead of raising ValueError or
+    OOMing on inputs like `1e999999` or 10k-digit strings.
+    """
+    if raw is None:
+        return None
+    s = str(raw).strip()
+    if not is_safe_numeric_input(s):
+        return None
+    try:
+        return normalize_number(s)
+    except Exception:
+        return None
+
+
+_RAW_HASH_RE = re.compile(r"####\s*([^\n]+)")
+_RAW_ANSWER_IS_RE = re.compile(
+    r"(?:final\s+answer|the\s+answer|answer)\s*(?:is|:)\s*([^\n]+)", re.IGNORECASE
+)
+
+
+def _raw_last_boxed(text: str) -> str:
+    """Content of the last `\\boxed{...}` with balanced-brace depth counting (mirrors
+    eval_reasoning._extract_last_boxed), so nested payloads like `\\boxed{9^{9^9}}`
+    or `\\boxed{\\frac{1}{10^{50000}}}` are extracted whole instead of the guard
+    falling back to a trailing prose line. Returns "" when absent or unbalanced."""
+    marker = "\\boxed{"
+    idx = text.rfind(marker)
+    if idx == -1:
+        return ""
+    start = idx + len(marker)
+    depth = 1
+    pos = start
+    while pos < len(text) and depth > 0:
+        ch = text[pos]
+        if ch == "{":
+            depth += 1
+        elif ch == "}":
+            depth -= 1
+        pos += 1
+    if depth != 0:
+        return ""
+    return text[start : pos - 1].strip()
+
+
+_NUMERIC_GUARDED_TASKS = ("gsm8k", "svamp", "math500")
+_PLAIN_NUM_RE = re.compile(r"[-+]?(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?")
+
+
+def tail_has_huge_plain_number(text: str) -> bool:
+    """extract_numeric_answer's answer-is / last-line / _last_number_in fallbacks feed
+    plain digit runs (no exponents) into normalize_number, where a very long run blows
+    up int->str conversion. Scan only the post-think tail (never the <think> CoT)."""
+    cleaned = strip_thinking(text or "")
+    if not cleaned:
+        return False
+    for m in _PLAIN_NUM_RE.finditer(cleaned):
+        digits = re.sub(r"\D", "", _decimal_preprocessed(m.group(0)))
+        if len(digits) > _MAX_SAFE_NUMERIC_CHARS:
+            return True
+    return False
+
+
+def raw_answer_candidate(eval_task: str, response: str) -> str:
+    """Raw answer-candidate substring that downstream normalize_number/sympy would
+    actually evaluate, mirroring each extractor's preference order (pure string
+    scanning, no Decimal/sympy).
+
+    gsm8k/svamp prefer the `####` tail over `\\boxed{}`; math500 prefers `\\boxed{}`
+    over the `####` tail. Boxed content is extracted with balanced-brace depth
+    counting (matching eval_reasoning._extract_last_boxed) so nested payloads are
+    seen whole. bbh_*/mmlu_pro never reach numeric evaluation, so they return ""
+    (no guard needed). Scoping the DoS guard to this candidate (instead of the full
+    response) keeps legitimate CoT citations like `6.022e23` or `2^{2024}` inside
+    <think>...</think> from being flagged.
+    """
+    cleaned = strip_thinking(response or "")
+    if not cleaned:
+        return ""
+    if eval_task in ("gsm8k", "svamp"):
+        hash_matches = _RAW_HASH_RE.findall(cleaned)
+        if hash_matches:
+            return hash_matches[-1].strip()
+        boxed = _raw_last_boxed(cleaned)
+        if boxed:
+            return boxed
+    elif eval_task == "math500":
+        boxed = _raw_last_boxed(cleaned)
+        if boxed:
+            return boxed
+        hash_matches = _RAW_HASH_RE.findall(cleaned)
+        if hash_matches:
+            return hash_matches[-1].strip()
+    else:
+        return ""
+    lines = [ln.strip() for ln in cleaned.splitlines() if ln.strip()]
+    for line in reversed(lines):
+        ans_m = _RAW_ANSWER_IS_RE.findall(line)
+        if ans_m:
+            return ans_m[-1].strip()
+    return lines[-1] if lines else ""
+
+
+def _non_think_word_count(text: str) -> tuple[int, int]:
+    """(words outside the single valid <think>...</think> block, number of </think> tags).
+
+    Counts every CoT-bypass region: pre-<think> text, text between multiple think tags,
+    post-</think> text, or the full text when no valid single think block exists. The
+    short final-answer line is covered by the caller's word budget.
+    """
+    text = text or ""
+    opens = list(_OPEN_THINK_RE.finditer(text))
+    closes = list(_CLOSE_THINK_RE.finditer(text))
+    if len(opens) == 1 and len(closes) == 1 and opens[0].end() <= closes[0].start():
+        outside = text[: opens[0].start()] + " " + text[closes[0].end() :]
+    else:
+        outside = text
+    return len(outside.split()), len(closes)
 _FINAL_HASH_NUM_RE = re.compile(r"####\s*[^\n]+")
 
 
@@ -1386,7 +1682,9 @@ def analyze_think_format(eval_task: str, response: str) -> tuple[bool, bool, str
 
     if eval_task in ("gsm8k", "svamp"):
         hash_matches = re.findall(r"####\s*([^\n]+)", tail)
-        fmt_ok = bool(hash_matches) and (normalize_number(hash_matches[-1].strip()) is not None)
+        fmt_ok = bool(hash_matches) and (
+            safe_normalize_number(hash_matches[-1].strip()) is not None
+        )
     elif eval_task == "bbh_bool":
         fmt_ok = tail.splitlines()[-1].strip().rstrip(".") in ("True", "False")
     elif eval_task == "bbh_nav":
@@ -1711,6 +2009,7 @@ def score_grpo_response(
     max_length_penalty: float = 0.15,
     loop_penalty_value: float = -0.5,
     max_partial_credit: float = 0.0,
+    max_post_think_tail_words: int = 32,
 ) -> RewardBreakdown:
     """Compute programmatic GRPO reward with format, adaptive-length, partial-credit, and anti-loop shaping.
 
@@ -1723,9 +2022,19 @@ def score_grpo_response(
       - Adaptive-length shaping: on *correct* answers whose `<think>` length exceeds
         `soft_think_tokens` (default 200), apply a smooth linear penalty up to `max_length_penalty`
         at `max_think_tokens` (1024).
+      - Non-think CoT bypass guard: reasoning outside the single valid <think>...</think>
+        block (pre-<think>, between multiple tags, post-</think>, or full text with no
+        think block) beyond `max_post_think_tail_words` (default 32) forfeits the format
+        bonus (format_ok=False) and the excess words count toward the length penalty,
+        so the policy cannot dodge length shaping by moving CoT out of the think block.
       - Anti-loop / anti-truncation guard: repetitive n-gram looping or an unclosed/truncated
         `<think>` block immediately returns `loop_penalty_value` with zero correctness/format/
         partial-credit reward.
+      - Degenerate numeric inputs (huge exponents, power towers, long digit runs, e.g.
+        `#### 1e999999` or `10**50000`) are rejected before extraction/sympy and never
+        raise or hang scoring. The guard scans only the extracted answer candidate (and
+        the gold target), never the full <think> CoT, so legitimate CoT citations like
+        `6.022e23` or `2^{2024}` still score correct when the final answer is clean.
     """
     fmt_ok, unclosed_think, think_inner = analyze_think_format(eval_task, response)
     loop_detected = detect_repetition_loop(response)
@@ -1741,8 +2050,41 @@ def score_grpo_response(
         else len(re.findall(r"\S+", think_inner))
     )
 
-    pred = extract_answer(eval_task, response, options or {})
-    correct = is_correct(eval_task, pred, target)
+    try:
+        # P0/P1 (round 2): scope the DoS guard to the raw answer *candidate* that
+        # normalize_number/sympy would actually evaluate, never the full response.
+        # A legitimate <think> CoT may cite 6.022e23 / 1.6e-19 / 2^{2024}; only the
+        # extracted candidate (#### tail, \boxed{...} content, answer-is/last line),
+        # the gold target, and post-think plain digit runs are guarded. bbh_*/mmlu_pro
+        # never reach numeric/sympy evaluation, so they skip the guard entirely.
+        if eval_task in _NUMERIC_GUARDED_TASKS:
+            raw_cand = raw_answer_candidate(eval_task, response)
+            gold_raw = str(target).strip()
+            if raw_cand and gold_raw and raw_cand.strip() == gold_raw:
+                # Cheap exact raw match (e.g. math500 gold `2^{2023}`): no numeric
+                # evaluation is needed, so the DoS guard does not apply.
+                pred = raw_cand.strip()
+                correct = True
+            elif (
+                has_dangerous_numerics(raw_cand)
+                or has_dangerous_numerics(gold_raw)
+                or tail_has_huge_plain_number(response)
+            ):
+                # P0 reward-DoS: huge exponents / power towers / long digit runs must be
+                # rejected BEFORE extract_answer/is_correct/sympy ever see them.
+                pred = None
+                correct = False
+                fmt_ok = False
+            else:
+                pred = extract_answer(eval_task, response, options or {})
+                correct = is_correct(eval_task, pred, target)
+        else:
+            pred = extract_answer(eval_task, response, options or {})
+            correct = is_correct(eval_task, pred, target)
+    except Exception:
+        # Degenerate input (huge exponents, unknown task, ...) must never crash scoring.
+        pred = None
+        correct = False
 
     if unclosed_think or loop_detected:
         return RewardBreakdown(
@@ -1762,12 +2104,20 @@ def score_grpo_response(
         )
 
     correct_r = 1.0 if correct else 0.0
-    fmt_r = float(format_bonus) if fmt_ok else 0.0
+    # P1 length-penalty bypass: CoT outside the single valid <think>...</think> block
+    # (pre-<think>, between multiple tags, post-</think>, or full text with no think
+    # block) used to keep the full format bonus with zero length penalty. Deny the
+    # format bonus when the non-think word count exceeds the budget or multiple
+    # </think> tags appear, and count the excess words toward the length penalty.
+    non_think_words, n_close_tags = _non_think_word_count(response)
+    tail_excess_words = max(0, non_think_words - int(max_post_think_tail_words))
+    format_ok_effective = bool(fmt_ok) and tail_excess_words == 0 and n_close_tags <= 1
+    fmt_r = float(format_bonus) if format_ok_effective else 0.0
 
     partial_r = 0.0
     if (
         (not correct)
-        and fmt_ok
+        and format_ok_effective
         and eval_task in ("gsm8k", "svamp")
         and tier != 1
         and prompt
@@ -1781,9 +2131,10 @@ def score_grpo_response(
         )
 
     len_pen = 0.0
-    if correct and est_think_toks > soft_think_tokens and max_length_penalty > 0.0:
+    len_basis_toks = est_think_toks + tail_excess_words
+    if correct and len_basis_toks > soft_think_tokens and max_length_penalty > 0.0:
         span = max(1, max_think_tokens - soft_think_tokens)
-        frac = min(1.0, (est_think_toks - soft_think_tokens) / float(span))
+        frac = min(1.0, (len_basis_toks - soft_think_tokens) / float(span))
         len_pen = float(max_length_penalty) * frac
 
     total = correct_r + fmt_r + partial_r - len_pen
@@ -1791,7 +2142,7 @@ def score_grpo_response(
         total=total,
         correct=correct,
         correct_reward=correct_r,
-        format_ok=fmt_ok,
+        format_ok=format_ok_effective,
         format_reward=fmt_r,
         length_penalty=len_pen,
         loop_detected=False,
