@@ -2143,3 +2143,107 @@ def test_sympy_round6_hang_payloads_reject_fast():
     assert eval_reasoning._sympy_ast_check("exp(x)") is True
     assert eval_reasoning._sympy_ast_check("exp(2**3)") is False
     assert eval_reasoning._sympy_ast_check("exp(exp(2))") is False
+
+
+# ---------------------------------------------------------------------------
+# Gate round 7: P0-2a exp-arg magnitude bound + P0-2b term-bound call recursion
+# ---------------------------------------------------------------------------
+
+
+def test_sympy_round7_exp_arg_symbol_bypass_reject_fast():
+    """P0-2a round 7: symbols inside exp() must not hide large constant terms."""
+    # warm up the sympy parser outside the timed region (first parse_expr
+    # pays a one-time ~200ms import/transform init; rejection itself is <1ms)
+    assert eval_reasoning.math_answers_equal("x(x+1)", "x^2 + x") is True
+    payloads = [
+        "floor(exp(x - x + 99*99*99))",
+        "sin(exp(x - x + 99*99*99))",
+        "ceiling(exp(x - x + 99*99*99))",
+        "floor(exp(pi*99*99*99))",
+        "sin(exp(pi*99*99*99))",
+        "floor(exp(0*x + 99*99*99))",
+        "a b + floor(exp(pi*99*99*99))",
+        "exp(1/0.0001)",
+        "exp(1/0)",
+    ]
+    for payload in payloads:
+        start = time.perf_counter()
+        result = eval_reasoning.math_answers_equal(payload, "1")
+        elapsed = time.perf_counter() - start
+        assert result is False, payload
+        assert elapsed < 0.005, f"{payload!r} took {elapsed * 1000:.1f}ms"
+        assert eval_reasoning._try_sympy_equal(payload, "1") is None
+    # magnitude-bound sanity: small args still allowed
+    assert eval_reasoning._sympy_ast_check("exp(50)") is True
+    assert eval_reasoning._sympy_ast_check("exp(x)") is True
+    assert eval_reasoning._sympy_ast_check("exp(0.5*50)") is True
+    assert eval_reasoning._sympy_ast_check("exp(x/2)") is True
+    assert eval_reasoning._sympy_ast_check("exp(50*50)") is False
+    assert eval_reasoning._sympy_ast_check("exp(60+50)") is False
+    assert eval_reasoning._sympy_ast_check("exp(oo)") is False
+
+
+def test_sympy_round7_term_bound_call_recursion_reject_fast():
+    """P0-2b round 7: multinomials hidden behind function calls must reject."""
+    assert eval_reasoning.math_answers_equal("x(x+1)", "x^2 + x") is True  # warmup
+    payloads = [
+        "sin((a+b+c+d+e+f+g+h)**8)",
+        "cos((a+b+c+d+e+f+g+h)**8)",
+        "sqrt((a+b+c+d+e+f+g+h)**8)",
+        "floor((a+b+c+d+e+f+g+h)**8)",
+        "log((a+b+c+d+e+f+g+h)**8)",
+        "sin((a+b+c+d)**4 * (e+f+g+h)**4)",
+        "a b + sin((a+b+c+d+e+f+g+h)**8)",
+    ]
+    for payload in payloads:
+        start = time.perf_counter()
+        result = eval_reasoning.math_answers_equal(payload, "1")
+        elapsed = time.perf_counter() - start
+        assert result is False, payload
+        assert elapsed < 0.005, f"{payload!r} took {elapsed * 1000:.1f}ms"
+        assert eval_reasoning._try_sympy_equal(payload, "1") is None
+    # small calls with small args still allowed
+    assert eval_reasoning._sympy_ast_check("sin((a+b)**2)") is True
+    assert eval_reasoning._sympy_ast_check("sqrt((x+1)**2)") is True
+
+
+def test_sympy_round7_raw_filter_polish():
+    """P2 round 7: chained dots, letter-adjacent dots, constructor tokens."""
+    assert eval_reasoning.math_answers_equal("1.2.3", "1") is False
+    assert eval_reasoning.math_answers_equal("1.real", "1") is False
+    assert eval_reasoning._try_sympy_equal("Add 1", "1") is None
+    assert eval_reasoning._sympy_raw_input_ok("1.2.3") is False
+    assert eval_reasoning._sympy_raw_input_ok("1.real") is False
+    assert eval_reasoning._sympy_raw_input_ok("Add 1") is False
+    assert eval_reasoning._sympy_raw_input_ok("Symbol(x)") is False
+    # plain decimals still fine
+    assert eval_reasoning._sympy_raw_input_ok("0.5 + 1.25") is True
+    assert eval_reasoning.math_answers_equal("0.5 + 1.25", "1.75") is True
+
+
+def test_sympy_round7_parse_print_autoeval_hang_reject_fast():
+    """P0 round 7 root cause: floor/ceiling auto-evaluated inside parse_expr
+    (evaluate=False only covers sympy's hardcoded transformer whitelist) and
+    sstr's default Add ordering called complex()->evalf while printing.
+    fallback-path payloads (implicit-mul space shapes fail the AST pre-check)
+    must reject fast with no parse-time or print-time evaluation."""
+    assert eval_reasoning.math_answers_equal("x(x+1)", "x^2 + x") is True  # warmup
+    payloads = [
+        "a b + floor(exp(pi*99*99*99))",
+        "a b + ceiling(exp(pi*99*99*99))",
+        "x y + floor(sin(exp(9999999)))",
+        "a b + sqrt(exp(99*99*99))",
+        "p q + floor(exp(x - x + 99*99*99))",
+        "a b + floor(exp(10**10))",
+    ]
+    for payload in payloads:
+        start = time.perf_counter()
+        result = eval_reasoning._try_sympy_equal(payload, "1")
+        elapsed = time.perf_counter() - start
+        assert result is None, payload
+        assert elapsed < 0.005, f"{payload!r} took {elapsed * 1000:.1f}ms"
+        start = time.perf_counter()
+        result = eval_reasoning.math_answers_equal(payload, "1")
+        elapsed = time.perf_counter() - start
+        assert result is False, payload
+        assert elapsed < 0.005, f"{payload!r} mae took {elapsed * 1000:.1f}ms"

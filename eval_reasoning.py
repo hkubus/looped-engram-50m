@@ -708,6 +708,14 @@ def _sympy_raw_input_ok(s: str) -> bool:
     for m in re.finditer(r"([a-zA-Z_]\w*)\s*\(", s):
         if m.group(1).lower() not in _SYMPY_ALLOWED_FUNCS:
             return False
+    # P2 round 7: reject chained/malformed dots (1.2.3) and dots adjacent to
+    # letters (1.real, x.5) — attribute-access shapes.
+    if re.search(r"\.\d*\.", s) or re.search(r"[a-zA-Z]\.|\.[a-zA-Z]", s):
+        return False
+    # P2 round 7: reject sympy internal constructor tokens as identifier words
+    # so direct inputs like "Add 1" never reach the parser.
+    if re.search(r"\b(Add|Mul|Pow|Integer|Float|Number|Rational|Symbol)\b", s):
+        return False
     covered = set()
     for m in _DOT_NUM_RE.finditer(s):
         for i in range(m.start(), m.end()):
@@ -799,7 +807,14 @@ def _term_bound(node: ast.AST) -> int:
             return min(cap, math.comb(t + e - 1, e))
     if isinstance(node, ast.UnaryOp):
         return _term_bound(node.operand)
-    return 1  # Constant, Name, Call: a single term
+    if isinstance(node, ast.Call):
+        # P0-2b round 7: recurse into args so a multinomial cannot hide
+        # behind a function call (sin((a+b+c+d+e+f+g+h)**8)).
+        for arg in node.args:
+            if _term_bound(arg) > _SYMPY_MAX_TERMS:
+                return cap
+        return 1
+    return 1  # Constant, Name: a single term
 
 
 def _sympy_ast_check(expr_py: str) -> Optional[bool]:
@@ -848,37 +863,84 @@ def _sympy_ast_check(expr_py: str) -> Optional[bool]:
             for sub in ast.walk(node)
         )
 
+    def _exp_arg_mag_bound(node: ast.AST) -> Optional[float]:
+        """Worst-case magnitude upper bound of one exp() argument subtree
+        (P0-2a round 7). Returns None when the subtree must be rejected.
+        Every visited subtree's bound must stay <= _SYMPY_MAX_EXP_ARG, so
+        symbols cannot hide large constant terms (x - x + 99*99*99,
+        pi*99*99*99, 0*x + 99*99*99 all fail on the large child)."""
+        if isinstance(node, ast.Constant):
+            v = node.value
+            if isinstance(v, bool) or not isinstance(v, (int, float)):
+                return None
+            fv = abs(float(v))
+            if not math.isfinite(fv) or fv > _SYMPY_MAX_EXP_ARG:
+                return None
+            return fv
+        if isinstance(node, ast.Name):
+            low = node.id.lower()
+            if low in _SYMPY_DENIED_NAMES or low in ("oo", "inf", "infinity", "nan", "zoo"):
+                return None
+            if low == "pi":
+                return math.pi
+            if low == "e":
+                return math.e
+            return 1.0  # any other symbol: conservative unit bound
+        if isinstance(node, ast.UnaryOp):
+            if not isinstance(node.op, (ast.UAdd, ast.USub)):
+                return None
+            return _exp_arg_mag_bound(node.operand)
+        if isinstance(node, ast.BinOp):
+            if isinstance(node.op, ast.Pow):
+                return None  # Pow inside exp args: reject (as before)
+            left = _exp_arg_mag_bound(node.left)
+            if left is None:
+                return None
+            right = _exp_arg_mag_bound(node.right)
+            if right is None:
+                return None
+            if isinstance(node.op, (ast.Add, ast.Sub)):
+                # no cancellation credit: x - x still bounds as 1 + 1
+                bound = left + right
+            elif isinstance(node.op, ast.Mult):
+                if left > _SYMPY_MAX_EXP_ARG or right > _SYMPY_MAX_EXP_ARG:
+                    return None
+                bound = left * right
+            elif isinstance(node.op, ast.Div):
+                if left > _SYMPY_MAX_EXP_ARG or right > _SYMPY_MAX_EXP_ARG:
+                    return None
+                r_val = _const_eval(node.right)
+                if r_val is not None:
+                    if r_val == 0:
+                        return None
+                    bound = left / abs(r_val) if 0 < abs(r_val) < 1 else left
+                else:
+                    bound = left
+            else:
+                return None  # Mod/FloorDiv inside exp args: reject
+            if not math.isfinite(bound) or bound > _SYMPY_MAX_EXP_ARG:
+                return None
+            return bound
+        if isinstance(node, ast.Call):
+            fname = node.func.id.lower() if isinstance(node.func, ast.Name) else ""
+            if fname == "exp" or fname not in _SYMPY_ALLOWED_FUNCS:
+                return None  # nested exp or unknown call
+            bounds = []
+            for arg in node.args:
+                b = _exp_arg_mag_bound(arg)
+                if b is None:
+                    return None
+                bounds.append(b)
+            return max(bounds, default=1.0)
+        return None  # any other node type inside exp args: reject
+
     def _exp_arg_safe(args: list) -> bool:
         for arg in args:
             if _contains_pow(arg):
                 return False
-            has_symbolic = False
-            for sub in ast.walk(arg):
-                if isinstance(sub, ast.Call):
-                    fname = sub.func.id.lower() if isinstance(sub.func, ast.Name) else ""
-                    if fname == "exp":
-                        return False  # nested exp
-                    has_symbolic = True
-                elif isinstance(sub, ast.Name):
-                    has_symbolic = True
-            if not has_symbolic:
-                # fully constant argument: evaluate safely with bailout
-                v = _const_eval(arg)
-                if v is None or abs(v) > _SYMPY_MAX_EXP_ARG:
-                    return False
-            else:
-                # symbolic argument: leaf constants stay bounded
-                for sub in ast.walk(arg):
-                    if (
-                        isinstance(sub, ast.Constant)
-                        and isinstance(sub.value, (int, float))
-                        and not isinstance(sub.value, bool)
-                        and (
-                            not math.isfinite(float(sub.value))
-                            or abs(float(sub.value)) > _SYMPY_MAX_EXP_ARG
-                        )
-                    ):
-                        return False
+            bound = _exp_arg_mag_bound(arg)
+            if bound is None or bound > _SYMPY_MAX_EXP_ARG:
+                return False
         return True
 
     def _check(node: ast.AST, call_depth: int) -> Optional[bool]:
@@ -989,13 +1051,20 @@ def _parse_expr_locked(e_py: str):
     transformations = standard_transformations + (implicit_multiplication_application,)
     # note: no convert_xor transformation — _sympy_expr_to_py already rewrote
     # ^ to **, and any residual ^ parses as BitXor which the AST guard rejects.
-    return parse_expr(
-        e_py,
-        local_dict={},
-        global_dict=global_dict,
-        transformations=transformations,
-        evaluate=False,
-    )
+    # P0 round 7: parse_expr(evaluate=False) only suppresses auto-evaluation
+    # for sympy's hardcoded transformer whitelist (exp/sin/log/sqrt/...);
+    # floor/ceiling still ran Floor.eval -> evalf(exp(huge)) INSIDE parse_expr
+    # (mpmath hang) when the fallback parsed a string that failed the AST
+    # pre-check. the global evaluate(False) context is honored by
+    # Function.__new__ for every call, so nothing auto-evaluates at parse time.
+    with sympy.evaluate(False):
+        return parse_expr(
+            e_py,
+            local_dict={},
+            global_dict=global_dict,
+            transformations=transformations,
+            evaluate=False,
+        )
 
 
 def _try_sympy_equal(pred_norm: str, tgt_norm: str) -> Optional[bool]:
@@ -1022,6 +1091,9 @@ def _try_sympy_equal(pred_norm: str, tgt_norm: str) -> Optional[bool]:
     # P2 round 5 / P0-1 round 6: ambiguous shapes (implicit multiplication
     # like 2xa) are resolved by the locked-down parser, then re-checked
     # through the AST whitelist on the canonical string form.
+    # P0 round 7: sstr must use order="none" — the default Add ordering calls
+    # as_ordered_terms -> as_terms -> complex(coeff) -> evalf, which hung on
+    # floor(exp(pi*99*99*99)) while printing an unvalidated fallback parse.
     if pred_state is None or tgt_state is None:
         try:
             resolved: list[str] = []
@@ -1029,7 +1101,7 @@ def _try_sympy_equal(pred_norm: str, tgt_norm: str) -> Optional[bool]:
                 if state is True:
                     resolved.append(e_py)
                     continue
-                canon = sympy.sstr(_parse_expr_locked(e_py))
+                canon = sympy.sstr(_parse_expr_locked(e_py), order="none")
                 if not _sympy_raw_input_ok(canon) or _sympy_ast_check(canon) is not True:
                     return None
                 resolved.append(canon)
@@ -1041,10 +1113,10 @@ def _try_sympy_equal(pred_norm: str, tgt_norm: str) -> Optional[bool]:
         s1 = _parse_expr_locked(pred_py)
         s2 = _parse_expr_locked(tgt_py)
         # P0-1 round 6: re-validate the canonical forms before ANY
-        # simplify/evalf evaluation.
-        if _sympy_ast_check(sympy.sstr(s1)) is not True:
+        # simplify/evalf evaluation (order="none": see note above).
+        if _sympy_ast_check(sympy.sstr(s1, order="none")) is not True:
             return None
-        if _sympy_ast_check(sympy.sstr(s2)) is not True:
+        if _sympy_ast_check(sympy.sstr(s2, order="none")) is not True:
             return None
         diff = sympy.simplify(s1 - s2)
         if diff == 0:
