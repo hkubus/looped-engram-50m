@@ -92,6 +92,7 @@ def chunked_linear_cross_entropy_jax(
     t_chunks = jnp.swapaxes(t.reshape(B, n_chunks, t_chunk), 0, 1)
 
     w = tok_emb_weight  # (V, D) FP32 master
+    vocab_size = w.shape[0]
     b = vocab_bias
     mm_dtype = compute_dtype
 
@@ -106,8 +107,9 @@ def chunked_linear_cross_entropy_jax(
         if b is not None:
             logits = logits + b.astype(jnp.float32)
         lse = jax.scipy.special.logsumexp(logits, axis=-1)  # (B, t_chunk)
-        mask = (t_c != ignore_index).astype(jnp.float32)
-        safe_t = jnp.where(t_c != ignore_index, t_c, 0)
+        valid = (t_c != ignore_index) & (t_c >= 0) & (t_c < vocab_size)
+        mask = valid.astype(jnp.float32)
+        safe_t = jnp.where(valid, t_c, 0)
         target_logit = jnp.take_along_axis(logits, safe_t[..., None], axis=-1).squeeze(-1)
         ce = (lse - target_logit) * mask
         # Reduce over sequence chunk only so carry stays (B,) P("data")-sharded
@@ -127,7 +129,9 @@ def chunked_linear_cross_entropy_jax(
     total_loss_per_b, _ = jax.lax.scan(scan_body, init_carry, (x_chunks, t_chunks))
 
     total_loss = jnp.sum(total_loss_per_b)
-    valid_count = jnp.sum((t != ignore_index).astype(jnp.float32))
+    valid_count = jnp.sum(
+        ((t != ignore_index) & (t >= 0) & (t < vocab_size)).astype(jnp.float32)
+    )
     return total_loss / jnp.maximum(valid_count, 1.0)
 
 
@@ -181,6 +185,7 @@ def chunked_quad_rbf_cross_entropy_jax(
     t_chunks = jnp.swapaxes(t.reshape(B, n_chunks, t_chunk), 0, 1)
 
     w = tok_emb_weight  # (V, D) FP32 master
+    vocab_size = w.shape[0]
     w_h2 = _quad_rbf_w_h2(w, jnp.float32)  # (V, D) FP32
     b = vocab_bias
     # Bound c_det to [0, 1] to prevent the 68x drift observed in Stage 1 (#347).
@@ -201,8 +206,9 @@ def chunked_quad_rbf_cross_entropy_jax(
         )
         logits = logits + c_det * quad
         lse = jax.scipy.special.logsumexp(logits, axis=-1)
-        mask = (t_c != ignore_index).astype(jnp.float32)
-        safe_t = jnp.where(t_c != ignore_index, t_c, 0)
+        valid = (t_c != ignore_index) & (t_c >= 0) & (t_c < vocab_size)
+        mask = valid.astype(jnp.float32)
+        safe_t = jnp.where(valid, t_c, 0)
         target_logit = jnp.take_along_axis(logits, safe_t[..., None], axis=-1).squeeze(-1)
         ce = (lse - target_logit) * mask
         loss_per_b = jnp.sum(ce, axis=1)
@@ -220,7 +226,9 @@ def chunked_quad_rbf_cross_entropy_jax(
     total_loss_per_b, _ = jax.lax.scan(scan_body, init_carry, (x_chunks, q_chunks, t_chunks))
 
     total_loss = jnp.sum(total_loss_per_b)
-    valid_count = jnp.sum((t != ignore_index).astype(jnp.float32))
+    valid_count = jnp.sum(
+        ((t != ignore_index) & (t >= 0) & (t < vocab_size)).astype(jnp.float32)
+    )
     return total_loss / jnp.maximum(valid_count, 1.0)
 
 

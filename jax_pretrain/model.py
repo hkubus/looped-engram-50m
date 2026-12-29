@@ -89,28 +89,79 @@ def _rope_cache(cfg: ModelConfig, seq_len: int) -> tuple[jax.Array, jax.Array]:
     return cos, sin
 
 
+@jax.custom_vjp
 def _powlu_m3_gated(gate: jax.Array, up: jax.Array) -> jax.Array:
     """Division-free PowLU (m=3, arXiv:2605.25704) gated activation ``phi_3(gate) * up``.
 
     ``phi_3(g) = a(g) * sigmoid(g)`` with ``a(g) = 2^(p(g) * log2(g))`` for ``g > 0``
     (else ``a(g) = g``) and ``p(g) = 3 / (sqrt(g) + 1)``. All math in FP32, cast back
-    to ``gate.dtype``. Matches ``_PowLUM3Fn.forward`` in model.py; the backward is the
-    analytic derivative of the same function (JAX autodiff), which is exactly what
-    ``_PowLUM3Fn.backward`` computes.
+    to ``gate.dtype``. Uses ``jax.custom_vjp`` matching ``_PowLUM3Fn`` in ``model.py``
+    so normal BF16 ``2^-126`` and subnormals like ``2^-133`` produce finite exact
+    gradients (zero NaNs/Infs across all 65,280 finite BF16 values), even under XLA
+    FTZ/DAZ where ``g > 0.0`` flushes positive subnormals to zero.
     """
     g = gate.astype(jnp.float32)
     u = up.astype(jnp.float32)
-    pos = g > 0.0
-    g_pos = jnp.where(pos, g, jnp.ones_like(g))
+    g_bits = jax.lax.bitcast_convert_type(g, jnp.int32)
+    pos = g_bits > 0
+    pos_normal = g_bits >= 0x00800000
+    g_pos = jnp.where(pos_normal, g, jnp.ones_like(g))
     s = jnp.sqrt(g_pos)
     q = 1.0 / (s + 1.0)
     p = 3.0 * q
     log2_g = jnp.log2(g_pos)
-    a_pos = jnp.exp2(p * log2_g)
+    a_pos = jnp.where(pos_normal, jnp.exp2(p * log2_g), jnp.zeros_like(g))
     a = jnp.where(pos, a_pos, g)
     sig = jax.nn.sigmoid(g)
     phi = a * sig
     return (phi * u).astype(gate.dtype)
+
+
+def _powlu_m3_gated_fwd(
+    gate: jax.Array, up: jax.Array
+) -> tuple[jax.Array, tuple[jax.Array, jax.Array]]:
+    return _powlu_m3_gated(gate, up), (gate, up)
+
+
+def _powlu_m3_gated_bwd(
+    res: tuple[jax.Array, jax.Array], grad_out: jax.Array
+) -> tuple[jax.Array, jax.Array]:
+    gate, up = res
+    g = gate.astype(jnp.float32)
+    u = up.astype(jnp.float32)
+    dy = grad_out.astype(jnp.float32)
+    g_bits = jax.lax.bitcast_convert_type(g, jnp.int32)
+    pos = g_bits > 0
+    pos_normal = g_bits >= 0x00800000
+    g_pos = jnp.where(pos_normal, g, jnp.ones_like(g))
+    s = jnp.sqrt(g_pos)
+    q = 1.0 / (s + 1.0)
+    p = 3.0 * q
+    log2_g = jnp.log2(g_pos)
+    a_pos = jnp.where(pos_normal, jnp.exp2(p * log2_g), jnp.zeros_like(g))
+    a = jnp.where(pos, a_pos, g)
+    sig = jax.nn.sigmoid(g)
+    phi = a * sig
+
+    # Division-free derivative a'(g) for g > 0 (0 NaN/Inf across all finite BF16,
+    # including 2^-126 normals and 2^-133 subnormals). Mirrors _PowLUM3Fn.backward:
+    # when raw_exp_arg = (p - 1) * log2(g) < -126 (or g is a positive subnormal),
+    # the true derivative underflows fp32 and must be 0.0.
+    raw_exp_arg = (p - 1.0) * log2_g
+    exp_arg = jnp.clip(raw_exp_arg, -126.0, 80.0)
+    a_prime_pos = p * jnp.exp2(exp_arg) * (1.0 - 0.34657359027997264 * s * q * log2_g)
+    a_prime_pos = jnp.where(
+        pos_normal & (raw_exp_arg >= -126.0), a_prime_pos, jnp.zeros_like(a_prime_pos)
+    )
+    a_prime = jnp.where(pos, a_prime_pos, jnp.ones_like(g))
+    phi_prime = a_prime * sig + a * sig * (1.0 - sig)
+
+    d_up = (dy * phi).astype(up.dtype)
+    d_gate = (dy * u * phi_prime).astype(gate.dtype)
+    return d_gate, d_up
+
+
+_powlu_m3_gated.defvjp(_powlu_m3_gated_fwd, _powlu_m3_gated_bwd)
 
 
 def _olt_tangential_project(d: jax.Array, z: jax.Array, eps: float = 1e-6) -> jax.Array:
