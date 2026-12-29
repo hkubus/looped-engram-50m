@@ -24,6 +24,7 @@ from __future__ import annotations
 
 import argparse
 import copy
+import hashlib
 import inspect
 import json
 import math
@@ -34,7 +35,7 @@ import warnings
 from contextlib import nullcontext
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Optional
+from typing import Any, Callable, Optional
 
 import torch
 import torch.nn as nn
@@ -137,6 +138,7 @@ class VerifiablePromptPool:
         contamination_filter: Optional[ContaminationFilter] = None,
         use_curriculum: bool = True,
         seed: int = 42,
+        holdout_frac: float = 0.0,
     ) -> None:
         self.families = tuple(families) if families else SYNTHETIC_TASK_FAMILIES
         self.family_weight_map = {
@@ -148,9 +150,41 @@ class VerifiablePromptPool:
         self.rng = random.Random(seed)
         self.jsonl_prob = float(jsonl_prob)
         self.jsonl_prompts: list[GRPOPrompt] = []
+        # RL-7: deterministic train/holdout split of the JSONL prompt pool. The
+        # holdout slice is never sampled during training and feeds the
+        # train-vs-holdout reward-gap monitor.
+        self.holdout_prompts: list[GRPOPrompt] = []
+        self.holdout_frac = float(holdout_frac)
 
         if prompt_jsonl:
             self._load_prompt_jsonl(Path(prompt_jsonl))
+        if self.holdout_frac > 0.0 and self.jsonl_prompts:
+            self._split_holdout()
+
+    def _split_holdout(self) -> None:
+        """Deterministically hold out a fixed slice of the JSONL prompts (RL-7).
+
+        The split keys on a stable sha256 of the prompt text (not the row index or
+        the RNG), so the same prompts land in the holdout slice regardless of file
+        row order or seed, and `sample()` can never draw them during training.
+        """
+        frac = min(max(self.holdout_frac, 0.0), 0.99)
+        threshold = int(round(frac * 10_000))
+        train: list[GRPOPrompt] = []
+        holdout: list[GRPOPrompt] = []
+        for pr in self.jsonl_prompts:
+            digest = hashlib.sha256(pr.prompt.encode("utf-8")).hexdigest()
+            bucket = int(digest[:8], 16) % 10_000
+            (holdout if bucket < threshold else train).append(pr)
+        self.jsonl_prompts = train
+        self.holdout_prompts = holdout
+        if self.holdout_prompts:
+            print(
+                f"[grpo] holdout split: {len(self.holdout_prompts)} held-out / "
+                f"{len(self.jsonl_prompts)} train JSONL prompts "
+                f"(holdout_frac={self.holdout_frac})",
+                flush=True,
+            )
 
     def _load_prompt_jsonl(self, path: Path) -> None:
         n_dropped_task = 0
@@ -289,13 +323,21 @@ class VerifiablePromptPool:
         prompt_text = str(rec["formatted_prompt"]) if rec.get("formatted_prompt") else ""
         return q, raw_target, prompt_text, from_prose
 
-    def sample(self, n: int, step_frac: Optional[float] = None) -> list[GRPOPrompt]:
+    def sample(
+        self,
+        n: int,
+        step_frac: Optional[float] = None,
+        tier_weight_mod: Optional[Callable[[tuple[float, float, float]], tuple[float, float, float]]] = None,
+    ) -> list[GRPOPrompt]:
         out: list[GRPOPrompt] = []
         tier_weights = (
             curriculum_tier_weights(step_frac)
             if (self.use_curriculum and step_frac is not None)
             else None
         )
+        if tier_weights is not None and tier_weight_mod is not None:
+            # RL-6: EMA band-pass curriculum reweights the base tier weights.
+            tier_weights = tier_weight_mod(tier_weights)
         for _ in range(n):
             if self.jsonl_prompts and self.rng.random() < self.jsonl_prob:
                 if tier_weights is not None:
@@ -340,6 +382,103 @@ class VerifiablePromptPool:
                 )
             )
         return out
+
+
+# ---------------------------------------------------------------------------
+# EMA band-pass difficulty curriculum (RL-6)
+# ---------------------------------------------------------------------------
+
+
+class EMACurriculum:
+    """EMA band-pass difficulty curriculum (swarm review section (2) item 6).
+
+    Tracks a per-`(family, tier)` EMA pass rate updated from ALL scored rollouts
+    (accepted + discarded + overlong-excluded, avoiding the survivorship bias of
+    accepted-only logging) and reweights tier sampling toward the target pass-rate
+    band (`p ~ target_pass`) so wasted all-wrong/all-correct rollouts drop
+    automatically. State persists in the checkpoint payload for exact resume.
+    """
+
+    # Gaussian band half-width around the target pass rate: a tier at p=0 or p=1
+    # with target 0.5 is downweighted by exp(-0.5 * (0.5/0.25)^2) ~= 0.135.
+    BAND_SIGMA = 0.25
+
+    def __init__(self, alpha: float = 0.1, target_pass: float = 0.5) -> None:
+        if not (0.0 < float(alpha) <= 1.0):
+            raise ValueError(f"ema_curriculum_alpha must be in (0, 1], got {alpha}")
+        if not (0.0 <= float(target_pass) <= 1.0):
+            raise ValueError(f"ema_target_pass must be in [0, 1], got {target_pass}")
+        self.alpha = float(alpha)
+        self.target_pass = float(target_pass)
+        self.stats: dict[tuple[str, int], float] = {}
+        self.counts: dict[tuple[str, int], int] = {}
+
+    def update(self, family: str, tier: int, correct: bool) -> None:
+        key = (str(family), int(tier))
+        obs = 1.0 if correct else 0.0
+        prev = self.stats.get(key)
+        self.stats[key] = obs if prev is None else (1.0 - self.alpha) * prev + self.alpha * obs
+        self.counts[key] = self.counts.get(key, 0) + 1
+
+    def update_many(self, records: list[tuple[str, int, bool]]) -> None:
+        for family, tier, correct in records:
+            self.update(family, tier, correct)
+
+    def tier_pass_rates(self) -> dict[int, float]:
+        """Count-weighted mean EMA pass rate per tier (only tiers with stats)."""
+        num: dict[int, float] = {}
+        den: dict[int, int] = {}
+        for key, value in self.stats.items():
+            tier = key[1]
+            w = self.counts.get(key, 1)
+            num[tier] = num.get(tier, 0.0) + value * w
+            den[tier] = den.get(tier, 0) + w
+        return {t: num[t] / max(1, den[t]) for t in num}
+
+    def modulate_tier_weights(
+        self, base: tuple[float, float, float]
+    ) -> tuple[float, float, float]:
+        """Band-pass reweighting of base tier weights toward the target pass band.
+
+        Tiers without any EMA stats keep multiplier 1.0 (unexplored tiers are not
+        punished); tiers at the target pass rate keep full weight; all-wrong (p=0)
+        and all-correct (p=1) tiers are downweighted by a gaussian band-pass around
+        the target. Falls back to the base weights if every modulated weight is 0.
+        """
+        rates = self.tier_pass_rates()
+        if not rates:
+            return base
+        out: list[float] = []
+        for idx, w in enumerate(base, start=1):
+            p = rates.get(idx)
+            if p is None:
+                out.append(float(w))
+                continue
+            z = (p - self.target_pass) / self.BAND_SIGMA
+            out.append(float(w) * math.exp(-0.5 * z * z))
+        if sum(out) <= 0.0:
+            return base
+        return (out[0], out[1], out[2])
+
+    def state_dict(self) -> dict[str, Any]:
+        return {
+            "alpha": self.alpha,
+            "target_pass": self.target_pass,
+            "stats": {json.dumps([k[0], k[1]]): v for k, v in self.stats.items()},
+            "counts": {json.dumps([k[0], k[1]]): c for k, c in self.counts.items()},
+        }
+
+    def load_state_dict(self, sd: dict[str, Any]) -> None:
+        self.alpha = float(sd.get("alpha", self.alpha))
+        self.target_pass = float(sd.get("target_pass", self.target_pass))
+        self.stats = {
+            (str(json.loads(k)[0]), int(json.loads(k)[1])): float(v)
+            for k, v in (sd.get("stats") or {}).items()
+        }
+        self.counts = {
+            (str(json.loads(k)[0]), int(json.loads(k)[1])): int(v)
+            for k, v in (sd.get("counts") or {}).items()
+        }
 
 
 # ---------------------------------------------------------------------------
@@ -577,6 +716,7 @@ def generate_grouped_rollouts(
     max_new_tokens: int = 512,
     max_seq_len: int = 2048,
     num_loops: Optional[int] = None,
+    num_loops_per_rollout: Optional[list[Optional[int]]] = None,
     temperature: float = 0.8,
     top_p: float = 0.95,
     device: torch.device = torch.device("cpu"),
@@ -592,7 +732,20 @@ def generate_grouped_rollouts(
     Returns:
       (prompt_id_list, grouped_completion_ids) when `return_logprobs=False`, or
       (prompt_id_list, grouped_completion_ids, grouped_logprobs) when `return_logprobs=True`.
+
+    RL-4 (mixed-r groups): when `num_loops_per_rollout` is given (flat list of length
+    `len(prompts) * group_size`, indexed `p_idx * group_size + g_idx`), each rollout
+    is generated at its OWN loop depth `r_i` instead of the shared `num_loops`.
+    Rollouts are bucketed by `(prompt_length, r_i)` so every batched forward still
+    runs a single consistent `num_loops`; the cached old_logprobs therefore match a
+    teacher-forced re-forward at the same `r_i` exactly (Quad-RBF q_emb parity
+    included). When unset, behavior is identical to the shared-`num_loops` path.
     """
+    if num_loops_per_rollout is not None and len(num_loops_per_rollout) != len(prompts) * group_size:
+        raise ValueError(
+            "num_loops_per_rollout must have len(prompts) * group_size entries "
+            f"({len(prompts) * group_size}), got {len(num_loops_per_rollout)}"
+        )
     max_prompt_len = max(1, int(max_seq_len) - min(int(max_new_tokens), max(1, int(max_seq_len) // 2)))
     prompt_id_list: list[list[int]] = []
     for pr in prompts:
@@ -601,11 +754,17 @@ def generate_grouped_rollouts(
         )
         prompt_id_list.append(ids)
 
-    # Expand each prompt `group_size` times and bucket by exact prompt length.
-    buckets: dict[int, list[tuple[int, int, list[int]]]] = {}
+    # Expand each prompt `group_size` times and bucket by exact prompt length (and
+    # per-rollout loop depth when mixed-r is active).
+    buckets: dict[tuple[int, Optional[int]], list[tuple[int, int, list[int]]]] = {}
     for p_idx, p_ids in enumerate(prompt_id_list):
         for g_idx in range(group_size):
-            buckets.setdefault(len(p_ids), []).append((p_idx, g_idx, p_ids))
+            r_item = (
+                num_loops_per_rollout[p_idx * group_size + g_idx]
+                if num_loops_per_rollout is not None
+                else num_loops
+            )
+            buckets.setdefault((len(p_ids), r_item), []).append((p_idx, g_idx, p_ids))
 
     grouped: list[list[list[int]]] = [[[] for _ in range(group_size)] for _ in prompts]
     grouped_lps: Optional[list[list[torch.Tensor]]] = (
@@ -618,7 +777,7 @@ def generate_grouped_rollouts(
     )
     bs = max(1, int(rollout_batch_size))
 
-    for _, items in buckets.items():
+    for (_plen, r_bucket), items in buckets.items():
         for start in range(0, len(items), bs):
             chunk = items[start : start + bs]
             batch_prompts = [c[2] for c in chunk]
@@ -628,7 +787,7 @@ def generate_grouped_rollouts(
                 batch_prompts,
                 max_new_tokens=max_new_tokens,
                 max_seq_len=max_seq_len,
-                num_loops=num_loops,
+                num_loops=r_bucket,
                 temperature=temperature,
                 top_p=top_p,
                 device=device,
@@ -917,23 +1076,43 @@ def compute_group_advantages(
     Supports:
       - `adv_norm="dr_grpo"` (default): `A_i = r_i - mean(r)` (no `/ std(r)` explosion).
       - `adv_norm="std"` (or legacy `norm_by_std=True`): `A_i = (r_i - mean(r)) / (std(r) + eps)`.
+      - `adv_norm="rloo"` (RL-5): leave-one-out baseline `A_i = r_i - mean_{j!=i} r_j`,
+        the RLOO estimator (lower variance than group-mean centering at small G).
 
     Returns all zeros when reward spread is negligible (`max(r) - min(r) < eps`).
     """
     n = len(rewards)
     if is_zero_variance_group(rewards, tol=eps):
         return [0.0] * n
+    use_loo = False
     if adv_norm is not None:
         if adv_norm == "dr_grpo":
             use_std = False
         elif adv_norm == "std":
             use_std = True
+        elif adv_norm == "rloo":
+            use_std = False
+            use_loo = True
         else:
-            raise ValueError(f"Unsupported adv_norm: {adv_norm!r} (expected 'dr_grpo' or 'std')")
+            raise ValueError(
+                f"Unsupported adv_norm: {adv_norm!r} (expected 'dr_grpo', 'std' or 'rloo')"
+            )
     elif norm_by_std is not None:
         use_std = bool(norm_by_std)
     else:
         use_std = False
+
+    if use_loo:
+        total_r = sum(rewards)
+        out: list[float] = []
+        for r in rewards:
+            # Leave-one-out baseline: mean of all OTHER rollouts in the group.
+            base = (total_r - r) / float(n - 1) if n > 1 else r
+            adv = r - base
+            if adv_clip > 0.0:
+                adv = max(-adv_clip, min(adv_clip, adv))
+            out.append(float(adv))
+        return out
 
     mean_r = sum(rewards) / float(n)
     if use_std:
@@ -966,6 +1145,7 @@ def compute_grpo_token_loss(
     kl_coef: float = 0.02,
     loss_norm: str = "token_mean",
     max_new_tokens: Optional[int] = None,
+    ratio_mode: str = "token",
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """Compute DAPO Clip-Higher / Dr. GRPO surrogate loss + unbiased k3 KL penalty.
 
@@ -977,6 +1157,18 @@ def compute_grpo_token_loss(
         - `"const_max_len"`: Dr. GRPO fixed-constant normalization (`sum / max_new_tokens`),
           which when averaged over `G` rollouts per group equals `sum / (G * max_new_tokens)`
           and removes length bias between short and long wrong answers.
+      ratio_mode (RL-5):
+        - `"token"` (default): existing per-token clipped PPO/DAPO objective (unchanged).
+        - `"seq"` (GSPO, arXiv:2507.18071): sequence-level length-normalized log-ratio
+          `mean_t(new_logp - old_logp)`, exponentiated and clipped ONCE per sequence with
+          `clip_low`/`clip_high`, then broadcast to every token so the existing
+          surrogate/loss_norm machinery applies unchanged. Requires `top_p == 1.0`
+          (enforced by the caller): nucleus-mass bias compounds multiplicatively over
+          `L` tokens inside a sequence-level ratio.
+        - `"cispo"` (arXiv:2506.13585): detached clipped importance weight
+          `clamp(ratio, 1-clip_low, 1+clip_high).detach() * new_logp * adv`, so the
+          gradient stays active outside the trust region without exploding (the clip
+          only scales the per-token logp gradient instead of zeroing it).
 
     Returns:
       (loss, mean_kl, clip_frac)
@@ -989,6 +1181,8 @@ def compute_grpo_token_loss(
         raise ValueError(f"Unsupported loss_norm: {loss_norm!r}")
     if loss_norm == "const_max_len" and (max_new_tokens is None or int(max_new_tokens) <= 0):
         raise ValueError("max_new_tokens must be a positive int when loss_norm='const_max_len'")
+    if ratio_mode not in ("token", "seq", "cispo"):
+        raise ValueError(f"Unsupported ratio_mode: {ratio_mode!r} (expected 'token', 'seq' or 'cispo')")
 
     eff_low = float(clip_eps if clip_low is None else clip_low)
     eff_high = float(clip_eps if clip_high is None else clip_high)
@@ -1001,16 +1195,31 @@ def compute_grpo_token_loss(
         else torch.tensor(float(advantage), dtype=torch.float32, device=new_logp.device)
     )
     log_ratio = (new_logp.float() - old_logp.detach().float()).clamp(min=-20.0, max=20.0)
-    ratio = torch.exp(log_ratio)
-    clipped_ratio = torch.clamp(ratio, low_bound, high_bound)
 
-    surr1 = ratio * adv
-    surr2 = clipped_ratio * adv
-    pg_loss = -torch.minimum(surr1, surr2)
+    if ratio_mode == "cispo":
+        # CISPO: the clipped importance weight is DETACHED and multiplies the token
+        # logp directly, so gradients keep flowing (scaled by the clamped weight)
+        # even for tokens far outside the trust region.
+        ratio = torch.exp(log_ratio)
+        weight = torch.clamp(ratio, low_bound, high_bound).detach()
+        pg_loss = -(weight * new_logp.float() * adv)
+        clip_frac = ((ratio > high_bound) | (ratio < low_bound)).float().mean()
+    else:
+        if ratio_mode == "seq":
+            # GSPO: one length-normalized log-ratio per SEQUENCE, clipped once at
+            # sequence level, then broadcast to all tokens of the sequence.
+            seq_log_ratio = log_ratio.mean().clamp(min=-20.0, max=20.0)
+            log_ratio = seq_log_ratio.expand_as(log_ratio)
+        ratio = torch.exp(log_ratio)
+        clipped_ratio = torch.clamp(ratio, low_bound, high_bound)
 
-    # Advantage-sign-aware clip fraction: only count tokens where the clipped branch is active.
-    clipped = (((adv > 0.0) & (ratio > high_bound)) | ((adv < 0.0) & (ratio < low_bound))).float()
-    clip_frac = clipped.mean()
+        surr1 = ratio * adv
+        surr2 = clipped_ratio * adv
+        pg_loss = -torch.minimum(surr1, surr2)
+
+        # Advantage-sign-aware clip fraction: only count tokens where the clipped branch is active.
+        clipped = (((adv > 0.0) & (ratio > high_bound)) | ((adv < 0.0) & (ratio < low_bound))).float()
+        clip_frac = clipped.mean()
 
     if ref_logp is not None and kl_coef > 0.0:
         # Unbiased, non-negative Schulman k3 KL estimator: exp(r) - r - 1 where r = log(p_ref / p_new)
@@ -1095,6 +1304,8 @@ def collect_dynamic_rollout_groups(
     max_new_tokens: Optional[int] = None,
     stop_ids: Optional[set[int]] = None,
     score_error_penalty: Optional[float] = None,
+    loop_cost_coef: float = 0.0,
+    tier_weight_mod: Optional[Callable[[tuple[float, float, float]], tuple[float, float, float]]] = None,
 ) -> dict[str, Any]:
     """DAPO dynamic sampling: resample prompts for zero-reward-variance groups.
 
@@ -1108,12 +1319,29 @@ def collect_dynamic_rollout_groups(
     Reported `all_rewards`, `n_correct`, and `total_comp_tokens` are accumulated strictly
     from accepted groups while discarded attempts are tracked separately;
     `n_generated` / `n_generated_correct` cover ALL generated rollouts (unfiltered accuracy).
+
+    RL-4 (mixed-r groups): when `generate_fn` returns a 4-tuple
+    `(prompt_id_list, grouped_comps, grouped_old_lps, grouped_num_loops)`, each rollout
+    carries its own loop depth `r_i`. With `loop_cost_coef > 0` the per-rollout reward
+    used for filtering/advantages becomes `rb.total - loop_cost_coef * r_i`; at fixed r
+    this constant cancels exactly in group-centered advantages (a no-op), while under
+    mixed-r groups it no longer cancels and enables loop-depth credit assignment.
+    `effective_group_num_loops` mirrors `effective_group_old_logprobs`.
+
+    RL-6 (EMA curriculum): `scored_records` lists `(family, tier, correct)` for ALL
+    scored rollouts (accepted + discarded + overlong-excluded, avoiding survivorship
+    bias) and `generated_reward_sum` sums raw `rb.total` over all of them (unfiltered
+    train reward for the RL-7 holdout gap monitor). `tier_weight_mod` is forwarded to
+    `pool.sample` when set (only then, so simple duck-typed pools keep working).
     """
     effective_groups: list[
         tuple[GRPOPrompt, list[int], list[list[int]], list[RewardBreakdown], list[float]]
     ] = []
     effective_group_old_logprobs: list[Optional[list[Optional[torch.Tensor]]]] = []
+    effective_group_num_loops: list[Optional[list[Optional[int]]]] = []
     all_rewards: list[float] = []
+    scored_records: list[tuple[str, int, bool]] = []
+    generated_reward_sum = 0.0
     zero_var_skipped = 0
     discarded_groups = 0
     total_resample_attempts = 0
@@ -1138,13 +1366,20 @@ def collect_dynamic_rollout_groups(
             break
         if round_idx > 0:
             total_resample_attempts += pending
-        prompts = pool.sample(pending, step_frac=step_frac)
+        if tier_weight_mod is not None:
+            prompts = pool.sample(pending, step_frac=step_frac, tier_weight_mod=tier_weight_mod)
+        else:
+            prompts = pool.sample(pending, step_frac=step_frac)
         gen_out = generate_fn(prompts)
-        if len(gen_out) == 3:
+        if len(gen_out) == 4:
+            prompt_id_list, grouped_comps, grouped_old_lps, grouped_rs = gen_out
+        elif len(gen_out) == 3:
             prompt_id_list, grouped_comps, grouped_old_lps = gen_out
+            grouped_rs = None
         else:
             prompt_id_list, grouped_comps = gen_out
             grouped_old_lps = None
+            grouped_rs = None
 
         next_pending = 0
         for g_idx, (pr, p_ids, comps) in enumerate(zip(prompts, prompt_id_list, grouped_comps)):
@@ -1168,14 +1403,19 @@ def collect_dynamic_rollout_groups(
                 n_generated += 1
                 n_generated_correct += int(rb.correct)
                 n_generated_unclosed += int(rb.unclosed_think)
+                generated_reward_sum += float(rb.total)
+                # RL-6: EMA curriculum stats cover ALL scored rollouts (no survivorship bias).
+                scored_records.append((pr.family, int(pr.tier), bool(rb.correct)))
 
             # Overlong/unclosed masking: exclude truncated rollouts from the group's
             # loss & stats; group statistics are recomputed over included rollouts only.
             g_old_lps = grouped_old_lps[g_idx] if grouped_old_lps is not None else None
+            g_rs = grouped_rs[g_idx] if grouped_rs is not None else None
             kept_comps: list[list[int]] = []
             kept_rbs: list[RewardBreakdown] = []
             kept_rewards: list[float] = []
             kept_old_lps: list[Optional[torch.Tensor]] = []
+            kept_rs: list[Optional[int]] = []
             n_group_overlong = 0
             for c_i, (comp_ids, rb) in enumerate(zip(comps, scored_rbs)):
                 if mask_overlong and is_overlong_rollout(
@@ -1183,12 +1423,21 @@ def collect_dynamic_rollout_groups(
                 ):
                     n_group_overlong += 1
                     continue
+                r_i = g_rs[c_i] if (g_rs is not None and c_i < len(g_rs)) else None
                 kept_comps.append(comp_ids)
                 kept_rbs.append(rb)
-                kept_rewards.append(rb.total)
+                # RL-4: loop-cost shaping only bites when per-rollout r is known
+                # (mixed-r groups); at fixed r it is a constant shift that cancels
+                # exactly in group-centered advantages.
+                kept_rewards.append(
+                    float(rb.total) - float(loop_cost_coef) * float(r_i)
+                    if (r_i is not None and loop_cost_coef != 0.0)
+                    else float(rb.total)
+                )
                 kept_old_lps.append(
                     g_old_lps[c_i] if (g_old_lps is not None and c_i < len(g_old_lps)) else None
                 )
+                kept_rs.append(r_i)
             overlong_excluded_rollouts += n_group_overlong
 
             group_comp_tokens = sum(len(c) for c in kept_comps)
@@ -1228,11 +1477,15 @@ def collect_dynamic_rollout_groups(
                 effective_group_old_logprobs.append(
                     kept_old_lps if grouped_old_lps is not None else None
                 )
+                effective_group_num_loops.append(kept_rs if grouped_rs is not None else None)
         pending = next_pending
 
     return {
         "effective_groups": effective_groups,
         "effective_group_old_logprobs": effective_group_old_logprobs,
+        "effective_group_num_loops": effective_group_num_loops,
+        "scored_records": scored_records,
+        "generated_reward_sum": generated_reward_sum,
         "zero_var_skipped": zero_var_skipped,
         "discarded_groups": discarded_groups,
         "total_resample_attempts": total_resample_attempts,
@@ -1255,7 +1508,7 @@ def collect_dynamic_rollout_groups(
 
 def accumulate_grpo_microbatch_grads(
     model: nn.Module,
-    cached_rollouts: list[tuple[list[int], list[int], float, torch.Tensor, Optional[torch.Tensor]]],
+    cached_rollouts: list[tuple],
     *,
     denom: float,
     rollout_micro_batch: int = 1,
@@ -1270,6 +1523,7 @@ def accumulate_grpo_microbatch_grads(
     max_new_tokens: int = 512,
     scaler: Optional[torch.amp.GradScaler] = None,
     temperature: float = 1.0,
+    ratio_mode: str = "token",
 ) -> tuple[float, float, float]:
     """Microbatched logprob forward + backward gradient accumulation honoring `rollout_micro_batch`.
 
@@ -1277,6 +1531,14 @@ def accumulate_grpo_microbatch_grads(
     batched forward per micro-batch of size `rollout_micro_batch`, and calls `.backward()`
     immediately per micro-batch so peak VRAM scales with `rollout_micro_batch` while
     producing mathematically identical accumulated gradients across any micro-batch size.
+
+    RL-4 (mixed-r groups): items may be 5-tuples `(p_ids, comp_ids, adv, old_lp, ref_lp)`
+    (legacy; every rollout uses the shared `num_loops`) or 6-tuples with a per-rollout
+    loop depth appended `(..., r_i)`. Each rollout's `new_logp` forward runs at its own
+    `r_i` (falling back to `num_loops` when `r_i` is None), preserving exact old/new
+    logp parity per rollout; micro-batches are grouped by effective loop depth because
+    one batched forward takes a single `num_loops`. Gradient accumulation remains
+    order-independent (per-item losses scaled by `1/denom` and summed).
     """
     if not cached_rollouts or denom <= 0.0:
         return 0.0, 0.0, 0.0
@@ -1288,66 +1550,83 @@ def accumulate_grpo_microbatch_grads(
     n_items = float(len(cached_rollouts))
     use_scaler = scaler is not None and scaler.is_enabled()
 
+    # Normalize legacy 5-tuples to 6-tuples with r_i = None (shared num_loops).
+    normalized: list[tuple] = [
+        tuple(item) + (None,) if len(item) == 5 else tuple(item) for item in cached_rollouts
+    ]
+
+    def _eff_r(item: tuple) -> Optional[int]:
+        r_i = item[5] if len(item) > 5 else None
+        return r_i if r_i is not None else num_loops
+
     # Order by total sequence length so right-padding inside each micro-batch is minimal.
     ordered = (
-        sorted(cached_rollouts, key=lambda item: len(item[0]) + len(item[1]))
-        if mb_size > 1 and len(cached_rollouts) > 1
-        else cached_rollouts
+        sorted(normalized, key=lambda item: len(item[0]) + len(item[1]))
+        if mb_size > 1 and len(normalized) > 1
+        else normalized
     )
+    # Group by effective loop depth (stable: preserves the length ordering above);
+    # a single batched forward can only run one `num_loops`.
+    by_loops: dict[Optional[int], list[tuple]] = {}
+    for item in ordered:
+        by_loops.setdefault(_eff_r(item), []).append(item)
 
-    for start in range(0, len(ordered), mb_size):
-        chunk = ordered[start : start + mb_size]
-        if len(chunk) == 1:
-            p_ids, comp_ids, adv, old_lp, ref_lp = chunk[0]
-            new_lps = [
-                compute_completion_logprobs(
+    for r_group, group_items in by_loops.items():
+        for start in range(0, len(group_items), mb_size):
+            chunk = group_items[start : start + mb_size]
+            if len(chunk) == 1:
+                p_ids, comp_ids, adv, old_lp, ref_lp = chunk[0][:5]
+                new_lps = [
+                    compute_completion_logprobs(
+                        model,
+                        p_ids,
+                        comp_ids,
+                        num_loops=r_group,
+                        device=device,
+                        autocast_ctx=autocast_ctx,
+                        logprob_chunk_size=logprob_chunk_size,
+                        temperature=temperature,
+                    )
+                ]
+            else:
+                new_lps = compute_completion_logprobs_batch(
                     model,
-                    p_ids,
-                    comp_ids,
-                    num_loops=num_loops,
+                    [c[0] for c in chunk],
+                    [c[1] for c in chunk],
+                    num_loops=r_group,
                     device=device,
                     autocast_ctx=autocast_ctx,
                     logprob_chunk_size=logprob_chunk_size,
                     temperature=temperature,
                 )
-            ]
-        else:
-            new_lps = compute_completion_logprobs_batch(
-                model,
-                [c[0] for c in chunk],
-                [c[1] for c in chunk],
-                num_loops=num_loops,
-                device=device,
-                autocast_ctx=autocast_ctx,
-                logprob_chunk_size=logprob_chunk_size,
-                temperature=temperature,
-            )
 
-        mb_loss: Optional[torch.Tensor] = None
-        for (_, _, adv, old_lp, ref_lp), new_lp in zip(chunk, new_lps):
-            item_loss, item_kl, item_clip = compute_grpo_token_loss(
-                new_lp,
-                old_lp,
-                adv,
-                ref_logp=ref_lp,
-                clip_low=clip_low,
-                clip_high=clip_high,
-                kl_coef=kl_coef,
-                loss_norm=loss_norm,
-                max_new_tokens=max_new_tokens,
-            )
-            scaled = item_loss / denom
-            mb_loss = scaled if mb_loss is None else (mb_loss + scaled)
-            ep_loss += float(item_loss.detach().item()) / denom
-            ep_kl += float(item_kl.detach().item()) / n_items
-            ep_clip += float(item_clip.detach().item()) / n_items
+            mb_loss: Optional[torch.Tensor] = None
+            for item, new_lp in zip(chunk, new_lps):
+                _, _, adv, old_lp, ref_lp = item[:5]
+                item_loss, item_kl, item_clip = compute_grpo_token_loss(
+                    new_lp,
+                    old_lp,
+                    adv,
+                    ref_logp=ref_lp,
+                    clip_low=clip_low,
+                    clip_high=clip_high,
+                    kl_coef=kl_coef,
+                    loss_norm=loss_norm,
+                    max_new_tokens=max_new_tokens,
+                    ratio_mode=ratio_mode,
+                )
+                scaled = item_loss / denom
+                mb_loss = scaled if mb_loss is None else (mb_loss + scaled)
+                ep_loss += float(item_loss.detach().item()) / denom
+                ep_kl += float(item_kl.detach().item()) / n_items
+                ep_clip += float(item_clip.detach().item()) / n_items
 
-        if mb_loss is not None:
-            if use_scaler:
-                assert scaler is not None
-                scaler.scale(mb_loss).backward()
-            else:
-                mb_loss.backward()
+            if mb_loss is not None:
+                if use_scaler:
+                    assert scaler is not None
+                    scaler.scale(mb_loss).backward()
+                else:
+                    mb_loss.backward()
 
     return ep_loss, ep_kl, ep_clip
 
@@ -1639,8 +1918,9 @@ def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
         "--adv-norm",
         type=str,
         default="dr_grpo",
-        choices=["dr_grpo", "std"],
-        help="Advantage normalization: 'dr_grpo' (r - mean(r)) or 'std' ((r - mean(r)) / std(r))",
+        choices=["dr_grpo", "std", "rloo"],
+        help="Advantage normalization: 'dr_grpo' (r - mean(r)), 'std' ((r - mean(r)) / std(r)) "
+        "or 'rloo' (leave-one-out baseline r_i - mean_{j!=i} r_j)",
     )
     p.add_argument(
         "--loss-norm",
@@ -1654,6 +1934,53 @@ def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
         action=argparse.BooleanOptionalAction,
         default=None,
         help="Legacy alias for --adv-norm std / dr_grpo",
+    )
+    # RL top upgrades (swarm review section (2) items 4-7); all opt-in, safe defaults.
+    p.add_argument(
+        "--ratio-mode",
+        type=str,
+        default="token",
+        choices=["token", "seq", "cispo"],
+        help="Importance-ratio objective: 'token' (default, per-token clipped PPO/DAPO), "
+        "'seq' (GSPO 2507.18071 sequence-level length-normalized ratio, requires "
+        "--top-p 1.0), 'cispo' (2506.13585 detached clipped weight * logp * adv)",
+    )
+    p.add_argument(
+        "--mixed-r-groups",
+        action="store_true",
+        help="Sample a per-rollout loop depth r_i within each group (mixed-r GRPO groups) "
+        "instead of one shared step_num_loops; old/ref/new logp forwards run at each "
+        "rollout's exact r_i",
+    )
+    p.add_argument(
+        "--mixed-r-values",
+        type=str,
+        default="4,6,8",
+        help="Comma-separated loop depths sampled per rollout when --mixed-r-groups is on",
+    )
+    p.add_argument(
+        "--loop-cost-coef",
+        type=float,
+        default=0.0,
+        help="Per-loop-depth reward cost subtracted as loop_cost_coef * r_i from each "
+        "rollout's reward (only bites with --mixed-r-groups; at fixed r it cancels "
+        "exactly in group-centered advantages)",
+    )
+    p.add_argument(
+        "--ema-curriculum",
+        action="store_true",
+        help="EMA band-pass difficulty curriculum: track per-(family, tier) EMA pass "
+        "rates from ALL scored rollouts and reweight tier sampling toward the target band",
+    )
+    p.add_argument("--ema-curriculum-alpha", type=float, default=0.1)
+    p.add_argument("--ema-target-pass", type=float, default=0.5)
+    p.add_argument(
+        "--holdout-frac",
+        type=float,
+        default=0.0,
+        help="Fraction of --prompt-jsonl prompts deterministically held out (never "
+        "sampled during training) for the train-vs-holdout reward-gap monitor "
+        "(default: 0.0 = off)",
     )
     p.add_argument("--logprob-chunk-size", type=int, default=128)
     p.add_argument("--ref-on-cpu", action="store_true", help="Keep frozen reference model on CPU")
@@ -1736,6 +2063,17 @@ def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
         args.adv_norm = "std" if args.norm_adv_by_std else "dr_grpo"
     else:
         args.norm_adv_by_std = args.adv_norm == "std"
+    if args.ratio_mode == "seq" and float(args.top_p) < 1.0:
+        # RL-5 hard gate: nucleus top-p truncation renormalizes the sampled token
+        # distribution, and the missing nucleus mass compounds multiplicatively over
+        # the L tokens inside a sequence-level ratio, biasing GSPO ratios.
+        raise ValueError(
+            f"--ratio-mode seq requires --top-p 1.0 (got top_p={args.top_p}): nucleus-mass "
+            "bias compounds multiplicatively over L tokens inside the sequence-level "
+            "log-ratio. Pass --top-p 1.0 or use --ratio-mode token/cispo."
+        )
+    if not (0.0 <= float(args.holdout_frac) < 1.0):
+        raise ValueError(f"--holdout-frac must be in [0, 1), got {args.holdout_frac}")
     return args
 
 
@@ -1798,6 +2136,20 @@ def train_grpo(
     model_overrides: Optional[dict[str, Any]] = None,
 ) -> dict[str, Any]:
     set_seed(args.seed)
+
+    # RL-5: ratio-mode validation up front (fails fast before any model build;
+    # parse_args enforces the same gate for CLI users).
+    ratio_mode = str(getattr(args, "ratio_mode", "token"))
+    if ratio_mode not in ("token", "seq", "cispo"):
+        raise ValueError(
+            f"Unsupported ratio_mode: {ratio_mode!r} (expected 'token', 'seq' or 'cispo')"
+        )
+    if ratio_mode == "seq" and float(getattr(args, "top_p", 1.0)) < 1.0:
+        raise ValueError(
+            f"--ratio-mode seq requires --top-p 1.0 (got top_p={getattr(args, 'top_p', None)}): "
+            "nucleus-mass bias compounds multiplicatively over L tokens inside the "
+            "sequence-level log-ratio."
+        )
 
     if args.device == "auto":
         device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
@@ -1916,6 +2268,32 @@ def train_grpo(
     if args.grad_checkpoint and ckpt_mode == "none":
         ckpt_mode = "loop" if cfg.is_looped else "full"
 
+    # RL-4: mixed-r GRPO groups (opt-in). Each rollout samples its own loop depth
+    # r_i from --mixed-r-values; old/ref/new logp forwards then run at that exact
+    # r_i. When no explicit --min-loops/--max-loops (or resumed range) is given,
+    # the loop range expands to cover the mixed-r values.
+    mixed_r_groups = bool(getattr(args, "mixed_r_groups", False))
+    mixed_r_values: list[int] = []
+    if mixed_r_groups:
+        raw_mixed = str(getattr(args, "mixed_r_values", "4,6,8"))
+        try:
+            mixed_r_values = sorted({int(v.strip()) for v in raw_mixed.split(",") if v.strip()})
+        except ValueError:
+            raise ValueError(
+                f"--mixed-r-values must be comma-separated ints, got {raw_mixed!r}"
+            ) from None
+        if not mixed_r_values or any(v < 1 for v in mixed_r_values):
+            raise ValueError(f"--mixed-r-values must be positive ints, got {raw_mixed!r}")
+        if not cfg.is_looped:
+            raise ValueError("--mixed-r-groups requires a looped model (cfg.is_looped=False)")
+    loop_cost_coef = float(getattr(args, "loop_cost_coef", 0.0))
+    if loop_cost_coef != 0.0 and not mixed_r_groups:
+        print(
+            f"[grpo-warn] --loop-cost-coef {loop_cost_coef} cancels exactly in group-centered "
+            "advantages at fixed r (no-op); pass --mixed-r-groups for it to take effect.",
+            flush=True,
+        )
+
     req_min_loops = args.min_loops
     req_max_loops = args.max_loops
     if (
@@ -1927,7 +2305,20 @@ def train_grpo(
         lr_saved = resume_payload["loop_range"]
         req_min_loops = int(lr_saved.get("min", 0))
         req_max_loops = int(lr_saved.get("max", 0))
+    if mixed_r_groups and req_min_loops == 0 and req_max_loops == 0:
+        req_min_loops = min(mixed_r_values)
+        req_max_loops = max(mixed_r_values)
     loop_min, loop_max = resolve_loop_range(cfg, req_min_loops, req_max_loops)
+    if mixed_r_groups:
+        # Explicit --min/--max-loops (or a resumed range) still bound the candidate set.
+        requested_mixed = list(mixed_r_values)
+        mixed_r_values = [v for v in mixed_r_values if loop_min <= v <= loop_max]
+        if not mixed_r_values:
+            raise ValueError(
+                f"--mixed-r-values {requested_mixed} has no value inside the resolved loop "
+                f"range [{loop_min}, {loop_max}]; adjust --min-loops/--max-loops or "
+                "--mixed-r-values"
+            )
     if cfg.is_looped:
         prev_max_trained = (
             cfg.max_trained_loops if cfg.max_trained_loops > 0 else cfg.default_num_loops
@@ -2135,6 +2526,16 @@ def train_grpo(
 
     families = tuple(f.strip() for f in args.task_families.split(",") if f.strip())
     use_curriculum = getattr(args, "curriculum", "tiered") == "tiered"
+    # RL-7: deterministic holdout slice of the JSONL prompt pool (never sampled in
+    # training) for the train-vs-holdout reward-gap monitor.
+    holdout_frac = float(getattr(args, "holdout_frac", 0.0))
+    if holdout_frac > 0.0 and not args.prompt_jsonl:
+        print(
+            "[grpo-warn] --holdout-frac requires --prompt-jsonl; no JSONL prompts to "
+            "hold out, disabling the holdout reward-gap monitor.",
+            flush=True,
+        )
+        holdout_frac = 0.0
     pool = VerifiablePromptPool(
         families=families,
         prompt_jsonl=args.prompt_jsonl,
@@ -2142,9 +2543,30 @@ def train_grpo(
         contamination_filter=contamination_filter,
         use_curriculum=use_curriculum,
         seed=args.seed + start_step,
+        holdout_frac=holdout_frac,
     )
     if resume_payload is not None and resume_payload.get("pool_rng_state") is not None:
         pool.rng.setstate(resume_payload["pool_rng_state"])
+
+    # RL-6: EMA band-pass difficulty curriculum (opt-in), restored exactly on resume.
+    ema_curriculum: Optional[EMACurriculum] = None
+    if bool(getattr(args, "ema_curriculum", False)):
+        ema_curriculum = EMACurriculum(
+            alpha=float(getattr(args, "ema_curriculum_alpha", 0.1)),
+            target_pass=float(getattr(args, "ema_target_pass", 0.5)),
+        )
+        if resume_payload is not None and resume_payload.get("ema_curriculum_state") is not None:
+            ema_curriculum.load_state_dict(resume_payload["ema_curriculum_state"])
+            print(
+                f"[grpo-resume] restored EMA curriculum state "
+                f"({len(ema_curriculum.stats)} (family, tier) keys)",
+                flush=True,
+            )
+    # Cap the periodic holdout eval cost at --eval-samples prompts (deterministic
+    # prefix of the fixed holdout slice).
+    holdout_eval_prompts = list(pool.holdout_prompts)
+    if holdout_eval_prompts and int(getattr(args, "eval_samples", 0)) > 0:
+        holdout_eval_prompts = holdout_eval_prompts[: max(1, int(args.eval_samples))]
 
     # Fixed held-out synthetic eval set (distinct seed so it never overlaps train prompts)
     eval_pool = VerifiablePromptPool(
@@ -2177,7 +2599,9 @@ def train_grpo(
         f"prompts={args.prompts_per_step}xG={args.group_size} max_new={args.max_new_tokens} "
         f"loops={loop_min}..{loop_max} adv={adv_norm} loss={loss_norm} "
         f"clip=[{clip_low:.2f},{clip_high:.2f}] epochs={args.grpo_epochs} "
-        f"resample={max_resample_attempts} kl_coef={args.kl_coef} ckpt={ckpt_mode} device={device}",
+        f"resample={max_resample_attempts} kl_coef={args.kl_coef} ckpt={ckpt_mode} device={device} "
+        f"ratio_mode={ratio_mode} mixed_r={mixed_r_groups}{mixed_r_values if mixed_r_groups else ''} "
+        f"ema_curriculum={ema_curriculum is not None} holdout_frac={holdout_frac}",
         flush=True,
     )
 
@@ -2200,6 +2624,9 @@ def train_grpo(
     eval_history: list[dict[str, Any]] = []
     zero_var_skipped_history: list[int] = []
     effective_groups_history: list[int] = []
+    # RL-7: per-step UNFILTERED mean reward (all generated rollouts) since the last
+    # eval, used for the train-vs-holdout reward-gap monitor.
+    unfiltered_reward_window: list[float] = []
     consecutive_empty_steps = 0
     t_log = time.perf_counter()
 
@@ -2231,9 +2658,37 @@ def train_grpo(
 
         # 1-2. DAPO dynamic sampling: sample prompts, generate G rollouts (+ exact old_logprobs),
         #      score & filter zero-var / all-0 / all-1 groups.
-        def _gen_fn(
-            batch_prompts: list[GRPOPrompt],
-        ) -> tuple[list[list[int]], list[list[list[int]]], list[list[torch.Tensor]]]:
+        def _gen_fn(batch_prompts: list[GRPOPrompt]):
+            if mixed_r_groups:
+                # RL-4: sample each rollout's own loop depth r_i. Python `random`
+                # (checkpointed via rng_state) keeps resume deterministic.
+                g_size = int(args.group_size)
+                rs_flat = [
+                    random.choice(mixed_r_values)
+                    for _ in range(len(batch_prompts) * g_size)
+                ]
+                prompt_id_list, grouped_comps, grouped_lps = generate_grouped_rollouts(
+                    model,
+                    tokenizer,
+                    batch_prompts,
+                    group_size=g_size,
+                    rollout_batch_size=args.rollout_batch_size,
+                    max_new_tokens=args.max_new_tokens,
+                    max_seq_len=eff_max_seq_len,
+                    num_loops=None,
+                    num_loops_per_rollout=rs_flat,
+                    temperature=args.temperature,
+                    top_p=args.top_p,
+                    device=device,
+                    autocast_ctx=autocast_ctx,
+                    generator=rollout_gen,
+                    return_logprobs=True,
+                )
+                grouped_rs = [
+                    [rs_flat[p * g_size + gi] for gi in range(g_size)]
+                    for p in range(len(batch_prompts))
+                ]
+                return prompt_id_list, grouped_comps, grouped_lps, grouped_rs
             return generate_grouped_rollouts(
                 model,
                 tokenizer,
@@ -2282,9 +2737,18 @@ def train_grpo(
             max_new_tokens=args.max_new_tokens,
             stop_ids=rollout_stop_ids,
             score_error_penalty=args.loop_penalty,
+            loop_cost_coef=loop_cost_coef,
+            tier_weight_mod=(
+                ema_curriculum.modulate_tier_weights if ema_curriculum is not None else None
+            ),
         )
+        if ema_curriculum is not None:
+            # RL-6: update EMA pass rates from ALL scored rollouts (accepted +
+            # discarded + overlong-excluded) to avoid survivorship bias.
+            ema_curriculum.update_many(dyn.get("scored_records") or [])
         effective_groups_list = dyn["effective_groups"]
         effective_old_lps = dyn.get("effective_group_old_logprobs")
+        effective_rs = dyn.get("effective_group_num_loops")
         zero_var_skipped = int(dyn["zero_var_skipped"])
         discarded_groups = int(dyn.get("discarded_groups", zero_var_skipped))
         total_resample_attempts = int(dyn.get("total_resample_attempts", 0))
@@ -2299,6 +2763,10 @@ def train_grpo(
         n_generated_correct = int(dyn.get("n_generated_correct", 0))
         n_generated_unclosed = int(dyn.get("n_generated_unclosed", 0))
         overlong_excluded_rollouts = int(dyn.get("overlong_excluded_rollouts", 0))
+        # RL-7: unfiltered mean reward over ALL generated rollouts this step.
+        generated_reward_sum = float(dyn.get("generated_reward_sum", 0.0))
+        if n_generated > 0:
+            unfiltered_reward_window.append(generated_reward_sum / float(n_generated))
 
         # P1-10: consecutive-skip warning so a low-solve-rate deadlock cannot stay silent.
         if n_effective_groups == 0:
@@ -2313,9 +2781,9 @@ def train_grpo(
         else:
             consecutive_empty_steps = 0
 
-        rollout_items: list[
-            tuple[list[int], list[int], float, RewardBreakdown, Optional[torch.Tensor]]
-        ] = []
+        # RL-4: each rollout item stores its own num_loops=r_i (None = shared
+        # step_num_loops) so every old/ref/new forward can run at the matching depth.
+        rollout_items: list[tuple] = []
         for g_i, (_, p_ids, comps, group_rbs, group_rewards) in enumerate(effective_groups_list):
             advs = compute_group_advantages(
                 group_rewards,
@@ -2327,6 +2795,11 @@ def train_grpo(
                 if (effective_old_lps is not None and g_i < len(effective_old_lps))
                 else None
             )
+            g_rs = (
+                effective_rs[g_i]
+                if (effective_rs is not None and g_i < len(effective_rs))
+                else None
+            )
             for c_i, (comp_ids, adv, rb) in enumerate(zip(comps, advs, group_rbs)):
                 if comp_ids:
                     pre_old_lp = (
@@ -2334,7 +2807,8 @@ def train_grpo(
                         if (g_old_lps is not None and c_i < len(g_old_lps))
                         else None
                     )
-                    rollout_items.append((p_ids, comp_ids, adv, rb, pre_old_lp))
+                    r_i = g_rs[c_i] if (g_rs is not None and c_i < len(g_rs)) else None
+                    rollout_items.append((p_ids, comp_ids, adv, rb, pre_old_lp, r_i))
 
         tokens_seen += step_comp_tokens
         mean_reward = sum(all_rewards) / max(1, len(all_rewards))
@@ -2343,37 +2817,55 @@ def train_grpo(
         effective_groups_history.append(n_effective_groups)
 
         # 3. Reuse sampling-captured old_logprobs (with batched fallback if absent) &
-        #    compute batched ref_logprobs when KL penalty is active.
+        #    compute batched ref_logprobs when KL penalty is active. RL-4: every
+        #    forward runs at each rollout's own r_i (grouped by effective loop depth
+        #    because one batched forward takes a single num_loops).
         eff_temp = float(args.temperature) if args.temperature > 0.0 else 1.0
-        model.eval()
-        cached_rollouts: list[
-            tuple[list[int], list[int], float, torch.Tensor, Optional[torch.Tensor]]
-        ] = []
-        with torch.no_grad():
-            old_lp_list: list[Optional[torch.Tensor]] = [
-                (
-                    pre_lp.to(device=device, dtype=torch.float32).detach()
-                    if (pre_lp is not None and pre_lp.numel() == len(comp_ids))
-                    else None
-                )
-                for _, comp_ids, _, _, pre_lp in rollout_items
-            ]
-            missing_old_idx = [i for i, lp in enumerate(old_lp_list) if lp is None]
-            if missing_old_idx:
-                for start in range(0, len(missing_old_idx), rollout_micro_batch):
-                    idxs = missing_old_idx[start : start + rollout_micro_batch]
+
+        def _logps_grouped_by_r(model_obj, items, dev, ac):
+            """Completion logprobs for `(p_ids, comp_ids, r_i)` items, grouped by r."""
+            results: list[Optional[torch.Tensor]] = [None] * len(items)
+            by_r: dict[Optional[int], list[int]] = {}
+            for i, it in enumerate(items):
+                r_i = it[2]
+                by_r.setdefault(r_i if r_i is not None else step_num_loops, []).append(i)
+            for eff_r, idxs in by_r.items():
+                for start in range(0, len(idxs), rollout_micro_batch):
+                    chunk_idxs = idxs[start : start + rollout_micro_batch]
                     batch_lps = compute_completion_logprobs_batch(
-                        model,
-                        [rollout_items[i][0] for i in idxs],
-                        [rollout_items[i][1] for i in idxs],
-                        num_loops=step_num_loops,
-                        device=device,
-                        autocast_ctx=autocast_ctx,
+                        model_obj,
+                        [items[i][0] for i in chunk_idxs],
+                        [items[i][1] for i in chunk_idxs],
+                        num_loops=eff_r,
+                        device=dev,
+                        autocast_ctx=ac,
                         logprob_chunk_size=args.logprob_chunk_size,
                         temperature=eff_temp,
                     )
-                    for i, lp in zip(idxs, batch_lps):
-                        old_lp_list[i] = lp.detach()
+                    for i, lp in zip(chunk_idxs, batch_lps):
+                        results[i] = lp
+            return results
+
+        model.eval()
+        cached_rollouts: list[tuple] = []
+        with torch.no_grad():
+            old_lp_list: list[Optional[torch.Tensor]] = [
+                (
+                    it[4].to(device=device, dtype=torch.float32).detach()
+                    if (it[4] is not None and it[4].numel() == len(it[1]))
+                    else None
+                )
+                for it in rollout_items
+            ]
+            missing_old_idx = [i for i, lp in enumerate(old_lp_list) if lp is None]
+            if missing_old_idx:
+                missing_items = [
+                    (rollout_items[i][0], rollout_items[i][1], rollout_items[i][5])
+                    for i in missing_old_idx
+                ]
+                filled_old = _logps_grouped_by_r(model, missing_items, device, autocast_ctx)
+                for i, lp in zip(missing_old_idx, filled_old):
+                    old_lp_list[i] = lp.detach() if lp is not None else None
 
             ref_lp_list: list[Optional[torch.Tensor]] = [None] * len(rollout_items)
             if ref_model is not None and args.kl_coef > 0.0 and rollout_items:
@@ -2382,26 +2874,15 @@ def train_grpo(
                     if (ref_device.type == "cuda" and use_amp)
                     else nullcontext
                 )
-                for start in range(0, len(rollout_items), rollout_micro_batch):
-                    chunk_items = rollout_items[start : start + rollout_micro_batch]
-                    batch_ref_lps = compute_completion_logprobs_batch(
-                        ref_model,
-                        [it[0] for it in chunk_items],
-                        [it[1] for it in chunk_items],
-                        num_loops=step_num_loops,
-                        device=ref_device,
-                        autocast_ctx=ref_ac,
-                        logprob_chunk_size=args.logprob_chunk_size,
-                        temperature=eff_temp,
-                    )
-                    for offset, rlp in enumerate(batch_ref_lps):
-                        ref_lp_list[start + offset] = rlp.to(device=device).detach()
+                ref_items = [(it[0], it[1], it[5]) for it in rollout_items]
+                filled_ref = _logps_grouped_by_r(ref_model, ref_items, ref_device, ref_ac)
+                for i, rlp in enumerate(filled_ref):
+                    ref_lp_list[i] = rlp.to(device=device).detach() if rlp is not None else None
 
-            for (p_ids, comp_ids, adv, _, _), old_lp, ref_lp in zip(
-                rollout_items, old_lp_list, ref_lp_list
-            ):
+            for it, old_lp, ref_lp in zip(rollout_items, old_lp_list, ref_lp_list):
                 assert old_lp is not None
-                cached_rollouts.append((p_ids, comp_ids, adv, old_lp, ref_lp))
+                # RL-4: cache the per-rollout loop depth alongside the logprobs.
+                cached_rollouts.append((it[0], it[1], it[2], old_lp, ref_lp, it[5]))
 
         # 4. Clipped DAPO / Dr. GRPO policy updates (microbatched logprob accumulation)
         model.train()
@@ -2433,6 +2914,7 @@ def train_grpo(
                     max_new_tokens=args.max_new_tokens,
                     scaler=scaler,
                     temperature=eff_temp,
+                    ratio_mode=ratio_mode,
                 )
 
                 step_ok = True
@@ -2527,9 +3009,20 @@ def train_grpo(
                 "total_resample_attempts": total_resample_attempts,
                 "overlong_excluded_rollouts": overlong_excluded_rollouts,
                 "num_loops": step_num_loops if step_num_loops is not None else 1,
+                "ratio_mode": ratio_mode,
                 "lr": cur_lr,
                 "sec": round(dt, 2),
             }
+            if mixed_r_groups:
+                rec["mixed_r_values"] = list(mixed_r_values)
+                rec["rollout_loops"] = sorted(
+                    {int(it[5]) for it in rollout_items if it[5] is not None}
+                )
+            if ema_curriculum is not None:
+                rec["ema_tier_pass"] = {
+                    str(t): round(p, 4)
+                    for t, p in sorted(ema_curriculum.tier_pass_rates().items())
+                }
             print(
                 f"[grpo] step {step:5d}/{total_steps} | rew {mean_reward:+.3f} | "
                 f"acc {rec['acc']*100:5.1f}% | acc_all {rec['acc_unfiltered']*100:5.1f}% | "
@@ -2543,12 +3036,10 @@ def train_grpo(
                 f.write(json.dumps(rec) + "\n")
             t_log = time.perf_counter()
 
-        # 6. Periodic held-out verifiable eval
-        if eval_prompts and args.eval_every > 0 and (step % args.eval_every == 0 or step == total_steps):
-            ev = evaluate_grpo_policy(
-                model,
-                tokenizer,
-                eval_prompts,
+        # 6. Periodic held-out verifiable eval (+ RL-7 train-vs-holdout reward gap)
+        eval_due = args.eval_every > 0 and (step % args.eval_every == 0 or step == total_steps)
+        if eval_due and (eval_prompts or holdout_eval_prompts):
+            eval_kw = dict(
                 max_new_tokens=args.max_new_tokens,
                 max_seq_len=eff_max_seq_len,
                 num_loops=eval_loops if cfg.is_looped else None,
@@ -2562,14 +3053,43 @@ def train_grpo(
                 loop_penalty_value=args.loop_penalty,
                 max_partial_credit=max_partial_credit,
             )
+            ev: dict[str, Any] = {}
+            if eval_prompts:
+                ev = evaluate_grpo_policy(model, tokenizer, eval_prompts, **eval_kw)
+            if holdout_eval_prompts:
+                # RL-7: holdout reward vs the UNFILTERED train reward window (all
+                # generated rollouts since the last eval) so prompt-pool
+                # memorization shows up immediately as a positive gap.
+                hv = evaluate_grpo_policy(model, tokenizer, holdout_eval_prompts, **eval_kw)
+                holdout_reward = float(hv.get("mean_reward", 0.0))
+                train_reward = (
+                    sum(unfiltered_reward_window) / float(len(unfiltered_reward_window))
+                    if unfiltered_reward_window
+                    else float("nan")
+                )
+                gap = train_reward - holdout_reward
+                ev["holdout_n"] = int(hv.get("n", 0))
+                ev["holdout_acc"] = hv.get("acc")
+                ev["holdout_mean_reward"] = round(holdout_reward, 4)
+                ev["train_unfiltered_mean_reward"] = (
+                    round(train_reward, 4) if train_reward == train_reward else None
+                )
+                ev["train_minus_holdout_reward_gap"] = round(gap, 4) if gap == gap else None
+                print(
+                    f"[grpo-holdout] step {step:5d} | holdout_rew {holdout_reward:+.3f} | "
+                    f"train_rew {train_reward:+.3f} | gap {gap:+.3f} (n={ev['holdout_n']})",
+                    flush=True,
+                )
+                unfiltered_reward_window = []
             ev["step"] = step
-            eval_history.append(ev)
-            print(
-                f"[grpo-eval] step {step:5d} | acc {ev['acc']*100:5.1f}% | "
-                f"fmt {ev['format_rate']*100:5.1f}% | loop {ev['loop_rate']*100:4.1f}% | "
-                f"think_tok {ev['mean_think_tokens']:.1f} | rew {ev['mean_reward']:+.3f}",
-                flush=True,
-            )
+            if eval_prompts:
+                eval_history.append(ev)
+                print(
+                    f"[grpo-eval] step {step:5d} | acc {ev['acc']*100:5.1f}% | "
+                    f"fmt {ev['format_rate']*100:5.1f}% | loop {ev['loop_rate']*100:4.1f}% | "
+                    f"think_tok {ev['mean_think_tokens']:.1f} | rew {ev['mean_reward']:+.3f}",
+                    flush=True,
+                )
             with metrics_path.open("a", encoding="utf-8") as f:
                 f.write(json.dumps({"eval": ev}) + "\n")
 
@@ -2595,6 +3115,9 @@ def train_grpo(
                     "source_ckpt_path": source_ckpt_path,
                     "rollout_gen_state": rollout_gen.get_state().cpu(),
                     "pool_rng_state": pool.rng.getstate(),
+                    "ema_curriculum_state": (
+                        ema_curriculum.state_dict() if ema_curriculum is not None else None
+                    ),
                 },
             )
             link_or_copy_checkpoint(step_ckpt, latest_ckpt)
@@ -2625,6 +3148,9 @@ def train_grpo(
                 "source_ckpt_path": source_ckpt_path,
                 "rollout_gen_state": rollout_gen.get_state().cpu(),
                 "pool_rng_state": pool.rng.getstate(),
+                "ema_curriculum_state": (
+                    ema_curriculum.state_dict() if ema_curriculum is not None else None
+                ),
             },
         )
         link_or_copy_checkpoint(final_ckpt, out_dir / "ckpt_latest.pt")
