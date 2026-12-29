@@ -1214,10 +1214,12 @@ def _select_offline_shard_stream(
                 "resume: legacy single-shard data_state detected; keeping the sequential "
                 "shard stream for bit-exact resume (pass --interleave-shards K>1 to enable mixing)"
             )
-    if state_interleaved or (explicit and k > 1):
-        # interleaved checkpoint (or explicit interleaved mode): always use the
-        # interleaved class, even with a single shard (pool_size degrades to 1 and
-        # the stream stays well-defined instead of crashing on load)
+    if (state_interleaved and not (explicit and k == 1)) or (explicit and k > 1):
+        # interleaved checkpoint (or explicit interleaved mode): use the interleaved
+        # class, even with a single shard (pool_size degrades to 1). an explicit
+        # K=1 deliberately falls through to the legacy class below, so loading an
+        # interleaved state raises the contract ValueError instead of silently
+        # running InterleavedLogitShardStream(K=1).
         return k, InterleavedLogitShardStream, note
     if k <= 1 or num_shards <= 1:
         return 1, OfflineLogitShardDataset, note
@@ -1766,7 +1768,9 @@ def train_kd(
         )
         if stream_cls is InterleavedLogitShardStream:
             offline_kwargs["interleave_shards"] = interleave_k
-            if isinstance(resume_payload, dict) and "data_state" in resume_payload:
+            if isinstance(resume_payload, dict) and isinstance(
+                resume_payload.get("data_state"), dict
+            ):
                 # avoid eagerly opening epoch-0 shards that load_state_dict would
                 # immediately close and reopen; an explicit K overrides the saved K
                 offline_kwargs["defer_open"] = True
@@ -1894,7 +1898,11 @@ def train_kd(
         )
         val_batches = train_stream.val_data
 
-    if resume_payload is not None and "data_state" in resume_payload and hasattr(train_stream, "load_state_dict"):
+    if (
+        isinstance(resume_payload, dict)
+        and isinstance(resume_payload.get("data_state"), dict)
+        and hasattr(train_stream, "load_state_dict")
+    ):
         train_stream.load_state_dict(resume_payload["data_state"])
 
     metrics_path = out_dir / "metrics_kd.jsonl"

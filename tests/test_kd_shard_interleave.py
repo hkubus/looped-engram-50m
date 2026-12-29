@@ -1230,3 +1230,220 @@ def test_train_kd_e2e_explicit_k_reflected_in_ckpt_meta(tmp_path: Path):
     ckpt2 = torch.load(out_dir / "ckpt_final.pt", map_location="cpu", weights_only=False)
     assert ckpt2["shard_interleave"] == 2  # explicit K reflected in extra meta
     assert ckpt2["data_state"]["interleave_shards"] == 2  # and in the stream state
+
+
+# ---------------------------------------------------------------------------
+# gate-eval-s3 round 2 (P1-1 key stability + sidx fallback, P2-1/2/3)
+# ---------------------------------------------------------------------------
+
+
+def test_subdir_key_stability_when_colliding_domain_deleted(tmp_path: Path):
+    """P1-1a: deleting a colliding domain must not flip the key scheme or lose
+    offsets: remaining domain keys stay root-relative and slot offsets survive."""
+    root = tmp_path / "shards"
+    (root / "domain_a").mkdir(parents=True)
+    (root / "domain_b").mkdir(parents=True)
+    _write_domain_shard(root / "domain_a" / "shard_0000.zst", domain=0, num_seqs=8, seed=0)
+    _write_domain_shard(root / "domain_b" / "shard_0000.zst", domain=1, num_seqs=8, seed=1)
+    kw = dict(batch_size=4, seq_len=SEQ_LEN, seed=42, prefetch_batches=0, shuffle_shards=False)
+    st = ls.InterleavedLogitShardStream(root, interleave_shards=2, **kw)
+    consumed = []
+    for _ in range(2):
+        consumed.extend(_batch_keys(st.next_batch()))
+    state = st.state_dict()
+    st.close()
+    saved_offsets = [e["seq_offset"] for e in state["pool"] if e]
+    assert len(saved_offsets) == 2
+
+    for p in (root / "domain_b").glob("*.zst"):
+        p.unlink()
+    (root / "domain_b").rmdir()
+
+    st2 = ls.InterleavedLogitShardStream(root, interleave_shards=2, **kw)
+    try:
+        # key scheme stays root-relative even though basenames are unique again
+        assert st2._shard_keys == ["domain_a/shard_0000.zst"]
+        st2.load_state_dict(state)
+        assert st2.state_dict()["epoch"] == 0
+        active = [s for s in st2._slots if s is not None]
+        assert len(active) == 1
+        assert active[0].seq_offset == saved_offsets[0]  # offset preserved, not reset
+        remaining = {(0, i) for i in range(8)} - set(consumed)
+        got = []
+        for _ in range(4):
+            if st2.state_dict()["epoch"] != 0:
+                break
+            got.extend(_batch_keys(st2.next_batch()))
+        got_epoch0 = got[: len(remaining)]
+        assert set(got_epoch0) == remaining
+        assert all(v == 1 for v in Counter(got_epoch0).values())
+        assert not (set(got_epoch0) & set(consumed))
+    finally:
+        st2.close()
+
+
+def test_subdir_key_stability_when_colliding_domain_added_at_index0(tmp_path: Path):
+    """P1-1b: adding a colliding-basename domain that sorts to index 0 must not
+    shift shard identity: saved names still resolve, offsets survive, the new
+    domain is appended as unseen, and no shard is ever opened twice."""
+    root = tmp_path / "shards"
+    (root / "domain_b").mkdir(parents=True)
+    (root / "domain_c").mkdir(parents=True)
+    _write_domain_shard(root / "domain_b" / "shard_0001.zst", domain=1, num_seqs=8, seed=1)
+    _write_domain_shard(root / "domain_c" / "shard_0002.zst", domain=3, num_seqs=8, seed=3)
+    kw = dict(batch_size=4, seq_len=SEQ_LEN, seed=42, prefetch_batches=0, shuffle_shards=False)
+    st = ls.InterleavedLogitShardStream(root, interleave_shards=2, **kw)
+    consumed = []
+    for _ in range(2):
+        consumed.extend(_batch_keys(st.next_batch()))
+    state = st.state_dict()
+    st.close()
+    saved_names = [e["name"] for e in state["pool"] if e]
+    saved_offsets = [e["seq_offset"] for e in state["pool"] if e]
+    assert saved_names == ["domain_b/shard_0001.zst", "domain_c/shard_0002.zst"]
+
+    # new domain with a colliding basename that sorts to index 0
+    (root / "domain_a").mkdir()
+    _write_domain_shard(root / "domain_a" / "shard_0001.zst", domain=0, num_seqs=8, seed=0)
+
+    st2 = ls.InterleavedLogitShardStream(root, interleave_shards=2, **kw)
+    try:
+        assert st2._shard_keys == [
+            "domain_a/shard_0001.zst",
+            "domain_b/shard_0001.zst",
+            "domain_c/shard_0002.zst",
+        ]
+        st2.load_state_dict(state)
+        assert st2.state_dict()["epoch"] == 0
+        active = [s for s in st2._slots if s is not None]
+        assert len(active) == 2
+        # identity follows the saved names, not the shifted indices
+        assert [st2._shard_keys[s.shard_idx] for s in active] == saved_names
+        assert [s.seq_offset for s in active] == saved_offsets
+        # the new index-0 domain was appended as unseen, not opened into a slot
+        assert all(st2._shard_keys[s.shard_idx] != "domain_a/shard_0001.zst" for s in active)
+        remaining = {(dom, i) for dom in (0, 1, 3) for i in range(8)} - set(consumed)
+        got = []
+        for _ in range(8):
+            if st2.state_dict()["epoch"] != 0:
+                break
+            got.extend(_batch_keys(st2.next_batch()))
+        got_epoch0 = got[: len(remaining)]
+        assert len(got_epoch0) == len(remaining)
+        assert set(got_epoch0) == remaining
+        assert all(v == 1 for v in Counter(got_epoch0).values())  # no shard opened twice
+    finally:
+        st2.close()
+
+
+def test_explicit_k1_on_interleaved_checkpoint_routes_to_legacy(tmp_path: Path):
+    """P2-1: explicit --interleave-shards 1 on an interleaved checkpoint routes to
+    OfflineLogitShardDataset, whose load_state_dict raises the contract ValueError."""
+    from types import SimpleNamespace
+
+    d = _make_shard_dir(tmp_path, num_shards=2, num_seqs=8)
+    kw = dict(batch_size=4, seq_len=SEQ_LEN, seed=42, prefetch_batches=0, shuffle_shards=False)
+    st = ls.InterleavedLogitShardStream(d, interleave_shards=2, **kw)
+    st.next_batch()
+    state = st.state_dict()
+    st.close()
+
+    args = SimpleNamespace(interleave_shards=1, interleave_shards_explicit=True)
+    k, cls, _ = train_kd._select_offline_shard_stream(args, {"data_state": state}, num_shards=2)
+    assert k == 1 and cls is ls.OfflineLogitShardDataset
+    leg = ls.OfflineLogitShardDataset(d, **kw)
+    try:
+        with pytest.raises(ValueError, match="interleaved"):
+            leg.load_state_dict(state)
+    finally:
+        leg.close()
+
+
+@pytest.mark.skipif(not Path("/proc/self/fd").is_dir(), reason="requires /proc (linux)")
+def test_refill_open_failure_closes_survivor_slots(tmp_path: Path):
+    """P2-2: a refill open failure during load closes already-opened survivor slots."""
+    d = _make_shard_dir(tmp_path, num_shards=3, num_seqs=8)
+    kw = dict(batch_size=4, seq_len=SEQ_LEN, seed=42, prefetch_batches=0, shuffle_shards=False)
+    st = ls.InterleavedLogitShardStream(d, interleave_shards=2, **kw)
+    st.next_batch()
+    state = st.state_dict()
+    st.close()
+    assert state["next_open"] == 2  # shard_2 still unopened at save time
+    (d / "shard_1.zst").unlink()  # one active shard deleted
+    (d / "shard_2.zst").write_bytes(b"corrupt")  # the refill target is corrupt
+    base = _count_fds()
+    st2 = ls.InterleavedLogitShardStream(d, interleave_shards=2, defer_open=True, **kw)
+    try:
+        with pytest.raises(Exception):
+            st2.load_state_dict(state)
+        assert all(s is None for s in st2._slots)  # survivor slot closed by the guard
+    finally:
+        st2.close()
+    gc.collect()
+    assert _count_fds() <= base + 1
+
+
+@pytest.mark.skipif(not Path("/proc/self/fd").is_dir(), reason="requires /proc (linux)")
+def test_fresh_start_refill_failure_closes_slots(tmp_path: Path):
+    """P2-2: a refill open failure inside _fresh_start_unlocked closes opened slots."""
+    d = _make_shard_dir(tmp_path, num_shards=1, num_seqs=8)  # shard_0.zst stays valid
+    (d / "zz_corrupt.zst").write_bytes(b"corrupt")  # sorts last
+    kw = dict(batch_size=4, seq_len=SEQ_LEN, seed=42, prefetch_batches=0, shuffle_shards=False)
+    base = _count_fds()
+    st = ls.InterleavedLogitShardStream(d, interleave_shards=2, defer_open=True, **kw)
+    try:
+        bad_state = {
+            "shard_stream": "interleaved",
+            "version": 1,
+            "epoch": 0,
+            "order": [0, 1, 2],  # wrong length vs 2 current shards -> fresh start
+            "next_open": 0,
+            "interleave_shards": 2,
+            "pool": [None, None],
+            "rng_state": None,
+        }
+        with pytest.raises(Exception):
+            st.load_state_dict(bad_state)
+        assert all(s is None for s in st._slots)
+    finally:
+        st.close()
+    gc.collect()
+    assert _count_fds() <= base + 1
+
+
+def test_train_kd_e2e_resume_with_non_dict_data_state(tmp_path: Path):
+    """P2-3: a resume payload whose data_state is not a dict is ignored cleanly at
+    both the construction and load call sites (no crash, stream starts fresh)."""
+    d = _make_shard_dir(tmp_path, num_shards=2, num_seqs=16)
+    ckpt_path = _tiny_student_ckpt(tmp_path / "student.pt")
+    out_dir = tmp_path / "kd_out"
+    common = [
+        "--student-ckpt", str(ckpt_path),
+        "--teacher-logits-dir", str(d),
+        "--out-dir", str(out_dir),
+        "--seq-len", str(SEQ_LEN),
+        "--batch-size", "2",
+        "--grad-accum", "1",
+        "--top-k", str(TOP_K),
+        "--dtype", "fp32",
+        "--device", "cpu",
+        "--no-compile",
+        "--eval-every", "0",
+        "--save-every", "2",
+        "--log-every", "1",
+        "--val-batches", "0",
+        "--seed", "42",
+    ]
+    args1 = train_kd.parse_args(common + ["--max-steps", "2"])
+    res1 = train_kd.train_kd(args1)
+    assert res1["steps"] == 2
+    ckpt = torch.load(out_dir / "ckpt_latest.pt", map_location="cpu", weights_only=False)
+    ckpt["data_state"] = "corrupt-not-a-dict"
+    bad_ckpt = tmp_path / "ckpt_bad.pt"
+    torch.save(ckpt, bad_ckpt)
+
+    args2 = train_kd.parse_args(common + ["--max-steps", "3", "--resume", str(bad_ckpt)])
+    res2 = train_kd.train_kd(args2)
+    assert res2["steps"] == 3
+    assert len(res2["loss_history"]) == 1
+    assert all(np.isfinite(v) for v in res2["loss_history"])

@@ -844,14 +844,11 @@ def discover_logit_shards(logits_dir: str | Path) -> list[Path]:
 def _shard_identity_keys(shard_paths: list[Path], root: str | Path) -> list[str]:
     """Stable shard identity keys used in checkpoint `data_state` dicts.
 
-    Flat layouts keep basename keys, so existing checkpoints stay compatible.
-    When basenames collide (subdirectory multi-domain layouts such as
-    `domain_a/shard_0000.zst` + `domain_b/shard_0000.zst`), keys become the POSIX
-    relative path from the shards root, which is unique by construction.
+    Keys are always the POSIX path relative to the shards root. For flat layouts
+    that equals the basename, so existing flat-dir Wave-1 checkpoints stay 100%
+    compatible, while subdirectory keys like `domain_a/shard_0000.zst` remain
+    permanently stable when another domain is added or deleted across waves.
     """
-    names = [p.name for p in shard_paths]
-    if len(set(names)) == len(names):
-        return names
     root_path = Path(root)
     root_path = root_path if root_path.is_dir() else root_path.parent
     try:
@@ -2343,7 +2340,11 @@ class InterleavedLogitShardStream:
         self._reopen_offsets.clear()
         self._rng = self._make_draw_rng()
         self._slots = [None] * self._pool_size
-        self._fill_pool_unlocked()
+        try:
+            self._fill_pool_unlocked()
+        except BaseException:
+            self._close_all_slots_unlocked()
+            raise
 
     def _remap_order_by_names_unlocked(
         self, saved_names: list[Any]
@@ -2434,6 +2435,7 @@ class InterleavedLogitShardStream:
                         self._reopen_offsets[idx] = int(entry[1])
 
         # collect surviving active slots in saved slot order (deleted shards skipped)
+        has_names = isinstance(saved_names, list) and len(saved_names) > 0
         survivors: list[tuple[int, int]] = []
         if isinstance(saved_pool, list):
             for entry in saved_pool:
@@ -2441,17 +2443,13 @@ class InterleavedLogitShardStream:
                     continue
                 name = entry.get("name")
                 idx = name_to_idx.get(name) if isinstance(name, str) else None
-                if idx is None:
+                if idx is None and not has_names:
+                    # index-only legacy states (no shard_names): the saved index is
+                    # the only identity available. name-based states never fall back
+                    # to indices, so a wave-2 shard inserted at index 0 can never
+                    # match a different shard's old index and open the same shard twice.
                     sidx = entry.get("shard")
-                    if (
-                        isinstance(sidx, int)
-                        and 0 <= sidx < len(self.shard_paths)
-                        and (
-                            name is None
-                            or self._shard_keys[sidx] == name
-                            or self.shard_paths[sidx].name == name
-                        )
-                    ):
+                    if isinstance(sidx, int) and 0 <= sidx < len(self.shard_paths):
                         idx = sidx
                 if idx is None:
                     continue  # shard deleted since the checkpoint
@@ -2459,34 +2457,31 @@ class InterleavedLogitShardStream:
 
         # compact survivors into slots 0.._pool_size-1; never drop them. any surplus
         # (explicit smaller K) is parked at the head of the unopened queue with its
-        # offset so already-consumed sequences are not repeated.
-        new_slots: list[Optional[_InterleaveSlot]] = [None] * self._pool_size
+        # offset so already-consumed sequences are not repeated. the refill sits inside
+        # the same guard so a failed open closes already-opened slots immediately.
+        self._slots = [None] * self._pool_size
         try:
             for pos, (idx, off) in enumerate(survivors[: self._pool_size]):
-                new_slots[pos] = self._open_shard_unlocked(idx, off)
+                self._slots[pos] = self._open_shard_unlocked(idx, off)
+            surplus = survivors[self._pool_size :]
+            if surplus:
+                surplus_ids = {idx for idx, _ in surplus}
+                kept_prefix = [
+                    idx for idx in self._order[: self._next_open] if idx not in surplus_ids
+                ]
+                self._order = (
+                    kept_prefix + [idx for idx, _ in surplus] + self._order[self._next_open :]
+                )
+                self._next_open = len(kept_prefix)
+                for idx, off in surplus:
+                    self._reopen_offsets[idx] = off
+            # refill empty slots from the unopened queue so remaining epoch shards
+            # (including newly appended wave-2 shards) are consumed in THIS epoch
+            # instead of jumping straight to the next one
+            self._fill_pool_unlocked()
         except BaseException:
-            for s in new_slots:
-                if s is not None:
-                    s.reader.close()
+            self._close_all_slots_unlocked()
             raise
-        surplus = survivors[self._pool_size :]
-        if surplus:
-            surplus_ids = {idx for idx, _ in surplus}
-            kept_prefix = [
-                idx for idx in self._order[: self._next_open] if idx not in surplus_ids
-            ]
-            self._order = (
-                kept_prefix + [idx for idx, _ in surplus] + self._order[self._next_open :]
-            )
-            self._next_open = len(kept_prefix)
-            for idx, off in surplus:
-                self._reopen_offsets[idx] = off
-        self._slots = new_slots
-
-        # always refill empty slots from the unopened queue so remaining epoch shards
-        # (including newly appended wave-2 shards) are consumed in THIS epoch instead
-        # of jumping straight to the next one
-        self._fill_pool_unlocked()
 
         rng_state = state.get("rng_state")
         if rng_state is not None:
