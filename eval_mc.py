@@ -22,7 +22,7 @@ import warnings
 from contextlib import nullcontext
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Optional
+from typing import Any, Callable, Optional, Sequence
 
 import torch
 import torch.nn.functional as F
@@ -583,6 +583,23 @@ def _tokenize_completion(
     return inp_ids, tgt_slice, lo
 
 
+def _supports_quad_projection(model) -> bool:
+    """True when model._project_logits_from_emb accepts a q_emb argument.
+
+    Quad-RBF models must project hidden states with the quad hidden (the
+    c_det * <q, w^2> term); a quad model whose projection lacks q_emb cannot use
+    the hidden scoring path (plain F.linear would drop the quad term) and stays
+    on the logits path.
+    """
+    proj = getattr(model, "_project_logits_from_emb", None)
+    if not callable(proj):
+        return False
+    try:
+        return "q_emb" in inspect.signature(proj).parameters
+    except (TypeError, ValueError):
+        return False
+
+
 def _score_hidden_chunks(
     comp_h: torch.Tensor,
     comp_tgts: torch.Tensor,
@@ -595,12 +612,19 @@ def _score_hidden_chunks(
     loopcd_beta: float = 0.0,
     loopcd_adaptive: bool = False,
     loopcd_tau: float = 0.3,
+    comp_q: Optional[torch.Tensor] = None,
+    quad_proj: Optional[Callable[[torch.Tensor, torch.Tensor], torch.Tensor]] = None,
 ) -> torch.Tensor:
     """Compute exact fp32 log-probs for completion hidden states only (skips context LM head).
 
     When `loopcd_adaptive` is set and `early_comp_h` is provided, the LoopCD-Logits
     contrast uses the cosine-gated per-token alpha from eval_probes instead of the
     fixed scalar (alpha_t = alpha_0 * clamp((1 - cos(h_R, h_e)) / tau, 0, 1)).
+    When `comp_q` + `quad_proj` are provided (Quad-RBF models), logits are
+    projected through `model._project_logits_from_emb(h, q)` so the quad term is
+    included (vocab_bias is applied inside that projection; the early-loop
+    contrast logits keep the plain F.linear projection because the model returns
+    no early-loop quad hidden).
     """
     M = comp_h.shape[0]
     if M == 0:
@@ -615,7 +639,10 @@ def _score_hidden_chunks(
     for start in range(0, M, cs):
         end = min(start + cs, M)
         with autocast_ctx():
-            logits = F.linear(comp_h[start:end], lm_weight, bias)
+            if quad_proj is not None and comp_q is not None:
+                logits = quad_proj(comp_h[start:end], comp_q[start:end])
+            else:
+                logits = F.linear(comp_h[start:end], lm_weight, bias)
             if early_comp_h is not None:
                 early_logits = F.linear(early_comp_h[start:end], lm_weight, bias)
                 if loopcd_adaptive:
@@ -720,8 +747,8 @@ def _resolve_effective_early_loop(
 ) -> int:
     """Resolve the 1-based LoopCD early anchor under `--loopcd-anchor {auto,fixed,mid}`.
 
-    "auto" maps to "mid" (early_loop = R//2 + 1, the off-by-one fix from swarm
-    posts #12/#14/#17) when cosine-gated adaptive LoopCD is enabled, and to
+    "auto" maps to "mid" (early_loop = R//2 + 1, the off-by-one-corrected anchor)
+    when cosine-gated adaptive LoopCD is enabled, and to
     "fixed" (legacy --loopcd-early-loop passthrough) otherwise, keeping existing
     CLI invocations byte-identical.
     """
@@ -793,7 +820,11 @@ def score_completion(
         model, num_loops, loopcd_early_loop, loopcd_anchor, loopcd_adaptive
     )
     tok_emb = getattr(model, "tok_emb", None)
-    use_hidden_path = (tok_emb is not None) and not bool(getattr(model, "use_quad_rbf_head", False))
+    quad_head = bool(getattr(model, "use_quad_rbf_head", False))
+    quad_proj_ok = _supports_quad_projection(model)
+    # Quad-RBF models use the hidden path only when their projection accepts
+    # q_emb, so the quad term is threaded instead of silently dropped.
+    use_hidden_path = (tok_emb is not None) and ((not quad_head) or quad_proj_ok)
     # adaptive hidden_ortho is only possible on the hidden path with exit-hiddens
     # support; otherwise fall back to fixed-alpha LoopCD (never silently drop it).
     fwd_params = inspect.signature(model.forward).parameters
@@ -830,6 +861,20 @@ def score_completion(
                 **fwd_extra,
             )
         comp_h = out.final_hidden[0, lo:]
+        comp_q: Optional[torch.Tensor] = None
+        quad_proj: Optional[Callable[[torch.Tensor, torch.Tensor], torch.Tensor]] = None
+        if quad_head:
+            q_full = getattr(out, "final_quad_hidden", None)
+            if q_full is not None and quad_proj_ok:
+                comp_q = q_full[0, lo:]
+                quad_proj = model._project_logits_from_emb
+            else:
+                warnings.warn(
+                    "quad-RBF model returned no usable final_quad_hidden on the "
+                    "hidden scoring path; logits may miss the quad term",
+                    RuntimeWarning,
+                    stacklevel=2,
+                )
         early_comp_h = None
         if adaptive_hidden:
             exit_hiddens = getattr(out, "exit_hiddens", None)
@@ -861,6 +906,8 @@ def score_completion(
             loopcd_beta=loopcd_beta,
             loopcd_adaptive=loopcd_adaptive and not adaptive_hidden,
             loopcd_tau=loopcd_tau,
+            comp_q=comp_q,
+            quad_proj=quad_proj,
         )
     else:
         logits = _forward_logits(model, inp, num_loops, autocast_ctx, loopcd_kwargs=loopcd_kwargs)[0]  # (T, V)
@@ -985,13 +1032,17 @@ def evaluate_task(
     eff_max_toks = max(1, int(max_tokens_per_batch))
     tok_emb = getattr(model, "tok_emb", None)
     use_quad_rbf = bool(getattr(model, "use_quad_rbf_head", False))
-    use_hidden_path = (tok_emb is not None) and (not use_quad_rbf)
+    quad_proj_ok = _supports_quad_projection(model)
+    # Quad-RBF models use the hidden path only when their projection accepts
+    # q_emb (final_quad_hidden is then threaded into the logits projection).
+    use_hidden_path = (tok_emb is not None) and ((not use_quad_rbf) or quad_proj_ok)
     lm_bias = getattr(model, "vocab_bias", None) if use_hidden_path else None
     use_cuda = device.type == "cuda"
     if loopcd_adaptive and not use_hidden_path:
         warnings.warn(
-            "loopcd_adaptive requires the hidden scoring path (tok_emb present and "
-            "use_quad_rbf_head False); falling back to fixed-alpha LoopCD for this model",
+            "loopcd_adaptive requires the hidden scoring path (tok_emb present and, "
+            "for quad-RBF models, a q_emb-capable _project_logits_from_emb); "
+            "falling back to fixed-alpha LoopCD for this model",
             RuntimeWarning,
             stacklevel=2,
         )
@@ -1072,6 +1123,26 @@ def evaluate_task(
                 [h_final[b, lo : len(inp_ids)] for b, (_, _, inp_ids, _, lo, _, _) in enumerate(batch)],
                 dim=0,
             )
+            comp_q: Optional[torch.Tensor] = None
+            quad_proj: Optional[Callable[[torch.Tensor, torch.Tensor], torch.Tensor]] = None
+            if use_quad_rbf:
+                q_final = getattr(out, "final_quad_hidden", None)
+                if q_final is not None and quad_proj_ok:
+                    comp_q = torch.cat(
+                        [
+                            q_final[b, lo : len(inp_ids)]
+                            for b, (_, _, inp_ids, _, lo, _, _) in enumerate(batch)
+                        ],
+                        dim=0,
+                    )
+                    quad_proj = model._project_logits_from_emb
+                else:
+                    warnings.warn(
+                        "quad-RBF model returned no usable final_quad_hidden on the "
+                        "hidden scoring path; logits may miss the quad term",
+                        RuntimeWarning,
+                        stacklevel=2,
+                    )
             early_comp_h = None
             if adaptive_hidden:
                 # Cosine-gated hidden_ortho applied eval-side on post-coda emb
@@ -1125,6 +1196,8 @@ def evaluate_task(
                 loopcd_beta=loopcd_beta,
                 loopcd_adaptive=adaptive_logits,
                 loopcd_tau=loopcd_tau,
+                comp_q=comp_q,
+                quad_proj=quad_proj,
             )
             if need_rank_now:
                 core_states = getattr(out, "core_states", None)
@@ -1345,7 +1418,11 @@ def evaluate_gen_task(
     eff_bs = max(1, int(batch_size))
     eff_max_toks = max(1, int(max_tokens_per_batch))
     tok_emb = getattr(model, "tok_emb", None)
-    use_hidden_path = (tok_emb is not None) and (not bool(getattr(model, "use_quad_rbf_head", False)))
+    use_quad_rbf = bool(getattr(model, "use_quad_rbf_head", False))
+    quad_proj_ok = _supports_quad_projection(model)
+    # Quad-RBF models use the hidden path only when their projection accepts
+    # q_emb (final_quad_hidden is then threaded into the logits projection).
+    use_hidden_path = (tok_emb is not None) and ((not use_quad_rbf) or quad_proj_ok)
     lm_bias = getattr(model, "vocab_bias", None) if use_hidden_path else None
     if loopcd_adaptive and loopcd_mode not in ("hidden_ortho", "logits"):
         raise ValueError(
@@ -1426,6 +1503,26 @@ def evaluate_gen_task(
                 [h_final[b, lo : len(inp_ids)] for b, (_, inp_ids, _, lo) in enumerate(batch)],
                 dim=0,
             )
+            comp_q: Optional[torch.Tensor] = None
+            quad_proj: Optional[Callable[[torch.Tensor, torch.Tensor], torch.Tensor]] = None
+            if use_quad_rbf:
+                q_final = getattr(out, "final_quad_hidden", None)
+                if q_final is not None and quad_proj_ok:
+                    comp_q = torch.cat(
+                        [
+                            q_final[b, lo : len(inp_ids)]
+                            for b, (_, inp_ids, _, lo) in enumerate(batch)
+                        ],
+                        dim=0,
+                    )
+                    quad_proj = model._project_logits_from_emb
+                else:
+                    warnings.warn(
+                        "quad-RBF model returned no usable final_quad_hidden on the "
+                        "hidden scoring path; logits may miss the quad term",
+                        RuntimeWarning,
+                        stacklevel=2,
+                    )
             early_comp_h = None
             if adaptive_hidden:
                 exit_hiddens = getattr(out, "exit_hiddens", None)
@@ -1477,7 +1574,12 @@ def evaluate_gen_task(
             for start in range(0, M, cs):
                 end = min(start + cs, M)
                 with autocast_ctx():
-                    logits = F.linear(comp_h[start:end], tok_emb.weight, bias)
+                    if quad_proj is not None and comp_q is not None:
+                        # Quad-RBF: project through _project_logits_from_emb so the
+                        # quad term is included (vocab_bias applied inside it).
+                        logits = quad_proj(comp_h[start:end], comp_q[start:end])
+                    else:
+                        logits = F.linear(comp_h[start:end], tok_emb.weight, bias)
                     if early_comp_h is not None:
                         early_logits = F.linear(early_comp_h[start:end], tok_emb.weight, bias)
                         if adaptive_logits:
@@ -1846,7 +1948,7 @@ def build_provenance(
     Records the BOS mode requested, whether BOS was effectively prepended, the
     BOS token id, the repo sha of the eval code, max_seq_len, the exact task set
     and per-task n, everything needed to reproduce or invalidate a headline
-    number (swarm posts #28/#29/#31/#33/#37).
+    number.
     """
     try:
         bos_id = _resolve_bos_id(tokenizer, bos_mode)
@@ -1920,6 +2022,157 @@ def mcnemar_compare_files(
         print(
             f"  {task:12s} | n={tres['n']:5d} | b={tres['b']:4d} c={tres['c']:4d} | "
             f"delta={tres['delta']:+.4f} | p_exact={tres['p_exact']:.4g}",
+            flush=True,
+        )
+    if out_json:
+        out_path = Path(out_json)
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        out_path.write_text(
+            json.dumps(_json_safe(result), indent=2, allow_nan=False) + "\n",
+            encoding="utf-8",
+        )
+    return result
+
+
+def _norm_saved_lls(lls: Any) -> list[float]:
+    """Normalize a saved per-choice loglikelihood list: JSON null (serialized
+    -inf) and non-numeric entries map to -inf (unscored); finite values pass through."""
+    if not isinstance(lls, (list, tuple)):
+        return []
+    out: list[float] = []
+    for v in lls:
+        if v is None:
+            out.append(float("-inf"))
+            continue
+        try:
+            out.append(float(v))
+        except (TypeError, ValueError):
+            out.append(float("-inf"))
+    return out
+
+
+def ensemble_preds_files(
+    paths: Sequence[str],
+    *,
+    mode: str = "prob",
+    out_json: str = "",
+) -> dict[str, Any]:
+    """Offline probability-ensemble of 2+ --save-preds JSONL files (no model loaded).
+
+    Aligns items by (task, idx) across every run with strict guards (duplicate
+    keys, item-set mismatch, gold mismatch, and choice-count mismatch all raise
+    ValueError), then combines each item's per-choice scores across runs with
+    `eval_probes.combine_loop_ensemble`: mode="prob" averages the per-run softmax
+    distributions over choices (arithmetic mean), mode="logprob" averages the
+    log-likelihoods (geometric mean). Reports macro acc/acc_norm (mean of
+    per-task accuracies) plus the micro overall and a per-task breakdown.
+
+    Use this to combine, e.g., an r=6 plain run and an r=4 loopcd run saved via
+    --save-preds, without re-running the model.
+    """
+    if mode not in ("prob", "logprob"):
+        raise ValueError(f"ensemble mode must be 'prob' or 'logprob', got {mode!r}")
+    paths = [str(p) for p in paths]
+    if len(paths) < 2:
+        raise ValueError("ensemble_preds_files requires at least 2 preds files")
+    runs = [eval_probes.load_preds_jsonl(p) for p in paths]
+
+    indexed: list[dict[tuple[str, int], dict[str, Any]]] = []
+    for path, rows in zip(paths, runs):
+        idx_map: dict[tuple[str, int], dict[str, Any]] = {}
+        for row in rows:
+            if "idx" not in row:
+                raise ValueError(f"{path}: preds row missing 'idx': {row}")
+            key = (str(row.get("task", "")), int(row["idx"]))
+            if key in idx_map:
+                raise ValueError(f"{path}: duplicate (task, idx) key {key}")
+            idx_map[key] = row
+        indexed.append(idx_map)
+
+    base_keys = set(indexed[0].keys())
+    for path, idx_map in zip(paths[1:], indexed[1:]):
+        if set(idx_map.keys()) != base_keys:
+            missing = sorted(base_keys - set(idx_map.keys()))[:5]
+            extra = sorted(set(idx_map.keys()) - base_keys)[:5]
+            raise ValueError(
+                f"{path}: item-set mismatch vs {paths[0]} (missing={missing}, extra={extra})"
+            )
+
+    per_task: dict[str, dict[str, int]] = {}
+    for key in sorted(base_keys):
+        base = indexed[0][key]
+        gold = int(base["gold"])
+        lls_raw_runs: list[list[float]] = []
+        lls_norm_runs: list[list[float]] = []
+        for idx_map in indexed:
+            row = idx_map[key]
+            if int(row["gold"]) != gold:
+                raise ValueError(
+                    f"gold mismatch at {key}: {row['gold']} vs {gold}"
+                )
+            lls_raw_runs.append(_norm_saved_lls(row.get("loglikelihoods")))
+            lls_norm_runs.append(_norm_saved_lls(row.get("loglikelihoods_norm")))
+        n_choices = len(lls_raw_runs[0])
+        if n_choices == 0:
+            raise ValueError(f"{key}: empty loglikelihoods in {paths[0]}")
+        for lls in lls_raw_runs + lls_norm_runs:
+            if len(lls) != n_choices:
+                raise ValueError(f"choice-count mismatch at {key}")
+        comb_raw = eval_probes.combine_loop_ensemble(lls_raw_runs, mode)
+        comb_norm = eval_probes.combine_loop_ensemble(lls_norm_runs, mode)
+        pred = eval_probes.argmax_with_exclusions(comb_raw)
+        pred_norm = eval_probes.argmax_with_exclusions(comb_norm)
+        ok = bool(pred == gold)
+        ok_norm = bool(pred_norm == gold)
+        agg = per_task.setdefault(key[0], {"n": 0, "correct": 0, "correct_norm": 0})
+        agg["n"] += 1
+        agg["correct"] += int(ok)
+        agg["correct_norm"] += int(ok_norm)
+
+    tasks = sorted(per_task.keys())
+    n_total = sum(per_task[t]["n"] for t in tasks)
+    correct_total = sum(per_task[t]["correct"] for t in tasks)
+    correct_norm_total = sum(per_task[t]["correct_norm"] for t in tasks)
+    macro_acc = (
+        sum(per_task[t]["correct"] / per_task[t]["n"] for t in tasks) / len(tasks)
+        if tasks
+        else 0.0
+    )
+    macro_acc_norm = (
+        sum(per_task[t]["correct_norm"] / per_task[t]["n"] for t in tasks) / len(tasks)
+        if tasks
+        else 0.0
+    )
+    result: dict[str, Any] = {
+        "kind": "offline_ensemble",
+        "mode": str(mode),
+        "runs": paths,
+        "n_runs": len(paths),
+        "n_items": n_total,
+        "acc": correct_total / max(1, n_total),
+        "acc_norm": correct_norm_total / max(1, n_total),
+        "macro_acc": macro_acc,
+        "macro_acc_norm": macro_acc_norm,
+        "per_task": {
+            t: {
+                "n": per_task[t]["n"],
+                "acc": per_task[t]["correct"] / per_task[t]["n"],
+                "acc_norm": per_task[t]["correct_norm"] / per_task[t]["n"],
+            }
+            for t in tasks
+        },
+    }
+    print(
+        f"[ensemble-preds] mode={mode} runs={len(paths)} items={n_total} | "
+        f"macro_acc={macro_acc*100:.2f}% macro_acc_norm={macro_acc_norm*100:.2f}% | "
+        f"micro_acc={result['acc']*100:.2f}% micro_acc_norm={result['acc_norm']*100:.2f}%",
+        flush=True,
+    )
+    for t in tasks:
+        tres = result["per_task"][t]
+        print(
+            f"  {t:12s} | n={tres['n']:5d} | acc={tres['acc']*100:5.2f}% | "
+            f"acc_norm={tres['acc_norm']*100:5.2f}%",
             flush=True,
         )
     if out_json:
@@ -2257,6 +2510,18 @@ def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
         help="Correctness column used by --mcnemar-compare (default: correct)",
     )
     p.add_argument(
+        "--ensemble-preds",
+        type=str,
+        nargs="+",
+        default=None,
+        metavar="PREDS",
+        help=(
+            "Offline probability-ensemble of 2+ --save-preds JSONL files and exit "
+            "(no model loaded): aligns items by (task, idx), averages per-choice "
+            "probabilities across runs, and reports macro acc/acc_norm + per-task breakdown"
+        ),
+    )
+    p.add_argument(
         "--loop-ensemble",
         type=str,
         default="",
@@ -2299,7 +2564,7 @@ def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
         choices=["auto", "fixed", "mid"],
         help=(
             "LoopCD early anchor: 'fixed' uses --loopcd-early-loop as-is, 'mid' uses "
-            "early_loop = R//2 + 1 (1-based; the off-by-one fix from swarm posts #12/#14/#17), "
+            "early_loop = R//2 + 1 (1-based; the off-by-one-corrected anchor), "
             "'auto' = 'mid' when --loopcd-adaptive else 'fixed' (default: auto)"
         ),
     )
@@ -2328,6 +2593,15 @@ def main(argv: Optional[list[str]] = None) -> dict:
             )
         except ValueError as err:
             raise SystemExit(f"eval_mc mcnemar: {err}") from err
+    if args.ensemble_preds:
+        try:
+            return ensemble_preds_files(
+                args.ensemble_preds,
+                mode=args.ensemble_mode,
+                out_json=args.out_json,
+            )
+        except ValueError as err:
+            raise SystemExit(f"eval_mc ensemble-preds: {err}") from err
     if args.loopcd_adaptive and args.loopcd_mode not in ("hidden_ortho", "logits"):
         raise SystemExit(
             "eval_mc: --loopcd-adaptive requires --loopcd-mode hidden_ortho or logits, "

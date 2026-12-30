@@ -103,8 +103,10 @@ _TASK_PROMPT_PREFIXES = (
     ),
 )
 _TASK_PROMPT_SUFFIXES = (
+    # Tolerant of both the legacy quoted form ("after '#### '.") and the current
+    # unquoted form ("in the form: #### <number>") so older JSONL rows still strip.
     re.compile(
-        r"\s*Provide the final numeric answer on the last line after '#### '\.?\s*$",
+        r"\s*Provide the final numeric answer on the last line[^\n]*$",
         re.IGNORECASE,
     ),
     re.compile(
@@ -1724,16 +1726,75 @@ def detect_repetition_loop(
     return False
 
 
-def analyze_think_format(eval_task: str, response: str) -> tuple[bool, bool, str]:
-    """Check `<think>...</think>` structure and task-specific final answer format.
+THINK_MODES = ("none", "optional", "required")
 
-    Returns:
-      (format_ok, unclosed_think, think_inner_text)
+
+def _answer_format_ok(eval_task: str, tail: str) -> bool:
+    """Task-specific final-answer format check on think-stripped tail text."""
+    if not tail:
+        return False
+    if eval_task in ("gsm8k", "svamp"):
+        hash_matches = re.findall(r"####\s*([^\n]+)", tail)
+        return bool(hash_matches) and (
+            safe_normalize_number(hash_matches[-1].strip()) is not None
+        )
+    if eval_task == "bbh_bool":
+        return tail.splitlines()[-1].strip().rstrip(".") in ("True", "False")
+    if eval_task == "bbh_nav":
+        return tail.splitlines()[-1].strip().rstrip(".") in ("Yes", "No")
+    if eval_task == "bbh_track3":
+        return bool(re.fullmatch(r"\([ABC]\)\.?", tail.splitlines()[-1].strip()))
+    return bool(tail)
+
+
+def has_valid_closed_think(response: str) -> bool:
+    """True when the response opens exactly one <think> at the start and closes it.
+
+    The block must open at the first non-whitespace position, close after it, and
+    contain at least 4 non-whitespace characters, matching the structure
+    `analyze_think_format` requires before awarding the format bonus.
     """
     text = response or ""
     opens = list(_OPEN_THINK_RE.finditer(text))
     closes = list(_CLOSE_THINK_RE.finditer(text))
+    if len(opens) != 1 or len(closes) != 1:
+        return False
+    if opens[0].end() > closes[0].start():
+        return False
+    if opens[0].start() != len(text) - len(text.lstrip()):
+        return False
+    return len(text[opens[0].end() : closes[0].start()].strip()) >= 4
+
+
+def analyze_think_format(
+    eval_task: str, response: str, think_mode: str = "optional"
+) -> tuple[bool, bool, str]:
+    """Check `<think>...</think>` structure and task-specific final answer format.
+
+    `think_mode` controls how a response with NO <think> tags is judged:
+      - "optional" (default, legacy): no think tags -> format_ok False.
+      - "none": the plain answer format is the expected contract, so the tail is
+        format-checked directly and a clean `steps -> #### N` response can earn
+        the format bonus without any think tags.
+      - "required": same format judgment as "optional" here;
+        `score_grpo_response` additionally gates the correctness reward on a
+        valid closed think block in this mode.
+    An unclosed <think> is reported as (False, True, inner) in every mode.
+
+    Returns:
+      (format_ok, unclosed_think, think_inner_text)
+    """
+    if think_mode not in THINK_MODES:
+        raise ValueError(
+            f"Unknown think_mode {think_mode!r} (expected one of {THINK_MODES})"
+        )
+    text = response or ""
+    opens = list(_OPEN_THINK_RE.finditer(text))
+    closes = list(_CLOSE_THINK_RE.finditer(text))
     if not opens:
+        if think_mode == "none":
+            tail = strip_thinking(text).strip()
+            return _answer_format_ok(eval_task, tail), False, ""
         return False, False, ""
     if not closes or closes[-1].start() < opens[-1].end():
         return False, True, text[opens[0].end() :].strip()
@@ -1750,23 +1811,7 @@ def analyze_think_format(eval_task: str, response: str) -> tuple[bool, bool, str
         return False, False, think_inner
 
     tail = strip_thinking(text).strip()
-    if not tail:
-        return False, False, think_inner
-
-    if eval_task in ("gsm8k", "svamp"):
-        hash_matches = re.findall(r"####\s*([^\n]+)", tail)
-        fmt_ok = bool(hash_matches) and (
-            safe_normalize_number(hash_matches[-1].strip()) is not None
-        )
-    elif eval_task == "bbh_bool":
-        fmt_ok = tail.splitlines()[-1].strip().rstrip(".") in ("True", "False")
-    elif eval_task == "bbh_nav":
-        fmt_ok = tail.splitlines()[-1].strip().rstrip(".") in ("Yes", "No")
-    elif eval_task == "bbh_track3":
-        fmt_ok = bool(re.fullmatch(r"\([ABC]\)\.?", tail.splitlines()[-1].strip()))
-    else:
-        fmt_ok = bool(tail)
-    return fmt_ok, False, think_inner
+    return _answer_format_ok(eval_task, tail), False, think_inner
 
 
 _PROMPT_NUM_RE = re.compile(r"(?<![A-Za-z0-9_])[-+]?(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?(?![A-Za-z0-9_])")
@@ -2083,8 +2128,21 @@ def score_grpo_response(
     loop_penalty_value: float = -0.5,
     max_partial_credit: float = 0.0,
     max_post_think_tail_words: int = 32,
+    think_mode: str = "optional",
 ) -> RewardBreakdown:
     """Compute programmatic GRPO reward with format, adaptive-length, partial-credit, and anti-loop shaping.
+
+    `think_mode` selects the answer-format contract:
+      - "optional" (default, legacy): the format bonus requires a valid closed
+        <think>...</think> block; a bare correct answer earns +1.00 without it.
+      - "none": unified plain `steps -> #### N` contract. Absence of <think> is
+        NOT penalized (the plain tail is format-checked directly and can earn
+        the format bonus), the non-think CoT bypass guard is disabled, and a
+        spurious UNCLOSED <think> is still penalized via the anti-truncation
+        guard below.
+      - "required": like "optional", but the +1.00 correctness reward is gated
+        on a valid closed <think>...</think> block, so skipping <think> cannot
+        collect full credit.
 
     Rules:
       - Exact answer correctness: `+1.0` (verified via `eval_reasoning.extract_answer` + `is_correct`).
@@ -2109,7 +2167,13 @@ def score_grpo_response(
         the gold target), never the full <think> CoT, so legitimate CoT citations like
         `6.022e23` or `2^{2024}` still score correct when the final answer is clean.
     """
-    fmt_ok, unclosed_think, think_inner = analyze_think_format(eval_task, response)
+    if think_mode not in THINK_MODES:
+        raise ValueError(
+            f"Unknown think_mode {think_mode!r} (expected one of {THINK_MODES})"
+        )
+    fmt_ok, unclosed_think, think_inner = analyze_think_format(
+        eval_task, response, think_mode=think_mode
+    )
     loop_detected = detect_repetition_loop(response)
 
     est_total_toks = (
@@ -2177,12 +2241,22 @@ def score_grpo_response(
         )
 
     correct_r = 1.0 if correct else 0.0
+    if think_mode == "required" and correct_r > 0.0 and not has_valid_closed_think(response):
+        # Think-required contract: a correct final answer that skips the closed
+        # <think>...</think> block must not collect the +1.00 correctness reward.
+        # rb.correct still records true correctness so accuracy metrics stay honest.
+        correct_r = 0.0
     # P1 length-penalty bypass: CoT outside the single valid <think>...</think> block
     # (pre-<think>, between multiple tags, post-</think>, or full text with no think
     # block) used to keep the full format bonus with zero length penalty. Deny the
     # format bonus when the non-think word count exceeds the budget or multiple
     # </think> tags appear, and count the excess words toward the length penalty.
-    non_think_words, n_close_tags = _non_think_word_count(response)
+    # In "none" mode the plain response IS the expected contract, so the guard is
+    # disabled (a spurious unclosed <think> is still penalized above).
+    if think_mode == "none":
+        non_think_words, n_close_tags = 0, 0
+    else:
+        non_think_words, n_close_tags = _non_think_word_count(response)
     tail_excess_words = max(0, non_think_words - int(max_post_think_tail_words))
     format_ok_effective = bool(fmt_ok) and tail_excess_words == 0 and n_close_tags <= 1
     fmt_r = float(format_bonus) if format_ok_effective else 0.0

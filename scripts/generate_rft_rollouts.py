@@ -74,6 +74,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import math
 import random
 import re
 import sys
@@ -93,11 +94,14 @@ from eval_reasoning import (  # noqa: E402
     format_task_prompt,
     is_correct,
     normalize_number,
+    think_block_counts,
 )
 from reasoning_tasks import (  # noqa: E402
+    THINK_MODES,
     ContaminationFilter,
     detect_repetition_loop,
     generate_verifiable_example,
+    has_valid_closed_think,
     normalize_for_contamination,
 )
 
@@ -281,6 +285,7 @@ def load_prompts(
     seed: int = 42,
     synthetic: int = 0,
     multi_turn: bool = False,
+    min_synthetic_frac: float = 0.0,
     verbose: bool = True,
 ) -> list[RFTPrompt]:
     """Load, decontaminate, dedup, and deterministically shuffle RFT prompts.
@@ -289,6 +294,14 @@ def load_prompts(
     `reasoning_tasks.generate_verifiable_example` (contamination-checked).
     With `multi_turn=True`, messages rows keep their history (last user turn is
     the prompt) and every user turn in the history is decontamination-checked.
+
+    When `max_prompts` truncation occurs, `min_synthetic_frac > 0` stratifies the
+    cut so solvable synthetic arithmetic prompts are RESERVED instead of being
+    drowned out when shuffled into 50k+ hard math prompts: at least
+    `ceil(min_synthetic_frac * max_prompts)` synthetic-sourced prompts are kept
+    (capped at the available synthetic count), and the remaining slots are filled
+    from the non-synthetic pool. The default 0.0 preserves the legacy
+    shuffle-then-truncate behavior.
     """
     seen: set[str] = set()
     prompts: list[RFTPrompt] = []
@@ -354,8 +367,35 @@ def load_prompts(
     rng = random.Random(seed)
     rng.shuffle(prompts)
     if max_prompts and len(prompts) > max_prompts:
-        prompts = prompts[:max_prompts]
+        prompts = _stratified_truncate(prompts, max_prompts, min_synthetic_frac, rng)
     return prompts
+
+
+def _stratified_truncate(
+    prompts: list[RFTPrompt],
+    max_prompts: int,
+    min_synthetic_frac: float,
+    rng: random.Random,
+) -> list[RFTPrompt]:
+    """Truncate a shuffled prompt list to `max_prompts`, reserving synthetic prompts.
+
+    With `min_synthetic_frac <= 0` this is the legacy `prompts[:max_prompts]` cut.
+    Otherwise the list is split into synthetic-sourced and other strata (each
+    already in shuffled order) and at least `ceil(min_synthetic_frac * max_prompts)`
+    synthetic prompts are kept before filling the remaining slots from the other
+    stratum, so solvable synthetic arithmetic prompts are not drowned out by a
+    large hard-math pool. The combined result is re-shuffled for determinism.
+    """
+    if min_synthetic_frac <= 0.0:
+        return prompts[:max_prompts]
+    synthetic = [p for p in prompts if p.source.startswith("synthetic_")]
+    other = [p for p in prompts if not p.source.startswith("synthetic_")]
+    n_synth = min(len(synthetic), int(math.ceil(min_synthetic_frac * max_prompts)))
+    n_synth = max(0, min(n_synth, max_prompts))
+    n_other = max_prompts - n_synth
+    kept = synthetic[:n_synth] + other[:n_other]
+    rng.shuffle(kept)
+    return kept
 
 
 def build_generation_prompt(rp: RFTPrompt, *, wrap: bool = True) -> str:
@@ -562,8 +602,22 @@ def trajectory_filter(
     max_tokens: int,
     count_tokens: Optional[Callable[[str], int]] = None,
     min_tokens: int = 1,
+    think_mode: str = "optional",
 ) -> tuple[bool, str]:
-    """Stage (a) filter: hygiene of a raw rollout. Returns (ok, reason)."""
+    """Stage (a) filter: hygiene of a raw rollout. Returns (ok, reason).
+
+    `think_mode` (matching `reasoning_tasks.THINK_MODES`) controls the <think>
+    contract:
+      - "optional" (default, legacy): strict tag balance - unclosed, reversed,
+        and nested tags are all rejected as "malformed_think".
+      - "none": plain-answer contract. A clean plain `#### N` response (and a
+        stray leaked close tag) is accepted; only a genuinely UNCLOSED <think>
+        open (truncation) is rejected as "malformed_think".
+      - "required": a valid closed <think>...</think> block is REQUIRED;
+        responses without one are rejected as "missing_think".
+    """
+    if think_mode not in THINK_MODES:
+        raise ValueError(f"Unknown think_mode {think_mode!r} (expected one of {THINK_MODES})")
     count = count_tokens or _word_count
     cleaned = (text or "").strip()
     if not cleaned:
@@ -579,8 +633,17 @@ def trajectory_filter(
         return False, "slop"
     if p3.has_degenerate_repetition(cleaned) or detect_repetition_loop(cleaned):
         return False, "repetition_loop"
-    if not _think_tags_balanced(cleaned):
-        return False, "malformed_think"
+    if think_mode == "required":
+        if not has_valid_closed_think(cleaned):
+            return False, "missing_think"
+    elif think_mode == "none":
+        # Only a genuinely unclosed <think> open (truncation) is rejected; a
+        # clean plain answer is the expected contract in this mode.
+        if think_block_counts(cleaned)[1] > 0:
+            return False, "malformed_think"
+    else:  # "optional": strict legacy tag balance
+        if not _think_tags_balanced(cleaned):
+            return False, "malformed_think"
     return True, "ok"
 
 
@@ -611,12 +674,13 @@ def filter_prompt_rollouts(
     max_per_prompt: int = 2,
     max_tokens: int = 512,
     count_tokens: Optional[Callable[[str], int]] = None,
+    think_mode: str = "optional",
 ) -> dict[str, Any]:
     """Apply both filter stages to one prompt's rollouts.
 
     Keeps up to `max_per_prompt` correct trajectories, preferring the shortest
     clean correct trace (concise reasoning for 50M). Returns kept texts plus
-    exact accounting counters.
+    exact accounting counters. `think_mode` is threaded to `trajectory_filter`.
     """
     count = count_tokens or _word_count
     reject_reasons: Counter[str] = Counter()
@@ -627,7 +691,9 @@ def filter_prompt_rollouts(
 
     for text in rollouts:
         all_lens.append(count(text or ""))
-        ok, reason = trajectory_filter(text, max_tokens=max_tokens, count_tokens=count)
+        ok, reason = trajectory_filter(
+            text, max_tokens=max_tokens, count_tokens=count, think_mode=think_mode
+        )
         if not ok:
             traj_rejected += 1
             reject_reasons[reason] += 1
@@ -973,6 +1039,9 @@ def run_rft(args, *, generator=None, contamination_filter=_UNSET) -> dict[str, A
     if args.from_stage3b:
         prompt_files.append(str(Path(args.from_stage3b) / "stage3b.jsonl"))
     multi_turn = bool(getattr(args, "multi_turn", False))
+    think_mode = str(getattr(args, "think_mode", "optional"))
+    if think_mode not in THINK_MODES:
+        raise SystemExit(f"error: --think-mode must be one of {THINK_MODES}, got {think_mode!r}")
     prompts = load_prompts(
         prompt_files,
         contamination_filter=cf,
@@ -980,6 +1049,7 @@ def run_rft(args, *, generator=None, contamination_filter=_UNSET) -> dict[str, A
         seed=args.seed,
         synthetic=args.synthetic,
         multi_turn=multi_turn,
+        min_synthetic_frac=float(getattr(args, "synthetic_min_frac", 0.0)),
     )
     if not prompts:
         raise SystemExit("error: no usable RFT prompts (check --prompts/--from-stage3b/--synthetic)")
@@ -1021,7 +1091,11 @@ def run_rft(args, *, generator=None, contamination_filter=_UNSET) -> dict[str, A
     prompt_sources: Counter[str] = Counter()
 
     chunk_size = max(1, int(args.batch_size))
+    max_kept_rows = int(getattr(args, "max_kept_rows", 0) or 0)
     for i in range(0, len(prompts), chunk_size):
+        if max_kept_rows > 0 and len(kept_records) >= max_kept_rows:
+            # Yield cap reached: stop generating early (clean, configurable yield).
+            break
         chunk = prompts[i : i + chunk_size]
         gen_prompts = [build_generation_prompt(rp, wrap=wrap) for rp in chunk]
         if multi_turn:
@@ -1066,6 +1140,7 @@ def run_rft(args, *, generator=None, contamination_filter=_UNSET) -> dict[str, A
                 max_per_prompt=args.max_per_prompt,
                 max_tokens=max_rollout_tokens,
                 count_tokens=count_tokens,
+                think_mode=think_mode,
             )
             traj_rejected += res["traj_rejected"]
             outcome_rejected += res["outcome_rejected"]
@@ -1225,6 +1300,9 @@ def run_rft(args, *, generator=None, contamination_filter=_UNSET) -> dict[str, A
         "max_new_tokens": args.max_new_tokens,
         "max_per_prompt": args.max_per_prompt,
         "max_rollout_tokens": max_rollout_tokens,
+        "think_mode": think_mode,
+        "synthetic_min_frac": float(getattr(args, "synthetic_min_frac", 0.0)),
+        "max_kept_rows": max_kept_rows,
         "prompts_seen": prompts_seen,
         "total_rollouts": total_rollouts,
         "correct_rollouts": correct_rollouts,
@@ -1294,6 +1372,11 @@ def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
     p.add_argument("--synthetic", type=int, default=0,
                    help="Number of offline reasoning_tasks verifiable prompts to add.")
     p.add_argument("--max-prompts", type=int, default=0, help="Cap prompts (0 = all).")
+    p.add_argument("--synthetic-min-frac", type=float, default=0.0,
+                   help="When --max-prompts truncation occurs, reserve at least this "
+                        "fraction of the kept prompts for synthetic-sourced (solvable "
+                        "arithmetic) prompts so they are not drowned out by a large "
+                        "hard-math pool (default 0.0 = legacy shuffle-then-truncate).")
     p.add_argument("--no-prompt-wrapper", action="store_true",
                    help="Send the raw question instead of the eval-task prompt wrapper.")
     p.add_argument("--multi-turn", action="store_true",
@@ -1313,6 +1396,14 @@ def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
                    help="Max kept correct traces per prompt (shortest preferred).")
     p.add_argument("--max-rollout-tokens", type=int, default=None,
                    help="Trajectory-filter length cap (default: --max-new-tokens).")
+    p.add_argument("--think-mode", type=str, default="optional", choices=list(THINK_MODES),
+                   help="<think> contract for kept rollouts (matches reasoning_tasks): "
+                        "'optional' = strict tag balance (legacy); 'none' = plain `#### N` "
+                        "contract, only an unclosed <think> open is rejected; 'required' = a "
+                        "valid closed <think>...</think> block is mandatory.")
+    p.add_argument("--max-kept-rows", type=int, default=0,
+                   help="Stop generating early once this many rows are kept (0 = unlimited). "
+                        "Makes the rollout yield cleanly configurable.")
     p.add_argument("--allow-empty", action="store_true",
                    help="Allow kept_rows == 0 to exit 0 and write an empty "
                         "stage3c_rft.jsonl (default: hard failure with a diagnostic).")

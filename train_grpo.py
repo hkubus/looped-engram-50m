@@ -61,6 +61,7 @@ from model import (
     count_parameters,
     resolve_loop_range,
 )
+import chat as chat_mod  # acyclic: chat.py imports config/model/tokenizer_utils only
 from optim import build_optimizer, load_optimizer_state_compat
 from reasoning_tasks import (
     ContaminationFilter,
@@ -213,6 +214,11 @@ class VerifiablePromptPool:
         return random.Random(seed).sample(list(prompts), k)
 
     def _load_prompt_jsonl(self, path: Path) -> None:
+        n_kept = 0
+        n_dropped_no_question = 0
+        n_dropped_contaminated = 0
+        n_dropped_no_target = 0
+        n_dropped_no_task = 0
         n_dropped_task = 0
         n_dropped_target = 0
         with path.open("r", encoding="utf-8") as f:
@@ -230,6 +236,7 @@ class VerifiablePromptPool:
                     # (they cannot be scored by the verifiable reward).
                     norm = self._normalize_messages_row(rec, messages)
                     if norm is None:
+                        n_dropped_no_target += 1
                         continue
                     q, raw_target, prompt_text, target_from_prose = norm
                 else:
@@ -239,10 +246,19 @@ class VerifiablePromptPool:
                         str(rec["formatted_prompt"]) if rec.get("formatted_prompt") else ""
                     )
                 if not q:
+                    n_dropped_no_question += 1
                     continue
                 if self.contamination_filter is not None and self.contamination_filter.is_contaminated(q):
+                    n_dropped_contaminated += 1
                     continue
-                eval_task = str(rec.get("eval_task", rec.get("task", "gsm8k"))).strip()
+                # Strict eval_task contract: a row without an EXPLICIT supported
+                # eval_task is dropped, never silently defaulted to "gsm8k" (chat
+                # replay / code rows must not become fake "emit #### N" prompts).
+                raw_task = rec.get("eval_task", rec.get("task"))
+                eval_task = str(raw_task).strip() if raw_task is not None else ""
+                if not eval_task:
+                    n_dropped_no_task += 1
+                    continue
                 if eval_task not in SUPPORTED_VERIFIABLE_EVAL_TASKS:
                     # Unsupported task (e.g. "mc"): drop instead of accepting and
                     # scoring format-only noise.
@@ -309,12 +325,14 @@ class VerifiablePromptPool:
                         tier=int(rec.get("tier", default_tier)),
                     )
                 )
-        if n_dropped_task or n_dropped_target:
-            print(
-                f"[grpo] prompt-jsonl {path}: dropped {n_dropped_task} unsupported-task "
-                f"row(s) and {n_dropped_target} degenerate-target row(s)",
-                flush=True,
-            )
+                n_kept += 1
+        print(
+            f"[grpo] prompt-jsonl {path}: kept {n_kept} row(s); dropped by reason: "
+            f"no_eval_task={n_dropped_no_task} unsupported_task={n_dropped_task} "
+            f"degenerate_target={n_dropped_target} no_verifiable_target={n_dropped_no_target} "
+            f"no_question={n_dropped_no_question} contaminated={n_dropped_contaminated}",
+            flush=True,
+        )
 
     @staticmethod
     def _normalize_messages_row(
@@ -424,7 +442,7 @@ class VerifiablePromptPool:
 
 
 class EMACurriculum:
-    """EMA band-pass difficulty curriculum (swarm review section (2) item 6).
+    """EMA band-pass difficulty curriculum.
 
     Tracks a per-`(family, tier)` EMA pass rate updated at the PROMPT-GROUP level
     (gate P2-5): each generated group contributes ONE observation, its pass rate
@@ -620,11 +638,17 @@ def generate_rollouts_batch(
     autocast_ctx=nullcontext,
     generator: Optional[torch.Generator] = None,
     return_logprobs: bool = False,
+    allow_left_pad: bool = False,
 ) -> list[list[int]] | tuple[list[list[int]], list[torch.Tensor]]:
     """Fast batched rollout generation using pre-allocated `LoopedKVCache` for equal-length prompts.
 
     All entries in `prompt_ids_list` must have identical length (e.g., `G` copies of the
     same prompt or length-bucketed prompts) because `model.py` has no `attention_mask`.
+    When `allow_left_pad=True` AND the model's `forward` signature accepts
+    `attention_mask` (inspect-verified), mixed-length prompts are instead left-padded to
+    the longest prompt and the mask is threaded through every forward; left padding keeps
+    every row's last real token at position -1 so next-token logits stay uniform.
+    Otherwise mixed lengths raise (clean fallback to exact-length bucketing upstream).
     Keeps `finished` flags and sampled token/logprob buffers on-device (checking all-finished
     every 8 steps) so there are zero per-token D2H syncs. When `return_logprobs=True`, also
     captures exact per-token float32 policy logprobs under the temperature-scaled softmax
@@ -634,9 +658,24 @@ def generate_rollouts_batch(
     """
     if not prompt_ids_list:
         return ([], []) if return_logprobs else []
-    prompt_len = len(prompt_ids_list[0])
-    if any(len(p) != prompt_len for p in prompt_ids_list):
-        raise ValueError("All prompts in generate_rollouts_batch must share exact token length")
+
+    raw_model = unwrap_model(model)
+    fwd_params = inspect.signature(raw_model.forward).parameters
+    supports_kv_cache = ("use_cache" in fwd_params) and ("past_key_values" in fwd_params)
+    supports_loops = "num_loops" in fwd_params
+    supports_final_h = ("return_final_hidden" in fwd_params) and hasattr(
+        raw_model, "_project_logits_from_emb"
+    )
+    supports_attn_mask = "attention_mask" in fwd_params
+
+    prompt_len = max(len(p) for p in prompt_ids_list)
+    left_pad = any(len(p) != prompt_len for p in prompt_ids_list)
+    if left_pad and not (allow_left_pad and supports_attn_mask):
+        raise ValueError(
+            "All prompts in generate_rollouts_batch must share exact token length "
+            "(mixed lengths require allow_left_pad=True AND a model forward that "
+            "accepts attention_mask)"
+        )
 
     bsz = len(prompt_ids_list)
     stop_ids, pad_id = _resolve_stop_ids(tokenizer)
@@ -648,18 +687,23 @@ def generate_rollouts_batch(
             return empty_toks, empty_lps
         return empty_toks
 
-    raw_model = unwrap_model(model)
-    fwd_params = inspect.signature(raw_model.forward).parameters
-    supports_kv_cache = ("use_cache" in fwd_params) and ("past_key_values" in fwd_params)
-    supports_loops = "num_loops" in fwd_params
-    supports_final_h = ("return_final_hidden" in fwd_params) and hasattr(
-        raw_model, "_project_logits_from_emb"
-    )
-
     was_training = model.training
     model.eval()
     try:
-        seq = torch.tensor(prompt_ids_list, dtype=torch.long, device=device)
+        if left_pad:
+            seq = torch.tensor(
+                [[pad_id] * (prompt_len - len(p)) + list(p) for p in prompt_ids_list],
+                dtype=torch.long,
+                device=device,
+            )
+            attn_mask: Optional[torch.Tensor] = torch.tensor(
+                [[0] * (prompt_len - len(p)) + [1] * len(p) for p in prompt_ids_list],
+                dtype=torch.long,
+                device=device,
+            )
+        else:
+            seq = torch.tensor(prompt_ids_list, dtype=torch.long, device=device)
+            attn_mask = None
         token_buf = torch.full((bsz, steps), pad_id, dtype=torch.long, device=device)
         logprob_buf: Optional[torch.Tensor] = (
             torch.zeros((bsz, steps), dtype=torch.float32, device=device)
@@ -695,6 +739,8 @@ def generate_rollouts_batch(
                         }
                         if supports_loops and num_loops is not None:
                             kw["num_loops"] = num_loops
+                        if attn_mask is not None:
+                            kw["attention_mask"] = attn_mask
                         out = model(model_in, **kw)
                         past_kv = out.past_key_values
                         # P0-1: Quad-RBF models must also project the quad hidden state
@@ -713,11 +759,15 @@ def generate_rollouts_batch(
                         }
                         if supports_loops and num_loops is not None:
                             kw["num_loops"] = num_loops
+                        if attn_mask is not None:
+                            kw["attention_mask"] = attn_mask
                         out = model(model_in, **kw)
                         past_kv = out.past_key_values
                         last_logits = out.logits[:, -1, :]
                 else:
                     kw = {"num_loops": num_loops} if (supports_loops and num_loops is not None) else {}
+                    if attn_mask is not None:
+                        kw["attention_mask"] = attn_mask
                     out = model(seq, **kw)
                     last_logits = out.logits[:, -1, :]
 
@@ -750,6 +800,12 @@ def generate_rollouts_batch(
                     break
 
             next_inp = tok_out.unsqueeze(1)
+            if attn_mask is not None:
+                # Grow the mask with one column for the token just fed: 1 for rows
+                # that were active, 0 for finished rows (their input is pad_id).
+                attn_mask = torch.cat(
+                    [attn_mask, active.to(dtype=torch.long).unsqueeze(1)], dim=1
+                )
             if not supports_kv_cache:
                 seq = torch.cat([seq, next_inp], dim=1)
 
@@ -817,7 +873,16 @@ def generate_grouped_rollouts(
         prompt_id_list.append(ids)
 
     # Expand each prompt `group_size` times and bucket by exact prompt length (and
-    # per-rollout loop depth when mixed-r is active).
+    # per-rollout loop depth when mixed-r is active). When the model forward accepts
+    # `attention_mask` (inspect-verified), lengths are NOT bucketed: mixed-length
+    # batches are left-padded inside generate_rollouts_batch instead. model.py today
+    # has no attention_mask, so the exact-length fallback is what runs on this branch.
+    raw_model = unwrap_model(model)
+    try:
+        grouped_fwd_params = inspect.signature(raw_model.forward).parameters
+    except (TypeError, ValueError):
+        grouped_fwd_params = {}
+    supports_attn_mask = "attention_mask" in grouped_fwd_params
     buckets: dict[tuple[int, Optional[int]], list[tuple[int, int, list[int]]]] = {}
     for p_idx, p_ids in enumerate(prompt_id_list):
         for g_idx in range(group_size):
@@ -826,7 +891,8 @@ def generate_grouped_rollouts(
                 if num_loops_per_rollout is not None
                 else num_loops
             )
-            buckets.setdefault((len(p_ids), r_item), []).append((p_idx, g_idx, p_ids))
+            length_key = 0 if supports_attn_mask else len(p_ids)
+            buckets.setdefault((length_key, r_item), []).append((p_idx, g_idx, p_ids))
 
     grouped: list[list[list[int]]] = [[[] for _ in range(group_size)] for _ in prompts]
     grouped_lps: Optional[list[list[torch.Tensor]]] = (
@@ -856,6 +922,7 @@ def generate_grouped_rollouts(
                 autocast_ctx=autocast_ctx,
                 generator=generator,
                 return_logprobs=return_logprobs,
+                allow_left_pad=supports_attn_mask,
             )
             if return_logprobs:
                 assert grouped_lps is not None
@@ -1346,15 +1413,22 @@ def is_overlong_rollout(
     *,
     max_new_tokens: Optional[int] = None,
     stop_ids: Optional[set[int]] = None,
+    mask_unclosed_think: bool = True,
 ) -> bool:
-    """Return True for truncated/unclosed rollouts that overlong masking excludes.
+    """Return True for truncated rollouts that overlong masking excludes.
 
-    A rollout counts as overlong when its `<think>` block never closed
-    (`rb.unclosed_think`) or when it hit the `max_new_tokens` cap without emitting a
-    stop token (truncated mid-generation). Such rollouts are excluded from the GRPO
-    loss and group statistics (DAPO overlong masking, arXiv:2503.14476).
+    A rollout counts as overlong when it hit the `max_new_tokens` cap without
+    emitting a stop token (truncated mid-generation). Such rollouts are excluded
+    from the GRPO loss and group statistics (DAPO overlong masking,
+    arXiv:2503.14476).
+
+    `mask_unclosed_think` (legacy default True) additionally treats an unclosed
+    `<think>` block as overlong. The GRPO training path passes False: an unclosed
+    `<think>` carries an explicit loop penalty reward that MUST stay in the
+    gradient, otherwise skipping/ truncating the think block escapes punishment
+    (the penalty would be masked out before advantages are computed).
     """
-    if rb.unclosed_think:
+    if mask_unclosed_think and rb.unclosed_think:
         return True
     if (
         max_new_tokens is not None
@@ -1378,6 +1452,7 @@ def collect_dynamic_rollout_groups(
     score_fn,
     zero_var_tol: float = 1e-6,
     mask_overlong: bool = False,
+    mask_unclosed_think: bool = True,
     max_new_tokens: Optional[int] = None,
     stop_ids: Optional[set[int]] = None,
     score_error_penalty: Optional[float] = None,
@@ -1391,8 +1466,11 @@ def collect_dynamic_rollout_groups(
     P1-10: the hard `0 < n_correct < G` correctness-variance rule is dropped so shaped-reward
     groups (e.g. all-wrong but different format/length rewards) still train at low solve
     rates; only true DAPO zero-reward-variance groups are filtered. When `mask_overlong` is
-    on, truncated/unclosed rollouts (`is_overlong_rollout`) are excluded from the group's
+    on, truncated rollouts (`is_overlong_rollout`) are excluded from the group's
     loss and stats and every denominator is recomputed over the included rollouts only.
+    `mask_unclosed_think` controls whether an unclosed `<think>` also counts as
+    overlong (legacy True); the training path sets it False so the unclosed-think
+    penalty stays in the gradient.
     Reported `all_rewards`, `n_correct`, and `total_comp_tokens` are accumulated strictly
     from accepted groups while discarded attempts are tracked separately;
     `n_generated` / `n_generated_correct` cover ALL generated rollouts (unfiltered accuracy).
@@ -1511,7 +1589,11 @@ def collect_dynamic_rollout_groups(
             n_group_overlong = 0
             for c_i, (comp_ids, rb) in enumerate(zip(comps, scored_rbs)):
                 if mask_overlong and is_overlong_rollout(
-                    comp_ids, rb, max_new_tokens=max_new_tokens, stop_ids=stop_ids
+                    comp_ids,
+                    rb,
+                    max_new_tokens=max_new_tokens,
+                    stop_ids=stop_ids,
+                    mask_unclosed_think=mask_unclosed_think,
                 ):
                     n_group_overlong += 1
                     continue
@@ -1774,6 +1856,213 @@ def build_frozen_ref_model(
 
 
 # ---------------------------------------------------------------------------
+# Chat anchor (anti mode-collapse mixing)
+# ---------------------------------------------------------------------------
+
+
+def load_chat_anchor_rows(path: str | Path) -> list[dict[str, Any]]:
+    """Load general-chat anchor rows from JSONL.
+
+    Accepts ChatML `messages` rows (the final assistant turn is the completion,
+    everything before it is the prompt) and rows with explicit `prompt` plus
+    `completion`/`response`/`answer` fields. Rows with no derivable
+    prompt/completion pair are skipped.
+    """
+    rows: list[dict[str, Any]] = []
+    with Path(path).open("r", encoding="utf-8") as f:
+        for line in f:
+            if not line.strip():
+                continue
+            try:
+                rec = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            if not isinstance(rec, dict):
+                continue
+            messages = rec.get("messages")
+            if isinstance(messages, list) and messages:
+                turns = [
+                    (str(m.get("role", "")), str(m.get("content", "")))
+                    for m in messages
+                    if isinstance(m, dict)
+                ]
+                asst_idx = [
+                    i for i, (r, c) in enumerate(turns) if r == "assistant" and c.strip()
+                ]
+                if not asst_idx:
+                    continue
+                last = asst_idx[-1]
+                prompt_msgs = [
+                    {"role": r, "content": c} for r, c in turns[:last] if r and c.strip()
+                ]
+                completion = turns[last][1].strip()
+                if not prompt_msgs or not completion:
+                    continue
+                rows.append({"messages": prompt_msgs, "completion": completion})
+                continue
+            prompt_text = str(rec.get("prompt", "") or "").strip()
+            completion = str(
+                rec.get("completion", rec.get("response", rec.get("answer", ""))) or ""
+            ).strip()
+            if prompt_text and completion:
+                rows.append({"prompt": prompt_text, "completion": completion})
+    return rows
+
+
+def tokenize_chat_anchor_rows(
+    rows: list[dict[str, Any]],
+    tokenizer,
+    *,
+    max_prompt_len: int,
+    max_completion_len: int = 512,
+) -> list[tuple[list[int], list[int]]]:
+    """Tokenize anchor rows into `(prompt_ids, completion_ids)` pairs.
+
+    ChatML `messages` rows are formatted with `chat.format_chat_prompt_ids` so the
+    anchor distribution exactly matches chat.py / train_sft.py formatting; the
+    completion is the assistant content followed by `<|im_end|>`. Plain
+    `prompt`/`completion` rows are encoded directly (prompt tail-kept on overflow).
+    """
+    im_end = chat_mod.resolve_special_id(tokenizer, "<|im_end|>", QWEN_IM_END_TOKEN_ID)
+    out: list[tuple[list[int], list[int]]] = []
+    for row in rows:
+        completion = str(row.get("completion", ""))
+        if not completion.strip():
+            continue
+        if isinstance(row.get("messages"), list):
+            prompt_ids = chat_mod.format_chat_prompt_ids(
+                tokenizer,
+                row["messages"],
+                raw=False,
+                system_prompt=None,
+                max_prompt_len=max_prompt_len,
+            )
+            comp_ids = tokenizer.encode(completion, add_special_tokens=False) + [im_end]
+        else:
+            prompt_ids = tokenizer.encode(str(row.get("prompt", "")), add_special_tokens=False)
+            if len(prompt_ids) > max_prompt_len:
+                prompt_ids = prompt_ids[-max_prompt_len:]
+            comp_ids = tokenizer.encode(completion, add_special_tokens=False)
+        comp_ids = comp_ids[:max_completion_len]
+        if prompt_ids and comp_ids:
+            out.append((prompt_ids, comp_ids))
+    return out
+
+
+def sample_chat_anchor_batch(
+    items: list[tuple[list[int], list[int]]], n: int, rng: random.Random
+) -> list[tuple[list[int], list[int]]]:
+    """Draw up to `n` anchor rows (with replacement when the pool is smaller)."""
+    if not items or n <= 0:
+        return []
+    if len(items) >= n:
+        return rng.sample(items, n)
+    return [items[rng.randrange(len(items))] for _ in range(n)]
+
+
+def chat_anchor_token_loss(
+    policy_logp: torch.Tensor, ref_logp: Optional[torch.Tensor], mode: str
+) -> torch.Tensor:
+    """Per-token chat-anchor loss.
+
+    mode "sft": teacher-forced NLL `-policy_logp` (chat replay).
+    mode "kl": Schulman k3 KL(policy || ref) `exp(ref - pol) - (ref - pol) - 1 >= 0`
+        with the reference detached; pulls the policy toward the frozen reference
+        on general-chat tokens so GRPO math updates cannot collapse chat behavior.
+    """
+    if mode == "sft":
+        return -policy_logp.float()
+    if mode == "kl":
+        if ref_logp is None:
+            raise ValueError("chat-anchor mode 'kl' requires ref_logp")
+        ref_diff = (ref_logp.detach().float() - policy_logp.float()).clamp(min=-20.0, max=10.0)
+        return torch.exp(ref_diff) - ref_diff - 1.0
+    raise ValueError(f"Unknown chat-anchor mode {mode!r} (expected 'kl' or 'sft')")
+
+
+def accumulate_chat_anchor_grads(
+    model: nn.Module,
+    ref_model: Optional[nn.Module],
+    anchor_items: list[tuple[list[int], list[int]]],
+    *,
+    mode: str = "kl",
+    weight: float = 0.25,
+    num_loops: Optional[int] = None,
+    device: torch.device = torch.device("cpu"),
+    ref_device: Optional[torch.device] = None,
+    autocast_ctx=nullcontext,
+    logprob_chunk_size: int = 128,
+    temperature: float = 1.0,
+    scaler: Optional[torch.amp.GradScaler] = None,
+) -> tuple[float, float]:
+    """Backward the weighted chat-anchor loss on one micro-batch.
+
+    Gradients accumulate into the same `.grad` buffers as the GRPO micro-batches
+    (call after `optimizer.zero_grad` and before `optimizer.step`). Returns
+    `(mean_token_loss, mean_kl)` as floats for logging.
+    """
+    items = [(p, c) for p, c in anchor_items if p and c]
+    if not items or weight <= 0.0:
+        return 0.0, 0.0
+    if mode == "kl" and ref_model is None:
+        raise ValueError("chat-anchor mode 'kl' requires a frozen reference model")
+    prompt_ids_batch = [p for p, _ in items]
+    comp_ids_batch = [c for _, c in items]
+    policy_lps = compute_completion_logprobs_batch(
+        model,
+        prompt_ids_batch,
+        comp_ids_batch,
+        num_loops=num_loops,
+        device=device,
+        autocast_ctx=autocast_ctx,
+        logprob_chunk_size=logprob_chunk_size,
+        temperature=temperature,
+    )
+    ref_lps: list[Optional[torch.Tensor]] = [None] * len(items)
+    if mode == "kl":
+        ref_dev = ref_device if ref_device is not None else device
+        ref_ac = autocast_ctx if ref_dev.type == "cuda" else nullcontext
+        with torch.no_grad():
+            ref_lps = compute_completion_logprobs_batch(
+                ref_model,
+                prompt_ids_batch,
+                comp_ids_batch,
+                num_loops=num_loops,
+                device=ref_dev,
+                autocast_ctx=ref_ac,
+                logprob_chunk_size=logprob_chunk_size,
+                temperature=temperature,
+            )
+    use_scaler = scaler is not None and scaler.is_enabled()
+    total_loss: Optional[torch.Tensor] = None
+    n_items = 0
+    loss_val = 0.0
+    kl_val = 0.0
+    for pol_lp, ref_lp in zip(policy_lps, ref_lps):
+        if pol_lp is None or pol_lp.numel() == 0:
+            continue
+        if ref_lp is not None and ref_lp.device != pol_lp.device:
+            ref_lp = ref_lp.to(pol_lp.device)
+        tok_loss = chat_anchor_token_loss(pol_lp, ref_lp, mode)
+        item_loss = tok_loss.mean()
+        total_loss = item_loss if total_loss is None else (total_loss + item_loss)
+        loss_val += float(item_loss.detach().item())
+        if mode == "kl":
+            kl_val += float(tok_loss.detach().mean().item())
+        n_items += 1
+    if total_loss is None or n_items == 0:
+        return 0.0, 0.0
+    scaled = total_loss / float(n_items) * float(weight)
+    if use_scaler:
+        assert scaler is not None
+        scaler.scale(scaled).backward()
+    else:
+        scaled.backward()
+    mean_kl = (kl_val / float(n_items)) if mode == "kl" else 0.0
+    return loss_val / float(n_items), mean_kl
+
+
+# ---------------------------------------------------------------------------
 # Periodic verifiable evaluation
 # ---------------------------------------------------------------------------
 
@@ -1804,6 +2093,7 @@ def evaluate_grpo_policy(
     max_length_penalty: float = 0.15,
     loop_penalty_value: float = -0.5,
     max_partial_credit: float = 0.0,
+    think_mode: str = "optional",
 ) -> dict[str, Any]:
     """Run greedy evaluation on a fixed held-out synthetic verifiable eval set."""
     if not eval_prompts:
@@ -1851,6 +2141,7 @@ def evaluate_grpo_policy(
                 max_length_penalty=max_length_penalty,
                 loop_penalty_value=loop_penalty_value,
                 max_partial_credit=max_partial_credit,
+                think_mode=think_mode,
             )
         except Exception as exc:
             # P1 reward-DoS: degenerate eval rollouts must not crash the run either.
@@ -1924,9 +2215,17 @@ def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
         "--mask-overlong",
         action=argparse.BooleanOptionalAction,
         default=True,
-        help="Exclude truncated/unclosed (overlong) rollouts from the GRPO loss and group "
+        help="Exclude truncated (overlong) rollouts from the GRPO loss and group "
         "stats, recomputing denominators over included rollouts (default: True; "
         "--no-mask-overlong disables)",
+    )
+    p.add_argument(
+        "--mask-unclosed-think",
+        action="store_true",
+        default=False,
+        help="Also treat an unclosed <think> block as overlong and mask it out of the "
+        "gradient (default: False). Keep False: the unclosed-think loop penalty must "
+        "reach the advantages, otherwise truncating the think block escapes punishment.",
     )
     p.add_argument(
         "--max-resample-attempts",
@@ -1971,6 +2270,17 @@ def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
     p.add_argument("--max-think-tokens", type=int, default=1024)
     p.add_argument("--max-length-penalty", type=float, default=0.05)
     p.add_argument("--loop-penalty", type=float, default=-0.6)
+    p.add_argument(
+        "--think-mode",
+        type=str,
+        default="none",
+        choices=["none", "optional", "required"],
+        help="Answer-format contract for the verifiable reward. 'none' (default): unified "
+        "plain `steps -> #### N` format; absence of <think> is not penalized and a "
+        "spurious unclosed <think> is. 'optional': format bonus requires a closed "
+        "<think>...</think> but a bare correct answer still earns +1.00. 'required': "
+        "the +1.00 correctness reward is gated on a valid closed <think>...</think>.",
+    )
     p.add_argument(
         "--max-partial-credit",
         type=float,
@@ -2031,7 +2341,7 @@ def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
         default=None,
         help="Legacy alias for --adv-norm std / dr_grpo",
     )
-    # RL top upgrades (swarm review section (2) items 4-7); all opt-in, safe defaults.
+    # RL top upgrades; all opt-in, safe defaults.
     p.add_argument(
         "--ratio-mode",
         type=str,
@@ -2092,6 +2402,15 @@ def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
         "P1-3); pass 0.2 for the old symmetric [0.8, 1+clip_high] floor",
     )
     p.add_argument(
+        "--allow-cispo-lower-clip",
+        action="store_true",
+        default=False,
+        help="Explicitly allow a CISPO lower clip floor (--cispo-clip-low < 1.0). Without "
+        "this override a lower floor only triggers a loud warning: flooring the "
+        "detached IS weight amplifies negative-advantage gradients (~16x at ratio "
+        "0.05 with a 0.8 floor).",
+    )
+    p.add_argument(
         "--holdout-frac",
         type=float,
         default=0.0,
@@ -2101,6 +2420,44 @@ def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
     )
     p.add_argument("--logprob-chunk-size", type=int, default=128)
     p.add_argument("--ref-on-cpu", action="store_true", help="Keep frozen reference model on CPU")
+    p.add_argument(
+        "--ref-ckpt",
+        type=str,
+        default="",
+        help="Optional separate checkpoint .pt for the frozen KL reference policy "
+        "(default: the starting --ckpt). Anchor KL to a clean post-SFT or WiSE-FT "
+        "checkpoint instead of the policy initialization.",
+    )
+    p.add_argument(
+        "--chat-anchor-jsonl",
+        type=str,
+        default="",
+        help="Optional JSONL of general-chat rows (ChatML `messages` or "
+        "`prompt`/`completion` fields) mixed into every step as an anti-mode-collapse "
+        "anchor alongside the verifiable math/BBH prompts.",
+    )
+    p.add_argument(
+        "--chat-anchor-weight",
+        type=float,
+        default=0.25,
+        help="Loss weight of the chat-anchor micro-batch relative to the GRPO loss "
+        "(default: 0.25, i.e. ~20-30%% anchor mixing).",
+    )
+    p.add_argument(
+        "--chat-anchor-mode",
+        type=str,
+        default="kl",
+        choices=["kl", "sft"],
+        help="Chat-anchor objective: 'kl' pulls the policy toward the frozen reference "
+        "on chat tokens (k3 KL estimator); 'sft' replays chat completions with a "
+        "teacher-forced NLL loss (default: kl).",
+    )
+    p.add_argument(
+        "--chat-anchor-batch-size",
+        type=int,
+        default=4,
+        help="Chat-anchor rows per training step (default: 4).",
+    )
     p.add_argument("--optimizer", type=str, default="adamw", choices=["adamw", "muon"])
     p.add_argument("--lr", type=float, default=5e-6)
     p.add_argument("--muon-lr", type=float, default=5e-5)
@@ -2202,6 +2559,37 @@ def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
         )
     if args.ema_target_pass is not None and not (0.0 <= float(args.ema_target_pass) <= 1.0):
         raise ValueError(f"--ema-target-pass must be in [0, 1], got {args.ema_target_pass}")
+    if float(args.cispo_clip_low) < 1.0 and not bool(args.allow_cispo_lower_clip):
+        warnings.warn(
+            f"--cispo-clip-low {args.cispo_clip_low} sets a CISPO lower clip floor of "
+            f"{1.0 - float(args.cispo_clip_low):.2f}; flooring the detached importance "
+            "weight amplifies negative-advantage gradients (~16x at ratio 0.05 with a "
+            "0.8 floor). The safe default is 1.0 (lower bound 0.0, upper-only "
+            "clipping). Pass --allow-cispo-lower-clip to silence this warning.",
+            RuntimeWarning,
+            stacklevel=2,
+        )
+    if not (float(args.chat_anchor_weight) >= 0.0):
+        raise ValueError(f"--chat-anchor-weight must be >= 0, got {args.chat_anchor_weight}")
+    if int(args.chat_anchor_batch_size) < 1:
+        raise ValueError(f"--chat-anchor-batch-size must be >= 1, got {args.chat_anchor_batch_size}")
+    # Think-token budget gate: when a think block is part of the contract, the
+    # generation cap must be able to contain it or the length penalty is dead code.
+    if str(args.think_mode) == "required" and int(args.max_new_tokens) < int(args.max_think_tokens):
+        raise ValueError(
+            f"--think-mode required needs --max-new-tokens ({args.max_new_tokens}) >= "
+            f"--max-think-tokens ({args.max_think_tokens}), otherwise rollouts are "
+            "truncated before the think budget and the length penalty never fires."
+        )
+    if str(args.think_mode) == "optional" and int(args.max_new_tokens) < int(args.max_think_tokens):
+        warnings.warn(
+            f"--max-new-tokens {args.max_new_tokens} < --max-think-tokens "
+            f"{args.max_think_tokens}; clamping --max-think-tokens to "
+            f"{args.max_new_tokens} so the length penalty can still fire.",
+            RuntimeWarning,
+            stacklevel=2,
+        )
+        args.max_think_tokens = int(args.max_new_tokens)
     return args
 
 
@@ -2286,6 +2674,19 @@ def train_grpo(
     )
     if cispo_clip_low is not None and not (0.0 <= cispo_clip_low <= 1.0):
         raise ValueError(f"cispo_clip_low must be in [0, 1], got {cispo_clip_low}")
+    if (
+        cispo_clip_low is not None
+        and cispo_clip_low < 1.0
+        and not bool(getattr(args, "allow_cispo_lower_clip", False))
+    ):
+        warnings.warn(
+            f"cispo_clip_low {cispo_clip_low} sets a CISPO lower clip floor of "
+            f"{1.0 - cispo_clip_low:.2f}; flooring the detached importance weight "
+            "amplifies negative-advantage gradients. The safe default is 1.0 "
+            "(lower bound 0.0, upper-only clipping).",
+            RuntimeWarning,
+            stacklevel=2,
+        )
 
     if args.device == "auto":
         device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
@@ -2529,6 +2930,30 @@ def train_grpo(
     if tokenizer is None:
         tokenizer = load_qwen_tokenizer(cfg.tokenizer_name)
 
+    # Chat anchor (anti mode-collapse): general-chat micro-batches mixed into every
+    # optimizer step alongside the verifiable math/BBH prompts.
+    chat_anchor_mode = str(getattr(args, "chat_anchor_mode", "kl"))
+    chat_anchor_weight = float(getattr(args, "chat_anchor_weight", 0.25))
+    chat_anchor_jsonl = str(getattr(args, "chat_anchor_jsonl", "") or "")
+    chat_anchor_items: list[tuple[list[int], list[int]]] = []
+    if chat_anchor_jsonl:
+        anchor_rows = load_chat_anchor_rows(chat_anchor_jsonl)
+        anchor_max_prompt = max(1, int(cfg.max_seq_len) - int(args.max_new_tokens))
+        chat_anchor_items = tokenize_chat_anchor_rows(
+            anchor_rows, tokenizer, max_prompt_len=anchor_max_prompt
+        )
+        print(
+            f"[grpo] chat-anchor: loaded {len(chat_anchor_items)}/{len(anchor_rows)} row(s) "
+            f"from {chat_anchor_jsonl} (mode={chat_anchor_mode}, weight={chat_anchor_weight})",
+            flush=True,
+        )
+        if not chat_anchor_items:
+            raise ValueError(
+                f"--chat-anchor-jsonl {chat_anchor_jsonl} produced 0 usable anchor rows"
+            )
+    chat_anchor_enabled = bool(chat_anchor_items) and chat_anchor_weight > 0.0
+    anchor_rng = random.Random(int(args.seed) + 777)
+
     # Track reference + source checkpoint paths for deterministic KL resume and
     # stale-resume validation (source_ckpt_path is recorded even when kl_coef == 0).
     saved_ref_ckpt_path = (
@@ -2537,17 +2962,20 @@ def train_grpo(
     saved_source_ckpt_path = (
         str(resume_payload.get("source_ckpt_path") or "") if resume_payload is not None else ""
     )
+    ref_ckpt_arg = str(getattr(args, "ref_ckpt", "") or "")
     ref_ckpt_path = (
-        str(args.ckpt) if args.ckpt else (saved_ref_ckpt_path or saved_source_ckpt_path)
+        ref_ckpt_arg
+        or (str(args.ckpt) if args.ckpt else (saved_ref_ckpt_path or saved_source_ckpt_path))
     )
     source_ckpt_path = (
         str(args.ckpt) if args.ckpt else (saved_source_ckpt_path or saved_ref_ckpt_path)
     )
 
-    # Build frozen FP32 reference policy when KL penalty is active.
+    # Build frozen FP32 reference policy when the KL penalty or a KL chat anchor is active.
     ref_model: Optional[nn.Module] = None
     ref_device = torch.device("cpu") if args.ref_on_cpu else device
-    if args.kl_coef > 0.0:
+    need_ref_model = float(args.kl_coef) > 0.0 or (chat_anchor_enabled and chat_anchor_mode == "kl")
+    if need_ref_model:
         if resume_payload is not None:
             if not ref_ckpt_path:
                 raise ValueError(
@@ -2588,6 +3016,44 @@ def train_grpo(
                 ref_model.engram_table = em
             else:
                 ref_model.to(device=ref_device, dtype=torch.float32)
+        elif ref_ckpt_arg:
+            # Fresh run with an explicit --ref-ckpt: anchor the KL reference to that
+            # checkpoint (e.g. a clean post-SFT or WiSE-FT merge) instead of copying
+            # the policy initialization.
+            ref_ckpt_p = Path(ref_ckpt_arg)
+            if not ref_ckpt_p.is_file():
+                raise FileNotFoundError(
+                    f"--ref-ckpt {ref_ckpt_arg!r} does not exist"
+                )
+            ref_payload = _safe_torch_load(ref_ckpt_p, map_location="cpu")
+            ref_cfg = ModelConfig.from_dict(ref_payload["config"])
+            ref_cfg.sdpa_backend = args.sdpa_backend
+            ref_cfg.use_fused_ops = not args.no_fused_ops
+            ref_cfg.engram_dropout = 0.0
+            ref_model = build_model(ref_cfg, load_canon_from_tokenizer=False)
+            ref_model.load_state_dict(dict(ref_payload["model_state_dict"]), strict=True)
+            share_engram_ref = (
+                args.engram_lr_mult == 0.0
+                and ref_device == device
+                and getattr(model, "engram_table", None) is not None
+            )
+            if share_engram_ref:
+                ref_model.engram_table = model.engram_table
+            ref_model.set_grad_checkpointing("none")
+            ref_model.eval()
+            for p in ref_model.parameters():
+                p.requires_grad_(False)
+            if share_engram_ref:
+                em = ref_model.engram_table
+                ref_model.engram_table = None
+                ref_model.to(device=ref_device, dtype=torch.float32)
+                ref_model.engram_table = em
+            else:
+                ref_model.to(device=ref_device, dtype=torch.float32)
+            print(
+                f"[grpo] KL reference anchored to --ref-ckpt {ref_ckpt_arg}",
+                flush=True,
+            )
         else:
             ref_model = build_frozen_ref_model(
                 model,
@@ -2764,6 +3230,17 @@ def train_grpo(
     eff_max_seq_len = min(int(args.max_seq_len), int(cfg.max_seq_len))
     rollout_stop_ids, _rollout_pad_id = _resolve_stop_ids(tokenizer)
     mask_overlong = bool(getattr(args, "mask_overlong", True))
+    # Never mask an unclosed <think> out of the gradient on the training path:
+    # its loop penalty must reach the advantages (CLI default False).
+    mask_unclosed_think = bool(getattr(args, "mask_unclosed_think", False))
+    think_mode = str(getattr(args, "think_mode", "none"))
+    if think_mode not in ("none", "optional", "required"):
+        raise ValueError(f"Unsupported think_mode {think_mode!r} (expected none|optional|required)")
+    if think_mode == "required" and int(args.max_new_tokens) < int(args.max_think_tokens):
+        raise ValueError(
+            f"think_mode 'required' needs max_new_tokens ({args.max_new_tokens}) >= "
+            f"max_think_tokens ({args.max_think_tokens}) so the length penalty can fire."
+        )
     adv_norm = str(getattr(args, "adv_norm", "dr_grpo"))
     loss_norm = str(getattr(args, "loss_norm", "const_max_len"))
     clip_low = float(getattr(args, "clip_low", getattr(args, "clip_eps", 0.2)))
@@ -2900,6 +3377,7 @@ def train_grpo(
                 max_length_penalty=args.max_length_penalty,
                 loop_penalty_value=args.loop_penalty,
                 max_partial_credit=max_partial_credit,
+                think_mode=think_mode,
             )
 
         dyn = collect_dynamic_rollout_groups(
@@ -2910,6 +3388,7 @@ def train_grpo(
             generate_fn=_gen_fn,
             score_fn=_score_fn,
             mask_overlong=mask_overlong,
+            mask_unclosed_think=mask_unclosed_think,
             max_new_tokens=args.max_new_tokens,
             stop_ids=rollout_stop_ids,
             score_error_penalty=args.loop_penalty,
@@ -3063,6 +3542,8 @@ def train_grpo(
         step_loss_val = 0.0
         step_kl_val = 0.0
         step_clip_val = 0.0
+        step_anchor_loss_val = 0.0
+        step_anchor_kl_val = 0.0
         n_updates = 0
         step_did_opt = False
 
@@ -3091,6 +3572,29 @@ def train_grpo(
                     ratio_mode=ratio_mode,
                     cispo_clip_low=cispo_clip_low,
                 )
+
+                if chat_anchor_enabled:
+                    # Anti mode-collapse anchor: mix general-chat micro-batches into
+                    # the same zero_grad -> backward -> step cycle as the GRPO loss.
+                    anchor_batch = sample_chat_anchor_batch(
+                        chat_anchor_items, int(args.chat_anchor_batch_size), anchor_rng
+                    )
+                    a_loss, a_kl = accumulate_chat_anchor_grads(
+                        model,
+                        ref_model,
+                        anchor_batch,
+                        mode=chat_anchor_mode,
+                        weight=chat_anchor_weight,
+                        num_loops=step_num_loops,
+                        device=device,
+                        ref_device=ref_device,
+                        autocast_ctx=autocast_ctx,
+                        logprob_chunk_size=args.logprob_chunk_size,
+                        temperature=eff_temp,
+                        scaler=scaler,
+                    )
+                    step_anchor_loss_val += a_loss
+                    step_anchor_kl_val += a_kl
 
                 step_ok = True
                 if args.grad_clip > 0:
@@ -3169,6 +3673,10 @@ def train_grpo(
                 "mean_reward": round(mean_reward, 4),
                 "acc": round(n_correct / n_tot, 4),
                 "acc_unfiltered": round(n_generated_correct / max(1, n_generated), 4),
+                # Honest unfiltered accuracy over ALL generated rollouts
+                # (accepted + discarded + overlong-excluded).
+                "acc_all": round(n_generated_correct / max(1, n_generated), 4),
+                "step_comp_tokens": int(step_comp_tokens),
                 "format_rate": round(n_fmt / n_tot, 4),
                 "loop_rate": round(n_loop / n_tot, 4),
                 # True unclosed rate over ALL generated rollouts (even when
@@ -3176,6 +3684,8 @@ def train_grpo(
                 "unclosed_rate": round(n_generated_unclosed / max(1, n_generated), 4),
                 "unclosed_rate_accepted": round(n_unclosed / n_tot, 4),
                 "kl": round(step_kl_val, 5),
+                "chat_anchor_loss": round(step_anchor_loss_val / max(1, n_updates), 5),
+                "chat_anchor_kl": round(step_anchor_kl_val / max(1, n_updates), 5),
                 "clip_frac": round(step_clip_val, 4),
                 "active_rollouts": len(cached_rollouts),
                 "effective_groups": n_effective_groups,
@@ -3205,12 +3715,19 @@ def train_grpo(
                     str(t): round(p, 4)
                     for t, p in sorted(ema_curriculum.tier_pass_rates().items())
                 }
+            anchor_txt = (
+                f"| anchor {rec['chat_anchor_loss']:+.4f} (kl {rec['chat_anchor_kl']:.4f}) "
+                if chat_anchor_enabled
+                else ""
+            )
             print(
                 f"[grpo] step {step:5d}/{total_steps} | rew {mean_reward:+.3f} | "
-                f"acc {rec['acc']*100:5.1f}% | acc_all {rec['acc_unfiltered']*100:5.1f}% | "
+                f"acc {rec['acc']*100:5.1f}% | acc_all {rec['acc_all']*100:5.1f}% | "
                 f"fmt {rec['format_rate']*100:5.1f}% | "
+                f"unclosed {rec['unclosed_rate']*100:4.1f}% | toks {rec['step_comp_tokens']} | "
                 f"loop {rec['loop_rate']*100:4.1f}% | eff_g {n_effective_groups}/{args.prompts_per_step} "
                 f"(skip {zero_var_skipped}, overlong {overlong_excluded_rollouts}) | kl {step_kl_val:.4f} | "
+                f"{anchor_txt}"
                 f"loss {step_loss_val:+.4f} | lr {cur_lr:.2e}",
                 flush=True,
             )
@@ -3234,6 +3751,7 @@ def train_grpo(
                 max_length_penalty=args.max_length_penalty,
                 loop_penalty_value=args.loop_penalty,
                 max_partial_credit=max_partial_credit,
+                think_mode=think_mode,
             )
             ev: dict[str, Any] = {}
             if eval_prompts:

@@ -41,7 +41,7 @@ from typing import Any, Optional
 import torch
 
 import eval_probes
-from chat import ThinkLoopBreaker, sample_next_token
+from chat import ThinkLoopBreaker, sample_next_token_batch
 from config import QWEN_EOT_TOKEN_ID, QWEN_IM_END_TOKEN_ID, QWEN_IM_START_TOKEN_ID
 from eval_mc import load_model_from_checkpoint
 from model import LoopedKVCache, apply_loopcd_logits, count_parameters
@@ -84,8 +84,16 @@ class ReasoningItem:
 # ---------------------------------------------------------------------------
 
 
-def strip_thinking(text: str) -> str:
-    """Strip <think>...</think> reasoning blocks and trailing special tokens."""
+def strip_thinking(text: str, *, salvage_unclosed: bool = False) -> str:
+    """Strip <think>...</think> reasoning blocks and trailing special tokens.
+
+    With `salvage_unclosed=False` (default, strict legacy behavior) an unclosed
+    `<think>` yields "" (the model never produced a final answer). With
+    `salvage_unclosed=True` the text AFTER the last unclosed `<think>` is kept
+    instead, so answer extraction can still find a `#### <num>` / boxed / last-line
+    answer inside an unclosed reasoning block (callers log `closed_think_rate`
+    separately so salvaged extractions stay visible as format failures).
+    """
     if not text:
         return ""
 
@@ -96,17 +104,38 @@ def strip_thinking(text: str) -> str:
     if close_matches:
         if open_matches and close_matches[-1].start() < open_matches[-1].end():
             # A subsequent <think> block opened after the last </think> and never closed.
-            return ""
-        cleaned = text[close_matches[-1].end() :]
+            if not salvage_unclosed:
+                return ""
+            cleaned = text[open_matches[-1].end() :]
+        else:
+            cleaned = text[close_matches[-1].end() :]
     elif open_matches:
-        # Unclosed <think> block: model never produced a final answer.
-        return ""
+        # Unclosed <think> block: strict mode discards it; salvage mode keeps the
+        # body so a trailing #### <num> can still be extracted.
+        if not salvage_unclosed:
+            return ""
+        cleaned = text[open_matches[-1].end() :]
     else:
         cleaned = text
 
     for tok in SPECIAL_END_TOKENS:
         cleaned = cleaned.replace(tok, "")
     return cleaned.strip()
+
+
+def think_block_counts(text: str) -> tuple[int, int]:
+    """Return (n_think_opens, n_unclosed) for a raw model response.
+
+    `n_unclosed` counts responses whose LAST <think> open is not followed by a
+    </think> close (the format-failure case the closed_think_rate metric tracks).
+    """
+    text = text or ""
+    opens = list(re.finditer(r"<think>", text, flags=re.IGNORECASE))
+    if not opens:
+        return 0, 0
+    closes = list(re.finditer(r"</think>", text, flags=re.IGNORECASE))
+    unclosed = 0 if (closes and closes[-1].start() >= opens[-1].end()) else 1
+    return len(opens), unclosed
 
 
 def _extract_last_boxed(text: str) -> Optional[str]:
@@ -160,7 +189,7 @@ def normalize_number(raw: str) -> Optional[str]:
         if not s or len(s) > _MAX_NUMBER_CHARS:
             return None
         s = s.replace(",", "").replace("$", "").replace("€", "").replace("£", "").replace(" ", "")
-        s = s.strip("\"'()[]{}")
+        s = s.strip("\"'()[]{}`’‘“”")
         if s.endswith("%"):
             s = s[:-1]
         if s.endswith("."):
@@ -198,27 +227,53 @@ def _last_number_in(text: str) -> Optional[str]:
     return normalize_number(matches[-1])
 
 
+_QUOTE_ECHO_CHARS = "\"'`’‘“”"
+
+
+def _strip_quote_echo(text: str) -> str:
+    """Strip leading/trailing quote characters a model may echo around an answer.
+
+    Greedy echo loops copy quotes out of prompt templates (e.g. `#### '42'.` or
+    `#### “42”`); stripping them before number extraction keeps those answers
+    extractable instead of failing normalization.
+    """
+    return (text or "").strip().strip(_QUOTE_ECHO_CHARS).strip()
+
+
 def extract_numeric_answer(text: str) -> Optional[str]:
-    """Extract and normalize a final numeric answer for SVAMP / GSM8K."""
+    """Extract and normalize a final numeric answer for SVAMP / GSM8K.
+
+    Unclosed `<think>` blocks are salvaged: the body after the last `<think>` is
+    scanned for EXPLICIT answer markers only (`#### <num>`, `\\boxed{...}`,
+    "answer is ..."), never the bare last-line/last-number fallback, so truncated
+    reasoning without an explicit final answer still extracts nothing. Callers
+    track `closed_think_rate` separately so salvaged extractions stay visible as
+    format failures.
+    """
     cleaned = strip_thinking(text)
+    salvaged = False
     if not cleaned:
-        return None
+        body = strip_thinking(text, salvage_unclosed=True)
+        if not body:
+            return None
+        cleaned = body
+        salvaged = True
 
     # 1. Explicit `#### <answer>` (take the last occurrence).
     hash_matches = re.findall(r"####\s*([^\n]+)", cleaned)
     if hash_matches:
-        num = _last_number_in(hash_matches[-1])
+        num = _last_number_in(_strip_quote_echo(hash_matches[-1]))
         if num is not None:
             return num
 
     # 2. Explicit `\boxed{...}`.
     boxed = _extract_last_boxed(cleaned)
     if boxed is not None:
-        num = _last_number_in(boxed)
+        num = _last_number_in(_strip_quote_echo(boxed))
         if num is not None:
             return num
 
-    # 3. Last non-empty line if it contains a number.
+    # 3. Explicit "answer is/:
     lines = [ln.strip() for ln in cleaned.splitlines() if ln.strip()]
     for line in reversed(lines):
         ans_m = re.findall(
@@ -227,14 +282,19 @@ def extract_numeric_answer(text: str) -> Optional[str]:
             flags=re.IGNORECASE,
         )
         if ans_m:
-            num = _last_number_in(ans_m[-1])
+            num = _last_number_in(_strip_quote_echo(ans_m[-1]))
             if num is not None:
                 return num
-        num = _last_number_in(line)
-        if num is not None:
-            return num
+        if not salvaged:
+            # Bare last-line number fallback is only allowed on cleanly closed
+            # (or think-free) text, never on a salvaged unclosed think body.
+            num = _last_number_in(_strip_quote_echo(line))
+            if num is not None:
+                return num
 
-    return _last_number_in(cleaned)
+    if salvaged:
+        return None
+    return _last_number_in(_strip_quote_echo(cleaned))
 
 
 _BOOL_KEYWORD_RE = re.compile(r"\b(true|false)\b", re.IGNORECASE)
@@ -1252,7 +1312,9 @@ def parse_bbh_options(text: str) -> dict[str, str]:
 def format_task_prompt(task: str, raw_question: str) -> str:
     q = raw_question.strip()
     if task in ("svamp", "gsm8k"):
-        return f"{q}\nProvide the final numeric answer on the last line after '#### '."
+        # No quotes around the #### marker: quoted templates get echoed back by
+        # greedy decode loops ("#### '.") and break answer extraction.
+        return f"{q}\nProvide the final numeric answer on the last line in the form: #### <number>"
     if task == "bbh_bool":
         return (
             "Evaluate the following boolean expression. "
@@ -1610,14 +1672,34 @@ def _sequence_stop_ids(tokenizer, is_chatml: bool) -> set[int]:
     return stops
 
 
+def _supports_quad_projection(model) -> bool:
+    """True when the model's _project_logits_from_emb accepts a q_emb argument.
+
+    Quad-RBF models MUST project with the quad hidden state (the c_det * <q, w^2>
+    term); a quad model whose projection lacks the q_emb parameter cannot use the
+    hidden path at all (plain projection would drop the quad term and produce
+    wrong logits), so it falls back to the logits branches.
+    """
+    proj = getattr(model, "_project_logits_from_emb", None)
+    if not callable(proj):
+        return False
+    try:
+        return "q_emb" in inspect.signature(proj).parameters
+    except (TypeError, ValueError):
+        return False
+
+
 @torch.no_grad()
 def _loopcd_adaptive_effective(model, num_loops: Optional[int], loopcd_mode: str, loopcd_adaptive: bool) -> bool:
     """Whether cosine-gated adaptive LoopCD can actually run for this model.
 
     The gated contrast is applied eval-side on the generation path only in the
-    supports_final_hidden branches (return_final_hidden + _project_logits_from_emb,
-    no use_quad_rbf_head) with loopcd_mode='logits'. Quad-RBF v4 flagships and
-    plain/HF models fall back to fixed-alpha LoopCD and must log effective=False.
+    supports_final_hidden branches (return_final_hidden + _project_logits_from_emb)
+    with loopcd_mode='logits'. Quad-RBF v4 flagships are supported when their
+    projection accepts q_emb: the final_quad_hidden state is threaded into
+    _project_logits_from_emb so the quad term is not dropped. Models without the
+    hidden path (or quad models without q_emb projection support) fall back to
+    fixed-alpha LoopCD and must log effective=False.
     """
     if not loopcd_adaptive or loopcd_mode != "logits" or num_loops is None:
         return False
@@ -1628,11 +1710,12 @@ def _loopcd_adaptive_effective(model, num_loops: Optional[int], loopcd_mode: str
         fwd_params = inspect.signature(forward).parameters
     except (TypeError, ValueError):
         return False
+    quad_head = bool(getattr(model, "use_quad_rbf_head", False))
     supports_final_hidden = (
         ("return_logits" in fwd_params)
         and ("return_final_hidden" in fwd_params)
         and callable(getattr(model, "_project_logits_from_emb", None))
-        and not bool(getattr(model, "use_quad_rbf_head", False))
+        and (not quad_head or _supports_quad_projection(model))
     )
     return bool(supports_final_hidden and "loopcd_mode" in fwd_params)
 
@@ -1701,11 +1784,17 @@ def _generate_custom_exact_batch(
 
     fwd_params = inspect.signature(model.forward).parameters
     supports_kv_cache = ("use_cache" in fwd_params) and ("past_key_values" in fwd_params)
+    # Quad-RBF models are included when their projection accepts q_emb:
+    # final_quad_hidden is then threaded into _project_logits_from_emb at the
+    # projection sites below (a quad model without q_emb support stays on the
+    # logits branches so the quad term is never silently dropped).
+    quad_head = bool(getattr(model, "use_quad_rbf_head", False))
+    quad_proj_ok = _supports_quad_projection(model)
     supports_final_hidden = (
         ("return_logits" in fwd_params)
         and ("return_final_hidden" in fwd_params)
         and callable(getattr(model, "_project_logits_from_emb", None))
-        and not bool(getattr(model, "use_quad_rbf_head", False))
+        and ((not quad_head) or quad_proj_ok)
     )
     use_tier0_sampler = (
         float(temperature) > 0.0
@@ -1754,8 +1843,8 @@ def _generate_custom_exact_batch(
     ):
         warnings.warn(
             "loopcd_adaptive is not effective for this model on the generation path "
-            "(needs return_final_hidden + _project_logits_from_emb without "
-            "use_quad_rbf_head, and loopcd_mode='logits'); falling back to "
+            "(needs return_final_hidden + _project_logits_from_emb and "
+            "loopcd_mode='logits'); falling back to "
             "fixed-alpha LoopCD",
             RuntimeWarning,
             stacklevel=2,
@@ -1778,8 +1867,12 @@ def _generate_custom_exact_batch(
                     **loopcd_kwargs,
                 )
                 past_key_values = getattr(out, "past_key_values", past_key_values)
+                quad_last = getattr(out, "final_quad_hidden", None)
+                if quad_last is not None and not quad_proj_ok:
+                    quad_last = None
                 next_logits = model._project_logits_from_emb(
-                    out.final_hidden[:, -1:, :]
+                    out.final_hidden[:, -1:, :],
+                    quad_last[:, -1:, :] if quad_last is not None else None,
                 ).squeeze(1)
                 early_hidden = getattr(out, "loopcd_early_hidden", None)
                 if early_hidden is not None:
@@ -1824,8 +1917,12 @@ def _generate_custom_exact_batch(
                     return_final_hidden=True,
                     **loopcd_kwargs,
                 )
+                quad_last = getattr(out, "final_quad_hidden", None)
+                if quad_last is not None and not quad_proj_ok:
+                    quad_last = None
                 next_logits = model._project_logits_from_emb(
-                    out.final_hidden[:, -1:, :]
+                    out.final_hidden[:, -1:, :],
+                    quad_last[:, -1:, :] if quad_last is not None else None,
                 ).squeeze(1)
                 early_hidden = getattr(out, "loopcd_early_hidden", None)
                 if early_hidden is not None:
@@ -1856,12 +1953,16 @@ def _generate_custom_exact_batch(
                 out = model(seq, num_loops=num_loops, **loopcd_kwargs)
                 next_logits = out.logits[:, -1, :]
         if use_tier0_sampler:
-            next_ids = [
-                pad_id
-                if finished[i]
-                else sample_next_token(
-                    next_logits[i],
-                    generated_ids=generated[i],
+            # One batched sampler call per step: per-row filters run on-device and
+            # the whole batch syncs to host once, instead of one .item() D2H sync
+            # per row per step in the per-row sample_next_token loop. Greedy
+            # (temperature <= 0) results are bit-identical to the per-row calls.
+            active_rows = [i for i in range(bsz) if not finished[i]]
+            next_ids = [pad_id] * bsz
+            if active_rows:
+                sampled_ids = sample_next_token_batch(
+                    next_logits[active_rows],
+                    generated_ids_batch=[generated[i] for i in active_rows],
                     temperature=temperature,
                     top_p=top_p,
                     top_k=top_k,
@@ -1873,11 +1974,13 @@ def _generate_custom_exact_batch(
                     dry_range=dry_range,
                     xtc_probability=xtc_probability,
                     xtc_threshold=xtc_threshold,
-                    in_think=in_think[i],
+                    in_think_batch=[in_think[i] for i in active_rows],
                 )
-                for i in range(bsz)
-            ]
+                for i, tok in zip(active_rows, sampled_ids):
+                    next_ids[i] = tok
         else:
+            # Greedy path: a single batch-wide argmax + .tolist() per step (already
+            # one sync per step, not per token).
             next_ids = next_logits.argmax(dim=-1).tolist()
 
         append_col: list[int] = []
@@ -2306,8 +2409,13 @@ def score_task_outputs(
 ) -> dict[str, Any]:
     correct = 0
     extracted_count = 0
+    n_think_open = 0
+    n_think_unclosed = 0
     preds: list[dict[str, Any]] = []
     for item, raw in zip(items, raw_outputs):
+        opens, unclosed = think_block_counts(raw)
+        n_think_open += 1 if opens else 0
+        n_think_unclosed += unclosed
         pred = extract_answer(task, raw, options=item.options)
         if pred is not None:
             extracted_count += 1
@@ -2332,6 +2440,17 @@ def score_task_outputs(
         "acc": correct / max(1, n),
         "extract_rate": extracted_count / max(1, n),
         "extracted": extracted_count,
+        # Fraction of think-opening responses that CLOSED their <think> block
+        # (vacuous 1.0 when no response opened one). Logged separately from
+        # extract_rate: unclosed-think answers can still be salvaged by the
+        # extractor, so extraction success must not hide format failures.
+        "closed_think_rate": (
+            (n_think_open - n_think_unclosed) / max(1, n_think_open)
+            if n_think_open
+            else 1.0
+        ),
+        "n_think_open": n_think_open,
+        "n_think_unclosed": n_think_unclosed,
         # Addendum (b): accuracy conditioned on successful extraction.
         "acc_given_extracted": (correct / extracted_count) if extracted_count > 0 else 0.0,
         "seconds": round(seconds, 2),
@@ -2520,6 +2639,13 @@ def score_task_outputs_self_consistency(
     votes = vote_sampled_answers(task, items, sampled_outputs)
     correct = 0
     extracted_count = 0
+    n_think_open = 0
+    n_think_unclosed = 0
+    for round_outputs in sampled_outputs:
+        for raw in round_outputs:
+            opens, unclosed = think_block_counts(raw)
+            n_think_open += 1 if opens else 0
+            n_think_unclosed += unclosed
     n_ties = 0
     n_no_vote = 0
     n_filtered = 0
@@ -2561,6 +2687,13 @@ def score_task_outputs_self_consistency(
         "acc": correct / max(1, n),
         "extract_rate": extracted_count / max(1, n),
         "extracted": extracted_count,
+        "closed_think_rate": (
+            (n_think_open - n_think_unclosed) / max(1, n_think_open)
+            if n_think_open
+            else 1.0
+        ),
+        "n_think_open": n_think_open,
+        "n_think_unclosed": n_think_unclosed,
         # Addendum (b): accuracy conditioned on successful extraction.
         "acc_given_extracted": (correct / extracted_count) if extracted_count > 0 else 0.0,
         "seconds": round(seconds, 2),
@@ -2884,7 +3017,8 @@ def main(argv: Optional[list[str]] = None) -> dict[str, Any]:
                 print(
                     f"  {task:12s} | n={res['n']:4d} | acc={res['acc']*100:5.2f}% | "
                     f"acc_given_extracted={res['acc_given_extracted']*100:5.2f}% | "
-                    f"extract={res['extract_rate']*100:5.1f}%{sc_tag} | {res['seconds']:.1f}s",
+                    f"extract={res['extract_rate']*100:5.1f}% | "
+                    f"closed_think={res.get('closed_think_rate', 1.0)*100:5.1f}%{sc_tag} | {res['seconds']:.1f}s",
                     flush=True,
                 )
             mean_acc = sum(r["acc"] for r in task_results) / max(1, len(task_results))
@@ -3008,7 +3142,8 @@ def main(argv: Optional[list[str]] = None) -> dict[str, Any]:
             print(
                 f"  {task:12s} | n={res['n']:4d} | acc={res['acc']*100:5.2f}% | "
                 f"acc_given_extracted={res['acc_given_extracted']*100:5.2f}% | "
-                f"extract={res['extract_rate']*100:5.1f}%{sc_tag} | {res['seconds']:.1f}s",
+                f"extract={res['extract_rate']*100:5.1f}% | "
+                f"closed_think={res.get('closed_think_rate', 1.0)*100:5.1f}%{sc_tag} | {res['seconds']:.1f}s",
                 flush=True,
             )
         mean_acc = sum(r["acc"] for r in task_results) / max(1, len(task_results))

@@ -14,7 +14,7 @@ Non-floating buffers (e.g. Engram `canon_table` int64) are preserved from the fi
 checkpoint after checking shape/value consistency. Checkpoint metadata (`config`,
 `param_counts`, etc.) is preserved and annotated with `merge_meta`.
 
-Safe-merge guards (docs/NICHE_RESEARCH_SWARM_3RUNS.md bug #12, arXiv:2612.30467):
+Safe-merge guards (exclusive-fact retention):
   - Engram tables can be exempted from averaging or given their own interpolation
     factor (`--keep-engram-from base|ft|N`, `--engram-alpha A`) so blind weight
     averaging cannot silently corrupt sparse Engram rows.
@@ -63,6 +63,21 @@ def normalize_weights(weights: Sequence[float], n: int) -> list[float]:
 def is_engram_key(key: str) -> bool:
     """True for Engram-owned state-dict keys (tables, PL sites, core gate)."""
     return "engram" in key.lower()
+
+
+def is_engram_ple_gate_key(key: str) -> bool:
+    """True for EngramPLESite GATE params (gate_proj.weight/bias) only.
+
+    Among Engram modules, only EngramPLESite owns a `gate_proj` (the vector gate
+    that scales the injected engram residual); EngramTable/EngramTableV4 own the
+    embedding tables and EngramGate owns k/v projections. The attention
+    `gate_proj`/`qkv_gate_proj` keys never contain "engram", so they are excluded
+    by the is_engram_key guard. This lets --engram-ple-alpha interpolate the PLE
+    gate independently of the engram tables.
+    """
+    return is_engram_key(key) and (
+        key.endswith(".gate_proj.weight") or key.endswith(".gate_proj.bias")
+    )
 
 
 class RetentionGateError(ValueError):
@@ -478,6 +493,7 @@ def merge_checkpoints(
     alpha: Optional[float] = None,
     min_engram_retention: float = 0.80,
     engram_alpha: Optional[float] = None,
+    engram_ple_alpha: Optional[float] = None,
     keep_engram_from: Optional[str | int] = None,
     retention_chunk_rows: int = 4096,
 ) -> dict[str, Any]:
@@ -486,9 +502,16 @@ def merge_checkpoints(
     Engram safety controls:
       - `engram_alpha`: WiSE-FT only; Engram keys interpolate with this alpha
         instead of `alpha` (e.g. 1.0 keeps the fine-tuned Engram tables verbatim).
+      - `engram_ple_alpha`: WiSE-FT only; EngramPLESite GATE params
+        (gate_proj.weight/bias) interpolate with this alpha instead of
+        `engram_alpha`, decoupling the PLE gate from the engram tables. When
+        unset, PLE gate keys follow `engram_alpha` (backwards-compatible).
+        Combinable with `engram_alpha`; mutually exclusive with
+        `keep_engram_from`.
       - `keep_engram_from`: 'base' | 'ft' | index; Engram keys (float params AND
         non-float buffers) are copied verbatim from that source, exempting them
-        from averaging entirely. Mutually exclusive with `engram_alpha`.
+        from averaging entirely. Mutually exclusive with `engram_alpha` and
+        `engram_ple_alpha`.
       - `min_engram_retention`: after merging, `engram_exclusive_retention` probes
         the fraction of source-exclusive Engram rows the merged checkpoint
         retains; below this gate (default 0.80; 0.0 disables) a
@@ -523,6 +546,8 @@ def merge_checkpoints(
         )
     if engram_alpha is not None and keep_engram_from is not None:
         raise ValueError("engram_alpha and keep_engram_from are mutually exclusive")
+    if engram_ple_alpha is not None and keep_engram_from is not None:
+        raise ValueError("engram_ple_alpha and keep_engram_from are mutually exclusive")
     if engram_alpha is not None:
         if mode != "wise_ft":
             raise ValueError("engram_alpha requires WiSE-FT mode (exactly 2 checkpoints + alpha)")
@@ -538,8 +563,26 @@ def merge_checkpoints(
         engram_w = None
         keep_idx = None
 
+    # PLE gate alpha: decouples EngramPLESite gate_proj params from the tables.
+    ple_w: Optional[list[float]] = None
+    if engram_ple_alpha is not None:
+        if mode != "wise_ft":
+            raise ValueError(
+                "engram_ple_alpha requires WiSE-FT mode (exactly 2 checkpoints + alpha)"
+            )
+        pa = float(engram_ple_alpha)
+        if not math.isfinite(pa) or not (0.0 <= pa <= 1.0):
+            raise ValueError(f"engram_ple_alpha must be finite and in [0, 1], got {pa}")
+        ple_w = [1.0 - pa, pa]
+
     def key_weight_fn(key: str) -> Optional[Sequence[float]]:
-        if engram_w is not None and is_engram_key(key):
+        if not is_engram_key(key):
+            return None
+        # PLE gate params get their own alpha when set (decoupled from tables);
+        # otherwise they follow engram_w like every other Engram key.
+        if ple_w is not None and is_engram_ple_gate_key(key):
+            return ple_w
+        if engram_w is not None:
             return engram_w
         return None
 
@@ -665,6 +708,7 @@ def merge_checkpoints(
         "weights": norm_w,
         "alpha": float(alpha) if alpha is not None else None,
         "engram_alpha": float(engram_alpha) if engram_alpha is not None else None,
+        "engram_ple_alpha": float(engram_ple_alpha) if engram_ple_alpha is not None else None,
         "keep_engram_from": (keep_idx if keep_engram_from is not None else None),
         "min_engram_retention": float(min_engram_retention),
         "engram_retention": retention_probe,
@@ -957,6 +1001,15 @@ def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
         "with --keep-engram-from.",
     )
     p.add_argument(
+        "--engram-ple-alpha",
+        type=float,
+        default=None,
+        help="WiSE-FT only: interpolation factor for EngramPLESite GATE params "
+        "(gate_proj.weight/bias) instead of --engram-alpha, decoupling the PLE gate "
+        "from the engram tables. When unset, PLE gate keys follow --engram-alpha. "
+        "Combinable with --engram-alpha; mutually exclusive with --keep-engram-from.",
+    )
+    p.add_argument(
         "--keep-engram-from",
         type=str,
         default=None,
@@ -1101,6 +1154,7 @@ def main(argv: Optional[list[str]] = None) -> int:
                 min_engram_retention=args.min_engram_retention,
                 retention_chunk_rows=args.retention_chunk_rows,
                 engram_alpha=args.engram_alpha,
+                engram_ple_alpha=args.engram_ple_alpha,
                 keep_engram_from=args.keep_engram_from,
             )
         elif args.ckpts:
@@ -1112,6 +1166,7 @@ def main(argv: Optional[list[str]] = None) -> int:
                 min_engram_retention=args.min_engram_retention,
                 retention_chunk_rows=args.retention_chunk_rows,
                 engram_alpha=args.engram_alpha,
+                engram_ple_alpha=args.engram_ple_alpha,
                 keep_engram_from=args.keep_engram_from,
             )
         else:
