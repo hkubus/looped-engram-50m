@@ -58,13 +58,23 @@ from config import (
 )
 from jax_pretrain import checkpoint as ckpt
 from jax_pretrain.data import (
+    OfflineTopKKDShardStream,
     PrefetchingDataLoader,
     StreamingShardStream,
     SyntheticTokenStream,
 )
 from jax_pretrain.engram_cpu import EngramCPUHasher, load_or_build_canon_table
-from jax_pretrain.losses import compute_multi_exit_loss
-from jax_pretrain.model import count_parameters, init_params, project_quad_c_det
+from jax_pretrain.losses import (
+    compute_multi_exit_loss,
+    default_ce_t_chunk,
+    stochastic_aux_exit,
+)
+from jax_pretrain.model import (
+    count_parameters,
+    init_params,
+    project_quad_c_det,
+    resolve_remat_policy,
+)
 from jax_pretrain.optim import (
     build_optimizer,
     get_decay_start_step,
@@ -72,7 +82,17 @@ from jax_pretrain.optim import (
     make_lr_schedule,
 )
 
-_BATCH_FIELDS = ("input_ids", "target_ids", "engram_indices", "engram_signs", "engram_c0")
+_BATCH_FIELDS = (
+    "input_ids",
+    "target_ids",
+    "engram_indices",
+    "engram_signs",
+    "engram_c0",
+    "kd_topk_idx",
+    "kd_topk_logits",
+    "kd_kl_mask",
+    "kd_teacher_logZ",
+)
 
 
 # ---------------------------------------------------------------------------
@@ -224,6 +244,15 @@ def _make_train_step(
     sharding: _Sharding,
     opt_sharding_tree: Any,
     use_splash_attn: bool = False,
+    remat_policy: Optional[str] = None,
+    ce_t_chunk: Optional[int] = None,
+    ce_backend: str = "auto",
+    splash_pad_head_dim: bool = True,
+    kd_temperature: float = 1.0,
+    kd_alpha: float = 0.7,
+    kd_tail_bucket: bool = True,
+    kd_kl_mode: str = "forward",
+    kd_skew_alpha: float = 0.5,
 ) -> Any:
     """Build the JIT-compiled train step.
 
@@ -233,8 +262,14 @@ def _make_train_step(
     ``jax.lax.scan``; each microbatch gets a fresh split of ``rng_key`` so Engram
     dropout masks differ across microbatches.
     """
+    eff_remat_policy = resolve_remat_policy(remat_core=remat_core, remat_policy=remat_policy)
+    eff_t_chunk = ce_t_chunk if (ce_t_chunk is not None and int(ce_t_chunk) > 0) else None
+    is_stoch = str(deep_supervision) == "stochastic"
 
     def loss_fn(params: dict[str, jax.Array], mb: dict[str, jax.Array], key: jax.Array):
+        aux_ex = mb.get("aux_exit") if is_stoch else None
+        if is_stoch and aux_ex is None:
+            aux_ex = jnp.int32(-1)
         total_loss, aux = compute_multi_exit_loss(
             params,
             cfg,
@@ -248,9 +283,23 @@ def _make_train_step(
             num_loops=num_loops,
             compute_dtype=compute_dtype,
             remat_core=remat_core,
+            remat_policy=eff_remat_policy,
             deep_supervision=deep_supervision,
+            aux_exit=aux_ex,
             chunk_size=ce_chunk_size,
+            t_chunk=eff_t_chunk,
+            ce_backend=ce_backend,
             use_splash_attn=use_splash_attn,
+            splash_pad_head_dim=splash_pad_head_dim,
+            kd_topk_idx=mb.get("kd_topk_idx"),
+            kd_topk_logits=mb.get("kd_topk_logits"),
+            kd_kl_mask=mb.get("kd_kl_mask"),
+            kd_teacher_logZ=mb.get("kd_teacher_logZ"),
+            kd_temperature=kd_temperature,
+            kd_alpha=kd_alpha,
+            kd_tail_bucket=kd_tail_bucket,
+            kd_kl_mode=kd_kl_mode,
+            kd_skew_alpha=kd_skew_alpha,
         )
         return total_loss, aux
 
@@ -294,7 +343,10 @@ def _make_train_step(
             )
             return new_params, new_opt_state, rng_key, metrics
 
-        batch_sharding = sharding.data
+        # In stochastic mode mb may include a replicated 0D "aux_exit" scalar alongside
+        # data-sharded batch tensors, so leave batch in_sharding unspecified and let each
+        # device_put array carry its exact NamedSharding.
+        batch_sharding = None if is_stoch else sharding.data
     else:
         inv_grad_accum = 1.0 / float(grad_accum)
 
@@ -324,7 +376,7 @@ def _make_train_step(
             )
             return new_params, new_opt_state, rng_key, metrics
 
-        batch_sharding = sharding.micro
+        batch_sharding = None if is_stoch else sharding.micro
 
     return jax.jit(
         step_impl,
@@ -352,8 +404,12 @@ def _make_eval_step(
     num_loops: Optional[int],
     sharding: _Sharding,
     use_splash_attn: bool = False,
+    ce_t_chunk: Optional[int] = None,
+    ce_backend: str = "auto",
+    splash_pad_head_dim: bool = True,
 ) -> Any:
     """JIT-compiled validation step (final exit only, no dropout, no remat)."""
+    eff_t_chunk = ce_t_chunk if (ce_t_chunk is not None and int(ce_t_chunk) > 0) else None
 
     def eval_impl(params, mb):
         loss, _aux = compute_multi_exit_loss(
@@ -369,9 +425,13 @@ def _make_eval_step(
             num_loops=num_loops,
             compute_dtype=compute_dtype,
             remat_core=False,
+            remat_policy="none",
             deep_supervision="final_only",
             chunk_size=ce_chunk_size,
+            t_chunk=eff_t_chunk,
+            ce_backend=ce_backend,
             use_splash_attn=use_splash_attn,
+            splash_pad_head_dim=splash_pad_head_dim,
         )
         return loss
 
@@ -382,39 +442,140 @@ def _make_eval_step(
     )
 
 
+@jax.jit
+def _update_nan_counters_device(
+    consecutive_nan: jax.Array,
+    skipped_nan: jax.Array,
+    finite: jax.Array,
+) -> tuple[jax.Array, jax.Array]:
+    """Device-side consecutive/total NaN step counter (zero host sync per step)."""
+    is_fin = jnp.asarray(finite, dtype=jnp.bool_)
+    new_consec = jnp.where(is_fin, jnp.int32(0), consecutive_nan + jnp.int32(1))
+    new_skipped = skipped_nan + jnp.where(is_fin, jnp.int32(0), jnp.int32(1))
+    return new_consec, new_skipped
+
+
+def _compute_wall_clock_deadlines(
+    t_wall0: float,
+    max_wall_mins: float,
+    shutdown_budget_mins: float,
+) -> tuple[Optional[float], Optional[float]]:
+    """Compute ``(train_deadline, hard_deadline)`` monotonic timestamps in seconds.
+
+    Subtracts ``shutdown_budget_mins`` cleanly from ``max_wall_mins`` so final
+    checkpoint save, ``.pt`` export, and upload drain finish BEFORE
+    ``t_wall0 + max_wall_mins * 60`` (never exceeding Kaggle's 540-minute limit).
+    """
+    max_m = float(max_wall_mins)
+    if max_m <= 0.0:
+        return None, None
+    hard_s = max_m * 60.0
+    shut_s = max(0.0, float(shutdown_budget_mins) * 60.0)
+    train_s = max(0.0, hard_s - shut_s)
+    return t_wall0 + train_s, t_wall0 + hard_s
+
+
 # ---------------------------------------------------------------------------
 # Telemetry helpers
 # ---------------------------------------------------------------------------
 
 
 def _estimate_flops_per_token(
-    cfg: ModelConfig, params: dict[str, jax.Array], num_loops: Optional[int], deep_supervision: str
+    cfg: ModelConfig,
+    params: Optional[dict[str, jax.Array]] = None,
+    num_loops: Optional[int] = None,
+    deep_supervision: str = "full",
+    seq_len: Optional[int] = None,
 ) -> float:
-    """Approximate matmul FLOPs per token (fwd+bwd) for the MFU denominator.
+    """Exact fwd+bwd FLOPs/token matching ``bench_g4_turbo._estimate_looped_flops_per_token``.
 
-    Core-loop weights are reused ``R`` times per token, so they are counted ``R``
-    times; Engram table rows are gathers (not matmuls) and excluded; the tied
-    vocabulary projection is counted once per supervised exit.
+    Counts effective transformer layers (prelude + R*core + coda*n_coda_runs),
+    attention ``6 * eff_layers * d * seq_len``, gated attention, prelude/Engram v4
+    PLE gates, and tied vocabulary + Quad-RBF head projections across supervised
+    exits (``1.4768 GFLOP/tok`` on ``looped_engram_50m_v4`` with ``ds=full``,
+    ``seq_len=2048``).
     """
-    counts = count_parameters(params)
-    p_table = counts["engram_table_params"]
-    p_core = sum(int(p.size) for k, p in params.items() if k.startswith("core."))
-    p_other = counts["total_params"] - p_table - p_core
-    R = int(num_loops) if num_loops else int(cfg.default_num_loops)
-    n_exits = R if deep_supervision == "full" else 1
-    flops = 6.0 * float(p_other + p_core * R)
-    flops += 6.0 * float(cfg.vocab_size) * float(cfg.d_emb) * float(n_exits)
-    return flops
+    del params  # analytical formula depends on cfg + seq_len + num_loops + deep_supervision
+    d = int(cfg.dim)
+    d_kv = int(cfg.n_kv_heads) * int(cfg.head_dim)
+    gated_attn_params = (d * int(cfg.n_heads)) if bool(getattr(cfg, "use_gated_attn", False)) else 0
+    attn_linear_params = 2 * d * d + 2 * d * d_kv + gated_attn_params
+    ffn_linear_params = 3 * d * int(cfg.d_ff)
+    layer_linear_params = attn_linear_params + ffn_linear_params
+    use_quad = bool(getattr(cfg, "use_quad_rbf_head", False))
+    head_mult = 2.0 if use_quad else 1.0
+    T = int(seq_len) if (seq_len is not None and int(seq_len) > 0) else int(getattr(cfg, "max_seq_len", 2048))
+
+    if not cfg.is_looped:
+        eff_layers = float(cfg.n_layers)
+        n_supervised_exits = 1.0
+        gate_params_eff = 0.0
+    else:
+        R = int(num_loops) if (num_loops is not None and int(num_loops) > 0) else int(cfg.default_num_loops)
+        r_min_sup = max(0, int(getattr(cfg, "r_min_sup", 0)))
+        if deep_supervision == "final_only":
+            n_supervised_exits = 1.0
+        elif deep_supervision == "stochastic":
+            n_aux_choices = max(0, R - 1 - r_min_sup)
+            n_supervised_exits = 1.25 if n_aux_choices > 0 else 1.0
+        elif deep_supervision == "full":
+            n_supervised_exits = float(max(1, R - r_min_sup))
+        else:
+            raise ValueError(f"Unknown deep_supervision mode: {deep_supervision!r}")
+
+        coda_free = bool(getattr(cfg, "coda_free_intermediate_exits", False))
+        n_coda_runs = 1.0 if coda_free else n_supervised_exits
+        eff_layers = (
+            float(cfg.n_prelude_layers)
+            + float(cfg.n_core_layers) * float(R)
+            + float(cfg.n_coda_layers) * n_coda_runs
+        )
+
+        prelude_gate_params = (
+            0.0
+            if getattr(cfg, "step_cond_type", "learned") == "conformal_g2"
+            else float(R * (2 * d * d))
+        )
+        engram_gate_params = 0.0
+        if bool(getattr(cfg, "use_engram", False)):
+            if int(getattr(cfg, "engram_version", 2)) == 4:
+                n_ple_out = 1.0 + (1.0 if cfg.engram_in_core else 0.0) + 1.0
+                n_ple_gates = (
+                    1.0
+                    + (float(R) if cfg.engram_in_core else 0.0)
+                    + n_supervised_exits
+                )
+                engram_gate_params = n_ple_out * (int(cfg.engram_dim) * d) + n_ple_gates * (d * d)
+            else:
+                engram_gate_params = float(1 + R) * (2.0 * int(cfg.engram_dim) * d)
+        gate_params_eff = prelude_gate_params + engram_gate_params
+
+    head_params_eff = float(cfg.d_emb) * float(d) + n_supervised_exits * head_mult * (
+        float(d) * float(cfg.d_emb) + float(cfg.vocab_size) * float(cfg.d_emb)
+    )
+    active_params = eff_layers * float(layer_linear_params) + gate_params_eff + head_params_eff
+    attn_flops = 6.0 * eff_layers * float(d) * float(T)
+    return 6.0 * active_params + attn_flops
 
 
-def _detect_peak_tflops_per_chip(dtype_name: str) -> Optional[float]:
-    """Peak dense TFLOPS per chip for MFU, only when known (TPU v5e BF16)."""
-    try:
-        kind = str(getattr(jax.devices()[0], "device_kind", "") or "")
-    except Exception:
-        return None
-    if "v5e" in kind and dtype_name == "bf16":
-        return 197e12  # TPU v5e dense BF16 per chip (~1576 TFLOPS per v5e-8)
+def _detect_peak_tflops_per_chip(
+    dtype_name: str,
+    device_kind: Optional[str] = None,
+) -> Optional[float]:
+    """Peak dense FLOPS/s per chip for MFU (recognizes TPU v5 lite/v5e and TPU v6e)."""
+    if device_kind is None:
+        try:
+            kind = str(getattr(jax.devices()[0], "device_kind", "") or "")
+        except Exception:
+            return None
+    else:
+        kind = str(device_kind)
+    kind_l = kind.lower()
+    if dtype_name == "bf16":
+        if "v6e" in kind_l or "trillium" in kind_l:
+            return 918e12  # TPU v6e (Trillium) dense BF16 per chip
+        if "v5e" in kind_l or "v5 lite" in kind_l or "v5_lite" in kind_l:
+            return 197e12  # TPU v5e / "TPU v5 lite" dense BF16 per chip
     return None
 
 
@@ -618,8 +779,36 @@ def build_parser() -> argparse.ArgumentParser:
     # model compute
     p.add_argument("--dtype", default="bf16", choices=["bf16", "fp32"], help="Matmul/activation compute dtype (master weights stay FP32)")
     p.add_argument("--remat-core", action=argparse.BooleanOptionalAction, default=True)
+    p.add_argument(
+        "--remat-policy",
+        default="dots_saveable",
+        choices=["full", "dots_saveable", "none"],
+        help="Core/exit activation checkpointing policy: 'dots_saveable' saves linear dots "
+        "via dots_with_no_batch_dims_saveable while recomputing attention & elementwise ops; "
+        "'full' recomputes all ops; 'none' disables remat (overridden by --no-remat-core).",
+    )
     p.add_argument("--ce-chunk-size", type=int, default=1024)
-    p.add_argument("--deep-supervision", default="full", choices=["full", "final_only"])
+    p.add_argument(
+        "--ce-t-chunk",
+        type=int,
+        default=0,
+        help="Sequence-axis t_chunk for Concat-K CE (0 = auto: 256 on v5e, 512 on v6e, "
+        "else ce_chunk_size // batch_size).",
+    )
+    p.add_argument(
+        "--ce-backend",
+        default="auto",
+        choices=["auto", "concat_k", "pallas"],
+        help="Quad-RBF CE backend ('auto' selects Pallas vocab-outer on TPU and Stacked Concat-K on CPU/GPU).",
+    )
+    p.add_argument("--deep-supervision", default="full", choices=["full", "stochastic", "final_only"])
+    # offline Top-K KD scaffolding
+    p.add_argument("--kd-shards", default="", help="Optional path/dir/glob of offline Top-K KD .zst shards")
+    p.add_argument("--kd-alpha", type=float, default=0.7)
+    p.add_argument("--kd-temperature", type=float, default=1.0)
+    p.add_argument("--kd-kl-mode", default="forward", choices=["forward", "skew", "reverse", "jsd"])
+    p.add_argument("--kd-skew-alpha", type=float, default=0.5)
+    p.add_argument("--kd-tail-bucket", action=argparse.BooleanOptionalAction, default=True)
     p.add_argument("--num-loops", type=int, default=0, help="0 => cfg.default_num_loops")
     p.add_argument(
         "--loop-curriculum",
@@ -669,17 +858,24 @@ def build_parser() -> argparse.ArgumentParser:
         "XLA reference path that materializes [B, H, T, T] scores. Default: on for TPU "
         "backends, off elsewhere (--no-use-splash-attn force-disables).",
     )
+    p.add_argument(
+        "--splash-pad-head-dim",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Zero-pad head_dim up to a multiple of 128 lanes in SplashAttention "
+        "(default True for Mosaic TPU safety; --no-splash-pad-head-dim tests unpadded head_dim=64).",
+    )
     # logging / eval / checkpointing
     p.add_argument("--log-every", type=int, default=10)
     p.add_argument("--eval-every", type=int, default=200, help="0 disables validation")
     p.add_argument("--eval-batches", type=int, default=8)
     p.add_argument("--ckpt-every", type=int, default=500, help="0 disables periodic checkpoints")
-    p.add_argument("--max-wall-mins", type=float, default=510, help="Kaggle wall-clock cutoff in minutes (0 disables)")
+    p.add_argument("--max-wall-mins", type=float, default=510, help="Total Kaggle wall-clock budget in minutes including shutdown margin (0 disables)")
     p.add_argument(
         "--shutdown-budget-mins",
         type=float,
         default=20.0,
-        help="Max minutes reserved after max-wall-mins for final save, .pt export, and upload drain",
+        help="Minutes subtracted from max-wall-mins and reserved for final save, .pt export, and upload drain",
     )
     p.add_argument(
         "--session-start-monotonic",
@@ -931,11 +1127,19 @@ def main(argv: Optional[list[str]] = None) -> int:
         )
 
     want_eval = args.eval_every > 0 and args.eval_batches > 0
-    if args.synthetic:
+    kd_shards_spec = str(getattr(args, "kd_shards", "") or "").strip()
+    if kd_shards_spec:
+        stream = OfflineTopKKDShardStream(
+            kd_shards_spec,
+            batch_size=args.batch_size,
+            seq_len=args.seq_len,
+            seed=args.seed,
+        )
+    elif args.synthetic:
         stream = SyntheticTokenStream(cfg.vocab_size, args.seq_len, args.batch_size, seed=args.seed)
     else:
         if not args.data_path:
-            raise SystemExit("--data-path is required unless --synthetic is set")
+            raise SystemExit("--data-path is required unless --synthetic or --kd-shards is set")
         stream = StreamingShardStream(
             args.data_path,
             args.seq_len,
@@ -947,6 +1151,15 @@ def main(argv: Optional[list[str]] = None) -> int:
         )
     if saved_data_state is not None:
         stream.load_state_dict(saved_data_state)
+
+    eff_remat_policy = "none" if (not args.remat_core) else resolve_remat_policy(
+        remat_core=args.remat_core, remat_policy=args.remat_policy
+    )
+    eff_ce_t_chunk = (
+        int(args.ce_t_chunk)
+        if int(getattr(args, "ce_t_chunk", 0) or 0) > 0
+        else default_ce_t_chunk(args.seq_len)
+    )
 
     loader = None
     uploader = None
@@ -960,8 +1173,15 @@ def main(argv: Optional[list[str]] = None) -> int:
 
     step = start_step
     stop_reason = "completed"
+    train_deadline, hard_deadline = _compute_wall_clock_deadlines(
+        t_wall0, args.max_wall_mins, args.shutdown_budget_mins
+    )
     try:
+        # Build sharding BEFORE PrefetchingDataLoader so the background H2D thread
+        # double-buffers sharded JAX arrays asynchronously onto devices.
         _t_phase = time.monotonic()
+        sharding = _Sharding(params, args.shard_engram)
+        loader_sharding = sharding.data if args.grad_accum == 1 else sharding.micro
         loader = PrefetchingDataLoader(
             stream,
             cfg=cfg,
@@ -971,6 +1191,8 @@ def main(argv: Optional[list[str]] = None) -> int:
             # stalled the TPU on host hashing every step); floor at 16 batches.
             prefetch_batches=max(int(args.prefetch_batches), 16, int(args.grad_accum) * 2),
             num_workers=args.num_workers,
+            device_sharding=loader_sharding,
+            grad_accum=args.grad_accum,
         )
         _log_phase("data loader init", _t_phase, t_wall0)
 
@@ -1010,9 +1232,8 @@ def main(argv: Optional[list[str]] = None) -> int:
             opt_state = tx.init(params)
         _log_phase("optimizer init", _t_phase, t_wall0)
 
-        # --- sharding -----------------------------------------------------------
+        # --- sharding placement -------------------------------------------------
         _t_phase = time.monotonic()
-        sharding = _Sharding(params, args.shard_engram)
         if sharding.sharded_param_names:
             print(
                 f"[train_tpu] --shard-engram: row-sharding {sharding.sharded_param_names} "
@@ -1048,12 +1269,21 @@ def main(argv: Optional[list[str]] = None) -> int:
                 grad_accum=args.grad_accum,
                 compute_dtype=compute_dtype,
                 remat_core=args.remat_core,
+                remat_policy=eff_remat_policy,
                 deep_supervision=args.deep_supervision,
                 ce_chunk_size=args.ce_chunk_size,
+                ce_t_chunk=eff_ce_t_chunk or None,
+                ce_backend=args.ce_backend,
                 num_loops=r,
                 sharding=sharding,
                 opt_sharding_tree=opt_sharding_tree,
                 use_splash_attn=use_splash_attn,
+                splash_pad_head_dim=bool(args.splash_pad_head_dim),
+                kd_temperature=float(args.kd_temperature),
+                kd_alpha=float(args.kd_alpha),
+                kd_tail_bucket=bool(args.kd_tail_bucket),
+                kd_kl_mode=str(args.kd_kl_mode),
+                kd_skew_alpha=float(args.kd_skew_alpha),
             )
             for r in r_values
         }
@@ -1063,9 +1293,12 @@ def main(argv: Optional[list[str]] = None) -> int:
                     cfg,
                     compute_dtype=compute_dtype,
                     ce_chunk_size=args.ce_chunk_size,
+                    ce_t_chunk=eff_ce_t_chunk or None,
+                    ce_backend=args.ce_backend,
                     num_loops=r,
                     sharding=sharding,
                     use_splash_attn=use_splash_attn,
+                    splash_pad_head_dim=bool(args.splash_pad_head_dim),
                 )
                 for r in r_values
             }
@@ -1103,23 +1336,29 @@ def main(argv: Optional[list[str]] = None) -> int:
                 )
 
         # --- batch fetch ----------------------------------------------------------
-        def fetch_step_batch() -> dict[str, jax.Array]:
-            if args.grad_accum == 1:
-                b = loader.next_batch()
-                fields = {
-                    f: np.asarray(getattr(b, f))
-                    for f in _BATCH_FIELDS
-                    if getattr(b, f) is not None
-                }
-                return {k: jax.device_put(v, sharding.data) for k, v in fields.items()}
-            batches = [loader.next_batch() for _ in range(args.grad_accum)]
-            fields = {}
+        # PrefetchingDataLoader already stacks grad_accum groups and asynchronously
+        # device_puts sharded JAX arrays onto devices in its 2-slot double buffer.
+        def fetch_step_batch(step_1based: int, active_r: Optional[int]) -> dict[str, jax.Array]:
+            b = loader.next_batch()
+            fields: dict[str, jax.Array] = {}
             for f in _BATCH_FIELDS:
-                vals = [getattr(b, f) for b in batches]
-                if vals[0] is None:
-                    continue
-                fields[f] = np.stack([np.asarray(v) for v in vals], axis=0)
-            return {k: jax.device_put(v, sharding.micro) for k, v in fields.items()}
+                val = getattr(b, f, None)
+                if val is not None:
+                    fields[f] = val
+            if args.deep_supervision == "stochastic" and cfg.is_looped:
+                eff_r = int(active_r) if active_r is not None else int(cfg.default_num_loops)
+                r_min = max(0, int(getattr(cfg, "r_min_sup", 0)))
+                base_micro = (step_1based - 1) * args.grad_accum
+                if args.grad_accum == 1:
+                    aux_val = stochastic_aux_exit(base_micro, eff_r, r_min)
+                    fields["aux_exit"] = jax.device_put(jnp.int32(aux_val), sharding.replicated)
+                else:
+                    aux_vals = np.array(
+                        [stochastic_aux_exit(base_micro + m, eff_r, r_min) for m in range(args.grad_accum)],
+                        dtype=np.int32,
+                    )
+                    fields["aux_exit"] = jax.device_put(aux_vals, sharding.replicated)
+            return fields
 
         # --- checkpointing helpers ------------------------------------------------
         uploader = ckpt.AsyncCheckpointUploader(upload_timeout=args.backup_timeout) if args.backup_url else None
@@ -1323,9 +1562,12 @@ def main(argv: Optional[list[str]] = None) -> int:
         # never mix old and new attempt records; append only when resuming.
         metrics_mode = "a" if ckpt_path is not None else "w"
         metrics_file = open(out_dir / "metrics.jsonl", metrics_mode, buffering=1)
-        # Per-phase FLOPs estimate (MFU depends on the active loop count).
+        # Per-phase FLOPs estimate (MFU depends on the active loop count and seq_len).
         flops_per_token = {
-            r: _estimate_flops_per_token(cfg, params, r, args.deep_supervision) for r in r_values
+            r: _estimate_flops_per_token(
+                cfg, params, r, args.deep_supervision, seq_len=args.seq_len
+            )
+            for r in r_values
         }
         peak_tflops = (
             args.peak_tflops_per_chip
@@ -1393,10 +1635,18 @@ def main(argv: Optional[list[str]] = None) -> int:
         signal.signal(signal.SIGINT, _signal_handler)
         signal.signal(signal.SIGTERM, _signal_handler)
 
+        # --- wall-clock budget (subtract shutdown_budget_mins cleanly) --------------
+        train_deadline, hard_deadline = _compute_wall_clock_deadlines(
+            t_wall0, args.max_wall_mins, args.shutdown_budget_mins
+        )
+
         # --- training loop -----------------------------------------------------------
         saved_stable_end = start_step >= decay_start
+        consecutive_nan_dev = jax.device_put(jnp.int32(0), sharding.replicated)
+        skipped_nan_dev = jax.device_put(jnp.int32(0), sharding.replicated)
         consecutive_nan_steps = 0
         skipped_nan_steps = 0
+        last_synced_skipped = 0
         first_step_done = False
         # Active loop count for the upcoming 1-based step (curriculum-aware).
         cur_r: Optional[int] = (
@@ -1412,15 +1662,17 @@ def main(argv: Optional[list[str]] = None) -> int:
         mb_data_state: Any = trained_data_state
         buffered_next: Optional[tuple[dict[str, jax.Array], Any]] = None
         if step < total_steps:
-            mb = fetch_step_batch()
+            mb = fetch_step_batch(step + 1, cur_r)
             mb_data_state = _data_state()
+
+        t_window_start = time.perf_counter()
+        steps_in_window = 0
 
         while step < total_steps:
             if stop_flag["requested"]:
                 stop_reason = "signal"
                 break
-            elapsed_mins = (time.monotonic() - t_wall0) / 60.0
-            if args.max_wall_mins > 0 and elapsed_mins >= args.max_wall_mins:
+            if train_deadline is not None and time.monotonic() >= train_deadline:
                 stop_reason = "wall"
                 break
 
@@ -1435,8 +1687,6 @@ def main(argv: Optional[list[str]] = None) -> int:
                     # Evict the retired phase's XLA executables BEFORE the new
                     # phase compiles: the r=2 and r=4 executables must not stay
                     # simultaneously resident in HBM (16 GiB/chip on TPU v5e).
-                    # Dropping the dict entries + the local reference lets the
-                    # executable buffers be freed by gc before the next compile.
                     train_steps.pop(cur_r, None)
                     eval_steps.pop(cur_r, None)
                     train_step = None
@@ -1444,10 +1694,9 @@ def main(argv: Optional[list[str]] = None) -> int:
                     cur_r = new_r
             train_step = train_steps[cur_r]
 
-            t0 = time.perf_counter()
             if not first_step_done:
-                # First call triggers XLA compilation — log before/after with host RSS
-                # so a silent OOM/SIGKILL during compile is diagnosable from the log.
+                t_window_start = time.perf_counter()
+                steps_in_window = 0
                 print(
                     f"[phase] xla compile start (step {step + 1}) host_rss="
                     f"{(_host_rss_bytes() or 0) / 2**30:.2f}GiB",
@@ -1455,25 +1704,84 @@ def main(argv: Optional[list[str]] = None) -> int:
                 )
                 _t_compile = time.monotonic()
             params, opt_state, rng_key, metrics = train_step(params, opt_state, rng_key, mb)
+            # Track consecutive & total non-finite steps on-device (ZERO host sync).
+            consecutive_nan_dev, skipped_nan_dev = _update_nan_counters_device(
+                consecutive_nan_dev, skipped_nan_dev, metrics["finite"]
+            )
             if not first_step_done:
                 first_step_done = True
                 _log_phase("xla compile + step 1", _t_compile, t_wall0)
-            # Overlap the host-side fetch+hash+H2D of the NEXT micro-batch with the
-            # in-flight device step into a separate buffer so mb is never overwritten
-            # before checking finite, and trained_data_state stays aligned to step.
-            if step + 1 < total_steps and buffered_next is None:
-                next_mb = fetch_step_batch()
+
+            next_step = step + 1
+            next_r = (
+                loop_curriculum_num_loops(lc_spec, next_step + 1)
+                if lc_spec is not None
+                else num_loops
+            )
+            # Overlap the host-side fetch of the NEXT micro-batch with the in-flight
+            # device step into buffered_next so mb is never overwritten before a
+            # sync-boundary NaN check, and trained_data_state stays aligned to step.
+            if next_step < total_steps and buffered_next is None:
+                next_mb = fetch_step_batch(next_step + 1, next_r)
                 buffered_next = (next_mb, _data_state())
-            # Single host sync + boolean transfer; avoids 4 transfers on non-log steps.
-            finite = bool(metrics["finite"])
-            dt = time.perf_counter() - t0
+
+            # Gate host sync of metrics["finite"] to log_every (and eval/ckpt/final/
+            # stable-end boundaries) so intermediate steps run fully asynchronously.
+            is_log_step = args.log_every > 0 and (
+                next_step % args.log_every == 0
+                or next_step == total_steps
+                or next_step == start_step + 1
+            )
+            is_eval_step = bool(eval_steps) and (next_step % args.eval_every == 0)
+            is_ckpt_step = (
+                args.ckpt_every > 0
+                and next_step % args.ckpt_every == 0
+                and next_step < total_steps
+            )
+            is_stable_end_step = (
+                not saved_stable_end
+                and args.lr_schedule == "wsd"
+                and decay_steps > 0
+                and decay_start > 0
+                and next_step == decay_start
+            )
+            sync_cadence = args.log_every if args.log_every > 0 else max(1, int(args.max_nan_steps))
+            should_sync = (
+                is_log_step
+                or is_eval_step
+                or is_ckpt_step
+                or is_stable_end_step
+                or (next_step % sync_cadence == 0)
+                or (next_step == total_steps)
+                or stop_flag["requested"]
+                or (train_deadline is not None and time.monotonic() >= train_deadline)
+            )
+
+            if not should_sync:
+                trained_data_state = mb_data_state
+                if buffered_next is not None:
+                    mb, mb_data_state = buffered_next
+                    buffered_next = None
+                step = next_step
+                tokens_seen += tokens_per_step
+                last_r = cur_r
+                steps_in_window += 1
+                continue
+
+            # Single batched host sync at log / boundary step.
+            finite_h, consec_h, skipped_h = jax.device_get(
+                (metrics["finite"], consecutive_nan_dev, skipped_nan_dev)
+            )
+            finite = bool(finite_h)
+            consecutive_nan_steps = int(consec_h)
+            skipped_nan_steps = int(skipped_h)
+            dt = (time.perf_counter() - t_window_start) / float(max(1, steps_in_window + 1))
 
             if not finite:
-                consecutive_nan_steps += 1
-                skipped_nan_steps += 1
                 loss = float(metrics["loss"])
                 final_loss = float(metrics["final_loss"])
                 grad_norm = float(metrics["grad_norm"])
+                last_synced_skipped = skipped_nan_steps
                 print(
                     f"[train_tpu] WARNING: non-finite loss/grad after step {step} "
                     f"(loss={loss}, final_loss={final_loss}, grad_norm={grad_norm}; "
@@ -1490,23 +1798,29 @@ def main(argv: Optional[list[str]] = None) -> int:
                     )
                     stop_reason = "nan"
                     break
+                t_window_start = time.perf_counter()
+                steps_in_window = 0
                 continue
 
-            consecutive_nan_steps = 0
+            if skipped_nan_steps > last_synced_skipped:
+                delta_skip = skipped_nan_steps - last_synced_skipped
+                print(
+                    f"[train_tpu] WARNING: {delta_skip} non-finite step(s) rolled back "
+                    f"on-device during async window ending at step {next_step} "
+                    f"(total_skipped={skipped_nan_steps}).",
+                    flush=True,
+                )
+                last_synced_skipped = skipped_nan_steps
+
             trained_data_state = mb_data_state
             if buffered_next is not None:
                 mb, mb_data_state = buffered_next
                 buffered_next = None
-            step += 1
+            step = next_step
             tokens_seen += tokens_per_step
             last_r = cur_r
 
-            should_log = args.log_every > 0 and (
-                step % args.log_every == 0
-                or step == total_steps
-                or step == start_step + 1
-            )
-            if should_log:
+            if is_log_step:
                 loss = float(metrics["loss"])
                 final_loss = float(metrics["final_loss"])
                 grad_norm = float(metrics["grad_norm"])
@@ -1521,7 +1835,7 @@ def main(argv: Optional[list[str]] = None) -> int:
                 )
                 log_step(step, tokens_seen, loss, final_loss, grad_norm, dt, lr_mult, last_r)
 
-            if eval_steps and step % args.eval_every == 0:
+            if is_eval_step:
                 val_loss, val_ppl = run_eval(last_r)
                 last_val_ppl = val_ppl
                 if best_val_ppl is None or val_ppl < best_val_ppl:
@@ -1544,13 +1858,7 @@ def main(argv: Optional[list[str]] = None) -> int:
                     + "\n"
                 )
 
-            if (
-                not saved_stable_end
-                and args.lr_schedule == "wsd"
-                and decay_steps > 0
-                and decay_start > 0
-                and step == decay_start
-            ):
+            if is_stable_end_step:
                 saved_stable_end = True
                 save_stable_end(
                     step,
@@ -1560,7 +1868,7 @@ def main(argv: Optional[list[str]] = None) -> int:
                     data_state=trained_data_state,
                 )
 
-            if args.ckpt_every > 0 and step % args.ckpt_every == 0 and step < total_steps:
+            if is_ckpt_step:
                 save_resume_checkpoint(
                     step,
                     tokens_seen,
@@ -1571,11 +1879,11 @@ def main(argv: Optional[list[str]] = None) -> int:
                 )
                 print(f"[train_tpu] periodic checkpoint at step {step} (background writer)", flush=True)
 
+            t_window_start = time.perf_counter()
+            steps_in_window = 0
+
         # --- final save ---------------------------------------------------------
-        shutdown_deadline: Optional[float] = None
-        if args.max_wall_mins > 0:
-            shutdown_budget_s = max(60.0, float(args.shutdown_budget_mins) * 60.0)
-            shutdown_deadline = t_wall0 + float(args.max_wall_mins) * 60.0 + shutdown_budget_s
+        shutdown_deadline: Optional[float] = hard_deadline
 
         if step > start_step or stop_reason != "completed":
             save_resume_checkpoint(
@@ -1617,10 +1925,8 @@ def main(argv: Optional[list[str]] = None) -> int:
         if uploader is not None:
             try:
                 wait_timeout = max(600.0, float(args.backup_timeout) + 60.0)
-                if args.max_wall_mins > 0:
-                    shutdown_budget_s = max(60.0, float(args.shutdown_budget_mins) * 60.0)
-                    deadline = t_wall0 + float(args.max_wall_mins) * 60.0 + shutdown_budget_s
-                    wait_timeout = min(wait_timeout, max(30.0, deadline - time.monotonic()))
+                if hard_deadline is not None:
+                    wait_timeout = min(wait_timeout, max(30.0, hard_deadline - time.monotonic()))
                 ok = uploader.wait_all(timeout=wait_timeout)
                 print(f"[train_tpu] checkpoint uploads finished ok={ok}", flush=True)
             except Exception as exc:

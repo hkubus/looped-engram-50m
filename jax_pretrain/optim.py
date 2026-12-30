@@ -58,6 +58,8 @@ import optax
 
 __all__ = [
     "zeropower_via_newtonschulz5",
+    "zeropower_via_newtonschulz5_batched",
+    "muon_ns5_shape_buckets",
     "partition_param_labels",
     "wsd_lr_multiplier",
     "cosine_lr_multiplier",
@@ -118,6 +120,55 @@ def zeropower_via_newtonschulz5(
     if transposed:
         X = X.T
     return X.astype(G.dtype)
+
+
+def zeropower_via_newtonschulz5_batched(
+    G_batch: jax.Array,
+    steps: int = 5,
+    work_dtype: Optional[Any] = None,
+) -> jax.Array:
+    """Batched 5-step quintic Newton-Schulz via ``jax.vmap`` over axis 0.
+
+    Expects ``G_batch`` of shape ``(N, rows, cols)`` and emits ONE batched XLA
+    ``lax.scan`` for the whole bucket instead of ``N`` separate sequential scans.
+    """
+    if G_batch.ndim != 3:
+        raise ValueError(
+            f"zeropower_via_newtonschulz5_batched expects 3D array (N, R, C), got {G_batch.ndim}D"
+        )
+    return jax.vmap(
+        lambda m: zeropower_via_newtonschulz5(m, steps=steps, work_dtype=work_dtype)
+    )(G_batch)
+
+
+def muon_ns5_shape_buckets(
+    params: dict[str, jax.Array],
+    splits: dict[str, tuple[int, tuple[int, ...]]],
+    member_names: tuple[str, ...],
+) -> dict[tuple[int, int, Any], int]:
+    """Return canonical ``(short, long, dtype) -> matrix_count`` buckets for Muon NS5.
+
+    Tall matrices ``(r > c)`` are canonically transposed to ``(c, r)`` (matching
+    ``zeropower_via_newtonschulz5``'s internal transpose), collapsing standard
+    looped transformers (e.g. ``looped_engram_50m_v4`` / ``100m_v4``) from 70-84
+    separate scans into exactly 3 ``jax.vmap`` shape buckets.
+    """
+    counts: dict[tuple[int, int, Any], int] = {}
+    for k in member_names:
+        p = params[k]
+        spec = splits.get(k)
+        if spec is None:
+            r, c = int(p.shape[0]), int(p.shape[1])
+            key = (min(r, c), max(r, c), p.dtype)
+            counts[key] = counts.get(key, 0) + 1
+        else:
+            axis, sizes = spec
+            for s in sizes:
+                r = int(s) if axis == 0 else int(p.shape[0])
+                c = int(s) if axis == 1 else int(p.shape[1])
+                key = (min(r, c), max(r, c), p.dtype)
+                counts[key] = counts.get(key, 0) + 1
+    return counts
 
 
 # ---------------------------------------------------------------------------
@@ -495,6 +546,7 @@ def _make_muon_transform(
     weight_decay: float,
     splits: dict[str, tuple[int, tuple[int, ...]]],
     member_names: tuple[str, ...],
+    batched_ns: bool = True,
 ) -> optax.GradientTransformation:
     """Muon update matching `optim.py::MuonAdamW.step` EXACTLY (per parameter):
 
@@ -507,11 +559,18 @@ def _make_muon_transform(
     `p * (1 - lr*wd)` followed by per-slice `p.add_(orth, alpha=-lr*scale)`.
     The momentum buffer and the nesterov update are computed on the FULL fused
     tensor and only then sliced, exactly like the PyTorch reference.
+
+    When ``batched_ns=True`` (default), all 2D slices across ``member_names`` are
+    grouped by canonical ``(min(r, c), max(r, c), dtype)`` shape (transposing tall
+    slices before stacking and transposing back after) and orthogonalized with one
+    ``jax.vmap`` NS5 scan per shape bucket (collapsing ``70 -> 3`` XLA scans on
+    ``looped_engram_50m_v4``).
     """
     member_names = tuple(member_names)
     momentum = float(momentum)
     weight_decay = float(weight_decay)
     ns_steps = int(ns_steps)
+    batched_ns = bool(batched_ns)
 
     def init_fn(params: dict[str, jax.Array]) -> _MuonState:
         return _MuonState(
@@ -533,13 +592,42 @@ def _make_muon_transform(
         if params is None and weight_decay != 0.0:
             raise ValueError("Muon update requires `params` when weight_decay != 0.")
         new_updates: dict[str, jax.Array] = {}
+
+        if not batched_ns:
+            for k in member_names:
+                uk = u[k]
+                spec = splits.get(k)
+                if spec is None:
+                    orth = zeropower_via_newtonschulz5(uk, steps=ns_steps, work_dtype=work_dtype)
+                    scale = 0.2 * math.sqrt(max(uk.shape))
+                    orth_scaled = orth * scale
+                else:
+                    axis, sizes = spec
+                    bounds = []
+                    running = 0
+                    for s in sizes[:-1]:
+                        running += s
+                        bounds.append(running)
+                    pieces = jnp.split(uk, bounds, axis=axis)
+                    scaled_pieces = []
+                    for piece in pieces:
+                        o = zeropower_via_newtonschulz5(piece, steps=ns_steps, work_dtype=work_dtype)
+                        sc = 0.2 * math.sqrt(max(piece.shape))
+                        scaled_pieces.append(o * sc)
+                    orth_scaled = jnp.concatenate(scaled_pieces, axis=axis)
+                wd_term = 0.0 if params is None else weight_decay * params[k]
+                new_updates[k] = -lr_t * (wd_term + orth_scaled)
+            return new_updates, _MuonState(count=state.count + 1, momentum_buffer=buf)
+
+        # Group every logical 2D slice by canonical (short, long, dtype) bucket.
+        # Each bucket executes a single batched jax.vmap(NS5) scan on TPU MXU.
+        buckets: dict[tuple[int, int, Any], list[tuple[str, int, bool, jax.Array]]] = {}
+        piece_counts: dict[str, int] = {}
         for k in member_names:
             uk = u[k]
             spec = splits.get(k)
             if spec is None:
-                orth = zeropower_via_newtonschulz5(uk, steps=ns_steps, work_dtype=work_dtype)
-                scale = 0.2 * math.sqrt(max(uk.shape))
-                orth_scaled = orth * scale
+                pieces = [uk]
             else:
                 axis, sizes = spec
                 bounds = []
@@ -547,13 +635,44 @@ def _make_muon_transform(
                 for s in sizes[:-1]:
                     running += s
                     bounds.append(running)
-                pieces = jnp.split(uk, bounds, axis=axis)
-                scaled_pieces = []
-                for piece in pieces:
-                    o = zeropower_via_newtonschulz5(piece, steps=ns_steps, work_dtype=work_dtype)
-                    sc = 0.2 * math.sqrt(max(piece.shape))
-                    scaled_pieces.append(o * sc)
-                orth_scaled = jnp.concatenate(scaled_pieces, axis=axis)
+                pieces = list(jnp.split(uk, bounds, axis=axis))
+            piece_counts[k] = len(pieces)
+            for idx, piece in enumerate(pieces):
+                r, c = int(piece.shape[0]), int(piece.shape[1])
+                transposed = r > c
+                canon = piece.T if transposed else piece  # (short, long) with short <= long
+                bkey = (int(canon.shape[0]), int(canon.shape[1]), canon.dtype)
+                buckets.setdefault(bkey, []).append((k, idx, transposed, canon))
+
+        reconstructed: dict[str, list[Optional[jax.Array]]] = {
+            k: [None] * piece_counts[k] for k in member_names
+        }
+        for bkey, items in buckets.items():
+            _short, long_dim, _dtype = bkey
+            scale = 0.2 * math.sqrt(long_dim)
+            if len(items) == 1:
+                k, idx, transposed, canon = items[0]
+                orth = zeropower_via_newtonschulz5(canon, steps=ns_steps, work_dtype=work_dtype)
+                scaled = (orth.T if transposed else orth) * scale
+                reconstructed[k][idx] = scaled
+            else:
+                stacked = jnp.stack([it[3] for it in items], axis=0)
+                orth_batch = zeropower_via_newtonschulz5_batched(
+                    stacked, steps=ns_steps, work_dtype=work_dtype
+                )
+                scaled_batch = orth_batch * scale
+                for i, (k, idx, transposed, _canon) in enumerate(items):
+                    o = scaled_batch[i]
+                    reconstructed[k][idx] = o.T if transposed else o
+
+        for k in member_names:
+            spec = splits.get(k)
+            parts = reconstructed[k]
+            if spec is None:
+                orth_scaled = parts[0]
+            else:
+                axis, _sizes = spec
+                orth_scaled = jnp.concatenate(parts, axis=axis)
             wd_term = 0.0 if params is None else weight_decay * params[k]
             new_updates[k] = -lr_t * (wd_term + orth_scaled)
         return new_updates, _MuonState(count=state.count + 1, momentum_buffer=buf)
@@ -749,6 +868,7 @@ def build_optimizer(
     per_group_grad_clip: bool = True,
     engram_lazy_lion: bool = False,
     engram_beta2: float = 0.99,
+    batched_ns: bool = True,
 ) -> tuple[optax.GradientTransformation, dict[str, str]]:
     """Build the JAX/Optax equivalent of `optim.py::build_optimizer`.
 
@@ -839,6 +959,7 @@ def build_optimizer(
                 weight_decay=muon_weight_decay,
                 splits=splits,
                 member_names=group_members["muon_2d"],
+                batched_ns=bool(batched_ns),
             )
     else:
         if "backbone_no_decay" in group_members:
