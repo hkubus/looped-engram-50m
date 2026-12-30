@@ -18,10 +18,12 @@ from __future__ import annotations
 
 import dataclasses
 import math
+import warnings
 from typing import Any, Optional
 
 import jax
 import jax.numpy as jnp
+import numpy as np
 
 from config import ModelConfig
 
@@ -240,35 +242,134 @@ def _causal_dw_conv1d(
 # ---------------------------------------------------------------------------
 
 
+_SPLASH_IMPORT_WARNED = False
+
+
+def _select_splash_block_sizes(
+    splash_attention: Any,
+    seq_len: int,
+    *,
+    interpret: bool = False,
+    block_q: Optional[int] = None,
+    block_kv: Optional[int] = None,
+    block_kv_dkv: Optional[int] = None,
+    device_kind: Optional[str] = None,
+) -> Any:
+    """Build tuned SplashAttention ``BlockSizes`` with fused backward kernel.
+
+    On TPU v6e (32 MiB VMEM) prefers ``512`` tiles when ``seq_len`` is divisible by
+    512; on TPU v5e / v5 lite (16 MiB VMEM) prefers ``256`` tiles when ``seq_len``
+    is divisible by 256 (falling back to 128). In CPU ``interpret`` mode keeps
+    defaults unless explicitly overridden so small unit-test sequence lengths work.
+    """
+    _bs = splash_attention.BlockSizes.get_default()
+
+    def _replace_bs(bs, **kw):
+        # Filter to fields present in this JAX version's BlockSizes.
+        if dataclasses.is_dataclass(bs):
+            valid_fields = {f.name for f in dataclasses.fields(bs)}
+            kw = {k: v for k, v in kw.items() if k in valid_fields}
+        if hasattr(bs, "replace"):
+            return bs.replace(**kw)
+        if dataclasses.is_dataclass(bs):
+            return dataclasses.replace(bs, **kw)
+        return bs._replace(**kw)
+
+    T = int(seq_len)
+    kw: dict[str, Any] = {"use_fused_bwd_kernel": True}
+
+    if not interpret or any(x is not None for x in (block_q, block_kv, block_kv_dkv)):
+        if device_kind is None:
+            try:
+                device_kind = str(getattr(jax.devices()[0], "device_kind", "") or "")
+            except Exception:
+                device_kind = ""
+        kind_l = device_kind.lower()
+        is_v6e = ("v6e" in kind_l) or ("trillium" in kind_l)
+
+        def _pick_tile(explicit: Optional[int], default_max: int) -> int:
+            if explicit is not None and int(explicit) > 0:
+                cand = int(explicit)
+            else:
+                cand = default_max
+            # Clamp to the largest supported power-of-2 multiple of 128 dividing T.
+            for size in (cand, 512, 256, 128):
+                if size <= cand and size <= T and (T % size == 0) and (size % 128 == 0):
+                    return size
+            return min(128, max(1, T))
+
+        target = 512 if is_v6e else 256
+        bq = _pick_tile(block_q, target)
+        bkv = _pick_tile(block_kv, target)
+        bkv_dkv = _pick_tile(block_kv_dkv, target)
+        if bq >= 128 and bkv >= 128 and bkv_dkv >= 128 and (T % bq == 0) and (T % bkv == 0):
+            kw.update(
+                block_q=bq,
+                block_kv=bkv,
+                block_kv_compute=min(bkv, 256),
+                block_q_dkv=bq,
+                block_kv_dkv=bkv_dkv,
+                block_kv_dkv_compute=min(bkv_dkv, 256),
+            )
+
+    try:
+        return _replace_bs(_bs, **kw)
+    except (TypeError, ValueError):
+        try:
+            return _replace_bs(_bs, **kw, block_q_dq=None, block_kv_dq=None)
+        except (TypeError, ValueError):
+            try:
+                return _replace_bs(_bs, use_fused_bwd_kernel=True)
+            except (TypeError, ValueError):
+                return _replace_bs(
+                    _bs, use_fused_bwd_kernel=True, block_q_dq=None, block_kv_dq=None
+                )
+
+
 def _splash_causal_gqa_attention(
     q: jax.Array,
     k: jax.Array,
     v: jax.Array,
     *,
     interpret: bool = False,
+    pad_head_dim: bool = True,
+    block_q: Optional[int] = None,
+    block_kv: Optional[int] = None,
+    block_kv_dkv: Optional[int] = None,
 ) -> jax.Array:
-    """Causal GQA attention via Pallas TPU SplashAttention.
+    """Causal GQA attention via Pallas TPU SplashAttention with ImportError fallback.
 
     Args:
         q: ``(B, T, H, D)`` query tensor.
         k: ``(B, T, H_kv, D)`` key tensor (``H % H_kv == 0``).
         v: ``(B, T, H_kv, D)`` value tensor.
         interpret: Run the Pallas TPU kernel in CPU interpret mode (testing only).
-
-    Note:
-        SplashAttention does NOT apply ``1 / sqrt(D)`` scaling internally, and
-        TPU Mosaic kernels require ``head_dim`` to be a multiple of 128 lanes.
-        We scale ``q`` by ``D**-0.5`` before zero-padding ``D`` up to the next
-        multiple of 128 (mathematically exact: zero-padded dims contribute 0 to
-        ``Q @ K^T`` and are sliced off from the output).
+        pad_head_dim: Zero-pad ``head_dim`` up to a multiple of 128 lanes (default
+            True for Mosaic TPU safety; set False via ``--no-splash-pad-head-dim``
+            to benchmark unpadded ``head_dim=64`` on TPU).
+        block_q: Optional override for SplashAttention ``block_q`` (256..512).
+        block_kv: Optional override for SplashAttention ``block_kv`` (256..512).
+        block_kv_dkv: Optional override for SplashAttention ``block_kv_dkv``.
     """
-    from jax.experimental.pallas.ops.tpu import splash_attention
+    global _SPLASH_IMPORT_WARNED
+    try:
+        from jax.experimental.pallas.ops.tpu import splash_attention
+    except ImportError as exc:
+        if not _SPLASH_IMPORT_WARNED:
+            _SPLASH_IMPORT_WARNED = True
+            warnings.warn(
+                f"SplashAttention unavailable ({exc}); falling back to "
+                "jax.nn.dot_product_attention.",
+                RuntimeWarning,
+                stacklevel=2,
+            )
+        return jax.nn.dot_product_attention(q, k, v, is_causal=True)
 
     _B, T, H, D = q.shape
     scale = jnp.asarray(D**-0.5, dtype=q.dtype)
     q_scaled = q * scale
 
-    pad_d = (-D) % 128
+    pad_d = ((-D) % 128) if pad_head_dim else 0
     if pad_d:
         q_scaled = jnp.pad(q_scaled, ((0, 0), (0, 0), (0, 0), (0, pad_d)))
         k = jnp.pad(k, ((0, 0), (0, 0), (0, 0), (0, pad_d)))
@@ -283,26 +384,14 @@ def _splash_causal_gqa_attention(
     mask = splash_attention.MultiHeadMask(
         [splash_attention.CausalMask((T, T)) for _ in range(H)]
     )
-    # Fused backward kernel: without it SplashAttention falls back to a slow
-    # two-pass bwd that materializes [H, T, T] probabilities per head.
-    # BlockSizes construction differs across jax releases: newer ones expose a
-    # .replace() helper, dataclass-based ones need dataclasses.replace, and
-    # releases that validate dq tiles against the fused kernel need them cleared.
-    _bs = splash_attention.BlockSizes.get_default()
-
-    def _fused_bwd_blocks(bs, **kw):
-        if hasattr(bs, "replace"):
-            return bs.replace(**kw)
-        if dataclasses.is_dataclass(bs):
-            return dataclasses.replace(bs, **kw)
-        return bs._replace(**kw)
-
-    try:
-        block_sizes = _fused_bwd_blocks(_bs, use_fused_bwd_kernel=True)
-    except (TypeError, ValueError):
-        block_sizes = _fused_bwd_blocks(
-            _bs, use_fused_bwd_kernel=True, block_q_dq=None, block_kv_dq=None
-        )
+    block_sizes = _select_splash_block_sizes(
+        splash_attention,
+        T,
+        interpret=interpret,
+        block_q=block_q,
+        block_kv=block_kv,
+        block_kv_dkv=block_kv_dkv,
+    )
     splash_fn = splash_attention.make_splash_mha_single_device(
         mask, block_sizes=block_sizes, interpret=interpret
     )
@@ -330,6 +419,7 @@ def _gqa_attention_p(
     v_res_lambda: Optional[jax.Array] = None,
     return_v: bool = False,
     use_splash_attn: bool = False,
+    splash_pad_head_dim: bool = True,
 ) -> Any:
     """GQAAttention forward (non-fused reference path) on relative-key params.
 
@@ -391,7 +481,12 @@ def _gqa_attention_p(
         and ((T >= 256 and T % 128 == 0) or _SPLASH_INTERPRET_FORCE)
         and n_heads % n_kv_heads == 0
     ):
-        out = _splash_causal_gqa_attention(q, k, v, interpret=splash_interpret)  # (B, T, H, D)
+        if splash_pad_head_dim:
+            out = _splash_causal_gqa_attention(q, k, v, interpret=splash_interpret)  # (B, T, H, D)
+        else:
+            out = _splash_causal_gqa_attention(
+                q, k, v, interpret=splash_interpret, pad_head_dim=False
+            )  # (B, T, H, D)
     else:
         out = jax.nn.dot_product_attention(q, k, v, is_causal=True)  # (B, T, H, D)
 
@@ -445,6 +540,7 @@ def _block_forward_p(
     eot_mask: Optional[jax.Array] = None,
     is_core: bool = False,
     use_splash_attn: bool = False,
+    splash_pad_head_dim: bool = True,
 ) -> Any:
     """TransformerBlock.forward_residual (non-fused path) on relative-key params.
 
@@ -485,6 +581,7 @@ def _block_forward_p(
         v_res_lambda=v_res_lambda,
         return_v=return_v,
         use_splash_attn=use_splash_attn,
+        splash_pad_head_dim=splash_pad_head_dim,
     )
     if return_v:
         attn_out, v_out = attn_result
@@ -1234,8 +1331,40 @@ def count_parameters(params: dict[str, jax.Array]) -> dict[str, int]:
 
 
 # ---------------------------------------------------------------------------
-# Forward pass
+# Forward pass & selective rematerialization policies
 # ---------------------------------------------------------------------------
+
+_VALID_REMAT_POLICIES = ("full", "dots_saveable", "none")
+
+
+def resolve_remat_policy(
+    remat_core: bool = True,
+    remat_policy: Optional[str] = None,
+) -> str:
+    """Resolve ``(remat_core, remat_policy)`` to one of ``'full' | 'dots_saveable' | 'none'``."""
+    if remat_policy is not None:
+        pol = str(remat_policy).lower()
+        if pol not in _VALID_REMAT_POLICIES:
+            raise ValueError(
+                f"Unknown remat_policy {remat_policy!r}. Expected one of {_VALID_REMAT_POLICIES}."
+            )
+        return pol
+    return "full" if bool(remat_core) else "none"
+
+
+def _apply_remat_policy(fn: Any, *, training: bool, remat_policy: str) -> Any:
+    if (not training) or remat_policy == "none":
+        return fn
+    if remat_policy == "full":
+        return jax.checkpoint(fn)
+    if remat_policy == "dots_saveable":
+        return jax.checkpoint(
+            fn,
+            policy=jax.checkpoint_policies.dots_with_no_batch_dims_saveable,
+        )
+    raise ValueError(
+        f"Unknown remat_policy {remat_policy!r}. Expected one of {_VALID_REMAT_POLICIES}."
+    )
 
 
 def forward_exits(
@@ -1252,6 +1381,10 @@ def forward_exits(
     remat_core: bool = True,
     deep_supervision: str = "full",
     use_splash_attn: bool = False,
+    *,
+    remat_policy: Optional[str] = None,
+    aux_exit: Optional[Any] = None,
+    splash_pad_head_dim: bool = True,
 ) -> dict[str, Any]:
     """Run the model and return per-exit embedding projections.
 
@@ -1263,6 +1396,7 @@ def forward_exits(
       - ``"final_q_emb"``: ``(B, T, d_emb)`` or None
       - ``"exit_weights"``: list of normalized float weights for ``exit_h_embs``
     """
+    eff_remat_policy = resolve_remat_policy(remat_core=remat_core, remat_policy=remat_policy)
     B, T = input_ids.shape
     engram_version = int(getattr(cfg, "engram_version", 2))
     use_conformal_g2 = cfg.is_looped and cfg.step_cond_type == "conformal_g2"
@@ -1288,6 +1422,7 @@ def forward_exits(
             ffn_out, residual = _block_forward_residual(
                 params, prefix, cfg, h, residual, l_cos, l_sin, compute_dtype,
                 is_core=False, use_splash_attn=use_splash_attn,
+                splash_pad_head_dim=splash_pad_head_dim,
             )
             h = ffn_out
 
@@ -1341,6 +1476,7 @@ def forward_exits(
         result = _block_forward_residual(
             params, prefix, cfg, h, residual, cos, sin, compute_dtype,
             return_v=capture_v0, is_core=False, use_splash_attn=use_splash_attn,
+            splash_pad_head_dim=splash_pad_head_dim,
         )
         if capture_v0:
             h, residual, v_0 = result
@@ -1447,10 +1583,13 @@ def forward_exits(
                 attn_scale=attn_s, ffn_scale=ffn_s,
                 v_residual=v_res, v_res_lambda=v_lam,
                 eot_mask=eot_mask, is_core=True, use_splash_attn=use_splash_attn,
+                splash_pad_head_dim=splash_pad_head_dim,
             )
             return (hl, rl), None
 
-        layer_fn = jax.checkpoint(_layer_body) if (remat_core and training) else _layer_body
+        layer_fn = _apply_remat_policy(
+            _layer_body, training=training, remat_policy=eff_remat_policy
+        )
 
         has_inject = (core_ple_v is not None) or (core_k_n is not None)
         if not has_inject or not (0 <= int(core_inject_idx) < n_core):
@@ -1498,6 +1637,7 @@ def forward_exits(
                 hc, rc = _block_forward_residual(
                     params, f"coda.{l_idx}.", cfg, hc, rc, cos, sin, compute_dtype,
                     is_core=False, use_splash_attn=use_splash_attn,
+                    splash_pad_head_dim=splash_pad_head_dim,
                 )
             return hc, rc
 
@@ -1514,10 +1654,14 @@ def forward_exits(
             )
         return _project_emb_and_quad(params, cfg, h_exit + res_exit, compute_dtype)
 
-    exit_fn = jax.checkpoint(_exit_projection) if (remat_core and training) else _exit_projection
+    exit_fn = _apply_remat_policy(
+        _exit_projection, training=training, remat_policy=eff_remat_policy
+    )
 
-    def _loop_body(carry, r):
-        h, residual = carry
+    if deep_supervision not in ("full", "stochastic", "final_only"):
+        raise ValueError(f"Unknown deep_supervision mode: {deep_supervision!r}")
+
+    def _run_loop_step(h, residual, r):
         # --- Step conditioning ---
         if use_conformal_g2:
             r_attn_scales, r_ffn_scales = _conformal_g2_get_scales(params, cfg, r)
@@ -1539,7 +1683,6 @@ def forward_exits(
                 params, cfg, h + step_vec, h_prelude, p_logit, residual, compute_dtype
             )
             if skip_gate_r0:
-                # r == 0 skips the gate (bit-identical select of the skip branch).
                 h = jnp.where(r == 0, h + residual + step_vec, h_gate)
             else:
                 h = h_gate
@@ -1555,25 +1698,38 @@ def forward_exits(
                 params, h_post, r, decay_floor=conformal_decay_floor
             )
             residual = jnp.zeros_like(h)
+        return h, residual
 
-        # --- Exit handling ---
-        if deep_supervision == "full":
+    # Determine whether stochastic mode has an active intermediate auxiliary exit.
+    stoch_has_aux = False
+    stoch_aux_idx: Optional[jax.Array] = None
+    if deep_supervision == "stochastic":
+        if isinstance(aux_exit, jax.Array):
+            stoch_has_aux = True
+            stoch_aux_idx = jnp.asarray(aux_exit, dtype=jnp.int32)
+        elif aux_exit is not None:
+            aux_i = int(aux_exit)
+            if r_min_sup_cfg <= aux_i < R - 1:
+                stoch_has_aux = True
+                stoch_aux_idx = jnp.int32(aux_i)
+
+    if deep_supervision == "full":
+        def _loop_body_full(carry, r):
+            h_cur, res_cur = _run_loop_step(carry[0], carry[1], r)
             if r_exit_skip > 0:
-                # Zero-weight exits (r < r_min_sup) skip the whole pre-coda PLE +
-                # coda + emb/quad projection; the loss never reads these placeholders.
                 def _exit_compute(_):
-                    h_emb_r, q_emb_r = exit_fn(h, residual, r)
+                    h_emb_r, q_emb_r = exit_fn(h_cur, res_cur, r)
                     return (h_emb_r, q_emb_r) if use_quad_out else h_emb_r
 
                 def _exit_skip(_):
                     z_h = jnp.zeros(
-                        h.shape[:-1] + (params["emb_proj_out.weight"].shape[0],),
+                        h_cur.shape[:-1] + (params["emb_proj_out.weight"].shape[0],),
                         dtype=compute_dtype,
                     )
                     if not use_quad_out:
                         return z_h
                     z_q = jnp.zeros(
-                        h.shape[:-1] + (params["emb_proj_quad.weight"].shape[0],),
+                        h_cur.shape[:-1] + (params["emb_proj_quad.weight"].shape[0],),
                         dtype=compute_dtype,
                     )
                     return (z_h, z_q)
@@ -1582,42 +1738,100 @@ def forward_exits(
                     r >= r_exit_skip, _exit_compute, _exit_skip, operand=None
                 )
             else:
-                h_emb_r, q_emb_r = exit_fn(h, residual, r)
+                h_emb_r, q_emb_r = exit_fn(h_cur, res_cur, r)
                 exit_out = (h_emb_r, q_emb_r) if use_quad_out else h_emb_r
-            return (h, residual), exit_out
-        return (h, residual), None
+            return (h_cur, res_cur), exit_out
 
-    if deep_supervision not in ("full", "final_only"):
-        raise ValueError(f"Unknown deep_supervision mode: {deep_supervision!r}")
-
-    if deep_supervision == "full":
         if use_quad_out:
             (_h, _res), (exit_h_stacked, exit_q_stacked) = jax.lax.scan(
-                _loop_body, (h, residual), jnp.arange(R)
+                _loop_body_full, (h, residual), jnp.arange(R)
             )
             exit_h_embs = [exit_h_stacked[i] for i in range(R)]
             exit_q_embs = [exit_q_stacked[i] for i in range(R)]
         else:
-            (_h, _res), exit_h_stacked = jax.lax.scan(_loop_body, (h, residual), jnp.arange(R))
+            (_h, _res), exit_h_stacked = jax.lax.scan(
+                _loop_body_full, (h, residual), jnp.arange(R)
+            )
             exit_h_embs = [exit_h_stacked[i] for i in range(R)]
             exit_q_embs = [None] * R
         exit_weights_out = list(exit_weights_list)
         final_h_emb = exit_h_embs[-1]
         final_q_emb = exit_q_embs[-1]
+    elif deep_supervision == "stochastic" and stoch_has_aux:
+        assert stoch_aux_idx is not None
+
+        # Capture (h_aux, res_aux) at r == stoch_aux_idx without running coda/head
+        # on any unused loop iterations; project ONLY aux_exit (guarded by lax.cond
+        # when traced) and final (R - 1).
+        def _loop_body_stoch(carry, r):
+            h_c, res_c, h_aux_c, res_aux_c = carry
+            h_c, res_c = _run_loop_step(h_c, res_c, r)
+            is_aux = r == stoch_aux_idx
+            h_aux_c = jnp.where(is_aux, h_c, h_aux_c)
+            res_aux_c = jnp.where(is_aux, res_c, res_aux_c)
+            return (h_c, res_c, h_aux_c, res_aux_c), None
+
+        init_carry = (h, residual, jnp.zeros_like(h), jnp.zeros_like(residual))
+        (h_fin, res_fin, h_aux, res_aux), _ = jax.lax.scan(
+            _loop_body_stoch, init_carry, jnp.arange(R)
+        )
+        if isinstance(aux_exit, jax.Array):
+            stoch_aux_active: Optional[jax.Array] = (
+                (stoch_aux_idx >= jnp.int32(r_min_sup_cfg))
+                & (stoch_aux_idx < jnp.int32(R - 1))
+            )
+
+            def _aux_compute(_):
+                ah, aq = exit_fn(h_aux, res_aux, stoch_aux_idx)
+                return (ah, aq) if use_quad_out else ah
+
+            def _aux_skip(_):
+                z_h = jnp.zeros(
+                    h_aux.shape[:-1] + (params["emb_proj_out.weight"].shape[0],),
+                    dtype=compute_dtype,
+                )
+                if not use_quad_out:
+                    return z_h
+                z_q = jnp.zeros(
+                    h_aux.shape[:-1] + (params["emb_proj_quad.weight"].shape[0],),
+                    dtype=compute_dtype,
+                )
+                return (z_h, z_q)
+
+            aux_out = jax.lax.cond(stoch_aux_active, _aux_compute, _aux_skip, operand=None)
+            if use_quad_out:
+                aux_h_emb, aux_q_emb = aux_out
+            else:
+                aux_h_emb, aux_q_emb = aux_out, None
+        else:
+            stoch_aux_active = None
+            aux_h_emb, aux_q_emb = exit_fn(h_aux, res_aux, stoch_aux_idx)
+        final_h_emb, final_q_emb = exit_fn(h_fin, res_fin, jnp.int32(R - 1))
+        exit_h_embs = [aux_h_emb, final_h_emb]
+        exit_q_embs = [aux_q_emb, final_q_emb]
+        exit_weights_out = [0.3, 1.0]
     else:
-        (h, residual), _ = jax.lax.scan(_loop_body, (h, residual), jnp.arange(R))
+        stoch_aux_active = None
+        def _loop_body_final(carry, r):
+            h_c, res_c = _run_loop_step(carry[0], carry[1], r)
+            return (h_c, res_c), None
+
+        (h, residual), _ = jax.lax.scan(_loop_body_final, (h, residual), jnp.arange(R))
         final_h_emb, final_q_emb = exit_fn(h, residual, jnp.int32(R - 1))
         exit_h_embs = [final_h_emb]
         exit_q_embs = [final_q_emb]
         exit_weights_out = [1.0]
 
-    return {
+    out_dict: dict[str, Any] = {
         "exit_h_embs": exit_h_embs,
         "exit_q_embs": exit_q_embs,
         "final_h_emb": final_h_emb,
         "final_q_emb": final_q_emb,
         "exit_weights": exit_weights_out,
     }
+    if deep_supervision == "stochastic" and stoch_has_aux and stoch_aux_active is not None:
+        out_dict["stoch_aux_active"] = stoch_aux_active
+    return out_dict
 
 
 # Post-step projection bounds for the raw `quad_c_det` parameter. Matches
@@ -1695,6 +1909,8 @@ def forward_logits(
     num_loops: Optional[int] = None,
     compute_dtype: jnp.dtype = jnp.float32,
     use_splash_attn: bool = False,
+    *,
+    splash_pad_head_dim: bool = True,
 ) -> tuple[jax.Array, jax.Array]:
     """Return ``(logits, final_h_emb)`` for parity tests / small evals."""
     exits = forward_exits(
@@ -1702,7 +1918,7 @@ def forward_logits(
         engram_indices=engram_indices, engram_signs=engram_signs, engram_c0=engram_c0,
         rng_key=rng_key, training=training, num_loops=num_loops,
         compute_dtype=compute_dtype, remat_core=False, deep_supervision="final_only",
-        use_splash_attn=use_splash_attn,
+        use_splash_attn=use_splash_attn, splash_pad_head_dim=splash_pad_head_dim,
     )
     final_h = exits["final_h_emb"]
     logits = project_logits(params, cfg, final_h, compute_dtype, q_emb=exits.get("final_q_emb"))

@@ -1751,12 +1751,49 @@ def _numeric_step_checkpoints(out_dir: Path) -> list[tuple[int, Path]]:
     return [(tup[0], tup[1]) for tup in out]
 
 
-def find_latest_checkpoint(out_dir: str | Path) -> Optional[Path]:
-    """Return the newest local JAX checkpoint (ckpt_latest_jax* first, then highest ckpt_step_N).
+def _read_checkpoint_step(path: Path) -> Optional[int]:
+    """Read the integer ``step`` from a local JAX checkpoint's ``meta.json``, or None if unreadable."""
+    try:
+        if path.is_dir():
+            meta_file = path / "meta.json"
+            if not meta_file.is_file():
+                return None
+            meta = json.loads(meta_file.read_text(encoding="utf-8"))
+        elif path.is_file():
+            if not tarfile.is_tarfile(path):
+                return None
+            with tarfile.open(path) as tf:
+                meta_member = None
+                for m in tf.getmembers():
+                    norm = m.name.lstrip("./")
+                    if norm == "meta.json" or norm.endswith("/meta.json"):
+                        meta_member = m
+                        break
+                if meta_member is None or not meta_member.isfile():
+                    return None
+                fobj = tf.extractfile(meta_member)
+                if fobj is None:
+                    return None
+                meta = json.loads(fobj.read().decode("utf-8"))
+        else:
+            return None
+        if isinstance(meta, dict) and meta.get("step") is not None:
+            return int(meta["step"])
+    except Exception:
+        return None
+    return None
 
-    Never returns ``.pt`` exports or ``.tmp`` files.
+
+def find_latest_checkpoint(out_dir: str | Path) -> Optional[Path]:
+    """Return the newest local JAX checkpoint by comparing ``meta.json`` step metadata.
+
+    Compares ``ckpt_latest_jax*`` / ``ckpt_latest`` against finalized ``ckpt_step_N``
+    checkpoints so a newer finalized ``ckpt_step_N`` is never shadowed by a stale or
+    corrupt ``ckpt_latest_jax.tar`` (e.g. if a crash interrupted the link/rename).
+    Ties break in favor of ``ckpt_latest_jax*``. Never returns ``.pt`` or ``.tmp`` files.
     """
     out_dir = Path(out_dir)
+    latest_candidates: list[Path] = []
     for name in (
         "ckpt_latest_jax.tar",
         "ckpt_latest_jax.tar.gz",
@@ -1764,14 +1801,52 @@ def find_latest_checkpoint(out_dir: str | Path) -> Optional[Path]:
     ):
         p = out_dir / name
         if p.is_file():
-            return p
+            latest_candidates.append(p)
     latest_dir = out_dir / "ckpt_latest"
     if latest_dir.is_dir():
-        return latest_dir
+        latest_candidates.append(latest_dir)
+
     step_ckpts = _numeric_step_checkpoints(out_dir)
-    if step_ckpts:
+
+    # Build ranked entries: (has_valid_meta, step_value, is_latest_alias, mtime, path)
+    # Valid meta.json beats corrupt/unreadable files; higher step always wins;
+    # exact step ties prefer the canonical ckpt_latest_jax* alias.
+    ranked: list[tuple[int, int, int, float, Path]] = []
+    for p in latest_candidates:
+        try:
+            mtime = p.stat().st_mtime
+        except OSError:
+            continue
+        meta_step = _read_checkpoint_step(p)
+        if meta_step is not None:
+            ranked.append((1, meta_step, 1, mtime, p))
+        else:
+            ranked.append((0, -1, 1, mtime, p))
+
+    for fname_step, p in step_ckpts:
+        try:
+            mtime = p.stat().st_mtime
+        except OSError:
+            continue
+        meta_step = _read_checkpoint_step(p)
+        if meta_step is not None:
+            ranked.append((1, meta_step, 0, mtime, p))
+        else:
+            # Non-tar / mock placeholder files in unit tests fall back to filename step
+            # only when no valid-metadata checkpoint exists.
+            ranked.append((0, int(fname_step), 0, mtime, p))
+
+    if not ranked:
+        return None
+    # When no candidate has valid meta.json (mock placeholder files), preserve
+    # legacy precedence: ckpt_latest_jax* alias first, else highest filename step.
+    if not any(r[0] == 1 for r in ranked):
+        if latest_candidates:
+            return latest_candidates[0]
         return step_ckpts[-1][1]
-    return None
+
+    ranked.sort(key=lambda r: (r[0], r[1], r[2], r[3]))
+    return ranked[-1][4]
 
 
 def download_checkpoint(

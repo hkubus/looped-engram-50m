@@ -33,6 +33,8 @@ import queue
 import random
 import re
 import shutil
+import struct
+import subprocess
 import threading
 import time
 import urllib.parse
@@ -1176,11 +1178,15 @@ class TrainBatch(NamedTuple):
     """One training batch produced by ``PrefetchingDataLoader``.
 
     Attributes:
-        input_ids: int32 ``(B, T)`` token IDs.
+        input_ids: int32 ``(B, T)`` (or ``(G, B, T)`` when ``grad_accum > 1``) token IDs.
         target_ids: int32 ``(B, T)`` next-token targets.
         engram_indices: int32 ``(B, T, H)`` Engram table row indices, or None.
         engram_signs: int8 ``(B, T, H)`` Count-Sketch signs in {-1, +1}, or None.
         engram_c0: int32 ``(B, T)`` 1-gram canonical token IDs, or None.
+        kd_topk_idx: Optional int32 ``(..., T, K)`` offline teacher top-K token IDs.
+        kd_topk_logits: Optional float16/float32 ``(..., T, K)`` teacher top-K log-probs.
+        kd_kl_mask: Optional bool ``(..., T)`` mask selecting positions with teacher logits.
+        kd_teacher_logZ: Optional float16/float32 ``(..., T)`` teacher full-vocab logZ.
     """
 
     input_ids: Any
@@ -1188,6 +1194,324 @@ class TrainBatch(NamedTuple):
     engram_indices: Any = None
     engram_signs: Any = None
     engram_c0: Any = None
+    kd_topk_idx: Any = None
+    kd_topk_logits: Any = None
+    kd_kl_mask: Any = None
+    kd_teacher_logZ: Any = None
+
+
+# ---------------------------------------------------------------------------
+# Offline Top-K KD logit shard reader & stream (pure NumPy + zstd, NO torch)
+# ---------------------------------------------------------------------------
+
+_KD_SHARD_MAGIC = b"LEKDLOG1"
+_KD_HEADER_STRUCT = struct.Struct("<8sIIHHIQQQHH")
+_KD_FLAG_EXPLICIT_TARGETS = 1 << 0
+_KD_FLAG_HAS_LOGZ = 1 << 1
+
+
+@dataclass(frozen=True)
+class KDLogitShardHeader:
+    magic: bytes
+    version: int
+    teacher: str
+    vocab_size: int
+    top_k: int
+    stride: int
+    seq_len: int
+    num_seqs: int
+    num_tokens: int
+    num_logit_positions: int
+    flags: int = 0
+
+    @property
+    def explicit_targets(self) -> bool:
+        return bool(self.flags & _KD_FLAG_EXPLICIT_TARGETS)
+
+    @property
+    def has_logz(self) -> bool:
+        return bool(self.flags & _KD_FLAG_HAS_LOGZ)
+
+    @property
+    def logit_steps(self) -> int:
+        return (self.seq_len + self.stride - 1) // self.stride
+
+
+@dataclass
+class KDLogitShardData:
+    header: KDLogitShardHeader
+    input_ids: np.ndarray        # int32 [num_seqs, seq_len]
+    target_ids: np.ndarray       # int32 [num_seqs, seq_len]
+    topk_ids: np.ndarray         # int32 [num_seqs, logit_steps, top_k]
+    topk_logprobs: np.ndarray    # float16 [num_seqs, logit_steps, top_k]
+    topk_logz: Optional[np.ndarray] = None  # optional float16 [num_seqs, logit_steps]
+
+
+def _decompress_kd_zst(raw_compressed: bytes) -> bytes:
+    try:
+        import zstandard as zstd
+
+        dctx = zstd.ZstdDecompressor()
+        with dctx.stream_reader(raw_compressed, read_across_frames=True) as reader:
+            return reader.read()
+    except ImportError:
+        zstd_bin = shutil.which("zstd")
+        if zstd_bin is None:
+            raise RuntimeError("Neither Python 'zstandard' nor 'zstd' CLI is available to read KD shards.")
+        proc = subprocess.run([zstd_bin, "-d", "-q", "-c"], input=raw_compressed, capture_output=True, check=False)
+        if proc.returncode != 0:
+            raise RuntimeError(f"zstd decompression failed (rc={proc.returncode})")
+        return proc.stdout
+
+
+def read_kd_logit_shard(path: str | Path) -> KDLogitShardData:
+    """Read a ``LEKDLOG1`` ``.zst`` offline teacher top-K logit shard using pure NumPy (no torch)."""
+    p = Path(path)
+    compressed = p.read_bytes()
+    if not compressed:
+        raise ValueError(f"Empty KD logit shard: {p}")
+    raw = _decompress_kd_zst(compressed)
+    mv = memoryview(raw)
+    if len(mv) < _KD_HEADER_STRUCT.size:
+        raise ValueError(f"Truncated KD logit shard header in {p}")
+    (
+        magic, version, vocab_size, top_k, stride, seq_len,
+        num_seqs, num_tokens, num_logit_positions, teacher_len, flags,
+    ) = _KD_HEADER_STRUCT.unpack_from(mv, 0)
+    if magic != _KD_SHARD_MAGIC:
+        raise ValueError(f"Invalid KD shard magic {magic!r} in {p} (expected {_KD_SHARD_MAGIC!r})")
+    if version not in (1, 2):
+        raise ValueError(f"Unsupported KD shard version {version} in {p}")
+    if stride not in (1, 2):
+        raise ValueError(f"Unsupported KD shard stride {stride} in {p}")
+    off = _KD_HEADER_STRUCT.size
+    teacher = bytes(mv[off : off + teacher_len]).decode("utf-8")
+    off += teacher_len
+    hdr = KDLogitShardHeader(
+        magic=magic,
+        version=int(version),
+        teacher=teacher,
+        vocab_size=int(vocab_size),
+        top_k=int(top_k),
+        stride=int(stride),
+        seq_len=int(seq_len),
+        num_seqs=int(num_seqs),
+        num_tokens=int(num_tokens),
+        num_logit_positions=int(num_logit_positions),
+        flags=int(flags),
+    )
+    lsteps = hdr.logit_steps
+    n_pos = hdr.num_logit_positions
+    tok_bytes = (num_seqs * seq_len * 4 * 2) if hdr.explicit_targets else (num_seqs * (seq_len + 1) * 4)
+    ids_bytes = n_pos * top_k * 4
+    lp_bytes = n_pos * top_k * 2
+    lz_bytes = (n_pos * 2) if hdr.has_logz else 0
+    expected = off + tok_bytes + ids_bytes + lp_bytes + lz_bytes
+    if len(raw) != expected:
+        raise ValueError(f"Corrupt KD shard {p}: size {len(raw)} != expected {expected}")
+
+    pos = off
+    if hdr.explicit_targets:
+        half = num_seqs * seq_len * 4
+        input_ids = np.frombuffer(mv[pos : pos + half], dtype="<i4").reshape(num_seqs, seq_len).copy()
+        pos += half
+        target_ids = np.frombuffer(mv[pos : pos + half], dtype="<i4").reshape(num_seqs, seq_len).copy()
+        pos += half
+    else:
+        tokens = np.frombuffer(mv[pos : pos + tok_bytes], dtype="<i4").reshape(num_seqs, seq_len + 1)
+        input_ids = tokens[:, :-1].copy()
+        target_ids = tokens[:, 1:].copy()
+        pos += tok_bytes
+
+    topk_ids = np.frombuffer(mv[pos : pos + ids_bytes], dtype="<i4").reshape(num_seqs, lsteps, top_k).copy()
+    pos += ids_bytes
+    topk_logprobs = np.frombuffer(mv[pos : pos + lp_bytes], dtype="<f2").reshape(num_seqs, lsteps, top_k).copy()
+    pos += lp_bytes
+    topk_logz: Optional[np.ndarray] = None
+    if hdr.has_logz:
+        topk_logz = np.frombuffer(mv[pos : pos + lz_bytes], dtype="<f2").reshape(num_seqs, lsteps).copy()
+    return KDLogitShardData(
+        header=hdr,
+        input_ids=input_ids,
+        target_ids=target_ids,
+        topk_ids=topk_ids,
+        topk_logprobs=topk_logprobs,
+        topk_logz=topk_logz,
+    )
+
+
+def _discover_kd_shards(spec: str | Path | list[str | Path]) -> list[Path]:
+    if isinstance(spec, (list, tuple)):
+        out: list[Path] = []
+        for s in spec:
+            out.extend(_discover_kd_shards(s))
+        return out
+    s = str(spec)
+    p = Path(s)
+    if p.is_file():
+        return [p]
+    if p.is_dir():
+        found = sorted(p.glob("*.zst"))
+        if not found:
+            found = sorted(p.rglob("*.zst"))
+        return found
+    return sorted(Path(m) for m in glob.glob(s))
+
+
+class OfflineTopKKDShardStream:
+    """Streaming pure-NumPy offline Top-K KD shard loader for JAX TPU training.
+
+    Reads ``LEKDLOG1`` ``.zst`` shards (stride 1 or 2, optional ``logZ``), yields
+    batches of ``(input_ids, target_ids, kd_topk_idx, kd_topk_logits, kd_kl_mask,
+    kd_teacher_logZ)`` with deterministic shard/sequence cursors and ``state_dict`` /
+    ``load_state_dict`` resume support. Never imports ``torch``.
+    """
+
+    def __init__(
+        self,
+        shard_spec: str | Path | list[str | Path],
+        batch_size: int,
+        seq_len: Optional[int] = None,
+        *,
+        seed: int = 42,
+    ) -> None:
+        self.shard_paths = _discover_kd_shards(shard_spec)
+        if not self.shard_paths:
+            raise FileNotFoundError(f"No offline KD .zst shards found for {shard_spec!r}")
+        self.batch_size = max(1, int(batch_size))
+        self.seq_len = int(seq_len) if seq_len is not None and int(seq_len) > 0 else None
+        self.seed = int(seed)
+        self._lock = threading.Lock()
+        self._generation = 0
+        self._shard_idx = 0
+        self._seq_offset = 0
+        self._epoch = 0
+        self._batches_drawn = 0
+        self._cur_shard: Optional[KDLogitShardData] = None
+        self._cur_shard_idx = -1
+
+    @property
+    def generation(self) -> int:
+        with self._lock:
+            return self._generation
+
+    def _load_shard(self, idx: int) -> KDLogitShardData:
+        if self._cur_shard is not None and self._cur_shard_idx == idx:
+            return self._cur_shard
+        data = read_kd_logit_shard(self.shard_paths[idx])
+        self._cur_shard = data
+        self._cur_shard_idx = idx
+        return data
+
+    def _pull_one_seq(self) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, Optional[np.ndarray]]:
+        while True:
+            sd = self._load_shard(self._shard_idx)
+            n = sd.header.num_seqs
+            if self._seq_offset < n:
+                i = self._seq_offset
+                self._seq_offset += 1
+                T_full = sd.header.seq_len
+                T = min(T_full, self.seq_len) if self.seq_len is not None else T_full
+                x = sd.input_ids[i, :T]
+                y = sd.target_ids[i, :T]
+                K = sd.header.top_k
+                stride = sd.header.stride
+                if stride == 1:
+                    tk_idx = sd.topk_ids[i, :T]
+                    tk_lp = sd.topk_logprobs[i, :T]
+                    kl_mask = np.ones((T,), dtype=np.bool_)
+                    tk_lz = sd.topk_logz[i, :T] if sd.topk_logz is not None else None
+                else:
+                    # Expand stride-2 logit positions onto full [T] grid with kl_mask.
+                    tk_idx = np.zeros((T, K), dtype=np.int32)
+                    tk_lp = np.zeros((T, K), dtype=np.float16)
+                    kl_mask = np.zeros((T,), dtype=np.bool_)
+                    pos_idx = np.arange(0, T, stride)
+                    n_pos = len(pos_idx)
+                    tk_idx[pos_idx] = sd.topk_ids[i, :n_pos]
+                    tk_lp[pos_idx] = sd.topk_logprobs[i, :n_pos]
+                    kl_mask[pos_idx] = True
+                    if sd.topk_logz is not None:
+                        tk_lz = np.zeros((T,), dtype=np.float16)
+                        tk_lz[pos_idx] = sd.topk_logz[i, :n_pos]
+                    else:
+                        tk_lz = None
+                return x, y, tk_idx, tk_lp, kl_mask, tk_lz
+            self._shard_idx += 1
+            self._seq_offset = 0
+            if self._shard_idx >= len(self.shard_paths):
+                self._shard_idx = 0
+                self._epoch += 1
+
+    def next_batch_with_state(
+        self, expected_gen: Optional[int] = None
+    ) -> tuple[dict[str, Any], dict[str, Any]]:
+        with self._lock:
+            if expected_gen is not None and expected_gen != self._generation:
+                raise _StaleGenerationError()
+            xs, ys, idxs, lps, kms, lzs = [], [], [], [], [], []
+            for _ in range(self.batch_size):
+                x, y, tk_idx, tk_lp, km, lz = self._pull_one_seq()
+                xs.append(x)
+                ys.append(y)
+                idxs.append(tk_idx)
+                lps.append(tk_lp)
+                kms.append(km)
+                lzs.append(lz)
+            self._batches_drawn += 1
+            batch = {
+                "input_ids": np.ascontiguousarray(np.stack(xs, axis=0), dtype=np.int32),
+                "target_ids": np.ascontiguousarray(np.stack(ys, axis=0), dtype=np.int32),
+                "kd_topk_idx": np.ascontiguousarray(np.stack(idxs, axis=0), dtype=np.int32),
+                "kd_topk_logits": np.ascontiguousarray(np.stack(lps, axis=0), dtype=np.float16),
+                "kd_kl_mask": np.ascontiguousarray(np.stack(kms, axis=0), dtype=np.bool_),
+                "kd_teacher_logZ": (
+                    np.ascontiguousarray(np.stack(lzs, axis=0), dtype=np.float16)
+                    if all(z is not None for z in lzs)
+                    else None
+                ),
+            }
+            state = {
+                "shard_idx": self._shard_idx,
+                "seq_offset": self._seq_offset,
+                "epoch": self._epoch,
+                "batches_drawn": self._batches_drawn,
+            }
+            return batch, state
+
+    def next_batch(self) -> dict[str, Any]:
+        batch, _ = self.next_batch_with_state()
+        return batch
+
+    def state_dict(self) -> dict[str, Any]:
+        with self._lock:
+            return {
+                "shard_idx": self._shard_idx,
+                "seq_offset": self._seq_offset,
+                "epoch": self._epoch,
+                "batches_drawn": self._batches_drawn,
+            }
+
+    def load_state_dict(self, state: dict[str, Any]) -> None:
+        with self._lock:
+            self._generation += 1
+            self._shard_idx = int(state.get("shard_idx", 0)) % len(self.shard_paths)
+            self._seq_offset = max(0, int(state.get("seq_offset", 0)))
+            self._epoch = max(0, int(state.get("epoch", 0)))
+            self._batches_drawn = max(0, int(state.get("batches_drawn", 0)))
+            self._cur_shard = None
+            self._cur_shard_idx = -1
+
+    def close(self) -> None:
+        with self._lock:
+            self._cur_shard = None
+            self._cur_shard_idx = -1
+
+    def __enter__(self) -> "OfflineTopKKDShardStream":
+        return self
+
+    def __exit__(self, *exc_info: Any) -> None:
+        self.close()
 
 
 def _import_engram_cpu() -> Any:
@@ -1227,6 +1551,7 @@ class PrefetchingDataLoader:
         prefetch_batches: int = 4,
         num_workers: int = 1,
         device_sharding: Any = None,
+        grad_accum: int = 1,
     ) -> None:
         self.stream = stream
         self.cfg = cfg
@@ -1246,6 +1571,7 @@ class PrefetchingDataLoader:
             self._hasher = engram_hasher
 
         self._device_sharding = device_sharding
+        self._grad_accum = max(1, int(grad_accum))
         self._prefetch_batches = max(1, int(prefetch_batches))
         self._num_workers = max(1, int(num_workers))
 
@@ -1269,22 +1595,41 @@ class PrefetchingDataLoader:
 
     # -- worker loops ---------------------------------------------------------
 
-    def _build_train_batch(self, batch_np: tuple[np.ndarray, np.ndarray]) -> TrainBatch:
-        x_raw, y_raw = batch_np
+    def _build_train_batch(self, batch_np: Any) -> TrainBatch:
+        if isinstance(batch_np, dict):
+            x_raw = batch_np["input_ids"]
+            y_raw = batch_np["target_ids"]
+            kd_idx = batch_np.get("kd_topk_idx")
+            kd_lp = batch_np.get("kd_topk_logits")
+            kd_km = batch_np.get("kd_kl_mask")
+            kd_lz = batch_np.get("kd_teacher_logZ")
+        else:
+            x_raw, y_raw = batch_np
+            kd_idx = kd_lp = kd_km = kd_lz = None
         x = np.ascontiguousarray(x_raw, dtype=np.int32)
         y = np.ascontiguousarray(y_raw, dtype=np.int32)
         if self._vocab_size is not None:
             for field_name, arr in (("input_ids", x), ("target_ids", y)):
                 if arr.size > 0:
-                    lo = int(arr.min())
-                    hi = int(arr.max())
-                    if lo < 0 or hi >= self._vocab_size:
-                        raise ValueError(
-                            f"Token IDs in {field_name} out of range "
-                            f"[0, {self._vocab_size}): min={lo}, max={hi}"
-                        )
+                    # Allow ignore_index=-100 on explicit KD targets.
+                    check = arr[arr != -100] if (field_name == "target_ids" and kd_idx is not None) else arr
+                    if check.size > 0:
+                        lo = int(check.min())
+                        hi = int(check.max())
+                        if lo < 0 or hi >= self._vocab_size:
+                            raise ValueError(
+                                f"Token IDs in {field_name} out of range "
+                                f"[0, {self._vocab_size}): min={lo}, max={hi}"
+                            )
         if self._hasher is None:
-            return TrainBatch(input_ids=x, target_ids=y)
+            return TrainBatch(
+                input_ids=x,
+                target_ids=y,
+                kd_topk_idx=kd_idx,
+                kd_topk_logits=kd_lp,
+                kd_kl_mask=kd_km,
+                kd_teacher_logZ=kd_lz,
+            )
         eb = self._hasher.hash_batch(x)
         indices = np.ascontiguousarray(eb.indices, dtype=np.int32) if eb.indices is not None else None
         signs = np.ascontiguousarray(eb.signs, dtype=np.int8) if eb.signs is not None else None
@@ -1295,6 +1640,10 @@ class PrefetchingDataLoader:
             engram_indices=indices,
             engram_signs=signs,
             engram_c0=c0,
+            kd_topk_idx=kd_idx,
+            kd_topk_logits=kd_lp,
+            kd_kl_mask=kd_km,
+            kd_teacher_logZ=kd_lz,
         )
 
     def _fetch_from_stream(self, stream_gen: Optional[int] = None) -> tuple[TrainBatch, Any]:
@@ -1358,28 +1707,45 @@ class PrefetchingDataLoader:
     ) -> None:
         import jax
 
+        ga = self._grad_accum
         while not stop_ev.is_set():
-            try:
-                kind, payload = in_q.get(timeout=0.1)
-            except queue.Empty:
-                continue
-            if kind == "error":
+            group: list[TrainBatch] = []
+            last_state: Any = None
+            while len(group) < ga and not stop_ev.is_set():
                 try:
-                    out_q.put((kind, payload), timeout=0.1)
-                except queue.Full:
-                    pass
-                stop_ev.set()
+                    kind, payload = in_q.get(timeout=0.1)
+                except queue.Empty:
+                    continue
+                if kind == "error":
+                    try:
+                        out_q.put((kind, payload), timeout=0.1)
+                    except queue.Full:
+                        pass
+                    stop_ev.set()
+                    return
+                tb, st = payload
+                group.append(tb)
+                last_state = st
+            if stop_ev.is_set() or len(group) < ga:
                 return
-            train_batch, state = payload
             try:
-                fields = {
-                    f: getattr(train_batch, f)
-                    for f in train_batch._fields
-                    if getattr(train_batch, f) is not None
-                }
+                if ga == 1:
+                    tb0 = group[0]
+                    fields = {
+                        f: getattr(tb0, f)
+                        for f in tb0._fields
+                        if getattr(tb0, f) is not None
+                    }
+                else:
+                    fields = {}
+                    for f in TrainBatch._fields:
+                        vals = [getattr(tb, f) for tb in group]
+                        if vals[0] is None:
+                            continue
+                        fields[f] = np.stack([np.asarray(v) for v in vals], axis=0)
                 dev_fields = jax.device_put(fields, self._device_sharding)
                 dev_batch = TrainBatch(
-                    **{f: dev_fields.get(f) for f in train_batch._fields}
+                    **{f: dev_fields.get(f) for f in TrainBatch._fields}
                 )
             except BaseException as exc:
                 if not stop_ev.is_set():
@@ -1391,7 +1757,7 @@ class PrefetchingDataLoader:
                         pass
                     stop_ev.set()
                 return
-            if not self._put_item(stop_ev, out_q, ("batch", (dev_batch, state))):
+            if not self._put_item(stop_ev, out_q, ("batch", (dev_batch, last_state))):
                 return
 
     # -- consumer API ----------------------------------------------------------
