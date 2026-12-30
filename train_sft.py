@@ -34,7 +34,7 @@ from config import (
     get_preset_config,
 )
 from data import CUDAStreamPrefetcher
-from fp8_utils import apply_fp8_training
+from fp8_utils import apply_fp8_training, recommend_fp8_recipe
 from model import (
     build_model,
     convert_state_dict_to_unfused,
@@ -1325,7 +1325,14 @@ def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
         help="Disable custom fused Triton kernels (add+RMSNorm, QK-Norm+RoPE, SwiGLU)",
     )
     p.add_argument("--fp8", action="store_true")
-    p.add_argument("--fp8-recipe", type=str, default="tensorwise", choices=["tensorwise", "rowwise"])
+    p.add_argument(
+        "--fp8-recipe",
+        type=str,
+        default="auto",
+        choices=["auto", "tensorwise", "rowwise"],
+        help="FP8 recipe: 'auto' resolves via fp8_utils.recommend_fp8_recipe "
+        "(rowwise for looped R>1 models, tensorwise otherwise).",
+    )
     p.add_argument(
         "--fp8-ce",
         action="store_true",
@@ -1657,6 +1664,9 @@ def train_sft(
     # Audit trail for iterative rounds (--ckpt handoffs): recorded into every
     # checkpoint this run writes so RFT/RL iterations stay traceable.
     init_from_meta: dict[str, Any] = {}
+    # When --fp8 is on, weight loading is DEFERRED until after apply_fp8_training so
+    # Float8Linear modules exist to receive the checkpoint entries (mirrors train.py).
+    pending_state_dict: Optional[dict[str, Any]] = None
     if resume_payload is not None:
         cfg = ModelConfig.from_dict(resume_payload["config"])
         cfg.ce_chunk_size = args.ce_chunk_size
@@ -1666,9 +1676,12 @@ def train_sft(
         cfg.engram_dropout = engram_dropout
         _resolve_fp8_ce(cfg, args)
         model = build_model(cfg, load_canon_from_tokenizer=False)
-        model.load_state_dict(
-            _strip_wrapper_prefixes(dict(resume_payload["model_state_dict"])), strict=True
-        )
+        if args.fp8:
+            pending_state_dict = _strip_wrapper_prefixes(dict(resume_payload["model_state_dict"]))
+        else:
+            model.load_state_dict(
+                _strip_wrapper_prefixes(dict(resume_payload["model_state_dict"])), strict=True
+            )
     elif args.ckpt:
         ckpt_payload = _safe_torch_load(Path(args.ckpt), map_location="cpu")
         cfg = ModelConfig.from_dict(ckpt_payload["config"])
@@ -1679,9 +1692,12 @@ def train_sft(
         cfg.engram_dropout = engram_dropout
         _resolve_fp8_ce(cfg, args)
         model = build_model(cfg, load_canon_from_tokenizer=False)
-        model.load_state_dict(
-            _strip_wrapper_prefixes(dict(ckpt_payload["model_state_dict"])), strict=True
-        )
+        if args.fp8:
+            pending_state_dict = _strip_wrapper_prefixes(dict(ckpt_payload["model_state_dict"]))
+        else:
+            model.load_state_dict(
+                _strip_wrapper_prefixes(dict(ckpt_payload["model_state_dict"])), strict=True
+            )
         src_stage = ckpt_payload.get("stage", "")
         src_merge = ckpt_payload.get("merge_meta")
         init_from_meta = {
@@ -1816,14 +1832,36 @@ def train_sft(
     model.set_grad_checkpointing(ckpt_mode)
     model.set_sdpa_backend(args.sdpa_backend)
     model.set_fused_ops(not args.no_fused_ops)
+    # Resolve the FP8 recipe once the model config is known ('auto' -> rowwise for
+    # looped R>1 models, tensorwise otherwise; matches train.py / train_kd.py).
+    fp8_recipe = args.fp8_recipe
+    if fp8_recipe == "auto":
+        fp8_recipe = recommend_fp8_recipe(
+            bool(getattr(cfg, "is_looped", False)),
+            int(getattr(cfg, "default_num_loops", 1)),
+        )
     model.to(device)
     if args.fp8:
-        fp8_stats = apply_fp8_training(model, recipe=args.fp8_recipe)
+        fp8_stats = apply_fp8_training(model, recipe=fp8_recipe)
         print(
-            f"[sft-fp8] recipe={args.fp8_recipe} converted={fp8_stats['converted']} "
+            f"[sft-fp8] recipe={fp8_recipe} converted={fp8_stats['converted']} "
             f"skipped={fp8_stats['skipped']}",
             flush=True,
         )
+    if pending_state_dict is not None:
+        # Deferred load (fp8 runs): Float8Linear modules now exist to receive the
+        # checkpoint entries, so fp8->fp8 resumes and bf16->fp8 warm starts both load.
+        model.load_state_dict(pending_state_dict, strict=True)
+        pending_state_dict = None
+    # FP8 provenance persisted into every checkpoint this run writes (recipe + the
+    # resolved fp8_ce flag) so resumes and cooldown transitions stay auditable.
+    sft_fp8_meta = {
+        "fp8": {
+            "enabled": bool(args.fp8),
+            "recipe": fp8_recipe,
+            "fp8_ce": bool(getattr(cfg, "fp8_ce", False)),
+        }
+    }
     param_counts = count_parameters(model)
 
     if tokenizer is None:
@@ -2311,6 +2349,7 @@ def train_sft(
                         "loop_range": {"min": loop_min, "max": loop_max},
                         "total_steps": total_steps,  # P1-6: LR continuity on resume
                         "max_tokens": int(args.max_tokens or 0),  # P2 round 5: budget-change detection
+                        **sft_fp8_meta,
                         **({"stage": args.stage_tag} if getattr(args, "stage_tag", "") else {}),
                         **({"init_from": init_from_meta} if init_from_meta else {}),
                     },
@@ -2345,6 +2384,7 @@ def train_sft(
                     "loop_range": {"min": loop_min, "max": loop_max},
                     "total_steps": total_steps,
                     "max_tokens": int(args.max_tokens or 0),
+                    **sft_fp8_meta,
                     **({"stage": args.stage_tag} if getattr(args, "stage_tag", "") else {}),
                     **({"init_from": init_from_meta} if init_from_meta else {}),
                 },

@@ -39,7 +39,7 @@ from config import (
     get_preset_config,
 )
 from data import BinShardStream, CUDAStreamPrefetcher, parse_source_weights
-from fp8_utils import apply_fp8_training
+from fp8_utils import apply_fp8_training, recommend_fp8_recipe
 from logit_shards import (
     DEFAULT_INTERLEAVE_SHARDS,
     MAX_INTERLEAVE_SHARDS,
@@ -49,7 +49,13 @@ from logit_shards import (
     discover_logit_shards,
     read_logit_shard_header,
 )
-from losses import chunked_linear_cross_entropy, chunked_topk_kd_loss, chunked_topk_kd_loss_multi
+from losses import (
+    chunked_linear_cross_entropy,
+    chunked_quad_rbf_cross_entropy,
+    chunked_topk_kd_loss,
+    chunked_topk_kd_loss_multi,
+    quad_rbf_weight_h2,
+)
 from model import build_model, count_parameters, resolve_loop_range
 from optim import build_optimizer, load_optimizer_state_compat
 from tokenizer_utils import load_qwen_tokenizer
@@ -1399,7 +1405,14 @@ def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
         choices=["auto", "cudnn", "flash", "efficient", "math"],
     )
     p.add_argument("--fp8", action="store_true")
-    p.add_argument("--fp8-recipe", type=str, default="tensorwise", choices=["tensorwise", "rowwise"])
+    p.add_argument(
+        "--fp8-recipe",
+        type=str,
+        default="auto",
+        choices=["auto", "tensorwise", "rowwise"],
+        help="FP8 recipe: 'auto' resolves via fp8_utils.recommend_fp8_recipe "
+        "(rowwise for looped R>1 models, tensorwise otherwise).",
+    )
     p.add_argument(
         "--fp8-ce",
         action="store_true",
@@ -1600,12 +1613,31 @@ def _extract_student_topk_logprobs(
     top_k: int,
     chunk_size: int = 1024,
     vocab_bias: Optional[torch.Tensor] = None,
+    quad_emb: Optional[torch.Tensor] = None,
+    c_det: Optional[torch.Tensor] = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """Chunked stop-grad top-K full-vocab logprobs from final exit hidden states."""
+    """Chunked stop-grad top-K full-vocab logprobs from final exit hidden states.
+
+    When `quad_emb` + `c_det` are provided (Quad-RBF head active), the logits include
+    the same Signed Hermite-2 term `c_det * <q, w2_v>` (w2 = w^2 - mean_dim0(w^2)) as
+    `chunked_topk_kd_loss`, so self-distillation targets match the student's actual
+    logits. Omitting the term here was a P0 correctness bug (max logit diff ~0.31).
+    """
     orig_shape = hidden_emb.shape[:-1]
     x = hidden_emb.detach().reshape(-1, hidden_emb.shape[-1])
     w = weight.detach()
     b = vocab_bias.detach() if vocab_bias is not None else None
+    use_quad = quad_emb is not None and c_det is not None
+    if use_quad:
+        q = quad_emb.detach().reshape(-1, quad_emb.shape[-1])
+        if q.shape != x.shape:
+            raise ValueError(
+                f"quad_emb shape {tuple(q.shape)} != hidden_emb shape {tuple(x.shape)}"
+            )
+        c_f = c_det.detach().float().reshape(())
+    else:
+        q = None
+        c_f = None
     N = x.shape[0]
     V = w.shape[0]
     k_eff = min(int(top_k), V)
@@ -1616,14 +1648,44 @@ def _extract_student_topk_logprobs(
     with torch.amp.autocast(device_type=x.device.type, enabled=False):
         w_f = w.float()
         b_f = b.float() if b is not None else None
+        w2_f = quad_rbf_weight_h2(w, torch.float32) if use_quad else None
         for start in range(0, N, cs):
             end = min(start + cs, N)
             logits_c = F.linear(x[start:end].float(), w_f, b_f)
+            if use_quad:
+                logits_c = logits_c + c_f * (q[start:end].float() @ w2_f.t())
             lse_c = torch.logsumexp(logits_c, dim=-1, keepdim=True)
             vals_c, idx_c = torch.topk(logits_c, k=k_eff, dim=-1)
             out_idx[start:end] = idx_c
             out_lp[start:end] = vals_c - lse_c
     return out_idx.view(*orig_shape, k_eff), out_lp.view(*orig_shape, k_eff)
+
+
+def _expand_compact_stride2(
+    topk_ids: torch.Tensor,
+    topk_logprobs: torch.Tensor,
+    topk_logz: Optional[torch.Tensor],
+    seq_len: int,
+) -> tuple[torch.Tensor, torch.Tensor, Optional[torch.Tensor]]:
+    """Expand compact stride-2 shard tensors to the full-T layout on-device.
+
+    Compact stride-2 shards store logits only at even positions 0, 2, 4, ... with
+    shape (B, ceil(T/2), K). Scattering them into zero-initialized (B, T, K) buffers
+    at even positions reproduces exactly what a non-compact stride-2 shard yields
+    (odd slots stay zero and kl_mask is already False there), so the KD loss needs no
+    compact-specific code path. Runs on-device right after the halved H2D copy.
+    """
+    B, n_steps, K = topk_ids.shape
+    T = int(seq_len)
+    ids_full = torch.zeros((B, T, K), dtype=topk_ids.dtype, device=topk_ids.device)
+    lp_full = torch.zeros((B, T, K), dtype=topk_logprobs.dtype, device=topk_logprobs.device)
+    ids_full[:, 0 : 2 * n_steps : 2] = topk_ids
+    lp_full[:, 0 : 2 * n_steps : 2] = topk_logprobs
+    logz_full: Optional[torch.Tensor] = None
+    if topk_logz is not None:
+        logz_full = torch.zeros((B, T), dtype=topk_logz.dtype, device=topk_logz.device)
+        logz_full[:, 0 : 2 * n_steps : 2] = topk_logz
+    return ids_full, lp_full, logz_full
 
 
 def _compute_step_alpha(alpha_start: float, alpha_end: float, step: int, total_steps: int) -> float:
@@ -1830,6 +1892,10 @@ def train_kd(
         else None
     )
 
+    # When --fp8 is on, weight loading is DEFERRED until after apply_fp8_training so
+    # Float8Linear modules exist to receive the checkpoint entries (mirrors train.py;
+    # loading first would mismatch Float8Linear state-dict keys on fp8 resumes).
+    pending_state_dict: Optional[dict[str, Any]] = None
     if resume_payload is not None:
         cfg = ModelConfig.from_dict(resume_payload["config"])
         cfg.ce_chunk_size = args.ce_chunk_size
@@ -1841,7 +1907,10 @@ def train_kd(
             cfg.engram_dropout = float(engram_dropout_override)
         saved_canon = resume_payload["model_state_dict"].get("engram_table.canon_table")
         student = build_model(cfg, canon_table=saved_canon, load_canon_from_tokenizer=False)
-        student.load_state_dict(dict(resume_payload["model_state_dict"]), strict=True)
+        if args.fp8:
+            pending_state_dict = dict(resume_payload["model_state_dict"])
+        else:
+            student.load_state_dict(dict(resume_payload["model_state_dict"]), strict=True)
     elif args.student_ckpt:
         ckpt_payload = torch.load(Path(args.student_ckpt), map_location="cpu", weights_only=False)
         cfg = ModelConfig.from_dict(ckpt_payload["config"])
@@ -1854,7 +1923,10 @@ def train_kd(
             cfg.engram_dropout = float(engram_dropout_override)
         saved_canon = ckpt_payload["model_state_dict"].get("engram_table.canon_table")
         student = build_model(cfg, canon_table=saved_canon, load_canon_from_tokenizer=False)
-        student.load_state_dict(dict(ckpt_payload["model_state_dict"]), strict=True)
+        if args.fp8:
+            pending_state_dict = dict(ckpt_payload["model_state_dict"])
+        else:
+            student.load_state_dict(dict(ckpt_payload["model_state_dict"]), strict=True)
         del ckpt_payload
     else:
         ov: dict[str, Any] = {
@@ -1963,14 +2035,27 @@ def train_kd(
     student.set_grad_checkpointing(ckpt_mode)
     student.set_sdpa_backend(args.sdpa_backend)
     student.set_fused_ops(not args.no_fused_ops)
+    # Resolve the FP8 recipe once the model config is known ('auto' -> rowwise for
+    # looped R>1 models, tensorwise otherwise; matches train.py).
+    fp8_recipe = args.fp8_recipe
+    if fp8_recipe == "auto":
+        fp8_recipe = recommend_fp8_recipe(
+            bool(getattr(cfg, "is_looped", False)),
+            int(getattr(cfg, "default_num_loops", 1)),
+        )
     student.to(device)
     if args.fp8:
-        fp8_stats = apply_fp8_training(student, recipe=args.fp8_recipe)
+        fp8_stats = apply_fp8_training(student, recipe=fp8_recipe)
         print(
-            f"[kd-fp8] recipe={args.fp8_recipe} converted={fp8_stats['converted']} "
+            f"[kd-fp8] recipe={fp8_recipe} converted={fp8_stats['converted']} "
             f"skipped={fp8_stats['skipped']}",
             flush=True,
         )
+    if pending_state_dict is not None:
+        # Deferred load (fp8 runs): Float8Linear modules now exist to receive the
+        # checkpoint entries, so fp8->fp8 resumes and bf16->fp8 warm starts both load.
+        student.load_state_dict(pending_state_dict, strict=True)
+        pending_state_dict = None
     param_counts = count_parameters(student)
 
     teacher_vllm_url = str(getattr(args, "teacher_vllm_url", "") or "").strip()
@@ -1982,6 +2067,7 @@ def train_kd(
         raise ValueError("Cannot specify both --teacher-logits-dir and --teacher-vllm-url")
 
     offline_logits_mode = bool(teacher_logits_dir)
+    offline_compact_stride2 = False  # set once the offline stream is constructed
     teacher: Optional[nn.Module] = None
     vllm_teacher: Optional[VLLMTeacherClient] = None
     teacher_chunk_size = (
@@ -2219,6 +2305,20 @@ def train_kd(
             except Exception:
                 pass
         offline_stream = stream_cls(**offline_kwargs)
+        # Compact stride-2 shards return halved (B, ceil(T/2), K) logit tensors; the
+        # training loop expands them to full-T on-device right after the H2D copy.
+        offline_compact_stride2 = bool(
+            offline_logits_mode
+            and offline_stream is not None
+            and bool(getattr(offline_stream, "compact_stride2", False))
+            and int(getattr(offline_stream, "stride", 1)) == 2
+        )
+        if offline_compact_stride2:
+            print(
+                "[kd] compact_stride2 shards detected: expanding logits to full-T "
+                "on-device after the halved H2D copy",
+                flush=True,
+            )
         if stream_cls is InterleavedLogitShardStream:
             print(
                 f"[kd] interleaved shard stream active: K={interleave_k} over "
@@ -2404,7 +2504,11 @@ def train_kd(
 
     kd_extra_meta = {
         "loop_range": {"min": loop_min, "max": loop_max},
-        "fp8": {"enabled": bool(args.fp8), "recipe": args.fp8_recipe},
+        "fp8": {
+            "enabled": bool(args.fp8),
+            "recipe": fp8_recipe,
+            "fp8_ce": bool(getattr(cfg, "fp8_ce", False)),
+        },
         "sft_data": bool(sft_data_path),
         "sft_assistant_only": sft_assistant_only if sft_data_path else False,
         "teacher_backend": (
@@ -2486,6 +2590,13 @@ def train_kd(
     t_log = time.perf_counter()
     tokens_since_log = 0
     real_tokens_seen = 0
+    # Device-side token counters: per-step increments accumulate on-device and are
+    # read back only on log/eval/checkpoint steps (kills the per-step .item() D2H sync
+    # in masked/GKD KD). Host mirrors refresh at those flush points only.
+    tokens_seen_t = torch.zeros((), dtype=torch.int64, device=device)
+    tokens_seen_t.fill_(int(tokens_seen))
+    real_tokens_seen_t = torch.zeros((), dtype=torch.int64, device=device)
+    tokens_since_log_t = torch.zeros((), dtype=torch.int64, device=device)
     accum_loss = torch.zeros((), dtype=torch.float32, device=device)
     accum_kl = torch.zeros((), dtype=torch.float32, device=device)
     accum_ce = torch.zeros((), dtype=torch.float32, device=device)
@@ -2494,6 +2605,18 @@ def train_kd(
     skipped_steps = 0
     sync_ckpt = bool(getattr(args, "sync_checkpoints", False))
     _step_takes_found_inf = "found_inf" in inspect.signature(optimizer.step).parameters
+
+    def _supports_kwarg(fn: Callable, name: str) -> bool:
+        try:
+            return name in inspect.signature(fn).parameters
+        except (TypeError, ValueError):
+            return False
+
+    # Branch 2 interface detection: LoopedTransformer.forward gains a `min_exit_r`
+    # kwarg that skips dead early exits (r < r_min_sup, zero loss weight) in KD.
+    # Legacy model.py lacks it; the signature guard keeps both worlds working.
+    _student_supports_min_exit_r = _supports_kwarg(raw_student.forward, "min_exit_r")
+    _kd_r_min_sup = max(0, int(getattr(cfg, "r_min_sup", 0)))
     has_token_masking = (
         (offline_logits_mode and bool(getattr(offline_stream, "explicit_targets", False)))
         or bool(sft_data_path)
@@ -2521,7 +2644,6 @@ def train_kd(
                 step_num_loops = None
 
             step_alpha = _compute_step_alpha(args.alpha, alpha_end, step, total_steps)
-            step_tokens = 0
             step_real_tokens_t = (
                 torch.zeros((), dtype=torch.int64, device=device) if has_token_masking else None
             )
@@ -2604,6 +2726,15 @@ def train_kd(
                     )
                     if len(batch_items) == 6:
                         x, y, topk_idx, topk_logits, kl_mask, raw_logz = batch_items
+                        if offline_compact_stride2:
+                            # Compact stride-2 shards store logits only at even
+                            # positions (B, ceil(T/2), K). Expand to the full-T layout
+                            # on-device right after the (halved) H2D copy so the KD loss
+                            # sees exactly the same tensors as a non-compact stride-2
+                            # shard (odd slots zero; kl_mask is already False there).
+                            topk_idx, topk_logits, raw_logz = _expand_compact_stride2(
+                                topk_idx, topk_logits, raw_logz, int(x.shape[1])
+                            )
                         # Offline shards store full-vocab log-probabilities at T=1.0 and
                         # relative logZ_T = logsumexp((z - lse_1) / T); only pass teacher_logZ
                         # when T != 1.0 and shard logz_temperature matches args.temperature.
@@ -2615,6 +2746,11 @@ def train_kd(
                             teacher_logZ = raw_logz
                     else:
                         x, y, topk_idx, topk_logits, kl_mask = batch_items
+                        raw_logz = None
+                        if offline_compact_stride2:
+                            topk_idx, topk_logits, raw_logz = _expand_compact_stride2(
+                                topk_idx, topk_logits, None, int(x.shape[1])
+                            )
                     if step_real_tokens_t is not None and prefetched_mbs is None:
                         step_real_tokens_t = step_real_tokens_t + (y != -100).sum().to(torch.int64)
                 elif on_policy_gkd:
@@ -2645,7 +2781,6 @@ def train_kd(
                         )
                         if step_real_tokens_t is not None:
                             step_real_tokens_t = step_real_tokens_t + kl_mask.sum().to(torch.int64)
-                    step_tokens += int(kl_mask.sum().item())
                     if vllm_teacher is not None:
                         topk_idx, topk_logits = vllm_teacher.extract_topk(
                             x, top_k=args.top_k, targets=y
@@ -2726,6 +2861,20 @@ def train_kd(
                     micro_kl_weights[mb_idx] if micro_kl_weights is not None else inv_grad_accum
                 )
                 with autocast_ctx():
+                    # Dead-exit skip (Branch 2 `min_exit_r` interface): when neither
+                    # self-distillation nor margin-rank consumes the early exits, exits
+                    # with r < r_min_sup carry zero loss weight and can be skipped
+                    # entirely. Guarded by the signature check above so legacy model.py
+                    # (no min_exit_r kwarg) keeps the full-compute path unchanged.
+                    min_exit_kw: dict[str, Any] = {}
+                    if (
+                        _student_supports_min_exit_r
+                        and want_all_exits
+                        and self_distill_weight == 0.0
+                        and margin_rank_weight == 0.0
+                        and _kd_r_min_sup > 0
+                    ):
+                        min_exit_kw["min_exit_r"] = _kd_r_min_sup
                     out = student(
                         x,
                         targets=None,
@@ -2733,15 +2882,30 @@ def train_kd(
                         return_logits=False,
                         return_exit_hiddens=want_all_exits,
                         return_final_hidden=not want_all_exits,
+                        **min_exit_kw,
                     )
                     if want_all_exits:
                         h_exits = out.exit_hiddens
                         assert h_exits is not None and len(h_exits) >= 1
                         q_exits = out.exit_quad_hiddens
+                        # A Branch-2 model honoring min_exit_r returns a SHORTENED exit
+                        # list (exits r < min_exit_r skipped, order preserved). Detect the
+                        # shrink and remap the exit-index -> r mapping so exit weights
+                        # stay aligned (exit i corresponds to r = exit_r_offset + i).
+                        exit_r_offset = 0
+                        if min_exit_kw:
+                            n_loops_expected = (
+                                int(step_num_loops)
+                                if step_num_loops is not None
+                                else int(cfg.default_num_loops)
+                            )
+                            if len(h_exits) < n_loops_expected:
+                                exit_r_offset = n_loops_expected - len(h_exits)
                     else:
                         assert out.final_hidden is not None
                         h_exits = [out.final_hidden]
                         q_exits = [out.final_quad_hidden] if out.final_quad_hidden is not None else None
+                        exit_r_offset = 0
 
                     # Quad-RBF head: pass quad embeddings + c_det to the KD loss so
                     # the student logits include c_det * <q, w_v^2 - mean(w^2)>.
@@ -2769,7 +2933,12 @@ def train_kd(
                     else:
                         exits_to_use = h_exits
                         q_to_use = q_exits if q_exits is not None else [None] * len(h_exits)
-                        weights = raw_student._get_exit_weights(len(h_exits))
+                        # Remap for a shortened (min_exit_r-skipped) exit list: exit i is
+                        # loop r = exit_r_offset + i, so slice the full weight vector
+                        # (the skipped head entries are zero-weight under r_min_sup, so
+                        # the slice keeps the same normalization as the full vector).
+                        all_weights = raw_student._get_exit_weights(exit_r_offset + len(h_exits))
+                        weights = all_weights[exit_r_offset:]
 
                     step_total_scaled = None
                     step_kl = torch.zeros((), dtype=torch.float32, device=device)
@@ -2892,16 +3061,21 @@ def train_kd(
 
                     # B4: optional stop-grad self-distillation from exit R to intermediate exits r < R
                     if self_distill_weight > 0.0 and len(h_exits) > 1:
+                        # P0 fix (Quad-RBF head): the self-distill teacher top-K and the
+                        # early-exit student logits must include the same c_det * <q, w2>
+                        # term as the main KD loss whenever the quad head is active.
                         self_idx, self_lp = _extract_student_topk_logprobs(
                             h_exits[-1],
                             raw_student.tok_emb.weight,
                             top_k=self_distill_top_k,
                             chunk_size=args.ce_chunk_size,
                             vocab_bias=student_vocab_bias,
+                            quad_emb=(q_exits[-1] if q_exits is not None else None),
+                            c_det=student_quad_c,
                         )
                         n_early = len(h_exits) - 1
                         sd_sum = torch.zeros((), dtype=torch.float32, device=device)
-                        for h_emb_early in h_exits[:-1]:
+                        for e_idx, h_emb_early in enumerate(h_exits[:-1]):
                             _, sd_kl_r, _ = chunked_topk_kd_loss(
                                 h_emb_early,
                                 raw_student.tok_emb.weight,
@@ -2914,6 +3088,9 @@ def train_kd(
                                 tail_bucket=(self_distill_temp == 1.0),
                                 backend=kd_backend,
                                 bias=student_vocab_bias,
+                                quad_emb=(q_exits[e_idx] if q_exits is not None else None),
+                                weight_h2=student_quad_w2,
+                                c_det=student_quad_c,
                             )
                             sd_sum = sd_sum + sd_kl_r
                         step_total_scaled = step_total_scaled + (
@@ -2923,15 +3100,35 @@ def train_kd(
                     # B4: optional detached monotonic margin-rank loss relu(m - (s_R - stop_grad(s_r)))
                     # where s_r = -ce_r, so m - (s_R - stop_grad(s_r)) = m + ce_R - stop_grad(ce_r).
                     if margin_rank_weight > 0.0 and len(h_exits) > 1:
+                        # P0 fix (Quad-RBF head): use the Quad-RBF CE variant so ce_R and
+                        # the detached ce_r both include c_det * <q, w2> whenever the quad
+                        # head is active (previously the term was silently omitted).
+                        use_quad_mr = (
+                            bool(getattr(cfg, "use_quad_rbf_head", False))
+                            and q_exits is not None
+                            and student_quad_c is not None
+                        )
                         if final_ce_for_margin is None or step_alpha >= 1.0:
-                            ce_R = chunked_linear_cross_entropy(
-                                h_exits[-1],
-                                raw_student.tok_emb.weight,
-                                y,
-                                chunk_size=args.ce_chunk_size,
-                                backend=args.ce_backend,
-                                bias=student_vocab_bias,
-                            )
+                            if use_quad_mr:
+                                ce_R = chunked_quad_rbf_cross_entropy(
+                                    h_exits[-1],
+                                    q_exits[-1],
+                                    raw_student.tok_emb.weight,
+                                    y,
+                                    chunk_size=args.ce_chunk_size,
+                                    backend=args.ce_backend,
+                                    bias=student_vocab_bias,
+                                    c_det=student_quad_c,
+                                )
+                            else:
+                                ce_R = chunked_linear_cross_entropy(
+                                    h_exits[-1],
+                                    raw_student.tok_emb.weight,
+                                    y,
+                                    chunk_size=args.ce_chunk_size,
+                                    backend=args.ce_backend,
+                                    bias=student_vocab_bias,
+                                )
                         else:
                             ce_R = final_ce_for_margin
                         n_early = len(h_exits) - 1
@@ -2941,16 +3138,28 @@ def train_kd(
                             if student_vocab_bias is not None
                             else None
                         )
-                        for h_emb_early in h_exits[:-1]:
+                        for e_idx, h_emb_early in enumerate(h_exits[:-1]):
                             with torch.no_grad():
-                                ce_r_det = chunked_linear_cross_entropy(
-                                    h_emb_early.detach(),
-                                    raw_student.tok_emb.weight.detach(),
-                                    y,
-                                    chunk_size=args.ce_chunk_size,
-                                    backend=args.ce_backend,
-                                    bias=det_vocab_bias,
-                                )
+                                if use_quad_mr:
+                                    ce_r_det = chunked_quad_rbf_cross_entropy(
+                                        h_emb_early.detach(),
+                                        q_exits[e_idx].detach(),
+                                        raw_student.tok_emb.weight.detach(),
+                                        y,
+                                        chunk_size=args.ce_chunk_size,
+                                        backend=args.ce_backend,
+                                        bias=det_vocab_bias,
+                                        c_det=student_quad_c.detach(),
+                                    )
+                                else:
+                                    ce_r_det = chunked_linear_cross_entropy(
+                                        h_emb_early.detach(),
+                                        raw_student.tok_emb.weight.detach(),
+                                        y,
+                                        chunk_size=args.ce_chunk_size,
+                                        backend=args.ce_backend,
+                                        bias=det_vocab_bias,
+                                    )
                             mr_sum = mr_sum + F.relu(margin_rank_margin + ce_R - ce_r_det)
                         step_total_scaled = step_total_scaled + (
                             margin_rank_weight * (mr_sum / float(n_early)) * mb_ce_w
@@ -3022,15 +3231,10 @@ def train_kd(
                             else:
                                 optimizer.step()
                     elif _step_takes_found_inf:
-                        # Zero non-finite grads device-side and hand step_nonfinite to
-                        # MuonAdamW.step(found_inf=...) for an exact zero-sync no-op.
-                        for p in student.parameters():
-                            if p.grad is not None:
-                                if p.grad.is_sparse:
-                                    p.grad = p.grad.coalesce()
-                                    p.grad.values().masked_fill_(step_nonfinite, 0.0)
-                                else:
-                                    p.grad.masked_fill_(step_nonfinite, 0.0)
+                        # MuonAdamW.step(found_inf=...) gates the whole step device-side
+                        # (momentum, weight decay, update), so the per-grad NaN cleaning
+                        # here is redundant: the optimizer is the single cleaning point.
+                        # Hand the flag straight through, zero syncs.
                         optimizer.step(found_inf=step_nonfinite)
                     else:
                         if bool(step_nonfinite.item()):
@@ -3059,15 +3263,25 @@ def train_kd(
                 ema.update(raw_student)
                 ema._step_nonfinite = None
 
-            step_real_inc = (
-                int(step_real_tokens_t.item())
-                if (has_token_masking and step_real_tokens_t is not None)
-                else tokens_per_step
-            )
-            real_tokens_seen += step_real_inc
-            step_tok_inc = step_tokens if on_policy_gkd else (step_real_inc if has_token_masking else tokens_per_step)
-            tokens_seen += step_tok_inc
-            tokens_since_log += step_tok_inc
+            # Accumulate this step's token increment on-device (zero host syncs).
+            if has_token_masking and step_real_tokens_t is not None:
+                tokens_seen_t += step_real_tokens_t
+                real_tokens_seen_t += step_real_tokens_t
+                tokens_since_log_t += step_real_tokens_t
+            else:
+                tokens_seen_t += int(tokens_per_step)
+                tokens_since_log_t += int(tokens_per_step)
+            # Flush the host mirrors only where the host actually consumes them (log,
+            # eval, checkpoint, final step): one fused D2H read per flush point.
+            eval_step_now = (args.eval_every > 0 and step % args.eval_every == 0) or step == total_steps
+            save_step_now = args.save_every > 0 and step % args.save_every == 0
+            if is_log_step or eval_step_now or save_step_now:
+                ts_v, rs_v, sl_v = torch.stack(
+                    (tokens_seen_t, real_tokens_seen_t, tokens_since_log_t)
+                ).tolist()
+                tokens_seen = int(ts_v)
+                real_tokens_seen = int(rs_v)
+                tokens_since_log = int(sl_v)
 
             if is_log_step:
                 if cached_log_vals is not None:
@@ -3107,6 +3321,7 @@ def train_kd(
                     f.write(json.dumps(rec) + "\n")
                 t_log = time.perf_counter()
                 tokens_since_log = 0
+                tokens_since_log_t.zero_()
 
             best_improved = False
             if (args.eval_every > 0 and step % args.eval_every == 0) or step == total_steps:

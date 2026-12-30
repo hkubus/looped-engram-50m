@@ -2385,7 +2385,19 @@ def extract_shards(
             + ". Pass the corresponding --no-* flag(s) explicitly or use --backend vllm-hook / --backend hf."
         )
     eff_gold = bool(force_include_gold and supports_gold)
-    eff_logz = bool(store_logz and supports_logz)
+    # Skip zero logZ at T=1.0: under the relative-logZ trick, logZ_1 relative to the
+    # stored T=1 log-probs is identically 0, so storing it wastes 2 bytes/pos plus a
+    # fp16 conversion pass. KD at T=1.0 needs no logZ (top-K logprobs are exact there).
+    eff_logz = bool(
+        store_logz and supports_logz and abs(float(logz_temperature) - 1.0) > 1e-6
+    )
+    if store_logz and supports_logz and not eff_logz:
+        print(
+            f"[extract] --store-logz with logz-temperature={logz_temperature}: logZ is "
+            "identically zero at T=1.0 under the relative-logZ trick; skipping logZ "
+            "storage (KD at T=1.0 needs none). Pass --logz-temperature != 1.0 to store it.",
+            flush=True,
+        )
 
     quant_label = infer_quantization_label(teacher, quantization or getattr(extractor, "quantization", ""))
     manifest = _LogitManifestTracker(

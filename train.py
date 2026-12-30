@@ -29,7 +29,7 @@ import uuid
 import warnings
 from contextlib import contextmanager, nullcontext
 from pathlib import Path
-from typing import Any, Optional
+from typing import Any, Callable, Optional
 
 import torch
 import torch.nn as nn
@@ -193,9 +193,13 @@ class StaticStepCUDAGraphRunner:
         self._static_scale = torch.ones((), dtype=torch.float32, device=device)
         self._last_scale_val: Optional[float] = None
         self._grads_initialized = False
-        self._warmup_counts: dict[tuple[tuple[int, int], int, Optional[int]], int] = {}
+        # Graph/warmup keys include the input dtype: replaying a graph captured
+        # under bf16 with fp32 inputs would read stale static buffers.
+        self._warmup_counts: dict[
+            tuple[tuple[int, int], torch.dtype, int, Optional[int]], int
+        ] = {}
         self._graphs: dict[
-            tuple[tuple[int, int], int, Optional[int]],
+            tuple[tuple[int, int], torch.dtype, int, Optional[int]],
             tuple[Any, torch.Tensor, torch.Tensor],
         ] = {}
 
@@ -265,7 +269,7 @@ class StaticStepCUDAGraphRunner:
     ) -> tuple[torch.Tensor, torch.Tensor]:
         self.ensure_static_grads()
         shape = (int(x.shape[0]), int(x.shape[1]))
-        key = (shape, int(aux_exit), None if num_loops is None else int(num_loops))
+        key = (shape, x.dtype, int(aux_exit), None if num_loops is None else int(num_loops))
 
         sx, sy = self._get_static_io(shape, x.dtype)
         sx.copy_(x, non_blocking=self.use_cuda_graphs)
@@ -450,6 +454,53 @@ class FineWebEduStream:
 
 def unwrap_model(model: nn.Module) -> nn.Module:
     return model._orig_mod if hasattr(model, "_orig_mod") else model
+
+
+def _enable_powlu_selective_remat(model: nn.Module) -> Callable[[], None]:
+    """Enable `ckpt=powlu` selective remat for model.py versions without native support.
+
+    Newer model.py accepts "powlu" in VALID_CKPT_MODES natively; older ones reject it.
+    This trainer-side fallback wraps model.py's module-level PowLU activation functions
+    (`powlu_m3_gated`, `fused_powlu_m3`) with non-reentrant checkpoint wrappers that are
+    active only while the unwrapped model is training with gradients enabled, so backward
+    recomputes ONLY the PowLU activation instead of storing its [B, T, 2*d_ff] output
+    (~40% of MLP activation memory at ~2% extra FLOPs). Eval/no_grad calls pass through
+    untouched. Returns a restore() callable that undoes the patch.
+    """
+    import model as model_mod
+    from torch.utils.checkpoint import checkpoint
+
+    raw = unwrap_model(model)
+    orig_gated = model_mod.powlu_m3_gated
+    orig_fused = getattr(model_mod, "fused_powlu_m3", None)
+
+    def _maybe_ckpt(fn: Callable, *args: torch.Tensor) -> torch.Tensor:
+        if (
+            raw.training
+            and torch.is_grad_enabled()
+            and any(isinstance(a, torch.Tensor) and a.requires_grad for a in args)
+        ):
+            return checkpoint(fn, *args, use_reentrant=False, preserve_rng_state=False)
+        return fn(*args)
+
+    def gated_wrapper(gate: torch.Tensor, up: torch.Tensor) -> torch.Tensor:
+        return _maybe_ckpt(orig_gated, gate, up)
+
+    model_mod.powlu_m3_gated = gated_wrapper  # type: ignore[assignment]
+    fused_wrapper: Optional[Callable] = None
+    if callable(orig_fused):
+        def fused_wrapper_fn(gate_up: torch.Tensor) -> torch.Tensor:
+            return _maybe_ckpt(orig_fused, gate_up)
+
+        fused_wrapper = fused_wrapper_fn
+        model_mod.fused_powlu_m3 = fused_wrapper_fn  # type: ignore[assignment]
+
+    def restore() -> None:
+        model_mod.powlu_m3_gated = orig_gated  # type: ignore[assignment]
+        if fused_wrapper is not None:
+            model_mod.fused_powlu_m3 = orig_fused  # type: ignore[assignment]
+
+    return restore
 
 
 def _unique_tmp_path(target: Path) -> Path:
@@ -921,17 +972,14 @@ def _snapshot_payload_to_cpu(payload: dict[str, Any]) -> dict[str, Any]:
 
     state_dict() returns live references to GPU/CPU tensors; without an
     independent copy, the background writer would serialize tensors mid-mutation
-    by the next optimizer.step. CUDA tensors are copied asynchronously to
-    pageable CPU memory and synchronized once after queueing all transfers.
+    by the next optimizer.step. CUDA tensors are copied on a side stream and
+    synchronized via a CUDA event scoped to the copies.
     """
-    has_cuda = False
 
     def _copy(obj: Any) -> Any:
-        nonlocal has_cuda
         if isinstance(obj, torch.Tensor):
             det = obj.detach()
             if det.is_cuda:
-                has_cuda = True
                 return det.to("cpu", non_blocking=True)
             return det.clone()
         if isinstance(obj, dict):
@@ -940,10 +988,31 @@ def _snapshot_payload_to_cpu(payload: dict[str, Any]) -> dict[str, Any]:
             return type(obj)(_copy(v) for v in obj)
         return obj
 
-    snap = _copy(payload)
-    if has_cuda and torch.cuda.is_available():
-        torch.cuda.synchronize()
-    return snap
+    def _probe_cuda(obj: Any) -> bool:
+        if isinstance(obj, torch.Tensor):
+            return bool(obj.is_cuda)
+        if isinstance(obj, dict):
+            return any(_probe_cuda(v) for v in obj.values())
+        if isinstance(obj, (list, tuple)):
+            return any(_probe_cuda(v) for v in obj)
+        return False
+
+    if _probe_cuda(payload) and torch.cuda.is_available():
+        # Queue the D2H copies on a dedicated side stream that only waits for the
+        # producing stream, then wait on an event recorded there. This scopes the
+        # sync to the snapshot copies instead of draining the entire device queue
+        # (a full device synchronize would also stall on unrelated prior work and
+        # async prefetch streams).
+        cur_stream = torch.cuda.current_stream()
+        copy_stream = torch.cuda.Stream(device=cur_stream.device)
+        copy_stream.wait_stream(cur_stream)
+        with torch.cuda.stream(copy_stream):
+            snap = _copy(payload)
+            evt = torch.cuda.Event()
+            evt.record(copy_stream)
+        evt.synchronize()
+        return snap
+    return _copy(payload)
 
 
 _ASYNC_CKPT_WRITER = _AsyncCheckpointWriter()
@@ -1282,8 +1351,8 @@ def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
         "--grad-checkpoint-mode",
         type=str,
         default="none",
-        choices=["none", "mlp", "every2", "loop", "full"],
-        help="Selective activation checkpointing mode (none|mlp|every2|loop|full)",
+        choices=["none", "mlp", "every2", "loop", "full", "powlu"],
+        help="Selective activation checkpointing mode (none|mlp|every2|loop|full|powlu)",
     )
     p.add_argument("--ce-chunk-size", type=int, default=1024, help="Chunk size for linear CE loss")
     p.add_argument(
@@ -1698,7 +1767,21 @@ def train(args: argparse.Namespace) -> dict:
     ckpt_mode = args.grad_checkpoint_mode
     if args.grad_checkpoint and ckpt_mode == "none":
         ckpt_mode = "full"
-    model.set_grad_checkpointing(ckpt_mode)
+    if ckpt_mode == "powlu" and "powlu" not in tuple(
+        getattr(unwrap_model(model), "VALID_CKPT_MODES", ())
+    ):
+        # Legacy model.py without a native "powlu" mode: emulate powlu-only selective
+        # remat from the trainer (checkpoint just the PowLU activation calls).
+        model.set_grad_checkpointing("none")
+        _powlu_remat_restore = _enable_powlu_selective_remat(model)
+        print(
+            "[train] ckpt=powlu: model.py has no native powlu mode; using trainer-side "
+            "PowLU-only selective remat",
+            flush=True,
+        )
+    else:
+        model.set_grad_checkpointing(ckpt_mode)
+        _powlu_remat_restore = None
     model.set_sdpa_backend(args.sdpa_backend)
     model.set_fused_ops(not args.no_fused_ops)
     # Move to target device BEFORE FP8 conversion so apply_fp8_training sees the
@@ -2100,6 +2183,11 @@ def train(args: argparse.Namespace) -> dict:
                     f"{prev_step_num_loops} -> {step_num_loops}",
                     flush=True,
                 )
+                # R switch invalidates every captured graph (the loop count is
+                # baked into the captured forward): drop them instead of replaying
+                # stale-R graphs or leaking one graph per curriculum phase.
+                if cg_runner is not None:
+                    cg_runner.clear()
             prev_step_num_loops = step_num_loops
 
             if cg_runner is not None:
@@ -2178,6 +2266,12 @@ def train(args: argparse.Namespace) -> dict:
             # cannot drift weights on a skipped step. Stays on device: zero
             # host syncs on non-log steps. Reset every iteration.
             step_nonfinite = None
+            # When the optimizer honors found_inf AND GradScaler is off, MuonAdamW.step
+            # gates the whole step device-side (momentum, weight decay, orthogonalized
+            # update), so the per-grad masked_fill_ NaN cleaning below is redundant:
+            # the optimizer becomes the single cleaning point (~184 masked_fill_ calls
+            # per step eliminated). Legacy optimizers and the GradScaler path keep it.
+            device_side_skip = _step_takes_found_inf and not scaler.is_enabled()
             if args.grad_clip > 0:
                 if scaler.is_enabled():
                     scaler.unscale_(optimizer)
@@ -2221,19 +2315,22 @@ def train(args: argparse.Namespace) -> dict:
                                 dense_grads,
                                 clip_coef_clamped.to(device=dense_grads[0].device),
                             )
-                            # Clean residual non-finite values (NaN*0=NaN case).
-                            # masked_fill_ with a 0-d broadcast mask is in-place and
-                            # a no-op when the group norm is finite.
-                            not_finite = ~finite
-                            for g in dense_grads:
-                                g.masked_fill_(not_finite, 0.0)
+                            if not device_side_skip:
+                                # Clean residual non-finite values (NaN*0=NaN case).
+                                # masked_fill_ with a 0-d broadcast mask is in-place and
+                                # a no-op when the group norm is finite. Skipped when the
+                                # optimizer gates the step device-side via found_inf.
+                                not_finite = ~finite
+                                for g in dense_grads:
+                                    g.masked_fill_(not_finite, 0.0)
                         for p in params:
                             if p.grad is not None and p.grad.is_sparse:
                                 p.grad = p.grad.coalesce()
                                 p.grad.values().mul_(
                                     clip_coef_clamped.to(device=p.grad.device)
                                 )
-                                p.grad.values().masked_fill_(~finite, 0.0)
+                                if not device_side_skip:
+                                    p.grad.values().masked_fill_(~finite, 0.0)
                     if backbone_clip_params:
                         grad_norm_t = norms[0]
                     if engram_clip_params:
@@ -2265,12 +2362,15 @@ def train(args: argparse.Namespace) -> dict:
                         # Zero any group whose grad norm is non-finite so NaN/Inf
                         # never reaches optimizer.step(). masked_fill_ overwrites
                         # (unlike mul by 0 which leaves NaN*0=NaN). No-op when finite.
-                        for g in dense_grads:
-                            g.masked_fill_(not_finite, 0.0)
-                        for p in params:
-                            if p.grad is not None and p.grad.is_sparse:
-                                p.grad = p.grad.coalesce()
-                                p.grad.values().masked_fill_(not_finite, 0.0)
+                        # Skipped entirely when the optimizer gates the step
+                        # device-side via found_inf (single cleaning point).
+                        if not device_side_skip:
+                            for g in dense_grads:
+                                g.masked_fill_(not_finite, 0.0)
+                            for p in params:
+                                if p.grad is not None and p.grad.is_sparse:
+                                    p.grad = p.grad.coalesce()
+                                    p.grad.values().masked_fill_(not_finite, 0.0)
                     if backbone_clip_params:
                         grad_norm_t = norms[0]
                     if engram_clip_params:
@@ -2293,7 +2393,23 @@ def train(args: argparse.Namespace) -> dict:
                     skipped_steps += 1
                     step_skipped = True
             else:
-                if is_log_step and (grad_norm_t is not None or engram_grad_norm_t is not None):
+                # found_inf-aware optimizers skip non-finite steps device-side, so the
+                # optimizer step is enqueued BEFORE the log-step host readout: the D2H
+                # sync then overlaps the optimizer kernels instead of stalling the CPU
+                # ahead of them. Legacy optimizers without found_inf keep the old
+                # read-then-maybe-skip order (their only non-finite protection).
+                log_readout_pending = is_log_step and (
+                    grad_norm_t is not None or engram_grad_norm_t is not None
+                )
+                stepped = False
+                if _step_takes_found_inf or not log_readout_pending:
+                    # Non-log step (or found_inf-capable log step): step directly with
+                    # zero host syncs. build_optimizer() returns a found_inf-aware
+                    # optimizer for both Muon and AdamW, so a non-finite step is an
+                    # exact no-op on params and optimizer state without host readback.
+                    _optimizer_step()
+                    stepped = True
+                if log_readout_pending:
                     # Log step: fuse grad_norm finiteness check and loss readout into a
                     # single device-to-host sync so logging and step guarding share one
                     # transfer.
@@ -2335,14 +2451,8 @@ def train(args: argparse.Namespace) -> dict:
                             f"skipping optimizer step (skipped_steps={skipped_steps})",
                             flush=True,
                         )
-                    else:
+                    elif not stepped:
                         _optimizer_step()
-                else:
-                    # Non-log step: step directly with zero host syncs.
-                    # build_optimizer() returns a found_inf-aware optimizer for
-                    # both Muon and AdamW, so a non-finite step is an exact
-                    # no-op on params and optimizer state without host readback.
-                    _optimizer_step()
 
             # Quad-RBF guardrail: project the raw quad_c_det parameter back into
             # the gradient-live open interval after every non-skipped optimizer
@@ -2449,7 +2559,8 @@ def train(args: argparse.Namespace) -> dict:
                 tokens_since_log = 0
 
             best_improved = False
-            if (args.eval_every > 0 and step % args.eval_every == 0) or step == total_steps:
+            eval_ran_this_step = (args.eval_every > 0 and step % args.eval_every == 0) or step == total_steps
+            if eval_ran_this_step:
                 val_loss, val_ppl = evaluate_val(
                     model, val_batches, device, autocast_ctx, num_loops=step_num_loops
                 )
@@ -2552,6 +2663,14 @@ def train(args: argparse.Namespace) -> dict:
                     sync=sync_ckpt,
                 )
 
+            # Eval and checkpoint saves stall the pipeline for seconds; leaving them
+            # inside the next log interval's dt would under-report tok/s (and keeping
+            # the pre-eval token count with a post-eval timer would over-report it), so
+            # restart the throughput window after any eval/ckpt this step.
+            if eval_ran_this_step or should_save_step or best_improved:
+                t_log = time.perf_counter()
+                tokens_since_log = 0
+
             if stopped_before_decay:
                 break
 
@@ -2589,6 +2708,10 @@ def train(args: argparse.Namespace) -> dict:
                 link_or_copy_checkpoint(final_ckpt, out_dir / "ckpt_latest.pt")
     finally:
         prefetcher.close()
+        # Undo the trainer-side ckpt=powlu patch (if any) so the module globals are
+        # left exactly as they were for any in-process caller after train() returns.
+        if _powlu_remat_restore is not None:
+            _powlu_remat_restore()
         # Ensure all background checkpoint saves and backups complete before returning.
         _ASYNC_CKPT_WRITER.join()
         _ASYNC_BACKUP.join()

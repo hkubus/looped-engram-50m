@@ -166,6 +166,86 @@ def muon_gs_project(O: torch.Tensor, W: torch.Tensor, eps: float = 1e-8) -> torc
     return (Of - (dot / w_sq) * Wf).to(dtype=O.dtype)
 
 
+# Small-dim zero-pad floor for the batched NS5/PE6 buckets: matrices whose small
+# dim is below this (e.g. the (9, 576) attn_gate_proj produced by the qkv split)
+# are zero-padded on the small dim into a bucket. Zero rows are an exact fixed
+# point of the Newton-Schulz / Polar-Express iteration (A = X@X.t() keeps zero
+# rows/cols at padded positions, so padded rows of X stay zero), which makes
+# slice-back after orthogonalization mathematically exact.
+_NS_PAD_MIN = 16
+
+
+def samuon_lite_boost_batched(
+    O_batch: torch.Tensor, U_batch: torch.Tensor, gamma: float = 2.5, eps: float = 1e-8
+) -> torch.Tensor:
+    """Batched SAMuon-lite over a (B, M, N) stack; mirrors samuon_lite_boost per matrix.
+
+    All reductions run on dim=1 (the 2D function's dim=0) so each batch element
+    performs the identical power iteration as the per-matrix path.
+    """
+    if gamma <= 1.0:
+        return O_batch
+    Of = O_batch.float()
+    Uf = U_batch.float()
+    # 1-step power iteration initialized from column sums of |U| (dim=0 in 2D).
+    v = Uf.abs().sum(dim=1)
+    v = v / v.norm(dim=1, keepdim=True).clamp(min=eps)
+    u = torch.bmm(Uf, v.unsqueeze(-1)).squeeze(-1)
+    u = u / u.norm(dim=1, keepdim=True).clamp(min=eps)
+    v = torch.bmm(Uf.transpose(1, 2), u.unsqueeze(-1)).squeeze(-1)
+    v = v / v.norm(dim=1, keepdim=True).clamp(min=eps)
+    # Decompose O into head projection along (u, v) and orthogonal bulk.
+    proj_coeff = (u * torch.bmm(Of, v.unsqueeze(-1)).squeeze(-1)).sum(dim=1)
+    O_head = proj_coeff.view(-1, 1, 1) * u.unsqueeze(2) * v.unsqueeze(1)
+    O_bulk = Of - O_head
+    return (O_head + float(gamma) * O_bulk).to(dtype=O_batch.dtype)
+
+
+def muon_gs_project_batched(
+    O_batch: torch.Tensor, W_batch: torch.Tensor, eps: float = 1e-8
+) -> torch.Tensor:
+    """Batched MuonGS over a (B, M, N) stack; mirrors muon_gs_project per matrix."""
+    Of = O_batch.float()
+    Wf = W_batch.float()
+    w_sq = (Wf * Wf).flatten(1).sum(dim=1).clamp(min=eps)
+    dot = (Of * Wf).flatten(1).sum(dim=1)
+    return (Of - (dot / w_sq).view(-1, 1, 1) * Wf).to(dtype=O_batch.dtype)
+
+
+def zeropower_via_polar_express6_gram(G: torch.Tensor, init_div: float = 1.02) -> torch.Tensor:
+    """Polar Express 6 via the small-side Gram polynomial (tall-matrix shortcut).
+
+    For tall `G` (M > N) the direct iteration only ever forms `A = X @ X.t()`
+    (N x N) and updates `X <- P_k @ X` with `P_k = a_k I + b_k A_k + c_k A_k^2`.
+    Tracking the N x N Gram `A_k` and the accumulated left multiplier `Q`
+    (`X_final = Q @ X_0`) collapses the 6 large iteration GEMMs into ONE Gram
+    GEMM (`X @ X.t`) plus ONE final apply (`Q @ X`), with tiny N x N polynomial
+    work in between (~10x fewer FLOPs for V x 64 heads). Mathematically identical
+    to zeropower_via_polar_express6 (fp32 max_diff ~1e-6); wide or square matrices
+    fall back to the direct iteration unchanged.
+    """
+    if G.ndim != 2:
+        raise ValueError(f"zeropower_via_polar_express6_gram expects 2D tensor, got {G.ndim}D")
+    # Only clearly-tall matrices (aspect >= 2) take the shortcut: near-square matrices
+    # gain nothing (the Gram is barely smaller) and accumulate ~1e-4 iteration drift.
+    if G.size(0) < 2 * G.size(1):
+        return zeropower_via_polar_express6(G, init_div=init_div)
+    work_dtype = torch.bfloat16 if G.is_cuda else torch.float32
+    X = G.to(dtype=work_dtype).t()  # (N, M) with N < M, matching the direct path
+    norm = (X.float().norm() * float(init_div)).clamp(min=1e-7).to(dtype=work_dtype)
+    X = X / norm
+    n = X.size(0)
+    A = X @ X.t()  # (n, n) Gram -- the only large GEMM besides the final apply
+    eye = torch.eye(n, dtype=A.dtype, device=A.device)
+    Q = eye.clone()
+    for a, b, c in _PE6_COEFFS:
+        P = a * eye + b * A + c * (A @ A)
+        Q = P @ Q
+        A = P @ A @ P
+    X = (Q @ X).t()
+    return X.to(dtype=G.dtype)
+
+
 @torch.no_grad()
 def hybrid_polar_gradm_step_param(
     p: torch.Tensor,
@@ -218,12 +298,9 @@ def hybrid_polar_gradm_step_param(
     M_row = M / row_norms
 
     # 64x64 feature-space whitening via Polar Express on tall V x d matrix (V >> d).
-    # Computing polar factor of M_row via Gram matrix G = M_row^T M_row in O(V d^2).
-    if M_row.shape[0] >= M_row.shape[1]:
-        # Right polar factor via tiny (d x d) inverse square root / PE-6
-        U_pol = zeropower_via_polar_express6(M_row)
-    else:
-        U_pol = zeropower_via_polar_express6(M_row)
+    # Tall matrices use the Gram-polynomial shortcut (one Gram GEMM + one final apply
+    # instead of 6 full iteration GEMMs; max_diff < 1e-5 vs the direct iteration).
+    U_pol = zeropower_via_polar_express6_gram(M_row)
 
     # Re-scale to match RMS magnitude of row-normalized update.
     scale = math.sqrt(float(M_row.shape[0]) / max(1.0, float(M_row.shape[1])))
@@ -353,6 +430,19 @@ class MuonAdamW(torch.optim.Optimizer):
             if (compile_ns and torch.cuda.is_available())
             else zeropower_via_newtonschulz5_batched
         )
+        # PE6 gets the same torch.compile treatment as NS5: --muon-pe6 previously
+        # bypassed the compiled entry point entirely.
+        self._pe6_batched_fn = (
+            torch.compile(zeropower_via_polar_express6_batched)
+            if (compile_ns and torch.cuda.is_available())
+            else zeropower_via_polar_express6_batched
+        )
+        # Reusable (B, M, N) stack buffers keyed by (B, M, N, dtype, device): the
+        # batched NS5/PE6 path fills a persistent buffer with per-slice copy_
+        # instead of allocating a fresh torch.stack(...) copy chain every step.
+        self._ns_stack_bufs: dict[
+            tuple[int, int, int, torch.dtype, torch.device], torch.Tensor
+        ] = {}
 
     @torch.no_grad()
     def step(self, closure=None, found_inf: Optional[torch.Tensor] = None):
@@ -563,50 +653,148 @@ class MuonAdamW(torch.optim.Optimizer):
                     else:
                         work_pairs.append((p, u))
 
-                if self.batched_ns and len(work_pairs) > 1 and not use_muon_gs and samuon_gamma <= 1.0:
+                if self.batched_ns and len(work_pairs) > 1:
                     # Group by canonical shape (min(M, N), max(M, N), dtype, device)
-                    # so gate/up (1424, 576) and down (576, 1424) share one bmm batch,
+                    # so gate/up (1472, 576) and down (576, 1472) share one bmm batch,
                     # q (576, 576) and o (576, 576) share one, and k/v (192, 576) share one.
                     # Both NS5 and PE6 use the same bucketing; PE6 keeps all 6 steps.
+                    # SAMuon-lite / MuonGS no longer disable batching: they are applied
+                    # batched per original-orientation shape group after unbinding, so
+                    # results match the per-matrix path (the SAMuon power iteration is
+                    # not transpose-invariant). Matrices whose small dim is below
+                    # _NS_PAD_MIN (e.g. the (9, 576) attn_gate_proj after the qkv split)
+                    # are zero-padded on the small dim into the smallest fitting bucket
+                    # with the same large dim; zero rows are an exact fixed point of the
+                    # iteration, so slicing back afterwards is mathematically exact.
+                    # Items are (param, update, transposed, orig_small_dim, large_dim).
                     buckets: dict[
                         tuple[int, int, torch.dtype, torch.device],
-                        list[tuple[torch.Tensor, torch.Tensor, bool]],
+                        list[tuple[torch.Tensor, torch.Tensor, bool, int, int]],
                     ] = {}
+                    small_items: list[tuple[torch.Tensor, torch.Tensor, bool, int, int]] = []
                     for p_s, u_s in work_pairs:
                         r, c = u_s.shape
                         transposed = r > c
-                        key = (c, r, u_s.dtype, u_s.device) if transposed else (r, c, u_s.dtype, u_s.device)
-                        buckets.setdefault(key, []).append((p_s, u_s, transposed))
+                        m_small, n_large = (c, r) if transposed else (r, c)
+                        item = (p_s, u_s, transposed, m_small, n_large)
+                        if m_small < _NS_PAD_MIN:
+                            small_items.append(item)
+                        else:
+                            key = (m_small, n_large, u_s.dtype, u_s.device)
+                            buckets.setdefault(key, []).append(item)
+                    # Pass 2 (deterministic: exact buckets are complete first): pad each
+                    # small matrix into the smallest fitting same-large-dim bucket, or
+                    # up to the next 16-multiple when no bucket fits.
+                    for item in small_items:
+                        p_s, u_s, transposed, m_small, n_large = item
+                        target_m: Optional[int] = None
+                        for (bm, bn, bd, bv) in buckets:
+                            if (
+                                bn == n_large
+                                and bd == u_s.dtype
+                                and bv == u_s.device
+                                and bm >= m_small
+                                and (target_m is None or bm < target_m)
+                            ):
+                                target_m = bm
+                        if target_m is None:
+                            target_m = max(_NS_PAD_MIN, -(-m_small // 16) * 16)
+                        key = (target_m, n_large, u_s.dtype, u_s.device)
+                        buckets.setdefault(key, []).append(item)
 
-                    for (m_small, n_large, _, _), items in buckets.items():
+                    for (m_bucket, n_large, _, _), items in buckets.items():
                         # Moonlight / Kimi RMS-matched aspect scaling (identical within bucket)
                         scale = 0.2 * math.sqrt(n_large)
+                        use_post = samuon_gamma > 1.0 or use_muon_gs
                         if len(items) == 1:
-                            p0, u0, _ = items[0]
+                            p0, u0, _tr0, _m0, _n0 = items[0]
                             orth0 = (
                                 zeropower_via_polar_express6(u0)
                                 if use_pe6
                                 else zeropower_via_newtonschulz5(u0, steps=ns_steps)
                             )
+                            if samuon_gamma > 1.0:
+                                orth0 = samuon_lite_boost(orth0, u0, gamma=samuon_gamma)
+                            if use_muon_gs:
+                                orth0 = muon_gs_project(orth0, p0)
                             if keep_f is not None:
                                 kf = keep_f if orth0.device == keep_f.device else keep_f.to(device=orth0.device)
                                 orth0 = orth0 * kf
                             p0.add_(orth0, alpha=-lr * scale)
                         else:
-                            oriented = [u.t() if tr else u for _, u, tr in items]
-                            stacked = torch.stack(oriented, dim=0)
+                            n_items = len(items)
+                            buf_key = (
+                                n_items,
+                                m_bucket,
+                                n_large,
+                                items[0][1].dtype,
+                                items[0][1].device,
+                            )
+                            stacked = self._ns_stack_bufs.get(buf_key)
+                            if stacked is None:
+                                stacked = torch.zeros(
+                                    (n_items, m_bucket, n_large),
+                                    dtype=items[0][1].dtype,
+                                    device=items[0][1].device,
+                                )
+                                self._ns_stack_bufs[buf_key] = stacked
+                            for i, (_p, u_s, tr, m_small, _n) in enumerate(items):
+                                oriented = u_s.t() if tr else u_s
+                                if m_small < m_bucket:
+                                    # Zero-pad rows must be re-zeroed every step: the
+                                    # buffer is reused and slot ownership can shift when
+                                    # some params have no grad on a given step.
+                                    stacked[i, m_small:].zero_()
+                                    stacked[i, :m_small].copy_(oriented)
+                                else:
+                                    stacked[i].copy_(oriented)
                             if use_pe6:
-                                orth_batch = zeropower_via_polar_express6_batched(stacked)
+                                orth_batch = self._pe6_batched_fn(stacked)
                             else:
                                 orth_batch = self._ns_batched_fn(stacked, steps=ns_steps)
-                            if keep_f is not None:
+                            if keep_f is not None and not use_post:
                                 kf = keep_f if orth_batch.device == keep_f.device else keep_f.to(device=orth_batch.device)
                                 orth_batch = orth_batch * kf
-                            orth_list = [
-                                ob.t() if tr else ob
-                                for ob, (_, _, tr) in zip(orth_batch.unbind(0), items)
-                            ]
-                            bucket_params = [p for p, _, _ in items]
+                            # Unbind back to each matrix's ORIGINAL orientation, slicing
+                            # off zero-padding rows (an exact fixed point of the iteration).
+                            orth_list: list[torch.Tensor] = []
+                            for ob, (_p, _u, tr, m_small, _n) in zip(orth_batch.unbind(0), items):
+                                ob = ob[:m_small]
+                                orth_list.append(ob.t() if tr else ob)
+                            if use_post:
+                                # Apply SAMuon-lite / MuonGS batched per original-orientation
+                                # shape group so the math matches the per-matrix path exactly.
+                                groups: dict[
+                                    tuple[int, int, torch.dtype, torch.device], list[int]
+                                ] = {}
+                                for i, (_p, u_s, _tr, _m, _n) in enumerate(items):
+                                    gkey = (u_s.shape[0], u_s.shape[1], u_s.dtype, u_s.device)
+                                    groups.setdefault(gkey, []).append(i)
+                                new_orth = list(orth_list)
+                                for idxs in groups.values():
+                                    if len(idxs) == 1:
+                                        i = idxs[0]
+                                        o = orth_list[i]
+                                        if samuon_gamma > 1.0:
+                                            o = samuon_lite_boost(o, items[i][1], gamma=samuon_gamma)
+                                        if use_muon_gs:
+                                            o = muon_gs_project(o, items[i][0])
+                                        new_orth[i] = o
+                                        continue
+                                    o_stack = torch.stack([orth_list[i] for i in idxs], dim=0)
+                                    if samuon_gamma > 1.0:
+                                        u_stack = torch.stack([items[i][1] for i in idxs], dim=0)
+                                        o_stack = samuon_lite_boost_batched(o_stack, u_stack, gamma=samuon_gamma)
+                                    if use_muon_gs:
+                                        p_stack = torch.stack([items[i][0] for i in idxs], dim=0)
+                                        o_stack = muon_gs_project_batched(o_stack, p_stack)
+                                    for j, i in enumerate(idxs):
+                                        new_orth[i] = o_stack[j]
+                                orth_list = new_orth
+                                if keep_f is not None:
+                                    kf = keep_f if orth_list[0].device == keep_f.device else keep_f.to(device=orth_list[0].device)
+                                    orth_list = [o * kf for o in orth_list]
+                            bucket_params = [p for p, _, _, _, _ in items]
                             torch._foreach_add_(bucket_params, orth_list, alpha=-lr * scale)
                 else:
                     for p_s, u_s in work_pairs:
