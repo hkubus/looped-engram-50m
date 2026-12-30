@@ -575,6 +575,10 @@ def iter_padded_sft_sequences(
     real_lens: Optional[list] = None,
     im_end_id: Optional[int] = None,
     newline_ids: Optional[list[int]] = None,
+    batch_size: int = 1,
+    bucket_window_mult: int = 8,
+    pad_multiple: int = 64,
+    seed: int = 0,
 ) -> Iterator[tuple[torch.Tensor, torch.Tensor]]:
     """Yield ONE right-padded block per conversation (no cross-document packing).
 
@@ -584,18 +588,46 @@ def iter_padded_sft_sequences(
     conversations are truncated with the same turn-boundary rules as
     `pack_sft_sequences`; conversations with no supervised target are skipped.
 
+    Dynamic length-bucketed padding: each block is right-padded only to its own
+    real length rounded up to a multiple of `pad_multiple` (capped at seq_len)
+    instead of the full seq_len. When `batch_size` > 1 and `bucket_window_mult` > 1,
+    conversations are also grouped into length-homogeneous micro-batches: a megabatch of
+    `batch_size * bucket_window_mult` conversations is sorted by real length, split
+    into `batch_size`-sized chunks, and the chunk order is shuffled with a seeded
+    RNG, so consecutive pulls of `batch_size` items have similar lengths. The batch
+    stacker (PackedSFTStream) then pads each micro-batch up to its own max length,
+    so total padding drops from O(seq_len) per row to O(intra-batch variance).
+    Right-padding only ever appends pad tokens with -100 labels after the real
+    tokens, so causal attention never flows between documents and no real token is
+    ever truncated by the rounding. Pass `pad_multiple` <= 1 to restore the legacy
+    fixed-seq_len padding, and `bucket_window_mult` <= 1 to disable grouping.
+
     P1-4: when `real_lens` is given, the post-truncation REAL (non-pad) token
     count of every yielded block is appended to it, so callers can account
-    --max-tokens in real tokens instead of counting right-padding.
+    --max-tokens in real tokens instead of counting right-padding. The accounting
+    is exact in every padding mode.
     """
     chunk_len = seq_len + 1
     fill_id = int(pad_id)
     skipped_since_yield = 0
-    for ex in examples:
+    pad_multiple = int(pad_multiple)
+    batch_size = max(1, int(batch_size))
+    # Megabatch grouping activates only with batch_size > 1 AND bucket_window_mult > 1;
+    # otherwise items are yielded straight through (per-sequence rounded padding only).
+    window = (
+        batch_size * int(bucket_window_mult)
+        if batch_size > 1 and int(bucket_window_mult) > 1
+        else 0
+    )
+    rng = random.Random(int(seed))
+
+    def _prepare(ex: tuple) -> Optional[tuple[list[int], list[bool], int]]:
+        """Validate/truncate one example; returns (ids, mask, real_len) or None."""
+        nonlocal skipped_since_yield
         ids, mask = ex[0], ex[1]
         first_role = ex[2] if len(ex) > 2 else None
         if not ids:
-            continue
+            return None
         if len(ids) != len(mask):
             raise ValueError(f"Mismatched lengths: ids={len(ids)} vs mask={len(mask)}")
         if len(ids) > chunk_len:
@@ -615,18 +647,32 @@ def iter_padded_sft_sequences(
                     f"Skipped {skipped_since_yield} consecutive SFT examples with no supervised "
                     f"tokens fitting seq_len={seq_len}."
                 )
-            continue
+            return None
         skipped_since_yield = 0
         # P1-6: real TRAINING-pair tokens = len(ids) - 1 (x = ids[:-1], y = ids[1:]),
         # capped at seq_len so the measured real/padded ratio can never exceed 1.0.
         real_len = min(seq_len, max(0, len(ids) - 1))
-        if len(ids) < chunk_len:
-            pad_n = chunk_len - len(ids)
-            ids = list(ids) + [fill_id] * pad_n
-            mask = list(mask) + [False] * pad_n
+        return list(ids), list(mask), real_len
+
+    def _emit(ids: list[int], mask: list[bool], real_len: int) -> tuple[torch.Tensor, torch.Tensor]:
+        # Dynamic padding: round the real length UP to a clean multiple of
+        # pad_multiple (capped at seq_len). The rounding can never cut real tokens:
+        # ceil(real/m)*m >= real and the seq_len cap is >= real_len by construction.
+        if pad_multiple > 1:
+            x_len = min(
+                seq_len,
+                ((max(1, real_len) + pad_multiple - 1) // pad_multiple) * pad_multiple,
+            )
         else:
-            ids = list(ids[:chunk_len])
-            mask = list(mask[:chunk_len])
+            x_len = seq_len
+        target_len = x_len + 1  # ids length so that x = ids[:-1] has x_len tokens
+        if len(ids) < target_len:
+            pad_n = target_len - len(ids)
+            ids = ids + [fill_id] * pad_n
+            mask = mask + [False] * pad_n
+        else:
+            ids = ids[:target_len]
+            mask = mask[:target_len]
         x = torch.tensor(ids[:-1], dtype=torch.long)
         y = torch.tensor(
             [tok if keep else -100 for tok, keep in zip(ids[1:], mask[1:])],
@@ -634,7 +680,37 @@ def iter_padded_sft_sequences(
         )
         if real_lens is not None:
             real_lens.append(real_len)
-        yield x, y
+        return x, y
+
+    def _drain(buf: list[tuple[list[int], list[bool], int]]) -> Iterator[tuple[torch.Tensor, torch.Tensor]]:
+        """Sort a megabatch by length, chunk into micro-batches, shuffle chunk order."""
+        ordered = sorted(buf, key=lambda t: t[2])
+        chunks = [ordered[i : i + batch_size] for i in range(0, len(ordered), batch_size)]
+        rng.shuffle(chunks)
+        for chunk in chunks:
+            for ids, mask, real_len in chunk:
+                yield _emit(ids, mask, real_len)
+
+    if window <= 1:
+        # No megabatch grouping (per-sequence rounded padding still applies).
+        for ex in examples:
+            prep = _prepare(ex)
+            if prep is None:
+                continue
+            yield _emit(*prep)
+        return
+
+    buf: list[tuple[list[int], list[bool], int]] = []
+    for ex in examples:
+        prep = _prepare(ex)
+        if prep is None:
+            continue
+        buf.append(prep)
+        if len(buf) >= window:
+            yield from _drain(buf)
+            buf = []
+    if buf:
+        yield from _drain(buf)
 
 
 def encode_sft_record(
@@ -731,6 +807,15 @@ def iter_sft_records(
             epoch += 1
 
 
+def _pad_seq_to(t: torch.Tensor, target_len: int, value: int) -> torch.Tensor:
+    """Right-pad a 1-D token/label tensor to target_len with a constant value."""
+    n = int(target_len) - int(t.shape[0])
+    if n <= 0:
+        return t
+    pad = torch.full((n,), int(value), dtype=t.dtype)
+    return torch.cat([t, pad], dim=0)
+
+
 class PackedSFTStream:
     """Resumable batching iterator over whole-conversation-packed Qwen ChatML SFT sequences.
 
@@ -753,6 +838,8 @@ class PackedSFTStream:
         prefetch_batches: int = 0,
         assistant_only: bool = True,
         pack: bool = False,
+        pad_multiple: int = 64,
+        bucket_window_mult: int = 8,
     ) -> None:
         self.tokenizer = tokenizer
         self.seq_len = int(seq_len)
@@ -769,6 +856,11 @@ class PackedSFTStream:
         # documents per block (cross-document attention contamination: model.py has
         # no document masking); pack=False yields one padded block per conversation.
         self.pack = bool(pack)
+        # Dynamic length-bucketed padding (no-pack mode only): each sequence is
+        # padded to its own length rounded up to a multiple of pad_multiple, and
+        # sequences are grouped into length-homogeneous micro-batches.
+        self.pad_multiple = int(pad_multiple)
+        self.bucket_window_mult = int(bucket_window_mult)
         # P1-4: exact REAL (non-pad) tokens pulled so far (no-pack mode only).
         self.real_tokens_yielded = 0
         self._real_lens: list = []
@@ -855,6 +947,10 @@ class PackedSFTStream:
                 real_lens=self._real_lens,
                 im_end_id=self._im_end_id,
                 newline_ids=self._newline_ids,
+                batch_size=self.batch_size,
+                bucket_window_mult=self.bucket_window_mult,
+                pad_multiple=self.pad_multiple,
+                seed=self.seed + self.epoch,
             )
 
     def _next_packed_item_unlocked(self) -> tuple[torch.Tensor, torch.Tensor]:
@@ -890,6 +986,16 @@ class PackedSFTStream:
                 "pack": self.pack,
                 "real_tokens_yielded": self.real_tokens_yielded,
             }
+        # Dynamic length-bucketed padding: no-pack items arrive padded to their own
+        # rounded length, so pad every item up to THIS micro-batch's max length
+        # before stacking (pack mode and legacy fixed padding are already uniform,
+        # which makes this a no-op there). Right-padding appends pad_id tokens with
+        # -100 labels after the real tokens, so real positions never attend to pads
+        # and cross-document attention leakage stays zero.
+        max_len = max(int(x.shape[0]) for x in xs)
+        if any(int(x.shape[0]) < max_len for x in xs):
+            xs = [_pad_seq_to(x, max_len, self.pad_id) for x in xs]
+            ys = [_pad_seq_to(y, max_len, -100) for y in ys]
         bx = torch.stack(xs, dim=0)
         by = torch.stack(ys, dim=0)
         if self.pin_memory and torch.cuda.is_available():
@@ -1100,6 +1206,22 @@ def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
     p.add_argument("--hf-config", type=str, default="all")
     p.add_argument("--hf-split", type=str, default="train")
     p.add_argument("--prefetch-batches", type=int, default=4)
+    p.add_argument(
+        "--pad-multiple",
+        type=int,
+        default=64,
+        help="No-pack dynamic padding: round each sequence up to a multiple of this many tokens "
+             "instead of padding everything to --seq-len (default 64; 0 or 1 restores legacy "
+             "fixed-length padding). Real-token accounting is unaffected.",
+    )
+    p.add_argument(
+        "--bucket-window-mult",
+        type=int,
+        default=8,
+        help="Length-bucketed batching: buffer batch_size * this many conversations per megabatch, "
+             "sort by length into length-homogeneous micro-batches, and shuffle the micro-batch "
+             "order (default 8; <=1 disables grouping but keeps per-sequence rounded padding).",
+    )
 
     # Optimization
     p.add_argument("--optimizer", type=str, default="adamw", choices=["adamw", "muon"])
@@ -1138,6 +1260,23 @@ def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
         type=float,
         default=0.0,
         help="Engram dropout override for SFT (default: 0.0)",
+    )
+    p.add_argument(
+        "--embed-lr-mult",
+        type=float,
+        default=0.15,
+        help="LR multiplier for the embedding parameters (tok_emb.weight, emb_proj_in.weight, "
+             "emb_proj_out_quad.weight) via optim.py's embed_no_decay group (default 0.15 for SFT; "
+             "1.0 keeps them in the backbone groups). RMSNorms, biases and step_cond are NOT affected.",
+    )
+    p.add_argument(
+        "--engram-ple-lr-mult",
+        type=float,
+        default=0.1,
+        help="LR multiplier for the Engram v4 PLE gate sites (engram_post_prelude, engram_core_gate, "
+             "engram_pre_coda) via optim.py's engram_ple group (default 0.1 for SFT; 1.0 keeps them in "
+             "the backbone groups). Independent of --engram-lr-mult, which freezes the engram_table "
+             "hash/uni tables.",
     )
     p.add_argument("--grad-clip", type=float, default=1.0)
     p.add_argument(
@@ -1706,6 +1845,8 @@ def train_sft(
         muon_momentum=args.muon_momentum,
         use_fused_adamw=use_cuda,
         compile_muon_ns=args.compile_optimizer,
+        embed_lr_mult=float(getattr(args, "embed_lr_mult", 0.15)),
+        engram_ple_lr_mult=float(getattr(args, "engram_ple_lr_mult", 0.1)),
     )
 
     start_step = 0
@@ -1773,6 +1914,8 @@ def train_sft(
         prefetch_batches=args.prefetch_batches if use_cuda else 0,
         assistant_only=bool(getattr(args, "assistant_only", True)),
         pack=bool(getattr(args, "pack", False)),
+        pad_multiple=int(getattr(args, "pad_multiple", 64)),
+        bucket_window_mult=int(getattr(args, "bucket_window_mult", 8)),
     )
     if resume_payload is not None and "data_state" in resume_payload:
         stream.load_state_dict(resume_payload["data_state"])
@@ -1913,9 +2056,13 @@ def train_sft(
         decay_start_step = max(1, total_steps - decay_steps) if args.lr_schedule == "wsd" else total_steps + 1
 
         for step in range(start_step + 1, hard_cap_steps + 1):
-            # P1-4: in no-pack budget mode, stop extending once the REAL token
-            # budget is delivered (scheduled steps always run in full).
-            if budget_from_real_tokens and step > total_steps:
+            # P1-4: in no-pack budget mode, stop as soon as the REAL token budget
+            # is delivered. The check runs EVERY step (not only past the scheduled
+            # steps): the 1-step probe can misestimate the real/padded ratio when
+            # batch lengths vary, and gating the check on step > total_steps let
+            # training overshoot --max-tokens by a full schedule. Checking every
+            # step stops within one step of the requested real-token budget.
+            if budget_from_real_tokens:
                 if tokens_seen >= args.max_tokens:
                     break
                 if step == total_steps + 1:

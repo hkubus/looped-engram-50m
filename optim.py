@@ -783,6 +783,57 @@ def _is_no_decay_gate_or_cond(name: str) -> bool:
     )
 
 
+# Exact parameter names routed into the optional `embed_no_decay` group when
+# build_optimizer is called with embed_lr_mult != 1.0 (SFT embedding-LR damping).
+# Verified against model.py: `tok_emb` is the token nn.Embedding and `emb_proj_in` /
+# `emb_proj_out_quad` are the (fused) input/output embedding projections. RMSNorm
+# weights, biases and `step_cond.*` are deliberately NOT matched: they must stay in
+# backbone_no_decay (scaling their LR with the embedding multiplier would be wrong).
+_EMBED_LR_PARAM_NAMES = frozenset(
+    {"tok_emb.weight", "emb_proj_in.weight", "emb_proj_out_quad.weight"}
+)
+
+# Attribute prefixes of the Engram v4 multi-site PLE gates (EngramPLESite modules
+# attached in model.py). These are disjoint from the `engram_table.*` hash/uni tables
+# so the 100M+ table can be frozen (engram_lr_mult=0.0) while the PLE gates are
+# damped independently via engram_ple_lr_mult.
+_ENGRAM_PLE_SITE_PREFIXES = (
+    "engram_post_prelude.",
+    "engram_core_gate.",
+    "engram_pre_coda.",
+)
+
+
+def _is_embed_lr_param(name: str) -> bool:
+    """True only for the exact embedding parameter names in _EMBED_LR_PARAM_NAMES."""
+    return _strip_orig_mod(name) in _EMBED_LR_PARAM_NAMES
+
+
+def _engram_ple_param_ids(model: nn.Module) -> set[int]:
+    """IDs of every parameter owned by an EngramPLESite module.
+
+    Lazy import (engram.py does not import optim.py, and the import happens at call
+    time) so module load order cannot create a cycle. Returns an empty set when the
+    class cannot be imported; the name-prefix fallback in _is_engram_ple_param still
+    covers the standard site attribute names in that case.
+    """
+    try:
+        from engram import EngramPLESite
+    except Exception:
+        return set()
+    ids: set[int] = set()
+    for mod in model.modules():
+        if isinstance(mod, EngramPLESite):
+            for p in mod.parameters():
+                ids.add(id(p))
+    return ids
+
+
+def _is_engram_ple_param(name: str, p: nn.Parameter, ple_param_ids: set[int]) -> bool:
+    """True for parameters of the Engram v4 PLE gate sites (never engram_table.*)."""
+    return id(p) in ple_param_ids or _strip_orig_mod(name).startswith(_ENGRAM_PLE_SITE_PREFIXES)
+
+
 def build_optimizer(
     model: nn.Module,
     optimizer_name: str = "adamw",
@@ -803,10 +854,22 @@ def build_optimizer(
     samuon_gamma: float = 1.0,
     engram_lazy_lion: bool = False,
     engram_beta2: float = 0.99,
+    embed_lr_mult: float = 1.0,
+    engram_ple_lr_mult: float = 1.0,
 ) -> torch.optim.Optimizer:
     """Build either AdamW or Muon+AdamW hybrid optimizer with clean param groups.
 
     Every param group stores `base_lr` so LR schedules can scale each group uniformly.
+
+    Optional groups (only created when the matching multiplier is != 1.0, so the
+    default call keeps the legacy grouping byte-identical for pretrain/KD/GRPO):
+      - `embed_no_decay` (lr * embed_lr_mult, wd=0.0): exactly `tok_emb.weight`,
+        `emb_proj_in.weight`, `emb_proj_out_quad.weight`. SFT passes 0.15 to damp
+        embedding drift; RMSNorms/biases/step_cond always stay in backbone_no_decay.
+      - `engram_ple` (lr * engram_ple_lr_mult, wd=0.0): the Engram v4 PLE gate-site
+        parameters (EngramPLESite modules: engram_post_prelude / engram_core_gate /
+        engram_pre_coda), separated from `engram_table.*` so engram_lr_mult=0.0 can
+        freeze the hash/uni tables while the gates train at a damped LR (SFT: 0.1).
     """
     if engram_sparse_adamw and float(engram_weight_decay) > 0.0:
         warnings.warn(
@@ -817,10 +880,17 @@ def build_optimizer(
             stacklevel=2,
         )
     opt_name = optimizer_name.lower()
+    # Optional groups activate only on an explicit non-default multiplier; the
+    # default (1.0) reproduces the legacy grouping exactly.
+    use_embed_group = float(embed_lr_mult) != 1.0
+    use_ple_group = float(engram_ple_lr_mult) != 1.0
+    ple_param_ids = _engram_ple_param_ids(model) if use_ple_group else set()
     if opt_name == "adamw":
         decay_params: list[nn.Parameter] = []
         no_decay_params: list[nn.Parameter] = []
         engram_table_params: list[nn.Parameter] = []
+        embed_params: list[nn.Parameter] = []
+        engram_ple_params: list[nn.Parameter] = []
 
         for raw_name, p in model.named_parameters():
             if not p.requires_grad:
@@ -828,6 +898,10 @@ def build_optimizer(
             name = _strip_orig_mod(raw_name)
             if name.startswith("engram_table."):
                 engram_table_params.append(p)
+            elif use_ple_group and _is_engram_ple_param(name, p, ple_param_ids):
+                engram_ple_params.append(p)
+            elif use_embed_group and _is_embed_lr_param(name):
+                embed_params.append(p)
             elif (
                 p.ndim < 2
                 or name.endswith(".bias")
@@ -860,6 +934,28 @@ def build_optimizer(
                 **({"use_muon": False, "row_sparse": False} if use_row_sparse_engram else {}),
             },
         ]
+        if embed_params:
+            groups.append(
+                {
+                    "name": "embed_no_decay",
+                    "params": embed_params,
+                    "lr": lr * float(embed_lr_mult),
+                    "base_lr": lr * float(embed_lr_mult),
+                    "weight_decay": 0.0,
+                    **({"use_muon": False, "row_sparse": False} if use_row_sparse_engram else {}),
+                }
+            )
+        if engram_ple_params:
+            groups.append(
+                {
+                    "name": "engram_ple",
+                    "params": engram_ple_params,
+                    "lr": lr * float(engram_ple_lr_mult),
+                    "base_lr": lr * float(engram_ple_lr_mult),
+                    "weight_decay": 0.0,
+                    **({"use_muon": False, "row_sparse": False} if use_row_sparse_engram else {}),
+                }
+            )
         if engram_table_params:
             groups.append(
                 {
@@ -950,6 +1046,8 @@ def build_optimizer(
         adam_decay_params: list[nn.Parameter] = []
         adam_no_decay_params: list[nn.Parameter] = []
         engram_table_params = []
+        embed_params: list[nn.Parameter] = []
+        engram_ple_params: list[nn.Parameter] = []
 
         for raw_name, p in model.named_parameters():
             if not p.requires_grad:
@@ -957,6 +1055,10 @@ def build_optimizer(
             name = _strip_orig_mod(raw_name)
             if name.startswith("engram_table."):
                 engram_table_params.append(p)
+            elif use_ple_group and _is_engram_ple_param(name, p, ple_param_ids):
+                engram_ple_params.append(p)
+            elif use_embed_group and _is_embed_lr_param(name):
+                embed_params.append(p)
             elif (
                 p.ndim < 2
                 or name.endswith(".bias")
@@ -1016,6 +1118,30 @@ def build_optimizer(
                     "params": adam_no_decay_params,
                     "lr": lr,
                     "base_lr": lr,
+                    "weight_decay": 0.0,
+                    "use_muon": False,
+                    "row_sparse": False,
+                }
+            )
+        if embed_params:
+            groups.append(
+                {
+                    "name": "embed_no_decay",
+                    "params": embed_params,
+                    "lr": lr * float(embed_lr_mult),
+                    "base_lr": lr * float(embed_lr_mult),
+                    "weight_decay": 0.0,
+                    "use_muon": False,
+                    "row_sparse": False,
+                }
+            )
+        if engram_ple_params:
+            groups.append(
+                {
+                    "name": "engram_ple",
+                    "params": engram_ple_params,
+                    "lr": lr * float(engram_ple_lr_mult),
+                    "base_lr": lr * float(engram_ple_lr_mult),
                     "weight_decay": 0.0,
                     "use_muon": False,
                     "row_sparse": False,
