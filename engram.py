@@ -24,8 +24,12 @@ import torch.nn.functional as F
 from config import DEFAULT_ENGRAM_2GRAM_PRIMES, DEFAULT_ENGRAM_3GRAM_PRIMES, QWEN_VOCAB_SIZE
 from fused_ops import (
     fused_add_rms_norm,
+    fused_engram_v4_canon_hash_gather,
     fused_engram_v4_hash_gather,
+    fused_olt_add_rms_norm,
     fused_ple_residual,
+    fused_post_norm_add_rms_norm,
+    fused_post_norm_olt_add_rms_norm,
     ple_residual_ref,
 )
 
@@ -486,8 +490,34 @@ class EngramTableV4(nn.Module):
         valid_mask: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
         raw_uni = F.embedding(input_ids, self.engram_uni.weight)  # (B, T, d_uni)
+        B, T = input_ids.shape
+        eot_id = self.eot_token_id if eot_token_id is None else int(eot_token_id)
+
+        # Fast path: fuse canon gather + causal shifts + valid_mask + EOT reset +
+        # SplitMix64 hash + Count-Sketch sign into ONE Triton custom_op, keeping
+        # F.embedding separate so gradients and sparse AdamW remain exact.
+        freq_mask_run = self._freq_mask_active and (T > 1 or self._freq_mask_tau <= 1)
+        if (not freq_mask_run) and self.use_fused_ops:
+            hash_vec = fused_engram_v4_canon_hash_gather(
+                input_ids,
+                self.canon_table,
+                self._hash_m_c0,
+                self._hash_m_c1,
+                self._hash_m_c2,
+                self._table_primes,
+                self._table_offsets,
+                self.engram_hash.weight,
+                self.use_count_sketch,
+                self.n_heads,
+                self.d_head,
+                prev_canon=prev_canon,
+                valid_mask=valid_mask,
+                eot_token_id=eot_id,
+            )
+            out = torch.cat([raw_uni, hash_vec], dim=-1)
+            return self.dropout(out)
+
         c0 = self.canon_table[input_ids]
-        B, T = c0.shape
         vm: Optional[torch.Tensor] = None
         if valid_mask is not None:
             vm = valid_mask.to(device=c0.device, dtype=torch.bool)
@@ -505,7 +535,6 @@ class EngramTableV4(nn.Module):
             c1 = F.pad(c0[:, :-1], (1, 0), value=0)[:, :T]
             c2 = F.pad(c0[:, :-2], (2, 0), value=0)[:, :T]
 
-        eot_id = self.eot_token_id if eot_token_id is None else int(eot_token_id)
         if eot_id is not None:
             is_eot = input_ids.eq(eot_id)
             if vm is not None:
@@ -515,10 +544,7 @@ class EngramTableV4(nn.Module):
             c1 = c1.masked_fill(eot_m1, 0)
             c2 = c2.masked_fill(eot_m1 | eot_m2, 0)
 
-        # Pass 2B: fused single-kernel hash+gather+sign on CUDA (bit-exact CPU fallback).
-        # The freq-mask path still needs `indices`, so the eager hash is computed only
-        # when the Forking replay mask is active; otherwise the fused op handles everything.
-        if self._freq_mask_active and (T > 1 or self._freq_mask_tau <= 1):
+        if freq_mask_run:
             h_raw = (
                 (c2.unsqueeze(-1) * self._hash_m_c2)
                 ^ (c1.unsqueeze(-1) * self._hash_m_c1)
@@ -652,15 +678,59 @@ class EngramPLESite(nn.Module):
         residual: Optional[torch.Tensor],
         v_pre: torch.Tensor,
         loop_idx: Optional[int] = None,
+        *,
+        incoming_olt: bool = False,
+        incoming_post_norm_weight: Optional[torch.Tensor] = None,
+        incoming_post_norm_eps: float = 1e-6,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         if residual is not None:
             if self.use_fused_ops:
-                h_n, h = fused_add_rms_norm(delta, residual, self.h_norm.weight, self.h_norm.eps)
+                if incoming_post_norm_weight is not None:
+                    if incoming_olt:
+                        h_n, h = fused_post_norm_olt_add_rms_norm(
+                            delta,
+                            residual,
+                            incoming_post_norm_weight,
+                            self.h_norm.weight,
+                            post_eps=incoming_post_norm_eps,
+                            olt_eps=1e-6,
+                            norm_eps=self.h_norm.eps,
+                        )
+                    else:
+                        h_n, h = fused_post_norm_add_rms_norm(
+                            delta,
+                            residual,
+                            incoming_post_norm_weight,
+                            self.h_norm.weight,
+                            post_eps=incoming_post_norm_eps,
+                            norm_eps=self.h_norm.eps,
+                        )
+                elif incoming_olt:
+                    h_n, h = fused_olt_add_rms_norm(
+                        delta, residual, self.h_norm.weight, olt_eps=1e-6, norm_eps=self.h_norm.eps
+                    )
+                else:
+                    h_n, h = fused_add_rms_norm(delta, residual, self.h_norm.weight, self.h_norm.eps)
             else:
-                h = delta + residual
+                d_cur = delta
+                if incoming_post_norm_weight is not None:
+                    df = d_cur.float()
+                    rstd_d = torch.rsqrt(df.pow(2).mean(dim=-1, keepdim=True) + float(incoming_post_norm_eps))
+                    d_cur = (df * rstd_d * incoming_post_norm_weight.float()).to(dtype=d_cur.dtype)
+                if incoming_olt:
+                    df = d_cur.float()
+                    zf = residual.float()
+                    dot = (df * zf).sum(dim=-1, keepdim=True)
+                    z_sq = (zf * zf).sum(dim=-1, keepdim=True) + 1e-6
+                    d_cur = (df - (dot / z_sq) * zf).to(dtype=d_cur.dtype)
+                h = d_cur + residual
                 h_n = self.h_norm(h)
         else:
             h = delta
+            if incoming_post_norm_weight is not None:
+                df = h.float()
+                rstd_d = torch.rsqrt(df.pow(2).mean(dim=-1, keepdim=True) + float(incoming_post_norm_eps))
+                h = (df * rstd_d * incoming_post_norm_weight.float()).to(dtype=h.dtype)
             h_n = self.h_norm(h)
 
         v_h = v_pre if v_pre.dtype == h_n.dtype else v_pre.to(dtype=h_n.dtype)

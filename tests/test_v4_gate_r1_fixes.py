@@ -591,37 +591,37 @@ def _build_tiny_gated_attn():
 
 
 def test_p0_5_qkv_gate_proj_is_bias_free():
-    """P0-5: qkv_gate_proj has bias=False; gate bias is separate attn_gate_bias."""
+    """P0-5 / A1: qkv_proj and attn_gate_proj have bias=False; gate bias is separate attn_gate_bias."""
     m = _build_tiny_gated_attn()
     attn = m.prelude[0].attn
-    assert attn.qkv_gate_proj is not None
-    assert attn.qkv_gate_proj.bias is None, "P0-5: qkv_gate_proj must be bias-free"
+    assert attn.qkv_gate_proj is None
+    assert attn.qkv_proj is not None
+    assert attn.attn_gate_proj is not None
+    assert attn.qkv_proj.bias is None, "P0-5: qkv_proj must be bias-free"
+    assert attn.attn_gate_proj.bias is None, "P0-5: attn_gate_proj must be bias-free"
     assert attn.attn_gate_bias is not None
     assert attn.attn_gate_bias.shape == (attn.n_heads,)
-    # slice views
-    assert attn.qkv_proj.bias is None, "P0-5: qkv_proj slice must be bias-free"
+    # compatibility view
     assert attn.gate_proj.bias is not None
     assert torch.equal(attn.gate_proj.bias, attn.attn_gate_bias)
 
 
 def test_p0_5_qkv_rows_receive_no_bias_in_forward():
-    """P0-5: forward adds attn_gate_bias ONLY to the gate slice, never to Q/K/V."""
+    """P0-5 / A1: qkv_proj has zero bias; attn_gate_bias applies only to attn_gate_proj."""
     m = _build_tiny_gated_attn()
     attn = m.prelude[0].attn
-    qkv_rows = attn.q_dim + 2 * attn.kv_dim
 
     x = torch.randn(2, 7, attn.dim)
-    fused = attn.qkv_gate_proj(x)
-    # Q/K/V rows: pure linear, no bias
-    qkv_ref = F.linear(x, attn.qkv_gate_proj.weight[:qkv_rows], None)
-    assert torch.equal(fused[..., :qkv_rows], qkv_ref), (
+    qkv = attn.qkv_proj(x)
+    qkv_ref = F.linear(x, attn.qkv_proj.weight, None)
+    assert torch.equal(qkv, qkv_ref), (
         "P0-5: Q/K/V rows must not receive any bias"
     )
 
 
 def test_p0_5_qkv_bias_stays_zero_after_optimizer_step():
-    """P0-5: after a training step, Q/K/V remain bias-free (no trainable qkv bias
-    exists to drift). attn_gate_bias trains; qkv path stays bias-free."""
+    """P0-5 / A1: after a training step, Q/K/V remain bias-free (no trainable qkv bias
+    exists to drift). attn_gate_bias and attn_gate_proj train; qkv path stays bias-free."""
     m = _build_tiny_gated_attn()
     m.train()
     attn = m.prelude[0].attn
@@ -637,22 +637,19 @@ def test_p0_5_qkv_bias_stays_zero_after_optimizer_step():
     out.loss.backward()
 
     named = dict(m.named_parameters())
-    # attn_gate_bias trains
     assert named["prelude.0.attn.attn_gate_bias"].grad is not None
-    # qkv_gate_proj.weight trains
-    assert named["prelude.0.attn.qkv_gate_proj.weight"].grad is not None
-    # No qkv bias param exists
-    assert "prelude.0.attn.qkv_gate_proj.bias" not in named
+    assert named["prelude.0.attn.qkv_proj.weight"].grad is not None
+    assert named["prelude.0.attn.attn_gate_proj.weight"].grad is not None
+    assert "prelude.0.attn.qkv_proj.bias" not in named
 
     # Step the optimizer; Q/K/V output must still be exactly bias-free linear
     opt = torch.optim.SGD(m.parameters(), lr=0.01)
     opt.step()
     x = torch.randn(2, 7, attn.dim)
     with torch.no_grad():
-        fused = attn.qkv_gate_proj(x)
-        qkv_rows = attn.q_dim + 2 * attn.kv_dim
-        qkv_ref = F.linear(x, attn.qkv_gate_proj.weight[:qkv_rows], None)
-        assert torch.equal(fused[..., :qkv_rows], qkv_ref), (
+        qkv = attn.qkv_proj(x)
+        qkv_ref = F.linear(x, attn.qkv_proj.weight, None)
+        assert torch.equal(qkv, qkv_ref), (
             "P0-5: Q/K/V received bias after optimizer step"
         )
 
@@ -729,16 +726,13 @@ def test_p0_5_load_legacy_unfused_checkpoint():
 
 
 def test_p2_2_alias_setters_raise_when_fused_exists():
-    """P2-2: assigning qkv_proj/gate_proj while fused qkv_gate_proj exists raises
-    instead of silently registering unused submodules."""
+    """P2-2 / A1: assigning gate_proj while attn_gate_proj exists raises
+    instead of silently registering an unused submodule."""
     m = _build_tiny_gated_attn()
     attn = m.prelude[0].attn
-    assert attn.qkv_gate_proj is not None
+    assert attn.attn_gate_proj is not None
 
-    with pytest.raises(RuntimeError, match="fused qkv_gate_proj"):
-        attn.qkv_proj = torch.nn.Linear(attn.dim, attn.q_dim + 2 * attn.kv_dim, bias=False)
-
-    with pytest.raises(RuntimeError, match="fused qkv_gate_proj"):
+    with pytest.raises(RuntimeError, match="attn_gate_proj"):
         attn.gate_proj = torch.nn.Linear(attn.dim, attn.n_heads, bias=True)
 
 
@@ -955,8 +949,8 @@ def test_p1_1_model_quad_ce_weight_h2_returns_none_on_fused_path():
 
 
 def test_p1_2_qkv_gate_weight_in_decay_group():
-    """P1-2: get_optimizer_param_groups places qkv_gate_proj.weight in the DECAY
-    group (matching legacy qkv_proj.weight), not no-decay."""
+    """P1-2 / A1: get_optimizer_param_groups places qkv_proj.weight in DECAY
+    and keeps attn_gate_proj.weight and attn_gate_bias in no-decay."""
     from model import get_optimizer_param_groups
     from tests.test_v4_pass2_backbone import _build_v4
 
@@ -968,26 +962,27 @@ def test_p1_2_qkv_gate_weight_in_decay_group():
             group_of[id(p)] = g
 
     attn = m.prelude[0].attn
-    w = attn.qkv_gate_proj.weight
+    w = attn.qkv_proj.weight
     g = group_of[id(w)]
     assert g["weight_decay"] == 0.1, (
-        f"P1-2: qkv_gate_proj.weight must be in the decay group (wd=0.1), "
+        f"P1-2: qkv_proj.weight must be in the decay group (wd=0.1), "
         f"got wd={g['weight_decay']} (group {g['name']})"
     )
-    # attn_gate_bias stays no-decay (1-D bias)
+    gw = group_of[id(attn.attn_gate_proj.weight)]
+    assert gw["weight_decay"] == 0.0, "P1-2: attn_gate_proj.weight must stay no-decay"
     b = attn.attn_gate_bias
     gb = group_of[id(b)]
     assert gb["weight_decay"] == 0.0, "P1-2: attn_gate_bias must stay no-decay"
 
 
 # ===========================================================================
-# P1-3: standalone converter one-pass qkv+gate fusion
+# P1-3: standalone converter one-pass qkv+gate conversion
 # ===========================================================================
 
 
 def test_p1_3_converter_fuses_qkv_and_gate_in_one_pass():
-    """P1-3: convert_state_dict_to_fused converts legacy q/k/v_proj + gate_proj
-    completely to qkv_gate_proj in ONE call (old code missed the second fusion)."""
+    """P1-3 / A1: convert_state_dict_to_fused converts legacy q/k/v_proj + gate_proj
+    completely to canonical A1 (qkv_proj + attn_gate_proj + attn_gate_bias) in ONE call."""
     from model import convert_state_dict_to_fused
 
     torch.manual_seed(8)
@@ -1002,31 +997,32 @@ def test_p1_3_converter_fuses_qkv_and_gate_in_one_pass():
     }
     fused = convert_state_dict_to_fused(legacy_sd)
 
-    fused_w = prefix + "qkv_gate_proj.weight"
+    qkv_w = prefix + "qkv_proj.weight"
+    ag_w = prefix + "attn_gate_proj.weight"
     fused_b = prefix + "attn_gate_bias"
-    assert fused_w in fused, "P1-3: qkv_gate_proj.weight not created in one pass"
-    assert fused_b in fused, "P1-3: attn_gate_bias not created in one pass"
+    assert qkv_w in fused, "P1-3/A1: qkv_proj.weight not created in one pass"
+    assert ag_w in fused, "P1-3/A1: attn_gate_proj.weight not created in one pass"
+    assert fused_b in fused, "P1-3/A1: attn_gate_bias not created in one pass"
     # No leftover legacy keys
     assert prefix + "q_proj.weight" not in fused
     assert prefix + "k_proj.weight" not in fused
     assert prefix + "v_proj.weight" not in fused
-    assert prefix + "qkv_proj.weight" not in fused
     assert prefix + "gate_proj.weight" not in fused
     assert prefix + "gate_proj.bias" not in fused
+    assert prefix + "qkv_gate_proj.weight" not in fused
 
-    # Verify the fused weight is the correct concatenation
-    expected_w = torch.cat(
+    expected_qkv = torch.cat(
         (legacy_sd[prefix + "q_proj.weight"],
          legacy_sd[prefix + "k_proj.weight"],
-         legacy_sd[prefix + "v_proj.weight"],
-         legacy_sd[prefix + "gate_proj.weight"]), dim=0
+         legacy_sd[prefix + "v_proj.weight"]), dim=0
     )
-    assert torch.equal(fused[fused_w], expected_w)
+    assert torch.equal(fused[qkv_w], expected_qkv)
+    assert torch.equal(fused[ag_w], legacy_sd[prefix + "gate_proj.weight"])
     assert torch.equal(fused[fused_b], legacy_sd[prefix + "gate_proj.bias"])
 
 
 def test_p1_3_converter_already_fused_qkv_plus_gate():
-    """P1-3: legacy qkv_proj (already fused) + gate_proj -> qkv_gate_proj in one pass."""
+    """P1-3 / A1: legacy qkv_proj + gate_proj -> A1 qkv_proj + attn_gate_proj + attn_gate_bias in one pass."""
     from model import convert_state_dict_to_fused
 
     torch.manual_seed(9)
@@ -1038,11 +1034,12 @@ def test_p1_3_converter_already_fused_qkv_plus_gate():
         prefix + "gate_proj.bias": torch.randn(n_heads),
     }
     fused = convert_state_dict_to_fused(legacy_sd)
-    fused_w = prefix + "qkv_gate_proj.weight"
-    assert fused_w in fused
-    assert fused[fused_w].shape == (qkv_rows + n_heads, dim)
-    assert prefix + "qkv_proj.weight" not in fused
+    assert prefix + "qkv_proj.weight" in fused
+    assert fused[prefix + "qkv_proj.weight"].shape == (qkv_rows, dim)
+    assert prefix + "attn_gate_proj.weight" in fused
+    assert fused[prefix + "attn_gate_proj.weight"].shape == (n_heads, dim)
     assert prefix + "gate_proj.weight" not in fused
+    assert prefix + "gate_proj.bias" not in fused
     assert torch.equal(fused[prefix + "attn_gate_bias"], legacy_sd[prefix + "gate_proj.bias"])
 
 

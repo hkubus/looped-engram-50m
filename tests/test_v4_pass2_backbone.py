@@ -157,89 +157,116 @@ def test_emb_proj_non_quad_config_unchanged():
 
 
 def test_qkv_gate_fused_forward_parity():
-    """Fused qkv_gate_proj GEMM matches separate qkv + gate GEMMs exactly."""
+    """A1 split qkv_proj + attn_gate_proj matches a packed qkv+gate GEMM exactly."""
     torch.manual_seed(3)
     m = _build_v4()
     attn = m.prelude[0].attn
-    assert attn.qkv_gate_proj is not None
+    assert attn.qkv_gate_proj is None
+    assert attn.qkv_proj is not None
+    assert attn.attn_gate_proj is not None
     qkv_rows = attn.q_dim + 2 * attn.kv_dim
-    assert attn.qkv_gate_proj.weight.shape == (qkv_rows + attn.n_heads, attn.dim)
-    # P0-5: qkv_gate_proj is bias-free; gate bias is the separate attn_gate_bias.
-    assert attn.qkv_gate_proj.bias is None
+    assert attn.qkv_proj.weight.shape == (qkv_rows, attn.dim)
+    assert attn.attn_gate_proj.weight.shape == (attn.n_heads, attn.dim)
+    # P0-5 / A1: qkv_proj and attn_gate_proj are bias-free; gate bias is attn_gate_bias.
+    assert attn.qkv_proj.bias is None
+    assert attn.attn_gate_proj.bias is None
     assert attn.attn_gate_bias is not None
     assert attn.attn_gate_bias.shape == (attn.n_heads,)
 
     x = torch.randn(2, 7, attn.dim)
-    fused = attn.qkv_gate_proj(x)
-    qkv_f, gate_f = fused[..., :qkv_rows], fused[..., qkv_rows:]
+    qkv_s = attn.qkv_proj(x)
+    gate_s = attn.attn_gate_proj(x)
 
-    # reference: separate GEMMs on the slices. P0-5: qkv_gate_proj is bias-free, so
-    # the RAW GEMM output has no bias on ANY row; attn_gate_bias is added to the gate
-    # slice later in forward() after splitting.
-    w = attn.qkv_gate_proj.weight
+    # Reference: legacy packed GEMM over concatenated weights.
+    w_packed = torch.cat((attn.qkv_proj.weight, attn.attn_gate_proj.weight), dim=0)
     b = attn.attn_gate_bias
-    qkv_r = F.linear(x, w[:qkv_rows], None)  # no bias on qkv rows
-    gate_r = F.linear(x, w[qkv_rows:], None)  # raw GEMM: no bias yet
+    fused_ref = F.linear(x, w_packed, None)
+    qkv_r, gate_r = fused_ref[..., :qkv_rows], fused_ref[..., qkv_rows:]
 
-    # GEMM outputs may differ by 1 ulp on CPU (MKL/oneDNN vectorization differences
-    # between fused and sliced GEMM shapes). Use assert_close with tight tolerance
-    # instead of bitwise equal. On CUDA these are typically bitwise identical.
-    torch.testing.assert_close(qkv_f, qkv_r, rtol=1e-5, atol=1e-6)
-    torch.testing.assert_close(gate_f, gate_r, rtol=1e-5, atol=1e-6)
-    # gate bias is added in forward() after slicing:
-    torch.testing.assert_close(gate_f + b, F.linear(x, w[qkv_rows:], b), rtol=1e-5, atol=1e-6)
+    torch.testing.assert_close(qkv_s, qkv_r, rtol=1e-5, atol=1e-6)
+    torch.testing.assert_close(gate_s, gate_r, rtol=1e-5, atol=1e-6)
+    torch.testing.assert_close(gate_s + b, F.linear(x, attn.attn_gate_proj.weight, b), rtol=1e-5, atol=1e-6)
 
-    # slice-view properties
-    assert torch.equal(attn.qkv_proj.weight, w[:qkv_rows])
-    assert attn.qkv_proj.bias is None  # P0-5: Q/K/V strictly bias-free
-    assert torch.equal(attn.gate_proj.weight, w[qkv_rows:])
+    # Compatibility gate_proj view exposes attn_gate_proj.weight + attn_gate_bias
+    assert torch.equal(attn.gate_proj.weight, attn.attn_gate_proj.weight)
     assert torch.equal(attn.gate_proj.bias, b)
 
 
 def test_qkv_gate_full_attention_parity():
-    """Full GQAAttention forward with fused qkv_gate matches manual separate computation."""
+    """Full GQAAttention fwd+bwd matches manual reference (value + grad + attn_gate_bias mutant)."""
+    from model import apply_rope
+
     torch.manual_seed(4)
     m = _build_v4()
     attn = m.prelude[0].attn
     attn.eval()
 
-    x = torch.randn(2, 7, attn.dim)
+    x = torch.randn(2, 7, attn.dim, requires_grad=True)
     T = x.shape[1]
     cos, sin = m.rope(T, x.dtype)
-    if cos.dim() == 4:
-        cos, sin = cos, sin
 
-    with torch.no_grad():
-        out_fused = attn(x, cos, sin)
-
-        # manual reference with separate GEMMs
-        qkv_rows = attn.q_dim + 2 * attn.kv_dim
-        w = attn.qkv_gate_proj.weight
-        b = attn.attn_gate_bias  # P0-5: separate gate bias
-        qkv = F.linear(x, w[:qkv_rows])
-        gate_logits = F.linear(x, w[qkv_rows:], b)
-        # verify the gate application matches: sigmoid(gate) applied post-transpose
-        assert gate_logits.shape == (2, 7, attn.n_heads)
-
+    out_fused = attn(x, cos, sin)
     assert out_fused.shape == (2, 7, attn.dim)
+
+    # Full manual eager reference with separate projections + QK-norm + RoPE + SDPA + gate + o_proj.
+    x_ref = x.detach().clone().requires_grad_(True)
+    w_qkv = attn.qkv_proj.weight.detach().clone().requires_grad_(True)
+    w_gate = attn.attn_gate_proj.weight.detach().clone().requires_grad_(True)
+    b_gate = attn.attn_gate_bias.detach().clone().requires_grad_(True)
+    w_o = attn.o_proj.weight.detach().clone().requires_grad_(True)
+
+    qkv = F.linear(x_ref, w_qkv)
+    gate_logits = F.linear(x_ref, w_gate, b_gate)
+    q_raw, k_raw, v_raw = qkv.split((attn.q_dim, attn.kv_dim, attn.kv_dim), dim=-1)
+    q = apply_rope(attn.q_norm(q_raw.view(2, T, attn.n_heads, attn.head_dim)), cos, sin).transpose(1, 2)
+    k = apply_rope(attn.k_norm(k_raw.view(2, T, attn.n_kv_heads, attn.head_dim)), cos, sin).transpose(1, 2)
+    v = v_raw.view(2, T, attn.n_kv_heads, attn.head_dim).transpose(1, 2)
+    sdpa_out = F.scaled_dot_product_attention(q, k, v, enable_gqa=(attn.n_rep > 1), is_causal=True)
+    gate = torch.sigmoid(gate_logits).view(2, T, attn.n_heads, 1)
+    out_ref = F.linear((sdpa_out.transpose(1, 2) * gate).contiguous().view(2, T, attn.q_dim), w_o)
+
+    # Numerical forward parity (Bug #13a fix: previously checked shape only!).
+    torch.testing.assert_close(out_fused, out_ref, rtol=1e-5, atol=1e-5)
+
+    # Backward gradient parity on x and all projection weights + attn_gate_bias.
+    dy = torch.randn_like(out_fused)
+    out_fused.backward(dy)
+    out_ref.backward(dy)
+    torch.testing.assert_close(x.grad, x_ref.grad, rtol=1e-4, atol=1e-5)
+    torch.testing.assert_close(attn.qkv_proj.weight.grad, w_qkv.grad, rtol=1e-4, atol=1e-5)
+    torch.testing.assert_close(attn.attn_gate_proj.weight.grad, w_gate.grad, rtol=1e-4, atol=1e-5)
+    torch.testing.assert_close(attn.attn_gate_bias.grad, b_gate.grad, rtol=1e-4, atol=1e-5)
+    torch.testing.assert_close(attn.o_proj.weight.grad, w_o.grad, rtol=1e-4, atol=1e-5)
+
+    # Mutant check: perturbing attn_gate_bias 1.0 -> 5.0 MUST fail numerical parity.
+    with torch.no_grad():
+        orig_bias = attn.attn_gate_bias.clone()
+        attn.attn_gate_bias.fill_(5.0)
+        out_mutant = attn(x.detach(), cos, sin)
+        attn.attn_gate_bias.copy_(orig_bias)
+    max_mutant_diff = (out_mutant - out_ref.detach()).abs().max().item()
+    assert max_mutant_diff > 1e-2, f"attn_gate_bias 1->5 mutant not caught (diff={max_mutant_diff})"
 
 
 def test_qkv_gate_checkpoint_round_trip():
-    """fused -> unfused -> fused state_dict round-trip is bit-exact (incl. bias)."""
+    """A1 canonical -> unfused -> A1 canonical state_dict round-trip is bit-exact (incl. bias)."""
     from model import convert_state_dict_to_fused, convert_state_dict_to_unfused
 
     torch.manual_seed(5)
     m = _build_v4()
     sd = {k: v.clone() for k, v in m.state_dict().items()}
-    assert any("qkv_gate_proj.weight" in k for k in sd)
-    assert not any(k.endswith(".attn.qkv_proj.weight") for k in sd)
+    assert any(k.endswith(".attn.qkv_proj.weight") for k in sd)
+    assert any(k.endswith(".attn.attn_gate_proj.weight") for k in sd)
+    assert any(k.endswith(".attn.attn_gate_bias") for k in sd)
+    assert not any("qkv_gate_proj" in k for k in sd)
     assert not any(k.endswith(".attn.gate_proj.weight") for k in sd)
 
     unfused = convert_state_dict_to_unfused(sd, m.cfg)
-    assert any(k.endswith(".attn.qkv_proj.weight") for k in unfused)
+    assert any(k.endswith(".attn.q_proj.weight") for k in unfused)
     assert any(k.endswith(".attn.gate_proj.weight") for k in unfused)
     assert any(k.endswith(".attn.gate_proj.bias") for k in unfused)
     assert not any("qkv_gate_proj" in k for k in unfused)
+    assert not any("attn_gate_proj" in k for k in unfused)
 
     refused = convert_state_dict_to_fused(unfused)
     assert set(refused.keys()) == set(sd.keys())
@@ -268,7 +295,7 @@ def test_qkv_gate_strict_legacy_load():
 
 
 def test_qkv_gate_muon_param_splits():
-    """Muon build_optimizer assigns 4-way (q, k, v, gate) param_splits to qkv_gate_proj."""
+    """Muon build_optimizer assigns 3-way (q, k, v) param_splits to split qkv_proj."""
     from optim import build_optimizer
 
     torch.manual_seed(7)
@@ -279,14 +306,13 @@ def test_qkv_gate_muon_param_splits():
     splits_map = muon_group["param_splits"]
 
     attn = m.prelude[0].attn
-    w = attn.qkv_gate_proj.weight
-    # find the index of this param in the muon group
+    w = attn.qkv_proj.weight
     idx = next(i for i, p in enumerate(muon_group["params"]) if p is w)
-    expected = (attn.q_dim, attn.kv_dim, attn.kv_dim, attn.n_heads)
+    expected = (attn.q_dim, attn.kv_dim, attn.kv_dim)
     assert splits_map[idx] == expected, f"splits {splits_map[idx]} != {expected}"
     assert sum(splits_map[idx]) == w.shape[0]
 
-    # bias must be in adamw_no_decay, not muon (P0-5: attn_gate_bias, not qkv_gate_proj.bias)
+    # bias must be in adamw_no_decay, not muon
     named = dict(m.named_parameters())
     bias = named["prelude.0.attn.attn_gate_bias"]
     group_of = {}
@@ -295,6 +321,7 @@ def test_qkv_gate_muon_param_splits():
             group_of[id(p)] = g["name"]
     assert group_of[id(bias)] == "adamw_no_decay"
     assert group_of[id(w)] == "muon_2d"
+    assert id(attn.attn_gate_proj.weight) in group_of
 
 
 def test_qkv_gate_non_gated_config_unchanged():
@@ -796,10 +823,11 @@ def test_full_v4_forward_backward_with_fusions():
     assert out.loss is not None
     out.loss.backward()
 
-    # verify grads flow to the fused params
+    # verify grads flow to the fused + A1 split params
     named = dict(m.named_parameters())
     assert named["emb_proj_out_quad.weight"].grad is not None
-    assert named["prelude.0.attn.qkv_gate_proj.weight"].grad is not None
+    assert named["prelude.0.attn.qkv_proj.weight"].grad is not None
+    assert named["prelude.0.attn.attn_gate_proj.weight"].grad is not None
     assert named["prelude.0.attn.attn_gate_bias"].grad is not None  # P0-5
 
     # grad shapes match param shapes
@@ -828,9 +856,13 @@ def test_fused_params_optimizer_step():
     opt.step()
     after = m.state_dict()
 
-    # fused params were updated
+    # fused + A1 split params were updated
     assert not torch.equal(before["emb_proj_out_quad.weight"], after["emb_proj_out_quad.weight"])
     assert not torch.equal(
-        before["prelude.0.attn.qkv_gate_proj.weight"],
-        after["prelude.0.attn.qkv_gate_proj.weight"],
+        before["prelude.0.attn.qkv_proj.weight"],
+        after["prelude.0.attn.qkv_proj.weight"],
+    )
+    assert not torch.equal(
+        before["prelude.0.attn.attn_gate_proj.weight"],
+        after["prelude.0.attn.attn_gate_proj.weight"],
     )
