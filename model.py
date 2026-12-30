@@ -9,7 +9,9 @@ All three variants share:
 
 from __future__ import annotations
 
+from contextlib import nullcontext
 from dataclasses import dataclass
+import inspect
 import math
 from typing import Any, Optional
 import warnings
@@ -64,6 +66,13 @@ class LoopedKVCache:
     Uses exponentially/statically pre-allocated backing tensors so incremental decode
     writes in-place in O(1) per token instead of O(T^2) torch.cat reallocations, while
     exposing exact-length views in `self.kv[key]` for full API backward compatibility.
+
+    When `static_capacity` is set (or `allocate_static(...)` is called), KV buffers keep
+    a fixed `[B, H_kv, static_capacity, D]` shape, conv/Engram ring buffers update in-place
+    via `.copy_()`, and T=1 decode writes at a device-side `cache_pos` tensor (`[1]` int64)
+    using `index_copy_` with a fixed `[B, 1, 1, static_capacity]` attention validity mask
+    so zero host `.item()` syncs or dynamic allocations occur during CUDA graph capture
+    or replay.
     """
 
     kv: dict[tuple[Any, ...], tuple[torch.Tensor, torch.Tensor]]
@@ -73,9 +82,12 @@ class LoopedKVCache:
     attention_mask: Optional[torch.Tensor] = None
     seq_len: int = 0
     max_seq_len: int = 0
+    static_capacity: Optional[int] = None
     num_loops: Optional[int] = None
 
-    def __init__(self, max_seq_len: int = 0) -> None:
+    def __init__(
+        self, max_seq_len: int = 0, static_capacity: Optional[int] = None
+    ) -> None:
         self.kv = {}
         self._kv_bufs: dict[tuple[Any, ...], tuple[torch.Tensor, torch.Tensor]] = {}
         self._kv_lens: dict[tuple[Any, ...], int] = {}
@@ -84,8 +96,162 @@ class LoopedKVCache:
         self.engram_canon_history = None
         self.attention_mask = None
         self.seq_len = 0
-        self.max_seq_len = max(0, int(max_seq_len))
+        self.static_capacity: Optional[int] = (
+            None if static_capacity is None else max(1, int(static_capacity))
+        )
+        self.max_seq_len = (
+            max(int(max_seq_len), self.static_capacity)
+            if self.static_capacity is not None
+            else max(0, int(max_seq_len))
+        )
         self.num_loops = None
+        # Static-capacity graph-safe state (allocated lazily or via allocate_static).
+        self._static_batch_size: int = 0
+        self._static_device: Optional[torch.device] = None
+        self._static_attn_mask: Optional[torch.Tensor] = None
+        self._static_idx_range: Optional[torch.Tensor] = None
+        self._pos_tensor: Optional[torch.Tensor] = None
+        self._static_valid_counts: Optional[torch.Tensor] = None
+        self._static_ones_b1: Optional[torch.Tensor] = None
+        self._has_padding_mask: bool = False
+        self._in_static_decode: bool = False
+        self._in_graph_capture: bool = False
+
+    @property
+    def is_static(self) -> bool:
+        return self.static_capacity is not None
+
+    @property
+    def static_attn_mask(self) -> Optional[torch.Tensor]:
+        return self._static_attn_mask
+
+    @property
+    def pos_tensor(self) -> Optional[torch.Tensor]:
+        return self._pos_tensor
+
+    def _ensure_static_buffers(self, batch_size: int, device: torch.device) -> None:
+        if self.static_capacity is None:
+            raise RuntimeError("_ensure_static_buffers requires static_capacity to be set")
+        cap = int(self.static_capacity)
+        if (
+            self._static_attn_mask is not None
+            and self._static_attn_mask.shape == (batch_size, 1, 1, cap)
+            and self._static_attn_mask.device == device
+        ):
+            if self._pos_tensor is None or self._pos_tensor.device != device:
+                self._pos_tensor = torch.zeros((1,), dtype=torch.long, device=device)
+            return
+        self._static_batch_size = int(batch_size)
+        self._static_device = device
+        self._static_attn_mask = torch.zeros((batch_size, 1, 1, cap), dtype=torch.bool, device=device)
+        self._static_idx_range = torch.arange(cap, dtype=torch.long, device=device).view(1, 1, 1, cap)
+        if self._pos_tensor is None or self._pos_tensor.device != device:
+            self._pos_tensor = torch.zeros((1,), dtype=torch.long, device=device)
+        self._static_valid_counts = torch.zeros((batch_size, 1), dtype=torch.long, device=device)
+        self._static_ones_b1 = torch.ones((batch_size, 1), dtype=torch.bool, device=device)
+
+    def allocate_static(
+        self,
+        batch_size: int,
+        max_seq_len: int,
+        *,
+        device: torch.device | str = "cpu",
+        dtype: Optional[torch.dtype] = None,
+        n_kv_heads: Optional[int] = None,
+        head_dim: Optional[int] = None,
+        kv_keys: Optional[list[tuple[Any, ...]]] = None,
+        conv_specs: Optional[dict[tuple[Any, ...], tuple[int, int, bool]]] = None,
+        allocate_engram_history: bool = False,
+    ) -> "LoopedKVCache":
+        """Pre-allocate fixed-shape static KV, mask, position, conv, and Engram buffers."""
+        cap = max(1, int(max_seq_len))
+        dev = torch.device(device)
+        self.static_capacity = cap
+        self.max_seq_len = max(self.max_seq_len, cap)
+        self._ensure_static_buffers(int(batch_size), dev)
+        if kv_keys and n_kv_heads is not None and head_dim is not None and dtype is not None:
+            shape = (int(batch_size), int(n_kv_heads), cap, int(head_dim))
+            for key in kv_keys:
+                existing = self._kv_bufs.get(key)
+                if (
+                    existing is not None
+                    and existing[0].shape == shape
+                    and existing[0].dtype == dtype
+                    and existing[0].device == dev
+                ):
+                    continue
+                k_buf = torch.zeros(shape, dtype=dtype, device=dev)
+                v_buf = torch.zeros(shape, dtype=dtype, device=dev)
+                self._kv_bufs[key] = (k_buf, v_buf)
+                self._kv_lens[key] = 0
+        if conv_specs and dtype is not None:
+            for key, (dim, k_pad, with_eot) in conv_specs.items():
+                if k_pad <= 0:
+                    continue
+                c_shape = (int(batch_size), int(dim), int(k_pad))
+                ex_c = self.conv_states.get(key)
+                if ex_c is None or ex_c.shape != c_shape or ex_c.dtype != dtype or ex_c.device != dev:
+                    self.conv_states[key] = torch.zeros(c_shape, dtype=dtype, device=dev)
+                else:
+                    ex_c.zero_()
+                if with_eot:
+                    e_shape = (int(batch_size), int(k_pad))
+                    ex_e = self.conv_eot_states.get(key)
+                    if ex_e is None or ex_e.shape != e_shape or ex_e.dtype != torch.bool or ex_e.device != dev:
+                        self.conv_eot_states[key] = torch.zeros(e_shape, dtype=torch.bool, device=dev)
+                    else:
+                        ex_e.zero_()
+        if allocate_engram_history:
+            eh_shape = (int(batch_size), 2)
+            ex_eh = self.engram_canon_history
+            if ex_eh is None or ex_eh.shape != eh_shape or ex_eh.dtype != torch.int64 or ex_eh.device != dev:
+                self.engram_canon_history = torch.zeros(eh_shape, dtype=torch.int64, device=dev)
+            else:
+                ex_eh.zero_()
+        self.reset()
+        return self
+
+    def set_pos_tensor(self, pos_tensor: torch.Tensor) -> None:
+        """Bind a device `[1]` int64 cursor tensor used for graph-safe static T=1 writes."""
+        if pos_tensor.dtype != torch.long:
+            raise ValueError(f"pos_tensor must have dtype torch.long, got {pos_tensor.dtype}")
+        if pos_tensor.numel() != 1:
+            raise ValueError(f"pos_tensor must have 1 element, got shape {tuple(pos_tensor.shape)}")
+        self._pos_tensor = pos_tensor.view(1) if pos_tensor.ndim != 1 else pos_tensor
+
+    def reset(self, *, zero_kv: bool = False) -> None:
+        """Reset sequence cursor and recurrent states in-place without reallocating static buffers."""
+        self.seq_len = 0
+        self.kv = {}
+        self.attention_mask = None
+        self._has_padding_mask = False
+        self._in_static_decode = False
+        self._in_graph_capture = False
+        if self.is_static:
+            self._kv_lens = {k: 0 for k in self._kv_bufs}
+            if zero_kv:
+                for k_buf, v_buf in self._kv_bufs.values():
+                    k_buf.zero_()
+                    v_buf.zero_()
+            if self._static_attn_mask is not None:
+                self._static_attn_mask.zero_()
+            if self._static_valid_counts is not None:
+                self._static_valid_counts.zero_()
+            if self._pos_tensor is not None:
+                self._pos_tensor.zero_()
+            for t in self.conv_states.values():
+                t.zero_()
+            for t in self.conv_eot_states.values():
+                t.zero_()
+            if self.engram_canon_history is not None:
+                self.engram_canon_history.zero_()
+        else:
+            self._kv_lens = {}
+            self._kv_bufs = {}
+            self.conv_states = {}
+            self.conv_eot_states = {}
+            self.engram_canon_history = None
+            self.num_loops = None
 
     def update_kv(
         self, key: tuple[Any, ...], k: torch.Tensor, v: torch.Tensor
@@ -93,6 +259,53 @@ class LoopedKVCache:
         B, H, T_new, D = k.shape
         k_det = k.detach()
         v_det = v.detach()
+
+        if self.static_capacity is not None:
+            cap = int(self.static_capacity)
+            bufs = self._kv_bufs.get(key)
+            if (
+                bufs is None
+                or bufs[0].shape != (B, H, cap, D)
+                or bufs[0].dtype != k_det.dtype
+                or bufs[0].device != k_det.device
+            ):
+                k_buf = torch.zeros((B, H, cap, D), dtype=k_det.dtype, device=k_det.device)
+                v_buf = torch.zeros((B, H, cap, D), dtype=v_det.dtype, device=v_det.device)
+                self._kv_bufs[key] = (k_buf, v_buf)
+            else:
+                k_buf, v_buf = bufs
+
+            if self._in_static_decode:
+                if T_new != 1:
+                    raise ValueError(
+                        f"Static decode step expects T_new == 1, got {T_new}"
+                    )
+                if self._pos_tensor is None:
+                    self._ensure_static_buffers(B, k_det.device)
+                assert self._pos_tensor is not None
+                pos_t = self._pos_tensor
+                k_buf.index_copy_(2, pos_t, k_det)
+                v_buf.index_copy_(2, pos_t, v_det)
+                if not self._in_graph_capture:
+                    self._kv_lens[key] = self._kv_lens.get(key, 0) + 1
+                self.kv[key] = (k_buf, v_buf)
+                return k_buf, v_buf
+
+            cur_len = self._kv_lens.get(key, 0)
+            new_len = cur_len + T_new
+            if new_len > cap:
+                raise ValueError(
+                    f"LoopedKVCache static_capacity={cap} exceeded: "
+                    f"cur_len={cur_len} + T_new={T_new} = {new_len}"
+                )
+            k_buf[:, :, cur_len:new_len, :].copy_(k_det)
+            v_buf[:, :, cur_len:new_len, :].copy_(v_det)
+            self._kv_lens[key] = new_len
+            k_view = k_buf[:, :, :new_len, :]
+            v_view = v_buf[:, :, :new_len, :]
+            self.kv[key] = (k_view, v_view)
+            return k_view, v_view
+
         cur_len = self._kv_lens.get(key, 0)
         new_len = cur_len + T_new
 
@@ -127,16 +340,66 @@ class LoopedKVCache:
         return self.conv_states.get(key)
 
     def set_conv_state(self, key: tuple[Any, ...], state: torch.Tensor) -> None:
-        self.conv_states[key] = state.detach()
+        s_det = state.detach()
+        if self.is_static:
+            existing = self.conv_states.get(key)
+            if (
+                existing is not None
+                and existing.shape == s_det.shape
+                and existing.dtype == s_det.dtype
+                and existing.device == s_det.device
+            ):
+                existing.copy_(s_det)
+                return
+            self.conv_states[key] = s_det.clone()
+            return
+        self.conv_states[key] = s_det
 
     def get_conv_eot_state(self, key: tuple[Any, ...]) -> Optional[torch.Tensor]:
         return self.conv_eot_states.get(key)
 
     def set_conv_eot_state(self, key: tuple[Any, ...], state: torch.Tensor) -> None:
-        self.conv_eot_states[key] = state.detach()
+        s_det = state.detach()
+        if self.is_static:
+            existing = self.conv_eot_states.get(key)
+            if (
+                existing is not None
+                and existing.shape == s_det.shape
+                and existing.dtype == s_det.dtype
+                and existing.device == s_det.device
+            ):
+                existing.copy_(s_det)
+                return
+            self.conv_eot_states[key] = s_det.clone()
+            return
+        self.conv_eot_states[key] = s_det
+
+    def set_engram_canon_history(self, hist: torch.Tensor) -> None:
+        h_det = hist.detach()
+        if self.is_static:
+            existing = self.engram_canon_history
+            if (
+                existing is not None
+                and existing.shape == h_det.shape
+                and existing.dtype == h_det.dtype
+                and existing.device == h_det.device
+            ):
+                existing.copy_(h_det)
+                return
+            self.engram_canon_history = h_det.clone()
+            return
+        self.engram_canon_history = h_det
 
     def advance(self, n_tokens: int) -> None:
-        self.seq_len += int(n_tokens)
+        if self._in_graph_capture:
+            return
+        n_int = int(n_tokens)
+        self.seq_len += n_int
+        if self.is_static and self._pos_tensor is not None:
+            if self._in_static_decode and n_int == 1:
+                self._pos_tensor.add_(1)
+            else:
+                self._pos_tensor.fill_(self.seq_len)
 
     def snapshot(self) -> dict[str, Any]:
         """Take a lightweight lossless snapshot for speculative decoding rollback (LoopSkim/LoopMax)."""
@@ -150,6 +413,16 @@ class LoopedKVCache:
             "attention_mask": (
                 None if self.attention_mask is None else self.attention_mask.clone()
             ),
+            "static_attn_mask": (
+                None if self._static_attn_mask is None else self._static_attn_mask.clone()
+            ),
+            "pos_tensor": (
+                None if self._pos_tensor is None else self._pos_tensor.clone()
+            ),
+            "static_valid_counts": (
+                None if self._static_valid_counts is None else self._static_valid_counts.clone()
+            ),
+            "has_padding_mask": bool(self._has_padding_mask),
             "seq_len": int(self.seq_len),
             "num_loops": self.num_loops,
         }
@@ -163,12 +436,48 @@ class LoopedKVCache:
             if cur_len > 0:
                 k_buf, v_buf = bufs
                 self.kv[k] = (k_buf[:, :, :cur_len, :], v_buf[:, :, :cur_len, :])
-            else:
+            elif not self.is_static:
                 self._kv_bufs.pop(k, None)
-        self.conv_states = {k: v.clone() for k, v in snap["conv_states"].items()}
-        self.conv_eot_states = {k: v.clone() for k, v in snap["conv_eot_states"].items()}
-        eh = snap["engram_canon_history"]
-        self.engram_canon_history = None if eh is None else eh.clone()
+        if self.is_static:
+            for k, v in snap["conv_states"].items():
+                ex = self.conv_states.get(k)
+                if ex is not None and ex.shape == v.shape and ex.dtype == v.dtype and ex.device == v.device:
+                    ex.copy_(v)
+                else:
+                    self.conv_states[k] = v.clone()
+            for k, v in snap["conv_eot_states"].items():
+                ex = self.conv_eot_states.get(k)
+                if ex is not None and ex.shape == v.shape and ex.dtype == v.dtype and ex.device == v.device:
+                    ex.copy_(v)
+                else:
+                    self.conv_eot_states[k] = v.clone()
+            eh = snap["engram_canon_history"]
+            if eh is None:
+                self.engram_canon_history = None
+            elif (
+                self.engram_canon_history is not None
+                and self.engram_canon_history.shape == eh.shape
+                and self.engram_canon_history.dtype == eh.dtype
+                and self.engram_canon_history.device == eh.device
+            ):
+                self.engram_canon_history.copy_(eh)
+            else:
+                self.engram_canon_history = eh.clone()
+            sam = snap.get("static_attn_mask")
+            if sam is not None and self._static_attn_mask is not None and self._static_attn_mask.shape == sam.shape:
+                self._static_attn_mask.copy_(sam)
+            pt = snap.get("pos_tensor")
+            if pt is not None and self._pos_tensor is not None and self._pos_tensor.shape == pt.shape:
+                self._pos_tensor.copy_(pt)
+            svc = snap.get("static_valid_counts")
+            if svc is not None and self._static_valid_counts is not None and self._static_valid_counts.shape == svc.shape:
+                self._static_valid_counts.copy_(svc)
+            self._has_padding_mask = bool(snap.get("has_padding_mask", False))
+        else:
+            self.conv_states = {k: v.clone() for k, v in snap["conv_states"].items()}
+            self.conv_eot_states = {k: v.clone() for k, v in snap["conv_eot_states"].items()}
+            eh = snap["engram_canon_history"]
+            self.engram_canon_history = None if eh is None else eh.clone()
         am = snap.get("attention_mask")
         self.attention_mask = None if am is None else am.clone()
         self.seq_len = int(snap["seq_len"])
@@ -809,9 +1118,9 @@ def _engram_table_forward_with_cache(
                 new_hist = torch.cat((hist, c_saved), dim=1)[:, -2:]
                 if T > 0:
                     new_hist = new_hist.masked_fill(is_eot[:, -1:].to(dtype=torch.bool), 0)
-                cache.engram_canon_history = new_hist.detach()
+                cache.set_engram_canon_history(new_hist)
             else:
-                cache.engram_canon_history = torch.cat((hist, c_cur), dim=1)[:, -2:].detach()
+                cache.set_engram_canon_history(torch.cat((hist, c_cur), dim=1)[:, -2:])
         return out
 
     if cache is None and valid_mask is None and type(table) is EngramTable:
@@ -847,9 +1156,9 @@ def _engram_table_forward_with_cache(
             new_hist = torch.cat((hist, c_saved), dim=1)[:, -2:]
             if T > 0:
                 new_hist = new_hist.masked_fill(is_eot[:, -1:].to(dtype=torch.bool), 0)
-            cache.engram_canon_history = new_hist.detach()
+            cache.set_engram_canon_history(new_hist)
         else:
-            cache.engram_canon_history = c_ext[:, -2:].detach()
+            cache.set_engram_canon_history(c_ext[:, -2:])
     else:
         c0_cur = c0
         c1 = F.pad(c0[:, :-1], (1, 0), value=0)[:, :T]
@@ -1085,6 +1394,22 @@ class RotaryEmbedding(nn.Module):
             self._sin_typed[:, offset:end, :, :],
         )
 
+    def ensure_capacity(
+        self, max_seq_len: int, dtype: Optional[torch.dtype] = None, *, with_nope: bool = False
+    ) -> None:
+        """Pre-size RoPE (and optional typed / NoPE) tables so decode capture never reallocates."""
+        needed = max(1, int(max_seq_len))
+        if needed > self._cached_len:
+            self._build_cache(needed)
+        if dtype is not None and dtype != self.cos_cached.dtype:
+            key = (dtype, self.cos_cached.device, self._cached_len)
+            if self._typed_cache_key != key or self._cos_typed is None or self._sin_typed is None:
+                self._cos_typed = self.cos_cached.to(dtype=dtype)
+                self._sin_typed = self.sin_cached.to(dtype=dtype)
+                self._typed_cache_key = key
+        if with_nope and dtype is not None:
+            self.nope(1, dtype)
+
     def forward_positions(
         self,
         position_ids: torch.Tensor,
@@ -1113,6 +1438,148 @@ class RotaryEmbedding(nn.Module):
         cos_tbl = cos_src[0, :, 0, :]  # (L, head_dim // 2)
         sin_tbl = sin_src[0, :, 0, :]
         return F.embedding(pos, cos_tbl).unsqueeze(2), F.embedding(pos, sin_tbl).unsqueeze(2)
+
+
+def _prepare_cache_masks_and_positions(
+    input_ids: torch.Tensor,
+    attention_mask: Optional[torch.Tensor],
+    position_ids: Optional[torch.Tensor],
+    cache: Optional[LoopedKVCache],
+) -> tuple[Optional[torch.Tensor], Optional[torch.Tensor], Optional[torch.Tensor], Optional[int], bool]:
+    """Resolve `(sdpa_attn_mask, cur_attn_mask, pos_ids, pos_max_hint, use_static_decode)`.
+
+    For dynamic caches (or `cache is None`), delegates to `_resolve_padding_and_positions`
+    and `_build_sdpa_attn_mask` with zero behavior change.
+    For static-capacity caches (`cache.is_static`), handles both prefill (`T >= 1`, slice
+    write into preallocated buffers) and graph-safe T=1 decode (in-place `index_copy_` on
+    the fixed `[B, 1, 1, C]` mask, device-side RoPE `pos_ids`, and `pos_max_hint=C` with
+    zero host `.item()` syncs and zero `torch.cat` allocations).
+    """
+    B, T = input_ids.shape
+    device = input_ids.device
+
+    if cache is None or not cache.is_static:
+        offset = cache.seq_len if cache is not None else 0
+        full_attn_mask, cur_attn_mask, pos_ids, pos_max_hint = _resolve_padding_and_positions(
+            input_ids, attention_mask, position_ids, cache
+        )
+        sdpa_attn_mask = (
+            _build_sdpa_attn_mask(full_attn_mask, offset, T)
+            if full_attn_mask is not None
+            else None
+        )
+        return sdpa_attn_mask, cur_attn_mask, pos_ids, pos_max_hint, False
+
+    assert cache.static_capacity is not None
+    cap = int(cache.static_capacity)
+    cache._ensure_static_buffers(B, device)
+    assert cache._static_attn_mask is not None
+    assert cache._static_idx_range is not None
+    assert cache._pos_tensor is not None
+    assert cache._static_valid_counts is not None
+    assert cache._static_ones_b1 is not None
+
+    use_static_decode = (T == 1) and (cache.seq_len > 0 or cache._in_graph_capture)
+
+    def _normalize_pos_ids(p: torch.Tensor) -> torch.Tensor:
+        pos = p.to(device=device, dtype=torch.long)
+        if pos.ndim == 1:
+            pos = pos.unsqueeze(0).expand(B, -1)
+        elif pos.ndim == 2 and pos.shape[0] == 1 and B > 1:
+            pos = pos.expand(B, -1)
+        if pos.shape != (B, T):
+            raise ValueError(f"position_ids must have shape ({B}, {T}), got {tuple(pos.shape)}")
+        return pos
+
+    if use_static_decode:
+        if attention_mask is not None:
+            am = attention_mask.to(device=device, dtype=torch.bool)
+            if am.ndim != 2 or am.shape[0] != B:
+                raise ValueError(
+                    f"attention_mask must have shape (B, 1) or (B, T_total) with B={B}, got {tuple(am.shape)}"
+                )
+            cur_valid = am if am.shape[1] == 1 else am[:, -1:]
+            cur_attn_mask: Optional[torch.Tensor] = cur_valid
+            cache._has_padding_mask = True
+        else:
+            cur_valid = cache._static_ones_b1
+            cur_attn_mask = cur_valid if cache._has_padding_mask else None
+
+        pos_t = cache._pos_tensor
+        cache._static_attn_mask.index_copy_(3, pos_t, cur_valid.view(B, 1, 1, 1))
+        has_any = cache._static_attn_mask.any(dim=-1, keepdim=True)
+        diag = cache._static_idx_range == pos_t.view(1, 1, 1, 1)
+        sdpa_attn_mask = torch.where(has_any, cache._static_attn_mask, diag)
+
+        if position_ids is not None:
+            pos_ids = _normalize_pos_ids(position_ids)
+        elif cache._has_padding_mask or cur_attn_mask is not None:
+            cache._static_valid_counts.add_(cur_valid.to(dtype=torch.long))
+            pos_ids = (cache._static_valid_counts - 1).clamp(min=0)
+        else:
+            cache._static_valid_counts.add_(1)
+            pos_ids = pos_t.view(1, 1).expand(B, 1)
+
+        return sdpa_attn_mask, cur_attn_mask, pos_ids, cap, True
+
+    # Static prefill or multi-token chunk (outside graph capture).
+    offset = cache.seq_len
+    if offset + T > cap:
+        raise ValueError(
+            f"LoopedKVCache static_capacity={cap} exceeded: offset={offset} + T={T} > {cap}"
+        )
+
+    cur_attn_mask = None
+    sdpa_attn_mask = None
+    pos_ids_out: Optional[torch.Tensor] = None
+    if attention_mask is not None:
+        am = attention_mask.to(device=device, dtype=torch.bool)
+        if am.ndim != 2 or am.shape[0] != B:
+            raise ValueError(
+                f"attention_mask must have shape (B, T_total) or (B, T) with B={B}, got {tuple(am.shape)}"
+            )
+        if am.shape[1] == offset + T:
+            full_am = am
+            cur_valid_p = am[:, offset:]
+        elif offset > 0 and am.shape[1] == T:
+            prev_am = cache._static_attn_mask[:, 0, 0, :offset]
+            full_am = torch.cat((prev_am, am), dim=1)
+            cur_valid_p = am
+        else:
+            raise ValueError(
+                f"attention_mask length {am.shape[1]} does not match past_len+T ({offset + T}) "
+                f"or T ({T})"
+            )
+        cache._static_attn_mask[:, 0, 0, offset : offset + T].copy_(cur_valid_p)
+        if offset == 0 and T < cap:
+            cache._static_attn_mask[:, 0, 0, T:].zero_()
+        cache._static_valid_counts.copy_(full_am.to(dtype=torch.long).sum(dim=-1, keepdim=True))
+        cache._has_padding_mask = True
+        cur_attn_mask = cur_valid_p
+        sdpa_attn_mask = _build_sdpa_attn_mask(full_am, offset, T)
+        if position_ids is None:
+            full_pos = (full_am.to(dtype=torch.long).cumsum(dim=-1) - 1).clamp(min=0)
+            pos_ids_out = full_pos[:, offset:]
+    elif cache._has_padding_mask and offset > 0:
+        cur_valid_p = torch.ones((B, T), dtype=torch.bool, device=device)
+        cache._static_attn_mask[:, 0, 0, offset : offset + T].fill_(True)
+        full_am = cache._static_attn_mask[:, 0, 0, : offset + T]
+        cache._static_valid_counts.add_(T)
+        cur_attn_mask = cur_valid_p
+        sdpa_attn_mask = _build_sdpa_attn_mask(full_am, offset, T)
+        if position_ids is None:
+            full_pos = (full_am.to(dtype=torch.long).cumsum(dim=-1) - 1).clamp(min=0)
+            pos_ids_out = full_pos[:, offset:]
+    else:
+        cache._static_attn_mask[:, 0, 0, offset : offset + T].fill_(True)
+        if offset == 0 and T < cap:
+            cache._static_attn_mask[:, 0, 0, T:].zero_()
+        cache._static_valid_counts.fill_(offset + T)
+
+    if position_ids is not None:
+        pos_ids_out = _normalize_pos_ids(position_ids)
+
+    return sdpa_attn_mask, cur_attn_mask, pos_ids_out, cap, False
 
 
 def _resolve_padding_and_positions(
@@ -2250,7 +2717,11 @@ class BaseFactorizedLM(nn.Module):
             raw.clamp_(QUAD_C_DET_PROJ_MIN, QUAD_C_DET_PROJ_MAX)
 
     def _project_logits_from_emb(
-        self, h_emb: torch.Tensor, q_emb: Optional[torch.Tensor] = None
+        self,
+        h_emb: torch.Tensor,
+        q_emb: Optional[torch.Tensor] = None,
+        *,
+        weight_h2: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
         bias = self.vocab_bias
         if bias is not None and bias.dtype != h_emb.dtype:
@@ -2259,7 +2730,7 @@ class BaseFactorizedLM(nn.Module):
         logits = F.linear(h_emb, w, bias)
         if self.use_quad_rbf_head and q_emb is not None and self.quad_c_det is not None:
             # Signed Hermite-2 Quad-RBF: z_v += c_det * <q, w_v^2 - mean(w^2)>
-            w_h2 = self._quad_weight_h2(q_emb.dtype)
+            w_h2 = weight_h2 if weight_h2 is not None else self._quad_weight_h2(q_emb.dtype)
             c_det = self._bounded_c_det(logits.dtype)
             logits = logits + c_det * F.linear(q_emb, w_h2)
         return logits
@@ -2603,44 +3074,48 @@ class PlainTransformer(BaseFactorizedLM):
         if use_cache and cache is None:
             cache = LoopedKVCache()
         offset = cache.seq_len if cache is not None else 0
-        full_attn_mask, cur_attn_mask, pos_ids, pos_max_hint = _resolve_padding_and_positions(
-            input_ids, attention_mask, position_ids, cache
-        )
-        sdpa_attn_mask = (
-            _build_sdpa_attn_mask(full_attn_mask, offset, T)
-            if full_attn_mask is not None
-            else None
+        sdpa_attn_mask, cur_attn_mask, pos_ids, pos_max_hint, use_static_decode = (
+            _prepare_cache_masks_and_positions(input_ids, attention_mask, position_ids, cache)
         )
 
         h = self.embed_tokens(input_ids)
         rope_dtype = torch.float32 if bool(getattr(self.cfg, "use_fused_ops", True)) else h.dtype
+        nope_set = set(getattr(self.cfg, "nope_layer_indices", ()))
+        if cache is not None and cache.is_static and not use_static_decode:
+            assert cache.static_capacity is not None
+            self.rope.ensure_capacity(cache.static_capacity, rope_dtype, with_nope=bool(nope_set))
         if pos_ids is not None:
             cos, sin = self.rope.forward_positions(pos_ids, rope_dtype, max_pos_hint=pos_max_hint)
         else:
             cos, sin = self.rope(T, rope_dtype, offset=offset)
-        nope_set = set(getattr(self.cfg, "nope_layer_indices", ()))
         cos_nope, sin_nope = self.rope.nope(T, rope_dtype) if nope_set else (None, None)
 
-        residual: Optional[torch.Tensor] = None
-        for l_idx, layer in enumerate(self.layers):
-            l_cos = cos_nope if (l_idx in nope_set and cos_nope is not None) else cos
-            l_sin = sin_nope if (l_idx in nope_set and sin_nope is not None) else sin
-            ckey = ("plain", l_idx) if cache is not None else None
-            h, residual = self._run_block_residual(
-                layer,
-                h,
-                residual,
-                l_cos,
-                l_sin,
-                block_idx=l_idx,
-                kv_cache=cache,
-                cache_key=ckey,
-                attn_mask=sdpa_attn_mask,
-                valid_mask=cur_attn_mask,
-            )
+        if cache is not None and cache.is_static:
+            cache._in_static_decode = use_static_decode
+        try:
+            residual: Optional[torch.Tensor] = None
+            for l_idx, layer in enumerate(self.layers):
+                l_cos = cos_nope if (l_idx in nope_set and cos_nope is not None) else cos
+                l_sin = sin_nope if (l_idx in nope_set and sin_nope is not None) else sin
+                ckey = ("plain", l_idx) if cache is not None else None
+                h, residual = self._run_block_residual(
+                    layer,
+                    h,
+                    residual,
+                    l_cos,
+                    l_sin,
+                    block_idx=l_idx,
+                    kv_cache=cache,
+                    cache_key=ckey,
+                    attn_mask=sdpa_attn_mask,
+                    valid_mask=cur_attn_mask,
+                )
 
-        if cache is not None:
-            cache.advance(T)
+            if cache is not None:
+                cache.advance(T)
+        finally:
+            if cache is not None and cache.is_static:
+                cache._in_static_decode = False
 
         if return_logits is None:
             return_logits = (
@@ -2931,7 +3406,12 @@ class LoopedTransformer(BaseFactorizedLM):
         valid_mask: Optional[torch.Tensor] = None,
         eot_bitmask: Optional[torch.Tensor] = None,
     ) -> tuple[torch.Tensor, Optional[torch.Tensor]]:
-        if kv_cache is not None and kv_cache.seq_len > 0 and len(self.coda) > 0:
+        if (
+            kv_cache is not None
+            and kv_cache.seq_len > 0
+            and not kv_cache._in_graph_capture
+            and len(self.coda) > 0
+        ):
             coda_len = kv_cache._kv_lens.get(("coda", loop_idx, 0), 0)
             if coda_len != kv_cache.seq_len:
                 raise ValueError(
@@ -3018,14 +3498,11 @@ class LoopedTransformer(BaseFactorizedLM):
                     f"cannot switch to num_loops={R} mid-sequence."
                 )
         offset = cache.seq_len if cache is not None else 0
-        full_attn_mask, cur_attn_mask, pos_ids, pos_max_hint = _resolve_padding_and_positions(
-            input_ids, attention_mask, position_ids, cache
+        sdpa_attn_mask, cur_attn_mask, pos_ids, pos_max_hint, use_static_decode = (
+            _prepare_cache_masks_and_positions(input_ids, attention_mask, position_ids, cache)
         )
-        sdpa_attn_mask = (
-            _build_sdpa_attn_mask(full_attn_mask, offset, T)
-            if full_attn_mask is not None
-            else None
-        )
+        if cache is not None and cache.is_static:
+            cache._in_static_decode = use_static_decode
 
         if return_logits is None:
             return_logits = (
@@ -3053,6 +3530,9 @@ class LoopedTransformer(BaseFactorizedLM):
 
         h = self.embed_tokens(input_ids)
         rope_dtype = torch.float32 if use_fused else h.dtype
+        if cache is not None and cache.is_static and not use_static_decode:
+            assert cache.static_capacity is not None
+            self.rope.ensure_capacity(cache.static_capacity, rope_dtype, with_nope=bool(nope_set))
         if pos_ids is not None:
             cos, sin = self.rope.forward_positions(pos_ids, rope_dtype, max_pos_hint=pos_max_hint)
         else:
@@ -3555,6 +4035,8 @@ class LoopedTransformer(BaseFactorizedLM):
 
         if cache is not None:
             cache.advance(T)
+            if cache.is_static:
+                cache._in_static_decode = False
 
         if use_tensor_aux and aux_hidden_selected is not None:
             # P1-3a: the selected pair mirrors the main exit path: (gate_out, base) when
@@ -4035,3 +4517,663 @@ def get_optimizer_param_groups(
             }
         )
     return groups
+
+
+# ---------------------------------------------------------------------------
+# Static-capacity T=1 decode & torch.cuda.CUDAGraph decode runner
+# ---------------------------------------------------------------------------
+
+
+def bucket_decode_capacity(
+    needed_len: int, max_seq_len: Optional[int] = None
+) -> int:
+    """Round required sequence capacity up to a reusable bucket (128/256 multiples)."""
+    n = max(1, int(needed_len))
+    if n <= 128:
+        bucket = 128
+    elif n <= 512:
+        bucket = ((n + 127) // 128) * 128
+    else:
+        bucket = ((n + 255) // 256) * 256
+    if max_seq_len is not None and int(max_seq_len) >= n:
+        bucket = min(bucket, int(max_seq_len))
+    return bucket
+
+
+@dataclass
+class DecodeStepOutput:
+    """Deterministic logits (and optional LoopCD early outputs) from a single decode step."""
+
+    logits: torch.Tensor
+    early_logits: Optional[torch.Tensor] = None
+    final_hidden: Optional[torch.Tensor] = None
+    early_hidden: Optional[torch.Tensor] = None
+
+
+@dataclass
+class _DecodeGraphEntry:
+    key: tuple[Any, ...]
+    batch_size: int
+    capacity: int
+    num_loops: Optional[int]
+    dtype: torch.dtype
+    loopcd_mode: str
+    loopcd_early_loop: int
+    loopcd_alpha: float
+    loopcd_beta: float
+    loopcd_mask_plausibility: bool
+    return_loopcd_early: bool
+    cache: LoopedKVCache
+    input_ids: torch.Tensor
+    pos_ids: torch.Tensor
+    cache_pos: torch.Tensor
+    valid_mask: torch.Tensor
+    logits: Optional[torch.Tensor] = None
+    early_logits: Optional[torch.Tensor] = None
+    final_hidden: Optional[torch.Tensor] = None
+    early_hidden: Optional[torch.Tensor] = None
+    quad_w_h2_buf: Optional[torch.Tensor] = None
+    quad_w_version: int = -1
+    graph: Optional[Any] = None
+    captured: bool = False
+    capture_failed: bool = False
+
+
+class CUDAGraphDecodeRunner:
+    """Reusable static-capacity T=1 decode runner with optional `torch.cuda.CUDAGraph` capture.
+
+    Captures ONLY the deterministic T=1 forward + final-token logits projection (never
+    sampling / RNG). Graph entries are keyed by `(B, max_len_bucket, num_loops, dtype,
+    loopcd_enabled, ...)` so chunks of similar length reuse static KV buffers and captured
+    graphs without recapturing per prompt length.
+
+    Weight-update safety (e.g. between GRPO optimizer steps):
+      - Uses `torch.amp.autocast(..., cache_enabled=False)` (or pre-cast weights) so
+        captured graphs read live weight tensor addresses in-place without stale autocast
+        caches.
+      - Tracks parameter `data_ptr()`s and automatically invalidates graphs if any weight
+        storage pointer changes.
+      - Maintains a dedicated static `quad_w_h2_buf` for Quad-RBF models refreshed in-place
+        whenever `tok_emb.weight._version` changes, preventing stale Hermite-2 weights.
+      - Automatically falls back to eager static-capacity decode on CPU, when disabled,
+        when Engram tables are CPU-offloaded, or if CUDA graph capture raises `RuntimeError`.
+    """
+
+    def __init__(
+        self,
+        model: nn.Module,
+        *,
+        enabled: bool = True,
+        dtype: Optional[torch.dtype] = None,
+        device: Optional[torch.device] = None,
+        max_seq_len: Optional[int] = None,
+        max_entries: int = 32,
+    ) -> None:
+        self.model = model
+        self._raw_model = self._unwrap_model(model)
+        self.enabled = bool(enabled)
+        self.dtype = dtype
+        self.device = (
+            torch.device(device)
+            if device is not None
+            else self._infer_model_device(self._raw_model)
+        )
+        cfg = getattr(self._raw_model, "cfg", None)
+        self.max_seq_len = (
+            int(max_seq_len)
+            if max_seq_len is not None
+            else (int(cfg.max_seq_len) if cfg is not None and hasattr(cfg, "max_seq_len") else None)
+        )
+        self.max_entries = max(1, int(max_entries))
+        self.compatible = self.is_model_compatible(self._raw_model)
+        self._entries: dict[tuple[Any, ...], _DecodeGraphEntry] = {}
+        self._active_entry: Optional[_DecodeGraphEntry] = None
+        self._weight_ptrs: Optional[tuple[int, ...]] = None
+        self._graph_pool: Optional[Any] = None
+        self._warned_fallback: bool = False
+        self._supports_loops: bool = False
+        self._supports_loopcd: bool = False
+        self._quad_proj_ok: bool = False
+        if self.compatible:
+            fwd_params = inspect.signature(self._raw_model.forward).parameters
+            self._supports_loops = "num_loops" in fwd_params
+            self._supports_loopcd = "loopcd_mode" in fwd_params
+            proj = getattr(self._raw_model, "_project_logits_from_emb", None)
+            if callable(proj):
+                try:
+                    self._quad_proj_ok = "q_emb" in inspect.signature(proj).parameters
+                except (TypeError, ValueError):
+                    self._quad_proj_ok = False
+
+    @staticmethod
+    def _unwrap_model(model: nn.Module) -> nn.Module:
+        cur = model
+        while hasattr(cur, "_orig_mod") or hasattr(cur, "module"):
+            if hasattr(cur, "_orig_mod"):
+                cur = cur._orig_mod
+            elif hasattr(cur, "module"):
+                cur = cur.module
+            else:
+                break
+        return cur
+
+    @staticmethod
+    def _infer_model_device(model: nn.Module) -> torch.device:
+        for p in model.parameters():
+            return p.device
+        for b in model.buffers():
+            return b.device
+        return torch.device("cpu")
+
+    @classmethod
+    def is_model_compatible(cls, model: nn.Module) -> bool:
+        raw = cls._unwrap_model(model)
+        if not callable(getattr(raw, "_project_logits_from_emb", None)):
+            return False
+        rope = getattr(raw, "rope", None)
+        if rope is None or not callable(getattr(rope, "forward_positions", None)):
+            return False
+        try:
+            fwd_params = inspect.signature(raw.forward).parameters
+        except (TypeError, ValueError):
+            return False
+        required = (
+            "use_cache",
+            "past_key_values",
+            "return_logits",
+            "return_final_hidden",
+            "attention_mask",
+            "position_ids",
+        )
+        return all(k in fwd_params for k in required)
+
+    def _engram_on_same_device(self) -> bool:
+        eng = getattr(self._raw_model, "engram_table", None)
+        if eng is None:
+            return True
+        for p in eng.parameters():
+            return p.device == self.device
+        for b in eng.buffers():
+            return b.device == self.device
+        return True
+
+    def _can_capture_cuda_graph(self) -> bool:
+        return (
+            self.enabled
+            and self.compatible
+            and self.device.type == "cuda"
+            and torch.cuda.is_available()
+            and self._engram_on_same_device()
+        )
+
+    def _resolve_compute_dtype(self, override: Optional[torch.dtype] = None) -> torch.dtype:
+        if override is not None:
+            return override
+        if self.dtype is not None:
+            return self.dtype
+        for p in self._raw_model.parameters():
+            return p.dtype
+        return torch.float32
+
+    def _make_autocast_ctx(self, compute_dtype: torch.dtype):
+        if self.device.type == "cuda" and compute_dtype in (torch.bfloat16, torch.float16):
+            return torch.amp.autocast(
+                device_type="cuda",
+                dtype=compute_dtype,
+                enabled=True,
+                cache_enabled=False,
+            )
+        return nullcontext()
+
+    def _snapshot_weight_ptrs(self) -> tuple[int, ...]:
+        return tuple(p.data_ptr() for p in self._raw_model.parameters())
+
+    def invalidate_graphs(self) -> None:
+        """Drop captured CUDA graphs (called automatically if weight tensor pointers change)."""
+        self._entries.clear()
+        self._active_entry = None
+        self._graph_pool = None
+
+    def _sync_entry_quad_h2(
+        self, entry: _DecodeGraphEntry, target_dtype: Optional[torch.dtype] = None
+    ) -> None:
+        raw = self._raw_model
+        if not bool(getattr(raw, "use_quad_rbf_head", False)):
+            return
+        if not self._quad_proj_ok:
+            return
+        w = raw.tok_emb.weight
+        cur_ver = int(w._version)
+        desired_dtype = (
+            target_dtype
+            if target_dtype is not None
+            else (entry.quad_w_h2_buf.dtype if entry.quad_w_h2_buf is not None else entry.dtype)
+        )
+        if (
+            entry.quad_w_h2_buf is not None
+            and entry.quad_w_version == cur_ver
+            and entry.quad_w_h2_buf.dtype == desired_dtype
+            and entry.quad_w_h2_buf.device == w.device
+            and entry.quad_w_h2_buf.shape == w.shape
+        ):
+            return
+        fresh = quad_rbf_weight_h2(w, desired_dtype).detach()
+        if (
+            entry.quad_w_h2_buf is not None
+            and entry.quad_w_h2_buf.shape == fresh.shape
+            and entry.quad_w_h2_buf.dtype == fresh.dtype
+            and entry.quad_w_h2_buf.device == fresh.device
+        ):
+            entry.quad_w_h2_buf.copy_(fresh)
+        else:
+            entry.quad_w_h2_buf = fresh.clone()
+        entry.quad_w_version = cur_ver
+        # Clear any eager cache on the model too so prefill/external reads stay consistent.
+        if getattr(raw, "_quad_w_h2_cache", None) is not None:
+            raw._quad_w_h2_cache = None
+
+    def sync_weights(self) -> bool:
+        """Verify weight pointers and refresh Quad-RBF `W_h2` buffers in-place after optimizer steps.
+
+        Returns True if captured graphs had to be invalidated because a parameter storage
+        address changed; False if all weight addresses remained stable.
+        """
+        cur_ptrs = self._snapshot_weight_ptrs()
+        if self._weight_ptrs is not None and cur_ptrs != self._weight_ptrs:
+            self.invalidate_graphs()
+            self._weight_ptrs = cur_ptrs
+            return True
+        if self._weight_ptrs is None:
+            self._weight_ptrs = cur_ptrs
+        for entry in self._entries.values():
+            self._sync_entry_quad_h2(entry)
+        return False
+
+    @staticmethod
+    def make_key(
+        batch_size: int,
+        max_len_bucket: int,
+        num_loops: Optional[int],
+        compute_dtype: torch.dtype,
+        *,
+        loopcd_mode: str = "none",
+        loopcd_early_loop: int = 1,
+        loopcd_alpha: float = 0.0,
+        loopcd_beta: float = 0.0,
+        loopcd_mask_plausibility: bool = True,
+        return_loopcd_early: bool = False,
+    ) -> tuple[Any, ...]:
+        loopcd_enabled = (loopcd_mode != "none") and (
+            float(loopcd_alpha) > 0.0
+            or (loopcd_mode == "logits" and float(loopcd_beta) > 0.0)
+        )
+        if not loopcd_enabled:
+            return (int(batch_size), int(max_len_bucket), num_loops, compute_dtype, False)
+        return (
+            int(batch_size),
+            int(max_len_bucket),
+            num_loops,
+            compute_dtype,
+            True,
+            str(loopcd_mode),
+            int(loopcd_early_loop),
+            float(loopcd_alpha),
+            float(loopcd_beta),
+            bool(loopcd_mask_plausibility),
+            bool(return_loopcd_early),
+        )
+
+    @property
+    def num_entries(self) -> int:
+        return len(self._entries)
+
+    @property
+    def active_cache(self) -> Optional[LoopedKVCache]:
+        return None if self._active_entry is None else self._active_entry.cache
+
+    def _get_or_create_entry(
+        self,
+        *,
+        batch_size: int,
+        capacity: int,
+        num_loops: Optional[int],
+        compute_dtype: torch.dtype,
+        loopcd_mode: str,
+        loopcd_early_loop: int,
+        loopcd_alpha: float,
+        loopcd_beta: float,
+        loopcd_mask_plausibility: bool,
+        return_loopcd_early: bool,
+    ) -> _DecodeGraphEntry:
+        key = self.make_key(
+            batch_size,
+            capacity,
+            num_loops,
+            compute_dtype,
+            loopcd_mode=loopcd_mode,
+            loopcd_early_loop=loopcd_early_loop,
+            loopcd_alpha=loopcd_alpha,
+            loopcd_beta=loopcd_beta,
+            loopcd_mask_plausibility=loopcd_mask_plausibility,
+            return_loopcd_early=return_loopcd_early,
+        )
+        entry = self._entries.get(key)
+        if entry is not None:
+            return entry
+        if len(self._entries) >= self.max_entries:
+            oldest_key = next(iter(self._entries))
+            self._entries.pop(oldest_key, None)
+        cache = LoopedKVCache(static_capacity=capacity)
+        cache._ensure_static_buffers(batch_size, self.device)
+        cache_pos = torch.zeros((1,), dtype=torch.long, device=self.device)
+        cache.set_pos_tensor(cache_pos)
+        entry = _DecodeGraphEntry(
+            key=key,
+            batch_size=int(batch_size),
+            capacity=int(capacity),
+            num_loops=num_loops,
+            dtype=compute_dtype,
+            loopcd_mode=str(loopcd_mode),
+            loopcd_early_loop=int(loopcd_early_loop),
+            loopcd_alpha=float(loopcd_alpha),
+            loopcd_beta=float(loopcd_beta),
+            loopcd_mask_plausibility=bool(loopcd_mask_plausibility),
+            return_loopcd_early=bool(return_loopcd_early),
+            cache=cache,
+            input_ids=torch.zeros((batch_size, 1), dtype=torch.long, device=self.device),
+            pos_ids=torch.zeros((batch_size, 1), dtype=torch.long, device=self.device),
+            cache_pos=cache_pos,
+            valid_mask=torch.ones((batch_size, 1), dtype=torch.bool, device=self.device),
+        )
+        self._entries[key] = entry
+        return entry
+
+    def _build_forward_kwargs(self, entry: _DecodeGraphEntry) -> dict[str, Any]:
+        kw: dict[str, Any] = {
+            "past_key_values": entry.cache,
+            "use_cache": True,
+            "return_logits": False,
+            "return_final_hidden": True,
+        }
+        if self._supports_loops and entry.num_loops is not None:
+            kw["num_loops"] = entry.num_loops
+        if self._supports_loopcd and entry.loopcd_mode != "none":
+            kw["loopcd_mode"] = entry.loopcd_mode
+            kw["loopcd_early_loop"] = entry.loopcd_early_loop
+            kw["loopcd_alpha"] = entry.loopcd_alpha
+            kw["loopcd_beta"] = entry.loopcd_beta
+            kw["loopcd_mask_plausibility"] = entry.loopcd_mask_plausibility
+        return kw
+
+    def _project_from_output(
+        self, entry: _DecodeGraphEntry, out: ModelOutput
+    ) -> tuple[torch.Tensor, Optional[torch.Tensor], Optional[torch.Tensor], Optional[torch.Tensor]]:
+        raw = self._raw_model
+        assert out.final_hidden is not None
+        h_last = out.final_hidden[:, -1:, :]
+        q_last_full = getattr(out, "final_quad_hidden", None)
+        q_last = (
+            q_last_full[:, -1:, :]
+            if (q_last_full is not None and self._quad_proj_ok)
+            else None
+        )
+        w_h2 = entry.quad_w_h2_buf if q_last is not None else None
+        logits = raw._project_logits_from_emb(h_last, q_last, weight_h2=w_h2).squeeze(1)
+
+        early_logits_out: Optional[torch.Tensor] = None
+        final_h_out: Optional[torch.Tensor] = None
+        early_h_out: Optional[torch.Tensor] = None
+        early_hidden = getattr(out, "loopcd_early_hidden", None)
+        if early_hidden is not None:
+            eh_last = early_hidden[:, -1:, :]
+            eq_full = getattr(out, "loopcd_early_quad", None)
+            eq_last = (
+                eq_full[:, -1:, :]
+                if (eq_full is not None and self._quad_proj_ok)
+                else None
+            )
+            e_logits = raw._project_logits_from_emb(
+                eh_last, eq_last, weight_h2=(entry.quad_w_h2_buf if eq_last is not None else None)
+            ).squeeze(1)
+            if entry.return_loopcd_early:
+                early_logits_out = e_logits
+                final_h_out = h_last
+                early_h_out = eh_last
+            else:
+                logits = apply_loopcd_logits(
+                    logits,
+                    e_logits,
+                    alpha=entry.loopcd_alpha,
+                    beta=entry.loopcd_beta,
+                    for_sampling=entry.loopcd_mask_plausibility,
+                )
+        return logits, early_logits_out, final_h_out, early_h_out
+
+    def _run_static_step_body(self, entry: _DecodeGraphEntry, *, allocate_outputs: bool) -> None:
+        raw = self._raw_model
+        kw = self._build_forward_kwargs(entry)
+        kw["attention_mask"] = entry.valid_mask
+        kw["position_ids"] = entry.pos_ids
+        with self._make_autocast_ctx(entry.dtype):
+            out = raw(entry.input_ids, **kw)
+            logits, early_logits, final_h, early_h = self._project_from_output(entry, out)
+
+        if allocate_outputs or entry.logits is None:
+            entry.logits = logits.detach().clone()
+        else:
+            entry.logits.copy_(logits)
+
+        if early_logits is not None:
+            if allocate_outputs or entry.early_logits is None:
+                entry.early_logits = early_logits.detach().clone()
+            else:
+                entry.early_logits.copy_(early_logits)
+        if final_h is not None:
+            if allocate_outputs or entry.final_hidden is None:
+                entry.final_hidden = final_h.detach().clone()
+            else:
+                entry.final_hidden.copy_(final_h)
+        if early_h is not None:
+            if allocate_outputs or entry.early_hidden is None:
+                entry.early_hidden = early_h.detach().clone()
+            else:
+                entry.early_hidden.copy_(early_h)
+
+    def _capture_entry(self, entry: _DecodeGraphEntry) -> None:
+        cache = entry.cache
+        # Save only the tiny recurrent states (conv/EOT/Engram history/mask); KV slot at
+        # cache_pos will be immediately overwritten by the real replay right after capture.
+        saved_conv = {k: v.clone() for k, v in cache.conv_states.items()}
+        saved_eot = {k: v.clone() for k, v in cache.conv_eot_states.items()}
+        saved_eh = (
+            None if cache.engram_canon_history is None else cache.engram_canon_history.clone()
+        )
+        assert cache._static_attn_mask is not None
+        saved_mask = cache._static_attn_mask.clone()
+
+        def _restore_recurrent() -> None:
+            for k, v in saved_conv.items():
+                cache.conv_states[k].copy_(v)
+            for k, v in saved_eot.items():
+                cache.conv_eot_states[k].copy_(v)
+            if saved_eh is not None and cache.engram_canon_history is not None:
+                cache.engram_canon_history.copy_(saved_eh)
+            assert cache._static_attn_mask is not None
+            cache._static_attn_mask.copy_(saved_mask)
+
+        cache._in_graph_capture = True
+        try:
+            warmup_stream = torch.cuda.Stream(device=self.device)
+            warmup_stream.wait_stream(torch.cuda.current_stream(self.device))
+            with torch.cuda.stream(warmup_stream):
+                for w_idx in range(2):
+                    _restore_recurrent()
+                    self._run_static_step_body(entry, allocate_outputs=(w_idx == 0))
+            torch.cuda.current_stream(self.device).wait_stream(warmup_stream)
+
+            _restore_recurrent()
+            g = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(g, pool=self._graph_pool):
+                self._run_static_step_body(entry, allocate_outputs=False)
+            if self._graph_pool is None:
+                self._graph_pool = g.pool()
+            entry.graph = g
+            entry.captured = True
+        except RuntimeError as err:
+            entry.capture_failed = True
+            entry.graph = None
+            entry.captured = False
+            if not self._warned_fallback:
+                self._warned_fallback = True
+                warnings.warn(
+                    f"CUDAGraphDecodeRunner capture failed ({err}); falling back to eager static decode.",
+                    RuntimeWarning,
+                    stacklevel=2,
+                )
+        finally:
+            _restore_recurrent()
+            cache._in_graph_capture = False
+
+    @torch.no_grad()
+    def prefill(
+        self,
+        prompt_ids: torch.Tensor,
+        *,
+        max_new_tokens: int,
+        num_loops: Optional[int] = None,
+        attention_mask: Optional[torch.Tensor] = None,
+        dtype: Optional[torch.dtype] = None,
+        loopcd_mode: str = "none",
+        loopcd_early_loop: int = 1,
+        loopcd_alpha: float = 0.0,
+        loopcd_beta: float = 0.0,
+        loopcd_mask_plausibility: bool = True,
+        return_loopcd_early: bool = False,
+    ) -> DecodeStepOutput:
+        """Prefill prompt tokens into the bucketed static KV cache and return step-0 logits."""
+        if not self.compatible:
+            raise RuntimeError("CUDAGraphDecodeRunner requires a compatible factorized LM")
+        self.sync_weights()
+        B, P = prompt_ids.shape
+        compute_dtype = self._resolve_compute_dtype(dtype)
+        needed = P + max(1, int(max_new_tokens))
+        bucket = bucket_decode_capacity(needed, max_seq_len=self.max_seq_len)
+        entry = self._get_or_create_entry(
+            batch_size=B,
+            capacity=bucket,
+            num_loops=num_loops,
+            compute_dtype=compute_dtype,
+            loopcd_mode=loopcd_mode,
+            loopcd_early_loop=loopcd_early_loop,
+            loopcd_alpha=loopcd_alpha,
+            loopcd_beta=loopcd_beta,
+            loopcd_mask_plausibility=loopcd_mask_plausibility,
+            return_loopcd_early=return_loopcd_early,
+        )
+        entry.cache.reset()
+        entry.cache.set_pos_tensor(entry.cache_pos)
+        entry.cache_pos.zero_()
+
+        raw = self._raw_model
+        cfg = getattr(raw, "cfg", None)
+        use_fused = bool(getattr(cfg, "use_fused_ops", True))
+        nope_set = set(getattr(cfg, "nope_layer_indices", ())) if cfg is not None else set()
+        rope_dtype = torch.float32 if use_fused else compute_dtype
+        raw.rope.ensure_capacity(bucket, rope_dtype, with_nope=bool(nope_set))
+
+        kw = self._build_forward_kwargs(entry)
+        if attention_mask is not None:
+            kw["attention_mask"] = attention_mask
+
+        with self._make_autocast_ctx(compute_dtype):
+            out = raw(prompt_ids, **kw)
+            q_last_full = getattr(out, "final_quad_hidden", None)
+            if q_last_full is not None and self._quad_proj_ok:
+                self._sync_entry_quad_h2(entry, target_dtype=q_last_full.dtype)
+            logits, early_logits, final_h, early_h = self._project_from_output(entry, out)
+
+        self._active_entry = entry
+        return DecodeStepOutput(
+            logits=logits,
+            early_logits=early_logits,
+            final_hidden=final_h,
+            early_hidden=early_h,
+        )
+
+    @torch.no_grad()
+    def decode_step(
+        self,
+        input_ids: torch.Tensor,
+        *,
+        valid_mask: Optional[torch.Tensor] = None,
+        position_ids: Optional[torch.Tensor] = None,
+    ) -> DecodeStepOutput:
+        """Run one deterministic T=1 decode step via captured CUDA graph or eager static fallback.
+
+        Note: returned tensors alias the runner's static output buffers; callers that retain
+        tensors across steps should `.clone()` them. Sampling / RNG must always run outside.
+        """
+        entry = self._active_entry
+        if entry is None:
+            raise RuntimeError("decode_step() called before prefill()")
+        if input_ids.shape != (entry.batch_size, 1):
+            raise ValueError(
+                f"decode_step expects input_ids of shape ({entry.batch_size}, 1), "
+                f"got {tuple(input_ids.shape)}"
+            )
+        if entry.cache.seq_len >= entry.capacity:
+            raise ValueError(
+                f"Static decode capacity {entry.capacity} exhausted at seq_len={entry.cache.seq_len}"
+            )
+
+        self._sync_entry_quad_h2(entry)
+        entry.input_ids.copy_(input_ids)
+        if valid_mask is not None:
+            vm = valid_mask.to(device=self.device, dtype=torch.bool)
+            if vm.ndim == 1:
+                vm = vm.unsqueeze(1)
+            entry.valid_mask.copy_(vm)
+            entry.cache._has_padding_mask = True
+        else:
+            entry.valid_mask.fill_(True)
+
+        assert entry.cache._static_valid_counts is not None
+        if position_ids is not None:
+            pos = position_ids.to(device=self.device, dtype=torch.long)
+            if pos.ndim == 1:
+                pos = pos.unsqueeze(1)
+            entry.pos_ids.copy_(pos)
+        else:
+            entry.cache._static_valid_counts.add_(entry.valid_mask.to(dtype=torch.long))
+            entry.pos_ids.copy_((entry.cache._static_valid_counts - 1).clamp(min=0))
+
+        if self._can_capture_cuda_graph() and not entry.capture_failed:
+            if not entry.captured:
+                self._capture_entry(entry)
+            if entry.captured and entry.graph is not None:
+                entry.graph.replay()
+                entry.cache_pos.add_(1)
+                entry.cache.seq_len += 1
+                assert entry.logits is not None
+                return DecodeStepOutput(
+                    logits=entry.logits,
+                    early_logits=entry.early_logits,
+                    final_hidden=entry.final_hidden,
+                    early_hidden=entry.early_hidden,
+                )
+
+        # Eager static fallback (CPU, disabled, CPU-offloaded Engram, or capture RuntimeError).
+        entry.cache._in_graph_capture = True
+        try:
+            self._run_static_step_body(entry, allocate_outputs=(entry.logits is None))
+        finally:
+            entry.cache._in_graph_capture = False
+        entry.cache_pos.add_(1)
+        entry.cache.seq_len += 1
+        assert entry.logits is not None
+        return DecodeStepOutput(
+            logits=entry.logits,
+            early_logits=entry.early_logits,
+            final_hidden=entry.final_hidden,
+            early_hidden=entry.early_hidden,
+        )

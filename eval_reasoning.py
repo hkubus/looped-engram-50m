@@ -44,7 +44,7 @@ import eval_probes
 from chat import ThinkLoopBreaker, sample_next_token_batch
 from config import QWEN_EOT_TOKEN_ID, QWEN_IM_END_TOKEN_ID, QWEN_IM_START_TOKEN_ID
 from eval_mc import load_model_from_checkpoint
-from model import LoopedKVCache, apply_loopcd_logits, count_parameters
+from model import CUDAGraphDecodeRunner, LoopedKVCache, apply_loopcd_logits, count_parameters
 from tokenizer_utils import load_qwen_tokenizer
 
 
@@ -1731,8 +1731,8 @@ def _resolve_early_loopcd_pair(out, early_loop_eff: int, want_quad: bool):
     hiddens are unavailable.
     """
     early_hidden = getattr(out, "loopcd_early_hidden", None)
-    early_quad = None
-    if want_quad:
+    early_quad = getattr(out, "loopcd_early_quad", None) if want_quad else None
+    if want_quad and early_quad is None:
         exit_h = getattr(out, "exit_hiddens", None)
         exit_q = getattr(out, "exit_quad_hiddens", None)
         if exit_h and exit_q and len(exit_q) == len(exit_h) and len(exit_h) >= 2:
@@ -1777,6 +1777,8 @@ def _generate_custom_exact_batch(
     loopcd_tau: float = 0.3,
     loopcd_anchor: str = "auto",
     allow_left_pad: bool = False,
+    cudagraph_decode: bool = True,
+    decode_runner: Optional[CUDAGraphDecodeRunner] = None,
 ) -> list[str]:
     """Exact greedy generation for a batch of prompts sharing the same token length.
 
@@ -1916,21 +1918,79 @@ def _generate_custom_exact_batch(
             RuntimeWarning,
             stacklevel=2,
         )
-    past_key_values = LoopedKVCache(max_seq_len=max_seq_len) if supports_kv_cache else None
+    active_runner: Optional[CUDAGraphDecodeRunner] = None
+    if supports_kv_cache and supports_final_hidden:
+        if decode_runner is not None and decode_runner.compatible:
+            active_runner = decode_runner
+        elif (
+            decode_runner is None
+            and cudagraph_decode
+            and device.type == "cuda"
+            and CUDAGraphDecodeRunner.is_model_compatible(model)
+        ):
+            active_runner = CUDAGraphDecodeRunner(
+                model,
+                enabled=True,
+                device=device,
+                max_seq_len=max_seq_len,
+            )
+
+    past_key_values = (
+        LoopedKVCache(max_seq_len=max_seq_len)
+        if (supports_kv_cache and active_runner is None)
+        else None
+    )
     step_input = seq
     step_attn_kw: dict[str, Any] = (
         {"attention_mask": attn_mask} if attn_mask is not None else {}
     )
+    step_valid_mask: Optional[torch.Tensor] = None
 
-    # Enter autocast once around the whole decode loop: exiting and re-entering it
-    # every token clears the cached weight casts. Everything after the forward reads
-    # explicitly-typed tensors with ops autocast never re-dispatches, so sampling
-    # numerics are unchanged.
-    with autocast_ctx():
-        for _ in range(steps):
+    # When active_runner is used, it manages its own cache_enabled=False autocast
+    # inside capture/replay so cached weight casts never conflict with CUDA graphs.
+    # Otherwise enter autocast once around the whole eager decode loop.
+    loop_ctx = nullcontext() if active_runner is not None else autocast_ctx()
+    with loop_ctx:
+        for step_idx in range(steps):
             if all(finished):
                 break
-            if supports_kv_cache and supports_final_hidden:
+            if active_runner is not None:
+                if step_idx == 0:
+                    step_out = active_runner.prefill(
+                        seq,
+                        max_new_tokens=steps,
+                        num_loops=num_loops,
+                        attention_mask=attn_mask,
+                        loopcd_mode=(loopcd_mode if supports_loopcd else "none"),
+                        loopcd_early_loop=int(early_loop_eff),
+                        loopcd_alpha=float(loopcd_alpha),
+                        loopcd_beta=float(loopcd_beta),
+                        loopcd_mask_plausibility=True,
+                        return_loopcd_early=bool(loopcd_adaptive and loopcd_mode == "logits"),
+                    )
+                else:
+                    step_out = active_runner.decode_step(
+                        step_input,
+                        valid_mask=(step_valid_mask if left_pad else None),
+                    )
+                next_logits = step_out.logits
+                if (
+                    loopcd_adaptive
+                    and step_out.early_logits is not None
+                    and step_out.final_hidden is not None
+                    and step_out.early_hidden is not None
+                ):
+                    next_logits = eval_probes.apply_loopcd_logits_gated(
+                        next_logits,
+                        step_out.early_logits,
+                        step_out.final_hidden,
+                        step_out.early_hidden,
+                        alpha0=loopcd_alpha,
+                        tau=loopcd_tau,
+                        beta=loopcd_beta,
+                        for_sampling=True,
+                    )
+            elif supports_kv_cache and supports_final_hidden:
                 out = model(
                     step_input,
                     num_loops=num_loops,
@@ -2132,22 +2192,29 @@ def _generate_custom_exact_batch(
                                     pending_force[i].extend(think_close_ids)
 
             next_col = torch.tensor(append_col, dtype=torch.long, device=device).unsqueeze(1)
-            if attn_mask is not None:
-                # Grow the mask with one column for the token just fed: 1 for rows
-                # that were active, 0 for finished rows (their input is pad_id).
-                attn_mask = torch.cat(
-                    [
-                        attn_mask,
-                        torch.tensor(mask_col, dtype=torch.long, device=device).unsqueeze(1),
-                    ],
-                    dim=1,
-                )
-                step_attn_kw = {"attention_mask": attn_mask}
-            if supports_kv_cache and past_key_values is not None:
+            if active_runner is not None:
+                if left_pad:
+                    step_valid_mask = torch.tensor(
+                        mask_col, dtype=torch.bool, device=device
+                    ).unsqueeze(1)
                 step_input = next_col
             else:
-                seq = torch.cat([seq, next_col], dim=1)
-                step_input = seq
+                if attn_mask is not None:
+                    # Grow the mask with one column for the token just fed: 1 for rows
+                    # that were active, 0 for finished rows (their input is pad_id).
+                    attn_mask = torch.cat(
+                        [
+                            attn_mask,
+                            torch.tensor(mask_col, dtype=torch.long, device=device).unsqueeze(1),
+                        ],
+                        dim=1,
+                    )
+                    step_attn_kw = {"attention_mask": attn_mask}
+                if supports_kv_cache and past_key_values is not None:
+                    step_input = next_col
+                else:
+                    seq = torch.cat([seq, next_col], dim=1)
+                    step_input = seq
 
     return [tokenizer.decode(ids, skip_special_tokens=False) for ids in generated]
 
@@ -2188,6 +2255,8 @@ def generate_custom(
     loopcd_tau: float = 0.3,
     loopcd_anchor: str = "auto",
     length_bin_tokens: int = 256,
+    cudagraph_decode: bool = True,
+    decode_runner: Optional[CUDAGraphDecodeRunner] = None,
 ) -> list[str]:
     """Generate completions for custom 50M models with length-binned batching."""
     # Truncate only the user prompt body if prompt alone leaves no room for output,
@@ -2238,6 +2307,20 @@ def generate_custom(
                 chunk = group[start : start + bs]
                 chunks.append(([c[1] for c in chunk], [c[0] for c in chunk]))
 
+    shared_runner = decode_runner
+    if (
+        shared_runner is None
+        and cudagraph_decode
+        and device.type == "cuda"
+        and CUDAGraphDecodeRunner.is_model_compatible(model)
+    ):
+        shared_runner = CUDAGraphDecodeRunner(
+            model,
+            enabled=True,
+            device=device,
+            max_seq_len=max_seq_len,
+        )
+
     for chunk_ids, chunk_idxs in chunks:
         texts = _generate_custom_exact_batch(
             model=model,
@@ -2272,6 +2355,8 @@ def generate_custom(
             loopcd_tau=loopcd_tau,
             loopcd_anchor=loopcd_anchor,
             allow_left_pad=supports_attn_mask,
+            cudagraph_decode=cudagraph_decode,
+            decode_runner=shared_runner,
         )
         for idx, txt in zip(chunk_idxs, texts):
             outputs[idx] = txt
@@ -2974,6 +3059,15 @@ def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
     p.add_argument("--dtype", type=str, default="bf16", choices=["bf16", "fp16", "fp32"])
     p.add_argument("--device", type=str, default="auto", choices=["auto", "cuda", "cpu"])
     p.add_argument(
+        "--cudagraph-decode",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help=(
+            "Enable static-capacity KV cache + torch.cuda.CUDAGraph T=1 decode capture on CUDA "
+            "(default: on; --no-cudagraph-decode forces eager decode)."
+        ),
+    )
+    p.add_argument(
         "--cache-dir",
         type=str,
         default="",
@@ -3054,6 +3148,17 @@ def main(argv: Optional[list[str]] = None) -> dict[str, Any]:
             model.to(dtype=amp_dtype)
         tokenizer = load_qwen_tokenizer(cfg.tokenizer_name)
         param_counts = count_parameters(model)
+        eval_decode_runner: Optional[CUDAGraphDecodeRunner] = (
+            CUDAGraphDecodeRunner(
+                model,
+                enabled=bool(args.cudagraph_decode),
+                dtype=(amp_dtype if use_amp else torch.float32),
+                device=device,
+                max_seq_len=cfg.max_seq_len,
+            )
+            if (args.cudagraph_decode and device.type == "cuda" and CUDAGraphDecodeRunner.is_model_compatible(model))
+            else None
+        )
         if args.num_loops.strip():
             loop_list = [int(x.strip()) for x in args.num_loops.split(",") if x.strip()]
         else:
@@ -3128,6 +3233,8 @@ def main(argv: Optional[list[str]] = None) -> dict[str, Any]:
                             loopcd_adaptive=args.loopcd_adaptive,
                             loopcd_tau=args.loopcd_tau,
                             loopcd_anchor=args.loopcd_anchor,
+                            cudagraph_decode=bool(args.cudagraph_decode),
+                            decode_runner=eval_decode_runner,
                         )
                     )
                 dt = time.perf_counter() - t0
