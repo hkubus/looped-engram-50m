@@ -1299,8 +1299,13 @@ class _ChunkedTopKKDFunction(torch.autograd.Function):
             raise ValueError(
                 f"kl_mode='topk_forward' strictly requires z_loss_weight == 0.0 (got {z_loss_weight})"
             )
-        if topk_logits.requires_grad:
-            raise ValueError("_ChunkedTopKKDFunction does not support topk_logits.requires_grad=True")
+        if topk_logits.requires_grad or (
+            teacher_logZ is not None and teacher_logZ.requires_grad
+        ):
+            raise ValueError(
+                "_ChunkedTopKKDFunction does not support requires_grad teacher tensors "
+                "(teacher_topk_logits / teacher_logZ)"
+            )
 
         N = x.shape[0]
         K = topk_idx.shape[1]
@@ -1622,6 +1627,13 @@ class _UniformTailChunkedKDFunction(torch.autograd.Function):
         c_det: Optional[torch.Tensor] = None,
         z_loss_weight: float = 0.0,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        if topk_logits.requires_grad or (
+            teacher_logZ is not None and teacher_logZ.requires_grad
+        ):
+            raise ValueError(
+                "_UniformTailChunkedKDFunction does not support requires_grad teacher tensors "
+                "(teacher_topk_logits / teacher_logZ)"
+            )
         if kl_mode == "topk_forward" and float(z_loss_weight) != 0.0:
             raise ValueError(
                 f"kl_mode='topk_forward' strictly requires z_loss_weight == 0.0 (got {z_loss_weight})"
@@ -1640,6 +1652,7 @@ class _UniformTailChunkedKDFunction(torch.autograd.Function):
             ctx.save_for_backward(
                 x, weight, topk_idx, targets, kl_mask, empty_f, empty_f, empty_f, empty_k,
                 empty_k, zero, zero, bias, quad_q, c_det, empty_f,
+                torch.empty((0, K), dtype=torch.bool, device=device),
             )
             ctx.temperature = float(temperature)
             ctx.alpha = float(alpha)
@@ -1661,11 +1674,12 @@ class _UniformTailChunkedKDFunction(torch.autograd.Function):
             w_f = w_mm.float()
             w2_mean = (w_f * w_f).mean(dim=0)
             w2_mm = (w_f * w_f - w2_mean.unsqueeze(0)).to(mm_dtype)
-            c_f = float(c_det.float())
+            # [P2-15] Keep c_det on-device (no float()/.item() host sync/graph break).
+            c_f = c_det.float().reshape(())
         else:
             w2_mean = None
             w2_mm = None
-            c_f = 0.0
+            c_f = None
 
         lse2_t = torch.empty((N,), dtype=torch.float32, device=device)
         lse2_1 = torch.empty((N,), dtype=torch.float32, device=device)
@@ -1675,6 +1689,8 @@ class _UniformTailChunkedKDFunction(torch.autograd.Function):
         total_kl = torch.zeros((), dtype=torch.float32, device=device)
         total_ce = torch.zeros((), dtype=torch.float32, device=device)
         total_z = torch.zeros((), dtype=torch.float32, device=device)
+        topk_valid_all = torch.empty((N, K), dtype=torch.bool, device=device)
+        use_tail_stats = bool(tail_bucket) and (float(temperature) == 1.0 or teacher_logZ is not None)
 
         with torch.amp.autocast(device_type=device.type, enabled=False):
             for start in range(0, N, cs):
@@ -1685,7 +1701,7 @@ class _UniformTailChunkedKDFunction(torch.autograd.Function):
                 if has_quad and quad_q is not None and w2_mm is not None:
                     q_c = quad_q[start:end]
                     q_mm = q_c if q_c.dtype == mm_dtype else q_c.to(mm_dtype)
-                    logits_c = logits_c + c_f * F.linear(q_mm, w2_mm).float()
+                    logits_c = logits_c + c_f * F.linear(q_mm, w2_mm).float() if c_f is not None else logits_c
                 lse_t_c = torch.logsumexp(logits_c * inv_t, dim=-1)
                 lse_1_c = lse_t_c if float(temperature) == 1.0 else torch.logsumexp(logits_c, dim=-1)
                 s_topk_c = logits_c.gather(-1, topk_idx[start:end])
@@ -1693,10 +1709,18 @@ class _UniformTailChunkedKDFunction(torch.autograd.Function):
                 lse2_1[start:end] = lse_1_c * log2e
                 s_topk_all[start:end] = s_topk_c
                 tz_c = teacher_logZ[start:end] if teacher_logZ is not None else None
+                tl_c = topk_logits[start:end]
+                if kl_mode == "topk_forward" or not use_tail_stats:
+                    valid_c = torch.ones_like(tl_c, dtype=torch.bool)
+                elif tz_c is not None:
+                    valid_c = (tl_c.float() * inv_t - tz_c.float().unsqueeze(-1)) > -1e3
+                else:
+                    valid_c = tl_c.float() > -1e3
+                topk_valid_all[start:end] = valid_c
                 kl_tok, a_c, b_c = compute_topk_kd_stats(
                     s_topk_logits=s_topk_c,
                     lse_t=lse_t_c,
-                    topk_logits=topk_logits[start:end],
+                    topk_logits=tl_c,
                     temperature=temperature,
                     tail_bucket=tail_bucket,
                     teacher_logZ=tz_c,
@@ -1737,7 +1761,7 @@ class _UniformTailChunkedKDFunction(torch.autograd.Function):
 
         ctx.save_for_backward(
             x, weight, topk_idx, targets, kl_mask, lse2_t, lse2_1, a_kl_all, b_kl_all,
-            s_topk_all, kl_denom, ce_denom, bias, quad_q, c_det, w2_mean,
+            s_topk_all, kl_denom, ce_denom, bias, quad_q, c_det, w2_mean, topk_valid_all,
         )
         ctx.temperature = float(temperature)
         ctx.alpha = float(alpha)
@@ -1752,7 +1776,7 @@ class _UniformTailChunkedKDFunction(torch.autograd.Function):
 
         (
             x, weight, topk_idx, targets, kl_mask, lse2_t, lse2_1, a_kl, b_kl,
-            s_topk_all, kl_denom, ce_denom, bias, quad_q, c_det, w2_mean,
+            s_topk_all, kl_denom, ce_denom, bias, quad_q, c_det, w2_mean, topk_valid,
         ) = ctx.saved_tensors
         N, D = x.shape
         V = weight.shape[0]
@@ -1806,6 +1830,8 @@ class _UniformTailChunkedKDFunction(torch.autograd.Function):
             z_valid_f = kl_valid_f
 
         idx_valid = (topk_idx >= 0) & (topk_idx < V)
+        if topk_valid.numel() > 0:
+            idx_valid = idx_valid & topk_valid
         safe_idx_c = topk_idx.clamp(0, max(V - 1, 0))
         a_kl_eff = kl_valid_f * a_kl * kl_scale
         a_ce_eff = (ce_valid_f * ce_scale) if need_ce else torch.zeros((N,), dtype=torch.float32, device=device)
@@ -1834,6 +1860,7 @@ class _UniformTailChunkedKDFunction(torch.autograd.Function):
             q_mm=q_mm,
             w2_mean=w2_mean,
             c_det_c=c_det_c,
+            idx_valid=idx_valid,
         )
         dx = dx_u.to(x.dtype) if (needs_dx and dx_u is not None) else None
         dw = dw_u.to(weight.dtype) if (needs_dw and dw_u is not None) else None
@@ -1977,7 +2004,12 @@ def chunked_topk_kd_loss(
     if chunk_size <= 0:
         chunk_size = N
 
-    if use_quad and not t_logits.requires_grad:
+    teacher_needs_grad = t_logits.requires_grad or (
+        t_logz is not None and t_logz.requires_grad
+    )
+    differentiable_weight_h2 = weight_h2 is not None and weight_h2.requires_grad
+
+    if use_quad and not teacher_needs_grad and not differentiable_weight_h2:
         # Fused Triton KD path with on-the-fly w2 (weight_h2 stays None; the kernel
         # computes the [D] w2_mean itself). Explicit backend="chunked" still forces
         # the checkpointed fallback below.
@@ -2010,7 +2042,7 @@ def chunked_topk_kd_loss(
             total = alpha * kl_mean + (1.0 - alpha) * ce_mean + z_mean
             return total, kl_mean, ce_mean
 
-    if use_quad and bool(uniform_tail_bwd) and not t_logits.requires_grad:
+    if use_quad and bool(uniform_tail_bwd) and not teacher_needs_grad and not differentiable_weight_h2:
         kl_mean, ce_mean, z_mean = _UniformTailChunkedKDFunction.apply(
             x, weight, idx, t_logits, t, km, t_logz,
             float(temperature), float(alpha), int(chunk_size), int(ignore_index),
@@ -2075,8 +2107,11 @@ def chunked_topk_kd_loss(
         return total, kl_mean, ce_mean
 
     if mode == "triton":
-        if t_logits.requires_grad:
-            raise RuntimeError("kd backend='triton' does not support teacher_topk_logits.requires_grad=True")
+        if teacher_needs_grad:
+            raise RuntimeError(
+                "kd backend='triton' does not support requires_grad teacher tensors "
+                "(teacher_topk_logits / teacher_logZ)"
+            )
         if not should_use_triton_kd(x, weight, bias=bias):
             raise RuntimeError(
                 "kd backend='triton' requires triton on CUDA with NO_FUSED_OPS!=1 and D <= 256 "
@@ -2105,7 +2140,7 @@ def chunked_topk_kd_loss(
         total = alpha * kl_mean + (1.0 - alpha) * ce_mean + z_mean
         return total, kl_mean, ce_mean
 
-    if not t_logits.requires_grad:
+    if not teacher_needs_grad:
         if mode == "auto" and should_use_triton_kd(x, weight, bias=bias):
             kl_mean, ce_mean, z_mean = _TritonTopKKDFunction.apply(
                 x,
@@ -2300,7 +2335,20 @@ def chunked_topk_kd_loss_multi(
     else:
         q_all = None
 
-    if mode in ("auto", "triton") and not teacher_topk_logits.requires_grad:
+    teacher_needs_grad = teacher_topk_logits.requires_grad or (
+        teacher_logZ is not None and teacher_logZ.requires_grad
+    )
+    per_exit_logz = (
+        teacher_logZ is not None
+        and teacher_logZ.ndim == 2
+        and teacher_logZ.shape[0] == E
+    )
+    if teacher_logZ is not None and teacher_logZ.ndim == 2 and not per_exit_logz:
+        raise ValueError(
+            f"teacher_logZ shape {tuple(teacher_logZ.shape)} must be [N] (shared across exits) "
+            f"or [E, N] with E={E}"
+        )
+    if mode in ("auto", "triton") and not teacher_needs_grad and not per_exit_logz:
         from triton_kd import should_use_triton_kd, triton_multi_quad_rbf_kd
 
         if mode == "triton" and not should_use_triton_kd(x_all[0], weight, bias=bias):
@@ -2361,7 +2409,7 @@ def chunked_topk_kd_loss_multi(
             ignore_index=ignore_index,
             kl_mask=kl_mask,
             tail_bucket=tail_bucket,
-            teacher_logZ=teacher_logZ,
+            teacher_logZ=(teacher_logZ[e] if per_exit_logz else teacher_logZ),
             kl_mode=kl_mode,
             skew_alpha=skew_alpha,
             backend="chunked",
