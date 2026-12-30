@@ -515,14 +515,16 @@ def _collect_matched(
 def _zstd_decompress_stream(raw_stream: Any, dst_file: Any) -> None:
     """Streaming-decompress a zstd stream into an open binary file.
 
-    Handles both single-frame and concatenated multi-frame zstd streams, and
-    raises ``zstandard.ZstdError`` if the stream is truncated mid-frame.
+    Handles both single-frame and concatenated multi-frame zstd streams
+    (including frames ending on exact chunk boundaries), and raises
+    ``zstandard.ZstdError`` if the stream is truncated mid-frame.
     """
     import zstandard
 
     dctx = zstandard.ZstdDecompressor()
     dobj = dctx.decompressobj()
     seen_any = False
+    frame_complete = False
     while True:
         chunk = raw_stream.read(1 << 20)
         if not chunk:
@@ -530,16 +532,18 @@ def _zstd_decompress_stream(raw_stream: Any, dst_file: Any) -> None:
         seen_any = True
         buf = chunk
         while buf:
+            if frame_complete:
+                dobj = dctx.decompressobj()
+                frame_complete = False
             out = dobj.decompress(buf)
             if out:
                 dst_file.write(out)
             if dobj.eof:
+                frame_complete = True
                 buf = dobj.unused_data
-                if buf:
-                    dobj = dctx.decompressobj()
             else:
                 buf = b""
-    if not seen_any or not dobj.eof:
+    if not seen_any or not frame_complete:
         raise zstandard.ZstdError("Truncated or incomplete zstd stream")
 
 
@@ -578,22 +582,37 @@ def _open_url_raw(
     return _retry_call(_do, attempts=retries, base_delay=backoff, desc=f"GET {url}")
 
 
+_CACHE_FILE_PREFIX = "jxcache_"
+_ACTIVE_CACHE_LOCK = threading.Lock()
+_ACTIVE_CACHE_FILES: set[Path] = set()
+
+
+class _StaleGenerationError(Exception):
+    """Internal signal that a stream cursor was restored to a newer generation."""
+
+
 class _TmpShardCache:
     """Strict-size LRU cache of uint32 .bin shards in a tmp dir (Kaggle disk safe).
 
     Only compressed (``.bin.zst``) and remote shards pass through the cache; local plain
-    ``.bin`` files are memmapped in place. When the cache exceeds ``max_shards`` entries
-    the least-recently-used file is unlinked — on Linux, already-open ``np.memmap``
-    mappings remain valid after unlink, so active cursors are never disrupted.
+    ``.bin`` files are memmapped in place. Cache files use a dedicated ``jxcache_``
+    prefix so startup cleanup never deletes raw training shards or sibling cache entries.
     """
 
     def __init__(self, cache_dir: str | Path, max_shards: int = 2) -> None:
         self.cache_dir = Path(cache_dir)
         self.cache_dir.mkdir(parents=True, exist_ok=True)
-        # Clean stale leftover .bin/.tmp files from crashed/previous sessions.
+        self._instance_tag = f"{os.getpid()}_{uuid.uuid4().hex[:6]}"
+        # Clean stale leftover jxcache_ .bin/.tmp files from crashed sessions only;
+        # never unlink non-prefixed .bin shards or files owned by active sibling caches.
+        with _ACTIVE_CACHE_LOCK:
+            active_snapshot = set(_ACTIVE_CACHE_FILES)
         for stale in self.cache_dir.iterdir():
-            if stale.is_file() and (
-                stale.name.endswith(".bin") or stale.name.endswith(".tmp")
+            if (
+                stale.is_file()
+                and stale.name.startswith(_CACHE_FILE_PREFIX)
+                and (stale.name.endswith(".bin") or stale.name.endswith(".tmp"))
+                and stale.resolve() not in active_snapshot
             ):
                 try:
                     stale.unlink(missing_ok=True)
@@ -608,7 +627,7 @@ class _TmpShardCache:
         raw_ref = _url_path(key[4:]) if key.startswith("url:") else key
         tail = raw_ref.rsplit("/", 1)[-1][:48].replace(".bin.zst", "").replace(".bin", "")
         tail = re.sub(r"[^A-Za-z0-9_.-]", "_", tail) or "shard"
-        return self.cache_dir / f"{digest}_{tail}.bin"
+        return self.cache_dir / f"{_CACHE_FILE_PREFIX}{self._instance_tag}_{digest}_{tail}.bin"
 
     def get(self, key: str, producer: Any) -> Path:
         """Return the cached .bin path for ``key``, calling ``producer(tmp_path)`` on miss.
@@ -637,10 +656,14 @@ class _TmpShardCache:
                 except OSError:
                     pass
                 raise
+            with _ACTIVE_CACHE_LOCK:
+                _ACTIVE_CACHE_FILES.add(final.resolve())
             self._entries[key] = final
             self._entries.move_to_end(key)
             while len(self._entries) > self.max_shards:
                 _, old_path = self._entries.popitem(last=False)
+                with _ACTIVE_CACHE_LOCK:
+                    _ACTIVE_CACHE_FILES.discard(old_path.resolve())
                 try:
                     old_path.unlink(missing_ok=True)
                 except OSError:
@@ -964,7 +987,13 @@ class StreamingShardStream:
 
         self._weights = [s.weight for s in self.sources]
         self._lock = threading.Lock()
+        self._generation = 0
         self._last_consumed_state: dict[str, Any] = self._snapshot_state_unlocked()
+
+    @property
+    def generation(self) -> int:
+        with self._lock:
+            return self._generation
 
     def _validate_u32_tokens(self, arr: np.ndarray) -> None:
         if self.vocab_size is not None and arr.size > 0:
@@ -984,8 +1013,12 @@ class StreamingShardStream:
 
     def _produce_batch_with_state(
         self,
+        *,
+        expected_gen: Optional[int] = None,
     ) -> tuple[tuple[np.ndarray, np.ndarray], dict[str, Any]]:
         with self._lock:
+            if expected_gen is not None and self._generation != expected_gen:
+                raise _StaleGenerationError()
             chunk_len = self.seq_len + 1
             bs = self.batch_size
             if len(self._cursors) == 1:
@@ -994,6 +1027,7 @@ class StreamingShardStream:
                 chosen = self._rng.choices(self._cursors, weights=self._weights, k=bs)
             rows = [cur.read_tokens(chunk_len) for cur in chosen]
             state_snapshot = self._snapshot_state_unlocked()
+            self._last_consumed_state = state_snapshot
         arr = np.stack(rows, axis=0)  # (B, T+1) uint32
         self._validate_u32_tokens(arr)
         x = np.ascontiguousarray(arr[:, :-1], dtype=np.int32)
@@ -1006,10 +1040,10 @@ class StreamingShardStream:
 
     def next_batch_with_state(
         self,
+        *,
+        expected_gen: Optional[int] = None,
     ) -> tuple[tuple[np.ndarray, np.ndarray], dict[str, Any]]:
-        batch, state_snapshot = self._produce_batch_with_state()
-        with self._lock:
-            self._last_consumed_state = state_snapshot
+        batch, state_snapshot = self._produce_batch_with_state(expected_gen=expected_gen)
         return batch, {
             "cursors": [dict(c) for c in state_snapshot["cursors"]],
             "rng_state": state_snapshot["rng_state"],
@@ -1031,6 +1065,7 @@ class StreamingShardStream:
                 f"got {len(state.get('cursors', []))}"
             )
         with self._lock:
+            self._generation += 1
             for cur, c_state in zip(self._cursors, state["cursors"]):
                 cur.load_state_dict(c_state)
             if "rng_state" in state:
@@ -1072,11 +1107,21 @@ class SyntheticTokenStream:
         self._rng = np.random.Generator(np.random.PCG64(self.seed))
         self._batches_drawn = 0
         self._lock = threading.Lock()
+        self._generation = 0
+
+    @property
+    def generation(self) -> int:
+        with self._lock:
+            return self._generation
 
     def _produce_batch_with_state(
         self,
+        *,
+        expected_gen: Optional[int] = None,
     ) -> tuple[tuple[np.ndarray, np.ndarray], dict[str, Any]]:
         with self._lock:
+            if expected_gen is not None and self._generation != expected_gen:
+                raise _StaleGenerationError()
             chunk_len = self.seq_len + 1
             tokens = self._rng.integers(
                 0, self.vocab_size, size=(self.batch_size, chunk_len), dtype=np.int64
@@ -1093,8 +1138,10 @@ class SyntheticTokenStream:
 
     def next_batch_with_state(
         self,
+        *,
+        expected_gen: Optional[int] = None,
     ) -> tuple[tuple[np.ndarray, np.ndarray], dict[str, Any]]:
-        return self._produce_batch_with_state()
+        return self._produce_batch_with_state(expected_gen=expected_gen)
 
     def state_dict(self) -> dict[str, Any]:
         return {
@@ -1104,6 +1151,7 @@ class SyntheticTokenStream:
 
     def load_state_dict(self, state: dict[str, Any]) -> None:
         with self._lock:
+            self._generation += 1
             self._rng.bit_generator.state = _rng_state_from_jsonable(
                 state["bit_generator_state"]
             )
@@ -1202,6 +1250,7 @@ class PrefetchingDataLoader:
         self._num_workers = max(1, int(num_workers))
 
         self._lock = threading.Lock()
+        self._generation = 0
         self._stop_event = threading.Event()
         self._error: Optional[BaseException] = None
         self._last_consumed_state: Any = None
@@ -1248,9 +1297,12 @@ class PrefetchingDataLoader:
             engram_c0=c0,
         )
 
-    def _fetch_from_stream(self) -> tuple[TrainBatch, Any]:
+    def _fetch_from_stream(self, stream_gen: Optional[int] = None) -> tuple[TrainBatch, Any]:
         if hasattr(self.stream, "next_batch_with_state"):
-            batch_np, state = self.stream.next_batch_with_state()
+            if stream_gen is not None and hasattr(self.stream, "generation"):
+                batch_np, state = self.stream.next_batch_with_state(expected_gen=stream_gen)
+            else:
+                batch_np, state = self.stream.next_batch_with_state()
         else:
             batch_np = self.stream.next_batch()
             state = self.stream.state_dict() if hasattr(self.stream, "state_dict") else None
@@ -1268,17 +1320,33 @@ class PrefetchingDataLoader:
                 continue
         return False
 
-    def _produce_loop(self, stop_ev: threading.Event, q: queue.Queue) -> None:
+    def _produce_loop(
+        self,
+        stop_ev: threading.Event,
+        q: queue.Queue,
+        gen: int,
+        stream_gen: Optional[int],
+    ) -> None:
         while not stop_ev.is_set():
+            with self._lock:
+                if gen != self._generation:
+                    return
             try:
-                train_batch, state = self._fetch_from_stream()
+                train_batch, state = self._fetch_from_stream(stream_gen=stream_gen)
                 item = ("batch", (train_batch, state))
+            except _StaleGenerationError:
+                return
             except BaseException as exc:
                 if not stop_ev.is_set():
                     with self._lock:
+                        if gen != self._generation:
+                            return
                         self._error = exc
                     self._put_item(stop_ev, q, ("error", exc))
                 return
+            with self._lock:
+                if gen != self._generation:
+                    return
             if not self._put_item(stop_ev, q, item):
                 return
 
@@ -1368,6 +1436,8 @@ class PrefetchingDataLoader:
 
     def load_state_dict(self, state: Any) -> None:
         """Restore the underlying stream state; in-flight prefetched batches are dropped."""
+        with self._lock:
+            self._generation += 1
         was_running = not self._stop_event.is_set()
         if was_running:
             self._stop_locked_threads()
@@ -1397,6 +1467,9 @@ class PrefetchingDataLoader:
         self._device_thread = None
 
     def _restart_locked_threads(self) -> None:
+        with self._lock:
+            gen = self._generation
+        stream_gen = getattr(self.stream, "generation", None)
         stop_ev = threading.Event()
         in_q: queue.Queue = queue.Queue(maxsize=self._prefetch_batches)
         self._stop_event = stop_ev
@@ -1407,7 +1480,7 @@ class PrefetchingDataLoader:
         for i in range(self._num_workers):
             t = threading.Thread(
                 target=self._produce_loop,
-                args=(stop_ev, in_q),
+                args=(stop_ev, in_q, gen, stream_gen),
                 daemon=True,
                 name=f"jax-data-producer-{i}",
             )

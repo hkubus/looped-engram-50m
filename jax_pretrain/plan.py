@@ -88,7 +88,7 @@ def load_plan(path: Optional[Path] = None) -> dict[str, Any]:
         return {}
     try:
         data = json.loads(plan_path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError) as exc:
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
         print(f"[plan] warning: failed to parse {plan_path}: {exc}; using defaults", flush=True)
         return {}
     if not isinstance(data, dict):
@@ -98,6 +98,24 @@ def load_plan(path: Optional[Path] = None) -> dict[str, Any]:
     if mode is not None and mode not in _VALID_MODES:
         print(f"[plan] warning: unknown mode {mode!r}; using defaults", flush=True)
         return {}
+    if "extra_args" in data and data["extra_args"] is not None and not isinstance(data["extra_args"], dict):
+        print(
+            f"[plan] warning: {plan_path} extra_args is not an object; ignoring extra_args",
+            flush=True,
+        )
+        data = dict(data)
+        data["extra_args"] = {}
+    if (
+        "phase_overrides" in data
+        and data["phase_overrides"] is not None
+        and not isinstance(data["phase_overrides"], dict)
+    ):
+        print(
+            f"[plan] warning: {plan_path} phase_overrides is not an object; ignoring phase_overrides",
+            flush=True,
+        )
+        data = dict(data)
+        data["phase_overrides"] = {}
     return data
 
 
@@ -166,10 +184,15 @@ def extra_args_to_cli(plan: dict[str, Any], *, phase: Optional[str] = None) -> l
     those explicitly and only wants the free-form extra flags merged in.
     """
     args: list[str] = []
-    extra: dict[str, Any] = dict(plan.get("extra_args") or {})
+    raw_extra = plan.get("extra_args")
+    extra: dict[str, Any] = dict(raw_extra) if isinstance(raw_extra, dict) else {}
     if phase:
-        phase_cfg = (plan.get("phase_overrides") or {}).get(phase) or {}
-        extra.update(phase_cfg.get("extra_args") or {})
+        raw_po = plan.get("phase_overrides")
+        phase_cfg = raw_po.get(phase) if isinstance(raw_po, dict) else None
+        if isinstance(phase_cfg, dict):
+            phase_extra = phase_cfg.get("extra_args")
+            if isinstance(phase_extra, dict):
+                extra.update(phase_extra)
     for key, value in extra.items():
         flag = "--" + key.replace("_", "-")
         if isinstance(value, bool):

@@ -146,6 +146,7 @@ def chunked_quad_rbf_cross_entropy_jax(
     ignore_index: int = -100,
     z_loss_weight: float = 0.0,
     compute_dtype: jnp.dtype = jnp.bfloat16,
+    w_h2: Optional[jax.Array] = None,
 ) -> jax.Array:
     """Memory-safe chunked CE for the Signed Hermite-2 Quad-RBF head.
 
@@ -186,7 +187,7 @@ def chunked_quad_rbf_cross_entropy_jax(
 
     w = tok_emb_weight  # (V, D) FP32 master
     vocab_size = w.shape[0]
-    w_h2 = _quad_rbf_w_h2(w, jnp.float32)  # (V, D) FP32
+    w_h2_eff = _quad_rbf_w_h2(w, jnp.float32) if w_h2 is None else w_h2  # (V, D) FP32
     b = vocab_bias
     # Bound c_det to [0, 1] to prevent the 68x drift observed in Stage 1 (#347).
     # Matches the PyTorch _bounded_c_det clamp. JIT-friendly, gradient-preserving.
@@ -201,7 +202,7 @@ def chunked_quad_rbf_cross_entropy_jax(
         if b is not None:
             logits = logits + b.astype(jnp.float32)
         quad = jnp.einsum(
-            "btd,vd->btv", q_c.astype(mm_dtype), w_h2.astype(mm_dtype),
+            "btd,vd->btv", q_c.astype(mm_dtype), w_h2_eff.astype(mm_dtype),
             preferred_element_type=jnp.float32,
         )
         logits = logits + c_det * quad
@@ -280,6 +281,7 @@ def compute_multi_exit_loss(
 
     use_quad = bool(getattr(cfg, "use_quad_rbf_head", False)) and exit_q_embs is not None \
         and any(q is not None for q in exit_q_embs)
+    quad_w_h2 = _quad_rbf_w_h2(tok_emb_weight, jnp.float32) if use_quad else None
 
     # Match PyTorch LoopedTransformer.forward: exits with zero weight (e.g. r <
     # r_min_sup under v4) get no CE computed and contribute nothing to the loss.
@@ -304,6 +306,7 @@ def compute_multi_exit_loss(
                 ignore_index=-100,
                 z_loss_weight=z_w,
                 compute_dtype=compute_dtype,
+                w_h2=quad_w_h2,
             )
         else:
             loss = chunked_linear_cross_entropy_jax(

@@ -21,6 +21,7 @@ used optionally to load ``.pt`` canon-table caches when available.
 from __future__ import annotations
 
 from dataclasses import dataclass
+import json
 import logging
 from pathlib import Path
 from typing import Optional, Sequence
@@ -146,30 +147,54 @@ def _try_load_canon_table_path(
     *,
     expected_tokenizer_name: Optional[str] = None,
     require_cache_version: bool = False,
+    allow_pt: bool = False,
 ) -> Optional[np.ndarray]:
-    """Load a canon table from ``.npy`` or ``.pt`` (if torch available). Returns None on failure.
+    """Load a canon table from ``.npy`` (or ``.pt`` only when ``allow_pt=True``).
 
-    When ``require_cache_version=True`` (used for ``.cache/canon_table_*.pt`` scans),
-    ``.pt`` payloads MUST be dicts with ``payload.get("version") == CANON_CACHE_VERSION``
-    and, when both ``expected_tokenizer_name`` and ``payload.get("tokenizer_name")``
-    are present, they must match. Even when ``require_cache_version=False`` (explicit
-    user path), if a ``.pt`` dict contains a ``version`` or ``tokenizer_name`` field
-    that explicitly mismatches, it is rejected.
+    When loading ``.npy``, checks a companion ``.json`` metadata file when present
+    (and requires it when ``require_cache_version=True`` for ``.cache/`` scans)
+    to validate ``version == CANON_CACHE_VERSION`` and ``tokenizer_name``.
+    Never imports ``torch`` unless ``allow_pt=True`` and ``path`` ends with ``.pt``.
     """
     if not path.exists():
         return None
     suffix = path.suffix.lower()
     if suffix == ".npy":
         try:
+            meta_path = path.with_suffix(".json")
+            if meta_path.is_file():
+                meta = json.loads(meta_path.read_text(encoding="utf-8"))
+                if not isinstance(meta, dict):
+                    return None
+                cached_ver = meta.get("version")
+                if require_cache_version:
+                    if cached_ver != CANON_CACHE_VERSION:
+                        return None
+                elif cached_ver is not None and cached_ver != CANON_CACHE_VERSION:
+                    return None
+                cached_tok = meta.get("tokenizer_name")
+                if expected_tokenizer_name and cached_tok and cached_tok != expected_tokenizer_name:
+                    return None
+            elif require_cache_version:
+                return None
+
             arr = np.load(str(path), allow_pickle=False)
             if arr.shape == (vocab_size,):
+                if meta_path.is_file():
+                    num_canon = meta.get("num_canonical")
+                    if num_canon is not None:
+                        num_canon_i = int(num_canon)
+                        if num_canon_i < 3 or (vocab_size > 0 and int(arr.max()) >= num_canon_i):
+                            return None
                 return arr.astype(np.int64)
         except Exception:
             pass
         return None
     if suffix == ".pt":
+        if not allow_pt:
+            return None
         try:
-            import torch  # noqa: F401 — optional, only for .pt cache loading
+            import torch  # noqa: F401 — optional, only for explicit .pt path
 
             payload = torch.load(str(path), map_location="cpu", weights_only=True)
             if isinstance(payload, dict):
@@ -211,9 +236,9 @@ def load_or_build_canon_table(
       1. Explicit ``canon_table_path`` (``.npy`` or ``.pt``). If explicitly provided
          (truthy) and missing, raises ``FileNotFoundError``; if invalid/mismatched,
          raises ``ValueError`` (never silently falls back to identity).
-      2. Default cache dir (``.cache/canon_table_*.npy`` then ``.pt``), rejecting
-         stale/mismatched ``.pt`` caches (requires ``version == CANON_CACHE_VERSION``,
-         matching ``tokenizer_name`` when both are present, and ``shape == (vocab_size,)``).
+      2. Default cache dir (``.cache/canon_table_*.npy`` only; ``.pt`` caches are
+         never globbed so a fresh JAX process never imports ``torch``), rejecting
+         stale/mismatched caches via companion ``.json`` metadata.
       3. Build via ``tokenizer_utils.build_canonicalization_table`` if
          ``allow_tokenizer_build=True``.
       4. Identity fallback: ``make_identity_canon_table(cfg.vocab_size)`` — raises
@@ -237,6 +262,7 @@ def load_or_build_canon_table(
             vocab_size,
             expected_tokenizer_name=expected_tok,
             require_cache_version=False,
+            allow_pt=True,
         )
         if result is None:
             raise ValueError(
@@ -246,19 +272,20 @@ def load_or_build_canon_table(
             )
         return result
 
-    # 2. Default cache directory next to repo root.
+    # 2. Default cache directory next to repo root (.npy + companion .json only;
+    # never glob .pt files so torch is never imported in a JAX process).
     cache_dir = Path(__file__).resolve().parent.parent / ".cache"
     if cache_dir.is_dir():
-        for pattern, req_ver in (("canon_table_*.npy", False), ("canon_table_*.pt", True)):
-            for candidate in sorted(cache_dir.glob(pattern)):
-                result = _try_load_canon_table_path(
-                    candidate,
-                    vocab_size,
-                    expected_tokenizer_name=expected_tok,
-                    require_cache_version=req_ver,
-                )
-                if result is not None:
-                    return result
+        for candidate in sorted(cache_dir.glob("canon_table_*.npy")):
+            result = _try_load_canon_table_path(
+                candidate,
+                vocab_size,
+                expected_tokenizer_name=expected_tok,
+                require_cache_version=True,
+                allow_pt=False,
+            )
+            if result is not None:
+                return result
 
     # 3. Build via tokenizer (transformers imported lazily; table built torch-free as .npy).
     if allow_tokenizer_build:

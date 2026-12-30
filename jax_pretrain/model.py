@@ -372,8 +372,10 @@ def _gqa_attention_p(
     v_raw_out = v if return_v else None
 
     if v_residual is not None and v_res_lambda is not None:
-        lam = v_res_lambda.astype(v.dtype)
-        v = v + lam * (v_residual.astype(v.dtype) - v)  # lerp(v, v_0, lam)
+        v_dtype = v.dtype
+        lam = v_res_lambda.astype(jnp.float32)
+        v_f = v.astype(jnp.float32)
+        v = (v_f + lam * (v_residual.astype(jnp.float32) - v_f)).astype(v_dtype)  # fp32 lerp(v, v_0, lam)
 
     # Note: jax.nn.dot_product_attention with implementation=None uses the XLA
     # reference path on TPU/CPU (materializing [B, H, T, T] attention weights;
@@ -659,12 +661,14 @@ def _prelude_gate_forward(
     residual: jax.Array,
     compute_dtype: jnp.dtype,
 ) -> jax.Array:
-    """PreludeGate.forward_with_prelude (non-fused). Returns lerped hidden state."""
+    """PreludeGate.forward_with_prelude (non-fused). Returns FP32-lerped hidden state."""
     h_in = h + residual
     h_n = _rms_norm(h_in, params["prelude_gate.h_norm.weight"], cfg.norm_eps)
     w = params["prelude_gate.gate_proj.weight"]  # (dim, 2*dim)
     g = jax.nn.sigmoid(_linear(h_n, w[:, : cfg.dim], None, compute_dtype) + p_logit)
-    return h_in + g * (h_prelude - h_in)  # torch.lerp(h_in, h_prelude, g)
+    out_dtype = h_in.dtype
+    h_in_f = h_in.astype(jnp.float32)
+    return (h_in_f + g.astype(jnp.float32) * (h_prelude.astype(jnp.float32) - h_in_f)).astype(out_dtype)
 
 
 # ---------------------------------------------------------------------------
@@ -672,14 +676,22 @@ def _prelude_gate_forward(
 # ---------------------------------------------------------------------------
 
 
-def _conformal_g2_decay(params: dict[str, jax.Array], loop_idx: Any) -> jax.Array:
-    """``exp(-softplus(decay_raw) * 0.72134752 * loop_idx)`` (FP32 scalar).
+def _conformal_g2_decay(
+    params: dict[str, jax.Array],
+    loop_idx: Any,
+    decay_floor: float = 0.0,
+) -> jax.Array:
+    """``max(exp(-softplus(decay_raw) * 0.72134752 * loop_idx), decay_floor)`` (FP32 scalar).
 
     ``loop_idx`` may be a Python int or a traced scan index; the integer is exact
     in FP32 either way, so the result is bit-identical to the static version.
     """
     rate = jax.nn.softplus(params["step_cond.decay_raw"].astype(jnp.float32)) * 0.72134752
-    return jnp.exp(-rate * jnp.asarray(loop_idx, dtype=jnp.float32))
+    dec = jnp.exp(-rate * jnp.asarray(loop_idx, dtype=jnp.float32))
+    floor = float(decay_floor)
+    if floor > 0.0:
+        dec = jnp.maximum(dec, jnp.asarray(floor, dtype=jnp.float32))
+    return dec
 
 
 def _conformal_g2_get_scales(
@@ -687,7 +699,8 @@ def _conformal_g2_get_scales(
 ) -> tuple[jax.Array, jax.Array]:
     """ConformalG2StepConditioner.get_scales: ``(attn_scales, ffn_scales)`` each
     ``(n_core_layers, dim)`` FP32, group-tied G=2 halves."""
-    dec = _conformal_g2_decay(params, loop_idx)
+    decay_floor = float(getattr(cfg, "conformal_decay_floor", 0.0))
+    dec = _conformal_g2_decay(params, loop_idx, decay_floor=decay_floor)
     half = cfg.dim // 2
     a_g = 1.0 + 0.5 * jnp.tanh(params["step_cond.attn_delta"].astype(jnp.float32)) * dec
     f_g = 1.0 + 0.5 * jnp.tanh(params["step_cond.ffn_delta"].astype(jnp.float32)) * dec
@@ -710,7 +723,8 @@ def _conformal_g2_blend_prelude(
     ``loop_idx`` may be traced; the r==0 identity is selected with ``jnp.where``
     so the result is bit-identical to the static early-return.
     """
-    dec = _conformal_g2_decay(params, loop_idx)
+    decay_floor = float(getattr(cfg, "conformal_decay_floor", 0.0))
+    dec = _conformal_g2_decay(params, loop_idx, decay_floor=decay_floor)
     g = jax.nn.sigmoid(params["step_cond.prelude_logit"].astype(jnp.float32)) * dec  # (2,)
     half = cfg.dim // 2
     g_vec = jnp.concatenate(
@@ -722,11 +736,14 @@ def _conformal_g2_blend_prelude(
 
 
 def _conformal_g2_apply_exit_rotation(
-    params: dict[str, jax.Array], h: jax.Array, loop_idx: int
+    params: dict[str, jax.Array],
+    h: jax.Array,
+    loop_idx: int,
+    decay_floor: float = 0.0,
 ) -> jax.Array:
     """ConformalG2StepConditioner.apply_exit_rotation: strictly orthogonal planar
     Givens rotation Q(r) on interleaved even/odd channel pairs, FP32 compute."""
-    dec = _conformal_g2_decay(params, loop_idx)
+    dec = _conformal_g2_decay(params, loop_idx, decay_floor=decay_floor)
     theta = (params["step_cond.rot_omega"].astype(jnp.float32) * dec).astype(jnp.float32)
     c = jnp.cos(theta)
     s = jnp.sin(theta)
@@ -763,21 +780,18 @@ def _ple_forward_residual(
     """EngramPLESite.forward_residual (non-fused). Returns ``(out, h)`` where
     ``h = delta + residual``; the caller adds ``h + out`` and clears the residual.
 
-    ``decay_factor`` is the per-loop depth-decay scalar ``exp(-decay * r)``,
-    precomputed by the caller with the same float64->float32 math as the original
-    ``math.exp(-loop_depth_decay * loop_idx)`` weak-scalar multiply, so results
-    stay bit-identical when ``r`` becomes a traced scan index.
+    Computes ``sigmoid(gate_proj(h_n)) * v_pre * decay_factor`` in FP32 and casts
+    once to ``h_n.dtype`` to match PyTorch's ``ple_residual_ref`` / fused PLE op.
     """
     h = delta + residual
     h_n = _rms_norm(h, params[prefix + "h_norm.weight"], cfg.norm_eps)
     gate = jax.nn.sigmoid(
         _linear(h_n, params[prefix + "gate_proj.weight"], params[prefix + "gate_proj.bias"], jnp.float32)
     )
-    v_h = v_pre.astype(h_n.dtype)
-    out = gate.astype(v_h.dtype) * v_h
+    out_f = gate.astype(jnp.float32) * v_pre.astype(jnp.float32)
     if decay_factor is not None:
-        out = out * decay_factor.astype(out.dtype)
-    return out, h
+        out_f = out_f * decay_factor.astype(jnp.float32)
+    return out_f.astype(h_n.dtype), h
 
 
 # ---------------------------------------------------------------------------
@@ -1252,8 +1266,11 @@ def forward_exits(
     B, T = input_ids.shape
     engram_version = int(getattr(cfg, "engram_version", 2))
     use_conformal_g2 = cfg.is_looped and cfg.step_cond_type == "conformal_g2"
+    conformal_decay_floor = float(getattr(cfg, "conformal_decay_floor", 0.0))
     use_quad = bool(getattr(cfg, "use_quad_rbf_head", False))
     ple_decay = float(getattr(cfg, "engram_loop_depth_decay", 0.35))
+    pre_coda_decay_opt = getattr(cfg, "engram_pre_coda_loop_decay", None)
+    pre_coda_ple_decay = ple_decay if pre_coda_decay_opt is None else float(pre_coda_decay_opt)
 
     # --- Plain (non-looped) transformer ---
     if not cfg.is_looped:
@@ -1390,7 +1407,10 @@ def forward_exits(
     n_core = int(cfg.n_core_layers)
     ple_decay_arr = jnp.array(
         [math.exp(-float(ple_decay) * float(r)) for r in range(R)], dtype=jnp.float32
-    ).astype(h.dtype)
+    )
+    pre_coda_ple_decay_arr = jnp.array(
+        [math.exp(-float(pre_coda_ple_decay) * float(r)) for r in range(R)], dtype=jnp.float32
+    )
     nope_mask = jnp.array([i in nope_set for i in range(n_core)], dtype=jnp.bool_)
 
     # Stack per-layer core params once so the layer loop can slice them with a
@@ -1467,7 +1487,7 @@ def forward_exits(
         if pre_coda_ple_v is not None:
             ple_out, h_base = _ple_forward_residual(
                 params, "engram_pre_coda.", cfg, h_exit, res_exit, pre_coda_ple_v,
-                decay_factor=ple_decay_arr[r],
+                decay_factor=pre_coda_ple_decay_arr[r],
             )
             h_exit = h_base + ple_out
             res_exit = jnp.zeros_like(h_exit)
@@ -1531,7 +1551,9 @@ def forward_exits(
         # --- Conformal-G2 loop-exit rotation ---
         if use_conformal_g2:
             h_post = h + residual
-            h = _conformal_g2_apply_exit_rotation(params, h_post, r)
+            h = _conformal_g2_apply_exit_rotation(
+                params, h_post, r, decay_floor=conformal_decay_floor
+            )
             residual = jnp.zeros_like(h)
 
         # --- Exit handling ---

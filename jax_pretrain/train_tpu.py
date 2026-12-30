@@ -476,6 +476,62 @@ def _to_host_numpy(x: Any) -> Any:
         return np.asarray(jax.device_put(x, jax.devices()[0]))
 
 
+_STRUCTURAL_CONFIG_KEYS = (
+    "is_looped",
+    "vocab_size",
+    "dim",
+    "d_emb",
+    "d_ff",
+    "n_layers",
+    "n_prelude_layers",
+    "n_core_layers",
+    "n_coda_layers",
+    "n_heads",
+    "n_kv_heads",
+    "head_dim",
+    "rope_theta",
+    "nope_layer_indices",
+    "use_engram",
+    "engram_version",
+    "engram_1gram",
+    "engram_2gram_primes",
+    "engram_3gram_primes",
+    "engram_core_layer_idx",
+    "engram_in_core",
+    "step_cond_type",
+    "use_quad_rbf_head",
+    "use_gated_attn",
+    "use_value_residual",
+    "use_deltaloop",
+    "use_olt",
+    "per_head_qk_norm",
+    "vocab_bias",
+    "ffn_activation",
+)
+
+
+def _norm_cfg_val(val: Any) -> Any:
+    if isinstance(val, tuple):
+        return [_norm_cfg_val(v) for v in val]
+    if isinstance(val, list):
+        return [_norm_cfg_val(v) for v in val]
+    return val
+
+
+def _structural_config_mismatches(
+    saved_cfg: dict[str, Any], cur_cfg: dict[str, Any]
+) -> list[str]:
+    mismatches: list[str] = []
+    for key in _STRUCTURAL_CONFIG_KEYS:
+        if key not in saved_cfg or key not in cur_cfg:
+            continue
+        sv = _norm_cfg_val(saved_cfg[key])
+        cv = _norm_cfg_val(cur_cfg[key])
+        if sv != cv:
+            mismatches.append(f"{key}: ckpt={sv!r} != current={cv!r}")
+    return mismatches
+
+
 # ---------------------------------------------------------------------------
 # CLI
 # ---------------------------------------------------------------------------
@@ -496,7 +552,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p.add_argument("--data-path", default=os.environ.get("JAX_PRETRAIN_DATA_PATH", ""))
     p.add_argument("--source-weights", default="", help="e.g. 'fineweb=0.6,math=0.2,code=0.2'")
-    p.add_argument("--synthetic", action="store_true", help="Use deterministic synthetic tokens")
+    p.add_argument("--synthetic", action=argparse.BooleanOptionalAction, default=False, help="Use deterministic synthetic tokens")
     p.add_argument("--out-dir", default="runs/jax_stage1")
     p.add_argument("--seed", type=int, default=42)
     p.add_argument("--num-workers", type=int, default=1, help="Data prefetch threads (1 = exact resume)")
@@ -523,7 +579,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--muon-wd", type=float, default=0.03)
     p.add_argument("--engram-lr-mult", type=float, default=5.0)
     p.add_argument("--engram-wd", type=float, default=0.0)
-    p.add_argument("--engram-lazy-lion", action="store_true",
+    p.add_argument("--engram-lazy-lion", action=argparse.BooleanOptionalAction, default=False,
                    help="BF16 row-sparse Lazy Lion for Engram tables (arXiv:2612.13575, -75%% opt VRAM)")
     p.add_argument("--beta1", type=float, default=0.9)
     p.add_argument("--beta2", type=float, default=0.95)
@@ -593,7 +649,24 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--eval-batches", type=int, default=8)
     p.add_argument("--ckpt-every", type=int, default=500, help="0 disables periodic checkpoints")
     p.add_argument("--max-wall-mins", type=float, default=510, help="Kaggle wall-clock cutoff in minutes (0 disables)")
+    p.add_argument(
+        "--shutdown-budget-mins",
+        type=float,
+        default=20.0,
+        help="Max minutes reserved after max-wall-mins for final save, .pt export, and upload drain",
+    )
+    p.add_argument(
+        "--session-start-monotonic",
+        type=float,
+        default=0.0,
+        help="Optional monotonic clock start timestamp inherited from outer runner (0 = now)",
+    )
     p.add_argument("--resume", default="", help="'' | 'auto' | local path | http(s) URL")
+    p.add_argument(
+        "--allow-config-mismatch",
+        action="store_true",
+        help="Allow resuming from a checkpoint with structural ModelConfig differences",
+    )
     p.add_argument("--backup-url", default="", help="HTTP PUT base URL for async checkpoint upload")
     p.add_argument("--backup-timeout", type=float, default=1800,
                    help="Per-file checkpoint upload timeout in seconds (>=1800 for 1 GB+ checkpoints)")
@@ -602,7 +675,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--export-pt", action=argparse.BooleanOptionalAction, default=True, help="Export PyTorch .pt checkpoints")
     p.add_argument("--export-unfused", action=argparse.BooleanOptionalAction, default=False)
     p.add_argument("--canon-table-path", default="")
-    p.add_argument("--allow-tokenizer-build", action="store_true")
+    p.add_argument("--allow-tokenizer-build", action=argparse.BooleanOptionalAction, default=False)
     p.add_argument(
         "--max-nan-steps",
         type=int,
@@ -619,8 +692,12 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def main(argv: Optional[list[str]] = None) -> int:
-    t_wall0 = time.monotonic()
     args = build_parser().parse_args(argv)
+    t_wall0 = (
+        float(args.session_start_monotonic)
+        if float(getattr(args, "session_start_monotonic", 0.0) or 0.0) > 0.0
+        else time.monotonic()
+    )
     if not (0.0 <= float(args.min_lr_ratio) <= 1.0):
         raise SystemExit(f"[train_tpu] FATAL: --min-lr-ratio must be in [0, 1], got {args.min_lr_ratio}")
     out_dir = Path(args.out_dir)
@@ -725,14 +802,29 @@ def main(argv: Optional[list[str]] = None) -> int:
             )
 
     if ckpt_path is not None:
-        state = ckpt.load_jax_checkpoint(ckpt_path)
+        expected_param_shapes = jax.eval_shape(
+            lambda k: init_params(cfg, k), jax.random.PRNGKey(0)
+        )
+        state = ckpt.load_jax_checkpoint(
+            ckpt_path, reference_params=expected_param_shapes
+        )
         params = state["params"]
-        if state.get("config") is not None and state["config"] != cfg.to_dict():
-            print(
-                "[train_tpu] warning: checkpoint config differs from the current "
-                "--config-variant/--override-config; continuing with the current config",
-                flush=True,
-            )
+        saved_cfg = state.get("config")
+        if isinstance(saved_cfg, dict):
+            cur_cfg_dict = cfg.to_dict()
+            if saved_cfg != cur_cfg_dict:
+                mismatches = _structural_config_mismatches(saved_cfg, cur_cfg_dict)
+                if mismatches and not args.allow_config_mismatch:
+                    raise ValueError(
+                        "[train_tpu] Checkpoint config structurally mismatches current "
+                        f"config ({'; '.join(mismatches)}). "
+                        "Pass --allow-config-mismatch to override."
+                    )
+                print(
+                    "[train_tpu] warning: checkpoint config differs from the current "
+                    "--config-variant/--override-config; continuing with the current config",
+                    flush=True,
+                )
         saved_opt_state = state.get("opt_state")
         if state.get("rng_key") is not None:
             rng_key = state["rng_key"]
@@ -884,7 +976,11 @@ def main(argv: Optional[list[str]] = None) -> int:
             engram_lazy_lion=bool(getattr(args, "engram_lazy_lion", False)),
             engram_beta2=float(getattr(args, "engram_beta2", 0.99)),
         )
-        opt_state = saved_opt_state if saved_opt_state is not None else tx.init(params)
+        if saved_opt_state is not None:
+            expected_opt_shapes = jax.eval_shape(tx.init, params)
+            opt_state = ckpt.align_pytree_scalar_shapes(saved_opt_state, expected_opt_shapes)
+        else:
+            opt_state = tx.init(params)
         _log_phase("optimizer init", _t_phase, t_wall0)
 
         # --- sharding -----------------------------------------------------------
@@ -1040,7 +1136,13 @@ def main(argv: Optional[list[str]] = None) -> int:
         save_executor = concurrent.futures.ThreadPoolExecutor(max_workers=1)
 
         def save_resume_checkpoint(
-            step: int, tokens: int, val_ppl, best_val_ppl, *, background: bool = False
+            step: int,
+            tokens: int,
+            val_ppl,
+            best_val_ppl,
+            *,
+            data_state: Any = None,
+            background: bool = False,
         ) -> Optional[Path]:
             tar_path = out_dir / f"ckpt_step_{step}.tar"
             # Snapshot everything the save needs NOW: rng_key is rebound every step,
@@ -1048,7 +1150,7 @@ def main(argv: Optional[list[str]] = None) -> int:
             host_params = _host_params()
             host_opt = _host_opt_state()
             host_rng = _to_host_numpy(rng_key)
-            host_data_state = _data_state()
+            host_data_state = _data_state() if data_state is None else data_state
 
             def _do_save() -> Path:
                 ckpt.save_jax_checkpoint(
@@ -1083,7 +1185,15 @@ def main(argv: Optional[list[str]] = None) -> int:
             _join_saves()
             return _do_save()
 
-        def export_pt_file(path: Path, step: int, tokens: int, val_ppl, best_val_ppl) -> bool:
+        def export_pt_file(
+            path: Path,
+            step: int,
+            tokens: int,
+            val_ppl,
+            best_val_ppl,
+            *,
+            timeout: float = 600.0,
+        ) -> bool:
             """Export a .pt via an isolated subprocess so torch never enters this process.
 
             torch/torch_xla conflicts with JAX over TPU host resources on Kaggle
@@ -1128,7 +1238,7 @@ def main(argv: Optional[list[str]] = None) -> int:
                     cwd=str(_REPO_ROOT),
                     capture_output=True,
                     text=True,
-                    timeout=600,
+                    timeout=max(1.0, float(timeout)),
                 )
                 if proc.returncode != 0:
                     print(
@@ -1146,7 +1256,9 @@ def main(argv: Optional[list[str]] = None) -> int:
             finally:
                 shutil.rmtree(tmp_dir, ignore_errors=True)
 
-        def save_stable_end(step: int, tokens: int, val_ppl, best_val_ppl) -> None:
+        def save_stable_end(
+            step: int, tokens: int, val_ppl, best_val_ppl, *, data_state: Any = None
+        ) -> None:
             saved: list[str] = []
             if args.export_pt:
                 pt_path = out_dir / "ckpt_stable_end.pt"
@@ -1165,7 +1277,7 @@ def main(argv: Optional[list[str]] = None) -> int:
                     val_ppl=val_ppl,
                     best_val_ppl=best_val_ppl,
                     rng_key=rng_key,
-                    data_state=_data_state(),
+                    data_state=_data_state() if data_state is None else data_state,
                     param_counts=param_counts,
                     canon_table=canon_table,
                     export_pt=False,
@@ -1264,10 +1376,18 @@ def main(argv: Optional[list[str]] = None) -> int:
             loop_curriculum_num_loops(lc_spec, start_step + 1) if lc_spec is not None else num_loops
         )
         last_r: Optional[int] = cur_r
-        # First micro-batch is fetched before the loop; subsequent fetches are
-        # issued right after each step launch so host hashing/H2D overlaps the
-        # in-flight device step (see inside the loop).
-        mb = fetch_step_batch()
+        # Snapshot data_state BEFORE fetching the first lookahead batch so every
+        # checkpoint persists the exact cursor of the last committed step (never
+        # skipping 1 full step on resume). Lookahead batches live in buffered_next
+        # so a non-finite rollback retries the exact failed batch without dropping it.
+        trained_data_state = saved_data_state if saved_data_state is not None else _data_state()
+        mb: Optional[dict[str, jax.Array]] = None
+        mb_data_state: Any = trained_data_state
+        buffered_next: Optional[tuple[dict[str, jax.Array], Any]] = None
+        if step < total_steps:
+            mb = fetch_step_batch()
+            mb_data_state = _data_state()
+
         while step < total_steps:
             if stop_flag["requested"]:
                 stop_reason = "signal"
@@ -1312,11 +1432,11 @@ def main(argv: Optional[list[str]] = None) -> int:
                 first_step_done = True
                 _log_phase("xla compile + step 1", _t_compile, t_wall0)
             # Overlap the host-side fetch+hash+H2D of the NEXT micro-batch with the
-            # in-flight device step: issue it before the blocking metrics sync below.
-            # Skipped on the final iteration so the persisted data state never runs
-            # ahead of the completed step count.
-            if step + 1 < total_steps:
-                mb = fetch_step_batch()
+            # in-flight device step into a separate buffer so mb is never overwritten
+            # before checking finite, and trained_data_state stays aligned to step.
+            if step + 1 < total_steps and buffered_next is None:
+                next_mb = fetch_step_batch()
+                buffered_next = (next_mb, _data_state())
             # Single host sync + boolean transfer; avoids 4 transfers on non-log steps.
             finite = bool(metrics["finite"])
             dt = time.perf_counter() - t0
@@ -1346,6 +1466,10 @@ def main(argv: Optional[list[str]] = None) -> int:
                 continue
 
             consecutive_nan_steps = 0
+            trained_data_state = mb_data_state
+            if buffered_next is not None:
+                mb, mb_data_state = buffered_next
+                buffered_next = None
             step += 1
             tokens_seen += tokens_per_step
             last_r = cur_r
@@ -1401,21 +1525,62 @@ def main(argv: Optional[list[str]] = None) -> int:
                 and step == decay_start
             ):
                 saved_stable_end = True
-                save_stable_end(step, tokens_seen, last_val_ppl, best_val_ppl)
+                save_stable_end(
+                    step,
+                    tokens_seen,
+                    last_val_ppl,
+                    best_val_ppl,
+                    data_state=trained_data_state,
+                )
 
             if args.ckpt_every > 0 and step % args.ckpt_every == 0 and step < total_steps:
                 save_resume_checkpoint(
-                    step, tokens_seen, last_val_ppl, best_val_ppl, background=True
+                    step,
+                    tokens_seen,
+                    last_val_ppl,
+                    best_val_ppl,
+                    data_state=trained_data_state,
+                    background=True,
                 )
                 print(f"[train_tpu] periodic checkpoint at step {step} (background writer)", flush=True)
 
         # --- final save ---------------------------------------------------------
+        shutdown_deadline: Optional[float] = None
+        if args.max_wall_mins > 0:
+            shutdown_budget_s = max(60.0, float(args.shutdown_budget_mins) * 60.0)
+            shutdown_deadline = t_wall0 + float(args.max_wall_mins) * 60.0 + shutdown_budget_s
+
         if step > start_step or stop_reason != "completed":
-            save_resume_checkpoint(step, tokens_seen, last_val_ppl, best_val_ppl)
+            save_resume_checkpoint(
+                step,
+                tokens_seen,
+                last_val_ppl,
+                best_val_ppl,
+                data_state=trained_data_state,
+            )
             if args.export_pt:
-                pt_path = out_dir / "ckpt_latest.pt"
-                if export_pt_file(pt_path, step, tokens_seen, last_val_ppl, best_val_ppl):
-                    _upload(pt_path, "ckpt_latest.pt")
+                pt_timeout = 600.0
+                if shutdown_deadline is not None:
+                    # Leave at least 120s for upload drain before hard wall limit.
+                    avail_for_export = shutdown_deadline - time.monotonic() - 120.0
+                    pt_timeout = min(600.0, avail_for_export)
+                if pt_timeout < 30.0:
+                    print(
+                        "[train_tpu] warning: skipping final .pt export to preserve "
+                        "remaining wall-clock margin for checkpoint upload drain",
+                        flush=True,
+                    )
+                else:
+                    pt_path = out_dir / "ckpt_latest.pt"
+                    if export_pt_file(
+                        pt_path,
+                        step,
+                        tokens_seen,
+                        last_val_ppl,
+                        best_val_ppl,
+                        timeout=pt_timeout,
+                    ):
+                        _upload(pt_path, "ckpt_latest.pt")
     finally:
         if save_executor is not None:
             try:
@@ -1424,7 +1589,12 @@ def main(argv: Optional[list[str]] = None) -> int:
                 save_executor.shutdown(wait=True)
         if uploader is not None:
             try:
-                ok = uploader.wait_all(timeout=max(600, args.backup_timeout + 60))
+                wait_timeout = max(600.0, float(args.backup_timeout) + 60.0)
+                if args.max_wall_mins > 0:
+                    shutdown_budget_s = max(60.0, float(args.shutdown_budget_mins) * 60.0)
+                    deadline = t_wall0 + float(args.max_wall_mins) * 60.0 + shutdown_budget_s
+                    wait_timeout = min(wait_timeout, max(30.0, deadline - time.monotonic()))
+                ok = uploader.wait_all(timeout=wait_timeout)
                 print(f"[train_tpu] checkpoint uploads finished ok={ok}", flush=True)
             except Exception as exc:
                 print(

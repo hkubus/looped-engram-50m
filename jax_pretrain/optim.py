@@ -614,17 +614,23 @@ def _make_lazy_lion_transform(
         new_exp_avg: dict[str, jax.Array] = {}
         for k in member_names:
             g = updates[k].astype(jnp.float32)
-            p = params[k].astype(jnp.float32)
             m = state.exp_avg[k].astype(jnp.float32)
             active = jnp.any(g != 0.0, axis=-1, keepdims=True)
             c_t = m * beta1 + (1.0 - beta1) * g
             upd = jnp.sign(c_t)
-            if weight_decay != 0.0:
-                upd = upd + weight_decay * p
-            p_new = jnp.where(active, p - lr_t * upd, p)
+            if params is not None:
+                p = params[k].astype(jnp.float32)
+                if weight_decay != 0.0:
+                    upd = upd + weight_decay * p
+                p_new = jnp.where(active, p - lr_t * upd, p)
+                delta = p_new - p
+                out_dtype = params[k].dtype
+            else:
+                delta = jnp.where(active, -lr_t * upd, 0.0)
+                out_dtype = updates[k].dtype
             m_new = jnp.where(active, m * beta2 + (1.0 - beta2) * g, m)
             # Optax applies updates as p + update; emit the delta.
-            new_updates[k] = (p_new - p).astype(params[k].dtype)
+            new_updates[k] = delta.astype(out_dtype)
             new_exp_avg[k] = m_new.astype(jnp.bfloat16)
         return new_updates, _LazyLionState(count=state.count + 1, exp_avg=new_exp_avg)
 
