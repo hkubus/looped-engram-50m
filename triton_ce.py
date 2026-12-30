@@ -114,6 +114,8 @@ def _quad_ce_dw2_fuse_enabled(
 
 
 _SM120_MAX_SMEM_BYTES = 101376
+# P2-9: smallest absmax whose 448/amax reciprocal is still finite in fp32.
+_FP8_RECIP_AMAX_MIN = 448.0 / torch.finfo(torch.float32).max
 
 
 def _device_supports_fp8(device: torch.device) -> bool:
@@ -148,6 +150,7 @@ def _estimate_ce_smem_bytes(
     is_dual: bool = False,
     is_quad: bool = False,
     e_exits: Optional[int] = None,
+    fp8_prequant: bool = False,
 ) -> int:
     """Conservative dynamic SMEM estimate (bytes) for Triton linear-CE tiles."""
     exits = max(1, int(e_exits)) if e_exits is not None else (2 if is_dual else 1)
@@ -159,7 +162,8 @@ def _estimate_ce_smem_bytes(
     else:
         # Each exit holds H (and Q when quadratic) resident tiles of shape [BLOCK_N, D_PAD].
         static_rows = exits * per_exit * block_n
-        stream_rows = block_v
+        # FP8 prequant fwd/dx loads TWO [BLOCK_V, D_PAD] streams (W_FP8 and W2_FP8).
+        stream_rows = block_v * (2 if fp8_prequant else 1)
     return (static_rows + stream_rows * max(1, int(num_stages))) * int(d_pad) * int(elem_bytes)
 
 
@@ -247,6 +251,9 @@ def _can_use_tma_ce(
         return False
     if not has_tma_descriptors(device):
         return False
+    if d_pad > 256:
+        # TMA tensor-map box dimensions are capped at 256 elements per axis (P2-7).
+        return False
     if d != d_pad or d_pad < 16 or ((d * elem_bytes) % 16) != 0:
         return False
     if tensor.ndim < 2 or tensor.stride(-1) != 1:
@@ -310,7 +317,7 @@ def quantize_block32_e4m3(
     fp8_max = 448.0
     inv_fp8_max = 1.0 / fp8_max
     amax = x_blk.abs().amax(dim=-1)
-    inv_sc = torch.where(amax > 0.0, fp8_max / amax, torch.ones_like(amax))
+    inv_sc = torch.where(amax > 0.0, fp8_max / amax.clamp(min=_FP8_RECIP_AMAX_MIN), torch.ones_like(amax))
     scales = torch.where(amax > 0.0, amax * inv_fp8_max, torch.ones_like(amax)).contiguous()
     q_blk = (x_blk * inv_sc.unsqueeze(-1)).clamp(-fp8_max, fp8_max).to(torch.float8_e4m3fn)
     q_flat = q_blk.reshape(*orig_shape[:-1], n_blocks * bs)
@@ -389,17 +396,17 @@ def _prequantize_fp8_w_w2(
     w2_amax = w2_f.abs().amax(dim=1)
     if shared_scale:
         sh_amax = torch.maximum(w_amax, w2_amax)
-        sh_inv = torch.where(sh_amax > 0.0, fp8_max / sh_amax, torch.ones_like(sh_amax))
+        sh_inv = torch.where(sh_amax > 0.0, fp8_max / sh_amax.clamp(min=_FP8_RECIP_AMAX_MIN), torch.ones_like(sh_amax))
         sh_scale = torch.where(sh_amax > 0.0, sh_amax * inv_fp8_max, torch.ones_like(sh_amax)).contiguous()
         w_fp8 = (w_f * sh_inv.unsqueeze(1)).clamp(-fp8_max, fp8_max).to(torch.float8_e4m3fn).contiguous()
         w2_fp8 = (w2_f * sh_inv.unsqueeze(1)).clamp(-fp8_max, fp8_max).to(torch.float8_e4m3fn).contiguous()
         return w_fp8, sh_scale, w2_fp8, sh_scale.clone()
 
-    w_inv = torch.where(w_amax > 0.0, fp8_max / w_amax, torch.ones_like(w_amax))
+    w_inv = torch.where(w_amax > 0.0, fp8_max / w_amax.clamp(min=_FP8_RECIP_AMAX_MIN), torch.ones_like(w_amax))
     w_scale = torch.where(w_amax > 0.0, w_amax * inv_fp8_max, torch.ones_like(w_amax)).contiguous()
     w_fp8 = (w_f * w_inv.unsqueeze(1)).clamp(-fp8_max, fp8_max).to(torch.float8_e4m3fn).contiguous()
 
-    w2_inv = torch.where(w2_amax > 0.0, fp8_max / w2_amax, torch.ones_like(w2_amax))
+    w2_inv = torch.where(w2_amax > 0.0, fp8_max / w2_amax.clamp(min=_FP8_RECIP_AMAX_MIN), torch.ones_like(w2_amax))
     w2_scale = torch.where(w2_amax > 0.0, w2_amax * inv_fp8_max, torch.ones_like(w2_amax)).contiguous()
     w2_fp8 = (w2_f * w2_inv.unsqueeze(1)).clamp(-fp8_max, fp8_max).to(torch.float8_e4m3fn).contiguous()
     return w_fp8, w_scale, w2_fp8, w2_scale
@@ -456,17 +463,17 @@ def _prequantize_fp8_hq(
     q_amax = q_f.abs().amax(dim=-1)
     if shared_scale:
         sh_amax = torch.maximum(h_amax, q_amax)
-        sh_inv = torch.where(sh_amax > 0.0, fp8_max / sh_amax, torch.ones_like(sh_amax))
+        sh_inv = torch.where(sh_amax > 0.0, fp8_max / sh_amax.clamp(min=_FP8_RECIP_AMAX_MIN), torch.ones_like(sh_amax))
         sh_scale = torch.where(sh_amax > 0.0, sh_amax * inv_fp8_max, torch.ones_like(sh_amax)).contiguous()
         h_fp8 = (h_f * sh_inv.unsqueeze(-1)).clamp(-fp8_max, fp8_max).to(torch.float8_e4m3fn).contiguous()
         q_fp8 = (q_f * sh_inv.unsqueeze(-1)).clamp(-fp8_max, fp8_max).to(torch.float8_e4m3fn).contiguous()
         return h_fp8, sh_scale, q_fp8, sh_scale.clone()
 
-    h_inv = torch.where(h_amax > 0.0, fp8_max / h_amax, torch.ones_like(h_amax))
+    h_inv = torch.where(h_amax > 0.0, fp8_max / h_amax.clamp(min=_FP8_RECIP_AMAX_MIN), torch.ones_like(h_amax))
     h_scale = torch.where(h_amax > 0.0, h_amax * inv_fp8_max, torch.ones_like(h_amax)).contiguous()
     h_fp8 = (h_f * h_inv.unsqueeze(-1)).clamp(-fp8_max, fp8_max).to(torch.float8_e4m3fn).contiguous()
 
-    q_inv = torch.where(q_amax > 0.0, fp8_max / q_amax, torch.ones_like(q_amax))
+    q_inv = torch.where(q_amax > 0.0, fp8_max / q_amax.clamp(min=_FP8_RECIP_AMAX_MIN), torch.ones_like(q_amax))
     q_scale = torch.where(q_amax > 0.0, q_amax * inv_fp8_max, torch.ones_like(q_amax)).contiguous()
     q_fp8 = (q_f * q_inv.unsqueeze(-1)).clamp(-fp8_max, fp8_max).to(torch.float8_e4m3fn).contiguous()
     return h_fp8, h_scale, q_fp8, q_scale
@@ -478,6 +485,81 @@ def _smem_budget_bytes(d_pad: int, elem_bytes: int, device_smem_limit: int = _SM
     if d_pad >= 128 or elem_bytes >= 4:
         return min(cap, 81920)
     return min(cap, 98304)
+
+
+def _ce_select_fallback_config(
+    pool,
+    *,
+    configs,
+    d_pad: int,
+    elem_bytes: int,
+    is_dw: bool,
+    is_dual: bool,
+    is_quad: bool,
+    e_exits: Optional[int],
+    fp8_mode: bool,
+    fp8_prequant: bool,
+    device_smem_limit: int = _SM120_MAX_SMEM_BYTES,
+):
+    """Select a <=hard-SMEM-budget fallback config (P1-4).
+
+    Returns `(existing_config, None)` when a config from `pool` fits the hard cap,
+    or `(None, (synth_block_n, synth_block_v, synth_num_stages))` when a minimal
+    num_stages=1 config fits, else raises RuntimeError instead of returning an
+    over-budget config that would trigger OutOfResources.
+    """
+    hard_budget = min(int(device_smem_limit), _SM120_MAX_SMEM_BYTES)
+
+    def _smem_obj(c) -> int:
+        return _estimate_ce_smem_bytes(
+            int(c.kwargs.get("BLOCK_N", 64)),
+            int(c.kwargs.get("BLOCK_V", 64)),
+            d_pad,
+            int(getattr(c, "num_stages", 2)),
+            elem_bytes,
+            is_dw=is_dw,
+            is_dual=is_dual,
+            is_quad=is_quad,
+            e_exits=e_exits,
+            fp8_prequant=fp8_prequant,
+        )
+
+    hard_kept = [c for c in pool if _smem_obj(c) <= hard_budget]
+    if hard_kept:
+        return min(hard_kept, key=_smem_obj), None
+
+    min_n = min(int(c.kwargs.get("BLOCK_N", 16)) for c in configs)
+    min_v = min(int(c.kwargs.get("BLOCK_V", 16)) for c in configs)
+    if fp8_mode:
+        if is_dw:
+            synth_n = max(32, min_n)
+            synth_v = max(16, min_v)
+        else:
+            synth_n = max(16, min_n)
+            synth_v = max(32, min_v)
+    else:
+        synth_n = max(16, min_n)
+        synth_v = max(16, min_v)
+    synth_est = _estimate_ce_smem_bytes(
+        synth_n,
+        synth_v,
+        d_pad,
+        1,
+        elem_bytes,
+        is_dw=is_dw,
+        is_dual=is_dual,
+        is_quad=is_quad,
+        e_exits=e_exits,
+        fp8_prequant=fp8_prequant,
+    )
+    if synth_est <= hard_budget:
+        return None, (synth_n, synth_v, 1)
+    raise RuntimeError(
+        f"Triton CE config for D_PAD={d_pad}, elem_bytes={elem_bytes}, "
+        f"is_dw={is_dw}, is_dual={is_dual}, is_quad={is_quad}, "
+        f"fp8_prequant={fp8_prequant} needs {synth_est} B SMEM > "
+        f"hard budget {hard_budget} B even at minimum tile/stage."
+    )
 
 
 if HAS_TRITON:
@@ -569,6 +651,9 @@ if HAS_TRITON:
             e_exits_raw = kwargs.get("E_EXITS", named_args.get("E_EXITS", None))
             e_exits = int(e_exits_raw) if e_exits_raw is not None else None
             fp8_mode = bool(kwargs.get("FP8_MODE", named_args.get("FP8_MODE", False)))
+            prequant_w = bool(kwargs.get("PREQUANT_W", named_args.get("PREQUANT_W", False)))
+            prequant_hq = bool(kwargs.get("PREQUANT_HQ", named_args.get("PREQUANT_HQ", False)))
+            fp8_prequant = bool(fp8_mode and (prequant_w or prequant_hq))
             w_ptr = named_args.get("W_ptr")
             is_ieee = (
                 bool(kwargs.get("USE_IEEE", False))
@@ -586,6 +671,7 @@ if HAS_TRITON:
                 except Exception:
                     pass
             budget = _smem_budget_bytes(d_pad, elem_bytes, device_smem_limit=device_smem)
+            hard_budget = min(int(device_smem), _SM120_MAX_SMEM_BYTES)
 
             def _smem(c) -> int:
                 return _estimate_ce_smem_bytes(
@@ -598,33 +684,29 @@ if HAS_TRITON:
                     is_dual=is_dual,
                     is_quad=is_quad,
                     e_exits=e_exits,
+                    fp8_prequant=fp8_prequant,
                 )
 
-            kept = [c for c in configs if _smem(c) <= budget]
+            pool = configs
             if fp8_mode:
                 # FP8 tl.dot requires reduction dim K >= 32 on sm_89/sm_90/sm_120
                 # (K=BLOCK_V in dx, K=BLOCK_N in dw); drop <32 tiles so Triton never
                 # fails min_dot_size during autotune.
                 fp8_valid = [
                     c
-                    for c in kept
+                    for c in configs
                     if int(c.kwargs.get("BLOCK_N", 0)) >= 32
                     and int(c.kwargs.get("BLOCK_V", 0)) >= 32
                 ]
                 if fp8_valid:
-                    kept = fp8_valid
-                else:
-                    kept = [
-                        c
-                        for c in configs
-                        if int(c.kwargs.get("BLOCK_N", 0)) >= 32
-                        and int(c.kwargs.get("BLOCK_V", 0)) >= 32
-                    ] or kept
+                    pool = fp8_valid
+            kept = [c for c in pool if _smem(c) <= budget]
             # Accumulator register cap: keep live [BLOCK_N, BLOCK_V] logits +
             # 2*BN*D (dx/online) or 2*BV*D (dw) fp32 accumulators <= 128 regs/thread
             # to avoid local-memory spills in ptxas (e.g. BV=256, BN=128, w=8 -> 256 regs).
             eff_exits = e_exits if e_exits is not None else (2 if is_dual else 1)
-            n_acc = 1
+            # P2-8: dual / quad kernels keep two live [BLOCK_N, BLOCK_V] logits tiles.
+            n_acc = max(1, int(eff_exits)) if is_dual else (2 if is_quad else 1)
             reg_safe = [
                 c
                 for c in kept
@@ -686,20 +768,32 @@ if HAS_TRITON:
                     kept = fast
             if kept:
                 return kept
-            # Guaranteed fallback: pick the single config with minimum estimated SMEM
-            # (respecting FP8 K >= 32 when fp8_mode is active).
-            pool = (
-                [
-                    c
-                    for c in configs
-                    if int(c.kwargs.get("BLOCK_N", 0)) >= 32
-                    and int(c.kwargs.get("BLOCK_V", 0)) >= 32
-                ]
-                or configs
-                if fp8_mode
-                else configs
+            # P1-4: never fail open with an over-budget config. Try configs under the
+            # hard device SMEM cap (e.g. D=576 bf16 single-tile), then synthesize a
+            # minimal num_stages=1 config, and finally raise a clear error.
+            existing, synth_spec = _ce_select_fallback_config(
+                pool,
+                configs=configs,
+                d_pad=d_pad,
+                elem_bytes=elem_bytes,
+                is_dw=is_dw,
+                is_dual=is_dual,
+                is_quad=is_quad,
+                e_exits=e_exits,
+                fp8_mode=fp8_mode,
+                fp8_prequant=fp8_prequant,
+                device_smem_limit=device_smem,
             )
-            return [min(pool, key=_smem)]
+            if existing is not None:
+                return [existing]
+            synth_n, synth_v, synth_ns = synth_spec
+            return [
+                triton.Config(
+                    {"BLOCK_N": synth_n, "BLOCK_V": synth_v},
+                    num_warps=4,
+                    num_stages=synth_ns,
+                )
+            ]
 
         return _prune
 
@@ -3334,16 +3428,16 @@ if HAS_TRITON:
         w2_amax = tl.max(tl.abs(w2_f), axis=1)
         if SHARED_SCALE:
             sh_amax = tl.maximum(w_amax, w2_amax)
-            sh_inv = tl.where(sh_amax > 0.0, FP8_MAX / sh_amax, 1.0)
+            sh_inv = tl.where(sh_amax > 0.0, FP8_MAX / tl.maximum(sh_amax, 1.3165546e-36), 1.0)
             w_sc = tl.where(sh_amax > 0.0, sh_amax * INV_FP8_MAX, 1.0)
             w2_sc = w_sc
             w_q = tl.clamp(w_f * sh_inv[:, None], -FP8_MAX, FP8_MAX).to(tl.float8e4nv)
             w2_q = tl.clamp(w2_f * sh_inv[:, None], -FP8_MAX, FP8_MAX).to(tl.float8e4nv)
         else:
-            w_inv = tl.where(w_amax > 0.0, FP8_MAX / w_amax, 1.0)
+            w_inv = tl.where(w_amax > 0.0, FP8_MAX / tl.maximum(w_amax, 1.3165546e-36), 1.0)
             w_sc = tl.where(w_amax > 0.0, w_amax * INV_FP8_MAX, 1.0)
             w_q = tl.clamp(w_f * w_inv[:, None], -FP8_MAX, FP8_MAX).to(tl.float8e4nv)
-            w2_inv = tl.where(w2_amax > 0.0, FP8_MAX / w2_amax, 1.0)
+            w2_inv = tl.where(w2_amax > 0.0, FP8_MAX / tl.maximum(w2_amax, 1.3165546e-36), 1.0)
             w2_sc = tl.where(w2_amax > 0.0, w2_amax * INV_FP8_MAX, 1.0)
             w2_q = tl.clamp(w2_f * w2_inv[:, None], -FP8_MAX, FP8_MAX).to(tl.float8e4nv)
 
@@ -3412,16 +3506,16 @@ if HAS_TRITON:
         q_amax = tl.max(tl.abs(q_f), axis=1)
         if SHARED_SCALE:
             sh_amax = tl.maximum(h_amax, q_amax)
-            sh_inv = tl.where(sh_amax > 0.0, FP8_MAX / sh_amax, 1.0)
+            sh_inv = tl.where(sh_amax > 0.0, FP8_MAX / tl.maximum(sh_amax, 1.3165546e-36), 1.0)
             h_sc = tl.where(sh_amax > 0.0, sh_amax * INV_FP8_MAX, 1.0)
             q_sc = h_sc
             h_q = tl.clamp(h_f * sh_inv[:, None], -FP8_MAX, FP8_MAX).to(tl.float8e4nv)
             q_q = tl.clamp(q_f * sh_inv[:, None], -FP8_MAX, FP8_MAX).to(tl.float8e4nv)
         else:
-            h_inv = tl.where(h_amax > 0.0, FP8_MAX / h_amax, 1.0)
+            h_inv = tl.where(h_amax > 0.0, FP8_MAX / tl.maximum(h_amax, 1.3165546e-36), 1.0)
             h_sc = tl.where(h_amax > 0.0, h_amax * INV_FP8_MAX, 1.0)
             h_q = tl.clamp(h_f * h_inv[:, None], -FP8_MAX, FP8_MAX).to(tl.float8e4nv)
-            q_inv = tl.where(q_amax > 0.0, FP8_MAX / q_amax, 1.0)
+            q_inv = tl.where(q_amax > 0.0, FP8_MAX / tl.maximum(q_amax, 1.3165546e-36), 1.0)
             q_sc = tl.where(q_amax > 0.0, q_amax * INV_FP8_MAX, 1.0)
             q_q = tl.clamp(q_f * q_inv[:, None], -FP8_MAX, FP8_MAX).to(tl.float8e4nv)
 
@@ -3587,7 +3681,7 @@ if HAS_TRITON:
                     h_absmax0 = tl.max(tl.abs(h_tile0.to(tl.float32)), axis=1)
                     q_absmax0 = tl.max(tl.abs(q_tile0.to(tl.float32)), axis=1)
                     hq_amax0 = tl.maximum(h_absmax0, q_absmax0)
-                    hq_inv0 = tl.where(hq_amax0 > 0.0, FP8_MAX / hq_amax0, 1.0)
+                    hq_inv0 = tl.where(hq_amax0 > 0.0, FP8_MAX / tl.maximum(hq_amax0, 1.3165546e-36), 1.0)
                     h_scale0 = tl.where(hq_amax0 > 0.0, hq_amax0 * INV_FP8_MAX, 1.0)
                     q_scale0 = h_scale0
                     h_tile0 = tl.clamp(h_tile0.to(tl.float32) * hq_inv0[:, None], -FP8_MAX, FP8_MAX).to(tl.float8e4nv)
@@ -3678,7 +3772,7 @@ if HAS_TRITON:
                     w_absmax = tl.max(tl.abs(w_tile.to(tl.float32)), axis=1)
                     w2_absmax = tl.max(tl.abs(w2_tile.to(tl.float32)), axis=1)
                     ww2_amax = tl.maximum(w_absmax, w2_absmax)
-                    ww2_inv = tl.where(ww2_amax > 0.0, FP8_MAX / ww2_amax, 1.0)
+                    ww2_inv = tl.where(ww2_amax > 0.0, FP8_MAX / tl.maximum(ww2_amax, 1.3165546e-36), 1.0)
                     w_scale = tl.where(ww2_amax > 0.0, ww2_amax * INV_FP8_MAX, 1.0)
                     w2_scale = w_scale
                     w_fp8 = tl.clamp(w_tile.to(tl.float32) * ww2_inv[:, None], -FP8_MAX, FP8_MAX).to(tl.float8e4nv)
@@ -3780,8 +3874,8 @@ if HAS_TRITON:
                     q_f = q_tile0.to(tl.float32) * q_scale0[:, None]
                     wt_amax = tl.max(tl.abs(w_target_f), axis=1)
                     w2t_amax = tl.max(tl.abs(w2_target_f), axis=1)
-                    wt_inv = tl.where(wt_amax > 0.0, FP8_MAX / wt_amax, 1.0)
-                    w2t_inv = tl.where(w2t_amax > 0.0, FP8_MAX / w2t_amax, 1.0)
+                    wt_inv = tl.where(wt_amax > 0.0, FP8_MAX / tl.maximum(wt_amax, 1.3165546e-36), 1.0)
+                    w2t_inv = tl.where(w2t_amax > 0.0, FP8_MAX / tl.maximum(w2t_amax, 1.3165546e-36), 1.0)
                     wt_sc = tl.where(wt_amax > 0.0, wt_amax * INV_FP8_MAX, 1.0)
                     w2t_sc = tl.where(w2t_amax > 0.0, w2t_amax * INV_FP8_MAX, 1.0)
                     w_target_q = tl.clamp(w_target_f * wt_inv[:, None], -FP8_MAX, FP8_MAX).to(tl.float8e4nv).to(tl.float32) * wt_sc[:, None]
@@ -3941,7 +4035,7 @@ if HAS_TRITON:
                     h_absmax0 = tl.max(tl.abs(h_tile0.to(tl.float32)), axis=1)
                     q_absmax0 = tl.max(tl.abs(q_tile0.to(tl.float32)), axis=1)
                     hq_amax0 = tl.maximum(h_absmax0, q_absmax0)
-                    hq_inv0 = tl.where(hq_amax0 > 0.0, FP8_MAX / hq_amax0, 1.0)
+                    hq_inv0 = tl.where(hq_amax0 > 0.0, FP8_MAX / tl.maximum(hq_amax0, 1.3165546e-36), 1.0)
                     h_scale0 = tl.where(hq_amax0 > 0.0, hq_amax0 * INV_FP8_MAX, 1.0)
                     h_tile0 = tl.clamp(h_tile0.to(tl.float32) * hq_inv0[:, None], -FP8_MAX, FP8_MAX).to(tl.float8e4nv)
                     q_tile0 = tl.clamp(q_tile0.to(tl.float32) * hq_inv0[:, None], -FP8_MAX, FP8_MAX).to(tl.float8e4nv)
@@ -4025,7 +4119,7 @@ if HAS_TRITON:
                     w_absmax = tl.max(tl.abs(w_tile.to(tl.float32)), axis=1)
                     w2_absmax = tl.max(tl.abs(w2_tile.to(tl.float32)), axis=1)
                     ww2_amax = tl.maximum(w_absmax, w2_absmax)
-                    ww2_inv = tl.where(ww2_amax > 0.0, FP8_MAX / ww2_amax, 1.0)
+                    ww2_inv = tl.where(ww2_amax > 0.0, FP8_MAX / tl.maximum(ww2_amax, 1.3165546e-36), 1.0)
                     w_scale = tl.where(ww2_amax > 0.0, ww2_amax * INV_FP8_MAX, 1.0)
                     w_mm = tl.clamp(w_tile.to(tl.float32) * ww2_inv[:, None], -FP8_MAX, FP8_MAX).to(tl.float8e4nv)
                     w2_mm = tl.clamp(w2_tile.to(tl.float32) * ww2_inv[:, None], -FP8_MAX, FP8_MAX).to(tl.float8e4nv)
@@ -4072,7 +4166,7 @@ if HAS_TRITON:
                 if FP8_MODE:
                     pw = p_unnorm * w_scale[None, :]
                     p_absmax = tl.max(tl.abs(pw), axis=1)
-                    p_inv = tl.where(p_absmax > 0.0, FP8_MAX / p_absmax, 1.0)
+                    p_inv = tl.where(p_absmax > 0.0, FP8_MAX / tl.maximum(p_absmax, 1.3165546e-36), 1.0)
                     p_scale = tl.where(p_absmax > 0.0, p_absmax * INV_FP8_MAX, 1.0)
                     p_fp8 = tl.clamp(pw * p_inv[:, None], -FP8_MAX, FP8_MAX).to(tl.float8e4nv)
                     ah0 = ah0 + tl.dot(p_fp8, w_mm, out_dtype=tl.float32) * p_scale[:, None]
@@ -4292,7 +4386,7 @@ if HAS_TRITON:
                     h_absmax0 = tl.max(tl.abs(h_tile0.to(tl.float32)), axis=1)
                     q_absmax0 = tl.max(tl.abs(q_tile0.to(tl.float32)), axis=1)
                     hq_amax0 = tl.maximum(h_absmax0, q_absmax0)
-                    hq_inv0 = tl.where(hq_amax0 > 0.0, FP8_MAX / hq_amax0, 1.0)
+                    hq_inv0 = tl.where(hq_amax0 > 0.0, FP8_MAX / tl.maximum(hq_amax0, 1.3165546e-36), 1.0)
                     h_scale0 = tl.where(hq_amax0 > 0.0, hq_amax0 * INV_FP8_MAX, 1.0)
                     q_scale0 = h_scale0
                     h_tile0 = tl.clamp(h_tile0.to(tl.float32) * hq_inv0[:, None], -FP8_MAX, FP8_MAX).to(tl.float8e4nv)
@@ -4393,7 +4487,7 @@ if HAS_TRITON:
                     w_absmax = tl.max(tl.abs(w_tile.to(tl.float32)), axis=1)
                     w2_absmax = tl.max(tl.abs(w2_tile.to(tl.float32)), axis=1)
                     ww2_amax = tl.maximum(w_absmax, w2_absmax)
-                    ww2_inv = tl.where(ww2_amax > 0.0, FP8_MAX / ww2_amax, 1.0)
+                    ww2_inv = tl.where(ww2_amax > 0.0, FP8_MAX / tl.maximum(ww2_amax, 1.3165546e-36), 1.0)
                     w_scale = tl.where(ww2_amax > 0.0, ww2_amax * INV_FP8_MAX, 1.0)
                     w2_scale = w_scale
                     w_mm = tl.clamp(w_tile.to(tl.float32) * ww2_inv[:, None], -FP8_MAX, FP8_MAX).to(tl.float8e4nv)
@@ -4442,7 +4536,7 @@ if HAS_TRITON:
                 if FP8_MODE:
                     pw = p * w_scale[None, :]
                     p_absmax = tl.max(tl.abs(pw), axis=1)
-                    p_inv = tl.where(p_absmax > 0.0, FP8_MAX / p_absmax, 1.0)
+                    p_inv = tl.where(p_absmax > 0.0, FP8_MAX / tl.maximum(p_absmax, 1.3165546e-36), 1.0)
                     p_scale = tl.where(p_absmax > 0.0, p_absmax * INV_FP8_MAX, 1.0)
                     p_fp8 = tl.clamp(pw * p_inv[:, None], -FP8_MAX, FP8_MAX).to(tl.float8e4nv)
                     dh_acc0 = dh_acc0 + tl.dot(p_fp8, w_mm, out_dtype=tl.float32) * p_scale[:, None]
@@ -4687,7 +4781,7 @@ if HAS_TRITON:
                     w_absmax = tl.max(tl.abs(w_tile.to(tl.float32)), axis=1)
                     w2_absmax = tl.max(tl.abs(w2_tile.to(tl.float32)), axis=1)
                     ww2_amax = tl.maximum(w_absmax, w2_absmax)
-                    ww2_inv = tl.where(ww2_amax > 0.0, FP8_MAX / ww2_amax, 1.0)
+                    ww2_inv = tl.where(ww2_amax > 0.0, FP8_MAX / tl.maximum(ww2_amax, 1.3165546e-36), 1.0)
                     w_scale = tl.where(ww2_amax > 0.0, ww2_amax * INV_FP8_MAX, 1.0)
                     w2_scale = w_scale
                     w_mm = tl.clamp(w_tile.to(tl.float32) * ww2_inv[:, None], -FP8_MAX, FP8_MAX).to(tl.float8e4nv)
@@ -4789,7 +4883,7 @@ if HAS_TRITON:
                                 h_absmax = tl.max(tl.abs(h_tile.to(tl.float32)), axis=1)
                                 q_absmax = tl.max(tl.abs(q_tile.to(tl.float32)), axis=1)
                                 hq_amax = tl.maximum(h_absmax, q_absmax)
-                                hq_inv = tl.where(hq_amax > 0.0, FP8_MAX / hq_amax, 1.0)
+                                hq_inv = tl.where(hq_amax > 0.0, FP8_MAX / tl.maximum(hq_amax, 1.3165546e-36), 1.0)
                                 h_scale = tl.where(hq_amax > 0.0, hq_amax * INV_FP8_MAX, 1.0)
                                 q_scale = h_scale
                                 h_mm = tl.clamp(h_tile.to(tl.float32) * hq_inv[:, None], -FP8_MAX, FP8_MAX).to(tl.float8e4nv)
@@ -4819,7 +4913,7 @@ if HAS_TRITON:
                             if NEEDS_DW or NEEDS_DW2 or FUSE_DW2:
                                 p_scaled = p_raw * (r_e * h_scale[None, :])
                                 p_absmax = tl.max(tl.abs(p_scaled), axis=1)
-                                p_inv = tl.where(p_absmax > 0.0, FP8_MAX / p_absmax, 1.0)
+                                p_inv = tl.where(p_absmax > 0.0, FP8_MAX / tl.maximum(p_absmax, 1.3165546e-36), 1.0)
                                 p_scale = tl.where(p_absmax > 0.0, p_absmax * INV_FP8_MAX, 1.0)
                                 p_fp8 = tl.clamp(p_scaled * p_inv[:, None], -FP8_MAX, FP8_MAX).to(tl.float8e4nv)
                                 if NEEDS_DW:
@@ -9325,6 +9419,7 @@ def _triton_multi_quad_rbf_ce_bwd_op(
         and q.device == device
         and weight.device == device
         and (weight_h2 is None or weight_h2.device == device)
+        and c_det.device == device
         and targets.device == device
         and lse.device == device
         and denom.device == device
@@ -9933,6 +10028,12 @@ def _triton_multi_quad_rbf_ce_online_fwd_op(
     E, N, D = h.shape
     V, _ = weight.shape
     device = h.device
+    if E < 1:
+        raise ValueError("Expected at least one exit")
+    if E > _MAX_MULTI_EXITS:
+        raise ValueError(
+            f"multi-exit kernels support at most {_MAX_MULTI_EXITS} exits, got E={E}"
+        )
 
     def _empty_fp8_tuple():
         return (
@@ -10294,9 +10395,12 @@ def fp8_ce_shared_block32_ref(
     c_f = float(c_det.float()) if isinstance(c_det, torch.Tensor) else float(c_det)
     z_w = float(z_loss_weight)
 
-    w_f = weight.float()
-    w2_mean = (w_f * w_f).mean(dim=0)
-    w_fp8, w_sc, w2_fp8, _ = _prequantize_fp8_w_w2(weight.to(h.dtype), w2_mean, shared_scale=True)
+    mm_dtype = _matmul_dtype(h[0], weight) if h.numel() > 0 else weight.dtype
+    w_mm = weight if weight.dtype == mm_dtype else weight.to(mm_dtype)
+    # P2-10: match production `_quad_w2_mean(weight, mm_dtype)` dtype semantics.
+    w2_mean = _quad_w2_mean(weight, mm_dtype, h.device)
+    w_f = w_mm.float()
+    w_fp8, w_sc, w2_fp8, _ = _prequantize_fp8_w_w2(w_mm, w2_mean, shared_scale=True)
     h_fp8, h_sc, q_fp8, _ = _prequantize_fp8_hq(h, q, shared_scale=True)
 
     w_q = w_fp8.float() * w_sc.unsqueeze(1)
@@ -10458,6 +10562,12 @@ def multi_exit_fwd_indexing_ref(
     E, N, D = h.shape
     V, _ = weight.shape
     device = h.device
+    if E < 1:
+        raise ValueError("Expected at least one exit")
+    if E > _MAX_MULTI_EXITS:
+        raise ValueError(
+            f"multi-exit kernels support at most {_MAX_MULTI_EXITS} exits, got E={E}"
+        )
     log2e = 1.4426950408889634
     ln2 = 0.6931471805599453
     w_f = weight.float()
@@ -10671,4 +10781,3 @@ def split_v_ce_dx_ref(
         dc = torch.where(valid, (dc_dense - dc_target) * scale, torch.zeros_like(dc_dense)).sum()
         return dh.to(h.dtype), dq.to(q.dtype), dc
     return dh.to(h.dtype), None, None
-

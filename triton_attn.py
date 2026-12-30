@@ -494,6 +494,8 @@ if HAS_TRITON:
         stride_dyt,
         stride_lseb,
         stride_lseh,
+        stride_db,
+        stride_dh,
         stride_dkb,
         stride_dkh,
         stride_dkt,
@@ -544,8 +546,8 @@ if HAS_TRITON:
             q_base = Q_ptr + b * stride_qb + h * stride_qh
             dy_base = DY_ptr + b * stride_dyb + h * stride_dyh
             lse_base = LSE_ptr + b * stride_lseb + h * stride_lseh
-            delta_base = DELTA_ptr + b * stride_lseb + h * stride_lseh
-            g_base = G_CACHE_ptr + b * stride_lseb + h * stride_lseh
+            delta_base = DELTA_ptr + b * stride_db + h * stride_dh
+            g_base = G_CACHE_ptr + b * stride_db + h * stride_dh
 
             for m_start in range(m_start_init, T, BLOCK_M):
                 m_offs = m_start + m_offs_base
@@ -638,6 +640,8 @@ if HAS_TRITON:
         stride_dyt,
         stride_lseb,
         stride_lseh,
+        stride_db,
+        stride_dh,
         stride_dqb,
         stride_dqh,
         stride_dqt,
@@ -672,10 +676,10 @@ if HAS_TRITON:
             other=0.0,
         )
         lse = tl.load(LSE_ptr + b * stride_lseb + h * stride_lseh + m_offs.to(tl.int64), mask=m_mask, other=0.0)
-        delta = tl.load(DELTA_ptr + b * stride_lseb + h * stride_lseh + m_offs.to(tl.int64), mask=m_mask, other=0.0)
+        delta = tl.load(DELTA_ptr + b * stride_db + h * stride_dh + m_offs.to(tl.int64), mask=m_mask, other=0.0)
 
         if HAS_GATE:
-            g_val = tl.load(G_CACHE_ptr + b * stride_lseb + h * stride_lseh + m_offs.to(tl.int64), mask=m_mask, other=0.0)
+            g_val = tl.load(G_CACHE_ptr + b * stride_db + h * stride_dh + m_offs.to(tl.int64), mask=m_mask, other=0.0)
             do_f = dy.to(tl.float32) * g_val[:, None]
             do = do_f if USE_IEEE else do_f.to(q.dtype)
         else:
@@ -929,8 +933,13 @@ def _triton_gqa_gated_attn_bwd_op(
         else torch.empty((1,), dtype=torch.float32, device=device)
     )
     need_dl_buf = bool(has_gate and (needs_dlogit or (needs_dbias and has_bias)))
+    dl_buf_dtype = (
+        torch.float32
+        if (has_gate and needs_dbias and has_bias)
+        else gate_logits.dtype
+    )
     dlogit_buf = (
-        torch.empty((B, T, H_q), dtype=gate_logits.dtype, device=device)
+        torch.empty((B, T, H_q), dtype=dl_buf_dtype, device=device)
         if need_dl_buf
         else torch.empty((1,), dtype=q.dtype, device=device)
     )
@@ -1009,6 +1018,8 @@ def _triton_gqa_gated_attn_bwd_op(
                 stride_dyt,
                 lse_c.stride(0),
                 lse_c.stride(1),
+                delta.stride(0),
+                delta.stride(1),
                 dk_buf.stride(0) if needs_dk else 0,
                 dk_buf.stride(1) if needs_dk else 0,
                 dk_buf.stride(2) if needs_dk else 0,
@@ -1057,6 +1068,8 @@ def _triton_gqa_gated_attn_bwd_op(
                 stride_dyt,
                 lse_c.stride(0),
                 lse_c.stride(1),
+                delta.stride(0),
+                delta.stride(1),
                 dq_out.stride(0),
                 dq_out.stride(1),
                 dq_out.stride(2),
@@ -1073,7 +1086,11 @@ def _triton_gqa_gated_attn_bwd_op(
     dk_out = dk_buf if needs_dk else torch.empty((0,), dtype=k.dtype, device=device)
     dv_out = dv_buf if needs_dv else torch.empty((0,), dtype=v.dtype, device=device)
     dlogit_out = (
-        dlogit_buf
+        (
+            dlogit_buf
+            if dlogit_buf.dtype == gate_logits.dtype
+            else dlogit_buf.to(dtype=gate_logits.dtype).contiguous()
+        )
         if (has_gate and needs_dlogit)
         else torch.empty((0,), dtype=q.dtype, device=device)
     )
