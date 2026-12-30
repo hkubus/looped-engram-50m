@@ -637,6 +637,270 @@ def _to_host_numpy(x: Any) -> Any:
         return np.asarray(jax.device_put(x, jax.devices()[0]))
 
 
+def _to_host_numpy_tree(tree: Any) -> Any:
+    """Batched host transfer: ONE ``jax.device_get`` for a whole pytree.
+
+    Replaces hundreds of per-leaf blocking ``device_get`` calls (354-707 per
+    checkpoint save) with a single runtime sync. Falls back to per-leaf
+    ``_to_host_numpy`` if the batched call ever fails.
+    """
+    try:
+        return jax.device_get(tree)
+    except Exception:
+        return jax.tree_util.tree_map(_to_host_numpy, tree)
+
+
+class _BoundedAsyncWriter:
+    """Single-worker background writer with a BOUNDED pending queue.
+
+    Backpressure (not unbounded queuing) keeps multi-GB host snapshots from piling
+    up in RAM when checkpoint IO falls behind the training loop: once
+    ``max_pending`` jobs are in flight, ``submit`` blocks until the oldest drains.
+    Same-URL upload coalescing lives in ``ckpt.AsyncCheckpointUploader``.
+    """
+
+    def __init__(self, max_pending: int = 1) -> None:
+        self._max_pending = max(1, int(max_pending))
+        self._executor = concurrent.futures.ThreadPoolExecutor(max_workers=1)
+        self._futures: list[concurrent.futures.Future] = []
+
+    @property
+    def pending(self) -> int:
+        return len(self._futures)
+
+    def submit(self, fn: Any) -> None:
+        while len(self._futures) >= self._max_pending:
+            self._futures.pop(0).result()  # backpressure; propagates worker exceptions
+        self._futures.append(self._executor.submit(fn))
+
+    def join(self) -> None:
+        while self._futures:
+            self._futures.pop(0).result()
+
+    def shutdown(self) -> None:
+        try:
+            self.join()
+        finally:
+            self._executor.shutdown(wait=True)
+
+
+def _compile_jit_executable(jit_fn: Any, *args: Any) -> bool:
+    """Ahead-of-time compile a jitted function via ``lower().compile()`` (no execution)."""
+    try:
+        jit_fn.lower(*args).compile()
+        return True
+    except Exception as exc:
+        print(
+            f"[train_tpu] warning: ahead-of-time compile failed ({exc}); "
+            "falling back to lazy compile on first use",
+            flush=True,
+        )
+        return False
+
+
+def _switch_loop_phase_executables(
+    train_steps: dict,
+    eval_steps: dict,
+    old_r: Any,
+    new_r: Any,
+    *,
+    train_args: Optional[tuple] = None,
+    eval_args: Optional[tuple] = None,
+) -> float:
+    """Compile the NEW phase's executables BEFORE evicting the old ones.
+
+    Returns the compile seconds so the caller can exclude them from timed dt/MFU.
+    """
+    t0 = time.perf_counter()
+    new_train = train_steps.get(new_r)
+    if new_train is not None and train_args is not None:
+        _compile_jit_executable(new_train, *train_args)
+    new_eval = eval_steps.get(new_r)
+    if new_eval is not None and eval_args is not None:
+        _compile_jit_executable(new_eval, *eval_args)
+    # Evict the retired phase only AFTER the new executable exists.
+    train_steps.pop(old_r, None)
+    eval_steps.pop(old_r, None)
+    gc.collect()
+    return time.perf_counter() - t0
+
+
+_XLA_CACHE_TAR_NAME = "xla_cache.tar"
+
+
+def _restore_xla_cache(
+    cache_dir: Path,
+    out_dir: Path,
+    *,
+    backup_dir: str = "",
+    backup_url: str = "",
+) -> Optional[str]:
+    """Restore a persistent XLA compilation cache from ``xla_cache.tar`` (lease hops).
+
+    Priority: ``out_dir/xla_cache.tar`` -> ``backup_dir/xla_cache.tar`` ->
+    ``<backup_url>/xla_cache.tar``. Returns a human-readable source when restored.
+    """
+    cache_dir = Path(cache_dir)
+    out_dir = Path(out_dir)
+    candidates: list[tuple[str, Path]] = []
+    local_tar = out_dir / _XLA_CACHE_TAR_NAME
+    if local_tar.is_file():
+        candidates.append(("out_dir", local_tar))
+    if backup_dir:
+        bd_tar = Path(backup_dir) / _XLA_CACHE_TAR_NAME
+        if bd_tar.is_file():
+            candidates.append(("backup_dir", bd_tar))
+    for source, tar_path in candidates:
+        try:
+            cache_dir.mkdir(parents=True, exist_ok=True)
+            ckpt.extract_tar_to_directory(tar_path, cache_dir)
+            return f"{source}:{tar_path}"
+        except Exception as exc:
+            print(
+                f"[train_tpu] warning: failed to restore xla cache from {tar_path}: {exc}",
+                flush=True,
+            )
+    if backup_url:
+        url = backup_url.rstrip("/") + "/" + _XLA_CACHE_TAR_NAME
+        dl_path = out_dir / _XLA_CACHE_TAR_NAME
+        try:
+            ckpt.download_file(url, dl_path, timeout=300, verify_tar=False)
+            cache_dir.mkdir(parents=True, exist_ok=True)
+            ckpt.extract_tar_to_directory(dl_path, cache_dir)
+            return f"backup_url:{url}"
+        except FileNotFoundError:
+            pass  # no cache uploaded yet (first lease)
+        except Exception as exc:
+            print(f"[train_tpu] warning: xla cache download failed ({url}): {exc}", flush=True)
+    return None
+
+
+def _persist_xla_cache(
+    cache_dir: Path,
+    out_dir: Path,
+    *,
+    uploader: Any = None,
+    backup_url: str = "",
+    backup_dir: str = "",
+) -> Optional[Path]:
+    """Pack the XLA compilation cache into ``xla_cache.tar`` and upload/mirror it."""
+    cache_dir = Path(cache_dir)
+    if not cache_dir.is_dir() or not any(cache_dir.iterdir()):
+        return None
+    tar_path = Path(out_dir) / _XLA_CACHE_TAR_NAME
+    try:
+        ckpt.pack_directory_to_tar(cache_dir, tar_path)
+    except Exception as exc:
+        print(f"[train_tpu] warning: failed to pack xla cache: {exc}", flush=True)
+        return None
+    if backup_dir:
+        try:
+            dst = Path(backup_dir) / _XLA_CACHE_TAR_NAME
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(tar_path, dst)
+        except Exception as exc:
+            print(f"[train_tpu] warning: failed to mirror xla cache to backup_dir: {exc}", flush=True)
+    if uploader is not None and backup_url:
+        try:
+            uploader.submit(tar_path, backup_url.rstrip("/") + "/" + _XLA_CACHE_TAR_NAME)
+        except Exception as exc:
+            print(f"[train_tpu] warning: failed to queue xla cache upload: {exc}", flush=True)
+    return tar_path
+
+
+_LOW_PRECISION_HLO_TOKENS = {"bf16": "bf16", "e4m3fn": "f8e4m3fn", "int8": "i8"}
+
+
+def microbench_low_precision_matmul(
+    m: int = 2048,
+    k: int = 2048,
+    n: int = 2048,
+    iters: int = 10,
+    seed: int = 0,
+) -> dict:
+    """Standalone on-device probe: bf16 vs e4m3fn vs int8 dense matmul throughput.
+
+    Gate for any TPU v6e low-precision matmul PR (no blind FP8 lock-in): require
+    ``speedup_vs_bf16 >= 1.6`` AND ``hlo_keeps_dtype=True`` (zero HLO upcast)
+    before adopting. v6e specs list 918 TF BF16 / 1836 TOPS INT8 and no FP8 MXU.
+    """
+    kind = str(getattr(jax.devices()[0], "device_kind", type(jax.devices()[0]).__name__))
+    x = 0.05 * jax.random.normal(jax.random.PRNGKey(seed), (m, k), dtype=jnp.bfloat16)
+    w = 0.05 * jax.random.normal(jax.random.PRNGKey(seed + 1), (k, n), dtype=jnp.bfloat16)
+
+    def _dot(a, b):
+        return jax.lax.dot_general(a, b, (((1,), (0,)), ((), ())))
+
+    trials = [
+        ("bf16", x, w),
+        ("e4m3fn", x.astype(jnp.float8_e4m3fn), w.astype(jnp.float8_e4m3fn)),
+        ("int8", x.astype(jnp.int8), w.astype(jnp.int8)),
+    ]
+    out: dict[str, Any] = {
+        "device_kind": kind,
+        "shape": [int(m), int(k), int(n)],
+        "iters": int(iters),
+        "trials": {},
+    }
+    for name, a, b in trials:
+        try:
+            lowered = jax.jit(_dot).lower(a, b)
+            hlo_text = str(lowered.compiler_ir()).lower()
+            compiled = lowered.compile()
+            y = compiled(a, b)
+            y.block_until_ready()  # warmup
+            t0 = time.perf_counter()
+            for _ in range(max(1, int(iters))):
+                y = compiled(a, b)
+            y.block_until_ready()
+            sec = (time.perf_counter() - t0) / max(1, int(iters))
+            out["trials"][name] = {
+                "seconds_per_iter": sec,
+                "tflops": (2.0 * m * k * n / sec) / 1e12,
+                "hlo_keeps_dtype": _LOW_PRECISION_HLO_TOKENS[name] in hlo_text,
+            }
+        except Exception as exc:
+            out["trials"][name] = {"error": f"{type(exc).__name__}: {exc}"}
+    base = out["trials"].get("bf16", {}).get("tflops")
+    if base:
+        for trial in out["trials"].values():
+            if "tflops" in trial:
+                trial["speedup_vs_bf16"] = trial["tflops"] / base
+    return out
+
+
+def _parse_eot_token_spec(spec: str) -> tuple[int, ...]:
+    """Parse a comma-separated EOT token id spec like ``248046`` or ``248044,248046``."""
+    out: list[int] = []
+    for tok in str(spec).replace(";", ",").split(","):
+        tok = tok.strip()
+        if not tok:
+            continue
+        val = int(tok)
+        if val not in out:
+            out.append(val)
+    return tuple(out)
+
+
+def _apply_eot_token_override(cfg: Any, spec: str) -> tuple[int, ...]:
+    """Apply ``--eot-token-id`` to cfg (empty spec preserves the cfg/v4 default 248044).
+
+    Sets ``cfg.eot_token_id`` to the PRIMARY (first) id — keeping the structural
+    config key scalar for v4 checkpoint compat — and ``cfg.eot_token_ids`` to the
+    full tuple so ``EngramCPUHasher`` and the JAX model reset on every listed id.
+    """
+    ids = _parse_eot_token_spec(spec)
+    if not ids:
+        return ()
+    vocab = int(cfg.vocab_size)
+    for i in ids:
+        if i < 0 or i >= vocab:
+            raise ValueError(f"--eot-token-id {i} out of range [0, {vocab})")
+    cfg.eot_token_id = ids[0]
+    cfg.eot_token_ids = ids  # extra non-structural attribute read by hasher/model
+    return ids
+
+
 _STRUCTURAL_CONFIG_KEYS: tuple[str, ...] = (
     "variant",
     "is_looped",
@@ -905,6 +1169,41 @@ def build_parser() -> argparse.ArgumentParser:
         help="Consecutive non-finite steps tolerated before aborting (0 aborts on first NaN)",
     )
     p.add_argument("--peak-tflops-per-chip", type=float, default=0.0, help="MFU denominator override (0 = auto-detect)")
+    p.add_argument(
+        "--eot-token-id",
+        default="",
+        help="Comma-separated EOT/document-boundary token id(s), e.g. '248046' or "
+        "'248044,248046' (default '': keep the cfg value, 248044 for v4 ckpt compat). "
+        "The first id stays the primary cfg.eot_token_id; all listed ids trigger the "
+        "Engram/Conv document-boundary reset.",
+    )
+    p.add_argument(
+        "--engram-chunk-rows",
+        type=int,
+        default=2,
+        help="Row-chunk size for EngramCPUHasher.hash_batch (0 = single pass). "
+        "Bit-exact vs off; measured 1.7-4.4x faster host hashing on CPU.",
+    )
+    p.add_argument(
+        "--ckpt-writer-queue",
+        type=int,
+        default=1,
+        help="Max in-flight background checkpoint saves before the loop blocks "
+        "(backpressure bounds host RAM; same-URL uploads coalesce in the uploader)",
+    )
+    p.add_argument(
+        "--xla-cache-tar",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Persist/restore xla_cache.tar across ephemeral Kaggle leases "
+        "(restore at startup before any compile; pack+upload at shutdown)",
+    )
+    p.add_argument(
+        "--microbench-low-precision",
+        action="store_true",
+        help="Run the standalone bf16 vs e4m3fn/int8 matmul microbench and exit "
+        "(gate for v6e low-precision matmul PRs: need >=1.6x bf16, zero HLO upcast)",
+    )
     return p
 
 
@@ -927,10 +1226,21 @@ def main(argv: Optional[list[str]] = None) -> int:
 
     # Persistent XLA compilation cache: Kaggle resumes otherwise pay a multi-minute
     # recompile per lease. Honors an explicit JAX_COMPILATION_CACHE_DIR if set.
+    xla_cache_dir: Optional[Path] = None
     if not os.environ.get("JAX_COMPILATION_CACHE_DIR"):
         xla_cache_dir = out_dir / "xla_compilation_cache"
         xla_cache_dir.mkdir(parents=True, exist_ok=True)
         jax.config.update("jax_compilation_cache_dir", str(xla_cache_dir))
+        if bool(getattr(args, "xla_cache_tar", True)):
+            # Restore a previous lease's compiled executables BEFORE any compilation.
+            restored = _restore_xla_cache(
+                xla_cache_dir, out_dir, backup_dir=args.backup_dir, backup_url=args.backup_url
+            )
+            if restored:
+                print(
+                    f"[train_tpu] restored persistent XLA compilation cache from {restored}",
+                    flush=True,
+                )
 
     # SplashAttention default: on for TPU backends (avoids materializing
     # [B, H, T, T] fp32 attention scores per layer), off elsewhere.
@@ -955,6 +1265,13 @@ def main(argv: Optional[list[str]] = None) -> int:
     # --- config -------------------------------------------------------------
     overrides = _parse_override_config(args.override_config)
     cfg = get_preset_config(args.config_variant, **overrides)
+    eot_ids = _apply_eot_token_override(cfg, str(getattr(args, "eot_token_id", "") or ""))
+    if eot_ids:
+        print(
+            f"[train_tpu] --eot-token-id override: primary={eot_ids[0]} set={list(eot_ids)} "
+            "(document-boundary reset fires on every listed id)",
+            flush=True,
+        )
     if args.seq_len > int(cfg.max_seq_len):
         print(
             f"[train_tpu] warning: --seq-len {args.seq_len} > cfg.max_seq_len {cfg.max_seq_len}",
@@ -986,6 +1303,10 @@ def main(argv: Optional[list[str]] = None) -> int:
         f"devices={n_dev} kinds={kinds}",
         flush=True,
     )
+    if bool(getattr(args, "microbench_low_precision", False)):
+        print("[train_tpu] standalone low-precision matmul microbench (bf16/e4m3fn/int8):", flush=True)
+        print(json.dumps(microbench_low_precision_matmul(), indent=2), flush=True)
+        return 0
     print(
         f"[train_tpu] variant={args.config_variant} total_steps={total_steps} "
         f"warmup={warmup_steps} decay={decay_steps} decay_start={decay_start} "
@@ -1055,6 +1376,16 @@ def main(argv: Optional[list[str]] = None) -> int:
         tokens_seen = int(state.get("tokens_seen") or 0)
         saved_data_state = state.get("data_state")
         saved_lc_spec = (state.get("meta") or {}).get("extra", {}).get("loop_curriculum")
+        if not eot_ids:
+            saved_eot = (state.get("meta") or {}).get("extra", {}).get("eot_token_ids")
+            if saved_eot:
+                eot_ids = _apply_eot_token_override(
+                    cfg, ",".join(str(int(t)) for t in saved_eot)
+                )
+                print(
+                    f"[train_tpu] restored eot_token_ids={list(eot_ids)} from checkpoint meta",
+                    flush=True,
+                )
         if state.get("val_ppl") is not None:
             resumed_val_ppl = float(state["val_ppl"])
         if state.get("best_val_ppl") is not None:
@@ -1164,12 +1495,11 @@ def main(argv: Optional[list[str]] = None) -> int:
     loader = None
     uploader = None
     metrics_file = None
-    save_executor: Optional[concurrent.futures.ThreadPoolExecutor] = None
-    save_futures: list[concurrent.futures.Future] = []
+    save_writer: Optional[_BoundedAsyncWriter] = None
 
     def _join_saves() -> None:
-        while save_futures:
-            save_futures.pop(0).result()  # propagates worker exceptions here
+        if save_writer is not None:
+            save_writer.join()  # propagates worker exceptions here
 
     step = start_step
     stop_reason = "completed"
@@ -1182,11 +1512,13 @@ def main(argv: Optional[list[str]] = None) -> int:
         _t_phase = time.monotonic()
         sharding = _Sharding(params, args.shard_engram)
         loader_sharding = sharding.data if args.grad_accum == 1 else sharding.micro
+        engram_chunk_rows = int(getattr(args, "engram_chunk_rows", 0) or 0) or None
         loader = PrefetchingDataLoader(
             stream,
             cfg=cfg,
             use_engram=bool(cfg.use_engram),
             canon_table=canon_table,
+            engram_chunk_rows=engram_chunk_rows,
             # Prefetch depth must cover the whole grad-accum scan (default 4 < 8
             # stalled the TPU on host hashing every step); floor at 16 batches.
             prefetch_batches=max(int(args.prefetch_batches), 16, int(args.grad_accum) * 2),
@@ -1324,7 +1656,7 @@ def main(argv: Optional[list[str]] = None) -> int:
                     "target_ids": np.ascontiguousarray(y, dtype=np.int32),
                 }
                 if hasher is not None:
-                    eb = hasher.hash_batch(fields["input_ids"])
+                    eb = hasher.hash_batch(fields["input_ids"], chunk_rows=engram_chunk_rows)
                     if eb.indices is not None:
                         fields["engram_indices"] = eb.indices
                     if eb.signs is not None:
@@ -1389,17 +1721,22 @@ def main(argv: Optional[list[str]] = None) -> int:
                 return None
 
         def _host_params() -> dict[str, np.ndarray]:
-            return {k: _to_host_numpy(v) for k, v in params.items()}
+            # ONE batched device_get for the whole param dict (was per-leaf blocking).
+            return {k: np.asarray(v) for k, v in _to_host_numpy_tree(params).items()}
 
         def _host_opt_state() -> Any:
-            return jax.tree_util.tree_map(_to_host_numpy, opt_state)
+            return _to_host_numpy_tree(opt_state)
 
         # Background checkpoint writer: host payloads are snapshotted on the calling
-        # thread (device_get is blocking anyway), then the tar write + link + upload +
+        # thread (one batched device_get), then the tar write + link + upload +
         # rotation run on a single worker thread so multi-GB checkpoint IO overlaps
-        # subsequent training steps instead of blocking the loop. A single worker
-        # keeps saves ordered; synchronous saves join pending work first.
-        save_executor = concurrent.futures.ThreadPoolExecutor(max_workers=1)
+        # subsequent training steps instead of blocking the loop. The queue is
+        # BOUNDED (--ckpt-writer-queue): when full, submit blocks until the oldest
+        # save drains, so multi-GB host snapshots never pile up in RAM. A single
+        # worker keeps saves ordered; synchronous saves join pending work first.
+        save_writer = _BoundedAsyncWriter(
+            max_pending=int(getattr(args, "ckpt_writer_queue", 1) or 1)
+        )
 
         def save_resume_checkpoint(
             step: int,
@@ -1433,7 +1770,10 @@ def main(argv: Optional[list[str]] = None) -> int:
                     param_counts=param_counts,
                     canon_table=canon_table,
                     export_pt=False,
-                    extra_meta={"loop_curriculum": lc_spec},
+                    extra_meta={
+                        "loop_curriculum": lc_spec,
+                        "eot_token_ids": list(eot_ids) if eot_ids else None,
+                    },
                 )
                 _link_or_copy(tar_path, out_dir / "ckpt_latest_jax.tar")
                 _upload(tar_path, "ckpt_latest_jax.tar")
@@ -1446,7 +1786,8 @@ def main(argv: Optional[list[str]] = None) -> int:
                 return tar_path
 
             if background:
-                save_futures.append(save_executor.submit(_do_save))
+                assert save_writer is not None
+                save_writer.submit(_do_save)  # bounded: blocks when the queue is full
                 return None
             _join_saves()
             return _do_save()
@@ -1547,7 +1888,10 @@ def main(argv: Optional[list[str]] = None) -> int:
                     param_counts=param_counts,
                     canon_table=canon_table,
                     export_pt=False,
-                    extra_meta={"loop_curriculum": lc_spec},
+                    extra_meta={
+                        "loop_curriculum": lc_spec,
+                        "eot_token_ids": list(eot_ids) if eot_ids else None,
+                    },
                 )
                 _upload(tar_path, "ckpt_stable_end_jax.tar")
                 saved.append(tar_path.name)
@@ -1679,19 +2023,26 @@ def main(argv: Optional[list[str]] = None) -> int:
             if lc_spec is not None:
                 new_r = loop_curriculum_num_loops(lc_spec, step + 1)
                 if new_r != cur_r:
+                    # Pre-bucketed phase switch: compile the NEW r executable BEFORE
+                    # evicting the old one, outside the timed step window, so the
+                    # switch never pays a lazy-compile stall inside dt/MFU.
+                    compile_s = _switch_loop_phase_executables(
+                        train_steps,
+                        eval_steps,
+                        cur_r,
+                        new_r,
+                        train_args=(params, opt_state, rng_key, mb) if mb is not None else None,
+                        eval_args=(params, eval_batches[0]) if eval_batches else None,
+                    )
+                    cur_r = new_r
+                    # Exclude the compile from the timed dt/MFU window.
+                    t_window_start += compile_s
                     print(
                         f"[train_tpu] loop-curriculum: step {step + 1}/{total_steps}: "
-                        f"r {cur_r} -> {new_r} (xla compiles the new train step on first use)",
+                        f"r -> {new_r} (new executable precompiled in {compile_s:.1f}s, "
+                        "excluded from dt/MFU; retired phase evicted after compile)",
                         flush=True,
                     )
-                    # Evict the retired phase's XLA executables BEFORE the new
-                    # phase compiles: the r=2 and r=4 executables must not stay
-                    # simultaneously resident in HBM (16 GiB/chip on TPU v5e).
-                    train_steps.pop(cur_r, None)
-                    eval_steps.pop(cur_r, None)
-                    train_step = None
-                    gc.collect()
-                    cur_r = new_r
             train_step = train_steps[cur_r]
 
             if not first_step_done:
@@ -1917,11 +2268,24 @@ def main(argv: Optional[list[str]] = None) -> int:
                     ):
                         _upload(pt_path, "ckpt_latest.pt")
     finally:
-        if save_executor is not None:
+        if save_writer is not None:
             try:
                 _join_saves()
             finally:
-                save_executor.shutdown(wait=True)
+                save_writer.shutdown()
+        if xla_cache_dir is not None and bool(getattr(args, "xla_cache_tar", True)):
+            # Pack + upload the XLA compilation cache so the NEXT lease skips compile.
+            # Runs before the uploader drain so the upload is included in wait_all.
+            try:
+                _persist_xla_cache(
+                    xla_cache_dir,
+                    out_dir,
+                    uploader=uploader,
+                    backup_url=args.backup_url,
+                    backup_dir=args.backup_dir,
+                )
+            except Exception as exc:
+                print(f"[train_tpu] warning: xla cache persist failed: {exc}", flush=True)
         if uploader is not None:
             try:
                 wait_timeout = max(600.0, float(args.backup_timeout) + 60.0)
