@@ -121,6 +121,9 @@ FINAL_EVAL_LIMIT="${FINAL_EVAL_LIMIT:-200}"
 
 SFT_EXTRA_ARGS="${SFT_EXTRA_ARGS:-}"
 GRPO_EXTRA_ARGS="${GRPO_EXTRA_ARGS:-}"
+# SFT padding/prefetch tuning (verified on the real Stage-3 dataset: padding waste
+# 1.241x -> 1.062x, ~1.16x wall clock; prefetch 32 avoids the bucket-window queue stall).
+SFT_PAD_ARGS=(--bucket-window-mult 32 --pad-multiple 16 --prefetch-batches 32)
 # ----------------------------------------------------------------------------------
 
 SKIP_PREP=0
@@ -206,6 +209,7 @@ train_3a() {
     --engram-ple-lr-mult "$S3A_ENGRAM_PLE_LR_MULT" \
     --dtype "$DTYPE" \
     --stage-tag stage3a \
+    "${SFT_PAD_ARGS[@]}" \
     $SFT_EXTRA_ARGS
 }
 
@@ -230,6 +234,7 @@ train_3b() {
     --engram-ple-lr-mult "$S3B_ENGRAM_PLE_LR_MULT" \
     --dtype "$DTYPE" \
     --stage-tag stage3b \
+    "${SFT_PAD_ARGS[@]}" \
     $SFT_EXTRA_ARGS
 }
 

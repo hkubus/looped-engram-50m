@@ -13,7 +13,8 @@
   "extra_args": {
     "grad-accum": 8,
     "engram-lazy-lion": true,
-    "shard-engram": true,
+    "shard-engram": false,
+    "use-splash-attn": true,
     "export-pt": true
   },
   "phase_overrides": {

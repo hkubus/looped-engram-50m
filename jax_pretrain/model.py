@@ -282,7 +282,11 @@ def _splash_causal_gqa_attention(
     mask = splash_attention.MultiHeadMask(
         [splash_attention.CausalMask((T, T)) for _ in range(H)]
     )
-    block_sizes = splash_attention.BlockSizes.get_default()
+    # Fused backward kernel: without it SplashAttention falls back to a slow
+    # two-pass bwd that materializes [H, T, T] probabilities per head.
+    block_sizes = splash_attention.BlockSizes.get_default().replace(
+        use_fused_bwd_kernel=True
+    )
     splash_fn = splash_attention.make_splash_mha_single_device(
         mask, block_sizes=block_sizes, interpret=interpret
     )
@@ -291,6 +295,12 @@ def _splash_causal_gqa_attention(
     if pad_d:
         out = out[..., :D]
     return out.astype(q.dtype)
+
+
+# Test hook: force the SplashAttention dispatch path on non-TPU backends (CPU
+# interpret mode) so the kernel math can be parity-checked without TPU hardware.
+# Leave False in production; the TPU gate below is unchanged when this is False.
+_SPLASH_INTERPRET_FORCE = False
 
 
 def _gqa_attention_p(
@@ -354,15 +364,16 @@ def _gqa_attention_p(
     # cuDNN FlashAttention is GPU-only, and it does NOT invoke Pallas FlashAttention).
     # When opt-in use_splash_attn=True on TPU with T >= 256 and T % 128 == 0,
     # dispatch to Pallas TPU SplashAttention (GQA-native, zero-padding head_dim
-    # to a multiple of 128 when needed).
+    # to a multiple of 128 when needed). _SPLASH_INTERPRET_FORCE bypasses the
+    # backend/shape gates for CPU interpret-mode parity tests only.
+    splash_interpret = bool(_SPLASH_INTERPRET_FORCE) and jax.default_backend() != "tpu"
     if (
         use_splash_attn
-        and jax.default_backend() == "tpu"
-        and T >= 256
-        and T % 128 == 0
+        and (jax.default_backend() == "tpu" or _SPLASH_INTERPRET_FORCE)
+        and ((T >= 256 and T % 128 == 0) or _SPLASH_INTERPRET_FORCE)
         and n_heads % n_kv_heads == 0
     ):
-        out = _splash_causal_gqa_attention(q, k, v)  # (B, T, H, D)
+        out = _splash_causal_gqa_attention(q, k, v, interpret=splash_interpret)  # (B, T, H, D)
     else:
         out = jax.nn.dot_product_attention(q, k, v, is_causal=True)  # (B, T, H, D)
 
@@ -1343,6 +1354,11 @@ def forward_exits(
             core_k_n, core_v = _engram_precompute_kv(params, "engram_core_gate.", cfg, engram, compute_dtype)
 
     exit_weights_list = _get_exit_weights(cfg, R)
+    # Exits with zero supervision weight (r < r_min_sup, only when 0 < r_min_sup < R)
+    # skip their entire exit projection via lax.cond in _loop_body below; the loss
+    # side already drops zero-weight exits, so the placeholder zeros are never read.
+    r_min_sup_cfg = max(0, int(getattr(cfg, "r_min_sup", 0)))
+    r_exit_skip = r_min_sup_cfg if 0 < r_min_sup_cfg < R else 0
     core_inject_idx = cfg.engram_core_layer_idx
 
     # ------------------------------------------------------------------
@@ -1504,10 +1520,33 @@ def forward_exits(
 
         # --- Exit handling ---
         if deep_supervision == "full":
-            h_emb_r, q_emb_r = exit_fn(h, residual, r)
-            if use_quad_out:
-                return (h, residual), (h_emb_r, q_emb_r)
-            return (h, residual), h_emb_r
+            if r_exit_skip > 0:
+                # Zero-weight exits (r < r_min_sup) skip the whole pre-coda PLE +
+                # coda + emb/quad projection; the loss never reads these placeholders.
+                def _exit_compute(_):
+                    h_emb_r, q_emb_r = exit_fn(h, residual, r)
+                    return (h_emb_r, q_emb_r) if use_quad_out else h_emb_r
+
+                def _exit_skip(_):
+                    z_h = jnp.zeros(
+                        h.shape[:-1] + (params["emb_proj_out.weight"].shape[0],),
+                        dtype=compute_dtype,
+                    )
+                    if not use_quad_out:
+                        return z_h
+                    z_q = jnp.zeros(
+                        h.shape[:-1] + (params["emb_proj_quad.weight"].shape[0],),
+                        dtype=compute_dtype,
+                    )
+                    return (z_h, z_q)
+
+                exit_out = jax.lax.cond(
+                    r >= r_exit_skip, _exit_compute, _exit_skip, operand=None
+                )
+            else:
+                h_emb_r, q_emb_r = exit_fn(h, residual, r)
+                exit_out = (h_emb_r, q_emb_r) if use_quad_out else h_emb_r
+            return (h, residual), exit_out
         return (h, residual), None
 
     if deep_supervision not in ("full", "final_only"):
