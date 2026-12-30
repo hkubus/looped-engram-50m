@@ -344,6 +344,12 @@ class EngramCPUHasher:
         self.cfg = cfg
         self.vocab_size = cfg.vocab_size
         self.eot_token_id = cfg.eot_token_id
+        # Optional multi-EOT set (e.g. {248044, 248046} for real cp.hkub.us shards);
+        # falls back to the single cfg.eot_token_id so v4 checkpoints stay bit-exact.
+        _eot_ids = tuple(int(t) for t in (getattr(cfg, "eot_token_ids", None) or ()))
+        if not _eot_ids and self.eot_token_id is not None:
+            _eot_ids = (int(self.eot_token_id),)
+        self.eot_token_ids: tuple[int, ...] = _eot_ids
         self.engram_version = int(getattr(cfg, "engram_version", 2))
         self.use_splitmix64 = bool(cfg.engram_splitmix64)
         self.use_count_sketch = bool(cfg.engram_count_sketch)
@@ -414,12 +420,22 @@ class EngramCPUHasher:
         """Map token IDs to canonical IDs via the canon table. Returns int64 (B, T)."""
         return self.canon_table[input_ids]
 
-    def hash_batch(self, input_ids: np.ndarray) -> EngramBatch:
+    def hash_batch(
+        self, input_ids: np.ndarray, chunk_rows: Optional[int] = None
+    ) -> EngramBatch:
         """Compute Engram indices, signs, and 1-gram IDs for a batch.
 
         Args:
             input_ids: int array of shape ``(B, T)`` with values in
                 ``[0, vocab_size)``.
+            chunk_rows: optional row-chunk size. When set (e.g. 2), the (B, T)
+                context arrays are built once and only the expensive
+                ``(B, T, n_heads)`` uint64 hash core runs in row-chunks of that
+                many rows, with per-chunk results concatenated. Every hash op is
+                row-independent (causal shifts run along T within each row), so
+                the output is BIT-EXACT vs ``chunk_rows=None`` while the hash
+                intermediates stay in L2 cache (measured 1.5x-1.9x warm at B=8,
+                T=2048, 8 heads on ct124; research anchor 1.87x-4.4x).
 
         Returns:
             ``EngramBatch`` with ``indices`` (B, T, n_heads) int32, ``signs``
@@ -428,6 +444,44 @@ class EngramCPUHasher:
         input_ids = np.asarray(input_ids)
         if input_ids.ndim != 2:
             raise ValueError(f"input_ids must be 2D (B, T), got shape {input_ids.shape}")
+        if chunk_rows is None or int(chunk_rows) <= 0:
+            return self._hash_batch_impl(input_ids)
+        chunk_rows = int(chunk_rows)
+        B = input_ids.shape[0]
+        if B <= chunk_rows:
+            return self._hash_batch_impl(input_ids)
+        # Build the cache-friendly (B, T) contexts ONCE, then chunk only the
+        # (B, T, H) uint64 hash core so its intermediates stay in L2.
+        c0, c1, c2 = self._build_contexts(input_ids)
+        parts = [
+            self._hash_core(c0[i : i + chunk_rows], c1[i : i + chunk_rows], c2[i : i + chunk_rows])
+            for i in range(0, B, chunk_rows)
+        ]
+        indices = np.concatenate([p.indices for p in parts], axis=0)
+        signs = (
+            np.concatenate([p.signs for p in parts], axis=0)
+            if parts[0].signs is not None
+            else None
+        )
+        c0_out = (
+            c0.astype(np.int32)
+            if (self.engram_version != 4 and self.engram_1gram)
+            else None
+        )
+        return EngramBatch(indices=indices, signs=signs, c0=c0_out)
+
+    def _hash_batch_impl(self, input_ids: np.ndarray) -> EngramBatch:
+        """Single-pass hash over the full (B, T) batch (see ``hash_batch``)."""
+        input_ids = np.asarray(input_ids)
+        if input_ids.ndim != 2:
+            raise ValueError(f"input_ids must be 2D (B, T), got shape {input_ids.shape}")
+        c0, c1, c2 = self._build_contexts(input_ids)
+        return self._hash_core(c0, c1, c2)
+
+    def _build_contexts(
+        self, input_ids: np.ndarray
+    ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+        """Build the (B, T) canonical 0/1/2-gram context arrays with EOT resets."""
         B, T = input_ids.shape
 
         # --- Canonicalize and build causal 2-gram/3-gram contexts ---
@@ -442,8 +496,13 @@ class EngramCPUHasher:
             c2[:, 2:] = c0[:, :-2]
 
         # EOT document-boundary mask reset (matches engram.py / model.py exactly).
-        if self.eot_token_id is not None:
-            is_eot = input_ids == self.eot_token_id  # (B, T) bool
+        if self.eot_token_ids:
+            if len(self.eot_token_ids) == 1:
+                is_eot = input_ids == self.eot_token_ids[0]  # (B, T) bool
+            else:
+                is_eot = np.isin(
+                    input_ids, np.asarray(self.eot_token_ids, dtype=input_ids.dtype)
+                )
             eot_m1 = np.zeros_like(is_eot)
             if T >= 2:
                 eot_m1[:, 1:] = is_eot[:, :-1]
@@ -452,6 +511,18 @@ class EngramCPUHasher:
                 eot_m2[:, 2:] = is_eot[:, :-2]
             c1[eot_m1] = 0
             c2[eot_m1 | eot_m2] = 0
+
+        return c0, c1, c2
+
+    def _hash_core(
+        self, c0: np.ndarray, c1: np.ndarray, c2: np.ndarray
+    ) -> EngramBatch:
+        """Run the (B, T, n_heads) hash core over precomputed context arrays.
+
+        Works on any row count (full batch or a row-chunk); all ops are
+        row-independent, so chunking over rows is bit-exact.
+        """
+        B, T = c0.shape
 
         # --- Multi-head hash ---
         if self.engram_version == 4:

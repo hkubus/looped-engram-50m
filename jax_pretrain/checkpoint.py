@@ -33,6 +33,7 @@ import threading
 import time
 import urllib.parse
 import uuid
+import contextlib
 from collections import OrderedDict
 from pathlib import Path
 from typing import Any, Iterable, Optional
@@ -42,7 +43,8 @@ import numpy as np
 CHECKPOINT_FORMAT_VERSION = 1
 
 _CKPT_STEP_RE_PREFIX = "ckpt_step_"
-_JAX_TAR_SUFFIXES = (".tar.gz", ".tgz", ".tar")
+_JAX_TAR_SUFFIXES = (".tar.gz", ".tgz", ".tar.zst", ".tzst", ".tar")
+_ZSTD_TAR_SUFFIXES = (".tar.zst", ".tzst")
 
 
 class RemoteCheckpointError(RuntimeError):
@@ -472,6 +474,11 @@ def _split_pt_fused_v4_keys(sd: dict[str, Any], cfg: Any) -> dict[str, Any]:
         elif k.endswith(".attn.attn_gate_bias"):
             prefix = k[: -len("attn_gate_bias")]
             out[prefix + "gate_proj.bias"] = out.pop(k)
+        elif k.endswith(".attn.attn_gate_proj.weight"):
+            # #752 split the fused qkv_gate_proj into qkv_proj + a separate
+            # attn_gate_proj (shape (n_heads, dim), same as the JAX gate_proj).
+            prefix = k[: -len("attn_gate_proj.weight")]
+            out[prefix + "gate_proj.weight"] = out.pop(k)
         elif k == "emb_proj_out_quad.weight":
             w = out.pop(k)
             out["emb_proj_out.weight"] = w[:d_emb].contiguous()
@@ -701,6 +708,8 @@ def _opt_state_arrays(opt_state: Any) -> tuple[dict[str, np.ndarray], dict[str, 
     import jax
 
     leaves, treedef = jax.tree_util.tree_flatten(opt_state)
+    # ONE batched host transfer for all leaves (was one blocking device_get per leaf).
+    leaves = jax.device_get(leaves)
     arrays: dict[str, np.ndarray] = {}
     leaf_meta: list[dict[str, Any]] = []
     for i, leaf in enumerate(leaves):
@@ -1020,12 +1029,60 @@ def _save_jax_checkpoint_dir(
     )
 
 
+@contextlib.contextmanager
+def _open_tar_writer(tmp_path: Path, name: str):
+    """Yield a writable TarFile for ``name`` (.tar / .tar.gz / .tgz / .tar.zst / .tzst).
+
+    zstd archives are written in ONE streaming pass through a zstandard compressor
+    straight into the destination file (no intermediate uncompressed archive), so
+    multi-GB checkpoints never need 2x disk. The caller owns atomic replace.
+    """
+    if name.endswith(_ZSTD_TAR_SUFFIXES):
+        import zstandard
+
+        raw_f = open(tmp_path, "wb")
+        try:
+            cctx = zstandard.ZstdCompressor(level=3)
+            compressed_f = cctx.stream_writer(raw_f, closefd=False)
+            try:
+                with tarfile.open(fileobj=compressed_f, mode="w|") as tf:
+                    yield tf
+            finally:
+                compressed_f.close()  # flushes the zstd frame; closefd=False keeps raw_f open
+            raw_f.flush()
+            os.fsync(raw_f.fileno())
+        finally:
+            raw_f.close()
+    else:
+        mode = "w:gz" if name.endswith((".tar.gz", ".tgz")) else "w"
+        with tarfile.open(tmp_path, mode) as tf:
+            yield tf
+
+
+@contextlib.contextmanager
+def _open_tar_reader(tar_path: Path):
+    """Yield a readable TarFile for .tar / .tar.gz / .tgz / .tar.zst / .tzst archives.
+
+    zstd archives are decompressed as a stream (constant RAM, any archive size).
+    """
+    if tar_path.name.endswith(_ZSTD_TAR_SUFFIXES):
+        import zstandard
+
+        with open(tar_path, "rb") as raw_f:
+            dctx = zstandard.ZstdDecompressor()
+            with dctx.stream_reader(raw_f, closefd=False) as reader:
+                with tarfile.open(fileobj=reader, mode="r|") as tf:
+                    yield tf
+    else:
+        with tarfile.open(tar_path) as tf:
+            yield tf
+
+
 def _tar_directory(src_dir: Path, tar_path: Path) -> None:
     tar_path.parent.mkdir(parents=True, exist_ok=True)
     tmp = _unique_tmp_path(tar_path)
-    mode = "w:gz" if tar_path.name.endswith((".tar.gz", ".tgz")) else "w"
     try:
-        with tarfile.open(tmp, mode) as tf:
+        with _open_tar_writer(tmp, tar_path.name) as tf:
             for f in sorted(src_dir.rglob("*")):
                 if f.is_file():
                     tf.add(f, arcname=str(f.relative_to(src_dir)))
@@ -1039,7 +1096,7 @@ def _tar_directory(src_dir: Path, tar_path: Path) -> None:
 
 
 def _extract_tar(tar_path: Path, dst_dir: Path) -> None:
-    with tarfile.open(tar_path) as tf:
+    with _open_tar_reader(tar_path) as tf:
         try:
             tf.extractall(dst_dir, filter="data")
         except TypeError:  # Python < 3.12 has no filter argument
@@ -1048,6 +1105,39 @@ def _extract_tar(tar_path: Path, dst_dir: Path) -> None:
                 if m.name.startswith("/") or ".." in parts:
                     raise ValueError(f"Unsafe tar member path: {m.name!r}")
             tf.extractall(dst_dir)
+
+
+def pack_directory_to_tar(src_dir: str | Path, tar_path: str | Path) -> Path:
+    """Stream-pack a directory into one .tar/.tar.gz/.tar.zst archive (atomic replace).
+
+    Used for the persistent ``xla_cache.tar`` that survives ephemeral Kaggle leases.
+    """
+    src_dir = Path(src_dir)
+    tar_path = Path(tar_path)
+    _tar_directory(src_dir, tar_path)
+    return tar_path
+
+
+def extract_tar_to_directory(tar_path: str | Path, dst_dir: str | Path) -> None:
+    """Extract a .tar/.tar.gz/.tar.zst archive into ``dst_dir`` (zstd streams)."""
+    _extract_tar(Path(tar_path), Path(dst_dir))
+
+
+def download_file(
+    url: str,
+    dst_path: str | Path,
+    *,
+    timeout: float = 300,
+    verify_tar: bool = False,
+) -> Path:
+    """Stream-download an arbitrary file (e.g. ``xla_cache.tar``) atomically with retries.
+
+    Env credentials (CP_HKUB_*) are used when present and never logged. Raises
+    ``FileNotFoundError`` on HTTP 404 so callers can treat "no cache yet" cleanly.
+    """
+    return _http_download_to_file(
+        url, Path(dst_path), timeout=timeout, verify_tar=verify_tar
+    )
 
 
 def _tar_add_bytes(tf: tarfile.TarFile, name: str, data: bytes) -> None:
@@ -1078,7 +1168,8 @@ def _save_jax_checkpoint_tar_streaming(
     Serializes and writes one archive member at a time (params, then opt_state, then
     canon_table, then meta.json) and releases each member buffer before building the
     next, keeping peak host RAM bounded to a single member instead of holding both
-    params and optimizer state serialized in memory simultaneously.
+    params and optimizer state serialized in memory simultaneously. ``.tar.zst`` /
+    ``.tzst`` paths stream through a zstd compressor in the same single pass.
     """
     meta: dict[str, Any] = {
         "format": "jax_pretrain_checkpoint",
@@ -1099,55 +1190,54 @@ def _save_jax_checkpoint_tar_streaming(
 
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = _unique_tmp_path(path)
-    mode = "w:gz" if path.name.endswith((".tar.gz", ".tgz")) else "w"
     try:
-        with open(tmp, "wb") as raw_f:
-            with tarfile.open(fileobj=raw_f, mode=mode) as tf:
-                # 1. Model parameters
-                arrays = {k: _as_contiguous_preserve_0d(_param_to_numpy(v)) for k, v in params.items()}
-                try:
-                    from safetensors.numpy import save as st_save_bytes
+        with _open_tar_writer(tmp, path.name) as tf:
+            # 1. Model parameters (ONE batched device_get for the whole dict)
+            import jax
 
-                    params_bytes = st_save_bytes(arrays)
-                    params_name = "params.safetensors"
-                except Exception:
-                    buf = io.BytesIO()
-                    np.savez(buf, **arrays)
-                    params_bytes = buf.getvalue()
-                    params_name = "params.npz"
-                del arrays
-                meta["files"]["params"] = params_name
-                _tar_add_bytes(tf, params_name, params_bytes)
-                del params_bytes
+            params = jax.device_get(params)
+            arrays = {k: _as_contiguous_preserve_0d(_param_to_numpy(v)) for k, v in params.items()}
+            try:
+                from safetensors.numpy import save as st_save_bytes
 
-                # 2. Optimizer state (serialized only after params buffer is freed)
-                if opt_state is not None:
-                    opt_arrays, opt_info = _opt_state_arrays(opt_state)
-                    buf = io.BytesIO()
-                    np.savez(buf, **opt_arrays)
-                    del opt_arrays
-                    opt_bytes = buf.getvalue()
-                    del buf
-                    _tar_add_bytes(tf, "opt_state.npz", opt_bytes)
-                    del opt_bytes
-                    meta["files"]["opt_state"] = "opt_state.npz"
-                    meta["opt_treedef_spec"] = opt_info
+                params_bytes = st_save_bytes(arrays)
+                params_name = "params.safetensors"
+            except Exception:
+                buf = io.BytesIO()
+                np.savez(buf, **arrays)
+                params_bytes = buf.getvalue()
+                params_name = "params.npz"
+            del arrays
+            meta["files"]["params"] = params_name
+            _tar_add_bytes(tf, params_name, params_bytes)
+            del params_bytes
 
-                # 3. Optional canonicalization table
-                if canon_table is not None:
-                    buf = io.BytesIO()
-                    np.save(buf, np.asarray(canon_table, dtype=np.int64))
-                    canon_bytes = buf.getvalue()
-                    del buf
-                    _tar_add_bytes(tf, "canon_table.npy", canon_bytes)
-                    del canon_bytes
-                    meta["files"]["canon_table"] = "canon_table.npy"
+            # 2. Optimizer state (serialized only after params buffer is freed)
+            if opt_state is not None:
+                opt_arrays, opt_info = _opt_state_arrays(opt_state)
+                buf = io.BytesIO()
+                np.savez(buf, **opt_arrays)
+                del opt_arrays
+                opt_bytes = buf.getvalue()
+                del buf
+                _tar_add_bytes(tf, "opt_state.npz", opt_bytes)
+                del opt_bytes
+                meta["files"]["opt_state"] = "opt_state.npz"
+                meta["opt_treedef_spec"] = opt_info
 
-                # 4. Metadata written last once all member filenames are finalized
-                meta_bytes = json.dumps(meta, indent=2, sort_keys=True).encode("utf-8")
-                _tar_add_bytes(tf, "meta.json", meta_bytes)
-            raw_f.flush()
-            os.fsync(raw_f.fileno())
+            # 3. Optional canonicalization table
+            if canon_table is not None:
+                buf = io.BytesIO()
+                np.save(buf, np.asarray(canon_table, dtype=np.int64))
+                canon_bytes = buf.getvalue()
+                del buf
+                _tar_add_bytes(tf, "canon_table.npy", canon_bytes)
+                del canon_bytes
+                meta["files"]["canon_table"] = "canon_table.npy"
+
+            # 4. Metadata written last once all member filenames are finalized
+            meta_bytes = json.dumps(meta, indent=2, sort_keys=True).encode("utf-8")
+            _tar_add_bytes(tf, "meta.json", meta_bytes)
         os.replace(tmp, path)
     except Exception:
         try:
@@ -1192,7 +1282,7 @@ def save_jax_checkpoint(
     Returns the path written.
     """
     path = Path(path)
-    is_tar = path.name.endswith((".tar", ".tar.gz", ".tgz"))
+    is_tar = path.name.endswith(_JAX_TAR_SUFFIXES)
     if is_tar:
         if not export_pt:
             # Single-pass streaming tar (no mkdtemp build dir + re-read): 1x disk IO
@@ -1257,7 +1347,7 @@ def load_jax_checkpoint(
     """
     path = Path(path)
     tmp_dir: Optional[Path] = None
-    if path.is_file() and path.name.endswith((".tar", ".tar.gz", ".tgz")):
+    if path.is_file() and path.name.endswith(_JAX_TAR_SUFFIXES):
         tmp_dir = Path(tempfile.mkdtemp(prefix="jax_ckpt_extract_"))
         try:
             _extract_tar(path, tmp_dir)
@@ -1340,21 +1430,25 @@ def _is_transient_http_status(status: int) -> bool:
 
 def _verify_tar_checkpoint(tar_path: Path) -> None:
     """Validate that a downloaded tar archive is readable and contains valid meta.json."""
-    if not tarfile.is_tarfile(tar_path):
+    if not tar_path.name.endswith(_ZSTD_TAR_SUFFIXES) and not tarfile.is_tarfile(tar_path):
+        # tarfile.is_tarfile cannot sniff zstd-compressed archives; the streaming
+        # open below validates those instead.
         raise ValueError(f"Downloaded file is not a valid tar archive: {tar_path.name}")
-    with tarfile.open(tar_path) as tf:
-        meta_member = None
-        for m in tf.getmembers():
+    with _open_tar_reader(tar_path) as tf:
+        meta_bytes: Optional[bytes] = None
+        for m in tf:  # stream-safe: read meta.json as soon as it is reached
             norm = m.name.lstrip("./")
             if norm == "meta.json" or norm.endswith("/meta.json"):
-                meta_member = m
+                if not m.isfile():
+                    raise ValueError(f"Downloaded tar archive has a non-file meta.json: {tar_path.name}")
+                fobj = tf.extractfile(m)
+                if fobj is None:
+                    raise ValueError(f"Failed to read meta.json from tar archive: {tar_path.name}")
+                meta_bytes = fobj.read()
                 break
-        if meta_member is None or not meta_member.isfile():
+        if meta_bytes is None:
             raise ValueError(f"Downloaded tar archive missing meta.json: {tar_path.name}")
-        fobj = tf.extractfile(meta_member)
-        if fobj is None:
-            raise ValueError(f"Failed to read meta.json from tar archive: {tar_path.name}")
-        meta = json.loads(fobj.read().decode("utf-8"))
+        meta = json.loads(meta_bytes.decode("utf-8"))
         if not isinstance(meta, dict):
             raise ValueError(f"Invalid meta.json payload in tar archive: {tar_path.name}")
 

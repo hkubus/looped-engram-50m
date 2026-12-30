@@ -1444,7 +1444,17 @@ def forward_exits(
     skip_gate_r0 = cfg.skip_prelude_gate_r0
     nope_set = set(cfg.nope_layer_indices)
     eot_id = cfg.eot_token_id
-    eot_mask = (input_ids == int(eot_id)) if eot_id is not None else None
+    # Optional multi-EOT set (e.g. {248044, 248046}); single-id fast path preserved
+    # so v4 checkpoints keep bit-exact behavior.
+    _eot_ids = tuple(int(t) for t in (getattr(cfg, "eot_token_ids", None) or ()))
+    if not _eot_ids and eot_id is not None:
+        _eot_ids = (int(eot_id),)
+    if len(_eot_ids) == 1:
+        eot_mask = input_ids == _eot_ids[0]
+    elif _eot_ids:
+        eot_mask = jnp.isin(input_ids, jnp.asarray(_eot_ids, dtype=input_ids.dtype))
+    else:
+        eot_mask = None
     use_v_res = cfg.use_value_residual and "v_res_lambdas" in params
     max_trained = cfg.max_trained_loops if cfg.max_trained_loops > 0 else cfg.default_num_loops
 
