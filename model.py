@@ -14,7 +14,7 @@ from contextlib import nullcontext
 from dataclasses import dataclass
 import inspect
 import math
-from typing import Any, Optional
+from typing import Any, Optional, Sequence
 import warnings
 
 import torch
@@ -28,17 +28,22 @@ from fused_ops import (
     build_eot_tap_bitmask,
     fused_add_rms_norm,
     fused_attn_out_gate_transpose,
+    fused_conformal_g2_blend,
+    fused_conformal_g2_rot,
     fused_deltaloop_channel_gate,
     fused_eot_dw_conv1d,
     fused_eot_dw_conv1d_decode,
+    fused_norm_canon_k4,
     fused_olt_add_rms_norm,
     fused_post_norm_add_rms_norm,
     fused_post_norm_olt_add_rms_norm,
     fused_post_norm_olt_add_rot,
     fused_powlu_m3,
+    fused_powlu_mlp,
     fused_qkv_qk_norm_rope,
     fused_swiglu,
 )
+from triton_attn import triton_gqa_gated_attn
 from losses import (
     chunked_linear_cross_entropy,
     chunked_quad_rbf_cross_entropy,
@@ -624,7 +629,13 @@ class ConformalG2StepConditioner(nn.Module):
       - Lightweight G=2 scalar prelude anchor blend (2 params).
     """
 
-    def __init__(self, dim: int, n_core_layers: int, decay_floor: float = 0.0) -> None:
+    def __init__(
+        self,
+        dim: int,
+        n_core_layers: int,
+        decay_floor: float = 0.0,
+        use_fused_ops: bool = False,
+    ) -> None:
         super().__init__()
         if dim % 2 != 0:
             raise ValueError(f"ConformalG2StepConditioner requires even dim, got {dim}")
@@ -632,6 +643,7 @@ class ConformalG2StepConditioner(nn.Module):
         self.half_dim = self.dim // 2
         self.n_core_layers = int(n_core_layers)
         self.decay_floor = float(decay_floor)
+        self.use_fused_ops = bool(use_fused_ops)
 
         # Group-tied scales: (n_core_layers, 2) for attn and ffn (zero-init -> identity 1.0)
         self.attn_delta = nn.Parameter(torch.zeros(n_core_layers, 2))
@@ -698,14 +710,18 @@ class ConformalG2StepConditioner(nn.Module):
         dec: torch.Tensor,
         sig_prelude: torch.Tensor,
         loop_idx: int,
+        residual: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
         if loop_idx == 0:
-            return h
+            return h if residual is None else (h + residual)
         g = sig_prelude * dec  # (2,)
+        if self.use_fused_ops:
+            return fused_conformal_g2_blend(h, h_prelude, g, residual=residual)
+        h_cur = h if residual is None else (h + residual)
         g_vec = torch.cat(
             [g[0:1].expand(self.half_dim), g[1:2].expand(self.half_dim)], dim=0
-        ).to(dtype=h.dtype)
-        return _lerp_fp32(h, h_prelude, g_vec)
+        ).to(dtype=h_cur.dtype)
+        return _lerp_fp32(h_cur, h_prelude, g_vec)
 
     def get_exit_rot_cos_sin(self, dec: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
         theta = (self.rot_omega * dec).to(dtype=torch.float32)
@@ -729,6 +745,8 @@ class ConformalG2StepConditioner(nn.Module):
     def apply_exit_rotation(self, h: torch.Tensor, loop_idx: int) -> torch.Tensor:
         """Apply strictly orthogonal planar Givens rotation Q(r) at loop exit."""
         c, s = self.get_exit_rot_cos_sin(self._decay(loop_idx))
+        if self.use_fused_ops:
+            return fused_conformal_g2_rot(h, c, s)
         hf = h.float()
         x0 = hf[..., 0::2]
         x1 = hf[..., 1::2]
@@ -1130,8 +1148,9 @@ def _engram_table_forward_with_cache(
     table: nn.Module,
     input_ids: torch.Tensor,
     cache: Optional[LoopedKVCache] = None,
-    eot_token_id: Optional[int] = None,
+    eot_token_id: Optional[int | Sequence[int]] = None,
     valid_mask: Optional[torch.Tensor] = None,
+    eot_token_ids: Optional[Sequence[int]] = None,
 ) -> torch.Tensor:
     """Run EngramTable (v1, v2, or v4) with optional 2-token canonical history ring buffer."""
     if cache is not None and bool(getattr(table, "_freq_mask_active", False)):
@@ -1139,11 +1158,27 @@ def _engram_table_forward_with_cache(
             "Engram frequency masking cannot be active during KV-cached decoding; "
             "call engram_table.set_freq_mask_active(False) before inference."
         )
+    if eot_token_ids is not None:
+        resolved_eot: tuple[int, ...] = tuple(int(x) for x in eot_token_ids)
+    elif eot_token_id is not None:
+        if isinstance(eot_token_id, (tuple, list, set)):
+            resolved_eot = tuple(int(x) for x in eot_token_id)
+        else:
+            resolved_eot = (int(eot_token_id),)
+    else:
+        t_eots = getattr(table, "eot_token_ids", None)
+        if t_eots:
+            resolved_eot = tuple(int(x) for x in t_eots)
+        elif getattr(table, "eot_token_id", None) is not None:
+            resolved_eot = (int(table.eot_token_id),)
+        else:
+            resolved_eot = ()
+
     if isinstance(table, EngramTableV4):
         prev_c = cache.engram_canon_history if cache is not None else None
         out = table(
             input_ids,
-            eot_token_id=eot_token_id,
+            eot_token_ids=resolved_eot if resolved_eot else None,
             prev_canon=prev_c,
             valid_mask=valid_mask,
         )
@@ -1160,9 +1195,8 @@ def _engram_table_forward_with_cache(
                 hist = F.pad(prev_c, (2 - prev_c.shape[1], 0), value=0)
             else:
                 hist = prev_c[:, -2:]
-            eot_id = table.eot_token_id if eot_token_id is None else int(eot_token_id)
-            if eot_id is not None:
-                is_eot = input_ids.eq(eot_id)
+            is_eot = build_eot_mask(input_ids, resolved_eot)
+            if is_eot is not None:
                 if vm_v4 is not None:
                     is_eot = is_eot & vm_v4
                 c_saved = c_cur.masked_fill(is_eot, 0)
@@ -1175,7 +1209,7 @@ def _engram_table_forward_with_cache(
         return out
 
     if cache is None and valid_mask is None and type(table) is EngramTable:
-        return table(input_ids, eot_token_id=eot_token_id)
+        return table(input_ids, eot_token_ids=resolved_eot if resolved_eot else None)
 
     c0 = table._canonicalize(input_ids)  # (B, T), int64
     vm: Optional[torch.Tensor] = None
@@ -1183,7 +1217,7 @@ def _engram_table_forward_with_cache(
         vm = valid_mask.to(device=c0.device, dtype=torch.bool)
         c0 = c0.masked_fill(~vm, 0)
     B, T = c0.shape
-    eot_id = table.eot_token_id if eot_token_id is None else int(eot_token_id)
+    is_eot_all = build_eot_mask(input_ids, resolved_eot)
     if cache is not None:
         hist = cache.engram_canon_history
         if hist is None:
@@ -1192,17 +1226,12 @@ def _engram_table_forward_with_cache(
         c2 = c_ext[:, 0:T]
         c1 = c_ext[:, 1 : T + 1]
         c0_cur = c_ext[:, 2 : T + 2]
-        if eot_id is not None:
-            is_eot = input_ids.eq(eot_id)
-            if vm is not None:
-                is_eot = is_eot & vm
+        if is_eot_all is not None:
+            is_eot = is_eot_all & vm if vm is not None else is_eot_all
             eot_m1 = F.pad(is_eot[:, :-1], (1, 0), value=False)[:, :T]
             eot_m2 = F.pad(is_eot[:, :-2], (2, 0), value=False)[:, :T]
             c1 = c1.masked_fill(eot_m1, 0)
             c2 = c2.masked_fill(eot_m1 | eot_m2, 0)
-            # Zero out EOT positions in saved history so next chunk doesn't bleed across EOT.
-            # When the chunk tail is EOT, also zero the preceding history slot so c2 does
-            # not bleed across EOT into position 0 of the next cached chunk.
             c_saved = c0.masked_fill(is_eot, 0)
             new_hist = torch.cat((hist, c_saved), dim=1)[:, -2:]
             if T > 0:
@@ -1214,10 +1243,8 @@ def _engram_table_forward_with_cache(
         c0_cur = c0
         c1 = F.pad(c0[:, :-1], (1, 0), value=0)[:, :T]
         c2 = F.pad(c0[:, :-2], (2, 0), value=0)[:, :T]
-        if eot_id is not None:
-            is_eot = input_ids.eq(eot_id)
-            if vm is not None:
-                is_eot = is_eot & vm
+        if is_eot_all is not None:
+            is_eot = is_eot_all & vm if vm is not None else is_eot_all
             eot_m1 = F.pad(is_eot[:, :-1], (1, 0), value=False)[:, :T]
             eot_m2 = F.pad(is_eot[:, :-2], (2, 0), value=False)[:, :T]
             c1 = c1.masked_fill(eot_m1, 0)
@@ -1752,6 +1779,77 @@ def apply_rope(
 _FAILED_SDPA_BACKENDS: set[tuple[str, int, torch.dtype, int, bool, bool]] = set()
 
 
+def build_eot_mask(
+    input_ids: torch.Tensor,
+    eot_token_ids: Optional[int | Sequence[int]],
+) -> Optional[torch.Tensor]:
+    """Build `[B, T]` boolean EOT mask matching a single ID or multi-token set (e.g. `{248044, 248046}`)."""
+    if eot_token_ids is None:
+        return None
+    if isinstance(eot_token_ids, int):
+        return input_ids.eq(int(eot_token_ids))
+    ids = tuple(int(x) for x in eot_token_ids)
+    if not ids:
+        return None
+    mask = input_ids.eq(ids[0])
+    for tid in ids[1:]:
+        mask = mask | input_ids.eq(tid)
+    return mask
+
+
+def build_eot_doc_ids(eot_mask: torch.Tensor) -> torch.Tensor:
+    """Assign monotonically increasing document IDs `[B, T]` starting a new doc after each EOT token."""
+    B, T = eot_mask.shape
+    if T == 0:
+        return torch.empty((B, 0), dtype=torch.int64, device=eot_mask.device)
+    shifted = F.pad(eot_mask[:, :-1].to(dtype=torch.int64), (1, 0), value=0)
+    return shifted.cumsum(dim=-1)
+
+
+def build_eot_doc_attn_mask(
+    doc_ids: torch.Tensor,
+    valid_mask: Optional[torch.Tensor] = None,
+) -> torch.Tensor:
+    """Build NaN-safe causal + same-document boolean mask `(B, 1, T, T)` for SDPA."""
+    B, T = doc_ids.shape
+    device = doc_ids.device
+    pos = torch.arange(T, device=device)
+    causal = (pos[:, None] >= pos[None, :])[None, :, :]  # (1, T, T)
+    same_doc = doc_ids[:, :, None].eq(doc_ids[:, None, :])  # (B, T, T)
+    allowed = causal & same_doc
+    if valid_mask is not None:
+        vm = valid_mask.to(device=device, dtype=torch.bool)
+        allowed = allowed & vm[:, None, :]
+        has_any = allowed.any(dim=-1, keepdim=True)
+        diag = (pos[:, None] == pos[None, :])[None, :, :]
+        allowed = torch.where(has_any, allowed, diag)
+    return allowed.unsqueeze(1)
+
+
+def build_eot_flex_block_mask(
+    doc_ids: torch.Tensor,
+    *,
+    block_size: int = 128,
+) -> Any:
+    """Build a FlexAttention `BlockMask` enforcing strict causal + same-doc masking."""
+    from torch.nn.attention.flex_attention import create_block_mask
+
+    B, T = doc_ids.shape
+
+    def _doc_causal_mod(b, _h, q_idx, kv_idx):
+        return (q_idx >= kv_idx) & (doc_ids[b, q_idx] == doc_ids[b, kv_idx])
+
+    return create_block_mask(
+        _doc_causal_mod,
+        B=B,
+        H=None,
+        Q_LEN=T,
+        KV_LEN=T,
+        device=doc_ids.device,
+        BLOCK_SIZE=int(block_size),
+    )
+
+
 def _run_sdpa(
     q: torch.Tensor,
     k: torch.Tensor,
@@ -1760,7 +1858,13 @@ def _run_sdpa(
     sdpa_backend: str = "auto",
     is_causal: bool = True,
     attn_mask: Optional[torch.Tensor] = None,
+    block_mask: Any = None,
 ) -> torch.Tensor:
+    if block_mask is not None:
+        from torch.nn.attention.flex_attention import flex_attention
+
+        return flex_attention(q, k, v, block_mask=block_mask, enable_gqa=enable_gqa)
+
     effective_is_causal = False if attn_mask is not None else bool(is_causal)
     sdpa_kwargs: dict[str, Any] = {
         "enable_gqa": enable_gqa,
@@ -1839,6 +1943,9 @@ class GQAAttention(nn.Module):
         self.q_dim = self.n_heads * self.head_dim
         self.kv_dim = self.n_kv_heads * self.head_dim
         self.sdpa_backend = getattr(cfg, "sdpa_backend", "auto")
+        self.use_triton_attn = bool(getattr(cfg, "use_triton_attn", False)) or (
+            self.sdpa_backend == "triton"
+        )
         self.use_fused_ops = bool(getattr(cfg, "use_fused_ops", True))
         self.per_head_qk_norm = bool(getattr(cfg, "per_head_qk_norm", False))
         self.use_gated_attn = bool(getattr(cfg, "use_gated_attn", False))
@@ -1966,6 +2073,7 @@ class GQAAttention(nn.Module):
         v_res_lambda: Optional[torch.Tensor] = None,
         return_v: bool = False,
         attn_mask: Optional[torch.Tensor] = None,
+        block_mask: Any = None,
     ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
         B, T, _ = x.shape
         qkv = self.qkv_proj(x)
@@ -2041,26 +2149,45 @@ class GQAAttention(nn.Module):
             sdpa_mask = q_pos >= k_pos
             is_causal = False
 
-        out = _run_sdpa(
-            q,
-            k,
-            v,
-            enable_gqa=(self.n_rep > 1),
-            sdpa_backend=self.sdpa_backend,
-            is_causal=is_causal,
-            attn_mask=sdpa_mask,
-        )
-        if gate_logits is not None:
-            if self.use_fused_ops:
-                # Single-pass bias add + sigmoid + output gate + BHTD->BT(HD) transpose.
-                out = fused_attn_out_gate_transpose(out, gate_logits, self.attn_gate_bias)
-            else:
-                if self.attn_gate_bias is not None:
-                    gate_logits = gate_logits + self.attn_gate_bias.to(dtype=gate_logits.dtype)
-                gate = torch.sigmoid(gate_logits).view(B, T, self.n_heads, 1)
-                out = (out.transpose(1, 2) * gate).contiguous().view(B, T, self.q_dim)
+        if (
+            self.use_triton_attn
+            and sdpa_mask is None
+            and block_mask is None
+            and is_causal
+            and kv_cache is None
+        ):
+            # B3: GQA-native split-dQ + fused-dKdV with division-free fused output gate + transpose.
+            out = triton_gqa_gated_attn(
+                q,
+                k,
+                v,
+                gate_logits,
+                self.attn_gate_bias,
+                is_causal=True,
+                return_bt_hd=True,
+            )
         else:
-            out = out.transpose(1, 2).contiguous().view(B, T, self.q_dim)
+            out = _run_sdpa(
+                q,
+                k,
+                v,
+                enable_gqa=(self.n_rep > 1),
+                sdpa_backend=self.sdpa_backend,
+                is_causal=is_causal,
+                attn_mask=sdpa_mask,
+                block_mask=block_mask,
+            )
+            if gate_logits is not None:
+                if self.use_fused_ops:
+                    # Single-pass bias add + sigmoid + output gate + BHTD->BT(HD) transpose.
+                    out = fused_attn_out_gate_transpose(out, gate_logits, self.attn_gate_bias)
+                else:
+                    if self.attn_gate_bias is not None:
+                        gate_logits = gate_logits + self.attn_gate_bias.to(dtype=gate_logits.dtype)
+                    gate = torch.sigmoid(gate_logits).view(B, T, self.n_heads, 1)
+                    out = (out.transpose(1, 2) * gate).contiguous().view(B, T, self.q_dim)
+            else:
+                out = out.transpose(1, 2).contiguous().view(B, T, self.q_dim)
         proj = self.o_proj(out)
         if return_v:
             assert v_raw_out is not None
@@ -2077,12 +2204,14 @@ class SwiGLU(nn.Module):
         d_ff: int,
         use_fused_ops: bool = True,
         use_powlu: bool = False,
+        use_triton_powlu_gemm: bool = False,
     ) -> None:
         super().__init__()
         self.dim = dim
         self.d_ff = d_ff
         self.use_fused_ops = bool(use_fused_ops)
         self.use_powlu = bool(use_powlu)
+        self.use_triton_powlu_gemm = bool(use_triton_powlu_gemm)
         self.gate_up_proj = nn.Linear(dim, 2 * d_ff, bias=False)
         self.down_proj = nn.Linear(d_ff, dim, bias=False)
 
@@ -2118,13 +2247,28 @@ class SwiGLU(nn.Module):
         gate, up = gate_up.chunk(2, dim=-1)
         return F.silu(gate) * up
 
+    def _act_and_down(self, gate_up: torch.Tensor) -> torch.Tensor:
+        return self.down_proj(self._act(gate_up))
+
     def forward(self, x: torch.Tensor, *, checkpoint_act: bool = False) -> torch.Tensor:
+        if (
+            self.use_powlu
+            and self.use_triton_powlu_gemm
+            and not (checkpoint_act and self.training)
+            and type(self.gate_up_proj) is nn.Linear
+            and type(self.down_proj) is nn.Linear
+            and self.gate_up_proj.bias is None
+            and self.down_proj.bias is None
+        ):
+            return fused_powlu_mlp(x, self.gate_up_proj.weight, self.down_proj.weight)
         gate_up = self.gate_up_proj(x)
         if checkpoint_act and self.training:
-            act = checkpoint(self._act, gate_up, use_reentrant=False, preserve_rng_state=False)
-        else:
-            act = self._act(gate_up)
-        return self.down_proj(act)
+            # P0-3 fix: wrap down_proj(self._act(gate_up)) together so saved_tensors_hooks
+            # actually drops `act` (previously down_proj outside checkpoint saved `act` anyway!).
+            return checkpoint(
+                self._act_and_down, gate_up, use_reentrant=False, preserve_rng_state=False
+            )
+        return self.down_proj(self._act(gate_up))
 
 
 class TransformerBlock(nn.Module):
@@ -2144,6 +2288,7 @@ class TransformerBlock(nn.Module):
             cfg.d_ff,
             use_fused_ops=self.use_fused_ops,
             use_powlu=bool(getattr(cfg, "use_powlu", False)),
+            use_triton_powlu_gemm=bool(getattr(cfg, "use_triton_powlu_gemm", False)),
         )
         # DeltaLoop (arXiv:2612.22671) MUST delete core post_attn_norm so Peri-LN does not
         # re-normalize away DeltaLoop's channel gate g^(r) and Loop-muP scale s_l.
@@ -2226,6 +2371,7 @@ class TransformerBlock(nn.Module):
         incoming_post_norm_weight: Optional[torch.Tensor] = None,
         incoming_post_norm_eps: float = 1e-6,
         defer_post_ffn_norm: bool = False,
+        block_mask: Any = None,
     ) -> tuple[torch.Tensor, torch.Tensor] | tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         """Run block fusing pending `(hidden, residual)` into `attn_norm` and `attn_out` into `ffn_norm`.
 
@@ -2233,72 +2379,100 @@ class TransformerBlock(nn.Module):
         trailing residual-add directly into its RMSNorm without an intermediate HBM round-trip.
         When `incoming_olt=True` and/or `incoming_post_norm_weight is not None`, fuses the
         preceding block's `post_ffn_norm` (with exact `rms(d)` reduction) and OLT tangential
-        projection into `attn_norm` in a single pass.
+        projection into `attn_norm` in a single pass. When Canon K=4 is active with an EOT
+        bitmask (and no KV cache or padding mask), fuses norm + Canon K=4 in one mega-kernel.
         """
-        if residual is None:
-            if incoming_post_norm_weight is not None:
-                hf = hidden.float()
-                rstd_d = torch.rsqrt(hf.pow(2).mean(dim=-1, keepdim=True) + float(incoming_post_norm_eps))
-                hidden = (hf * rstd_d * incoming_post_norm_weight.float()).to(dtype=hidden.dtype)
-            attn_in = self.attn_norm(hidden, scale=attn_scale)
-            res = hidden
-        elif self.use_fused_ops:
+        fuse_norm_canon_a = (
+            self.use_fused_ops
+            and self.canon_a is not None
+            and self.canon_a.use_fused_ops
+            and self.canon_a.kernel_size == 4
+            and eot_bitmask is not None
+            and kv_cache is None
+            and valid_mask is None
+        )
+        if fuse_norm_canon_a:
+            assert self.canon_a is not None
             eff_attn_w = self.attn_norm.effective_weight(attn_scale)
-            if incoming_post_norm_weight is not None:
-                if incoming_olt:
-                    attn_in, res = fused_post_norm_olt_add_rms_norm(
+            attn_in, res = fused_norm_canon_k4(
+                hidden,
+                residual,
+                eff_attn_w,
+                self.canon_a.dw_conv.weight.squeeze(1),
+                self.canon_a.dw_conv.bias,
+                eot_bitmask,
+                post_weight=incoming_post_norm_weight,
+                post_eps=incoming_post_norm_eps,
+                olt_eps=1e-6,
+                norm_eps=self.attn_norm.eps,
+                use_olt=bool(incoming_olt and residual is not None),
+                add_residual=True,
+            )
+        else:
+            if residual is None:
+                if incoming_post_norm_weight is not None:
+                    hf = hidden.float()
+                    rstd_d = torch.rsqrt(hf.pow(2).mean(dim=-1, keepdim=True) + float(incoming_post_norm_eps))
+                    hidden = (hf * rstd_d * incoming_post_norm_weight.float()).to(dtype=hidden.dtype)
+                attn_in = self.attn_norm(hidden, scale=attn_scale)
+                res = hidden
+            elif self.use_fused_ops:
+                eff_attn_w = self.attn_norm.effective_weight(attn_scale)
+                if incoming_post_norm_weight is not None:
+                    if incoming_olt:
+                        attn_in, res = fused_post_norm_olt_add_rms_norm(
+                            hidden,
+                            residual,
+                            incoming_post_norm_weight,
+                            eff_attn_w,
+                            post_eps=incoming_post_norm_eps,
+                            olt_eps=1e-6,
+                            norm_eps=self.attn_norm.eps,
+                        )
+                    else:
+                        attn_in, res = fused_post_norm_add_rms_norm(
+                            hidden,
+                            residual,
+                            incoming_post_norm_weight,
+                            eff_attn_w,
+                            post_eps=incoming_post_norm_eps,
+                            norm_eps=self.attn_norm.eps,
+                        )
+                elif incoming_olt:
+                    attn_in, res = fused_olt_add_rms_norm(
                         hidden,
                         residual,
-                        incoming_post_norm_weight,
                         eff_attn_w,
-                        post_eps=incoming_post_norm_eps,
                         olt_eps=1e-6,
                         norm_eps=self.attn_norm.eps,
                     )
                 else:
-                    attn_in, res = fused_post_norm_add_rms_norm(
+                    attn_in, res = fused_add_rms_norm(
                         hidden,
                         residual,
-                        incoming_post_norm_weight,
                         eff_attn_w,
-                        post_eps=incoming_post_norm_eps,
-                        norm_eps=self.attn_norm.eps,
+                        self.attn_norm.eps,
                     )
-            elif incoming_olt:
-                attn_in, res = fused_olt_add_rms_norm(
-                    hidden,
-                    residual,
-                    eff_attn_w,
-                    olt_eps=1e-6,
-                    norm_eps=self.attn_norm.eps,
-                )
             else:
-                attn_in, res = fused_add_rms_norm(
-                    hidden,
-                    residual,
-                    eff_attn_w,
-                    self.attn_norm.eps,
-                )
-        else:
-            if incoming_post_norm_weight is not None:
-                hf = hidden.float()
-                rstd_d = torch.rsqrt(hf.pow(2).mean(dim=-1, keepdim=True) + float(incoming_post_norm_eps))
-                hidden = (hf * rstd_d * incoming_post_norm_weight.float()).to(dtype=hidden.dtype)
-            if incoming_olt:
-                hidden = olt_tangential_project(hidden, residual)
-            res = hidden + residual
-            attn_in = self.attn_norm(res, scale=attn_scale)
+                if incoming_post_norm_weight is not None:
+                    hf = hidden.float()
+                    rstd_d = torch.rsqrt(hf.pow(2).mean(dim=-1, keepdim=True) + float(incoming_post_norm_eps))
+                    hidden = (hf * rstd_d * incoming_post_norm_weight.float()).to(dtype=hidden.dtype)
+                if incoming_olt:
+                    hidden = olt_tangential_project(hidden, residual)
+                res = hidden + residual
+                attn_in = self.attn_norm(res, scale=attn_scale)
 
-        if self.canon_a is not None:
-            canon_a_key = (cache_key + ("canon_a",)) if cache_key is not None else None
-            attn_in = self.canon_a(
-                attn_in,
-                cache=kv_cache,
-                cache_key=canon_a_key,
-                eot_mask=eot_mask,
-                valid_mask=valid_mask,
-                bitmask=eot_bitmask,
-            )
+            if self.canon_a is not None:
+                canon_a_key = (cache_key + ("canon_a",)) if cache_key is not None else None
+                attn_in = self.canon_a(
+                    attn_in,
+                    cache=kv_cache,
+                    cache_key=canon_a_key,
+                    eot_mask=eot_mask,
+                    valid_mask=valid_mask,
+                    bitmask=eot_bitmask,
+                )
 
         attn_res = self.attn(
             attn_in,
@@ -2310,6 +2484,7 @@ class TransformerBlock(nn.Module):
             v_res_lambda=v_res_lambda,
             return_v=return_v,
             attn_mask=attn_mask,
+            block_mask=block_mask,
         )
         if return_v:
             attn_out, v_out = attn_res
@@ -2335,31 +2510,55 @@ class TransformerBlock(nn.Module):
                 attn_out = attn_out * g_ch * self.delta_loop_scale.clamp(0.0, 2.0).to(dtype=attn_out.dtype)
 
         if self.use_fused_ops:
-            if self.use_olt:
-                ffn_in, res = fused_olt_add_rms_norm(
+            fuse_norm_canon_c = (
+                self.canon_c is not None
+                and self.canon_c.use_fused_ops
+                and self.canon_c.kernel_size == 4
+                and eot_bitmask is not None
+                and kv_cache is None
+                and valid_mask is None
+            )
+            if fuse_norm_canon_c:
+                assert self.canon_c is not None
+                ffn_in, res = fused_norm_canon_k4(
                     attn_out,
                     res,
                     self.ffn_norm.effective_weight(ffn_scale),
+                    self.canon_c.dw_conv.weight.squeeze(1),
+                    self.canon_c.dw_conv.bias,
+                    eot_bitmask,
+                    post_weight=None,
                     olt_eps=1e-6,
                     norm_eps=self.ffn_norm.eps,
+                    use_olt=bool(self.use_olt),
+                    add_residual=True,
                 )
             else:
-                ffn_in, res = fused_add_rms_norm(
-                    attn_out,
-                    res,
-                    self.ffn_norm.effective_weight(ffn_scale),
-                    self.ffn_norm.eps,
-                )
-            if self.canon_c is not None:
-                canon_c_key = (cache_key + ("canon_c",)) if cache_key is not None else None
-                ffn_in = self.canon_c(
-                    ffn_in,
-                    cache=kv_cache,
-                    cache_key=canon_c_key,
-                    eot_mask=eot_mask,
-                    valid_mask=valid_mask,
-                    bitmask=eot_bitmask,
-                )
+                if self.use_olt:
+                    ffn_in, res = fused_olt_add_rms_norm(
+                        attn_out,
+                        res,
+                        self.ffn_norm.effective_weight(ffn_scale),
+                        olt_eps=1e-6,
+                        norm_eps=self.ffn_norm.eps,
+                    )
+                else:
+                    ffn_in, res = fused_add_rms_norm(
+                        attn_out,
+                        res,
+                        self.ffn_norm.effective_weight(ffn_scale),
+                        self.ffn_norm.eps,
+                    )
+                if self.canon_c is not None:
+                    canon_c_key = (cache_key + ("canon_c",)) if cache_key is not None else None
+                    ffn_in = self.canon_c(
+                        ffn_in,
+                        cache=kv_cache,
+                        cache_key=canon_c_key,
+                        eot_mask=eot_mask,
+                        valid_mask=valid_mask,
+                        bitmask=eot_bitmask,
+                    )
             if checkpoint_mlp and self.training:
                 ffn_out = checkpoint(
                     self.ffn, ffn_in, use_reentrant=False, preserve_rng_state=False
@@ -2882,9 +3081,11 @@ class BaseFactorizedLM(nn.Module):
             and not torch.is_inference_mode_enabled()
             and not (torch.is_grad_enabled() and w.requires_grad)
         )
-        w_ptr = int(w.data_ptr())
-        w_ver = int(w._version)
         if use_cache:
+            # P0-7 fix: keep non-traceable data_ptr() / _version strictly inside `if use_cache:`
+            # so torch.compile folds `use_cache` to False with 0 Dynamo graph breaks.
+            w_ptr = int(w.data_ptr())
+            w_ver = int(w._version)
             cache = getattr(self, "_quad_w_h2_cache", None)
             if (
                 cache is not None
@@ -2897,10 +3098,11 @@ class BaseFactorizedLM(nn.Module):
                 and not cache[4].is_inference()
             ):
                 return cache[4]
-        w_h2 = quad_rbf_weight_h2(w, out_dtype)
-        if use_cache and not w_h2.is_inference():
-            self._quad_w_h2_cache = (w_ptr, w_ver, w.dtype, out_dtype, w_h2)
-        return w_h2
+            w_h2 = quad_rbf_weight_h2(w, out_dtype)
+            if not w_h2.is_inference():
+                self._quad_w_h2_cache = (w_ptr, w_ver, w.dtype, out_dtype, w_h2)
+            return w_h2
+        return quad_rbf_weight_h2(w, out_dtype)
 
     def _quad_w2_mean(self, out_dtype: torch.dtype) -> torch.Tensor:
         """Tiny [D] fp32 column-mean vector `mean_dim0(w^2)` for on-the-fly w2 in Triton CE.
@@ -3115,6 +3317,7 @@ class BaseFactorizedLM(nn.Module):
         incoming_post_norm_weight: Optional[torch.Tensor] = None,
         incoming_post_norm_eps: float = 1e-6,
         defer_post_ffn_norm: bool = False,
+        block_mask: Any = None,
     ) -> tuple[torch.Tensor, Optional[torch.Tensor]] | tuple[torch.Tensor, Optional[torch.Tensor], torch.Tensor]:
         mode = self.grad_checkpoint_mode
         if (
@@ -3152,6 +3355,7 @@ class BaseFactorizedLM(nn.Module):
                     incoming_post_norm_weight=in_post_w,
                     incoming_post_norm_eps=incoming_post_norm_eps,
                     defer_post_ffn_norm=defer_post_ffn_norm,
+                    block_mask=block_mask,
                 )
 
             return checkpoint(
@@ -3189,6 +3393,7 @@ class BaseFactorizedLM(nn.Module):
             incoming_post_norm_weight=incoming_post_norm_weight,
             incoming_post_norm_eps=incoming_post_norm_eps,
             defer_post_ffn_norm=defer_post_ffn_norm,
+            block_mask=block_mask,
         )
 
 
@@ -3224,6 +3429,18 @@ class PlainTransformer(BaseFactorizedLM):
         sdpa_attn_mask, cur_attn_mask, pos_ids, pos_max_hint, use_static_decode = (
             _prepare_cache_masks_and_positions(input_ids, attention_mask, position_ids, cache)
         )
+        flex_block_mask: Any = None
+        if bool(getattr(self.cfg, "use_eot_doc_mask", False)) and cache is None:
+            eot_ids_p = self.cfg.resolved_eot_token_ids()
+            eot_mask_p = build_eot_mask(input_ids, eot_ids_p)
+            if eot_mask_p is not None:
+                if cur_attn_mask is not None:
+                    eot_mask_p = eot_mask_p & cur_attn_mask
+                doc_ids_p = build_eot_doc_ids(eot_mask_p)
+                if input_ids.is_cuda and sdpa_attn_mask is None:
+                    flex_block_mask = build_eot_flex_block_mask(doc_ids_p, block_size=128)
+                else:
+                    sdpa_attn_mask = build_eot_doc_attn_mask(doc_ids_p, valid_mask=cur_attn_mask)
 
         h = self.embed_tokens(input_ids)
         rope_dtype = torch.float32 if bool(getattr(self.cfg, "use_fused_ops", True)) else h.dtype
@@ -3256,6 +3473,7 @@ class PlainTransformer(BaseFactorizedLM):
                     cache_key=ckey,
                     attn_mask=sdpa_attn_mask,
                     valid_mask=cur_attn_mask,
+                    block_mask=flex_block_mask,
                 )
 
             if cache is not None:
@@ -3351,6 +3569,7 @@ class LoopedTransformer(BaseFactorizedLM):
                 cfg.dim,
                 cfg.n_core_layers,
                 decay_floor=float(getattr(cfg, "conformal_decay_floor", 0.0)),
+                use_fused_ops=bool(getattr(cfg, "use_fused_conformal_g2", False)),
             )
             self.loop_step_emb = None
             self.loop_attn_scales = None
@@ -3384,6 +3603,9 @@ class LoopedTransformer(BaseFactorizedLM):
         self.use_engram = cfg.use_engram
         self.engram_version = int(getattr(cfg, "engram_version", 2))
         if self.use_engram:
+            resolved_eot_ids = cfg.resolved_eot_token_ids()
+            ple_save_gate = bool(getattr(cfg, "ple_save_gate", False))
+            ple_save_gate_fp16 = bool(getattr(cfg, "ple_save_gate_fp16", False))
             if self.engram_version == 4:
                 self.engram_table: Optional[nn.Module] = EngramTableV4(
                     vocab_size=cfg.vocab_size,
@@ -3395,6 +3617,7 @@ class LoopedTransformer(BaseFactorizedLM):
                     canon_table=canon_table,
                     init_std=cfg.init_std,
                     eot_token_id=getattr(cfg, "eot_token_id", None),
+                    eot_token_ids=resolved_eot_ids if resolved_eot_ids else None,
                     use_count_sketch=bool(getattr(cfg, "engram_count_sketch", True)),
                     freq_mask_tau=int(getattr(cfg, "engram_freq_mask_tau", 8)),
                     use_fused_ops=bool(getattr(cfg, "use_fused_ops", True)),
@@ -3407,6 +3630,8 @@ class LoopedTransformer(BaseFactorizedLM):
                     init_std=cfg.init_std,
                     loop_depth_decay=0.0,
                     use_fused_ops=getattr(cfg, "use_fused_ops", True),
+                    save_gate=ple_save_gate,
+                    save_gate_fp16=ple_save_gate_fp16,
                 )
                 if cfg.engram_in_core:
                     self.engram_core_gate: Optional[nn.Module] = EngramPLESite(
@@ -3416,6 +3641,8 @@ class LoopedTransformer(BaseFactorizedLM):
                         init_std=cfg.init_std,
                         loop_depth_decay=decay,
                         use_fused_ops=getattr(cfg, "use_fused_ops", True),
+                        save_gate=ple_save_gate,
+                        save_gate_fp16=ple_save_gate_fp16,
                     )
                 else:
                     self.engram_core_gate = None
@@ -3428,6 +3655,8 @@ class LoopedTransformer(BaseFactorizedLM):
                     init_std=cfg.init_std,
                     loop_depth_decay=pre_coda_decay,
                     use_fused_ops=getattr(cfg, "use_fused_ops", True),
+                    save_gate=ple_save_gate,
+                    save_gate_fp16=ple_save_gate_fp16,
                 )
             else:
                 self.engram_pre_coda = None
@@ -3445,6 +3674,7 @@ class LoopedTransformer(BaseFactorizedLM):
                         canon_table=canon_table,
                         init_std=cfg.init_std,
                         eot_token_id=getattr(cfg, "eot_token_id", None),
+                        eot_token_ids=resolved_eot_ids if resolved_eot_ids else None,
                         use_count_sketch=bool(getattr(cfg, "engram_count_sketch", False)),
                         engram_1gram=bool(getattr(cfg, "engram_1gram", False)),
                         engram_splitmix64=bool(getattr(cfg, "engram_splitmix64", False)),
@@ -3459,6 +3689,7 @@ class LoopedTransformer(BaseFactorizedLM):
                         canon_table=canon_table,
                         init_std=cfg.init_std,
                         eot_token_id=getattr(cfg, "eot_token_id", None),
+                        eot_token_ids=resolved_eot_ids if resolved_eot_ids else None,
                         use_count_sketch=bool(getattr(cfg, "engram_count_sketch", False)),
                     )
 
@@ -3553,6 +3784,7 @@ class LoopedTransformer(BaseFactorizedLM):
         valid_mask: Optional[torch.Tensor] = None,
         eot_bitmask: Optional[torch.Tensor] = None,
         defer_last_post_norm: bool = False,
+        block_mask: Any = None,
     ) -> tuple[torch.Tensor, Optional[torch.Tensor]]:
         if (
             kv_cache is not None
@@ -3596,6 +3828,7 @@ class LoopedTransformer(BaseFactorizedLM):
                 incoming_post_norm_weight=pending_post_w,
                 incoming_post_norm_eps=pending_post_eps,
                 defer_post_ffn_norm=defer_post,
+                block_mask=block_mask,
             )
             if defer_post:
                 assert layer.post_ffn_norm is not None
@@ -3713,8 +3946,8 @@ class LoopedTransformer(BaseFactorizedLM):
         coda_free_inter = bool(getattr(self.cfg, "coda_free_intermediate_exits", False))
         use_v_res = self.v_res_lambdas is not None
         nope_set = set(getattr(self.cfg, "nope_layer_indices", ()))
-        eot_id = getattr(self.cfg, "eot_token_id", None)
-        eot_mask = input_ids.eq(int(eot_id)) if eot_id is not None else None
+        eot_ids = self.cfg.resolved_eot_token_ids()
+        eot_mask = build_eot_mask(input_ids, eot_ids)
         if eot_mask is not None and cur_attn_mask is not None:
             eot_mask = eot_mask & cur_attn_mask
         # Hoist EOT tap bitmask once per forward and thread it down into Canon-A/C convs.
@@ -3724,6 +3957,15 @@ class LoopedTransformer(BaseFactorizedLM):
             if (use_fused and use_canon_ac and eot_mask is not None and cache is None)
             else None
         )
+        # P0-5: Opt-in EOT block-diagonal document attention mask (FlexAttention on CUDA,
+        # exact boolean SDPA mask on CPU or when combined with padding masks).
+        flex_block_mask: Any = None
+        if bool(getattr(self.cfg, "use_eot_doc_mask", False)) and eot_mask is not None and cache is None:
+            doc_ids = build_eot_doc_ids(eot_mask)
+            if input_ids.is_cuda and sdpa_attn_mask is None:
+                flex_block_mask = build_eot_flex_block_mask(doc_ids, block_size=128)
+            else:
+                sdpa_attn_mask = build_eot_doc_attn_mask(doc_ids, valid_mask=cur_attn_mask)
 
         h = self.embed_tokens(input_ids)
         rope_dtype = torch.float32 if use_fused else h.dtype
@@ -3742,7 +3984,7 @@ class LoopedTransformer(BaseFactorizedLM):
                 self.engram_table,
                 input_ids,
                 cache=cache,
-                eot_token_id=eot_id,
+                eot_token_ids=eot_ids if eot_ids else None,
                 valid_mask=cur_attn_mask,
             ).to(dtype=h.dtype)
         else:
@@ -3786,6 +4028,7 @@ class LoopedTransformer(BaseFactorizedLM):
                 incoming_post_norm_weight=pre_post_w,
                 incoming_post_norm_eps=pre_post_eps,
                 defer_post_ffn_norm=can_defer_post,
+                block_mask=flex_block_mask,
             )
             if capture_v0:
                 h, residual, v_0 = out_pre
@@ -3982,9 +4225,8 @@ class LoopedTransformer(BaseFactorizedLM):
                 r_attn_scales, r_ffn_scales = self.step_cond.get_scales_from_dec(
                     r_g2_dec, g2_half_tanh_attn, g2_half_tanh_ffn, h.dtype
                 )
-                h_cur = h if residual is None else (h + residual)
                 h = self.step_cond.blend_prelude_from_dec(
-                    h_cur, h_prelude, r_g2_dec, g2_sig_prelude, r
+                    h, h_prelude, r_g2_dec, g2_sig_prelude, r, residual=residual
                 )
                 residual = None
             elif self.step_cond is not None:
@@ -4102,6 +4344,7 @@ class LoopedTransformer(BaseFactorizedLM):
                         incoming_post_norm_weight=pending_post_w,
                         incoming_post_norm_eps=pending_post_eps,
                         defer_post_ffn_norm=defer_post,
+                        block_mask=flex_block_mask,
                     )
                     if defer_post:
                         assert layer.post_ffn_norm is not None
@@ -4347,6 +4590,7 @@ class LoopedTransformer(BaseFactorizedLM):
                         attn_mask=sdpa_attn_mask,
                         valid_mask=cur_attn_mask,
                         defer_last_post_norm=defer_coda_last_post,
+                        block_mask=flex_block_mask,
                     )
                     if defer_coda_last_post:
                         assert self.coda[-1].post_ffn_norm is not None
@@ -4513,7 +4757,10 @@ class LoopedTransformer(BaseFactorizedLM):
                     aux_residual_selected,
                     cos,
                     sin,
+                    attn_mask=sdpa_attn_mask,
+                    valid_mask=cur_attn_mask,
                     defer_last_post_norm=defer_coda_last_post,
+                    block_mask=flex_block_mask,
                 )
                 if defer_coda_last_post:
                     assert self.coda[-1].post_ffn_norm is not None
