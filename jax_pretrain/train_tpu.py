@@ -476,9 +476,12 @@ def _to_host_numpy(x: Any) -> Any:
         return np.asarray(jax.device_put(x, jax.devices()[0]))
 
 
-_STRUCTURAL_CONFIG_KEYS = (
+_STRUCTURAL_CONFIG_KEYS: tuple[str, ...] = (
+    "variant",
     "is_looped",
     "vocab_size",
+    "eot_token_id",
+    "tokenizer_name",
     "dim",
     "d_emb",
     "d_ff",
@@ -488,26 +491,47 @@ _STRUCTURAL_CONFIG_KEYS = (
     "n_coda_layers",
     "n_heads",
     "n_kv_heads",
-    "head_dim",
+    "max_loops",
+    "default_num_loops",
+    "max_trained_loops",
+    "r_min_sup",
     "rope_theta",
+    "norm_eps",
     "nope_layer_indices",
     "use_engram",
     "engram_version",
+    "engram_d_head",
     "engram_1gram",
     "engram_2gram_primes",
     "engram_3gram_primes",
+    "engram_conv_kernel",
     "engram_core_layer_idx",
     "engram_in_core",
+    "engram_splitmix64",
+    "engram_loop_gate_bias",
+    "engram_zero_init_conv",
+    "engram_count_sketch",
+    "engram_loop_depth_decay",
+    "engram_pre_coda_loop_decay",
+    "engram_freq_mask_tau",
+    "skip_prelude_gate_r0",
     "step_cond_type",
-    "use_quad_rbf_head",
+    "conformal_decay_floor",
+    "vocab_bias",
+    "use_canon_ac",
     "use_gated_attn",
     "use_value_residual",
-    "use_deltaloop",
-    "use_olt",
+    "use_peri_ln",
     "per_head_qk_norm",
-    "vocab_bias",
-    "ffn_activation",
+    "coda_free_intermediate_exits",
+    "use_powlu",
+    "use_olt",
+    "use_deltaloop",
+    "use_quad_rbf_head",
+    "loop_mup_r_ref",
 )
+
+_DEFAULT_STRUCTURAL_VALUES: dict[str, Any] = ModelConfig().to_dict()
 
 
 def _norm_cfg_val(val: Any) -> Any:
@@ -523,10 +547,12 @@ def _structural_config_mismatches(
 ) -> list[str]:
     mismatches: list[str] = []
     for key in _STRUCTURAL_CONFIG_KEYS:
-        if key not in saved_cfg or key not in cur_cfg:
+        in_saved = key in saved_cfg
+        in_cur = key in cur_cfg
+        if not in_saved and not in_cur:
             continue
-        sv = _norm_cfg_val(saved_cfg[key])
-        cv = _norm_cfg_val(cur_cfg[key])
+        sv = _norm_cfg_val(saved_cfg[key] if in_saved else _DEFAULT_STRUCTURAL_VALUES.get(key))
+        cv = _norm_cfg_val(cur_cfg[key] if in_cur else _DEFAULT_STRUCTURAL_VALUES.get(key))
         if sv != cv:
             mismatches.append(f"{key}: ckpt={sv!r} != current={cv!r}")
     return mismatches
@@ -825,6 +851,7 @@ def main(argv: Optional[list[str]] = None) -> int:
                     "--config-variant/--override-config; continuing with the current config",
                     flush=True,
                 )
+        ckpt.validate_param_shapes(params, expected_param_shapes)
         saved_opt_state = state.get("opt_state")
         if state.get("rng_key") is not None:
             rng_key = state["rng_key"]

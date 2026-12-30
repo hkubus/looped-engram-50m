@@ -2202,7 +2202,9 @@ def train_sft(
                     optimizer.step(found_inf=step_nonfinite)
                 raw_model = unwrap_model(model)
                 if getattr(raw_model, "quad_c_det", None) is not None:
-                    raw_model.project_quad_c_det_()
+                    raw_model.project_quad_c_det_(
+                        skip=None if scaler.is_enabled() else step_nonfinite
+                    )
             elif step_nonfinite is not None and not scaler.is_enabled():
                 if is_log_step and total_norm is not None:
                     loss_v, gn_v = torch.stack(
@@ -2245,7 +2247,9 @@ def train_sft(
                 # into the gradient-live open interval after every optimizer step.
                 raw_model = unwrap_model(model)
                 if getattr(raw_model, "quad_c_det", None) is not None:
-                    raw_model.project_quad_c_det_()
+                    raw_model.project_quad_c_det_(
+                        skip=None if scaler.is_enabled() else step_nonfinite
+                    )
 
             if pack_mode:
                 tokens_seen += tokens_per_step

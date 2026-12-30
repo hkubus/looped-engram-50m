@@ -4061,6 +4061,11 @@ def _ple_residual_backward(ctx, grad_out):
         if needs_da:
             with torch.amp.autocast(device_type=h2.device.type, enabled=False):
                 if needs_dh:
+                    w_mm = (
+                        gate_weight
+                        if gate_weight.dtype == h2.dtype
+                        else gate_weight.to(h2.dtype)
+                    )
                     dh = (da2 @ w_mm.float()).to(dtype=h_n.dtype).view(orig_shape)
                 if needs_dw:
                     dw = (da2.t() @ h2.float()).to(dtype=gate_weight.dtype)

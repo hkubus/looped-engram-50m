@@ -81,6 +81,34 @@ def align_param_scalar_shapes(
     return out
 
 
+def validate_param_shapes(
+    params: dict[str, Any],
+    reference_params: dict[str, Any],
+) -> None:
+    """Validate that loaded parameter keys and shapes match reference_params exactly."""
+    loaded_keys = set(params.keys())
+    ref_keys = set(reference_params.keys())
+    missing = sorted(ref_keys - loaded_keys)
+    extra = sorted(loaded_keys - ref_keys)
+    shape_mismatches: list[str] = []
+    for k in sorted(loaded_keys & ref_keys):
+        cur_shape = tuple(int(s) for s in getattr(params[k], "shape", ()))
+        ref_shape = tuple(int(s) for s in getattr(reference_params[k], "shape", ()))
+        if cur_shape != ref_shape:
+            shape_mismatches.append(f"{k}: ckpt={cur_shape} != expected={ref_shape}")
+    if missing or extra or shape_mismatches:
+        parts: list[str] = []
+        if missing:
+            parts.append(f"missing keys ({len(missing)}): {missing[:5]}")
+        if extra:
+            parts.append(f"unexpected keys ({len(extra)}): {extra[:5]}")
+        if shape_mismatches:
+            parts.append(f"shape mismatches ({len(shape_mismatches)}): {shape_mismatches[:5]}")
+        raise ValueError(
+            "Checkpoint parameters do not match expected model structure: " + "; ".join(parts)
+        )
+
+
 def align_pytree_scalar_shapes(tree: Any, reference_tree: Any) -> Any:
     """Squeeze legacy (1,) leaves back to () when matching leaves in reference_tree are ()."""
     import jax
@@ -1217,6 +1245,7 @@ def load_jax_checkpoint(
     load_opt_state: bool = True,
     device: Any = None,
     reference_params: Optional[dict[str, Any]] = None,
+    strict_reference: bool = False,
 ) -> dict[str, Any]:
     """Load a checkpoint written by ``save_jax_checkpoint`` (directory or .tar archive).
 
@@ -1237,12 +1266,16 @@ def load_jax_checkpoint(
             children = [c for c in root.iterdir()]
             if len(children) == 1 and children[0].is_dir():
                 root = children[0]
-            return _load_jax_checkpoint_dir(root, path, load_opt_state, device, reference_params)
+            return _load_jax_checkpoint_dir(
+                root, path, load_opt_state, device, reference_params, strict_reference
+            )
         finally:
             shutil.rmtree(tmp_dir, ignore_errors=True)
     if not path.is_dir():
         raise FileNotFoundError(f"JAX checkpoint not found or unsupported: {path}")
-    return _load_jax_checkpoint_dir(path, path, load_opt_state, device, reference_params)
+    return _load_jax_checkpoint_dir(
+        path, path, load_opt_state, device, reference_params, strict_reference
+    )
 
 
 def _load_jax_checkpoint_dir(
@@ -1251,6 +1284,7 @@ def _load_jax_checkpoint_dir(
     load_opt_state: bool,
     device: Any,
     reference_params: Optional[dict[str, Any]] = None,
+    strict_reference: bool = False,
 ) -> dict[str, Any]:
     import jax
     import jax.numpy as jnp
@@ -1263,6 +1297,8 @@ def _load_jax_checkpoint_dir(
     params_np = _load_params_file(root, meta)
     if reference_params is not None:
         params_np = align_param_scalar_shapes(params_np, reference_params)
+        if strict_reference:
+            validate_param_shapes(params_np, reference_params)
     if device is not None:
         params = {k: jax.device_put(jnp.asarray(v), device) for k, v in params_np.items()}
     else:

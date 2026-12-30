@@ -1343,3 +1343,150 @@ def test_chat_incremental_decoder_bounded_window_and_utf8_parity():
     assert full_out == (" hello world\U0001f600!" * 40)
     assert dec.emitted == full_out
     assert tok.max_decode_len <= chat.IncrementalDecoder._MAX_WINDOW_TOKENS
+
+
+def test_run_stage34_v3_resume_omits_ckpt_and_skips_completed_stages(tmp_path: Path):
+    """--resume must omit --ckpt when resuming an in-progress SFT stage and skip completed stages."""
+    work = tmp_path / "work"
+    data_dir = tmp_path / "data"
+    data_dir.mkdir(parents=True)
+    (data_dir / "stage3a.jsonl").write_text("{}\n", encoding="utf-8")
+    (data_dir / "stage3b.jsonl").write_text("{}\n", encoding="utf-8")
+    stage2_ckpt = tmp_path / "stage2.pt"
+    stage2_ckpt.write_bytes(b"STAGE2")
+
+    # Case 1: Stage 3a crashed mid-run (ckpt_latest.pt present, no ckpt_final.pt);
+    # Stage 3b crashed mid-run (ckpt_step_10.pt present, no ckpt_final.pt);
+    # GRPO already completed (ckpt_final.pt present).
+    for sub in ("sft_3a", "sft_3b", "grpo"):
+        (work / sub).mkdir(parents=True, exist_ok=True)
+    (work / "sft_3a" / "ckpt_latest.pt").write_bytes(b"S3A_LATEST")
+    (work / "sft_3b" / "ckpt_step_10.pt").write_bytes(b"S3B_STEP10")
+    (work / "grpo" / "ckpt_final.pt").write_bytes(b"GRPO_DONE")
+
+    calls_log = tmp_path / "calls.jsonl"
+    stub_py = tmp_path / "stub_py"
+    _make_stub_python(
+        stub_py,
+        f"""
+import json, sys
+from pathlib import Path
+sys.path.insert(0, {str(REPO_ROOT)!r})
+
+args = sys.argv[1:]
+if args and args[0] == "-":
+    code = sys.stdin.read()
+    sys.argv = args
+    exec(compile(code, "<stdin>", "exec"), {{"__name__": "__main__"}})
+    sys.exit(0)
+
+script = Path(args[0]).name if args else ""
+with open({str(calls_log)!r}, "a", encoding="utf-8") as f:
+    f.write(json.dumps({{"script": script, "args": args}}) + "\\n")
+
+def _flag(name, default=""):
+    if name in args:
+        i = args.index(name)
+        return args[i + 1] if i + 1 < len(args) else default
+    return default
+
+if script == "train_sft.py":
+    # Enforce the real train_sft.py conflict guard: --ckpt + --resume with existing ckpt must fail!
+    out_dir = Path(_flag("--out-dir"))
+    has_resume = (out_dir / "ckpt_latest.pt").exists() or any(out_dir.glob("ckpt_step_*.pt"))
+    if has_resume and "--resume" in args and "--ckpt" in args:
+        raise ValueError("--ckpt conflicts with --resume auto")
+    (out_dir / "ckpt_final.pt").write_bytes(b"SFT_FINAL")
+    sys.exit(0)
+
+if script == "eval_chat_smoke.py":
+    Path(_flag("--out")).write_text("ok\\n")
+    Path(_flag("--out-json")).write_text(json.dumps({{"ok": True}}))
+    sys.exit(0)
+
+if script == "eval_mc.py":
+    Path(_flag("--out-json")).write_text(json.dumps({{"mean_acc": 0.55, "mean_acc_norm": 0.55}}))
+    sys.exit(0)
+
+if script == "eval_reasoning.py":
+    Path(_flag("--output")).write_text(json.dumps({{
+        "runs": [{{"num_loops": 4, "tasks": [{{"task": "gsm8k", "acc": 0.4, "extract_rate": 0.9}}]}}]
+    }}))
+    sys.exit(0)
+
+if script == "merge_wise_ft.py":
+    sys.exit(3)
+
+if script == "train_grpo.py":
+    raise AssertionError("completed GRPO stage should have been skipped under --resume")
+
+raise SystemExit(f"unexpected stub invocation: {{args}}")
+""",
+    )
+
+    env = os.environ.copy()
+    env["PY"] = str(stub_py)
+    env["WISE_FT_ALPHAS"] = "0.5"
+    proc = subprocess.run(
+        [
+            "bash",
+            str(STAGE34_SCRIPT),
+            "--stage2-ckpt",
+            str(stage2_ckpt),
+            "--data-dir",
+            str(data_dir),
+            "--work-root",
+            str(work),
+            "--skip-prep",
+            "--resume",
+        ],
+        capture_output=True,
+        text=True,
+        cwd=str(REPO_ROOT),
+        env=env,
+    )
+    assert proc.returncode == 0, f"stdout:\n{proc.stdout}\nstderr:\n{proc.stderr}"
+    calls = [json.loads(line) for line in calls_log.read_text().splitlines() if line.strip()]
+    sft_calls = [c["args"] for c in calls if c["script"] == "train_sft.py"]
+    assert len(sft_calls) == 2
+    for sc in sft_calls:
+        assert "--resume" in sc and "auto" in sc
+        assert "--ckpt" not in sc
+
+    # Case 2: Re-running --resume after 3a and 3b both wrote ckpt_final.pt skips both SFT stages.
+    calls_log.unlink()
+    proc2 = subprocess.run(
+        [
+            "bash",
+            str(STAGE34_SCRIPT),
+            "--data-dir",
+            str(data_dir),
+            "--work-root",
+            str(work),
+            "--skip-prep",
+            "--resume",
+        ],
+        capture_output=True,
+        text=True,
+        cwd=str(REPO_ROOT),
+        env=env,
+    )
+    assert proc2.returncode == 0, f"stdout:\n{proc2.stdout}\nstderr:\n{proc2.stderr}"
+    calls2 = [json.loads(line) for line in calls_log.read_text().splitlines() if line.strip()]
+    assert not any(c["script"] == "train_sft.py" for c in calls2)
+    assert not any(c["script"] == "train_grpo.py" for c in calls2)
+
+
+def test_train_sft_default_adamw_supports_found_inf_and_skips_quad_projection():
+    """Default SFT AdamW uses MuonAdamW with found_inf support, and project_quad_c_det_ receives skip."""
+    import inspect
+    from optim import build_optimizer
+
+    cfg = _tiny_v4_cfg()
+    model = build_model(cfg, load_canon_from_tokenizer=False)
+    opt = build_optimizer(model, optimizer_name="adamw", lr=1e-4)
+    assert "found_inf" in inspect.signature(opt.step).parameters
+
+    src = (REPO_ROOT / "train_sft.py").read_text(encoding="utf-8")
+    assert "raw_model.project_quad_c_det_(" in src
+    assert "skip=None if scaler.is_enabled() else step_nonfinite" in src

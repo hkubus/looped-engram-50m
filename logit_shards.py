@@ -1223,15 +1223,23 @@ class OfflineLogitShardDataset:
         batch_has_logz = logz_out is not None
 
         filled = 0
+        empty_shards_seen = 0
         while filled < B:
             shard = self._ensure_shard_loaded_unlocked()
             avail = shard.header.num_seqs - self._seq_offset
             if avail <= 0:
+                empty_shards_seen += 1
+                if empty_shards_seen >= len(self.shard_paths) and filled == 0:
+                    raise RuntimeError(
+                        f"All {len(self.shard_paths)} offline logit shard(s) in {self.logits_dir} "
+                        "contain 0 sequences"
+                    )
                 self._order_idx += 1
                 self._seq_offset = 0
                 self._current_shard = None
                 self._current_shard_path = None
                 continue
+            empty_shards_seen = 0
 
             take = min(B - filled, avail)
             s0 = self._seq_offset
@@ -2681,6 +2689,7 @@ class InterleavedLogitShardStream:
             else:
                 self._load_legacy_state_unlocked(state)
             self._empty_epoch_streak = 0
+            self._prefetch_error = None
             self._last_consumed_state = self._snapshot_state_unlocked()
             self._closed = False  # load revives a previously closed stream
         if was_prefetching:

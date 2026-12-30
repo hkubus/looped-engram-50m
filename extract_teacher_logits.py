@@ -1835,6 +1835,7 @@ class _LogitManifestTracker:
         self.has_logz = bool(has_logz)
         self.logz_temperature = float(logz_temperature)
         self.val_reserve_tokens = max(0, int(val_reserve_tokens))
+        self._loaded_val_reserve_tokens: Optional[int] = None
         self._lock = threading.Lock()
         self._shards: dict[str, dict[str, Any]] = {}
         self._load_existing()
@@ -1846,6 +1847,12 @@ class _LogitManifestTracker:
             data = json.loads(self.manifest_path.read_text(encoding="utf-8"))
         except Exception:
             return
+        raw_val_reserve = data.get("val_reserve_tokens")
+        if raw_val_reserve is not None:
+            try:
+                self._loaded_val_reserve_tokens = max(0, int(raw_val_reserve))
+            except (TypeError, ValueError):
+                self._loaded_val_reserve_tokens = None
         raw_shards = data.get("shards")
         if isinstance(raw_shards, list):
             for entry in raw_shards:
@@ -1869,11 +1876,17 @@ class _LogitManifestTracker:
         truncated: bool = False,
         expected_full_seqs: Optional[int] = None,
         uploaded: Optional[bool] = None,
+        val_reserve_tokens: Optional[int] = None,
     ) -> dict[str, Any]:
         fname = path.name
         comp_sz = int(compressed_bytes) if compressed_bytes is not None else int(path.stat().st_size)
         if not sha256:
             sha256 = _sha256_file(path)
+        eff_val_reserve = (
+            self.val_reserve_tokens
+            if val_reserve_tokens is None
+            else max(0, int(val_reserve_tokens))
+        )
         entry: dict[str, Any] = {
             "filename": fname,
             "format_version": int(hdr.version),
@@ -1886,6 +1899,7 @@ class _LogitManifestTracker:
             "gold_included": bool(hdr.gold_included),
             "has_logz": bool(hdr.has_logz),
             "logz_temperature": self.logz_temperature,
+            "val_reserve_tokens": eff_val_reserve,
             "num_seqs": int(hdr.num_seqs),
             "num_tokens": int(hdr.num_tokens),
             "num_logit_positions": int(hdr.num_logit_positions),
@@ -1926,16 +1940,26 @@ class _LogitManifestTracker:
                 return False
             return bool(entry.get("truncated", False))
 
-    def verify_resumed_shard(self, path: Path, hdr: Any) -> tuple[bool, Optional[str]]:
-        """Verify manifest metadata (logz_temperature, quantization, sha256) before reusing a shard."""
+    def verify_resumed_shard(
+        self, path: Path, hdr: Any, *, shard_idx: Optional[int] = None
+    ) -> tuple[bool, Optional[str]]:
+        """Verify manifest metadata (logz_temperature, val_reserve_tokens, quantization, sha256) before reusing a shard."""
         with self._lock:
             existing = self._shards.get(path.name)
             existing_copy = dict(existing) if existing is not None else None
+            loaded_val_reserve = self._loaded_val_reserve_tokens
+        check_val_reserve = shard_idx is None or shard_idx == 0
+        expected_val_reserve = self.val_reserve_tokens if check_val_reserve else 0
         if existing_copy is None:
             if self.has_logz and abs(self.logz_temperature - 1.0) > 1e-4:
                 return (
                     False,
                     f"no manifest entry for {path.name} to verify logz_temperature={self.logz_temperature}",
+                )
+            if check_val_reserve and expected_val_reserve > 0:
+                return (
+                    False,
+                    f"no manifest entry for {path.name} to verify val_reserve_tokens={expected_val_reserve}",
                 )
             return True, None
         if bool(existing_copy.get("truncated", False)):
@@ -1955,6 +1979,26 @@ class _LogitManifestTracker:
                     return False, f"invalid manifest logz_temperature={ex_t!r}"
                 if abs(ex_tf - self.logz_temperature) > 1e-4:
                     return False, f"logz_temperature mismatch ({ex_tf} != {self.logz_temperature})"
+        if check_val_reserve:
+            ex_vr = existing_copy.get("val_reserve_tokens")
+            if ex_vr is None:
+                ex_vr = loaded_val_reserve
+            if ex_vr is None:
+                if expected_val_reserve > 0:
+                    return (
+                        False,
+                        f"missing val_reserve_tokens in manifest (expected {expected_val_reserve})",
+                    )
+            else:
+                try:
+                    ex_vr_i = int(ex_vr)
+                except (TypeError, ValueError):
+                    return False, f"invalid manifest val_reserve_tokens={ex_vr!r}"
+                if ex_vr_i != expected_val_reserve:
+                    return (
+                        False,
+                        f"val_reserve_tokens mismatch ({ex_vr_i} != {expected_val_reserve})",
+                    )
         ex_sha = existing_copy.get("sha256")
         if ex_sha:
             actual_sha = _sha256_file(path)
@@ -1964,8 +2008,11 @@ class _LogitManifestTracker:
             return False, f"num_tokens mismatch ({existing_copy.get('num_tokens')} != {hdr.num_tokens})"
         return True, None
 
-    def ensure_resumed_shard(self, path: Path, hdr: Any) -> None:
+    def ensure_resumed_shard(
+        self, path: Path, hdr: Any, *, shard_idx: Optional[int] = None
+    ) -> None:
         fname = path.name
+        expected_val_reserve = self.val_reserve_tokens if (shard_idx is None or shard_idx == 0) else 0
         with self._lock:
             existing = self._shards.get(fname)
             if existing is not None:
@@ -1974,15 +2021,18 @@ class _LogitManifestTracker:
                     ex_t is not None and abs(float(ex_t) - self.logz_temperature) <= 1e-4
                 )
                 quant_ok = str(existing.get("quantization", "")) == self.quantization
+                ex_vr = existing.get("val_reserve_tokens")
+                val_reserve_ok = ex_vr is not None and int(ex_vr) == expected_val_reserve
                 if (
                     existing.get("sha256")
                     and int(existing.get("num_tokens", -1)) == int(hdr.num_tokens)
                     and str(existing.get("teacher", "")) == str(hdr.teacher)
                     and quant_ok
                     and temp_ok
+                    and val_reserve_ok
                 ):
                     return
-        self.record_shard(path, hdr)
+        self.record_shard(path, hdr, val_reserve_tokens=expected_val_reserve)
 
     def _flush_unlocked(self) -> None:
         ordered = [self._shards[k] for k in sorted(self._shards.keys())]
@@ -2146,6 +2196,14 @@ class _InputShardPrefetcher:
         self.expected_hdr_check = expected_hdr_check
         self.is_truncated_check = is_truncated_check
         self.resume_verify_check = resume_verify_check
+        self._verify_takes_shard_idx = False
+        if callable(resume_verify_check):
+            try:
+                self._verify_takes_shard_idx = (
+                    "shard_idx" in inspect.signature(resume_verify_check).parameters
+                )
+            except (TypeError, ValueError):
+                self._verify_takes_shard_idx = False
         self.prefetch_shards = max(0, int(prefetch_shards))
         self.input_root = Path(input_root).resolve() if input_root is not None else None
         self.skip_val_reserve_tokens = max(0, int(skip_val_reserve_tokens))
@@ -2171,7 +2229,12 @@ class _InputShardPrefetcher:
                             f"(teacher={hdr.teacher!r}); regenerating"
                         )
                     elif self.resume_verify_check is not None:
-                        ok_meta, reason = self.resume_verify_check(out_path, hdr)
+                        if self._verify_takes_shard_idx:
+                            ok_meta, reason = self.resume_verify_check(
+                                out_path, hdr, shard_idx=shard_idx
+                            )
+                        else:
+                            ok_meta, reason = self.resume_verify_check(out_path, hdr)
                         if ok_meta:
                             return shard_idx, in_path, out_path, None, hdr, None
                         resume_note = (
@@ -2340,7 +2403,7 @@ def extract_shards(
     )
 
     writer_ref: list[Optional[AsyncLogitShardWriter]] = [None]
-    shard_trunc_meta: dict[Path, tuple[bool, int]] = {}
+    shard_trunc_meta: dict[Path, tuple[bool, int, int]] = {}
     shard_trunc_lock = threading.Lock()
     uploader = _AsyncUploadWorker(upload_cmd, delete_after_upload, manifest)
 
@@ -2348,7 +2411,9 @@ def extract_shards(
         ratio = raw_sz / max(1, comp_sz)
         precomputed_sha = writer_ref[0].get_sha256(path) if writer_ref[0] is not None else None
         with shard_trunc_lock:
-            is_trunc, full_seqs = shard_trunc_meta.pop(path, (False, int(hdr.num_seqs)))
+            is_trunc, full_seqs, shard_val_reserve = shard_trunc_meta.pop(
+                path, (False, int(hdr.num_seqs), 0)
+            )
         manifest.record_shard(
             path,
             hdr,
@@ -2358,6 +2423,7 @@ def extract_shards(
             truncated=is_trunc,
             expected_full_seqs=full_seqs,
             uploaded=False if upload_cmd else None,
+            val_reserve_tokens=shard_val_reserve,
         )
         print(
             f"[extract-write] {path.name} | seqs={hdr.num_seqs} tok={hdr.num_tokens:,} | "
@@ -2427,7 +2493,7 @@ def extract_shards(
             if skipped_hdr is not None:
                 skipped_shards += 1
                 total_tokens += skipped_hdr.num_tokens
-                manifest.ensure_resumed_shard(out_path, skipped_hdr)
+                manifest.ensure_resumed_shard(out_path, skipped_hdr, shard_idx=shard_idx)
                 if upload_cmd and not manifest.is_uploaded(out_path):
                     print(
                         f"[extract-resume] retrying pending upload for {out_path.name}",
@@ -2542,7 +2608,11 @@ def extract_shards(
             total_tokens += shard_toks
             written_shards += 1
             with shard_trunc_lock:
-                shard_trunc_meta[out_path] = (is_truncated, full_num_seqs)
+                shard_trunc_meta[out_path] = (
+                    is_truncated,
+                    full_num_seqs,
+                    skip_val_reserve_tokens if shard_idx == 0 else 0,
+                )
             print(
                 f"[extract] shard {shard_idx + 1}/{len(input_shards)} ({in_path.name}) | "
                 f"{shard_toks:,} tok in {dt_shard:.2f}s ({shard_toks / dt_shard:,.0f} tok/s)",
@@ -2703,7 +2773,10 @@ def main(argv: Optional[list[str]] = None) -> None:
     input_shards = discover_input_token_shards(args.data_path)
     if args.skip_val_reserve_tokens is not None:
         skip_val_reserve = max(0, int(args.skip_val_reserve_tokens))
-    elif data_path_obj.is_dir() and not _has_explicit_val_shards(data_path_obj):
+    elif (
+        data_path_obj.is_dir()
+        or (data_path_obj.is_file() and data_path_obj.suffix.lower() == ".json")
+    ) and not _has_explicit_val_shards(data_path_obj):
         skip_val_reserve = max(
             0, int(args.val_batches) * int(args.val_batch_size) * (int(args.seq_len) + 1)
         )
