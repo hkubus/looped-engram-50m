@@ -59,6 +59,7 @@ DEFAULT_STAGE1_BACKUP_URL = "https://cp.hkub.us/le50m/kairo100m_v4_stage1"
 CANDIDATE_VARIANTS = ("looped_engram_100m_v4",)
 TIE_BREAK_PREFERRED = "looped_engram_100m_v4"
 STAGE1_CKPT_NAMES = ("ckpt_latest_jax.tar", "ckpt_latest_jax.tar.gz", "ckpt_latest_jax.tgz")
+_SESSION_START_MONOTONIC: Optional[float] = None
 
 
 # ---------------------------------------------------------------------------
@@ -105,6 +106,8 @@ def compute_phase_wall_budget(
 def select_winner(
     candidates: list[dict[str, Any]],
     preferred_tie_break: str = TIE_BREAK_PREFERRED,
+    *,
+    require_checkpoint_exists: bool = False,
 ) -> dict[str, Any]:
     """Deterministically choose the winning ablation candidate.
 
@@ -118,12 +121,13 @@ def select_winner(
       - ``checkpoint_path``: str | None
 
     Rules:
-      1. Reject any candidate with ``exit_code != 0`` or non-finite ``val_loss``
-         (None, NaN, +inf, -inf).
+      1. Reject any candidate with ``exit_code != 0``, missing ``checkpoint_path``
+         (or nonexistent checkpoint file when ``require_checkpoint_exists=True``),
+         or non-finite ``val_loss`` (None, NaN, +inf, -inf).
       2. Pick strictly lower ``val_loss``.
       3. Tie-break exact equal ``val_loss`` by higher finite ``tok_per_s``.
-      4. Final tie-break: ``preferred_tie_break`` (default ``looped_engram_100m_v2b``),
-         then lexicographic variant name for full determinism.
+      4. Final tie-break: ``preferred_tie_break``, then lexicographic variant name
+         for full determinism.
 
     Raises ``RuntimeError`` if no candidate is valid.
     """
@@ -136,17 +140,23 @@ def select_winner(
         variant = str(c.get("variant", "unknown"))
         rc = int(c.get("exit_code", 1))
         val_loss = c.get("val_loss")
+        ckpt_raw = c.get("checkpoint_path")
+        has_ckpt = bool(ckpt_raw) and (
+            (not require_checkpoint_exists) or Path(str(ckpt_raw)).exists()
+        )
         if rc != 0:
             rejected.append(f"{variant} (exit_code={rc})")
+            continue
+        if not has_ckpt:
+            rejected.append(f"{variant} (missing checkpoint_path={ckpt_raw!r})")
             continue
         if is_finite_loss(val_loss):
             valid.append(c)
             continue
         if val_loss is None:
             has_train = is_finite_loss(c.get("train_loss"))
-            has_ckpt = bool(c.get("checkpoint_path"))
             has_progress = int(c.get("steps", 0)) > 0 or int(c.get("tokens_seen", 0)) > 0
-            if has_train or (has_ckpt and has_progress):
+            if has_train or has_progress:
                 timeout_fallbacks.append(c)
                 rejected_no_eval.append(f"{variant} (non-finite val_loss=None; timed out before eval)")
             else:
@@ -370,12 +380,14 @@ def build_ablation_train_args(
         ("log_every", ["--log-every", str(args.log_every)]),
         (("ablation_steps", "ablation_tokens"), ["--eval-every", str(ablation_steps)]),
         ("eval_batches", ["--eval-batches", str(args.eval_batches)]),
-        (None, ["--ckpt-every", "0"]),
+        ("ablation_ckpt_every", ["--ckpt-every", str(getattr(args, "ablation_ckpt_every", 250))]),
         (None, ["--keep-last", "1"]),
         ("max_wall_minutes", ["--max-wall-mins", f"{max_wall_mins:.2f}"]),
         (None, ["--allow-tokenizer-build"]),
         ("export_pt", ["--export-pt" if args.export_pt else "--no-export-pt"]),
     ]
+    if getattr(args, "ablation_resume", False):
+        items.append(("ablation_resume", ["--resume", "auto"]))
     if args.synthetic:
         items.append(("synthetic", ["--synthetic"]))
     else:
@@ -457,42 +469,123 @@ def build_stage1_train_args(
 # ---------------------------------------------------------------------------
 
 
-def _fetch_json_url(url: str, timeout: float = 30.0) -> Optional[dict[str, Any]]:
+def _fetch_json_url(
+    url: str,
+    timeout: float = 30.0,
+    max_retries: int = 3,
+    backoff_s: float = 1.0,
+) -> Optional[dict[str, Any]]:
+    """Fetch a remote JSON object. Returns None ONLY on HTTP 404.
+
+    Retries transient 5xx/429/network failures and raises ``RemoteCheckpointError``
+    on 401/403 auth errors or persistent transport failures so a resumed run never
+    silently discards existing Stage 1 state.
+    """
     try:
         import requests
     except ImportError:
         return None
-    try:
-        resp = requests.get(
-            url,
-            headers=ckpt._env_auth_headers(),
-            auth=ckpt._env_auth_tuple(),
-            timeout=timeout,
-        )
-        if resp.status_code != 200:
-            return None
-        data = resp.json()
-        return data if isinstance(data, dict) else None
-    except Exception:
-        return None
+    attempts = max(1, int(max_retries))
+    last_exc: Optional[Exception] = None
+    for attempt in range(attempts):
+        try:
+            resp = requests.get(
+                url,
+                headers=ckpt._env_auth_headers(),
+                auth=ckpt._env_auth_tuple(),
+                timeout=timeout,
+            )
+            status = int(getattr(resp, "status_code", 0) or 0)
+            if status == 404:
+                return None
+            if status in (401, 403):
+                raise ckpt.RemoteCheckpointError(
+                    ckpt._sanitize_message(f"HTTP {status} auth error fetching {url}"),
+                    status_code=status,
+                )
+            if ckpt._is_transient_http_status(status):
+                last_exc = ckpt.RemoteCheckpointError(
+                    ckpt._sanitize_message(f"HTTP {status} transient error fetching {url}"),
+                    status_code=status,
+                )
+                if attempt + 1 < attempts:
+                    time.sleep(backoff_s * (2**attempt))
+                    continue
+                raise last_exc
+            if status != 200:
+                raise ckpt.RemoteCheckpointError(
+                    ckpt._sanitize_message(f"Unexpected HTTP {status} fetching {url}"),
+                    status_code=status or None,
+                )
+            data = resp.json()
+            return data if isinstance(data, dict) else None
+        except ckpt.RemoteCheckpointError:
+            raise
+        except Exception as exc:
+            last_exc = exc
+            if attempt + 1 < attempts:
+                time.sleep(backoff_s * (2**attempt))
+    assert last_exc is not None
+    raise ckpt.RemoteCheckpointError(
+        ckpt._sanitize_message(f"Failed fetching {url} after {attempts} attempts: {last_exc}")
+    ) from last_exc
 
 
-def _remote_file_exists(url: str, timeout: float = 20.0) -> bool:
+def _remote_file_exists(
+    url: str,
+    timeout: float = 20.0,
+    max_retries: int = 3,
+    backoff_s: float = 1.0,
+) -> bool:
+    """Return True on HTTP 200, False ONLY on HTTP 404; raise on 401/403/5xx."""
     try:
         import requests
     except ImportError:
         return False
-    try:
-        resp = requests.head(
-            url,
-            headers=ckpt._env_auth_headers(),
-            auth=ckpt._env_auth_tuple(),
-            timeout=timeout,
-            allow_redirects=True,
-        )
-        return resp.status_code == 200
-    except Exception:
-        return False
+    attempts = max(1, int(max_retries))
+    last_exc: Optional[Exception] = None
+    for attempt in range(attempts):
+        try:
+            resp = requests.head(
+                url,
+                headers=ckpt._env_auth_headers(),
+                auth=ckpt._env_auth_tuple(),
+                timeout=timeout,
+                allow_redirects=True,
+            )
+            status = int(getattr(resp, "status_code", 0) or 0)
+            if status == 200:
+                return True
+            if status == 404:
+                return False
+            if status in (401, 403):
+                raise ckpt.RemoteCheckpointError(
+                    ckpt._sanitize_message(f"HTTP {status} auth error probing {url}"),
+                    status_code=status,
+                )
+            if ckpt._is_transient_http_status(status):
+                last_exc = ckpt.RemoteCheckpointError(
+                    ckpt._sanitize_message(f"HTTP {status} transient error probing {url}"),
+                    status_code=status,
+                )
+                if attempt + 1 < attempts:
+                    time.sleep(backoff_s * (2**attempt))
+                    continue
+                raise last_exc
+            raise ckpt.RemoteCheckpointError(
+                ckpt._sanitize_message(f"Unexpected HTTP {status} probing {url}"),
+                status_code=status or None,
+            )
+        except ckpt.RemoteCheckpointError:
+            raise
+        except Exception as exc:
+            last_exc = exc
+            if attempt + 1 < attempts:
+                time.sleep(backoff_s * (2**attempt))
+    assert last_exc is not None
+    raise ckpt.RemoteCheckpointError(
+        ckpt._sanitize_message(f"Failed probing {url} after {attempts} attempts: {last_exc}")
+    ) from last_exc
 
 
 def _upload_file_safe(local_path: Path, remote_url: str, timeout: float = 120.0) -> bool:
@@ -611,6 +704,8 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--ablation-tokens", type=int, default=200_000_000)
     p.add_argument("--ablation-steps", type=int, default=0, help="Override ablation step count if > 0")
     p.add_argument("--ablation-warmup-frac", type=float, default=0.05)
+    p.add_argument("--ablation-ckpt-every", type=int, default=250)
+    p.add_argument("--ablation-resume", action=argparse.BooleanOptionalAction, default=False)
     p.add_argument("--ablation-backup-url", default=DEFAULT_ABLATION_BACKUP_URL)
     p.add_argument("--eval-batches", type=int, default=8)
     p.add_argument("--log-every", type=int, default=25)
@@ -663,7 +758,12 @@ def run_ablate_and_pretrain(
     explicit plan without touching the repo file). When None, the plan is loaded
     from ``jax_pretrain/kaggle_plan.json``.
     """
-    session_start = time.monotonic() if t_start is None else t_start
+    if t_start is not None:
+        session_start = float(t_start)
+    elif _SESSION_START_MONOTONIC is not None:
+        session_start = float(_SESSION_START_MONOTONIC)
+    else:
+        session_start = time.monotonic()
 
     # Resolve the plan first so its scalar fields (backup URLs, token targets,
     # wall budget) can be applied as overridable defaults: plan args are
@@ -783,6 +883,40 @@ def run_ablate_and_pretrain(
 
         cand_dir = ablation_dir / variant
         cand_dir.mkdir(parents=True, exist_ok=True)
+        done_marker = cand_dir / "ablation_done.json"
+        reused_summary: Optional[dict[str, Any]] = None
+        if done_marker.is_file():
+            try:
+                marker_data = json.loads(done_marker.read_text(encoding="utf-8"))
+                saved_summary = marker_data.get("summary") if isinstance(marker_data, dict) else None
+                saved_ckpt = (
+                    saved_summary.get("checkpoint_path")
+                    if isinstance(saved_summary, dict)
+                    else None
+                )
+                if (
+                    isinstance(marker_data, dict)
+                    and marker_data.get("variant") == variant
+                    and int(marker_data.get("target_steps", -1)) == ablation_steps
+                    and isinstance(saved_summary, dict)
+                    and int(saved_summary.get("exit_code", 1)) == 0
+                    and is_finite_loss(saved_summary.get("val_loss"))
+                    and saved_ckpt
+                    and Path(str(saved_ckpt)).exists()
+                ):
+                    reused_summary = saved_summary
+            except (OSError, json.JSONDecodeError, TypeError, ValueError):
+                reused_summary = None
+
+        if reused_summary is not None:
+            print(
+                f"[ablate] Phase A skip: {variant} already completed "
+                f"(val_loss={reused_summary['val_loss']}, ckpt={reused_summary['checkpoint_path']})",
+                flush=True,
+            )
+            candidates.append(reused_summary)
+            continue
+
         cand_argv = build_ablation_train_args(
             args,
             variant=variant,
@@ -795,12 +929,21 @@ def run_ablate_and_pretrain(
         )
         if not _has_resume_flag(cand_argv):
             _clean_candidate_dir(cand_dir)
+            done_marker.unlink(missing_ok=True)
         print(
             f"[ablate] Phase A start: {variant} steps={ablation_steps} "
             f"wall_budget={phase_budget:.1f}m",
             flush=True,
         )
-        rc = int(train_fn(cand_argv))
+        try:
+            rc = int(train_fn(cand_argv))
+        except Exception as exc:
+            print(
+                f"[ablate] Phase A ERROR: candidate {variant} raised {type(exc).__name__}: {exc}; "
+                "marking candidate failed and continuing.",
+                flush=True,
+            )
+            rc = 1
         summary = extract_metrics_summary(cand_dir, variant, rc)
         print(
             f"[ablate] Phase A done: {variant} rc={rc} val_loss={summary['val_loss']} "
@@ -809,6 +952,27 @@ def run_ablate_and_pretrain(
             flush=True,
         )
         candidates.append(summary)
+
+        if (
+            rc == 0
+            and is_finite_loss(summary.get("val_loss"))
+            and summary.get("checkpoint_path")
+            and Path(str(summary["checkpoint_path"])).exists()
+        ):
+            ckpt._atomic_write_bytes(
+                done_marker,
+                (
+                    json.dumps(
+                        {
+                            "variant": variant,
+                            "target_steps": ablation_steps,
+                            "summary": summary,
+                        },
+                        indent=2,
+                    )
+                    + "\n"
+                ).encode("utf-8"),
+            )
 
         # Back up candidate metrics.jsonl promptly
         metrics_path = cand_dir / "metrics.jsonl"
@@ -819,7 +983,11 @@ def run_ablate_and_pretrain(
             )
 
     # --- Phase B: Auto-pick winner ---
-    winner = select_winner(candidates, preferred_tie_break=tie_break)
+    winner = select_winner(
+        candidates,
+        preferred_tie_break=tie_break,
+        require_checkpoint_exists=True,
+    )
     chosen_arch = winner["chosen_arch"]
     vl_str = (
         f"{winner['winner_val_loss']:.6f}"
@@ -835,24 +1003,9 @@ def run_ablate_and_pretrain(
         flush=True,
     )
 
-    ablation_winner_path = ablation_dir / "winner.json"
-    stage1_winner_path = stage1_dir / "winner.json"
-    winner_json = json.dumps(winner, indent=2) + "\n"
-    ablation_winner_path.write_text(winner_json, encoding="utf-8")
-    stage1_winner_path.write_text(winner_json, encoding="utf-8")
-
-    if args.ablation_backup_url:
-        upload_fn(
-            ablation_winner_path,
-            f"{args.ablation_backup_url.rstrip('/')}/winner.json",
-        )
-    if args.stage1_backup_url:
-        upload_fn(
-            stage1_winner_path,
-            f"{args.stage1_backup_url.rstrip('/')}/winner.json",
-        )
-
-    # Stage winning checkpoint into stage1_dir so Phase C continues seamlessly.
+    # Stage winning checkpoint into stage1_dir AND upload it to stage1_backup_url
+    # BEFORE writing or uploading winner.json so a follow-up session never sees
+    # a remote winner.json without its matching ckpt_latest_jax.tar.
     winner_ckpt_str = winner.get("winner_checkpoint_path")
     if not winner_ckpt_str or not Path(winner_ckpt_str).exists():
         raise RuntimeError(
@@ -860,6 +1013,39 @@ def run_ablate_and_pretrain(
         )
     staged_ckpt = _stage_winning_checkpoint(Path(winner_ckpt_str), stage1_dir)
     print(f"[ablate] staged winning checkpoint -> {staged_ckpt}", flush=True)
+
+    stage1_ckpt_uploaded = True
+    if args.stage1_backup_url:
+        stage1_ckpt_uploaded = bool(
+            upload_fn(
+                staged_ckpt,
+                f"{args.stage1_backup_url.rstrip('/')}/ckpt_latest_jax.tar",
+            )
+        )
+        if not stage1_ckpt_uploaded:
+            print(
+                "[ablate] warning: failed to upload staged ckpt_latest_jax.tar to "
+                "stage1_backup_url; skipping remote stage1 winner.json upload so "
+                "future sessions do not see an orphaned winner.json",
+                flush=True,
+            )
+
+    ablation_winner_path = ablation_dir / "winner.json"
+    stage1_winner_path = stage1_dir / "winner.json"
+    winner_bytes = (json.dumps(winner, indent=2) + "\n").encode("utf-8")
+    ckpt._atomic_write_bytes(ablation_winner_path, winner_bytes)
+    ckpt._atomic_write_bytes(stage1_winner_path, winner_bytes)
+
+    if args.ablation_backup_url:
+        upload_fn(
+            ablation_winner_path,
+            f"{args.ablation_backup_url.rstrip('/')}/winner.json",
+        )
+    if args.stage1_backup_url and stage1_ckpt_uploaded:
+        upload_fn(
+            stage1_winner_path,
+            f"{args.stage1_backup_url.rstrip('/')}/winner.json",
+        )
 
     # Free disk from losing ablation checkpoint (keeps metrics.jsonl).
     if not args.skip_existing_cleanup:

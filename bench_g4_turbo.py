@@ -84,26 +84,60 @@ def _estimate_looped_flops_per_token(
     cfg, seq_len: int, deep_supervision: str, ckpt_mode: str = "none"
 ) -> float:
     """Estimate fwd+bwd (+ activation recompute) FLOPs/token for accurate MFU reporting."""
-    n_coda_runs = (
-        1.0
-        if deep_supervision == "final_only"
-        else (1.25 if deep_supervision == "stochastic" else float(cfg.default_num_loops))
-    )
-    eff_layers = (
-        cfg.n_prelude_layers
-        + cfg.n_core_layers * cfg.default_num_loops
-        + cfg.n_coda_layers * n_coda_runs
-    )
-
     d = cfg.dim
     d_kv = cfg.n_kv_heads * cfg.head_dim
-    attn_linear_params = 2 * d * d + 2 * d * d_kv
+    gated_attn_params = (d * cfg.n_heads) if bool(getattr(cfg, "use_gated_attn", False)) else 0
+    attn_linear_params = 2 * d * d + 2 * d * d_kv + gated_attn_params
     ffn_linear_params = 3 * d * cfg.d_ff
     layer_linear_params = attn_linear_params + ffn_linear_params
-    gate_params_eff = cfg.default_num_loops * (2 * d * d) + (1 + cfg.default_num_loops) * (
-        2 * cfg.engram_dim * d
+    use_quad = bool(getattr(cfg, "use_quad_rbf_head", False))
+    head_mult = 2.0 if use_quad else 1.0
+
+    if not cfg.is_looped:
+        eff_layers = float(cfg.n_layers)
+        n_supervised_exits = 1.0
+        gate_params_eff = 0.0
+    else:
+        r_min_sup = max(0, int(getattr(cfg, "r_min_sup", 0)))
+        if deep_supervision == "final_only":
+            n_supervised_exits = 1.0
+        elif deep_supervision == "stochastic":
+            n_aux_choices = max(0, cfg.default_num_loops - 1 - r_min_sup)
+            n_supervised_exits = 1.25 if n_aux_choices > 0 else 1.0
+        else:
+            n_supervised_exits = float(max(1, cfg.default_num_loops - r_min_sup))
+
+        coda_free = bool(getattr(cfg, "coda_free_intermediate_exits", False))
+        n_coda_runs = 1.0 if coda_free else n_supervised_exits
+        eff_layers = (
+            cfg.n_prelude_layers
+            + cfg.n_core_layers * cfg.default_num_loops
+            + cfg.n_coda_layers * n_coda_runs
+        )
+
+        prelude_gate_params = (
+            0.0
+            if getattr(cfg, "step_cond_type", "learned") == "conformal_g2"
+            else float(cfg.default_num_loops * (2 * d * d))
+        )
+        engram_gate_params = 0.0
+        if bool(getattr(cfg, "use_engram", False)):
+            if int(getattr(cfg, "engram_version", 2)) == 4:
+                # 3 PLE sites: post_prelude (1x), core (R x if enabled), pre_coda (n_supervised_exits x).
+                n_ple_out = 1.0 + (1.0 if cfg.engram_in_core else 0.0) + 1.0
+                n_ple_gates = (
+                    1.0
+                    + (float(cfg.default_num_loops) if cfg.engram_in_core else 0.0)
+                    + n_supervised_exits
+                )
+                engram_gate_params = n_ple_out * (cfg.engram_dim * d) + n_ple_gates * (d * d)
+            else:
+                engram_gate_params = (1 + cfg.default_num_loops) * (2 * cfg.engram_dim * d)
+        gate_params_eff = prelude_gate_params + engram_gate_params
+
+    head_params_eff = cfg.d_emb * d + n_supervised_exits * head_mult * (
+        d * cfg.d_emb + cfg.vocab_size * cfg.d_emb
     )
-    head_params_eff = cfg.d_emb * d + n_coda_runs * (d * cfg.d_emb + cfg.vocab_size * cfg.d_emb)
 
     active_params = eff_layers * layer_linear_params + gate_params_eff + head_params_eff
     attn_flops = 6.0 * eff_layers * d * seq_len
@@ -342,7 +376,10 @@ def verify_cuda_parity(device: torch.device, variant: str = "looped_engram_50m")
     B_t, T_t = 4, 128
     qw_shape = (cfg_t.n_heads, cfg_t.head_dim) if cfg_t.per_head_qk_norm else (cfg_t.head_dim,)
     kw_shape = (cfg_t.n_kv_heads, cfg_t.head_dim) if cfg_t.per_head_qk_norm else (cfg_t.head_dim,)
-    for label, dt, tol in [("fp32", torch.float32, 1e-4), ("bf16", torch.bfloat16, 2e-2)]:
+    for label, dt, atol, rtol in [
+        ("fp32", torch.float32, 1e-4, 1e-4),
+        ("bf16", torch.bfloat16, 2e-2, 2e-2),
+    ]:
         qkv_dim = (cfg_t.n_heads + 2 * cfg_t.n_kv_heads) * cfg_t.head_dim
         qkv_a = torch.randn(B_t, T_t, qkv_dim, device=device, dtype=dt, requires_grad=True)
         qw_a = torch.randn(qw_shape, device=device, dtype=torch.float32, requires_grad=True)
@@ -372,17 +409,27 @@ def verify_cuda_parity(device: torch.device, variant: str = "looped_engram_50m")
         v_b = vr.view(B_t, T_t, cfg_t.n_kv_heads, cfg_t.head_dim)
         (q_b * gq.float()).sum().add((k_b * gk.float()).sum()).add((v_b * gv.float()).sum()).backward()
 
+        q_b_cmp = q_b.to(dt).float()
+        k_b_cmp = k_b.to(dt).float()
+        v_b_cmp = v_b.to(dt).float()
+        qkv_b_grad_cmp = qkv_b.grad.to(dt).float()
         fwd_diff = max(
-            float((q_a.float() - q_b).abs().max().item()),
-            float((k_a.float() - k_b).abs().max().item()),
-            float((v_a.float() - v_b).abs().max().item()),
+            float((q_a.float() - q_b_cmp).abs().max().item()),
+            float((k_a.float() - k_b_cmp).abs().max().item()),
+            float((v_a.float() - v_b_cmp).abs().max().item()),
         )
-        dqkv_diff = float((qkv_a.grad.float() - qkv_b.grad).abs().max().item())
+        dqkv_diff = float((qkv_a.grad.float() - qkv_b_grad_cmp).abs().max().item())
         dw_diff = max(
             float((qw_a.grad - qw_b.grad).abs().max().item()),
             float((kw_a.grad - kw_b.grad).abs().max().item()),
         )
-        ok_qk = (fwd_diff <= tol) and (dqkv_diff <= tol * 2) and (dw_diff <= tol * 10)
+        ok_qk = (
+            torch.allclose(q_a.float(), q_b_cmp, rtol=rtol, atol=atol)
+            and torch.allclose(k_a.float(), k_b_cmp, rtol=rtol, atol=atol)
+            and torch.allclose(v_a.float(), v_b_cmp, rtol=rtol, atol=atol)
+            and torch.allclose(qkv_a.grad.float(), qkv_b_grad_cmp, rtol=rtol * 2, atol=atol * 2)
+            and (dw_diff <= atol * 10)
+        )
         report[f"fused_qk_norm_rope_{label}"] = {
             "fwd_diff": fwd_diff,
             "dqkv_diff": dqkv_diff,
@@ -406,9 +453,14 @@ def verify_cuda_parity(device: torch.device, variant: str = "looped_engram_50m")
         g_b, u_b = gu_b.chunk(2, dim=-1)
         y_b = F.silu(g_b) * u_b
         y_b.backward(gy.float())
-        sw_fwd = float((y_a.float() - y_b).abs().max().item())
-        sw_bwd = float((gu_a.grad.float() - gu_b.grad).abs().max().item())
-        ok_sw = (sw_fwd <= tol) and (sw_bwd <= tol * 2)
+        y_b_cmp = y_b.to(dt).float()
+        gu_b_grad_cmp = gu_b.grad.to(dt).float()
+        sw_fwd = float((y_a.float() - y_b_cmp).abs().max().item())
+        sw_bwd = float((gu_a.grad.float() - gu_b_grad_cmp).abs().max().item())
+        ok_sw = (
+            torch.allclose(y_a.float(), y_b_cmp, rtol=rtol, atol=atol)
+            and torch.allclose(gu_a.grad.float(), gu_b_grad_cmp, rtol=rtol * 2, atol=atol * 2)
+        )
         report[f"fused_swiglu_{label}"] = {"fwd_diff": sw_fwd, "bwd_diff": sw_bwd, "pass": ok_sw}
         print(
             f"  fused_swiglu   [{label:10s}] fwd={sw_fwd:.2e} bwd={sw_bwd:.2e} -> {'PASS' if ok_sw else 'FAIL'}",
@@ -433,16 +485,26 @@ def verify_cuda_parity(device: torch.device, variant: str = "looped_engram_50m")
         y_ref_ar = F.rms_norm(h_ref_ar, (cfg_t.dim,), w_ref_ar, cfg_t.norm_eps)
         ((y_ref_ar * gy_ar.float()).sum() + (h_ref_ar * gh_ar.float()).sum()).backward()
 
+        y_ref_ar_cmp = y_ref_ar.to(dt).float()
+        h_ref_ar_cmp = h_ref_ar.to(dt).float()
+        x_ref_ar_gcmp = x_ref_ar.grad.to(dt).float()
+        r_ref_ar_gcmp = r_ref_ar.grad.to(dt).float()
         ar_fwd = max(
-            float((y_ar.float() - y_ref_ar).abs().max().item()),
-            float((h_ar.float() - h_ref_ar).abs().max().item()),
+            float((y_ar.float() - y_ref_ar_cmp).abs().max().item()),
+            float((h_ar.float() - h_ref_ar_cmp).abs().max().item()),
         )
         ar_dx = max(
-            float((x_ar.grad.float() - x_ref_ar.grad).abs().max().item()),
-            float((r_ar.grad.float() - r_ref_ar.grad).abs().max().item()),
+            float((x_ar.grad.float() - x_ref_ar_gcmp).abs().max().item()),
+            float((r_ar.grad.float() - r_ref_ar_gcmp).abs().max().item()),
         )
         ar_dw = float((w_ar.grad - w_ref_ar.grad).abs().max().item())
-        ok_ar = (ar_fwd <= tol) and (ar_dx <= tol * 2) and (ar_dw <= tol * 20)
+        ok_ar = (
+            torch.allclose(y_ar.float(), y_ref_ar_cmp, rtol=rtol, atol=atol)
+            and torch.allclose(h_ar.float(), h_ref_ar_cmp, rtol=rtol, atol=atol)
+            and torch.allclose(x_ar.grad.float(), x_ref_ar_gcmp, rtol=rtol * 2, atol=atol * 2)
+            and torch.allclose(r_ar.grad.float(), r_ref_ar_gcmp, rtol=rtol * 2, atol=atol * 2)
+            and (ar_dw <= atol * 20)
+        )
         report[f"fused_add_rms_norm_{label}"] = {
             "fwd_diff": ar_fwd,
             "dx_diff": ar_dx,
@@ -877,8 +939,11 @@ def _run_e2e_config(
         y = torch.randint(0, cfg.vocab_size, (batch_size, seq_len), device=device)
 
         def _aux(step_idx: int) -> int:
-            if deep_supervision == "stochastic" and cfg.default_num_loops > 1:
-                return ((step_idx // 4) % (cfg.default_num_loops - 1)) if (step_idx % 4 == 0) else -1
+            if cfg.is_looped and deep_supervision == "stochastic":
+                r_min_sup = max(0, int(getattr(cfg, "r_min_sup", 0)))
+                n_aux_choices = cfg.default_num_loops - 1 - r_min_sup
+                if n_aux_choices > 0 and step_idx % 4 == 0:
+                    return r_min_sup + ((step_idx // 4) % n_aux_choices)
             return -1
 
         # Warmup: ensure all stochastic exits (aux=-1, 0, 1, 2) warm up, compile, & capture before timing

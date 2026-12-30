@@ -33,6 +33,7 @@ import threading
 import time
 import urllib.parse
 import uuid
+from collections import OrderedDict
 from pathlib import Path
 from typing import Any, Iterable, Optional
 
@@ -42,6 +43,74 @@ CHECKPOINT_FORMAT_VERSION = 1
 
 _CKPT_STEP_RE_PREFIX = "ckpt_step_"
 _JAX_TAR_SUFFIXES = (".tar.gz", ".tgz", ".tar")
+
+
+class RemoteCheckpointError(RuntimeError):
+    """Raised when remote checkpoint HTTP access fails with auth/5xx/network error."""
+
+    def __init__(self, message: str, *, status_code: Optional[int] = None) -> None:
+        super().__init__(message)
+        self.status_code = status_code
+
+
+def _as_contiguous_preserve_0d(value: Any) -> np.ndarray:
+    """Keep 0-d scalar arrays at shape () while making >=1-d arrays contiguous."""
+    arr = np.asarray(value)
+    return arr if arr.ndim == 0 else np.ascontiguousarray(arr)
+
+
+def align_param_scalar_shapes(
+    params: dict[str, Any],
+    reference_params: dict[str, Any],
+) -> dict[str, Any]:
+    """Squeeze legacy (1,) scalar leaves back to () when reference_params expects ()."""
+    import jax.numpy as jnp
+
+    out = dict(params)
+    for k, ref_v in reference_params.items():
+        if k not in out:
+            continue
+        cur_v = out[k]
+        ref_shape = getattr(ref_v, "shape", None)
+        cur_shape = getattr(cur_v, "shape", None)
+        if ref_shape == () and cur_shape == (1,):
+            if isinstance(cur_v, np.ndarray):
+                out[k] = cur_v.reshape(())
+            else:
+                out[k] = jnp.reshape(cur_v, ())
+    return out
+
+
+def align_pytree_scalar_shapes(tree: Any, reference_tree: Any) -> Any:
+    """Squeeze legacy (1,) leaves back to () when matching leaves in reference_tree are ()."""
+    import jax
+    import jax.numpy as jnp
+
+    if tree is None or reference_tree is None:
+        return tree
+    try:
+        leaves, treedef = jax.tree_util.tree_flatten(tree)
+        ref_leaves, ref_treedef = jax.tree_util.tree_flatten(reference_tree)
+    except Exception:
+        return tree
+    if treedef != ref_treedef or len(leaves) != len(ref_leaves):
+        return tree
+    changed = False
+    new_leaves = []
+    for cur_v, ref_v in zip(leaves, ref_leaves):
+        ref_shape = getattr(ref_v, "shape", None)
+        cur_shape = getattr(cur_v, "shape", None)
+        if ref_shape == () and cur_shape == (1,):
+            changed = True
+            if isinstance(cur_v, np.ndarray):
+                new_leaves.append(cur_v.reshape(()))
+            else:
+                new_leaves.append(jnp.reshape(cur_v, ()))
+        else:
+            new_leaves.append(cur_v)
+    if not changed:
+        return tree
+    return jax.tree_util.tree_unflatten(treedef, new_leaves)
 
 
 # ---------------------------------------------------------------------------
@@ -188,7 +257,7 @@ def jax_params_to_torch_state_dict(
     for k, v in params.items():
         if k.endswith("engram_table.canon_table"):
             continue  # canon table is added explicitly below
-        arr = np.ascontiguousarray(_param_to_numpy(v))
+        arr = _as_contiguous_preserve_0d(_param_to_numpy(v))
         if not np.issubdtype(arr.dtype, np.floating):
             arr = arr.astype(np.float32)
         if not arr.flags.writeable:
@@ -225,6 +294,7 @@ def _unfuse_state_dict_torch(sd: dict[str, Any], cfg: Any) -> dict[str, Any]:
     q_dim = int(cfg.n_heads) * int(cfg.head_dim)
     kv_dim = int(cfg.n_kv_heads) * int(cfg.head_dim)
     d_ff = int(cfg.d_ff)
+    d_emb = int(cfg.d_emb)
     out = dict(sd)
     for k in list(out.keys()):
         if k.endswith(".attn.qkv_proj.weight"):
@@ -240,6 +310,34 @@ def _unfuse_state_dict_torch(sd: dict[str, Any], cfg: Any) -> dict[str, Any]:
             w_g, w_u = w_gu.split((d_ff, d_ff), dim=0)
             out[prefix + "gate_proj.weight"] = w_g.contiguous()
             out[prefix + "up_proj.weight"] = w_u.contiguous()
+        elif k.endswith("emb_proj_out_quad.weight"):
+            prefix = k[: -len("emb_proj_out_quad.weight")]
+            w_fused = out.pop(k)
+            if w_fused.shape[0] == 2 * d_emb:
+                w_out, w_quad = w_fused.split(d_emb, dim=0)
+                out[prefix + "emb_proj_out.weight"] = w_out.contiguous()
+                out[prefix + "emb_proj_quad.weight"] = w_quad.contiguous()
+            else:
+                out[prefix + "emb_proj_out.weight"] = w_fused.contiguous()
+        elif k.endswith(".attn.qkv_gate_proj.weight"):
+            prefix = k[: -len("qkv_gate_proj.weight")]
+            w_fused = out.pop(k)
+            qkv_rows = q_dim + 2 * kv_dim
+            if w_fused.shape[0] > qkv_rows:
+                w_qkv, w_g = w_fused.split((qkv_rows, w_fused.shape[0] - qkv_rows), dim=0)
+                out[prefix + "qkv_proj.weight"] = w_qkv.contiguous()
+                out[prefix + "gate_proj.weight"] = w_g.contiguous()
+                gb_new = prefix + "attn_gate_bias"
+                gb_old = prefix + "qkv_gate_proj.bias"
+                if gb_new in out:
+                    out[prefix + "gate_proj.bias"] = out.pop(gb_new).contiguous()
+                elif gb_old in out:
+                    b_fused = out.pop(gb_old)
+                    out[prefix + "gate_proj.bias"] = b_fused[qkv_rows:].contiguous()
+            else:
+                out[prefix + "qkv_proj.weight"] = w_fused.contiguous()
+                out.pop(prefix + "qkv_gate_proj.bias", None)
+                out.pop(prefix + "attn_gate_bias", None)
 
     for k in list(out.keys()):
         if k == "engram_table.table.weight" or k.endswith(".engram_table.table.weight"):
@@ -433,7 +531,7 @@ def torch_state_dict_to_jax_params(
         arr = _tensor_to_np(v)
         if not np.issubdtype(arr.dtype, np.floating):
             continue  # skip non-trainable integer buffers
-        params[k] = jnp.array(np.ascontiguousarray(arr), dtype=jnp.float32, copy=True)
+        params[k] = jnp.array(_as_contiguous_preserve_0d(arr), dtype=jnp.float32, copy=True)
     return params, canon_table
 
 
@@ -732,7 +830,7 @@ def _deserialize_rng_key(spec: Optional[dict[str, Any]]) -> Any:
 
 def _save_params_file(dir_path: Path, params: dict[str, Any]) -> str:
     """Save params as safetensors (preferred) or npz fallback. Returns the filename used."""
-    arrays = {k: np.ascontiguousarray(_param_to_numpy(v)) for k, v in params.items()}
+    arrays = {k: _as_contiguous_preserve_0d(_param_to_numpy(v)) for k, v in params.items()}
     st_path = dir_path / "params.safetensors"
     try:
         from safetensors.numpy import save_file as st_save_file
@@ -949,26 +1047,11 @@ def _save_jax_checkpoint_tar_streaming(
 ) -> Path:
     """Write a .tar checkpoint in ONE pass, streaming members straight into the archive.
 
-    The legacy path builds the full file set in a mkdtemp() directory and then re-reads
-    it into the tar (3x disk IO for 1.5-2+ GB checkpoints, blocking the training loop
-    every ckpt-every steps). This serializes each member to memory and writes it
-    directly into the archive (1x IO), then atomically renames into place. Member
-    names and bytes match the directory layout exactly, so `load_jax_checkpoint`
-    reads streaming and legacy archives interchangeably. `.pt` export is not
-    supported here (callers use the directory path for exports).
+    Serializes and writes one archive member at a time (params, then opt_state, then
+    canon_table, then meta.json) and releases each member buffer before building the
+    next, keeping peak host RAM bounded to a single member instead of holding both
+    params and optimizer state serialized in memory simultaneously.
     """
-    arrays = {k: np.ascontiguousarray(_param_to_numpy(v)) for k, v in params.items()}
-    try:
-        from safetensors.numpy import save as st_save_bytes
-
-        params_bytes = st_save_bytes(arrays)
-        params_name = "params.safetensors"
-    except Exception:
-        buf = io.BytesIO()
-        np.savez(buf, **arrays)
-        params_bytes = buf.getvalue()
-        params_name = "params.npz"
-
     meta: dict[str, Any] = {
         "format": "jax_pretrain_checkpoint",
         "format_version": CHECKPOINT_FORMAT_VERSION,
@@ -981,38 +1064,62 @@ def _save_jax_checkpoint_tar_streaming(
         "rng_key": _serialize_rng_key(rng_key),
         "data_state": _to_jsonable(data_state) if data_state is not None else None,
         "files": {},
+        "opt_treedef_spec": None,
     }
-    meta["files"]["params"] = params_name
-
-    members: list[tuple[str, bytes]] = [(params_name, params_bytes)]
-    if opt_state is not None:
-        opt_arrays, opt_info = _opt_state_arrays(opt_state)
-        buf = io.BytesIO()
-        np.savez(buf, **opt_arrays)
-        members.append(("opt_state.npz", buf.getvalue()))
-        meta["files"]["opt_state"] = "opt_state.npz"
-        meta["opt_treedef_spec"] = opt_info
-    else:
-        meta["opt_treedef_spec"] = None
-
-    if canon_table is not None:
-        buf = io.BytesIO()
-        np.save(buf, np.asarray(canon_table, dtype=np.int64))
-        members.append(("canon_table.npy", buf.getvalue()))
-        meta["files"]["canon_table"] = "canon_table.npy"
-
     if extra_meta:
         meta["extra"] = _to_jsonable(extra_meta)
-
-    members.append(("meta.json", json.dumps(meta, indent=2, sort_keys=True).encode("utf-8")))
 
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = _unique_tmp_path(path)
     mode = "w:gz" if path.name.endswith((".tar.gz", ".tgz")) else "w"
     try:
-        with tarfile.open(tmp, mode) as tf:
-            for name, data in members:
-                _tar_add_bytes(tf, name, data)
+        with open(tmp, "wb") as raw_f:
+            with tarfile.open(fileobj=raw_f, mode=mode) as tf:
+                # 1. Model parameters
+                arrays = {k: _as_contiguous_preserve_0d(_param_to_numpy(v)) for k, v in params.items()}
+                try:
+                    from safetensors.numpy import save as st_save_bytes
+
+                    params_bytes = st_save_bytes(arrays)
+                    params_name = "params.safetensors"
+                except Exception:
+                    buf = io.BytesIO()
+                    np.savez(buf, **arrays)
+                    params_bytes = buf.getvalue()
+                    params_name = "params.npz"
+                del arrays
+                meta["files"]["params"] = params_name
+                _tar_add_bytes(tf, params_name, params_bytes)
+                del params_bytes
+
+                # 2. Optimizer state (serialized only after params buffer is freed)
+                if opt_state is not None:
+                    opt_arrays, opt_info = _opt_state_arrays(opt_state)
+                    buf = io.BytesIO()
+                    np.savez(buf, **opt_arrays)
+                    del opt_arrays
+                    opt_bytes = buf.getvalue()
+                    del buf
+                    _tar_add_bytes(tf, "opt_state.npz", opt_bytes)
+                    del opt_bytes
+                    meta["files"]["opt_state"] = "opt_state.npz"
+                    meta["opt_treedef_spec"] = opt_info
+
+                # 3. Optional canonicalization table
+                if canon_table is not None:
+                    buf = io.BytesIO()
+                    np.save(buf, np.asarray(canon_table, dtype=np.int64))
+                    canon_bytes = buf.getvalue()
+                    del buf
+                    _tar_add_bytes(tf, "canon_table.npy", canon_bytes)
+                    del canon_bytes
+                    meta["files"]["canon_table"] = "canon_table.npy"
+
+                # 4. Metadata written last once all member filenames are finalized
+                meta_bytes = json.dumps(meta, indent=2, sort_keys=True).encode("utf-8")
+                _tar_add_bytes(tf, "meta.json", meta_bytes)
+            raw_f.flush()
+            os.fsync(raw_f.fileno())
         os.replace(tmp, path)
     except Exception:
         try:
@@ -1109,6 +1216,7 @@ def load_jax_checkpoint(
     *,
     load_opt_state: bool = True,
     device: Any = None,
+    reference_params: Optional[dict[str, Any]] = None,
 ) -> dict[str, Any]:
     """Load a checkpoint written by ``save_jax_checkpoint`` (directory or .tar archive).
 
@@ -1118,9 +1226,6 @@ def load_jax_checkpoint(
     ``tokens_seen``, ``val_ppl``, ``best_val_ppl``, ``param_counts``, ``data_state``,
     and ``path``.
     """
-    import jax
-    import jax.numpy as jnp
-
     path = Path(path)
     tmp_dir: Optional[Path] = None
     if path.is_file() and path.name.endswith((".tar", ".tar.gz", ".tgz")):
@@ -1132,12 +1237,12 @@ def load_jax_checkpoint(
             children = [c for c in root.iterdir()]
             if len(children) == 1 and children[0].is_dir():
                 root = children[0]
-            return _load_jax_checkpoint_dir(root, path, load_opt_state, device)
+            return _load_jax_checkpoint_dir(root, path, load_opt_state, device, reference_params)
         finally:
             shutil.rmtree(tmp_dir, ignore_errors=True)
     if not path.is_dir():
         raise FileNotFoundError(f"JAX checkpoint not found or unsupported: {path}")
-    return _load_jax_checkpoint_dir(path, path, load_opt_state, device)
+    return _load_jax_checkpoint_dir(path, path, load_opt_state, device, reference_params)
 
 
 def _load_jax_checkpoint_dir(
@@ -1145,6 +1250,7 @@ def _load_jax_checkpoint_dir(
     original_path: Path,
     load_opt_state: bool,
     device: Any,
+    reference_params: Optional[dict[str, Any]] = None,
 ) -> dict[str, Any]:
     import jax
     import jax.numpy as jnp
@@ -1155,6 +1261,8 @@ def _load_jax_checkpoint_dir(
     meta = json.loads(meta_path.read_text(encoding="utf-8"))
 
     params_np = _load_params_file(root, meta)
+    if reference_params is not None:
+        params_np = align_param_scalar_shapes(params_np, reference_params)
     if device is not None:
         params = {k: jax.device_put(jnp.asarray(v), device) for k, v in params_np.items()}
     else:
@@ -1190,23 +1298,111 @@ def _load_jax_checkpoint_dir(
 # ---------------------------------------------------------------------------
 
 
-def _http_put_file(local_path: str | Path, remote_url: str, timeout: float = 600) -> None:
-    """HTTP PUT a local file to remote_url. Uses requests, falls back to curl.
+def _is_transient_http_status(status: int) -> bool:
+    return status == 429 or 500 <= status < 600
+
+
+def _verify_tar_checkpoint(tar_path: Path) -> None:
+    """Validate that a downloaded tar archive is readable and contains valid meta.json."""
+    if not tarfile.is_tarfile(tar_path):
+        raise ValueError(f"Downloaded file is not a valid tar archive: {tar_path.name}")
+    with tarfile.open(tar_path) as tf:
+        meta_member = None
+        for m in tf.getmembers():
+            norm = m.name.lstrip("./")
+            if norm == "meta.json" or norm.endswith("/meta.json"):
+                meta_member = m
+                break
+        if meta_member is None or not meta_member.isfile():
+            raise ValueError(f"Downloaded tar archive missing meta.json: {tar_path.name}")
+        fobj = tf.extractfile(meta_member)
+        if fobj is None:
+            raise ValueError(f"Failed to read meta.json from tar archive: {tar_path.name}")
+        meta = json.loads(fobj.read().decode("utf-8"))
+        if not isinstance(meta, dict):
+            raise ValueError(f"Invalid meta.json payload in tar archive: {tar_path.name}")
+
+
+def _http_put_file(
+    local_path: str | Path,
+    remote_url: str,
+    timeout: float = 600,
+    max_retries: int = 3,
+    backoff_s: float = 1.0,
+) -> None:
+    """HTTP PUT a local file to remote_url with retries on transient errors.
 
     Credentials are read from CP_HKUB_TOKEN / CP_HKUB_AUTH / CP_HKUB_USER+CP_HKUB_PASS
     and passed via headers or curl stdin config (never via command-line arguments).
+    Auth failures (401/403) fail immediately without retry.
     """
     local_path = Path(local_path)
+    attempts = max(1, int(max_retries))
     try:
         import requests
     except ImportError:
-        _curl_put_file(local_path, remote_url, timeout)
-        return
+        last_err: Optional[Exception] = None
+        for attempt in range(attempts):
+            try:
+                _curl_put_file(local_path, remote_url, timeout)
+                return
+            except Exception as exc:
+                last_err = exc
+                if attempt + 1 < attempts:
+                    time.sleep(backoff_s * (2**attempt))
+        assert last_err is not None
+        raise RemoteCheckpointError(
+            _sanitize_message(f"HTTP PUT failed for {local_path.name}: {last_err}")
+        ) from last_err
+
     headers = _env_auth_headers()
     auth = _env_auth_tuple()
-    with open(local_path, "rb") as f:
-        resp = requests.put(remote_url, data=f, headers=headers, auth=auth, timeout=timeout)
-    resp.raise_for_status()
+    last_exc: Optional[Exception] = None
+    for attempt in range(attempts):
+        try:
+            with open(local_path, "rb") as f:
+                resp = requests.put(remote_url, data=f, headers=headers, auth=auth, timeout=timeout)
+            status = int(getattr(resp, "status_code", 0) or 0)
+            if status in (401, 403):
+                raise RemoteCheckpointError(
+                    _sanitize_message(
+                        f"HTTP {status} authentication/authorization error uploading {local_path.name} to {remote_url}"
+                    ),
+                    status_code=status,
+                )
+            if _is_transient_http_status(status):
+                last_exc = RemoteCheckpointError(
+                    _sanitize_message(
+                        f"HTTP {status} transient error uploading {local_path.name} to {remote_url}"
+                    ),
+                    status_code=status,
+                )
+                if attempt + 1 < attempts:
+                    time.sleep(backoff_s * (2**attempt))
+                    continue
+                raise last_exc
+            resp.raise_for_status()
+            return
+        except RemoteCheckpointError:
+            raise
+        except requests.HTTPError as exc:
+            status = int(getattr(getattr(exc, "response", None), "status_code", 0) or 0)
+            if status in (401, 403) or not _is_transient_http_status(status):
+                raise RemoteCheckpointError(
+                    _sanitize_message(f"HTTP {status or 'error'} uploading {local_path.name}: {exc}"),
+                    status_code=status or None,
+                ) from exc
+            last_exc = exc
+            if attempt + 1 < attempts:
+                time.sleep(backoff_s * (2**attempt))
+        except Exception as exc:
+            last_exc = exc
+            if attempt + 1 < attempts:
+                time.sleep(backoff_s * (2**attempt))
+    assert last_exc is not None
+    raise RemoteCheckpointError(
+        _sanitize_message(f"HTTP PUT failed after {attempts} attempts for {local_path.name}: {last_exc}")
+    ) from last_exc
 
 
 def _curl_put_file(local_path: Path, remote_url: str, timeout: float) -> None:
@@ -1243,43 +1439,106 @@ def _http_download_to_file(
     auth_headers: Optional[dict[str, str]] = None,
     timeout: float = 300,
     chunk_size: int = 1 << 20,
+    max_retries: int = 3,
+    backoff_s: float = 1.0,
+    verify_tar: Optional[bool] = None,
 ) -> Path:
-    """Stream-download url to dst_path atomically (unique tmp + os.replace)."""
+    """Stream-download url to dst_path atomically with retries and tar integrity check.
+
+    Raises:
+      - ``FileNotFoundError`` on HTTP 404 (genuinely absent remote object).
+      - ``RemoteCheckpointError`` on 401/403 auth errors or persistent 5xx/network errors.
+      - ``ValueError`` if a tar checkpoint fails integrity validation.
+    """
+    import requests
+
     dst_path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = _unique_tmp_path(dst_path)
     headers = dict(auth_headers) if auth_headers else _env_auth_headers()
     auth = None if auth_headers else _env_auth_tuple()
-    try:
-        import requests
+    want_tar_check = (
+        dst_path.name.endswith(_JAX_TAR_SUFFIXES)
+        if verify_tar is None
+        else bool(verify_tar)
+    )
+    attempts = max(1, int(max_retries))
+    last_exc: Optional[Exception] = None
 
-        with requests.get(url, stream=True, headers=headers, auth=auth, timeout=timeout) as resp:
-            resp.raise_for_status()
-            with open(tmp, "wb") as f:
-                for chunk in resp.iter_content(chunk_size=chunk_size):
-                    if chunk:
-                        f.write(chunk)
-                f.flush()
-                os.fsync(f.fileno())
-        os.replace(tmp, dst_path)
-    except Exception:
+    for attempt in range(attempts):
+        tmp = _unique_tmp_path(dst_path)
         try:
-            tmp.unlink(missing_ok=True)
-        except OSError:
-            pass
-        raise
-    return dst_path
+            with requests.get(url, stream=True, headers=headers, auth=auth, timeout=timeout) as resp:
+                status = int(getattr(resp, "status_code", 0) or 0)
+                if status == 404:
+                    raise FileNotFoundError(f"Remote checkpoint not found (HTTP 404): {url}")
+                if status in (401, 403):
+                    raise RemoteCheckpointError(
+                        _sanitize_message(
+                            f"HTTP {status} authentication/authorization error downloading {url}"
+                        ),
+                        status_code=status,
+                    )
+                if _is_transient_http_status(status):
+                    last_exc = RemoteCheckpointError(
+                        _sanitize_message(f"HTTP {status} transient error downloading {url}"),
+                        status_code=status,
+                    )
+                    if attempt + 1 < attempts:
+                        time.sleep(backoff_s * (2**attempt))
+                        continue
+                    raise last_exc
+                resp.raise_for_status()
+                with open(tmp, "wb") as f:
+                    for chunk in resp.iter_content(chunk_size=chunk_size):
+                        if chunk:
+                            f.write(chunk)
+                    f.flush()
+                    os.fsync(f.fileno())
+            if want_tar_check:
+                _verify_tar_checkpoint(tmp)
+            os.replace(tmp, dst_path)
+            return dst_path
+        except (FileNotFoundError, RemoteCheckpointError, ValueError):
+            try:
+                tmp.unlink(missing_ok=True)
+            except OSError:
+                pass
+            raise
+        except requests.HTTPError as exc:
+            try:
+                tmp.unlink(missing_ok=True)
+            except OSError:
+                pass
+            status = int(getattr(getattr(exc, "response", None), "status_code", 0) or 0)
+            if status == 404:
+                raise FileNotFoundError(f"Remote checkpoint not found (HTTP 404): {url}") from exc
+            if status in (401, 403) or not _is_transient_http_status(status):
+                raise RemoteCheckpointError(
+                    _sanitize_message(f"HTTP {status or 'error'} downloading {url}: {exc}"),
+                    status_code=status or None,
+                ) from exc
+            last_exc = exc
+            if attempt + 1 < attempts:
+                time.sleep(backoff_s * (2**attempt))
+        except Exception as exc:
+            try:
+                tmp.unlink(missing_ok=True)
+            except OSError:
+                pass
+            last_exc = exc
+            if attempt + 1 < attempts:
+                time.sleep(backoff_s * (2**attempt))
+    assert last_exc is not None
+    raise RemoteCheckpointError(
+        _sanitize_message(f"Failed to download {url} after {attempts} attempts: {last_exc}")
+    ) from last_exc
 
 
 class AsyncCheckpointUploader:
     """Background-thread HTTP PUT uploader for cp.hkub.us (Kaggle 20 GB disk safe).
 
-    Usage::
-
-        with AsyncCheckpointUploader() as up:
-            up.submit("/kaggle/working/ckpt_latest_jax.tar",
-                      "https://cp.hkub.us/le50m/kairo100m_v2_stage1/ckpt_latest_jax.tar")
-            ...
-            ok = up.wait_all(timeout=300)
+    Coalesces queued uploads targeting the same ``remote_url`` so superseded
+    ``ckpt_latest_jax.tar`` pointers are dropped before hitting the network and
+    their local files are immediately released for disk rotation.
 
     Credentials come from env vars (CP_HKUB_TOKEN / CP_HKUB_AUTH / CP_HKUB_USER +
     CP_HKUB_PASS) and are never printed to logs.
@@ -1289,11 +1548,13 @@ class AsyncCheckpointUploader:
         if max_workers < 1:
             raise ValueError("max_workers must be >= 1")
         self._upload_timeout = float(upload_timeout)
-        self._queue: queue.Queue = queue.Queue()
         self._lock = threading.Lock()
+        self._cond = threading.Condition(self._lock)
+        self._queued_by_url: OrderedDict[str, tuple[str, Path, str]] = OrderedDict()
         self._pending = 0
         self._pending_path_counts: dict[Path, int] = {}
         self._errors: list[str] = []
+        self._failed_urls: dict[str, str] = {}
         self._idle = threading.Event()
         self._idle.set()
         self._closed = False
@@ -1305,17 +1566,34 @@ class AsyncCheckpointUploader:
             t.start()
 
     def submit(self, local_path: str | Path, remote_url: str) -> None:
-        """Queue a file for background upload (non-blocking)."""
+        """Queue a file for background upload (non-blocking), coalescing same-URL entries."""
         resolved = Path(local_path).resolve()
-        with self._lock:
+        url_key = str(remote_url)
+        with self._cond:
             if self._closed:
                 raise RuntimeError("AsyncCheckpointUploader is closed")
-            self._pending += 1
-            self._pending_path_counts[resolved] = (
-                self._pending_path_counts.get(resolved, 0) + 1
-            )
-            self._idle.clear()
-        self._queue.put((str(local_path), resolved, str(remote_url)))
+            existing = self._queued_by_url.get(url_key)
+            if existing is not None:
+                # Supersede the queued upload for this remote URL and release the old path.
+                _, old_resolved, _ = existing
+                old_cnt = self._pending_path_counts.get(old_resolved, 0) - 1
+                if old_cnt <= 0:
+                    self._pending_path_counts.pop(old_resolved, None)
+                else:
+                    self._pending_path_counts[old_resolved] = old_cnt
+                self._pending_path_counts[resolved] = (
+                    self._pending_path_counts.get(resolved, 0) + 1
+                )
+                self._queued_by_url[url_key] = (str(local_path), resolved, url_key)
+                self._queued_by_url.move_to_end(url_key)
+            else:
+                self._queued_by_url[url_key] = (str(local_path), resolved, url_key)
+                self._pending += 1
+                self._pending_path_counts[resolved] = (
+                    self._pending_path_counts.get(resolved, 0) + 1
+                )
+                self._idle.clear()
+            self._cond.notify()
 
     def pending_paths(self) -> set[Path]:
         """Return resolved local file paths currently queued or in-flight for upload."""
@@ -1324,40 +1602,49 @@ class AsyncCheckpointUploader:
 
     def _worker(self) -> None:
         while True:
-            item = self._queue.get()
-            try:
-                if item is None:
+            with self._cond:
+                while not self._queued_by_url and not self._closed:
+                    self._cond.wait()
+                if not self._queued_by_url and self._closed:
                     return
-                local_path, resolved_path, remote_url = item
-                try:
-                    _http_put_file(local_path, remote_url, timeout=self._upload_timeout)
-                except Exception as exc:
-                    msg = _sanitize_message(
-                        f"upload failed for {Path(local_path).name} -> {remote_url}: {exc}"
-                    )
-                    with self._lock:
-                        self._errors.append(msg)
-                    print(f"[ckpt-upload] warning: {msg}", flush=True)
-                finally:
-                    with self._lock:
-                        cnt = self._pending_path_counts.get(resolved_path, 0) - 1
-                        if cnt <= 0:
-                            self._pending_path_counts.pop(resolved_path, None)
-                        else:
-                            self._pending_path_counts[resolved_path] = cnt
-                        self._pending -= 1
-                        if self._pending <= 0:
-                            self._pending = 0
-                            self._idle.set()
+                _, item = self._queued_by_url.popitem(last=False)
+            local_path, resolved_path, remote_url = item
+            try:
+                _http_put_file(local_path, remote_url, timeout=self._upload_timeout)
+            except Exception as exc:
+                msg = _sanitize_message(
+                    f"upload failed for {Path(local_path).name} -> {remote_url}: {exc}"
+                )
+                with self._lock:
+                    self._errors.append(msg)
+                    self._failed_urls[remote_url] = msg
+                print(f"[ckpt-upload] warning: {msg}", flush=True)
+            else:
+                with self._lock:
+                    self._failed_urls.pop(remote_url, None)
             finally:
-                self._queue.task_done()
+                with self._lock:
+                    cnt = self._pending_path_counts.get(resolved_path, 0) - 1
+                    if cnt <= 0:
+                        self._pending_path_counts.pop(resolved_path, None)
+                    else:
+                        self._pending_path_counts[resolved_path] = cnt
+                    self._pending -= 1
+                    if self._pending <= 0:
+                        self._pending = 0
+                        self._idle.set()
 
     def wait_all(self, timeout: Optional[float] = None) -> bool:
-        """Block until all submitted uploads finish. Returns True iff none failed."""
+        """Block until all submitted uploads finish. Returns True iff no unrecovered errors."""
         finished = self._idle.wait(timeout)
         with self._lock:
-            has_errors = bool(self._errors)
+            has_errors = bool(self._failed_urls)
         return bool(finished and not has_errors)
+
+    def clear_errors(self) -> None:
+        with self._lock:
+            self._errors.clear()
+            self._failed_urls.clear()
 
     @property
     def errors(self) -> list[str]:
@@ -1369,13 +1656,14 @@ class AsyncCheckpointUploader:
         with self._lock:
             return self._pending
 
-    def close(self) -> None:
-        with self._lock:
+    def close(self, timeout: float = 30.0) -> None:
+        with self._cond:
             self._closed = True
-        for _ in self._threads:
-            self._queue.put(None)
+            self._cond.notify_all()
+        deadline = time.monotonic() + max(0.1, float(timeout))
         for t in self._threads:
-            t.join(timeout=5.0)
+            rem = max(0.0, deadline - time.monotonic())
+            t.join(timeout=rem)
 
     def __enter__(self) -> "AsyncCheckpointUploader":
         return self
@@ -1488,7 +1776,7 @@ def download_checkpoint(
                         f"{base}/{name}", dst_dir / name,
                         auth_headers=auth_headers, timeout=timeout,
                     )
-                except Exception:
+                except FileNotFoundError:
                     continue
         return None
 

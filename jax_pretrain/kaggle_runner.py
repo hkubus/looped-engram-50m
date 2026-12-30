@@ -35,6 +35,7 @@ import os
 import shutil
 import subprocess
 import sys
+import time
 from pathlib import Path
 from typing import Optional
 
@@ -101,10 +102,19 @@ def load_copyparty_dataset_creds() -> list[str]:
     """Load copyparty basic-auth password from mounted Kaggle dataset ``le50m-cp-cred``.
 
     Sets ``CP_HKUB_USER`` and ``CP_HKUB_PASS`` in env without ever printing values.
+    Ensures ``CP_HKUB_USER`` defaults to ``CP_DEFAULT_USER`` whenever ``CP_HKUB_PASS``
+    is already populated (e.g. via Kaggle Secrets).
     Returns the env var names populated.
     """
-    if os.environ.get("CP_HKUB_PASS"):
-        return []
+    loaded: list[str] = []
+    existing_pass = (os.environ.get("CP_HKUB_PASS") or "").strip()
+    if existing_pass:
+        if os.environ.get("CP_HKUB_PASS") != existing_pass:
+            os.environ["CP_HKUB_PASS"] = existing_pass
+        if not (os.environ.get("CP_HKUB_USER") or "").strip():
+            os.environ["CP_HKUB_USER"] = CP_DEFAULT_USER
+            loaded.append("CP_HKUB_USER")
+        return loaded
     pass_path: Optional[Path] = None
     for cand in CP_PASS_CANDIDATES:
         if cand.is_file():
@@ -125,8 +135,7 @@ def load_copyparty_dataset_creds() -> list[str]:
         return []
     if not pw:
         return []
-    loaded: list[str] = []
-    if not os.environ.get("CP_HKUB_USER"):
+    if not (os.environ.get("CP_HKUB_USER") or "").strip():
         os.environ["CP_HKUB_USER"] = CP_DEFAULT_USER
         loaded.append("CP_HKUB_USER")
     os.environ["CP_HKUB_PASS"] = pw
@@ -151,14 +160,15 @@ def load_kaggle_secrets() -> list[str]:
         loaded.extend(load_copyparty_dataset_creds())
         return loaded
     for name in SECRET_ENV_VARS:
-        if os.environ.get(name):
+        if (os.environ.get(name) or "").strip():
             continue
         try:
             value = client.get_secret(name)
         except Exception:
             continue
-        if value:
-            os.environ[name] = value
+        cleaned = str(value).strip() if value is not None else ""
+        if cleaned:
+            os.environ[name] = cleaned
             loaded.append(name)
     loaded.extend(load_copyparty_dataset_creds())
     return loaded
@@ -243,8 +253,16 @@ def _read_metrics(out_dir: Path) -> list[dict]:
     return records
 
 
-def run_smoke_test(args: argparse.Namespace) -> int:
-    """Fast synthetic benchmark + optional backup-url upload -> resume round-trip."""
+def run_smoke_test(
+    args: argparse.Namespace,
+    *,
+    backup_url_explicit: Optional[bool] = None,
+) -> int:
+    """Fast synthetic benchmark + optional backup-url upload -> resume round-trip.
+
+    Never uploads to the default production ``DEFAULT_BACKUP_URL`` unless the caller
+    explicitly passed ``--backup-url`` on the CLI.
+    """
     import jax
 
     from jax_pretrain import train_tpu
@@ -252,6 +270,22 @@ def run_smoke_test(args: argparse.Namespace) -> int:
     n_dev = jax.device_count()
     backend = jax.default_backend()
     print(f"[smoke] backend={backend} device_count={n_dev} (expect 8 on TPU v5e-8)", flush=True)
+
+    raw_backup_url = str(getattr(args, "backup_url", "") or "").strip()
+    if backup_url_explicit is False:
+        smoke_backup_url = ""
+    elif backup_url_explicit is True:
+        smoke_backup_url = raw_backup_url
+    else:
+        # Direct callers without explicit flag: refuse the production default URL.
+        smoke_backup_url = "" if raw_backup_url == DEFAULT_BACKUP_URL else raw_backup_url
+
+    if not smoke_backup_url and raw_backup_url:
+        print(
+            "[smoke] ignoring default backup-url in --smoke-test mode "
+            "(pass --backup-url explicitly to test remote upload round-trip)",
+            flush=True,
+        )
 
     if Path("/kaggle/working").is_dir():
         base_dir = Path("/kaggle/working/jax_smoke")
@@ -282,8 +316,8 @@ def run_smoke_test(args: argparse.Namespace) -> int:
     ]
     if args.shard_engram:
         smoke_argv.append("--shard-engram")
-    if args.backup_url:
-        smoke_argv += ["--backup-url", args.backup_url]
+    if smoke_backup_url:
+        smoke_argv += ["--backup-url", smoke_backup_url]
     smoke_argv += ["--export-pt" if args.export_pt else "--no-export-pt"]
 
     print(f"[smoke] running {args.smoke_steps} synthetic steps -> {out_dir}", flush=True)
@@ -324,7 +358,7 @@ def run_smoke_test(args: argparse.Namespace) -> int:
             ok = False
 
     # Optional upload -> resume round-trip into a FRESH dir (forces download).
-    if ok and args.backup_url:
+    if ok and smoke_backup_url:
         print("[smoke] testing backup-url upload -> --resume auto round-trip", flush=True)
         rt_argv = list(smoke_argv)
         rt_argv[rt_argv.index("--max-steps") + 1] = str(args.smoke_steps + 2)
@@ -429,6 +463,9 @@ def build_parser() -> argparse.ArgumentParser:
 
 def run_kaggle_session(argv: Optional[list[str]] = None) -> int:
     """Callable entrypoint for Kaggle notebooks; returns the process exit code."""
+    # Start the monotonic wall-clock timer at session entry (before pip installs
+    # and secret/plan setup) so wall budgets stay within the Kaggle hard limit.
+    session_start = time.monotonic()
     raw_argv = list(sys.argv[1:]) if argv is None else list(argv)
     parser = build_parser()
     args, unknown = parser.parse_known_args(raw_argv)
@@ -469,7 +506,7 @@ def run_kaggle_session(argv: Optional[list[str]] = None) -> int:
     )
 
     if want_smoke:
-        return run_smoke_test(args)
+        return run_smoke_test(args, backup_url_explicit=("backup_url" in explicit))
 
     if want_ablate:
         from jax_pretrain import ablate_and_pretrain
@@ -559,7 +596,12 @@ def run_kaggle_session(argv: Optional[list[str]] = None) -> int:
             f"max_wall_minutes={eff_wall})",
             flush=True,
         )
-        return ablate_and_pretrain.main(ab_fwd)
+        prev_start = getattr(ablate_and_pretrain, "_SESSION_START_MONOTONIC", None)
+        ablate_and_pretrain._SESSION_START_MONOTONIC = session_start
+        try:
+            return ablate_and_pretrain.main(ab_fwd)
+        finally:
+            ablate_and_pretrain._SESSION_START_MONOTONIC = prev_start
 
     from jax_pretrain import train_tpu
 
@@ -573,6 +615,7 @@ def run_kaggle_session(argv: Optional[list[str]] = None) -> int:
         "--out-dir", str(parser.get_default("out_dir")),
         "--backup-url", str(parser.get_default("backup_url")),
         "--max-wall-mins", str(parser.get_default("max_wall_mins")),
+        "--session-start-monotonic", f"{session_start:.6f}",
         "--export-pt" if parser.get_default("export_pt") else "--no-export-pt",
     ]
     if plan.get("stage1_variant"):

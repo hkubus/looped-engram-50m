@@ -78,6 +78,7 @@ KD_EVAL_EVERY="${KD_EVAL_EVERY:-0}"
 S3_DATA_DIR="${S3_DATA_DIR:-/workspace/le50m/data/stage3}"
 S3A_MAX_TOKENS="${S3A_MAX_TOKENS:-60000000}"
 S3B_MAX_TOKENS="${S3B_MAX_TOKENS:-80000000}"
+export S3A_MAX_TOKENS S3B_MAX_TOKENS
 
 # Stage 4 GRPO
 GRPO_MAX_STEPS="${GRPO_MAX_STEPS:-150}"
@@ -166,16 +167,26 @@ download_shard() {
   local filename="$1" dest_dir="$2"
   local url="$LOGITS_BASE_URL/$filename"
   local dest="$dest_dir/$filename"
+  local tmp="$dest.tmp"
   if [[ -f "$dest" ]]; then
     log "shard $filename already exists, skipping download"
     return 0
   fi
   log "downloading $filename from $url"
   if command -v aria2c &>/dev/null; then
-    aria2c -x 8 -s 8 -c --dir="$dest_dir" --out="$filename" "$url"
+    aria2c -x 8 -s 8 -c --connect-timeout=30 --timeout=600 --max-tries=4 --retry-wait=5 \
+      --dir="$dest_dir" --out="${filename}.tmp" "$url" || {
+      rm -f "$tmp" "${tmp}.aria2"
+      die "aria2c download failed for $filename ($url)"
+    }
   else
-    curl -C - -o "$dest" "$url"
+    curl -fsSL --connect-timeout 30 --max-time 600 --retry 3 --retry-delay 5 \
+      -C - -o "$tmp" "$url" || {
+      rm -f "$tmp"
+      die "curl download failed for $filename ($url)"
+    }
   fi
+  mv -f "$tmp" "$dest"
 }
 
 # ----------------------------- preflight -----------------------------
@@ -357,6 +368,23 @@ run_stage2_kd() {
 
     log "--- wave $w/$((total_waves - 1)) ---"
 
+    # Compute step count for this wave early so empty/0-step or already-completed
+    # waves skip downloading shards and never pass --max-steps 0 to train_kd.py.
+    local wave_steps=${wave_steps_arr[$w]}
+    local wave_tokens=$((wave_steps * tokens_per_step))
+    if [[ "$PROBE" == "0" ]] && [[ "$wave_steps" -le 0 ]]; then
+      warn "wave $w has 0 steps (tokens=$wave_tokens); skipping to avoid --max-steps 0 fallback"
+      continue
+    fi
+
+    local wave_done_marker="$kd_dir/WAVE_${w}_DONE"
+    if [[ "$PROBE" == "0" ]] && [[ "$DRY_RUN" == "0" ]]; then
+      if [[ -f "$wave_done_marker" ]] || { [[ "$w" -eq 0 ]] && [[ -f "$kd_dir/ckpt_wave0_final.pt" ]] && [[ -f "$kd_dir/ckpt_latest.pt" ]]; }; then
+        log "wave $w already completed (marker or ckpt_wave0_final.pt present); skipping download and training"
+        continue
+      fi
+    fi
+
     # Check disk before downloading: need free_gb >= wave_gb + DISK_SAFETY_GB
     local free_gb
     free_gb=$(check_disk_free_gb "$LOGITS_DIR")
@@ -414,6 +442,11 @@ for name in names:
     actual = h.hexdigest()
     if actual != expected:
         failures.append(f"{name}: sha256 {actual} != {expected}")
+        try:
+            f.unlink()
+            print(f"  REMOVED corrupt shard {name} so retries re-download cleanly", file=sys.stderr)
+        except OSError:
+            pass
     else:
         print(f"  OK {name}")
 if failures:
@@ -422,11 +455,6 @@ if failures:
 print(f"all {len(names)} wave shards verified")
 PYEOF
     fi
-
-    # Compute step counts for proper WSD LR schedule across waves
-    # (pre-computed before the loop to fix 1-step wraparound)
-    local wave_steps=${wave_steps_arr[$w]}
-    local wave_tokens=$((wave_steps * tokens_per_step))
 
     log "wave $w: $wave_tokens tokens = $wave_steps steps (effective total: $effective_total_steps steps)"
 
@@ -470,10 +498,31 @@ PYEOF
     )
 
     if [[ "$w" -eq 0 ]]; then
-      # Wave 0: start fresh from Stage 1 ckpt, run wave_steps steps,
-      # but LR schedule spans full_total_steps
+      # Wave 0: guard against stale ckpt_latest.pt from a different Stage 1 source
+      # checkpoint when --resume auto is active.
+      local s1_src_marker="$kd_dir/.stage1_ckpt_source"
+      local resolved_s1_ckpt="$STAGE1_CKPT"
+      if [[ -e "$STAGE1_CKPT" ]]; then
+        resolved_s1_ckpt="$(readlink -f "$STAGE1_CKPT" 2>/dev/null || echo "$STAGE1_CKPT")"
+      fi
+      if [[ "$DRY_RUN" == "0" ]]; then
+        if [[ -f "$kd_dir/ckpt_latest.pt" ]]; then
+          if [[ -f "$s1_src_marker" ]]; then
+            local prev_s1_ckpt
+            prev_s1_ckpt="$(cat "$s1_src_marker")"
+            if [[ "$prev_s1_ckpt" != "$resolved_s1_ckpt" ]]; then
+              die "wave 0 found existing $kd_dir/ckpt_latest.pt trained from $prev_s1_ckpt, not $resolved_s1_ckpt; clean $kd_dir before switching Stage 1 checkpoints"
+            fi
+          else
+            die "wave 0 found untracked stale $kd_dir/ckpt_latest.pt without $s1_src_marker; clean $kd_dir or mark completed wave 0 before resuming"
+          fi
+        else
+          printf '%s\n' "$resolved_s1_ckpt" > "$s1_src_marker"
+        fi
+      fi
+      # Start fresh (or resume verified wave-0 crash) from Stage 1 ckpt, run
+      # wave_steps steps, while LR schedule spans full_total_steps.
       kd_args+=(--student-ckpt "$STAGE1_CKPT")
-      # P2 fix: probe mode replaces wave_steps with PROBE_STEPS (no duplicate --max-steps)
       if [[ "$PROBE" == "1" ]]; then
         log "probe mode: running $PROBE_STEPS steps only for wave 0"
         kd_args+=(--max-steps "$PROBE_STEPS" --lr-total-steps "$full_total_steps")
@@ -510,12 +559,13 @@ PYEOF
       fi
       log "wave $w checkpoint verified: $kd_dir/ckpt_latest.pt"
 
-      # P1 fix: rename wave-0 ckpt_final.pt to ckpt_wave0_final.pt so a
-      # wave-1 crash never leaves a misleading ckpt_final.pt from wave 0.
       if [[ "$w" -eq 0 ]] && [[ -f "$kd_dir/ckpt_final.pt" ]]; then
         mv "$kd_dir/ckpt_final.pt" "$kd_dir/ckpt_wave0_final.pt"
         log "renamed wave 0 ckpt_final.pt -> ckpt_wave0_final.pt"
       fi
+
+      touch "$wave_done_marker"
+      log "wave $w completion marker written: $wave_done_marker"
 
       # Delete wave shards after checkpoint verification (except last wave)
       if [[ "$w" -lt $((total_waves - 1)) ]]; then
@@ -689,27 +739,30 @@ run_evals() {
   local eval_dir="$WORK_ROOT/evals/$stage_tag"
   mkdir -p "$eval_dir"
 
-  log "=== evals after $stage_tag (ckpt: $ckpt) ==="
+  # Run multi-loop MC and reasoning evals in a single process each (avoiding
+  # redundant model loads across loop counts).
+  local loops_csv
+  loops_csv="$(echo "$EVAL_LOOPS" | tr ' ' ',' | sed 's/,,*/,/g; s/^,//; s/,$//')"
 
-  for r in $EVAL_LOOPS; do
-    log "eval_mc at R=$r"
-    run "$PYTHON" eval_mc.py \
-      --checkpoint "$ckpt" \
-      --tasks "$EVAL_TASKS_MC" \
-      --num-loops "$r" \
-      --limit "$EVAL_LIMIT" \
-      --dtype bf16 \
-      --out-json "$eval_dir/mc_r${r}.json"
+  log "=== evals after $stage_tag (ckpt: $ckpt, loops: $loops_csv) ==="
 
-    log "eval_reasoning at R=$r"
-    run "$PYTHON" eval_reasoning.py \
-      --checkpoint "$ckpt" \
-      --tasks "$EVAL_TASKS_REASONING" \
-      --num-loops "$r" \
-      --limit "$EVAL_LIMIT" \
-      --dtype bf16 \
-      --output "$eval_dir/reasoning_r${r}.json"
-  done
+  log "eval_mc with --loop-ensemble $loops_csv"
+  run "$PYTHON" eval_mc.py \
+    --checkpoint "$ckpt" \
+    --tasks "$EVAL_TASKS_MC" \
+    --loop-ensemble "$loops_csv" \
+    --limit "$EVAL_LIMIT" \
+    --dtype bf16 \
+    --out-json "$eval_dir/mc_ensemble.json"
+
+  log "eval_reasoning with --num-loops $loops_csv"
+  run "$PYTHON" eval_reasoning.py \
+    --checkpoint "$ckpt" \
+    --tasks "$EVAL_TASKS_REASONING" \
+    --num-loops "$loops_csv" \
+    --limit "$EVAL_LIMIT" \
+    --dtype bf16 \
+    --output "$eval_dir/reasoning_loops.json"
 }
 
 # ----------------------------- backup to ct131 -----------------------------
@@ -724,21 +777,35 @@ backup_to_ct131() {
   log "=== backup $stage_name -> ct131:$target_dir ==="
 
   if [[ -n "$BACKUP_UPLOAD_URL" ]]; then
-    # HTTP PUT upload path (if provided)
-    log "uploading via HTTP PUT to $BACKUP_UPLOAD_URL/$stage_name/"
+    # Recursive HTTP PUT upload path (covers nested stage3/stage3a, stage3b, etc.)
+    log "uploading recursively via HTTP PUT to $BACKUP_UPLOAD_URL/$stage_name/"
     if [[ "$DRY_RUN" == "1" ]]; then
-      log "[dry-run] would run: curl -X PUT --data-binary @file $BACKUP_UPLOAD_URL/$stage_name/ckpt_final.pt"
+      log "[dry-run] would recursively upload ckpt_*.pt under $src_dir via curl -fsS -T to $BACKUP_UPLOAD_URL/$stage_name/"
       return 0
     fi
-    for f in "$src_dir"/ckpt_*.pt; do
-      [[ -f "$f" ]] || continue
-      local fname=$(basename "$f")
-      log "  uploading $fname ..."
-      curl -fsSL -X PUT --data-binary "@$f" \
-        "$BACKUP_UPLOAD_URL/$stage_name/$fname" || \
-        warn "failed to upload $fname (continuing)"
-    done
-    log "http upload complete"
+    local uploaded_count=0
+    local failed_count=0
+    local f rel_path
+    while IFS= read -r -d '' f; do
+      rel_path="${f#"$src_dir"/}"
+      log "  uploading $rel_path ..."
+      if curl -fsS -T "$f" \
+        --connect-timeout 30 --max-time 600 --retry 3 --retry-delay 5 \
+        -o /dev/null \
+        "$BACKUP_UPLOAD_URL/$stage_name/$rel_path"; then
+        uploaded_count=$((uploaded_count + 1))
+      else
+        warn "failed to upload $rel_path"
+        failed_count=$((failed_count + 1))
+      fi
+    done < <(find "$src_dir" -type f -name 'ckpt_*.pt' -print0 | sort -z)
+    if [[ "$uploaded_count" -eq 0 ]]; then
+      die "http backup found or uploaded 0 checkpoint files under $src_dir"
+    fi
+    if [[ "$failed_count" -gt 0 ]]; then
+      die "http backup had $failed_count failed upload(s) under $src_dir ($uploaded_count succeeded)"
+    fi
+    log "http upload complete ($uploaded_count checkpoint file(s))"
     return 0
   fi
 
@@ -796,7 +863,17 @@ main() {
       local s3_final
       s3_final="$(resolve_stage3_final_ckpt)" || true
       log "post-stage-3 evals resolve final artifact -> $s3_final"
-      run_evals "after_stage3" "$s3_final"
+      local reuse_s3_evals=0
+      if [[ "${FORCE_POST_STAGE3_EVALS:-0}" != "1" ]] && [[ -d "$WORK_ROOT/stage3/evals" ]]; then
+        if find "$WORK_ROOT/stage3/evals" -maxdepth 2 -type f -name '*.json' | grep -q .; then
+          reuse_s3_evals=1
+        fi
+      fi
+      if [[ "$reuse_s3_evals" == "1" ]]; then
+        log "skipping duplicate post-stage-3 evals (run_stage3_sft.sh already produced JSON evals under $WORK_ROOT/stage3/evals; set FORCE_POST_STAGE3_EVALS=1 to force re-run)"
+      else
+        run_evals "after_stage3" "$s3_final"
+      fi
     fi
     if [[ "$BACKUP_TO_CT131" == "1" ]]; then
       backup_to_ct131 "$WORK_ROOT/stage3" "stage3_sft"
