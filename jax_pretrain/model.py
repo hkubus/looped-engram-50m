@@ -16,6 +16,7 @@ FourierStepConditioner, gate logits, and CE/z-loss are computed in FP32.
 
 from __future__ import annotations
 
+import dataclasses
 import math
 from typing import Any, Optional
 
@@ -284,9 +285,24 @@ def _splash_causal_gqa_attention(
     )
     # Fused backward kernel: without it SplashAttention falls back to a slow
     # two-pass bwd that materializes [H, T, T] probabilities per head.
-    block_sizes = splash_attention.BlockSizes.get_default().replace(
-        use_fused_bwd_kernel=True
-    )
+    # BlockSizes construction differs across jax releases: newer ones expose a
+    # .replace() helper, dataclass-based ones need dataclasses.replace, and
+    # releases that validate dq tiles against the fused kernel need them cleared.
+    _bs = splash_attention.BlockSizes.get_default()
+
+    def _fused_bwd_blocks(bs, **kw):
+        if hasattr(bs, "replace"):
+            return bs.replace(**kw)
+        if dataclasses.is_dataclass(bs):
+            return dataclasses.replace(bs, **kw)
+        return bs._replace(**kw)
+
+    try:
+        block_sizes = _fused_bwd_blocks(_bs, use_fused_bwd_kernel=True)
+    except (TypeError, ValueError):
+        block_sizes = _fused_bwd_blocks(
+            _bs, use_fused_bwd_kernel=True, block_q_dq=None, block_kv_dq=None
+        )
     splash_fn = splash_attention.make_splash_mha_single_device(
         mask, block_sizes=block_sizes, interpret=interpret
     )
