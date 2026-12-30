@@ -31,7 +31,13 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
-from config import ModelConfig, QWEN_TOKENIZER_NAME, get_preset_config
+from config import (
+    ModelConfig,
+    QWEN_EOT_TOKEN_ID,
+    QWEN_IM_END_TOKEN_ID,
+    QWEN_TOKENIZER_NAME,
+    get_preset_config,
+)
 from data import BinShardStream, CUDAStreamPrefetcher, parse_source_weights
 from fp8_utils import apply_fp8_training
 from logit_shards import (
@@ -810,6 +816,277 @@ class VLLMTeacherClient:
         return topk_idx, topk_vals
 
 
+def _format_gkd_chatml_prompt(messages: list[dict[str, Any]]) -> tuple[str, Optional[str]]:
+    """Format ChatML prompt messages up to the assistant generation turn.
+
+    If the trailing message has role 'assistant', it is separated as an optional
+    off-policy reference completion (appending `<|im_end|>`).
+    """
+    msgs = [m for m in messages if isinstance(m, dict) and m.get("role") and m.get("content") is not None]
+    ref_comp: Optional[str] = None
+    if msgs and str(msgs[-1]["role"]).strip().lower() == "assistant":
+        ref_comp = f"{msgs[-1]['content']}<|im_end|>"
+        msgs = msgs[:-1]
+    parts = [f"<|im_start|>{m['role']}\n{m['content']}<|im_end|>\n" for m in msgs]
+    parts.append("<|im_start|>assistant\n")
+    return "".join(parts), ref_comp
+
+
+class GKDPromptStream:
+    """Seeded cyclic prompt stream for on-policy Generalized Knowledge Distillation (GKD).
+
+    Accepts a JSONL file whose rows contain either:
+      - pre-tokenized `prompt_ids` / `input_ids` (and optional `completion_ids`),
+      - ChatML `messages` list, or
+      - raw `prompt` / `text` string.
+    """
+
+    def __init__(
+        self,
+        jsonl_path: str,
+        tokenizer: Any = None,
+        seed: int = 42,
+        vocab_size: Optional[int] = None,
+    ) -> None:
+        self.jsonl_path = str(jsonl_path)
+        self.seed = int(seed)
+        self.vocab_size = int(vocab_size) if vocab_size is not None else None
+        self._items: list[tuple[list[int], Optional[list[int]]]] = []
+
+        path = Path(self.jsonl_path)
+        if not path.is_file():
+            raise FileNotFoundError(f"GKD prompts JSONL not found: {self.jsonl_path}")
+
+        with path.open("r", encoding="utf-8") as fh:
+            for raw_line in fh:
+                line = raw_line.strip()
+                if not line:
+                    continue
+                row = json.loads(line)
+                prompt_ids: Optional[list[int]] = None
+                comp_ids: Optional[list[int]] = None
+                if "prompt_ids" in row or "input_ids" in row:
+                    raw_ids = row.get("prompt_ids", row.get("input_ids"))
+                    if isinstance(raw_ids, list) and len(raw_ids) > 0:
+                        prompt_ids = [int(t) for t in raw_ids]
+                    raw_comp = row.get("completion_ids")
+                    if isinstance(raw_comp, list) and len(raw_comp) > 0:
+                        comp_ids = [int(t) for t in raw_comp]
+                elif isinstance(row.get("messages"), list) and row["messages"]:
+                    if tokenizer is None:
+                        raise ValueError(
+                            "GKDPromptStream requires a tokenizer for text/messages JSONL rows"
+                        )
+                    p_txt, c_txt = _format_gkd_chatml_prompt(row["messages"])
+                    prompt_ids = list(tokenizer.encode(p_txt, add_special_tokens=False))
+                    if c_txt:
+                        comp_ids = list(tokenizer.encode(c_txt, add_special_tokens=False))
+                else:
+                    p_txt = row.get("prompt") if row.get("prompt") is not None else row.get("text")
+                    if isinstance(p_txt, str) and p_txt:
+                        if tokenizer is None:
+                            raise ValueError(
+                                "GKDPromptStream requires a tokenizer for prompt/text JSONL rows"
+                            )
+                        prompt_ids = list(tokenizer.encode(p_txt, add_special_tokens=False))
+                        c_txt = row.get("completion")
+                        if isinstance(c_txt, str) and c_txt:
+                            comp_ids = list(tokenizer.encode(c_txt, add_special_tokens=False))
+
+                if not prompt_ids:
+                    continue
+                if self.vocab_size is not None:
+                    if any(t < 0 or t >= self.vocab_size for t in prompt_ids):
+                        raise ValueError(
+                            f"GKD prompt token ID out of range [0, {self.vocab_size})"
+                        )
+                    if comp_ids and any(t < 0 or t >= self.vocab_size for t in comp_ids):
+                        raise ValueError(
+                            f"GKD completion token ID out of range [0, {self.vocab_size})"
+                        )
+                self._items.append((prompt_ids, comp_ids))
+
+        if not self._items:
+            raise ValueError(f"No valid prompts found in GKD JSONL: {self.jsonl_path}")
+
+        self._epoch = 0
+        self._pos = 0
+        self._order: list[int] = []
+        self._reshuffle()
+
+    def _reshuffle(self) -> None:
+        self._order = list(range(len(self._items)))
+        rng = random.Random(self.seed + self._epoch)
+        rng.shuffle(self._order)
+        self._pos = 0
+
+    def next_prompt_batch(self, batch_size: int) -> list[tuple[list[int], Optional[list[int]]]]:
+        out: list[tuple[list[int], Optional[list[int]]]] = []
+        for _ in range(int(batch_size)):
+            if self._pos >= len(self._order):
+                self._epoch += 1
+                self._reshuffle()
+            out.append(self._items[self._order[self._pos]])
+            self._pos += 1
+        return out
+
+    def state_dict(self) -> dict[str, Any]:
+        return {"epoch": self._epoch, "pos": self._pos}
+
+    def load_state_dict(self, state: dict[str, Any]) -> None:
+        self._epoch = int(state.get("epoch", 0))
+        self._reshuffle()
+        self._pos = min(max(0, int(state.get("pos", 0))), len(self._order))
+
+
+def _sample_gkd_next_token(
+    logits: torch.Tensor,
+    temperature: float = 0.7,
+    top_p: float = 0.95,
+) -> torch.Tensor:
+    """Sample (B, 1) next tokens from (B, V) logits with optional temperature and top-p."""
+    if temperature <= 0.0:
+        return logits.argmax(dim=-1, keepdim=True)
+    scaled = logits.float() / float(temperature)
+    if 0.0 < top_p < 1.0:
+        sorted_logits, sorted_idx = torch.sort(scaled, descending=True, dim=-1)
+        probs = F.softmax(sorted_logits, dim=-1)
+        cum_probs = probs.cumsum(dim=-1)
+        remove = cum_probs > float(top_p)
+        remove[..., 1:] = remove[..., :-1].clone()
+        remove[..., 0] = False
+        sorted_logits = sorted_logits.masked_fill(remove, float("-inf"))
+        filtered_probs = F.softmax(sorted_logits, dim=-1)
+        sampled_pos = torch.multinomial(filtered_probs, num_samples=1)
+        return sorted_idx.gather(-1, sampled_pos)
+    probs = F.softmax(scaled, dim=-1)
+    return torch.multinomial(probs, num_samples=1)
+
+
+def generate_on_policy_gkd_batch(
+    student: nn.Module,
+    prompt_batch: list[tuple[list[int], Optional[list[int]]]],
+    *,
+    seq_len: int,
+    max_new_tokens: int,
+    temperature: float = 0.7,
+    top_p: float = 0.95,
+    num_loops: Optional[int] = None,
+    device: torch.device,
+    pad_token_id: int = 0,
+    eos_token_ids: Optional[set[int]] = None,
+    autocast_ctx=nullcontext,
+    on_policy: bool = True,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Generate on-policy student rollouts and pack into right-padded `(x, y, kl_mask)`.
+
+    Rollout generation uses left-padded batched KV-cached decode on `student`, then
+    re-packs `[prompt_i + completion_i]` right-padded for teacher scoring and student
+    gradient passes so causal attention never leaks padding into any real token.
+    `kl_mask` is True exclusively on completion target positions, and `y` is masked
+    to `-100` on prompt and right-pad positions.
+    """
+    B = len(prompt_batch)
+    if B == 0:
+        raise ValueError("prompt_batch must be non-empty")
+    seq_cap = max(2, int(seq_len))
+    max_new = max(1, min(int(max_new_tokens), seq_cap - 1))
+    max_prompt_cap = max(1, seq_cap - max_new)
+    eos_set = set(eos_token_ids or ())
+
+    prompts: list[list[int]] = []
+    completions: list[list[int]] = []
+    use_off_policy = (not on_policy) and all(
+        c is not None and len(c) > 0 for _, c in prompt_batch
+    )
+
+    for p_ids, c_ids in prompt_batch:
+        p_trim = list(p_ids[-max_prompt_cap:]) if len(p_ids) > max_prompt_cap else list(p_ids)
+        prompts.append(p_trim)
+        if use_off_policy:
+            assert c_ids is not None
+            avail = max(1, seq_cap - len(p_trim))
+            completions.append(list(c_ids[:avail]))
+
+    if not use_off_policy:
+        max_p = max(len(p) for p in prompts)
+        gen_steps = max(1, min(max_new, seq_cap - max_p))
+        padded_prompts = torch.full((B, max_p), int(pad_token_id), dtype=torch.long, device=device)
+        attn_mask = torch.zeros((B, max_p), dtype=torch.bool, device=device)
+        for b, p_ids in enumerate(prompts):
+            lp = len(p_ids)
+            padded_prompts[b, max_p - lp :] = torch.tensor(p_ids, dtype=torch.long, device=device)
+            attn_mask[b, max_p - lp :] = True
+
+        was_training = student.training
+        student.eval()
+        gen_cols: list[list[int]] = [[] for _ in range(B)]
+        finished = [False] * B
+        try:
+            with torch.no_grad(), autocast_ctx():
+                out = student(
+                    padded_prompts,
+                    num_loops=num_loops,
+                    return_logits=True,
+                    use_cache=True,
+                    attention_mask=attn_mask,
+                )
+                cache = out.past_key_values
+                assert out.logits is not None
+                next_logits = out.logits[:, -1, :]
+                for step_i in range(gen_steps):
+                    next_tok = _sample_gkd_next_token(
+                        next_logits, temperature=temperature, top_p=top_p
+                    )
+                    tok_list = next_tok.squeeze(-1).tolist()
+                    all_done = True
+                    for b, tid in enumerate(tok_list):
+                        if not finished[b]:
+                            gen_cols[b].append(int(tid))
+                            if int(tid) in eos_set:
+                                finished[b] = True
+                        if not finished[b]:
+                            all_done = False
+                    if all_done or step_i + 1 >= gen_steps:
+                        break
+                    attn_mask = torch.cat(
+                        (attn_mask, torch.ones((B, 1), dtype=torch.bool, device=device)),
+                        dim=1,
+                    )
+                    out = student(
+                        next_tok,
+                        num_loops=num_loops,
+                        return_logits=True,
+                        past_key_values=cache,
+                        use_cache=True,
+                        attention_mask=attn_mask,
+                    )
+                    cache = out.past_key_values
+                    assert out.logits is not None
+                    next_logits = out.logits[:, -1, :]
+        finally:
+            if was_training:
+                student.train()
+        completions = gen_cols
+
+    seqs = [p + c for p, c in zip(prompts, completions)]
+    max_total = max(len(s) for s in seqs)
+    T = max(1, max_total - 1)
+    full_t = torch.full((B, T + 1), int(pad_token_id), dtype=torch.long, device=device)
+    kl_mask = torch.zeros((B, T), dtype=torch.bool, device=device)
+    for b, (p_ids, c_ids) in enumerate(zip(prompts, completions)):
+        s = p_ids + c_ids
+        full_t[b, : len(s)] = torch.tensor(s, dtype=torch.long, device=device)
+        start = max(0, len(p_ids) - 1)
+        end = min(T, len(p_ids) + len(c_ids) - 1)
+        if end > start:
+            kl_mask[b, start:end] = True
+
+    x = full_t[:, :-1].contiguous()
+    y = full_t[:, 1:].contiguous().masked_fill(~kl_mask, -100)
+    return x, y, kl_mask
+
+
 def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
     p = argparse.ArgumentParser(description="Stage 2 Online Logit KD trainer")
     p.add_argument("--student-ckpt", type=str, default="", help="Pretrained student checkpoint .pt")
@@ -902,8 +1179,9 @@ def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
         "--kl-mode",
         type=str,
         default="forward",
-        choices=["forward", "skew"],
-        help="KD divergence: 'forward' (standard KL) or 'skew' (DistiLLM alpha-skew KL)",
+        choices=["forward", "skew", "reverse", "jsd"],
+        help="KD divergence: 'forward' (standard KL), 'skew' (DistiLLM alpha-skew KL), "
+        "'reverse' (D_KL(q || p)), or 'jsd' (Jensen-Shannon divergence)",
     )
     p.add_argument(
         "--skew-alpha",
@@ -1125,6 +1403,49 @@ def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
         action=argparse.BooleanOptionalAction,
         default=True,
         help="Mask CE and KD KL loss to assistant tokens only when --sft-data is set (default: True)",
+    )
+    p.add_argument(
+        "--on-policy-gkd",
+        action="store_true",
+        default=False,
+        help="Enable on-policy GKD: generate student rollouts from --gkd-prompts (or --sft-data) "
+        "and score completion tokens with the online teacher under --kl-mode",
+    )
+    p.add_argument(
+        "--gkd-prompts",
+        type=str,
+        default="",
+        help="Prompt JSONL path for --on-policy-gkd (falls back to --sft-data when omitted)",
+    )
+    p.add_argument(
+        "--gkd-max-new-tokens",
+        type=int,
+        default=128,
+        help="Maximum generated completion tokens per rollout in --on-policy-gkd mode (default: 128)",
+    )
+    p.add_argument(
+        "--gkd-temperature",
+        type=float,
+        default=0.7,
+        help="Student rollout sampling temperature in --on-policy-gkd mode (0.0 = greedy)",
+    )
+    p.add_argument(
+        "--gkd-top-p",
+        type=float,
+        default=0.95,
+        help="Student rollout nucleus top-p in --on-policy-gkd mode (default: 0.95)",
+    )
+    p.add_argument(
+        "--gkd-on-policy-frac",
+        type=float,
+        default=1.0,
+        help="Fraction of micro-batches using on-policy student rollouts in [0, 1] (default: 1.0)",
+    )
+    p.add_argument(
+        "--gkd-student-loops",
+        type=int,
+        default=0,
+        help="Loop count for student rollout generation in --on-policy-gkd mode (0 = current step loops)",
     )
     p.add_argument("--source-weights", type=str, default="")
     p.add_argument("--prefetch-batches", type=int, default=4)
@@ -1387,8 +1708,10 @@ def train_kd(
     if alpha_end >= 0.0 and not (0.0 <= alpha_end <= 1.0):
         raise ValueError(f"alpha_end must be in [0, 1] (or <0 to disable), got {alpha_end}")
     kl_mode = str(getattr(args, "kl_mode", "forward"))
-    if kl_mode not in ("forward", "skew"):
-        raise ValueError(f"kl_mode must be 'forward' or 'skew', got {kl_mode!r}")
+    if kl_mode not in ("forward", "skew", "reverse", "jsd"):
+        raise ValueError(
+            f"kl_mode must be 'forward', 'skew', 'reverse', or 'jsd', got {kl_mode!r}"
+        )
     skew_alpha = float(getattr(args, "skew_alpha", 0.1))
     if not (0.0 <= skew_alpha < 1.0):
         raise ValueError(f"skew_alpha must be in [0, 1), got {skew_alpha}")
@@ -1768,11 +2091,48 @@ def train_kd(
 
     sft_data_path = str(getattr(args, "sft_data", "") or "")
     sft_assistant_only = bool(getattr(args, "sft_assistant_only", True))
+    on_policy_gkd = bool(getattr(args, "on_policy_gkd", False))
+    gkd_prompts_path = str(getattr(args, "gkd_prompts", "") or sft_data_path)
+    gkd_max_new_tokens = int(getattr(args, "gkd_max_new_tokens", 128))
+    gkd_temperature = float(getattr(args, "gkd_temperature", 0.7))
+    gkd_top_p = float(getattr(args, "gkd_top_p", 0.95))
+    gkd_on_policy_frac = float(getattr(args, "gkd_on_policy_frac", 1.0))
+    gkd_student_loops = int(getattr(args, "gkd_student_loops", 0))
+    if on_policy_gkd:
+        if offline_logits_mode:
+            raise ValueError(
+                "--on-policy-gkd requires an online teacher (HF or vLLM), not --teacher-logits-dir"
+            )
+        if not gkd_prompts_path:
+            raise ValueError("--on-policy-gkd requires --gkd-prompts or --sft-data JSONL path")
+        if not (0.0 <= gkd_on_policy_frac <= 1.0):
+            raise ValueError(f"--gkd-on-policy-frac must be in [0, 1], got {gkd_on_policy_frac}")
     offline_stream: Any = None
     offline_interleave_k = 1
     offline_has_logz = False
     offline_use_logz = False
-    if offline_logits_mode:
+    if on_policy_gkd:
+        # Only load HF tokenizer if the JSONL contains text/messages rows.
+        gkd_needs_tok = False
+        with Path(gkd_prompts_path).open("r", encoding="utf-8") as _gfh:
+            for _line in _gfh:
+                _s = _line.strip()
+                if not _s:
+                    continue
+                _row = json.loads(_s)
+                if "prompt_ids" not in _row and "input_ids" not in _row:
+                    gkd_needs_tok = True
+                break
+        if gkd_needs_tok and tokenizer is None:
+            tokenizer = load_qwen_tokenizer(cfg.tokenizer_name)
+        train_stream = GKDPromptStream(
+            jsonl_path=gkd_prompts_path,
+            tokenizer=tokenizer,
+            seed=args.seed,
+            vocab_size=cfg.vocab_size,
+        )
+        val_batches = []
+    elif offline_logits_mode:
         _probe_shards: list[Path] = []
         try:
             _probe_shards = discover_logit_shards(teacher_logits_dir)
@@ -1935,7 +2295,25 @@ def train_kd(
     metrics_path = out_dir / "metrics_kd.jsonl"
     raw_student = unwrap_model(student)
     loss_history: list[float] = []
-    prefetcher = CUDAStreamPrefetcher(train_stream, device=device, enabled=use_cuda)
+    prefetcher = (
+        None
+        if on_policy_gkd
+        else CUDAStreamPrefetcher(train_stream, device=device, enabled=use_cuda)
+    )
+    gkd_pad_id = (
+        int(cfg.eot_token_id)
+        if getattr(cfg, "eot_token_id", None) is not None
+        and 0 <= int(cfg.eot_token_id) < cfg.vocab_size
+        else (QWEN_EOT_TOKEN_ID if cfg.vocab_size > QWEN_EOT_TOKEN_ID else 0)
+    )
+    gkd_eos_ids: set[int] = set()
+    for _cand in (
+        getattr(cfg, "eot_token_id", None),
+        QWEN_IM_END_TOKEN_ID if cfg.vocab_size > QWEN_IM_END_TOKEN_ID else None,
+        getattr(tokenizer, "eos_token_id", None) if tokenizer is not None else None,
+    ):
+        if _cand is not None and 0 <= int(_cand) < cfg.vocab_size:
+            gkd_eos_ids.add(int(_cand))
 
     if resume_payload is not None:
         rng_state = resume_payload.get("rng_state")
@@ -2038,7 +2416,11 @@ def train_kd(
     )
 
     def _get_data_state() -> Optional[dict[str, Any]]:
-        return prefetcher.state_dict()
+        if prefetcher is not None:
+            return prefetcher.state_dict()
+        if hasattr(train_stream, "state_dict"):
+            return train_stream.state_dict()
+        return None
 
     student.train()
     t_log = time.perf_counter()
@@ -2071,9 +2453,14 @@ def train_kd(
                 step_num_loops = None
 
             step_alpha = _compute_step_alpha(args.alpha, alpha_end, step, total_steps)
-            use_token_weighted_accum = (args.grad_accum > 1) and (
-                (not offline_logits_mode)
-                or bool(getattr(offline_stream, "explicit_targets", False))
+            step_tokens = 0
+            use_token_weighted_accum = (
+                (not on_policy_gkd)
+                and (args.grad_accum > 1)
+                and (
+                    (not offline_logits_mode)
+                    or bool(getattr(offline_stream, "explicit_targets", False))
+                )
             )
             prefetched_mbs: Optional[list[Any]] = None
             micro_ce_weights: Optional[list[torch.Tensor]] = None
@@ -2126,7 +2513,56 @@ def train_kd(
                             teacher_logZ = raw_logz
                     else:
                         x, y, topk_idx, topk_logits, kl_mask = batch_items
+                elif on_policy_gkd:
+                    assert isinstance(train_stream, GKDPromptStream)
+                    prompt_batch = train_stream.next_prompt_batch(args.batch_size)
+                    use_on_pol_mb = (gkd_on_policy_frac >= 1.0) or (
+                        gkd_on_policy_frac > 0.0 and random.random() < gkd_on_policy_frac
+                    )
+                    rollout_loops = (
+                        gkd_student_loops if gkd_student_loops > 0 else step_num_loops
+                    )
+                    x, y, kl_mask = generate_on_policy_gkd_batch(
+                        raw_student,
+                        prompt_batch,
+                        seq_len=args.seq_len,
+                        max_new_tokens=gkd_max_new_tokens,
+                        temperature=gkd_temperature,
+                        top_p=gkd_top_p,
+                        num_loops=rollout_loops,
+                        device=device,
+                        pad_token_id=gkd_pad_id,
+                        eos_token_ids=gkd_eos_ids,
+                        autocast_ctx=autocast_ctx,
+                        on_policy=use_on_pol_mb,
+                    )
+                    step_tokens += int(kl_mask.sum().item())
+                    if vllm_teacher is not None:
+                        topk_idx, topk_logits = vllm_teacher.extract_topk(
+                            x, top_k=args.top_k, targets=y
+                        )
+                    else:
+                        assert teacher is not None
+                        if use_tail_bucket:
+                            topk_idx, topk_logits, teacher_logZ = extract_teacher_topk(
+                                teacher,
+                                x,
+                                top_k=args.top_k,
+                                chunk_size=teacher_chunk_size,
+                                autocast_ctx=teacher_autocast_ctx,
+                                return_logsumexp=True,
+                                logsumexp_temperature=float(args.temperature),
+                            )
+                        else:
+                            topk_idx, topk_logits = extract_teacher_topk(
+                                teacher,
+                                x,
+                                top_k=args.top_k,
+                                chunk_size=teacher_chunk_size,
+                                autocast_ctx=teacher_autocast_ctx,
+                            )
                 else:
+                    assert prefetcher is not None
                     x, y = (
                         prefetched_mbs[mb_idx]
                         if prefetched_mbs is not None
@@ -2490,8 +2926,9 @@ def train_kd(
             if ema is not None and not step_skipped and not scaler_scale_decreased:
                 ema.update(raw_student)
 
-            tokens_seen += tokens_per_step
-            tokens_since_log += tokens_per_step
+            step_tok_inc = step_tokens if on_policy_gkd else tokens_per_step
+            tokens_seen += step_tok_inc
+            tokens_since_log += step_tok_inc
 
             if is_log_step:
                 if cached_log_vals is not None:
@@ -2645,7 +3082,8 @@ def train_kd(
             )
             link_or_copy_checkpoint(final_ckpt, out_dir / "ckpt_latest.pt")
     finally:
-        prefetcher.close()
+        if prefetcher is not None:
+            prefetcher.close()
         if vllm_teacher is not None:
             vllm_teacher.close()
 

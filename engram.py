@@ -483,10 +483,15 @@ class EngramTableV4(nn.Module):
         input_ids: torch.Tensor,
         eot_token_id: Optional[int] = None,
         prev_canon: Optional[torch.Tensor] = None,
+        valid_mask: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
         raw_uni = F.embedding(input_ids, self.engram_uni.weight)  # (B, T, d_uni)
         c0 = self.canon_table[input_ids]
         B, T = c0.shape
+        vm: Optional[torch.Tensor] = None
+        if valid_mask is not None:
+            vm = valid_mask.to(device=c0.device, dtype=torch.bool)
+            c0 = c0.masked_fill(~vm, 0)
 
         if prev_canon is not None and prev_canon.shape[1] > 0:
             if prev_canon.shape[1] < 2:
@@ -503,6 +508,8 @@ class EngramTableV4(nn.Module):
         eot_id = self.eot_token_id if eot_token_id is None else int(eot_token_id)
         if eot_id is not None:
             is_eot = input_ids.eq(eot_id)
+            if vm is not None:
+                is_eot = is_eot & vm
             eot_m1 = F.pad(is_eot[:, :-1], (1, 0), value=False)[:, :T]
             eot_m2 = F.pad(is_eot[:, :-2], (2, 0), value=False)[:, :T]
             c1 = c1.masked_fill(eot_m1, 0)
@@ -511,7 +518,7 @@ class EngramTableV4(nn.Module):
         # Pass 2B: fused single-kernel hash+gather+sign on CUDA (bit-exact CPU fallback).
         # The freq-mask path still needs `indices`, so the eager hash is computed only
         # when the Forking replay mask is active; otherwise the fused op handles everything.
-        if self._freq_mask_active and T > 1:
+        if self._freq_mask_active and (T > 1 or self._freq_mask_tau <= 1):
             h_raw = (
                 (c2.unsqueeze(-1) * self._hash_m_c2)
                 ^ (c1.unsqueeze(-1) * self._hash_m_c1)
@@ -532,25 +539,36 @@ class EngramTableV4(nn.Module):
                 signs = (1 - 2 * ((h_sign >> 62) & 1)).to(dtype=gathered.dtype).unsqueeze(-1)
                 gathered = gathered * signs
 
-            # Deterministic within-sequence repeated-ngram Forking mask on `engram_hash` ONLY
-            # (keeps raw unigrams intact and guarantees bit-exact old_logp == new_logp in RL).
-            flat_idx = indices_i32.reshape(B, T * self.n_heads)
-            # Mask entries whose modulo bucket repeats >= tau times or matches an earlier occurrence
-            # in the same sequence under replay; exact deterministic mask with zero RNG noise.
+            # Strictly causal within-sequence prefix-count Forking mask on `engram_hash` ONLY
+            # (keeps raw unigrams intact, zero future leakage, deterministic without RNG noise).
             tau = self._freq_mask_tau
             if tau <= 1:
                 gathered = torch.zeros_like(gathered)
             else:
-                # Count per-head repeats within each sequence deterministically.
-                # Shape: (B, T, H) -> check if bucket occurred >= tau times in sequence.
-                b_mask = torch.ones((B, T, self.n_heads), dtype=gathered.dtype, device=gathered.device)
-                for b_i in range(B):
-                    uniq, inv, cnts = torch.unique(
-                        flat_idx[b_i], return_inverse=True, return_counts=True
-                    )
-                    keep = (cnts[inv] < tau).view(T, self.n_heads).to(dtype=gathered.dtype)
-                    b_mask[b_i] = keep
-                gathered = gathered * b_mask.unsqueeze(-1)
+                idx_for_count = indices.to(dtype=torch.int64)
+                if vm is not None:
+                    # Distinct negative sentinels for padded positions prevent collisions with
+                    # real bucket indices or with other padded positions.
+                    t_neg = -torch.arange(
+                        1, T + 1, device=indices.device, dtype=torch.int64
+                    ).view(1, T, 1)
+                    idx_for_count = torch.where(vm.unsqueeze(-1), idx_for_count, t_neg)
+                order = torch.argsort(idx_for_count, dim=1, stable=True)
+                sorted_idx = torch.gather(idx_for_count, dim=1, index=order)
+                is_new = torch.ones((B, T, self.n_heads), dtype=torch.bool, device=indices.device)
+                is_new[:, 1:, :] = sorted_idx[:, 1:, :] != sorted_idx[:, :-1, :]
+                pos = (
+                    torch.arange(T, device=indices.device, dtype=torch.int64)
+                    .view(1, T, 1)
+                    .expand(B, T, self.n_heads)
+                )
+                run_start = torch.cummax(
+                    torch.where(is_new, pos, torch.zeros_like(pos)), dim=1
+                ).values
+                sorted_counts = pos - run_start + 1
+                prefix_counts = torch.empty_like(sorted_counts).scatter_(1, order, sorted_counts)
+                keep = (prefix_counts < tau).to(dtype=gathered.dtype)
+                gathered = gathered * keep.unsqueeze(-1)
             hash_vec = gathered.reshape(B, T, self.hash_dim)
         elif self.use_fused_ops:
             # P0-3: fused_engram_v4_hash_gather is now gradient-correct (hash via

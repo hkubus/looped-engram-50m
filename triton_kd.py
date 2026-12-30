@@ -8,7 +8,8 @@ Supports:
   - Exact residual tail bucket (`tail_bucket=True`) at `T == 1.0` (with offline top-K
     full-vocab logprobs) or any `T > 0` when `teacher_logZ` is provided.
   - Standard top-K renormalization when `tail_bucket=False` (or `T != 1.0` without `teacher_logZ`).
-  - Both standard forward KL (`kl_mode="forward"`) and DistiLLM alpha-skew KL (`kl_mode="skew"`).
+  - Forward KL (`kl_mode="forward"`), DistiLLM alpha-skew KL (`kl_mode="skew"`),
+    reverse KL (`kl_mode="reverse"`), and Jensen-Shannon divergence (`kl_mode="jsd"`).
   - Optional hard-target CE (`targets != None`, `alpha < 1.0`) in the same V-loop pass.
   - Optional position mask (`kl_mask`, e.g. stride-2 offline shards) and `ignore_index`.
   - Clean PyTorch chunked fallback on CPU, when Triton is unavailable, or when `NO_FUSED_OPS=1`.
@@ -16,6 +17,7 @@ Supports:
 
 from __future__ import annotations
 
+import math
 import os
 from typing import Optional, Tuple
 
@@ -128,6 +130,11 @@ def compute_topk_kd_stats(
         where gamma = tau_T / q_S when (1 - m_S > eps) and (tau_T > 0), else 0
       - `kl_mode="skew"` (DistiLLM forward alpha-skew KL, lambda = skew_alpha):
         D_KL(p_T || lambda * p_T + (1 - lambda) * p_S), with exact tail bucket when active.
+      - `kl_mode="reverse"`: D_KL(p_S || p_T) over the (K + tail) bucket partition when
+        `tail_bucket=True`, or over renormalized top-K distributions when `tail_bucket=False`.
+      - `kl_mode="jsd"`: 0.5 * D_KL(p_T || m) + 0.5 * D_KL(p_S || m) with m = 0.5 * (p_T + p_S),
+        over the (K + tail) bucket partition when `tail_bucket=True`, or over renormalized top-K
+        distributions when `tail_bucket=False`.
 
     Args:
         s_topk_logits: Student raw logits at teacher top-K indices, shape (N, K), fp32.
@@ -138,15 +145,17 @@ def compute_topk_kd_stats(
             `temperature == 1.0` or `teacher_logZ is not None`; falls back to top-K
             renormalization when `temperature != 1.0` and `teacher_logZ is None`.
         teacher_logZ: Optional teacher full-vocab logsumexp(z_T / T), shape (N,).
-        kl_mode: `"forward"` or `"skew"`.
+        kl_mode: `"forward"`, `"skew"`, `"reverse"`, or `"jsd"`.
         skew_alpha: Mixture weight lambda in [0, 1) for `"skew"` mode.
         eps: Numerical floor for tail probability and log stability.
 
     Returns:
         (kl_per_tok, a_kl, b_kl) with shapes `(N,)`, `(N,)`, `(N, K)` in fp32.
     """
-    if kl_mode not in ("forward", "skew"):
-        raise ValueError(f"Unknown kl_mode {kl_mode!r}. Expected 'forward' or 'skew'.")
+    if kl_mode not in ("forward", "skew", "reverse", "jsd"):
+        raise ValueError(
+            f"Unknown kl_mode {kl_mode!r}. Expected 'forward', 'skew', 'reverse', or 'jsd'."
+        )
     if not (0.0 <= skew_alpha < 1.0):
         raise ValueError(f"skew_alpha must be in [0, 1), got {skew_alpha}")
 
@@ -210,7 +219,7 @@ def compute_topk_kd_stats(
             kl_per_tok = kl_topk * t2
             a_kl = m_t
             b_kl = -t_probs
-    else:
+    elif kl_mode == "skew":
         lam = float(skew_alpha)
         one_m_lam = 1.0 - lam
         mix_topk = (lam * t_probs + one_m_lam * s_topk_probs).clamp(min=eps)
@@ -233,6 +242,89 @@ def compute_topk_kd_stats(
             kl_per_tok = kl_topk * t2
             a_kl = w_k.sum(dim=-1)
             b_kl = -w_k
+    elif kl_mode == "reverse":
+        log_eps = math.log(eps)
+        t_logp_safe = t_logp_eff.clamp(min=log_eps)
+        if use_tail:
+            q_pos = valid_k & (s_topk_probs > 0.0)
+            kl_topk = torch.where(
+                q_pos, s_topk_probs * (s_topk_logp - t_logp_safe), zero_k
+            ).sum(dim=-1)
+            log_tau_safe = torch.log(tau_t.clamp(min=eps))
+            tail_q_active = q_s_raw > eps
+            log_q_s = torch.log(q_s)
+            kl_tail = torch.where(tail_q_active, q_s * (log_q_s - log_tau_safe), zero_n)
+            kl_per_tok = (kl_topk + kl_tail) * t2
+
+            # Exact analytic gradient coefficients for D_KL(q || p) on (K + tail) buckets:
+            # g_k = log(q_k / p_k) + 1, g_s = (log(q_s / tau_t) + 1) when q_s_raw > eps else 0.
+            g_k_q_k = torch.where(
+                q_pos, s_topk_probs * (s_topk_logp - t_logp_safe + 1.0), zero_k
+            )
+            g_s = torch.where(tail_q_active, (log_q_s - log_tau_safe) + 1.0, zero_n)
+            a_kl = g_s * m_s - g_k_q_k.sum(dim=-1)
+            b_kl = g_k_q_k - (g_s.unsqueeze(-1) * s_topk_probs * valid_k_f)
+        else:
+            s_logp_renorm = F.log_softmax(s_topk_logits.float() * inv_t, dim=-1)
+            q_renorm = s_logp_renorm.exp()
+            q_pos = q_renorm > 0.0
+            diff_k = s_logp_renorm - t_logp_safe
+            d_rev = torch.where(q_pos, q_renorm * diff_k, zero_k).sum(dim=-1)
+            kl_per_tok = d_rev * t2
+            a_kl = zero_n
+            b_kl = torch.where(q_pos, q_renorm * (diff_k - d_rev.unsqueeze(-1)), zero_k)
+    else:
+        # kl_mode == "jsd": 0.5 * KL(p || m) + 0.5 * KL(q || m), m = 0.5 * (p + q)
+        if use_tail:
+            q_pos = valid_k & (s_topk_probs > 0.0)
+            m_k = (0.5 * (t_probs + s_topk_probs)).clamp(min=1e-20)
+            log_m_k = torch.log(m_k)
+            kl_p_m_topk = torch.where(
+                t_probs > 0.0, t_probs * (t_logp_eff - log_m_k), zero_k
+            ).sum(dim=-1)
+            kl_q_m_topk = torch.where(
+                q_pos, s_topk_probs * (s_topk_logp - log_m_k), zero_k
+            ).sum(dim=-1)
+
+            tail_q_active = q_s_raw > eps
+            m_tail = (0.5 * (tau_t + q_s)).clamp(min=0.5 * eps)
+            log_m_tail = torch.log(m_tail)
+            kl_p_m_tail = torch.where(
+                tau_t > 0.0,
+                tau_t * (torch.log(tau_t.clamp(min=eps)) - log_m_tail),
+                zero_n,
+            )
+            log_q_s = torch.log(q_s)
+            kl_q_m_tail = torch.where(tail_q_active, q_s * (log_q_s - log_m_tail), zero_n)
+            kl_per_tok = 0.5 * (kl_p_m_topk + kl_q_m_topk + kl_p_m_tail + kl_q_m_tail) * t2
+
+            # Exact analytic gradient: d(JSD)/d(q_k) = 0.5 * log(q_k / m_k),
+            # d(JSD)/d(q_s) = 0.5 * log(q_s / m_tail) when q_s_raw > eps else 0.
+            g_k_q_k = torch.where(
+                q_pos, 0.5 * s_topk_probs * (s_topk_logp - log_m_k), zero_k
+            )
+            g_s = torch.where(tail_q_active, 0.5 * (log_q_s - log_m_tail), zero_n)
+            a_kl = g_s * m_s - g_k_q_k.sum(dim=-1)
+            b_kl = g_k_q_k - (g_s.unsqueeze(-1) * s_topk_probs * valid_k_f)
+        else:
+            s_logp_renorm = F.log_softmax(s_topk_logits.float() * inv_t, dim=-1)
+            q_renorm = s_logp_renorm.exp()
+            q_pos = q_renorm > 0.0
+            m_k = (0.5 * (t_probs + q_renorm)).clamp(min=1e-20)
+            log_m_k = torch.log(m_k)
+            kl_p_m = torch.where(
+                t_probs > 0.0, t_probs * (t_logp_eff - log_m_k), zero_k
+            ).sum(dim=-1)
+            kl_q_m = torch.where(
+                q_pos, q_renorm * (s_logp_renorm - log_m_k), zero_k
+            ).sum(dim=-1)
+            kl_per_tok = 0.5 * (kl_p_m + kl_q_m) * t2
+            a_kl = zero_n
+            b_kl = torch.where(
+                q_pos,
+                0.5 * q_renorm * ((s_logp_renorm - log_m_k) - kl_q_m.unsqueeze(-1)),
+                zero_k,
+            )
 
     return kl_per_tok, a_kl, b_kl
 
@@ -2014,8 +2106,10 @@ def triton_topk_kd_loss(
         raise ValueError(f"temperature must be > 0, got {temperature}")
     if not (0.0 <= alpha <= 1.0):
         raise ValueError(f"alpha must be in [0, 1], got {alpha}")
-    if kl_mode not in ("forward", "skew"):
-        raise ValueError(f"Unknown kl_mode {kl_mode!r}. Expected 'forward' or 'skew'.")
+    if kl_mode not in ("forward", "skew", "reverse", "jsd"):
+        raise ValueError(
+            f"Unknown kl_mode {kl_mode!r}. Expected 'forward', 'skew', 'reverse', or 'jsd'."
+        )
     if not (0.0 <= skew_alpha < 1.0):
         raise ValueError(f"skew_alpha must be in [0, 1), got {skew_alpha}")
     if bias is not None and (bias.ndim != 1 or bias.shape[0] != weight.shape[0]):
@@ -2138,8 +2232,10 @@ def triton_topk_kd_loss_multi(
         raise ValueError(f"temperature must be > 0, got {temperature}")
     if not (0.0 <= alpha <= 1.0):
         raise ValueError(f"alpha must be in [0, 1], got {alpha}")
-    if kl_mode not in ("forward", "skew"):
-        raise ValueError(f"Unknown kl_mode {kl_mode!r}. Expected 'forward' or 'skew'.")
+    if kl_mode not in ("forward", "skew", "reverse", "jsd"):
+        raise ValueError(
+            f"Unknown kl_mode {kl_mode!r}. Expected 'forward', 'skew', 'reverse', or 'jsd'."
+        )
     if not (0.0 <= skew_alpha < 1.0):
         raise ValueError(f"skew_alpha must be in [0, 1), got {skew_alpha}")
 

@@ -68,6 +68,7 @@ class LoopedKVCache:
     conv_states: dict[tuple[Any, ...], torch.Tensor]
     conv_eot_states: dict[tuple[Any, ...], torch.Tensor]
     engram_canon_history: Optional[torch.Tensor] = None
+    attention_mask: Optional[torch.Tensor] = None
     seq_len: int = 0
     max_seq_len: int = 0
     num_loops: Optional[int] = None
@@ -79,6 +80,7 @@ class LoopedKVCache:
         self.conv_states = {}
         self.conv_eot_states: dict[tuple[Any, ...], torch.Tensor] = {}
         self.engram_canon_history = None
+        self.attention_mask = None
         self.seq_len = 0
         self.max_seq_len = max(0, int(max_seq_len))
         self.num_loops = None
@@ -143,6 +145,9 @@ class LoopedKVCache:
             "engram_canon_history": (
                 None if self.engram_canon_history is None else self.engram_canon_history.clone()
             ),
+            "attention_mask": (
+                None if self.attention_mask is None else self.attention_mask.clone()
+            ),
             "seq_len": int(self.seq_len),
             "num_loops": self.num_loops,
         }
@@ -162,6 +167,8 @@ class LoopedKVCache:
         self.conv_eot_states = {k: v.clone() for k, v in snap["conv_eot_states"].items()}
         eh = snap["engram_canon_history"]
         self.engram_canon_history = None if eh is None else eh.clone()
+        am = snap.get("attention_mask")
+        self.attention_mask = None if am is None else am.clone()
         self.seq_len = int(snap["seq_len"])
         self.num_loops = snap["num_loops"]
 
@@ -299,13 +306,14 @@ class ConformalG2StepConditioner(nn.Module):
       - Lightweight G=2 scalar prelude anchor blend (2 params).
     """
 
-    def __init__(self, dim: int, n_core_layers: int) -> None:
+    def __init__(self, dim: int, n_core_layers: int, decay_floor: float = 0.0) -> None:
         super().__init__()
         if dim % 2 != 0:
             raise ValueError(f"ConformalG2StepConditioner requires even dim, got {dim}")
         self.dim = int(dim)
         self.half_dim = self.dim // 2
         self.n_core_layers = int(n_core_layers)
+        self.decay_floor = float(decay_floor)
 
         # Group-tied scales: (n_core_layers, 2) for attn and ffn (zero-init -> identity 1.0)
         self.attn_delta = nn.Parameter(torch.zeros(n_core_layers, 2))
@@ -319,7 +327,10 @@ class ConformalG2StepConditioner(nn.Module):
 
     def _decay(self, loop_idx: int) -> torch.Tensor:
         rate = F.softplus(self.decay_raw) * 0.72134752  # softplus(0) * 1/ln(2) == 0.5
-        return torch.exp(-rate * float(loop_idx))
+        dec = torch.exp(-rate * float(loop_idx))
+        if self.decay_floor > 0.0:
+            dec = dec.clamp(min=self.decay_floor)
+        return dec
 
     def get_scales(self, loop_idx: int, dtype: torch.dtype) -> tuple[torch.Tensor, torch.Tensor]:
         dec = self._decay(loop_idx)
@@ -514,12 +525,19 @@ class CausalDepthwiseConv1d(nn.Module):
         cache: Optional[LoopedKVCache] = None,
         cache_key: Optional[tuple[Any, ...]] = None,
         eot_mask: Optional[torch.Tensor] = None,
+        valid_mask: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
         B, T, _ = x.shape
+        x_in = x
+        if valid_mask is not None:
+            vm = valid_mask.to(device=x.device, dtype=torch.bool)
+            x_in = x * vm.unsqueeze(-1).to(dtype=x.dtype)
+            if eot_mask is not None:
+                eot_mask = eot_mask & vm
         use_fused_eot = (
             self.use_fused_ops  # P1-4: --no-fused-ops must disable the CUDA EOT conv
             and eot_mask is not None
-            and x.is_cuda
+            and x_in.is_cuda
             and cache is None  # fused kernel handles the no-cache (training) path
             and self.kernel_size > 1
         )
@@ -528,10 +546,10 @@ class CausalDepthwiseConv1d(nn.Module):
             # kernel. Zero transpose, zero F.pad, zero per-layer cumsum.
             bitmask = _get_eot_bitmask(eot_mask, self.kernel_size)
             w2d = self.dw_conv.weight.squeeze(1)  # (D, K)
-            out = fused_eot_dw_conv1d(x, bitmask, w2d, self.dw_conv.bias, self.kernel_size)
+            out = fused_eot_dw_conv1d(x_in, bitmask, w2d, self.dw_conv.bias, self.kernel_size)
             return x + out
 
-        x_t = x.transpose(1, 2)
+        x_t = x_in.transpose(1, 2)
         if cache is not None and cache_key is not None and self.kernel_size > 1:
             k_pad = self.kernel_size - 1
             state = cache.get_conv_state(cache_key)
@@ -723,13 +741,23 @@ def _engram_table_forward_with_cache(
     input_ids: torch.Tensor,
     cache: Optional[LoopedKVCache] = None,
     eot_token_id: Optional[int] = None,
+    valid_mask: Optional[torch.Tensor] = None,
 ) -> torch.Tensor:
     """Run EngramTable (v1, v2, or v4) with optional 2-token canonical history ring buffer."""
     if isinstance(table, EngramTableV4):
         prev_c = cache.engram_canon_history if cache is not None else None
-        out = table(input_ids, eot_token_id=eot_token_id, prev_canon=prev_c)
+        out = table(
+            input_ids,
+            eot_token_id=eot_token_id,
+            prev_canon=prev_c,
+            valid_mask=valid_mask,
+        )
         if cache is not None:
             c_cur = table.canon_table[input_ids]
+            vm_v4: Optional[torch.Tensor] = None
+            if valid_mask is not None:
+                vm_v4 = valid_mask.to(device=c_cur.device, dtype=torch.bool)
+                c_cur = c_cur.masked_fill(~vm_v4, 0)
             B, T = c_cur.shape
             if prev_c is None:
                 hist = torch.zeros((B, 2), dtype=c_cur.dtype, device=c_cur.device)
@@ -740,6 +768,8 @@ def _engram_table_forward_with_cache(
             eot_id = table.eot_token_id if eot_token_id is None else int(eot_token_id)
             if eot_id is not None:
                 is_eot = input_ids.eq(eot_id)
+                if vm_v4 is not None:
+                    is_eot = is_eot & vm_v4
                 c_saved = c_cur.masked_fill(is_eot, 0)
                 new_hist = torch.cat((hist, c_saved), dim=1)[:, -2:]
                 if T > 0:
@@ -749,10 +779,14 @@ def _engram_table_forward_with_cache(
                 cache.engram_canon_history = torch.cat((hist, c_cur), dim=1)[:, -2:].detach()
         return out
 
-    if cache is None and type(table) is EngramTable:
+    if cache is None and valid_mask is None and type(table) is EngramTable:
         return table(input_ids, eot_token_id=eot_token_id)
 
     c0 = table._canonicalize(input_ids)  # (B, T), int64
+    vm: Optional[torch.Tensor] = None
+    if valid_mask is not None:
+        vm = valid_mask.to(device=c0.device, dtype=torch.bool)
+        c0 = c0.masked_fill(~vm, 0)
     B, T = c0.shape
     eot_id = table.eot_token_id if eot_token_id is None else int(eot_token_id)
     if cache is not None:
@@ -765,6 +799,8 @@ def _engram_table_forward_with_cache(
         c0_cur = c_ext[:, 2 : T + 2]
         if eot_id is not None:
             is_eot = input_ids.eq(eot_id)
+            if vm is not None:
+                is_eot = is_eot & vm
             eot_m1 = F.pad(is_eot[:, :-1], (1, 0), value=False)[:, :T]
             eot_m2 = F.pad(is_eot[:, :-2], (2, 0), value=False)[:, :T]
             c1 = c1.masked_fill(eot_m1, 0)
@@ -785,6 +821,8 @@ def _engram_table_forward_with_cache(
         c2 = F.pad(c0[:, :-2], (2, 0), value=0)[:, :T]
         if eot_id is not None:
             is_eot = input_ids.eq(eot_id)
+            if vm is not None:
+                is_eot = is_eot & vm
             eot_m1 = F.pad(is_eot[:, :-1], (1, 0), value=False)[:, :T]
             eot_m2 = F.pad(is_eot[:, :-2], (2, 0), value=False)[:, :T]
             c1 = c1.masked_fill(eot_m1, 0)
@@ -831,9 +869,10 @@ def _engram_gate_forward_residual(
     loop_idx: Optional[int] = None,
     max_trained_loops: Optional[int] = None,
     eot_mask: Optional[torch.Tensor] = None,
+    valid_mask: Optional[torch.Tensor] = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Run EngramGate (v1 or v2) with optional Conv1D ring buffer, EOT masking, and per-loop bias/temp."""
-    if cache is None and eot_mask is None and type(gate) is EngramGate:
+    if cache is None and eot_mask is None and valid_mask is None and type(gate) is EngramGate:
         return gate.forward_with_kv_residual(delta, residual, k_n, v)
 
     if residual is not None:
@@ -866,6 +905,11 @@ def _engram_gate_forward_residual(
     alpha = torch.sigmoid(gate_logits)
 
     gv = alpha * v_h  # (B, T, dim)
+    if valid_mask is not None:
+        vm = valid_mask.to(device=gv.device, dtype=torch.bool)
+        gv = gv * vm.unsqueeze(-1).to(dtype=gv.dtype)
+        if eot_mask is not None:
+            eot_mask = eot_mask & vm
     B, T, _ = gv.shape
     gv_t = gv.transpose(1, 2)  # (B, dim, T)
     if cache is not None and cache_key is not None and gate.conv_kernel > 1:
@@ -1005,6 +1049,124 @@ class RotaryEmbedding(nn.Module):
             self._cos_typed[:, offset:end, :, :],
             self._sin_typed[:, offset:end, :, :],
         )
+
+    def forward_positions(
+        self,
+        position_ids: torch.Tensor,
+        dtype: torch.dtype,
+        max_pos_hint: Optional[int] = None,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Gather per-token RoPE (cos, sin) of shape (B, T, 1, head_dim // 2) for arbitrary position_ids."""
+        if max_pos_hint is not None:
+            needed = max(1, int(max_pos_hint))
+        else:
+            needed = (int(position_ids.max().item()) + 1) if position_ids.numel() > 0 else 1
+        if needed > self._cached_len:
+            self._build_cache(needed)
+        if dtype == self.cos_cached.dtype:
+            cos_src = self.cos_cached
+            sin_src = self.sin_cached
+        else:
+            key = (dtype, self.cos_cached.device, self._cached_len)
+            if self._typed_cache_key != key or self._cos_typed is None or self._sin_typed is None:
+                self._cos_typed = self.cos_cached.to(dtype=dtype)
+                self._sin_typed = self.sin_cached.to(dtype=dtype)
+                self._typed_cache_key = key
+            cos_src = self._cos_typed
+            sin_src = self._sin_typed
+        pos = position_ids.to(device=cos_src.device, dtype=torch.long)
+        cos_tbl = cos_src[0, :, 0, :]  # (L, head_dim // 2)
+        sin_tbl = sin_src[0, :, 0, :]
+        return F.embedding(pos, cos_tbl).unsqueeze(2), F.embedding(pos, sin_tbl).unsqueeze(2)
+
+
+def _resolve_padding_and_positions(
+    input_ids: torch.Tensor,
+    attention_mask: Optional[torch.Tensor],
+    position_ids: Optional[torch.Tensor],
+    cache: Optional[LoopedKVCache],
+) -> tuple[Optional[torch.Tensor], Optional[torch.Tensor], Optional[torch.Tensor], Optional[int]]:
+    """Resolve `(full_attn_mask, cur_attn_mask, pos_ids, pos_max_hint)` for left-padded decode."""
+    B, T = input_ids.shape
+    device = input_ids.device
+    past_len = cache.seq_len if cache is not None else 0
+
+    full_attn_mask: Optional[torch.Tensor] = None
+    cur_attn_mask: Optional[torch.Tensor] = None
+    if attention_mask is not None:
+        am = attention_mask.to(device=device, dtype=torch.bool)
+        if am.ndim != 2 or am.shape[0] != B:
+            raise ValueError(
+                f"attention_mask must have shape (B, T_total) or (B, T) with B={B}, got {tuple(am.shape)}"
+            )
+        if am.shape[1] == past_len + T:
+            full_attn_mask = am
+            cur_attn_mask = am[:, past_len:]
+        elif cache is not None and past_len > 0 and am.shape[1] == T:
+            prev_am = (
+                cache.attention_mask
+                if cache.attention_mask is not None
+                else torch.ones((B, past_len), dtype=torch.bool, device=device)
+            )
+            full_attn_mask = torch.cat((prev_am.to(device=device, dtype=torch.bool), am), dim=1)
+            cur_attn_mask = am
+        else:
+            raise ValueError(
+                f"attention_mask length {am.shape[1]} does not match past_len+T ({past_len + T}) "
+                f"or T ({T})"
+            )
+        if cache is not None:
+            cache.attention_mask = full_attn_mask.detach()
+    elif cache is not None and cache.attention_mask is not None:
+        cur_attn_mask = torch.ones((B, T), dtype=torch.bool, device=device)
+        full_attn_mask = torch.cat(
+            (cache.attention_mask.to(device=device, dtype=torch.bool), cur_attn_mask), dim=1
+        )
+        cache.attention_mask = full_attn_mask.detach()
+
+    pos_ids: Optional[torch.Tensor] = None
+    pos_max_hint: Optional[int] = None
+    if position_ids is not None:
+        pos = position_ids.to(device=device, dtype=torch.long)
+        if pos.ndim == 1:
+            pos = pos.unsqueeze(0).expand(B, -1)
+        elif pos.ndim == 2 and pos.shape[0] == 1 and B > 1:
+            pos = pos.expand(B, -1)
+        if pos.shape != (B, T):
+            raise ValueError(
+                f"position_ids must have shape ({B}, {T}), got {tuple(pos.shape)}"
+            )
+        pos_ids = pos
+    elif full_attn_mask is not None:
+        full_pos = (full_attn_mask.to(dtype=torch.long).cumsum(dim=-1) - 1).clamp(min=0)
+        pos_ids = full_pos[:, past_len:]
+        pos_max_hint = past_len + T
+
+    return full_attn_mask, cur_attn_mask, pos_ids, pos_max_hint
+
+
+def _build_sdpa_attn_mask(
+    full_attn_mask: torch.Tensor,
+    past_len: int,
+    q_len: int,
+) -> torch.Tensor:
+    """Build NaN-safe causal + key-padding boolean mask of shape `(B, 1, q_len, past_len + q_len)`."""
+    total_k = full_attn_mask.shape[1]
+    key_valid = full_attn_mask[:, None, None, :]  # (B, 1, 1, total_k)
+    if past_len > 0 and q_len == 1:
+        has_any = key_valid.any(dim=-1, keepdim=True)
+        diag = torch.zeros((1, 1, 1, total_k), dtype=torch.bool, device=full_attn_mask.device)
+        diag[..., -1] = True
+        return torch.where(has_any, key_valid, diag)
+    q_pos = torch.arange(past_len, total_k, device=full_attn_mask.device)[:, None]
+    k_pos = torch.arange(total_k, device=full_attn_mask.device)[None, :]
+    causal = (q_pos >= k_pos)[None, None, :, :]
+    allowed = causal & key_valid
+    has_any = allowed.any(dim=-1, keepdim=True)
+    # Unmask the diagonal for all-masked pad query rows so softmax never produces NaN;
+    # real tokens never attend to pad keys because key_valid is False for pad positions.
+    diag = (q_pos == k_pos)[None, None, :, :]
+    return torch.where(has_any, allowed, diag)
 
 
 def apply_rope(
@@ -1256,6 +1418,7 @@ class GQAAttention(nn.Module):
         v_residual: Optional[torch.Tensor] = None,
         v_res_lambda: Optional[torch.Tensor] = None,
         return_v: bool = False,
+        attn_mask: Optional[torch.Tensor] = None,
     ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
         B, T, _ = x.shape
         gate_logits: Optional[torch.Tensor] = None
@@ -1308,8 +1471,10 @@ class GQAAttention(nn.Module):
                 past_len = kv_cache.kv[cache_key][0].shape[2]
             k, v = kv_cache.update_kv(cache_key, k, v)
 
-        attn_mask: Optional[torch.Tensor] = None
-        if past_len == 0:
+        sdpa_mask: Optional[torch.Tensor] = attn_mask
+        if sdpa_mask is not None:
+            is_causal = False
+        elif past_len == 0:
             is_causal = True
         elif T == 1:
             is_causal = False
@@ -1317,7 +1482,7 @@ class GQAAttention(nn.Module):
             total_k = past_len + T
             q_pos = torch.arange(past_len, total_k, device=q.device)[:, None]
             k_pos = torch.arange(total_k, device=q.device)[None, :]
-            attn_mask = q_pos >= k_pos
+            sdpa_mask = q_pos >= k_pos
             is_causal = False
 
         out = _run_sdpa(
@@ -1327,7 +1492,7 @@ class GQAAttention(nn.Module):
             enable_gqa=(self.n_rep > 1),
             sdpa_backend=self.sdpa_backend,
             is_causal=is_causal,
-            attn_mask=attn_mask,
+            attn_mask=sdpa_mask,
         )
         if gate_logits is not None:
             # Apply output gate AFTER transpose: gate is (B, H, T, 1) broadcast over
@@ -1431,6 +1596,7 @@ class TransformerBlock(nn.Module):
             r_ref = int(getattr(cfg, "loop_mup_r_ref", 0))
             n_core = max(1, int(getattr(cfg, "n_core_layers", 1)))
             init_s = (1.0 / (r_ref * math.sqrt(2.0 * n_core))) if r_ref > 0 else 1.0
+            # Retained as a registered Parameter for strict=True compatibility with saved v4 checkpoints.
             self.delta_erasure_logit = nn.Parameter(torch.zeros(cfg.n_heads))
             self.delta_gate_down = nn.Linear(cfg.dim, 16, bias=False)
             self.delta_gate_up = nn.Linear(16, cfg.dim, bias=True)
@@ -1477,6 +1643,8 @@ class TransformerBlock(nn.Module):
         v_res_lambda: Optional[torch.Tensor] = None,
         return_v: bool = False,
         eot_mask: Optional[torch.Tensor] = None,
+        attn_mask: Optional[torch.Tensor] = None,
+        valid_mask: Optional[torch.Tensor] = None,
     ) -> tuple[torch.Tensor, torch.Tensor] | tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         """Run block fusing pending `(hidden, residual)` into `attn_norm` and `attn_out` into `ffn_norm`.
 
@@ -1500,7 +1668,11 @@ class TransformerBlock(nn.Module):
         if self.canon_a is not None:
             canon_a_key = (cache_key + ("canon_a",)) if cache_key is not None else None
             attn_in = self.canon_a(
-                attn_in, cache=kv_cache, cache_key=canon_a_key, eot_mask=eot_mask
+                attn_in,
+                cache=kv_cache,
+                cache_key=canon_a_key,
+                eot_mask=eot_mask,
+                valid_mask=valid_mask,
             )
 
         attn_res = self.attn(
@@ -1512,6 +1684,7 @@ class TransformerBlock(nn.Module):
             v_residual=v_residual,
             v_res_lambda=v_res_lambda,
             return_v=return_v,
+            attn_mask=attn_mask,
         )
         if return_v:
             attn_out, v_out = attn_res
@@ -1557,7 +1730,11 @@ class TransformerBlock(nn.Module):
             if self.canon_c is not None:
                 canon_c_key = (cache_key + ("canon_c",)) if cache_key is not None else None
                 ffn_in = self.canon_c(
-                    ffn_in, cache=kv_cache, cache_key=canon_c_key, eot_mask=eot_mask
+                    ffn_in,
+                    cache=kv_cache,
+                    cache_key=canon_c_key,
+                    eot_mask=eot_mask,
+                    valid_mask=valid_mask,
                 )
             if checkpoint_mlp and self.training:
                 ffn_out = checkpoint(
@@ -1578,7 +1755,7 @@ class TransformerBlock(nn.Module):
         if self.use_olt:
             attn_out = olt_tangential_project(attn_out, res)
         res = res + attn_out
-        if checkpoint_mlp and self.training and kv_cache is None and eot_mask is None:
+        if checkpoint_mlp and self.training and kv_cache is None and eot_mask is None and valid_mask is None:
             ffn_out = checkpoint(
                 self._ffn_residual, res, ffn_scale, use_reentrant=False, preserve_rng_state=False
             )
@@ -1587,7 +1764,11 @@ class TransformerBlock(nn.Module):
             if self.canon_c is not None:
                 canon_c_key = (cache_key + ("canon_c",)) if cache_key is not None else None
                 ffn_in = self.canon_c(
-                    ffn_in, cache=kv_cache, cache_key=canon_c_key, eot_mask=eot_mask
+                    ffn_in,
+                    cache=kv_cache,
+                    cache_key=canon_c_key,
+                    eot_mask=eot_mask,
+                    valid_mask=valid_mask,
                 )
             ffn_out = self.ffn(ffn_in)
             if self.post_ffn_norm is not None:
@@ -2263,6 +2444,8 @@ class BaseFactorizedLM(nn.Module):
         v_res_lambda: Optional[torch.Tensor] = None,
         return_v: bool = False,
         eot_mask: Optional[torch.Tensor] = None,
+        attn_mask: Optional[torch.Tensor] = None,
+        valid_mask: Optional[torch.Tensor] = None,
     ) -> tuple[torch.Tensor, Optional[torch.Tensor]] | tuple[torch.Tensor, Optional[torch.Tensor], torch.Tensor]:
         mode = self.grad_checkpoint_mode
         if (
@@ -2292,6 +2475,8 @@ class BaseFactorizedLM(nn.Module):
                     v_res_lambda=v_lam,
                     return_v=return_v,
                     eot_mask=eot_mask,
+                    attn_mask=attn_mask,
+                    valid_mask=valid_mask,
                 )
 
             return checkpoint(
@@ -2319,6 +2504,8 @@ class BaseFactorizedLM(nn.Module):
             v_res_lambda=v_res_lambda,
             return_v=return_v,
             eot_mask=eot_mask,
+            attn_mask=attn_mask,
+            valid_mask=valid_mask,
         )
 
 
@@ -2342,16 +2529,29 @@ class PlainTransformer(BaseFactorizedLM):
         aux_exit: int | torch.Tensor = -1,  # ignored for plain_50m; kept for uniform API
         past_key_values: Optional[LoopedKVCache] = None,
         use_cache: bool = False,
+        attention_mask: Optional[torch.Tensor] = None,
+        position_ids: Optional[torch.Tensor] = None,
     ) -> ModelOutput:
         _, T = input_ids.shape
         cache = past_key_values
         if use_cache and cache is None:
             cache = LoopedKVCache()
         offset = cache.seq_len if cache is not None else 0
+        full_attn_mask, cur_attn_mask, pos_ids, pos_max_hint = _resolve_padding_and_positions(
+            input_ids, attention_mask, position_ids, cache
+        )
+        sdpa_attn_mask = (
+            _build_sdpa_attn_mask(full_attn_mask, offset, T)
+            if full_attn_mask is not None
+            else None
+        )
 
         h = self.embed_tokens(input_ids)
         rope_dtype = torch.float32 if bool(getattr(self.cfg, "use_fused_ops", True)) else h.dtype
-        cos, sin = self.rope(T, rope_dtype, offset=offset)
+        if pos_ids is not None:
+            cos, sin = self.rope.forward_positions(pos_ids, rope_dtype, max_pos_hint=pos_max_hint)
+        else:
+            cos, sin = self.rope(T, rope_dtype, offset=offset)
         nope_set = set(getattr(self.cfg, "nope_layer_indices", ()))
         cos_nope, sin_nope = self.rope.nope(T, rope_dtype) if nope_set else (None, None)
 
@@ -2369,6 +2569,8 @@ class PlainTransformer(BaseFactorizedLM):
                 block_idx=l_idx,
                 kv_cache=cache,
                 cache_key=ckey,
+                attn_mask=sdpa_attn_mask,
+                valid_mask=cur_attn_mask,
             )
 
         if cache is not None:
@@ -2457,7 +2659,11 @@ class LoopedTransformer(BaseFactorizedLM):
             self.loop_ffn_scales = None
         elif self.step_cond_type == "conformal_g2":
             # Unified Conformal-G2 step conditioner (deletes PreludeGate & per-channel FourierFiLM!)
-            self.step_cond = ConformalG2StepConditioner(cfg.dim, cfg.n_core_layers)
+            self.step_cond = ConformalG2StepConditioner(
+                cfg.dim,
+                cfg.n_core_layers,
+                decay_floor=float(getattr(cfg, "conformal_decay_floor", 0.0)),
+            )
             self.loop_step_emb = None
             self.loop_attn_scales = None
             self.loop_ffn_scales = None
@@ -2525,12 +2731,14 @@ class LoopedTransformer(BaseFactorizedLM):
                     )
                 else:
                     self.engram_core_gate = None
+                pre_coda_decay_opt = getattr(cfg, "engram_pre_coda_loop_decay", None)
+                pre_coda_decay = decay if pre_coda_decay_opt is None else float(pre_coda_decay_opt)
                 self.engram_pre_coda: Optional[nn.Module] = EngramPLESite(
                     engram_dim=self.engram_table.engram_dim,
                     dim=cfg.dim,
                     norm_eps=cfg.norm_eps,
                     init_std=cfg.init_std,
-                    loop_depth_decay=decay,
+                    loop_depth_decay=pre_coda_decay,
                     use_fused_ops=getattr(cfg, "use_fused_ops", True),
                 )
             else:
@@ -2653,6 +2861,8 @@ class LoopedTransformer(BaseFactorizedLM):
         sin: torch.Tensor,
         kv_cache: Optional[LoopedKVCache] = None,
         loop_idx: int = 0,
+        attn_mask: Optional[torch.Tensor] = None,
+        valid_mask: Optional[torch.Tensor] = None,
     ) -> tuple[torch.Tensor, Optional[torch.Tensor]]:
         h_c, res_c = hidden, residual
         for l_idx, layer in enumerate(self.coda):
@@ -2666,6 +2876,8 @@ class LoopedTransformer(BaseFactorizedLM):
                 block_idx=l_idx,
                 kv_cache=kv_cache,
                 cache_key=ckey,
+                attn_mask=attn_mask,
+                valid_mask=valid_mask,
             )
         return h_c, res_c
 
@@ -2687,6 +2899,8 @@ class LoopedTransformer(BaseFactorizedLM):
         loopcd_alpha: float = 0.0,
         loopcd_beta: float = 0.0,
         loopcd_mask_plausibility: bool = False,
+        attention_mask: Optional[torch.Tensor] = None,
+        position_ids: Optional[torch.Tensor] = None,
     ) -> ModelOutput:
         _, T = input_ids.shape
         R = self.cfg.default_num_loops if num_loops is None else int(num_loops)
@@ -2728,6 +2942,14 @@ class LoopedTransformer(BaseFactorizedLM):
                     f"cannot switch to num_loops={R} mid-sequence."
                 )
         offset = cache.seq_len if cache is not None else 0
+        full_attn_mask, cur_attn_mask, pos_ids, pos_max_hint = _resolve_padding_and_positions(
+            input_ids, attention_mask, position_ids, cache
+        )
+        sdpa_attn_mask = (
+            _build_sdpa_attn_mask(full_attn_mask, offset, T)
+            if full_attn_mask is not None
+            else None
+        )
 
         if return_logits is None:
             return_logits = (
@@ -2743,16 +2965,25 @@ class LoopedTransformer(BaseFactorizedLM):
         nope_set = set(getattr(self.cfg, "nope_layer_indices", ()))
         eot_id = getattr(self.cfg, "eot_token_id", None)
         eot_mask = input_ids.eq(int(eot_id)) if eot_id is not None else None
+        if eot_mask is not None and cur_attn_mask is not None:
+            eot_mask = eot_mask & cur_attn_mask
 
         h = self.embed_tokens(input_ids)
         rope_dtype = torch.float32 if use_fused else h.dtype
-        cos, sin = self.rope(T, rope_dtype, offset=offset)
+        if pos_ids is not None:
+            cos, sin = self.rope.forward_positions(pos_ids, rope_dtype, max_pos_hint=pos_max_hint)
+        else:
+            cos, sin = self.rope(T, rope_dtype, offset=offset)
         cos_nope, sin_nope = self.rope.nope(T, rope_dtype) if nope_set else (None, None)
 
         # Engram O(1) vectorized single-table lookup performed once per sequence, cast once.
         if self.use_engram and self.engram_table is not None:
             engram = _engram_table_forward_with_cache(
-                self.engram_table, input_ids, cache=cache, eot_token_id=eot_id
+                self.engram_table,
+                input_ids,
+                cache=cache,
+                eot_token_id=eot_id,
+                valid_mask=cur_attn_mask,
             ).to(dtype=h.dtype)
         else:
             engram = None
@@ -2773,6 +3004,8 @@ class LoopedTransformer(BaseFactorizedLM):
                 kv_cache=cache,
                 cache_key=ckey,
                 return_v=capture_v0,
+                attn_mask=sdpa_attn_mask,
+                valid_mask=cur_attn_mask,
             )
             if capture_v0:
                 h, residual, v_0 = out_pre
@@ -2801,6 +3034,7 @@ class LoopedTransformer(BaseFactorizedLM):
                     cache_key=pp_ckey,
                     loop_idx=None,
                     eot_mask=eot_mask,
+                    valid_mask=cur_attn_mask,
                 )
                 h = h_base + conv_out
                 residual = None
@@ -2945,6 +3179,8 @@ class LoopedTransformer(BaseFactorizedLM):
                         v_residual=v_0 if v_lam is not None else None,
                         v_res_lambda=v_lam,
                         eot_mask=eot_mask,
+                        attn_mask=sdpa_attn_mask,
+                        valid_mask=cur_attn_mask,
                     )
                     if (
                         core_ple_v is not None
@@ -2971,6 +3207,7 @@ class LoopedTransformer(BaseFactorizedLM):
                             loop_idx=r_local,
                             max_trained_loops=max_trained,
                             eot_mask=eot_mask,
+                            valid_mask=cur_attn_mask,
                         )
                 return hl, rl
 
@@ -3080,13 +3317,16 @@ class LoopedTransformer(BaseFactorizedLM):
                 loopcd_active
                 and loopcd_mode == "logits"
                 and r == loopcd_early_r
-                and (return_logits or return_final_hidden)
+                and (return_logits or return_final_hidden or (cache is not None))
             )
+            # When KV caching is active, always execute the final-loop coda (r == R - 1)
+            # so coda KV states stay synchronized with prelude/core even on prefill calls
+            # that pass return_logits=False.
             need_exit = (
                 want_loss
                 or return_exit_hiddens
                 or need_loopcd_early
-                or (is_last and (return_logits or return_final_hidden))
+                or (is_last and (return_logits or return_final_hidden or (cache is not None)))
             )
             if need_exit:
                 h_for_exit, res_for_exit = h, residual
@@ -3116,12 +3356,19 @@ class LoopedTransformer(BaseFactorizedLM):
                     h_exit, res_exit = h_for_exit, res_for_exit
                 else:
                     h_exit, res_exit = self._run_coda_residual(
-                        h_for_exit, res_for_exit, cos, sin, kv_cache=cache, loop_idx=r
+                        h_for_exit,
+                        res_for_exit,
+                        cos,
+                        sin,
+                        kv_cache=cache,
+                        loop_idx=r,
+                        attn_mask=sdpa_attn_mask,
+                        valid_mask=cur_attn_mask,
                     )
                 if (
                     want_loss
                     or return_exit_hiddens
-                    or need_loopcd_early
+                    or (need_loopcd_early and (return_logits or return_final_hidden))
                     or (is_last and return_final_hidden)
                 ):
                     h_emb_r, q_emb_r = self.project_emb_and_quad(h_exit, res_exit)
