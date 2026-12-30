@@ -91,6 +91,9 @@ class LoopedKVCache:
     conv_eot_states: dict[tuple[Any, ...], torch.Tensor]
     engram_canon_history: Optional[torch.Tensor] = None
     attention_mask: Optional[torch.Tensor] = None
+    # P1-12: per-position document IDs for use_eot_doc_mask cached prefill/decode.
+    doc_ids: Optional[torch.Tensor] = None
+    doc_id_base: Optional[torch.Tensor] = None
     seq_len: int = 0
     max_seq_len: int = 0
     static_capacity: Optional[int] = None
@@ -106,6 +109,10 @@ class LoopedKVCache:
         self.conv_eot_states: dict[tuple[Any, ...], torch.Tensor] = {}
         self.engram_canon_history = None
         self.attention_mask = None
+        # P1-12: per-position doc IDs ([B, seq_len] int64) and the doc ID the next
+        # appended position will receive ([B] int64); None until doc masking is used.
+        self.doc_ids: Optional[torch.Tensor] = None
+        self.doc_id_base: Optional[torch.Tensor] = None
         self.seq_len = 0
         self.static_capacity: Optional[int] = (
             None if static_capacity is None else max(1, int(static_capacity))
@@ -401,6 +408,24 @@ class LoopedKVCache:
             return
         self.engram_canon_history = h_det
 
+    def append_doc_ids(self, cur_doc_ids: torch.Tensor, cur_eot_mask: torch.Tensor) -> None:
+        """Record per-position doc IDs for a cached chunk (P1-12 doc-mask decode).
+
+        `cur_doc_ids` are the ABSOLUTE doc IDs of the chunk's positions (already
+        offset by `doc_id_base`); `cur_eot_mask` marks EOT positions so the next
+        chunk's base advances past them. No-op during graph capture (static
+        caches reject use_eot_doc_mask before this is ever called).
+        """
+        if self._in_graph_capture:
+            return
+        ids = cur_doc_ids.detach().to(dtype=torch.int64)
+        eot = cur_eot_mask.detach().to(dtype=torch.int64)
+        if self.doc_ids is None:
+            self.doc_ids = ids.clone()
+        else:
+            self.doc_ids = torch.cat((self.doc_ids.to(device=ids.device), ids), dim=1)
+        self.doc_id_base = (ids[:, -1] + eot[:, -1]).contiguous()
+
     def advance(self, n_tokens: int) -> None:
         if self._in_graph_capture:
             return
@@ -424,6 +449,8 @@ class LoopedKVCache:
             "attention_mask": (
                 None if self.attention_mask is None else self.attention_mask.clone()
             ),
+            "doc_ids": (None if self.doc_ids is None else self.doc_ids.clone()),
+            "doc_id_base": (None if self.doc_id_base is None else self.doc_id_base.clone()),
             "static_attn_mask": (
                 None if self._static_attn_mask is None else self._static_attn_mask.clone()
             ),
@@ -491,6 +518,10 @@ class LoopedKVCache:
             self.engram_canon_history = None if eh is None else eh.clone()
         am = snap.get("attention_mask")
         self.attention_mask = None if am is None else am.clone()
+        dids = snap.get("doc_ids")
+        self.doc_ids = None if dids is None else dids.clone()
+        dbase = snap.get("doc_id_base")
+        self.doc_id_base = None if dbase is None else dbase.clone()
         self.seq_len = int(snap["seq_len"])
         self.num_loops = snap["num_loops"]
 
@@ -1826,6 +1857,107 @@ def build_eot_doc_attn_mask(
     return allowed.unsqueeze(1)
 
 
+def build_eot_doc_attn_mask_cached(
+    past_doc_ids: torch.Tensor,
+    cur_doc_ids: torch.Tensor,
+    valid_mask: Optional[torch.Tensor] = None,
+) -> torch.Tensor:
+    """Build the NaN-safe causal + same-document mask `(B, 1, T, past+T)` for a cached chunk.
+
+    P1-12: `past_doc_ids` holds the absolute doc IDs of the `past` cached
+    positions `(B, past)`; `cur_doc_ids` the absolute doc IDs of the current
+    chunk `(B, T)` (already offset so doc numbering continues across chunks).
+    `valid_mask`, when given, is the full `(B, past+T)` key-validity mask.
+    """
+    B, T = cur_doc_ids.shape
+    past = past_doc_ids.shape[1]
+    device = cur_doc_ids.device
+    total = past + T
+    full_doc = torch.cat((past_doc_ids.to(device=device), cur_doc_ids), dim=1)  # (B, total)
+    q_pos = torch.arange(past, total, device=device)[:, None]  # (T, 1)
+    k_pos = torch.arange(total, device=device)[None, :]  # (1, total)
+    causal = (q_pos >= k_pos)[None, None, :, :]  # (1, 1, T, total)
+    same_doc = cur_doc_ids[:, :, None].eq(full_doc[:, None, :]).unsqueeze(1)  # (B, 1, T, total)
+    allowed = causal & same_doc
+    if valid_mask is not None:
+        vm = valid_mask.to(device=device, dtype=torch.bool)
+        allowed = allowed & vm[:, None, None, :]
+    has_any = allowed.any(dim=-1, keepdim=True)
+    diag = (q_pos == k_pos)[None, None, :, :]
+    allowed = torch.where(has_any, allowed, diag)
+    return allowed
+
+
+def _resolve_eot_doc_mask(
+    input_ids: torch.Tensor,
+    eot_mask: torch.Tensor,
+    cache: Optional[LoopedKVCache],
+    sdpa_attn_mask: Optional[torch.Tensor],
+    cur_attn_mask: Optional[torch.Tensor],
+) -> tuple[Optional[torch.Tensor], Any, Optional[torch.Tensor]]:
+    """P1-12: apply the EOT block-diagonal doc mask for cached or uncached forwards.
+
+    Returns `(sdpa_attn_mask, flex_block_mask, cur_doc_ids)`: the boolean SDPA
+    mask (None when FlexAttention carries the mask), the FlexAttention BlockMask
+    (None when a boolean mask is used), and the ABSOLUTE doc IDs of the current
+    chunk for the caller to record via `LoopedKVCache.append_doc_ids`.
+
+    Cached prefill/decode is supported for dynamic caches by tracking per-slot
+    doc IDs in the cache; static-capacity (CUDAGraph) caches and caches that
+    already hold positions without recorded doc IDs raise an explicit error
+    instead of silently leaking cross-doc attention.
+    """
+    B, T = input_ids.shape
+    device = input_ids.device
+    doc_ids_cur = build_eot_doc_ids(eot_mask)
+    if cache is None:
+        if input_ids.is_cuda and sdpa_attn_mask is None:
+            return sdpa_attn_mask, build_eot_flex_block_mask(doc_ids_cur, block_size=128), doc_ids_cur
+        return build_eot_doc_attn_mask(doc_ids_cur, valid_mask=cur_attn_mask), None, doc_ids_cur
+    if cache.is_static:
+        raise RuntimeError(
+            "use_eot_doc_mask=True is not supported with static-capacity (CUDAGraph) "
+            "KV caches: per-slot document IDs cannot be tracked device-side during "
+            "graph capture/replay. Use a dynamic LoopedKVCache or disable "
+            "use_eot_doc_mask."
+        )
+    offset = int(cache.seq_len)
+    past_doc = cache.doc_ids
+    if offset > 0 and (
+        past_doc is None
+        or past_doc.shape[1] != offset
+        or past_doc.shape[0] != B
+        or cache.doc_id_base is None
+    ):
+        raise RuntimeError(
+            "use_eot_doc_mask=True with a KV cache that already holds positions but has "
+            f"no recorded document IDs (cache.seq_len={offset}): refusing to decode "
+            "because cross-doc attention would leak. Start a fresh cache with doc "
+            "masking enabled from the first prefill."
+        )
+    if past_doc is None:
+        past_doc = torch.empty((B, 0), dtype=torch.int64, device=device)
+    base = cache.doc_id_base
+    if base is None:
+        base = torch.zeros((B,), dtype=torch.int64, device=device)
+    doc_ids_cur = doc_ids_cur + base.to(device=device).unsqueeze(1)
+    valid_full: Optional[torch.Tensor] = None
+    if cur_attn_mask is not None or cache.attention_mask is not None:
+        past_valid = (
+            cache.attention_mask[:, :offset].to(device=device, dtype=torch.bool)
+            if cache.attention_mask is not None
+            else torch.ones((B, offset), dtype=torch.bool, device=device)
+        )
+        cur_valid = (
+            cur_attn_mask.to(device=device, dtype=torch.bool)
+            if cur_attn_mask is not None
+            else torch.ones((B, T), dtype=torch.bool, device=device)
+        )
+        valid_full = torch.cat((past_valid, cur_valid), dim=1)
+    doc_mask = build_eot_doc_attn_mask_cached(past_doc, doc_ids_cur, valid_mask=valid_full)
+    return doc_mask, None, doc_ids_cur
+
+
 def build_eot_flex_block_mask(
     doc_ids: torch.Tensor,
     *,
@@ -3086,21 +3218,25 @@ class BaseFactorizedLM(nn.Module):
             # so torch.compile folds `use_cache` to False with 0 Dynamo graph breaks.
             w_ptr = int(w.data_ptr())
             w_ver = int(w._version)
+            # P1-11: also key on the explicit mutation counter bumped by fused
+            # AdamW / row-sparse steppers that do not move Tensor._version.
+            w_mut = int(getattr(w, "_w_mut_counter", 0))
             cache = getattr(self, "_quad_w_h2_cache", None)
             if (
                 cache is not None
-                and len(cache) == 5
+                and len(cache) == 6
                 and cache[0] == w_ptr
                 and cache[1] == w_ver
-                and cache[2] == w.dtype
-                and cache[3] == out_dtype
-                and cache[4].device == w.device
-                and not cache[4].is_inference()
+                and cache[2] == w_mut
+                and cache[3] == w.dtype
+                and cache[4] == out_dtype
+                and cache[5].device == w.device
+                and not cache[5].is_inference()
             ):
-                return cache[4]
+                return cache[5]
             w_h2 = quad_rbf_weight_h2(w, out_dtype)
             if not w_h2.is_inference():
-                self._quad_w_h2_cache = (w_ptr, w_ver, w.dtype, out_dtype, w_h2)
+                self._quad_w_h2_cache = (w_ptr, w_ver, w_mut, w.dtype, out_dtype, w_h2)
             return w_h2
         return quad_rbf_weight_h2(w, out_dtype)
 
@@ -3430,17 +3566,17 @@ class PlainTransformer(BaseFactorizedLM):
             _prepare_cache_masks_and_positions(input_ids, attention_mask, position_ids, cache)
         )
         flex_block_mask: Any = None
-        if bool(getattr(self.cfg, "use_eot_doc_mask", False)) and cache is None:
+        doc_ids_cur: Optional[torch.Tensor] = None
+        eot_mask_p: Optional[torch.Tensor] = None
+        if bool(getattr(self.cfg, "use_eot_doc_mask", False)):
             eot_ids_p = self.cfg.resolved_eot_token_ids()
             eot_mask_p = build_eot_mask(input_ids, eot_ids_p)
             if eot_mask_p is not None:
                 if cur_attn_mask is not None:
                     eot_mask_p = eot_mask_p & cur_attn_mask
-                doc_ids_p = build_eot_doc_ids(eot_mask_p)
-                if input_ids.is_cuda and sdpa_attn_mask is None:
-                    flex_block_mask = build_eot_flex_block_mask(doc_ids_p, block_size=128)
-                else:
-                    sdpa_attn_mask = build_eot_doc_attn_mask(doc_ids_p, valid_mask=cur_attn_mask)
+                sdpa_attn_mask, flex_block_mask, doc_ids_cur = _resolve_eot_doc_mask(
+                    input_ids, eot_mask_p, cache, sdpa_attn_mask, cur_attn_mask
+                )
 
         h = self.embed_tokens(input_ids)
         rope_dtype = torch.float32 if bool(getattr(self.cfg, "use_fused_ops", True)) else h.dtype
@@ -3477,6 +3613,8 @@ class PlainTransformer(BaseFactorizedLM):
                 )
 
             if cache is not None:
+                if doc_ids_cur is not None and eot_mask_p is not None:
+                    cache.append_doc_ids(doc_ids_cur, eot_mask_p)
                 cache.advance(T)
         finally:
             if cache is not None and cache.is_static:
@@ -3957,15 +4095,16 @@ class LoopedTransformer(BaseFactorizedLM):
             if (use_fused and use_canon_ac and eot_mask is not None and cache is None)
             else None
         )
-        # P0-5: Opt-in EOT block-diagonal document attention mask (FlexAttention on CUDA,
-        # exact boolean SDPA mask on CPU or when combined with padding masks).
+        # P0-5 + P1-12: Opt-in EOT block-diagonal document attention mask
+        # (FlexAttention on CUDA for uncached forwards, exact boolean SDPA mask
+        # otherwise). Cached prefill/decode tracks per-slot doc IDs in the cache;
+        # unsupported cache modes raise instead of leaking cross-doc attention.
         flex_block_mask: Any = None
-        if bool(getattr(self.cfg, "use_eot_doc_mask", False)) and eot_mask is not None and cache is None:
-            doc_ids = build_eot_doc_ids(eot_mask)
-            if input_ids.is_cuda and sdpa_attn_mask is None:
-                flex_block_mask = build_eot_flex_block_mask(doc_ids, block_size=128)
-            else:
-                sdpa_attn_mask = build_eot_doc_attn_mask(doc_ids, valid_mask=cur_attn_mask)
+        doc_ids_cur: Optional[torch.Tensor] = None
+        if bool(getattr(self.cfg, "use_eot_doc_mask", False)) and eot_mask is not None:
+            sdpa_attn_mask, flex_block_mask, doc_ids_cur = _resolve_eot_doc_mask(
+                input_ids, eot_mask, cache, sdpa_attn_mask, cur_attn_mask
+            )
 
         h = self.embed_tokens(input_ids)
         rope_dtype = torch.float32 if use_fused else h.dtype
@@ -4740,6 +4879,8 @@ class LoopedTransformer(BaseFactorizedLM):
                         )
 
         if cache is not None:
+            if doc_ids_cur is not None and eot_mask is not None:
+                cache.append_doc_ids(doc_ids_cur, eot_mask)
             cache.advance(T)
             if cache.is_static:
                 cache._in_static_decode = False
@@ -4905,6 +5046,7 @@ class LoopedTransformer(BaseFactorizedLM):
 
 def convert_state_dict_to_fused(
     state_dict: dict[str, torch.Tensor],
+    n_heads: Optional[int] = None,
 ) -> dict[str, torch.Tensor]:
     """Convert legacy unfused or Pass-2B `qkv_gate_proj` state_dict to the canonical A1 fused format.
 
@@ -4912,6 +5054,11 @@ def convert_state_dict_to_fused(
       - `*.attn.qkv_proj.weight` (64-aligned Q+K+V, bias-free)
       - `*.attn.attn_gate_proj.weight` + `*.attn.attn_gate_bias` (separate BF16 gate)
       - `*.ffn.gate_up_proj.weight`, `emb_proj_out_quad.weight`, single-table `engram_table.table.weight`.
+
+    `n_heads` (P2-39) lets pure Pass-2B checkpoints -- which carry only the fused
+    `qkv_gate_proj` weight+bias and no `attn_gate_bias` to infer the gate row
+    count from -- still be split into `qkv_proj` + `attn_gate_proj` +
+    `attn_gate_bias`.
 
     Returns a new dict without mutating the input. Already-canonical dicts are returned unchanged.
     """
@@ -4963,6 +5110,11 @@ def convert_state_dict_to_fused(
             n_heads_inferred: Optional[int] = None
             if ab_k in out and out[ab_k].ndim == 1:
                 n_heads_inferred = int(out[ab_k].shape[0])
+            elif n_heads is not None:
+                # P2-39: pure Pass-2B fused weight+bias checkpoints have no
+                # attn_gate_bias to infer the gate rows from; use the explicit
+                # n_heads so the (previously unreachable) split still happens.
+                n_heads_inferred = int(n_heads)
             if (
                 n_heads_inferred is not None
                 and w_fused.ndim == 2
@@ -5399,8 +5551,8 @@ class CUDAGraphDecodeRunner:
         self._entries: OrderedDict[tuple[Any, ...], _DecodeGraphEntry] = OrderedDict()
         self._active_entry: Optional[_DecodeGraphEntry] = None
         self._weight_ptrs: Optional[tuple[Any, ...]] = None
-        # Shared runner-level Quad-RBF W_h2 buffer per dtype: (buf, w_ptr, w_ver)
-        self._shared_quad_h2: dict[torch.dtype, tuple[torch.Tensor, int, int]] = {}
+        # Shared runner-level Quad-RBF W_h2 buffer per dtype: (buf, w_ptr, w_ver, w_mut)
+        self._shared_quad_h2: dict[torch.dtype, tuple[torch.Tensor, int, int, int]] = {}
         self._graph_pool: Optional[Any] = None
         self._warned_fallback: bool = False
         self._supports_loops: bool = False
@@ -5524,7 +5676,7 @@ class CUDAGraphDecodeRunner:
         quad_sig = tuple(
             sorted(
                 (str(dt), int(buf.data_ptr()))
-                for dt, (buf, _, _) in self._shared_quad_h2.items()
+                for dt, (buf, *_) in self._shared_quad_h2.items()
             )
         )
         return (param_ptrs, rope_sig, quad_sig)
@@ -5617,11 +5769,15 @@ class CUDAGraphDecodeRunner:
         w = raw.tok_emb.weight
         w_ptr = int(w.data_ptr())
         w_ver = int(w._version)
+        # P1-11: fused AdamW / Triton row-sparse steps mutate weights without
+        # bumping _version; the explicit mutation counter catches those.
+        w_mut = int(getattr(w, "_w_mut_counter", 0))
         cached = self._shared_quad_h2.get(target_dtype)
         if (
             cached is not None
             and cached[1] == w_ptr
             and cached[2] == w_ver
+            and cached[3] == w_mut
             and cached[0].shape == w.shape
             and cached[0].dtype == target_dtype
             and cached[0].device == w.device
@@ -5638,7 +5794,7 @@ class CUDAGraphDecodeRunner:
             buf.copy_(fresh)
         else:
             buf = fresh.clone()
-        self._shared_quad_h2[target_dtype] = (buf, w_ptr, w_ver)
+        self._shared_quad_h2[target_dtype] = (buf, w_ptr, w_ver, w_mut)
         # Clear any eager cache on the model too so prefill/external reads stay consistent.
         if getattr(raw, "_quad_w_h2_cache", None) is not None:
             raw._quad_w_h2_cache = None

@@ -17,9 +17,11 @@ import torch.nn as nn
 from torch.optim import _functional as opt_F
 
 from sparse_adamw import (
+    bump_weight_mutation_counter_,
     row_sparse_adamw_step_param,
     row_sparse_lazy_lion_step_param as _row_sparse_lazy_lion_step_triton,
 )
+import sparse_adamw as _sparse_adamw_mod
 
 
 def zeropower_via_newtonschulz5(G: torch.Tensor, steps: int = 5) -> torch.Tensor:
@@ -824,6 +826,13 @@ class MuonAdamW(torch.optim.Optimizer):
                             orth_list: list[torch.Tensor] = []
                             for ob, (_p, _u, tr, m_small, _n) in zip(orth_batch.unbind(0), items):
                                 ob = ob[:m_small]
+                                if ob.dtype != update_dtype:
+                                    # P2-41: the bf16 stack is only a transport buffer
+                                    # for the NS iteration itself; run everything after
+                                    # it (SAMuon-lite/MuonGS post-ops, keep_f multiply,
+                                    # final add) in the update dtype exactly like the
+                                    # per-matrix path so batched == single bit-for-bit.
+                                    ob = ob.to(dtype=update_dtype)
                                 orth_list.append(ob.t() if tr else ob)
                             if use_post:
                                 # Apply SAMuon-lite / MuonGS batched per original-orientation
@@ -964,9 +973,22 @@ class MuonAdamW(torch.optim.Optimizer):
                     or (found_inf is not None and fused_supported)
                 )
                 adamw_found_inf = found_inf if (found_inf is not None and use_fused) else None
-                if found_inf is not None and not use_fused and skip is not None:
-                    # torch.where (NOT g * keep) so NaN grads cannot leak via NaN*0=NaN.
-                    grads = [torch.where(skip, torch.zeros_like(g), g) for g in grads]
+                if found_inf is not None and not use_fused:
+                    # P1-26: the non-fused fallback must be an EXACT no-op when
+                    # found_inf is set, matching the fused kernel: skip the whole
+                    # group so weight decay, moment updates, and the step counter
+                    # all stay untouched (zeroing the grads alone still applies
+                    # decoupled weight decay and increments step). This path is
+                    # the float64/multi-device fallback where one host sync is
+                    # acceptable; under active CUDA-graph capture (where a sync
+                    # is illegal) keep the device-side zero-grad selection as the
+                    # best available gate.
+                    capturing = torch.cuda.is_available() and torch.cuda.is_current_stream_capturing()
+                    if not capturing and bool(found_inf.item()):
+                        continue
+                    if skip is not None:
+                        # torch.where (NOT g * keep) so NaN grads cannot leak via NaN*0=NaN.
+                        grads = [torch.where(skip, torch.zeros_like(g), g) for g in grads]
                 # Keep step tensors on CUDA when all params are on the same CUDA device so
                 # non-fused AdamW is also CUDAGraph-capturable without host-device syncs.
                 use_cuda_steps = use_fused or all_cuda
@@ -1010,6 +1032,18 @@ class MuonAdamW(torch.optim.Optimizer):
                     maximize=False,
                     found_inf=adamw_found_inf,
                 )
+                # P1-11: fused adamw kernels (and .data-style writes) mutate the
+                # params without bumping Tensor._version, so version-keyed weight
+                # caches (model._quad_weight_h2, CUDAGraph runner quad_h2) would
+                # serve stale results. Bump the explicit mutation counter.
+                for p in params_with_grad:
+                    bump_weight_mutation_counter_(p)
+
+        # P2-42: clip_coef is a per-step transient set by the trainer before each
+        # step; never let it persist in param_groups where state_dict() would
+        # serialize it into checkpoints (and replay it on resume).
+        for group in self.param_groups:
+            group.pop("clip_coef", None)
 
         return loss
 
@@ -1678,6 +1712,36 @@ def _fuse_state_entries(
     return fused
 
 
+def _slice_state_entry_rows(
+    st: dict[str, Any],
+    start: int,
+    end: int,
+) -> Optional[dict[str, Any]]:
+    """Slice every row-shaped optimizer state tensor along dim 0 to `[start, end)`.
+
+    P1-10: used to split a legacy fused `qkv_gate_proj.weight` state into the
+    qkv head rows and the gate tail rows. Scalar (0-d) state such as `step` is
+    cloned unchanged; any row-shaped tensor too short for the slice makes the
+    entry incompatible (returns None) instead of silently misaligning state.
+    """
+    if not st or start < 0 or end < start:
+        return None
+    out: dict[str, Any] = {}
+    for k, v in st.items():
+        if isinstance(v, torch.Tensor) and v.ndim >= 1:
+            if v.shape[0] < end:
+                return None
+            if start == 0 and end == v.shape[0]:
+                out[k] = v.clone()
+            else:
+                out[k] = v[start:end].contiguous()
+        elif isinstance(v, torch.Tensor):
+            out[k] = v.clone()
+        else:
+            out[k] = v
+    return out
+
+
 def _state_matches_shape(st: dict[str, Any], expected_shape: torch.Size) -> bool:
     for k, v in st.items():
         if isinstance(v, torch.Tensor) and v.ndim >= 1:
@@ -1743,12 +1807,19 @@ def _load_state_dict_preserving_row_step(
     saved_order: list[int] = []
     for sg in saved_groups:
         saved_order.extend(int(pid) for pid in sg.get("params", []))
-    for st in optimizer.state.values():
+    # P2-38: preserve saved uint16 row_step counters when KOPT_ROW_STEP_UINT16 is
+    # set (and the param lives on CUDA, the only device whose row-sparse kernels
+    # support uint16); otherwise normalize to int64 as before.
+    keep_uint16_row_step = bool(getattr(_sparse_adamw_mod, "_ROW_STEP_UINT16", False))
+    for p, st in optimizer.state.items():
         if not isinstance(st, dict):
             continue
-        if isinstance(st.get("row_step"), torch.Tensor):
-            if st["row_step"].dtype != torch.int64:
-                st["row_step"] = st["row_step"].to(dtype=torch.int64)
+        rs = st.get("row_step")
+        if isinstance(rs, torch.Tensor):
+            if rs.dtype == torch.uint16 and keep_uint16_row_step and p.is_cuda:
+                continue
+            if rs.dtype != torch.int64:
+                st["row_step"] = rs.to(dtype=torch.int64)
     # Walk current params in order; match to saved ids by position within groups.
     if len(saved_order) == len(cur_params):
         for pid, p in zip(saved_order, cur_params):
@@ -1760,8 +1831,11 @@ def _load_state_dict_preserving_row_step(
                 continue
             for k, dt in dtypes.items():
                 v = st.get(k)
-                if isinstance(v, torch.Tensor) and v.dtype != dt and v.dtype.is_floating_point and dt.is_floating_point:
-                    st[k] = v.to(dtype=dt)
+                if isinstance(v, torch.Tensor) and v.dtype != dt:
+                    if k == "row_step" and dt == torch.uint16 and keep_uint16_row_step and p.is_cuda:
+                        st[k] = v.to(dtype=torch.uint16)
+                    elif v.dtype.is_floating_point and dt.is_floating_point:
+                        st[k] = v.to(dtype=dt)
 
 
 def load_optimizer_state_compat(
@@ -1950,6 +2024,11 @@ def load_optimizer_state_compat(
             param_id_to_name = {
                 id(p): _strip_orig_mod(name) for name, p in model.named_parameters()
             }
+            # P1-10: current param shapes by name, used to validate legacy fused
+            # qkv_gate_proj row splits (qkv head + gate tail) before slicing state.
+            name_to_param_shape = {
+                _strip_orig_mod(name): p.shape for name, p in model.named_parameters()
+            }
             cur_sd = optimizer.state_dict()
             new_state: dict[int, dict[str, Any]] = {}
             matched = 0
@@ -2005,6 +2084,21 @@ def load_optimizer_state_compat(
                             fused_st = _fuse_state_entries(
                                 [old_name_to_state[n] for n in src_names], p.shape
                             )
+                        else:
+                            # P1-10: legacy Pass-2B fused qkv_gate_proj.weight ->
+                            # take the qkv HEAD rows (gate rows live at the tail and
+                            # migrate to attn_gate_proj.weight below).
+                            legacy_fused = old_name_to_state.get(prefix + "qkv_gate_proj.weight")
+                            if legacy_fused is not None:
+                                fused_rows = _state_dir0_size(legacy_fused)
+                                gate_shape = name_to_param_shape.get(prefix + "attn_gate_proj.weight")
+                                expected_rows = p.shape[0] + (
+                                    int(gate_shape[0]) if gate_shape is not None else 0
+                                )
+                                if fused_rows is not None and fused_rows == expected_rows:
+                                    head = _slice_state_entry_rows(legacy_fused, 0, p.shape[0])
+                                    if head is not None and _state_matches_shape(head, p.shape):
+                                        fused_st = head
                     elif pname.endswith(".attn.qkv_gate_proj.weight"):
                         # Pass 2B: legacy (qkv_proj + gate_proj) or (q/k/v_proj + gate_proj)
                         # -> fused qkv_gate_proj. Muon groups keep the qkv momentum buffer
@@ -2066,7 +2160,30 @@ def load_optimizer_state_compat(
                         # for this param; zero-init the AdamW state (same precedent
                         # as the qkv_gate_proj gate rows above: gate state is
                         # re-initialized, never silently dropped).
+                        # P1-10: also resolve legacy sources -- the unfused
+                        # `gate_proj.weight` (direct same-shape map) and the Pass-2B
+                        # fused `qkv_gate_proj.weight` (gate TAIL rows).
+                        prefix = pname[: -len("attn_gate_proj.weight")]
                         legacy_st = old_name_to_state.get(pname)
+                        if legacy_st is None:
+                            legacy_gate = old_name_to_state.get(prefix + "gate_proj.weight")
+                            if legacy_gate is not None and _state_matches_shape(legacy_gate, p.shape):
+                                legacy_st = legacy_gate
+                        if legacy_st is None:
+                            legacy_fused = old_name_to_state.get(prefix + "qkv_gate_proj.weight")
+                            if legacy_fused is not None:
+                                fused_rows = _state_dir0_size(legacy_fused)
+                                qkv_shape = name_to_param_shape.get(prefix + "qkv_proj.weight")
+                                if (
+                                    fused_rows is not None
+                                    and qkv_shape is not None
+                                    and fused_rows == int(qkv_shape[0]) + p.shape[0]
+                                ):
+                                    tail = _slice_state_entry_rows(
+                                        legacy_fused, fused_rows - p.shape[0], fused_rows
+                                    )
+                                    if tail is not None and _state_matches_shape(tail, p.shape):
+                                        legacy_st = tail
                         if (
                             legacy_st is not None
                             and "momentum_buffer" in legacy_st
@@ -2080,6 +2197,14 @@ def load_optimizer_state_compat(
                                     (), dtype=torch.float32, device=p.device
                                 ),
                             }
+                        elif (
+                            legacy_st is not None
+                            and _state_matches_shape(legacy_st, p.shape)
+                            and _state_compatible_with_group(legacy_st, cg)
+                        ):
+                            new_state[new_pid] = _clone_state_entry(legacy_st)
+                            matched += 1
+                            continue
                     elif pname.endswith(".attn.attn_gate_bias"):
                         # P0-5: gate bias is now a standalone `attn_gate_bias` param.
                         # Legacy gate_proj.bias maps directly (same shape, no fuse).
@@ -2095,7 +2220,11 @@ def load_optimizer_state_compat(
                                 matched += 1
                                 continue
                         if old_fused_b in old_name_to_state:
-                            gst = old_name_to_state[old_fused_b]
+                            # Clone before slicing: old_name_to_state entries alias the
+                            # caller's saved checkpoint payload, and mutating them here
+                            # corrupted the payload for any subsequent resume attempt
+                            # (strict mode then failed alignment on the shrunken state).
+                            gst = _clone_state_entry(old_name_to_state[old_fused_b])
                             for sk, sv in gst.items():
                                 if isinstance(sv, torch.Tensor) and sv.ndim == 1 and sv.shape[0] > p.shape[0]:
                                     gst[sk] = sv[-p.shape[0]:].contiguous()

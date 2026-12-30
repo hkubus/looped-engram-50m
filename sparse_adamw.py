@@ -63,6 +63,84 @@ def _row_step_max_for(row_step: torch.Tensor) -> int:
     return 65535 if row_step.dtype == torch.uint16 else (1 << 62)
 
 
+def bump_weight_mutation_counter_(p: torch.Tensor) -> None:
+    """Increment the explicit weight-mutation counter on `p` (P1-11).
+
+    Fused AdamW kernels, Triton row-sparse kernels, and `.data` writes mutate
+    parameters without bumping `Tensor._version` (which is not writable from
+    Python), so version-keyed weight caches -- `model._quad_weight_h2` and the
+    CUDAGraph decode runner's shared quad_h2 -- would serve stale results after
+    those steps. Steppers that can mutate weights without an autograd-tracked
+    in-place op increment this counter instead; cache keys read it via
+    `getattr(w, "_w_mut_counter", 0)` alongside `_version`.
+    """
+    try:
+        p._w_mut_counter = int(getattr(p, "_w_mut_counter", 0)) + 1
+    except Exception:
+        pass
+
+
+def _validate_and_migrate_exp_avg_sq_state_(p: torch.Tensor, state: dict) -> None:
+    """P1-13: validate stored second-moment state and migrate on flag toggles.
+
+    Checkpoints store `exp_avg_sq` either as a floating tensor (fp32/bf16) or as
+    int8 sqrt(v) plus an fp32 `exp_avg_sq_scale` when KOPT_ENGRAM_INT8_V was set
+    at save time. Resuming with the flag toggled must never raise a bare
+    KeyError or silently run the fp32 kernel on an int8 tensor: migrate the
+    stored state to the currently configured representation, and fail closed
+    with a clear error when the stored state is corrupt.
+    """
+    if "exp_avg_sq" not in state:
+        raise ValueError(
+            "RowSparseAdamW resume state is missing 'exp_avg_sq' "
+            f"(keys={sorted(state.keys())}); refusing to continue with silent fresh state."
+        )
+    stored = state["exp_avg_sq"]
+    if not isinstance(stored, torch.Tensor):
+        raise ValueError(
+            f"RowSparseAdamW state 'exp_avg_sq' must be a tensor, got {type(stored).__name__}"
+        )
+    if stored.shape != p.shape:
+        raise ValueError(
+            f"RowSparseAdamW resume state 'exp_avg_sq' shape {tuple(stored.shape)} does not "
+            f"match param shape {tuple(p.shape)}; the checkpoint state is corrupt."
+        )
+    stored_int8 = stored.dtype == torch.int8
+    scale = state.get("exp_avg_sq_scale")
+    if stored_int8 and not isinstance(scale, torch.Tensor):
+        raise ValueError(
+            "RowSparseAdamW resume state stores int8 exp_avg_sq but is missing the fp32 "
+            "'exp_avg_sq_scale' tensor; the checkpoint state is corrupt."
+        )
+    if (not stored_int8) and isinstance(scale, torch.Tensor) and _ENGRAM_INT8_V:
+        raise ValueError(
+            "RowSparseAdamW resume state stores floating-point exp_avg_sq together with "
+            "'exp_avg_sq_scale' while KOPT_ENGRAM_INT8_V is set; the checkpoint state is "
+            "inconsistent."
+        )
+    if stored_int8 == bool(_ENGRAM_INT8_V):
+        return  # stored representation matches the configured one
+    if stored_int8:
+        # int8 checkpoint -> floating runtime: dequantize s = sqrt(v), store v.
+        scale_f = scale.detach().to(dtype=torch.float32, device=stored.device).reshape(())
+        s = stored.to(dtype=torch.float32) * (scale_f / 127.0)
+        v = s * s
+        state_dtype = torch.bfloat16 if _ENGRAM_BF16_STATES else torch.float32
+        state["exp_avg_sq"] = v.to(dtype=state_dtype).contiguous()
+        state.pop("exp_avg_sq_scale", None)
+    else:
+        # floating checkpoint -> int8 runtime: quantize s = sqrt(v) with a
+        # device-side fp32 scale (same scheme as _row_sparse_adamw_pytorch_int8v).
+        v = stored.to(dtype=torch.float32)
+        s = torch.sqrt(torch.clamp(v, min=0.0))
+        scale_new = (s.max() / 127.0).clamp(min=1e-12).reshape(())
+        q = torch.round((s / scale_new * 127.0).clamp(-127.0, 127.0)).to(torch.int8)
+        state["exp_avg_sq"] = q.contiguous()
+        state["exp_avg_sq_scale"] = scale_new.to(
+            dtype=torch.float32, device=p.device
+        ).clone()
+
+
 if HAS_TRITON:
 
     @triton.jit
@@ -535,6 +613,10 @@ def row_sparse_adamw_step_param(
             (p.shape[0],), init_step, dtype=_row_step_dtype_for(p.device), device=p.device
         )
 
+    # P1-13: validate the stored second moment and migrate it when
+    # KOPT_ENGRAM_INT8_V was toggled across the checkpoint resume.
+    _validate_and_migrate_exp_avg_sq_state_(p, state)
+
     exp_avg: torch.Tensor = state["exp_avg"]
     exp_avg_sq: torch.Tensor = state["exp_avg_sq"]
     row_step: torch.Tensor = state["row_step"]
@@ -615,14 +697,28 @@ def row_sparse_adamw_step_param(
             BLOCK_R=block_r,
             num_warps=_triton_num_warps(block_d),
         )
+        # P1-11: the Triton kernel writes p through raw pointers and does not
+        # bump Tensor._version; mark the param mutated for version-keyed caches.
+        bump_weight_mutation_counter_(p)
         return
 
     grad = effective_grad
+
+    # P2-37: on the PyTorch fallback, fold clip_coef into the grad BEFORE the
+    # active-row nz check so row activity matches the Triton kernel (which
+    # checks the clip-scaled grad in registers) and the rounding matches the
+    # trainer's old in-place .grad.mul_(coef) (multiply in the promoted dtype,
+    # cast back to the grad dtype -- NOT casting the coefficient down first).
+    clip_prefolded = False
+
     if grad.is_sparse:
         g_coal = grad.coalesce()
         active_rows = g_coal.indices()[0].to(dtype=torch.int64).contiguous()
         active_grads = g_coal.values().contiguous()
         g_indexed_by_row_id = False
+        if (not use_triton) and clip_coef is not None:
+            active_grads = (active_grads * clip_coef).to(dtype=active_grads.dtype)
+            clip_prefolded = True
         # Only filter explicit zero rows on CPU/PyTorch fallback; Triton skips them in registers.
         if (not use_triton) and active_rows.numel() > 0:
             nz = (active_grads != 0).any(dim=-1)
@@ -630,6 +726,9 @@ def row_sparse_adamw_step_param(
                 active_rows = active_rows[nz].contiguous()
                 active_grads = active_grads[nz].contiguous()
     else:
+        if (not use_triton) and clip_coef is not None:
+            grad = (grad * clip_coef).to(dtype=grad.dtype)
+            clip_prefolded = True
         active_rows = (grad != 0).any(dim=-1).nonzero(as_tuple=False).squeeze(-1)
         if active_rows.numel() == 0:
             return
@@ -682,10 +781,9 @@ def row_sparse_adamw_step_param(
             if g_indexed_by_row_id
             else active_grads
         )
-        if clip_coef is not None:
-            # B6 fold on the fallback path: same dtype rounding as the trainer's
-            # old in-place .grad.mul_(coef) pre-scaling.
-            g_sel = g_sel * clip_coef.to(dtype=g_sel.dtype)
+        if clip_coef is not None and not clip_prefolded:
+            # Defensive only: the fallback prefolds clip_coef above (P2-37).
+            g_sel = (g_sel * clip_coef).to(dtype=g_sel.dtype)
         if _ENGRAM_INT8_V:
             _row_sparse_adamw_pytorch_int8v(
                 p,
@@ -715,6 +813,11 @@ def row_sparse_adamw_step_param(
                 eps=eps,
                 weight_decay=weight_decay,
             )
+
+    # P1-11: reached only after a real update (Triton sparse launch or PyTorch
+    # fallback); the .data writes and raw kernels do not bump Tensor._version,
+    # so mark the param mutated for version-keyed weight caches.
+    bump_weight_mutation_counter_(p)
 
 
 @torch.no_grad()
@@ -820,6 +923,8 @@ def row_sparse_lazy_lion_step_param(
             BLOCK_R=block_r,
             num_warps=_triton_num_warps(block_d),
         )
+        # P1-11: raw kernel write does not bump Tensor._version.
+        bump_weight_mutation_counter_(p)
         return
 
     # Exact eager PyTorch fallback (CPU / no Triton / sparse grads).
@@ -830,9 +935,9 @@ def row_sparse_lazy_lion_step_param(
         indices = g_coal.indices()
         values = g_coal.values()  # (nnz, D)
         if clip_coef is not None:
-            # B6 fold: same dtype rounding as the trainer's old in-place
-            # .grad.values().mul_(coef) pre-scaling.
-            values = values * clip_coef.to(dtype=values.dtype)
+            # B6 fold: same rounding as the trainer's old in-place
+            # .grad.values().mul_(coef) (promoted-dtype multiply, cast back).
+            values = (values * clip_coef).to(dtype=values.dtype)
         if values.numel() == 0:
             return
         nz = values.ne(0).any(dim=-1)
@@ -854,12 +959,13 @@ def row_sparse_lazy_lion_step_param(
         new_m_rows = m_rows.mul(beta2).add(g_rows, alpha=1.0 - beta2)
         p.detach().index_copy_(0, row_ids, new_p_rows.to(dtype=p.dtype))
         m_bf16.index_copy_(0, row_ids, new_m_rows.to(dtype=torch.bfloat16))
+        bump_weight_mutation_counter_(p)
         return
 
     if clip_coef is not None:
-        # B6 fold on the dense fallback: scale the grad with the same dtype
-        # rounding as the trainer's old in-place pre-scaling.
-        g = g * clip_coef.to(dtype=g.dtype)
+        # B6 fold on the dense fallback: same rounding as the trainer's old
+        # in-place pre-scaling (promoted-dtype multiply, cast back).
+        g = (g * clip_coef).to(dtype=g.dtype)
     active = g.ne(0).any(dim=-1, keepdim=True)
     m_f = m_bf16.float()
     g_f = g.float()
@@ -871,6 +977,7 @@ def row_sparse_lazy_lion_step_param(
     new_m = torch.where(active, m_f.mul(beta2).add(g_f, alpha=1.0 - beta2), m_f)
     p.copy_(new_p.to(dtype=p.dtype))
     m_bf16.copy_(new_m.to(dtype=torch.bfloat16))
+    bump_weight_mutation_counter_(p)
 
 
 class RowSparseAdamW(Optimizer):
@@ -931,5 +1038,11 @@ class RowSparseAdamW(Optimizer):
                     clip_coef=clip_coef,
                     found_inf=found_inf,
                 )
+
+        # P2-42: clip_coef is a per-step transient set by the trainer before
+        # each step; never let it persist in param_groups where state_dict()
+        # would serialize it into checkpoints (and replay it on resume).
+        for group in self.param_groups:
+            group.pop("clip_coef", None)
 
         return loss
