@@ -483,24 +483,35 @@ def test_evaluate_task_prefix_kv_cache_parity_and_skip(monkeypatch):
 
 
 def test_resolve_early_loopcd_pair_selection():
-    """Early LoopCD pair resolution: clamped exit index, quad only when wanted."""
-    out = SimpleNamespace(
+    """Early LoopCD pair resolution: direct pair first, clamped exit fallback when direct quad is absent."""
+    out_direct = SimpleNamespace(
         loopcd_early_hidden="H_direct",
         loopcd_early_quad="Q_direct",
         exit_hiddens=["h0", "h1", "h2", "h3"],
         exit_quad_hiddens=["q0", "q1", "q2", "q3"],
     )
+    # Direct loopcd_early_quad takes priority over exit_hiddens when quad is wanted.
+    assert er._resolve_early_loopcd_pair(out_direct, 2, True) == ("H_direct", "Q_direct")
+    # Quad not wanted -> direct hidden, no quad.
+    assert er._resolve_early_loopcd_pair(out_direct, 2, False) == ("H_direct", None)
+
+    # Without direct loopcd_early_quad, fall back to clamped (exit_hiddens, exit_quad_hiddens).
+    out_fallback = SimpleNamespace(
+        loopcd_early_hidden="H_direct",
+        loopcd_early_quad=None,
+        exit_hiddens=["h0", "h1", "h2", "h3"],
+        exit_quad_hiddens=["q0", "q1", "q2", "q3"],
+    )
     # early_loop_eff=2 -> r_eff = 1
-    assert er._resolve_early_loopcd_pair(out, 2, True) == ("h1", "q1")
+    assert er._resolve_early_loopcd_pair(out_fallback, 2, True) == ("h1", "q1")
     # clamped to len-2
-    assert er._resolve_early_loopcd_pair(out, 99, True) == ("h2", "q2")
-    assert er._resolve_early_loopcd_pair(out, 0, True) == ("h0", "q0")
-    # quad not wanted -> direct hidden, no quad
-    assert er._resolve_early_loopcd_pair(out, 2, False) == ("H_direct", None)
-    # no exit lists -> fall back to the direct hidden without quad
+    assert er._resolve_early_loopcd_pair(out_fallback, 99, True) == ("h2", "q2")
+    assert er._resolve_early_loopcd_pair(out_fallback, 0, True) == ("h0", "q0")
+
+    # No direct quad and no exit lists -> fall back to direct hidden without quad.
     out_no_exits = SimpleNamespace(
         loopcd_early_hidden="H_direct",
-        loopcd_early_quad="Q_direct",
+        loopcd_early_quad=None,
         exit_hiddens=None,
         exit_quad_hiddens=None,
     )

@@ -83,7 +83,7 @@ def test_chat_40m_preset_configs_and_backwards_compat():
     assert p_math.total_examples == 400_000
     assert p_math.pretrain_replay_ratio == 0.10
     assert p_math.max_chat_assistant_tokens == 512
-    assert p_math.max_think_tokens == 1024
+    assert p_math.max_think_tokens == 512
 
     # train_sft preset defaults
     t_chat = train_sft.parse_args(["--preset", "chat-40m"])

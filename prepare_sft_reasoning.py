@@ -186,7 +186,10 @@ def count_tokens(tokenizer, text: str) -> int:
 
 
 def _has_forbidden_tokens(text: str) -> bool:
-    return any(tok in text for tok in _FORBIDDEN_SUBSTRINGS)
+    if any(tok in text for tok in _FORBIDDEN_SUBSTRINGS):
+        return True
+    low = text.lower()
+    return "<think>" in low or "</think>" in low
 
 
 def _clean_text(text: Any) -> str:
@@ -296,9 +299,11 @@ _ORCA_SELF_CHECK_RE = re.compile(
     re.IGNORECASE,
 )
 _ORCA_FRAC_OR_RATIO_RE = re.compile(r"(?:\d\s*/\s*\d|\\frac\b|\d\s*:\s*\d|\bratio\b)", re.IGNORECASE)
-_ORCA_NUM_RE = re.compile(r"(?<!\w)[-+]?(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?(?!\w)")
+_ORCA_NUM_RE = re.compile(
+    r"(?<![\w.])[-+]?(?:(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?|\.\d+)(?!\w)"
+)
 _ORCA_ANS_CLAUSE_RE = re.compile(
-    r"(?:final\s+answer|the\s+answer|answer|result|total)\s*(?:is|:)\s*([^\n.;]+)",
+    r"(?:final\s+answer|the\s+answer|answer|result|total)\s*(?:is|:)\s*([^\n;]+)",
     re.IGNORECASE,
 )
 
@@ -367,7 +372,7 @@ def _extract_strict_orca_answer(raw_a: str) -> Optional[str]:
     # Explicit concluding clause (`the answer is 42`, `total: 15`) with a single number.
     ans_clauses = _ORCA_ANS_CLAUSE_RE.findall(last_sent)
     if ans_clauses:
-        clause = ans_clauses[-1].strip()
+        clause = re.sub(r"[.!?]+$", "", ans_clauses[-1].strip()).strip()
         if _ORCA_FRAC_OR_RATIO_RE.search(clause):
             return None
         clause_nums = _ORCA_NUM_RE.findall(clause)
@@ -563,8 +568,12 @@ def format_mc_replay_row(
     if "question" in row and "correct_answer" in row:
         q = _clean_text(row.get("question"))
         ans = _clean_text(row.get("correct_answer"))
+        support = _clean_text(row.get("support"))
         if q and ans:
-            prompt = f"Question: {q}\nAnswer:"
+            if support:
+                prompt = f"{support}\nQuestion: {q}\nAnswer:"
+            else:
+                prompt = f"Question: {q}\nAnswer:"
             completion = f" {ans}"
     elif ("ctx" in row or "ctx_a" in row) and "endings" in row and row.get("label") is not None:
         activity_label = _clean_text(row.get("activity_label"))
@@ -801,6 +810,7 @@ def format_smoltalk_row(
     max_assistant_tokens: int = 512,
     filter_slop: bool = False,
     english_only: bool = False,
+    contamination_filter: Optional[ContaminationFilter] = None,
 ) -> Optional[tuple[dict[str, Any], int, int]]:
     """Filter and normalize one ChatML conversation (SmolTalk / No-Robots / etc.)."""
     raw_msgs = row.get("messages")
@@ -856,6 +866,8 @@ def format_smoltalk_row(
         "source": source_tag,
         "has_think": False,
     }
+    if contamination_filter is not None and _is_record_contaminated(rec, contamination_filter):
+        return None
     return rec, 0, total_toks
 
 
@@ -871,6 +883,26 @@ def _percentile(sorted_vals: list[int], pct: float) -> float:
     return sorted_vals[lo] * (1.0 - frac) + sorted_vals[hi] * frac
 
 
+def _filter_pre_quota(
+    stream: Iterator[tuple[dict[str, Any], int, int]],
+    *,
+    contamination_filter: Optional[ContaminationFilter] = None,
+    max_total_tokens: int = 0,
+    counters: Optional[dict[str, int]] = None,
+) -> Iterator[tuple[dict[str, Any], int, int]]:
+    """Drop contaminated or overlength records before per-source/pool quota accounting."""
+    for rec, think_toks, tot_toks in stream:
+        if contamination_filter is not None and _is_record_contaminated(rec, contamination_filter):
+            if counters is not None:
+                counters["contamination_hits"] = counters.get("contamination_hits", 0) + 1
+            continue
+        if max_total_tokens > 0 and tot_toks > max_total_tokens:
+            if counters is not None:
+                counters["overlength_skipped"] = counters.get("overlength_skipped", 0) + 1
+            continue
+        yield rec, think_toks, tot_toks
+
+
 def _iter_gsm8k(
     tokenizer,
     limit: int,
@@ -878,6 +910,8 @@ def _iter_gsm8k(
     max_think_tokens: int,
     seed: int,
     contamination_filter: Optional[ContaminationFilter] = None,
+    max_total_tokens: int = 0,
+    counters: Optional[dict[str, int]] = None,
 ) -> Iterator[tuple[dict[str, Any], int, int]]:
     from datasets import load_dataset
 
@@ -897,7 +931,16 @@ def _iter_gsm8k(
         )
         if item is None:
             continue
-        yield item
+        rec, think_toks, tot_toks = item
+        if contamination_filter is not None and _is_record_contaminated(rec, contamination_filter):
+            if counters is not None:
+                counters["contamination_hits"] = counters.get("contamination_hits", 0) + 1
+            continue
+        if max_total_tokens > 0 and tot_toks > max_total_tokens:
+            if counters is not None:
+                counters["overlength_skipped"] = counters.get("overlength_skipped", 0) + 1
+            continue
+        yield rec, think_toks, tot_toks
         emitted += 1
         if emitted >= limit:
             break
@@ -910,6 +953,8 @@ def _iter_svamp_train(
     max_think_tokens: int,
     seed: int,
     contamination_filter: Optional[ContaminationFilter] = None,
+    max_total_tokens: int = 0,
+    counters: Optional[dict[str, int]] = None,
 ) -> Iterator[tuple[dict[str, Any], int, int]]:
     from datasets import load_dataset
 
@@ -929,7 +974,16 @@ def _iter_svamp_train(
         )
         if item is None:
             continue
-        yield item
+        rec, think_toks, tot_toks = item
+        if contamination_filter is not None and _is_record_contaminated(rec, contamination_filter):
+            if counters is not None:
+                counters["contamination_hits"] = counters.get("contamination_hits", 0) + 1
+            continue
+        if max_total_tokens > 0 and tot_toks > max_total_tokens:
+            if counters is not None:
+                counters["overlength_skipped"] = counters.get("overlength_skipped", 0) + 1
+            continue
+        yield rec, think_toks, tot_toks
         emitted += 1
         if emitted >= limit:
             break
@@ -945,6 +999,8 @@ def _iter_synthetic_reasoning(
     families: tuple[str, ...] = SYNTHETIC_TASK_FAMILIES,
     use_tiered_synth: bool = False,
     math_synth_weight: float = 1.0,
+    max_total_tokens: int = 0,
+    counters: Optional[dict[str, int]] = None,
 ) -> Iterator[tuple[dict[str, Any], int, int]]:
     """Yield verified, contamination-free synthetic CoT traces across all reasoning families."""
     if limit <= 0:
@@ -986,6 +1042,14 @@ def _iter_synthetic_reasoning(
             + count_tokens(tokenizer, rec["messages"][1]["content"])
             + 12
         )
+        if contamination_filter is not None and _is_record_contaminated(rec, contamination_filter):
+            if counters is not None:
+                counters["contamination_hits"] = counters.get("contamination_hits", 0) + 1
+            continue
+        if max_total_tokens > 0 and tot_toks > max_total_tokens:
+            if counters is not None:
+                counters["overlength_skipped"] = counters.get("overlength_skipped", 0) + 1
+            continue
         yield rec, think_toks, tot_toks
         emitted += 1
 
@@ -997,6 +1061,8 @@ def _iter_metamath(
     max_think_tokens: int,
     seed: int,
     contamination_filter: Optional[ContaminationFilter] = None,
+    max_total_tokens: int = 0,
+    counters: Optional[dict[str, int]] = None,
 ) -> Iterator[tuple[dict[str, Any], int, int]]:
     from datasets import load_dataset
 
@@ -1016,7 +1082,16 @@ def _iter_metamath(
         )
         if item is None:
             continue
-        yield item
+        rec, think_toks, tot_toks = item
+        if contamination_filter is not None and _is_record_contaminated(rec, contamination_filter):
+            if counters is not None:
+                counters["contamination_hits"] = counters.get("contamination_hits", 0) + 1
+            continue
+        if max_total_tokens > 0 and tot_toks > max_total_tokens:
+            if counters is not None:
+                counters["overlength_skipped"] = counters.get("overlength_skipped", 0) + 1
+            continue
+        yield rec, think_toks, tot_toks
         emitted += 1
         if emitted >= limit:
             break
@@ -1029,6 +1104,8 @@ def _iter_orca_math(
     max_think_tokens: int,
     seed: int,
     contamination_filter: Optional[ContaminationFilter] = None,
+    max_total_tokens: int = 0,
+    counters: Optional[dict[str, int]] = None,
 ) -> Iterator[tuple[dict[str, Any], int, int]]:
     from datasets import load_dataset
 
@@ -1048,7 +1125,16 @@ def _iter_orca_math(
         )
         if item is None:
             continue
-        yield item
+        rec, think_toks, tot_toks = item
+        if contamination_filter is not None and _is_record_contaminated(rec, contamination_filter):
+            if counters is not None:
+                counters["contamination_hits"] = counters.get("contamination_hits", 0) + 1
+            continue
+        if max_total_tokens > 0 and tot_toks > max_total_tokens:
+            if counters is not None:
+                counters["overlength_skipped"] = counters.get("overlength_skipped", 0) + 1
+            continue
+        yield rec, think_toks, tot_toks
         emitted += 1
         if emitted >= limit:
             break
@@ -1062,6 +1148,8 @@ def _iter_sciq(
     seed: int,
     num_options: int = 3,
     contamination_filter: Optional[ContaminationFilter] = None,
+    max_total_tokens: int = 0,
+    counters: Optional[dict[str, int]] = None,
 ) -> Iterator[tuple[dict[str, Any], int, int]]:
     from datasets import load_dataset
 
@@ -1083,7 +1171,16 @@ def _iter_sciq(
         )
         if item is None:
             continue
-        yield item
+        rec, think_toks, tot_toks = item
+        if contamination_filter is not None and _is_record_contaminated(rec, contamination_filter):
+            if counters is not None:
+                counters["contamination_hits"] = counters.get("contamination_hits", 0) + 1
+            continue
+        if max_total_tokens > 0 and tot_toks > max_total_tokens:
+            if counters is not None:
+                counters["overlength_skipped"] = counters.get("overlength_skipped", 0) + 1
+            continue
+        yield rec, think_toks, tot_toks
         emitted += 1
         if emitted >= limit:
             break
@@ -1216,6 +1313,8 @@ def _iter_smoltalk_subset(
     filter_slop: bool = False,
     english_only: bool = False,
     repeat_passes: int = 1,
+    contamination_filter: Optional[ContaminationFilter] = None,
+    counters: Optional[dict[str, int]] = None,
 ) -> Iterator[tuple[dict[str, Any], int, int]]:
     from datasets import load_dataset
 
@@ -1238,7 +1337,12 @@ def _iter_smoltalk_subset(
             )
             if item is None:
                 continue
-            yield item
+            rec, think_toks, tot_toks = item
+            if contamination_filter is not None and _is_record_contaminated(rec, contamination_filter):
+                if counters is not None:
+                    counters["contamination_hits"] = counters.get("contamination_hits", 0) + 1
+                continue
+            yield rec, think_toks, tot_toks
             emitted += 1
             if emitted >= limit:
                 return
@@ -1253,6 +1357,8 @@ def _iter_no_robots(
     filter_slop: bool = True,
     english_only: bool = True,
     repeat_passes: int = 2,
+    contamination_filter: Optional[ContaminationFilter] = None,
+    counters: Optional[dict[str, int]] = None,
 ) -> Iterator[tuple[dict[str, Any], int, int]]:
     """Stream human-written `HuggingFaceH4/no_robots` conversations."""
     from datasets import load_dataset
@@ -1276,7 +1382,12 @@ def _iter_no_robots(
             )
             if item is None:
                 continue
-            yield item
+            rec, think_toks, tot_toks = item
+            if contamination_filter is not None and _is_record_contaminated(rec, contamination_filter):
+                if counters is not None:
+                    counters["contamination_hits"] = counters.get("contamination_hits", 0) + 1
+                continue
+            yield rec, think_toks, tot_toks
             emitted += 1
             if emitted >= limit:
                 return
@@ -1462,6 +1573,19 @@ def build_sft_reasoning_dataset(
                 flush=True,
             )
 
+    drop_counters: dict[str, int] = {"contamination_hits": 0, "overlength_skipped": 0}
+    eff_chat_max_tokens = (
+        min(max_chat_tokens_val, max_total_tokens_val)
+        if max_total_tokens_val > 0
+        else max_chat_tokens_val
+    )
+    eff_mc_max_tokens = min(512, max_total_tokens_val) if max_total_tokens_val > 0 else 512
+    eff_pretrain_max_tokens = (
+        min(max_pretrain_tokens, max_total_tokens_val)
+        if max_total_tokens_val > 0
+        else max_pretrain_tokens
+    )
+
     if offline_synth_only:
         target_reasoning = int(total_examples_val)
         target_chat = 0
@@ -1480,6 +1604,8 @@ def build_sft_reasoning_dataset(
                     contamination_filter=contamination_filter,
                     use_tiered_synth=use_tiered_val,
                     math_synth_weight=math_synth_weight_val,
+                    max_total_tokens=max_total_tokens_val,
+                    counters=drop_counters,
                 ),
             ),
         ]
@@ -1538,6 +1664,8 @@ def build_sft_reasoning_dataset(
                     contamination_filter=contamination_filter,
                     use_tiered_synth=use_tiered_val,
                     math_synth_weight=math_synth_weight_val,
+                    max_total_tokens=max_total_tokens_val,
+                    counters=drop_counters,
                 ),
                 q_synth,
             ),
@@ -1550,6 +1678,8 @@ def build_sft_reasoning_dataset(
                     max_think_tokens_val,
                     seed + 1,
                     contamination_filter=contamination_filter,
+                    max_total_tokens=max_total_tokens_val,
+                    counters=drop_counters,
                 ),
                 q_gsm8k,
             ),
@@ -1562,6 +1692,8 @@ def build_sft_reasoning_dataset(
                     max_think_tokens_val,
                     seed + 6,
                     contamination_filter=contamination_filter,
+                    max_total_tokens=max_total_tokens_val,
+                    counters=drop_counters,
                 ),
                 q_svamp,
             ),
@@ -1575,6 +1707,8 @@ def build_sft_reasoning_dataset(
                     seed + 2,
                     num_options=sciq_num_options,
                     contamination_filter=contamination_filter,
+                    max_total_tokens=max_total_tokens_val,
+                    counters=drop_counters,
                 ),
                 q_sciq,
             ),
@@ -1590,6 +1724,8 @@ def build_sft_reasoning_dataset(
                         max_think_tokens_val,
                         seed + 3,
                         contamination_filter=contamination_filter,
+                        max_total_tokens=max_total_tokens_val,
+                        counters=drop_counters,
                     ),
                     q_metamath,
                 )
@@ -1604,6 +1740,8 @@ def build_sft_reasoning_dataset(
                     max_think_tokens_val,
                     seed + 4,
                     contamination_filter=contamination_filter,
+                    max_total_tokens=max_total_tokens_val,
+                    counters=drop_counters,
                 ),
                 q_orca,
             )
@@ -1635,12 +1773,14 @@ def build_sft_reasoning_dataset(
                         "everyday-conversations",
                         "smoltalk_everyday",
                         q_everyday,
-                        max_chat_tokens_val,
+                        eff_chat_max_tokens,
                         max_chat_assistant_tokens_val,
                         seed + 11,
                         filter_slop=filter_chat_slop_val,
                         english_only=True,
                         repeat_passes=4,
+                        contamination_filter=contamination_filter,
+                        counters=drop_counters,
                     ),
                     q_everyday,
                 ),
@@ -1649,12 +1789,14 @@ def build_sft_reasoning_dataset(
                     _iter_no_robots(
                         tokenizer,
                         q_no_robots,
-                        max_chat_tokens_val,
+                        eff_chat_max_tokens,
                         max_chat_assistant_tokens_val,
                         seed + 17,
                         filter_slop=filter_chat_slop_val,
                         english_only=True,
                         repeat_passes=2,
+                        contamination_filter=contamination_filter,
+                        counters=drop_counters,
                     ),
                     q_no_robots,
                 ),
@@ -1665,11 +1807,13 @@ def build_sft_reasoning_dataset(
                         "smol-constraints",
                         "smoltalk_constraints",
                         q_constraints,
-                        max_chat_tokens_val,
+                        eff_chat_max_tokens,
                         max_chat_assistant_tokens_val,
                         seed + 12,
                         filter_slop=filter_chat_slop_val,
                         english_only=True,
+                        contamination_filter=contamination_filter,
+                        counters=drop_counters,
                     ),
                     q_constraints,
                 ),
@@ -1680,11 +1824,13 @@ def build_sft_reasoning_dataset(
                         "smol-rewrite",
                         "smoltalk_rewrite",
                         q_rewrite,
-                        max_chat_tokens_val,
+                        eff_chat_max_tokens,
                         max_chat_assistant_tokens_val,
                         seed + 13,
                         filter_slop=filter_chat_slop_val,
                         english_only=True,
+                        contamination_filter=contamination_filter,
+                        counters=drop_counters,
                     ),
                     q_rewrite,
                 ),
@@ -1695,11 +1841,13 @@ def build_sft_reasoning_dataset(
                         "smol-summarize",
                         "smoltalk_summarize",
                         q_summarize,
-                        max_chat_tokens_val,
+                        eff_chat_max_tokens,
                         max_chat_assistant_tokens_val,
                         seed + 14,
                         filter_slop=filter_chat_slop_val,
                         english_only=True,
+                        contamination_filter=contamination_filter,
+                        counters=drop_counters,
                     ),
                     q_summarize,
                 ),
@@ -1710,11 +1858,13 @@ def build_sft_reasoning_dataset(
                         "systemchats-30k",
                         "smoltalk_systemchats",
                         q_systemchats,
-                        max_chat_tokens_val,
+                        eff_chat_max_tokens,
                         max_chat_assistant_tokens_val,
                         seed + 18,
                         filter_slop=filter_chat_slop_val,
                         english_only=True,
+                        contamination_filter=contamination_filter,
+                        counters=drop_counters,
                     ),
                     q_systemchats,
                 ),
@@ -1725,11 +1875,13 @@ def build_sft_reasoning_dataset(
                         "openhermes-100k",
                         "smoltalk_openhermes",
                         q_openhermes + 8_000,
-                        max_chat_tokens_val,
+                        eff_chat_max_tokens,
                         max_chat_assistant_tokens_val,
                         seed + 16,
                         filter_slop=filter_chat_slop_val,
                         english_only=True,
+                        contamination_filter=contamination_filter,
+                        counters=drop_counters,
                     ),
                     q_openhermes,
                 ),
@@ -1752,9 +1904,11 @@ def build_sft_reasoning_dataset(
                         "everyday-conversations",
                         "smoltalk_everyday",
                         q_everyday,
-                        max_chat_tokens_val,
+                        eff_chat_max_tokens,
                         max_chat_assistant_tokens_val,
                         seed + 11,
+                        contamination_filter=contamination_filter,
+                        counters=drop_counters,
                     ),
                     q_everyday,
                 ),
@@ -1765,9 +1919,11 @@ def build_sft_reasoning_dataset(
                         "smol-constraints",
                         "smoltalk_constraints",
                         q_constraints,
-                        max_chat_tokens_val,
+                        eff_chat_max_tokens,
                         max_chat_assistant_tokens_val,
                         seed + 12,
+                        contamination_filter=contamination_filter,
+                        counters=drop_counters,
                     ),
                     q_constraints,
                 ),
@@ -1778,9 +1934,11 @@ def build_sft_reasoning_dataset(
                         "smol-rewrite",
                         "smoltalk_rewrite",
                         q_rewrite,
-                        max_chat_tokens_val,
+                        eff_chat_max_tokens,
                         max_chat_assistant_tokens_val,
                         seed + 13,
+                        contamination_filter=contamination_filter,
+                        counters=drop_counters,
                     ),
                     q_rewrite,
                 ),
@@ -1791,9 +1949,11 @@ def build_sft_reasoning_dataset(
                         "smol-summarize",
                         "smoltalk_summarize",
                         q_summarize,
-                        max_chat_tokens_val,
+                        eff_chat_max_tokens,
                         max_chat_assistant_tokens_val,
                         seed + 14,
+                        contamination_filter=contamination_filter,
+                        counters=drop_counters,
                     ),
                     q_summarize,
                 ),
@@ -1804,9 +1964,11 @@ def build_sft_reasoning_dataset(
                         "smol-magpie-ultra",
                         "smoltalk_magpie",
                         q_magpie + 5_000,
-                        max_chat_tokens_val,
+                        eff_chat_max_tokens,
                         max_chat_assistant_tokens_val,
                         seed + 15,
+                        contamination_filter=contamination_filter,
+                        counters=drop_counters,
                     ),
                     q_magpie,
                 ),
@@ -1817,9 +1979,11 @@ def build_sft_reasoning_dataset(
                         "openhermes-100k",
                         "smoltalk_openhermes",
                         q_openhermes + 5_000,
-                        max_chat_tokens_val,
+                        eff_chat_max_tokens,
                         max_chat_assistant_tokens_val,
                         seed + 16,
+                        contamination_filter=contamination_filter,
+                        counters=drop_counters,
                     ),
                     q_openhermes,
                 ),
@@ -1831,6 +1995,7 @@ def build_sft_reasoning_dataset(
         tokenizer,
         target_mc_replay,
         seed=seed,
+        max_total_tokens=eff_mc_max_tokens,
         contamination_filter=contamination_filter,
         chatml=mc_chatml_val,
     )
@@ -1838,7 +2003,7 @@ def build_sft_reasoning_dataset(
         tokenizer,
         target_pretrain_replay,
         seed=seed,
-        max_tokens=max_pretrain_tokens,
+        max_tokens=eff_pretrain_max_tokens,
         contamination_filter=contamination_filter,
     )
 
@@ -1960,8 +2125,8 @@ def build_sft_reasoning_dataset(
         "chat_examples": chat_count,
         "reasoning_frac": round(reasoning_count / max(1, total_written), 4),
         "est_total_tokens": total_tokens,
-        "contamination_hits": contamination_hits,
-        "overlength_skipped": overlength_skipped,
+        "contamination_hits": contamination_hits + drop_counters["contamination_hits"],
+        "overlength_skipped": overlength_skipped + drop_counters["overlength_skipped"],
         "source_counts": dict(sorted(source_counts.items())),
         "source_tokens": dict(sorted(source_tokens.items())),
         "tier_counts": dict(sorted(tier_counts.items())),

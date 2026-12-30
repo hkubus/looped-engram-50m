@@ -600,7 +600,11 @@ def _tokenize_completion(
             full_ids = [bos_id] + full_ids[overflow + 1 :]
         else:
             full_ids = full_ids[overflow:]
-        start_idx = max(1, start_idx - overflow)
+        start_idx = start_idx - overflow
+        # If left-truncation cut into the completion tokens themselves, leave the choice
+        # unscored rather than dividing a suffix log-likelihood by the full char/byte length.
+        if start_idx < 1:
+            return None
 
     if len(full_ids) < 2 or start_idx >= len(full_ids):
         return None
@@ -629,6 +633,31 @@ def _supports_quad_projection(model) -> bool:
         return False
 
 
+def _infer_model_vocab_size(model) -> Optional[int]:
+    for attr in ("cfg", "config"):
+        obj = getattr(model, attr, None)
+        v = getattr(obj, "vocab_size", None)
+        if isinstance(v, int) and v > 0:
+            return v
+    out_emb = getattr(model, "get_output_embeddings", None)
+    if callable(out_emb):
+        mod = out_emb()
+        w = getattr(mod, "weight", None)
+        if w is not None and w.ndim >= 1:
+            return int(w.shape[0])
+    tok_emb = getattr(model, "tok_emb", None)
+    w = getattr(tok_emb, "weight", None)
+    if w is not None and w.ndim >= 1:
+        return int(w.shape[0])
+    return None
+
+
+def _is_oom_error(exc: BaseException) -> bool:
+    if isinstance(exc, torch.OutOfMemoryError):
+        return True
+    return isinstance(exc, RuntimeError) and "out of memory" in str(exc).lower()
+
+
 def _score_hidden_chunks(
     comp_h: torch.Tensor,
     comp_tgts: torch.Tensor,
@@ -637,6 +666,7 @@ def _score_hidden_chunks(
     chunk_size: int = 512,
     lm_bias: Optional[torch.Tensor] = None,
     early_comp_h: Optional[torch.Tensor] = None,
+    early_comp_q: Optional[torch.Tensor] = None,
     loopcd_alpha: float = 0.0,
     loopcd_beta: float = 0.0,
     loopcd_adaptive: bool = False,
@@ -649,11 +679,9 @@ def _score_hidden_chunks(
     When `loopcd_adaptive` is set and `early_comp_h` is provided, the LoopCD-Logits
     contrast uses the cosine-gated per-token alpha from eval_probes instead of the
     fixed scalar (alpha_t = alpha_0 * clamp((1 - cos(h_R, h_e)) / tau, 0, 1)).
-    When `comp_q` + `quad_proj` are provided (Quad-RBF models), logits are
-    projected through `model._project_logits_from_emb(h, q)` so the quad term is
-    included (vocab_bias is applied inside that projection; the early-loop
-    contrast logits keep the plain F.linear projection because the model returns
-    no early-loop quad hidden).
+    When `comp_q` + `quad_proj` are provided (Quad-RBF models), both final and early
+    LoopCD logits are projected through `model._project_logits_from_emb(h, q)` so
+    the quad term is preserved consistently.
     """
     M = comp_h.shape[0]
     if M == 0:
@@ -673,7 +701,10 @@ def _score_hidden_chunks(
             else:
                 logits = F.linear(comp_h[start:end], lm_weight, bias)
             if early_comp_h is not None:
-                early_logits = F.linear(early_comp_h[start:end], lm_weight, bias)
+                if quad_proj is not None and early_comp_q is not None:
+                    early_logits = quad_proj(early_comp_h[start:end], early_comp_q[start:end])
+                else:
+                    early_logits = F.linear(early_comp_h[start:end], lm_weight, bias)
                 if loopcd_adaptive:
                     logits = eval_probes.apply_loopcd_logits_gated(
                         logits,
@@ -905,10 +936,11 @@ def score_completion(
                     stacklevel=2,
                 )
         early_comp_h = None
+        early_comp_q: Optional[torch.Tensor] = None
         if adaptive_hidden:
             exit_hiddens = getattr(out, "exit_hiddens", None)
-            early_r = early_loop_eff - 1
-            if exit_hiddens and 0 <= early_r < len(exit_hiddens):
+            if exit_hiddens and len(exit_hiddens) >= 2:
+                early_r = min(max(int(early_loop_eff) - 1, 0), len(exit_hiddens) - 2)
                 early_comp_h = exit_hiddens[early_r][0, lo:]
                 comp_h = eval_probes.apply_loopcd_hidden_orthogonal_gated(
                     comp_h, early_comp_h, alpha0=loopcd_alpha, tau=loopcd_tau
@@ -924,6 +956,9 @@ def score_completion(
         else:
             early_hidden = getattr(out, "loopcd_early_hidden", None)
             early_comp_h = early_hidden[0, lo:] if early_hidden is not None else None
+            if quad_proj is not None:
+                early_quad = getattr(out, "loopcd_early_quad", None)
+                early_comp_q = early_quad[0, lo:] if early_quad is not None else None
         token_lp = _score_hidden_chunks(
             comp_h,
             target_slice,
@@ -931,6 +966,7 @@ def score_completion(
             autocast_ctx,
             lm_bias=lm_bias,
             early_comp_h=early_comp_h,
+            early_comp_q=early_comp_q,
             loopcd_alpha=loopcd_alpha,
             loopcd_beta=loopcd_beta,
             loopcd_adaptive=loopcd_adaptive and not adaptive_hidden,
@@ -1207,6 +1243,12 @@ def evaluate_task(
     # Quad-RBF models use the hidden path only when their projection accepts
     # q_emb (final_quad_hidden is then threaded into the logits projection).
     use_hidden_path = (tok_emb is not None) and ((not use_quad_rbf) or quad_proj_ok)
+    if not use_hidden_path:
+        vocab_sz = _infer_model_vocab_size(model)
+        if vocab_sz is not None and vocab_sz > 0:
+            # Cap materialized fp32 logits [B, T, V] to ~256 MiB on the non-hidden path.
+            logit_tok_cap = max(1, (256 * 1024 * 1024) // (vocab_sz * 4))
+            eff_max_toks = min(eff_max_toks, logit_tok_cap)
     lm_bias = getattr(model, "vocab_bias", None) if use_hidden_path else None
     use_cuda = device.type == "cuda"
     if loopcd_adaptive and not use_hidden_path:
@@ -1237,6 +1279,7 @@ def evaluate_task(
         )
     )
     warned_no_exit_hiddens = False
+    adaptive_hidden_applied = False
     rank_chunks: list[torch.Tensor] = []
     rank_tokens_collected = 0
 
@@ -1312,126 +1355,121 @@ def evaluate_task(
             tgts_dev = torch.tensor(flat_tgts, dtype=torch.long, device=device)
 
         need_rank_now = collect_effective_rank and rank_tokens_collected < max_rank_tokens
-        if use_hidden_path:
-            fwd_extra = dict(loopcd_kwargs)
-            if need_rank_now and supports_core_states:
-                fwd_extra["return_core_states"] = True
-            if adaptive_hidden:
-                fwd_extra["return_exit_hiddens"] = True
-            with autocast_ctx():
-                out = model(
-                    inp_dev,
-                    num_loops=num_loops,
-                    return_logits=False,
-                    return_final_hidden=True,
-                    **fwd_extra,
-                )
-            h_final = out.final_hidden  # (B, max_len, d_emb)
-            comp_h = torch.cat(
-                [h_final[b, lo : len(inp_ids)] for b, (_, _, inp_ids, _, lo, _, _) in enumerate(batch)],
-                dim=0,
-            )
-            comp_q: Optional[torch.Tensor] = None
-            quad_proj: Optional[Callable[[torch.Tensor, torch.Tensor], torch.Tensor]] = None
-            if use_quad_rbf:
-                q_final = getattr(out, "final_quad_hidden", None)
-                if q_final is not None and quad_proj_ok:
-                    comp_q = torch.cat(
-                        [
-                            q_final[b, lo : len(inp_ids)]
-                            for b, (_, _, inp_ids, _, lo, _, _) in enumerate(batch)
-                        ],
-                        dim=0,
-                    )
-                    quad_proj = model._project_logits_from_emb
-                else:
-                    warnings.warn(
-                        "quad-RBF model returned no usable final_quad_hidden on the "
-                        "hidden scoring path; logits may miss the quad term",
-                        RuntimeWarning,
-                        stacklevel=2,
-                    )
-            early_comp_h = None
-            if adaptive_hidden:
-                # Cosine-gated hidden_ortho applied eval-side on post-coda emb
-                # hiddens (same placement as the eval-side logits-mode contrast):
-                # the model runs uncontrasted and returns per-loop exit hiddens.
-                exit_hiddens = getattr(out, "exit_hiddens", None)
-                early_r = early_loop_eff - 1
-                if exit_hiddens and 0 <= early_r < len(exit_hiddens):
-                    early_full = exit_hiddens[early_r]
-                    early_comp_h = torch.cat(
-                        [
-                            early_full[b, lo : len(inp_ids)]
-                            for b, (_, _, inp_ids, _, lo, _, _) in enumerate(batch)
-                        ],
-                        dim=0,
-                    )
-                    comp_h = eval_probes.apply_loopcd_hidden_orthogonal_gated(
-                        comp_h, early_comp_h, alpha0=loopcd_alpha, tau=loopcd_tau
-                    )
-                    early_comp_h = None  # contrast already applied in hidden space
-                elif not warned_no_exit_hiddens:
-                    warnings.warn(
-                        "loopcd_adaptive hidden_ortho: model returned no usable "
-                        "exit_hiddens; scoring without contrast for these batches",
-                        RuntimeWarning,
-                        stacklevel=2,
-                    )
-                    warned_no_exit_hiddens = True
-            else:
-                early_hidden = getattr(out, "loopcd_early_hidden", None)
-                early_comp_h = (
-                    torch.cat(
-                        [
-                            early_hidden[b, lo : len(inp_ids)]
-                            for b, (_, _, inp_ids, _, lo, _, _) in enumerate(batch)
-                        ],
-                        dim=0,
-                    )
-                    if early_hidden is not None
-                    else None
-                )
-            all_lp = _score_hidden_chunks(
-                comp_h,
-                tgts_dev,
-                tok_emb.weight,
-                autocast_ctx,
-                chunk_size=lm_head_chunk_size,
-                lm_bias=lm_bias,
-                early_comp_h=early_comp_h,
-                loopcd_alpha=loopcd_alpha,
-                loopcd_beta=loopcd_beta,
-                loopcd_adaptive=adaptive_logits,
-                loopcd_tau=loopcd_tau,
-                comp_q=comp_q,
-                quad_proj=quad_proj,
-            )
-            if need_rank_now:
-                core_states = getattr(out, "core_states", None)
-                src_h = core_states[-1] if (core_states and len(core_states) > 0) else h_final
-                valid_h = torch.cat(
-                    [src_h[b, : len(inp_ids)] for b, (_, _, inp_ids, _, _, _, _) in enumerate(batch)],
-                    dim=0,
-                )
-                rem = max_rank_tokens - rank_tokens_collected
-                take = valid_h[:rem].detach().float().cpu()
-                rank_chunks.append(take)
-                rank_tokens_collected += int(take.shape[0])
-        else:
-            if need_rank_now and supports_core_states:
+        try:
+            if use_hidden_path:
+                fwd_extra = dict(loopcd_kwargs)
+                if need_rank_now and supports_core_states:
+                    fwd_extra["return_core_states"] = True
+                if adaptive_hidden:
+                    fwd_extra["return_exit_hiddens"] = True
                 with autocast_ctx():
                     out = model(
                         inp_dev,
                         num_loops=num_loops,
-                        return_logits=True,
-                        return_core_states=True,
-                        **loopcd_kwargs,
+                        return_logits=False,
+                        return_final_hidden=True,
+                        **fwd_extra,
                     )
-                logits_b = out.logits
-                core_states = getattr(out, "core_states", None)
-                if core_states and len(core_states) > 0:
-                    src_h = core_states[-1]
+                h_final = out.final_hidden  # (B, max_len, d_emb)
+                comp_h = torch.cat(
+                    [h_final[b, lo : len(inp_ids)] for b, (_, _, inp_ids, _, lo, _, _) in enumerate(batch)],
+                    dim=0,
+                )
+                comp_q: Optional[torch.Tensor] = None
+                quad_proj: Optional[Callable[[torch.Tensor, torch.Tensor], torch.Tensor]] = None
+                if use_quad_rbf:
+                    q_final = getattr(out, "final_quad_hidden", None)
+                    if q_final is not None and quad_proj_ok:
+                        comp_q = torch.cat(
+                            [
+                                q_final[b, lo : len(inp_ids)]
+                                for b, (_, _, inp_ids, _, lo, _, _) in enumerate(batch)
+                            ],
+                            dim=0,
+                        )
+                        quad_proj = model._project_logits_from_emb
+                    else:
+                        warnings.warn(
+                            "quad-RBF model returned no usable final_quad_hidden on the "
+                            "hidden scoring path; logits may miss the quad term",
+                            RuntimeWarning,
+                            stacklevel=2,
+                        )
+                early_comp_h = None
+                early_comp_q = None
+                if adaptive_hidden:
+                    # Cosine-gated hidden_ortho applied eval-side on post-coda emb
+                    # hiddens (same placement as the eval-side logits-mode contrast):
+                    # the model runs uncontrasted and returns per-loop exit hiddens.
+                    exit_hiddens = getattr(out, "exit_hiddens", None)
+                    if exit_hiddens and len(exit_hiddens) >= 2:
+                        early_r = min(max(int(early_loop_eff) - 1, 0), len(exit_hiddens) - 2)
+                        early_full = exit_hiddens[early_r]
+                        early_comp_h = torch.cat(
+                            [
+                                early_full[b, lo : len(inp_ids)]
+                                for b, (_, _, inp_ids, _, lo, _, _) in enumerate(batch)
+                            ],
+                            dim=0,
+                        )
+                        comp_h = eval_probes.apply_loopcd_hidden_orthogonal_gated(
+                            comp_h, early_comp_h, alpha0=loopcd_alpha, tau=loopcd_tau
+                        )
+                        early_comp_h = None  # contrast already applied in hidden space
+                        adaptive_hidden_applied = True
+                    elif not warned_no_exit_hiddens:
+                        warnings.warn(
+                            "loopcd_adaptive hidden_ortho: model returned no usable "
+                            "exit_hiddens; scoring without contrast for these batches",
+                            RuntimeWarning,
+                            stacklevel=2,
+                        )
+                        warned_no_exit_hiddens = True
+                else:
+                    early_hidden = getattr(out, "loopcd_early_hidden", None)
+                    early_comp_h = (
+                        torch.cat(
+                            [
+                                early_hidden[b, lo : len(inp_ids)]
+                                for b, (_, _, inp_ids, _, lo, _, _) in enumerate(batch)
+                            ],
+                            dim=0,
+                        )
+                        if early_hidden is not None
+                        else None
+                    )
+                    if quad_proj is not None:
+                        early_quad = getattr(out, "loopcd_early_quad", None)
+                        early_comp_q = (
+                            torch.cat(
+                                [
+                                    early_quad[b, lo : len(inp_ids)]
+                                    for b, (_, _, inp_ids, _, lo, _, _) in enumerate(batch)
+                                ],
+                                dim=0,
+                            )
+                            if early_quad is not None
+                            else None
+                        )
+                all_lp = _score_hidden_chunks(
+                    comp_h,
+                    tgts_dev,
+                    tok_emb.weight,
+                    autocast_ctx,
+                    chunk_size=lm_head_chunk_size,
+                    lm_bias=lm_bias,
+                    early_comp_h=early_comp_h,
+                    early_comp_q=early_comp_q,
+                    loopcd_alpha=loopcd_alpha,
+                    loopcd_beta=loopcd_beta,
+                    loopcd_adaptive=adaptive_logits,
+                    loopcd_tau=loopcd_tau,
+                    comp_q=comp_q,
+                    quad_proj=quad_proj,
+                )
+                if need_rank_now:
+                    core_states = getattr(out, "core_states", None)
+                    src_h = core_states[-1] if (core_states and len(core_states) > 0) else h_final
                     valid_h = torch.cat(
                         [src_h[b, : len(inp_ids)] for b, (_, _, inp_ids, _, _, _, _) in enumerate(batch)],
                         dim=0,
@@ -1441,21 +1479,54 @@ def evaluate_task(
                     rank_chunks.append(take)
                     rank_tokens_collected += int(take.shape[0])
             else:
-                logits_b = _forward_logits(
-                    model, inp_dev, num_loops, autocast_ctx, loopcd_kwargs=loopcd_kwargs
+                if need_rank_now and supports_core_states:
+                    with autocast_ctx():
+                        out = model(
+                            inp_dev,
+                            num_loops=num_loops,
+                            return_logits=True,
+                            return_core_states=True,
+                            **loopcd_kwargs,
+                        )
+                    logits_b = out.logits
+                    core_states = getattr(out, "core_states", None)
+                    if core_states and len(core_states) > 0:
+                        src_h = core_states[-1]
+                        valid_h = torch.cat(
+                            [src_h[b, : len(inp_ids)] for b, (_, _, inp_ids, _, _, _, _) in enumerate(batch)],
+                            dim=0,
+                        )
+                        rem = max_rank_tokens - rank_tokens_collected
+                        take = valid_h[:rem].detach().float().cpu()
+                        rank_chunks.append(take)
+                        rank_tokens_collected += int(take.shape[0])
+                else:
+                    logits_b = _forward_logits(
+                        model, inp_dev, num_loops, autocast_ctx, loopcd_kwargs=loopcd_kwargs
+                    )
+                comp_logits = torch.cat(
+                    [logits_b[b, lo : len(inp_ids)] for b, (_, _, inp_ids, _, lo, _, _) in enumerate(batch)],
+                    dim=0,
                 )
-            comp_logits = torch.cat(
-                [logits_b[b, lo : len(inp_ids)] for b, (_, _, inp_ids, _, lo, _, _) in enumerate(batch)],
-                dim=0,
-            )
-            all_lp = F.log_softmax(comp_logits.float(), dim=-1).gather(
-                -1, tgts_dev.unsqueeze(-1)
-            ).squeeze(-1)
+                all_lp = F.log_softmax(comp_logits.float(), dim=-1).gather(
+                    -1, tgts_dev.unsqueeze(-1)
+                ).squeeze(-1)
+        except Exception as exc:
+            if _is_oom_error(exc) and B > 1:
+                if use_cuda:
+                    torch.cuda.empty_cache()
+                eff_bs = max(1, B // 2)
+                eff_max_toks = max(1, (B // 2) * max_len)
+                idx -= B
+                continue
+            raise
 
         # Single device-to-host sync per batch instead of per sequence.
         seq_sums = torch.stack([seg.sum() for seg in all_lp.split(seg_lens)]).tolist()
         for (item_idx, choice_idx, _, tgt_slice, _, comp_char_len, comp_bytes), s_raw in zip(batch, seq_sums):
             s_raw_f = float(s_raw)
+            if not math.isfinite(s_raw_f):
+                continue
             raw_scores[item_idx][choice_idx] = s_raw_f
             norm_scores[item_idx][choice_idx] = s_raw_f / comp_char_len
             scored_choices[item_idx][choice_idx] = True
@@ -1475,14 +1546,16 @@ def evaluate_task(
     for item_idx, item in enumerate(items):
         r_sc = raw_scores[item_idx]
         n_sc = norm_scores[item_idx]
-        if not any(scored_choices[item_idx]) or not r_sc or max(r_sc) <= -1e8:
-            pred = -1
-        else:
-            pred = max(range(len(r_sc)), key=lambda i: r_sc[i])
-        if not any(scored_choices[item_idx]) or not n_sc or max(n_sc) <= -1e8:
-            pred_norm = -1
-        else:
-            pred_norm = max(range(len(n_sc)), key=lambda i: n_sc[i])
+        r_valid = [
+            v if (sc and math.isfinite(v) and v > eval_probes.UNSCORED_LL_SENTINEL) else float("-inf")
+            for v, sc in zip(r_sc, scored_choices[item_idx])
+        ]
+        n_valid = [
+            v if (sc and math.isfinite(v) and v > eval_probes.UNSCORED_LL_SENTINEL) else float("-inf")
+            for v, sc in zip(n_sc, scored_choices[item_idx])
+        ]
+        pred = eval_probes.argmax_with_exclusions(r_valid)
+        pred_norm = eval_probes.argmax_with_exclusions(n_valid)
         if not any(scored_choices[item_idx]):
             items_fully_unscored += 1
         if pred == item.label:
@@ -1518,6 +1591,11 @@ def evaluate_task(
     dt = time.perf_counter() - t0
     n_pairs = sum(len(item.choices) for item in items)
     n_scored_pairs = sum(sum(1 for v in row if v) for row in scored_choices)
+    adaptive_eff = (
+        bool(adaptive_hidden_applied or adaptive_logits)
+        if n_entries > 0
+        else bool(adaptive_hidden or adaptive_logits)
+    )
     res: dict[str, Any] = {
         "task": task,
         "n": total,
@@ -1530,7 +1608,7 @@ def evaluate_task(
         "bos_mode": str(bos_mode),
         "bos_effective": bool(bos_id is not None),
         "loopcd_adaptive_requested": bool(loopcd_adaptive),
-        "loopcd_adaptive_effective": bool(adaptive_hidden or adaptive_logits),
+        "loopcd_adaptive_effective": adaptive_eff,
     }
     if collect_preds:
         res["preds"] = preds
@@ -1631,6 +1709,12 @@ def evaluate_gen_task(
     # Quad-RBF models use the hidden path only when their projection accepts
     # q_emb (final_quad_hidden is then threaded into the logits projection).
     use_hidden_path = (tok_emb is not None) and ((not use_quad_rbf) or quad_proj_ok)
+    if not use_hidden_path:
+        vocab_sz = _infer_model_vocab_size(model)
+        if vocab_sz is not None and vocab_sz > 0:
+            # Cap materialized fp32 logits [B, T, V] to ~256 MiB on the non-hidden path.
+            logit_tok_cap = max(1, (256 * 1024 * 1024) // (vocab_sz * 4))
+            eff_max_toks = min(eff_max_toks, logit_tok_cap)
     lm_bias = getattr(model, "vocab_bias", None) if use_hidden_path else None
     if loopcd_adaptive and loopcd_mode not in ("hidden_ortho", "logits"):
         raise ValueError(
@@ -1663,6 +1747,8 @@ def evaluate_gen_task(
         )
     )
     warned_no_exit_hiddens = False
+    adaptive_hidden_applied = False
+    use_cuda = device.type == "cuda"
 
     correct = 0
     scored = 0
@@ -1694,151 +1780,195 @@ def evaluate_gen_task(
         inp_dev = inp_cpu.to(device)
         tgts_dev = torch.tensor(flat_tgts, dtype=torch.long, device=device)
 
-        if use_hidden_path:
-            fwd_extra = dict(loopcd_kwargs)
-            if adaptive_hidden:
-                fwd_extra["return_exit_hiddens"] = True
-            with autocast_ctx():
-                out = model(
-                    inp_dev,
-                    num_loops=num_loops,
-                    return_logits=False,
-                    return_final_hidden=True,
-                    **fwd_extra,
-                )
-            h_final = out.final_hidden  # (B, max_len, d_emb)
-            comp_h = torch.cat(
-                [h_final[b, lo : len(inp_ids)] for b, (_, inp_ids, _, lo) in enumerate(batch)],
-                dim=0,
-            )
-            comp_q: Optional[torch.Tensor] = None
-            quad_proj: Optional[Callable[[torch.Tensor, torch.Tensor], torch.Tensor]] = None
-            if use_quad_rbf:
-                q_final = getattr(out, "final_quad_hidden", None)
-                if q_final is not None and quad_proj_ok:
-                    comp_q = torch.cat(
-                        [
-                            q_final[b, lo : len(inp_ids)]
-                            for b, (_, inp_ids, _, lo) in enumerate(batch)
-                        ],
-                        dim=0,
-                    )
-                    quad_proj = model._project_logits_from_emb
-                else:
-                    warnings.warn(
-                        "quad-RBF model returned no usable final_quad_hidden on the "
-                        "hidden scoring path; logits may miss the quad term",
-                        RuntimeWarning,
-                        stacklevel=2,
-                    )
-            early_comp_h = None
-            if adaptive_hidden:
-                exit_hiddens = getattr(out, "exit_hiddens", None)
-                early_r = early_loop_eff - 1
-                if exit_hiddens and 0 <= early_r < len(exit_hiddens):
-                    early_full = exit_hiddens[early_r]
-                    early_comp_h = torch.cat(
-                        [
-                            early_full[b, lo : len(inp_ids)]
-                            for b, (_, inp_ids, _, lo) in enumerate(batch)
-                        ],
-                        dim=0,
-                    )
-                    comp_h = eval_probes.apply_loopcd_hidden_orthogonal_gated(
-                        comp_h, early_comp_h, alpha0=loopcd_alpha, tau=loopcd_tau
-                    )
-                    early_comp_h = None  # contrast already applied in hidden space
-                elif not warned_no_exit_hiddens:
-                    warnings.warn(
-                        "loopcd_adaptive hidden_ortho: model returned no usable "
-                        "exit_hiddens; scoring without contrast for these batches",
-                        RuntimeWarning,
-                        stacklevel=2,
-                    )
-                    warned_no_exit_hiddens = True
-            else:
-                early_hidden = getattr(out, "loopcd_early_hidden", None)
-                early_comp_h = (
-                    torch.cat(
-                        [
-                            early_hidden[b, lo : len(inp_ids)]
-                            for b, (_, inp_ids, _, lo) in enumerate(batch)
-                        ],
-                        dim=0,
-                    )
-                    if early_hidden is not None
-                    else None
-                )
-            bias = (
-                lm_bias.to(dtype=comp_h.dtype, device=comp_h.device)
-                if lm_bias is not None
-                and (lm_bias.dtype != comp_h.dtype or lm_bias.device != comp_h.device)
-                else lm_bias
-            )
-            M = comp_h.shape[0]
-            cs = max(1, int(lm_head_chunk_size))
-            lp_out = torch.empty((M,), dtype=torch.float32, device=comp_h.device)
-            greedy_out = torch.empty((M,), dtype=torch.bool, device=comp_h.device)
-            for start in range(0, M, cs):
-                end = min(start + cs, M)
+        try:
+            if use_hidden_path:
+                fwd_extra = dict(loopcd_kwargs)
+                if adaptive_hidden:
+                    fwd_extra["return_exit_hiddens"] = True
                 with autocast_ctx():
-                    if quad_proj is not None and comp_q is not None:
-                        # Quad-RBF: project through _project_logits_from_emb so the
-                        # quad term is included (vocab_bias applied inside it).
-                        logits = quad_proj(comp_h[start:end], comp_q[start:end])
+                    out = model(
+                        inp_dev,
+                        num_loops=num_loops,
+                        return_logits=False,
+                        return_final_hidden=True,
+                        **fwd_extra,
+                    )
+                h_final = out.final_hidden  # (B, max_len, d_emb)
+                comp_h = torch.cat(
+                    [h_final[b, lo : len(inp_ids)] for b, (_, inp_ids, _, lo) in enumerate(batch)],
+                    dim=0,
+                )
+                comp_q: Optional[torch.Tensor] = None
+                quad_proj: Optional[Callable[[torch.Tensor, torch.Tensor], torch.Tensor]] = None
+                if use_quad_rbf:
+                    q_final = getattr(out, "final_quad_hidden", None)
+                    if q_final is not None and quad_proj_ok:
+                        comp_q = torch.cat(
+                            [
+                                q_final[b, lo : len(inp_ids)]
+                                for b, (_, inp_ids, _, lo) in enumerate(batch)
+                            ],
+                            dim=0,
+                        )
+                        quad_proj = model._project_logits_from_emb
                     else:
-                        logits = F.linear(comp_h[start:end], tok_emb.weight, bias)
-                    if early_comp_h is not None:
-                        early_logits = F.linear(early_comp_h[start:end], tok_emb.weight, bias)
-                        if adaptive_logits:
-                            logits = eval_probes.apply_loopcd_logits_gated(
-                                logits,
-                                early_logits,
-                                comp_h[start:end],
-                                early_comp_h[start:end],
-                                alpha0=loopcd_alpha,
-                                tau=loopcd_tau,
-                                beta=loopcd_beta,
-                                for_sampling=False,
+                        warnings.warn(
+                            "quad-RBF model returned no usable final_quad_hidden on the "
+                            "hidden scoring path; logits may miss the quad term",
+                            RuntimeWarning,
+                            stacklevel=2,
+                        )
+                early_comp_h = None
+                early_comp_q = None
+                if adaptive_hidden:
+                    exit_hiddens = getattr(out, "exit_hiddens", None)
+                    if exit_hiddens and len(exit_hiddens) >= 2:
+                        early_r = min(max(int(early_loop_eff) - 1, 0), len(exit_hiddens) - 2)
+                        early_full = exit_hiddens[early_r]
+                        early_comp_h = torch.cat(
+                            [
+                                early_full[b, lo : len(inp_ids)]
+                                for b, (_, inp_ids, _, lo) in enumerate(batch)
+                            ],
+                            dim=0,
+                        )
+                        comp_h = eval_probes.apply_loopcd_hidden_orthogonal_gated(
+                            comp_h, early_comp_h, alpha0=loopcd_alpha, tau=loopcd_tau
+                        )
+                        early_comp_h = None  # contrast already applied in hidden space
+                        adaptive_hidden_applied = True
+                    elif not warned_no_exit_hiddens:
+                        warnings.warn(
+                            "loopcd_adaptive hidden_ortho: model returned no usable "
+                            "exit_hiddens; scoring without contrast for these batches",
+                            RuntimeWarning,
+                            stacklevel=2,
+                        )
+                        warned_no_exit_hiddens = True
+                else:
+                    early_hidden = getattr(out, "loopcd_early_hidden", None)
+                    early_comp_h = (
+                        torch.cat(
+                            [
+                                early_hidden[b, lo : len(inp_ids)]
+                                for b, (_, inp_ids, _, lo) in enumerate(batch)
+                            ],
+                            dim=0,
+                        )
+                        if early_hidden is not None
+                        else None
+                    )
+                    if quad_proj is not None:
+                        early_quad = getattr(out, "loopcd_early_quad", None)
+                        early_comp_q = (
+                            torch.cat(
+                                [
+                                    early_quad[b, lo : len(inp_ids)]
+                                    for b, (_, inp_ids, _, lo) in enumerate(batch)
+                                ],
+                                dim=0,
                             )
+                            if early_quad is not None
+                            else None
+                        )
+                bias = (
+                    lm_bias.to(dtype=comp_h.dtype, device=comp_h.device)
+                    if lm_bias is not None
+                    and (lm_bias.dtype != comp_h.dtype or lm_bias.device != comp_h.device)
+                    else lm_bias
+                )
+                M = comp_h.shape[0]
+                cs = max(1, int(lm_head_chunk_size))
+                lp_out = torch.empty((M,), dtype=torch.float32, device=comp_h.device)
+                greedy_out = torch.empty((M,), dtype=torch.bool, device=comp_h.device)
+                for start in range(0, M, cs):
+                    end = min(start + cs, M)
+                    with autocast_ctx():
+                        if quad_proj is not None and comp_q is not None:
+                            # Quad-RBF: project through _project_logits_from_emb so the
+                            # quad term is included (vocab_bias applied inside it).
+                            logits = quad_proj(comp_h[start:end], comp_q[start:end])
                         else:
-                            logits = apply_loopcd_logits(
-                                logits,
-                                early_logits,
-                                alpha=loopcd_alpha,
-                                beta=loopcd_beta,
-                            )
-                logits_f = logits.float()
-                log_probs = F.log_softmax(logits_f, dim=-1)
-                lp_out[start:end] = log_probs.gather(
-                    -1, tgts_dev[start:end].unsqueeze(-1)
-                ).squeeze(-1)
-                greedy_out[start:end] = logits_f.argmax(dim=-1) == tgts_dev[start:end]
-        else:
-            logits_b = _forward_logits(
-                model, inp_dev, num_loops, autocast_ctx, loopcd_kwargs=loopcd_kwargs
-            )
-            comp_logits = torch.cat(
-                [logits_b[b, lo : len(inp_ids)] for b, (_, inp_ids, _, lo) in enumerate(batch)],
-                dim=0,
-            )
-            comp_logits_f = comp_logits.float()
-            log_probs = F.log_softmax(comp_logits_f, dim=-1)
-            lp_out = log_probs.gather(-1, tgts_dev.unsqueeze(-1)).squeeze(-1)
-            greedy_out = comp_logits_f.argmax(dim=-1) == tgts_dev
+                            logits = F.linear(comp_h[start:end], tok_emb.weight, bias)
+                        if early_comp_h is not None:
+                            if quad_proj is not None and early_comp_q is not None:
+                                early_logits = quad_proj(
+                                    early_comp_h[start:end], early_comp_q[start:end]
+                                )
+                            else:
+                                early_logits = F.linear(
+                                    early_comp_h[start:end], tok_emb.weight, bias
+                                )
+                            if adaptive_logits:
+                                logits = eval_probes.apply_loopcd_logits_gated(
+                                    logits,
+                                    early_logits,
+                                    comp_h[start:end],
+                                    early_comp_h[start:end],
+                                    alpha0=loopcd_alpha,
+                                    tau=loopcd_tau,
+                                    beta=loopcd_beta,
+                                    for_sampling=False,
+                                )
+                            else:
+                                logits = apply_loopcd_logits(
+                                    logits,
+                                    early_logits,
+                                    alpha=loopcd_alpha,
+                                    beta=loopcd_beta,
+                                )
+                    logits_f = logits.float()
+                    row_finite = torch.isfinite(logits_f).all(dim=-1)
+                    log_probs = F.log_softmax(logits_f, dim=-1)
+                    lp_out[start:end] = log_probs.gather(
+                        -1, tgts_dev[start:end].unsqueeze(-1)
+                    ).squeeze(-1)
+                    greedy_out[start:end] = row_finite & (
+                        logits_f.argmax(dim=-1) == tgts_dev[start:end]
+                    )
+            else:
+                logits_b = _forward_logits(
+                    model, inp_dev, num_loops, autocast_ctx, loopcd_kwargs=loopcd_kwargs
+                )
+                comp_logits = torch.cat(
+                    [logits_b[b, lo : len(inp_ids)] for b, (_, inp_ids, _, lo) in enumerate(batch)],
+                    dim=0,
+                )
+                comp_logits_f = comp_logits.float()
+                row_finite = torch.isfinite(comp_logits_f).all(dim=-1)
+                log_probs = F.log_softmax(comp_logits_f, dim=-1)
+                lp_out = log_probs.gather(-1, tgts_dev.unsqueeze(-1)).squeeze(-1)
+                greedy_out = row_finite & (comp_logits_f.argmax(dim=-1) == tgts_dev)
+        except Exception as exc:
+            if _is_oom_error(exc) and B > 1:
+                if use_cuda:
+                    torch.cuda.empty_cache()
+                eff_bs = max(1, B // 2)
+                eff_max_toks = max(1, (B // 2) * max_len)
+                idx -= B
+                continue
+            raise
 
         # Batched device-to-host syncs: one .tolist() per quantity per batch
         # instead of 2 * B per-item .item() syncs.
         seq_lps = torch.stack([seg.sum() for seg in lp_out.split(seg_lens)]).tolist()
         seq_greedy = torch.stack([seg.all() for seg in greedy_out.split(seg_lens)]).tolist()
         for (_, _, _, _), s_lp, s_greedy in zip(batch, seq_lps, seq_greedy):
-            nll_sum += -float(s_lp)
+            s_lp_f = float(s_lp)
+            if not math.isfinite(s_lp_f):
+                continue
+            nll_sum += -s_lp_f
             scored += 1
             if s_greedy:
                 correct += 1
 
     dt = time.perf_counter() - t0
     mean_nll = nll_sum / scored if scored > 0 else float("nan")
+    adaptive_eff = (
+        bool(adaptive_hidden_applied or adaptive_logits)
+        if n_entries > 0
+        else bool(adaptive_hidden or adaptive_logits)
+    )
     res: dict[str, Any] = {
         "task": task,
         "kind": "generative",
@@ -1853,7 +1983,7 @@ def evaluate_gen_task(
         "bos_mode": str(bos_mode),
         "bos_effective": bool(bos_id is not None),
         "loopcd_adaptive_requested": bool(loopcd_adaptive),
-        "loopcd_adaptive_effective": bool(adaptive_hidden or adaptive_logits),
+        "loopcd_adaptive_effective": adaptive_eff,
     }
     return res
 
@@ -1942,6 +2072,7 @@ def evaluate_loop_scaling(
     val_batches: int = 16,
     val_seq_len: int = 1024,
     val_batch_size: int = 8,
+    lm_head_chunk_size: int = 512,
     fallback_task: str = "",
     fallback_items: Optional[list[MCItem]] = None,
     batch_size: int = 64,
@@ -2009,6 +2140,18 @@ def evaluate_loop_scaling(
         has_z_loss = cfg_obj is not None and hasattr(cfg_obj, "z_loss_weight")
         orig_z_loss = getattr(cfg_obj, "z_loss_weight", None) if has_z_loss else None
         want_logits = loopcd_mode == "logits"
+        ls_fwd_params = inspect.signature(model.forward).parameters
+        supports_ds = "deep_supervision" in ls_fwd_params
+        tok_emb_ls = getattr(model, "tok_emb", None)
+        use_quad_ls = bool(getattr(model, "use_quad_rbf_head", False))
+        quad_proj_ls_ok = _supports_quad_projection(model)
+        use_hidden_loopcd = (
+            want_logits
+            and tok_emb_ls is not None
+            and "return_final_hidden" in ls_fwd_params
+            and ((not use_quad_ls) or quad_proj_ls_ok)
+        )
+        lm_bias_ls = getattr(model, "vocab_bias", None) if use_hidden_loopcd else None
         if has_z_loss:
             cfg_obj.z_loss_weight = 0.0
         try:
@@ -2027,30 +2170,90 @@ def evaluate_loop_scaling(
                     x = x_cpu.to(device, non_blocking=(device.type == "cuda"))
                     y = y_cpu.to(device, non_blocking=(device.type == "cuda"))
                     extra = dict(loopcd_kwargs_r)
+                    if supports_ds:
+                        extra["deep_supervision"] = "final_only"
                     need_rank = collect_effective_rank and rank_tokens < 2048
                     if need_rank and supports_core_states:
                         extra["return_core_states"] = True
-                    with autocast_ctx():
-                        out = model(
-                            x,
-                            targets=y,
-                            num_loops=r,
-                            return_logits=want_logits,
-                            **extra,
-                        )
-                    logits_t = getattr(out, "logits", None) if want_logits else None
-                    if logits_t is not None:
-                        nll_nats_sum += float(
-                            F.cross_entropy(
-                                logits_t.reshape(-1, logits_t.size(-1)).float(),
-                                y.reshape(-1),
-                                ignore_index=-100,
-                                reduction="sum",
-                            ).item()
-                        )
+                    if use_hidden_loopcd:
+                        # Score via chunked hidden projection so [B, T, V] logits are never
+                        # materialized in VRAM during loop-scaling eval.
+                        with autocast_ctx():
+                            out = model(
+                                x,
+                                targets=None,
+                                num_loops=r,
+                                return_logits=False,
+                                return_final_hidden=True,
+                                **extra,
+                            )
+                        flat_y = y.reshape(-1)
+                        valid_mask = flat_y != -100
+                        if bool(valid_mask.any()):
+                            flat_h = out.final_hidden.reshape(-1, out.final_hidden.shape[-1])[valid_mask]
+                            flat_tgts = flat_y[valid_mask]
+                            comp_q_ls = None
+                            quad_proj_ls = None
+                            if use_quad_ls:
+                                q_fin = getattr(out, "final_quad_hidden", None)
+                                if q_fin is not None and quad_proj_ls_ok:
+                                    comp_q_ls = q_fin.reshape(-1, q_fin.shape[-1])[valid_mask]
+                                    quad_proj_ls = model._project_logits_from_emb
+                            early_h_ls = getattr(out, "loopcd_early_hidden", None)
+                            early_comp_h_ls = (
+                                early_h_ls.reshape(-1, early_h_ls.shape[-1])[valid_mask]
+                                if early_h_ls is not None
+                                else None
+                            )
+                            early_q_ls = (
+                                getattr(out, "loopcd_early_quad", None)
+                                if quad_proj_ls is not None
+                                else None
+                            )
+                            early_comp_q_ls = (
+                                early_q_ls.reshape(-1, early_q_ls.shape[-1])[valid_mask]
+                                if early_q_ls is not None
+                                else None
+                            )
+                            lp_ls = _score_hidden_chunks(
+                                flat_h,
+                                flat_tgts,
+                                tok_emb_ls.weight,
+                                autocast_ctx,
+                                chunk_size=lm_head_chunk_size,
+                                lm_bias=lm_bias_ls,
+                                early_comp_h=early_comp_h_ls,
+                                early_comp_q=early_comp_q_ls,
+                                loopcd_alpha=loopcd_alpha,
+                                loopcd_beta=loopcd_beta,
+                                loopcd_adaptive=loopcd_adaptive,
+                                loopcd_tau=loopcd_tau,
+                                comp_q=comp_q_ls,
+                                quad_proj=quad_proj_ls,
+                            )
+                            nll_nats_sum += float((-lp_ls.sum()).item())
                     else:
-                        loss_t = out.final_loss if getattr(out, "final_loss", None) is not None else out.loss
-                        nll_nats_sum += float(loss_t.float().item()) * int(y.numel())
+                        with autocast_ctx():
+                            out = model(
+                                x,
+                                targets=y,
+                                num_loops=r,
+                                return_logits=want_logits,
+                                **extra,
+                            )
+                        logits_t = getattr(out, "logits", None) if want_logits else None
+                        if logits_t is not None:
+                            nll_nats_sum += float(
+                                F.cross_entropy(
+                                    logits_t.reshape(-1, logits_t.size(-1)).float(),
+                                    y.reshape(-1),
+                                    ignore_index=-100,
+                                    reduction="sum",
+                                ).item()
+                            )
+                        else:
+                            loss_t = out.final_loss if getattr(out, "final_loss", None) is not None else out.loss
+                            nll_nats_sum += float(loss_t.float().item()) * int(y.numel())
                     if need_rank:
                         core_states = getattr(out, "core_states", None)
                         if core_states and len(core_states) > 0:

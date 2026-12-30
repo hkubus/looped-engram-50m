@@ -1307,7 +1307,7 @@ _CLOSE_THINK_RE = re.compile(r"</think>", re.IGNORECASE)
 # proceeds to `str(int(val))`, which raises ValueError (int_max_str_digits) or OOMs while
 # materializing the integer. Numeric inputs beyond these bounds are rejected as "no number".
 _MAX_SAFE_NUMERIC_CHARS = 64
-_MAX_SAFE_SCI_EXPONENT = 16
+_MAX_SAFE_SCI_EXPONENT = 12
 # Scientific notation requires a preceding digit so prose words like "case20"/"line100"
 # (letter before 'e') are never falsely flagged.
 _SCIENTIFIC_NOTATION_RE = re.compile(r"(?<![A-Za-z0-9_])[-+]?(?:\d+\.?\d*|\.\d+)[eE][-+]?\d+")
@@ -1670,7 +1670,42 @@ class RewardBreakdown:
 
 
 _CHAR_SINGLE_REPEAT_RE = re.compile(r"(.)\1{23,}")
-_CHAR_SUBSTR_REPEAT_RE = re.compile(r"(.{2,80}?)\1{4,}")
+
+
+def _has_repeated_substring_loop(text: str) -> bool:
+    """Linear-time detector for a non-whitespace substring of length 2..80 repeated >=5 times
+    consecutively on a single line with total length >=30 (matches `(.{2,80}?)\\1{4,}`)."""
+    for ln in text.splitlines():
+        n = len(ln)
+        if n < 30:
+            continue
+        # Any valid match has L in [2, 80], k >= 5, k*L >= 30, so (k-1)*L >= 24 (for L>=6)
+        # or >= 25 (for L in 2..5). Thus at least 19 consecutive positions satisfy
+        # ln[p:p+6] == ln[p+L:p+L+6]. Stepping by 16 guarantees hitting every valid match.
+        pos = 0
+        limit_pos = n - 7
+        while pos <= limit_pos:
+            needle = ln[pos : pos + 6]
+            search_end = min(n, pos + 86)
+            hit = ln.find(needle, pos + 2, search_end)
+            while hit != -1:
+                period = hit - pos
+                if period <= 80:
+                    # Expand left and right while ln[j] == ln[j + period].
+                    left = pos
+                    while left > 0 and ln[left - 1] == ln[left - 1 + period]:
+                        left -= 1
+                    right = pos + 6
+                    max_right = n - period
+                    while right < max_right and ln[right] == ln[right + period]:
+                        right += 1
+                    total_len = (right - left) + period
+                    min_copies = max(5, (30 + period - 1) // period)
+                    if total_len >= min_copies * period and ln[left : left + period].strip():
+                        return True
+                hit = ln.find(needle, hit + 1, search_end)
+            pos += 16
+    return False
 
 
 def detect_repetition_loop(
@@ -1687,9 +1722,8 @@ def detect_repetition_loop(
     #    that otherwise bypass word-based n-gram checks)
     if _CHAR_SINGLE_REPEAT_RE.search(text):
         return True
-    for m in _CHAR_SUBSTR_REPEAT_RE.finditer(text):
-        if len(m.group(0)) >= 30 and m.group(1).strip():
-            return True
+    if _has_repeated_substring_loop(text):
+        return True
 
     # 1. Identical non-trivial line repeated >= 4 times
     lines = [ln.strip() for ln in text.splitlines() if len(ln.strip()) >= 16]
@@ -1738,12 +1772,21 @@ def _answer_format_ok(eval_task: str, tail: str) -> bool:
         return bool(hash_matches) and (
             safe_normalize_number(hash_matches[-1].strip()) is not None
         )
-    if eval_task == "bbh_bool":
-        return tail.splitlines()[-1].strip().rstrip(".") in ("True", "False")
-    if eval_task == "bbh_nav":
-        return tail.splitlines()[-1].strip().rstrip(".") in ("Yes", "No")
-    if eval_task == "bbh_track3":
-        return bool(re.fullmatch(r"\([ABC]\)\.?", tail.splitlines()[-1].strip()))
+    if eval_task in ("bbh_bool", "bbh_nav", "bbh_track3"):
+        last_line = tail.splitlines()[-1].strip()
+        if eval_task == "bbh_bool":
+            line_ok = last_line.rstrip(".") in ("True", "False")
+        elif eval_task == "bbh_nav":
+            line_ok = last_line.rstrip(".") in ("Yes", "No")
+        else:
+            line_ok = bool(re.fullmatch(r"\([ABC]\)\.?", last_line))
+        if not line_ok:
+            return False
+        # Prevent dual-answer format exploitation where an earlier \boxed{...} overrides
+        # the last-line answer checked above.
+        if _raw_last_boxed(tail):
+            return extract_answer(eval_task, tail) == extract_answer(eval_task, last_line)
+        return True
     return bool(tail)
 
 
@@ -2270,15 +2313,18 @@ def score_grpo_response(
         and prompt
         and max_partial_credit > 0.0
     ):
+        partial_body = strip_thinking(response) if think_mode == "none" else think_inner
         partial_r = compute_math_partial_credit(
             prompt,
-            think_inner,
+            partial_body,
             max_partial_credit=max_partial_credit,
             tier=tier,
         )
 
     len_pen = 0.0
-    len_basis_toks = est_think_toks + tail_excess_words
+    len_basis_toks = (
+        est_total_toks if think_mode == "none" else (est_think_toks + tail_excess_words)
+    )
     if correct and len_basis_toks > soft_think_tokens and max_length_penalty > 0.0:
         span = max(1, max_think_tokens - soft_think_tokens)
         frac = min(1.0, (len_basis_toks - soft_think_tokens) / float(span))

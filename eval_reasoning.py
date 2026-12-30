@@ -217,7 +217,7 @@ def normalize_number(raw: str) -> Optional[str]:
         return None
 
 
-_NUM_RE = re.compile(r"[-+]?(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?")
+_NUM_RE = re.compile(r"[-+]?(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?(?:[eE][-+]?\d+(?!\w))?")
 
 
 def _last_number_in(text: str) -> Optional[str]:
@@ -225,6 +225,18 @@ def _last_number_in(text: str) -> Optional[str]:
     if not matches:
         return None
     return normalize_number(matches[-1])
+
+
+def _extract_cand_number(raw: str) -> Optional[str]:
+    """Normalize a stripped answer candidate whole first (preserving scientific notation
+    and leading-dot decimals), falling back to the last numeric token when prose is present."""
+    cand = _strip_quote_echo(raw)
+    if not cand:
+        return None
+    num = normalize_number(cand)
+    if num is not None:
+        return num
+    return _last_number_in(cand)
 
 
 _QUOTE_ECHO_CHARS = "\"'`’‘“”"
@@ -262,18 +274,18 @@ def extract_numeric_answer(text: str) -> Optional[str]:
     # 1. Explicit `#### <answer>` (take the last occurrence).
     hash_matches = re.findall(r"####\s*([^\n]+)", cleaned)
     if hash_matches:
-        num = _last_number_in(_strip_quote_echo(hash_matches[-1]))
+        num = _extract_cand_number(hash_matches[-1])
         if num is not None:
             return num
 
     # 2. Explicit `\boxed{...}`.
     boxed = _extract_last_boxed(cleaned)
     if boxed is not None:
-        num = _last_number_in(_strip_quote_echo(boxed))
+        num = _extract_cand_number(boxed)
         if num is not None:
             return num
 
-    # 3. Explicit "answer is/:
+    # 3. Explicit "answer is/:" across all reversed lines BEFORE any bare-number fallback.
     lines = [ln.strip() for ln in cleaned.splitlines() if ln.strip()]
     for line in reversed(lines):
         ans_m = re.findall(
@@ -282,18 +294,18 @@ def extract_numeric_answer(text: str) -> Optional[str]:
             flags=re.IGNORECASE,
         )
         if ans_m:
-            num = _last_number_in(_strip_quote_echo(ans_m[-1]))
-            if num is not None:
-                return num
-        if not salvaged:
-            # Bare last-line number fallback is only allowed on cleanly closed
-            # (or think-free) text, never on a salvaged unclosed think body.
-            num = _last_number_in(_strip_quote_echo(line))
+            num = _extract_cand_number(ans_m[-1])
             if num is not None:
                 return num
 
     if salvaged:
         return None
+
+    # 4. Bare last-line number fallback (only on cleanly closed or think-free text).
+    for line in reversed(lines):
+        num = _last_number_in(_strip_quote_echo(line))
+        if num is not None:
+            return num
     return _last_number_in(_strip_quote_echo(cleaned))
 
 
@@ -1801,6 +1813,14 @@ def _generate_custom_exact_batch(
     stop_ids = _sequence_stop_ids(tokenizer, is_chatml=True)
     pad_id = _resolve_special_id(tokenizer, "<|endoftext|>", QWEN_EOT_TOKEN_ID)
     think_close_ids = tokenizer.encode("</think>\n", add_special_tokens=False)
+    # Memoize per-token '>' presence so the hot decode loop skips tokenizer.decode
+    # on tokens that cannot complete a `<think>` or `</think>` tag.
+    think_tag_trigger_cache: dict[int, bool] = {}
+    for _seed_tag in ("<think>", "</think>", "</think>\n"):
+        for _tid in tokenizer.encode(_seed_tag, add_special_tokens=False):
+            think_tag_trigger_cache[int(_tid)] = True
+    for _tid in think_close_ids:
+        think_tag_trigger_cache[int(_tid)] = True
 
     generated: list[list[int]] = [[] for _ in range(bsz)]
     finished = [False] * bsz
@@ -1892,21 +1912,15 @@ def _generate_custom_exact_batch(
             # generation path: plausibility truncation to -inf is safe here
             "loopcd_mask_plausibility": True,
         }
-    # Quad-RBF early-LoopCD parity: the model exports `loopcd_early_hidden` but not
-    # its quad pair, so request per-loop exit (hidden, quad) hiddens and project the
-    # early logits with the matching q_emb instead of silently dropping the quad
-    # term. Prefill and every decode step pass identical kwargs, so cached-call
-    # state stays consistent.
-    early_quad_from_exits = (
+    # Model exports `loopcd_early_quad` directly alongside `loopcd_early_hidden` in
+    # logits mode, so requesting `return_exit_hiddens=True` (which would project all
+    # R exits through the coda) is unnecessary.
+    want_early_quad = (
         bool(loopcd_kwargs)
         and loopcd_kwargs.get("loopcd_mode") == "logits"
         and quad_head
         and quad_proj_ok
-        and ("return_exit_hiddens" in fwd_params)
     )
-    if early_quad_from_exits:
-        loopcd_kwargs = dict(loopcd_kwargs)
-        loopcd_kwargs["return_exit_hiddens"] = True
     if loopcd_adaptive and not _loopcd_adaptive_effective(
         model, num_loops, loopcd_mode, loopcd_adaptive
     ):
@@ -2010,7 +2024,7 @@ def _generate_custom_exact_batch(
                     quad_last[:, -1:, :] if quad_last is not None else None,
                 ).squeeze(1)
                 early_hidden, early_quad = _resolve_early_loopcd_pair(
-                    out, early_loop_eff, early_quad_from_exits
+                    out, early_loop_eff, want_early_quad
                 )
                 if early_hidden is not None:
                     early_logits = model._project_logits_from_emb(
@@ -2065,7 +2079,7 @@ def _generate_custom_exact_batch(
                     quad_last[:, -1:, :] if quad_last is not None else None,
                 ).squeeze(1)
                 early_hidden, early_quad = _resolve_early_loopcd_pair(
-                    out, early_loop_eff, early_quad_from_exits
+                    out, early_loop_eff, want_early_quad
                 )
                 if early_hidden is not None:
                     early_logits = model._project_logits_from_emb(
@@ -2155,15 +2169,23 @@ def _generate_custom_exact_batch(
                     last_think_event_pos[i] = len(generated[i])
                     continue
 
-                # Track <think>...</think> state lazily via suffix decode only after the last tag event.
-                # Re-arms automatically if a second <think> opens after an earlier </think>, enforcing
-                # the cumulative `max_think_tokens` budget across all think blocks.
+                # Track <think>...</think> state lazily: only decode the recent suffix when
+                # the newly generated token can actually complete a `<think>` / `</think>` tag.
                 if max_think_tokens > 0 or loop_breakers is not None:
-                    tail_start = max(last_think_event_pos[i], len(generated[i]) - 6)
-                    tail_text = tokenizer.decode(generated[i][tail_start:], skip_special_tokens=False)
-                    tail_low = tail_text.lower()
+                    may_close_tag = think_tag_trigger_cache.get(tok)
+                    if may_close_tag is None:
+                        piece = tokenizer.decode([tok], skip_special_tokens=False)
+                        may_close_tag = ">" in piece
+                        think_tag_trigger_cache[tok] = may_close_tag
+                    tail_low = ""
+                    if may_close_tag:
+                        tail_start = max(last_think_event_pos[i], len(generated[i]) - 6)
+                        tail_text = tokenizer.decode(
+                            generated[i][tail_start:], skip_special_tokens=False
+                        )
+                        tail_low = tail_text.lower()
                     if not in_think[i]:
-                        if "<think>" in tail_low:
+                        if may_close_tag and "<think>" in tail_low:
                             in_think[i] = True
                             last_think_event_pos[i] = len(generated[i])
                             if max_think_tokens > 0 and think_tokens[i] >= max_think_tokens:
@@ -2171,7 +2193,7 @@ def _generate_custom_exact_batch(
                                 if think_close_ids:
                                     pending_force[i].extend(think_close_ids)
                     else:
-                        if "</think>" in tail_low:
+                        if may_close_tag and "</think>" in tail_low:
                             in_think[i] = False
                             last_think_event_pos[i] = len(generated[i])
                             if loop_breakers is not None:
@@ -3166,6 +3188,8 @@ def main(argv: Optional[list[str]] = None) -> dict[str, Any]:
 
         runs: list[dict[str, Any]] = []
         for n_loops in loop_list:
+            if eval_decode_runner is not None:
+                eval_decode_runner.clear()
             gen_num_loops = n_loops if cfg.is_looped else None
             anchor = args.loopcd_anchor
             if anchor == "auto":

@@ -13,6 +13,7 @@ from __future__ import annotations
 import argparse
 import inspect
 import json
+import math
 import pickle
 import queue
 import random
@@ -1937,41 +1938,35 @@ def train_sft(
 
     tokens_per_step = args.batch_size * args.grad_accum * args.seq_len
     pack_mode = bool(getattr(args, "pack", False))
+    last_consumed_state: Any = prefetcher.state_dict()
 
-    def _consumed_real_tokens() -> int:
-        """REAL (non-pad) tokens CONSUMED so far, read from the prefetcher's
-        consumed-cursor snapshot (P0-2 round 4).
-
-        NEVER read `stream.real_tokens_yielded` directly here: with
-        prefetch_batches > 0 the producer thread runs ahead of the consumer,
-        so the live counter counts tokens that have not been trained on yet
-        (a probe delta of 0 then collapses budget_tokens_per_step to 1 and
-        total_steps explodes to max_tokens). `prefetcher.state_dict()` returns
-        the state snapshot of the last batch actually returned by next_batch(),
-        which is exact and race-free on both the CPU and CUDA paths.
-        """
-        st = prefetcher.state_dict()
+    def _read_real_tokens_from_state(st: Any) -> int:
         if isinstance(st, dict):
             v = st.get("real_tokens_yielded", 0)
             if isinstance(v, (int, float)) and not isinstance(v, bool):
                 return int(v)
         return 0
 
-    # P1-4: real-token accounting base (resume offset) for no-pack mode. Capture
-    # BEFORE the probe pulls below so the probed batches count toward step 1.
+    def _consumed_real_tokens() -> int:
+        """REAL (non-pad) tokens CONSUMED so far, read from the snapshot of the
+        last micro-batch actually trained on (immune to producer-ahead prefetch
+        and multi-step startup probes)."""
+        return _read_real_tokens_from_state(last_consumed_state)
+
+    # Real-token accounting base (resume offset) for no-pack mode. Capture
+    # BEFORE the probe pulls below so the probed batches count toward the first steps.
     real_counter_start = _consumed_real_tokens()
     real_base = (tokens_seen - real_counter_start) if not pack_mode else 0
     real_at_last_log = _consumed_real_tokens()
-    # P1-4: with --no-pack, right-padding must not count against --max-tokens.
-    # Probe one step of micro-batches up front to measure the real/padded token
-    # ratio, size the schedule from REAL tokens, and reuse the probed batches as
-    # the first step's micro-batches (no data is skipped or double-counted).
-    pre_pulled: list = []
+    # With --no-pack, right-padding must not count against --max-tokens.
+    # Probe up to 4 steps of micro-batches up front to measure actual real tokens/step
+    # (accounting for dynamic padding shrinkage and bucket variance), and reuse each
+    # probed batch along with its exact prefetcher state snapshot.
+    pre_pulled: list[tuple[Any, Any]] = []
     real_ratio = 1.0
+    probe_real_per_step: Optional[float] = None
     budget_from_real_tokens = (not pack_mode) and args.max_steps <= 0 and args.max_tokens > 0
-    # P1-6: a resumed run reuses the persisted total_steps so the LR schedule
-    # does not jump; the probe (which measures the ratio at the resume cursor,
-    # not at the original run start) is then unnecessary.
+    # A resumed run reuses the persisted total_steps so the LR schedule does not jump.
     saved_total_steps = None
     saved_max_tokens = None
     if resume_payload is not None:
@@ -1981,8 +1976,7 @@ def train_sft(
         raw_mt = resume_payload.get("max_tokens")
         if isinstance(raw_mt, (int, float)) and not isinstance(raw_mt, bool):
             saved_max_tokens = int(raw_mt)
-    # P2 round 5: only reuse the persisted schedule when the token budget did
-    # NOT change — a different --max-tokens must recompute total_steps.
+    # Only reuse the persisted schedule when the token budget did not change.
     max_tokens_changed = (
         saved_max_tokens is not None and saved_max_tokens != int(args.max_tokens or 0)
     )
@@ -1993,22 +1987,39 @@ def train_sft(
         and not max_tokens_changed
     )
     if budget_from_real_tokens and not reuse_saved_total:
-        real_before = _consumed_real_tokens()
-        for _ in range(args.grad_accum):
-            pre_pulled.append(prefetcher.next_batch())
-        real_probe = _consumed_real_tokens() - real_before
-        padded_probe = sum(int(x.numel()) for x, _ in pre_pulled)
+        max_probe_steps = 4
+        probe_steps_done = 0
+        real_before = _read_real_tokens_from_state(prefetcher.state_dict())
+        probe_real_after = real_before
+        for _ in range(max_probe_steps):
+            for _ in range(args.grad_accum):
+                mb_probe = prefetcher.next_batch()
+                st_probe = prefetcher.state_dict()
+                pre_pulled.append((mb_probe, st_probe))
+                probe_real_after = _read_real_tokens_from_state(st_probe)
+            probe_steps_done += 1
+            if (probe_real_after - real_before) >= args.max_tokens:
+                break
+        real_probe = probe_real_after - real_before
+        padded_probe = sum(int(x.numel()) for (x, _), _ in pre_pulled)
         if padded_probe > 0:
             real_ratio = real_probe / float(padded_probe)
+        if probe_steps_done > 0 and real_probe > 0:
+            probe_real_per_step = real_probe / float(probe_steps_done)
         print(
             f"[sft] no-pack real-token probe: {real_probe}/{padded_probe} "
-            f"(ratio={real_ratio:.3f}) over one probed step",
+            f"(ratio={real_ratio:.3f}, real_per_step={probe_real_per_step or 0.0:.1f}) "
+            f"over {probe_steps_done} probed step(s)",
             flush=True,
         )
     budget_tokens_per_step = (
         tokens_per_step
         if pack_mode
-        else max(1, int(round(tokens_per_step * real_ratio)))
+        else (
+            max(1, int(round(probe_real_per_step)))
+            if probe_real_per_step is not None
+            else max(1, int(round(tokens_per_step * real_ratio)))
+        )
     )
     total_steps = (
         args.max_steps
@@ -2103,9 +2114,12 @@ def train_sft(
             # P1-4: the probed batches are reused as the first step's micro-batches.
             micro_batches = []
             while pre_pulled and len(micro_batches) < args.grad_accum:
-                micro_batches.append(pre_pulled.pop(0))
+                mb_item, st_item = pre_pulled.pop(0)
+                micro_batches.append(mb_item)
+                last_consumed_state = st_item
             while len(micro_batches) < args.grad_accum:
                 micro_batches.append(prefetcher.next_batch())
+                last_consumed_state = prefetcher.state_dict()
             micro_valid_counts = [
                 (y_mb != -100).sum().to(torch.float32) for _, y_mb in micro_batches
             ]
@@ -2150,11 +2164,20 @@ def train_sft(
                     loss.backward()
                 accum_loss.add_(out.loss.detach().float() * mb_weight)
 
-            # Device-side finiteness guard: compute the skip flag on GPU and
-            # forward it to optimizers that accept found_inf (MuonAdamW), so a
-            # non-finite step is an exact no-op with zero D2H sync. The host
-            # only reads the flag back on log steps for the warning message.
+            is_log_step = (
+                step % args.log_every == 0
+                or step == start_step + 1
+                or step == total_steps
+                or step == hard_cap_steps
+            )
+
+            # Device-side finiteness guard: compute the skip flag on device and
+            # forward it to optimizers that accept found_inf (MuonAdamW) with zero
+            # D2H sync. For plain AdamW without found_inf, fuse the host check with
+            # loss readout on log steps and mask non-finite grads on-device on non-log
+            # steps so non-log steps never stall the GPU pipeline.
             step_nonfinite: Optional[torch.Tensor] = None
+            total_norm: Optional[torch.Tensor] = None
             if args.grad_clip > 0:
                 if scaler.is_enabled():
                     scaler.unscale_(optimizer)
@@ -2169,9 +2192,9 @@ def train_sft(
                     )
                     step_nonfinite = ~torch.isfinite(total_norm)
 
+            cached_loss_val: Optional[float] = None
             if step_nonfinite is not None and _step_takes_found_inf:
-                # Device-side skip: the optimizer no-ops internally on
-                # found_inf=1. Host only reads the flag on log steps.
+                # Device-side skip: the optimizer no-ops internally on found_inf=1.
                 if scaler.is_enabled():
                     scaler.step(optimizer)
                     scaler.update()
@@ -2180,14 +2203,38 @@ def train_sft(
                 raw_model = unwrap_model(model)
                 if getattr(raw_model, "quad_c_det", None) is not None:
                     raw_model.project_quad_c_det_()
-            elif step_nonfinite is not None and bool(step_nonfinite.item()):
-                # Fallback for optimizers without found_inf support: host-side
-                # skip (one D2H sync, only on this compatibility path).
-                print(
-                    f"[sft-warn] step={step} non-finite grad_norm; skipping step",
-                    flush=True,
-                )
-                optimizer.zero_grad(set_to_none=True)
+            elif step_nonfinite is not None and not scaler.is_enabled():
+                if is_log_step and total_norm is not None:
+                    loss_v, gn_v = torch.stack(
+                        (accum_loss, total_norm.detach().float())
+                    ).tolist()
+                    cached_loss_val = float(loss_v)
+                    if not math.isfinite(float(gn_v)):
+                        print(
+                            f"[sft-warn] step={step} non-finite grad_norm; skipping step",
+                            flush=True,
+                        )
+                        optimizer.zero_grad(set_to_none=True)
+                    else:
+                        optimizer.step()
+                        raw_model = unwrap_model(model)
+                        if getattr(raw_model, "quad_c_det", None) is not None:
+                            raw_model.project_quad_c_det_()
+                else:
+                    # Non-log step: zero any non-finite gradients on-device (zero D2H sync)
+                    # so NaN/Inf never reaches optimizer.step().
+                    for p in model.parameters():
+                        if p.grad is None:
+                            continue
+                        if p.grad.is_sparse:
+                            p.grad = p.grad.coalesce()
+                            p.grad.values().masked_fill_(step_nonfinite, 0.0)
+                        else:
+                            p.grad.masked_fill_(step_nonfinite, 0.0)
+                    optimizer.step()
+                    raw_model = unwrap_model(model)
+                    if getattr(raw_model, "quad_c_det", None) is not None:
+                        raw_model.project_quad_c_det_()
             else:
                 if scaler.is_enabled():
                     scaler.step(optimizer)
@@ -2195,9 +2242,7 @@ def train_sft(
                 else:
                     optimizer.step()
                 # Quad-RBF guardrail: project the raw quad_c_det parameter back
-                # into the gradient-live open interval after every optimizer step
-                # (matches train.py; skipped steps must not move the raw value).
-                # Device-side, no host sync.
+                # into the gradient-live open interval after every optimizer step.
                 raw_model = unwrap_model(model)
                 if getattr(raw_model, "quad_c_det", None) is not None:
                     raw_model.project_quad_c_det_()
@@ -2206,18 +2251,15 @@ def train_sft(
                 tokens_seen += tokens_per_step
                 tokens_since_log += tokens_per_step
             else:
-                # P1-4/P0-2: count REAL (non-pad) tokens CONSUMED (cursor snapshot,
+                # Count REAL (non-pad) tokens CONSUMED (cursor snapshot,
                 # immune to producer-ahead prefetch races).
                 tokens_seen = real_base + _consumed_real_tokens()
                 tokens_since_log = _consumed_real_tokens() - real_at_last_log
 
-            if (
-                step % args.log_every == 0
-                or step == start_step + 1
-                or step == total_steps
-                or step == hard_cap_steps
-            ):
-                loss_val = float(accum_loss.item())
+            if is_log_step:
+                loss_val = (
+                    cached_loss_val if cached_loss_val is not None else float(accum_loss.item())
+                )
                 loss_history.append(loss_val)
                 dt = max(1e-6, time.perf_counter() - t_log)
                 tok_s = tokens_since_log / dt
@@ -2259,7 +2301,7 @@ def train_sft(
                     tokens_seen,
                     None,
                     param_counts,
-                    data_state=prefetcher.state_dict(),
+                    data_state=last_consumed_state,
                     scaler=scaler,
                     extra_meta={
                         "loop_range": {"min": loop_min, "max": loop_max},
