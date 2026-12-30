@@ -32,6 +32,7 @@ import gc
 import json
 import math
 import os
+import re
 import shutil
 import signal
 import sys
@@ -314,17 +315,20 @@ def _make_train_step(
         # lax.cond selects whole pytrees instead of running a full-tree jnp.where
         # over updates + optimizer state (~5.8 GB of traffic) on every healthy step.
         def _commit(_):
-            return optax.apply_updates(params, updates), new_opt_state
+            new_p = optax.apply_updates(params, updates)
+            # Quad-RBF guardrail: project the raw quad_c_det parameter back into
+            # the gradient-live open interval after every COMMITTED optimizer
+            # step (matches model.py's post-step projection; keeps legacy
+            # out-of-range raw values recovering instead of pinning at a
+            # zero-gradient clip boundary). P2-52: the projection now lives
+            # inside the commit branch -- the old unconditional call clamped
+            # out-of-range raw values even on non-finite rollbacks (3.9 -> 0.98).
+            return project_quad_c_det(new_p), new_opt_state
 
         def _rollback(_):
             return params, opt_state
 
         new_params, new_opt_state = jax.lax.cond(finite, _commit, _rollback, operand=None)
-        # Quad-RBF guardrail: project the raw quad_c_det parameter back into the
-        # gradient-live open interval after every optimizer step (matches
-        # model.py's post-step projection; keeps legacy out-of-range raw values
-        # recovering instead of pinning at a zero-gradient clip boundary).
-        new_params = project_quad_c_det(new_params)
         metrics = {
             "loss": loss,
             "final_loss": final_loss,
@@ -336,12 +340,18 @@ def _make_train_step(
     if grad_accum == 1:
 
         def step_impl(params, opt_state, rng_key, mb):
-            rng_key, subkey = jax.random.split(rng_key)
+            next_key, subkey = jax.random.split(rng_key)
             (loss, aux), grads = grad_fn(params, mb, subkey)
             new_params, new_opt_state, metrics = _apply(
                 grads, params, opt_state, loss, aux["final_loss"]
             )
-            return new_params, new_opt_state, rng_key, metrics
+            # P1-28: a non-finite step rolls back params/opt_state in _apply;
+            # roll back the rng key too (transactional semantics) so the async
+            # skip and sync paths advance the key identically.
+            out_key = jax.lax.cond(
+                metrics["finite"], lambda _: next_key, lambda _: rng_key, operand=None
+            )
+            return new_params, new_opt_state, out_key, metrics
 
         # In stochastic mode mb may include a replicated 0D "aux_exit" scalar alongside
         # data-sharded batch tensors, so leave batch in_sharding unspecified and let each
@@ -370,11 +380,15 @@ def _make_train_step(
                 return (grad_acc, key), (aux["total_loss"], aux["final_loss"])
 
             init_carry = (jax.tree_util.tree_map(jnp.zeros_like, params), rng_key)
-            (grads, rng_key), (losses, final_losses) = jax.lax.scan(body, init_carry, mbs)
+            (grads, next_key), (losses, final_losses) = jax.lax.scan(body, init_carry, mbs)
             new_params, new_opt_state, metrics = _apply(
                 grads, params, opt_state, jnp.mean(losses), jnp.mean(final_losses)
             )
-            return new_params, new_opt_state, rng_key, metrics
+            # P1-28: roll back the rng key on non-finite steps (see grad_accum==1).
+            out_key = jax.lax.cond(
+                metrics["finite"], lambda _: next_key, lambda _: rng_key, operand=None
+            )
+            return new_params, new_opt_state, out_key, metrics
 
         batch_sharding = None if is_stoch else sharding.micro
 
@@ -728,6 +742,29 @@ def _switch_loop_phase_executables(
 _XLA_CACHE_TAR_NAME = "xla_cache.tar"
 
 
+def _extract_tar_into_dir_atomic(tar_path: Path, cache_dir: Path) -> None:
+    """Extract a tar into ``cache_dir`` via a staging dir + rename swap (P2-51).
+
+    The old code extracted directly into the live cache dir, so a failed or
+    interrupted extraction left a half-populated cache that the next compile
+    would silently reuse. Staging + rename publishes only complete extractions.
+    """
+    cache_dir = Path(cache_dir)
+    staging = cache_dir.with_name(f"{cache_dir.name}.staging.{os.getpid()}")
+    old = cache_dir.with_name(f"{cache_dir.name}.old.{os.getpid()}")
+    shutil.rmtree(staging, ignore_errors=True)
+    shutil.rmtree(old, ignore_errors=True)
+    staging.mkdir(parents=True, exist_ok=True)
+    try:
+        ckpt.extract_tar_to_directory(tar_path, staging)
+        if cache_dir.exists():
+            os.replace(cache_dir, old)
+        os.replace(staging, cache_dir)
+    finally:
+        shutil.rmtree(staging, ignore_errors=True)
+        shutil.rmtree(old, ignore_errors=True)
+
+
 def _restore_xla_cache(
     cache_dir: Path,
     out_dir: Path,
@@ -752,8 +789,7 @@ def _restore_xla_cache(
             candidates.append(("backup_dir", bd_tar))
     for source, tar_path in candidates:
         try:
-            cache_dir.mkdir(parents=True, exist_ok=True)
-            ckpt.extract_tar_to_directory(tar_path, cache_dir)
+            _extract_tar_into_dir_atomic(tar_path, cache_dir)
             return f"{source}:{tar_path}"
         except Exception as exc:
             print(
@@ -761,12 +797,11 @@ def _restore_xla_cache(
                 flush=True,
             )
     if backup_url:
-        url = backup_url.rstrip("/") + "/" + _XLA_CACHE_TAR_NAME
+        url = ckpt._join_url_path(backup_url, _XLA_CACHE_TAR_NAME)  # P2-49: query-safe join
         dl_path = out_dir / _XLA_CACHE_TAR_NAME
         try:
             ckpt.download_file(url, dl_path, timeout=300, verify_tar=False)
-            cache_dir.mkdir(parents=True, exist_ok=True)
-            ckpt.extract_tar_to_directory(dl_path, cache_dir)
+            _extract_tar_into_dir_atomic(dl_path, cache_dir)
             return f"backup_url:{url}"
         except FileNotFoundError:
             pass  # no cache uploaded yet (first lease)
@@ -797,18 +832,55 @@ def _persist_xla_cache(
         try:
             dst = Path(backup_dir) / _XLA_CACHE_TAR_NAME
             dst.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copy2(tar_path, dst)
+            # P2-51: atomic publish (tmp + os.replace) instead of a bare copy2
+            # that concurrent readers could observe half-written.
+            tmp_dst = dst.with_name(f"{dst.name}.{os.getpid()}.tmp")
+            try:
+                shutil.copy2(tar_path, tmp_dst)
+                os.replace(tmp_dst, dst)
+            finally:
+                try:
+                    tmp_dst.unlink(missing_ok=True)
+                except OSError:
+                    pass
         except Exception as exc:
             print(f"[train_tpu] warning: failed to mirror xla cache to backup_dir: {exc}", flush=True)
     if uploader is not None and backup_url:
         try:
-            uploader.submit(tar_path, backup_url.rstrip("/") + "/" + _XLA_CACHE_TAR_NAME)
+            uploader.submit(tar_path, ckpt._join_url_path(backup_url, _XLA_CACHE_TAR_NAME))  # P2-49
         except Exception as exc:
             print(f"[train_tpu] warning: failed to queue xla cache upload: {exc}", flush=True)
     return tar_path
 
 
 _LOW_PRECISION_HLO_TOKENS = {"bf16": "bf16", "e4m3fn": "f8e4m3fn", "int8": "i8"}
+
+
+def _hlo_dot_keeps_dtype(hlo_text: str, token: str) -> bool:
+    """True when a dot instruction's OPERANDS keep the low-precision dtype.
+
+    P2-50: the old plain substring test (`token in hlo_text`) false-positives on
+    upcast -- the input convert still prints the low-precision token while the
+    dot itself runs in bf16/f32. This inspects the operand types of the
+    dot_general/dot instruction instead (stablehlo/HLO text form:
+    ``... : (tensor<..xTYPE>, tensor<..xTYPE>) -> tensor<..xRET>``).
+    """
+    text = hlo_text.lower()
+    if token not in text:
+        return False
+    for line in text.splitlines():
+        if "dot_general" not in line and "dot(" not in line:
+            continue
+        m = re.search(r":\s*\((.*)\)\s*->", line)
+        if not m:
+            continue
+        dtypes = [
+            t.rsplit("x", 1)[-1]
+            for t in re.findall(r"tensor<([^>]*)>", m.group(1))
+        ]
+        if dtypes and all(d == token for d in dtypes):
+            return True
+    return False
 
 
 def microbench_low_precision_matmul(
@@ -857,7 +929,7 @@ def microbench_low_precision_matmul(
             out["trials"][name] = {
                 "seconds_per_iter": sec,
                 "tflops": (2.0 * m * k * n / sec) / 1e12,
-                "hlo_keeps_dtype": _LOW_PRECISION_HLO_TOKENS[name] in hlo_text,
+                "hlo_keeps_dtype": _hlo_dot_keeps_dtype(hlo_text, _LOW_PRECISION_HLO_TOKENS[name]),
             }
         except Exception as exc:
             out["trials"][name] = {"error": f"{type(exc).__name__}: {exc}"}
@@ -1338,6 +1410,28 @@ def main(argv: Optional[list[str]] = None) -> int:
             if not is_auto_resume:
                 raise
             ckpt_path = None
+        except ValueError as err:
+            # P1-21: a truncated/corrupt remote checkpoint must not kill
+            # `--resume auto` before step 1; quarantine bad local artifacts,
+            # warn, and fall back to a fresh start.
+            if not is_auto_resume:
+                raise
+            print(
+                f"[train_tpu] warning: --resume auto found an unreadable checkpoint ({err}); "
+                "quarantining bad local artifacts and starting fresh.",
+                flush=True,
+            )
+            try:
+                quarantined = ckpt.quarantine_unreadable_checkpoints(out_dir)
+                if quarantined:
+                    print(
+                        f"[train_tpu] quarantined unreadable checkpoint(s): "
+                        f"{[p.name for p in quarantined]}",
+                        flush=True,
+                    )
+            except Exception as qerr:
+                print(f"[train_tpu] warning: quarantine scan failed: {qerr}", flush=True)
+            ckpt_path = None
         if ckpt_path is None and is_auto_resume:
             print(
                 "[train_tpu] --resume auto: no checkpoint found locally or remotely; starting fresh.",
@@ -1353,6 +1447,20 @@ def main(argv: Optional[list[str]] = None) -> int:
         )
         params = state["params"]
         saved_cfg = state.get("config")
+        # P1-20: restore the checkpoint's eot_token_ids BEFORE the structural
+        # mismatch check when --eot-token-id was not explicitly overridden --
+        # eot_token_id is a structural key, so the old order raised a mismatch
+        # (ckpt=248046 != current=248044) before the restore ever ran.
+        if not eot_ids:
+            saved_eot = (state.get("meta") or {}).get("extra", {}).get("eot_token_ids")
+            if saved_eot:
+                eot_ids = _apply_eot_token_override(
+                    cfg, ",".join(str(int(t)) for t in saved_eot)
+                )
+                print(
+                    f"[train_tpu] restored eot_token_ids={list(eot_ids)} from checkpoint meta",
+                    flush=True,
+                )
         if isinstance(saved_cfg, dict):
             cur_cfg_dict = cfg.to_dict()
             if saved_cfg != cur_cfg_dict:
@@ -1376,16 +1484,6 @@ def main(argv: Optional[list[str]] = None) -> int:
         tokens_seen = int(state.get("tokens_seen") or 0)
         saved_data_state = state.get("data_state")
         saved_lc_spec = (state.get("meta") or {}).get("extra", {}).get("loop_curriculum")
-        if not eot_ids:
-            saved_eot = (state.get("meta") or {}).get("extra", {}).get("eot_token_ids")
-            if saved_eot:
-                eot_ids = _apply_eot_token_override(
-                    cfg, ",".join(str(int(t)) for t in saved_eot)
-                )
-                print(
-                    f"[train_tpu] restored eot_token_ids={list(eot_ids)} from checkpoint meta",
-                    flush=True,
-                )
         if state.get("val_ppl") is not None:
             resumed_val_ppl = float(state["val_ppl"])
         if state.get("best_val_ppl") is not None:
@@ -1697,7 +1795,7 @@ def main(argv: Optional[list[str]] = None) -> int:
 
         def _upload(local_path: Path, remote_name: str) -> None:
             if uploader is not None and args.backup_url:
-                uploader.submit(local_path, args.backup_url.rstrip("/") + "/" + remote_name)
+                uploader.submit(local_path, ckpt._join_url_path(args.backup_url, remote_name))  # P2-49
 
         def _link_or_copy(src: Path, dst: Path) -> None:
             tmp = dst.with_name(f"{dst.name}.{os.getpid()}.tmp")
@@ -2000,7 +2098,9 @@ def main(argv: Optional[list[str]] = None) -> int:
         # Snapshot data_state BEFORE fetching the first lookahead batch so every
         # checkpoint persists the exact cursor of the last committed step (never
         # skipping 1 full step on resume). Lookahead batches live in buffered_next
-        # so a non-finite rollback retries the exact failed batch without dropping it.
+        # so the host fetch of the next batch overlaps the in-flight device step;
+        # a non-finite step is SKIPPED in both the async and sync paths (P1-28:
+        # params/opt_state/rng_key roll back in-step, the bad batch is dropped).
         trained_data_state = saved_data_state if saved_data_state is not None else _data_state()
         mb: Optional[dict[str, jax.Array]] = None
         mb_data_state: Any = trained_data_state
@@ -2149,6 +2249,18 @@ def main(argv: Optional[list[str]] = None) -> int:
                     )
                     stop_reason = "nan"
                     break
+                # P1-28: SKIP (not retry) so the sync and async paths treat a
+                # non-finite step identically: params/opt_state/rng_key were
+                # rolled back in-step, and step/data/tokens advance past the bad
+                # batch regardless of the log cadence (the old retry made
+                # training semantics depend on should_sync).
+                trained_data_state = mb_data_state
+                if buffered_next is not None:
+                    mb, mb_data_state = buffered_next
+                    buffered_next = None
+                step = next_step
+                tokens_seen += tokens_per_step
+                last_r = cur_r
                 t_window_start = time.perf_counter()
                 steps_in_window = 0
                 continue
@@ -2268,51 +2380,56 @@ def main(argv: Optional[list[str]] = None) -> int:
                     ):
                         _upload(pt_path, "ckpt_latest.pt")
     finally:
-        if save_writer is not None:
-            try:
-                _join_saves()
-            finally:
-                save_writer.shutdown()
-        if xla_cache_dir is not None and bool(getattr(args, "xla_cache_tar", True)):
-            # Pack + upload the XLA compilation cache so the NEXT lease skips compile.
-            # Runs before the uploader drain so the upload is included in wait_all.
-            try:
-                _persist_xla_cache(
-                    xla_cache_dir,
-                    out_dir,
-                    uploader=uploader,
-                    backup_url=args.backup_url,
-                    backup_dir=args.backup_dir,
-                )
-            except Exception as exc:
-                print(f"[train_tpu] warning: xla cache persist failed: {exc}", flush=True)
-        if uploader is not None:
-            try:
-                wait_timeout = max(600.0, float(args.backup_timeout) + 60.0)
-                if hard_deadline is not None:
-                    wait_timeout = min(wait_timeout, max(30.0, hard_deadline - time.monotonic()))
-                ok = uploader.wait_all(timeout=wait_timeout)
-                print(f"[train_tpu] checkpoint uploads finished ok={ok}", flush=True)
-            except Exception as exc:
-                print(
-                    f"[train_tpu] warning: failed while waiting for uploads: {exc}",
-                    flush=True,
-                )
-            finally:
+        # P1-27: nested try/finally so the uploader drain, metrics close and
+        # loader close ALWAYS run even when _join_saves() or the xla-cache
+        # persist raises (the old flat sequence skipped them on exception).
+        try:
+            if save_writer is not None:
                 try:
-                    uploader.close()
+                    _join_saves()
+                finally:
+                    save_writer.shutdown()
+            if xla_cache_dir is not None and bool(getattr(args, "xla_cache_tar", True)):
+                # Pack + upload the XLA compilation cache so the NEXT lease skips compile.
+                # Runs before the uploader drain so the upload is included in wait_all.
+                try:
+                    _persist_xla_cache(
+                        xla_cache_dir,
+                        out_dir,
+                        uploader=uploader,
+                        backup_url=args.backup_url,
+                        backup_dir=args.backup_dir,
+                    )
+                except Exception as exc:
+                    print(f"[train_tpu] warning: xla cache persist failed: {exc}", flush=True)
+        finally:
+            if uploader is not None:
+                try:
+                    wait_timeout = max(600.0, float(args.backup_timeout) + 60.0)
+                    if hard_deadline is not None:
+                        wait_timeout = min(wait_timeout, max(30.0, hard_deadline - time.monotonic()))
+                    ok = uploader.wait_all(timeout=wait_timeout)
+                    print(f"[train_tpu] checkpoint uploads finished ok={ok}", flush=True)
+                except Exception as exc:
+                    print(
+                        f"[train_tpu] warning: failed while waiting for uploads: {exc}",
+                        flush=True,
+                    )
+                finally:
+                    try:
+                        uploader.close()
+                    except Exception:
+                        pass
+            if metrics_file is not None:
+                try:
+                    metrics_file.close()
                 except Exception:
                     pass
-        if metrics_file is not None:
-            try:
-                metrics_file.close()
-            except Exception:
-                pass
-        if loader is not None:
-            try:
-                loader.close()
-            except Exception:
-                pass
+            if loader is not None:
+                try:
+                    loader.close()
+                except Exception:
+                    pass
 
     elapsed_mins = (time.monotonic() - t_wall0) / 60.0
     if stop_reason == "wall":

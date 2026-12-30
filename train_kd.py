@@ -73,6 +73,7 @@ from train import (
     find_resume_checkpoint,
     get_lr_multiplier,
     link_or_copy_checkpoint,
+    resolve_fp8_dw_mode,
     rotate_step_checkpoints,
     save_checkpoint,
     set_seed,
@@ -1427,8 +1428,10 @@ def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
         "--fp8-dw-mode",
         type=str,
         default="bf16",
-        choices=["bf16", "fp8"],
-        help="dW mode for native/mxfp8 backends: bf16 (default, Stage A) or fp8 (Stage B, SR).",
+        choices=["bf16", "fp8_sr", "fp8_rne", "fp8"],
+        help="dW mode for native/mxfp8 backends: bf16 (default, Stage A), fp8_sr "
+        "(Stage B, stochastic rounding), fp8_rne (Stage B, round-to-nearest), "
+        "or the legacy alias fp8 (resolved to fp8_sr).",
     )
     p.add_argument(
         "--fp8-ce",
@@ -2105,7 +2108,7 @@ def train_kd(
     student.to(device)
     fp8_backend = str(getattr(args, "fp8_backend", "torchao"))
     if args.fp8:
-        fp8_stats = apply_fp8_training(student, recipe=fp8_recipe, fp8_backend=fp8_backend, dw_mode=str(getattr(args, "fp8_dw_mode", "bf16")))
+        fp8_stats = apply_fp8_training(student, recipe=fp8_recipe, fp8_backend=fp8_backend, dw_mode=resolve_fp8_dw_mode(getattr(args, "fp8_dw_mode", "bf16")))
         print(
             f"[kd-fp8] backend={fp8_backend} recipe={fp8_recipe} converted={fp8_stats['converted']} "
             f"skipped={fp8_stats['skipped']}",
@@ -2944,7 +2947,29 @@ def train_kd(
                         and margin_rank_weight == 0.0
                         and _kd_r_min_sup > 0
                     ):
-                        min_exit_kw["min_exit_r"] = _kd_r_min_sup
+                        # P1-9: the model rejects min_exit_r >= R, so clamp to the
+                        # CURRENT loop count (R=1 must never crash). Also mirror
+                        # the model's non-zero-weight guard host-side: when
+                        # cur_r <= r_min_sup the r_min_sup zeroing does not apply
+                        # and early exits may carry real weight, so only skip
+                        # exits whose weight is exactly 0.
+                        cur_r = (
+                            int(step_num_loops)
+                            if step_num_loops is not None
+                            else int(cfg.default_num_loops)
+                        )
+                        eff_min_exit_r = min(_kd_r_min_sup, max(0, cur_r - 1))
+                        if eff_min_exit_r > 0:
+                            try:
+                                ew_cur = raw_student._get_exit_weights(cur_r)
+                                m = 0
+                                while m < eff_min_exit_r and float(ew_cur[m]) == 0.0:
+                                    m += 1
+                                eff_min_exit_r = m
+                            except Exception:
+                                eff_min_exit_r = 0
+                        if eff_min_exit_r > 0:
+                            min_exit_kw["min_exit_r"] = eff_min_exit_r
                     out = student(
                         x,
                         targets=None,

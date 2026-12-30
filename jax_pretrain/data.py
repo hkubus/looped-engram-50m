@@ -589,6 +589,38 @@ _ACTIVE_CACHE_LOCK = threading.Lock()
 _ACTIVE_CACHE_FILES: set[Path] = set()
 
 
+def _cache_file_owner_pid(name: str) -> Optional[int]:
+    """Owner PID embedded in a jxcache_ filename (``jxcache_<pid>_<tag>_...``)."""
+    if not name.startswith(_CACHE_FILE_PREFIX):
+        return None
+    head = name[len(_CACHE_FILE_PREFIX):].split("_", 1)[0]
+    try:
+        return int(head)
+    except ValueError:
+        return None
+
+
+def _pid_alive(pid: int) -> bool:
+    """Conservative liveness check for the PID-scoped cache sweep (P2-48).
+
+    Unknown errors count as alive: the sweep must never delete a live
+    sibling process's cache file.
+    """
+    if pid <= 0:
+        return False
+    if pid == os.getpid():
+        return True
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except OSError:
+        return True
+    return True
+
+
 class _StaleGenerationError(Exception):
     """Internal signal that a stream cursor was restored to a newer generation."""
 
@@ -617,7 +649,11 @@ class _TmpShardCache:
         self.cache_dir.mkdir(parents=True, exist_ok=True)
         self._instance_tag = f"{os.getpid()}_{uuid.uuid4().hex[:6]}"
         # Clean stale leftover jxcache_ .bin/.tmp files from crashed sessions only;
-        # never unlink non-prefixed .bin shards or files owned by active sibling caches.
+        # never unlink non-prefixed .bin shards or files owned by active sibling
+        # caches. P2-48: the sweep is PID-scoped -- a file whose embedded owner
+        # PID is still alive belongs to a live sibling process and is left alone
+        # (the old process-local active set let a second process delete a live
+        # first process's cache files).
         with _ACTIVE_CACHE_LOCK:
             active_snapshot = set(_ACTIVE_CACHE_FILES)
         for stale in self.cache_dir.iterdir():
@@ -627,6 +663,9 @@ class _TmpShardCache:
                 and (stale.name.endswith(".bin") or stale.name.endswith(".tmp"))
                 and stale.resolve() not in active_snapshot
             ):
+                owner = _cache_file_owner_pid(stale.name)
+                if owner is not None and _pid_alive(owner):
+                    continue
                 try:
                     stale.unlink(missing_ok=True)
                 except OSError:
@@ -689,7 +728,7 @@ class _TmpShardCache:
                     f"(must be > 0 and divisible by 4)"
                 )
             os.replace(tmp, final)
-        except Exception as exc:
+        except BaseException as exc:  # P2-48: BaseException must still wake waiters
             try:
                 tmp.unlink(missing_ok=True)
             except OSError:
@@ -717,18 +756,43 @@ class _TmpShardCache:
             inflight.done.set()
         return final
 
+    def open_memmap(self, key: str, producer: Any) -> np.memmap:
+        """Open the cached shard as a uint32 memmap, atomically vs LRU eviction.
+
+        P2-47: `get()` returns the path after releasing the lock, so a concurrent
+        eviction could unlink the file before the caller's `np.memmap` open
+        (FileNotFoundError). The open now happens under the cache lock; on POSIX
+        an unlink after a successful open cannot invalidate the mapping.
+        """
+        for _ in range(4):
+            self.get(key, producer)
+            with self._lock:
+                entry = self._entries.get(key)
+                if entry is not None and entry.is_file():
+                    return np.memmap(entry, dtype=np.uint32, mode="r")
+        # Last resort: open whatever get() returns (raises if truly gone).
+        return np.memmap(self.get(key, producer), dtype=np.uint32, mode="r")
+
     def cached_files(self) -> list[Path]:
         with self._lock:
             return [p for p in self._entries.values() if p.is_file()]
 
     def clear(self) -> None:
+        """Drop all entries: unlink files and leave the active set (P2-48)."""
         with self._lock:
+            with _ACTIVE_CACHE_LOCK:
+                for p in self._entries.values():
+                    _ACTIVE_CACHE_FILES.discard(p.resolve())
             for p in self._entries.values():
                 try:
                     p.unlink(missing_ok=True)
                 except OSError:
                     pass
             self._entries.clear()
+
+    def close(self) -> None:
+        """Release all cached files (P2-48: active-set cleanup on close)."""
+        self.clear()
 
 
 def _make_shard_producer(spec: str, retries: int = 4, backoff: float = 1.0) -> Any:
@@ -800,8 +864,9 @@ def _open_shard_memmap(spec: str, cache: _TmpShardCache) -> np.memmap:
                 f"Invalid uint32 .bin shard {p}: size={size} bytes (must be > 0 and divisible by 4)."
             )
         return np.memmap(p, dtype=np.uint32, mode="r")
-    path = cache.get(_shard_cache_key(spec), _make_shard_producer(spec))
-    return np.memmap(path, dtype=np.uint32, mode="r")
+    # P2-47: open under the cache lock so a concurrent LRU eviction cannot
+    # unlink the file between get() and the memmap open.
+    return cache.open_memmap(_shard_cache_key(spec), _make_shard_producer(spec))
 
 
 # ---------------------------------------------------------------------------
@@ -1177,6 +1242,12 @@ class StreamingShardStream:
         with self._lock:
             for cur in self._cursors:
                 cur.close()
+        # P2-48: release the shard cache too so its files leave the process-wide
+        # active set and disk once the stream is done.
+        try:
+            self._cache.close()
+        except Exception:
+            pass
 
     def __enter__(self) -> "StreamingShardStream":
         return self

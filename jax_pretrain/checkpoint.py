@@ -152,6 +152,28 @@ def _unique_tmp_path(target: Path) -> Path:
     return target.with_name(f"{target.name}.{os.getpid()}.{uuid.uuid4().hex[:8]}.tmp")
 
 
+_ZSTD_MAGIC = b"\x28\xb5\x2f\xfd"
+
+
+def _sniff_zstd_magic(path: Path) -> bool:
+    """True when the file starts with the zstd frame magic bytes (P1-18).
+
+    Name-suffix checks fail for in-flight downloads (``*.tar.zst.<pid>.<uuid>.tmp``)
+    and ``tarfile.is_tarfile`` cannot sniff zstd, so verify/read paths must sniff
+    the magic bytes instead.
+    """
+    try:
+        with open(path, "rb") as f:
+            return f.read(4) == _ZSTD_MAGIC
+    except OSError:
+        return False
+
+
+def _is_zstd_tar(path: Path) -> bool:
+    """Name-suffix OR magic-byte zstd detection for tar readers/verifiers."""
+    return path.name.endswith(_ZSTD_TAR_SUFFIXES) or _sniff_zstd_magic(path)
+
+
 def _atomic_write_bytes(path: Path, data: bytes) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = _unique_tmp_path(path)
@@ -1064,8 +1086,10 @@ def _open_tar_reader(tar_path: Path):
     """Yield a readable TarFile for .tar / .tar.gz / .tgz / .tar.zst / .tzst archives.
 
     zstd archives are decompressed as a stream (constant RAM, any archive size).
+    P1-18: zstd detection sniffs the frame magic bytes too, so in-flight
+    ``*.tar.zst.<pid>.<uuid>.tmp`` downloads open correctly despite the name.
     """
-    if tar_path.name.endswith(_ZSTD_TAR_SUFFIXES):
+    if _is_zstd_tar(tar_path):
         import zstandard
 
         with open(tar_path, "rb") as raw_f:
@@ -1095,16 +1119,26 @@ def _tar_directory(src_dir: Path, tar_path: Path) -> None:
         raise
 
 
+def _extract_tar_single_pass(tf: tarfile.TarFile, dst_dir: Path) -> None:
+    """Validate + extract every member in one forward pass (streaming-safe).
+
+    P1-19: streaming (``r|``) zstd tars cannot seek backwards, so
+    ``getmembers()`` + ``extractall()`` raises ``StreamError``; iterate members
+    and extract each one instead.
+    """
+    for m in tf:
+        parts = m.name.split("/")
+        if m.name.startswith("/") or ".." in parts:
+            raise ValueError(f"Unsafe tar member path: {m.name!r}")
+        tf.extract(m, dst_dir)
+
+
 def _extract_tar(tar_path: Path, dst_dir: Path) -> None:
     with _open_tar_reader(tar_path) as tf:
         try:
             tf.extractall(dst_dir, filter="data")
         except TypeError:  # Python < 3.12 has no filter argument
-            for m in tf.getmembers():
-                parts = m.name.split("/")
-                if m.name.startswith("/") or ".." in parts:
-                    raise ValueError(f"Unsafe tar member path: {m.name!r}")
-            tf.extractall(dst_dir)
+            _extract_tar_single_pass(tf, dst_dir)
 
 
 def pack_directory_to_tar(src_dir: str | Path, tar_path: str | Path) -> Path:
@@ -1430,9 +1464,9 @@ def _is_transient_http_status(status: int) -> bool:
 
 def _verify_tar_checkpoint(tar_path: Path) -> None:
     """Validate that a downloaded tar archive is readable and contains valid meta.json."""
-    if not tar_path.name.endswith(_ZSTD_TAR_SUFFIXES) and not tarfile.is_tarfile(tar_path):
-        # tarfile.is_tarfile cannot sniff zstd-compressed archives; the streaming
-        # open below validates those instead.
+    # P1-18: sniff zstd magic bytes so in-flight `*.tar.zst.*.tmp` downloads
+    # verify cleanly (name suffixes and tarfile.is_tarfile both miss them).
+    if not _is_zstd_tar(tar_path) and not tarfile.is_tarfile(tar_path):
         raise ValueError(f"Downloaded file is not a valid tar archive: {tar_path.name}")
     with _open_tar_reader(tar_path) as tf:
         meta_bytes: Optional[bytes] = None
@@ -1451,6 +1485,38 @@ def _verify_tar_checkpoint(tar_path: Path) -> None:
         meta = json.loads(meta_bytes.decode("utf-8"))
         if not isinstance(meta, dict):
             raise ValueError(f"Invalid meta.json payload in tar archive: {tar_path.name}")
+
+
+def quarantine_unreadable_checkpoints(out_dir: str | Path) -> list[Path]:
+    """Rename ``ckpt*`` tar archives that fail integrity verification to ``*.quarantine``.
+
+    P1-21: used by the ``--resume auto`` fallback so a truncated/abandoned
+    upload cannot kill the next lease before step 1. Only files that look like
+    checkpoint archives are considered (never ``xla_cache.tar``, ``*.tmp``,
+    ``*.pt`` or already-quarantined files). Returns the quarantined paths.
+    """
+    out_dir = Path(out_dir)
+    quarantined: list[Path] = []
+    if not out_dir.is_dir():
+        return quarantined
+    for p in sorted(out_dir.iterdir()):
+        name = p.name
+        if not p.is_file() or not name.startswith("ckpt"):
+            continue
+        if name.endswith((".tmp", ".quarantine", ".pt")):
+            continue
+        if not name.endswith((".tar", ".tar.gz", ".tgz", ".tar.zst", ".tzst")):
+            continue
+        try:
+            _verify_tar_checkpoint(p)
+        except Exception:
+            dst = p.with_name(name + ".quarantine")
+            try:
+                os.replace(p, dst)
+                quarantined.append(dst)
+            except OSError:
+                pass
+    return quarantined
 
 
 def _http_put_file(
@@ -1854,21 +1920,24 @@ def _read_checkpoint_step(path: Path) -> Optional[int]:
                 return None
             meta = json.loads(meta_file.read_text(encoding="utf-8"))
         elif path.is_file():
-            if not tarfile.is_tarfile(path):
+            # P1-18: sniff zstd magic so .tar.zst checkpoints (and in-flight
+            # .tmp downloads) are readable; iterate members stream-safely.
+            if not _is_zstd_tar(path) and not tarfile.is_tarfile(path):
                 return None
-            with tarfile.open(path) as tf:
-                meta_member = None
-                for m in tf.getmembers():
+            with _open_tar_reader(path) as tf:
+                meta = None
+                for m in tf:  # single forward pass; no getmembers() on streams
                     norm = m.name.lstrip("./")
                     if norm == "meta.json" or norm.endswith("/meta.json"):
-                        meta_member = m
+                        if not m.isfile():
+                            return None
+                        fobj = tf.extractfile(m)
+                        if fobj is None:
+                            return None
+                        meta = json.loads(fobj.read().decode("utf-8"))
                         break
-                if meta_member is None or not meta_member.isfile():
+                if meta is None:
                     return None
-                fobj = tf.extractfile(meta_member)
-                if fobj is None:
-                    return None
-                meta = json.loads(fobj.read().decode("utf-8"))
         else:
             return None
         if isinstance(meta, dict) and meta.get("step") is not None:
@@ -1943,6 +2012,19 @@ def find_latest_checkpoint(out_dir: str | Path) -> Optional[Path]:
     return ranked[-1][4]
 
 
+def _join_url_path(base_url: str, name: str) -> str:
+    """Append a path segment to a URL, preserving query string / fragment (P2-49).
+
+    The old ``base.rstrip("/") + "/" + name`` mangled URLs carrying a query
+    string (``https://h/put?token=abc`` became ``...?token=abc/ckpt.tar``).
+    """
+    parts = urllib.parse.urlsplit(base_url)
+    new_path = parts.path.rstrip("/") + "/" + urllib.parse.quote(name)
+    return urllib.parse.urlunsplit(
+        (parts.scheme, parts.netloc, new_path, parts.query, parts.fragment)
+    )
+
+
 def download_checkpoint(
     url_or_path: str,
     dst_dir: str | Path,
@@ -1974,11 +2056,10 @@ def download_checkpoint(
         if found is not None:
             return found
         if backup_url:
-            base = backup_url.rstrip("/")
             for name in ("ckpt_latest_jax.tar", "ckpt_latest_jax.tar.gz", "ckpt_latest_jax.tgz"):
                 try:
                     return _http_download_to_file(
-                        f"{base}/{name}", dst_dir / name,
+                        _join_url_path(backup_url, name), dst_dir / name,
                         auth_headers=auth_headers, timeout=timeout,
                     )
                 except FileNotFoundError:

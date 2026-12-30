@@ -301,7 +301,7 @@ download_file() {
     aria2c -x 8 -s 8 -k 1M --max-tries=5 --retry-wait=3 --connect-timeout=30 --timeout=60 \
       --allow-overwrite=true -d "$(dirname "$dst")" -o "$tmp_name" "$url" && mv "$tmp_dst" "$dst"
   else
-    curl -fsSL --retry 5 --retry-delay 3 --connect-timeout 30 --max-time 600 \
+    curl -fsSL --retry 5 --retry-delay 3 --connect-timeout 30 --max-time 1800 \
       "$url" -o "$tmp_dst" && mv "$tmp_dst" "$dst"
   fi
 }
@@ -480,7 +480,7 @@ FP8_BACKEND_ARGS=()
 if [[ "$USE_FP8" -eq 1 ]]; then
   FP8_BACKEND_ARGS=(--fp8-backend "$FP8_BACKEND" --fp8-dw-mode "$FP8_DW_MODE")
 fi
-# --fp8-ce is only understood by train.py (sibling scripts don't parse it yet).
+# --fp8-ce is parsed by train.py, train_kd.py and train_sft.py; pass it to every stage.
 FP8_CE_ARGS=()
 if [[ "$USE_FP8_CE" -eq 1 ]]; then
   FP8_CE_ARGS=(--fp8-ce)
@@ -600,7 +600,6 @@ if [[ "$SKIP_ABLATION" -eq 0 ]]; then
       ${ENGRAM_SPARSE_ARGS[@]+"${ENGRAM_SPARSE_ARGS[@]}"} \
       ${FP8_ARGS[@]+"${FP8_ARGS[@]}"} \
     ${FP8_BACKEND_ARGS[@]+"${FP8_BACKEND_ARGS[@]}"} \
-      ${FP8_BACKEND_ARGS[@]+"${FP8_BACKEND_ARGS[@]}"} \
       ${FP8_CE_ARGS[@]+"${FP8_CE_ARGS[@]}"} \
       ${SDPA_ARGS[@]+"${SDPA_ARGS[@]}"} \
       ${EXTRA_TRAIN_ARGS[@]+"${EXTRA_TRAIN_ARGS[@]}"} \
@@ -708,6 +707,7 @@ if [[ "$SKIP_KD" -eq 0 ]]; then
     ${FUSED_OPS_ARGS[@]+"${FUSED_OPS_ARGS[@]}"} \
     ${FP8_ARGS[@]+"${FP8_ARGS[@]}"} \
     ${FP8_BACKEND_ARGS[@]+"${FP8_BACKEND_ARGS[@]}"} \
+    ${FP8_CE_ARGS[@]+"${FP8_CE_ARGS[@]}"} \
     ${SDPA_ARGS[@]+"${SDPA_ARGS[@]}"} \
     ${DATA_ARGS[@]+"${DATA_ARGS[@]}"} \
     ${STAGE_BACKUP_ARGS[@]+"${STAGE_BACKUP_ARGS[@]}"}
@@ -767,7 +767,7 @@ if [[ "$SKIP_SFT" -eq 0 ]]; then
       ${FUSED_OPS_ARGS[@]+"${FUSED_OPS_ARGS[@]}"} \
       ${FP8_ARGS[@]+"${FP8_ARGS[@]}"} \
     ${FP8_BACKEND_ARGS[@]+"${FP8_BACKEND_ARGS[@]}"} \
-      ${FP8_BACKEND_ARGS[@]+"${FP8_BACKEND_ARGS[@]}"} \
+    ${FP8_CE_ARGS[@]+"${FP8_CE_ARGS[@]}"} \
       ${SDPA_ARGS[@]+"${SDPA_ARGS[@]}"} \
       ${STAGE_BACKUP_ARGS[@]+"${STAGE_BACKUP_ARGS[@]}"}
   else
@@ -802,7 +802,7 @@ if [[ "$SKIP_SFT" -eq 0 ]]; then
       ${FUSED_OPS_ARGS[@]+"${FUSED_OPS_ARGS[@]}"} \
       ${FP8_ARGS[@]+"${FP8_ARGS[@]}"} \
     ${FP8_BACKEND_ARGS[@]+"${FP8_BACKEND_ARGS[@]}"} \
-      ${FP8_BACKEND_ARGS[@]+"${FP8_BACKEND_ARGS[@]}"} \
+    ${FP8_CE_ARGS[@]+"${FP8_CE_ARGS[@]}"} \
       ${SDPA_ARGS[@]+"${SDPA_ARGS[@]}"} \
       ${STAGE_BACKUP_ARGS[@]+"${STAGE_BACKUP_ARGS[@]}"}
   fi
