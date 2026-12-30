@@ -24,6 +24,7 @@ import torch.nn as nn
 import chat
 from config import ModelConfig
 from prepare_sft_reasoning import is_slop_chat_text
+from reasoning_tasks import detect_repetition_loop
 from tokenizer_utils import load_qwen_tokenizer
 
 
@@ -357,6 +358,66 @@ def run_chat_smoke_eval(
     return summary
 
 
+# Categories whose prompts are GENERAL chat (no math formatting expected). A
+# <think> block or #### marker leaking into these responses is a format leak.
+GATE_GENERAL_CATEGORIES = frozenset({"casual", "multi_turn", "explanation", "instruction"})
+
+
+def evaluate_chat_gate(summary: dict[str, Any]) -> dict[str, Any]:
+    """Hard-gate evaluation of a chat-smoke summary (used by --gate).
+
+    Fails (passed=False) when ANY turn shows:
+      - an empty assistant response,
+      - slop text or a degenerate repetition loop,
+      - <think> / #### format leakage on a GENERAL chat prompt (non-math
+        category); math_logic prompts may legitimately emit think/####.
+
+    Returns a breakdown dict with per-check counts and the failing turn tags.
+    """
+    n_turns = 0
+    n_empty = 0
+    n_slop = 0
+    n_rep_loop = 0
+    n_format_leak = 0
+    failures: list[str] = []
+    for item in summary.get("results", []):
+        category = str(item.get("category", ""))
+        is_general = category in GATE_GENERAL_CATEGORIES
+        for t in item.get("turns", []):
+            n_turns += 1
+            reply = str(t.get("assistant", "") or "")
+            tag = f"{item.get('id')}[{category}]"
+            if not reply.strip() or bool(t.get("is_empty")):
+                n_empty += 1
+                failures.append(f"{tag}: empty response")
+                continue
+            if bool(t.get("is_slop")) or is_slop_chat_text(reply):
+                n_slop += 1
+                failures.append(f"{tag}: slop")
+            if detect_repetition_loop(reply):
+                n_rep_loop += 1
+                failures.append(f"{tag}: repetition loop")
+            if is_general and ("<think>" in reply.lower() or "####" in reply):
+                n_format_leak += 1
+                failures.append(f"{tag}: think/#### leakage on general chat prompt")
+    passed = (
+        n_turns > 0
+        and n_empty == 0
+        and n_slop == 0
+        and n_rep_loop == 0
+        and n_format_leak == 0
+    )
+    return {
+        "passed": bool(passed),
+        "n_turns": n_turns,
+        "n_empty": n_empty,
+        "n_slop": n_slop,
+        "n_rep_loop": n_rep_loop,
+        "n_format_leak": n_format_leak,
+        "failures": failures,
+    }
+
+
 def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
     p = argparse.ArgumentParser(description="Run qualitative chat smoke eval on a Kairo checkpoint.")
     p.add_argument("--checkpoint", "-c", type=str, required=True, help="Checkpoint .pt path")
@@ -391,6 +452,15 @@ def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
     p.add_argument("--max-new-tokens", type=int, default=192)
     p.add_argument("--out", type=str, default="", help="Optional output Markdown report path")
     p.add_argument("--out-json", type=str, default="", help="Optional output JSON report path")
+    p.add_argument(
+        "--gate",
+        action="store_true",
+        help=(
+            "Hard gate: exit 1 when any turn is empty, slop, a repetition loop, or "
+            "leaks <think>/#### onto a general (non-math) chat prompt. Prints a "
+            "pass/fail breakdown."
+        ),
+    )
     return p.parse_args(argv)
 
 
@@ -450,6 +520,23 @@ def main(argv: Optional[list[str]] = None) -> int:
             f"(prompts={summary['n_prompts']} turns={summary['n_turns']} "
             f"slop={summary['n_slop']} empty={summary['n_empty']} avg_tok={summary['avg_tokens']})"
         )
+    if args.gate:
+        gate = evaluate_chat_gate(summary)
+        summary["gate"] = gate
+        # Re-write the JSON report so the gate verdict is captured on disk.
+        if out_json is not None:
+            out_json.parent.mkdir(parents=True, exist_ok=True)
+            out_json.write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8")
+        status = "PASS" if gate["passed"] else "FAIL"
+        print(
+            f"[chat-smoke gate] {status}: turns={gate['n_turns']} "
+            f"empty={gate['n_empty']} slop={gate['n_slop']} "
+            f"rep_loop={gate['n_rep_loop']} format_leak={gate['n_format_leak']}",
+            flush=True,
+        )
+        for failure in gate["failures"]:
+            print(f"  FAIL: {failure}", flush=True)
+        return 0 if gate["passed"] else 1
     return 0
 
 

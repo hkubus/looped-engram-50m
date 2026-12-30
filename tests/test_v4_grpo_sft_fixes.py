@@ -553,6 +553,9 @@ def test_p1_10_messages_format_prompt_rows(tmp_path: Path):
                 {"role": "assistant", "content": "<think>\\n2+2=4\\n</think>\\n#### 4"},
             ],
             "source": "stage3a_replay",
+            # Strict eval_task contract: messages rows must declare an explicit
+            # supported eval_task; they are no longer defaulted to "gsm8k".
+            "eval_task": "gsm8k",
         },
         {
             # unsupported eval_task "mc" must be DROPPED at load (P1-5)
@@ -579,21 +582,38 @@ def test_p1_10_messages_format_prompt_rows(tmp_path: Path):
                 {"role": "assistant", "content": "see case20 and line100 for details\n#### 7"},
             ],
             "source": "prose_replay",
+            "eval_task": "gsm8k",
+        },
+        {
+            # Strict eval_task drop: a messages row with a valid target but NO
+            # explicit eval_task/task is dropped, never defaulted to "gsm8k".
+            "messages": [
+                {"role": "user", "content": "undeclared task row?"},
+                {"role": "assistant", "content": "#### 9"},
+            ],
+            "source": "no_task_replay",
         },
     ]
     jsonl.write_text("\n".join(json.dumps(r) for r in rows), encoding="utf-8")
     pool = train_grpo.VerifiablePromptPool(
         families=("arithmetic",), prompt_jsonl=str(jsonl), seed=3
     )
-    assert len(pool.jsonl_prompts) == 5  # mc row + no-target row dropped
+    # kept: stage3a_replay, bbh_track3, flat, zero, prose_replay (5).
+    # dropped: mc (unsupported), no-target, no_task_replay (no explicit eval_task).
+    assert len(pool.jsonl_prompts) == 5
     by_family = {p.family: p for p in pool.jsonl_prompts}
     replay = by_family["stage3a_replay"]
-    assert replay.prompt.startswith("What is 2+2?")  # default eval_task gsm8k formats it
+    assert replay.prompt.startswith("What is 2+2?")
     assert replay.target == "4"  # normalized from the assistant turn's #### 4
     track = next(p for p in pool.jsonl_prompts if p.eval_task == "bbh_track3")
     assert track.target == "(B)"
     assert track.options == {"A": "cat", "B": "run", "C": "dog"}
     assert all(p.eval_task != "mc" for p in pool.jsonl_prompts)
+    # Strict contract: every kept row carries an explicit supported eval_task, and
+    # the no-eval_task messages row was dropped rather than defaulted to gsm8k.
+    assert all(p.eval_task for p in pool.jsonl_prompts)
+    assert all(p.family != "no_task_replay" for p in pool.jsonl_prompts)
+    assert all("undeclared task row" not in p.prompt for p in pool.jsonl_prompts)
     flat = next(p for p in pool.jsonl_prompts if p.prompt.startswith("flat row still works?"))
     assert flat.target == "42"
     zero = next(p for p in pool.jsonl_prompts if p.prompt.startswith("zero target?"))

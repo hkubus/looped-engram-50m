@@ -414,6 +414,11 @@ class GenerationConfig:
     temperature: float = 0.7
     top_p: float = 0.9
     top_k: int = 50
+    # Library-neutral defaults: direct constructions keep exact greedy/parity
+    # semantics. Anti-repetition defaults are ON at every user-facing layer
+    # (CLI flags, ReplState, web do_POST all default to min_p=0.05,
+    # repetition_penalty=1.2, dry_multiplier=0.8, think_loop_breaker=True and
+    # pass them here explicitly).
     min_p: float = 0.0
     repetition_penalty: float = 1.1
     dry_multiplier: float = 0.0
@@ -641,6 +646,112 @@ def sample_next_token(
     return int(torch.multinomial(probs, num_samples=1).item())
 
 
+def sample_next_token_batch(
+    logits_batch: torch.Tensor,
+    *,
+    generated_ids_batch: Optional[list[list[int]]] = None,
+    temperature: float = 0.7,
+    top_p: float = 0.9,
+    top_k: int = 50,
+    min_p: float = 0.0,
+    repetition_penalty: float = 1.0,
+    dry_multiplier: float = 0.0,
+    dry_base: float = 1.75,
+    dry_allowed_length: int = 2,
+    dry_range: int = 256,
+    xtc_probability: float = 0.0,
+    xtc_threshold: float = 0.1,
+    in_think_batch: Optional[list[bool]] = None,
+    generator: Optional[torch.Generator] = None,
+) -> list[int]:
+    """Batched variant of `sample_next_token` with ONE device-to-host sync per call.
+
+    Applies the same per-row filters (DRY, repetition penalty, XTC, min-p, top-k,
+    top-p) on-device row by row, then samples the whole batch with a single
+    multinomial and a single `.tolist()`. For `temperature <= 0` the result is
+    exactly the per-row argmax (bit-identical to calling `sample_next_token` per
+    row); for `temperature > 0` the RNG stream differs from per-row calls
+    (statistically equivalent sampling, not bit-identical). Degenerate rows
+    (all -inf after filtering) fall back to the raw-logit argmax on-device,
+    matching `sample_next_token`'s per-row fallback.
+    """
+    if logits_batch.dim() == 1:
+        logits_batch = logits_batch.unsqueeze(0)
+    bsz = int(logits_batch.shape[0])
+    generated_ids_batch = generated_ids_batch or [[] for _ in range(bsz)]
+    in_think_batch = in_think_batch or [False] * bsz
+    if len(generated_ids_batch) != bsz or len(in_think_batch) != bsz:
+        raise ValueError("generated_ids_batch/in_think_batch must match logits_batch rows")
+
+    scores_rows: list[torch.Tensor] = []
+    for i in range(bsz):
+        scores = logits_batch[i].float().clone()
+        gen_ids = generated_ids_batch[i]
+        if dry_multiplier > 0.0 and gen_ids:
+            scores = apply_dry_penalty(
+                scores,
+                gen_ids,
+                multiplier=dry_multiplier,
+                base=dry_base,
+                allowed_length=dry_allowed_length,
+                range_limit=dry_range,
+            )
+        if repetition_penalty is not None and repetition_penalty != 1.0 and gen_ids:
+            seen = torch.tensor(sorted(set(gen_ids)), dtype=torch.long, device=scores.device)
+            seen = seen[(seen >= 0) & (seen < scores.shape[-1])]
+            if seen.numel() > 0:
+                vals = scores[seen]
+                scores[seen] = torch.where(
+                    vals > 0, vals / repetition_penalty, vals * repetition_penalty
+                )
+        scores_rows.append(scores)
+
+    if temperature is None or temperature <= 0.0:
+        # Exact per-row argmax parity with sample_next_token, one sync total.
+        stacked = torch.stack(scores_rows)
+        return [int(t) for t in stacked.argmax(dim=-1).tolist()]
+
+    scaled_rows: list[torch.Tensor] = []
+    for i in range(bsz):
+        scores = scores_rows[i] / float(temperature)
+        if xtc_probability > 0.0:
+            scores = apply_xtc_filter(
+                scores,
+                threshold=xtc_threshold,
+                probability=xtc_probability,
+                in_think=in_think_batch[i],
+            )
+        if min_p is not None and 0.0 < min_p < 1.0:
+            probs_mp = F.softmax(scores, dim=-1)
+            max_p = probs_mp.max()
+            cutoff = float(min_p) * max_p
+            scores = scores.masked_fill(probs_mp < cutoff, float("-inf"))
+        if top_k is not None and top_k > 0 and top_k < scores.shape[-1]:
+            kth_vals, _ = torch.topk(scores, int(top_k))
+            min_val = kth_vals[-1]
+            scores = scores.masked_fill(scores < min_val, float("-inf"))
+        if top_p is not None and 0.0 < top_p < 1.0:
+            sorted_scores, sorted_idx = torch.sort(scores, descending=True)
+            probs = F.softmax(sorted_scores, dim=-1)
+            cum_probs = torch.cumsum(probs, dim=-1)
+            # Keep at least the highest-probability token.
+            remove_mask = cum_probs > float(top_p)
+            remove_mask[1:] = remove_mask[:-1].clone()
+            remove_mask[0] = False
+            sorted_scores = sorted_scores.masked_fill(remove_mask, float("-inf"))
+            scores = torch.full_like(scores, float("-inf"))
+            scores.scatter_(0, sorted_idx, sorted_scores)
+        scaled_rows.append(scores)
+
+    probs_batch = F.softmax(torch.stack(scaled_rows), dim=-1)
+    bad = (~torch.isfinite(probs_batch).any(dim=-1)) | (probs_batch.sum(dim=-1) <= 0)
+    raw_argmax = logits_batch.float().argmax(dim=-1)
+    onehot = F.one_hot(raw_argmax, num_classes=probs_batch.shape[-1]).to(probs_batch.dtype)
+    probs_batch = torch.where(bad.unsqueeze(-1), onehot, probs_batch)
+    sampled = torch.multinomial(probs_batch, num_samples=1, generator=generator)
+    return [int(t) for t in sampled.squeeze(-1).tolist()]
+
+
 def _make_autocast_ctx(device: torch.device, dtype: torch.dtype):
     if device.type == "cuda" and dtype in (torch.bfloat16, torch.float16):
         return functools.partial(torch.amp.autocast, device_type="cuda", dtype=dtype)
@@ -730,6 +841,22 @@ class ThinkStreamParser:
 
 
 @torch.no_grad()
+def _supports_quad_projection(model) -> bool:
+    """True when model._project_logits_from_emb accepts a q_emb argument.
+
+    Quad-RBF models must project with the quad hidden state (the c_det * <q, w^2>
+    term); a quad model whose projection lacks q_emb cannot use the hidden path
+    (plain projection would drop the quad term) and stays on the logits branches.
+    """
+    proj = getattr(model, "_project_logits_from_emb", None)
+    if not callable(proj):
+        return False
+    try:
+        return "q_emb" in inspect.signature(proj).parameters
+    except (TypeError, ValueError):
+        return False
+
+
 def stream_generate(
     model: nn.Module,
     tokenizer,
@@ -768,11 +895,15 @@ def stream_generate(
 
     fwd_params = inspect.signature(model.forward).parameters
     supports_kv_cache = ("use_cache" in fwd_params) and ("past_key_values" in fwd_params)
+    # Quad-RBF models are included when their projection accepts q_emb:
+    # final_quad_hidden is then threaded into _project_logits_from_emb below.
+    quad_head = bool(getattr(model, "use_quad_rbf_head", False))
+    quad_proj_ok = _supports_quad_projection(model)
     supports_final_hidden = (
         ("return_logits" in fwd_params)
         and ("return_final_hidden" in fwd_params)
         and callable(getattr(model, "_project_logits_from_emb", None))
-        and not bool(getattr(model, "use_quad_rbf_head", False))
+        and ((not quad_head) or quad_proj_ok)
     )
     supports_loopcd = ("loopcd_mode" in fwd_params) and cfg.is_looped
     loopcd_kwargs: dict[str, Any] = {}
@@ -829,8 +960,12 @@ def stream_generate(
                     **loopcd_kwargs,
                 )
                 past_key_values = getattr(out, "past_key_values", past_key_values)
+                quad_last = getattr(out, "final_quad_hidden", None)
+                if quad_last is not None and not quad_proj_ok:
+                    quad_last = None
                 next_logits = model._project_logits_from_emb(
-                    out.final_hidden[:, -1:, :]
+                    out.final_hidden[:, -1:, :],
+                    quad_last[:, -1:, :] if quad_last is not None else None,
                 ).squeeze(0).squeeze(0)
                 early_hidden = getattr(out, "loopcd_early_hidden", None)
                 if early_hidden is not None:
@@ -862,8 +997,12 @@ def stream_generate(
                     return_final_hidden=True,
                     **loopcd_kwargs,
                 )
+                quad_last = getattr(out, "final_quad_hidden", None)
+                if quad_last is not None and not quad_proj_ok:
+                    quad_last = None
                 next_logits = model._project_logits_from_emb(
-                    out.final_hidden[:, -1:, :]
+                    out.final_hidden[:, -1:, :],
+                    quad_last[:, -1:, :] if quad_last is not None else None,
                 ).squeeze(0).squeeze(0)
                 early_hidden = getattr(out, "loopcd_early_hidden", None)
                 if early_hidden is not None:
@@ -962,9 +1101,13 @@ class ReplState:
     temperature: float = 0.7
     top_p: float = 0.9
     top_k: int = 50
-    min_p: float = 0.0
-    rep_penalty: float = 1.1
-    dry_multiplier: float = 0.0
+    # Anti-repetition defaults ON (sane chat decoding out of the box).
+    min_p: float = 0.05
+    rep_penalty: float = 1.2
+    dry_multiplier: float = 0.8
+    dry_base: float = 1.75
+    dry_allowed_length: int = 2
+    dry_range: int = 256
     xtc_probability: float = 0.0
     xtc_threshold: float = 0.1
     max_new_tokens: int = 512
@@ -975,7 +1118,10 @@ class ReplState:
     loopcd_early_loop: int = 1
     loopcd_alpha: float = 0.0
     loopcd_beta: float = 0.0
-    think_loop_breaker: bool = False
+    think_loop_breaker: bool = True
+    think_loop_window: int = 24
+    think_loop_threshold: float = 0.55
+    think_loop_streak: int = 3
 
 
 def handle_slash_command(line: str, state: ReplState) -> tuple[bool, str, bool]:
@@ -1120,6 +1266,9 @@ def run_repl(
             min_p=state.min_p,
             repetition_penalty=state.rep_penalty,
             dry_multiplier=state.dry_multiplier,
+            dry_base=state.dry_base,
+            dry_allowed_length=state.dry_allowed_length,
+            dry_range=state.dry_range,
             xtc_probability=state.xtc_probability,
             xtc_threshold=state.xtc_threshold,
             max_new_tokens=state.max_new_tokens,
@@ -1131,6 +1280,9 @@ def run_repl(
             loopcd_alpha=state.loopcd_alpha,
             loopcd_beta=state.loopcd_beta,
             think_loop_breaker=state.think_loop_breaker,
+            think_loop_window=state.think_loop_window,
+            think_loop_threshold=state.think_loop_threshold,
+            think_loop_streak=state.think_loop_streak,
         )
 
         cancel_event = threading.Event()
@@ -1572,7 +1724,18 @@ class ChatRequestHandler(BaseHTTPRequestHandler):
         temp = float(body.get("temperature", self.server.defaults.temperature))
         top_p = float(body.get("top_p", self.server.defaults.top_p))
         top_k = int(body.get("top_k", self.server.defaults.top_k))
+        min_p = float(body.get("min_p", self.server.defaults.min_p))
         rep_penalty = float(body.get("repetition_penalty", self.server.defaults.rep_penalty))
+        dry_multiplier = float(body.get("dry_multiplier", self.server.defaults.dry_multiplier))
+        dry_base = float(body.get("dry_base", self.server.defaults.dry_base))
+        dry_allowed_length = int(body.get("dry_allowed_length", self.server.defaults.dry_allowed_length))
+        dry_range = int(body.get("dry_range", self.server.defaults.dry_range))
+        xtc_probability = float(body.get("xtc_probability", self.server.defaults.xtc_probability))
+        xtc_threshold = float(body.get("xtc_threshold", self.server.defaults.xtc_threshold))
+        think_loop_breaker = bool(body.get("think_loop_breaker", self.server.defaults.think_loop_breaker))
+        think_loop_window = int(body.get("think_loop_window", self.server.defaults.think_loop_window))
+        think_loop_threshold = float(body.get("think_loop_threshold", self.server.defaults.think_loop_threshold))
+        think_loop_streak = int(body.get("think_loop_streak", self.server.defaults.think_loop_streak))
         max_new_tokens = int(body.get("max_new_tokens", self.server.defaults.max_new_tokens))
         req_loops = body.get("loops", self.server.defaults.loops)
         loops: Optional[int] = None
@@ -1593,7 +1756,14 @@ class ChatRequestHandler(BaseHTTPRequestHandler):
             temperature=max(0.0, temp),
             top_p=top_p,
             top_k=top_k,
+            min_p=min_p,
             repetition_penalty=rep_penalty,
+            dry_multiplier=dry_multiplier,
+            dry_base=dry_base,
+            dry_allowed_length=dry_allowed_length,
+            dry_range=dry_range,
+            xtc_probability=xtc_probability,
+            xtc_threshold=xtc_threshold,
             max_new_tokens=max(1, max_new_tokens),
             num_loops=loops,
             raw=raw_mode,
@@ -1602,6 +1772,10 @@ class ChatRequestHandler(BaseHTTPRequestHandler):
             loopcd_early_loop=int(body.get("loopcd_early_loop", self.server.defaults.loopcd_early_loop)),
             loopcd_alpha=float(body.get("loopcd_alpha", self.server.defaults.loopcd_alpha)),
             loopcd_beta=float(body.get("loopcd_beta", self.server.defaults.loopcd_beta)),
+            think_loop_breaker=think_loop_breaker,
+            think_loop_window=think_loop_window,
+            think_loop_threshold=think_loop_threshold,
+            think_loop_streak=think_loop_streak,
         )
 
         self.send_response(HTTPStatus.OK)
@@ -1713,12 +1887,24 @@ def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
     p.add_argument("--temp", "--temperature", dest="temperature", type=float, default=0.7)
     p.add_argument("--top-p", type=float, default=0.9)
     p.add_argument("--top-k", type=int, default=50)
-    p.add_argument("--min-p", type=float, default=0.0)
-    p.add_argument("--rep-penalty", "--repetition-penalty", dest="rep_penalty", type=float, default=1.1)
-    p.add_argument("--dry-multiplier", type=float, default=0.0)
+    p.add_argument("--min-p", type=float, default=0.05)
+    p.add_argument("--rep-penalty", "--repetition-penalty", dest="rep_penalty", type=float, default=1.2)
+    p.add_argument("--dry-multiplier", type=float, default=0.8)
+    p.add_argument("--dry-base", type=float, default=1.75)
+    p.add_argument("--dry-allowed-length", type=int, default=2)
+    p.add_argument("--dry-range", type=int, default=256)
     p.add_argument("--xtc-probability", type=float, default=0.0)
     p.add_argument("--xtc-threshold", type=float, default=0.1)
-    p.add_argument("--think-loop-breaker", action="store_true", help="Abort runaway <think> loops via ThinkLoopBreaker.")
+    p.add_argument(
+        "--think-loop-breaker",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Abort runaway <think> loops via ThinkLoopBreaker (default: on; "
+        "--no-think-loop-breaker disables).",
+    )
+    p.add_argument("--think-loop-window", type=int, default=24)
+    p.add_argument("--think-loop-threshold", type=float, default=0.55)
+    p.add_argument("--think-loop-streak", type=int, default=3)
     p.add_argument("--max-new-tokens", type=int, default=512)
     p.add_argument(
         "--loopcd-mode",
@@ -1787,6 +1973,9 @@ def main(argv: Optional[list[str]] = None) -> int:
         min_p=args.min_p,
         rep_penalty=args.rep_penalty,
         dry_multiplier=args.dry_multiplier,
+        dry_base=args.dry_base,
+        dry_allowed_length=args.dry_allowed_length,
+        dry_range=args.dry_range,
         xtc_probability=args.xtc_probability,
         xtc_threshold=args.xtc_threshold,
         max_new_tokens=args.max_new_tokens,
@@ -1798,6 +1987,9 @@ def main(argv: Optional[list[str]] = None) -> int:
         loopcd_alpha=args.loopcd_alpha,
         loopcd_beta=args.loopcd_beta,
         think_loop_breaker=args.think_loop_breaker,
+        think_loop_window=args.think_loop_window,
+        think_loop_threshold=args.think_loop_threshold,
+        think_loop_streak=args.think_loop_streak,
     )
 
     if args.web:
