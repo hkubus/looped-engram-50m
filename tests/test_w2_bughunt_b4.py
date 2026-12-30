@@ -1,0 +1,1043 @@
+"""Branch 4 (fix/w2-bugs-train-jax) CPU regression tests for the w2 bughunt-24 fixes.
+
+Covers, per fix id from /root/memory/bots/researcher/kairo-w2-bughunt-24-2026-12-30.md:
+  P0-5/6/7  bench_g4_turbo Row B dual-CE call + Row E plain-FP8/MXFP8 probes
+  P1-1      --fp8-dw-mode choices + fp8->fp8_sr alias in all 4 trainers
+  P1-2      EMA applied() refreshes FP8 caches after copy_to AND restore
+  P1-7      train_sft keep_grads / set_to_none guard at both zero_grad sites
+  P1-8      train_grpo found_inf gating of projection/refresh/sync/opt_step
+  P1-9      train_kd min_exit_r clamp to current R + nonzero-weight guard mirror
+  P1-18/19  zstd magic sniffing (tmp downloads) + single-pass streaming extract
+  P1-20/21  eot restore before structural check; auto-resume ValueError quarantine
+  P1-22/23  async backup/writer stop sentinel + payload release; curl config escaping
+  P1-24     bench _aux indexed by global micro
+  P1-25     run_g4.sh FP8_CE_ARGS in KD/SFT + dedupe + curl max-time
+  P1-27/28  train_tpu nested cleanup finally; rng rollback + sync-path skip
+  P2-6/43/44/45/46/47/48/49/50/51/52  owned P2s (bench wiring, MFU window,
+            warmup shapes, cache restore, tmp-shard cache races, url join,
+            HLO dtype check, xla cache atomicity, rollback projection)
+
+CPU-only: no CUDA, no Triton kernels, no TPU. Source-level assertions are used
+where the fixed code path needs a GPU/TPU to execute; behavioral tests run
+everywhere else.
+"""
+
+from __future__ import annotations
+
+import gc
+import json
+import os
+import subprocess
+import sys
+import tarfile
+import tempfile
+import threading
+import time
+import weakref
+from pathlib import Path
+
+import numpy as np
+import pytest
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
+
+
+def _src(name: str) -> str:
+    return (REPO_ROOT / name).read_text(encoding="utf-8")
+
+
+class _Payload(dict):
+    """dict subclass that is weakref-able and picklable (module level)."""
+
+
+# ---------------------------------------------------------------------------
+# P1-1: --fp8-dw-mode choices + alias in all 4 trainers
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("modname", ["train", "train_sft", "train_kd", "train_grpo"])
+def test_p1_1_fp8_dw_mode_choices_all_trainers(modname: str) -> None:
+    import importlib
+
+    mod = importlib.import_module(modname)
+    for mode in ("bf16", "fp8_sr", "fp8_rne", "fp8"):
+        args = mod.parse_args(["--fp8-dw-mode", mode])
+        assert args.fp8_dw_mode == mode, (modname, mode)
+    with pytest.raises(SystemExit) as exc:
+        mod.parse_args(["--fp8-dw-mode", "bogus"])
+    assert exc.value.code == 2
+
+
+def test_p1_1_alias_resolves_to_valid_modes() -> None:
+    import train
+    from fp8_utils import VALID_FP8_DW_MODES
+
+    assert train.resolve_fp8_dw_mode("fp8") == "fp8_sr"
+    for mode in ("bf16", "fp8_sr", "fp8_rne", "fp8"):
+        assert train.resolve_fp8_dw_mode(mode) in VALID_FP8_DW_MODES
+    for modname in ("train", "train_sft", "train_kd", "train_grpo"):
+        src = _src(f"{modname}.py")
+        assert 'choices=["bf16", "fp8_sr", "fp8_rne", "fp8"]' in src, modname
+        assert "dw_mode=resolve_fp8_dw_mode(" in src, modname
+
+
+# ---------------------------------------------------------------------------
+# P1-2: EMA applied() refreshes FP8 caches after copy_to AND restore
+# ---------------------------------------------------------------------------
+
+
+def test_p1_2_ema_applied_refreshes_fp8_after_copy_and_restore(monkeypatch) -> None:
+    import torch
+    import train
+
+    calls: list[str] = []
+    monkeypatch.setattr(train, "refresh_fp8_weights", lambda m: calls.append("refresh") or 0)
+
+    lin = torch.nn.Linear(4, 4)
+    ema = train.EmaShadow(lin, 0.9)
+    with torch.no_grad():
+        for p in lin.parameters():
+            p.add_(1.0)
+    ema.update(lin)
+    before = [p.detach().clone() for p in lin.parameters()]
+
+    with ema.applied(lin):
+        # inside the window the shadow (pre-add weights) is live
+        for p, b in zip(lin.parameters(), before):
+            assert not torch.equal(p.detach(), b)
+    # after the window the original weights are restored
+    for p, b in zip(lin.parameters(), before):
+        assert torch.equal(p.detach(), b)
+    assert calls == ["refresh", "refresh"], calls
+
+
+def test_p1_2_ema_applied_source_order() -> None:
+    src = _src("train.py")
+    idx = src.index("def applied(self, model")
+    body = src[idx : idx + 900]
+    assert body.index("refresh_fp8_weights(model)") < body.index("try:")
+    assert body.rindex("refresh_fp8_weights(model)") > body.index("self.restore(model, backup)")
+
+
+# ---------------------------------------------------------------------------
+# P1-7: train_sft keep_grads guard at both zero_grad sites
+# ---------------------------------------------------------------------------
+
+
+def test_p1_7_sft_keep_grads_guard() -> None:
+    src = _src("train_sft.py")
+    assert "sft_keep_grads = bool(use_inductor_cudagraphs and args.grad_accum > 1)" in src
+    assert src.count("optimizer.zero_grad(set_to_none=not sft_keep_grads)") == 2
+    assert "optimizer.zero_grad(set_to_none=True)" not in src
+
+
+# ---------------------------------------------------------------------------
+# P1-8: train_grpo found_inf gating
+# ---------------------------------------------------------------------------
+
+
+def test_p1_8_grpo_found_inf_gating_source() -> None:
+    src = _src("train_grpo.py")
+    assert "real_steps_t = torch.zeros((), dtype=torch.float32, device=device)" in src
+    assert "any_real_step = bool(real_steps_t.item())" in src
+    # device-side accumulation of real steps in the found_inf branch
+    assert "1.0 - step_nonfinite.detach().reshape(()).to(torch.float32)" in src
+    # skip-flag projection for the fully-skipped case
+    assert "raw_model.project_quad_c_det_(skip=step_nonfinite)" in src
+    # opt_step only advances inside the any_real_step branch
+    block_idx = src.index("if step_did_opt:")
+    block = src[block_idx : block_idx + 2200]
+    assert block.index("if any_real_step:") < block.index("opt_step += 1")
+    assert block.index("if any_real_step:") < block.index("refresh_fp8_weights(model)")
+    assert block.index("if any_real_step:") < block.index("rollout_decode_runner.sync_weights()")
+
+
+# ---------------------------------------------------------------------------
+# P1-9: train_kd min_exit_r clamp
+# ---------------------------------------------------------------------------
+
+
+def test_p1_9_kd_min_exit_r_clamp_source() -> None:
+    src = _src("train_kd.py")
+    assert "eff_min_exit_r = min(_kd_r_min_sup, max(0, cur_r - 1))" in src
+    # host-side mirror of the model's nonzero-weight guard
+    assert "while m < eff_min_exit_r and float(ew_cur[m]) == 0.0:" in src
+    assert 'min_exit_kw["min_exit_r"] = eff_min_exit_r' in src
+    # the old unconditional pass is gone
+    assert 'min_exit_kw["min_exit_r"] = _kd_r_min_sup' not in src
+
+
+def test_p1_9_clamp_arithmetic_r1_never_crashes() -> None:
+    """Mirror of the fixed clamp: R=1 -> eff 0 (no kwarg); cur_r<=r_min_sup with
+    positive weights -> guard mirror drives eff to 0."""
+
+    def eff_min_exit_r(kd_r_min_sup: int, cur_r: int, weights: list[float]) -> int:
+        eff = min(kd_r_min_sup, max(0, cur_r - 1))
+        if eff > 0:
+            m = 0
+            while m < eff and float(weights[m]) == 0.0:
+                m += 1
+            eff = m
+        return eff
+
+    assert eff_min_exit_r(1, 1, [1.0]) == 0  # R=1: never passes min_exit_r>=R
+    assert eff_min_exit_r(3, 2, [1 / 3, 2 / 3]) == 0  # positive weights -> no skip
+    assert eff_min_exit_r(2, 4, [0.0, 0.0, 0.3, 0.7]) == 2  # dead exits still skipped
+    assert eff_min_exit_r(2, 4, [0.0, 0.5, 0.2, 0.3]) == 1  # stops at first live exit
+
+
+# ---------------------------------------------------------------------------
+# P0-5: bench Row B dual-CE call (behavioral on CPU + source)
+# ---------------------------------------------------------------------------
+
+
+def test_p0_5_row_b_dual_ce_matches_two_singles_on_cpu() -> None:
+    """The fixed Row B call pattern: dual(x1, x2, w, targets) -> (l1, l2),
+    (l1 + l2).backward() must equal two single-exit calls, grads included."""
+    import torch
+    from triton_ce import triton_dual_linear_cross_entropy, triton_linear_cross_entropy
+
+    torch.manual_seed(0)
+    x1 = torch.randn(8, 16, dtype=torch.bfloat16, requires_grad=True)
+    x2 = torch.randn(8, 16, dtype=torch.bfloat16, requires_grad=True)
+    w = (torch.randn(32, 16, dtype=torch.bfloat16) * 0.02).requires_grad_(True)
+    targets = torch.randint(0, 32, (8,))
+
+    loss1, loss2 = triton_dual_linear_cross_entropy(x1, x2, w, targets)
+    assert isinstance(loss1, torch.Tensor) and isinstance(loss2, torch.Tensor)
+    (loss1 + loss2).backward()
+    dual_grads = (x1.grad.clone(), x2.grad.clone(), w.grad.clone())
+    assert all(g is not None for g in dual_grads)
+
+    x1b = x1.detach().clone().requires_grad_(True)
+    x2b = x2.detach().clone().requires_grad_(True)
+    wb = w.detach().clone().requires_grad_(True)
+    single = triton_linear_cross_entropy(x1b, wb, targets) + triton_linear_cross_entropy(x2b, wb, targets)
+    single.backward()
+    assert torch.allclose(loss1.detach() + loss2.detach(), single.detach(), atol=1e-2)
+    assert torch.allclose(dual_grads[0], x1b.grad, atol=1e-2)
+    assert torch.allclose(dual_grads[2], wb.grad, atol=1e-2)
+
+
+def test_p0_5_row_b_source() -> None:
+    src = _src("bench_g4_turbo.py")
+    assert "loss1, loss2 = triton_dual_linear_cross_entropy(x1, x2, w, targets)" in src
+    assert "(loss1 + loss2).backward()" in src
+    assert "triton_dual_linear_cross_entropy(x, w, t1, t2)" not in src
+    assert (
+        "triton_linear_cross_entropy(x1, w, targets) + triton_linear_cross_entropy(x2, w, targets)"
+        in src
+    )
+
+
+# ---------------------------------------------------------------------------
+# P0-6: Row E plain FP8 passes bq.t()
+# ---------------------------------------------------------------------------
+
+
+def test_p0_6_row_e_plain_fp8_orientation_source() -> None:
+    src = _src("bench_g4_turbo.py")
+    assert "torch._scaled_mm(aq, bq.t(), scale_a=ascale, scale_b=bscale.t()" in src
+    assert "torch._scaled_mm(aq, bq, scale_a" not in src
+
+
+def test_p0_6_scaled_mm_orientation_contract_matches_fp8_utils() -> None:
+    """fp8_utils._scaled_mm_or_fallback passes b_row_q.t() ([K,N] col-major) as
+    mat2; the bench must do the same for its [N,K] row-major bq."""
+    fu = _src("fp8_utils.py")
+    assert "b_col_q = b_row_q.t()" in fu
+    bench = _src("bench_g4_turbo.py")
+    assert "bq, bscale = quant_rowwise(b.t().contiguous())" in bench
+    assert "torch._scaled_mm(aq, bq.t()" in bench
+
+
+# ---------------------------------------------------------------------------
+# P0-7: Row E MXFP8 kernel strides / scale tiles / cdiv grid / masks
+# ---------------------------------------------------------------------------
+
+
+def test_p0_7_mxfp8_kernel_source() -> None:
+    src = _src("bench_g4_turbo.py")
+    # B loaded [N,K] row-major via transposed indexing (n stride, k stride)
+    assert "B_ptr + offs_n[None, :] * stride_bn + offs_k[:, None] * stride_bk" in src
+    # scale tiles are [BLOCK_M, BLOCK_K//32] / [BLOCK_N, BLOCK_K//32]
+    assert "offs_ks = (k // 32) + tl.arange(0, BLOCK_K // 32)" in src
+    assert "A_scale_ptr + offs_m[:, None] * stride_asm + offs_ks[None, :] * stride_ask" in src
+    assert "B_scale_ptr + offs_n[:, None] * stride_bsn + offs_ks[None, :] * stride_bsk" in src
+    # cdiv grid + masks (no floor division, no unmasked loads/stores)
+    assert "grid = (triton.cdiv(M, 64), triton.cdiv(N, 64))" in src
+    assert "grid = (M // 64, N // 64)" not in src
+    assert "mask=m_mask[:, None] & k_mask[None, :]" in src
+    assert "tl.store(c_ptrs, acc.to(tl.bfloat16), mask=m_mask[:, None] & n_mask[None, :])" in src
+    # dot_scaled consumes the scale tiles with acc chaining like the reference
+    assert 'acc = tl.dot_scaled(a, a_scale, "e4m3", b, b_scale, "e4m3", acc=acc)' in src
+    # launch passes the scale strides
+    assert "aq.stride(0), aq.stride(1), ascale.stride(0), ascale.stride(1)," in src
+    assert "bq.stride(0), bq.stride(1), bscale.stride(0), bscale.stride(1)," in src
+
+
+def test_p0_7_bench_kernel_matches_reference_indexing() -> None:
+    """The bench B/scale load expressions must match fp8_utils' reference kernel."""
+    fu = _src("fp8_utils.py")
+    bench = _src("bench_g4_turbo.py")
+    for expr in (
+        "B_ptr + offs_n[None, :] * stride_bn + offs_k[:, None] * stride_bk",
+        "BS_ptr + offs_n[:, None] * stride_bsn + offs_ks[None, :] * stride_bsk",
+        "AS_ptr + offs_m[:, None] * stride_asm + offs_ks[None, :] * stride_ask",
+    ):
+        assert expr in fu, f"reference missing: {expr}"
+        assert expr.replace("BS_ptr", "B_scale_ptr").replace("AS_ptr", "A_scale_ptr") in bench
+
+
+# ---------------------------------------------------------------------------
+# P1-24 + P2-6/45/46: bench aux schedule, backend wiring, dropout, cache limit
+# ---------------------------------------------------------------------------
+
+
+def test_p1_24_aux_uses_global_micro() -> None:
+    src = _src("bench_g4_turbo.py")
+    assert "def _aux(global_micro: int) -> int:" in src
+    assert src.count("_aux(i * grad_accum + _m)") >= 3
+    assert "aux_exit=_aux(i)" not in src
+    assert "get_split_events(x, aux_last)" in src
+    # schedule math unchanged: every 4th global micro picks an aux exit
+    assert "global_micro % 4 == 0" in src
+    assert "r_min_sup + ((global_micro // 4) % n_aux_choices)" in src
+
+
+def test_p1_24_aux_schedule_shape_ga4() -> None:
+    """With ga=4 the fixed schedule gives step0=[0,-1,-1,-1], step1=[1,-1,-1,-1]
+    (r_min_sup=0, n_aux_choices>1) -- the train.py reference pattern."""
+
+    def aux(gm: int, r_min_sup: int = 0, n_aux: int = 3) -> int:
+        if n_aux > 0 and gm % 4 == 0:
+            return r_min_sup + ((gm // 4) % n_aux)
+        return -1
+
+    ga = 4
+    step0 = [aux(0 * ga + m) for m in range(ga)]
+    step1 = [aux(1 * ga + m) for m in range(ga)]
+    assert step0 == [0, -1, -1, -1]
+    assert step1 == [1, -1, -1, -1]
+
+
+def test_p2_6_fp8_backend_wired() -> None:
+    src = _src("bench_g4_turbo.py")
+    assert "fp8_be = fp8_be or args.fp8_backend" in src
+    assert 'p.add_argument("--fp8-backend"' in src
+    # E rows keep their explicit backends
+    assert '"E_fp8_native_bs32"' in src and '"native"' in src
+    assert '"E_fp8_mxfp8_bs32"' in src and '"mxfp8"' in src
+
+
+def test_p2_45_cg_rows_zero_engram_dropout() -> None:
+    src = _src("bench_g4_turbo.py")
+    assert "if use_cudagraphs and getattr(model, \"engram_table\", None) is not None:" in src
+    assert "model.engram_table.dropout.p = 0.0" in src
+
+
+def test_p2_46_cache_size_limit_restored_in_finally() -> None:
+    src = _src("bench_g4_turbo.py")
+    idx = src.index("def _run_e2e_config")
+    body = src[idx:]
+    fin = body.index("finally:")
+    tail = body[fin : fin + 900]
+    assert "prev_cache_limit" in body[:fin]
+    assert "torch._dynamo.config.cache_size_limit = prev_cache_limit" in tail
+    assert "coordinate_descent_tuning = prev_cdt" in tail
+
+
+# ---------------------------------------------------------------------------
+# P1-18/19: zstd magic sniffing + streaming single-pass extract
+# ---------------------------------------------------------------------------
+
+
+def _make_zstd_tar(tmp: Path, step: int = 42) -> bytes:
+    import zstandard
+
+    src = tmp / "src"
+    src.mkdir(exist_ok=True)
+    (src / "meta.json").write_text(json.dumps({"step": step}), encoding="utf-8")
+    (src / "params.bin").write_bytes(b"\x00" * 16)
+    plain = tmp / "plain.tar"
+    with tarfile.open(plain, "w") as tf:
+        for f in sorted(src.iterdir()):
+            tf.add(f, arcname=f.name)
+    return zstandard.ZstdCompressor().compress(plain.read_bytes())
+
+
+def test_p1_18_zstd_tmp_download_verifies(tmp_path: Path) -> None:
+    from jax_pretrain import checkpoint as ckpt
+
+    zdata = _make_zstd_tar(tmp_path)
+    zst = tmp_path / "ckpt_latest_jax.tar.zst"
+    zst.write_bytes(zdata)
+    ckpt._verify_tar_checkpoint(zst)
+
+    # P1-18: identical bytes at an in-flight .tmp name must verify cleanly
+    tmpname = tmp_path / "ckpt_latest_jax.tar.zst.123.deadbeef.tmp"
+    tmpname.write_bytes(zdata)
+    ckpt._verify_tar_checkpoint(tmpname)
+    assert ckpt._read_checkpoint_step(zst) == 42
+    assert ckpt._read_checkpoint_step(tmpname) == 42
+
+    bad = tmp_path / "ckpt_bad.tar.zst.9.x.tmp"
+    bad.write_bytes(b"notazstdstream")
+    with pytest.raises(ValueError):
+        ckpt._verify_tar_checkpoint(bad)
+
+
+def test_p1_18_magic_sniff_helpers(tmp_path: Path) -> None:
+    from jax_pretrain import checkpoint as ckpt
+
+    zdata = _make_zstd_tar(tmp_path)
+    zst = tmp_path / "x.tar.zst"
+    zst.write_bytes(zdata)
+    assert ckpt._sniff_zstd_magic(zst) is True
+    assert ckpt._is_zstd_tar(zst) is True
+    plain = tmp_path / "x.tar"
+    plain.write_bytes(b"\x00" * 32)
+    assert ckpt._sniff_zstd_magic(plain) is False
+    assert ckpt._is_zstd_tar(plain) is False
+    assert ckpt._sniff_zstd_magic(tmp_path / "missing") is False
+
+
+def test_p1_19_single_pass_streaming_extract(tmp_path: Path) -> None:
+    from jax_pretrain import checkpoint as ckpt
+
+    zdata = _make_zstd_tar(tmp_path, step=7)
+    zst = tmp_path / "ckpt.tar.zst"
+    zst.write_bytes(zdata)
+    dst = tmp_path / "out"
+    dst.mkdir()
+    with ckpt._open_tar_reader(zst) as tf:
+        ckpt._extract_tar_single_pass(tf, dst)
+    assert json.loads((dst / "meta.json").read_text())["step"] == 7
+    assert (dst / "params.bin").read_bytes() == b"\x00" * 16
+
+
+def test_p1_19_single_pass_rejects_unsafe_paths(tmp_path: Path) -> None:
+    from jax_pretrain import checkpoint as ckpt
+
+    evil = tmp_path / "evil.tar"
+    with tarfile.open(evil, "w") as tf:
+        data = b"x"
+        info = tarfile.TarInfo("../escape.txt")
+        info.size = len(data)
+        import io
+
+        tf.addfile(info, io.BytesIO(data))
+    dst = tmp_path / "out2"
+    dst.mkdir()
+    with ckpt._open_tar_reader(evil) as tf:
+        with pytest.raises(ValueError):
+            ckpt._extract_tar_single_pass(tf, dst)
+    assert not (tmp_path / "escape.txt").exists()
+
+
+def test_p1_19_extract_tar_fallback_uses_single_pass() -> None:
+    src = _src("jax_pretrain/checkpoint.py")
+    idx = src.index("def _extract_tar(")
+    body = src[idx : idx + 700]
+    assert "_extract_tar_single_pass(tf, dst_dir)" in body
+    assert "getmembers()" not in body
+
+
+# ---------------------------------------------------------------------------
+# P1-20/21: eot restore order + auto-resume ValueError quarantine
+# ---------------------------------------------------------------------------
+
+
+def test_p1_20_eot_restore_before_structural_check() -> None:
+    src = _src("jax_pretrain/train_tpu.py")
+    assert src.index("P1-20") < src.index("mismatches = _structural_config_mismatches")
+    # exactly one restore site now (moved up, not duplicated)
+    assert src.count("restored eot_token_ids=") == 1
+
+
+def test_p1_20_eot_override_applies() -> None:
+    from config import get_preset_config
+    from jax_pretrain.train_tpu import _apply_eot_token_override, _parse_eot_token_spec
+
+    assert _parse_eot_token_spec("248046") == (248046,)
+    assert _parse_eot_token_spec("248044, 248046") == (248044, 248046)
+    cfg = get_preset_config("looped_engram_50m_v4")
+    ids = _apply_eot_token_override(cfg, "248046")
+    assert ids == (248046,)
+    assert cfg.eot_token_id == 248046
+    assert tuple(cfg.eot_token_ids) == (248046,)
+
+
+def test_p1_21_quarantine_unreadable_checkpoints(tmp_path: Path) -> None:
+    from jax_pretrain import checkpoint as ckpt
+
+    src = tmp_path / "src"
+    src.mkdir()
+    (src / "meta.json").write_text(json.dumps({"step": 7}), encoding="utf-8")
+    good = tmp_path / "ckpt_latest_jax.tar"
+    with tarfile.open(good, "w") as tf:
+        tf.add(src / "meta.json", arcname="meta.json")
+    bad = tmp_path / "ckpt_step_999.tar"
+    bad.write_bytes(b"truncated-garbage")
+    (tmp_path / "xla_cache.tar").write_bytes(b"not-a-checkpoint")
+    (tmp_path / "ckpt_step_1000.tar.tmp").write_bytes(b"partial")
+
+    q = ckpt.quarantine_unreadable_checkpoints(tmp_path)
+    assert [p.name for p in q] == ["ckpt_step_999.tar.quarantine"]
+    assert good.exists()
+    assert (tmp_path / "xla_cache.tar").exists()
+    assert (tmp_path / "ckpt_step_1000.tar.tmp").exists()
+    # second run is a no-op (already quarantined)
+    assert ckpt.quarantine_unreadable_checkpoints(tmp_path) == []
+
+
+def test_p1_21_auto_resume_catches_value_error_source() -> None:
+    src = _src("jax_pretrain/train_tpu.py")
+    idx = src.index("ckpt_path = ckpt.download_checkpoint(")
+    body = src[idx : idx + 1600]
+    assert "except FileNotFoundError:" in body
+    assert "except ValueError as err:" in body
+    assert "quarantine_unreadable_checkpoints(out_dir)" in body
+    assert body.index("except ValueError as err:") < body.index("ckpt_path = None", body.index("except ValueError"))
+
+
+# ---------------------------------------------------------------------------
+# P1-22: async backup manager / checkpoint writer stop + payload release
+# ---------------------------------------------------------------------------
+
+
+def test_p1_22_backup_manager_join_stops_thread_and_releases(tmp_path: Path) -> None:
+    import train
+
+    mgr = train._AsyncBackupManager()
+    ckpt_file = tmp_path / "ckpt.pt"
+    ckpt_file.write_bytes(b"weights")
+    backup_dir = tmp_path / "backup"
+    mgr.submit(ckpt_file, backup_dir=str(backup_dir))
+    mgr.join()
+    assert (backup_dir / "ckpt.pt").read_bytes() == b"weights"
+    assert mgr._thread is None or not mgr._thread.is_alive()
+    # submit after close() restarts cleanly (sentinel cleared)
+    ckpt2 = tmp_path / "ckpt2.pt"
+    ckpt2.write_bytes(b"w2")
+    mgr.submit(ckpt2, backup_dir=str(backup_dir))
+    mgr.join()
+    assert (backup_dir / "ckpt2.pt").read_bytes() == b"w2"
+    assert mgr._thread is None or not mgr._thread.is_alive()
+
+
+def test_p1_22_writer_join_stops_thread_and_releases_payload(tmp_path: Path) -> None:
+    import torch
+    import train
+
+    writer = train._AsyncCheckpointWriter()
+    payload = _Payload({"step": 1, "tensor": torch.zeros(1024)})
+    ref = weakref.ref(payload)
+    tensor_ref = weakref.ref(payload["tensor"])
+    path = tmp_path / "ckpt.pt"
+    writer.submit(payload, path)
+    writer.join()
+    assert path.exists()
+    assert writer._thread is None or not writer._thread.is_alive()
+    del payload
+    gc.collect()
+    assert ref() is None, "writer thread frame still retains the payload"
+    assert tensor_ref() is None, "writer thread frame still retains the payload tensor"
+
+
+def test_p1_22_close_idempotent_and_restartable(tmp_path: Path) -> None:
+    import train
+
+    writer = train._AsyncCheckpointWriter()
+    writer.close()  # no thread yet: must not raise
+    writer.close()
+    path = tmp_path / "a.pt"
+    writer.submit({"x": 1}, path)
+    writer.join()
+    assert path.exists()
+    writer.close()
+    assert writer._thread is None
+
+
+def test_p1_22_source_sentinel_and_dels() -> None:
+    src = _src("train.py")
+    assert src.count("if self._pending is None and self._stop:") == 2
+    assert "del item, path, backup_dir, backup_url" in src
+    assert "del item, payload, path, hardlinks, rotate_keep, rotate_dir, backup_dir, backup_url" in src
+    assert src.count("self._stop = False  # P1-22: restarting after close() clears the sentinel") == 2
+
+
+# ---------------------------------------------------------------------------
+# P1-23: curl --config - header escaping / validation
+# ---------------------------------------------------------------------------
+
+
+def test_p1_23_curl_config_quote_escapes() -> None:
+    import train
+
+    assert train._curl_config_quote('a"b') == 'a\\"b'
+    assert train._curl_config_quote("a\\b") == "a\\\\b"
+    assert train._curl_config_quote('a"b\\c') == 'a\\"b\\\\c'
+    with pytest.raises(ValueError):
+        train._curl_config_quote("a\nb")
+    with pytest.raises(ValueError):
+        train._curl_config_quote("a\rb")
+
+
+def test_p1_23_backup_checkpoint_escapes_header_in_stdin(monkeypatch, tmp_path: Path) -> None:
+    import train
+
+    monkeypatch.setenv("CP_HKUB_HEADER", 'X-Test: a"b\\c')
+    monkeypatch.delenv("CP_HKUB_USER", raising=False)
+    monkeypatch.delenv("CP_HKUB_TOKEN", raising=False)
+    monkeypatch.delenv("CP_HKUB_TOKEN_FILE", raising=False)
+
+    captured: dict = {}
+
+    def fake_run(cmd, **kwargs):
+        captured["cmd"] = cmd
+        captured["input"] = kwargs.get("input")
+        return subprocess.CompletedProcess(cmd, 0, "", "")
+
+    monkeypatch.setattr(train.subprocess, "run", fake_run)
+    f = tmp_path / "ckpt.pt"
+    f.write_bytes(b"w")
+    train.backup_checkpoint(f, backup_url="http://127.0.0.1:9/upload")
+    assert captured["input"] is not None
+    assert 'header = "X-Test: a\\"b\\\\c"' in captured["input"]
+    assert "--config" in captured["cmd"]
+    assert captured["cmd"][-1].startswith("http://127.0.0.1:9/upload")
+
+
+def test_p1_23_newline_header_injection_rejected(monkeypatch, tmp_path: Path) -> None:
+    import train
+
+    monkeypatch.setenv("CP_HKUB_HEADER", "X-Test: a\nX-Evil: b")
+    monkeypatch.delenv("CP_HKUB_USER", raising=False)
+    monkeypatch.delenv("CP_HKUB_TOKEN", raising=False)
+    monkeypatch.delenv("CP_HKUB_TOKEN_FILE", raising=False)
+    headers = train._cp_hkub_auth_headers()
+    assert headers == {}, headers
+
+    captured: dict = {}
+
+    def fake_run(cmd, **kwargs):
+        captured["cmd"] = cmd
+        captured["input"] = kwargs.get("input")
+        return subprocess.CompletedProcess(cmd, 0, "", "")
+
+    monkeypatch.setattr(train.subprocess, "run", fake_run)
+    f = tmp_path / "ckpt.pt"
+    f.write_bytes(b"w")
+    train.backup_checkpoint(f, backup_url="http://127.0.0.1:9/upload")
+    assert "--config" not in captured["cmd"]
+    assert captured["input"] is None
+
+
+def test_p1_23_curl_end_to_end_local_server(tmp_path: Path) -> None:
+    """Escaped header survives a real curl --config - round trip (P1-23 repro)."""
+    import http.server
+    import threading
+
+    import train
+
+    received: list[str] = []
+
+    class Handler(http.server.BaseHTTPRequestHandler):
+        def do_PUT(self):
+            received.append(self.headers.get("X-Test", ""))
+            self.send_response(200)
+            self.end_headers()
+
+        def log_message(self, *a):
+            pass
+
+    server = http.server.HTTPServer(("127.0.0.1", 0), Handler)
+    port = server.server_address[1]
+    t = threading.Thread(target=server.serve_forever, daemon=True)
+    t.start()
+    try:
+        os.environ["CP_HKUB_HEADER"] = 'X-Test: a"b'
+        os.environ.pop("CP_HKUB_USER", None)
+        os.environ.pop("CP_HKUB_TOKEN", None)
+        os.environ.pop("CP_HKUB_TOKEN_FILE", None)
+        f = tmp_path / "ckpt.pt"
+        f.write_bytes(b"payload")
+        train.backup_checkpoint(f, backup_url=f"http://127.0.0.1:{port}/u")
+    finally:
+        server.shutdown()
+        os.environ.pop("CP_HKUB_HEADER", None)
+    assert received == ['a"b'], received
+
+
+# ---------------------------------------------------------------------------
+# P1-25: run_g4.sh flags
+# ---------------------------------------------------------------------------
+
+
+def test_p1_25_run_g4_fp8_ce_args_in_kd_and_sft() -> None:
+    src = _src("run_g4.sh")
+    lines = src.splitlines()
+    backend_idx = [i for i, l in enumerate(lines) if "FP8_BACKEND_ARGS[@]" in l]
+    ce_idx = [i for i, l in enumerate(lines) if "FP8_CE_ARGS[@]" in l]
+    # 5 train invocations (ablation, pretrain, KD, SFT-as-KD, SFT): each has
+    # exactly one backend line and one CE line, CE immediately after backend.
+    assert len(backend_idx) == 5, backend_idx
+    assert len(ce_idx) == 5, ce_idx
+    for b, c in zip(backend_idx, ce_idx):
+        assert c == b + 1, (b, c)
+    # no adjacent duplicate backend lines anywhere
+    for a, b in zip(backend_idx, backend_idx[1:]):
+        assert b > a + 1
+
+
+def test_p1_25_curl_max_time_raised() -> None:
+    src = _src("run_g4.sh")
+    assert "--max-time 1800" in src
+    assert "--max-time 600" not in src
+
+
+def test_p1_25_bash_n_clean() -> None:
+    out = subprocess.run(["bash", "-n", "run_g4.sh"], cwd=REPO_ROOT, capture_output=True, text=True)
+    assert out.returncode == 0, out.stderr
+
+
+# ---------------------------------------------------------------------------
+# P1-27/28: train_tpu cleanup nesting + rng rollback / skip policy
+# ---------------------------------------------------------------------------
+
+
+def test_p1_27_nested_cleanup_finally_source() -> None:
+    src = _src("jax_pretrain/train_tpu.py")
+    assert "P1-27" in src
+    cleanup = src.rindex("_join_saves()")
+    fin = src.index("finally:", cleanup)
+    uploader = src.index("if uploader is not None:", cleanup)
+    metrics = src.index("if metrics_file is not None:", cleanup)
+    loader = src.index("if loader is not None:", cleanup)
+    # the inner finally (guard) sits between the join and the uploader drain,
+    # so uploader/metrics/loader cleanup runs even when _join_saves raises
+    assert cleanup < fin < uploader < metrics < loader
+    assert "try:\n            if save_writer is not None:" in src
+
+
+def test_p1_28_rng_rollback_in_both_step_impls_source() -> None:
+    src = _src("jax_pretrain/train_tpu.py")
+    assert src.count('metrics["finite"], lambda _: next_key, lambda _: rng_key') == 2
+    assert src.count("out_key = jax.lax.cond(") == 2
+    assert "next_key, subkey = jax.random.split(rng_key)" in src
+    assert "(grads, next_key), (losses, final_losses) = jax.lax.scan" in src
+
+
+def test_p1_28_sync_path_skips_like_async_source() -> None:
+    src = _src("jax_pretrain/train_tpu.py")
+    assert "P1-28: SKIP (not retry)" in src
+    idx = src.index("P1-28: SKIP (not retry)")
+    block = src[idx : idx + 1000]
+    assert "trained_data_state = mb_data_state" in block
+    assert "step = next_step" in block
+    assert "tokens_seen += tokens_per_step" in block
+    assert "continue" in block
+
+
+def test_p1_28_rng_rollback_semantics_on_cpu() -> None:
+    """Behavioral mirror of the in-step cond: non-finite -> old key returned."""
+    import jax
+    import jax.numpy as jnp
+
+    def step(rng_key, finite):
+        next_key, subkey = jax.random.split(rng_key)
+        out_key = jax.lax.cond(finite, lambda _: next_key, lambda _: rng_key, operand=None)
+        return out_key, subkey
+
+    k = jax.random.PRNGKey(0)
+    k_finite, _ = step(k, True)
+    k_skip, _ = step(k, False)
+    assert not jnp.array_equal(k_finite, k)
+    assert jnp.array_equal(k_skip, k), "non-finite step must roll the key back"
+
+
+# ---------------------------------------------------------------------------
+# P2-43/44: MFU window division + num_loops estimator + warmup shapes
+# ---------------------------------------------------------------------------
+
+
+def test_p2_43_estimator_num_loops_override() -> None:
+    from config import get_preset_config
+    from train import _estimate_looped_flops_per_token
+
+    cfg = get_preset_config("looped_engram_50m")
+    f_default = _estimate_looped_flops_per_token(cfg, 128, "full")
+    f_r4 = _estimate_looped_flops_per_token(cfg, 128, "full", num_loops=4)
+    f_r2 = _estimate_looped_flops_per_token(cfg, 128, "full", num_loops=2)
+    assert f_default == f_r4
+    assert f_r2 < f_r4, "fewer loops must score fewer FLOPs"
+    # non-looped variants ignore the override
+    plain = get_preset_config("plain_50m")
+    assert _estimate_looped_flops_per_token(plain, 128, "full") == _estimate_looped_flops_per_token(
+        plain, 128, "full", num_loops=2
+    )
+
+
+def test_p2_43_mfu_window_division_source() -> None:
+    src = _src("train.py")
+    assert "flops_window = flops_per_tok * float(tokens_since_log)" in src
+    assert "achieved_tflops = flops_window / dt / 1e12" in src
+    assert "num_loops=cur_num_loops" in src
+    assert "flops_step = (" not in src
+
+
+def test_p2_44_warmup_actual_shapes_and_aux_exits_source() -> None:
+    src = _src("train.py")
+    assert "w_bs = min(b_bs, 2)" not in src
+    assert "x_w = torch.randint(0, cfg.vocab_size, (b_bs, b_seq), device=device)" in src
+    assert "aux_exits_w = [-1]" in src
+    assert "aux_exits_w += [r_min_sup_w + j for j in range(max(0, n_aux_w))]" in src
+    assert "aux_exit=aux_w" in src
+
+
+# ---------------------------------------------------------------------------
+# P2-47/48: _TmpShardCache races and lifecycle (behavioral)
+# ---------------------------------------------------------------------------
+
+
+def _write_u32(dst: Path) -> None:
+    dst.write_bytes(np.arange(64, dtype=np.uint32).tobytes())
+
+
+def test_p2_47_open_memmap_survives_eviction_pressure(tmp_path: Path) -> None:
+    from jax_pretrain.data import _TmpShardCache
+
+    cache = _TmpShardCache(tmp_path, max_shards=1)
+    stop = False
+
+    def evictor() -> None:
+        i = 0
+        while not stop:
+            cache.get(f"evict_{i}", _write_u32)
+            i += 1
+
+    t = threading.Thread(target=evictor, daemon=True)
+    t.start()
+    try:
+        for _ in range(200):
+            mm = cache.open_memmap("target", _write_u32)
+            assert len(mm) == 64
+            assert int(mm[63]) == 63
+            mm._mmap.close()
+    finally:
+        stop = True
+        t.join(timeout=10)
+    assert not t.is_alive()
+
+
+def test_p2_47_open_memmap_basic(tmp_path: Path) -> None:
+    from jax_pretrain.data import _TmpShardCache
+
+    cache = _TmpShardCache(tmp_path, max_shards=2)
+    mm = cache.open_memmap("a", _write_u32)
+    assert len(mm) == 64 and int(mm[0]) == 0 and int(mm[63]) == 63
+    mm._mmap.close()
+
+
+def test_p2_48_clear_and_close_leave_active_set(tmp_path: Path) -> None:
+    from jax_pretrain.data import _ACTIVE_CACHE_FILES, _TmpShardCache
+
+    cache = _TmpShardCache(tmp_path, max_shards=2)
+    f = cache.get("x", _write_u32)
+    assert f.resolve() in _ACTIVE_CACHE_FILES
+    cache.clear()
+    assert f.resolve() not in _ACTIVE_CACHE_FILES
+    assert not f.exists()
+    f2 = cache.get("y", _write_u32)
+    assert f2.resolve() in _ACTIVE_CACHE_FILES
+    cache.close()
+    assert f2.resolve() not in _ACTIVE_CACHE_FILES
+    assert not f2.exists()
+
+
+def test_p2_48_pid_scoped_sweep(tmp_path: Path) -> None:
+    import os
+
+    from jax_pretrain.data import _TmpShardCache, _cache_file_owner_pid, _pid_alive
+
+    assert _cache_file_owner_pid("jxcache_12345_abc123_deadbeef_shard.bin") == 12345
+    assert _cache_file_owner_pid("jxcache_12345_abc.bin.999.x.tmp") == 12345
+    assert _cache_file_owner_pid("other.bin") is None
+    assert _pid_alive(os.getpid()) is True
+    assert _pid_alive(99999999) is False
+
+    live = tmp_path / f"jxcache_{os.getpid()}_zzzzzz_0123456789abcdef_shard.bin"
+    live.write_bytes(b"\x00" * 16)
+    dead = tmp_path / "jxcache_99999999_zzzzzz_0123456789abcdef_shard.bin"
+    dead.write_bytes(b"\x00" * 16)
+    raw = tmp_path / "train_000.bin"
+    raw.write_bytes(b"\x01" * 16)
+    _ = _TmpShardCache(tmp_path, max_shards=2)
+    assert live.exists(), "live-pid file must survive the sweep"
+    assert not dead.exists(), "dead-pid file must be swept"
+    assert raw.exists(), "non-prefixed shard must never be swept"
+
+
+def test_p2_48_baseexception_wakes_single_flight_waiters(tmp_path: Path) -> None:
+    from jax_pretrain.data import _TmpShardCache
+
+    class Boom:
+        def __call__(self, dst: Path) -> None:
+            raise KeyboardInterrupt("boom")
+
+    cache = _TmpShardCache(tmp_path, max_shards=2)
+    errs: list[str] = []
+
+    def waiter() -> None:
+        try:
+            cache.get("k", Boom())
+        except BaseException as e:  # noqa: BLE001
+            errs.append(type(e).__name__)
+
+    wt = threading.Thread(target=waiter)
+    wt.start()
+    time.sleep(0.05)
+    with pytest.raises(KeyboardInterrupt):
+        cache.get("k", Boom())
+    wt.join(timeout=10)
+    assert not wt.is_alive(), "waiter hung after BaseException in producer"
+    assert errs == ["KeyboardInterrupt"]
+
+
+def test_p2_48_sibling_cache_same_process_preserved(tmp_path: Path) -> None:
+    from jax_pretrain.data import _TmpShardCache
+
+    c1 = _TmpShardCache(tmp_path, max_shards=2)
+    f1 = c1.get("shard_a", _write_u32)
+    _c2 = _TmpShardCache(tmp_path, max_shards=2)
+    assert f1.is_file(), "sibling cache in same process must not delete active files"
+
+
+# ---------------------------------------------------------------------------
+# P2-49/50/51/52: url join, HLO dtype check, xla cache atomicity, rollback
+# ---------------------------------------------------------------------------
+
+
+def test_p2_49_join_url_path_preserves_query() -> None:
+    from jax_pretrain import checkpoint as ckpt
+
+    assert (
+        ckpt._join_url_path("https://h/put?token=abc", "ckpt_latest_jax.tar")
+        == "https://h/put/ckpt_latest_jax.tar?token=abc"
+    )
+    assert ckpt._join_url_path("https://h/base/", "a b.tar") == "https://h/base/a%20b.tar"
+    assert ckpt._join_url_path("https://h", "x.tar") == "https://h/x.tar"
+    # the old query-mangling join pattern is gone from both files
+    for name in ("jax_pretrain/train_tpu.py", "jax_pretrain/checkpoint.py"):
+        src = _src(name)
+        assert 'backup_url.rstrip("/")' not in src, name
+        assert 'args.backup_url.rstrip' not in src, name
+        assert 'f"{base}/{name}"' not in src, name
+
+
+def test_p2_50_hlo_dot_dtype_check() -> None:
+    from jax_pretrain.train_tpu import _hlo_dot_keeps_dtype
+
+    native = (
+        "module {\n"
+        "  func.func public @main(%arg0: tensor<4x4xf8e4m3fn>) -> tensor<4x4xf8e4m3fn> {\n"
+        "    %0 = stablehlo.dot_general %arg0, %arg0, contracting_dims = [1] x [0] : "
+        "(tensor<4x4xf8e4m3fn>, tensor<4x4xf8e4m3fn>) -> tensor<4x4xf8e4m3fn>\n"
+        "    return %0 : tensor<4x4xf8e4m3fn>\n  }\n}"
+    )
+    upcast = (
+        "module {\n"
+        "  func.func public @main(%arg0: tensor<4x4xf8e4m3fn>) -> tensor<4x4xbf16> {\n"
+        "    %0 = stablehlo.convert %arg0 : (tensor<4x4xf8e4m3fn>) -> tensor<4x4xbf16>\n"
+        "    %1 = stablehlo.dot_general %0, %0, contracting_dims = [1] x [0] : "
+        "(tensor<4x4xbf16>, tensor<4x4xbf16>) -> tensor<4x4xbf16>\n"
+        "    return %1 : tensor<4x4xbf16>\n  }\n}"
+    )
+    assert _hlo_dot_keeps_dtype(native, "f8e4m3fn") is True
+    assert _hlo_dot_keeps_dtype(upcast, "f8e4m3fn") is False, "upcast must not false-positive"
+    assert _hlo_dot_keeps_dtype(upcast, "bf16") is True
+    assert _hlo_dot_keeps_dtype("no dot here f8e4m3fn", "f8e4m3fn") is False
+    # old substring test would have passed the upcast case:
+    assert "f8e4m3fn" in upcast.lower()
+
+
+def test_p2_50_microbench_uses_dot_operand_check_source() -> None:
+    src = _src("jax_pretrain/train_tpu.py")
+    assert '"hlo_keeps_dtype": _hlo_dot_keeps_dtype(hlo_text, _LOW_PRECISION_HLO_TOKENS[name])' in src
+    assert '"hlo_keeps_dtype": _LOW_PRECISION_HLO_TOKENS[name] in hlo_text' not in src
+
+
+def test_p2_51_extract_tar_into_dir_atomic(tmp_path: Path) -> None:
+    from jax_pretrain import checkpoint as ckpt
+    from jax_pretrain.train_tpu import _extract_tar_into_dir_atomic
+
+    src = tmp_path / "src"
+    src.mkdir()
+    (src / "new.txt").write_text("new")
+    tar_path = tmp_path / "cache.tar"
+    with tarfile.open(tar_path, "w") as tf:
+        tf.add(src / "new.txt", arcname="new.txt")
+
+    cache_dir = tmp_path / "cache"
+    cache_dir.mkdir()
+    (cache_dir / "stale.txt").write_text("stale")
+    _extract_tar_into_dir_atomic(tar_path, cache_dir)
+    assert (cache_dir / "new.txt").read_text() == "new"
+    assert not (cache_dir / "stale.txt").exists(), "old cache must be replaced"
+    assert not list(tmp_path.glob("cache.staging.*"))
+    assert not list(tmp_path.glob("cache.old.*"))
+
+    # failed extraction leaves the previous cache intact
+    bad = tmp_path / "bad.tar"
+    bad.write_bytes(b"not a tar")
+    with pytest.raises(Exception):
+        _extract_tar_into_dir_atomic(bad, cache_dir)
+    assert (cache_dir / "new.txt").read_text() == "new"
+
+
+def test_p2_51_persist_mirror_atomic_source() -> None:
+    src = _src("jax_pretrain/train_tpu.py")
+    idx = src.index("def _persist_xla_cache")
+    body = src[idx : idx + 2200]
+    assert "tmp_dst = dst.with_name(" in body
+    assert "os.replace(tmp_dst, dst)" in body
+    assert "shutil.copy2(tar_path, dst)" not in body
+
+
+def test_p2_52_rollback_projection_only_on_commit_source() -> None:
+    src = _src("jax_pretrain/train_tpu.py")
+    idx = src.index("def _apply(grads, params, opt_state, loss, final_loss):")
+    body = src[idx : idx + 2200]
+    commit = body.index("def _commit(_):")
+    rollback = body.index("def _rollback(_):")
+    assert body.index("project_quad_c_det(new_p)", commit) < rollback
+    assert "new_params = project_quad_c_det(new_params)" not in body
+    assert "return project_quad_c_det(new_p), new_opt_state" in body
+
+
+def test_p2_52_rollback_preserves_out_of_range_raw_on_cpu() -> None:
+    """Behavioral mirror: lax.cond(commit->project, rollback->identity) keeps a
+    legacy out-of-range raw value untouched on a non-finite step."""
+    import jax
+    import jax.numpy as jnp
+    from jax_pretrain.model import QUAD_C_DET_PROJ_MAX, project_quad_c_det
+
+    params = {"quad_c_det": jnp.array(3.9, dtype=jnp.float32), "w": jnp.array([1.0])}
+
+    def apply(finite):
+        def _commit(_):
+            return project_quad_c_det(params), None
+
+        def _rollback(_):
+            return params, None
+
+        new_params, _ = jax.lax.cond(finite, _commit, _rollback, operand=None)
+        return new_params
+
+    rolled_back = apply(False)
+    assert float(rolled_back["quad_c_det"]) == pytest.approx(3.9)
+    committed = apply(True)
+    assert float(committed["quad_c_det"]) == pytest.approx(QUAD_C_DET_PROJ_MAX)
