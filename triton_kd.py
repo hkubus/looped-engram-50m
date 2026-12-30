@@ -203,7 +203,109 @@ def _choose_vec_gather_tile(k: int, d_pad: int) -> Tuple[int, int, int]:
     return block_n, block_k, num_warps
 
 
-_KL_MODE_TO_ID = {"forward": 0, "skew": 1, "reverse": 2, "jsd": 3}
+_KL_MODE_TO_ID = {"forward": 0, "skew": 1, "reverse": 2, "jsd": 3, "topk_forward": 4}
+_VALID_KL_MODES = ("forward", "skew", "reverse", "jsd", "topk_forward")
+
+
+def _validate_kd_mode_and_zloss(kl_mode: str, z_loss_weight: float = 0.0) -> None:
+    """Validate `kl_mode` and enforce `z_loss_weight == 0` for `kl_mode='topk_forward'`."""
+    if kl_mode not in _VALID_KL_MODES:
+        raise ValueError(
+            f"Unknown kl_mode {kl_mode!r}. Expected one of {_VALID_KL_MODES}."
+        )
+    if kl_mode == "topk_forward" and float(z_loss_weight) != 0.0:
+        raise ValueError(
+            f"kl_mode='topk_forward' strictly requires z_loss_weight == 0.0 "
+            f"(got z_loss_weight={z_loss_weight}): z-loss and its quad colsum "
+            f"require full-vocab softmax."
+        )
+
+
+def can_skip_dense_kd(
+    *,
+    kl_mode: str,
+    tail_bucket: bool,
+    temperature: float,
+    teacher_logZ: Optional[torch.Tensor],
+    has_targets: bool,
+    alpha: float,
+    z_loss_weight: float = 0.0,
+) -> bool:
+    """Exact dense-skip predicate (`[K2]`): True iff full-vocab fwd/dx/dw can be skipped.
+
+    When True, `a_kl == 0` identically, CE is inactive (`not has_targets or alpha == 1.0`),
+    and `z_loss_weight == 0.0`, so neither `lse_t` nor dense softmax gradients are needed;
+    only sparse top-K gather/scatter runs (with zero-initialized output buffers).
+    """
+    _validate_kd_mode_and_zloss(kl_mode, z_loss_weight)
+    need_ce = bool(has_targets) and (float(alpha) < 1.0)
+    has_zloss = float(z_loss_weight) != 0.0
+    if need_ce or has_zloss:
+        return False
+    if kl_mode == "topk_forward":
+        return True
+    use_tail = bool(tail_bucket) and (float(temperature) == 1.0 or teacher_logZ is not None)
+    return (kl_mode in ("reverse", "jsd")) and (not use_tail)
+
+
+_KD_TMA_ALLOCATOR_SET = False
+
+
+def has_tma_descriptors_kd(device: Optional[torch.device] = None) -> bool:
+    """True when Triton exposes `tl.make_tensor_descriptor` and target CUDA arch >= sm_90."""
+    if not (HAS_TRITON and hasattr(tl, "make_tensor_descriptor")):
+        return False
+    if not torch.cuda.is_available():
+        return False
+    if device is not None:
+        if not isinstance(device, torch.device) or device.type != "cuda":
+            return False
+        try:
+            return tuple(torch.cuda.get_device_capability(device)) >= (9, 0)
+        except Exception:
+            return False
+    try:
+        return tuple(torch.cuda.get_device_capability()) >= (9, 0)
+    except Exception:
+        return False
+
+
+def _ensure_triton_tma_allocator_kd() -> bool:
+    """Install a lightweight CUDA scratch allocator for Triton 3.x TMA descriptors."""
+    global _KD_TMA_ALLOCATOR_SET
+    if not HAS_TRITON or not hasattr(triton, "set_allocator"):
+        return False
+    if not _KD_TMA_ALLOCATOR_SET:
+        def _alloc_fn(size: int, alignment: int, stream: int):
+            return torch.empty(size, device="cuda", dtype=torch.int8)
+
+        triton.set_allocator(_alloc_fn)
+        _KD_TMA_ALLOCATOR_SET = True
+    return True
+
+
+def _can_use_tma_kd(
+    device: torch.device,
+    tensor: torch.Tensor,
+    d: int,
+    d_pad: int,
+    elem_bytes: int,
+) -> bool:
+    """[K4] True when hardware TMA descriptor loads are safe and supported for `tensor`."""
+    if os.environ.get("TRITON_KD_DISABLE_TMA", "0") == "1":
+        return False
+    if not has_tma_descriptors_kd(device):
+        return False
+    if d != d_pad or d_pad < 16 or ((d * elem_bytes) % 16) != 0:
+        return False
+    if tensor.ndim < 2 or tensor.stride(-1) != 1:
+        return False
+    if ((tensor.stride(-2) * elem_bytes) % 16) != 0:
+        return False
+    if not isinstance(tensor, torch._subclasses.FakeTensor):
+        if (int(tensor.data_ptr()) % 16) != 0:
+            return False
+    return _ensure_triton_tma_allocator_kd()
 
 
 def compute_topk_kd_stats(
@@ -250,9 +352,9 @@ def compute_topk_kd_stats(
     Returns:
         (kl_per_tok, a_kl, b_kl) with shapes `(N,)`, `(N,)`, `(N, K)` in fp32.
     """
-    if kl_mode not in ("forward", "skew", "reverse", "jsd"):
+    if kl_mode not in _VALID_KL_MODES:
         raise ValueError(
-            f"Unknown kl_mode {kl_mode!r}. Expected 'forward', 'skew', 'reverse', or 'jsd'."
+            f"Unknown kl_mode {kl_mode!r}. Expected one of {_VALID_KL_MODES}."
         )
     if not (0.0 <= skew_alpha < 1.0):
         raise ValueError(f"skew_alpha must be in [0, 1), got {skew_alpha}")
@@ -261,6 +363,20 @@ def compute_topk_kd_stats(
     t2 = float(temperature) * float(temperature)
 
     tl_f = topk_logits.float()
+    if kl_mode == "topk_forward":
+        # Top-K-only renormalized forward KL: completely independent of full-vocab lse_t!
+        # L = T^2 * sum_k p_Tk * (log p_Tk - log q_Sk), a_kl = 0, b_kl = q_Sk - p_Tk.
+        t_logp_ren = F.log_softmax(tl_f * inv_t, dim=-1)
+        p_t_ren = t_logp_ren.exp()
+        s_logp_ren = F.log_softmax(s_topk_logits.float() * inv_t, dim=-1)
+        q_s_ren = s_logp_ren.exp()
+        zero_k = torch.zeros_like(p_t_ren)
+        kl_per_tok = torch.where(
+            p_t_ren > 0.0, p_t_ren * (t_logp_ren - s_logp_ren), zero_k
+        ).sum(dim=-1) * t2
+        a_kl = torch.zeros((s_topk_logits.shape[0],), dtype=torch.float32, device=s_topk_logits.device)
+        b_kl = q_s_ren - p_t_ren
+        return kl_per_tok, a_kl, b_kl
     s_topk_logp = s_topk_logits.float() * inv_t - lse_t.float().unsqueeze(-1)
     s_topk_probs = s_topk_logp.exp()
 
@@ -544,7 +660,7 @@ if HAS_TRITON:
 
     @triton.autotune(
         configs=_KD_FWD_DX_CONFIGS,
-        key=["V", "D_PAD", "USE_IEEE", "IS_TEMP_ONE", "NEED_CE", "HAS_BIAS", "HAS_QUAD", "HAS_ZLOSS"],
+        key=["V", "D_PAD", "USE_TMA", "USE_IEEE", "IS_TEMP_ONE", "NEED_CE", "HAS_BIAS", "HAS_QUAD", "HAS_ZLOSS"],
         prune_configs_by={"early_config_prune": _prune_kd_fwd_dx},
     )
     @triton.jit
@@ -581,6 +697,7 @@ if HAS_TRITON:
         HAS_BIAS: tl.constexpr,
         HAS_QUAD: tl.constexpr,
         HAS_ZLOSS: tl.constexpr,
+        USE_TMA: tl.constexpr = False,
     ):
         LOG2E: tl.constexpr = 1.4426950408889634
         LN2: tl.constexpr = 0.6931471805599453
@@ -641,9 +758,13 @@ if HAS_TRITON:
         )
         w_step = BLOCK_V * stride_wv
         inv_t_log2e = inv_t * LOG2E
+        if USE_TMA:
+            w_desc = tl.make_tensor_descriptor(W_ptr, [V, D], [stride_wv, 1], [BLOCK_V, D_PAD])
 
         for v_start in range(0, V, BLOCK_V):
-            if EVEN_V and EVEN_D:
+            if USE_TMA:
+                w_tile = w_desc.load([v_start, 0])
+            elif EVEN_V and EVEN_D:
                 w_tile = tl.load(w_ptrs, eviction_policy="evict_last")
             elif EVEN_V:
                 w_tile = tl.load(
@@ -991,7 +1112,7 @@ if HAS_TRITON:
 
     @triton.autotune(
         configs=_KD_FWD_DX_CONFIGS,
-        key=["V", "D_PAD", "USE_IEEE", "PROB_SCALE", "IS_TEMP_ONE", "NEED_CE", "HAS_BIAS", "HAS_QUAD", "HAS_ZLOSS", "NEEDS_DQ"],
+        key=["V", "D_PAD", "USE_TMA", "USE_IEEE", "PROB_SCALE", "IS_TEMP_ONE", "NEED_CE", "HAS_BIAS", "HAS_QUAD", "HAS_ZLOSS", "NEEDS_DQ"],
         prune_configs_by={"early_config_prune": _prune_kd_fwd_dx},
     )
     @triton.jit
@@ -1036,6 +1157,7 @@ if HAS_TRITON:
         HAS_QUAD: tl.constexpr,
         HAS_ZLOSS: tl.constexpr,
         NEEDS_DQ: tl.constexpr,
+        USE_TMA: tl.constexpr = False,
     ):
         LOG2E: tl.constexpr = 1.4426950408889634
 
@@ -1103,9 +1225,13 @@ if HAS_TRITON:
         )
         w_step = BLOCK_V * stride_wv
         inv_t_log2e = inv_t * LOG2E
+        if USE_TMA:
+            w_desc = tl.make_tensor_descriptor(W_ptr, [V, D], [stride_wv, 1], [BLOCK_V, D_PAD])
 
         for v_start in range(0, V, BLOCK_V):
-            if EVEN_V and EVEN_D:
+            if USE_TMA:
+                w_tile = w_desc.load([v_start, 0])
+            elif EVEN_V and EVEN_D:
                 w_tile = tl.load(w_ptrs, eviction_policy="evict_last")
             elif EVEN_V:
                 w_tile = tl.load(
@@ -1231,7 +1357,7 @@ if HAS_TRITON:
 
     @triton.autotune(
         configs=_KD_DW_CONFIGS,
-        key=["V", "D_PAD", "USE_IEEE", "PROB_SCALE", "IS_TEMP_ONE", "NEED_CE", "HAS_BIAS", "HAS_QUAD", "HAS_ZLOSS", "NEEDS_DW", "NEEDS_DB", "FUSE_DW2"],
+        key=["V", "D_PAD", "USE_TMA", "USE_IEEE", "PROB_SCALE", "IS_TEMP_ONE", "NEED_CE", "HAS_BIAS", "HAS_QUAD", "HAS_ZLOSS", "NEEDS_DW", "NEEDS_DB", "FUSE_DW2"],
         prune_configs_by={"early_config_prune": _prune_kd_dw},
     )
     @triton.jit
@@ -1277,6 +1403,7 @@ if HAS_TRITON:
         NEEDS_DW: tl.constexpr,
         NEEDS_DB: tl.constexpr,
         FUSE_DW2: tl.constexpr,
+        USE_TMA: tl.constexpr = False,
     ):
         LOG2E: tl.constexpr = 1.4426950408889634
 
@@ -1335,10 +1462,39 @@ if HAS_TRITON:
             q_step = BLOCK_N * stride_qn
         x_step = BLOCK_N * stride_xn
         inv_t_log2e = inv_t * LOG2E
+        if USE_TMA:
+            x_desc = tl.make_tensor_descriptor(X_ptr, [N, D], [stride_xn, 1], [BLOCK_N, D_PAD])
+            if HAS_QUAD:
+                q_desc = tl.make_tensor_descriptor(Q_ptr, [N, D], [stride_qn, 1], [BLOCK_N, D_PAD])
 
         for n_start in range(0, N, BLOCK_N):
             n_offs = n_start + n_init
-            if EVEN_N and EVEN_D:
+            if USE_TMA:
+                if EVEN_N:
+                    lse2_t = tl.load(LSE2_T_ptr + n_offs, eviction_policy="evict_last")
+                    rel_a_kl = tl.load(REL_A_KL_ptr + n_offs, eviction_policy="evict_last")
+                    if (NEED_CE or HAS_ZLOSS) and not IS_TEMP_ONE:
+                        rel_a_1 = tl.load(REL_A_1_ptr + n_offs, eviction_policy="evict_last")
+                        lse2_1 = tl.load(LSE2_1_ptr + n_offs, eviction_policy="evict_last")
+                else:
+                    n_mask = n_offs < N
+                    lse2_t = tl.load(
+                        LSE2_T_ptr + n_offs, mask=n_mask, other=float("inf"), eviction_policy="evict_last"
+                    )
+                    rel_a_kl = tl.load(
+                        REL_A_KL_ptr + n_offs, mask=n_mask, other=0.0, eviction_policy="evict_last"
+                    )
+                    if (NEED_CE or HAS_ZLOSS) and not IS_TEMP_ONE:
+                        rel_a_1 = tl.load(
+                            REL_A_1_ptr + n_offs, mask=n_mask, other=0.0, eviction_policy="evict_last"
+                        )
+                        lse2_1 = tl.load(
+                            LSE2_1_ptr + n_offs, mask=n_mask, other=float("inf"), eviction_policy="evict_last"
+                        )
+                x_tile = x_desc.load([n_start, 0])
+                if HAS_QUAD:
+                    q_tile = q_desc.load([n_start, 0])
+            elif EVEN_N and EVEN_D:
                 lse2_t = tl.load(LSE2_T_ptr + n_offs, eviction_policy="evict_last")
                 rel_a_kl = tl.load(REL_A_KL_ptr + n_offs, eviction_policy="evict_last")
                 if (NEED_CE or HAS_ZLOSS) and not IS_TEMP_ONE:
@@ -1733,7 +1889,7 @@ if HAS_TRITON:
 
     @triton.autotune(
         configs=_KD_FWD_DX_CONFIGS,
-        key=["V", "D_PAD", "E_EXITS", "USE_IEEE", "IS_TEMP_ONE", "NEED_CE", "HAS_BIAS", "HAS_QUAD", "HAS_ZLOSS"],
+        key=["V", "D_PAD", "E_EXITS", "USE_TMA", "USE_IEEE", "IS_TEMP_ONE", "NEED_CE", "HAS_BIAS", "HAS_QUAD", "HAS_ZLOSS"],
         prune_configs_by={"early_config_prune": _prune_kd_fwd_dx},
     )
     @triton.jit
@@ -1775,6 +1931,7 @@ if HAS_TRITON:
         HAS_BIAS: tl.constexpr,
         HAS_QUAD: tl.constexpr,
         HAS_ZLOSS: tl.constexpr,
+        USE_TMA: tl.constexpr = False,
     ):
         LOG2E: tl.constexpr = 1.4426950408889634
         LN2: tl.constexpr = 0.6931471805599453
@@ -1829,9 +1986,13 @@ if HAS_TRITON:
         )
         w_step = BLOCK_V * stride_wv
         inv_t_log2e = inv_t * LOG2E
+        if USE_TMA:
+            w_desc = tl.make_tensor_descriptor(W_ptr, [V, D], [stride_wv, 1], [BLOCK_V, D_PAD])
 
         for v_start in range(0, V, BLOCK_V):
-            if EVEN_V and EVEN_D:
+            if USE_TMA:
+                w_tile = w_desc.load([v_start, 0])
+            elif EVEN_V and EVEN_D:
                 w_tile = tl.load(w_ptrs, eviction_policy="evict_last")
             elif EVEN_V:
                 w_tile = tl.load(w_ptrs, mask=d_mask[None, :], other=0.0, eviction_policy="evict_last")
@@ -1873,28 +2034,25 @@ if HAS_TRITON:
                 logits = tl.where(v_mask[None, :], logits, float("-inf"))
 
             if IS_TEMP_ONE:
-                logits_2 = logits * LOG2E
-                m_blk = tl.max(logits_2, axis=1)
+                m_blk = tl.max(logits, axis=1) * LOG2E
                 m_new = tl.maximum(m_t, m_blk)
                 alpha_m = tl.where(m_new == float("-inf"), 0.0, tl.exp2(m_t - m_new))
-                p = tl.where(m_new[:, None] == float("-inf"), 0.0, tl.exp2(logits_2 - m_new[:, None]))
+                p = tl.where(m_new[:, None] == float("-inf"), 0.0, tl.exp2(logits * LOG2E - m_new[:, None]))
                 l_t = l_t * alpha_m + tl.sum(p, axis=1)
                 m_t = m_new
             else:
-                logits_t2 = logits * inv_t_log2e
-                m_blk_t = tl.max(logits_t2, axis=1)
+                m_blk_t = tl.max(logits, axis=1) * inv_t_log2e
                 m_new_t = tl.maximum(m_t, m_blk_t)
                 alpha_t = tl.where(m_new_t == float("-inf"), 0.0, tl.exp2(m_t - m_new_t))
-                p_t = tl.where(m_new_t[:, None] == float("-inf"), 0.0, tl.exp2(logits_t2 - m_new_t[:, None]))
+                p_t = tl.where(m_new_t[:, None] == float("-inf"), 0.0, tl.exp2(logits * inv_t_log2e - m_new_t[:, None]))
                 l_t = l_t * alpha_t + tl.sum(p_t, axis=1)
                 m_t = m_new_t
 
                 if NEED_CE or HAS_ZLOSS:
-                    logits_12 = logits * LOG2E
-                    m_blk_1 = tl.max(logits_12, axis=1)
+                    m_blk_1 = tl.max(logits, axis=1) * LOG2E
                     m_new_1 = tl.maximum(m_1, m_blk_1)
                     alpha_1 = tl.where(m_new_1 == float("-inf"), 0.0, tl.exp2(m_1 - m_new_1))
-                    p_1 = tl.where(m_new_1[:, None] == float("-inf"), 0.0, tl.exp2(logits_12 - m_new_1[:, None]))
+                    p_1 = tl.where(m_new_1[:, None] == float("-inf"), 0.0, tl.exp2(logits * LOG2E - m_new_1[:, None]))
                     l_1 = l_1 * alpha_1 + tl.sum(p_1, axis=1)
                     m_1 = m_new_1
 
@@ -2228,6 +2386,25 @@ if HAS_TRITON:
                 kl_out = d_rev * t2
                 a_out = tl.zeros([BLOCK_N], dtype=tl.float32)
                 b_out = tl.where(q_pos, q_renorm * (diff_k - d_rev[:, None]), 0.0)
+        elif KL_MODE == 4:
+            # topk_forward: renormalized top-K forward KL (lse_t unused; a_out = 0, b_out = q_renorm - p_renorm)
+            t_scaled = tl.where(nk_mask, tl_raw * inv_t, float("-inf"))
+            t_max = tl.where(n_mask, tl.max(t_scaled, axis=1), 0.0)
+            t_exp = tl.where(nk_mask, tl.exp(t_scaled - t_max[:, None]), 0.0)
+            t_lse = t_max + tl.log(tl.maximum(tl.sum(t_exp, axis=1), 1e-30))
+            t_logp_ren = t_scaled - t_lse[:, None]
+            p_ren = tl.where(nk_mask, tl.exp(t_logp_ren), 0.0)
+
+            s_scaled = tl.where(nk_mask, s_raw * inv_t, float("-inf"))
+            s_max = tl.where(n_mask, tl.max(s_scaled, axis=1), 0.0)
+            s_exp = tl.where(nk_mask, tl.exp(s_scaled - s_max[:, None]), 0.0)
+            s_lse = s_max + tl.log(tl.maximum(tl.sum(s_exp, axis=1), 1e-30))
+            s_logp_ren = s_scaled - s_lse[:, None]
+            q_ren = tl.where(nk_mask, tl.exp(s_logp_ren), 0.0)
+
+            kl_out = tl.sum(tl.where(p_ren > 0.0, p_ren * (t_logp_ren - s_logp_ren), 0.0), axis=1) * t2
+            a_out = tl.zeros([BLOCK_N], dtype=tl.float32)
+            b_out = tl.where(nk_mask, q_ren - p_ren, 0.0)
         else:
             # jsd (KL_MODE == 3)
             if USE_TAIL:
@@ -2279,7 +2456,7 @@ if HAS_TRITON:
 
     @triton.autotune(
         configs=_KD_FWD_DX_CONFIGS,
-        key=["V", "D_PAD", "E_EXITS", "USE_IEEE", "PROB_SCALE", "IS_TEMP_ONE", "NEED_CE", "HAS_BIAS", "HAS_QUAD", "HAS_ZLOSS", "NEEDS_DQ"],
+        key=["V", "D_PAD", "E_EXITS", "USE_TMA", "USE_IEEE", "PROB_SCALE", "IS_TEMP_ONE", "NEED_CE", "HAS_BIAS", "HAS_QUAD", "HAS_ZLOSS", "NEEDS_DQ"],
         prune_configs_by={"early_config_prune": _prune_kd_fwd_dx},
     )
     @triton.jit
@@ -2330,6 +2507,7 @@ if HAS_TRITON:
         HAS_QUAD: tl.constexpr,
         HAS_ZLOSS: tl.constexpr,
         NEEDS_DQ: tl.constexpr,
+        USE_TMA: tl.constexpr = False,
     ):
         LOG2E: tl.constexpr = 1.4426950408889634
 
@@ -2389,9 +2567,13 @@ if HAS_TRITON:
         )
         w_step = BLOCK_V * stride_wv
         inv_t_log2e = inv_t * LOG2E
+        if USE_TMA:
+            w_desc = tl.make_tensor_descriptor(W_ptr, [V, D], [stride_wv, 1], [BLOCK_V, D_PAD])
 
         for v_start in range(0, V, BLOCK_V):
-            if EVEN_V and EVEN_D:
+            if USE_TMA:
+                w_tile = w_desc.load([v_start, 0])
+            elif EVEN_V and EVEN_D:
                 w_tile = tl.load(w_ptrs, eviction_policy="evict_last")
             elif EVEN_V:
                 w_tile = tl.load(w_ptrs, mask=d_mask[None, :], other=0.0, eviction_policy="evict_last")
@@ -2468,9 +2650,9 @@ if HAS_TRITON:
             + d_offs[None, :].to(tl.int64) * stride_dxd
         )
         if EVEN_D:
-            tl.store(dx_ptrs, dx_out, mask=n_mask[:, None])
+            tl.store(dx_ptrs, dx_out, mask=n_mask[:, None], eviction_policy="evict_first")
         else:
-            tl.store(dx_ptrs, dx_out, mask=n_mask[:, None] & d_mask[None, :])
+            tl.store(dx_ptrs, dx_out, mask=n_mask[:, None] & d_mask[None, :], eviction_policy="evict_first")
 
         if HAS_QUAD and NEEDS_DQ:
             if PROB_SCALE != 1.0:
@@ -2484,15 +2666,15 @@ if HAS_TRITON:
                 + d_offs[None, :].to(tl.int64) * stride_dqd
             )
             if EVEN_D:
-                tl.store(dq_ptrs, dq_out, mask=n_mask[:, None])
+                tl.store(dq_ptrs, dq_out, mask=n_mask[:, None], eviction_policy="evict_first")
             else:
-                tl.store(dq_ptrs, dq_out, mask=n_mask[:, None] & d_mask[None, :])
+                tl.store(dq_ptrs, dq_out, mask=n_mask[:, None] & d_mask[None, :], eviction_policy="evict_first")
 
     _multi_quad_rbf_kd_dx_kernel = cutlass_multi_quad_rbf_kd_dx_kernel
 
     @triton.autotune(
         configs=_KD_DW_CONFIGS,
-        key=["V", "D_PAD", "E_EXITS", "USE_IEEE", "PROB_SCALE", "IS_TEMP_ONE", "NEED_CE", "HAS_BIAS", "HAS_QUAD", "HAS_ZLOSS", "NEEDS_DW", "NEEDS_DB", "FUSE_DW2"],
+        key=["V", "D_PAD", "E_EXITS", "USE_TMA", "USE_IEEE", "PROB_SCALE", "IS_TEMP_ONE", "NEED_CE", "HAS_BIAS", "HAS_QUAD", "HAS_ZLOSS", "NEEDS_DW", "NEEDS_DB", "FUSE_DW2"],
         prune_configs_by={"early_config_prune": _prune_kd_dw},
     )
     @triton.jit
@@ -2542,6 +2724,7 @@ if HAS_TRITON:
         NEEDS_DW: tl.constexpr,
         NEEDS_DB: tl.constexpr,
         FUSE_DW2: tl.constexpr,
+        USE_TMA: tl.constexpr = False,
     ):
         # V-parallel multi-exit KD dw kernel: keeps w_tile/w2_tile resident in registers
         # and loops over E exits into ONE shared dw_acc/dw2_acc/db_acc -> single shared
@@ -2595,6 +2778,14 @@ if HAS_TRITON:
         lse_1_exit_ptr = LSE2_1_ptr
         rel_kl_exit_ptr = REL_A_KL_ptr
         rel_1_exit_ptr = REL_A_1_ptr
+        if USE_TMA:
+            x_desc = tl.make_tensor_descriptor(
+                X_ptr, [E_EXITS, N, D], [stride_xe, stride_xn, 1], [1, BLOCK_N, D_PAD]
+            )
+            if HAS_QUAD:
+                q_desc = tl.make_tensor_descriptor(
+                    Q_ptr, [E_EXITS, N, D], [stride_qe, stride_qn, 1], [1, BLOCK_N, D_PAD]
+                )
 
         for exit_idx in range(0, E_EXITS):
             x_ptrs = x_exit_ptr + n_x_offs
@@ -2602,7 +2793,32 @@ if HAS_TRITON:
 
             for n_start in range(0, N, BLOCK_N):
                 n_offs = n_start + n_init
-                if EVEN_N and EVEN_D:
+                if USE_TMA:
+                    if EVEN_N:
+                        lse2_t = tl.load(lse_t_exit_ptr + n_offs, eviction_policy="evict_last")
+                        rel_a_kl = tl.load(rel_kl_exit_ptr + n_offs, eviction_policy="evict_last")
+                        if (NEED_CE or HAS_ZLOSS) and not IS_TEMP_ONE:
+                            rel_a_1 = tl.load(rel_1_exit_ptr + n_offs, eviction_policy="evict_last")
+                            lse2_1 = tl.load(lse_1_exit_ptr + n_offs, eviction_policy="evict_last")
+                    else:
+                        n_mask = n_offs < N
+                        lse2_t = tl.load(
+                            lse_t_exit_ptr + n_offs, mask=n_mask, other=float("inf"), eviction_policy="evict_last"
+                        )
+                        rel_a_kl = tl.load(
+                            rel_kl_exit_ptr + n_offs, mask=n_mask, other=0.0, eviction_policy="evict_last"
+                        )
+                        if (NEED_CE or HAS_ZLOSS) and not IS_TEMP_ONE:
+                            rel_a_1 = tl.load(
+                                rel_1_exit_ptr + n_offs, mask=n_mask, other=0.0, eviction_policy="evict_last"
+                            )
+                            lse2_1 = tl.load(
+                                lse_1_exit_ptr + n_offs, mask=n_mask, other=float("inf"), eviction_policy="evict_last"
+                            )
+                    x_tile = tl.reshape(x_desc.load([exit_idx, n_start, 0]), [BLOCK_N, D_PAD])
+                    if HAS_QUAD:
+                        q_tile = tl.reshape(q_desc.load([exit_idx, n_start, 0]), [BLOCK_N, D_PAD])
+                elif EVEN_N and EVEN_D:
                     lse2_t = tl.load(lse_t_exit_ptr + n_offs, eviction_policy="evict_last")
                     rel_a_kl = tl.load(rel_kl_exit_ptr + n_offs, eviction_policy="evict_last")
                     if (NEED_CE or HAS_ZLOSS) and not IS_TEMP_ONE:
@@ -2711,9 +2927,9 @@ if HAS_TRITON:
                 + d_offs[None, :].to(tl.int64) * stride_dwd
             )
             if EVEN_D:
-                tl.store(dw_ptrs, dw_out, mask=v_mask[:, None])
+                tl.store(dw_ptrs, dw_out, mask=v_mask[:, None], eviction_policy="evict_first")
             else:
-                tl.store(dw_ptrs, dw_out, mask=v_mask[:, None] & d_mask[None, :])
+                tl.store(dw_ptrs, dw_out, mask=v_mask[:, None] & d_mask[None, :], eviction_policy="evict_first")
         elif NEEDS_DW:
             if PROB_SCALE != 1.0:
                 dw_out = dw_acc * ((1.0 / PROB_SCALE) * max_s)
@@ -2725,11 +2941,11 @@ if HAS_TRITON:
                 + d_offs[None, :].to(tl.int64) * stride_dwd
             )
             if EVEN_D:
-                tl.store(dw_ptrs, dw_out, mask=v_mask[:, None])
+                tl.store(dw_ptrs, dw_out, mask=v_mask[:, None], eviction_policy="evict_first")
             else:
-                tl.store(dw_ptrs, dw_out, mask=v_mask[:, None] & d_mask[None, :])
+                tl.store(dw_ptrs, dw_out, mask=v_mask[:, None] & d_mask[None, :], eviction_policy="evict_first")
         if NEEDS_DB:
-            tl.store(DB_ptr + v_offs, db_acc * max_s, mask=v_mask)
+            tl.store(DB_ptr + v_offs, db_acc * max_s, mask=v_mask, eviction_policy="evict_first")
 
     _multi_quad_rbf_kd_dw_kernel = cutlass_multi_quad_rbf_kd_dw_kernel
 
@@ -3048,6 +3264,318 @@ def _quad_dw2_fuse_enabled(
     return do_fuse
 
 
+def uniform_tail_kd_backward(
+    x_mm: torch.Tensor,
+    w_mm: torch.Tensor,
+    safe_idx_c: torch.Tensor,
+    s_topk_logits: torch.Tensor,
+    lse2_t: torch.Tensor,
+    lse2_1: torch.Tensor,
+    a_kl_eff: torch.Tensor,
+    b_kl_eff: torch.Tensor,
+    a_ce_eff: torch.Tensor,
+    z_coeff: torch.Tensor,
+    safe_t: Optional[torch.Tensor],
+    *,
+    temperature: float,
+    need_kl: bool,
+    need_ce: bool,
+    has_zloss: bool,
+    needs_dx: bool,
+    needs_dw: bool,
+    want_db: bool,
+    want_dq_pre: bool,
+    has_quad: bool = False,
+    q_mm: Optional[torch.Tensor] = None,
+    w2_mean: Optional[torch.Tensor] = None,
+    c_det_c: Optional[torch.Tensor] = None,
+    drop_tail_term: bool = False,
+    skip_topk_subtract: bool = False,
+) -> Tuple[Optional[torch.Tensor], Optional[torch.Tensor], Optional[torch.Tensor], Optional[torch.Tensor]]:
+    """[K1] Exact O(N*K*D + V*D) uniform-tail backward for default E=1 KD.
+
+    Replaces the dense V-tail softmax probabilities `p_S(v)` for `v not in top-K` by
+    the uniform density `q_s / (V - K)`, cutting backward from 4 dense `[N, V]` matmuls
+    to 0 dense matmuls while keeping forward 100% exact:
+      - `dX_n = U_n * sumW + sum_k Delta_{n,k} W[idx_{n,k}] - a_ce_n * W[t_n]`
+      - `dQ_pre_n = sum_k Delta_{n,k} W2[idx_{n,k}] - a_ce_n * W2[t_n]`
+        (since `sum_v W2_v = 0` identically for Signed Hermite-2!)
+      - `dW[v] = sum_n U_n x_n + sparse_scatter(Delta_{n,k} x_n) - sparse_scatter(a_ce_n x_n)`
+        plus exact Quad-RBF chain rule `2*W*g_W2 - (2/V)*W*colsum(g_W2)`.
+      - Exact to machine precision whenever the student tail is uniform over `V - K`.
+
+    Mutant knobs (`drop_tail_term`, `skip_topk_subtract`) default to False.
+    Returns `(dx_fp32, dq_pre_fp32, dw_fp32, db_fp32)`.
+    """
+    N, D = x_mm.shape
+    V, _ = w_mm.shape
+    K = safe_idx_c.shape[1]
+    device = x_mm.device
+    inv_t = 1.0 / float(temperature)
+    is_temp_one = float(temperature) == 1.0
+    ln2 = 0.6931471805599453
+
+    x_f = x_mm.float()
+    w_f = w_mm.float()
+    q_f = q_mm.float() if (has_quad and q_mm is not None) else None
+    c_f = float(c_det_c.float()) if (has_quad and c_det_c is not None) else 0.0
+    w2m_f = w2_mean.float() if (has_quad and w2_mean is not None) else None
+
+    tail_denom = float(max(1, V - K))
+    lse_t_nat = lse2_t.float() * ln2
+    p_topk_t = torch.exp((s_topk_logits.float() * inv_t) - lse_t_nat.unsqueeze(-1)) if K > 0 else torch.zeros((N, 0), dtype=torch.float32, device=device)
+    q_s_t = (1.0 - p_topk_t.sum(dim=-1)).clamp(min=0.0)
+    u_t = torch.zeros_like(q_s_t) if (drop_tail_term or V <= K) else (q_s_t / tail_denom)
+
+    if is_temp_one:
+        c_t = a_kl_eff + a_ce_eff + z_coeff
+        U = c_t * u_t
+        if K > 0:
+            p_sub = p_topk_t if skip_topk_subtract else (p_topk_t - u_t.unsqueeze(-1))
+            delta_k = (b_kl_eff if need_kl else torch.zeros_like(p_topk_t)) + c_t.unsqueeze(-1) * p_sub
+        else:
+            delta_k = torch.zeros((N, 0), dtype=torch.float32, device=device)
+    else:
+        c_t = a_kl_eff
+        c_1 = a_ce_eff + z_coeff
+        if need_ce or has_zloss:
+            lse_1_nat = lse2_1.float() * ln2
+            p_topk_1 = torch.exp(s_topk_logits.float() - lse_1_nat.unsqueeze(-1)) if K > 0 else torch.zeros((N, 0), dtype=torch.float32, device=device)
+            q_s_1 = (1.0 - p_topk_1.sum(dim=-1)).clamp(min=0.0)
+            u_1 = torch.zeros_like(q_s_1) if (drop_tail_term or V <= K) else (q_s_1 / tail_denom)
+        else:
+            p_topk_1 = torch.zeros_like(p_topk_t)
+            u_1 = torch.zeros_like(u_t)
+        U = c_t * u_t + c_1 * u_1
+        if K > 0:
+            p_sub_t = p_topk_t if skip_topk_subtract else (p_topk_t - u_t.unsqueeze(-1))
+            p_sub_1 = p_topk_1 if skip_topk_subtract else (p_topk_1 - u_1.unsqueeze(-1))
+            delta_k = (
+                (b_kl_eff if need_kl else torch.zeros_like(p_topk_t))
+                + c_t.unsqueeze(-1) * p_sub_t
+                + c_1.unsqueeze(-1) * p_sub_1
+            )
+        else:
+            delta_k = torch.zeros((N, 0), dtype=torch.float32, device=device)
+
+    dx_fp32 = torch.zeros((N, D), dtype=torch.float32, device=device) if needs_dx else None
+    dq_pre_fp32 = torch.zeros((N, D), dtype=torch.float32, device=device) if want_dq_pre else None
+    dw_fp32 = torch.zeros((V, D), dtype=torch.float32, device=device) if needs_dw else None
+    dw2_fp32 = torch.zeros((V, D), dtype=torch.float32, device=device) if (needs_dw and has_quad) else None
+    db_fp32 = torch.zeros((V,), dtype=torch.float32, device=device) if want_db else None
+
+    if needs_dx:
+        sum_w = w_f.sum(dim=0)  # [D]
+        dx_fp32 = U.unsqueeze(-1) * sum_w.unsqueeze(0)
+        if K > 0:
+            w_sel = w_f[safe_idx_c]  # [N, K, D]
+            dx_fp32 = dx_fp32 + (delta_k.unsqueeze(-1) * w_sel).sum(dim=1)
+        if need_ce and safe_t is not None:
+            dx_fp32 = dx_fp32 - a_ce_eff.unsqueeze(-1) * w_f[safe_t]
+
+    if want_dq_pre and has_quad and w2m_f is not None:
+        # Exact identity: sum_{v=0}^{V-1} W2_v = 0, so U * sum(W2) == 0 identically!
+        dq_pre_fp32 = torch.zeros((N, D), dtype=torch.float32, device=device)
+        if K > 0:
+            w_sel = w_f[safe_idx_c]
+            w2_sel = (w_sel * w_sel - w2m_f).to(w_mm.dtype).float()
+            dq_pre_fp32 = dq_pre_fp32 + (delta_k.unsqueeze(-1) * w2_sel).sum(dim=1)
+        if need_ce and safe_t is not None:
+            w_t = w_f[safe_t]
+            w2_t = (w_t * w_t - w2m_f).to(w_mm.dtype).float()
+            dq_pre_fp32 = dq_pre_fp32 - a_ce_eff.unsqueeze(-1) * w2_t
+
+    if needs_dw:
+        g_unif_x = (U.unsqueeze(-1) * x_f).sum(dim=0)  # [D]
+        dw_fp32 = g_unif_x.unsqueeze(0).expand(V, D).clone()
+        if K > 0:
+            vals_x = (delta_k.unsqueeze(-1) * x_f.unsqueeze(1)).reshape(-1, D)
+            dw_fp32.index_add_(0, safe_idx_c.reshape(-1), vals_x)
+        if need_ce and safe_t is not None:
+            dw_fp32.index_add_(0, safe_t, -(a_ce_eff.unsqueeze(-1) * x_f))
+
+        if has_quad and q_f is not None:
+            g_unif_q = (U.unsqueeze(-1) * q_f).sum(dim=0)  # [D]
+            dw2_fp32 = g_unif_q.unsqueeze(0).expand(V, D).clone()
+            if K > 0:
+                vals_q = (delta_k.unsqueeze(-1) * q_f.unsqueeze(1)).reshape(-1, D)
+                dw2_fp32.index_add_(0, safe_idx_c.reshape(-1), vals_q)
+            if need_ce and safe_t is not None:
+                dw2_fp32.index_add_(0, safe_t, -(a_ce_eff.unsqueeze(-1) * q_f))
+            g_w2 = c_f * dw2_fp32
+            colsum = g_w2.sum(dim=0, keepdim=True)
+            dw_fp32 = dw_fp32 + 2.0 * w_f * g_w2 - (2.0 / float(V)) * w_f * colsum
+
+    if want_db:
+        db_fp32 = torch.full((V,), float(U.sum()), dtype=torch.float32, device=device)
+        if K > 0:
+            db_fp32.index_add_(0, safe_idx_c.reshape(-1), delta_k.reshape(-1))
+        if need_ce and safe_t is not None:
+            db_fp32.index_add_(0, safe_t, -a_ce_eff)
+
+    return dx_fp32, dq_pre_fp32, dw_fp32, db_fp32
+
+
+def fp8_kd_shared_block32_ref(
+    x: torch.Tensor,
+    weight: torch.Tensor,
+    topk_idx: torch.Tensor,
+    topk_logits: torch.Tensor,
+    *,
+    targets: Optional[torch.Tensor] = None,
+    temperature: float = 1.0,
+    alpha: float = 0.7,
+    ignore_index: int = -100,
+    tail_bucket: bool = True,
+    teacher_logZ: Optional[torch.Tensor] = None,
+    kl_mode: str = "forward",
+    skew_alpha: float = 0.5,
+    bias: Optional[torch.Tensor] = None,
+    quad_emb: Optional[torch.Tensor] = None,
+    c_det: Optional[torch.Tensor | float] = None,
+    z_loss_weight: float = 0.0,
+    p_block_size: int = 32,
+) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, Optional[torch.Tensor], torch.Tensor, Optional[torch.Tensor]]:
+    """[F3] Exact CPU reference for shared-scale e4m3 + block-32 e4m3 FP8-KD (never e5m2 on p).
+
+    Quantizes dense (X, Q) and (W, W2) with shared per-row `e4m3fn` scales and dense
+    softmax probabilities `p` with block-32 `e4m3fn` (never `e5m2`), while keeping
+    the sparse top-K gather and scatter in fp32/bf16 so teacher alignment is preserved.
+    Returns `(total, kl_mean, ce_mean, dX, dQ_or_None, dW, dB_or_None)`.
+    """
+    from triton_ce import (
+        _prequantize_fp8_hq,
+        _prequantize_fp8_w_w2,
+        dequantize_block32_e4m3,
+        quantize_block32_e4m3,
+    )
+
+    _validate_kd_mode_and_zloss(kl_mode, z_loss_weight)
+    N, D = x.shape
+    V, _ = weight.shape
+    K = topk_idx.shape[1]
+    device = x.device
+    has_quad = quad_emb is not None and c_det is not None
+    c_f = float(c_det.float()) if isinstance(c_det, torch.Tensor) else (float(c_det) if c_det is not None else 0.0)
+    z_w = float(z_loss_weight)
+    inv_t = 1.0 / float(temperature)
+
+    w_f = weight.float()
+    w2_mean = (w_f * w_f).mean(dim=0)
+    w_fp8, w_sc, w2_fp8, _ = _prequantize_fp8_w_w2(weight.to(x.dtype), w2_mean, shared_scale=True)
+    q_in = quad_emb if has_quad else torch.zeros_like(x)
+    x_fp8, xq_sc, q_fp8, _ = _prequantize_fp8_hq(x.unsqueeze(0), q_in.unsqueeze(0), shared_scale=True)
+    w_q = w_fp8.float() * w_sc.unsqueeze(1)
+    w2_q = w2_fp8.float() * w_sc.unsqueeze(1)
+    x_q = x_fp8[0].float() * xq_sc[0].unsqueeze(1)
+    q_q = q_fp8[0].float() * xq_sc[0].unsqueeze(1)
+    b_f = bias.float() if bias is not None else None
+
+    # Dense FP8 logits for LSE & dense softmax, sparse BF16/FP32 gather for top-K alignment.
+    logits_dense = x_q @ w_q.t()
+    if has_quad:
+        logits_dense = logits_dense + c_f * (q_q @ w2_q.t())
+    if b_f is not None:
+        logits_dense = logits_dense + b_f.unsqueeze(0)
+    lse_t = torch.logsumexp(logits_dense * inv_t, dim=-1)
+
+    idx_l = topk_idx.long().clamp(0, V - 1)
+    w_sel_exact = w_f[idx_l]
+    s_topk = (x.float().unsqueeze(1) * w_sel_exact).sum(dim=-1)
+    if has_quad:
+        w2_sel_exact = w_sel_exact * w_sel_exact - w2_mean.unsqueeze(0).unsqueeze(0)
+        s_topk = s_topk + c_f * (quad_emb.float().unsqueeze(1) * w2_sel_exact).sum(dim=-1)
+    if b_f is not None:
+        s_topk = s_topk + b_f[idx_l]
+
+    kl_per_tok, a_kl, b_kl = compute_topk_kd_stats(
+        s_topk_logits=s_topk,
+        lse_t=lse_t,
+        topk_logits=topk_logits,
+        temperature=temperature,
+        tail_bucket=tail_bucket,
+        teacher_logZ=teacher_logZ,
+        kl_mode=kl_mode,
+        skew_alpha=skew_alpha,
+    )
+
+    has_targets = targets is not None
+    need_ce = has_targets and (float(alpha) < 1.0)
+    if has_targets:
+        t_l = targets.long()
+        valid = (t_l != ignore_index) & (t_l >= 0) & (t_l < V)
+        safe_t = torch.where(valid, t_l, torch.zeros_like(t_l))
+        denom = valid.sum().to(torch.float32).clamp(min=1.0)
+        vf = valid.to(torch.float32)
+    else:
+        valid = torch.ones((N,), dtype=torch.bool, device=device)
+        safe_t = None
+        denom = torch.tensor(float(N), dtype=torch.float32, device=device).clamp(min=1.0)
+        vf = torch.ones((N,), dtype=torch.float32, device=device)
+
+    kl_mean = (kl_per_tok * vf).sum() / denom
+    if need_ce and safe_t is not None:
+        lse_1 = lse_t if float(temperature) == 1.0 else torch.logsumexp(logits_dense, dim=-1)
+        t_logit = logits_dense.gather(-1, safe_t.unsqueeze(1)).squeeze(1)
+        ce_mean = (torch.where(valid, lse_1 - t_logit, torch.zeros_like(lse_1))).sum() / denom
+    else:
+        lse_1 = lse_t if float(temperature) == 1.0 else torch.logsumexp(logits_dense, dim=-1)
+        ce_mean = torch.zeros((), dtype=torch.float32, device=device)
+    z_mean = (z_w * (lse_1 * lse_1 * vf).sum() / denom) if z_w != 0.0 else torch.zeros((), dtype=torch.float32, device=device)
+    total = float(alpha) * kl_mean + (1.0 - float(alpha)) * ce_mean + z_mean
+
+    kl_scale = float(alpha) * float(temperature) / denom
+    ce_scale = ((1.0 - float(alpha)) / denom) if need_ce else torch.zeros((), dtype=torch.float32, device=device)
+    z_coeff = (2.0 * z_w * lse_1 * vf / denom) if z_w != 0.0 else torch.zeros((N,), dtype=torch.float32, device=device)
+
+    p_t = torch.softmax(logits_dense * inv_t, dim=-1)
+    p_1 = p_t if float(temperature) == 1.0 else torch.softmax(logits_dense, dim=-1)
+    coeff_dense = (vf * a_kl * kl_scale).unsqueeze(1) * p_t + (vf * ce_scale + z_coeff).unsqueeze(1) * p_1
+    # Block-32 e4m3 quantization on dense probability coeff (never e5m2!).
+    cd_fp8, cd_sc = quantize_block32_e4m3(coeff_dense, block_size=p_block_size)
+    cd_dq = dequantize_block32_e4m3(cd_fp8, cd_sc, block_size=p_block_size)
+
+    b_eff = vf.unsqueeze(1) * b_kl * kl_scale
+    dx = cd_dq @ w_q + (b_eff.unsqueeze(-1) * w_sel_exact).sum(dim=1)
+    if need_ce and safe_t is not None:
+        dx = dx - (vf * ce_scale).unsqueeze(1) * w_f[safe_t]
+
+    dq: Optional[torch.Tensor] = None
+    if has_quad:
+        w2_sel_exact = w_sel_exact * w_sel_exact - w2_mean.unsqueeze(0).unsqueeze(0)
+        dq_pre = cd_dq @ w2_q + (b_eff.unsqueeze(-1) * w2_sel_exact).sum(dim=1)
+        if need_ce and safe_t is not None:
+            w_t = w_f[safe_t]
+            w2_t = w_t * w_t - w2_mean.unsqueeze(0)
+            dq_pre = dq_pre - (vf * ce_scale).unsqueeze(1) * w2_t
+        dq = c_f * dq_pre
+
+    cdt_fp8, cdt_sc = quantize_block32_e4m3(coeff_dense.t().contiguous(), block_size=p_block_size)
+    cdt_dq = dequantize_block32_e4m3(cdt_fp8, cdt_sc, block_size=p_block_size)
+    dw = cdt_dq @ x_q
+    dw.index_add_(0, idx_l.reshape(-1), (b_eff.unsqueeze(-1) * x.float().unsqueeze(1)).reshape(-1, D))
+    if need_ce and safe_t is not None:
+        dw.index_add_(0, safe_t, -(vf * ce_scale).unsqueeze(1) * x.float())
+
+    if has_quad:
+        dw2 = cdt_dq @ q_q
+        dw2.index_add_(0, idx_l.reshape(-1), (b_eff.unsqueeze(-1) * quad_emb.float().unsqueeze(1)).reshape(-1, D))
+        if need_ce and safe_t is not None:
+            dw2.index_add_(0, safe_t, -(vf * ce_scale).unsqueeze(1) * quad_emb.float())
+        g_w2 = c_f * dw2
+        colsum = g_w2.sum(dim=0, keepdim=True)
+        dw = dw + 2.0 * w_f * g_w2 - (2.0 / float(V)) * w_f * colsum
+
+    db: Optional[torch.Tensor] = None
+    if bias is not None:
+        db = coeff_dense.sum(dim=0)
+        db.index_add_(0, idx_l.reshape(-1), b_eff.reshape(-1))
+        if need_ce and safe_t is not None:
+            db.index_add_(0, safe_t, -(vf * ce_scale))
+
+    return total, kl_mean, ce_mean, dx, dq, dw, db
+
+
 class _TritonTopKKDFunction(torch.autograd.Function):
     """L2-streaming fused Triton Linear-TopK-KD forward + backward autograd function."""
 
@@ -3071,7 +3599,9 @@ class _TritonTopKKDFunction(torch.autograd.Function):
         quad_q: Optional[torch.Tensor] = None,
         c_det: Optional[torch.Tensor] = None,
         z_loss_weight: float = 0.0,
+        uniform_tail_bwd: bool = False,
     ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        _validate_kd_mode_and_zloss(kl_mode, z_loss_weight)
         N, D = x.shape
         V, _ = weight.shape
         K = topk_idx.shape[1]
@@ -3095,7 +3625,7 @@ class _TritonTopKKDFunction(torch.autograd.Function):
             empty_k = torch.empty((0, K), dtype=torch.float32, device=device)
             ctx.save_for_backward(
                 x, weight, topk_idx, targets, kl_mask, empty_f, empty_f, empty_f, empty_k,
-                zero, zero, bias, quad_q, c_det, empty_f,
+                zero, zero, bias, quad_q, c_det, empty_f, empty_k,
             )
             ctx.x_dtype = x.dtype
             ctx.w_dtype = weight.dtype
@@ -3105,6 +3635,8 @@ class _TritonTopKKDFunction(torch.autograd.Function):
             ctx.ignore_index = int(ignore_index)
             ctx.has_quad = bool(has_quad)
             ctx.z_loss_weight = z_w
+            ctx.skip_dense = False
+            ctx.uniform_tail_bwd = bool(uniform_tail_bwd)
             return zero, zero.clone(), zero.clone()
 
         mm_dtype = _matmul_dtype(x, weight)
@@ -3127,6 +3659,15 @@ class _TritonTopKKDFunction(torch.autograd.Function):
         need_ce = has_targets and (alpha < 1.0)
         is_temp_one = float(temperature) == 1.0
         inv_t = 1.0 / float(temperature)
+        skip_dense = can_skip_dense_kd(
+            kl_mode=kl_mode,
+            tail_bucket=tail_bucket,
+            temperature=temperature,
+            teacher_logZ=teacher_logZ,
+            has_targets=has_targets,
+            alpha=alpha,
+            z_loss_weight=z_w,
+        )
 
         t_c = (
             (targets if targets.dtype == torch.long else targets.long()).contiguous()
@@ -3136,13 +3677,19 @@ class _TritonTopKKDFunction(torch.autograd.Function):
 
         d_pad = max(16, _next_pow2(D))
         use_ieee = mm_dtype == torch.float32
+        elem_bytes = 4 if use_ieee else 2
         even_d = D == d_pad
         even_v = _even_divisible(V, _config_axis_values(_KD_FWD_DX_CONFIGS, "BLOCK_V"))
+        use_tma_w = _can_use_tma_kd(device, w_mm, D, d_pad, elem_bytes)
 
-        lse2_t = torch.empty((N,), dtype=torch.float32, device=device)
+        lse2_t = (
+            torch.zeros((N,), dtype=torch.float32, device=device)
+            if skip_dense
+            else torch.empty((N,), dtype=torch.float32, device=device)
+        )
         lse2_1 = (
             lse2_t
-            if (is_temp_one or not (need_ce or has_zloss))
+            if (skip_dense or is_temp_one or not (need_ce or has_zloss))
             else torch.empty((N,), dtype=torch.float32, device=device)
         )
         ce_loss_tok = (
@@ -3152,39 +3699,41 @@ class _TritonTopKKDFunction(torch.autograd.Function):
         )
 
         with torch.amp.autocast(device_type=device.type, enabled=False):
-            grid_n = lambda meta: (triton.cdiv(N, meta["BLOCK_N"]),)
-            _linear_kd_fwd_kernel[grid_n](
-                x_mm,
-                w_mm,
-                b_arg,
-                t_c,
-                lse2_t,
-                lse2_1,
-                ce_loss_tok,
-                q_arg,
-                w2m_arg,
-                N,
-                V,
-                D,
-                c_det_c if has_quad else 0.0,
-                x_mm.stride(0),
-                x_mm.stride(1),
-                w_mm.stride(0),
-                w_mm.stride(1),
-                q_arg.stride(0),
-                q_arg.stride(1),
-                inv_t,
-                int(ignore_index),
-                D_PAD=d_pad,
-                EVEN_D=even_d,
-                EVEN_V=even_v,
-                USE_IEEE=use_ieee,
-                IS_TEMP_ONE=is_temp_one,
-                NEED_CE=need_ce,
-                HAS_BIAS=has_bias,
-                HAS_QUAD=has_quad,
-                HAS_ZLOSS=has_zloss,
-            )
+            if not skip_dense:
+                grid_n = lambda meta: (triton.cdiv(N, meta["BLOCK_N"]),)
+                _linear_kd_fwd_kernel[grid_n](
+                    x_mm,
+                    w_mm,
+                    b_arg,
+                    t_c,
+                    lse2_t,
+                    lse2_1,
+                    ce_loss_tok,
+                    q_arg,
+                    w2m_arg,
+                    N,
+                    V,
+                    D,
+                    c_det_c if has_quad else 0.0,
+                    x_mm.stride(0),
+                    x_mm.stride(1),
+                    w_mm.stride(0),
+                    w_mm.stride(1),
+                    q_arg.stride(0),
+                    q_arg.stride(1),
+                    inv_t,
+                    int(ignore_index),
+                    D_PAD=d_pad,
+                    EVEN_D=even_d,
+                    EVEN_V=even_v,
+                    USE_IEEE=use_ieee,
+                    IS_TEMP_ONE=is_temp_one,
+                    NEED_CE=need_ce,
+                    HAS_BIAS=has_bias,
+                    HAS_QUAD=has_quad,
+                    HAS_ZLOSS=has_zloss,
+                    USE_TMA=use_tma_w,
+                )
 
             s_topk_logits = torch.empty((N, K), dtype=torch.float32, device=device)
             if K > 0:
@@ -3306,6 +3855,7 @@ class _TritonTopKKDFunction(torch.autograd.Function):
         ctx.save_for_backward(
             x_mm, w_mm, idx_c, targets, kl_mask, lse2_t, lse2_1, a_kl, b_kl, kl_denom, ce_denom,
             bias, q_mm, c_det_c, w2_mean,
+            s_topk_logits if bool(uniform_tail_bwd) else torch.empty((0, K), dtype=torch.float32, device=device),
         )
         ctx.x_dtype = x.dtype
         ctx.w_dtype = weight.dtype
@@ -3315,6 +3865,8 @@ class _TritonTopKKDFunction(torch.autograd.Function):
         ctx.ignore_index = int(ignore_index)
         ctx.has_quad = bool(has_quad)
         ctx.z_loss_weight = z_w
+        ctx.skip_dense = bool(skip_dense)
+        ctx.uniform_tail_bwd = bool(uniform_tail_bwd)
 
         return kl_sum / kl_denom, ce_sum / ce_denom, z_loss_mean
 
@@ -3341,7 +3893,8 @@ class _TritonTopKKDFunction(torch.autograd.Function):
             q_mm,
             c_det_c,
             w2_mean,
-        ) = ctx.saved_tensors
+        ) = ctx.saved_tensors[:15]
+        s_topk_saved = ctx.saved_tensors[15] if len(ctx.saved_tensors) > 15 else None
         x_dtype = ctx.x_dtype
         w_dtype = ctx.w_dtype
         mm_dtype = ctx.mm_dtype
@@ -3350,6 +3903,8 @@ class _TritonTopKKDFunction(torch.autograd.Function):
         ignore_index = ctx.ignore_index
         has_quad = bool(getattr(ctx, "has_quad", False)) and q_mm is not None
         z_w = float(getattr(ctx, "z_loss_weight", 0.0))
+        skip_dense = bool(getattr(ctx, "skip_dense", False))
+        use_uniform_tail = bool(getattr(ctx, "uniform_tail_bwd", False)) and (not skip_dense)
 
         needs_dx = bool(ctx.needs_input_grad[0])
         needs_dw = bool(ctx.needs_input_grad[1])
@@ -3371,7 +3926,7 @@ class _TritonTopKKDFunction(torch.autograd.Function):
             db = torch.zeros_like(bias) if (want_db and bias is not None) else None
             dq = torch.zeros((N, D), dtype=x_dtype, device=x_mm.device) if needs_dq else None
             dc = torch.zeros((), dtype=torch.float32, device=x_mm.device) if needs_dc else None
-            grads = (dx, dw, None, None, None, None, None, None, None, None, None, None, None, db, dq, dc, None)
+            grads = (dx, dw, None, None, None, None, None, None, None, None, None, None, None, db, dq, dc, None, None)
             return grads[: len(ctx.needs_input_grad)]
 
         device = x_mm.device
@@ -3445,72 +4000,113 @@ class _TritonTopKKDFunction(torch.autograd.Function):
 
             d_pad = max(16, _next_pow2(D))
             use_ieee = mm_dtype == torch.float32
+            elem_bytes = 4 if use_ieee else 2
             prob_scale = 256.0 if mm_dtype == torch.float16 else 1.0
             even_d = D == d_pad
             even_v = _even_divisible(V, _config_axis_values(_KD_FWD_DX_CONFIGS, "BLOCK_V"))
             even_n = _even_divisible(N, _config_axis_values(_KD_DW_CONFIGS, "BLOCK_N"))
+            use_tma_w = _can_use_tma_kd(device, w_mm, D, d_pad, elem_bytes)
+            use_tma_xq = (
+                _can_use_tma_kd(device, x_mm, D, d_pad, elem_bytes)
+                and ((not has_quad) or _can_use_tma_kd(device, q_mm, D, d_pad, elem_bytes))
+            )
 
             dx: Optional[torch.Tensor] = None
             dq: Optional[torch.Tensor] = None
             dc: Optional[torch.Tensor] = None
-            # dq_pre (before the c_det factor) is needed when the caller wants g_q
-            # or g_c; the dx kernel accumulates the dense part of it.
+            dw: Optional[torch.Tensor] = None
+            db: Optional[torch.Tensor] = None
             want_dq_pre = has_quad and (needs_dq or needs_dc)
+
+            if use_uniform_tail:
+                dx_u, dq_pre_u, dw_u, db_u = uniform_tail_kd_backward(
+                    x_mm, w_mm, safe_idx_c, s_topk_saved, lse2_t, lse2_1,
+                    a_kl_eff, b_kl_eff, a_ce_eff, z_coeff, safe_t,
+                    temperature=temperature,
+                    need_kl=need_kl,
+                    need_ce=need_ce,
+                    has_zloss=has_zloss,
+                    needs_dx=needs_dx,
+                    needs_dw=needs_dw,
+                    want_db=want_db,
+                    want_dq_pre=want_dq_pre,
+                    has_quad=has_quad,
+                    q_mm=q_mm,
+                    w2_mean=w2_mean,
+                    c_det_c=c_det_c,
+                )
+                if needs_dx and dx_u is not None:
+                    dx = dx_u.to(x_dtype)
+                if has_quad and want_dq_pre and dq_pre_u is not None:
+                    if needs_dq:
+                        dq = (c_det_c * dq_pre_u).to(x_dtype)
+                    if needs_dc:
+                        dc = (q_mm.float() * dq_pre_u).sum().reshape(()).to(c_det_c.dtype)
+                if needs_dw and dw_u is not None:
+                    dw = dw_u.to(w_dtype)
+                if want_db and bias is not None and db_u is not None:
+                    db = db_u.to(bias.dtype)
+                grads = (dx, dw, None, None, None, None, None, None, None, None, None, None, None, db, dq, dc, None, None)
+                return grads[: len(ctx.needs_input_grad)]
+
             if needs_dx or want_dq_pre:
-                # _linear_kd_dx_kernel stores dx_out unconditionally for every (n, d),
-                # so dx_fp32 must be full (N, D) whenever the kernel launches even when
-                # needs_dx is False and only want_dq_pre is True; dx is still only
-                # cast and returned below when needs_dx is True.
-                dx_fp32 = torch.empty((N, D), dtype=torch.float32, device=device)
+                # Zero-init when dense dx kernel is skipped (sparse gather accumulates in-place).
+                dx_fp32 = (
+                    torch.zeros((N, D), dtype=torch.float32, device=device)
+                    if skip_dense
+                    else torch.empty((N, D), dtype=torch.float32, device=device)
+                )
                 dq_pre_fp32 = (
-                    torch.empty((N, D), dtype=torch.float32, device=device)
+                    (torch.zeros((N, D), dtype=torch.float32, device=device) if skip_dense else torch.empty((N, D), dtype=torch.float32, device=device))
                     if want_dq_pre
                     else torch.empty((1, 1), dtype=torch.float32, device=device)
                 )
-                grid_n = lambda meta: (triton.cdiv(N, meta["BLOCK_N"]),)
-                _dx_k = globals().get("_linear_kd_dx_kernel")
-                if HAS_TRITON and (_dx_k is None or _dx_k is _CUTLASS_LINEAR_KD_DX_ORIG):
-                    _dx_k = cutlass_linear_kd_dx_kernel
-                _dx_k[grid_n](
-                    x_mm,
-                    w_mm,
-                    b_arg,
-                    lse2_t,
-                    lse2_1,
-                    rel_a_kl_arg,
-                    rel_a_1,
-                    w2_mean if has_quad else x_mm,
-                    max_s_buf,
-                    dx_fp32,
-                    dq_pre_fp32,
-                    q_mm if has_quad else x_mm,
-                    N,
-                    V,
-                    D,
-                    c_det_c if has_quad else 0.0,
-                    x_mm.stride(0),
-                    x_mm.stride(1),
-                    w_mm.stride(0),
-                    w_mm.stride(1),
-                    dx_fp32.stride(0),
-                    dx_fp32.stride(1),
-                    dq_pre_fp32.stride(0),
-                    dq_pre_fp32.stride(1),
-                    (q_mm.stride(0) if has_quad else x_mm.stride(0)),
-                    (q_mm.stride(1) if has_quad else x_mm.stride(1)),
-                    inv_t,
-                    D_PAD=d_pad,
-                    EVEN_D=even_d,
-                    EVEN_V=even_v,
-                    PROB_SCALE=prob_scale,
-                    USE_IEEE=use_ieee,
-                    IS_TEMP_ONE=is_temp_one,
-                    NEED_CE=need_ce,
-                    HAS_BIAS=has_bias,
-                    HAS_QUAD=has_quad,
-                    HAS_ZLOSS=has_zloss,
-                    NEEDS_DQ=want_dq_pre,
-                )
+                if not skip_dense:
+                    grid_n = lambda meta: (triton.cdiv(N, meta["BLOCK_N"]),)
+                    _dx_k = globals().get("_linear_kd_dx_kernel")
+                    if HAS_TRITON and (_dx_k is None or _dx_k is _CUTLASS_LINEAR_KD_DX_ORIG):
+                        _dx_k = cutlass_linear_kd_dx_kernel
+                    _dx_k[grid_n](
+                        x_mm,
+                        w_mm,
+                        b_arg,
+                        lse2_t,
+                        lse2_1,
+                        rel_a_kl_arg,
+                        rel_a_1,
+                        w2_mean if has_quad else x_mm,
+                        max_s_buf,
+                        dx_fp32,
+                        dq_pre_fp32,
+                        q_mm if has_quad else x_mm,
+                        N,
+                        V,
+                        D,
+                        c_det_c if has_quad else 0.0,
+                        x_mm.stride(0),
+                        x_mm.stride(1),
+                        w_mm.stride(0),
+                        w_mm.stride(1),
+                        dx_fp32.stride(0),
+                        dx_fp32.stride(1),
+                        dq_pre_fp32.stride(0),
+                        dq_pre_fp32.stride(1),
+                        (q_mm.stride(0) if has_quad else x_mm.stride(0)),
+                        (q_mm.stride(1) if has_quad else x_mm.stride(1)),
+                        inv_t,
+                        D_PAD=d_pad,
+                        EVEN_D=even_d,
+                        EVEN_V=even_v,
+                        PROB_SCALE=prob_scale,
+                        USE_IEEE=use_ieee,
+                        IS_TEMP_ONE=is_temp_one,
+                        NEED_CE=need_ce,
+                        HAS_BIAS=has_bias,
+                        HAS_QUAD=has_quad,
+                        HAS_ZLOSS=has_zloss,
+                        NEEDS_DQ=want_dq_pre,
+                        USE_TMA=use_tma_w,
+                    )
                 if has_triton_kd() and x_mm.is_cuda and ((need_kl and K > 0) or (need_ce and safe_t is not None)):
                     sp_bn = 32
                     t_arg = safe_t if safe_t is not None else idx_c[:, 0]
@@ -3577,74 +4173,75 @@ class _TritonTopKKDFunction(torch.autograd.Function):
                         # g_c = sum_n <q_n, dq_pre[n]> (exact also at c_det == 0).
                         dc = (q_mm.float() * dq_pre_fp32).sum().reshape(()).to(c_det_c.dtype)
 
-            dw: Optional[torch.Tensor] = None
-            db: Optional[torch.Tensor] = None
             if needs_dw or want_db:
                 do_fuse = _quad_dw2_fuse_enabled(has_quad, needs_dw, w_dtype, mm_dtype)
+                # Zero-init when dense dw kernel is skipped (sparse scatter uses atomic_add).
                 dw_fp32 = (
-                    torch.empty((V, D), dtype=torch.float32, device=device)
+                    (torch.zeros((V, D), dtype=torch.float32, device=device) if skip_dense else torch.empty((V, D), dtype=torch.float32, device=device))
                     if needs_dw
                     else torch.empty((1, 1), dtype=torch.float32, device=device)
                 )
                 db_fp32 = (
-                    torch.empty((V,), dtype=torch.float32, device=device)
+                    (torch.zeros((V,), dtype=torch.float32, device=device) if skip_dense else torch.empty((V,), dtype=torch.float32, device=device))
                     if want_db
                     else torch.empty((1,), dtype=torch.float32, device=device)
                 )
-                if do_fuse:
-                    coef_n = a_kl_eff.clone()
-                    if need_kl and K > 0:
-                        coef_n = coef_n + b_kl_eff.sum(dim=1)
-                    if has_zloss:
-                        coef_n = coef_n + z_coeff
-                    colsum = (c_det_c * (coef_n.unsqueeze(-1) * q_mm.float()).sum(dim=0)).contiguous()
-                else:
-                    colsum = torch.empty((1,), dtype=torch.float32, device=device)
-                grid_v = lambda meta: (triton.cdiv(V, meta["BLOCK_V"]),)
-                _dw_k = globals().get("_linear_kd_dw_kernel")
-                if HAS_TRITON and (_dw_k is None or _dw_k is _CUTLASS_LINEAR_KD_DW_ORIG):
-                    _dw_k = cutlass_linear_kd_dw_kernel
-                _dw_k[grid_v](
-                    x_mm,
-                    w_mm,
-                    b_arg,
-                    lse2_t,
-                    lse2_1,
-                    rel_a_kl_arg,
-                    rel_a_1,
-                    max_s_buf,
-                    dw_fp32,
-                    db_fp32,
-                    q_mm if has_quad else x_mm,
-                    w2_mean if has_quad else x_mm,
-                    colsum,
-                    N,
-                    V,
-                    D,
-                    c_det_c if has_quad else 0.0,
-                    x_mm.stride(0),
-                    x_mm.stride(1),
-                    w_mm.stride(0),
-                    w_mm.stride(1),
-                    dw_fp32.stride(0),
-                    dw_fp32.stride(1),
-                    (q_mm.stride(0) if has_quad else x_mm.stride(0)),
-                    (q_mm.stride(1) if has_quad else x_mm.stride(1)),
-                    inv_t,
-                    D_PAD=d_pad,
-                    EVEN_D=even_d,
-                    EVEN_N=even_n,
-                    PROB_SCALE=prob_scale,
-                    USE_IEEE=use_ieee,
-                    IS_TEMP_ONE=is_temp_one,
-                    NEED_CE=need_ce,
-                    HAS_BIAS=has_bias,
-                    HAS_QUAD=has_quad,
-                    HAS_ZLOSS=has_zloss,
-                    NEEDS_DW=needs_dw,
-                    NEEDS_DB=want_db,
-                    FUSE_DW2=do_fuse,
-                )
+                if not skip_dense:
+                    if do_fuse:
+                        coef_n = a_kl_eff.clone()
+                        if need_kl and K > 0:
+                            coef_n = coef_n + b_kl_eff.sum(dim=1)
+                        if has_zloss:
+                            coef_n = coef_n + z_coeff
+                        colsum = (c_det_c * (coef_n.unsqueeze(-1) * q_mm.float()).sum(dim=0)).contiguous()
+                    else:
+                        colsum = torch.empty((1,), dtype=torch.float32, device=device)
+                    grid_v = lambda meta: (triton.cdiv(V, meta["BLOCK_V"]),)
+                    _dw_k = globals().get("_linear_kd_dw_kernel")
+                    if HAS_TRITON and (_dw_k is None or _dw_k is _CUTLASS_LINEAR_KD_DW_ORIG):
+                        _dw_k = cutlass_linear_kd_dw_kernel
+                    _dw_k[grid_v](
+                        x_mm,
+                        w_mm,
+                        b_arg,
+                        lse2_t,
+                        lse2_1,
+                        rel_a_kl_arg,
+                        rel_a_1,
+                        max_s_buf,
+                        dw_fp32,
+                        db_fp32,
+                        q_mm if has_quad else x_mm,
+                        w2_mean if has_quad else x_mm,
+                        colsum,
+                        N,
+                        V,
+                        D,
+                        c_det_c if has_quad else 0.0,
+                        x_mm.stride(0),
+                        x_mm.stride(1),
+                        w_mm.stride(0),
+                        w_mm.stride(1),
+                        dw_fp32.stride(0),
+                        dw_fp32.stride(1),
+                        (q_mm.stride(0) if has_quad else x_mm.stride(0)),
+                        (q_mm.stride(1) if has_quad else x_mm.stride(1)),
+                        inv_t,
+                        D_PAD=d_pad,
+                        EVEN_D=even_d,
+                        EVEN_N=even_n,
+                        PROB_SCALE=prob_scale,
+                        USE_IEEE=use_ieee,
+                        IS_TEMP_ONE=is_temp_one,
+                        NEED_CE=need_ce,
+                        HAS_BIAS=has_bias,
+                        HAS_QUAD=has_quad,
+                        HAS_ZLOSS=has_zloss,
+                        NEEDS_DW=needs_dw,
+                        NEEDS_DB=want_db,
+                        FUSE_DW2=do_fuse,
+                        USE_TMA=use_tma_xq,
+                    )
                 if has_triton_kd() and x_mm.is_cuda and ((need_kl and K > 0) or (need_ce and safe_t is not None)):
                     t_arg = safe_t if safe_t is not None else idx_c[:, 0]
                     _sparse_kd_dw_scatter_kernel[(N,)](
@@ -3724,7 +4321,7 @@ class _TritonTopKKDFunction(torch.autograd.Function):
                             db_fp32.index_add_(0, safe_t, -a_ce_eff)
                         db = db_fp32.to(bias.dtype)
 
-        grads = (dx, dw, None, None, None, None, None, None, None, None, None, None, None, db, dq, dc, None)
+        grads = (dx, dw, None, None, None, None, None, None, None, None, None, None, None, db, dq, dc, None, None)
         return grads[: len(ctx.needs_input_grad)]
 
 
@@ -3768,6 +4365,7 @@ def triton_topk_kd_loss(
     quad_emb: Optional[torch.Tensor] = None,
     c_det: Optional[torch.Tensor] = None,
     z_loss_weight: float = 0.0,
+    uniform_tail_bwd: Optional[bool] = None,
 ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """Fused L2-streaming Triton Linear-TopK-KD loss with automatic CPU/non-Triton fallback.
 
@@ -3776,21 +4374,25 @@ def triton_topk_kd_loss(
 
     `z_loss_weight` adds `z_w * mean_over_valid(logsumexp(z)^2)` on the UNSCALED
     (T=1) student logits to `total_loss` at full weight (not blended by `alpha`).
+    `uniform_tail_bwd=True` (or env `TRITON_KD_UNIFORM_TAIL_BWD=1`) opts into `[K1]`
+    exact-forward / uniform-tail backward for default E=1 KD.
     """
     if temperature <= 0.0:
         raise ValueError(f"temperature must be > 0, got {temperature}")
     if not (0.0 <= alpha <= 1.0):
         raise ValueError(f"alpha must be in [0, 1], got {alpha}")
-    if kl_mode not in ("forward", "skew", "reverse", "jsd"):
-        raise ValueError(
-            f"Unknown kl_mode {kl_mode!r}. Expected 'forward', 'skew', 'reverse', or 'jsd'."
-        )
+    _validate_kd_mode_and_zloss(kl_mode, z_loss_weight)
     if not (0.0 <= skew_alpha < 1.0):
         raise ValueError(f"skew_alpha must be in [0, 1), got {skew_alpha}")
     if bias is not None and (bias.ndim != 1 or bias.shape[0] != weight.shape[0]):
         raise ValueError(
             f"Bias shape mismatch: bias.shape={tuple(bias.shape)} vs V={weight.shape[0]}"
         )
+    use_unif_tail = (
+        bool(uniform_tail_bwd)
+        if uniform_tail_bwd is not None
+        else (os.environ.get("TRITON_KD_UNIFORM_TAIL_BWD", "0") == "1")
+    )
 
     x = hidden_emb.reshape(-1, hidden_emb.shape[-1])
     idx = teacher_topk_idx.reshape(-1, teacher_topk_idx.shape[-1])
@@ -3831,6 +4433,7 @@ def triton_topk_kd_loss(
             q,
             c_det,
             float(z_loss_weight),
+            bool(use_unif_tail),
         )
         total = alpha * kl_mean + (1.0 - alpha) * ce_mean + z_mean
         return total, kl_mean, ce_mean
@@ -3857,6 +4460,7 @@ def triton_topk_kd_loss(
         quad_emb=quad_emb,
         c_det=c_det,
         z_loss_weight=z_loss_weight,
+        uniform_tail_bwd=use_unif_tail,
     )
 
 
@@ -3998,6 +4602,15 @@ def _tiled_multi_kd_fwd_cpu(
     has_zloss = z_w != 0.0
     is_temp_one = float(temperature) == 1.0
     need_lse2_1 = (not is_temp_one) and (need_ce or has_zloss)
+    skip_dense = can_skip_dense_kd(
+        kl_mode=kl_mode,
+        tail_bucket=tail_bucket,
+        temperature=temperature,
+        teacher_logZ=teacher_logZ,
+        has_targets=has_targets,
+        alpha=alpha,
+        z_loss_weight=z_w,
+    )
     has_quad = q_all is not None and c_det is not None
 
     if N == 0 or V == 0:
@@ -4344,6 +4957,7 @@ def _triton_multi_quad_rbf_kd_fwd_op(
     torch.Tensor,
 ]:
     """Fused multi-exit Quad-RBF KD forward custom_op (0 torch.compile graph breaks)."""
+    _validate_kd_mode_and_zloss(kl_mode, z_loss_weight)
     if x_all.ndim != 3:
         raise ValueError(f"Expected 3D x_all [E, N, D], got {tuple(x_all.shape)}")
     E, N, D = x_all.shape
@@ -4381,6 +4995,15 @@ def _triton_multi_quad_rbf_kd_fwd_op(
     has_zloss = z_w != 0.0
     is_temp_one = float(temperature) == 1.0
     need_lse2_1 = (not is_temp_one) and (need_ce or has_zloss)
+    skip_dense = can_skip_dense_kd(
+        kl_mode=kl_mode,
+        tail_bucket=tail_bucket,
+        temperature=temperature,
+        teacher_logZ=teacher_logZ,
+        has_targets=has_targets,
+        alpha=alpha,
+        z_loss_weight=z_w,
+    )
 
     if N == 0 or V == 0:
         return (
@@ -4418,16 +5041,22 @@ def _triton_multi_quad_rbf_kd_fwd_op(
 
     d_pad = max(16, _next_pow2(D))
     use_ieee = mm_dtype == torch.float32
+    elem_bytes = 4 if use_ieee else 2
     even_d = D == d_pad
     even_v = _even_divisible(V, _config_axis_values(_KD_FWD_DX_CONFIGS, "BLOCK_V"))
+    use_tma_w = _can_use_tma_kd(device, w_mm, D, d_pad, elem_bytes)
 
-    lse2_t = torch.empty((E, N), dtype=torch.float32, device=device)
+    lse2_t = (
+        torch.zeros((E, N), dtype=torch.float32, device=device)
+        if skip_dense
+        else torch.empty((E, N), dtype=torch.float32, device=device)
+    )
     lse2_1 = (
         torch.empty((E, N), dtype=torch.float32, device=device)
-        if need_lse2_1
+        if (need_lse2_1 and not skip_dense)
         else torch.empty((0,), dtype=torch.float32, device=device)
     )
-    lse2_1_arg = lse2_1 if need_lse2_1 else lse2_t
+    lse2_1_arg = lse2_1 if (need_lse2_1 and not skip_dense) else lse2_t
     ce_loss_tok = (
         torch.empty((E, N), dtype=torch.float32, device=device)
         if need_ce
@@ -4435,27 +5064,29 @@ def _triton_multi_quad_rbf_kd_fwd_op(
     )
 
     with torch.amp.autocast(device_type=device.type, enabled=False):
-        grid_en = lambda meta: (E, triton.cdiv(N, meta["BLOCK_N"]))
-        _multi_quad_rbf_kd_fwd_kernel[grid_en](
-            x_mm, w_mm, b_arg, t_c, lse2_t, lse2_1_arg, ce_loss_tok, q_arg, w2m_arg,
-            N, V, D,
-            c_det_c if has_quad else 0.0,
-            x_mm.stride(0), x_mm.stride(1), x_mm.stride(2),
-            w_mm.stride(0), w_mm.stride(1),
-            q_arg.stride(0), q_arg.stride(1), q_arg.stride(2),
-            lse2_t.stride(0), ce_loss_tok.stride(0),
-            inv_t, int(ignore_index),
-            E_EXITS=E,
-            D_PAD=d_pad,
-            EVEN_D=even_d,
-            EVEN_V=even_v,
-            USE_IEEE=use_ieee,
-            IS_TEMP_ONE=is_temp_one,
-            NEED_CE=need_ce,
-            HAS_BIAS=has_bias,
-            HAS_QUAD=has_quad,
-            HAS_ZLOSS=has_zloss,
-        )
+        if not skip_dense:
+            grid_en = lambda meta: (E, triton.cdiv(N, meta["BLOCK_N"]))
+            _multi_quad_rbf_kd_fwd_kernel[grid_en](
+                x_mm, w_mm, b_arg, t_c, lse2_t, lse2_1_arg, ce_loss_tok, q_arg, w2m_arg,
+                N, V, D,
+                c_det_c if has_quad else 0.0,
+                x_mm.stride(0), x_mm.stride(1), x_mm.stride(2),
+                w_mm.stride(0), w_mm.stride(1),
+                q_arg.stride(0), q_arg.stride(1), q_arg.stride(2),
+                lse2_t.stride(0), ce_loss_tok.stride(0),
+                inv_t, int(ignore_index),
+                E_EXITS=E,
+                D_PAD=d_pad,
+                EVEN_D=even_d,
+                EVEN_V=even_v,
+                USE_IEEE=use_ieee,
+                IS_TEMP_ONE=is_temp_one,
+                NEED_CE=need_ce,
+                HAS_BIAS=has_bias,
+                HAS_QUAD=has_quad,
+                HAS_ZLOSS=has_zloss,
+                USE_TMA=use_tma_w,
+            )
 
         s_topk_logits = torch.empty((E, N, K), dtype=torch.float32, device=device)
         if K > 0:
@@ -4605,6 +5236,7 @@ def _triton_multi_quad_rbf_kd_bwd_op(
     bias: Optional[torch.Tensor] = None,
     quad_embs: Optional[torch.Tensor] = None,
     c_det: Optional[torch.Tensor] = None,
+    skip_dense: bool = False,
 ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     """Fused multi-exit Quad-RBF KD backward custom_op (single shared dw_fp32)."""
     E, N, D = x_all.shape
@@ -4727,47 +5359,60 @@ def _triton_multi_quad_rbf_kd_bwd_op(
 
         d_pad = max(16, _next_pow2(D))
         use_ieee = mm_dtype == torch.float32
+        elem_bytes = 4 if use_ieee else 2
         prob_scale = 256.0 if mm_dtype == torch.float16 else 1.0
         even_d = D == d_pad
         even_v = _even_divisible(V, _config_axis_values(_KD_FWD_DX_CONFIGS, "BLOCK_V"))
         even_n = _even_divisible(N, _config_axis_values(_KD_DW_CONFIGS, "BLOCK_N"))
+        use_tma_w = _can_use_tma_kd(device, w_mm, D, d_pad, elem_bytes)
+        use_tma_xq = (
+            _can_use_tma_kd(device, x_mm, D, d_pad, elem_bytes)
+            and ((not has_quad) or _can_use_tma_kd(device, q_mm, D, d_pad, elem_bytes))
+        )
+        do_skip_dense = bool(skip_dense) and (not need_ce) and (not has_zloss)
 
         want_dq_pre = has_quad and (want_dq or want_dc)
         if needs_dx or want_dq_pre:
-            dx_fp32 = torch.empty((E, N, D), dtype=torch.float32, device=device)
+            dx_fp32 = (
+                torch.zeros((E, N, D), dtype=torch.float32, device=device)
+                if do_skip_dense
+                else torch.empty((E, N, D), dtype=torch.float32, device=device)
+            )
             dq_pre_fp32 = (
-                torch.empty((E, N, D), dtype=torch.float32, device=device)
+                (torch.zeros((E, N, D), dtype=torch.float32, device=device) if do_skip_dense else torch.empty((E, N, D), dtype=torch.float32, device=device))
                 if want_dq_pre
                 else torch.empty((1, 1, 1), dtype=torch.float32, device=device)
             )
             q_arg = q_mm if has_quad else x_mm
-            grid_en = lambda meta: (E, triton.cdiv(N, meta["BLOCK_N"]))
-            cutlass_multi_quad_rbf_kd_dx_kernel[grid_en](
-                x_mm, w_mm, b_arg, lse2_t_c, lse2_1_c, rel_a_kl_arg, rel_a_1,
-                w2_mean if has_quad else x_mm,
-                max_s_buf, dx_fp32, dq_pre_fp32, q_arg,
-                N, V, D,
-                c_det_c if has_quad else 0.0,
-                x_mm.stride(0), x_mm.stride(1), x_mm.stride(2),
-                w_mm.stride(0), w_mm.stride(1),
-                dx_fp32.stride(0), dx_fp32.stride(1), dx_fp32.stride(2),
-                dq_pre_fp32.stride(0), dq_pre_fp32.stride(1), dq_pre_fp32.stride(2),
-                q_arg.stride(0), q_arg.stride(1), q_arg.stride(2),
-                lse2_t_c.stride(0),
-                inv_t,
-                E_EXITS=E,
-                D_PAD=d_pad,
-                EVEN_D=even_d,
-                EVEN_V=even_v,
-                PROB_SCALE=prob_scale,
-                USE_IEEE=use_ieee,
-                IS_TEMP_ONE=is_temp_one,
-                NEED_CE=need_ce,
-                HAS_BIAS=has_bias,
-                HAS_QUAD=has_quad,
-                HAS_ZLOSS=has_zloss,
-                NEEDS_DQ=want_dq_pre,
-            )
+            if not do_skip_dense:
+                grid_en = lambda meta: (E, triton.cdiv(N, meta["BLOCK_N"]))
+                cutlass_multi_quad_rbf_kd_dx_kernel[grid_en](
+                    x_mm, w_mm, b_arg, lse2_t_c, lse2_1_c, rel_a_kl_arg, rel_a_1,
+                    w2_mean if has_quad else x_mm,
+                    max_s_buf, dx_fp32, dq_pre_fp32, q_arg,
+                    N, V, D,
+                    c_det_c if has_quad else 0.0,
+                    x_mm.stride(0), x_mm.stride(1), x_mm.stride(2),
+                    w_mm.stride(0), w_mm.stride(1),
+                    dx_fp32.stride(0), dx_fp32.stride(1), dx_fp32.stride(2),
+                    dq_pre_fp32.stride(0), dq_pre_fp32.stride(1), dq_pre_fp32.stride(2),
+                    q_arg.stride(0), q_arg.stride(1), q_arg.stride(2),
+                    lse2_t_c.stride(0),
+                    inv_t,
+                    E_EXITS=E,
+                    D_PAD=d_pad,
+                    EVEN_D=even_d,
+                    EVEN_V=even_v,
+                    PROB_SCALE=prob_scale,
+                    USE_IEEE=use_ieee,
+                    IS_TEMP_ONE=is_temp_one,
+                    NEED_CE=need_ce,
+                    HAS_BIAS=has_bias,
+                    HAS_QUAD=has_quad,
+                    HAS_ZLOSS=has_zloss,
+                    NEEDS_DQ=want_dq_pre,
+                    USE_TMA=use_tma_w,
+                )
             if (need_kl and K > 0) or (need_ce and safe_t is not None):
                 sp_bn = 32
                 t_arg = safe_t if safe_t is not None else idx_c[:, 0]
@@ -4811,55 +5456,58 @@ def _triton_multi_quad_rbf_kd_bwd_op(
         if needs_dw or want_db:
             do_fuse = _quad_dw2_fuse_enabled(has_quad, needs_dw, weight.dtype, mm_dtype)
             # Single shared dw_fp32 / db_fp32 across ALL E exits (-127 MB at E=3, -382 MB at E=7).
+            # Zero-init when dense dw kernel is skipped (sparse scatter accumulates via atomic_add).
             dw_fp32 = (
-                torch.empty((V, D), dtype=torch.float32, device=device)
+                (torch.zeros((V, D), dtype=torch.float32, device=device) if do_skip_dense else torch.empty((V, D), dtype=torch.float32, device=device))
                 if needs_dw
                 else torch.empty((1, 1), dtype=torch.float32, device=device)
             )
             db_fp32 = (
-                torch.empty((V,), dtype=torch.float32, device=device)
+                (torch.zeros((V,), dtype=torch.float32, device=device) if do_skip_dense else torch.empty((V,), dtype=torch.float32, device=device))
                 if want_db
                 else torch.empty((1,), dtype=torch.float32, device=device)
             )
-            if do_fuse:
-                coef_en = a_kl_eff.clone()
-                if need_kl and K > 0:
-                    coef_en = coef_en + b_kl_eff.sum(dim=2)
-                if has_zloss:
-                    coef_en = coef_en + z_coeff
-                colsum = (c_det_c * (coef_en.unsqueeze(-1) * q_mm.float()).sum(dim=(0, 1))).contiguous()
-            else:
-                colsum = torch.empty((1,), dtype=torch.float32, device=device)
             q_arg = q_mm if has_quad else x_mm
-            grid_v = lambda meta: (triton.cdiv(V, meta["BLOCK_V"]),)
-            cutlass_multi_quad_rbf_kd_dw_kernel[grid_v](
-                x_mm, w_mm, b_arg, lse2_t_c, lse2_1_c, rel_a_kl_arg, rel_a_1,
-                max_s_buf, dw_fp32, db_fp32, q_arg,
-                w2_mean if has_quad else x_mm,
-                colsum,
-                N, V, D,
-                c_det_c if has_quad else 0.0,
-                x_mm.stride(0), x_mm.stride(1), x_mm.stride(2),
-                w_mm.stride(0), w_mm.stride(1),
-                dw_fp32.stride(0), dw_fp32.stride(1),
-                q_arg.stride(0), q_arg.stride(1), q_arg.stride(2),
-                lse2_t_c.stride(0),
-                inv_t,
-                E_EXITS=E,
-                D_PAD=d_pad,
-                EVEN_D=even_d,
-                EVEN_N=even_n,
-                PROB_SCALE=prob_scale,
-                USE_IEEE=use_ieee,
-                IS_TEMP_ONE=is_temp_one,
-                NEED_CE=need_ce,
-                HAS_BIAS=has_bias,
-                HAS_QUAD=has_quad,
-                HAS_ZLOSS=has_zloss,
-                NEEDS_DW=needs_dw,
-                NEEDS_DB=want_db,
-                FUSE_DW2=do_fuse,
-            )
+            if not do_skip_dense:
+                if do_fuse:
+                    coef_en = a_kl_eff.clone()
+                    if need_kl and K > 0:
+                        coef_en = coef_en + b_kl_eff.sum(dim=2)
+                    if has_zloss:
+                        coef_en = coef_en + z_coeff
+                    colsum = (c_det_c * (coef_en.unsqueeze(-1) * q_mm.float()).sum(dim=(0, 1))).contiguous()
+                else:
+                    colsum = torch.empty((1,), dtype=torch.float32, device=device)
+                grid_v = lambda meta: (triton.cdiv(V, meta["BLOCK_V"]),)
+                cutlass_multi_quad_rbf_kd_dw_kernel[grid_v](
+                    x_mm, w_mm, b_arg, lse2_t_c, lse2_1_c, rel_a_kl_arg, rel_a_1,
+                    max_s_buf, dw_fp32, db_fp32, q_arg,
+                    w2_mean if has_quad else x_mm,
+                    colsum,
+                    N, V, D,
+                    c_det_c if has_quad else 0.0,
+                    x_mm.stride(0), x_mm.stride(1), x_mm.stride(2),
+                    w_mm.stride(0), w_mm.stride(1),
+                    dw_fp32.stride(0), dw_fp32.stride(1),
+                    q_arg.stride(0), q_arg.stride(1), q_arg.stride(2),
+                    lse2_t_c.stride(0),
+                    inv_t,
+                    E_EXITS=E,
+                    D_PAD=d_pad,
+                    EVEN_D=even_d,
+                    EVEN_N=even_n,
+                    PROB_SCALE=prob_scale,
+                    USE_IEEE=use_ieee,
+                    IS_TEMP_ONE=is_temp_one,
+                    NEED_CE=need_ce,
+                    HAS_BIAS=has_bias,
+                    HAS_QUAD=has_quad,
+                    HAS_ZLOSS=has_zloss,
+                    NEEDS_DW=needs_dw,
+                    NEEDS_DB=want_db,
+                    FUSE_DW2=do_fuse,
+                    USE_TMA=use_tma_xq,
+                )
             if (need_kl and K > 0) or (need_ce and safe_t is not None):
                 t_arg = safe_t if safe_t is not None else idx_c[:, 0]
                 _multi_sparse_kd_dw_scatter_kernel[(N,)](
@@ -4924,6 +5572,7 @@ def _triton_multi_quad_rbf_kd_bwd_fake(
     bias: Optional[torch.Tensor] = None,
     quad_embs: Optional[torch.Tensor] = None,
     c_det: Optional[torch.Tensor] = None,
+    skip_dense: bool = False,
 ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     dev = x_all.device
     has_quad = quad_embs is not None and c_det is not None
@@ -4931,18 +5580,18 @@ def _triton_multi_quad_rbf_kd_bwd_fake(
     q_dtype = quad_embs.dtype if quad_embs is not None else x_all.dtype
     c_dtype = c_det.dtype if c_det is not None else torch.float32
     return (
-        torch.empty_like(x_all) if needs_dx else torch.empty((0,), dtype=x_all.dtype, device=dev),
-        torch.empty_like(weight) if needs_dw else torch.empty((0,), dtype=weight.dtype, device=dev),
-        torch.empty_like(bias) if (needs_db and bias is not None) else torch.empty((0,), dtype=b_dtype, device=dev),
-        torch.empty_like(quad_embs) if (needs_dq and has_quad) else torch.empty((0,), dtype=q_dtype, device=dev),
-        torch.empty_like(c_det) if (needs_dc and has_quad) else torch.empty((0,), dtype=c_dtype, device=dev),
+        torch.zeros_like(x_all) if needs_dx else torch.empty((0,), dtype=x_all.dtype, device=dev),
+        torch.zeros_like(weight) if needs_dw else torch.empty((0,), dtype=weight.dtype, device=dev),
+        torch.zeros_like(bias) if (needs_db and bias is not None) else torch.empty((0,), dtype=b_dtype, device=dev),
+        torch.zeros_like(quad_embs) if (needs_dq and has_quad) else torch.empty((0,), dtype=q_dtype, device=dev),
+        torch.zeros_like(c_det) if (needs_dc and has_quad) else torch.empty((0,), dtype=c_dtype, device=dev),
     )
 
 
 def _multi_kd_setup_context(ctx, inputs, output):
     (
-        x_all, weight, topk_idx, _topk_logits, targets, kl_mask, _teacher_logZ,
-        temperature, alpha, ignore_index, _tail_bucket, _kl_mode, _skew_alpha,
+        x_all, weight, topk_idx, _topk_logits, targets, kl_mask, teacher_logZ,
+        temperature, alpha, ignore_index, tail_bucket, kl_mode, _skew_alpha,
         bias, quad_embs, c_det, z_loss_weight,
     ) = inputs
     _, _, _, lse2_t, lse2_1, a_kl, b_kl, kl_denom, ce_denom = output
@@ -4955,6 +5604,15 @@ def _multi_kd_setup_context(ctx, inputs, output):
     ctx.alpha = float(alpha)
     ctx.ignore_index = int(ignore_index)
     ctx.z_loss_weight = float(z_loss_weight)
+    ctx.skip_dense = can_skip_dense_kd(
+        kl_mode=str(kl_mode),
+        tail_bucket=bool(tail_bucket),
+        temperature=float(temperature),
+        teacher_logZ=teacher_logZ,
+        has_targets=(targets is not None),
+        alpha=float(alpha),
+        z_loss_weight=float(z_loss_weight),
+    )
 
 
 def _multi_kd_backward(
@@ -5002,6 +5660,7 @@ def _multi_kd_backward(
         has_g_kl, has_g_ce, has_g_z,
         needs_dx, needs_dw, needs_db, needs_dq, needs_dc,
         bias, quad_embs, c_det,
+        bool(getattr(ctx, "skip_dense", False)),
     )
     return (
         g_x if needs_dx else None,
@@ -5060,10 +5719,7 @@ def triton_multi_quad_rbf_kd(
         raise ValueError(f"temperature must be > 0, got {temperature}")
     if not (0.0 <= alpha <= 1.0):
         raise ValueError(f"alpha must be in [0, 1], got {alpha}")
-    if kl_mode not in ("forward", "skew", "reverse", "jsd"):
-        raise ValueError(
-            f"Unknown kl_mode {kl_mode!r}. Expected 'forward', 'skew', 'reverse', or 'jsd'."
-        )
+    _validate_kd_mode_and_zloss(kl_mode, z_loss_weight)
     if not (0.0 <= skew_alpha < 1.0):
         raise ValueError(f"skew_alpha must be in [0, 1), got {skew_alpha}")
     if hidden_embs.ndim < 2:

@@ -30,6 +30,7 @@ shards are always standard `.zst` frames compatible with `zstd -d`.
 
 from __future__ import annotations
 
+import bisect
 import hashlib
 import json
 import os
@@ -64,6 +65,18 @@ FLAG_EXPLICIT_TARGETS = 1 << 0
 FLAG_HAS_LOGZ = 1 << 1
 FLAG_GOLD_INCLUDED = 1 << 2
 FLAG_COMPACT_STRIDE2 = 1 << 3
+
+# RFC 8878 standard Zstd skippable frame carrying a block-level seek index so
+# `_ShardChunkReader` can jump directly to each region/sequence block in O(1)
+# with 0 prefix-skip bytes (1.0x decode amp instead of 1.72-2.70x), while every
+# standard zstd decompressor (`zstd -d`, `read_logit_shard`) transparently skips it.
+ZSTD_SKIPPABLE_MAGIC = 0x184D2A5E
+BLOCK_INDEX_MAGIC = b"LEKDIDX1"
+BLOCK_INDEX_FOOTER_MAGIC = b"LEKDFTR1"
+BLOCK_INDEX_HEADER_STRUCT = struct.Struct("<8sIIII")
+BLOCK_INDEX_ENTRY_STRUCT = struct.Struct("<QQQ")
+BLOCK_INDEX_FOOTER_STRUCT = struct.Struct("<Q8s")
+DEFAULT_INDEX_BLOCK_BYTES = 2 * 1024 * 1024
 
 DEFAULT_VOCAB_SIZE = 248320
 # Recommended extraction width (swarm post #6 p5 / post #44 rank 6): k=16 keeps the
@@ -492,6 +505,108 @@ class _HashingFileWriter:
         return self._hasher.hexdigest()
 
 
+def _pack_block_index_skippable_frame(
+    entries: list[tuple[int, int, int]],
+    num_regions: int,
+) -> bytes:
+    """Serialize a block seek index inside an RFC 8878 Zstd skippable frame."""
+    header = BLOCK_INDEX_HEADER_STRUCT.pack(
+        BLOCK_INDEX_MAGIC, 1, int(num_regions), len(entries), 0
+    )
+    body = b"".join(
+        BLOCK_INDEX_ENTRY_STRUCT.pack(int(raw_off), int(comp_off), int(raw_sz))
+        for raw_off, comp_off, raw_sz in entries
+    )
+    payload_len = len(header) + len(body) + BLOCK_INDEX_FOOTER_STRUCT.size
+    footer = BLOCK_INDEX_FOOTER_STRUCT.pack(payload_len, BLOCK_INDEX_FOOTER_MAGIC)
+    skippable_hdr = struct.pack("<II", ZSTD_SKIPPABLE_MAGIC, payload_len)
+    return skippable_hdr + header + body + footer
+
+
+def _read_block_index(path: Path) -> Optional[list[tuple[int, int, int]]]:
+    """Read trailing RFC 8878 skippable-frame block index from a `.zst` shard, if present.
+
+    Returns a sorted list of `(raw_offset, comp_offset, raw_size)` entries, or `None`
+    for legacy single-frame shards (preserving 100% backward compatibility).
+    """
+    try:
+        file_size = path.stat().st_size
+        min_size = 8 + BLOCK_INDEX_HEADER_STRUCT.size + BLOCK_INDEX_FOOTER_STRUCT.size
+        if file_size < min_size:
+            return None
+        with path.open("rb") as f:
+            f.seek(file_size - BLOCK_INDEX_FOOTER_STRUCT.size)
+            ftr_bytes = f.read(BLOCK_INDEX_FOOTER_STRUCT.size)
+            if len(ftr_bytes) != BLOCK_INDEX_FOOTER_STRUCT.size:
+                return None
+            payload_len, ftr_magic = BLOCK_INDEX_FOOTER_STRUCT.unpack(ftr_bytes)
+            if ftr_magic != BLOCK_INDEX_FOOTER_MAGIC:
+                return None
+            frame_total = 8 + int(payload_len)
+            if payload_len < BLOCK_INDEX_HEADER_STRUCT.size + BLOCK_INDEX_FOOTER_STRUCT.size:
+                return None
+            if frame_total > file_size:
+                return None
+            f.seek(file_size - frame_total)
+            skip_hdr = f.read(8)
+            if len(skip_hdr) != 8:
+                return None
+            skip_magic, skip_sz = struct.unpack("<II", skip_hdr)
+            if skip_magic != ZSTD_SKIPPABLE_MAGIC or int(skip_sz) != int(payload_len):
+                return None
+            payload = f.read(int(payload_len))
+            if len(payload) != int(payload_len):
+                return None
+        idx_magic, idx_ver, _num_regions, num_entries, _reserved = (
+            BLOCK_INDEX_HEADER_STRUCT.unpack_from(payload, 0)
+        )
+        if idx_magic != BLOCK_INDEX_MAGIC or idx_ver != 1:
+            return None
+        expected_len = (
+            BLOCK_INDEX_HEADER_STRUCT.size
+            + int(num_entries) * BLOCK_INDEX_ENTRY_STRUCT.size
+            + BLOCK_INDEX_FOOTER_STRUCT.size
+        )
+        if expected_len != int(payload_len):
+            return None
+        entries: list[tuple[int, int, int]] = []
+        off = BLOCK_INDEX_HEADER_STRUCT.size
+        prev_raw = -1
+        for _ in range(int(num_entries)):
+            raw_off, comp_off, raw_sz = BLOCK_INDEX_ENTRY_STRUCT.unpack_from(payload, off)
+            off += BLOCK_INDEX_ENTRY_STRUCT.size
+            if raw_off < prev_raw or comp_off >= file_size:
+                return None
+            prev_raw = raw_off
+            entries.append((int(raw_off), int(comp_off), int(raw_sz)))
+        return entries
+    except OSError:
+        return None
+
+
+def _lookup_block_index(
+    entries: list[tuple[int, int, int]],
+    raw_offset: int,
+) -> Optional[tuple[int, int, int]]:
+    """Binary-search block index for the latest block with `block.raw_offset <= raw_offset`."""
+    if not entries:
+        return None
+    target = int(raw_offset)
+    # Find rightmost entry whose raw_offset <= target.
+    lo = 0
+    hi = len(entries)
+    while lo < hi:
+        mid = (lo + hi) // 2
+        if entries[mid][0] <= target:
+            lo = mid + 1
+        else:
+            hi = mid
+    idx = lo - 1
+    if idx < 0:
+        return None
+    return entries[idx]
+
+
 def write_logit_shard_with_sha256(
     path: str | Path,
     *,
@@ -509,9 +624,14 @@ def write_logit_shard_with_sha256(
     version: Optional[int] = None,
     zstd_level: int = 1,
     zstd_threads: int = 0,
+    index_block_bytes: int = DEFAULT_INDEX_BLOCK_BYTES,
 ) -> tuple[LogitShardHeader, int, int, str]:
     """Stream-compress and atomically write a `.zst` logit shard (`*.tmp -> *.zst`).
 
+    Writes independent zstd frames per header/region-block plus a trailing RFC 8878
+    skippable-frame block index (when `zstandard` is available and `index_block_bytes > 0`)
+    so `_ShardChunkReader` jumps directly to every region/sequence block with 0 prefix-skip
+    bytes while remaining 100% transparent to `zstd -d` and legacy readers.
     Avoids multi-GB `.tobytes()` / `b"".join()` copies and computes SHA-256 incrementally
     without re-reading the compressed shard from disk.
     Returns `(header, uncompressed_bytes, compressed_bytes, sha256_hex)`.
@@ -539,12 +659,49 @@ def write_logit_shard_with_sha256(
             # write_checksum=True: per-frame xxHash-64 content checksum, verified by
             # every reader at decompression time (catches silent bit-flips).
             cctx = _zstd.ZstdCompressor(level=int(zstd_level), threads=eff_threads, write_checksum=True)
+            blk_bytes = int(index_block_bytes)
             with tmp.open("wb") as raw_f:
                 hw = _HashingFileWriter(raw_f)
-                with cctx.stream_writer(hw, size=total_raw, closefd=False) as zw:
-                    for part in parts:
-                        if len(part) > 0:
-                            zw.write(part)
+                if blk_bytes > 0:
+                    entries: list[tuple[int, int, int]] = []
+                    cur_raw = 0
+                    num_seqs = int(hdr.num_seqs)
+                    for part_idx, part in enumerate(parts):
+                        plen = len(part)
+                        if plen == 0:
+                            continue
+                        if part_idx == 0:
+                            # Header frame.
+                            comp_off = hw.bytes_written
+                            with cctx.stream_writer(hw, size=plen, closefd=False) as zw:
+                                zw.write(part)
+                            entries.append((cur_raw, comp_off, plen))
+                            cur_raw += plen
+                        else:
+                            # Sequence-aligned independent zstd frames per region block.
+                            per_seq = (plen // num_seqs) if (num_seqs > 0 and (plen % num_seqs) == 0) else 0
+                            if per_seq > 0:
+                                step = max(per_seq, (blk_bytes // per_seq) * per_seq)
+                            else:
+                                step = blk_bytes
+                            mv_part = memoryview(part) if not isinstance(part, memoryview) else part
+                            off = 0
+                            while off < plen:
+                                end = min(off + step, plen)
+                                blk = mv_part[off:end]
+                                comp_off = hw.bytes_written
+                                with cctx.stream_writer(hw, size=len(blk), closefd=False) as zw:
+                                    zw.write(blk)
+                                entries.append((cur_raw, comp_off, len(blk)))
+                                cur_raw += len(blk)
+                                off = end
+                    skippable = _pack_block_index_skippable_frame(entries, num_regions=max(0, len(parts) - 1))
+                    hw.write(skippable)
+                else:
+                    with cctx.stream_writer(hw, size=total_raw, closefd=False) as zw:
+                        for part in parts:
+                            if len(part) > 0:
+                                zw.write(part)
                 raw_f.flush()
                 os.fsync(raw_f.fileno())
                 comp_sz = hw.bytes_written
@@ -585,6 +742,7 @@ def write_logit_shard(
     version: Optional[int] = None,
     zstd_level: int = 1,
     zstd_threads: int = 0,
+    index_block_bytes: int = DEFAULT_INDEX_BLOCK_BYTES,
 ) -> tuple[LogitShardHeader, int, int]:
     """Compress and atomically write a `.zst` logit shard (`*.tmp -> *.zst`).
 
@@ -606,6 +764,7 @@ def write_logit_shard(
         version=version,
         zstd_level=zstd_level,
         zstd_threads=zstd_threads,
+        index_block_bytes=index_block_bytes,
     )
     return hdr, raw_sz, comp_sz
 
@@ -1696,16 +1855,30 @@ def _rng_state_from_list(state: Any) -> Any:
 class _ZstdRegionStream:
     """Forward-only decompressed byte stream positioned at an absolute offset of a `.zst` shard.
 
-    zstd frames are forward-only, so reaching `offset` costs one decompress-and-discard
-    pass over the preceding bytes (done once at open); afterwards the stream reads
-    sequentially. `close()` releases the zstd reader and the file descriptor promptly.
+    When a block-index entry is supplied (`compressed_offset` + `block_raw_offset`),
+    the underlying file seeks directly in O(1) to that compressed zstd frame and only
+    skips `offset - block_raw_offset` bytes (0 bytes at region/block boundaries,
+    eliminating the 1.72-2.70x prefix-skip decode amplification). Legacy single-frame
+    shards without a block index fall back to skipping from byte 0. `close()` releases
+    the zstd reader and the file descriptor promptly.
     """
 
-    def __init__(self, path: Path, offset: int) -> None:
+    def __init__(
+        self,
+        path: Path,
+        offset: int,
+        *,
+        compressed_offset: int = 0,
+        block_raw_offset: int = 0,
+    ) -> None:
         if _zstd is None:
             raise RuntimeError("chunked shard streaming requires the `zstandard` package")
+        self.skipped_bytes: int = 0
         self._f = open(path, "rb")
         try:
+            comp_off = int(compressed_offset)
+            if comp_off > 0:
+                self._f.seek(comp_off)
             self._reader = _zstd.ZstdDecompressor().stream_reader(
                 self._f, read_across_frames=True
             )
@@ -1714,7 +1887,12 @@ class _ZstdRegionStream:
             raise
         self._closed = False
         try:
-            self._skip_exact(int(offset))
+            skip_n = int(offset) - int(block_raw_offset)
+            if skip_n < 0:
+                raise ValueError(
+                    f"Invalid block_raw_offset {block_raw_offset} > target offset {offset}"
+                )
+            self._skip_exact(skip_n)
         except BaseException:
             self.close()
             raise
@@ -1725,7 +1903,9 @@ class _ZstdRegionStream:
             chunk = self._reader.read(min(1 << 20, remaining))
             if not chunk:
                 raise ValueError("Truncated logit shard: unexpected EOF while seeking")
-            remaining -= len(chunk)
+            got = len(chunk)
+            remaining -= got
+            self.skipped_bytes += got
 
     def read_exact(self, n: int) -> bytes:
         n = int(n)
@@ -1830,9 +2010,26 @@ class _ShardChunkReader:
             logz_off = lp_off + n_pos * top_k * 2
             regions.append(("topk_logz", logz_off, lsteps * 2, "<f2"))
         self._pos = start_seq
+        self._block_index = _read_block_index(self.path)
+        self.indexed = self._block_index is not None
         try:
             for name, region_off, per_seq, dtype in regions:
-                stream = _ZstdRegionStream(self.path, region_off + start_seq * per_seq)
+                target_off = region_off + start_seq * per_seq
+                blk = (
+                    _lookup_block_index(self._block_index, target_off)
+                    if self._block_index is not None
+                    else None
+                )
+                if blk is not None:
+                    blk_raw, blk_comp, _blk_sz = blk
+                    stream = _ZstdRegionStream(
+                        self.path,
+                        target_off,
+                        compressed_offset=blk_comp,
+                        block_raw_offset=blk_raw,
+                    )
+                else:
+                    stream = _ZstdRegionStream(self.path, target_off)
                 chunk_seqs = max(1, min(4096, int(chunk_target_bytes) // max(1, per_seq)))
                 self._regions.append(
                     {
@@ -1842,6 +2039,7 @@ class _ShardChunkReader:
                         "dtype": dtype,
                         "chunk_seqs": chunk_seqs,
                         "buf": bytearray(),
+                        "buf_cursor": 0,
                         "buf_s0": start_seq,
                     }
                 )
@@ -1854,11 +2052,16 @@ class _ShardChunkReader:
         return int(self.header.num_seqs)
 
     @property
+    def skipped_bytes(self) -> int:
+        """Total bytes decompressed-and-discarded on open across all active region streams."""
+        return sum(int(getattr(r["stream"], "skipped_bytes", 0)) for r in self._regions)
+
+    @property
     def buffered_bytes(self) -> int:
         if self._whole is not None:
             raw = self._whole._raw_buf
             return len(raw) if raw is not None else 0
-        return sum(len(r["buf"]) for r in self._regions)
+        return sum(len(r["buf"]) - int(r.get("buf_cursor", 0)) for r in self._regions)
 
     def _validate_chunk_unlocked(self, name: str, data: bytes, dtype: str) -> None:
         arr = np.frombuffer(data, dtype=dtype)
@@ -1878,14 +2081,29 @@ class _ShardChunkReader:
         total_seqs = int(self.header.num_seqs)
         buf: bytearray = region["buf"]
         while True:
-            buf_end_seq = region["buf_s0"] + len(buf) // per_seq
+            cursor = int(region["buf_cursor"])
+            unread_bytes = len(buf) - cursor
+            buf_end_seq = region["buf_s0"] + unread_bytes // per_seq
             if buf_end_seq >= upto_seq or buf_end_seq >= total_seqs:
                 return
+            # Advance cursor in O(1) instead of O(N) `del buf[:consumed]`.
             consumed = (self._pos - region["buf_s0"]) * per_seq
             if consumed > 0:
-                del buf[:consumed]
+                cursor += consumed
+                region["buf_cursor"] = cursor
                 region["buf_s0"] = self._pos
-                buf_end_seq = region["buf_s0"] + len(buf) // per_seq
+            if cursor >= len(buf):
+                buf.clear()
+                region["buf_cursor"] = 0
+                cursor = 0
+            elif cursor >= (len(buf) >> 1):
+                # Amortized O(1) compaction only when at least half the buffer is consumed.
+                new_buf = bytearray(memoryview(buf)[cursor:])
+                region["buf"] = new_buf
+                buf = new_buf
+                region["buf_cursor"] = 0
+                cursor = 0
+            buf_end_seq = region["buf_s0"] + (len(buf) - cursor) // per_seq
             want_seqs = min(region["chunk_seqs"], total_seqs - buf_end_seq)
             if want_seqs <= 0:
                 return
@@ -1930,7 +2148,8 @@ class _ShardChunkReader:
         for region in self._regions:
             self._fill_region_unlocked(region, s1)
             per_seq = region["per_seq"]
-            off = (s0 - region["buf_s0"]) * per_seq
+            cursor = int(region["buf_cursor"])
+            off = cursor + (s0 - region["buf_s0"]) * per_seq
             need = n * per_seq
             buf: bytearray = region["buf"]
             if off < 0 or off + need > len(buf):
@@ -1941,9 +2160,18 @@ class _ShardChunkReader:
             try:
                 view = np.frombuffer(mv, dtype=region["dtype"])
                 arrays[region["name"]] = view.copy() if copy else view
+                if copy:
+                    del view
             finally:
                 if copy:
                     mv.release()
+            # O(1) cursor advance (no bytearray shift).
+            new_cursor = off + need
+            region["buf_cursor"] = new_cursor
+            region["buf_s0"] = s1
+            if copy and new_cursor >= len(buf):
+                buf.clear()
+                region["buf_cursor"] = 0
         self._pos = s1
         hdr = self.header
         lsteps = hdr.logit_steps
