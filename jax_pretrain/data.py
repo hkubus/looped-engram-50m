@@ -886,7 +886,7 @@ class StreamingShardStream:
         val_batches: int = 0,
         source_weights: Optional[dict[str, float] | str] = None,
         cache_dir: Optional[str | Path] = None,
-        max_tmp_shards: int = 2,
+        max_tmp_shards: Optional[int] = None,
         vocab_size: Optional[int] = None,
     ) -> None:
         self.seq_len = int(seq_len)
@@ -901,6 +901,11 @@ class StreamingShardStream:
             cache_dir = os.environ.get("JAX_PRETRAIN_CACHE_DIR") or (
                 Path(os.environ.get("TMPDIR", "/tmp")) / "jax_pretrain_shards"
             )
+        # Default cache depth: one shard per data source plus one spare, so weighted
+        # multi-source interleaving never thrashes the LRU (the old fixed default of
+        # 2 evicted in-flight shards across 3+ sources).
+        if max_tmp_shards is None:
+            max_tmp_shards = len(self.sources) + 1
         self._cache = _TmpShardCache(cache_dir, max_shards=max_tmp_shards)
 
         chunk_len = self.seq_len + 1

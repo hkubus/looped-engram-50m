@@ -259,6 +259,10 @@ def load_checkpoint(
         model, device=device, dtype=dtype, engram_device_arg=engram_device_arg
     )
     model.eval()
+    # Inference-only load: freeze params so decode runs under no_grad hit the
+    # cached quad-RBF w_h2 path instead of rebuilding the [V, D] Hermite-2
+    # weight every token, and no autograd graph is retained per step.
+    model.requires_grad_(False)
 
     param_counts = count_parameters(model)
     step = payload.get("step")
@@ -712,39 +716,43 @@ def sample_next_token_batch(
         stacked = torch.stack(scores_rows)
         return [int(t) for t in stacked.argmax(dim=-1).tolist()]
 
-    scaled_rows: list[torch.Tensor] = []
-    for i in range(bsz):
-        scores = scores_rows[i] / float(temperature)
-        if xtc_probability > 0.0:
-            scores = apply_xtc_filter(
-                scores,
+    # Stack once and apply the row-independent filters (temperature scaling, min-p,
+    # top-k, top-p) as batched [B, V] ops along dim=-1. Each row's values are the
+    # same reductions the per-row 1D ops performed, but this costs O(1) kernel
+    # launches per filter instead of O(bsz) full-vocab sorts/topk per decode step.
+    scores = torch.stack(scores_rows) / float(temperature)
+    if xtc_probability > 0.0:
+        # XTC draws a per-row host-side Bernoulli, so it stays a per-row loop;
+        # it is disabled by default and only touches rows when enabled.
+        for i in range(bsz):
+            scores[i] = apply_xtc_filter(
+                scores[i],
                 threshold=xtc_threshold,
                 probability=xtc_probability,
                 in_think=in_think_batch[i],
             )
-        if min_p is not None and 0.0 < min_p < 1.0:
-            probs_mp = F.softmax(scores, dim=-1)
-            max_p = probs_mp.max()
-            cutoff = float(min_p) * max_p
-            scores = scores.masked_fill(probs_mp < cutoff, float("-inf"))
-        if top_k is not None and top_k > 0 and top_k < scores.shape[-1]:
-            kth_vals, _ = torch.topk(scores, int(top_k))
-            min_val = kth_vals[-1]
-            scores = scores.masked_fill(scores < min_val, float("-inf"))
-        if top_p is not None and 0.0 < top_p < 1.0:
-            sorted_scores, sorted_idx = torch.sort(scores, descending=True)
-            probs = F.softmax(sorted_scores, dim=-1)
-            cum_probs = torch.cumsum(probs, dim=-1)
-            # Keep at least the highest-probability token.
-            remove_mask = cum_probs > float(top_p)
-            remove_mask[1:] = remove_mask[:-1].clone()
-            remove_mask[0] = False
-            sorted_scores = sorted_scores.masked_fill(remove_mask, float("-inf"))
-            scores = torch.full_like(scores, float("-inf"))
-            scores.scatter_(0, sorted_idx, sorted_scores)
-        scaled_rows.append(scores)
+    if min_p is not None and 0.0 < min_p < 1.0:
+        probs_mp = F.softmax(scores, dim=-1)
+        max_p = probs_mp.max(dim=-1, keepdim=True).values
+        cutoff = float(min_p) * max_p
+        scores = scores.masked_fill(probs_mp < cutoff, float("-inf"))
+    if top_k is not None and top_k > 0 and top_k < scores.shape[-1]:
+        kth_vals, _ = torch.topk(scores, int(top_k), dim=-1)
+        min_val = kth_vals[..., -1:]
+        scores = scores.masked_fill(scores < min_val, float("-inf"))
+    if top_p is not None and 0.0 < top_p < 1.0:
+        sorted_scores, sorted_idx = torch.sort(scores, dim=-1, descending=True)
+        probs = F.softmax(sorted_scores, dim=-1)
+        cum_probs = torch.cumsum(probs, dim=-1)
+        # Keep at least the highest-probability token.
+        remove_mask = cum_probs > float(top_p)
+        remove_mask[..., 1:] = remove_mask[..., :-1].clone()
+        remove_mask[..., 0] = False
+        sorted_scores = sorted_scores.masked_fill(remove_mask, float("-inf"))
+        scores = torch.full_like(scores, float("-inf"))
+        scores.scatter_(-1, sorted_idx, sorted_scores)
 
-    probs_batch = F.softmax(torch.stack(scaled_rows), dim=-1)
+    probs_batch = F.softmax(scores, dim=-1)
     bad = (~torch.isfinite(probs_batch).any(dim=-1)) | (probs_batch.sum(dim=-1) <= 0)
     raw_argmax = logits_batch.float().argmax(dim=-1)
     onehot = F.one_hot(raw_argmax, num_classes=probs_batch.shape[-1]).to(probs_batch.dtype)
@@ -859,6 +867,41 @@ def _supports_quad_projection(model) -> bool:
 
 
 def stream_generate(
+    model: nn.Module,
+    tokenizer,
+    prompt_ids: list[int],
+    gen_cfg: GenerationConfig,
+    cfg: ModelConfig,
+    device: torch.device,
+    dtype: torch.dtype,
+    *,
+    cancel_event: Optional[threading.Event] = None,
+    on_stats: Optional[Callable[[GenerationStats], None]] = None,
+) -> Iterator[str]:
+    """Stream generated text deltas token-by-token using `LoopedKVCache`.
+
+    Calls `on_stats(GenerationStats)` once generation finishes (normal stop, max tokens,
+    or cancel).
+
+    The whole iteration runs under `torch.no_grad()`: decorating a generator function
+    would only cover the call that creates the generator, not the per-`next()` execution
+    where the model forward actually runs, so the context wraps `yield from` here.
+    """
+    with torch.no_grad():
+        yield from _stream_generate_impl(
+            model,
+            tokenizer,
+            prompt_ids,
+            gen_cfg,
+            cfg,
+            device,
+            dtype,
+            cancel_event=cancel_event,
+            on_stats=on_stats,
+        )
+
+
+def _stream_generate_impl(
     model: nn.Module,
     tokenizer,
     prompt_ids: list[int],

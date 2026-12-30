@@ -20,6 +20,7 @@ Design notes:
 from __future__ import annotations
 
 import hashlib
+import io
 import json
 import os
 import pickle
@@ -29,6 +30,7 @@ import subprocess
 import tarfile
 import tempfile
 import threading
+import time
 import urllib.parse
 import uuid
 from pathlib import Path
@@ -568,8 +570,8 @@ def _join_url(base_url: str, name: str) -> str:
 # ---------------------------------------------------------------------------
 
 
-def _save_opt_state(path: Path, opt_state: Any) -> dict[str, Any]:
-    """Flatten an Optax state pytree to npz leaves + pickled treedef (bit-for-bit restore)."""
+def _opt_state_arrays(opt_state: Any) -> tuple[dict[str, np.ndarray], dict[str, Any]]:
+    """Flatten an Optax state pytree to npz leaf arrays + restore metadata."""
     import jax
 
     leaves, treedef = jax.tree_util.tree_flatten(opt_state)
@@ -600,6 +602,17 @@ def _save_opt_state(path: Path, opt_state: Any) -> dict[str, Any]:
     arrays["__leaf_meta__"] = np.frombuffer(
         json.dumps(leaf_meta).encode("utf-8"), dtype=np.uint8
     )
+    info = {
+        "num_leaves": len(leaves),
+        "treedef_pickle_sha256": hashlib.sha256(treedef_bytes).hexdigest(),
+        "treedef_pickle_bytes": len(treedef_bytes),
+    }
+    return arrays, info
+
+
+def _save_opt_state(path: Path, opt_state: Any) -> dict[str, Any]:
+    """Flatten an Optax state pytree to npz leaves + pickled treedef (bit-for-bit restore)."""
+    arrays, info = _opt_state_arrays(opt_state)
     tmp = _unique_tmp_path(path)
     try:
         with open(tmp, "wb") as f:
@@ -613,11 +626,7 @@ def _save_opt_state(path: Path, opt_state: Any) -> dict[str, Any]:
         except OSError:
             pass
         raise
-    return {
-        "num_leaves": len(leaves),
-        "treedef_pickle_sha256": hashlib.sha256(treedef_bytes).hexdigest(),
-        "treedef_pickle_bytes": len(treedef_bytes),
-    }
+    return info
 
 
 def _restore_leaf_dtype(arr: np.ndarray, dtype_str: str) -> np.ndarray:
@@ -915,6 +924,105 @@ def _extract_tar(tar_path: Path, dst_dir: Path) -> None:
             tf.extractall(dst_dir)
 
 
+def _tar_add_bytes(tf: tarfile.TarFile, name: str, data: bytes) -> None:
+    info = tarfile.TarInfo(name)
+    info.size = len(data)
+    info.mtime = int(time.time())
+    tf.addfile(info, io.BytesIO(data))
+
+
+def _save_jax_checkpoint_tar_streaming(
+    path: Path,
+    params: dict[str, Any],
+    opt_state: Any,
+    cfg: Any,
+    *,
+    step: int,
+    tokens_seen: int,
+    val_ppl: Optional[float],
+    best_val_ppl: Optional[float],
+    rng_key: Any,
+    data_state: Optional[dict[str, Any]],
+    param_counts: Optional[dict[str, int]],
+    canon_table: Optional[np.ndarray],
+    extra_meta: Optional[dict[str, Any]],
+) -> Path:
+    """Write a .tar checkpoint in ONE pass, streaming members straight into the archive.
+
+    The legacy path builds the full file set in a mkdtemp() directory and then re-reads
+    it into the tar (3x disk IO for 1.5-2+ GB checkpoints, blocking the training loop
+    every ckpt-every steps). This serializes each member to memory and writes it
+    directly into the archive (1x IO), then atomically renames into place. Member
+    names and bytes match the directory layout exactly, so `load_jax_checkpoint`
+    reads streaming and legacy archives interchangeably. `.pt` export is not
+    supported here (callers use the directory path for exports).
+    """
+    arrays = {k: np.ascontiguousarray(_param_to_numpy(v)) for k, v in params.items()}
+    try:
+        from safetensors.numpy import save as st_save_bytes
+
+        params_bytes = st_save_bytes(arrays)
+        params_name = "params.safetensors"
+    except Exception:
+        buf = io.BytesIO()
+        np.savez(buf, **arrays)
+        params_bytes = buf.getvalue()
+        params_name = "params.npz"
+
+    meta: dict[str, Any] = {
+        "format": "jax_pretrain_checkpoint",
+        "format_version": CHECKPOINT_FORMAT_VERSION,
+        "config": cfg.to_dict() if (cfg is not None and hasattr(cfg, "to_dict")) else None,
+        "step": int(step),
+        "tokens_seen": int(tokens_seen),
+        "val_ppl": val_ppl,
+        "best_val_ppl": best_val_ppl,
+        "param_counts": param_counts or {},
+        "rng_key": _serialize_rng_key(rng_key),
+        "data_state": _to_jsonable(data_state) if data_state is not None else None,
+        "files": {},
+    }
+    meta["files"]["params"] = params_name
+
+    members: list[tuple[str, bytes]] = [(params_name, params_bytes)]
+    if opt_state is not None:
+        opt_arrays, opt_info = _opt_state_arrays(opt_state)
+        buf = io.BytesIO()
+        np.savez(buf, **opt_arrays)
+        members.append(("opt_state.npz", buf.getvalue()))
+        meta["files"]["opt_state"] = "opt_state.npz"
+        meta["opt_treedef_spec"] = opt_info
+    else:
+        meta["opt_treedef_spec"] = None
+
+    if canon_table is not None:
+        buf = io.BytesIO()
+        np.save(buf, np.asarray(canon_table, dtype=np.int64))
+        members.append(("canon_table.npy", buf.getvalue()))
+        meta["files"]["canon_table"] = "canon_table.npy"
+
+    if extra_meta:
+        meta["extra"] = _to_jsonable(extra_meta)
+
+    members.append(("meta.json", json.dumps(meta, indent=2, sort_keys=True).encode("utf-8")))
+
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = _unique_tmp_path(path)
+    mode = "w:gz" if path.name.endswith((".tar.gz", ".tgz")) else "w"
+    try:
+        with tarfile.open(tmp, mode) as tf:
+            for name, data in members:
+                _tar_add_bytes(tf, name, data)
+        os.replace(tmp, path)
+    except Exception:
+        try:
+            tmp.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
+    return path
+
+
 def save_jax_checkpoint(
     path: str | Path,
     params: dict[str, Any],
@@ -951,6 +1059,24 @@ def save_jax_checkpoint(
     path = Path(path)
     is_tar = path.name.endswith((".tar", ".tar.gz", ".tgz"))
     if is_tar:
+        if not export_pt:
+            # Single-pass streaming tar (no mkdtemp build dir + re-read): 1x disk IO
+            # instead of 3x for multi-GB checkpoints.
+            return _save_jax_checkpoint_tar_streaming(
+                path,
+                params,
+                opt_state,
+                cfg,
+                step=step,
+                tokens_seen=tokens_seen,
+                val_ppl=val_ppl,
+                best_val_ppl=best_val_ppl,
+                rng_key=rng_key,
+                data_state=data_state,
+                param_counts=param_counts,
+                canon_table=canon_table,
+                extra_meta=extra_meta,
+            )
         tmp_dir = Path(tempfile.mkdtemp(prefix="jax_ckpt_build_"))
         try:
             _save_jax_checkpoint_dir(

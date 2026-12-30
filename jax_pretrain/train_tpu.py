@@ -27,6 +27,7 @@ from __future__ import annotations
 
 import argparse
 import ast
+import concurrent.futures
 import gc
 import json
 import math
@@ -222,6 +223,7 @@ def _make_train_step(
     num_loops: Optional[int],
     sharding: _Sharding,
     opt_sharding_tree: Any,
+    use_splash_attn: bool = False,
 ) -> Any:
     """Build the JIT-compiled train step.
 
@@ -248,6 +250,7 @@ def _make_train_step(
             remat_core=remat_core,
             deep_supervision=deep_supervision,
             chunk_size=ce_chunk_size,
+            use_splash_attn=use_splash_attn,
         )
         return total_loss, aux
 
@@ -257,14 +260,17 @@ def _make_train_step(
         grad_norm = optax.global_norm(grads)
         finite = jnp.isfinite(loss) & jnp.isfinite(final_loss) & jnp.isfinite(grad_norm)
         updates, new_opt_state = tx.update(grads, opt_state, params)
+
         # NaN/Inf guard: a non-finite step never corrupts params or optimizer state.
-        updates = jax.tree_util.tree_map(
-            lambda u: jnp.where(finite, u, jnp.zeros_like(u)), updates
-        )
-        new_opt_state = jax.tree_util.tree_map(
-            lambda n, o: jnp.where(finite, n, o), new_opt_state, opt_state
-        )
-        new_params = optax.apply_updates(params, updates)
+        # lax.cond selects whole pytrees instead of running a full-tree jnp.where
+        # over updates + optimizer state (~5.8 GB of traffic) on every healthy step.
+        def _commit(_):
+            return optax.apply_updates(params, updates), new_opt_state
+
+        def _rollback(_):
+            return params, opt_state
+
+        new_params, new_opt_state = jax.lax.cond(finite, _commit, _rollback, operand=None)
         # Quad-RBF guardrail: project the raw quad_c_det parameter back into the
         # gradient-live open interval after every optimizer step (matches
         # model.py's post-step projection; keeps legacy out-of-range raw values
@@ -290,18 +296,29 @@ def _make_train_step(
 
         batch_sharding = sharding.data
     else:
+        inv_grad_accum = 1.0 / float(grad_accum)
+
+        def loss_fn_scaled(params, mb, key):
+            total_loss, aux = loss_fn(params, mb, key)
+            # Fold the 1/grad_accum scaling into the differentiated loss so the scan
+            # accumulates pre-scaled grads (no full-tree divide after the scan); the
+            # unscaled loss rides along in aux for logging/metrics.
+            aux = dict(aux)
+            aux["total_loss"] = total_loss
+            return total_loss * inv_grad_accum, aux
+
+        grad_fn_scaled = jax.value_and_grad(loss_fn_scaled, has_aux=True)
 
         def step_impl(params, opt_state, rng_key, mbs):
             def body(carry, mb):
                 grad_acc, key = carry
                 key, subkey = jax.random.split(key)  # fresh dropout RNG per microbatch
-                (loss, aux), g = grad_fn(params, mb, subkey)
+                (_loss_scaled, aux), g = grad_fn_scaled(params, mb, subkey)
                 grad_acc = jax.tree_util.tree_map(jnp.add, grad_acc, g)
-                return (grad_acc, key), (loss, aux["final_loss"])
+                return (grad_acc, key), (aux["total_loss"], aux["final_loss"])
 
             init_carry = (jax.tree_util.tree_map(jnp.zeros_like, params), rng_key)
             (grads, rng_key), (losses, final_losses) = jax.lax.scan(body, init_carry, mbs)
-            grads = jax.tree_util.tree_map(lambda g: g / float(grad_accum), grads)
             new_params, new_opt_state, metrics = _apply(
                 grads, params, opt_state, jnp.mean(losses), jnp.mean(final_losses)
             )
@@ -334,6 +351,7 @@ def _make_eval_step(
     ce_chunk_size: int,
     num_loops: Optional[int],
     sharding: _Sharding,
+    use_splash_attn: bool = False,
 ) -> Any:
     """JIT-compiled validation step (final exit only, no dropout, no remat)."""
 
@@ -353,6 +371,7 @@ def _make_eval_step(
             remat_core=False,
             deep_supervision="final_only",
             chunk_size=ce_chunk_size,
+            use_splash_attn=use_splash_attn,
         )
         return loss
 
@@ -557,7 +576,17 @@ def build_parser() -> argparse.ArgumentParser:
         default=0,
         help="Absolute 1-based step of the r switch (0 = derive from switch-frac; persisted in checkpoints)",
     )
-    p.add_argument("--shard-engram", action="store_true", help="FSDP-style row sharding of divisible Engram tables across the data mesh axis")
+    p.add_argument("--shard-engram", action=argparse.BooleanOptionalAction, default=False,
+                   help="FSDP-style row sharding of divisible Engram tables across the data mesh axis "
+                        "(default off: replicated tables avoid a full-table all-gather per forward)")
+    p.add_argument(
+        "--use-splash-attn",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="Dispatch attention to Pallas SplashAttention (fused bwd kernel) instead of the "
+        "XLA reference path that materializes [B, H, T, T] scores. Default: on for TPU "
+        "backends, off elsewhere (--no-use-splash-attn force-disables).",
+    )
     # logging / eval / checkpointing
     p.add_argument("--log-every", type=int, default=10)
     p.add_argument("--eval-every", type=int, default=200, help="0 disables validation")
@@ -596,6 +625,21 @@ def main(argv: Optional[list[str]] = None) -> int:
         raise SystemExit(f"[train_tpu] FATAL: --min-lr-ratio must be in [0, 1], got {args.min_lr_ratio}")
     out_dir = Path(args.out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
+
+    # Persistent XLA compilation cache: Kaggle resumes otherwise pay a multi-minute
+    # recompile per lease. Honors an explicit JAX_COMPILATION_CACHE_DIR if set.
+    if not os.environ.get("JAX_COMPILATION_CACHE_DIR"):
+        xla_cache_dir = out_dir / "xla_compilation_cache"
+        xla_cache_dir.mkdir(parents=True, exist_ok=True)
+        jax.config.update("jax_compilation_cache_dir", str(xla_cache_dir))
+
+    # SplashAttention default: on for TPU backends (avoids materializing
+    # [B, H, T, T] fp32 attention scores per layer), off elsewhere.
+    use_splash_attn = (
+        bool(args.use_splash_attn)
+        if args.use_splash_attn is not None
+        else (jax.default_backend() == "tpu")
+    )
 
     # Hard guard: torch/torch_xla must never be imported in the JAX training
     # process (they conflict with JAX over TPU host resources on Kaggle TPU VMs
@@ -788,6 +832,13 @@ def main(argv: Optional[list[str]] = None) -> int:
     loader = None
     uploader = None
     metrics_file = None
+    save_executor: Optional[concurrent.futures.ThreadPoolExecutor] = None
+    save_futures: list[concurrent.futures.Future] = []
+
+    def _join_saves() -> None:
+        while save_futures:
+            save_futures.pop(0).result()  # propagates worker exceptions here
+
     step = start_step
     stop_reason = "completed"
     try:
@@ -797,7 +848,9 @@ def main(argv: Optional[list[str]] = None) -> int:
             cfg=cfg,
             use_engram=bool(cfg.use_engram),
             canon_table=canon_table,
-            prefetch_batches=args.prefetch_batches,
+            # Prefetch depth must cover the whole grad-accum scan (default 4 < 8
+            # stalled the TPU on host hashing every step); floor at 16 batches.
+            prefetch_batches=max(int(args.prefetch_batches), 16, int(args.grad_accum) * 2),
             num_workers=args.num_workers,
         )
         _log_phase("data loader init", _t_phase, t_wall0)
@@ -877,6 +930,7 @@ def main(argv: Optional[list[str]] = None) -> int:
                 num_loops=r,
                 sharding=sharding,
                 opt_sharding_tree=opt_sharding_tree,
+                use_splash_attn=use_splash_attn,
             )
             for r in r_values
         }
@@ -888,6 +942,7 @@ def main(argv: Optional[list[str]] = None) -> int:
                     ce_chunk_size=args.ce_chunk_size,
                     num_loops=r,
                     sharding=sharding,
+                    use_splash_attn=use_splash_attn,
                 )
                 for r in r_values
             }
@@ -977,33 +1032,56 @@ def main(argv: Optional[list[str]] = None) -> int:
         def _host_opt_state() -> Any:
             return jax.tree_util.tree_map(_to_host_numpy, opt_state)
 
-        def save_resume_checkpoint(step: int, tokens: int, val_ppl, best_val_ppl) -> Path:
+        # Background checkpoint writer: host payloads are snapshotted on the calling
+        # thread (device_get is blocking anyway), then the tar write + link + upload +
+        # rotation run on a single worker thread so multi-GB checkpoint IO overlaps
+        # subsequent training steps instead of blocking the loop. A single worker
+        # keeps saves ordered; synchronous saves join pending work first.
+        save_executor = concurrent.futures.ThreadPoolExecutor(max_workers=1)
+
+        def save_resume_checkpoint(
+            step: int, tokens: int, val_ppl, best_val_ppl, *, background: bool = False
+        ) -> Optional[Path]:
             tar_path = out_dir / f"ckpt_step_{step}.tar"
-            ckpt.save_jax_checkpoint(
-                tar_path,
-                _host_params(),
-                _host_opt_state(),
-                cfg,
-                step=step,
-                tokens_seen=tokens,
-                val_ppl=val_ppl,
-                best_val_ppl=best_val_ppl,
-                rng_key=rng_key,
-                data_state=_data_state(),
-                param_counts=param_counts,
-                canon_table=canon_table,
-                export_pt=False,
-                extra_meta={"loop_curriculum": lc_spec},
-            )
-            _link_or_copy(tar_path, out_dir / "ckpt_latest_jax.tar")
-            _upload(tar_path, "ckpt_latest_jax.tar")
-            if args.backup_dir:
-                ckpt.backup_checkpoint(tar_path, backup_dir=args.backup_dir)
-            protected = uploader.pending_paths() if uploader is not None else None
-            ckpt.cleanup_old_checkpoints(
-                out_dir, keep_last=args.keep_last, protected_paths=protected
-            )
-            return tar_path
+            # Snapshot everything the save needs NOW: rng_key is rebound every step,
+            # so a background closure must not read the live variable later.
+            host_params = _host_params()
+            host_opt = _host_opt_state()
+            host_rng = _to_host_numpy(rng_key)
+            host_data_state = _data_state()
+
+            def _do_save() -> Path:
+                ckpt.save_jax_checkpoint(
+                    tar_path,
+                    host_params,
+                    host_opt,
+                    cfg,
+                    step=step,
+                    tokens_seen=tokens,
+                    val_ppl=val_ppl,
+                    best_val_ppl=best_val_ppl,
+                    rng_key=host_rng,
+                    data_state=host_data_state,
+                    param_counts=param_counts,
+                    canon_table=canon_table,
+                    export_pt=False,
+                    extra_meta={"loop_curriculum": lc_spec},
+                )
+                _link_or_copy(tar_path, out_dir / "ckpt_latest_jax.tar")
+                _upload(tar_path, "ckpt_latest_jax.tar")
+                if args.backup_dir:
+                    ckpt.backup_checkpoint(tar_path, backup_dir=args.backup_dir)
+                protected = uploader.pending_paths() if uploader is not None else None
+                ckpt.cleanup_old_checkpoints(
+                    out_dir, keep_last=args.keep_last, protected_paths=protected
+                )
+                return tar_path
+
+            if background:
+                save_futures.append(save_executor.submit(_do_save))
+                return None
+            _join_saves()
+            return _do_save()
 
         def export_pt_file(path: Path, step: int, tokens: int, val_ppl, best_val_ppl) -> bool:
             """Export a .pt via an isolated subprocess so torch never enters this process.
@@ -1186,6 +1264,10 @@ def main(argv: Optional[list[str]] = None) -> int:
             loop_curriculum_num_loops(lc_spec, start_step + 1) if lc_spec is not None else num_loops
         )
         last_r: Optional[int] = cur_r
+        # First micro-batch is fetched before the loop; subsequent fetches are
+        # issued right after each step launch so host hashing/H2D overlaps the
+        # in-flight device step (see inside the loop).
+        mb = fetch_step_batch()
         while step < total_steps:
             if stop_flag["requested"]:
                 stop_reason = "signal"
@@ -1216,7 +1298,6 @@ def main(argv: Optional[list[str]] = None) -> int:
             train_step = train_steps[cur_r]
 
             t0 = time.perf_counter()
-            mb = fetch_step_batch()
             if not first_step_done:
                 # First call triggers XLA compilation — log before/after with host RSS
                 # so a silent OOM/SIGKILL during compile is diagnosable from the log.
@@ -1230,6 +1311,12 @@ def main(argv: Optional[list[str]] = None) -> int:
             if not first_step_done:
                 first_step_done = True
                 _log_phase("xla compile + step 1", _t_compile, t_wall0)
+            # Overlap the host-side fetch+hash+H2D of the NEXT micro-batch with the
+            # in-flight device step: issue it before the blocking metrics sync below.
+            # Skipped on the final iteration so the persisted data state never runs
+            # ahead of the completed step count.
+            if step + 1 < total_steps:
+                mb = fetch_step_batch()
             # Single host sync + boolean transfer; avoids 4 transfers on non-log steps.
             finite = bool(metrics["finite"])
             dt = time.perf_counter() - t0
@@ -1317,8 +1404,10 @@ def main(argv: Optional[list[str]] = None) -> int:
                 save_stable_end(step, tokens_seen, last_val_ppl, best_val_ppl)
 
             if args.ckpt_every > 0 and step % args.ckpt_every == 0 and step < total_steps:
-                save_resume_checkpoint(step, tokens_seen, last_val_ppl, best_val_ppl)
-                print(f"[train_tpu] periodic checkpoint at step {step}", flush=True)
+                save_resume_checkpoint(
+                    step, tokens_seen, last_val_ppl, best_val_ppl, background=True
+                )
+                print(f"[train_tpu] periodic checkpoint at step {step} (background writer)", flush=True)
 
         # --- final save ---------------------------------------------------------
         if step > start_step or stop_reason != "completed":
@@ -1328,6 +1417,11 @@ def main(argv: Optional[list[str]] = None) -> int:
                 if export_pt_file(pt_path, step, tokens_seen, last_val_ppl, best_val_ppl):
                     _upload(pt_path, "ckpt_latest.pt")
     finally:
+        if save_executor is not None:
+            try:
+                _join_saves()
+            finally:
+                save_executor.shutdown(wait=True)
         if uploader is not None:
             try:
                 ok = uploader.wait_all(timeout=max(600, args.backup_timeout + 60))

@@ -1720,6 +1720,29 @@ def _loopcd_adaptive_effective(model, num_loops: Optional[int], loopcd_mode: str
     return bool(supports_final_hidden and "loopcd_mode" in fwd_params)
 
 
+def _resolve_early_loopcd_pair(out, early_loop_eff: int, want_quad: bool):
+    """Return `(early_hidden, early_quad)` for the eval-side LoopCD logits contrast.
+
+    The model exports `loopcd_early_hidden` but not its quad pair; when per-loop exit
+    hiddens were requested, `exit_hiddens[r]` / `exit_quad_hiddens[r]` at the clamped
+    early loop r are the same tensors the model uses internally for its own logits-mode
+    contrast, so the eval-side early projection can include the Quad-RBF q_emb term
+    instead of silently dropping it. Falls back to the plain early hidden when exit
+    hiddens are unavailable.
+    """
+    early_hidden = getattr(out, "loopcd_early_hidden", None)
+    early_quad = None
+    if want_quad:
+        exit_h = getattr(out, "exit_hiddens", None)
+        exit_q = getattr(out, "exit_quad_hiddens", None)
+        if exit_h and exit_q and len(exit_q) == len(exit_h) and len(exit_h) >= 2:
+            r_eff = min(max(int(early_loop_eff) - 1, 0), len(exit_h) - 2)
+            if 0 <= r_eff < len(exit_h):
+                early_hidden = exit_h[r_eff]
+                early_quad = exit_q[r_eff]
+    return early_hidden, early_quad
+
+
 def _generate_custom_exact_batch(
     model: torch.nn.Module,
     tokenizer,
@@ -1753,18 +1776,23 @@ def _generate_custom_exact_batch(
     loopcd_adaptive: bool = False,
     loopcd_tau: float = 0.3,
     loopcd_anchor: str = "auto",
+    allow_left_pad: bool = False,
 ) -> list[str]:
     """Exact greedy generation for a batch of prompts sharing the same token length.
 
     No attention_mask is required in `model.py`, so grouping by exact prompt length avoids
     any padding distortion before each sequence reaches its own EOS token.
+    When `allow_left_pad=True` AND the model forward accepts `attention_mask`, mixed-length
+    batches are instead left-padded to the longest prompt with the mask threaded through
+    prefill and every cached decode step (position ids come from the mask cumsum, so
+    padded rows decode bit-identically to solo exact-length runs).
     Enforces `max_think_tokens`: if a sequence opens `<think>` and does not emit `</think>`
     within `max_think_tokens` tokens, forces `</think>\\n` so it can produce a final answer.
     """
     bsz = len(prompt_id_list)
     if bsz == 0:
         return []
-    prompt_len = len(prompt_id_list[0])
+    prompt_len = max(len(p) for p in prompt_id_list)
     avail = max(1, max_seq_len - prompt_len)
     steps = min(max_new_tokens, avail)
 
@@ -1772,7 +1800,6 @@ def _generate_custom_exact_batch(
     pad_id = _resolve_special_id(tokenizer, "<|endoftext|>", QWEN_EOT_TOKEN_ID)
     think_close_ids = tokenizer.encode("</think>\n", add_special_tokens=False)
 
-    seq = torch.tensor(prompt_id_list, dtype=torch.long, device=device)
     generated: list[list[int]] = [[] for _ in range(bsz)]
     finished = [False] * bsz
     in_think = [False] * bsz
@@ -1784,6 +1811,31 @@ def _generate_custom_exact_batch(
 
     fwd_params = inspect.signature(model.forward).parameters
     supports_kv_cache = ("use_cache" in fwd_params) and ("past_key_values" in fwd_params)
+    supports_attn_mask = "attention_mask" in fwd_params
+    left_pad = any(len(p) != prompt_len for p in prompt_id_list)
+    if left_pad and not (allow_left_pad and supports_attn_mask):
+        raise ValueError(
+            "mixed-length prompt batches require allow_left_pad=True AND a model "
+            "forward that accepts attention_mask"
+        )
+    if left_pad:
+        # Left-pad shorter rows so every row's last real token sits at position -1;
+        # the mask is threaded through prefill and every cached decode step (the
+        # model derives position ids from the mask cumsum, so padded rows decode
+        # bit-identically to solo exact-length runs).
+        seq = torch.tensor(
+            [[pad_id] * (prompt_len - len(p)) + list(p) for p in prompt_id_list],
+            dtype=torch.long,
+            device=device,
+        )
+        attn_mask: Optional[torch.Tensor] = torch.tensor(
+            [[0] * (prompt_len - len(p)) + [1] * len(p) for p in prompt_id_list],
+            dtype=torch.long,
+            device=device,
+        )
+    else:
+        seq = torch.tensor(prompt_id_list, dtype=torch.long, device=device)
+        attn_mask = None
     # Quad-RBF models are included when their projection accepts q_emb:
     # final_quad_hidden is then threaded into _project_logits_from_emb at the
     # projection sites below (a quad model without q_emb support stays on the
@@ -1838,6 +1890,21 @@ def _generate_custom_exact_batch(
             # generation path: plausibility truncation to -inf is safe here
             "loopcd_mask_plausibility": True,
         }
+    # Quad-RBF early-LoopCD parity: the model exports `loopcd_early_hidden` but not
+    # its quad pair, so request per-loop exit (hidden, quad) hiddens and project the
+    # early logits with the matching q_emb instead of silently dropping the quad
+    # term. Prefill and every decode step pass identical kwargs, so cached-call
+    # state stays consistent.
+    early_quad_from_exits = (
+        bool(loopcd_kwargs)
+        and loopcd_kwargs.get("loopcd_mode") == "logits"
+        and quad_head
+        and quad_proj_ok
+        and ("return_exit_hiddens" in fwd_params)
+    )
+    if early_quad_from_exits:
+        loopcd_kwargs = dict(loopcd_kwargs)
+        loopcd_kwargs["return_exit_hiddens"] = True
     if loopcd_adaptive and not _loopcd_adaptive_effective(
         model, num_loops, loopcd_mode, loopcd_adaptive
     ):
@@ -1851,11 +1918,18 @@ def _generate_custom_exact_batch(
         )
     past_key_values = LoopedKVCache(max_seq_len=max_seq_len) if supports_kv_cache else None
     step_input = seq
+    step_attn_kw: dict[str, Any] = (
+        {"attention_mask": attn_mask} if attn_mask is not None else {}
+    )
 
-    for _ in range(steps):
-        if all(finished):
-            break
-        with autocast_ctx():
+    # Enter autocast once around the whole decode loop: exiting and re-entering it
+    # every token clears the cached weight casts. Everything after the forward reads
+    # explicitly-typed tensors with ops autocast never re-dispatches, so sampling
+    # numerics are unchanged.
+    with autocast_ctx():
+        for _ in range(steps):
+            if all(finished):
+                break
             if supports_kv_cache and supports_final_hidden:
                 out = model(
                     step_input,
@@ -1865,6 +1939,7 @@ def _generate_custom_exact_batch(
                     past_key_values=past_key_values,
                     use_cache=True,
                     **loopcd_kwargs,
+                    **step_attn_kw,
                 )
                 past_key_values = getattr(out, "past_key_values", past_key_values)
                 quad_last = getattr(out, "final_quad_hidden", None)
@@ -1874,10 +1949,13 @@ def _generate_custom_exact_batch(
                     out.final_hidden[:, -1:, :],
                     quad_last[:, -1:, :] if quad_last is not None else None,
                 ).squeeze(1)
-                early_hidden = getattr(out, "loopcd_early_hidden", None)
+                early_hidden, early_quad = _resolve_early_loopcd_pair(
+                    out, early_loop_eff, early_quad_from_exits
+                )
                 if early_hidden is not None:
                     early_logits = model._project_logits_from_emb(
-                        early_hidden[:, -1:, :]
+                        early_hidden[:, -1:, :],
+                        early_quad[:, -1:, :] if early_quad is not None else None,
                     ).squeeze(1)
                     if loopcd_adaptive:
                         # cosine-gated per-token alpha on the eval-side logits contrast
@@ -1906,6 +1984,7 @@ def _generate_custom_exact_batch(
                     past_key_values=past_key_values,
                     use_cache=True,
                     **loopcd_kwargs,
+                    **step_attn_kw,
                 )
                 past_key_values = getattr(out, "past_key_values", past_key_values)
                 next_logits = out.logits[:, -1, :]
@@ -1916,6 +1995,7 @@ def _generate_custom_exact_batch(
                     return_logits=False,
                     return_final_hidden=True,
                     **loopcd_kwargs,
+                    **step_attn_kw,
                 )
                 quad_last = getattr(out, "final_quad_hidden", None)
                 if quad_last is not None and not quad_proj_ok:
@@ -1924,10 +2004,13 @@ def _generate_custom_exact_batch(
                     out.final_hidden[:, -1:, :],
                     quad_last[:, -1:, :] if quad_last is not None else None,
                 ).squeeze(1)
-                early_hidden = getattr(out, "loopcd_early_hidden", None)
+                early_hidden, early_quad = _resolve_early_loopcd_pair(
+                    out, early_loop_eff, early_quad_from_exits
+                )
                 if early_hidden is not None:
                     early_logits = model._project_logits_from_emb(
-                        early_hidden[:, -1:, :]
+                        early_hidden[:, -1:, :],
+                        early_quad[:, -1:, :] if early_quad is not None else None,
                     ).squeeze(1)
                     if loopcd_adaptive:
                         # cosine-gated per-token alpha on the eval-side logits contrast
@@ -1950,106 +2033,121 @@ def _generate_custom_exact_batch(
                             for_sampling=True,
                         )
             else:
-                out = model(seq, num_loops=num_loops, **loopcd_kwargs)
+                out = model(seq, num_loops=num_loops, **loopcd_kwargs, **step_attn_kw)
                 next_logits = out.logits[:, -1, :]
-        if use_tier0_sampler:
-            # One batched sampler call per step: per-row filters run on-device and
-            # the whole batch syncs to host once, instead of one .item() D2H sync
-            # per row per step in the per-row sample_next_token loop. Greedy
-            # (temperature <= 0) results are bit-identical to the per-row calls.
-            active_rows = [i for i in range(bsz) if not finished[i]]
-            next_ids = [pad_id] * bsz
-            if active_rows:
-                sampled_ids = sample_next_token_batch(
-                    next_logits[active_rows],
-                    generated_ids_batch=[generated[i] for i in active_rows],
-                    temperature=temperature,
-                    top_p=top_p,
-                    top_k=top_k,
-                    min_p=min_p,
-                    repetition_penalty=repetition_penalty,
-                    dry_multiplier=dry_multiplier,
-                    dry_base=dry_base,
-                    dry_allowed_length=dry_allowed_length,
-                    dry_range=dry_range,
-                    xtc_probability=xtc_probability,
-                    xtc_threshold=xtc_threshold,
-                    in_think_batch=[in_think[i] for i in active_rows],
-                )
-                for i, tok in zip(active_rows, sampled_ids):
-                    next_ids[i] = tok
-        else:
-            # Greedy path: a single batch-wide argmax + .tolist() per step (already
-            # one sync per step, not per token).
-            next_ids = next_logits.argmax(dim=-1).tolist()
-
-        append_col: list[int] = []
-        for i in range(bsz):
-            if finished[i]:
-                append_col.append(pad_id)
-                continue
-
-            from_pending = bool(pending_force[i])
-            if from_pending:
-                tok = pending_force[i].pop(0)
+            if use_tier0_sampler:
+                # One batched sampler call per step: per-row filters run on-device and
+                # the whole batch syncs to host once, instead of one .item() D2H sync
+                # per row per step in the per-row sample_next_token loop. Greedy
+                # (temperature <= 0) results are bit-identical to the per-row calls.
+                active_rows = [i for i in range(bsz) if not finished[i]]
+                next_ids = [pad_id] * bsz
+                if active_rows:
+                    sampled_ids = sample_next_token_batch(
+                        next_logits[active_rows],
+                        generated_ids_batch=[generated[i] for i in active_rows],
+                        temperature=temperature,
+                        top_p=top_p,
+                        top_k=top_k,
+                        min_p=min_p,
+                        repetition_penalty=repetition_penalty,
+                        dry_multiplier=dry_multiplier,
+                        dry_base=dry_base,
+                        dry_allowed_length=dry_allowed_length,
+                        dry_range=dry_range,
+                        xtc_probability=xtc_probability,
+                        xtc_threshold=xtc_threshold,
+                        in_think_batch=[in_think[i] for i in active_rows],
+                    )
+                    for i, tok in zip(active_rows, sampled_ids):
+                        next_ids[i] = tok
             else:
-                tok = int(next_ids[i])
+                # Greedy path: a single batch-wide argmax + .tolist() per step (already
+                # one sync per step, not per token).
+                next_ids = next_logits.argmax(dim=-1).tolist()
 
-            if tok in stop_ids:
-                finished[i] = True
-                append_col.append(tok)
-                continue
+            append_col: list[int] = []
+            mask_col: list[int] = []
+            for i in range(bsz):
+                if finished[i]:
+                    append_col.append(pad_id)
+                    mask_col.append(0)
+                    continue
 
-            generated[i].append(tok)
-            append_col.append(tok)
-
-            if from_pending:
-                # Advance event marker past forced </think>\n tokens so prior tags are not re-matched.
-                last_think_event_pos[i] = len(generated[i])
-                continue
-
-            # Track <think>...</think> state lazily via suffix decode only after the last tag event.
-            # Re-arms automatically if a second <think> opens after an earlier </think>, enforcing
-            # the cumulative `max_think_tokens` budget across all think blocks.
-            if max_think_tokens > 0 or loop_breakers is not None:
-                tail_start = max(last_think_event_pos[i], len(generated[i]) - 6)
-                tail_text = tokenizer.decode(generated[i][tail_start:], skip_special_tokens=False)
-                tail_low = tail_text.lower()
-                if not in_think[i]:
-                    if "<think>" in tail_low:
-                        in_think[i] = True
-                        last_think_event_pos[i] = len(generated[i])
-                        if max_think_tokens > 0 and think_tokens[i] >= max_think_tokens:
-                            in_think[i] = False
-                            if think_close_ids:
-                                pending_force[i].extend(think_close_ids)
+                from_pending = bool(pending_force[i])
+                if from_pending:
+                    tok = pending_force[i].pop(0)
                 else:
-                    if "</think>" in tail_low:
-                        in_think[i] = False
-                        last_think_event_pos[i] = len(generated[i])
-                        if loop_breakers is not None:
-                            loop_breakers[i].reset()
+                    tok = int(next_ids[i])
+
+                if tok in stop_ids:
+                    finished[i] = True
+                    append_col.append(tok)
+                    mask_col.append(1)
+                    continue
+
+                generated[i].append(tok)
+                append_col.append(tok)
+                mask_col.append(1)
+
+                if from_pending:
+                    # Advance event marker past forced </think>\n tokens so prior tags are not re-matched.
+                    last_think_event_pos[i] = len(generated[i])
+                    continue
+
+                # Track <think>...</think> state lazily via suffix decode only after the last tag event.
+                # Re-arms automatically if a second <think> opens after an earlier </think>, enforcing
+                # the cumulative `max_think_tokens` budget across all think blocks.
+                if max_think_tokens > 0 or loop_breakers is not None:
+                    tail_start = max(last_think_event_pos[i], len(generated[i]) - 6)
+                    tail_text = tokenizer.decode(generated[i][tail_start:], skip_special_tokens=False)
+                    tail_low = tail_text.lower()
+                    if not in_think[i]:
+                        if "<think>" in tail_low:
+                            in_think[i] = True
+                            last_think_event_pos[i] = len(generated[i])
+                            if max_think_tokens > 0 and think_tokens[i] >= max_think_tokens:
+                                in_think[i] = False
+                                if think_close_ids:
+                                    pending_force[i].extend(think_close_ids)
                     else:
-                        think_tokens[i] += 1
-                        tripped_breaker = (
-                            loop_breakers is not None
-                            and loop_breakers[i].update(tok, in_think=True)
-                        )
-                        budget_hit = max_think_tokens > 0 and think_tokens[i] >= max_think_tokens
-                        if budget_hit or tripped_breaker:
+                        if "</think>" in tail_low:
                             in_think[i] = False
                             last_think_event_pos[i] = len(generated[i])
                             if loop_breakers is not None:
                                 loop_breakers[i].reset()
-                            if think_close_ids:
-                                pending_force[i].extend(think_close_ids)
+                        else:
+                            think_tokens[i] += 1
+                            tripped_breaker = (
+                                loop_breakers is not None
+                                and loop_breakers[i].update(tok, in_think=True)
+                            )
+                            budget_hit = max_think_tokens > 0 and think_tokens[i] >= max_think_tokens
+                            if budget_hit or tripped_breaker:
+                                in_think[i] = False
+                                last_think_event_pos[i] = len(generated[i])
+                                if loop_breakers is not None:
+                                    loop_breakers[i].reset()
+                                if think_close_ids:
+                                    pending_force[i].extend(think_close_ids)
 
-        next_col = torch.tensor(append_col, dtype=torch.long, device=device).unsqueeze(1)
-        if supports_kv_cache and past_key_values is not None:
-            step_input = next_col
-        else:
-            seq = torch.cat([seq, next_col], dim=1)
-            step_input = seq
+            next_col = torch.tensor(append_col, dtype=torch.long, device=device).unsqueeze(1)
+            if attn_mask is not None:
+                # Grow the mask with one column for the token just fed: 1 for rows
+                # that were active, 0 for finished rows (their input is pad_id).
+                attn_mask = torch.cat(
+                    [
+                        attn_mask,
+                        torch.tensor(mask_col, dtype=torch.long, device=device).unsqueeze(1),
+                    ],
+                    dim=1,
+                )
+                step_attn_kw = {"attention_mask": attn_mask}
+            if supports_kv_cache and past_key_values is not None:
+                step_input = next_col
+            else:
+                seq = torch.cat([seq, next_col], dim=1)
+                step_input = seq
 
     return [tokenizer.decode(ids, skip_special_tokens=False) for ids in generated]
 
@@ -2089,8 +2187,9 @@ def generate_custom(
     loopcd_adaptive: bool = False,
     loopcd_tau: float = 0.3,
     loopcd_anchor: str = "auto",
+    length_bin_tokens: int = 256,
 ) -> list[str]:
-    """Generate completions for custom 50M models with length-exact batching."""
+    """Generate completions for custom 50M models with length-binned batching."""
     # Truncate only the user prompt body if prompt alone leaves no room for output,
     # preserving ChatML header/assistant turn boundaries.
     max_prompt_len = max(1, max_seq_len - min(max_new_tokens, max_seq_len // 2))
@@ -2101,53 +2200,81 @@ def generate_custom(
         for p in prompts
     ]
 
-    buckets: dict[int, list[tuple[int, list[int]]]] = defaultdict(list)
-    for idx, ids in enumerate(encoded):
-        buckets[len(ids)].append((idx, ids))
-
     outputs = [""] * len(prompts)
     bs = max(1, batch_size)
-    for length in sorted(buckets.keys()):
-        group = buckets[length]
-        for start in range(0, len(group), bs):
-            chunk = group[start : start + bs]
-            chunk_idxs = [c[0] for c in chunk]
-            chunk_ids = [c[1] for c in chunk]
-            texts = _generate_custom_exact_batch(
-                model=model,
-                tokenizer=tokenizer,
-                prompt_id_list=chunk_ids,
-                max_new_tokens=max_new_tokens,
-                max_think_tokens=max_think_tokens,
-                max_seq_len=max_seq_len,
-                num_loops=num_loops,
-                device=device,
-                autocast_ctx=autocast_ctx,
-                loopcd_mode=loopcd_mode,
-                loopcd_early_loop=loopcd_early_loop,
-                loopcd_alpha=loopcd_alpha,
-                loopcd_beta=loopcd_beta,
-                temperature=temperature,
-                top_p=top_p,
-                top_k=top_k,
-                min_p=min_p,
-                repetition_penalty=repetition_penalty,
-                dry_multiplier=dry_multiplier,
-                dry_base=dry_base,
-                dry_allowed_length=dry_allowed_length,
-                dry_range=dry_range,
-                xtc_probability=xtc_probability,
-                xtc_threshold=xtc_threshold,
-                think_loop_breaker=think_loop_breaker,
-                think_loop_window=think_loop_window,
-                think_loop_threshold=think_loop_threshold,
-                think_loop_streak=think_loop_streak,
-                loopcd_adaptive=loopcd_adaptive,
-                loopcd_tau=loopcd_tau,
-                loopcd_anchor=loopcd_anchor,
-            )
-            for idx, txt in zip(chunk_idxs, texts):
-                outputs[idx] = txt
+    import inspect
+
+    supports_attn_mask = "attention_mask" in inspect.signature(model.forward).parameters
+    chunks: list[tuple[list[list[int]], list[int]]] = []
+    if supports_attn_mask:
+        # Length-binned batching: sort by length and fill batches up to `bs` rows while
+        # the length spread stays within `length_bin_tokens`; shorter rows are
+        # left-padded with the mask threaded through decode (bit-identical to solo
+        # runs). This avoids one tiny exact-length batch per distinct prompt length
+        # (launch-bound B=1..3 batches) at the cost of bounded one-time prefill padding.
+        order = sorted(range(len(encoded)), key=lambda i: len(encoded[i]))
+        groups: list[list[int]] = []
+        cur: list[int] = []
+        for i in order:
+            if cur and (
+                len(cur) >= bs
+                or len(encoded[i]) - len(encoded[cur[0]]) > int(length_bin_tokens)
+            ):
+                groups.append(cur)
+                cur = []
+            cur.append(i)
+        if cur:
+            groups.append(cur)
+        for g in groups:
+            chunks.append(([encoded[i] for i in g], g))
+    else:
+        # Legacy exact-length bucketing for models without attention_mask support.
+        buckets: dict[int, list[tuple[int, list[int]]]] = defaultdict(list)
+        for idx, ids in enumerate(encoded):
+            buckets[len(ids)].append((idx, ids))
+        for length in sorted(buckets.keys()):
+            group = buckets[length]
+            for start in range(0, len(group), bs):
+                chunk = group[start : start + bs]
+                chunks.append(([c[1] for c in chunk], [c[0] for c in chunk]))
+
+    for chunk_ids, chunk_idxs in chunks:
+        texts = _generate_custom_exact_batch(
+            model=model,
+            tokenizer=tokenizer,
+            prompt_id_list=chunk_ids,
+            max_new_tokens=max_new_tokens,
+            max_think_tokens=max_think_tokens,
+            max_seq_len=max_seq_len,
+            num_loops=num_loops,
+            device=device,
+            autocast_ctx=autocast_ctx,
+            loopcd_mode=loopcd_mode,
+            loopcd_early_loop=loopcd_early_loop,
+            loopcd_alpha=loopcd_alpha,
+            loopcd_beta=loopcd_beta,
+            temperature=temperature,
+            top_p=top_p,
+            top_k=top_k,
+            min_p=min_p,
+            repetition_penalty=repetition_penalty,
+            dry_multiplier=dry_multiplier,
+            dry_base=dry_base,
+            dry_allowed_length=dry_allowed_length,
+            dry_range=dry_range,
+            xtc_probability=xtc_probability,
+            xtc_threshold=xtc_threshold,
+            think_loop_breaker=think_loop_breaker,
+            think_loop_window=think_loop_window,
+            think_loop_threshold=think_loop_threshold,
+            think_loop_streak=think_loop_streak,
+            loopcd_adaptive=loopcd_adaptive,
+            loopcd_tau=loopcd_tau,
+            loopcd_anchor=loopcd_anchor,
+            allow_left_pad=supports_attn_mask,
+        )
+        for idx, txt in zip(chunk_idxs, texts):
+            outputs[idx] = txt
     return outputs
 
 
@@ -2921,6 +3048,10 @@ def main(argv: Optional[list[str]] = None) -> dict[str, Any]:
 
     if args.checkpoint:
         model, cfg = load_model_from_checkpoint(Path(args.checkpoint), device)
+        if use_amp:
+            # Pre-cast weights once at load (inference_mode disables autocast's
+            # cached casts, so fp32 weights would re-cast on every forward).
+            model.to(dtype=amp_dtype)
         tokenizer = load_qwen_tokenizer(cfg.tokenizer_name)
         param_counts = count_parameters(model)
         if args.num_loops.strip():

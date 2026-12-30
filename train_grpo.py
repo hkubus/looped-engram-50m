@@ -32,6 +32,7 @@ import pickle
 import random
 import time
 import warnings
+import weakref
 from contextlib import nullcontext
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -39,6 +40,7 @@ from typing import Any, Callable, Optional
 
 import torch
 import torch.nn as nn
+import torch.nn.functional as F
 import torch.utils.checkpoint
 
 from config import (
@@ -566,21 +568,62 @@ class EMACurriculum:
 # ---------------------------------------------------------------------------
 
 
+_FWD_PARAM_CACHE: "weakref.WeakKeyDictionary[nn.Module, tuple[int, frozenset[str]]]" = (
+    weakref.WeakKeyDictionary()
+)
+
+
+def _forward_param_names(model: nn.Module) -> frozenset[str]:
+    """Cached `inspect.signature(model.forward)` parameter names per model instance.
+
+    `inspect.signature` costs tens of microseconds and was called once per rollout
+    chunk / logprob micro-batch (30-100x per step). The cache is keyed on the model
+    instance (weak, so nothing leaks) and validates the underlying function id so a
+    monkeypatched `forward` is re-inspected instead of serving stale names.
+    """
+    func_id = id(model.forward.__func__) if hasattr(model.forward, "__func__") else id(model.forward)
+    cached = _FWD_PARAM_CACHE.get(model)
+    if cached is not None and cached[0] == func_id:
+        return cached[1]
+    try:
+        names = frozenset(inspect.signature(model.forward).parameters)
+    except (TypeError, ValueError):
+        names = frozenset()
+    _FWD_PARAM_CACHE[model] = (func_id, names)
+    return names
+
+
 def _sample_next_token(
     logits: torch.Tensor,
     temperature: float = 0.8,
     top_p: float = 0.95,
     generator: Optional[torch.Generator] = None,
     top_k_prefilter: int = 256,
-) -> torch.Tensor:
-    """Sample next token IDs `(B,)` from `(B, V)` logits with temperature + nucleus top-p."""
+    return_logprob: bool = False,
+) -> tuple[torch.Tensor, Optional[torch.Tensor]]:
+    """Sample next token IDs `(B,)` from `(B, V)` logits with temperature + nucleus top-p.
+
+    Returns `(sampled, tok_lp)`. When `return_logprob=True`, `tok_lp` is the exact
+    per-token logprob of the sampled ID under the full (untruncated) softmax of the
+    temperature-scaled logits — matching `compute_completion_logprobs(...,
+    temperature=...)` — reusing the logsumexp already computed for nucleus sampling
+    so no duplicate full-vocab LSE pass is needed. When `False`, `tok_lp` is None and
+    no extra full-vocab pass runs.
+    """
     if temperature <= 0.0:
-        return torch.argmax(logits, dim=-1)
+        sampled = torch.argmax(logits, dim=-1)
+        if not return_logprob:
+            return sampled, None
+        logits_f = logits.float()
+        lse = torch.logsumexp(logits_f, dim=-1)
+        tok_lp = logits_f.gather(-1, sampled.unsqueeze(-1)).squeeze(-1) - lse
+        return sampled, tok_lp
 
     scaled = logits.float() / float(temperature)
     if 0.0 < top_p < 1.0:
         vocab_size = scaled.shape[-1]
         k = min(int(top_k_prefilter), vocab_size) if top_k_prefilter > 0 else vocab_size
+        full_lse: Optional[torch.Tensor] = None
         if k < vocab_size:
             # Pre-filter top-k candidates before nucleus masking to avoid sorting all 248k logits.
             full_lse = torch.logsumexp(scaled, dim=-1, keepdim=True)
@@ -597,10 +640,21 @@ def _sample_next_token(
         sorted_logits = sorted_logits.masked_fill(remove_mask, float("-inf"))
         probs = torch.softmax(sorted_logits, dim=-1)
         picked_sorted = torch.multinomial(probs, num_samples=1, generator=generator)
-        return sorted_idx.gather(-1, picked_sorted).squeeze(-1)
+        sampled = sorted_idx.gather(-1, picked_sorted).squeeze(-1)
+        if not return_logprob:
+            return sampled, None
+        if full_lse is None:
+            full_lse = torch.logsumexp(scaled, dim=-1, keepdim=True)
+        tok_lp = scaled.gather(-1, sampled.unsqueeze(-1)).squeeze(-1) - full_lse.squeeze(-1)
+        return sampled, tok_lp
 
     probs = torch.softmax(scaled, dim=-1)
-    return torch.multinomial(probs, num_samples=1, generator=generator).squeeze(-1)
+    sampled = torch.multinomial(probs, num_samples=1, generator=generator).squeeze(-1)
+    if not return_logprob:
+        return sampled, None
+    lse = torch.logsumexp(scaled, dim=-1)
+    tok_lp = scaled.gather(-1, sampled.unsqueeze(-1)).squeeze(-1) - lse
+    return sampled, tok_lp
 
 
 def _resolve_stop_ids(tokenizer) -> tuple[set[int], int]:
@@ -651,7 +705,9 @@ def generate_rollouts_batch(
     every row's last real token at position -1 so next-token logits stay uniform.
     Otherwise mixed lengths raise (clean fallback to exact-length bucketing upstream).
     Keeps `finished` flags and sampled token/logprob buffers on-device (checking all-finished
-    every 8 steps) so there are zero per-token D2H syncs. When `return_logprobs=True`, also
+    every 32 steps; finished rows are already masked to pad/zero-logprob, so the cadence
+    only trades a rare host sync against a few extra masked decode steps) so there are
+    zero per-token D2H syncs. When `return_logprobs=True`, also
     captures exact per-token float32 policy logprobs under the temperature-scaled softmax
     `log_softmax(logits / temperature)` (matching `compute_completion_logprobs(..., temperature=...)`
     and TRL/verl GRPO/DAPO; note nucleus top-p truncation is not baked into policy logprobs),
@@ -661,7 +717,7 @@ def generate_rollouts_batch(
         return ([], []) if return_logprobs else []
 
     raw_model = unwrap_model(model)
-    fwd_params = inspect.signature(raw_model.forward).parameters
+    fwd_params = _forward_param_names(raw_model)
     supports_kv_cache = ("use_cache" in fwd_params) and ("past_key_values" in fwd_params)
     supports_loops = "num_loops" in fwd_params
     supports_final_h = ("return_final_hidden" in fwd_params) and hasattr(
@@ -725,8 +781,13 @@ def generate_rollouts_batch(
         )
         steps_run = 0
 
-        for step_idx in range(steps):
-            with autocast_ctx():
+        # Enter autocast ONCE around the whole decode loop: exiting and re-entering
+        # it every token clears the cached weight casts, re-casting all parameters
+        # per token. Everything after the forward reads explicitly-typed tensors
+        # (fp32 logits, long/bool masks) with ops autocast never re-dispatches, so
+        # sampling numerics are unchanged.
+        with autocast_ctx():
+            for step_idx in range(steps):
                 if supports_kv_cache:
                     model_in = seq if step_idx == 0 else next_inp
                     if step_idx == 0 and supports_final_h:
@@ -772,43 +833,43 @@ def generate_rollouts_batch(
                     out = model(seq, **kw)
                     last_logits = out.logits[:, -1, :]
 
-            last_logits_f = last_logits.float()
-            sampled = _sample_next_token(
-                last_logits_f, temperature=temperature, top_p=top_p, generator=generator
-            )
-
-            active = ~finished
-            tok_out = torch.where(finished, pad_tensor, sampled)
-            token_buf[:, step_idx] = tok_out
-            if logprob_buf is not None:
-                lp_logits = (
-                    last_logits_f / float(temperature)
-                    if (temperature > 0.0 and temperature != 1.0)
-                    else last_logits_f
+                last_logits_f = last_logits.float()
+                sampled, tok_lp = _sample_next_token(
+                    last_logits_f,
+                    temperature=temperature,
+                    top_p=top_p,
+                    generator=generator,
+                    return_logprob=logprob_buf is not None,
                 )
-                lse = torch.logsumexp(lp_logits, dim=-1)
-                tok_lp = lp_logits.gather(-1, sampled.unsqueeze(-1)).squeeze(-1) - lse
-                logprob_buf[:, step_idx] = torch.where(finished, zero_lp, tok_lp)
 
-            gen_lens.add_(active.to(dtype=torch.long))
-            if stop_ids_t.numel() > 0:
-                is_stop = (sampled.unsqueeze(-1) == stop_ids_t.unsqueeze(0)).any(dim=-1)
-                finished = finished | is_stop
+                active = ~finished
+                tok_out = torch.where(finished, pad_tensor, sampled)
+                token_buf[:, step_idx] = tok_out
+                if logprob_buf is not None:
+                    # tok_lp comes straight from the sampler (it already ran the one
+                    # full-vocab LSE pass nucleus sampling needed); no duplicate pass.
+                    assert tok_lp is not None
+                    logprob_buf[:, step_idx] = torch.where(finished, zero_lp, tok_lp)
 
-            steps_run = step_idx + 1
-            if (steps_run % 8 == 0) and (steps_run < steps):
-                if bool(finished.all().item()):
-                    break
+                gen_lens.add_(active.to(dtype=torch.long))
+                if stop_ids_t.numel() > 0:
+                    is_stop = (sampled.unsqueeze(-1) == stop_ids_t.unsqueeze(0)).any(dim=-1)
+                    finished = finished | is_stop
 
-            next_inp = tok_out.unsqueeze(1)
-            if attn_mask is not None:
-                # Grow the mask with one column for the token just fed: 1 for rows
-                # that were active, 0 for finished rows (their input is pad_id).
-                attn_mask = torch.cat(
-                    [attn_mask, active.to(dtype=torch.long).unsqueeze(1)], dim=1
-                )
-            if not supports_kv_cache:
-                seq = torch.cat([seq, next_inp], dim=1)
+                steps_run = step_idx + 1
+                if (steps_run % 32 == 0) and (steps_run < steps):
+                    if bool(finished.all().item()):
+                        break
+
+                next_inp = tok_out.unsqueeze(1)
+                if attn_mask is not None:
+                    # Grow the mask with one column for the token just fed: 1 for rows
+                    # that were active, 0 for finished rows (their input is pad_id).
+                    attn_mask = torch.cat(
+                        [attn_mask, active.to(dtype=torch.long).unsqueeze(1)], dim=1
+                    )
+                if not supports_kv_cache:
+                    seq = torch.cat([seq, next_inp], dim=1)
 
         # Single D2H transfer after decode finishes
         tokens_cpu = token_buf[:, :steps_run].tolist()
@@ -879,10 +940,7 @@ def generate_grouped_rollouts(
     # batches are left-padded inside generate_rollouts_batch instead. The merged
     # model.py accepts attention_mask, so mixed-length batches take the left-pad path.
     raw_model = unwrap_model(model)
-    try:
-        grouped_fwd_params = inspect.signature(raw_model.forward).parameters
-    except (TypeError, ValueError):
-        grouped_fwd_params = {}
+    grouped_fwd_params = _forward_param_names(raw_model)
     supports_attn_mask = "attention_mask" in grouped_fwd_params
     buckets: dict[tuple[int, Optional[int]], list[tuple[int, int, list[int]]]] = {}
     for p_idx, p_ids in enumerate(prompt_id_list):
@@ -947,6 +1005,62 @@ def generate_grouped_rollouts(
 # ---------------------------------------------------------------------------
 
 
+def _hoisted_quad_weight_h2(raw_model: nn.Module, q_ref: Optional[torch.Tensor]) -> Optional[torch.Tensor]:
+    """One `[V, D]` Hermite-2 quad weight per logprob call instead of per chunk.
+
+    Under grad the model's internal `_quad_weight_h2` cache is (correctly) bypassed,
+    so every logprob chunk used to rebuild the full `[V, D]` `w_h2` in both the
+    checkpointed forward and its backward recompute. The computation is deterministic
+    in `(weight, dtype)`, so hoisting a single build per call is bit-identical while
+    removing (chunks - 1) full-vocab rebuilds per call. Returns None when the quad
+    term is inactive for this call (mirrors `_project_logits_from_emb`'s guard).
+    """
+    if q_ref is None:
+        return None
+    if not bool(getattr(raw_model, "use_quad_rbf_head", False)):
+        return None
+    if getattr(raw_model, "quad_c_det", None) is None:
+        return None
+    if not hasattr(raw_model, "_quad_weight_h2"):
+        return None
+    return raw_model._quad_weight_h2(q_ref.dtype)
+
+
+def _make_chunk_logp_fn(
+    raw_model: nn.Module,
+    w_h2_shared: Optional[torch.Tensor],
+    scale_temp: bool,
+    temp_f: float,
+) -> Callable[[torch.Tensor, Optional[torch.Tensor], torch.Tensor], torch.Tensor]:
+    """Build the per-chunk logprob closure with an optionally hoisted quad weight.
+
+    When `w_h2_shared` is set, the quad term reuses it and the linear part comes from
+    `_project_logits_from_emb(h, None)`; the sum `linear + c_det * (q @ w_h2)` is the
+    exact same expression (same dtypes, same order) the model computes internally per
+    chunk, so results are bit-identical.
+    """
+
+    def _chunk_logp(
+        h_slice: torch.Tensor,
+        q_slice: Optional[torch.Tensor],
+        tgt_slice: torch.Tensor,
+    ) -> torch.Tensor:
+        if w_h2_shared is not None and q_slice is not None:
+            logits_c = raw_model._project_logits_from_emb(h_slice, None)
+            c_det = raw_model._bounded_c_det(logits_c.dtype)
+            logits_c = logits_c + c_det * F.linear(q_slice, w_h2_shared)
+        else:
+            logits_c = raw_model._project_logits_from_emb(h_slice, q_slice)
+        logits_c = logits_c.float()
+        if scale_temp:
+            logits_c = logits_c / temp_f
+        tgt_logits = logits_c.gather(-1, tgt_slice.unsqueeze(-1)).squeeze(-1)
+        lse = torch.logsumexp(logits_c, dim=-1)
+        return tgt_logits - lse
+
+    return _chunk_logp
+
+
 def compute_completion_logprobs(
     model: nn.Module,
     prompt_ids: list[int],
@@ -976,7 +1090,7 @@ def compute_completion_logprobs(
     temp_f = float(temperature) if scale_temp else 1.0
 
     raw_model = unwrap_model(model)
-    fwd_params = inspect.signature(raw_model.forward).parameters
+    fwd_params = _forward_param_names(raw_model)
     supports_loops = "num_loops" in fwd_params
     supports_final_h = "return_final_hidden" in fwd_params
 
@@ -998,18 +1112,8 @@ def compute_completion_logprobs(
             )
             cs = max(1, int(logprob_chunk_size))
             chunks: list[torch.Tensor] = []
-
-            def _chunk_logp(
-                h_slice: torch.Tensor,
-                q_slice: Optional[torch.Tensor],
-                tgt_slice: torch.Tensor,
-            ) -> torch.Tensor:
-                logits_c = raw_model._project_logits_from_emb(h_slice, q_slice).float()
-                if scale_temp:
-                    logits_c = logits_c / temp_f
-                tgt_logits = logits_c.gather(-1, tgt_slice.unsqueeze(-1)).squeeze(-1)
-                lse = torch.logsumexp(logits_c, dim=-1)
-                return tgt_logits - lse
+            w_h2_shared = _hoisted_quad_weight_h2(raw_model, q_comp)
+            _chunk_logp = _make_chunk_logp_fn(raw_model, w_h2_shared, scale_temp, temp_f)
 
             use_ckpt = torch.is_grad_enabled()
             for start in range(0, c_len, cs):
@@ -1094,7 +1198,7 @@ def compute_completion_logprobs_batch(
     temp_f = float(temperature) if scale_temp else 1.0
 
     raw_model = unwrap_model(model)
-    fwd_params = inspect.signature(raw_model.forward).parameters
+    fwd_params = _forward_param_names(raw_model)
     supports_loops = "num_loops" in fwd_params
     supports_final_h = "return_final_hidden" in fwd_params
 
@@ -1134,18 +1238,8 @@ def compute_completion_logprobs_batch(
             total_c = h_flat.shape[0]
             cs = max(1, int(logprob_chunk_size))
             chunks: list[torch.Tensor] = []
-
-            def _chunk_logp(
-                h_slice: torch.Tensor,
-                q_slice: Optional[torch.Tensor],
-                tgt_slice: torch.Tensor,
-            ) -> torch.Tensor:
-                logits_c = raw_model._project_logits_from_emb(h_slice, q_slice).float()
-                if scale_temp:
-                    logits_c = logits_c / temp_f
-                tgt_logits = logits_c.gather(-1, tgt_slice.unsqueeze(-1)).squeeze(-1)
-                lse = torch.logsumexp(logits_c, dim=-1)
-                return tgt_logits - lse
+            w_h2_shared = _hoisted_quad_weight_h2(raw_model, q_flat)
+            _chunk_logp = _make_chunk_logp_fn(raw_model, w_h2_shared, scale_temp, temp_f)
 
             use_ckpt = torch.is_grad_enabled()
             for start in range(0, total_c, cs):
@@ -1722,9 +1816,12 @@ def accumulate_grpo_microbatch_grads(
         return 0.0, 0.0, 0.0
 
     mb_size = max(1, int(rollout_micro_batch))
-    ep_loss = 0.0
-    ep_kl = 0.0
-    ep_clip = 0.0
+    # Stats accumulate on-device in float64 (fp32 -> fp64 widening is exact and the
+    # sequential fp64 adds/divs match Python float accumulation bit-for-bit) and sync
+    # to host once at return, instead of one blocking .item() per item per micro-batch.
+    ep_loss_t: Optional[torch.Tensor] = None
+    ep_kl_t: Optional[torch.Tensor] = None
+    ep_clip_t: Optional[torch.Tensor] = None
     n_items = float(len(cached_rollouts))
     use_scaler = scaler is not None and scaler.is_enabled()
 
@@ -1796,9 +1893,12 @@ def accumulate_grpo_microbatch_grads(
                 )
                 scaled = item_loss / denom
                 mb_loss = scaled if mb_loss is None else (mb_loss + scaled)
-                ep_loss += float(item_loss.detach().item()) / denom
-                ep_kl += float(item_kl.detach().item()) / n_items
-                ep_clip += float(item_clip.detach().item()) / n_items
+                loss_term = item_loss.detach().to(torch.float64) / denom
+                kl_term = item_kl.detach().to(torch.float64) / n_items
+                clip_term = item_clip.detach().to(torch.float64) / n_items
+                ep_loss_t = loss_term if ep_loss_t is None else (ep_loss_t + loss_term)
+                ep_kl_t = kl_term if ep_kl_t is None else (ep_kl_t + kl_term)
+                ep_clip_t = clip_term if ep_clip_t is None else (ep_clip_t + clip_term)
 
             if mb_loss is not None:
                 if use_scaler:
@@ -1807,6 +1907,10 @@ def accumulate_grpo_microbatch_grads(
                 else:
                     mb_loss.backward()
 
+    # Single host sync for all accumulated stats.
+    ep_loss = float(ep_loss_t.item()) if ep_loss_t is not None else 0.0
+    ep_kl = float(ep_kl_t.item()) if ep_kl_t is not None else 0.0
+    ep_clip = float(ep_clip_t.item()) if ep_clip_t is not None else 0.0
     return ep_loss, ep_kl, ep_clip
 
 
@@ -1995,12 +2099,19 @@ def accumulate_chat_anchor_grads(
     logprob_chunk_size: int = 128,
     temperature: float = 1.0,
     scaler: Optional[torch.amp.GradScaler] = None,
+    ref_logprob_cache: Optional[dict[tuple, torch.Tensor]] = None,
 ) -> tuple[float, float]:
     """Backward the weighted chat-anchor loss on one micro-batch.
 
     Gradients accumulate into the same `.grad` buffers as the GRPO micro-batches
     (call after `optimizer.zero_grad` and before `optimizer.step`). Returns
     `(mean_token_loss, mean_kl)` as floats for logging.
+
+    When `mode="kl"` and `ref_logprob_cache` is given, frozen-ref logprobs are cached
+    across calls keyed on `(prompt_ids, completion_ids, num_loops, temperature)` — a
+    pure function of the frozen ref model — so anchor rows redrawn from the finite
+    pool (sampling is with replacement) never re-forward the ref model. `num_loops`
+    MUST stay in the key because the effective loop depth is randomized per step.
     """
     items = [(p, c) for p, c in anchor_items if p and c]
     if not items or weight <= 0.0:
@@ -2023,22 +2134,60 @@ def accumulate_chat_anchor_grads(
     if mode == "kl":
         ref_dev = ref_device if ref_device is not None else device
         ref_ac = autocast_ctx if ref_dev.type == "cuda" else nullcontext
-        with torch.no_grad():
-            ref_lps = compute_completion_logprobs_batch(
-                ref_model,
-                prompt_ids_batch,
-                comp_ids_batch,
-                num_loops=num_loops,
-                device=ref_dev,
-                autocast_ctx=ref_ac,
-                logprob_chunk_size=logprob_chunk_size,
-                temperature=temperature,
-            )
+        if ref_logprob_cache is not None:
+            keys = [(tuple(p), tuple(c), num_loops, float(temperature)) for p, c in items]
+            missing_keys = list(dict.fromkeys(k for k in keys if k not in ref_logprob_cache))
+            if missing_keys and len(ref_logprob_cache) < 8192:
+                with torch.no_grad():
+                    missing_lps = compute_completion_logprobs_batch(
+                        ref_model,
+                        [list(k[0]) for k in missing_keys],
+                        [list(k[1]) for k in missing_keys],
+                        num_loops=num_loops,
+                        device=ref_dev,
+                        autocast_ctx=ref_ac,
+                        logprob_chunk_size=logprob_chunk_size,
+                        temperature=temperature,
+                    )
+                for k, lp in zip(missing_keys, missing_lps):
+                    ref_logprob_cache[k] = lp.detach()
+            ref_lps = [ref_logprob_cache.get(k) for k in keys]
+            # Cache misses beyond the cap (or an uncacheable entry) fall back to a
+            # fresh forward for exactly those rows so scoring never silently drops.
+            miss_idx = [i for i, lp in enumerate(ref_lps) if lp is None]
+            if miss_idx:
+                with torch.no_grad():
+                    fresh = compute_completion_logprobs_batch(
+                        ref_model,
+                        [items[i][0] for i in miss_idx],
+                        [items[i][1] for i in miss_idx],
+                        num_loops=num_loops,
+                        device=ref_dev,
+                        autocast_ctx=ref_ac,
+                        logprob_chunk_size=logprob_chunk_size,
+                        temperature=temperature,
+                    )
+                for i, lp in zip(miss_idx, fresh):
+                    ref_lps[i] = lp
+        else:
+            with torch.no_grad():
+                ref_lps = compute_completion_logprobs_batch(
+                    ref_model,
+                    prompt_ids_batch,
+                    comp_ids_batch,
+                    num_loops=num_loops,
+                    device=ref_dev,
+                    autocast_ctx=ref_ac,
+                    logprob_chunk_size=logprob_chunk_size,
+                    temperature=temperature,
+                )
     use_scaler = scaler is not None and scaler.is_enabled()
     total_loss: Optional[torch.Tensor] = None
     n_items = 0
-    loss_val = 0.0
-    kl_val = 0.0
+    # Logging stats accumulate on-device in float64 (exact widening + sequential fp64
+    # adds match the old per-item .item() accumulation bit-for-bit) and sync once.
+    loss_val_t: Optional[torch.Tensor] = None
+    kl_val_t: Optional[torch.Tensor] = None
     for pol_lp, ref_lp in zip(policy_lps, ref_lps):
         if pol_lp is None or pol_lp.numel() == 0:
             continue
@@ -2047,9 +2196,11 @@ def accumulate_chat_anchor_grads(
         tok_loss = chat_anchor_token_loss(pol_lp, ref_lp, mode)
         item_loss = tok_loss.mean()
         total_loss = item_loss if total_loss is None else (total_loss + item_loss)
-        loss_val += float(item_loss.detach().item())
+        loss_term = item_loss.detach().to(torch.float64)
+        loss_val_t = loss_term if loss_val_t is None else (loss_val_t + loss_term)
         if mode == "kl":
-            kl_val += float(tok_loss.detach().mean().item())
+            kl_term = tok_loss.detach().mean().to(torch.float64)
+            kl_val_t = kl_term if kl_val_t is None else (kl_val_t + kl_term)
         n_items += 1
     if total_loss is None or n_items == 0:
         return 0.0, 0.0
@@ -2059,6 +2210,8 @@ def accumulate_chat_anchor_grads(
         scaler.scale(scaled).backward()
     else:
         scaled.backward()
+    loss_val = float(loss_val_t.item()) if loss_val_t is not None else 0.0
+    kl_val = float(kl_val_t.item()) if kl_val_t is not None else 0.0
     mean_kl = (kl_val / float(n_items)) if mode == "kl" else 0.0
     return loss_val / float(n_items), mean_kl
 
@@ -2954,6 +3107,10 @@ def train_grpo(
             )
     chat_anchor_enabled = bool(chat_anchor_items) and chat_anchor_weight > 0.0
     anchor_rng = random.Random(int(args.seed) + 777)
+    # Frozen chat-anchor ref logprobs keyed on (prompt, completion, effective
+    # num_loops, temperature); persists across steps and epochs so anchor rows
+    # redrawn from the finite pool never re-forward the frozen ref model.
+    anchor_ref_logprob_cache: dict[tuple, torch.Tensor] = {}
 
     # Track reference + source checkpoint paths for deterministic KL resume and
     # stale-resume validation (source_ckpt_path is recorded even when kl_coef == 0).
@@ -3484,6 +3641,11 @@ def train_grpo(
                 r_i = it[2]
                 by_r.setdefault(r_i if r_i is not None else step_num_loops, []).append(i)
             for eff_r, idxs in by_r.items():
+                # Sort each r-group by total length before chunking: right-padding
+                # inside compute_completion_logprobs_batch is causally invariant, so
+                # length-homogeneous micro-batches cut pad compute with zero numeric
+                # change (results are written back by original index).
+                idxs.sort(key=lambda i: len(items[i][0]) + len(items[i][1]))
                 for start in range(0, len(idxs), rollout_micro_batch):
                     chunk_idxs = idxs[start : start + rollout_micro_batch]
                     batch_lps = compute_completion_logprobs_batch(
@@ -3593,6 +3755,7 @@ def train_grpo(
                         logprob_chunk_size=args.logprob_chunk_size,
                         temperature=eff_temp,
                         scaler=scaler,
+                        ref_logprob_cache=anchor_ref_logprob_cache,
                     )
                     step_anchor_loss_val += a_loss
                     step_anchor_kl_val += a_kl

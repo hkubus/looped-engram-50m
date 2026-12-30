@@ -29,7 +29,7 @@ import torch.nn.functional as F
 
 import eval_probes
 from config import ModelConfig, get_preset_config
-from model import apply_loopcd_logits, build_model, count_parameters
+from model import LoopedKVCache, apply_loopcd_logits, build_model, count_parameters
 from tokenizer_utils import build_canonicalization_table, load_qwen_tokenizer
 
 
@@ -512,6 +512,29 @@ def _resolve_bos_id(tokenizer, bos_mode: str = "auto") -> Optional[int]:
     return resolved
 
 
+def _encode_batch(tokenizer, texts: list[str]) -> list[list[int]]:
+    """Encode many texts with one batched tokenizer call when the backend supports it.
+
+    Fast HF tokenizers encode batches in parallel inside the Rust backend, which is
+    several times faster than one `encode` call per text; tokenizers without a batch
+    `__call__` API fall back to per-text `encode`, which is exactly the legacy
+    per-pair behavior. Returned ids are identical either way.
+    """
+    if not texts:
+        return []
+    try:
+        batch = tokenizer(texts, add_special_tokens=False)
+        ids = batch["input_ids"] if isinstance(batch, dict) else getattr(batch, "input_ids", None)
+        if ids is not None and len(ids) == len(texts):
+            return [[int(t) for t in row] for row in ids]
+    except Exception:
+        pass
+    encode = getattr(tokenizer, "encode", None)
+    if encode is None:
+        raise TypeError("tokenizer provides neither a batch __call__ nor encode()")
+    return [list(encode(t, add_special_tokens=False)) for t in texts]
+
+
 def _tokenize_completion(
     tokenizer,
     context: str,
@@ -521,13 +544,16 @@ def _tokenize_completion(
     *,
     bos_mode: str = "auto",
     counters: Optional[dict[str, Any]] = None,
+    full_ids: Optional[list[int]] = None,
 ) -> Optional[tuple[list[int], list[int], int]]:
     """Tokenize (context, completion) -> (inp_ids, tgt_slice, lo) or None if unscorable.
 
     `bos_mode` selects BOS handling (see `_resolve_bos_id`); "auto" preserves the
     legacy tokenizer-driven behavior. When `counters` is given, it is updated with
     "truncated" (total left-truncations) and "last_truncated" (whether THIS call
-    hit the max_seq_len left-truncation path).
+    hit the max_seq_len left-truncation path). When `full_ids` is given it is used
+    as the pre-computed `encode(context + completion)` result (batched
+    pre-tokenization); it must come from the same tokenizer and BOS mode.
     """
     bos_id = _resolve_bos_id(tokenizer, bos_mode)
     if counters is not None:
@@ -536,7 +562,10 @@ def _tokenize_completion(
         ctx_ids = tokenizer.encode(context, add_special_tokens=False)
     else:
         ctx_ids = list(ctx_ids)
-    full_ids = tokenizer.encode(context + completion, add_special_tokens=False)
+    if full_ids is not None:
+        full_ids = list(full_ids)
+    else:
+        full_ids = tokenizer.encode(context + completion, add_special_tokens=False)
 
     if bos_mode == "off":
         # Strict no-BOS: some chat templates (e.g. Gemma-3) inject a literal
@@ -919,6 +948,134 @@ def score_completion(
     return sum_lp, norm_lp
 
 
+def _partition_prefix_kv_groups(entries: list[tuple], min_prefix: int = 8) -> tuple[list[dict], list[tuple]]:
+    """Split scored entries into (prefix-shareable groups, remaining entries).
+
+    A group is one item's choices whose model inputs share an identical prefix
+    `inp_ids[:lo]` (the context): sharing runs the prefix forward once per item
+    instead of once per choice. Adaptive gates (guarding the naive ctx-length-sort
+    PIQA regression): at least 2 choices, a common prefix of >= `min_prefix` tokens,
+    and prefix length >= the longest completion tail (context long relative to
+    tail) — short-context/long-tail items stay on the standard batched path.
+    Groups are sorted by `(max_tail, prefix_len)`, NEVER by context length alone,
+    so batched tails stay length-homogeneous.
+    """
+    by_item: dict[int, list[tuple]] = {}
+    for e in entries:
+        by_item.setdefault(e[0], []).append(e)
+    groups: list[dict] = []
+    remaining: list[tuple] = []
+    for item_idx, item_entries in by_item.items():
+        shareable = False
+        if len(item_entries) >= 2:
+            lo0 = item_entries[0][4]
+            prefix = item_entries[0][2][:lo0]
+            if lo0 >= min_prefix and all(
+                e[4] == lo0 and e[2][:lo0] == prefix for e in item_entries
+            ):
+                max_tail = max(len(e[2]) - lo0 for e in item_entries)
+                if 0 < max_tail <= lo0:
+                    shareable = True
+                    groups.append(
+                        {
+                            "item_idx": item_idx,
+                            "prefix_ids": prefix,
+                            "entries": item_entries,
+                            "max_tail": max_tail,
+                        }
+                    )
+        if not shareable:
+            remaining.extend(item_entries)
+    groups.sort(key=lambda g: (g["max_tail"], len(g["prefix_ids"])))
+    return groups, remaining
+
+
+def _score_prefix_kv_groups(
+    model,
+    groups: list[dict],
+    *,
+    device: torch.device,
+    max_seq_len: int,
+    num_loops: Optional[int],
+    autocast_ctx,
+    tok_emb,
+    lm_bias: Optional[torch.Tensor],
+    use_quad_rbf: bool,
+    quad_proj_ok: bool,
+    lm_head_chunk_size: int,
+    loopcd_kwargs: dict[str, Any],
+    raw_scores: list[list[float]],
+    norm_scores: list[list[float]],
+    scored_choices: list[list[bool]],
+    choice_token_lens: list[list[int]],
+    choice_utf8_bytes: list[list[int]],
+) -> None:
+    """Score prefix-shareable groups with one shared context prefill per item.
+
+    Per group: prefill the shared prefix into a fresh `LoopedKVCache`, snapshot it,
+    then per choice roll back and run only the completion tail through the cache.
+    Prefill and tail use identical forward kwargs (changing options across cached
+    calls can corrupt early-exit cache state). Tail hiddens equal the full-forward
+    hiddens at the scored positions by causal invariance, so per-choice logprobs
+    match the standard batched path; results are written to the same score arrays.
+    """
+    for g in groups:
+        cache = LoopedKVCache(max_seq_len=max_seq_len)
+        prefix_inp = torch.tensor([g["prefix_ids"]], dtype=torch.long, device=device)
+        with autocast_ctx():
+            out = model(
+                prefix_inp,
+                num_loops=num_loops,
+                return_logits=False,
+                return_final_hidden=True,
+                past_key_values=cache,
+                use_cache=True,
+                **loopcd_kwargs,
+            )
+            cache = getattr(out, "past_key_values", cache)
+        snap = cache.snapshot()
+        for e in g["entries"]:
+            item_idx, choice_idx, inp_ids, tgt_slice, lo, comp_char_len, comp_bytes = e
+            cache.rollback(snap)
+            tail_inp = torch.tensor([inp_ids[lo:]], dtype=torch.long, device=device)
+            with autocast_ctx():
+                out = model(
+                    tail_inp,
+                    num_loops=num_loops,
+                    return_logits=False,
+                    return_final_hidden=True,
+                    past_key_values=cache,
+                    use_cache=True,
+                    **loopcd_kwargs,
+                )
+                cache = getattr(out, "past_key_values", cache)
+            comp_h = out.final_hidden[0]
+            comp_q: Optional[torch.Tensor] = None
+            quad_proj: Optional[Callable[[torch.Tensor, torch.Tensor], torch.Tensor]] = None
+            if use_quad_rbf:
+                q_full = getattr(out, "final_quad_hidden", None)
+                if q_full is not None and quad_proj_ok:
+                    comp_q = q_full[0]
+                    quad_proj = model._project_logits_from_emb
+            tgts = torch.tensor(tgt_slice, dtype=torch.long, device=device)
+            all_lp = _score_hidden_chunks(
+                comp_h,
+                tgts,
+                tok_emb.weight,
+                autocast_ctx,
+                chunk_size=lm_head_chunk_size,
+                lm_bias=lm_bias,
+                comp_q=comp_q,
+                quad_proj=quad_proj,
+            )
+            s_raw = float(all_lp.sum().item())
+            raw_scores[item_idx][choice_idx] = s_raw
+            norm_scores[item_idx][choice_idx] = s_raw / comp_char_len
+            scored_choices[item_idx][choice_idx] = True
+            choice_token_lens[item_idx][choice_idx] = len(tgt_slice)
+            choice_utf8_bytes[item_idx][choice_idx] = comp_bytes
+
+
 @torch.inference_mode()
 def evaluate_task(
     model,
@@ -946,6 +1103,7 @@ def evaluate_task(
     loopcd_adaptive: bool = False,
     loopcd_tau: float = 0.3,
     loopcd_anchor: str = "auto",
+    prefix_kv_cache: bool = False,
 ) -> dict[str, Any]:
     total = len(items)
     t0 = time.perf_counter()
@@ -970,6 +1128,11 @@ def evaluate_task(
     # Pre-tokenize all (item, choice) pairs once (encoding shared context once per item).
     # Entry: (item_idx, choice_idx, inp_ids, tgt_slice, lo, comp_char_len, comp_utf8_bytes)
     entries: list[tuple[int, int, list[int], list[int], int, int, int]] = []
+    # Pass 1: collect per-pair jobs. The dominant tokenizer cost is the
+    # `encode(context + completion)` call per pair, so those texts are collected here
+    # and batch-encoded in pass 2 instead of one encode call per pair.
+    jobs: list[tuple[int, int, str, str, Optional[list[int]], int, int]] = []
+    full_texts: list[str] = []
     for item_idx, item in enumerate(items):
         if task == "winogrande":
             prefix, suffix = item.context.split("<<<OPT>>>", 1)
@@ -982,17 +1145,10 @@ def evaluate_task(
                     if chatml
                     else (prefix + opt)
                 )
-                tok = _tokenize_completion(
-                    tokenizer, wg_ctx, eff_suffix, max_seq_len,
-                    bos_mode=bos_mode, counters=tok_counters,
+                jobs.append(
+                    (item_idx, choice_idx, wg_ctx, eff_suffix, None, comp_char_len, comp_bytes)
                 )
-                if tok is not None:
-                    if tok_counters.get("last_truncated"):
-                        truncated_pairs.add((item_idx, choice_idx))
-                    inp_ids, tgt_slice, lo = tok
-                    entries.append(
-                        (item_idx, choice_idx, inp_ids, tgt_slice, lo, comp_char_len, comp_bytes)
-                    )
+                full_texts.append(wg_ctx + eff_suffix)
         else:
             eff_ctx = (
                 _format_chatml_context(item.context, tokenizer=tokenizer)
@@ -1004,25 +1160,40 @@ def evaluate_task(
             for choice_idx, choice in enumerate(item.choices):
                 eff_choice = choice[1:] if (chatml and choice.startswith(" ")) else choice
                 comp_bytes = len(eff_choice.encode("utf-8"))
-                tok = _tokenize_completion(
-                    tokenizer, eff_ctx, eff_choice, max_seq_len, ctx_ids=ctx_ids,
-                    bos_mode=bos_mode, counters=tok_counters,
-                )
-                if tok is not None:
-                    if tok_counters.get("last_truncated"):
-                        truncated_pairs.add((item_idx, choice_idx))
-                    inp_ids, tgt_slice, lo = tok
-                    entries.append(
-                        (
-                            item_idx,
-                            choice_idx,
-                            inp_ids,
-                            tgt_slice,
-                            lo,
-                            _completion_char_len(choice),
-                            comp_bytes,
-                        )
+                jobs.append(
+                    (
+                        item_idx,
+                        choice_idx,
+                        eff_ctx,
+                        eff_choice,
+                        ctx_ids,
+                        _completion_char_len(choice),
+                        comp_bytes,
                     )
+                )
+                full_texts.append(eff_ctx + eff_choice)
+
+    # Pass 2: batched encodes in bounded chunks (identical ids to per-text encode).
+    full_ids_all: list[list[int]] = []
+    for start in range(0, len(full_texts), 256):
+        full_ids_all.extend(_encode_batch(tokenizer, full_texts[start : start + 256]))
+
+    # Pass 3: shared per-pair logic with the pre-computed full ids (same order as the
+    # legacy nested loops, so truncation counters and truncated_pairs are unchanged).
+    for (item_idx, choice_idx, eff_ctx, eff_choice, ctx_ids, comp_char_len, comp_bytes), pre_full in zip(
+        jobs, full_ids_all
+    ):
+        tok = _tokenize_completion(
+            tokenizer, eff_ctx, eff_choice, max_seq_len, ctx_ids=ctx_ids,
+            bos_mode=bos_mode, counters=tok_counters, full_ids=pre_full,
+        )
+        if tok is not None:
+            if tok_counters.get("last_truncated"):
+                truncated_pairs.add((item_idx, choice_idx))
+            inp_ids, tgt_slice, lo = tok
+            entries.append(
+                (item_idx, choice_idx, inp_ids, tgt_slice, lo, comp_char_len, comp_bytes)
+            )
 
     # Sort by sequence length ascending so batched sequences have minimal right-padding.
     # Right-padding with token 0 is strictly causally invariant for plain, looped, and Engram models.
@@ -1068,6 +1239,43 @@ def evaluate_task(
     warned_no_exit_hiddens = False
     rank_chunks: list[torch.Tensor] = []
     rank_tokens_collected = 0
+
+    # Optional prefix-KV sharing (opt-in via --prefix-kv-cache): score choices that
+    # share an identical context prefix with one shared prefill per item instead of
+    # one full forward per choice. Gated to the plain hidden scoring path with no
+    # LoopCD and no rank collection: changing forward options across cached calls
+    # can corrupt early-exit cache state, and rank collection needs full-sequence
+    # core states. Non-shareable entries stay on the standard batched path below.
+    if (
+        prefix_kv_cache
+        and use_hidden_path
+        and loopcd_mode == "none"
+        and not loopcd_adaptive
+        and not collect_effective_rank
+        and ("use_cache" in fwd_params)
+        and ("past_key_values" in fwd_params)
+    ):
+        prefix_groups, entries = _partition_prefix_kv_groups(entries)
+        if prefix_groups:
+            _score_prefix_kv_groups(
+                model,
+                prefix_groups,
+                device=device,
+                max_seq_len=max_seq_len,
+                num_loops=num_loops,
+                autocast_ctx=autocast_ctx,
+                tok_emb=tok_emb,
+                lm_bias=lm_bias,
+                use_quad_rbf=use_quad_rbf,
+                quad_proj_ok=quad_proj_ok,
+                lm_head_chunk_size=lm_head_chunk_size,
+                loopcd_kwargs=loopcd_kwargs,
+                raw_scores=raw_scores,
+                norm_scores=norm_scores,
+                scored_choices=scored_choices,
+                choice_token_lens=choice_token_lens,
+                choice_utf8_bytes=choice_utf8_bytes,
+            )
 
     idx = 0
     n_entries = len(entries)
@@ -2468,6 +2676,13 @@ def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
     p.add_argument("--device", type=str, default="auto", choices=["auto", "cuda", "cpu"])
     p.add_argument("--batch-size", type=int, default=64, help="Max sequences per eval batch")
     p.add_argument(
+        "--prefix-kv-cache",
+        action="store_true",
+        help="Share the context-prefix KV cache across an item's choices (one prefill "
+        "per item instead of per choice). Opt-in; adaptively skips short-context/"
+        "long-tail items and requires the plain hidden scoring path (no LoopCD).",
+    )
+    p.add_argument(
         "--max-tokens-per-batch",
         type=int,
         default=16384,
@@ -2656,6 +2871,11 @@ def main(argv: Optional[list[str]] = None) -> dict:
         num_loops = None
     elif args.checkpoint:
         model, cfg = load_model_from_checkpoint(Path(args.checkpoint), device)
+        if use_amp:
+            # Pre-cast weights once at load: evaluate runs under inference_mode,
+            # which disables autocast's cached casts, so fp32 weights would
+            # otherwise pay the full fp32->bf16 cast traffic on every forward.
+            model.to(dtype=amp_dtype)
         tokenizer = load_qwen_tokenizer(cfg.tokenizer_name)
         max_seq_len = cfg.max_seq_len
         param_counts = count_parameters(model)
@@ -2790,6 +3010,7 @@ def main(argv: Optional[list[str]] = None) -> dict:
                     loopcd_adaptive=args.loopcd_adaptive,
                     loopcd_tau=args.loopcd_tau,
                     loopcd_anchor=args.loopcd_anchor,
+                    prefix_kv_cache=args.prefix_kv_cache,
                 )
                 res_r["num_loops"] = r
                 run_results.append(res_r)
@@ -2823,6 +3044,7 @@ def main(argv: Optional[list[str]] = None) -> dict:
                 loopcd_adaptive=args.loopcd_adaptive,
                 loopcd_tau=args.loopcd_tau,
                 loopcd_anchor=args.loopcd_anchor,
+                prefix_kv_cache=args.prefix_kv_cache,
             )
             if args.save_preds and "preds" in res:
                 all_preds_rows.extend({**p, "task": task} for p in res.pop("preds"))
