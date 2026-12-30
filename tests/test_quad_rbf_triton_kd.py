@@ -609,11 +609,12 @@ def test_kd_z_loss_triton_reference_parity(quad, temperature, alpha):
     """
     device = torch.device("cuda")
     x, q, w, c, idx, tl, t, b = _make_kd_inputs(seed=83)
-    x, q, w, b = x.to(device), q.to(device), w.to(device), b.to(device)
-    c = c.to(device)
+    x = x.detach().to(device).requires_grad_(True)
+    q = q.detach().to(device).requires_grad_(True)
+    w = w.detach().to(device).requires_grad_(True)
+    b = b.detach().to(device).requires_grad_(True)
+    c = c.detach().to(device).requires_grad_(True)
     idx, tl, t = idx.to(device), tl.to(device), t.to(device)
-    for tensor in (x, q, w, c, b):
-        tensor.requires_grad_(True)
     z_w = 1e-3
     tail_bucket = temperature == 1.0
     kl_mode, skew_alpha = "forward", 0.5

@@ -838,3 +838,112 @@ def test_model_loopcd_early_quad_threaded_to_output():
         # Mutant: omitting loopcd_early_quad (passing None) diverges from true Quad-RBF early logits
         early_no_quad = m._project_logits_from_emb(out_h.loopcd_early_hidden, None)
         assert (early_no_quad - early_proj).abs().max().item() > 1e-3
+
+
+# ---------------------------------------------------------------------------
+# 5. Hotfix regressions: Triton SSA loop-var reuse, multi-exit CE spill/grid,
+#    and CUDA leaf-tensor grad checks
+# ---------------------------------------------------------------------------
+
+
+def test_triton_kernels_no_runtime_if_static_range_var_redef():
+    """No @triton.jit kernel may reuse an outer variable name in a static_range inside a runtime if."""
+    for rel in ("fused_ops.py", "triton_ce.py"):
+        src = _read_src(rel)
+        tree = ast.parse(src)
+        for node in ast.walk(tree):
+            if not isinstance(node, ast.FunctionDef):
+                continue
+            is_triton = any(
+                "triton" in ast.unparse(d) and "jit" in ast.unparse(d)
+                for d in node.decorator_list
+            )
+            if not is_triton:
+                continue
+            constexpr_args = {
+                a.arg
+                for a in node.args.args
+                if a.annotation and "constexpr" in ast.unparse(a.annotation)
+            }
+
+            def _walk(stmts, defined_before):
+                defined = set(defined_before)
+                for stmt in stmts:
+                    if isinstance(stmt, ast.If):
+                        test_names = {
+                            n.id for n in ast.walk(stmt.test) if isinstance(n, ast.Name)
+                        }
+                        runtime_vars = test_names - constexpr_args - {"True", "False", "None"}
+                        if runtime_vars:
+                            for sub in ast.walk(ast.Module(body=stmt.body + stmt.orelse, type_ignores=[])):
+                                if isinstance(sub, ast.For) and isinstance(sub.target, ast.Name):
+                                    if "static_range" in ast.unparse(sub.iter):
+                                        assert sub.target.id not in defined, (
+                                            f"{rel}:{node.name} L{sub.lineno}: static_range loop var "
+                                            f"{sub.target.id!r} inside runtime `if {ast.unparse(stmt.test)}` "
+                                            "redefines outer variable (Triton SSA type mismatch)"
+                                        )
+                        _walk(stmt.body, defined)
+                        _walk(stmt.orelse, defined)
+                    elif isinstance(stmt, ast.For):
+                        loop_def = set(defined)
+                        if isinstance(stmt.target, ast.Name):
+                            loop_def.add(stmt.target.id)
+                        _walk(stmt.body, loop_def)
+                        if isinstance(stmt.target, ast.Name):
+                            defined.add(stmt.target.id)
+                        for sub in ast.walk(stmt):
+                            if isinstance(sub, ast.Name) and isinstance(sub.ctx, ast.Store):
+                                defined.add(sub.id)
+                    else:
+                        for sub in ast.walk(stmt):
+                            if isinstance(sub, ast.Name) and isinstance(sub.ctx, ast.Store):
+                                defined.add(sub.id)
+
+            _walk(node.body, {a.arg for a in node.args.args})
+
+    # Targeted check on _eot_dw_conv1d_decode_kernel
+    dec_src = _fn_src(_read_src("fused_ops.py"), "_eot_dw_conv1d_decode_kernel")
+    assert "for ej in tl.static_range(K - 2):" in dec_src
+    assert "for j in tl.static_range(K - 2):" not in dec_src
+
+
+def test_multi_quad_ce_single_exit_per_cta_and_outer_exit_dw_loop():
+    """Multi-exit fwd/dx dispatch 1 exit per CTA on 2D grid (E, N_blocks); dw loops exits outside N-loop."""
+    src = _read_src("triton_ce.py")
+    fwd_src = _fn_src(src, "_multi_quad_rbf_ce_fwd_kernel")
+    dx_src = _fn_src(src, "_multi_quad_rbf_ce_dx_kernel")
+    dw_src = _fn_src(src, "_multi_quad_rbf_ce_dw_kernel")
+
+    for kname, ksrc in (("fwd", fwd_src), ("dx", dx_src)):
+        assert "pid_e = tl.program_id(0)" in ksrc, f"{kname} must map exit to grid axis 0"
+        assert "pid_n = tl.program_id(1)" in ksrc, f"{kname} must map N-block to grid axis 1"
+        assert "if E_EXITS >= 2:" not in ksrc, f"{kname} must not hold multiple exits in one CTA"
+    assert "dh_acc1" not in dx_src and "dq_acc1" not in dx_src
+
+    # Launch sites must pass 2D grid (E, cdiv(N, BLOCK_N))
+    fwd_op_src = _fn_src(src, "_triton_multi_quad_rbf_ce_fwd_op")
+    bwd_op_src = _fn_src(src, "_triton_multi_quad_rbf_ce_bwd_op")
+    assert '(E, triton.cdiv(N, meta["BLOCK_N"]))' in fwd_op_src
+    assert '(E, triton.cdiv(N, meta["BLOCK_N"]))' in bwd_op_src
+
+    # dw kernel must iterate exits outside the inner N-loop (single pointer set in inner loop)
+    assert "for exit_idx in range(0, E_EXITS):" in dw_src
+    assert dw_src.index("for exit_idx in range(0, E_EXITS):") < dw_src.index("for n_start in range(0, N, BLOCK_N):")
+    assert "h_ptrs1" not in dw_src and "q_ptrs1" not in dw_src
+
+    # Both multi pruners must evaluate per-CTA / per-inner-loop footprint at E_EXITS=1
+    assert 'pruner_kw["E_EXITS"] = 1' in _fn_src(src, "_prune_multi_fwd_dx_configs")
+    assert 'pruner_kw["E_EXITS"] = 1' in _fn_src(src, "_prune_multi_dw_configs")
+
+    # model.py must clone losses_grp[idx_e] so select views do not alias under torch.compile
+    msrc = _read_src("model.py")
+    assert "loss_e = losses_grp[idx_e].clone()" in msrc
+
+
+def test_kd_z_loss_triton_parity_detaches_leaf_tensors():
+    """CUDA test_kd_z_loss_triton_reference_parity must detach before .to(device) so tensors remain leaves."""
+    kd_src = _fn_src(_read_src("tests/test_quad_rbf_triton_kd.py"), "test_kd_z_loss_triton_reference_parity")
+    for name in ("x", "q", "w", "b", "c"):
+        assert f"{name} = {name}.detach().to(device).requires_grad_(True)" in kd_src
+    assert "x.to(device), q.to(device)" not in kd_src
