@@ -101,6 +101,29 @@ def zeropower_via_polar_express6(G: torch.Tensor, init_div: float = 1.02) -> tor
     return X.to(dtype=G.dtype)
 
 
+def zeropower_via_polar_express6_batched(
+    G_batch: torch.Tensor, init_div: float = 1.02
+) -> torch.Tensor:
+    """Batched 6-step Polar Express over a stack of same-shape 2D matrices.
+
+    Expects G_batch of shape (B, M, N) with M <= N (caller orients tall matrices).
+    Uses fused bmm/baddbmm so small transformer weights saturate GPU SMs.
+    """
+    if G_batch.ndim != 3 or G_batch.size(1) > G_batch.size(2):
+        raise ValueError(
+            f"zeropower_via_polar_express6_batched expects 3D (B, M, N) with M <= N, got {tuple(G_batch.shape)}"
+        )
+    work_dtype = torch.bfloat16 if G_batch.is_cuda else torch.float32
+    X = G_batch.to(dtype=work_dtype)
+    norms = (X.float().flatten(1).norm(dim=1) * float(init_div)).clamp(min=1e-7).view(-1, 1, 1).to(dtype=work_dtype)
+    X = X / norms
+    for a, b, c in _PE6_COEFFS:
+        A = torch.bmm(X, X.transpose(1, 2))
+        B = torch.baddbmm(A, A, A, beta=b, alpha=c)
+        X = torch.baddbmm(X, B, X, beta=a, alpha=1.0)
+    return X.to(dtype=G_batch.dtype)
+
+
 def samuon_lite_boost(
     O: torch.Tensor, U: torch.Tensor, gamma: float = 2.5, eps: float = 1e-8
 ) -> torch.Tensor:
@@ -154,12 +177,18 @@ def hybrid_polar_gradm_step_param(
     weight_decay: float = 0.0,
     eps: float = 1e-8,
     tau_row: float = 1e-3,
+    found_inf: Optional[torch.Tensor] = None,
 ) -> None:
     """HybridPolarGradM (arXiv:2605.18106, row->polar, alpha=1, centered Pi_v^perp).
 
     Cuts untied lm_head / tok_emb optimizer state by -50% (1 momentum buffer, no v),
     eliminates vertical logit drift via column centering, and whitens the d_emb=64 feature
     bottleneck via 64x64 Polar Express orthogonalization (~0.04ms/step on Blackwell).
+
+    When `found_inf` is provided (0-d device tensor, 1.0 = skip), every mutation is
+    gated with torch.where so a skipped step is an exact no-op for both weights and
+    momentum -- even when grads contain NaN (torch.where selects, it does not multiply,
+    so NaN * 0 = NaN cannot leak through).
     """
     g = p.grad
     if g is None:
@@ -167,7 +196,17 @@ def hybrid_polar_gradm_step_param(
     if "momentum_buffer" not in state:
         state["momentum_buffer"] = torch.zeros_like(p, dtype=torch.float32)
     m = state["momentum_buffer"]
-    m.mul_(momentum).add_(g.float(), alpha=1.0 - momentum)
+
+    skip = None
+    if found_inf is not None:
+        skip = found_inf.reshape(()).to(dtype=torch.bool)
+
+    # Momentum update, gated by the device-side skip flag.
+    m_new = m.mul(momentum).add_(g.float(), alpha=1.0 - momentum)
+    if skip is not None:
+        m.copy_(torch.where(skip, m, m_new))
+    else:
+        m.copy_(m_new)
 
     M = m
     if center:
@@ -188,9 +227,20 @@ def hybrid_polar_gradm_step_param(
 
     # Re-scale to match RMS magnitude of row-normalized update.
     scale = math.sqrt(float(M_row.shape[0]) / max(1.0, float(M_row.shape[1])))
-    if weight_decay != 0.0:
-        p.mul_(1.0 - lr * weight_decay)
-    p.add_((U_pol * scale).to(dtype=p.dtype), alpha=-lr)
+    update = (U_pol * scale).to(dtype=p.dtype)
+
+    if skip is not None:
+        # Gate weight decay and the param update with torch.where so a skipped
+        # step leaves p bit-exact (and NaN in update cannot leak via NaN*0=NaN).
+        if weight_decay != 0.0:
+            p_new = p.mul(1.0 - lr * weight_decay) - lr * update.float()
+        else:
+            p_new = p - lr * update.float()
+        p.copy_(torch.where(skip, p, p_new.to(dtype=p.dtype)))
+    else:
+        if weight_decay != 0.0:
+            p.mul_(1.0 - lr * weight_decay)
+        p.add_(update, alpha=-lr)
 
 
 @torch.no_grad()
@@ -274,6 +324,7 @@ class MuonAdamW(torch.optim.Optimizer):
             betas=betas,
             eps=eps,
             weight_decay=weight_decay,
+            foreach=True,
             use_muon=False,
             use_muon_gs=False,
             use_pe6=False,
@@ -324,7 +375,6 @@ class MuonAdamW(torch.optim.Optimizer):
                 loss = closure()
 
         skip = None
-        keep = None
         if found_inf is not None:
             # normalize to a float32 0-d tensor: torch's fused adamw wrapper
             # subtracts found_inf from the (float) step counters to undo its
@@ -332,7 +382,6 @@ class MuonAdamW(torch.optim.Optimizer):
             # "expected scalar type Float but found Bool".
             found_inf = found_inf.reshape(()).to(dtype=torch.float32)
             skip = found_inf.to(dtype=torch.bool)
-            keep = 1.0 - found_inf
 
         for group in self.param_groups:
             use_muon = bool(group.get("use_muon", False))
@@ -346,15 +395,14 @@ class MuonAdamW(torch.optim.Optimizer):
             lr = float(group["lr"])
             wd = float(group["weight_decay"])
 
-            # P1-D: group types whose step functions cannot consume a device-side
-            # skip flag (hybrid_polar, lazy_lion, row_sparse -- opt-in flags, not
-            # the default training config) get their grads scaled by the
-            # device-side keep factor instead, which zeroes the gradient-driven
-            # part of their update on a skipped step.
-            if keep is not None and (use_hybrid_polar or lazy_lion or row_sparse):
+            # Group types whose step functions cannot consume a device-side
+            # skip flag (hybrid_polar, lazy_lion, row_sparse) get their grads
+            # zeroed via torch.where (NOT mul by keep: NaN * 0 = NaN would
+            # still poison row_sparse/lazy_lion state on a skipped step).
+            if skip is not None and (use_hybrid_polar or lazy_lion or row_sparse):
                 for p in group["params"]:
                     if p.grad is not None:
-                        p.grad.mul_(keep)
+                        p.grad.copy_(torch.where(skip, torch.zeros_like(p.grad), p.grad))
 
             if use_hybrid_polar:
                 mom = float(group.get("momentum", 0.95))
@@ -370,6 +418,7 @@ class MuonAdamW(torch.optim.Optimizer):
                         center=hpgm_center,
                         weight_decay=wd,
                         eps=eps_hp,
+                        found_inf=found_inf,
                     )
                 continue
 
@@ -437,15 +486,20 @@ class MuonAdamW(torch.optim.Optimizer):
                     if nesterov
                     else active_bufs
                 )
-                if keep is not None:
-                    updates = [u * keep for u in updates]
+                if skip is not None:
+                    # Gate updates with torch.where (NOT u * keep: NaN * 0 = NaN
+                    # would poison the orthogonalization and then the params).
+                    updates = [
+                        torch.where(skip, torch.zeros_like(u), u) for u in updates
+                    ]
                 if wd != 0.0:
-                    if keep is not None:
-                        # decoupled wd factor gated by the device-side keep flag:
-                        # 1 - lr*wd*keep == 1.0 (no-op) when the step is skipped.
-                        wd_factor = 1.0 - lr * wd * keep
+                    if skip is not None:
+                        # Decoupled wd gated by the device-side skip flag:
+                        # torch.where selects the original p on skipped steps,
+                        # so weights stay bit-exact (no NaN*0 leak, no drift).
+                        wd_factor = 1.0 - lr * wd
                         for p in active_params:
-                            p.mul_(wd_factor)
+                            p.copy_(torch.where(skip, p, p * wd_factor))
                     else:
                         torch._foreach_mul_(active_params, 1.0 - lr * wd)
 
@@ -476,10 +530,11 @@ class MuonAdamW(torch.optim.Optimizer):
                     else:
                         work_pairs.append((p, u))
 
-                if self.batched_ns and len(work_pairs) > 1 and not use_pe6 and not use_muon_gs and samuon_gamma <= 1.0:
+                if self.batched_ns and len(work_pairs) > 1 and not use_muon_gs and samuon_gamma <= 1.0:
                     # Group by canonical shape (min(M, N), max(M, N), dtype, device)
                     # so gate/up (1424, 576) and down (576, 1424) share one bmm batch,
                     # q (576, 576) and o (576, 576) share one, and k/v (192, 576) share one.
+                    # Both NS5 and PE6 use the same bucketing; PE6 keeps all 6 steps.
                     buckets: dict[
                         tuple[int, int, torch.dtype, torch.device],
                         list[tuple[torch.Tensor, torch.Tensor, bool]],
@@ -495,12 +550,19 @@ class MuonAdamW(torch.optim.Optimizer):
                         scale = 0.2 * math.sqrt(n_large)
                         if len(items) == 1:
                             p0, u0, _ = items[0]
-                            orth0 = zeropower_via_newtonschulz5(u0, steps=ns_steps)
+                            orth0 = (
+                                zeropower_via_polar_express6(u0)
+                                if use_pe6
+                                else zeropower_via_newtonschulz5(u0, steps=ns_steps)
+                            )
                             p0.add_(orth0, alpha=-lr * scale)
                         else:
                             oriented = [u.t() if tr else u for _, u, tr in items]
                             stacked = torch.stack(oriented, dim=0)
-                            orth_batch = self._ns_batched_fn(stacked, steps=ns_steps)
+                            if use_pe6:
+                                orth_batch = zeropower_via_polar_express6_batched(stacked)
+                            else:
+                                orth_batch = self._ns_batched_fn(stacked, steps=ns_steps)
                             orth_list = [
                                 ob.t() if tr else ob
                                 for ob, (_, _, tr) in zip(orth_batch.unbind(0), items)
@@ -540,6 +602,7 @@ class MuonAdamW(torch.optim.Optimizer):
                         beta1=beta1,
                         beta2=beta2,
                         weight_decay=wd,
+                        found_inf=found_inf,
                     )
             elif row_sparse:
                 beta1, beta2 = float(group["betas"][0]), float(group["betas"][1])
@@ -555,6 +618,7 @@ class MuonAdamW(torch.optim.Optimizer):
                         beta2=beta2,
                         eps=eps,
                         weight_decay=wd,
+                        found_inf=found_inf,
                     )
             else:
                 beta1, beta2 = group["betas"]
@@ -599,8 +663,9 @@ class MuonAdamW(torch.optim.Optimizer):
                     or (found_inf is not None and fused_supported)
                 )
                 adamw_found_inf = found_inf if (found_inf is not None and use_fused) else None
-                if found_inf is not None and not use_fused and keep is not None:
-                    grads = [g * keep for g in grads]
+                if found_inf is not None and not use_fused and skip is not None:
+                    # torch.where (NOT g * keep) so NaN grads cannot leak via NaN*0=NaN.
+                    grads = [torch.where(skip, torch.zeros_like(g), g) for g in grads]
                 # Keep step tensors on CUDA when all params are on the same CUDA device so
                 # non-fused AdamW is also CUDAGraph-capturable without host-device syncs.
                 use_cuda_steps = use_fused or all_cuda

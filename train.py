@@ -559,6 +559,119 @@ class _AsyncBackupManager:
 _ASYNC_BACKUP = _AsyncBackupManager()
 
 
+class _AsyncCheckpointWriter:
+    """Depth-1 background checkpoint writer: training loop never blocks on disk I/O.
+
+    The caller snapshots the checkpoint payload to CPU (pinned when CUDA is
+    available) at the step boundary, then hands it to `submit()`. A single
+    daemon thread performs torch.save + fsync + atomic os.replace + hardlink +
+    rotation + backup dispatch. `join()` at end of training blocks until the
+    final save completes and re-raises any background error.
+
+    Depth 1 means a second submit() blocks until the first save finishes,
+    bounding host RAM to one staged payload. Same-step ckpt_best + ckpt_step
+    are coalesced by the caller into one serialization + hardlink.
+    """
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._thread: Optional[threading.Thread] = None
+        self._error: Optional[BaseException] = None
+        # Depth-1 handoff: (payload, path, hardlink_to, rotate_keep, backup_dir, backup_url)
+        self._pending: Optional[tuple] = None
+        self._consumed = threading.Event()
+        self._consumed.set()
+
+    def submit(
+        self,
+        payload: dict[str, Any],
+        path: Path,
+        *,
+        hardlink_to: Optional[Path] = None,
+        rotate_keep: int = 0,
+        rotate_dir: Optional[Path] = None,
+        backup_dir: str = "",
+        backup_url: str = "",
+    ) -> None:
+        """Hand a CPU payload to the background writer. Blocks if one is pending."""
+        # Wait for any in-flight save to finish (depth-1 bound on host RAM).
+        self._consumed.wait()
+        with self._lock:
+            if self._error is not None:
+                err = self._error
+                self._error = None
+                raise RuntimeError(f"background checkpoint save failed: {err}") from err
+            self._consumed.clear()
+            self._pending = (
+                payload, path, hardlink_to, rotate_keep, rotate_dir, backup_dir, backup_url,
+            )
+            if self._thread is None or not self._thread.is_alive():
+                self._thread = threading.Thread(
+                    target=self._run, daemon=True, name="ckpt-writer"
+                )
+                self._thread.start()
+
+    def _run(self) -> None:
+        while True:
+            with self._lock:
+                item = self._pending
+                self._pending = None
+            if item is None:
+                break
+            payload, path, hardlink_to, rotate_keep, rotate_dir, backup_dir, backup_url = item
+            try:
+                self._write(payload, path, hardlink_to, rotate_keep, rotate_dir, backup_dir, backup_url)
+            except BaseException as err:  # noqa: BLE001 - record and re-raise on join/submit
+                with self._lock:
+                    if self._error is None:
+                        self._error = err
+            finally:
+                self._consumed.set()
+
+    def _write(
+        self,
+        payload: dict[str, Any],
+        path: Path,
+        hardlink_to: Optional[Path],
+        rotate_keep: int,
+        rotate_dir: Optional[Path],
+        backup_dir: str,
+        backup_url: str,
+    ) -> None:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp_path = _unique_tmp_path(path)
+        try:
+            with open(tmp_path, "wb") as f:
+                torch.save(payload, f)
+                f.flush()
+                os.fsync(f.fileno())
+            os.replace(tmp_path, path)
+        except Exception:
+            try:
+                tmp_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+            raise
+        if hardlink_to is not None:
+            link_or_copy_checkpoint(path, hardlink_to)
+        if rotate_keep > 0 and rotate_dir is not None:
+            rotate_step_checkpoints(rotate_dir, rotate_keep)
+        if backup_dir or backup_url:
+            _ASYNC_BACKUP.submit(path, backup_dir=backup_dir, backup_url=backup_url)
+
+    def join(self) -> None:
+        """Block until the pending save (if any) completes. Re-raises errors."""
+        self._consumed.wait()
+        with self._lock:
+            t = self._thread
+            err = self._error
+            self._error = None
+        if t is not None and t.is_alive():
+            t.join(timeout=30.0)
+        if err is not None:
+            raise RuntimeError(f"background checkpoint save failed: {err}") from err
+
+
 class EmaShadow:
     """FP32 exponential-moving-average shadow of model parameters (one run/mix only).
 
@@ -582,17 +695,54 @@ class EmaShadow:
         self.shadow: dict[str, torch.Tensor] = {
             name: p.detach().to(torch.float32).clone() for name, p in model.named_parameters()
         }
+        # Cache param references and foreach lists so update() never rebuilds
+        # dict(model.named_parameters()) on the hot path.
+        self._names: list[str] = list(self.shadow.keys())
+        self._param_refs: list[torch.Tensor] = [
+            p for _, p in model.named_parameters()
+        ]
+        self._emas: list[torch.Tensor] = [self.shadow[n] for n in self._names]
+        self._step_nonfinite: Optional[torch.Tensor] = None
 
     @torch.no_grad()
     def update(self, model: nn.Module) -> None:
-        params = dict(model.named_parameters())
-        names = list(self.shadow)
-        if not names:
+        """Zero-sync EMA update via a single _foreach_lerp_.
+
+        When `self._step_nonfinite` is set (0-d device tensor, 1.0 = skip), the
+        lerp weight becomes 0 on skipped steps so the shadow stays bit-exact and
+        no host readback is needed. GradScaler scale-decrease skips are still
+        handled host-side by the caller (they are rare and host-visible already).
+        The caller sets `ema._step_nonfinite` before calling update() and clears
+        it after, keeping the call signature stable for source-order checks.
+        """
+        if not self._names:
             return
-        emas = [self.shadow[n] for n in names]
-        ps = [params[n].detach().to(torch.float32) for n in names]
-        torch._foreach_mul_(emas, self.decay)
-        torch._foreach_add_(emas, ps, alpha=1.0 - self.decay)
+        step_nonfinite = getattr(self, "_step_nonfinite", None)
+        # Refresh cached param refs if the model's tensors were replaced since
+        # __init__ (e.g. FP8 conversion, compile wrappers). Cheap identity check.
+        current = dict(model.named_parameters())
+        if any(current[n] is not ref for n, ref in zip(self._names, self._param_refs)):
+            self._param_refs = [current[n] for n in self._names]
+        ps = [ref.detach().to(torch.float32) for ref in self._param_refs]
+        emas = self._emas
+
+        if step_nonfinite is not None:
+            finite = 1.0 - step_nonfinite.reshape(()).to(dtype=torch.float32)
+            w_tensor = finite * (1.0 - self.decay)
+            if emas[0].is_cuda:
+                try:
+                    torch._foreach_lerp_(emas, ps, w_tensor)
+                    return
+                except (RuntimeError, TypeError):
+                    pass
+            # Fallback: gate each update with torch.where (no NaN*0 leak, no sync).
+            skip = step_nonfinite.reshape(()).to(dtype=torch.bool)
+            w = 1.0 - self.decay
+            for e, p in zip(emas, ps):
+                updated = e + w * (p - e)
+                e.copy_(torch.where(skip, e, updated))
+            return
+        torch._foreach_lerp_(emas, ps, 1.0 - self.decay)
 
     def state_dict(self) -> dict[str, Any]:
         return {
@@ -713,6 +863,135 @@ def save_checkpoint(
         # that call save_checkpoint keep their original blocking-backup behavior.
         # train.py's own loop dispatches backups via _ASYNC_BACKUP.submit instead.
         backup_checkpoint(path, backup_dir=backup_dir, backup_url=backup_url)
+
+
+def _build_checkpoint_payload(
+    model: nn.Module,
+    optimizer: torch.optim.Optimizer,
+    cfg: ModelConfig,
+    step: int,
+    tokens_seen: int,
+    val_ppl: Optional[float],
+    param_counts: dict[str, int],
+    best_val_ppl: Optional[float] = None,
+    data_state: Optional[dict[str, Any]] = None,
+    scaler: Optional[torch.amp.GradScaler] = None,
+    extra_meta: Optional[dict[str, Any]] = None,
+) -> dict[str, Any]:
+    """Build the checkpoint payload dict (shared by sync and async save paths)."""
+    raw_model = unwrap_model(model)
+    payload: dict[str, Any] = {
+        "config": cfg.to_dict(),
+        "model_state_dict": raw_model.state_dict(),
+        "optimizer_state_dict": optimizer.state_dict(),
+        "step": step,
+        "tokens_seen": tokens_seen,
+        "val_ppl": val_ppl,
+        "best_val_ppl": best_val_ppl,
+        "param_counts": param_counts,
+        "rng_state": {
+            "python": random.getstate(),
+            "torch": torch.get_rng_state(),
+            "cuda": torch.cuda.get_rng_state_all() if torch.cuda.is_available() else None,
+        },
+    }
+    if data_state is not None:
+        payload["data_state"] = data_state
+    if scaler is not None and scaler.is_enabled():
+        payload["scaler_state_dict"] = scaler.state_dict()
+    if extra_meta:
+        payload.update(extra_meta)
+    return payload
+
+
+def _snapshot_payload_to_cpu(payload: dict[str, Any]) -> dict[str, Any]:
+    """Deep-copy every tensor in the payload to CPU (pinned when CUDA available).
+
+    state_dict() returns live references to GPU tensors; without this snapshot
+    the background writer would serialize weights mid-mutation by the next
+    optimizer.step. Runs at the step boundary before training resumes.
+    """
+    use_pinned = torch.cuda.is_available()
+
+    def _copy(obj: Any) -> Any:
+        if isinstance(obj, torch.Tensor):
+            t = obj.detach().to("cpu", non_blocking=True)
+            if use_pinned and t.dtype not in (torch.bool,):
+                try:
+                    t = t.pin_memory()
+                except (RuntimeError, TypeError):
+                    pass
+            return t
+        if isinstance(obj, dict):
+            return {k: _copy(v) for k, v in obj.items()}
+        if isinstance(obj, (list, tuple)):
+            return type(obj)(_copy(v) for v in obj)
+        return obj
+
+    # Snapshot must be synchronous w.r.t. the GPU: record an event on the
+    # current stream and wait on the CPU side before returning.
+    if torch.cuda.is_available():
+        torch.cuda.synchronize()
+    return _copy(payload)
+
+
+_ASYNC_CKPT_WRITER = _AsyncCheckpointWriter()
+
+
+def _save_checkpoint_dispatch(
+    path: Path,
+    model: nn.Module,
+    optimizer: torch.optim.Optimizer,
+    cfg: ModelConfig,
+    step: int,
+    tokens_seen: int,
+    val_ppl: Optional[float],
+    param_counts: dict[str, int],
+    *,
+    best_val_ppl: Optional[float] = None,
+    data_state: Optional[dict[str, Any]] = None,
+    scaler: Optional[torch.amp.GradScaler] = None,
+    extra_meta: Optional[dict[str, Any]] = None,
+    hardlink_to: Optional[Path] = None,
+    rotate_keep: int = 0,
+    rotate_dir: Optional[Path] = None,
+    backup_dir: str = "",
+    backup_url: str = "",
+    sync: bool = False,
+) -> None:
+    """Save a checkpoint synchronously or via the background writer.
+
+    When `sync` is False (default), the payload is snapshotted to CPU pinned
+    memory at the step boundary and handed to the depth-1 background writer,
+    so the training loop never blocks on disk I/O. When `sync` is True
+    (--sync-checkpoints), falls back to the original inline save_checkpoint.
+    """
+    if sync:
+        save_checkpoint(
+            path, model, optimizer, cfg, step, tokens_seen, val_ppl, param_counts,
+            best_val_ppl=best_val_ppl, data_state=data_state, scaler=scaler,
+            backup_dir=backup_dir, backup_url=backup_url, extra_meta=extra_meta,
+        )
+        if hardlink_to is not None:
+            link_or_copy_checkpoint(path, hardlink_to)
+        if rotate_keep > 0 and rotate_dir is not None:
+            rotate_step_checkpoints(rotate_dir, rotate_keep)
+        return
+    payload = _build_checkpoint_payload(
+        model, optimizer, cfg, step, tokens_seen, val_ppl, param_counts,
+        best_val_ppl=best_val_ppl, data_state=data_state, scaler=scaler,
+        extra_meta=extra_meta,
+    )
+    snapshot = _snapshot_payload_to_cpu(payload)
+    _ASYNC_CKPT_WRITER.submit(
+        snapshot,
+        path,
+        hardlink_to=hardlink_to,
+        rotate_keep=rotate_keep,
+        rotate_dir=rotate_dir,
+        backup_dir=backup_dir,
+        backup_url=backup_url,
+    )
 
 
 def link_or_copy_checkpoint(src: Path, dst: Path) -> None:
@@ -1088,6 +1367,11 @@ def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
     p.add_argument("--resume", type=str, default="", help="Resume from 'auto' or explicit checkpoint path")
     p.add_argument("--backup-dir", type=str, default="", help="Optional directory to mirror checkpoints (e.g. Google Drive)")
     p.add_argument("--backup-url", type=str, default="", help="Optional HTTP PUT base URL to upload checkpoints (e.g. copyparty)")
+    p.add_argument(
+        "--sync-checkpoints",
+        action="store_true",
+        help="Save checkpoints synchronously on the main thread (default: async background writer)",
+    )
     p.add_argument("--num-loops", type=int, default=0, help="Override default_num_loops if > 0")
     p.add_argument(
         "--loop-curriculum",
@@ -1362,8 +1646,28 @@ def train(args: argparse.Namespace) -> dict:
 
     model = build_model(cfg, canon_table=saved_canon, load_canon_from_tokenizer=load_canon)
 
-    # Pass 3: apply FP8 conversion BEFORE load_state_dict so Float8Linear modules
-    # exist to receive FP8 checkpoint state dict entries.
+    # Decouple runtime --cudagraphs dropout override from saved checkpoint config provenance.
+    if args.cudagraphs and getattr(model, "engram_table", None) is not None:
+        if model.engram_table.dropout.p > 0.0:
+            print(
+                f"[cudagraphs] warning: forcing runtime engram_dropout {model.engram_table.dropout.p} -> 0.0 "
+                f"(static CUDA graph replay freezes dropout masks; checkpoint config preserves {cfg.engram_dropout})",
+                flush=True,
+            )
+        model.engram_table.dropout.p = 0.0
+    ckpt_mode = args.grad_checkpoint_mode
+    if args.grad_checkpoint and ckpt_mode == "none":
+        ckpt_mode = "full"
+    model.set_grad_checkpointing(ckpt_mode)
+    model.set_sdpa_backend(args.sdpa_backend)
+    model.set_fused_ops(not args.no_fused_ops)
+    # Move to target device BEFORE FP8 conversion so apply_fp8_training sees the
+    # real CUDA device (its sm_89 capability guard is dead when run on CPU).
+    model.to(device)
+
+    # Apply FP8 conversion after .to(device) but BEFORE load_state_dict so
+    # Float8Linear modules exist on the target device to receive FP8 checkpoint
+    # state dict entries.
     if args.fp8:
         fp8_stats = apply_fp8_training(model, recipe=fp8_recipe)
         print(
@@ -1390,22 +1694,6 @@ def train(args: argparse.Namespace) -> dict:
                     f"({QUAD_C_DET_PROJ_MIN}, {QUAD_C_DET_PROJ_MAX}).",
                     flush=True,
                 )
-    # Decouple runtime --cudagraphs dropout override from saved checkpoint config provenance.
-    if args.cudagraphs and getattr(model, "engram_table", None) is not None:
-        if model.engram_table.dropout.p > 0.0:
-            print(
-                f"[cudagraphs] warning: forcing runtime engram_dropout {model.engram_table.dropout.p} -> 0.0 "
-                f"(static CUDA graph replay freezes dropout masks; checkpoint config preserves {cfg.engram_dropout})",
-                flush=True,
-            )
-        model.engram_table.dropout.p = 0.0
-    ckpt_mode = args.grad_checkpoint_mode
-    if args.grad_checkpoint and ckpt_mode == "none":
-        ckpt_mode = "full"
-    model.set_grad_checkpointing(ckpt_mode)
-    model.set_sdpa_backend(args.sdpa_backend)
-    model.set_fused_ops(not args.no_fused_ops)
-    model.to(device)
 
     param_counts = count_parameters(model)
     print(
@@ -1697,6 +1985,8 @@ def train(args: argparse.Namespace) -> dict:
         and decay_start > 0
         and start_step >= decay_start
     )
+
+    sync_ckpt = bool(getattr(args, "sync_checkpoints", False))
 
     try:
         if already_stopped_before_decay:
@@ -2030,14 +2320,14 @@ def train(args: argparse.Namespace) -> dict:
             # shadow averages the projected values (gate P1-4). Runs only when
             # the optimizer step actually applied: host-checked skips
             # (step_skipped), GradScaler skips (scale decrease across
-            # scaler.update()), and device-side found_inf skips (flag read back
-            # only when EMA is enabled; zero overhead when --ema-decay 0.0).
+            # scaler.update()), and device-side found_inf skips (flag set as
+            # ema._step_nonfinite, read device-side inside update; zero host
+            # sync, zero overhead when --ema-decay 0.0).
             if ema is not None and not step_skipped:
-                ema_step_skipped = scaler_scale_decreased
-                if not ema_step_skipped and step_nonfinite is not None:
-                    ema_step_skipped = bool(step_nonfinite.item())
-                if not ema_step_skipped:
+                if not scaler_scale_decreased:
+                    ema._step_nonfinite = step_nonfinite
                     ema.update(raw_train_model)
+                    ema._step_nonfinite = None
 
             tokens_seen += tokens_per_step
             tokens_since_log += tokens_per_step
@@ -2053,7 +2343,7 @@ def train(args: argparse.Namespace) -> dict:
             ):
                 saved_stable_end = True
                 stable_ckpt = out_dir / "ckpt_stable_end.pt"
-                save_checkpoint(
+                _save_checkpoint_dispatch(
                     stable_ckpt,
                     model,
                     optimizer,
@@ -2066,11 +2356,10 @@ def train(args: argparse.Namespace) -> dict:
                     data_state=_get_data_state(),
                     scaler=scaler,
                     extra_meta=_ckpt_extra_meta(),
+                    backup_dir=args.backup_dir,
+                    backup_url=args.backup_url,
+                    sync=sync_ckpt,
                 )
-                if args.backup_dir or args.backup_url:
-                    _ASYNC_BACKUP.submit(
-                        stable_ckpt, backup_dir=args.backup_dir, backup_url=args.backup_url
-                    )
                 if getattr(args, "stop_before_decay", False):
                     link_or_copy_checkpoint(stable_ckpt, out_dir / "ckpt_latest.pt")
                     print(
@@ -2175,7 +2464,7 @@ def train(args: argparse.Namespace) -> dict:
                 if math.isfinite(val_ppl) and val_ppl < best_val_ppl:
                     best_val_ppl = val_ppl
                     best_ckpt = out_dir / "ckpt_best.pt"
-                    save_checkpoint(
+                    _save_checkpoint_dispatch(
                         best_ckpt,
                         model,
                         optimizer,
@@ -2188,16 +2477,21 @@ def train(args: argparse.Namespace) -> dict:
                         data_state=_get_data_state(),
                         scaler=scaler,
                         extra_meta=_ckpt_extra_meta(),
+                        backup_dir=args.backup_dir,
+                        backup_url=args.backup_url,
+                        sync=sync_ckpt,
                     )
-                    if args.backup_dir or args.backup_url:
-                        _ASYNC_BACKUP.submit(
-                            best_ckpt, backup_dir=args.backup_dir, backup_url=args.backup_url
-                        )
 
             if args.save_every > 0 and step % args.save_every == 0:
                 step_ckpt = out_dir / f"ckpt_step_{step}.pt"
                 latest_ckpt = out_dir / "ckpt_latest.pt"
-                save_checkpoint(
+                in_wsd_decay = (
+                    args.lr_schedule == "wsd"
+                    and decay_steps > 0
+                    and step >= decay_start
+                )
+                do_rotate = not (getattr(args, "keep_decay_ckpts", False) and in_wsd_decay)
+                _save_checkpoint_dispatch(
                     step_ckpt,
                     model,
                     optimizer,
@@ -2210,19 +2504,13 @@ def train(args: argparse.Namespace) -> dict:
                     data_state=_get_data_state(),
                     scaler=scaler,
                     extra_meta=_ckpt_extra_meta(),
+                    hardlink_to=latest_ckpt,
+                    rotate_keep=args.keep_last_ckpts if do_rotate else 0,
+                    rotate_dir=out_dir,
+                    backup_dir=args.backup_dir,
+                    backup_url=args.backup_url,
+                    sync=sync_ckpt,
                 )
-                link_or_copy_checkpoint(step_ckpt, latest_ckpt)
-                if args.backup_dir or args.backup_url:
-                    _ASYNC_BACKUP.submit(
-                        latest_ckpt, backup_dir=args.backup_dir, backup_url=args.backup_url
-                    )
-                in_wsd_decay = (
-                    args.lr_schedule == "wsd"
-                    and decay_steps > 0
-                    and step >= decay_start
-                )
-                if not (getattr(args, "keep_decay_ckpts", False) and in_wsd_decay):
-                    rotate_step_checkpoints(out_dir, args.keep_last_ckpts)
 
             if stopped_before_decay:
                 break
@@ -2255,7 +2543,8 @@ def train(args: argparse.Namespace) -> dict:
                 link_or_copy_checkpoint(final_ckpt, out_dir / "ckpt_latest.pt")
     finally:
         prefetcher.close()
-        # Ensure all background checkpoint backups complete before returning.
+        # Ensure all background checkpoint saves and backups complete before returning.
+        _ASYNC_CKPT_WRITER.join()
         _ASYNC_BACKUP.join()
 
     return {

@@ -98,12 +98,11 @@ def _zstd_compress_bytes(raw: bytes | memoryview, level: int = 1, threads: int =
 def _zstd_decompress_bytes(compressed: bytes) -> bytes:
     if _zstd is not None:
         dctx = _zstd.ZstdDecompressor()
-        try:
-            return dctx.decompress(compressed)
-        except _zstd.ZstdError:
-            # Handle frames without content size in header (e.g. streamed CLI zstd output).
-            with dctx.stream_reader(compressed) as reader:
-                return reader.read()
+        # Always read across concatenated frames: dctx.decompress() and a plain
+        # stream_reader both stop at the end of frame 0, silently truncating
+        # multi-frame .zst payloads. read_across_frames=True decodes every frame.
+        with dctx.stream_reader(compressed, read_across_frames=True) as reader:
+            return reader.read()
     zstd_bin = shutil.which("zstd")
     if zstd_bin is None:
         raise RuntimeError(
@@ -1120,9 +1119,9 @@ class OfflineLogitShardDataset:
         alloc_logz = self.return_logz and self._has_logz
         if self.pin_memory and torch.cuda.is_available():
             if self._pin_ring is None:
-                # Ring sized >= prefetch queue depth + 2 in-flight GPU/builder slots so
+                # Ring sized >= prefetch queue depth + 3 in-flight GPU/builder slots so
                 # tensors are never overwritten while still in H2D copy or queue.
-                ring_size = max(self.prefetch_batches, 1) + 2
+                ring_size = max(self.prefetch_batches, 1) + 3
                 self._pin_ring = [
                     (
                         torch.empty((B, T), dtype=torch.int64, pin_memory=True),
@@ -2081,7 +2080,7 @@ class InterleavedLogitShardStream:
         alloc_logz = self.return_logz and self._has_logz
         if self.pin_memory and torch.cuda.is_available():
             if self._pin_ring is None:
-                ring_size = max(self.prefetch_batches, 1) + 2
+                ring_size = max(self.prefetch_batches, 1) + 3
                 self._pin_ring = [
                     (
                         torch.empty((B, T), dtype=torch.int64, pin_memory=True),
