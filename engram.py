@@ -68,6 +68,41 @@ _HASH_M3 = (
 _INT64_POS_MASK = 0x7FFFFFFFFFFFFFFF
 
 
+def _normalize_eot_ids(
+    eot_token_id: Optional[int | Sequence[int]] = None,
+    eot_token_ids: Optional[Sequence[int]] = None,
+) -> tuple[int, ...]:
+    """Normalize single or multi-token EOT specification into a deduplicated int tuple."""
+    out: list[int] = []
+    if eot_token_ids is not None:
+        for tid in eot_token_ids:
+            tid_i = int(tid)
+            if tid_i not in out:
+                out.append(tid_i)
+        return tuple(out)
+    if eot_token_id is not None:
+        if isinstance(eot_token_id, (tuple, list, set)):
+            for tid in eot_token_id:
+                tid_i = int(tid)
+                if tid_i not in out:
+                    out.append(tid_i)
+        else:
+            out.append(int(eot_token_id))
+    return tuple(out)
+
+
+def _compute_eot_mask(
+    input_ids: torch.Tensor, eot_ids: tuple[int, ...]
+) -> Optional[torch.Tensor]:
+    """Return boolean `[B, T]` mask matching any token ID in `eot_ids`, or None if empty."""
+    if not eot_ids:
+        return None
+    mask = input_ids.eq(eot_ids[0])
+    for tid in eot_ids[1:]:
+        mask = mask | input_ids.eq(tid)
+    return mask
+
+
 class _EngramRMSNorm(nn.Module):
     def __init__(self, dim: int, eps: float = 1e-6) -> None:
         super().__init__()
@@ -102,12 +137,14 @@ class EngramTable(nn.Module):
         canon_table: Optional[torch.Tensor] = None,
         init_std: float = 0.02,
         eot_token_id: Optional[int] = None,
+        eot_token_ids: Optional[Sequence[int]] = None,
         use_count_sketch: bool = False,
     ) -> None:
         super().__init__()
         self.vocab_size = vocab_size
         self.d_head = d_head
-        self.eot_token_id = None if eot_token_id is None else int(eot_token_id)
+        self.eot_token_ids = _normalize_eot_ids(eot_token_id, eot_token_ids)
+        self.eot_token_id = self.eot_token_ids[0] if self.eot_token_ids else None
         self.use_count_sketch = bool(use_count_sketch)
         self.primes_2gram = tuple(int(p) for p in primes_2gram)
         self.primes_3gram = tuple(int(p) for p in primes_3gram)
@@ -217,16 +254,16 @@ class EngramTable(nn.Module):
     def forward(
         self,
         input_ids: torch.Tensor,
-        eot_token_id: Optional[int] = None,
+        eot_token_id: Optional[int | Sequence[int]] = None,
+        eot_token_ids: Optional[Sequence[int]] = None,
     ) -> torch.Tensor:
         """Compute O(1)-per-token Engram embeddings for a batch of token IDs.
 
         Args:
             input_ids: LongTensor of shape (B, T)
-            eot_token_id: Optional document-boundary token ID (e.g. `<|endoftext|>`).
-                When provided (or set on `self.eot_token_id`), resets `c1` and `c2`
-                across document boundaries so 2-gram/3-gram hashes never bleed across
-                packed documents.
+            eot_token_id: Optional document-boundary token ID (or sequence of IDs).
+            eot_token_ids: Optional sequence of document-boundary token IDs (e.g.
+                `(248044, 248046)`). Resets `c1` and `c2` across any boundary token.
 
         Returns:
             Tensor of shape (B, T, engram_dim)
@@ -237,10 +274,13 @@ class EngramTable(nn.Module):
         c1 = F.pad(c0[:, :-1], (1, 0), value=0)[:, :T]  # c[t-1]
         c2 = F.pad(c0[:, :-2], (2, 0), value=0)[:, :T]  # c[t-2]
 
-        # 6-op EOT document-boundary hash mask reset (backward-compatible when None).
-        eot_id = self.eot_token_id if eot_token_id is None else int(eot_token_id)
-        if eot_id is not None:
-            is_eot = input_ids.eq(eot_id)
+        # EOT document-boundary hash mask reset (single or dual-set, backward-compatible when empty).
+        if eot_token_ids is not None or eot_token_id is not None:
+            eot_ids = _normalize_eot_ids(eot_token_id, eot_token_ids)
+        else:
+            eot_ids = self.eot_token_ids
+        is_eot = _compute_eot_mask(input_ids, eot_ids)
+        if is_eot is not None:
             eot_m1 = F.pad(is_eot[:, :-1], (1, 0), value=False)[:, :T]
             eot_m2 = F.pad(is_eot[:, :-2], (2, 0), value=False)[:, :T]
             c1 = c1.masked_fill(eot_m1, 0)
@@ -406,6 +446,7 @@ class EngramTableV4(nn.Module):
         canon_table: Optional[torch.Tensor] = None,
         init_std: float = 0.02,
         eot_token_id: Optional[int] = None,
+        eot_token_ids: Optional[Sequence[int]] = None,
         use_count_sketch: bool = True,
         freq_mask_tau: int = 8,
         use_fused_ops: bool = True,
@@ -414,7 +455,8 @@ class EngramTableV4(nn.Module):
         self.vocab_size = int(vocab_size)
         self.d_uni = int(d_uni)
         self.d_head = int(d_head)
-        self.eot_token_id = None if eot_token_id is None else int(eot_token_id)
+        self.eot_token_ids = _normalize_eot_ids(eot_token_id, eot_token_ids)
+        self.eot_token_id = self.eot_token_ids[0] if self.eot_token_ids else None
         self.use_count_sketch = bool(use_count_sketch)
         self.use_fused_ops = bool(use_fused_ops)
         self.primes_2gram = tuple(int(p) for p in primes_2gram)
@@ -485,13 +527,17 @@ class EngramTableV4(nn.Module):
     def forward(
         self,
         input_ids: torch.Tensor,
-        eot_token_id: Optional[int] = None,
+        eot_token_id: Optional[int | Sequence[int]] = None,
         prev_canon: Optional[torch.Tensor] = None,
         valid_mask: Optional[torch.Tensor] = None,
+        eot_token_ids: Optional[Sequence[int]] = None,
     ) -> torch.Tensor:
         raw_uni = F.embedding(input_ids, self.engram_uni.weight)  # (B, T, d_uni)
         B, T = input_ids.shape
-        eot_id = self.eot_token_id if eot_token_id is None else int(eot_token_id)
+        if eot_token_ids is not None or eot_token_id is not None:
+            eot_ids = _normalize_eot_ids(eot_token_id, eot_token_ids)
+        else:
+            eot_ids = self.eot_token_ids
 
         # Fast path: fuse canon gather + causal shifts + valid_mask + EOT reset +
         # SplitMix64 hash + Count-Sketch sign into ONE Triton custom_op, keeping
@@ -512,7 +558,7 @@ class EngramTableV4(nn.Module):
                 self.d_head,
                 prev_canon=prev_canon,
                 valid_mask=valid_mask,
-                eot_token_id=eot_id,
+                eot_token_ids=eot_ids if eot_ids else None,
             )
             out = torch.cat([raw_uni, hash_vec], dim=-1)
             return self.dropout(out)
@@ -535,8 +581,8 @@ class EngramTableV4(nn.Module):
             c1 = F.pad(c0[:, :-1], (1, 0), value=0)[:, :T]
             c2 = F.pad(c0[:, :-2], (2, 0), value=0)[:, :T]
 
-        if eot_id is not None:
-            is_eot = input_ids.eq(eot_id)
+        is_eot = _compute_eot_mask(input_ids, eot_ids)
+        if is_eot is not None:
             if vm is not None:
                 is_eot = is_eot & vm
             eot_m1 = F.pad(is_eot[:, :-1], (1, 0), value=False)[:, :T]
@@ -651,12 +697,16 @@ class EngramPLESite(nn.Module):
         init_std: float = 0.02,
         loop_depth_decay: float = 0.35,
         use_fused_ops: bool = True,
+        save_gate: bool = False,
+        save_gate_fp16: bool = False,
     ) -> None:
         super().__init__()
         self.engram_dim = int(engram_dim)
         self.dim = int(dim)
         self.loop_depth_decay = float(loop_depth_decay)
         self.use_fused_ops = bool(use_fused_ops)
+        self.save_gate = bool(save_gate)
+        self.save_gate_fp16 = bool(save_gate_fp16)
 
         self.h_norm = _EngramRMSNorm(dim, eps=norm_eps)
         self.gate_proj = nn.Linear(dim, dim, bias=True)
@@ -747,6 +797,8 @@ class EngramPLESite(nn.Module):
                 self.gate_proj.weight,
                 self.gate_proj.bias,
                 gamma,
+                save_gate=self.save_gate,
+                save_gate_fp16=self.save_gate_fp16,
             )
         else:
             out = ple_residual_ref(

@@ -10,9 +10,10 @@ from typing import Any, Optional
 QWEN_VOCAB_SIZE = 248_320
 QWEN_TOKENIZER_NAME = "Qwen/Qwen3.6-35B-A3B"
 QWEN_FALLBACK_TOKENIZER_NAME = "Qwen/Qwen3.5-0.8B"
-QWEN_EOT_TOKEN_ID = 248_044       # <|endoftext|> (pad & pretrain doc separator)
+QWEN_EOT_TOKEN_ID = 248_044       # <|endoftext|> (pad & pretrain doc separator; default for v4 compat)
 QWEN_IM_START_TOKEN_ID = 248_045  # <|im_start|>
-QWEN_IM_END_TOKEN_ID = 248_046    # <|im_end|> (ChatML EOS)
+QWEN_IM_END_TOKEN_ID = 248_046    # <|im_end|> (ChatML EOS & real shard doc separator)
+QWEN_DUAL_EOT_TOKEN_IDS = (QWEN_EOT_TOKEN_ID, QWEN_IM_END_TOKEN_ID)
 
 # Verified prime table sizes for Engram 2-gram (K=4) and 3-gram (K=4) heads.
 # Total rows = 6,250,272; with d_head=16 -> 100,004,352 (~100.00M) sparse lookup params.
@@ -68,6 +69,8 @@ class ModelConfig:
     engram_zero_init_conv: bool = False  # zero-init ONLY dw_conv.weight + gate bias -1.0 (opt-in v1.5/v2)
     engram_count_sketch: bool = False  # +/-1 Count-Sketch hash signs for zero-mean collision noise
     eot_token_id: Optional[int] = None  # document-boundary token ID for Engram/Conv EOT reset
+    eot_token_ids: Optional[tuple[int, ...]] = None  # optional multi-token EOT set e.g. (248044, 248046)
+    use_eot_doc_mask: bool = False  # opt-in FlexAttention/SDPA EOT block-diagonal doc-mask
     tokenizer_name: str = QWEN_TOKENIZER_NAME
 
     # Opt-in v1.5/v2 architecture upgrades (all default OFF to match v1 431fae9 bit-identically)
@@ -97,6 +100,11 @@ class ModelConfig:
     conformal_decay_floor: float = 0.0  # >=0 lower bound on ConformalG2 exp(-rate*r) decay (0.0 => exact legacy decay)
     engram_freq_mask_tau: int = 8  # Forking (arXiv:2610.00394) replay masking threshold on engram_hash
     fp8_ce: bool = False  # Opt-in FP8 tensor-core Triton CE path (row-scaled e4m3 tiles)
+    ple_save_gate: bool = False  # Opt-in PLE gate s-save in activation dtype
+    ple_save_gate_fp16: bool = False  # Opt-in PLE gate s-save in FP16 (10-bit mantissa)
+    use_triton_powlu_gemm: bool = False  # Opt-in dual-acc gate_up+PowLU fwd + down_dX+PowLU bwd
+    use_fused_conformal_g2: bool = False  # Opt-in ConformalG2 pointwise blend/rot fusion
+    use_triton_attn: bool = False  # Opt-in triton_attn.py GQA-native fused-gate attention
 
     # Initialization
     init_std: float = 0.02
@@ -169,6 +177,17 @@ class ModelConfig:
                 raise ValueError(
                     f"eot_token_id ({self.eot_token_id}) must be in [0, {self.vocab_size})"
                 )
+        if self.eot_token_ids is not None:
+            normalized_eot: list[int] = []
+            for tid in self.eot_token_ids:
+                tid_int = int(tid)
+                if tid_int < 0 or tid_int >= self.vocab_size:
+                    raise ValueError(
+                        f"eot_token_ids entry ({tid_int}) must be in [0, {self.vocab_size})"
+                    )
+                if tid_int not in normalized_eot:
+                    normalized_eot.append(tid_int)
+            self.eot_token_ids = tuple(normalized_eot)
         if not math.isfinite(self.z_loss_weight) or self.z_loss_weight < 0.0:
             raise ValueError(
                 f"z_loss_weight must be finite and non-negative, got {self.z_loss_weight}"
@@ -212,12 +231,22 @@ class ModelConfig:
             return self.n_layers
         return self.n_prelude_layers + self.n_core_layers * self.default_num_loops + self.n_coda_layers
 
+    def resolved_eot_token_ids(self) -> tuple[int, ...]:
+        """Return effective EOT token ID tuple (`eot_token_ids` if set, else `(eot_token_id,)`)."""
+        if self.eot_token_ids is not None:
+            return self.eot_token_ids
+        if self.eot_token_id is not None:
+            return (int(self.eot_token_id),)
+        return ()
+
     def to_dict(self) -> dict[str, Any]:
         d = asdict(self)
         d["exit_weights"] = list(self.exit_weights)
         d["engram_2gram_primes"] = list(self.engram_2gram_primes)
         d["engram_3gram_primes"] = list(self.engram_3gram_primes)
         d["nope_layer_indices"] = list(self.nope_layer_indices)
+        if self.eot_token_ids is not None:
+            d["eot_token_ids"] = list(self.eot_token_ids)
         return d
 
     @classmethod
