@@ -166,6 +166,7 @@ def probe_loop_diagnostics(
     # PlainTransformer (no return_core_states) and HF CausalLMs (no num_loops /
     # return_core_states) must fail with a descriptive error, not a raw TypeError.
     _require_probe_capabilities(model)
+    supports_ds = "deep_supervision" in inspect.signature(model.forward).parameters
 
     total_tokens = sum(int(y.numel()) for _, y in batches)
     val_loss_by_loop: dict[int, float] = {}
@@ -183,13 +184,15 @@ def probe_loop_diagnostics(
             y = y_cpu.to(device)
             try:
                 with autocast_ctx():
-                    out = model(
-                        x,
-                        targets=y,
-                        num_loops=r,
-                        return_logits=False,
-                        return_core_states=True,
-                    )
+                    fwd_kw = {
+                        "targets": y,
+                        "num_loops": r,
+                        "return_logits": False,
+                        "return_core_states": True,
+                    }
+                    if supports_ds:
+                        fwd_kw["deep_supervision"] = "final_only"
+                    out = model(x, **fwd_kw)
             except TypeError as exc:
                 raise ValueError(
                     f"probe_loop_diagnostics: model {type(model).__name__} rejected the "

@@ -334,7 +334,7 @@ def test_stage3b_rows_stamped_with_eval_task_and_tier(monkeypatch, tmp_path):
     by_source = {}
     for r in rows:
         by_source.setdefault(r["source"], r)
-    assert (by_source["arithmetic_tier1"]["eval_task"], by_source["arithmetic_tier1"]["tier"]) == ("arithmetic", 1)
+    assert (by_source["arithmetic_tier1"]["eval_task"], by_source["arithmetic_tier1"]["tier"]) == ("gsm8k", 1)
     assert (by_source["gsm8k"]["eval_task"], by_source["gsm8k"]["tier"]) == ("gsm8k", 3)
 
 

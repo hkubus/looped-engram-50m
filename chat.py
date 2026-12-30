@@ -775,33 +775,48 @@ def _make_autocast_ctx(device: torch.device, dtype: torch.dtype):
 
 
 class IncrementalDecoder:
-    """Decode BPE token IDs incrementally without splitting multi-byte UTF-8 sequences."""
+    """Decode BPE token IDs incrementally in O(1) amortized time per token without
+    splitting multi-byte UTF-8 sequences."""
+
+    _MAX_WINDOW_TOKENS = 32
+    _ANCHOR_TOKENS = 2
 
     def __init__(self, tokenizer) -> None:
         self.tokenizer = tokenizer
         self.ids: list[int] = []
         self.emitted: str = ""
+        self._window_ids: list[int] = []
+        self._window_emitted: str = ""
 
     def push(self, token_id: int) -> str:
-        self.ids.append(int(token_id))
-        decoded = self.tokenizer.decode(self.ids, skip_special_tokens=False)
+        tid = int(token_id)
+        self.ids.append(tid)
+        self._window_ids.append(tid)
+        decoded = self.tokenizer.decode(self._window_ids, skip_special_tokens=False)
         # Hold back trailing replacement char while a multi-byte UTF-8 sequence completes.
         if decoded.endswith("\ufffd"):
             return ""
-        if decoded.startswith(self.emitted):
-            delta = decoded[len(self.emitted) :]
-            self.emitted = decoded
-            return delta
-        # Fallback if decode normalized earlier prefix.
-        delta = decoded[min(len(self.emitted), len(decoded)) :]
-        self.emitted = decoded
+        if decoded.startswith(self._window_emitted):
+            delta = decoded[len(self._window_emitted) :]
+        else:
+            delta = decoded[min(len(self._window_emitted), len(decoded)) :]
+        self._window_emitted = decoded
+        self.emitted += delta
+        # Compact the decode window once it grows past _MAX_WINDOW_TOKENS, keeping
+        # a small trailing anchor so BPE/SentencePiece spacing context stays intact.
+        if len(self._window_ids) >= self._MAX_WINDOW_TOKENS:
+            self._window_ids = self._window_ids[-self._ANCHOR_TOKENS :]
+            self._window_emitted = self.tokenizer.decode(
+                self._window_ids, skip_special_tokens=False
+            )
         return delta
 
     def flush(self) -> str:
-        decoded = self.tokenizer.decode(self.ids, skip_special_tokens=False)
-        if len(decoded) > len(self.emitted):
-            delta = decoded[len(self.emitted) :]
-            self.emitted = decoded
+        decoded = self.tokenizer.decode(self._window_ids, skip_special_tokens=False)
+        if len(decoded) > len(self._window_emitted):
+            delta = decoded[len(self._window_emitted) :]
+            self._window_emitted = decoded
+            self.emitted += delta
             return delta
         return ""
 

@@ -64,7 +64,7 @@ Unified Stage 3b math contract + staged curriculum:
   - Tier 1 `arithmetic_tier1`: Python-generated exact 1-3 digit drills (add, sub,
     mul, exact division, 2-step expressions); gold computed with exact Python int
     arithmetic and re-verified by evaluating the problem expression at format time
-    (`eval_task="arithmetic"`, `tier=1`).
+    (`eval_task="gsm8k"`, `tier=1`).
   - Tier 2: short 1-step svamp/metamath/orca_math rows (<=256 assistant tokens,
     `eval_task="gsm8k"`, `tier=2`).
   - Tier 3: gsm8k-train rows (<=384 assistant tokens, `eval_task="gsm8k"`, `tier=3`).
@@ -801,7 +801,7 @@ def _truncate_text_to_tokens(tokenizer, text: str, max_tokens: int) -> str:
 
 
 def _extract_all_boxed(text: str) -> list[str]:
-    """Return the contents of every \\boxed{...} in text, in order.
+    r"""Return the contents of every \boxed{...} in text, in order.
 
     Brace-depth parser (same algorithm as eval_reasoning._extract_last_boxed):
     the old flat regex `\\boxed\{([^{}]*)\}` could not match nested braces and
@@ -1596,7 +1596,7 @@ _STAGE3A_SOURCES: list[tuple[str, Callable[[], Iterator[dict]], Callable, int]] 
 ]
 
 _STAGE3B_SOURCES: list[tuple[str, Callable[[], Iterator[dict]], Callable, int]] = [
-    # Tier 1: Python-generated exact arithmetic drills (eval_task="arithmetic").
+    # Tier 1: Python-generated exact arithmetic drills (eval_task="gsm8k").
     ("arithmetic_tier1", lambda: iter_arithmetic_drills(seed=_HF_STREAM_SEED), format_arithmetic_row, 30_000),
     # Tier 2: short 1-step word problems (eval_task="gsm8k", <=256 assistant tokens).
     ("svamp", _iter_svamp, format_svamp_row, 10_000),
@@ -1619,7 +1619,7 @@ _STAGE3B_LEGACY_SOURCES: list[tuple[str, Callable[[], Iterator[dict]], Callable,
 
 # (eval_task, tier) stamped onto every Stage 3b row by build_stage_dataset.
 _STAGE3B_ROW_META: dict[str, tuple[str, int]] = {
-    "arithmetic_tier1": ("arithmetic", 1),
+    "arithmetic_tier1": ("gsm8k", 1),
     "svamp": ("gsm8k", 2),
     "metamath": ("gsm8k", 2),
     "orca_math": ("gsm8k", 2),

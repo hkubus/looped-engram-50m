@@ -105,6 +105,9 @@ from train import (
 SUPPORTED_VERIFIABLE_EVAL_TASKS = frozenset(
     {"gsm8k", "svamp", "bbh_bool", "bbh_nav", "bbh_track3", "math500", "mmlu_pro"}
 )
+_EVAL_TASK_ALIASES: dict[str, str] = {
+    "arithmetic": "gsm8k",
+}
 
 
 def _first_present_str(rec: dict[str, Any], keys: tuple[str, ...]) -> str:
@@ -259,6 +262,7 @@ class VerifiablePromptPool:
                 # replay / code rows must not become fake "emit #### N" prompts).
                 raw_task = rec.get("eval_task", rec.get("task"))
                 eval_task = str(raw_task).strip() if raw_task is not None else ""
+                eval_task = _EVAL_TASK_ALIASES.get(eval_task, eval_task)
                 if not eval_task:
                     n_dropped_no_task += 1
                     continue
@@ -632,10 +636,17 @@ def _sample_next_token(
                 scaled, k=k, dim=-1, largest=True, sorted=True
             )
             sorted_probs = torch.exp(sorted_logits - full_lse)
+            cum_probs = torch.cumsum(sorted_probs, dim=-1)
+            if bool((cum_probs[:, -1] < float(top_p)).any()):
+                # High-entropy distribution where top-k mass < top_p: fall back to full sort
+                # so nucleus support matches full softmax and old_logp stays unbiased.
+                sorted_logits, sorted_idx = torch.sort(scaled, dim=-1, descending=True)
+                sorted_probs = torch.exp(sorted_logits - full_lse)
+                cum_probs = torch.cumsum(sorted_probs, dim=-1)
         else:
             sorted_logits, sorted_idx = torch.sort(scaled, dim=-1, descending=True)
             sorted_probs = torch.softmax(sorted_logits, dim=-1)
-        cum_probs = torch.cumsum(sorted_probs, dim=-1)
+            cum_probs = torch.cumsum(sorted_probs, dim=-1)
         # Keep the first token above threshold so at least 1 token is always kept.
         remove_mask = (cum_probs - sorted_probs) > float(top_p)
         sorted_logits = sorted_logits.masked_fill(remove_mask, float("-inf"))
@@ -740,7 +751,7 @@ def generate_rollouts_batch(
 
     bsz = len(prompt_ids_list)
     stop_ids, pad_id = _resolve_stop_ids(tokenizer)
-    steps = min(int(max_new_tokens), max(1, int(max_seq_len) - prompt_len))
+    steps = min(int(max_new_tokens), max(0, int(max_seq_len) - prompt_len))
     if steps <= 0:
         empty_toks: list[list[int]] = [[] for _ in range(bsz)]
         if return_logprobs:
@@ -1024,8 +1035,10 @@ def generate_grouped_rollouts(
         )
 
     for (_plen, r_bucket), items in buckets.items():
-        for start in range(0, len(items), bs):
-            chunk = items[start : start + bs]
+        # Sort mixed-length prompts by length before chunking to minimize left-padding waste.
+        ordered_items = sorted(items, key=lambda c: len(c[2])) if supports_attn_mask else items
+        for start in range(0, len(ordered_items), bs):
+            chunk = ordered_items[start : start + bs]
             batch_prompts = [c[2] for c in chunk]
             res = generate_rollouts_batch(
                 model,
@@ -1611,6 +1624,7 @@ def collect_dynamic_rollout_groups(
     mask_overlong: bool = False,
     mask_unclosed_think: bool = True,
     max_new_tokens: Optional[int] = None,
+    max_seq_len: Optional[int] = None,
     stop_ids: Optional[set[int]] = None,
     score_error_penalty: Optional[float] = None,
     loop_cost_coef: float = 0.0,
@@ -1744,13 +1758,21 @@ def collect_dynamic_rollout_groups(
             kept_old_lps: list[Optional[torch.Tensor]] = []
             kept_rs: list[Optional[int]] = []
             n_group_overlong = 0
+            eff_max_new = max_new_tokens
+            seq_truncated_to_zero = False
+            if max_new_tokens is not None and max_seq_len is not None and int(max_seq_len) > 0:
+                eff_max_new = min(int(max_new_tokens), max(0, int(max_seq_len) - len(p_ids)))
+                seq_truncated_to_zero = int(max_new_tokens) > 0 and eff_max_new == 0
             for c_i, (comp_ids, rb) in enumerate(zip(comps, scored_rbs)):
-                if mask_overlong and is_overlong_rollout(
-                    comp_ids,
-                    rb,
-                    max_new_tokens=max_new_tokens,
-                    stop_ids=stop_ids,
-                    mask_unclosed_think=mask_unclosed_think,
+                if mask_overlong and (
+                    seq_truncated_to_zero
+                    or is_overlong_rollout(
+                        comp_ids,
+                        rb,
+                        max_new_tokens=eff_max_new,
+                        stop_ids=stop_ids,
+                        mask_unclosed_think=mask_unclosed_think,
+                    )
                 ):
                     n_group_overlong += 1
                     continue
@@ -2553,9 +2575,10 @@ def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
     p.add_argument(
         "--loss-norm",
         type=str,
-        default="const_max_len",
+        default=None,
         choices=["token_mean", "const_max_len"],
-        help="Token loss normalization: Dr. GRPO 'const_max_len' (G * max_new_tokens) or 'token_mean'",
+        help="Token loss normalization: Dr. GRPO 'const_max_len' (G * max_new_tokens, default for "
+        "token/cispo) or 'token_mean' (default for --ratio-mode seq / GSPO)",
     )
     p.add_argument(
         "--norm-adv-by-std",
@@ -2768,6 +2791,16 @@ def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
         args.adv_norm = "std" if args.norm_adv_by_std else "dr_grpo"
     else:
         args.norm_adv_by_std = args.adv_norm == "std"
+    if args.loss_norm is None:
+        args.loss_norm = "token_mean" if args.ratio_mode == "seq" else "const_max_len"
+    elif args.ratio_mode == "seq" and args.loss_norm == "const_max_len":
+        warnings.warn(
+            "--ratio-mode seq (GSPO) with --loss-norm const_max_len weights sequences "
+            "proportionally to L / max_new_tokens rather than equal-per-sequence; "
+            "prefer --loss-norm token_mean.",
+            RuntimeWarning,
+            stacklevel=2,
+        )
     if args.ratio_mode == "seq" and float(args.top_p) < 1.0:
         # RL-5 hard gate: nucleus top-p truncation renormalizes the sampled token
         # distribution, and the missing nucleus mass compounds multiplicatively over
@@ -2897,6 +2930,13 @@ def train_grpo(
             "nucleus-mass bias compounds multiplicatively over L tokens inside the "
             "sequence-level log-ratio."
         )
+    if ratio_mode == "seq" and str(getattr(args, "loss_norm", "const_max_len")) == "const_max_len":
+        warnings.warn(
+            "ratio_mode='seq' with loss_norm='const_max_len' weights sequences by "
+            "L / max_new_tokens instead of equal-per-sequence GSPO; prefer loss_norm='token_mean'.",
+            RuntimeWarning,
+            stacklevel=2,
+        )
     # Gate P1-3: CISPO lower IS clip epsilon (default 1.0 -> lower bound 0.0 =
     # upper-only clipping). None means "use the default" for direct callers.
     cispo_clip_low_raw = getattr(args, "cispo_clip_low", None)
@@ -2952,41 +2992,52 @@ def train_grpo(
         if resume_path is not None
         else None
     )
-    if resume_path is not None and args.ckpt and resume_payload is not None:
-        # P1-2/P1-4: stale-resume guard (ported from train_sft.py:1038-1045). `--ckpt` means
-        # "start a NEW stage from these weights with a fresh optimizer/LR schedule", but a
-        # resume payload silently overrides it for the policy weights and, with kl_coef > 0,
-        # silently switches the KL reference anchor to args.ckpt. Refuse loudly when --ckpt
-        # conflicts with the checkpoint this run originally started from (recorded as
-        # source_ckpt_path/ref_ckpt_path in every checkpoint), or when the resumed
-        # checkpoint records no source at all; re-passing the SAME --ckpt is idempotent
-        # and stays allowed so crash-resume keeps working.
+    if resume_path is not None and resume_payload is not None:
         saved_source_ckpt = str(resume_payload.get("source_ckpt_path") or "")
         saved_ref_ckpt = str(resume_payload.get("ref_ckpt_path") or "")
-        recorded_init_ckpt = saved_source_ckpt or saved_ref_ckpt
-        if not recorded_init_ckpt:
-            raise ValueError(
-                f"--ckpt {args.ckpt} was passed together with --resume {args.resume!r} "
-                f"resolving to {resume_path}, but that checkpoint records no source "
-                f"checkpoint (missing source_ckpt_path/ref_ckpt_path; legacy checkpoint). "
-                f"A resume would silently ignore --ckpt for the policy weights and adopt it "
-                f"as the KL reference anchor. Consistent options: (a) crash-resume WITHOUT "
-                f"--ckpt and with --kl-coef 0 (no KL anchor can be restored from this "
-                f"checkpoint's metadata), or (b) start a FRESH --out-dir with "
-                f"--ckpt <initial_sft_ckpt> so the new run records its source/reference "
-                f"anchor."
-            )
-        if not _same_path(recorded_init_ckpt, args.ckpt):
-            raise ValueError(
-                f"--ckpt {args.ckpt} conflicts with --resume {args.resume!r} resolving to "
-                f"{resume_path}: this run originally started from {recorded_init_ckpt} "
-                f"(saved source_ckpt_path/ref_ckpt_path). A resume silently ignores --ckpt "
-                f"for the policy weights and, with kl_coef > 0, would silently switch the "
-                f"KL reference anchor. For a stage handoff pass --ckpt with a FRESH "
-                f"--out-dir (or --resume ''); to crash-resume, re-pass the SAME --ckpt or "
-                f"omit --ckpt entirely (the reference anchor is restored from checkpoint "
-                f"metadata)."
-            )
+        if args.ckpt:
+            recorded_init_ckpt = saved_source_ckpt or saved_ref_ckpt
+            if not recorded_init_ckpt:
+                raise ValueError(
+                    f"--ckpt {args.ckpt} was passed together with --resume {args.resume!r} "
+                    f"resolving to {resume_path}, but that checkpoint records no source "
+                    f"checkpoint (missing source_ckpt_path/ref_ckpt_path; legacy checkpoint). "
+                    f"A resume would silently ignore --ckpt for the policy weights and adopt it "
+                    f"as the KL reference anchor. Consistent options: (a) crash-resume WITHOUT "
+                    f"--ckpt and with --kl-coef 0 (no KL anchor can be restored from this "
+                    f"checkpoint's metadata), or (b) start a FRESH --out-dir with "
+                    f"--ckpt <initial_sft_ckpt> so the new run records its source/reference "
+                    f"anchor."
+                )
+            if not _same_path(recorded_init_ckpt, args.ckpt):
+                raise ValueError(
+                    f"--ckpt {args.ckpt} conflicts with --resume {args.resume!r} resolving to "
+                    f"{resume_path}: this run originally started from {recorded_init_ckpt} "
+                    f"(saved source_ckpt_path/ref_ckpt_path). A resume silently ignores --ckpt "
+                    f"for the policy weights and, with kl_coef > 0, would silently switch the "
+                    f"KL reference anchor. For a stage handoff pass --ckpt with a FRESH "
+                    f"--out-dir (or --resume ''); to crash-resume, re-pass the SAME --ckpt or "
+                    f"omit --ckpt entirely (the reference anchor is restored from checkpoint "
+                    f"metadata)."
+                )
+        ref_ckpt_cli = str(getattr(args, "ref_ckpt", "") or "")
+        if ref_ckpt_cli:
+            recorded_ref_ckpt = saved_ref_ckpt or saved_source_ckpt
+            if not recorded_ref_ckpt:
+                raise ValueError(
+                    f"--ref-ckpt {ref_ckpt_cli} was passed together with --resume {args.resume!r} "
+                    f"resolving to {resume_path}, but that checkpoint records no reference "
+                    f"checkpoint (missing ref_ckpt_path/source_ckpt_path). Start a fresh "
+                    f"--out-dir or resume without overriding --ref-ckpt."
+                )
+            if not _same_path(recorded_ref_ckpt, ref_ckpt_cli):
+                raise ValueError(
+                    f"--ref-ckpt {ref_ckpt_cli} conflicts with --resume {args.resume!r} "
+                    f"resolving to {resume_path}: this run originally anchored KL to "
+                    f"{recorded_ref_ckpt}. Switching --ref-ckpt mid-run changes the KL "
+                    f"reference distribution; start a fresh --out-dir or re-pass the same "
+                    f"--ref-ckpt."
+                )
 
     engram_dropout = float(getattr(args, "engram_dropout", 0.0))
     if engram_dropout > 0.0:
@@ -3148,7 +3199,9 @@ def train_grpo(
                             and slot < loop_gate_temp.shape[0]
                         ):
                             loop_gate_temp[slot].copy_(loop_gate_temp[src_idx])
-            cfg.max_trained_loops = max(cfg.max_trained_loops, loop_max)
+            cfg.max_trained_loops = max(
+                cfg.max_trained_loops, min(loop_max, int(cfg.max_loops))
+            )
             model.cfg.max_trained_loops = cfg.max_trained_loops
     eval_loops = args.eval_loops if args.eval_loops > 0 else loop_max
 
@@ -3206,6 +3259,23 @@ def train_grpo(
         str(args.ckpt) if args.ckpt else (saved_source_ckpt_path or saved_ref_ckpt_path)
     )
 
+    def _engram_tables_identical(pol_mod: nn.Module, ref_mod: nn.Module) -> bool:
+        pol_e = getattr(pol_mod, "engram_table", None)
+        ref_e = getattr(ref_mod, "engram_table", None)
+        if pol_e is None or ref_e is None:
+            return False
+        pol_sd = pol_e.state_dict()
+        ref_sd = ref_e.state_dict()
+        if pol_sd.keys() != ref_sd.keys():
+            return False
+        for k, t_pol in pol_sd.items():
+            t_ref = ref_sd[k]
+            if t_pol.shape != t_ref.shape or t_pol.dtype != t_ref.dtype:
+                return False
+            if not torch.equal(t_pol.detach().cpu(), t_ref.detach().cpu()):
+                return False
+        return True
+
     # Build frozen FP32 reference policy when the KL penalty or a KL chat anchor is active.
     ref_model: Optional[nn.Module] = None
     ref_device = torch.device("cpu") if args.ref_on_cpu else device
@@ -3237,6 +3307,7 @@ def train_grpo(
                 args.engram_lr_mult == 0.0
                 and ref_device == device
                 and getattr(model, "engram_table", None) is not None
+                and _engram_tables_identical(model, ref_model)
             )
             if share_engram_resume:
                 ref_model.engram_table = model.engram_table
@@ -3267,10 +3338,14 @@ def train_grpo(
             ref_cfg.engram_dropout = 0.0
             ref_model = build_model(ref_cfg, load_canon_from_tokenizer=False)
             ref_model.load_state_dict(dict(ref_payload["model_state_dict"]), strict=True)
+            same_source_as_ref = bool(source_ckpt_path) and _same_path(
+                ref_ckpt_arg, source_ckpt_path
+            )
             share_engram_ref = (
                 args.engram_lr_mult == 0.0
                 and ref_device == device
                 and getattr(model, "engram_table", None) is not None
+                and (same_source_as_ref or _engram_tables_identical(model, ref_model))
             )
             if share_engram_ref:
                 ref_model.engram_table = model.engram_table
@@ -3286,7 +3361,8 @@ def train_grpo(
             else:
                 ref_model.to(device=ref_device, dtype=torch.float32)
             print(
-                f"[grpo] KL reference anchored to --ref-ckpt {ref_ckpt_arg}",
+                f"[grpo] KL reference anchored to --ref-ckpt {ref_ckpt_arg} "
+                f"(shared_engram={share_engram_ref})",
                 flush=True,
             )
         else:
@@ -3644,6 +3720,7 @@ def train_grpo(
             mask_overlong=mask_overlong,
             mask_unclosed_think=mask_unclosed_think,
             max_new_tokens=args.max_new_tokens,
+            max_seq_len=args.max_seq_len,
             stop_ids=rollout_stop_ids,
             score_error_penalty=args.loop_penalty,
             loop_cost_coef=loop_cost_coef,

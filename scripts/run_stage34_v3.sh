@@ -98,6 +98,8 @@ GRPO_LR="${GRPO_LR:-5e-6}"
 GRPO_WARMUP_FRAC="${GRPO_WARMUP_FRAC:-0.05}"
 GRPO_MAX_NEW_TOKENS="${GRPO_MAX_NEW_TOKENS:-256}"
 GRPO_MAX_THINK_TOKENS="${GRPO_MAX_THINK_TOKENS:-256}"
+GRPO_MIN_LOOPS="${GRPO_MIN_LOOPS:-$S3B_MIN_LOOPS}"
+GRPO_MAX_LOOPS="${GRPO_MAX_LOOPS:-$S3B_MAX_LOOPS}"
 GRPO_KL_COEF="${GRPO_KL_COEF:-0.10}"
 GRPO_THINK_MODE="${GRPO_THINK_MODE:-none}"
 GRPO_PROMPTS_PER_STEP="${GRPO_PROMPTS_PER_STEP:-8}"
@@ -129,6 +131,7 @@ SFT_PAD_ARGS=(--bucket-window-mult 32 --pad-multiple 16 --prefetch-batches 32)
 SKIP_PREP=0
 SKIP_3A=0
 SKIP_3B=0
+RESUME="${RESUME:-0}"
 DRY_RUN=0
 while [[ $# -gt 0 ]]; do
   case "$1" in
@@ -140,6 +143,7 @@ while [[ $# -gt 0 ]]; do
     --skip-3a) SKIP_3A=1; shift;;
     --skip-3b) SKIP_3B=1; shift;;
     --enable-gkd) ENABLE_GKD=1; shift;;
+    --resume) RESUME=1; shift;;
     --dry-run) DRY_RUN=1; shift;;
     *) echo "unknown arg: $1" >&2; exit 2;;
   esac
@@ -155,7 +159,6 @@ if [[ -z "$DATA_DIR" ]]; then
   echo "error: --data-dir (or DATA_DIR) is required" >&2
   exit 2
 fi
-mkdir -p "$WORK_ROOT"
 
 S3A_DIR="$WORK_ROOT/sft_3a"
 S3B_DIR="$WORK_ROOT/sft_3b"
@@ -163,7 +166,21 @@ GKD_DIR="$WORK_ROOT/gkd"
 GRPO_DIR="$WORK_ROOT/grpo"
 EVAL_DIR="$WORK_ROOT/eval"
 WISE_DIR="$WORK_ROOT/wise_ft"
-mkdir -p "$EVAL_DIR" "$WISE_DIR"
+
+if [[ "$DRY_RUN" != "1" ]]; then
+  if [[ "$SKIP_3A" == "1" && ! -f "$S3A_DIR/ckpt_final.pt" ]]; then
+    echo "error: --skip-3a requires existing $S3A_DIR/ckpt_final.pt" >&2
+    exit 2
+  fi
+  if [[ "$SKIP_3B" == "1" && ! -f "$S3B_DIR/ckpt_final.pt" ]]; then
+    echo "error: --skip-3b requires existing $S3B_DIR/ckpt_final.pt" >&2
+    exit 2
+  fi
+  mkdir -p "$WORK_ROOT"
+  # Wipe eval/wise directories on live runs so stale JSONs or candidates never leak across runs.
+  rm -rf "$EVAL_DIR" "$WISE_DIR"
+  mkdir -p "$EVAL_DIR" "$WISE_DIR"
+fi
 
 # ----------------------------- data prep -----------------------------
 prep_data() {
@@ -191,7 +208,10 @@ train_3a() {
     echo "error: --stage2-ckpt (or STAGE2_CKPT) is required unless --skip-3a" >&2
     exit 2
   fi
+  local resume_args=()
+  [[ "$RESUME" == "1" ]] && resume_args=(--resume auto)
   run "$PY" train_sft.py \
+    --preset stage3a \
     --variant "$VARIANT" \
     --ckpt "$STAGE2_CKPT" \
     --sft-data "$DATA_DIR/stage3a.jsonl" \
@@ -209,6 +229,7 @@ train_3a() {
     --engram-ple-lr-mult "$S3A_ENGRAM_PLE_LR_MULT" \
     --dtype "$DTYPE" \
     --stage-tag stage3a \
+    "${resume_args[@]}" \
     "${SFT_PAD_ARGS[@]}" \
     $SFT_EXTRA_ARGS
 }
@@ -216,7 +237,10 @@ train_3a() {
 # ----------------------------- Stage 3b SFT -----------------------------
 train_3b() {
   [[ "$SKIP_3B" == "1" ]] && return 0
+  local resume_args=()
+  [[ "$RESUME" == "1" ]] && resume_args=(--resume auto)
   run "$PY" train_sft.py \
+    --preset stage3b \
     --variant "$VARIANT" \
     --ckpt "$S3A_DIR/ckpt_final.pt" \
     --sft-data "$DATA_DIR/stage3b.jsonl" \
@@ -234,6 +258,7 @@ train_3b() {
     --engram-ple-lr-mult "$S3B_ENGRAM_PLE_LR_MULT" \
     --dtype "$DTYPE" \
     --stage-tag stage3b \
+    "${resume_args[@]}" \
     "${SFT_PAD_ARGS[@]}" \
     $SFT_EXTRA_ARGS
 }
@@ -259,69 +284,116 @@ hard_gate() {
   # Threshold check on the eval JSONs (MC acc + reasoning extract/acc).
   run "$PY" - "$EVAL_DIR/gate_mc.json" "$EVAL_DIR/gate_reasoning.json" \
     "$GATE_MC_MIN_ACC" "$GATE_REASONING_MIN_ACC" "$GATE_REASONING_MIN_EXTRACT" <<'PYEOF'
-import json, sys
+import json, math, sys
+
 mc_path, reas_path, mc_min, reas_min_acc, reas_min_extract = (
     sys.argv[1], sys.argv[2], float(sys.argv[3]), float(sys.argv[4]), float(sys.argv[5]))
+
 def load(p):
     with open(p) as f:
         return json.load(f)
+
+def _finite_float(v):
+    if isinstance(v, bool) or not isinstance(v, (int, float)):
+        return None
+    fv = float(v)
+    return fv if math.isfinite(fv) else None
+
 mc = load(mc_path)
 reas = load(reas_path)
-# eval_mc summary: mean acc over MC tasks under "summary"/"results"; be tolerant.
-mc_acc = mc.get("mean_acc", mc.get("macro_acc"))
+
+# eval_mc summary: prefer top-level mean_acc / macro_acc, else average MC tasks.
+mc_acc = _finite_float(mc.get("mean_acc"))
 if mc_acc is None:
-    res = mc.get("results", [])
-    mc_acc = (sum(r.get("acc", 0.0) for r in res) / len(res)) if res else 0.0
-if mc_acc < mc_min:
+    mc_acc = _finite_float(mc.get("macro_acc"))
+if mc_acc is None:
+    raw_tasks = mc.get("tasks")
+    if not isinstance(raw_tasks, list):
+        raw_tasks = mc.get("results", [])
+    mc_tasks = [t for t in raw_tasks if isinstance(t, dict) and t.get("kind", "mc") == "mc"]
+    vals = [_finite_float(t.get("acc")) for t in mc_tasks]
+    vals = [v for v in vals if v is not None]
+    mc_acc = (sum(vals) / len(vals)) if vals else 0.0
+if not math.isfinite(mc_acc) or mc_acc < mc_min:
     sys.exit(f"hard-gate FAIL: MC acc {mc_acc:.4f} < {mc_min}")
-# eval_reasoning summary: per-task results with acc + extract_rate.
-res = reas.get("results", reas.get("task_results", []))
-if isinstance(res, dict):
-    res = list(res.values())
-if res:
-    mean_acc = sum(r.get("acc", 0.0) for r in res) / len(res)
-    mean_extract = sum(r.get("extract_rate", 0.0) for r in res) / len(res)
+
+# eval_reasoning summary: checkpoint mode emits runs[*].tasks[*], hf_model emits tasks[*].
+tasks = []
+runs = reas.get("runs")
+if isinstance(runs, list) and runs:
+    for r in runs:
+        if isinstance(r, dict) and isinstance(r.get("tasks"), list):
+            tasks.extend(t for t in r["tasks"] if isinstance(t, dict))
+elif isinstance(reas.get("tasks"), list):
+    tasks = [t for t in reas["tasks"] if isinstance(t, dict)]
 else:
-    mean_acc = reas.get("mean_acc", 0.0)
-    mean_extract = reas.get("mean_extract_rate", 1.0)
-if mean_acc < reas_min_acc:
+    legacy = reas.get("results", reas.get("task_results", []))
+    if isinstance(legacy, dict):
+        legacy = list(legacy.values())
+    if isinstance(legacy, list):
+        tasks = [t for t in legacy if isinstance(t, dict)]
+
+if tasks:
+    acc_vals = [_finite_float(t.get("acc")) for t in tasks]
+    ext_vals = [_finite_float(t.get("extract_rate")) for t in tasks]
+    if any(v is None for v in acc_vals) or any(v is None for v in ext_vals):
+        sys.exit("hard-gate FAIL: non-finite or missing reasoning task metrics")
+    mean_acc = sum(acc_vals) / len(acc_vals)
+    mean_extract = sum(ext_vals) / len(ext_vals)
+else:
+    # Fail closed when reasoning task breakdown is missing or empty.
+    mean_acc = _finite_float(reas.get("mean_acc"))
+    if mean_acc is None:
+        mean_acc = 0.0
+    mean_extract = _finite_float(reas.get("mean_extract_rate"))
+    if mean_extract is None:
+        mean_extract = 0.0
+
+if not math.isfinite(mean_acc) or mean_acc < reas_min_acc:
     sys.exit(f"hard-gate FAIL: reasoning acc {mean_acc:.4f} < {reas_min_acc}")
-if mean_extract < reas_min_extract:
+if not math.isfinite(mean_extract) or mean_extract < reas_min_extract:
     sys.exit(f"hard-gate FAIL: reasoning extract {mean_extract:.4f} < {reas_min_extract}")
 print(f"hard-gate PASS: mc_acc={mc_acc:.4f} reas_acc={mean_acc:.4f} extract={mean_extract:.4f}")
 PYEOF
 }
 
 # ----------------------------- optional on-policy GKD -----------------------------
-# Runs only when ENABLE_GKD=1 AND a teacher (vllm url or logits dir) is configured;
-# otherwise it is skipped cleanly (no partial/half-configured KD run).
+# Runs only when ENABLE_GKD=1 AND an online vLLM teacher URL is configured;
+# rejects offline logits dirs since --on-policy-gkd requires an online teacher.
 optional_gkd() {
   [[ "$ENABLE_GKD" == "1" ]] || return 0
-  if [[ -z "$GKD_TEACHER_VLLM_URL" && -z "$GKD_TEACHER_LOGITS_DIR" ]]; then
-    echo "[gkd] ENABLE_GKD=1 but no teacher configured (GKD_TEACHER_VLLM_URL /"
-    echo "[gkd] GKD_TEACHER_LOGITS_DIR); skipping on-policy GKD cleanly."
+  if [[ -n "$GKD_TEACHER_LOGITS_DIR" ]]; then
+    echo "error: on-policy GKD requires GKD_TEACHER_VLLM_URL, not GKD_TEACHER_LOGITS_DIR" >&2
+    exit 2
+  fi
+  if [[ -z "$GKD_TEACHER_VLLM_URL" ]]; then
+    echo "[gkd] ENABLE_GKD=1 but GKD_TEACHER_VLLM_URL is unset; skipping on-policy GKD cleanly."
     return 0
   fi
+  local gkd_prompts="$GKD_PROMPTS"
+  [[ -z "$gkd_prompts" ]] && gkd_prompts="$DATA_DIR/stage3b.jsonl"
   local kd_args=(--student-ckpt "$S3B_DIR/ckpt_final.pt" --variant "$VARIANT"
     --out-dir "$GKD_DIR" --on-policy-gkd --kl-mode "$GKD_KL_MODE"
+    --teacher-vllm-url "$GKD_TEACHER_VLLM_URL"
+    --gkd-prompts "$gkd_prompts"
     --gkd-max-new-tokens "$GKD_MAX_NEW_TOKENS"
     --max-tokens "$GKD_MAX_TOKENS" --lr "$GKD_LR" --dtype "$DTYPE")
-  [[ -n "$GKD_TEACHER_VLLM_URL" ]] && kd_args+=(--teacher-vllm-url "$GKD_TEACHER_VLLM_URL")
-  [[ -n "$GKD_TEACHER_LOGITS_DIR" ]] && kd_args+=(--teacher-logits-dir "$GKD_TEACHER_LOGITS_DIR")
-  [[ -n "$GKD_PROMPTS" ]] && kd_args+=(--gkd-prompts "$GKD_PROMPTS")
+  [[ "$RESUME" == "1" ]] && kd_args+=(--resume auto)
   run "$PY" train_kd.py "${kd_args[@]}"
 }
 
 # ----------------------------- Stage 4 GRPO -----------------------------
 train_grpo() {
   local start_ckpt="$S3B_DIR/ckpt_final.pt"
-  [[ -f "$GKD_DIR/ckpt_final.pt" ]] && start_ckpt="$GKD_DIR/ckpt_final.pt"
+  [[ "$ENABLE_GKD" == "1" && -f "$GKD_DIR/ckpt_final.pt" ]] && start_ckpt="$GKD_DIR/ckpt_final.pt"
   local ref_ckpt="$GRPO_REF_CKPT"
   [[ -z "$ref_ckpt" ]] && ref_ckpt="$S3A_DIR/ckpt_final.pt"   # KL anchor: Stage 3a
   local prompt_jsonl="$GRPO_PROMPT_JSONL"
   [[ -z "$prompt_jsonl" ]] && prompt_jsonl="$DATA_DIR/stage3b.jsonl"
   local anchor_jsonl="$GRPO_CHAT_ANCHOR_JSONL"
   [[ -z "$anchor_jsonl" ]] && anchor_jsonl="$DATA_DIR/stage3a.jsonl"
+  local resume_args=()
+  [[ "$RESUME" == "1" ]] && resume_args=(--resume auto)
   # Safe upper-only CISPO: --ratio-mode cispo with the DEFAULT --cispo-clip-low
   # (1.0). Do NOT pass --cispo-clip-low 0.0 (trips the lower-floor guard).
   run "$PY" train_grpo.py \
@@ -332,8 +404,11 @@ train_grpo() {
     --max-steps "$GRPO_MAX_STEPS" \
     --lr "$GRPO_LR" \
     --warmup-frac "$GRPO_WARMUP_FRAC" \
+    --max-seq-len "$SEQ_LEN" \
     --max-new-tokens "$GRPO_MAX_NEW_TOKENS" \
     --max-think-tokens "$GRPO_MAX_THINK_TOKENS" \
+    --min-loops "$GRPO_MIN_LOOPS" \
+    --max-loops "$GRPO_MAX_LOOPS" \
     --think-mode "$GRPO_THINK_MODE" \
     --kl-coef "$GRPO_KL_COEF" \
     --ref-ckpt "$ref_ckpt" \
@@ -343,7 +418,13 @@ train_grpo() {
     --group-size "$GRPO_GROUP_SIZE" \
     --ratio-mode "$GRPO_RATIO_MODE" \
     --dtype "$DTYPE" \
+    "${resume_args[@]}" \
     $GRPO_EXTRA_ARGS
+}
+
+# Atomic publish helper: copy to .tmp then rename so ckpt_best.pt is never half-written.
+publish_best() {
+  run cp "$1" "$WORK_ROOT/ckpt_best.pt.tmp" && run mv "$WORK_ROOT/ckpt_best.pt.tmp" "$WORK_ROOT/ckpt_best.pt"
 }
 
 # ----------------------------- final eval + WiSE-FT sweep -----------------------------
@@ -359,33 +440,81 @@ final_eval_and_wise() {
     --loop-ensemble "$EVAL_NUM_LOOPS" \
     --out-json "$EVAL_DIR/final_mc.json"
   # WiSE-FT sweep between the Stage 3a checkpoint (base) and the GRPO checkpoint (ft),
-  # eval-gated; the best candidate that matches the baseline within tolerance is kept.
+  # eval-gated; the best passing candidate (or unmerged GRPO fallback) is published atomically.
   local base_ckpt="$S3A_DIR/ckpt_final.pt"
+  local best_ckpt="$final_ckpt"
+  local best_score=""
   local old_ifs="$IFS"
   IFS=',' read -ra wise_alphas <<< "$WISE_FT_ALPHAS"
   IFS="$old_ifs"
   for alpha in "${wise_alphas[@]}"; do
     local tag="a${alpha}"
     local out_ckpt="$WISE_DIR/ckpt_${tag}.pt"
+    local cand_mc_json="$EVAL_DIR/wise_${tag}_mc.json"
     local merge_args=(--base-ckpt "$base_ckpt" --ft-ckpt "$final_ckpt"
       --alpha "$alpha" --out "$out_ckpt"
       --min-engram-retention "$WISE_FT_MIN_ENGRAM_RETENTION")
     if [[ -n "$WISE_FT_ENGRAM_ALPHA" ]]; then
       merge_args+=(--engram-alpha "$WISE_FT_ENGRAM_ALPHA")
+    elif [[ -n "$WISE_FT_ENGRAM_PLE_ALPHA" ]]; then
+      # Decouple PLE gate alpha while keeping Engram tables 100% from ft (avoids
+      # mutual exclusion between --keep-engram-from and --engram-ple-alpha).
+      merge_args+=(--engram-alpha 1.0)
     else
       merge_args+=(--keep-engram-from ft)
     fi
     [[ -n "$WISE_FT_ENGRAM_PLE_ALPHA" ]] && merge_args+=(--engram-ple-alpha "$WISE_FT_ENGRAM_PLE_ALPHA")
-    run "$PY" scripts/merge_wise_ft.py "${merge_args[@]}"
-    # Eval the candidate, then eval-gate against the unmerged GRPO baseline.
-    run "$PY" eval_mc.py --checkpoint "$out_ckpt" --variant "$VARIANT" \
+    if ! run "$PY" scripts/merge_wise_ft.py "${merge_args[@]}"; then
+      echo "[wise-ft] alpha=$alpha rejected by retention gate or merge failure; continuing sweep."
+      continue
+    fi
+    # Eval the candidate with the same --loop-ensemble as the baseline, then eval-gate.
+    if ! run "$PY" eval_mc.py --checkpoint "$out_ckpt" --variant "$VARIANT" \
       --tasks "$FINAL_EVAL_TASKS_MC" --limit "$FINAL_EVAL_LIMIT" \
-      --out-json "$EVAL_DIR/wise_${tag}_mc.json"
-    run "$PY" scripts/merge_wise_ft.py --eval-gate \
-      --candidate-eval-json "$EVAL_DIR/wise_${tag}_mc.json" \
+      --loop-ensemble "$EVAL_NUM_LOOPS" \
+      --out-json "$cand_mc_json"; then
+      echo "[wise-ft] alpha=$alpha candidate MC eval failed; continuing sweep."
+      continue
+    fi
+    if ! run "$PY" scripts/merge_wise_ft.py --eval-gate \
+      --candidate-eval-json "$cand_mc_json" \
       --baseline-eval-json "$EVAL_DIR/final_mc.json" \
-      --eval-tol "$WISE_FT_EVAL_TOL"
+      --eval-tol "$WISE_FT_EVAL_TOL"; then
+      echo "[wise-ft] alpha=$alpha rejected by eval gate; continuing sweep."
+      continue
+    fi
+    if [[ "$DRY_RUN" != "1" ]]; then
+      local cand_score
+      cand_score=$("$PY" - "$cand_mc_json" <<'PYEOF'
+import json, sys
+from scripts.merge_wise_ft import extract_eval_metric
+with open(sys.argv[1]) as f:
+    _, val = extract_eval_metric(json.load(f))
+print("" if val is None else f"{val:.12g}")
+PYEOF
+      )
+      if [[ -n "$cand_score" ]]; then
+        local is_better
+        is_better=$("$PY" - "$cand_score" "${best_score:-}" <<'PYEOF'
+import sys
+cand = float(sys.argv[1])
+best = float(sys.argv[2]) if sys.argv[2] else float("-inf")
+print("1" if cand > best else "0")
+PYEOF
+        )
+        if [[ "$is_better" == "1" ]]; then
+          best_score="$cand_score"
+          best_ckpt="$out_ckpt"
+        fi
+      fi
+    fi
   done
+  if [[ "$DRY_RUN" == "1" ]]; then
+    echo "[wise-ft] dry-run: would atomically publish best passing candidate (or $final_ckpt fallback) -> $WORK_ROOT/ckpt_best.pt"
+  else
+    echo "[wise-ft] publishing $best_ckpt -> $WORK_ROOT/ckpt_best.pt"
+    publish_best "$best_ckpt"
+  fi
 }
 
 # ----------------------------- main flow -----------------------------
