@@ -58,6 +58,7 @@ from eval_reasoning import (
     format_task_prompt,
 )
 from model import (
+    CUDAGraphDecodeRunner,
     LoopedKVCache,
     build_model,
     count_parameters,
@@ -693,6 +694,9 @@ def generate_rollouts_batch(
     generator: Optional[torch.Generator] = None,
     return_logprobs: bool = False,
     allow_left_pad: bool = False,
+    cudagraph_decode: bool = True,
+    decode_runner: Optional[CUDAGraphDecodeRunner] = None,
+    compute_dtype: Optional[torch.dtype] = None,
 ) -> list[list[int]] | tuple[list[list[int]], list[torch.Tensor]]:
     """Fast batched rollout generation using pre-allocated `LoopedKVCache` for equal-length prompts.
 
@@ -776,19 +780,54 @@ def generate_rollouts_batch(
             if stop_ids
             else torch.empty((0,), dtype=torch.long, device=device)
         )
+        active_runner: Optional[CUDAGraphDecodeRunner] = None
+        if supports_kv_cache and supports_final_h:
+            if decode_runner is not None and decode_runner.compatible:
+                active_runner = decode_runner
+            elif (
+                decode_runner is None
+                and cudagraph_decode
+                and device.type == "cuda"
+                and CUDAGraphDecodeRunner.is_model_compatible(raw_model)
+            ):
+                active_runner = CUDAGraphDecodeRunner(
+                    raw_model,
+                    enabled=True,
+                    dtype=compute_dtype,
+                    device=device,
+                    max_seq_len=max_seq_len,
+                )
+
         past_kv: Optional[LoopedKVCache] = (
-            LoopedKVCache(max_seq_len=prompt_len + steps) if supports_kv_cache else None
+            LoopedKVCache(max_seq_len=prompt_len + steps)
+            if (supports_kv_cache and active_runner is None)
+            else None
         )
         steps_run = 0
+        step_valid_mask: Optional[torch.Tensor] = None
 
-        # Enter autocast ONCE around the whole decode loop: exiting and re-entering
-        # it every token clears the cached weight casts, re-casting all parameters
-        # per token. Everything after the forward reads explicitly-typed tensors
-        # (fp32 logits, long/bool masks) with ops autocast never re-dispatches, so
-        # sampling numerics are unchanged.
-        with autocast_ctx():
+        # When active_runner is used, it manages its own cache_enabled=False autocast
+        # inside capture/replay so cached weight casts never conflict with CUDA graphs.
+        # Otherwise enter autocast ONCE around the whole eager decode loop.
+        loop_ctx = nullcontext() if active_runner is not None else autocast_ctx()
+        with loop_ctx:
             for step_idx in range(steps):
-                if supports_kv_cache:
+                if active_runner is not None:
+                    if step_idx == 0:
+                        step_out = active_runner.prefill(
+                            seq,
+                            max_new_tokens=steps,
+                            num_loops=(num_loops if supports_loops else None),
+                            attention_mask=attn_mask,
+                            dtype=compute_dtype,
+                        )
+                    else:
+                        step_out = active_runner.decode_step(
+                            next_inp,
+                            valid_mask=(step_valid_mask if left_pad else None),
+                        )
+                    last_logits = step_out.logits
+                elif supports_kv_cache:
                     model_in = seq if step_idx == 0 else next_inp
                     if step_idx == 0 and supports_final_h:
                         # Prefill optimization: project only the final prompt token hidden state
@@ -862,7 +901,10 @@ def generate_rollouts_batch(
                         break
 
                 next_inp = tok_out.unsqueeze(1)
-                if attn_mask is not None:
+                if active_runner is not None:
+                    if left_pad:
+                        step_valid_mask = active.unsqueeze(1)
+                elif attn_mask is not None:
                     # Grow the mask with one column for the token just fed: 1 for rows
                     # that were active, 0 for finished rows (their input is pad_id).
                     attn_mask = torch.cat(
@@ -903,6 +945,9 @@ def generate_grouped_rollouts(
     autocast_ctx=nullcontext,
     generator: Optional[torch.Generator] = None,
     return_logprobs: bool = False,
+    cudagraph_decode: bool = True,
+    decode_runner: Optional[CUDAGraphDecodeRunner] = None,
+    compute_dtype: Optional[torch.dtype] = None,
 ) -> (
     tuple[list[list[int]], list[list[list[int]]]]
     | tuple[list[list[int]], list[list[list[int]]], list[list[torch.Tensor]]]
@@ -963,6 +1008,20 @@ def generate_grouped_rollouts(
         else None
     )
     bs = max(1, int(rollout_batch_size))
+    shared_runner = decode_runner
+    if (
+        shared_runner is None
+        and cudagraph_decode
+        and device.type == "cuda"
+        and CUDAGraphDecodeRunner.is_model_compatible(raw_model)
+    ):
+        shared_runner = CUDAGraphDecodeRunner(
+            raw_model,
+            enabled=True,
+            dtype=compute_dtype,
+            device=device,
+            max_seq_len=max_seq_len,
+        )
 
     for (_plen, r_bucket), items in buckets.items():
         for start in range(0, len(items), bs):
@@ -982,6 +1041,9 @@ def generate_grouped_rollouts(
                 generator=generator,
                 return_logprobs=return_logprobs,
                 allow_left_pad=supports_attn_mask,
+                cudagraph_decode=cudagraph_decode,
+                decode_runner=shared_runner,
+                compute_dtype=compute_dtype,
             )
             if return_logprobs:
                 assert grouped_lps is not None
@@ -2248,6 +2310,9 @@ def evaluate_grpo_policy(
     loop_penalty_value: float = -0.5,
     max_partial_credit: float = 0.0,
     think_mode: str = "optional",
+    cudagraph_decode: bool = True,
+    decode_runner: Optional[CUDAGraphDecodeRunner] = None,
+    compute_dtype: Optional[torch.dtype] = None,
 ) -> dict[str, Any]:
     """Run greedy evaluation on a fixed held-out synthetic verifiable eval set."""
     if not eval_prompts:
@@ -2265,6 +2330,9 @@ def evaluate_grpo_policy(
         top_p=1.0,
         device=device,
         autocast_ctx=autocast_ctx,
+        cudagraph_decode=cudagraph_decode,
+        decode_runner=decode_runner,
+        compute_dtype=compute_dtype,
     )
     n = len(eval_prompts)
     n_correct = 0
@@ -2652,6 +2720,15 @@ def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
         choices=["auto", "cudnn", "flash", "efficient", "math"],
     )
     p.add_argument("--no-fused-ops", action="store_true")
+    p.add_argument(
+        "--cudagraph-decode",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help=(
+            "Enable static-capacity KV cache + torch.cuda.CUDAGraph T=1 decode capture on CUDA "
+            "(default: on; --no-cudagraph-decode forces eager decode)."
+        ),
+    )
     p.add_argument(
         "--fp8-ce",
         action="store_true",
@@ -3421,6 +3498,19 @@ def train_grpo(
 
     rollout_gen = torch.Generator(device=device)
     rollout_gen.manual_seed(args.seed + 10_000 + start_step)
+    use_cudagraph_decode = bool(getattr(args, "cudagraph_decode", True))
+    rollout_compute_dtype = amp_dtype if use_amp else torch.float32
+    rollout_decode_runner: Optional[CUDAGraphDecodeRunner] = (
+        CUDAGraphDecodeRunner(
+            model,
+            enabled=use_cudagraph_decode,
+            dtype=rollout_compute_dtype,
+            device=device,
+            max_seq_len=eff_max_seq_len,
+        )
+        if (use_cudagraph_decode and device.type == "cuda" and CUDAGraphDecodeRunner.is_model_compatible(model))
+        else None
+    )
     if resume_payload is not None:
         saved_rg_state = resume_payload.get("rollout_gen_state")
         if isinstance(saved_rg_state, torch.Tensor):
@@ -3494,6 +3584,9 @@ def train_grpo(
                     autocast_ctx=autocast_ctx,
                     generator=rollout_gen,
                     return_logprobs=True,
+                    cudagraph_decode=use_cudagraph_decode,
+                    decode_runner=rollout_decode_runner,
+                    compute_dtype=rollout_compute_dtype,
                 )
                 grouped_rs = [
                     [rs_flat[p * g_size + gi] for gi in range(g_size)]
@@ -3515,6 +3608,9 @@ def train_grpo(
                 autocast_ctx=autocast_ctx,
                 generator=rollout_gen,
                 return_logprobs=True,
+                cudagraph_decode=use_cudagraph_decode,
+                decode_runner=rollout_decode_runner,
+                compute_dtype=rollout_compute_dtype,
             )  # type: ignore[return-value]
 
         def _score_fn(pr: GRPOPrompt, comp_ids: list[int]) -> RewardBreakdown:
@@ -3809,6 +3905,8 @@ def train_grpo(
             raw_model = unwrap_model(model)
             if getattr(raw_model, "quad_c_det", None) is not None:
                 raw_model.project_quad_c_det_()
+            if rollout_decode_runner is not None:
+                rollout_decode_runner.sync_weights()
             opt_step += 1
         elif n_effective_groups == 0:
             print(
@@ -3916,6 +4014,9 @@ def train_grpo(
                 loop_penalty_value=args.loop_penalty,
                 max_partial_credit=max_partial_credit,
                 think_mode=think_mode,
+                cudagraph_decode=use_cudagraph_decode,
+                decode_runner=rollout_decode_runner,
+                compute_dtype=rollout_compute_dtype,
             )
             ev: dict[str, Any] = {}
             if eval_prompts:

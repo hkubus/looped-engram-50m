@@ -42,7 +42,13 @@ from config import (
     QWEN_IM_START_TOKEN_ID,
 )
 import model as model_mod
-from model import LoopedKVCache, apply_loopcd_logits, build_model, count_parameters
+from model import (
+    CUDAGraphDecodeRunner,
+    LoopedKVCache,
+    apply_loopcd_logits,
+    build_model,
+    count_parameters,
+)
 from tokenizer_utils import load_qwen_tokenizer
 
 
@@ -444,6 +450,7 @@ class GenerationConfig:
     think_loop_window: int = 24
     think_loop_threshold: float = 0.55
     think_loop_streak: int = 3
+    cudagraph_decode: bool = True
 
 
 @dataclass
@@ -877,6 +884,7 @@ def stream_generate(
     *,
     cancel_event: Optional[threading.Event] = None,
     on_stats: Optional[Callable[[GenerationStats], None]] = None,
+    decode_runner: Optional[CUDAGraphDecodeRunner] = None,
 ) -> Iterator[str]:
     """Stream generated text deltas token-by-token using `LoopedKVCache`.
 
@@ -898,6 +906,7 @@ def stream_generate(
             dtype,
             cancel_event=cancel_event,
             on_stats=on_stats,
+            decode_runner=decode_runner,
         )
 
 
@@ -912,6 +921,7 @@ def _stream_generate_impl(
     *,
     cancel_event: Optional[threading.Event] = None,
     on_stats: Optional[Callable[[GenerationStats], None]] = None,
+    decode_runner: Optional[CUDAGraphDecodeRunner] = None,
 ) -> Iterator[str]:
     """Stream generated text deltas token-by-token using `LoopedKVCache`.
 
@@ -961,7 +971,28 @@ def _stream_generate_impl(
             "loopcd_mask_plausibility": True,
         }
 
-    past_key_values = LoopedKVCache(max_seq_len=max_seq_len) if supports_kv_cache else None
+    active_runner: Optional[CUDAGraphDecodeRunner] = None
+    if supports_kv_cache and supports_final_hidden and gen_cfg.cudagraph_decode:
+        if decode_runner is not None and decode_runner.compatible:
+            active_runner = decode_runner
+        elif (
+            decode_runner is None
+            and device.type == "cuda"
+            and CUDAGraphDecodeRunner.is_model_compatible(model)
+        ):
+            active_runner = CUDAGraphDecodeRunner(
+                model,
+                enabled=True,
+                dtype=dtype,
+                device=device,
+                max_seq_len=max_seq_len,
+            )
+
+    past_key_values = (
+        LoopedKVCache(max_seq_len=max_seq_len)
+        if (supports_kv_cache and active_runner is None)
+        else None
+    )
     step_input = torch.tensor([prompt_ids], dtype=torch.long, device=device)
     full_seq = step_input
 
@@ -987,82 +1018,107 @@ def _stream_generate_impl(
     stop_reason = "length"
     t0 = time.perf_counter()
 
-    for _ in range(max_steps):
+    for step_idx in range(max_steps):
         if cancel_event is not None and cancel_event.is_set():
             stop_reason = "cancelled"
             break
 
-        with autocast_ctx():
-            if supports_kv_cache and supports_final_hidden:
-                out = model(
+        if active_runner is not None:
+            if step_idx == 0:
+                step_out = active_runner.prefill(
                     step_input,
+                    max_new_tokens=max_steps,
                     num_loops=call_loops,
-                    return_logits=False,
-                    return_final_hidden=True,
-                    past_key_values=past_key_values,
-                    use_cache=True,
-                    **loopcd_kwargs,
+                    dtype=dtype,
+                    loopcd_mode=(gen_cfg.loopcd_mode if supports_loopcd else "none"),
+                    loopcd_early_loop=int(gen_cfg.loopcd_early_loop),
+                    loopcd_alpha=float(gen_cfg.loopcd_alpha),
+                    loopcd_beta=float(gen_cfg.loopcd_beta),
+                    loopcd_mask_plausibility=True,
                 )
-                past_key_values = getattr(out, "past_key_values", past_key_values)
-                quad_last = getattr(out, "final_quad_hidden", None)
-                if quad_last is not None and not quad_proj_ok:
-                    quad_last = None
-                next_logits = model._project_logits_from_emb(
-                    out.final_hidden[:, -1:, :],
-                    quad_last[:, -1:, :] if quad_last is not None else None,
-                ).squeeze(0).squeeze(0)
-                early_hidden = getattr(out, "loopcd_early_hidden", None)
-                if early_hidden is not None:
-                    early_logits = model._project_logits_from_emb(
-                        early_hidden[:, -1:, :]
-                    ).squeeze(0).squeeze(0)
-                    next_logits = apply_loopcd_logits(
-                        next_logits,
-                        early_logits,
-                        alpha=gen_cfg.loopcd_alpha,
-                        beta=gen_cfg.loopcd_beta,
-                        for_sampling=True,
-                    )
-            elif supports_kv_cache:
-                out = model(
-                    step_input,
-                    num_loops=call_loops,
-                    past_key_values=past_key_values,
-                    use_cache=True,
-                    **loopcd_kwargs,
-                )
-                past_key_values = getattr(out, "past_key_values", past_key_values)
-                next_logits = out.logits[0, -1, :]
-            elif supports_final_hidden:
-                out = model(
-                    full_seq,
-                    num_loops=call_loops,
-                    return_logits=False,
-                    return_final_hidden=True,
-                    **loopcd_kwargs,
-                )
-                quad_last = getattr(out, "final_quad_hidden", None)
-                if quad_last is not None and not quad_proj_ok:
-                    quad_last = None
-                next_logits = model._project_logits_from_emb(
-                    out.final_hidden[:, -1:, :],
-                    quad_last[:, -1:, :] if quad_last is not None else None,
-                ).squeeze(0).squeeze(0)
-                early_hidden = getattr(out, "loopcd_early_hidden", None)
-                if early_hidden is not None:
-                    early_logits = model._project_logits_from_emb(
-                        early_hidden[:, -1:, :]
-                    ).squeeze(0).squeeze(0)
-                    next_logits = apply_loopcd_logits(
-                        next_logits,
-                        early_logits,
-                        alpha=gen_cfg.loopcd_alpha,
-                        beta=gen_cfg.loopcd_beta,
-                        for_sampling=True,
-                    )
             else:
-                out = model(full_seq, num_loops=call_loops, **loopcd_kwargs)
-                next_logits = out.logits[0, -1, :]
+                step_out = active_runner.decode_step(step_input)
+            next_logits = step_out.logits[0]
+        else:
+            with autocast_ctx():
+                if supports_kv_cache and supports_final_hidden:
+                    out = model(
+                        step_input,
+                        num_loops=call_loops,
+                        return_logits=False,
+                        return_final_hidden=True,
+                        past_key_values=past_key_values,
+                        use_cache=True,
+                        **loopcd_kwargs,
+                    )
+                    past_key_values = getattr(out, "past_key_values", past_key_values)
+                    quad_last = getattr(out, "final_quad_hidden", None)
+                    if quad_last is not None and not quad_proj_ok:
+                        quad_last = None
+                    next_logits = model._project_logits_from_emb(
+                        out.final_hidden[:, -1:, :],
+                        quad_last[:, -1:, :] if quad_last is not None else None,
+                    ).squeeze(0).squeeze(0)
+                    early_hidden = getattr(out, "loopcd_early_hidden", None)
+                    if early_hidden is not None:
+                        early_quad = getattr(out, "loopcd_early_quad", None)
+                        if early_quad is not None and not quad_proj_ok:
+                            early_quad = None
+                        early_logits = model._project_logits_from_emb(
+                            early_hidden[:, -1:, :],
+                            early_quad[:, -1:, :] if early_quad is not None else None,
+                        ).squeeze(0).squeeze(0)
+                        next_logits = apply_loopcd_logits(
+                            next_logits,
+                            early_logits,
+                            alpha=gen_cfg.loopcd_alpha,
+                            beta=gen_cfg.loopcd_beta,
+                            for_sampling=True,
+                        )
+                elif supports_kv_cache:
+                    out = model(
+                        step_input,
+                        num_loops=call_loops,
+                        past_key_values=past_key_values,
+                        use_cache=True,
+                        **loopcd_kwargs,
+                    )
+                    past_key_values = getattr(out, "past_key_values", past_key_values)
+                    next_logits = out.logits[0, -1, :]
+                elif supports_final_hidden:
+                    out = model(
+                        full_seq,
+                        num_loops=call_loops,
+                        return_logits=False,
+                        return_final_hidden=True,
+                        **loopcd_kwargs,
+                    )
+                    quad_last = getattr(out, "final_quad_hidden", None)
+                    if quad_last is not None and not quad_proj_ok:
+                        quad_last = None
+                    next_logits = model._project_logits_from_emb(
+                        out.final_hidden[:, -1:, :],
+                        quad_last[:, -1:, :] if quad_last is not None else None,
+                    ).squeeze(0).squeeze(0)
+                    early_hidden = getattr(out, "loopcd_early_hidden", None)
+                    if early_hidden is not None:
+                        early_quad = getattr(out, "loopcd_early_quad", None)
+                        if early_quad is not None and not quad_proj_ok:
+                            early_quad = None
+                        early_logits = model._project_logits_from_emb(
+                            early_hidden[:, -1:, :],
+                            early_quad[:, -1:, :] if early_quad is not None else None,
+                        ).squeeze(0).squeeze(0)
+                        next_logits = apply_loopcd_logits(
+                            next_logits,
+                            early_logits,
+                            alpha=gen_cfg.loopcd_alpha,
+                            beta=gen_cfg.loopcd_beta,
+                            for_sampling=True,
+                        )
+                else:
+                    out = model(full_seq, num_loops=call_loops, **loopcd_kwargs)
+                    next_logits = out.logits[0, -1, :]
 
         from_pending = bool(pending_force)
         if from_pending:
@@ -1108,7 +1164,7 @@ def _stream_generate_impl(
                 break
 
         next_tok_t = torch.tensor([[tok]], dtype=torch.long, device=device)
-        if supports_kv_cache and past_key_values is not None:
+        if active_runner is not None or (supports_kv_cache and past_key_values is not None):
             step_input = next_tok_t
         else:
             full_seq = torch.cat([full_seq, next_tok_t], dim=1)
@@ -1166,6 +1222,7 @@ class ReplState:
     think_loop_window: int = 24
     think_loop_threshold: float = 0.55
     think_loop_streak: int = 3
+    cudagraph_decode: bool = True
 
 
 def handle_slash_command(line: str, state: ReplState) -> tuple[bool, str, bool]:
@@ -1274,6 +1331,17 @@ def run_repl(
     )
     print(_color(banner, ANSI_BOLD, use_color))
     print(_color("type /help for commands, /quit to exit.", ANSI_DIM, use_color))
+    repl_decode_runner: Optional[CUDAGraphDecodeRunner] = (
+        CUDAGraphDecodeRunner(
+            model,
+            enabled=state.cudagraph_decode,
+            dtype=dtype,
+            device=device,
+            max_seq_len=cfg.max_seq_len,
+        )
+        if (state.cudagraph_decode and device.type == "cuda" and CUDAGraphDecodeRunner.is_model_compatible(model))
+        else None
+    )
 
     while True:
         try:
@@ -1327,6 +1395,7 @@ def run_repl(
             think_loop_window=state.think_loop_window,
             think_loop_threshold=state.think_loop_threshold,
             think_loop_streak=state.think_loop_streak,
+            cudagraph_decode=state.cudagraph_decode,
         )
 
         cancel_event = threading.Event()
@@ -1354,6 +1423,7 @@ def run_repl(
                 dtype,
                 cancel_event=cancel_event,
                 on_stats=stats_holder.append,
+                decode_runner=repl_decode_runner,
             ):
                 full_reply_parts.append(chunk)
                 for kind, seg in parser.push(chunk):
@@ -1696,6 +1766,19 @@ class ChatWebServer(ThreadingHTTPServer):
         self.info = info
         self.defaults = defaults
         self.gen_lock = threading.Lock()
+        device = torch.device(info["device"])
+        dtype = getattr(torch, info["dtype"])
+        self.decode_runner: Optional[CUDAGraphDecodeRunner] = (
+            CUDAGraphDecodeRunner(
+                model,
+                enabled=defaults.cudagraph_decode,
+                dtype=dtype,
+                device=device,
+                max_seq_len=cfg.max_seq_len,
+            )
+            if (defaults.cudagraph_decode and device.type == "cuda" and CUDAGraphDecodeRunner.is_model_compatible(model))
+            else None
+        )
         super().__init__(server_address, ChatRequestHandler)
 
 
@@ -1820,6 +1903,7 @@ class ChatRequestHandler(BaseHTTPRequestHandler):
             think_loop_window=think_loop_window,
             think_loop_threshold=think_loop_threshold,
             think_loop_streak=think_loop_streak,
+            cudagraph_decode=self.server.defaults.cudagraph_decode,
         )
 
         self.send_response(HTTPStatus.OK)
@@ -1845,6 +1929,7 @@ class ChatRequestHandler(BaseHTTPRequestHandler):
                     dtype,
                     cancel_event=cancel_event,
                     on_stats=stats_holder.append,
+                    decode_runner=self.server.decode_runner,
                 ):
                     self._send_sse({"type": "token", "text": chunk})
                 if stats_holder:
@@ -1979,6 +2064,15 @@ def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
     p.add_argument("--raw", action="store_true", help="Disable ChatML wrapping.")
     p.add_argument("--no-think", action="store_true", help="Hide <think>...</think> blocks in terminal.")
     p.add_argument("--no-color", action="store_true", help="Disable ANSI colors in terminal.")
+    p.add_argument(
+        "--cudagraph-decode",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help=(
+            "Enable static-capacity KV cache + torch.cuda.CUDAGraph T=1 decode capture on CUDA "
+            "(default: on; --no-cudagraph-decode forces eager decode)."
+        ),
+    )
     p.add_argument("--web", action="store_true", help="Serve minimal dark-mode web UI via SSE.")
     p.add_argument("--host", type=str, default="127.0.0.1")
     p.add_argument("--port", type=int, default=7860)
@@ -2034,6 +2128,7 @@ def main(argv: Optional[list[str]] = None) -> int:
         think_loop_window=args.think_loop_window,
         think_loop_threshold=args.think_loop_threshold,
         think_loop_streak=args.think_loop_streak,
+        cudagraph_decode=bool(args.cudagraph_decode),
     )
 
     if args.web:
