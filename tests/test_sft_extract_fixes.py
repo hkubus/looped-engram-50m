@@ -148,15 +148,21 @@ def test_canonicalization_newline_distinct_id_and_v3_cache_invalidation(tmp_path
     # Unused vocab slots map to 0
     assert int(t1[11].item()) == 0
 
-    cache_files = list(tmp_path.glob("canon_table_*.pt"))
-    assert len(cache_files) == 1
-    cached_payload = torch.load(cache_files[0], map_location="cpu", weights_only=True)
-    assert cached_payload["version"] == "v3"
-    assert cached_payload["fn_hash"] == tu._canonicalize_fn_hash()
+    npy_files = list(tmp_path.glob("canon_table_*.npy"))
+    meta_files = list(tmp_path.glob("canon_table_*.json"))
+    assert len(npy_files) == 1
+    assert len(meta_files) == 1
+    cached_meta = json.loads(meta_files[0].read_text(encoding="utf-8"))
+    assert cached_meta["version"] == "v3"
+    assert cached_meta["fn_hash"] == tu._canonicalize_fn_hash()
 
-    # Tamper cache payload to simulate a stale v2 cache -> must rebuild rather than reuse.
-    stale_table = torch.full_like(t1, 99)
-    torch.save({"table": stale_table, "num_canonical": 100, "version": "v2"}, cache_files[0])
+    # Tamper cache metadata to simulate a stale v2 cache -> must rebuild rather than reuse.
+    stale_table = np.full(t1.shape, 99, dtype=np.int64)
+    np.save(npy_files[0], stale_table)
+    meta_files[0].write_text(
+        json.dumps({"num_canonical": 100, "version": "v2", "fn_hash": cached_meta["fn_hash"]}),
+        encoding="utf-8",
+    )
     t2, n2 = tu.build_canonicalization_table(
         tokenizer=tok,
         vocab_size=12,
@@ -164,8 +170,33 @@ def test_canonicalization_newline_distinct_id_and_v3_cache_invalidation(tmp_path
         cache_dir=tmp_path,
         use_cache=True,
     )
-    assert torch.equal(t2, t1)
+    assert np.array_equal(t2, t1)
     assert n2 == n1
+
+    # Legacy .pt cache migration: remove .npy/.json, write a valid v3 .pt cache,
+    # and verify build_canonicalization_table loads it and migrates to .npy+.json.
+    pt_path = npy_files[0].with_suffix(".pt")
+    npy_files[0].unlink()
+    meta_files[0].unlink()
+    torch.save(
+        {
+            "table": torch.from_numpy(np.asarray(t1, dtype=np.int64)).clone(),
+            "num_canonical": int(n1),
+            "version": tu.CANON_CACHE_VERSION,
+            "fn_hash": tu._canonicalize_fn_hash(),
+        },
+        pt_path,
+    )
+    t_mig, n_mig = tu.build_canonicalization_table(
+        tokenizer=tok,
+        vocab_size=12,
+        tokenizer_name="mock/qwen-v3",
+        cache_dir=tmp_path,
+        use_cache=True,
+    )
+    assert np.array_equal(t_mig, t1)
+    assert n_mig == n1
+    assert npy_files[0].exists() and meta_files[0].exists()
 
     # Changing canonicalize function hash creates a distinct cache key (no stale reuse).
     with mock.patch.object(tu, "_canonicalize_fn_hash", return_value="deadbeef"):
@@ -176,8 +207,9 @@ def test_canonicalization_newline_distinct_id_and_v3_cache_invalidation(tmp_path
             cache_dir=tmp_path,
             use_cache=True,
         )
-    assert torch.equal(t3, t1)
-    assert len(list(tmp_path.glob("canon_table_*.pt"))) == 2
+    assert np.array_equal(t3, t1)
+    assert len(list(tmp_path.glob("canon_table_*.npy"))) == 2
+    assert len(list(tmp_path.glob("canon_table_*.json"))) == 2
 
 
 # ---------------------------------------------------------------------------

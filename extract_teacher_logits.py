@@ -1598,7 +1598,7 @@ def _collect_manifest_val_paths(root_dir: Path) -> set[Path]:
         elif resolved.name.lower().endswith(".bin"):
             val_paths.add(resolved.with_name(resolved.name + ".zst"))
 
-    for key in ("val_shards", "validation_shards"):
+    for key in ("val_shards", "validation_shards", "val"):
         entries = data.get(key)
         if isinstance(entries, list):
             for entry in entries:
@@ -1607,18 +1607,32 @@ def _collect_manifest_val_paths(root_dir: Path) -> set[Path]:
     shards = data.get("shards")
     if isinstance(shards, list):
         for entry in shards:
+            if isinstance(entry, str):
+                cand_p = Path(entry)
+                resolved = cand_p.resolve() if cand_p.is_absolute() else (root_dir / cand_p).resolve()
+                if _is_val_stem(_input_shard_stem(resolved)):
+                    _add_entry(entry)
+                continue
             if not isinstance(entry, dict):
                 continue
-            split = str(entry.get("split", "")).strip().lower()
-            if split in ("val", "valid", "validation") or bool(entry.get("is_val", False)):
+            raw_split = entry.get("split")
+            split = str(raw_split).strip().lower() if raw_split is not None else ""
+            if split in ("val", "valid", "validation", "dev") or bool(entry.get("is_val", False)):
                 _add_entry(entry)
+            elif split == "":
+                cand = entry.get("path") or entry.get("file") or entry.get("filename") or entry.get("name")
+                if isinstance(cand, str) and _is_val_stem(_input_shard_stem(Path(cand))):
+                    _add_entry(entry)
 
     return val_paths
 
 
 def _has_explicit_val_shards(data_path: str | Path) -> bool:
-    """Return True if `data_path` directory declares or contains explicit validation shards."""
+    """Return True if `data_path` directory or manifest declares/contains explicit validation shards."""
     p = Path(data_path)
+    if p.is_file() and p.suffix.lower() == ".json":
+        manifest_vals = _collect_manifest_val_paths(p.parent)
+        return any(vp.is_file() for vp in manifest_vals)
     if not p.is_dir():
         return False
     manifest_vals = _collect_manifest_val_paths(p)
@@ -1631,13 +1645,83 @@ def _has_explicit_val_shards(data_path: str | Path) -> bool:
     return False
 
 
+def _discover_from_manifest_file(manifest_path: Path) -> list[Path]:
+    """Resolve training `.bin` / `.bin.zst` shards from a manifest JSON (Schema A/B/C), excluding val."""
+    base_dir = manifest_path.parent
+    data = json.loads(manifest_path.read_text(encoding="utf-8"))
+    if not isinstance(data, dict):
+        raise ValueError(f"Manifest {manifest_path} root must be a JSON object")
+    excluded_vals = _collect_manifest_val_paths(base_dir)
+    out: list[Path] = []
+    seen: set[Path] = set()
+
+    def _add_train(raw: Any) -> None:
+        fp: Optional[str] = None
+        if isinstance(raw, str):
+            fp = raw
+        elif isinstance(raw, dict):
+            cand = raw.get("path") or raw.get("file") or raw.get("filename") or raw.get("name")
+            if isinstance(cand, str):
+                fp = cand
+        if not fp:
+            return
+        cand_p = Path(fp)
+        resolved = cand_p.resolve() if cand_p.is_absolute() else (base_dir / cand_p).resolve()
+        if not resolved.exists():
+            # Fallback between .bin and .bin.zst siblings if manifest lists one form.
+            if resolved.name.lower().endswith(".zst"):
+                alt = resolved.with_name(resolved.name[:-4])
+                if alt.exists():
+                    resolved = alt.resolve()
+            elif resolved.name.lower().endswith(".bin"):
+                alt = resolved.with_name(resolved.name + ".zst")
+                if alt.exists():
+                    resolved = alt.resolve()
+        if not resolved.is_file():
+            return
+        if resolved in excluded_vals or _is_val_stem(_input_shard_stem(resolved)):
+            return
+        if resolved not in seen:
+            seen.add(resolved)
+            out.append(resolved)
+
+    if "sources" in data and isinstance(data["sources"], list):
+        for entry in data["sources"]:
+            if isinstance(entry, dict):
+                for item in entry.get("shards", entry.get("files", [])):
+                    _add_train(item)
+    elif "shards" in data and isinstance(data["shards"], list):
+        for item in data["shards"]:
+            if isinstance(item, dict):
+                raw_split = item.get("split")
+                split = str(raw_split).strip().lower() if raw_split is not None else ""
+                if split in ("val", "valid", "validation", "dev") or bool(item.get("is_val", False)):
+                    continue
+            _add_train(item)
+    elif "train" in data and isinstance(data["train"], list):
+        for item in data["train"]:
+            _add_train(item)
+
+    if not out:
+        raise FileNotFoundError(f"No training .bin or .bin.zst shards found in manifest {manifest_path}")
+    return out
+
+
 def discover_input_token_shards(data_path: str | Path) -> list[Path]:
     """Discover pre-tokenized `.bin` or `.bin.zst` training shards in sorted order (excluding val shards)."""
     p = Path(data_path)
     if p.is_file():
+        if p.suffix.lower() == ".json":
+            return _discover_from_manifest_file(p.resolve())
         return [p.resolve()]
     if not p.is_dir():
         raise FileNotFoundError(f"Input token shard path not found: {data_path!r}")
+    manifest_file = p / "manifest.json"
+    if manifest_file.is_file():
+        try:
+            return _discover_from_manifest_file(manifest_file.resolve())
+        except FileNotFoundError:
+            pass
     excluded_vals = _collect_manifest_val_paths(p)
 
     def _is_train_shard(f: Path) -> bool:
@@ -1650,12 +1734,19 @@ def discover_input_token_shards(data_path: str | Path) -> list[Path]:
             return False
         return True
 
-    bins = sorted(f.resolve() for f in p.rglob("*.bin") if _is_train_shard(f))
-    if bins:
-        return bins
-    zsts = sorted(f.resolve() for f in p.rglob("*.bin.zst") if _is_train_shard(f))
-    if zsts:
-        return zsts
+    # Collect both .bin and .bin.zst shards, preferring .bin when both exist for the same stem.
+    by_stem: dict[tuple[Path, str], Path] = {}
+    for f in sorted(p.rglob("*.bin.zst")):
+        if _is_train_shard(f):
+            rf = f.resolve()
+            by_stem[(rf.parent, _input_shard_stem(rf))] = rf
+    for f in sorted(p.rglob("*.bin")):
+        if _is_train_shard(f):
+            rf = f.resolve()
+            by_stem[(rf.parent, _input_shard_stem(rf))] = rf
+    shards = sorted(by_stem.values())
+    if shards:
+        return shards
     raise FileNotFoundError(f"No training .bin or .bin.zst shards found in {data_path!r}")
 
 
@@ -1730,6 +1821,7 @@ class _LogitManifestTracker:
         gold_included: bool,
         has_logz: bool,
         logz_temperature: float,
+        val_reserve_tokens: int = 0,
     ) -> None:
         self.out_dir = Path(out_dir)
         self.manifest_path = self.out_dir / "manifest.json"
@@ -1742,6 +1834,7 @@ class _LogitManifestTracker:
         self.gold_included = bool(gold_included)
         self.has_logz = bool(has_logz)
         self.logz_temperature = float(logz_temperature)
+        self.val_reserve_tokens = max(0, int(val_reserve_tokens))
         self._lock = threading.Lock()
         self._shards: dict[str, dict[str, Any]] = {}
         self._load_existing()
@@ -1833,17 +1926,62 @@ class _LogitManifestTracker:
                 return False
             return bool(entry.get("truncated", False))
 
+    def verify_resumed_shard(self, path: Path, hdr: Any) -> tuple[bool, Optional[str]]:
+        """Verify manifest metadata (logz_temperature, quantization, sha256) before reusing a shard."""
+        with self._lock:
+            existing = self._shards.get(path.name)
+            existing_copy = dict(existing) if existing is not None else None
+        if existing_copy is None:
+            if self.has_logz and abs(self.logz_temperature - 1.0) > 1e-4:
+                return (
+                    False,
+                    f"no manifest entry for {path.name} to verify logz_temperature={self.logz_temperature}",
+                )
+            return True, None
+        if bool(existing_copy.get("truncated", False)):
+            return False, "was truncated by an earlier --max-tokens cap"
+        ex_quant = existing_copy.get("quantization")
+        if ex_quant is not None and str(ex_quant) != self.quantization:
+            return False, f"quantization mismatch ({ex_quant!r} != {self.quantization!r})"
+        if self.has_logz:
+            ex_t = existing_copy.get("logz_temperature")
+            if ex_t is None:
+                if abs(self.logz_temperature - 1.0) > 1e-4:
+                    return False, f"missing logz_temperature in manifest (expected {self.logz_temperature})"
+            else:
+                try:
+                    ex_tf = float(ex_t)
+                except (TypeError, ValueError):
+                    return False, f"invalid manifest logz_temperature={ex_t!r}"
+                if abs(ex_tf - self.logz_temperature) > 1e-4:
+                    return False, f"logz_temperature mismatch ({ex_tf} != {self.logz_temperature})"
+        ex_sha = existing_copy.get("sha256")
+        if ex_sha:
+            actual_sha = _sha256_file(path)
+            if actual_sha != str(ex_sha):
+                return False, f"sha256 mismatch (corrupted on disk)"
+        if int(existing_copy.get("num_tokens", hdr.num_tokens)) != int(hdr.num_tokens):
+            return False, f"num_tokens mismatch ({existing_copy.get('num_tokens')} != {hdr.num_tokens})"
+        return True, None
+
     def ensure_resumed_shard(self, path: Path, hdr: Any) -> None:
         fname = path.name
         with self._lock:
             existing = self._shards.get(fname)
-            if (
-                existing is not None
-                and existing.get("sha256")
-                and int(existing.get("num_tokens", -1)) == int(hdr.num_tokens)
-                and str(existing.get("teacher", "")) == str(hdr.teacher)
-            ):
-                return
+            if existing is not None:
+                ex_t = existing.get("logz_temperature")
+                temp_ok = (not self.has_logz) or (
+                    ex_t is not None and abs(float(ex_t) - self.logz_temperature) <= 1e-4
+                )
+                quant_ok = str(existing.get("quantization", "")) == self.quantization
+                if (
+                    existing.get("sha256")
+                    and int(existing.get("num_tokens", -1)) == int(hdr.num_tokens)
+                    and str(existing.get("teacher", "")) == str(hdr.teacher)
+                    and quant_ok
+                    and temp_ok
+                ):
+                    return
         self.record_shard(path, hdr)
 
     def _flush_unlocked(self) -> None:
@@ -1860,6 +1998,7 @@ class _LogitManifestTracker:
             "gold_included": self.gold_included,
             "has_logz": self.has_logz,
             "logz_temperature": self.logz_temperature,
+            "val_reserve_tokens": self.val_reserve_tokens,
             "shard_format_version": versions[-1] if versions else (2 if (self.gold_included or self.has_logz) else 1),
             "num_shards": len(ordered),
             "total_seqs": sum(int(e.get("num_seqs", 0)) for e in ordered),
@@ -1995,6 +2134,7 @@ class _InputShardPrefetcher:
         resume: bool,
         expected_hdr_check: Callable[[Any], bool],
         is_truncated_check: Optional[Callable[[Path], bool]] = None,
+        resume_verify_check: Optional[Callable[[Path, Any], tuple[bool, Optional[str]]]] = None,
         prefetch_shards: int = 2,
         input_root: Optional[Path] = None,
         skip_val_reserve_tokens: int = 0,
@@ -2005,6 +2145,7 @@ class _InputShardPrefetcher:
         self.resume = bool(resume)
         self.expected_hdr_check = expected_hdr_check
         self.is_truncated_check = is_truncated_check
+        self.resume_verify_check = resume_verify_check
         self.prefetch_shards = max(0, int(prefetch_shards))
         self.input_root = Path(input_root).resolve() if input_root is not None else None
         self.skip_val_reserve_tokens = max(0, int(skip_val_reserve_tokens))
@@ -2024,12 +2165,21 @@ class _InputShardPrefetcher:
             else:
                 try:
                     hdr = read_logit_shard_header(out_path)
-                    if self.expected_hdr_check(hdr):
+                    if not self.expected_hdr_check(hdr):
+                        resume_note = (
+                            f"[extract-resume] mismatch on {out_path.name} "
+                            f"(teacher={hdr.teacher!r}); regenerating"
+                        )
+                    elif self.resume_verify_check is not None:
+                        ok_meta, reason = self.resume_verify_check(out_path, hdr)
+                        if ok_meta:
+                            return shard_idx, in_path, out_path, None, hdr, None
+                        resume_note = (
+                            f"[extract-resume] invalid existing shard {out_path.name} "
+                            f"({reason}); regenerating"
+                        )
+                    else:
                         return shard_idx, in_path, out_path, None, hdr, None
-                    resume_note = (
-                        f"[extract-resume] mismatch on {out_path.name} "
-                        f"(teacher={hdr.teacher!r}); regenerating"
-                    )
                 except Exception as err:
                     resume_note = f"[extract-resume] corrupt existing shard {out_path.name} ({err}); regenerating"
 
@@ -2186,6 +2336,7 @@ def extract_shards(
         gold_included=eff_gold,
         has_logz=eff_logz,
         logz_temperature=logz_temperature,
+        val_reserve_tokens=skip_val_reserve_tokens,
     )
 
     writer_ref: list[Optional[AsyncLogitShardWriter]] = [None]
@@ -2259,6 +2410,7 @@ def extract_shards(
             resume=resume,
             expected_hdr_check=_matches_expected,
             is_truncated_check=manifest.is_truncated,
+            resume_verify_check=manifest.verify_resumed_shard,
             prefetch_shards=prefetch_shards,
             input_root=eff_input_root,
             skip_val_reserve_tokens=skip_val_reserve_tokens,

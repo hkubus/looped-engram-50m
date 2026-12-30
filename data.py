@@ -151,6 +151,25 @@ def discover_shards(
 
         # Schema A: {"sources": [{"name": ..., "weight": ..., "shards": [...]}], "val_shards": [...]}
         if "sources" in data and isinstance(data["sources"], list):
+            raw_val_list = data.get("val_shards", data.get("val", []))
+            explicit_val_declared = isinstance(raw_val_list, list) and len(raw_val_list) > 0
+            val_seen: set[Path] = set()
+            if isinstance(raw_val_list, list):
+                for item in raw_val_list:
+                    fp = _extract_shard_field(item) if isinstance(item, dict) else str(item)
+                    if not fp:
+                        continue
+                    resolved = _resolve_shard_path(base_dir, fp)
+                    if resolved.exists() and _is_valid_bin_shard(resolved) and resolved not in seen_paths:
+                        seen_paths.add(resolved)
+                        val_seen.add(resolved)
+                        val_paths.append(resolved)
+            if explicit_val_declared and not val_paths:
+                warnings.warn(
+                    f"Manifest {manifest_file} declared explicit val shards, but none exist on disk.",
+                    RuntimeWarning,
+                    stacklevel=2,
+                )
             for entry in data["sources"]:
                 if not isinstance(entry, dict):
                     raise ValueError(f"Schema A source entry must be an object, got {type(entry).__name__}")
@@ -164,6 +183,13 @@ def discover_shards(
                     if not fp:
                         continue
                     resolved = _resolve_shard_path(base_dir, fp)
+                    if resolved in val_seen:
+                        warnings.warn(
+                            f"Manifest {manifest_file} lists {resolved.name} in both train and val; keeping in val only.",
+                            RuntimeWarning,
+                            stacklevel=2,
+                        )
+                        continue
                     if resolved.exists() and _is_valid_bin_shard(resolved):
                         if resolved not in seen_paths:
                             seen_paths.add(resolved)
@@ -172,33 +198,24 @@ def discover_shards(
                         uncompressed_missing_zst.append(_raw_manifest_path(base_dir, fp))
                 if paths:
                     sources.append(ShardSource(name=name, weight=weight, paths=paths))
-            for item in data.get("val_shards", data.get("val", [])):
-                fp = _extract_shard_field(item) if isinstance(item, dict) else str(item)
-                if not fp:
-                    continue
-                resolved = _resolve_shard_path(base_dir, fp)
-                if resolved.exists() and _is_valid_bin_shard(resolved) and resolved not in seen_paths:
-                    seen_paths.add(resolved)
-                    val_paths.append(resolved)
 
         # Schema B: {"shards": [{"path"|"name": ..., "source"|"dataset": ..., "split": "train"|"val", "weight": ...}]}
         elif "shards" in data and isinstance(data["shards"], list):
             by_source: dict[str, list[Path]] = {}
             explicit_weights: dict[str, float] = {}
             tokens_by_source: dict[str, int] = {}
+            val_seen_b: set[Path] = set()
+            explicit_val_declared_b = False
+            # Pass 1: reserve validation shards first so duplicates never leak into train.
             for item in data["shards"]:
                 if isinstance(item, str):
                     resolved = _resolve_shard_path(base_dir, item)
-                    if resolved.exists() and _is_valid_bin_shard(resolved):
-                        if resolved in seen_paths:
-                            continue
-                        seen_paths.add(resolved)
-                        if _is_val_stem(resolved.stem):
+                    if _is_val_stem(resolved.stem):
+                        explicit_val_declared_b = True
+                        if resolved.exists() and _is_valid_bin_shard(resolved) and resolved not in seen_paths:
+                            seen_paths.add(resolved)
+                            val_seen_b.add(resolved)
                             val_paths.append(resolved)
-                        else:
-                            by_source.setdefault("default", []).append(resolved)
-                    elif item.lower().endswith(".zst") and _raw_manifest_path(base_dir, item).exists():
-                        uncompressed_missing_zst.append(_raw_manifest_path(base_dir, item))
                     continue
                 if not isinstance(item, dict):
                     raise ValueError(f"Schema B shard entry must be str or object, got {type(item).__name__}")
@@ -206,6 +223,58 @@ def discover_shards(
                 if not fp:
                     continue
                 resolved = _resolve_shard_path(base_dir, fp)
+                raw_split = item.get("split")
+                split = str(raw_split).strip().lower() if raw_split is not None else ""
+                is_val_entry = (
+                    split in ("val", "valid", "validation", "dev")
+                    or bool(item.get("is_val", False))
+                    or (split == "" and _is_val_stem(resolved.stem))
+                )
+                if is_val_entry:
+                    explicit_val_declared_b = True
+                    if resolved.exists() and _is_valid_bin_shard(resolved) and resolved not in seen_paths:
+                        seen_paths.add(resolved)
+                        val_seen_b.add(resolved)
+                        val_paths.append(resolved)
+            if explicit_val_declared_b and not val_paths:
+                warnings.warn(
+                    f"Manifest {manifest_file} declared validation shards, but none exist on disk.",
+                    RuntimeWarning,
+                    stacklevel=2,
+                )
+            # Pass 2: collect training shards, excluding any shard already reserved for val.
+            for item in data["shards"]:
+                if isinstance(item, str):
+                    resolved = _resolve_shard_path(base_dir, item)
+                    if resolved in val_seen_b:
+                        continue
+                    if resolved.exists() and _is_valid_bin_shard(resolved):
+                        if resolved in seen_paths:
+                            continue
+                        seen_paths.add(resolved)
+                        by_source.setdefault("default", []).append(resolved)
+                    elif item.lower().endswith(".zst") and _raw_manifest_path(base_dir, item).exists():
+                        uncompressed_missing_zst.append(_raw_manifest_path(base_dir, item))
+                    continue
+                fp = _extract_shard_field(item)
+                if not fp:
+                    continue
+                resolved = _resolve_shard_path(base_dir, fp)
+                raw_split = item.get("split")
+                split = str(raw_split).strip().lower() if raw_split is not None else ""
+                if (
+                    split in ("val", "valid", "validation", "dev")
+                    or bool(item.get("is_val", False))
+                    or (split == "" and _is_val_stem(resolved.stem))
+                ):
+                    continue
+                if resolved in val_seen_b:
+                    warnings.warn(
+                        f"Manifest {manifest_file} lists {resolved.name} in both train and val; keeping in val only.",
+                        RuntimeWarning,
+                        stacklevel=2,
+                    )
+                    continue
                 if not resolved.exists():
                     if fp.lower().endswith(".zst") and _raw_manifest_path(base_dir, fp).exists():
                         uncompressed_missing_zst.append(_raw_manifest_path(base_dir, fp))
@@ -214,16 +283,12 @@ def discover_shards(
                 if resolved in seen_paths:
                     continue
                 seen_paths.add(resolved)
-                split = str(item.get("split", "train")).lower()
-                if split == "val" or split == "validation":
-                    val_paths.append(resolved)
-                else:
-                    src = _extract_source_name(item)
-                    by_source.setdefault(src, []).append(resolved)
-                    if "weight" in item and item["weight"] is not None:
-                        explicit_weights[src] = float(item["weight"])
-                    if "tokens" in item and item["tokens"] is not None:
-                        tokens_by_source[src] = tokens_by_source.get(src, 0) + int(item["tokens"])
+                src = _extract_source_name(item)
+                by_source.setdefault(src, []).append(resolved)
+                if "weight" in item and item["weight"] is not None:
+                    explicit_weights[src] = float(item["weight"])
+                if "tokens" in item and item["tokens"] is not None:
+                    tokens_by_source[src] = tokens_by_source.get(src, 0) + int(item["tokens"])
             for src, paths in by_source.items():
                 if src in explicit_weights:
                     w = explicit_weights[src]
@@ -237,12 +302,38 @@ def discover_shards(
         elif "train" in data:
             if not isinstance(data["train"], list):
                 raise ValueError(f"Schema C 'train' must be a list, got {type(data['train']).__name__}")
+            raw_val_c = data.get("val", [])
+            explicit_val_declared_c = isinstance(raw_val_c, list) and len(raw_val_c) > 0
+            val_seen_c: set[Path] = set()
+            if isinstance(raw_val_c, list):
+                for x in raw_val_c:
+                    fp = _extract_shard_field(x) if isinstance(x, dict) else str(x)
+                    if not fp:
+                        continue
+                    resolved = _resolve_shard_path(base_dir, fp)
+                    if resolved.exists() and _is_valid_bin_shard(resolved) and resolved not in seen_paths:
+                        seen_paths.add(resolved)
+                        val_seen_c.add(resolved)
+                        val_paths.append(resolved)
+            if explicit_val_declared_c and not val_paths:
+                warnings.warn(
+                    f"Manifest {manifest_file} declared explicit val shards, but none exist on disk.",
+                    RuntimeWarning,
+                    stacklevel=2,
+                )
             train_paths: list[Path] = []
             for x in data["train"]:
                 fp = _extract_shard_field(x) if isinstance(x, dict) else str(x)
                 if not fp:
                     continue
                 resolved = _resolve_shard_path(base_dir, fp)
+                if resolved in val_seen_c:
+                    warnings.warn(
+                        f"Manifest {manifest_file} lists {resolved.name} in both train and val; keeping in val only.",
+                        RuntimeWarning,
+                        stacklevel=2,
+                    )
+                    continue
                 if resolved.exists() and _is_valid_bin_shard(resolved):
                     if resolved not in seen_paths:
                         seen_paths.add(resolved)
@@ -251,14 +342,6 @@ def discover_shards(
                     uncompressed_missing_zst.append(_raw_manifest_path(base_dir, fp))
             if train_paths:
                 sources.append(ShardSource(name="default", weight=1.0, paths=train_paths))
-            for x in data.get("val", []):
-                fp = _extract_shard_field(x) if isinstance(x, dict) else str(x)
-                if not fp:
-                    continue
-                resolved = _resolve_shard_path(base_dir, fp)
-                if resolved.exists() and _is_valid_bin_shard(resolved) and resolved not in seen_paths:
-                    seen_paths.add(resolved)
-                    val_paths.append(resolved)
     else:
         if p.is_file() and p.name.lower().endswith(".zst"):
             raise ValueError(
@@ -450,6 +533,7 @@ class BinShardStream:
                         vy = vy.pin_memory()
                     self.val_data.append((vx, vy))
 
+        self.val_reserve_from_first = int(val_reserve_from_first)
         self._cursors: list[_SourceCursor] = []
         for idx, src in enumerate(self.sources):
             min_off = val_reserve_from_first if idx == 0 else 0
@@ -728,7 +812,7 @@ class CUDAStreamPrefetcher:
             return tuple(
                 None
                 if t is None
-                else (t.to(self.device, non_blocking=True) if t.device != self.device else t)
+                else (t.to(self.device, non_blocking=False) if t.device != self.device else t)
                 for t in cpu_batch
             )
 

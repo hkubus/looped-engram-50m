@@ -45,6 +45,7 @@ from logit_shards import (
     MAX_INTERLEAVE_SHARDS,
     InterleavedLogitShardStream,
     OfflineLogitShardDataset,
+    _probe_manifest_val_reserve_tokens,
     discover_logit_shards,
     read_logit_shard_header,
 )
@@ -54,9 +55,12 @@ from optim import build_optimizer, load_optimizer_state_compat
 from tokenizer_utils import load_qwen_tokenizer
 from train_sft import PackedSFTStream
 from train import (
+    _ASYNC_BACKUP,
+    _ASYNC_CKPT_WRITER,
     EmaShadow,
     FineWebEduStream,
     SyntheticTokenStream,
+    _save_checkpoint_dispatch,
     backup_checkpoint,
     evaluate_val,
     find_resume_checkpoint,
@@ -1400,14 +1404,20 @@ def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
         "--fp8-ce",
         action="store_true",
         default=False,
-        help="Enable FP8 tensor-core Triton CE path (e4m3 fwd, e5m2 bwd). "
-        "WARNING: e5m2 backward grad quantization caused val_loss/gn sawtooth "
+        help="Enable FP8 tensor-core Triton CE path (row-scaled e4m3 tiles). "
+        "WARNING: FP8 e4m3 backward grad quantization caused val_loss/gn sawtooth "
         "instability on RTX 5090 (#347). Default is OFF.",
     )
     p.add_argument(
         "--no-fp8-ce",
         action="store_true",
         help="Force-disable FP8 CE path even if the loaded checkpoint config has fp8_ce=True.",
+    )
+    p.add_argument(
+        "--sync-checkpoints",
+        action="store_true",
+        default=False,
+        help="Write periodic checkpoints inline on the training thread instead of using the background writer.",
     )
     p.add_argument(
         "--no-fused-ops",
@@ -1630,7 +1640,7 @@ def _resolve_fp8_ce(cfg: Any, args: Any) -> None:
     """Resolve the fp8_ce flag for KD/SFT/GRPO training scripts.
 
     Unlike train.py (which defaults to inheriting fp8_ce from checkpoint metadata),
-    KD/SFT/GRPO default to fp8_ce=False because the e5m2 backward grad quantization
+    KD/SFT/GRPO default to fp8_ce=False because FP8 e4m3 backward grad quantization
     caused val_loss/gn sawtooth instability on RTX 5090 (#347). The flag must be
     explicitly opted into via --fp8-ce. --no-fp8-ce force-disables it even when
     the loaded checkpoint config has fp8_ce=True.
@@ -1640,10 +1650,9 @@ def _resolve_fp8_ce(cfg: Any, args: Any) -> None:
     elif getattr(args, "fp8_ce", False):
         cfg.fp8_ce = True
         print(
-            "[fp8-ce] WARNING: e5m2 backward grad quantization is active. "
-            "This was the root cause of val_loss/gn sawtooth instability "
-            "on RTX 5090 (#347). Use --no-fp8-ce if you see oscillating "
-            "grad norms or val_loss.",
+            "[fp8-ce] WARNING: FP8 e4m3 backward grad quantization is active. "
+            "This can cause val_loss/gn sawtooth instability on some runs. "
+            "Use --no-fp8-ce if you see oscillating grad norms or val_loss.",
             flush=True,
         )
     else:
@@ -1652,7 +1661,7 @@ def _resolve_fp8_ce(cfg: Any, args: Any) -> None:
         if bool(getattr(cfg, "fp8_ce", False)):
             print(
                 "[fp8-ce] checkpoint config had fp8_ce=True; forcing fp8_ce=False "
-                "for KD/SFT/GRPO (e5m2 backward bug #347). Pass --fp8-ce to opt in.",
+                "for KD/SFT/GRPO (FP8 e4m3 backward sawtooth #347). Pass --fp8-ce to opt in.",
                 flush=True,
             )
         cfg.fp8_ce = False
@@ -1947,8 +1956,9 @@ def train_kd(
                         if src_slot < cap_t:
                             for dst_slot in range(prev_max_trained, cap_t):
                                 loop_gate_temp[dst_slot].copy_(loop_gate_temp[src_slot])
-            cfg.max_trained_loops = loop_max
-            student.cfg.max_trained_loops = loop_max
+            eff_max_trained = min(loop_max, int(cfg.max_loops))
+            cfg.max_trained_loops = eff_max_trained
+            student.cfg.max_trained_loops = eff_max_trained
 
     student.set_grad_checkpointing(ckpt_mode)
     student.set_sdpa_backend(args.sdpa_backend)
@@ -2179,6 +2189,7 @@ def train_kd(
             prefetch_batches=args.prefetch_batches,
             pin_memory=use_cuda,
             expected_vocab_size=cfg.vocab_size,
+            min_pin_ring_slots=args.grad_accum,
         )
         if stream_cls is InterleavedLogitShardStream:
             offline_kwargs["interleave_shards"] = interleave_k
@@ -2262,7 +2273,22 @@ def train_kd(
                 pin_memory=use_cuda,
             )
             val_batches = val_probe.val_data
+            val_reserved = int(getattr(val_probe, "val_reserve_from_first", 0))
             val_probe.close()
+            if val_reserved > 0:
+                extracted_skip = _probe_manifest_val_reserve_tokens(teacher_logits_dir)
+                if extracted_skip is not None and val_reserved > extracted_skip:
+                    per_val_batch_toks = max(1, int(args.batch_size) * (int(args.seq_len) + 1))
+                    max_safe_batches = extracted_skip // per_val_batch_toks
+                    warnings.warn(
+                        f"Offline KD val probe reserved {val_reserved:,} tokens from shard 0, "
+                        f"exceeding extracted manifest val_reserve_tokens={extracted_skip:,}. "
+                        f"Trimming val_batches from {len(val_batches)} to {max_safe_batches} "
+                        f"to prevent train/val overlap.",
+                        RuntimeWarning,
+                        stacklevel=2,
+                    )
+                    val_batches = val_batches[:max_safe_batches]
     elif sft_data_path:
         if tokenizer is None:
             tokenizer = load_qwen_tokenizer(cfg.tokenizer_name)
@@ -2459,12 +2485,20 @@ def train_kd(
     student.train()
     t_log = time.perf_counter()
     tokens_since_log = 0
+    real_tokens_seen = 0
     accum_loss = torch.zeros((), dtype=torch.float32, device=device)
     accum_kl = torch.zeros((), dtype=torch.float32, device=device)
     accum_ce = torch.zeros((), dtype=torch.float32, device=device)
     accum_z = torch.zeros((), dtype=torch.float32, device=device)
     inv_grad_accum = 1.0 / float(args.grad_accum)
     skipped_steps = 0
+    sync_ckpt = bool(getattr(args, "sync_checkpoints", False))
+    _step_takes_found_inf = "found_inf" in inspect.signature(optimizer.step).parameters
+    has_token_masking = (
+        (offline_logits_mode and bool(getattr(offline_stream, "explicit_targets", False)))
+        or bool(sft_data_path)
+        or on_policy_gkd
+    )
 
     try:
         for step in range(start_step + 1, total_steps + 1):
@@ -2488,42 +2522,76 @@ def train_kd(
 
             step_alpha = _compute_step_alpha(args.alpha, alpha_end, step, total_steps)
             step_tokens = 0
-            use_token_weighted_accum = (
-                (not on_policy_gkd)
-                and (args.grad_accum > 1)
-                and (
-                    (not offline_logits_mode)
-                    or bool(getattr(offline_stream, "explicit_targets", False))
-                )
+            step_real_tokens_t = (
+                torch.zeros((), dtype=torch.int64, device=device) if has_token_masking else None
             )
+            use_token_weighted_accum = (args.grad_accum > 1) and has_token_masking
             prefetched_mbs: Optional[list[Any]] = None
             micro_ce_weights: Optional[list[torch.Tensor]] = None
             micro_kl_weights: Optional[list[torch.Tensor]] = None
             if use_token_weighted_accum:
-                prefetched_mbs = [prefetcher.next_batch() for _ in range(args.grad_accum)]
                 ce_counts: list[torch.Tensor] = []
                 kl_counts: list[torch.Tensor] = []
-                for mb_item in prefetched_mbs:
-                    if offline_logits_mode:
-                        y_mb = mb_item[1]
-                        km_mb = mb_item[4]
-                        ce_valid_mb = y_mb != -100
-                        n_ce_mb = ce_valid_mb.sum().to(torch.float32)
-                        n_kl_mb = (
-                            (ce_valid_mb & km_mb).sum().to(torch.float32)
-                            if km_mb is not None
-                            else n_ce_mb
+                if on_policy_gkd:
+                    assert isinstance(train_stream, GKDPromptStream)
+                    prefetched_mbs = []
+                    for _ in range(args.grad_accum):
+                        prompt_batch = train_stream.next_prompt_batch(args.batch_size)
+                        use_on_pol_mb = (gkd_on_policy_frac >= 1.0) or (
+                            gkd_on_policy_frac > 0.0 and random.random() < gkd_on_policy_frac
                         )
-                    else:
-                        y_mb = mb_item[1]
-                        n_ce_mb = (y_mb != -100).sum().to(torch.float32)
-                        n_kl_mb = n_ce_mb
-                    ce_counts.append(n_ce_mb)
-                    kl_counts.append(n_kl_mb)
+                        rollout_loops = (
+                            gkd_student_loops if gkd_student_loops > 0 else step_num_loops
+                        )
+                        x_g, y_g, km_g = generate_on_policy_gkd_batch(
+                            raw_student,
+                            prompt_batch,
+                            seq_len=args.seq_len,
+                            max_new_tokens=gkd_max_new_tokens,
+                            temperature=gkd_temperature,
+                            top_p=gkd_top_p,
+                            num_loops=rollout_loops,
+                            device=device,
+                            pad_token_id=gkd_pad_id,
+                            eos_token_ids=gkd_eos_ids,
+                            autocast_ctx=autocast_ctx,
+                            on_policy=use_on_pol_mb,
+                        )
+                        prefetched_mbs.append((x_g, y_g, km_g))
+                        n_kl_mb = km_g.sum().to(torch.float32)
+                        n_ce_mb = (y_g != -100).sum().to(torch.float32)
+                        ce_counts.append(n_ce_mb)
+                        kl_counts.append(n_kl_mb)
+                else:
+                    assert prefetcher is not None
+                    prefetched_mbs = [prefetcher.next_batch() for _ in range(args.grad_accum)]
+                    for mb_item in prefetched_mbs:
+                        if offline_logits_mode:
+                            y_mb = mb_item[1]
+                            km_mb = mb_item[4]
+                            ce_valid_mb = y_mb != -100
+                            n_ce_mb = ce_valid_mb.sum().to(torch.float32)
+                            n_kl_mb = (
+                                (ce_valid_mb & km_mb).sum().to(torch.float32)
+                                if km_mb is not None
+                                else n_ce_mb
+                            )
+                        else:
+                            y_mb = mb_item[1]
+                            n_ce_mb = (y_mb != -100).sum().to(torch.float32)
+                            n_kl_mb = n_ce_mb
+                        ce_counts.append(n_ce_mb)
+                        kl_counts.append(n_kl_mb)
                 step_ce_total = torch.stack(ce_counts).sum().clamp(min=1.0)
                 step_kl_total = torch.stack(kl_counts).sum().clamp(min=1.0)
                 micro_ce_weights = [c / step_ce_total for c in ce_counts]
                 micro_kl_weights = [c / step_kl_total for c in kl_counts]
+                if step_real_tokens_t is not None:
+                    step_real_tokens_t = (
+                        torch.stack(kl_counts).sum().to(torch.int64)
+                        if on_policy_gkd
+                        else torch.stack(ce_counts).sum().to(torch.int64)
+                    )
 
             for mb_idx in range(args.grad_accum):
                 kl_mask: Optional[torch.Tensor] = None
@@ -2547,29 +2615,36 @@ def train_kd(
                             teacher_logZ = raw_logz
                     else:
                         x, y, topk_idx, topk_logits, kl_mask = batch_items
+                    if step_real_tokens_t is not None and prefetched_mbs is None:
+                        step_real_tokens_t = step_real_tokens_t + (y != -100).sum().to(torch.int64)
                 elif on_policy_gkd:
-                    assert isinstance(train_stream, GKDPromptStream)
-                    prompt_batch = train_stream.next_prompt_batch(args.batch_size)
-                    use_on_pol_mb = (gkd_on_policy_frac >= 1.0) or (
-                        gkd_on_policy_frac > 0.0 and random.random() < gkd_on_policy_frac
-                    )
-                    rollout_loops = (
-                        gkd_student_loops if gkd_student_loops > 0 else step_num_loops
-                    )
-                    x, y, kl_mask = generate_on_policy_gkd_batch(
-                        raw_student,
-                        prompt_batch,
-                        seq_len=args.seq_len,
-                        max_new_tokens=gkd_max_new_tokens,
-                        temperature=gkd_temperature,
-                        top_p=gkd_top_p,
-                        num_loops=rollout_loops,
-                        device=device,
-                        pad_token_id=gkd_pad_id,
-                        eos_token_ids=gkd_eos_ids,
-                        autocast_ctx=autocast_ctx,
-                        on_policy=use_on_pol_mb,
-                    )
+                    if prefetched_mbs is not None:
+                        x, y, kl_mask = prefetched_mbs[mb_idx]
+                    else:
+                        assert isinstance(train_stream, GKDPromptStream)
+                        prompt_batch = train_stream.next_prompt_batch(args.batch_size)
+                        use_on_pol_mb = (gkd_on_policy_frac >= 1.0) or (
+                            gkd_on_policy_frac > 0.0 and random.random() < gkd_on_policy_frac
+                        )
+                        rollout_loops = (
+                            gkd_student_loops if gkd_student_loops > 0 else step_num_loops
+                        )
+                        x, y, kl_mask = generate_on_policy_gkd_batch(
+                            raw_student,
+                            prompt_batch,
+                            seq_len=args.seq_len,
+                            max_new_tokens=gkd_max_new_tokens,
+                            temperature=gkd_temperature,
+                            top_p=gkd_top_p,
+                            num_loops=rollout_loops,
+                            device=device,
+                            pad_token_id=gkd_pad_id,
+                            eos_token_ids=gkd_eos_ids,
+                            autocast_ctx=autocast_ctx,
+                            on_policy=use_on_pol_mb,
+                        )
+                        if step_real_tokens_t is not None:
+                            step_real_tokens_t = step_real_tokens_t + kl_mask.sum().to(torch.int64)
                     step_tokens += int(kl_mask.sum().item())
                     if vllm_teacher is not None:
                         topk_idx, topk_logits = vllm_teacher.extract_topk(
@@ -2602,6 +2677,8 @@ def train_kd(
                         if prefetched_mbs is not None
                         else prefetcher.next_batch()
                     )
+                    if step_real_tokens_t is not None and prefetched_mbs is None:
+                        step_real_tokens_t = step_real_tokens_t + (y != -100).sum().to(torch.int64)
                     if vllm_teacher is not None:
                         topk_idx, topk_logits = vllm_teacher.extract_topk(
                             x, top_k=args.top_k, targets=y
@@ -2904,6 +2981,7 @@ def train_kd(
                     )
 
             step_skipped = False
+            step_nonfinite: Optional[torch.Tensor] = None
             is_log_step = (
                 (args.log_every > 0 and step % args.log_every == 0)
                 or step == start_step + 1
@@ -2912,16 +2990,16 @@ def train_kd(
             cached_log_vals: Optional[tuple[float, float, float, float]] = None
             scaler_scale_decreased = False
             if scaler.is_enabled():
-                # Gate P1-4: detect GradScaler-skipped steps via the scale
-                # decrease across scaler.update() (read only when EMA is enabled;
-                # zero overhead otherwise).
-                scale_before = float(scaler.get_scale()) if ema is not None else None
+                scale_before = float(scaler.get_scale())
                 scaler.step(optimizer)
                 scaler.update()
-                if ema is not None:
-                    scaler_scale_decreased = float(scaler.get_scale()) < scale_before
+                scaler_scale_decreased = float(scaler.get_scale()) < scale_before
+                if scaler_scale_decreased:
+                    skipped_steps += 1
+                    step_skipped = True
             else:
                 if grad_norm_t is not None:
+                    step_nonfinite = ~torch.isfinite(grad_norm_t.detach().float())
                     if is_log_step:
                         # Fuse grad_norm finiteness check and loss readout into a single D2H sync.
                         l_v, kl_v, ce_v, z_v, gn_v = torch.stack(
@@ -2929,38 +3007,65 @@ def train_kd(
                         ).tolist()
                         cached_log_vals = (float(l_v), float(kl_v), float(ce_v), float(z_v))
                         is_finite_grad = math.isfinite(float(gn_v))
+                        if not is_finite_grad:
+                            skipped_steps += 1
+                            step_skipped = True
+                            optimizer.zero_grad(set_to_none=True)
+                            print(
+                                f"[kd] warning: non-finite grad_norm at step {step}; "
+                                f"skipping optimizer step (skipped_steps={skipped_steps})",
+                                flush=True,
+                            )
+                        else:
+                            if _step_takes_found_inf:
+                                optimizer.step(found_inf=step_nonfinite)
+                            else:
+                                optimizer.step()
+                    elif _step_takes_found_inf:
+                        # Zero non-finite grads device-side and hand step_nonfinite to
+                        # MuonAdamW.step(found_inf=...) for an exact zero-sync no-op.
+                        for p in student.parameters():
+                            if p.grad is not None:
+                                if p.grad.is_sparse:
+                                    p.grad = p.grad.coalesce()
+                                    p.grad.values().masked_fill_(step_nonfinite, 0.0)
+                                else:
+                                    p.grad.masked_fill_(step_nonfinite, 0.0)
+                        optimizer.step(found_inf=step_nonfinite)
                     else:
-                        is_finite_grad = bool(torch.isfinite(grad_norm_t).item())
-                    if not is_finite_grad:
-                        skipped_steps += 1
-                        step_skipped = True
-                        optimizer.zero_grad(set_to_none=True)
-                        print(
-                            f"[kd] warning: non-finite grad_norm at step {step}; "
-                            f"skipping optimizer step (skipped_steps={skipped_steps})",
-                            flush=True,
-                        )
-                    else:
-                        optimizer.step()
+                        if bool(step_nonfinite.item()):
+                            skipped_steps += 1
+                            step_skipped = True
+                            optimizer.zero_grad(set_to_none=True)
+                        else:
+                            optimizer.step()
                 else:
                     optimizer.step()
 
             # Quad-RBF guardrail: project the raw quad_c_det parameter back into
             # the gradient-live open interval after every non-skipped optimizer
-            # step (matches train.py; a skipped non-finite step must not move the
-            # raw value). Device-side, no host sync.
+            # step (device-side, no host sync). Pass step_nonfinite so device-side
+            # skipped steps leave raw quad_c_det untouched.
             if not step_skipped and getattr(raw_student, "quad_c_det", None) is not None:
-                raw_student.project_quad_c_det_()
+                if step_nonfinite is not None:
+                    raw_student.project_quad_c_det_(skip=step_nonfinite)
+                else:
+                    raw_student.project_quad_c_det_()
 
             # FP32 EMA shadow update, AFTER the quad_c_det projection so the
-            # shadow averages the projected values (gate P1-4). Runs only when
-            # the optimizer step actually applied: host-checked skips
-            # (step_skipped) and GradScaler skips (scale decrease across
-            # scaler.update()). No-op when --ema-decay 0.0.
+            # shadow averages the projected values.
             if ema is not None and not step_skipped and not scaler_scale_decreased:
+                ema._step_nonfinite = step_nonfinite
                 ema.update(raw_student)
+                ema._step_nonfinite = None
 
-            step_tok_inc = step_tokens if on_policy_gkd else tokens_per_step
+            step_real_inc = (
+                int(step_real_tokens_t.item())
+                if (has_token_masking and step_real_tokens_t is not None)
+                else tokens_per_step
+            )
+            real_tokens_seen += step_real_inc
+            step_tok_inc = step_tokens if on_policy_gkd else (step_real_inc if has_token_masking else tokens_per_step)
             tokens_seen += step_tok_inc
             tokens_since_log += step_tok_inc
 
@@ -2988,6 +3093,8 @@ def train_kd(
                     "tok_s": round(tok_s, 1),
                     "skipped_steps": skipped_steps,
                 }
+                if has_token_masking:
+                    rec["real_tokens_seen"] = real_tokens_seen
                 if step_skipped:
                     rec["step_skipped"] = True
                 print(
@@ -3001,6 +3108,7 @@ def train_kd(
                 t_log = time.perf_counter()
                 tokens_since_log = 0
 
+            best_improved = False
             if (args.eval_every > 0 and step % args.eval_every == 0) or step == total_steps:
                 if val_batches:
                     val_loss, val_ppl = evaluate_val(student, val_batches, device, autocast_ctx)
@@ -3022,8 +3130,6 @@ def train_kd(
                             + "\n"
                         )
                     if ema is not None and bool(getattr(args, "ema_eval", False)):
-                        # Optional EMA-weight eval (--ema-eval): swap the fp32 shadow
-                        # in, evaluate, restore raw weights. No effect when ema is None.
                         with ema.applied(raw_student):
                             ema_val_loss, ema_val_ppl = evaluate_val(
                                 student, val_batches, device, autocast_ctx
@@ -3047,29 +3153,24 @@ def train_kd(
                             )
                     if math.isfinite(val_ppl) and val_ppl < best_val_ppl:
                         best_val_ppl = val_ppl
-                        save_checkpoint(
-                            out_dir / "ckpt_best.pt",
-                            student,
-                            optimizer,
-                            cfg,
-                            step,
-                            tokens_seen,
-                            val_ppl,
-                            param_counts,
-                            best_val_ppl=best_val_ppl,
-                            data_state=_get_data_state(),
-                            scaler=scaler,
-                            backup_dir=args.backup_dir,
-                            backup_url=args.backup_url,
-                            extra_meta=_kd_ckpt_extra_meta(),
-                        )
+                        best_improved = True
                 else:
                     print(f"[kd-eval] warning: skipping eval at step {step} (val_batches is empty)", flush=True)
 
-            if args.save_every > 0 and step % args.save_every == 0:
+            should_save_step = args.save_every > 0 and step % args.save_every == 0
+            if should_save_step:
                 step_ckpt = out_dir / f"ckpt_step_{step}.pt"
                 latest_ckpt = out_dir / "ckpt_latest.pt"
-                save_checkpoint(
+                hardlinks = [latest_ckpt]
+                if best_improved:
+                    hardlinks.append(out_dir / "ckpt_best.pt")
+                in_wsd_decay = (
+                    args.lr_schedule == "wsd"
+                    and decay_steps > 0
+                    and step >= decay_start
+                )
+                do_rotate = not (getattr(args, "keep_decay_ckpts", False) and in_wsd_decay)
+                _save_checkpoint_dispatch(
                     step_ckpt,
                     student,
                     optimizer,
@@ -3082,22 +3183,35 @@ def train_kd(
                     data_state=_get_data_state(),
                     scaler=scaler,
                     extra_meta=_kd_ckpt_extra_meta(),
+                    hardlink_to=hardlinks,
+                    rotate_keep=args.keep_last_ckpts if do_rotate else 0,
+                    rotate_dir=out_dir,
+                    backup_dir=args.backup_dir,
+                    backup_url=args.backup_url,
+                    sync=sync_ckpt,
                 )
-                link_or_copy_checkpoint(step_ckpt, latest_ckpt)
-                if args.backup_dir or args.backup_url:
-                    backup_checkpoint(
-                        latest_ckpt, backup_dir=args.backup_dir, backup_url=args.backup_url
-                    )
-                in_wsd_decay = (
-                    args.lr_schedule == "wsd"
-                    and decay_steps > 0
-                    and step >= decay_start
+            elif best_improved:
+                _save_checkpoint_dispatch(
+                    out_dir / "ckpt_best.pt",
+                    student,
+                    optimizer,
+                    cfg,
+                    step,
+                    tokens_seen,
+                    last_val_ppl,
+                    param_counts,
+                    best_val_ppl=best_val_ppl,
+                    data_state=_get_data_state(),
+                    scaler=scaler,
+                    extra_meta=_kd_ckpt_extra_meta(),
+                    backup_dir=args.backup_dir,
+                    backup_url=args.backup_url,
+                    sync=sync_ckpt,
                 )
-                if not (getattr(args, "keep_decay_ckpts", False) and in_wsd_decay):
-                    rotate_step_checkpoints(out_dir, args.keep_last_ckpts)
 
         final_ckpt = out_dir / "ckpt_final.pt"
         if total_steps > start_step or not final_ckpt.exists():
+            _ASYNC_CKPT_WRITER.wait_idle()
             save_checkpoint(
                 final_ckpt,
                 student,
@@ -3110,16 +3224,20 @@ def train_kd(
                 best_val_ppl=best_val_ppl,
                 data_state=_get_data_state(),
                 scaler=scaler,
-                backup_dir=args.backup_dir,
-                backup_url=args.backup_url,
                 extra_meta=_kd_ckpt_extra_meta(),
             )
+            if args.backup_dir or args.backup_url:
+                _ASYNC_BACKUP.submit(
+                    final_ckpt, backup_dir=args.backup_dir, backup_url=args.backup_url
+                )
             link_or_copy_checkpoint(final_ckpt, out_dir / "ckpt_latest.pt")
     finally:
         if prefetcher is not None:
             prefetcher.close()
         if vllm_teacher is not None:
             vllm_teacher.close()
+        _ASYNC_CKPT_WRITER.join()
+        _ASYNC_BACKUP.join()
 
     return {
         "final_checkpoint": str(final_ckpt),

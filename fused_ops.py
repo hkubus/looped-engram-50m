@@ -741,8 +741,9 @@ def _qkv_qk_norm_rope_fwd_ref(
     q_rstd = torch.rsqrt(q_f.pow(2).mean(dim=-1) + eps)
     k_rstd = torch.rsqrt(k_f.pow(2).mean(dim=-1) + eps)
 
-    cos_f = cos.float()
-    sin_f = sin.float()
+    cos_n, sin_n = _normalize_rope_cos_sin_ref(cos, sin, B, T, head_dim)
+    cos_f = cos_n.float()
+    sin_f = sin_n.float()
     q_u = q_f * q_rstd.unsqueeze(-1) * q_weight.float()
     k_u = k_f * k_rstd.unsqueeze(-1) * k_weight.float()
     q_out = _apply_rope_interleaved_fp32(q_u, cos_f, sin_f).to(dtype=qkv.dtype).contiguous()
@@ -775,8 +776,9 @@ def _qkv_qk_norm_rope_bwd_ref(
     q_f = q_raw.view(B, T, n_heads, head_dim).float()
     k_f = k_raw.view(B, T, n_kv_heads, head_dim).float()
 
-    cos_f = cos.float()
-    sin_f = sin.float()
+    cos_n, sin_n = _normalize_rope_cos_sin_ref(cos, sin, B, T, head_dim)
+    cos_f = cos_n.float()
+    sin_f = sin_n.float()
     du_q = _inv_rope_interleaved_fp32(dq.float(), cos_f, sin_f)
     du_k = _inv_rope_interleaved_fp32(dk.float(), cos_f, sin_f)
 
@@ -813,6 +815,23 @@ def _qkv_qk_norm_rope_bwd_ref(
         dqkv = torch.empty((0,), dtype=qkv.dtype, device=qkv.device)
 
     return dqkv, dq_w, dk_w
+
+
+def _normalize_rope_cos_sin_ref(
+    cos: torch.Tensor,
+    sin: torch.Tensor,
+    B: int,
+    T: int,
+    head_dim: int,
+) -> Tuple[torch.Tensor, torch.Tensor]:
+    """Normalize accepted RoPE cos/sin layouts to (1, T, 1, D/2) or (B, T, 1, D/2)."""
+    d_half = head_dim // 2
+    s = tuple(cos.shape)
+    if s in ((T, d_half), (1, T, d_half), (T, 1, d_half), (1, T, 1, d_half)):
+        return cos.reshape(1, T, 1, d_half), sin.reshape(1, T, 1, d_half)
+    if s in ((B, T, d_half), (B, T, 1, d_half)):
+        return cos.reshape(B, T, 1, d_half), sin.reshape(B, T, 1, d_half)
+    return cos, sin
 
 
 def _classify_rope_cos_sin(
@@ -2707,7 +2726,13 @@ if HAS_TRITON:
         NEEDS_DW: tl.constexpr,
         NEEDS_DB: tl.constexpr,
     ):
-        """Deterministic 2-stage partial reduction for dw and db (zero atomics)."""
+        """Deterministic 2-stage partial reduction for dw and db (zero atomics).
+
+        Single pass over `(bt_idx)` reads `dy`, `mask`, and `x` once per block
+        for K <= 8 taps instead of looping over `bt_idx` separately per tap and
+        for `db`. All tap accumulators are defined with uniform `[BLOCK_D]` fp32
+        types before the loop to keep Triton SSA lowering clean.
+        """
         pid_bt = tl.program_id(0)
         pid_d = tl.program_id(1)
         d_offs = pid_d * BLOCK_D + tl.arange(0, BLOCK_D)
@@ -2715,8 +2740,16 @@ if HAS_TRITON:
 
         db_acc = tl.zeros([BLOCK_D], dtype=tl.float32)
 
-        # Accumulate per-tap dw partials via static loop over j.
-        if NEEDS_DB:
+        if (not NEEDS_DW) or (K <= 8):
+            dw0 = tl.zeros([BLOCK_D], dtype=tl.float32)
+            dw1 = tl.zeros([BLOCK_D], dtype=tl.float32)
+            dw2 = tl.zeros([BLOCK_D], dtype=tl.float32)
+            dw3 = tl.zeros([BLOCK_D], dtype=tl.float32)
+            dw4 = tl.zeros([BLOCK_D], dtype=tl.float32)
+            dw5 = tl.zeros([BLOCK_D], dtype=tl.float32)
+            dw6 = tl.zeros([BLOCK_D], dtype=tl.float32)
+            dw7 = tl.zeros([BLOCK_D], dtype=tl.float32)
+
             for bt_idx in range(pid_bt, TOTAL_BT_BLOCKS, NUM_BT_PROGS):
                 b_idx = (bt_idx // NUM_T_BLOCKS).to(tl.int64)
                 t_blk = bt_idx % NUM_T_BLOCKS
@@ -2729,10 +2762,125 @@ if HAS_TRITON:
                     + d_offs[None, :]
                 )
                 dy = tl.load(dy_ptrs, mask=t_mask[:, None] & d_mask[None, :], other=0.0).to(tl.float32)
-                db_acc += tl.sum(dy, axis=0)
-            tl.store(DB_PART_ptr + pid_bt.to(tl.int64) * D + d_offs, db_acc, mask=d_mask)
+                if NEEDS_DB:
+                    db_acc = db_acc + tl.sum(dy, axis=0)
+                if NEEDS_DW:
+                    m = tl.load(
+                        MASK_ptr + b_idx * stride_mb + t_offs.to(tl.int64) * stride_mt,
+                        mask=t_mask,
+                        other=0,
+                    ).to(tl.uint8)
+                    x_base = X_ptr + b_idx * stride_xb + d_offs[None, :]
+                    if K >= 1:
+                        src_t0 = t_offs - (K - 1)
+                        v0 = (((m & 1) == 0) & t_mask).to(tl.float32)
+                        x0 = tl.load(
+                            x_base + src_t0[:, None].to(tl.int64) * stride_xt,
+                            mask=((src_t0 >= 0) & t_mask)[:, None] & d_mask[None, :],
+                            other=0.0,
+                        ).to(tl.float32)
+                        dw0 = dw0 + tl.sum(dy * v0[:, None] * x0, axis=0)
+                    if K >= 2:
+                        src_t1 = t_offs - (K - 2)
+                        v1 = ((((m >> 1) & 1) == 0) & t_mask).to(tl.float32)
+                        x1 = tl.load(
+                            x_base + src_t1[:, None].to(tl.int64) * stride_xt,
+                            mask=((src_t1 >= 0) & t_mask)[:, None] & d_mask[None, :],
+                            other=0.0,
+                        ).to(tl.float32)
+                        dw1 = dw1 + tl.sum(dy * v1[:, None] * x1, axis=0)
+                    if K >= 3:
+                        src_t2 = t_offs - (K - 3)
+                        v2 = ((((m >> 2) & 1) == 0) & t_mask).to(tl.float32)
+                        x2 = tl.load(
+                            x_base + src_t2[:, None].to(tl.int64) * stride_xt,
+                            mask=((src_t2 >= 0) & t_mask)[:, None] & d_mask[None, :],
+                            other=0.0,
+                        ).to(tl.float32)
+                        dw2 = dw2 + tl.sum(dy * v2[:, None] * x2, axis=0)
+                    if K >= 4:
+                        src_t3 = t_offs - (K - 4)
+                        v3 = ((((m >> 3) & 1) == 0) & t_mask).to(tl.float32)
+                        x3 = tl.load(
+                            x_base + src_t3[:, None].to(tl.int64) * stride_xt,
+                            mask=((src_t3 >= 0) & t_mask)[:, None] & d_mask[None, :],
+                            other=0.0,
+                        ).to(tl.float32)
+                        dw3 = dw3 + tl.sum(dy * v3[:, None] * x3, axis=0)
+                    if K >= 5:
+                        src_t4 = t_offs - (K - 5)
+                        v4 = ((((m >> 4) & 1) == 0) & t_mask).to(tl.float32)
+                        x4 = tl.load(
+                            x_base + src_t4[:, None].to(tl.int64) * stride_xt,
+                            mask=((src_t4 >= 0) & t_mask)[:, None] & d_mask[None, :],
+                            other=0.0,
+                        ).to(tl.float32)
+                        dw4 = dw4 + tl.sum(dy * v4[:, None] * x4, axis=0)
+                    if K >= 6:
+                        src_t5 = t_offs - (K - 6)
+                        v5 = ((((m >> 5) & 1) == 0) & t_mask).to(tl.float32)
+                        x5 = tl.load(
+                            x_base + src_t5[:, None].to(tl.int64) * stride_xt,
+                            mask=((src_t5 >= 0) & t_mask)[:, None] & d_mask[None, :],
+                            other=0.0,
+                        ).to(tl.float32)
+                        dw5 = dw5 + tl.sum(dy * v5[:, None] * x5, axis=0)
+                    if K >= 7:
+                        src_t6 = t_offs - (K - 7)
+                        v6 = ((((m >> 6) & 1) == 0) & t_mask).to(tl.float32)
+                        x6 = tl.load(
+                            x_base + src_t6[:, None].to(tl.int64) * stride_xt,
+                            mask=((src_t6 >= 0) & t_mask)[:, None] & d_mask[None, :],
+                            other=0.0,
+                        ).to(tl.float32)
+                        dw6 = dw6 + tl.sum(dy * v6[:, None] * x6, axis=0)
+                    if K >= 8:
+                        src_t7 = t_offs - (K - 8)
+                        v7 = ((((m >> 7) & 1) == 0) & t_mask).to(tl.float32)
+                        x7 = tl.load(
+                            x_base + src_t7[:, None].to(tl.int64) * stride_xt,
+                            mask=((src_t7 >= 0) & t_mask)[:, None] & d_mask[None, :],
+                            other=0.0,
+                        ).to(tl.float32)
+                        dw7 = dw7 + tl.sum(dy * v7[:, None] * x7, axis=0)
 
-        if NEEDS_DW:
+            if NEEDS_DB:
+                tl.store(DB_PART_ptr + pid_bt.to(tl.int64) * D + d_offs, db_acc, mask=d_mask)
+            if NEEDS_DW:
+                dw_base = DW_PART_ptr + (pid_bt.to(tl.int64) * D + d_offs) * K
+                if K >= 1:
+                    tl.store(dw_base + 0, dw0, mask=d_mask)
+                if K >= 2:
+                    tl.store(dw_base + 1, dw1, mask=d_mask)
+                if K >= 3:
+                    tl.store(dw_base + 2, dw2, mask=d_mask)
+                if K >= 4:
+                    tl.store(dw_base + 3, dw3, mask=d_mask)
+                if K >= 5:
+                    tl.store(dw_base + 4, dw4, mask=d_mask)
+                if K >= 6:
+                    tl.store(dw_base + 5, dw5, mask=d_mask)
+                if K >= 7:
+                    tl.store(dw_base + 6, dw6, mask=d_mask)
+                if K >= 8:
+                    tl.store(dw_base + 7, dw7, mask=d_mask)
+        else:
+            if NEEDS_DB:
+                for bt_idx in range(pid_bt, TOTAL_BT_BLOCKS, NUM_BT_PROGS):
+                    b_idx = (bt_idx // NUM_T_BLOCKS).to(tl.int64)
+                    t_blk = bt_idx % NUM_T_BLOCKS
+                    t_offs = t_blk * BLOCK_T + tl.arange(0, BLOCK_T)
+                    t_mask = t_offs < T
+                    dy_ptrs = (
+                        DY_ptr
+                        + b_idx * stride_dyb
+                        + t_offs[:, None].to(tl.int64) * stride_dyt
+                        + d_offs[None, :]
+                    )
+                    dy = tl.load(dy_ptrs, mask=t_mask[:, None] & d_mask[None, :], other=0.0).to(tl.float32)
+                    db_acc = db_acc + tl.sum(dy, axis=0)
+                tl.store(DB_PART_ptr + pid_bt.to(tl.int64) * D + d_offs, db_acc, mask=d_mask)
+
             for j in tl.static_range(K):
                 dw_j = tl.zeros([BLOCK_D], dtype=tl.float32)
                 for bt_idx in range(pid_bt, TOTAL_BT_BLOCKS, NUM_BT_PROGS):
@@ -2763,7 +2911,7 @@ if HAS_TRITON:
                         + d_offs[None, :]
                     )
                     x_val = tl.load(x_ptrs, mask=src_mask[:, None] & d_mask[None, :], other=0.0).to(tl.float32)
-                    dw_j += tl.sum(dy * valid[:, None] * x_val, axis=0)
+                    dw_j = dw_j + tl.sum(dy * valid[:, None] * x_val, axis=0)
                 tl.store(
                     DW_PART_ptr + (pid_bt.to(tl.int64) * D + d_offs) * K + j,
                     dw_j,
@@ -3500,8 +3648,10 @@ def ple_residual_ref(
     # fp32/fp64 inputs keep their dtype for gradcheck compatibility.
     if h_n.dtype in (torch.float16, torch.bfloat16) or gate_weight.dtype in (torch.float16, torch.bfloat16):
         compute_dtype = torch.float32
+        mm_dtype = h_n.dtype
+        w_mm = gate_weight if gate_weight.dtype == mm_dtype else gate_weight.to(mm_dtype)
         h_c = h_n.to(compute_dtype)
-        w_c = gate_weight.to(compute_dtype)
+        w_c = w_mm.to(compute_dtype)
         b_c = gate_bias.to(compute_dtype) if gate_bias is not None else None
         v_c = v.to(compute_dtype)
     else:
@@ -3843,22 +3993,29 @@ def _ple_residual_backward(ctx, grad_out):
         dw = None
         db = None
         if needs_da:
-            if needs_dh:
-                dh = (da2 @ gate_weight.float()).to(dtype=h_n.dtype).view(orig_shape)
-            if needs_dw:
-                dw = (da2.t() @ h2.float()).to(dtype=gate_weight.dtype)
-            if needs_db:
-                db = da2.sum(dim=0).to(dtype=gate_bias.dtype)
+            with torch.amp.autocast(device_type=h2.device.type, enabled=False):
+                if needs_dh:
+                    dh = (da2 @ w_mm.float()).to(dtype=h_n.dtype).view(orig_shape)
+                if needs_dw:
+                    dw = (da2.t() @ h2.float()).to(dtype=gate_weight.dtype)
+                if needs_db:
+                    db = da2.sum(dim=0).to(dtype=gate_bias.dtype)
         return dh, dv, dw, db, None
 
     if h_n.dtype == torch.float64:
         compute_dtype = torch.float64
+        w_mm_ref = gate_weight
     else:
         compute_dtype = torch.float32
+        w_mm_ref = (
+            gate_weight.to(h_n.dtype)
+            if h_n.dtype in (torch.float16, torch.bfloat16) and gate_weight.dtype != h_n.dtype
+            else gate_weight
+        )
     dy = grad_out.to(compute_dtype)
     h_f = h_n.to(compute_dtype)
     v_f = v.to(compute_dtype)
-    w_f = gate_weight.to(compute_dtype)
+    w_f = w_mm_ref.to(compute_dtype)
     b_f = gate_bias.to(compute_dtype) if gate_bias is not None else None
     a = F.linear(h_f, w_f, b_f)
     s = torch.sigmoid(a)

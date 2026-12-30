@@ -383,26 +383,38 @@ def row_sparse_adamw_step_param(
     exp_avg_sq: torch.Tensor = state["exp_avg_sq"]
     row_step: torch.Tensor = state["row_step"]
 
-    # When found_inf is set, prepare the device-side keep scalar (1.0 - found_inf)
-    # for the Triton KEEP_ptr early-return. On fallback paths, zero grads via
-    # torch.where (NOT mul: NaN * 0 = NaN would still poison state).
+    # When found_inf is set, prepare a device-side float32 keep scalar (1.0 when
+    # fi == 0.0, else 0.0) on p.device for Triton KEEP_ptr early-return. On
+    # fallback paths, zero grads via torch.where (NOT mul: NaN * 0 = NaN).
+    use_triton_common = (
+        HAS_TRITON
+        and p.is_cuda
+        and grad.is_cuda
+        and grad.device == p.device
+        and exp_avg.device == p.device
+        and exp_avg_sq.device == p.device
+        and row_step.device == p.device
+        and p.data.stride(1) == 1
+        and exp_avg.stride(1) == 1
+        and exp_avg_sq.stride(1) == 1
+    )
     keep_tensor: Optional[torch.Tensor] = None
     effective_grad = grad
     if found_inf is not None:
         fi = found_inf.reshape(()).to(dtype=torch.float32)
-        use_triton_dense = HAS_TRITON and p.is_cuda and grad.is_cuda and not grad.is_sparse
+        use_triton_dense = use_triton_common and not grad.is_sparse
         if use_triton_dense:
-            keep_tensor = (1.0 - fi).contiguous()
+            keep_tensor = (fi == 0.0).to(dtype=torch.float32, device=p.device).contiguous()
         elif not grad.is_sparse:
-            skip = fi.to(dtype=torch.bool)
+            skip = (fi != 0.0).to(device=grad.device)
             effective_grad = torch.where(skip, torch.zeros_like(grad), grad)
         else:
             # Sparse COO fallback already syncs on the host; a quick host check
             # here is acceptable on this slow path.
-            if bool(fi.item()):
+            if bool((fi != 0.0).item()):
                 return
 
-    use_triton = HAS_TRITON and p.is_cuda and grad.is_cuda
+    use_triton = use_triton_common
     if (not grad.is_sparse) and use_triton:
         # Zero-sync GPU fast path for dense Engram gradients (no .nonzero() host sync).
         # BLOCK_R row tiling cuts CTA count 4-8x; d_start loop handles any D.
@@ -510,6 +522,7 @@ def row_sparse_adamw_step_param(
         )
 
 
+@torch.no_grad()
 def row_sparse_lazy_lion_step_param(
     p: torch.Tensor,
     state: dict,
@@ -548,27 +561,6 @@ def row_sparse_lazy_lion_step_param(
         state["exp_avg"] = torch.zeros_like(p, dtype=torch.bfloat16)
     m_bf16: torch.Tensor = state["exp_avg"]
 
-    keep_tensor: Optional[torch.Tensor] = None
-    effective_grad = grad
-    if found_inf is not None:
-        fi = found_inf.reshape(()).to(dtype=torch.float32)
-        use_triton_dense = (
-            HAS_TRITON
-            and p.is_cuda
-            and grad.is_cuda
-            and not grad.is_sparse
-            and grad.device == p.device
-            and m_bf16.device == p.device
-        )
-        if use_triton_dense:
-            keep_tensor = (1.0 - fi).contiguous()
-        elif not grad.is_sparse:
-            skip = fi.to(dtype=torch.bool)
-            effective_grad = torch.where(skip, torch.zeros_like(grad), grad)
-        else:
-            if bool(fi.item()):
-                return
-
     use_triton = (
         HAS_TRITON
         and p.is_cuda
@@ -576,7 +568,22 @@ def row_sparse_lazy_lion_step_param(
         and not grad.is_sparse
         and grad.device == p.device
         and m_bf16.device == p.device
+        and p.data.stride(1) == 1
+        and m_bf16.stride(1) == 1
     )
+    keep_tensor: Optional[torch.Tensor] = None
+    effective_grad = grad
+    if found_inf is not None:
+        fi = found_inf.reshape(()).to(dtype=torch.float32)
+        if use_triton:
+            keep_tensor = (fi == 0.0).to(dtype=torch.float32, device=p.device).contiguous()
+        elif not grad.is_sparse:
+            skip = (fi != 0.0).to(device=grad.device)
+            effective_grad = torch.where(skip, torch.zeros_like(grad), grad)
+        else:
+            if bool((fi != 0.0).item()):
+                return
+
     if use_triton:
         D = p.shape[1]
         block_d = max(16, min(128, 1 << (D - 1).bit_length()))
@@ -624,6 +631,12 @@ def row_sparse_lazy_lion_step_param(
         values = g_coal.values()  # (nnz, D)
         if values.numel() == 0:
             return
+        nz = values.ne(0).any(dim=-1)
+        if not bool(nz.any()):
+            return
+        if not bool(nz.all()):
+            indices = indices[:, nz]
+            values = values[nz]
         row_ids = indices[0].to(dtype=torch.int64)
         # Update only active rows via index_select/index_copy (no .to_dense()).
         m_rows = m_bf16.index_select(0, row_ids).float()

@@ -129,7 +129,7 @@ def build_canonicalization_table(
                     and table.shape == (vocab_size,)
                     and table.dtype == np.int64
                     and num_canon >= 3
-                    and (vocab_size == 0 or int(table.max()) < num_canon)
+                    and (vocab_size == 0 or (int(table.min()) >= 0 and int(table.max()) < num_canon))
                 ):
                     return table, num_canon
             except Exception as err:
@@ -155,7 +155,7 @@ def build_canonicalization_table(
                     and table_t.shape == (vocab_size,)
                     and table_t.dtype == torch.int64
                     and num_canon >= 3
-                    and (vocab_size == 0 or int(table_t.max().item()) < num_canon)
+                    and (vocab_size == 0 or (int(table_t.min().item()) >= 0 and int(table_t.max().item()) < num_canon))
                 ):
                     table = table_t.cpu().numpy().astype(np.int64)
                     _write_npy_cache(npy_cache_path, meta_path, table, num_canon, fn_sig)

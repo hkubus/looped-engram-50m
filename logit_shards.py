@@ -333,6 +333,10 @@ def _normalize_write_arrays(
         raise ValueError(f"topk_ids must be 2D or 3D, got shape {ids_np.shape}")
 
     if lp_np.ndim == 3:
+        if lp_np.shape[0] != num_seqs or lp_np.shape[1] != lsteps:
+            raise ValueError(
+                f"topk_logprobs shape {lp_np.shape} does not match (num_seqs={num_seqs}, logit_steps={lsteps}, K)"
+            )
         lp_np = lp_np.reshape(expected_pos, lp_np.shape[2])
     if lp_np.shape != ids_np.shape:
         raise ValueError(f"topk_logprobs shape {lp_np.shape} != topk_ids shape {ids_np.shape}")
@@ -681,7 +685,7 @@ def read_logit_shard_header(path: str | Path) -> LogitShardHeader:
     if _zstd is not None:
         dctx = _zstd.ZstdDecompressor()
         with p.open("rb") as f:
-            with dctx.stream_reader(f) as reader:
+            with dctx.stream_reader(f, read_across_frames=True) as reader:
                 fixed = reader.read(HEADER_STRUCT.size)
                 if len(fixed) < HEADER_STRUCT.size:
                     raise ValueError(f"Truncated logit shard header in {p}")
@@ -905,6 +909,7 @@ class OfflineLogitShardDataset:
         validate_values: bool = False,
         compact_stride2: bool = False,
         return_logz: bool = False,
+        min_pin_ring_slots: int = 0,
     ) -> None:
         if batch_size <= 0:
             raise ValueError(f"batch_size must be > 0, got {batch_size}")
@@ -915,6 +920,7 @@ class OfflineLogitShardDataset:
         self.seed = int(seed)
         self.shuffle_shards = bool(shuffle_shards)
         self.prefetch_batches = max(0, int(prefetch_batches))
+        self.min_pin_ring_slots = max(0, int(min_pin_ring_slots))
         self.pin_memory = bool(pin_memory)
         self.ignore_index = int(ignore_index)
         self.validate_values = bool(validate_values)
@@ -980,27 +986,14 @@ class OfflineLogitShardDataset:
         self._stop_event: Optional[threading.Event] = None
         self._queue: Optional[queue.Queue[Any]] = None
         self._thread: Optional[threading.Thread] = None
+        self._prefetch_error: Optional[BaseException] = None
         if self.prefetch_batches > 0:
             self._start_prefetch()
 
     def _probe_manifest_logz_temperature(self) -> Optional[float]:
-        manifest_dir = self.logits_dir if self.logits_dir.is_dir() else self.logits_dir.parent
-        manifest_path = manifest_dir / "manifest.json"
-        if not manifest_path.is_file():
-            return None
-        try:
-            data = json.loads(manifest_path.read_text(encoding="utf-8"))
-        except Exception:
-            return None
-        if not isinstance(data, dict):
-            return None
-        val = data.get("logz_temperature")
-        if val is None:
-            return None
-        try:
-            return float(val)
-        except (TypeError, ValueError):
-            return None
+        return _probe_manifest_logz_temperature(
+            self.logits_dir, shard_names={p.name for p in self.shard_paths}
+        )
 
     @property
     def has_logz(self) -> bool:
@@ -1091,6 +1084,10 @@ class OfflineLogitShardDataset:
                 raise ValueError(
                     f"Shard {path} compact_stride2={hdr.compact_stride2} != expected {self._compact_stride2_flag}"
                 )
+            if bool(hdr.explicit_targets) != self.explicit_targets:
+                raise ValueError(
+                    f"Shard {path} explicit_targets={bool(hdr.explicit_targets)} != expected {self.explicit_targets}"
+                )
             if hdr.teacher != self.teacher:
                 raise ValueError(
                     f"Shard {path} teacher={hdr.teacher!r} != expected {self.teacher!r}"
@@ -1119,9 +1116,9 @@ class OfflineLogitShardDataset:
         alloc_logz = self.return_logz and self._has_logz
         if self.pin_memory and torch.cuda.is_available():
             if self._pin_ring is None:
-                # Ring sized >= prefetch queue depth + 3 in-flight GPU/builder slots so
-                # tensors are never overwritten while still in H2D copy or queue.
-                ring_size = max(self.prefetch_batches, 1) + 3
+                # Ring sized >= prefetch queue depth + min_pin_ring_slots (e.g. grad_accum) + 3
+                # so tensors are never overwritten while still queued or in H2D DMA.
+                ring_size = max(self.prefetch_batches, 1) + self.min_pin_ring_slots + 3
                 self._pin_ring = [
                     (
                         torch.empty((B, T), dtype=torch.int64, pin_memory=True),
@@ -1346,9 +1343,23 @@ class OfflineLogitShardDataset:
         tuple[Any, ...],
         dict[str, Any],
     ]:
+        if self._prefetch_error is not None:
+            raise self._prefetch_error
         if self._queue is not None:
-            kind, payload = self._queue.get()
+            while True:
+                try:
+                    kind, payload = self._queue.get(timeout=0.5)
+                    break
+                except queue.Empty:
+                    if self._prefetch_error is not None:
+                        raise self._prefetch_error
+                    t = self._thread
+                    if t is None or not t.is_alive():
+                        raise RuntimeError(
+                            "OfflineLogitShardDataset prefetch worker exited unexpectedly"
+                        )
             if kind == "err":
+                self._prefetch_error = payload
                 raise payload
             batch, state = payload
             self._last_consumed_state = state
@@ -1441,10 +1452,16 @@ class OfflineLogitShardDataset:
                         self._order_idx = saved_pos_to_new_pos[saved_order_idx]
                         self._seq_offset = saved_seq_offset
                     elif saved_order_idx >= len(saved_names):
-                        # Exact epoch boundary: mark epoch exhausted so next read
-                        # increments `_epoch` instead of replaying the previous epoch.
-                        self._order_idx = len(self._order)
-                        self._seq_offset = 0
+                        if unseen_indices:
+                            # Wave-2 resume at exact prior-wave epoch boundary: consume
+                            # appended unseen shards before starting the next epoch.
+                            self._order_idx = len(saved_pos_to_new_pos)
+                            self._seq_offset = 0
+                        else:
+                            # Exact epoch boundary with no new shards: mark epoch exhausted
+                            # so next read increments `_epoch` instead of replaying.
+                            self._order_idx = len(self._order)
+                            self._seq_offset = 0
                     else:
                         # The shard we were on was deleted (wave-1 cleanup).
                         # Advance to the next saved shard (in original order) that
@@ -1471,6 +1488,7 @@ class OfflineLogitShardDataset:
 
             self._current_shard = None
             self._current_shard_path = None
+            self._prefetch_error = None
             self._clear_lookahead_unlocked()
             self._last_consumed_state = self._snapshot_state_unlocked()
         if was_prefetching:
@@ -1503,7 +1521,11 @@ MAX_INTERLEAVE_SHARDS = 64
 DEFAULT_CHUNK_TARGET_BYTES = 2 << 20
 
 
-def _probe_manifest_logz_temperature(logits_dir: str | Path) -> Optional[float]:
+def _probe_manifest_logz_temperature(
+    logits_dir: str | Path,
+    *,
+    shard_names: Optional[set[str]] = None,
+) -> Optional[float]:
     manifest_dir = Path(logits_dir)
     manifest_dir = manifest_dir if manifest_dir.is_dir() else manifest_dir.parent
     manifest_path = manifest_dir / "manifest.json"
@@ -1515,11 +1537,71 @@ def _probe_manifest_logz_temperature(logits_dir: str | Path) -> Optional[float]:
         return None
     if not isinstance(data, dict):
         return None
+
+    # Validate uniform per-shard logz_temperature across shards in manifest.json.
+    shard_temps: list[float] = []
+    raw_shards = data.get("shards")
+    shard_entries = (
+        raw_shards
+        if isinstance(raw_shards, list)
+        else (list(raw_shards.values()) if isinstance(raw_shards, dict) else [])
+    )
+    for entry in shard_entries:
+        if not isinstance(entry, dict):
+            continue
+        fname = entry.get("filename")
+        if shard_names is not None and isinstance(fname, str) and fname not in shard_names:
+            continue
+        if not bool(entry.get("has_logz", True)):
+            continue
+        st = entry.get("logz_temperature")
+        if st is None:
+            continue
+        try:
+            shard_temps.append(float(st))
+        except (TypeError, ValueError):
+            continue
+    if shard_temps:
+        t0 = shard_temps[0]
+        for ti in shard_temps[1:]:
+            if abs(ti - t0) > 1e-4:
+                raise ValueError(
+                    f"Mixed logz_temperature values across shards in {manifest_path}: "
+                    f"{sorted(set(shard_temps))}. Re-extract with a uniform --logz-temperature."
+                )
+
     val = data.get("logz_temperature")
+    if val is None:
+        return shard_temps[0] if shard_temps else None
+    try:
+        top_t = float(val)
+    except (TypeError, ValueError):
+        return shard_temps[0] if shard_temps else None
+    if shard_temps and abs(top_t - shard_temps[0]) > 1e-4:
+        raise ValueError(
+            f"Manifest {manifest_path} top-level logz_temperature={top_t} disagrees with "
+            f"per-shard logz_temperature={shard_temps[0]}."
+        )
+    return top_t
+
+
+def _probe_manifest_val_reserve_tokens(logits_dir: str | Path) -> Optional[int]:
+    manifest_dir = Path(logits_dir)
+    manifest_dir = manifest_dir if manifest_dir.is_dir() else manifest_dir.parent
+    manifest_path = manifest_dir / "manifest.json"
+    if not manifest_path.is_file():
+        return None
+    try:
+        data = json.loads(manifest_path.read_text(encoding="utf-8"))
+    except Exception:
+        return None
+    if not isinstance(data, dict):
+        return None
+    val = data.get("val_reserve_tokens")
     if val is None:
         return None
     try:
-        return float(val)
+        return int(val)
     except (TypeError, ValueError):
         return None
 
@@ -1535,6 +1617,7 @@ def _validate_shard_compat(
     has_logz: bool,
     compact_stride2: bool,
     teacher: str,
+    explicit_targets: Optional[bool] = None,
 ) -> None:
     if hdr.vocab_size != vocab_size:
         raise ValueError(f"Shard {path} vocab_size={hdr.vocab_size} != expected {vocab_size}")
@@ -1549,6 +1632,10 @@ def _validate_shard_compat(
     if hdr.compact_stride2 != compact_stride2:
         raise ValueError(
             f"Shard {path} compact_stride2={hdr.compact_stride2} != expected {compact_stride2}"
+        )
+    if explicit_targets is not None and bool(hdr.explicit_targets) != bool(explicit_targets):
+        raise ValueError(
+            f"Shard {path} explicit_targets={bool(hdr.explicit_targets)} != expected {bool(explicit_targets)}"
         )
     if hdr.teacher != teacher:
         raise ValueError(f"Shard {path} teacher={hdr.teacher!r} != expected {teacher!r}")
@@ -1767,8 +1854,14 @@ class _ShardChunkReader:
                 self._validate_chunk_unlocked(region["name"], data, region["dtype"])
             buf += data
 
-    def read_seqs(self, s0: int, s1: int) -> dict[str, Optional[np.ndarray]]:
-        """Return arrays for sequences `[s0, s1)`; reads must be strictly sequential."""
+    def read_seqs(self, s0: int, s1: int, *, copy: bool = True) -> dict[str, Optional[np.ndarray]]:
+        """Return arrays for sequences `[s0, s1)`; reads must be strictly sequential.
+
+        When `copy=False`, views directly into the internal bytearray via zero-copy
+        `memoryview` slices; callers must finish consuming and dropping the returned
+        arrays before the next `read_seqs` call on this reader so buffer resizing
+        never sees live exports.
+        """
         if self._closed:
             raise RuntimeError(f"read on closed shard reader: {self.path}")
         s0 = int(s0)
@@ -1804,9 +1897,13 @@ class _ShardChunkReader:
                 raise ValueError(
                     f"Truncated logit shard {self.path}: region {region['name']} short read"
                 )
-            arrays[region["name"]] = np.frombuffer(
-                bytes(buf[off : off + need]), dtype=region["dtype"]
-            )
+            mv = memoryview(buf)[off : off + need]
+            try:
+                view = np.frombuffer(mv, dtype=region["dtype"])
+                arrays[region["name"]] = view.copy() if copy else view
+            finally:
+                if copy:
+                    mv.release()
         self._pos = s1
         hdr = self.header
         lsteps = hdr.logit_steps
@@ -1892,6 +1989,7 @@ class InterleavedLogitShardStream:
         chunk_target_bytes: int = DEFAULT_CHUNK_TARGET_BYTES,
         defer_open: bool = False,
         adopt_saved_interleave: bool = True,
+        min_pin_ring_slots: int = 0,
     ) -> None:
         if batch_size <= 0:
             raise ValueError(f"batch_size must be > 0, got {batch_size}")
@@ -1915,6 +2013,7 @@ class InterleavedLogitShardStream:
         self.defer_open = bool(defer_open)
         self.adopt_saved_interleave = bool(adopt_saved_interleave)
         self.prefetch_batches = max(0, int(prefetch_batches))
+        self.min_pin_ring_slots = max(0, int(min_pin_ring_slots))
         self.pin_memory = bool(pin_memory)
         self.ignore_index = int(ignore_index)
         self.validate_values = bool(validate_values)
@@ -1933,7 +2032,9 @@ class InterleavedLogitShardStream:
         self._has_logz = bool(first_hdr.has_logz)
         self._compact_stride2_flag = bool(first_hdr.compact_stride2)
         self.explicit_targets = bool(first_hdr.explicit_targets)
-        self.logz_temperature: Optional[float] = _probe_manifest_logz_temperature(self.logits_dir)
+        self.logz_temperature: Optional[float] = _probe_manifest_logz_temperature(
+            self.logits_dir, shard_names={p.name for p in self.shard_paths}
+        )
 
         if expected_vocab_size is not None and int(expected_vocab_size) != self.vocab_size:
             raise ValueError(
@@ -1962,6 +2063,7 @@ class InterleavedLogitShardStream:
         self._stop_event: Optional[threading.Event] = None
         self._queue: Optional[queue.Queue[Any]] = None
         self._thread: Optional[threading.Thread] = None
+        self._prefetch_error: Optional[BaseException] = None
         try:
             if not self.defer_open:
                 self._fill_pool_unlocked()
@@ -1992,6 +2094,7 @@ class InterleavedLogitShardStream:
             has_logz=self._has_logz,
             compact_stride2=self._compact_stride2_flag,
             teacher=self.teacher,
+            explicit_targets=self.explicit_targets,
         )
         off = min(max(int(seq_offset), 0), int(hdr.num_seqs))
         reader = _ShardChunkReader(
@@ -2080,7 +2183,7 @@ class InterleavedLogitShardStream:
         alloc_logz = self.return_logz and self._has_logz
         if self.pin_memory and torch.cuda.is_available():
             if self._pin_ring is None:
-                ring_size = max(self.prefetch_batches, 1) + 3
+                ring_size = max(self.prefetch_batches, 1) + self.min_pin_ring_slots + 3
                 self._pin_ring = [
                     (
                         torch.empty((B, T), dtype=torch.int64, pin_memory=True),
@@ -2167,7 +2270,7 @@ class InterleavedLogitShardStream:
             slot = self._slots[slot_pos]
             assert slot is not None
             s0 = slot.seq_offset
-            piece = slot.reader.read_seqs(s0, s0 + 1)
+            piece = slot.reader.read_seqs(s0, s0 + 1, copy=False)
             slot.seq_offset = s0 + 1
             self._empty_epoch_streak = 0
 
@@ -2200,6 +2303,8 @@ class InterleavedLogitShardStream:
                 mask_out[filled, 1:T:2] = False
                 if batch_has_logz and logz_out is not None and logz_row is not None:
                     logz_out[filled, 0:T:2] = logz_row[0, :n_lsteps]
+            # Drop zero-copy memoryviews before any subsequent read_seqs can resize bytearray buffers.
+            del x_row, y_row, ids_row, lp_row, logz_row, piece
             filled += 1
             if slot.seq_offset >= slot.reader.num_seqs:
                 self._retire_slot_unlocked(slot_pos)
@@ -2268,12 +2373,26 @@ class InterleavedLogitShardStream:
                 "InterleavedLogitShardStream is closed; construct a fresh stream "
                 "(optionally via load_state_dict) instead of drawing batches"
             )
+        if self._prefetch_error is not None:
+            raise self._prefetch_error
         if self._queue is None and self._thread is None and self.prefetch_batches > 0:
             # lazy start for defer_open streams (prefetch begins on first draw)
             self._start_prefetch()
         if self._queue is not None:
-            kind, payload = self._queue.get()
+            while True:
+                try:
+                    kind, payload = self._queue.get(timeout=0.5)
+                    break
+                except queue.Empty:
+                    if self._prefetch_error is not None:
+                        raise self._prefetch_error
+                    t = self._thread
+                    if t is None or not t.is_alive():
+                        raise RuntimeError(
+                            "InterleavedLogitShardStream prefetch worker exited unexpectedly"
+                        )
             if kind == "err":
+                self._prefetch_error = payload
                 raise payload
             batch, state = payload
             self._last_consumed_state = state

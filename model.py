@@ -9,6 +9,7 @@ All three variants share:
 
 from __future__ import annotations
 
+from collections import OrderedDict
 from contextlib import nullcontext
 from dataclasses import dataclass
 import inspect
@@ -1088,6 +1089,11 @@ def _engram_table_forward_with_cache(
     valid_mask: Optional[torch.Tensor] = None,
 ) -> torch.Tensor:
     """Run EngramTable (v1, v2, or v4) with optional 2-token canonical history ring buffer."""
+    if cache is not None and bool(getattr(table, "_freq_mask_active", False)):
+        raise RuntimeError(
+            "Engram frequency masking cannot be active during KV-cached decoding; "
+            "call engram_table.set_freq_mask_active(False) before inference."
+        )
     if isinstance(table, EngramTableV4):
         prev_c = cache.engram_canon_history if cache is not None else None
         out = table(
@@ -1334,12 +1340,8 @@ class RotaryEmbedding(nn.Module):
         self.register_buffer("cos_cached", torch.empty(0), persistent=False)
         self.register_buffer("sin_cached", torch.empty(0), persistent=False)
         self._cached_len = 0
-        self._typed_cache_key: Optional[tuple[torch.dtype, torch.device, int]] = None
-        self._cos_typed: Optional[torch.Tensor] = None
-        self._sin_typed: Optional[torch.Tensor] = None
-        self._nope_cache_key: Optional[tuple[torch.dtype, torch.device, int]] = None
-        self._cos_nope: Optional[torch.Tensor] = None
-        self._sin_nope: Optional[torch.Tensor] = None
+        self._typed_cache: dict[tuple[torch.dtype, torch.device, int], tuple[torch.Tensor, torch.Tensor]] = {}
+        self._nope_cache: dict[tuple[torch.dtype, torch.device, int], tuple[torch.Tensor, torch.Tensor]] = {}
         self._build_cache(max_seq_len)
 
     def _build_cache(self, seq_len: int) -> None:
@@ -1353,25 +1355,57 @@ class RotaryEmbedding(nn.Module):
         self._buffers["cos_cached"] = cos
         self._buffers["sin_cached"] = sin
         self._cached_len = alloc_len
-        self._typed_cache_key = None
-        self._cos_typed = None
-        self._sin_typed = None
-        self._nope_cache_key = None
-        self._cos_nope = None
-        self._sin_nope = None
+        self._typed_cache.clear()
+        self._nope_cache.clear()
+
+    def _get_typed_tables(self, dtype: torch.dtype) -> tuple[torch.Tensor, torch.Tensor]:
+        if dtype == self.cos_cached.dtype:
+            return self.cos_cached, self.sin_cached
+        key = (dtype, self.cos_cached.device, self._cached_len)
+        cached = self._typed_cache.get(key)
+        if cached is None:
+            cached = (self.cos_cached.to(dtype=dtype), self.sin_cached.to(dtype=dtype))
+            self._typed_cache[key] = cached
+        return cached
+
+    def buffer_signature(self) -> tuple[Any, ...]:
+        """Return a pointer-and-length signature of all live RoPE/NoPE cached buffers."""
+        typed_sig = tuple(
+            sorted(
+                (str(k[0]), str(k[1]), int(k[2]), int(v[0].data_ptr()), int(v[1].data_ptr()))
+                for k, v in self._typed_cache.items()
+            )
+        )
+        nope_sig = tuple(
+            sorted(
+                (str(k[0]), str(k[1]), int(k[2]), int(v[0].data_ptr()), int(v[1].data_ptr()))
+                for k, v in self._nope_cache.items()
+            )
+        )
+        return (
+            int(self._cached_len),
+            int(self.cos_cached.data_ptr()),
+            int(self.sin_cached.data_ptr()),
+            typed_sig,
+            nope_sig,
+        )
 
     def nope(self, seq_len: int, dtype: torch.dtype) -> tuple[torch.Tensor, torch.Tensor]:
         """Return cached identity (cos=1, sin=0) buffers for NoPE layers without per-step allocs."""
         if seq_len > self._cached_len:
             self._build_cache(seq_len)
         key = (dtype, self.cos_cached.device, self._cached_len)
-        if self._nope_cache_key != key or self._cos_nope is None or self._sin_nope is None:
+        cached = self._nope_cache.get(key)
+        if cached is None:
             shape = self.cos_cached.shape
             dev = self.cos_cached.device
-            self._cos_nope = torch.ones(shape, dtype=dtype, device=dev)
-            self._sin_nope = torch.zeros(shape, dtype=dtype, device=dev)
-            self._nope_cache_key = key
-        return self._cos_nope[:, :seq_len, :, :], self._sin_nope[:, :seq_len, :, :]
+            cached = (
+                torch.ones(shape, dtype=dtype, device=dev),
+                torch.zeros(shape, dtype=dtype, device=dev),
+            )
+            self._nope_cache[key] = cached
+        cos_n, sin_n = cached
+        return cos_n[:, :seq_len, :, :], sin_n[:, :seq_len, :, :]
 
     def forward(
         self, seq_len: int, dtype: torch.dtype, offset: int = 0
@@ -1379,19 +1413,10 @@ class RotaryEmbedding(nn.Module):
         end = offset + seq_len
         if end > self._cached_len:
             self._build_cache(end)
-        if dtype == self.cos_cached.dtype:
-            return (
-                self.cos_cached[:, offset:end, :, :],
-                self.sin_cached[:, offset:end, :, :],
-            )
-        key = (dtype, self.cos_cached.device, self._cached_len)
-        if self._typed_cache_key != key or self._cos_typed is None or self._sin_typed is None:
-            self._cos_typed = self.cos_cached.to(dtype=dtype)
-            self._sin_typed = self.sin_cached.to(dtype=dtype)
-            self._typed_cache_key = key
+        cos_src, sin_src = self._get_typed_tables(dtype)
         return (
-            self._cos_typed[:, offset:end, :, :],
-            self._sin_typed[:, offset:end, :, :],
+            cos_src[:, offset:end, :, :],
+            sin_src[:, offset:end, :, :],
         )
 
     def ensure_capacity(
@@ -1401,12 +1426,8 @@ class RotaryEmbedding(nn.Module):
         needed = max(1, int(max_seq_len))
         if needed > self._cached_len:
             self._build_cache(needed)
-        if dtype is not None and dtype != self.cos_cached.dtype:
-            key = (dtype, self.cos_cached.device, self._cached_len)
-            if self._typed_cache_key != key or self._cos_typed is None or self._sin_typed is None:
-                self._cos_typed = self.cos_cached.to(dtype=dtype)
-                self._sin_typed = self.sin_cached.to(dtype=dtype)
-                self._typed_cache_key = key
+        if dtype is not None:
+            self._get_typed_tables(dtype)
         if with_nope and dtype is not None:
             self.nope(1, dtype)
 
@@ -1423,17 +1444,7 @@ class RotaryEmbedding(nn.Module):
             needed = (int(position_ids.max().item()) + 1) if position_ids.numel() > 0 else 1
         if needed > self._cached_len:
             self._build_cache(needed)
-        if dtype == self.cos_cached.dtype:
-            cos_src = self.cos_cached
-            sin_src = self.sin_cached
-        else:
-            key = (dtype, self.cos_cached.device, self._cached_len)
-            if self._typed_cache_key != key or self._cos_typed is None or self._sin_typed is None:
-                self._cos_typed = self.cos_cached.to(dtype=dtype)
-                self._sin_typed = self.sin_cached.to(dtype=dtype)
-                self._typed_cache_key = key
-            cos_src = self._cos_typed
-            sin_src = self._sin_typed
+        cos_src, sin_src = self._get_typed_tables(dtype)
         pos = position_ids.to(device=cos_src.device, dtype=torch.long)
         cos_tbl = cos_src[0, :, 0, :]  # (L, head_dim // 2)
         sin_tbl = sin_src[0, :, 0, :]
@@ -1492,6 +1503,10 @@ def _prepare_cache_masks_and_positions(
         return pos
 
     if use_static_decode:
+        if not cache._in_graph_capture and cache.seq_len >= cap:
+            raise ValueError(
+                f"LoopedKVCache static_capacity={cap} exhausted at seq_len={cache.seq_len}"
+            )
         if attention_mask is not None:
             am = attention_mask.to(device=device, dtype=torch.bool)
             if am.ndim != 2 or am.shape[0] != B:
@@ -1511,13 +1526,20 @@ def _prepare_cache_masks_and_positions(
         diag = cache._static_idx_range == pos_t.view(1, 1, 1, 1)
         sdpa_attn_mask = torch.where(has_any, cache._static_attn_mask, diag)
 
+        # Always advance valid counts on direct static decode (outside runner/graph
+        # capture, where decode_step owns the counter) so switching between explicit
+        # and implicit position_ids across steps never repeats a stale RoPE position.
+        if not cache._in_graph_capture:
+            if cache._has_padding_mask or cur_attn_mask is not None:
+                cache._static_valid_counts.add_(cur_valid.to(dtype=torch.long))
+            else:
+                cache._static_valid_counts.add_(1)
+
         if position_ids is not None:
             pos_ids = _normalize_pos_ids(position_ids)
         elif cache._has_padding_mask or cur_attn_mask is not None:
-            cache._static_valid_counts.add_(cur_valid.to(dtype=torch.long))
             pos_ids = (cache._static_valid_counts - 1).clamp(min=0)
         else:
-            cache._static_valid_counts.add_(1)
             pos_ids = pos_t.view(1, 1).expand(B, 1)
 
         return sdpa_attn_mask, cur_attn_mask, pos_ids, cap, True
@@ -1970,7 +1992,7 @@ class GQAAttention(nn.Module):
         past_len = 0
         if kv_cache is not None and cache_key is not None:
             if cache_key in kv_cache.kv:
-                past_len = kv_cache.kv[cache_key][0].shape[2]
+                past_len = kv_cache._kv_lens.get(cache_key, kv_cache.kv[cache_key][0].shape[2])
             k, v = kv_cache.update_kv(cache_key, k, v)
 
         sdpa_mask: Optional[torch.Tensor] = attn_mask
@@ -2700,21 +2722,23 @@ class BaseFactorizedLM(nn.Module):
         bounded = torch.clamp(raw, min=0.0, max=1.0)
         return bounded.to(dtype=out_dtype)
 
-    def project_quad_c_det_(self) -> None:
+    def project_quad_c_det_(self, skip: Optional[torch.Tensor] = None) -> None:
         """Clamp the raw `quad_c_det` parameter into the open projection interval.
 
-        Called by the Stage 1 trainers after every optimizer step. Device-side
-        only (no host sync). No-op when the Quad-RBF head is disabled. The
-        forward read stays soft-bounded to [0, 1] regardless (see
-        `_bounded_c_det`), so legacy checkpoints with out-of-range raw values
-        keep loading unchanged; this projection just pulls the raw parameter
-        back into the gradient-live region (see QUAD_C_DET_PROJ_MIN/MAX).
+        Called by trainers after optimizer steps. Device-side only (no host sync).
+        When `skip` is provided (0-D boolean/float tensor indicating a skipped
+        non-finite step), preserves `raw` unchanged on skipped steps.
         """
         raw = self.quad_c_det
         if raw is None:
             return
         with torch.no_grad():
-            raw.clamp_(QUAD_C_DET_PROJ_MIN, QUAD_C_DET_PROJ_MAX)
+            clamped = torch.clamp(raw, QUAD_C_DET_PROJ_MIN, QUAD_C_DET_PROJ_MAX)
+            if skip is not None:
+                skip_b = skip.to(device=raw.device, dtype=torch.bool).reshape(())
+                raw.copy_(torch.where(skip_b, raw, clamped))
+            else:
+                raw.copy_(clamped)
 
     def _project_logits_from_emb(
         self,
@@ -2746,27 +2770,32 @@ class BaseFactorizedLM(nn.Module):
         compile then fuses into the graph.
         """
         w = self.tok_emb.weight
-        # Bypass cache during training: the cached tensor retains its autograd graph,
-        # which is freed after the first micro-step's backward. Reusing it on the next
-        # micro-step (grad_accum > 1) causes "backward through the graph a second time".
-        # The cache is only safe for inference (no grad) where the graph is never built.
+        # Bypass cache during training (cached tensor would retain a freed graph)
+        # and under inference_mode (inference tensors cannot be reused later inside
+        # a normal grad-enabled forward with frozen embeddings).
         use_cache = (
             not torch.compiler.is_compiling()
+            and not torch.is_inference_mode_enabled()
             and not (torch.is_grad_enabled() and w.requires_grad)
         )
+        w_ptr = int(w.data_ptr())
+        w_ver = int(w._version)
         if use_cache:
             cache = getattr(self, "_quad_w_h2_cache", None)
             if (
                 cache is not None
-                and cache[0] == w._version
-                and cache[1] == w.dtype
-                and cache[2] == out_dtype
-                and cache[3].device == w.device
+                and len(cache) == 5
+                and cache[0] == w_ptr
+                and cache[1] == w_ver
+                and cache[2] == w.dtype
+                and cache[3] == out_dtype
+                and cache[4].device == w.device
+                and not cache[4].is_inference()
             ):
-                return cache[3]
+                return cache[4]
         w_h2 = quad_rbf_weight_h2(w, out_dtype)
-        if use_cache:
-            self._quad_w_h2_cache = (w._version, w.dtype, out_dtype, w_h2)
+        if use_cache and not w_h2.is_inference():
+            self._quad_w_h2_cache = (w_ptr, w_ver, w.dtype, out_dtype, w_h2)
         return w_h2
 
     def _quad_w2_mean(self, out_dtype: torch.dtype) -> torch.Tensor:
@@ -3486,6 +3515,13 @@ class LoopedTransformer(BaseFactorizedLM):
             else:
                 loopcd_early_r = min(max(loopcd_early_r, 0), R - 2)
 
+        if loopcd_active and loopcd_mode == "logits" and targets is not None and loopcd_mask_plausibility:
+            raise ValueError(
+                "loopcd_mask_plausibility=True cannot be combined with targets "
+                "(plausibility masking sets implausible logits to -inf, producing infinite CE loss); "
+                "pass loopcd_mask_plausibility=False for scoring."
+            )
+
         cache = past_key_values
         if use_cache and cache is None:
             cache = LoopedKVCache()
@@ -3903,7 +3939,7 @@ class LoopedTransformer(BaseFactorizedLM):
                 loopcd_active
                 and loopcd_mode == "logits"
                 and r == loopcd_early_r
-                and (return_logits or return_final_hidden or (cache is not None))
+                and (return_logits or return_final_hidden or (targets is not None) or (cache is not None))
             )
             # When KV caching is active, always execute the final-loop coda (r == R - 1)
             # so coda KV states stay synchronized with prelude/core even on prefill calls
@@ -3954,7 +3990,7 @@ class LoopedTransformer(BaseFactorizedLM):
                 if (
                     want_loss
                     or return_exit_hiddens
-                    or (need_loopcd_early and (return_logits or return_final_hidden))
+                    or (need_loopcd_early and (return_logits or return_final_hidden or (targets is not None)))
                     or (is_last and return_final_hidden)
                 ):
                     h_emb_r, q_emb_r = self.project_emb_and_quad(h_exit, res_exit)
@@ -3970,13 +4006,15 @@ class LoopedTransformer(BaseFactorizedLM):
                             exit_quad_hiddens.append(q_emb_r)
                     if want_loss:
                         assert w_r is not None
+                        use_loopcd_logits_ce = (
+                            is_last
+                            and loopcd_active
+                            and loopcd_mode == "logits"
+                            and loopcd_early_hidden is not None
+                        )
                         if is_last and return_logits:
                             final_logits = self._project_logits_from_emb(h_emb_r, q_emb_r)
-                            if (
-                                loopcd_active
-                                and loopcd_mode == "logits"
-                                and loopcd_early_hidden is not None
-                            ):
+                            if use_loopcd_logits_ce:
                                 early_logits = self._project_logits_from_emb(
                                     loopcd_early_hidden, loopcd_early_quad
                                 )
@@ -3995,6 +4033,52 @@ class LoopedTransformer(BaseFactorizedLM):
                                     z_loss_weight=float(getattr(self.cfg, "z_loss_weight", 0.0)),
                                 ),
                             )
+                        elif use_loopcd_logits_ce:
+                            # Score LoopCD-guided final logits in token chunks so
+                            # targets + loopcd_mode="logits" with return_logits=False
+                            # applies contrastive guidance without full [B,T,V] materialization.
+                            h_flat = h_emb_r.reshape(-1, h_emb_r.shape[-1])
+                            eh_flat = loopcd_early_hidden.reshape(-1, loopcd_early_hidden.shape[-1])
+                            q_flat = q_emb_r.reshape(-1, q_emb_r.shape[-1]) if q_emb_r is not None else None
+                            eq_flat = (
+                                loopcd_early_quad.reshape(-1, loopcd_early_quad.shape[-1])
+                                if loopcd_early_quad is not None
+                                else None
+                            )
+                            t_flat = targets.reshape(-1)
+                            V_sz = self.tok_emb.weight.shape[0]
+                            valid_all = (t_flat != -100) & (t_flat >= 0) & (t_flat < V_sz)
+                            denom_c = valid_all.sum().to(dtype=torch.float32).clamp(min=1.0)
+                            z_w_c = float(getattr(self.cfg, "z_loss_weight", 0.0))
+                            cs_c = max(1, int(getattr(self.cfg, "ce_chunk_size", 1024)))
+                            loss_sum_c = torch.zeros((), dtype=torch.float32, device=h_flat.device)
+                            for c0 in range(0, h_flat.shape[0], cs_c):
+                                c1 = min(c0 + cs_c, h_flat.shape[0])
+                                tc = t_flat[c0:c1]
+                                vc = valid_all[c0:c1]
+                                if not bool(vc.any()):
+                                    continue
+                                zf_c = self._project_logits_from_emb(
+                                    h_flat[c0:c1], None if q_flat is None else q_flat[c0:c1]
+                                )
+                                ze_c = self._project_logits_from_emb(
+                                    eh_flat[c0:c1], None if eq_flat is None else eq_flat[c0:c1]
+                                )
+                                z_guided_c = apply_loopcd_logits(
+                                    zf_c,
+                                    ze_c,
+                                    alpha=loopcd_alpha,
+                                    beta=loopcd_beta,
+                                    for_sampling=False,
+                                )
+                                tc_safe = tc.masked_fill(~vc, -100)
+                                loss_sum_c = loss_sum_c + F.cross_entropy(
+                                    z_guided_c.float(), tc_safe, ignore_index=-100, reduction="sum"
+                                )
+                                if z_w_c > 0.0:
+                                    lse_c = torch.logsumexp(z_guided_c.float(), dim=-1)
+                                    loss_sum_c = loss_sum_c + z_w_c * (lse_c * lse_c * vc.to(torch.float32)).sum()
+                            final_logits_ce = (w_r, loss_sum_c / denom_c)
                         else:
                             pending_ce.append((w_r, h_emb_r, q_emb_r, is_last))
                     elif is_last and return_logits:
@@ -4529,13 +4613,19 @@ def bucket_decode_capacity(
 ) -> int:
     """Round required sequence capacity up to a reusable bucket (128/256 multiples)."""
     n = max(1, int(needed_len))
+    if max_seq_len is not None:
+        max_len = int(max_seq_len)
+        if n > max_len:
+            raise ValueError(
+                f"Requested decode capacity {n} exceeds max_seq_len={max_len}"
+            )
     if n <= 128:
         bucket = 128
     elif n <= 512:
         bucket = ((n + 127) // 128) * 128
     else:
         bucket = ((n + 255) // 256) * 256
-    if max_seq_len is not None and int(max_seq_len) >= n:
+    if max_seq_len is not None:
         bucket = min(bucket, int(max_seq_len))
     return bucket
 
@@ -4608,6 +4698,7 @@ class CUDAGraphDecodeRunner:
         device: Optional[torch.device] = None,
         max_seq_len: Optional[int] = None,
         max_entries: int = 32,
+        max_kv_bytes: Optional[int] = None,
     ) -> None:
         self.model = model
         self._raw_model = self._unwrap_model(model)
@@ -4628,10 +4719,18 @@ class CUDAGraphDecodeRunner:
             else (int(cfg.max_seq_len) if cfg is not None and hasattr(cfg, "max_seq_len") else None)
         )
         self.max_entries = max(1, int(max_entries))
+        if max_kv_bytes is not None:
+            self.max_kv_bytes: Optional[int] = max(1, int(max_kv_bytes))
+        elif dev.type == "cuda":
+            self.max_kv_bytes = 2 * 1024 * 1024 * 1024  # 2 GiB KV cache cap on CUDA
+        else:
+            self.max_kv_bytes = None
         self.compatible = self.is_model_compatible(self._raw_model)
-        self._entries: dict[tuple[Any, ...], _DecodeGraphEntry] = {}
+        self._entries: OrderedDict[tuple[Any, ...], _DecodeGraphEntry] = OrderedDict()
         self._active_entry: Optional[_DecodeGraphEntry] = None
-        self._weight_ptrs: Optional[tuple[int, ...]] = None
+        self._weight_ptrs: Optional[tuple[Any, ...]] = None
+        # Shared runner-level Quad-RBF W_h2 buffer per dtype: (buf, w_ptr, w_ver)
+        self._shared_quad_h2: dict[torch.dtype, tuple[torch.Tensor, int, int]] = {}
         self._graph_pool: Optional[Any] = None
         self._warned_fallback: bool = False
         self._supports_loops: bool = False
@@ -4647,6 +4746,15 @@ class CUDAGraphDecodeRunner:
                     self._quad_proj_ok = "q_emb" in inspect.signature(proj).parameters
                 except (TypeError, ValueError):
                     self._quad_proj_ok = False
+            # Pre-size RoPE/NoPE tables to max_seq_len so later decode buckets never
+            # reallocate cached RoPE buffers underneath captured CUDA graphs.
+            if self.max_seq_len is not None and hasattr(self._raw_model, "rope"):
+                rope = self._raw_model.rope
+                if callable(getattr(rope, "ensure_capacity", None)):
+                    use_fused = bool(getattr(cfg, "use_fused_ops", True))
+                    nope_set = set(getattr(cfg, "nope_layer_indices", ())) if cfg is not None else set()
+                    init_dtype = torch.float32 if use_fused else self._resolve_compute_dtype()
+                    rope.ensure_capacity(self.max_seq_len, init_dtype, with_nope=bool(nope_set))
 
     @staticmethod
     def _unwrap_model(model: nn.Module) -> nn.Module:
@@ -4728,14 +4836,143 @@ class CUDAGraphDecodeRunner:
             )
         return nullcontext()
 
-    def _snapshot_weight_ptrs(self) -> tuple[int, ...]:
-        return tuple(p.data_ptr() for p in self._raw_model.parameters())
+    def _snapshot_weight_ptrs(self) -> tuple[Any, ...]:
+        param_ptrs = tuple(int(p.data_ptr()) for p in self._raw_model.parameters())
+        rope = getattr(self._raw_model, "rope", None)
+        if rope is not None and callable(getattr(rope, "buffer_signature", None)):
+            rope_sig = rope.buffer_signature()
+        elif rope is not None:
+            cos_c = getattr(rope, "cos_cached", None)
+            sin_c = getattr(rope, "sin_cached", None)
+            rope_sig = (
+                int(getattr(rope, "_cached_len", 0)),
+                int(cos_c.data_ptr()) if isinstance(cos_c, torch.Tensor) else 0,
+                int(sin_c.data_ptr()) if isinstance(sin_c, torch.Tensor) else 0,
+            )
+        else:
+            rope_sig = ()
+        quad_sig = tuple(
+            sorted(
+                (str(dt), int(buf.data_ptr()))
+                for dt, (buf, _, _) in self._shared_quad_h2.items()
+            )
+        )
+        return (param_ptrs, rope_sig, quad_sig)
+
+    @staticmethod
+    def _release_entry(entry: _DecodeGraphEntry) -> None:
+        entry.graph = None
+        entry.captured = False
+        entry.logits = None
+        entry.early_logits = None
+        entry.final_hidden = None
+        entry.early_hidden = None
+        entry.cache._kv_bufs.clear()
+        entry.cache.kv.clear()
+        entry.cache._kv_lens.clear()
+        entry.cache.conv_states.clear()
+        entry.cache.conv_eot_states.clear()
+        entry.cache.engram_canon_history = None
+
+    def _estimate_entry_kv_bytes(self, entry: _DecodeGraphEntry) -> int:
+        total = 0
+        for k_buf, v_buf in entry.cache._kv_bufs.values():
+            total += int(k_buf.numel() * k_buf.element_size())
+            total += int(v_buf.numel() * v_buf.element_size())
+        if total > 0:
+            return total
+        # Estimate before first prefill populates _kv_bufs.
+        cfg = getattr(self._raw_model, "cfg", None)
+        if cfg is None:
+            return 0
+        n_kv_heads = int(getattr(cfg, "n_kv_heads", getattr(cfg, "n_heads", 1)))
+        head_dim = int(getattr(cfg, "head_dim", getattr(cfg, "dim", 64) // max(1, int(getattr(cfg, "n_heads", 1)))))
+        if bool(getattr(cfg, "is_looped", False)):
+            loops = int(entry.num_loops if entry.num_loops is not None else getattr(cfg, "default_num_loops", 1))
+            n_layers = (
+                int(getattr(cfg, "n_prelude_layers", 0))
+                + int(getattr(cfg, "n_core_layers", 0)) * loops
+                + int(getattr(cfg, "n_coda_layers", 0))
+            )
+        else:
+            n_layers = int(getattr(cfg, "n_layers", 1))
+        elem_bytes = torch.empty((), dtype=entry.dtype).element_size()
+        return 2 * max(1, n_layers) * entry.batch_size * n_kv_heads * entry.capacity * head_dim * elem_bytes
+
+    def _evict_if_needed(self, *, keep_entry: Optional[_DecodeGraphEntry] = None) -> None:
+        while len(self._entries) > self.max_entries:
+            oldest_key, oldest = next(iter(self._entries.items()))
+            if oldest is keep_entry and len(self._entries) > 1:
+                self._entries.move_to_end(oldest_key)
+                oldest_key, oldest = next(iter(self._entries.items()))
+            self._entries.pop(oldest_key, None)
+            if oldest is self._active_entry:
+                self._active_entry = None
+            self._release_entry(oldest)
+        if self.max_kv_bytes is not None and len(self._entries) > 1:
+            total_bytes = sum(self._estimate_entry_kv_bytes(e) for e in self._entries.values())
+            while total_bytes > self.max_kv_bytes and len(self._entries) > 1:
+                oldest_key, oldest = next(iter(self._entries.items()))
+                if oldest is keep_entry:
+                    self._entries.move_to_end(oldest_key)
+                    oldest_key, oldest = next(iter(self._entries.items()))
+                    if oldest is keep_entry:
+                        break
+                total_bytes -= self._estimate_entry_kv_bytes(oldest)
+                self._entries.pop(oldest_key, None)
+                if oldest is self._active_entry:
+                    self._active_entry = None
+                self._release_entry(oldest)
 
     def invalidate_graphs(self) -> None:
-        """Drop captured CUDA graphs (called automatically if weight tensor pointers change)."""
+        """Drop captured CUDA graphs (called automatically if weight/RoPE pointers change)."""
+        for entry in self._entries.values():
+            self._release_entry(entry)
         self._entries.clear()
         self._active_entry = None
         self._graph_pool = None
+
+    def clear(self) -> None:
+        """Release all cached decode entries, KV buffers, and shared Quad-RBF buffers."""
+        self.invalidate_graphs()
+        self._shared_quad_h2.clear()
+        self._weight_ptrs = None
+
+    def _sync_shared_quad_h2(self, target_dtype: torch.dtype) -> Optional[torch.Tensor]:
+        raw = self._raw_model
+        if not bool(getattr(raw, "use_quad_rbf_head", False)):
+            return None
+        if not self._quad_proj_ok:
+            return None
+        w = raw.tok_emb.weight
+        w_ptr = int(w.data_ptr())
+        w_ver = int(w._version)
+        cached = self._shared_quad_h2.get(target_dtype)
+        if (
+            cached is not None
+            and cached[1] == w_ptr
+            and cached[2] == w_ver
+            and cached[0].shape == w.shape
+            and cached[0].dtype == target_dtype
+            and cached[0].device == w.device
+        ):
+            return cached[0]
+        fresh = quad_rbf_weight_h2(w, target_dtype).detach()
+        if (
+            cached is not None
+            and cached[0].shape == fresh.shape
+            and cached[0].dtype == fresh.dtype
+            and cached[0].device == fresh.device
+        ):
+            buf = cached[0]
+            buf.copy_(fresh)
+        else:
+            buf = fresh.clone()
+        self._shared_quad_h2[target_dtype] = (buf, w_ptr, w_ver)
+        # Clear any eager cache on the model too so prefill/external reads stay consistent.
+        if getattr(raw, "_quad_w_h2_cache", None) is not None:
+            raw._quad_w_h2_cache = None
+        return buf
 
     def _sync_entry_quad_h2(
         self, entry: _DecodeGraphEntry, target_dtype: Optional[torch.dtype] = None
@@ -4745,42 +4982,32 @@ class CUDAGraphDecodeRunner:
             return
         if not self._quad_proj_ok:
             return
-        w = raw.tok_emb.weight
-        cur_ver = int(w._version)
         desired_dtype = (
             target_dtype
             if target_dtype is not None
             else (entry.quad_w_h2_buf.dtype if entry.quad_w_h2_buf is not None else entry.dtype)
         )
-        if (
-            entry.quad_w_h2_buf is not None
-            and entry.quad_w_version == cur_ver
-            and entry.quad_w_h2_buf.dtype == desired_dtype
-            and entry.quad_w_h2_buf.device == w.device
-            and entry.quad_w_h2_buf.shape == w.shape
-        ):
+        old_buf = entry.quad_w_h2_buf
+        buf = self._sync_shared_quad_h2(desired_dtype)
+        if buf is None:
             return
-        fresh = quad_rbf_weight_h2(w, desired_dtype).detach()
-        if (
-            entry.quad_w_h2_buf is not None
-            and entry.quad_w_h2_buf.shape == fresh.shape
-            and entry.quad_w_h2_buf.dtype == fresh.dtype
-            and entry.quad_w_h2_buf.device == fresh.device
-        ):
-            entry.quad_w_h2_buf.copy_(fresh)
-        else:
-            entry.quad_w_h2_buf = fresh.clone()
-        entry.quad_w_version = cur_ver
-        # Clear any eager cache on the model too so prefill/external reads stay consistent.
-        if getattr(raw, "_quad_w_h2_cache", None) is not None:
-            raw._quad_w_h2_cache = None
+        if old_buf is not None and old_buf.data_ptr() != buf.data_ptr() and entry.captured:
+            entry.graph = None
+            entry.captured = False
+        entry.quad_w_h2_buf = buf
+        entry.quad_w_version = int(raw.tok_emb.weight._version)
 
     def sync_weights(self) -> bool:
-        """Verify weight pointers and refresh Quad-RBF `W_h2` buffers in-place after optimizer steps.
+        """Verify weight/RoPE pointers and refresh shared Quad-RBF `W_h2` buffers in-place.
 
-        Returns True if captured graphs had to be invalidated because a parameter storage
-        address changed; False if all weight addresses remained stable.
+        Returns True if captured graphs had to be invalidated because a parameter,
+        RoPE/NoPE, or Quad-RBF buffer storage address changed; False if all
+        addresses remained stable.
         """
+        # Refresh existing shared Quad-RBF buffers once per dtype (in-place when
+        # shape/device match) before taking the pointer snapshot.
+        for dt in list(self._shared_quad_h2.keys()):
+            self._sync_shared_quad_h2(dt)
         cur_ptrs = self._snapshot_weight_ptrs()
         if self._weight_ptrs is not None and cur_ptrs != self._weight_ptrs:
             self.invalidate_graphs()
@@ -4789,7 +5016,8 @@ class CUDAGraphDecodeRunner:
         if self._weight_ptrs is None:
             self._weight_ptrs = cur_ptrs
         for entry in self._entries.values():
-            self._sync_entry_quad_h2(entry)
+            if entry.quad_w_h2_buf is not None:
+                self._sync_entry_quad_h2(entry, target_dtype=entry.quad_w_h2_buf.dtype)
         return False
 
     @staticmethod
@@ -4862,10 +5090,8 @@ class CUDAGraphDecodeRunner:
         )
         entry = self._entries.get(key)
         if entry is not None:
+            self._entries.move_to_end(key)
             return entry
-        if len(self._entries) >= self.max_entries:
-            oldest_key = next(iter(self._entries))
-            self._entries.pop(oldest_key, None)
         cache = LoopedKVCache(static_capacity=capacity)
         cache._ensure_static_buffers(batch_size, self.device)
         cache_pos = torch.zeros((1,), dtype=torch.long, device=self.device)
@@ -4889,6 +5115,7 @@ class CUDAGraphDecodeRunner:
             valid_mask=torch.ones((batch_size, 1), dtype=torch.bool, device=self.device),
         )
         self._entries[key] = entry
+        self._evict_if_needed(keep_entry=entry)
         return entry
 
     def _build_forward_kwargs(self, entry: _DecodeGraphEntry) -> dict[str, Any]:
@@ -5056,11 +5283,26 @@ class CUDAGraphDecodeRunner:
         """Prefill prompt tokens into the bucketed static KV cache and return step-0 logits."""
         if not self.compatible:
             raise RuntimeError("CUDAGraphDecodeRunner requires a compatible factorized LM")
-        self.sync_weights()
         B, P = prompt_ids.shape
         compute_dtype = self._resolve_compute_dtype(dtype)
         needed = P + max(1, int(max_new_tokens))
+        if self.max_seq_len is not None and needed > self.max_seq_len:
+            raise ValueError(
+                f"Requested decode capacity {needed} (prompt_len={P}, max_new_tokens={max_new_tokens}) "
+                f"exceeds max_seq_len={self.max_seq_len}"
+            )
         bucket = bucket_decode_capacity(needed, max_seq_len=self.max_seq_len)
+
+        raw = self._raw_model
+        cfg = getattr(raw, "cfg", None)
+        use_fused = bool(getattr(cfg, "use_fused_ops", True))
+        nope_set = set(getattr(cfg, "nope_layer_indices", ())) if cfg is not None else set()
+        rope_dtype = torch.float32 if use_fused else compute_dtype
+        raw.rope.ensure_capacity(bucket, rope_dtype, with_nope=bool(nope_set))
+        # Verify pointers AFTER ensure_capacity so any RoPE/NoPE table reallocation
+        # invalidates previously captured graphs before entry reuse.
+        self.sync_weights()
+
         entry = self._get_or_create_entry(
             batch_size=B,
             capacity=bucket,
@@ -5077,13 +5319,6 @@ class CUDAGraphDecodeRunner:
         entry.cache.set_pos_tensor(entry.cache_pos)
         entry.cache_pos.zero_()
 
-        raw = self._raw_model
-        cfg = getattr(raw, "cfg", None)
-        use_fused = bool(getattr(cfg, "use_fused_ops", True))
-        nope_set = set(getattr(cfg, "nope_layer_indices", ())) if cfg is not None else set()
-        rope_dtype = torch.float32 if use_fused else compute_dtype
-        raw.rope.ensure_capacity(bucket, rope_dtype, with_nope=bool(nope_set))
-
         kw = self._build_forward_kwargs(entry)
         if attention_mask is not None:
             kw["attention_mask"] = attention_mask
@@ -5093,8 +5328,10 @@ class CUDAGraphDecodeRunner:
             q_last_full = getattr(out, "final_quad_hidden", None)
             if q_last_full is not None and self._quad_proj_ok:
                 self._sync_entry_quad_h2(entry, target_dtype=q_last_full.dtype)
+                self._weight_ptrs = self._snapshot_weight_ptrs()
             logits, early_logits, final_h, early_h = self._project_from_output(entry, out)
 
+        self._evict_if_needed(keep_entry=entry)
         self._active_entry = entry
         return DecodeStepOutput(
             logits=logits,
@@ -5130,6 +5367,21 @@ class CUDAGraphDecodeRunner:
             )
 
         self._sync_entry_quad_h2(entry)
+        cur_ptrs = self._snapshot_weight_ptrs()
+        if self._weight_ptrs is not None and cur_ptrs != self._weight_ptrs:
+            # Weight, RoPE/NoPE, or Quad-RBF buffer address changed since capture;
+            # invalidate stale graphs while keeping the active cache intact.
+            for other_key in list(self._entries.keys()):
+                if self._entries[other_key] is not entry:
+                    self._release_entry(self._entries.pop(other_key))
+            entry.graph = None
+            entry.captured = False
+            entry.capture_failed = False
+            self._graph_pool = None
+            self._weight_ptrs = cur_ptrs
+        elif self._weight_ptrs is None:
+            self._weight_ptrs = cur_ptrs
+
         entry.input_ids.copy_(input_ids)
         if valid_mask is not None:
             vm = valid_mask.to(device=self.device, dtype=torch.bool)
@@ -5141,22 +5393,30 @@ class CUDAGraphDecodeRunner:
             entry.valid_mask.fill_(True)
 
         assert entry.cache._static_valid_counts is not None
+        # Always advance valid counts so subsequent implicit position_ids steps
+        # stay aligned even after an explicit position_ids step.
+        entry.cache._static_valid_counts.add_(entry.valid_mask.to(dtype=torch.long))
         if position_ids is not None:
             pos = position_ids.to(device=self.device, dtype=torch.long)
             if pos.ndim == 1:
                 pos = pos.unsqueeze(1)
             entry.pos_ids.copy_(pos)
         else:
-            entry.cache._static_valid_counts.add_(entry.valid_mask.to(dtype=torch.long))
             entry.pos_ids.copy_((entry.cache._static_valid_counts - 1).clamp(min=0))
+
+        def _advance_active_cache() -> None:
+            entry.cache_pos.add_(1)
+            entry.cache.seq_len += 1
+            new_len = entry.cache.seq_len
+            for k in entry.cache.kv:
+                entry.cache._kv_lens[k] = new_len
 
         if self._can_capture_cuda_graph() and not entry.capture_failed:
             if not entry.captured:
                 self._capture_entry(entry)
             if entry.captured and entry.graph is not None:
                 entry.graph.replay()
-                entry.cache_pos.add_(1)
-                entry.cache.seq_len += 1
+                _advance_active_cache()
                 assert entry.logits is not None
                 return DecodeStepOutput(
                     logits=entry.logits,
@@ -5171,8 +5431,7 @@ class CUDAGraphDecodeRunner:
             self._run_static_step_body(entry, allocate_outputs=(entry.logits is None))
         finally:
             entry.cache._in_graph_capture = False
-        entry.cache_pos.add_(1)
-        entry.cache.seq_len += 1
+        _advance_active_cache()
         assert entry.logits is not None
         return DecodeStepOutput(
             logits=entry.logits,
