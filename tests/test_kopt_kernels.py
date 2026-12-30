@@ -947,3 +947,88 @@ def test_kd_z_loss_triton_parity_detaches_leaf_tensors():
     for name in ("x", "q", "w", "b", "c"):
         assert f"{name} = {name}.detach().to(device).requires_grad_(True)" in kd_src
     assert "x.to(device), q.to(device)" not in kd_src
+
+
+def test_triton_kernels_no_return_continue_break_in_loops():
+    """No @triton.jit kernel may use return, continue, or break inside a for/while loop."""
+    for rel in ("fused_ops.py", "triton_ce.py", "triton_kd.py", "sparse_adamw.py"):
+        src = _read_src(rel)
+        tree = ast.parse(src)
+        for node in ast.walk(tree):
+            if not isinstance(node, ast.FunctionDef):
+                continue
+            is_triton = any(
+                "triton" in ast.unparse(d) and "jit" in ast.unparse(d)
+                for d in node.decorator_list
+            )
+            if not is_triton:
+                continue
+
+            def _scan(stmts, in_loop: bool = False):
+                for stmt in stmts:
+                    if isinstance(stmt, (ast.For, ast.While)):
+                        _scan(stmt.body, True)
+                        _scan(stmt.orelse, in_loop)
+                    elif isinstance(stmt, ast.If):
+                        _scan(stmt.body, in_loop)
+                        _scan(stmt.orelse, in_loop)
+                    elif isinstance(stmt, (ast.Return, ast.Continue, ast.Break)) and in_loop:
+                        raise AssertionError(
+                            f"{rel}:{stmt.lineno} in {node.name}: {type(stmt).__name__} inside loop "
+                            "raises UnsupportedLanguageConstruct in Triton"
+                        )
+
+            _scan(node.body)
+
+
+def test_ple_residual_backward_uses_custom_op_for_compile():
+    """_ple_residual_backward must dispatch Triton prologue via a registered custom_op with fake."""
+    src = _read_src("fused_ops.py")
+    bwd_src = _fn_src(src, "_ple_residual_backward")
+    assert "_ple_residual_bwd_prologue_kernel[" not in bwd_src
+    assert "_fused_ple_residual_bwd_prologue_op(" in bwd_src
+    assert "looped_engram::fused_ple_residual_bwd_prologue" in src
+
+    # Exercise torch.compile forward+backward tracing on CPU/CUDA (FakeTensor path).
+    torch.manual_seed(202)
+    dev = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    dtype = torch.bfloat16 if dev.type == "cuda" else torch.float32
+    hn = torch.randn(4, 16, 32, device=dev, dtype=dtype, requires_grad=True)
+    v = torch.randn(4, 16, 32, device=dev, dtype=dtype, requires_grad=True)
+    gw = torch.randn(32, 32, device=dev, dtype=dtype, requires_grad=True)
+    gb = torch.randn(32, device=dev, dtype=dtype, requires_grad=True)
+
+    fn = torch.compile(
+        lambda a, b, w, bias: fused_ops.fused_ple_residual(a, b, w, bias, 0.35),
+        backend="inductor" if dev.type == "cuda" else "aot_eager",
+    )
+    y = fn(hn, v, gw, gb)
+    y.sum().backward()
+    assert hn.grad is not None and v.grad is not None and gw.grad is not None and gb.grad is not None
+    assert torch.isfinite(hn.grad).all() and torch.isfinite(v.grad).all()
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required for Triton sparse optimizer kernels")
+def test_sparse_adamw_and_lazy_lion_dense_grad_cuda_parity():
+    """Dense-grad Triton sparse AdamW and Lazy Lion compile and match CPU reference on CUDA."""
+    from sparse_adamw import row_sparse_adamw_step_param, row_sparse_lazy_lion_step_param
+
+    torch.manual_seed(99)
+    device = torch.device("cuda")
+    active = torch.tensor([0, 7, 15, 63, 64, 511, 1023], device=device)
+    for fn in (row_sparse_adamw_step_param, row_sparse_lazy_lion_step_param):
+        p_gpu = torch.randn(1024, 32, device=device, dtype=torch.float32)
+        g_gpu = torch.zeros_like(p_gpu)
+        g_gpu[active] = torch.randn(active.numel(), 32, device=device, dtype=torch.float32)
+        p_cpu = p_gpu.cpu().clone()
+        p_gpu.grad = g_gpu
+        p_cpu.grad = g_gpu.cpu().clone()
+        st_g, st_c = {}, {}
+        for _ in range(3):
+            if fn is row_sparse_adamw_step_param:
+                fn(p_gpu, st_g, lr=1e-3, beta1=0.9, beta2=0.95, eps=1e-8, weight_decay=0.0)
+                fn(p_cpu, st_c, lr=1e-3, beta1=0.9, beta2=0.95, eps=1e-8, weight_decay=0.0)
+            else:
+                fn(p_gpu, st_g, lr=1e-3, beta1=0.9, beta2=0.95, weight_decay=0.0)
+                fn(p_cpu, st_c, lr=1e-3, beta1=0.9, beta2=0.95, weight_decay=0.0)
+        torch.testing.assert_close(p_gpu.cpu(), p_cpu, rtol=1e-5, atol=1e-5)
