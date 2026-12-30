@@ -130,8 +130,8 @@ def test_triton_ce_quad_acc_fold_and_dual_serialization_static():
     src = _read_src("triton_ce.py")
     for kname in (
         "_quad_rbf_ce_fwd_kernel",
-        "_quad_rbf_ce_dx_kernel",
-        "_quad_rbf_ce_dw_kernel",
+        "cutlass_quad_rbf_ce_dx_kernel",
+        "cutlass_quad_rbf_ce_dw_kernel",
         "_dual_quad_rbf_ce_fwd_kernel",
         "_dual_quad_rbf_ce_dx_kernel",
         "_dual_quad_rbf_ce_dw_kernel",
@@ -413,8 +413,13 @@ def test_ple_residual_non_pow2_dim_parity(dim, dtype):
     assert "(dim % 16) == 0" in op_src
     assert "BLOCK_N = 128" in op_src
     assert "grid = (triton.cdiv(dim, BLOCK_D), triton.cdiv(N, BLOCK_N))" in op_src
-    k_fwd = _fn_src(src, "_ple_residual_kernel")
+    k_fwd = _fn_src(src, "cutlass_ple_residual_kernel")
     assert "pid_d = tl.program_id(0)" in k_fwd and "pid_n = tl.program_id(1)" in k_fwd
+    if fused_ops.HAS_TRITON:
+        assert fused_ops._ple_residual_kernel is fused_ops.cutlass_ple_residual_kernel
+    if triton_ce.HAS_TRITON:
+        assert triton_ce._quad_rbf_ce_dx_kernel is triton_ce.cutlass_quad_rbf_ce_dx_kernel
+        assert triton_ce._quad_rbf_ce_dw_kernel is triton_ce.cutlass_quad_rbf_ce_dw_kernel
     k_bwd = _fn_src(src, "_ple_residual_bwd_prologue_kernel")
     assert "pid_d = tl.program_id(0)" in k_bwd and "pid_n = tl.program_id(1)" in k_bwd
 
@@ -1002,10 +1007,23 @@ def test_ple_residual_backward_uses_custom_op_for_compile():
         lambda a, b, w, bias: fused_ops.fused_ple_residual(a, b, w, bias, 0.35),
         backend="inductor" if dev.type == "cuda" else "aot_eager",
     )
+    hn_ref = hn.detach().clone().requires_grad_(True)
+    v_ref = v.detach().clone().requires_grad_(True)
+    gw_ref = gw.detach().clone().requires_grad_(True)
+    gb_ref = gb.detach().clone().requires_grad_(True)
+    y_ref = fused_ops.ple_residual_ref(hn_ref, v_ref, gw_ref, gb_ref, 0.35)
+    y_ref.sum().backward()
+
     y = fn(hn, v, gw, gb)
     y.sum().backward()
     assert hn.grad is not None and v.grad is not None and gw.grad is not None and gb.grad is not None
     assert torch.isfinite(hn.grad).all() and torch.isfinite(v.grad).all()
+    tol = 2e-2 if dtype == torch.bfloat16 else 1e-4
+    torch.testing.assert_close(y, y_ref, rtol=tol, atol=tol)
+    torch.testing.assert_close(hn.grad, hn_ref.grad, rtol=tol, atol=tol)
+    torch.testing.assert_close(v.grad, v_ref.grad, rtol=tol, atol=tol)
+    torch.testing.assert_close(gw.grad, gw_ref.grad, rtol=tol, atol=tol)
+    torch.testing.assert_close(gb.grad, gb_ref.grad, rtol=tol, atol=tol)
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required for Triton sparse optimizer kernels")

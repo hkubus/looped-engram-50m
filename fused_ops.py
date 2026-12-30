@@ -3671,7 +3671,7 @@ def ple_residual_ref(
 if HAS_TRITON:
 
     @triton.jit
-    def _ple_residual_kernel(
+    def cutlass_ple_residual_kernel(
         HN_ptr,
         V_ptr,
         GW_ptr,
@@ -3735,6 +3735,8 @@ if HAS_TRITON:
             out.to(OUT_ptr.dtype.element_ty),
             mask=n_mask[:, None] & d_mask[None, :],
         )
+
+    _ple_residual_kernel = cutlass_ple_residual_kernel
 
     @triton.jit
     def _ple_residual_bwd_prologue_kernel(
@@ -3894,7 +3896,7 @@ def _fused_ple_residual_op(
     BLOCK_N = 128
     BLOCK_D = 64 if dim >= 64 else (32 if dim >= 32 else 16)
     grid = (triton.cdiv(dim, BLOCK_D), triton.cdiv(N, BLOCK_N))
-    _ple_residual_kernel[grid](
+    cutlass_ple_residual_kernel[grid](
         h2,
         v2,
         w2,
@@ -4061,6 +4063,11 @@ def _ple_residual_backward(ctx, grad_out):
         if needs_da:
             with torch.amp.autocast(device_type=h2.device.type, enabled=False):
                 if needs_dh:
+                    w_mm = (
+                        gate_weight
+                        if gate_weight.dtype == h2.dtype
+                        else gate_weight.to(h2.dtype)
+                    )
                     dh = (da2 @ w_mm.float()).to(dtype=h_n.dtype).view(orig_shape)
                 if needs_dw:
                     dw = (da2.t() @ h2.float()).to(dtype=gate_weight.dtype)
