@@ -32,6 +32,7 @@ from __future__ import annotations
 
 import bisect
 import hashlib
+import hmac
 import json
 import os
 import queue
@@ -72,7 +73,10 @@ FLAG_COMPACT_STRIDE2 = 1 << 3
 # standard zstd decompressor (`zstd -d`, `read_logit_shard`) transparently skips it.
 ZSTD_SKIPPABLE_MAGIC = 0x184D2A5E
 BLOCK_INDEX_MAGIC = b"LEKDIDX1"
-BLOCK_INDEX_FOOTER_MAGIC = b"LEKDFTR1"
+BLOCK_INDEX_FOOTER_MAGIC = b"LEKDFTR1"  # legacy v1 index (no digest; untrusted -> legacy scan)
+BLOCK_INDEX_FOOTER_MAGIC_V2 = b"LEKDFTR2"  # authenticated v2 index (sha256 digest)
+BLOCK_INDEX_VERSION = 2
+BLOCK_INDEX_DIGEST_SIZE = 32
 BLOCK_INDEX_HEADER_STRUCT = struct.Struct("<8sIIII")
 BLOCK_INDEX_ENTRY_STRUCT = struct.Struct("<QQQ")
 BLOCK_INDEX_FOOTER_STRUCT = struct.Struct("<Q8s")
@@ -315,7 +319,12 @@ def _normalize_write_arrays(
         if tgt_np.shape != in_np.shape:
             raise ValueError(f"target_ids shape {tgt_np.shape} != input_ids shape {in_np.shape}")
         # Pack compactly as (N, T+1) when target_ids == shifted input_ids without ignore masks.
-        if seq_len >= 2 and np.array_equal(tgt_np[:, :-1], in_np[:, 1:]) and int(tgt_np[:, -1].min()) >= 0:
+        if num_seqs == 0:
+            # [P3] Empty shard guard: avoid zero-size min() and write a valid empty shard.
+            tok_primary = np.empty((0, seq_len + 1), dtype=np.int32)
+            tok_secondary = None
+            flags = 0
+        elif seq_len >= 2 and np.array_equal(tgt_np[:, :-1], in_np[:, 1:]) and int(tgt_np[:, -1].min()) >= 0:
             tok_primary = np.empty((num_seqs, seq_len + 1), dtype=np.int32)
             tok_primary[:, :-1] = in_np
             tok_primary[:, -1] = tgt_np[:, -1]
@@ -331,6 +340,12 @@ def _normalize_write_arrays(
 
     ids_np = _to_np(topk_ids, np.int32)
     lp_np = _to_np(topk_logprobs, np.float16)
+    # [P1-17] Never publish non-finite log-probs (including finite inputs that
+    # underflowed to fp16 -inf): fail loudly before any tmp file is written.
+    if lp_np.size > 0 and not bool(np.isfinite(lp_np).all()):
+        raise ValueError(
+            "topk_logprobs contains non-finite values after float16 cast; refusing to publish corrupt shard"
+        )
 
     if ids_np.ndim == 3:
         if ids_np.shape[0] != num_seqs or ids_np.shape[1] != lsteps:
@@ -402,6 +417,10 @@ def _prepare_logit_shard_parts(
     if topk_logz is not None:
         arr = topk_logz.detach().cpu().numpy() if isinstance(topk_logz, torch.Tensor) else topk_logz
         logz_np = np.ascontiguousarray(arr, dtype=np.float16)
+        if logz_np.size > 0 and not bool(np.isfinite(logz_np).all()):
+            raise ValueError(
+                "topk_logz contains non-finite values after float16 cast; refusing to publish corrupt shard"
+            )
         if logz_np.ndim == 2:
             if logz_np.shape != (num_seqs, lsteps):
                 raise ValueError(
@@ -440,13 +459,20 @@ def _prepare_logit_shard_parts(
         num_logit_positions=int(expected_pos),
         flags=flags,
     )
-    parts: list[bytes | memoryview] = [hdr.pack(), memoryview(tok_primary).cast("B")]
+    def _part_bytes(arr: np.ndarray) -> bytes | memoryview:
+        # [P3] zero-sequence shards have empty arrays whose memoryview cannot be
+        # cast with a zero dimension; use an empty bytes part instead.
+        if arr.size == 0:
+            return b""
+        return memoryview(arr).cast("B")
+
+    parts: list[bytes | memoryview] = [hdr.pack(), _part_bytes(tok_primary)]
     if tok_secondary is not None:
-        parts.append(memoryview(tok_secondary).cast("B"))
-    parts.append(memoryview(ids_np).cast("B"))
-    parts.append(memoryview(lp_np).cast("B"))
+        parts.append(_part_bytes(tok_secondary))
+    parts.append(_part_bytes(ids_np))
+    parts.append(_part_bytes(lp_np))
     if logz_np is not None:
-        parts.append(memoryview(logz_np).cast("B"))
+        parts.append(_part_bytes(logz_np))
     total_raw = sum(len(p) for p in parts)
     return hdr, parts, total_raw
 
@@ -509,25 +535,37 @@ def _pack_block_index_skippable_frame(
     entries: list[tuple[int, int, int]],
     num_regions: int,
 ) -> bytes:
-    """Serialize a block seek index inside an RFC 8878 Zstd skippable frame."""
+    """Serialize an authenticated block seek index inside an RFC 8878 Zstd skippable frame.
+
+    [P0-8] The index payload is bound to a SHA-256 digest over its header+entries so
+    any corrupted `comp_off` / `raw_off` / `raw_sz` (e.g. pointing a region at another
+    region's zstd frame) is rejected on read and the reader safely falls back to the
+    legacy linear scan instead of silently returning wrong shard data.
+    """
     header = BLOCK_INDEX_HEADER_STRUCT.pack(
-        BLOCK_INDEX_MAGIC, 1, int(num_regions), len(entries), 0
+        BLOCK_INDEX_MAGIC, BLOCK_INDEX_VERSION, int(num_regions), len(entries), 0
     )
     body = b"".join(
         BLOCK_INDEX_ENTRY_STRUCT.pack(int(raw_off), int(comp_off), int(raw_sz))
         for raw_off, comp_off, raw_sz in entries
     )
-    payload_len = len(header) + len(body) + BLOCK_INDEX_FOOTER_STRUCT.size
-    footer = BLOCK_INDEX_FOOTER_STRUCT.pack(payload_len, BLOCK_INDEX_FOOTER_MAGIC)
+    digest = hashlib.sha256(header + body).digest()
+    payload_len = (
+        len(header) + len(body) + len(digest) + BLOCK_INDEX_FOOTER_STRUCT.size
+    )
+    footer = BLOCK_INDEX_FOOTER_STRUCT.pack(payload_len, BLOCK_INDEX_FOOTER_MAGIC_V2)
     skippable_hdr = struct.pack("<II", ZSTD_SKIPPABLE_MAGIC, payload_len)
-    return skippable_hdr + header + body + footer
+    return skippable_hdr + header + body + digest + footer
 
 
 def _read_block_index(path: Path) -> Optional[list[tuple[int, int, int]]]:
     """Read trailing RFC 8878 skippable-frame block index from a `.zst` shard, if present.
 
     Returns a sorted list of `(raw_offset, comp_offset, raw_size)` entries, or `None`
-    for legacy single-frame shards (preserving 100% backward compatibility).
+    for legacy single-frame shards or any index that fails structural / digest
+    validation (caller then falls back to the legacy linear scan, which is always
+    safe because it decodes from byte 0). Legacy v1 indexes without a digest are
+    treated as untrusted and also fall back to the linear scan.
     """
     try:
         file_size = path.stat().st_size
@@ -540,10 +578,11 @@ def _read_block_index(path: Path) -> Optional[list[tuple[int, int, int]]]:
             if len(ftr_bytes) != BLOCK_INDEX_FOOTER_STRUCT.size:
                 return None
             payload_len, ftr_magic = BLOCK_INDEX_FOOTER_STRUCT.unpack(ftr_bytes)
-            if ftr_magic != BLOCK_INDEX_FOOTER_MAGIC:
+            if ftr_magic != BLOCK_INDEX_FOOTER_MAGIC_V2:
+                # Legacy v1 / unknown footer: unauthenticated, fall back to linear scan.
                 return None
             frame_total = 8 + int(payload_len)
-            if payload_len < BLOCK_INDEX_HEADER_STRUCT.size + BLOCK_INDEX_FOOTER_STRUCT.size:
+            if payload_len < BLOCK_INDEX_HEADER_STRUCT.size + BLOCK_INDEX_DIGEST_SIZE + BLOCK_INDEX_FOOTER_STRUCT.size:
                 return None
             if frame_total > file_size:
                 return None
@@ -560,25 +599,47 @@ def _read_block_index(path: Path) -> Optional[list[tuple[int, int, int]]]:
         idx_magic, idx_ver, _num_regions, num_entries, _reserved = (
             BLOCK_INDEX_HEADER_STRUCT.unpack_from(payload, 0)
         )
-        if idx_magic != BLOCK_INDEX_MAGIC or idx_ver != 1:
+        if idx_magic != BLOCK_INDEX_MAGIC or idx_ver != BLOCK_INDEX_VERSION:
             return None
+        body_len = int(num_entries) * BLOCK_INDEX_ENTRY_STRUCT.size
         expected_len = (
             BLOCK_INDEX_HEADER_STRUCT.size
-            + int(num_entries) * BLOCK_INDEX_ENTRY_STRUCT.size
+            + body_len
+            + BLOCK_INDEX_DIGEST_SIZE
             + BLOCK_INDEX_FOOTER_STRUCT.size
         )
         if expected_len != int(payload_len):
             return None
+        body_end = BLOCK_INDEX_HEADER_STRUCT.size + body_len
+        stored_digest = payload[body_end : body_end + BLOCK_INDEX_DIGEST_SIZE]
+        calc_digest = hashlib.sha256(payload[:body_end]).digest()
+        if not hmac.compare_digest(stored_digest, calc_digest):
+            return None
         entries: list[tuple[int, int, int]] = []
         off = BLOCK_INDEX_HEADER_STRUCT.size
         prev_raw = -1
-        for _ in range(int(num_entries)):
+        prev_sz = 0
+        prev_comp = -1
+        for i in range(int(num_entries)):
             raw_off, comp_off, raw_sz = BLOCK_INDEX_ENTRY_STRUCT.unpack_from(payload, off)
             off += BLOCK_INDEX_ENTRY_STRUCT.size
-            if raw_off < prev_raw or comp_off >= file_size:
+            raw_off = int(raw_off)
+            comp_off = int(comp_off)
+            raw_sz = int(raw_sz)
+            if raw_sz <= 0 or comp_off < 0 or comp_off >= file_size:
                 return None
+            if i == 0:
+                if raw_off != 0 or comp_off != 0:
+                    return None
+            else:
+                if raw_off != prev_raw + prev_sz:
+                    return None
+                if comp_off <= prev_comp:
+                    return None
             prev_raw = raw_off
-            entries.append((int(raw_off), int(comp_off), int(raw_sz)))
+            prev_sz = raw_sz
+            prev_comp = comp_off
+            entries.append((raw_off, comp_off, raw_sz))
         return entries
     except OSError:
         return None
@@ -889,9 +950,26 @@ class AsyncLogitShardWriter:
         with self._lock:
             return self._sha256_by_path.get(Path(path))
 
+    def _set_error(self, err: BaseException) -> None:
+        with self._lock:
+            # [P2-18] Preserve the FIRST error; later failures are ignored.
+            if self._error is None:
+                self._error = err
+
     def _raise_if_failed(self) -> None:
-        if self._error is not None:
-            raise RuntimeError(f"AsyncLogitShardWriter failed: {self._error}") from self._error
+        with self._lock:
+            err = self._error
+        if err is not None:
+            raise RuntimeError(f"AsyncLogitShardWriter failed: {err}") from err
+
+    def _drain_queue(self) -> None:
+        """Discard queued work, marking each item done so `flush()`/`join()` cannot hang."""
+        while True:
+            try:
+                self._q.get_nowait()
+            except queue.Empty:
+                return
+            self._q.task_done()
 
     def _worker(self) -> None:
         while True:
@@ -924,9 +1002,13 @@ class AsyncLogitShardWriter:
                 if self.on_shard_complete is not None:
                     self.on_shard_complete(path, hdr, raw_sz, comp_sz)
             except BaseException as err:
-                self._error = err
-            finally:
+                # [P2-18] Keep first error, drop the remaining backlog without
+                # processing it, and stop the worker so failures surface promptly.
+                self._set_error(err)
                 self._q.task_done()
+                self._drain_queue()
+                return
+            self._q.task_done()
 
     def submit(
         self,
@@ -948,26 +1030,31 @@ class AsyncLogitShardWriter:
         if self._closed:
             raise RuntimeError("Cannot submit to closed AsyncLogitShardWriter")
         self._raise_if_failed()
-        self._q.put(
-            {
-                "path": Path(path),
-                "teacher": teacher,
-                "vocab_size": vocab_size,
-                "stride": stride,
-                "topk_ids": topk_ids,
-                "topk_logprobs": topk_logprobs,
-                "tokens": tokens,
-                "input_ids": input_ids,
-                "target_ids": target_ids,
-                "topk_logz": topk_logz,
-                "gold_included": gold_included,
-                "compact_stride2": compact_stride2,
-                "version": version,
-            }
-        )
+        item = {
+            "path": Path(path),
+            "teacher": teacher,
+            "vocab_size": vocab_size,
+            "stride": stride,
+            "topk_ids": topk_ids,
+            "topk_logprobs": topk_logprobs,
+            "tokens": tokens,
+            "input_ids": input_ids,
+            "target_ids": target_ids,
+            "topk_logz": topk_logz,
+            "gold_included": gold_included,
+            "compact_stride2": compact_stride2,
+            "version": version,
+        }
+        while True:
+            try:
+                self._q.put(item, timeout=0.05)
+                break
+            except queue.Full:
+                self._raise_if_failed()
         self._raise_if_failed()
 
     def flush(self) -> None:
+        self._raise_if_failed()
         self._q.join()
         self._raise_if_failed()
 
@@ -980,8 +1067,17 @@ class AsyncLogitShardWriter:
         if self._closed:
             return
         self._closed = True
-        self._q.put(None)
+        # Stop accepting new work and wake the worker; if the worker already
+        # failed it drains/exits on its own, so never block forever on a full queue.
+        while self._error is None:
+            try:
+                self._q.put(None, timeout=0.05)
+                break
+            except queue.Full:
+                continue
         self._thread.join()
+        if self._error is not None:
+            self._drain_queue()
         self._raise_if_failed()
 
     def __enter__(self) -> "AsyncLogitShardWriter":
@@ -1945,6 +2041,11 @@ class _ShardChunkReader:
     buffers. Entire GB-scale shards are never decompressed into RAM. When the
     `zstandard` package is unavailable it falls back to whole-shard decompression via
     `read_logit_shard` (same interface, higher memory, `streaming=False`).
+
+    [P1-15] PID/fork-safe: after `os.fork()` the child detects the PID change and
+    closes its inherited file descriptors / zstd stream state, reopening them at the
+    current sequence position so parent and child read independently without sharing
+    a corrupted decompressor offset.
     """
 
     def __init__(
@@ -1959,41 +2060,52 @@ class _ShardChunkReader:
     ) -> None:
         self.path = Path(path)
         self.validate_values = bool(validate_values)
+        self._chunk_target_bytes = int(chunk_target_bytes)
+        self._want_logz = bool(want_logz)
         self._closed = False
         self._whole: Optional[LogitShardData] = None
         self._regions: list[dict[str, Any]] = []
+        self._block_index: Optional[list[tuple[int, int, int]]] = None
+        self.indexed = False
+        self.streaming = _zstd is not None
         self._pos = 0
+        self._pid = os.getpid()
+        self.header: Optional[LogitShardHeader] = None
+        start_seq = int(start_seq)
         if _zstd is None:
             self._whole = read_logit_shard(self.path, validate_values=validate_values)
             self.header = self._whole.header
             self.streaming = False
-            start_seq = int(start_seq)
+            self.indexed = False
             if start_seq < 0 or start_seq > self.header.num_seqs:
                 raise ValueError(
                     f"start_seq {start_seq} outside [0, {self.header.num_seqs}] for {self.path}"
                 )
             self._pos = start_seq
             return
-        self.streaming = True
         if header is not None:
             # caller already read the header (avoids a second decompress pass)
             hdr = header
-            hdr_end = HEADER_STRUCT.size + len(hdr.teacher.encode("utf-8"))
         else:
             probe = _ZstdRegionStream(self.path, 0)
             try:
                 fixed = probe.read_exact(HEADER_STRUCT.size)
                 teacher_len = HEADER_STRUCT.unpack_from(fixed, 0)[9]
-                hdr, hdr_end = LogitShardHeader.unpack(fixed + probe.read_exact(teacher_len))
+                hdr, _hdr_end = LogitShardHeader.unpack(fixed + probe.read_exact(teacher_len))
             finally:
                 probe.close()
         self.header = hdr
+        if start_seq < 0 or start_seq > hdr.num_seqs:
+            raise ValueError(f"start_seq {start_seq} outside [0, {hdr.num_seqs}] for {self.path}")
+        self._open_streaming_regions(start_seq)
+
+    def _open_streaming_regions(self, start_seq: int) -> None:
+        hdr = self.header
+        assert hdr is not None
+        hdr_end = HEADER_STRUCT.size + len(hdr.teacher.encode("utf-8"))
         num_seqs, seq_len, top_k = hdr.num_seqs, hdr.seq_len, hdr.top_k
         lsteps = hdr.logit_steps
         n_pos = hdr.num_logit_positions
-        start_seq = int(start_seq)
-        if start_seq < 0 or start_seq > num_seqs:
-            raise ValueError(f"start_seq {start_seq} outside [0, {num_seqs}] for {self.path}")
         regions: list[tuple[str, int, int, str]] = []
         if hdr.explicit_targets:
             regions.append(("input_ids", hdr_end, seq_len * 4, "<i4"))
@@ -2006,7 +2118,7 @@ class _ShardChunkReader:
         regions.append(("topk_ids", ids_off, lsteps * top_k * 4, "<i4"))
         lp_off = ids_off + n_pos * top_k * 4
         regions.append(("topk_logprobs", lp_off, lsteps * top_k * 2, "<f2"))
-        if hdr.has_logz and want_logz:
+        if hdr.has_logz and self._want_logz:
             logz_off = lp_off + n_pos * top_k * 2
             regions.append(("topk_logz", logz_off, lsteps * 2, "<f2"))
         self._pos = start_seq
@@ -2021,6 +2133,11 @@ class _ShardChunkReader:
                     else None
                 )
                 if blk is not None:
+                    blk_raw, blk_comp, blk_sz = blk
+                    # Region-binding guard: target must lie inside the indexed raw block.
+                    if not (blk_raw <= target_off < blk_raw + blk_sz):
+                        blk = None
+                if blk is not None:
                     blk_raw, blk_comp, _blk_sz = blk
                     stream = _ZstdRegionStream(
                         self.path,
@@ -2030,7 +2147,7 @@ class _ShardChunkReader:
                     )
                 else:
                     stream = _ZstdRegionStream(self.path, target_off)
-                chunk_seqs = max(1, min(4096, int(chunk_target_bytes) // max(1, per_seq)))
+                chunk_seqs = max(1, min(4096, int(self._chunk_target_bytes) // max(1, per_seq)))
                 self._regions.append(
                     {
                         "name": name,
@@ -2044,8 +2161,35 @@ class _ShardChunkReader:
                     }
                 )
         except BaseException:
-            self.close()
+            self._close_streams_unlocked()
             raise
+
+    def _close_streams_unlocked(self) -> None:
+        for region in self._regions:
+            try:
+                region["stream"].close()
+            except Exception:
+                pass
+        self._regions = []
+        self._whole = None
+
+    def _ensure_pid_unlocked(self) -> None:
+        pid = os.getpid()
+        if pid == self._pid:
+            return
+        # [P1-15] Child after fork: drop inherited fds/zstd state, reopen at current pos.
+        self._close_streams_unlocked()
+        self._pid = pid
+        if self._closed:
+            return
+        if _zstd is None or self._whole is not None or self.streaming is False:
+            self._whole = read_logit_shard(self.path, validate_values=self.validate_values)
+            self.header = self._whole.header
+            self.indexed = False
+            self.streaming = False
+            self._regions = []
+            return
+        self._open_streaming_regions(self._pos)
 
     @property
     def num_seqs(self) -> int:
@@ -2122,6 +2266,7 @@ class _ShardChunkReader:
         """
         if self._closed:
             raise RuntimeError(f"read on closed shard reader: {self.path}")
+        self._ensure_pid_unlocked()
         s0 = int(s0)
         s1 = int(s1)
         if s0 != self._pos:
@@ -2140,7 +2285,12 @@ class _ShardChunkReader:
                 "target_ids": w.target_ids[s0:s1],
                 "topk_ids": w.topk_ids[s0:s1],
                 "topk_logprobs": w.topk_logprobs[s0:s1],
-                "topk_logz": w.topk_logz[s0:s1] if w.topk_logz is not None else None,
+                # [P2-22] no-zstd fallback must honor want_logz like streaming mode.
+                "topk_logz": (
+                    w.topk_logz[s0:s1]
+                    if (self._want_logz and w.topk_logz is not None)
+                    else None
+                ),
             }
             self._pos = s1
             return out
@@ -2196,13 +2346,8 @@ class _ShardChunkReader:
         if self._closed:
             return
         self._closed = True
-        for region in self._regions:
-            try:
-                region["stream"].close()
-            except Exception:
-                pass
-        self._regions = []
-        self._whole = None
+        self._pid = os.getpid()
+        self._close_streams_unlocked()
 
 
 class _InterleaveSlot:
@@ -2316,6 +2461,7 @@ class InterleavedLogitShardStream:
         self._pool_size = max(1, min(self.interleave_shards, len(self.shard_paths)))
         self._lock = threading.Lock()
         self._closed = False
+        self._pid = os.getpid()
         self._epoch = 0
         self._order = list(range(len(self.shard_paths)))
         if self.shuffle_shards:
@@ -2348,6 +2494,51 @@ class InterleavedLogitShardStream:
     def _make_draw_rng(self) -> random.Random:
         # String seeding is deterministic across processes/platforms (unlike hash()).
         return random.Random(f"{self.seed}:{self._epoch}:kd-interleave")
+
+    def _handle_fork(self, *, reopen: bool) -> None:
+        """[P1-15] Detect fork and rebuild child-local locks/threads/readers cleanly."""
+        pid = os.getpid()
+        if pid == self._pid:
+            return
+        self._pid = pid
+        # Inherited prefetch thread/queue/event belong to the parent process; never
+        # signal or join them from the child.
+        self._stop_event = None
+        self._queue = None
+        self._thread = None
+        self._prefetch_error = None
+        self._lock = threading.Lock()
+        infos = [
+            (s.shard_idx, s.seq_offset) if s is not None else None
+            for s in self._slots
+        ]
+        for slot in self._slots:
+            if slot is not None:
+                try:
+                    slot.reader.close()
+                except Exception:
+                    pass
+        self._slots = [None] * self._pool_size
+        if not reopen:
+            return
+        snap = self._last_consumed_state
+        if isinstance(snap, dict) and snap.get("shard_stream") == INTERLEAVED_STATE_STREAM:
+            try:
+                self._load_interleaved_state_unlocked(snap)
+                self._empty_epoch_streak = 0
+                self._last_consumed_state = self._snapshot_state_unlocked()
+                return
+            except Exception:
+                self._close_all_slots_unlocked()
+                self._slots = [None] * self._pool_size
+        # Fallback: reopen active shards at their current offsets.
+        try:
+            for i, info in enumerate(infos):
+                if info is not None:
+                    self._slots[i] = self._open_shard_unlocked(info[0], info[1])
+        except BaseException:
+            self._close_all_slots_unlocked()
+            raise
 
     def _open_shard_unlocked(self, shard_idx: int, seq_offset: int = 0) -> _InterleaveSlot:
         path = self.shard_paths[shard_idx]
@@ -2641,6 +2832,7 @@ class InterleavedLogitShardStream:
                 "InterleavedLogitShardStream is closed; construct a fresh stream "
                 "(optionally via load_state_dict) instead of drawing batches"
             )
+        self._handle_fork(reopen=True)
         if self._prefetch_error is not None:
             raise self._prefetch_error
         if self._queue is None and self._thread is None and self.prefetch_batches > 0:
@@ -2969,6 +3161,7 @@ class InterleavedLogitShardStream:
         self._next_open = pos
 
     def load_state_dict(self, state: dict[str, Any]) -> None:
+        self._handle_fork(reopen=False)
         was_prefetching = self._thread is not None
         if was_prefetching:
             self._stop_prefetch()
@@ -2992,6 +3185,7 @@ class InterleavedLogitShardStream:
         return self._has_logz
 
     def close(self) -> None:
+        self._handle_fork(reopen=False)
         self._stop_prefetch()
         with self._lock:
             self._close_all_slots_unlocked()

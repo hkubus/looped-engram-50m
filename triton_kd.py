@@ -2388,7 +2388,7 @@ if HAS_TRITON:
                 b_out = tl.where(q_pos, q_renorm * (diff_k - d_rev[:, None]), 0.0)
         elif KL_MODE == 4:
             # topk_forward: renormalized top-K forward KL (lse_t unused; a_out = 0, b_out = q_renorm - p_renorm)
-            t_scaled = tl.where(nk_mask, tl_raw * inv_t, float("-inf"))
+            t_scaled = tl.where(nk_mask, tl_f * inv_t, float("-inf"))
             t_max = tl.where(n_mask, tl.max(t_scaled, axis=1), 0.0)
             t_exp = tl.where(nk_mask, tl.exp(t_scaled - t_max[:, None]), 0.0)
             t_lse = t_max + tl.log(tl.maximum(tl.sum(t_exp, axis=1), 1e-30))
@@ -2960,6 +2960,7 @@ if HAS_TRITON:
         DX_ptr,
         DQ_ptr,
         N,
+        V,
         K,
         D,
         stride_wv,
@@ -3005,15 +3006,16 @@ if HAS_TRITON:
                     mask=n_mask,
                     other=0,
                 ).to(tl.int64)
+                idx_ok = n_mask & (idx_k >= 0) & (idx_k < V)
                 w_ptrs = (
                     W_ptr
                     + idx_k[:, None] * stride_wv
                     + d_offs[None, :].to(tl.int64) * stride_wd
                 )
                 if EVEN_D:
-                    w_raw = tl.load(w_ptrs, mask=n_mask[:, None], other=0.0)
+                    w_raw = tl.load(w_ptrs, mask=idx_ok[:, None], other=0.0)
                 else:
-                    w_raw = tl.load(w_ptrs, mask=n_mask[:, None] & d_mask[None, :], other=0.0)
+                    w_raw = tl.load(w_ptrs, mask=idx_ok[:, None] & d_mask[None, :], other=0.0)
                 w_f = w_raw.to(tl.float32)
                 if WANT_DQ:
                     w2_f = (w_f * w_f - w2_mean[None, :]).to(w_raw.dtype).to(tl.float32)
@@ -3024,7 +3026,7 @@ if HAS_TRITON:
                         + exit_idx * stride_be
                         + n_offs.to(tl.int64) * stride_bn
                         + k * stride_bk,
-                        mask=n_mask,
+                        mask=idx_ok,
                         other=0.0,
                     )
                     if NEEDS_DX:
@@ -3291,6 +3293,7 @@ def uniform_tail_kd_backward(
     c_det_c: Optional[torch.Tensor] = None,
     drop_tail_term: bool = False,
     skip_topk_subtract: bool = False,
+    idx_valid: Optional[torch.Tensor] = None,
 ) -> Tuple[Optional[torch.Tensor], Optional[torch.Tensor], Optional[torch.Tensor], Optional[torch.Tensor]]:
     """[K1] Exact O(N*K*D + V*D) uniform-tail backward for default E=1 KD.
 
@@ -3318,21 +3321,49 @@ def uniform_tail_kd_backward(
     x_f = x_mm.float()
     w_f = w_mm.float()
     q_f = q_mm.float() if (has_quad and q_mm is not None) else None
-    c_f = float(c_det_c.float()) if (has_quad and c_det_c is not None) else 0.0
+    c_f_t = c_det_c.float().reshape(()) if (has_quad and c_det_c is not None) else None
     w2m_f = w2_mean.float() if (has_quad and w2_mean is not None) else None
 
-    tail_denom = float(max(1, V - K))
     lse_t_nat = lse2_t.float() * ln2
-    p_topk_t = torch.exp((s_topk_logits.float() * inv_t) - lse_t_nat.unsqueeze(-1)) if K > 0 else torch.zeros((N, 0), dtype=torch.float32, device=device)
+    # [P2-17] Mask invalid/padded top-K slots (OOB indices or caller-supplied
+    # idx_valid=False) so they never create phantom gradients or scatter into
+    # token 0 / V-1 through the clamped safe index. The uniform tail denominator
+    # is per-row `V - n_valid` so padded slots do not shrink the tail bucket.
+    valid_mask = (safe_idx_c >= 0) & (safe_idx_c < V)
+    if idx_valid is not None:
+        valid_mask = valid_mask & idx_valid.to(dtype=torch.bool, device=device)
+    if valid_mask.ndim == 1:
+        valid_mask = valid_mask.unsqueeze(-1)
+    safe_idx = safe_idx_c.clamp(0, max(V - 1, 0))
+    valid_count = valid_mask.to(torch.float32).sum(dim=-1) if K > 0 else torch.zeros((N,), dtype=torch.float32, device=device)
+    tail_avail = float(V) - valid_count
+    tail_denom_n = tail_avail.clamp(min=1.0)
+    has_tail = tail_avail > 0.0
+    s_topk_f = s_topk_logits.float()
+    p_topk_t = (
+        torch.where(valid_mask, torch.exp((s_topk_f * inv_t) - lse_t_nat.unsqueeze(-1)), torch.zeros_like(s_topk_f))
+        if K > 0
+        else torch.zeros((N, 0), dtype=torch.float32, device=device)
+    )
     q_s_t = (1.0 - p_topk_t.sum(dim=-1)).clamp(min=0.0)
-    u_t = torch.zeros_like(q_s_t) if (drop_tail_term or V <= K) else (q_s_t / tail_denom)
+    u_t = (
+        torch.zeros_like(q_s_t)
+        if drop_tail_term
+        else torch.where(has_tail, q_s_t / tail_denom_n, torch.zeros_like(q_s_t))
+    )
+    b_kl_masked = (
+        torch.where(valid_mask, b_kl_eff.float(), torch.zeros_like(b_kl_eff.float()))
+        if need_kl and K > 0
+        else torch.zeros_like(p_topk_t)
+    )
 
     if is_temp_one:
         c_t = a_kl_eff + a_ce_eff + z_coeff
         U = c_t * u_t
         if K > 0:
             p_sub = p_topk_t if skip_topk_subtract else (p_topk_t - u_t.unsqueeze(-1))
-            delta_k = (b_kl_eff if need_kl else torch.zeros_like(p_topk_t)) + c_t.unsqueeze(-1) * p_sub
+            p_sub = torch.where(valid_mask, p_sub, torch.zeros_like(p_sub))
+            delta_k = b_kl_masked + c_t.unsqueeze(-1) * p_sub
         else:
             delta_k = torch.zeros((N, 0), dtype=torch.float32, device=device)
     else:
@@ -3340,9 +3371,17 @@ def uniform_tail_kd_backward(
         c_1 = a_ce_eff + z_coeff
         if need_ce or has_zloss:
             lse_1_nat = lse2_1.float() * ln2
-            p_topk_1 = torch.exp(s_topk_logits.float() - lse_1_nat.unsqueeze(-1)) if K > 0 else torch.zeros((N, 0), dtype=torch.float32, device=device)
+            p_topk_1 = (
+                torch.where(valid_mask, torch.exp(s_topk_f - lse_1_nat.unsqueeze(-1)), torch.zeros_like(s_topk_f))
+                if K > 0
+                else torch.zeros((N, 0), dtype=torch.float32, device=device)
+            )
             q_s_1 = (1.0 - p_topk_1.sum(dim=-1)).clamp(min=0.0)
-            u_1 = torch.zeros_like(q_s_1) if (drop_tail_term or V <= K) else (q_s_1 / tail_denom)
+            u_1 = (
+                torch.zeros_like(q_s_1)
+                if drop_tail_term
+                else torch.where(has_tail, q_s_1 / tail_denom_n, torch.zeros_like(q_s_1))
+            )
         else:
             p_topk_1 = torch.zeros_like(p_topk_t)
             u_1 = torch.zeros_like(u_t)
@@ -3350,8 +3389,10 @@ def uniform_tail_kd_backward(
         if K > 0:
             p_sub_t = p_topk_t if skip_topk_subtract else (p_topk_t - u_t.unsqueeze(-1))
             p_sub_1 = p_topk_1 if skip_topk_subtract else (p_topk_1 - u_1.unsqueeze(-1))
+            p_sub_t = torch.where(valid_mask, p_sub_t, torch.zeros_like(p_sub_t))
+            p_sub_1 = torch.where(valid_mask, p_sub_1, torch.zeros_like(p_sub_1))
             delta_k = (
-                (b_kl_eff if need_kl else torch.zeros_like(p_topk_t))
+                b_kl_masked
                 + c_t.unsqueeze(-1) * p_sub_t
                 + c_1.unsqueeze(-1) * p_sub_1
             )
@@ -3368,7 +3409,7 @@ def uniform_tail_kd_backward(
         sum_w = w_f.sum(dim=0)  # [D]
         dx_fp32 = U.unsqueeze(-1) * sum_w.unsqueeze(0)
         if K > 0:
-            w_sel = w_f[safe_idx_c]  # [N, K, D]
+            w_sel = w_f[safe_idx]  # [N, K, D]
             dx_fp32 = dx_fp32 + (delta_k.unsqueeze(-1) * w_sel).sum(dim=1)
         if need_ce and safe_t is not None:
             dx_fp32 = dx_fp32 - a_ce_eff.unsqueeze(-1) * w_f[safe_t]
@@ -3377,7 +3418,7 @@ def uniform_tail_kd_backward(
         # Exact identity: sum_{v=0}^{V-1} W2_v = 0, so U * sum(W2) == 0 identically!
         dq_pre_fp32 = torch.zeros((N, D), dtype=torch.float32, device=device)
         if K > 0:
-            w_sel = w_f[safe_idx_c]
+            w_sel = w_f[safe_idx]
             w2_sel = (w_sel * w_sel - w2m_f).to(w_mm.dtype).float()
             dq_pre_fp32 = dq_pre_fp32 + (delta_k.unsqueeze(-1) * w2_sel).sum(dim=1)
         if need_ce and safe_t is not None:
@@ -3390,7 +3431,7 @@ def uniform_tail_kd_backward(
         dw_fp32 = g_unif_x.unsqueeze(0).expand(V, D).clone()
         if K > 0:
             vals_x = (delta_k.unsqueeze(-1) * x_f.unsqueeze(1)).reshape(-1, D)
-            dw_fp32.index_add_(0, safe_idx_c.reshape(-1), vals_x)
+            dw_fp32.index_add_(0, safe_idx.reshape(-1), vals_x)
         if need_ce and safe_t is not None:
             dw_fp32.index_add_(0, safe_t, -(a_ce_eff.unsqueeze(-1) * x_f))
 
@@ -3399,17 +3440,17 @@ def uniform_tail_kd_backward(
             dw2_fp32 = g_unif_q.unsqueeze(0).expand(V, D).clone()
             if K > 0:
                 vals_q = (delta_k.unsqueeze(-1) * q_f.unsqueeze(1)).reshape(-1, D)
-                dw2_fp32.index_add_(0, safe_idx_c.reshape(-1), vals_q)
+                dw2_fp32.index_add_(0, safe_idx.reshape(-1), vals_q)
             if need_ce and safe_t is not None:
                 dw2_fp32.index_add_(0, safe_t, -(a_ce_eff.unsqueeze(-1) * q_f))
-            g_w2 = c_f * dw2_fp32
+            g_w2 = c_f_t * dw2_fp32 if c_f_t is not None else dw2_fp32 * 0.0
             colsum = g_w2.sum(dim=0, keepdim=True)
             dw_fp32 = dw_fp32 + 2.0 * w_f * g_w2 - (2.0 / float(V)) * w_f * colsum
 
     if want_db:
-        db_fp32 = torch.full((V,), float(U.sum()), dtype=torch.float32, device=device)
+        db_fp32 = U.sum().reshape(1).expand(V).clone().to(torch.float32)
         if K > 0:
-            db_fp32.index_add_(0, safe_idx_c.reshape(-1), delta_k.reshape(-1))
+            db_fp32.index_add_(0, safe_idx.reshape(-1), delta_k.reshape(-1))
         if need_ce and safe_t is not None:
             db_fp32.index_add_(0, safe_t, -a_ce_eff)
 
@@ -3479,7 +3520,12 @@ def fp8_kd_shared_block32_ref(
         logits_dense = logits_dense + b_f.unsqueeze(0)
     lse_t = torch.logsumexp(logits_dense * inv_t, dim=-1)
 
-    idx_l = topk_idx.long().clamp(0, V - 1)
+    # [P2-19] Mask out-of-range/padded top-K indices BEFORE gather/scatter so
+    # they never read token 0/V-1 or create phantom gradients.
+    idx_raw = topk_idx.long()
+    idx_valid = (idx_raw >= 0) & (idx_raw < V)
+    idx_valid_f = idx_valid.to(torch.float32)
+    idx_l = torch.where(idx_valid, idx_raw, torch.zeros_like(idx_raw))
     w_sel_exact = w_f[idx_l]
     s_topk = (x.float().unsqueeze(1) * w_sel_exact).sum(dim=-1)
     if has_quad:
@@ -3487,11 +3533,15 @@ def fp8_kd_shared_block32_ref(
         s_topk = s_topk + c_f * (quad_emb.float().unsqueeze(1) * w2_sel_exact).sum(dim=-1)
     if b_f is not None:
         s_topk = s_topk + b_f[idx_l]
+    # Mask invalid slots to -1e9 (same sentinel as padded teacher logprobs) so
+    # compute_topk_kd_stats treats them as inactive padded slots.
+    s_topk = torch.where(idx_valid, s_topk, torch.full_like(s_topk, -1e9))
+    tl_masked = torch.where(idx_valid, topk_logits.float(), torch.full_like(topk_logits.float(), -1e9))
 
     kl_per_tok, a_kl, b_kl = compute_topk_kd_stats(
         s_topk_logits=s_topk,
         lse_t=lse_t,
-        topk_logits=topk_logits,
+        topk_logits=tl_masked,
         temperature=temperature,
         tail_bucket=tail_bucket,
         teacher_logZ=teacher_logZ,
@@ -3535,7 +3585,7 @@ def fp8_kd_shared_block32_ref(
     cd_fp8, cd_sc = quantize_block32_e4m3(coeff_dense, block_size=p_block_size)
     cd_dq = dequantize_block32_e4m3(cd_fp8, cd_sc, block_size=p_block_size)
 
-    b_eff = vf.unsqueeze(1) * b_kl * kl_scale
+    b_eff = vf.unsqueeze(1) * b_kl * kl_scale * idx_valid_f
     dx = cd_dq @ w_q + (b_eff.unsqueeze(-1) * w_sel_exact).sum(dim=1)
     if need_ce and safe_t is not None:
         dx = dx - (vf * ce_scale).unsqueeze(1) * w_f[safe_t]
@@ -3601,6 +3651,14 @@ class _TritonTopKKDFunction(torch.autograd.Function):
         z_loss_weight: float = 0.0,
         uniform_tail_bwd: bool = False,
     ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        if topk_logits.requires_grad or (
+            teacher_logZ is not None and teacher_logZ.requires_grad
+        ):
+            raise ValueError(
+                "_TritonTopKKDFunction does not support requires_grad teacher tensors "
+                "(teacher_topk_logits / teacher_logZ); route to the differentiable "
+                "chunked PyTorch path instead"
+            )
         _validate_kd_mode_and_zloss(kl_mode, z_loss_weight)
         N, D = x.shape
         V, _ = weight.shape
@@ -3626,6 +3684,7 @@ class _TritonTopKKDFunction(torch.autograd.Function):
             ctx.save_for_backward(
                 x, weight, topk_idx, targets, kl_mask, empty_f, empty_f, empty_f, empty_k,
                 zero, zero, bias, quad_q, c_det, empty_f, empty_k,
+                torch.empty((0, K), dtype=torch.bool, device=device),
             )
             ctx.x_dtype = x.dtype
             ctx.w_dtype = weight.dtype
@@ -3852,10 +3911,25 @@ class _TritonTopKKDFunction(torch.autograd.Function):
             else:
                 z_loss_mean = torch.zeros((), dtype=torch.float32, device=device)
 
+        if bool(uniform_tail_bwd):
+            use_tail_stats = bool(tail_bucket) and (
+                float(temperature) == 1.0 or teacher_logZ is not None
+            )
+            if kl_mode == "topk_forward" or not use_tail_stats:
+                topk_valid_saved = torch.ones((N, K), dtype=torch.bool, device=device)
+            elif teacher_logZ is not None:
+                topk_valid_saved = (
+                    topk_logits.float() * inv_t - teacher_logZ.float().unsqueeze(-1)
+                ) > -1e3
+            else:
+                topk_valid_saved = topk_logits.float() > -1e3
+        else:
+            topk_valid_saved = torch.empty((0, K), dtype=torch.bool, device=device)
         ctx.save_for_backward(
             x_mm, w_mm, idx_c, targets, kl_mask, lse2_t, lse2_1, a_kl, b_kl, kl_denom, ce_denom,
             bias, q_mm, c_det_c, w2_mean,
             s_topk_logits if bool(uniform_tail_bwd) else torch.empty((0, K), dtype=torch.float32, device=device),
+            topk_valid_saved,
         )
         ctx.x_dtype = x.dtype
         ctx.w_dtype = weight.dtype
@@ -3895,6 +3969,7 @@ class _TritonTopKKDFunction(torch.autograd.Function):
             w2_mean,
         ) = ctx.saved_tensors[:15]
         s_topk_saved = ctx.saved_tensors[15] if len(ctx.saved_tensors) > 15 else None
+        topk_valid_saved = ctx.saved_tensors[16] if len(ctx.saved_tensors) > 16 else None
         x_dtype = ctx.x_dtype
         w_dtype = ctx.w_dtype
         mm_dtype = ctx.mm_dtype
@@ -3965,6 +4040,8 @@ class _TritonTopKKDFunction(torch.autograd.Function):
                 z_valid_f = kl_valid_f
 
             idx_valid = (idx_c >= 0) & (idx_c < V)
+            if topk_valid_saved is not None and topk_valid_saved.numel() > 0:
+                idx_valid = idx_valid & topk_valid_saved
             safe_idx_c = idx_c.clamp(0, max(V - 1, 0))
             a_kl_eff = (kl_valid_f * a_kl * kl_scale).contiguous()
             a_ce_eff = (ce_valid_f * ce_scale).contiguous() if need_ce else torch.zeros((N,), dtype=torch.float32, device=device)
@@ -4034,6 +4111,7 @@ class _TritonTopKKDFunction(torch.autograd.Function):
                     q_mm=q_mm,
                     w2_mean=w2_mean,
                     c_det_c=c_det_c,
+                    idx_valid=idx_valid,
                 )
                 if needs_dx and dx_u is not None:
                     dx = dx_u.to(x_dtype)
@@ -4414,7 +4492,10 @@ def triton_topk_kd_loss(
     else:
         q = None
 
-    if should_use_triton_kd(x, weight, bias=bias) and not t_logits.requires_grad:
+    teacher_needs_grad = t_logits.requires_grad or (
+        teacher_logZ is not None and teacher_logZ.requires_grad
+    )
+    if should_use_triton_kd(x, weight, bias=bias) and not teacher_needs_grad:
         kl_mean, ce_mean, z_mean = _TritonTopKKDFunction.apply(
             x,
             weight,
@@ -5425,7 +5506,7 @@ def _triton_multi_quad_rbf_kd_bwd_op(
                     a_ce_eff,
                     dx_fp32,
                     dq_pre_fp32,
-                    N, K, D,
+                    N, V, K, D,
                     w_mm.stride(0), w_mm.stride(1),
                     safe_idx_c.stride(0), safe_idx_c.stride(1),
                     b_kl_eff.stride(0), b_kl_eff.stride(1), b_kl_eff.stride(2),
@@ -5724,8 +5805,20 @@ def triton_multi_quad_rbf_kd(
         raise ValueError(f"skew_alpha must be in [0, 1), got {skew_alpha}")
     if hidden_embs.ndim < 2:
         raise ValueError(f"Expected stacked hidden_embs [E, ..., D], got {tuple(hidden_embs.shape)}")
-
+    if teacher_topk_logits.requires_grad or (
+        teacher_logZ is not None and teacher_logZ.requires_grad
+    ):
+        raise ValueError(
+            "triton_multi_quad_rbf_kd does not support requires_grad teacher tensors "
+            "(teacher_topk_logits / teacher_logZ); use triton_topk_kd_loss_multi or "
+            "chunked_topk_kd_loss_multi for differentiable teacher inputs"
+        )
     E = hidden_embs.shape[0]
+    if teacher_logZ is not None and teacher_logZ.ndim != 1:
+        raise ValueError(
+            f"triton_multi_quad_rbf_kd requires shared 1-D teacher_logZ [N], got shape "
+            f"{tuple(teacher_logZ.shape)}; use chunked_topk_kd_loss_multi for per-exit logZ"
+        )
     x_all = hidden_embs.reshape(E, -1, hidden_embs.shape[-1]).contiguous()
     idx = teacher_topk_idx.reshape(-1, teacher_topk_idx.shape[-1])
     if idx.dtype != torch.long:
@@ -5787,7 +5880,21 @@ def triton_topk_kd_loss_multi(
     1-pass fused stats epilogue), falling back to chunked PyTorch only when
     `teacher_topk_logits.requires_grad` is True.
     """
-    if not teacher_topk_logits.requires_grad:
+    E = hidden_embs.shape[0]
+    teacher_needs_grad = teacher_topk_logits.requires_grad or (
+        teacher_logZ is not None and teacher_logZ.requires_grad
+    )
+    per_exit_logz = (
+        teacher_logZ is not None
+        and teacher_logZ.ndim == 2
+        and teacher_logZ.shape[0] == E
+    )
+    if teacher_logZ is not None and teacher_logZ.ndim == 2 and not per_exit_logz:
+        raise ValueError(
+            f"teacher_logZ shape {tuple(teacher_logZ.shape)} must be [N] (shared across exits) "
+            f"or [E, N] with E={E}"
+        )
+    if not teacher_needs_grad and not per_exit_logz:
         return triton_multi_quad_rbf_kd(
             hidden_embs,
             weight,
@@ -5810,7 +5917,6 @@ def triton_topk_kd_loss_multi(
 
     from losses import chunked_topk_kd_loss
 
-    E = hidden_embs.shape[0]
     x_all = hidden_embs.reshape(E, -1, hidden_embs.shape[-1])
     use_quad = quad_embs is not None and c_det is not None
     q_all = quad_embs.reshape(E, -1, quad_embs.shape[-1]) if use_quad else None
@@ -5820,7 +5926,8 @@ def triton_topk_kd_loss_multi(
             x_all[e], weight, teacher_topk_idx, teacher_topk_logits,
             targets=targets, temperature=temperature, alpha=alpha,
             chunk_size=chunk_size, ignore_index=ignore_index, kl_mask=kl_mask,
-            tail_bucket=tail_bucket, teacher_logZ=teacher_logZ,
+            tail_bucket=tail_bucket,
+            teacher_logZ=(teacher_logZ[e] if per_exit_logz else teacher_logZ),
             kl_mode=kl_mode, skew_alpha=skew_alpha, backend="chunked",
             bias=bias, quad_emb=q_all[e] if use_quad else None,
             c_det=c_det if use_quad else None, z_loss_weight=z_loss_weight,

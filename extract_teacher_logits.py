@@ -327,6 +327,9 @@ if _HAS_TRITON_LSE:
         (and optional `(m_t, s_t)` at `inv_t`), threshold-prunes V tiles whose
         maximum falls below the current K-th value, and breaks ties deterministically
         in favor of the smallest token index.
+
+        [P2-20] NaN tokens are ranked above +inf and returned in smallest-index order;
+        LSE matches `torch.logsumexp` (+inf row -> +inf, NaN row -> NaN, all -inf -> -inf).
         """
         row = _tl.program_id(0).to(_tl.int64)
         if row >= N:
@@ -339,6 +342,8 @@ if _HAS_TRITON_LSE:
         s_1 = _tl.zeros([], dtype=_tl.float32)
         m_t = _tl.full([], -float("inf"), dtype=_tl.float32)
         s_t = _tl.zeros([], dtype=_tl.float32)
+        has_nan = _tl.zeros([], dtype=_tl.float32)
+        has_pos_inf = _tl.zeros([], dtype=_tl.float32)
 
         vals_k = _tl.full([K_PAD], -float("inf"), dtype=_tl.float32)
         idxs_k = _tl.full([K_PAD], V, dtype=_tl.int32)
@@ -351,61 +356,140 @@ if _HAS_TRITON_LSE:
             mask = offs < V
             x = _tl.load(base + offs * stride_v, mask=mask, other=-float("inf")).to(_tl.float32)
 
-            # Online fp32 LSE (T=1)
-            m_blk = _tl.max(x, axis=0)
+            nan_tile = _tl.max(_tl.where(mask & (x != x), 1.0, 0.0), axis=0)
+            pos_inf_tile = _tl.max(_tl.where(mask & (x == float("inf")), 1.0, 0.0), axis=0)
+            has_nan = _tl.maximum(has_nan, nan_tile)
+            has_pos_inf = _tl.maximum(has_pos_inf, pos_inf_tile)
+
+            # Online fp32 LSE over finite logits only (non-finite handled via flags).
+            x_fin = _tl.where(mask & (x != x), -float("inf"), x)
+            x_fin = _tl.where(x_fin == float("inf"), -float("inf"), x_fin)
+            m_blk = _tl.max(x_fin, axis=0)
             m_new = _tl.maximum(m_1, m_blk)
             alpha_1 = _tl.where(m_new == -float("inf"), 0.0, _tl.exp(m_1 - m_new))
-            s_1 = s_1 * alpha_1 + _tl.sum(
-                _tl.where(mask & (m_new > -float("inf")), _tl.exp(x - m_new), 0.0), axis=0
+            safe_m = _tl.where(m_new > -float("inf"), m_new, 0.0)
+            add_1 = _tl.sum(
+                _tl.where(m_new > -float("inf"), _tl.exp(x_fin - safe_m), 0.0), axis=0
             )
+            s_1 = s_1 * alpha_1 + add_1
             m_1 = m_new
 
             if COMPUTE_LOGZ_T:
-                xt = x * inv_t
+                xt = _tl.where(x_fin > -float("inf"), x_fin * inv_t, -float("inf"))
                 mt_blk = _tl.max(xt, axis=0)
                 mt_new = _tl.maximum(m_t, mt_blk)
                 alpha_t = _tl.where(mt_new == -float("inf"), 0.0, _tl.exp(m_t - mt_new))
-                s_t = s_t * alpha_t + _tl.sum(
-                    _tl.where(mask & (mt_new > -float("inf")), _tl.exp(xt - mt_new), 0.0), axis=0
+                safe_mt = _tl.where(mt_new > -float("inf"), mt_new, 0.0)
+                add_t = _tl.sum(
+                    _tl.where(mt_new > -float("inf"), _tl.exp(xt - safe_mt), 0.0), axis=0
                 )
+                s_t = s_t * alpha_t + add_t
                 m_t = mt_new
 
-            # Threshold-pruned top-K merge with deterministic smallest-index tie-breaking.
-            if m_blk >= cur_min_val:
+            # Threshold-pruned top-K merge with NaN/+inf-aware deterministic tie-breaking.
+            x_key = _tl.where(x != x, float("inf"), x)
+            m_blk_key = _tl.max(_tl.where(mask, x_key, -float("inf")), axis=0)
+            if (m_blk_key >= cur_min_val) | (nan_tile > 0.0):
                 avail = mask
                 for _peel in range(K_EFF):
-                    cand_val = _tl.max(_tl.where(avail, x, -float("inf")), axis=0)
-                    is_max = avail & (x == cand_val)
-                    cand_idx = _tl.min(_tl.where(is_max, offs, V), axis=0)
+                    avail_nan = avail & (x != x)
+                    has_avail_nan = _tl.max(_tl.where(avail_nan, 1.0, 0.0), axis=0) > 0.0
+                    cand_idx_nan = _tl.min(_tl.where(avail_nan, offs, V), axis=0)
+                    cand_val_non = _tl.max(
+                        _tl.where(avail & (x == x), x, -float("inf")), axis=0
+                    )
+                    is_max = avail & (x == cand_val_non) & (x == x)
+                    cand_idx_non = _tl.min(_tl.where(is_max, offs, V), axis=0)
+                    cand_val = _tl.where(has_avail_nan, float("nan"), cand_val_non)
+                    cand_idx = _tl.where(has_avail_nan, cand_idx_nan, cand_idx_non)
+                    cand_is_nan = has_avail_nan
+                    cur_is_nan = cur_min_val != cur_min_val
+                    same_val = (cand_val == cur_min_val) | (cand_is_nan & cur_is_nan)
                     better = (cand_idx < V) & (
-                        (cand_val > cur_min_val)
-                        | ((cand_val == cur_min_val) & (cand_idx < cur_min_idx))
+                        (cand_is_nan & (~cur_is_nan))
+                        | (
+                            (cand_is_nan == cur_is_nan)
+                            & (
+                                (cand_val > cur_min_val)
+                                | (same_val & (cand_idx < cur_min_idx))
+                            )
+                        )
                     )
                     vals_k = _tl.where(better & (k_offs == cur_min_slot), cand_val, vals_k)
                     idxs_k = _tl.where(better & (k_offs == cur_min_slot), cand_idx, idxs_k)
                     avail = avail & (_tl.where(better, offs != cand_idx, True))
-                    # Recompute weakest slot (lowest val, then largest idx for deterministic ties).
-                    v_active = _tl.where(k_mask, vals_k, float("inf"))
-                    cur_min_val = _tl.min(v_active, axis=0)
-                    is_min = k_mask & (vals_k == cur_min_val)
-                    cur_min_idx = _tl.max(_tl.where(is_min, idxs_k, -1), axis=0)
-                    cur_min_slot = _tl.max(_tl.where(is_min & (idxs_k == cur_min_idx), k_offs, -1), axis=0)
+                    # Recompute weakest slot (lowest non-NaN value, then largest idx;
+                    # NaN ranks above every finite/+inf value).
+                    k_nan = k_mask & (vals_k != vals_k)
+                    non_nan_mask = k_mask & (~k_nan)
+                    has_non_nan = _tl.max(_tl.where(non_nan_mask, 1.0, 0.0), axis=0) > 0.0
+                    v_non_nan = _tl.where(non_nan_mask, vals_k, float("inf"))
+                    min_non_nan_val = _tl.min(v_non_nan, axis=0)
+                    min_non_nan_idx = _tl.max(
+                        _tl.where(non_nan_mask & (vals_k == min_non_nan_val), idxs_k, -1),
+                        axis=0,
+                    )
+                    max_nan_idx = _tl.max(_tl.where(k_nan, idxs_k, -1), axis=0)
+                    cur_min_val = _tl.where(has_non_nan, min_non_nan_val, float("nan"))
+                    cur_min_idx = _tl.where(has_non_nan, min_non_nan_idx, max_nan_idx)
+                    min_slot_non = _tl.max(
+                        _tl.where(
+                            non_nan_mask
+                            & (vals_k == min_non_nan_val)
+                            & (idxs_k == min_non_nan_idx),
+                            k_offs,
+                            -1,
+                        ),
+                        axis=0,
+                    )
+                    min_slot_nan = _tl.max(
+                        _tl.where(k_nan & (idxs_k == max_nan_idx), k_offs, -1), axis=0
+                    )
+                    cur_min_slot = _tl.where(has_non_nan, min_slot_non, min_slot_nan)
 
-        lse_1 = _tl.where(m_1 == -float("inf"), -float("inf"), m_1 + _tl.log(_tl.maximum(s_1, 1e-30)))
+        lse_1 = _tl.where(
+            m_1 == -float("inf"), -float("inf"), m_1 + _tl.log(_tl.maximum(s_1, 1e-30))
+        )
+        lse_1 = _tl.where(
+            has_nan > 0.0,
+            float("nan"),
+            _tl.where(has_pos_inf > 0.0, float("inf"), lse_1),
+        )
         _tl.store(OUT_LSE1_ptr + row, lse_1)
         if COMPUTE_LOGZ_T:
-            lse_t = _tl.where(m_t == -float("inf"), -float("inf"), m_t + _tl.log(_tl.maximum(s_t, 1e-30)))
+            lse_t = _tl.where(
+                m_t == -float("inf"), -float("inf"), m_t + _tl.log(_tl.maximum(s_t, 1e-30))
+            )
+            lse_t = _tl.where(
+                has_nan > 0.0,
+                float("nan"),
+                _tl.where(has_pos_inf > 0.0, float("inf"), lse_t),
+            )
             _tl.store(OUT_LSET_ptr + row, lse_t)
 
-        # Sort K_EFF winners descending by (val, -idx) and store.
+        # Sort K_EFF winners descending by value (NaN first), smallest index on ties.
         rem_mask = k_mask
         out_v_base = OUT_VALS_ptr + row * stride_on
         out_i_base = OUT_IDXS_ptr + row * stride_on
         for out_k in range(K_EFF):
-            best_v = _tl.max(_tl.where(rem_mask, vals_k, -float("inf")), axis=0)
-            is_best = rem_mask & (vals_k == best_v)
-            best_i = _tl.min(_tl.where(is_best, idxs_k, V), axis=0)
-            best_slot = _tl.min(_tl.where(is_best & (idxs_k == best_i), k_offs, K_PAD), axis=0)
+            rem_nan = rem_mask & (vals_k != vals_k)
+            has_rem_nan = _tl.max(_tl.where(rem_nan, 1.0, 0.0), axis=0) > 0.0
+            non_nan_rem = rem_mask & (~rem_nan)
+            best_non_val = _tl.max(
+                _tl.where(non_nan_rem, vals_k, -float("inf")), axis=0
+            )
+            best_non_idx = _tl.min(
+                _tl.where(non_nan_rem & (vals_k == best_non_val), idxs_k, V), axis=0
+            )
+            best_nan_idx = _tl.min(_tl.where(rem_nan, idxs_k, V), axis=0)
+            best_v = _tl.where(has_rem_nan, float("nan"), best_non_val)
+            best_i = _tl.where(has_rem_nan, best_nan_idx, best_non_idx)
+            is_best = _tl.where(
+                has_rem_nan,
+                rem_nan & (idxs_k == best_nan_idx),
+                non_nan_rem & (vals_k == best_non_val) & (idxs_k == best_non_idx),
+            )
+            best_slot = _tl.min(_tl.where(is_best, k_offs, K_PAD), axis=0)
             _tl.store(out_v_base + out_k * stride_ok, best_v)
             _tl.store(out_i_base + out_k * stride_ok, best_i)
             rem_mask = rem_mask & (k_offs != best_slot)
@@ -443,6 +527,8 @@ def fused_topk_lse_1pass_ref(
     s_1 = torch.zeros((N,), dtype=torch.float32, device=device)
     m_t = torch.full((N,), float("-inf"), dtype=torch.float32, device=device) if compute_t else None
     s_t = torch.zeros((N,), dtype=torch.float32, device=device) if compute_t else None
+    has_nan = torch.zeros((N,), dtype=torch.bool, device=device)
+    has_pos_inf = torch.zeros((N,), dtype=torch.bool, device=device)
 
     cand_vals = torch.full((N, k_eff), float("-inf"), dtype=torch.float32, device=device)
     cand_idxs = torch.full((N, k_eff), V, dtype=torch.int64, device=device)
@@ -451,19 +537,26 @@ def fused_topk_lse_1pass_ref(
     for t_idx, v0 in enumerate(range(0, V, block_v)):
         v1 = min(v0 + block_v, V)
         x = logits[:, v0:v1].float()
-        m_blk = x.max(dim=-1).values
+        has_nan = has_nan | torch.isnan(x).any(dim=-1)
+        has_pos_inf = has_pos_inf | (x == float("inf")).any(dim=-1)
+        # [P2-20] Online LSE over finite logits; non-finite rows are resolved below
+        # to match torch.logsumexp (+inf row -> +inf, NaN row -> NaN, all -inf -> -inf).
+        x_fin = torch.where(torch.isfinite(x), x, torch.full_like(x, float("-inf")))
+        m_blk = x_fin.max(dim=-1).values
         m_new = torch.maximum(m_1, m_blk)
         alpha_1 = torch.where(m_new == float("-inf"), torch.zeros_like(m_new), torch.exp(m_1 - m_new))
-        exp_1 = torch.where(m_new.unsqueeze(-1) > float("-inf"), torch.exp(x - m_new.unsqueeze(-1)), torch.zeros_like(x))
+        safe_m = torch.where(m_new > float("-inf"), m_new, torch.zeros_like(m_new))
+        exp_1 = torch.where(m_new.unsqueeze(-1) > float("-inf"), torch.exp(x_fin - safe_m.unsqueeze(-1)), torch.zeros_like(x_fin))
         s_1 = s_1 * alpha_1 + exp_1.sum(dim=-1)
         m_1 = m_new
 
         if compute_t and m_t is not None and s_t is not None:
-            xt = x * inv_t
+            xt = torch.where(x_fin > float("-inf"), x_fin * inv_t, torch.full_like(x_fin, float("-inf")))
             mt_blk = xt.max(dim=-1).values
             mt_new = torch.maximum(m_t, mt_blk)
             alpha_t = torch.where(mt_new == float("-inf"), torch.zeros_like(mt_new), torch.exp(m_t - mt_new))
-            exp_t = torch.where(mt_new.unsqueeze(-1) > float("-inf"), torch.exp(xt - mt_new.unsqueeze(-1)), torch.zeros_like(xt))
+            safe_mt = torch.where(mt_new > float("-inf"), mt_new, torch.zeros_like(mt_new))
+            exp_t = torch.where(mt_new.unsqueeze(-1) > float("-inf"), torch.exp(xt - safe_mt.unsqueeze(-1)), torch.zeros_like(xt))
             s_t = s_t * alpha_t + exp_t.sum(dim=-1)
             m_t = mt_new
 
@@ -493,9 +586,22 @@ def fused_topk_lse_1pass_ref(
                 cand_vals = all_vals.gather(-1, val_ord)[:, :k_eff]
                 cand_idxs = all_idxs.gather(-1, val_ord)[:, :k_eff]
 
-    lse_1 = torch.where(m_1 == float("-inf"), torch.full_like(m_1, float("-inf")), m_1 + torch.log(s_1.clamp(min=1e-30))).unsqueeze(-1)
+    lse_1 = torch.where(m_1 == float("-inf"), torch.full_like(m_1, float("-inf")), m_1 + torch.log(s_1.clamp(min=1e-30)))
+    lse_1 = torch.where(
+        has_nan,
+        torch.full_like(lse_1, float("nan")),
+        torch.where(has_pos_inf, torch.full_like(lse_1, float("inf")), lse_1),
+    ).unsqueeze(-1)
     lse_t = (
-        torch.where(m_t == float("-inf"), torch.full_like(m_t, float("-inf")), m_t + torch.log(s_t.clamp(min=1e-30))).unsqueeze(-1)
+        torch.where(
+            has_nan,
+            torch.full_like(m_t, float("nan")),
+            torch.where(
+                has_pos_inf,
+                torch.full_like(m_t, float("inf")),
+                torch.where(m_t == float("-inf"), torch.full_like(m_t, float("-inf")), m_t + torch.log(s_t.clamp(min=1e-30))),
+            ),
+        ).unsqueeze(-1)
         if (compute_t and m_t is not None and s_t is not None)
         else None
     )
@@ -525,6 +631,61 @@ def fused_topk_lse_1pass_ref(
         lp[:, -1] = torch.where(need_insert, gold_lp, lp[:, -1])
 
     return idx_i32, lp, lse_1, lse_t
+
+
+def _deterministic_topk(
+    logits: torch.Tensor, k: int
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """[P2-24] Deterministic top-K fallback: NaN > +inf > finite, smallest index on ties.
+
+    Matches the fused Triton kernel and `fused_topk_lse_1pass_ref` ordering across
+    CPU/CUDA backends (plain `torch.topk` tie order is unspecified).
+    """
+    N, V = logits.shape
+    if k <= 0 or N == 0 or V == 0:
+        return (
+            logits.new_empty((N, 0)),
+            torch.empty((N, 0), dtype=torch.long, device=logits.device),
+        )
+    k = min(int(k), V)
+    nan_mask = torch.isnan(logits)
+    nan_cnt = nan_mask.to(torch.int64).sum(dim=-1)
+    nan_sel_cnt = nan_cnt.clamp(max=k)
+    nan_cum = nan_mask.to(torch.int64).cumsum(dim=-1)
+    nan_sel = nan_mask & (nan_cum <= nan_sel_cnt.unsqueeze(-1))
+    rem = k - nan_sel_cnt
+    logits_no_nan = torch.where(
+        nan_mask, torch.full_like(logits, float("-inf")), logits
+    )
+    vals_top = torch.topk(logits_no_nan, k=k, dim=-1, sorted=True).values
+    thresh_idx = (rem - 1).clamp(min=0).unsqueeze(1)
+    threshold = vals_top.gather(1, thresh_idx)
+    non_nan = ~nan_mask
+    gt = (logits_no_nan > threshold) & non_nan
+    eq = (logits_no_nan == threshold) & non_nan
+    count_gt = gt.to(torch.int64).sum(dim=-1)
+    need_eq = (rem - count_gt).clamp(min=0)
+    eq_cum = eq.to(torch.int64).cumsum(dim=-1)
+    non_nan_sel = (
+        gt | (eq & (eq_cum <= need_eq.unsqueeze(-1)))
+    ) & (rem > 0).unsqueeze(-1)
+    selected = nan_sel | non_nan_sel
+    sel_pos = torch.nonzero(selected, as_tuple=False)
+    sel_idx = sel_pos[:, 1].reshape(N, k)
+    sel_vals = logits.gather(-1, sel_idx)
+    sel_is_nan = torch.isnan(sel_vals)
+    key = torch.where(
+        sel_is_nan, torch.full_like(sel_vals, float("inf")), sel_vals
+    )
+    ord1 = torch.argsort(key, dim=-1, descending=True, stable=True)
+    ord2 = torch.argsort(
+        sel_is_nan.gather(-1, ord1).to(torch.int32),
+        dim=-1,
+        descending=True,
+        stable=True,
+    )
+    final_ord = ord1.gather(-1, ord2)
+    return sel_vals.gather(-1, final_ord), sel_idx.gather(-1, final_ord)
 
 
 def _fused_topk_and_lse(
@@ -585,7 +746,7 @@ def _fused_topk_and_lse(
         )
         return vals_out, idxs_out, lse1_out, (lset_out if need_lse_t else None)
 
-    vals_c, idx_c = torch.topk(logits_c, k=k_eff, dim=-1, sorted=True)
+    vals_c, idx_c = _deterministic_topk(logits_c, k_eff)
     row_max_c = vals_c[:, :1] if k_eff > 0 else None
     lse_c = _fused_lse_fp32(
         logits_c,
@@ -806,7 +967,11 @@ def chunked_lm_head_topk(
             compile_lse_kernel=compile_lse_kernel,
             use_fused_triton=use_fused_topk_lse,
         )
-        lp_c = (vals_f - lse_c).to(torch.float16)
+        # [P1-17] Clamp to the fp16 finite range BEFORE casting so finite logits
+        # that would underflow to -inf become a finite -65504 instead of a corrupt
+        # non-finite shard. NaN is preserved by clamp and rejected by the writer.
+        fp16_min, fp16_max = -65504.0, 65504.0
+        lp_c = (vals_f - lse_c).clamp(min=fp16_min, max=fp16_max).to(torch.float16)
 
         if force_include_gold and flat_tgt is not None and k_eff > 0:
             tgt_c = flat_tgt[start:end]
@@ -816,7 +981,7 @@ def chunked_lm_head_topk(
             in_topk = (idx_i32 == safe_tgt_i32.unsqueeze(-1)).any(dim=-1)
             need_insert = valid_tgt & (~in_topk)
             gold_logit = logits_c.gather(-1, safe_tgt.unsqueeze(-1)).float()
-            gold_lp = (gold_logit - lse_c).to(torch.float16).squeeze(-1)
+            gold_lp = (gold_logit - lse_c).clamp(min=fp16_min, max=fp16_max).to(torch.float16).squeeze(-1)
             # Replace rank-K (last) slot branchlessly on GPU (+0 bytes, 0 D2H syncs).
             idx_i32[:, -1] = torch.where(need_insert, safe_tgt_i32, idx_i32[:, -1])
             lp_c[:, -1] = torch.where(need_insert, gold_lp, lp_c[:, -1])
@@ -829,7 +994,12 @@ def chunked_lm_head_topk(
                 # Store logZ_T relative to the stored T=1 log-probs (lp_k = z_k - lse_1):
                 # logsumexp((z - lse_1) / T) = logsumexp(z / T) - lse_1 / T,
                 # so `lp_k / T - lz_c == z_k / T - lse_T == log p_T(k)` is exact at every T.
-                lz_c = (lse_t_c - lse_c / T_lz).squeeze(-1).to(torch.float16)
+                lz_c = (
+                    (lse_t_c - lse_c / T_lz)
+                    .clamp(min=fp16_min, max=fp16_max)
+                    .squeeze(-1)
+                    .to(torch.float16)
+                )
         else:
             lz_c = None
         return idx_i32, lp_c, lz_c
@@ -981,6 +1151,8 @@ class _PinnedSlot:
     mask: torch.Tensor
     logz: Optional[torch.Tensor] = None
     done_event: Optional[Any] = None
+    busy: bool = False
+    generation: int = 0
 
 
 @dataclass
@@ -989,6 +1161,11 @@ class _PendingD2HBatch:
     batch_size: int
     store_logz: bool
     has_gpu_output: bool
+    # [P0-9] Retain every GPU source tensor until wait() synchronizes so the CUDA
+    # caching allocator cannot recycle/free logits while the copy stream reads them.
+    gpu_sources: tuple[torch.Tensor, ...] = ()
+    slot_generation: int = 0
+    host_slot_idx: int = -1
 
     def wait(self) -> tuple[np.ndarray, np.ndarray, Optional[np.ndarray], np.ndarray]:
         """Synchronize only this slot's D2H copy event and return host numpy views."""
@@ -1003,11 +1180,26 @@ class _PendingD2HBatch:
             if (self.store_logz and self.slot.logz is not None)
             else None
         )
+        # [P0-10] Release exclusive host-slot ownership only after the copy has
+        # completed and the host views have been materialized.
+        if (
+            self.slot.busy
+            and self.slot.generation == self.slot_generation
+        ):
+            self.slot.busy = False
+            self.slot.done_event = None
+        self.gpu_sources = ()
         return ids_np, lp_np, logz_np, mask_np
 
 
 class _PinnedDoubleBuffer:
-    """Double-buffered pinned host + GPU staging slots for non-blocking D2H on a dedicated CUDA stream."""
+    """Double-buffered pinned host + GPU staging slots for non-blocking D2H on a dedicated CUDA stream.
+
+    [P0-10] Host slots are exclusively owned by their pending batch from enqueue
+    until `wait()` completes; when all reusable slots are busy a dedicated host
+    slot is allocated (and grown back down by `clear()`), so 3+ outstanding async
+    batches never alias or overwrite batch 0's host buffer.
+    """
 
     def __init__(self, num_slots: int = 2) -> None:
         self.num_slots = max(2, int(num_slots))
@@ -1016,6 +1208,7 @@ class _PinnedDoubleBuffer:
         self._gpu_slots: list[Optional[tuple[torch.Tensor, torch.Tensor, Optional[torch.Tensor], torch.Tensor]]] = [
             None
         ] * self.num_slots
+        self._gpu_done_events: dict[int, Any] = {}
         self._copy_stream: Optional[Any] = None
 
     def _get_copy_stream(self, device: torch.device) -> Optional[Any]:
@@ -1041,9 +1234,9 @@ class _PinnedDoubleBuffer:
         device: torch.device,
     ) -> tuple[torch.Tensor, torch.Tensor, Optional[torch.Tensor], torch.Tensor]:
         """Return reusable GPU staging buffers for `slot_idx` (waiting if its previous D2H is still active)."""
-        host_slot = self._host_slots[slot_idx]
-        if host_slot is not None and host_slot.done_event is not None:
-            host_slot.done_event.synchronize()
+        prev_ev = self._gpu_done_events.get(slot_idx)
+        if prev_ev is not None:
+            prev_ev.synchronize()
 
         existing = self._gpu_slots[slot_idx]
         if existing is not None:
@@ -1079,27 +1272,57 @@ class _PinnedDoubleBuffer:
         top_k: int,
         store_logz: bool,
         pin: bool,
-    ) -> _PinnedSlot:
-        slot = self._host_slots[slot_idx]
-        if slot is not None:
-            if slot.done_event is not None:
-                slot.done_event.synchronize()
-            if (
-                slot.ids.shape[0] >= batch_size
+    ) -> tuple[_PinnedSlot, int]:
+        def _compatible(slot: Optional[_PinnedSlot]) -> bool:
+            return (
+                slot is not None
+                and not slot.busy
+                and slot.ids.shape[0] >= batch_size
                 and slot.ids.shape[1] == lsteps
                 and slot.ids.shape[2] == top_k
-                and ((not store_logz) or (slot.logz is not None and slot.logz.shape[0] >= batch_size and slot.logz.shape[1] == lsteps))
-            ):
-                return slot
+                and (
+                    (not store_logz)
+                    or (
+                        slot.logz is not None
+                        and slot.logz.shape[0] >= batch_size
+                        and slot.logz.shape[1] == lsteps
+                    )
+                )
+            )
+
+        # Prefer the requested slot, then any other free compatible slot.
+        order = [slot_idx] + [i for i in range(len(self._host_slots)) if i != slot_idx]
+        for idx in order:
+            if idx < 0 or idx >= len(self._host_slots):
+                continue
+            slot = self._host_slots[idx]
+            if _compatible(slot):
+                assert slot is not None
+                slot.done_event = None
+                slot.busy = True
+                slot.generation += 1
+                return slot, idx
 
         pin_kw = {"pin_memory": True} if (pin and torch.cuda.is_available()) else {}
         h_ids = torch.empty((batch_size, lsteps, top_k), dtype=torch.int32, **pin_kw)
         h_lp = torch.empty((batch_size, lsteps, top_k), dtype=torch.float16, **pin_kw)
         h_mask = torch.empty((batch_size,), dtype=torch.bool, **pin_kw)
         h_lz = torch.empty((batch_size, lsteps), dtype=torch.float16, **pin_kw) if store_logz else None
-        slot = _PinnedSlot(ids=h_ids, lp=h_lp, mask=h_mask, logz=h_lz, done_event=None)
-        self._host_slots[slot_idx] = slot
-        return slot
+        slot = _PinnedSlot(
+            ids=h_ids,
+            lp=h_lp,
+            mask=h_mask,
+            logz=h_lz,
+            done_event=None,
+            busy=True,
+            generation=1,
+        )
+        if slot_idx < len(self._host_slots) and self._host_slots[slot_idx] is None:
+            self._host_slots[slot_idx] = slot
+            return slot, slot_idx
+        # All reusable slots are busy: grow with a dedicated exclusive slot.
+        self._host_slots.append(slot)
+        return slot, len(self._host_slots) - 1
 
     def enqueue_d2h(
         self,
@@ -1113,7 +1336,7 @@ class _PinnedDoubleBuffer:
         B, lsteps, top_k = out_ids_gpu.shape
         store_logz = out_logz_gpu is not None
         is_cuda = out_ids_gpu.is_cuda
-        slot = self._acquire_host_slot(
+        slot, host_idx = self._acquire_host_slot(
             slot_idx,
             batch_size=B,
             lsteps=lsteps,
@@ -1121,8 +1344,17 @@ class _PinnedDoubleBuffer:
             store_logz=store_logz,
             pin=is_cuda,
         )
+        gpu_sources: tuple[torch.Tensor, ...] = (
+            (out_ids_gpu, out_lp_gpu, captured_mask_gpu)
+            + ((out_logz_gpu,) if (store_logz and out_logz_gpu is not None) else ())
+        )
         copy_stream = self._get_copy_stream(out_ids_gpu.device)
         if copy_stream is not None:
+            # [P0-9] Tell the caching allocator these source blocks are still in use
+            # on copy_stream, in addition to retaining references on the pending batch.
+            for src in gpu_sources:
+                if hasattr(src, "record_stream"):
+                    src.record_stream(copy_stream)
             compute_ready = torch.cuda.Event()
             compute_ready.record(torch.cuda.current_stream(out_ids_gpu.device))
             with torch.cuda.stream(copy_stream):
@@ -1135,6 +1367,7 @@ class _PinnedDoubleBuffer:
                 done_ev = torch.cuda.Event()
                 done_ev.record(copy_stream)
                 slot.done_event = done_ev
+                self._gpu_done_events[slot_idx] = done_ev
         else:
             slot.ids[:B].copy_(out_ids_gpu.detach())
             slot.lp[:B].copy_(out_lp_gpu.detach())
@@ -1142,14 +1375,31 @@ class _PinnedDoubleBuffer:
             if store_logz and out_logz_gpu is not None and slot.logz is not None:
                 slot.logz[:B].copy_(out_logz_gpu.detach())
             slot.done_event = None
-        return _PendingD2HBatch(slot=slot, batch_size=B, store_logz=store_logz, has_gpu_output=True)
+            self._gpu_done_events.pop(slot_idx, None)
+        return _PendingD2HBatch(
+            slot=slot,
+            batch_size=B,
+            store_logz=store_logz,
+            has_gpu_output=True,
+            gpu_sources=gpu_sources,
+            slot_generation=slot.generation,
+            host_slot_idx=host_idx,
+        )
 
     def clear(self) -> None:
         for slot in self._host_slots:
             if slot is not None and slot.done_event is not None:
                 slot.done_event.synchronize()
+            if slot is not None:
+                slot.busy = False
+        for ev in self._gpu_done_events.values():
+            try:
+                ev.synchronize()
+            except Exception:
+                pass
         self._host_slots = [None] * self.num_slots
         self._gpu_slots = [None] * self.num_slots
+        self._gpu_done_events = {}
         self._copy_stream = None
 
 
@@ -1202,16 +1452,22 @@ def _match_candidates_gpu(
     if M == 0 or B == 0:
         return None, None
 
-    # Exact candidate-to-batch equality masked by signature pre-filter & uncaptured slots.
-    # For signature-filtered pairs (typically M,B <= 64), computing exact_eq directly on
-    # matching rows keeps collisions impossible without any `.item()` branch.
-    cand_eq = (cand_ids.unsqueeze(1) == cand_ids.unsqueeze(0)).all(dim=-1)  # [M, M]
-    cand_rank = torch.tril(cand_eq).to(torch.int32).sum(dim=1) - 1  # [M]
-
     # Mask avail_eq by exact token equality (prevents any theoretical 4-int64 signature collision).
     exact_avail = avail_eq & (cand_ids.unsqueeze(1) == batch_ids_gpu.unsqueeze(0)).all(dim=-1)  # [M, B]
+    # [P1-16] Only rank ELIGIBLE candidates (those with at least one available matching
+    # batch slot). An earlier masked/invalid duplicate must not consume a rank number
+    # and hide a later valid duplicate candidate.
+    eligible = exact_avail.any(dim=1)  # [M]
+    cand_eq = (cand_ids.unsqueeze(1) == cand_ids.unsqueeze(0)).all(dim=-1)  # [M, M]
+    cand_eq_eligible = cand_eq & eligible.unsqueeze(1) & eligible.unsqueeze(0)
+    cand_rank = torch.tril(cand_eq_eligible).to(torch.int32).sum(dim=1) - 1  # [M]
+
     avail_rank = exact_avail.to(torch.int32).cumsum(dim=1) - 1  # [M, B]
-    pair_match = exact_avail & (avail_rank == cand_rank.unsqueeze(1))  # [M, B], <=1 True per row & col
+    pair_match = (
+        exact_avail
+        & eligible.unsqueeze(1)
+        & (avail_rank == cand_rank.unsqueeze(1))
+    )  # [M, B], <=1 True per row & col
 
     has_match = pair_match.any(dim=1)
     best_b = pair_match.to(torch.int8).argmax(dim=1)
