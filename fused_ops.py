@@ -52,6 +52,8 @@ if HAS_TRITON:
         K_RSTD_ptr,
         N,
         T,
+        stride_qkv_b,
+        stride_qkv_t,
         eps,
         H_Q: tl.constexpr,
         H_KV: tl.constexpr,
@@ -60,6 +62,7 @@ if HAS_TRITON:
         D_HALF: tl.constexpr,
         BLOCK_N: tl.constexpr,
         PER_HEAD_WEIGHT: tl.constexpr,
+        ROPE_BATCHED: tl.constexpr,
     ):
         pid_n = tl.program_id(0)
         h = tl.program_id(1)
@@ -69,9 +72,12 @@ if HAS_TRITON:
         n_mask = n_offs < N
         d_offs = tl.arange(0, D)
 
+        b_idx = (n_offs // T).to(tl.int64)
+        t_idx = (n_offs % T).to(tl.int64)
         qkv_ptrs = (
             QKV_ptr
-            + n_offs[:, None].to(tl.int64) * (H_TOT * D)
+            + b_idx[:, None] * stride_qkv_b
+            + t_idx[:, None] * stride_qkv_t
             + h_i64 * D
             + d_offs[None, :]
         )
@@ -97,7 +103,10 @@ if HAS_TRITON:
             w_even, w_odd = tl.split(tl.reshape(w, [D_HALF, 2]))
 
             half_offs = tl.arange(0, D_HALF)
-            pos = n_offs % T
+            if ROPE_BATCHED:
+                pos = n_offs
+            else:
+                pos = n_offs % T
             cs_offs = pos[:, None].to(tl.int64) * D_HALF + half_offs[None, :]
             cos = tl.load(COS_ptr + cs_offs, mask=n_mask[:, None], other=1.0).to(tl.float32)
             sin = tl.load(SIN_ptr + cs_offs, mask=n_mask[:, None], other=0.0).to(tl.float32)
@@ -156,6 +165,17 @@ if HAS_TRITON:
         N,
         T,
         NUM_N_BLOCKS,
+        stride_qkv_b,
+        stride_qkv_t,
+        stride_dq_b,
+        stride_dq_t,
+        stride_dq_h,
+        stride_dk_b,
+        stride_dk_t,
+        stride_dk_h,
+        stride_dv_b,
+        stride_dv_t,
+        stride_dv_h,
         H_Q: tl.constexpr,
         H_KV: tl.constexpr,
         H_TOT: tl.constexpr,
@@ -166,6 +186,7 @@ if HAS_TRITON:
         NEEDS_DQW: tl.constexpr,
         NEEDS_DKW: tl.constexpr,
         PER_HEAD_WEIGHT: tl.constexpr,
+        ROPE_BATCHED: tl.constexpr,
     ):
         pid_n = tl.program_id(0)
         h = tl.program_id(1)
@@ -188,10 +209,13 @@ if HAS_TRITON:
                 for n_start in range(pid_n * BLOCK_N, N, step_n):
                     n_offs = n_start + tl.arange(0, BLOCK_N)
                     n_mask = n_offs < N
+                    b_idx = (n_offs // T).to(tl.int64)
+                    t_idx = (n_offs % T).to(tl.int64)
 
                     qkv_ptrs = (
                         QKV_ptr
-                        + n_offs[:, None].to(tl.int64) * (H_TOT * D)
+                        + b_idx[:, None] * stride_qkv_b
+                        + t_idx[:, None] * stride_qkv_t
                         + h_i64 * D
                         + d_offs[None, :]
                     )
@@ -200,8 +224,9 @@ if HAS_TRITON:
 
                     dy_ptrs = (
                         DQ_ptr
-                        + n_offs[:, None].to(tl.int64) * (H_Q * D)
-                        + h_i64 * D
+                        + b_idx[:, None] * stride_dq_b
+                        + t_idx[:, None] * stride_dq_t
+                        + h_i64 * stride_dq_h
                         + d_offs[None, :]
                     )
                     dy = tl.load(dy_ptrs, mask=n_mask[:, None], other=0.0).to(tl.float32)
@@ -210,7 +235,10 @@ if HAS_TRITON:
                         Q_RSTD_ptr + n_offs.to(tl.int64) * H_Q + h_i64, mask=n_mask, other=0.0
                     )
 
-                    pos = n_offs % T
+                    if ROPE_BATCHED:
+                        pos = n_offs
+                    else:
+                        pos = n_offs % T
                     cs_offs = pos[:, None].to(tl.int64) * D_HALF + half_offs[None, :]
                     cos = tl.load(COS_ptr + cs_offs, mask=n_mask[:, None], other=1.0).to(tl.float32)
                     sin = tl.load(SIN_ptr + cs_offs, mask=n_mask[:, None], other=0.0).to(tl.float32)
@@ -257,10 +285,13 @@ if HAS_TRITON:
                 for n_start in range(pid_n * BLOCK_N, N, step_n):
                     n_offs = n_start + tl.arange(0, BLOCK_N)
                     n_mask = n_offs < N
+                    b_idx = (n_offs // T).to(tl.int64)
+                    t_idx = (n_offs % T).to(tl.int64)
 
                     qkv_ptrs = (
                         QKV_ptr
-                        + n_offs[:, None].to(tl.int64) * (H_TOT * D)
+                        + b_idx[:, None] * stride_qkv_b
+                        + t_idx[:, None] * stride_qkv_t
                         + h_i64 * D
                         + d_offs[None, :]
                     )
@@ -269,8 +300,9 @@ if HAS_TRITON:
 
                     dy_ptrs = (
                         DK_ptr
-                        + n_offs[:, None].to(tl.int64) * (H_KV * D)
-                        + hk_i64 * D
+                        + b_idx[:, None] * stride_dk_b
+                        + t_idx[:, None] * stride_dk_t
+                        + hk_i64 * stride_dk_h
                         + d_offs[None, :]
                     )
                     dy = tl.load(dy_ptrs, mask=n_mask[:, None], other=0.0).to(tl.float32)
@@ -279,7 +311,10 @@ if HAS_TRITON:
                         K_RSTD_ptr + n_offs.to(tl.int64) * H_KV + hk_i64, mask=n_mask, other=0.0
                     )
 
-                    pos = n_offs % T
+                    if ROPE_BATCHED:
+                        pos = n_offs
+                    else:
+                        pos = n_offs % T
                     cs_offs = pos[:, None].to(tl.int64) * D_HALF + half_offs[None, :]
                     cos = tl.load(COS_ptr + cs_offs, mask=n_mask[:, None], other=1.0).to(tl.float32)
                     sin = tl.load(SIN_ptr + cs_offs, mask=n_mask[:, None], other=0.0).to(tl.float32)
@@ -318,10 +353,13 @@ if HAS_TRITON:
                 for n_start in range(pid_n * BLOCK_N, N, step_n):
                     n_offs = n_start + tl.arange(0, BLOCK_N)
                     n_mask = n_offs < N
+                    b_idx = (n_offs // T).to(tl.int64)
+                    t_idx = (n_offs % T).to(tl.int64)
                     dv_ptrs = (
                         DV_ptr
-                        + n_offs[:, None].to(tl.int64) * (H_KV * D)
-                        + hv_i64 * D
+                        + b_idx[:, None] * stride_dv_b
+                        + t_idx[:, None] * stride_dv_t
+                        + hv_i64 * stride_dv_h
                         + d_offs[None, :]
                     )
                     dv = tl.load(dv_ptrs, mask=n_mask[:, None], other=0.0)
@@ -777,6 +815,31 @@ def _qkv_qk_norm_rope_bwd_ref(
     return dqkv, dq_w, dk_w
 
 
+def _classify_rope_cos_sin(
+    cos: torch.Tensor,
+    sin: torch.Tensor,
+    B: int,
+    T: int,
+    head_dim: int,
+) -> Tuple[Optional[str], Optional[torch.Tensor], Optional[torch.Tensor]]:
+    """Validate cos/sin shape and classify into 'shared' (T, D/2) or 'batched' (B*T, D/2).
+
+    Validates exact tensor shape rather than raw numel so mis-broadcasted tensors
+    safely fall back to the PyTorch reference.
+    """
+    d_half = head_dim // 2
+    if cos.shape != sin.shape:
+        return None, None, None
+    s = tuple(cos.shape)
+    if s in ((T, d_half), (1, T, d_half), (1, T, 1, d_half), (T, 1, d_half)):
+        return "shared", cos.reshape(T, d_half).contiguous(), sin.reshape(T, d_half).contiguous()
+    if s in ((B, T, d_half), (B, T, 1, d_half)):
+        if B == 1:
+            return "shared", cos.reshape(T, d_half).contiguous(), sin.reshape(T, d_half).contiguous()
+        return "batched", cos.reshape(B * T, d_half).contiguous(), sin.reshape(B * T, d_half).contiguous()
+    return None, None, None
+
+
 @torch.library.custom_op("looped_engram::qkv_qk_norm_rope_fwd", mutates_args=())
 def _qkv_qk_norm_rope_fwd_op(
     qkv: torch.Tensor,
@@ -815,11 +878,11 @@ def _qkv_qk_norm_rope_fwd_op(
         and cos.device == device
         and sin.device == device
     )
-    shared_rope = cos.numel() == T * (head_dim // 2) and sin.numel() == T * (head_dim // 2)
+    rope_mode, cos_c, sin_c = _classify_rope_cos_sin(cos, sin, B, T, head_dim)
     if (
         (not HAS_TRITON)
         or (not same_cuda)
-        or (not shared_rope)
+        or (rope_mode is None)
         or (not _is_pow2(head_dim))
         or head_dim < 2
         or head_dim > 256
@@ -829,12 +892,10 @@ def _qkv_qk_norm_rope_fwd_op(
         )
 
     N = B * T
-
-    qkv_c = qkv.contiguous()
+    # Avoid copying strided slices from fused qkv_gate_proj when last dim is unit-strided.
+    qkv_in = qkv if qkv.stride(-1) == 1 else qkv.contiguous()
     qw_c = q_weight.contiguous()
     kw_c = k_weight.contiguous()
-    cos_c = cos.reshape(T, head_dim // 2).contiguous()
-    sin_c = sin.reshape(T, head_dim // 2).contiguous()
 
     q_out = torch.empty((B, T, n_heads, head_dim), dtype=qkv.dtype, device=device)
     k_out = torch.empty((B, T, n_kv_heads, head_dim), dtype=qkv.dtype, device=device)
@@ -848,7 +909,7 @@ def _qkv_qk_norm_rope_fwd_op(
     block_n = 64 if head_dim <= 64 else 32
     grid = (triton.cdiv(N, block_n), h_tot)
     _qkv_qk_norm_rope_fwd_kernel[grid](
-        qkv_c,
+        qkv_in,
         qw_c,
         kw_c,
         cos_c,
@@ -860,6 +921,8 @@ def _qkv_qk_norm_rope_fwd_op(
         k_rstd,
         N,
         T,
+        qkv_in.stride(0),
+        qkv_in.stride(1),
         eps,
         H_Q=n_heads,
         H_KV=n_kv_heads,
@@ -868,6 +931,7 @@ def _qkv_qk_norm_rope_fwd_op(
         D_HALF=head_dim // 2,
         BLOCK_N=block_n,
         PER_HEAD_WEIGHT=per_head,
+        ROPE_BATCHED=(rope_mode == "batched"),
         num_warps=4,
     )
     return q_out, k_out, v_out, q_rstd, k_rstd
@@ -929,11 +993,11 @@ def _qkv_qk_norm_rope_bwd_op(
         and q_rstd.device == device
         and k_rstd.device == device
     )
-    shared_rope = cos.numel() == T * (head_dim // 2) and sin.numel() == T * (head_dim // 2)
+    rope_mode, cos_c, sin_c = _classify_rope_cos_sin(cos, sin, B, T, head_dim)
     if (
         (not HAS_TRITON)
         or (not same_cuda)
-        or (not shared_rope)
+        or (rope_mode is None)
         or (not _is_pow2(head_dim))
         or head_dim < 2
         or head_dim > 256
@@ -973,21 +1037,24 @@ def _qkv_qk_norm_rope_bwd_op(
             else torch.empty((0,), dtype=k_weight.dtype, device=device),
         )
 
-    qkv_c = qkv.contiguous()
-    dq_c = dq.contiguous()
-    dk_c = dk.contiguous()
-    dv_c = dv.contiguous()
+    # Read strided qkv_gate_proj slices and transposed BHTD grads directly without copying.
+    qkv_in = qkv if qkv.stride(-1) == 1 else qkv.contiguous()
+    dq_in = dq if dq.stride(-1) == 1 else dq.contiguous()
+    dk_in = dk if dk.stride(-1) == 1 else dk.contiguous()
+    dv_in = dv if dv.stride(-1) == 1 else dv.contiguous()
     qw_c = q_weight.contiguous()
     kw_c = k_weight.contiguous()
-    cos_c = cos.reshape(T, head_dim // 2).contiguous()
-    sin_c = sin.reshape(T, head_dim // 2).contiguous()
     qr_c = q_rstd.contiguous()
     kr_c = k_rstd.contiguous()
 
     block_n = 64 if head_dim <= 64 else 32
     num_n_blocks = min(triton.cdiv(N, block_n), 256)
 
-    dqkv = torch.empty_like(qkv_c) if needs_dqkv else torch.empty((1,), dtype=qkv.dtype, device=device)
+    dqkv = (
+        torch.empty((B, T, h_tot * head_dim), dtype=qkv.dtype, device=device)
+        if needs_dqkv
+        else torch.empty((1,), dtype=qkv.dtype, device=device)
+    )
     dwq_part = (
         torch.empty((num_n_blocks * n_heads, head_dim), dtype=torch.float32, device=device)
         if needs_dqw
@@ -1002,22 +1069,33 @@ def _qkv_qk_norm_rope_bwd_op(
     per_head = q_weight.ndim == 2 and k_weight.ndim == 2
     grid = (num_n_blocks, h_tot)
     _qkv_qk_norm_rope_bwd_kernel[grid](
-        qkv_c,
+        qkv_in,
         qw_c,
         kw_c,
         cos_c,
         sin_c,
         qr_c,
         kr_c,
-        dq_c,
-        dk_c,
-        dv_c,
+        dq_in,
+        dk_in,
+        dv_in,
         dqkv,
         dwq_part,
         dwk_part,
         N,
         T,
         num_n_blocks,
+        qkv_in.stride(0),
+        qkv_in.stride(1),
+        dq_in.stride(0),
+        dq_in.stride(1),
+        dq_in.stride(2),
+        dk_in.stride(0),
+        dk_in.stride(1),
+        dk_in.stride(2),
+        dv_in.stride(0),
+        dv_in.stride(1),
+        dv_in.stride(2),
         H_Q=n_heads,
         H_KV=n_kv_heads,
         H_TOT=h_tot,
@@ -1028,6 +1106,7 @@ def _qkv_qk_norm_rope_bwd_op(
         NEEDS_DQW=needs_dqw,
         NEEDS_DKW=needs_dkw,
         PER_HEAD_WEIGHT=per_head,
+        ROPE_BATCHED=(rope_mode == "batched"),
         num_warps=4,
     )
 
@@ -2301,6 +2380,8 @@ def build_eot_tap_bitmask(eot_mask: torch.Tensor, kernel_size: int) -> torch.Ten
     """
     B, T = eot_mask.shape
     k = int(kernel_size)
+    if k < 1 or k > 8:
+        raise ValueError(f"build_eot_tap_bitmask requires 1 <= kernel_size <= 8 (uint8 bitmask), got {k}")
     device = eot_mask.device
     eot_i = eot_mask.to(dtype=torch.int32)
     # doc_id[t] = number of EOT tokens strictly before t.
@@ -2324,6 +2405,7 @@ def _eot_dw_conv1d_fwd_ref(
     weight: torch.Tensor,
     bias: torch.Tensor,
     kernel_size: int,
+    add_residual: bool = False,
 ) -> torch.Tensor:
     """Exact PyTorch reference for the EOT-masked depthwise conv (B, T, D) layout."""
     B, T, D = x.shape
@@ -2339,7 +2421,10 @@ def _eot_dw_conv1d_fwd_ref(
         valid = ((bitmask >> j) & 1 == 0).unsqueeze(1).to(dtype=x.dtype)  # (B, 1, T)
         out = out + tap_x * valid * w[:, j].view(1, -1, 1)
     out = out + b.view(1, -1, 1)
-    return out.transpose(1, 2).contiguous()  # (B, T, D)
+    conv_out = out.transpose(1, 2).contiguous()  # (B, T, D) in x.dtype
+    if add_residual:
+        return (x + conv_out).contiguous()
+    return conv_out
 
 
 def _eot_dw_conv1d_bwd_ref(
@@ -2351,6 +2436,7 @@ def _eot_dw_conv1d_bwd_ref(
     needs_dx: bool,
     needs_dw: bool,
     needs_db: bool,
+    add_residual: bool = False,
 ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """Exact PyTorch reference backward for the EOT-masked depthwise conv."""
     B, T, D = x.shape
@@ -2366,7 +2452,10 @@ def _eot_dw_conv1d_bwd_ref(
             valid = ((bitmask >> j) & 1 == 0).unsqueeze(1).to(torch.float32)  # (B, 1, T)
             contrib = dy_t * valid * w[:, j].view(1, -1, 1).float()  # (B, D, T)
             dx_ext[:, :, j:j + T] += contrib
-        dx = dx_ext[:, :, k - 1:].transpose(1, 2).to(dtype=x.dtype).contiguous()
+        dx_f = dx_ext[:, :, k - 1:].transpose(1, 2)
+        if add_residual:
+            dx_f = dx_f + dy_f
+        dx = dx_f.to(dtype=x.dtype).contiguous()
     else:
         dx = torch.empty((0,), dtype=x.dtype, device=x.device)
 
@@ -2386,6 +2475,64 @@ def _eot_dw_conv1d_bwd_ref(
         db = torch.empty((0,), dtype=weight.dtype, device=x.device)
 
     return dx, dw, db
+
+
+def _eot_dw_conv1d_decode_ref(
+    x_new: torch.Tensor,
+    state: torch.Tensor,
+    eot_state: Optional[torch.Tensor],
+    eot_new: Optional[torch.Tensor],
+    weight: torch.Tensor,
+    bias: torch.Tensor,
+    kernel_size: int,
+    add_residual: bool = False,
+) -> Tuple[torch.Tensor, torch.Tensor, Optional[torch.Tensor]]:
+    """Exact PyTorch reference for T=1 cached decode depthwise conv with optional EOT reset.
+
+    Args:
+        x_new: (B, 1, D) new token input (already valid-masked if applicable).
+        state: (B, D, K-1) previous conv taps [t-(K-1), ..., t-1].
+        eot_state: Optional (B, K-1) bool EOT history for taps [t-(K-1), ..., t-1].
+        eot_new: Optional (B, 1) bool EOT flag at current token t.
+        weight: (D, K) depthwise conv weights.
+        bias: (D,) depthwise conv bias.
+        kernel_size: K >= 2.
+        add_residual: When True, returns x_new + conv_out (preserving conv_out dtype round).
+    Returns:
+        (out (B, 1, D), new_state (B, D, K-1), new_eot_state Optional (B, K-1)).
+    """
+    B, _, D = x_new.shape
+    k = int(kernel_size)
+    k_pad = k - 1
+    x_cur = x_new[:, 0, :]  # (B, D)
+    w_f = weight.float()
+    b_f = bias.float()
+
+    acc = b_f.unsqueeze(0) + x_cur.float() * w_f[:, k - 1].unsqueeze(0)
+    if eot_state is not None:
+        blocked = torch.zeros((B,), dtype=torch.bool, device=x_new.device)
+        for j in range(k_pad - 1, -1, -1):
+            blocked = blocked | eot_state[:, j].bool()
+            valid = (~blocked).float().unsqueeze(1)  # (B, 1)
+            acc = acc + state[:, :, j].float() * valid * w_f[:, j].unsqueeze(0)
+    else:
+        for j in range(k_pad - 1, -1, -1):
+            acc = acc + state[:, :, j].float() * w_f[:, j].unsqueeze(0)
+
+    conv_out = acc.to(dtype=x_new.dtype).unsqueeze(1)
+    out = (x_new + conv_out) if add_residual else conv_out
+    if k_pad > 1:
+        new_state = torch.cat((state[:, :, 1:], x_cur.unsqueeze(-1)), dim=-1).contiguous()
+    else:
+        new_state = x_cur.unsqueeze(-1).contiguous()
+
+    new_eot_state: Optional[torch.Tensor] = None
+    if eot_state is not None and eot_new is not None:
+        if k_pad > 1:
+            new_eot_state = torch.cat((eot_state[:, 1:], eot_new.bool()), dim=1).contiguous()
+        else:
+            new_eot_state = eot_new.bool().contiguous()
+    return out.contiguous(), new_state, new_eot_state
 
 
 if HAS_TRITON:
@@ -2409,6 +2556,7 @@ if HAS_TRITON:
         K: tl.constexpr,
         BLOCK_T: tl.constexpr,
         BLOCK_D: tl.constexpr,
+        ADD_RESIDUAL: tl.constexpr,
     ):
         pid_b = tl.program_id(0)
         pid_t = tl.program_id(1)
@@ -2446,9 +2594,18 @@ if HAS_TRITON:
                 + src_t[:, None].to(tl.int64) * stride_xt
                 + d_offs[None, :]
             )
-            x_val = tl.load(x_ptrs, mask=src_mask[:, None] & d_mask[None, :], other=0.0).to(tl.float32)
+            x_raw = tl.load(x_ptrs, mask=src_mask[:, None] & d_mask[None, :], other=0.0)
+            if j == K - 1:
+                x_cur_raw = x_raw
             w_j = tl.load(W_ptr + d_offs * K + j, mask=d_mask, other=0.0).to(tl.float32)
-            acc += x_val * valid[:, None] * w_j[None, :]
+            acc += x_raw.to(tl.float32) * valid[:, None] * w_j[None, :]
+
+        conv_out = acc.to(OUT_ptr.dtype.element_ty)
+        if ADD_RESIDUAL:
+            # Preserve exact round-conv-then-add semantics in x's dtype (e.g. bf16).
+            out_val = (x_cur_raw.to(tl.float32) + conv_out.to(tl.float32)).to(OUT_ptr.dtype.element_ty)
+        else:
+            out_val = conv_out
 
         out_ptrs = (
             OUT_ptr
@@ -2456,24 +2613,19 @@ if HAS_TRITON:
             + t_offs[:, None].to(tl.int64) * stride_ot
             + d_offs[None, :]
         )
-        tl.store(out_ptrs, acc.to(OUT_ptr.dtype.element_ty), mask=mask_2d)
+        tl.store(out_ptrs, out_val, mask=mask_2d)
 
     @triton.jit
-    def _eot_dw_conv1d_bwd_kernel(
+    def _eot_dw_conv1d_bwd_dx_kernel(
         DY_ptr,
-        X_ptr,
         MASK_ptr,
         W_ptr,
         DX_ptr,
-        DW_ptr,
-        DB_ptr,
         B,
         T,
         D,
         stride_dyb,
         stride_dyt,
-        stride_xb,
-        stride_xt,
         stride_mb,
         stride_mt,
         stride_dxb,
@@ -2481,71 +2633,231 @@ if HAS_TRITON:
         K: tl.constexpr,
         BLOCK_T: tl.constexpr,
         BLOCK_D: tl.constexpr,
-        NEEDS_DX: tl.constexpr,
+        ADD_RESIDUAL: tl.constexpr,
+    ):
+        """Gather/adjoint dx kernel: zero atomics, zero fp32 DX buffer, deterministic.
+
+        For each input position s, gathers dy[b, t, d] * valid[b, t, j] * w[d, j]
+        where t = s + (K - 1) - j < T (j = 0..K-1), plus dy[b, s, d] when
+        ADD_RESIDUAL is enabled.
+        """
+        pid_b = tl.program_id(0)
+        pid_s = tl.program_id(1)
+        pid_d = tl.program_id(2)
+        s_offs = pid_s * BLOCK_T + tl.arange(0, BLOCK_T)
+        d_offs = pid_d * BLOCK_D + tl.arange(0, BLOCK_D)
+        s_mask = s_offs < T
+        d_mask = d_offs < D
+
+        b_i64 = pid_b.to(tl.int64)
+        dx_acc = tl.zeros([BLOCK_T, BLOCK_D], dtype=tl.float32)
+
+        for j in tl.static_range(K):
+            t_src = s_offs + (K - 1) - j
+            t_valid = s_mask & (t_src < T)
+            m = tl.load(
+                MASK_ptr + b_i64 * stride_mb + t_src.to(tl.int64) * stride_mt,
+                mask=t_valid,
+                other=0,
+            ).to(tl.uint8)
+            bit_j = (m >> j) & 1
+            valid = ((bit_j == 0) & t_valid).to(tl.float32)
+            dy_ptrs = (
+                DY_ptr
+                + b_i64 * stride_dyb
+                + t_src[:, None].to(tl.int64) * stride_dyt
+                + d_offs[None, :]
+            )
+            dy_val = tl.load(dy_ptrs, mask=t_valid[:, None] & d_mask[None, :], other=0.0).to(tl.float32)
+            w_j = tl.load(W_ptr + d_offs * K + j, mask=d_mask, other=0.0).to(tl.float32)
+            dx_acc += dy_val * valid[:, None] * w_j[None, :]
+            if ADD_RESIDUAL and j == K - 1:
+                dx_acc += dy_val
+
+        dx_ptrs = (
+            DX_ptr
+            + b_i64 * stride_dxb
+            + s_offs[:, None].to(tl.int64) * stride_dxt
+            + d_offs[None, :]
+        )
+        tl.store(dx_ptrs, dx_acc.to(DX_ptr.dtype.element_ty), mask=s_mask[:, None] & d_mask[None, :])
+
+    @triton.jit
+    def _eot_dw_conv1d_bwd_dwdb_kernel(
+        DY_ptr,
+        X_ptr,
+        MASK_ptr,
+        DW_PART_ptr,
+        DB_PART_ptr,
+        B,
+        T,
+        D,
+        NUM_T_BLOCKS,
+        TOTAL_BT_BLOCKS,
+        NUM_BT_PROGS,
+        stride_dyb,
+        stride_dyt,
+        stride_xb,
+        stride_xt,
+        stride_mb,
+        stride_mt,
+        K: tl.constexpr,
+        BLOCK_T: tl.constexpr,
+        BLOCK_D: tl.constexpr,
         NEEDS_DW: tl.constexpr,
         NEEDS_DB: tl.constexpr,
     ):
-        pid_b = tl.program_id(0)
-        pid_t = tl.program_id(1)
-        pid_d = tl.program_id(2)
-        t_offs = pid_t * BLOCK_T + tl.arange(0, BLOCK_T)
+        """Deterministic 2-stage partial reduction for dw and db (zero atomics)."""
+        pid_bt = tl.program_id(0)
+        pid_d = tl.program_id(1)
         d_offs = pid_d * BLOCK_D + tl.arange(0, BLOCK_D)
-        t_mask = t_offs < T
         d_mask = d_offs < D
-        mask_2d = t_mask[:, None] & d_mask[None, :]
 
-        b_i64 = pid_b.to(tl.int64)
-        m = tl.load(
-            MASK_ptr + b_i64 * stride_mb + t_offs * stride_mt,
-            mask=t_mask,
-            other=0,
-        ).to(tl.uint8)
+        db_acc = tl.zeros([BLOCK_D], dtype=tl.float32)
 
-        dy_ptrs = (
-            DY_ptr
-            + b_i64 * stride_dyb
-            + t_offs[:, None].to(tl.int64) * stride_dyt
-            + d_offs[None, :]
-        )
-        dy = tl.load(dy_ptrs, mask=mask_2d, other=0.0).to(tl.float32)
-
+        # Accumulate per-tap dw partials via static loop over j.
         if NEEDS_DB:
-            # atomic add per (b, d-block) ; final reduce over B*T handled by zero-init + atomic
-            db_vals = tl.sum(dy, axis=0)  # (BLOCK_D,)
-            tl.atomic_add(DB_ptr + d_offs, db_vals, mask=d_mask)
+            for bt_idx in range(pid_bt, TOTAL_BT_BLOCKS, NUM_BT_PROGS):
+                b_idx = (bt_idx // NUM_T_BLOCKS).to(tl.int64)
+                t_blk = bt_idx % NUM_T_BLOCKS
+                t_offs = t_blk * BLOCK_T + tl.arange(0, BLOCK_T)
+                t_mask = t_offs < T
+                dy_ptrs = (
+                    DY_ptr
+                    + b_idx * stride_dyb
+                    + t_offs[:, None].to(tl.int64) * stride_dyt
+                    + d_offs[None, :]
+                )
+                dy = tl.load(dy_ptrs, mask=t_mask[:, None] & d_mask[None, :], other=0.0).to(tl.float32)
+                db_acc += tl.sum(dy, axis=0)
+            tl.store(DB_PART_ptr + pid_bt.to(tl.int64) * D + d_offs, db_acc, mask=d_mask)
 
-        for j in tl.static_range(K):
-            bit_j = (m >> j) & 1
-            valid = (bit_j == 0).to(tl.float32)
+        if NEEDS_DW:
+            for j in tl.static_range(K):
+                dw_j = tl.zeros([BLOCK_D], dtype=tl.float32)
+                for bt_idx in range(pid_bt, TOTAL_BT_BLOCKS, NUM_BT_PROGS):
+                    b_idx = (bt_idx // NUM_T_BLOCKS).to(tl.int64)
+                    t_blk = bt_idx % NUM_T_BLOCKS
+                    t_offs = t_blk * BLOCK_T + tl.arange(0, BLOCK_T)
+                    t_mask = t_offs < T
+                    m = tl.load(
+                        MASK_ptr + b_idx * stride_mb + t_offs.to(tl.int64) * stride_mt,
+                        mask=t_mask,
+                        other=0,
+                    ).to(tl.uint8)
+                    bit_j = (m >> j) & 1
+                    valid = ((bit_j == 0) & t_mask).to(tl.float32)
+                    dy_ptrs = (
+                        DY_ptr
+                        + b_idx * stride_dyb
+                        + t_offs[:, None].to(tl.int64) * stride_dyt
+                        + d_offs[None, :]
+                    )
+                    dy = tl.load(dy_ptrs, mask=t_mask[:, None] & d_mask[None, :], other=0.0).to(tl.float32)
+                    src_t = t_offs - (K - 1) + j
+                    src_mask = (src_t >= 0) & t_mask
+                    x_ptrs = (
+                        X_ptr
+                        + b_idx * stride_xb
+                        + src_t[:, None].to(tl.int64) * stride_xt
+                        + d_offs[None, :]
+                    )
+                    x_val = tl.load(x_ptrs, mask=src_mask[:, None] & d_mask[None, :], other=0.0).to(tl.float32)
+                    dw_j += tl.sum(dy * valid[:, None] * x_val, axis=0)
+                tl.store(
+                    DW_PART_ptr + (pid_bt.to(tl.int64) * D + d_offs) * K + j,
+                    dw_j,
+                    mask=d_mask,
+                )
+
+    @triton.jit
+    def _eot_dw_conv1d_decode_kernel(
+        X_NEW_ptr,
+        X_RESID_ptr,
+        STATE_ptr,
+        EOT_STATE_ptr,
+        EOT_NEW_ptr,
+        W_ptr,
+        B_ptr,
+        OUT_ptr,
+        NEW_STATE_ptr,
+        NEW_EOT_STATE_ptr,
+        D,
+        stride_xnb,
+        stride_xrb,
+        stride_sb,
+        stride_sd,
+        stride_sk,
+        stride_eb,
+        stride_ek,
+        stride_enb,
+        stride_ob,
+        stride_nsb,
+        stride_nsd,
+        stride_nsk,
+        stride_neb,
+        stride_nek,
+        K: tl.constexpr,
+        BLOCK_D: tl.constexpr,
+        HAS_EOT: tl.constexpr,
+        ADD_RESIDUAL: tl.constexpr,
+    ):
+        """Fused single-launch T=1 cached decode EOT depthwise conv + state shift."""
+        pid_b = tl.program_id(0).to(tl.int64)
+        pid_d = tl.program_id(1)
+        d_offs = pid_d * BLOCK_D + tl.arange(0, BLOCK_D)
+        d_mask = d_offs < D
+
+        x_cur_raw = tl.load(X_NEW_ptr + pid_b * stride_xnb + d_offs, mask=d_mask, other=0.0)
+        x_cur = x_cur_raw.to(tl.float32)
+        bias = tl.load(B_ptr + d_offs, mask=d_mask, other=0.0).to(tl.float32)
+        w_last = tl.load(W_ptr + d_offs * K + (K - 1), mask=d_mask, other=0.0).to(tl.float32)
+        acc = bias + x_cur * w_last
+
+        # Write current token into newest state slot (K - 2).
+        tl.store(
+            NEW_STATE_ptr + pid_b * stride_nsb + d_offs.to(tl.int64) * stride_nsd + (K - 2) * stride_nsk,
+            x_cur_raw,
+            mask=d_mask,
+        )
+
+        blocked = tl.full([], 0, dtype=tl.int32)
+        for step in tl.static_range(K - 1):
+            j = (K - 2) - step
+            if HAS_EOT:
+                e_j = tl.load(EOT_STATE_ptr + pid_b * stride_eb + j * stride_ek).to(tl.int32)
+                blocked = blocked | (e_j != 0).to(tl.int32)
+            s_raw = tl.load(
+                STATE_ptr + pid_b * stride_sb + d_offs.to(tl.int64) * stride_sd + j * stride_sk,
+                mask=d_mask,
+                other=0.0,
+            )
             w_j = tl.load(W_ptr + d_offs * K + j, mask=d_mask, other=0.0).to(tl.float32)
-
-            if NEEDS_DX:
-                # dx[b, t-(K-1)+j, d] += dy[b, t, d] * valid[b, t] * w[d, j]
-                # (adjoint of the fwd tap: out[t] += w[d,j] * x[t-(K-1)+j] * valid[t,j])
-                dst_t = t_offs - (K - 1) + j
-                dst_mask = (dst_t >= 0) & t_mask
-                dx_ptrs = (
-                    DX_ptr
-                    + b_i64 * stride_dxb
-                    + dst_t[:, None].to(tl.int64) * stride_dxt
-                    + d_offs[None, :]
+            if HAS_EOT:
+                acc += tl.where(blocked == 0, s_raw.to(tl.float32) * w_j, 0.0)
+            else:
+                acc += s_raw.to(tl.float32) * w_j
+            if j > 0:
+                tl.store(
+                    NEW_STATE_ptr + pid_b * stride_nsb + d_offs.to(tl.int64) * stride_nsd + (j - 1) * stride_nsk,
+                    s_raw,
+                    mask=d_mask,
                 )
-                contrib = dy * valid[:, None] * w_j[None, :]
-                tl.atomic_add(dx_ptrs, contrib, mask=dst_mask[:, None] & d_mask[None, :])
 
-            if NEEDS_DW:
-                # dw[d, j] += sum_{b,t} dy[b,t,d] * valid[b,t] * x[b,t-(K-1)+j,d]
-                src_t = t_offs - (K - 1) + j
-                src_mask = (src_t >= 0) & t_mask
-                x_ptrs = (
-                    X_ptr
-                    + b_i64 * stride_xb
-                    + src_t[:, None].to(tl.int64) * stride_xt
-                    + d_offs[None, :]
-                )
-                x_val = tl.load(x_ptrs, mask=src_mask[:, None] & d_mask[None, :], other=0.0).to(tl.float32)
-                dw_vals = tl.sum(dy * valid[:, None] * x_val, axis=0)  # (BLOCK_D,)
-                tl.atomic_add(DW_ptr + d_offs * K + j, dw_vals, mask=d_mask)
+        if HAS_EOT and pid_d == 0:
+            for j in tl.static_range(K - 2):
+                e_next = tl.load(EOT_STATE_ptr + pid_b * stride_eb + (j + 1) * stride_ek)
+                tl.store(NEW_EOT_STATE_ptr + pid_b * stride_neb + j * stride_nek, e_next)
+            e_cur = tl.load(EOT_NEW_ptr + pid_b * stride_enb)
+            tl.store(NEW_EOT_STATE_ptr + pid_b * stride_neb + (K - 2) * stride_nek, e_cur)
+
+        conv_out = acc.to(OUT_ptr.dtype.element_ty)
+        if ADD_RESIDUAL:
+            x_res = tl.load(X_RESID_ptr + pid_b * stride_xrb + d_offs, mask=d_mask, other=0.0)
+            out_val = (x_res.to(tl.float32) + conv_out.to(tl.float32)).to(OUT_ptr.dtype.element_ty)
+        else:
+            out_val = conv_out
+        tl.store(OUT_ptr + pid_b * stride_ob + d_offs, out_val, mask=d_mask)
 
 
 @torch.library.custom_op("looped_engram::eot_dw_conv1d_fwd", mutates_args=())
@@ -2555,6 +2867,7 @@ def _eot_dw_conv1d_fwd_op(
     weight: torch.Tensor,
     bias: torch.Tensor,
     kernel_size: int,
+    add_residual: bool = False,
 ) -> torch.Tensor:
     B, T, D = x.shape
     k = int(kernel_size)
@@ -2565,7 +2878,7 @@ def _eot_dw_conv1d_fwd_op(
         and bias.device == x.device
     )
     if (not HAS_TRITON) or (not same_cuda):
-        return _eot_dw_conv1d_fwd_ref(x, bitmask, weight, bias, k)
+        return _eot_dw_conv1d_fwd_ref(x, bitmask, weight, bias, k, add_residual=bool(add_residual))
 
     x_c = x.contiguous()
     m_c = bitmask.contiguous()
@@ -2573,7 +2886,7 @@ def _eot_dw_conv1d_fwd_op(
     b_c = bias.contiguous()
     out = torch.empty_like(x_c)
     if B > 0 and T > 0 and D > 0:
-        block_t, block_d = 16, 128
+        block_t, block_d = 32, 128
         grid = (B, triton.cdiv(T, block_t), triton.cdiv(D, block_d))
         _eot_dw_conv1d_fwd_kernel[grid](
             x_c,
@@ -2593,6 +2906,7 @@ def _eot_dw_conv1d_fwd_op(
             K=k,
             BLOCK_T=block_t,
             BLOCK_D=block_d,
+            ADD_RESIDUAL=bool(add_residual),
             num_warps=4,
         )
     return out
@@ -2605,6 +2919,7 @@ def _eot_dw_conv1d_fwd_fake(
     weight: torch.Tensor,
     bias: torch.Tensor,
     kernel_size: int,
+    add_residual: bool = False,
 ) -> torch.Tensor:
     return torch.empty_like(x, memory_format=torch.contiguous_format)
 
@@ -2619,6 +2934,7 @@ def _eot_dw_conv1d_bwd_op(
     needs_dx: bool,
     needs_dw: bool,
     needs_db: bool,
+    add_residual: bool = False,
 ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     B, T, D = x.shape
     k = int(kernel_size)
@@ -2629,7 +2945,9 @@ def _eot_dw_conv1d_bwd_op(
         and weight.device == x.device
     )
     if (not HAS_TRITON) or (not same_cuda):
-        return _eot_dw_conv1d_bwd_ref(dy, x, bitmask, weight, k, needs_dx, needs_dw, needs_db)
+        return _eot_dw_conv1d_bwd_ref(
+            dy, x, bitmask, weight, k, needs_dx, needs_dw, needs_db, add_residual=bool(add_residual)
+        )
 
     dy_c = dy.contiguous()
     x_c = x.contiguous()
@@ -2637,52 +2955,84 @@ def _eot_dw_conv1d_bwd_op(
     w_c = weight.contiguous()
 
     if needs_dx:
-        dx = torch.zeros_like(x_c, dtype=torch.float32)
+        dx_out = torch.empty_like(x_c)
+        if B > 0 and T > 0 and D > 0:
+            block_t, block_d = 64, 128
+            grid_dx = (B, triton.cdiv(T, block_t), triton.cdiv(D, block_d))
+            _eot_dw_conv1d_bwd_dx_kernel[grid_dx](
+                dy_c,
+                m_c,
+                w_c,
+                dx_out,
+                B,
+                T,
+                D,
+                dy_c.stride(0),
+                dy_c.stride(1),
+                m_c.stride(0),
+                m_c.stride(1),
+                dx_out.stride(0),
+                dx_out.stride(1),
+                K=k,
+                BLOCK_T=block_t,
+                BLOCK_D=block_d,
+                ADD_RESIDUAL=bool(add_residual),
+                num_warps=4,
+            )
     else:
-        dx = torch.empty((1,), dtype=torch.float32, device=x.device)
-    if needs_dw:
-        dw = torch.zeros((D, k), dtype=torch.float32, device=x.device)
-    else:
-        dw = torch.empty((1,), dtype=torch.float32, device=x.device)
-    if needs_db:
-        db = torch.zeros((D,), dtype=torch.float32, device=x.device)
-    else:
-        db = torch.empty((1,), dtype=torch.float32, device=x.device)
+        dx_out = torch.empty((0,), dtype=x.dtype, device=x.device)
 
-    if B > 0 and T > 0 and D > 0:
-        block_t, block_d = 16, 128
-        grid = (B, triton.cdiv(T, block_t), triton.cdiv(D, block_d))
-        _eot_dw_conv1d_bwd_kernel[grid](
-            dy_c,
-            x_c,
-            m_c,
-            w_c,
-            dx,
-            dw,
-            db,
-            B,
-            T,
-            D,
-            dy_c.stride(0),
-            dy_c.stride(1),
-            x_c.stride(0),
-            x_c.stride(1),
-            m_c.stride(0),
-            m_c.stride(1),
-            dx.stride(0) if needs_dx else 0,
-            dx.stride(1) if needs_dx else 0,
-            K=k,
-            BLOCK_T=block_t,
-            BLOCK_D=block_d,
-            NEEDS_DX=needs_dx,
-            NEEDS_DW=needs_dw,
-            NEEDS_DB=needs_db,
-            num_warps=4,
-        )
+    if needs_dw or needs_db:
+        if B > 0 and T > 0 and D > 0:
+            block_t, block_d = 64, 128
+            num_t_blocks = triton.cdiv(T, block_t)
+            total_bt = B * num_t_blocks
+            num_bt_progs = min(total_bt, 128)
+            dw_part = (
+                torch.empty((num_bt_progs, D, k), dtype=torch.float32, device=x.device)
+                if needs_dw
+                else torch.empty((1,), dtype=torch.float32, device=x.device)
+            )
+            db_part = (
+                torch.empty((num_bt_progs, D), dtype=torch.float32, device=x.device)
+                if needs_db
+                else torch.empty((1,), dtype=torch.float32, device=x.device)
+            )
+            grid_dw = (num_bt_progs, triton.cdiv(D, block_d))
+            _eot_dw_conv1d_bwd_dwdb_kernel[grid_dw](
+                dy_c,
+                x_c,
+                m_c,
+                dw_part,
+                db_part,
+                B,
+                T,
+                D,
+                num_t_blocks,
+                total_bt,
+                num_bt_progs,
+                dy_c.stride(0),
+                dy_c.stride(1),
+                x_c.stride(0),
+                x_c.stride(1),
+                m_c.stride(0),
+                m_c.stride(1),
+                K=k,
+                BLOCK_T=block_t,
+                BLOCK_D=block_d,
+                NEEDS_DW=needs_dw,
+                NEEDS_DB=needs_db,
+                num_warps=4,
+            )
+            dw_out = dw_part.sum(dim=0).to(dtype=weight.dtype).contiguous() if needs_dw else torch.empty((0,), dtype=weight.dtype, device=x.device)
+            db_out = db_part.sum(dim=0).to(dtype=weight.dtype).contiguous() if needs_db else torch.empty((0,), dtype=weight.dtype, device=x.device)
+        else:
+            dw_out = torch.zeros((D, k), dtype=weight.dtype, device=x.device) if needs_dw else torch.empty((0,), dtype=weight.dtype, device=x.device)
+            db_out = torch.zeros((D,), dtype=weight.dtype, device=x.device) if needs_db else torch.empty((0,), dtype=weight.dtype, device=x.device)
+    else:
+        dw_out = torch.empty((0,), dtype=weight.dtype, device=x.device)
+        db_out = torch.empty((0,), dtype=weight.dtype, device=x.device)
 
-    dx_out = dx.to(dtype=x.dtype) if needs_dx else torch.empty((0,), dtype=x.dtype, device=x.device)
-    dw_out = dw.to(dtype=weight.dtype) if needs_dw else torch.empty((0,), dtype=weight.dtype, device=x.device)
-    db_out = db.to(dtype=weight.dtype) if needs_db else torch.empty((0,), dtype=weight.dtype, device=x.device)
     return dx_out, dw_out, db_out
 
 
@@ -2696,6 +3046,7 @@ def _eot_dw_conv1d_bwd_fake(
     needs_dx: bool,
     needs_dw: bool,
     needs_db: bool,
+    add_residual: bool = False,
 ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     D = x.shape[-1]
     k = int(kernel_size)
@@ -2713,9 +3064,10 @@ def _eot_dw_conv1d_bwd_fake(
 
 
 def _eot_dw_conv1d_setup_context(ctx, inputs, output):
-    x, bitmask, weight, bias, kernel_size = inputs
+    x, bitmask, weight, bias, kernel_size, add_residual = inputs
     ctx.save_for_backward(x, bitmask, weight)
     ctx.kernel_size = int(kernel_size)
+    ctx.add_residual = bool(add_residual)
 
 
 def _eot_dw_conv1d_backward(ctx, dy):
@@ -2724,15 +3076,16 @@ def _eot_dw_conv1d_backward(ctx, dy):
     needs_dw = bool(ctx.needs_input_grad[2])
     needs_db = bool(ctx.needs_input_grad[3])
     if dy is None or not (needs_dx or needs_dw or needs_db):
-        return None, None, None, None, None
+        return None, None, None, None, None, None
     dx, dw, db = _eot_dw_conv1d_bwd_op(
-        dy, x, bitmask, weight, ctx.kernel_size, needs_dx, needs_dw, needs_db
+        dy, x, bitmask, weight, ctx.kernel_size, needs_dx, needs_dw, needs_db, ctx.add_residual
     )
     return (
         dx if needs_dx else None,
         None,
         dw if needs_dw else None,
         db if needs_db else None,
+        None,
         None,
     )
 
@@ -2748,15 +3101,114 @@ def fused_eot_dw_conv1d(
     weight: torch.Tensor,
     bias: torch.Tensor,
     kernel_size: int,
+    add_residual: bool = False,
 ) -> torch.Tensor:
     """Fused EOT-masked causal depthwise Conv1D on (B, T, D) input.
 
     `bitmask` is the [B, T] uint8 tap-valid mask from `build_eot_tap_bitmask`;
     bit j set => tap j (x[b, t-(K-1)+j], j=0 oldest) is zeroed for that output position.
     `weight` is (D, K), `bias` is (D,). Returns (B, T, D).
+    When `add_residual=True`, fuses `x + conv(x)` (matching round-conv-then-add semantics
+    and adding `+ dy` in backward).
     Registered as a `torch.library.custom_op` for clean torch.compile tracing.
     """
-    return _eot_dw_conv1d_fwd_op(x, bitmask, weight, bias, int(kernel_size))
+    return _eot_dw_conv1d_fwd_op(x, bitmask, weight, bias, int(kernel_size), bool(add_residual))
+
+
+def fused_eot_dw_conv1d_decode(
+    x_new: torch.Tensor,
+    state: torch.Tensor,
+    weight: torch.Tensor,
+    bias: torch.Tensor,
+    kernel_size: int,
+    *,
+    eot_state: Optional[torch.Tensor] = None,
+    eot_new: Optional[torch.Tensor] = None,
+    x_residual: Optional[torch.Tensor] = None,
+    add_residual: bool = False,
+) -> Tuple[torch.Tensor, torch.Tensor, Optional[torch.Tensor]]:
+    """Single-kernel T=1 cached decode depthwise Conv1D with optional EOT boundary reset.
+
+    Replaces the multi-kernel cat + cumsum + masked tap loop + state slice chain on every
+    autoregressive decode step. Falls back to `_eot_dw_conv1d_decode_ref` on CPU or when
+    Triton is unavailable.
+    """
+    B, T, D = x_new.shape
+    k = int(kernel_size)
+    if T != 1 or k < 2:
+        raise ValueError(f"fused_eot_dw_conv1d_decode requires T==1 and K>=2, got T={T}, K={k}")
+    has_eot = (eot_state is not None) and (eot_new is not None)
+    resid_t = x_residual if x_residual is not None else x_new
+    same_cuda = (
+        x_new.is_cuda
+        and state.device == x_new.device
+        and weight.device == x_new.device
+        and bias.device == x_new.device
+        and resid_t.device == x_new.device
+        and ((not has_eot) or (eot_state.device == x_new.device and eot_new.device == x_new.device))
+    )
+    if (not HAS_TRITON) or (not same_cuda):
+        out, new_state, new_eot = _eot_dw_conv1d_decode_ref(
+            x_new, state, eot_state if has_eot else None, eot_new if has_eot else None,
+            weight, bias, k, add_residual=False,
+        )
+        if add_residual:
+            out = (resid_t + out).contiguous()
+        return out, new_state, new_eot
+
+    x_c = x_new.contiguous()
+    xr_c = resid_t.contiguous()
+    s_c = state.contiguous()
+    w_c = weight.contiguous()
+    b_c = bias.contiguous()
+    out = torch.empty((B, 1, D), dtype=x_c.dtype, device=x_c.device)
+    new_state = torch.empty((B, D, k - 1), dtype=s_c.dtype, device=s_c.device)
+    if has_eot:
+        es_c = eot_state.to(dtype=torch.uint8).contiguous()
+        en_c = eot_new.to(dtype=torch.uint8).contiguous()
+        new_eot_u8 = torch.empty((B, k - 1), dtype=torch.uint8, device=x_c.device)
+    else:
+        es_c = x_c
+        en_c = x_c
+        new_eot_u8 = x_c
+
+    if B > 0 and D > 0:
+        block_d = 128
+        grid = (B, triton.cdiv(D, block_d))
+        _eot_dw_conv1d_decode_kernel[grid](
+            x_c,
+            xr_c,
+            s_c,
+            es_c,
+            en_c,
+            w_c,
+            b_c,
+            out,
+            new_state,
+            new_eot_u8,
+            D,
+            x_c.stride(0),
+            xr_c.stride(0),
+            s_c.stride(0),
+            s_c.stride(1),
+            s_c.stride(2),
+            es_c.stride(0) if has_eot else 0,
+            es_c.stride(1) if has_eot else 0,
+            en_c.stride(0) if has_eot else 0,
+            out.stride(0),
+            new_state.stride(0),
+            new_state.stride(1),
+            new_state.stride(2),
+            new_eot_u8.stride(0) if has_eot else 0,
+            new_eot_u8.stride(1) if has_eot else 0,
+            K=k,
+            BLOCK_D=block_d,
+            HAS_EOT=has_eot,
+            ADD_RESIDUAL=bool(add_residual),
+            num_warps=4,
+        )
+    new_eot_state = new_eot_u8.to(dtype=torch.bool) if has_eot else None
+    return out, new_state, new_eot_state
 
 
 # ---------------------------------------------------------------------------
@@ -3079,18 +3531,19 @@ if HAS_TRITON:
         DIM,
         gamma,
         HAS_BIAS: tl.constexpr,
+        USE_IEEE: tl.constexpr,
         BLOCK_N: tl.constexpr,
         BLOCK_D: tl.constexpr,
     ):
-        pid_n = tl.program_id(0)
-        pid_d = tl.program_id(1)
+        # Grid order (cdiv(DIM, BLOCK_D), cdiv(N, BLOCK_N)) keeps h_n tiles L2-hot
+        # across the D blocks when launching over large N.
+        pid_d = tl.program_id(0)
+        pid_n = tl.program_id(1)
         n_offs = pid_n * BLOCK_N + tl.arange(0, BLOCK_N)
         d_offs = pid_d * BLOCK_D + tl.arange(0, BLOCK_D)
         n_mask = n_offs < N
         d_mask = d_offs < DIM
 
-        # gate logit for output channel d: dot(h_n[n, :], W_g[d, :]) + b_g[d]
-        # h_n is (N, DIM) row-major; W_g is (DIM, DIM) row-major (out, in).
         k_offs = tl.arange(0, BLOCK_D)
         acc = tl.zeros((BLOCK_N, BLOCK_D), dtype=tl.float32)
         for k_start in range(0, DIM, BLOCK_D):
@@ -3100,14 +3553,22 @@ if HAS_TRITON:
                 HN_ptr + n_offs[:, None].to(tl.int64) * DIM + k_idx[None, :],
                 mask=n_mask[:, None] & k_mask[None, :],
                 other=0.0,
-            ).to(tl.float32)
-            # W_g[d, k] for d in d_offs, k in k_idx -> (BLOCK_D, BLOCK_D) tile
+            )
             w_block = tl.load(
                 GW_ptr + d_offs[:, None].to(tl.int64) * DIM + k_idx[None, :],
                 mask=d_mask[:, None] & k_mask[None, :],
                 other=0.0,
-            ).to(tl.float32)
-            acc += tl.dot(hn_block, tl.trans(w_block))
+            )
+            if USE_IEEE:
+                acc = tl.dot(
+                    hn_block.to(tl.float32),
+                    tl.trans(w_block.to(tl.float32)),
+                    acc=acc,
+                    input_precision="ieee",
+                    out_dtype=tl.float32,
+                )
+            else:
+                acc = tl.dot(hn_block, tl.trans(w_block), acc=acc, out_dtype=tl.float32)
         if HAS_BIAS:
             bias = tl.load(GB_ptr + d_offs, mask=d_mask, other=0.0).to(tl.float32)
             acc += bias[None, :]
@@ -3125,6 +3586,120 @@ if HAS_TRITON:
             mask=n_mask[:, None] & d_mask[None, :],
         )
 
+    @triton.jit
+    def _ple_residual_bwd_prologue_kernel(
+        DY_ptr,
+        HN_ptr,
+        V_ptr,
+        GW_ptr,
+        GB_ptr,
+        DV_ptr,
+        DA_ptr,
+        N,
+        DIM,
+        gamma,
+        HAS_BIAS: tl.constexpr,
+        USE_IEEE: tl.constexpr,
+        NEEDS_DV: tl.constexpr,
+        NEEDS_DA: tl.constexpr,
+        BLOCK_N: tl.constexpr,
+        BLOCK_D: tl.constexpr,
+    ):
+        """Fused PLE backward prologue: recompute s = sigmoid(h_n @ W^T + b) in registers,
+        emit native dv = (dy * gamma * s) and fp32 da = dy * gamma * v * s * (1 - s).
+        """
+        pid_d = tl.program_id(0)
+        pid_n = tl.program_id(1)
+        n_offs = pid_n * BLOCK_N + tl.arange(0, BLOCK_N)
+        d_offs = pid_d * BLOCK_D + tl.arange(0, BLOCK_D)
+        n_mask = n_offs < N
+        d_mask = d_offs < DIM
+        mask_2d = n_mask[:, None] & d_mask[None, :]
+
+        k_offs = tl.arange(0, BLOCK_D)
+        acc = tl.zeros((BLOCK_N, BLOCK_D), dtype=tl.float32)
+        for k_start in range(0, DIM, BLOCK_D):
+            k_idx = k_start + k_offs
+            k_mask = k_idx < DIM
+            hn_block = tl.load(
+                HN_ptr + n_offs[:, None].to(tl.int64) * DIM + k_idx[None, :],
+                mask=n_mask[:, None] & k_mask[None, :],
+                other=0.0,
+            )
+            w_block = tl.load(
+                GW_ptr + d_offs[:, None].to(tl.int64) * DIM + k_idx[None, :],
+                mask=d_mask[:, None] & k_mask[None, :],
+                other=0.0,
+            )
+            if USE_IEEE:
+                acc = tl.dot(
+                    hn_block.to(tl.float32),
+                    tl.trans(w_block.to(tl.float32)),
+                    acc=acc,
+                    input_precision="ieee",
+                    out_dtype=tl.float32,
+                )
+            else:
+                acc = tl.dot(hn_block, tl.trans(w_block), acc=acc, out_dtype=tl.float32)
+        if HAS_BIAS:
+            bias = tl.load(GB_ptr + d_offs, mask=d_mask, other=0.0).to(tl.float32)
+            acc += bias[None, :]
+        s = tl.sigmoid(acc)
+
+        dy = tl.load(
+            DY_ptr + n_offs[:, None].to(tl.int64) * DIM + d_offs[None, :],
+            mask=mask_2d,
+            other=0.0,
+        ).to(tl.float32)
+        g = dy * gamma
+
+        if NEEDS_DV:
+            dv = g * s
+            tl.store(
+                DV_ptr + n_offs[:, None].to(tl.int64) * DIM + d_offs[None, :],
+                dv.to(DV_ptr.dtype.element_ty),
+                mask=mask_2d,
+            )
+        if NEEDS_DA:
+            v_val = tl.load(
+                V_ptr + n_offs[:, None].to(tl.int64) * DIM + d_offs[None, :],
+                mask=mask_2d,
+                other=0.0,
+            ).to(tl.float32)
+            da = g * v_val * s * (1.0 - s)
+            tl.store(
+                DA_ptr + n_offs[:, None].to(tl.int64) * DIM + d_offs[None, :],
+                da,
+                mask=mask_2d,
+            )
+
+
+def _ple_triton_eligible(
+    h_n: torch.Tensor,
+    v: torch.Tensor,
+    gate_weight: torch.Tensor,
+    gate_bias: Optional[torch.Tensor],
+) -> bool:
+    """True when the fused Triton PLE kernels can run for the given tensors."""
+    dim = h_n.shape[-1]
+    N = h_n.numel() // dim if dim > 0 else 0
+    device = h_n.device
+    same_cuda = (
+        h_n.is_cuda
+        and v.device == device
+        and gate_weight.device == device
+        and (gate_bias is None or gate_bias.device == device)
+    )
+    return (
+        HAS_TRITON
+        and same_cuda
+        and h_n.dtype in (torch.bfloat16, torch.float16, torch.float32)
+        and dim <= 1024
+        and dim >= 16
+        and (dim % 16) == 0
+        and N > 0
+    )
+
 
 @torch.library.custom_op("looped_engram::fused_ple_residual", mutates_args=())
 def _fused_ple_residual_op(
@@ -3134,15 +3709,7 @@ def _fused_ple_residual_op(
     gate_bias: Optional[torch.Tensor],
     gamma: float,
 ) -> torch.Tensor:
-    """Fused PLE residual forward: gamma * sigmoid(h_n @ W_g^T + b_g) * v.
-
-    P0-4 fix: registered as a custom_op with an exact autograd backward (see
-    `_ple_residual_backward`), so gradients to `h_n`, `v`, `gate_weight`, and
-    `gate_bias` all flow on CUDA. The old code returned a raw triton-written tensor
-    with no autograd edge, severing every gradient. P1-5 fix: the dispatch now
-    checks the devices of ALL tensor inputs (h_n, v, gate_weight, gate_bias), not
-    just h_n and gate_weight.
-    """
+    """Fused PLE residual forward: gamma * sigmoid(h_n @ W_g^T + b_g) * v."""
     orig_shape = h_n.shape
     dim = orig_shape[-1]
     h2 = h_n.reshape(-1, dim)
@@ -3150,7 +3717,6 @@ def _fused_ple_residual_op(
     N = h2.shape[0]
     device = h_n.device
 
-    # P1-5: check every tensor input's device, not just h_n / gate_weight.
     same_cuda = (
         h_n.is_cuda
         and v.device == device
@@ -3160,32 +3726,35 @@ def _fused_ple_residual_op(
     use_triton = (
         HAS_TRITON
         and same_cuda
+        and h_n.dtype in (torch.bfloat16, torch.float16, torch.float32)
         and dim <= 1024
         and dim >= 16
-        and (dim & (dim - 1)) == 0
+        and (dim % 16) == 0
         and N > 0
     )
     if not use_triton:
         return ple_residual_ref(h_n, v, gate_weight, gate_bias, gamma).reshape(orig_shape)
 
-    # P1-B: never empty_like(h2) -- a transposed 2D input would leak non-contiguous
-    # strides into the row-major kernel stores. Allocate a fresh contiguous buffer.
+    # Fresh contiguous output buffer (avoid inheriting non-contiguous strides from h2).
     h2 = h2.contiguous()
     v2 = v2.contiguous()
+    mm_dtype = h2.dtype
+    w2 = (gate_weight if gate_weight.dtype == mm_dtype else gate_weight.to(mm_dtype)).contiguous()
     out = torch.empty(h2.shape, device=h2.device, dtype=h2.dtype)
-    BLOCK_N = 32
-    BLOCK_D = 64 if dim >= 64 else dim
-    grid = (triton.cdiv(N, BLOCK_N), triton.cdiv(dim, BLOCK_D))
+    BLOCK_N = 128
+    BLOCK_D = 64 if dim >= 64 else (32 if dim >= 32 else 16)
+    grid = (triton.cdiv(dim, BLOCK_D), triton.cdiv(N, BLOCK_N))
     _ple_residual_kernel[grid](
         h2,
         v2,
-        gate_weight.contiguous(),
-        gate_bias.contiguous() if gate_bias is not None else gate_weight,
+        w2,
+        gate_bias.contiguous() if gate_bias is not None else w2,
         out,
         N,
         dim,
         float(gamma),
         HAS_BIAS=gate_bias is not None,
+        USE_IEEE=(mm_dtype == torch.float32),
         BLOCK_N=BLOCK_N,
         BLOCK_D=BLOCK_D,
         num_warps=4,
@@ -3206,9 +3775,6 @@ def _fused_ple_residual_fake(
 
 def _ple_residual_setup_context(ctx, inputs, output):
     h_n, v, gate_weight, gate_bias, gamma = inputs
-    # P2-A: `output` is not saved -- _ple_residual_backward recomputes the gate
-    # from (h_n, gate_weight, gate_bias) and never reads it, so saving it only
-    # wasted (B, T, D) VRAM per PLE site per loop.
     ctx.save_for_backward(h_n, v, gate_weight, gate_bias)
     ctx.gamma = float(gamma)
     ctx.has_bias = gate_bias is not None
@@ -3223,7 +3789,8 @@ def _ple_residual_backward(ctx, grad_out):
       dh  = da @ W
       dW  = da^T @ h_n
       db  = sum(da, over all but last dim)
-    Computed in fp32 for numerical parity with the eager reference, then cast back.
+    On CUDA with Triton and dim % 16 == 0, runs the fused backward prologue kernel
+    to recompute s in registers and emit native dv + fp32 da in a single pass.
     """
     h_n, v, gate_weight, gate_bias = ctx.saved_tensors
     gamma = float(ctx.gamma)
@@ -3235,18 +3802,71 @@ def _ple_residual_backward(ctx, grad_out):
     if grad_out is None or not (needs_dh or needs_dv or needs_dw or needs_db):
         return None, None, None, None, None
 
-    dy = grad_out.float()
-    # Recompute s = sigmoid(h_n @ W^T + b) in fp32 (exact, matches the forward math).
-    h_f = h_n.float()
-    v_f = v.float()
-    w_f = gate_weight.float()
-    a = F.linear(h_f, w_f, gate_bias.float() if gate_bias is not None else None)
+    needs_da = needs_dh or needs_dw or needs_db
+    orig_shape = h_n.shape
+    dim = orig_shape[-1]
+
+    if _ple_triton_eligible(h_n, v, gate_weight, gate_bias) and grad_out.device == h_n.device:
+        h2 = h_n.reshape(-1, dim).contiguous()
+        v2 = v.reshape(-1, dim).contiguous()
+        dy2 = grad_out.reshape(-1, dim).contiguous()
+        N = h2.shape[0]
+        mm_dtype = h2.dtype
+        w_mm = (gate_weight if gate_weight.dtype == mm_dtype else gate_weight.to(mm_dtype)).contiguous()
+        dv2 = torch.empty(v2.shape, device=v2.device, dtype=v2.dtype) if needs_dv else torch.empty((1,), device=v2.device, dtype=v2.dtype)
+        da2 = torch.empty((N, dim), device=h2.device, dtype=torch.float32) if needs_da else torch.empty((1,), device=h2.device, dtype=torch.float32)
+
+        BLOCK_N = 128
+        BLOCK_D = 64 if dim >= 64 else (32 if dim >= 32 else 16)
+        grid = (triton.cdiv(dim, BLOCK_D), triton.cdiv(N, BLOCK_N))
+        _ple_residual_bwd_prologue_kernel[grid](
+            dy2,
+            h2,
+            v2,
+            w_mm,
+            gate_bias.contiguous() if gate_bias is not None else w_mm,
+            dv2,
+            da2,
+            N,
+            dim,
+            gamma,
+            HAS_BIAS=gate_bias is not None,
+            USE_IEEE=(mm_dtype == torch.float32),
+            NEEDS_DV=needs_dv,
+            NEEDS_DA=needs_da,
+            BLOCK_N=BLOCK_N,
+            BLOCK_D=BLOCK_D,
+            num_warps=4,
+        )
+        dv = dv2.view(orig_shape) if needs_dv else None
+        dh = None
+        dw = None
+        db = None
+        if needs_da:
+            if needs_dh:
+                dh = (da2 @ gate_weight.float()).to(dtype=h_n.dtype).view(orig_shape)
+            if needs_dw:
+                dw = (da2.t() @ h2.float()).to(dtype=gate_weight.dtype)
+            if needs_db:
+                db = da2.sum(dim=0).to(dtype=gate_bias.dtype)
+        return dh, dv, dw, db, None
+
+    if h_n.dtype == torch.float64:
+        compute_dtype = torch.float64
+    else:
+        compute_dtype = torch.float32
+    dy = grad_out.to(compute_dtype)
+    h_f = h_n.to(compute_dtype)
+    v_f = v.to(compute_dtype)
+    w_f = gate_weight.to(compute_dtype)
+    b_f = gate_bias.to(compute_dtype) if gate_bias is not None else None
+    a = F.linear(h_f, w_f, b_f)
     s = torch.sigmoid(a)
 
-    g = dy * gamma  # common factor
+    g = dy * gamma
 
     dv = (g * s).to(dtype=v.dtype) if needs_dv else None
-    da = g * v_f * s * (1.0 - s) if (needs_dh or needs_dw or needs_db) else None
+    da = g * v_f * s * (1.0 - s) if needs_da else None
 
     dh = None
     dw = None

@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import math
 import os
+import weakref
 from typing import Optional, Tuple
 
 import torch
@@ -89,14 +90,74 @@ def _estimate_kd_smem_bytes(
     elem_bytes: int,
     *,
     is_dw: bool = False,
+    has_quad: bool = False,
 ) -> int:
+    n_mult = 2 if has_quad else 1
     if is_dw:
         static_rows = block_v
-        stream_rows = block_n
+        stream_rows = n_mult * block_n
     else:
-        static_rows = block_n
+        static_rows = n_mult * block_n
         stream_rows = block_v
     return (static_rows + stream_rows * max(1, int(num_stages))) * int(d_pad) * int(elem_bytes)
+
+
+_KD_WEIGHT_CACHE: dict = {}
+_KD_WEIGHT_CACHE_MAX = 8
+
+
+def _get_cached_w_mm_and_w2_mean(
+    weight: torch.Tensor,
+    mm_dtype: torch.dtype,
+    has_quad: bool,
+    device: torch.device,
+) -> Tuple[torch.Tensor, Optional[torch.Tensor]]:
+    """Cache cast `(w_mm, w2_mean)` on `(id(weight), weight._version, mm_dtype, device)`.
+
+    Validated via weakref so garbage-collected weights whose id is reused never return
+    stale entries, and bypassed under FakeTensor or CUDA graph capture.
+    """
+    can_cache = (
+        not isinstance(weight, torch._subclasses.FakeTensor)
+        and not (weight.is_cuda and torch.cuda.is_current_stream_capturing())
+    )
+    cache_key = None
+    if can_cache:
+        cache_key = (
+            id(weight),
+            int(weight._version),
+            tuple(weight.shape),
+            tuple(weight.stride()),
+            weight.dtype,
+            mm_dtype,
+            str(device),
+        )
+        entry = _KD_WEIGHT_CACHE.get(cache_key)
+        if entry is not None:
+            ref, cached_w_mm, cached_w2_mean = entry
+            if ref() is weight and cached_w_mm.device == torch.device(device):
+                if (not has_quad) or (cached_w2_mean is not None):
+                    return cached_w_mm, cached_w2_mean
+                w_f = cached_w_mm.float()
+                w2_mean = (w_f * w_f).mean(dim=0).contiguous()
+                _KD_WEIGHT_CACHE[cache_key] = (ref, cached_w_mm, w2_mean)
+                return cached_w_mm, w2_mean
+
+    w_mm = (weight if weight.dtype == mm_dtype else weight.to(mm_dtype)).contiguous()
+    if has_quad:
+        w_f = w_mm.float()
+        w2_mean: Optional[torch.Tensor] = (w_f * w_f).mean(dim=0).contiguous()
+    else:
+        w2_mean = None
+
+    if can_cache and cache_key is not None:
+        if len(_KD_WEIGHT_CACHE) >= _KD_WEIGHT_CACHE_MAX:
+            _KD_WEIGHT_CACHE.pop(next(iter(_KD_WEIGHT_CACHE)))
+        try:
+            _KD_WEIGHT_CACHE[cache_key] = (weakref.ref(weight), w_mm, w2_mean)
+        except TypeError:
+            pass
+    return w_mm, w2_mean
 
 
 def _smem_budget_bytes(
@@ -369,6 +430,7 @@ if HAS_TRITON:
     def _make_kd_smem_pruner(*, is_dw: bool):
         def _prune(configs, named_args, **kwargs):
             d_pad = int(kwargs.get("D_PAD", named_args.get("D_PAD", 64)))
+            has_quad = bool(kwargs.get("HAS_QUAD", named_args.get("HAS_QUAD", False)))
             w_ptr = named_args.get("W_ptr")
             is_ieee = (
                 bool(kwargs.get("USE_IEEE", False))
@@ -386,19 +448,30 @@ if HAS_TRITON:
                 except Exception:
                     pass
             budget = _smem_budget_bytes(d_pad, elem_bytes, device_smem_limit=device_smem)
-            kept = [
-                c
-                for c in configs
-                if _estimate_kd_smem_bytes(
+
+            def _smem(c) -> int:
+                return _estimate_kd_smem_bytes(
                     int(c.kwargs.get("BLOCK_N", 64)),
                     int(c.kwargs.get("BLOCK_V", 64)),
                     d_pad,
                     int(getattr(c, "num_stages", 2)),
                     elem_bytes,
                     is_dw=is_dw,
+                    has_quad=has_quad,
                 )
-                <= budget
+
+            kept = [c for c in configs if _smem(c) <= budget]
+            # Accumulator register cap: keep live [BLOCK_N, BLOCK_V] fp32 accumulator
+            # <= 128 regs/thread to avoid local-memory spills.
+            reg_safe = [
+                c
+                for c in kept
+                if (int(c.kwargs.get("BLOCK_N", 64)) * int(c.kwargs.get("BLOCK_V", 64)))
+                / (32.0 * max(1, int(getattr(c, "num_warps", 4))))
+                <= 128.0
             ]
+            if reg_safe:
+                kept = reg_safe
             if d_pad <= 64 and elem_bytes == 2:
                 fast = [
                     c
@@ -409,19 +482,7 @@ if HAS_TRITON:
                     kept = fast
             if kept:
                 return kept
-            return [
-                min(
-                    configs,
-                    key=lambda c: _estimate_kd_smem_bytes(
-                        int(c.kwargs.get("BLOCK_N", 64)),
-                        int(c.kwargs.get("BLOCK_V", 64)),
-                        d_pad,
-                        int(getattr(c, "num_stages", 2)),
-                        elem_bytes,
-                        is_dw=is_dw,
-                    ),
-                )
-            ]
+            return [min(configs, key=_smem)]
 
         return _prune
 
@@ -430,7 +491,7 @@ if HAS_TRITON:
 
     @triton.autotune(
         configs=_KD_FWD_DX_CONFIGS,
-        key=["N_BUCKET", "V", "D_PAD"],
+        key=["V", "D_PAD", "USE_IEEE", "IS_TEMP_ONE", "NEED_CE", "HAS_BIAS", "HAS_QUAD", "HAS_ZLOSS"],
         prune_configs_by={"early_config_prune": _prune_kd_fwd_dx},
     )
     @triton.jit
@@ -456,7 +517,6 @@ if HAS_TRITON:
         stride_qd,
         inv_t,
         ignore_index,
-        N_BUCKET,
         D_PAD: tl.constexpr,
         EVEN_D: tl.constexpr,
         EVEN_V: tl.constexpr,
@@ -550,23 +610,29 @@ if HAS_TRITON:
                         eviction_policy="evict_last",
                     )
 
-            if USE_IEEE:
-                logits = tl.dot(
-                    x_tile, tl.trans(w_tile), input_precision="ieee", out_dtype=tl.float32
-                )
-            else:
-                logits = tl.dot(x_tile, tl.trans(w_tile), out_dtype=tl.float32)
-
             if HAS_QUAD:
-                # w2 = w^2 - mean_dim0(w^2) rebuilt in registers from the streamed tile.
+                # w2 = w^2 - mean_dim0(w^2) rebuilt in registers from the streamed tile;
+                # quad dot runs first and folds into the linear dot via acc= to keep 1 live acc.
                 w2_tile = (w_tile.to(tl.float32) * w_tile.to(tl.float32) - w2_mean[None, :]).to(w_tile.dtype)
                 if USE_IEEE:
                     quad_logits = tl.dot(
                         q_tile, tl.trans(w2_tile), input_precision="ieee", out_dtype=tl.float32
                     )
+                    logits = tl.dot(
+                        x_tile, tl.trans(w_tile), acc=quad_logits * c_det_v, input_precision="ieee", out_dtype=tl.float32
+                    )
                 else:
                     quad_logits = tl.dot(q_tile, tl.trans(w2_tile), out_dtype=tl.float32)
-                logits = logits + c_det_v * quad_logits
+                    logits = tl.dot(
+                        x_tile, tl.trans(w_tile), acc=quad_logits * c_det_v, out_dtype=tl.float32
+                    )
+            else:
+                if USE_IEEE:
+                    logits = tl.dot(
+                        x_tile, tl.trans(w_tile), input_precision="ieee", out_dtype=tl.float32
+                    )
+                else:
+                    logits = tl.dot(x_tile, tl.trans(w_tile), out_dtype=tl.float32)
 
             if HAS_BIAS:
                 if EVEN_V:
@@ -592,7 +658,7 @@ if HAS_TRITON:
                 m_blk = tl.max(logits_2, axis=1)
                 m_new = tl.maximum(m_t, m_blk)
                 alpha_m = tl.where(m_new == float("-inf"), 0.0, tl.exp2(m_t - m_new))
-                p = tl.exp2(logits_2 - m_new[:, None])
+                p = tl.where(m_new[:, None] == float("-inf"), 0.0, tl.exp2(logits_2 - m_new[:, None]))
                 l_t = l_t * alpha_m + tl.sum(p, axis=1)
                 m_t = m_new
             else:
@@ -600,7 +666,7 @@ if HAS_TRITON:
                 m_blk_t = tl.max(logits_t2, axis=1)
                 m_new_t = tl.maximum(m_t, m_blk_t)
                 alpha_t = tl.where(m_new_t == float("-inf"), 0.0, tl.exp2(m_t - m_new_t))
-                p_t = tl.exp2(logits_t2 - m_new_t[:, None])
+                p_t = tl.where(m_new_t[:, None] == float("-inf"), 0.0, tl.exp2(logits_t2 - m_new_t[:, None]))
                 l_t = l_t * alpha_t + tl.sum(p_t, axis=1)
                 m_t = m_new_t
 
@@ -609,7 +675,7 @@ if HAS_TRITON:
                     m_blk_1 = tl.max(logits_12, axis=1)
                     m_new_1 = tl.maximum(m_1, m_blk_1)
                     alpha_1 = tl.where(m_new_1 == float("-inf"), 0.0, tl.exp2(m_1 - m_new_1))
-                    p_1 = tl.exp2(logits_12 - m_new_1[:, None])
+                    p_1 = tl.where(m_new_1[:, None] == float("-inf"), 0.0, tl.exp2(logits_12 - m_new_1[:, None]))
                     l_1 = l_1 * alpha_1 + tl.sum(p_1, axis=1)
                     m_1 = m_new_1
 
@@ -876,7 +942,7 @@ if HAS_TRITON:
 
     @triton.autotune(
         configs=_KD_FWD_DX_CONFIGS,
-        key=["N_BUCKET", "V", "D_PAD"],
+        key=["V", "D_PAD", "USE_IEEE", "PROB_SCALE", "IS_TEMP_ONE", "NEED_CE", "HAS_BIAS", "HAS_QUAD", "HAS_ZLOSS", "NEEDS_DQ"],
         prune_configs_by={"early_config_prune": _prune_kd_fwd_dx},
     )
     @triton.jit
@@ -887,13 +953,12 @@ if HAS_TRITON:
         LSE2_T_ptr,
         LSE2_1_ptr,
         REL_A_KL_ptr,
-        REL_A_CE_ptr,
-        REL_Z_ptr,
+        REL_A_1_ptr,
+        W2Mean_ptr,
         MAX_S_ptr,
         DX_ptr,
         DQ_ptr,
         Q_ptr,
-        W2Mean_ptr,
         N,
         V,
         D,
@@ -909,7 +974,6 @@ if HAS_TRITON:
         stride_qn,
         stride_qd,
         inv_t,
-        N_BUCKET,
         D_PAD: tl.constexpr,
         EVEN_D: tl.constexpr,
         EVEN_V: tl.constexpr,
@@ -976,11 +1040,8 @@ if HAS_TRITON:
 
         lse2_t = tl.load(LSE2_T_ptr + n_offs, mask=n_mask, other=float("inf"))
         rel_a_kl = tl.load(REL_A_KL_ptr + n_offs, mask=n_mask, other=0.0)
-        if NEED_CE:
-            rel_a_ce = tl.load(REL_A_CE_ptr + n_offs, mask=n_mask, other=0.0)
-        if HAS_ZLOSS:
-            rel_z = tl.load(REL_Z_ptr + n_offs, mask=n_mask, other=0.0)
         if (NEED_CE or HAS_ZLOSS) and not IS_TEMP_ONE:
+            rel_a_1 = tl.load(REL_A_1_ptr + n_offs, mask=n_mask, other=0.0)
             lse2_1 = tl.load(LSE2_1_ptr + n_offs, mask=n_mask, other=float("inf"))
 
         dx_acc = tl.zeros([BLOCK_N, D_PAD], dtype=tl.float32)
@@ -1015,21 +1076,27 @@ if HAS_TRITON:
                         eviction_policy="evict_last",
                     )
 
-            if USE_IEEE:
-                logits = tl.dot(
-                    x_tile, tl.trans(w_tile), input_precision="ieee", out_dtype=tl.float32
-                )
-            else:
-                logits = tl.dot(x_tile, tl.trans(w_tile), out_dtype=tl.float32)
             if HAS_QUAD:
                 w2_tile = (w_tile.to(tl.float32) * w_tile.to(tl.float32) - w2_mean[None, :]).to(w_tile.dtype)
                 if USE_IEEE:
                     quad_logits = tl.dot(
                         q_tile, tl.trans(w2_tile), input_precision="ieee", out_dtype=tl.float32
                     )
+                    logits = tl.dot(
+                        x_tile, tl.trans(w_tile), acc=quad_logits * c_det_v, input_precision="ieee", out_dtype=tl.float32
+                    )
                 else:
                     quad_logits = tl.dot(q_tile, tl.trans(w2_tile), out_dtype=tl.float32)
-                logits = logits + c_det_v * quad_logits
+                    logits = tl.dot(
+                        x_tile, tl.trans(w_tile), acc=quad_logits * c_det_v, out_dtype=tl.float32
+                    )
+            else:
+                if USE_IEEE:
+                    logits = tl.dot(
+                        x_tile, tl.trans(w_tile), input_precision="ieee", out_dtype=tl.float32
+                    )
+                else:
+                    logits = tl.dot(x_tile, tl.trans(w_tile), out_dtype=tl.float32)
             if HAS_BIAS:
                 if EVEN_V:
                     b_tile = tl.load(
@@ -1049,24 +1116,16 @@ if HAS_TRITON:
                 logits = tl.where(v_mask[None, :], logits, float("-inf"))
 
             if IS_TEMP_ONE:
+                # Host hoisted rel_a_kl + rel_a_ce + rel_z into REL_A_KL_ptr.
                 p_t = tl.exp2(logits * LOG2E - lse2_t[:, None])
-                if NEED_CE:
-                    coeff = (rel_a_kl + rel_a_ce)[:, None] * p_t
-                else:
-                    coeff = rel_a_kl[:, None] * p_t
-                if HAS_ZLOSS:
-                    # z-loss grad 2*z_w*lse(z)*softmax(z) folds into the T=1
-                    # softmax weight (at T==1 p_t IS the T=1 softmax).
-                    coeff = coeff + rel_z[:, None] * p_t
+                coeff = rel_a_kl[:, None] * p_t
             else:
                 p_t = tl.exp2(logits * inv_t_log2e - lse2_t[:, None])
                 coeff = rel_a_kl[:, None] * p_t
                 if NEED_CE or HAS_ZLOSS:
+                    # Host hoisted rel_a_1 = rel_a_ce + rel_z into REL_A_1_ptr.
                     p_1 = tl.exp2(logits * LOG2E - lse2_1[:, None])
-                    if NEED_CE:
-                        coeff = coeff + rel_a_ce[:, None] * p_1
-                    if HAS_ZLOSS:
-                        coeff = coeff + rel_z[:, None] * p_1
+                    coeff = coeff + rel_a_1[:, None] * p_1
 
             if PROB_SCALE != 1.0:
                 coeff_cast = (coeff * PROB_SCALE).to(x_tile.dtype)
@@ -1120,7 +1179,7 @@ if HAS_TRITON:
 
     @triton.autotune(
         configs=_KD_DW_CONFIGS,
-        key=["N_BUCKET", "V", "D_PAD"],
+        key=["V", "D_PAD", "USE_IEEE", "PROB_SCALE", "IS_TEMP_ONE", "NEED_CE", "HAS_BIAS", "HAS_QUAD", "HAS_ZLOSS", "NEEDS_DW", "NEEDS_DB", "FUSE_DW2"],
         prune_configs_by={"early_config_prune": _prune_kd_dw},
     )
     @triton.jit
@@ -1131,8 +1190,7 @@ if HAS_TRITON:
         LSE2_T_ptr,
         LSE2_1_ptr,
         REL_A_KL_ptr,
-        REL_A_CE_ptr,
-        REL_Z_ptr,
+        REL_A_1_ptr,
         MAX_S_ptr,
         DW_ptr,
         DB_ptr,
@@ -1152,7 +1210,6 @@ if HAS_TRITON:
         stride_qn,
         stride_qd,
         inv_t,
-        N_BUCKET,
         D_PAD: tl.constexpr,
         EVEN_D: tl.constexpr,
         EVEN_N: tl.constexpr,
@@ -1232,11 +1289,8 @@ if HAS_TRITON:
             if EVEN_N and EVEN_D:
                 lse2_t = tl.load(LSE2_T_ptr + n_offs, eviction_policy="evict_last")
                 rel_a_kl = tl.load(REL_A_KL_ptr + n_offs, eviction_policy="evict_last")
-                if NEED_CE:
-                    rel_a_ce = tl.load(REL_A_CE_ptr + n_offs, eviction_policy="evict_last")
-                if HAS_ZLOSS:
-                    rel_z = tl.load(REL_Z_ptr + n_offs, eviction_policy="evict_last")
                 if (NEED_CE or HAS_ZLOSS) and not IS_TEMP_ONE:
+                    rel_a_1 = tl.load(REL_A_1_ptr + n_offs, eviction_policy="evict_last")
                     lse2_1 = tl.load(LSE2_1_ptr + n_offs, eviction_policy="evict_last")
                 x_tile = tl.load(x_ptrs, eviction_policy="evict_last")
                 if HAS_QUAD:
@@ -1249,15 +1303,10 @@ if HAS_TRITON:
                 rel_a_kl = tl.load(
                     REL_A_KL_ptr + n_offs, mask=n_mask, other=0.0, eviction_policy="evict_last"
                 )
-                if NEED_CE:
-                    rel_a_ce = tl.load(
-                        REL_A_CE_ptr + n_offs, mask=n_mask, other=0.0, eviction_policy="evict_last"
-                    )
-                if HAS_ZLOSS:
-                    rel_z = tl.load(
-                        REL_Z_ptr + n_offs, mask=n_mask, other=0.0, eviction_policy="evict_last"
-                    )
                 if (NEED_CE or HAS_ZLOSS) and not IS_TEMP_ONE:
+                    rel_a_1 = tl.load(
+                        REL_A_1_ptr + n_offs, mask=n_mask, other=0.0, eviction_policy="evict_last"
+                    )
                     lse2_1 = tl.load(
                         LSE2_1_ptr + n_offs,
                         mask=n_mask,
@@ -1288,42 +1337,38 @@ if HAS_TRITON:
                             eviction_policy="evict_last",
                         )
 
-            if USE_IEEE:
-                logits = tl.dot(
-                    w_tile, tl.trans(x_tile), input_precision="ieee", out_dtype=tl.float32
-                )
-            else:
-                logits = tl.dot(w_tile, tl.trans(x_tile), out_dtype=tl.float32)
             if HAS_QUAD:
                 if USE_IEEE:
                     quad_logits = tl.dot(
                         w2_tile, tl.trans(q_tile), input_precision="ieee", out_dtype=tl.float32
                     )
+                    logits = tl.dot(
+                        w_tile, tl.trans(x_tile), acc=quad_logits * c_det_v, input_precision="ieee", out_dtype=tl.float32
+                    )
                 else:
                     quad_logits = tl.dot(w2_tile, tl.trans(q_tile), out_dtype=tl.float32)
-                logits = logits + c_det_v * quad_logits
+                    logits = tl.dot(
+                        w_tile, tl.trans(x_tile), acc=quad_logits * c_det_v, out_dtype=tl.float32
+                    )
+            else:
+                if USE_IEEE:
+                    logits = tl.dot(
+                        w_tile, tl.trans(x_tile), input_precision="ieee", out_dtype=tl.float32
+                    )
+                else:
+                    logits = tl.dot(w_tile, tl.trans(x_tile), out_dtype=tl.float32)
             if HAS_BIAS:
                 logits = logits + b_tile[:, None]
 
             if IS_TEMP_ONE:
                 p_t = tl.exp2(logits * LOG2E - lse2_t[None, :])
-                if NEED_CE:
-                    coeff = (rel_a_kl + rel_a_ce)[None, :] * p_t
-                else:
-                    coeff = rel_a_kl[None, :] * p_t
-                if HAS_ZLOSS:
-                    # z-loss grad 2*z_w*lse(z)*softmax(z) folds into the T=1
-                    # softmax weight (at T==1 p_t IS the T=1 softmax).
-                    coeff = coeff + rel_z[None, :] * p_t
+                coeff = rel_a_kl[None, :] * p_t
             else:
                 p_t = tl.exp2(logits * inv_t_log2e - lse2_t[None, :])
                 coeff = rel_a_kl[None, :] * p_t
                 if NEED_CE or HAS_ZLOSS:
                     p_1 = tl.exp2(logits * LOG2E - lse2_1[None, :])
-                    if NEED_CE:
-                        coeff = coeff + rel_a_ce[None, :] * p_1
-                    if HAS_ZLOSS:
-                        coeff = coeff + rel_z[None, :] * p_1
+                    coeff = coeff + rel_a_1[None, :] * p_1
 
             if NEEDS_DB:
                 db_acc += tl.sum(coeff, axis=1)
@@ -1393,6 +1438,233 @@ if HAS_TRITON:
                 tl.store(dw_ptrs, dw_out, mask=v_mask[:, None] & d_mask[None, :])
         if NEEDS_DB:
             tl.store(DB_ptr + v_offs, db_acc * max_s, mask=v_mask)
+
+    @triton.jit
+    def _sparse_kd_dx_gather_kernel(
+        W_ptr,
+        W2Mean_ptr,
+        IDX_ptr,
+        B_KL_ptr,
+        T_ptr,
+        A_CE_ptr,
+        DX_ptr,
+        DQ_ptr,
+        N,
+        K,
+        D,
+        stride_wv,
+        stride_wd,
+        stride_in,
+        stride_ik,
+        stride_bn,
+        stride_bk,
+        stride_dxn,
+        stride_dxd,
+        stride_dqn,
+        stride_dqd,
+        D_PAD: tl.constexpr,
+        EVEN_D: tl.constexpr,
+        BLOCK_N: tl.constexpr,
+        NEED_KL: tl.constexpr,
+        NEED_CE: tl.constexpr,
+        NEEDS_DX: tl.constexpr,
+        WANT_DQ: tl.constexpr,
+    ):
+        """Fused predicated sparse gather for KD dx and dq_pre.
+
+        Shares one cast W load in registers across dx and dq_pre, rebuilds
+        w2 = (w^2 - w2_mean).to(w.dtype).to(f32) in registers, and skips masked
+        zero-coefficient entries without any host .nonzero() sync.
+        """
+        pid_n = tl.program_id(0)
+        n_offs = pid_n * BLOCK_N + tl.arange(0, BLOCK_N)
+        d_offs = tl.arange(0, D_PAD)
+        n_mask = n_offs < N
+        d_mask = d_offs < D
+
+        if WANT_DQ:
+            w2_mean = tl.load(W2Mean_ptr + d_offs, mask=d_mask, other=0.0).to(tl.float32)
+
+        dx_add = tl.zeros([BLOCK_N, D_PAD], dtype=tl.float32)
+        dq_add = tl.zeros([BLOCK_N, D_PAD], dtype=tl.float32)
+
+        if NEED_KL:
+            for k in range(0, K):
+                b_val = tl.load(
+                    B_KL_ptr + n_offs.to(tl.int64) * stride_bn + k * stride_bk,
+                    mask=n_mask,
+                    other=0.0,
+                )
+                active = n_mask & (b_val != 0.0)
+                idx_k = tl.load(
+                    IDX_ptr + n_offs.to(tl.int64) * stride_in + k * stride_ik,
+                    mask=active,
+                    other=0,
+                ).to(tl.int64)
+                w_ptrs = (
+                    W_ptr
+                    + idx_k[:, None] * stride_wv
+                    + d_offs[None, :].to(tl.int64) * stride_wd
+                )
+                if EVEN_D:
+                    w_raw = tl.load(w_ptrs, mask=active[:, None], other=0.0)
+                else:
+                    w_raw = tl.load(w_ptrs, mask=active[:, None] & d_mask[None, :], other=0.0)
+                w_f = w_raw.to(tl.float32)
+                if NEEDS_DX:
+                    dx_add += b_val[:, None] * w_f
+                if WANT_DQ:
+                    w2_f = (w_f * w_f - w2_mean[None, :]).to(w_raw.dtype).to(tl.float32)
+                    dq_add += b_val[:, None] * w2_f
+
+        if NEED_CE:
+            a_ce = tl.load(A_CE_ptr + n_offs, mask=n_mask, other=0.0)
+            ce_act = n_mask & (a_ce != 0.0)
+            t_idx = tl.load(T_ptr + n_offs, mask=ce_act, other=0).to(tl.int64)
+            wt_ptrs = (
+                W_ptr
+                + t_idx[:, None] * stride_wv
+                + d_offs[None, :].to(tl.int64) * stride_wd
+            )
+            if EVEN_D:
+                wt_raw = tl.load(wt_ptrs, mask=ce_act[:, None], other=0.0)
+            else:
+                wt_raw = tl.load(wt_ptrs, mask=ce_act[:, None] & d_mask[None, :], other=0.0)
+            wt_f = wt_raw.to(tl.float32)
+            if NEEDS_DX:
+                dx_add -= a_ce[:, None] * wt_f
+            if WANT_DQ:
+                w2t_f = (wt_f * wt_f - w2_mean[None, :]).to(wt_raw.dtype).to(tl.float32)
+                dq_add -= a_ce[:, None] * w2t_f
+
+        if NEEDS_DX:
+            dx_ptrs = (
+                DX_ptr
+                + n_offs[:, None].to(tl.int64) * stride_dxn
+                + d_offs[None, :].to(tl.int64) * stride_dxd
+            )
+            if EVEN_D:
+                dx_cur = tl.load(dx_ptrs, mask=n_mask[:, None], other=0.0)
+                tl.store(dx_ptrs, dx_cur + dx_add, mask=n_mask[:, None])
+            else:
+                dx_cur = tl.load(dx_ptrs, mask=n_mask[:, None] & d_mask[None, :], other=0.0)
+                tl.store(dx_ptrs, dx_cur + dx_add, mask=n_mask[:, None] & d_mask[None, :])
+
+        if WANT_DQ:
+            dq_ptrs = (
+                DQ_ptr
+                + n_offs[:, None].to(tl.int64) * stride_dqn
+                + d_offs[None, :].to(tl.int64) * stride_dqd
+            )
+            if EVEN_D:
+                dq_cur = tl.load(dq_ptrs, mask=n_mask[:, None], other=0.0)
+                tl.store(dq_ptrs, dq_cur + dq_add, mask=n_mask[:, None])
+            else:
+                dq_cur = tl.load(dq_ptrs, mask=n_mask[:, None] & d_mask[None, :], other=0.0)
+                tl.store(dq_ptrs, dq_cur + dq_add, mask=n_mask[:, None] & d_mask[None, :])
+
+    @triton.jit
+    def _sparse_kd_dw_scatter_kernel(
+        X_ptr,
+        Q_ptr,
+        W_ptr,
+        IDX_ptr,
+        B_KL_ptr,
+        T_ptr,
+        A_CE_ptr,
+        DW_ptr,
+        DB_ptr,
+        c_det,
+        K,
+        D,
+        stride_xn,
+        stride_xd,
+        stride_qn,
+        stride_qd,
+        stride_wv,
+        stride_wd,
+        stride_in,
+        stride_ik,
+        stride_bn,
+        stride_bk,
+        stride_dwv,
+        stride_dwd,
+        D_PAD: tl.constexpr,
+        EVEN_D: tl.constexpr,
+        NEED_KL: tl.constexpr,
+        NEED_CE: tl.constexpr,
+        NEEDS_DW: tl.constexpr,
+        NEEDS_DB: tl.constexpr,
+        DO_FUSE: tl.constexpr,
+    ):
+        """Predicated per-token sparse scatter into DW/DB.
+
+        One CTA per token n checks scalar b_val != 0 / a_ce != 0 before touching
+        W or issuing tl.atomic_add, skipping masked and invalid rows with zero
+        warp divergence and zero host .nonzero() syncs.
+        """
+        pid_n = tl.program_id(0).to(tl.int64)
+        d_offs = tl.arange(0, D_PAD)
+        d_mask = d_offs < D
+
+        if NEEDS_DW:
+            x_ptrs = X_ptr + pid_n * stride_xn + d_offs.to(tl.int64) * stride_xd
+            if EVEN_D:
+                x_row = tl.load(x_ptrs).to(tl.float32)
+            else:
+                x_row = tl.load(x_ptrs, mask=d_mask, other=0.0).to(tl.float32)
+            if DO_FUSE:
+                c_det_v = tl.load(c_det).to(tl.float32)
+                q_ptrs = Q_ptr + pid_n * stride_qn + d_offs.to(tl.int64) * stride_qd
+                if EVEN_D:
+                    q_row = tl.load(q_ptrs).to(tl.float32)
+                else:
+                    q_row = tl.load(q_ptrs, mask=d_mask, other=0.0).to(tl.float32)
+
+        if NEED_KL:
+            for k in range(0, K):
+                b_val = tl.load(B_KL_ptr + pid_n * stride_bn + k * stride_bk)
+                if b_val != 0.0:
+                    v_idx = tl.load(IDX_ptr + pid_n * stride_in + k * stride_ik).to(tl.int64)
+                    if NEEDS_DW:
+                        if DO_FUSE:
+                            w_ptrs = W_ptr + v_idx * stride_wv + d_offs.to(tl.int64) * stride_wd
+                            if EVEN_D:
+                                w_row = tl.load(w_ptrs).to(tl.float32)
+                            else:
+                                w_row = tl.load(w_ptrs, mask=d_mask, other=0.0).to(tl.float32)
+                            val = b_val * (x_row + 2.0 * c_det_v * w_row * q_row)
+                        else:
+                            val = b_val * x_row
+                        dw_ptrs = DW_ptr + v_idx * stride_dwv + d_offs.to(tl.int64) * stride_dwd
+                        if EVEN_D:
+                            tl.atomic_add(dw_ptrs, val)
+                        else:
+                            tl.atomic_add(dw_ptrs, val, mask=d_mask)
+                    if NEEDS_DB:
+                        tl.atomic_add(DB_ptr + v_idx, b_val)
+
+        if NEED_CE:
+            a_ce = tl.load(A_CE_ptr + pid_n)
+            if a_ce != 0.0:
+                t_idx = tl.load(T_ptr + pid_n).to(tl.int64)
+                if NEEDS_DW:
+                    if DO_FUSE:
+                        wt_ptrs = W_ptr + t_idx * stride_wv + d_offs.to(tl.int64) * stride_wd
+                        if EVEN_D:
+                            wt_row = tl.load(wt_ptrs).to(tl.float32)
+                        else:
+                            wt_row = tl.load(wt_ptrs, mask=d_mask, other=0.0).to(tl.float32)
+                        ce_val = -a_ce * (x_row + 2.0 * c_det_v * wt_row * q_row)
+                    else:
+                        ce_val = -a_ce * x_row
+                    dw_ptrs = DW_ptr + t_idx * stride_dwv + d_offs.to(tl.int64) * stride_dwd
+                    if EVEN_D:
+                        tl.atomic_add(dw_ptrs, ce_val)
+                    else:
+                        tl.atomic_add(dw_ptrs, ce_val, mask=d_mask)
+                if NEEDS_DB:
+                    tl.atomic_add(DB_ptr + t_idx, -a_ce)
 
 
 def _quad_dw2_fuse_enabled(
@@ -1487,20 +1759,15 @@ class _TritonTopKKDFunction(torch.autograd.Function):
 
         mm_dtype = _matmul_dtype(x, weight)
         x_mm = (x if x.dtype == mm_dtype else x.to(mm_dtype)).contiguous()
-        w_mm = (weight if weight.dtype == mm_dtype else weight.to(mm_dtype)).contiguous()
+        w_mm, w2_mean = _get_cached_w_mm_and_w2_mean(weight, mm_dtype, has_quad, device)
         if has_quad:
             q_mm = (quad_q if quad_q.dtype == mm_dtype else quad_q.to(mm_dtype)).contiguous()
             c_det_c = c_det.float().contiguous()
-            # [D] column-mean of w^2 computed from the CAST weight (same precision the
-            # kernels square in registers) so on-the-fly w2 matches quad_rbf_weight_h2.
-            w_f = w_mm.float()
-            w2_mean = (w_f * w_f).mean(dim=0).contiguous()
             q_arg = q_mm
             w2m_arg = w2_mean
         else:
             q_mm = None
             c_det_c = None
-            w2_mean = None
             q_arg = x_mm  # dummy pointer, never read when HAS_QUAD=False
             w2m_arg = x_mm
         has_bias = bias is not None
@@ -1518,7 +1785,6 @@ class _TritonTopKKDFunction(torch.autograd.Function):
         )
 
         d_pad = max(16, _next_pow2(D))
-        n_bucket = _next_pow2(N)
         use_ieee = mm_dtype == torch.float32
         even_d = D == d_pad
         even_v = _even_divisible(V, _config_axis_values(_KD_FWD_DX_CONFIGS, "BLOCK_V"))
@@ -1559,7 +1825,6 @@ class _TritonTopKKDFunction(torch.autograd.Function):
                 q_arg.stride(1),
                 inv_t,
                 int(ignore_index),
-                N_BUCKET=n_bucket,
                 D_PAD=d_pad,
                 EVEN_D=even_d,
                 EVEN_V=even_v,
@@ -1824,10 +2089,12 @@ class _TritonTopKKDFunction(torch.autograd.Function):
             rel_a_kl = (a_kl_eff / max_s).contiguous()
             rel_a_ce = (a_ce_eff / max_s).contiguous()
             rel_z = (z_coeff / max_s).contiguous()
+            # Hoist T=1 coefficient addition out of the inner V/N loops.
+            rel_a_1 = (rel_a_ce + rel_z).contiguous()
+            rel_a_kl_arg = (rel_a_kl + rel_a_1).contiguous() if is_temp_one else rel_a_kl
             max_s_buf = max_s.reshape(1).contiguous()
 
             d_pad = max(16, _next_pow2(D))
-            n_bucket = _next_pow2(N)
             use_ieee = mm_dtype == torch.float32
             prob_scale = 256.0 if mm_dtype == torch.float16 else 1.0
             even_d = D == d_pad
@@ -1858,14 +2125,13 @@ class _TritonTopKKDFunction(torch.autograd.Function):
                     b_arg,
                     lse2_t,
                     lse2_1,
-                    rel_a_kl,
-                    rel_a_ce,
-                    rel_z,
+                    rel_a_kl_arg,
+                    rel_a_1,
+                    w2_mean if has_quad else x_mm,
                     max_s_buf,
                     dx_fp32,
                     dq_pre_fp32,
                     q_mm if has_quad else x_mm,
-                    w2_mean if has_quad else x_mm,
                     N,
                     V,
                     D,
@@ -1881,7 +2147,6 @@ class _TritonTopKKDFunction(torch.autograd.Function):
                     (q_mm.stride(0) if has_quad else x_mm.stride(0)),
                     (q_mm.stride(1) if has_quad else x_mm.stride(1)),
                     inv_t,
-                    N_BUCKET=n_bucket,
                     D_PAD=d_pad,
                     EVEN_D=even_d,
                     EVEN_V=even_v,
@@ -1894,31 +2159,63 @@ class _TritonTopKKDFunction(torch.autograd.Function):
                     HAS_ZLOSS=has_zloss,
                     NEEDS_DQ=want_dq_pre,
                 )
-                # Sparse top-K contribution: sum_k b_kl_eff[n, k] * W[idx[n, k]]
-                # Chunked vectorized gather avoids 4*K Python-loop kernel launches & K passes over dx_fp32.
-                if need_kl and K > 0:
-                    sp_chunk = max(1, min(N, (16384 * 8) // max(1, K)))
-                    for s0 in range(0, N, sp_chunk):
-                        s1 = min(s0 + sp_chunk, N)
-                        w_sel = w_mm[safe_idx_c[s0:s1]].float()  # [C, K, D]
+                if has_triton_kd() and x_mm.is_cuda and ((need_kl and K > 0) or (need_ce and safe_t is not None)):
+                    sp_bn = 32
+                    t_arg = safe_t if safe_t is not None else idx_c[:, 0]
+                    _sparse_kd_dx_gather_kernel[(triton.cdiv(N, sp_bn),)](
+                        w_mm,
+                        w2_mean if has_quad else w_mm,
+                        safe_idx_c,
+                        b_kl_eff,
+                        t_arg,
+                        a_ce_eff,
+                        dx_fp32,
+                        dq_pre_fp32,
+                        N,
+                        K,
+                        D,
+                        w_mm.stride(0),
+                        w_mm.stride(1),
+                        safe_idx_c.stride(0),
+                        safe_idx_c.stride(1),
+                        b_kl_eff.stride(0),
+                        b_kl_eff.stride(1),
+                        dx_fp32.stride(0),
+                        dx_fp32.stride(1),
+                        dq_pre_fp32.stride(0),
+                        dq_pre_fp32.stride(1),
+                        D_PAD=d_pad,
+                        EVEN_D=even_d,
+                        BLOCK_N=sp_bn,
+                        NEED_KL=(need_kl and K > 0),
+                        NEED_CE=(need_ce and safe_t is not None),
+                        NEEDS_DX=needs_dx,
+                        WANT_DQ=want_dq_pre,
+                    )
+                else:
+                    # Sparse top-K contribution: sum_k b_kl_eff[n, k] * W[idx[n, k]]
+                    if need_kl and K > 0:
+                        sp_chunk = max(1, min(N, (16384 * 8) // max(1, K)))
+                        for s0 in range(0, N, sp_chunk):
+                            s1 = min(s0 + sp_chunk, N)
+                            w_sel = w_mm[safe_idx_c[s0:s1]].float()  # [C, K, D]
+                            if needs_dx:
+                                dx_fp32[s0:s1].add_(
+                                    (b_kl_eff[s0:s1].unsqueeze(-1) * w_sel).sum(dim=1)
+                                )
+                            if want_dq_pre:
+                                w2_sel = (w_sel * w_sel - w2_mean).to(mm_dtype).float()
+                                dq_pre_fp32[s0:s1].add_(
+                                    (b_kl_eff[s0:s1].unsqueeze(-1) * w2_sel).sum(dim=1)
+                                )
+                    # Sparse CE target contribution: -a_ce_eff[n] * W[target_n]
+                    if need_ce and safe_t is not None:
+                        w_t = w_mm.index_select(0, safe_t).float()
                         if needs_dx:
-                            dx_fp32[s0:s1].add_(
-                                (b_kl_eff[s0:s1].unsqueeze(-1) * w_sel).sum(dim=1)
-                            )
+                            dx_fp32.sub_(a_ce_eff.unsqueeze(-1) * w_t)
                         if want_dq_pre:
-                            # w2 rows rebuilt on the fly from the gathered w rows.
-                            w2_sel = (w_sel * w_sel - w2_mean).to(mm_dtype).float()
-                            dq_pre_fp32[s0:s1].add_(
-                                (b_kl_eff[s0:s1].unsqueeze(-1) * w2_sel).sum(dim=1)
-                            )
-                # Sparse CE target contribution: -a_ce_eff[n] * W[target_n]
-                if need_ce and safe_t is not None:
-                    w_t = w_mm.index_select(0, safe_t).float()
-                    if needs_dx:
-                        dx_fp32.sub_(a_ce_eff.unsqueeze(-1) * w_t)
-                    if want_dq_pre:
-                        w2_t = (w_t * w_t - w2_mean).to(mm_dtype).float()
-                        dq_pre_fp32.sub_(a_ce_eff.unsqueeze(-1) * w2_t)
+                            w2_t = (w_t * w_t - w2_mean).to(mm_dtype).float()
+                            dq_pre_fp32.sub_(a_ce_eff.unsqueeze(-1) * w2_t)
                 if needs_dx:
                     dx = dx_fp32.to(x_dtype)
                 if has_quad and want_dq_pre:
@@ -1931,14 +2228,6 @@ class _TritonTopKKDFunction(torch.autograd.Function):
             dw: Optional[torch.Tensor] = None
             db: Optional[torch.Tensor] = None
             if needs_dw or want_db:
-                # Fused DW2 chain rule (quad path): the dw kernel folds
-                # 2*w*g_w2_dense - (2*w/V)*colsum into dw_out in registers and the
-                # host merges the sparse top-K/CE terms plus their chain rule into
-                # the existing index_add_ calls. No [V, D] g_w2 is materialized.
-                # Enabled for every (w_dtype, mm_dtype) pair: the kernel and the host
-                # sparse path both read the same cast w_mm the forward used, so the
-                # fused formula is the exact straight-through gradient of the cast
-                # forward even under bf16 mixed precision (fp32 master weights).
                 do_fuse = _quad_dw2_fuse_enabled(has_quad, needs_dw, w_dtype, mm_dtype)
                 dw_fp32 = (
                     torch.empty((V, D), dtype=torch.float32, device=device)
@@ -1951,12 +2240,6 @@ class _TritonTopKKDFunction(torch.autograd.Function):
                     else torch.empty((1,), dtype=torch.float32, device=device)
                 )
                 if do_fuse:
-                    # Analytic [D] colsum of the full g_W2 (dense + sparse):
-                    #   colsum[d] = c_det * sum_n (a_kl_eff[n] + sum_k b_kl_eff[n,k]) * q[n,d]
-                    # (the a_ce_eff terms cancel between the dense softmax column-sum
-                    # and the CE one-hot term; sum_v p_t == sum_v p_1 == 1 for valid n).
-                    # The z-loss term does NOT cancel: sum_v z_coeff[n]*p_1[n,v] ==
-                    # z_coeff[n], so it contributes z_coeff[n] * q[n,d] per token.
                     coef_n = a_kl_eff.clone()
                     if need_kl and K > 0:
                         coef_n = coef_n + b_kl_eff.sum(dim=1)
@@ -1972,9 +2255,8 @@ class _TritonTopKKDFunction(torch.autograd.Function):
                     b_arg,
                     lse2_t,
                     lse2_1,
-                    rel_a_kl,
-                    rel_a_ce,
-                    rel_z,
+                    rel_a_kl_arg,
+                    rel_a_1,
                     max_s_buf,
                     dw_fp32,
                     db_fp32,
@@ -1994,7 +2276,6 @@ class _TritonTopKKDFunction(torch.autograd.Function):
                     (q_mm.stride(0) if has_quad else x_mm.stride(0)),
                     (q_mm.stride(1) if has_quad else x_mm.stride(1)),
                     inv_t,
-                    N_BUCKET=n_bucket,
                     D_PAD=d_pad,
                     EVEN_D=even_d,
                     EVEN_N=even_n,
@@ -2009,45 +2290,84 @@ class _TritonTopKKDFunction(torch.autograd.Function):
                     NEEDS_DB=want_db,
                     FUSE_DW2=do_fuse,
                 )
-                if needs_dw:
-                    x_fp32 = x_mm.float()
-                    if need_kl and K > 0:
-                        sp_chunk = max(1, min(N, (16384 * 8) // max(1, K)))
-                        for s0 in range(0, N, sp_chunk):
-                            s1 = min(s0 + sp_chunk, N)
+                if has_triton_kd() and x_mm.is_cuda and ((need_kl and K > 0) or (need_ce and safe_t is not None)):
+                    t_arg = safe_t if safe_t is not None else idx_c[:, 0]
+                    _sparse_kd_dw_scatter_kernel[(N,)](
+                        x_mm,
+                        q_mm if has_quad else x_mm,
+                        w_mm,
+                        safe_idx_c,
+                        b_kl_eff,
+                        t_arg,
+                        a_ce_eff,
+                        dw_fp32,
+                        db_fp32,
+                        c_det_c if has_quad else 0.0,
+                        K,
+                        D,
+                        x_mm.stride(0),
+                        x_mm.stride(1),
+                        (q_mm.stride(0) if has_quad else x_mm.stride(0)),
+                        (q_mm.stride(1) if has_quad else x_mm.stride(1)),
+                        w_mm.stride(0),
+                        w_mm.stride(1),
+                        safe_idx_c.stride(0),
+                        safe_idx_c.stride(1),
+                        b_kl_eff.stride(0),
+                        b_kl_eff.stride(1),
+                        dw_fp32.stride(0),
+                        dw_fp32.stride(1),
+                        D_PAD=d_pad,
+                        EVEN_D=even_d,
+                        NEED_KL=(need_kl and K > 0),
+                        NEED_CE=(need_ce and safe_t is not None),
+                        NEEDS_DW=needs_dw,
+                        NEEDS_DB=want_db,
+                        DO_FUSE=do_fuse,
+                        num_warps=2 if d_pad <= 64 else 4,
+                    )
+                    if needs_dw:
+                        dw = dw_fp32.to(w_dtype)
+                    if want_db and bias is not None:
+                        db = db_fp32.to(bias.dtype)
+                else:
+                    if needs_dw:
+                        x_fp32 = x_mm.float()
+                        if need_kl and K > 0:
+                            sp_chunk = max(1, min(N, (16384 * 8) // max(1, K)))
+                            for s0 in range(0, N, sp_chunk):
+                                s1 = min(s0 + sp_chunk, N)
+                                if do_fuse:
+                                    # Merged sparse top-K term + its DW2 chain rule:
+                                    #   b_kl_eff[n,k] * (x_n + 2*c_det*w[idx[n,k]]*q_n)
+                                    w_sel = w_mm[safe_idx_c[s0:s1]].float()  # [C, K, D]
+                                    vals = (
+                                        b_kl_eff[s0:s1].unsqueeze(-1)
+                                        * (
+                                            x_fp32[s0:s1].unsqueeze(1)
+                                            + 2.0 * c_det_c * w_sel * q_mm[s0:s1].float().unsqueeze(1)
+                                        )
+                                    ).reshape(-1, D)
+                                else:
+                                    vals = (b_kl_eff[s0:s1].unsqueeze(-1) * x_fp32[s0:s1].unsqueeze(1)).reshape(-1, D)
+                                dw_fp32.index_add_(0, safe_idx_c[s0:s1].reshape(-1), vals)
+                        if need_ce and safe_t is not None:
                             if do_fuse:
-                                # Merged sparse top-K term + its DW2 chain rule:
-                                #   b_kl_eff[n,k] * (x_n + 2*c_det*w[idx[n,k]]*q_n)
-                                w_sel = w_mm[safe_idx_c[s0:s1]].float()  # [C, K, D]
-                                vals = (
-                                    b_kl_eff[s0:s1].unsqueeze(-1)
-                                    * (
-                                        x_fp32[s0:s1].unsqueeze(1)
-                                        + 2.0 * c_det_c * w_sel * q_mm.float()[s0:s1].unsqueeze(1)
-                                    )
-                                ).reshape(-1, D)
+                                w_t = w_mm.index_select(0, safe_t).float()
+                                ce_vals = -(
+                                    a_ce_eff.unsqueeze(-1)
+                                    * (x_fp32 + 2.0 * c_det_c * w_t * q_mm.float())
+                                )
+                                dw_fp32.index_add_(0, safe_t, ce_vals)
                             else:
-                                vals = (b_kl_eff[s0:s1].unsqueeze(-1) * x_fp32[s0:s1].unsqueeze(1)).reshape(-1, D)
-                            dw_fp32.index_add_(0, safe_idx_c[s0:s1].reshape(-1), vals)
-                    if need_ce and safe_t is not None:
-                        if do_fuse:
-                            # Merged CE target term + its DW2 chain rule:
-                            #   -a_ce_eff[n] * (x_n + 2*c_det*w[t_n]*q_n)
-                            w_t = w_mm.index_select(0, safe_t).float()
-                            ce_vals = -(
-                                a_ce_eff.unsqueeze(-1)
-                                * (x_fp32 + 2.0 * c_det_c * w_t * q_mm.float())
-                            )
-                            dw_fp32.index_add_(0, safe_t, ce_vals)
-                        else:
-                            dw_fp32.index_add_(0, safe_t, -(a_ce_eff.unsqueeze(-1) * x_fp32))
-                    dw = dw_fp32.to(w_dtype)
-                if want_db and bias is not None:
-                    if need_kl and K > 0:
-                        db_fp32.index_add_(0, safe_idx_c.reshape(-1), b_kl_eff.reshape(-1))
-                    if need_ce and safe_t is not None:
-                        db_fp32.index_add_(0, safe_t, -a_ce_eff)
-                    db = db_fp32.to(bias.dtype)
+                                dw_fp32.index_add_(0, safe_t, -(a_ce_eff.unsqueeze(-1) * x_fp32))
+                        dw = dw_fp32.to(w_dtype)
+                    if want_db and bias is not None:
+                        if need_kl and K > 0:
+                            db_fp32.index_add_(0, safe_idx_c.reshape(-1), b_kl_eff.reshape(-1))
+                        if need_ce and safe_t is not None:
+                            db_fp32.index_add_(0, safe_t, -a_ce_eff)
+                        db = db_fp32.to(bias.dtype)
 
         grads = (dx, dw, None, None, None, None, None, None, None, None, None, None, None, db, dq, dc, None)
         return grads[: len(ctx.needs_input_grad)]
