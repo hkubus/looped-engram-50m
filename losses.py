@@ -2012,15 +2012,17 @@ def chunked_topk_kd_loss_multi(
         q_all = None
 
     if mode in ("auto", "triton") and not teacher_topk_logits.requires_grad:
-        from triton_kd import should_use_triton_kd, triton_topk_kd_loss_multi
+        from triton_kd import should_use_triton_kd, triton_multi_quad_rbf_kd
 
         if mode == "triton" and not should_use_triton_kd(x_all[0], weight, bias=bias):
             raise RuntimeError(
                 "kd backend='triton' requires triton on CUDA with NO_FUSED_OPS!=1 and D <= 256 "
                 "(and matching CUDA bias shape if provided)"
             )
-        if mode == "triton" or should_use_triton_kd(x_all[0], weight, bias=bias):
-            return triton_topk_kd_loss_multi(
+        if (mode == "triton" or should_use_triton_kd(x_all[0], weight, bias=bias)) and (
+            weight_h2 is None or not weight_h2.requires_grad
+        ):
+            return triton_multi_quad_rbf_kd(
                 x_all,
                 weight,
                 teacher_topk_idx,
@@ -2028,7 +2030,6 @@ def chunked_topk_kd_loss_multi(
                 targets=targets,
                 temperature=temperature,
                 alpha=alpha,
-                chunk_size=chunk_size,
                 ignore_index=ignore_index,
                 kl_mask=kl_mask,
                 tail_bucket=tail_bucket,
