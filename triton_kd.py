@@ -112,35 +112,42 @@ def _get_cached_w_mm_and_w2_mean(
     has_quad: bool,
     device: torch.device,
 ) -> Tuple[torch.Tensor, Optional[torch.Tensor]]:
-    """Cache cast `(w_mm, w2_mean)` on `(id(weight), weight._version, mm_dtype, device)`.
+    """Cache cast `(w_mm, w2_mean)` per `(id(weight), mm_dtype, device)`.
 
-    Validated via weakref so garbage-collected weights whose id is reused never return
-    stale entries, and bypassed under FakeTensor or CUDA graph capture.
+    Keying the slot on `(id(weight), mm_dtype, device)` and validating
+    `(weakref, data_ptr, _version, shape, stride, dtype)` ensures each optimizer
+    step replaces the prior version in-place instead of retaining up to
+    `_KD_WEIGHT_CACHE_MAX` stale copies in VRAM. Bypassed under FakeTensor or
+    CUDA graph capture.
     """
     can_cache = (
         not isinstance(weight, torch._subclasses.FakeTensor)
         and not (weight.is_cuda and torch.cuda.is_current_stream_capturing())
     )
-    cache_key = None
+    slot_key = None
+    w_meta = None
     if can_cache:
-        cache_key = (
-            id(weight),
+        slot_key = (id(weight), mm_dtype, str(device))
+        w_meta = (
+            int(weight.data_ptr()),
             int(weight._version),
             tuple(weight.shape),
             tuple(weight.stride()),
             weight.dtype,
-            mm_dtype,
-            str(device),
         )
-        entry = _KD_WEIGHT_CACHE.get(cache_key)
+        entry = _KD_WEIGHT_CACHE.get(slot_key)
         if entry is not None:
-            ref, cached_w_mm, cached_w2_mean = entry
-            if ref() is weight and cached_w_mm.device == torch.device(device):
+            ref, cached_meta, cached_w_mm, cached_w2_mean = entry
+            if (
+                ref() is weight
+                and cached_meta == w_meta
+                and cached_w_mm.device == torch.device(device)
+            ):
                 if (not has_quad) or (cached_w2_mean is not None):
                     return cached_w_mm, cached_w2_mean
                 w_f = cached_w_mm.float()
                 w2_mean = (w_f * w_f).mean(dim=0).contiguous()
-                _KD_WEIGHT_CACHE[cache_key] = (ref, cached_w_mm, w2_mean)
+                _KD_WEIGHT_CACHE[slot_key] = (ref, cached_meta, cached_w_mm, w2_mean)
                 return cached_w_mm, w2_mean
 
     w_mm = (weight if weight.dtype == mm_dtype else weight.to(mm_dtype)).contiguous()
@@ -150,11 +157,15 @@ def _get_cached_w_mm_and_w2_mean(
     else:
         w2_mean = None
 
-    if can_cache and cache_key is not None:
-        if len(_KD_WEIGHT_CACHE) >= _KD_WEIGHT_CACHE_MAX:
+    if can_cache and slot_key is not None and w_meta is not None:
+        # Prune dead weakrefs before enforcing max size so freed weights do not linger.
+        dead_keys = [k for k, v in _KD_WEIGHT_CACHE.items() if v[0]() is None]
+        for k in dead_keys:
+            _KD_WEIGHT_CACHE.pop(k, None)
+        if slot_key not in _KD_WEIGHT_CACHE and len(_KD_WEIGHT_CACHE) >= _KD_WEIGHT_CACHE_MAX:
             _KD_WEIGHT_CACHE.pop(next(iter(_KD_WEIGHT_CACHE)))
         try:
-            _KD_WEIGHT_CACHE[cache_key] = (weakref.ref(weight), w_mm, w2_mean)
+            _KD_WEIGHT_CACHE[slot_key] = (weakref.ref(weight), w_meta, w_mm, w2_mean)
         except TypeError:
             pass
     return w_mm, w2_mean
@@ -262,18 +273,25 @@ def compute_topk_kd_stats(
     zero_k = torch.zeros_like(t_probs)
     zero_n = torch.zeros_like(tau_t)
 
+    max_tail_gamma = 100.0
+
     if kl_mode == "forward":
         kl_topk = torch.where(
             t_probs > 0.0, t_probs * (t_logp_eff - s_topk_logp), zero_k
         ).sum(dim=-1)
         if use_tail:
+            # Linear continuation below q_cut = tau_t / max_tail_gamma keeps the
+            # tail gradient bounded at max_tail_gamma while matching autograd exactly.
+            q_cut = (tau_t / max_tail_gamma).clamp(min=eps)
+            q_s_log = torch.maximum(q_s, q_cut)
             kl_tail = torch.where(
                 tau_t > 0.0,
-                tau_t * (torch.log(tau_t.clamp(min=eps)) - torch.log(q_s)),
+                tau_t * (torch.log(tau_t.clamp(min=eps)) - torch.log(q_s_log))
+                + max_tail_gamma * (q_cut - q_s).clamp(min=0.0),
                 zero_n,
             )
             kl_per_tok = (kl_topk + kl_tail) * t2
-            gamma = torch.where(tail_active, (tau_t / q_s).clamp(max=100.0), zero_n)
+            gamma = torch.where(tail_active, (tau_t / q_s).clamp(max=max_tail_gamma), zero_n)
             a_kl = m_t - gamma * m_s
             b_kl = (gamma.unsqueeze(-1) * s_topk_probs * valid_k_f) - t_probs
         else:
@@ -289,14 +307,23 @@ def compute_topk_kd_stats(
         ).sum(dim=-1)
         w_k = (one_m_lam * t_probs * s_topk_probs) / mix_topk
         if use_tail:
-            mix_tail = (lam * tau_t + one_m_lam * q_s).clamp(min=eps)
+            mix_tail_raw = lam * tau_t + one_m_lam * q_s
+            mix_tail = mix_tail_raw.clamp(min=eps)
+            m_cut = ((one_m_lam * tau_t) / max_tail_gamma).clamp(min=eps)
+            mix_tail_log = torch.maximum(mix_tail, m_cut)
             kl_tail = torch.where(
                 tau_t > 0.0,
-                tau_t * (torch.log(tau_t.clamp(min=eps)) - torch.log(mix_tail)),
+                tau_t * (torch.log(tau_t.clamp(min=eps)) - torch.log(mix_tail_log))
+                + (max_tail_gamma / one_m_lam) * (m_cut - mix_tail).clamp(min=0.0),
                 zero_n,
             )
             kl_per_tok = (kl_topk + kl_tail) * t2
-            gamma = torch.where(tail_active, ((one_m_lam * tau_t) / mix_tail).clamp(max=100.0), zero_n)
+            mix_tail_active = tail_active & (mix_tail_raw > eps)
+            gamma = torch.where(
+                mix_tail_active,
+                ((one_m_lam * tau_t) / mix_tail).clamp(max=max_tail_gamma),
+                zero_n,
+            )
             a_kl = w_k.sum(dim=-1) - gamma * m_s
             b_kl = (gamma.unsqueeze(-1) * s_topk_probs * valid_k_f) - w_k
         else:
@@ -2586,8 +2613,12 @@ def triton_topk_kd_loss_multi(
 
     N = x_all.shape[1]
     if N == 0:
-        zero = torch.zeros((E,), dtype=torch.float32, device=x_all.device)
-        return zero, zero.clone(), zero.clone()
+        from losses import _zero_grad_loss
+
+        z_tot = _zero_grad_loss((E,), x_all.device, x_all, weight, t_logits, bias, q_all, c_det)
+        z_kl = _zero_grad_loss((E,), x_all.device, x_all, weight, t_logits, bias, q_all, c_det)
+        z_ce = _zero_grad_loss((E,), x_all.device, x_all, weight, t_logits, bias, q_all, c_det)
+        return z_tot, z_kl, z_ce
 
     use_triton = (
         should_use_triton_kd(x_all[0], weight, bias=bias)

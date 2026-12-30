@@ -107,6 +107,15 @@ def _device_supports_fp8(device: torch.device) -> bool:
         return False
 
 
+def _fp8_ce_eligible(device: torch.device, d: int) -> bool:
+    """True when Triton FP8 CE can run on `device` with embedding dim `d`."""
+    return (
+        has_triton_ce()
+        and _device_supports_fp8(device)
+        and max(16, _next_pow2(int(d))) >= 32
+    )
+
+
 def _estimate_ce_smem_bytes(
     block_n: int,
     block_v: int,
@@ -3085,15 +3094,15 @@ if HAS_TRITON:
                     q_ptrs, mask=n_mask[:, None] & d_mask[None, :], other=0.0, eviction_policy="evict_first"
                 )
             if FP8_MODE:
-                h_absmax0 = tl.max(tl.abs(h_tile0.to(tl.float32)))
-                q_absmax0 = tl.max(tl.abs(q_tile0.to(tl.float32)))
+                h_absmax0 = tl.max(tl.abs(h_tile0.to(tl.float32)), axis=1)
+                q_absmax0 = tl.max(tl.abs(q_tile0.to(tl.float32)), axis=1)
                 h_scale0 = tl.where(h_absmax0 > 0.0, h_absmax0 / FP8_MAX, 1.0)
                 q_scale0 = tl.where(q_absmax0 > 0.0, q_absmax0 / FP8_MAX, 1.0)
-                h_tile0 = (h_tile0.to(tl.float32) / h_scale0).to(tl.float8e4nv)
-                q_tile0 = (q_tile0.to(tl.float32) / q_scale0).to(tl.float8e4nv)
+                h_tile0 = tl.clamp(h_tile0.to(tl.float32) / h_scale0[:, None], -FP8_MAX, FP8_MAX).to(tl.float8e4nv)
+                q_tile0 = tl.clamp(q_tile0.to(tl.float32) / q_scale0[:, None], -FP8_MAX, FP8_MAX).to(tl.float8e4nv)
             else:
-                h_scale0 = 1.0
-                q_scale0 = 1.0
+                h_scale0 = tl.full([BLOCK_N], 1.0, dtype=tl.float32)
+                q_scale0 = tl.full([BLOCK_N], 1.0, dtype=tl.float32)
             m0 = tl.full([BLOCK_N], float("-inf"), dtype=tl.float32)
             l0 = tl.zeros([BLOCK_N], dtype=tl.float32)
 
@@ -3159,8 +3168,8 @@ if HAS_TRITON:
                     w2_absmax = tl.max(tl.abs(w2_tile.to(tl.float32)), axis=1)
                     w_scale = tl.where(w_absmax > 0.0, w_absmax / FP8_MAX, 1.0)
                     w2_scale = tl.where(w2_absmax > 0.0, w2_absmax / FP8_MAX, 1.0)
-                    w_fp8 = (w_tile.to(tl.float32) / w_scale[:, None]).to(tl.float8e4nv)
-                    w2_fp8 = (w2_tile.to(tl.float32) / w2_scale[:, None]).to(tl.float8e4nv)
+                    w_fp8 = tl.clamp(w_tile.to(tl.float32) / w_scale[:, None], -FP8_MAX, FP8_MAX).to(tl.float8e4nv)
+                    w2_fp8 = tl.clamp(w2_tile.to(tl.float32) / w2_scale[:, None], -FP8_MAX, FP8_MAX).to(tl.float8e4nv)
                     wt = tl.trans(w_fp8)
                     w2t = tl.trans(w2_fp8)
                 else:
@@ -3182,7 +3191,7 @@ if HAS_TRITON:
                 if FP8_MODE:
                     quad = tl.dot(q_tile0, w2t, out_dtype=tl.float32)
                     acc = tl.dot(h_tile0, wt, out_dtype=tl.float32)
-                    logits = acc * (h_scale0 * w_scale[None, :]) + quad * (c_det_v * q_scale0 * w2_scale[None, :])
+                    logits = acc * (h_scale0[:, None] * w_scale[None, :]) + quad * (c_det_v * q_scale0[:, None] * w2_scale[None, :])
                 elif USE_IEEE:
                     quad = tl.dot(q_tile0, w2t, input_precision="ieee", out_dtype=tl.float32)
                     logits = tl.dot(h_tile0, wt, acc=quad * c_det_v, input_precision="ieee", out_dtype=tl.float32)
@@ -3225,13 +3234,21 @@ if HAS_TRITON:
 
         if E_EXITS >= 1:
             if FP8_MODE:
-                h_f = h_tile0.to(tl.float32) * h_scale0
-                q_f = q_tile0.to(tl.float32) * q_scale0
+                h_f = h_tile0.to(tl.float32) * h_scale0[:, None]
+                q_f = q_tile0.to(tl.float32) * q_scale0[:, None]
+                wt_amax = tl.max(tl.abs(w_target_f), axis=1)
+                w2t_amax = tl.max(tl.abs(w2_target_f), axis=1)
+                wt_sc = tl.where(wt_amax > 0.0, wt_amax / FP8_MAX, 1.0)
+                w2t_sc = tl.where(w2t_amax > 0.0, w2t_amax / FP8_MAX, 1.0)
+                w_target_q = tl.clamp(w_target_f / wt_sc[:, None], -FP8_MAX, FP8_MAX).to(tl.float8e4nv).to(tl.float32) * wt_sc[:, None]
+                w2_target_q = tl.clamp(w2_target_f / w2t_sc[:, None], -FP8_MAX, FP8_MAX).to(tl.float8e4nv).to(tl.float32) * w2t_sc[:, None]
+                tlogit = tl.sum(h_f * w_target_q, axis=1)
+                tlogit += c_det_v * tl.sum(q_f * w2_target_q, axis=1)
             else:
                 h_f = h_tile0.to(tl.float32)
                 q_f = q_tile0.to(tl.float32)
-            tlogit = tl.sum(h_f * w_target_f, axis=1)
-            tlogit += c_det_v * tl.sum(q_f * w2_target_f, axis=1)
+                tlogit = tl.sum(h_f * w_target_f, axis=1)
+                tlogit += c_det_v * tl.sum(q_f * w2_target_f, axis=1)
             if HAS_BIAS:
                 tlogit = tlogit + b_target
             lse = m0 + tl.log2(l0)
@@ -3342,15 +3359,15 @@ if HAS_TRITON:
                     q_ptrs, mask=n_mask[:, None] & d_mask[None, :], other=0.0, eviction_policy="evict_first"
                 )
             if FP8_MODE:
-                h_absmax0 = tl.max(tl.abs(h_tile0.to(tl.float32)))
-                q_absmax0 = tl.max(tl.abs(q_tile0.to(tl.float32)))
+                h_absmax0 = tl.max(tl.abs(h_tile0.to(tl.float32)), axis=1)
+                q_absmax0 = tl.max(tl.abs(q_tile0.to(tl.float32)), axis=1)
                 h_scale0 = tl.where(h_absmax0 > 0.0, h_absmax0 / FP8_MAX, 1.0)
                 q_scale0 = tl.where(q_absmax0 > 0.0, q_absmax0 / FP8_MAX, 1.0)
-                h_tile0 = (h_tile0.to(tl.float32) / h_scale0).to(tl.float8e4nv)
-                q_tile0 = (q_tile0.to(tl.float32) / q_scale0).to(tl.float8e4nv)
+                h_tile0 = tl.clamp(h_tile0.to(tl.float32) / h_scale0[:, None], -FP8_MAX, FP8_MAX).to(tl.float8e4nv)
+                q_tile0 = tl.clamp(q_tile0.to(tl.float32) / q_scale0[:, None], -FP8_MAX, FP8_MAX).to(tl.float8e4nv)
             else:
-                h_scale0 = 1.0
-                q_scale0 = 1.0
+                h_scale0 = tl.full([BLOCK_N], 1.0, dtype=tl.float32)
+                q_scale0 = tl.full([BLOCK_N], 1.0, dtype=tl.float32)
             dh_acc0 = tl.zeros([BLOCK_N, D_PAD], dtype=tl.float32)
             dq_acc0 = tl.zeros([BLOCK_N, D_PAD], dtype=tl.float32)
 
@@ -3425,8 +3442,8 @@ if HAS_TRITON:
                     w2_absmax = tl.max(tl.abs(w2_tile.to(tl.float32)), axis=1)
                     w_scale = tl.where(w_absmax > 0.0, w_absmax / FP8_MAX, 1.0)
                     w2_scale = tl.where(w2_absmax > 0.0, w2_absmax / FP8_MAX, 1.0)
-                    w_mm = (w_tile.to(tl.float32) / w_scale[:, None]).to(tl.float8e4nv)
-                    w2_mm = (w2_tile.to(tl.float32) / w2_scale[:, None]).to(tl.float8e4nv)
+                    w_mm = tl.clamp(w_tile.to(tl.float32) / w_scale[:, None], -FP8_MAX, FP8_MAX).to(tl.float8e4nv)
+                    w2_mm = tl.clamp(w2_tile.to(tl.float32) / w2_scale[:, None], -FP8_MAX, FP8_MAX).to(tl.float8e4nv)
             else:
                 if EVEN_V and EVEN_D:
                     w_tile = tl.load(w_ptrs, eviction_policy="evict_last")
@@ -3450,7 +3467,7 @@ if HAS_TRITON:
                 if FP8_MODE:
                     quad = tl.dot(q_tile0, tl.trans(w2_mm), out_dtype=tl.float32)
                     acc = tl.dot(h_tile0, tl.trans(w_mm), out_dtype=tl.float32)
-                    logits = acc * (h_scale0 * w_scale[None, :]) + quad * (c_det_v * q_scale0 * w2_scale[None, :])
+                    logits = acc * (h_scale0[:, None] * w_scale[None, :]) + quad * (c_det_v * q_scale0[:, None] * w2_scale[None, :])
                 elif USE_IEEE:
                     quad = tl.dot(q_tile0, tl.trans(w2_mm), input_precision="ieee", out_dtype=tl.float32)
                     logits = tl.dot(h_tile0, tl.trans(w_mm), acc=quad * c_det_v, input_precision="ieee", out_dtype=tl.float32)
@@ -3467,12 +3484,12 @@ if HAS_TRITON:
                     pw = p * w_scale[None, :]
                     p_absmax = tl.max(tl.abs(pw), axis=1)
                     p_scale = tl.where(p_absmax > 0.0, p_absmax / FP8_MAX, 1.0)
-                    p_fp8 = (pw / p_scale[:, None]).to(tl.float8e4nv)
+                    p_fp8 = tl.clamp(pw / p_scale[:, None], -FP8_MAX, FP8_MAX).to(tl.float8e4nv)
                     dh_acc0 = dh_acc0 + tl.dot(p_fp8, w_mm, out_dtype=tl.float32) * p_scale[:, None]
                     pw2 = p * w2_scale[None, :]
                     p2_absmax = tl.max(tl.abs(pw2), axis=1)
                     p2_scale = tl.where(p2_absmax > 0.0, p2_absmax / FP8_MAX, 1.0)
-                    p2_fp8 = (pw2 / p2_scale[:, None]).to(tl.float8e4nv)
+                    p2_fp8 = tl.clamp(pw2 / p2_scale[:, None], -FP8_MAX, FP8_MAX).to(tl.float8e4nv)
                     dq_acc0 = dq_acc0 + tl.dot(p2_fp8, w2_mm, out_dtype=tl.float32) * p2_scale[:, None]
                 else:
                     p_c = (p * PROB_SCALE).to(w_tile.dtype) if PROB_SCALE != 1.0 else p.to(w_tile.dtype)
@@ -3536,7 +3553,7 @@ if HAS_TRITON:
                 )
             if NEED_DC:
                 if FP8_MODE:
-                    q_f = q_tile0.to(tl.float32) * q_scale0
+                    q_f = q_tile0.to(tl.float32) * q_scale0[:, None]
                     dc_dense = tl.sum(q_f * dq_acc0, axis=1) * zf
                 else:
                     q_f = q_tile0.to(tl.float32)
@@ -3669,8 +3686,8 @@ if HAS_TRITON:
                 w2_absmax = tl.max(tl.abs(w2_tile.to(tl.float32)), axis=1)
                 w_scale = tl.where(w_absmax > 0.0, w_absmax / FP8_MAX, 1.0)
                 w2_scale = tl.where(w2_absmax > 0.0, w2_absmax / FP8_MAX, 1.0)
-                w_mm = (w_tile.to(tl.float32) / w_scale[:, None]).to(tl.float8e4nv)
-                w2_mm = (w2_tile.to(tl.float32) / w2_scale[:, None]).to(tl.float8e4nv)
+                w_mm = tl.clamp(w_tile.to(tl.float32) / w_scale[:, None], -FP8_MAX, FP8_MAX).to(tl.float8e4nv)
+                w2_mm = tl.clamp(w2_tile.to(tl.float32) / w2_scale[:, None], -FP8_MAX, FP8_MAX).to(tl.float8e4nv)
         else:
             w_scale = tl.full([BLOCK_V], 1.0, dtype=tl.float32)
             w2_scale = tl.full([BLOCK_V], 1.0, dtype=tl.float32)
@@ -3721,15 +3738,15 @@ if HAS_TRITON:
                                 q_ptrs, mask=n_mask[:, None] & d_mask[None, :], other=0.0, eviction_policy="evict_last"
                             )
                     if FP8_MODE:
-                        h_absmax = tl.max(tl.abs(h_tile.to(tl.float32)))
-                        q_absmax = tl.max(tl.abs(q_tile.to(tl.float32)))
+                        h_absmax = tl.max(tl.abs(h_tile.to(tl.float32)), axis=1)
+                        q_absmax = tl.max(tl.abs(q_tile.to(tl.float32)), axis=1)
                         h_scale = tl.where(h_absmax > 0.0, h_absmax / FP8_MAX, 1.0)
                         q_scale = tl.where(q_absmax > 0.0, q_absmax / FP8_MAX, 1.0)
-                        h_mm = (h_tile.to(tl.float32) / h_scale).to(tl.float8e4nv)
-                        q_mm = (q_tile.to(tl.float32) / q_scale).to(tl.float8e4nv)
+                        h_mm = tl.clamp(h_tile.to(tl.float32) / h_scale[:, None], -FP8_MAX, FP8_MAX).to(tl.float8e4nv)
+                        q_mm = tl.clamp(q_tile.to(tl.float32) / q_scale[:, None], -FP8_MAX, FP8_MAX).to(tl.float8e4nv)
                         quad = tl.dot(w2_mm, tl.trans(q_mm), out_dtype=tl.float32)
                         acc = tl.dot(w_mm, tl.trans(h_mm), out_dtype=tl.float32)
-                        logits = acc * (w_scale[:, None] * h_scale) + quad * (c_det_v * w2_scale[:, None] * q_scale)
+                        logits = acc * (w_scale[:, None] * h_scale[None, :]) + quad * (c_det_v * w2_scale[:, None] * q_scale[None, :])
                     elif USE_IEEE:
                         quad = tl.dot(w2_tile, tl.trans(q_tile), input_precision="ieee", out_dtype=tl.float32)
                         logits = tl.dot(w_tile, tl.trans(h_tile), acc=quad * c_det_v, input_precision="ieee", out_dtype=tl.float32)
@@ -3748,11 +3765,11 @@ if HAS_TRITON:
                         db_acc += tl.sum(p_raw * r_e, axis=1)
                     if NEEDS_DW:
                         if FP8_MODE:
-                            p_scaled = p_raw * r_e
+                            p_scaled = p_raw * (r_e * h_scale[None, :])
                             p_absmax = tl.max(tl.abs(p_scaled), axis=1)
                             p_scale = tl.where(p_absmax > 0.0, p_absmax / FP8_MAX, 1.0)
-                            p_fp8 = (p_scaled / p_scale[:, None]).to(tl.float8e4nv)
-                            dw_acc += tl.dot(p_fp8, h_mm, out_dtype=tl.float32) * (p_scale[:, None] * h_scale)
+                            p_fp8 = tl.clamp(p_scaled / p_scale[:, None], -FP8_MAX, FP8_MAX).to(tl.float8e4nv)
+                            dw_acc += tl.dot(p_fp8, h_mm, out_dtype=tl.float32) * p_scale[:, None]
                         else:
                             p_c = (p_raw * r_ps).to(w_tile.dtype)
                             if USE_IEEE:
@@ -3761,11 +3778,11 @@ if HAS_TRITON:
                                 dw_acc = tl.dot(p_c, h_tile, acc=dw_acc, out_dtype=tl.float32)
                     if NEEDS_DW2 or FUSE_DW2:
                         if FP8_MODE:
-                            p2_scaled = p_raw * (c_det_v * r_e)
+                            p2_scaled = p_raw * (c_det_v * r_e * q_scale[None, :])
                             p2_absmax = tl.max(tl.abs(p2_scaled), axis=1)
                             p2_scale = tl.where(p2_absmax > 0.0, p2_absmax / FP8_MAX, 1.0)
-                            p2_fp8 = (p2_scaled / p2_scale[:, None]).to(tl.float8e4nv)
-                            dw2_acc += tl.dot(p2_fp8, q_mm, out_dtype=tl.float32) * (p2_scale[:, None] * q_scale)
+                            p2_fp8 = tl.clamp(p2_scaled / p2_scale[:, None], -FP8_MAX, FP8_MAX).to(tl.float8e4nv)
+                            dw2_acc += tl.dot(p2_fp8, q_mm, out_dtype=tl.float32) * p2_scale[:, None]
                         else:
                             p2_c = (p_raw * c_r_ps).to(w_tile.dtype)
                             if USE_IEEE:
@@ -5361,19 +5378,26 @@ def _triton_dual_quad_rbf_ce_bwd_op(
     want_db = bool(needs_db and bias is not None)
 
     if (not has_triton_ce()) or (not same_cuda):
-        # CPU fallback materializes w2 locally (graph-free inside the op) and returns
-        # g_w2 so the autograd wrapper applies the chain rule itself.
+        # CPU fallback materializes w2 locally (graph-free inside the op) and folds
+        # g_w2 into g_w when fuse_dw2_chain is requested so returned shapes match fake.
         if weight_h2 is None:
             w_f = weight.float()
             w_sq = w_f * w_f
             weight_h2 = (w_sq - w_sq.mean(dim=0, keepdim=True)).to(dtype=q_a.dtype)
-        return _tiled_dual_quad_online_bwd_impl(
+        g_ha, g_qa, g_hb, g_qb, g_w, g_w2, g_c, g_b = _tiled_dual_quad_online_bwd_impl(
             grad_loss_a, grad_loss_b, h_a, q_a, h_b, q_b, weight, weight_h2, c_det,
             targets, lse_a, lse_b, denom, ignore_index,
             needs_dh_a, needs_dq_a, needs_dh_b, needs_dq_b,
             needs_dw, (needs_dw2 or fuse_dw2_chain), needs_dc,
             z_loss_weight=float(z_loss_weight), bias=bias, needs_db=want_db,
         )
+        if fuse_dw2_chain and needs_dw and not needs_dw2 and g_w2.numel() > 0:
+            w_f = weight.float()
+            g_w2_f = g_w2.float()
+            colsum = g_w2_f.sum(dim=0, keepdim=True)
+            g_w = (g_w.float() + 2.0 * w_f * g_w2_f - (2.0 / float(weight.shape[0])) * w_f * colsum).to(weight.dtype)
+            g_w2 = torch.empty((0,), dtype=w2_dtype, device=device)
+        return g_ha, g_qa, g_hb, g_qb, g_w, g_w2, g_c, g_b
 
     N, D = h_a.shape
     V, _ = weight.shape
@@ -5426,10 +5450,10 @@ def _triton_dual_quad_rbf_ce_bwd_op(
         # guards make aliasing an output onto an input unnecessary, and aliasing was
         # a silent in-place clobber of ha_mm/qa_mm/hb_mm/qb_mm that the dw pass and
         # the target-term index_add_ still read afterwards.
-        dha = torch.empty_like(ha_mm, memory_format=torch.contiguous_format)
-        dqa = torch.empty_like(qa_mm, memory_format=torch.contiguous_format)
-        dhb = torch.empty_like(hb_mm, memory_format=torch.contiguous_format)
-        dqb = torch.empty_like(qb_mm, memory_format=torch.contiguous_format)
+        dha = torch.empty_like(h_a, memory_format=torch.contiguous_format)
+        dqa = torch.empty_like(q_a, memory_format=torch.contiguous_format)
+        dhb = torch.empty_like(h_b, memory_format=torch.contiguous_format)
+        dqb = torch.empty_like(q_b, memory_format=torch.contiguous_format)
         dc_buf = torch.zeros((), dtype=torch.float32, device=device)
         grid_n = lambda meta: (triton.cdiv(N, meta["BLOCK_N"]),)
         _dual_quad_rbf_ce_dx_kernel[grid_n](
@@ -7072,21 +7096,24 @@ def _triton_quad_rbf_ce_bwd_op(
     want_db = bool(needs_db and bias is not None)
 
     if (not has_triton_ce()) or (not same_cuda):
-        # CPU / no-triton fallback: defer to the chunked autograd reference by
-        # recomputing per-chunk grads with plain PyTorch (same math as
-        # _ChunkedQuadRBFCEFunction.backward but driven from saved lse_2).
-        # The fallback still materializes w2 locally (graph-free inside the op) and
-        # returns g_w2 so the autograd wrapper can apply the chain rule itself;
-        # fuse_dw2_chain is a no-op here.
+        # CPU / no-triton fallback: recompute per-chunk grads with plain PyTorch,
+        # folding g_w2 into g_w when fuse_dw2_chain is set so output shapes match fake.
         if weight_h2 is None:
             w_f = weight.float()
             w_sq = w_f * w_f
             weight_h2 = (w_sq - w_sq.mean(dim=0, keepdim=True)).to(dtype=q.dtype)
-        return _tiled_quad_online_bwd_impl(
+        g_h, g_q, g_w, g_w2, g_c, g_b = _tiled_quad_online_bwd_impl(
             grad_output, h, q, weight, weight_h2, c_det, targets, lse_2, denom,
             ignore_index, needs_dh, needs_dq, needs_dw, (needs_dw2 or fuse_dw2_chain), needs_dc,
             z_loss_weight=float(z_loss_weight), bias=bias, needs_db=want_db,
         )
+        if fuse_dw2_chain and needs_dw and not needs_dw2 and g_w2.numel() > 0:
+            w_f = weight.float()
+            g_w2_f = g_w2.float()
+            colsum = g_w2_f.sum(dim=0, keepdim=True)
+            g_w = (g_w.float() + 2.0 * w_f * g_w2_f - (2.0 / float(weight.shape[0])) * w_f * colsum).to(weight.dtype)
+            g_w2 = torch.empty((0,), dtype=w2_dtype, device=device)
+        return g_h, g_q, g_w, g_w2, g_c, g_b
 
     N, D = h.shape
     V, _ = weight.shape
@@ -7134,8 +7161,8 @@ def _triton_quad_rbf_ce_bwd_op(
         # Always allocate fresh output buffers; the kernel's NEEDS_DH/DQ/DC guards make
         # aliasing an output onto an input unnecessary (and aliasing would clobber
         # h_mm/q_mm before the dw pass and the target-term index_add_ read them).
-        dh = torch.empty_like(h_mm, memory_format=torch.contiguous_format)
-        dq = torch.empty_like(q_mm, memory_format=torch.contiguous_format)
+        dh = torch.empty_like(h, memory_format=torch.contiguous_format)
+        dq = torch.empty_like(q, memory_format=torch.contiguous_format)
         dc_buf = torch.zeros((), dtype=torch.float32, device=device) if needs_dc else torch.zeros((1,), dtype=torch.float32, device=device)
         try:
             num_sms = int(torch.cuda.get_device_properties(device).multi_processor_count)
@@ -7623,16 +7650,14 @@ def triton_quad_rbf_cross_entropy(
     so it traces cleanly through torch.compile. Falls back to the exact tiled PyTorch
     reference on CPU or when Triton is unavailable.
 
-    `fp8_ce=True` opts into the FP8 tensor-core path (e4m3 forward tiles with
-    per-tile absmax scaling, row-scaled e5m2 backward gradient tiles, fp32
-    accumulation) by routing through the multi-exit fused kernel with E=1.
+    `fp8_ce=True` opts into the FP8 tensor-core path (row-scaled e4m3 forward
+    and backward tiles with fp32 accumulation) by routing through the multi-exit
+    fused kernel with E=1 when device and dimension are FP8-eligible.
     Default False keeps the full-precision single-exit kernels.
 
-    WARNING: the e5m2 backward gradient quantization in this path was identified
-    as the root cause of a repeating val_loss/grad-norm sawtooth instability
-    on RTX 5090 (issue #347). e5m2 has only 2 mantissa bits, which destroys
-    gradient precision for the CE backward pass. Keep fp8_ce=False (the default)
-    unless you have verified stability on your specific workload.
+    WARNING: FP8 e4m3 backward gradient quantization in this path can cause
+    val_loss/grad-norm sawtooth instability on some workloads. Keep fp8_ce=False
+    (the default) unless you have verified stability on your specific workload.
     """
     h = hidden_emb.reshape(-1, hidden_emb.shape[-1])
     q = quad_emb.reshape(-1, quad_emb.shape[-1])
@@ -7644,7 +7669,7 @@ def triton_quad_rbf_cross_entropy(
         c_det = torch.zeros((), dtype=torch.float32, device=h.device) + 0.05
     elif not isinstance(c_det, torch.Tensor):
         c_det = torch.tensor(float(c_det), dtype=torch.float32, device=h.device)
-    if fp8_ce and has_triton_ce() and h.is_cuda:
+    if fp8_ce and h.is_cuda and _fp8_ce_eligible(h.device, h.shape[1]):
         # FP8 tensor-core mode lives in the multi-exit kernels; E=1 matches the
         # single-exit math exactly (same online-softmax algorithm).
         losses = triton_quad_rbf_multi_cross_entropy(
@@ -7706,7 +7731,7 @@ def fp8_quantize_dequantize(tile: torch.Tensor, fp8_dtype: torch.dtype, fp8_max:
 
 
 def fp8_row_scale(tile: torch.Tensor, fp8_max: float, dim: int) -> torch.Tensor:
-    """Per-row absmax scale along `dim` (kept dim) for row-scaled e5m2 gradient tiles."""
+    """Per-row absmax scale along `dim` (kept dim) for row-scaled FP8 tiles."""
     absmax = tile.float().abs().amax(dim=dim, keepdim=True)
     return torch.where(absmax > 0.0, absmax / float(fp8_max), torch.ones_like(absmax))
 
@@ -7981,13 +8006,7 @@ def _triton_multi_quad_rbf_ce_fwd_op(
         and targets.device == device
         and (bias is None or bias.device == device)
     )
-    use_fp8 = (
-        bool(fp8_ce)
-        and has_triton_ce()
-        and same_cuda
-        and _device_supports_fp8(device)
-        and max(16, _next_pow2(D)) >= 32
-    )
+    use_fp8 = bool(fp8_ce) and same_cuda and _fp8_ce_eligible(device, D)
     if (not has_triton_ce()) or (not same_cuda):
         # CPU fallback materializes w2 locally (graph-free inside the op).
         if weight_h2 is None:
@@ -8138,27 +8157,28 @@ def _triton_multi_quad_rbf_ce_bwd_op(
         and (bias is None or bias.device == device)
     )
     want_db = bool(needs_db and bias is not None)
-    use_fp8 = (
-        bool(fp8_ce)
-        and has_triton_ce()
-        and same_cuda
-        and _device_supports_fp8(device)
-        and max(16, _next_pow2(D)) >= 32
-    )
+    use_fp8 = bool(fp8_ce) and same_cuda and _fp8_ce_eligible(device, D)
 
     if (not has_triton_ce()) or (not same_cuda):
-        # CPU fallback materializes w2 locally (graph-free inside the op) and returns
-        # g_w2 so the autograd wrapper applies the chain rule itself.
+        # CPU fallback materializes w2 locally (graph-free inside the op) and folds
+        # g_w2 into g_w when fuse_dw2_chain is set so output shapes match fake.
         if weight_h2 is None:
             w_f = weight.float()
             w_sq = w_f * w_f
             weight_h2 = (w_sq - w_sq.mean(dim=0, keepdim=True)).to(dtype=q.dtype)
-        return _tiled_multi_quad_online_bwd_impl(
+        g_h, g_q, g_w, g_w2, g_c, g_b = _tiled_multi_quad_online_bwd_impl(
             grad_losses, h, q, weight, weight_h2, c_det,
             targets, lse, denom, ignore_index,
             needs_dh, needs_dq, needs_dw, (needs_dw2 or fuse_dw2_chain), needs_dc,
             z_loss_weight=float(z_loss_weight), bias=bias, needs_db=want_db,
         )
+        if fuse_dw2_chain and needs_dw and not needs_dw2 and g_w2.numel() > 0:
+            w_f = weight.float()
+            g_w2_f = g_w2.float()
+            colsum = g_w2_f.sum(dim=0, keepdim=True)
+            g_w = (g_w.float() + 2.0 * w_f * g_w2_f - (2.0 / float(weight.shape[0])) * w_f * colsum).to(weight.dtype)
+            g_w2 = torch.empty((0,), dtype=w2_dtype, device=device)
+        return g_h, g_q, g_w, g_w2, g_c, g_b
 
     if N == 0 or V == 0:
         return (
@@ -8502,9 +8522,9 @@ def triton_quad_rbf_multi_cross_entropy(
     through torch.compile. Falls back to the exact tiled PyTorch reference on CPU
     or when Triton is unavailable.
 
-    `fp8_ce=True` opts into the FP8 tensor-core path (e4m3 forward tiles with
-    per-tile absmax scaling, row-scaled e5m2 backward gradient tiles, fp32
-    accumulation). Default False keeps full bf16/fp16/fp32 numerics.
+    `fp8_ce=True` opts into the FP8 tensor-core path (row-scaled e4m3 forward
+    and backward tiles with fp32 accumulation). Default False keeps full
+    bf16/fp16/fp32 numerics.
     """
     if hidden_embs.ndim < 2 or quad_embs.ndim < 2:
         raise ValueError(

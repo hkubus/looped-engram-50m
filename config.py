@@ -96,7 +96,7 @@ class ModelConfig:
     engram_pre_coda_loop_decay: Optional[float] = None  # None => inherit engram_loop_depth_decay; 0.0 => full memory at deep exits
     conformal_decay_floor: float = 0.0  # >=0 lower bound on ConformalG2 exp(-rate*r) decay (0.0 => exact legacy decay)
     engram_freq_mask_tau: int = 8  # Forking (arXiv:2610.00394) replay masking threshold on engram_hash
-    fp8_ce: bool = False  # Pass 3: opt-in FP8 tensor-core Triton CE path (e4m3 fwd, e5m2 bwd tiles)
+    fp8_ce: bool = False  # Opt-in FP8 tensor-core Triton CE path (row-scaled e4m3 tiles)
 
     # Initialization
     init_std: float = 0.02
@@ -202,7 +202,7 @@ class ModelConfig:
         n_heads = (
             len(self.engram_2gram_primes)
             + len(self.engram_3gram_primes)
-            + (1 if self.engram_1gram else 0)
+            + (1 if (self.engram_1gram or self.engram_version == 4) else 0)
         )
         return n_heads * self.engram_d_head
 

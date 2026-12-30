@@ -67,6 +67,40 @@ def _matmul_dtype(x: torch.Tensor, weight: torch.Tensor) -> torch.dtype:
     return torch.float32
 
 
+class _ZeroGradBridge(torch.autograd.Function):
+    """Differentiable zero tensor of arbitrary shape connected to input tensors (no NaN*0 leak)."""
+
+    @staticmethod
+    def forward(ctx, out_shape: tuple[int, ...], device: torch.device, *tensors):
+        ctx.meta = [
+            (t.shape, t.dtype, t.device) if isinstance(t, torch.Tensor) else None
+            for t in tensors
+        ]
+        return torch.zeros(out_shape, dtype=torch.float32, device=device)
+
+    @staticmethod
+    def backward(ctx, grad_output: torch.Tensor):
+        grads: list[Optional[torch.Tensor]] = [None, None]
+        for idx, meta in enumerate(ctx.meta):
+            if meta is not None and ctx.needs_input_grad[idx + 2]:
+                shape, dtype, dev = meta
+                grads.append(torch.zeros(shape, dtype=dtype, device=dev))
+            else:
+                grads.append(None)
+        return tuple(grads)
+
+
+def _zero_grad_loss(
+    out_shape: tuple[int, ...],
+    device: torch.device,
+    *tensors: Optional[torch.Tensor],
+) -> torch.Tensor:
+    valid = [t for t in tensors if isinstance(t, torch.Tensor)]
+    if any(t.requires_grad for t in valid):
+        return _ZeroGradBridge.apply(out_shape, device, *valid)
+    return torch.zeros(out_shape, dtype=torch.float32, device=device)
+
+
 class _ZeroLossFunction(torch.autograd.Function):
     """Differentiable zero scalar loss with guaranteed-zero gradients (no 0.0 * NaN leak)."""
 
@@ -537,11 +571,11 @@ def chunked_quad_rbf_cross_entropy(
             autograd), 'triton', or 'chunked'.
         bias: Optional vocab bias (V,).
         z_loss_weight: Optional z-loss coefficient adding `z_loss_weight * lse^2`.
-        fp8_ce: Opt-in FP8 tensor-core Triton path (e4m3 forward tiles with per-tile
-            absmax scaling, row-scaled e5m2 backward tiles, fp32 accumulation).
+        fp8_ce: Opt-in FP8 tensor-core Triton path (row-scaled e4m3 forward and
+            backward tiles with fp32 accumulation).
             Default False keeps full-precision numerics; the chunked fallback
-            ignores the flag and stays exact. When True on CUDA, the single-exit
-            call is routed through the multi-exit fused kernel with E=1.
+            ignores the flag and stays exact. When True on an eligible CUDA GPU,
+            the single-exit call routes through the multi-exit fused kernel with E=1.
 
     Returns:
         Scalar mean cross-entropy over non-ignored tokens (fp32).
@@ -932,8 +966,9 @@ def dual_quad_rbf_cross_entropy(
     Otherwise falls back cleanly to two `chunked_quad_rbf_cross_entropy` calls.
 
     `fp8_ce=True` routes through the multi-exit FP8 tensor-core kernel with E=2
-    (e4m3 forward tiles with per-tile absmax scaling, row-scaled e5m2 backward tiles,
-    fp32 accumulation). The CPU/chunked fallback ignores the flag and stays exact.
+    (row-scaled e4m3 forward and backward tiles with fp32 accumulation) when the
+    device and embedding dimension are eligible. The CPU/chunked fallback ignores
+    the flag and stays exact.
     """
     if hidden_emb_a.shape != hidden_emb_b.shape or quad_emb_a.shape != quad_emb_b.shape:
         raise ValueError(
@@ -959,26 +994,28 @@ def dual_quad_rbf_cross_entropy(
     mode = backend.lower()
     z_w = float(z_loss_weight)
 
-    # Pass 3: fp8_ce routes through the multi-exit kernel (E=2) which carries the
-    # FP8 tensor-core path. The dedicated dual kernels are full-precision only.
-    if fp8_ce and mode in ("triton", "auto") and has_triton_ce() and h_a.is_cuda:
-        from triton_ce import triton_quad_rbf_multi_cross_entropy
+    # Route fp8_ce through the multi-exit kernel (E=2) only when the device and
+    # embedding dimension are FP8-eligible; otherwise fall through to the dedicated
+    # full-precision dual kernel.
+    if fp8_ce and mode in ("triton", "auto") and h_a.is_cuda and weight.is_cuda and weight.device == h_a.device and weight.shape[1] <= 256:
+        from triton_ce import _fp8_ce_eligible, triton_quad_rbf_multi_cross_entropy
 
-        h_stack = torch.stack([h_a, h_b], dim=0)
-        q_stack = torch.stack([q_a, q_b], dim=0)
-        losses = triton_quad_rbf_multi_cross_entropy(
-            h_stack, q_stack, weight, t,
-            weight_h2=weight_h2, c_det=c_det,
-            ignore_index=int(ignore_index), z_loss_weight=z_w, bias=bias,
-            fp8_ce=True,
-        )
-        # Clone the select views: returning raw `losses[i]` views alongside
-        # detached aliases of the same storage (as the model does with
-        # `final_loss = loss_a` + `exit_losses.append(loss_a.detach())`)
-        # crashes aot_autograd's output_alias_wrapper with
-        # "IndexError: select() cannot be applied to a 0-dim tensor" under
-        # torch.compile. Cloning breaks the alias relationship.
-        return losses[0].clone(), losses[1].clone()
+        if _fp8_ce_eligible(h_a.device, h_a.shape[1]):
+            h_stack = torch.stack([h_a, h_b], dim=0)
+            q_stack = torch.stack([q_a, q_b], dim=0)
+            losses = triton_quad_rbf_multi_cross_entropy(
+                h_stack, q_stack, weight, t,
+                weight_h2=weight_h2, c_det=c_det,
+                ignore_index=int(ignore_index), z_loss_weight=z_w, bias=bias,
+                fp8_ce=True,
+            )
+            # Clone the select views: returning raw `losses[i]` views alongside
+            # detached aliases of the same storage (as the model does with
+            # `final_loss = loss_a` + `exit_losses.append(loss_a.detach())`)
+            # crashes aot_autograd's output_alias_wrapper with
+            # "IndexError: select() cannot be applied to a 0-dim tensor" under
+            # torch.compile. Cloning breaks the alias relationship.
+            return losses[0].clone(), losses[1].clone()
 
     if mode == "triton":
         from triton_ce import triton_quad_rbf_dual_cross_entropy
@@ -1052,10 +1089,10 @@ def multi_quad_rbf_cross_entropy(
     falls back cleanly to E `chunked_quad_rbf_cross_entropy` calls stacked into an
     [E] tensor, which is numerically identical.
 
-    `fp8_ce=True` opts into the FP8 tensor-core Triton path (e4m3 forward tiles with
-    per-tile absmax scaling, row-scaled e5m2 backward tiles, fp32 accumulation).
-    Default False keeps full-precision numerics; the CPU/chunked fallback ignores
-    the flag and stays exact.
+    `fp8_ce=True` opts into the FP8 tensor-core Triton path (row-scaled e4m3
+    forward and backward tiles with fp32 accumulation). Default False keeps
+    full-precision numerics; the CPU/chunked fallback ignores the flag and stays
+    exact.
 
     Returns an [E] fp32 tensor of per-exit mean losses.
     """
@@ -1668,8 +1705,13 @@ def chunked_topk_kd_loss(
 
     N = x.shape[0]
     if N == 0:
-        zero = torch.zeros((), dtype=torch.float32, device=x.device)
-        return zero, zero.clone(), zero.clone()
+        q_dep = q if use_quad else None
+        c_dep = c_det if use_quad else None
+        w2_dep = weight_h2 if use_quad else None
+        z_tot = _zero_grad_loss((), x.device, x, weight, t_logits, bias, q_dep, w2_dep, c_dep)
+        z_kl = _zero_grad_loss((), x.device, x, weight, t_logits, bias, q_dep, w2_dep, c_dep)
+        z_ce = _zero_grad_loss((), x.device, x, weight, t_logits, bias, q_dep, w2_dep, c_dep)
+        return z_tot, z_kl, z_ce
     if chunk_size <= 0:
         chunk_size = N
 
@@ -1707,8 +1749,9 @@ def chunked_topk_kd_loss(
 
     if use_quad:
         # Checkpointed chunked fallback with quad logits; materialize w2
-        # differentiably so the chain rule flows through autograd.
-        if weight_h2 is None:
+        # differentiably whenever weight requires grad so the chain rule flows
+        # through autograd (even if the caller passed a detached cached weight_h2).
+        if weight_h2 is None or (weight.requires_grad and not weight_h2.requires_grad):
             weight_h2 = quad_rbf_weight_h2(weight, q.dtype)
         # Checkpointed chunked path with quad logits (memory-efficient backward).
         if t is not None:
@@ -1999,6 +2042,19 @@ def chunked_topk_kd_loss_multi(
             )
 
     # Chunked fallback: E exact independent calls stacked into [E] tensors.
+    if x_all.shape[1] == 0:
+        z_tot = _zero_grad_loss(
+            (E,), x_all.device, x_all, weight, teacher_topk_logits, bias, q_all, weight_h2, c_det
+        )
+        z_kl = _zero_grad_loss(
+            (E,), x_all.device, x_all, weight, teacher_topk_logits, bias, q_all, weight_h2, c_det
+        )
+        z_ce = _zero_grad_loss(
+            (E,), x_all.device, x_all, weight, teacher_topk_logits, bias, q_all, weight_h2, c_det
+        )
+        return z_tot, z_kl, z_ce
+    if use_quad and (weight_h2 is None or (weight.requires_grad and not weight_h2.requires_grad)):
+        weight_h2 = quad_rbf_weight_h2(weight, q_all.dtype)
     totals = []
     kls = []
     ces = []

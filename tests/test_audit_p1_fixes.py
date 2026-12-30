@@ -808,9 +808,9 @@ def test_p2_020_triton_ce_quad_rbf_opcheck_faketensor():
 
 
 def test_p2_022_eot_dw_conv1d_bwd_accumulates_dx_in_fp32():
-    src = inspect.getsource(fused_ops._eot_dw_conv1d_bwd_op._init_fn)
-    assert "torch.zeros_like(x_c, dtype=torch.float32)" in src
-    assert "dx.to(dtype=x.dtype)" in src
+    src = Path(fused_ops.__file__).read_text(encoding="utf-8")
+    assert "dx_acc = tl.zeros([BLOCK_T, BLOCK_D], dtype=tl.float32)" in src
+    assert "dx_acc.to(DX_ptr.dtype.element_ty)" in src
 
     # Also verify bf16 ref accuracy on CPU matches fp32 accumulation cast once to bf16
     torch.manual_seed(0)
