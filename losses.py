@@ -1185,9 +1185,13 @@ def _kd_chunk_loss(
         raise ValueError(f"temperature must be > 0, got {temperature}")
     if not (0.0 <= alpha <= 1.0):
         raise ValueError(f"alpha must be in [0, 1], got {alpha}")
-    if kl_mode not in ("forward", "skew", "reverse", "jsd"):
+    if kl_mode not in ("forward", "skew", "reverse", "jsd", "topk_forward"):
         raise ValueError(
-            f"Unknown kl_mode {kl_mode!r}. Expected 'forward', 'skew', 'reverse', or 'jsd'."
+            f"Unknown kl_mode {kl_mode!r}. Expected 'forward', 'skew', 'reverse', 'jsd', or 'topk_forward'."
+        )
+    if kl_mode == "topk_forward" and float(z_loss_weight) != 0.0:
+        raise ValueError(
+            f"kl_mode='topk_forward' strictly requires z_loss_weight == 0.0 (got {z_loss_weight})"
         )
     if not (0.0 <= skew_alpha < 1.0):
         raise ValueError(f"skew_alpha must be in [0, 1), got {skew_alpha}")
@@ -1291,6 +1295,10 @@ class _ChunkedTopKKDFunction(torch.autograd.Function):
             raise ValueError(f"temperature must be > 0, got {temperature}")
         if not (0.0 <= alpha <= 1.0):
             raise ValueError(f"alpha must be in [0, 1], got {alpha}")
+        if kl_mode == "topk_forward" and float(z_loss_weight) != 0.0:
+            raise ValueError(
+                f"kl_mode='topk_forward' strictly requires z_loss_weight == 0.0 (got {z_loss_weight})"
+            )
         if topk_logits.requires_grad:
             raise ValueError("_ChunkedTopKKDFunction does not support topk_logits.requires_grad=True")
 
@@ -1589,6 +1597,255 @@ class _ChunkedTopKKDFunction(torch.autograd.Function):
         )
 
 
+class _UniformTailChunkedKDFunction(torch.autograd.Function):
+    """[K1] Exact-forward + O(N*K*D + V*D) uniform-tail backward autograd Function (CPU/chunked)."""
+
+    @staticmethod
+    def forward(
+        ctx,
+        x: torch.Tensor,
+        weight: torch.Tensor,
+        topk_idx: torch.Tensor,
+        topk_logits: torch.Tensor,
+        targets: Optional[torch.Tensor],
+        kl_mask: Optional[torch.Tensor],
+        teacher_logZ: Optional[torch.Tensor],
+        temperature: float,
+        alpha: float,
+        chunk_size: int,
+        ignore_index: int,
+        tail_bucket: bool,
+        kl_mode: str,
+        skew_alpha: float,
+        bias: Optional[torch.Tensor] = None,
+        quad_q: Optional[torch.Tensor] = None,
+        c_det: Optional[torch.Tensor] = None,
+        z_loss_weight: float = 0.0,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        if kl_mode == "topk_forward" and float(z_loss_weight) != 0.0:
+            raise ValueError(
+                f"kl_mode='topk_forward' strictly requires z_loss_weight == 0.0 (got {z_loss_weight})"
+            )
+        N, D = x.shape
+        V = weight.shape[0]
+        K = topk_idx.shape[1]
+        device = x.device
+        cs = max(1, int(chunk_size))
+        z_w = float(z_loss_weight)
+        has_quad = quad_q is not None and c_det is not None
+        if N == 0 or V == 0:
+            zero = torch.zeros((), dtype=torch.float32, device=device)
+            empty_f = torch.empty((0,), dtype=torch.float32, device=device)
+            empty_k = torch.empty((0, K), dtype=torch.float32, device=device)
+            ctx.save_for_backward(
+                x, weight, topk_idx, targets, kl_mask, empty_f, empty_f, empty_f, empty_k,
+                empty_k, zero, zero, bias, quad_q, c_det, empty_f,
+            )
+            ctx.temperature = float(temperature)
+            ctx.alpha = float(alpha)
+            ctx.ignore_index = int(ignore_index)
+            ctx.z_loss_weight = z_w
+            ctx.has_quad = has_quad
+            return zero, zero.clone(), zero.clone()
+
+        mm_dtype = _matmul_dtype(x, weight)
+        inv_t = 1.0 / float(temperature)
+        log2e = 1.4426950408889634
+        has_targets = targets is not None
+        has_kl_mask = kl_mask is not None
+        need_ce = has_targets and (float(alpha) < 1.0)
+
+        w_mm = weight if weight.dtype == mm_dtype else weight.to(mm_dtype)
+        b_mm = (bias if bias.dtype == mm_dtype else bias.to(mm_dtype)) if bias is not None else None
+        if has_quad:
+            w_f = w_mm.float()
+            w2_mean = (w_f * w_f).mean(dim=0)
+            w2_mm = (w_f * w_f - w2_mean.unsqueeze(0)).to(mm_dtype)
+            c_f = float(c_det.float())
+        else:
+            w2_mean = None
+            w2_mm = None
+            c_f = 0.0
+
+        lse2_t = torch.empty((N,), dtype=torch.float32, device=device)
+        lse2_1 = torch.empty((N,), dtype=torch.float32, device=device)
+        s_topk_all = torch.empty((N, K), dtype=torch.float32, device=device)
+        a_kl_all = torch.empty((N,), dtype=torch.float32, device=device)
+        b_kl_all = torch.empty((N, K), dtype=torch.float32, device=device)
+        total_kl = torch.zeros((), dtype=torch.float32, device=device)
+        total_ce = torch.zeros((), dtype=torch.float32, device=device)
+        total_z = torch.zeros((), dtype=torch.float32, device=device)
+
+        with torch.amp.autocast(device_type=device.type, enabled=False):
+            for start in range(0, N, cs):
+                end = min(start + cs, N)
+                x_c = x[start:end]
+                x_mm = x_c if x_c.dtype == mm_dtype else x_c.to(mm_dtype)
+                logits_c = F.linear(x_mm, w_mm, b_mm).float()
+                if has_quad and quad_q is not None and w2_mm is not None:
+                    q_c = quad_q[start:end]
+                    q_mm = q_c if q_c.dtype == mm_dtype else q_c.to(mm_dtype)
+                    logits_c = logits_c + c_f * F.linear(q_mm, w2_mm).float()
+                lse_t_c = torch.logsumexp(logits_c * inv_t, dim=-1)
+                lse_1_c = lse_t_c if float(temperature) == 1.0 else torch.logsumexp(logits_c, dim=-1)
+                s_topk_c = logits_c.gather(-1, topk_idx[start:end])
+                lse2_t[start:end] = lse_t_c * log2e
+                lse2_1[start:end] = lse_1_c * log2e
+                s_topk_all[start:end] = s_topk_c
+                tz_c = teacher_logZ[start:end] if teacher_logZ is not None else None
+                kl_tok, a_c, b_c = compute_topk_kd_stats(
+                    s_topk_logits=s_topk_c,
+                    lse_t=lse_t_c,
+                    topk_logits=topk_logits[start:end],
+                    temperature=temperature,
+                    tail_bucket=tail_bucket,
+                    teacher_logZ=tz_c,
+                    kl_mode=kl_mode,
+                    skew_alpha=skew_alpha,
+                )
+                a_kl_all[start:end] = a_c
+                b_kl_all[start:end] = b_c
+
+                if has_targets and targets is not None:
+                    t_c = targets[start:end]
+                    ce_valid = (t_c != ignore_index) & (t_c >= 0) & (t_c < V)
+                    kl_valid = (ce_valid & kl_mask[start:end]) if (has_kl_mask and kl_mask is not None) else ce_valid
+                    total_kl = total_kl + (kl_tok * kl_valid.float()).sum()
+                    if need_ce:
+                        t_safe = t_c.masked_fill(~ce_valid, ignore_index)
+                        total_ce = total_ce + F.cross_entropy(logits_c, t_safe, ignore_index=ignore_index, reduction="sum")
+                    z_valid_c = ce_valid
+                else:
+                    if has_kl_mask and kl_mask is not None:
+                        total_kl = total_kl + (kl_tok * kl_mask[start:end].float()).sum()
+                        z_valid_c = kl_mask[start:end]
+                    else:
+                        total_kl = total_kl + kl_tok.sum()
+                        z_valid_c = torch.ones((end - start,), dtype=torch.bool, device=device)
+                if z_w != 0.0:
+                    total_z = total_z + (z_w * lse_1_c * lse_1_c * z_valid_c.float()).sum()
+
+            if has_targets and targets is not None:
+                ce_valid_all = (targets != ignore_index) & (targets >= 0) & (targets < V)
+                ce_denom = ce_valid_all.sum().to(torch.float32).clamp(min=1.0)
+                kl_denom = (ce_valid_all & kl_mask).sum().to(torch.float32).clamp(min=1.0) if (has_kl_mask and kl_mask is not None) else ce_denom
+                z_denom = ce_denom
+            else:
+                ce_denom = torch.tensor(float(N), dtype=torch.float32, device=device).clamp(min=1.0)
+                kl_denom = kl_mask.sum().to(torch.float32).clamp(min=1.0) if (has_kl_mask and kl_mask is not None) else ce_denom
+                z_denom = kl_denom
+
+        ctx.save_for_backward(
+            x, weight, topk_idx, targets, kl_mask, lse2_t, lse2_1, a_kl_all, b_kl_all,
+            s_topk_all, kl_denom, ce_denom, bias, quad_q, c_det, w2_mean,
+        )
+        ctx.temperature = float(temperature)
+        ctx.alpha = float(alpha)
+        ctx.ignore_index = int(ignore_index)
+        ctx.z_loss_weight = z_w
+        ctx.has_quad = has_quad
+        return total_kl / kl_denom, total_ce / ce_denom, total_z / z_denom
+
+    @staticmethod
+    def backward(ctx, grad_kl, grad_ce, grad_z):
+        from triton_kd import uniform_tail_kd_backward
+
+        (
+            x, weight, topk_idx, targets, kl_mask, lse2_t, lse2_1, a_kl, b_kl,
+            s_topk_all, kl_denom, ce_denom, bias, quad_q, c_det, w2_mean,
+        ) = ctx.saved_tensors
+        N, D = x.shape
+        V = weight.shape[0]
+        device = x.device
+        has_quad = bool(ctx.has_quad) and quad_q is not None and c_det is not None
+        needs_dx = bool(ctx.needs_input_grad[0])
+        needs_dw = bool(ctx.needs_input_grad[1])
+        want_db = (bias is not None) and bool(ctx.needs_input_grad[14])
+        needs_dq = has_quad and bool(ctx.needs_input_grad[15])
+        needs_dc = has_quad and bool(ctx.needs_input_grad[16])
+        if N == 0 or V == 0 or (grad_kl is None and grad_ce is None and grad_z is None):
+            return (
+                torch.zeros_like(x) if needs_dx else None,
+                torch.zeros_like(weight) if needs_dw else None,
+                None, None, None, None, None, None, None, None, None, None, None, None,
+                torch.zeros_like(bias) if want_db else None,
+                torch.zeros_like(quad_q) if needs_dq else None,
+                torch.zeros_like(c_det) if needs_dc else None,
+                None,
+            )
+
+        temperature = ctx.temperature
+        alpha = ctx.alpha
+        ignore_index = ctx.ignore_index
+        z_w = float(ctx.z_loss_weight)
+        has_targets = targets is not None
+        need_ce = has_targets and (alpha < 1.0) and (grad_ce is not None)
+        need_kl = grad_kl is not None
+        has_zloss = (z_w != 0.0) and (grad_z is not None)
+        mm_dtype = _matmul_dtype(x, weight)
+        x_mm = x if x.dtype == mm_dtype else x.to(mm_dtype)
+        w_mm = weight if weight.dtype == mm_dtype else weight.to(mm_dtype)
+        q_mm = (quad_q if quad_q.dtype == mm_dtype else quad_q.to(mm_dtype)) if has_quad else None
+        c_det_c = c_det.float() if has_quad else None
+
+        zero_f = torch.zeros((), dtype=torch.float32, device=device)
+        kl_scale = (grad_kl.float() * (temperature / kl_denom)) if need_kl else zero_f
+        ce_scale = (grad_ce.float() / ce_denom) if need_ce else zero_f
+        if has_targets:
+            t_c = targets.long()
+            ce_valid = (t_c != ignore_index) & (t_c >= 0) & (t_c < V)
+            kl_valid = (ce_valid & kl_mask) if kl_mask is not None else ce_valid
+            ce_valid_f = ce_valid.float()
+            kl_valid_f = kl_valid.float()
+            safe_t = torch.where(ce_valid, t_c, torch.zeros_like(t_c))
+            z_valid_f = ce_valid_f
+        else:
+            ce_valid_f = torch.zeros((N,), dtype=torch.float32, device=device)
+            kl_valid_f = kl_mask.float() if kl_mask is not None else torch.ones((N,), dtype=torch.float32, device=device)
+            safe_t = None
+            z_valid_f = kl_valid_f
+
+        idx_valid = (topk_idx >= 0) & (topk_idx < V)
+        safe_idx_c = topk_idx.clamp(0, max(V - 1, 0))
+        a_kl_eff = kl_valid_f * a_kl * kl_scale
+        a_ce_eff = (ce_valid_f * ce_scale) if need_ce else torch.zeros((N,), dtype=torch.float32, device=device)
+        b_kl_eff = kl_valid_f.unsqueeze(-1) * b_kl * idx_valid.float() * kl_scale
+        if has_zloss:
+            ln2 = 0.6931471805599453
+            z_denom = z_valid_f.sum().clamp(min=1.0)
+            z_scale = grad_z.float() / z_denom
+            z_coeff = torch.where(z_valid_f > 0, 2.0 * z_w * (lse2_1 * ln2) * z_scale, torch.zeros_like(lse2_1))
+        else:
+            z_coeff = torch.zeros((N,), dtype=torch.float32, device=device)
+
+        want_dq_pre = has_quad and (needs_dq or needs_dc)
+        dx_u, dq_pre_u, dw_u, db_u = uniform_tail_kd_backward(
+            x_mm, w_mm, safe_idx_c, s_topk_all, lse2_t, lse2_1,
+            a_kl_eff, b_kl_eff, a_ce_eff, z_coeff, safe_t,
+            temperature=temperature,
+            need_kl=need_kl,
+            need_ce=need_ce,
+            has_zloss=has_zloss,
+            needs_dx=needs_dx,
+            needs_dw=needs_dw,
+            want_db=want_db,
+            want_dq_pre=want_dq_pre,
+            has_quad=has_quad,
+            q_mm=q_mm,
+            w2_mean=w2_mean,
+            c_det_c=c_det_c,
+        )
+        dx = dx_u.to(x.dtype) if (needs_dx and dx_u is not None) else None
+        dw = dw_u.to(weight.dtype) if (needs_dw and dw_u is not None) else None
+        db = db_u.to(bias.dtype) if (want_db and bias is not None and db_u is not None) else None
+        dq = (c_det_c * dq_pre_u).to(quad_q.dtype) if (needs_dq and dq_pre_u is not None) else None
+        dc = (q_mm.float() * dq_pre_u).sum().reshape(c_det.shape).to(c_det.dtype) if (needs_dc and dq_pre_u is not None) else None
+        return (
+            dx, dw, None, None, None, None, None, None, None, None, None, None, None, None,
+            db, dq, dc, None,
+        )
+
+
 def chunked_topk_kd_loss(
     hidden_emb: torch.Tensor,
     weight: torch.Tensor,
@@ -1610,6 +1867,7 @@ def chunked_topk_kd_loss(
     weight_h2: Optional[torch.Tensor] = None,
     c_det: Optional[torch.Tensor] = None,
     z_loss_weight: float = 0.0,
+    uniform_tail_bwd: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """Chunked/Triton top-K KL divergence + CE loss without full [N, V] logits materialization.
 
@@ -1662,9 +1920,13 @@ def chunked_topk_kd_loss(
         raise ValueError(f"temperature must be > 0, got {temperature}")
     if not (0.0 <= alpha <= 1.0):
         raise ValueError(f"alpha must be in [0, 1], got {alpha}")
-    if kl_mode not in ("forward", "skew", "reverse", "jsd"):
+    if kl_mode not in ("forward", "skew", "reverse", "jsd", "topk_forward"):
         raise ValueError(
-            f"Unknown kl_mode {kl_mode!r}. Expected 'forward', 'skew', 'reverse', or 'jsd'."
+            f"Unknown kl_mode {kl_mode!r}. Expected 'forward', 'skew', 'reverse', 'jsd', or 'topk_forward'."
+        )
+    if kl_mode == "topk_forward" and float(z_loss_weight) != 0.0:
+        raise ValueError(
+            f"kl_mode='topk_forward' strictly requires z_loss_weight == 0.0 (got {z_loss_weight})"
         )
     if not (0.0 <= skew_alpha < 1.0):
         raise ValueError(f"skew_alpha must be in [0, 1), got {skew_alpha}")
@@ -1743,9 +2005,20 @@ def chunked_topk_kd_loss(
                 q,
                 c_det,
                 z_w,
+                bool(uniform_tail_bwd),
             )
             total = alpha * kl_mean + (1.0 - alpha) * ce_mean + z_mean
             return total, kl_mean, ce_mean
+
+    if use_quad and bool(uniform_tail_bwd) and not t_logits.requires_grad:
+        kl_mean, ce_mean, z_mean = _UniformTailChunkedKDFunction.apply(
+            x, weight, idx, t_logits, t, km, t_logz,
+            float(temperature), float(alpha), int(chunk_size), int(ignore_index),
+            bool(tail_bucket), str(kl_mode), float(skew_alpha),
+            bias, q, c_det, z_w,
+        )
+        total = alpha * kl_mean + (1.0 - alpha) * ce_mean + z_mean
+        return total, kl_mean, ce_mean
 
     if use_quad:
         # Checkpointed chunked fallback with quad logits; materialize w2
@@ -1827,6 +2100,7 @@ def chunked_topk_kd_loss(
             None,
             None,
             z_w,
+            bool(uniform_tail_bwd),
         )
         total = alpha * kl_mean + (1.0 - alpha) * ce_mean + z_mean
         return total, kl_mean, ce_mean
@@ -1851,6 +2125,17 @@ def chunked_topk_kd_loss(
                 None,
                 None,
                 z_w,
+                bool(uniform_tail_bwd),
+            )
+            total = alpha * kl_mean + (1.0 - alpha) * ce_mean + z_mean
+            return total, kl_mean, ce_mean
+
+        if bool(uniform_tail_bwd):
+            kl_mean, ce_mean, z_mean = _UniformTailChunkedKDFunction.apply(
+                x, weight, idx, t_logits, t, km, t_logz,
+                float(temperature), float(alpha), int(chunk_size), int(ignore_index),
+                bool(tail_bucket), str(kl_mode), float(skew_alpha),
+                bias, None, None, z_w,
             )
             total = alpha * kl_mean + (1.0 - alpha) * ce_mean + z_mean
             return total, kl_mean, ce_mean
@@ -1986,9 +2271,13 @@ def chunked_topk_kd_loss_multi(
         raise ValueError(f"temperature must be > 0, got {temperature}")
     if not (0.0 <= alpha <= 1.0):
         raise ValueError(f"alpha must be in [0, 1], got {alpha}")
-    if kl_mode not in ("forward", "skew", "reverse", "jsd"):
+    if kl_mode not in ("forward", "skew", "reverse", "jsd", "topk_forward"):
         raise ValueError(
-            f"Unknown kl_mode {kl_mode!r}. Expected 'forward', 'skew', 'reverse', or 'jsd'."
+            f"Unknown kl_mode {kl_mode!r}. Expected 'forward', 'skew', 'reverse', 'jsd', or 'topk_forward'."
+        )
+    if kl_mode == "topk_forward" and float(z_loss_weight) != 0.0:
+        raise ValueError(
+            f"kl_mode='topk_forward' strictly requires z_loss_weight == 0.0 (got {z_loss_weight})"
         )
     if not (0.0 <= skew_alpha < 1.0):
         raise ValueError(f"skew_alpha must be in [0, 1), got {skew_alpha}")

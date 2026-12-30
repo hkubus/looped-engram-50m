@@ -54,6 +54,9 @@ from logit_shards import (
 DEFAULT_NVFP4_MODEL = "nvidia/Qwen4-35B-A3B-NVFP4"
 DEFAULT_FP8_MODEL = "Qwen/Qwen4-35B-A3B-FP8"
 DEFAULT_TOKENIZER_WORKAROUND = "Qwen/Qwen3.6-35B-A3B-FP8"
+LM_HEAD_CHUNK_MIN = 256
+LM_HEAD_CHUNK_MAX = 4096
+LM_HEAD_CHUNK_CHOICES = (256, 512, 1024, 2048, 4096)
 
 
 def is_nvfp4_model(model: str, quantization: str = "") -> bool:
@@ -111,9 +114,10 @@ def auto_lm_head_chunk_size(
     else:
         target_bytes = 1 * (1024 ** 3)
     raw_chunk = max(256, target_bytes // (v * elem_bytes))
-    # Round down to a multiple of 256 (capped to [512, 8192]) for clean Tensor Core tiling.
+    # Round down to a multiple of 256, capped cleanly to [256, 4096] for Tensor Core tiling
+    # and 2-stream slab double-buffering (2 slabs <= 4 GiB total @ 248k bf16).
     aligned = (raw_chunk // 256) * 256
-    return int(max(512, min(8192, aligned)))
+    return int(max(LM_HEAD_CHUNK_MIN, min(LM_HEAD_CHUNK_MAX, aligned)))
 
 
 def configure_blackwell_nvfp4_env(
@@ -298,6 +302,308 @@ if _HAS_TRITON_LSE:
             acc += _tl.sum(_tl.where(mask, _tl.exp(val), 0.0), axis=0)
         _tl.store(OUT_ptr + row, m + _tl.log(acc))
 
+    @_triton.jit
+    def _triton_fused_topk_lse_kernel(
+        LOGITS_ptr,
+        OUT_VALS_ptr,
+        OUT_IDXS_ptr,
+        OUT_LSE1_ptr,
+        OUT_LSET_ptr,
+        N,
+        V,
+        stride_n,
+        stride_v,
+        stride_on,
+        stride_ok,
+        inv_t,
+        K_EFF: _tl.constexpr,
+        K_PAD: _tl.constexpr,
+        BLOCK_V: _tl.constexpr,
+        COMPUTE_LOGZ_T: _tl.constexpr,
+    ):
+        """[K5] Single-pass fused top-K + online fp32 LSE (T=1 and optional T!=1).
+
+        Reads `[N, V]` logits ONCE per row, maintains online base-e `(m_1, s_1)`
+        (and optional `(m_t, s_t)` at `inv_t`), threshold-prunes V tiles whose
+        maximum falls below the current K-th value, and breaks ties deterministically
+        in favor of the smallest token index.
+        """
+        row = _tl.program_id(0).to(_tl.int64)
+        if row >= N:
+            return
+        base = LOGITS_ptr + row * stride_n
+        k_offs = _tl.arange(0, K_PAD)
+        k_mask = k_offs < K_EFF
+
+        m_1 = _tl.full([], -float("inf"), dtype=_tl.float32)
+        s_1 = _tl.zeros([], dtype=_tl.float32)
+        m_t = _tl.full([], -float("inf"), dtype=_tl.float32)
+        s_t = _tl.zeros([], dtype=_tl.float32)
+
+        vals_k = _tl.full([K_PAD], -float("inf"), dtype=_tl.float32)
+        idxs_k = _tl.full([K_PAD], V, dtype=_tl.int32)
+        cur_min_val = _tl.full([], -float("inf"), dtype=_tl.float32)
+        cur_min_idx = _tl.full([], V, dtype=_tl.int32)
+        cur_min_slot = _tl.zeros([], dtype=_tl.int32)
+
+        for v0 in range(0, V, BLOCK_V):
+            offs = v0 + _tl.arange(0, BLOCK_V)
+            mask = offs < V
+            x = _tl.load(base + offs * stride_v, mask=mask, other=-float("inf")).to(_tl.float32)
+
+            # Online fp32 LSE (T=1)
+            m_blk = _tl.max(x, axis=0)
+            m_new = _tl.maximum(m_1, m_blk)
+            alpha_1 = _tl.where(m_new == -float("inf"), 0.0, _tl.exp(m_1 - m_new))
+            s_1 = s_1 * alpha_1 + _tl.sum(
+                _tl.where(mask & (m_new > -float("inf")), _tl.exp(x - m_new), 0.0), axis=0
+            )
+            m_1 = m_new
+
+            if COMPUTE_LOGZ_T:
+                xt = x * inv_t
+                mt_blk = _tl.max(xt, axis=0)
+                mt_new = _tl.maximum(m_t, mt_blk)
+                alpha_t = _tl.where(mt_new == -float("inf"), 0.0, _tl.exp(m_t - mt_new))
+                s_t = s_t * alpha_t + _tl.sum(
+                    _tl.where(mask & (mt_new > -float("inf")), _tl.exp(xt - mt_new), 0.0), axis=0
+                )
+                m_t = mt_new
+
+            # Threshold-pruned top-K merge with deterministic smallest-index tie-breaking.
+            if m_blk >= cur_min_val:
+                avail = mask
+                for _peel in range(K_EFF):
+                    cand_val = _tl.max(_tl.where(avail, x, -float("inf")), axis=0)
+                    is_max = avail & (x == cand_val)
+                    cand_idx = _tl.min(_tl.where(is_max, offs, V), axis=0)
+                    better = (cand_idx < V) & (
+                        (cand_val > cur_min_val)
+                        | ((cand_val == cur_min_val) & (cand_idx < cur_min_idx))
+                    )
+                    vals_k = _tl.where(better & (k_offs == cur_min_slot), cand_val, vals_k)
+                    idxs_k = _tl.where(better & (k_offs == cur_min_slot), cand_idx, idxs_k)
+                    avail = avail & (_tl.where(better, offs != cand_idx, True))
+                    # Recompute weakest slot (lowest val, then largest idx for deterministic ties).
+                    v_active = _tl.where(k_mask, vals_k, float("inf"))
+                    cur_min_val = _tl.min(v_active, axis=0)
+                    is_min = k_mask & (vals_k == cur_min_val)
+                    cur_min_idx = _tl.max(_tl.where(is_min, idxs_k, -1), axis=0)
+                    cur_min_slot = _tl.max(_tl.where(is_min & (idxs_k == cur_min_idx), k_offs, -1), axis=0)
+
+        lse_1 = _tl.where(m_1 == -float("inf"), -float("inf"), m_1 + _tl.log(_tl.maximum(s_1, 1e-30)))
+        _tl.store(OUT_LSE1_ptr + row, lse_1)
+        if COMPUTE_LOGZ_T:
+            lse_t = _tl.where(m_t == -float("inf"), -float("inf"), m_t + _tl.log(_tl.maximum(s_t, 1e-30)))
+            _tl.store(OUT_LSET_ptr + row, lse_t)
+
+        # Sort K_EFF winners descending by (val, -idx) and store.
+        rem_mask = k_mask
+        out_v_base = OUT_VALS_ptr + row * stride_on
+        out_i_base = OUT_IDXS_ptr + row * stride_on
+        for out_k in range(K_EFF):
+            best_v = _tl.max(_tl.where(rem_mask, vals_k, -float("inf")), axis=0)
+            is_best = rem_mask & (vals_k == best_v)
+            best_i = _tl.min(_tl.where(is_best, idxs_k, V), axis=0)
+            best_slot = _tl.min(_tl.where(is_best & (idxs_k == best_i), k_offs, K_PAD), axis=0)
+            _tl.store(out_v_base + out_k * stride_ok, best_v)
+            _tl.store(out_i_base + out_k * stride_ok, best_i)
+            rem_mask = rem_mask & (k_offs != best_slot)
+
+
+def fused_topk_lse_1pass_ref(
+    logits: torch.Tensor,
+    k: int,
+    *,
+    block_v: int = 256,
+    inv_temperature: Optional[float] = None,
+    targets: Optional[torch.Tensor] = None,
+    force_include_gold: bool = False,
+    drop_last_tile_update: bool = False,
+    gold_before_lse_mutant: bool = False,
+    skip_tie_break_mutant: bool = False,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, Optional[torch.Tensor]]:
+    """[K5] Deterministic 1-pass tiled CPU/PyTorch reference for fused top-K + online LSE.
+
+    Mirrors `_triton_fused_topk_lse_kernel` tile-for-tile with threshold pruning,
+    smallest-index tie-breaking, exact fp32 online LSE at T=1 and optional T!=1,
+    and post-LSE branchless gold force-include.
+
+    Mutant knobs (`drop_last_tile_update`, `gold_before_lse_mutant`, `skip_tie_break_mutant`)
+    default to False and are used for adversarial mutant tests.
+    Returns `(topk_ids [N, K] int32, topk_lp [N, K] fp16, lse_1 [N, 1] fp32, lse_t [N, 1] fp32 or None)`.
+    """
+    N, V = logits.shape
+    k_eff = min(int(k), V)
+    device = logits.device
+    compute_t = inv_temperature is not None and abs(float(inv_temperature) - 1.0) > 1e-6
+    inv_t = float(inv_temperature) if inv_temperature is not None else 1.0
+
+    m_1 = torch.full((N,), float("-inf"), dtype=torch.float32, device=device)
+    s_1 = torch.zeros((N,), dtype=torch.float32, device=device)
+    m_t = torch.full((N,), float("-inf"), dtype=torch.float32, device=device) if compute_t else None
+    s_t = torch.zeros((N,), dtype=torch.float32, device=device) if compute_t else None
+
+    cand_vals = torch.full((N, k_eff), float("-inf"), dtype=torch.float32, device=device)
+    cand_idxs = torch.full((N, k_eff), V, dtype=torch.int64, device=device)
+
+    n_tiles = (V + block_v - 1) // block_v
+    for t_idx, v0 in enumerate(range(0, V, block_v)):
+        v1 = min(v0 + block_v, V)
+        x = logits[:, v0:v1].float()
+        m_blk = x.max(dim=-1).values
+        m_new = torch.maximum(m_1, m_blk)
+        alpha_1 = torch.where(m_new == float("-inf"), torch.zeros_like(m_new), torch.exp(m_1 - m_new))
+        exp_1 = torch.where(m_new.unsqueeze(-1) > float("-inf"), torch.exp(x - m_new.unsqueeze(-1)), torch.zeros_like(x))
+        s_1 = s_1 * alpha_1 + exp_1.sum(dim=-1)
+        m_1 = m_new
+
+        if compute_t and m_t is not None and s_t is not None:
+            xt = x * inv_t
+            mt_blk = xt.max(dim=-1).values
+            mt_new = torch.maximum(m_t, mt_blk)
+            alpha_t = torch.where(mt_new == float("-inf"), torch.zeros_like(mt_new), torch.exp(m_t - mt_new))
+            exp_t = torch.where(mt_new.unsqueeze(-1) > float("-inf"), torch.exp(xt - mt_new.unsqueeze(-1)), torch.zeros_like(xt))
+            s_t = s_t * alpha_t + exp_t.sum(dim=-1)
+            m_t = mt_new
+
+        if drop_last_tile_update and t_idx == n_tiles - 1:
+            continue
+
+        if k_eff > 0:
+            # Merge current tile's top-k with running top-k using deterministic tie-breaking.
+            k_blk = min(k_eff, v1 - v0)
+            tile_idxs = torch.arange(v0, v1, device=device, dtype=torch.int64).unsqueeze(0).expand(N, -1)
+            all_vals = torch.cat([cand_vals, x], dim=-1)
+            all_idxs = torch.cat([cand_idxs, tile_idxs], dim=-1)
+            if skip_tie_break_mutant:
+                # Mutant: reverse index tie-break (prefers largest idx on ties).
+                order = torch.argsort(all_idxs, dim=-1, descending=True, stable=True)
+                all_vals = all_vals.gather(-1, order)
+                all_idxs = all_idxs.gather(-1, order)
+                top_v, top_pos = torch.topk(all_vals, k=k_eff, dim=-1, sorted=True)
+                cand_vals = top_v
+                cand_idxs = all_idxs.gather(-1, top_pos)
+            else:
+                # Stable sort by index ascending first, then by value descending so smallest idx wins ties.
+                idx_ord = torch.argsort(all_idxs, dim=-1, descending=False, stable=True)
+                all_vals = all_vals.gather(-1, idx_ord)
+                all_idxs = all_idxs.gather(-1, idx_ord)
+                val_ord = torch.argsort(all_vals, dim=-1, descending=True, stable=True)
+                cand_vals = all_vals.gather(-1, val_ord)[:, :k_eff]
+                cand_idxs = all_idxs.gather(-1, val_ord)[:, :k_eff]
+
+    lse_1 = torch.where(m_1 == float("-inf"), torch.full_like(m_1, float("-inf")), m_1 + torch.log(s_1.clamp(min=1e-30))).unsqueeze(-1)
+    lse_t = (
+        torch.where(m_t == float("-inf"), torch.full_like(m_t, float("-inf")), m_t + torch.log(s_t.clamp(min=1e-30))).unsqueeze(-1)
+        if (compute_t and m_t is not None and s_t is not None)
+        else None
+    )
+
+    if gold_before_lse_mutant and force_include_gold and targets is not None and k_eff > 0:
+        # Mutant: overwrites slot 0 (corrupting row_max / LSE) instead of slot K-1 after LSE.
+        tgt_l = targets.to(device=device, dtype=torch.long)
+        safe_tgt = tgt_l.clamp(0, V - 1)
+        gold_val = logits.gather(-1, safe_tgt.unsqueeze(-1)).float().squeeze(-1)
+        cand_vals[:, 0] = gold_val
+        cand_idxs[:, 0] = safe_tgt
+        lse_1 = gold_val.unsqueeze(-1) + torch.log(s_1.clamp(min=1e-30)).unsqueeze(-1)
+
+    lp = (cand_vals - lse_1).to(torch.float16)
+    idx_i32 = cand_idxs.to(torch.int32)
+
+    if (not gold_before_lse_mutant) and force_include_gold and targets is not None and k_eff > 0:
+        tgt_l = targets.to(device=device, dtype=torch.long)
+        valid_tgt = (tgt_l >= 0) & (tgt_l < V)
+        safe_tgt = tgt_l.clamp(0, V - 1)
+        safe_tgt_i32 = safe_tgt.to(torch.int32)
+        in_topk = (idx_i32 == safe_tgt_i32.unsqueeze(-1)).any(dim=-1)
+        need_insert = valid_tgt & (~in_topk)
+        gold_logit = logits.gather(-1, safe_tgt.unsqueeze(-1)).float()
+        gold_lp = (gold_logit - lse_1).to(torch.float16).squeeze(-1)
+        idx_i32[:, -1] = torch.where(need_insert, safe_tgt_i32, idx_i32[:, -1])
+        lp[:, -1] = torch.where(need_insert, gold_lp, lp[:, -1])
+
+    return idx_i32, lp, lse_1, lse_t
+
+
+def _fused_topk_and_lse(
+    logits_c: torch.Tensor,
+    k_eff: int,
+    *,
+    return_logz: bool = False,
+    logz_temperature: float = 1.0,
+    compile_lse_kernel: bool = False,
+    use_fused_triton: bool = True,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, Optional[torch.Tensor]]:
+    """Run fused 1-pass Triton top-K + LSE on CUDA (when eligible), else exact PyTorch fallback.
+
+    Returns `(vals_f32 [N, K], idx_i32 [N, K], lse_1 [N, 1], lse_t [N, 1] or None)`.
+    """
+    N, V = logits_c.shape
+    T_lz = float(logz_temperature)
+    need_lse_t = bool(return_logz) and (abs(T_lz - 1.0) >= 1e-6)
+    inv_t = (1.0 / T_lz) if need_lse_t else 1.0
+
+    if (
+        use_fused_triton
+        and _HAS_TRITON_LSE
+        and logits_c.is_cuda
+        and logits_c.ndim == 2
+        and N > 0
+        and 0 < k_eff <= 64
+    ):
+        k_pad = 1
+        while k_pad < k_eff:
+            k_pad <<= 1
+        vals_out = torch.empty((N, k_eff), dtype=torch.float32, device=logits_c.device)
+        idxs_out = torch.empty((N, k_eff), dtype=torch.int32, device=logits_c.device)
+        lse1_out = torch.empty((N, 1), dtype=torch.float32, device=logits_c.device)
+        lset_out = (
+            torch.empty((N, 1), dtype=torch.float32, device=logits_c.device)
+            if need_lse_t
+            else torch.empty((1,), dtype=torch.float32, device=logits_c.device)
+        )
+        _triton_fused_topk_lse_kernel[(N,)](
+            logits_c,
+            vals_out,
+            idxs_out,
+            lse1_out,
+            lset_out,
+            N,
+            V,
+            logits_c.stride(0),
+            logits_c.stride(1),
+            vals_out.stride(0),
+            vals_out.stride(1),
+            inv_t,
+            K_EFF=k_eff,
+            K_PAD=k_pad,
+            BLOCK_V=2048,
+            COMPUTE_LOGZ_T=need_lse_t,
+            num_warps=8,
+        )
+        return vals_out, idxs_out, lse1_out, (lset_out if need_lse_t else None)
+
+    vals_c, idx_c = torch.topk(logits_c, k=k_eff, dim=-1, sorted=True)
+    row_max_c = vals_c[:, :1] if k_eff > 0 else None
+    lse_c = _fused_lse_fp32(
+        logits_c,
+        row_max=row_max_c,
+        compile_kernel=compile_lse_kernel,
+    )
+    lse_t_c = (
+        _fused_lse_fp32(
+            logits_c,
+            row_max=row_max_c,
+            inv_temperature=inv_t,
+            compile_kernel=compile_lse_kernel,
+        )
+        if need_lse_t
+        else None
+    )
+    return vals_c.float(), idx_c.to(torch.int32), lse_c, lse_t_c
+
 
 def _sum_exp_shifted_eager(logits_slice: torch.Tensor, row_max: torch.Tensor, inv_t: float) -> torch.Tensor:
     if inv_t == 1.0:
@@ -398,6 +704,8 @@ def chunked_lm_head_topk(
     return_logz: bool = False,
     logz_temperature: float = 1.0,
     compile_lse_kernel: bool = False,
+    double_buffer_slabs: bool = True,
+    use_fused_topk_lse: bool = True,
 ) -> tuple[torch.Tensor, torch.Tensor] | tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """Run chunked `lm_head` + fused native-dtype `torch.topk` + exact fp32 `logsumexp`.
 
@@ -483,67 +791,111 @@ def chunked_lm_head_topk(
     topk_lp: Optional[torch.Tensor] = None
     topk_lz: Optional[torch.Tensor] = None
 
-    with torch.inference_mode():
-        for start in range(0, N, cs):
-            end = min(start + cs, N)
-            h_c = flat_h[start:end]
-            logits_c = lm_head_fn(h_c)
-            V = logits_c.shape[-1]
-            k_eff = min(top_k, V)
-            # Run topk directly on native bf16/fp16/fp32 logits (avoids full [chunk, V] fp32 copy).
-            vals_c, idx_c = torch.topk(logits_c, k=k_eff, dim=-1, sorted=True)
-            row_max_c = vals_c[:, :1] if k_eff > 0 else None
-            lse_c = _fused_lse_fp32(
-                logits_c,
-                row_max=row_max_c,
-                compile_kernel=compile_lse_kernel,
-            )
-            lp_c = (vals_c.float() - lse_c).to(torch.float16)
-            idx_i32 = idx_c.to(torch.int32)
+    def _run_epilogue(
+        logits_c: torch.Tensor,
+        start: int,
+        end: int,
+    ) -> tuple[torch.Tensor, torch.Tensor, Optional[torch.Tensor]]:
+        V = logits_c.shape[-1]
+        k_eff = min(top_k, V)
+        vals_f, idx_i32, lse_c, lse_t_c = _fused_topk_and_lse(
+            logits_c,
+            k_eff,
+            return_logz=return_logz,
+            logz_temperature=logz_temperature,
+            compile_lse_kernel=compile_lse_kernel,
+            use_fused_triton=use_fused_topk_lse,
+        )
+        lp_c = (vals_f - lse_c).to(torch.float16)
 
-            if force_include_gold and flat_tgt is not None and k_eff > 0:
-                tgt_c = flat_tgt[start:end]
-                valid_tgt = (tgt_c >= 0) & (tgt_c < V)
-                safe_tgt = tgt_c.clamp(0, V - 1)
-                safe_tgt_i32 = safe_tgt.to(torch.int32)
-                in_topk = (idx_i32 == safe_tgt_i32.unsqueeze(-1)).any(dim=-1)
-                need_insert = valid_tgt & (~in_topk)
-                gold_logit = logits_c.gather(-1, safe_tgt.unsqueeze(-1)).float()
-                gold_lp = (gold_logit - lse_c).to(torch.float16).squeeze(-1)
-                # Replace rank-K (last) slot branchlessly on GPU (+0 bytes, 0 D2H syncs).
-                idx_i32[:, -1] = torch.where(need_insert, safe_tgt_i32, idx_i32[:, -1])
-                lp_c[:, -1] = torch.where(need_insert, gold_lp, lp_c[:, -1])
+        if force_include_gold and flat_tgt is not None and k_eff > 0:
+            tgt_c = flat_tgt[start:end]
+            valid_tgt = (tgt_c >= 0) & (tgt_c < V)
+            safe_tgt = tgt_c.clamp(0, V - 1)
+            safe_tgt_i32 = safe_tgt.to(torch.int32)
+            in_topk = (idx_i32 == safe_tgt_i32.unsqueeze(-1)).any(dim=-1)
+            need_insert = valid_tgt & (~in_topk)
+            gold_logit = logits_c.gather(-1, safe_tgt.unsqueeze(-1)).float()
+            gold_lp = (gold_logit - lse_c).to(torch.float16).squeeze(-1)
+            # Replace rank-K (last) slot branchlessly on GPU (+0 bytes, 0 D2H syncs).
+            idx_i32[:, -1] = torch.where(need_insert, safe_tgt_i32, idx_i32[:, -1])
+            lp_c[:, -1] = torch.where(need_insert, gold_lp, lp_c[:, -1])
 
-            if return_logz:
-                T_lz = float(logz_temperature)
-                if abs(T_lz - 1.0) < 1e-6:
-                    lz_c = torch.zeros_like(lse_c.squeeze(-1), dtype=torch.float16)
-                else:
-                    lse_t_c = _fused_lse_fp32(
-                        logits_c,
-                        row_max=row_max_c,
-                        inv_temperature=1.0 / T_lz,
-                        compile_kernel=compile_lse_kernel,
-                    )
-                    # Store logZ_T relative to the stored T=1 log-probs (lp_k = z_k - lse_1):
-                    # logsumexp((z - lse_1) / T) = logsumexp(z / T) - lse_1 / T,
-                    # so `lp_k / T - lz_c == z_k / T - lse_T == log p_T(k)` is exact at every T.
-                    lz_c = (lse_t_c - lse_c / T_lz).squeeze(-1).to(torch.float16)
+        if return_logz:
+            T_lz = float(logz_temperature)
+            if abs(T_lz - 1.0) < 1e-6 or lse_t_c is None:
+                lz_c: Optional[torch.Tensor] = torch.zeros_like(lse_c.squeeze(-1), dtype=torch.float16)
             else:
-                lz_c = None
+                # Store logZ_T relative to the stored T=1 log-probs (lp_k = z_k - lse_1):
+                # logsumexp((z - lse_1) / T) = logsumexp(z / T) - lse_1 / T,
+                # so `lp_k / T - lz_c == z_k / T - lse_T == log p_T(k)` is exact at every T.
+                lz_c = (lse_t_c - lse_c / T_lz).squeeze(-1).to(torch.float16)
+        else:
+            lz_c = None
+        return idx_i32, lp_c, lz_c
 
-            del logits_c
+    use_2stream = bool(double_buffer_slabs) and (device.type == "cuda") and (N > cs)
+    with torch.inference_mode():
+        if use_2stream:
+            # [K5] 2-stream slab double-buffering: overlap lm_head GEMM (chunk i+1 on
+            # gemm_stream) with fused top-K+LSE epilogue (chunk i on epilogue_stream).
+            gemm_stream = torch.cuda.current_stream(device)
+            epilogue_stream = torch.cuda.Stream(device=device)
+            slabs: list[Optional[torch.Tensor]] = [None, None]
+            done_events: list[Optional[Any]] = [None, None]
+            for c_idx, start in enumerate(range(0, N, cs)):
+                end = min(start + cs, N)
+                slot = c_idx & 1
+                if done_events[slot] is not None:
+                    gemm_stream.wait_event(done_events[slot])
+                    slabs[slot] = None
+                h_c = flat_h[start:end]
+                logits_c = lm_head_fn(h_c)
+                slabs[slot] = logits_c
+                ready_ev = torch.cuda.Event()
+                ready_ev.record(gemm_stream)
+                if topk_ids is None:
+                    k_eff0 = min(top_k, logits_c.shape[-1])
+                    topk_ids = torch.empty((N, k_eff0), dtype=torch.int32, device=device)
+                    topk_lp = torch.empty((N, k_eff0), dtype=torch.float16, device=device)
+                    if return_logz:
+                        topk_lz = torch.empty((N,), dtype=torch.float16, device=device)
+                with torch.cuda.stream(epilogue_stream):
+                    epilogue_stream.wait_event(ready_ev)
+                    logits_c.record_stream(epilogue_stream)
+                    idx_i32, lp_c, lz_c = _run_epilogue(logits_c, start, end)
+                    assert topk_ids is not None and topk_lp is not None
+                    topk_ids[start:end] = idx_i32
+                    topk_lp[start:end] = lp_c
+                    if return_logz and topk_lz is not None and lz_c is not None:
+                        topk_lz[start:end] = lz_c
+                    done_ev = torch.cuda.Event()
+                    done_ev.record(epilogue_stream)
+                    done_events[slot] = done_ev
+            for ev in done_events:
+                if ev is not None:
+                    gemm_stream.wait_event(ev)
+            slabs[0] = None
+            slabs[1] = None
+        else:
+            for start in range(0, N, cs):
+                end = min(start + cs, N)
+                h_c = flat_h[start:end]
+                logits_c = lm_head_fn(h_c)
+                idx_i32, lp_c, lz_c = _run_epilogue(logits_c, start, end)
+                k_eff = idx_i32.shape[-1]
+                del logits_c
 
-            if topk_ids is None:
-                topk_ids = torch.empty((N, k_eff), dtype=torch.int32, device=device)
-                topk_lp = torch.empty((N, k_eff), dtype=torch.float16, device=device)
-                if return_logz:
-                    topk_lz = torch.empty((N,), dtype=torch.float16, device=device)
-            assert topk_lp is not None
-            topk_ids[start:end] = idx_i32
-            topk_lp[start:end] = lp_c
-            if return_logz and topk_lz is not None and lz_c is not None:
-                topk_lz[start:end] = lz_c
+                if topk_ids is None:
+                    topk_ids = torch.empty((N, k_eff), dtype=torch.int32, device=device)
+                    topk_lp = torch.empty((N, k_eff), dtype=torch.float16, device=device)
+                    if return_logz:
+                        topk_lz = torch.empty((N,), dtype=torch.float16, device=device)
+                assert topk_lp is not None
+                topk_ids[start:end] = idx_i32
+                topk_lp[start:end] = lp_c
+                if return_logz and topk_lz is not None and lz_c is not None:
+                    topk_lz[start:end] = lz_c
 
     assert topk_ids is not None and topk_lp is not None
     if is_3d:
@@ -814,6 +1166,7 @@ class _ActiveBatchCapture:
     store_logz: bool = False
     logz_temperature: float = 1.0
     compile_lse_kernel: bool = False
+    double_buffer_slabs: bool = True
     # GPU-resident buffers populated lazily on first forward call (0 D2H syncs during forward).
     batch_ids_gpu: Optional[torch.Tensor] = None
     batch_sigs_gpu: Optional[torch.Tensor] = None
@@ -836,46 +1189,36 @@ def _match_candidates_gpu(
     batch_ids_gpu: torch.Tensor,
     captured_mask_gpu: torch.Tensor,
 ) -> tuple[Optional[torch.Tensor], Optional[torch.Tensor]]:
-    """Resolve one-to-one (candidate -> batch_row) matches on GPU.
+    """Resolve exact one-to-one (candidate -> batch_row) matches on GPU with ZERO `.item()` syncs.
 
-    Fast path handles unique sequences (99.99% of pretrain batches) in a single vectorized
-    pass with 1 sync instead of 2*M per-sequence `torch.nonzero` syncs. Falls back to exact
-    sequential 1-to-1 matching only when duplicate sequences collide in the same batch.
+    Vectorized rank-matching handles BOTH unique sequences and duplicate sequences in the
+    same batch in O(M*B) GPU ops without any host-device `.item()` synchronization:
+      - `cand_rank[m]` counts earlier candidates with the same full sequence as `cand_ids[m]`.
+      - `avail_rank[m, b]` counts available matching batch slots before `b` for candidate `m`.
+      - Candidate `m` pairs 1-to-1 with the unique slot `b` where `avail_rank[m, b] == cand_rank[m]`.
     """
-    row_counts = avail_eq.sum(dim=1)
-    col_counts = avail_eq.sum(dim=0)
-    is_unique = bool(((row_counts <= 1).all() & (col_counts <= 1).all()).item())
-    if is_unique:
-        has_sig = row_counts == 1
-        best_b = avail_eq.to(torch.int8).argmax(dim=1)
-        exact = has_sig & (batch_ids_gpu[best_b] == cand_ids).all(dim=-1)
-        matched_m = torch.nonzero(exact, as_tuple=False).squeeze(-1)
-        if matched_m.numel() == 0:
-            return None, None
-        return valid_starts[matched_m], best_b[matched_m]
-
-    # Rare fallback: duplicate sequences in the same batch require 1-to-1 assignment.
     M = cand_ids.shape[0]
-    matched_m_list: list[torch.Tensor] = []
-    matched_b_list: list[torch.Tensor] = []
-    used_b = captured_mask_gpu.clone()
-    for m in range(M):
-        row_mask = avail_eq[m] & (~used_b)
-        cand_b_idx = torch.nonzero(row_mask, as_tuple=False).squeeze(-1)
-        if cand_b_idx.numel() == 0:
-            continue
-        exact_row = (batch_ids_gpu[cand_b_idx] == cand_ids[m].unsqueeze(0)).all(dim=-1)
-        exact_pos = torch.nonzero(exact_row, as_tuple=False).squeeze(-1)
-        if exact_pos.numel() == 0:
-            continue
-        chosen_b = cand_b_idx[exact_pos[0]]
-        used_b[chosen_b] = True
-        matched_m_list.append(valid_starts[m])
-        matched_b_list.append(chosen_b)
-
-    if not matched_m_list:
+    B = batch_ids_gpu.shape[0]
+    if M == 0 or B == 0:
         return None, None
-    return torch.stack(matched_m_list, dim=0), torch.stack(matched_b_list, dim=0)
+
+    # Exact candidate-to-batch equality masked by signature pre-filter & uncaptured slots.
+    # For signature-filtered pairs (typically M,B <= 64), computing exact_eq directly on
+    # matching rows keeps collisions impossible without any `.item()` branch.
+    cand_eq = (cand_ids.unsqueeze(1) == cand_ids.unsqueeze(0)).all(dim=-1)  # [M, M]
+    cand_rank = torch.tril(cand_eq).to(torch.int32).sum(dim=1) - 1  # [M]
+
+    # Mask avail_eq by exact token equality (prevents any theoretical 4-int64 signature collision).
+    exact_avail = avail_eq & (cand_ids.unsqueeze(1) == batch_ids_gpu.unsqueeze(0)).all(dim=-1)  # [M, B]
+    avail_rank = exact_avail.to(torch.int32).cumsum(dim=1) - 1  # [M, B]
+    pair_match = exact_avail & (avail_rank == cand_rank.unsqueeze(1))  # [M, B], <=1 True per row & col
+
+    has_match = pair_match.any(dim=1)
+    best_b = pair_match.to(torch.int8).argmax(dim=1)
+    matched_m = torch.nonzero(has_match, as_tuple=False).squeeze(-1)
+    if matched_m.numel() == 0:
+        return None, None
+    return valid_starts[matched_m], best_b[matched_m]
 
 
 class _VLLMHookCollector:
@@ -924,6 +1267,7 @@ class _VLLMHookCollector:
         store_logz: bool = False,
         logz_temperature: float = 1.0,
         compile_lse_kernel: bool = False,
+        double_buffer_slabs: bool = True,
     ) -> _ActiveBatchCapture:
         arr = np.ascontiguousarray(input_ids, dtype=np.int32)
         tgt_arr = np.ascontiguousarray(target_ids, dtype=np.int32) if target_ids is not None else None
@@ -940,6 +1284,7 @@ class _VLLMHookCollector:
             store_logz=bool(store_logz),
             logz_temperature=float(logz_temperature),
             compile_lse_kernel=bool(compile_lse_kernel),
+            double_buffer_slabs=bool(double_buffer_slabs),
             captured_ids=[None] * B,
             captured_lp=[None] * B,
             captured_logz=([None] * B) if store_logz else None,
@@ -1051,16 +1396,14 @@ class _VLLMHookCollector:
         pos_slice = pos_1d[:n_tok]
         ids_slice = ids_1d[:n_tok].to(dtype=torch.int32)
 
-        # Fast-path for contiguous full-batch prefill (enable_chunked_prefill=False):
-        # avoids two torch.nonzero / boolean-mask CPU-GPU syncs when n_tok == B * T.
+        # Zero-sync fast-path for contiguous full-batch prefill (enable_chunked_prefill=False):
+        # avoids both `.item()` and full-length `torch.nonzero` syncs when n_tok == B * T.
         B = cap.input_ids.shape[0]
-        valid_starts: Optional[torch.Tensor] = None
+        cand_valid_mask: Optional[torch.Tensor] = None
         if n_tok == B * T:
-            cand_starts = torch.arange(0, n_tok, T, device=device, dtype=torch.long)
-            if bool(((pos_slice[cand_starts] == 0) & (pos_slice[cand_starts + (T - 1)] == (T - 1))).all().item()):
-                valid_starts = cand_starts
-
-        if valid_starts is None:
+            valid_starts = torch.arange(0, n_tok, T, device=device, dtype=torch.long)
+            cand_valid_mask = (pos_slice[valid_starts] == 0) & (pos_slice[valid_starts + (T - 1)] == (T - 1))
+        else:
             # General GPU-side prefill span discovery.
             starts = torch.nonzero(pos_slice == 0, as_tuple=False).squeeze(-1)
             if starts.numel() == 0:
@@ -1083,9 +1426,11 @@ class _VLLMHookCollector:
         cand_ids = ids_slice[valid_starts.unsqueeze(1) + t_offsets.unsqueeze(0)]  # [M, T]
         cand_sigs = _gpu_seq_signatures(cand_ids)  # [M, 4]
 
-        # Signature pre-filter [M, B] -> vectorized 1-to-1 exact match on GPU.
+        # Signature pre-filter [M, B] -> vectorized 1-to-1 exact match on GPU (zero .item() syncs).
         sig_eq = (cand_sigs.unsqueeze(1) == cap.batch_sigs_gpu.unsqueeze(0)).all(dim=-1)  # [M, B]
         avail_eq = sig_eq & (~cap.captured_mask_gpu.unsqueeze(0))
+        if cand_valid_mask is not None:
+            avail_eq = avail_eq & cand_valid_mask.unsqueeze(1)
 
         matched_starts, matched_b = _match_candidates_gpu(
             valid_starts, cand_ids, avail_eq, cap.batch_ids_gpu, cap.captured_mask_gpu
@@ -1116,6 +1461,7 @@ class _VLLMHookCollector:
             return_logz=cap.store_logz,
             logz_temperature=cap.logz_temperature,
             compile_lse_kernel=cap.compile_lse_kernel,
+            double_buffer_slabs=cap.double_buffer_slabs,
         )
         if cap.store_logz:
             ids_gpu, lp_gpu, lz_gpu = topk_res  # type: ignore[misc]
@@ -1162,6 +1508,7 @@ class VLLMInProcessHookExtractor:
         lm_head_chunk_size: int = 0,
         vocab_size: int = DEFAULT_VOCAB_SIZE,
         compile_lse_kernel: bool = False,
+        double_buffer_slabs: bool = True,
     ) -> None:
         if tensor_parallel_size != 1:
             raise ValueError(
@@ -1185,6 +1532,7 @@ class VLLMInProcessHookExtractor:
         self.model_name = model
         self.quantization = quantization
         self.compile_lse_kernel = bool(compile_lse_kernel)
+        self.double_buffer_slabs = bool(double_buffer_slabs)
 
         llm_kwargs = build_vllm_engine_kwargs(
             model,
@@ -1247,6 +1595,7 @@ class VLLMInProcessHookExtractor:
             store_logz=return_logz,
             logz_temperature=logz_temperature,
             compile_lse_kernel=self.compile_lse_kernel,
+            double_buffer_slabs=self.double_buffer_slabs,
         )
         try:
             prompts = [{"prompt_token_ids": row.tolist()} for row in arr]
@@ -1460,6 +1809,7 @@ class HFChunkedExtractor:
         device: str | torch.device = "auto",
         lm_head_chunk_size: int = 1024,
         attn_implementation: str = "sdpa",
+        double_buffer_slabs: bool = True,
     ) -> None:
         from train_kd import (
             _build_teacher_autocast_ctx,
@@ -1484,12 +1834,14 @@ class HFChunkedExtractor:
                 attn_implementation=attn_implementation,
             )
         self.lm_head_chunk_size = int(lm_head_chunk_size)
+        self.double_buffer_slabs = bool(double_buffer_slabs)
         self._resolved = _resolve_teacher_backbone_and_head(self.model)
         self._autocast_ctx = _build_teacher_autocast_ctx(
             self.model, teacher_dtype, self.device.type == "cuda"
         )
+        self._d2h = _PinnedDoubleBuffer(num_slots=2)
 
-    def extract_batch(
+    def _run_forward_gpu(
         self,
         input_ids: np.ndarray,
         *,
@@ -1499,13 +1851,22 @@ class HFChunkedExtractor:
         force_include_gold: bool = False,
         return_logz: bool = False,
         logz_temperature: float = 1.0,
-    ) -> tuple[np.ndarray, np.ndarray] | tuple[np.ndarray, np.ndarray, np.ndarray]:
-        x = torch.as_tensor(input_ids, dtype=torch.long, device=self.device)
-        tgt_t = (
-            torch.as_tensor(target_ids, dtype=torch.long, device=self.device)
-            if target_ids is not None
-            else None
-        )
+    ) -> tuple[torch.Tensor, torch.Tensor, Optional[torch.Tensor]]:
+        if self.device.type == "cuda":
+            in_h = torch.from_numpy(np.ascontiguousarray(input_ids, dtype=np.int64)).pin_memory()
+            x = in_h.to(device=self.device, non_blocking=True)
+            if target_ids is not None:
+                tgt_h = torch.from_numpy(np.ascontiguousarray(target_ids, dtype=np.int64)).pin_memory()
+                tgt_t: Optional[torch.Tensor] = tgt_h.to(device=self.device, non_blocking=True)
+            else:
+                tgt_t = None
+        else:
+            x = torch.as_tensor(input_ids, dtype=torch.long, device=self.device)
+            tgt_t = (
+                torch.as_tensor(target_ids, dtype=torch.long, device=self.device)
+                if target_ids is not None
+                else None
+            )
         with torch.inference_mode(), self._autocast_ctx():
             if self._resolved is not None:
                 backbone, lm_head = self._resolved
@@ -1527,6 +1888,7 @@ class HFChunkedExtractor:
                     force_include_gold=force_include_gold,
                     return_logz=return_logz,
                     logz_temperature=logz_temperature,
+                    double_buffer_slabs=self.double_buffer_slabs,
                 )
             else:
                 try:
@@ -1534,7 +1896,7 @@ class HFChunkedExtractor:
                 except TypeError:
                     out = self.model(input_ids=x)
                 logits = out.logits if hasattr(out, "logits") else out
-                B_sz, T_sz, V_sz = logits.shape
+                B_sz, T_sz, _V_sz = logits.shape
                 res = chunked_lm_head_topk(
                     logits,
                     lambda h: h,
@@ -1545,16 +1907,84 @@ class HFChunkedExtractor:
                     force_include_gold=force_include_gold,
                     return_logz=return_logz,
                     logz_temperature=logz_temperature,
+                    double_buffer_slabs=self.double_buffer_slabs,
                 )
-
         if return_logz:
             ids_t, lp_t, lz_t = res  # type: ignore[misc]
-            return ids_t.cpu().numpy(), lp_t.cpu().numpy(), lz_t.cpu().numpy()
+            return ids_t, lp_t, lz_t
         ids_t, lp_t = res  # type: ignore[misc]
-        return ids_t.cpu().numpy(), lp_t.cpu().numpy()
+        return ids_t, lp_t, None
+
+    def extract_batch_async(
+        self,
+        input_ids: np.ndarray,
+        *,
+        top_k: int = DEFAULT_TOP_K,
+        stride: int = 1,
+        target_ids: Optional[np.ndarray] = None,
+        force_include_gold: bool = False,
+        return_logz: bool = False,
+        logz_temperature: float = 1.0,
+    ) -> Callable[[], tuple[np.ndarray, np.ndarray] | tuple[np.ndarray, np.ndarray, np.ndarray]]:
+        """[K5] Run HF forward + chunked top-K+LSE and enqueue non-blocking D2H on a copy stream."""
+        ids_t, lp_t, lz_t = self._run_forward_gpu(
+            input_ids,
+            top_k=top_k,
+            stride=stride,
+            target_ids=target_ids,
+            force_include_gold=force_include_gold,
+            return_logz=return_logz,
+            logz_temperature=logz_temperature,
+        )
+        B = ids_t.shape[0]
+        mask_t = torch.ones((B,), dtype=torch.bool, device=ids_t.device)
+        slot_idx = self._d2h.next_slot_idx()
+        pending = self._d2h.enqueue_d2h(
+            slot_idx,
+            out_ids_gpu=ids_t,
+            out_lp_gpu=lp_t,
+            captured_mask_gpu=mask_t,
+            out_logz_gpu=lz_t if return_logz else None,
+        )
+
+        def _finalize() -> tuple[np.ndarray, np.ndarray] | tuple[np.ndarray, np.ndarray, np.ndarray]:
+            ids_np, lp_np, logz_np, _mask_np = pending.wait()
+            if return_logz:
+                assert logz_np is not None
+                return ids_np, lp_np, logz_np
+            return ids_np, lp_np
+
+        return _finalize
+
+    def extract_batch(
+        self,
+        input_ids: np.ndarray,
+        *,
+        top_k: int = DEFAULT_TOP_K,
+        stride: int = 1,
+        target_ids: Optional[np.ndarray] = None,
+        force_include_gold: bool = False,
+        return_logz: bool = False,
+        logz_temperature: float = 1.0,
+    ) -> tuple[np.ndarray, np.ndarray] | tuple[np.ndarray, np.ndarray, np.ndarray]:
+        wait_fn = self.extract_batch_async(
+            input_ids,
+            top_k=top_k,
+            stride=stride,
+            target_ids=target_ids,
+            force_include_gold=force_include_gold,
+            return_logz=return_logz,
+            logz_temperature=logz_temperature,
+        )
+        res = wait_fn()
+        if return_logz:
+            ids_np, lp_np, lz_np = res  # type: ignore[misc]
+            return np.array(ids_np, copy=True), np.array(lp_np, copy=True), np.array(lz_np, copy=True)
+        ids_np, lp_np = res  # type: ignore[misc]
+        return np.array(ids_np, copy=True), np.array(lp_np, copy=True)
 
     def close(self) -> None:
-        pass
+        self._d2h.clear()
 
 
 def _input_shard_stem(path: Path) -> str:
@@ -2694,7 +3124,18 @@ def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
     p.add_argument("--max-num-batched-tokens", type=int, default=131072)
     p.add_argument("--max-num-seqs", type=int, default=0, help="0 = auto from max_num_batched_tokens // seq_len")
     p.add_argument("--max-model-len", type=int, default=0, help="0 = seq_len + 16")
-    p.add_argument("--lm-head-chunk-size", type=int, default=2048, help="Tokens per chunked lm_head + topk call (0 = auto-tune for vocab/VRAM)")
+    p.add_argument(
+        "--lm-head-chunk-size",
+        type=int,
+        default=2048,
+        help="Tokens per chunked lm_head + topk call (recommended sweep {256..4096}, 0 = auto-tune for vocab/VRAM)",
+    )
+    p.add_argument(
+        "--double-buffer-slabs",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Overlap lm_head GEMM and fused top-K+LSE epilogue via 2-stream slab double-buffering on CUDA",
+    )
     p.add_argument("--gpu-memory-utilization", type=float, default=0.90)
     p.add_argument("--quantization", type=str, default="", help="Optional vLLM --quantization override")
     p.add_argument("--dtype", type=str, default="auto")
@@ -2822,6 +3263,7 @@ def main(argv: Optional[list[str]] = None) -> None:
             lm_head_chunk_size=args.lm_head_chunk_size,
             vocab_size=args.vocab_size,
             compile_lse_kernel=args.compile_lse_kernel,
+            double_buffer_slabs=args.double_buffer_slabs,
         )
     elif args.backend == "vllm-logprobs":
         unsupported_cli: list[str] = []
@@ -2857,6 +3299,7 @@ def main(argv: Optional[list[str]] = None) -> None:
             model=args.model,
             teacher_dtype=args.teacher_dtype,
             lm_head_chunk_size=args.lm_head_chunk_size,
+            double_buffer_slabs=args.double_buffer_slabs,
         )
 
     try:
