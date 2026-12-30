@@ -431,8 +431,11 @@ def test_skew_alpha_bounds_validated():
         chunked_topk_kd_loss(hidden, weight, top_idx, top_lp, kl_mode="skew", skew_alpha=1.0, backend="chunked")
     with pytest.raises(ValueError, match="skew_alpha"):
         chunked_topk_kd_loss(hidden, weight, top_idx, top_lp, kl_mode="skew", skew_alpha=-0.1, backend="chunked")
+    # reverse/jsd are first-class kl_modes; only unknown modes raise
+    total, kl, ce = chunked_topk_kd_loss(hidden, weight, top_idx, top_lp, kl_mode="reverse", backend="chunked")
+    assert torch.isfinite(total).all() and torch.isfinite(kl).all() and torch.isfinite(ce).all()
     with pytest.raises(ValueError, match="kl_mode"):
-        chunked_topk_kd_loss(hidden, weight, top_idx, top_lp, kl_mode="reverse", backend="chunked")
+        chunked_topk_kd_loss(hidden, weight, top_idx, top_lp, kl_mode="bogus_mode", backend="chunked")
 
 
 # ---------------------------------------------------------------------------

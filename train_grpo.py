@@ -643,7 +643,8 @@ def generate_rollouts_batch(
     """Fast batched rollout generation using pre-allocated `LoopedKVCache` for equal-length prompts.
 
     All entries in `prompt_ids_list` must have identical length (e.g., `G` copies of the
-    same prompt or length-bucketed prompts) because `model.py` has no `attention_mask`.
+    same prompt or length-bucketed prompts) unless the model's `forward` accepts
+    `attention_mask`.
     When `allow_left_pad=True` AND the model's `forward` signature accepts
     `attention_mask` (inspect-verified), mixed-length prompts are instead left-padded to
     the longest prompt and the mask is threaded through every forward; left padding keeps
@@ -875,8 +876,8 @@ def generate_grouped_rollouts(
     # Expand each prompt `group_size` times and bucket by exact prompt length (and
     # per-rollout loop depth when mixed-r is active). When the model forward accepts
     # `attention_mask` (inspect-verified), lengths are NOT bucketed: mixed-length
-    # batches are left-padded inside generate_rollouts_batch instead. model.py today
-    # has no attention_mask, so the exact-length fallback is what runs on this branch.
+    # batches are left-padded inside generate_rollouts_batch instead. The merged
+    # model.py accepts attention_mask, so mixed-length batches take the left-pad path.
     raw_model = unwrap_model(model)
     try:
         grouped_fwd_params = inspect.signature(raw_model.forward).parameters

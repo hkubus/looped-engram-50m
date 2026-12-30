@@ -715,3 +715,59 @@ def test_chat_anchor_accumulate_grads_smoke():
     grads = [p.grad for p in model.parameters() if p.grad is not None]
     assert grads, "chat-anchor backward must populate gradients"
     assert all(bool(torch.isfinite(g).all()) for g in grads)
+
+
+# ---------------------------------------------------------------------------
+# train_grpo <-> model.py left-padded batched rollout integration
+# ---------------------------------------------------------------------------
+
+
+def test_grpo_batched_rollout_left_pad_matches_solo_greedy():
+    """generate_rollouts_batch must detect model.py's attention_mask (inspect-verified)
+    and left-pad mixed-length prompts; greedy completions must match solo exact-length
+    decode token-for-token (mask threaded through prefill + every cached decode step)."""
+    import inspect as _inspect
+
+    torch.manual_seed(0)
+    cfg = _tiny_cfg()
+    model = build_model(cfg, load_canon_from_tokenizer=False)
+    model.eval()
+
+    class _PadTok(DummyTokenizer):
+        vocab_size = 64
+        pad_token_id = 0
+
+    tok = _PadTok()
+    # post-merge contract: the real model.py forward accepts attention_mask
+    assert "attention_mask" in _inspect.signature(model.forward).parameters
+
+    prompts = [
+        [5, 6, 7, 8],
+        [9, 10],
+        [11, 12, 13],
+    ]
+    common = dict(
+        max_new_tokens=6,
+        max_seq_len=64,
+        temperature=0.0,  # greedy argmax: deterministic parity check
+        top_p=1.0,
+        device=torch.device("cpu"),
+    )
+    batched = train_grpo.generate_rollouts_batch(
+        model, tok, prompts, allow_left_pad=True, **common
+    )
+    assert len(batched) == len(prompts)
+    for comp in batched:
+        assert 1 <= len(comp) <= 6
+
+    solos = [
+        train_grpo.generate_rollouts_batch(model, tok, [p], allow_left_pad=False, **common)[0]
+        for p in prompts
+    ]
+    assert batched == solos, "left-padded batched greedy decode diverged from solo decode"
+
+    # guard intact: mixed lengths without allow_left_pad must still raise
+    with pytest.raises(ValueError, match="exact token length"):
+        train_grpo.generate_rollouts_batch(
+            model, tok, prompts[:2], allow_left_pad=False, **common
+        )

@@ -2748,7 +2748,7 @@ def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
     p.add_argument("--include-3b-source", type=str, default="",
                    help="Comma-separated legacy Stage 3b source tags to opt back in "
                         "(openmath_cot, openr1_math, nemotron_math, opencode, or 'all'). "
-                        "Dead ~99%-drop sources and the \\boxed{}-contract source are opt-in only.")
+                        "Dead ~99%%-drop sources and the \\boxed{}-contract source are opt-in only.")
     # HF streaming shuffle (required: unshuffled streams yield head-of-file slices)
     p.add_argument("--hf-shuffle-buffer", type=int, default=50_000,
                    help="Shuffle buffer size for every HF streaming source (default 50000; "
