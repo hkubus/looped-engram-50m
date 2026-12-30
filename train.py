@@ -41,7 +41,7 @@ from config import (
     resolve_loop_curriculum,
 )
 from data import BinShardStream, CUDAStreamPrefetcher, parse_source_weights
-from fp8_utils import apply_fp8_training
+from fp8_utils import apply_fp8_training, refresh_fp8_weights
 from model import (
     QUAD_C_DET_PROJ_MAX,
     QUAD_C_DET_PROJ_MIN,
@@ -179,6 +179,7 @@ class StaticStepCUDAGraphRunner:
         device: torch.device,
         autocast_ctx,
         warmup_iters: int = 3,
+        enable_split_events: bool = False,
     ) -> None:
         self.model = model
         self.is_looped = bool(is_looped)
@@ -187,6 +188,15 @@ class StaticStepCUDAGraphRunner:
         self.autocast_ctx = autocast_ctx
         self.warmup_iters = max(1, int(warmup_iters))
         self.use_cuda_graphs = device.type == "cuda"
+        # P0-6 (bench e1/e2 fix): when enabled, per-key CUDA events are recorded
+        # INSIDE the captured graph (after forward / after backward). On replay
+        # they re-record, giving a true fwd/bwd time split of the graph
+        # micro-step instead of back-to-back outer events (bwd_ms == 0).
+        self.enable_split_events = bool(enable_split_events) and self.use_cuda_graphs
+        self._split_events: dict[
+            tuple[tuple[int, int], torch.dtype, int, Optional[int]],
+            tuple[Any, Any],
+        ] = {}
 
         self._pool = None
         self._static_io: dict[tuple[tuple[int, int], torch.dtype], tuple[torch.Tensor, torch.Tensor]] = {}
@@ -218,6 +228,7 @@ class StaticStepCUDAGraphRunner:
         self._graphs.clear()
         self._static_io.clear()
         self._warmup_counts.clear()
+        self._split_events.clear()
         self._last_scale_val = None
         self._grads_initialized = False
         self._pool = None
@@ -237,7 +248,17 @@ class StaticStepCUDAGraphRunner:
         aux_exit: int,
         loss_scale: torch.Tensor,
         num_loops: Optional[int] = None,
+        split_key: Optional[tuple] = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
+        evs: Optional[tuple[Any, Any]] = None
+        if split_key is not None and self.enable_split_events:
+            evs = self._split_events.get(split_key)
+            if evs is None:
+                evs = (
+                    torch.cuda.Event(enable_timing=True),
+                    torch.cuda.Event(enable_timing=True),
+                )
+                self._split_events[split_key] = evs
         with self.autocast_ctx():
             if self.is_looped:
                 out = self.model(
@@ -250,7 +271,11 @@ class StaticStepCUDAGraphRunner:
             else:
                 out = self.model(x, targets=y)
             scaled_loss = out.loss * loss_scale
+        if evs is not None:
+            evs[0].record()  # end of forward (inside the graph when capturing)
         scaled_loss.backward()
+        if evs is not None:
+            evs[1].record()  # end of backward
         loss_det = out.loss.detach().float()
         final_det = (
             out.final_loss.detach().float()
@@ -280,7 +305,9 @@ class StaticStepCUDAGraphRunner:
             self._last_scale_val = scale_f
 
         if not self.use_cuda_graphs:
-            return self._forward_backward(sx, sy, aux_exit, self._static_scale, num_loops=num_loops)
+            return self._forward_backward(
+                sx, sy, aux_exit, self._static_scale, num_loops=num_loops, split_key=key
+            )
 
         if key in self._graphs:
             g, static_loss, static_final = self._graphs[key]
@@ -290,7 +317,9 @@ class StaticStepCUDAGraphRunner:
         seen = self._warmup_counts.get(key, 0)
         if seen < self.warmup_iters:
             self._warmup_counts[key] = seen + 1
-            return self._forward_backward(sx, sy, aux_exit, self._static_scale, num_loops=num_loops)
+            return self._forward_backward(
+                sx, sy, aux_exit, self._static_scale, num_loops=num_loops, split_key=key
+            )
 
         # Capture static forward+backward graph on shared pool after warmup (Triton autotune/compile done).
         if self._pool is None:
@@ -302,13 +331,30 @@ class StaticStepCUDAGraphRunner:
         g = torch.cuda.CUDAGraph()
         with torch.cuda.graph(g, pool=self._pool):
             l_det, f_det = self._forward_backward(
-                sx, sy, aux_exit, self._static_scale, num_loops=num_loops
+                sx, sy, aux_exit, self._static_scale, num_loops=num_loops, split_key=key
             )
             static_loss.copy_(l_det)
             static_final.copy_(f_det)
         self._graphs[key] = (g, static_loss, static_final)
         g.replay()
         return static_loss, static_final
+
+    def get_split_events(
+        self,
+        x: torch.Tensor,
+        aux_exit: int,
+        num_loops: Optional[int] = None,
+    ) -> Optional[tuple[Any, Any]]:
+        """Return (ev_after_fwd, ev_after_bwd) for this micro-step key, or None.
+
+        Only populated when `enable_split_events=True` and the key has run at
+        least once (eager warmup or graph replay both record them).
+        """
+        if not self.enable_split_events:
+            return None
+        shape = (int(x.shape[0]), int(x.shape[1]))
+        key = (shape, x.dtype, int(aux_exit), None if num_loops is None else int(num_loops))
+        return self._split_events.get(key)
 
 
 class SyntheticTokenStream:
@@ -507,12 +553,46 @@ def _unique_tmp_path(target: Path) -> Path:
     return target.with_name(f"{target.name}.{os.getpid()}.{uuid.uuid4().hex[:8]}.tmp")
 
 
+def _cp_hkub_auth_headers() -> dict[str, str]:
+    """Resolve CP_HKUB_* backup auth without ever exposing secrets in argv.
+
+    Reads CP_HKUB_USER + CP_HKUB_TOKEN, or CP_HKUB_TOKEN_FILE (read by this
+    process; the secret never appears on a command line where ps shows it).
+    CP_HKUB_HEADER allows one extra raw header ("Name: value"). Returns {}
+    when unconfigured.
+    """
+    import base64
+
+    user = os.environ.get("CP_HKUB_USER", "").strip()
+    token = os.environ.get("CP_HKUB_TOKEN", "").strip()
+    token_file = os.environ.get("CP_HKUB_TOKEN_FILE", "").strip()
+    if not token and token_file:
+        try:
+            token = Path(token_file).read_text(encoding="utf-8").strip()
+        except OSError as err:
+            print(f"[backup-url] warning: cannot read CP_HKUB_TOKEN_FILE: {err}", flush=True)
+    headers: dict[str, str] = {}
+    if user or token:
+        raw = f"{user}:{token}".encode("utf-8")
+        headers["Authorization"] = "Basic " + base64.b64encode(raw).decode("ascii")
+    extra = os.environ.get("CP_HKUB_HEADER", "").strip()
+    if extra and ":" in extra:
+        k, v = extra.split(":", 1)
+        headers[k.strip()] = v.strip()
+    return headers
+
+
 def backup_checkpoint(
     path: Path,
     backup_dir: str = "",
     backup_url: str = "",
 ) -> None:
-    """Optionally copy checkpoint to backup_dir or HTTP PUT to backup_url (non-fatal)."""
+    """Optionally copy checkpoint to backup_dir or HTTP PUT to backup_url (non-fatal).
+
+    P0-9 hardening: CP_HKUB_* auth (env or token file; passed to curl via its
+    stdin config so secrets never appear in argv), curl retries, and
+    timeout=1800 (was 300) so large uploads on slow links are not dropped.
+    """
     if backup_dir:
         tmp_dst: Optional[Path] = None
         try:
@@ -537,10 +617,34 @@ def backup_checkpoint(
             url = urllib.parse.urlunsplit(
                 (parts.scheme, parts.netloc, new_path, parts.query, parts.fragment)
             )
+            headers = _cp_hkub_auth_headers()
+            # NB: keep the URL as the LAST argv element (tests and operators
+            # rely on cmd[-1] being the upload target); all flags precede it.
+            cmd = [
+                "curl",
+                "-fsS",
+                "--max-time",
+                "1800",
+                "--retry",
+                "3",
+                "--retry-delay",
+                "2",
+                "--retry-connrefused",
+            ]
+            stdin_data: Optional[str] = None
+            if headers:
+                # curl --config - reads options from stdin: the auth header never
+                # appears in the process argument list.
+                stdin_data = "\n".join(
+                    f'header = "{k}: {v}"' for k, v in headers.items()
+                ) + "\n"
+                cmd += ["--config", "-"]
+            cmd += ["-T", str(path), url]
             subprocess.run(
-                ["curl", "-fsS", "-T", str(path), url],
+                cmd,
                 check=True,
-                timeout=300,
+                timeout=1830,
+                input=stdin_data,
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.PIPE,
                 text=True,
@@ -559,48 +663,73 @@ def backup_checkpoint(
 class _AsyncBackupManager:
     """Non-blocking background checkpoint backup with clean join at end of training.
 
-    `backup_checkpoint` does file copies / HTTP uploads that can take seconds for large
-    checkpoints. Running it inline blocks the training loop. This manager dispatches
-    backups to a single background thread (FIFO) so the training loop never waits, and
-    `join()` at end of training ensures the final backup completes before exit.
+    P0-9 hardening (previously: one thread per submit, unbounded):
+      - a SINGLE persistent worker thread drains a depth-1 pending slot;
+      - COALESCING: a submit that arrives while an older backup is still queued
+        (picked up but not finished, or not yet started) REPLACES the queued one
+        -- only the newest checkpoint matters, so intermediate uploads are
+        skipped instead of queueing without bound (`dropped` counts them);
+      - backup_checkpoint carries CP_HKUB_* auth, retries and timeout=1800;
+      - join() at end of training blocks until the final backup completes and
+        re-raises any background error.
     """
 
     def __init__(self) -> None:
         self._lock = threading.Lock()
-        self._pending: list[threading.Thread] = []
+        self._cond = threading.Condition(self._lock)
+        self._pending: Optional[tuple[Path, str, str]] = None
+        self._busy: bool = False
+        self._thread: Optional[threading.Thread] = None
         self._error: Optional[BaseException] = None
+        self.dropped: int = 0
 
     def submit(self, path: Path, backup_dir: str = "", backup_url: str = "") -> None:
         if not backup_dir and not backup_url:
             return
-        with self._lock:
-            # Reap finished threads to bound memory.
-            self._pending = [t for t in self._pending if t.is_alive()]
-            t = threading.Thread(
-                target=self._run,
-                args=(path, backup_dir, backup_url),
-                daemon=True,
-                name=f"ckpt-backup-{path.name}",
-            )
-            self._pending.append(t)
-            t.start()
+        with self._cond:
+            if self._error is not None:
+                print(
+                    f"[backup] warning: earlier background backup failed: {self._error}",
+                    flush=True,
+                )
+            if self._pending is not None:
+                # Coalesce: the still-queued backup is superseded by this newer
+                # checkpoint (the worker may also be mid-upload of an older one;
+                # that one finishes, this one becomes the new pending slot).
+                self.dropped += 1
+            self._pending = (path, backup_dir, backup_url)
+            if self._thread is None or not self._thread.is_alive():
+                self._thread = threading.Thread(
+                    target=self._run, daemon=True, name="ckpt-backup"
+                )
+                self._thread.start()
+            self._cond.notify_all()
 
-    def _run(self, path: Path, backup_dir: str, backup_url: str) -> None:
-        try:
-            backup_checkpoint(path, backup_dir=backup_dir, backup_url=backup_url)
-        except BaseException as err:  # noqa: BLE001 - record and re-raise on join
-            with self._lock:
-                if self._error is None:
-                    self._error = err
+    def _run(self) -> None:
+        while True:
+            with self._cond:
+                while self._pending is None:
+                    self._cond.wait()
+                item = self._pending
+                self._pending = None
+                self._busy = True
+            path, backup_dir, backup_url = item
+            try:
+                backup_checkpoint(path, backup_dir=backup_dir, backup_url=backup_url)
+            except BaseException as err:  # noqa: BLE001 - record and re-raise on join
+                with self._cond:
+                    if self._error is None:
+                        self._error = err
+            finally:
+                with self._cond:
+                    self._busy = False
+                    self._cond.notify_all()
 
     def join(self) -> None:
-        """Block until all pending backups complete. Re-raises any background error."""
-        with self._lock:
-            pending = list(self._pending)
-        for t in pending:
-            t.join()
-        with self._lock:
-            self._pending.clear()
+        """Block until the pending/in-flight backup completes. Re-raises errors."""
+        with self._cond:
+            while self._pending is not None or self._busy:
+                self._cond.wait()
             if self._error is not None:
                 err = self._error
                 self._error = None
@@ -980,7 +1109,17 @@ def _snapshot_payload_to_cpu(payload: dict[str, Any]) -> dict[str, Any]:
         if isinstance(obj, torch.Tensor):
             det = obj.detach()
             if det.is_cuda:
-                return det.to("cpu", non_blocking=True)
+                # P0-9: pinned destination makes the D2H copy genuinely async
+                # (pageable .to("cpu", non_blocking=True) still stalls the
+                # producing stream). Falls back to pageable if pinning fails.
+                try:
+                    buf = torch.empty(
+                        det.shape, dtype=det.dtype, device="cpu", pin_memory=True
+                    )
+                    buf.copy_(det, non_blocking=True)
+                    return buf
+                except (RuntimeError, OSError):
+                    return det.to("cpu", non_blocking=True)
             return det.clone()
         if isinstance(obj, dict):
             return {k: _copy(v) for k, v in obj.items()}
@@ -1191,6 +1330,110 @@ def evaluate_val(
             m.train(was_train)
 
 
+# ---------------------------------------------------------------------------
+# FLOPs estimator (B8 MFU logging). Moved here from bench_g4_turbo.py so the
+# trainer can log achieved TFLOPS/MFU in metrics.jsonl without a circular
+# import (bench imports train). bench_g4_turbo re-exports it via import.
+# ---------------------------------------------------------------------------
+def _estimate_looped_flops_per_token(
+    cfg, seq_len: int, deep_supervision: str, ckpt_mode: str = "none"
+) -> float:
+    """Estimate fwd+bwd (+ activation recompute) FLOPs/token for accurate MFU reporting."""
+    valid_ds = ("full", "stochastic", "final_only")
+    if deep_supervision not in valid_ds:
+        # model.py raises ValueError on unknown modes; the estimator must not silently
+        # score a typo (e.g. "stoch") as "full" -- that misreports MFU by ~2-3x.
+        raise ValueError(
+            f"Unknown deep_supervision {deep_supervision!r} in FLOP estimate. "
+            f"Expected one of {valid_ds}."
+        )
+    d = cfg.dim
+    d_kv = cfg.n_kv_heads * cfg.head_dim
+    gated_attn_params = (d * cfg.n_heads) if bool(getattr(cfg, "use_gated_attn", False)) else 0
+    attn_linear_params = 2 * d * d + 2 * d * d_kv + gated_attn_params
+    ffn_linear_params = 3 * d * cfg.d_ff
+    layer_linear_params = attn_linear_params + ffn_linear_params
+    use_quad = bool(getattr(cfg, "use_quad_rbf_head", False))
+    head_mult = 2.0 if use_quad else 1.0
+
+    if not cfg.is_looped:
+        eff_layers = float(cfg.n_layers)
+        n_supervised_exits = 1.0
+        gate_params_eff = 0.0
+    else:
+        r_min_sup = max(0, int(getattr(cfg, "r_min_sup", 0)))
+        if deep_supervision == "final_only":
+            n_supervised_exits = 1.0
+        elif deep_supervision == "stochastic":
+            n_aux_choices = max(0, cfg.default_num_loops - 1 - r_min_sup)
+            n_supervised_exits = 1.25 if n_aux_choices > 0 else 1.0
+        else:  # "full" (validated above)
+            n_supervised_exits = float(max(1, cfg.default_num_loops - r_min_sup))
+
+        coda_free = bool(getattr(cfg, "coda_free_intermediate_exits", False))
+        n_coda_runs = 1.0 if coda_free else n_supervised_exits
+        eff_layers = (
+            cfg.n_prelude_layers
+            + cfg.n_core_layers * cfg.default_num_loops
+            + cfg.n_coda_layers * n_coda_runs
+        )
+
+        prelude_gate_params = (
+            0.0
+            if getattr(cfg, "step_cond_type", "learned") == "conformal_g2"
+            else float(cfg.default_num_loops * (2 * d * d))
+        )
+        engram_gate_params = 0.0
+        if bool(getattr(cfg, "use_engram", False)):
+            if int(getattr(cfg, "engram_version", 2)) == 4:
+                # 3 PLE sites: post_prelude (1x), core (R x if enabled), pre_coda (n_supervised_exits x).
+                n_ple_out = 1.0 + (1.0 if cfg.engram_in_core else 0.0) + 1.0
+                n_ple_gates = (
+                    1.0
+                    + (float(cfg.default_num_loops) if cfg.engram_in_core else 0.0)
+                    + n_supervised_exits
+                )
+                engram_gate_params = n_ple_out * (cfg.engram_dim * d) + n_ple_gates * (d * d)
+            else:
+                engram_gate_params = (1 + cfg.default_num_loops) * (2 * cfg.engram_dim * d)
+        gate_params_eff = prelude_gate_params + engram_gate_params
+
+    head_params_eff = cfg.d_emb * d + n_supervised_exits * head_mult * (
+        d * cfg.d_emb + cfg.vocab_size * cfg.d_emb
+    )
+
+    active_params = eff_layers * layer_linear_params + gate_params_eff + head_params_eff
+    attn_flops = 6.0 * eff_layers * d * seq_len
+    base_flops = 6.0 * active_params + attn_flops
+
+    # Add forward recomputation FLOPs for checkpointed layers. "loop" recomputes the
+    # whole core-loop body once in backward (model.py checkpoints _run_core_loop);
+    # "powlu" recomputes only the elementwise PowLU activation. Unknown modes raise
+    # instead of silently scoring as "none" (the old else-branch hid "loop" entirely).
+    if ckpt_mode == "full":
+        recompute = 2.0 * eff_layers * layer_linear_params + 2.0 * eff_layers * d * seq_len
+    elif ckpt_mode == "every2":
+        recompute = 1.0 * eff_layers * layer_linear_params + 1.0 * eff_layers * d * seq_len
+    elif ckpt_mode == "mlp":
+        recompute = 2.0 * eff_layers * ffn_linear_params
+    elif ckpt_mode == "loop":
+        n_core_passes = (
+            float(cfg.n_core_layers) * float(cfg.default_num_loops)
+            if cfg.is_looped
+            else float(cfg.n_layers)
+        )
+        recompute = 2.0 * n_core_passes * layer_linear_params + 2.0 * n_core_passes * d * seq_len
+    elif ckpt_mode == "powlu":
+        # Elementwise PowLU over the (2*d_ff) gate/up activation, fwd-only recompute:
+        # ~10 flops per element -> 20 * d_ff per token per layer (approximate).
+        recompute = eff_layers * 20.0 * float(cfg.d_ff)
+    elif ckpt_mode == "none":
+        recompute = 0.0
+    else:
+        raise ValueError(f"Unknown ckpt_mode {ckpt_mode!r} in FLOP estimate.")
+    return base_flops + recompute
+
+
 def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
     p = argparse.ArgumentParser(description="Train plain_50m / looped_50m / looped_engram_50m")
     p.add_argument(
@@ -1222,6 +1465,11 @@ def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
     p.add_argument("--muon-lr", type=float, default=2e-3)
     p.add_argument("--muon-wd", type=float, default=0.03)
     p.add_argument("--muon-momentum", type=float, default=0.95)
+    p.add_argument(
+        "--muon-hybrid-polar",
+        action="store_true",
+        help="Wire use_hybrid_polar (HybridPolarGradM) on the Muon 2D group (opt-in).",
+    )
     p.add_argument("--lr-schedule", type=str, default="wsd", choices=["wsd", "cosine"])
     p.add_argument(
         "--wsd-decay-shape",
@@ -1382,6 +1630,28 @@ def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
         ),
     )
     p.add_argument(
+        "--fp8-backend",
+        type=str,
+        default="torchao",
+        choices=["torchao", "native", "mxfp8"],
+        help=(
+            "FP8 linear backend when --fp8 is enabled (P0-2 wiring): 'torchao' "
+            "(default, Float8Linear), 'native' (NativeCachedFP8Linear: fused Triton "
+            "rowwise quant, Stage-A BF16 dW, refresh_fp8_weights after every "
+            "non-skipped step), 'mxfp8' (MXFP8Linear 1x32 e8m0 via tl.dot_scaled)."
+        ),
+    )
+    p.add_argument(
+        "--fp8-dw-mode",
+        type=str,
+        default="bf16",
+        choices=["bf16", "fp8"],
+        help=(
+            "dW computation mode for the native/mxfp8 backends: 'bf16' (default, "
+            "sawtooth-safe Stage A) or 'fp8' (Stage B with stochastic rounding)."
+        ),
+    )
+    p.add_argument(
         "--fp8-ce",
         action="store_true",
         default=False,
@@ -1441,6 +1711,25 @@ def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
     p.add_argument("--dataset-config", type=str, default="sample-10BT")
     p.add_argument("--val-batches", type=int, default=16)
     p.add_argument("--log-every", type=int, default=10)
+    p.add_argument(
+        "--mfu-peak-tflops",
+        type=float,
+        default=0.0,
+        help=(
+            "Peak TFLOPS denominator for MFU logging in metrics.jsonl (B8). "
+            "0.0 (default) disables the mfu_pct field; achieved tflops is always logged. "
+            "e.g. 503 for sm_120 BF16 fp32-acc, 1006 plain FP8, 2012 MXFP8."
+        ),
+    )
+    p.add_argument(
+        "--no-prebucket-warmup",
+        action="store_true",
+        help=(
+            "Disable the pre-bucketed T/R warmup (B8). By default, when a seq-length "
+            "or loop curriculum is active, one fwd+bwd per planned (T, B, R) bucket "
+            "runs before the timed loop so compile/capture stalls never land mid-run."
+        ),
+    )
     p.add_argument("--eval-every", type=int, default=200)
     p.add_argument("--save-every", type=int, default=500)
     p.add_argument(
@@ -1791,10 +2080,11 @@ def train(args: argparse.Namespace) -> dict:
     # Apply FP8 conversion after .to(device) but BEFORE load_state_dict so
     # Float8Linear modules exist on the target device to receive FP8 checkpoint
     # state dict entries.
+    fp8_backend = str(getattr(args, "fp8_backend", "torchao"))
     if args.fp8:
-        fp8_stats = apply_fp8_training(model, recipe=fp8_recipe)
+        fp8_stats = apply_fp8_training(model, recipe=fp8_recipe, fp8_backend=fp8_backend, dw_mode=str(getattr(args, "fp8_dw_mode", "bf16")))
         print(
-            f"[fp8] recipe={fp8_recipe} converted={fp8_stats['converted']} "
+            f"[fp8] backend={fp8_backend} recipe={fp8_recipe} converted={fp8_stats['converted']} "
             f"skipped={fp8_stats['skipped']} aligned16={fp8_stats['aligned_16']} "
             f"aligned32={fp8_stats['aligned_32']}",
             flush=True,
@@ -1802,6 +2092,15 @@ def train(args: argparse.Namespace) -> dict:
 
     if resume_payload is not None:
         model.load_state_dict(dict(resume_payload["model_state_dict"]), strict=True)
+        if args.fp8:
+            # P0-2: loading weights invalidates every cached FP8/MXFP8
+            # quantization; refresh so the first step never reads stale caches.
+            n_refreshed = refresh_fp8_weights(model)
+            if n_refreshed:
+                print(
+                    f"[fp8] refreshed {n_refreshed} cached FP8/MXFP8 weight(s) after load_state_dict",
+                    flush=True,
+                )
         # Quad-RBF guardrail: legacy Stage 1 checkpoints may carry an out-of-range
         # raw quad_c_det (drifted 0.05 -> 3.90 with no WD). The forward read clamps
         # it to [0, 1] and the post-step projection pulls the raw value back into
@@ -1849,6 +2148,7 @@ def train(args: argparse.Namespace) -> dict:
         samuon_gamma=float(getattr(args, "samuon_gamma", 1.0)),
         engram_lazy_lion=bool(getattr(args, "engram_lazy_lion", False)),
         engram_beta2=float(getattr(args, "engram_beta2", 0.99)),
+        muon_hybrid_polar=bool(getattr(args, "muon_hybrid_polar", False)),
     )
 
     start_step = 0
@@ -1897,8 +2197,10 @@ def train(args: argparse.Namespace) -> dict:
     )
 
     if use_cuda and not args.no_compile:
+        # B8: 64 buckets (was 32) so T/R curriculum switches stop evicting
+        # compiled artifacts mid-run.
         torch._dynamo.config.cache_size_limit = max(
-            torch._dynamo.config.cache_size_limit, 32
+            torch._dynamo.config.cache_size_limit, 64
         )
         model = torch.compile(model, mode=effective_compile_mode)
 
@@ -2036,7 +2338,88 @@ def train(args: argparse.Namespace) -> dict:
         else:
             backbone_clip_params.append(p)
 
+    # B6: map each param to its optimizer group index so the clip section can
+    # fold clip_coef into the right group (no separate grad-scaling pass).
+    _param_group_idx: dict[int, int] = {}
+    for _gi, _group in enumerate(optimizer.param_groups):
+        for _p in _group["params"]:
+            _param_group_idx[id(_p)] = _gi
+
     model.train()
+
+    # B8: pre-bucketed T/R warmup. When a seq-length or loop curriculum is
+    # active, run one fwd+bwd per planned (T, B, R) bucket BEFORE the timed loop
+    # so dynamo/inductor compile + autotune stalls never land inside a timed log
+    # interval. Opt out with --no-prebucket-warmup. RNG state is saved/restored
+    # so the warmup never perturbs the training stream.
+    if (
+        use_cuda
+        and not args.no_compile
+        and cg_runner is None
+        and not getattr(args, "no_prebucket_warmup", False)
+        and (args.seq_warmup_frac > 0.0 or lc_spec is not None)
+    ):
+        try:
+            py_rng = random.getstate()
+            torch_rng = torch.get_rng_state()
+            cuda_rng = torch.cuda.get_rng_state_all() if use_cuda else None
+            bucket_shapes: set[tuple[int, int]] = set()
+            probe_step = max(1, total_steps // 16)
+            for s in range(start_step + 1, total_steps + 1, probe_step):
+                b_seq, b_bs = get_curriculum_seq_batch(
+                    step=s,
+                    total_steps=total_steps,
+                    target_seq_len=args.seq_len,
+                    target_batch_size=args.batch_size,
+                    seq_warmup_frac=args.seq_warmup_frac,
+                    min_seq_len=args.seq_warmup_min_len,
+                )
+                bucket_shapes.add((int(b_seq), int(b_bs)))
+            bucket_shapes.add((int(args.seq_len), int(args.batch_size)))
+            bucket_loops: set[int] = set()
+            if lc_spec is not None:
+                lo_r = int(lc_spec["start_loops"])
+                hi_r = int(lc_spec["end_loops"])
+                stride_r = max(1, (hi_r - lo_r) // 8 + 1) if hi_r > lo_r else 1
+                bucket_loops.update(range(lo_r, hi_r + 1, stride_r))
+                bucket_loops.add(hi_r)
+            else:
+                bucket_loops.add(int(cfg.default_num_loops))
+            t_warm0 = time.perf_counter()
+            n_warm = 0
+            for b_seq, b_bs in sorted(bucket_shapes):
+                for b_r in sorted(bucket_loops):
+                    w_bs = min(b_bs, 2)
+                    x_w = torch.randint(0, cfg.vocab_size, (w_bs, b_seq), device=device)
+                    y_w = torch.randint(0, cfg.vocab_size, (w_bs, b_seq), device=device)
+                    optimizer.zero_grad(set_to_none=True)
+                    with autocast_ctx():
+                        if cfg.is_looped:
+                            out_w = model(
+                                x_w,
+                                targets=y_w,
+                                num_loops=b_r,
+                                deep_supervision=args.deep_supervision,
+                                aux_exit=-1,
+                            )
+                        else:
+                            out_w = model(x_w, targets=y_w)
+                    out_w.loss.backward()
+                    n_warm += 1
+            optimizer.zero_grad(set_to_none=True)
+            torch.cuda.synchronize(device)
+            random.setstate(py_rng)
+            torch.set_rng_state(torch_rng)
+            if cuda_rng is not None:
+                torch.cuda.set_rng_state_all(cuda_rng)
+            print(
+                f"[prebucket-warmup] warmed {n_warm} (T, B, R) buckets in "
+                f"{time.perf_counter() - t_warm0:.1f}s",
+                flush=True,
+            )
+        except Exception as err:
+            print(f"[prebucket-warmup] warning: skipped ({err})", flush=True)
+
     t_log = time.perf_counter()
     tokens_since_log = 0
     saved_stable_end = (decay_start <= 0) or (start_step >= decay_start)
@@ -2169,6 +2552,9 @@ def train(args: argparse.Namespace) -> dict:
             for group in optimizer.param_groups:
                 base = float(group.get("base_lr", args.lr))
                 group["lr"] = base * lr_mult
+                # B6: clip_coef is folded into the optimizer step per param group;
+                # clear last step's coefficient (set again below when clipping).
+                group["clip_coef"] = None
 
             # Progressive loop curriculum: resolve this step's loop count from the
             # persisted spec (pure function of the 1-based step, so resumes are
@@ -2190,11 +2576,17 @@ def train(args: argparse.Namespace) -> dict:
                     cg_runner.clear()
             prev_step_num_loops = step_num_loops
 
+            # P0-9: keep persistent .grad buffers whenever any CUDA-graph mode is
+            # active (static runner OR Inductor reduce-overhead/max-autotune CG)
+            # together with grad accumulation: set_to_none=True frees the buffers
+            # a captured graph still references across micro-steps, which can
+            # corrupt accumulated grads.
+            keep_grads = cg_runner is not None or (
+                use_inductor_cudagraphs and args.grad_accum > 1
+            )
             if cg_runner is not None:
                 cg_runner.ensure_static_grads()
-                optimizer.zero_grad(set_to_none=False)
-            else:
-                optimizer.zero_grad(set_to_none=True)
+            optimizer.zero_grad(set_to_none=not keep_grads)
             accum_loss.zero_()
             accum_final_loss.zero_()
 
@@ -2305,30 +2697,31 @@ def train(args: argparse.Namespace) -> dict:
                             clip_coef_clamped,
                             torch.zeros_like(clip_coef_clamped),
                         )
+                        # B6: fold clip_coef into the optimizer step via the per-group
+                        # "clip_coef" key (MuonAdamW / row-sparse kernels scale grads
+                        # in-register) instead of a separate _foreach_mul_ pass over
+                        # every grad (~1.25 GB/step HBM traffic, mostly the Engram
+                        # table grad read+write).
+                        for p in params:
+                            gi = _param_group_idx.get(id(p))
+                            if gi is not None:
+                                optimizer.param_groups[gi]["clip_coef"] = clip_coef_clamped
                         dense_grads = [
                             p.grad
                             for p in params
                             if p.grad is not None and not p.grad.is_sparse
                         ]
-                        if dense_grads:
-                            torch._foreach_mul_(
-                                dense_grads,
-                                clip_coef_clamped.to(device=dense_grads[0].device),
-                            )
-                            if not device_side_skip:
-                                # Clean residual non-finite values (NaN*0=NaN case).
-                                # masked_fill_ with a 0-d broadcast mask is in-place and
-                                # a no-op when the group norm is finite. Skipped when the
-                                # optimizer gates the step device-side via found_inf.
-                                not_finite = ~finite
-                                for g in dense_grads:
-                                    g.masked_fill_(not_finite, 0.0)
+                        if not device_side_skip:
+                            # Clean residual non-finite values (NaN*0=NaN case).
+                            # masked_fill_ with a 0-d broadcast mask is in-place and
+                            # a no-op when the group norm is finite. Skipped when the
+                            # optimizer gates the step device-side via found_inf.
+                            not_finite = ~finite
+                            for g in dense_grads:
+                                g.masked_fill_(not_finite, 0.0)
                         for p in params:
                             if p.grad is not None and p.grad.is_sparse:
                                 p.grad = p.grad.coalesce()
-                                p.grad.values().mul_(
-                                    clip_coef_clamped.to(device=p.grad.device)
-                                )
                                 if not device_side_skip:
                                     p.grad.values().masked_fill_(~finite, 0.0)
                     if backbone_clip_params:
@@ -2464,6 +2857,14 @@ def train(args: argparse.Namespace) -> dict:
                 else:
                     raw_train_model.project_quad_c_det_()
 
+            # P0-2: refresh cached FP8/MXFP8 weights after every non-skipped
+            # optimizer step. Placed AFTER the quad_c_det projection so the
+            # caches never go stale w.r.t. any post-step weight mutation.
+            # Device-side found_inf skips re-quantize unchanged weights
+            # (idempotent, harmless); host-observed skips are excluded here.
+            if args.fp8 and not step_skipped and not scaler_scale_decreased:
+                refresh_fp8_weights(model)
+
             # FP32 EMA shadow update, AFTER the quad_c_det projection so the
             # shadow averages the projected values.
             if ema is not None and not step_skipped and not scaler_scale_decreased:
@@ -2533,6 +2934,23 @@ def train(args: argparse.Namespace) -> dict:
                     "tok_s": round(tok_s, 1),
                     "skipped_steps": skipped_steps,
                 }
+                # B8: FLOPs/MFU logging in metrics.jsonl. Achieved tflops is
+                # always recorded; mfu_pct only when --mfu-peak-tflops > 0.
+                try:
+                    flops_per_tok = _estimate_looped_flops_per_token(
+                        cfg, cur_seq_len, args.deep_supervision, ckpt_mode=ckpt_mode
+                    )
+                    flops_step = (
+                        flops_per_tok * cur_batch_size * cur_seq_len * args.grad_accum
+                    )
+                    achieved_tflops = flops_step / dt / 1e12
+                    record["tflops"] = round(achieved_tflops, 2)
+                    if float(getattr(args, "mfu_peak_tflops", 0.0)) > 0:
+                        record["mfu_pct"] = round(
+                            100.0 * achieved_tflops / float(args.mfu_peak_tflops), 2
+                        )
+                except Exception:
+                    pass
                 if cached_grad_norm is not None:
                     record["grad_norm"] = round(cached_grad_norm, 4)
                 if cached_engram_grad_norm is not None:

@@ -13,6 +13,7 @@ rows receive non-zero gradients per step:
 from __future__ import annotations
 
 import math
+import os
 from typing import Iterable, Optional
 
 import torch
@@ -31,6 +32,35 @@ except ImportError:
 
 def has_triton_sparse_adamw() -> bool:
     return HAS_TRITON
+
+
+# B6 (W2-5): rows per CTA for the dense row-sparse kernels. The old block_r=4
+# launched ~1.62M tiny 1-warp CTAs for a 248k-row Engram table; 64 cuts the CTA
+# count 16x. Env-overridable for lease tuning (tests may monkeypatch this).
+SPARSE_BLOCK_R: int = int(os.environ.get("KOPT_SPARSE_BLOCK_R", "64"))
+
+# F4 opt-in VRAM diet (all default OFF; tests may monkeypatch these module
+# attributes directly):
+#   KOPT_ENGRAM_BF16_STATES=1 -> BF16 exp_avg/exp_avg_sq row-sparse state.
+#   KOPT_ROW_STEP_UINT16=1   -> uint16 saturating per-row step counters.
+#   KOPT_ENGRAM_INT8_V=1     -> int8 sqrt(v) exp_avg_sq storage (PyTorch
+#                               fallback path only; forces the non-Triton path
+#                               because no int8 Triton kernel exists yet).
+_ENGRAM_BF16_STATES: bool = os.environ.get("KOPT_ENGRAM_BF16_STATES", "0") == "1"
+_ROW_STEP_UINT16: bool = os.environ.get("KOPT_ROW_STEP_UINT16", "0") == "1"
+_ENGRAM_INT8_V: bool = os.environ.get("KOPT_ENGRAM_INT8_V", "0") == "1"
+
+
+def _row_step_dtype_for(device: torch.device) -> torch.dtype:
+    # uint16 is a CUDA VRAM optimization; CPU torch does not implement
+    # index_select/index_copy_ for UInt16, so CPU always uses int64.
+    if _ROW_STEP_UINT16 and device.type == "cuda":
+        return torch.uint16
+    return torch.int64
+
+
+def _row_step_max_for(row_step: torch.Tensor) -> int:
+    return 65535 if row_step.dtype == torch.uint16 else (1 << 62)
 
 
 if HAS_TRITON:
@@ -54,7 +84,10 @@ if HAS_TRITON:
         beta2,
         eps,
         weight_decay,
+        CLIP_COEF_ptr,
+        step_max,
         G_INDEXED_BY_ROW_ID: tl.constexpr,
+        HAS_CLIP_COEF: tl.constexpr,
         BLOCK_D: tl.constexpr,
     ):
         pid = tl.program_id(0)
@@ -64,17 +97,29 @@ if HAS_TRITON:
         row_id = tl.load(ROW_IDS_ptr + pid).to(tl.int64)
         g_row = row_id if G_INDEXED_BY_ROW_ID else pid.to(tl.int64)
 
+        if HAS_CLIP_COEF:
+            clip_coef = tl.load(CLIP_COEF_ptr).to(tl.float32)
+        else:
+            clip_coef = 1.0
+
         # Skip explicit zero-grad rows in registers (eliminates host sync nz.all()).
+        # The nz check runs on the CLIP-SCALED grad so row activity matches the
+        # trainer's old in-place pre-scaling exactly.
         has_nz = tl.zeros([], dtype=tl.int32)
         for d_start in range(0, D, BLOCK_D):
             d_offs = d_start + tl.arange(0, BLOCK_D)
             d_mask = d_offs < D
-            g_chk = tl.load(G_ptr + g_row * stride_g + d_offs, mask=d_mask, other=0.0).to(tl.float32)
+            g_chk_raw = tl.load(G_ptr + g_row * stride_g + d_offs, mask=d_mask, other=0.0)
+            if HAS_CLIP_COEF:
+                g_chk = (g_chk_raw * clip_coef).to(G_ptr.dtype.element_ty).to(tl.float32)
+            else:
+                g_chk = g_chk_raw.to(tl.float32)
             has_nz = has_nz | tl.sum((g_chk != 0.0).to(tl.int32), axis=0)
         if has_nz == 0:
             return
 
         step = tl.load(STEP_ptr + row_id).to(tl.int64) + 1
+        step = tl.minimum(step, step_max)  # saturating counter (uint16 opt-in)
         tl.store(STEP_ptr + row_id, step)
 
         step_f = step.to(tl.float32)
@@ -96,7 +141,13 @@ if HAS_TRITON:
             v_ptrs = V_ptr + row_id * stride_v + d_offs
 
             p = tl.load(p_ptrs, mask=d_mask, other=0.0).to(tl.float32)
-            g = tl.load(g_ptrs, mask=d_mask, other=0.0).to(tl.float32)
+            g_raw = tl.load(g_ptrs, mask=d_mask, other=0.0)
+            if HAS_CLIP_COEF:
+                # Folded clip: scale in the grad's own dtype (same rounding as
+                # the trainer's old in-place .grad.mul_(coef)) then upcast.
+                g = (g_raw * clip_coef).to(G_ptr.dtype.element_ty).to(tl.float32)
+            else:
+                g = g_raw.to(tl.float32)
             m = tl.load(m_ptrs, mask=d_mask, other=0.0).to(tl.float32)
             v = tl.load(v_ptrs, mask=d_mask, other=0.0).to(tl.float32)
 
@@ -120,6 +171,7 @@ if HAS_TRITON:
         V_ptr,
         STEP_ptr,
         KEEP_ptr,
+        CLIP_COEF_ptr,
         num_rows,
         D,
         stride_p,
@@ -131,7 +183,9 @@ if HAS_TRITON:
         beta2,
         eps,
         weight_decay,
+        step_max,
         HAS_KEEP: tl.constexpr,
+        HAS_CLIP_COEF: tl.constexpr,
         BLOCK_D: tl.constexpr,
         BLOCK_R: tl.constexpr,
     ):
@@ -141,12 +195,18 @@ if HAS_TRITON:
         loops over D in BLOCK_D chunks, so wide tables (D > BLOCK_D) need no
         host-side cap. KEEP_ptr (when present) is a 0-d device scalar: when it
         reads 0.0 the entire kernel early-returns, making a found_inf=1 step an
-        exact no-op even if grads contain NaN.
+        exact no-op even if grads contain NaN. CLIP_COEF_ptr (when present) is a
+        0-d device scalar folded in-register (B6: no separate grad-scaling pass).
         """
         if HAS_KEEP:
             keep = tl.load(KEEP_ptr).to(tl.float32)
             if keep == 0.0:
                 return
+
+        if HAS_CLIP_COEF:
+            clip_coef = tl.load(CLIP_COEF_ptr).to(tl.float32)
+        else:
+            clip_coef = 1.0
 
         pid = tl.program_id(0)
         row_base = pid * BLOCK_R
@@ -159,10 +219,15 @@ if HAS_TRITON:
                 for d_start in range(0, D, BLOCK_D):
                     d_offs = d_start + tl.arange(0, BLOCK_D)
                     d_mask = d_offs < D
-                    g_chk = tl.load(G_ptr + row_id * stride_g + d_offs, mask=d_mask, other=0.0).to(tl.float32)
+                    g_chk_raw = tl.load(G_ptr + row_id * stride_g + d_offs, mask=d_mask, other=0.0)
+                    if HAS_CLIP_COEF:
+                        g_chk = (g_chk_raw * clip_coef).to(G_ptr.dtype.element_ty).to(tl.float32)
+                    else:
+                        g_chk = g_chk_raw.to(tl.float32)
                     has_nz = has_nz | tl.sum((g_chk != 0.0).to(tl.int32), axis=0)
                 if has_nz != 0:
                     step = tl.load(STEP_ptr + row_id).to(tl.int64) + 1
+                    step = tl.minimum(step, step_max)  # saturating counter
                     tl.store(STEP_ptr + row_id, step)
 
                     step_f = step.to(tl.float32)
@@ -181,7 +246,11 @@ if HAS_TRITON:
                         v_ptrs = V_ptr + row_id * stride_v + d_offs
 
                         p = tl.load(p_ptrs, mask=d_mask, other=0.0).to(tl.float32)
-                        g = tl.load(g_ptrs, mask=d_mask, other=0.0).to(tl.float32)
+                        g_raw = tl.load(g_ptrs, mask=d_mask, other=0.0)
+                        if HAS_CLIP_COEF:
+                            g = (g_raw * clip_coef).to(G_ptr.dtype.element_ty).to(tl.float32)
+                        else:
+                            g = g_raw.to(tl.float32)
                         m = tl.load(m_ptrs, mask=d_mask, other=0.0).to(tl.float32)
                         v = tl.load(v_ptrs, mask=d_mask, other=0.0).to(tl.float32)
 
@@ -223,7 +292,9 @@ if HAS_TRITON:
         Mirrors `row_sparse_lazy_lion_step_param` (optim.py): tracks a single BF16
         momentum buffer `m`, updates `p` only on rows with any non-zero grad element,
         and leaves dormant rows bit-exact. `clip_coef` (when provided) is a 0-d GPU
-        scalar tensor read directly from the pointer (no host sync). Each CTA
+        scalar tensor read directly from the pointer (no host sync) that scales the
+        GRAD in-register (B6 fold; matches the trainer's old in-place pre-scaling).
+        Each CTA
         processes BLOCK_R consecutive rows and loops over D in BLOCK_D chunks so
         wide tables need no host-side D cap. KEEP_ptr (when present) early-returns
         the entire kernel on found_inf=1.
@@ -240,7 +311,6 @@ if HAS_TRITON:
             clip_coef = tl.load(CLIP_COEF_ptr).to(tl.float32)
         else:
             clip_coef = 1.0
-        eff_lr = lr * clip_coef
 
         for r in range(0, BLOCK_R):
             row_id = (row_base + r).to(tl.int64)
@@ -250,7 +320,11 @@ if HAS_TRITON:
                 for d_start in range(0, D, BLOCK_D):
                     d_offs = d_start + tl.arange(0, BLOCK_D)
                     d_mask = d_offs < D
-                    g_chk = tl.load(G_ptr + row_id * stride_g + d_offs, mask=d_mask, other=0.0).to(tl.float32)
+                    g_chk_raw = tl.load(G_ptr + row_id * stride_g + d_offs, mask=d_mask, other=0.0)
+                    if HAS_CLIP_COEF:
+                        g_chk = (g_chk_raw * clip_coef).to(G_ptr.dtype.element_ty).to(tl.float32)
+                    else:
+                        g_chk = g_chk_raw.to(tl.float32)
                     has_nz = has_nz | tl.sum((g_chk != 0.0).to(tl.int32), axis=0)
                 if has_nz != 0:
                     for d_start in range(0, D, BLOCK_D):
@@ -262,7 +336,15 @@ if HAS_TRITON:
                         m_ptrs = M_ptr + row_id * stride_m + d_offs
 
                         p = tl.load(p_ptrs, mask=d_mask, other=0.0).to(tl.float32)
-                        g = tl.load(g_ptrs, mask=d_mask, other=0.0).to(tl.float32)
+                        g_raw = tl.load(g_ptrs, mask=d_mask, other=0.0)
+                        if HAS_CLIP_COEF:
+                            # B6: folded clip scales the GRAD in-register (same
+                            # rounding as the trainer's old in-place pre-scaling),
+                            # NOT the lr -- sign(beta1*m + (1-beta1)*c*g) and the
+                            # momentum update both see the scaled grad.
+                            g = (g_raw * clip_coef).to(G_ptr.dtype.element_ty).to(tl.float32)
+                        else:
+                            g = g_raw.to(tl.float32)
                         m = tl.load(m_ptrs, mask=d_mask, other=0.0).to(tl.float32)
 
                         # c_t = beta1 * m + (1 - beta1) * g ; update direction = sign(c_t)
@@ -270,7 +352,7 @@ if HAS_TRITON:
                         upd = tl.where(c_t > 0.0, 1.0, tl.where(c_t < 0.0, -1.0, 0.0))
                         if weight_decay != 0.0:
                             upd = upd + weight_decay * p
-                        p = p - eff_lr * upd
+                        p = p - lr * upd
                         # m = beta2 * m + (1 - beta2) * g  (only on active rows)
                         m = beta2 * m + (1.0 - beta2) * g
 
@@ -296,7 +378,10 @@ def _row_sparse_adamw_pytorch(
     if active_rows.numel() == 0:
         return
 
-    steps = row_step.index_select(0, active_rows) + 1
+    # Saturating counter: uint16 row_step clamps at 65535 instead of wrapping
+    # (int64 default path is value-identical to the old code).
+    steps = row_step.index_select(0, active_rows).to(torch.int64) + 1
+    steps = steps.clamp(max=_row_step_max_for(row_step)).to(dtype=row_step.dtype)
     row_step.index_copy_(0, active_rows, steps)
 
     steps_f = steps.to(dtype=torch.float32).unsqueeze(-1)
@@ -323,6 +408,70 @@ def _row_sparse_adamw_pytorch(
     exp_avg_sq.index_copy_(0, active_rows, v_rows.to(dtype=exp_avg_sq.dtype))
 
 
+def _row_sparse_adamw_pytorch_int8v(
+    param: torch.Tensor,
+    active_rows: torch.Tensor,
+    active_grads: torch.Tensor,
+    exp_avg: torch.Tensor,
+    exp_avg_sq_int8: torch.Tensor,
+    sq_scale: torch.Tensor,
+    row_step: torch.Tensor,
+    *,
+    lr: float,
+    beta1: float,
+    beta2: float,
+    eps: float,
+    weight_decay: float,
+) -> None:
+    """F4 opt-in int8 sqrt(v) second-moment fallback (PyTorch path only).
+
+    Stores `s = sqrt(v)` quantized to int8 with a device-side fp32 per-tensor
+    scale instead of fp32 `v`: ~4x smaller second-moment state. AdamW only ever
+    reads `sqrt(v)`, so storing the root directly avoids a sqrt per step. The
+    update math runs in fp32 on the dequantized value; the stored state is
+    lossy (opt-in, default off). The scale tracks the running max of s so the
+    int8 range stays utilized: scale <- max(scale * 0.999, max(s_new) / 127).
+    """
+    if active_rows.numel() == 0:
+        return
+
+    steps = row_step.index_select(0, active_rows).to(torch.int64) + 1
+    steps = steps.clamp(max=_row_step_max_for(row_step)).to(dtype=row_step.dtype)
+    row_step.index_copy_(0, active_rows, steps)
+
+    steps_f = steps.to(dtype=torch.float32).unsqueeze(-1)
+    bc1 = 1.0 - (beta1 ** steps_f)
+    bc2 = 1.0 - (beta2 ** steps_f)
+    step_size = lr / bc1
+    inv_sqrt_bc2 = torch.rsqrt(bc2)
+
+    p_rows = param.data.index_select(0, active_rows).float()
+    g_rows = active_grads.float()
+    m_rows = exp_avg.index_select(0, active_rows).float()
+    # Dequantize s = sqrt(v) from int8 storage.
+    scale = sq_scale.detach().float().reshape(())
+    s_rows = exp_avg_sq_int8.index_select(0, active_rows).float() * (scale / 127.0)
+    v_rows = s_rows * s_rows
+
+    if weight_decay != 0.0:
+        p_rows = p_rows * (1.0 - lr * weight_decay)
+
+    m_rows = beta1 * m_rows + (1.0 - beta1) * g_rows
+    v_new = beta2 * v_rows + (1.0 - beta2) * (g_rows * g_rows)
+    s_new = torch.sqrt(v_new)
+    denom = s_new * inv_sqrt_bc2 + eps
+    p_rows = p_rows - step_size * (m_rows / denom)
+
+    # Re-quantize sqrt(v) to int8 with an updated device-side scale (no host sync).
+    new_scale = torch.maximum(scale * 0.999, s_new.max() / 127.0)
+    q = torch.round((s_new / new_scale * 127.0).clamp(-127.0, 127.0)).to(torch.int8)
+
+    param.data.index_copy_(0, active_rows, p_rows.to(dtype=param.dtype))
+    exp_avg.index_copy_(0, active_rows, m_rows.to(dtype=exp_avg.dtype))
+    exp_avg_sq_int8.index_copy_(0, active_rows, q)
+    sq_scale.copy_(new_scale)
+
+
 def _triton_num_warps(block_d: int) -> int:
     # Small BLOCK_D tiles (<=32) only need 1 warp: 2+ warps leaves most lanes
     # masked off, wasting CTA slots on the 6.25M-CTA dense dispatch.
@@ -340,6 +489,7 @@ def row_sparse_adamw_step_param(
     beta2: float,
     eps: float,
     weight_decay: float,
+    clip_coef: Optional[torch.Tensor] = None,
     found_inf: Optional[torch.Tensor] = None,
 ) -> None:
     """Perform a single row-sparse AdamW update on a 2D embedding parameter in-place.
@@ -350,6 +500,11 @@ def row_sparse_adamw_step_param(
     When `found_inf` is provided (0-d device tensor, 1.0 = skip), the Triton dense
     kernel early-returns via KEEP_ptr so the step is an exact no-op even if grads
     contain NaN. On the PyTorch fallback, grads are zeroed via torch.where first.
+
+    `clip_coef` (B6 fold, 0-d device tensor or None) scales the grad in-register on
+    the Triton paths and on the fallback selection, bit-exact vs the trainer's old
+    in-place `.grad.mul_(coef)` pre-scaling (same dtype rounding), so the trainer
+    no longer needs a separate _foreach_mul_ pass over the Engram grad.
     """
     grad = p.grad
     if grad is None:
@@ -360,16 +515,24 @@ def row_sparse_adamw_step_param(
         )
 
     if len(state) == 0:
-        state["exp_avg"] = torch.zeros_like(p, dtype=torch.float32)
-        state["exp_avg_sq"] = torch.zeros_like(p, dtype=torch.float32)
+        # F4 opt-in state diet: BF16 moments and/or int8 sqrt(v) second moment.
+        state_dtype = torch.bfloat16 if _ENGRAM_BF16_STATES else torch.float32
+        state["exp_avg"] = torch.zeros_like(p, dtype=state_dtype)
+        if _ENGRAM_INT8_V:
+            # int8 storage of sqrt(v) with a device-side fp32 scale (fallback
+            # path only; Triton is disabled for this mode below).
+            state["exp_avg_sq"] = torch.zeros_like(p, dtype=torch.int8)
+            state["exp_avg_sq_scale"] = torch.ones((), dtype=torch.float32, device=p.device)
+        else:
+            state["exp_avg_sq"] = torch.zeros_like(p, dtype=state_dtype)
         state["row_step"] = torch.zeros(
-            (p.shape[0],), dtype=torch.int64, device=p.device
+            (p.shape[0],), dtype=_row_step_dtype_for(p.device), device=p.device
         )
     elif "row_step" not in state:
         s_val = state.pop("step", 0)
         init_step = int(s_val.item()) if isinstance(s_val, torch.Tensor) else int(s_val)
         state["row_step"] = torch.full(
-            (p.shape[0],), init_step, dtype=torch.int64, device=p.device
+            (p.shape[0],), init_step, dtype=_row_step_dtype_for(p.device), device=p.device
         )
 
     exp_avg: torch.Tensor = state["exp_avg"]
@@ -381,6 +544,7 @@ def row_sparse_adamw_step_param(
     # fallback paths, zero grads via torch.where (NOT mul: NaN * 0 = NaN).
     use_triton_common = (
         HAS_TRITON
+        and not _ENGRAM_INT8_V  # int8 sqrt(v) storage has no Triton kernel yet
         and p.is_cuda
         and grad.is_cuda
         and grad.device == p.device
@@ -413,12 +577,18 @@ def row_sparse_adamw_step_param(
         # BLOCK_R row tiling cuts CTA count 4-8x; d_start loop handles any D.
         D = p.shape[1]
         block_d = max(16, min(128, 1 << (D - 1).bit_length()))
-        block_r = 4 if D <= 64 else 8
+        block_r = SPARSE_BLOCK_R
         g_arg = grad.contiguous()
         num_rows = p.shape[0]
         num_ctas = (num_rows + block_r - 1) // block_r
         has_keep = keep_tensor is not None
         keep_arg = keep_tensor if has_keep else p.data  # dummy when unused
+        has_clip = clip_coef is not None
+        clip_arg = (
+            clip_coef.detach().to(dtype=torch.float32, device=p.device).contiguous()
+            if has_clip
+            else p.data  # dummy pointer, unused when HAS_CLIP_COEF=False
+        )
         _row_sparse_adamw_dense_kernel[(num_ctas,)](
             p.data,
             g_arg,
@@ -426,6 +596,7 @@ def row_sparse_adamw_step_param(
             exp_avg_sq,
             row_step,
             keep_arg,
+            clip_arg,
             num_rows,
             D,
             p.data.stride(0),
@@ -437,7 +608,9 @@ def row_sparse_adamw_step_param(
             beta2,
             eps,
             weight_decay,
+            _row_step_max_for(row_step),
             HAS_KEEP=has_keep,
+            HAS_CLIP_COEF=has_clip,
             BLOCK_D=block_d,
             BLOCK_R=block_r,
             num_warps=_triton_num_warps(block_d),
@@ -472,6 +645,12 @@ def row_sparse_adamw_step_param(
         D = p.shape[1]
         block_d = min(128, max(16, 1 << (D - 1).bit_length()))
         g_arg = active_grads.contiguous()
+        has_clip = clip_coef is not None
+        clip_arg = (
+            clip_coef.detach().to(dtype=torch.float32, device=p.device).contiguous()
+            if has_clip
+            else p.data  # dummy pointer, unused when HAS_CLIP_COEF=False
+        )
         _row_sparse_adamw_kernel[(num_active,)](
             p.data,
             g_arg,
@@ -490,7 +669,10 @@ def row_sparse_adamw_step_param(
             beta2,
             eps,
             weight_decay,
+            clip_arg,
+            _row_step_max_for(row_step),
             G_INDEXED_BY_ROW_ID=g_indexed_by_row_id,
+            HAS_CLIP_COEF=has_clip,
             BLOCK_D=block_d,
             num_warps=_triton_num_warps(block_d),
         )
@@ -500,19 +682,39 @@ def row_sparse_adamw_step_param(
             if g_indexed_by_row_id
             else active_grads
         )
-        _row_sparse_adamw_pytorch(
-            p,
-            active_rows,
-            g_sel,
-            exp_avg,
-            exp_avg_sq,
-            row_step,
-            lr=lr,
-            beta1=beta1,
-            beta2=beta2,
-            eps=eps,
-            weight_decay=weight_decay,
-        )
+        if clip_coef is not None:
+            # B6 fold on the fallback path: same dtype rounding as the trainer's
+            # old in-place .grad.mul_(coef) pre-scaling.
+            g_sel = g_sel * clip_coef.to(dtype=g_sel.dtype)
+        if _ENGRAM_INT8_V:
+            _row_sparse_adamw_pytorch_int8v(
+                p,
+                active_rows,
+                g_sel,
+                exp_avg,
+                state["exp_avg_sq"],
+                state["exp_avg_sq_scale"],
+                row_step,
+                lr=lr,
+                beta1=beta1,
+                beta2=beta2,
+                eps=eps,
+                weight_decay=weight_decay,
+            )
+        else:
+            _row_sparse_adamw_pytorch(
+                p,
+                active_rows,
+                g_sel,
+                exp_avg,
+                exp_avg_sq,
+                row_step,
+                lr=lr,
+                beta1=beta1,
+                beta2=beta2,
+                eps=eps,
+                weight_decay=weight_decay,
+            )
 
 
 @torch.no_grad()
@@ -532,7 +734,12 @@ def row_sparse_lazy_lion_step_param(
     Mathematically identical to `optim.row_sparse_lazy_lion_step_param`: tracks a single
     BF16 momentum buffer `m` in `state["exp_avg"]`, updates `p` only on rows with any
     non-zero grad element (dormant rows stay bit-exact), and applies
-    `p -= lr * clip_coef * (sign(beta1*m + (1-beta1)*g) + weight_decay * p)` on active rows.
+    `p -= lr * (sign(beta1*m + (1-beta1)*g) + weight_decay * p)` on active rows.
+
+    `clip_coef` (B6 fold, 0-d device tensor or None) scales the GRAD -- both in the
+    sign() direction and in the momentum update -- matching the trainer's old
+    in-place `.grad.mul_(coef)` pre-scaling bit-exactly (it previously scaled
+    eff_lr, which is NOT equivalent for Lion; no caller used that form).
 
     On CUDA with Triton available and dense 2D grads, dispatches to
     `_row_sparse_lazy_lion_dense_kernel` (BLOCK_R rows per CTA, d_start loop over D,
@@ -580,7 +787,7 @@ def row_sparse_lazy_lion_step_param(
     if use_triton:
         D = p.shape[1]
         block_d = max(16, min(128, 1 << (D - 1).bit_length()))
-        block_r = 4 if D <= 64 else 8
+        block_r = SPARSE_BLOCK_R
         g_arg = grad.contiguous()
         num_rows = p.shape[0]
         num_ctas = (num_rows + block_r - 1) // block_r
@@ -622,6 +829,10 @@ def row_sparse_lazy_lion_step_param(
         g_coal = g.coalesce()
         indices = g_coal.indices()
         values = g_coal.values()  # (nnz, D)
+        if clip_coef is not None:
+            # B6 fold: same dtype rounding as the trainer's old in-place
+            # .grad.values().mul_(coef) pre-scaling.
+            values = values * clip_coef.to(dtype=values.dtype)
         if values.numel() == 0:
             return
         nz = values.ne(0).any(dim=-1)
@@ -639,15 +850,16 @@ def row_sparse_lazy_lion_step_param(
         upd = c_t.sign()
         if weight_decay != 0.0:
             upd = upd + weight_decay * p_rows
-        eff_lr = lr
-        if clip_coef is not None:
-            eff_lr = lr * float(clip_coef.detach().float().item())
-        new_p_rows = p_rows - eff_lr * upd
+        new_p_rows = p_rows - lr * upd
         new_m_rows = m_rows.mul(beta2).add(g_rows, alpha=1.0 - beta2)
         p.detach().index_copy_(0, row_ids, new_p_rows.to(dtype=p.dtype))
         m_bf16.index_copy_(0, row_ids, new_m_rows.to(dtype=torch.bfloat16))
         return
 
+    if clip_coef is not None:
+        # B6 fold on the dense fallback: scale the grad with the same dtype
+        # rounding as the trainer's old in-place pre-scaling.
+        g = g * clip_coef.to(dtype=g.dtype)
     active = g.ne(0).any(dim=-1, keepdim=True)
     m_f = m_bf16.float()
     g_f = g.float()
@@ -655,10 +867,7 @@ def row_sparse_lazy_lion_step_param(
     upd = c_t.sign()
     if weight_decay != 0.0:
         upd = upd + weight_decay * p.float()
-    eff_lr = lr
-    if clip_coef is not None:
-        eff_lr = lr * float(clip_coef.detach().float().item())
-    new_p = torch.where(active, p.float() - eff_lr * upd, p.float())
+    new_p = torch.where(active, p.float() - lr * upd, p.float())
     new_m = torch.where(active, m_f.mul(beta2).add(g_f, alpha=1.0 - beta2), m_f)
     p.copy_(new_p.to(dtype=p.dtype))
     m_bf16.copy_(new_m.to(dtype=torch.bfloat16))
@@ -706,6 +915,7 @@ class RowSparseAdamW(Optimizer):
             beta1, beta2 = float(group["betas"][0]), float(group["betas"][1])
             eps = float(group["eps"])
             wd = float(group["weight_decay"])
+            clip_coef = group.get("clip_coef")  # B6 fold (set by the trainer)
 
             for p in group["params"]:
                 if p.grad is None:
@@ -718,6 +928,7 @@ class RowSparseAdamW(Optimizer):
                     beta2=beta2,
                     eps=eps,
                     weight_decay=wd,
+                    clip_coef=clip_coef,
                     found_inf=found_inf,
                 )
 
