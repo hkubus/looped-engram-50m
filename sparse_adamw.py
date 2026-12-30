@@ -153,53 +153,49 @@ if HAS_TRITON:
 
         for r in range(0, BLOCK_R):
             row_id = (row_base + r).to(tl.int64)
-            if row_id >= num_rows:
-                return
+            if row_id < num_rows:
+                # Check if any element in this row has non-zero grad (over all D chunks).
+                has_nz = tl.zeros([], dtype=tl.int32)
+                for d_start in range(0, D, BLOCK_D):
+                    d_offs = d_start + tl.arange(0, BLOCK_D)
+                    d_mask = d_offs < D
+                    g_chk = tl.load(G_ptr + row_id * stride_g + d_offs, mask=d_mask, other=0.0).to(tl.float32)
+                    has_nz = has_nz | tl.sum((g_chk != 0.0).to(tl.int32), axis=0)
+                if has_nz != 0:
+                    step = tl.load(STEP_ptr + row_id).to(tl.int64) + 1
+                    tl.store(STEP_ptr + row_id, step)
 
-            # Check if any element in this row has non-zero grad (over all D chunks).
-            has_nz = tl.zeros([], dtype=tl.int32)
-            for d_start in range(0, D, BLOCK_D):
-                d_offs = d_start + tl.arange(0, BLOCK_D)
-                d_mask = d_offs < D
-                g_chk = tl.load(G_ptr + row_id * stride_g + d_offs, mask=d_mask, other=0.0).to(tl.float32)
-                has_nz = has_nz | tl.sum((g_chk != 0.0).to(tl.int32), axis=0)
-            if has_nz == 0:
-                continue
+                    step_f = step.to(tl.float32)
+                    bc1 = 1.0 - tl.exp2(step_f * tl.log2(beta1))
+                    bc2 = 1.0 - tl.exp2(step_f * tl.log2(beta2))
+                    step_size = lr / bc1
+                    inv_sqrt_bc2 = tl.rsqrt(bc2)
 
-            step = tl.load(STEP_ptr + row_id).to(tl.int64) + 1
-            tl.store(STEP_ptr + row_id, step)
+                    for d_start in range(0, D, BLOCK_D):
+                        d_offs = d_start + tl.arange(0, BLOCK_D)
+                        d_mask = d_offs < D
 
-            step_f = step.to(tl.float32)
-            bc1 = 1.0 - tl.exp2(step_f * tl.log2(beta1))
-            bc2 = 1.0 - tl.exp2(step_f * tl.log2(beta2))
-            step_size = lr / bc1
-            inv_sqrt_bc2 = tl.rsqrt(bc2)
+                        p_ptrs = P_ptr + row_id * stride_p + d_offs
+                        g_ptrs = G_ptr + row_id * stride_g + d_offs
+                        m_ptrs = M_ptr + row_id * stride_m + d_offs
+                        v_ptrs = V_ptr + row_id * stride_v + d_offs
 
-            for d_start in range(0, D, BLOCK_D):
-                d_offs = d_start + tl.arange(0, BLOCK_D)
-                d_mask = d_offs < D
+                        p = tl.load(p_ptrs, mask=d_mask, other=0.0).to(tl.float32)
+                        g = tl.load(g_ptrs, mask=d_mask, other=0.0).to(tl.float32)
+                        m = tl.load(m_ptrs, mask=d_mask, other=0.0).to(tl.float32)
+                        v = tl.load(v_ptrs, mask=d_mask, other=0.0).to(tl.float32)
 
-                p_ptrs = P_ptr + row_id * stride_p + d_offs
-                g_ptrs = G_ptr + row_id * stride_g + d_offs
-                m_ptrs = M_ptr + row_id * stride_m + d_offs
-                v_ptrs = V_ptr + row_id * stride_v + d_offs
+                        if weight_decay != 0.0:
+                            p = p * (1.0 - lr * weight_decay)
 
-                p = tl.load(p_ptrs, mask=d_mask, other=0.0).to(tl.float32)
-                g = tl.load(g_ptrs, mask=d_mask, other=0.0).to(tl.float32)
-                m = tl.load(m_ptrs, mask=d_mask, other=0.0).to(tl.float32)
-                v = tl.load(v_ptrs, mask=d_mask, other=0.0).to(tl.float32)
+                        m = beta1 * m + (1.0 - beta1) * g
+                        v = beta2 * v + (1.0 - beta2) * (g * g)
+                        denom = tl.sqrt(v) * inv_sqrt_bc2 + eps
+                        p = p - step_size * (m / denom)
 
-                if weight_decay != 0.0:
-                    p = p * (1.0 - lr * weight_decay)
-
-                m = beta1 * m + (1.0 - beta1) * g
-                v = beta2 * v + (1.0 - beta2) * (g * g)
-                denom = tl.sqrt(v) * inv_sqrt_bc2 + eps
-                p = p - step_size * (m / denom)
-
-                tl.store(p_ptrs, p.to(P_ptr.dtype.element_ty), mask=d_mask)
-                tl.store(m_ptrs, m.to(M_ptr.dtype.element_ty), mask=d_mask)
-                tl.store(v_ptrs, v.to(V_ptr.dtype.element_ty), mask=d_mask)
+                        tl.store(p_ptrs, p.to(P_ptr.dtype.element_ty), mask=d_mask)
+                        tl.store(m_ptrs, m.to(M_ptr.dtype.element_ty), mask=d_mask)
+                        tl.store(v_ptrs, v.to(V_ptr.dtype.element_ty), mask=d_mask)
 
     @triton.jit
     def _row_sparse_lazy_lion_dense_kernel(
@@ -248,42 +244,38 @@ if HAS_TRITON:
 
         for r in range(0, BLOCK_R):
             row_id = (row_base + r).to(tl.int64)
-            if row_id >= num_rows:
-                return
+            if row_id < num_rows:
+                # Check if any element in this row has non-zero grad (over all D chunks).
+                has_nz = tl.zeros([], dtype=tl.int32)
+                for d_start in range(0, D, BLOCK_D):
+                    d_offs = d_start + tl.arange(0, BLOCK_D)
+                    d_mask = d_offs < D
+                    g_chk = tl.load(G_ptr + row_id * stride_g + d_offs, mask=d_mask, other=0.0).to(tl.float32)
+                    has_nz = has_nz | tl.sum((g_chk != 0.0).to(tl.int32), axis=0)
+                if has_nz != 0:
+                    for d_start in range(0, D, BLOCK_D):
+                        d_offs = d_start + tl.arange(0, BLOCK_D)
+                        d_mask = d_offs < D
 
-            # Check if any element in this row has non-zero grad (over all D chunks).
-            has_nz = tl.zeros([], dtype=tl.int32)
-            for d_start in range(0, D, BLOCK_D):
-                d_offs = d_start + tl.arange(0, BLOCK_D)
-                d_mask = d_offs < D
-                g_chk = tl.load(G_ptr + row_id * stride_g + d_offs, mask=d_mask, other=0.0).to(tl.float32)
-                has_nz = has_nz | tl.sum((g_chk != 0.0).to(tl.int32), axis=0)
-            if has_nz == 0:
-                continue
+                        p_ptrs = P_ptr + row_id * stride_p + d_offs
+                        g_ptrs = G_ptr + row_id * stride_g + d_offs
+                        m_ptrs = M_ptr + row_id * stride_m + d_offs
 
-            for d_start in range(0, D, BLOCK_D):
-                d_offs = d_start + tl.arange(0, BLOCK_D)
-                d_mask = d_offs < D
+                        p = tl.load(p_ptrs, mask=d_mask, other=0.0).to(tl.float32)
+                        g = tl.load(g_ptrs, mask=d_mask, other=0.0).to(tl.float32)
+                        m = tl.load(m_ptrs, mask=d_mask, other=0.0).to(tl.float32)
 
-                p_ptrs = P_ptr + row_id * stride_p + d_offs
-                g_ptrs = G_ptr + row_id * stride_g + d_offs
-                m_ptrs = M_ptr + row_id * stride_m + d_offs
+                        # c_t = beta1 * m + (1 - beta1) * g ; update direction = sign(c_t)
+                        c_t = beta1 * m + (1.0 - beta1) * g
+                        upd = tl.where(c_t > 0.0, 1.0, tl.where(c_t < 0.0, -1.0, 0.0))
+                        if weight_decay != 0.0:
+                            upd = upd + weight_decay * p
+                        p = p - eff_lr * upd
+                        # m = beta2 * m + (1 - beta2) * g  (only on active rows)
+                        m = beta2 * m + (1.0 - beta2) * g
 
-                p = tl.load(p_ptrs, mask=d_mask, other=0.0).to(tl.float32)
-                g = tl.load(g_ptrs, mask=d_mask, other=0.0).to(tl.float32)
-                m = tl.load(m_ptrs, mask=d_mask, other=0.0).to(tl.float32)
-
-                # c_t = beta1 * m + (1 - beta1) * g ; update direction = sign(c_t)
-                c_t = beta1 * m + (1.0 - beta1) * g
-                upd = tl.where(c_t > 0.0, 1.0, tl.where(c_t < 0.0, -1.0, 0.0))
-                if weight_decay != 0.0:
-                    upd = upd + weight_decay * p
-                p = p - eff_lr * upd
-                # m = beta2 * m + (1 - beta2) * g  (only on active rows)
-                m = beta2 * m + (1.0 - beta2) * g
-
-                tl.store(p_ptrs, p.to(P_ptr.dtype.element_ty), mask=d_mask)
-                tl.store(m_ptrs, m.to(M_ptr.dtype.element_ty), mask=d_mask)
+                        tl.store(p_ptrs, p.to(P_ptr.dtype.element_ty), mask=d_mask)
+                        tl.store(m_ptrs, m.to(M_ptr.dtype.element_ty), mask=d_mask)
 
 
 def _row_sparse_adamw_pytorch(

@@ -3780,6 +3780,90 @@ def _ple_residual_setup_context(ctx, inputs, output):
     ctx.has_bias = gate_bias is not None
 
 
+@torch.library.custom_op(
+    "looped_engram::fused_ple_residual_bwd_prologue", mutates_args=()
+)
+def _fused_ple_residual_bwd_prologue_op(
+    dy2: torch.Tensor,
+    h2: torch.Tensor,
+    v2: torch.Tensor,
+    gate_weight: torch.Tensor,
+    gate_bias: Optional[torch.Tensor],
+    gamma: float,
+    needs_dv: bool,
+    needs_da: bool,
+) -> Tuple[torch.Tensor, torch.Tensor]:
+    """Custom op wrapper for `_ple_residual_bwd_prologue_kernel` so `torch.compile`
+    AOTAutograd traces backward cleanly with FakeTensors."""
+    N, dim = h2.shape
+    h2_c = h2.contiguous()
+    v2_c = v2.contiguous()
+    dy2_c = dy2.contiguous()
+    mm_dtype = h2_c.dtype
+    w_mm = (
+        gate_weight if gate_weight.dtype == mm_dtype else gate_weight.to(mm_dtype)
+    ).contiguous()
+    dv2 = (
+        torch.empty((N, dim), device=v2_c.device, dtype=v2_c.dtype)
+        if needs_dv
+        else torch.empty((1,), device=v2_c.device, dtype=v2_c.dtype)
+    )
+    da2 = (
+        torch.empty((N, dim), device=h2_c.device, dtype=torch.float32)
+        if needs_da
+        else torch.empty((1,), device=h2_c.device, dtype=torch.float32)
+    )
+
+    BLOCK_N = 128
+    BLOCK_D = 64 if dim >= 64 else (32 if dim >= 32 else 16)
+    grid = (triton.cdiv(dim, BLOCK_D), triton.cdiv(N, BLOCK_N))
+    _ple_residual_bwd_prologue_kernel[grid](
+        dy2_c,
+        h2_c,
+        v2_c,
+        w_mm,
+        gate_bias.contiguous() if gate_bias is not None else w_mm,
+        dv2,
+        da2,
+        N,
+        dim,
+        float(gamma),
+        HAS_BIAS=gate_bias is not None,
+        USE_IEEE=(mm_dtype == torch.float32),
+        NEEDS_DV=bool(needs_dv),
+        NEEDS_DA=bool(needs_da),
+        BLOCK_N=BLOCK_N,
+        BLOCK_D=BLOCK_D,
+        num_warps=4,
+    )
+    return dv2, da2
+
+
+@_fused_ple_residual_bwd_prologue_op.register_fake
+def _fused_ple_residual_bwd_prologue_fake(
+    dy2: torch.Tensor,
+    h2: torch.Tensor,
+    v2: torch.Tensor,
+    gate_weight: torch.Tensor,
+    gate_bias: Optional[torch.Tensor],
+    gamma: float,
+    needs_dv: bool,
+    needs_da: bool,
+) -> Tuple[torch.Tensor, torch.Tensor]:
+    N, dim = h2.shape
+    dv2 = (
+        torch.empty((N, dim), device=v2.device, dtype=v2.dtype)
+        if needs_dv
+        else torch.empty((1,), device=v2.device, dtype=v2.dtype)
+    )
+    da2 = (
+        torch.empty((N, dim), device=h2.device, dtype=torch.float32)
+        if needs_da
+        else torch.empty((1,), device=h2.device, dtype=torch.float32)
+    )
+    return dv2, da2
+
+
 def _ple_residual_backward(ctx, grad_out):
     """Exact backward for y = gamma * sigmoid(h_n @ W^T + b) * v.
 
@@ -3789,7 +3873,7 @@ def _ple_residual_backward(ctx, grad_out):
       dh  = da @ W
       dW  = da^T @ h_n
       db  = sum(da, over all but last dim)
-    On CUDA with Triton and dim % 16 == 0, runs the fused backward prologue kernel
+    On CUDA with Triton and dim % 16 == 0, runs the fused backward prologue custom op
     to recompute s in registers and emit native dv + fp32 da in a single pass.
     """
     h_n, v, gate_weight, gate_bias = ctx.saved_tensors
@@ -3807,36 +3891,18 @@ def _ple_residual_backward(ctx, grad_out):
     dim = orig_shape[-1]
 
     if _ple_triton_eligible(h_n, v, gate_weight, gate_bias) and grad_out.device == h_n.device:
-        h2 = h_n.reshape(-1, dim).contiguous()
-        v2 = v.reshape(-1, dim).contiguous()
-        dy2 = grad_out.reshape(-1, dim).contiguous()
-        N = h2.shape[0]
-        mm_dtype = h2.dtype
-        w_mm = (gate_weight if gate_weight.dtype == mm_dtype else gate_weight.to(mm_dtype)).contiguous()
-        dv2 = torch.empty(v2.shape, device=v2.device, dtype=v2.dtype) if needs_dv else torch.empty((1,), device=v2.device, dtype=v2.dtype)
-        da2 = torch.empty((N, dim), device=h2.device, dtype=torch.float32) if needs_da else torch.empty((1,), device=h2.device, dtype=torch.float32)
-
-        BLOCK_N = 128
-        BLOCK_D = 64 if dim >= 64 else (32 if dim >= 32 else 16)
-        grid = (triton.cdiv(dim, BLOCK_D), triton.cdiv(N, BLOCK_N))
-        _ple_residual_bwd_prologue_kernel[grid](
+        h2 = h_n.reshape(-1, dim)
+        v2 = v.reshape(-1, dim)
+        dy2 = grad_out.reshape(-1, dim)
+        dv2, da2 = _fused_ple_residual_bwd_prologue_op(
             dy2,
             h2,
             v2,
-            w_mm,
-            gate_bias.contiguous() if gate_bias is not None else w_mm,
-            dv2,
-            da2,
-            N,
-            dim,
+            gate_weight,
+            gate_bias,
             gamma,
-            HAS_BIAS=gate_bias is not None,
-            USE_IEEE=(mm_dtype == torch.float32),
-            NEEDS_DV=needs_dv,
-            NEEDS_DA=needs_da,
-            BLOCK_N=BLOCK_N,
-            BLOCK_D=BLOCK_D,
-            num_warps=4,
+            needs_dv,
+            needs_da,
         )
         dv = dv2.view(orig_shape) if needs_dv else None
         dh = None
