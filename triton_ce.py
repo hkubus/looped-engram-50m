@@ -1677,7 +1677,7 @@ if HAS_TRITON:
         reset_to_zero=["DC_ptr"],
     )
     @triton.jit
-    def _quad_rbf_ce_dx_kernel(
+    def cutlass_quad_rbf_ce_dx_kernel(
         H_ptr,
         Q_ptr,
         W_ptr,
@@ -1883,13 +1883,15 @@ if HAS_TRITON:
             dc_n = tl.where(valid, (dc_dense - dc_target) * scale, 0.0)
             tl.atomic_add(DC_ptr, tl.sum(dc_n))
 
+    _quad_rbf_ce_dx_kernel = cutlass_quad_rbf_ce_dx_kernel
+
     @triton.autotune(
         configs=_DW_CONFIGS,
         key=["N_BUCKET", "V", "D_PAD", "USE_IEEE", "PROB_SCALE", "HAS_BIAS", "NEEDS_DW", "NEEDS_DW2", "NEEDS_DB", "FUSE_DW2"],
         prune_configs_by={"early_config_prune": _prune_quad_dw_configs},
     )
     @triton.jit
-    def _quad_rbf_ce_dw_kernel(
+    def cutlass_quad_rbf_ce_dw_kernel(
         H_ptr,
         Q_ptr,
         W_ptr,
@@ -2087,6 +2089,8 @@ if HAS_TRITON:
                 tl.store(dw2_ptrs, dw2_out, mask=v_mask[:, None] & d_mask[None, :])
         if NEEDS_DB:
             tl.store(DB_ptr + v_offs, db_acc * scale, mask=v_mask)
+
+    _quad_rbf_ce_dw_kernel = cutlass_quad_rbf_ce_dw_kernel
 
     # -----------------------------------------------------------------------
     # Dual-exit Signed Hermite-2 Quad-RBF fused CE kernels.
@@ -7221,7 +7225,7 @@ def _triton_quad_rbf_ce_bwd_op(
             )
         else:
             grid_n = lambda meta: (triton.cdiv(N, meta["BLOCK_N"]),)
-            _quad_rbf_ce_dx_kernel[grid_n](
+            cutlass_quad_rbf_ce_dx_kernel[grid_n](
                 h_mm, q_mm, w_mm, w2_mean, b_arg, t_c, lse_c, scale_buf,
                 dh, dq, dc_buf,
                 N, V, D,
@@ -7291,7 +7295,7 @@ def _triton_quad_rbf_ce_bwd_op(
         else:
             colsum = torch.empty((1,), dtype=torch.float32, device=device)
         grid_v = lambda meta: (triton.cdiv(V, meta["BLOCK_V"]),)
-        _quad_rbf_ce_dw_kernel[grid_v](
+        cutlass_quad_rbf_ce_dw_kernel[grid_v](
             h_mm, q_mm, w_mm, w2_mean, b_arg, lse_c, scale_buf,
             dw_fp32, dw2_fp32, db_fp32, colsum,
             N, V, D,
