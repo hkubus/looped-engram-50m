@@ -74,6 +74,7 @@ class AblationRow:
     tok_s: float = 0.0
     mfu_fp32acc_pct: float = 0.0
     mfu_bf16acc_pct: float = 0.0
+    mfu_fp8_pct: float = 0.0
     peak_vram_gib: float = 0.0
     peak_vram_reserved_gib: float = 0.0
     note: str = ""
@@ -131,6 +132,12 @@ def _flush_l2(device: torch.device, mib: int = 160) -> None:
 def verify_cuda_parity(device: torch.device, variant: str = "looped_engram_50m") -> dict[str, Any]:
     """Verify exact forward + backward gradient parity on CUDA before running benchmarks."""
     print(f"\n=== 1. CUDA Numerical Parity Gate ({variant}) ===", flush=True)
+    # Disable TF32 inside the parity gate so the fp32 reference is true fp32,
+    # not TF32-polluted. The outer benchmark re-enables TF32 after this returns.
+    prev_matmul_tf32 = torch.backends.cuda.matmul.allow_tf32
+    prev_cudnn_tf32 = torch.backends.cudnn.allow_tf32
+    torch.backends.cuda.matmul.allow_tf32 = False
+    torch.backends.cudnn.allow_tf32 = False
     torch.manual_seed(42)
     report: dict[str, Any] = {}
     cfg_t = get_preset_config(variant)
@@ -487,6 +494,9 @@ def verify_cuda_parity(device: torch.device, variant: str = "looped_engram_50m")
     del m_fast, m_ref, opt_fast, opt_ref
     gc.collect()
     torch.cuda.empty_cache()
+    # Restore the caller's TF32 settings after the parity gate.
+    torch.backends.cuda.matmul.allow_tf32 = prev_matmul_tf32
+    torch.backends.cudnn.allow_tf32 = prev_cudnn_tf32
     return report
 
 
@@ -792,6 +802,7 @@ def _run_e2e_config(
     steps: int,
     gpu_tflops_fp32acc: float,
     gpu_tflops_bf16acc: float,
+    gpu_tflops_fp8: float = 2012.0,
     variant: str = "looped_engram_50m",
 ) -> AblationRow:
     gc.collect()
@@ -941,6 +952,10 @@ def _run_e2e_config(
         row.tok_s = round(tok_s, 1)
         row.mfu_fp32acc_pct = round(100.0 * achieved_tflops / gpu_tflops_fp32acc, 1)
         row.mfu_bf16acc_pct = round(100.0 * achieved_tflops / gpu_tflops_bf16acc, 1)
+        if use_fp8:
+            # FP8 MFU uses the FP8 peak denominator, not the BF16 peak (which
+            # would misreport FP8 MFU as 2x too high).
+            row.mfu_fp8_pct = round(100.0 * achieved_tflops / gpu_tflops_fp8, 1)
         row.peak_vram_gib = round(torch.cuda.max_memory_allocated(device) / (1024**3), 2)
         row.peak_vram_reserved_gib = round(torch.cuda.max_memory_reserved(device) / (1024**3), 2)
         if cg_runner is not None:
@@ -984,6 +999,7 @@ def main() -> None:
     p.add_argument("--steps", type=int, default=12)
     p.add_argument("--gpu-tflops-fp32acc", type=float, default=503.0, help="Blackwell BF16 w/ FP32-acc peak TFLOPS")
     p.add_argument("--gpu-tflops-bf16acc", type=float, default=1006.0, help="Blackwell BF16 w/ BF16-acc peak TFLOPS")
+    p.add_argument("--gpu-tflops-fp8", type=float, default=2012.0, help="Blackwell FP8 w/ FP32-acc peak TFLOPS (for FP8 MFU denominator)")
     p.add_argument("--skip-micro", action="store_true")
     p.add_argument("--json-out", type=str, default="")
     args = p.parse_args()
@@ -1082,6 +1098,7 @@ def main() -> None:
             steps=args.steps,
             gpu_tflops_fp32acc=args.gpu_tflops_fp32acc,
             gpu_tflops_bf16acc=args.gpu_tflops_bf16acc,
+            gpu_tflops_fp8=args.gpu_tflops_fp8,
             variant=variant,
         )
         ablation_rows.append(r)

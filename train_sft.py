@@ -11,6 +11,7 @@ Features:
 from __future__ import annotations
 
 import argparse
+import inspect
 import json
 import pickle
 import queue
@@ -1871,6 +1872,9 @@ def train_sft(
             flush=True,
         )
 
+    # Whether the optimizer accepts a device-side found_inf skip flag.
+    _step_takes_found_inf = "found_inf" in inspect.signature(optimizer.step).parameters
+
     use_inductor_cudagraphs = (
         use_cuda
         and (not args.no_compile)
@@ -2146,31 +2150,45 @@ def train_sft(
                     loss.backward()
                 accum_loss.add_(out.loss.detach().float() * mb_weight)
 
-            step_ok = True
+            # Device-side finiteness guard: compute the skip flag on GPU and
+            # forward it to optimizers that accept found_inf (MuonAdamW), so a
+            # non-finite step is an exact no-op with zero D2H sync. The host
+            # only reads the flag back on log steps for the warning message.
+            step_nonfinite: Optional[torch.Tensor] = None
             if args.grad_clip > 0:
                 if scaler.is_enabled():
                     scaler.unscale_(optimizer)
                 total_norm = torch.nn.utils.clip_grad_norm_(model.parameters(), args.grad_clip)
-                if not scaler.is_enabled() and not bool(torch.isfinite(total_norm).item()):
-                    step_ok = False
-                    print(
-                        f"[sft-warn] step={step} non-finite grad_norm={total_norm}; skipping step",
-                        flush=True,
-                    )
+                if not scaler.is_enabled():
+                    step_nonfinite = ~torch.isfinite(total_norm)
             elif not scaler.is_enabled():
                 grads = [p.grad for p in model.parameters() if p.grad is not None]
                 if grads:
                     total_norm = torch.linalg.vector_norm(
                         torch.stack([torch.linalg.vector_norm(g.detach().float()) for g in grads])
                     )
-                    if not bool(torch.isfinite(total_norm).item()):
-                        step_ok = False
-                        print(
-                            f"[sft-warn] step={step} non-finite grad_norm={total_norm}; skipping step",
-                            flush=True,
-                        )
+                    step_nonfinite = ~torch.isfinite(total_norm)
 
-            if step_ok:
+            if step_nonfinite is not None and _step_takes_found_inf:
+                # Device-side skip: the optimizer no-ops internally on
+                # found_inf=1. Host only reads the flag on log steps.
+                if scaler.is_enabled():
+                    scaler.step(optimizer)
+                    scaler.update()
+                else:
+                    optimizer.step(found_inf=step_nonfinite)
+                raw_model = unwrap_model(model)
+                if getattr(raw_model, "quad_c_det", None) is not None:
+                    raw_model.project_quad_c_det_()
+            elif step_nonfinite is not None and bool(step_nonfinite.item()):
+                # Fallback for optimizers without found_inf support: host-side
+                # skip (one D2H sync, only on this compatibility path).
+                print(
+                    f"[sft-warn] step={step} non-finite grad_norm; skipping step",
+                    flush=True,
+                )
+                optimizer.zero_grad(set_to_none=True)
+            else:
                 if scaler.is_enabled():
                     scaler.step(optimizer)
                     scaler.update()
@@ -2183,8 +2201,6 @@ def train_sft(
                 raw_model = unwrap_model(model)
                 if getattr(raw_model, "quad_c_det", None) is not None:
                     raw_model.project_quad_c_det_()
-            else:
-                optimizer.zero_grad(set_to_none=True)
 
             if pack_mode:
                 tokens_seen += tokens_per_step

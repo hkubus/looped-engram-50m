@@ -1022,18 +1022,43 @@ def generate_on_policy_gkd_batch(
         student.eval()
         gen_cols: list[list[int]] = [[] for _ in range(B)]
         finished = [False] * B
+        raw_student = unwrap_model(student)
+        supports_final_h = (
+            "return_final_hidden" in inspect.signature(student.forward).parameters
+            and hasattr(raw_student, "_project_logits_from_emb")
+        )
         try:
             with torch.no_grad(), autocast_ctx():
-                out = student(
-                    padded_prompts,
-                    num_loops=num_loops,
-                    return_logits=True,
-                    use_cache=True,
-                    attention_mask=attn_mask,
-                )
-                cache = out.past_key_values
-                assert out.logits is not None
-                next_logits = out.logits[:, -1, :]
+                if supports_final_h:
+                    # Prefill optimization: project only the final prompt token
+                    # hidden state instead of materializing (B, max_p, vocab_size)
+                    # logits (2.0-7.6 GiB at vocab=248320). Quad-RBF models must
+                    # also project the quad hidden state (q_emb).
+                    out = student(
+                        padded_prompts,
+                        num_loops=num_loops,
+                        return_logits=False,
+                        return_final_hidden=True,
+                        use_cache=True,
+                        attention_mask=attn_mask,
+                    )
+                    cache = out.past_key_values
+                    q_last = getattr(out, "final_quad_hidden", None)
+                    next_logits = raw_student._project_logits_from_emb(
+                        out.final_hidden[:, -1, :],
+                        q_last[:, -1, :] if q_last is not None else None,
+                    )
+                else:
+                    out = student(
+                        padded_prompts,
+                        num_loops=num_loops,
+                        return_logits=True,
+                        use_cache=True,
+                        attention_mask=attn_mask,
+                    )
+                    cache = out.past_key_values
+                    assert out.logits is not None
+                    next_logits = out.logits[:, -1, :]
                 for step_i in range(gen_steps):
                     next_tok = _sample_gkd_next_token(
                         next_logits, temperature=temperature, top_p=top_p
@@ -1053,6 +1078,8 @@ def generate_on_policy_gkd_batch(
                         (attn_mask, torch.ones((B, 1), dtype=torch.bool, device=device)),
                         dim=1,
                     )
+                    # Decode steps are T=1: [B, 1, V] logits are small, keep the
+                    # simple return_logits path for the incremental forward.
                     out = student(
                         next_tok,
                         num_loops=num_loops,
@@ -2166,8 +2193,15 @@ def train_kd(
                 )
         if "return_logz" in inspect.signature(stream_cls.__init__).parameters:
             try:
-                if _probe_shards and all(
-                    read_logit_shard_header(p).has_logz for p in _probe_shards
+                # Skip return_logz at T=1.0: teacher_logZ is unused when
+                # temperature == 1.0 (the logZ correction term cancels), so
+                # loading it only inflates shard-read bytes by 56-59%.
+                if (
+                    float(args.temperature) != 1.0
+                    and _probe_shards
+                    and all(
+                        read_logit_shard_header(p).has_logz for p in _probe_shards
+                    )
                 ):
                     offline_kwargs["return_logz"] = True
                     offline_has_logz = True
