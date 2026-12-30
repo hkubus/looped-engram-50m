@@ -553,6 +553,18 @@ def _unique_tmp_path(target: Path) -> Path:
     return target.with_name(f"{target.name}.{os.getpid()}.{uuid.uuid4().hex[:8]}.tmp")
 
 
+def _curl_config_quote(value: str) -> str:
+    """Escape one value for a curl `--config -` double-quoted string (P1-23).
+
+    curl config files treat `\\` and `\"` as escapes inside double quotes; a raw
+    quote truncated the header (repro: `X-Test: a"b` arrived at the server as
+    `a`) and a raw newline injects extra config lines. CR/LF are rejected.
+    """
+    if "\n" in value or "\r" in value:
+        raise ValueError(f"refusing to put a newline in a curl config value: {value!r}")
+    return value.replace("\\", "\\\\").replace('"', '\\"')
+
+
 def _cp_hkub_auth_headers() -> dict[str, str]:
     """Resolve CP_HKUB_* backup auth without ever exposing secrets in argv.
 
@@ -578,7 +590,14 @@ def _cp_hkub_auth_headers() -> dict[str, str]:
     extra = os.environ.get("CP_HKUB_HEADER", "").strip()
     if extra and ":" in extra:
         k, v = extra.split(":", 1)
-        headers[k.strip()] = v.strip()
+        k = k.strip()
+        v = v.strip()
+        if not k or any(c in k or c in v for c in ("\n", "\r")):
+            # P1-23: reject header injection via CP_HKUB_HEADER instead of
+            # passing it through to the curl config stream.
+            print(f"[backup-url] warning: ignoring invalid CP_HKUB_HEADER {extra!r}", flush=True)
+        else:
+            headers[k] = v
     return headers
 
 
@@ -634,9 +653,12 @@ def backup_checkpoint(
             stdin_data: Optional[str] = None
             if headers:
                 # curl --config - reads options from stdin: the auth header never
-                # appears in the process argument list.
+                # appears in the process argument list. P1-23: escape backslashes
+                # and quotes (curl config string syntax) so a value can neither
+                # truncate the header nor inject extra config lines.
                 stdin_data = "\n".join(
-                    f'header = "{k}: {v}"' for k, v in headers.items()
+                    f'header = "{_curl_config_quote(k)}: {_curl_config_quote(v)}"'
+                    for k, v in headers.items()
                 ) + "\n"
                 cmd += ["--config", "-"]
             cmd += ["-T", str(path), url]
@@ -681,6 +703,7 @@ class _AsyncBackupManager:
         self._busy: bool = False
         self._thread: Optional[threading.Thread] = None
         self._error: Optional[BaseException] = None
+        self._stop: bool = False
         self.dropped: int = 0
 
     def submit(self, path: Path, backup_dir: str = "", backup_url: str = "") -> None:
@@ -699,6 +722,7 @@ class _AsyncBackupManager:
                 self.dropped += 1
             self._pending = (path, backup_dir, backup_url)
             if self._thread is None or not self._thread.is_alive():
+                self._stop = False  # P1-22: restarting after close() clears the sentinel
                 self._thread = threading.Thread(
                     target=self._run, daemon=True, name="ckpt-backup"
                 )
@@ -708,8 +732,10 @@ class _AsyncBackupManager:
     def _run(self) -> None:
         while True:
             with self._cond:
-                while self._pending is None:
+                while self._pending is None and not self._stop:
                     self._cond.wait()
+                if self._pending is None and self._stop:
+                    return  # P1-22: stop sentinel -- exit the worker loop
                 item = self._pending
                 self._pending = None
                 self._busy = True
@@ -724,16 +750,40 @@ class _AsyncBackupManager:
                 with self._cond:
                     self._busy = False
                     self._cond.notify_all()
+            # P1-22: drop payload references so the idle worker frame does not
+            # retain the last checkpoint while it waits for the next submit.
+            del item, path, backup_dir, backup_url
 
     def join(self) -> None:
-        """Block until the pending/in-flight backup completes. Re-raises errors."""
+        """Block until idle, stop the worker thread, re-raise background errors.
+
+        P1-22: join() now also terminates the worker (stop sentinel + thread
+        join) so no daemon thread or payload reference outlives training.
+        """
+        error: Optional[BaseException] = None
         with self._cond:
             while self._pending is not None or self._busy:
                 self._cond.wait()
             if self._error is not None:
-                err = self._error
+                error = self._error
                 self._error = None
-                raise RuntimeError(f"background checkpoint backup failed: {err}") from err
+        self.close()
+        if error is not None:
+            raise RuntimeError(f"background checkpoint backup failed: {error}") from error
+
+    def close(self) -> None:
+        """Stop the worker thread after any in-flight/pending item completes (P1-22)."""
+        with self._cond:
+            self._stop = True
+            self._cond.notify_all()
+        thread = self._thread
+        if (
+            thread is not None
+            and thread.is_alive()
+            and thread is not threading.current_thread()
+        ):
+            thread.join()
+        self._thread = None
 
 
 _ASYNC_BACKUP = _AsyncBackupManager()
@@ -761,6 +811,7 @@ class _AsyncCheckpointWriter:
         # Depth-1 handoff: (payload, path, hardlinks, rotate_keep, rotate_dir, backup_dir, backup_url)
         self._pending: Optional[tuple] = None
         self._busy: bool = False
+        self._stop: bool = False
 
     def wait_idle(self) -> None:
         """Wait until any in-flight save completes; re-raise recorded background errors."""
@@ -803,6 +854,7 @@ class _AsyncCheckpointWriter:
             )
             self._busy = True
             if self._thread is None or not self._thread.is_alive():
+                self._stop = False  # P1-22: restarting after close() clears the sentinel
                 self._thread = threading.Thread(
                     target=self._run, daemon=True, name="ckpt-writer"
                 )
@@ -812,8 +864,10 @@ class _AsyncCheckpointWriter:
     def _run(self) -> None:
         while True:
             with self._cond:
-                while self._pending is None:
+                while self._pending is None and not self._stop:
                     self._cond.wait()
+                if self._pending is None and self._stop:
+                    return  # P1-22: stop sentinel -- exit the worker loop
                 item = self._pending
                 self._pending = None
             payload, path, hardlinks, rotate_keep, rotate_dir, backup_dir, backup_url = item
@@ -827,6 +881,9 @@ class _AsyncCheckpointWriter:
                 with self._cond:
                     self._busy = False
                     self._cond.notify_all()
+            # P1-22: drop payload references so the idle worker frame does not
+            # retain the last checkpoint payload while it waits for work.
+            del item, payload, path, hardlinks, rotate_keep, rotate_dir, backup_dir, backup_url
 
     def _write(
         self,
@@ -860,8 +917,35 @@ class _AsyncCheckpointWriter:
             _ASYNC_BACKUP.submit(path, backup_dir=backup_dir, backup_url=backup_url)
 
     def join(self) -> None:
-        """Block until the pending save (if any) completes. Re-raises errors."""
-        self.wait_idle()
+        """Block until idle, stop the writer thread, re-raise background errors.
+
+        P1-22: join() now also terminates the worker (stop sentinel + thread
+        join) so no daemon thread or payload reference outlives training.
+        """
+        error: Optional[BaseException] = None
+        with self._cond:
+            while self._pending is not None or self._busy:
+                self._cond.wait()
+            if self._error is not None:
+                error = self._error
+                self._error = None
+        self.close()
+        if error is not None:
+            raise RuntimeError(f"background checkpoint save failed: {error}") from error
+
+    def close(self) -> None:
+        """Stop the writer thread after any in-flight save completes (P1-22)."""
+        with self._cond:
+            self._stop = True
+            self._cond.notify_all()
+        thread = self._thread
+        if (
+            thread is not None
+            and thread.is_alive()
+            and thread is not threading.current_thread()
+        ):
+            thread.join()
+        self._thread = None
 
 
 class EmaShadow:
@@ -987,12 +1071,19 @@ class EmaShadow:
 
     @contextmanager
     def applied(self, model: nn.Module):
-        """Context manager: evaluate/export with EMA weights swapped in, then restore."""
+        """Context manager: evaluate/export with EMA weights swapped in, then restore.
+
+        P1-2: copy_to/restore mutate weights in place, which invalidates every
+        cached FP8/MXFP8 quantization; refresh after BOTH so a compiled model
+        never reads a stale FP8 cache inside or after the EMA window.
+        """
         backup = self.copy_to(model)
+        refresh_fp8_weights(model)
         try:
             yield
         finally:
             self.restore(model, backup)
+            refresh_fp8_weights(model)
 
 
 def save_checkpoint(
@@ -1336,9 +1427,17 @@ def evaluate_val(
 # import (bench imports train). bench_g4_turbo re-exports it via import.
 # ---------------------------------------------------------------------------
 def _estimate_looped_flops_per_token(
-    cfg, seq_len: int, deep_supervision: str, ckpt_mode: str = "none"
+    cfg, seq_len: int, deep_supervision: str, ckpt_mode: str = "none",
+    num_loops: Optional[int] = None,
 ) -> float:
-    """Estimate fwd+bwd (+ activation recompute) FLOPs/token for accurate MFU reporting."""
+    """Estimate fwd+bwd (+ activation recompute) FLOPs/token for accurate MFU reporting.
+
+    P2-43: ``num_loops`` overrides ``cfg.default_num_loops`` when the trainer runs
+    a loop curriculum -- the estimator must score the loops actually executed in
+    the window, not the preset default.
+    """
+    # Effective loop count for this estimate (P2-43).
+    R = float(num_loops) if num_loops is not None else float(cfg.default_num_loops)
     valid_ds = ("full", "stochastic", "final_only")
     if deep_supervision not in valid_ds:
         # model.py raises ValueError on unknown modes; the estimator must not silently
@@ -1365,23 +1464,23 @@ def _estimate_looped_flops_per_token(
         if deep_supervision == "final_only":
             n_supervised_exits = 1.0
         elif deep_supervision == "stochastic":
-            n_aux_choices = max(0, cfg.default_num_loops - 1 - r_min_sup)
+            n_aux_choices = max(0, int(R) - 1 - r_min_sup)
             n_supervised_exits = 1.25 if n_aux_choices > 0 else 1.0
         else:  # "full" (validated above)
-            n_supervised_exits = float(max(1, cfg.default_num_loops - r_min_sup))
+            n_supervised_exits = float(max(1, int(R) - r_min_sup))
 
         coda_free = bool(getattr(cfg, "coda_free_intermediate_exits", False))
         n_coda_runs = 1.0 if coda_free else n_supervised_exits
         eff_layers = (
             cfg.n_prelude_layers
-            + cfg.n_core_layers * cfg.default_num_loops
+            + cfg.n_core_layers * R
             + cfg.n_coda_layers * n_coda_runs
         )
 
         prelude_gate_params = (
             0.0
             if getattr(cfg, "step_cond_type", "learned") == "conformal_g2"
-            else float(cfg.default_num_loops * (2 * d * d))
+            else float(R * (2 * d * d))
         )
         engram_gate_params = 0.0
         if bool(getattr(cfg, "use_engram", False)):
@@ -1390,12 +1489,12 @@ def _estimate_looped_flops_per_token(
                 n_ple_out = 1.0 + (1.0 if cfg.engram_in_core else 0.0) + 1.0
                 n_ple_gates = (
                     1.0
-                    + (float(cfg.default_num_loops) if cfg.engram_in_core else 0.0)
+                    + (R if cfg.engram_in_core else 0.0)
                     + n_supervised_exits
                 )
                 engram_gate_params = n_ple_out * (cfg.engram_dim * d) + n_ple_gates * (d * d)
             else:
-                engram_gate_params = (1 + cfg.default_num_loops) * (2 * cfg.engram_dim * d)
+                engram_gate_params = (1.0 + R) * (2 * cfg.engram_dim * d)
         gate_params_eff = prelude_gate_params + engram_gate_params
 
     head_params_eff = cfg.d_emb * d + n_supervised_exits * head_mult * (
@@ -1418,7 +1517,7 @@ def _estimate_looped_flops_per_token(
         recompute = 2.0 * eff_layers * ffn_linear_params
     elif ckpt_mode == "loop":
         n_core_passes = (
-            float(cfg.n_core_layers) * float(cfg.default_num_loops)
+            float(cfg.n_core_layers) * R
             if cfg.is_looped
             else float(cfg.n_layers)
         )
@@ -1432,6 +1531,19 @@ def _estimate_looped_flops_per_token(
     else:
         raise ValueError(f"Unknown ckpt_mode {ckpt_mode!r} in FLOP estimate.")
     return base_flops + recompute
+
+
+_FP8_DW_MODE_ALIASES = {"fp8": "fp8_sr"}
+
+
+def resolve_fp8_dw_mode(mode: str) -> str:
+    """Resolve a CLI ``--fp8-dw-mode`` value to a ``fp8_utils.VALID_FP8_DW_MODES`` entry.
+
+    P1-1: the legacy alias ``fp8`` maps to ``fp8_sr`` (Stage-B dW with stochastic
+    rounding); ``bf16``/``fp8_sr``/``fp8_rne`` pass through unchanged.
+    """
+    mode = str(mode)
+    return _FP8_DW_MODE_ALIASES.get(mode, mode)
 
 
 def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
@@ -1645,10 +1757,12 @@ def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
         "--fp8-dw-mode",
         type=str,
         default="bf16",
-        choices=["bf16", "fp8"],
+        choices=["bf16", "fp8_sr", "fp8_rne", "fp8"],
         help=(
             "dW computation mode for the native/mxfp8 backends: 'bf16' (default, "
-            "sawtooth-safe Stage A) or 'fp8' (Stage B with stochastic rounding)."
+            "sawtooth-safe Stage A), 'fp8_sr' (Stage B with stochastic rounding), "
+            "'fp8_rne' (Stage B with round-to-nearest-even), or the legacy alias "
+            "'fp8' (resolved to 'fp8_sr')."
         ),
     )
     p.add_argument(
@@ -2082,7 +2196,7 @@ def train(args: argparse.Namespace) -> dict:
     # state dict entries.
     fp8_backend = str(getattr(args, "fp8_backend", "torchao"))
     if args.fp8:
-        fp8_stats = apply_fp8_training(model, recipe=fp8_recipe, fp8_backend=fp8_backend, dw_mode=str(getattr(args, "fp8_dw_mode", "bf16")))
+        fp8_stats = apply_fp8_training(model, recipe=fp8_recipe, fp8_backend=fp8_backend, dw_mode=resolve_fp8_dw_mode(getattr(args, "fp8_dw_mode", "bf16")))
         print(
             f"[fp8] backend={fp8_backend} recipe={fp8_recipe} converted={fp8_stats['converted']} "
             f"skipped={fp8_stats['skipped']} aligned16={fp8_stats['aligned_16']} "
@@ -2387,25 +2501,34 @@ def train(args: argparse.Namespace) -> dict:
                 bucket_loops.add(int(cfg.default_num_loops))
             t_warm0 = time.perf_counter()
             n_warm = 0
+            r_min_sup_w = max(0, int(getattr(cfg, "r_min_sup", 0)))
             for b_seq, b_bs in sorted(bucket_shapes):
                 for b_r in sorted(bucket_loops):
-                    w_bs = min(b_bs, 2)
-                    x_w = torch.randint(0, cfg.vocab_size, (w_bs, b_seq), device=device)
-                    y_w = torch.randint(0, cfg.vocab_size, (w_bs, b_seq), device=device)
-                    optimizer.zero_grad(set_to_none=True)
-                    with autocast_ctx():
-                        if cfg.is_looped:
-                            out_w = model(
-                                x_w,
-                                targets=y_w,
-                                num_loops=b_r,
-                                deep_supervision=args.deep_supervision,
-                                aux_exit=-1,
-                            )
-                        else:
-                            out_w = model(x_w, targets=y_w)
-                    out_w.loss.backward()
-                    n_warm += 1
+                    # P2-44: warm the ACTUAL bucket shape (the old w_bs=min(b_bs,2)
+                    # never compiled the real batch size) and every aux exit the
+                    # stochastic schedule can emit for this loop count (the old
+                    # code warmed only aux_exit=-1).
+                    aux_exits_w = [-1]
+                    if cfg.is_looped and args.deep_supervision == "stochastic":
+                        n_aux_w = int(b_r) - 1 - r_min_sup_w
+                        aux_exits_w += [r_min_sup_w + j for j in range(max(0, n_aux_w))]
+                    for aux_w in aux_exits_w:
+                        x_w = torch.randint(0, cfg.vocab_size, (b_bs, b_seq), device=device)
+                        y_w = torch.randint(0, cfg.vocab_size, (b_bs, b_seq), device=device)
+                        optimizer.zero_grad(set_to_none=True)
+                        with autocast_ctx():
+                            if cfg.is_looped:
+                                out_w = model(
+                                    x_w,
+                                    targets=y_w,
+                                    num_loops=b_r,
+                                    deep_supervision=args.deep_supervision,
+                                    aux_exit=aux_w,
+                                )
+                            else:
+                                out_w = model(x_w, targets=y_w)
+                        out_w.loss.backward()
+                        n_warm += 1
             optimizer.zero_grad(set_to_none=True)
             torch.cuda.synchronize(device)
             random.setstate(py_rng)
@@ -2937,13 +3060,16 @@ def train(args: argparse.Namespace) -> dict:
                 # B8: FLOPs/MFU logging in metrics.jsonl. Achieved tflops is
                 # always recorded; mfu_pct only when --mfu-peak-tflops > 0.
                 try:
+                    # P2-43: score the loops actually executed (curriculum-aware)
+                    # and divide the WINDOW's flops by the WINDOW's dt -- the old
+                    # code divided ONE step's flops by a multi-step window,
+                    # underreporting TFLOPs/MFU by ~log_every x.
                     flops_per_tok = _estimate_looped_flops_per_token(
-                        cfg, cur_seq_len, args.deep_supervision, ckpt_mode=ckpt_mode
+                        cfg, cur_seq_len, args.deep_supervision, ckpt_mode=ckpt_mode,
+                        num_loops=cur_num_loops,
                     )
-                    flops_step = (
-                        flops_per_tok * cur_batch_size * cur_seq_len * args.grad_accum
-                    )
-                    achieved_tflops = flops_step / dt / 1e12
+                    flops_window = flops_per_tok * float(tokens_since_log)
+                    achieved_tflops = flops_window / dt / 1e12
                     record["tflops"] = round(achieved_tflops, 2)
                     if float(getattr(args, "mfu_peak_tflops", 0.0)) > 0:
                         record["mfu_pct"] = round(

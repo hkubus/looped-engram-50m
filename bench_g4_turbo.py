@@ -858,13 +858,9 @@ def _run_e2e_config(
     grad_accum: int = 1,
     fp8_backend: str = "torchao",
 ) -> AblationRow:
-    """Run one end-to-end ablation row.
-
-    P0-6 fixes: explicit grad_accum, row-scoped coordinate_descent_tuning
-    (saved/restored so it cannot leak across rows), a true static-CG fwd/bwd
-    split via in-graph split events (no more back-to-back e1/e2), plain-FP8
-    (1006 TF) vs MXFP8 (2012 TF) MFU denominators, and refresh_fp8_weights
-    after every optimizer step for the native/mxfp8 backends (P0-2).
+    """Run one end-to-end ablation row (P0-6: row-scoped CDT save/restore,
+    static-CG fwd/bwd split events, FP8/MXFP8 MFU denominators, post-step
+    refresh_fp8_weights; P2-45/46: CG-row dropout zeroing, cache_limit restore).
     """
     gc.collect()
     torch.cuda.empty_cache()
@@ -896,6 +892,7 @@ def _run_e2e_config(
         prev_cdt = bool(torch._inductor.config.coordinate_descent_tuning)
     except Exception:
         prev_cdt = None
+    prev_cache_limit: Optional[int] = None  # P2-46: saved at the raise site below
 
     try:
         cfg = get_preset_config(
@@ -905,6 +902,8 @@ def _run_e2e_config(
             use_fused_ops=use_fused_ops,
         )
         model = build_model(cfg, load_canon_from_tokenizer=False)
+        if use_cudagraphs and getattr(model, "engram_table", None) is not None:
+            model.engram_table.dropout.p = 0.0  # P2-45
         model.set_grad_checkpointing(ckpt_mode)
         model.set_fused_ops(use_fused_ops)
         if sdpa_backend:
@@ -942,7 +941,9 @@ def _run_e2e_config(
             except Exception:
                 pass
         if eff_compile != "eager":
-            torch._dynamo.config.cache_size_limit = max(torch._dynamo.config.cache_size_limit, 64)
+            # P2-46: save before raising; restored in `finally`.
+            prev_cache_limit = int(torch._dynamo.config.cache_size_limit)
+            torch._dynamo.config.cache_size_limit = max(prev_cache_limit, 64)
             model = torch.compile(model, mode=eff_compile)
 
         model.train()
@@ -965,12 +966,13 @@ def _run_e2e_config(
         y = torch.randint(0, cfg.vocab_size, (batch_size, seq_len), device=device)
         inv_ga = 1.0 / float(grad_accum)
 
-        def _aux(step_idx: int) -> int:
+        def _aux(global_micro: int) -> int:
+            # P1-24: global micro counter (step*ga+micro), matching train.py.
             if cfg.is_looped and deep_supervision == "stochastic":
                 r_min_sup = max(0, int(getattr(cfg, "r_min_sup", 0)))
                 n_aux_choices = cfg.default_num_loops - 1 - r_min_sup
-                if n_aux_choices > 0 and step_idx % 4 == 0:
-                    return r_min_sup + ((step_idx // 4) % n_aux_choices)
+                if n_aux_choices > 0 and global_micro % 4 == 0:
+                    return r_min_sup + ((global_micro // 4) % n_aux_choices)
             return -1
 
         # Warmup: ensure all stochastic exits (aux=-1, 0, 1, 2) warm up, compile, & capture before timing
@@ -981,14 +983,14 @@ def _run_e2e_config(
                 cg_runner.ensure_static_grads()
                 opt.zero_grad(set_to_none=False)
                 for _m in range(grad_accum):
-                    cg_runner.run_micro_step(x, y, aux_exit=_aux(i), loss_scale_val=inv_ga)
+                    cg_runner.run_micro_step(x, y, aux_exit=_aux(i * grad_accum + _m), loss_scale_val=inv_ga)
             else:
                 opt.zero_grad(set_to_none=True)
                 for _m in range(grad_accum):
                     if use_inductor_cg:
                         torch.compiler.cudagraph_mark_step_begin()
                     with autocast_ctx():
-                        out = model(x, targets=y, deep_supervision=deep_supervision, aux_exit=_aux(i))
+                        out = model(x, targets=y, deep_supervision=deep_supervision, aux_exit=_aux(i * grad_accum + _m))
                     (out.loss * inv_ga).backward()
             torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
             opt.step()
@@ -1012,9 +1014,10 @@ def _run_e2e_config(
                 opt.zero_grad(set_to_none=False)
                 e0.record()
                 for _m in range(grad_accum):
-                    cg_runner.run_micro_step(x, y, aux_exit=_aux(i), loss_scale_val=inv_ga)
+                    aux_last = _aux(i * grad_accum + _m)
+                    cg_runner.run_micro_step(x, y, aux_exit=aux_last, loss_scale_val=inv_ga)
                 e1.record()
-                split = cg_runner.get_split_events(x, _aux(i))
+                split = cg_runner.get_split_events(x, aux_last)
                 e_fwd = split[0] if split is not None else e1
                 e_bwd = split[1] if split is not None else e1
                 torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
@@ -1034,7 +1037,7 @@ def _run_e2e_config(
                     e_f = torch.cuda.Event(enable_timing=True)
                     e_b = torch.cuda.Event(enable_timing=True)
                     with autocast_ctx():
-                        out = model(x, targets=y, deep_supervision=deep_supervision, aux_exit=_aux(i))
+                        out = model(x, targets=y, deep_supervision=deep_supervision, aux_exit=_aux(i * grad_accum + _m))
                     e_f.record()
                     (out.loss * inv_ga).backward()
                     e_b.record()
@@ -1102,10 +1105,16 @@ def _run_e2e_config(
         row.status = "ERR"
         row.note = str(err).splitlines()[0][:80]
     finally:
-        # P0-6: restore the process-global CDT flag so this row cannot leak it.
+        # P0-6/P2-46: restore the process-global flags so this row cannot leak them.
         if prev_cdt is not None:
             try:
                 torch._inductor.config.coordinate_descent_tuning = prev_cdt
+            except Exception:
+                pass
+        # P2-46: restore cache_size_limit.
+        if prev_cache_limit is not None:
+            try:
+                torch._dynamo.config.cache_size_limit = prev_cache_limit
             except Exception:
                 pass
         gc.collect()
@@ -1140,10 +1149,10 @@ def run_next_lease_row_b(device: torch.device, D: int = 64, V: int = 248320, N: 
 
     res: dict[str, Any] = {"row": "B_cutlass_multi_exit_ce_ab"}
     try:
-        x = torch.randn(N, D, device=device, dtype=torch.bfloat16, requires_grad=True)
+        x1 = torch.randn(N, D, device=device, dtype=torch.bfloat16, requires_grad=True)
+        x2 = torch.randn(N, D, device=device, dtype=torch.bfloat16, requires_grad=True)
         w = (torch.randn(V, D, device=device, dtype=torch.bfloat16) * 0.02).requires_grad_(True)
-        t1 = torch.randint(0, V, (N,), device=device)
-        t2 = torch.randint(0, V, (N,), device=device)
+        targets = torch.randint(0, V, (N,), device=device)
 
         def timeit(fn, iters=20):
             for _ in range(3):
@@ -1156,11 +1165,15 @@ def run_next_lease_row_b(device: torch.device, D: int = 64, V: int = 248320, N: 
             return (time.perf_counter() - t0) / iters * 1e3
 
         def dual_fwd_bwd():
-            loss = triton_dual_linear_cross_entropy(x, w, t1, t2)
-            loss.backward()
+            # P0-5: signature is (hidden_emb_1, hidden_emb_2, weight, targets)
+            # -> (loss1, loss2). The old call passed (x, w, t1, t2), so w landed
+            # in the hidden_emb_2 slot, an integer target landed in the weight
+            # slot, and the returned tuple has no .backward().
+            loss1, loss2 = triton_dual_linear_cross_entropy(x1, x2, w, targets)
+            (loss1 + loss2).backward()
 
         def single2_fwd_bwd():
-            loss = triton_linear_cross_entropy(x, w, t1) + triton_linear_cross_entropy(x, w, t2)
+            loss = triton_linear_cross_entropy(x1, w, targets) + triton_linear_cross_entropy(x2, w, targets)
             loss.backward()
 
         ms_dual = timeit(dual_fwd_bwd)
@@ -1312,7 +1325,10 @@ def run_sm120_peak_probe(device: torch.device, M: int = 32768, K: int = 576, N: 
 
         aq, ascale = quant_rowwise(a)
         bq, bscale = quant_rowwise(b.t().contiguous())
-        ms = timeit(lambda: torch._scaled_mm(aq, bq, scale_a=ascale, scale_b=bscale.t(), out_dtype=torch.bfloat16))
+        # P0-6: bq is [N, K] row-major; torch._scaled_mm requires mat2 as
+        # [K, N] column-major, i.e. bq.t() (cf. fp8_utils._scaled_mm_or_fallback).
+        # scale_b=bscale.t() ([1, N]) was already correct.
+        ms = timeit(lambda: torch._scaled_mm(aq, bq.t(), scale_a=ascale, scale_b=bscale.t(), out_dtype=torch.bfloat16))
         res["plain_fp8_scaled_mm"] = {"ms": round(ms, 4), "tflops": round(flops / ms / 1e9, 1)}
         if "bf16_cublas" in res and isinstance(res["bf16_cublas"], dict):
             res["plain_fp8_vs_bf16"] = round(res["bf16_cublas"]["ms"] / ms, 3)
@@ -1332,32 +1348,66 @@ def run_sm120_peak_probe(device: torch.device, M: int = 32768, K: int = 576, N: 
             def _mxfp8_gemm_kernel(
                 A_ptr, A_scale_ptr, B_ptr, B_scale_ptr, C_ptr,
                 M, N, K,
-                stride_am, stride_ak, stride_bsk, stride_bn,
+                stride_am, stride_ak, stride_asm, stride_ask,
+                stride_bn, stride_bk, stride_bsn, stride_bsk,
                 stride_cm, stride_cn,
                 BLOCK_M: tl.constexpr, BLOCK_N: tl.constexpr, BLOCK_K: tl.constexpr,
             ):
+                # P0-7: mirrors fp8_utils._triton_mxfp8_dot_scaled_kernel.
+                # B is the [N, K] row-major transpose-quantized tile, loaded as a
+                # [BLOCK_K, BLOCK_N] tile via transposed indexing (stride_bn is the
+                # N stride, stride_bk the K stride -- the old code passed them
+                # swapped). Scales are [M, K//32] / [N, K//32] E8M0 and must load
+                # as [BLOCK_M, BLOCK_K//32] / [BLOCK_N, BLOCK_K//32] tiles per the
+                # tl.dot_scaled contract (the old code loaded [BM, BK] / [BK, BN]).
                 pid_m = tl.program_id(0)
                 pid_n = tl.program_id(1)
                 offs_m = pid_m * BLOCK_M + tl.arange(0, BLOCK_M)
                 offs_n = pid_n * BLOCK_N + tl.arange(0, BLOCK_N)
+                m_mask = offs_m < M
+                n_mask = offs_n < N
                 acc = tl.zeros((BLOCK_M, BLOCK_N), dtype=tl.float32)
+                num_scale_cols = K // 32
                 for k in range(0, K, BLOCK_K):
                     offs_k = k + tl.arange(0, BLOCK_K)
-                    a = tl.load(A_ptr + offs_m[:, None] * stride_am + offs_k[None, :] * stride_ak)
-                    b = tl.load(B_ptr + offs_k[:, None] * stride_bsk + offs_n[None, :] * stride_bn)
-                    a_scale = tl.load(A_scale_ptr + offs_m[:, None] * (K // 32) + (offs_k[None, :] // 32))
-                    b_scale = tl.load(B_scale_ptr + offs_n[None, :] * (K // 32) + (offs_k[:, None] // 32))
-                    acc += tl.dot_scaled(a, a_scale, "e4m3", b, b_scale, "e4m3")
-                tl.store(C_ptr + offs_m[:, None] * stride_cm + offs_n[None, :] * stride_cn, acc.to(tl.bfloat16))
+                    offs_ks = (k // 32) + tl.arange(0, BLOCK_K // 32)
+                    k_mask = offs_k < K
+                    ks_mask = offs_ks < num_scale_cols
+                    a = tl.load(
+                        A_ptr + offs_m[:, None] * stride_am + offs_k[None, :] * stride_ak,
+                        mask=m_mask[:, None] & k_mask[None, :],
+                        other=0.0,
+                    )
+                    a_scale = tl.load(
+                        A_scale_ptr + offs_m[:, None] * stride_asm + offs_ks[None, :] * stride_ask,
+                        mask=m_mask[:, None] & ks_mask[None, :],
+                        other=127,
+                    )
+                    b = tl.load(
+                        B_ptr + offs_n[None, :] * stride_bn + offs_k[:, None] * stride_bk,
+                        mask=k_mask[:, None] & n_mask[None, :],
+                        other=0.0,
+                    )
+                    b_scale = tl.load(
+                        B_scale_ptr + offs_n[:, None] * stride_bsn + offs_ks[None, :] * stride_bsk,
+                        mask=n_mask[:, None] & ks_mask[None, :],
+                        other=127,
+                    )
+                    acc = tl.dot_scaled(a, a_scale, "e4m3", b, b_scale, "e4m3", acc=acc)
+                c_ptrs = C_ptr + offs_m[:, None] * stride_cm + offs_n[None, :] * stride_cn
+                tl.store(c_ptrs, acc.to(tl.bfloat16), mask=m_mask[:, None] & n_mask[None, :])
 
             aq, ascale = _quantize_mxfp8_1x32(a)
             bq, bscale = _transpose_quantize_mxfp8_1x32(b)
             c = torch.empty(M, N, device=device, dtype=torch.bfloat16)
-            grid = (M // 64, N // 64)
+            # P0-7: cdiv grid -- floor division dropped tail tiles and could run
+            # out of bounds; the masks above handle ragged edges.
+            grid = (triton.cdiv(M, 64), triton.cdiv(N, 64))
             def run():
                 _mxfp8_gemm_kernel[grid](
                     aq, ascale, bq, bscale, c, M, N, K,
-                    aq.stride(0), aq.stride(1), bq.stride(0), bq.stride(1),
+                    aq.stride(0), aq.stride(1), ascale.stride(0), ascale.stride(1),
+                    bq.stride(0), bq.stride(1), bscale.stride(0), bscale.stride(1),
                     c.stride(0), c.stride(1),
                     BLOCK_M=64, BLOCK_N=64, BLOCK_K=32, num_warps=4,
                 )
@@ -1453,6 +1503,8 @@ def main() -> None:
 
     # (name, bs, seq_len, ce_backend, cs, ckpt, compile_mode, fused_ops, cudagraphs,
     #  fp8_recipe, batched_opt, sdpa_backend, grad_accum, fp8_backend, ds_override)
+    # P2-6: an EMPTY fp8_backend column means "no explicit backend" -- the row
+    # follows the --fp8-backend CLI flag (resolved in the loop below).
     # P0-6: the 10 old B=64 ckpt=none rows (~105-112 GiB, guaranteed OOM on the
     # 96 GiB G4) are retiled to B=32/48 with explicit GA. Old labels kept here
     # for archaeology (rename map): "2_bs64_nockpt_inductor"->2_bs32,
@@ -1462,26 +1514,26 @@ def main() -> None:
     # "8b_bs64_inductor_fp8_tw"->8b_bs48, "9_bs64_nockpt_fp8_tw_cg"->9_bs32,
     # "9b_bs64_default_fp8_cg"->9b_bs48, "10_bs64_mlp_fp8_rw_cg"->10_bs32.
     configs = [
-        ("0_eager_bs16_cce",         16, args.seq_len, cce_fallback, 16384, "none", "eager",                      False, False, "",           False, "",       1, "torchao", ""),
-        ("1_triton_ce_bs16",         16, args.seq_len, "triton",     16384, "none", "default",                    False, False, "",           True,  "",       1, "torchao", ""),
-        ("2_bs32_nockpt_inductor",   32, args.seq_len, "triton",     16384, "none", "default",                    False, False, "",           True,  "",       1, "torchao", ""),
-        ("3_bs48_nockpt_ultra_ops",  48, args.seq_len, "triton",     16384, "none", "default",                    True,  False, "",           True,  "",       1, "torchao", ""),
-        ("4_bs32_nockpt_cg_bf16",    32, args.seq_len, "triton",     16384, "none", "default",                    True,  True,  "",           True,  "",       1, "torchao", ""),
-        ("4b_bs48_default_cg_bf16",  48, args.seq_len, "triton",     16384, "none", "default",                    False, True,  "",           True,  "",       1, "torchao", ""),
-        ("4c_bs32_inductor_cg_bf16", 32, args.seq_len, "triton",     16384, "none", "reduce-overhead",            True,  False, "",           True,  "",       1, "torchao", ""),
-        ("5_bs32_nockpt_maxauto",    32, args.seq_len, "triton",     16384, "none", "max-autotune-no-cudagraphs", True,  False, "",           True,  "",       1, "torchao", ""),
-        ("5b_bs48_ga2_nockpt_maxauto", 48, args.seq_len, "triton",   16384, "none", "max-autotune-no-cudagraphs", True,  False, "",           True,  "",       2, "torchao", ""),
-        ("6_bs32_mlp_ultra_ops",     32, args.seq_len, "triton",     16384, "mlp",  "max-autotune-no-cudagraphs", True,  False, "",           True,  "",       1, "torchao", ""),
-        ("7_bs32_mlp_cg_bf16",       32, args.seq_len, "triton",     16384, "mlp",  "max-autotune-no-cudagraphs", True,  True,  "",           True,  "",       1, "torchao", ""),
-        ("8_bs32_nockpt_fp8_tw",     32, args.seq_len, "triton",     16384, "none", "default",                    True,  False, "tensorwise", True,  "",       1, "torchao", ""),
-        ("8b_bs48_inductor_fp8_tw",  48, args.seq_len, "triton",     16384, "none", "default",                    False, False, "tensorwise", True,  "",       1, "torchao", ""),
-        ("9_bs32_nockpt_fp8_tw_cg",  32, args.seq_len, "triton",     16384, "none", "default",                    True,  True,  "tensorwise", True,  "",       1, "torchao", ""),
-        ("9b_bs48_default_fp8_cg",   48, args.seq_len, "triton",     16384, "none", "default",                    False, True,  "tensorwise", True,  "",       1, "torchao", ""),
-        ("10_bs32_mlp_fp8_rw_cg",    32, args.seq_len, "triton",     16384, "mlp",  "max-autotune-no-cudagraphs", True,  True,  "rowwise",    True,  "",       1, "torchao", ""),
-        ("11_seq512_warmup_fp8",    128, 512,          "triton",     16384, "none", "default",                    True,  True,  "tensorwise", True,  "",       1, "torchao", ""),
-        ("12_bs32_nockpt_maxauto",   32, args.seq_len, "triton",     16384, "none", "max-autotune-no-cudagraphs", True,  False, "",           True,  "",       1, "torchao", ""),
-        ("13_bs32_nockpt_maxauto_cg", 32, args.seq_len, "triton",    16384, "none", "max-autotune-no-cudagraphs", True,  True,  "",           True,  "",       1, "torchao", ""),
-        ("14_bs32_nockpt_cudnn",     32, args.seq_len, "triton",     16384, "none", "max-autotune-no-cudagraphs", True,  False, "",           True,  "cudnn", 1, "torchao", ""),
+        ("0_eager_bs16_cce",         16, args.seq_len, cce_fallback, 16384, "none", "eager",                      False, False, "",           False, "",       1, "", ""),
+        ("1_triton_ce_bs16",         16, args.seq_len, "triton",     16384, "none", "default",                    False, False, "",           True,  "",       1, "", ""),
+        ("2_bs32_nockpt_inductor",   32, args.seq_len, "triton",     16384, "none", "default",                    False, False, "",           True,  "",       1, "", ""),
+        ("3_bs48_nockpt_ultra_ops",  48, args.seq_len, "triton",     16384, "none", "default",                    True,  False, "",           True,  "",       1, "", ""),
+        ("4_bs32_nockpt_cg_bf16",    32, args.seq_len, "triton",     16384, "none", "default",                    True,  True,  "",           True,  "",       1, "", ""),
+        ("4b_bs48_default_cg_bf16",  48, args.seq_len, "triton",     16384, "none", "default",                    False, True,  "",           True,  "",       1, "", ""),
+        ("4c_bs32_inductor_cg_bf16", 32, args.seq_len, "triton",     16384, "none", "reduce-overhead",            True,  False, "",           True,  "",       1, "", ""),
+        ("5_bs32_nockpt_maxauto",    32, args.seq_len, "triton",     16384, "none", "max-autotune-no-cudagraphs", True,  False, "",           True,  "",       1, "", ""),
+        ("5b_bs48_ga2_nockpt_maxauto", 48, args.seq_len, "triton",   16384, "none", "max-autotune-no-cudagraphs", True,  False, "",           True,  "",       2, "", ""),
+        ("6_bs32_mlp_ultra_ops",     32, args.seq_len, "triton",     16384, "mlp",  "max-autotune-no-cudagraphs", True,  False, "",           True,  "",       1, "", ""),
+        ("7_bs32_mlp_cg_bf16",       32, args.seq_len, "triton",     16384, "mlp",  "max-autotune-no-cudagraphs", True,  True,  "",           True,  "",       1, "", ""),
+        ("8_bs32_nockpt_fp8_tw",     32, args.seq_len, "triton",     16384, "none", "default",                    True,  False, "tensorwise", True,  "",       1, "", ""),
+        ("8b_bs48_inductor_fp8_tw",  48, args.seq_len, "triton",     16384, "none", "default",                    False, False, "tensorwise", True,  "",       1, "", ""),
+        ("9_bs32_nockpt_fp8_tw_cg",  32, args.seq_len, "triton",     16384, "none", "default",                    True,  True,  "tensorwise", True,  "",       1, "", ""),
+        ("9b_bs48_default_fp8_cg",   48, args.seq_len, "triton",     16384, "none", "default",                    False, True,  "tensorwise", True,  "",       1, "", ""),
+        ("10_bs32_mlp_fp8_rw_cg",    32, args.seq_len, "triton",     16384, "mlp",  "max-autotune-no-cudagraphs", True,  True,  "rowwise",    True,  "",       1, "", ""),
+        ("11_seq512_warmup_fp8",    128, 512,          "triton",     16384, "none", "default",                    True,  True,  "tensorwise", True,  "",       1, "", ""),
+        ("12_bs32_nockpt_maxauto",   32, args.seq_len, "triton",     16384, "none", "max-autotune-no-cudagraphs", True,  False, "",           True,  "",       1, "", ""),
+        ("13_bs32_nockpt_maxauto_cg", 32, args.seq_len, "triton",    16384, "none", "max-autotune-no-cudagraphs", True,  True,  "",           True,  "",       1, "", ""),
+        ("14_bs32_nockpt_cudnn",     32, args.seq_len, "triton",     16384, "none", "max-autotune-no-cudagraphs", True,  False, "",           True,  "cudnn", 1, "", ""),
     ]
 
     # Next-Lease G4 A/B suite (section 7 Branch 5 rows A-E). Row A: clean
@@ -1489,18 +1541,18 @@ def main() -> None:
     # Row C: sdpa backend A/B. Row D: static CG + inductor flags A/B. Row E:
     # native/mxfp8 FP8 backend rows (plus the sm_120 peak probe below).
     next_lease_configs = [
-        ("A_baseline_bs16_ds_full",  16, args.seq_len, "triton", 16384, "none", "default", False, False, "", True, "", 1, "torchao", "full"),
-        ("A_baseline_bs16_ds_stoch", 16, args.seq_len, "triton", 16384, "none", "default", False, False, "", True, "", 1, "torchao", "stochastic"),
-        ("A_baseline_bs32_ds_full",  32, args.seq_len, "triton", 16384, "none", "default", False, False, "", True, "", 1, "torchao", "full"),
-        ("A_baseline_bs32_ds_stoch", 32, args.seq_len, "triton", 16384, "none", "default", False, False, "", True, "", 1, "torchao", "stochastic"),
-        ("A_baseline_bs48_ds_full",  48, args.seq_len, "triton", 16384, "none", "default", False, False, "", True, "", 1, "torchao", "full"),
-        ("A_baseline_bs48_ds_stoch", 48, args.seq_len, "triton", 16384, "none", "default", False, False, "", True, "", 1, "torchao", "stochastic"),
-        ("C_sdpa_cudnn_bs32",        32, args.seq_len, "triton", 16384, "none", "max-autotune-no-cudagraphs", True, False, "", True, "cudnn",     1, "torchao", ""),
-        ("C_sdpa_flash_bs32",        32, args.seq_len, "triton", 16384, "none", "max-autotune-no-cudagraphs", True, False, "", True, "flash",     1, "torchao", ""),
-        ("C_sdpa_efficient_bs32",    32, args.seq_len, "triton", 16384, "none", "max-autotune-no-cudagraphs", True, False, "", True, "efficient", 1, "torchao", ""),
-        ("D_static_cg_on_bs32",      32, args.seq_len, "triton", 16384, "none", "default",                    True, True,  "", True, "",       1, "torchao", ""),
-        ("D_static_cg_off_bs32",     32, args.seq_len, "triton", 16384, "none", "default",                    True, False, "", True, "",       1, "torchao", ""),
-        ("D_maxauto_ga2_bs32",       32, args.seq_len, "triton", 16384, "none", "max-autotune-no-cudagraphs", True, False, "", True, "",       2, "torchao", ""),
+        ("A_baseline_bs16_ds_full",  16, args.seq_len, "triton", 16384, "none", "default", False, False, "", True, "", 1, "", "full"),
+        ("A_baseline_bs16_ds_stoch", 16, args.seq_len, "triton", 16384, "none", "default", False, False, "", True, "", 1, "", "stochastic"),
+        ("A_baseline_bs32_ds_full",  32, args.seq_len, "triton", 16384, "none", "default", False, False, "", True, "", 1, "", "full"),
+        ("A_baseline_bs32_ds_stoch", 32, args.seq_len, "triton", 16384, "none", "default", False, False, "", True, "", 1, "", "stochastic"),
+        ("A_baseline_bs48_ds_full",  48, args.seq_len, "triton", 16384, "none", "default", False, False, "", True, "", 1, "", "full"),
+        ("A_baseline_bs48_ds_stoch", 48, args.seq_len, "triton", 16384, "none", "default", False, False, "", True, "", 1, "", "stochastic"),
+        ("C_sdpa_cudnn_bs32",        32, args.seq_len, "triton", 16384, "none", "max-autotune-no-cudagraphs", True, False, "", True, "cudnn",     1, "", ""),
+        ("C_sdpa_flash_bs32",        32, args.seq_len, "triton", 16384, "none", "max-autotune-no-cudagraphs", True, False, "", True, "flash",     1, "", ""),
+        ("C_sdpa_efficient_bs32",    32, args.seq_len, "triton", 16384, "none", "max-autotune-no-cudagraphs", True, False, "", True, "efficient", 1, "", ""),
+        ("D_static_cg_on_bs32",      32, args.seq_len, "triton", 16384, "none", "default",                    True, True,  "", True, "",       1, "", ""),
+        ("D_static_cg_off_bs32",     32, args.seq_len, "triton", 16384, "none", "default",                    True, False, "", True, "",       1, "", ""),
+        ("D_maxauto_ga2_bs32",       32, args.seq_len, "triton", 16384, "none", "max-autotune-no-cudagraphs", True, False, "", True, "",       2, "", ""),
         ("E_fp8_native_bs32",        32, args.seq_len, "triton", 16384, "none", "default",                    True, False, "rowwise", True, "",   1, "native", ""),
         ("E_fp8_mxfp8_bs32",         32, args.seq_len, "triton", 16384, "none", "default",                    True, False, "rowwise", True, "",   1, "mxfp8",  ""),
     ]
@@ -1518,6 +1570,8 @@ def main() -> None:
     print("-" * len(header), flush=True)
 
     for cname, bs, sl, ce_b, cs, ckpt, cmode, f_ops, use_cg, fp8_rec, batched_opt, sdpa_b, ga, fp8_be, ds_ov in configs:
+        # P2-6: wire --fp8-backend for rows without an explicit backend.
+        fp8_be = fp8_be or args.fp8_backend
         r = _run_e2e_config(
             name=cname,
             device=device,

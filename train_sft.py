@@ -48,6 +48,7 @@ from train import (
     find_resume_checkpoint,
     get_lr_multiplier,
     link_or_copy_checkpoint,
+    resolve_fp8_dw_mode,
     rotate_step_checkpoints,
     save_checkpoint,
     set_seed,
@@ -1346,8 +1347,10 @@ def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
         "--fp8-dw-mode",
         type=str,
         default="bf16",
-        choices=["bf16", "fp8"],
-        help="dW mode for native/mxfp8 backends: bf16 (default, Stage A) or fp8 (Stage B, SR).",
+        choices=["bf16", "fp8_sr", "fp8_rne", "fp8"],
+        help="dW mode for native/mxfp8 backends: bf16 (default, Stage A), fp8_sr "
+        "(Stage B, stochastic rounding), fp8_rne (Stage B, round-to-nearest), "
+        "or the legacy alias fp8 (resolved to fp8_sr).",
     )
     p.add_argument(
         "--fp8-ce",
@@ -1859,7 +1862,7 @@ def train_sft(
     model.to(device)
     fp8_backend = str(getattr(args, "fp8_backend", "torchao"))
     if args.fp8:
-        fp8_stats = apply_fp8_training(model, recipe=fp8_recipe, fp8_backend=fp8_backend, dw_mode=str(getattr(args, "fp8_dw_mode", "bf16")))
+        fp8_stats = apply_fp8_training(model, recipe=fp8_recipe, fp8_backend=fp8_backend, dw_mode=resolve_fp8_dw_mode(getattr(args, "fp8_dw_mode", "bf16")))
         print(
             f"[sft-fp8] backend={fp8_backend} recipe={fp8_recipe} converted={fp8_stats['converted']} "
             f"skipped={fp8_stats['skipped']}",
@@ -1941,6 +1944,10 @@ def train_sft(
         and (not args.no_compile)
         and args.compile_mode in ("reduce-overhead", "max-autotune")
     )
+    # P1-7: keep persistent .grad buffers under Inductor CUDA graphs together
+    # with grad accumulation (set_to_none=True frees buffers a captured graph
+    # still references across micro-steps) -- mirrors train.py/train_kd.py.
+    sft_keep_grads = bool(use_inductor_cudagraphs and args.grad_accum > 1)
     if use_cuda and not args.no_compile:
         # Variable-loop training samples one R in [loop_min, loop_max] per optimizer step.
         # Because stochastic aux_exit is passed as a 0-D tensor, each R compiles at most
@@ -2160,7 +2167,7 @@ def train_sft(
             for group in optimizer.param_groups:
                 group["lr"] = float(group.get("base_lr", args.lr)) * lr_mult
 
-            optimizer.zero_grad(set_to_none=True)
+            optimizer.zero_grad(set_to_none=not sft_keep_grads)
             accum_loss = torch.zeros((), dtype=torch.float32, device=device)
             if cfg.is_looped:
                 step_num_loops: Optional[int] = _sample_step_loops(
@@ -2277,7 +2284,7 @@ def train_sft(
                             f"[sft-warn] step={step} non-finite grad_norm; skipping step",
                             flush=True,
                         )
-                        optimizer.zero_grad(set_to_none=True)
+                        optimizer.zero_grad(set_to_none=not sft_keep_grads)
                         sft_step_skipped = True
                     else:
                         optimizer.step()

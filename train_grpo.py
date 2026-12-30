@@ -89,6 +89,7 @@ from train import (
     find_resume_checkpoint,
     get_lr_multiplier,
     link_or_copy_checkpoint,
+    resolve_fp8_dw_mode,
     rotate_step_checkpoints,
     save_checkpoint,
     set_seed,
@@ -2786,8 +2787,10 @@ def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
         "--fp8-dw-mode",
         type=str,
         default="bf16",
-        choices=["bf16", "fp8"],
-        help="dW mode for native/mxfp8 backends: bf16 (default) or fp8 (SR).",
+        choices=["bf16", "fp8_sr", "fp8_rne", "fp8"],
+        help="dW mode for native/mxfp8 backends: bf16 (default, Stage A), fp8_sr "
+        "(Stage B, stochastic rounding), fp8_rne (Stage B, round-to-nearest), "
+        "or the legacy alias fp8 (resolved to fp8_sr).",
     )
     p.add_argument("--device", type=str, default="auto", choices=["auto", "cuda", "cpu"])
     p.add_argument("--log-every", type=int, default=5)
@@ -3246,7 +3249,7 @@ def train_grpo(
                 bool(getattr(cfg, "is_looped", False)),
                 int(getattr(cfg, "default_num_loops", 1)),
             )
-        fp8_stats = apply_fp8_training(model, recipe=grpo_fp8_recipe, fp8_backend=grpo_fp8_backend, dw_mode=str(getattr(args, "fp8_dw_mode", "bf16")))
+        fp8_stats = apply_fp8_training(model, recipe=grpo_fp8_recipe, fp8_backend=grpo_fp8_backend, dw_mode=resolve_fp8_dw_mode(getattr(args, "fp8_dw_mode", "bf16")))
         print(
             f"[grpo-fp8] backend={grpo_fp8_backend} recipe={grpo_fp8_recipe} "
             f"converted={fp8_stats['converted']} skipped={fp8_stats['skipped']}",
@@ -3930,6 +3933,11 @@ def train_grpo(
         step_anchor_kl_val = 0.0
         n_updates = 0
         step_did_opt = False
+        # P1-8: on-device accumulator of REAL (non-found_inf-skipped) optimizer
+        # steps this outer step; read host-side once below so a fully-skipped
+        # step never projects quad_c_det / refreshes FP8 / syncs decode weights /
+        # advances opt_step (which drives the LR schedule and curriculum).
+        real_steps_t = torch.zeros((), dtype=torch.float32, device=device)
 
         if cached_rollouts and n_effective_groups > 0:
             # P1-10: denominator recomputed over the rollouts actually included in the
@@ -4018,12 +4026,23 @@ def train_grpo(
                         scaler.update()
                         if scaler.get_scale() >= scale_before:
                             step_did_opt = True
+                            real_steps_t.fill_(1.0)
                     else:
                         if _step_takes_found_inf:
                             optimizer.step(found_inf=step_nonfinite)
+                            step_did_opt = True
+                            # P1-8: accumulate REAL steps on-device (zero host
+                            # sync per epoch); a found_inf no-op adds 0.
+                            if step_nonfinite is not None:
+                                real_steps_t.add_(
+                                    1.0 - step_nonfinite.detach().reshape(()).to(torch.float32)
+                                )
+                            else:
+                                real_steps_t.fill_(1.0)
                         else:
                             optimizer.step()
-                        step_did_opt = True
+                            step_did_opt = True
+                            real_steps_t.fill_(1.0)
                 else:
                     optimizer.zero_grad(set_to_none=True)
 
@@ -4033,20 +4052,32 @@ def train_grpo(
                 n_updates += 1
 
         if step_did_opt:
-            # Quad-RBF guardrail: project the raw quad_c_det parameter back into
-            # the gradient-live open interval after the optimizer step(s) (matches
-            # train.py; skipped steps must not move the raw value). Device-side,
-            # no host sync.
+            # P1-8: gate every post-step action on at least one REAL optimizer
+            # step. A device-side found_inf no-op leaves the weights untouched,
+            # so projecting quad_c_det / refreshing FP8 caches / syncing decode
+            # weights / advancing opt_step (which drives the LR schedule and
+            # curriculum) would all be wrong on a fully-skipped step. One host
+            # read of the on-device accumulator per outer step.
+            any_real_step = bool(real_steps_t.item())
             raw_model = unwrap_model(model)
-            if getattr(raw_model, "quad_c_det", None) is not None:
-                raw_model.project_quad_c_det_()
-            # P0-2: refresh cached FP8/MXFP8 weights after every non-skipped
-            # optimizer step (step_did_opt gates host- and device-observed skips).
-            if bool(getattr(args, "fp8", False)):
-                refresh_fp8_weights(model)
-            if rollout_decode_runner is not None:
-                rollout_decode_runner.sync_weights()
-            opt_step += 1
+            if any_real_step:
+                # Quad-RBF guardrail: project the raw quad_c_det parameter back
+                # into the gradient-live open interval after the optimizer
+                # step(s) (matches train.py; skipped steps must not move the raw
+                # value). Device-side, no host sync.
+                if getattr(raw_model, "quad_c_det", None) is not None:
+                    raw_model.project_quad_c_det_()
+                # P0-2: refresh cached FP8/MXFP8 weights after every non-skipped
+                # optimizer step.
+                if bool(getattr(args, "fp8", False)):
+                    refresh_fp8_weights(model)
+                if rollout_decode_runner is not None:
+                    rollout_decode_runner.sync_weights()
+                opt_step += 1
+            elif getattr(raw_model, "quad_c_det", None) is not None and step_nonfinite is not None:
+                # Every epoch step was a device-side found_inf no-op: preserve
+                # the raw value bit-exact via the skip flag (P1-8).
+                raw_model.project_quad_c_det_(skip=step_nonfinite)
         elif n_effective_groups == 0:
             print(
                 f"[grpo-skip] step={step} 0/{args.prompts_per_step} effective groups after "
