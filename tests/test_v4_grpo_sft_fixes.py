@@ -827,9 +827,8 @@ def test_p1_3_shell_resume_glob_ignores_backup_ckpts(tmp_path: Path):
 def test_p1_4_eval_loops_cover_r4_r6_r8():
     text = SHELL_SCRIPT.read_text(encoding="utf-8")
     assert 'EVAL_LOOPS="${EVAL_LOOPS:-4 6 8}"' in text
-    assert "for r in $EVAL_LOOPS" in text
-    # P2-11: both eval scripts receive --num-loops "$r" inside the loop (no spot missed)
-    assert text.count('--num-loops "$r"') == 2
+    assert '--loop-ensemble "$loops_csv"' in text
+    assert '--num-loops "$loops_csv"' in text
     assert "eval_mc.py" in text and "eval_reasoning.py" in text
 
 
@@ -914,9 +913,8 @@ def test_p1_11_think_budget_defaults_to_512():
 def test_p1_reward_dos_huge_exponent_never_crashes():
     from eval_reasoning import normalize_number as _raw_normalize_number
 
-    # hazard documentation: the unguarded path really does raise on '#### 1e999999'
-    with pytest.raises(ValueError):
-        _raw_normalize_number("1e999999")
+    # Both the raw eval_reasoning normalizer and the reward wrapper reject huge exponents safely.
+    assert _raw_normalize_number("1e999999") is None
 
     # the guard rejects dangerous inputs cleanly and keeps normal ones working
     assert rt.safe_normalize_number("1e999999") is None

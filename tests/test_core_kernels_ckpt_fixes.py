@@ -728,3 +728,243 @@ def test_data_manifest_val_first_and_extract_resume_guards(tmp_path: Path):
     s0.write_bytes(bytes(raw_bytes))
     ok_corrupt, reason_sha = tracker_t1.verify_resumed_shard(s0, hdr0)
     assert ok_corrupt is False and "sha256" in (reason_sha or "")
+
+
+def test_ple_residual_backward_triton_branch_computes_dh_dw_db_parity(monkeypatch):
+    """Exercise the Triton-eligible backward post-prologue branch on CPU via a fake prologue op."""
+    import fused_ops
+
+    def _cpu_prologue(dy2, h2, v2, gate_weight, gate_bias, gamma, needs_dv, needs_da):
+        w_mm = gate_weight if gate_weight.dtype == h2.dtype else gate_weight.to(h2.dtype)
+        a = torch.nn.functional.linear(
+            h2.float(),
+            w_mm.float(),
+            gate_bias.float() if gate_bias is not None else None,
+        )
+        s = torch.sigmoid(a)
+        g = dy2.float() * float(gamma)
+        dv2 = (g * s).to(dtype=v2.dtype) if needs_dv else torch.empty((1,), dtype=v2.dtype)
+        da2 = (g * v2.float() * s * (1.0 - s)) if needs_da else torch.empty((1,), dtype=torch.float32)
+        return dv2, da2
+
+    monkeypatch.setattr(fused_ops, "_ple_triton_eligible", lambda *a, **kw: True)
+    monkeypatch.setattr(fused_ops, "_fused_ple_residual_bwd_prologue_op", _cpu_prologue)
+
+    for h_dtype, w_dtype in ((torch.float32, torch.float32), (torch.bfloat16, torch.float32)):
+        torch.manual_seed(17)
+        h_n = torch.randn(2, 5, 32, dtype=h_dtype, requires_grad=True)
+        v = torch.randn(2, 5, 32, dtype=h_dtype, requires_grad=True)
+        w = torch.randn(32, 32, dtype=w_dtype, requires_grad=True)
+        b = torch.randn(32, dtype=w_dtype, requires_grad=True)
+        go = torch.randn(2, 5, 32, dtype=h_dtype)
+
+        y = fused_ops.fused_ple_residual(h_n, v, w, b, gamma=0.75)
+        y.backward(go)
+        grads_triton = (h_n.grad.clone(), v.grad.clone(), w.grad.clone(), b.grad.clone())
+
+        h_ref = h_n.detach().clone().requires_grad_(True)
+        v_ref = v.detach().clone().requires_grad_(True)
+        w_ref = w.detach().clone().requires_grad_(True)
+        b_ref = b.detach().clone().requires_grad_(True)
+        y_ref = fused_ops.ple_residual_ref(h_ref, v_ref, w_ref, b_ref, gamma=0.75)
+        y_ref.backward(go)
+
+        for gt, gr in zip(grads_triton, (h_ref.grad, v_ref.grad, w_ref.grad, b_ref.grad)):
+            assert gt.dtype == gr.dtype
+            assert torch.allclose(gt.float(), gr.float(), atol=1e-2 if h_dtype == torch.bfloat16 else 1e-5, rtol=1e-2)
+
+
+def test_row_sparse_adamw_step_param_has_no_grad_decorator():
+    """Direct calls to row_sparse_adamw_step_param must not attach autograd history."""
+    import sparse_adamw as sa
+
+    p = torch.nn.Parameter(torch.randn(8, 16))
+    p.grad = torch.zeros_like(p)
+    p.grad[2] = 0.5
+    state: dict = {}
+    sa.row_sparse_adamw_step_param(p, state, lr=1e-2, beta1=0.9, beta2=0.95, eps=1e-8, weight_decay=0.0)
+    assert p.grad_fn is None
+    assert state["exp_avg"].grad_fn is None
+    assert state["exp_avg_sq"].grad_fn is None
+    assert int(state["row_step"][2].item()) == 1
+    assert int(state["row_step"][0].item()) == 0
+
+
+def test_extract_manifest_verify_resumed_shard_checks_val_reserve_tokens(tmp_path: Path):
+    """Changing val_reserve_tokens on resume must reject shard 0 (preventing val/train overlap)."""
+    import extract_teacher_logits as etl
+    import logit_shards as ls
+
+    V, T, K, N = 64, 8, 4, 2
+    tokens = np.arange(N * (T + 1), dtype=np.int32).reshape(N, T + 1) % V
+    ids = np.zeros((N, T, K), dtype=np.int32)
+    lp = np.full((N, T, K), -2.0, dtype=np.float16)
+    lz = np.zeros((N, T), dtype=np.float16)
+
+    ldir = tmp_path / "logits"
+    ldir.mkdir()
+    s0 = ldir / "shard_00.logits.zst"
+    s1 = ldir / "shard_01.logits.zst"
+    for p in (s0, s1):
+        ls.write_logit_shard(
+            p, tokens=tokens, topk_ids=ids, topk_logprobs=lp,
+            teacher="t", vocab_size=V, stride=1, topk_logz=lz,
+        )
+    hdr0 = ls.read_logit_shard_header(s0)
+    hdr1 = ls.read_logit_shard_header(s1)
+
+    # First run extracted with val_reserve_tokens=0.
+    t_zero = etl._LogitManifestTracker(
+        ldir, teacher="t", quantization="bf16", vocab_size=V, seq_len=T,
+        stride=1, top_k=K, gold_included=False, has_logz=True,
+        logz_temperature=1.0, val_reserve_tokens=0,
+    )
+    t_zero.record_shard(s0, hdr0, val_reserve_tokens=0)
+    t_zero.record_shard(s1, hdr1, val_reserve_tokens=0)
+
+    # Resuming with val_reserve_tokens=512 must reject shard 0 (and direct 2-arg call),
+    # while allowing shard 1+ reuse since only shard 0 skips val reserve tokens.
+    t_512 = etl._LogitManifestTracker(
+        ldir, teacher="t", quantization="bf16", vocab_size=V, seq_len=T,
+        stride=1, top_k=K, gold_included=False, has_logz=True,
+        logz_temperature=1.0, val_reserve_tokens=512,
+    )
+    ok0_default, reason0 = t_512.verify_resumed_shard(s0, hdr0)
+    assert ok0_default is False and "val_reserve_tokens" in (reason0 or "")
+    ok0_idx, reason0_idx = t_512.verify_resumed_shard(s0, hdr0, shard_idx=0)
+    assert ok0_idx is False and "val_reserve_tokens" in (reason0_idx or "")
+    ok1_idx, _ = t_512.verify_resumed_shard(s1, hdr1, shard_idx=1)
+    assert ok1_idx is True
+
+    # Missing manifest with val_reserve_tokens > 0 must also fail closed on shard 0.
+    (ldir / "manifest.json").unlink()
+    t_nomani = etl._LogitManifestTracker(
+        ldir, teacher="t", quantization="bf16", vocab_size=V, seq_len=T,
+        stride=1, top_k=K, gold_included=False, has_logz=True,
+        logz_temperature=1.0, val_reserve_tokens=512,
+    )
+    ok_nomani, reason_nomani = t_nomani.verify_resumed_shard(s0, hdr0, shard_idx=0)
+    assert ok_nomani is False and "val_reserve_tokens" in (reason_nomani or "")
+
+    # End-to-end extract_shards resume: changing skip_val_reserve_tokens regenerates shard 0
+    # while reusing shard 1 without re-running the extractor on shard 1.
+    in_dir = tmp_path / "in_tokens"
+    in_dir.mkdir()
+    out_dir = tmp_path / "out_logits"
+    raw_toks = (np.arange(64, dtype=np.uint32) % V)
+    in0 = in_dir / "shard_00.bin"
+    in1 = in_dir / "shard_01.bin"
+    raw_toks.tofile(in0)
+    raw_toks.tofile(in1)
+
+    class _DummyExtractor:
+        quantization = "bf16"
+
+        def extract_batch(
+            self,
+            input_ids,
+            *,
+            top_k=4,
+            stride=1,
+            target_ids=None,
+            force_include_gold=False,
+            return_logz=False,
+            logz_temperature=1.0,
+        ):
+            bsz, seqlen = input_ids.shape
+            b_ids = np.zeros((bsz, seqlen, top_k), dtype=np.int32)
+            b_lp = np.full((bsz, seqlen, top_k), -2.0, dtype=np.float16)
+            if return_logz:
+                return b_ids, b_lp, np.zeros((bsz, seqlen), dtype=np.float16)
+            return b_ids, b_lp
+
+    res1 = etl.extract_shards(
+        _DummyExtractor(),
+        [in0, in1],
+        out_dir,
+        teacher="t",
+        vocab_size=V,
+        seq_len=T,
+        batch_size=4,
+        top_k=K,
+        stride=1,
+        resume=True,
+        prefetch_shards=0,
+        skip_val_reserve_tokens=0,
+    )
+    assert res1["written_shards"] == 2 and res1["skipped_shards"] == 0
+    hdr0_run1 = ls.read_logit_shard_header(out_dir / "shard_00.logits.zst")
+
+    res2 = etl.extract_shards(
+        _DummyExtractor(),
+        [in0, in1],
+        out_dir,
+        teacher="t",
+        vocab_size=V,
+        seq_len=T,
+        batch_size=4,
+        top_k=K,
+        stride=1,
+        resume=True,
+        prefetch_shards=0,
+        skip_val_reserve_tokens=18,
+    )
+    # Shard 0 must be regenerated with fewer tokens; shard 1 must be reused.
+    assert res2["written_shards"] == 1 and res2["skipped_shards"] == 1
+    hdr0_run2 = ls.read_logit_shard_header(out_dir / "shard_00.logits.zst")
+    assert hdr0_run2.num_tokens < hdr0_run1.num_tokens
+    manifest_after = json.loads((out_dir / "manifest.json").read_text(encoding="utf-8"))
+    assert manifest_after["val_reserve_tokens"] == 18
+
+
+def test_offline_logit_shard_dataset_empty_shards_raises_and_interleaved_clears_prefetch_err(tmp_path: Path):
+    """OfflineLogitShardDataset must not spin forever on empty shards; interleaved load_state_dict resets _prefetch_error."""
+    import logit_shards as ls
+
+    V, T, K = 32, 4, 2
+    empty_dir = tmp_path / "empty_logits"
+    empty_dir.mkdir()
+    empty_hdr = ls.LogitShardHeader(
+        magic=ls.MAGIC,
+        version=ls.FORMAT_VERSION,
+        teacher="t",
+        vocab_size=V,
+        top_k=K,
+        stride=1,
+        seq_len=T,
+        num_seqs=0,
+        num_tokens=0,
+        num_logit_positions=0,
+        flags=0,
+    )
+    (empty_dir / "shard_00.logits.zst").write_bytes(ls._zstd_compress_bytes(empty_hdr.pack()))
+    ds = ls.OfflineLogitShardDataset(empty_dir, batch_size=2, seq_len=T, prefetch_batches=0)
+    try:
+        with pytest.raises(RuntimeError, match="0 sequences"):
+            ds.next_batch()
+    finally:
+        ds.close()
+
+    nonempty_dir = tmp_path / "nonempty_logits"
+    nonempty_dir.mkdir()
+    ls.write_logit_shard(
+        nonempty_dir / "shard_00.logits.zst",
+        tokens=np.arange(4 * (T + 1), dtype=np.int32).reshape(4, T + 1) % V,
+        topk_ids=np.zeros((4, T, K), dtype=np.int32),
+        topk_logprobs=np.full((4, T, K), -1.0, dtype=np.float16),
+        teacher="t",
+        vocab_size=V,
+        stride=1,
+    )
+    stream = ls.InterleavedLogitShardStream(
+        nonempty_dir, batch_size=2, seq_len=T, prefetch_batches=0, interleave_shards=1
+    )
+    try:
+        snap = stream.state_dict()
+        stream._prefetch_error = RuntimeError("stale error")
+        stream.load_state_dict(snap)
+        assert stream._prefetch_error is None
+        batch = stream.next_batch()
+        assert batch[0].shape == (2, T)
+    finally:
+        stream.close()

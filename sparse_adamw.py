@@ -331,6 +331,7 @@ def _triton_num_warps(block_d: int) -> int:
     return 4 if block_d <= 64 else 8
 
 
+@torch.no_grad()
 def row_sparse_adamw_step_param(
     p: torch.Tensor,
     state: dict,

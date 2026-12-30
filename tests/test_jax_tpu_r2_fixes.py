@@ -1055,3 +1055,69 @@ def test_run_v4_post_stage1_5090_script_fixes() -> None:
     # Single-process multi-loop evals
     assert "--loop-ensemble" in script
     assert "reasoning_loops.json" in script
+
+
+def test_train_tpu_structural_config_catches_v4_keys_and_param_shape_mismatch(tmp_path: Path) -> None:
+    """Structural config guard must catch v4 shape/semantic keys and validate loaded param shapes."""
+    saved = _purge_torch_modules()
+    try:
+        from jax_pretrain import checkpoint as ckpt
+        from jax_pretrain import train_tpu
+
+        run_dir = tmp_path / "orig_v4"
+        assert train_tpu.main([
+            "--synthetic",
+            "--config-variant", "looped_engram_100m_v4",
+            "--override-config", SMALL_V4_OVERRIDE_STR,
+            "--seq-len", "16", "--batch-size", "2", "--grad-accum", "1",
+            "--max-steps", "1", "--out-dir", str(run_dir),
+            "--eval-every", "0", "--ckpt-every", "0", "--max-wall-mins", "0", "--no-export-pt",
+        ]) == 0
+        ckpt_tar = run_dir / "ckpt_latest_jax.tar"
+
+        # Shape-changing & semantic v4 keys must all hard-fail on resume.
+        for extra_override in (
+            "use_powlu=False",
+            "use_peri_ln=False",
+            "use_canon_ac=False",
+            "engram_d_head=8",
+            "max_loops=6",
+            "default_num_loops=2",
+        ):
+            with pytest.raises(ValueError, match="structurally mismatches"):
+                train_tpu.main([
+                    "--synthetic",
+                    "--config-variant", "looped_engram_100m_v4",
+                    "--override-config", f"{SMALL_V4_OVERRIDE_STR},{extra_override}",
+                    "--seq-len", "16", "--batch-size", "2", "--grad-accum", "1",
+                    "--max-steps", "2", "--out-dir", str(tmp_path / f"bad_{extra_override.split('=')[0]}"),
+                    "--resume", str(ckpt_tar),
+                    "--eval-every", "0", "--ckpt-every", "0", "--max-wall-mins", "0", "--no-export-pt",
+                ])
+
+        # Legacy checkpoint omitting a newer v4 key must still detect mismatch against default.
+        legacy_cfg = {"use_engram": True}
+        cur_cfg = {"use_engram": True, "use_powlu": True}
+        mismatches = train_tpu._structural_config_mismatches(legacy_cfg, cur_cfg)
+        assert any("use_powlu" in m for m in mismatches)
+
+        # Even with --allow-config-mismatch, parameter key/shape mismatches must fail closed.
+        with pytest.raises(ValueError, match="Checkpoint parameters do not match expected model structure"):
+            train_tpu.main([
+                "--synthetic",
+                "--config-variant", "looped_engram_100m_v4",
+                "--override-config", f"{SMALL_V4_OVERRIDE_STR},use_peri_ln=False",
+                "--allow-config-mismatch",
+                "--seq-len", "16", "--batch-size", "2", "--grad-accum", "1",
+                "--max-steps", "2", "--out-dir", str(tmp_path / "bad_shape_override"),
+                "--resume", str(ckpt_tar),
+                "--eval-every", "0", "--ckpt-every", "0", "--max-wall-mins", "0", "--no-export-pt",
+            ])
+
+        # Direct strict_reference check on load_jax_checkpoint.
+        loaded = ckpt.load_jax_checkpoint(ckpt_tar, load_opt_state=False)
+        bad_ref = {k: v for k, v in loaded["params"].items() if "post_attn_norm" not in k}
+        with pytest.raises(ValueError, match="unexpected keys"):
+            ckpt.load_jax_checkpoint(ckpt_tar, load_opt_state=False, reference_params=bad_ref, strict_reference=True)
+    finally:
+        _restore_torch_modules(saved)

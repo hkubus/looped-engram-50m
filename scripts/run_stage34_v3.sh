@@ -155,6 +155,21 @@ run() {
   "$@"
 }
 
+# Match train.py::find_resume_checkpoint(dir, "auto"): ckpt_latest.pt or numeric ckpt_step_<N>.pt.
+_has_resume_ckpt() {
+  local dir="$1"
+  [[ -f "$dir/ckpt_latest.pt" ]] && return 0
+  local f base
+  for f in "$dir"/ckpt_step_*.pt; do
+    [[ -f "$f" ]] || continue
+    base="${f##*/}"
+    if [[ "$base" =~ ^ckpt_step_[0-9]+\.pt$ ]]; then
+      return 0
+    fi
+  done
+  return 1
+}
+
 if [[ -z "$DATA_DIR" ]]; then
   echo "error: --data-dir (or DATA_DIR) is required" >&2
   exit 2
@@ -204,16 +219,28 @@ prep_data() {
 # ----------------------------- Stage 3a SFT -----------------------------
 train_3a() {
   [[ "$SKIP_3A" == "1" ]] && return 0
-  if [[ -z "$STAGE2_CKPT" ]]; then
-    echo "error: --stage2-ckpt (or STAGE2_CKPT) is required unless --skip-3a" >&2
-    exit 2
+  if [[ "$RESUME" == "1" && "$DRY_RUN" != "1" && -f "$S3A_DIR/ckpt_final.pt" ]]; then
+    echo "[stage3a] --resume: found $S3A_DIR/ckpt_final.pt; skipping completed stage."
+    return 0
   fi
+  local ckpt_args=()
   local resume_args=()
-  [[ "$RESUME" == "1" ]] && resume_args=(--resume auto)
+  if [[ "$RESUME" == "1" && "$DRY_RUN" != "1" ]] && _has_resume_ckpt "$S3A_DIR"; then
+    # Omit --ckpt when resuming an existing out-dir: train_sft.py restores weights,
+    # optimizer state, and data cursor from the resume checkpoint and refuses --ckpt + --resume.
+    resume_args=(--resume auto)
+  else
+    if [[ -z "$STAGE2_CKPT" ]]; then
+      echo "error: --stage2-ckpt (or STAGE2_CKPT) is required unless --skip-3a" >&2
+      exit 2
+    fi
+    ckpt_args=(--ckpt "$STAGE2_CKPT")
+    [[ "$RESUME" == "1" ]] && resume_args=(--resume auto)
+  fi
   run "$PY" train_sft.py \
     --preset stage3a \
     --variant "$VARIANT" \
-    --ckpt "$STAGE2_CKPT" \
+    "${ckpt_args[@]}" \
     --sft-data "$DATA_DIR/stage3a.jsonl" \
     --out-dir "$S3A_DIR" \
     --seq-len "$SEQ_LEN" \
@@ -237,12 +264,22 @@ train_3a() {
 # ----------------------------- Stage 3b SFT -----------------------------
 train_3b() {
   [[ "$SKIP_3B" == "1" ]] && return 0
+  if [[ "$RESUME" == "1" && "$DRY_RUN" != "1" && -f "$S3B_DIR/ckpt_final.pt" ]]; then
+    echo "[stage3b] --resume: found $S3B_DIR/ckpt_final.pt; skipping completed stage."
+    return 0
+  fi
+  local ckpt_args=()
   local resume_args=()
-  [[ "$RESUME" == "1" ]] && resume_args=(--resume auto)
+  if [[ "$RESUME" == "1" && "$DRY_RUN" != "1" ]] && _has_resume_ckpt "$S3B_DIR"; then
+    resume_args=(--resume auto)
+  else
+    ckpt_args=(--ckpt "$S3A_DIR/ckpt_final.pt")
+    [[ "$RESUME" == "1" ]] && resume_args=(--resume auto)
+  fi
   run "$PY" train_sft.py \
     --preset stage3b \
     --variant "$VARIANT" \
-    --ckpt "$S3A_DIR/ckpt_final.pt" \
+    "${ckpt_args[@]}" \
     --sft-data "$DATA_DIR/stage3b.jsonl" \
     --out-dir "$S3B_DIR" \
     --seq-len "$SEQ_LEN" \
@@ -370,6 +407,10 @@ optional_gkd() {
     echo "[gkd] ENABLE_GKD=1 but GKD_TEACHER_VLLM_URL is unset; skipping on-policy GKD cleanly."
     return 0
   fi
+  if [[ "$RESUME" == "1" && "$DRY_RUN" != "1" && -f "$GKD_DIR/ckpt_final.pt" ]]; then
+    echo "[gkd] --resume: found $GKD_DIR/ckpt_final.pt; skipping completed stage."
+    return 0
+  fi
   local gkd_prompts="$GKD_PROMPTS"
   [[ -z "$gkd_prompts" ]] && gkd_prompts="$DATA_DIR/stage3b.jsonl"
   local kd_args=(--student-ckpt "$S3B_DIR/ckpt_final.pt" --variant "$VARIANT"
@@ -384,6 +425,10 @@ optional_gkd() {
 
 # ----------------------------- Stage 4 GRPO -----------------------------
 train_grpo() {
+  if [[ "$RESUME" == "1" && "$DRY_RUN" != "1" && -f "$GRPO_DIR/ckpt_final.pt" ]]; then
+    echo "[grpo] --resume: found $GRPO_DIR/ckpt_final.pt; skipping completed stage."
+    return 0
+  fi
   local start_ckpt="$S3B_DIR/ckpt_final.pt"
   [[ "$ENABLE_GKD" == "1" && -f "$GKD_DIR/ckpt_final.pt" ]] && start_ckpt="$GKD_DIR/ckpt_final.pt"
   local ref_ckpt="$GRPO_REF_CKPT"
