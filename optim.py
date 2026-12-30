@@ -8,6 +8,7 @@ biases, 1D parameters, and 3D Conv1D / loop-scale tensors.
 from __future__ import annotations
 
 import math
+import os
 from typing import Any, Iterable, Optional
 import warnings
 
@@ -258,6 +259,7 @@ def hybrid_polar_gradm_step_param(
     eps: float = 1e-8,
     tau_row: float = 1e-3,
     found_inf: Optional[torch.Tensor] = None,
+    clip_coef: Optional[torch.Tensor] = None,
 ) -> None:
     """HybridPolarGradM (arXiv:2605.18106, row->polar, alpha=1, centered Pi_v^perp).
 
@@ -273,6 +275,10 @@ def hybrid_polar_gradm_step_param(
     g = p.grad
     if g is None:
         return
+    if clip_coef is not None:
+        # B6: folded clip coefficient (bit-exact vs pre-scaling .grad in the
+        # trainer: same fp32 multiply, just applied here instead).
+        g = g * clip_coef
     if "momentum_buffer" not in state:
         state["momentum_buffer"] = torch.zeros_like(p, dtype=torch.float32)
     m = state["momentum_buffer"]
@@ -391,6 +397,8 @@ class MuonAdamW(torch.optim.Optimizer):
         batched_ns: bool = True,
         compile_ns: bool = False,
         slice_fused_projections: bool = True,
+        bf16_moments: Optional[bool] = None,
+        ns_stack_bf16: Optional[bool] = None,
     ) -> None:
         defaults = dict(
             lr=lr,
@@ -425,6 +433,23 @@ class MuonAdamW(torch.optim.Optimizer):
         self.use_fused_adamw = bool(use_fused_adamw)
         self.batched_ns = bool(batched_ns)
         self.slice_fused_projections = bool(slice_fused_projections)
+        # F4 (opt-in VRAM diet): BF16 Muon momentum buffers. Off by default
+        # (lossy); enable with KOPT_BF16_MOMENTS=1 or bf16_moments=True. Halves
+        # Muon momentum state VRAM/traffic. NOT applied to dense AdamW
+        # exp_avg/exp_avg_sq: torch's foreach/fused adamw rejects mixed
+        # param/state dtypes (verified on torch 2.16). Engram table states have
+        # their own opt-in in sparse_adamw.py (KOPT_ENGRAM_BF16_STATES).
+        if bf16_moments is None:
+            bf16_moments = os.environ.get("KOPT_BF16_MOMENTS", "0") == "1"
+        self.bf16_moments = bool(bf16_moments)
+        # B6: stack Newton-Schulz inputs in BF16 on CUDA. Bit-exact vs the FP32
+        # stack because NS5/PE6 cast their input to BF16 internally on CUDA anyway
+        # (verified: the cast is the same RNE either way). Halves the stack-buffer
+        # copy traffic and the persistent buffer VRAM. Opt out with
+        # KOPT_NS_STACK_BF16=0 (CPU always keeps the update dtype).
+        if ns_stack_bf16 is None:
+            ns_stack_bf16 = os.environ.get("KOPT_NS_STACK_BF16", "1") == "1"
+        self.ns_stack_bf16 = bool(ns_stack_bf16)
         self._ns_batched_fn = (
             torch.compile(zeropower_via_newtonschulz5_batched)
             if (compile_ns and torch.cuda.is_available())
@@ -482,6 +507,11 @@ class MuonAdamW(torch.optim.Optimizer):
             hpgm_center = bool(group.get("hpgm_center", True))
             row_sparse = bool(group.get("row_sparse", False))
             lazy_lion = bool(group.get("lazy_lion", False))
+            # B6 (W2-5): optional device-side clip coefficient folded into this
+            # step (set per param group by the trainer instead of pre-scaling
+            # every .grad with a separate _foreach_mul_ pass). A 0-d tensor on the
+            # param device; None means no clipping this step.
+            clip_coef = group.get("clip_coef")
             lr = float(group["lr"])
             wd = float(group["weight_decay"])
 
@@ -500,6 +530,7 @@ class MuonAdamW(torch.optim.Optimizer):
                         weight_decay=wd,
                         eps=eps_hp,
                         found_inf=found_inf,
+                        clip_coef=clip_coef,
                     )
                 continue
 
@@ -535,7 +566,12 @@ class MuonAdamW(torch.optim.Optimizer):
                         )
                     state = self.state[p]
                     if len(state) == 0:
-                        state["momentum_buffer"] = torch.zeros_like(p)
+                        state["momentum_buffer"] = torch.zeros_like(
+                            p,
+                            dtype=(
+                                torch.bfloat16 if self.bf16_moments else p.dtype
+                            ),
+                        )
                     active_indices.append(p_idx)
                     active_params.append(p)
                     active_grads.append(g)
@@ -543,6 +579,13 @@ class MuonAdamW(torch.optim.Optimizer):
 
                 if not active_params:
                     continue
+
+                # B6: fold the device-side clip_coef into the step. foreach_mul
+                # produces new tensors with the same RNE values as the old
+                # in-place .grad scaling in the trainer, so this is bit-exact vs
+                # pre-scaling the grads before step().
+                if clip_coef is not None:
+                    active_grads = torch._foreach_mul(active_grads, clip_coef)
 
                 # Foreach momentum update & decoupled weight decay on full fused tensors.
                 # When found_inf is provided, mask grads once with a 0-D zero scalar
@@ -723,31 +766,52 @@ class MuonAdamW(torch.optim.Optimizer):
                             p0.add_(orth0, alpha=-lr * scale)
                         else:
                             n_items = len(items)
+                            # B6: stack in BF16 on CUDA (bit-exact: NS5/PE6 cast
+                            # their input to BF16 internally on CUDA anyway, and
+                            # foreach_copy_ casts with the same RNE as .to()).
+                            # Halves stack copy traffic + persistent buffer VRAM.
+                            # CPU always keeps the update dtype.
+                            update_dtype = items[0][1].dtype
+                            stack_dtype = (
+                                torch.bfloat16
+                                if (items[0][1].is_cuda and self.ns_stack_bf16)
+                                else update_dtype
+                            )
                             buf_key = (
                                 n_items,
                                 m_bucket,
                                 n_large,
-                                items[0][1].dtype,
+                                stack_dtype,
                                 items[0][1].device,
                             )
                             stacked = self._ns_stack_bufs.get(buf_key)
                             if stacked is None:
                                 stacked = torch.zeros(
                                     (n_items, m_bucket, n_large),
-                                    dtype=items[0][1].dtype,
+                                    dtype=stack_dtype,
                                     device=items[0][1].device,
                                 )
                                 self._ns_stack_bufs[buf_key] = stacked
+                            # B6 fused prep: one multi-tensor apply for pad
+                            # zeroing + one for the copies instead of ~2N tiny
+                            # per-matrix zero_()/copy_() launches.
+                            tgt_slices: list[torch.Tensor] = []
+                            src_slices: list[torch.Tensor] = []
+                            pad_slices: list[torch.Tensor] = []
                             for i, (_p, u_s, tr, m_small, _n) in enumerate(items):
                                 oriented = u_s.t() if tr else u_s
                                 if m_small < m_bucket:
                                     # Zero-pad rows must be re-zeroed every step: the
                                     # buffer is reused and slot ownership can shift when
                                     # some params have no grad on a given step.
-                                    stacked[i, m_small:].zero_()
-                                    stacked[i, :m_small].copy_(oriented)
+                                    pad_slices.append(stacked[i, m_small:])
+                                    tgt_slices.append(stacked[i, :m_small])
                                 else:
-                                    stacked[i].copy_(oriented)
+                                    tgt_slices.append(stacked[i])
+                                src_slices.append(oriented)
+                            if pad_slices:
+                                torch._foreach_zero_(pad_slices)
+                            torch._foreach_copy_(tgt_slices, src_slices)
                             if use_pe6:
                                 orth_batch = self._pe6_batched_fn(stacked)
                             else:
@@ -832,6 +896,7 @@ class MuonAdamW(torch.optim.Optimizer):
                         beta1=beta1,
                         beta2=beta2,
                         weight_decay=wd,
+                        clip_coef=clip_coef,
                         found_inf=found_inf,
                     )
             elif row_sparse:
@@ -848,6 +913,7 @@ class MuonAdamW(torch.optim.Optimizer):
                         beta2=beta2,
                         eps=eps,
                         weight_decay=wd,
+                        clip_coef=clip_coef,
                         found_inf=found_inf,
                     )
             else:
@@ -870,6 +936,11 @@ class MuonAdamW(torch.optim.Optimizer):
 
                 if not params_with_grad:
                     continue
+
+                # B6: fold the device-side clip_coef into the step (bit-exact vs
+                # the trainer's old in-place .grad pre-scaling; see muon path).
+                if clip_coef is not None:
+                    grads = torch._foreach_mul(grads, clip_coef)
 
                 same_device = len({p.device for p in params_with_grad}) == 1
                 all_cuda = same_device and params_with_grad[0].is_cuda
@@ -1015,6 +1086,13 @@ def _is_embedding_or_non_muon_2d(name: str) -> bool:
         or ".attn.gate_proj." in name
         or name.startswith("attn.gate_proj.")
         or name.endswith(".attn.gate_proj")
+        # P0 routing fix (W2-5): the #752 qkv split renamed the attention gate to
+        # `attn_gate_proj` (underscore), which the dot-style patterns above never
+        # matched -- the (9, 576) zero-init gate silently fell through to Muon with
+        # weight decay. Match the underscore spelling too.
+        or ".attn_gate_proj." in name
+        or name.startswith("attn_gate_proj.")
+        or name.endswith(".attn_gate_proj")
     )
 
 
@@ -1072,6 +1150,12 @@ def _is_no_decay_gate_or_cond(name: str) -> bool:
         or ".attn.gate_proj." in name
         or name.startswith("attn.gate_proj.")
         or name.endswith(".attn.gate_proj")
+        # P0 routing fix (W2-5): underscore spelling produced by the #752 qkv split
+        # (see _is_embedding_or_non_muon_2d); without this the zero-init
+        # attn_gate_proj.weight received Muon + muon weight decay.
+        or ".attn_gate_proj." in name
+        or name.startswith("attn_gate_proj.")
+        or name.endswith(".attn_gate_proj")
         or ".delta_gate_" in name
         or ".delta_erasure_logit" in name
         or ".delta_loop_scale" in name
@@ -1151,6 +1235,7 @@ def build_optimizer(
     engram_beta2: float = 0.99,
     embed_lr_mult: float = 1.0,
     engram_ple_lr_mult: float = 1.0,
+    muon_hybrid_polar: bool = False,
 ) -> torch.optim.Optimizer:
     """Build either AdamW or Muon+AdamW hybrid optimizer with clean param groups.
 
@@ -1397,6 +1482,9 @@ def build_optimizer(
                     "use_muon_gs": bool(use_muon_gs),
                     "use_pe6": bool(use_pe6),
                     "samuon_gamma": float(samuon_gamma),
+                    # W2-5: wire the previously unreachable use_hybrid_polar flag
+                    # (HybridPolarGradM per-param path in MuonAdamW.step).
+                    "use_hybrid_polar": bool(muon_hybrid_polar),
                     "row_sparse": False,
                     "lazy_lion": False,
                     "momentum": muon_momentum,
@@ -1971,6 +2059,27 @@ def load_optimizer_state_compat(
                                                 dim=0,
                                             )
                                         }
+                    elif pname.endswith(".attn.attn_gate_proj.weight"):
+                        # P0 routing fix (W2-5): attn_gate_proj.weight now routes to
+                        # AdamW wd=0 (zero-init gate) instead of Muon. Checkpoints
+                        # saved under the old routing carry a Muon momentum_buffer
+                        # for this param; zero-init the AdamW state (same precedent
+                        # as the qkv_gate_proj gate rows above: gate state is
+                        # re-initialized, never silently dropped).
+                        legacy_st = old_name_to_state.get(pname)
+                        if (
+                            legacy_st is not None
+                            and "momentum_buffer" in legacy_st
+                            and not bool(cg.get("use_muon", False))
+                            and not bool(cg.get("use_hybrid_polar", False))
+                        ):
+                            fused_st = {
+                                "exp_avg": torch.zeros_like(p),
+                                "exp_avg_sq": torch.zeros_like(p),
+                                "step": torch.zeros(
+                                    (), dtype=torch.float32, device=p.device
+                                ),
+                            }
                     elif pname.endswith(".attn.attn_gate_bias"):
                         # P0-5: gate bias is now a standalone `attn_gate_bias` param.
                         # Legacy gate_proj.bias maps directly (same shape, no fuse).

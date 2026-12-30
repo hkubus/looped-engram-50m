@@ -24,17 +24,25 @@ from __future__ import annotations
 import argparse
 import gc
 import json
+import subprocess
+import time
 from dataclasses import asdict, dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, Optional
 
 import torch
 import torch.nn.functional as F
 
 from config import get_preset_config
-from fp8_utils import apply_fp8_training, audit_fp8_layers
+from fp8_utils import apply_fp8_training, audit_fp8_layers, refresh_fp8_weights
 from fused_ops import (
+    _eot_dw_conv1d_bwd_ref,
+    _eot_dw_conv1d_fwd_ref,
+    _powlu_m3_bwd_ref,
+    _powlu_m3_fwd_ref,
     fused_add_rms_norm,
+    fused_eot_dw_conv1d,
+    fused_powlu_m3,
     fused_qkv_qk_norm_rope,
     fused_swiglu,
     has_triton_fused_ops,
@@ -46,7 +54,7 @@ from losses import (
 )
 from model import GQAAttention, RotaryEmbedding, SwiGLU, apply_rope, build_model
 from optim import MuonAdamW, build_optimizer
-from train import StaticStepCUDAGraphRunner
+from train import StaticStepCUDAGraphRunner, _estimate_looped_flops_per_token
 from triton_ce import (
     has_triton_ce,
     triton_dual_linear_cross_entropy,
@@ -67,7 +75,9 @@ class AblationRow:
     cudagraphs: bool = False
     fp8: bool = False
     fp8_recipe: str = ""
+    fp8_backend: str = ""
     sdpa_backend: str = ""
+    grad_accum: int = 1
     fwd_ms: float = 0.0
     bwd_ms: float = 0.0
     opt_ms: float = 0.0
@@ -76,108 +86,10 @@ class AblationRow:
     mfu_fp32acc_pct: float = 0.0
     mfu_bf16acc_pct: float = 0.0
     mfu_fp8_pct: float = 0.0
+    mfu_mxfp8_pct: float = 0.0
     peak_vram_gib: float = 0.0
     peak_vram_reserved_gib: float = 0.0
     note: str = ""
-
-
-def _estimate_looped_flops_per_token(
-    cfg, seq_len: int, deep_supervision: str, ckpt_mode: str = "none"
-) -> float:
-    """Estimate fwd+bwd (+ activation recompute) FLOPs/token for accurate MFU reporting."""
-    valid_ds = ("full", "stochastic", "final_only")
-    if deep_supervision not in valid_ds:
-        # model.py raises ValueError on unknown modes; the estimator must not silently
-        # score a typo (e.g. "stoch") as "full" -- that misreports MFU by ~2-3x.
-        raise ValueError(
-            f"Unknown deep_supervision {deep_supervision!r} in FLOP estimate. "
-            f"Expected one of {valid_ds}."
-        )
-    d = cfg.dim
-    d_kv = cfg.n_kv_heads * cfg.head_dim
-    gated_attn_params = (d * cfg.n_heads) if bool(getattr(cfg, "use_gated_attn", False)) else 0
-    attn_linear_params = 2 * d * d + 2 * d * d_kv + gated_attn_params
-    ffn_linear_params = 3 * d * cfg.d_ff
-    layer_linear_params = attn_linear_params + ffn_linear_params
-    use_quad = bool(getattr(cfg, "use_quad_rbf_head", False))
-    head_mult = 2.0 if use_quad else 1.0
-
-    if not cfg.is_looped:
-        eff_layers = float(cfg.n_layers)
-        n_supervised_exits = 1.0
-        gate_params_eff = 0.0
-    else:
-        r_min_sup = max(0, int(getattr(cfg, "r_min_sup", 0)))
-        if deep_supervision == "final_only":
-            n_supervised_exits = 1.0
-        elif deep_supervision == "stochastic":
-            n_aux_choices = max(0, cfg.default_num_loops - 1 - r_min_sup)
-            n_supervised_exits = 1.25 if n_aux_choices > 0 else 1.0
-        else:  # "full" (validated above)
-            n_supervised_exits = float(max(1, cfg.default_num_loops - r_min_sup))
-
-        coda_free = bool(getattr(cfg, "coda_free_intermediate_exits", False))
-        n_coda_runs = 1.0 if coda_free else n_supervised_exits
-        eff_layers = (
-            cfg.n_prelude_layers
-            + cfg.n_core_layers * cfg.default_num_loops
-            + cfg.n_coda_layers * n_coda_runs
-        )
-
-        prelude_gate_params = (
-            0.0
-            if getattr(cfg, "step_cond_type", "learned") == "conformal_g2"
-            else float(cfg.default_num_loops * (2 * d * d))
-        )
-        engram_gate_params = 0.0
-        if bool(getattr(cfg, "use_engram", False)):
-            if int(getattr(cfg, "engram_version", 2)) == 4:
-                # 3 PLE sites: post_prelude (1x), core (R x if enabled), pre_coda (n_supervised_exits x).
-                n_ple_out = 1.0 + (1.0 if cfg.engram_in_core else 0.0) + 1.0
-                n_ple_gates = (
-                    1.0
-                    + (float(cfg.default_num_loops) if cfg.engram_in_core else 0.0)
-                    + n_supervised_exits
-                )
-                engram_gate_params = n_ple_out * (cfg.engram_dim * d) + n_ple_gates * (d * d)
-            else:
-                engram_gate_params = (1 + cfg.default_num_loops) * (2 * cfg.engram_dim * d)
-        gate_params_eff = prelude_gate_params + engram_gate_params
-
-    head_params_eff = cfg.d_emb * d + n_supervised_exits * head_mult * (
-        d * cfg.d_emb + cfg.vocab_size * cfg.d_emb
-    )
-
-    active_params = eff_layers * layer_linear_params + gate_params_eff + head_params_eff
-    attn_flops = 6.0 * eff_layers * d * seq_len
-    base_flops = 6.0 * active_params + attn_flops
-
-    # Add forward recomputation FLOPs for checkpointed layers. "loop" recomputes the
-    # whole core-loop body once in backward (model.py checkpoints _run_core_loop);
-    # "powlu" recomputes only the elementwise PowLU activation. Unknown modes raise
-    # instead of silently scoring as "none" (the old else-branch hid "loop" entirely).
-    if ckpt_mode == "full":
-        recompute = 2.0 * eff_layers * layer_linear_params + 2.0 * eff_layers * d * seq_len
-    elif ckpt_mode == "every2":
-        recompute = 1.0 * eff_layers * layer_linear_params + 1.0 * eff_layers * d * seq_len
-    elif ckpt_mode == "mlp":
-        recompute = 2.0 * eff_layers * ffn_linear_params
-    elif ckpt_mode == "loop":
-        n_core_passes = (
-            float(cfg.n_core_layers) * float(cfg.default_num_loops)
-            if cfg.is_looped
-            else float(cfg.n_layers)
-        )
-        recompute = 2.0 * n_core_passes * layer_linear_params + 2.0 * n_core_passes * d * seq_len
-    elif ckpt_mode == "powlu":
-        # Elementwise PowLU over the (2*d_ff) gate/up activation, fwd-only recompute:
-        # ~10 flops per element -> 20 * d_ff per token per layer (approximate).
-        recompute = eff_layers * 20.0 * float(cfg.d_ff)
-    elif ckpt_mode == "none":
-        recompute = 0.0
-    else:
-        raise ValueError(f"Unknown ckpt_mode {ckpt_mode!r} in FLOP estimate.")
-    return base_flops + recompute
 
 
 def _flush_l2(device: torch.device, mib: int = 160) -> None:
@@ -581,6 +493,56 @@ def verify_cuda_parity(device: torch.device, variant: str = "looped_engram_50m")
     del m_fast, m_ref, opt_fast, opt_ref
     gc.collect()
     torch.cuda.empty_cache()
+
+    # H. PowLU m=3 parity (P0-6: was missing from the gate). Fused fwd+bwd vs
+    # the exact PyTorch references, fp32 and bf16.
+    for label, dt in (("fp32", torch.float32), ("bf16", torch.bfloat16)):
+        gate_up = torch.randn(4096, 128, device=device, dtype=dt)
+        gate_up.requires_grad_(True)
+        dy = torch.randn(4096, 64, device=device, dtype=dt)
+        out_f = fused_powlu_m3(gate_up)
+        out_r = _powlu_m3_fwd_ref(gate_up)
+        fwd_diff = float((out_f.float() - out_r.float()).abs().max().item())
+        out_f.backward(dy)
+        dx_f = gate_up.grad.clone()
+        gate_up.grad = None
+        out_r.backward(dy)
+        dx_r = gate_up.grad.clone()
+        bwd_diff = float((dx_f.float() - dx_r.float()).abs().max().item())
+        tol = 2e-2 if dt == torch.bfloat16 else 1e-5
+        ok = fwd_diff <= tol and bwd_diff <= tol
+        report[f"powlu_m3_{label}"] = {"fwd_max_diff": fwd_diff, "bwd_max_diff": bwd_diff, "ok": ok}
+        print(f"  powlu_m3[{label}] fwd={fwd_diff:.2e} bwd={bwd_diff:.2e} -> {'PASS' if ok else 'FAIL'}", flush=True)
+        if not ok:
+            raise AssertionError(f"PowLU parity failed [{label}]: fwd={fwd_diff} bwd={bwd_diff}")
+
+    # I. Canon K=4 EOT-masked depthwise conv1d parity (P0-6: was missing).
+    # Fused fwd+bwd vs the exact references on random tap bitmasks.
+    for label, dt in (("fp32", torch.float32), ("bf16", torch.bfloat16)):
+        B, T, D, K = 2, 256, 64, 4
+        x_c = torch.randn(B, T, D, device=device, dtype=dt, requires_grad=True)
+        bitmask = torch.randint(0, 2**K, (B, T), device=device, dtype=torch.uint8)
+        w_c = torch.randn(D, K, device=device, dtype=dt, requires_grad=True)
+        b_c = torch.randn(D, device=device, dtype=dt, requires_grad=True)
+        dy_c = torch.randn(B, T, D, device=device, dtype=dt)
+        out_f = fused_eot_dw_conv1d(x_c, bitmask, w_c, b_c, K)
+        out_r = _eot_dw_conv1d_fwd_ref(x_c, bitmask, w_c, b_c, K)
+        fwd_diff = float((out_f.float() - out_r.float()).abs().max().item())
+        out_f.backward(dy_c)
+        grads_f = (x_c.grad.clone(), w_c.grad.clone(), b_c.grad.clone())
+        x_c.grad = None; w_c.grad = None; b_c.grad = None
+        out_r.backward(dy_c)
+        grads_r = (x_c.grad.clone(), w_c.grad.clone(), b_c.grad.clone())
+        bwd_diff = max(
+            float((a.float() - b.float()).abs().max().item()) for a, b in zip(grads_f, grads_r)
+        )
+        tol = 2e-2 if dt == torch.bfloat16 else 1e-5
+        ok = fwd_diff <= tol and bwd_diff <= tol
+        report[f"canon_k4_conv1d_{label}"] = {"fwd_max_diff": fwd_diff, "bwd_max_diff": bwd_diff, "ok": ok}
+        print(f"  canon_k4_conv1d[{label}] fwd={fwd_diff:.2e} bwd={bwd_diff:.2e} -> {'PASS' if ok else 'FAIL'}", flush=True)
+        if not ok:
+            raise AssertionError(f"Canon K=4 parity failed [{label}]: fwd={fwd_diff} bwd={bwd_diff}")
+
     # Restore the caller's TF32 settings after the parity gate.
     torch.backends.cuda.matmul.allow_tf32 = prev_matmul_tf32
     torch.backends.cudnn.allow_tf32 = prev_cudnn_tf32
@@ -889,15 +851,27 @@ def _run_e2e_config(
     steps: int,
     gpu_tflops_fp32acc: float,
     gpu_tflops_bf16acc: float,
-    gpu_tflops_fp8: float = 2012.0,
+    gpu_tflops_fp8: float = 1006.0,
+    gpu_tflops_mxfp8: float = 2012.0,
     variant: str = "looped_engram_50m",
     sdpa_backend: str = "",
+    grad_accum: int = 1,
+    fp8_backend: str = "torchao",
 ) -> AblationRow:
+    """Run one end-to-end ablation row.
+
+    P0-6 fixes: explicit grad_accum, row-scoped coordinate_descent_tuning
+    (saved/restored so it cannot leak across rows), a true static-CG fwd/bwd
+    split via in-graph split events (no more back-to-back e1/e2), plain-FP8
+    (1006 TF) vs MXFP8 (2012 TF) MFU denominators, and refresh_fp8_weights
+    after every optimizer step for the native/mxfp8 backends (P0-2).
+    """
     gc.collect()
     torch.cuda.empty_cache()
     torch.cuda.reset_peak_memory_stats(device)
     torch._dynamo.reset()
 
+    grad_accum = max(1, int(grad_accum))
     use_fp8 = bool(fp8_recipe)
     row = AblationRow(
         name=name,
@@ -911,8 +885,17 @@ def _run_e2e_config(
         cudagraphs=use_cudagraphs,
         fp8=use_fp8,
         fp8_recipe=fp8_recipe,
+        fp8_backend=(fp8_backend if use_fp8 else ""),
         sdpa_backend=sdpa_backend,
+        grad_accum=grad_accum,
     )
+
+    # P0-6: save the process-global Inductor CDT flag; restored in `finally`.
+    prev_cdt: Optional[bool] = None
+    try:
+        prev_cdt = bool(torch._inductor.config.coordinate_descent_tuning)
+    except Exception:
+        prev_cdt = None
 
     try:
         cfg = get_preset_config(
@@ -928,7 +911,8 @@ def _run_e2e_config(
             model.set_sdpa_backend(sdpa_backend)
         model.to(device)
         if use_fp8:
-            apply_fp8_training(model, recipe=fp8_recipe)
+            apply_fp8_training(model, recipe=fp8_recipe, fp8_backend=fp8_backend)
+            refresh_fp8_weights(model)
 
         opt = build_optimizer(
             model,
@@ -946,14 +930,19 @@ def _run_e2e_config(
 
         use_inductor_cg = (not use_cudagraphs) and eff_compile in ("reduce-overhead", "max-autotune")
         if eff_compile == "max-autotune-no-cudagraphs":
-            # Unlock cuBLAS/Triton template coordinate-descent tuning for the
-            # max-autotune-no-cudagraphs preset (leave cuDNN benchmarks on defaults).
+            # P0-6: row-scoped CDT unlock (restored in `finally` below so later
+            # default-compile rows cannot inherit it).
             try:
                 torch._inductor.config.coordinate_descent_tuning = True
             except Exception:
                 pass
+        elif prev_cdt is not None:
+            try:
+                torch._inductor.config.coordinate_descent_tuning = prev_cdt
+            except Exception:
+                pass
         if eff_compile != "eager":
-            torch._dynamo.config.cache_size_limit = max(torch._dynamo.config.cache_size_limit, 32)
+            torch._dynamo.config.cache_size_limit = max(torch._dynamo.config.cache_size_limit, 64)
             model = torch.compile(model, mode=eff_compile)
 
         model.train()
@@ -966,6 +955,7 @@ def _run_e2e_config(
                 device=device,
                 autocast_ctx=autocast_ctx,
                 warmup_iters=2,
+                enable_split_events=True,  # P0-6: in-graph fwd/bwd split events
             )
             if use_cudagraphs
             else None
@@ -973,6 +963,7 @@ def _run_e2e_config(
 
         x = torch.randint(0, cfg.vocab_size, (batch_size, seq_len), device=device)
         y = torch.randint(0, cfg.vocab_size, (batch_size, seq_len), device=device)
+        inv_ga = 1.0 / float(grad_accum)
 
         def _aux(step_idx: int) -> int:
             if cfg.is_looped and deep_supervision == "stochastic":
@@ -989,60 +980,98 @@ def _run_e2e_config(
             if cg_runner is not None:
                 cg_runner.ensure_static_grads()
                 opt.zero_grad(set_to_none=False)
-                cg_runner.run_micro_step(x, y, aux_exit=_aux(i), loss_scale_val=1.0)
+                for _m in range(grad_accum):
+                    cg_runner.run_micro_step(x, y, aux_exit=_aux(i), loss_scale_val=inv_ga)
             else:
                 opt.zero_grad(set_to_none=True)
-                if use_inductor_cg:
-                    torch.compiler.cudagraph_mark_step_begin()
-                with autocast_ctx():
-                    out = model(x, targets=y, deep_supervision=deep_supervision, aux_exit=_aux(i))
-                out.loss.backward()
+                for _m in range(grad_accum):
+                    if use_inductor_cg:
+                        torch.compiler.cudagraph_mark_step_begin()
+                    with autocast_ctx():
+                        out = model(x, targets=y, deep_supervision=deep_supervision, aux_exit=_aux(i))
+                    (out.loss * inv_ga).backward()
             torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
             opt.step()
+            if use_fp8:
+                refresh_fp8_weights(model)  # P0-2
         torch.cuda.synchronize(device)
         torch.cuda.reset_peak_memory_stats(device)
 
-        step_events: list[tuple[torch.cuda.Event, torch.cuda.Event, torch.cuda.Event, torch.cuda.Event]] = []
+        # Timed steps. Event layout per step:
+        #   CG rows:    ("cg", e0, e_fwd, e_bwd, e3) with e_fwd/e_bwd recorded
+        #               INSIDE the captured graph (true fwd/bwd split; falls back
+        #               to e1/e1 when split events are unavailable for the key).
+        #   eager rows: ("eager", e0, [(a, e_f, e_b) per micro], e3) so fwd/bwd
+        #               stay separable under grad_accum > 1.
+        step_events: list[tuple] = []
         for i in range(steps):
             e0 = torch.cuda.Event(enable_timing=True)
-            e1 = torch.cuda.Event(enable_timing=True)
-            e2 = torch.cuda.Event(enable_timing=True)
             e3 = torch.cuda.Event(enable_timing=True)
-
             if cg_runner is not None:
+                e1 = torch.cuda.Event(enable_timing=True)
                 opt.zero_grad(set_to_none=False)
                 e0.record()
-                cg_runner.run_micro_step(x, y, aux_exit=_aux(i), loss_scale_val=1.0)
+                for _m in range(grad_accum):
+                    cg_runner.run_micro_step(x, y, aux_exit=_aux(i), loss_scale_val=inv_ga)
                 e1.record()
-                e2.record()
+                split = cg_runner.get_split_events(x, _aux(i))
+                e_fwd = split[0] if split is not None else e1
+                e_bwd = split[1] if split is not None else e1
                 torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
                 opt.step()
+                if use_fp8:
+                    refresh_fp8_weights(model)  # P0-2
                 e3.record()
+                step_events.append(("cg", e0, e_fwd, e_bwd, e3))
             else:
                 opt.zero_grad(set_to_none=True)
-                if use_inductor_cg:
-                    torch.compiler.cudagraph_mark_step_begin()
                 e0.record()
-                with autocast_ctx():
-                    out = model(x, targets=y, deep_supervision=deep_supervision, aux_exit=_aux(i))
-                e1.record()
-                out.loss.backward()
-                e2.record()
+                micro_events: list[tuple] = []
+                prev = e0
+                for _m in range(grad_accum):
+                    if use_inductor_cg:
+                        torch.compiler.cudagraph_mark_step_begin()
+                    e_f = torch.cuda.Event(enable_timing=True)
+                    e_b = torch.cuda.Event(enable_timing=True)
+                    with autocast_ctx():
+                        out = model(x, targets=y, deep_supervision=deep_supervision, aux_exit=_aux(i))
+                    e_f.record()
+                    (out.loss * inv_ga).backward()
+                    e_b.record()
+                    micro_events.append((prev, e_f, e_b))
+                    prev = e_b
                 torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
                 opt.step()
+                if use_fp8:
+                    refresh_fp8_weights(model)  # P0-2
                 e3.record()
-            step_events.append((e0, e1, e2, e3))
+                step_events.append(("eager", e0, micro_events, e3))
         torch.cuda.synchronize(device)
 
-        fwd_ms_sum = sum(e0.elapsed_time(e1) for e0, e1, _, _ in step_events)
-        bwd_ms_sum = sum(e1.elapsed_time(e2) for _, e1, e2, _ in step_events)
-        opt_ms_sum = sum(e2.elapsed_time(e3) for _, _, e2, e3 in step_events)
+        fwd_ms_sum = 0.0
+        bwd_ms_sum = 0.0
+        opt_ms_sum = 0.0
+        total_ms_sum = 0.0
+        for ev in step_events:
+            if ev[0] == "cg":
+                _, e0, e_fwd, e_bwd, e3 = ev
+                fwd_ms_sum += e0.elapsed_time(e_fwd)
+                bwd_ms_sum += e_fwd.elapsed_time(e_bwd)
+                opt_ms_sum += e_bwd.elapsed_time(e3)
+                total_ms_sum += e0.elapsed_time(e3)
+            else:
+                _, e0, micro_events, e3 = ev
+                for a, e_f, e_b in micro_events:
+                    fwd_ms_sum += a.elapsed_time(e_f)
+                    bwd_ms_sum += e_f.elapsed_time(e_b)
+                opt_ms_sum += micro_events[-1][2].elapsed_time(e3)
+                total_ms_sum += e0.elapsed_time(e3)
 
         fwd_ms = fwd_ms_sum / steps
         bwd_ms = bwd_ms_sum / steps
         opt_ms = opt_ms_sum / steps
-        total_ms = fwd_ms + bwd_ms + opt_ms
-        tok_s = (batch_size * seq_len) / (total_ms * 1e-3)
+        total_ms = total_ms_sum / steps
+        tok_s = (batch_size * seq_len * grad_accum) / (total_ms * 1e-3)
         flops_per_tok = _estimate_looped_flops_per_token(cfg, seq_len, deep_supervision, ckpt_mode=ckpt_mode)
         achieved_tflops = (tok_s * flops_per_tok) / 1e12
 
@@ -1054,13 +1083,16 @@ def _run_e2e_config(
         row.mfu_fp32acc_pct = round(100.0 * achieved_tflops / gpu_tflops_fp32acc, 1)
         row.mfu_bf16acc_pct = round(100.0 * achieved_tflops / gpu_tflops_bf16acc, 1)
         if use_fp8:
-            # FP8 MFU uses the FP8 peak denominator, not the BF16 peak (which
-            # would misreport FP8 MFU as 2x too high).
+            # P0-6: plain FP8 MFU uses the 2x-BF16 plain-FP8 peak (1006 TF),
+            # NOT the 4x MXFP8 peak (2012 TF) -- the old default misreported
+            # plain-FP8 MFU by 2x. MXFP8 rows get their own column.
             row.mfu_fp8_pct = round(100.0 * achieved_tflops / gpu_tflops_fp8, 1)
+            if fp8_backend == "mxfp8":
+                row.mfu_mxfp8_pct = round(100.0 * achieved_tflops / gpu_tflops_mxfp8, 1)
         row.peak_vram_gib = round(torch.cuda.max_memory_allocated(device) / (1024**3), 2)
         row.peak_vram_reserved_gib = round(torch.cuda.max_memory_reserved(device) / (1024**3), 2)
         if cg_runner is not None:
-            row.note = "fwd=fwd+bwd(graph)"
+            row.note = "fwd/bwd split via in-graph events"
             cg_runner.clear()
     except torch.cuda.OutOfMemoryError as err:
         row.status = "OOM"
@@ -1070,10 +1102,272 @@ def _run_e2e_config(
         row.status = "ERR"
         row.note = str(err).splitlines()[0][:80]
     finally:
+        # P0-6: restore the process-global CDT flag so this row cannot leak it.
+        if prev_cdt is not None:
+            try:
+                torch._inductor.config.coordinate_descent_tuning = prev_cdt
+            except Exception:
+                pass
         gc.collect()
         torch.cuda.empty_cache()
 
     return row
+
+
+def _git_commit_hash() -> str:
+    """Current commit hash for baseline provenance (Row A). Guarded."""
+    try:
+        out = subprocess.run(
+            ["git", "rev-parse", "HEAD"], capture_output=True, text=True, timeout=10
+        )
+        if out.returncode == 0:
+            return out.stdout.strip()
+    except Exception:
+        pass
+    return "unknown"
+
+
+def run_next_lease_row_b(device: torch.device, D: int = 64, V: int = 248320, N: int = 32768) -> dict:
+    """Row B: multi-exit (dual) Triton CE fwd+bwd vs 2x single-exit, direct A/B.
+
+    The #751 cutlass_ multi-exit dx/dw rename was never directly measured
+    (cutlass_ab.log has 0 multi dx/dw rows), so this measures the real quantity:
+    one dual-exit fused call vs two single-exit calls, fwd+bwd. Also records
+    ptxas availability for spill checks (cubin artifacts are not present on the
+    host, so per-kernel spill counts are reported as not-run when unavailable).
+    """
+    from triton_ce import triton_dual_linear_cross_entropy, triton_linear_cross_entropy
+
+    res: dict[str, Any] = {"row": "B_cutlass_multi_exit_ce_ab"}
+    try:
+        x = torch.randn(N, D, device=device, dtype=torch.bfloat16, requires_grad=True)
+        w = (torch.randn(V, D, device=device, dtype=torch.bfloat16) * 0.02).requires_grad_(True)
+        t1 = torch.randint(0, V, (N,), device=device)
+        t2 = torch.randint(0, V, (N,), device=device)
+
+        def timeit(fn, iters=20):
+            for _ in range(3):
+                fn()
+            torch.cuda.synchronize(device)
+            t0 = time.perf_counter()
+            for _ in range(iters):
+                fn()
+            torch.cuda.synchronize(device)
+            return (time.perf_counter() - t0) / iters * 1e3
+
+        def dual_fwd_bwd():
+            loss = triton_dual_linear_cross_entropy(x, w, t1, t2)
+            loss.backward()
+
+        def single2_fwd_bwd():
+            loss = triton_linear_cross_entropy(x, w, t1) + triton_linear_cross_entropy(x, w, t2)
+            loss.backward()
+
+        ms_dual = timeit(dual_fwd_bwd)
+        ms_single2 = timeit(single2_fwd_bwd)
+        res["dual_exit_fwd_bwd_ms"] = round(ms_dual, 3)
+        res["single_exit_x2_fwd_bwd_ms"] = round(ms_single2, 3)
+        res["dual_vs_2x_single_ratio"] = round(ms_dual / max(ms_single2, 1e-9), 3)
+    except Exception as err:
+        res["error"] = f"{type(err).__name__}: {err}"[:200]
+    try:
+        out = subprocess.run(["ptxas", "--version"], capture_output=True, text=True, timeout=10)
+        res["ptxas_available"] = out.returncode == 0
+        res["ptxas_spill_check"] = (
+            "not run: no per-kernel cubin artifacts on this host" if out.returncode == 0 else "ptxas not found"
+        )
+    except Exception:
+        res["ptxas_available"] = False
+        res["ptxas_spill_check"] = "ptxas not found"
+    return res
+
+
+def run_next_lease_row_c_probe(device: torch.device, variant: str) -> dict:
+    """Row C probe: assert cuDNN kernel names actually appear under sdpa=cudnn."""
+    res: dict[str, Any] = {"row": "C_sdpa_cudnn_kernel_names"}
+    try:
+        cfg = get_preset_config(variant)
+        model = build_model(cfg, load_canon_from_tokenizer=False)
+        model.set_sdpa_backend("cudnn")
+        model.to(device)
+        model.eval()
+        x = torch.randint(0, cfg.vocab_size, (2, 256), device=device)
+        with torch.no_grad():
+            with torch.profiler.profile(activities=[torch.profiler.ProfilerActivity.CUDA]) as prof:
+                model(x)
+            torch.cuda.synchronize(device)
+        names = sorted({e.name for e in prof.key_averages() if "cudnn" in e.name.lower()})
+        res["cudnn_kernel_names"] = names[:8]
+        res["cudnn_kernel_count"] = len(names)
+        res["ok"] = len(names) > 0
+    except Exception as err:
+        res["error"] = f"{type(err).__name__}: {err}"[:200]
+        res["ok"] = False
+    return res
+
+
+def run_next_lease_row_d_flags(device: torch.device, variant: str) -> dict:
+    """Row D: Inductor flag A/B (ATEN vs ATEN,TRITON; enable_pdl; persistent TMA).
+
+    Each flag is toggled, a small compiled run is timed, and the previous value
+    is restored afterwards (same no-leak discipline as the CDT fix).
+    """
+    res: dict[str, Any] = {"row": "D_inductor_flags_ab", "flags": {}}
+    try:
+        cfg = get_preset_config(variant)
+        x = torch.randint(0, cfg.vocab_size, (4, 256), device=device)
+        y = torch.randint(0, cfg.vocab_size, (4, 256), device=device)
+
+        def time_compiled(tag: str) -> float:
+            model = build_model(cfg, load_canon_from_tokenizer=False).to(device)
+            model = torch.compile(model, mode="default")
+            opt = torch.optim.AdamW(model.parameters(), lr=1e-3)
+            for _ in range(3):
+                opt.zero_grad()
+                out = model(x, targets=y)
+                out.loss.backward()
+                opt.step()
+            torch.cuda.synchronize(device)
+            t0 = time.perf_counter()
+            for _ in range(5):
+                opt.zero_grad()
+                out = model(x, targets=y)
+                out.loss.backward()
+                opt.step()
+            torch.cuda.synchronize(device)
+            ms = (time.perf_counter() - t0) / 5 * 1e3
+            del model, opt
+            torch._dynamo.reset()
+            gc.collect()
+            torch.cuda.empty_cache()
+            return ms
+
+        icfg = torch._inductor.config
+        saved = {
+            "cpu_cpp": getattr(icfg, "cpu_cpp", None),
+        }
+        base_ms = time_compiled("base")
+        res["flags"]["baseline_ms"] = round(base_ms, 3)
+        for flag, path in (
+            ("triton.enable_pdl", ("triton", "enable_pdl")),
+            ("enable_persistent_tma_matmul", ("enable_persistent_tma_matmul",)),
+        ):
+            obj = icfg
+            for part in path[:-1]:
+                obj = getattr(obj, part, None)
+                if obj is None:
+                    break
+            if obj is None or not hasattr(obj, path[-1]):
+                res["flags"][flag] = "unsupported on this torch"
+                continue
+            prev = getattr(obj, path[-1])
+            try:
+                setattr(obj, path[-1], not bool(prev))
+                ms = time_compiled(flag)
+                res["flags"][flag] = {"prev": bool(prev), "ms": round(ms, 3), "delta_pct": round(100.0 * (ms - base_ms) / max(base_ms, 1e-9), 2)}
+            except Exception as err:
+                res["flags"][flag] = f"error: {type(err).__name__}: {err}"[:160]
+            finally:
+                try:
+                    setattr(obj, path[-1], prev)
+                except Exception:
+                    pass
+    except Exception as err:
+        res["error"] = f"{type(err).__name__}: {err}"[:200]
+    return res
+
+
+def run_sm120_peak_probe(device: torch.device, M: int = 32768, K: int = 576, N: int = 960, iters: int = 50) -> dict:
+    """Row E: sm_120 peak probe -- cuBLAS BF16 vs plain FP8 vs MXFP8 (tl.dot_scaled).
+
+    ~10-line microbench per path; every measurement is guarded and records an
+    honest error string when unavailable on the host torch/triton.
+    """
+    res: dict[str, Any] = {"row": "E_sm120_peak_probe", "shape": [M, K, N]}
+    a = torch.randn(M, K, device=device, dtype=torch.bfloat16)
+    b = torch.randn(K, N, device=device, dtype=torch.bfloat16)
+
+    def timeit(fn, n=iters):
+        for _ in range(5):
+            fn()
+        torch.cuda.synchronize(device)
+        t0 = time.perf_counter()
+        for _ in range(n):
+            fn()
+        torch.cuda.synchronize(device)
+        return (time.perf_counter() - t0) / n * 1e3
+
+    flops = 2.0 * M * K * N
+    try:
+        ms = timeit(lambda: a @ b)
+        res["bf16_cublas"] = {"ms": round(ms, 4), "tflops": round(flops / ms / 1e9, 1)}
+    except Exception as err:
+        res["bf16_cublas"] = f"error: {err}"[:160]
+    try:
+        def quant_rowwise(x):
+            amax = x.abs().amax(dim=1, keepdim=True).clamp(min=1e-12)
+            scale = amax / 448.0
+            q = (x / scale).clamp(-448.0, 448.0).to(torch.float8_e4m3fn)
+            return q, scale.float().contiguous()
+
+        aq, ascale = quant_rowwise(a)
+        bq, bscale = quant_rowwise(b.t().contiguous())
+        ms = timeit(lambda: torch._scaled_mm(aq, bq, scale_a=ascale, scale_b=bscale.t(), out_dtype=torch.bfloat16))
+        res["plain_fp8_scaled_mm"] = {"ms": round(ms, 4), "tflops": round(flops / ms / 1e9, 1)}
+        if "bf16_cublas" in res and isinstance(res["bf16_cublas"], dict):
+            res["plain_fp8_vs_bf16"] = round(res["bf16_cublas"]["ms"] / ms, 3)
+    except Exception as err:
+        res["plain_fp8_scaled_mm"] = f"error: {type(err).__name__}: {err}"[:160]
+    try:
+        from fp8_utils import has_triton_dot_scaled
+
+        if not has_triton_dot_scaled():
+            res["mxfp8_dot_scaled"] = "tl.dot_scaled unavailable on this triton"
+        else:
+            import triton
+            import triton.language as tl
+            from fp8_utils import _quantize_mxfp8_1x32, _transpose_quantize_mxfp8_1x32
+
+            @triton.jit
+            def _mxfp8_gemm_kernel(
+                A_ptr, A_scale_ptr, B_ptr, B_scale_ptr, C_ptr,
+                M, N, K,
+                stride_am, stride_ak, stride_bsk, stride_bn,
+                stride_cm, stride_cn,
+                BLOCK_M: tl.constexpr, BLOCK_N: tl.constexpr, BLOCK_K: tl.constexpr,
+            ):
+                pid_m = tl.program_id(0)
+                pid_n = tl.program_id(1)
+                offs_m = pid_m * BLOCK_M + tl.arange(0, BLOCK_M)
+                offs_n = pid_n * BLOCK_N + tl.arange(0, BLOCK_N)
+                acc = tl.zeros((BLOCK_M, BLOCK_N), dtype=tl.float32)
+                for k in range(0, K, BLOCK_K):
+                    offs_k = k + tl.arange(0, BLOCK_K)
+                    a = tl.load(A_ptr + offs_m[:, None] * stride_am + offs_k[None, :] * stride_ak)
+                    b = tl.load(B_ptr + offs_k[:, None] * stride_bsk + offs_n[None, :] * stride_bn)
+                    a_scale = tl.load(A_scale_ptr + offs_m[:, None] * (K // 32) + (offs_k[None, :] // 32))
+                    b_scale = tl.load(B_scale_ptr + offs_n[None, :] * (K // 32) + (offs_k[:, None] // 32))
+                    acc += tl.dot_scaled(a, a_scale, "e4m3", b, b_scale, "e4m3")
+                tl.store(C_ptr + offs_m[:, None] * stride_cm + offs_n[None, :] * stride_cn, acc.to(tl.bfloat16))
+
+            aq, ascale = _quantize_mxfp8_1x32(a)
+            bq, bscale = _transpose_quantize_mxfp8_1x32(b)
+            c = torch.empty(M, N, device=device, dtype=torch.bfloat16)
+            grid = (M // 64, N // 64)
+            def run():
+                _mxfp8_gemm_kernel[grid](
+                    aq, ascale, bq, bscale, c, M, N, K,
+                    aq.stride(0), aq.stride(1), bq.stride(0), bq.stride(1),
+                    c.stride(0), c.stride(1),
+                    BLOCK_M=64, BLOCK_N=64, BLOCK_K=32, num_warps=4,
+                )
+            ms = timeit(run)
+            res["mxfp8_dot_scaled"] = {"ms": round(ms, 4), "tflops": round(flops / ms / 1e9, 1)}
+            if isinstance(res.get("bf16_cublas"), dict):
+                res["mxfp8_vs_bf16"] = round(res["bf16_cublas"]["ms"] / ms, 3)
+    except Exception as err:
+        res["mxfp8_dot_scaled"] = f"error: {type(err).__name__}: {err}"[:160]
+    return res
 
 
 def main() -> None:
@@ -1100,7 +1394,10 @@ def main() -> None:
     p.add_argument("--steps", type=int, default=12)
     p.add_argument("--gpu-tflops-fp32acc", type=float, default=503.0, help="Blackwell BF16 w/ FP32-acc peak TFLOPS")
     p.add_argument("--gpu-tflops-bf16acc", type=float, default=1006.0, help="Blackwell BF16 w/ BF16-acc peak TFLOPS")
-    p.add_argument("--gpu-tflops-fp8", type=float, default=2012.0, help="Blackwell FP8 w/ FP32-acc peak TFLOPS (for FP8 MFU denominator)")
+    p.add_argument("--gpu-tflops-fp8", type=float, default=1006.0, help="Plain FP8 w/ FP32-acc peak TFLOPS (2x BF16; P0-6 fix, was 2012)")
+    p.add_argument("--gpu-tflops-mxfp8", type=float, default=2012.0, help="MXFP8 (1x32 e8m0) peak TFLOPS (4x BF16; separate MFU column)")
+    p.add_argument("--fp8-backend", type=str, default="torchao", choices=["torchao", "native", "mxfp8"], help="Default FP8 backend for rows without an explicit one")
+    p.add_argument("--suite", type=str, default="default", choices=["default", "next-lease", "all"], help="Row suite: default matrix, Next-Lease G4 A/B rows A-E, or both")
     p.add_argument("--skip-micro", action="store_true")
     p.add_argument("--json-out", type=str, default="")
     args = p.parse_args()
@@ -1116,9 +1413,10 @@ def main() -> None:
     device = torch.device("cuda")
 
     props = torch.cuda.get_device_properties(device)
+    commit = _git_commit_hash()
     print(
         f"[g4-bench] variant={variant} GPU={props.name} sm={props.major}{props.minor} "
-        f"vram={props.total_memory / 1024**3:.1f} GiB | "
+        f"vram={props.total_memory / 1024**3:.1f} GiB | commit={commit} suite={args.suite} | "
         f"torch={torch.__version__} triton={has_triton_ce()} fused_ops={has_triton_fused_ops()} "
         f"cce={has_cut_cross_entropy()}",
         flush=True,
@@ -1153,43 +1451,73 @@ def main() -> None:
         else "chunked"
     )
 
-    # (name, bs, seq_len, ce_backend, cs, ckpt, compile_mode, fused_ops, cudagraphs, fp8_recipe, batched_opt, sdpa_backend)
-    # NOTE on labels: "inductor_cg" means Inductor's own CUDA graphs (compile mode
-    # reduce-overhead, no StaticStepCUDAGraphRunner). Rows 4b/9b previously carried
-    # that label while actually running default compile + the static graph runner;
-    # they are renamed to match their real configuration, and a true inductor_cg row
-    # (4c) was added.
+    # (name, bs, seq_len, ce_backend, cs, ckpt, compile_mode, fused_ops, cudagraphs,
+    #  fp8_recipe, batched_opt, sdpa_backend, grad_accum, fp8_backend, ds_override)
+    # P0-6: the 10 old B=64 ckpt=none rows (~105-112 GiB, guaranteed OOM on the
+    # 96 GiB G4) are retiled to B=32/48 with explicit GA. Old labels kept here
+    # for archaeology (rename map): "2_bs64_nockpt_inductor"->2_bs32,
+    # "3_bs64_nockpt_ultra_ops"->3_bs48, "4_bs64_nockpt_cg_bf16"->4_bs32,
+    # "4b_bs64_default_cg_bf16"->4b_bs48, "4c_bs64_inductor_cg_bf16"->4c_bs32,
+    # "5_bs64_nockpt_maxauto"->5_bs32, "8_bs64_nockpt_fp8_tw"->8_bs32,
+    # "8b_bs64_inductor_fp8_tw"->8b_bs48, "9_bs64_nockpt_fp8_tw_cg"->9_bs32,
+    # "9b_bs64_default_fp8_cg"->9b_bs48, "10_bs64_mlp_fp8_rw_cg"->10_bs32.
     configs = [
-        ("0_eager_bs16_cce",         16, args.seq_len, cce_fallback, 16384, "none", "eager",                      False, False, "",           False, ""),
-        ("1_triton_ce_bs16",         16, args.seq_len, "triton",     16384, "none", "default",                    False, False, "",           True,  ""),
-        ("2_bs64_nockpt_inductor",   64, args.seq_len, "triton",     16384, "none", "default",                    False, False, "",           True,  ""),
-        ("3_bs64_nockpt_ultra_ops",  64, args.seq_len, "triton",     16384, "none", "default",                    True,  False, "",           True,  ""),
-        ("4_bs64_nockpt_cg_bf16",    64, args.seq_len, "triton",     16384, "none", "default",                    True,  True,  "",           True,  ""),
-        ("4b_bs64_default_cg_bf16",  64, args.seq_len, "triton",     16384, "none", "default",                    False, True,  "",           True,  ""),
-        ("4c_bs64_inductor_cg_bf16", 64, args.seq_len, "triton",     16384, "none", "reduce-overhead",            True,  False, "",           True,  ""),
-        ("5_bs64_nockpt_maxauto",    64, args.seq_len, "triton",     16384, "none", "max-autotune-no-cudagraphs", True,  False, "",           True,  ""),
-        ("6_bs32_mlp_ultra_ops",     32, args.seq_len, "triton",     16384, "mlp",  "max-autotune-no-cudagraphs", True,  False, "",           True,  ""),
-        ("7_bs32_mlp_cg_bf16",       32, args.seq_len, "triton",     16384, "mlp",  "max-autotune-no-cudagraphs", True,  True,  "",           True,  ""),
-        ("8_bs64_nockpt_fp8_tw",     64, args.seq_len, "triton",     16384, "none", "default",                    True,  False, "tensorwise", True,  ""),
-        ("8b_bs64_inductor_fp8_tw",  64, args.seq_len, "triton",     16384, "none", "default",                    False, False, "tensorwise", True,  ""),
-        ("9_bs64_nockpt_fp8_tw_cg",  64, args.seq_len, "triton",     16384, "none", "default",                    True,  True,  "tensorwise", True,  ""),
-        ("9b_bs64_default_fp8_cg",   64, args.seq_len, "triton",     16384, "none", "default",                    False, True,  "tensorwise", True,  ""),
-        ("10_bs64_mlp_fp8_rw_cg",    64, args.seq_len, "triton",     16384, "mlp",  "max-autotune-no-cudagraphs", True,  True,  "rowwise",    True,  ""),
-        ("11_seq512_warmup_fp8",    128, 512,          "triton",     16384, "none", "default",                    True,  True,  "tensorwise", True,  ""),
-        ("12_bs32_nockpt_maxauto",   32, args.seq_len, "triton",     16384, "none", "max-autotune-no-cudagraphs", True,  False, "",           True,  ""),
-        ("13_bs32_nockpt_maxauto_cg", 32, args.seq_len, "triton",    16384, "none", "max-autotune-no-cudagraphs", True,  True,  "",           True,  ""),
-        ("14_bs32_nockpt_cudnn",     32, args.seq_len, "triton",     16384, "none", "max-autotune-no-cudagraphs", True,  False, "",           True,  "cudnn"),
+        ("0_eager_bs16_cce",         16, args.seq_len, cce_fallback, 16384, "none", "eager",                      False, False, "",           False, "",       1, "torchao", ""),
+        ("1_triton_ce_bs16",         16, args.seq_len, "triton",     16384, "none", "default",                    False, False, "",           True,  "",       1, "torchao", ""),
+        ("2_bs32_nockpt_inductor",   32, args.seq_len, "triton",     16384, "none", "default",                    False, False, "",           True,  "",       1, "torchao", ""),
+        ("3_bs48_nockpt_ultra_ops",  48, args.seq_len, "triton",     16384, "none", "default",                    True,  False, "",           True,  "",       1, "torchao", ""),
+        ("4_bs32_nockpt_cg_bf16",    32, args.seq_len, "triton",     16384, "none", "default",                    True,  True,  "",           True,  "",       1, "torchao", ""),
+        ("4b_bs48_default_cg_bf16",  48, args.seq_len, "triton",     16384, "none", "default",                    False, True,  "",           True,  "",       1, "torchao", ""),
+        ("4c_bs32_inductor_cg_bf16", 32, args.seq_len, "triton",     16384, "none", "reduce-overhead",            True,  False, "",           True,  "",       1, "torchao", ""),
+        ("5_bs32_nockpt_maxauto",    32, args.seq_len, "triton",     16384, "none", "max-autotune-no-cudagraphs", True,  False, "",           True,  "",       1, "torchao", ""),
+        ("5b_bs48_ga2_nockpt_maxauto", 48, args.seq_len, "triton",   16384, "none", "max-autotune-no-cudagraphs", True,  False, "",           True,  "",       2, "torchao", ""),
+        ("6_bs32_mlp_ultra_ops",     32, args.seq_len, "triton",     16384, "mlp",  "max-autotune-no-cudagraphs", True,  False, "",           True,  "",       1, "torchao", ""),
+        ("7_bs32_mlp_cg_bf16",       32, args.seq_len, "triton",     16384, "mlp",  "max-autotune-no-cudagraphs", True,  True,  "",           True,  "",       1, "torchao", ""),
+        ("8_bs32_nockpt_fp8_tw",     32, args.seq_len, "triton",     16384, "none", "default",                    True,  False, "tensorwise", True,  "",       1, "torchao", ""),
+        ("8b_bs48_inductor_fp8_tw",  48, args.seq_len, "triton",     16384, "none", "default",                    False, False, "tensorwise", True,  "",       1, "torchao", ""),
+        ("9_bs32_nockpt_fp8_tw_cg",  32, args.seq_len, "triton",     16384, "none", "default",                    True,  True,  "tensorwise", True,  "",       1, "torchao", ""),
+        ("9b_bs48_default_fp8_cg",   48, args.seq_len, "triton",     16384, "none", "default",                    False, True,  "tensorwise", True,  "",       1, "torchao", ""),
+        ("10_bs32_mlp_fp8_rw_cg",    32, args.seq_len, "triton",     16384, "mlp",  "max-autotune-no-cudagraphs", True,  True,  "rowwise",    True,  "",       1, "torchao", ""),
+        ("11_seq512_warmup_fp8",    128, 512,          "triton",     16384, "none", "default",                    True,  True,  "tensorwise", True,  "",       1, "torchao", ""),
+        ("12_bs32_nockpt_maxauto",   32, args.seq_len, "triton",     16384, "none", "max-autotune-no-cudagraphs", True,  False, "",           True,  "",       1, "torchao", ""),
+        ("13_bs32_nockpt_maxauto_cg", 32, args.seq_len, "triton",    16384, "none", "max-autotune-no-cudagraphs", True,  True,  "",           True,  "",       1, "torchao", ""),
+        ("14_bs32_nockpt_cudnn",     32, args.seq_len, "triton",     16384, "none", "max-autotune-no-cudagraphs", True,  False, "",           True,  "cudnn", 1, "torchao", ""),
     ]
+
+    # Next-Lease G4 A/B suite (section 7 Branch 5 rows A-E). Row A: clean
+    # baseline at this commit (hash recorded in the JSON) across B and ds.
+    # Row C: sdpa backend A/B. Row D: static CG + inductor flags A/B. Row E:
+    # native/mxfp8 FP8 backend rows (plus the sm_120 peak probe below).
+    next_lease_configs = [
+        ("A_baseline_bs16_ds_full",  16, args.seq_len, "triton", 16384, "none", "default", False, False, "", True, "", 1, "torchao", "full"),
+        ("A_baseline_bs16_ds_stoch", 16, args.seq_len, "triton", 16384, "none", "default", False, False, "", True, "", 1, "torchao", "stochastic"),
+        ("A_baseline_bs32_ds_full",  32, args.seq_len, "triton", 16384, "none", "default", False, False, "", True, "", 1, "torchao", "full"),
+        ("A_baseline_bs32_ds_stoch", 32, args.seq_len, "triton", 16384, "none", "default", False, False, "", True, "", 1, "torchao", "stochastic"),
+        ("A_baseline_bs48_ds_full",  48, args.seq_len, "triton", 16384, "none", "default", False, False, "", True, "", 1, "torchao", "full"),
+        ("A_baseline_bs48_ds_stoch", 48, args.seq_len, "triton", 16384, "none", "default", False, False, "", True, "", 1, "torchao", "stochastic"),
+        ("C_sdpa_cudnn_bs32",        32, args.seq_len, "triton", 16384, "none", "max-autotune-no-cudagraphs", True, False, "", True, "cudnn",     1, "torchao", ""),
+        ("C_sdpa_flash_bs32",        32, args.seq_len, "triton", 16384, "none", "max-autotune-no-cudagraphs", True, False, "", True, "flash",     1, "torchao", ""),
+        ("C_sdpa_efficient_bs32",    32, args.seq_len, "triton", 16384, "none", "max-autotune-no-cudagraphs", True, False, "", True, "efficient", 1, "torchao", ""),
+        ("D_static_cg_on_bs32",      32, args.seq_len, "triton", 16384, "none", "default",                    True, True,  "", True, "",       1, "torchao", ""),
+        ("D_static_cg_off_bs32",     32, args.seq_len, "triton", 16384, "none", "default",                    True, False, "", True, "",       1, "torchao", ""),
+        ("D_maxauto_ga2_bs32",       32, args.seq_len, "triton", 16384, "none", "max-autotune-no-cudagraphs", True, False, "", True, "",       2, "torchao", ""),
+        ("E_fp8_native_bs32",        32, args.seq_len, "triton", 16384, "none", "default",                    True, False, "rowwise", True, "",   1, "native", ""),
+        ("E_fp8_mxfp8_bs32",         32, args.seq_len, "triton", 16384, "none", "default",                    True, False, "rowwise", True, "",   1, "mxfp8",  ""),
+    ]
+    if args.suite == "next-lease":
+        configs = next_lease_configs
+    elif args.suite == "all":
+        configs = configs + next_lease_configs
 
     ablation_rows: list[AblationRow] = []
     header = (
-        f"{'config':25s} | {'st':3s} | {'bs':3s} | {'seq':4s} | {'fwd':6s} | {'bwd':6s} | {'opt':5s} | "
+        f"{'config':28s} | {'st':3s} | {'bs':3s} | {'ga':2s} | {'seq':4s} | {'fwd':6s} | {'bwd':6s} | {'opt':5s} | "
         f"{'tot':6s} | {'tok/s':8s} | {'MFU32':5s} | {'VRAM':6s}"
     )
     print(header, flush=True)
     print("-" * len(header), flush=True)
 
-    for cname, bs, sl, ce_b, cs, ckpt, cmode, f_ops, use_cg, fp8_rec, batched_opt, sdpa_b in configs:
+    for cname, bs, sl, ce_b, cs, ckpt, cmode, f_ops, use_cg, fp8_rec, batched_opt, sdpa_b, ga, fp8_be, ds_ov in configs:
         r = _run_e2e_config(
             name=cname,
             device=device,
@@ -1203,38 +1531,60 @@ def main() -> None:
             use_cudagraphs=use_cg,
             fp8_recipe=fp8_rec,
             batched_opt=batched_opt,
-            deep_supervision=args.deep_supervision,
+            deep_supervision=(ds_ov or args.deep_supervision),
             warmup=args.warmup,
             steps=args.steps,
             gpu_tflops_fp32acc=args.gpu_tflops_fp32acc,
             gpu_tflops_bf16acc=args.gpu_tflops_bf16acc,
             gpu_tflops_fp8=args.gpu_tflops_fp8,
+            gpu_tflops_mxfp8=args.gpu_tflops_mxfp8,
             variant=variant,
             sdpa_backend=sdpa_b,
+            grad_accum=ga,
+            fp8_backend=fp8_be,
         )
         ablation_rows.append(r)
         if r.status == "ok":
             print(
-                f"{r.name:25s} | {r.status:3s} | {r.batch_size:3d} | {r.seq_len:4d} | {r.fwd_ms:6.1f} | {r.bwd_ms:6.1f} | "
+                f"{r.name:28s} | {r.status:3s} | {r.batch_size:3d} | {r.grad_accum:2d} | {r.seq_len:4d} | {r.fwd_ms:6.1f} | {r.bwd_ms:6.1f} | "
                 f"{r.opt_ms:5.1f} | {r.total_ms:6.1f} | {r.tok_s/1e3:6.1f}k | {r.mfu_fp32acc_pct:4.1f}% | {r.peak_vram_gib:5.2f}G",
                 flush=True,
             )
         else:
-            print(f"{r.name:25s} | {r.status:3s} | {r.batch_size:3d} | {r.seq_len:4d} | {r.note}", flush=True)
+            print(f"{r.name:28s} | {r.status:3s} | {r.batch_size:3d} | {r.grad_accum:2d} | {r.seq_len:4d} | {r.note}", flush=True)
+
+    # Next-Lease special probes (rows B, C-kernel-names, D-flags, E-peak).
+    next_lease_probes: dict[str, Any] = {}
+    if args.suite in ("next-lease", "all"):
+        print("\n=== 6. Next-Lease G4 A/B suite probes (rows B, C, D, E) ===", flush=True)
+        for key, fn in (
+            ("B_cutlass_multi_exit_ce_ab", lambda: run_next_lease_row_b(device, D=cfg_v.d_emb, V=cfg_v.vocab_size)),
+            ("C_sdpa_cudnn_kernel_names", lambda: run_next_lease_row_c_probe(device, variant)),
+            ("D_inductor_flags_ab", lambda: run_next_lease_row_d_flags(device, variant)),
+            ("E_sm120_peak_probe", lambda: run_sm120_peak_probe(device, K=cfg_v.dim, N=cfg_v.dim + 384)),
+        ):
+            try:
+                next_lease_probes[key] = fn()
+            except Exception as err:
+                next_lease_probes[key] = {"error": f"{type(err).__name__}: {err}"[:200]}
+            print(f"  {key}: {json.dumps(next_lease_probes[key])[:400]}", flush=True)
 
     if args.json_out:
         payload = {
             "variant": variant,
             "gpu": props.name,
+            "commit": commit,
+            "suite": args.suite,
             "fp8_audit": {k: v for k, v in fp8_audit.items() if k not in ("selected_layers", "skipped_layers")},
             "parity": parity,
             "ce_micro": ce_micro,
             "fused_ops_micro": fused_micro,
             "opt_micro": opt_micro,
             "ablation": [asdict(r) for r in ablation_rows],
+            "next_lease_probes": next_lease_probes,
         }
         Path(args.json_out).write_text(json.dumps(payload, indent=2), encoding="utf-8")
-        print(f"\n[g4-bench] saved JSON report to {args.json_out}", flush=True)
+        print(f"\n[g4-bench] saved JSON report to {args.json_out} (commit={commit})", flush=True)
 
 
 if __name__ == "__main__":

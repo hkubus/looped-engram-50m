@@ -19,6 +19,7 @@ import http.client
 import inspect
 import json
 import math
+import os
 import random
 import time
 import urllib.parse
@@ -39,7 +40,7 @@ from config import (
     get_preset_config,
 )
 from data import BinShardStream, CUDAStreamPrefetcher, parse_source_weights
-from fp8_utils import apply_fp8_training, recommend_fp8_recipe
+from fp8_utils import apply_fp8_training, recommend_fp8_recipe, refresh_fp8_weights
 from logit_shards import (
     DEFAULT_INTERLEAVE_SHARDS,
     MAX_INTERLEAVE_SHARDS,
@@ -1414,6 +1415,22 @@ def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
         "(rowwise for looped R>1 models, tensorwise otherwise).",
     )
     p.add_argument(
+        "--fp8-backend",
+        type=str,
+        default="torchao",
+        choices=["torchao", "native", "mxfp8"],
+        help="FP8 linear backend when --fp8 is enabled (P0-2): torchao (default), "
+        "native (cached-W fused Triton quant + refresh_fp8_weights post-step), "
+        "mxfp8 (1x32 e8m0 via tl.dot_scaled).",
+    )
+    p.add_argument(
+        "--fp8-dw-mode",
+        type=str,
+        default="bf16",
+        choices=["bf16", "fp8"],
+        help="dW mode for native/mxfp8 backends: bf16 (default, Stage A) or fp8 (Stage B, SR).",
+    )
+    p.add_argument(
         "--fp8-ce",
         action="store_true",
         default=False,
@@ -1615,6 +1632,7 @@ def _extract_student_topk_logprobs(
     vocab_bias: Optional[torch.Tensor] = None,
     quad_emb: Optional[torch.Tensor] = None,
     c_det: Optional[torch.Tensor] = None,
+    compute_dtype: str = "",
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Chunked stop-grad top-K full-vocab logprobs from final exit hidden states.
 
@@ -1622,7 +1640,16 @@ def _extract_student_topk_logprobs(
     the same Signed Hermite-2 term `c_det * <q, w2_v>` (w2 = w^2 - mean_dim0(w^2)) as
     `chunked_topk_kd_loss`, so self-distillation targets match the student's actual
     logits. Omitting the term here was a P0 correctness bug (max logit diff ~0.31).
+
+    K3 (opt-in): `compute_dtype="bf16"` (or env KOPT_KD_TOPK_BF16=1) runs the chunked
+    logit GEMM in BF16 on CUDA with an fp32 LSE/topk readout, halving the [chunk, V]
+    logit HBM traffic vs the fp32 path (~195 GB/step at B=16 self-distill). Lossy vs
+    fp32 (top-K ties can flip); the default "" resolves to fp32, which stays
+    bit-exact with the manual full-vocab reference.
     """
+    if not compute_dtype:
+        compute_dtype = "bf16" if os.environ.get("KOPT_KD_TOPK_BF16", "0") == "1" else "fp32"
+    use_bf16 = compute_dtype == "bf16" and bool(hidden_emb.is_cuda)
     orig_shape = hidden_emb.shape[:-1]
     x = hidden_emb.detach().reshape(-1, hidden_emb.shape[-1])
     w = weight.detach()
@@ -1646,18 +1673,33 @@ def _extract_student_topk_logprobs(
     out_idx = torch.empty((N, k_eff), dtype=torch.long, device=x.device)
     out_lp = torch.empty((N, k_eff), dtype=torch.float32, device=x.device)
     with torch.amp.autocast(device_type=x.device.type, enabled=False):
-        w_f = w.float()
-        b_f = b.float() if b is not None else None
-        w2_f = quad_rbf_weight_h2(w, torch.float32) if use_quad else None
-        for start in range(0, N, cs):
-            end = min(start + cs, N)
-            logits_c = F.linear(x[start:end].float(), w_f, b_f)
-            if use_quad:
-                logits_c = logits_c + c_f * (q[start:end].float() @ w2_f.t())
-            lse_c = torch.logsumexp(logits_c, dim=-1, keepdim=True)
-            vals_c, idx_c = torch.topk(logits_c, k=k_eff, dim=-1)
-            out_idx[start:end] = idx_c
-            out_lp[start:end] = vals_c - lse_c
+        if use_bf16:
+            # K3: BF16 chunked GEMM + fp32 LSE/topk readout (opt-in, lossy).
+            w_c = w.to(torch.bfloat16)
+            b_c = b.to(torch.bfloat16) if b is not None else None
+            w2_c = quad_rbf_weight_h2(w, torch.bfloat16) if use_quad else None
+            for start in range(0, N, cs):
+                end = min(start + cs, N)
+                logits_c = F.linear(x[start:end].to(torch.bfloat16), w_c, b_c).float()
+                if use_quad:
+                    logits_c = logits_c + c_f * (q[start:end].to(torch.bfloat16) @ w2_c.t()).float()
+                lse_c = torch.logsumexp(logits_c, dim=-1, keepdim=True)
+                vals_c, idx_c = torch.topk(logits_c, k=k_eff, dim=-1)
+                out_idx[start:end] = idx_c
+                out_lp[start:end] = vals_c - lse_c
+        else:
+            w_f = w.float()
+            b_f = b.float() if b is not None else None
+            w2_f = quad_rbf_weight_h2(w, torch.float32) if use_quad else None
+            for start in range(0, N, cs):
+                end = min(start + cs, N)
+                logits_c = F.linear(x[start:end].float(), w_f, b_f)
+                if use_quad:
+                    logits_c = logits_c + c_f * (q[start:end].float() @ w2_f.t())
+                lse_c = torch.logsumexp(logits_c, dim=-1, keepdim=True)
+                vals_c, idx_c = torch.topk(logits_c, k=k_eff, dim=-1)
+                out_idx[start:end] = idx_c
+                out_lp[start:end] = vals_c - lse_c
     return out_idx.view(*orig_shape, k_eff), out_lp.view(*orig_shape, k_eff)
 
 
@@ -1696,6 +1738,23 @@ def _compute_step_alpha(alpha_start: float, alpha_end: float, step: int, total_s
         return float(alpha_end)
     frac = min(1.0, max(0.0, float(step - 1) / float(total_steps - 1)))
     return float(alpha_start) + frac * (float(alpha_end) - float(alpha_start))
+
+
+def _clean_nonfinite_grads_(model: nn.Module, skip_mask: torch.Tensor) -> None:
+    """P0-9: device-side NaN/Inf grad cleaning for legacy (non-found_inf) optimizers.
+
+    masked_fill_ overwrites (unlike mul by 0, which leaves NaN*0=NaN). Zero host
+    syncs: the mask stays on device. Only used on the legacy fallback branch;
+    found_inf-aware optimizers are the single cleaning point instead.
+    """
+    for p in model.parameters():
+        if p.grad is None:
+            continue
+        if p.grad.is_sparse:
+            p.grad = p.grad.coalesce()
+            p.grad.values().masked_fill_(skip_mask, 0.0)
+        else:
+            p.grad.masked_fill_(skip_mask, 0.0)
 
 
 def _resolve_fp8_ce(cfg: Any, args: Any) -> None:
@@ -2044,10 +2103,11 @@ def train_kd(
             int(getattr(cfg, "default_num_loops", 1)),
         )
     student.to(device)
+    fp8_backend = str(getattr(args, "fp8_backend", "torchao"))
     if args.fp8:
-        fp8_stats = apply_fp8_training(student, recipe=fp8_recipe)
+        fp8_stats = apply_fp8_training(student, recipe=fp8_recipe, fp8_backend=fp8_backend, dw_mode=str(getattr(args, "fp8_dw_mode", "bf16")))
         print(
-            f"[kd-fp8] recipe={fp8_recipe} converted={fp8_stats['converted']} "
+            f"[kd-fp8] backend={fp8_backend} recipe={fp8_recipe} converted={fp8_stats['converted']} "
             f"skipped={fp8_stats['skipped']}",
             flush=True,
         )
@@ -2056,6 +2116,11 @@ def train_kd(
         # checkpoint entries, so fp8->fp8 resumes and bf16->fp8 warm starts both load.
         student.load_state_dict(pending_state_dict, strict=True)
         pending_state_dict = None
+        if args.fp8:
+            # P0-2: loading weights invalidates cached FP8/MXFP8 quantizations.
+            n_refreshed = refresh_fp8_weights(student)
+            if n_refreshed:
+                print(f"[kd-fp8] refreshed {n_refreshed} cached weight(s) after load_state_dict", flush=True)
     param_counts = count_parameters(student)
 
     teacher_vllm_url = str(getattr(args, "teacher_vllm_url", "") or "").strip()
@@ -2623,6 +2688,11 @@ def train_kd(
         or on_policy_gkd
     )
 
+    # P0-9: keep persistent .grad buffers under Inductor CUDA graphs together
+    # with grad accumulation (set_to_none=True frees buffers a captured graph
+    # still references across micro-steps).
+    kd_keep_grads = bool(use_inductor_cudagraphs and args.grad_accum > 1)
+
     try:
         for step in range(start_step + 1, total_steps + 1):
             lr_mult = get_lr_multiplier(
@@ -2631,7 +2701,7 @@ def train_kd(
             for group in optimizer.param_groups:
                 group["lr"] = float(group.get("base_lr", args.lr)) * lr_mult
 
-            optimizer.zero_grad(set_to_none=True)
+            optimizer.zero_grad(set_to_none=not kd_keep_grads)
             accum_loss.zero_()
             accum_kl.zero_()
             accum_ce.zero_()
@@ -3219,7 +3289,7 @@ def train_kd(
                         if not is_finite_grad:
                             skipped_steps += 1
                             step_skipped = True
-                            optimizer.zero_grad(set_to_none=True)
+                            optimizer.zero_grad(set_to_none=not kd_keep_grads)
                             print(
                                 f"[kd] warning: non-finite grad_norm at step {step}; "
                                 f"skipping optimizer step (skipped_steps={skipped_steps})",
@@ -3237,12 +3307,14 @@ def train_kd(
                         # Hand the flag straight through, zero syncs.
                         optimizer.step(found_inf=step_nonfinite)
                     else:
-                        if bool(step_nonfinite.item()):
-                            skipped_steps += 1
-                            step_skipped = True
-                            optimizer.zero_grad(set_to_none=True)
-                        else:
-                            optimizer.step()
+                        # P0-9: legacy optimizers (no found_inf) clean non-finite grads
+                        # DEVICE-SIDE and step unconditionally -- the old per-step
+                        # `step_nonfinite.item()` host sync is removed. build_optimizer
+                        # always returns a found_inf-aware MuonAdamW, so this branch is
+                        # a legacy fallback only; log steps still skip via the fused
+                        # host readout above.
+                        _clean_nonfinite_grads_(student, step_nonfinite.to(dtype=torch.bool))
+                        optimizer.step()
                 else:
                     optimizer.step()
 
@@ -3255,6 +3327,13 @@ def train_kd(
                     raw_student.project_quad_c_det_(skip=step_nonfinite)
                 else:
                     raw_student.project_quad_c_det_()
+
+            # P0-2: refresh cached FP8/MXFP8 weights after every non-skipped
+            # optimizer step (after the quad_c_det projection so caches never go
+            # stale). Device-side found_inf skips re-quantize unchanged weights
+            # (idempotent); host-observed skips are excluded.
+            if args.fp8 and not step_skipped and not scaler_scale_decreased:
+                refresh_fp8_weights(student)
 
             # FP32 EMA shadow update, AFTER the quad_c_det projection so the
             # shadow averages the projected values.

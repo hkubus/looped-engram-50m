@@ -66,6 +66,7 @@ from model import (
 )
 import chat as chat_mod  # acyclic: chat.py imports config/model/tokenizer_utils only
 from optim import build_optimizer, load_optimizer_state_compat
+from fp8_utils import apply_fp8_training, recommend_fp8_recipe, refresh_fp8_weights
 from reasoning_tasks import (
     ContaminationFilter,
     RewardBreakdown,
@@ -2765,6 +2766,29 @@ def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
         action="store_true",
         help="Force-disable FP8 CE path even if the loaded checkpoint config has fp8_ce=True.",
     )
+    p.add_argument("--fp8", action="store_true", help="Enable FP8 linear training (P0-2 wiring; new in GRPO).")
+    p.add_argument(
+        "--fp8-recipe",
+        type=str,
+        default="auto",
+        choices=["auto", "tensorwise", "rowwise"],
+        help="FP8 recipe: 'auto' resolves via fp8_utils.recommend_fp8_recipe.",
+    )
+    p.add_argument(
+        "--fp8-backend",
+        type=str,
+        default="torchao",
+        choices=["torchao", "native", "mxfp8"],
+        help="FP8 linear backend when --fp8 is enabled: torchao (default), native "
+        "(cached-W + refresh_fp8_weights post-step), mxfp8 (1x32 e8m0).",
+    )
+    p.add_argument(
+        "--fp8-dw-mode",
+        type=str,
+        default="bf16",
+        choices=["bf16", "fp8"],
+        help="dW mode for native/mxfp8 backends: bf16 (default) or fp8 (SR).",
+    )
     p.add_argument("--device", type=str, default="auto", choices=["auto", "cuda", "cpu"])
     p.add_argument("--log-every", type=int, default=5)
     p.add_argument("--eval-every", type=int, default=50)
@@ -3209,6 +3233,26 @@ def train_grpo(
     model.set_sdpa_backend(args.sdpa_backend)
     model.set_fused_ops(not args.no_fused_ops)
     model.to(device)
+    # P0-2: optional FP8 linear training for GRPO (new wiring). Conversion runs
+    # after .to(device) so the sm_89 guard sees the real device. NOTE: fp8
+    # checkpoint RESUME into GRPO is not wired (loads happen pre-conversion);
+    # start from a bf16 Stage-1 checkpoint or use train.py/train_kd.py for fp8
+    # resume runs.
+    if bool(getattr(args, "fp8", False)):
+        grpo_fp8_backend = str(getattr(args, "fp8_backend", "torchao"))
+        grpo_fp8_recipe = str(getattr(args, "fp8_recipe", "auto"))
+        if grpo_fp8_recipe == "auto":
+            grpo_fp8_recipe = recommend_fp8_recipe(
+                bool(getattr(cfg, "is_looped", False)),
+                int(getattr(cfg, "default_num_loops", 1)),
+            )
+        fp8_stats = apply_fp8_training(model, recipe=grpo_fp8_recipe, fp8_backend=grpo_fp8_backend, dw_mode=str(getattr(args, "fp8_dw_mode", "bf16")))
+        print(
+            f"[grpo-fp8] backend={grpo_fp8_backend} recipe={grpo_fp8_recipe} "
+            f"converted={fp8_stats['converted']} skipped={fp8_stats['skipped']}",
+            flush=True,
+        )
+        refresh_fp8_weights(model)
     param_counts = count_parameters(model)
 
     if tokenizer is None:
@@ -3996,6 +4040,10 @@ def train_grpo(
             raw_model = unwrap_model(model)
             if getattr(raw_model, "quad_c_det", None) is not None:
                 raw_model.project_quad_c_det_()
+            # P0-2: refresh cached FP8/MXFP8 weights after every non-skipped
+            # optimizer step (step_did_opt gates host- and device-observed skips).
+            if bool(getattr(args, "fp8", False)):
+                refresh_fp8_weights(model)
             if rollout_decode_runner is not None:
                 rollout_decode_runner.sync_weights()
             opt_step += 1

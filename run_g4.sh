@@ -72,6 +72,8 @@ COMPILE_MODE="${COMPILE_MODE:-}"
 CE_BACKEND="${CE_BACKEND:-triton}"
 USE_FP8="${USE_FP8:-0}"
 FP8_RECIPE="${FP8_RECIPE:-auto}"
+FP8_BACKEND="${FP8_BACKEND:-torchao}"
+FP8_DW_MODE="${FP8_DW_MODE:-bf16}"
 # Pinned torchao for --fp8 (an unpinned upgrade pulls breaking API changes
 # mid-run). Override via TORCHAO_VERSION if your torch build needs a different pin.
 TORCHAO_VERSION="${TORCHAO_VERSION:-0.18.0}"
@@ -117,6 +119,7 @@ Usage: ./run_g4.sh [options]
   --backup-url URL         Optional HTTP PUT backup URL (e.g. copyparty)
   --fp8                    Enable Blackwell FP8 linear training (torchao.float8)
   --fp8-recipe NAME        FP8 recipe: auto|tensorwise|rowwise (default: $FP8_RECIPE)
+  --fp8-backend NAME       FP8 backend: torchao|native|mxfp8 (default: $FP8_BACKEND)
   --fp8-ce                 Enable FP8 for the cross-entropy / logit path
   --cudagraphs             Enable static per-(shape,aux_exit) CUDA Graph capture
   --sdpa-backend NAME      SDPA backend: auto|cudnn|flash|efficient|math (default: $SDPA_BACKEND)
@@ -167,6 +170,7 @@ while [[ $# -gt 0 ]]; do
     --backup-url) require_arg "$@"; BACKUP_URL="$2"; shift 2 ;;
     --fp8) USE_FP8=1; shift ;;
     --fp8-recipe) require_arg "$@"; FP8_RECIPE="$2"; shift 2 ;;
+    --fp8-backend) require_arg "$@"; FP8_BACKEND="$2"; shift 2 ;;
     --fp8-ce) USE_FP8_CE=1; shift ;;
     --cudagraphs) USE_CUDAGRAPHS=1; shift ;;
     --sdpa-backend) require_arg "$@"; SDPA_BACKEND="$2"; shift 2 ;;
@@ -223,10 +227,12 @@ if [[ "$IS_100M_VARIANT" -eq 1 ]]; then
   ENGRAM_SPARSE_ADAMW="${ENGRAM_SPARSE_ADAMW:-1}"
 elif [[ "$IS_RTX5090" -eq 1 ]]; then
   # Pass 2B preset: RTX 5090 32GB (sm_120) -> bs=16, partial-mlp activation ckpt.
+  # P0-6: sparse Engram AdamW ON (was 0) -- it cuts optimizer-state VRAM on the
+  # 32 GiB card (section 6 preset) at zero quality cost for wd=0 engram tables.
   PRETRAIN_BS="${PRETRAIN_BS:-16}"
   PRETRAIN_GA="${PRETRAIN_GA:-4}"
   PRETRAIN_CKPT_MODE="${PRETRAIN_CKPT_MODE:-${CKPT_MODE:-mlp}}"
-  ENGRAM_SPARSE_ADAMW="${ENGRAM_SPARSE_ADAMW:-0}"
+  ENGRAM_SPARSE_ADAMW="${ENGRAM_SPARSE_ADAMW:-1}"
   echo "[g4] preset: RTX 5090 32GB (sm_120) -> bs=${PRETRAIN_BS}, ga=${PRETRAIN_GA}, ckpt=${PRETRAIN_CKPT_MODE}"
 elif [[ "$IS_G4_96GB" -eq 1 ]]; then
   # Branch 3 preset: G4 / RTX PRO 6000 96GB (sm_120) -> bs=32, ga=2 (same 131,072
@@ -240,10 +246,20 @@ elif [[ "$IS_G4_96GB" -eq 1 ]]; then
   COMPILE_MODE="${COMPILE_MODE:-max-autotune-no-cudagraphs}"
   echo "[g4] preset: G4 96GB (sm_120) -> bs=${PRETRAIN_BS}, ga=${PRETRAIN_GA}, ckpt=${PRETRAIN_CKPT_MODE}, compile=${COMPILE_MODE}, engram_sparse_adamw=${ENGRAM_SPARSE_ADAMW}"
 else
-  PRETRAIN_BS="${PRETRAIN_BS:-64}"
-  PRETRAIN_GA="${PRETRAIN_GA:-2}"
-  PRETRAIN_CKPT_MODE="${PRETRAIN_CKPT_MODE:-${CKPT_MODE:-none}}"
-  ENGRAM_SPARSE_ADAMW="${ENGRAM_SPARSE_ADAMW:-0}"
+  # P0-6: 3080-safe fallback (was PRETRAIN_BS=64 ckpt=none, which OOMs anything
+  # below ~80 GiB). Small cards (e.g. RTX 3080 10 GiB) get bs=3 ckpt=none
+  # (~7.2 GiB at T=2048 per the section-6 memory model); mid/unknown cards get
+  # bs=8 ckpt=mlp. Sparse Engram AdamW ON to cut optimizer-state VRAM.
+  if [[ "$GPU_VRAM_MB" -gt 0 && "$GPU_VRAM_MB" -lt 12288 ]]; then
+    PRETRAIN_BS="${PRETRAIN_BS:-3}"
+    PRETRAIN_GA="${PRETRAIN_GA:-8}"
+    PRETRAIN_CKPT_MODE="${PRETRAIN_CKPT_MODE:-${CKPT_MODE:-none}}"
+  else
+    PRETRAIN_BS="${PRETRAIN_BS:-8}"
+    PRETRAIN_GA="${PRETRAIN_GA:-4}"
+    PRETRAIN_CKPT_MODE="${PRETRAIN_CKPT_MODE:-${CKPT_MODE:-mlp}}"
+  fi
+  ENGRAM_SPARSE_ADAMW="${ENGRAM_SPARSE_ADAMW:-1}"
 fi
 CKPT_MODE="${CKPT_MODE:-none}"
 COMPILE_MODE="${COMPILE_MODE:-default}"
@@ -458,6 +474,12 @@ FP8_ARGS=()
 if [[ "$USE_FP8" -eq 1 ]]; then
   FP8_ARGS=(--fp8 --fp8-recipe "$FP8_RECIPE")
 fi
+# P0-2: backend + dW mode travel in a SEPARATE array so the FP8_ARGS line above
+# stays byte-identical (source-checked by tests/test_kopt_train_io_v5.py).
+FP8_BACKEND_ARGS=()
+if [[ "$USE_FP8" -eq 1 ]]; then
+  FP8_BACKEND_ARGS=(--fp8-backend "$FP8_BACKEND" --fp8-dw-mode "$FP8_DW_MODE")
+fi
 # --fp8-ce is only understood by train.py (sibling scripts don't parse it yet).
 FP8_CE_ARGS=()
 if [[ "$USE_FP8_CE" -eq 1 ]]; then
@@ -494,9 +516,20 @@ TEACHER_LOGITS_ARGS=()
 if [[ -n "$TEACHER_LOGITS_DIR" ]]; then
   TEACHER_LOGITS_ARGS=(--teacher-logits-dir "$TEACHER_LOGITS_DIR")
   # Offline logit shards have 0 GiB teacher VRAM and exact tail_bucket requires T=1.0.
-  KD_BS="${KD_BS:-32}"
-  KD_GA="${KD_GA:-2}"
-  KD_CKPT_MODE="${KD_CKPT_MODE:-none}"
+  # P0-6: KD_BS=32 only fits the 96 GiB G4; scale down for smaller cards.
+  if [[ "$IS_G4_96GB" -eq 1 ]]; then
+    KD_BS="${KD_BS:-32}"
+    KD_GA="${KD_GA:-2}"
+    KD_CKPT_MODE="${KD_CKPT_MODE:-none}"
+  elif [[ "$IS_RTX5090" -eq 1 ]]; then
+    KD_BS="${KD_BS:-16}"
+    KD_GA="${KD_GA:-4}"
+    KD_CKPT_MODE="${KD_CKPT_MODE:-mlp}"
+  else
+    KD_BS="${KD_BS:-8}"
+    KD_GA="${KD_GA:-8}"
+    KD_CKPT_MODE="${KD_CKPT_MODE:-mlp}"
+  fi
   KD_TEMP="${KD_TEMP:-1.0}"
 else
   KD_BS="${KD_BS:-8}"
@@ -566,6 +599,8 @@ if [[ "$SKIP_ABLATION" -eq 0 ]]; then
       ${OPT_EXTRA_ARGS[@]+"${OPT_EXTRA_ARGS[@]}"} \
       ${ENGRAM_SPARSE_ARGS[@]+"${ENGRAM_SPARSE_ARGS[@]}"} \
       ${FP8_ARGS[@]+"${FP8_ARGS[@]}"} \
+    ${FP8_BACKEND_ARGS[@]+"${FP8_BACKEND_ARGS[@]}"} \
+      ${FP8_BACKEND_ARGS[@]+"${FP8_BACKEND_ARGS[@]}"} \
       ${FP8_CE_ARGS[@]+"${FP8_CE_ARGS[@]}"} \
       ${SDPA_ARGS[@]+"${SDPA_ARGS[@]}"} \
       ${EXTRA_TRAIN_ARGS[@]+"${EXTRA_TRAIN_ARGS[@]}"} \
@@ -604,6 +639,7 @@ if [[ "$SKIP_PRETRAIN" -eq 0 ]]; then
     ${OPT_EXTRA_ARGS[@]+"${OPT_EXTRA_ARGS[@]}"} \
     ${ENGRAM_SPARSE_ARGS[@]+"${ENGRAM_SPARSE_ARGS[@]}"} \
     ${FP8_ARGS[@]+"${FP8_ARGS[@]}"} \
+    ${FP8_BACKEND_ARGS[@]+"${FP8_BACKEND_ARGS[@]}"} \
     ${FP8_CE_ARGS[@]+"${FP8_CE_ARGS[@]}"} \
     ${SDPA_ARGS[@]+"${SDPA_ARGS[@]}"} \
     ${EXTRA_TRAIN_ARGS[@]+"${EXTRA_TRAIN_ARGS[@]}"} \
@@ -671,6 +707,7 @@ if [[ "$SKIP_KD" -eq 0 ]]; then
     ${TEACHER_VLLM_ARGS[@]+"${TEACHER_VLLM_ARGS[@]}"} \
     ${FUSED_OPS_ARGS[@]+"${FUSED_OPS_ARGS[@]}"} \
     ${FP8_ARGS[@]+"${FP8_ARGS[@]}"} \
+    ${FP8_BACKEND_ARGS[@]+"${FP8_BACKEND_ARGS[@]}"} \
     ${SDPA_ARGS[@]+"${SDPA_ARGS[@]}"} \
     ${DATA_ARGS[@]+"${DATA_ARGS[@]}"} \
     ${STAGE_BACKUP_ARGS[@]+"${STAGE_BACKUP_ARGS[@]}"}
@@ -729,6 +766,8 @@ if [[ "$SKIP_SFT" -eq 0 ]]; then
       ${TEACHER_VLLM_ARGS[@]+"${TEACHER_VLLM_ARGS[@]}"} \
       ${FUSED_OPS_ARGS[@]+"${FUSED_OPS_ARGS[@]}"} \
       ${FP8_ARGS[@]+"${FP8_ARGS[@]}"} \
+    ${FP8_BACKEND_ARGS[@]+"${FP8_BACKEND_ARGS[@]}"} \
+      ${FP8_BACKEND_ARGS[@]+"${FP8_BACKEND_ARGS[@]}"} \
       ${SDPA_ARGS[@]+"${SDPA_ARGS[@]}"} \
       ${STAGE_BACKUP_ARGS[@]+"${STAGE_BACKUP_ARGS[@]}"}
   else
@@ -762,6 +801,8 @@ if [[ "$SKIP_SFT" -eq 0 ]]; then
       ${SFT_DATA_ARGS[@]+"${SFT_DATA_ARGS[@]}"} \
       ${FUSED_OPS_ARGS[@]+"${FUSED_OPS_ARGS[@]}"} \
       ${FP8_ARGS[@]+"${FP8_ARGS[@]}"} \
+    ${FP8_BACKEND_ARGS[@]+"${FP8_BACKEND_ARGS[@]}"} \
+      ${FP8_BACKEND_ARGS[@]+"${FP8_BACKEND_ARGS[@]}"} \
       ${SDPA_ARGS[@]+"${SDPA_ARGS[@]}"} \
       ${STAGE_BACKUP_ARGS[@]+"${STAGE_BACKUP_ARGS[@]}"}
   fi

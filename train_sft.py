@@ -34,7 +34,7 @@ from config import (
     get_preset_config,
 )
 from data import CUDAStreamPrefetcher
-from fp8_utils import apply_fp8_training, recommend_fp8_recipe
+from fp8_utils import apply_fp8_training, recommend_fp8_recipe, refresh_fp8_weights
 from model import (
     build_model,
     convert_state_dict_to_unfused,
@@ -1334,6 +1334,22 @@ def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
         "(rowwise for looped R>1 models, tensorwise otherwise).",
     )
     p.add_argument(
+        "--fp8-backend",
+        type=str,
+        default="torchao",
+        choices=["torchao", "native", "mxfp8"],
+        help="FP8 linear backend when --fp8 is enabled (P0-2): torchao (default), "
+        "native (cached-W fused Triton quant + refresh_fp8_weights post-step), "
+        "mxfp8 (1x32 e8m0 via tl.dot_scaled).",
+    )
+    p.add_argument(
+        "--fp8-dw-mode",
+        type=str,
+        default="bf16",
+        choices=["bf16", "fp8"],
+        help="dW mode for native/mxfp8 backends: bf16 (default, Stage A) or fp8 (Stage B, SR).",
+    )
+    p.add_argument(
         "--fp8-ce",
         action="store_true",
         default=False,
@@ -1841,10 +1857,11 @@ def train_sft(
             int(getattr(cfg, "default_num_loops", 1)),
         )
     model.to(device)
+    fp8_backend = str(getattr(args, "fp8_backend", "torchao"))
     if args.fp8:
-        fp8_stats = apply_fp8_training(model, recipe=fp8_recipe)
+        fp8_stats = apply_fp8_training(model, recipe=fp8_recipe, fp8_backend=fp8_backend, dw_mode=str(getattr(args, "fp8_dw_mode", "bf16")))
         print(
-            f"[sft-fp8] recipe={fp8_recipe} converted={fp8_stats['converted']} "
+            f"[sft-fp8] backend={fp8_backend} recipe={fp8_recipe} converted={fp8_stats['converted']} "
             f"skipped={fp8_stats['skipped']}",
             flush=True,
         )
@@ -1853,6 +1870,11 @@ def train_sft(
         # checkpoint entries, so fp8->fp8 resumes and bf16->fp8 warm starts both load.
         model.load_state_dict(pending_state_dict, strict=True)
         pending_state_dict = None
+        if args.fp8:
+            # P0-2: loading weights invalidates cached FP8/MXFP8 quantizations.
+            n_refreshed = refresh_fp8_weights(model)
+            if n_refreshed:
+                print(f"[sft-fp8] refreshed {n_refreshed} cached weight(s) after load_state_dict", flush=True)
     # FP8 provenance persisted into every checkpoint this run writes (recipe + the
     # resolved fp8_ce flag) so resumes and cooldown transitions stay auditable.
     sft_fp8_meta = {
@@ -2231,6 +2253,7 @@ def train_sft(
                     step_nonfinite = ~torch.isfinite(total_norm)
 
             cached_loss_val: Optional[float] = None
+            sft_step_skipped = False
             if step_nonfinite is not None and _step_takes_found_inf:
                 # Device-side skip: the optimizer no-ops internally on found_inf=1.
                 if scaler.is_enabled():
@@ -2255,6 +2278,7 @@ def train_sft(
                             flush=True,
                         )
                         optimizer.zero_grad(set_to_none=True)
+                        sft_step_skipped = True
                     else:
                         optimizer.step()
                         raw_model = unwrap_model(model)
@@ -2288,6 +2312,12 @@ def train_sft(
                     raw_model.project_quad_c_det_(
                         skip=None if scaler.is_enabled() else step_nonfinite
                     )
+
+            # P0-2: refresh cached FP8/MXFP8 weights after every non-skipped
+            # optimizer step (host-observed skips excluded; device-side
+            # found_inf/scaler skips re-quantize unchanged weights, idempotent).
+            if args.fp8 and not sft_step_skipped:
+                refresh_fp8_weights(model)
 
             if pack_mode:
                 tokens_seen += tokens_per_step
