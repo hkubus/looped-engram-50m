@@ -309,6 +309,25 @@ if HAS_TRITON:
                 )
 
             kept = [c for c in configs if _smem(c) <= budget]
+            if fp8_mode:
+                # FP8 tl.dot requires reduction dim K >= 32 on sm_89/sm_90/sm_120
+                # (K=BLOCK_V in dx, K=BLOCK_N in dw); drop <32 tiles so Triton never
+                # fails min_dot_size during autotune.
+                fp8_valid = [
+                    c
+                    for c in kept
+                    if int(c.kwargs.get("BLOCK_N", 0)) >= 32
+                    and int(c.kwargs.get("BLOCK_V", 0)) >= 32
+                ]
+                if fp8_valid:
+                    kept = fp8_valid
+                else:
+                    kept = [
+                        c
+                        for c in configs
+                        if int(c.kwargs.get("BLOCK_N", 0)) >= 32
+                        and int(c.kwargs.get("BLOCK_V", 0)) >= 32
+                    ] or kept
             # Accumulator register cap: keep live [BLOCK_N, BLOCK_V] fp32 accumulators
             # at or below 128 regs/thread to avoid local-memory spills in ptxas.
             n_acc = 2 if fp8_mode else 1
@@ -370,8 +389,20 @@ if HAS_TRITON:
                     kept = fast
             if kept:
                 return kept
-            # Guaranteed fallback: pick the single config with minimum estimated SMEM.
-            return [min(configs, key=_smem)]
+            # Guaranteed fallback: pick the single config with minimum estimated SMEM
+            # (respecting FP8 K >= 32 when fp8_mode is active).
+            pool = (
+                [
+                    c
+                    for c in configs
+                    if int(c.kwargs.get("BLOCK_N", 0)) >= 32
+                    and int(c.kwargs.get("BLOCK_V", 0)) >= 32
+                ]
+                or configs
+                if fp8_mode
+                else configs
+            )
+            return [min(pool, key=_smem)]
 
         return _prune
 
@@ -7950,7 +7981,13 @@ def _triton_multi_quad_rbf_ce_fwd_op(
         and targets.device == device
         and (bias is None or bias.device == device)
     )
-    use_fp8 = bool(fp8_ce) and has_triton_ce() and same_cuda and _device_supports_fp8(device)
+    use_fp8 = (
+        bool(fp8_ce)
+        and has_triton_ce()
+        and same_cuda
+        and _device_supports_fp8(device)
+        and max(16, _next_pow2(D)) >= 32
+    )
     if (not has_triton_ce()) or (not same_cuda):
         # CPU fallback materializes w2 locally (graph-free inside the op).
         if weight_h2 is None:
@@ -8101,7 +8138,13 @@ def _triton_multi_quad_rbf_ce_bwd_op(
         and (bias is None or bias.device == device)
     )
     want_db = bool(needs_db and bias is not None)
-    use_fp8 = bool(fp8_ce) and has_triton_ce() and same_cuda and _device_supports_fp8(device)
+    use_fp8 = (
+        bool(fp8_ce)
+        and has_triton_ce()
+        and same_cuda
+        and _device_supports_fp8(device)
+        and max(16, _next_pow2(D)) >= 32
+    )
 
     if (not has_triton_ce()) or (not same_cuda):
         # CPU fallback materializes w2 locally (graph-free inside the op) and returns

@@ -4613,11 +4613,14 @@ class CUDAGraphDecodeRunner:
         self._raw_model = self._unwrap_model(model)
         self.enabled = bool(enabled)
         self.dtype = dtype
-        self.device = (
+        dev = (
             torch.device(device)
             if device is not None
             else self._infer_model_device(self._raw_model)
         )
+        if dev.type == "cuda" and dev.index is None and torch.cuda.is_available():
+            dev = torch.device("cuda", torch.cuda.current_device())
+        self.device = dev
         cfg = getattr(self._raw_model, "cfg", None)
         self.max_seq_len = (
             int(max_seq_len)
