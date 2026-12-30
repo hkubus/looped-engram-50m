@@ -155,17 +155,18 @@ def _install_engram_cpu_offload_hook() -> None:
         return
     orig_fn = model_mod._engram_table_forward_with_cache
 
-    def _wrapped(table, input_ids: torch.Tensor, cache=None, eot_token_id=None):
+    def _wrapped(table, input_ids: torch.Tensor, cache=None, eot_token_id=None, valid_mask=None):
         tbl_dev = _engram_table_device(table)
         inp_dev = input_ids.device
         if tbl_dev == inp_dev:
-            return orig_fn(table, input_ids, cache=cache, eot_token_id=eot_token_id)
+            return orig_fn(table, input_ids, cache=cache, eot_token_id=eot_token_id, valid_mask=valid_mask)
         # Keep hash buffers & canon_table on CPU alongside table weights; move only small token IDs.
         ids_cpu = input_ids.to(device=tbl_dev, non_blocking=False)
+        vm_cpu = valid_mask.to(device=tbl_dev, non_blocking=False) if valid_mask is not None else None
         if cache is not None and cache.engram_canon_history is not None:
             if cache.engram_canon_history.device != tbl_dev:
                 cache.engram_canon_history = cache.engram_canon_history.to(device=tbl_dev)
-        out_cpu = orig_fn(table, ids_cpu, cache=cache, eot_token_id=eot_token_id)
+        out_cpu = orig_fn(table, ids_cpu, cache=cache, eot_token_id=eot_token_id, valid_mask=vm_cpu)
         return out_cpu.to(device=inp_dev, non_blocking=False)
 
     model_mod._engram_table_forward_with_cache = _wrapped

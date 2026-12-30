@@ -158,9 +158,9 @@ def test_p1_03_engram_v4_uses_cache_helper_and_cpu_offload_promotion(monkeypatch
     calls: list[tuple[type, bool]] = []
     orig = model_mod._engram_table_forward_with_cache
 
-    def _spy(table, input_ids, cache=None, eot_token_id=None):
+    def _spy(table, input_ids, cache=None, eot_token_id=None, valid_mask=None):
         calls.append((type(table), cache is not None))
-        return orig(table, input_ids, cache=cache, eot_token_id=eot_token_id)
+        return orig(table, input_ids, cache=cache, eot_token_id=eot_token_id, valid_mask=valid_mask)
 
     monkeypatch.setattr(model_mod, "_engram_table_forward_with_cache", _spy)
     ids = torch.tensor([[10, 20, 30]], dtype=torch.long)
