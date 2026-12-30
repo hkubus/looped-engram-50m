@@ -3392,6 +3392,10 @@ def train_grpo(
         muon_momentum=args.muon_momentum,
         use_fused_adamw=use_cuda,
     )
+    # Device-side non-finite skip: optimizers whose step() accepts found_inf
+    # (MuonAdamW) no-op a non-finite step exactly, with zero host syncs, so the
+    # per-step `.item()` grad-norm reads below are unnecessary on that path.
+    _step_takes_found_inf = "found_inf" in inspect.signature(optimizer.step).parameters
 
     start_step = 0
     tokens_seen = 0
@@ -3934,23 +3938,30 @@ def train_grpo(
                     step_anchor_kl_val += a_kl
 
                 step_ok = True
+                step_nonfinite: Optional[torch.Tensor] = None
                 if args.grad_clip > 0:
                     if scaler.is_enabled():
                         scaler.unscale_(optimizer)
                     total_norm = torch.nn.utils.clip_grad_norm_(model.parameters(), args.grad_clip)
-                    if not scaler.is_enabled() and not bool(torch.isfinite(total_norm).item()):
-                        step_ok = False
-                        print(
-                            f"[grpo-warn] step={step} non-finite grad_norm={total_norm}; skipping",
-                            flush=True,
-                        )
+                    if not scaler.is_enabled():
+                        # Device-side flag: found_inf-capable optimizers no-op the step
+                        # exactly with zero host syncs, so the .item() read is only needed
+                        # for legacy optimizers without found_inf support.
+                        step_nonfinite = ~torch.isfinite(total_norm.detach().float().reshape(()))
+                        if not _step_takes_found_inf and not bool(torch.isfinite(total_norm).item()):
+                            step_ok = False
+                            print(
+                                f"[grpo-warn] step={step} non-finite grad_norm={total_norm}; skipping",
+                                flush=True,
+                            )
                 elif not scaler.is_enabled():
                     grads = [p.grad for p in model.parameters() if p.grad is not None]
                     if grads:
                         total_norm = torch.linalg.vector_norm(
                             torch.stack([torch.linalg.vector_norm(g.detach().float()) for g in grads])
                         )
-                        if not bool(torch.isfinite(total_norm).item()):
+                        step_nonfinite = ~torch.isfinite(total_norm.detach().float().reshape(()))
+                        if not _step_takes_found_inf and not bool(torch.isfinite(total_norm).item()):
                             step_ok = False
                             print(
                                 f"[grpo-warn] step={step} non-finite grad_norm={total_norm}; skipping",
@@ -3964,7 +3975,10 @@ def train_grpo(
                         if scaler.get_scale() >= scale_before:
                             step_did_opt = True
                     else:
-                        optimizer.step()
+                        if _step_takes_found_inf:
+                            optimizer.step(found_inf=step_nonfinite)
+                        else:
+                            optimizer.step()
                         step_did_opt = True
                 else:
                     optimizer.zero_grad(set_to_none=True)

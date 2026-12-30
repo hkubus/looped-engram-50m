@@ -115,8 +115,34 @@ def benchmark_single_config(
 
     use_async = callable(getattr(extractor, "extract_batch_async", None))
 
+    def _serialize_compress(ids: Any, lp: Any, lz: Any) -> bytes:
+        """The production shard-write cost: serialize + zstd compress one batch."""
+        _, raw = serialize_logit_shard(
+            teacher=model_name,
+            vocab_size=vocab_size,
+            stride=stride,
+            tokens=seqs,
+            topk_ids=ids,
+            topk_logprobs=lp,
+            topk_logz=lz,
+            gold_included=eff_gold,
+        )
+        return _zstd_compress_bytes(raw, level=zstd_level, threads=zstd_threads)
+
+    def _unpack(res: Any) -> tuple[Any, Any, Any]:
+        if eff_logz:
+            return res[0], res[1], res[2]
+        return res[0], res[1], None
+
+    # Warm the REAL extraction path (extract + serialize + zstd compress -- what a
+    # production shard write costs), not just the raw extract call. Previously the
+    # warmup skipped serialize/compress entirely, so first-timed-iteration JIT/alloc
+    # costs polluted the measurement.
     for _ in range(max(1, warmup_batches)):
-        extractor.extract_batch(batch_in, **eb_kwargs)
+        w_ids, w_lp, w_lz = _unpack(extractor.extract_batch(batch_in, **eb_kwargs))
+        _serialize_compress(w_ids, w_lp, w_lz)
+    if use_async:
+        _unpack(extractor.extract_batch_async(batch_in, **eb_kwargs)())
 
     if torch.cuda.is_available():
         torch.cuda.synchronize()
@@ -127,33 +153,29 @@ def benchmark_single_config(
     last_ids: Optional[np.ndarray] = None
     last_lp: Optional[np.ndarray] = None
     last_lz: Optional[np.ndarray] = None
+    last_comp: Optional[bytes] = None
     pending_wait = None
     while True:
         if use_async:
             wait_fn = extractor.extract_batch_async(batch_in, **eb_kwargs)
             if pending_wait is not None:
-                prev = pending_wait()
-                if eff_logz:
-                    last_ids, last_lp, last_lz = prev
-                else:
-                    last_ids, last_lp = prev
+                # Serialize+compress the PREVIOUS batch while the next extract runs:
+                # the same overlap shape as the production async writer pipeline.
+                last_ids, last_lp, last_lz = _unpack(pending_wait())
+                last_comp = _serialize_compress(last_ids, last_lp, last_lz)
             pending_wait = wait_fn
         else:
-            res = extractor.extract_batch(batch_in, **eb_kwargs)
-            if eff_logz:
-                last_ids, last_lp, last_lz = res
-            else:
-                last_ids, last_lp = res
+            last_ids, last_lp, last_lz = _unpack(extractor.extract_batch(batch_in, **eb_kwargs))
+            # Include zstd serialize/compress INSIDE the timer: the old code stopped
+            # the clock before serialization, over-reporting end-to-end tok/s.
+            last_comp = _serialize_compress(last_ids, last_lp, last_lz)
         tokens += batch_size * seq_len
         if (time.perf_counter() - t0) >= duration_s:
             break
 
     if pending_wait is not None:
-        prev = pending_wait()
-        if eff_logz:
-            last_ids, last_lp, last_lz = prev
-        else:
-            last_ids, last_lp = prev
+        last_ids, last_lp, last_lz = _unpack(pending_wait())
+        last_comp = _serialize_compress(last_ids, last_lp, last_lz)
     if torch.cuda.is_available():
         torch.cuda.synchronize()
 
@@ -164,19 +186,8 @@ def benchmark_single_config(
     if torch.cuda.is_available():
         peak_vram_gib = float(torch.cuda.max_memory_allocated()) / (1024.0 ** 3)
 
-    assert last_ids is not None and last_lp is not None
-    _, raw = serialize_logit_shard(
-        teacher=model_name,
-        vocab_size=vocab_size,
-        stride=stride,
-        tokens=seqs,
-        topk_ids=last_ids,
-        topk_logprobs=last_lp,
-        topk_logz=last_lz,
-        gold_included=eff_gold,
-    )
-    comp = _zstd_compress_bytes(raw, level=zstd_level, threads=zstd_threads)
-    bytes_per_tok = len(comp) / float(batch_size * seq_len)
+    assert last_ids is not None and last_lp is not None and last_comp is not None
+    bytes_per_tok = len(last_comp) / float(batch_size * seq_len)
 
     return BenchResult(
         model=model_name,

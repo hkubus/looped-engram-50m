@@ -79,7 +79,10 @@ def has_zstandard() -> bool:
 def _zstd_compress_bytes(raw: bytes | memoryview, level: int = 1, threads: int = 0) -> bytes:
     if _zstd is not None:
         eff_threads = -1 if int(threads) == 0 else int(threads)
-        cctx = _zstd.ZstdCompressor(level=int(level), threads=eff_threads)
+        # write_checksum=True embeds a xxHash-64 content checksum in every frame so
+        # silent bit-flips / truncated writes are caught at decompression time
+        # (zstandard verifies frame checksums and raises on mismatch).
+        cctx = _zstd.ZstdCompressor(level=int(level), threads=eff_threads, write_checksum=True)
         return cctx.compress(raw)
     zstd_bin = shutil.which("zstd")
     if zstd_bin is None:
@@ -533,7 +536,9 @@ def write_logit_shard_with_sha256(
     try:
         if _zstd is not None:
             eff_threads = -1 if int(zstd_threads) == 0 else int(zstd_threads)
-            cctx = _zstd.ZstdCompressor(level=int(zstd_level), threads=eff_threads)
+            # write_checksum=True: per-frame xxHash-64 content checksum, verified by
+            # every reader at decompression time (catches silent bit-flips).
+            cctx = _zstd.ZstdCompressor(level=int(zstd_level), threads=eff_threads, write_checksum=True)
             with tmp.open("wb") as raw_f:
                 hw = _HashingFileWriter(raw_f)
                 with cctx.stream_writer(hw, size=total_raw, closefd=False) as zw:
@@ -1446,7 +1451,14 @@ class OfflineLogitShardDataset:
                 new_order.extend(unseen_indices)
 
                 if not new_order:
-                    # No saved shards match current shards at all: fresh start
+                    # No saved shards match current shards at all: fresh start (warn:
+                    # data will replay from the beginning of the epoch).
+                    warnings.warn(
+                        "No saved shard names match the current shard set; restarting data "
+                        "order from scratch -- earlier shards will be REPLAYED.",
+                        UserWarning,
+                        stacklevel=2,
+                    )
                     self._order = list(range(len(self.shard_paths)))
                     if self.shuffle_shards:
                         rng = random.Random(self.seed + self._epoch)
@@ -1481,12 +1493,32 @@ class OfflineLogitShardDataset:
                                 self._order_idx = saved_pos_to_new_pos[saved_pos]
                                 break
             elif isinstance(saved_order, list) and len(saved_order) == len(self.shard_paths):
-                # Legacy path: index-based order with matching shard count
+                # Legacy path: index-based order with matching shard count. No shard
+                # NAMES were saved, so a changed shard set (same count, different
+                # files) would silently resume onto different data: warn loudly.
+                warnings.warn(
+                    "Legacy index-based shard resume (no shard names in saved data_state): "
+                    "if the shard files changed since the checkpoint was saved, the cursor "
+                    "may point at different data (silent replay risk). Re-save checkpoints "
+                    "with name-based cursors to make resumes verifiable.",
+                    UserWarning,
+                    stacklevel=2,
+                )
                 self._order = [int(i) for i in saved_order]
                 self._order_idx = saved_order_idx
                 self._seq_offset = saved_seq_offset
             else:
                 # Fresh start: no compatible saved state
+                if saved_names or saved_order:
+                    # A saved cursor existed but matched nothing: data will replay from
+                    # the start of the epoch. Surface it instead of failing silently.
+                    warnings.warn(
+                        "Saved shard cursor matched no current shards (shard set changed?); "
+                        "restarting data order from scratch -- earlier shards will be REPLAYED. "
+                        "Pass the original shard directory or start a fresh run.",
+                        UserWarning,
+                        stacklevel=2,
+                    )
                 self._order = list(range(len(self.shard_paths)))
                 if self.shuffle_shards:
                     rng = random.Random(self.seed + self._epoch)
@@ -2533,6 +2565,12 @@ class InterleavedLogitShardStream:
         if isinstance(saved_names, list) and len(saved_names) > 0:
             new_order, saved_pos_to_new_pos = self._remap_order_by_names_unlocked(saved_names)
             if not new_order:
+                warnings.warn(
+                    "No saved shard names match the current shard set; restarting data "
+                    "order from scratch -- earlier shards will be REPLAYED.",
+                    UserWarning,
+                    stacklevel=2,
+                )
                 self._fresh_start_unlocked()
                 return
             self._order = new_order
@@ -2542,9 +2580,27 @@ class InterleavedLogitShardStream:
                 if p in saved_pos_to_new_pos
             )
         elif isinstance(saved_order, list) and len(saved_order) == len(self.shard_paths):
+            # Legacy index-based resume (no shard names saved): warn that a changed
+            # shard set with the same count would silently resume onto different data.
+            warnings.warn(
+                "Legacy index-based shard resume (no shard names in saved data_state): "
+                "if the shard files changed since the checkpoint was saved, the cursor "
+                "may point at different data (silent replay risk). Re-save checkpoints "
+                "with name-based cursors to make resumes verifiable.",
+                UserWarning,
+                stacklevel=2,
+            )
             self._order = [int(i) for i in saved_order]
             self._next_open = min(max(saved_next_open, 0), len(self._order))
         else:
+            if saved_names or saved_order:
+                warnings.warn(
+                    "Saved shard cursor matched no current shards (shard set changed?); "
+                    "restarting data order from scratch -- earlier shards will be REPLAYED. "
+                    "Pass the original shard directory or start a fresh run.",
+                    UserWarning,
+                    stacklevel=2,
+                )
             self._fresh_start_unlocked()
             return
 
@@ -2638,6 +2694,12 @@ class InterleavedLogitShardStream:
         if isinstance(saved_names, list) and len(saved_names) > 0:
             new_order, saved_pos_to_new_pos = self._remap_order_by_names_unlocked(saved_names)
             if not new_order:
+                warnings.warn(
+                    "No saved shard names match the current shard set; restarting data "
+                    "order from scratch -- earlier shards will be REPLAYED.",
+                    UserWarning,
+                    stacklevel=2,
+                )
                 self._fresh_start_unlocked()
                 return
             self._order = new_order

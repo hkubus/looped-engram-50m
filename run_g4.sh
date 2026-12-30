@@ -66,10 +66,15 @@ SFT_DATA="${SFT_DATA:-}"
 USE_SFT_KD="${USE_SFT_KD:-0}"
 EVAL_LOOPS="${EVAL_LOOPS:-2 4 6 8}"
 CKPT_MODE="${CKPT_MODE:-}"
-COMPILE_MODE="${COMPILE_MODE:-default}"
+# Left empty here so the hardware preset blocks below can install their own
+# default; a final fallback to "default" is applied after the presets.
+COMPILE_MODE="${COMPILE_MODE:-}"
 CE_BACKEND="${CE_BACKEND:-triton}"
 USE_FP8="${USE_FP8:-0}"
 FP8_RECIPE="${FP8_RECIPE:-auto}"
+# Pinned torchao for --fp8 (an unpinned upgrade pulls breaking API changes
+# mid-run). Override via TORCHAO_VERSION if your torch build needs a different pin.
+TORCHAO_VERSION="${TORCHAO_VERSION:-0.18.0}"
 USE_FP8_CE="${USE_FP8_CE:-0}"
 USE_CUDAGRAPHS="${USE_CUDAGRAPHS:-0}"
 NO_FUSED_OPS="${NO_FUSED_OPS:-0}"
@@ -224,12 +229,16 @@ elif [[ "$IS_RTX5090" -eq 1 ]]; then
   ENGRAM_SPARSE_ADAMW="${ENGRAM_SPARSE_ADAMW:-0}"
   echo "[g4] preset: RTX 5090 32GB (sm_120) -> bs=${PRETRAIN_BS}, ga=${PRETRAIN_GA}, ckpt=${PRETRAIN_CKPT_MODE}"
 elif [[ "$IS_G4_96GB" -eq 1 ]]; then
-  # Pass 2B preset: G4 / RTX PRO 6000 96GB (sm_120) -> bs=32, ckpt=none.
+  # Branch 3 preset: G4 / RTX PRO 6000 96GB (sm_120) -> bs=32, ga=2 (same 131,072
+  # tokens/opt-step as bs=16 ga=4 at seq=2048), ckpt=none, sparse Engram AdamW ON
+  # (pretrain + KD), and max-autotune-no-cudagraphs (Inductor template tuning
+  # without cuDNN/cg trees). All env-overridable.
   PRETRAIN_BS="${PRETRAIN_BS:-32}"
-  PRETRAIN_GA="${PRETRAIN_GA:-4}"
+  PRETRAIN_GA="${PRETRAIN_GA:-2}"
   PRETRAIN_CKPT_MODE="${PRETRAIN_CKPT_MODE:-${CKPT_MODE:-none}}"
-  ENGRAM_SPARSE_ADAMW="${ENGRAM_SPARSE_ADAMW:-0}"
-  echo "[g4] preset: G4 96GB (sm_120) -> bs=${PRETRAIN_BS}, ga=${PRETRAIN_GA}, ckpt=${PRETRAIN_CKPT_MODE}"
+  ENGRAM_SPARSE_ADAMW="${ENGRAM_SPARSE_ADAMW:-1}"
+  COMPILE_MODE="${COMPILE_MODE:-max-autotune-no-cudagraphs}"
+  echo "[g4] preset: G4 96GB (sm_120) -> bs=${PRETRAIN_BS}, ga=${PRETRAIN_GA}, ckpt=${PRETRAIN_CKPT_MODE}, compile=${COMPILE_MODE}, engram_sparse_adamw=${ENGRAM_SPARSE_ADAMW}"
 else
   PRETRAIN_BS="${PRETRAIN_BS:-64}"
   PRETRAIN_GA="${PRETRAIN_GA:-2}"
@@ -237,6 +246,7 @@ else
   ENGRAM_SPARSE_ADAMW="${ENGRAM_SPARSE_ADAMW:-0}"
 fi
 CKPT_MODE="${CKPT_MODE:-none}"
+COMPILE_MODE="${COMPILE_MODE:-default}"
 
 PYTHON="${PYTHON:-python3}"
 PIP=("$PYTHON" -m pip)
@@ -315,7 +325,7 @@ assert len(parts) >= 2 and tuple(parts) >= (5, 3), transformers.__version__
       "${PIP[@]}" install -q flash-linear-attention || echo "[g4] note: flash-linear-attention unavailable"
     if [[ "$USE_FP8" -eq 1 ]]; then
       "$PYTHON" -c "import torchao" 2>/dev/null || \
-        "${PIP[@]}" install -q --upgrade torchao || echo "[g4] note: torchao unavailable for --fp8"
+        "${PIP[@]}" install -q "torchao==${TORCHAO_VERSION}" || echo "[g4] note: torchao==${TORCHAO_VERSION} unavailable for --fp8"
     fi
   fi
   "$PYTHON" -c "import torch, transformers, accelerate, kernels; print('[g4] torch', torch.__version__, 'transformers', transformers.__version__, 'accelerate', accelerate.__version__, 'cuda:', torch.cuda.is_available(), torch.cuda.get_device_name(0) if torch.cuda.is_available() else 'cpu')"
@@ -440,20 +450,13 @@ stage_backup_args() {
   fi
 }
 
-# Pass 2B: resolve FP8 recipe 'auto' -> concrete recipe for sibling scripts
-# (train_kd.py / train_sft.py only accept tensorwise|rowwise, not auto).
-# Looped variants default to rowwise (stable under R>1 weight sharing).
-RESOLVED_FP8_RECIPE="$FP8_RECIPE"
-if [[ "$FP8_RECIPE" == "auto" ]]; then
-  case "$VARIANT" in
-    looped_*|*looped*) RESOLVED_FP8_RECIPE="rowwise" ;;
-    *) RESOLVED_FP8_RECIPE="tensorwise" ;;
-  esac
-fi
-
+# Branch 3: train.py / train_kd.py / train_sft.py all accept `--fp8-recipe auto`
+# and resolve it via fp8_utils.recommend_fp8_recipe (rowwise for looped R>1 models),
+# so the launcher passes the recipe through unchanged instead of pre-resolving it
+# by variant name (the old Pass-2B case statement).
 FP8_ARGS=()
 if [[ "$USE_FP8" -eq 1 ]]; then
-  FP8_ARGS=(--fp8 --fp8-recipe "$RESOLVED_FP8_RECIPE")
+  FP8_ARGS=(--fp8 --fp8-recipe "$FP8_RECIPE")
 fi
 # --fp8-ce is only understood by train.py (sibling scripts don't parse it yet).
 FP8_CE_ARGS=()
@@ -553,7 +556,7 @@ if [[ "$SKIP_ABLATION" -eq 0 ]]; then
       --batch-size "$PRETRAIN_BS" \
       --grad-accum 2 \
       --dtype bf16 \
-      --grad-checkpoint-mode "$CKPT_MODE" \
+      --grad-checkpoint-mode "$PRETRAIN_CKPT_MODE" \
       --compile-mode "$COMPILE_MODE" \
       --ce-backend "$CE_BACKEND" \
       --deep-supervision stochastic \

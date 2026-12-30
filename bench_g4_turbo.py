@@ -67,6 +67,7 @@ class AblationRow:
     cudagraphs: bool = False
     fp8: bool = False
     fp8_recipe: str = ""
+    sdpa_backend: str = ""
     fwd_ms: float = 0.0
     bwd_ms: float = 0.0
     opt_ms: float = 0.0
@@ -84,6 +85,14 @@ def _estimate_looped_flops_per_token(
     cfg, seq_len: int, deep_supervision: str, ckpt_mode: str = "none"
 ) -> float:
     """Estimate fwd+bwd (+ activation recompute) FLOPs/token for accurate MFU reporting."""
+    valid_ds = ("full", "stochastic", "final_only")
+    if deep_supervision not in valid_ds:
+        # model.py raises ValueError on unknown modes; the estimator must not silently
+        # score a typo (e.g. "stoch") as "full" -- that misreports MFU by ~2-3x.
+        raise ValueError(
+            f"Unknown deep_supervision {deep_supervision!r} in FLOP estimate. "
+            f"Expected one of {valid_ds}."
+        )
     d = cfg.dim
     d_kv = cfg.n_kv_heads * cfg.head_dim
     gated_attn_params = (d * cfg.n_heads) if bool(getattr(cfg, "use_gated_attn", False)) else 0
@@ -104,7 +113,7 @@ def _estimate_looped_flops_per_token(
         elif deep_supervision == "stochastic":
             n_aux_choices = max(0, cfg.default_num_loops - 1 - r_min_sup)
             n_supervised_exits = 1.25 if n_aux_choices > 0 else 1.0
-        else:
+        else:  # "full" (validated above)
             n_supervised_exits = float(max(1, cfg.default_num_loops - r_min_sup))
 
         coda_free = bool(getattr(cfg, "coda_free_intermediate_exits", False))
@@ -143,15 +152,31 @@ def _estimate_looped_flops_per_token(
     attn_flops = 6.0 * eff_layers * d * seq_len
     base_flops = 6.0 * active_params + attn_flops
 
-    # Add forward recomputation FLOPs (2 * params + 2 * attn) for checkpointed layers.
+    # Add forward recomputation FLOPs for checkpointed layers. "loop" recomputes the
+    # whole core-loop body once in backward (model.py checkpoints _run_core_loop);
+    # "powlu" recomputes only the elementwise PowLU activation. Unknown modes raise
+    # instead of silently scoring as "none" (the old else-branch hid "loop" entirely).
     if ckpt_mode == "full":
         recompute = 2.0 * eff_layers * layer_linear_params + 2.0 * eff_layers * d * seq_len
     elif ckpt_mode == "every2":
         recompute = 1.0 * eff_layers * layer_linear_params + 1.0 * eff_layers * d * seq_len
     elif ckpt_mode == "mlp":
         recompute = 2.0 * eff_layers * ffn_linear_params
-    else:
+    elif ckpt_mode == "loop":
+        n_core_passes = (
+            float(cfg.n_core_layers) * float(cfg.default_num_loops)
+            if cfg.is_looped
+            else float(cfg.n_layers)
+        )
+        recompute = 2.0 * n_core_passes * layer_linear_params + 2.0 * n_core_passes * d * seq_len
+    elif ckpt_mode == "powlu":
+        # Elementwise PowLU over the (2*d_ff) gate/up activation, fwd-only recompute:
+        # ~10 flops per element -> 20 * d_ff per token per layer (approximate).
+        recompute = eff_layers * 20.0 * float(cfg.d_ff)
+    elif ckpt_mode == "none":
         recompute = 0.0
+    else:
+        raise ValueError(f"Unknown ckpt_mode {ckpt_mode!r} in FLOP estimate.")
     return base_flops + recompute
 
 
@@ -866,6 +891,7 @@ def _run_e2e_config(
     gpu_tflops_bf16acc: float,
     gpu_tflops_fp8: float = 2012.0,
     variant: str = "looped_engram_50m",
+    sdpa_backend: str = "",
 ) -> AblationRow:
     gc.collect()
     torch.cuda.empty_cache()
@@ -885,6 +911,7 @@ def _run_e2e_config(
         cudagraphs=use_cudagraphs,
         fp8=use_fp8,
         fp8_recipe=fp8_recipe,
+        sdpa_backend=sdpa_backend,
     )
 
     try:
@@ -897,6 +924,8 @@ def _run_e2e_config(
         model = build_model(cfg, load_canon_from_tokenizer=False)
         model.set_grad_checkpointing(ckpt_mode)
         model.set_fused_ops(use_fused_ops)
+        if sdpa_backend:
+            model.set_sdpa_backend(sdpa_backend)
         model.to(device)
         if use_fp8:
             apply_fp8_training(model, recipe=fp8_recipe)
@@ -916,6 +945,13 @@ def _run_e2e_config(
             eff_compile = "max-autotune-no-cudagraphs" if eff_compile == "max-autotune" else "default"
 
         use_inductor_cg = (not use_cudagraphs) and eff_compile in ("reduce-overhead", "max-autotune")
+        if eff_compile == "max-autotune-no-cudagraphs":
+            # Unlock cuBLAS/Triton template coordinate-descent tuning for the
+            # max-autotune-no-cudagraphs preset (leave cuDNN benchmarks on defaults).
+            try:
+                torch._inductor.config.coordinate_descent_tuning = True
+            except Exception:
+                pass
         if eff_compile != "eager":
             torch._dynamo.config.cache_size_limit = max(torch._dynamo.config.cache_size_limit, 32)
             model = torch.compile(model, mode=eff_compile)
@@ -1117,23 +1153,32 @@ def main() -> None:
         else "chunked"
     )
 
-    # (name, bs, seq_len, ce_backend, cs, ckpt, compile_mode, fused_ops, cudagraphs, fp8_recipe, batched_opt)
+    # (name, bs, seq_len, ce_backend, cs, ckpt, compile_mode, fused_ops, cudagraphs, fp8_recipe, batched_opt, sdpa_backend)
+    # NOTE on labels: "inductor_cg" means Inductor's own CUDA graphs (compile mode
+    # reduce-overhead, no StaticStepCUDAGraphRunner). Rows 4b/9b previously carried
+    # that label while actually running default compile + the static graph runner;
+    # they are renamed to match their real configuration, and a true inductor_cg row
+    # (4c) was added.
     configs = [
-        ("0_eager_bs16_cce",         16, args.seq_len, cce_fallback, 16384, "none", "eager",                      False, False, "",           False),
-        ("1_triton_ce_bs16",         16, args.seq_len, "triton",     16384, "none", "default",                    False, False, "",           True),
-        ("2_bs64_nockpt_inductor",   64, args.seq_len, "triton",     16384, "none", "default",                    False, False, "",           True),
-        ("3_bs64_nockpt_ultra_ops",  64, args.seq_len, "triton",     16384, "none", "default",                    True,  False, "",           True),
-        ("4_bs64_nockpt_cg_bf16",    64, args.seq_len, "triton",     16384, "none", "default",                    True,  True,  "",           True),
-        ("4b_bs64_inductor_cg_bf16", 64, args.seq_len, "triton",     16384, "none", "default",                    False, True,  "",           True),
-        ("5_bs64_nockpt_maxauto",    64, args.seq_len, "triton",     16384, "none", "max-autotune-no-cudagraphs", True,  False, "",           True),
-        ("6_bs32_mlp_ultra_ops",     32, args.seq_len, "triton",     16384, "mlp",  "max-autotune-no-cudagraphs", True,  False, "",           True),
-        ("7_bs32_mlp_cg_bf16",       32, args.seq_len, "triton",     16384, "mlp",  "max-autotune-no-cudagraphs", True,  True,  "",           True),
-        ("8_bs64_nockpt_fp8_tw",     64, args.seq_len, "triton",     16384, "none", "default",                    True,  False, "tensorwise", True),
-        ("8b_bs64_inductor_fp8_tw",  64, args.seq_len, "triton",     16384, "none", "default",                    False, False, "tensorwise", True),
-        ("9_bs64_nockpt_fp8_tw_cg",  64, args.seq_len, "triton",     16384, "none", "default",                    True,  True,  "tensorwise", True),
-        ("9b_bs64_inductor_fp8_cg",  64, args.seq_len, "triton",     16384, "none", "default",                    False, True,  "tensorwise", True),
-        ("10_bs64_mlp_fp8_rw_cg",    64, args.seq_len, "triton",     16384, "mlp",  "max-autotune-no-cudagraphs", True,  True,  "rowwise",    True),
-        ("11_seq512_warmup_fp8",    128, 512,          "triton",     16384, "none", "default",                    True,  True,  "tensorwise", True),
+        ("0_eager_bs16_cce",         16, args.seq_len, cce_fallback, 16384, "none", "eager",                      False, False, "",           False, ""),
+        ("1_triton_ce_bs16",         16, args.seq_len, "triton",     16384, "none", "default",                    False, False, "",           True,  ""),
+        ("2_bs64_nockpt_inductor",   64, args.seq_len, "triton",     16384, "none", "default",                    False, False, "",           True,  ""),
+        ("3_bs64_nockpt_ultra_ops",  64, args.seq_len, "triton",     16384, "none", "default",                    True,  False, "",           True,  ""),
+        ("4_bs64_nockpt_cg_bf16",    64, args.seq_len, "triton",     16384, "none", "default",                    True,  True,  "",           True,  ""),
+        ("4b_bs64_default_cg_bf16",  64, args.seq_len, "triton",     16384, "none", "default",                    False, True,  "",           True,  ""),
+        ("4c_bs64_inductor_cg_bf16", 64, args.seq_len, "triton",     16384, "none", "reduce-overhead",            True,  False, "",           True,  ""),
+        ("5_bs64_nockpt_maxauto",    64, args.seq_len, "triton",     16384, "none", "max-autotune-no-cudagraphs", True,  False, "",           True,  ""),
+        ("6_bs32_mlp_ultra_ops",     32, args.seq_len, "triton",     16384, "mlp",  "max-autotune-no-cudagraphs", True,  False, "",           True,  ""),
+        ("7_bs32_mlp_cg_bf16",       32, args.seq_len, "triton",     16384, "mlp",  "max-autotune-no-cudagraphs", True,  True,  "",           True,  ""),
+        ("8_bs64_nockpt_fp8_tw",     64, args.seq_len, "triton",     16384, "none", "default",                    True,  False, "tensorwise", True,  ""),
+        ("8b_bs64_inductor_fp8_tw",  64, args.seq_len, "triton",     16384, "none", "default",                    False, False, "tensorwise", True,  ""),
+        ("9_bs64_nockpt_fp8_tw_cg",  64, args.seq_len, "triton",     16384, "none", "default",                    True,  True,  "tensorwise", True,  ""),
+        ("9b_bs64_default_fp8_cg",   64, args.seq_len, "triton",     16384, "none", "default",                    False, True,  "tensorwise", True,  ""),
+        ("10_bs64_mlp_fp8_rw_cg",    64, args.seq_len, "triton",     16384, "mlp",  "max-autotune-no-cudagraphs", True,  True,  "rowwise",    True,  ""),
+        ("11_seq512_warmup_fp8",    128, 512,          "triton",     16384, "none", "default",                    True,  True,  "tensorwise", True,  ""),
+        ("12_bs32_nockpt_maxauto",   32, args.seq_len, "triton",     16384, "none", "max-autotune-no-cudagraphs", True,  False, "",           True,  ""),
+        ("13_bs32_nockpt_maxauto_cg", 32, args.seq_len, "triton",    16384, "none", "max-autotune-no-cudagraphs", True,  True,  "",           True,  ""),
+        ("14_bs32_nockpt_cudnn",     32, args.seq_len, "triton",     16384, "none", "max-autotune-no-cudagraphs", True,  False, "",           True,  "cudnn"),
     ]
 
     ablation_rows: list[AblationRow] = []
@@ -1144,7 +1189,7 @@ def main() -> None:
     print(header, flush=True)
     print("-" * len(header), flush=True)
 
-    for cname, bs, sl, ce_b, cs, ckpt, cmode, f_ops, use_cg, fp8_rec, batched_opt in configs:
+    for cname, bs, sl, ce_b, cs, ckpt, cmode, f_ops, use_cg, fp8_rec, batched_opt, sdpa_b in configs:
         r = _run_e2e_config(
             name=cname,
             device=device,
@@ -1165,6 +1210,7 @@ def main() -> None:
             gpu_tflops_bf16acc=args.gpu_tflops_bf16acc,
             gpu_tflops_fp8=args.gpu_tflops_fp8,
             variant=variant,
+            sdpa_backend=sdpa_b,
         )
         ablation_rows.append(r)
         if r.status == "ok":
