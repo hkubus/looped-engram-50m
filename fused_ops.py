@@ -2845,9 +2845,9 @@ if HAS_TRITON:
                 )
 
         if HAS_EOT and pid_d == 0:
-            for j in tl.static_range(K - 2):
-                e_next = tl.load(EOT_STATE_ptr + pid_b * stride_eb + (j + 1) * stride_ek)
-                tl.store(NEW_EOT_STATE_ptr + pid_b * stride_neb + j * stride_nek, e_next)
+            for ej in tl.static_range(K - 2):
+                e_next = tl.load(EOT_STATE_ptr + pid_b * stride_eb + (ej + 1) * stride_ek)
+                tl.store(NEW_EOT_STATE_ptr + pid_b * stride_neb + ej * stride_nek, e_next)
             e_cur = tl.load(EOT_NEW_ptr + pid_b * stride_enb)
             tl.store(NEW_EOT_STATE_ptr + pid_b * stride_neb + (K - 2) * stride_nek, e_cur)
 

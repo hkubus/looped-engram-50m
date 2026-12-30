@@ -4083,7 +4083,7 @@ class LoopedTransformer(BaseFactorizedLM):
                         fp8_ce=fp8_ce,
                     )
                     for idx_e, (w_e, _, _, is_last_e) in enumerate(grp):
-                        loss_e = losses_grp[idx_e]
+                        loss_e = losses_grp[idx_e].clone()
                         term = w_e * loss_e
                         total_loss = term if total_loss is None else (total_loss + term)
                         exit_losses.append(loss_e.detach())
