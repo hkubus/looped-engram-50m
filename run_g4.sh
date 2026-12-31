@@ -227,11 +227,18 @@ elif [[ "${G4_96GB:-0}" -eq 1 ]] || [[ "$GPU_VRAM_MB" -ge 90000 ]]; then
 fi
 
 if [[ "$IS_100M_VARIANT" -eq 1 ]]; then
-  # 100M v2 variants (dim=768, 2+8+2) use safer BS=32, GA=4 (same 262k tok/step), mlp ckpt,
-  # and RowSparseAdamW for Engram tables unless explicitly overridden via env vars.
+  # 100M variants (dim=768) use safer BS=32, GA=4 (same 262k tok/step) and
+  # RowSparseAdamW for Engram tables unless explicitly overridden via env vars.
+  # B2: 100m_v4 on G4 96 GiB defaults to ckpt=powlu (replays only down_proj instead
+  # of the full FFN, saving ~68-102 ms/step while fitting the 96 GiB budget);
+  # other 100M variants/cards keep ckpt=mlp. Env PRETRAIN_CKPT_MODE / CKPT_MODE wins.
   PRETRAIN_BS="${PRETRAIN_BS:-32}"
   PRETRAIN_GA="${PRETRAIN_GA:-4}"
-  PRETRAIN_CKPT_MODE="${PRETRAIN_CKPT_MODE:-${CKPT_MODE:-mlp}}"
+  if [[ "${IS_G4_96GB:-0}" -eq 1 && "$VARIANT" == "looped_engram_100m_v4" ]]; then
+    PRETRAIN_CKPT_MODE="${PRETRAIN_CKPT_MODE:-${CKPT_MODE:-powlu}}"
+  else
+    PRETRAIN_CKPT_MODE="${PRETRAIN_CKPT_MODE:-${CKPT_MODE:-mlp}}"
+  fi
   ENGRAM_SPARSE_ADAMW="${ENGRAM_SPARSE_ADAMW:-1}"
 elif [[ "$IS_RTX5090" -eq 1 ]]; then
   # Pass 2B preset: RTX 5090 32GB (sm_120) -> bs=16, partial-mlp activation ckpt.

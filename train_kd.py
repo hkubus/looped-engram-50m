@@ -1241,6 +1241,15 @@ def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
         help="Linear-TopK-KD backend ('auto' uses fused Triton kernel on CUDA)",
     )
     p.add_argument(
+        "--kd-uniform-tail-bwd",
+        action=argparse.BooleanOptionalAction,
+        default=False,
+        help="[B6/K1] Opt-in uniform-tail KD backward: keeps the exact forward and "
+        "skips the dense vocab dx+dw pass on the residual tail (-9.5%% KD FLOPs at R=4). "
+        "Approximate gradient on non-uniform tails; gate on grad cosine > 0.99 and a "
+        "200M-token A/B. Default False (exact backward).",
+    )
+    p.add_argument(
         "--final-exit-only",
         dest="final_exit_only",
         action="store_true",
@@ -3081,6 +3090,7 @@ def train_kd(
                             weight_h2=student_quad_w2,
                             c_det=student_quad_c,
                             z_loss_weight=z_loss_weight,
+                            uniform_tail_bwd=bool(getattr(args, "kd_uniform_tail_bwd", False)),
                         )
                         for pos, idx_e in enumerate(active_exits):
                             w_r = weights[idx_e]
@@ -3131,6 +3141,7 @@ def train_kd(
                                 weight_h2=student_quad_w2,
                                 c_det=student_quad_c,
                                 z_loss_weight=z_loss_weight,
+                                uniform_tail_bwd=bool(getattr(args, "kd_uniform_tail_bwd", False)),
                             )
                             # z-loss rides in tot_r at full weight; recover it exactly
                             # (tot = alpha*kl + (1-alpha)*ce + z by construction) so the
@@ -3188,6 +3199,7 @@ def train_kd(
                                 quad_emb=(q_exits[e_idx] if q_exits is not None else None),
                                 weight_h2=student_quad_w2,
                                 c_det=student_quad_c,
+                                uniform_tail_bwd=bool(getattr(args, "kd_uniform_tail_bwd", False)),
                             )
                             sd_sum = sd_sum + sd_kl_r
                         step_total_scaled = step_total_scaled + (

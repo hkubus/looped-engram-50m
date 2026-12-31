@@ -7158,6 +7158,16 @@ def _deltaloop_channel_gate_fwd_fake(
     )
 
 
+def _deltaloop_gate_bwd_prog_count(num_n_blocks: int, device: torch.device) -> int:
+    """[B4] SM-aware DeltaLoop gate-bwd grid cap (fallback 128 CTAs if SM query fails)."""
+    try:
+        sm_count = int(torch.cuda.get_device_properties(device).multi_processor_count)
+    except Exception:
+        sm_count = 0
+    target = max(128, 2 * sm_count) if sm_count > 0 else 128
+    return max(1, min(int(num_n_blocks), target))
+
+
 @torch.library.custom_op("looped_engram::deltaloop_channel_gate_bwd", mutates_args=())
 def _deltaloop_channel_gate_bwd_op(
     dy: torch.Tensor,
@@ -7237,7 +7247,7 @@ def _deltaloop_channel_gate_bwd_op(
     block_d = 128 if D >= 128 else max(16, triton.next_power_of_2(D))
     block_r = max(16, triton.next_power_of_2(R))
     num_n_blocks = triton.cdiv(N, block_n)
-    num_progs = min(num_n_blocks, 64)
+    num_progs = _deltaloop_gate_bwd_prog_count(num_n_blocks, device)
 
     dao = torch.empty_like(ao_2d) if needs_dao else torch.empty((1,), dtype=attn_out.dtype, device=device)
     dai = torch.empty_like(ai_2d) if needs_dai else torch.empty((1,), dtype=attn_in.dtype, device=device)

@@ -1631,6 +1631,34 @@ def _resolve_fp8_ce(cfg: Any, args: Any) -> None:
     )
 
 
+def _compile_sft_model(model: torch.nn.Module, args: argparse.Namespace):
+    """Compile the SFT model, using dynamic shapes for the variable-length --no-pack path.
+
+    With `--no-pack --pad-multiple 16`, dynamic padding plus `loops=4..8` produces
+    dozens of distinct (seq_len, R) shapes. Passing `dynamic=True` lets Inductor
+    compile symbolically (~1-2 graphs per loop count) instead of hitting the
+    `cache_size_limit` recompile storm. CUDAGraph-backed modes (reduce-overhead /
+    max-autotune) conflict with dynamic shapes, so they warn and keep static
+    compilation instead of failing late in training.
+    """
+    pack = bool(getattr(args, "pack", False))
+    compile_mode = str(getattr(args, "compile_mode", "default"))
+    dynamic: Optional[bool] = None
+    if not pack:
+        if compile_mode in ("reduce-overhead", "max-autotune"):
+            warnings.warn(
+                f"train_sft: --no-pack with --compile-mode {compile_mode} uses CUDA graphs "
+                "and conflicts with torch.compile(dynamic=True); falling back to static "
+                "compilation. Use --compile-mode default (or max-autotune-no-cudagraphs) "
+                "to enable dynamic shapes and avoid the multi-graph recompile storm.",
+                UserWarning,
+                stacklevel=2,
+            )
+        else:
+            dynamic = True
+    return torch.compile(model, mode=compile_mode, dynamic=dynamic)
+
+
 def train_sft(
     args: argparse.Namespace,
     tokenizer=None,
@@ -1958,7 +1986,7 @@ def train_sft(
         torch._dynamo.config.cache_size_limit = max(
             torch._dynamo.config.cache_size_limit, needed_cache
         )
-        model = torch.compile(model, mode=args.compile_mode)
+        model = _compile_sft_model(model, args)
 
     if args.pack:
         warnings.warn(

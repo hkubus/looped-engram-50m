@@ -761,9 +761,12 @@ def test_fp8_ce_prequant_saved_in_ctx_no_2x_prequant(monkeypatch):
         class _K:
             def __getitem__(self, grid):
                 def _launch(*args, **kwargs):
-                    if kind == "fwd":
+                    if kind in ("fwd", "online"):
                         args[14].zero_()  # lse
                         args[15].zero_()  # loss_tok
+                        if kind == "online":
+                            args[16].zero_()  # dh_unit
+                            args[17].zero_()  # dq_pre_unit
                     elif kind == "dx":
                         args[16].zero_()  # dh
                         args[17].zero_()  # dq
@@ -783,6 +786,10 @@ def test_fp8_ce_prequant_saved_in_ctx_no_2x_prequant(monkeypatch):
     monkeypatch.setattr(triton_ce, "_MULTI_FWD_DX_CONFIGS", [], raising=False)
     monkeypatch.setattr(triton_ce, "_MULTI_DW_CONFIGS", [], raising=False)
     monkeypatch.setattr(triton_ce, "_multi_quad_rbf_ce_fwd_kernel", _stub("fwd"), raising=False)
+    # [B1] online fwd+dx CE is the default path; stub its kernel too.
+    monkeypatch.setattr(
+        triton_ce, "_multi_quad_rbf_ce_online_fwd_dx_kernel", _stub("online"), raising=False
+    )
     monkeypatch.setattr(triton_ce, "cutlass_multi_quad_rbf_ce_dx_kernel", _stub("dx"), raising=False)
     monkeypatch.setattr(triton_ce, "cutlass_multi_quad_rbf_ce_dw_kernel", _stub("dw"), raising=False)
     monkeypatch.setattr(triton_ce, "_quad_w2_mean", lambda wt, dt, dev: (wt.to(dt).float() ** 2).mean(dim=0))
