@@ -136,8 +136,8 @@ def test_triton_ce_quad_acc_fold_and_dual_serialization_static():
         "_dual_quad_rbf_ce_dx_kernel",
         "_dual_quad_rbf_ce_dw_kernel",
         "_multi_quad_rbf_ce_fwd_kernel",
-        "_multi_quad_rbf_ce_dx_kernel",
-        "_multi_quad_rbf_ce_dw_kernel",
+        "cutlass_multi_quad_rbf_ce_dx_kernel",
+        "cutlass_multi_quad_rbf_ce_dw_kernel",
     ):
         ksrc = _fn_src(src, kname)
         assert re.search(r"acc=quad\w*\s*\*\s*c_det_v", ksrc), f"{kname} missing quad acc-fold"
@@ -172,7 +172,18 @@ def test_fp8_capability_guard_and_prequantize():
     w_fp8, w_scale, w2_fp8, w2_scale = triton_ce._prequantize_fp8_w_w2(w, w2_mean)
     assert w_fp8.dtype == torch.float8_e4m3fn and w2_fp8.dtype == torch.float8_e4m3fn
     assert w_scale.shape == (32,) and w2_scale.shape == (32,)
-    assert float(w_scale[0].item()) == 1.0
+    # F3 shared scale: s[v] = max(absmax(W[v]), absmax(W2[v])) / 448. Row 0 has
+    # W=0 but W2 != 0, so the shared scale is w2's scale (not the legacy 1.0).
+    # The zero-row -> scale=1.0 safety only applies when BOTH rows are zero.
+    assert torch.isfinite(w_scale).all() and bool((w_scale > 0).all())
+    assert torch.isfinite(w2_scale).all() and bool((w2_scale > 0).all())
+    # Shared scale: w and w2 use the SAME per-row scale.
+    assert torch.equal(w_scale, w2_scale)
+    # Both-zero row still gets scale=1.0 (no division by zero).
+    w_zero = torch.zeros(4, 16, dtype=torch.bfloat16)
+    w2_zero_mean = triton_ce._quad_w2_mean(w_zero, torch.bfloat16, w_zero.device)
+    _, ws, _, w2s = triton_ce._prequantize_fp8_w_w2(w_zero, w2_zero_mean)
+    assert bool((ws == 1.0).all()) and bool((w2s == 1.0).all())
     assert torch.isfinite(w_fp8.float()).all() and torch.isfinite(w2_fp8.float()).all()
     w_recon = w_fp8.float() * w_scale.unsqueeze(1)
     assert (w_recon - w.float()).abs().max().item() < 0.25
@@ -192,7 +203,7 @@ def test_fp8_e4m3_beats_e5m2_on_softmax_prob_quantization():
 
     # Static check: no e5m2 or fp32 dequant dots remain in multi-exit backward kernels.
     src = _read_src("triton_ce.py")
-    for kname in ("_multi_quad_rbf_ce_dx_kernel", "_multi_quad_rbf_ce_dw_kernel"):
+    for kname in ("cutlass_multi_quad_rbf_ce_dx_kernel", "cutlass_multi_quad_rbf_ce_dw_kernel"):
         ksrc = _fn_src(src, kname)
         assert "float8e5" not in ksrc
         assert "E5M2_MAX" not in ksrc
@@ -227,8 +238,8 @@ def test_ce_smem_pruner_e_exits_reg_cap_and_autotune_keys():
         "_linear_ce_dx_kernel": {"USE_IEEE", "PROB_SCALE", "HAS_BIAS"},
         "_linear_ce_dw_kernel": {"USE_IEEE", "PROB_SCALE", "HAS_BIAS", "NEEDS_DW", "NEEDS_DB"},
         "_multi_quad_rbf_ce_fwd_kernel": {"E_EXITS", "FP8_MODE", "USE_IEEE", "HAS_BIAS"},
-        "_multi_quad_rbf_ce_dx_kernel": {"E_EXITS", "FP8_MODE", "USE_IEEE", "PROB_SCALE", "HAS_BIAS"},
-        "_multi_quad_rbf_ce_dw_kernel": {"E_EXITS", "FP8_MODE", "USE_IEEE", "PROB_SCALE", "HAS_BIAS", "NEEDS_DW", "NEEDS_DB"},
+        "cutlass_multi_quad_rbf_ce_dx_kernel": {"E_EXITS", "FP8_MODE", "USE_IEEE", "PROB_SCALE", "HAS_BIAS"},
+        "cutlass_multi_quad_rbf_ce_dw_kernel": {"E_EXITS", "FP8_MODE", "USE_IEEE", "PROB_SCALE", "HAS_BIAS", "NEEDS_DW", "NEEDS_DB"},
     }
     found = {}
     for node in ast.walk(tree):
@@ -356,7 +367,7 @@ def test_triton_kd_smem_pruner_cache_and_static_checks():
     assert "q_mm[s0:s1].float()" in src
     assert '"N_BUCKET"' not in src
     assert "rel_a_1 = (rel_a_ce + rel_z).contiguous()" in src
-    for kname in ("_linear_kd_fwd_kernel", "_linear_kd_dx_kernel", "_linear_kd_dw_kernel"):
+    for kname in ("_linear_kd_fwd_kernel", "cutlass_linear_kd_dx_kernel", "cutlass_linear_kd_dw_kernel"):
         ksrc = _fn_src(src, kname)
         assert "acc=quad_logits * c_det_v" in ksrc
     sp_dx = _fn_src(src, "_sparse_kd_dx_gather_kernel")
@@ -698,19 +709,29 @@ def test_model_post_ffn_olt_fused_into_next_attn_norm_parity():
     x = torch.randint(0, cfg_f.vocab_size, (2, 8))
     y = torch.randint(0, cfg_f.vocab_size, (2, 8))
 
-    # Count fused_olt_add_rms_norm calls: 4 core layers * 2 loops -> 4 attn->ffn + 3 intra-loop ffn->attn = 7 per loop = 14 total!
-    olt_calls = 0
-    orig_olt = model_mod.fused_olt_add_rms_norm
+    # With canon_ac active (kernel_size=4) and an EOT bitmask, the model fuses
+    # norm + canon k4 + OLT into the single fused_norm_canon_k4 mega-kernel
+    # (use_olt=True kwarg) instead of calling fused_olt_add_rms_norm directly.
+    # 4 core layers * 2 loops * 2 canon sites (canon_a + canon_c) = 16 calls.
+    canon_k4_calls = 0
+    canon_k4_olt_calls = 0
+    orig_k4 = model_mod.fused_norm_canon_k4
 
-    def spy_olt(*args, **kwargs):
-        nonlocal olt_calls
-        olt_calls += 1
-        return orig_olt(*args, **kwargs)
+    def spy_k4(*args, **kwargs):
+        nonlocal canon_k4_calls, canon_k4_olt_calls
+        canon_k4_calls += 1
+        if kwargs.get("use_olt"):
+            canon_k4_olt_calls += 1
+        return orig_k4(*args, **kwargs)
 
-    with patch.object(model_mod, "fused_olt_add_rms_norm", side_effect=spy_olt):
+    with patch.object(model_mod, "fused_norm_canon_k4", side_effect=spy_k4):
         out_f = mf(x, targets=y, return_logits=True)
     out_u = mu(x, targets=y, return_logits=True)
-    assert olt_calls == 14, f"expected 14 fused_olt_add_rms_norm calls (8 attn->ffn + 6 intra-loop ffn->attn), got {olt_calls}"
+    assert canon_k4_calls == 16, (
+        f"expected 16 fused_norm_canon_k4 calls (4 layers x 2 loops x 2 canon sites), "
+        f"got {canon_k4_calls}"
+    )
+    assert canon_k4_olt_calls > 0, "expected OLT to be fused into fused_norm_canon_k4 (use_olt=True)"
     torch.testing.assert_close(out_f.logits, out_u.logits, rtol=1e-4, atol=1e-4)
     torch.testing.assert_close(out_f.loss, out_u.loss, rtol=1e-4, atol=1e-4)
 
@@ -917,8 +938,8 @@ def test_multi_quad_ce_single_exit_per_cta_and_outer_exit_dw_loop():
     """Multi-exit fwd/dx dispatch 1 exit per CTA on 2D grid (E, N_blocks); dw loops exits outside N-loop."""
     src = _read_src("triton_ce.py")
     fwd_src = _fn_src(src, "_multi_quad_rbf_ce_fwd_kernel")
-    dx_src = _fn_src(src, "_multi_quad_rbf_ce_dx_kernel")
-    dw_src = _fn_src(src, "_multi_quad_rbf_ce_dw_kernel")
+    dx_src = _fn_src(src, "cutlass_multi_quad_rbf_ce_dx_kernel")
+    dw_src = _fn_src(src, "cutlass_multi_quad_rbf_ce_dw_kernel")
 
     for kname, ksrc in (("fwd", fwd_src), ("dx", dx_src)):
         assert "pid_e = tl.program_id(0)" in ksrc, f"{kname} must map exit to grid axis 0"
