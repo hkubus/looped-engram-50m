@@ -68,6 +68,7 @@ from jax_pretrain.data import (
 )
 from jax_pretrain.engram_cpu import EngramCPUHasher, load_or_build_canon_table
 from jax_pretrain.losses import (
+    _cap_t_chunk_for_logit_budget,
     compute_multi_exit_loss,
     default_ce_t_chunk,
     stochastic_aux_exit,
@@ -241,6 +242,61 @@ class _Sharding:
 # ---------------------------------------------------------------------------
 
 
+class _GradNormAwareStep:
+    """Callable wrapper for the jitted train step with optional ``want_grad_norm``.
+
+    The jitted kernel takes a replicated bool ``want_grad_norm``. When False,
+    the logging-only ``optax.global_norm(grads)`` reduction is skipped via
+    ``lax.cond`` (per-group optimizer clips stay untouched for exact parity).
+    The wrapper keeps the legacy 4-argument call signature (default True) and
+    delegates ``.lower``/other attributes so existing tests and compile probes
+    keep working.
+    """
+
+    def __init__(self, jitted: Any, replicated_sharding: Any) -> None:
+        self._jitted = jitted
+        self._replicated = replicated_sharding
+
+    def _want_array(self, want: Any) -> Any:
+        if isinstance(want, jax.Array):
+            return want
+        return jax.device_put(jnp.asarray(bool(want), dtype=jnp.bool_), self._replicated)
+
+    def __call__(
+        self,
+        params: Any,
+        opt_state: Any,
+        rng_key: Any,
+        mb: Any,
+        want_grad_norm: Any = True,
+    ) -> Any:
+        return self._jitted(
+            params, opt_state, rng_key, mb, self._want_array(want_grad_norm)
+        )
+
+    def lower(
+        self,
+        params: Any,
+        opt_state: Any,
+        rng_key: Any,
+        mb: Any,
+        want_grad_norm: Any = True,
+    ) -> Any:
+        if isinstance(want_grad_norm, bool):
+            want: Any = jax.ShapeDtypeStruct((), jnp.bool_)
+        else:
+            want = want_grad_norm
+        try:
+            return self._jitted.lower(params, opt_state, rng_key, mb, want)
+        except Exception:
+            return self._jitted.lower(
+                params, opt_state, rng_key, mb, self._want_array(want_grad_norm)
+            )
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._jitted, name)
+
+
 def _make_train_step(
     cfg: ModelConfig,
     tx: Any,
@@ -263,6 +319,11 @@ def _make_train_step(
     kd_tail_bucket: bool = True,
     kd_kl_mode: str = "forward",
     kd_skew_alpha: float = 0.5,
+    attn_backend: str = "auto",
+    attn_block_q: Optional[int] = None,
+    attn_block_kv: Optional[int] = None,
+    batch_local: Optional[int] = None,
+    ce_v_block_size: Optional[int] = None,
 ) -> Any:
     """Build the JIT-compiled train step.
 
@@ -301,6 +362,11 @@ def _make_train_step(
             ce_backend=ce_backend,
             use_splash_attn=use_splash_attn,
             splash_pad_head_dim=splash_pad_head_dim,
+            attn_backend=attn_backend,
+            attn_block_q=attn_block_q,
+            attn_block_kv=attn_block_kv,
+            batch_local=batch_local,
+            ce_v_block_size=ce_v_block_size,
             kd_topk_idx=mb.get("kd_topk_idx"),
             kd_topk_logits=mb.get("kd_topk_logits"),
             kd_kl_mask=mb.get("kd_kl_mask"),
@@ -315,8 +381,13 @@ def _make_train_step(
 
     grad_fn = jax.value_and_grad(loss_fn, has_aux=True)
 
-    def _apply(grads, params, opt_state, loss, final_loss):
-        grad_norm = optax.global_norm(grads)
+    def _apply(grads, params, opt_state, loss, final_loss, want_grad_norm):
+        grad_norm = jax.lax.cond(
+            want_grad_norm,
+            lambda _: optax.global_norm(grads),
+            lambda _: jnp.float32(0.0),
+            operand=None,
+        )
         finite = jnp.isfinite(loss) & jnp.isfinite(final_loss) & jnp.isfinite(grad_norm)
         updates, new_opt_state = tx.update(grads, opt_state, params)
 
@@ -348,11 +419,11 @@ def _make_train_step(
 
     if grad_accum == 1:
 
-        def step_impl(params, opt_state, rng_key, mb):
+        def step_impl(params, opt_state, rng_key, mb, want_grad_norm):
             next_key, subkey = jax.random.split(rng_key)
             (loss, aux), grads = grad_fn(params, mb, subkey)
             new_params, new_opt_state, metrics = _apply(
-                grads, params, opt_state, loss, aux["final_loss"]
+                grads, params, opt_state, loss, aux["final_loss"], want_grad_norm
             )
             # P1-28: a non-finite step rolls back params/opt_state in _apply;
             # roll back the rng key too (transactional semantics) so the async
@@ -380,7 +451,7 @@ def _make_train_step(
 
         grad_fn_scaled = jax.value_and_grad(loss_fn_scaled, has_aux=True)
 
-        def step_impl(params, opt_state, rng_key, mbs):
+        def step_impl(params, opt_state, rng_key, mbs, want_grad_norm):
             def body(carry, mb):
                 grad_acc, key = carry
                 key, subkey = jax.random.split(key)  # fresh dropout RNG per microbatch
@@ -391,7 +462,12 @@ def _make_train_step(
             init_carry = (jax.tree_util.tree_map(jnp.zeros_like, params), rng_key)
             (grads, next_key), (losses, final_losses) = jax.lax.scan(body, init_carry, mbs)
             new_params, new_opt_state, metrics = _apply(
-                grads, params, opt_state, jnp.mean(losses), jnp.mean(final_losses)
+                grads,
+                params,
+                opt_state,
+                jnp.mean(losses),
+                jnp.mean(final_losses),
+                want_grad_norm,
             )
             # P1-28: roll back the rng key on non-finite steps (see grad_accum==1).
             out_key = jax.lax.cond(
@@ -401,13 +477,14 @@ def _make_train_step(
 
         batch_sharding = None if is_stoch else sharding.micro
 
-    return jax.jit(
+    jitted = jax.jit(
         step_impl,
         in_shardings=(
             sharding.params,
             opt_sharding_tree,
             sharding.replicated,
             batch_sharding,
+            sharding.replicated,
         ),
         out_shardings=(
             sharding.params,
@@ -417,6 +494,7 @@ def _make_train_step(
         ),
         donate_argnums=(0, 1),
     )
+    return _GradNormAwareStep(jitted, sharding.replicated)
 
 
 def _make_eval_step(
@@ -430,6 +508,11 @@ def _make_eval_step(
     ce_t_chunk: Optional[int] = None,
     ce_backend: str = "auto",
     splash_pad_head_dim: bool = True,
+    attn_backend: str = "auto",
+    attn_block_q: Optional[int] = None,
+    attn_block_kv: Optional[int] = None,
+    batch_local: Optional[int] = None,
+    ce_v_block_size: Optional[int] = None,
 ) -> Any:
     """JIT-compiled validation step (final exit only, no dropout, no remat)."""
     eff_t_chunk = ce_t_chunk if (ce_t_chunk is not None and int(ce_t_chunk) > 0) else None
@@ -455,6 +538,11 @@ def _make_eval_step(
             ce_backend=ce_backend,
             use_splash_attn=use_splash_attn,
             splash_pad_head_dim=splash_pad_head_dim,
+            attn_backend=attn_backend,
+            attn_block_q=attn_block_q,
+            attn_block_kv=attn_block_kv,
+            batch_local=batch_local,
+            ce_v_block_size=ce_v_block_size,
         )
         return loss
 
@@ -1232,14 +1320,23 @@ def build_parser() -> argparse.ArgumentParser:
         "--ce-t-chunk",
         type=int,
         default=0,
-        help="Sequence-axis t_chunk for Concat-K CE (0 = auto: 256 on v5e, 512 on v6e, "
-        "else ce_chunk_size // batch_size).",
+        help="Sequence-axis t_chunk for CE (0 = auto: 256 on v5e, 512 on v6e, "
+        "else ce_chunk_size // batch_size; auto-capped for B_local * E * V so "
+        "the fp32 logits tile stays <= 768 MiB).",
     )
     p.add_argument(
         "--ce-backend",
         default="auto",
-        choices=["auto", "concat_k", "pallas"],
-        help="Quad-RBF CE backend ('auto' selects Pallas vocab-outer on TPU and Stacked Concat-K on CPU/GPU).",
+        choices=["auto", "concat_k", "pallas", "vblock", "concat_k_vblock"],
+        help="Quad-RBF CE backend ('auto' selects Pallas vocab-outer when available, "
+        "else pure-XLA vocab-blocked online-LSE ('vblock') on TPU for large vocabs; "
+        "'vblock'/'concat_k_vblock' force the pure-XLA V-blocked path).",
+    )
+    p.add_argument(
+        "--ce-v-block",
+        type=int,
+        default=0,
+        help="Vocab block size for pure-XLA vblock CE (0 = auto, <=8192).",
     )
     p.add_argument("--deep-supervision", default="full", choices=["full", "stochastic", "final_only"])
     # offline Top-K KD scaffolding
@@ -1305,6 +1402,26 @@ def build_parser() -> argparse.ArgumentParser:
         help="Zero-pad head_dim up to a multiple of 128 lanes in SplashAttention "
         "(default True for Mosaic TPU safety; --no-splash-pad-head-dim tests unpadded head_dim=64).",
     )
+    p.add_argument(
+        "--attn-backend",
+        default="auto",
+        choices=["auto", "sdpa", "tiled_xla", "splash"],
+        help="Attention backend: 'auto' keeps Splash when enabled, otherwise uses "
+        "pure-XLA tiled causal GQA FlashAttention ('tiled_xla') on non-Splash TPU "
+        "when T >= 512 and SDPA elsewhere; 'tiled_xla' forces the pure-XLA tiled path.",
+    )
+    p.add_argument(
+        "--attn-block-q",
+        type=int,
+        default=0,
+        help="Query tile size for tiled_xla attention (0 = auto: min(256, T)).",
+    )
+    p.add_argument(
+        "--attn-block-kv",
+        type=int,
+        default=0,
+        help="KV tile size for tiled_xla attention (0 = auto: min(512, T)).",
+    )
     # logging / eval / checkpointing
     p.add_argument("--log-every", type=int, default=10)
     p.add_argument("--eval-every", type=int, default=200, help="0 disables validation")
@@ -1335,6 +1452,15 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--backup-dir", default="", help="Optional local directory to mirror checkpoints")
     p.add_argument("--keep-last", type=int, default=1)
     p.add_argument("--export-pt", action=argparse.BooleanOptionalAction, default=True, help="Export PyTorch .pt checkpoints")
+    p.add_argument(
+        "--export-pt-on-final-only",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Only export ckpt_latest.pt on a completed/final stop; intermediate "
+        "wall-clock/signal leases skip the 10-15 min .pt export (stable-end and "
+        "completed final still export .pt). --no-export-pt-on-final-only restores "
+        "per-lease .pt export.",
+    )
     p.add_argument("--export-unfused", action=argparse.BooleanOptionalAction, default=False)
     p.add_argument("--canon-table-path", default="")
     p.add_argument("--allow-tokenizer-build", action=argparse.BooleanOptionalAction, default=False)
@@ -1433,7 +1559,23 @@ def main(argv: Optional[list[str]] = None) -> int:
         if args.use_splash_attn is not None
         else (backend_name == "tpu")
     )
+    attn_backend = str(getattr(args, "attn_backend", "auto") or "auto").lower()
+    if attn_backend not in ("auto", "sdpa", "tiled_xla", "splash"):
+        raise SystemExit(f"[train_tpu] FATAL: unknown --attn-backend {attn_backend!r}")
+    if attn_backend == "splash":
+        use_splash_attn = True
+    elif attn_backend in ("sdpa", "tiled_xla"):
+        if use_splash_attn:
+            print(
+                f"[train_tpu] --attn-backend {attn_backend} overrides "
+                "--use-splash-attn (Pallas SplashAttention disabled).",
+                flush=True,
+            )
+        use_splash_attn = False
     eff_ce_backend = str(args.ce_backend)
+    eff_ce_v_block = int(getattr(args, "ce_v_block", 0) or 0) or None
+    attn_block_q = int(getattr(args, "attn_block_q", 0) or 0) or None
+    attn_block_kv = int(getattr(args, "attn_block_kv", 0) or 0) or None
     # P0-1 / live Kaggle libtpu guard: probe Pallas TPU lowering once before
     # building the jitted steps; stale libtpu (RuntimeError) or multi-device
     # Pallas rejection (NotImplementedError) falls back to Concat-K CE +
@@ -1454,10 +1596,13 @@ def main(argv: Optional[list[str]] = None) -> int:
             if use_splash_attn:
                 print(
                     "[train_tpu] warning: Pallas TPU lowering unavailable; "
-                    "disabling --use-splash-attn (reference SDPA fallback).",
+                    "disabling --use-splash-attn (auto attn backend falls back to "
+                    "tiled_xla on TPU T>=512, else reference SDPA).",
                     flush=True,
                 )
                 use_splash_attn = False
+                if attn_backend == "splash":
+                    attn_backend = "auto"
 
     # Hard guard: torch/torch_xla must never be imported in the JAX training
     # process (they conflict with JAX over TPU host resources on Kaggle TPU VMs
@@ -1826,10 +1971,32 @@ def main(argv: Optional[list[str]] = None) -> int:
     eff_remat_policy = "none" if (not args.remat_core) else resolve_remat_policy(
         remat_core=args.remat_core, remat_policy=args.remat_policy
     )
-    eff_ce_t_chunk = (
+    batch_local = max(1, int(args.batch_size) // max(1, int(n_dev)))
+    if args.deep_supervision == "final_only":
+        ce_n_exits = 1
+    elif args.deep_supervision == "stochastic":
+        ce_n_exits = 2
+    else:
+        ce_n_exits = max(
+            1,
+            int(num_loops if num_loops is not None else cfg.default_num_loops),
+        )
+    raw_t_chunk = (
         int(args.ce_t_chunk)
         if int(getattr(args, "ce_t_chunk", 0) or 0) > 0
-        else default_ce_t_chunk(args.seq_len)
+        else default_ce_t_chunk(
+            args.seq_len,
+            batch_local=batch_local,
+            n_exits=ce_n_exits,
+            vocab_size=cfg.vocab_size,
+        )
+    )
+    eff_ce_t_chunk = (
+        _cap_t_chunk_for_logit_budget(
+            raw_t_chunk, batch_local, ce_n_exits, cfg.vocab_size
+        )
+        if raw_t_chunk > 0
+        else 0
     )
 
     loader = None
@@ -1946,11 +2113,16 @@ def main(argv: Optional[list[str]] = None) -> int:
                 ce_chunk_size=args.ce_chunk_size,
                 ce_t_chunk=eff_ce_t_chunk or None,
                 ce_backend=eff_ce_backend,
+                ce_v_block_size=eff_ce_v_block,
                 num_loops=r,
                 sharding=sharding,
                 opt_sharding_tree=opt_sharding_tree,
                 use_splash_attn=use_splash_attn,
                 splash_pad_head_dim=bool(args.splash_pad_head_dim),
+                attn_backend=attn_backend,
+                attn_block_q=attn_block_q,
+                attn_block_kv=attn_block_kv,
+                batch_local=batch_local,
                 kd_temperature=float(args.kd_temperature),
                 kd_alpha=float(args.kd_alpha),
                 kd_tail_bucket=bool(args.kd_tail_bucket),
@@ -1967,10 +2139,15 @@ def main(argv: Optional[list[str]] = None) -> int:
                     ce_chunk_size=args.ce_chunk_size,
                     ce_t_chunk=eff_ce_t_chunk or None,
                     ce_backend=eff_ce_backend,
+                    ce_v_block_size=eff_ce_v_block,
                     num_loops=r,
                     sharding=sharding,
                     use_splash_attn=use_splash_attn,
                     splash_pad_head_dim=bool(args.splash_pad_head_dim),
+                    attn_backend=attn_backend,
+                    attn_block_q=attn_block_q,
+                    attn_block_kv=attn_block_kv,
+                    batch_local=batch_local,
                 )
                 for r in r_values
             }
@@ -2430,7 +2607,24 @@ def main(argv: Optional[list[str]] = None) -> int:
                     flush=True,
                 )
                 _t_compile = time.monotonic()
-            params, opt_state, rng_key, metrics = train_step(params, opt_state, rng_key, mb)
+            next_step_preview = step + 1
+            want_grad_norm = args.log_every > 0 and (
+                next_step_preview % args.log_every == 0
+                or next_step_preview == total_steps
+                or next_step_preview == start_step + 1
+            )
+            if isinstance(train_step, _GradNormAwareStep):
+                params, opt_state, rng_key, metrics = train_step(
+                    params,
+                    opt_state,
+                    rng_key,
+                    mb,
+                    want_grad_norm=want_grad_norm,
+                )
+            else:
+                params, opt_state, rng_key, metrics = train_step(
+                    params, opt_state, rng_key, mb
+                )
             # Track consecutive & total non-finite steps on-device (ZERO host sync).
             # P2-5: sticky exceeded latch survives async recovery windows.
             (
@@ -2653,7 +2847,11 @@ def main(argv: Optional[list[str]] = None) -> int:
                 best_val_ppl,
                 data_state=trained_data_state,
             )
-            if args.export_pt:
+            export_final_pt = bool(args.export_pt) and (
+                stop_reason == "completed"
+                or not bool(getattr(args, "export_pt_on_final_only", True))
+            )
+            if export_final_pt:
                 pt_timeout = 600.0
                 if shutdown_deadline is not None:
                     # Leave at least 120s for upload drain before hard wall limit.

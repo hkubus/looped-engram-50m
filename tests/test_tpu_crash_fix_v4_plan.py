@@ -380,7 +380,7 @@ def test_kaggle_runner_ab_fwd_parses_with_orchestrator_parser():
 
     plan = plan_mod.load_plan()
     assert plan, "kaggle_plan.json missing or invalid"
-    assert plan_mod.resolve_mode(plan, "") == "ablate-and-pretrain"
+    assert plan_mod.resolve_mode(plan, "") == "pretrain"
 
     # The plan's ablation extra args include train_tpu-only flags.
     plan_ablation_extra = plan_mod.extra_args_to_cli(plan, phase="ablation")

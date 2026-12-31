@@ -11,6 +11,11 @@ Avoids materializing full ``[B*T, vocab_size]`` logits during training (critical
 - Opt-in / auto-TPU Pallas vocab-outer fused Quad-RBF CE (``fwd`` + custom ``vjp``)
   with online LSE tiled over ``V`` in VMEM (clean fallback to Stacked Concat-K on
   CPU/GPU).
+- Pure-XLA vocab-blocked online-softmax CE (``ce_backend="vblock"`` /
+  ``"concat_k_vblock"``, auto-selected on non-Pallas TPU for large vocabs):
+  scans ``V`` in blocks inside a custom_vjp so ``[B, E, t_chunk, V]`` fp32
+  logits never materialize in HBM, with hoisted bf16 weights and online fp32
+  ``(m, l)`` LSE state per row.
 - Offline Top-K KD loss (``chunked_quad_rbf_topk_kd_jax``) matching PyTorch
   ``losses.py::chunked_topk_kd_loss`` and ``triton_kd.py::compute_topk_kd_stats``.
 - Multi-exit deep supervision supporting ``full``, ``stochastic``, and ``final_only``.
@@ -57,7 +62,37 @@ def _detect_device_kind(device_kind: Optional[str] = None) -> str:
         return ""
 
 
-def default_ce_t_chunk(seq_len: int, device_kind: Optional[str] = None) -> int:
+_VALID_CE_BACKENDS = ("auto", "concat_k", "pallas", "vblock", "concat_k_vblock")
+_VBLOCK_MIN_VOCAB = 4096
+# Keep the materialized fp32 logits tile <= 768 MiB on v5e (16 GiB HBM).
+_CE_LOGIT_BUDGET_BYTES = 768 * 1024 * 1024
+
+
+def _cap_t_chunk_for_logit_budget(
+    t_chunk: int,
+    batch_local: int,
+    n_exits: int,
+    vocab_size: int,
+    *,
+    budget_bytes: int = _CE_LOGIT_BUDGET_BYTES,
+) -> int:
+    """Cap ``t_chunk`` so a ``B_local * E * t_chunk * V * 4`` fp32 logits tile fits."""
+    tc = int(t_chunk)
+    if tc <= 0 or vocab_size is None or int(vocab_size) <= 0:
+        return tc
+    denom = max(1, int(batch_local)) * max(1, int(n_exits)) * int(vocab_size) * 4
+    max_t = max(1, int(budget_bytes) // max(1, denom))
+    return min(tc, max_t)
+
+
+def default_ce_t_chunk(
+    seq_len: int,
+    device_kind: Optional[str] = None,
+    *,
+    batch_local: int = 1,
+    n_exits: int = 1,
+    vocab_size: Optional[int] = None,
+) -> int:
     """Select default sequence-axis ``t_chunk`` for Concat-K CE based on TPU generation.
 
     Returns 512 on TPU v6e (32 GiB HBM), 256 on TPU v5e/v5 lite (16 GiB HBM) or
@@ -66,10 +101,14 @@ def default_ce_t_chunk(seq_len: int, device_kind: Optional[str] = None) -> int:
     T = max(1, int(seq_len))
     kind = _detect_device_kind(device_kind).lower()
     if "v6e" in kind or "trillium" in kind:
-        return min(T, 512)
-    if "v5e" in kind or "v5 lite" in kind or "v5_lite" in kind or "tpu" in kind:
-        return min(T, 256)
-    return 0
+        base = min(T, 512)
+    elif "v5e" in kind or "v5 lite" in kind or "v5_lite" in kind or "tpu" in kind:
+        base = min(T, 256)
+    else:
+        base = 0
+    if base > 0 and vocab_size is not None:
+        base = _cap_t_chunk_for_logit_budget(base, batch_local, n_exits, int(vocab_size))
+    return int(base)
 
 
 def default_pallas_ce_blocks(
@@ -109,11 +148,11 @@ def _should_use_pallas_ce(
     pallas_interpret: bool = False,
 ) -> bool:
     mode = str(ce_backend).lower()
-    if mode not in ("auto", "concat_k", "pallas"):
+    if mode not in _VALID_CE_BACKENDS:
         raise ValueError(
-            f"Unknown ce_backend {ce_backend!r}. Expected 'auto', 'concat_k', or 'pallas'."
+            f"Unknown ce_backend {ce_backend!r}. Expected one of {_VALID_CE_BACKENDS}."
         )
-    if mode == "concat_k":
+    if mode in ("concat_k", "vblock", "concat_k_vblock"):
         return False
     if not has_pallas_tpu_ce():
         if mode == "pallas":
@@ -147,11 +186,68 @@ def _should_use_pallas_ce(
     return True
 
 
-def _resolve_t_chunk(T: int, B: int, chunk_size: int, t_chunk: Optional[int]) -> int:
+def _should_use_vblock_ce(
+    ce_backend: str,
+    vocab_size: int,
+    *,
+    device_kind: Optional[str] = None,
+) -> bool:
+    """Return True when the pure-XLA vocab-blocked online-LSE CE should be used.
+
+    Explicit ``vblock`` / ``concat_k_vblock`` always selects it. For large
+    vocabs (``>= 4096``) the legacy ``concat_k`` path auto-upgrades on TPU when
+    Pallas is unavailable (Kaggle Jun-2025 libtpu), and ``auto`` does the same
+    after its Pallas dispatch declines. Small vocabs keep the reference path.
+    """
+    mode = str(ce_backend).lower()
+    if mode not in _VALID_CE_BACKENDS:
+        raise ValueError(
+            f"Unknown ce_backend {ce_backend!r}. Expected one of {_VALID_CE_BACKENDS}."
+        )
+    if mode in ("vblock", "concat_k_vblock"):
+        return True
+    if mode in ("pallas", "concat_k"):
+        if mode == "pallas":
+            return False
+        if int(vocab_size) < _VBLOCK_MIN_VOCAB:
+            return False
+        kind = _detect_device_kind(device_kind).lower()
+        if "tpu" in kind:
+            return True
+        try:
+            return jax.default_backend() == "tpu"
+        except Exception:
+            return False
+    # mode == "auto": only used after _should_use_pallas_ce returned False.
+    if int(vocab_size) < _VBLOCK_MIN_VOCAB:
+        return False
+    kind = _detect_device_kind(device_kind).lower()
+    try:
+        backend_is_tpu = jax.default_backend() == "tpu"
+    except Exception:
+        backend_is_tpu = False
+    return ("tpu" in kind) or backend_is_tpu
+
+
+def _resolve_t_chunk(
+    T: int,
+    B: int,
+    chunk_size: int,
+    t_chunk: Optional[int],
+    *,
+    n_exits: int = 1,
+    vocab_size: Optional[int] = None,
+    batch_local: Optional[int] = None,
+) -> int:
     if t_chunk is not None and int(t_chunk) > 0:
-        return min(T, max(1, int(t_chunk)))
-    cs = max(1, int(chunk_size))
-    return min(T, max(1, cs // max(1, B)))
+        tc = min(T, max(1, int(t_chunk)))
+    else:
+        cs = max(1, int(chunk_size))
+        tc = min(T, max(1, cs // max(1, B)))
+    if vocab_size is not None and int(vocab_size) > 0:
+        bl = int(B) if batch_local is None else int(batch_local)
+        tc = _cap_t_chunk_for_logit_budget(tc, bl, n_exits, int(vocab_size))
+    return min(T, max(1, int(tc)))
 
 
 # ---------------------------------------------------------------------------
@@ -830,6 +926,320 @@ def _scan_chunked_ce_loss_per_b(
     return _scan_op(x_chunks, w_f32, b_eff, t_chunks)
 
 
+def _choose_vblock_size(
+    vocab_size: int,
+    batch_local: int,
+    n_exits: int,
+    t_chunk: int,
+    requested: Optional[int] = None,
+) -> int:
+    V = max(1, int(vocab_size))
+    if requested is not None and int(requested) > 0:
+        bv = int(requested)
+    else:
+        if V >= 8192:
+            bv = 8192
+        elif V >= 256:
+            bv = max(64, min(8192, V // 4))
+        else:
+            bv = min(V, 64)
+        bv = max(1, bv)
+    # Bound the per-tile fp32 logits slab to 64 MiB (safety on 16 GiB v5e).
+    denom = max(1, int(batch_local) * max(1, int(n_exits)) * max(1, int(t_chunk)) * 4)
+    max_bv = max(1, (64 * 1024 * 1024) // denom)
+    if bv > max_bv:
+        bv = max_bv
+    if requested is None and bv > V:
+        bv = V
+    return max(1, int(bv))
+
+
+def _scan_chunked_ce_loss_per_b_vblock(
+    x_chunks: jax.Array,
+    w_f32: jax.Array,
+    b_f32: Optional[jax.Array],
+    t_chunks: jax.Array,
+    *,
+    ignore_index: int,
+    z_loss_weight: float,
+    compute_dtype: jnp.dtype,
+    multi_exit: bool,
+    v_block_size: Optional[int] = None,
+) -> jax.Array:
+    """Pure-XLA vocab-blocked online-LSE CE with analytic custom_vjp.
+
+    Scans ``V`` in blocks of ``v_block_size`` (default <= 8192) and keeps only
+    fp32 ``(m, l)`` online-LSE state per row. ``[B, E, t_chunk, V]`` fp32
+    logits never materialize; the backward pass re-streams ``[V_block, D]``
+    weight blocks and accumulates ``dx``/``dW``/``db`` in fp32. Fully
+    differentiable with exact math parity vs the materialized ``concat_k`` CE.
+    """
+    ig = int(ignore_index)
+    z_w = float(z_loss_weight)
+    mm_dtype = compute_dtype
+    V = int(w_f32.shape[0])
+    D = int(w_f32.shape[-1])
+    has_bias = b_f32 is not None
+    b_eff = b_f32 if b_f32 is not None else jnp.zeros((V,), dtype=jnp.float32)
+    C = int(x_chunks.shape[0])
+    B = int(x_chunks.shape[1])
+    if multi_exit:
+        E = int(x_chunks.shape[2])
+        tc = int(x_chunks.shape[3])
+        lse_shape = (B, E, tc)
+        row_shape = (B, E)
+    else:
+        E = 1
+        tc = int(x_chunks.shape[2])
+        lse_shape = (B, tc)
+        row_shape = (B,)
+    bv = _choose_vblock_size(V, B, E, tc, requested=v_block_size)
+    n_vb = (V + bv - 1) // bv
+    V_pad = n_vb * bv
+
+    def _compute_forward(
+        xc_in: jax.Array,
+        w_in: jax.Array,
+        b_in: jax.Array,
+        tc_in: jax.Array,
+    ) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array, jax.Array]:
+        x_mm = jnp.asarray(xc_in).astype(mm_dtype)
+        w_mm = jnp.asarray(w_in).astype(mm_dtype)
+        if V_pad > V:
+            w_pad = jnp.pad(w_mm, ((0, V_pad - V), (0, 0)))
+            b_pad = jnp.pad(jnp.asarray(b_in, dtype=jnp.float32), (0, V_pad - V))
+        else:
+            w_pad = w_mm
+            b_pad = jnp.asarray(b_in, dtype=jnp.float32)
+        w_blocks = w_pad.reshape((n_vb, bv, D))
+        b_blocks = b_pad.reshape((n_vb, bv))
+        v_blocks = jnp.arange(n_vb, dtype=jnp.int32)
+
+        def _fwd_chunk(carry_loss, inputs):
+            x_c, t_c = inputs
+            valid = (t_c != ig) & (t_c >= 0) & (t_c < V)  # (B, tc)
+            safe_t = jnp.where(valid, t_c, jnp.int32(-1))
+            init_m = jnp.full(lse_shape, -jnp.inf, dtype=jnp.float32)
+            init_l = jnp.zeros(lse_shape, dtype=jnp.float32)
+            init_tl = jnp.zeros(lse_shape, dtype=jnp.float32)
+
+            def _vbody(carry, vblk):
+                m, l, tl = carry
+                vb_idx, w_b, b_b = vblk
+                v_start = vb_idx * bv
+                v_ids = v_start + jnp.arange(bv, dtype=jnp.int32)
+                valid_v = v_ids < V
+                if multi_exit:
+                    logits = jnp.einsum(
+                        "betd,vd->betv", x_c, w_b, preferred_element_type=jnp.float32
+                    )
+                else:
+                    logits = jnp.einsum(
+                        "btd,vd->btv", x_c, w_b, preferred_element_type=jnp.float32
+                    )
+                logits = logits + b_b
+                logits = jnp.where(
+                    valid_v.reshape((1,) * (logits.ndim - 1) + (bv,)),
+                    logits,
+                    jnp.float32(-jnp.inf),
+                )
+                in_block = valid & (t_c >= v_start) & (t_c < v_start + bv)  # (B, tc)
+                local_idx = jnp.clip(t_c - v_start, 0, bv - 1)  # (B, tc)
+                if multi_exit:
+                    local_idx_b = jnp.broadcast_to(
+                        local_idx[:, None, :, None], (B, E, tc, 1)
+                    )
+                    in_block_b = jnp.broadcast_to(in_block[:, None, :], lse_shape)
+                else:
+                    local_idx_b = local_idx[..., None]
+                    in_block_b = in_block
+                target_val = jnp.take_along_axis(
+                    logits, local_idx_b, axis=-1
+                ).squeeze(-1)
+                block_max = jnp.max(logits, axis=-1)
+                new_m = jnp.maximum(m, block_max)
+                safe_new_m = jnp.where(jnp.isfinite(new_m), new_m, jnp.float32(0.0))
+                corr = jnp.where(
+                    jnp.isfinite(m), jnp.exp(m - safe_new_m), jnp.float32(0.0)
+                )
+                exp_b = jnp.exp(logits - safe_new_m[..., None])
+                new_l = l * corr + jnp.sum(exp_b, axis=-1)
+                new_tl = jnp.where(in_block_b, target_val, tl)
+                return (new_m, new_l, new_tl), None
+
+            (m, l, tl), _ = jax.lax.scan(
+                _vbody,
+                (init_m, init_l, init_tl),
+                (v_blocks, w_blocks, b_blocks),
+            )
+            lse = m + jnp.log(jnp.maximum(l, jnp.float32(1e-38)))
+            mask = valid.astype(jnp.float32)  # (B, tc)
+            if multi_exit:
+                mask_e = mask[:, None, :]
+                ce = (lse - tl) * mask_e
+                if z_w != 0.0:
+                    ce = ce + jnp.float32(z_w) * (lse**2) * mask_e
+                delta = jnp.sum(ce, axis=2)  # (B, E)
+            else:
+                ce = (lse - tl) * mask
+                if z_w != 0.0:
+                    ce = ce + jnp.float32(z_w) * (lse**2) * mask
+                delta = jnp.sum(ce, axis=1)  # (B,)
+            return carry_loss + delta, lse
+
+        total_per_row, lse_chunks = jax.lax.scan(
+            _fwd_chunk,
+            jnp.zeros(row_shape, dtype=jnp.float32),
+            (x_mm, tc_in),
+        )
+        return total_per_row, lse_chunks, x_mm, w_pad, b_pad
+
+    @jax.custom_vjp
+    def _scan_op(
+        xc: jax.Array, wf: jax.Array, b: jax.Array, tc_in: jax.Array
+    ) -> jax.Array:
+        total, _lse, _xm, _wp, _bp = _compute_forward(xc, wf, b, tc_in)
+        return total
+
+    def _scan_fwd(xc, wf, b, tc_in):
+        total, lse_chunks, x_mm, w_pad, b_pad = _compute_forward(xc, wf, b, tc_in)
+        return total, (x_mm, w_pad, b_pad, tc_in, lse_chunks)
+
+    def _scan_bwd(res, g_per_b):
+        x_mm, w_pad, b_pad, tc_in, lse_chunks = res
+        g_f32 = jnp.asarray(g_per_b, dtype=jnp.float32)
+        w_blocks = w_pad.reshape((n_vb, bv, D))
+        b_blocks = b_pad.reshape((n_vb, bv))
+        if multi_exit:
+            R = B * E
+            x_flat = x_mm.reshape((C, R, tc, D))
+            lse_flat = lse_chunks.reshape((C, R, tc))
+        else:
+            R = B
+            x_flat = x_mm.reshape((C, B, tc, D))
+            lse_flat = lse_chunks.reshape((C, B, tc))
+
+        def _outer_body(dx_acc, vblk):
+            vb_idx, w_b, b_b = vblk
+            v_start = vb_idx * bv
+            v_ids = v_start + jnp.arange(bv, dtype=jnp.int32)
+            valid_v = v_ids < V
+
+            def _bwd_chunk(carry_b, inputs):
+                dw_acc, db_acc = carry_b
+                x_c, lse_c, t_c = inputs  # (R, tc, D), (R, tc), (B, tc)
+                valid = (t_c != ig) & (t_c >= 0) & (t_c < V)
+                safe_t = jnp.where(valid, t_c, jnp.int32(-1))
+                if multi_exit:
+                    scale = (
+                        g_f32[:, :, None] * valid.astype(jnp.float32)[:, None, :]
+                    ).reshape((R, tc))
+                    safe_t_flat = jnp.broadcast_to(
+                        safe_t[:, None, :], (B, E, tc)
+                    ).reshape((R, tc))
+                else:
+                    scale = (g_f32[:, None] * valid.astype(jnp.float32)).reshape(
+                        (R, tc)
+                    )
+                    safe_t_flat = safe_t
+                p_coeff = scale * (jnp.float32(1.0) + jnp.float32(2.0 * z_w) * lse_c)
+                logits = (
+                    jnp.einsum(
+                        "rtd,vd->rtv",
+                        x_c,
+                        w_b,
+                        preferred_element_type=jnp.float32,
+                    )
+                    + b_b
+                )
+                logits = jnp.where(
+                    valid_v.reshape((1, 1, bv)), logits, jnp.float32(-jnp.inf)
+                )
+                probs = jnp.exp(logits - lse_c[:, :, None])
+                dz = probs * p_coeff[:, :, None]
+                target_mask = v_ids[None, None, :] == safe_t_flat[:, :, None]
+                dz = dz - scale[:, :, None] * target_mask.astype(jnp.float32)
+                dz_mm = dz.astype(mm_dtype)
+                dx_c = jnp.einsum(
+                    "rtv,vd->rtd",
+                    dz_mm,
+                    w_b,
+                    preferred_element_type=jnp.float32,
+                )
+                dw_c = jnp.einsum(
+                    "rtv,rtd->vd",
+                    dz_mm,
+                    x_c,
+                    preferred_element_type=jnp.float32,
+                )
+                db_c = jnp.sum(dz, axis=(0, 1))
+                return (dw_acc + dw_c, db_acc + db_c), dx_c
+
+            (dw_b, db_b), dx_flat = jax.lax.scan(
+                _bwd_chunk,
+                (
+                    jnp.zeros((bv, D), dtype=jnp.float32),
+                    jnp.zeros((bv,), dtype=jnp.float32),
+                ),
+                (x_flat, lse_flat, tc_in),
+            )
+            return dx_acc + dx_flat.reshape(x_mm.shape), (dw_b, db_b)
+
+        init_dx = jnp.zeros(x_mm.shape, dtype=jnp.float32)
+        dx_total, (dw_blocks, db_blocks) = jax.lax.scan(
+            _outer_body,
+            init_dx,
+            (jnp.arange(n_vb, dtype=jnp.int32), w_blocks, b_blocks),
+        )
+        dx_out = dx_total.astype(x_mm.dtype)
+        dw_out = dw_blocks.reshape((V_pad, D))[:V].astype(w_f32.dtype)
+        if has_bias:
+            db_out = db_blocks.reshape((V_pad,))[:V].astype(b_pad.dtype)
+        else:
+            db_out = jnp.zeros_like(b_pad[:V])
+        return dx_out, dw_out, db_out, None
+
+    _scan_op.defvjp(_scan_fwd, _scan_bwd)
+    return _scan_op(x_chunks, w_f32, b_eff, t_chunks)
+
+
+def _make_ce_scan(
+    x_chunks: jax.Array,
+    w_f32: jax.Array,
+    b_f32: Optional[jax.Array],
+    t_chunks: jax.Array,
+    *,
+    use_vblock: bool,
+    v_block_size: Optional[int],
+    ignore_index: int,
+    z_loss_weight: float,
+    compute_dtype: jnp.dtype,
+    multi_exit: bool,
+) -> jax.Array:
+    if use_vblock:
+        return _scan_chunked_ce_loss_per_b_vblock(
+            x_chunks,
+            w_f32,
+            b_f32,
+            t_chunks,
+            ignore_index=ignore_index,
+            z_loss_weight=z_loss_weight,
+            compute_dtype=compute_dtype,
+            multi_exit=multi_exit,
+            v_block_size=v_block_size,
+        )
+    return _scan_chunked_ce_loss_per_b(
+        x_chunks,
+        w_f32,
+        b_f32,
+        t_chunks,
+        ignore_index=ignore_index,
+        z_loss_weight=z_loss_weight,
+        compute_dtype=compute_dtype,
+        multi_exit=multi_exit,
+    )
+
+
 def chunked_linear_cross_entropy_jax(
     h_emb: jax.Array,
     tok_emb_weight: jax.Array,
@@ -840,6 +1250,10 @@ def chunked_linear_cross_entropy_jax(
     z_loss_weight: float = 0.0,
     compute_dtype: jnp.dtype = jnp.bfloat16,
     t_chunk: Optional[int] = None,
+    ce_backend: str = "auto",
+    v_block_size: Optional[int] = None,
+    block_v: Optional[int] = None,
+    batch_local: Optional[int] = None,
 ) -> jax.Array:
     """Exact chunked linear projection + cross-entropy (with optional z-loss).
 
@@ -871,7 +1285,16 @@ def chunked_linear_cross_entropy_jax(
     if B == 0 or T == 0:
         return jnp.zeros((), dtype=jnp.float32)
 
-    t_c_eff = _resolve_t_chunk(T, B, chunk_size, t_chunk)
+    vocab_size = tok_emb_weight.shape[0]
+    t_c_eff = _resolve_t_chunk(
+        T,
+        B,
+        chunk_size,
+        t_chunk,
+        n_exits=1,
+        vocab_size=vocab_size,
+        batch_local=batch_local,
+    )
     n_chunks = (T + t_c_eff - 1) // t_c_eff
     t_padded = n_chunks * t_c_eff
     if t_padded > T:
@@ -879,17 +1302,18 @@ def chunked_linear_cross_entropy_jax(
         t = jnp.pad(t, ((0, 0), (0, t_padded - T)), constant_values=ignore_index)
 
     mm_dtype = compute_dtype
-    vocab_size = tok_emb_weight.shape[0]
     b_f32 = vocab_bias.astype(jnp.float32) if vocab_bias is not None else None
 
     x_chunks = jnp.swapaxes(x.astype(mm_dtype).reshape(B, n_chunks, t_c_eff, D), 0, 1)
     t_chunks = jnp.swapaxes(t.reshape(B, n_chunks, t_c_eff), 0, 1)
 
-    total_loss_per_b = _scan_chunked_ce_loss_per_b(
+    total_loss_per_b = _make_ce_scan(
         x_chunks,
         tok_emb_weight,
         b_f32,
         t_chunks,
+        use_vblock=_should_use_vblock_ce(ce_backend, vocab_size),
+        v_block_size=v_block_size if v_block_size is not None else block_v,
         ignore_index=ignore_index,
         z_loss_weight=z_w,
         compute_dtype=mm_dtype,
@@ -920,6 +1344,8 @@ def chunked_quad_rbf_cross_entropy_jax(
     pallas_interpret: bool = False,
     block_t: Optional[int] = None,
     block_v: Optional[int] = None,
+    v_block_size: Optional[int] = None,
+    batch_local: Optional[int] = None,
 ) -> jax.Array:
     """Memory-safe chunked Concat-K (or Pallas vocab-outer) CE for the Quad-RBF head.
 
@@ -966,7 +1392,15 @@ def chunked_quad_rbf_cross_entropy_jax(
             interpret=pallas_interpret,
         )
 
-    t_c_eff = _resolve_t_chunk(T, B, chunk_size, t_chunk)
+    t_c_eff = _resolve_t_chunk(
+        T,
+        B,
+        chunk_size,
+        t_chunk,
+        n_exits=1,
+        vocab_size=vocab_size,
+        batch_local=batch_local,
+    )
     n_chunks = (T + t_c_eff - 1) // t_c_eff
     t_padded = n_chunks * t_c_eff
     if t_padded > T:
@@ -992,11 +1426,13 @@ def chunked_quad_rbf_cross_entropy_jax(
     x_cat_chunks = jnp.swapaxes(x_cat_mm.reshape(B, n_chunks, t_c_eff, D2), 0, 1)
     t_chunks = jnp.swapaxes(t.reshape(B, n_chunks, t_c_eff), 0, 1)
 
-    total_loss_per_b = _scan_chunked_ce_loss_per_b(
+    total_loss_per_b = _make_ce_scan(
         x_cat_chunks,
         w_cat_f32,
         b_f32,
         t_chunks,
+        use_vblock=_should_use_vblock_ce(ce_backend, vocab_size),
+        v_block_size=v_block_size if v_block_size is not None else block_v,
         ignore_index=ignore_index,
         z_loss_weight=z_w,
         compute_dtype=mm_dtype,
@@ -1027,6 +1463,8 @@ def stacked_quad_rbf_cross_entropy_jax(
     pallas_interpret: bool = False,
     block_t: Optional[int] = None,
     block_v: Optional[int] = None,
+    v_block_size: Optional[int] = None,
+    batch_local: Optional[int] = None,
 ) -> jax.Array:
     """Multi-exit Stacked Concat-K (or Pallas vocab-outer) Quad-RBF CE.
 
@@ -1114,7 +1552,15 @@ def stacked_quad_rbf_cross_entropy_jax(
 
     w_cat_f32 = jnp.concatenate([w.astype(jnp.float32), w_h2_eff.astype(jnp.float32)], axis=-1)
 
-    t_c_eff = _resolve_t_chunk(T, B, chunk_size, t_chunk)
+    t_c_eff = _resolve_t_chunk(
+        T,
+        B,
+        chunk_size,
+        t_chunk,
+        n_exits=E,
+        vocab_size=vocab_size,
+        batch_local=batch_local,
+    )
     n_chunks = (T + t_c_eff - 1) // t_c_eff
     t_padded = n_chunks * t_c_eff
     t = targets
@@ -1128,11 +1574,13 @@ def stacked_quad_rbf_cross_entropy_jax(
     )
     t_chunks = jnp.swapaxes(t.reshape(B, n_chunks, t_c_eff), 0, 1)
 
-    total_loss_per_be = _scan_chunked_ce_loss_per_b(
+    total_loss_per_be = _make_ce_scan(
         x_chunks,
         w_cat_f32,
         b_f32,
         t_chunks,
+        use_vblock=_should_use_vblock_ce(ce_backend, vocab_size),
+        v_block_size=v_block_size if v_block_size is not None else block_v,
         ignore_index=ignore_index,
         z_loss_weight=z_w,
         compute_dtype=mm_dtype,
@@ -1156,6 +1604,10 @@ def stacked_linear_cross_entropy_jax(
     z_loss_weight: float = 0.0,
     compute_dtype: jnp.dtype = jnp.bfloat16,
     t_chunk: Optional[int] = None,
+    ce_backend: str = "auto",
+    v_block_size: Optional[int] = None,
+    block_v: Optional[int] = None,
+    batch_local: Optional[int] = None,
 ) -> jax.Array:
     """Multi-exit stacked chunked linear CE with hoisted ``bf16`` weight cast & FP32 ``dW`` accum.
 
@@ -1171,7 +1623,15 @@ def stacked_linear_cross_entropy_jax(
     vocab_size = tok_emb_weight.shape[0]
     b_f32 = vocab_bias.astype(jnp.float32) if vocab_bias is not None else None
 
-    t_c_eff = _resolve_t_chunk(T, B, chunk_size, t_chunk)
+    t_c_eff = _resolve_t_chunk(
+        T,
+        B,
+        chunk_size,
+        t_chunk,
+        n_exits=E,
+        vocab_size=vocab_size,
+        batch_local=batch_local,
+    )
     n_chunks = (T + t_c_eff - 1) // t_c_eff
     t_padded = n_chunks * t_c_eff
     t = targets
@@ -1183,11 +1643,13 @@ def stacked_linear_cross_entropy_jax(
     x_chunks = jnp.transpose(h_mm.reshape(B, E, n_chunks, t_c_eff, D), (2, 0, 1, 3, 4))
     t_chunks = jnp.swapaxes(t.reshape(B, n_chunks, t_c_eff), 0, 1)
 
-    total_loss_per_be = _scan_chunked_ce_loss_per_b(
+    total_loss_per_be = _make_ce_scan(
         x_chunks,
         tok_emb_weight,
         b_f32,
         t_chunks,
+        use_vblock=_should_use_vblock_ce(ce_backend, vocab_size),
+        v_block_size=v_block_size if v_block_size is not None else block_v,
         ignore_index=ignore_index,
         z_loss_weight=z_w,
         compute_dtype=mm_dtype,
@@ -1613,6 +2075,11 @@ def compute_multi_exit_loss(
     ce_backend: str = "auto",
     splash_pad_head_dim: bool = True,
     pallas_interpret: bool = False,
+    attn_backend: str = "auto",
+    attn_block_q: Optional[int] = None,
+    attn_block_kv: Optional[int] = None,
+    batch_local: Optional[int] = None,
+    ce_v_block_size: Optional[int] = None,
     kd_topk_idx: Optional[jax.Array] = None,
     kd_topk_logits: Optional[jax.Array] = None,
     kd_kl_mask: Optional[jax.Array] = None,
@@ -1734,6 +2201,8 @@ def compute_multi_exit_loss(
                     t_chunk=t_chunk,
                     ce_backend=ce_backend,
                     pallas_interpret=pallas_interpret,
+                    v_block_size=ce_v_block_size,
+                    batch_local=batch_local,
                 )
             else:
                 loss0 = chunked_linear_cross_entropy_jax(
@@ -1746,6 +2215,9 @@ def compute_multi_exit_loss(
                     z_loss_weight=z_w,
                     compute_dtype=compute_dtype,
                     t_chunk=t_chunk,
+                    ce_backend=ce_backend,
+                    v_block_size=ce_v_block_size,
+                    batch_local=batch_local,
                 )
             exit_losses = jnp.stack([loss0])
             weights = jnp.array(kept_weights, dtype=jnp.float32)
@@ -1771,6 +2243,8 @@ def compute_multi_exit_loss(
                 t_chunk=t_chunk,
                 ce_backend=ce_backend,
                 pallas_interpret=pallas_interpret,
+                v_block_size=ce_v_block_size,
+                batch_local=batch_local,
             )
         else:
             exit_losses = stacked_linear_cross_entropy_jax(
@@ -1783,6 +2257,9 @@ def compute_multi_exit_loss(
                 z_loss_weight=z_w,
                 compute_dtype=compute_dtype,
                 t_chunk=t_chunk,
+                ce_backend=ce_backend,
+                v_block_size=ce_v_block_size,
+                batch_local=batch_local,
             )
         weights = jnp.array(kept_weights, dtype=jnp.float32)
         total_loss = jnp.sum(weights * exit_losses)
@@ -1800,6 +2277,9 @@ def compute_multi_exit_loss(
         remat_policy=remat_policy,
         use_splash_attn=use_splash_attn,
         splash_pad_head_dim=splash_pad_head_dim,
+        attn_backend=attn_backend,
+        attn_block_q=attn_block_q,
+        attn_block_kv=attn_block_kv,
     )
 
     # Dynamic traced aux_exit under deep_supervision="stochastic":
@@ -1870,6 +2350,8 @@ def compute_multi_exit_loss(
                     t_chunk=t_chunk,
                     ce_backend=ce_backend,
                     pallas_interpret=pallas_interpret,
+                    v_block_size=ce_v_block_size,
+                    batch_local=batch_local,
                 )
             return chunked_linear_cross_entropy_jax(
                 h_e,
@@ -1881,6 +2363,9 @@ def compute_multi_exit_loss(
                 z_loss_weight=z_w,
                 compute_dtype=compute_dtype,
                 t_chunk=t_chunk,
+                ce_backend=ce_backend,
+                v_block_size=ce_v_block_size,
+                batch_local=batch_local,
             )
 
         final_loss = _single_exit_loss(exit_h_embs[1], exit_q_embs[1] if exit_q_embs is not None else None)

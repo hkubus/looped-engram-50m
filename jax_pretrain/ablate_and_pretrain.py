@@ -347,6 +347,14 @@ def _clean_candidate_dir(cand_dir: Path) -> None:
             pass
 
 
+def _resolve_session_start_monotonic(override: Optional[float] = None) -> float:
+    if override is not None:
+        return float(override)
+    if _SESSION_START_MONOTONIC is not None:
+        return float(_SESSION_START_MONOTONIC)
+    return float(time.monotonic())
+
+
 def build_ablation_train_args(
     args: argparse.Namespace,
     *,
@@ -357,6 +365,7 @@ def build_ablation_train_args(
     max_wall_mins: float,
     plan_extra_args: Optional[list[str]] = None,
     explicit_dests: Optional[set[str]] = None,
+    session_start_monotonic: Optional[float] = None,
 ) -> list[str]:
     """Construct ``train_tpu.main`` argv for a Phase A ablation candidate.
 
@@ -378,11 +387,21 @@ def build_ablation_train_args(
         ("ablation_warmup_frac", ["--warmup-frac", str(args.ablation_warmup_frac)]),
         (None, ["--decay-frac", "0.0"]),
         ("log_every", ["--log-every", str(args.log_every)]),
-        (("ablation_steps", "ablation_tokens"), ["--eval-every", str(ablation_steps)]),
+        (
+            ("ablation_steps", "ablation_tokens"),
+            ["--eval-every", str(max(1, min(250, int(ablation_steps))))],
+        ),
         ("eval_batches", ["--eval-batches", str(args.eval_batches)]),
         ("ablation_ckpt_every", ["--ckpt-every", str(getattr(args, "ablation_ckpt_every", 250))]),
         (None, ["--keep-last", "1"]),
         ("max_wall_minutes", ["--max-wall-mins", f"{max_wall_mins:.2f}"]),
+        (
+            None,
+            [
+                "--session-start-monotonic",
+                f"{_resolve_session_start_monotonic(session_start_monotonic):.6f}",
+            ],
+        ),
         (None, ["--allow-tokenizer-build"]),
         ("export_pt", ["--export-pt" if args.export_pt else "--no-export-pt"]),
     ]
@@ -417,6 +436,7 @@ def build_stage1_train_args(
     max_wall_mins: float,
     plan_extra_args: Optional[list[str]] = None,
     explicit_dests: Optional[set[str]] = None,
+    session_start_monotonic: Optional[float] = None,
 ) -> list[str]:
     """Construct ``train_tpu.main`` argv for Phase C Stage 1 continuation.
 
@@ -442,6 +462,13 @@ def build_stage1_train_args(
         (None, ["--keep-last", "1"]),
         (None, ["--resume", resume_target]),
         ("max_wall_minutes", ["--max-wall-mins", f"{max_wall_mins:.2f}"]),
+        (
+            None,
+            [
+                "--session-start-monotonic",
+                f"{_resolve_session_start_monotonic(session_start_monotonic):.6f}",
+            ],
+        ),
         (None, ["--allow-tokenizer-build"]),
         ("export_pt", ["--export-pt" if args.export_pt else "--no-export-pt"]),
     ]
@@ -675,6 +702,34 @@ def _stage_winning_checkpoint(winner_ckpt_path: Path, stage1_dir: Path) -> Path:
     return target
 
 
+def _stage_xla_cache(
+    candidate_dirs: list[Path], stage1_dir: Path
+) -> Optional[Path]:
+    """Copy/hard-link the Phase-A ``xla_cache.tar`` into ``stage1_dir`` (D3).
+
+    The first existing ``xla_cache.tar`` (winner candidate first) wins so the
+    first Stage 1 lease restores the compiled executables instead of recompiling.
+    """
+    for cand_dir in candidate_dirs:
+        src = Path(cand_dir) / "xla_cache.tar"
+        if not src.is_file():
+            continue
+        stage1_dir.mkdir(parents=True, exist_ok=True)
+        target = stage1_dir / "xla_cache.tar"
+        tmp = target.with_name(f"{target.name}.{os.getpid()}.tmp")
+        try:
+            try:
+                os.link(src, tmp)
+            except OSError:
+                shutil.copy2(src, tmp)
+            os.replace(tmp, target)
+        except Exception:
+            tmp.unlink(missing_ok=True)
+            raise
+        return target
+    return None
+
+
 # ---------------------------------------------------------------------------
 # CLI & main orchestrator
 # ---------------------------------------------------------------------------
@@ -736,7 +791,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument(
         "--min-stage1-minutes",
         type=float,
-        default=5.0,
+        default=30.0,
         help="Skip launching Phase C if fewer than this many minutes remain",
     )
     p.add_argument(
@@ -866,9 +921,42 @@ def run_ablate_and_pretrain(
             max_wall_mins=rem_mins,
             plan_extra_args=plan_stage1_extra,
             explicit_dests=explicit_dests,
+            session_start_monotonic=session_start,
         )
         print(
             f"[ablate] Phase C resume: arch={chosen_arch} remaining={rem_mins:.1f}m",
+            flush=True,
+        )
+        return int(train_fn(s1_argv))
+
+    # --- Single-candidate direct pretrain mode (D1): no wasted ablation ---
+    plan_mode = plan_mod.resolve_mode(plan, "ablate-and-pretrain")
+    if plan_mode == "pretrain":
+        variant = plan_mod.resolve_stage1_variant(
+            plan,
+            candidate_variants[0] if candidate_variants else CANDIDATE_VARIANTS[0],
+        )
+        rem_mins = remaining_wall_minutes(session_start, args.max_wall_minutes)
+        if args.max_wall_minutes > 0 and rem_mins <= 0:
+            print(
+                "[ablate] mode=pretrain: no wall-clock budget remaining; exiting cleanly.",
+                flush=True,
+            )
+            return 0
+        s1_argv = build_stage1_train_args(
+            args,
+            variant=variant,
+            out_dir=stage1_dir,
+            resume_target="auto",
+            backup_url=args.stage1_backup_url,
+            max_wall_mins=rem_mins if args.max_wall_minutes > 0 else 0.0,
+            plan_extra_args=plan_stage1_extra,
+            explicit_dests=explicit_dests,
+            session_start_monotonic=session_start,
+        )
+        print(
+            f"[ablate] mode=pretrain: skipping Phase A ablation; direct Stage 1 "
+            f"pretrain arch={variant} remaining={rem_mins:.1f}m",
             flush=True,
         )
         return int(train_fn(s1_argv))
@@ -944,6 +1032,7 @@ def run_ablate_and_pretrain(
             max_wall_mins=phase_budget,
             plan_extra_args=plan_ablation_extra,
             explicit_dests=explicit_dests,
+            session_start_monotonic=session_start,
         )
         if not _has_resume_flag(cand_argv):
             _clean_candidate_dir(cand_dir)
@@ -1031,6 +1120,15 @@ def run_ablate_and_pretrain(
         )
     staged_ckpt = _stage_winning_checkpoint(Path(winner_ckpt_str), stage1_dir)
     print(f"[ablate] staged winning checkpoint -> {staged_ckpt}", flush=True)
+    cache_search_dirs = [ablation_dir / chosen_arch] + [
+        ablation_dir / v for v in candidate_variants if v != chosen_arch
+    ]
+    staged_cache = _stage_xla_cache(cache_search_dirs, stage1_dir)
+    if staged_cache is not None:
+        print(
+            f"[ablate] staged Phase-A xla_cache.tar -> {staged_cache}",
+            flush=True,
+        )
 
     stage1_ckpt_uploaded = True
     if args.stage1_backup_url:
@@ -1134,6 +1232,7 @@ def run_ablate_and_pretrain(
         max_wall_mins=rem_mins,
         plan_extra_args=plan_stage1_extra,
         explicit_dests=explicit_dests,
+        session_start_monotonic=session_start,
     )
     print(
         f"[ablate] Phase C start: arch={chosen_arch} resuming={staged_ckpt} "

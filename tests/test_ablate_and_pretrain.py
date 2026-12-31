@@ -183,7 +183,8 @@ class TestArgBuilders:
         )
         assert v2b[v2b.index("--decay-frac") + 1] == "0.0"
         assert v2b[v2b.index("--lr-schedule") + 1] == "wsd"
-        assert v2b[v2b.index("--eval-every") + 1] == "1526"
+        # D1: eval-every capped at min(250, ablation_steps)
+        assert v2b[v2b.index("--eval-every") + 1] == "250"
         assert v2b[v2b.index("--seed") + 1] == v2c[v2c.index("--seed") + 1] == "123"
         assert v2b[v2b.index("--data-path") + 1] == v2c[v2c.index("--data-path") + 1]
         assert v2b[v2b.index("--backup-url") + 1].endswith("/looped_engram_100m_v2b")

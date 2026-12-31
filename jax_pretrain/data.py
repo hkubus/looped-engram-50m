@@ -318,17 +318,28 @@ def _parse_manifest(
         raise ValueError(f"Manifest root must be a JSON object or list, got {type(data).__name__}")
 
     seen: set[str] = set()
+    train_specs: set[str] = set()
+    overlap_specs: set[str] = set()
     by_source: dict[str, list[str]] = {}
     explicit_weights: dict[str, float] = {}
     tokens_by_source: dict[str, int] = {}
     source_order: list[str] = []
 
     def add_train(spec: str, source_name: str) -> bool:
+        if spec in val_paths:
+            warnings.warn(
+                f"manifest lists validation shard {spec!r} inside train sources; "
+                "excluding it from training so val_paths stays disjoint from train",
+                RuntimeWarning,
+                stacklevel=3,
+            )
+            return False
         if spec in seen:
             return False
         if not _check_local_spec(spec):
             return False
         seen.add(spec)
+        train_specs.add(spec)
         if source_name not in by_source:
             by_source[source_name] = []
             source_order.append(source_name)
@@ -336,6 +347,17 @@ def _parse_manifest(
         return True
 
     def add_val(spec: str) -> bool:
+        if spec in train_specs:
+            warnings.warn(
+                f"manifest lists validation shard {spec!r} inside train sources; "
+                "removing it from training sources to prevent train/val leakage",
+                RuntimeWarning,
+                stacklevel=3,
+            )
+            overlap_specs.add(spec)
+            if spec not in val_paths:
+                val_paths.append(spec)
+            return True
         if spec in seen:
             return False
         if not _check_local_spec(spec):
@@ -404,6 +426,15 @@ def _parse_manifest(
             "or a top-level list"
         )
 
+    if overlap_specs:
+        for name in list(source_order):
+            kept = [p for p in by_source.get(name, []) if p not in overlap_specs]
+            if kept:
+                by_source[name] = kept
+            else:
+                by_source.pop(name, None)
+                source_order.remove(name)
+
     for name in source_order:
         paths = by_source.get(name)
         if not paths:
@@ -415,6 +446,42 @@ def _parse_manifest(
         else:
             w = float(len(paths))
         sources.append(ShardSource(name=name, weight=w, paths=paths))
+
+
+def _validate_val_paths_disjoint(
+    sources: list[ShardSource],
+    val_paths: list[str],
+    *,
+    context: str = "manifest",
+) -> list[str]:
+    """Filter ``val_paths`` so it is disjoint from all training source paths.
+
+    Emits a ``RuntimeWarning`` when an overlap is found (e.g. a manifest lists
+    the same shard under both train and val); prevents silent val-token training.
+    """
+    train_set = {p for src in sources for p in src.paths}
+    overlap = [p for p in val_paths if p in train_set]
+    if overlap:
+        warnings.warn(
+            f"{context} validation shards overlap training sources "
+            f"({len(overlap)} shard(s), e.g. {overlap[0]!r}); removing them from "
+            "training sources to keep val_paths disjoint from train",
+            RuntimeWarning,
+            stacklevel=3,
+        )
+        overlap_set = set(overlap)
+        kept_sources: list[ShardSource] = []
+        for src in sources:
+            src.paths = [p for p in src.paths if p not in overlap_set]
+            if src.paths:
+                kept_sources.append(src)
+        sources[:] = kept_sources
+        if not sources:
+            raise FileNotFoundError(
+                f"No training shards remain after removing validation-overlapping "
+                f"shards from {context}"
+            )
+    return val_paths
 
 
 def discover_shards(
@@ -502,6 +569,7 @@ def discover_shards(
     for src in sources:
         src.weight = src.weight / total_w
 
+    _validate_val_paths_disjoint(sources, val_paths)
     return sources, val_paths
 
 
@@ -1144,6 +1212,9 @@ class StreamingShardStream:
         self.vocab_size: Optional[int] = int(vocab_size) if vocab_size is not None else None
 
         self.sources, self.val_paths = discover_shards(data_path, source_weights)
+        self.val_paths = _validate_val_paths_disjoint(
+            self.sources, list(self.val_paths), context="startup"
+        )
         self._rng = random.Random(self.seed)
 
         if cache_dir is None:

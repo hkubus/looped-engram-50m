@@ -1,6 +1,6 @@
 {
   "version": 1,
-  "mode": "ablate-and-pretrain",
+  "mode": "pretrain",
   "candidate_variants": ["looped_engram_100m_v4"],
   "stage1_variant": "looped_engram_100m_v4",
   "tie_break_preferred": "looped_engram_100m_v4",
@@ -11,12 +11,16 @@
   "stage1_max_tokens": 20000000000,
   "max_wall_minutes": 515.0,
   "extra_args": {
-    "grad-accum": 8,
+    "batch-size": 32,
+    "grad-accum": 2,
+    "ce-t-chunk": 32,
     "engram-lazy-lion": true,
     "shard-engram": false,
     "ce-backend": "concat_k",
     "use-splash-attn": false,
-    "export-pt": true
+    "export-pt": true,
+    "export-pt-on-final-only": true,
+    "eot-token-id": "248044,248046"
   },
   "phase_overrides": {
     "ablation": {

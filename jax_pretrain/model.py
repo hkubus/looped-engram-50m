@@ -632,6 +632,154 @@ def _splash_causal_gqa_attention(
     return out.astype(q.dtype)
 
 
+def _resolve_tiled_attn_blocks(
+    T: int,
+    block_q: Optional[int] = None,
+    block_kv: Optional[int] = None,
+) -> tuple[int, int]:
+    T_eff = max(1, int(T))
+    bq = int(block_q) if (block_q is not None and int(block_q) > 0) else 256
+    bkv = int(block_kv) if (block_kv is not None and int(block_kv) > 0) else 512
+    bq = max(1, min(bq, T_eff))
+    bkv = max(1, min(bkv, T_eff))
+    return bq, bkv
+
+
+def tiled_causal_gqa_attention(
+    q: jax.Array,
+    k: jax.Array,
+    v: jax.Array,
+    *,
+    block_q: Optional[int] = None,
+    block_kv: Optional[int] = None,
+    scale: Optional[float] = None,
+) -> jax.Array:
+    """Pure-XLA tiled causal GQA FlashAttention (no ``[B, H, T, T]`` materialization).
+
+    Args:
+        q: ``(B, T, H, D)`` queries.
+        k: ``(B, T, H_kv, D)`` keys (``H % H_kv == 0``).
+        v: ``(B, T, H_kv, D)`` values.
+        block_q: query tile size (default 256).
+        block_kv: key/value tile size (default 512).
+        scale: optional logit scale (default ``D ** -0.5``, matching SDPA).
+
+    Streams ``(B, H, block_q, block_kv)`` score tiles through a static KV-block
+    ``lax.scan`` with fp32 online-softmax state ``(m, l)``; future KV tiles are
+    skipped with ``lax.cond`` so causal work stays triangular. GQA query groups
+    share K/V heads without repeating KV tensors in HBM. Supports arbitrary
+    ``T`` (tail padded and masked), QK-norm/logit-scale and attn-gate compose
+    upstream in :func:`_gqa_attention_p`.
+    """
+    B, T, H, D = q.shape
+    H_kv = int(k.shape[2])
+    if H_kv <= 0 or H % H_kv != 0:
+        raise ValueError(f"n_heads={H} must be divisible by n_kv_heads={H_kv}")
+    if T == 0:
+        return jnp.zeros_like(q)
+    if scale is None:
+        scale = float(D) ** -0.5
+    scale_f = jnp.float32(scale)
+    bq, bkv = _resolve_tiled_attn_blocks(T, block_q, block_kv)
+    n_q = (T + bq - 1) // bq
+    n_kv = (T + bkv - 1) // bkv
+    Tq = n_q * bq
+    Tk = n_kv * bkv
+    G = H // H_kv
+
+    q_t = q.reshape(B, T, H_kv, G, D).transpose(0, 2, 3, 1, 4)  # (B, Hkv, G, T, D)
+    k_t = jnp.swapaxes(k, 1, 2)  # (B, Hkv, T, D)
+    v_t = jnp.swapaxes(v, 1, 2)
+    if Tq > T:
+        q_t = jnp.pad(q_t, ((0, 0), (0, 0), (0, 0), (0, Tq - T), (0, 0)))
+    if Tk > T:
+        k_t = jnp.pad(k_t, ((0, 0), (0, 0), (0, Tk - T), (0, 0)))
+        v_t = jnp.pad(v_t, ((0, 0), (0, 0), (0, Tk - T), (0, 0)))
+
+    # Blocks laid out along a leading scan axis.
+    q_blocks = q_t.reshape(B, H_kv, G, n_q, bq, D).transpose(3, 0, 1, 2, 4, 5)
+    k_blocks = k_t.reshape(B, H_kv, n_kv, bkv, D).transpose(2, 0, 1, 3, 4)
+    v_blocks = v_t.reshape(B, H_kv, n_kv, bkv, D).transpose(2, 0, 1, 3, 4)
+    q_positions = jnp.arange(Tq, dtype=jnp.int32).reshape(n_q, bq)
+    k_positions = jnp.arange(Tk, dtype=jnp.int32).reshape(n_kv, bkv)
+
+    def _q_block(carry, inputs):
+        q_blk, q_idx, qb = inputs  # (B,Hkv,G,bq,D), (bq,), scalar
+        acc0 = jnp.zeros((B, H_kv, G, bq, D), dtype=jnp.float32)
+        m0 = jnp.full((B, H_kv, G, bq), -jnp.inf, dtype=jnp.float32)
+        l0 = jnp.zeros((B, H_kv, G, bq), dtype=jnp.float32)
+
+        def _kv_step(kv_carry, kv_inputs):
+            j, k_blk, v_blk, k_idx = kv_inputs
+            # KV block j is needed when its first key index is <= the last
+            # query index in this Q block (correct for block_q != block_kv).
+            active = (j * bkv) <= (qb * bq + (bq - 1))
+
+            def _compute(c):
+                acc, m, l = c
+                logits = jnp.einsum(
+                    "bhgqd,bhkd->bhgqk",
+                    q_blk,
+                    k_blk,
+                    preferred_element_type=jnp.float32,
+                ) * scale_f
+                mask = (
+                    (k_idx[None, :] <= q_idx[:, None])
+                    & (k_idx[None, :] < T)
+                    & (q_idx[:, None] < T)
+                )
+                logits = jnp.where(
+                    mask.reshape((1, 1, 1, bq, bkv)),
+                    logits,
+                    jnp.float32(-jnp.inf),
+                )
+                block_max = jnp.max(logits, axis=-1)
+                new_m = jnp.maximum(m, block_max)
+                safe_m = jnp.where(
+                    jnp.isfinite(new_m), new_m, jnp.float32(0.0)
+                )
+                corr = jnp.where(
+                    jnp.isfinite(m), jnp.exp(m - safe_m), jnp.float32(0.0)
+                )
+                p = jnp.exp(logits - safe_m[..., None])
+                new_l = l * corr + jnp.sum(p, axis=-1)
+                new_acc = acc * corr[..., None] + jnp.einsum(
+                    "bhgqk,bhkd->bhgqd",
+                    p,
+                    v_blk,
+                    preferred_element_type=jnp.float32,
+                )
+                return new_acc, new_m, new_l
+
+            def _skip(c):
+                return c
+
+            new_carry = jax.lax.cond(active, _compute, _skip, kv_carry)
+            return new_carry, None
+
+        (acc, _m, l), _ = jax.lax.scan(
+            _kv_step,
+            (acc0, m0, l0),
+            (jnp.arange(n_kv, dtype=jnp.int32), k_blocks, v_blocks, k_positions),
+        )
+        safe_l = jnp.where(l > 0, l, jnp.float32(1.0))
+        out_blk = jnp.where((l > 0)[..., None], acc / safe_l[..., None], 0.0)
+        return carry, out_blk.astype(q.dtype)
+
+    _, out_blocks = jax.lax.scan(
+        _q_block,
+        jnp.int32(0),
+        (q_blocks, q_positions, jnp.arange(n_q, dtype=jnp.int32)),
+    )
+    out = out_blocks.transpose(1, 2, 3, 0, 4, 5).reshape(B, H_kv, G, Tq, D)
+    out = out.transpose(0, 3, 1, 2, 4).reshape(B, Tq, H, D)[:, :T, :, :]
+    return out
+
+
+# Defensive alias for callers importing the underscored helper name.
+_tiled_causal_gqa_attention = tiled_causal_gqa_attention
+
+
 # Test hook: force the SplashAttention dispatch path on non-TPU backends (CPU
 # interpret mode) so the kernel math can be parity-checked without TPU hardware.
 # Leave False in production; the TPU gate below is unchanged when this is False.
@@ -650,6 +798,9 @@ def _gqa_attention_p(
     return_v: bool = False,
     use_splash_attn: bool = False,
     splash_pad_head_dim: bool = True,
+    attn_backend: str = "auto",
+    attn_block_q: Optional[int] = None,
+    attn_block_kv: Optional[int] = None,
 ) -> Any:
     """GQAAttention forward (non-fused reference path) on relative-key params.
 
@@ -704,9 +855,26 @@ def _gqa_attention_p(
     # dispatch to Pallas TPU SplashAttention (GQA-native, zero-padding head_dim
     # to a multiple of 128 when needed). _SPLASH_INTERPRET_FORCE bypasses the
     # backend/shape gates for CPU interpret-mode parity tests only.
+    attn_mode = str(attn_backend or "auto").lower()
+    if attn_mode not in ("auto", "sdpa", "tiled_xla", "splash"):
+        raise ValueError(
+            f"Unknown attn_backend {attn_backend!r}. Expected one of "
+            "'auto', 'sdpa', 'tiled_xla', 'splash'."
+        )
     splash_interpret = bool(_SPLASH_INTERPRET_FORCE) and jax.default_backend() != "tpu"
+    want_splash = False
+    want_tiled = False
+    if attn_mode == "splash":
+        want_splash = True
+    elif attn_mode == "tiled_xla":
+        want_tiled = True
+    elif attn_mode == "auto":
+        if use_splash_attn:
+            want_splash = True
+        elif jax.default_backend() == "tpu" and T >= 512:
+            want_tiled = True
     if (
-        use_splash_attn
+        want_splash
         and (jax.default_backend() == "tpu" or _SPLASH_INTERPRET_FORCE)
         and ((T >= 256 and T % 128 == 0) or _SPLASH_INTERPRET_FORCE)
         and n_heads % n_kv_heads == 0
@@ -717,6 +885,10 @@ def _gqa_attention_p(
             out = _splash_causal_gqa_attention(
                 q, k, v, interpret=splash_interpret, pad_head_dim=False
             )  # (B, T, H, D)
+    elif want_tiled:
+        out = tiled_causal_gqa_attention(
+            q, k, v, block_q=attn_block_q, block_kv=attn_block_kv
+        )
     else:
         out = jax.nn.dot_product_attention(q, k, v, is_causal=True)  # (B, T, H, D)
 
@@ -771,6 +943,9 @@ def _block_forward_p(
     is_core: bool = False,
     use_splash_attn: bool = False,
     splash_pad_head_dim: bool = True,
+    attn_backend: str = "auto",
+    attn_block_q: Optional[int] = None,
+    attn_block_kv: Optional[int] = None,
 ) -> Any:
     """TransformerBlock.forward_residual (non-fused path) on relative-key params.
 
@@ -812,6 +987,9 @@ def _block_forward_p(
         return_v=return_v,
         use_splash_attn=use_splash_attn,
         splash_pad_head_dim=splash_pad_head_dim,
+        attn_backend=attn_backend,
+        attn_block_q=attn_block_q,
+        attn_block_kv=attn_block_kv,
     )
     if return_v:
         attn_out, v_out = attn_result
@@ -1615,6 +1793,9 @@ def forward_exits(
     remat_policy: Optional[str] = None,
     aux_exit: Optional[Any] = None,
     splash_pad_head_dim: bool = True,
+    attn_backend: str = "auto",
+    attn_block_q: Optional[int] = None,
+    attn_block_kv: Optional[int] = None,
 ) -> dict[str, Any]:
     """Run the model and return per-exit embedding projections.
 
@@ -1653,6 +1834,9 @@ def forward_exits(
                 params, prefix, cfg, h, residual, l_cos, l_sin, compute_dtype,
                 is_core=False, use_splash_attn=use_splash_attn,
                 splash_pad_head_dim=splash_pad_head_dim,
+                attn_backend=attn_backend,
+                attn_block_q=attn_block_q,
+                attn_block_kv=attn_block_kv,
             )
             h = ffn_out
 
@@ -1717,6 +1901,9 @@ def forward_exits(
             params, prefix, cfg, h, residual, cos, sin, compute_dtype,
             return_v=capture_v0, is_core=False, use_splash_attn=use_splash_attn,
             splash_pad_head_dim=splash_pad_head_dim,
+            attn_backend=attn_backend,
+            attn_block_q=attn_block_q,
+            attn_block_kv=attn_block_kv,
         )
         if capture_v0:
             h, residual, v_0 = result
@@ -1824,6 +2011,9 @@ def forward_exits(
                 v_residual=v_res, v_res_lambda=v_lam,
                 eot_mask=eot_mask, is_core=True, use_splash_attn=use_splash_attn,
                 splash_pad_head_dim=splash_pad_head_dim,
+                attn_backend=attn_backend,
+                attn_block_q=attn_block_q,
+                attn_block_kv=attn_block_kv,
             )
             return (hl, rl), None
 
@@ -1878,6 +2068,9 @@ def forward_exits(
                     params, f"coda.{l_idx}.", cfg, hc, rc, cos, sin, compute_dtype,
                     is_core=False, use_splash_attn=use_splash_attn,
                     splash_pad_head_dim=splash_pad_head_dim,
+                    attn_backend=attn_backend,
+                    attn_block_q=attn_block_q,
+                    attn_block_kv=attn_block_kv,
                 )
             return hc, rc
 
@@ -2151,6 +2344,9 @@ def forward_logits(
     use_splash_attn: bool = False,
     *,
     splash_pad_head_dim: bool = True,
+    attn_backend: str = "auto",
+    attn_block_q: Optional[int] = None,
+    attn_block_kv: Optional[int] = None,
 ) -> tuple[jax.Array, jax.Array]:
     """Return ``(logits, final_h_emb)`` for parity tests / small evals."""
     exits = forward_exits(
@@ -2159,6 +2355,9 @@ def forward_logits(
         rng_key=rng_key, training=training, num_loops=num_loops,
         compute_dtype=compute_dtype, remat_core=False, deep_supervision="final_only",
         use_splash_attn=use_splash_attn, splash_pad_head_dim=splash_pad_head_dim,
+        attn_backend=attn_backend,
+        attn_block_q=attn_block_q,
+        attn_block_kv=attn_block_kv,
     )
     final_h = exits["final_h_emb"]
     logits = project_logits(params, cfg, final_h, compute_dtype, q_emb=exits.get("final_q_emb"))
