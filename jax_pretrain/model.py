@@ -24,6 +24,7 @@ from typing import Any, Optional
 import jax
 import jax.numpy as jnp
 import numpy as np
+from jax.sharding import PartitionSpec as P
 
 from config import ModelConfig
 
@@ -245,6 +246,197 @@ def _causal_dw_conv1d(
 _SPLASH_IMPORT_WARNED = False
 
 
+# ---------------------------------------------------------------------------
+# Runtime Pallas-TPU capability probe / guard
+# ---------------------------------------------------------------------------
+#
+# Pallas TPU lowering is gated on the installed libtpu build date (JAX raises
+# ``RuntimeError: Pallas TPU requires a libtpu version that's at most a month
+# old`` on stale TPU VM images such as Kaggle's) and on multi-device ``jit``
+# lowering unless the kernel is wrapped in ``jax.shard_map``.  We probe once
+# on TPU before training compiles and fall back to Concat-K CE + reference SDPA
+# attention if lowering is unavailable.
+
+_PALLAS_TPU_CAPABILITY: Optional[bool] = None
+_PALLAS_TPU_CAPABILITY_REASON: str = ""
+_PALLAS_TPU_WARNED: set[str] = set()
+
+
+def reset_pallas_tpu_capability_cache() -> None:
+    """Clear the cached Pallas-TPU capability probe (tests / backend switches)."""
+    global _PALLAS_TPU_CAPABILITY, _PALLAS_TPU_CAPABILITY_REASON
+    _PALLAS_TPU_CAPABILITY = None
+    _PALLAS_TPU_CAPABILITY_REASON = ""
+    _PALLAS_TPU_WARNED.clear()
+
+
+def _is_jax_tracing() -> bool:
+    try:
+        from jax._src import core as _jax_core
+
+        clean = getattr(_jax_core, "trace_state_clean", None)
+        if clean is not None:
+            return not bool(clean())
+    except Exception:
+        pass
+    return False
+
+
+def _array_abstract_sharding(x: Any) -> Any:
+    """Best-effort sharding lookup for both concrete arrays and tracers."""
+    try:
+        tx = jax.typeof(x)
+        sh = getattr(tx, "sharding", None)
+        if sh is not None:
+            return sh
+    except Exception:
+        pass
+    try:
+        sh = getattr(x, "sharding", None)
+        if sh is not None:
+            return sh
+    except Exception:
+        pass
+    try:
+        aval = getattr(x, "aval", None)
+        sh = getattr(aval, "sharding", None)
+        if sh is not None:
+            return sh
+    except Exception:
+        pass
+    return None
+
+
+def _data_mesh_from_array(x: Any) -> Any:
+    """Return the active mesh when it is multi-device and has a ``"data"`` axis."""
+    sh = _array_abstract_sharding(x)
+    mesh = getattr(sh, "mesh", None)
+    return _data_mesh_from_mesh(mesh)
+
+
+def _data_mesh_from_mesh(mesh: Any) -> Any:
+    if mesh is None:
+        return None
+    names = tuple(getattr(mesh, "axis_names", ()) or ())
+    if "data" not in names:
+        return None
+    try:
+        shape = getattr(mesh, "shape", None)
+        dsize = int(shape["data"]) if shape is not None else int(getattr(mesh, "size", 1))
+    except Exception:
+        try:
+            dsize = int(getattr(mesh, "size", 1))
+        except Exception:
+            dsize = 1
+    if dsize <= 1:
+        return None
+    return mesh
+
+
+def _data_mesh_size(mesh: Any) -> int:
+    try:
+        shape = getattr(mesh, "shape", None)
+        if shape is not None:
+            return int(shape["data"])
+    except Exception:
+        pass
+    return int(getattr(mesh, "size", 1))
+
+
+def _warn_pallas_unavailable(reason: str, *, scope: str) -> None:
+    key = f"{scope}:{reason}"
+    if key in _PALLAS_TPU_WARNED:
+        return
+    _PALLAS_TPU_WARNED.add(key)
+    msg = (
+        f"[pallas] warning: {scope} Pallas TPU unavailable ({reason}); "
+        "falling back to Concat-K CE and/or reference SDPA attention."
+    )
+    print(msg, flush=True)
+    warnings.warn(msg, RuntimeWarning, stacklevel=2)
+
+
+def _mark_pallas_tpu_unavailable(exc: BaseException, *, scope: str) -> None:
+    global _PALLAS_TPU_CAPABILITY, _PALLAS_TPU_CAPABILITY_REASON
+    _PALLAS_TPU_CAPABILITY = False
+    _PALLAS_TPU_CAPABILITY_REASON = f"{type(exc).__name__}: {exc}"
+    _warn_pallas_unavailable(_PALLAS_TPU_CAPABILITY_REASON, scope=scope)
+
+
+def _probe_pallas_tpu_lowering() -> None:
+    """Compile+run a tiny Pallas TPU kernel to verify lowering works on this image."""
+    from jax.experimental import pallas as pl
+    from jax.experimental.pallas import tpu as pltpu
+
+    shape = (128, 128)
+    spec = pl.BlockSpec(shape, lambda i, j: (0, 0))
+
+    def _kernel(x_ref, o_ref):
+        o_ref[...] = x_ref[...] + jnp.float32(1.0)
+
+    kwargs: dict[str, Any] = {}
+    if hasattr(pltpu, "CompilerParams"):
+        try:
+            kwargs["compiler_params"] = pltpu.CompilerParams(
+                dimension_semantics=("parallel", "parallel")
+            )
+        except Exception:
+            kwargs = {}
+
+    def _fn(x):
+        return pl.pallas_call(
+            _kernel,
+            out_shape=jax.ShapeDtypeStruct(shape, jnp.float32),
+            in_specs=[spec],
+            out_specs=spec,
+            grid=(1, 1),
+            **kwargs,
+        )(x)
+
+    y = jax.jit(_fn)(jnp.ones(shape, jnp.float32))
+    jax.block_until_ready(y)
+
+
+def pallas_tpu_supported(*, refresh: bool = False) -> bool:
+    """Return True when Pallas TPU lowering works on the current runtime.
+
+    Probed once per process on TPU and cached. Non-TPU backends return False.
+    Any ``RuntimeError`` / ``NotImplementedError`` (e.g. stale libtpu build or
+    multi-device lowering rejection) is caught and logged as a warning so callers
+    can fall back cleanly.
+    """
+    global _PALLAS_TPU_CAPABILITY, _PALLAS_TPU_CAPABILITY_REASON
+    if refresh:
+        reset_pallas_tpu_capability_cache()
+    if _PALLAS_TPU_CAPABILITY is not None:
+        return bool(_PALLAS_TPU_CAPABILITY)
+    try:
+        backend = str(jax.default_backend())
+    except Exception as exc:
+        backend = ""
+        _PALLAS_TPU_CAPABILITY = False
+        _PALLAS_TPU_CAPABILITY_REASON = f"backend probe failed: {type(exc).__name__}: {exc}"
+        return False
+    if backend != "tpu":
+        _PALLAS_TPU_CAPABILITY = False
+        _PALLAS_TPU_CAPABILITY_REASON = f"backend={backend}"
+        return False
+    if _is_jax_tracing():
+        # Cannot compile a probe nested inside an active trace; defer the
+        # decision (train_tpu.main probes explicitly before building steps).
+        return True
+    try:
+        _probe_pallas_tpu_lowering()
+        _PALLAS_TPU_CAPABILITY = True
+        _PALLAS_TPU_CAPABILITY_REASON = ""
+        return True
+    except (RuntimeError, NotImplementedError, Exception) as exc:
+        _PALLAS_TPU_CAPABILITY = False
+        _PALLAS_TPU_CAPABILITY_REASON = f"{type(exc).__name__}: {exc}"
+        _warn_pallas_unavailable(_PALLAS_TPU_CAPABILITY_REASON, scope="Pallas TPU")
+        return False
+
+
 def _select_splash_block_sizes(
     splash_attention: Any,
     seq_len: int,
@@ -352,6 +544,18 @@ def _splash_causal_gqa_attention(
         block_kv_dkv: Optional override for SplashAttention ``block_kv_dkv``.
     """
     global _SPLASH_IMPORT_WARNED
+    q_ref, k_ref, v_ref = q, k, v
+
+    def _reference() -> jax.Array:
+        return jax.nn.dot_product_attention(q_ref, k_ref, v_ref, is_causal=True)
+
+    if not interpret and not pallas_tpu_supported():
+        _warn_pallas_unavailable(
+            _PALLAS_TPU_CAPABILITY_REASON or "capability probe failed",
+            scope="SplashAttention",
+        )
+        return _reference()
+
     try:
         from jax.experimental.pallas.ops.tpu import splash_attention
     except ImportError as exc:
@@ -363,7 +567,7 @@ def _splash_causal_gqa_attention(
                 RuntimeWarning,
                 stacklevel=2,
             )
-        return jax.nn.dot_product_attention(q, k, v, is_causal=True)
+        return _reference()
 
     _B, T, H, D = q.shape
     scale = jnp.asarray(D**-0.5, dtype=q.dtype)
@@ -381,21 +585,47 @@ def _splash_causal_gqa_attention(
     k_htd = jnp.swapaxes(k, 1, 2)
     v_htd = jnp.swapaxes(v, 1, 2)
 
-    mask = splash_attention.MultiHeadMask(
-        [splash_attention.CausalMask((T, T)) for _ in range(H)]
-    )
-    block_sizes = _select_splash_block_sizes(
-        splash_attention,
-        T,
-        interpret=interpret,
-        block_q=block_q,
-        block_kv=block_kv,
-        block_kv_dkv=block_kv_dkv,
-    )
-    splash_fn = splash_attention.make_splash_mha_single_device(
-        mask, block_sizes=block_sizes, interpret=interpret
-    )
-    out_htd = jax.vmap(splash_fn)(q_htd, k_htd, v_htd)
+    try:
+        mask = splash_attention.MultiHeadMask(
+            [splash_attention.CausalMask((T, T)) for _ in range(H)]
+        )
+        block_sizes = _select_splash_block_sizes(
+            splash_attention,
+            T,
+            interpret=interpret,
+            block_q=block_q,
+            block_kv=block_kv,
+            block_kv_dkv=block_kv_dkv,
+        )
+        splash_fn = splash_attention.make_splash_mha_single_device(
+            mask, block_sizes=block_sizes, interpret=interpret
+        )
+
+        def _splash_local(qh, kh, vh):
+            return jax.vmap(splash_fn)(qh, kh, vh)
+
+        mesh = None if interpret else _data_mesh_from_array(q)
+        if (
+            mesh is not None
+            and hasattr(jax, "shard_map")
+            and _B % max(1, _data_mesh_size(mesh)) == 0
+        ):
+            # Data-parallel batch axis: isolate each device's batch slice so the
+            # Pallas kernel lowers on a single-device sub-mesh (required for
+            # multi-device jit; auto-partitioning is not supported).
+            spec4 = P("data", None, None, None)
+            out_htd = jax.shard_map(
+                _splash_local,
+                mesh=mesh,
+                in_specs=(spec4, spec4, spec4),
+                out_specs=spec4,
+                check_vma=False,
+            )(q_htd, k_htd, v_htd)
+        else:
+            out_htd = _splash_local(q_htd, k_htd, v_htd)
+    except (RuntimeError, NotImplementedError) as exc:
+        _mark_pallas_tpu_unavailable(exc, scope="SplashAttention")
+        return _reference()
     out = jnp.swapaxes(out_htd, 1, 2)
     if pad_d:
         out = out[..., :D]

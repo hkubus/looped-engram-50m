@@ -588,7 +588,7 @@ def _remote_file_exists(
     ) from last_exc
 
 
-def _upload_file_safe(local_path: Path, remote_url: str, timeout: float = 120.0) -> bool:
+def _upload_file_safe(local_path: Path, remote_url: str, timeout: float = 1800.0) -> bool:
     try:
         ckpt._http_put_file(local_path, remote_url, timeout=timeout)
         print(f"[ablate] uploaded {local_path.name} -> {remote_url}", flush=True)
@@ -628,23 +628,33 @@ def check_existing_stage1_state(
 
     if stage1_backup_url:
         base = stage1_backup_url.rstrip("/")
-        remote_winner = fetch_json_fn(f"{base}/winner.json")
-        if isinstance(remote_winner, dict) and remote_winner.get("chosen_arch"):
-            for name in STAGE1_CKPT_NAMES:
-                cand_url = f"{base}/{name}"
-                if remote_exists_fn(cand_url):
+        try:
+            remote_winner = fetch_json_fn(f"{base}/winner.json")
+            if isinstance(remote_winner, dict) and remote_winner.get("chosen_arch"):
+                for name in STAGE1_CKPT_NAMES:
+                    cand_url = f"{base}/{name}"
+                    if remote_exists_fn(cand_url):
+                        return {
+                            "winner": remote_winner,
+                            "source": "remote",
+                            "resume_target": cand_url,
+                        }
+                # Also handle local winner? No, if remote winner exists and local ckpt exists, use local.
+                if local_ckpt is not None:
                     return {
                         "winner": remote_winner,
-                        "source": "remote",
-                        "resume_target": cand_url,
+                        "source": "remote_winner_local_ckpt",
+                        "resume_target": str(local_ckpt),
                     }
-            # Also handle local winner? No, if remote winner exists and local ckpt exists, use local.
-            if local_ckpt is not None:
-                return {
-                    "winner": remote_winner,
-                    "source": "remote_winner_local_ckpt",
-                    "resume_target": str(local_ckpt),
-                }
+        except ckpt.RemoteCheckpointError as exc:
+            # P2-1: transient probe failure (5xx/transport/auth blip) must not
+            # kill the lease; fall back to local-only state.
+            print(
+                f"[ablate] warning: remote Stage 1 probe failed "
+                f"({ckpt._sanitize_message(str(exc))}); falling back to local-only state",
+                flush=True,
+            )
+            return None
     return None
 
 
@@ -817,7 +827,15 @@ def run_ablate_and_pretrain(
     )
 
     # --- Idempotent check: skip Phases A & B if Stage 1 already started ---
-    existing = check_existing_fn(stage1_dir, args.stage1_backup_url)
+    try:
+        existing = check_existing_fn(stage1_dir, args.stage1_backup_url)
+    except ckpt.RemoteCheckpointError as exc:
+        print(
+            f"[ablate] warning: existing-stage check failed "
+            f"({ckpt._sanitize_message(str(exc))}); falling back to local-only state",
+            flush=True,
+        )
+        existing = None
     if existing is not None:
         winner = existing["winner"]
         chosen_arch = str(winner["chosen_arch"])
@@ -843,7 +861,7 @@ def run_ablate_and_pretrain(
             args,
             variant=chosen_arch,
             out_dir=stage1_dir,
-            resume_target=resume_target,
+            resume_target="auto" if args.stage1_backup_url else resume_target,
             backup_url=args.stage1_backup_url,
             max_wall_mins=rem_mins,
             plan_extra_args=plan_stage1_extra,
@@ -1027,6 +1045,41 @@ def run_ablate_and_pretrain(
                 "[ablate] warning: failed to upload staged ckpt_latest_jax.tar to "
                 "stage1_backup_url; skipping remote stage1 winner.json upload so "
                 "future sessions do not see an orphaned winner.json",
+                flush=True,
+            )
+
+    # P2-4: free the original winner ablation checkpoint tar once the staged
+    # copy exists (and was uploaded when a backup URL is configured).
+    winner_ckpt_path = Path(winner_ckpt_str)
+    if (not args.stage1_backup_url or stage1_ckpt_uploaded) and winner_ckpt_path.is_file():
+        try:
+            if winner_ckpt_path.resolve() != staged_ckpt.resolve():
+                # Keep ablation_done.json resumable after freeing the original
+                # tar: point its summary at the staged (hard-linked) checkpoint.
+                marker_path = ablation_dir / chosen_arch / "ablation_done.json"
+                if marker_path.is_file():
+                    try:
+                        marker_data = json.loads(marker_path.read_text(encoding="utf-8"))
+                        if (
+                            isinstance(marker_data, dict)
+                            and isinstance(marker_data.get("summary"), dict)
+                        ):
+                            marker_data["summary"]["checkpoint_path"] = str(staged_ckpt)
+                            ckpt._atomic_write_bytes(
+                                marker_path,
+                                (json.dumps(marker_data, indent=2) + "\n").encode("utf-8"),
+                            )
+                    except (OSError, json.JSONDecodeError, TypeError):
+                        pass
+                winner_ckpt_path.unlink(missing_ok=True)
+                print(
+                    f"[ablate] removed winner ablation checkpoint tar {winner_ckpt_path}",
+                    flush=True,
+                )
+        except OSError as exc:
+            print(
+                f"[ablate] warning: failed to remove winner checkpoint tar "
+                f"{winner_ckpt_path}: {exc}",
                 flush=True,
             )
 

@@ -14,7 +14,8 @@
     "grad-accum": 8,
     "engram-lazy-lion": true,
     "shard-engram": false,
-    "use-splash-attn": true,
+    "ce-backend": "concat_k",
+    "use-splash-attn": false,
     "export-pt": true
   },
   "phase_overrides": {

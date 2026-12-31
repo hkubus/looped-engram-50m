@@ -191,6 +191,18 @@ def _atomic_write_bytes(path: Path, data: bytes) -> None:
         raise
 
 
+def _sha256_bytes(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()
+
+
+def _sha256_file(path: Path) -> str:
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for chunk in iter(lambda: f.read(1 << 20), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
 def _to_jsonable(obj: Any) -> Any:
     """Recursively convert tuples/numpy scalars/arrays to JSON-safe structures."""
     if isinstance(obj, dict):
@@ -267,10 +279,10 @@ def _sanitize_message(msg: str) -> str:
 
 def _param_to_numpy(value: Any) -> np.ndarray:
     """Bring a JAX array (or numpy array) to host as a numpy array."""
-    import jax
-
     if isinstance(value, np.ndarray):
         return value
+    import jax
+
     return np.asarray(jax.device_get(value))
 
 
@@ -1056,6 +1068,16 @@ def _save_jax_checkpoint_dir(
     if extra_meta:
         meta["extra"] = _to_jsonable(extra_meta)
 
+    # P1-5: per-member sha256 in meta.json so payload bit-flips are detected
+    # at load/verification time (legacy checkpoints without this map still load).
+    member_sha256: dict[str, str] = {}
+    for _logical, _fname in (meta.get("files") or {}).items():
+        if _logical in ("params", "opt_state", "canon_table") and isinstance(_fname, str):
+            _p = dir_path / _fname
+            if _p.is_file():
+                member_sha256[_fname] = _sha256_file(_p)
+    meta["member_sha256"] = member_sha256
+
     _atomic_write_bytes(
         dir_path / "meta.json",
         json.dumps(meta, indent=2, sort_keys=True).encode("utf-8"),
@@ -1247,6 +1269,7 @@ def _save_jax_checkpoint_tar_streaming(
     }
     if extra_meta:
         meta["extra"] = _to_jsonable(extra_meta)
+    member_sha256: dict[str, str] = {}
 
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = _unique_tmp_path(path)
@@ -1269,6 +1292,7 @@ def _save_jax_checkpoint_tar_streaming(
                 params_name = "params.npz"
             del arrays
             meta["files"]["params"] = params_name
+            member_sha256[params_name] = _sha256_bytes(params_bytes)
             _tar_add_bytes(tf, params_name, params_bytes)
             del params_bytes
 
@@ -1280,6 +1304,7 @@ def _save_jax_checkpoint_tar_streaming(
                 del opt_arrays
                 opt_bytes = buf.getvalue()
                 del buf
+                member_sha256["opt_state.npz"] = _sha256_bytes(opt_bytes)
                 _tar_add_bytes(tf, "opt_state.npz", opt_bytes)
                 del opt_bytes
                 meta["files"]["opt_state"] = "opt_state.npz"
@@ -1291,11 +1316,13 @@ def _save_jax_checkpoint_tar_streaming(
                 np.save(buf, np.asarray(canon_table, dtype=np.int64))
                 canon_bytes = buf.getvalue()
                 del buf
+                member_sha256["canon_table.npy"] = _sha256_bytes(canon_bytes)
                 _tar_add_bytes(tf, "canon_table.npy", canon_bytes)
                 del canon_bytes
                 meta["files"]["canon_table"] = "canon_table.npy"
 
             # 4. Metadata written last once all member filenames are finalized
+            meta["member_sha256"] = member_sha256
             meta_bytes = json.dumps(meta, indent=2, sort_keys=True).encode("utf-8")
             _tar_add_bytes(tf, "meta.json", meta_bytes)
         os.replace(tmp, path)
@@ -1396,6 +1423,7 @@ def load_jax_checkpoint(
     device: Any = None,
     reference_params: Optional[dict[str, Any]] = None,
     strict_reference: bool = False,
+    numpy_only: bool = False,
 ) -> dict[str, Any]:
     """Load a checkpoint written by ``save_jax_checkpoint`` (directory or .tar archive).
 
@@ -1417,15 +1445,54 @@ def load_jax_checkpoint(
             if len(children) == 1 and children[0].is_dir():
                 root = children[0]
             return _load_jax_checkpoint_dir(
-                root, path, load_opt_state, device, reference_params, strict_reference
+                root, path, load_opt_state, device, reference_params, strict_reference,
+                numpy_only=numpy_only,
             )
         finally:
             shutil.rmtree(tmp_dir, ignore_errors=True)
     if not path.is_dir():
         raise FileNotFoundError(f"JAX checkpoint not found or unsupported: {path}")
     return _load_jax_checkpoint_dir(
-        path, path, load_opt_state, device, reference_params, strict_reference
+        path, path, load_opt_state, device, reference_params, strict_reference,
+        numpy_only=numpy_only,
     )
+
+
+def load_checkpoint_for_export(path: str | Path) -> dict[str, Any]:
+    """Load a JAX checkpoint as pure numpy (never initializes a TPU/JAX backend).
+
+    Used by the isolated ``.pt`` export subprocess so it cannot lock or probe the
+    TPU owned by the training process (P1-2).
+    """
+    return load_jax_checkpoint(path, load_opt_state=False, numpy_only=True)
+
+
+def _verify_member_hashes(root: Path, meta: dict[str, Any]) -> None:
+    expected_map = meta.get("member_sha256")
+    if not isinstance(expected_map, dict) or not expected_map:
+        return  # backwards-compatible with legacy checkpoints lacking hashes
+    files_map = meta.get("files") if isinstance(meta.get("files"), dict) else {}
+    for key, expected in expected_map.items():
+        candidates = [str(key)]
+        mapped = files_map.get(key)
+        if isinstance(mapped, str):
+            candidates.append(mapped)
+        found: Optional[Path] = None
+        for name in candidates:
+            p = root / name
+            if p.is_file():
+                found = p
+                break
+        if found is None:
+            raise ValueError(
+                f"Checkpoint member {key!r} listed in member_sha256 is missing from {root}"
+            )
+        actual = _sha256_file(found)
+        if actual.lower() != str(expected).lower():
+            raise ValueError(
+                f"Checkpoint member {found.name!r} sha256 mismatch: "
+                f"expected {expected}, got {actual}"
+            )
 
 
 def _load_jax_checkpoint_dir(
@@ -1435,24 +1502,32 @@ def _load_jax_checkpoint_dir(
     device: Any,
     reference_params: Optional[dict[str, Any]] = None,
     strict_reference: bool = False,
+    *,
+    numpy_only: bool = False,
 ) -> dict[str, Any]:
-    import jax
-    import jax.numpy as jnp
-
     meta_path = root / "meta.json"
     if not meta_path.is_file():
         raise FileNotFoundError(f"meta.json not found in checkpoint {root}")
     meta = json.loads(meta_path.read_text(encoding="utf-8"))
+    if not isinstance(meta, dict):
+        raise ValueError(f"Invalid meta.json in checkpoint {root}")
+    _verify_member_hashes(root, meta)
 
     params_np = _load_params_file(root, meta)
     if reference_params is not None:
         params_np = align_param_scalar_shapes(params_np, reference_params)
         if strict_reference:
             validate_param_shapes(params_np, reference_params)
-    if device is not None:
-        params = {k: jax.device_put(jnp.asarray(v), device) for k, v in params_np.items()}
+    if numpy_only:
+        params = {k: np.asarray(v) for k, v in params_np.items()}
     else:
-        params = {k: jnp.asarray(v) for k, v in params_np.items()}
+        import jax
+        import jax.numpy as jnp
+
+        if device is not None:
+            params = {k: jax.device_put(jnp.asarray(v), device) for k, v in params_np.items()}
+        else:
+            params = {k: jnp.asarray(v) for k, v in params_np.items()}
 
     opt_state = None
     if load_opt_state and (root / "opt_state.npz").is_file():
@@ -1466,7 +1541,9 @@ def _load_jax_checkpoint_dir(
         "params": params,
         "opt_state": opt_state,
         "canon_table": canon_table,
-        "rng_key": _deserialize_rng_key(meta.get("rng_key")),
+        "rng_key": (
+            meta.get("rng_key") if numpy_only else _deserialize_rng_key(meta.get("rng_key"))
+        ),
         "meta": meta,
         "config": meta.get("config"),
         "step": meta.get("step"),
@@ -1496,39 +1573,81 @@ def _verify_tar_checkpoint(tar_path: Path) -> None:
     leading ``meta.json`` is intact but the tail is cut off -- is detected here
     instead of passing verification and failing later in ``load_jax_checkpoint``.
     """
-    # P1-18: sniff zstd magic bytes so in-flight `*.tar.zst.*.tmp` downloads
-    # verify cleanly (name suffixes and tarfile.is_tarfile both miss them).
-    if not _is_zstd_tar(tar_path) and not tarfile.is_tarfile(tar_path):
-        raise ValueError(f"Downloaded file is not a valid tar archive: {tar_path.name}")
-    with _open_tar_reader(tar_path) as tf:
-        meta_bytes: Optional[bytes] = None
-        # Stream-safe full pass: reading every member's payload forces the
-        # reader through the entire archive, so truncation anywhere (including
-        # the tail after meta.json) raises tarfile.ReadError here.
-        for m in tf:
-            norm = m.name.lstrip("./")
-            if norm == "meta.json" or norm.endswith("/meta.json"):
-                if not m.isfile():
-                    raise ValueError(f"Downloaded tar archive has a non-file meta.json: {tar_path.name}")
-                fobj = tf.extractfile(m)
-                if fobj is None:
-                    raise ValueError(f"Failed to read meta.json from tar archive: {tar_path.name}")
-                meta_bytes = fobj.read()
-            elif m.isfile():
-                # Consume the payload so truncation mid-archive is detected.
-                fobj = tf.extractfile(m)
-                if fobj is not None:
-                    while fobj.read(1 << 20):
-                        pass
-        if meta_bytes is None:
-            raise ValueError(f"Downloaded tar archive missing meta.json: {tar_path.name}")
-        meta = json.loads(meta_bytes.decode("utf-8"))
-        if not isinstance(meta, dict):
-            raise ValueError(f"Invalid meta.json payload in tar archive: {tar_path.name}")
+    try:
+        # P1-18: sniff zstd magic bytes so in-flight `*.tar.zst.*.tmp` downloads
+        # verify cleanly (name suffixes and tarfile.is_tarfile both miss them).
+        if not _is_zstd_tar(tar_path) and not tarfile.is_tarfile(tar_path):
+            raise ValueError(f"Downloaded file is not a valid tar archive: {tar_path.name}")
+        with _open_tar_reader(tar_path) as tf:
+            meta_bytes: Optional[bytes] = None
+            member_hashes: dict[str, str] = {}
+            # Stream-safe full pass: reading every member's payload forces the
+            # reader through the entire archive, so truncation anywhere (including
+            # the tail after meta.json) raises tarfile.ReadError here.
+            for m in tf:
+                norm = m.name.lstrip("./")
+                if norm == "meta.json" or norm.endswith("/meta.json"):
+                    if not m.isfile():
+                        raise ValueError(f"Downloaded tar archive has a non-file meta.json: {tar_path.name}")
+                    fobj = tf.extractfile(m)
+                    if fobj is None:
+                        raise ValueError(f"Failed to read meta.json from tar archive: {tar_path.name}")
+                    meta_bytes = fobj.read()
+                elif m.isfile():
+                    # Consume + hash the payload so truncation mid-archive and
+                    # payload bit-flips are both detected (P1-5).
+                    fobj = tf.extractfile(m)
+                    if fobj is not None:
+                        hasher = hashlib.sha256()
+                        while True:
+                            chunk = fobj.read(1 << 20)
+                            if not chunk:
+                                break
+                            hasher.update(chunk)
+                        member_hashes[norm] = hasher.hexdigest()
+            if meta_bytes is None:
+                raise ValueError(f"Downloaded tar archive missing meta.json: {tar_path.name}")
+            meta = json.loads(meta_bytes.decode("utf-8"))
+            if not isinstance(meta, dict):
+                raise ValueError(f"Invalid meta.json payload in tar archive: {tar_path.name}")
+            expected_map = meta.get("member_sha256")
+            if isinstance(expected_map, dict) and expected_map:
+                files_map = meta.get("files") if isinstance(meta.get("files"), dict) else {}
+                for key, expected in expected_map.items():
+                    actual = member_hashes.get(str(key))
+                    if actual is None:
+                        mapped = files_map.get(key)
+                        if isinstance(mapped, str):
+                            actual = member_hashes.get(mapped.lstrip("./"))
+                    if actual is None:
+                        raise ValueError(
+                            f"Downloaded tar archive missing hashed member {key!r}: {tar_path.name}"
+                        )
+                    if actual.lower() != str(expected).lower():
+                        raise ValueError(
+                            f"Downloaded tar archive member {key!r} sha256 mismatch "
+                            f"(expected {expected}, got {actual}): {tar_path.name}"
+                        )
+    except ValueError:
+        raise
+    except Exception as exc:
+        raise ValueError(
+            f"Invalid tar archive {tar_path.name}: {type(exc).__name__}: {exc}"
+        ) from exc
+
+
+def _verify_dir_checkpoint(dir_path: Path) -> None:
+    meta_path = dir_path / "meta.json"
+    if not meta_path.is_file():
+        raise ValueError(f"meta.json not found in checkpoint directory {dir_path.name}")
+    meta = json.loads(meta_path.read_text(encoding="utf-8"))
+    if not isinstance(meta, dict):
+        raise ValueError(f"Invalid meta.json in checkpoint directory {dir_path.name}")
+    _verify_member_hashes(dir_path, meta)
 
 
 def quarantine_unreadable_checkpoints(out_dir: str | Path) -> list[Path]:
-    """Rename ``ckpt*`` tar archives that fail integrity verification to ``*.quarantine``.
+    """Rename ``ckpt*`` tar archives / dirs that fail verification to ``*.quarantine``.
 
     P1-21: used by the ``--resume auto`` fallback so a truncated/abandoned
     upload cannot kill the next lease before step 1. Only files that look like
@@ -1541,14 +1660,19 @@ def quarantine_unreadable_checkpoints(out_dir: str | Path) -> list[Path]:
         return quarantined
     for p in sorted(out_dir.iterdir()):
         name = p.name
-        if not p.is_file() or not name.startswith("ckpt"):
+        if not name.startswith("ckpt"):
             continue
         if name.endswith((".tmp", ".quarantine", ".pt")):
             continue
-        if not name.endswith((".tar", ".tar.gz", ".tgz", ".tar.zst", ".tzst")):
+        is_tar = p.is_file() and name.endswith((".tar", ".tar.gz", ".tgz", ".tar.zst", ".tzst"))
+        is_dir = p.is_dir()
+        if not (is_tar or is_dir):
             continue
         try:
-            _verify_tar_checkpoint(p)
+            if is_dir:
+                _verify_dir_checkpoint(p)
+            else:
+                _verify_tar_checkpoint(p)
         except Exception:
             dst = p.with_name(name + ".quarantine")
             try:
@@ -1733,11 +1857,15 @@ def _http_download_to_file(
                 _verify_tar_checkpoint(tmp)
             os.replace(tmp, dst_path)
             return dst_path
-        except (FileNotFoundError, RemoteCheckpointError, ValueError):
+        except (FileNotFoundError, RemoteCheckpointError, ValueError, tarfile.TarError) as exc:
             try:
                 tmp.unlink(missing_ok=True)
             except OSError:
                 pass
+            if isinstance(exc, tarfile.TarError):
+                raise ValueError(
+                    f"Invalid tar checkpoint from {url}: {type(exc).__name__}: {exc}"
+                ) from exc
             raise
         except requests.HTTPError as exc:
             try:
@@ -2042,11 +2170,31 @@ def find_latest_checkpoint(out_dir: str | Path) -> Optional[Path]:
     if not ranked:
         return None
     # When no candidate has valid meta.json (mock placeholder files), preserve
-    # legacy precedence: ckpt_latest_jax* alias first, else highest filename step.
+    # legacy precedence: ckpt_latest_jax* alias first, else highest filename step,
+    # but skip structurally unreadable directories / empty files so --resume auto
+    # does not pick a candidate that immediately fails with FileNotFoundError (P2-9).
+    def _fallback_usable(candidate: Path) -> bool:
+        try:
+            if candidate.is_dir():
+                meta_file = candidate / "meta.json"
+                if not meta_file.is_file():
+                    return False
+                parsed = json.loads(meta_file.read_text(encoding="utf-8"))
+                return isinstance(parsed, dict)
+            if candidate.is_file():
+                return candidate.stat().st_size > 0
+        except Exception:
+            return False
+        return False
+
     if not any(r[0] == 1 for r in ranked):
-        if latest_candidates:
-            return latest_candidates[0]
-        return step_ckpts[-1][1]
+        usable_latest = [p for p in latest_candidates if _fallback_usable(p)]
+        if usable_latest:
+            return usable_latest[0]
+        usable_steps = [p for _, p in step_ckpts if _fallback_usable(p)]
+        if usable_steps:
+            return usable_steps[-1]
+        return None
 
     ranked.sort(key=lambda r: (r[0], r[1], r[2], r[3]))
     return ranked[-1][4]
@@ -2096,6 +2244,7 @@ def download_checkpoint(
         if found is not None:
             return found
         if backup_url:
+            last_verify_exc: Optional[Exception] = None
             for name in ("ckpt_latest_jax.tar", "ckpt_latest_jax.tar.gz", "ckpt_latest_jax.tgz"):
                 try:
                     return _http_download_to_file(
@@ -2104,6 +2253,23 @@ def download_checkpoint(
                     )
                 except FileNotFoundError:
                     continue
+                except (ValueError, tarfile.TarError) as exc:
+                    # P2-10: a corrupt/truncated remote name must fall through to
+                    # the remaining candidate names (and finally clean fallback to
+                    # a fresh start) instead of killing --resume auto.
+                    last_verify_exc = exc
+                    print(
+                        f"[ckpt] warning: remote checkpoint {name} failed verification "
+                        f"({_sanitize_message(str(exc))}); trying next name",
+                        flush=True,
+                    )
+                    continue
+            if last_verify_exc is not None:
+                print(
+                    "[ckpt] warning: no valid remote checkpoint found under backup_url "
+                    f"({_sanitize_message(str(last_verify_exc))}); starting fresh",
+                    flush=True,
+                )
         return None
 
     p = Path(s).expanduser()
@@ -2120,7 +2286,8 @@ def cleanup_old_checkpoints(
     """Delete all but the newest ``keep_last`` finalized ``ckpt_step_*`` checkpoints in ``out_dir``.
 
     Keeps ``ckpt_latest*`` files untouched (they are the resume pointers), ignores
-    ``.tmp`` and ``.pt`` files, and never deletes any path in ``protected_paths``
+    ``.pt`` files, prunes stale orphaned ``ckpt_*.tmp`` and ``*.quarantine``
+    artifacts (P2-12), and never deletes any path in ``protected_paths``
     (e.g. files queued or in-flight in ``AsyncCheckpointUploader``). Returns the
     list of deleted paths. Keeps /kaggle/working well under the 20 GB limit.
     """
@@ -2132,12 +2299,11 @@ def cleanup_old_checkpoints(
         for pp in protected_paths:
             protected.add(Path(pp).resolve())
     step_ckpts = _numeric_step_checkpoints(out_dir)
-    if len(step_ckpts) <= keep_last:
-        return []
     deleted: list[Path] = []
-    for _, p in step_ckpts[:-keep_last]:
+
+    def _delete_path(p: Path) -> None:
         if p.resolve() in protected:
-            continue
+            return
         try:
             if p.is_dir():
                 shutil.rmtree(p)
@@ -2146,6 +2312,29 @@ def cleanup_old_checkpoints(
             deleted.append(p)
         except OSError as err:
             print(f"[ckpt-rotate] warning: failed to delete {p.name}: {err}", flush=True)
+
+    # P2-12: prune stale tmp / quarantine artifacts even when no old step
+    # checkpoint is being rotated out (e.g. after a SIGKILL).
+    if out_dir.is_dir():
+        cur_pid = os.getpid()
+        for p in sorted(out_dir.iterdir()):
+            name = p.name
+            if not name.startswith("ckpt"):
+                continue
+            if name.endswith(".quarantine"):
+                _delete_path(p)
+                continue
+            if not name.endswith(".tmp") or not p.is_file():
+                continue
+            # Protect in-flight temp files owned by THIS process (pid or host tag).
+            segs = name.split(".")
+            if any(seg == str(cur_pid) or seg.startswith(f"{cur_pid}.pi") for seg in segs):
+                continue
+            _delete_path(p)
+
+    if len(step_ckpts) > keep_last:
+        for _, p in step_ckpts[:-keep_last]:
+            _delete_path(p)
     return deleted
 
 
@@ -2164,6 +2353,11 @@ def _export_pt_cli_main(argv: Optional[list[str]] = None) -> int:
     """
     import argparse
 
+    # P1-2: this export process must never initialize a TPU backend (it runs
+    # while the trainer owns the TPU) and loads checkpoints as pure numpy.
+    os.environ.setdefault("JAX_PLATFORMS", "cpu")
+    os.environ.setdefault("JAX_PLATFORM_NAME", "cpu")
+
     p = argparse.ArgumentParser(description="Export a JAX checkpoint to PyTorch .pt (isolated subprocess).")
     p.add_argument("--export-pt-from", required=True, help="Path to JAX checkpoint (.tar or dir)")
     p.add_argument("--out", required=True, help="Output .pt path")
@@ -2173,7 +2367,7 @@ def _export_pt_cli_main(argv: Optional[list[str]] = None) -> int:
 
     from config import ModelConfig
 
-    data = load_jax_checkpoint(args.export_pt_from, load_opt_state=False)
+    data = load_checkpoint_for_export(args.export_pt_from)
     cfg_dict = data.get("config")
     if isinstance(cfg_dict, dict):
         cfg = ModelConfig.from_dict(cfg_dict)

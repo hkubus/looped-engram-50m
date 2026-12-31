@@ -345,7 +345,9 @@ class TestEndToEndOrchestration:
         assert rc == 0
         assert len(calls) == 1
         assert calls[0][calls[0].index("--config-variant") + 1] == "looped_engram_100m_v2b"
-        assert calls[0][calls[0].index("--resume") + 1] == existing["resume_target"]
+        # P1-3: remote follow-up resume uses --resume auto so corrupt remote
+        # checkpoints are quarantined/retried by train_tpu instead of re-raised.
+        assert calls[0][calls[0].index("--resume") + 1] == "auto"
 
     def test_skips_phase_c_when_insufficient_time_remains(self, tmp_path: Path) -> None:
         calls: list[list[str]] = []

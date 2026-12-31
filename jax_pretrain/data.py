@@ -154,6 +154,15 @@ def _retry_call(
     raise AssertionError("unreachable")
 
 
+# P2-14: manifest startup retry policy. Kaggle leases queue for hours; a brief
+# cp.hkub.us / network blip at startup must not abort the whole run. Tunable via
+# env vars so unit tests can keep sleeps instant.
+_MANIFEST_FETCH_RETRIES = int(os.environ.get("JAX_MANIFEST_FETCH_RETRIES", "8"))
+_MANIFEST_FETCH_BACKOFF = float(os.environ.get("JAX_MANIFEST_FETCH_BACKOFF", "2.0"))
+_MANIFEST_FETCH_MAX_DELAY = float(os.environ.get("JAX_MANIFEST_FETCH_MAX_DELAY", "30.0"))
+_MANIFEST_FETCH_TIMEOUT = float(os.environ.get("JAX_MANIFEST_FETCH_TIMEOUT", "60.0"))
+
+
 # ---------------------------------------------------------------------------
 # Manifest discovery (schemas A/B/C/D mirrored from root data.py, + .zst & URLs)
 # ---------------------------------------------------------------------------
@@ -263,15 +272,21 @@ def _check_local_spec(spec: str) -> bool:
 
 def _fetch_json_url(
     url: str,
-    timeout: float = 60,
-    retries: int = 4,
-    backoff: float = 1.0,
+    timeout: Optional[float] = None,
+    retries: Optional[int] = None,
+    backoff: Optional[float] = None,
+    max_delay: Optional[float] = None,
 ) -> Any:
     import requests
 
+    eff_timeout = _MANIFEST_FETCH_TIMEOUT if timeout is None else float(timeout)
+    eff_retries = _MANIFEST_FETCH_RETRIES if retries is None else int(retries)
+    eff_backoff = _MANIFEST_FETCH_BACKOFF if backoff is None else float(backoff)
+    eff_max_delay = _MANIFEST_FETCH_MAX_DELAY if max_delay is None else float(max_delay)
+
     def _do() -> Any:
         resp = requests.get(
-            url, headers=_env_auth_headers(), auth=_env_auth_tuple(), timeout=timeout
+            url, headers=_env_auth_headers(), auth=_env_auth_tuple(), timeout=eff_timeout
         )
         try:
             resp.raise_for_status()
@@ -279,7 +294,13 @@ def _fetch_json_url(
         finally:
             resp.close()
 
-    return _retry_call(_do, attempts=retries, base_delay=backoff, desc=f"GET {url}")
+    return _retry_call(
+        _do,
+        attempts=eff_retries,
+        base_delay=eff_backoff,
+        max_delay=eff_max_delay,
+        desc=f"GET {url}",
+    )
 
 
 def _parse_manifest(

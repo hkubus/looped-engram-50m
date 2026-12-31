@@ -26,7 +26,16 @@ import jax
 import jax.numpy as jnp
 
 from config import ModelConfig
-from jax_pretrain.model import _quad_rbf_w_h2, forward_exits
+from jax_pretrain.model import (
+    _data_mesh_from_array,
+    _data_mesh_size,
+    _mark_pallas_tpu_unavailable,
+    _quad_rbf_w_h2,
+    _warn_pallas_unavailable,
+    forward_exits,
+    pallas_tpu_supported,
+)
+from jax.sharding import PartitionSpec as P
 
 try:
     from jax.experimental import pallas as _pl
@@ -111,11 +120,31 @@ def _should_use_pallas_ce(
             raise RuntimeError("ce_backend='pallas' requested but jax.experimental.pallas is unavailable")
         return False
     if mode == "pallas":
+        if pallas_interpret:
+            return True
+        if not pallas_tpu_supported():
+            from jax_pretrain.model import _PALLAS_TPU_CAPABILITY_REASON
+
+            _warn_pallas_unavailable(
+                _PALLAS_TPU_CAPABILITY_REASON or "capability probe failed",
+                scope="Pallas CE",
+            )
+            return False
         return True
     # mode == "auto": enable on real TPU for nontrivial vocab sizes, fallback cleanly on CPU/GPU.
     if pallas_interpret:
         return True
-    return jax.default_backend() == "tpu" and int(vocab_size) >= 256
+    if jax.default_backend() != "tpu" or int(vocab_size) < 256:
+        return False
+    if not pallas_tpu_supported():
+        from jax_pretrain.model import _PALLAS_TPU_CAPABILITY_REASON
+
+        _warn_pallas_unavailable(
+            _PALLAS_TPU_CAPABILITY_REASON or "capability probe failed",
+            scope="Pallas CE",
+        )
+        return False
+    return True
 
 
 def _resolve_t_chunk(T: int, B: int, chunk_size: int, t_chunk: Optional[int]) -> int:
@@ -538,40 +567,88 @@ def pallas_vocab_outer_quad_rbf_ce_jax(
     if B == 0 or T == 0:
         return jnp.zeros((), dtype=jnp.float32)
 
-    w = tok_emb_weight
-    vocab_size = w.shape[0]
-    w_h2_eff = _quad_rbf_w_h2(w, jnp.float32) if w_h2 is None else w_h2
-    c_det = jnp.clip(quad_c_det.astype(jnp.float32), 0.0, 1.0)
-    mm_dtype = compute_dtype
+    if not interpret and not pallas_tpu_supported():
+        from jax_pretrain.model import _PALLAS_TPU_CAPABILITY_REASON
 
-    w_cat_mm = jnp.concatenate([w.astype(mm_dtype), w_h2_eff.astype(mm_dtype)], axis=-1)
-    q_scaled_mm = (q.astype(jnp.float32) * c_det).astype(mm_dtype)
-    x_cat_mm = jnp.concatenate([x.astype(mm_dtype), q_scaled_mm], axis=-1)  # (B, T, 2*D)
-    b_f32 = (
-        vocab_bias.astype(jnp.float32)
-        if vocab_bias is not None
-        else jnp.zeros((vocab_size,), dtype=jnp.float32)
-    )
-
-    def _per_example(x_b: jax.Array, t_b: jax.Array) -> jax.Array:
-        return _pallas_vocab_outer_ce_sum_1d(
-            x_b,
-            w_cat_mm,
-            b_f32,
-            t_b,
-            ignore_index=ignore_index,
-            z_loss_weight=z_loss_weight,
-            block_t=block_t,
-            block_v=block_v,
-            interpret=interpret,
+        _warn_pallas_unavailable(
+            _PALLAS_TPU_CAPABILITY_REASON or "capability probe failed",
+            scope="Pallas CE",
+        )
+        return chunked_quad_rbf_cross_entropy_jax(
+            h_emb, q_emb, tok_emb_weight, quad_c_det, targets,
+            vocab_bias=vocab_bias, ignore_index=ignore_index,
+            z_loss_weight=z_loss_weight, compute_dtype=compute_dtype,
+            w_h2=w_h2, ce_backend="concat_k",
         )
 
-    loss_per_b = jax.vmap(_per_example)(x_cat_mm, t)
-    total_loss = jnp.sum(loss_per_b)
-    valid_count = jnp.sum(
-        ((t != ignore_index) & (t >= 0) & (t < vocab_size)).astype(jnp.float32)
-    )
-    return total_loss / jnp.maximum(valid_count, 1.0)
+    def _impl() -> jax.Array:
+        w = tok_emb_weight
+        vocab_size = w.shape[0]
+        w_h2_eff = _quad_rbf_w_h2(w, jnp.float32) if w_h2 is None else w_h2
+        c_det = jnp.clip(quad_c_det.astype(jnp.float32), 0.0, 1.0)
+        mm_dtype = compute_dtype
+
+        w_cat_mm = jnp.concatenate([w.astype(mm_dtype), w_h2_eff.astype(mm_dtype)], axis=-1)
+        q_scaled_mm = (q.astype(jnp.float32) * c_det).astype(mm_dtype)
+        x_cat_mm = jnp.concatenate([x.astype(mm_dtype), q_scaled_mm], axis=-1)  # (B, T, 2*D)
+        b_f32 = (
+            vocab_bias.astype(jnp.float32)
+            if vocab_bias is not None
+            else jnp.zeros((vocab_size,), dtype=jnp.float32)
+        )
+
+        def _per_example(
+            x_b: jax.Array, t_b: jax.Array, wc: jax.Array, bc: jax.Array
+        ) -> jax.Array:
+            return _pallas_vocab_outer_ce_sum_1d(
+                x_b,
+                wc,
+                bc,
+                t_b,
+                ignore_index=ignore_index,
+                z_loss_weight=z_loss_weight,
+                block_t=block_t,
+                block_v=block_v,
+                interpret=interpret,
+            )
+
+        mesh = None if interpret else _data_mesh_from_array(x_cat_mm)
+        if mesh is not None and B % max(1, _data_mesh_size(mesh)) == 0:
+            def _sharded_body(xc, wc, bc, tc):
+                local = jax.vmap(
+                    lambda xb, tb: _per_example(xb, tb, wc, bc)
+                )(xc, tc)
+                return jax.lax.psum(jnp.sum(local), "data")
+
+            x_spec = P("data", *([None] * (x_cat_mm.ndim - 1)))
+            t_spec = P("data", *([None] * (t.ndim - 1)))
+            total_loss = jax.shard_map(
+                _sharded_body,
+                mesh=mesh,
+                in_specs=(x_spec, P(), P(), t_spec),
+                out_specs=P(),
+                check_vma=False,
+            )(x_cat_mm, w_cat_mm, b_f32, t)
+        else:
+            loss_per_b = jax.vmap(
+                lambda xb, tb: _per_example(xb, tb, w_cat_mm, b_f32)
+            )(x_cat_mm, t)
+            total_loss = jnp.sum(loss_per_b)
+        valid_count = jnp.sum(
+            ((t != ignore_index) & (t >= 0) & (t < vocab_size)).astype(jnp.float32)
+        )
+        return total_loss / jnp.maximum(valid_count, 1.0)
+
+    try:
+        return _impl()
+    except (RuntimeError, NotImplementedError) as exc:
+        _mark_pallas_tpu_unavailable(exc, scope="Pallas CE")
+        return chunked_quad_rbf_cross_entropy_jax(
+            h_emb, q_emb, tok_emb_weight, quad_c_det, targets,
+            vocab_bias=vocab_bias, ignore_index=ignore_index,
+            z_loss_weight=z_loss_weight, compute_dtype=compute_dtype,
+            w_h2=w_h2, ce_backend="concat_k",
+        )
 
 
 # ---------------------------------------------------------------------------
@@ -981,30 +1058,59 @@ def stacked_quad_rbf_cross_entropy_jax(
     D2 = x_cat_mm.shape[-1]
 
     if _should_use_pallas_ce(ce_backend, vocab_size, pallas_interpret=pallas_interpret):
-        w_cat_mm = jnp.concatenate([w.astype(mm_dtype), w_h2_eff.astype(mm_dtype)], axis=-1)
-        b_use = b_f32 if b_f32 is not None else jnp.zeros((vocab_size,), dtype=jnp.float32)
+        def _pallas_stacked_impl() -> jax.Array:
+            w_cat_mm = jnp.concatenate([w.astype(mm_dtype), w_h2_eff.astype(mm_dtype)], axis=-1)
+            b_use = b_f32 if b_f32 is not None else jnp.zeros((vocab_size,), dtype=jnp.float32)
 
-        def _per_example_all_exits(x_be: jax.Array, t_b: jax.Array) -> jax.Array:
-            # x_be: (E, T, 2*D), t_b: (T,) -> per-exit sums (E,)
-            return jax.vmap(
-                lambda x_e: _pallas_vocab_outer_ce_sum_1d(
-                    x_e,
-                    w_cat_mm,
-                    b_use,
-                    t_b,
-                    ignore_index=ignore_index,
-                    z_loss_weight=z_w,
-                    block_t=block_t,
-                    block_v=block_v,
-                    interpret=pallas_interpret,
-                )
-            )(x_be)
+            def _per_example_all_exits(
+                x_be: jax.Array, t_b: jax.Array, wc: jax.Array, bc: jax.Array
+            ) -> jax.Array:
+                # x_be: (E, T, 2*D), t_b: (T,) -> per-exit sums (E,)
+                return jax.vmap(
+                    lambda x_e: _pallas_vocab_outer_ce_sum_1d(
+                        x_e,
+                        wc,
+                        bc,
+                        t_b,
+                        ignore_index=ignore_index,
+                        z_loss_weight=z_w,
+                        block_t=block_t,
+                        block_v=block_v,
+                        interpret=pallas_interpret,
+                    )
+                )(x_be)
 
-        loss_per_be = jax.vmap(_per_example_all_exits)(x_cat_mm, targets)  # (B, E)
-        valid_count = jnp.sum(
-            ((targets != ignore_index) & (targets >= 0) & (targets < vocab_size)).astype(jnp.float32)
-        )
-        return jnp.sum(loss_per_be, axis=0) / jnp.maximum(valid_count, 1.0)
+            valid_count = jnp.sum(
+                ((targets != ignore_index) & (targets >= 0) & (targets < vocab_size)).astype(jnp.float32)
+            )
+            mesh = None if pallas_interpret else _data_mesh_from_array(x_cat_mm)
+            if mesh is not None and B % max(1, _data_mesh_size(mesh)) == 0:
+                def _sharded_body(xc, wc, bc, tc):
+                    loss_local_be = jax.vmap(
+                        lambda xb, tb: _per_example_all_exits(xb, tb, wc, bc)
+                    )(xc, tc)  # (B_local, E)
+                    return jax.lax.psum(jnp.sum(loss_local_be, axis=0), "data")
+
+                x_spec = P("data", *([None] * (x_cat_mm.ndim - 1)))
+                t_spec = P("data", *([None] * (targets.ndim - 1)))
+                loss_sum_e = jax.shard_map(
+                    _sharded_body,
+                    mesh=mesh,
+                    in_specs=(x_spec, P(), P(), t_spec),
+                    out_specs=P(),
+                    check_vma=False,
+                )(x_cat_mm, w_cat_mm, b_use, targets)
+                return loss_sum_e / jnp.maximum(valid_count, 1.0)
+
+            loss_per_be = jax.vmap(
+                lambda xb, tb: _per_example_all_exits(xb, tb, w_cat_mm, b_use)
+            )(x_cat_mm, targets)  # (B, E)
+            return jnp.sum(loss_per_be, axis=0) / jnp.maximum(valid_count, 1.0)
+
+        try:
+            return _pallas_stacked_impl()
+        except (RuntimeError, NotImplementedError) as exc:
+            _mark_pallas_tpu_unavailable(exc, scope="Pallas CE")
 
     w_cat_f32 = jnp.concatenate([w.astype(jnp.float32), w_h2_eff.astype(jnp.float32)], axis=-1)
 

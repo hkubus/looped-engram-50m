@@ -38,6 +38,7 @@ import signal
 import sys
 import tarfile
 import time
+import zipfile
 from pathlib import Path
 from typing import Any, Optional
 
@@ -74,6 +75,7 @@ from jax_pretrain.losses import (
 from jax_pretrain.model import (
     count_parameters,
     init_params,
+    pallas_tpu_supported,
     project_quad_c_det,
     resolve_remat_policy,
 )
@@ -83,6 +85,12 @@ from jax_pretrain.optim import (
     get_lr_multiplier,
     make_lr_schedule,
 )
+
+try:
+    from safetensors import SafetensorError as _SafetensorError
+except Exception:  # pragma: no cover - safetensors is optional
+    class _SafetensorError(Exception):
+        pass
 
 _BATCH_FIELDS = (
     "input_ids",
@@ -462,12 +470,29 @@ def _update_nan_counters_device(
     consecutive_nan: jax.Array,
     skipped_nan: jax.Array,
     finite: jax.Array,
-) -> tuple[jax.Array, jax.Array]:
-    """Device-side consecutive/total NaN step counter (zero host sync per step)."""
+    consec_nan_exceeded: Optional[jax.Array] = None,
+    max_nan_steps: Optional[int] = None,
+) -> Any:
+    """Device-side consecutive/total NaN step counter (zero host sync per step).
+
+    When ``consec_nan_exceeded`` + ``max_nan_steps`` are supplied, also returns a
+    sticky boolean latch ``exceeded |= (new_consec > max_nan_steps)`` so a NaN
+    burst that recovers before a host sync boundary cannot evade the abort
+    contract (P2-5). The legacy 3-argument call still returns ``(consec, skipped)``.
+    """
     is_fin = jnp.asarray(finite, dtype=jnp.bool_)
     new_consec = jnp.where(is_fin, jnp.int32(0), consecutive_nan + jnp.int32(1))
     new_skipped = skipped_nan + jnp.where(is_fin, jnp.int32(0), jnp.int32(1))
-    return new_consec, new_skipped
+    if consec_nan_exceeded is None and max_nan_steps is None:
+        return new_consec, new_skipped
+    prev_exceeded = (
+        jnp.bool_(False)
+        if consec_nan_exceeded is None
+        else jnp.asarray(consec_nan_exceeded, dtype=jnp.bool_)
+    )
+    limit = jnp.int32(0) if max_nan_steps is None else jnp.asarray(max_nan_steps, dtype=jnp.int32)
+    new_exceeded = jnp.logical_or(prev_exceeded, new_consec > limit)
+    return new_consec, new_skipped, new_exceeded
 
 
 def _compute_wall_clock_deadlines(
@@ -1314,6 +1339,13 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--canon-table-path", default="")
     p.add_argument("--allow-tokenizer-build", action=argparse.BooleanOptionalAction, default=False)
     p.add_argument(
+        "--require-real-canon-table",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="Abort instead of silently using the identity canonicalization fallback "
+        "(P1-4). Default: abort on TPU backends, allow identity fallback on CPU/GPU.",
+    )
+    p.add_argument(
         "--max-nan-steps",
         type=int,
         default=10,
@@ -1393,13 +1425,39 @@ def main(argv: Optional[list[str]] = None) -> int:
                     flush=True,
                 )
 
+    backend_name = str(jax.default_backend())
     # SplashAttention default: on for TPU backends (avoids materializing
     # [B, H, T, T] fp32 attention scores per layer), off elsewhere.
     use_splash_attn = (
         bool(args.use_splash_attn)
         if args.use_splash_attn is not None
-        else (jax.default_backend() == "tpu")
+        else (backend_name == "tpu")
     )
+    eff_ce_backend = str(args.ce_backend)
+    # P0-1 / live Kaggle libtpu guard: probe Pallas TPU lowering once before
+    # building the jitted steps; stale libtpu (RuntimeError) or multi-device
+    # Pallas rejection (NotImplementedError) falls back to Concat-K CE +
+    # reference SDPA attention instead of killing the lease at compile time.
+    _needs_pallas = (
+        (eff_ce_backend == "pallas" or (eff_ce_backend == "auto" and backend_name == "tpu"))
+        or (use_splash_attn and backend_name == "tpu")
+    )
+    if _needs_pallas:
+        if not pallas_tpu_supported():
+            if eff_ce_backend in ("auto", "pallas"):
+                print(
+                    "[train_tpu] warning: Pallas TPU lowering unavailable; "
+                    "falling back ce-backend -> concat_k (P0-1/libtpu guard).",
+                    flush=True,
+                )
+                eff_ce_backend = "concat_k"
+            if use_splash_attn:
+                print(
+                    "[train_tpu] warning: Pallas TPU lowering unavailable; "
+                    "disabling --use-splash-attn (reference SDPA fallback).",
+                    flush=True,
+                )
+                use_splash_attn = False
 
     # Hard guard: torch/torch_xla must never be imported in the JAX training
     # process (they conflict with JAX over TPU host resources on Kaggle TPU VMs
@@ -1473,6 +1531,7 @@ def main(argv: Optional[list[str]] = None) -> int:
     saved_opt_state = None
     saved_data_state = None
     saved_lc_spec: Optional[dict[str, Any]] = None
+    saved_skipped_nan = 0
     resumed_val_ppl: Optional[float] = None
     resumed_best_val_ppl: Optional[float] = None
     canon_table = None
@@ -1480,6 +1539,25 @@ def main(argv: Optional[list[str]] = None) -> int:
     resume_spec = args.resume.strip()
     is_auto_resume = resume_spec.lower() == "auto"
     ckpt_path: Optional[Path] = None
+
+    def _quarantine_failed_resume_path(path: Optional[Path]) -> None:
+        if path is None:
+            return
+        try:
+            if (
+                path.exists()
+                and path.name.startswith("ckpt")
+                and not path.name.endswith(".quarantine")
+            ):
+                dst = path.with_name(path.name + ".quarantine")
+                os.replace(path, dst)
+                print(
+                    f"[train_tpu] quarantined unreadable checkpoint: {path.name} -> {dst.name}",
+                    flush=True,
+                )
+        except OSError:
+            pass
+
     if resume_spec:
         try:
             ckpt_path = ckpt.download_checkpoint(
@@ -1493,6 +1571,29 @@ def main(argv: Optional[list[str]] = None) -> int:
             # P1-21/P1-5: a truncated/corrupt remote checkpoint must not kill
             # `--resume auto` before step 1; quarantine bad local artifacts,
             # warn, and fall back to a fresh start.
+            if not is_auto_resume:
+                raise
+            print(
+                f"[train_tpu] warning: --resume auto found an unreadable checkpoint ({err}); "
+                "quarantining bad local artifacts and starting fresh.",
+                flush=True,
+            )
+            try:
+                quarantined = ckpt.quarantine_unreadable_checkpoints(out_dir)
+                if quarantined:
+                    print(
+                        f"[train_tpu] quarantined unreadable checkpoint(s): "
+                        f"{[p.name for p in quarantined]}",
+                        flush=True,
+                    )
+            except Exception as qerr:
+                print(f"[train_tpu] warning: quarantine scan failed: {qerr}", flush=True)
+            ckpt_path = None
+        except (OSError, zipfile.BadZipFile, _SafetensorError) as err:
+            # P1-5: corrupt local payloads (BadZipFile from a truncated
+            # opt_state.npz, SafetensorError from a bit-flipped params file,
+            # FileNotFoundError from a partial extraction) must be quarantined
+            # and retried/fallback under --resume auto instead of killing step 1.
             if not is_auto_resume:
                 raise
             print(
@@ -1547,6 +1648,28 @@ def main(argv: Optional[list[str]] = None) -> int:
                     )
             except Exception as qerr:
                 print(f"[train_tpu] warning: quarantine scan failed: {qerr}", flush=True)
+            _quarantine_failed_resume_path(ckpt_path)
+            ckpt_path = None
+            state = None
+        except (OSError, zipfile.BadZipFile, _SafetensorError) as err:
+            if not is_auto_resume:
+                raise
+            print(
+                f"[train_tpu] warning: --resume auto checkpoint failed to load ({err}); "
+                "quarantining bad local artifacts and starting fresh.",
+                flush=True,
+            )
+            try:
+                quarantined = ckpt.quarantine_unreadable_checkpoints(out_dir)
+                if quarantined:
+                    print(
+                        f"[train_tpu] quarantined unreadable checkpoint(s): "
+                        f"{[p.name for p in quarantined]}",
+                        flush=True,
+                    )
+            except Exception as qerr:
+                print(f"[train_tpu] warning: quarantine scan failed: {qerr}", flush=True)
+            _quarantine_failed_resume_path(ckpt_path)
             ckpt_path = None
             state = None
 
@@ -1590,6 +1713,9 @@ def main(argv: Optional[list[str]] = None) -> int:
         tokens_seen = int(state.get("tokens_seen") or 0)
         saved_data_state = state.get("data_state")
         saved_lc_spec = (state.get("meta") or {}).get("extra", {}).get("loop_curriculum")
+        saved_skipped_nan = int(
+            (state.get("meta") or {}).get("extra", {}).get("skipped_nan_steps") or 0
+        )
         if state.get("val_ppl") is not None:
             resumed_val_ppl = float(state["val_ppl"])
         if state.get("best_val_ppl") is not None:
@@ -1655,6 +1781,16 @@ def main(argv: Optional[list[str]] = None) -> int:
         )
         n_unique_canon = int(np.unique(canon_table).size)
         canon_kind = "IDENTITY fallback" if is_identity else "REAL canonicalization"
+        _require_real_canon = getattr(args, "require_real_canon_table", None)
+        if _require_real_canon is None:
+            _require_real_canon = backend_name == "tpu"
+        if is_identity and bool(_require_real_canon):
+            raise RuntimeError(
+                "[train_tpu] FATAL: real canonicalization required on TPU but Engram "
+                "canon_table is the IDENTITY fallback (NFKC/lower/strip folding "
+                "disabled -> Engram v4 parity drift). Pass --canon-table-path or "
+                "ensure tokenizer/cache is available."
+            )
         print(
             f"[train_tpu] engram canon_table: {canon_kind} "
             f"(shape={canon_table.shape}, unique_ids={n_unique_canon:,})",
@@ -1809,7 +1945,7 @@ def main(argv: Optional[list[str]] = None) -> int:
                 deep_supervision=args.deep_supervision,
                 ce_chunk_size=args.ce_chunk_size,
                 ce_t_chunk=eff_ce_t_chunk or None,
-                ce_backend=args.ce_backend,
+                ce_backend=eff_ce_backend,
                 num_loops=r,
                 sharding=sharding,
                 opt_sharding_tree=opt_sharding_tree,
@@ -1830,7 +1966,7 @@ def main(argv: Optional[list[str]] = None) -> int:
                     compute_dtype=compute_dtype,
                     ce_chunk_size=args.ce_chunk_size,
                     ce_t_chunk=eff_ce_t_chunk or None,
-                    ce_backend=args.ce_backend,
+                    ce_backend=eff_ce_backend,
                     num_loops=r,
                     sharding=sharding,
                     use_splash_attn=use_splash_attn,
@@ -1959,6 +2095,7 @@ def main(argv: Optional[list[str]] = None) -> int:
             host_opt = _host_opt_state()
             host_rng = _to_host_numpy(rng_key)
             host_data_state = _data_state() if data_state is None else data_state
+            host_skipped_nan = int(skipped_nan_steps)
 
             def _do_save() -> Path:
                 ckpt.save_jax_checkpoint(
@@ -1978,6 +2115,7 @@ def main(argv: Optional[list[str]] = None) -> int:
                     extra_meta={
                         "loop_curriculum": lc_spec,
                         "eot_token_ids": list(eot_ids) if eot_ids else None,
+                        "skipped_nan_steps": host_skipped_nan,
                     },
                 )
                 _link_or_copy(tar_path, out_dir / "ckpt_latest_jax.tar")
@@ -2048,6 +2186,15 @@ def main(argv: Optional[list[str]] = None) -> int:
                 proc = subprocess.run(
                     cmd,
                     cwd=str(_REPO_ROOT),
+                    # P1-2: isolate the export child from the TPU owned by the
+                    # trainer (never initialize/lock the TPU or share its compile
+                    # cache in the second process).
+                    env={
+                        **os.environ,
+                        "JAX_PLATFORMS": "cpu",
+                        "JAX_PLATFORM_NAME": "cpu",
+                        "JAX_COMPILATION_CACHE_DIR": "",
+                    },
                     capture_output=True,
                     text=True,
                     timeout=max(1.0, float(timeout)),
@@ -2074,7 +2221,27 @@ def main(argv: Optional[list[str]] = None) -> int:
             saved: list[str] = []
             if args.export_pt:
                 pt_path = out_dir / "ckpt_stable_end.pt"
-                if export_pt_file(pt_path, step, tokens, val_ppl, best_val_ppl):
+                # P2-8: clamp synchronous stable-end export to the remaining
+                # hard wall budget just like the final export.
+                stable_pt_timeout = 600.0
+                if hard_deadline is not None:
+                    stable_pt_timeout = min(
+                        600.0, hard_deadline - time.monotonic() - 120.0
+                    )
+                if stable_pt_timeout < 30.0:
+                    print(
+                        "[train_tpu] warning: skipping stable-end .pt export to preserve "
+                        "remaining wall-clock margin for checkpoint upload drain",
+                        flush=True,
+                    )
+                elif export_pt_file(
+                    pt_path,
+                    step,
+                    tokens,
+                    val_ppl,
+                    best_val_ppl,
+                    timeout=stable_pt_timeout,
+                ):
                     _upload(pt_path, "ckpt_stable_end.pt")
                     saved.append(pt_path.name)
             if not saved or args.backup_url:
@@ -2096,6 +2263,7 @@ def main(argv: Optional[list[str]] = None) -> int:
                     extra_meta={
                         "loop_curriculum": lc_spec,
                         "eot_token_ids": list(eot_ids) if eot_ids else None,
+                        "skipped_nan_steps": int(skipped_nan_steps),
                     },
                 )
                 _upload(tar_path, "ckpt_stable_end_jax.tar")
@@ -2193,9 +2361,10 @@ def main(argv: Optional[list[str]] = None) -> int:
         saved_stable_end = start_step >= decay_start
         consecutive_nan_dev = jax.device_put(jnp.int32(0), sharding.replicated)
         skipped_nan_dev = jax.device_put(jnp.int32(0), sharding.replicated)
+        consec_nan_exceeded_dev = jax.device_put(jnp.bool_(False), sharding.replicated)
         consecutive_nan_steps = 0
-        skipped_nan_steps = 0
-        last_synced_skipped = 0
+        skipped_nan_steps = int(saved_skipped_nan)
+        last_synced_skipped = int(saved_skipped_nan)
         first_step_done = False
         # Active loop count for the upcoming 1-based step (curriculum-aware).
         cur_r: Optional[int] = (
@@ -2263,8 +2432,17 @@ def main(argv: Optional[list[str]] = None) -> int:
                 _t_compile = time.monotonic()
             params, opt_state, rng_key, metrics = train_step(params, opt_state, rng_key, mb)
             # Track consecutive & total non-finite steps on-device (ZERO host sync).
-            consecutive_nan_dev, skipped_nan_dev = _update_nan_counters_device(
-                consecutive_nan_dev, skipped_nan_dev, metrics["finite"]
+            # P2-5: sticky exceeded latch survives async recovery windows.
+            (
+                consecutive_nan_dev,
+                skipped_nan_dev,
+                consec_nan_exceeded_dev,
+            ) = _update_nan_counters_device(
+                consecutive_nan_dev,
+                skipped_nan_dev,
+                metrics["finite"],
+                consec_nan_exceeded_dev,
+                args.max_nan_steps,
             )
             if not first_step_done:
                 first_step_done = True
@@ -2327,12 +2505,25 @@ def main(argv: Optional[list[str]] = None) -> int:
                 continue
 
             # Single batched host sync at log / boundary step.
-            finite_h, consec_h, skipped_h = jax.device_get(
-                (metrics["finite"], consecutive_nan_dev, skipped_nan_dev)
+            nan_aux_dev = jnp.stack(
+                [
+                    skipped_nan_dev,
+                    jnp.asarray(consec_nan_exceeded_dev, dtype=jnp.int32),
+                ]
+            )
+            finite_h, consec_h, nan_aux_h = jax.device_get(
+                (
+                    metrics["finite"],
+                    consecutive_nan_dev,
+                    nan_aux_dev,
+                )
             )
             finite = bool(finite_h)
             consecutive_nan_steps = int(consec_h)
-            skipped_nan_steps = int(skipped_h)
+            skipped_h = int(nan_aux_h[0])
+            exceeded_h = bool(int(nan_aux_h[1]))
+            skipped_nan_steps = int(saved_skipped_nan) + int(skipped_h)
+            nan_exceeded = bool(exceeded_h) or consecutive_nan_steps > args.max_nan_steps
             dt = (time.perf_counter() - t_window_start) / float(max(1, steps_in_window + 1))
 
             # P2-32: boundary actions (eval/ckpt/stable-end) must NOT be silently
@@ -2356,14 +2547,6 @@ def main(argv: Optional[list[str]] = None) -> int:
                     "params and optimizer state were rolled back by the in-step guard.",
                     flush=True,
                 )
-                if consecutive_nan_steps > args.max_nan_steps:
-                    print(
-                        f"[train_tpu] FATAL: exceeded --max-nan-steps={args.max_nan_steps} "
-                        f"at step {next_step}; saving checkpoint and aborting.",
-                        flush=True,
-                    )
-                    stop_reason = "nan"
-                    break
             elif skipped_nan_steps > last_synced_skipped:
                 delta_skip = skipped_nan_steps - last_synced_skipped
                 print(
@@ -2373,6 +2556,16 @@ def main(argv: Optional[list[str]] = None) -> int:
                     flush=True,
                 )
                 last_synced_skipped = skipped_nan_steps
+            if nan_exceeded:
+                print(
+                    f"[train_tpu] FATAL: exceeded --max-nan-steps={args.max_nan_steps} "
+                    f"at step {next_step} (consecutive_nan={consecutive_nan_steps}, "
+                    f"latch={bool(exceeded_h)}, total_skipped={skipped_nan_steps}); "
+                    "saving checkpoint and aborting.",
+                    flush=True,
+                )
+                stop_reason = "nan"
+                break
 
             # Shared state advancement (finite and non-finite paths alike, P1-28:
             # step/data/tokens advance past the bad batch regardless of cadence).
@@ -2390,7 +2583,10 @@ def main(argv: Optional[list[str]] = None) -> int:
                 grad_norm = float(metrics["grad_norm"])
                 lr_mult = get_lr_multiplier(
                     args.lr_schedule,
-                    step - 1,
+                    # P2-6: Optax counts only committed (finite) updates because
+                    # non-finite steps roll back opt_state; drive the logged LR
+                    # from the same committed-step index to avoid drift.
+                    max(0, step - 1 - skipped_nan_steps),
                     total_steps,
                     warmup_steps,
                     decay_steps,

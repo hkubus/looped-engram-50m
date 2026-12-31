@@ -461,6 +461,29 @@ def build_parser() -> argparse.ArgumentParser:
     return p
 
 
+def _plan_explicitly_sets_key(plan: dict, key: str) -> bool:
+    """True when the git-driven plan explicitly sets ``key`` in extra_args.
+
+    P1-1: the notebook bootstrap passes ``--shard-engram`` to kaggle_runner even
+    when kaggle_plan.json says ``"shard-engram": false``. Forwarding that CLI
+    flag into ablate_and_pretrain placed it after the plan extra args, silently
+    inverting the planned effective value to True. Treat an explicit plan key
+    as authoritative over that bootstrap flag.
+    """
+    extra = plan.get("extra_args")
+    if isinstance(extra, dict) and key in extra:
+        return True
+    po = plan.get("phase_overrides")
+    if isinstance(po, dict):
+        for phase_cfg in po.values():
+            if not isinstance(phase_cfg, dict):
+                continue
+            phase_extra = phase_cfg.get("extra_args")
+            if isinstance(phase_extra, dict) and key in phase_extra:
+                return True
+    return False
+
+
 def run_kaggle_session(argv: Optional[list[str]] = None) -> int:
     """Callable entrypoint for Kaggle notebooks; returns the process exit code."""
     # Start the monotonic wall-clock timer at session entry (before pip installs
@@ -580,7 +603,15 @@ def run_kaggle_session(argv: Optional[list[str]] = None) -> int:
             ab_fwd += ["--max-wall-minutes", str(args.max_wall_mins)]
         if "export_pt" in explicit:
             ab_fwd.append("--export-pt" if args.export_pt else "--no-export-pt")
-        if "shard_engram" in explicit and args.shard_engram:
+        _plan_sets_shard = _plan_explicitly_sets_key(plan, "shard-engram")
+        if _plan_sets_shard and "shard_engram" in explicit:
+            print(
+                "[kaggle] plan extra_args explicitly sets 'shard-engram'; ignoring "
+                "bootstrap CLI --shard-engram so the versioned plan wins "
+                "(P1-1: avoids silent false->true inversion).",
+                flush=True,
+            )
+        if "shard_engram" in explicit and args.shard_engram and not _plan_sets_shard:
             ab_fwd.append("--shard-engram")
         if "backup_url" in explicit:
             ab_fwd += ["--stage1-backup-url", args.backup_url]
@@ -633,7 +664,14 @@ def run_kaggle_session(argv: Optional[list[str]] = None) -> int:
         fwd += ["--max-wall-mins", str(args.max_wall_mins)]
     if "export_pt" in explicit:
         fwd.append("--export-pt" if args.export_pt else "--no-export-pt")
-    if "shard_engram" in explicit and args.shard_engram:
+    _plan_sets_shard = _plan_explicitly_sets_key(plan, "shard-engram")
+    if _plan_sets_shard and "shard_engram" in explicit:
+        print(
+            "[kaggle] plan extra_args explicitly sets 'shard-engram'; ignoring "
+            "bootstrap CLI --shard-engram so the versioned plan wins (P1-1).",
+            flush=True,
+        )
+    if "shard_engram" in explicit and args.shard_engram and not _plan_sets_shard:
         fwd.append("--shard-engram")
     fwd += unknown  # extra explicit CLI flags always win (last occurrence wins)
 

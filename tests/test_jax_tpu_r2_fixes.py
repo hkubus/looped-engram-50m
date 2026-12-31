@@ -703,7 +703,12 @@ def test_train_tpu_resume_does_not_skip_one_step_of_data(tmp_path: Path) -> None
 
 
 def test_train_tpu_nan_retry_does_not_drop_failed_batch(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """When a step returns finite=False, the retry must run on the exact same batch."""
+    """P2-7: HEAD intentionally drops and advances past a non-finite step.
+
+    The in-step guard rolls back params/opt_state/rng and the training loop
+    skips that batch (no retry-same-batch). Verify the failed batch is dropped
+    and the next step advances to a fresh batch.
+    """
     saved = _purge_torch_modules()
     try:
         import jax.numpy as jnp
@@ -753,10 +758,9 @@ def test_train_tpu_nan_retry_does_not_drop_failed_batch(tmp_path: Path, monkeypa
             "--max-nan-steps", "3",
         ])
         assert rc == 0
-        # Call 1 failed -> Call 2 must retry the EXACT same input_ids; Call 3 gets the next batch
-        assert len(seen_inputs) == 3
-        assert np.array_equal(seen_inputs[0], seen_inputs[1])
-        assert not np.array_equal(seen_inputs[1], seen_inputs[2])
+        # Call 1 failed (dropped) -> Call 2 runs on the NEXT batch (not a retry)
+        assert len(seen_inputs) == 2
+        assert not np.array_equal(seen_inputs[0], seen_inputs[1])
     finally:
         _restore_torch_modules(saved)
 
