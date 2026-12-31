@@ -36,6 +36,7 @@ import re
 import shutil
 import signal
 import sys
+import tarfile
 import time
 from pathlib import Path
 from typing import Any, Optional
@@ -742,27 +743,58 @@ def _switch_loop_phase_executables(
 _XLA_CACHE_TAR_NAME = "xla_cache.tar"
 
 
+def _host_tag() -> str:
+    """Unique per-host tag for shared-filesystem tmp/staging paths (P2-30).
+
+    Multi-host TPU pods share the same filesystem, so pid-only tmp names
+    collide across hosts. Including ``jax.process_index()`` keeps each host's
+    staging/backup paths disjoint.
+    """
+    try:
+        return f"{os.getpid()}.pi{jax.process_index()}"
+    except Exception:
+        return str(os.getpid())
+
+
 def _extract_tar_into_dir_atomic(tar_path: Path, cache_dir: Path) -> None:
     """Extract a tar into ``cache_dir`` via a staging dir + rename swap (P2-51).
 
     The old code extracted directly into the live cache dir, so a failed or
     interrupted extraction left a half-populated cache that the next compile
     would silently reuse. Staging + rename publishes only complete extractions.
+
+    P2-29: the previous good cache (``old``) is kept until the second
+    ``os.replace(staging, cache_dir)`` succeeds; on failure it is restored
+    instead of being deleted in ``finally`` (which previously destroyed the
+    only good cache when the publish replace failed).
+    P2-30: staging/old names include the host tag so multi-host pods do not
+    collide on the same shared filesystem.
     """
     cache_dir = Path(cache_dir)
-    staging = cache_dir.with_name(f"{cache_dir.name}.staging.{os.getpid()}")
-    old = cache_dir.with_name(f"{cache_dir.name}.old.{os.getpid()}")
+    tag = _host_tag()
+    staging = cache_dir.with_name(f"{cache_dir.name}.staging.{tag}")
+    old = cache_dir.with_name(f"{cache_dir.name}.old.{tag}")
     shutil.rmtree(staging, ignore_errors=True)
     shutil.rmtree(old, ignore_errors=True)
     staging.mkdir(parents=True, exist_ok=True)
+    published = False
     try:
         ckpt.extract_tar_to_directory(tar_path, staging)
         if cache_dir.exists():
             os.replace(cache_dir, old)
         os.replace(staging, cache_dir)
+        published = True
     finally:
         shutil.rmtree(staging, ignore_errors=True)
-        shutil.rmtree(old, ignore_errors=True)
+        if published:
+            # Publish succeeded: the old cache is now redundant.
+            shutil.rmtree(old, ignore_errors=True)
+        elif old.exists() and not cache_dir.exists():
+            # Publish failed after moving the good cache aside: restore it.
+            try:
+                os.replace(old, cache_dir)
+            except OSError:
+                pass
 
 
 def _restore_xla_cache(
@@ -834,7 +866,8 @@ def _persist_xla_cache(
             dst.parent.mkdir(parents=True, exist_ok=True)
             # P2-51: atomic publish (tmp + os.replace) instead of a bare copy2
             # that concurrent readers could observe half-written.
-            tmp_dst = dst.with_name(f"{dst.name}.{os.getpid()}.tmp")
+            # P2-30: host-tagged tmp name so multi-host pods do not collide.
+            tmp_dst = dst.with_name(f"{dst.name}.{_host_tag()}.tmp")
             try:
                 shutil.copy2(tar_path, tmp_dst)
                 os.replace(tmp_dst, dst)
@@ -853,34 +886,74 @@ def _persist_xla_cache(
     return tar_path
 
 
-_LOW_PRECISION_HLO_TOKENS = {"bf16": "bf16", "e4m3fn": "f8e4m3fn", "int8": "i8"}
+_LOW_PRECISION_HLO_TOKENS = {
+    "bf16": ("bf16",),
+    "e4m3fn": ("f8e4m3fn",),
+    # P2-28: StableHLO prints int8 as `i8` but the backend HLO prints it as `s8`.
+    "int8": ("i8", "s8"),
+}
 
 
-def _hlo_dot_keeps_dtype(hlo_text: str, token: str) -> bool:
+def _hlo_dot_keeps_dtype(hlo_text: str, tokens: tuple[str, ...]) -> bool:
     """True when a dot instruction's OPERANDS keep the low-precision dtype.
 
     P2-50: the old plain substring test (`token in hlo_text`) false-positives on
     upcast -- the input convert still prints the low-precision token while the
     dot itself runs in bf16/f32. This inspects the operand types of the
-    dot_general/dot instruction instead (stablehlo/HLO text form:
-    ``... : (tensor<..xTYPE>, tensor<..xTYPE>) -> tensor<..xRET>``).
+    dot_general/dot instruction instead.
+
+    P2-28: handles BOTH text formats:
+    - StableHLO (``compiler_ir()``): ``... : (tensor<..xTYPE>, tensor<..xTYPE>) -> tensor<..xRET>``
+    - backend HLO (``runtime_executable().hlo_modules()``):
+      ``ROOT %dot.N = TYPE[SHAPE]{layout} dot(%a, %b), ...`` where the result
+      dtype prefix is the dot's output type; when it matches a low-precision
+      token the dot kept the dtype (an upcast dot produces an f32/f16 result).
     """
     text = hlo_text.lower()
-    if token not in text:
+    if not any(t in text for t in tokens):
         return False
     for line in text.splitlines():
         if "dot_general" not in line and "dot(" not in line:
             continue
+        # StableHLO form: : (tensor<..xT1>, tensor<..xT2>) -> tensor<..xRET>
         m = re.search(r":\s*\((.*)\)\s*->", line)
-        if not m:
+        if m:
+            dtypes = [
+                t.rsplit("x", 1)[-1]
+                for t in re.findall(r"tensor<([^>]*)>", m.group(1))
+            ]
+            if dtypes and all(d in tokens for d in dtypes):
+                return True
             continue
-        dtypes = [
-            t.rsplit("x", 1)[-1]
-            for t in re.findall(r"tensor<([^>]*)>", m.group(1))
-        ]
-        if dtypes and all(d == token for d in dtypes):
-            return True
+        # Backend HLO form: = RESULT_TYPE[SHAPE]{...} dot(%a, %b), ...
+        m = re.search(r"=\s*([a-z0-9]+)\[", line)
+        if m and "dot(" in line:
+            result_dtype = m.group(1)
+            if result_dtype in tokens:
+                return True
     return False
+
+
+def _compiled_hlo_texts(lowered: Any, compiled: Any) -> list[str]:
+    """Return HLO texts to inspect, backend (post-optimization) first (P2-28).
+
+    The backend HLO reflects what actually runs on device (including upcasts
+    the StableHLO does not show), so it is the authoritative source for the
+    low-precision dot gate. Falls back to the StableHLO ``compiler_ir()`` when
+    the backend modules are unavailable.
+    """
+    texts: list[str] = []
+    try:
+        runtime = compiled.runtime_executable()
+        for mod in runtime.hlo_modules():
+            texts.append(mod.to_string() if hasattr(mod, "to_string") else str(mod))
+    except Exception:
+        pass
+    try:
+        texts.append(str(lowered.compiler_ir()))
+    except Exception:
+        pass
+    return texts
 
 
 def microbench_low_precision_matmul(
@@ -917,8 +990,11 @@ def microbench_low_precision_matmul(
     for name, a, b in trials:
         try:
             lowered = jax.jit(_dot).lower(a, b)
-            hlo_text = str(lowered.compiler_ir()).lower()
             compiled = lowered.compile()
+            # P2-28: inspect the backend HLO (what actually runs on device) in
+            # addition to the StableHLO; the backend reveals upcasts the
+            # StableHLO hides and uses `s8` (not `i8`) for int8 dots.
+            hlo_texts = _compiled_hlo_texts(lowered, compiled)
             y = compiled(a, b)
             y.block_until_ready()  # warmup
             t0 = time.perf_counter()
@@ -926,10 +1002,13 @@ def microbench_low_precision_matmul(
                 y = compiled(a, b)
             y.block_until_ready()
             sec = (time.perf_counter() - t0) / max(1, int(iters))
+            tokens = _LOW_PRECISION_HLO_TOKENS[name]
             out["trials"][name] = {
                 "seconds_per_iter": sec,
                 "tflops": (2.0 * m * k * n / sec) / 1e12,
-                "hlo_keeps_dtype": _hlo_dot_keeps_dtype(hlo_text, _LOW_PRECISION_HLO_TOKENS[name]),
+                "hlo_keeps_dtype": any(
+                    _hlo_dot_keeps_dtype(t, tokens) for t in hlo_texts
+                ),
             }
         except Exception as exc:
             out["trials"][name] = {"error": f"{type(exc).__name__}: {exc}"}
@@ -1410,8 +1489,8 @@ def main(argv: Optional[list[str]] = None) -> int:
             if not is_auto_resume:
                 raise
             ckpt_path = None
-        except ValueError as err:
-            # P1-21: a truncated/corrupt remote checkpoint must not kill
+        except (ValueError, tarfile.TarError, ckpt.RemoteCheckpointError) as err:
+            # P1-21/P1-5: a truncated/corrupt remote checkpoint must not kill
             # `--resume auto` before step 1; quarantine bad local artifacts,
             # warn, and fall back to a fresh start.
             if not is_auto_resume:
@@ -1438,13 +1517,40 @@ def main(argv: Optional[list[str]] = None) -> int:
                 flush=True,
             )
 
+    state: Optional[dict[str, Any]] = None
     if ckpt_path is not None:
         expected_param_shapes = jax.eval_shape(
             lambda k: init_params(cfg, k), jax.random.PRNGKey(0)
         )
-        state = ckpt.load_jax_checkpoint(
-            ckpt_path, reference_params=expected_param_shapes
-        )
+        try:
+            # P1-5: the load is inside the same error boundary as the download --
+            # a truncated/corrupt tar raises tarfile.ReadError (a TarError, not a
+            # ValueError), which previously escaped and killed `--resume auto`.
+            state = ckpt.load_jax_checkpoint(
+                ckpt_path, reference_params=expected_param_shapes
+            )
+        except (ValueError, tarfile.TarError, ckpt.RemoteCheckpointError) as err:
+            if not is_auto_resume:
+                raise
+            print(
+                f"[train_tpu] warning: --resume auto checkpoint failed to load ({err}); "
+                "quarantining bad local artifacts and starting fresh.",
+                flush=True,
+            )
+            try:
+                quarantined = ckpt.quarantine_unreadable_checkpoints(out_dir)
+                if quarantined:
+                    print(
+                        f"[train_tpu] quarantined unreadable checkpoint(s): "
+                        f"{[p.name for p in quarantined]}",
+                        flush=True,
+                    )
+            except Exception as qerr:
+                print(f"[train_tpu] warning: quarantine scan failed: {qerr}", flush=True)
+            ckpt_path = None
+            state = None
+
+    if state is not None:
         params = state["params"]
         saved_cfg = state.get("config")
         # P1-20: restore the checkpoint's eot_token_ids BEFORE the structural
@@ -1798,7 +1904,8 @@ def main(argv: Optional[list[str]] = None) -> int:
                 uploader.submit(local_path, ckpt._join_url_path(args.backup_url, remote_name))  # P2-49
 
         def _link_or_copy(src: Path, dst: Path) -> None:
-            tmp = dst.with_name(f"{dst.name}.{os.getpid()}.tmp")
+            # P2-30: host-tagged tmp name so multi-host pods do not collide.
+            tmp = dst.with_name(f"{dst.name}.{_host_tag()}.tmp")
             try:
                 try:
                     os.link(src, tmp)
@@ -2228,13 +2335,21 @@ def main(argv: Optional[list[str]] = None) -> int:
             skipped_nan_steps = int(skipped_h)
             dt = (time.perf_counter() - t_window_start) / float(max(1, steps_in_window + 1))
 
+            # P2-32: boundary actions (eval/ckpt/stable-end) must NOT be silently
+            # dropped when a non-finite step lands exactly on a log/eval/ckpt
+            # boundary. The in-step guard already rolled params/opt_state back,
+            # so eval and checkpoint capture the last-good state. We fall through
+            # to the shared boundary blocks below instead of `continue`-ing past
+            # them; only the per-step loss log is skipped (the WARNING above
+            # already recorded the non-finite values).
+            step_was_nonfinite = not finite
             if not finite:
                 loss = float(metrics["loss"])
                 final_loss = float(metrics["final_loss"])
                 grad_norm = float(metrics["grad_norm"])
                 last_synced_skipped = skipped_nan_steps
                 print(
-                    f"[train_tpu] WARNING: non-finite loss/grad after step {step} "
+                    f"[train_tpu] WARNING: non-finite loss/grad after step {next_step} "
                     f"(loss={loss}, final_loss={final_loss}, grad_norm={grad_norm}; "
                     f"consecutive_nan={consecutive_nan_steps}/{args.max_nan_steps}, "
                     f"total_skipped={skipped_nan_steps}); "
@@ -2244,28 +2359,12 @@ def main(argv: Optional[list[str]] = None) -> int:
                 if consecutive_nan_steps > args.max_nan_steps:
                     print(
                         f"[train_tpu] FATAL: exceeded --max-nan-steps={args.max_nan_steps} "
-                        f"at step {step}; saving checkpoint and aborting.",
+                        f"at step {next_step}; saving checkpoint and aborting.",
                         flush=True,
                     )
                     stop_reason = "nan"
                     break
-                # P1-28: SKIP (not retry) so the sync and async paths treat a
-                # non-finite step identically: params/opt_state/rng_key were
-                # rolled back in-step, and step/data/tokens advance past the bad
-                # batch regardless of the log cadence (the old retry made
-                # training semantics depend on should_sync).
-                trained_data_state = mb_data_state
-                if buffered_next is not None:
-                    mb, mb_data_state = buffered_next
-                    buffered_next = None
-                step = next_step
-                tokens_seen += tokens_per_step
-                last_r = cur_r
-                t_window_start = time.perf_counter()
-                steps_in_window = 0
-                continue
-
-            if skipped_nan_steps > last_synced_skipped:
+            elif skipped_nan_steps > last_synced_skipped:
                 delta_skip = skipped_nan_steps - last_synced_skipped
                 print(
                     f"[train_tpu] WARNING: {delta_skip} non-finite step(s) rolled back "
@@ -2275,6 +2374,8 @@ def main(argv: Optional[list[str]] = None) -> int:
                 )
                 last_synced_skipped = skipped_nan_steps
 
+            # Shared state advancement (finite and non-finite paths alike, P1-28:
+            # step/data/tokens advance past the bad batch regardless of cadence).
             trained_data_state = mb_data_state
             if buffered_next is not None:
                 mb, mb_data_state = buffered_next
@@ -2283,7 +2384,7 @@ def main(argv: Optional[list[str]] = None) -> int:
             tokens_seen += tokens_per_step
             last_r = cur_r
 
-            if is_log_step:
+            if is_log_step and not step_was_nonfinite:
                 loss = float(metrics["loss"])
                 final_loss = float(metrics["final_loss"])
                 grad_norm = float(metrics["grad_norm"])

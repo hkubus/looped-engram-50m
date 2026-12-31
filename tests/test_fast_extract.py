@@ -1023,6 +1023,9 @@ def test_double_buffered_async_d2h_duplicate_seqs_prefetch_and_manifest(tmp_path
     backup_dir = tmp_path / "backup"
     backup_dir.mkdir()
     ex = _AsyncMockExtractor()
+    # P2-stale: logz_temperature must be != 1.0 for logZ to be stored -- at T=1.0
+    # the relative-logZ trick makes logZ identically zero and extract_shards
+    # intentionally skips storage (extract_teacher_logits.py:3077-3086).
     summary = etl.extract_shards(
         ex,
         in_shards,
@@ -1040,6 +1043,7 @@ def test_double_buffered_async_d2h_duplicate_seqs_prefetch_and_manifest(tmp_path
         prefetch_shards=2,
         force_include_gold=True,
         store_logz=True,
+        logz_temperature=2.0,
         upload_cmd=f"cp {{path}} {backup_dir}/",
     )
     assert summary["written_shards"] == 3
@@ -1092,6 +1096,7 @@ def test_double_buffered_async_d2h_duplicate_seqs_prefetch_and_manifest(tmp_path
         prefetch_shards=2,
         force_include_gold=True,
         store_logz=True,
+        logz_temperature=2.0,
     )
     assert summary2["skipped_shards"] == 3
     assert summary2["written_shards"] == 0

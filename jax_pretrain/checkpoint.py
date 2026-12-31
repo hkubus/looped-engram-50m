@@ -331,9 +331,10 @@ def jax_params_to_torch_state_dict(
             canon = canon.copy()
         sd["engram_table.canon_table"] = torch.from_numpy(np.ascontiguousarray(canon))
 
-    # Fuse JAX unfused v4 keys (qkv_proj+gate_proj -> qkv_gate_proj,
-    # gate_proj.bias -> attn_gate_bias, emb_proj_out+emb_proj_quad ->
-    # emb_proj_out_quad) so the export loads with strict=True on PyTorch v4.
+    # Map JAX unfused v4 keys to the canonical PyTorch layout
+    # (gate_proj.weight -> attn_gate_proj.weight, gate_proj.bias -> attn_gate_bias,
+    # emb_proj_out+emb_proj_quad -> emb_proj_out_quad) so the export loads with
+    # strict=True on PyTorch v4.
     sd = _fuse_jax_unfused_v4_keys(sd, cfg)
 
     if unfused:
@@ -371,6 +372,14 @@ def _unfuse_state_dict_torch(sd: dict[str, Any], cfg: Any) -> dict[str, Any]:
                 out[prefix + "emb_proj_quad.weight"] = w_quad.contiguous()
             else:
                 out[prefix + "emb_proj_out.weight"] = w_fused.contiguous()
+        elif k.endswith(".attn.attn_gate_proj.weight"):
+            # Canonical A1: export attn_gate_proj.weight + attn_gate_bias -> legacy
+            # gate_proj.{weight,bias} (mirrors model.convert_state_dict_to_unfused).
+            prefix = k[: -len("attn_gate_proj.weight")]
+            out[prefix + "gate_proj.weight"] = out.pop(k).contiguous()
+            ab_k = prefix + "attn_gate_bias"
+            if ab_k in out:
+                out[prefix + "gate_proj.bias"] = out.pop(ab_k).contiguous()
         elif k.endswith(".attn.qkv_gate_proj.weight"):
             prefix = k[: -len("qkv_gate_proj.weight")]
             w_fused = out.pop(k)
@@ -509,32 +518,34 @@ def _split_pt_fused_v4_keys(sd: dict[str, Any], cfg: Any) -> dict[str, Any]:
 
 
 def _fuse_jax_unfused_v4_keys(sd: dict[str, Any], cfg: Any) -> dict[str, Any]:
-    """Fuse JAX unfused v4 keys into the PyTorch fused layout (JAX -> PT direction).
+    """Map JAX unfused v4 keys to the canonical PyTorch layout (JAX -> PT direction).
 
-    Reverse of `_split_pt_fused_v4_keys`: concatenates `qkv_proj` + `gate_proj`
-    into `qkv_gate_proj.weight`, renames `gate_proj.bias` -> `attn_gate_bias`,
-    and concatenates `emb_proj_out` + `emb_proj_quad` into `emb_proj_out_quad.weight`.
-    Only applies when the unfused keys are present (v4/gated-attn/quad configs).
+    P2-33: exports the CANONICAL A1 keys -- `qkv_proj.weight` stays separate,
+    `gate_proj.weight` -> `attn_gate_proj.weight`, `gate_proj.bias` ->
+    `attn_gate_bias` -- instead of the legacy fused `qkv_gate_proj.weight`.
+    `emb_proj_out` + `emb_proj_quad` are still fused into
+    `emb_proj_out_quad.weight` (that fusion is canonical on the PT side).
+    Reverse of `_split_pt_fused_v4_keys`. Only applies when the unfused keys
+    are present (v4/gated-attn/quad configs).
     """
     import torch
 
     out = dict(sd)
-    # Pass 1: fuse qkv_proj + gate_proj -> qkv_gate_proj.
+    # Pass 1: rename attn gate_proj.weight -> attn_gate_proj.weight (canonical A1).
     for k in list(out.keys()):
-        if k.endswith(".attn.qkv_proj.weight"):
-            prefix = k[: -len("qkv_proj.weight")]
-            gate_w = prefix + "gate_proj.weight"
-            fused_k = prefix + "qkv_gate_proj.weight"
-            if gate_w in out and fused_k not in out:
-                out[fused_k] = torch.cat((out.pop(k), out.pop(gate_w)), dim=0)
-    # Pass 2: rename gate_proj.bias -> attn_gate_bias (only where fused qkv exists).
+        if k.endswith(".attn.gate_proj.weight"):
+            prefix = k[: -len("gate_proj.weight")]
+            canon_k = prefix + "attn_gate_proj.weight"
+            if canon_k not in out:
+                out[canon_k] = out.pop(k)
+    # Pass 2: rename attn gate_proj.bias -> attn_gate_bias (canonical A1).
     for k in list(out.keys()):
         if k.endswith(".attn.gate_proj.bias"):
             prefix = k[: -len("gate_proj.bias")]
             bias_k = prefix + "attn_gate_bias"
-            if prefix + "qkv_gate_proj.weight" in out and bias_k not in out:
+            if bias_k not in out:
                 out[bias_k] = out.pop(k)
-    # Pass 3: fuse emb_proj_out + emb_proj_quad -> emb_proj_out_quad.
+    # Pass 3: fuse emb_proj_out + emb_proj_quad -> emb_proj_out_quad (canonical).
     if "emb_proj_out.weight" in out and "emb_proj_quad.weight" in out and "emb_proj_out_quad.weight" not in out:
         out["emb_proj_out_quad.weight"] = torch.cat(
             (out.pop("emb_proj_out.weight"), out.pop("emb_proj_quad.weight")), dim=0
@@ -1125,11 +1136,26 @@ def _extract_tar_single_pass(tf: tarfile.TarFile, dst_dir: Path) -> None:
     P1-19: streaming (``r|``) zstd tars cannot seek backwards, so
     ``getmembers()`` + ``extractall()`` raises ``StreamError``; iterate members
     and extract each one instead.
+
+    P1-6: this is the Python <3.12 fallback (no ``filter="data"``), so it must
+    enforce the safety checks itself: reject symlink/hardlink/device members and
+    verify the resolved destination path stays strictly inside ``dst_dir``
+    (defends against a symlink member followed by a write through that link).
     """
+    dst_real = os.path.realpath(dst_dir)
     for m in tf:
         parts = m.name.split("/")
         if m.name.startswith("/") or ".." in parts:
             raise ValueError(f"Unsafe tar member path: {m.name!r}")
+        if m.issym() or m.islnk() or m.isdev():
+            raise ValueError(
+                f"Unsafe tar member type (link/device not allowed): {m.name!r}"
+            )
+        target_real = os.path.realpath(os.path.join(dst_real, m.name))
+        if target_real != dst_real and not target_real.startswith(dst_real + os.sep):
+            raise ValueError(
+                f"Tar member escapes destination directory: {m.name!r}"
+            )
         tf.extract(m, dst_dir)
 
 
@@ -1463,14 +1489,23 @@ def _is_transient_http_status(status: int) -> bool:
 
 
 def _verify_tar_checkpoint(tar_path: Path) -> None:
-    """Validate that a downloaded tar archive is readable and contains valid meta.json."""
+    """Validate that a downloaded tar archive is readable and contains valid meta.json.
+
+    P1-5: the whole archive is consumed (every member header + payload is read
+    through to the end-of-archive marker), so a truncated tar -- where the
+    leading ``meta.json`` is intact but the tail is cut off -- is detected here
+    instead of passing verification and failing later in ``load_jax_checkpoint``.
+    """
     # P1-18: sniff zstd magic bytes so in-flight `*.tar.zst.*.tmp` downloads
     # verify cleanly (name suffixes and tarfile.is_tarfile both miss them).
     if not _is_zstd_tar(tar_path) and not tarfile.is_tarfile(tar_path):
         raise ValueError(f"Downloaded file is not a valid tar archive: {tar_path.name}")
     with _open_tar_reader(tar_path) as tf:
         meta_bytes: Optional[bytes] = None
-        for m in tf:  # stream-safe: read meta.json as soon as it is reached
+        # Stream-safe full pass: reading every member's payload forces the
+        # reader through the entire archive, so truncation anywhere (including
+        # the tail after meta.json) raises tarfile.ReadError here.
+        for m in tf:
             norm = m.name.lstrip("./")
             if norm == "meta.json" or norm.endswith("/meta.json"):
                 if not m.isfile():
@@ -1479,7 +1514,12 @@ def _verify_tar_checkpoint(tar_path: Path) -> None:
                 if fobj is None:
                     raise ValueError(f"Failed to read meta.json from tar archive: {tar_path.name}")
                 meta_bytes = fobj.read()
-                break
+            elif m.isfile():
+                # Consume the payload so truncation mid-archive is detected.
+                fobj = tf.extractfile(m)
+                if fobj is not None:
+                    while fobj.read(1 << 20):
+                        pass
         if meta_bytes is None:
             raise ValueError(f"Downloaded tar archive missing meta.json: {tar_path.name}")
         meta = json.loads(meta_bytes.decode("utf-8"))

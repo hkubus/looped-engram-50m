@@ -765,7 +765,8 @@ def test_eot_token_id_parser_and_override() -> None:
     cfg = get_preset_config("looped_engram_50m_v4")
     assert T._apply_eot_token_override(cfg, "") == ()
     assert cfg.eot_token_id == 248044
-    assert not hasattr(cfg, "eot_token_ids")
+    # config.py always defines the eot_token_ids field; the default is empty.
+    assert not getattr(cfg, "eot_token_ids", ())
 
     # single override
     cfg = get_preset_config("looped_engram_50m_v4")

@@ -53,16 +53,17 @@ _SMALL_PRIMES_3GRAM = (211, 223, 227, 229)
 
 
 # ---------------------------------------------------------------------------
-# Fused <-> unfused key mapping (PyTorch v4 fuses qkv_gate_proj / emb_proj_out_quad,
-# JAX keeps qkv_proj + gate_proj / emb_proj_out + emb_proj_quad unfused)
+# Canonical A1 <-> JAX unfused key mapping (PT uses qkv_proj + attn_gate_proj +
+# attn_gate_bias / emb_proj_out_quad; JAX keeps qkv_proj + gate_proj /
+# emb_proj_out + emb_proj_quad unfused)
 # ---------------------------------------------------------------------------
 
 
 def _pt_to_jax_name(name: str, cfg) -> str:
-    """Map a PyTorch fused v4 param name to the JAX unfused equivalent."""
-    if name.endswith(".attn.qkv_gate_proj.weight"):
-        # Fused qkv+gate -> caller splits into qkv_proj.weight + gate_proj.weight.
-        return name  # handled specially by _pt_state_dict_for_jax
+    """Map a PyTorch canonical A1 param name to the JAX unfused equivalent."""
+    if name.endswith(".attn.attn_gate_proj.weight"):
+        prefix = name[: -len("attn_gate_proj.weight")]
+        return prefix + "gate_proj.weight"
     if name.endswith(".attn.attn_gate_bias"):
         prefix = name[: -len("attn_gate_bias")]
         return prefix + "gate_proj.bias"
@@ -72,13 +73,10 @@ def _pt_to_jax_name(name: str, cfg) -> str:
 
 
 def _jax_to_pt_names(name: str, cfg) -> list[str]:
-    """Map a JAX unfused param name to the PyTorch fused equivalent(s)."""
-    if name.endswith(".attn.qkv_proj.weight"):
-        prefix = name[: -len("qkv_proj.weight")]
-        return [prefix + "qkv_gate_proj.weight"]
+    """Map a JAX unfused param name to the PyTorch canonical equivalent(s)."""
     if name.endswith(".attn.gate_proj.weight"):
         prefix = name[: -len("gate_proj.weight")]
-        return [prefix + "qkv_gate_proj.weight"]
+        return [prefix + "attn_gate_proj.weight"]
     if name.endswith(".attn.gate_proj.bias"):
         prefix = name[: -len("gate_proj.bias")]
         return [prefix + "attn_gate_bias"]
@@ -92,7 +90,7 @@ def _jax_to_pt_names(name: str, cfg) -> list[str]:
 def _copy_weights(pt_model, jax_params, cfg=None):
     """Copy PyTorch weights into JAX params, handling the v4 fused/unfused split.
 
-    Uses torch_state_dict_to_jax_params which splits qkv_gate_proj -> qkv_proj +
+    Uses torch_state_dict_to_jax_params which maps attn_gate_proj -> gate_proj +
     gate_proj, attn_gate_bias -> gate_proj.bias, emb_proj_out_quad ->
     emb_proj_out + emb_proj_quad.
     """
@@ -189,10 +187,11 @@ def _make_batch(cfg, seed, batch_size=2, seq_len=32):
 def test_v4_key_shape_parity(variant):
     """Key + shape + param-count parity vs PyTorch for v4 variants.
 
-    PyTorch v4 fuses `qkv_proj`+`gate_proj` -> `qkv_gate_proj.weight` (with
-    `attn_gate_bias` separate) and `emb_proj_out`+`emb_proj_quad` ->
-    `emb_proj_out_quad.weight`. JAX keeps them unfused. This test maps JAX keys
-    to their PyTorch fused equivalents and verifies shapes + total param count.
+    PyTorch uses the canonical A1 layout (P2-33): `qkv_proj.weight` separate,
+    `attn_gate_proj.weight` + `attn_gate_bias` for the gate, and
+    `emb_proj_out`+`emb_proj_quad` -> `emb_proj_out_quad.weight`. JAX keeps
+    `qkv_proj`/`gate_proj` unfused. This test maps JAX keys to their PyTorch
+    canonical equivalents and verifies shapes + total param count.
     """
     cfg = _small_v4_cfg(variant, vocab_size=1000)
     pt_model = build_model(cfg, load_canon_from_tokenizer=False)
@@ -203,29 +202,18 @@ def test_v4_key_shape_parity(variant):
     jax_params = init_params(cfg, jax.random.PRNGKey(42))
     jax_keys = {k: list(v.shape) for k, v in jax_params.items()}
 
-    # Map every JAX key to its PyTorch fused equivalent(s) and verify coverage.
-    q_dim = cfg.n_heads * cfg.head_dim
-    kv_dim = cfg.n_kv_heads * cfg.head_dim
+    # Map every JAX key to its PyTorch canonical equivalent(s) and verify coverage.
     d_emb = cfg.d_emb
     covered_pt = set()
     for jk, jshape in jax_keys.items():
-        if jk.endswith(".attn.qkv_proj.weight"):
-            prefix = jk[: -len("qkv_proj.weight")]
-            fused = prefix + "qkv_gate_proj.weight"
-            assert fused in pt_keys, f"{variant}: {fused} missing on PT side"
-            # qkv rows are the first q_dim + 2*kv_dim rows of the fused tensor.
-            assert jshape == [q_dim + 2 * kv_dim, pt_keys[fused][1]], (
-                f"{variant}: {jk} shape {jshape} vs fused {pt_keys[fused]}"
-            )
-            covered_pt.add(fused)
-        elif jk.endswith(".attn.gate_proj.weight"):
+        if jk.endswith(".attn.gate_proj.weight"):
             prefix = jk[: -len("gate_proj.weight")]
-            fused = prefix + "qkv_gate_proj.weight"
-            assert fused in pt_keys, f"{variant}: {fused} missing on PT side"
-            assert jshape == [cfg.n_heads, pt_keys[fused][1]], (
-                f"{variant}: {jk} shape {jshape} vs fused {pt_keys[fused]}"
+            pt_name = prefix + "attn_gate_proj.weight"
+            assert pt_name in pt_keys, f"{variant}: {pt_name} missing on PT side"
+            assert jshape == pt_keys[pt_name], (
+                f"{variant}: {jk} shape {jshape} vs {pt_name} {pt_keys[pt_name]}"
             )
-            covered_pt.add(fused)
+            covered_pt.add(pt_name)
         elif jk.endswith(".attn.gate_proj.bias"):
             prefix = jk[: -len("gate_proj.bias")]
             pt_name = prefix + "attn_gate_bias"
@@ -448,7 +436,7 @@ def _run_v4_forward_parity(variant, *, seq_len=32, batch_size=2, num_loops=None,
         pt_out_grad.loss.backward()
 
         # Build PT-grad lookup keyed by JAX name. For fused PT params
-        # (qkv_gate_proj, emb_proj_out_quad) the PT grad is split into the
+        # (attn_gate_proj, emb_proj_out_quad) the PT grad is mapped to the
         # corresponding JAX unfused slices; for attn_gate_bias it is renamed.
         q_dim = cfg.n_heads * cfg.head_dim
         kv_dim = cfg.n_kv_heads * cfg.head_dim
@@ -457,15 +445,12 @@ def _run_v4_forward_parity(variant, *, seq_len=32, batch_size=2, num_loops=None,
         for n, p in pt_model.named_parameters():
             g = p.grad
             g_np = None if g is None else g.detach().numpy().astype(np.float64)
-            if n.endswith(".attn.qkv_gate_proj.weight"):
-                prefix = n[: -len("qkv_gate_proj.weight")]
-                qkv_rows = q_dim + 2 * kv_dim
-                if g_np is not None:
-                    pt_grad_by_jax_name[prefix + "qkv_proj.weight"] = g_np[:qkv_rows]
-                    pt_grad_by_jax_name[prefix + "gate_proj.weight"] = g_np[qkv_rows:]
-                else:
-                    pt_grad_by_jax_name[prefix + "qkv_proj.weight"] = None
-                    pt_grad_by_jax_name[prefix + "gate_proj.weight"] = None
+            # Canonical A1 PT names: qkv_proj.weight (direct match),
+            # attn_gate_proj.weight -> gate_proj.weight, attn_gate_bias -> gate_proj.bias.
+            # emb_proj_out_quad.weight is still fused on PT -> split into JAX slices.
+            if n.endswith(".attn.attn_gate_proj.weight"):
+                prefix = n[: -len("attn_gate_proj.weight")]
+                pt_grad_by_jax_name[prefix + "gate_proj.weight"] = g_np
             elif n.endswith(".attn.attn_gate_bias"):
                 prefix = n[: -len("attn_gate_bias")]
                 pt_grad_by_jax_name[prefix + "gate_proj.bias"] = g_np
@@ -571,12 +556,10 @@ def test_v4_remat_jit_bf16():
 def test_v4_param_group_partition(variant, opt_name):
     """Param-group membership parity vs pytorch build_optimizer for v4.
 
-    Accounts for the intentional structural difference (P1-4): PyTorch fuses
-    `qkv_gate_proj.weight` (Muon) + `attn_gate_bias` (AdamW no-decay) while JAX
-    keeps `qkv_proj.weight` (Muon) + `gate_proj.weight`/`gate_proj.bias`
-    (AdamW no-decay) unfused; likewise `emb_proj_out_quad` (PT, decay) vs
-    `emb_proj_out` + `emb_proj_quad` (JAX, decay). Routing is equivalent modulo
-    this fusion.
+    Canonical A1 layout (P2-33): both sides route `qkv_proj.weight` to Muon/
+    decay and the gate params (`attn_gate_proj.weight` + `attn_gate_bias` on PT,
+    `gate_proj.weight`/`gate_proj.bias` on JAX) to AdamW no-decay. Routing is
+    now directly equivalent -- no fusion difference to account for.
     """
     cfg = _small_v4_cfg(variant)
     pt_model = build_model(cfg, load_canon_from_tokenizer=False)
@@ -591,7 +574,7 @@ def test_v4_param_group_partition(variant, opt_name):
 
     jax_labels = partition_param_labels(jax_params, cfg, opt_name)
 
-    # Expected JAX label for each JAX param, derived from the PT fused labels.
+    # Expected JAX label for each JAX param, derived from the PT canonical labels.
     # muon mode:  muon_2d / adamw_decay / adamw_no_decay / engram_tables
     # adamw mode: backbone_decay / backbone_no_decay / engram_tables
     muon_mode = opt_name == "muon"
@@ -601,14 +584,14 @@ def test_v4_param_group_partition(variant, opt_name):
 
     mismatches = {}
     for k, jl in jax_labels.items():
-        if k.endswith(".attn.qkv_proj.weight"):
-            # PT fused qkv_gate_proj.weight is Muon (muon) / decay (adamw).
-            prefix = k[: -len("qkv_proj.weight")]
-            pt_expected = pt_label.get(prefix + "qkv_gate_proj.weight")
-            expected = muon_label if (muon_mode and pt_expected == "muon_2d") else decay_label
-        elif k.endswith(".attn.gate_proj.weight") or k.endswith(".attn.gate_proj.bias"):
-            # PT attn_gate_bias / gate rows are AdamW no-decay.
-            expected = no_decay_label
+        if k.endswith(".attn.gate_proj.weight"):
+            # Canonical A1: JAX gate_proj.weight -> PT attn_gate_proj.weight.
+            prefix = k[: -len("gate_proj.weight")]
+            expected = pt_label.get(prefix + "attn_gate_proj.weight") or pt_label.get(k)
+        elif k.endswith(".attn.gate_proj.bias"):
+            # Canonical A1: JAX gate_proj.bias -> PT attn_gate_bias.
+            prefix = k[: -len("gate_proj.bias")]
+            expected = pt_label.get(prefix + "attn_gate_bias") or pt_label.get(k)
         elif k in ("emb_proj_out.weight", "emb_proj_quad.weight"):
             # PT emb_proj_out_quad.weight is decay.
             expected = decay_label
@@ -645,7 +628,7 @@ def test_v4_lazy_lion_step_parity():
 
     # --- pytorch step ---
     # Set PT grads: engram_table.* get the same nonzero grads; fused PT params
-    # (qkv_gate_proj, emb_proj_out_quad) get zero grads (their JAX slices are zero).
+    # (attn_gate_proj, emb_proj_out_quad) get zero grads (their JAX equivalents are zero).
     pt_before = {n: p.detach().clone() for n, p in pt_model.named_parameters()}
     for n, p in pt_model.named_parameters():
         if n in grads_np and tuple(grads_np[n].shape) == tuple(p.shape):
@@ -673,22 +656,17 @@ def test_v4_lazy_lion_step_parity():
     # Compare ALL shared-name params post-step (pt vs jax). Engram params get
     # nonzero grads; others get zero grads but still receive decoupled weight
     # decay on both sides, so they must match pt post-step values, not the
-    # pre-step values. Fused-only PT names (qkv_gate_proj, attn_gate_bias,
-    # emb_proj_out_quad) are compared via their JAX slices below.
+    # pre-step values. Canonical A1 PT names (attn_gate_proj, attn_gate_bias)
+    # are compared via their JAX equivalents; emb_proj_out_quad via its slices.
     pt_post = {n: p.detach().numpy() for n, p in pt_model.named_parameters()}
-    q_dim = cfg.n_heads * cfg.head_dim
-    kv_dim = cfg.n_kv_heads * cfg.head_dim
     d_emb = cfg.d_emb
 
     max_diff = 0.0
     worst = None
     for n in jax_after:
-        if n.endswith(".attn.qkv_proj.weight"):
-            prefix = n[: -len("qkv_proj.weight")]
-            ref = pt_post[prefix + "qkv_gate_proj.weight"][: q_dim + 2 * kv_dim]
-        elif n.endswith(".attn.gate_proj.weight"):
+        if n.endswith(".attn.gate_proj.weight"):
             prefix = n[: -len("gate_proj.weight")]
-            ref = pt_post[prefix + "qkv_gate_proj.weight"][q_dim + 2 * kv_dim :]
+            ref = pt_post[prefix + "attn_gate_proj.weight"]
         elif n.endswith(".attn.gate_proj.bias"):
             prefix = n[: -len("gate_proj.bias")]
             ref = pt_post[prefix + "attn_gate_bias"]

@@ -625,6 +625,11 @@ class _StaleGenerationError(Exception):
     """Internal signal that a stream cursor was restored to a newer generation."""
 
 
+class _CacheClosedError(Exception):
+    """P2-31: a cache get() completed after the cache was closed; the produced
+    file was discarded instead of being re-added to the active set."""
+
+
 class _ShardInflight:
     """One in-flight shard production; same-key waiters block on ``done``, not the cache lock."""
 
@@ -674,6 +679,9 @@ class _TmpShardCache:
         self._entries: OrderedDict[str, Path] = OrderedDict()
         self._lock = threading.Lock()
         self._inflight: dict[str, _ShardInflight] = {}
+        # P2-31: set by close()/clear(); a slow in-flight prefetch that finishes
+        # after close must not re-add files to _ACTIVE_CACHE_FILES.
+        self._closed = False
 
     def _cache_file_for(self, key: str) -> Path:
         digest = hashlib.sha1(key.encode("utf-8")).hexdigest()[:16]
@@ -739,6 +747,19 @@ class _TmpShardCache:
                 inflight.done.set()
             raise
         with self._lock:
+            # P2-31: if the cache was closed while the producer was running (e.g.
+            # a slow lookahead prefetch outliving the 5s join timeout in
+            # _ShardStreamCursor.close), do NOT re-add the file to the active
+            # set or the LRU -- discard it instead.
+            if self._closed:
+                self._inflight.pop(key, None)
+                inflight.error = _CacheClosedError(key)
+                inflight.done.set()
+                try:
+                    final.unlink(missing_ok=True)
+                except OSError:
+                    pass
+                raise inflight.error
             with _ACTIVE_CACHE_LOCK:
                 _ACTIVE_CACHE_FILES.add(final.resolve())
             self._entries[key] = final
@@ -778,8 +799,13 @@ class _TmpShardCache:
             return [p for p in self._entries.values() if p.is_file()]
 
     def clear(self) -> None:
-        """Drop all entries: unlink files and leave the active set (P2-48)."""
+        """Drop all entries: unlink files and leave the active set (P2-48).
+
+        P2-31: also marks the cache closed so a slow in-flight prefetch that
+        finishes after this call cannot re-add files to ``_ACTIVE_CACHE_FILES``.
+        """
         with self._lock:
+            self._closed = True
             with _ACTIVE_CACHE_LOCK:
                 for p in self._entries.values():
                     _ACTIVE_CACHE_FILES.discard(p.resolve())
@@ -894,6 +920,10 @@ class _SourceCursor:
         self._mm: Optional[np.memmap] = None
         self._prefetch_lookahead = bool(prefetch_lookahead)
         self._prefetch_thread: Optional[threading.Thread] = None
+        # P2-31: set by close(); prevents new lookahead prefetches from starting
+        # and lets the in-flight _warm discard its result instead of re-adding
+        # files to the cache active set after close.
+        self._closed = False
         if not defer_open:
             self._open_shard(0)
 
@@ -911,7 +941,7 @@ class _SourceCursor:
         local .bin shards are memmapped in place. Best-effort: a failed warm is
         ignored here and the foreground open retries (and raises) on its own.
         """
-        if not self._prefetch_lookahead or len(self.source.paths) < 2:
+        if self._closed or not self._prefetch_lookahead or len(self.source.paths) < 2:
             return
         prev = self._prefetch_thread
         if prev is not None:
@@ -933,6 +963,8 @@ class _SourceCursor:
                 self.cache.get(key, producer)
             except Exception:
                 pass  # best-effort; the foreground open retries and raises if needed
+            # P2-31: if the cursor was closed while the warm was in flight, the
+            # cache-level _closed guard already discarded the produced file.
 
         t = threading.Thread(
             target=_warm,
@@ -1010,6 +1042,9 @@ class _SourceCursor:
         self.epoch = int(state.get("epoch", 0))
 
     def close(self) -> None:
+        # P2-31: mark closed FIRST so no new lookahead prefetch starts and the
+        # cache-level guard discards any in-flight warm that outlives the join.
+        self._closed = True
         self._close_mm()
         t = self._prefetch_thread
         if t is not None:
