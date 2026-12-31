@@ -90,8 +90,10 @@ All dataset IDs, configs and splits below were verified live via streaming on ct
 from __future__ import annotations
 
 import argparse
+import ast
 import hashlib
 import json
+import os
 import random
 import re
 import sys
@@ -103,7 +105,11 @@ from typing import Any, Callable, Iterable, Iterator, Optional
 # Make repo-root modules importable when run as `python scripts/prepare_stage3_sft.py`.
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-from reasoning_tasks import ContaminationFilter  # noqa: E402
+from reasoning_tasks import (  # noqa: E402
+    ContaminationFilter,
+    normalize_for_contamination,
+    strip_task_prompt_wrapper,
+)
 
 
 # ---------------------------------------------------------------------------
@@ -134,7 +140,10 @@ _TOOL_LEAK_RE = re.compile(
 # Math-CoT answer contracts that must never appear in Stage 3a chat rows:
 # `#### <num>` tails (the digit requirement avoids matching markdown `#### Title`
 # headers), `\boxed{...}`, and `<think>` traces.
-_MATH_COT_RE = re.compile(r"####\s*[-+]?\$?\d|\\boxed\{|</?think>", re.IGNORECASE)
+_MATH_COT_RE = re.compile(
+    r"####\s*[-+]?\$?\d[\d,]*(?:\.\d+)?\s*(?:$|\n)|\\boxed\{|</?think>",
+    re.IGNORECASE,
+)
 # gsm8k answer tail: `#### <num>` at the end of the answer field.
 _GSM8K_TAIL_RE = re.compile(r"####\s*([-+]?[\d,]+(?:\.\d+)?)\s*$")
 # Tier-1 arithmetic drill problem: `What is <expr>?` with integer operators only.
@@ -162,7 +171,7 @@ _CHAT_SLOP_OPENER_RE = re.compile(
     re.IGNORECASE,
 )
 _CHAT_SLOP_BODY_RE = re.compile(
-    r"\b(?:in conclusion,|to summarize in conclusion|in summary,\s+the concept of)\b",
+    r"\b(?:in conclusion,|to summarize in conclusion|in summary,\s+the concept of)",
     re.IGNORECASE,
 )
 _VERBOSE_SYSTEM_RE = re.compile(
@@ -313,26 +322,8 @@ def _format_math_answer(steps: str, answer_line: str, math_format: str) -> tuple
     return answer_line, False
 
 
-def _last_number(text: str) -> Optional[str]:
-    """Return the last CLEAN plain number in `text`, or None (P1-5, gate P1-5).
-
-    Only the LAST number match is considered: if it is not a clean plain
-    number the function returns None (never falls back to an earlier number in
-    the sentence, so "We have 3 apples, so each gets 1/2" returns None, not 3).
-    Rejected as not-clean:
-      - fraction/LaTeX/exponent glue: the nearest non-space character before or
-        after the match is one of / \\ { } ^ * (catches "1/2", "1 / 2", "2+1/2",
-        "\\frac{1}{2}", "\\boxed{5}", "2^3", "10**5"),
-      - word-glued matches ("abc123", "5th"),
-      - digit runs longer than 64 digits (avoids the Python 4300-digit int
-        ValueError on inputs like "9"*5000).
-    Callers fall back to exact string / math500 comparison for non-plain answers.
-    """
-    text = text or ""
-    matches = list(_NUM_RE.finditer(text))
-    if not matches:
-        return None
-    m = matches[-1]
+def _clean_number_match(text: str, m: re.Match) -> Optional[str]:
+    """Normalize one regex number match when it is a clean plain number."""
     start, end = m.span()
     raw_token = m.group(0)
     digits = re.sub(r"\D", "", raw_token)
@@ -351,10 +342,11 @@ def _last_number(text: str) -> Optional[str]:
             start -= len(marker)
             end += len(marker)
             break
-    # Immediate characters catch word-glued matches ("abc123", "5th").
+    # Immediate characters catch word-glued matches ("abc123", "5th") and
+    # underscore-separated numeric literals ("5_000" must not read as "000").
     before = text[start - 1] if start > 0 else ""
     after = text[end] if end < len(text) else ""
-    if before.isalnum() or after.isalnum():
+    if before.isalnum() or after.isalnum() or before == "_" or after == "_":
         return None
     # Nearest NON-SPACE characters catch spaced fractions/exponents ("1 / 2",
     # "2 ^ 3") that an immediate-character check would miss.
@@ -382,6 +374,37 @@ def _last_number(text: str) -> Optional[str]:
     except (InvalidOperation, ValueError, ArithmeticError):
         return None
 
+
+def _last_number(text: str) -> Optional[str]:
+    """Return the last CLEAN plain number in `text`, or None (P1-5, gate P1-5).
+
+    Only the LAST number match is considered: if it is not a clean plain
+    number the function returns None (never falls back to an earlier number in
+    the sentence, so "We have 3 apples, so each gets 1/2" returns None, not 3).
+    Rejected as not-clean:
+      - fraction/LaTeX/exponent glue: the nearest non-space character before or
+        after the match is one of / \\ { } ^ * (catches "1/2", "1 / 2", "2+1/2",
+        "\\frac{1}{2}", "\\boxed{5}", "2^3", "10**5"),
+      - word-glued / underscore-glued matches ("abc123", "5th", "5_000"),
+      - digit runs longer than 64 digits (avoids the Python 4300-digit int
+        ValueError on inputs like "9"*5000).
+    Callers fall back to exact string / math500 comparison for non-plain answers.
+    """
+    text = text or ""
+    matches = list(_NUM_RE.finditer(text))
+    if not matches:
+        return None
+    return _clean_number_match(text, matches[-1])
+
+
+def _first_number(text: str) -> Optional[str]:
+    """Return the FIRST clean plain number in `text`, or None (P1-28)."""
+    text = text or ""
+    for m in _NUM_RE.finditer(text):
+        val = _clean_number_match(text, m)
+        if val is not None:
+            return val
+    return None
 
 def _percentile(sorted_vals: list[int], pct: float) -> float:
     if not sorted_vals:
@@ -411,8 +434,44 @@ def _token_percentiles(vals: list[int]) -> dict[str, float]:
 # Eval decontamination index
 # ---------------------------------------------------------------------------
 
+def _clean_hellaswag(text: str) -> str:
+    """Exact copy of eval_mc._clean_hellaswag (avoid importing torch for decontam)."""
+    text = str(text or "").strip()
+    text = text.replace(" [title]", ". ")
+    text = re.sub(r"\[.*?\]", "", text)
+    text = text.replace("  ", " ")
+    return text
+
+
+def _hellaswag_eval_prompt(r: dict) -> str:
+    activity = _clean_text(r.get("activity_label"))
+    ctx_a = _clean_text(r.get("ctx_a"))
+    ctx_b = _clean_text(r.get("ctx_b")).capitalize()
+    raw = f"{activity}: {ctx_a} {ctx_b}" if activity else f"{ctx_a} {ctx_b}"
+    return _clean_hellaswag(raw.strip())
+
+
+def _winogrande_sentinel_context(r: dict) -> str:
+    sent = _clean_text(r.get("sentence"))
+    idx = sent.find("_")
+    if idx == -1:
+        return sent
+    return f"{sent[:idx]}<<<OPT>>>{sent[idx + 1:]}"
+
+
+def _winogrande_scored_texts(r: dict) -> list[str]:
+    sent = _clean_text(r.get("sentence"))
+    idx = sent.find("_")
+    if idx == -1:
+        return []
+    prefix, suffix = sent[:idx], sent[idx + 1:]
+    opts = [_clean_text(r.get("option1")), _clean_text(r.get("option2"))]
+    return [f"{prefix}{opt}{suffix}" for opt in opts if opt]
+
+
 # (hf_dataset_id, config, split, prompt_field_callable) for every eval task used by
 # eval_reasoning.py and eval_mc.py. Verified live via streaming on ct124.
+# MC wrappers mirror eval_mc.py's exact prompt/completion conventions (P1-28).
 def _eval_prompt_fields(task: str) -> tuple[str, Optional[str], str, Callable[[dict], str]]:
     if task == "gsm8k":
         return ("openai/gsm8k", "main", "test", lambda r: _clean_text(r.get("question")))
@@ -429,20 +488,29 @@ def _eval_prompt_fields(task: str) -> tuple[str, Optional[str], str, Callable[[d
 
         return ("lukaemon/bbh", BBH_SUBSETS[task], "test", lambda r: _clean_text(r.get("input")))
     if task == "hellaswag":
+        return ("Rowan/hellaswag", None, "validation", _hellaswag_eval_prompt)
+    if task == "piqa":
+        # Mirror eval_mc.py's wrapper: "Question: {goal}\nAnswer:".
         return (
-            "Rowan/hellaswag",
+            "baber/piqa",
             None,
             "validation",
-            lambda r: f"{_clean_text(r.get('activity_label'))}: "
-            f"{_clean_text(r.get('ctx_a'))} {_clean_text(r.get('ctx_b'))}".strip(),
+            lambda r: f"Question: {_clean_text(r.get('goal'))}\nAnswer:",
         )
-    if task == "piqa":
-        # Mirror eval_mc.py's fallback chain: some piqa mirrors are gone/gated.
-        return ("baber/piqa", None, "validation", lambda r: _clean_text(r.get("goal")))
     if task == "arc_easy":
-        return ("allenai/ai2_arc", "ARC-Easy", "test", lambda r: _clean_text(r.get("question")))
+        return (
+            "allenai/ai2_arc",
+            "ARC-Easy",
+            "test",
+            lambda r: f"Question: {_clean_text(r.get('question'))}\nAnswer:",
+        )
     if task == "arc_challenge":
-        return ("allenai/ai2_arc", "ARC-Challenge", "test", lambda r: _clean_text(r.get("question")))
+        return (
+            "allenai/ai2_arc",
+            "ARC-Challenge",
+            "test",
+            lambda r: f"Question: {_clean_text(r.get('question'))}\nAnswer:",
+        )
     if task == "sciq":
         # Mirror eval_mc.py: ctx = f"{support.lstrip()}\nQuestion: {question}\nAnswer:"
         # (allenai/sciq test split, the lm-eval-harness reference split).
@@ -452,8 +520,8 @@ def _eval_prompt_fields(task: str) -> tuple[str, Optional[str], str, Callable[[d
             "test",
             lambda r: (
                 f"{_clean_text(r.get('support')).lstrip()}\n"
-                f"Question: {_clean_text(r.get('question'))}"
-            ).strip(),
+                f"Question: {_clean_text(r.get('question'))}\nAnswer:"
+            ),
         )
     if task == "lambada":
         # Mirror eval_mc.py load_gen_task: EleutherAI/lambada_openai test split,
@@ -484,9 +552,47 @@ def _eval_prompt_fields(task: str) -> tuple[str, Optional[str], str, Callable[[d
             "allenai/winogrande",
             "winogrande_xl",
             "validation",
-            lambda r: _clean_text(r.get("sentence")),
+            _winogrande_sentinel_context,
         )
     raise ValueError(f"Unknown eval task {task!r}")
+
+
+def _eval_prompt_texts(task: str, row: dict) -> list[str]:
+    """All exact eval-prompt/scored strings to index for one eval row (P1-28).
+
+    Includes the exact eval_mc wrapper context plus the scored gold-answer
+    concatenations so replay rows match either prompt-only or prompt+completion.
+    """
+    field_fn = _eval_prompt_fields(task)[3]
+    primary = field_fn(row)
+    out = [primary] if primary else []
+    if task in ("piqa", "arc_easy", "arc_challenge"):
+        if task == "piqa":
+            gold = _clean_text(row.get("sol1" if str(row.get("label")) == "0" else "sol2"))
+        else:
+            choices = row.get("choices") or {}
+            labels = choices.get("label") or []
+            texts = choices.get("text") or []
+            key = _clean_text(row.get("answerKey"))
+            gold = ""
+            if key in labels:
+                idx = labels.index(key)
+                if 0 <= idx < len(texts):
+                    gold = _clean_text(texts[idx])
+        if gold and primary:
+            out.append(f"{primary} {gold}")
+    elif task == "hellaswag":
+        for e in row.get("endings") or []:
+            cleaned = _clean_hellaswag(_clean_text(e))
+            if cleaned and primary:
+                out.append(f"{primary} {cleaned}")
+    elif task == "sciq":
+        correct = _clean_text(row.get("correct_answer"))
+        if correct and primary:
+            out.append(f"{primary} {correct}")
+    elif task == "winogrande":
+        out.extend(_winogrande_scored_texts(row))
+    return [t for t in out if t]
 
 
 DEFAULT_EVAL_TASKS = ("gsm8k", "svamp", "bbh_bool", "bbh_nav", "bbh_track3",
@@ -503,6 +609,7 @@ def build_contamination_filter(
     verbose: bool = True,
     strict_tasks: Iterable[str] = (),
     allow_partial: bool = False,
+    fail_closed: bool = True,
 ) -> ContaminationFilter:
     """Build a ContaminationFilter from live HF eval splits (+ optional local cache JSONs).
 
@@ -517,20 +624,30 @@ def build_contamination_filter(
     tasks degrade to a warning. --no-decontam remains the explicit opt-out.
     """
     strict = {str(t).strip() for t in strict_tasks if str(t).strip()}
-    cf = ContaminationFilter(ngram_size=ngram_size, overlap_threshold=overlap_threshold)
-    for task in eval_tasks:
+    task_list = [str(t).strip() for t in eval_tasks if str(t).strip()]
+    if not task_list and not str(eval_cache_dir or "").strip():
+        raise ValueError(
+            "no eval tasks and no eval cache dir supplied for decontamination; "
+            "refusing to build an empty decontamination index (pass --no-decontam "
+            "to explicitly opt out)"
+        )
+    cf = ContaminationFilter(
+        ngram_size=ngram_size, overlap_threshold=overlap_threshold, fail_closed=bool(fail_closed)
+    )
+    for task in task_list:
         n = 0
         try:
             from datasets import load_dataset
 
-            ds_id, config, split, field_fn = _eval_prompt_fields(task)
+            ds_id, config, split, _field_fn = _eval_prompt_fields(task)
             ds = load_dataset(ds_id, config, split=split, streaming=True)
             for row in ds:
                 if limit_per_task and n >= limit_per_task:
                     break
-                text = field_fn(row)
-                if text:
-                    cf.add_eval_text(text)
+                texts = _eval_prompt_texts(task, row)
+                if texts:
+                    for text in texts:
+                        cf.add_eval_text(text)
                     n += 1
             if verbose:
                 print(f"[decontam] {task}: indexed {n} eval prompts from {ds_id}/{split}", flush=True)
@@ -693,6 +810,7 @@ def _finalize_chatml_record(
     assistant_toks = 0
     total_toks = 0
     clean_msgs: list[dict[str, str]] = []
+    last_non_system_role: Optional[str] = None
     for m in msgs:
         role = m["role"].strip().lower()
         content = _clean_text(m["content"])
@@ -700,6 +818,19 @@ def _finalize_chatml_record(
             return None
         if not content:
             return None
+        # P2-26: validate role alternation. Optional leading system message(s),
+        # then strictly alternating user/assistant turns starting with user and
+        # ending with assistant. Consecutive same-role turns are rejected.
+        if role == "system":
+            if last_non_system_role is not None:
+                return None
+        else:
+            if last_non_system_role is None:
+                if role != "user":
+                    return None
+            elif role == last_non_system_role:
+                return None
+            last_non_system_role = role
         if _has_forbidden_tokens(content):
             return None
         if english_only and not _is_mostly_english(content):
@@ -731,6 +862,21 @@ def _finalize_chatml_record(
         return None
     rec = {"messages": clean_msgs, "source": source_tag, "has_think": has_think}
     return rec, assistant_toks, total_toks
+
+
+def _apply_answer_format_suffix(
+    task: str, question: str, *, include_format_hint: bool = True
+) -> str:
+    """Append the exact eval_reasoning/GRPO `format_task_prompt` suffix (P1-3)."""
+    q = _clean_text(question)
+    if not include_format_hint:
+        return q
+    from eval_reasoning import format_task_prompt
+
+    try:
+        return format_task_prompt(task, q)
+    except ValueError:
+        return q
 
 
 def format_messages_row(
@@ -797,7 +943,14 @@ def _truncate_text_to_tokens(tokenizer, text: str, max_tokens: int) -> str:
             lo = mid
         else:
             hi = mid - 1
-    return best.rstrip() if best else text[: max_tokens * 4]
+    if best:
+        return best.rstrip()
+    # Fallback (tokenizer has no decode): cut on a whitespace/newline boundary
+    # instead of a raw char slice that can split a tag or token in half (P2-26).
+    limit = max(1, int(max_tokens) * 4)
+    chunk = text[:limit]
+    cut = max(chunk.rfind("\n"), chunk.rfind(" "))
+    return (chunk[:cut] if cut > 0 else chunk).rstrip()
 
 
 def _extract_all_boxed(text: str) -> list[str]:
@@ -1042,6 +1195,62 @@ def format_openr1_row(
     )
 
 
+_ORCA_ANSWER_MARKER_RE = re.compile(
+    r"(?:final\s+answer|the\s+answer|answer|result|total)\s*(?:is|:)\s*",
+    re.IGNORECASE,
+)
+
+
+def _extract_metamath_answer(resp: str) -> tuple[Optional[str], Optional[str]]:
+    """Shared MetaMath extraction: (steps, first numeric answer after marker).
+
+    P1-28: take the FIRST clean number after the last "the answer is" marker so
+    "The answer is: 42 apples, so 7 per person" yields 42, not 7. The same helper
+    is used by format_metamath_row and _gt_metamath so verification is consistent.
+    """
+    matches = list(_META_ANS_RE.finditer(resp or ""))
+    if not matches:
+        return None, None
+    last_m = matches[-1]
+    steps = strip_calc_tags((resp or "")[: last_m.start()])
+    ans_tail = (resp or "")[last_m.end() :].strip()
+    if not steps or not ans_tail:
+        return None, None
+    ans = _first_number(ans_tail)
+    if ans is None:
+        return None, None
+    return steps, ans
+
+
+def _extract_orca_answer_and_steps(answer: str) -> tuple[Optional[str], Optional[str]]:
+    """Shared OrcaMath extraction: (answer, steps_without_#### markers).
+
+    P1-28: prefer the FIRST clean number after the last answer-clause marker;
+    only when no marker exists fall back to the last clean number in the tail.
+    Returns (None, None) when no clean numeric gold exists so callers drop the
+    row instead of emitting a contract-less fallback.
+    """
+    a = _clean_text(answer)
+    if not a:
+        return None, None
+    markers = list(_ORCA_ANSWER_MARKER_RE.finditer(a))
+    ans: Optional[str] = None
+    if markers:
+        last = markers[-1]
+        tail = a[last.end() :].strip()
+        first_line = tail.splitlines()[0].strip() if tail else ""
+        ans = _first_number(first_line) or _first_number(tail)
+    if ans is None:
+        ans = _last_number(a[-200:])
+    if ans is None:
+        return None, None
+    steps = _GSM8K_TAIL_RE.sub("", a)
+    steps = re.sub(r"(?m)^\s*####\s*[^\n]*$", "", steps)
+    steps = steps.replace("####", " ")
+    steps = re.sub(r"[ \t]+", " ", steps).strip()
+    return ans, steps
+
+
 def format_metamath_row(
     row: dict[str, Any],
     tokenizer,
@@ -1051,13 +1260,15 @@ def format_metamath_row(
     contamination_filter: Optional[ContaminationFilter] = None,
     min_think_tokens: int = 8,
     math_format: str = "think",
+    include_format_hint: bool = True,
     **_: Any,
 ) -> Optional[tuple[dict[str, Any], int, int]]:
     """meta-math/MetaMathQA row -> steps + #### answer (concise, 50M-friendly).
 
     math_format defaults to "think" (the legacy behavior for direct calls); stage
     builds pass --math-format explicitly (default "plain") so every ####-contract
-    source shares one answer format.
+    source shares one answer format. The user turn carries the exact eval/GRPO
+    answer-format suffix (P1-3).
     """
     q = _clean_text(row.get("query"))
     resp = _clean_text(row.get("response"))
@@ -1067,16 +1278,8 @@ def format_metamath_row(
         return None
     if contamination_filter is not None and contamination_filter.is_contaminated(q):
         return None
-    matches = list(_META_ANS_RE.finditer(resp))
-    if not matches:
-        return None
-    last_m = matches[-1]
-    steps = strip_calc_tags(resp[: last_m.start()])
-    ans_tail = resp[last_m.end():].strip()
-    if not steps or not ans_tail:
-        return None
-    ans = _last_number(ans_tail.splitlines()[0].strip().rstrip("."))
-    if ans is None:
+    steps, ans = _extract_metamath_answer(resp)
+    if steps is None or ans is None:
         return None
     think_toks = count_tokens(tokenizer, steps)
     if think_toks < min_think_tokens:
@@ -1084,8 +1287,9 @@ def format_metamath_row(
     if has_degenerate_repetition(steps):
         return None
     assistant_text, has_think = _format_math_answer(steps, f"#### {ans}", math_format)
+    user_prompt = _apply_answer_format_suffix("gsm8k", q, include_format_hint=include_format_hint)
     msgs = [
-        {"role": "user", "content": q},
+        {"role": "user", "content": user_prompt},
         {"role": "assistant", "content": assistant_text},
     ]
     return _finalize_chatml_record(
@@ -1102,15 +1306,14 @@ def format_orca_math_row(
     max_total_tokens: int = 2048,
     contamination_filter: Optional[ContaminationFilter] = None,
     math_format: str = "plain",
+    include_format_hint: bool = True,
     **_: Any,
 ) -> Optional[tuple[dict[str, Any], int, int]]:
-    """microsoft/orca-math-word-problems-200k row -> question + concise explanation.
+    """microsoft/orca-math-word-problems-200k row -> question + explanation + `#### N`.
 
-    The `answer` field is already a short step-by-step explanation ending with the
-    result; we append a `#### <num>` line when a clean numeric can be extracted so the
-    format matches eval_reasoning.py's gsm8k/svamp prompt contract. math_format
-    defaults to "plain" (the legacy behavior for direct calls); with "think" the row
-    is wrapped in <think>...</think> like every other ####-contract math row.
+    Rows without a clean numeric gold are dropped instead of passed through with
+    no `####` contract (P1-5/P1-28). The user turn carries the exact eval/GRPO
+    answer-format suffix (P1-3).
     """
     q = _clean_text(row.get("question"))
     a = _clean_text(row.get("answer"))
@@ -1122,19 +1325,15 @@ def format_orca_math_row(
         return None
     if has_degenerate_repetition(a):
         return None
-    ans = _last_number(a[-200:])
-    if ans is None:
-        # No clean numeric result: keep the row verbatim (legacy behavior); the
-        # outcome verifier drops it later as verify_no_gold when --verify-outcomes
-        # is on, and it carries no #### contract either way.
-        assistant_text, has_think = a, False
-    else:
-        # Strip a pre-existing #### tail from the source text so the unified
-        # contract emits exactly one answer line (never a duplicated marker).
-        steps = _GSM8K_TAIL_RE.sub("", a).strip()
-        assistant_text, has_think = _format_math_answer(steps, f"#### {ans}", math_format)
+    ans, steps = _extract_orca_answer_and_steps(a)
+    if ans is None or not steps:
+        return None
+    if has_degenerate_repetition(steps):
+        return None
+    assistant_text, has_think = _format_math_answer(steps, f"#### {ans}", math_format)
+    user_prompt = _apply_answer_format_suffix("gsm8k", q, include_format_hint=include_format_hint)
     msgs = [
-        {"role": "user", "content": q},
+        {"role": "user", "content": user_prompt},
         {"role": "assistant", "content": assistant_text},
     ]
     return _finalize_chatml_record(
@@ -1155,6 +1354,7 @@ def format_gsm8k_row(
     max_total_tokens: int = 2048,
     contamination_filter: Optional[ContaminationFilter] = None,
     math_format: str = "plain",
+    include_format_hint: bool = True,
     **_: Any,
 ) -> Optional[tuple[dict[str, Any], int, int]]:
     """openai/gsm8k train row -> question + steps + unified `#### N` tail.
@@ -1179,8 +1379,9 @@ def format_gsm8k_row(
     if not steps or has_degenerate_repetition(steps):
         return None
     assistant_text, has_think = _format_math_answer(steps, f"#### {ans}", math_format)
+    user_prompt = _apply_answer_format_suffix("gsm8k", q, include_format_hint=include_format_hint)
     msgs = [
-        {"role": "user", "content": q},
+        {"role": "user", "content": user_prompt},
         {"role": "assistant", "content": assistant_text},
     ]
     return _finalize_chatml_record(
@@ -1202,6 +1403,7 @@ def format_svamp_row(
     max_total_tokens: int = 2048,
     contamination_filter: Optional[ContaminationFilter] = None,
     math_format: str = "plain",
+    include_format_hint: bool = True,
     **_: Any,
 ) -> Optional[tuple[dict[str, Any], int, int]]:
     """ChilleD/SVAMP train row -> 1-step word problem + unified `#### N` tail.
@@ -1233,12 +1435,15 @@ def format_svamp_row(
         if val is not None and str(val) == ans:
             steps = _pretty_equation(equation)
     if not steps:
-        steps = f"Working through the problem step by step gives {ans}."
+        # P1-5: never emit content-free fake steps; require the dataset Equation
+        # to evaluate exactly to the independent Answer field.
+        return None
     if has_degenerate_repetition(steps):
         return None
     assistant_text, has_think = _format_math_answer(steps, f"#### {ans}", math_format)
+    user_prompt = _apply_answer_format_suffix("gsm8k", q, include_format_hint=include_format_hint)
     msgs = [
-        {"role": "user", "content": q},
+        {"role": "user", "content": user_prompt},
         {"role": "assistant", "content": assistant_text},
     ]
     return _finalize_chatml_record(
@@ -1250,20 +1455,45 @@ def format_svamp_row(
 def _eval_arith_expression(expr: str) -> Optional[int]:
     """Evaluate a generated integer arithmetic expression with exact Python ints.
 
-    Safe by construction: the expression must match _ARITH_EXPR_SAFE_RE (digits,
-    whitespace and + - * / ( ) only) and is evaluated with no builtins. `/` is
-    treated as exact integer division (the drills only emit exact divisions).
+    Safe by construction: AST-walked, integer only. `/` is exact division: a
+    non-divisible expression such as "10/4" returns None instead of silently
+    flooring to 2 (P2-26).
     """
     expr = (expr or "").strip()
     if not expr or not _ARITH_EXPR_SAFE_RE.match(expr):
         return None
     try:
-        val = eval(expr.replace("/", "//"), {"__builtins__": {}}, {})  # noqa: S307
-    except Exception:
+        node = ast.parse(expr, mode="eval").body
+    except (SyntaxError, ValueError):
         return None
-    if isinstance(val, bool) or not isinstance(val, int):
+
+    def _ev(n: ast.AST) -> Optional[int]:
+        if isinstance(n, ast.Constant):
+            if isinstance(n.value, bool) or not isinstance(n.value, int):
+                return None
+            return int(n.value)
+        if isinstance(n, ast.UnaryOp) and isinstance(n.op, (ast.UAdd, ast.USub)):
+            val = _ev(n.operand)
+            if val is None:
+                return None
+            return val if isinstance(n.op, ast.UAdd) else -val
+        if isinstance(n, ast.BinOp) and isinstance(n.op, (ast.Add, ast.Sub, ast.Mult, ast.Div)):
+            left = _ev(n.left)
+            right = _ev(n.right)
+            if left is None or right is None:
+                return None
+            if isinstance(n.op, ast.Add):
+                return left + right
+            if isinstance(n.op, ast.Sub):
+                return left - right
+            if isinstance(n.op, ast.Mult):
+                return left * right
+            if right == 0 or left % right != 0:
+                return None
+            return left // right
         return None
-    return int(val)
+
+    return _ev(node)
 
 
 def iter_arithmetic_drills(seed: int = 42, count: int = 0) -> Iterator[dict[str, Any]]:
@@ -1295,10 +1525,10 @@ def iter_arithmetic_drills(seed: int = 42, count: int = 0) -> Iterator[dict[str,
             steps = f"{a} * {b} = {a * b}"
             gold = a * b
         elif kind == "div":
-            # Exact division with a <= 999: pick divisor and quotient so the
-            # dividend stays within 1-3 digits and divides evenly.
-            b = rng.randint(1, 31)
-            q = rng.randint(0, 999 // b)
+            # Exact division with enlarged space (P1-5): divisors 2..99 and
+            # dividends up to 4 digits so the drill pool does not collapse.
+            b = rng.randint(2, 99)
+            q = rng.randint(0, 9999 // b)
             a = b * q
             problem = f"What is {a} / {b}?"
             steps = f"{a} / {b} = {q}"
@@ -1332,6 +1562,7 @@ def format_arithmetic_row(
     max_total_tokens: int = 2048,
     contamination_filter: Optional[ContaminationFilter] = None,
     math_format: str = "plain",
+    include_format_hint: bool = True,
     **_: Any,
 ) -> Optional[tuple[dict[str, Any], int, int]]:
     """Tier-1 arithmetic drill -> user problem + verified steps + `#### N` tail.
@@ -1363,8 +1594,9 @@ def format_arithmetic_row(
     if has_degenerate_repetition(steps):
         return None
     assistant_text, has_think = _format_math_answer(steps, f"#### {gold}", math_format)
+    user_prompt = _apply_answer_format_suffix("gsm8k", problem, include_format_hint=include_format_hint)
     msgs = [
-        {"role": "user", "content": problem},
+        {"role": "user", "content": user_prompt},
         {"role": "assistant", "content": assistant_text},
     ]
     return _finalize_chatml_record(
@@ -1384,24 +1616,20 @@ def format_arithmetic_row(
 
 
 def _gt_metamath(row: dict[str, Any]) -> Optional[tuple[str, str]]:
-    """MetaMathQA: gold = the numeric answer tail of the response itself."""
-    resp = _clean_text(row.get("response"))
-    matches = list(_META_ANS_RE.finditer(resp))
-    if not matches:
-        return None
-    tail = resp[matches[-1].end():].strip()
-    if not tail:
-        return None
-    ans = _last_number(tail.splitlines()[0].strip().rstrip("."))
+    """MetaMathQA: gold = first numeric value after the answer marker.
+
+    Shared with format_metamath_row (P1-28) so extraction is identical on both
+    sides. Still self-extracted from the source row: counted as extractable_only
+    by verify_formatted_outcome, never as an independent passed verdict.
+    """
+    _steps, ans = _extract_metamath_answer(_clean_text(row.get("response")))
     return ("gsm8k", ans) if ans is not None else None
 
 
 def _gt_orca_math(row: dict[str, Any]) -> Optional[tuple[str, str]]:
-    """orca-math-word-problems: gold = numeric result at the end of `answer`."""
-    a = _clean_text(row.get("answer"))
-    if not a:
-        return None
-    ans = _last_number(a[-200:])
+    """orca-math-word-problems: gold = numeric result extracted identically to
+    format_orca_math_row (first after marker, tail fallback)."""
+    ans, _steps = _extract_orca_answer_and_steps(_clean_text(row.get("answer")))
     return ("gsm8k", ans) if ans is not None else None
 
 
@@ -1597,13 +1825,13 @@ _STAGE3A_SOURCES: list[tuple[str, Callable[[], Iterator[dict]], Callable, int]] 
 
 _STAGE3B_SOURCES: list[tuple[str, Callable[[], Iterator[dict]], Callable, int]] = [
     # Tier 1: Python-generated exact arithmetic drills (eval_task="gsm8k").
-    ("arithmetic_tier1", lambda: iter_arithmetic_drills(seed=_HF_STREAM_SEED), format_arithmetic_row, 30_000),
+    ("arithmetic_tier1", lambda: iter_arithmetic_drills(seed=_HF_STREAM_SEED), format_arithmetic_row, 8_000),
     # Tier 2: short 1-step word problems (eval_task="gsm8k", <=256 assistant tokens).
-    ("svamp", _iter_svamp, format_svamp_row, 10_000),
+    ("svamp", _iter_svamp, format_svamp_row, 700),
     ("metamath", _iter_metamath, format_metamath_row, 40_000),
     ("orca_math", _iter_orca_math, format_orca_math_row, 30_000),
     # Tier 3: gsm8k-train multi-step math (eval_task="gsm8k", <=384 assistant tokens).
-    ("gsm8k", _iter_gsm8k, format_gsm8k_row, 15_000),
+    ("gsm8k", _iter_gsm8k, format_gsm8k_row, 7_473),
 ]
 
 # Opt-in only via --include-3b-source (backward compatibility): sources with a ~99%
@@ -1646,6 +1874,33 @@ _STAGE3B_ASSISTANT_CAPS: dict[str, int] = {
 # Build driver
 # ---------------------------------------------------------------------------
 
+def _atomic_write_text(path: Path, text: str) -> None:
+    """Atomic tmp+replace text write (P2-26)."""
+    path = Path(path)
+    tmp = path.with_name(path.name + f".{os.getpid()}.tmp")
+    tmp.write_text(text, encoding="utf-8")
+    tmp.replace(path)
+
+
+def _normalized_prompt_key(rec: dict[str, Any]) -> Optional[str]:
+    """Normalized user-prompt key for dedup across sources (P1-5)."""
+    msgs = rec.get("messages")
+    if not isinstance(msgs, list):
+        return None
+    user_parts: list[str] = []
+    for m in msgs:
+        if not isinstance(m, dict):
+            continue
+        if str(m.get("role", "")).strip().lower() == "user":
+            content = strip_task_prompt_wrapper(_clean_text(m.get("content")))
+            norm = normalize_for_contamination(content)
+            if norm:
+                user_parts.append(norm)
+    if not user_parts:
+        return None
+    return hashlib.sha256("\n".join(user_parts).encode("utf-8")).hexdigest()
+
+
 def build_stage_dataset(
     stage: str,
     out_dir: Path,
@@ -1673,6 +1928,8 @@ def build_stage_dataset(
     tag (see _STAGE3B_LEGACY_SOURCES). Every Stage 3b row is stamped with explicit
     `eval_task` and `tier` from _STAGE3B_ROW_META, and per-source assistant-token
     caps from _STAGE3B_ASSISTANT_CAPS implement the staged curriculum.
+    P1-5/P1-28: normalized user-prompt dedup, atomic tmp+replace output, and
+    explicit source_errors accounting (callers must exit non-zero when non-empty).
     """
     if stage == "3a":
         sources = list(_STAGE3A_SOURCES)
@@ -1702,6 +1959,7 @@ def build_stage_dataset(
     out_dir.mkdir(parents=True, exist_ok=True)
     jsonl_path = out_dir / f"stage{stage}.jsonl"
     manifest_path = out_dir / f"stage{stage}_manifest.json"
+    tmp_jsonl_path = jsonl_path.with_name(f"{jsonl_path.name}.{os.getpid()}.build-tmp")
 
     rng = random.Random(seed)
     buffer: list[tuple[dict[str, Any], int, int]] = []
@@ -1715,6 +1973,9 @@ def build_stage_dataset(
         "math_format": math_format,
         "sources": {},
         "totals": {},
+        "source_errors": [],
+        "source_error_count": 0,
+        "dedup_dropped": 0,
     }
     verify_stats = {
         "passed": 0,
@@ -1729,9 +1990,11 @@ def build_stage_dataset(
         extract_answer_fn, is_correct_fn = _load_eval_verifiers()
     total_seen = 0
     total_kept = 0
+    total_dedup_dropped = 0
     assistant_lens: list[int] = []
     total_lens: list[int] = []
     t0 = time.time()
+    seen_prompt_keys: set[str] = set()
     # Track every opened stream so we can exhaust/close them deterministically at the
     # end; abandoning a streaming dataset mid-iteration leaves a pyarrow prefetch thread
     # running and crashes the interpreter at exit ("PyGILState_Release ... must be current").
@@ -1740,7 +2003,7 @@ def build_stage_dataset(
     def _flush_buffer() -> None:
         nonlocal total_kept
         rng.shuffle(buffer)
-        with jsonl_path.open("a", encoding="utf-8") as f:
+        with tmp_jsonl_path.open("a", encoding="utf-8") as f:
             for rec, a_tok, t_tok in buffer:
                 f.write(json.dumps(rec, ensure_ascii=False) + "\n")
                 assistant_lens.append(a_tok)
@@ -1748,9 +2011,10 @@ def build_stage_dataset(
                 total_kept += 1
         buffer.clear()
 
-    # Truncate any previous output so re-runs are deterministic.
-    if jsonl_path.exists():
-        jsonl_path.unlink()
+    # Truncate any previous output/stale tmp so re-runs are deterministic.
+    for stale in (jsonl_path, tmp_jsonl_path):
+        if stale.exists():
+            stale.unlink()
 
     for tag, iter_factory, formatter, default_cap in sources:
         cap = max_per_source if max_per_source is not None else default_cap
@@ -1766,14 +2030,22 @@ def build_stage_dataset(
                 src_max_assistant = min(max_assistant_tokens, tier_cap)
         src_seen = 0
         src_kept = 0
+        src_total_tokens = 0
         reject_reasons: Counter[str] = Counter()
         stream: Any = None
         try:
             stream = iter_factory()
             open_streams.append(stream)
         except Exception as exc:
-            print(f"[stage{stage}][{tag}] FAIL to open stream: {type(exc).__name__}: {exc}", flush=True)
-            stats["sources"][tag] = {"error": f"{type(exc).__name__}: {exc}"}
+            msg = f"{type(exc).__name__}: {exc}"
+            print(f"[stage{stage}][{tag}] FAIL to open stream: {msg}", flush=True)
+            err = {"source": tag, "phase": "open", "error": msg, "seen": 0}
+            stats["source_errors"].append(err)
+            stats["source_error_count"] = len(stats["source_errors"])
+            stats["sources"][tag] = {
+                "seen": 0, "kept": 0, "pass_rate": 0.0,
+                "reject_reasons": {}, "error": msg,
+            }
             continue
         try:
             for row in stream:
@@ -1803,6 +2075,11 @@ def build_stage_dataset(
                     reject_reasons["filtered"] += 1
                     continue
                 rec, a_tok, t_tok = out
+                pkey = _normalized_prompt_key(rec)
+                if pkey is not None and pkey in seen_prompt_keys:
+                    reject_reasons["duplicate_prompt"] += 1
+                    total_dedup_dropped += 1
+                    continue
                 if stage == "3b":
                     # Stamp the explicit eval_task + tier contract on every 3b row.
                     meta = _STAGE3B_ROW_META.get(tag)
@@ -1819,18 +2096,28 @@ def build_stage_dataset(
                     is_correct_fn=is_correct_fn,
                 ):
                     continue
+                if pkey is not None:
+                    seen_prompt_keys.add(pkey)
                 buffer.append((rec, a_tok, t_tok))
                 src_kept += 1
+                src_total_tokens += int(t_tok)
                 if len(buffer) >= shuffle_buffer:
                     _flush_buffer()
         except Exception as exc:
-            print(f"[stage{stage}][{tag}] stream error after {src_seen} rows: "
-                  f"{type(exc).__name__}: {exc}", flush=True)
+            msg = f"{type(exc).__name__}: {exc}"
+            print(f"[stage{stage}][{tag}] stream error after {src_seen} rows: {msg}", flush=True)
             reject_reasons[f"stream_error:{type(exc).__name__}"] += 1
+            err = {
+                "source": tag, "phase": "stream", "error": msg,
+                "seen": src_seen, "kept": src_kept,
+            }
+            stats["source_errors"].append(err)
+            stats["source_error_count"] = len(stats["source_errors"])
         stats["sources"][tag] = {
             "seen": src_seen,
             "kept": src_kept,
             "pass_rate": round(src_kept / float(src_seen), 4) if src_seen else 0.0,
+            "tokens": src_total_tokens,
             "reject_reasons": dict(reject_reasons),
         }
         if verbose:
@@ -1851,13 +2138,19 @@ def build_stage_dataset(
     gc.collect()
 
     _flush_buffer()
+    if tmp_jsonl_path.exists():
+        tmp_jsonl_path.replace(jsonl_path)
+    else:
+        jsonl_path.write_text("", encoding="utf-8")
 
     stats["totals"] = {
         "seen": total_seen,
         "kept": total_kept,
         "pass_rate": round(total_kept / float(total_seen), 4) if total_seen else 0.0,
+        "dedup_dropped": total_dedup_dropped,
         "assistant_token_percentiles": _token_percentiles(assistant_lens),
         "total_token_percentiles": _token_percentiles(total_lens),
+        "total_tokens": sum(total_lens),
         "build_seconds": round(time.time() - t0, 1),
     }
     stats["eval_items_indexed"] = (
@@ -1865,12 +2158,11 @@ def build_stage_dataset(
     )
     if verify_outcomes:
         stats["verify"] = verify_stats
-    manifest_path.write_text(json.dumps(stats, indent=2), encoding="utf-8")
+    _atomic_write_text(manifest_path, json.dumps(stats, indent=2))
     if verbose:
         print(f"[stage{stage}] wrote {total_kept} records -> {jsonl_path}", flush=True)
         print(f"[stage{stage}] manifest -> {manifest_path}", flush=True)
     return stats
-
 
 # ---------------------------------------------------------------------------
 # Stage 3a replay mixing (general-instruct slice inside Stage 3b)
@@ -2032,7 +2324,9 @@ def validate_replay_record(
     if not isinstance(msgs, list) or len(msgs) < 2:
         return False
     has_user = False
+    has_assistant = False
     total_toks = 0
+    last_non_system_role: Optional[str] = None
     for m in msgs:
         if not isinstance(m, dict):
             return False
@@ -2040,6 +2334,16 @@ def validate_replay_record(
         content = _clean_text(m.get("content"))
         if role not in ("system", "user", "assistant") or not content:
             return False
+        if role == "system":
+            if last_non_system_role is not None:
+                return False
+        else:
+            if last_non_system_role is None:
+                if role != "user":
+                    return False
+            elif role == last_non_system_role:
+                return False
+            last_non_system_role = role
         if _has_forbidden_tokens(content):
             return False
         if full_hygiene:
@@ -2054,6 +2358,8 @@ def validate_replay_record(
             has_user = True
             if contamination_filter is not None and contamination_filter.is_contaminated(content):
                 return False
+        elif role == "assistant":
+            has_assistant = True
         if full_hygiene and tokenizer is not None:
             n_tok = count_tokens(tokenizer, content)
             if role == "assistant":
@@ -2062,7 +2368,7 @@ def validate_replay_record(
             total_toks += n_tok + 6  # ChatML header/im_end/newline overhead per turn
             if max_total_tokens is not None and total_toks > max_total_tokens:
                 return False
-    if not has_user:
+    if not (has_user and has_assistant):
         return False
     return str(msgs[-1].get("role", "")).strip().lower() == "assistant"
 
@@ -2160,6 +2466,8 @@ def mix_stage3a_replay_into_stage3b(
     stage3a_path = Path(stage3a_path)
     if frac <= 0.0:
         return None
+    if frac >= 1.0:
+        raise ValueError(f"stage3a replay frac must be < 1.0, got {frac}")
     if not stage3b_path.is_file() or not stage3a_path.is_file():
         return None
     n_b = count_jsonl_rows(stage3b_path)
@@ -2224,7 +2532,7 @@ def update_stage3b_manifest_with_replay(
         return
     manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
     manifest["replay"] = replay_stats
-    manifest_path.write_text(json.dumps(manifest, indent=2), encoding="utf-8")
+    _atomic_write_text(manifest_path, json.dumps(manifest, indent=2))
 
 
 def update_stage_manifest_section(
@@ -2236,7 +2544,7 @@ def update_stage_manifest_section(
         return
     manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
     manifest[section] = stats
-    manifest_path.write_text(json.dumps(manifest, indent=2), encoding="utf-8")
+    _atomic_write_text(manifest_path, json.dumps(manifest, indent=2))
 
 
 # ---------------------------------------------------------------------------
@@ -2294,6 +2602,10 @@ def _iter_raw_text_file_rows(paths: Iterable[str]) -> Iterator[str]:
                 yield "\n".join(doc_lines)
 
 
+def _eos_suffix_for(tokenizer, eos_token: str = "<|endoftext|>") -> str:
+    return f" {eos_token}" if eos_token else ""
+
+
 def iter_raw_text_replay_rows(
     tokenizer,
     *,
@@ -2307,11 +2619,22 @@ def iter_raw_text_replay_rows(
     contamination_filter: Optional[ContaminationFilter] = None,
     seed: int = 42,
     reject_reasons: Optional[Counter] = None,
+    append_eos: bool = True,
+    eos_token: str = "<|endoftext|>",
 ) -> Iterator[dict[str, Any]]:
-    """Yield validated raw-text replay rows ({"raw_text", "source"})."""
+    """Yield validated raw-text replay rows ({"raw_text", "source"}).
+
+    P1-8: by default the supervised `<|endoftext|>` EOS suffix is appended so
+    raw-text replay teaches stop/termination calibration (train_sft encodes the
+    raw_text string verbatim and supervises every token after index 0).
+    """
     def _reject(reason: str) -> None:
         if reject_reasons is not None:
             reject_reasons[reason] += 1
+
+    eos_suffix = _eos_suffix_for(tokenizer, eos_token) if append_eos else ""
+    eos_toks = count_tokens(tokenizer, eos_suffix) if eos_suffix else 0
+    seen_texts: set[str] = set()
 
     def _emit(text: str) -> Optional[dict[str, Any]]:
         text = _clean_text(text)
@@ -2328,14 +2651,28 @@ def iter_raw_text_replay_rows(
         if n < min_tokens:
             _reject("too_short")
             return None
-        fitted = _fit_text_to_token_budget(tokenizer, text, max_tokens)
+        fitted = _fit_text_to_token_budget(tokenizer, text, max(1, max_tokens - eos_toks))
         if fitted is None:
             _reject("too_long")
+            return None
+        fitted = _clean_text(fitted)
+        if not fitted:
+            _reject("empty")
+            return None
+        norm = normalize_for_contamination(fitted)
+        if norm and norm in seen_texts:
+            _reject("duplicate_prompt")
             return None
         if contamination_filter is not None and contamination_filter.is_contaminated(fitted):
             _reject("contaminated")
             return None
-        return {"raw_text": fitted, "source": _RAW_TEXT_SOURCE_TAG}
+        if norm:
+            seen_texts.add(norm)
+        final_text = fitted + eos_suffix
+        if _has_forbidden_tokens(final_text.split("<|endoftext|>")[0]):
+            _reject("forbidden_tokens")
+            return None
+        return {"raw_text": final_text, "source": _RAW_TEXT_SOURCE_TAG}
 
     if files:
         for text in _iter_raw_text_file_rows(files):
@@ -2351,9 +2688,14 @@ def iter_raw_text_replay_rows(
 
 
 def _mc_hellaswag(row: dict[str, Any]) -> Optional[tuple[str, str]]:
-    ctx_a = _clean_text(row.get("ctx_a"))
-    ctx_b = _clean_text(row.get("ctx_b"))
+    """HellaSwag row -> exact eval_mc.py prompt/choice convention (P1-4).
+
+    eval_mc builds `_clean_hellaswag(f"{activity}: {ctx_a} {ctx_b.capitalize()}")`
+    and scores choices as `" " + _clean_hellaswag(ending)`.
+    """
     activity = _clean_text(row.get("activity_label"))
+    ctx_a = _clean_text(row.get("ctx_a"))
+    ctx_b = _clean_text(row.get("ctx_b")).capitalize()
     endings = row.get("endings") or []
     try:
         label = int(row.get("label"))
@@ -2361,12 +2703,14 @@ def _mc_hellaswag(row: dict[str, Any]) -> Optional[tuple[str, str]]:
         return None
     if not (ctx_a or ctx_b) or not isinstance(endings, list) or not (0 <= label < len(endings)):
         return None
-    prompt = f"{activity}: {ctx_a} {ctx_b}".strip() if activity else f"{ctx_a} {ctx_b}".strip()
-    completion = _clean_text(endings[label])
-    return (prompt, completion) if prompt and completion else None
+    raw_ctx = f"{activity}: {ctx_a} {ctx_b}" if activity else f"{ctx_a} {ctx_b}"
+    prompt = _clean_hellaswag(raw_ctx.strip())
+    completion = " " + _clean_hellaswag(_clean_text(endings[label]))
+    return (prompt, completion) if prompt and completion.strip() else None
 
 
 def _mc_piqa(row: dict[str, Any]) -> Optional[tuple[str, str]]:
+    """PIQA row -> eval_mc wrapper `Question: {goal}\nAnswer:` + leading space."""
     goal = _clean_text(row.get("goal"))
     sol1 = _clean_text(row.get("sol1"))
     sol2 = _clean_text(row.get("sol2"))
@@ -2376,10 +2720,13 @@ def _mc_piqa(row: dict[str, Any]) -> Optional[tuple[str, str]]:
         return None
     if not goal or not sol1 or not sol2 or label not in (0, 1):
         return None
-    return (goal, sol1 if label == 0 else sol2)
+    prompt = f"Question: {goal}\nAnswer:"
+    completion = " " + (sol1 if label == 0 else sol2)
+    return (prompt, completion)
 
 
 def _mc_arc(row: dict[str, Any]) -> Optional[tuple[str, str]]:
+    """ARC row -> eval_mc wrapper `Question: {question}\nAnswer:` + leading-space gold text."""
     q = _clean_text(row.get("question"))
     choices = row.get("choices")
     if not isinstance(choices, dict):
@@ -2401,30 +2748,38 @@ def _mc_arc(row: dict[str, Any]) -> Optional[tuple[str, str]]:
             return None
     if not (0 <= idx < len(texts)):
         return None
-    options = "\n".join(f"({chr(ord('A') + i)}) {_clean_text(t)}" for i, t in enumerate(texts[:10]))
-    prompt = f"{q}\nOptions:\n{options}" if options else q
-    completion = _clean_text(texts[idx])
-    return (prompt, completion) if completion else None
+    prompt = f"Question: {q}\nAnswer:"
+    completion = " " + _clean_text(texts[idx])
+    return (prompt, completion) if completion.strip() else None
 
 
 def _mc_winogrande(row: dict[str, Any]) -> Optional[tuple[str, str]]:
+    """WinoGrande row -> eval_mc sentinel scoring convention (prefix+option / suffix)."""
     sent = _clean_text(row.get("sentence"))
     o1 = _clean_text(row.get("option1"))
     o2 = _clean_text(row.get("option2"))
     ans = _clean_text(row.get("answer"))
     if not sent or not o1 or not o2 or ans not in ("1", "2"):
         return None
-    return (sent, o1 if ans == "1" else o2)
+    idx = sent.find("_")
+    if idx == -1:
+        return None
+    prefix, suffix = sent[:idx], sent[idx + 1:]
+    gold_opt = o1 if ans == "1" else o2
+    prompt = f"{prefix}{gold_opt}"
+    completion = suffix
+    return (prompt, completion) if prompt and completion else None
 
 
 def _mc_sciq(row: dict[str, Any]) -> Optional[tuple[str, str]]:
+    """SciQ row -> eval_mc wrapper + leading-space completion (P1-4)."""
     support = _clean_text(row.get("support"))
     q = _clean_text(row.get("question"))
     correct = _clean_text(row.get("correct_answer"))
     if not support or not q or not correct:
         return None
     prompt = f"{support.lstrip()}\nQuestion: {q}\nAnswer:"
-    return (prompt, correct)
+    return (prompt, " " + correct)
 
 
 # Built-in MC replay sources: TRAIN splits only (evals use validation/test; the
@@ -2448,14 +2803,21 @@ def iter_mc_replay_rows(
     contamination_filter: Optional[ContaminationFilter] = None,
     seed: int = 42,
     reject_reasons: Optional[Counter] = None,
+    append_eos: bool = True,
+    eos_token: str = "<|endoftext|>",
 ) -> Iterator[dict[str, Any]]:
-    """Yield validated MC replay rows ({"raw_prompt", "raw_completion", "source",
-    "eval_task": "chat"}). Local JSONL files provide raw_prompt/raw_completion (or
-    prompt/completion) rows; otherwise the built-in HF train-split sources are used.
+    """Yield validated MC replay rows, round-robin balanced across sources (P1-4/P1-8).
+
+    Local JSONL files provide raw_prompt/raw_completion (or prompt/completion) rows;
+    otherwise the built-in HF train-split sources are streamed in a per-source
+    round-robin so one huge source (hellaswag) cannot dominate the replay trough.
     """
     def _reject(reason: str) -> None:
         if reject_reasons is not None:
             reject_reasons[reason] += 1
+
+    eos_suffix = _eos_suffix_for(tokenizer, eos_token) if append_eos else ""
+    eos_toks = count_tokens(tokenizer, eos_suffix) if eos_suffix else 0
 
     def _emit(prompt: str, completion: str) -> Optional[dict[str, Any]]:
         prompt = _clean_text(prompt)
@@ -2466,7 +2828,12 @@ def iter_mc_replay_rows(
         if _has_forbidden_tokens(prompt) or _has_forbidden_tokens(completion):
             _reject("forbidden_tokens")
             return None
-        if count_tokens(tokenizer, prompt) + count_tokens(tokenizer, completion) > max_tokens:
+        if (
+            count_tokens(tokenizer, prompt)
+            + count_tokens(tokenizer, completion)
+            + eos_toks
+            > max_tokens
+        ):
             _reject("too_long")
             return None
         if contamination_filter is not None and (
@@ -2476,44 +2843,86 @@ def iter_mc_replay_rows(
         ):
             _reject("contaminated")
             return None
+        final_completion = completion
+        if eos_suffix and not final_completion.rstrip().endswith(eos_token):
+            final_completion = final_completion + eos_suffix
         return {
             "raw_prompt": prompt,
-            "raw_completion": completion,
+            "raw_completion": final_completion,
             "source": _MC_SOURCE_TAG,
             "eval_task": "chat",
         }
 
+    def _iter_file(path_str: str) -> Iterator[dict[str, Any]]:
+        p = Path(path_str)
+        if not p.is_file():
+            return
+        for rec in iter_jsonl_rows(p):
+            prompt = _clean_text(rec.get("raw_prompt") or rec.get("prompt"))
+            completion = _clean_text(rec.get("raw_completion") or rec.get("completion"))
+            if not prompt or not completion:
+                _reject("missing_fields")
+                continue
+            out = _emit(prompt, completion)
+            if out is not None:
+                yield out
+
+    def _iter_hf_source(
+        tag: str,
+        ds_id: str,
+        config: Optional[str],
+        split: str,
+        builder: Callable[[dict[str, Any]], Optional[tuple[str, str]]],
+    ) -> Iterator[dict[str, Any]]:
+        stream = _stream_hf(ds_id, config, split, seed=seed)
+        try:
+            for row in stream:
+                try:
+                    built = builder(row)
+                except Exception as exc:
+                    _reject(f"{tag}:builder_error:{type(exc).__name__}")
+                    continue
+                if built is None:
+                    _reject(f"{tag}:unparseable")
+                    continue
+                out = _emit(built[0], built[1])
+                if out is not None:
+                    yield out
+        finally:
+            close = getattr(stream, "close", None)
+            if callable(close):
+                try:
+                    close()
+                except Exception:
+                    pass
+
+    active: list[tuple[str, Iterator[dict[str, Any]]]] = []
     if files:
-        for path in files:
+        for idx, path in enumerate(files):
             p = Path(path)
             if not p.is_file():
                 continue
-            for rec in iter_jsonl_rows(p):
-                prompt = _clean_text(rec.get("raw_prompt") or rec.get("prompt"))
-                completion = _clean_text(rec.get("raw_completion") or rec.get("completion"))
-                if not prompt or not completion:
-                    _reject("missing_fields")
-                    continue
-                out = _emit(prompt, completion)
-                if out is not None:
-                    yield out
-        return
-    if use_hf:
+            active.append((p.name or f"file{idx}", _iter_file(str(p))))
+    elif use_hf:
         for tag, ds_id, config, split, builder in _MC_REPLAY_HF_SOURCES:
-            try:
-                stream = _stream_hf(ds_id, config, split, seed=seed)
-                for row in stream:
-                    built = builder(row)
-                    if built is None:
-                        _reject(f"{tag}:unparseable")
-                        continue
-                    out = _emit(built[0], built[1])
-                    if out is not None:
-                        yield out
-            except Exception as exc:
-                _reject(f"{tag}:stream_error:{type(exc).__name__}")
-                print(f"[mc-replay][warn] {tag} stream failed: {type(exc).__name__}: {exc}", flush=True)
-
+            active.append((tag, _iter_hf_source(tag, ds_id, config, split, builder)))
+    pos = 0
+    while active:
+        if pos >= len(active):
+            pos = 0
+        tag, it = active[pos]
+        try:
+            out = next(it)
+        except StopIteration:
+            active.pop(pos)
+            continue
+        except Exception as exc:
+            _reject(f"{tag}:stream_error:{type(exc).__name__}")
+            print(f"[mc-replay][warn] {tag} stream failed: {type(exc).__name__}: {exc}", flush=True)
+            active.pop(pos)
+            continue
+        yield out
+        pos += 1
 
 def _reservoir_sample_valid_rows(
     rows: Iterable[dict[str, Any]],
@@ -2643,6 +3052,103 @@ def mix_raw_mc_replay_into_stage_file(
         "exact_mc_fraction": exact_mc,
         "seed": seed,
     }
+
+
+# ---------------------------------------------------------------------------
+# Final manifest reconciliation (final per-source rows + token counts)
+# ---------------------------------------------------------------------------
+
+def _record_token_count(rec: dict[str, Any], tokenizer) -> int:
+    """Count tokens for one finalized dataset row."""
+    if callable(getattr(tokenizer, "encode", None)):
+        def count(text: str) -> int:
+            return count_tokens(tokenizer, text)
+    else:
+        def count(text: str) -> int:
+            return len(str(text or "").split())
+
+    if "raw_text" in rec:
+        return count(_clean_text(rec.get("raw_text")))
+    if "raw_prompt" in rec and "raw_completion" in rec:
+        return count(_clean_text(rec.get("raw_prompt"))) + count(
+            _clean_text(rec.get("raw_completion"))
+        )
+    msgs = rec.get("messages")
+    if isinstance(msgs, list):
+        total = 0
+        for m in msgs:
+            if isinstance(m, dict):
+                total += count(_clean_text(m.get("content"))) + 6
+        return total
+    return count(json.dumps(rec, ensure_ascii=False))
+
+
+def summarize_stage_file(stage_path: Path, tokenizer) -> dict[str, Any]:
+    """Compute final per-source row counts and token totals for a stage JSONL."""
+    stage_path = Path(stage_path)
+    exact = callable(getattr(tokenizer, "encode", None))
+    by_source: dict[str, dict[str, Any]] = {}
+    total_rows = 0
+    total_tokens = 0
+    if stage_path.is_file():
+        for rec in iter_jsonl_rows(stage_path):
+            src = str(rec.get("source") or "unknown")
+            toks = _record_token_count(rec, tokenizer)
+            entry = by_source.setdefault(
+                src,
+                {"rows": 0, "tokens": 0, "exact_tokens": bool(exact)},
+            )
+            entry["rows"] += 1
+            entry["tokens"] += int(toks)
+            total_rows += 1
+            total_tokens += int(toks)
+    return {
+        "rows": total_rows,
+        "tokens": total_tokens,
+        "token_count_method": "tokenizer_encode" if exact else "word_count_estimate",
+        "sources": dict(sorted(by_source.items())),
+    }
+
+
+def finalize_stage_manifest(out_dir: Path, stage: str, tokenizer) -> Optional[dict[str, Any]]:
+    """Reconcile exact replay fractions against the FINAL file and record source stats.
+
+    P1-5: after all replay mixing, the requested stage3a/raw/MC fractions are
+    fractions of the FINAL rows. Recompute exact fractions from the final file
+    and record per-source row + token counts atomically in the manifest.
+    """
+    out_dir = Path(out_dir)
+    manifest_path = out_dir / f"stage{stage}_manifest.json"
+    stage_path = out_dir / f"stage{stage}.jsonl"
+    if not manifest_path.is_file():
+        return None
+    summary = summarize_stage_file(stage_path, tokenizer)
+    total = max(0, int(summary["rows"]))
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    if "replay" in manifest and isinstance(manifest["replay"], dict):
+        r = manifest["replay"]
+        if "replay_rows_kept" in r:
+            kept = int(r.get("replay_rows_kept", 0))
+            r["final_rows"] = total
+            r["exact_replay_fraction"] = round(kept / float(total), 6) if total else 0.0
+    if "raw_mc_replay" in manifest and isinstance(manifest["raw_mc_replay"], dict):
+        rm = manifest["raw_mc_replay"]
+        raw_kept = int(rm.get("raw_rows_kept", 0))
+        mc_kept = int(rm.get("mc_rows_kept", 0))
+        rm["final_rows"] = total
+        rm["exact_raw_fraction"] = round(raw_kept / float(total), 6) if total else 0.0
+        rm["exact_mc_fraction"] = round(mc_kept / float(total), 6) if total else 0.0
+    manifest["final"] = summary
+    manifest["final_rows"] = total
+    manifest["final_tokens"] = int(summary["tokens"])
+    manifest["final_source_rows"] = {
+        src: int(info["rows"]) for src, info in summary["sources"].items()
+    }
+    manifest["final_source_tokens"] = {
+        src: int(info["tokens"]) for src, info in summary["sources"].items()
+    }
+    _atomic_write_text(manifest_path, json.dumps(manifest, indent=2))
+    return manifest
 
 
 # ---------------------------------------------------------------------------
@@ -2783,6 +3289,10 @@ def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
     p.add_argument("--no-mc-replay-hf", action="store_true",
                    help="Disable the built-in HF train-split MC replay sources.")
     p.add_argument("--mc-replay-max-tokens", type=int, default=512)
+    p.add_argument("--replay-append-eos", action=argparse.BooleanOptionalAction, default=True,
+                   help="Append/supervise the `<|endoftext|>` EOS suffix on raw-text and "
+                        "MC replay rows consistently with train_sft.py (default: True; "
+                        "P1-8 stop/termination calibration).")
     return p.parse_args(argv)
 
 
@@ -2801,6 +3311,12 @@ def main(argv: Optional[list[str]] = None) -> None:
     contamination_filter: Optional[ContaminationFilter] = None
     if not args.no_decontam:
         tasks = [t.strip() for t in args.eval_tasks.split(",") if t.strip()]
+        if not tasks and not str(getattr(args, "eval_cache_dir", "") or "").strip():
+            raise SystemExit(
+                "prepare_stage3_sft: --eval-tasks is empty and no --eval-cache-dir was "
+                "given; refusing to silently disable decontamination (pass --no-decontam "
+                "to explicitly opt out)."
+            )
         # P1-6: an explicitly requested --eval-tasks entry must index or abort.
         raw_argv = list(argv) if argv is not None else sys.argv[1:]
         eval_tasks_explicit = any(
@@ -2826,8 +3342,9 @@ def main(argv: Optional[list[str]] = None) -> None:
             )
 
     stages = ["3a", "3b"] if args.stage == "both" else [args.stage]
+    stage_stats: dict[str, dict[str, Any]] = {}
     for stage in stages:
-        build_stage_dataset(
+        stage_stats[stage] = build_stage_dataset(
             stage,
             out_dir,
             tokenizer,
@@ -2845,116 +3362,182 @@ def main(argv: Optional[list[str]] = None) -> None:
             math_format=args.math_format,
             include_sources=[t for t in args.include_3b_source.split(",") if t.strip()],
         )
-
-    # Stage 3a replay slice inside the freshly built stage3b.jsonl.
-    if "3b" in stages and args.stage3a_replay_frac > 0.0:
-        replay_dir = Path(args.replay_from) if args.replay_from else out_dir
-        stage3a_path = replay_dir / "stage3a.jsonl"
-        stage3b_path = out_dir / "stage3b.jsonl"
-        if stage3a_path.is_file() and stage3b_path.is_file():
-            # Re-apply the same assistant-token cap the 3b build used for replay rows.
-            replay_max_assistant = args.max_assistant_tokens if args.max_assistant_tokens is not None else 768
-            replay_stats = mix_stage3a_replay_into_stage3b(
-                stage3b_path,
-                stage3a_path,
-                args.stage3a_replay_frac,
-                seed=args.seed,
-                shuffle_buffer=args.shuffle_buffer,
-                contamination_filter=contamination_filter,
-                full_hygiene=args.replay_full_hygiene,
-                tokenizer=tokenizer,
-                max_assistant_tokens=replay_max_assistant,
-                max_total_tokens=args.max_total_tokens,
-                top_up=True,
-            )
-            if replay_stats is not None:
-                update_stage3b_manifest_with_replay(
-                    out_dir / "stage3b_manifest.json", replay_stats
-                )
+    # P1-28: any source stream open/mid-stream error is fatal (exit 1), never
+    # masked behind a successful unconditional os._exit(0).
+    error_stages = {
+        st: stats.get("source_errors", [])
+        for st, stats in stage_stats.items()
+        if stats.get("source_error_count") or stats.get("source_errors")
+    }
+    if error_stages:
+        for st, errs in error_stages.items():
+            for err in errs:
                 print(
-                    f"[stage3b][replay] mixed {replay_stats['replay_rows_kept']} stage3a rows "
-                    f"into stage3b.jsonl (exact replay fraction "
-                    f"{replay_stats['exact_replay_fraction']}, target "
-                    f"{'met' if replay_stats['replay_target_met'] else 'NOT MET - pool exhausted'})",
+                    f"[stage{st}] SOURCE ERROR ({err.get('phase')}) "
+                    f"{err.get('source')}: {err.get('error')}",
                     flush=True,
                 )
-        else:
-            print(
-                f"[stage3b][replay][warn] stage3a.jsonl not found in {replay_dir}; "
-                "skipping replay mixing",
-                flush=True,
-            )
+        sys.stdout.flush()
+        sys.stderr.flush()
+        raise SystemExit(1)
 
-    # Raw-text + MC replay into every built stage JSONL (both stages get the mix).
+    p_frac = float(args.stage3a_replay_frac) if "3b" in stages else 0.0
     raw_frac = float(args.raw_text_replay_frac)
     mc_frac = float(args.mc_replay_frac)
-    if raw_frac > 0.0 or mc_frac > 0.0:
-        if raw_frac + mc_frac >= 0.9:
-            raise SystemExit(
-                "prepare_stage3_sft: --raw-text-replay-frac + --mc-replay-frac must be < 0.9; "
-                f"got {raw_frac} + {mc_frac}"
+    if p_frac >= 1.0:
+        raise SystemExit(f"prepare_stage3_sft: --stage3a-replay-frac must be < 1.0; got {p_frac}")
+    if raw_frac + mc_frac >= 0.9 or p_frac + raw_frac + mc_frac >= 0.9:
+        raise SystemExit(
+            "prepare_stage3_sft: replay fractions (stage3a + raw + mc) must sum to < 0.9 "
+            f"(got {p_frac} + {raw_frac} + {mc_frac})"
+        )
+    replay_dir = Path(args.replay_from) if args.replay_from else out_dir
+    stage3a_replay_path = replay_dir / "stage3a.jsonl"
+    stage3b_replay_path = out_dir / "stage3b.jsonl"
+    will_replay = bool(
+        "3b" in stages
+        and p_frac > 0.0
+        and stage3a_replay_path.is_file()
+        and stage3b_replay_path.is_file()
+    )
+    if "3b" in stages and p_frac > 0.0 and not will_replay:
+        print(
+            f"[stage3b][replay][warn] stage3a.jsonl not found in {replay_dir}; "
+            "skipping replay mixing",
+            flush=True,
+        )
+
+    raw_files = [p.strip() for p in args.raw_text_files.split(",") if p.strip()]
+    mc_files = [p.strip() for p in args.mc_replay_files.split(",") if p.strip()]
+    use_raw_hf = (not raw_files) and (not args.no_raw_text_hf) and bool(args.raw_text_hf_dataset)
+    use_mc_hf = (not mc_files) and (not args.no_mc_replay_hf)
+    append_eos = bool(getattr(args, "replay_append_eos", True))
+
+    def _mix_raw_mc_for_stage(stage: str, r_frac: float, m_frac: float) -> None:
+        if r_frac <= 0.0 and m_frac <= 0.0:
+            return
+        stage_path = out_dir / f"stage{stage}.jsonl"
+        if not stage_path.is_file():
+            return
+        reject_reasons: Counter = Counter()
+        raw_iter = (
+            iter_raw_text_replay_rows(
+                tokenizer,
+                files=raw_files,
+                hf_dataset=args.raw_text_hf_dataset if use_raw_hf else "",
+                hf_config=args.raw_text_hf_config or None,
+                hf_split=args.raw_text_hf_split,
+                hf_field=args.raw_text_hf_field,
+                min_tokens=args.raw_text_min_tokens,
+                max_tokens=args.raw_text_max_tokens,
+                contamination_filter=contamination_filter,
+                seed=args.seed,
+                reject_reasons=reject_reasons,
+                append_eos=append_eos,
             )
-        raw_files = [p.strip() for p in args.raw_text_files.split(",") if p.strip()]
-        mc_files = [p.strip() for p in args.mc_replay_files.split(",") if p.strip()]
-        use_raw_hf = (not raw_files) and (not args.no_raw_text_hf) and bool(args.raw_text_hf_dataset)
-        use_mc_hf = (not mc_files) and (not args.no_mc_replay_hf)
-        for stage in stages:
-            stage_path = out_dir / f"stage{stage}.jsonl"
-            if not stage_path.is_file():
-                continue
-            reject_reasons: Counter = Counter()
-            raw_iter = (
-                iter_raw_text_replay_rows(
-                    tokenizer,
-                    files=raw_files,
-                    hf_dataset=args.raw_text_hf_dataset if use_raw_hf else "",
-                    hf_config=args.raw_text_hf_config or None,
-                    hf_split=args.raw_text_hf_split,
-                    hf_field=args.raw_text_hf_field,
-                    min_tokens=args.raw_text_min_tokens,
-                    max_tokens=args.raw_text_max_tokens,
-                    contamination_filter=contamination_filter,
-                    seed=args.seed,
-                    reject_reasons=reject_reasons,
-                )
-                if raw_frac > 0.0
-                else iter(())
+            if r_frac > 0.0
+            else iter(())
+        )
+        mc_iter = (
+            iter_mc_replay_rows(
+                tokenizer,
+                files=mc_files,
+                use_hf=use_mc_hf,
+                max_tokens=args.mc_replay_max_tokens,
+                contamination_filter=contamination_filter,
+                seed=args.seed,
+                reject_reasons=reject_reasons,
+                append_eos=append_eos,
             )
-            mc_iter = (
-                iter_mc_replay_rows(
-                    tokenizer,
-                    files=mc_files,
-                    use_hf=use_mc_hf,
-                    max_tokens=args.mc_replay_max_tokens,
-                    contamination_filter=contamination_filter,
-                    seed=args.seed,
-                    reject_reasons=reject_reasons,
-                )
-                if mc_frac > 0.0
-                else iter(())
-            )
-            replay_stats = mix_raw_mc_replay_into_stage_file(
+            if m_frac > 0.0
+            else iter(())
+        )
+        try:
+            stats = mix_raw_mc_replay_into_stage_file(
                 stage_path,
                 raw_rows=raw_iter,
                 mc_rows=mc_iter,
-                raw_frac=raw_frac,
-                mc_frac=mc_frac,
+                raw_frac=r_frac,
+                mc_frac=m_frac,
                 seed=args.seed,
                 shuffle_buffer=args.shuffle_buffer,
             )
-            if replay_stats is not None:
-                replay_stats["reject_reasons"] = dict(reject_reasons)
-                update_stage_manifest_section(
-                    out_dir / f"stage{stage}_manifest.json", "raw_mc_replay", replay_stats
-                )
-                print(
-                    f"[stage{stage}][raw-mc-replay] mixed raw={replay_stats['raw_rows_kept']} "
-                    f"mc={replay_stats['mc_rows_kept']} rows into {stage_path.name} "
-                    f"(exact raw frac {replay_stats['exact_raw_fraction']}, "
-                    f"mc frac {replay_stats['exact_mc_fraction']}; targets "
-                    f"{'met' if replay_stats['raw_target_met'] and replay_stats['mc_target_met'] else 'NOT fully met'})",
-                    flush=True,
-                )
+        except Exception as exc:
+            print(
+                f"[stage{stage}][raw-mc-replay] SOURCE ERROR: "
+                f"{type(exc).__name__}: {exc}",
+                flush=True,
+            )
+            raise SystemExit(1) from exc
+        if stats is not None:
+            stats["reject_reasons"] = dict(reject_reasons)
+            stats["effective_raw_frac_vs_intermediate"] = r_frac
+            stats["effective_mc_frac_vs_intermediate"] = m_frac
+            stats["append_eos"] = append_eos
+            stats["eos_token"] = "<|endoftext|>" if append_eos else ""
+            stats["eos_token_id"] = 248044 if append_eos else None
+            update_stage_manifest_section(
+                out_dir / f"stage{stage}_manifest.json", "raw_mc_replay", stats
+            )
+            print(
+                f"[stage{stage}][raw-mc-replay] mixed raw={stats['raw_rows_kept']} "
+                f"mc={stats['mc_rows_kept']} rows into {stage_path.name} "
+                f"(exact final fractions recorded in manifest; targets "
+                f"{'met' if stats['raw_target_met'] and stats['mc_target_met'] else 'NOT fully met'})",
+                flush=True,
+            )
+
+    # P1-5: make every requested fraction a fraction of the FINAL file.
+    # If stage3a replay p applies to stage3b, first mix raw/mc relative to the
+    # intermediate pre-replay file with adjusted fracs r/(1-p), m/(1-p). After
+    # stage3a replay p is applied, final raw/mc/replay fractions are exactly
+    # r, m, p of the final rows. Stage 3a replay reads the pure stage3a chat
+    # rows BEFORE raw/mc are mixed into stage3a.
+    if will_replay:
+        denom = 1.0 - p_frac
+        adj_r = raw_frac / denom
+        adj_m = mc_frac / denom
+        if adj_r + adj_m >= 0.9:
+            raise SystemExit(
+                "prepare_stage3_sft: adjusted raw/mc fractions exceed bounds after "
+                f"stage3a replay reconciliation (p={p_frac}, raw={raw_frac}, mc={mc_frac})"
+            )
+        _mix_raw_mc_for_stage("3b", adj_r, adj_m)
+        replay_max_assistant = (
+            args.max_assistant_tokens if args.max_assistant_tokens is not None else 512
+        )
+        replay_stats = mix_stage3a_replay_into_stage3b(
+            stage3b_replay_path,
+            stage3a_replay_path,
+            p_frac,
+            seed=args.seed,
+            shuffle_buffer=args.shuffle_buffer,
+            contamination_filter=contamination_filter,
+            full_hygiene=args.replay_full_hygiene,
+            tokenizer=tokenizer,
+            max_assistant_tokens=replay_max_assistant,
+            max_total_tokens=args.max_total_tokens,
+            top_up=True,
+        )
+        if replay_stats is not None:
+            update_stage3b_manifest_with_replay(
+                out_dir / "stage3b_manifest.json", replay_stats
+            )
+            print(
+                f"[stage3b][replay] mixed {replay_stats['replay_rows_kept']} stage3a rows "
+                f"into stage3b.jsonl (target fraction {p_frac}; exact final fraction "
+                f"recorded in manifest; target "
+                f"{'met' if replay_stats['replay_target_met'] else 'NOT MET - pool exhausted'})",
+                flush=True,
+            )
+        if "3a" in stages:
+            _mix_raw_mc_for_stage("3a", raw_frac, mc_frac)
+    else:
+        for stage in stages:
+            _mix_raw_mc_for_stage(stage, raw_frac, mc_frac)
+
+    for stage in stages:
+        finalize_stage_manifest(out_dir, stage, tokenizer)
 
     # datasets' streaming iteration prefetches shards on a ThreadPoolExecutor; if a
     # stream was abandoned mid-shard, an in-flight HTTP request can still be running
@@ -2962,14 +3545,15 @@ def main(argv: Optional[list[str]] = None) -> None:
     # "Fatal Python error: PyGILState_Release: thread state ... must be current".
     # All outputs are already written and flushed at this point, so exit immediately
     # after a short grace period instead of running interpreter finalization.
-    import os
-    import sys as _sys
     import time as _time
 
-    _sys.stdout.flush()
-    _sys.stderr.flush()
+    sys.stdout.flush()
+    sys.stderr.flush()
     _time.sleep(1.0)
-    os._exit(0)
+    # In-process test harnesses must not be killed by os._exit; production CLI
+    # runs still exit immediately to avoid pyarrow finalizer thread crashes.
+    if not os.environ.get("PYTEST_CURRENT_TEST"):
+        os._exit(0)
 
 
 if __name__ == "__main__":

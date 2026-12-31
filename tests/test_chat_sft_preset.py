@@ -69,7 +69,9 @@ def test_chat_40m_preset_configs_and_backwards_compat():
     assert c40["pretrain_replay_ratio"] == 0.0
     assert c40["mc_chatml"] is True
     assert c40["filter_chat_slop"] is True
-    assert 35_000_000 <= c40["target_tokens_min"] <= c40["target_tokens_max"] <= 45_000_000
+    # P2-16: dead target-token constants were removed from SFT presets.
+    assert "target_tokens_min" not in c40
+    assert "target_tokens_max" not in c40
 
     # CLI defaults for chat-40m vs math-100m
     p_chat = psr.parse_args(["--preset", "chat-40m", "--no-contamination-filter"])

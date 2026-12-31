@@ -718,8 +718,9 @@ def test_math_100m_preset_config_and_contamination_guard(tmp_path: Path):
     assert args.use_tiered_synth is True
     assert args.math_synth_weight > 1.0
     p_cfg = psr.SFT_PRESETS["math-100m"]
-    assert p_cfg["target_tokens_min"] == 80_000_000
-    assert p_cfg["target_tokens_max"] == 100_000_000
+    # P2-16: dead token-target constants were removed from the presets.
+    assert "target_tokens_min" not in p_cfg
+    assert "target_tokens_max" not in p_cfg
 
     # train_sft CLI preset config (P1-6: includes min_loops=4, max_loops=8 for curriculum)
     sft_args = train_sft.parse_args(["--preset", "math-100m"])

@@ -536,13 +536,11 @@ def test_verify_outcomes_passes_matching_answers():
 
 def test_verify_outcomes_no_gold_and_no_gt_source():
     tok = _WordTokenizer()
-    # orca row without any numeric gold -> dropped with verify_no_gold.
+    # P1-5/P1-28: orca rows without a clean numeric gold are dropped by the
+    # formatter itself (never passed through with no #### contract).
     row = {"question": "q?", "answer": "explanation with no number at all"}
-    rec, _, _ = p3.format_orca_math_row(row, tok)
-    ok, reject_reasons, verify_stats = _verify(rec, "orca_math", row)
-    assert ok is False
-    assert reject_reasons["verify_no_gold"] == 1
-    assert verify_stats["dropped_no_gold"] == 1
+    assert p3.format_orca_math_row(row, tok) is None
+    assert p3._gt_orca_math(row) is None
     # opencode has no ground-truth extractor -> kept, counted as skipped.
     code_row = {
         "input": "write f",
@@ -583,20 +581,21 @@ def test_build_stage_dataset_verify_outcomes_integration(tmp_path: Path, monkeyp
     assert stats["verify"]["passed"] == 1
     assert stats["verify"]["extractable_only"] == 1
     assert stats["verify"]["dropped_wrong"] == 1
-    assert stats["verify"]["dropped_no_gold"] == 1
+    assert stats["verify"]["dropped_no_gold"] == 0
     rows = _read_jsonl(tmp_path / "stage3b.jsonl")
     assert len(rows) == 2
     sources = sorted(r["source"] for r in rows)
     assert sources == ["openmath_cot", "orca_math"]
-    # Per-source reject counters carry the verify_* reasons.
+    # Per-source reject counters carry the verify_* reasons (no-gold orca rows are
+    # dropped at format time as filtered, before verify runs).
     assert stats["sources"]["openmath_cot"]["reject_reasons"]["verify_wrong"] == 1
-    assert stats["sources"]["orca_math"]["reject_reasons"]["verify_no_gold"] == 1
+    assert stats["sources"]["orca_math"]["reject_reasons"]["filtered"] == 1
     # Without the flag, everything the formatters emit is kept (legacy behavior).
     stats2 = p3.build_stage_dataset(
         "3b", tmp_path / "off", tok, verify_outcomes=False, shuffle_buffer=2, verbose=False
     )
     assert "verify" not in stats2
-    assert len(_read_jsonl(tmp_path / "off" / "stage3b.jsonl")) == 4
+    assert len(_read_jsonl(tmp_path / "off" / "stage3b.jsonl")) == 3
 
 
 def test_verify_outcomes_cli_flag():
@@ -750,10 +749,12 @@ def _multi_turn_row() -> dict:
 
 def test_normalize_prompt_record_multi_turn():
     rec = _multi_turn_row()
-    # Legacy mode: first user turn is the prompt (history collapsed).
+    # P2-15: single-turn mode pairs the LAST user turn with the assistant answer
+    # that follows it (never first-user with last-assistant).
     rplegacy = rft.normalize_prompt_record(rec)
     assert rplegacy is not None
-    assert rplegacy.question == "what is 2+2?"
+    assert rplegacy.question == "and what is 3+3?"
+    assert rplegacy.answer == "6"
     assert rplegacy.history == []
     # Multi-turn mode: LAST user turn is the prompt, prior turns preserved.
     rp = rft.normalize_prompt_record(rec, multi_turn=True)
@@ -811,6 +812,7 @@ def test_run_rft_multi_turn_end_to_end(tmp_path: Path):
         "--num-samples", "3",
         "--max-per-prompt", "2",
         "--replay-3a-frac", "0.0",
+        "--min-cot-tokens", "0",
         "--multi-turn",
         "--seed", "42",
     ])
@@ -853,6 +855,7 @@ def test_run_rft_multi_turn_requires_generate_chat(tmp_path: Path):
         "--num-samples", "1",
         "--max-per-prompt", "1",
         "--replay-3a-frac", "0.0",
+        "--min-cot-tokens", "0",
         "--multi-turn",
     ])
     with pytest.raises(ValueError, match="generate_chat"):
@@ -873,7 +876,8 @@ def test_run_rft_replay_topup_in_manifest(tmp_path: Path):
     )
 
     def script(prompt: str) -> list[str]:
-        return ["#### 4", "#### 4"]
+        # P1-14 dedup: two DISTINCT correct traces (duplicate texts collapse).
+        return ["<think>2+2=4</think>\n#### 4", "#### 4"]
 
     class Stub:
         def generate(self, prompts: list[str]) -> list[list[str]]:
@@ -887,6 +891,7 @@ def test_run_rft_replay_topup_in_manifest(tmp_path: Path):
         "--num-samples", "2",
         "--max-per-prompt", "2",
         "--replay-3a-frac", "0.5",
+        "--min-cot-tokens", "0",
         "--stage3a-jsonl", str(stage3a),
         "--seed", "42",
     ])
@@ -1434,6 +1439,7 @@ def test_p1_10_prompt_only_row_end_to_end(tmp_path: Path):
         "--num-samples", "2",
         "--max-per-prompt", "1",
         "--replay-3a-frac", "0.0",
+        "--min-cot-tokens", "0",
         "--multi-turn",
     ])
     gen = _StubChatGenerator(script)

@@ -989,6 +989,7 @@ def test_p2_071_and_p2_072_rft_numeric_zero_and_overflow_stats(tmp_path):
             "--num-samples", "1",
             "--max-per-prompt", "1",
             "--replay-3a-frac", "0.0",
+            "--min-cot-tokens", "0",
             "--allow-empty",
             "--seed", "42",
         ]
