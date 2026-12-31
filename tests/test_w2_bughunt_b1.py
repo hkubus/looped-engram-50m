@@ -796,3 +796,368 @@ def test_p2_35_36_attn_strides_and_fp32_dbias():
     assert q.grad is not None and k.grad is not None and v.grad is not None
     assert gl.grad is not None and gb.grad is not None
     assert gb.grad.dtype == gb.dtype
+
+
+# ===========================================================================
+# r2 fixes: P1-1 + P2-1..P2-8 (Branch A fix/w2-r2-kernels-attn)
+# ===========================================================================
+
+
+def test_p1_1_triton_attn_bwd_ungated_none_gate_logits(monkeypatch):
+    """P1-1: ungated backward must not evaluate `gate_logits.dtype` when it is None."""
+    # No Triton on the CPU host: only the pre-launch dtype/stride setup runs (B=0 skips launches).
+    with patch.object(triton_attn, "_triton_attn_eligible", lambda *a, **k: True):
+        with patch.object(
+            triton_attn,
+            "triton",
+            SimpleNamespace(
+                next_power_of_2=lambda n: 1 << max(0, int(n - 1).bit_length()),
+                cdiv=lambda a, b: (int(a) + int(b) - 1) // int(b),
+            ),
+        ):
+            B, H_q, H_kv, T, D = 0, 4, 2, 2, 8
+            q = torch.randn(B, H_q, T, D, dtype=torch.bfloat16)
+            k = torch.randn(B, H_kv, T, D, dtype=torch.bfloat16)
+            v = torch.randn(B, H_kv, T, D, dtype=torch.bfloat16)
+            y = torch.randn(B, H_q, T, D, dtype=torch.bfloat16)
+            dy = torch.randn(B, H_q, T, D, dtype=torch.bfloat16)
+            lse = torch.randn(B, H_q, T, dtype=torch.float32)
+            dq, dk, dv, dlogit, dbias = triton_attn._triton_gqa_gated_attn_bwd_op(
+                dy, q, k, v, y, lse, None, None, True, 0.1, True,
+                True, True, True, True, True,
+            )
+    assert dq.shape == (B, H_q, T, D) and dq.dtype == q.dtype
+    assert dk.shape == (B, H_kv, T, D) and dv.shape == (B, H_kv, T, D)
+    assert dlogit.numel() == 0 and dbias.numel() == 0
+
+    # CPU reference ungated forward+backward still works end to end.
+    torch.manual_seed(11)
+    q2 = torch.randn(1, 4, 5, 8, requires_grad=True)
+    k2 = torch.randn(1, 2, 5, 8, requires_grad=True)
+    v2 = torch.randn(1, 2, 5, 8, requires_grad=True)
+    y2 = triton_attn.triton_gqa_gated_attn(q2, k2, v2, None, None, is_causal=True)
+    y2.sum().backward()
+    assert q2.grad is not None and k2.grad is not None and v2.grad is not None
+    assert torch.isfinite(q2.grad).all() and torch.isfinite(k2.grad).all()
+
+
+def test_p2_8_triton_attn_shape_dtype_and_gate_bias_validation():
+    """P2-8: validate GQA divisibility, D/T/B/dtype match, and gate-bias-only edge case."""
+    q = torch.randn(1, 4, 5, 8)
+    k = torch.randn(1, 2, 5, 8)
+    v = torch.randn(1, 2, 5, 8)
+    gl = torch.randn(1, 5, 4)
+    gb = torch.randn(4)
+
+    with pytest.raises(ValueError, match="divisible"):
+        triton_attn.triton_gqa_gated_attn(
+            q, torch.randn(1, 3, 5, 8), torch.randn(1, 3, 5, 8), gl, gb
+        )
+    with pytest.raises(ValueError, match="head_dim"):
+        triton_attn.triton_gqa_gated_attn(q, torch.randn(1, 2, 5, 16), torch.randn(1, 2, 5, 16), gl, gb)
+    with pytest.raises(ValueError, match="dtype"):
+        triton_attn.triton_gqa_gated_attn(
+            q, k.to(torch.bfloat16), v.to(torch.bfloat16), gl, gb
+        )
+    with pytest.raises(ValueError, match="gate_bias requires gate_logits"):
+        triton_attn.triton_gqa_gated_attn(q, k, v, None, gb)
+    with pytest.raises(ValueError, match="gate_logits shape"):
+        triton_attn.triton_gqa_gated_attn(q, k, v, torch.randn(1, 4, 4), gb)
+    # Inner custom op validates too (not only the public wrapper).
+    with pytest.raises(ValueError, match="divisible"):
+        triton_attn._triton_gqa_gated_attn_fwd_op(
+            q, torch.randn(1, 3, 5, 8), torch.randn(1, 3, 5, 8), gl, gb,
+            True, 0.1, True,
+        )
+
+
+def test_p2_1_persistent_dw_acc_optimizer_hook_and_contract():
+    """P2-1: optimizer hook syncs/zeros persistent accumulator; sync consumes; un-zeroed step fails closed."""
+    torch.manual_seed(201)
+    xs = [torch.randn(8, 32) for _ in range(2)]
+    dys = [torch.randn(8, 32) for _ in range(2)]
+
+    lin_ref = nn.Linear(32, 32, bias=False)
+    lin = nn.Linear(32, 32, bias=False)
+    lin.load_state_dict(lin_ref.state_dict())
+    mod = fp8_utils.NativeCachedFP8Linear.from_linear(lin, persistent_dw_acc=True)
+
+    opt_ref = torch.optim.SGD(lin_ref.parameters(), lr=0.5)
+    opt = torch.optim.SGD(mod.parameters(), lr=0.5)
+    handle = fp8_utils.register_fp8_optimizer_hook(opt, mod)
+    try:
+        for x, dy in zip(xs, dys):
+            (lin_ref(x) * dy).sum().backward()
+            opt_ref.step()
+            opt_ref.zero_grad()
+
+            (mod(x) * dy).sum().backward()
+            assert mod.weight.grad is None, "persistent_dw_acc defers weight.grad until pre-step sync"
+            opt.step()
+            assert mod.weight.grad is not None
+            assert torch.isfinite(mod.weight.grad).all()
+            assert mod._dw_acc.abs().max().item() == 0.0, "post-step hook must zero accumulator"
+            opt.zero_grad()
+        torch.testing.assert_close(mod.weight, lin_ref.weight, atol=1e-5, rtol=1e-5)
+    finally:
+        handle.remove()
+
+    # Manual sync consumes the accumulator; module.zero_grad clears both grad and accumulator.
+    lin2 = nn.Linear(32, 32, bias=False)
+    mod2 = fp8_utils.NativeCachedFP8Linear.from_linear(lin2, persistent_dw_acc=True)
+    x, dy = torch.randn(8, 32), torch.randn(8, 32)
+    (mod2(x) * dy).sum().backward()
+    acc = mod2._dw_acc.clone()
+    assert acc.abs().sum().item() > 0.0
+    assert fp8_utils.sync_fp8_dw_grads(mod2) == 1
+    assert mod2._dw_acc.abs().max().item() == 0.0
+    assert mod2.weight.grad is not None
+    torch.testing.assert_close(mod2.weight.grad, acc.to(mod2.weight.dtype), atol=1e-6, rtol=1e-5)
+    mod2.zero_grad()
+    assert mod2.weight.grad is None and mod2._dw_acc.abs().max().item() == 0.0
+
+    # Un-zeroed accumulator + non-None weight.grad (optimizer.zero_grad(set_to_none=False)) fails closed.
+    lin3 = nn.Linear(32, 32, bias=False)
+    mod3 = fp8_utils.NativeCachedFP8Linear.from_linear(lin3, persistent_dw_acc=True)
+    (mod3(x) * dy).sum().backward()
+    mod3.weight.grad = torch.zeros_like(mod3.weight)
+    with pytest.raises(RuntimeError, match="pending _dw_acc"):
+        (mod3(x) * dy).sum().backward()
+
+
+def test_p2_2_powlu_m3_fp8_ste_divide_by_scale():
+    """P2-2: out_q/out_scale STE must divide by out_scale (not multiply)."""
+    torch.manual_seed(202)
+    gu = torch.randn(2, 8, 128, dtype=torch.float32)
+
+    g_ref = gu.clone().requires_grad_(True)
+    out_ref = fused_ops._powlu_m3_fwd_ref(g_ref)
+    _, _, out_scale = fused_ops.fused_powlu_m3(gu, return_fp8=True)
+    inv_scale = 1.0 / out_scale.float().clamp(min=fused_ops._FP8_MIN_SCALE)
+
+    # out_q-only loss sum(out_q) -> STE dy_eff = 1/out_scale per row.
+    g_q = gu.clone().requires_grad_(True)
+    _, out_q, out_scale = fused_ops.fused_powlu_m3(g_q, return_fp8=True)
+    out_q.float().sum().backward()
+    assert g_q.grad is not None and torch.isfinite(g_q.grad).all()
+    g_ref_q = gu.clone().requires_grad_(True)
+    fused_ops._powlu_m3_fwd_ref(g_ref_q).backward(inv_scale.expand_as(out_ref))
+    torch.testing.assert_close(g_q.grad, g_ref_q.grad, atol=1e-5, rtol=1e-4)
+
+    # mixed out + out_q loss: 0.75*sum(out) + 1.25*sum(out_q) -> dy_eff = 0.75 + 1.25/out_scale.
+    # (coefficients are exact in E4M3 so the float8 `out_q` gradient is not rounded.)
+    g_m = gu.clone().requires_grad_(True)
+    out_m, q_m, _ = fused_ops.fused_powlu_m3(g_m, return_fp8=True)
+    (0.75 * out_m.sum() + 1.25 * q_m.float().sum()).backward()
+    g_ref_m = gu.clone().requires_grad_(True)
+    dy_m = 0.75 + 1.25 * inv_scale
+    fused_ops._powlu_m3_fwd_ref(g_ref_m).backward(dy_m.expand_as(out_ref))
+    torch.testing.assert_close(g_m.grad, g_ref_m.grad, atol=1e-5, rtol=1e-4)
+
+    # out-only backward (dy=1) remains the control.
+    g_out = gu.clone().requires_grad_(True)
+    fused_ops.fused_powlu_m3(g_out).sum().backward()
+    g_ref_out = gu.clone().requires_grad_(True)
+    fused_ops._powlu_m3_fwd_ref(g_ref_out).sum().backward()
+    torch.testing.assert_close(g_out.grad, g_ref_out.grad, atol=1e-6, rtol=1e-5)
+
+
+def test_p2_3_norm_canon_k4_out_q_only_and_mixed_grads():
+    """P2-3: out_q consumer contributes `_gq / out_scale` into u/z/weight grads."""
+    torch.manual_seed(203)
+    B, T, D = 2, 7, 64
+    u0 = torch.randn(B, T, D, dtype=torch.float32)
+    z0 = torch.randn(B, T, D, dtype=torch.float32)
+    nw0 = torch.randn(D, dtype=torch.float32)
+    cw0 = torch.randn(D, 4, dtype=torch.float32)
+    cb0 = torch.randn(D, dtype=torch.float32)
+    bm = fused_ops.build_eot_tap_bitmask(torch.zeros(B, T, dtype=torch.bool), 4)
+
+    def _run(loss_mode):
+        u = u0.clone().requires_grad_(True)
+        z = z0.clone().requires_grad_(True)
+        nw = nw0.clone().requires_grad_(True)
+        cw = cw0.clone().requires_grad_(True)
+        cb = cb0.clone().requires_grad_(True)
+        out, _h, out_q, out_scale = fused_ops.fused_norm_canon_k4(
+            u, z, nw, cw, cb, bm, use_olt=True, add_residual=True, return_fp8=True
+        )
+        if loss_mode == "out":
+            out.sum().backward()
+        elif loss_mode == "q_raw":
+            out_q.float().sum().backward()
+        elif loss_mode == "mixed":
+            (0.75 * out.sum() + 1.25 * out_q.float().sum()).backward()
+        return (u.grad, z.grad, nw.grad, cw.grad, cb.grad), out_scale.detach()
+
+    _, scale_raw = _run("out")
+    inv_scale = 1.0 / scale_raw.float().clamp(min=fused_ops._FP8_MIN_SCALE)
+
+    # out_q-only loss sum(out_q): expected dy_eff = 1/out_scale against the differentiable ref.
+    g_raw, _ = _run("q_raw")
+    for g in g_raw:
+        assert g is not None and torch.isfinite(g).all() and g.abs().sum().item() > 0.0
+    u_r = u0.clone().requires_grad_(True)
+    z_r = z0.clone().requires_grad_(True)
+    nw_r = nw0.clone().requires_grad_(True)
+    cw_r = cw0.clone().requires_grad_(True)
+    cb_r = cb0.clone().requires_grad_(True)
+    out_ref = fused_ops._norm_canon_k4_fwd_ref(
+        u_r, z_r, torch.empty((0,), dtype=u0.dtype), nw_r, cw_r, cb_r, bm,
+        1e-6, 1e-6, 1e-6, True, False, True, True, True,
+    )[0]
+    out_ref.backward(inv_scale.expand_as(out_ref))
+    torch.testing.assert_close(u_r.grad, g_raw[0], atol=2e-5, rtol=1e-4)
+    torch.testing.assert_close(z_r.grad, g_raw[1], atol=2e-5, rtol=1e-4)
+
+    # mixed out + out_q loss: dy_eff = 0.75 + 1.25/out_scale (E4M3-exact coefficients).
+    g_mix, _ = _run("mixed")
+    u_m = u0.clone().requires_grad_(True)
+    z_m = z0.clone().requires_grad_(True)
+    nw_m = nw0.clone().requires_grad_(True)
+    cw_m = cw0.clone().requires_grad_(True)
+    cb_m = cb0.clone().requires_grad_(True)
+    out_ref_m = fused_ops._norm_canon_k4_fwd_ref(
+        u_m, z_m, torch.empty((0,), dtype=u0.dtype), nw_m, cw_m, cb_m, bm,
+        1e-6, 1e-6, 1e-6, True, False, True, True, True,
+    )[0]
+    out_ref_m.backward((0.75 + 1.25 * inv_scale).expand_as(out_ref_m))
+    torch.testing.assert_close(u_m.grad, g_mix[0], atol=2e-5, rtol=1e-4)
+    torch.testing.assert_close(z_m.grad, g_mix[1], atol=2e-5, rtol=1e-4)
+
+
+def test_p2_4_powlu_m3_fp8_cc_guard_and_cpu_parity():
+    """P2-4: `_fused_powlu_m3_fp8_fwd_op` guards fp8e4nv codegen behind cc >= (8, 9)."""
+    src = _src("fused_ops.py")
+    tree = ast.parse(src)
+    fn = next(
+        n for n in ast.walk(tree)
+        if isinstance(n, ast.FunctionDef) and n.name == "_fused_powlu_m3_fp8_fwd_op"
+    )
+    body = ast.unparse(fn)
+    assert "_cuda_cc_at_least" in body and "(8, 9)" in body
+
+    torch.manual_seed(204)
+    gu = torch.randn(2, 8, 64)
+    out_a = fused_ops.fused_powlu_m3(gu)
+    out_b, out_q, out_scale = fused_ops.fused_powlu_m3(gu, return_fp8=True)
+    torch.testing.assert_close(out_b, out_a, atol=0.0, rtol=0.0)
+    ref_q, ref_scale = fused_ops._quantize_rowwise_e4m3_ref(out_a)
+    assert torch.equal(out_q.view(torch.uint8), ref_q.view(torch.uint8))
+    assert torch.equal(out_scale, ref_scale)
+
+
+def test_p2_5_powlu_mlp_skips_discarded_act_gate_up_grads():
+    """P2-5: production fused_powlu_mlp discards aux outputs; no redundant zero-grad powlu bwd."""
+    src = _src("fused_ops.py")
+    tree = ast.parse(src)
+    setup = next(
+        n for n in ast.walk(tree)
+        if isinstance(n, ast.FunctionDef) and n.name == "_fused_powlu_mlp_setup_context"
+    )
+    assert "ctx.set_materialize_grads(False)" in ast.unparse(setup)
+
+    torch.manual_seed(205)
+    x = torch.randn(2, 4, 16, requires_grad=True)
+    wgu = torch.randn(32, 16, requires_grad=True)
+    wd = torch.randn(8, 16, requires_grad=True)
+    calls = []
+    orig = fused_ops._fused_powlu_m3_bwd_op
+
+    def _spy(*a, **k):
+        calls.append(1)
+        return orig(*a, **k)
+
+    with patch.object(fused_ops, "_fused_powlu_m3_bwd_op", side_effect=_spy):
+        out = fused_ops.fused_powlu_mlp(x, wgu, wd)
+        out.sum().backward()
+    assert calls == [], "discarded act/gate_up grads must not invoke powlu_m3 bwd"
+    assert x.grad is not None and x.grad.abs().sum().item() > 0.0
+    assert wgu.grad is not None and wd.grad is not None
+    assert torch.isfinite(x.grad).all() and torch.isfinite(wd.grad).all()
+
+
+def test_p2_6_fp64_guards_nan_propagation_and_sm86_direct_quant(monkeypatch):
+    """P2-6 + sm_86 direct-call guard: fp64 routes to exact torch path; NaN amax propagates."""
+    fused_src = _src("fused_ops.py")
+    fused_tree = ast.parse(fused_src)
+    for name in (
+        "_eot_dw_conv1d_fwd_op",
+        "_eot_dw_conv1d_bwd_op",
+        "_norm_canon_k4_fwd_op",
+        "_norm_canon_k4_bwd_op",
+        "_fused_powlu_m3_fp8_fwd_op",
+    ):
+        fn = next(
+            n for n in ast.walk(fused_tree)
+            if isinstance(n, ast.FunctionDef) and n.name == name
+        )
+        assert "torch.float64" in ast.unparse(fn), f"{name} missing fp64 guard"
+
+    fp8_src = _src("fp8_utils.py")
+    fp8_tree = ast.parse(fp8_src)
+    assert "def _tl_nan_amax(" in fp8_src
+    assert fp8_src.count("_tl_nan_amax(") >= 6
+    assert fp8_src.count("tl.max(tl.abs") == 1, "all loads must use NaN-propagating amax helper"
+    for name in (
+        "_quantize_rowwise_e4m3_cuda",
+        "_transpose_quantize_rowwise_e4m3_cuda",
+        "_quantize_mxfp8_1x32_cuda",
+        "_transpose_quantize_mxfp8_1x32_cuda",
+        "_quantize_rowwise_e4m3",
+        "_transpose_quantize_rowwise_e4m3",
+        "_quantize_mxfp8_1x32",
+        "_transpose_quantize_mxfp8_1x32",
+    ):
+        fn = next(
+            n for n in ast.walk(fp8_tree)
+            if isinstance(n, ast.FunctionDef) and n.name == name
+        )
+        body = ast.unparse(fn)
+        assert "torch.float64" in body and "_triton_fp8_supported" in body, name
+
+    # fp64 CPU path keeps fp64 scale precision instead of silently downcasting to fp32.
+    big = torch.tensor([[1e40, -1e40, 0.0, 0.0]], dtype=torch.float64)
+    q64, s64 = fp8_utils._quantize_rowwise_e4m3(big)
+    assert s64.dtype == torch.float32 and torch.isfinite(s64).all()
+    assert q64.float()[0, 0].item() == 448.0 and q64.float()[0, 1].item() == -448.0
+    q64c, s64c = fp8_utils._quantize_rowwise_e4m3_cuda(big)
+    assert torch.equal(q64c.view(torch.uint8), q64.view(torch.uint8))
+    assert torch.equal(s64c, s64)
+
+    # Direct *_cuda calls on an unsupported device (simulated cc < 8.9) fall back cleanly.
+    monkeypatch.setattr(fp8_utils, "_triton_fp8_supported", lambda dev: False)
+    x32 = torch.randn(4, 64)
+    q_r, s_r = fp8_utils._quantize_rowwise_e4m3_cuda(x32)
+    q_r_ref, s_r_ref = fp8_utils._quantize_rowwise_e4m3_cpu(x32)
+    assert torch.equal(q_r.view(torch.uint8), q_r_ref.view(torch.uint8))
+    assert torch.equal(s_r, s_r_ref)
+    qt, st = fp8_utils._transpose_quantize_rowwise_e4m3_cuda(x32)
+    qt_ref, st_ref = fp8_utils._transpose_quantize_rowwise_e4m3_cpu(x32)
+    assert torch.equal(qt.view(torch.uint8), qt_ref.view(torch.uint8))
+    assert torch.equal(st, st_ref)
+    x32m = torch.randn(32, 64)
+    qm, sm = fp8_utils._quantize_mxfp8_1x32_cuda(x32m)
+    qm_ref, sm_ref = fp8_utils._quantize_mxfp8_1x32_cpu(x32m)
+    assert torch.equal(qm.view(torch.uint8), qm_ref.view(torch.uint8))
+    assert torch.equal(sm, sm_ref)
+    qtm, stm = fp8_utils._transpose_quantize_mxfp8_1x32_cuda(x32m)
+    qtm_ref, stm_ref = fp8_utils._transpose_quantize_mxfp8_1x32_cpu(x32m)
+    assert torch.equal(qtm.view(torch.uint8), qtm_ref.view(torch.uint8))
+    assert torch.equal(stm, stm_ref)
+
+    # fp64 norm_canon_k4 forward/backward still works on CPU (reference path).
+    torch.manual_seed(206)
+    u = torch.randn(1, 3, 32, dtype=torch.float64, requires_grad=True)
+    z = torch.randn(1, 3, 32, dtype=torch.float64, requires_grad=True)
+    nw = torch.randn(32, dtype=torch.float64, requires_grad=True)
+    cw = torch.randn(32, 4, dtype=torch.float64, requires_grad=True)
+    cb = torch.randn(32, dtype=torch.float64, requires_grad=True)
+    bm = fused_ops.build_eot_tap_bitmask(torch.zeros(1, 3, dtype=torch.bool), 4)
+    out64, h64 = fused_ops.fused_norm_canon_k4(
+        u, z, nw, cw, cb, bm, use_olt=True, add_residual=True
+    )
+    assert out64.dtype == torch.float64 and h64.dtype == torch.float64
+    (out64.sum() + h64.sum()).backward()
+    assert u.grad is not None and u.grad.dtype == torch.float64
+    assert torch.isfinite(u.grad).all() and u.grad.abs().sum().item() > 0.0

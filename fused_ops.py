@@ -2637,7 +2637,15 @@ def _fused_powlu_m3_fp8_fwd_op(
         raise ValueError(f"fused_powlu_m3 expects even last dim, got {gate_up.shape[-1]}")
     orig_shape = gate_up.shape[:-1]
     d_ff = gate_up.shape[-1] // 2
-    if (not HAS_TRITON) or (not gate_up.is_cuda):
+    if (
+        (not HAS_TRITON)
+        or (not gate_up.is_cuda)
+        or (gate_up.dtype == torch.float64)
+        or not _cuda_cc_at_least(gate_up.device, (8, 9))
+    ):
+        # P2-4: Triton fp8e4nv codegen requires Ada+ (cc >= 8.9); route sm_86 and
+        # fp64 inputs to the exact PyTorch reference instead of failing compilation
+        # or silently downcasting fp64 to fp32 inside the kernel.
         out = _powlu_m3_fwd_ref(gate_up)
         out_q, out_scale = _quantize_rowwise_e4m3_ref(out)
         return out, out_q, out_scale
@@ -2713,8 +2721,9 @@ def _powlu_m3_fp8_backward(ctx, dy, grad_q, _grad_s):
     if grad_q is not None:
         # P1-6: consumers that only use `out_q`/`out_scale` (e.g. FP8 producer-quant
         # paths) must still propagate gradients through the quantized output via
-        # the straight-through estimator `d_out = d_out_q * out_scale`.
-        q_grad = grad_q.float() * out_scale.float()
+        # the straight-through estimator `out_q = STE(out / out_scale)`, so
+        # `d_out = d_out_q / out_scale` (P2-2 fix; previously multiplied by scale).
+        q_grad = grad_q.float() / out_scale.float().clamp(min=_FP8_MIN_SCALE)
         grad = q_grad if grad is None else (grad.float() + q_grad)
     if grad is None:
         return (None,)
@@ -4190,7 +4199,14 @@ def _eot_dw_conv1d_fwd_op(
         and weight.device == x.device
         and bias.device == x.device
     )
-    if (not HAS_TRITON) or (not same_cuda):
+    if (
+        (not HAS_TRITON)
+        or (not same_cuda)
+        or x.dtype == torch.float64
+        or weight.dtype == torch.float64
+        or bias.dtype == torch.float64
+    ):
+        # P2-6: the Triton kernels accumulate/cast in fp32; keep fp64 exact via ref.
         return _eot_dw_conv1d_fwd_ref(x, bitmask, weight, bias, k, add_residual=bool(add_residual))
 
     x_c = x.contiguous()
@@ -4281,7 +4297,14 @@ def _eot_dw_conv1d_bwd_op(
         and bitmask.device == x.device
         and weight.device == x.device
     )
-    if (not HAS_TRITON) or (not same_cuda):
+    if (
+        (not HAS_TRITON)
+        or (not same_cuda)
+        or x.dtype == torch.float64
+        or dy.dtype == torch.float64
+        or weight.dtype == torch.float64
+    ):
+        # P2-6: Triton kernels cast to fp32; route fp64 to the exact reference.
         return _eot_dw_conv1d_bwd_ref(
             dy, x, bitmask, weight, k, needs_dx, needs_dw, needs_db, add_residual=bool(add_residual)
         )
@@ -9362,7 +9385,19 @@ def _norm_canon_k4_fwd_op(
         and ((not has_residual) or z.device == device)
         and ((not use_post_norm) or post_weight.device == device)
     )
-    if (not HAS_TRITON) or (not same_cuda) or D <= 0 or D > 1024:
+    if (
+        (not HAS_TRITON)
+        or (not same_cuda)
+        or D <= 0
+        or D > 1024
+        or u.dtype == torch.float64
+        or z.dtype == torch.float64
+        or post_weight.dtype == torch.float64
+        or norm_weight.dtype == torch.float64
+        or conv_weight.dtype == torch.float64
+        or conv_bias.dtype == torch.float64
+    ):
+        # P2-6: the fused Triton kernels cast to fp32; keep fp64 exact via ref.
         return _norm_canon_k4_fwd_ref(
             u, z, post_weight, norm_weight, conv_weight, conv_bias, bitmask,
             post_eps, olt_eps, norm_eps,
@@ -9531,7 +9566,20 @@ def _norm_canon_k4_bwd_op(
         and ((not has_dy) or dy.device == device)
         and ((not has_dh_in) or dh_in.device == device)
     )
-    if (not HAS_TRITON) or (not same_cuda) or D <= 0 or D > 1024:
+    if (
+        (not HAS_TRITON)
+        or (not same_cuda)
+        or D <= 0
+        or D > 1024
+        or u.dtype == torch.float64
+        or (has_residual and z.dtype == torch.float64)
+        or (use_post_norm and post_weight.dtype == torch.float64)
+        or norm_weight.dtype == torch.float64
+        or conv_weight.dtype == torch.float64
+        or (has_dy and dy.dtype == torch.float64)
+        or (has_dh_in and dh_in.dtype == torch.float64)
+    ):
+        # P2-6: the fused Triton backward casts to fp32; keep fp64 exact via ref.
         return _norm_canon_k4_bwd_ref(
             dy, dh_in, u, z, post_weight, norm_weight, conv_weight, bitmask,
             rstd_d, rstd_h, olt_eps,
@@ -9682,9 +9730,12 @@ def _norm_canon_k4_setup_context(ctx, inputs, output):
         _post_eps, olt_eps, _norm_eps,
         has_residual, use_post_norm, use_olt, add_residual, _return_fp8,
     ) = inputs
-    _out, _h_out, rstd_d, rstd_h, _out_q, _out_scale = output
+    _out, _h_out, rstd_d, rstd_h, _out_q, out_scale = output
+    ctx.set_materialize_grads(False)
     # Zero saved `y_norm` and zero saved `h_out` (-0.85..-1.69 GiB VRAM).
-    ctx.save_for_backward(u, z, post_weight, norm_weight, conv_weight, bitmask, rstd_d, rstd_h)
+    ctx.save_for_backward(
+        u, z, post_weight, norm_weight, conv_weight, bitmask, rstd_d, rstd_h, out_scale
+    )
     ctx.olt_eps = float(olt_eps)
     ctx.has_residual = bool(has_residual)
     ctx.use_post_norm = bool(use_post_norm)
@@ -9693,7 +9744,15 @@ def _norm_canon_k4_setup_context(ctx, inputs, output):
 
 
 def _norm_canon_k4_backward(ctx, dy, dh_in, _grd, _grh, _gq, _gs):
-    u, z, post_weight, norm_weight, conv_weight, bitmask, rstd_d, rstd_h = ctx.saved_tensors
+    (
+        u, z, post_weight, norm_weight, conv_weight, bitmask, rstd_d, rstd_h, out_scale
+    ) = ctx.saved_tensors
+    # P2-3: fold gradients arriving through the quantized producer output (`out_q`)
+    # into `dy` via the STE map `out_q = STE(out / out_scale)` -> `d_out = d_out_q / out_scale`.
+    # `_gs` (grad through the detached row scale) is intentionally ignored.
+    if _gq is not None and _gq.numel() > 0 and out_scale.numel() > 0:
+        q_dy = _gq.float() / out_scale.float().clamp(min=_FP8_MIN_SCALE)
+        dy = q_dy if dy is None else (dy.float() + q_dy)
     needs_du = bool(ctx.needs_input_grad[0])
     needs_dz = bool(ctx.needs_input_grad[1]) and ctx.has_residual
     needs_dwd = bool(ctx.needs_input_grad[2]) and ctx.use_post_norm
@@ -10170,6 +10229,10 @@ def _fused_powlu_mlp_fwd_fake(
 def _fused_powlu_mlp_setup_context(ctx, inputs, output):
     x, w_gate_up, w_down = inputs
     _out, act, gate_up = output
+    # P2-5: avoid materializing zero grads for discarded `act`/`gate_up` outputs; the
+    # production `fused_powlu_mlp` only uses `out`, so backward receives None and
+    # skips the redundant `_fused_powlu_m3_bwd_op`/add work.
+    ctx.set_materialize_grads(False)
     ctx.save_for_backward(x, w_gate_up, w_down, act, gate_up)
 
 

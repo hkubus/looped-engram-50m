@@ -40,6 +40,66 @@ def has_triton_attn() -> bool:
     return bool(HAS_TRITON)
 
 
+def _validate_gqa_gated_attn_inputs(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    gate_logits: Optional[torch.Tensor],
+    gate_bias: Optional[torch.Tensor],
+    *,
+    op_name: str = "triton_gqa_gated_attn",
+) -> None:
+    """Validate Q/K/V GQA shape/dtype invariants and gate inputs (fail closed)."""
+    if q.ndim != 4 or k.ndim != 4 or v.ndim != 4:
+        raise ValueError(
+            f"{op_name} expects 4D q/k/v, got {tuple(q.shape)}, "
+            f"{tuple(k.shape)}, {tuple(v.shape)}"
+        )
+    B, H_q, T, D = q.shape
+    if k.shape[0] != B or v.shape[0] != B:
+        raise ValueError(
+            f"{op_name} requires matching batch size B for q/k/v, "
+            f"got {q.shape[0]}/{k.shape[0]}/{v.shape[0]}"
+        )
+    if k.shape[2] != T or v.shape[2] != T:
+        raise ValueError(
+            f"{op_name} requires matching seq_len T for q/k/v, "
+            f"got {q.shape[2]}/{k.shape[2]}/{v.shape[2]}"
+        )
+    if k.shape[3] != D or v.shape[3] != D:
+        raise ValueError(
+            f"{op_name} requires matching head_dim D for q/k/v, "
+            f"got {q.shape[3]}/{k.shape[3]}/{v.shape[3]}"
+        )
+    if k.shape[1] != v.shape[1]:
+        raise ValueError(
+            f"{op_name} requires matching H_kv for k/v, got {k.shape[1]}/{v.shape[1]}"
+        )
+    H_kv = k.shape[1]
+    if H_kv <= 0 or (H_q % H_kv) != 0:
+        raise ValueError(f"H_q ({H_q}) must be divisible by H_kv ({H_kv})")
+    if q.dtype != k.dtype or q.dtype != v.dtype:
+        raise ValueError(
+            f"{op_name} requires matching q/k/v dtype, got {q.dtype}/{k.dtype}/{v.dtype}"
+        )
+    if gate_bias is not None and gate_logits is None:
+        raise ValueError(
+            f"{op_name}: gate_bias requires gate_logits (gate-bias-only without "
+            "gate_logits is unsupported; dbias would be empty)"
+        )
+    if gate_logits is not None:
+        if gate_logits.ndim != 3 or tuple(gate_logits.shape) != (B, T, H_q):
+            raise ValueError(
+                f"{op_name} expects gate_logits shape {(B, T, H_q)}, "
+                f"got {tuple(gate_logits.shape)}"
+            )
+    if gate_bias is not None:
+        if gate_bias.ndim != 1 or gate_bias.shape[0] != H_q:
+            raise ValueError(
+                f"{op_name} expects gate_bias shape {(H_q,)}, got {tuple(gate_bias.shape)}"
+            )
+
+
 # ---------------------------------------------------------------------------
 # Exact PyTorch / CPU Reference (Forward & Division-Free Analytical Backward)
 # ---------------------------------------------------------------------------
@@ -769,6 +829,9 @@ def _triton_gqa_gated_attn_fwd_op(
     sm_scale: float,
     return_bt_hd: bool,
 ) -> Tuple[torch.Tensor, torch.Tensor]:
+    _validate_gqa_gated_attn_inputs(
+        q, k, v, gate_logits, gate_bias, op_name="triton_gqa_gated_attn_fwd"
+    )
     if not _triton_attn_eligible(q, k, v, gate_logits, gate_bias):
         return gqa_gated_attn_fwd_ref(
             q, k, v, gate_logits, gate_bias, bool(is_causal), float(sm_scale), bool(return_bt_hd)
@@ -881,6 +944,9 @@ def _triton_gqa_gated_attn_bwd_op(
     needs_dlogit: bool,
     needs_dbias: bool,
 ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    _validate_gqa_gated_attn_inputs(
+        q, k, v, gate_logits, gate_bias, op_name="triton_gqa_gated_attn_bwd"
+    )
     if not (_triton_attn_eligible(q, k, v, gate_logits, gate_bias) and dy.device == q.device):
         return gqa_gated_attn_bwd_ref(
             dy,
@@ -936,7 +1002,7 @@ def _triton_gqa_gated_attn_bwd_op(
     dl_buf_dtype = (
         torch.float32
         if (has_gate and needs_dbias and has_bias)
-        else gate_logits.dtype
+        else (gate_logits.dtype if has_gate else q.dtype)
     )
     dlogit_buf = (
         torch.empty((B, T, H_q), dtype=dl_buf_dtype, device=device)
@@ -1221,14 +1287,7 @@ def triton_gqa_gated_attn(
     Returns:
         Gated attention output of shape `(B, T, H_q * D)` if `return_bt_hd` else `(B, H_q, T, D)`.
     """
-    if q.ndim != 4 or k.ndim != 4 or v.ndim != 4:
-        raise ValueError(
-            f"triton_gqa_gated_attn expects 4D q/k/v, got {q.shape}, {k.shape}, {v.shape}"
-        )
-    if q.shape[2] != k.shape[2] or q.shape[2] != v.shape[2]:
-        raise ValueError(
-            f"triton_gqa_gated_attn requires matching seq_len T for q/k/v, got {q.shape[2]}/{k.shape[2]}/{v.shape[2]}"
-        )
+    _validate_gqa_gated_attn_inputs(q, k, v, gate_logits, gate_bias)
     scale = (1.0 / math.sqrt(float(q.shape[-1]))) if sm_scale is None else float(sm_scale)
     y, _ = _triton_gqa_gated_attn_fwd_op(
         q,
