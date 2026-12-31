@@ -8790,6 +8790,59 @@ def _quad_backward(ctx, grad_loss, grad_lse, grad_denom, _g_w2m):
 _triton_quad_rbf_ce_fwd_op.register_autograd(_quad_backward, setup_context=_quad_setup_context)
 
 
+def _resolve_online_fwd_dx(online_fwd_dx: Optional[bool] = None) -> bool:
+    """[B1] Resolve whether online fused FWD+DX CE is active.
+
+    Default is ON. `TRITON_CE_ONLINE_FWD_DX=0` is the hard env override to disable
+    for A/B benchmarking (takes precedence over an explicit kwarg); `=1` forces on.
+    An explicit `online_fwd_dx=False` still opts out when the env var is unset.
+    """
+    env = os.environ.get("TRITON_CE_ONLINE_FWD_DX")
+    if env == "0":
+        return False
+    if env == "1":
+        return True
+    if online_fwd_dx is None:
+        return True
+    return bool(online_fwd_dx)
+
+
+def _online_fwd_dx_cuda_eligible(
+    h: torch.Tensor,
+    q: torch.Tensor,
+    weight: torch.Tensor,
+    weight_h2: Optional[torch.Tensor],
+    c_det: torch.Tensor,
+    targets: torch.Tensor,
+    bias: Optional[torch.Tensor],
+) -> bool:
+    """[B1] Eligibility guard for routing E=1 through the online fwd+dx CE op.
+
+    Requires CUDA + Triton and same-device floating inputs. CPU, no-Triton, or
+    unsupported dtypes/flags fall back to the exact single-exit reference path.
+    """
+    if not has_triton_ce():
+        return False
+    if not h.is_cuda:
+        return False
+    device = h.device
+    if q.device != device or weight.device != device:
+        return False
+    if weight_h2 is not None and weight_h2.device != device:
+        return False
+    if c_det.device != device or targets.device != device:
+        return False
+    if bias is not None and bias.device != device:
+        return False
+    if h.dtype not in (torch.float32, torch.bfloat16, torch.float16):
+        return False
+    if q.dtype not in (torch.float32, torch.bfloat16, torch.float16):
+        return False
+    if weight.dtype not in (torch.float32, torch.bfloat16, torch.float16):
+        return False
+    return True
+
+
 def triton_quad_rbf_cross_entropy(
     hidden_emb: torch.Tensor,
     quad_emb: torch.Tensor,
@@ -8802,6 +8855,7 @@ def triton_quad_rbf_cross_entropy(
     z_loss_weight: float = 0.0,
     bias: Optional[torch.Tensor] = None,
     fp8_ce: bool = False,
+    online_fwd_dx: Optional[bool] = None,
 ) -> torch.Tensor:
     """Fused Triton (CUDA) / tiled online-softmax (CPU) Signed Hermite-2 Quad-RBF + CE.
 
@@ -8810,6 +8864,11 @@ def triton_quad_rbf_cross_entropy(
     Streams W and W2 once per forward/dX/dW pass. Registered as torch.library.custom_op
     so it traces cleanly through torch.compile. Falls back to the exact tiled PyTorch
     reference on CPU or when Triton is unavailable.
+
+    [B1] `online_fwd_dx` defaults ON (env `TRITON_CE_ONLINE_FWD_DX=0` disables for
+    A/B): eligible E=1 calls route through the online-softmax fused FWD+DX
+    multi-exit kernel with E=1, eliminating the backward logit recompute pass.
+    CPU / no-Triton / unsupported dtypes keep the exact single-exit fallback.
 
     `fp8_ce=True` opts into the FP8 tensor-core path (row-scaled e4m3 forward
     and backward tiles with fp32 accumulation) by routing through the multi-exit
@@ -8830,6 +8889,19 @@ def triton_quad_rbf_cross_entropy(
         c_det = torch.zeros((), dtype=torch.float32, device=h.device) + 0.05
     elif not isinstance(c_det, torch.Tensor):
         c_det = torch.tensor(float(c_det), dtype=torch.float32, device=h.device)
+    use_online = _resolve_online_fwd_dx(online_fwd_dx)
+    if use_online and _online_fwd_dx_cuda_eligible(
+        h, q, weight, weight_h2, c_det, t, bias
+    ):
+        # [B1] E=1 route: share the online-softmax fused FWD+DX path (saves one
+        # full logit pass in backward), including the fp8_ce branch when eligible.
+        losses = triton_quad_rbf_multi_cross_entropy(
+            h.unsqueeze(0), q.unsqueeze(0), weight, t,
+            weight_h2=weight_h2, c_det=c_det,
+            ignore_index=ignore_index, z_loss_weight=z_loss_weight, bias=bias,
+            fp8_ce=fp8_ce, online_fwd_dx=True,
+        )
+        return losses[0].clone()
     if fp8_ce and h.is_cuda and _fp8_ce_eligible(h.device, h.shape[1]):
         # FP8 tensor-core mode lives in the multi-exit kernels; E=1 matches the
         # single-exit math exactly (same online-softmax algorithm).
@@ -8837,7 +8909,7 @@ def triton_quad_rbf_cross_entropy(
             h.unsqueeze(0), q.unsqueeze(0), weight, t,
             weight_h2=weight_h2, c_det=c_det,
             ignore_index=ignore_index, z_loss_weight=z_loss_weight, bias=bias,
-            fp8_ce=True,
+            fp8_ce=True, online_fwd_dx=False,
         )
         # Clone the select view: returning raw `losses[0]` alongside detached
         # aliases of the same storage crashes aot_autograd's output_alias_wrapper
@@ -10333,8 +10405,9 @@ def triton_quad_rbf_multi_cross_entropy(
     through torch.compile. Falls back to the exact tiled PyTorch reference on CPU
     or when Triton is unavailable.
 
-    `online_fwd_dx=True` (or env `TRITON_CE_ONLINE_FWD_DX=1`) activates `[B1]`
-    online-softmax fused FWD+DX, saving 1 full logit pass in backward.
+    `[B1]` online-softmax fused FWD+DX is ON by default (saves 1 full logit pass
+    in backward); pass `online_fwd_dx=False` or set `TRITON_CE_ONLINE_FWD_DX=0`
+    to disable for A/B benchmarking (`=1` forces on).
 
     `fp8_ce=True` opts into the shared-scale e4m3 FP8 tensor-core path (1-pass fused
     W/W2 and H/Q prequant saved in ctx, shared row scales halving logit accumulators
@@ -10355,11 +10428,7 @@ def triton_quad_rbf_multi_cross_entropy(
         c_det = torch.zeros((), dtype=torch.float32, device=h.device) + 0.05
     elif not isinstance(c_det, torch.Tensor):
         c_det = torch.tensor(float(c_det), dtype=torch.float32, device=h.device)
-    use_online = (
-        bool(online_fwd_dx)
-        if online_fwd_dx is not None
-        else (os.environ.get("TRITON_CE_ONLINE_FWD_DX", "0") == "1")
-    )
+    use_online = _resolve_online_fwd_dx(online_fwd_dx)
     if use_online:
         return _triton_multi_quad_rbf_ce_online_fwd_op(
             h.contiguous(), q.contiguous(), weight, weight_h2, c_det, t,

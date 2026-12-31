@@ -840,9 +840,18 @@ def _triton_gqa_gated_attn_fwd_op(
     B, H_q, T, D = q.shape
     H_kv = k.shape[1]
     G = H_q // H_kv
-    q_c = q.contiguous()
-    k_c = k.contiguous()
-    v_c = v.contiguous()
+    # [B3] model.py emits non-contiguous BHTD q/k/v with stride(-1)==1; the kernels
+    # index outer dims via explicit strides and assume only the last dim is unit
+    # stride, so avoid the forced full-tensor copies (+16.1/+29.5 GB/step at B=32).
+    if q.stride(-1) != 1:
+        q = q.contiguous()
+    if k.stride(-1) != 1:
+        k = k.contiguous()
+    if v.stride(-1) != 1:
+        v = v.contiguous()
+    q_c = q
+    k_c = k
+    v_c = v
     has_gate = gate_logits is not None
     has_bias = has_gate and (gate_bias is not None)
     gl_c = gate_logits.contiguous() if has_gate else torch.empty((1,), dtype=q.dtype, device=q.device)
@@ -974,10 +983,18 @@ def _triton_gqa_gated_attn_bwd_op(
     has_gate = gate_logits is not None
     has_bias = has_gate and (gate_bias is not None)
 
-    q_c = q.contiguous()
-    k_c = k.contiguous()
-    v_c = v.contiguous()
-    lse_c = lse.contiguous()
+    if q.stride(-1) != 1:
+        q = q.contiguous()
+    if k.stride(-1) != 1:
+        k = k.contiguous()
+    if v.stride(-1) != 1:
+        v = v.contiguous()
+    if lse.stride(-1) != 1:
+        lse = lse.contiguous()
+    q_c = q
+    k_c = k
+    v_c = v
+    lse_c = lse
     if return_bt_hd:
         dy_v = dy.contiguous().view(B, T, H_q, D)
         y_v = y.contiguous().view(B, T, H_q, D)

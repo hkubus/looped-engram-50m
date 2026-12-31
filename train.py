@@ -1734,8 +1734,23 @@ def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
         "--sdpa-backend",
         type=str,
         default="auto",
-        choices=["auto", "cudnn", "flash", "efficient", "math"],
-        help="SDPA kernel backend hint on CUDA",
+        choices=["auto", "cudnn", "flash", "efficient", "math", "triton"],
+        help="SDPA kernel backend hint on CUDA ('triton' enables the opt-in triton_attn.py path)",
+    )
+    p.add_argument(
+        "--use-triton-attn",
+        action="store_true",
+        help="[B3/Wave-2] Opt-in triton_attn.py GQA-native fused-gate attention (default off; A/B first)",
+    )
+    p.add_argument(
+        "--use-triton-powlu-gemm",
+        action="store_true",
+        help="[B3/Wave-2] Opt-in dual-acc Triton PowLU GEMM path (default off; A/B first)",
+    )
+    p.add_argument(
+        "--use-fused-conformal-g2",
+        action="store_true",
+        help="[B3/Wave-2] Opt-in ConformalG2 pointwise blend/rot fusion (default off; A/B first)",
     )
     p.add_argument("--fp8", action="store_true", help="Enable Blackwell FP8 linear training via torchao.float8")
     p.add_argument(
@@ -2024,11 +2039,26 @@ def train(args: argparse.Namespace) -> dict:
     )
     scaler = torch.amp.GradScaler("cuda", enabled=(use_cuda and amp_dtype == torch.float16))
 
+    # [B3] Resolve Wave-2 opt-in flags (safe defaults OFF). --sdpa-backend triton
+    # maps to cfg.use_triton_attn=True with sdpa_backend="auto" so GQAAttention's
+    # non-triton fallback (masked / KV-cache paths) never passes an unknown backend
+    # name into _run_sdpa.
+    sdpa_backend = args.sdpa_backend
+    use_triton_attn = bool(getattr(args, "use_triton_attn", False))
+    if sdpa_backend == "triton":
+        use_triton_attn = True
+        sdpa_backend = "auto"
+    use_triton_powlu_gemm = bool(getattr(args, "use_triton_powlu_gemm", False))
+    use_fused_conformal_g2 = bool(getattr(args, "use_fused_conformal_g2", False))
+
     overrides: dict[str, Any] = {
         "engram_dropout": args.engram_dropout,
         "ce_chunk_size": args.ce_chunk_size,
         "ce_backend": args.ce_backend,
-        "sdpa_backend": args.sdpa_backend,
+        "sdpa_backend": sdpa_backend,
+        "use_triton_attn": use_triton_attn,
+        "use_triton_powlu_gemm": use_triton_powlu_gemm,
+        "use_fused_conformal_g2": use_fused_conformal_g2,
         "use_fused_ops": not args.no_fused_ops,
     }
     if args.num_loops > 0:
@@ -2054,7 +2084,10 @@ def train(args: argparse.Namespace) -> dict:
         cfg = ModelConfig.from_dict(resume_payload["config"])
         cfg.ce_chunk_size = args.ce_chunk_size
         cfg.ce_backend = args.ce_backend
-        cfg.sdpa_backend = args.sdpa_backend
+        cfg.sdpa_backend = sdpa_backend
+        cfg.use_triton_attn = bool(getattr(cfg, "use_triton_attn", False)) or use_triton_attn
+        cfg.use_triton_powlu_gemm = bool(getattr(cfg, "use_triton_powlu_gemm", False)) or use_triton_powlu_gemm
+        cfg.use_fused_conformal_g2 = bool(getattr(cfg, "use_fused_conformal_g2", False)) or use_fused_conformal_g2
         cfg.use_fused_ops = not args.no_fused_ops
         if z_loss_override is not None:
             cfg.z_loss_weight = float(z_loss_override)
@@ -2129,7 +2162,7 @@ def train(args: argparse.Namespace) -> dict:
     else:
         model.set_grad_checkpointing(ckpt_mode)
         _powlu_remat_restore = None
-    model.set_sdpa_backend(args.sdpa_backend)
+    model.set_sdpa_backend(sdpa_backend)
     model.set_fused_ops(not args.no_fused_ops)
     # Move to target device BEFORE FP8 conversion so apply_fp8_training sees the
     # real CUDA device (its sm_89 capability guard is dead when run on CPU).

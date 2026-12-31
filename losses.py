@@ -550,6 +550,7 @@ def chunked_quad_rbf_cross_entropy(
     z_loss_weight: float = 0.0,
     h2_from_weight: bool = True,
     fp8_ce: bool = False,
+    online_fwd_dx: Optional[bool] = True,
 ) -> torch.Tensor:
     """Memory-efficient Signed Hermite-2 Quad-RBF + cross-entropy without full [N, V] logits.
 
@@ -576,6 +577,8 @@ def chunked_quad_rbf_cross_entropy(
             Default False keeps full-precision numerics; the chunked fallback
             ignores the flag and stays exact. When True on an eligible CUDA GPU,
             the single-exit call routes through the multi-exit fused kernel with E=1.
+        online_fwd_dx: [B1] Opt-in (default True) online-softmax fused FWD+DX CE
+            for the E=1 route. Env `TRITON_CE_ONLINE_FWD_DX=0` disables for A/B.
 
     Returns:
         Scalar mean cross-entropy over non-ignored tokens (fp32).
@@ -614,7 +617,7 @@ def chunked_quad_rbf_cross_entropy(
             h, q, weight, t,
             weight_h2=weight_h2, c_det=c_det,
             ignore_index=int(ignore_index), z_loss_weight=z_w, bias=bias,
-            fp8_ce=fp8_ce,
+            fp8_ce=fp8_ce, online_fwd_dx=online_fwd_dx,
         )
     if mode == "auto":
         from triton_ce import has_triton_ce, triton_quad_rbf_cross_entropy
@@ -630,7 +633,7 @@ def chunked_quad_rbf_cross_entropy(
                 h, q, weight, t,
                 weight_h2=weight_h2, c_det=c_det,
                 ignore_index=int(ignore_index), z_loss_weight=z_w, bias=bias,
-                fp8_ce=fp8_ce,
+                fp8_ce=fp8_ce, online_fwd_dx=online_fwd_dx,
             )
     elif mode != "chunked":
         raise ValueError(
@@ -1007,7 +1010,7 @@ def dual_quad_rbf_cross_entropy(
                 h_stack, q_stack, weight, t,
                 weight_h2=weight_h2, c_det=c_det,
                 ignore_index=int(ignore_index), z_loss_weight=z_w, bias=bias,
-                fp8_ce=True,
+                fp8_ce=True, online_fwd_dx=True,
             )
             # Clone the select views: returning raw `losses[i]` views alongside
             # detached aliases of the same storage (as the model does with
@@ -1119,7 +1122,7 @@ def multi_quad_rbf_cross_entropy(
             h, q, weight, t,
             weight_h2=weight_h2, c_det=c_det,
             ignore_index=int(ignore_index), z_loss_weight=z_w, bias=bias,
-            fp8_ce=fp8_ce,
+            fp8_ce=fp8_ce, online_fwd_dx=True,
         )
     if mode == "auto" and (
         has_triton_ce()
@@ -1132,7 +1135,7 @@ def multi_quad_rbf_cross_entropy(
             h, q, weight, t,
             weight_h2=weight_h2, c_det=c_det,
             ignore_index=int(ignore_index), z_loss_weight=z_w, bias=bias,
-            fp8_ce=fp8_ce,
+            fp8_ce=fp8_ce, online_fwd_dx=True,
         )
     if mode not in ("auto", "chunked"):
         raise ValueError(
@@ -2290,6 +2293,7 @@ def chunked_topk_kd_loss_multi(
     weight_h2: Optional[torch.Tensor] = None,
     c_det: Optional[torch.Tensor] = None,
     z_loss_weight: float = 0.0,
+    uniform_tail_bwd: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """Top-K KD + CE loss for E stacked exits sharing (weight, teacher top-K, targets).
 
@@ -2348,7 +2352,12 @@ def chunked_topk_kd_loss_multi(
             f"teacher_logZ shape {tuple(teacher_logZ.shape)} must be [N] (shared across exits) "
             f"or [E, N] with E={E}"
         )
-    if mode in ("auto", "triton") and not teacher_needs_grad and not per_exit_logz:
+    if (
+        mode in ("auto", "triton")
+        and not teacher_needs_grad
+        and not per_exit_logz
+        and not bool(uniform_tail_bwd)
+    ):
         from triton_kd import should_use_triton_kd, triton_multi_quad_rbf_kd
 
         if mode == "triton" and not should_use_triton_kd(x_all[0], weight, bias=bias):
@@ -2418,6 +2427,7 @@ def chunked_topk_kd_loss_multi(
             weight_h2=weight_h2,
             c_det=c_det if use_quad else None,
             z_loss_weight=z_w,
+            uniform_tail_bwd=bool(uniform_tail_bwd),
         )
         totals.append(tot_e)
         kls.append(kl_e)
