@@ -76,13 +76,54 @@ KD_EVAL_EVERY="${KD_EVAL_EVERY:-0}"
 
 # Stage 3 SFT
 S3_DATA_DIR="${S3_DATA_DIR:-/workspace/le50m/data/stage3}"
-S3A_MAX_TOKENS="${S3A_MAX_TOKENS:-60000000}"
-S3B_MAX_TOKENS="${S3B_MAX_TOKENS:-80000000}"
-export S3A_MAX_TOKENS S3B_MAX_TOKENS
+S3A_MAX_TOKENS="${S3A_MAX_TOKENS:-22000000}"
+S3B_MAX_TOKENS="${S3B_MAX_TOKENS:-20000000}"
+S3A_LR="${S3A_LR:-5e-6}"
+S3B_LR="${S3B_LR:-3e-6}"
+S3A_LOOP_SCHEDULE="${S3A_LOOP_SCHEDULE:-uniform}"
+S3B_LOOP_SCHEDULE="${S3B_LOOP_SCHEDULE:-uniform}"
+S3_BATCH_SIZE="${S3_BATCH_SIZE:-4}"
+S3_GRAD_ACCUM="${S3_GRAD_ACCUM:-32}"
+S3_SEQ_LEN="${S3_SEQ_LEN:-2048}"
+S3_EMBED_LR_MULT="${S3_EMBED_LR_MULT:-0.15}"
+S3_ENGRAM_LR_MULT="${S3_ENGRAM_LR_MULT:-0.0}"
+S3_ENGRAM_PLE_LR_MULT="${S3_ENGRAM_PLE_LR_MULT:-0.1}"
+ENABLE_RFT="${ENABLE_RFT:-0}"
+ENABLE_WISE_FT="${ENABLE_WISE_FT:-1}"
+RESUME="${RESUME:-0}"
+export S3A_MAX_TOKENS S3B_MAX_TOKENS S3A_LR S3B_LR
+export S3A_LOOP_SCHEDULE S3B_LOOP_SCHEDULE
+export BATCH_SIZE="$S3_BATCH_SIZE" GRAD_ACCUM="$S3_GRAD_ACCUM" SEQ_LEN="$S3_SEQ_LEN"
+export S3A_EMBED_LR_MULT="$S3_EMBED_LR_MULT"
+export S3A_ENGRAM_LR_MULT="$S3_ENGRAM_LR_MULT"
+export S3A_ENGRAM_PLE_LR_MULT="$S3_ENGRAM_PLE_LR_MULT"
+export S3B_EMBED_LR_MULT="$S3_EMBED_LR_MULT"
+export S3B_ENGRAM_LR_MULT="$S3_ENGRAM_LR_MULT"
+export S3B_ENGRAM_PLE_LR_MULT="$S3_ENGRAM_PLE_LR_MULT"
+export ENABLE_RFT ENABLE_WISE_FT
 
 # Stage 4 GRPO
-GRPO_MAX_STEPS="${GRPO_MAX_STEPS:-150}"
-GRPO_MAX_THINK_TOKENS="${GRPO_MAX_THINK_TOKENS:-1024}"
+GRPO_MAX_STEPS="${GRPO_MAX_STEPS:-200}"
+GRPO_MAX_THINK_TOKENS="${GRPO_MAX_THINK_TOKENS:-256}"
+GRPO_MAX_NEW_TOKENS="${GRPO_MAX_NEW_TOKENS:-256}"
+GRPO_MAX_SEQ_LEN="${GRPO_MAX_SEQ_LEN:-2048}"
+GRPO_LR="${GRPO_LR:-5e-6}"
+GRPO_WARMUP_FRAC="${GRPO_WARMUP_FRAC:-0.05}"
+GRPO_PROMPTS_PER_STEP="${GRPO_PROMPTS_PER_STEP:-8}"
+GRPO_GROUP_SIZE="${GRPO_GROUP_SIZE:-8}"
+GRPO_THINK_MODE="${GRPO_THINK_MODE:-none}"
+GRPO_RATIO_MODE="${GRPO_RATIO_MODE:-cispo}"
+GRPO_PROMPT_JSONL="${GRPO_PROMPT_JSONL:-}"
+GRPO_CHAT_ANCHOR_JSONL="${GRPO_CHAT_ANCHOR_JSONL:-}"
+GRPO_CHAT_ANCHOR_WEIGHT="${GRPO_CHAT_ANCHOR_WEIGHT:-0.25}"
+GRPO_MIN_LOOPS="${GRPO_MIN_LOOPS:-4}"
+GRPO_MAX_LOOPS="${GRPO_MAX_LOOPS:-8}"
+GRPO_REF_CKPT="${GRPO_REF_CKPT:-}"
+GRPO_SAVE_EVERY="${GRPO_SAVE_EVERY:-25}"
+GRPO_KEEP_LAST_CKPTS="${GRPO_KEEP_LAST_CKPTS:-8}"
+GRPO_EVAL_CACHE_DIR="${GRPO_EVAL_CACHE_DIR:-}"
+GRPO_EMBED_LR_MULT="${GRPO_EMBED_LR_MULT:-0.15}"
+GRPO_ENGRAM_PLE_LR_MULT="${GRPO_ENGRAM_PLE_LR_MULT:-0.1}"
 # P1-12: real KL anchor against the Stage 3 checkpoint so RL cannot drift on MC evals.
 GRPO_KL_COEF="${GRPO_KL_COEF:-0.01}"
 # P1-1: optional explicit override for the Stage 3 final artifact handed to Stage 4.
@@ -105,7 +146,9 @@ STAGE2_ONLY=0
 PROBE=0
 PROBE_STEPS="${PROBE_STEPS:-30}"
 STAGES="${STAGES:-kd,sft,grpo}"  # comma-separated: kd, sft, grpo
-BACKUP_TO_CT131="${BACKUP_TO_CT131:-0}"  # set to 1 to print pull command for CT131
+SKIP_3A=0
+SKIP_3B=0
+BACKUP_TO_CT131="${BACKUP_TO_CT131:-1}"  # auto-backup each stage (prints pull cmd when no upload URL)
 BACKUP_UPLOAD_URL="${BACKUP_UPLOAD_URL:-}"  # optional HTTP PUT endpoint for backup
 CT131_HOST="${CT131_HOST:-ct131}"
 CT131_BACKUP_TARGET="${CT131_BACKUP_TARGET:-/data/le50m/kairo50m_v4_stage2_kd}"
@@ -120,6 +163,9 @@ while [[ $# -gt 0 ]]; do
     --skip-evals) SKIP_EVALS=1; shift;;
     --stage2-only) STAGE2_ONLY=1; SKIP_STAGE3=1; SKIP_STAGE4=1; shift;;
     --stages) STAGES="$2"; shift 2;;
+    --resume) RESUME=1; shift;;
+    --skip-3a) SKIP_3A=1; shift;;
+    --skip-3b) SKIP_3B=1; shift;;
     --backup-to-ct131) BACKUP_TO_CT131=1; shift;;
     --delete-stage1-shards) DELETE_STAGE1_SHARDS=1; shift;;
     --probe) PROBE=1; shift;;
@@ -243,6 +289,11 @@ preflight() {
 
   # Stage 3 checkpoint check needed if running GRPO without SFT
   if [[ "$SKIP_STAGE3" == "1" ]] && [[ "$SKIP_STAGE4" == "0" ]]; then
+    if [[ -f "$WORK_ROOT/STAGE3_DONE" ]]; then
+      log "STAGE3_DONE marker found: $WORK_ROOT/STAGE3_DONE"
+    else
+      warn "STAGE3_DONE marker not found at $WORK_ROOT/STAGE3_DONE (continuing with existing Stage 3 checkpoint)"
+    fi
     local stage3_ckpt
     stage3_ckpt="$(resolve_stage3_final_ckpt)" || true
     if [[ ! -f "$stage3_ckpt" ]]; then
@@ -257,7 +308,7 @@ preflight() {
   local free_gb
   free_gb=$(check_disk_free_gb "$WORK_ROOT")
   log "disk free at $WORK_ROOT: ${free_gb} GB"
-  if [[ "$free_gb" -lt "$DISK_SAFETY_GB" ]] && [[ "$SKIP_STAGE2" == "0" ]]; then
+  if [[ "$free_gb" -lt "$DISK_SAFETY_GB" ]] && [[ "$SKIP_STAGE2" == "0" ]] && [[ "$DRY_RUN" != "1" ]]; then
     die "disk free (${free_gb} GB) below safety threshold (${DISK_SAFETY_GB} GB)"
   fi
 }
@@ -618,11 +669,18 @@ run_stage3_sft() {
     die "stage 3 data dir not found: $S3_DATA_DIR (run scripts/prepare_stage3_sft.py first)"
   fi
 
-  run bash "$SCRIPT_DIR/run_stage3_sft.sh" \
-    --variant "$VARIANT" \
-    --stage2-ckpt "$stage2_ckpt" \
-    --data-dir "$S3_DATA_DIR" \
+  local s3_args=(
+    --variant "$VARIANT"
+    --stage2-ckpt "$stage2_ckpt"
+    --data-dir "$S3_DATA_DIR"
     --work-root "$WORK_ROOT/stage3"
+  )
+  [[ "$RESUME" == "1" ]] && s3_args+=(--resume)
+  [[ "$SKIP_3A" == "1" ]] && s3_args+=(--skip-3a)
+  [[ "$SKIP_3B" == "1" ]] && s3_args+=(--skip-3b)
+  [[ "$ENABLE_RFT" == "1" ]] && s3_args+=(--enable-rft)
+  [[ "$ENABLE_WISE_FT" == "1" ]] && s3_args+=(--enable-wise-ft)
+  run bash "$SCRIPT_DIR/run_stage3_sft.sh" "${s3_args[@]}"
 
   if [[ "$DRY_RUN" == "0" ]]; then
     touch "$WORK_ROOT/STAGE3_DONE"
@@ -647,9 +705,13 @@ resolve_stage3_final_ckpt() {
   local candidates=(
     "$WORK_ROOT/stage3/stage3c_rft/ckpt_final.pt"
     "$WORK_ROOT/stage3/stage3c/ckpt_final.pt"
+    "$WORK_ROOT/stage3c_rft/ckpt_final.pt"
+    "$WORK_ROOT/sft_3c/ckpt_final.pt"
     "$WORK_ROOT/stage3/ckpt_best.pt"
     "$WORK_ROOT/stage3/stage3b/ckpt_best.pt"
+    "$WORK_ROOT/ckpt_best.pt"
     "$WORK_ROOT/stage3/stage3b/ckpt_final.pt"
+    "$WORK_ROOT/sft_3b/ckpt_final.pt"
   )
   local c
   for c in "${candidates[@]}"; do
@@ -706,19 +768,44 @@ run_stage4_grpo() {
     --variant "$VARIANT"
     --out-dir "$grpo_dir"
     --max-steps "$GRPO_MAX_STEPS"
+    --lr "$GRPO_LR"
+    --lr-schedule cosine
+    --warmup-frac "$GRPO_WARMUP_FRAC"
+    --max-seq-len "$GRPO_MAX_SEQ_LEN"
+    --max-new-tokens "$GRPO_MAX_NEW_TOKENS"
     --max-think-tokens "$GRPO_MAX_THINK_TOKENS"
-    --min-loops "$KD_MIN_LOOPS"
-    --max-loops "$KD_MAX_LOOPS"
+    --min-loops "$GRPO_MIN_LOOPS"
+    --max-loops "$GRPO_MAX_LOOPS"
+    --think-mode "$GRPO_THINK_MODE"
+    --prompt-jsonl "${GRPO_PROMPT_JSONL:-$S3_DATA_DIR/stage3b.jsonl}"
+    --chat-anchor-jsonl "${GRPO_CHAT_ANCHOR_JSONL:-$S3_DATA_DIR/stage3a.jsonl}"
+    --chat-anchor-weight "$GRPO_CHAT_ANCHOR_WEIGHT"
+    --prompts-per-step "$GRPO_PROMPTS_PER_STEP"
+    --group-size "$GRPO_GROUP_SIZE"
+    --ratio-mode "$GRPO_RATIO_MODE"
+    --ref-ckpt "${GRPO_REF_CKPT:-$WORK_ROOT/stage2_kd/ckpt_final.pt}"
     --dtype bf16
     --no-fp8-ce
-    --lr 5e-6
-    --lr-schedule cosine
     --kl-coef "$GRPO_KL_COEF"
-    --save-every 50
-    --keep-last-ckpts 3
+    --save-every "$GRPO_SAVE_EVERY"
+    --keep-last-ckpts "$GRPO_KEEP_LAST_CKPTS"
     --resume auto
     --ckpt "$sft_ckpt"
   )
+  local grpo_eval_cache_dir="${GRPO_EVAL_CACHE_DIR:-$S3_DATA_DIR/eval_cache}"
+  if [[ -n "$grpo_eval_cache_dir" ]]; then
+    if [[ "$DRY_RUN" == "1" || ( -d "$grpo_eval_cache_dir" && -n "$(ls -A "$grpo_eval_cache_dir" 2>/dev/null)" ) ]]; then
+      grpo_cmd+=(--eval-cache-dir "$grpo_eval_cache_dir")
+    else
+      warn "$grpo_eval_cache_dir missing or empty; not passing --eval-cache-dir (decontam disabled)"
+    fi
+  fi
+  if grep -q -- '--embed-lr-mult' train_grpo.py; then
+    grpo_cmd+=(--embed-lr-mult "$GRPO_EMBED_LR_MULT")
+  fi
+  if grep -q -- '--engram-ple-lr-mult' train_grpo.py; then
+    grpo_cmd+=(--engram-ple-lr-mult "$GRPO_ENGRAM_PLE_LR_MULT")
+  fi
   if [[ "$have_resume" == "1" ]]; then
     log "stage 4: existing checkpoint in $grpo_dir -> crash-resume with identical --ckpt $sft_ckpt (stale-resume guard validates it against ckpt metadata, kl_coef=$GRPO_KL_COEF)"
   fi
@@ -737,6 +824,9 @@ run_evals() {
   local stage_tag="$1"
   local ckpt="$2"
   local eval_dir="$WORK_ROOT/evals/$stage_tag"
+  if [[ "$DRY_RUN" != "1" ]]; then
+    rm -rf "$eval_dir"
+  fi
   mkdir -p "$eval_dir"
 
   # Run multi-loop MC and reasoning evals in a single process each (avoiding
@@ -749,6 +839,7 @@ run_evals() {
   log "eval_mc with --loop-ensemble $loops_csv"
   run "$PYTHON" eval_mc.py \
     --checkpoint "$ckpt" \
+    --bos off \
     --tasks "$EVAL_TASKS_MC" \
     --loop-ensemble "$loops_csv" \
     --limit "$EVAL_LIMIT" \
@@ -863,17 +954,10 @@ main() {
       local s3_final
       s3_final="$(resolve_stage3_final_ckpt)" || true
       log "post-stage-3 evals resolve final artifact -> $s3_final"
-      local reuse_s3_evals=0
-      if [[ "${FORCE_POST_STAGE3_EVALS:-0}" != "1" ]] && [[ -d "$WORK_ROOT/stage3/evals" ]]; then
-        if find "$WORK_ROOT/stage3/evals" -maxdepth 2 -type f -name '*.json' | grep -q .; then
-          reuse_s3_evals=1
-        fi
-      fi
-      if [[ "$reuse_s3_evals" == "1" ]]; then
-        log "skipping duplicate post-stage-3 evals (run_stage3_sft.sh already produced JSON evals under $WORK_ROOT/stage3/evals; set FORCE_POST_STAGE3_EVALS=1 to force re-run)"
-      else
-        run_evals "after_stage3" "$s3_final"
-      fi
+      # Never reuse potentially stale eval JSONs from a prior stage/run: stage3
+      # writes eval_after_3a/3b/3c (or v3 eval/final_*), and run_evals wipes its
+      # own output dir before writing fresh results.
+      run_evals "after_stage3" "$s3_final"
     fi
     if [[ "$BACKUP_TO_CT131" == "1" ]]; then
       backup_to_ct131 "$WORK_ROOT/stage3" "stage3_sft"
