@@ -311,15 +311,18 @@ def _quantize_rowwise_e4m3_cpu(
     sr_seed: int = 0,
 ) -> Tuple[torch.Tensor, torch.Tensor]:
     """CPU / non-Triton dynamic per-row FP8 E4M3 quantization: [M, K] -> ([M, K] e4m3fn, [M, 1] fp32)."""
-    xf = x_2d.float()
+    # P2-6: keep fp64 inputs in fp64 for the scale/divide (avoid silent fp32 downcast);
+    # returned scales remain fp32 like the CUDA kernels.
+    c_dtype = torch.float64 if x_2d.dtype == torch.float64 else torch.float32
+    xf = x_2d.to(c_dtype)
     amax = xf.abs().amax(dim=-1, keepdim=True)
-    scale = (amax / FP8_E4M3_MAX).clamp(min=FP8_MIN_SCALE)
-    scaled = xf * (1.0 / scale)
+    scale_c = (amax / FP8_E4M3_MAX).clamp(min=FP8_MIN_SCALE)
+    scaled = xf * (1.0 / scale_c)
     if use_sr:
-        x_q = _stochastic_round_f32_to_e4m3_cpu(scaled, sr_seed=sr_seed)
+        x_q = _stochastic_round_f32_to_e4m3_cpu(scaled.float(), sr_seed=sr_seed)
     else:
         x_q = scaled.clamp(-FP8_E4M3_MAX, FP8_E4M3_MAX).to(torch.float8_e4m3fn)
-    return x_q.contiguous(), scale.contiguous()
+    return x_q.contiguous(), scale_c.to(torch.float32).contiguous()
 
 
 def _transpose_quantize_rowwise_e4m3_cpu(
@@ -364,12 +367,13 @@ def _quantize_mxfp8_1x32_cpu(
     if K % MXFP8_BLOCK_SIZE != 0:
         raise ValueError(f"MXFP8 1x32 quantization requires K % 32 == 0, got K={K}")
     G = K // MXFP8_BLOCK_SIZE
-    xf = x_2d.float().reshape(M, G, MXFP8_BLOCK_SIZE)
+    c_dtype = torch.float64 if x_2d.dtype == torch.float64 else torch.float32
+    xf = x_2d.to(c_dtype).reshape(M, G, MXFP8_BLOCK_SIZE)
     amax = xf.abs().amax(dim=-1)  # [M, G]
     scales_u8, inv_scale = _e8m0_scale_from_amax_cpu(amax)
     scaled = xf * inv_scale.unsqueeze(-1)
     if use_sr:
-        x_q = _stochastic_round_f32_to_e4m3_cpu(scaled, sr_seed=sr_seed).reshape(M, K)
+        x_q = _stochastic_round_f32_to_e4m3_cpu(scaled.float(), sr_seed=sr_seed).reshape(M, K)
     else:
         x_q = scaled.clamp(-FP8_E4M3_MAX, FP8_E4M3_MAX).to(torch.float8_e4m3fn).reshape(M, K)
     return x_q.contiguous(), scales_u8.contiguous()
@@ -396,6 +400,18 @@ if HAS_TRITON:
     def _tl_nan_clamp(x, lo, hi):
         """NaN-propagating clamp matching `torch.clamp` (P2-5)."""
         return tl.where(x != x, x, tl.minimum(tl.maximum(x, lo), hi))
+
+    @triton.jit
+    def _tl_nan_amax(x, axis: tl.constexpr):
+        """NaN-propagating `max(|x|)` matching PyTorch `amax` (P2-6).
+
+        Triton `tl.max` defaults to `propagate_nan=NONE` and silently drops NaNs;
+        detect NaN explicitly so the following `_tl_nan_max` sees it and matches the
+        CPU quantization path (NaN-poisoned scale / row like `torch.amax`).
+        """
+        amax = tl.max(tl.abs(x), axis=axis)
+        has_nan = tl.max((x != x).to(tl.int32), axis=axis) > 0
+        return tl.where(has_nan, float("nan"), amax)
 
     @triton.jit
     def _triton_sr_f32_to_e4m3(x_f32, sr_seed, offs):
@@ -436,7 +452,7 @@ if HAS_TRITON:
         x = tl.load(
             X_ptr + row * stride_xm + offs_k * stride_xk, mask=mask, other=0.0
         ).to(tl.float32)
-        amax = tl.max(tl.abs(x), axis=0)
+        amax = _tl_nan_amax(x, 0)
         scale = _tl_nan_max(amax / 448.0, 1e-12)
         inv_scale = 1.0 / scale
         tl.store(S_ptr + row, scale)
@@ -470,7 +486,7 @@ if HAS_TRITON:
             x = tl.load(
                 X_ptr + row * stride_xm + offs_k * stride_xk, mask=mask, other=0.0
             ).to(tl.float32)
-            amax = _tl_nan_max(amax, tl.max(tl.abs(x), axis=0))
+            amax = _tl_nan_max(amax, _tl_nan_amax(x, 0))
         scale = _tl_nan_max(amax / 448.0, 1e-12)
         inv_scale = 1.0 / scale
         tl.store(S_ptr + row, scale)
@@ -509,7 +525,7 @@ if HAS_TRITON:
             mask=mask,
             other=0.0,
         ).to(tl.float32)
-        col_amax = tl.max(tl.abs(x), axis=0)
+        col_amax = _tl_nan_amax(x, 0)
         tl.atomic_max(
             AMAX_I32_ptr + offs_k,
             col_amax.to(tl.int32, bitcast=True),
@@ -594,7 +610,7 @@ if HAS_TRITON:
         x = tl.load(
             X_ptr + row * stride_xm + offs_k * stride_xk, mask=k_mask, other=0.0
         ).to(tl.float32)
-        amax = tl.max(tl.abs(x), axis=1)
+        amax = _tl_nan_amax(x, 1)
         req = _tl_nan_max(amax / 448.0, 1.17549435e-38)
         e8m0_i32 = tl.minimum(
             tl.maximum((req.to(tl.int32, bitcast=True) + 0x007FFFFF) >> 23, 1), 253
@@ -641,7 +657,7 @@ if HAS_TRITON:
             other=0.0,
         ).to(tl.float32)
         x_t = tl.trans(x)  # [32 (K), 32 (M)]
-        amax = tl.max(tl.abs(x_t), axis=1)
+        amax = _tl_nan_amax(x_t, 1)
         req = _tl_nan_max(amax / 448.0, 1.17549435e-38)
         e8m0_i32 = tl.minimum(
             tl.maximum((req.to(tl.int32, bitcast=True) + 0x007FFFFF) >> 23, 1), 253
@@ -802,6 +818,10 @@ def _quantize_rowwise_e4m3_cuda(
     sr_seed: int = 0,
 ) -> Tuple[torch.Tensor, torch.Tensor]:
     """Fused single-pass Triton rowwise E4M3 quantization on CUDA (`3 B/elem`, zero eager quant ops)."""
+    if x_2d.dtype == torch.float64 or not _triton_fp8_supported(x_2d.device):
+        # P2-6 + sm_86 guard: route fp64 and unsupported devices (cc < 8.9 / no Triton)
+        # to the exact PyTorch path so direct callers match the public dispatcher.
+        return _quantize_rowwise_e4m3_cpu(x_2d, use_sr=use_sr, sr_seed=sr_seed)
     M, K = x_2d.shape
     q_out = torch.empty((M, K), dtype=torch.float8_e4m3fn, device=x_2d.device)
     s_out = torch.empty((M, 1), dtype=torch.float32, device=x_2d.device)
@@ -849,6 +869,9 @@ def _transpose_quantize_rowwise_e4m3_cuda(
     sr_seed: int = 0,
 ) -> Tuple[torch.Tensor, torch.Tensor]:
     """Fused tiled SMEM transpose + rowwise E4M3 quantization on CUDA (`5 B/elem`, zero `.t().contiguous()`)."""
+    if x_2d.dtype == torch.float64 or not _triton_fp8_supported(x_2d.device):
+        # P2-6 + sm_86 guard: route fp64 and unsupported devices to the exact PyTorch path.
+        return _transpose_quantize_rowwise_e4m3_cpu(x_2d, use_sr=use_sr, sr_seed=sr_seed)
     M, K = x_2d.shape
     out_q = torch.empty((K, M), dtype=torch.float8_e4m3fn, device=x_2d.device)
     out_s = torch.empty((K, 1), dtype=torch.float32, device=x_2d.device)
@@ -896,6 +919,9 @@ def _quantize_mxfp8_1x32_cuda(
     sr_seed: int = 0,
 ) -> Tuple[torch.Tensor, torch.Tensor]:
     """Fused single-pass Triton MXFP8 `1x32 e8m0` quantizer on CUDA (`3.03 B/elem`)."""
+    if x_2d.dtype == torch.float64 or not _triton_fp8_supported(x_2d.device):
+        # P2-6 + sm_86 guard: route fp64 and unsupported devices to the exact PyTorch path.
+        return _quantize_mxfp8_1x32_cpu(x_2d, use_sr=use_sr, sr_seed=sr_seed)
     M, K = x_2d.shape
     if K % MXFP8_BLOCK_SIZE != 0:
         raise ValueError(f"MXFP8 1x32 quantization requires K % 32 == 0, got K={K}")
@@ -933,6 +959,9 @@ def _transpose_quantize_mxfp8_1x32_cuda(
     sr_seed: int = 0,
 ) -> Tuple[torch.Tensor, torch.Tensor]:
     """Single-pass 32x32 tiled transpose + MXFP8 `1x32 e8m0` quantizer on CUDA (`3.03 B/elem`)."""
+    if x_2d.dtype == torch.float64 or not _triton_fp8_supported(x_2d.device):
+        # P2-6 + sm_86 guard: route fp64 and unsupported devices to the exact PyTorch path.
+        return _transpose_quantize_mxfp8_1x32_cpu(x_2d, use_sr=use_sr, sr_seed=sr_seed)
     M, K = x_2d.shape
     if M % MXFP8_BLOCK_SIZE != 0:
         raise ValueError(f"MXFP8 transpose-quant requires M % 32 == 0, got M={M}")
@@ -968,7 +997,7 @@ def _quantize_rowwise_e4m3(
     sr_seed: int = 0,
 ) -> Tuple[torch.Tensor, torch.Tensor]:
     """Dynamic per-row FP8 E4M3 quantization: fused Triton (`3 B/elem`) on CUDA, clean fallback on CPU."""
-    if x_2d.is_cuda and _triton_fp8_supported(x_2d.device):
+    if x_2d.is_cuda and x_2d.dtype != torch.float64 and _triton_fp8_supported(x_2d.device):
         return _quantize_rowwise_e4m3_cuda(x_2d, use_sr=use_sr, sr_seed=sr_seed)
     return _quantize_rowwise_e4m3_cpu(x_2d, use_sr=use_sr, sr_seed=sr_seed)
 
@@ -980,7 +1009,7 @@ def _transpose_quantize_rowwise_e4m3(
     sr_seed: int = 0,
 ) -> Tuple[torch.Tensor, torch.Tensor]:
     """Transpose + rowwise FP8 E4M3 quantization: tiled Triton (`5 B/elem`) on CUDA, fallback on CPU."""
-    if x_2d.is_cuda and _triton_fp8_supported(x_2d.device):
+    if x_2d.is_cuda and x_2d.dtype != torch.float64 and _triton_fp8_supported(x_2d.device):
         return _transpose_quantize_rowwise_e4m3_cuda(x_2d, use_sr=use_sr, sr_seed=sr_seed)
     return _transpose_quantize_rowwise_e4m3_cpu(x_2d, use_sr=use_sr, sr_seed=sr_seed)
 
@@ -992,7 +1021,7 @@ def _quantize_mxfp8_1x32(
     sr_seed: int = 0,
 ) -> Tuple[torch.Tensor, torch.Tensor]:
     """OCP MXFP8 `1x32 e8m0` block quantization: fused Triton on CUDA, exact fallback on CPU."""
-    if x_2d.is_cuda and _triton_fp8_supported(x_2d.device):
+    if x_2d.is_cuda and x_2d.dtype != torch.float64 and _triton_fp8_supported(x_2d.device):
         return _quantize_mxfp8_1x32_cuda(x_2d, use_sr=use_sr, sr_seed=sr_seed)
     return _quantize_mxfp8_1x32_cpu(x_2d, use_sr=use_sr, sr_seed=sr_seed)
 
@@ -1004,7 +1033,7 @@ def _transpose_quantize_mxfp8_1x32(
     sr_seed: int = 0,
 ) -> Tuple[torch.Tensor, torch.Tensor]:
     """Transpose + OCP MXFP8 `1x32 e8m0` quantization: tiled Triton on CUDA, exact fallback on CPU."""
-    if x_2d.is_cuda and _triton_fp8_supported(x_2d.device):
+    if x_2d.is_cuda and x_2d.dtype != torch.float64 and _triton_fp8_supported(x_2d.device):
         return _transpose_quantize_mxfp8_1x32_cuda(x_2d, use_sr=use_sr, sr_seed=sr_seed)
     return _transpose_quantize_mxfp8_1x32_cpu(x_2d, use_sr=use_sr, sr_seed=sr_seed)
 
@@ -1169,10 +1198,13 @@ def _scaled_mm_or_fallback(
 # for runtime stale-weight verification inside custom_ops with 0 Dynamo guards/breaks.
 _FP8_MODULE_REGISTRY: dict[int, "weakref.ref[NativeCachedFP8Linear]"] = {}
 _FP8_WT_REGISTRY: dict[int, "weakref.ref[NativeCachedFP8Linear]"] = {}
+_FP8_DW_ACC_REGISTRY: dict[int, "weakref.ref[NativeCachedFP8Linear]"] = {}
 _FP8_SR_COUNTERS: dict[int, int] = {}
 
 
-def _register_fp8_module_ptrs(mod: "NativeCachedFP8Linear", w_ptr: int, wt_ptr: int) -> None:
+def _register_fp8_module_ptrs(
+    mod: "NativeCachedFP8Linear", w_ptr: int, wt_ptr: int, dw_acc_ptr: int = 0
+) -> None:
     if w_ptr > 0:
         prev_w = getattr(mod, "_registered_w_ptr", 0)
         if prev_w and prev_w != w_ptr:
@@ -1194,6 +1226,17 @@ def _register_fp8_module_ptrs(mod: "NativeCachedFP8Linear", w_ptr: int, wt_ptr: 
 
         _FP8_WT_REGISTRY[wt_ptr] = weakref.ref(mod, _cleanup_wt)
         mod._registered_wt_ptr = wt_ptr
+
+    if dw_acc_ptr > 0:
+        prev_acc = getattr(mod, "_registered_dw_acc_ptr", 0)
+        if prev_acc and prev_acc != dw_acc_ptr:
+            _FP8_DW_ACC_REGISTRY.pop(prev_acc, None)
+
+        def _cleanup_acc(_ref, p: int = dw_acc_ptr) -> None:
+            _FP8_DW_ACC_REGISTRY.pop(p, None)
+
+        _FP8_DW_ACC_REGISTRY[dw_acc_ptr] = weakref.ref(mod, _cleanup_acc)
+        mod._registered_dw_acc_ptr = dw_acc_ptr
 
 
 def _lookup_dw_acc_by_wt(w_t_e4m3: torch.Tensor) -> Optional[torch.Tensor]:
@@ -1376,6 +1419,21 @@ def _fp8_dw_accum_op(
             f"_fp8_dw_accum_op device mismatch: dw_acc={dw_acc.device}, "
             f"dy={dy.device}, x={x.device}."
         )
+    # P2-1: track pending accumulation and fail closed if a stale non-None weight.grad
+    # (e.g. after `optimizer.zero_grad(set_to_none=False)`) indicates the previous
+    # accumulator was never synced/zeroed; otherwise beta=1 silently doubles `_dw_acc`.
+    acc_ref = _FP8_DW_ACC_REGISTRY.get(int(dw_acc.data_ptr()))
+    acc_mod = acc_ref() if acc_ref is not None else None
+    if acc_mod is not None:
+        if getattr(acc_mod, "_dw_acc_pending", False) and acc_mod.weight.grad is not None:
+            raise RuntimeError(
+                "persistent_dw_acc=True has pending _dw_acc accumulation while "
+                "weight.grad is already set. Call `sync_fp8_dw_grads(model)` or "
+                "`zero_fp8_dw_accumulators(model)` (or use "
+                "`register_fp8_optimizer_hook(optimizer, model)`) before the next "
+                "backward so the accumulator does not silently double."
+            )
+        acc_mod._dw_acc_pending = True
     with torch.no_grad():
         _fp8_dw_accum_into_buffer(
             dy, x, dw_acc, dw_mode_code, use_mxfp8, use_fast_accum, sr_seed, beta
@@ -1753,8 +1811,13 @@ class NativeCachedFP8Linear(nn.Module):
         transpose-quant (`5 B/elem`).
       - `dw_mode="fp8_rne"` (Stage-B ablation): FP8 dW with round-to-nearest-even.
       - `persistent_dw_acc=True`: accumulates FP32 `dW` directly in-place (`beta=1`) into
-        non-persistent `_dw_acc` across `R=4 x GA` (call `zero_fp8_dw_accumulators(model)`
-        before microsteps and `sync_fp8_dw_grads(model)` before `optimizer.step()`).
+        non-persistent `_dw_acc` across `R=4 x GA`. Contract: `weight.grad` stays `None`
+        until `sync_fp8_dw_grads(model)` publishes `_dw_acc` into `weight.grad` and
+        zeroes `_dw_acc` (sync consumes the accumulator); `zero_fp8_dw_accumulators(model)`
+        resets it before a new accumulation group. `register_fp8_optimizer_hook(optimizer,
+        model)` automates this (pre-step sync + post-step zero/refresh). Without the hook
+        or explicit manual sync/zero, a second backward after an un-zeroed step fails
+        closed instead of silently doubling `_dw_acc`.
 
     Hardware Fallback:
       - On CUDA sm_89+/sm_120 uses fused Triton quant (`3 B/elem` rowwise / `5 B/elem`
@@ -1875,6 +1938,8 @@ class NativeCachedFP8Linear(nn.Module):
         self._cached_weight_ptr: int = -1
         self._registered_w_ptr: int = 0
         self._registered_wt_ptr: int = 0
+        self._registered_dw_acc_ptr: int = 0
+        self._dw_acc_pending: bool = False
         self.register_load_state_dict_post_hook(self._post_load_state_dict_hook)
 
         nn.init.kaiming_uniform_(self.weight, a=5**0.5)
@@ -1932,10 +1997,15 @@ class NativeCachedFP8Linear(nn.Module):
         """Zero persistent FP32 `_dw_acc` buffer in-place (CUDAGraph-safe)."""
         if self._dw_acc is not None:
             self._dw_acc.zero_()
+        self._dw_acc_pending = False
 
     @torch.no_grad()
     def sync_dw_acc_to_grad(self, scale: float = 1.0) -> None:
-        """Publish persistent FP32 `_dw_acc` into `self.weight.grad`."""
+        """Publish persistent FP32 `_dw_acc` into `self.weight.grad`, then zero `_dw_acc`.
+
+        P2-1 contract: sync consumes the accumulator so the next backward starts fresh
+        and cannot silently double previously published gradients.
+        """
         if self._dw_acc is None:
             return
         src = self._dw_acc if scale == 1.0 else (self._dw_acc * float(scale))
@@ -1943,6 +2013,13 @@ class NativeCachedFP8Linear(nn.Module):
             self.weight.grad = src.to(dtype=self.weight.dtype).clone()
         else:
             self.weight.grad.copy_(src.to(dtype=self.weight.grad.dtype))
+        self._dw_acc.zero_()
+        self._dw_acc_pending = False
+
+    def zero_grad(self, set_to_none: bool = True) -> None:
+        """Clear parameter grads AND the persistent FP32 `_dw_acc` accumulator (P2-1)."""
+        super().zero_grad(set_to_none=set_to_none)
+        self.zero_dw_acc()
 
     @torch.no_grad()
     def refresh_cache(self) -> None:
@@ -1985,7 +2062,10 @@ class NativeCachedFP8Linear(nn.Module):
         self._cached_weight_version = int(self.weight._version)
         self._cached_weight_ptr = int(self.weight.data_ptr())
         _register_fp8_module_ptrs(
-            self, int(self._w_e4m3.data_ptr()), int(self._w_t_e4m3.data_ptr())
+            self,
+            int(self._w_e4m3.data_ptr()),
+            int(self._w_t_e4m3.data_ptr()),
+            int(self._dw_acc.data_ptr()) if self._dw_acc is not None else 0,
         )
 
     def _maybe_refresh_cache(self) -> None:
@@ -2002,6 +2082,18 @@ class NativeCachedFP8Linear(nn.Module):
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         self._maybe_refresh_cache()
+        if (
+            self.persistent_dw_acc
+            and getattr(self, "_dw_acc_pending", False)
+            and self.weight.grad is not None
+        ):
+            raise RuntimeError(
+                "persistent_dw_acc=True has pending _dw_acc accumulation while "
+                "weight.grad is already set. Call `sync_fp8_dw_grads(model)` or "
+                "`zero_fp8_dw_accumulators(model)` (or use "
+                "`register_fp8_optimizer_hook(optimizer, model)`) before the next "
+                "forward/backward so the accumulator does not silently double."
+            )
         return _native_cached_fp8_linear_fwd_op(
             x,
             self.weight,
@@ -2131,11 +2223,36 @@ def verify_fp8_weights_fresh(model: nn.Module) -> None:
 def register_fp8_optimizer_hook(
     optimizer: torch.optim.Optimizer, model: nn.Module
 ):
-    """Register a post-`optimizer.step()` hook that automatically refreshes cached FP8 weights."""
+    """Register pre/post `optimizer.step()` hooks for cached FP8 weights + persistent dW accum.
+
+    - Pre-step: publishes pending `_dw_acc` accumulators into `weight.grad` (and zeroes
+      them) so `persistent_dw_acc=True` cannot silently double or leave `weight.grad=None`.
+    - Post-step: refreshes cached FP8/MXFP8 weights in-place and zeroes any residual `_dw_acc`.
+    """
+    def _pre_step(_opt, _args, _kwargs) -> None:
+        for mod in _iter_cached_fp8_modules(model):
+            if mod._dw_acc is not None and getattr(mod, "_dw_acc_pending", False):
+                mod.sync_dw_acc_to_grad()
+
     def _post_step(_opt, _args, _kwargs) -> None:
         refresh_fp8_weights(model)
+        zero_fp8_dw_accumulators(model)
 
-    return optimizer.register_step_post_hook(_post_step)
+    class _CompositeHandle:
+        def __init__(self, handles):
+            self._handles = list(handles)
+
+        def remove(self) -> None:
+            for h in self._handles:
+                h.remove()
+            self._handles = []
+
+    return _CompositeHandle(
+        [
+            optimizer.register_step_pre_hook(_pre_step),
+            optimizer.register_step_post_hook(_post_step),
+        ]
+    )
 
 
 def zero_fp8_dw_accumulators(model: nn.Module) -> int:
