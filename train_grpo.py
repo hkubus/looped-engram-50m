@@ -65,7 +65,7 @@ from model import (
     resolve_loop_range,
 )
 import chat as chat_mod  # acyclic: chat.py imports config/model/tokenizer_utils only
-from optim import build_optimizer, load_optimizer_state_compat
+from optim import build_optimizer, load_optimizer_state_compat, resolve_fp8_ce_flag
 from fp8_utils import apply_fp8_training, recommend_fp8_recipe, refresh_fp8_weights
 from reasoning_tasks import (
     ContaminationFilter,
@@ -2767,6 +2767,16 @@ def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
         action="store_true",
         help="Force-disable FP8 CE path even if the loaded checkpoint config has fp8_ce=True.",
     )
+    p.add_argument(
+        "--allow-fp8-ce-with-muon",
+        action="store_true",
+        default=False,
+        help=(
+            "Explicitly allow --fp8-ce on Muon runs. Default: fp8-ce is force-disabled "
+            "on Muon runs because its FP8 e4m3 backward grad quantization caused the "
+            "val_loss/grad-norm sawtooth instability on RTX 5090 (#347)."
+        ),
+    )
     p.add_argument("--fp8", action="store_true", help="Enable FP8 linear training (P0-2 wiring; new in GRPO).")
     p.add_argument(
         "--fp8-recipe",
@@ -2913,28 +2923,18 @@ def _resolve_fp8_ce(cfg: Any, args: Any) -> None:
     caused val_loss/gn sawtooth instability on RTX 5090 (#347). The flag must be
     explicitly opted into via --fp8-ce. --no-fp8-ce force-disables it even when
     the loaded checkpoint config has fp8_ce=True.
+
+    P1-4 (r2): delegates to the centralized `optim.resolve_fp8_ce_flag` so GRPO
+    applies the same muon guard, backend/eligibility check and quad-RBF
+    effectiveness requirement as pretrain/KD/SFT.
     """
-    if getattr(args, "no_fp8_ce", False):
-        cfg.fp8_ce = False
-    elif getattr(args, "fp8_ce", False):
-        cfg.fp8_ce = True
-        print(
-            "[fp8-ce] WARNING: e5m2 backward grad quantization is active. "
-            "This was the root cause of val_loss/gn sawtooth instability "
-            "on RTX 5090 (#347). Use --no-fp8-ce if you see oscillating "
-            "grad norms or val_loss.",
-            flush=True,
-        )
-    else:
-        # Default: force OFF for KD/SFT/GRPO regardless of checkpoint config.
-        # Stage 1 may have been run with --fp8-ce; we must not silently inherit it.
-        if bool(getattr(cfg, "fp8_ce", False)):
-            print(
-                "[fp8-ce] checkpoint config had fp8_ce=True; forcing fp8_ce=False "
-                "for KD/SFT/GRPO (e5m2 backward bug #347). Pass --fp8-ce to opt in.",
-                flush=True,
-            )
-        cfg.fp8_ce = False
+    resolve_fp8_ce_flag(
+        cfg,
+        args,
+        stage="grpo",
+        inherit_checkpoint=False,
+        quad_rbf_effective=bool(getattr(cfg, "use_quad_rbf_head", False)),
+    )
 
 
 def train_grpo(

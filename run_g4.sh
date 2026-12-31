@@ -78,6 +78,10 @@ FP8_DW_MODE="${FP8_DW_MODE:-bf16}"
 # mid-run). Override via TORCHAO_VERSION if your torch build needs a different pin.
 TORCHAO_VERSION="${TORCHAO_VERSION:-0.18.0}"
 USE_FP8_CE="${USE_FP8_CE:-0}"
+# P1-4 (r2): explicit opt-in to pass --allow-fp8-ce-with-muon to every trainer
+# stage. Default 0: with OPTIMIZER=muon (the default) --fp8-ce is force-disabled
+# by the centralized resolve in optim.resolve_fp8_ce_flag unless this is set.
+ALLOW_FP8_CE_MUON="${ALLOW_FP8_CE_MUON:-0}"
 USE_CUDAGRAPHS="${USE_CUDAGRAPHS:-0}"
 NO_FUSED_OPS="${NO_FUSED_OPS:-0}"
 SEQ_WARMUP_FRAC="${SEQ_WARMUP_FRAC:-0.0}"
@@ -121,6 +125,9 @@ Usage: ./run_g4.sh [options]
   --fp8-recipe NAME        FP8 recipe: auto|tensorwise|rowwise (default: $FP8_RECIPE)
   --fp8-backend NAME       FP8 backend: torchao|native|mxfp8 (default: $FP8_BACKEND)
   --fp8-ce                 Enable FP8 for the cross-entropy / logit path
+  --allow-fp8-ce-muon      Pass --allow-fp8-ce-with-muon to every trainer stage
+                           (default: $ALLOW_FP8_CE_MUON; fp8-ce is force-disabled on
+                           muon runs unless this is set, see #347)
   --cudagraphs             Enable static per-(shape,aux_exit) CUDA Graph capture
   --sdpa-backend NAME      SDPA backend: auto|cudnn|flash|efficient|math (default: $SDPA_BACKEND)
   --seq-warmup-frac F      Optional sequence-length warmup fraction (default: $SEQ_WARMUP_FRAC)
@@ -172,6 +179,7 @@ while [[ $# -gt 0 ]]; do
     --fp8-recipe) require_arg "$@"; FP8_RECIPE="$2"; shift 2 ;;
     --fp8-backend) require_arg "$@"; FP8_BACKEND="$2"; shift 2 ;;
     --fp8-ce) USE_FP8_CE=1; shift ;;
+    --allow-fp8-ce-muon) ALLOW_FP8_CE_MUON=1; shift ;;
     --cudagraphs) USE_CUDAGRAPHS=1; shift ;;
     --sdpa-backend) require_arg "$@"; SDPA_BACKEND="$2"; shift 2 ;;
     --seq-warmup-frac) require_arg "$@"; SEQ_WARMUP_FRAC="$2"; shift 2 ;;
@@ -480,10 +488,21 @@ FP8_BACKEND_ARGS=()
 if [[ "$USE_FP8" -eq 1 ]]; then
   FP8_BACKEND_ARGS=(--fp8-backend "$FP8_BACKEND" --fp8-dw-mode "$FP8_DW_MODE")
 fi
-# --fp8-ce is parsed by train.py, train_kd.py and train_sft.py; pass it to every stage.
+# --fp8-ce is parsed by train.py, train_kd.py, train_sft.py and train_grpo.py;
+# pass it to every stage. P1-4 (r2): all four trainers now resolve fp8_ce through
+# the same centralized helper (optim.resolve_fp8_ce_flag), which force-disables
+# it on muon runs unless --allow-fp8-ce-with-muon is passed -- so ALLOW_FP8_CE_MUON
+# must travel with FP8_CE_ARGS or the flag would be silently inert on the default
+# OPTIMIZER=muon.
 FP8_CE_ARGS=()
 if [[ "$USE_FP8_CE" -eq 1 ]]; then
   FP8_CE_ARGS=(--fp8-ce)
+  if [[ "$ALLOW_FP8_CE_MUON" -eq 1 ]]; then
+    FP8_CE_ARGS+=(--allow-fp8-ce-with-muon)
+  elif [[ "$OPTIMIZER" == "muon" ]]; then
+    echo "[g4] warning: --fp8-ce with OPTIMIZER=muon is force-disabled by the trainers"
+    echo "[g4]          unless ALLOW_FP8_CE_MUON=1 (or --allow-fp8-ce-muon) is set (#347)."
+  fi
 fi
 
 # Pass 2B: when --cudagraphs is enabled together with max-autotune, step down to

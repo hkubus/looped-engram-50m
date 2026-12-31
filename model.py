@@ -245,6 +245,11 @@ class LoopedKVCache:
         self._has_padding_mask = False
         self._in_static_decode = False
         self._in_graph_capture = False
+        # P2-19 (r2): clear per-slot document IDs too -- a dynamic cache reused
+        # after reset previously kept stale past doc IDs and raised a size
+        # mismatch in the SDPA doc mask (or leaked cross-doc attention).
+        self.doc_ids = None
+        self.doc_id_base = None
         if self.is_static:
             self._kv_lens = {k: 0 for k in self._kv_bufs}
             if zero_kv:
@@ -3570,6 +3575,14 @@ class PlainTransformer(BaseFactorizedLM):
         eot_mask_p: Optional[torch.Tensor] = None
         if bool(getattr(self.cfg, "use_eot_doc_mask", False)):
             eot_ids_p = self.cfg.resolved_eot_token_ids()
+            # P2-20 (r2): fail loudly if the flag resolved to no EOT IDs (e.g.
+            # the cfg was mutated after __post_init__ validation) instead of
+            # silently skipping the doc-mask path.
+            if not eot_ids_p:
+                raise ValueError(
+                    "use_eot_doc_mask=True but resolved_eot_token_ids() is empty; "
+                    "set eot_token_id or a non-empty eot_token_ids."
+                )
             eot_mask_p = build_eot_mask(input_ids, eot_ids_p)
             if eot_mask_p is not None:
                 if cur_attn_mask is not None:
@@ -4085,6 +4098,12 @@ class LoopedTransformer(BaseFactorizedLM):
         use_v_res = self.v_res_lambdas is not None
         nope_set = set(getattr(self.cfg, "nope_layer_indices", ()))
         eot_ids = self.cfg.resolved_eot_token_ids()
+        # P2-20 (r2): fail loudly when use_eot_doc_mask=True resolves to no IDs.
+        if bool(getattr(self.cfg, "use_eot_doc_mask", False)) and not eot_ids:
+            raise ValueError(
+                "use_eot_doc_mask=True but resolved_eot_token_ids() is empty; "
+                "set eot_token_id or a non-empty eot_token_ids."
+            )
         eot_mask = build_eot_mask(input_ids, eot_ids)
         if eot_mask is not None and cur_attn_mask is not None:
             eot_mask = eot_mask & cur_attn_mask
@@ -5602,6 +5621,14 @@ class CUDAGraphDecodeRunner:
     def is_model_compatible(cls, model: nn.Module) -> bool:
         raw = cls._unwrap_model(model)
         if not callable(getattr(raw, "_project_logits_from_emb", None)):
+            return False
+        # P1-3 (r2): use_eot_doc_mask=True is unsupported with static-capacity
+        # (CUDAGraph) KV caches -- prefill raises the explicit static-cache error
+        # at model.py:_resolve_eot_doc_mask. Report incompatible so chat.py /
+        # eval_reasoning.py cleanly fall back to the dynamic cache instead of
+        # crashing at prefill.
+        cfg = getattr(raw, "cfg", None)
+        if bool(getattr(cfg, "use_eot_doc_mask", False)):
             return False
         rope = getattr(raw, "rope", None)
         if rope is None or not callable(getattr(rope, "forward_positions", None)):
