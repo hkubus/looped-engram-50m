@@ -679,8 +679,9 @@ class _TmpShardCache:
         self._entries: OrderedDict[str, Path] = OrderedDict()
         self._lock = threading.Lock()
         self._inflight: dict[str, _ShardInflight] = {}
-        # P2-31: set by close()/clear(); a slow in-flight prefetch that finishes
-        # after close must not re-add files to _ACTIVE_CACHE_FILES.
+        # P2-31: set by close() only (clear() keeps the cache reusable); a slow
+        # in-flight prefetch that finishes after close must not re-add files to
+        # _ACTIVE_CACHE_FILES.
         self._closed = False
 
     def _cache_file_for(self, key: str) -> Path:
@@ -700,6 +701,8 @@ class _TmpShardCache:
         exactly once and every waiter sees the same result or the same error.
         """
         with self._lock:
+            if self._closed:
+                raise _CacheClosedError(key)
             existing = self._entries.get(key)
             if existing is not None and existing.is_file():
                 self._entries.move_to_end(key)
@@ -801,11 +804,12 @@ class _TmpShardCache:
     def clear(self) -> None:
         """Drop all entries: unlink files and leave the active set (P2-48).
 
-        P2-31: also marks the cache closed so a slow in-flight prefetch that
-        finishes after this call cannot re-add files to ``_ACTIVE_CACHE_FILES``.
+        The cache stays OPEN and reusable: subsequent ``get()`` calls produce
+        and cache new shards normally. Only ``close()`` marks the cache closed
+        (P2-31) so a slow in-flight prefetch that finishes after close cannot
+        re-add files to ``_ACTIVE_CACHE_FILES``.
         """
         with self._lock:
-            self._closed = True
             with _ACTIVE_CACHE_LOCK:
                 for p in self._entries.values():
                     _ACTIVE_CACHE_FILES.discard(p.resolve())
@@ -817,7 +821,14 @@ class _TmpShardCache:
             self._entries.clear()
 
     def close(self) -> None:
-        """Release all cached files (P2-48: active-set cleanup on close)."""
+        """Release all cached files and mark the cache closed (P2-31/P2-48).
+
+        After close, subsequent ``get()`` calls and late in-flight producers
+        abort with ``_CacheClosedError`` and cannot re-add to
+        ``_ACTIVE_CACHE_FILES``.
+        """
+        with self._lock:
+            self._closed = True
         self.clear()
 
 

@@ -498,12 +498,29 @@ def test_p1_21_quarantine_unreadable_checkpoints(tmp_path: Path) -> None:
 
 def test_p1_21_auto_resume_catches_value_error_source() -> None:
     src = _src("jax_pretrain/train_tpu.py")
+    # P1-5 (Branch C): both the download AND the load are now guarded by the
+    # broader exception tuple (ValueError, tarfile.TarError, RemoteCheckpointError)
+    # so a truncated/corrupt tar can never kill `--resume auto` before step 1.
+    upgraded = "except (ValueError, tarfile.TarError, ckpt.RemoteCheckpointError) as err:"
+    assert src.count(upgraded) == 2, "download and load must both catch the broader tuple"
+
+    # download boundary
     idx = src.index("ckpt_path = ckpt.download_checkpoint(")
-    body = src[idx : idx + 1600]
+    body = src[idx : idx + 1800]
     assert "except FileNotFoundError:" in body
-    assert "except ValueError as err:" in body
+    assert upgraded in body
     assert "quarantine_unreadable_checkpoints(out_dir)" in body
-    assert body.index("except ValueError as err:") < body.index("ckpt_path = None", body.index("except ValueError"))
+    i_upg = body.index(upgraded)
+    assert body.index("except FileNotFoundError:") < i_upg
+    assert "ckpt_path = None" in body[i_upg:]
+
+    # load boundary (P1-5: same tuple covers tarfile.ReadError from load)
+    lidx = src.index("state = ckpt.load_jax_checkpoint(")
+    lbody = src[lidx : lidx + 1800]
+    assert upgraded in lbody
+    assert "quarantine_unreadable_checkpoints(out_dir)" in lbody
+    li = lbody.index(upgraded)
+    assert "state = None" in lbody[li:]
 
 
 # ---------------------------------------------------------------------------
@@ -735,14 +752,41 @@ def test_p1_28_rng_rollback_in_both_step_impls_source() -> None:
 
 
 def test_p1_28_sync_path_skips_like_async_source() -> None:
+    """P2-32 (Branch C) refactored the sync non-finite path: instead of
+    `continue`-ing past the boundary blocks, a non-finite step now falls
+    through to the SHARED state advancement (so eval/ckpt/stable-end boundary
+    actions are not silently dropped) while only the per-step loss log is
+    gated. Verify the actual upgraded behavior:
+    1. the in-step guard still rolls back rng_key on non-finite (skip, not retry);
+    2. the sync path advances step/data/tokens past the bad batch exactly like
+       the async path (shared advancement block, no `continue` before it);
+    3. only the loss log is skipped on non-finite boundary steps."""
     src = _src("jax_pretrain/train_tpu.py")
-    assert "P1-28: SKIP (not retry)" in src
-    idx = src.index("P1-28: SKIP (not retry)")
-    block = src[idx : idx + 1000]
+
+    # (1) in-step rng_key rollback: non-finite -> old key returned (skip, not retry)
+    assert src.count('metrics["finite"], lambda _: next_key, lambda _: rng_key') == 2
+
+    # (2) shared state advancement: finite and non-finite paths alike
+    adv = "Shared state advancement (finite and non-finite paths alike, P1-28:"
+    assert src.count(adv) == 1
+    sidx = src.index(adv)
+    block = src[sidx : sidx + 600]
     assert "trained_data_state = mb_data_state" in block
     assert "step = next_step" in block
     assert "tokens_seen += tokens_per_step" in block
-    assert "continue" in block
+
+    # the non-finite sync path falls through to the shared advancement
+    # (P2-32: boundary actions must not be dropped) -- no `continue` between
+    # the non-finite warning and the shared advancement block.
+    nfidx = src.index("step_was_nonfinite = not finite")
+    assert nfidx < sidx, "non-finite handling must precede shared advancement"
+    assert "continue" not in src[nfidx:sidx], (
+        "P2-32: non-finite sync path must fall through to boundary actions, "
+        "not `continue` past them"
+    )
+
+    # (3) only the per-step loss log is gated on non-finite boundary steps
+    assert "if is_log_step and not step_was_nonfinite:" in src
 
 
 def test_p1_28_rng_rollback_semantics_on_cpu() -> None:
@@ -959,17 +1003,54 @@ def test_p2_50_hlo_dot_dtype_check() -> None:
         "(tensor<4x4xbf16>, tensor<4x4xbf16>) -> tensor<4x4xbf16>\n"
         "    return %1 : tensor<4x4xbf16>\n  }\n}"
     )
-    assert _hlo_dot_keeps_dtype(native, "f8e4m3fn") is True
-    assert _hlo_dot_keeps_dtype(upcast, "f8e4m3fn") is False, "upcast must not false-positive"
-    assert _hlo_dot_keeps_dtype(upcast, "bf16") is True
-    assert _hlo_dot_keeps_dtype("no dot here f8e4m3fn", "f8e4m3fn") is False
+    # P2-28: tokens is a tuple (backend HLO prints int8 as `s8`, StableHLO as `i8`)
+    assert _hlo_dot_keeps_dtype(native, ("f8e4m3fn",)) is True
+    assert _hlo_dot_keeps_dtype(upcast, ("f8e4m3fn",)) is False, "upcast must not false-positive"
+    assert _hlo_dot_keeps_dtype(upcast, ("bf16",)) is True
+    assert _hlo_dot_keeps_dtype("no dot here f8e4m3fn", ("f8e4m3fn",)) is False
     # old substring test would have passed the upcast case:
     assert "f8e4m3fn" in upcast.lower()
 
+    # P2-28: backend HLO form -- result dtype prefix on the dot instruction line
+    backend_native = (
+        "HloModule module:\n"
+        "ENTRY %main (a: f8e4m3fn[4,4], b: f8e4m3fn[4,4]) -> f8e4m3fn[4,4] {\n"
+        "  %a = f8e4m3fn[4,4]{1,0} parameter(0)\n"
+        "  %b = f8e4m3fn[4,4]{1,0} parameter(1)\n"
+        "  ROOT %dot.1 = f8e4m3fn[4,4]{1,0} dot(%a, %b), lhs_batch_dims={}, lhs_contracting_dims={1}, rhs_batch_dims={}, rhs_contracting_dims={0}\n"
+        "}"
+    )
+    backend_upcast = backend_native.replace(
+        "ROOT %dot.1 = f8e4m3fn[4,4]{1,0} dot(", "ROOT %dot.1 = f32[4,4]{1,0} dot("
+    )
+    backend_int8_s8 = backend_native.replace("f8e4m3fn", "s8")
+    assert _hlo_dot_keeps_dtype(backend_native, ("f8e4m3fn",)) is True
+    assert _hlo_dot_keeps_dtype(backend_upcast, ("f8e4m3fn",)) is False, (
+        "backend HLO upcast dot (f32 result) must not false-positive"
+    )
+    # int8: backend prints `s8`, StableHLO prints `i8` -- both must match
+    assert _hlo_dot_keeps_dtype(backend_int8_s8, ("i8", "s8")) is True
+    assert _hlo_dot_keeps_dtype(backend_int8_s8, ("i8",)) is False, (
+        "`i8` alone must not match backend `s8` -- exact tuple membership, not substring"
+    )
+
 
 def test_p2_50_microbench_uses_dot_operand_check_source() -> None:
+    """P2-28 (Branch C) upgraded the microbench gate: it now inspects the
+    BACKEND HLO (what actually runs on device, via `_compiled_hlo_texts`)
+    in addition to the StableHLO, and `_hlo_dot_keeps_dtype` accepts a tuple
+    of tokens (backend HLO prints int8 as `s8`, StableHLO as `i8`)."""
     src = _src("jax_pretrain/train_tpu.py")
-    assert '"hlo_keeps_dtype": _hlo_dot_keeps_dtype(hlo_text, _LOW_PRECISION_HLO_TOKENS[name])' in src
+    # backend HLO texts are collected (backend first, StableHLO fallback)
+    assert "hlo_texts = _compiled_hlo_texts(lowered, compiled)" in src
+    # the gate calls the dot-operand check over ALL collected HLO texts
+    assert '"hlo_keeps_dtype": any(' in src
+    assert "_hlo_dot_keeps_dtype(t, tokens) for t in hlo_texts" in src
+    assert "tokens = _LOW_PRECISION_HLO_TOKENS[name]" in src
+    # int8 token tuple covers both StableHLO `i8` and backend HLO `s8`
+    assert '"int8": ("i8", "s8")' in src
+    # the old single-text call and the old plain substring test are gone
+    assert '"hlo_keeps_dtype": _hlo_dot_keeps_dtype(hlo_text, _LOW_PRECISION_HLO_TOKENS[name])' not in src
     assert '"hlo_keeps_dtype": _LOW_PRECISION_HLO_TOKENS[name] in hlo_text' not in src
 
 
