@@ -1218,9 +1218,22 @@ def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
         "--kl-mode",
         type=str,
         default="forward",
-        choices=["forward", "skew", "reverse", "jsd"],
+        choices=["forward", "skew", "reverse", "jsd", "abkd"],
         help="KD divergence: 'forward' (standard KL), 'skew' (DistiLLM alpha-skew KL), "
-        "'reverse' (D_KL(q || p)), or 'jsd' (Jensen-Shannon divergence)",
+        "'reverse' (D_KL(q || p)), 'jsd' (Jensen-Shannon divergence), or 'abkd' "
+        "(alpha-beta KD, chunked fallback; see --abkd-alpha/--abkd-beta)",
+    )
+    p.add_argument(
+        "--abkd-alpha",
+        type=float,
+        default=0.7,
+        help="ABKD alpha > 0 for --kl-mode abkd (default: 0.7; arXiv:2505.04560)",
+    )
+    p.add_argument(
+        "--abkd-beta",
+        type=float,
+        default=0.3,
+        help="ABKD beta > 0 for --kl-mode abkd (default: 0.3; arXiv:2505.04560)",
     )
     p.add_argument(
         "--skew-alpha",
@@ -1356,6 +1369,21 @@ def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
     )
     p.add_argument("--weight-decay", type=float, default=0.1)
     p.add_argument("--engram-lr-mult", type=float, default=3.0)
+    p.add_argument(
+        "--embed-lr-mult",
+        type=float,
+        default=1.0,
+        help="LR multiplier for embedding params (tok_emb, emb_proj_in/out_quad) via "
+        "build_optimizer's embed_no_decay group (stage-2/SFT parity: pass 0.15; "
+        "default 1.0 preserves legacy KD/pretrain grouping)",
+    )
+    p.add_argument(
+        "--engram-ple-lr-mult",
+        type=float,
+        default=1.0,
+        help="LR multiplier for Engram v4 PLE gate sites via build_optimizer's engram_ple "
+        "group (SFT parity: pass 0.1; default 1.0 preserves legacy grouping)",
+    )
     p.add_argument("--engram-wd", type=float, default=0.0)
     p.add_argument(
         "--engram-sparse-adamw",
@@ -1539,6 +1567,20 @@ def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
     p.add_argument("--source-weights", type=str, default="")
     p.add_argument("--prefetch-batches", type=int, default=4)
     p.add_argument(
+        "--pad-multiple",
+        type=int,
+        default=64,
+        help="No-pack SFT dynamic padding: round each sequence up to a multiple of this "
+        "many tokens (0 or 1 restores fixed-length padding; default 64)",
+    )
+    p.add_argument(
+        "--bucket-window-mult",
+        type=int,
+        default=8,
+        help="Length-bucketed SFT batching: buffer batch_size * this many conversations "
+        "per megabatch and sort by length (<=1 disables grouping; default 8)",
+    )
+    p.add_argument(
         "--interleave-shards",
         type=int,
         default=None,
@@ -1587,6 +1629,13 @@ def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
         args.interleave_shards = MAX_INTERLEAVE_SHARDS
     if args.temperature is None:
         args.temperature = 1.0 if str(args.teacher_logits_dir or "").strip() else 2.0
+    if str(getattr(args, "sft_data", "") or "").strip() and str(
+        getattr(args, "teacher_logits_dir", "") or ""
+    ).strip():
+        p.error(
+            "Cannot specify both --sft-data and --teacher-logits-dir; choose one "
+            "data source (online SFT KD vs offline teacher logits)."
+        )
     return args
 
 
@@ -1879,9 +1928,16 @@ def train_kd(
     if alpha_end >= 0.0 and not (0.0 <= alpha_end <= 1.0):
         raise ValueError(f"alpha_end must be in [0, 1] (or <0 to disable), got {alpha_end}")
     kl_mode = str(getattr(args, "kl_mode", "forward"))
-    if kl_mode not in ("forward", "skew", "reverse", "jsd"):
+    if kl_mode not in ("forward", "skew", "reverse", "jsd", "abkd"):
         raise ValueError(
-            f"kl_mode must be 'forward', 'skew', 'reverse', or 'jsd', got {kl_mode!r}"
+            f"kl_mode must be 'forward', 'skew', 'reverse', 'jsd', or 'abkd', got {kl_mode!r}"
+        )
+    abkd_alpha = float(getattr(args, "abkd_alpha", 0.7))
+    abkd_beta = float(getattr(args, "abkd_beta", 0.3))
+    if kl_mode == "abkd" and (abkd_alpha <= 0.0 or abkd_beta <= 0.0):
+        raise ValueError(
+            f"--kl-mode abkd requires --abkd-alpha > 0 and --abkd-beta > 0, "
+            f"got ({abkd_alpha}, {abkd_beta})"
         )
     skew_alpha = float(getattr(args, "skew_alpha", 0.1))
     if not (0.0 <= skew_alpha < 1.0):
@@ -1911,6 +1967,13 @@ def train_kd(
         raise ValueError(f"top_k must be > 0, got {args.top_k}")
     if args.seq_len <= 0 or args.batch_size <= 0 or args.grad_accum <= 0:
         raise ValueError("seq_len, batch_size, and grad_accum must be > 0")
+    if str(getattr(args, "sft_data", "") or "").strip() and str(
+        getattr(args, "teacher_logits_dir", "") or ""
+    ).strip():
+        raise ValueError(
+            "Cannot specify both --sft-data and --teacher-logits-dir simultaneously; "
+            "online SFT KD and offline teacher-logit shards are mutually exclusive."
+        )
     if args.warmup_frac < 0.0 or args.decay_frac < 0.0 or (args.warmup_frac + args.decay_frac) > 1.0 + 1e-9:
         raise ValueError(
             f"Invalid LR fractions: warmup_frac={args.warmup_frac}, decay_frac={args.decay_frac}"
@@ -2233,6 +2296,10 @@ def train_kd(
         opt_kwargs["engram_sparse_adamw"] = bool(getattr(args, "engram_sparse_adamw", False))
     if "engram_lazy_lion" in inspect.signature(build_optimizer).parameters:
         opt_kwargs["engram_lazy_lion"] = bool(getattr(args, "engram_lazy_lion", False))
+    if "embed_lr_mult" in inspect.signature(build_optimizer).parameters:
+        opt_kwargs["embed_lr_mult"] = float(getattr(args, "embed_lr_mult", 1.0))
+    if "engram_ple_lr_mult" in inspect.signature(build_optimizer).parameters:
+        opt_kwargs["engram_ple_lr_mult"] = float(getattr(args, "engram_ple_lr_mult", 1.0))
     optimizer = build_optimizer(student, **opt_kwargs)
 
     start_step = 0
@@ -2274,22 +2341,6 @@ def train_kd(
         student = torch.compile(student, mode=args.compile_mode)
 
     tokens_per_step = args.batch_size * args.grad_accum * args.seq_len
-    total_steps = (
-        args.max_steps
-        if args.max_steps > 0
-        else max(1, args.max_tokens // tokens_per_step)
-    )
-    # LR schedule horizon: defaults to total_steps, but can be overridden via
-    # --lr-total-steps for multi-wave training where each wave runs a subset
-    # of steps but the LR schedule must span the full run.
-    lr_total_steps = (
-        int(args.lr_total_steps)
-        if int(getattr(args, "lr_total_steps", 0) or 0) > 0
-        else total_steps
-    )
-    warmup_steps = int(lr_total_steps * args.warmup_frac)
-    decay_steps = int(lr_total_steps * args.decay_frac)
-    decay_start = max(warmup_steps, lr_total_steps - decay_steps)
 
     sft_data_path = str(getattr(args, "sft_data", "") or "")
     sft_assistant_only = bool(getattr(args, "sft_assistant_only", True))
@@ -2480,6 +2531,8 @@ def train_kd(
             pin_memory=use_cuda,
             prefetch_batches=args.prefetch_batches,
             assistant_only=sft_assistant_only,
+            pad_multiple=int(getattr(args, "pad_multiple", 64)),
+            bucket_window_mult=int(getattr(args, "bucket_window_mult", 8)),
         )
         val_batches = []
     elif args.synthetic:
@@ -2539,6 +2592,144 @@ def train_kd(
         if on_policy_gkd
         else CUDAStreamPrefetcher(train_stream, device=device, enabled=use_cuda)
     )
+    # ------------------------------------------------------------------
+    # P1-11: masked-mode real-token budget.
+    # Padded token counts (batch*grad_accum*seq_len) massively under-deliver
+    # for assistant-masked SFT / explicit-target offline shards / GKD. Budget
+    # on REAL supervised tokens instead:
+    #   * --on-policy-gkd: batch * grad_accum * gkd_max_new_tokens per step
+    #   * masked streams: probe up to 4 steps and reuse the probed micro-batches
+    #     as the first steps (mirrors train_sft's real-token probe)
+    #   * resume: reuse persisted total_steps/max_tokens when unchanged, else
+    #     extrapolate from tokens_seen/step without rewinding the stream
+    # --max-steps always wins and skips probing.
+    # ------------------------------------------------------------------
+    pre_pulled_mbs: list[Any] = []
+    pre_pulled_states: list[Any] = []
+    masked_stream_mode = bool(
+        on_policy_gkd
+        or sft_data_path
+        or (
+            offline_logits_mode
+            and offline_stream is not None
+            and bool(getattr(offline_stream, "explicit_targets", False))
+        )
+    )
+    budget_tokens_per_step = tokens_per_step
+    if args.max_steps > 0:
+        total_steps = int(args.max_steps)
+    else:
+        saved_total_steps = None
+        saved_max_tokens = None
+        if isinstance(resume_payload, dict):
+            raw_tot = resume_payload.get("total_steps")
+            raw_mt = resume_payload.get("max_tokens")
+            if isinstance(raw_tot, (int, float)) and not isinstance(raw_tot, bool):
+                saved_total_steps = int(raw_tot)
+            if isinstance(raw_mt, (int, float)) and not isinstance(raw_mt, bool):
+                saved_max_tokens = int(raw_mt)
+        reuse_saved_total = (
+            saved_total_steps is not None
+            and saved_total_steps > 0
+            and (saved_max_tokens is None or saved_max_tokens == int(args.max_tokens or 0))
+        )
+        if reuse_saved_total:
+            total_steps = int(saved_total_steps)
+            print(
+                f"[kd] resuming saved step budget total_steps={total_steps} "
+                f"(max_tokens={args.max_tokens})",
+                flush=True,
+            )
+        elif on_policy_gkd:
+            budget_tokens_per_step = max(
+                1,
+                int(args.batch_size) * int(args.grad_accum) * max(1, int(gkd_max_new_tokens)),
+            )
+            total_steps = max(1, int(args.max_tokens) // budget_tokens_per_step)
+            print(
+                f"[kd] GKD real-token budget: batch({args.batch_size}) * "
+                f"grad_accum({args.grad_accum}) * gkd_max_new_tokens({gkd_max_new_tokens}) "
+                f"= {budget_tokens_per_step:,} tok/step -> total_steps={total_steps} "
+                f"for max_tokens={args.max_tokens:,}",
+                flush=True,
+            )
+        elif masked_stream_mode and start_step > 0 and tokens_seen > 0:
+            est = max(1, int(round(float(tokens_seen) / float(start_step))))
+            budget_tokens_per_step = est
+            total_steps = max(start_step + 1, int(args.max_tokens) // est)
+            print(
+                f"[kd] masked-mode resume without saved total_steps: estimated "
+                f"{est:,} real tok/step from tokens_seen={tokens_seen:,}/{start_step} steps "
+                f"-> total_steps={total_steps}",
+                flush=True,
+            )
+        elif masked_stream_mode and prefetcher is not None:
+            max_probe_steps = 1 if offline_logits_mode else 4
+            probe_steps_done = 0
+            real_probe_t = torch.zeros((), dtype=torch.int64, device=device)
+            padded_probe = 0
+            for _ in range(max_probe_steps):
+                for _ in range(args.grad_accum):
+                    mb_probe = prefetcher.next_batch()
+                    st_probe = (
+                        prefetcher.state_dict()
+                        if hasattr(prefetcher, "state_dict")
+                        else None
+                    )
+                    pre_pulled_mbs.append(mb_probe)
+                    pre_pulled_states.append(st_probe)
+                    y_probe = mb_probe[1]
+                    real_probe_t = real_probe_t + (y_probe != -100).sum().to(torch.int64)
+                    padded_probe += int(y_probe.numel())
+                probe_steps_done += 1
+                if int(real_probe_t.item()) >= int(args.max_tokens):
+                    break
+            real_probe = int(real_probe_t.item())
+            real_ratio = real_probe / float(max(1, padded_probe))
+            real_per_step = real_probe / float(max(1, probe_steps_done))
+            budget_tokens_per_step = (
+                max(1, int(round(real_per_step)))
+                if real_probe > 0
+                else max(1, int(round(tokens_per_step * real_ratio)))
+            )
+            total_steps = max(1, int(args.max_tokens) // budget_tokens_per_step)
+            print(
+                f"[kd] masked-mode real-token probe: {real_probe:,}/{padded_probe:,} tokens "
+                f"(ratio={real_ratio:.3f}, real/step={real_per_step:.1f}) over "
+                f"{probe_steps_done} step(s) -> budget_tokens_per_step="
+                f"{budget_tokens_per_step:,}, total_steps={total_steps}",
+                flush=True,
+            )
+        else:
+            total_steps = max(1, int(args.max_tokens) // tokens_per_step)
+    # LR schedule horizon: defaults to total_steps, but can be overridden via
+    # --lr-total-steps for multi-wave training where each wave runs a subset
+    # of steps but the LR schedule must span the full run.
+    lr_total_steps = (
+        int(args.lr_total_steps)
+        if int(getattr(args, "lr_total_steps", 0) or 0) > 0
+        else total_steps
+    )
+    warmup_steps = int(lr_total_steps * args.warmup_frac)
+    decay_steps = int(lr_total_steps * args.decay_frac)
+    decay_start = max(warmup_steps, lr_total_steps - decay_steps)
+
+    def _next_mb() -> Any:
+        if pre_pulled_mbs:
+            mb = pre_pulled_mbs.pop(0)
+            st = pre_pulled_states.pop(0) if pre_pulled_states else None
+            if st is not None and prefetcher is not None and hasattr(prefetcher, "_last_consumed_state"):
+                # Keep resume data_state synced to the probed micro-batch just
+                # consumed (otherwise checkpoints during the probe-replay steps
+                # would record a cursor ahead by the remaining probed batches).
+                try:
+                    prefetcher._last_consumed_state = prefetcher._copy_state(st)
+                except Exception:
+                    prefetcher._last_consumed_state = st
+            return mb
+        assert prefetcher is not None
+        return prefetcher.next_batch()
+
     gkd_pad_id = (
         int(cfg.eot_token_id)
         if getattr(cfg, "eot_token_id", None) is not None
@@ -2582,6 +2773,10 @@ def train_kd(
             )
 
     kd_extra_meta = {
+        # P1-11: persist the resolved step budget so masked-mode resumes keep the
+        # exact LR schedule / total_steps horizon without re-probing the stream.
+        "total_steps": int(total_steps),
+        "max_tokens": int(args.max_tokens or 0),
         "loop_range": {"min": loop_min, "max": loop_max},
         "fp8": {
             "enabled": bool(args.fp8),
@@ -2769,8 +2964,7 @@ def train_kd(
                         ce_counts.append(n_ce_mb)
                         kl_counts.append(n_kl_mb)
                 else:
-                    assert prefetcher is not None
-                    prefetched_mbs = [prefetcher.next_batch() for _ in range(args.grad_accum)]
+                    prefetched_mbs = [_next_mb() for _ in range(args.grad_accum)]
                     for mb_item in prefetched_mbs:
                         if offline_logits_mode:
                             y_mb = mb_item[1]
@@ -2806,7 +3000,7 @@ def train_kd(
                     batch_items = (
                         prefetched_mbs[mb_idx]
                         if prefetched_mbs is not None
-                        else prefetcher.next_batch()
+                        else _next_mb()
                     )
                     if len(batch_items) == 6:
                         x, y, topk_idx, topk_logits, kl_mask, raw_logz = batch_items
@@ -2890,11 +3084,10 @@ def train_kd(
                                 autocast_ctx=teacher_autocast_ctx,
                             )
                 else:
-                    assert prefetcher is not None
                     x, y = (
                         prefetched_mbs[mb_idx]
                         if prefetched_mbs is not None
-                        else prefetcher.next_batch()
+                        else _next_mb()
                     )
                     if step_real_tokens_t is not None and prefetched_mbs is None:
                         step_real_tokens_t = step_real_tokens_t + (y != -100).sum().to(torch.int64)
@@ -3091,6 +3284,8 @@ def train_kd(
                             c_det=student_quad_c,
                             z_loss_weight=z_loss_weight,
                             uniform_tail_bwd=bool(getattr(args, "kd_uniform_tail_bwd", False)),
+                            abkd_alpha=abkd_alpha,
+                            abkd_beta=abkd_beta,
                         )
                         for pos, idx_e in enumerate(active_exits):
                             w_r = weights[idx_e]
@@ -3142,6 +3337,8 @@ def train_kd(
                                 c_det=student_quad_c,
                                 z_loss_weight=z_loss_weight,
                                 uniform_tail_bwd=bool(getattr(args, "kd_uniform_tail_bwd", False)),
+                                abkd_alpha=abkd_alpha,
+                                abkd_beta=abkd_beta,
                             )
                             # z-loss rides in tot_r at full weight; recover it exactly
                             # (tot = alpha*kl + (1-alpha)*ce + z by construction) so the
@@ -3182,26 +3379,33 @@ def train_kd(
                             c_det=student_quad_c,
                         )
                         n_early = len(h_exits) - 1
-                        sd_sum = torch.zeros((), dtype=torch.float32, device=device)
-                        for e_idx, h_emb_early in enumerate(h_exits[:-1]):
-                            _, sd_kl_r, _ = chunked_topk_kd_loss(
-                                h_emb_early,
-                                raw_student.tok_emb.weight,
-                                self_idx,
-                                self_lp,
-                                targets=y,
-                                temperature=self_distill_temp,
-                                alpha=1.0,
-                                chunk_size=args.ce_chunk_size,
-                                tail_bucket=(self_distill_temp == 1.0),
-                                backend=kd_backend,
-                                bias=student_vocab_bias,
-                                quad_emb=(q_exits[e_idx] if q_exits is not None else None),
-                                weight_h2=student_quad_w2,
-                                c_det=student_quad_c,
-                                uniform_tail_bwd=bool(getattr(args, "kd_uniform_tail_bwd", False)),
-                            )
-                            sd_sum = sd_sum + sd_kl_r
+                        # P2-24: push all early exits through the multi-exit KD
+                        # entry point (shared host-side prep; one call instead of
+                        # an E-1 Python loop over chunked_topk_kd_loss).
+                        early_h = torch.stack(list(h_exits[:-1]))
+                        early_q = (
+                            torch.stack(list(q_exits[:-1]))
+                            if q_exits is not None
+                            else None
+                        )
+                        _, sd_kl_all, _ = chunked_topk_kd_loss_multi(
+                            early_h,
+                            raw_student.tok_emb.weight,
+                            self_idx,
+                            self_lp,
+                            targets=y,
+                            temperature=self_distill_temp,
+                            alpha=1.0,
+                            chunk_size=args.ce_chunk_size,
+                            tail_bucket=(self_distill_temp == 1.0),
+                            backend=kd_backend,
+                            bias=student_vocab_bias,
+                            quad_embs=early_q,
+                            weight_h2=student_quad_w2,
+                            c_det=student_quad_c,
+                            uniform_tail_bwd=bool(getattr(args, "kd_uniform_tail_bwd", False)),
+                        )
+                        sd_sum = sd_kl_all.sum()
                         step_total_scaled = step_total_scaled + (
                             self_distill_weight * (sd_sum / float(n_early)) * mb_ce_w
                         )

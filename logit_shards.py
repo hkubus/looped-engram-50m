@@ -292,6 +292,7 @@ def _normalize_write_arrays(
     tokens: Optional[np.ndarray | torch.Tensor] = None,
     vocab_size: int = DEFAULT_VOCAB_SIZE,
     stride: int = 1,
+    force_explicit_targets: bool = False,
 ) -> tuple[np.ndarray, Optional[np.ndarray], np.ndarray, np.ndarray, int, int, int, int]:
     """Validate and normalize arrays into contiguous int32 / float16 numpy buffers."""
     def _to_np(arr: np.ndarray | torch.Tensor, dtype: Any) -> np.ndarray:
@@ -305,9 +306,18 @@ def _normalize_write_arrays(
             raise ValueError(f"tokens must have shape (num_seqs, seq_len + 1), got {tok_np.shape}")
         num_seqs, seq_len_plus_1 = tok_np.shape
         seq_len = seq_len_plus_1 - 1
-        flags = 0
-        tok_primary = tok_np
-        tok_secondary = None
+        if force_explicit_targets:
+            # P1-12 / P2-24: always store explicit (input_ids, target_ids) pairs so
+            # mixed SFT shards keep FLAG_EXPLICIT_TARGETS when concatenated (the
+            # auto-compaction below would otherwise flip uniform rows to the
+            # non-explicit token layout and break reader compatibility).
+            tok_primary = np.ascontiguousarray(tok_np[:, :-1])
+            tok_secondary = np.ascontiguousarray(tok_np[:, 1:])
+            flags = FLAG_EXPLICIT_TARGETS
+        else:
+            flags = 0
+            tok_primary = tok_np
+            tok_secondary = None
     else:
         in_np = _to_np(input_ids, np.int32)
         if in_np.ndim != 2 or in_np.shape[1] < 1:
@@ -318,8 +328,12 @@ def _normalize_write_arrays(
         tgt_np = _to_np(target_ids, np.int32)
         if tgt_np.shape != in_np.shape:
             raise ValueError(f"target_ids shape {tgt_np.shape} != input_ids shape {in_np.shape}")
+        if force_explicit_targets:
+            tok_primary = np.ascontiguousarray(in_np)
+            tok_secondary = np.ascontiguousarray(tgt_np)
+            flags = FLAG_EXPLICIT_TARGETS
         # Pack compactly as (N, T+1) when target_ids == shifted input_ids without ignore masks.
-        if num_seqs == 0:
+        elif num_seqs == 0:
             # [P3] Empty shard guard: avoid zero-size min() and write a valid empty shard.
             tok_primary = np.empty((0, seq_len + 1), dtype=np.int32)
             tok_secondary = None
@@ -397,6 +411,7 @@ def _prepare_logit_shard_parts(
     gold_included: bool = False,
     compact_stride2: bool = False,
     version: Optional[int] = None,
+    force_explicit_targets: bool = False,
 ) -> tuple[LogitShardHeader, list[bytes | memoryview], int]:
     """Validate arrays and build zero-copy byte/memoryview parts for streaming write."""
     tok_primary, tok_secondary, ids_np, lp_np, num_seqs, seq_len, top_k, flags = (
@@ -408,6 +423,7 @@ def _prepare_logit_shard_parts(
             topk_logprobs=topk_logprobs,
             vocab_size=vocab_size,
             stride=stride,
+            force_explicit_targets=bool(force_explicit_targets),
         )
     )
     lsteps = logit_positions_per_seq(seq_len, stride)
@@ -491,6 +507,7 @@ def serialize_logit_shard(
     gold_included: bool = False,
     compact_stride2: bool = False,
     version: Optional[int] = None,
+    force_explicit_targets: bool = False,
 ) -> tuple[LogitShardHeader, bytes]:
     """Pack header and arrays into a single uncompressed binary buffer (v1 or v2)."""
     hdr, parts, _ = _prepare_logit_shard_parts(
@@ -506,6 +523,7 @@ def serialize_logit_shard(
         gold_included=gold_included,
         compact_stride2=compact_stride2,
         version=version,
+        force_explicit_targets=bool(force_explicit_targets),
     )
     return hdr, b"".join(parts)
 
@@ -686,6 +704,7 @@ def write_logit_shard_with_sha256(
     zstd_level: int = 1,
     zstd_threads: int = 0,
     index_block_bytes: int = DEFAULT_INDEX_BLOCK_BYTES,
+    force_explicit_targets: bool = False,
 ) -> tuple[LogitShardHeader, int, int, str]:
     """Stream-compress and atomically write a `.zst` logit shard (`*.tmp -> *.zst`).
 
@@ -712,6 +731,7 @@ def write_logit_shard_with_sha256(
         gold_included=gold_included,
         compact_stride2=compact_stride2,
         version=version,
+        force_explicit_targets=bool(force_explicit_targets),
     )
     tmp = dst.with_name(dst.name + f".tmp.{os.getpid()}.{threading.get_ident()}")
     try:
@@ -804,6 +824,7 @@ def write_logit_shard(
     zstd_level: int = 1,
     zstd_threads: int = 0,
     index_block_bytes: int = DEFAULT_INDEX_BLOCK_BYTES,
+    force_explicit_targets: bool = False,
 ) -> tuple[LogitShardHeader, int, int]:
     """Compress and atomically write a `.zst` logit shard (`*.tmp -> *.zst`).
 
@@ -826,6 +847,7 @@ def write_logit_shard(
         zstd_level=zstd_level,
         zstd_threads=zstd_threads,
         index_block_bytes=index_block_bytes,
+        force_explicit_targets=bool(force_explicit_targets),
     )
     return hdr, raw_sz, comp_sz
 
@@ -995,6 +1017,7 @@ class AsyncLogitShardWriter:
                     version=item.get("version"),
                     zstd_level=self.zstd_level,
                     zstd_threads=self.zstd_threads,
+                    force_explicit_targets=bool(item.get("force_explicit_targets", False)),
                 )
                 with self._lock:
                     self._written.append((path, hdr, raw_sz, comp_sz))
@@ -1026,6 +1049,7 @@ class AsyncLogitShardWriter:
         gold_included: bool = False,
         compact_stride2: bool = False,
         version: Optional[int] = None,
+        force_explicit_targets: bool = False,
     ) -> None:
         if self._closed:
             raise RuntimeError("Cannot submit to closed AsyncLogitShardWriter")
@@ -1044,6 +1068,7 @@ class AsyncLogitShardWriter:
             "gold_included": gold_included,
             "compact_stride2": compact_stride2,
             "version": version,
+            "force_explicit_targets": bool(force_explicit_targets),
         }
         while True:
             try:

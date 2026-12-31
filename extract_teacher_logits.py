@@ -3016,6 +3016,202 @@ class _InputShardPrefetcher:
         self.close()
 
 
+def _sft_default_pad_id(tokenizer: Any, vocab_size: int) -> int:
+    pad = getattr(tokenizer, "pad_token_id", None)
+    try:
+        pad_i = int(pad) if pad is not None else 248044
+    except (TypeError, ValueError):
+        pad_i = 248044
+    if pad_i < 0 or pad_i >= int(vocab_size):
+        pad_i = 0
+    return pad_i
+
+
+def sft_record_to_xy(
+    record: dict[str, Any],
+    tokenizer: Any,
+    seq_len: int,
+    *,
+    assistant_only: bool = True,
+    ignore_index: int = -100,
+    pad_id: int = 0,
+    vocab_size: int = DEFAULT_VOCAB_SIZE,
+) -> Optional[tuple[np.ndarray, np.ndarray]]:
+    """Encode one SFT JSONL record into right-padded `(x, target)` explicit arrays.
+
+    Uses `train_sft.encode_sft_record` (ChatML assistant-masked encoder with raw
+    MC/text replay support). `x` is right-padded with `pad_id`; `target[t]` is the
+    next token only where the SFT mask supervises it, else `ignore_index (-100)`
+    (which also pads the tail). Returns None for records with no supervised target.
+    """
+    from train_sft import encode_sft_record
+
+    ids, mask = encode_sft_record(record, tokenizer, assistant_only=assistant_only)
+    if not ids or len(ids) < 2:
+        return None
+    n_tok = min(len(ids), int(seq_len) + 1)
+    ids = [int(t) for t in ids[:n_tok]]
+    mask = [bool(m) for m in mask[:n_tok]]
+    if vocab_size and vocab_size > 0:
+        for tok in ids:
+            if tok < 0 or tok >= int(vocab_size):
+                raise ValueError(
+                    f"encode_sft_record produced token id {tok} outside vocab_size={vocab_size}"
+                )
+    x = np.full((int(seq_len),), int(pad_id), dtype=np.int32)
+    y = np.full((int(seq_len),), int(ignore_index), dtype=np.int32)
+    x_len = min(len(ids), int(seq_len))
+    if x_len > 0:
+        x[:x_len] = np.asarray(ids[:x_len], dtype=np.int32)
+    n_t = min(len(ids) - 1, int(seq_len))
+    if n_t > 0:
+        tgt = np.asarray(ids[1 : 1 + n_t], dtype=np.int32)
+        sup = np.asarray(mask[1 : 1 + n_t], dtype=bool)
+        y[:n_t] = np.where(sup, tgt, np.int32(ignore_index)).astype(np.int32)
+    if not bool((y != int(ignore_index)).any()):
+        return None
+    return x, y
+
+
+def iter_sft_jsonl_sequence_shards(
+    jsonl_path: str | Path,
+    tokenizer: Any,
+    seq_len: int,
+    seqs_per_shard: int = 2048,
+    *,
+    assistant_only: bool = True,
+    ignore_index: int = -100,
+    pad_id: Optional[int] = None,
+    vocab_size: int = DEFAULT_VOCAB_SIZE,
+) -> Any:
+    """Yield `(shard_idx, x[int32 N x T], y[int32 N x T])` from an SFT JSONL file."""
+    from train_sft import encode_sft_record  # noqa: F401 (fail fast if train_sft broken)
+
+    path = Path(jsonl_path)
+    if not path.is_file():
+        raise FileNotFoundError(f"SFT JSONL not found: {str(jsonl_path)!r}")
+    if int(seq_len) <= 0:
+        raise ValueError(f"seq_len must be > 0, got {seq_len}")
+    if int(seqs_per_shard) <= 0:
+        raise ValueError(f"seqs_per_shard must be > 0, got {seqs_per_shard}")
+    eff_pad = (
+        int(pad_id)
+        if pad_id is not None
+        else _sft_default_pad_id(tokenizer, int(vocab_size))
+    )
+    shard_idx = 0
+    xs: list[np.ndarray] = []
+    ys: list[np.ndarray] = []
+    seen_valid = 0
+    with path.open("r", encoding="utf-8") as fh:
+        for lineno, raw in enumerate(fh, 1):
+            s = raw.strip()
+            if not s:
+                continue
+            try:
+                rec = json.loads(s)
+            except json.JSONDecodeError as err:
+                raise ValueError(f"{path}:{lineno}: invalid JSON: {err}") from err
+            pair = sft_record_to_xy(
+                rec,
+                tokenizer,
+                int(seq_len),
+                assistant_only=bool(assistant_only),
+                ignore_index=int(ignore_index),
+                pad_id=eff_pad,
+                vocab_size=int(vocab_size),
+            )
+            if pair is None:
+                continue
+            seen_valid += 1
+            xs.append(pair[0])
+            ys.append(pair[1])
+            if len(xs) >= int(seqs_per_shard):
+                yield shard_idx, np.stack(xs, axis=0), np.stack(ys, axis=0)
+                shard_idx += 1
+                xs = []
+                ys = []
+    if xs:
+        yield shard_idx, np.stack(xs, axis=0), np.stack(ys, axis=0)
+    elif seen_valid == 0:
+        raise ValueError(f"No supervised SFT records encoded from {path}")
+
+
+class _SFTJsonlShardIterator:
+    """Resume-aware iterator over synthetic SFT-pair shards for `extract_shards`."""
+
+    def __init__(
+        self,
+        jsonl_path: str | Path,
+        out_root: Path,
+        *,
+        tokenizer: Any,
+        seq_len: int,
+        seqs_per_shard: int,
+        assistant_only: bool,
+        vocab_size: int,
+        ignore_index: int,
+        resume: bool,
+        expected_hdr_check: Callable[[Any], bool],
+        is_truncated_check: Optional[Callable[[Path], bool]] = None,
+        resume_verify_check: Optional[Callable[..., tuple[bool, Optional[str]]]] = None,
+    ) -> None:
+        self.jsonl_path = Path(jsonl_path)
+        self.out_root = Path(out_root)
+        self.tokenizer = tokenizer
+        self.seq_len = int(seq_len)
+        self.seqs_per_shard = int(seqs_per_shard)
+        self.assistant_only = bool(assistant_only)
+        self.vocab_size = int(vocab_size)
+        self.ignore_index = int(ignore_index)
+        self.resume = bool(resume)
+        self.expected_hdr_check = expected_hdr_check
+        self.is_truncated_check = is_truncated_check
+        self.resume_verify_check = resume_verify_check
+        self._stem = self.jsonl_path.stem or "sft"
+        self._gen = iter_sft_jsonl_sequence_shards(
+            self.jsonl_path,
+            self.tokenizer,
+            self.seq_len,
+            self.seqs_per_shard,
+            assistant_only=self.assistant_only,
+            ignore_index=self.ignore_index,
+            vocab_size=self.vocab_size,
+        )
+
+    def __enter__(self) -> "_SFTJsonlShardIterator":
+        return self
+
+    def __iter__(self):
+        for shard_idx, x_arr, y_arr in self._gen:
+            out_path = self.out_root / f"{self._stem}_{shard_idx:06d}.logits.zst"
+            in_path = Path(f"{self._stem}_{shard_idx:06d}.jsonl")
+            if self.resume and out_path.exists():
+                if self.is_truncated_check is not None and self.is_truncated_check(out_path):
+                    pass
+                else:
+                    try:
+                        hdr = read_logit_shard_header(out_path)
+                        if self.expected_hdr_check(hdr):
+                            ok = True
+                            note: Optional[str] = None
+                            if self.resume_verify_check is not None:
+                                res = self.resume_verify_check(out_path, hdr)
+                                ok, note = res[0], res[1]
+                            if ok:
+                                yield shard_idx, in_path, out_path, None, hdr, note
+                                continue
+                    except Exception:
+                        pass
+            yield shard_idx, in_path, out_path, (x_arr, y_arr), None, None
+
+    def close(self) -> None:
+        return None
+
+    def __exit__(self, *exc_info: Any) -> None:
+        self.close()
+
+
 def extract_shards(
     extractor: Any,
     input_shards: list[Path],
@@ -3041,6 +3237,11 @@ def extract_shards(
     delete_after_upload: bool = False,
     input_root: Optional[Path] = None,
     skip_val_reserve_tokens: int = 0,
+    sft_jsonl: Optional[str | Path] = None,
+    sft_tokenizer: Any = None,
+    sft_seqs_per_shard: int = 2048,
+    sft_assistant_only: bool = True,
+    force_explicit_targets: bool = False,
 ) -> dict[str, Any]:
     """Run offline extraction over `input_shards` and write compressed `.logits.zst` shards.
 
@@ -3050,6 +3251,15 @@ def extract_shards(
     """
     out_root = Path(out_dir)
     out_root.mkdir(parents=True, exist_ok=True)
+    is_sft = bool(sft_jsonl)
+    eff_explicit_targets = bool(force_explicit_targets or is_sft)
+    if is_sft:
+        if sft_tokenizer is None:
+            raise ValueError("sft_jsonl mode requires sft_tokenizer")
+        if int(stride) != 1:
+            raise ValueError(
+                f"--sft-jsonl extracts top-k at stride=1 on supervised positions; got stride={stride}"
+            )
 
     # Inspect extractor.extract_batch signature for optional v2 kwargs & async D2H compatibility.
     try:
@@ -3148,6 +3358,7 @@ def extract_shards(
             and hdr.vocab_size == vocab_size
             and hdr.gold_included == eff_gold
             and hdr.has_logz == eff_logz
+            and bool(hdr.explicit_targets) == eff_explicit_targets
         )
 
     eff_input_root: Optional[Path] = Path(input_root).resolve() if input_root is not None else None
@@ -3159,15 +3370,23 @@ def extract_shards(
             except ValueError:
                 eff_input_root = None
 
-    with (
-        uploader,
-        AsyncLogitShardWriter(
-            zstd_level=zstd_level,
-            zstd_threads=zstd_threads,
-            max_pending=max(1, int(max_pending)),
-            on_shard_complete=_on_done,
-        ) as writer,
-        _InputShardPrefetcher(
+    if is_sft:
+        input_iter_ctx: Any = _SFTJsonlShardIterator(
+            sft_jsonl,
+            out_root,
+            tokenizer=sft_tokenizer,
+            seq_len=seq_len,
+            seqs_per_shard=sft_seqs_per_shard,
+            assistant_only=sft_assistant_only,
+            vocab_size=vocab_size,
+            ignore_index=-100,
+            resume=resume,
+            expected_hdr_check=_matches_expected,
+            is_truncated_check=manifest.is_truncated,
+            resume_verify_check=manifest.verify_resumed_shard,
+        )
+    else:
+        input_iter_ctx = _InputShardPrefetcher(
             input_shards,
             out_root,
             seq_len=seq_len,
@@ -3178,7 +3397,16 @@ def extract_shards(
             prefetch_shards=prefetch_shards,
             input_root=eff_input_root,
             skip_val_reserve_tokens=skip_val_reserve_tokens,
-        ) as prefetcher,
+        )
+    with (
+        uploader,
+        AsyncLogitShardWriter(
+            zstd_level=zstd_level,
+            zstd_threads=zstd_threads,
+            max_pending=max(1, int(max_pending)),
+            on_shard_complete=_on_done,
+        ) as writer,
+        input_iter_ctx as prefetcher,
     ):
         writer_ref[0] = writer
         for shard_idx, in_path, out_path, seqs, skipped_hdr, resume_note in prefetcher:
@@ -3205,18 +3433,28 @@ def extract_shards(
                 )
                 continue
 
-            if seqs is None or seqs.shape[0] == 0:
+            if is_sft:
+                x_all, y_all = seqs
+                n_seqs_raw = int(x_all.shape[0])
+            else:
+                x_all, y_all = None, None
+                n_seqs_raw = 0 if seqs is None else int(seqs.shape[0])
+            if seqs is None or n_seqs_raw == 0:
                 continue
 
-            full_num_seqs = int(seqs.shape[0])
+            full_num_seqs = n_seqs_raw
             is_truncated = False
             if max_tokens > 0:
                 rem_seqs = max(1, (max_tokens - total_tokens + seq_len - 1) // seq_len)
-                if seqs.shape[0] > rem_seqs:
-                    seqs = seqs[:rem_seqs]
+                if n_seqs_raw > rem_seqs:
+                    if is_sft:
+                        x_all = x_all[:rem_seqs]
+                        y_all = y_all[:rem_seqs]
+                    else:
+                        seqs = seqs[:rem_seqs]
                     is_truncated = True
 
-            n_seqs = seqs.shape[0]
+            n_seqs = int(x_all.shape[0]) if is_sft else int(seqs.shape[0])
             lsteps = logit_positions_per_seq(seq_len, stride)
             shard_ids = np.empty((n_seqs, lsteps, top_k), dtype=np.int32)
             shard_lp = np.empty((n_seqs, lsteps, top_k), dtype=np.float16)
@@ -3234,7 +3472,7 @@ def extract_shards(
                     dt_so_far = max(1e-6, now - t_shard)
                     tok_so_far = done_seqs * seq_len
                     print(
-                        f"[extract-prog] shard {shard_idx + 1}/{len(input_shards)} ({in_path.name}) | "
+                        f"[extract-prog] shard {shard_idx + 1}/{max(1, len(input_shards))} ({in_path.name}) | "
                         f"batch {batch_idx + 1}/{n_batches} ({100.0 * done_seqs / max(1, n_seqs):.1f}%) | "
                         f"{tok_so_far / dt_so_far:,.0f} tok/s",
                         flush=True,
@@ -3246,10 +3484,15 @@ def extract_shards(
                 pending_job: Optional[tuple[int, int, Callable[[], Any]]] = None
                 for b_idx, s0 in enumerate(range(0, n_seqs, batch_size)):
                     s1 = min(s0 + batch_size, n_seqs)
-                    batch_in = seqs[s0:s1, :-1]
+                    if is_sft:
+                        batch_in = x_all[s0:s1]
+                        batch_tgt = y_all[s0:s1]
+                    else:
+                        batch_in = seqs[s0:s1, :-1]
+                        batch_tgt = seqs[s0:s1, 1:]
                     eb_kwargs: dict[str, Any] = {"top_k": top_k, "stride": stride}
                     if eff_gold:
-                        eb_kwargs["target_ids"] = seqs[s0:s1, 1:]
+                        eb_kwargs["target_ids"] = batch_tgt
                         eb_kwargs["force_include_gold"] = True
                     if eff_logz:
                         eb_kwargs["return_logz"] = True
@@ -3282,10 +3525,15 @@ def extract_shards(
             else:
                 for b_idx, s0 in enumerate(range(0, n_seqs, batch_size)):
                     s1 = min(s0 + batch_size, n_seqs)
-                    batch_in = seqs[s0:s1, :-1]
+                    if is_sft:
+                        batch_in = x_all[s0:s1]
+                        batch_tgt = y_all[s0:s1]
+                    else:
+                        batch_in = seqs[s0:s1, :-1]
+                        batch_tgt = seqs[s0:s1, 1:]
                     eb_kwargs = {"top_k": top_k, "stride": stride}
                     if eff_gold:
-                        eb_kwargs["target_ids"] = seqs[s0:s1, 1:]
+                        eb_kwargs["target_ids"] = batch_tgt
                         eb_kwargs["force_include_gold"] = True
                     if eff_logz:
                         eb_kwargs["return_logz"] = True
@@ -3312,22 +3560,38 @@ def extract_shards(
                     skip_val_reserve_tokens if shard_idx == 0 else 0,
                 )
             print(
-                f"[extract] shard {shard_idx + 1}/{len(input_shards)} ({in_path.name}) | "
+                f"[extract] shard {shard_idx + 1}/{max(1, len(input_shards))} ({in_path.name}) | "
                 f"{shard_toks:,} tok in {dt_shard:.2f}s ({shard_toks / dt_shard:,.0f} tok/s)",
                 flush=True,
             )
 
-            writer.submit(
-                out_path,
-                teacher=teacher,
-                vocab_size=vocab_size,
-                stride=stride,
-                tokens=seqs,
-                topk_ids=shard_ids,
-                topk_logprobs=shard_lp,
-                topk_logz=shard_logz,
-                gold_included=eff_gold,
-            )
+            if is_sft:
+                writer.submit(
+                    out_path,
+                    teacher=teacher,
+                    vocab_size=vocab_size,
+                    stride=stride,
+                    input_ids=x_all,
+                    target_ids=y_all,
+                    topk_ids=shard_ids,
+                    topk_logprobs=shard_lp,
+                    topk_logz=shard_logz,
+                    gold_included=eff_gold,
+                    force_explicit_targets=True,
+                )
+            else:
+                writer.submit(
+                    out_path,
+                    teacher=teacher,
+                    vocab_size=vocab_size,
+                    stride=stride,
+                    tokens=seqs,
+                    topk_ids=shard_ids,
+                    topk_logprobs=shard_lp,
+                    topk_logz=shard_logz,
+                    gold_included=eff_gold,
+                    force_explicit_targets=eff_explicit_targets,
+                )
 
         writer.flush()
         for _, _, r_sz, c_sz in writer.written_shards:
@@ -3364,7 +3628,33 @@ def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
         choices=["vllm-hook", "vllm-logprobs", "hf"],
         help="Extraction backend (default: vllm-hook, zero-HTTP GPU-native)",
     )
-    p.add_argument("--data-path", type=str, required=True, help="Directory or file of uint32 .bin / .bin.zst shards")
+    p.add_argument(
+        "--data-path",
+        type=str,
+        default="",
+        help="Directory or file of uint32 .bin / .bin.zst shards (omit when using --sft-jsonl)",
+    )
+    p.add_argument(
+        "--sft-jsonl",
+        type=str,
+        default="",
+        help="SFT JSONL mode (Stage 2.5 / KD-SFT): tokenize ChatML records via "
+        "train_sft.encode_sft_record, right-pad x/target (target=-100 on prompt/pad), "
+        "extract top-k at stride=1 on supervised positions, and write explicit-target "
+        "shards (force_explicit_targets=True) for zero-teacher-VRAM offline KD.",
+    )
+    p.add_argument(
+        "--sft-seqs-per-shard",
+        type=int,
+        default=2048,
+        help="Sequences per output shard in --sft-jsonl mode (default: 2048)",
+    )
+    p.add_argument(
+        "--sft-assistant-only",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Mask prompt/pad tokens (target=-100) in --sft-jsonl mode (default: True)",
+    )
     p.add_argument("--out-dir", type=str, required=True, help="Output directory for .logits.zst shards")
     p.add_argument("--vocab-size", type=int, default=DEFAULT_VOCAB_SIZE)
     p.add_argument("--seq-len", type=int, default=2048, choices=[512, 1024, 2048, 4096])
@@ -3477,23 +3767,42 @@ def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
 
 def main(argv: Optional[list[str]] = None) -> None:
     args = parse_args(argv)
-    data_path_obj = Path(args.data_path)
-    input_root = data_path_obj.resolve() if data_path_obj.is_dir() else None
-    input_shards = discover_input_token_shards(args.data_path)
-    if args.skip_val_reserve_tokens is not None:
-        skip_val_reserve = max(0, int(args.skip_val_reserve_tokens))
-    elif (
-        data_path_obj.is_dir()
-        or (data_path_obj.is_file() and data_path_obj.suffix.lower() == ".json")
-    ) and not _has_explicit_val_shards(data_path_obj):
-        skip_val_reserve = max(
-            0, int(args.val_batches) * int(args.val_batch_size) * (int(args.seq_len) + 1)
-        )
-    else:
+    sft_jsonl = str(getattr(args, "sft_jsonl", "") or "").strip()
+    data_path_arg = str(getattr(args, "data_path", "") or "").strip()
+    if sft_jsonl and data_path_arg:
+        raise ValueError("Cannot specify both --sft-jsonl and --data-path; choose one input source.")
+    if not sft_jsonl and not data_path_arg:
+        raise ValueError("One of --data-path or --sft-jsonl is required.")
+    sft_tokenizer: Any = None
+    if sft_jsonl:
+        if int(args.stride) != 1:
+            raise ValueError(
+                f"--sft-jsonl requires --stride 1 (supervised explicit-target extraction); got {args.stride}"
+            )
+        from tokenizer_utils import load_qwen_tokenizer
+
+        sft_tokenizer = load_qwen_tokenizer(args.tokenizer or args.model)
+        input_root = None
+        input_shards = []
         skip_val_reserve = 0
+    else:
+        data_path_obj = Path(args.data_path)
+        input_root = data_path_obj.resolve() if data_path_obj.is_dir() else None
+        input_shards = discover_input_token_shards(args.data_path)
+        if args.skip_val_reserve_tokens is not None:
+            skip_val_reserve = max(0, int(args.skip_val_reserve_tokens))
+        elif (
+            data_path_obj.is_dir()
+            or (data_path_obj.is_file() and data_path_obj.suffix.lower() == ".json")
+        ) and not _has_explicit_val_shards(data_path_obj):
+            skip_val_reserve = max(
+                0, int(args.val_batches) * int(args.val_batch_size) * (int(args.seq_len) + 1)
+            )
+        else:
+            skip_val_reserve = 0
     print(
         f"[extract] backend={args.backend} model={args.model} tokenizer={args.tokenizer or args.model} "
-        f"shards={len(input_shards)} seq_len={args.seq_len} stride={args.stride} top_k={args.top_k} "
+        f"shards={len(input_shards) if not sft_jsonl else 'sft-jsonl'} seq_len={args.seq_len} stride={args.stride} top_k={args.top_k} "
         f"batch_size={args.batch_size} max_batched_tokens={args.max_num_batched_tokens} "
         f"kv_cache_dtype={args.kv_cache_dtype} lm_only={args.language_model_only} "
         f"zstd=L{args.zstd_level}/T{args.zstd_threads} prefetch={args.prefetch_shards}",
@@ -3583,6 +3892,10 @@ def main(argv: Optional[list[str]] = None) -> None:
             delete_after_upload=args.delete_after_upload,
             input_root=input_root,
             skip_val_reserve_tokens=skip_val_reserve,
+            sft_jsonl=sft_jsonl or None,
+            sft_tokenizer=sft_tokenizer,
+            sft_seqs_per_shard=int(getattr(args, "sft_seqs_per_shard", 2048)),
+            sft_assistant_only=bool(getattr(args, "sft_assistant_only", True)),
         )
     finally:
         extractor.close()

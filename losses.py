@@ -24,6 +24,7 @@ except Exception:
     _cce_linear_ce = None
 
 from triton_ce import (
+    fused_linear_logprob,
     has_triton_ce,
     triton_dual_linear_cross_entropy,
     triton_linear_cross_entropy,
@@ -1176,6 +1177,8 @@ def _kd_chunk_loss(
     weight_h2: Optional[torch.Tensor] = None,
     c_det: Optional[torch.Tensor] = None,
     z_loss_weight: float = 0.0,
+    abkd_alpha: float = 0.7,
+    abkd_beta: float = 0.3,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """Compute (kl_sum, ce_sum, z_sum) for a single token chunk (differentiable autograd reference).
 
@@ -1188,14 +1191,20 @@ def _kd_chunk_loss(
         raise ValueError(f"temperature must be > 0, got {temperature}")
     if not (0.0 <= alpha <= 1.0):
         raise ValueError(f"alpha must be in [0, 1], got {alpha}")
-    if kl_mode not in ("forward", "skew", "reverse", "jsd", "topk_forward"):
+    if kl_mode not in ("forward", "skew", "reverse", "jsd", "topk_forward", "abkd"):
         raise ValueError(
-            f"Unknown kl_mode {kl_mode!r}. Expected 'forward', 'skew', 'reverse', 'jsd', or 'topk_forward'."
+            f"Unknown kl_mode {kl_mode!r}. Expected 'forward', 'skew', 'reverse', 'jsd', 'topk_forward', or 'abkd'."
         )
     if kl_mode == "topk_forward" and float(z_loss_weight) != 0.0:
         raise ValueError(
             f"kl_mode='topk_forward' strictly requires z_loss_weight == 0.0 (got {z_loss_weight})"
         )
+    if kl_mode == "abkd":
+        if float(abkd_alpha) <= 0.0 or float(abkd_beta) <= 0.0:
+            raise ValueError(
+                f"kl_mode='abkd' requires abkd_alpha > 0 and abkd_beta > 0, "
+                f"got ({abkd_alpha}, {abkd_beta})"
+            )
     if not (0.0 <= skew_alpha < 1.0):
         raise ValueError(f"skew_alpha must be in [0, 1), got {skew_alpha}")
 
@@ -1220,16 +1229,28 @@ def _kd_chunk_loss(
             s_topk_logits = logits_c.gather(-1, topk_idx_c)
             del s_scaled
 
-        kl_per_tok, _, _ = compute_topk_kd_stats(
-            s_topk_logits=s_topk_logits,
-            lse_t=log_z_s,
-            topk_logits=topk_logits_c,
-            temperature=temperature,
-            tail_bucket=tail_bucket,
-            teacher_logZ=teacher_logZ_c,
-            kl_mode=kl_mode,
-            skew_alpha=skew_alpha,
-        )
+        if kl_mode == "abkd":
+            kl_per_tok = abkd_topk_divergence(
+                logits_c,
+                topk_idx_c,
+                topk_logits_c,
+                alpha_ab=float(abkd_alpha),
+                beta_ab=float(abkd_beta),
+                temperature=temperature,
+                teacher_logZ=teacher_logZ_c,
+                return_per_token=True,
+            )
+        else:
+            kl_per_tok, _, _ = compute_topk_kd_stats(
+                s_topk_logits=s_topk_logits,
+                lse_t=log_z_s,
+                topk_logits=topk_logits_c,
+                temperature=temperature,
+                tail_bucket=tail_bucket,
+                teacher_logZ=teacher_logZ_c,
+                kl_mode=kl_mode,
+                skew_alpha=skew_alpha,
+            )
 
         if targets_c is not None:
             V = weight.shape[0]
@@ -1898,6 +1919,8 @@ def chunked_topk_kd_loss(
     c_det: Optional[torch.Tensor] = None,
     z_loss_weight: float = 0.0,
     uniform_tail_bwd: bool = False,
+    abkd_alpha: float = 0.7,
+    abkd_beta: float = 0.3,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """Chunked/Triton top-K KL divergence + CE loss without full [N, V] logits materialization.
 
@@ -1950,13 +1973,19 @@ def chunked_topk_kd_loss(
         raise ValueError(f"temperature must be > 0, got {temperature}")
     if not (0.0 <= alpha <= 1.0):
         raise ValueError(f"alpha must be in [0, 1], got {alpha}")
-    if kl_mode not in ("forward", "skew", "reverse", "jsd", "topk_forward"):
+    if kl_mode not in ("forward", "skew", "reverse", "jsd", "topk_forward", "abkd"):
         raise ValueError(
-            f"Unknown kl_mode {kl_mode!r}. Expected 'forward', 'skew', 'reverse', 'jsd', or 'topk_forward'."
+            f"Unknown kl_mode {kl_mode!r}. Expected 'forward', 'skew', 'reverse', 'jsd', 'topk_forward', or 'abkd'."
         )
     if kl_mode == "topk_forward" and float(z_loss_weight) != 0.0:
         raise ValueError(
             f"kl_mode='topk_forward' strictly requires z_loss_weight == 0.0 (got {z_loss_weight})"
+        )
+    abkd_mode = kl_mode == "abkd"
+    if abkd_mode and (float(abkd_alpha) <= 0.0 or float(abkd_beta) <= 0.0):
+        raise ValueError(
+            f"kl_mode='abkd' requires abkd_alpha > 0 and abkd_beta > 0, "
+            f"got ({abkd_alpha}, {abkd_beta})"
         )
     if not (0.0 <= skew_alpha < 1.0):
         raise ValueError(f"skew_alpha must be in [0, 1), got {skew_alpha}")
@@ -2012,7 +2041,7 @@ def chunked_topk_kd_loss(
     )
     differentiable_weight_h2 = weight_h2 is not None and weight_h2.requires_grad
 
-    if use_quad and not teacher_needs_grad and not differentiable_weight_h2:
+    if use_quad and not teacher_needs_grad and not differentiable_weight_h2 and not abkd_mode:
         # Fused Triton KD path with on-the-fly w2 (weight_h2 stays None; the kernel
         # computes the [D] w2_mean itself). Explicit backend="chunked" still forces
         # the checkpointed fallback below.
@@ -2045,7 +2074,13 @@ def chunked_topk_kd_loss(
             total = alpha * kl_mean + (1.0 - alpha) * ce_mean + z_mean
             return total, kl_mean, ce_mean
 
-    if use_quad and bool(uniform_tail_bwd) and not teacher_needs_grad and not differentiable_weight_h2:
+    if (
+        use_quad
+        and bool(uniform_tail_bwd)
+        and not teacher_needs_grad
+        and not differentiable_weight_h2
+        and not abkd_mode
+    ):
         kl_mean, ce_mean, z_mean = _UniformTailChunkedKDFunction.apply(
             x, weight, idx, t_logits, t, km, t_logz,
             float(temperature), float(alpha), int(chunk_size), int(ignore_index),
@@ -2098,6 +2133,8 @@ def chunked_topk_kd_loss(
                 weight_h2,
                 c_det,
                 z_w,
+                float(abkd_alpha),
+                float(abkd_beta),
                 use_reentrant=False,
             )
             total_kl = total_kl + kl_c
@@ -2109,7 +2146,7 @@ def chunked_topk_kd_loss(
         total = alpha * kl_mean + (1.0 - alpha) * ce_mean + z_mean
         return total, kl_mean, ce_mean
 
-    if mode == "triton":
+    if mode == "triton" and not abkd_mode:
         if teacher_needs_grad:
             raise RuntimeError(
                 "kd backend='triton' does not support requires_grad teacher tensors "
@@ -2143,7 +2180,7 @@ def chunked_topk_kd_loss(
         total = alpha * kl_mean + (1.0 - alpha) * ce_mean + z_mean
         return total, kl_mean, ce_mean
 
-    if not teacher_needs_grad:
+    if not teacher_needs_grad and not abkd_mode:
         if mode == "auto" and should_use_triton_kd(x, weight, bias=bias):
             kl_mean, ce_mean, z_mean = _TritonTopKKDFunction.apply(
                 x,
@@ -2241,6 +2278,8 @@ def chunked_topk_kd_loss(
                 skew_alpha,
                 bias,
                 z_loss_weight=z_w,
+                abkd_alpha=float(abkd_alpha),
+                abkd_beta=float(abkd_beta),
                 use_reentrant=False,
             )
         else:
@@ -2260,6 +2299,8 @@ def chunked_topk_kd_loss(
                 skew_alpha,
                 bias,
                 z_loss_weight=z_w,
+                abkd_alpha=float(abkd_alpha),
+                abkd_beta=float(abkd_beta),
             )
         total_kl = total_kl + kl_c
         total_ce = total_ce + ce_c
@@ -2294,6 +2335,8 @@ def chunked_topk_kd_loss_multi(
     c_det: Optional[torch.Tensor] = None,
     z_loss_weight: float = 0.0,
     uniform_tail_bwd: bool = False,
+    abkd_alpha: float = 0.7,
+    abkd_beta: float = 0.3,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """Top-K KD + CE loss for E stacked exits sharing (weight, teacher top-K, targets).
 
@@ -2310,13 +2353,19 @@ def chunked_topk_kd_loss_multi(
         raise ValueError(f"temperature must be > 0, got {temperature}")
     if not (0.0 <= alpha <= 1.0):
         raise ValueError(f"alpha must be in [0, 1], got {alpha}")
-    if kl_mode not in ("forward", "skew", "reverse", "jsd", "topk_forward"):
+    if kl_mode not in ("forward", "skew", "reverse", "jsd", "topk_forward", "abkd"):
         raise ValueError(
-            f"Unknown kl_mode {kl_mode!r}. Expected 'forward', 'skew', 'reverse', 'jsd', or 'topk_forward'."
+            f"Unknown kl_mode {kl_mode!r}. Expected 'forward', 'skew', 'reverse', 'jsd', 'topk_forward', or 'abkd'."
         )
     if kl_mode == "topk_forward" and float(z_loss_weight) != 0.0:
         raise ValueError(
             f"kl_mode='topk_forward' strictly requires z_loss_weight == 0.0 (got {z_loss_weight})"
+        )
+    abkd_mode = kl_mode == "abkd"
+    if abkd_mode and (float(abkd_alpha) <= 0.0 or float(abkd_beta) <= 0.0):
+        raise ValueError(
+            f"kl_mode='abkd' requires abkd_alpha > 0 and abkd_beta > 0, "
+            f"got ({abkd_alpha}, {abkd_beta})"
         )
     if not (0.0 <= skew_alpha < 1.0):
         raise ValueError(f"skew_alpha must be in [0, 1), got {skew_alpha}")
@@ -2357,6 +2406,7 @@ def chunked_topk_kd_loss_multi(
         and not teacher_needs_grad
         and not per_exit_logz
         and not bool(uniform_tail_bwd)
+        and not abkd_mode
     ):
         from triton_kd import should_use_triton_kd, triton_multi_quad_rbf_kd
 
@@ -2428,6 +2478,8 @@ def chunked_topk_kd_loss_multi(
             c_det=c_det if use_quad else None,
             z_loss_weight=z_w,
             uniform_tail_bwd=bool(uniform_tail_bwd),
+            abkd_alpha=float(abkd_alpha),
+            abkd_beta=float(abkd_beta),
         )
         totals.append(tot_e)
         kls.append(kl_e)
@@ -2621,6 +2673,7 @@ def abkd_topk_divergence(
     eps: float = 1e-7,
     temperature: float = 1.0,
     teacher_logZ: Optional[torch.Tensor] = None,
+    return_per_token: bool = False,
 ) -> torch.Tensor:
     """Tail-bucket-exact ABKD alpha-beta divergence (arXiv:2505.04560 Def. 4.1), scalar mean.
 
@@ -2693,6 +2746,12 @@ def abkd_topk_divergence(
         term_tail = torch.zeros_like(term_tail)
     div_per_tok = ((term_k.sum(dim=-1) + term_tail) / (a * b)).clamp(min=0.0)
 
+    if return_per_token:
+        if 0.0 < se_kd_keep_frac < 1.0:
+            raise ValueError(
+                "return_per_token=True is incompatible with se_kd_keep_frac in (0, 1)"
+            )
+        return div_per_tok
     if 0.0 < se_kd_keep_frac < 1.0 and div_per_tok.numel() > 1:
         import math
 
