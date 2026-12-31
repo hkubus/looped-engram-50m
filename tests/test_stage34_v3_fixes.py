@@ -286,7 +286,10 @@ def _flag(name, default=""):
 
 if script == "eval_chat_smoke.py":
     Path(_flag("--out")).write_text("ok\\n")
-    Path(_flag("--out-json")).write_text(json.dumps({{"ok": True}}))
+    Path(_flag("--out-json")).write_text(json.dumps({{
+        "ok": True, "n_turns": 10, "n_truncated": 0, "n_empty": 0,
+        "gate": {{"passed": True}},
+    }}))
     sys.exit(0)
 
 if script == "eval_mc.py":
@@ -295,14 +298,29 @@ if script == "eval_mc.py":
     loops = [int(x) for x in loops_s.split(",") if x.strip()]
     assert loops == [4, 6, 8], f"expected --loop-ensemble 4,6,8, got {{loops_s!r}}"
     ckpt_name = Path(_flag("--checkpoint")).name
-    if out_p.name == "gate_mc.json":
-        # Exercise fallback tasks[*] parsing (no top-level mean_acc).
-        payload = {{
-            "tasks": [
-                {{"task": "hellaswag", "kind": "mc", "acc": 0.55}},
-                {{"task": "lambada", "kind": "generative", "acc": 0.01}},
-            ]
-        }}
+    task_names = [t for t in _flag("--tasks", "hellaswag").split(",") if t]
+    if out_p.name.startswith("gate"):
+        tasks = [
+            {{
+                "task": name,
+                "kind": "mc",
+                "acc": 0.56,
+                "acc_norm": 0.56,
+                "n": 200,
+                "truncated_count": 0,
+                "unscored_count": 0,
+                "items_fully_unscored": 0,
+                "ensemble": {{
+                    "per_loop": [
+                        {{"num_loops": 4, "acc_norm": 0.54}},
+                        {{"num_loops": 6, "acc_norm": 0.55}},
+                        {{"num_loops": 8, "acc_norm": 0.56}},
+                    ]
+                }},
+            }}
+            for name in task_names
+        ]
+        payload = {{"mean_acc_norm": 0.56, "mean_acc": 0.56, "tasks": tasks}}
     elif out_p.name == "final_mc.json":
         payload = {{
             "mean_acc_norm": 0.50,
@@ -367,23 +385,42 @@ if script == "eval_reasoning.py":
     if mode == "fail_empty_extract":
         payload = {{"mode": "checkpoint", "runs": []}}
     else:
+        task_names = [t for t in _flag("--tasks", "gsm8k").split(",") if t]
+        acc_by_task = {{
+            "svamp": 0.10, "gsm8k": 0.10, "bbh_bool": 0.60,
+            "bbh_nav": 0.60, "bbh_track3": 0.40,
+        }}
         payload = {{
             "mode": "checkpoint",
             "runs": [
                 {{
                     "num_loops": 4,
-                    "mean_acc": 0.25,
+                    "mean_acc": 0.36,
                     "tasks": [
-                        {{"task": "gsm8k", "acc": 0.25, "extract_rate": 0.85}},
-                        {{"task": "svamp", "acc": 0.35, "extract_rate": 0.90}},
+                        {{"task": name, "acc": acc_by_task.get(name, 0.40),
+                          "extract_rate": 0.85,
+                          "closed_think_rate": 1.0}}
+                        for name in task_names
+                    ],
+                }},
+                {{
+                    "num_loops": 6,
+                    "mean_acc": 0.37,
+                    "tasks": [
+                        {{"task": name, "acc": acc_by_task.get(name, 0.40) + 0.01,
+                          "extract_rate": 0.88,
+                          "closed_think_rate": 1.0}}
+                        for name in task_names
                     ],
                 }},
                 {{
                     "num_loops": 8,
-                    "mean_acc": 0.35,
+                    "mean_acc": 0.38,
                     "tasks": [
-                        {{"task": "gsm8k", "acc": 0.30, "extract_rate": 0.90}},
-                        {{"task": "svamp", "acc": 0.40, "extract_rate": 0.95}},
+                        {{"task": name, "acc": acc_by_task.get(name, 0.40) + 0.02,
+                          "extract_rate": 0.90,
+                          "closed_think_rate": 1.0}}
+                        for name in task_names
                     ],
                 }},
             ],
@@ -1401,16 +1438,50 @@ if script == "train_sft.py":
 
 if script == "eval_chat_smoke.py":
     Path(_flag("--out")).write_text("ok\\n")
-    Path(_flag("--out-json")).write_text(json.dumps({{"ok": True}}))
+    Path(_flag("--out-json")).write_text(json.dumps({{
+        "ok": True, "n_turns": 10, "n_truncated": 0, "n_empty": 0,
+        "gate": {{"passed": True}},
+    }}))
     sys.exit(0)
 
 if script == "eval_mc.py":
-    Path(_flag("--out-json")).write_text(json.dumps({{"mean_acc": 0.55, "mean_acc_norm": 0.55}}))
+    task_names = [t for t in _flag("--tasks", "hellaswag").split(",") if t]
+    tasks = [
+        {{
+            "task": name, "kind": "mc", "acc": 0.56, "acc_norm": 0.56, "n": 200,
+            "truncated_count": 0, "unscored_count": 0, "items_fully_unscored": 0,
+            "ensemble": {{"per_loop": [
+                {{"num_loops": 4, "acc_norm": 0.54}},
+                {{"num_loops": 6, "acc_norm": 0.55}},
+                {{"num_loops": 8, "acc_norm": 0.56}},
+            ]}},
+        }}
+        for name in task_names
+    ]
+    Path(_flag("--out-json")).write_text(json.dumps({{
+        "mean_acc": 0.56, "mean_acc_norm": 0.56, "tasks": tasks,
+    }}))
     sys.exit(0)
 
 if script == "eval_reasoning.py":
+    task_names = [t for t in _flag("--tasks", "gsm8k").split(",") if t]
+    acc_by_task = {{
+        "svamp": 0.10, "gsm8k": 0.10, "bbh_bool": 0.60,
+        "bbh_nav": 0.60, "bbh_track3": 0.40,
+    }}
     Path(_flag("--output")).write_text(json.dumps({{
-        "runs": [{{"num_loops": 4, "tasks": [{{"task": "gsm8k", "acc": 0.4, "extract_rate": 0.9}}]}}]
+        "runs": [
+            {{
+                "num_loops": nl,
+                "mean_acc": 0.36 + idx * 0.01,
+                "tasks": [
+                    {{"task": name, "acc": acc_by_task.get(name, 0.40) + idx * 0.01,
+                      "extract_rate": 0.9, "closed_think_rate": 1.0}}
+                    for name in task_names
+                ],
+            }}
+            for idx, nl in enumerate([4, 6, 8])
+        ],
     }}))
     sys.exit(0)
 

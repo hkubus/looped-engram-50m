@@ -36,12 +36,26 @@ import argparse
 import json
 import math
 import os
+import re
 import sys
 import warnings
+import zlib
 from pathlib import Path
 from typing import Any, Callable, Optional, Sequence
 
-import torch
+# Torch is imported lazily so torch-free helpers (JSON metric extraction,
+# component-alpha parsing, structural config validation) can be used on hosts
+# or in subprocesses where importing torch is undesirable/expensive.
+torch = None
+
+
+def _get_torch():
+    global torch
+    if torch is None:
+        import torch as _torch_mod
+
+        torch = _torch_mod
+    return torch
 
 
 def normalize_weights(weights: Sequence[float], n: int) -> list[float]:
@@ -80,12 +94,237 @@ def is_engram_ple_gate_key(key: str) -> bool:
     )
 
 
+_MERGE_METHODS = ("linear", "slerp", "ties", "dare")
+_NON_BACKBONE_MATRIX_SUBSTRINGS = (
+    "tok_emb",
+    "emb_proj",
+    "vocab_bias",
+    "norm",
+    "step_cond",
+    "v_res_lambdas",
+    "delta_gate",
+    "delta_loop_scale",
+    "delta_erasure",
+    "loop_step_emb",
+    "quad_c_det",
+    "attn_gate",
+    "canon_",
+)
+
+
+def is_backbone_matrix_key(key: str, tensor: Any) -> bool:
+    """True for plain 2D backbone matrices eligible for SLERP/TIES/DARE (B3).
+
+    Norms, embeddings, Engram modules, loop controls, attention gates and
+    canonical convs stay on the component linear/WiSE-FT rules.
+    """
+    if is_engram_key(key):
+        return False
+    if getattr(tensor, "dim", lambda: 0)() != 2:
+        return False
+    lk = key.lower()
+    for sub in _NON_BACKBONE_MATRIX_SUBSTRINGS:
+        if sub in lk:
+            return False
+    return True
+
+
+def parse_component_alpha_map(spec: Any) -> list[tuple[str, re.Pattern[str], float]]:
+    """Parse --component-alpha-map into [(pattern_str, compiled_regex, alpha)].
+
+    Accepts either a JSON object string (``'{"regex": 0.2, ...}'``), a Python
+    mapping, or comma-separated ``regex=alpha`` entries. Patterns are matched
+    with ``re.search`` against state-dict keys; first match wins.
+    """
+    if spec is None:
+        return []
+    items: list[tuple[Any, Any]] = []
+    if isinstance(spec, dict):
+        items = list(spec.items())
+    else:
+        text = str(spec).strip()
+        if not text:
+            return []
+        if text.startswith("{"):
+            try:
+                parsed = json.loads(text)
+            except json.JSONDecodeError as exc:
+                raise ValueError(f"component_alpha_map is not valid JSON: {exc}") from exc
+            if not isinstance(parsed, dict):
+                raise ValueError(
+                    "component_alpha_map JSON must be an object mapping regex pattern -> alpha"
+                )
+            items = list(parsed.items())
+        else:
+            for raw_part in re.split(r"[,\n]", text):
+                part = raw_part.strip()
+                if not part:
+                    continue
+                if "=" not in part:
+                    raise ValueError(
+                        f"component_alpha_map entry {part!r} must be 'regex=alpha' or a JSON object"
+                    )
+                pat, val = part.rsplit("=", 1)
+                if not pat.strip():
+                    raise ValueError(f"component_alpha_map entry {part!r} has an empty regex")
+                items.append((pat.strip(), val.strip()))
+    out: list[tuple[str, re.Pattern[str], float]] = []
+    for pat_raw, val_raw in items:
+        pat_str = str(pat_raw).strip()
+        if not pat_str:
+            raise ValueError("component_alpha_map contains an empty regex pattern")
+        try:
+            compiled = re.compile(pat_str)
+        except re.error as exc:
+            raise ValueError(
+                f"component_alpha_map invalid regex {pat_str!r}: {exc}"
+            ) from exc
+        if isinstance(val_raw, bool) or not isinstance(val_raw, (int, float, str)):
+            raise ValueError(
+                f"component_alpha_map alpha for {pat_str!r} must be a number, got {val_raw!r}"
+            )
+        try:
+            a = float(val_raw)
+        except (TypeError, ValueError) as exc:
+            raise ValueError(
+                f"component_alpha_map alpha for {pat_str!r} must be a number, got {val_raw!r}"
+            ) from exc
+        if not math.isfinite(a) or not (0.0 <= a <= 1.0):
+            raise ValueError(
+                f"component_alpha_map alpha for {pat_str!r} must be finite and in [0, 1], got {a}"
+            )
+        out.append((pat_str, compiled, a))
+    return out
+
+
+def _trim_task_vector(delta: Any, density: float) -> Any:
+    """Keep the top-|density| fraction of task-vector elements by magnitude (TIES)."""
+    torch = _get_torch()
+    if density >= 1.0:
+        return delta
+    flat = delta.reshape(-1)
+    numel = int(flat.numel())
+    if numel <= 0:
+        return delta
+    k = max(1, int(round(density * numel)))
+    if k >= numel:
+        return delta
+    idx = torch.topk(flat.abs(), k=k, largest=True, sorted=False).indices
+    trimmed = torch.zeros_like(flat)
+    trimmed[idx] = flat[idx]
+    return trimmed.reshape(delta.shape)
+
+
+def _slerp_pair_tensors(a: Any, b: Any, w_a: float, w_b: float) -> Any:
+    """Spherical linear interpolation between two flattened tensors (SLERP)."""
+    torch = _get_torch()
+    af = a.to(dtype=torch.float32).reshape(-1)
+    bf = b.to(dtype=torch.float32).reshape(-1)
+    if w_a == 0.0:
+        return bf
+    if w_b == 0.0:
+        return af
+    norm_a = float(af.norm().item())
+    norm_b = float(bf.norm().item())
+    if norm_a <= 1e-12 or norm_b <= 1e-12:
+        return w_a * af + w_b * bf
+    cos = float((af @ bf).item()) / (norm_a * norm_b)
+    if not math.isfinite(cos) or cos > 0.9995 or cos < -0.9995:
+        return w_a * af + w_b * bf
+    cos = max(-1.0, min(1.0, cos))
+    omega = math.acos(cos)
+    sin_omega = math.sin(omega)
+    if abs(sin_omega) <= 1e-12:
+        return w_a * af + w_b * bf
+    t = float(w_b) / float(w_a + w_b)
+    coef_a = math.sin((1.0 - t) * omega) / sin_omega
+    coef_b = math.sin(t * omega) / sin_omega
+    return coef_a * af + coef_b * bf
+
+
+def _dare_masked_delta(
+    key: str,
+    delta: Any,
+    p: float,
+    seed: int,
+    source_idx: int,
+) -> Any:
+    """Drop-and-rescale a task vector (DARE), deterministic per (key, source)."""
+    torch = _get_torch()
+    if p <= 0.0:
+        return delta
+    keep_prob = 1.0 - p
+    gen_seed = zlib.crc32(f"{seed}:{key}:{source_idx}".encode("utf-8")) & 0xFFFFFFFF
+    gen = torch.Generator()
+    gen.manual_seed(int(gen_seed))
+    mask = torch.rand(delta.shape, generator=gen, dtype=torch.float32).to(delta.device) < keep_prob
+    return torch.where(mask, delta / keep_prob, torch.zeros_like(delta))
+
+
+def _merge_advanced_tensor(
+    key: str,
+    tensors: Sequence[Any],
+    weights: Sequence[float],
+    method: str,
+    *,
+    dare_p: float,
+    ties_density: float,
+    dare_seed: int,
+) -> Any:
+    """Merge one 2D backbone tensor with SLERP/TIES/DARE (linear rules elsewhere)."""
+    torch = _get_torch()
+    n = len(tensors)
+    if method == "slerp":
+        if n != 2:
+            raise ValueError(f"SLERP requires exactly 2 checkpoints, got {n}")
+        merged = _slerp_pair_tensors(tensors[0], tensors[1], weights[0], weights[1])
+        return merged.reshape(tensors[0].shape)
+    base_f = tensors[0].to(dtype=torch.float32)
+    if method == "dare":
+        if dare_p <= 0.0:
+            acc = torch.zeros_like(base_f)
+            for w, t in zip(weights, tensors):
+                if w != 0.0:
+                    acc.add_(t.to(dtype=torch.float32), alpha=w)
+            return acc
+        out = base_f.clone()
+        for idx in range(1, n):
+            w = float(weights[idx])
+            if w == 0.0:
+                continue
+            delta = tensors[idx].to(dtype=torch.float32) - base_f
+            masked = _dare_masked_delta(key, delta, dare_p, dare_seed, idx)
+            out.add_(masked, alpha=w)
+        return out
+    if method == "ties":
+        trimmed = []
+        for idx in range(n):
+            delta = tensors[idx].to(dtype=torch.float32) - base_f
+            trimmed.append(_trim_task_vector(delta, ties_density))
+        weighted = [float(w) * d for w, d in zip(weights, trimmed)]
+        sign_sum = torch.zeros_like(base_f)
+        for wd in weighted:
+            sign_sum.add_(wd)
+        elected = torch.sign(sign_sum)
+        out = base_f.clone()
+        for idx in range(1, n):
+            w = float(weights[idx])
+            if w == 0.0:
+                continue
+            d = trimmed[idx]
+            agree = (torch.sign(d) == elected) & (elected != 0) & (d != 0)
+            out.add_(torch.where(agree, d, torch.zeros_like(d)), alpha=w)
+        return out
+    raise ValueError(f"Unsupported merge_method {method!r}")
+
+
 class RetentionGateError(ValueError):
     """Raised when a merged checkpoint fails the exclusive-fact retention gate."""
 
 
 def _find_nonfinite_keys(sd: dict[str, torch.Tensor]) -> list[str]:
     """Return float-tensor keys containing NaN or Inf (empty when all finite)."""
+    _get_torch()
     bad: list[str] = []
     for k, v in sd.items():
         if isinstance(v, torch.Tensor) and v.is_floating_point():
@@ -99,6 +338,7 @@ def engram_exclusive_retention(
     merged_sd: dict[str, torch.Tensor],
     source_weights: Optional[Sequence[float]] = None,
     *,
+    key_weight_fn: Optional[Callable[[str], Optional[Sequence[float]]]] = None,
     exclusive_cosine_max: float = 0.5,
     retain_cosine: float = 0.90,
     retain_drift: float = 0.35,
@@ -137,6 +377,7 @@ def engram_exclusive_retention(
     n = len(source_sds)
     if n == 0:
         raise ValueError("source_sds must be non-empty")
+    _get_torch()
     if source_weights is None:
         norm_w = [1.0 / n] * n
     else:
@@ -144,7 +385,15 @@ def engram_exclusive_retention(
     if chunk_rows < 1:
         raise ValueError(f"chunk_rows must be >= 1, got {chunk_rows}")
 
+    def _key_weights(key: str) -> list[float]:
+        if key_weight_fn is not None:
+            kw = key_weight_fn(key)
+            if kw is not None:
+                return normalize_weights(kw, n)
+        return norm_w
+
     per_key: dict[str, Any] = {}
+    source_weights_by_key: dict[str, list[float]] = {}
     total_contested = 0
     total_retained = 0
     for key, ref in source_sds[0].items():
@@ -156,6 +405,7 @@ def engram_exclusive_retention(
             continue  # scalar tensors carry no per-row exclusive knowledge
         if key not in merged_sd or not isinstance(merged_sd[key], torch.Tensor):
             continue
+        raw_tensors = []
         tensors = []
         skip = False
         for sd in source_sds:
@@ -163,6 +413,7 @@ def engram_exclusive_retention(
             if not isinstance(t, torch.Tensor) or t.shape != ref.shape or not t.is_floating_point():
                 skip = True
                 break
+            raw_tensors.append(t)
             # Keep the ORIGINAL dtype here: rows are sliced per chunk and only the
             # chunk is upcast to fp32 below (P1: stacking full fp32 copies of
             # multi-million-row Engram tables up front cost ~2 GB peak RAM).
@@ -172,6 +423,8 @@ def engram_exclusive_retention(
         merged_t = merged_sd[key].detach()
         if merged_t.shape != ref.shape:
             continue
+        eff_w = _key_weights(key)
+        source_weights_by_key[key] = [round(w, 6) for w in eff_w]
 
         # Normalize every tensor to [R, D] rows (1-D tensors become a single row).
         if ref.dim() == 1:
@@ -182,6 +435,40 @@ def engram_exclusive_retention(
             merged_t = merged_t.reshape(merged_t.shape[0], -1)
         s_count = len(tensors)
         r_count = int(tensors[0].shape[0])
+
+        # Fast path: when every source tensor is identical (e.g. frozen Engram
+        # tables across SFT/GRPO checkpoints), there are NO source-exclusive
+        # rows, so the expensive row/cosine probe can be skipped. Still fail
+        # loudly on non-finite values to preserve fail-closed semantics.
+        first_raw = raw_tensors[0]
+        identical_sources = True
+        for t_raw in raw_tensors[1:]:
+            if t_raw is first_raw:
+                continue
+            if not torch.equal(t_raw, first_raw):
+                identical_sources = False
+                break
+        if identical_sources:
+            if not bool(torch.isfinite(tensors[0]).all().item()):
+                raise RetentionGateError(
+                    f"non-finite (NaN/Inf) values in source checkpoint 0 tensor {key!r}; "
+                    f"refusing to evaluate retention on corrupted weights"
+                )
+            if not torch.equal(merged_t, tensors[0]):
+                if not bool(torch.isfinite(merged_t).all().item()):
+                    raise RetentionGateError(
+                        f"non-finite (NaN/Inf) values in merged tensor {key!r}; "
+                        f"refusing to evaluate retention on corrupted weights"
+                    )
+            per_key[key] = {
+                "rows": r_count,
+                "contested_rows": 0,
+                "retained_rows": 0,
+                "retention": 1.0,
+                "fast_path": "identical_sources",
+                "source_weights": source_weights_by_key[key],
+            }
+            continue
 
         n_contested = 0
         n_retained = 0
@@ -248,6 +535,7 @@ def engram_exclusive_retention(
             "contested_rows": n_contested,
             "retained_rows": n_retained,
             "retention": round(n_retained / n_contested, 6) if n_contested else 1.0,
+            "source_weights": source_weights_by_key[key],
         }
 
     retention = round(total_retained / total_contested, 6) if total_contested else 1.0
@@ -261,6 +549,7 @@ def engram_exclusive_retention(
         "retain_drift": retain_drift,
         "chunk_rows": chunk_rows,
         "source_weights": [round(w, 6) for w in norm_w],
+        "source_weights_by_key": source_weights_by_key,
         "per_key": per_key,
     }
 
@@ -270,6 +559,10 @@ def merge_state_dicts(
     weights: Optional[Sequence[float]] = None,
     *,
     key_weight_fn: Optional[Callable[[str], Optional[Sequence[float]]]] = None,
+    merge_method: str = "linear",
+    dare_p: float = 0.1,
+    ties_density: float = 0.2,
+    dare_seed: int = 0,
 ) -> dict[str, torch.Tensor]:
     """Weighted average of N model state dicts in float32, preserving dtypes and non-float buffers.
 
@@ -278,6 +571,7 @@ def merge_state_dicts(
     weights. For non-floating buffers a one-hot override selects the source index
     to copy verbatim (used by --keep-engram-from).
     """
+    _get_torch()
     n = len(state_dicts)
     if n == 0:
         raise ValueError("state_dicts must be non-empty")
@@ -285,6 +579,16 @@ def merge_state_dicts(
         norm_w = [1.0 / n] * n
     else:
         norm_w = normalize_weights(weights, n)
+    method = str(merge_method).lower()
+    if method not in _MERGE_METHODS:
+        raise ValueError(f"merge_method must be one of {_MERGE_METHODS}, got {merge_method!r}")
+    if method == "slerp" and n != 2:
+        raise ValueError(f"merge_method='slerp' requires exactly 2 checkpoints, got {n}")
+    if not math.isfinite(float(dare_p)) or float(dare_p) < 0.0:
+        raise ValueError(f"dare_p must be finite and >= 0, got {dare_p}")
+    eff_dare_p = min(float(dare_p), 0.5)
+    if not math.isfinite(float(ties_density)) or not (0.0 < float(ties_density) <= 1.0):
+        raise ValueError(f"ties_density must be finite and in (0, 1], got {ties_density}")
 
     base_sd = state_dicts[0]
     base_keys = set(base_sd.keys())
@@ -316,12 +620,25 @@ def merge_state_dicts(
 
         if ref_t.is_floating_point():
             use_w = key_w if key_w is not None else norm_w
-            acc = torch.zeros_like(ref_t, dtype=torch.float32)
-            for w, sd in zip(use_w, state_dicts):
-                if w == 0.0:
-                    continue
-                acc.add_(sd[k].to(dtype=torch.float32), alpha=w)
-            merged[k] = acc.to(dtype=ref_t.dtype)
+            if method != "linear" and is_backbone_matrix_key(k, ref_t):
+                tensors = [sd[k] for sd in state_dicts]
+                merged_val = _merge_advanced_tensor(
+                    k,
+                    tensors,
+                    use_w,
+                    method,
+                    dare_p=eff_dare_p,
+                    ties_density=float(ties_density),
+                    dare_seed=int(dare_seed),
+                )
+                merged[k] = merged_val.to(dtype=ref_t.dtype)
+            else:
+                acc = torch.zeros_like(ref_t, dtype=torch.float32)
+                for w, sd in zip(use_w, state_dicts):
+                    if w == 0.0:
+                        continue
+                    acc.add_(sd[k].to(dtype=torch.float32), alpha=w)
+                merged[k] = acc.to(dtype=ref_t.dtype)
         else:
             src_idx = 0
             if key_w is not None:
@@ -392,6 +709,20 @@ _STRUCTURAL_CONFIG_KEYS: tuple[str, ...] = (
     "loop_mup_r_ref",
     "engram_version",
     "engram_loop_depth_decay",
+    # P1-27: behavior/shape config keys that must not silently diverge across
+    # merged checkpoints (default loop depth, loss weights, seq len, EOT mask,
+    # dropout, z-loss, conformal/engram decay and freq-mask tau).
+    "default_num_loops",
+    "exit_weights",
+    "r_min_sup",
+    "max_seq_len",
+    "eot_token_ids",
+    "use_eot_doc_mask",
+    "engram_dropout",
+    "z_loss_weight",
+    "conformal_decay_floor",
+    "engram_pre_coda_loop_decay",
+    "engram_freq_mask_tau",
 )
 
 _DEFAULT_STRUCTURAL_VALUES: dict[str, Any] = {
@@ -417,6 +748,17 @@ _DEFAULT_STRUCTURAL_VALUES: dict[str, Any] = {
     "loop_mup_r_ref": 0,
     "engram_version": 2,
     "engram_loop_depth_decay": 0.35,
+    "default_num_loops": 4,
+    "exit_weights": (0.10, 0.15, 0.25, 0.50),
+    "r_min_sup": 0,
+    "max_seq_len": 2048,
+    "eot_token_ids": None,
+    "use_eot_doc_mask": False,
+    "engram_dropout": 0.1,
+    "z_loss_weight": 0.0,
+    "conformal_decay_floor": 0.0,
+    "engram_pre_coda_loop_decay": None,
+    "engram_freq_mask_tau": 8,
 }
 
 
@@ -485,6 +827,272 @@ def _resolve_keep_engram_index(keep_engram_from: str | int, n: int) -> int:
     return idx
 
 
+_HEAVY_PAYLOAD_KEYS = (
+    "optimizer_state_dict",
+    "scaler_state_dict",
+    "data_state",
+    "rng_state",
+)
+
+
+def _load_checkpoint_payload(path: Path) -> tuple[dict[str, torch.Tensor], dict[str, Any]]:
+    torch = _get_torch()
+    pl = torch.load(path, map_location="cpu", weights_only=False)
+    if "model_state_dict" not in pl:
+        raise KeyError(f"Checkpoint {path} missing 'model_state_dict'")
+    sd = pl["model_state_dict"]
+    meta = {k: v for k, v in pl.items() if k not in _HEAVY_PAYLOAD_KEYS and k != "model_state_dict"}
+    return sd, meta
+
+
+def _validate_state_dict_shapes(
+    base_sd: dict[str, torch.Tensor],
+    sd: dict[str, torch.Tensor],
+    idx: int,
+    base_keys: set[str],
+) -> None:
+    keys = set(sd.keys())
+    if keys != base_keys:
+        missing = sorted(base_keys - keys)
+        extra = sorted(keys - base_keys)
+        raise ValueError(
+            f"State dict key mismatch at index {idx}: missing={missing[:5]}, extra={extra[:5]}"
+        )
+    for k, ref_t in base_sd.items():
+        if not isinstance(ref_t, torch.Tensor):
+            continue
+        other_t = sd[k]
+        if not isinstance(other_t, torch.Tensor) or other_t.shape != ref_t.shape:
+            shape = tuple(other_t.shape) if isinstance(other_t, torch.Tensor) else type(other_t).__name__
+            raise ValueError(
+                f"Shape mismatch for tensor {k!r} at index {idx}: "
+                f"{shape} != {tuple(ref_t.shape)}"
+            )
+
+
+def _stream_soup_state_dicts(
+    paths: Sequence[Path],
+    norm_w: Sequence[float],
+    key_weight_fn: Optional[Callable[[str], Optional[Sequence[float]]]],
+    *,
+    merge_method: str,
+    dare_p: float,
+    ties_density: float,
+    dare_seed: int,
+) -> dict[str, Any]:
+    """Memory-bounded N-checkpoint soup (K>=4): load one checkpoint at a time.
+
+    Only the base checkpoint (needed for engram-probe equality and TIES/DARE
+    task-vector arithmetic) and per-tensor fp32 accumulators stay resident;
+    the N loaded checkpoints are discarded one by one instead of holding N
+    full state dicts in RAM simultaneously.
+    """
+    torch = _get_torch()
+    n = len(paths)
+    method = str(merge_method).lower()
+    base_sd, base_meta = _load_checkpoint_payload(paths[0])
+    base_keys = set(base_sd.keys())
+    bad = _find_nonfinite_keys(base_sd)
+    if bad:
+        raise RetentionGateError(
+            f"non-finite (NaN/Inf) values in {paths[0]} tensors {bad[:5]}; refusing to merge "
+            f"corrupted weights"
+        )
+    key_weights: dict[str, list[float]] = {}
+    for k in base_sd:
+        kw = key_weight_fn(k) if key_weight_fn is not None else None
+        key_weights[k] = normalize_weights(kw, n) if kw is not None else list(norm_w)
+
+    float_keys = [
+        k
+        for k, v in base_sd.items()
+        if isinstance(v, torch.Tensor) and v.is_floating_point()
+    ]
+    nonfloat_keys = [
+        k
+        for k, v in base_sd.items()
+        if isinstance(v, torch.Tensor) and not v.is_floating_point()
+    ]
+    dtypes = {k: base_sd[k].dtype for k in float_keys}
+    nonfloat_info: dict[str, dict[str, Any]] = {}
+    for k in nonfloat_keys:
+        src_idx = max(range(n), key=lambda i: key_weights[k][i])
+        nonfloat_info[k] = {"src_idx": src_idx, "value": None, "pending": []}
+    probe_keys = [
+        k
+        for k in float_keys
+        if is_engram_key(k) and base_sd[k].dim() > 0
+    ]
+    engram_identical = True
+    backbone_keys = {k for k in float_keys if is_backbone_matrix_key(k, base_sd[k])}
+    acc = {k: torch.zeros_like(base_sd[k], dtype=torch.float32) for k in float_keys}
+    metas: list[dict[str, Any]] = [base_meta]
+
+    def _process_common(idx: int, sd: dict[str, torch.Tensor], path: Path) -> None:
+        nonlocal engram_identical
+        if idx > 0:
+            _validate_state_dict_shapes(base_sd, sd, idx, base_keys)
+            bad_keys = _find_nonfinite_keys(sd)
+            if bad_keys:
+                raise RetentionGateError(
+                    f"non-finite (NaN/Inf) values in {path} tensors {bad_keys[:5]}; "
+                    f"refusing to merge corrupted weights"
+                )
+        for k in nonfloat_keys:
+            info = nonfloat_info[k]
+            t = sd[k]
+            src_idx = info["src_idx"]
+            if idx == src_idx:
+                info["value"] = t.clone()
+                for prev_idx, prev_t in info["pending"]:
+                    if not torch.equal(prev_t, info["value"]):
+                        warnings.warn(
+                            f"Non-floating buffer {k!r} differs at checkpoint {prev_idx}; "
+                            f"keeping checkpoint {src_idx} buffer.",
+                            RuntimeWarning,
+                            stacklevel=2,
+                        )
+                info["pending"] = []
+            elif info["value"] is None and idx < src_idx:
+                info["pending"].append((idx, t.clone()))
+            elif info["value"] is not None:
+                if not torch.equal(t, info["value"]):
+                    warnings.warn(
+                        f"Non-floating buffer {k!r} differs at checkpoint {idx}; keeping "
+                        f"checkpoint {src_idx} buffer.",
+                        RuntimeWarning,
+                        stacklevel=2,
+                    )
+        if idx > 0 and engram_identical and probe_keys:
+            for k in probe_keys:
+                t = sd.get(k)
+                ref = base_sd.get(k)
+                if (
+                    not isinstance(t, torch.Tensor)
+                    or t.shape != ref.shape
+                    or not t.is_floating_point()
+                    or not torch.equal(t, ref)
+                ):
+                    engram_identical = False
+                    break
+
+    if method == "ties":
+        sign_sums = {
+            k: torch.zeros_like(base_sd[k], dtype=torch.float32) for k in backbone_keys
+        }
+        # Pass 1: linear accumulation for non-backbone keys; weighted trimmed task
+        # vector sign sums for backbone matrices.
+        for idx in range(n):
+            if idx == 0:
+                sd, path = base_sd, paths[0]
+            else:
+                sd, meta = _load_checkpoint_payload(paths[idx])
+                metas.append(meta)
+                path = paths[idx]
+            _process_common(idx, sd, path)
+            for k in float_keys:
+                w = float(key_weights[k][idx])
+                if w == 0.0:
+                    continue
+                if k in backbone_keys:
+                    if idx == 0:
+                        continue
+                    delta = sd[k].to(dtype=torch.float32) - base_sd[k].to(dtype=torch.float32)
+                    trimmed = _trim_task_vector(delta, float(ties_density))
+                    sign_sums[k].add_(trimmed, alpha=w)
+                else:
+                    acc[k].add_(sd[k].to(dtype=torch.float32), alpha=w)
+            if idx > 0:
+                del sd
+        validate_configs_compatible(metas, paths)
+        elected = {k: torch.sign(v) for k, v in sign_sums.items()}
+        del sign_sums
+        # Pass 2: reload each checkpoint and accumulate weighted trimmed task
+        # vectors that agree with the elected sign.
+        for idx in range(1, n):
+            sd, _meta = _load_checkpoint_payload(paths[idx])
+            for k in backbone_keys:
+                w = float(key_weights[k][idx])
+                if w == 0.0:
+                    continue
+                delta = sd[k].to(dtype=torch.float32) - base_sd[k].to(dtype=torch.float32)
+                trimmed = _trim_task_vector(delta, float(ties_density))
+                sign_k = elected[k]
+                agree = (torch.sign(trimmed) == sign_k) & (sign_k != 0) & (trimmed != 0)
+                acc[k].add_(torch.where(agree, trimmed, torch.zeros_like(trimmed)), alpha=w)
+            del sd
+    else:
+        if method == "dare" and dare_p > 0.0:
+            for k in backbone_keys:
+                acc[k].copy_(base_sd[k].to(dtype=torch.float32))
+        for idx in range(n):
+            if idx == 0:
+                sd, path = base_sd, paths[0]
+            else:
+                sd, meta = _load_checkpoint_payload(paths[idx])
+                metas.append(meta)
+                path = paths[idx]
+            _process_common(idx, sd, path)
+            for k in float_keys:
+                w = float(key_weights[k][idx])
+                if w == 0.0:
+                    continue
+                if method == "linear" or dare_p <= 0.0 or k not in backbone_keys:
+                    acc[k].add_(sd[k].to(dtype=torch.float32), alpha=w)
+                else:
+                    if idx == 0:
+                        continue
+                    delta = sd[k].to(dtype=torch.float32) - base_sd[k].to(dtype=torch.float32)
+                    masked = _dare_masked_delta(
+                        k, delta, float(dare_p), int(dare_seed), idx
+                    )
+                    acc[k].add_(masked, alpha=w)
+            if idx > 0:
+                del sd
+        validate_configs_compatible(metas, paths)
+
+    merged_sd: dict[str, Any] = {}
+    for k, ref in base_sd.items():
+        if not isinstance(ref, torch.Tensor):
+            merged_sd[k] = ref
+        elif ref.is_floating_point():
+            if method == "ties" and k in backbone_keys:
+                val_f = base_sd[k].to(dtype=torch.float32) + acc[k]
+            else:
+                val_f = acc[k]
+            merged_sd[k] = val_f.to(dtype=dtypes[k])
+        else:
+            val = nonfloat_info[k]["value"]
+            merged_sd[k] = val if val is not None else ref.clone()
+
+    engram_base = {k: base_sd[k] for k in probe_keys}
+    return {
+        "merged_sd": merged_sd,
+        "metas": metas,
+        "engram_base": engram_base,
+        "engram_identical": engram_identical,
+        "probe_keys": probe_keys,
+    }
+
+
+def _load_engram_sources(
+    paths: Sequence[Path], probe_keys: Sequence[str]
+) -> list[dict[str, torch.Tensor]]:
+    """Reload only floating Engram tensors for the retention probe (non-identical case)."""
+    torch = _get_torch()
+    out: list[dict[str, torch.Tensor]] = []
+    for p in paths:
+        sd, _meta = _load_checkpoint_payload(p)
+        src = {}
+        for k in probe_keys:
+            t = sd.get(k)
+            if isinstance(t, torch.Tensor) and t.is_floating_point():
+                src[k] = t.detach()
+        out.append(src)
+        del sd
+    return out
+
+
 def merge_checkpoints(
     ckpt_paths: Sequence[str | Path],
     out_path: str | Path,
@@ -496,6 +1104,12 @@ def merge_checkpoints(
     engram_ple_alpha: Optional[float] = None,
     keep_engram_from: Optional[str | int] = None,
     retention_chunk_rows: int = 4096,
+    component_alpha_map: Optional[Any] = None,
+    adaptive_component_alpha: bool = False,
+    merge_method: str = "linear",
+    dare_p: float = 0.1,
+    ties_density: float = 0.2,
+    dare_seed: int = 0,
 ) -> dict[str, Any]:
     """Load N checkpoints, merge their `model_state_dict`, and atomically save to `out_path`.
 
@@ -521,9 +1135,12 @@ def merge_checkpoints(
     state) are dropped immediately after each load, and the retention probe
     processes rows in chunks of `retention_chunk_rows`, so peak CPU RAM stays
     bounded by the model weights themselves rather than full training payloads.
+    For N-checkpoint soups with K>=4 the merge streams one checkpoint at a time
+    into fp32 accumulators instead of holding all N state dicts in RAM.
     Non-finite (NaN/Inf) weights in any source or in the merged result raise
     `RetentionGateError` immediately.
     """
+    torch = _get_torch()
     paths = [Path(p) for p in ckpt_paths]
     if not paths:
         raise ValueError("ckpt_paths must be non-empty")
@@ -544,6 +1161,22 @@ def merge_checkpoints(
         raise ValueError(
             f"min_engram_retention must be finite and in [0, 1], got {min_engram_retention}"
         )
+    method = str(merge_method).lower()
+    if method not in _MERGE_METHODS:
+        raise ValueError(f"merge_method must be one of {_MERGE_METHODS}, got {merge_method!r}")
+    if method == "slerp" and len(paths) != 2:
+        raise ValueError(f"merge_method='slerp' requires exactly 2 checkpoints, got {len(paths)}")
+    if not math.isfinite(float(dare_p)) or float(dare_p) < 0.0:
+        raise ValueError(f"dare_p must be finite and >= 0, got {dare_p}")
+    if float(dare_p) > 0.5:
+        warnings.warn(
+            f"dare_p={dare_p} > 0.5 has high variance p/(1-p); clamping to 0.5.",
+            RuntimeWarning,
+            stacklevel=2,
+        )
+    effective_dare_p = min(float(dare_p), 0.5)
+    if not math.isfinite(float(ties_density)) or not (0.0 < float(ties_density) <= 1.0):
+        raise ValueError(f"ties_density must be finite and in (0, 1], got {ties_density}")
     if engram_alpha is not None and keep_engram_from is not None:
         raise ValueError("engram_alpha and keep_engram_from are mutually exclusive")
     if engram_ple_alpha is not None and keep_engram_from is not None:
@@ -575,43 +1208,162 @@ def merge_checkpoints(
             raise ValueError(f"engram_ple_alpha must be finite and in [0, 1], got {pa}")
         ple_w = [1.0 - pa, pa]
 
-    def key_weight_fn(key: str) -> Optional[Sequence[float]]:
-        if not is_engram_key(key):
+    component_rules = parse_component_alpha_map(component_alpha_map) if component_alpha_map else []
+    if (component_rules or adaptive_component_alpha) and mode != "wise_ft":
+        raise ValueError(
+            "component_alpha_map / adaptive_component_alpha require WiSE-FT mode "
+            "(exactly 2 checkpoints + alpha)"
+        )
+
+    adaptive_cache: dict[str, Any] = {"median": None, "alphas": {}}
+
+    def _adaptive_median() -> float:
+        if adaptive_cache["median"] is not None:
+            return float(adaptive_cache["median"])
+        if not adaptive_component_alpha:
+            adaptive_cache["median"] = 0.0
+            return 0.0
+        if not state_dicts:
+            raise ValueError("adaptive_component_alpha requires loaded checkpoints")
+        base_sd, ft_sd = state_dicts[0], state_dicts[1]
+        drifts: list[float] = []
+        for k, ref in base_sd.items():
+            if not isinstance(ref, torch.Tensor) or not ref.is_floating_point():
+                continue
+            other = ft_sd.get(k)
+            if not isinstance(other, torch.Tensor) or other.shape != ref.shape:
+                continue
+            b = ref.detach().to(dtype=torch.float32)
+            d = other.detach().to(dtype=torch.float32) - b
+            bn = float(b.norm().item())
+            dn = float(d.norm().item())
+            if not (math.isfinite(bn) and math.isfinite(dn)):
+                continue
+            s = (dn / bn) if bn > 1e-12 else dn
+            if math.isfinite(s) and s > 0.0:
+                drifts.append(s)
+        if not drifts:
+            adaptive_cache["median"] = 0.0
+            return 0.0
+        drifts.sort()
+        med = drifts[len(drifts) // 2]
+        adaptive_cache["median"] = float(med)
+        return float(med)
+
+    def _adaptive_weights(key: str) -> Optional[Sequence[float]]:
+        if not adaptive_component_alpha:
             return None
-        # PLE gate params get their own alpha when set (decoupled from tables);
-        # otherwise they follow engram_w like every other Engram key.
-        if ple_w is not None and is_engram_ple_gate_key(key):
-            return ple_w
-        if engram_w is not None:
-            return engram_w
+        cache = adaptive_cache["alphas"]
+        if key in cache:
+            return cache[key]
+        if not state_dicts or len(state_dicts) != 2:
+            return None
+        base_t = state_dicts[0].get(key)
+        ft_t = state_dicts[1].get(key)
+        if (
+            not isinstance(base_t, torch.Tensor)
+            or not isinstance(ft_t, torch.Tensor)
+            or not base_t.is_floating_point()
+            or base_t.shape != ft_t.shape
+        ):
+            return None
+        b = base_t.detach().to(dtype=torch.float32)
+        d = ft_t.detach().to(dtype=torch.float32) - b
+        bn = float(b.norm().item())
+        dn = float(d.norm().item())
+        s = (dn / bn) if bn > 1e-12 else dn
+        if not math.isfinite(s):
+            alpha_c = 0.0
+        elif s <= 1e-12:
+            alpha_c = float(alpha)
+        else:
+            med = _adaptive_median()
+            if med <= 0.0 or not math.isfinite(med):
+                alpha_c = float(alpha)
+            else:
+                alpha_c = max(0.0, min(1.0, float(alpha) * med / s))
+        w = [1.0 - alpha_c, alpha_c]
+        cache[key] = w
+        return w
+
+    def key_weight_fn(key: str) -> Optional[Sequence[float]]:
+        if is_engram_key(key):
+            if keep_idx is not None:
+                return engram_w
+            # PLE gate params get their own alpha when set (decoupled from tables);
+            # otherwise they follow engram_w like every other Engram key.
+            if ple_w is not None and is_engram_ple_gate_key(key):
+                return ple_w
+            if engram_w is not None:
+                return engram_w
+        for _pat_str, pat, a_val in component_rules:
+            if pat.search(key):
+                return [1.0 - a_val, a_val]
+        aw = _adaptive_weights(key)
+        if aw is not None:
+            return aw
         return None
 
     # Load one checkpoint at a time and drop heavy non-model payload keys
     # (optimizer/scaler/data/rng state) immediately so peak RAM stays bounded
     # by the model weights instead of full training payloads.
-    _HEAVY_KEYS = ("optimizer_state_dict", "scaler_state_dict", "data_state", "rng_state")
     metas: list[dict[str, Any]] = []
     state_dicts: list[dict[str, torch.Tensor]] = []
-    for p in paths:
-        pl = torch.load(p, map_location="cpu", weights_only=False)
-        if "model_state_dict" not in pl:
-            raise KeyError(f"Checkpoint {p} missing 'model_state_dict'")
-        state_dicts.append(pl["model_state_dict"])
-        metas.append({k: v for k, v in pl.items() if k not in _HEAVY_KEYS and k != "model_state_dict"})
-        del pl
-
-    validate_configs_compatible(metas, paths)
-
-    # Non-finite weights must fail immediately, never merge silently.
-    for p, sd in zip(paths, state_dicts):
-        bad = _find_nonfinite_keys(sd)
-        if bad:
-            raise RetentionGateError(
-                f"non-finite (NaN/Inf) values in {p} tensors {bad[:5]}; refusing to merge "
-                f"corrupted weights"
-            )
-
-    merged_sd = merge_state_dicts(state_dicts, norm_w, key_weight_fn=key_weight_fn)
+    engram_probe_sources: list[dict[str, torch.Tensor]] = []
+    probe_keys: list[str] = []
+    use_streaming = mode == "soup" and len(paths) >= 4
+    if use_streaming:
+        stream_res = _stream_soup_state_dicts(
+            paths,
+            norm_w,
+            key_weight_fn,
+            merge_method=method,
+            dare_p=effective_dare_p,
+            ties_density=float(ties_density),
+            dare_seed=int(dare_seed),
+        )
+        merged_sd = stream_res["merged_sd"]
+        metas = stream_res["metas"]
+        probe_keys = stream_res["probe_keys"]
+        if probe_keys:
+            if stream_res["engram_identical"]:
+                # All source Engram tensors are identical: repeat the base dict
+                # so the probe's identity fast-path runs in O(1) without copies.
+                engram_probe_sources = [stream_res["engram_base"]] * len(paths)
+            else:
+                engram_probe_sources = _load_engram_sources(paths, probe_keys)
+        else:
+            engram_probe_sources = [{} for _ in paths]
+    else:
+        for p in paths:
+            sd, meta = _load_checkpoint_payload(p)
+            state_dicts.append(sd)
+            metas.append(meta)
+            del sd
+        validate_configs_compatible(metas, paths)
+        # Non-finite weights must fail immediately, never merge silently.
+        for p, sd in zip(paths, state_dicts):
+            bad = _find_nonfinite_keys(sd)
+            if bad:
+                raise RetentionGateError(
+                    f"non-finite (NaN/Inf) values in {p} tensors {bad[:5]}; refusing to merge "
+                    f"corrupted weights"
+                )
+        merged_sd = merge_state_dicts(
+            state_dicts,
+            norm_w,
+            key_weight_fn=key_weight_fn,
+            merge_method=method,
+            dare_p=effective_dare_p,
+            ties_density=float(ties_density),
+            dare_seed=int(dare_seed),
+        )
+        engram_probe_sources = state_dicts
+        probe_keys = [
+            k
+            for k, v in state_dicts[0].items()
+            if is_engram_key(k) and isinstance(v, torch.Tensor) and v.is_floating_point()
+        ]
 
     bad_merged = _find_nonfinite_keys(merged_sd)
     if bad_merged:
@@ -629,12 +1381,21 @@ def merge_checkpoints(
     # WiSE-FT still checks against discarding ft-exclusive facts unless
     # --min-engram-retention 0 is passed explicitly.
     retention_probe: Optional[dict[str, Any]] = None
-    if min_engram_retention > 0.0 or any(
-        is_engram_key(k) and isinstance(v, torch.Tensor) and v.is_floating_point()
-        for k, v in state_dicts[0].items()
-    ):
+    if min_engram_retention > 0.0 or bool(probe_keys):
+        rep_key = next(
+            (k for k in probe_keys if not is_engram_ple_gate_key(k)),
+            probe_keys[0] if probe_keys else "",
+        )
+        kw_rep = key_weight_fn(rep_key) if rep_key else None
+        probe_weights = (
+            normalize_weights(kw_rep, len(paths)) if kw_rep is not None else norm_w
+        )
         retention_probe = engram_exclusive_retention(
-            state_dicts, merged_sd, norm_w, chunk_rows=retention_chunk_rows
+            engram_probe_sources,
+            merged_sd,
+            probe_weights,
+            key_weight_fn=key_weight_fn,
+            chunk_rows=retention_chunk_rows,
         )
         exempt_keep = keep_idx is not None and not (mode == "wise_ft" and keep_idx == 0)
         if exempt_keep:
@@ -712,6 +1473,20 @@ def merge_checkpoints(
         "keep_engram_from": (keep_idx if keep_engram_from is not None else None),
         "min_engram_retention": float(min_engram_retention),
         "engram_retention": retention_probe,
+        "merge_method": method,
+        "dare_p": effective_dare_p if method == "dare" else None,
+        "dare_seed": int(dare_seed) if method == "dare" else None,
+        "ties_density": float(ties_density) if method == "ties" else None,
+        "component_alpha_map": (
+            [{"pattern": p, "alpha": a} for p, _c, a in component_rules]
+            if component_rules
+            else None
+        ),
+        "adaptive_component_alpha": bool(adaptive_component_alpha),
+        "adaptive_median_drift": (
+            adaptive_cache["median"] if adaptive_component_alpha else None
+        ),
+        "streamed_soup": bool(use_streaming),
         "source_steps": [pl.get("step") for pl in metas],
         "source_tokens_seen": [pl.get("tokens_seen") for pl in metas],
         "max_trained_loops": (
@@ -768,6 +1543,22 @@ def extract_eval_metric(summary: dict[str, Any]) -> tuple[Optional[str], Optiona
         if vals:
             return "reasoning_mean_acc", sum(vals) / len(vals)
     return None, None
+
+
+def extract_eval_metric_from_json(
+    json_path: Any,
+) -> tuple[Optional[str], Optional[float]]:
+    """Torch-free metric extraction from an eval summary JSON file (P2-21).
+
+    This helper does not import torch, so shell runners can read one scalar from
+    eval_mc.py / eval_reasoning.py output JSONs without loading torch on shared
+    CPU RAM. Accepts a path or an already-loaded dict.
+    """
+    if isinstance(json_path, dict):
+        return extract_eval_metric(json_path)
+    with open(json_path, "r", encoding="utf-8") as f:
+        summary = json.load(f)
+    return extract_eval_metric(summary)
 
 
 def extract_loop_accs(summary: dict[str, Any]) -> dict[int, float]:
@@ -838,6 +1629,8 @@ def eval_gate_decision(
     tol: float = 0.0,
     loop_tol: Optional[float] = None,
     loop_pair: Optional[tuple[int, int]] = None,
+    reasoning_candidate: Optional[dict[str, Any]] = None,
+    reasoning_baseline: Optional[dict[str, Any]] = None,
 ) -> dict[str, Any]:
     """Decide whether a merged candidate eval matches the unmerged baseline.
 
@@ -855,6 +1648,33 @@ def eval_gate_decision(
     not drop below its own r_lo acc, each within `loop_tol` (default: `tol`).
     Single-loop baselines skip the check entirely (legacy behavior).
     """
+    if reasoning_candidate is not None or reasoning_baseline is not None:
+        if reasoning_candidate is None or reasoning_baseline is None:
+            return {
+                "promote": False,
+                "reason": "reasoning_eval_missing",
+                "tol": float(tol),
+            }
+        primary = eval_gate_decision(
+            candidate, baseline, tol=tol, loop_tol=loop_tol, loop_pair=loop_pair
+        )
+        reasoning = eval_gate_decision(
+            reasoning_candidate,
+            reasoning_baseline,
+            tol=tol,
+            loop_tol=loop_tol,
+            loop_pair=None,
+        )
+        combined = dict(primary)
+        combined["evals"] = {"mc": primary, "reasoning": reasoning}
+        combined["promote"] = bool(primary["promote"] and reasoning["promote"])
+        if combined["promote"]:
+            combined["reason"] = "ok"
+        elif not primary["promote"]:
+            combined["reason"] = primary.get("reason", "rejected")
+        else:
+            combined["reason"] = f"reasoning:{reasoning.get('reason', 'rejected')}"
+        return combined
     cand_name, cand_val = extract_eval_metric(candidate)
     base_name, base_val = extract_eval_metric(baseline)
     decision: dict[str, Any] = {
@@ -943,19 +1763,28 @@ def eval_gate_decision(
                 "candidate_r_hi_minus_baseline_r_hi": round(
                     cand_loops[hi_r] - base_loops[hi_r], 6
                 ),
+                "candidate_r_lo_minus_baseline_r_lo": round(
+                    cand_loops[lo_r] - base_loops[lo_r], 6
+                ),
             }
         )
         mono_ok = bool(cand_loops[hi_r] >= cand_loops[lo_r] - eff_loop_tol)
-        nonreg_ok = bool(cand_loops[hi_r] >= base_loops[hi_r] - eff_loop_tol)
+        hi_nonreg_ok = bool(cand_loops[hi_r] >= base_loops[hi_r] - eff_loop_tol)
+        lo_nonreg_ok = bool(cand_loops[lo_r] >= base_loops[lo_r] - eff_loop_tol)
         loop_check["monotonic_ok"] = mono_ok
-        loop_check["non_regression_ok"] = nonreg_ok
-        loop_check["ok"] = mono_ok and nonreg_ok
+        loop_check["hi_non_regression_ok"] = hi_nonreg_ok
+        loop_check["r_lo_non_regression_ok"] = lo_nonreg_ok
+        loop_check["non_regression_ok"] = hi_nonreg_ok and lo_nonreg_ok
+        loop_check["ok"] = mono_ok and hi_nonreg_ok and lo_nonreg_ok
         decision["loop_check"] = loop_check
         if promote and not loop_check["ok"]:
             decision["promote"] = False
-            decision["reason"] = (
-                "loop_monotonicity" if not mono_ok else "loop_r8_below_baseline"
-            )
+            if not mono_ok:
+                decision["reason"] = "loop_monotonicity"
+            elif not hi_nonreg_ok:
+                decision["reason"] = "loop_r8_below_baseline"
+            else:
+                decision["reason"] = f"loop_r{lo_r}_below_baseline"
     return decision
 
 
@@ -1031,6 +1860,45 @@ def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
         help="Row chunk size for the fp32 retention probe (bounds peak CPU RAM; "
         "default 4096).",
     )
+    p.add_argument(
+        "--component-alpha-map",
+        type=str,
+        default="",
+        help="WiSE-FT only: component-wise alpha overrides matching state-dict keys. "
+        "Accepts a JSON object {'regex': alpha, ...} or comma-separated regex=alpha entries.",
+    )
+    p.add_argument(
+        "--adaptive-component-alpha",
+        action="store_true",
+        help="WiSE-FT only: scale each component's alpha by median(s)/s_c where "
+        "s_c = ||theta_ft,c - theta_base,c|| / ||theta_base,c|| (clipped to [0, 1]).",
+    )
+    p.add_argument(
+        "--merge-method",
+        type=str,
+        default="linear",
+        choices=list(_MERGE_METHODS),
+        help="Merge method for 2D backbone matrices (norms/engram/embeddings/loop "
+        "controls always use component linear rules). default: linear",
+    )
+    p.add_argument(
+        "--dare-p",
+        type=float,
+        default=0.1,
+        help="DARE drop probability (clamped to <= 0.5; default 0.1).",
+    )
+    p.add_argument(
+        "--ties-density",
+        type=float,
+        default=0.2,
+        help="TIES top-k density fraction per task vector in (0, 1] (default 0.2).",
+    )
+    p.add_argument(
+        "--dare-seed",
+        type=int,
+        default=0,
+        help="Deterministic seed for DARE drop masks (default 0).",
+    )
     # Eval gate mode
     p.add_argument(
         "--eval-gate",
@@ -1068,6 +1936,23 @@ def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
             "results, a missing/non-finite candidate loop result REJECTS."
         ),
     )
+    p.add_argument(
+        "--reasoning-candidate-eval-json",
+        "--candidate-reasoning-eval-json",
+        dest="reasoning_candidate_eval_json",
+        type=str,
+        default="",
+        help="Optional second (reasoning) candidate eval JSON for dual-eval gating; "
+        "requires --reasoning-baseline-eval-json.",
+    )
+    p.add_argument(
+        "--reasoning-baseline-eval-json",
+        "--baseline-reasoning-eval-json",
+        dest="reasoning_baseline_eval_json",
+        type=str,
+        default="",
+        help="Optional second (reasoning) baseline eval JSON for dual-eval gating.",
+    )
     return p.parse_args(argv)
 
 
@@ -1101,12 +1986,38 @@ def main(argv: Optional[list[str]] = None) -> int:
                     file=sys.stderr,
                 )
                 return 2
-        with open(args.candidate_eval_json, "r", encoding="utf-8") as f:
-            cand = json.load(f)
-        with open(args.baseline_eval_json, "r", encoding="utf-8") as f:
-            base = json.load(f)
+        have_reas_cand = bool(getattr(args, "reasoning_candidate_eval_json", "").strip())
+        have_reas_base = bool(getattr(args, "reasoning_baseline_eval_json", "").strip())
+        if have_reas_cand != have_reas_base:
+            print(
+                "error: --reasoning-candidate-eval-json and "
+                "--reasoning-baseline-eval-json must be provided together",
+                file=sys.stderr,
+            )
+            return 2
+        try:
+            with open(args.candidate_eval_json, "r", encoding="utf-8") as f:
+                cand = json.load(f)
+            with open(args.baseline_eval_json, "r", encoding="utf-8") as f:
+                base = json.load(f)
+            reas_cand = None
+            reas_base = None
+            if have_reas_cand:
+                with open(args.reasoning_candidate_eval_json, "r", encoding="utf-8") as f:
+                    reas_cand = json.load(f)
+                with open(args.reasoning_baseline_eval_json, "r", encoding="utf-8") as f:
+                    reas_base = json.load(f)
+        except (OSError, json.JSONDecodeError) as exc:
+            print(f"error: failed to read eval JSON: {exc}", file=sys.stderr)
+            return 1
         decision = eval_gate_decision(
-            cand, base, tol=args.eval_tol, loop_tol=args.eval_loop_tol, loop_pair=loop_pair
+            cand,
+            base,
+            tol=args.eval_tol,
+            loop_tol=args.eval_loop_tol,
+            loop_pair=loop_pair,
+            reasoning_candidate=reas_cand,
+            reasoning_baseline=reas_base,
         )
         print(json.dumps(decision, indent=2), flush=True)
         loop_tag = ""
@@ -1130,11 +2041,22 @@ def main(argv: Optional[list[str]] = None) -> int:
                     f" loop[r{r_lo}->{r_hi}]: INCOMPLETE missing={lc.get('missing')} "
                     f"nonfinite={lc.get('nonfinite')} ok={lc.get('ok')}"
                 )
+        if "evals" in decision:
+            reas_dec = decision["evals"]["reasoning"]
+            reas_tag = (
+                f" reasoning: {'PROMOTE' if reas_dec.get('promote') else 'REJECT'}"
+                f" {reas_dec.get('reason')} "
+                f"(candidate={reas_dec.get('candidate_value')} "
+                f"baseline={reas_dec.get('baseline_value')})"
+            )
+        else:
+            reas_tag = ""
         print(
             f"[eval-gate] {'PROMOTE' if decision['promote'] else 'REJECT'}: "
             f"{decision['reason']} "
-            f"(candidate={decision['candidate_value']} baseline={decision['baseline_value']} "
-            f"tol={decision['tol']}){loop_tag}",
+            f"(candidate={decision.get('candidate_value')} "
+            f"baseline={decision.get('baseline_value')} "
+            f"tol={decision['tol']}){loop_tag}{reas_tag}",
             flush=True,
         )
         return 0 if decision["promote"] else 4
@@ -1156,6 +2078,12 @@ def main(argv: Optional[list[str]] = None) -> int:
                 engram_alpha=args.engram_alpha,
                 engram_ple_alpha=args.engram_ple_alpha,
                 keep_engram_from=args.keep_engram_from,
+                component_alpha_map=(args.component_alpha_map or None),
+                adaptive_component_alpha=bool(args.adaptive_component_alpha),
+                merge_method=args.merge_method,
+                dare_p=args.dare_p,
+                ties_density=args.ties_density,
+                dare_seed=args.dare_seed,
             )
         elif args.ckpts:
             res = merge_checkpoints(
@@ -1168,12 +2096,28 @@ def main(argv: Optional[list[str]] = None) -> int:
                 engram_alpha=args.engram_alpha,
                 engram_ple_alpha=args.engram_ple_alpha,
                 keep_engram_from=args.keep_engram_from,
+                component_alpha_map=(args.component_alpha_map or None),
+                adaptive_component_alpha=bool(args.adaptive_component_alpha),
+                merge_method=args.merge_method,
+                dare_p=args.dare_p,
+                ties_density=args.ties_density,
+                dare_seed=args.dare_seed,
             )
         else:
             raise ValueError("Provide either (--base-ckpt and --ft-ckpt) or --ckpts")
     except RetentionGateError as exc:
         print(f"[merge][REJECT] {exc}", file=sys.stderr, flush=True)
         return 3
+    except (ValueError, KeyError, TypeError) as exc:
+        print(f"[merge][CONFIG-ERROR] {exc}", file=sys.stderr, flush=True)
+        return 2
+    except Exception as exc:  # IO / runtime / corrupted checkpoint
+        print(
+            f"[merge][ERROR] {type(exc).__name__}: {exc}",
+            file=sys.stderr,
+            flush=True,
+        )
+        return 1
 
     meta = res["merge_meta"]
     retention = meta.get("engram_retention")
