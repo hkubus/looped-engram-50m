@@ -1020,6 +1020,7 @@ def test_run_rft_multi_turn_writes_post_truncation_history(tmp_path: Path):
         "--num-samples", "2",
         "--max-per-prompt", "1",
         "--replay-3a-frac", "0.0",
+        "--min-cot-tokens", "0",
         "--multi-turn",
         "--seed", "42",
     ])
@@ -1069,6 +1070,7 @@ def test_run_rft_multi_turn_flags_surviving_history_assistant_turns(tmp_path: Pa
         "--num-samples", "1",
         "--max-per-prompt", "1",
         "--replay-3a-frac", "0.0",
+        "--min-cot-tokens", "0",
         "--multi-turn",
         "--seed", "42",
     ])
@@ -1482,6 +1484,7 @@ def test_rft_single_turn_truncation_writeback(tmp_path: Path):
         "--num-samples", "1",
         "--max-per-prompt", "1",
         "--replay-3a-frac", "0.0",
+        "--min-cot-tokens", "0",
         "--seed", "42",
     ])
     gen = _StubChatGeneratorWithBudget(tok, max_prompt_len=16, script=script)
@@ -1524,6 +1527,7 @@ def test_rft_multi_turn_flag_reflects_written_history(tmp_path: Path):
         "--num-samples", "1",
         "--max-per-prompt", "1",
         "--replay-3a-frac", "0.0",
+        "--min-cot-tokens", "0",
         "--multi-turn",
         "--seed", "42",
     ])
@@ -1556,6 +1560,7 @@ def test_rft_overflow_unrepresentable_drops_records(tmp_path: Path):
         "--num-samples", "1",
         "--max-per-prompt", "1",
         "--replay-3a-frac", "0.0",
+        "--min-cot-tokens", "0",
         "--allow-empty",
         "--seed", "42",
     ])

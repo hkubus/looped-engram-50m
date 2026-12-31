@@ -19,6 +19,7 @@ import json
 import os
 import random
 import re
+import sys
 import time
 import warnings
 from collections import Counter
@@ -68,8 +69,6 @@ SFT_PRESETS: dict[str, dict[str, Any]] = {
         "max_chat_tokens": 1024,
         "max_chat_assistant_tokens": 512,
         "max_total_tokens": 2048,
-        "target_tokens_min": 18_000_000,
-        "target_tokens_max": 35_000_000,
     },
     "math-100m": {
         "total_examples": 400_000,
@@ -86,8 +85,6 @@ SFT_PRESETS: dict[str, dict[str, Any]] = {
         "max_chat_tokens": 1024,
         "max_chat_assistant_tokens": 512,
         "max_total_tokens": 2048,
-        "target_tokens_min": 80_000_000,
-        "target_tokens_max": 100_000_000,
     },
     "chat-40m": {
         "total_examples": 210_000,
@@ -104,8 +101,6 @@ SFT_PRESETS: dict[str, dict[str, Any]] = {
         "max_chat_tokens": 768,
         "max_chat_assistant_tokens": 256,
         "max_total_tokens": 1024,
-        "target_tokens_min": 35_000_000,
-        "target_tokens_max": 45_000_000,
     },
 }
 
@@ -135,7 +130,7 @@ _CHAT_SLOP_OPENER_RE = re.compile(
     re.IGNORECASE,
 )
 _CHAT_SLOP_BODY_RE = re.compile(
-    r"\b(?:in conclusion,|to summarize in conclusion|in summary,\s+the concept of)\b",
+    r"\b(?:in conclusion,|to summarize in conclusion|in summary,\s+the concept of)",
     re.IGNORECASE,
 )
 _VERBOSE_SYSTEM_RE = re.compile(
@@ -411,8 +406,10 @@ def format_orca_math_row(
     if ans is None:
         return None
 
-    # Strip any trailing `#### ...` line from the reasoning body if present.
-    steps = re.sub(r"\n?####\s*[^\n]+$", "", raw_a).strip()
+    # P2-16: strip any `#### ...` answer marker (line or inline) anywhere in the
+    # reasoning body so the gold marker never leaks into the think trace.
+    steps = re.sub(r"####\s*[^\n]*", "", raw_a)
+    steps = re.sub(r"\n{2,}", "\n", steps).strip()
     steps = strip_gsm8k_calc_tags(steps)
     if not steps:
         return None
@@ -459,11 +456,18 @@ def format_svamp_row(
     if contamination_filter is not None and contamination_filter.is_contaminated(q):
         return None
 
+    # P2-16: never inject the gold answer into the think trace. Keep the setup
+    # equation on the LHS only and reserve the value for the final `#### N` line.
+    lhs = eq.split("=", 1)[0].strip() if "=" in eq else eq.strip()
+    if not lhs:
+        return None
     steps = (
-        f"Identify the quantities in the problem and set up the equation.\n"
-        f"Equation: {eq} = {ans}.\n"
-        f"So the final answer is {ans}."
+        "Identify the known quantities in the problem and choose the arithmetic "
+        "operation that connects them to the unknown quantity.\n"
+        f"Set up the equation: {lhs} = ?"
     )
+    if ans in steps:
+        return None
     think_toks = count_tokens(tokenizer, steps)
     if think_toks < min_think_tokens or think_toks > max_think_tokens:
         return None
@@ -871,6 +875,14 @@ def format_smoltalk_row(
     return rec, 0, total_toks
 
 
+def _record_dedup_key(rec: dict[str, Any]) -> str:
+    """Stable content hash for duplicate row detection (P2-16)."""
+    import hashlib
+
+    payload = json.dumps(rec.get("messages", []), sort_keys=True, ensure_ascii=False)
+    return hashlib.sha256(payload.encode("utf-8")).hexdigest()
+
+
 def _percentile(sorted_vals: list[int], pct: float) -> float:
     if not sorted_vals:
         return 0.0
@@ -1257,7 +1269,7 @@ def _iter_mc_replay(
     pool: list[tuple[Any, ...]] = []
     for idx, (repo, cfg_name, split, tag, approx_n) in enumerate(MC_REPLAY_SOURCES):
         primary_quota = min(approx_n, max(1, int(round(limit * (approx_n / float(total_cap))))))
-        it = _iter_single_mc_source(
+        raw_it = _iter_single_mc_source(
             repo,
             cfg_name,
             split,
@@ -1268,7 +1280,20 @@ def _iter_mc_replay(
             contamination_filter=contamination_filter,
             chatml=chatml,
         )
-        pool.append((tag, it, primary_quota))
+
+        def _safe_source(inner_it=raw_it, src_tag=tag):
+            # P1-28/P2-16: a dead mirror/source must not kill the whole build;
+            # skip it with a warning so healthy sources backfill the quota.
+            try:
+                yield from inner_it
+            except Exception as exc:
+                print(
+                    f"[prepare_sft][warn] MC replay source {src_tag} failed and was "
+                    f"skipped: {type(exc).__name__}: {exc}",
+                    flush=True,
+                )
+
+        pool.append((tag, _safe_source(), primary_quota))
     yield from _round_robin_pool(pool, limit)
 
 
@@ -1322,6 +1347,7 @@ def _iter_smoltalk_subset(
         return
     emitted = 0
     passes = max(1, int(repeat_passes))
+    seen_keys: set[str] = set()
     for p_idx in range(passes):
         ds = load_dataset("HuggingFaceTB/smoltalk", config_name, split="train", streaming=True)
         ds = ds.shuffle(seed=seed + p_idx * 997, buffer_size=2000)
@@ -1338,10 +1364,17 @@ def _iter_smoltalk_subset(
             if item is None:
                 continue
             rec, think_toks, tot_toks = item
+            # P2-16: repeat_passes must not emit duplicate conversations.
+            key = _record_dedup_key(rec)
+            if key in seen_keys:
+                if counters is not None:
+                    counters["duplicate_dropped"] = counters.get("duplicate_dropped", 0) + 1
+                continue
             if contamination_filter is not None and _is_record_contaminated(rec, contamination_filter):
                 if counters is not None:
                     counters["contamination_hits"] = counters.get("contamination_hits", 0) + 1
                 continue
+            seen_keys.add(key)
             yield rec, think_toks, tot_toks
             emitted += 1
             if emitted >= limit:
@@ -1367,6 +1400,7 @@ def _iter_no_robots(
         return
     emitted = 0
     passes = max(1, int(repeat_passes))
+    seen_keys: set[str] = set()
     for p_idx in range(passes):
         ds = load_dataset("HuggingFaceH4/no_robots", split="train", streaming=True)
         ds = ds.shuffle(seed=seed + p_idx * 997, buffer_size=2000)
@@ -1383,10 +1417,16 @@ def _iter_no_robots(
             if item is None:
                 continue
             rec, think_toks, tot_toks = item
+            key = _record_dedup_key(rec)
+            if key in seen_keys:
+                if counters is not None:
+                    counters["duplicate_dropped"] = counters.get("duplicate_dropped", 0) + 1
+                continue
             if contamination_filter is not None and _is_record_contaminated(rec, contamination_filter):
                 if counters is not None:
                     counters["contamination_hits"] = counters.get("contamination_hits", 0) + 1
                 continue
+            seen_keys.add(key)
             yield rec, think_toks, tot_toks
             emitted += 1
             if emitted >= limit:
@@ -1454,6 +1494,77 @@ def _round_robin_pool(
         b_idx = pos + 1
 
 
+MC_EVAL_DECONTAM_TASKS: tuple[str, ...] = (
+    "hellaswag",
+    "piqa",
+    "arc_easy",
+    "arc_challenge",
+    "winogrande",
+    "sciq",
+)
+
+
+def _add_mc_eval_decontam(
+    cf: ContaminationFilter,
+    tasks: Optional[list[str]] = None,
+    *,
+    limit_per_task: int = 0,
+    verbose: bool = True,
+) -> int:
+    """Index exact eval_mc prompt wrapper strings into an existing filter (P1-28).
+
+    Fail-closed: any requested MC eval task that fails to index raises instead of
+    silently leaving the MC replay trough unconscious of eval overlap.
+    """
+    task_list = list(MC_EVAL_DECONTAM_TASKS if tasks is None else tasks)
+    if not task_list:
+        raise ValueError(
+            "MC eval decontamination requires at least one MC eval task; refusing "
+            "to silently skip MC decontamination"
+        )
+    scripts_dir = str(Path(__file__).resolve().parent / "scripts")
+    if scripts_dir not in sys.path:
+        sys.path.insert(0, scripts_dir)
+    import prepare_stage3_sft as p3
+
+    indexed_rows = 0
+    for task in task_list:
+        n = 0
+        try:
+            from datasets import load_dataset
+
+            ds_id, config, split, _field_fn = p3._eval_prompt_fields(task)
+            ds = load_dataset(ds_id, config, split=split, streaming=True)
+            for row in ds:
+                if limit_per_task and n >= limit_per_task:
+                    break
+                texts = p3._eval_prompt_texts(task, row)
+                if texts:
+                    for text in texts:
+                        cf.add_eval_text(text)
+                    n += 1
+            if n == 0:
+                raise ValueError(f"indexed 0 rows from {ds_id}/{split}")
+            indexed_rows += n
+            if verbose:
+                print(
+                    f"[prepare_sft][decontam] MC {task}: indexed {n} eval prompts "
+                    f"from {ds_id}/{split}",
+                    flush=True,
+                )
+        except Exception as exc:
+            raise ValueError(
+                f"[prepare_sft][decontam] MC eval task {task!r} failed to index "
+                f"({type(exc).__name__}: {exc}); failing closed instead of building "
+                f"MC replay without eval decontamination coverage"
+            ) from exc
+    if indexed_rows <= 0:
+        raise ValueError(
+            "MC eval decontamination indexed 0 rows; failing closed"
+        )
+    return indexed_rows
+
+
 def build_sft_reasoning_dataset(
     out_path: Path,
     total_examples: Optional[int] = None,
@@ -1478,6 +1589,8 @@ def build_sft_reasoning_dataset(
     preset: str = "default",
     use_tiered_synth: Optional[bool] = None,
     math_synth_weight: Optional[float] = None,
+    mc_eval_tasks: Optional[Iterable[str]] = None,
+    mc_eval_limit_per_task: int = 0,
     tokenizer=None,
 ) -> dict[str, Any]:
     """Stream, filter, interleave, and write the curated Stage 3 SFT v2 JSONL mix.
@@ -1528,9 +1641,31 @@ def build_sft_reasoning_dataset(
     if tokenizer is None:
         tokenizer = load_qwen_tokenizer()
 
+    mc_eval_items_indexed = 0
     if disable_contamination_filter:
         contamination_filter = None
-    elif contamination_filter is None:
+    elif contamination_filter is not None:
+        # P1-28: fail-closed guard for caller-provided filters too.
+        if getattr(contamination_filter, "num_eval_items", 0) <= 0:
+            raise ValueError(
+                "contamination_filter was provided with 0 eval items; refusing to "
+                "build SFT data with an inactive decontamination guard. Load eval "
+                "items first or set disable_contamination_filter=True explicitly."
+            )
+        contamination_filter.fail_closed = True
+        if not offline_synth_only:
+            mc_tasks = (
+                list(MC_EVAL_DECONTAM_TASKS)
+                if mc_eval_tasks is None
+                else [str(t).strip() for t in mc_eval_tasks if str(t).strip()]
+            )
+            mc_eval_items_indexed = _add_mc_eval_decontam(
+                contamination_filter,
+                mc_tasks,
+                limit_per_task=mc_eval_limit_per_task,
+                verbose=True,
+            )
+    else:
         eff_eval_cache_dir = ""
         if eval_cache_dir is not None and eval_cache_dir != "":
             if not Path(eval_cache_dir).is_dir():
@@ -1572,6 +1707,20 @@ def build_sft_reasoning_dataset(
                 f"for zero-contamination filtering",
                 flush=True,
             )
+            if not offline_synth_only:
+                # P1-28: the legacy builder previously indexed zero MC eval items.
+                # Index exact eval_mc wrapper strings for every MC replay/QA stream.
+                mc_tasks = (
+                    list(MC_EVAL_DECONTAM_TASKS)
+                    if mc_eval_tasks is None
+                    else [str(t).strip() for t in mc_eval_tasks if str(t).strip()]
+                )
+                mc_eval_items_indexed = _add_mc_eval_decontam(
+                    contamination_filter,
+                    mc_tasks,
+                    limit_per_task=mc_eval_limit_per_task,
+                    verbose=True,
+                )
 
     drop_counters: dict[str, int] = {"contamination_hits": 0, "overlength_skipped": 0}
     eff_chat_max_tokens = (
@@ -2106,6 +2255,15 @@ def build_sft_reasoning_dataset(
             except OSError:
                 pass
 
+    quota_shortfall = max(0, int(total_examples_val) - int(total_written))
+    if quota_shortfall > 0 and int(total_examples_val) > 0:
+        print(
+            f"[prepare_sft][warn] quota shortfall: wrote {total_written:,d}/"
+            f"{int(total_examples_val):,d} requested examples (short by "
+            f"{quota_shortfall:,d}); pools exhausted after filtering",
+            flush=True,
+        )
+
     think_lengths.sort()
     reasoning_count = len(think_lengths)
     chat_count = total_written - reasoning_count
@@ -2121,6 +2279,9 @@ def build_sft_reasoning_dataset(
         "output_path": str(out_path),
         "preset": preset,
         "total_examples": total_written,
+        "requested_total_examples": int(total_examples_val),
+        "quota_shortfall": int(quota_shortfall),
+        "mc_eval_items_indexed": int(mc_eval_items_indexed),
         "reasoning_examples": reasoning_count,
         "chat_examples": chat_count,
         "reasoning_frac": round(reasoning_count / max(1, total_written), 4),

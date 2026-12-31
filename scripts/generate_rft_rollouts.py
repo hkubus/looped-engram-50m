@@ -75,6 +75,7 @@ import argparse
 import hashlib
 import json
 import math
+import os
 import random
 import re
 import sys
@@ -124,13 +125,26 @@ class RFTPrompt:
     # Multi-turn slice (--multi-turn): verbatim message turns BEFORE the final user
     # turn, preserved in both the generation prompt and the written SFT record.
     history: list[dict[str, str]] = field(default_factory=list)
+    # P1-14: preserve stage3b metadata (eval_task mirrored by task, plus tier /
+    # difficulty) so RFT difficulty accounting and math500/gsm8k routing survive.
+    eval_task: str = ""
+    tier: Any = None
+    difficulty: Any = None
 
 
 # Sources whose stage3b rows are trusted to be numeric-math problems when mining
-# prompts from a built stage3b.jsonl. General-chat sources (stage3a replay rows:
-# tulu3, smoltalk, ...) and code sources (opencode) are NEVER mined as math
-# prompts unless the row carries explicit answer/task fields.
-_RFT_NUMERIC_MATH_SOURCES = frozenset({"metamath", "orca_math", "openmath_cot"})
+# prompts from a built stage3b.jsonl (P1-14: all v3 Stage 3b math tags).
+# General-chat sources (stage3a replay rows: tulu3, smoltalk, ...) and code
+# sources (opencode) are NEVER mined as math prompts unless the row carries
+# explicit answer/task/eval_task fields.
+_RFT_NUMERIC_MATH_SOURCES = frozenset({
+    "arithmetic_tier1",
+    "svamp",
+    "gsm8k",
+    "metamath",
+    "orca_math",
+    "openmath_cot",
+})
 
 _HASH_ANSWER_RE = re.compile(r"####\s*([^\n]+)")
 
@@ -161,13 +175,14 @@ def normalize_prompt_record(
 
     Supports two shapes:
       - flat: {"prompt"|"question"|"query", "answer"|"target"|"final_answer",
-               "task"?, "options"?, "source"?} (explicitly annotated pairs).
-      - messages (stage3a/3b SFT rows): the first user turn is the prompt. Mining
-        is strict (P0): the source must be in _RFT_NUMERIC_MATH_SOURCES or the row
-        must carry explicit answer/task fields, AND the assistant turn must show
-        an explicit `#### <num>` or numeric `\\boxed{...}` answer. There is NO
-        bare last-number fallback, so stage3a replay chat rows and opencode rows
-        are skipped instead of becoming bogus gsm8k prompts.
+               "task"|"eval_task"?, "tier"?, "difficulty"?, "options"?, "source"?}
+      - messages (stage3a/3b SFT rows): the LAST user turn is paired with its
+        following assistant answer (P2-15 multi-user fix). Mining is strict (P0):
+        the source must be in _RFT_NUMERIC_MATH_SOURCES, or carry explicit
+        answer/task fields, or a supported eval_task; AND the assistant turn must
+        show an explicit `#### <num>` or numeric `\boxed{...}` answer. There is
+        NO bare last-number fallback, so stage3a replay chat rows and opencode
+        rows are skipped instead of becoming bogus gsm8k prompts.
 
     With `multi_turn=True`, messages rows mine the LAST user turn as the prompt
     and keep every prior turn as `history` (multi-turn RFT slice: history kept,
@@ -176,25 +191,34 @@ def normalize_prompt_record(
     """
     if not isinstance(rec, dict):
         return None
-    task = str(rec.get("task") or "gsm8k").strip() or "gsm8k"
+    source_eval_task = str(rec.get("eval_task") or "").strip()
+    explicit_task_str = str(rec.get("task") or "").strip()
+    explicit_task = bool(explicit_task_str)
+    task = explicit_task_str or (source_eval_task if source_eval_task in SUPPORTED_TASKS else "") or "gsm8k"
     raw_options = rec.get("options")
     options = dict(raw_options) if isinstance(raw_options, dict) else {}
+    raw_tier = rec.get("tier")
+    tier: Any = raw_tier
+    if isinstance(raw_tier, str) and raw_tier.strip().isdigit():
+        tier = int(raw_tier.strip())
+    difficulty = rec.get("difficulty")
 
     msgs = rec.get("messages")
     if isinstance(msgs, list) and msgs:
         question = ""
         assistant_text = ""
         history: list[dict[str, str]] = []
+        # P2-15: find the LAST user turn; pair it with the last assistant turn
+        # AFTER it (not the first user turn with the last assistant answer).
+        last_user_idx = -1
+        for i, m in enumerate(msgs):
+            if not isinstance(m, dict):
+                continue
+            if str(m.get("role", "")).strip().lower() == "user":
+                last_user_idx = i
+        if last_user_idx < 0:
+            return None
         if multi_turn:
-            # Locate the last user turn; everything before it is preserved history.
-            last_user_idx = -1
-            for i, m in enumerate(msgs):
-                if not isinstance(m, dict):
-                    continue
-                if str(m.get("role", "")).strip().lower() == "user":
-                    last_user_idx = i
-            if last_user_idx < 0:
-                return None
             for m in msgs[:last_user_idx]:
                 if not isinstance(m, dict):
                     return None
@@ -203,29 +227,22 @@ def normalize_prompt_record(
                 if role not in ("system", "user", "assistant") or not content:
                     return None
                 history.append({"role": role, "content": content})
-            question = p3._clean_text(msgs[last_user_idx].get("content"))
-            for m in msgs[last_user_idx + 1:]:
-                if not isinstance(m, dict):
-                    continue
-                if str(m.get("role", "")).strip().lower() == "assistant":
-                    assistant_text = p3._clean_text(m.get("content"))
-        else:
-            for m in msgs:
-                if not isinstance(m, dict):
-                    continue
-                role = str(m.get("role", "")).strip().lower()
-                content = p3._clean_text(m.get("content"))
-                if role == "user" and not question:
-                    question = content
-                elif role == "assistant":
-                    assistant_text = content
+        question = p3._clean_text(msgs[last_user_idx].get("content"))
+        for m in msgs[last_user_idx + 1:]:
+            if not isinstance(m, dict):
+                continue
+            if str(m.get("role", "")).strip().lower() == "assistant":
+                assistant_text = p3._clean_text(m.get("content"))
         if not question:
             return None
         source = str(rec.get("source") or "messages")
         explicit_answer = _first_present_str(rec, ("answer", "target", "final_answer"))
-        explicit_task = bool(str(rec.get("task") or "").strip())
+        eval_task_ok = source_eval_task in SUPPORTED_TASKS
         allowed_source = (
-            source in _RFT_NUMERIC_MATH_SOURCES or bool(explicit_answer) or explicit_task
+            source in _RFT_NUMERIC_MATH_SOURCES
+            or bool(explicit_answer)
+            or explicit_task
+            or eval_task_ok
         )
         if not allowed_source:
             return None
@@ -249,6 +266,9 @@ def normalize_prompt_record(
             options=options,
             source=source,
             history=history,
+            eval_task=source_eval_task,
+            tier=tier,
+            difficulty=difficulty,
         )
 
     question = _first_present_str(rec, ("prompt", "question", "query"))
@@ -261,8 +281,10 @@ def normalize_prompt_record(
         task=task,
         options=options,
         source=str(rec.get("source") or "jsonl"),
+        eval_task=source_eval_task,
+        tier=tier,
+        difficulty=difficulty,
     )
-
 
 def _first_present_str(rec: dict[str, Any], keys: tuple[str, ...]) -> str:
     """First present, non-empty string value among `keys` (preserves numeric 0)."""
@@ -275,6 +297,13 @@ def _first_present_str(rec: dict[str, Any], keys: tuple[str, ...]) -> str:
 
 def _prompt_key(question: str) -> str:
     return hashlib.sha256(normalize_for_contamination(question).encode("utf-8")).hexdigest()
+
+
+def _prompt_identity_key(rp: RFTPrompt) -> str:
+    key = _prompt_key(rp.question)
+    if rp.history:
+        key = _prompt_key(json.dumps(rp.history, sort_keys=True) + "\n" + rp.question)
+    return key
 
 
 def load_prompts(
@@ -295,6 +324,9 @@ def load_prompts(
     With `multi_turn=True`, messages rows keep their history (last user turn is
     the prompt) and every user turn in the history is decontamination-checked.
 
+    P2-15: duplicate prompts with contradictory oracle answers/tasks are dropped
+    (never silently first-wins); short synthetic pools warn loudly.
+
     When `max_prompts` truncation occurs, `min_synthetic_frac > 0` stratifies the
     cut so solvable synthetic arithmetic prompts are RESERVED instead of being
     drowned out when shuffled into 50k+ hard math prompts: at least
@@ -303,8 +335,26 @@ def load_prompts(
     from the non-synthetic pool. The default 0.0 preserves the legacy
     shuffle-then-truncate behavior.
     """
-    seen: set[str] = set()
+    seen: dict[str, tuple[str, str]] = {}
+    conflicted: set[str] = set()
     prompts: list[RFTPrompt] = []
+
+    def _add_prompt(rp: RFTPrompt) -> bool:
+        key = _prompt_identity_key(rp)
+        sig = (str(rp.answer), str(rp.task))
+        if key in seen:
+            if seen[key] != sig and key not in conflicted:
+                conflicted.add(key)
+                print(
+                    f"[rft][warn] contradictory duplicate prompt dropped: "
+                    f"answer {seen[key][0]!r}/{sig[0]!r} task {seen[key][1]!r}/{sig[1]!r}",
+                    flush=True,
+                )
+            return False
+        seen[key] = sig
+        prompts.append(rp)
+        return True
+
     for raw_path in paths:
         path = Path(raw_path)
         if not path.is_file():
@@ -317,13 +367,6 @@ def load_prompts(
             rp = normalize_prompt_record(rec, multi_turn=multi_turn)
             if rp is None:
                 continue
-            key = _prompt_key(rp.question)
-            if rp.history:
-                key = _prompt_key(
-                    json.dumps(rp.history, sort_keys=True) + "\n" + rp.question
-                )
-            if key in seen:
-                continue
             contaminated = contamination_filter is not None and (
                 contamination_filter.is_contaminated(rp.question)
                 or any(
@@ -334,8 +377,7 @@ def load_prompts(
             )
             if contaminated:
                 continue
-            seen.add(key)
-            prompts.append(rp)
+            _add_prompt(rp)
         if verbose:
             print(f"[rft] {path}: read {n_in} rows, {len(prompts)} usable prompts so far", flush=True)
 
@@ -345,31 +387,40 @@ def load_prompts(
         for _ in range(synthetic):
             try:
                 ex = generate_verifiable_example(rng, contamination_filter=contamination_filter)
-            except RuntimeError:
-                break
-            key = _prompt_key(ex.question)
-            if key in seen:
-                continue
-            seen.add(key)
-            prompts.append(
-                RFTPrompt(
-                    question=ex.question,
-                    answer=ex.target,
-                    task=ex.eval_task,
-                    options=dict(ex.options),
-                    source=f"synthetic_{ex.family}",
+            except RuntimeError as exc:
+                print(
+                    f"[rft][warn] synthetic generator exhausted after {added}/{synthetic} "
+                    f"prompts ({exc})",
+                    flush=True,
                 )
+                break
+            rp = RFTPrompt(
+                question=ex.question,
+                answer=ex.target,
+                task=ex.eval_task,
+                options=dict(ex.options),
+                source=f"synthetic_{ex.family}",
+                eval_task=ex.eval_task,
             )
-            added += 1
+            if _add_prompt(rp):
+                added += 1
+        if added < synthetic:
+            print(
+                f"[rft][warn] synthetic shortfall: added {added}/{synthetic} requested "
+                f"verifiable prompts",
+                flush=True,
+            )
         if verbose:
             print(f"[rft] synthetic: added {added} verifiable prompts", flush=True)
+
+    if conflicted:
+        prompts = [p for p in prompts if _prompt_identity_key(p) not in conflicted]
 
     rng = random.Random(seed)
     rng.shuffle(prompts)
     if max_prompts and len(prompts) > max_prompts:
         prompts = _stratified_truncate(prompts, max_prompts, min_synthetic_frac, rng)
     return prompts
-
 
 def _stratified_truncate(
     prompts: list[RFTPrompt],
@@ -596,12 +647,50 @@ def _word_count(text: str) -> int:
     return len((text or "").split())
 
 
+_COT_THINK_BLOCK_RE = re.compile(r"<think>.*?</think>", re.IGNORECASE | re.DOTALL)
+
+
+def _count_cot_tokens(text: str, count: Callable[[str], int]) -> int:
+    """Count reasoning/CoT tokens, excluding a bare final answer line (P1-14).
+
+    When `<think>` blocks are present their full token span counts (so short but
+    explicit traces are allowed by a small floor); otherwise count tokens before
+    the final `####` / `\boxed{}` answer line. A bare answer-only response
+    ("#### 4") therefore counts 0 CoT tokens and is rejected by --min-cot-tokens.
+    """
+    cleaned = (text or "").strip()
+    if not cleaned:
+        return 0
+    blocks = _COT_THINK_BLOCK_RE.findall(cleaned)
+    if blocks:
+        total = 0
+        for b in blocks:
+            inner = re.sub(r"^<think>|</think>$", "", b, flags=re.IGNORECASE).strip()
+            # Count the content plus explicit tag tokens so compact one-token
+            # think traces still register CoT while bare answers count 0.
+            total += count(inner) + count("<think>") + count("</think>")
+        return total
+    lines = [ln for ln in cleaned.splitlines() if ln.strip()]
+    if not lines:
+        return 0
+    if len(lines) == 1:
+        line = lines[0].strip()
+        if line.startswith("####") or "\\boxed{" in line:
+            return 0
+        return count(cleaned)
+    last = lines[-1].strip()
+    if last.startswith("####") or "\\boxed{" in last:
+        return count("\n".join(lines[:-1]))
+    return count(cleaned)
+
+
 def trajectory_filter(
     text: str,
     *,
     max_tokens: int,
     count_tokens: Optional[Callable[[str], int]] = None,
     min_tokens: int = 1,
+    min_cot_tokens: int = 0,
     think_mode: str = "optional",
 ) -> tuple[bool, str]:
     """Stage (a) filter: hygiene of a raw rollout. Returns (ok, reason).
@@ -611,10 +700,11 @@ def trajectory_filter(
       - "optional" (default, legacy): strict tag balance - unclosed, reversed,
         and nested tags are all rejected as "malformed_think".
       - "none": plain-answer contract. A clean plain `#### N` response (and a
-        stray leaked close tag) is accepted; only a genuinely UNCLOSED <think>
-        open (truncation) is rejected as "malformed_think".
+        stray leaked close tag) is accepted; any `<think>` open (including
+        nested/closed blocks) is rejected as "malformed_think" (P2-15).
       - "required": a valid closed <think>...</think> block is REQUIRED;
         responses without one are rejected as "missing_think".
+    `min_cot_tokens` (P1-14) rejects answer-only / near-zero-CoT traces.
     """
     if think_mode not in THINK_MODES:
         raise ValueError(f"Unknown think_mode {think_mode!r} (expected one of {THINK_MODES})")
@@ -637,15 +727,16 @@ def trajectory_filter(
         if not has_valid_closed_think(cleaned):
             return False, "missing_think"
     elif think_mode == "none":
-        # Only a genuinely unclosed <think> open (truncation) is rejected; a
-        # clean plain answer is the expected contract in this mode.
-        if think_block_counts(cleaned)[1] > 0:
+        opens, _unclosed = think_block_counts(cleaned)
+        if opens > 0:
             return False, "malformed_think"
     else:  # "optional": strict legacy tag balance
         if not _think_tags_balanced(cleaned):
             return False, "malformed_think"
+    if min_cot_tokens and min_cot_tokens > 0:
+        if _count_cot_tokens(cleaned, count) < int(min_cot_tokens):
+            return False, "too_little_cot"
     return True, "ok"
-
 
 def verify_outcome(
     text: str,
@@ -675,12 +766,15 @@ def filter_prompt_rollouts(
     max_tokens: int = 512,
     count_tokens: Optional[Callable[[str], int]] = None,
     think_mode: str = "optional",
+    min_cot_tokens: int = 0,
 ) -> dict[str, Any]:
     """Apply both filter stages to one prompt's rollouts.
 
-    Keeps up to `max_per_prompt` correct trajectories, preferring the shortest
-    clean correct trace (concise reasoning for 50M). Returns kept texts plus
-    exact accounting counters. `think_mode` is threaded to `trajectory_filter`.
+    Keeps up to `max_per_prompt` unique correct trajectories, preferring the
+    shortest clean correct trace (concise reasoning for 50M). Returns kept texts
+    plus exact accounting counters and hygiene-clean WRONG texts for preference
+    pair emission (B3, zero extra generation). `think_mode`/`min_cot_tokens` are
+    threaded to `trajectory_filter`.
     """
     count = count_tokens or _word_count
     reject_reasons: Counter[str] = Counter()
@@ -688,21 +782,46 @@ def filter_prompt_rollouts(
     outcome_rejected = 0
     all_lens: list[int] = []
     correct_candidates: list[tuple[int, str]] = []
+    seen_correct: set[str] = set()
+    correct_total = 0
+    wrong_clean: list[str] = []
+    seen_wrong: set[str] = set()
+    rejected_details: list[dict[str, Any]] = []
 
     for text in rollouts:
         all_lens.append(count(text or ""))
         ok, reason = trajectory_filter(
-            text, max_tokens=max_tokens, count_tokens=count, think_mode=think_mode
+            text,
+            max_tokens=max_tokens,
+            count_tokens=count,
+            think_mode=think_mode,
+            min_cot_tokens=min_cot_tokens,
         )
         if not ok:
             traj_rejected += 1
             reject_reasons[reason] += 1
+            rejected_details.append(
+                {"text": text, "reason": reason, "hygiene_clean": False}
+            )
             continue
         correct, _pred = verify_outcome(text, task, target, options)
         if not correct:
             outcome_rejected += 1
             reject_reasons["wrong_answer"] += 1
+            norm = p3._clean_text(text)
+            rejected_details.append(
+                {"text": text, "reason": "wrong_answer", "hygiene_clean": True}
+            )
+            if norm and norm not in seen_wrong:
+                seen_wrong.add(norm)
+                wrong_clean.append(norm)
             continue
+        correct_total += 1
+        norm = p3._clean_text(text)
+        if norm in seen_correct:
+            reject_reasons["duplicate_trace"] += 1
+            continue
+        seen_correct.add(norm)
         correct_candidates.append((count(text), text))
 
     # Prefer the shortest clean correct traces; tie-break on text for determinism.
@@ -714,15 +833,25 @@ def filter_prompt_rollouts(
         "all_lens": all_lens,
         "traj_rejected": traj_rejected,
         "outcome_rejected": outcome_rejected,
-        "correct_total": len(correct_candidates),
-        "correct_overflow": max(0, len(correct_candidates) - len(kept)),
+        "correct_total": correct_total,
+        "correct_overflow": max(0, correct_total - len(kept)),
         "reject_reasons": dict(reject_reasons),
+        "wrong_clean": wrong_clean,
+        "rejected_details": rejected_details,
     }
-
 
 # ---------------------------------------------------------------------------
 # Batched rollout generation (GPU-ready)
 # ---------------------------------------------------------------------------
+
+def _forward_params(model) -> Any:
+    import inspect
+
+    try:
+        return inspect.signature(model.forward).parameters
+    except (TypeError, ValueError, AttributeError):
+        return {}
+
 
 def _supports_hidden_logits_path(model) -> bool:
     """True when the model can return final hidden states instead of full logits.
@@ -733,17 +862,288 @@ def _supports_hidden_logits_path(model) -> bool:
     (model.py), and `_project_logits_from_emb(h_emb, q_emb)` reproduces the exact
     full-forward logits for both plain and Quad-RBF heads.
     """
-    import inspect
-
-    try:
-        params = inspect.signature(model.forward).parameters
-    except (TypeError, ValueError, AttributeError):
-        return False
+    params = _forward_params(model)
     return (
         "return_logits" in params
         and "return_final_hidden" in params
         and callable(getattr(model, "_project_logits_from_emb", None))
     )
+
+
+def _supports_kv_cache_path(model) -> bool:
+    """True when the model supports LoopedKVCache prefill+decode + hidden projection."""
+    params = _forward_params(model)
+    return (
+        "use_cache" in params
+        and "past_key_values" in params
+        and "return_logits" in params
+        and "return_final_hidden" in params
+        and callable(getattr(model, "_project_logits_from_emb", None))
+    )
+
+
+def _sample_token_batch(
+    chat_mod,
+    step_logits,
+    generated_ids_batch: list[list[int]],
+    *,
+    temperature: float,
+    top_p: float,
+    top_k: int,
+    repetition_penalty: float,
+) -> list[int]:
+    """Batched sampling using chat.sample_next_token_batch (one D2H sync)."""
+    if hasattr(chat_mod, "sample_next_token_batch"):
+        return chat_mod.sample_next_token_batch(
+            step_logits,
+            generated_ids_batch=generated_ids_batch,
+            temperature=temperature,
+            top_p=top_p,
+            top_k=top_k,
+            repetition_penalty=repetition_penalty,
+        )
+    # Legacy fallback: per-row sampler if a very old chat module is present.
+    out: list[int] = []
+    for i in range(int(step_logits.shape[0])):
+        tok = chat_mod.sample_next_token(
+            step_logits[i],
+            generated_ids=generated_ids_batch[i],
+            temperature=temperature,
+            top_p=top_p,
+            top_k=top_k,
+            repetition_penalty=repetition_penalty,
+        )
+        out.append(int(tok))
+    return out
+
+
+def _generate_fallback_group(
+    model,
+    flat_prompts: list[list[int]],
+    row_indices: list[int],
+    *,
+    r_value: Optional[int],
+    num_samples: int,
+    temperature: float,
+    top_p: float,
+    top_k: int,
+    max_new_tokens: int,
+    repetition_penalty: float,
+    stop: set[int],
+    pad_id: int,
+    device: Any,
+    max_seq_len: int,
+    hidden_path: bool,
+) -> dict[int, list[int]]:
+    """Original full-forward batched decode path (exact fallback, drops finished rows)."""
+    import torch
+
+    torch_mod = torch
+
+    if not row_indices:
+        return {}
+    seqs = [list(flat_prompts[r]) for r in row_indices]
+    generated: list[list[int]] = [[] for _ in row_indices]
+    finished = [False] * len(row_indices)
+
+    for _step in range(max(0, int(max_new_tokens))):
+        active_local = [i for i in range(len(row_indices)) if not finished[i] and seqs[i]]
+        for i in range(len(row_indices)):
+            if not finished[i] and not seqs[i]:
+                finished[i] = True
+        if not active_local:
+            break
+        width = max(len(seqs[i]) for i in active_local)
+        if width >= max_seq_len:
+            for i in active_local:
+                finished[i] = True
+            break
+        n_active = len(active_local)
+        input_ids = torch_mod.full(
+            (n_active, width), int(pad_id), dtype=torch_mod.long, device=device
+        )
+        for j, i in enumerate(active_local):
+            s = seqs[i]
+            input_ids[j, : len(s)] = torch_mod.tensor(
+                s, dtype=torch_mod.long, device=device
+            )
+        rows_t = torch_mod.arange(n_active, device=device)
+        pos_t = torch_mod.tensor(
+            [len(seqs[i]) - 1 for i in active_local], dtype=torch_mod.long, device=device
+        )
+
+        with torch_mod.inference_mode():
+            step_logits = None
+            if hidden_path:
+                out = model(
+                    input_ids,
+                    num_loops=r_value,
+                    return_logits=False,
+                    return_final_hidden=True,
+                )
+                final_hidden = getattr(out, "final_hidden", None)
+                if final_hidden is not None:
+                    h_last = final_hidden[rows_t, pos_t]
+                    quad_hidden = getattr(out, "final_quad_hidden", None)
+                    q_last = quad_hidden[rows_t, pos_t] if quad_hidden is not None else None
+                    step_logits = model._project_logits_from_emb(h_last, q_last)
+            if step_logits is None:
+                out = model(input_ids, num_loops=r_value)
+                full = getattr(out, "logits", None)
+                if full is None:
+                    full = out[0] if isinstance(out, (tuple, list)) else out
+                if full is None:
+                    raise RuntimeError(
+                        "model returned neither final_hidden nor logits; cannot decode"
+                    )
+                step_logits = full[rows_t, pos_t]
+
+        toks = _sample_token_batch(
+            __import__("chat"),
+            step_logits,
+            [generated[i] for i in active_local],
+            temperature=temperature,
+            top_p=top_p,
+            top_k=top_k,
+            repetition_penalty=repetition_penalty,
+        )
+        for j, i in enumerate(active_local):
+            tok = int(toks[j])
+            if tok in stop:
+                finished[i] = True
+                continue
+            generated[i].append(tok)
+            seqs[i].append(tok)
+            if len(seqs[i]) >= max_seq_len:
+                finished[i] = True
+
+    return {row_indices[i]: generated[i] for i in range(len(row_indices))}
+
+
+def _generate_kv_group(
+    model,
+    flat_prompts: list[list[int]],
+    row_indices: list[int],
+    *,
+    r_value: Optional[int],
+    temperature: float,
+    top_p: float,
+    top_k: int,
+    max_new_tokens: int,
+    repetition_penalty: float,
+    stop: set[int],
+    pad_id: int,
+    device: Any,
+    max_seq_len: int,
+    decode_runner: Any = None,
+) -> dict[int, list[int]]:
+    """KV-cached prefill + T=1 decode group (P1-15).
+
+    All rows in `row_indices` must share the exact same prompt length (callers
+    bucket by length), which keeps prefill/decode exact with no padding mask
+    ambiguity and avoids the O(T^2) full-sequence recompute loop (328x fewer
+    position-forwards at P=200/T=512). Uses `LoopedKVCache` eagerly or
+    `CUDAGraphDecodeRunner` when supplied, plus batched `chat.sample_next_token_batch`.
+    """
+    import torch
+
+    if not row_indices:
+        return {}
+    prompt_len = len(flat_prompts[row_indices[0]])
+    if prompt_len <= 0:
+        return {r: [] for r in row_indices}
+    steps = min(int(max_new_tokens), max(0, int(max_seq_len) - int(prompt_len)))
+    if steps <= 0:
+        return {r: [] for r in row_indices}
+
+    bsz = len(row_indices)
+    seqs = [list(flat_prompts[r]) for r in row_indices]
+    generated: list[list[int]] = [[] for _ in row_indices]
+    finished = [False] * bsz
+    for i, ids in enumerate(seqs):
+        if len(ids) != prompt_len:
+            raise ValueError("KV cache group rows must share exact prompt length")
+
+    seq = torch.tensor(seqs, dtype=torch.long, device=device)
+    params = _forward_params(model)
+    supports_loops = "num_loops" in params
+    past_kv = None
+    step_inp = seq
+    use_runner = decode_runner is not None and bool(getattr(decode_runner, "compatible", True))
+    if not use_runner:
+        from model import LoopedKVCache
+
+        past_kv = LoopedKVCache(max_seq_len=int(prompt_len) + int(steps))
+
+    for step_idx in range(steps):
+        with torch.inference_mode():
+            if use_runner:
+                if step_idx == 0:
+                    step_out = decode_runner.prefill(
+                        seq,
+                        max_new_tokens=steps,
+                        num_loops=(r_value if supports_loops else None),
+                        attention_mask=None,
+                    )
+                else:
+                    step_out = decode_runner.decode_step(step_inp)
+                step_logits = step_out.logits
+                if step_logits.dim() == 3:
+                    step_logits = step_logits[:, -1, :]
+            else:
+                kw: dict[str, Any] = {
+                    "past_key_values": past_kv,
+                    "use_cache": True,
+                    "return_logits": False,
+                    "return_final_hidden": True,
+                }
+                if supports_loops:
+                    kw["num_loops"] = r_value
+                out = model(step_inp, **kw)
+                if getattr(out, "past_key_values", None) is not None:
+                    past_kv = out.past_key_values
+                final_hidden = getattr(out, "final_hidden", None)
+                if final_hidden is None:
+                    raise RuntimeError(
+                        "KV-cache model returned no final_hidden; cannot decode"
+                    )
+                h_last = final_hidden[:, -1, :]
+                quad_hidden = getattr(out, "final_quad_hidden", None)
+                q_last = quad_hidden[:, -1, :] if quad_hidden is not None else None
+                step_logits = model._project_logits_from_emb(h_last, q_last)
+
+        toks = _sample_token_batch(
+            __import__("chat"),
+            step_logits,
+            generated,
+            temperature=temperature,
+            top_p=top_p,
+            top_k=top_k,
+            repetition_penalty=repetition_penalty,
+        )
+        next_ids: list[int] = []
+        for i in range(bsz):
+            if finished[i]:
+                next_ids.append(int(pad_id))
+                continue
+            tok = int(toks[i])
+            if tok in stop:
+                finished[i] = True
+                next_ids.append(int(pad_id))
+                continue
+            generated[i].append(tok)
+            if prompt_len + len(generated[i]) >= max_seq_len:
+                finished[i] = True
+                next_ids.append(int(pad_id))
+            else:
+                next_ids.append(tok)
+        if all(finished):
+            break
+        if step_idx + 1 >= steps:
+            break
+        step_inp = torch.tensor([[t] for t in next_ids], dtype=torch.long, device=device)
+
+    return {row_indices[i]: generated[i] for i in range(bsz)}
 
 
 def generate_batch_rollouts(
@@ -756,123 +1156,143 @@ def generate_batch_rollouts(
     top_k: int = 0,
     max_new_tokens: int = 512,
     num_loops: Optional[int] = None,
+    num_loops_per_rollout: Optional[list[Optional[int]]] = None,
+    return_rollout_loops: bool = False,
     repetition_penalty: float = 1.0,
     stop_ids: Optional[set[int]] = None,
     pad_id: int = 0,
     device: Any = None,
     max_seq_len: int = 2048,
-) -> list[list[list[int]]]:
-    """Sample `num_samples` continuations per prompt with one batched forward per step.
+    use_cudagraph_decode: bool = True,
+) -> Any:
+    """Sample `num_samples` continuations per prompt with batched decode.
 
-    Memory-safe decode: each step forwards ONLY the still-active rows under
-    `torch.inference_mode()`, and when the model supports it requests
-    `return_logits=False, return_final_hidden=True` so no full-sequence
-    `(B, T, V)` logits tensor is ever allocated (with the 248k vocab that is tens
-    of GiB per step). Only the `(len(active), d_emb)` last-token hidden states are
-    gathered at each active row's OWN last real position (plus `final_quad_hidden`
-    when present) and projected to `(len(active), V)` logits via
-    `model._project_logits_from_emb` (~31 MiB for 64 active rows). Rows are
-    right-padded to the longest active sequence; because attention is causal, pad
-    positions are never attended, so per-row logits at each row's last real
-    position are exact. Models without the hidden-state path fall back to full
-    logits, still restricted to the active rows. Returns, per prompt, a list of
-    `num_samples` generated token-id sequences (stop tokens are not included).
+    P1-15: uses a KV-cached prefill + T=1 decode path (`LoopedKVCache` /
+    `CUDAGraphDecodeRunner`) with batched sampling (`chat.sample_next_token_batch`)
+    whenever the model supports cache + hidden-state projection; otherwise falls
+    back to the exact full-forward active-row path. `num_loops_per_rollout`
+    (length len(batch_prompt_ids) * num_samples) enables per-rollout mixed-R
+    generation; rows are bucketed by (R, prompt_length) so each forward runs one
+    consistent `num_loops`. Returns per-prompt lists of token-id lists; with
+    `return_rollout_loops=True` returns `(results, loops_per_prompt)`.
     """
     import torch
 
-    from chat import sample_next_token
-
     if not batch_prompt_ids:
-        return []
+        return ([], []) if return_rollout_loops else []
     num_samples = max(1, int(num_samples))
     stop = set(stop_ids or ())
     device = device or torch.device("cpu")
     hidden_path = _supports_hidden_logits_path(model)
+    kv_path = _supports_kv_cache_path(model)
+    n_prompts = len(batch_prompt_ids)
+    n_rows = n_prompts * num_samples
 
-    seqs: list[list[int]] = []
+    if num_loops_per_rollout is not None:
+        if len(num_loops_per_rollout) != n_rows:
+            raise ValueError(
+                "num_loops_per_rollout must have len(batch_prompt_ids) * num_samples "
+                f"({n_rows}) entries, got {len(num_loops_per_rollout)}"
+            )
+        row_loops = [
+            int(r) if r is not None else None for r in num_loops_per_rollout
+        ]
+    else:
+        row_loops = [int(num_loops) if num_loops is not None else None] * n_rows
+
+    flat_prompts: list[list[int]] = []
     for prompt_ids in batch_prompt_ids:
         prompt = list(prompt_ids)[-(max_seq_len - 1):] if prompt_ids else []
         for _ in range(num_samples):
-            seqs.append(list(prompt))
-    n_rows = len(seqs)
-    n_prompts = len(batch_prompt_ids)
-    generated: list[list[int]] = [[] for _ in range(n_rows)]
-    finished = [False] * n_rows
+            flat_prompts.append(list(prompt))
 
-    for _step in range(max(0, int(max_new_tokens))):
-        active = [r for r in range(n_rows) if not finished[r] and seqs[r]]
-        for r in range(n_rows):
-            if not finished[r] and not seqs[r]:
-                finished[r] = True
-        if not active:
-            break
-        width = max(len(seqs[r]) for r in active)
-        if width >= max_seq_len:
-            for r in active:
-                finished[r] = True
-            break
-        n_active = len(active)
-        # Forward ONLY the active rows (finished rows are dropped from the batch).
-        input_ids = torch.full((n_active, width), int(pad_id), dtype=torch.long, device=device)
-        for i, r in enumerate(active):
-            s = seqs[r]
-            input_ids[i, : len(s)] = torch.tensor(s, dtype=torch.long, device=device)
-        rows_idx = torch.arange(n_active, device=device)
-        pos_idx = torch.tensor([len(seqs[r]) - 1 for r in active], dtype=torch.long, device=device)
+    out_flat: list[list[int]] = [[] for _ in range(n_rows)]
 
-        with torch.inference_mode():
-            step_logits = None
-            if hidden_path:
-                out = model(
-                    input_ids,
-                    num_loops=num_loops,
-                    return_logits=False,
-                    return_final_hidden=True,
+    # Optional CUDAGraph runner on CUDA (one runner shared across R/length buckets).
+    decode_runner = None
+    if (
+        kv_path
+        and use_cudagraph_decode
+        and getattr(device, "type", "") == "cuda"
+    ):
+        try:
+            from model import CUDAGraphDecodeRunner
+
+            if CUDAGraphDecodeRunner.is_model_compatible(model):
+                decode_runner = CUDAGraphDecodeRunner(
+                    model,
+                    enabled=True,
+                    device=device,
+                    max_seq_len=max_seq_len,
                 )
-                final_hidden = getattr(out, "final_hidden", None)
-                if final_hidden is not None:
-                    # Gather ONLY each active row's last-real-position hidden state.
-                    h_last = final_hidden[rows_idx, pos_idx]  # (A, d_emb)
-                    quad_hidden = getattr(out, "final_quad_hidden", None)
-                    q_last = quad_hidden[rows_idx, pos_idx] if quad_hidden is not None else None
-                    step_logits = model._project_logits_from_emb(h_last, q_last)  # (A, V)
-            if step_logits is None:
-                # Fallback for models without the hidden-state path: full logits,
-                # but still only for the active rows, gathered at each row's own
-                # last real position.
-                out = model(input_ids, num_loops=num_loops)
-                full = getattr(out, "logits", None)
-                if full is None:
-                    full = out[0] if isinstance(out, (tuple, list)) else out
-                if full is None:
-                    raise RuntimeError(
-                        "model returned neither final_hidden nor logits; cannot decode"
-                    )
-                step_logits = full[rows_idx, pos_idx]  # (A, V)
+        except Exception:
+            decode_runner = None
 
-        for i, r in enumerate(active):
-            tok = sample_next_token(
-                step_logits[i],
-                generated_ids=generated[r],
+    # Group rows by R bucket, preserving original row order within each bucket.
+    r_buckets: dict[Optional[int], list[int]] = {}
+    for r_idx, r_val in enumerate(row_loops):
+        r_buckets.setdefault(r_val, []).append(r_idx)
+
+    for r_val, idxs in r_buckets.items():
+        if kv_path:
+            # Bucket further by exact prompt length (keeps cached decode exact).
+            by_len: dict[int, list[int]] = {}
+            for idx in idxs:
+                if not flat_prompts[idx]:
+                    out_flat[idx] = []
+                    continue
+                by_len.setdefault(len(flat_prompts[idx]), []).append(idx)
+            for _plen, len_idxs in by_len.items():
+                res = _generate_kv_group(
+                    model,
+                    flat_prompts,
+                    len_idxs,
+                    r_value=r_val,
+                    temperature=temperature,
+                    top_p=top_p,
+                    top_k=top_k,
+                    max_new_tokens=max_new_tokens,
+                    repetition_penalty=repetition_penalty,
+                    stop=stop,
+                    pad_id=pad_id,
+                    device=device,
+                    max_seq_len=max_seq_len,
+                    decode_runner=decode_runner,
+                )
+                for idx, ids in res.items():
+                    out_flat[idx] = ids
+        else:
+            res = _generate_fallback_group(
+                model,
+                flat_prompts,
+                idxs,
+                r_value=r_val,
+                num_samples=num_samples,
                 temperature=temperature,
                 top_p=top_p,
                 top_k=top_k,
+                max_new_tokens=max_new_tokens,
                 repetition_penalty=repetition_penalty,
+                stop=stop,
+                pad_id=pad_id,
+                device=device,
+                max_seq_len=max_seq_len,
+                hidden_path=hidden_path,
             )
-            if tok in stop:
-                finished[r] = True
-                continue
-            generated[r].append(int(tok))
-            seqs[r].append(int(tok))
-            if len(seqs[r]) >= max_seq_len:
-                finished[r] = True
+            for idx, ids in res.items():
+                out_flat[idx] = ids
 
-    results: list[list[Optional[list[int]]]] = [[None] * num_samples for _ in range(n_prompts)]
-    for r in range(n_rows):
-        pi, slot = divmod(r, num_samples)
-        results[pi][slot] = generated[r]
-    return [[ids if ids is not None else [] for ids in per_prompt] for per_prompt in results]
-
+    results = [
+        [out_flat[pi * num_samples + si] for si in range(num_samples)]
+        for pi in range(n_prompts)
+    ]
+    if return_rollout_loops:
+        loops_nested = [
+            [row_loops[pi * num_samples + si] for si in range(num_samples)]
+            for pi in range(n_prompts)
+        ]
+        return results, loops_nested
+    return results
 
 def _decode_ids(tokenizer, ids: list[int]) -> str:
     """Decode generated ids WITHOUT stripping special tokens.
@@ -899,6 +1319,7 @@ class RolloutGenerator:
         *,
         variant: str = "",
         num_loops: Optional[int] = None,
+        mixed_r_values: Optional[Iterable[int]] = None,
         dtype: str = "bf16",
         device: str = "auto",
         batch_size: int = 8,
@@ -928,6 +1349,11 @@ class RolloutGenerator:
             )
         self.device = chat.resolve_device(device)
         self.num_loops = int(num_loops) if num_loops else None
+        self.mixed_r_values = (
+            sorted({int(v) for v in mixed_r_values if int(v) > 0})
+            if mixed_r_values
+            else []
+        )
         self.batch_size = max(1, int(batch_size))
         self.num_samples = max(1, int(num_samples))
         self.temperature = float(temperature)
@@ -942,21 +1368,33 @@ class RolloutGenerator:
         torch.manual_seed(int(seed))
         if self.device.type == "cuda":
             torch.cuda.manual_seed_all(int(seed))
+        self._rng = random.Random(int(seed) ^ 0x5A17)
+
+    def _sample_r_values(self, n_rows: int) -> Optional[list[Optional[int]]]:
+        if not self.mixed_r_values:
+            return None
+        return [self._rng.choice(self.mixed_r_values) for _ in range(n_rows)]
 
     def generate(self, prompts: list[str]) -> list[list[str]]:
         """Generate `num_samples` decoded rollouts per prompt (batched internally)."""
         conversations = [[{"role": "user", "content": p}] for p in prompts]
         return self.generate_chat(conversations)
 
-    def generate_chat(self, conversations: list[list[dict[str, str]]]) -> list[list[str]]:
-        """Generate rollouts for full ChatML conversations (multi-turn aware).
+    def generate_chat_with_loops(
+        self,
+        conversations: list[list[dict[str, str]]],
+        rollout_loops: Optional[list[list[Optional[int]]]] = None,
+    ) -> tuple[list[list[str]], list[list[Optional[int]]]]:
+        """Generate rollouts and return the per-rollout loop depth actually used.
 
-        Each conversation is formatted with `chat.format_chat_prompt_ids` exactly
-        like the SFT/eval path, so multi-turn history is preserved on-policy.
+        `rollout_loops` (optional, one list of per-rollout R values per prompt in
+        `conversations`) makes mixed-R sampling deterministic and resume-safe; when
+        omitted the generator draws from its seeded RNG.
         """
         import chat
 
         all_results: list[list[str]] = []
+        all_loops: list[list[Optional[int]]] = []
         for i in range(0, len(conversations), self.batch_size):
             chunk = conversations[i : i + self.batch_size]
             ids_batch = [
@@ -967,25 +1405,69 @@ class RolloutGenerator:
                 )
                 for conv in chunk
             ]
-            batched = generate_batch_rollouts(
-                self.model,
-                ids_batch,
-                num_samples=self.num_samples,
-                temperature=self.temperature,
-                top_p=self.top_p,
-                top_k=self.top_k,
-                max_new_tokens=self.max_new_tokens,
-                num_loops=self.num_loops,
-                repetition_penalty=self.repetition_penalty,
-                stop_ids=self.stop_ids,
-                pad_id=self.pad_id,
-                device=self.device,
-                max_seq_len=self.max_seq_len,
-            )
-            for per_prompt in batched:
+            n_rows = len(chunk) * self.num_samples
+            if rollout_loops is not None:
+                supplied = rollout_loops[i : i + self.batch_size]
+                per_rollout_loops = [
+                    r for prompt_loops in supplied for r in prompt_loops
+                ]
+                if len(per_rollout_loops) != n_rows:
+                    raise ValueError(
+                        "rollout_loops must provide num_samples entries per prompt "
+                        f"({n_rows} total), got {len(per_rollout_loops)}"
+                    )
+            else:
+                per_rollout_loops = self._sample_r_values(n_rows)
+            if per_rollout_loops is None:
+                batched = generate_batch_rollouts(
+                    self.model,
+                    ids_batch,
+                    num_samples=self.num_samples,
+                    temperature=self.temperature,
+                    top_p=self.top_p,
+                    top_k=self.top_k,
+                    max_new_tokens=self.max_new_tokens,
+                    num_loops=self.num_loops,
+                    repetition_penalty=self.repetition_penalty,
+                    stop_ids=self.stop_ids,
+                    pad_id=self.pad_id,
+                    device=self.device,
+                    max_seq_len=self.max_seq_len,
+                )
+                loops_batch = [
+                    [self.num_loops] * self.num_samples for _ in range(len(chunk))
+                ]
+            else:
+                batched, loops_batch = generate_batch_rollouts(
+                    self.model,
+                    ids_batch,
+                    num_samples=self.num_samples,
+                    temperature=self.temperature,
+                    top_p=self.top_p,
+                    top_k=self.top_k,
+                    max_new_tokens=self.max_new_tokens,
+                    num_loops=None,
+                    num_loops_per_rollout=per_rollout_loops,
+                    return_rollout_loops=True,
+                    repetition_penalty=self.repetition_penalty,
+                    stop_ids=self.stop_ids,
+                    pad_id=self.pad_id,
+                    device=self.device,
+                    max_seq_len=self.max_seq_len,
+                )
+            for per_prompt, loops_prompt in zip(batched, loops_batch):
                 all_results.append([_decode_ids(self.tokenizer, ids) for ids in per_prompt])
-        return all_results
+                all_loops.append(list(loops_prompt))
+        return all_results, all_loops
 
+    def generate_chat(self, conversations: list[list[dict[str, str]]]) -> list[list[str]]:
+        """Generate rollouts for full ChatML conversations (multi-turn aware).
+
+        Each conversation is formatted with `chat.format_chat_prompt_ids` exactly
+        like the SFT/eval path, so multi-turn history is preserved on-policy.
+        """
+        results, _loops = self.generate_chat_with_loops(conversations)
+        return results
 
 # ---------------------------------------------------------------------------
 # Orchestration
@@ -1013,22 +1495,90 @@ def _resolve_stage3a_path(args) -> Optional[Path]:
     return None
 
 
+def _rft_prompt_run_key(rp: RFTPrompt) -> str:
+    payload = json.dumps(
+        {
+            "question": rp.question,
+            "answer": rp.answer,
+            "task": rp.task,
+            "options": rp.options,
+            "source": rp.source,
+            "history": rp.history,
+        },
+        sort_keys=True,
+        ensure_ascii=False,
+    )
+    return hashlib.sha256(payload.encode("utf-8")).hexdigest()
+
+
+def _stable_mixed_r(
+    seed: int, prompt_key: str, slot: int, values: list[int]
+) -> Optional[int]:
+    if not values:
+        return None
+    digest = hashlib.sha256(f"{seed}:{prompt_key}:{slot}".encode("utf-8")).digest()
+    return int(values[int.from_bytes(digest[:4], "big") % len(values)])
+
+
+def _append_jsonl(path: Path, records: list[dict[str, Any]]) -> None:
+    if not records:
+        return
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("a", encoding="utf-8") as f:
+        for rec in records:
+            f.write(json.dumps(rec, ensure_ascii=False) + "\n")
+        f.flush()
+        os.fsync(f.fileno())
+
+
+def _write_jsonl_atomic(path: Path, records: Iterable[dict[str, Any]]) -> None:
+    path = Path(path)
+    tmp = path.with_name(path.name + f".{os.getpid()}.tmp")
+    with tmp.open("w", encoding="utf-8") as f:
+        for rec in records:
+            f.write(json.dumps(rec, ensure_ascii=False) + "\n")
+        f.flush()
+        os.fsync(f.fileno())
+    tmp.replace(path)
+
+
 def run_rft(args, *, generator=None, contamination_filter=_UNSET) -> dict[str, Any]:
-    """Generate, filter, mix replay, and write stage3c_rft.jsonl + manifest."""
+    """Generate, filter, mix replay, and write stage3c_rft.jsonl + manifest.
+
+    P1-14/P1-15/P1-16/P2-15/B3 additions:
+      - all v3 math tags + eval_task/tier/difficulty metadata, min CoT tokens,
+        dedup kept traces, multi-user pairing, think_mode none nested rejection;
+      - incremental JSONL append + atomic checkpoint + --resume;
+      - per-rollout mixed-R generation tagged in records + manifest;
+      - zero-cost preference pair emission from hygiene-clean wrong rollouts.
+    """
     out_dir = Path(args.out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
+    early_frac = float(getattr(args, "replay_3a_frac", 0.0))
+    if not (0.0 <= early_frac < 1.0):
+        raise ValueError(
+            f"replay_3a_frac must be in [0.0, 1.0) (got {early_frac}); "
+            "cannot divide by 1-replay_frac"
+        )
 
     if contamination_filter is _UNSET:
         if args.no_decontam:
             cf: Optional[ContaminationFilter] = None
         else:
-            tasks = [t.strip() for t in args.eval_tasks.split(",") if t.strip()]
+            tasks = [t.strip() for t in str(args.eval_tasks or "").split(",") if t.strip()]
+            if not tasks:
+                raise SystemExit(
+                    "error: --eval-tasks is empty while decontamination is enabled; "
+                    "refusing to silently disable decontamination (pass --no-decontam "
+                    "to opt out explicitly)"
+                )
             cf = p3.build_contamination_filter(
                 eval_tasks=tasks,
                 eval_cache_dir=args.eval_cache_dir,
                 limit_per_task=args.eval_limit_per_task,
                 ngram_size=args.decontam_ngram,
                 overlap_threshold=args.decontam_threshold,
+                fail_closed=True,
             )
     else:
         cf = contamination_filter
@@ -1042,6 +1592,17 @@ def run_rft(args, *, generator=None, contamination_filter=_UNSET) -> dict[str, A
     think_mode = str(getattr(args, "think_mode", "optional"))
     if think_mode not in THINK_MODES:
         raise SystemExit(f"error: --think-mode must be one of {THINK_MODES}, got {think_mode!r}")
+    min_cot_tokens = max(0, int(getattr(args, "min_cot_tokens", 0) or 0))
+    raw_mixed_r = str(getattr(args, "mixed_r_values", "") or "").strip()
+    mixed_r_values: list[int] = []
+    if raw_mixed_r:
+        try:
+            mixed_r_values = sorted({int(v.strip()) for v in raw_mixed_r.split(",") if v.strip()})
+        except ValueError:
+            raise SystemExit(f"error: --mixed-r-values must be comma-separated ints, got {raw_mixed_r!r}")
+        if not mixed_r_values or any(v <= 0 for v in mixed_r_values):
+            raise SystemExit(f"error: --mixed-r-values must contain positive ints, got {raw_mixed_r!r}")
+
     prompts = load_prompts(
         prompt_files,
         contamination_filter=cf,
@@ -1054,11 +1615,87 @@ def run_rft(args, *, generator=None, contamination_filter=_UNSET) -> dict[str, A
     if not prompts:
         raise SystemExit("error: no usable RFT prompts (check --prompts/--from-stage3b/--synthetic)")
 
+    resume = bool(getattr(args, "resume", False))
+    partial_path = out_dir / "stage3c_rft.rows.jsonl"
+    ckpt_path = out_dir / "stage3c_rft_checkpoint.json"
+    emit_pref_arg = str(getattr(args, "emit_preferences", "") or "").strip()
+    prefs_path = Path(emit_pref_arg) if emit_pref_arg else None
+    dump_rej_arg = getattr(args, "dump_rejected", "")
+    rej_path: Optional[Path] = None
+    if isinstance(dump_rej_arg, str) and dump_rej_arg:
+        rej_path = (
+            out_dir / "stage3c_rft_rejected.jsonl"
+            if dump_rej_arg == "__AUTO__"
+            else Path(dump_rej_arg)
+        )
+    # B3: `--dump-rejected <path>` with no `--emit-preferences` acts as a
+    # preference-pair dump alias (verified hygiene-clean wrong rollouts).
+    dump_as_preferences = rej_path is not None and prefs_path is None
+    pairs_path = prefs_path if prefs_path is not None else (rej_path if dump_as_preferences else None)
+
+    defaults = {
+        "prompts_seen": 0,
+        "total_rollouts": 0,
+        "correct_rollouts": 0,
+        "prompts_with_any_correct": 0,
+        "traj_rejected": 0,
+        "outcome_rejected": 0,
+        "correct_overflow": 0,
+        "multi_turn_dropped_history_turns": 0,
+        "multi_turn_mid_truncated_prompts": 0,
+        "overflow_unrepresentable_dropped": 0,
+        "preference_pairs_emitted": 0,
+    }
+    c = dict(defaults)
+    kept_records: list[dict[str, Any]] = []
+    kept_lens: list[int] = []
+    all_lens: list[int] = []
+    prompt_sources: Counter[str] = Counter()
+    reject_reasons: Counter[str] = Counter()
+    processed_keys: set[str] = set()
+    resumed_used = False
+    if resume and ckpt_path.is_file() and partial_path.is_file():
+        try:
+            state = json.loads(ckpt_path.read_text(encoding="utf-8"))
+            kept_records = list(p3.iter_jsonl_rows(partial_path))
+            processed_keys = set(state.get("processed_keys", []))
+            c.update({k: int(v) for k, v in (state.get("counters") or {}).items() if k in c})
+            kept_lens = [int(x) for x in state.get("kept_lens", [])]
+            all_lens = [int(x) for x in state.get("all_lens", [])]
+            prompt_sources = Counter(state.get("prompt_sources") or {})
+            reject_reasons = Counter(state.get("reject_reasons") or {})
+            resumed_used = True
+        except Exception as exc:
+            print(f"[rft][warn] failed to load resume checkpoint ({exc}); starting fresh", flush=True)
+            kept_records = []
+            processed_keys = set()
+            c = dict(defaults)
+            kept_lens = []
+            all_lens = []
+            prompt_sources = Counter()
+            reject_reasons = Counter()
+    if not resumed_used:
+        for path in (partial_path, ckpt_path):
+            if path.exists():
+                path.unlink()
+        if prefs_path is not None:
+            prefs_path.parent.mkdir(parents=True, exist_ok=True)
+            prefs_path.write_text("", encoding="utf-8")
+        if dump_as_preferences and rej_path is not None and rej_path != prefs_path:
+            rej_path.parent.mkdir(parents=True, exist_ok=True)
+            rej_path.write_text("", encoding="utf-8")
+        elif rej_path is not None and not dump_as_preferences:
+            rej_path.parent.mkdir(parents=True, exist_ok=True)
+            rej_path.write_text("", encoding="utf-8")
+
+    pending_prompts = [rp for rp in prompts if _rft_prompt_run_key(rp) not in processed_keys]
+
     if generator is None:
         generator = RolloutGenerator(
             args.ckpt,
             variant=args.variant,
             num_loops=args.num_loops,
+            mixed_r_values=mixed_r_values or None,
             dtype=args.dtype,
             device=args.device,
             batch_size=args.batch_size,
@@ -1073,65 +1710,94 @@ def run_rft(args, *, generator=None, contamination_filter=_UNSET) -> dict[str, A
     count_tokens = _resolve_count_tokens(generator)
     max_rollout_tokens = args.max_rollout_tokens or args.max_new_tokens
     wrap = not args.no_prompt_wrapper
+    pad_loop = int(args.num_loops) if args.num_loops is not None else None
 
-    kept_records: list[dict[str, Any]] = []
-    prompts_seen = 0
-    total_rollouts = 0
-    correct_rollouts = 0
-    prompts_with_any_correct = 0
-    traj_rejected = 0
-    outcome_rejected = 0
-    correct_overflow = 0
-    multi_turn_dropped_history_turns = 0
-    multi_turn_mid_truncated_prompts = 0
-    overflow_unrepresentable_dropped = 0
-    reject_reasons: Counter[str] = Counter()
-    kept_lens: list[int] = []
-    all_lens: list[int] = []
-    prompt_sources: Counter[str] = Counter()
+    def _save_checkpoint() -> None:
+        state = {
+            "version": 1,
+            "processed_keys": sorted(processed_keys),
+            "counters": dict(c),
+            "kept_lens": kept_lens,
+            "all_lens": all_lens,
+            "prompt_sources": dict(prompt_sources),
+            "reject_reasons": dict(reject_reasons),
+        }
+        p3._atomic_write_text(ckpt_path, json.dumps(state))
+
+    def _call_detailed(convs, loops):
+        fn = generator.generate_chat_with_loops
+        import inspect
+
+        try:
+            sig = inspect.signature(fn)
+            if "rollout_loops" in sig.parameters:
+                return fn(convs, rollout_loops=loops)
+            return fn(convs)
+        except TypeError:
+            return fn(convs)
 
     chunk_size = max(1, int(args.batch_size))
     max_kept_rows = int(getattr(args, "max_kept_rows", 0) or 0)
-    for i in range(0, len(prompts), chunk_size):
+    for i in range(0, len(pending_prompts), chunk_size):
         if max_kept_rows > 0 and len(kept_records) >= max_kept_rows:
-            # Yield cap reached: stop generating early (clean, configurable yield).
             break
-        chunk = prompts[i : i + chunk_size]
+        chunk = pending_prompts[i : i + chunk_size]
+        prompt_keys = [_rft_prompt_run_key(rp) for rp in chunk]
+        chunk_loops: list[list[Optional[int]]] = []
+        for key in prompt_keys:
+            if mixed_r_values:
+                chunk_loops.append(
+                    [
+                        _stable_mixed_r(args.seed, key, slot, mixed_r_values)
+                        for slot in range(int(args.num_samples))
+                    ]
+                )
+            else:
+                chunk_loops.append([pad_loop] * int(args.num_samples))
+
         gen_prompts = [build_generation_prompt(rp, wrap=wrap) for rp in chunk]
         if multi_turn:
             conversations = [build_generation_messages(rp, wrap=wrap) for rp in chunk]
-            if not hasattr(generator, "generate_chat"):
-                # Fail clearly instead of silently writing records whose history
-                # was never conditioned on (train/eval mismatch).
+        else:
+            conversations = [[{"role": "user", "content": gp}] for gp in gen_prompts]
+        write_conversations, dropped_turns, mid_truncated, overflow_flags = (
+            _effective_conversations(generator, conversations)
+        )
+        c["multi_turn_dropped_history_turns"] += dropped_turns
+        c["multi_turn_mid_truncated_prompts"] += mid_truncated
+
+        loops_returned: Optional[list[list[Optional[int]]]] = None
+        use_detailed = bool(mixed_r_values) and hasattr(generator, "generate_chat_with_loops")
+        if use_detailed:
+            if multi_turn and not hasattr(generator, "generate_chat"):
                 raise ValueError(
                     "--multi-turn requires a generator with generate_chat() so the "
                     "preserved history is actually conditioned on during generation; "
                     "refusing to emit multi-turn records the model never saw"
                 )
-            # P1-8: truncate at the message level exactly like
-            # chat.format_chat_prompt_ids does internally, so the written records
-            # match the history the model actually conditioned on.
-            write_conversations, dropped_turns, mid_truncated, overflow_flags = (
-                _effective_conversations(generator, conversations)
-            )
-            multi_turn_dropped_history_turns += dropped_turns
-            multi_turn_mid_truncated_prompts += mid_truncated
+            det = _call_detailed(write_conversations, chunk_loops)
+            if isinstance(det, tuple) and len(det) == 2:
+                chunk_rollouts, loops_returned = det
+            else:
+                chunk_rollouts = det
+                loops_returned = chunk_loops
+        elif multi_turn:
+            if not hasattr(generator, "generate_chat"):
+                raise ValueError(
+                    "--multi-turn requires a generator with generate_chat() so the "
+                    "preserved history is actually conditioned on during generation; "
+                    "refusing to emit multi-turn records the model never saw"
+                )
             chunk_rollouts = generator.generate_chat(write_conversations)
         else:
-            # P2-11: single-turn prompts go through the same message-level
-            # truncation so their written records also match the conditioned
-            # prompt (chat.format_chat_prompt_ids truncates over-long prompts).
-            conversations = [[{"role": "user", "content": gp}] for gp in gen_prompts]
-            write_conversations, _dropped, mid_truncated, overflow_flags = (
-                _effective_conversations(generator, conversations)
-            )
-            multi_turn_mid_truncated_prompts += mid_truncated
             chunk_rollouts = generator.generate(
                 [wc[-1]["content"] if wc else gp for wc, gp in zip(write_conversations, gen_prompts)]
             )
-        for rp, write_conv, overflow, rollouts in zip(
-            chunk, write_conversations, overflow_flags, chunk_rollouts
+
+        for idx, (rp, write_conv, overflow, rollouts) in enumerate(
+            zip(chunk, write_conversations, overflow_flags, chunk_rollouts)
         ):
+            pkey = prompt_keys[idx]
             res = filter_prompt_rollouts(
                 rollouts,
                 task=rp.task,
@@ -1141,28 +1807,49 @@ def run_rft(args, *, generator=None, contamination_filter=_UNSET) -> dict[str, A
                 max_tokens=max_rollout_tokens,
                 count_tokens=count_tokens,
                 think_mode=think_mode,
+                min_cot_tokens=min_cot_tokens,
             )
-            traj_rejected += res["traj_rejected"]
-            outcome_rejected += res["outcome_rejected"]
-            correct_overflow += res["correct_overflow"]
+            if overflow:
+                # P2-12/P2-15: exclude the entire unrepresentable prompt from all
+                # outcome/accounting stats consistently (never inflate correctness),
+                # and do NOT emit preference pairs for a context never conditioned on.
+                c["overflow_unrepresentable_dropped"] += len(res["kept"])
+                processed_keys.add(pkey)
+                _save_checkpoint()
+                continue
+            c["prompts_seen"] += 1
+            c["total_rollouts"] += len(rollouts)
+            c["correct_rollouts"] += res["correct_total"]
+            if res["correct_total"] > 0:
+                c["prompts_with_any_correct"] += 1
+            c["traj_rejected"] += res["traj_rejected"]
+            c["outcome_rejected"] += res["outcome_rejected"]
+            c["correct_overflow"] += res["correct_overflow"]
             reject_reasons.update(res["reject_reasons"])
             all_lens.extend(res["all_lens"])
             prompt_sources[rp.source] += 1
-            if overflow:
-                # P2-12 / P2-072: a record whose conditioned prompt cannot be represented
-                # as a verbatim message list is dropped; it must NOT inflate correctness
-                # stats or deflate pass@1 / pass@n denominators (`prompts_seen`, `total_rollouts`).
-                overflow_unrepresentable_dropped += len(res["kept"])
-                continue
-            prompts_seen += 1
-            total_rollouts += len(rollouts)
-            correct_rollouts += res["correct_total"]
-            if res["correct_total"] > 0:
-                prompts_with_any_correct += 1
             kept_lens.extend(res["kept_lens"])
+
+            loops_for_prompt = (
+                loops_returned[idx]
+                if loops_returned is not None and idx < len(loops_returned)
+                else chunk_loops[idx]
+            )
+            text_to_loop: dict[str, Optional[int]] = {}
+            for slot, text in enumerate(rollouts):
+                value = (
+                    loops_for_prompt[slot]
+                    if slot < len(loops_for_prompt)
+                    else pad_loop
+                )
+                text_to_loop.setdefault(p3._clean_text(text), value)
+
+            new_records: list[dict[str, Any]] = []
             for text in res["kept"]:
-                # P1-8: write back the POST-truncation conversation (what the model
-                # actually conditioned on), not the pre-truncation full history.
+                loop_val = text_to_loop.get(
+                    p3._clean_text(text),
+                    loops_for_prompt[0] if loops_for_prompt else pad_loop,
+                )
                 out_msgs: list[dict[str, str]] = [dict(m) for m in write_conv]
                 out_msgs.append({"role": "assistant", "content": text})
                 history_turns = max(0, len(write_conv) - 1)
@@ -1170,28 +1857,82 @@ def run_rft(args, *, generator=None, contamination_filter=_UNSET) -> dict[str, A
                     str(m.get("role", "")).strip().lower() == "assistant"
                     for m in write_conv[:-1]
                 )
-                kept_records.append(
+                rec = {
+                    "messages": out_msgs,
+                    "source": f"rft_{rp.task}",
+                    "has_think": "<think>" in text.lower(),
+                    "supervise_last_assistant_only": bool(history_assistant_turns),
+                    "rollout_loops": loop_val,
+                    "num_loops": loop_val,
+                    "rft": {
+                        "task": rp.task,
+                        "target": rp.answer,
+                        "prompt_source": rp.source,
+                        "eval_task": rp.eval_task or rp.task,
+                        "tier": rp.tier,
+                        "difficulty": rp.difficulty,
+                        "loops": loop_val,
+                        "num_loops": loop_val,
+                        "R": loop_val,
+                        "multi_turn": history_turns > 0,
+                        "history_turns": history_turns,
+                    },
+                }
+                new_records.append(rec)
+            kept_records.extend(new_records)
+            _append_jsonl(partial_path, new_records)
+
+            prompt_text = write_conv[-1]["content"] if write_conv else gen_prompts[idx]
+            if pairs_path is not None and res["kept"] and res["wrong_clean"]:
+                pref_records: list[dict[str, Any]] = []
+                for chosen in res["kept"]:
+                    for wrong in res["wrong_clean"]:
+                        pref_records.append(
+                            {
+                                "prompt": prompt_text,
+                                "chosen": chosen,
+                                "rejected": wrong,
+                                "task": rp.task,
+                                "target": rp.answer,
+                                "think_mode": think_mode,
+                            }
+                        )
+                _append_jsonl(pairs_path, pref_records)
+                c["preference_pairs_emitted"] += len(pref_records)
+
+            if rej_path is not None and (not dump_as_preferences) and res.get("rejected_details"):
+                rej_records = [
                     {
-                        "messages": out_msgs,
-                        "source": f"rft_{rp.task}",
-                        "has_think": "<think>" in text.lower(),
-                        # P1-8: unverified history assistant turns must NOT be
-                        # supervised; train_sft.py honors this flag in loss masking
-                        # (only the final, oracle-verified assistant turn is trained).
-                        "supervise_last_assistant_only": bool(history_assistant_turns),
-                        "rft": {
-                            "task": rp.task,
-                            "target": rp.answer,
-                            "prompt_source": rp.source,
-                            # P2-11: multi_turn reflects the WRITTEN record (post-
-                            # truncation history), not the mined prompt.
-                            "multi_turn": history_turns > 0,
-                            "history_turns": history_turns,
-                        },
+                        "prompt": prompt_text,
+                        "text": d.get("text", ""),
+                        "reason": d.get("reason", ""),
+                        "hygiene_clean": bool(d.get("hygiene_clean", False)),
+                        "task": rp.task,
+                        "target": rp.answer,
+                        "think_mode": think_mode,
                     }
-                )
+                    for d in res["rejected_details"]
+                ]
+                _append_jsonl(rej_path, rej_records)
+            elif dump_as_preferences and not (res["kept"] and res["wrong_clean"]) and res.get("rejected_details"):
+                rej_records = [
+                    {
+                        "prompt": prompt_text,
+                        "text": d.get("text", ""),
+                        "reason": d.get("reason", ""),
+                        "hygiene_clean": bool(d.get("hygiene_clean", False)),
+                        "task": rp.task,
+                        "target": rp.answer,
+                        "think_mode": think_mode,
+                    }
+                    for d in res["rejected_details"]
+                ]
+                _append_jsonl(rej_path, rej_records)
+
+            processed_keys.add(pkey)
+            _save_checkpoint()
         print(
-            f"[rft] {min(i + chunk_size, len(prompts))}/{len(prompts)} prompts: "
+            f"[rft] {min(i + chunk_size, len(pending_prompts))}/{len(pending_prompts)} prompts: "
             f"kept {len(kept_records)} rows so far",
             flush=True,
         )
@@ -1204,6 +1945,10 @@ def run_rft(args, *, generator=None, contamination_filter=_UNSET) -> dict[str, A
     replay_stats: dict[str, Any]
     out_path = out_dir / "stage3c_rft.jsonl"
     frac = float(args.replay_3a_frac)
+    if frac >= 1.0:
+        raise ValueError(
+            f"replay_3a_frac must be < 1.0 (got {frac}); cannot divide by 1-frac"
+        )
     if abort_empty:
         replay_stats = {
             "status": "aborted_kept_rows_zero",
@@ -1272,15 +2017,11 @@ def run_rft(args, *, generator=None, contamination_filter=_UNSET) -> dict[str, A
                 else 0.0,
             }
         else:
-            with out_path.open("w", encoding="utf-8") as f:
-                for rec in kept_records:
-                    f.write(json.dumps(rec, ensure_ascii=False) + "\n")
+            _write_jsonl_atomic(out_path, kept_records)
             replay_stats = {"status": "skipped_no_stage3a", "replay_3a_frac_requested": frac}
             print("[rft][warn] no stage3a.jsonl found; writing RFT rows without replay", flush=True)
     else:
-        with out_path.open("w", encoding="utf-8") as f:
-            for rec in kept_records:
-                f.write(json.dumps(rec, ensure_ascii=False) + "\n")
+        _write_jsonl_atomic(out_path, kept_records)
         replay_stats = {
             "status": "disabled" if frac <= 0.0 else "skipped_no_kept_rows",
             "replay_3a_frac_requested": frac,
@@ -1292,6 +2033,7 @@ def run_rft(args, *, generator=None, contamination_filter=_UNSET) -> dict[str, A
         "ckpt": args.ckpt,
         "variant": args.variant,
         "num_loops": args.num_loops,
+        "mixed_r_values": list(mixed_r_values),
         "dtype": args.dtype,
         "num_samples": args.num_samples,
         "temperature": args.temperature,
@@ -1300,32 +2042,38 @@ def run_rft(args, *, generator=None, contamination_filter=_UNSET) -> dict[str, A
         "max_new_tokens": args.max_new_tokens,
         "max_per_prompt": args.max_per_prompt,
         "max_rollout_tokens": max_rollout_tokens,
+        "min_cot_tokens": min_cot_tokens,
         "think_mode": think_mode,
         "synthetic_min_frac": float(getattr(args, "synthetic_min_frac", 0.0)),
         "max_kept_rows": max_kept_rows,
-        "prompts_seen": prompts_seen,
-        "total_rollouts": total_rollouts,
-        "correct_rollouts": correct_rollouts,
-        "pass_at_1": round(correct_rollouts / float(total_rollouts), 6) if total_rollouts else 0.0,
-        "pass_at_n": round(prompts_with_any_correct / float(prompts_seen), 6) if prompts_seen else 0.0,
+        "prompts_seen": c["prompts_seen"],
+        "total_rollouts": c["total_rollouts"],
+        "correct_rollouts": c["correct_rollouts"],
+        "pass_at_1": round(c["correct_rollouts"] / float(c["total_rollouts"]), 6)
+        if c["total_rollouts"]
+        else 0.0,
+        "pass_at_n": round(c["prompts_with_any_correct"] / float(c["prompts_seen"]), 6)
+        if c["prompts_seen"]
+        else 0.0,
         "pass_at_n_n": args.num_samples,
-        "prompts_with_any_correct": prompts_with_any_correct,
-        "traj_rejected": traj_rejected,
-        "outcome_rejected": outcome_rejected,
-        "correct_overflow": correct_overflow,
+        "prompts_with_any_correct": c["prompts_with_any_correct"],
+        "traj_rejected": c["traj_rejected"],
+        "outcome_rejected": c["outcome_rejected"],
+        "correct_overflow": c["correct_overflow"],
         "reject_reasons": dict(reject_reasons),
         "kept_rows": len(kept_records),
+        "preference_pairs_emitted": c["preference_pairs_emitted"],
         "kept_assistant_token_percentiles": p3._token_percentiles(kept_lens),
         "rollout_token_percentiles": p3._token_percentiles(all_lens),
         "prompt_sources": dict(prompt_sources),
         "multi_turn": multi_turn,
         # P1-8: history turns dropped by the prompt-budget truncation (records
         # write back the post-truncation history the model conditioned on).
-        "multi_turn_dropped_history_turns": multi_turn_dropped_history_turns,
-        "multi_turn_mid_truncated_prompts": multi_turn_mid_truncated_prompts,
+        "multi_turn_dropped_history_turns": c["multi_turn_dropped_history_turns"],
+        "multi_turn_mid_truncated_prompts": c["multi_turn_mid_truncated_prompts"],
         # P2-11: kept rollouts dropped because their conditioned prompt could not
         # be represented as a verbatim message list (pathological overflow).
-        "overflow_unrepresentable_dropped": overflow_unrepresentable_dropped,
+        "overflow_unrepresentable_dropped": c["overflow_unrepresentable_dropped"],
         "replay": replay_stats,
         "definitions": {
             "pass_at_1": "correct_rollouts / total_rollouts (per-rollout accuracy)",
@@ -1333,11 +2081,11 @@ def run_rft(args, *, generator=None, contamination_filter=_UNSET) -> dict[str, A
         },
     }
     manifest_path = out_dir / "stage3c_rft_manifest.json"
-    manifest_path.write_text(json.dumps(manifest, indent=2), encoding="utf-8")
+    p3._atomic_write_text(manifest_path, json.dumps(manifest, indent=2))
     if abort_empty:
         raise SystemExit(
-            f"error: kept_rows == 0 after filtering {total_rollouts} rollouts from "
-            f"{prompts_seen} prompts (pass@1={manifest['pass_at_1']:.4f}, "
+            f"error: kept_rows == 0 after filtering {c['total_rollouts']} rollouts from "
+            f"{c['prompts_seen']} prompts (pass@1={manifest['pass_at_1']:.4f}, "
             f"pass@{args.num_samples}={manifest['pass_at_n']:.4f}); refusing to write an "
             f"empty {out_path}. diagnostic manifest: {manifest_path}. "
             f"pass --allow-empty to override."
@@ -1345,7 +2093,6 @@ def run_rft(args, *, generator=None, contamination_filter=_UNSET) -> dict[str, A
     print(f"[rft] wrote {len(kept_records)} kept rows -> {out_path}", flush=True)
     print(f"[rft] manifest -> {manifest_path}", flush=True)
     return manifest
-
 
 # ---------------------------------------------------------------------------
 # CLI
@@ -1396,6 +2143,10 @@ def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
                    help="Max kept correct traces per prompt (shortest preferred).")
     p.add_argument("--max-rollout-tokens", type=int, default=None,
                    help="Trajectory-filter length cap (default: --max-new-tokens).")
+    p.add_argument("--min-cot-tokens", type=int, default=3,
+                   help="Minimum reasoning/CoT tokens required for kept math rollouts "
+                        "(default: 3, >1, so answer-only traces do not dominate shorter-"
+                        "first selection; 0 disables). P1-14.")
     p.add_argument("--think-mode", type=str, default="optional", choices=list(THINK_MODES),
                    help="<think> contract for kept rollouts (matches reasoning_tasks): "
                         "'optional' = strict tag balance (legacy); 'none' = plain `#### N` "
@@ -1407,6 +2158,19 @@ def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
     p.add_argument("--allow-empty", action="store_true",
                    help="Allow kept_rows == 0 to exit 0 and write an empty "
                         "stage3c_rft.jsonl (default: hard failure with a diagnostic).")
+    p.add_argument("--resume", action="store_true",
+                   help="Resume from stage3c_rft_checkpoint.json / partial rows JSONL "
+                        "(incremental append + checkpoint survives preemption).")
+    p.add_argument("--mixed-r-values", type=str, default="",
+                   help="Comma-separated per-rollout loop values (e.g. 4,6,8) for mixed-R "
+                        "sampling; each generated rollout is tagged with its R.")
+    p.add_argument("--dump-rejected", nargs="?", const="__AUTO__", default="",
+                   help="Write all rejected rollouts (with reason/hygiene_clean) to this "
+                        "JSONL path (omit path for <out-dir>/stage3c_rft_rejected.jsonl).")
+    p.add_argument("--emit-preferences", type=str, default="",
+                   help="Write hygiene-clean preference pairs (prompt, chosen, rejected, "
+                        "task, target, think_mode) from already-verified wrong rollouts to "
+                        "this JSONL path at zero extra generation cost (B3).")
     # Replay
     p.add_argument("--replay-3a-frac", type=p3._replay_frac_type, default=0.15,
                    help="Fraction of the FINAL stage3c_rft.jsonl drawn from stage3a.jsonl "

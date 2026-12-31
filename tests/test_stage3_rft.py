@@ -381,6 +381,7 @@ def _rft_args(tmp_path: Path, prompts_file: Path, extra: list[str]) -> list[str]
         "--batch-size", "2",
         "--num-samples", "3",
         "--max-per-prompt", "2",
+        "--min-cot-tokens", "0",
         "--seed", "42",
     ] + extra
 
@@ -471,7 +472,10 @@ def test_run_rft_end_to_end_stub_generator(tmp_path: Path):
         assert r["rft"]["task"] == "gsm8k"
     kept_texts = sorted(r["messages"][1]["content"] for r in rft_rows)
     assert "#### 4" in kept_texts
-    assert kept_texts.count("#### 5") == 2  # 10/2 prompt kept 2 of its 3 correct traces
+    # P1-14: duplicate correct texts are deduped, so the two identical "#### 5"
+    # rollouts collapse to one kept row (the distinct think trace is the other).
+    assert kept_texts.count("#### 5") == 1
+    assert len(rft_rows) == 4
     # The 3+3 prompt contributed no rows (all rollouts rejected).
     assert all("3+3" not in r["messages"][0]["content"] for r in rft_rows)
 
@@ -911,6 +915,7 @@ def test_mining_end_to_end_from_mixed_stage3b(tmp_path: Path):
         "--from-stage3b", str(tmp_path),
         "--no-decontam",
         "--replay-3a-frac", "0.0",
+        "--min-cot-tokens", "0",
         "--batch-size", "2",
         "--num-samples", "2",
     ])
