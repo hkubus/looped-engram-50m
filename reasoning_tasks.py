@@ -31,6 +31,11 @@ from pathlib import Path
 from typing import Any, Iterable, Optional
 
 from eval_reasoning import (
+    _extract_last_boxed as _er_extract_last_boxed,
+    _NUM_RE as _ER_NUM_RE,
+    _strict_bool_line,
+    _strict_choice_line,
+    _strict_yes_no_line,
     extract_answer,
     format_task_prompt,
     is_correct,
@@ -1550,28 +1555,10 @@ _RAW_ANSWER_IS_RE = re.compile(
 
 def _raw_last_boxed(text: str) -> str:
     """Content of the last balanced `\\boxed{...}` with depth counting (mirrors
-    eval_reasoning._extract_last_boxed), walking backwards over earlier occurrences
-    if the rightmost `\\boxed{` is unclosed. Returns "" when absent or all unbalanced."""
-    marker = "\\boxed{"
-    search_end = len(text)
-    while search_end > 0:
-        idx = text.rfind(marker, 0, search_end)
-        if idx == -1:
-            return ""
-        start = idx + len(marker)
-        depth = 1
-        pos = start
-        while pos < len(text) and depth > 0:
-            ch = text[pos]
-            if ch == "{":
-                depth += 1
-            elif ch == "}":
-                depth -= 1
-            pos += 1
-        if depth == 0:
-            return text[start : pos - 1].strip()
-        search_end = idx
-    return ""
+    eval_reasoning._extract_last_boxed; single-pass O(N) brace scan). Returns ""
+    when absent or all unbalanced."""
+    boxed = _er_extract_last_boxed(text)
+    return boxed if boxed is not None else ""
 
 
 _NUMERIC_GUARDED_TASKS = ("gsm8k", "svamp", "math500")
@@ -1579,17 +1566,79 @@ _PLAIN_NUM_RE = re.compile(r"[-+]?(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?")
 
 
 def tail_has_huge_plain_number(text: str) -> bool:
-    """extract_numeric_answer's answer-is / last-line / _last_number_in fallbacks feed
-    plain digit runs (no exponents) into normalize_number, where a very long run blows
-    up int->str conversion. Scan only the post-think tail (never the <think> CoT)."""
-    cleaned = strip_thinking(text or "")
+    """True when the extracted answer candidate contains an over-long plain digit
+    run (normalize_number would choke on int->str).
+
+    Scoped to the answer candidate itself (#### tail / \\boxed{} / "answer is" /
+    last answer line), never arbitrary post-think prose or <think> CoT. Callers
+    normally pass raw_answer_candidate(...) directly.
+    """
+    if not text:
+        return False
+    cleaned = strip_thinking(str(text))
     if not cleaned:
         return False
-    for m in _PLAIN_NUM_RE.finditer(cleaned):
+    hash_matches = _RAW_HASH_RE.findall(cleaned)
+    if hash_matches:
+        candidate = hash_matches[-1].strip()
+    else:
+        boxed = _raw_last_boxed(cleaned)
+        if boxed:
+            candidate = boxed
+        else:
+            lines = [ln.strip() for ln in cleaned.splitlines() if ln.strip()]
+            candidate = ""
+            for line in reversed(lines):
+                ans_m = _RAW_ANSWER_IS_RE.findall(line)
+                if ans_m:
+                    candidate = ans_m[-1].strip()
+                    break
+            if not candidate:
+                candidate = lines[-1] if lines else ""
+    for m in _PLAIN_NUM_RE.finditer(candidate):
         digits = re.sub(r"\D", "", _decimal_preprocessed(m.group(0)))
         if len(digits) > _MAX_SAFE_NUMERIC_CHARS:
             return True
     return False
+
+
+_PURE_NUM_CAND_RE = re.compile(
+    r"^[\s\$€£\"'`]*[-+]?(?:(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?(?:[eE][-+]?\d+)?)%?[\"'`\s]*$"
+)
+_LATEX_FRAC_CHARS_RE = re.compile(r"^[\s+\-\.\d{},]+$")
+
+
+def _looks_pure_latex_fraction(cand: str) -> bool:
+    s = cand.strip()
+    if not s:
+        return False
+    sign = s[0] in "+-"
+    body = s[1:] if sign else s
+    for macro in ("\\dfrac", "\\tfrac", "\\frac"):
+        if body.startswith(macro):
+            rest = body[len(macro) :]
+            rest = rest.replace("\\frac", "").replace("\\dfrac", "").replace("\\tfrac", "")
+            return bool(rest) and bool(_LATEX_FRAC_CHARS_RE.match(rest))
+    return False
+
+
+def _narrow_numeric_candidate(raw: str) -> str:
+    """Return the raw substring normalize_number/_last_number_in would evaluate.
+
+    Pure numeric/scientific candidates and LaTeX fractions stay whole so the DoS
+    guard sees dangerous exponents. Otherwise mirror the last-number fallback, so
+    trailing prose like `42, see fig(2)` narrows to `2` instead of letting the
+    prose function call `fig(` trip dangerous-numerics.
+    """
+    cand = str(raw or "").strip()
+    if not cand:
+        return ""
+    if _PURE_NUM_CAND_RE.match(cand) or _looks_pure_latex_fraction(cand):
+        return cand
+    nums = _ER_NUM_RE.findall(cand)
+    if nums:
+        return nums[-1]
+    return cand
 
 
 def raw_answer_candidate(eval_task: str, response: str) -> str:
@@ -1598,12 +1647,11 @@ def raw_answer_candidate(eval_task: str, response: str) -> str:
     scanning, no Decimal/sympy).
 
     gsm8k/svamp prefer the `####` tail over `\\boxed{}`; math500 prefers `\\boxed{}`
-    over the `####` tail. Boxed content is extracted with balanced-brace depth
-    counting (matching eval_reasoning._extract_last_boxed) so nested payloads are
-    seen whole. bbh_*/mmlu_pro never reach numeric evaluation, so they return ""
-    (no guard needed). Scoping the DoS guard to this candidate (instead of the full
-    response) keeps legitimate CoT citations like `6.022e23` or `2^{2024}` inside
-    <think>...</think> from being flagged.
+    over the `####` tail. Boxed/hash payloads are returned whole (so nested
+    dangerous expressions are seen). The "answer is" and bare last-line fallbacks
+    are narrowed to the numeric candidate that extraction would evaluate, keeping
+    trailing prose such as `fig(2)` out of the dangerous-numerics guard. bbh_*/
+    mmlu_pro never reach numeric evaluation, so they return "".
     """
     cleaned = strip_thinking(response or "")
     if not cleaned:
@@ -1628,8 +1676,8 @@ def raw_answer_candidate(eval_task: str, response: str) -> str:
     for line in reversed(lines):
         ans_m = _RAW_ANSWER_IS_RE.findall(line)
         if ans_m:
-            return ans_m[-1].strip()
-    return lines[-1] if lines else ""
+            return _narrow_numeric_candidate(ans_m[-1].strip())
+    return _narrow_numeric_candidate(lines[-1]) if lines else ""
 
 
 def _non_think_word_count(text: str) -> tuple[int, int]:
@@ -1670,28 +1718,42 @@ class RewardBreakdown:
 
 
 _CHAR_SINGLE_REPEAT_RE = re.compile(r"(.)\1{23,}")
+_MAX_REPEAT_PERIOD = 80
+_NUMERIC_LITERAL_SPAN_RE = re.compile(
+    r"(?<![A-Za-z0-9_.])[-+]?(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?(?![A-Za-z0-9_.])"
+)
+
+
+def _span_is_normalizable_number(line: str, start: int, end: int) -> bool:
+    """True when [start, end) lies inside a valid normalizable numeric literal."""
+    for m in _NUMERIC_LITERAL_SPAN_RE.finditer(line):
+        if m.start() <= start and m.end() >= end:
+            return normalize_number(m.group(0)) is not None
+    return False
 
 
 def _has_repeated_substring_loop(text: str) -> bool:
     """Linear-time detector for a non-whitespace substring of length 2..80 repeated >=5 times
-    consecutively on a single line with total length >=30 (matches `(.{2,80}?)\\1{4,}`)."""
+    consecutively on a single line with total length >=30 (matches `(.{2,80}?)\1{4,}`).
+
+    Whitespace/punctuation-only repeated runs are exempt; the period is capped at 80.
+    """
     for ln in text.splitlines():
         n = len(ln)
         if n < 30:
             continue
-        # Any valid match has L in [2, 80], k >= 5, k*L >= 30, so (k-1)*L >= 24 (for L>=6)
-        # or >= 25 (for L in 2..5). Thus at least 19 consecutive positions satisfy
-        # ln[p:p+6] == ln[p+L:p+L+6]. Stepping by 16 guarantees hitting every valid match.
+        # Any valid match has L in [2, _MAX_REPEAT_PERIOD], k >= 5, k*L >= 30, so
+        # at least 19 consecutive positions satisfy mask equality; stepping by 16
+        # guarantees hitting every valid match.
         pos = 0
         limit_pos = n - 7
         while pos <= limit_pos:
             needle = ln[pos : pos + 6]
-            search_end = min(n, pos + 86)
+            search_end = min(n, pos + _MAX_REPEAT_PERIOD + 6)
             hit = ln.find(needle, pos + 2, search_end)
             while hit != -1:
                 period = hit - pos
-                if period <= 80:
-                    # Expand left and right while ln[j] == ln[j + period].
+                if period <= _MAX_REPEAT_PERIOD:
                     left = pos
                     while left > 0 and ln[left - 1] == ln[left - 1 + period]:
                         left -= 1
@@ -1702,6 +1764,11 @@ def _has_repeated_substring_loop(text: str) -> bool:
                     total_len = (right - left) + period
                     min_copies = max(5, (30 + period - 1) // period)
                     if total_len >= min_copies * period and ln[left : left + period].strip():
+                        unit = ln[left : left + period]
+                        span_end = left + total_len
+                        if not any(ch.isalnum() for ch in unit):
+                            hit = ln.find(needle, hit + 1, search_end)
+                            continue
                         return True
                 hit = ln.find(needle, hit + 1, search_end)
             pos += 16
@@ -1719,8 +1786,21 @@ def detect_repetition_loop(
     if not text:
         return False
     # 0. Character-level / repeated-substring loop check (catches single-line / no-space loops
-    #    that otherwise bypass word-based n-gram checks)
-    if _CHAR_SINGLE_REPEAT_RE.search(text):
+    #    that otherwise bypass word-based n-gram checks). Exempt whitespace/punctuation-only
+    #    runs and valid normalizable digit literals (e.g. a 25-digit numeric answer).
+    for m in _CHAR_SINGLE_REPEAT_RE.finditer(text):
+        ch = m.group(1)
+        if ch.isspace() or not ch.isalnum():
+            continue
+        if ch.isdigit():
+            line_start = text.rfind("\n", 0, m.start()) + 1
+            line_end = text.find("\n", m.end())
+            if line_end == -1:
+                line_end = len(text)
+            if _span_is_normalizable_number(
+                text[line_start:line_end], m.start() - line_start, m.end() - line_start
+            ):
+                continue
         return True
     if _has_repeated_substring_loop(text):
         return True
@@ -1763,6 +1843,25 @@ def detect_repetition_loop(
 THINK_MODES = ("none", "optional", "required")
 
 
+def _think_inner_is_meaningful(think_inner: str) -> bool:
+    """Reject degenerate toy think blocks like `abcd` that gamed the >=4-char floor.
+
+    Requires at least 4 non-space chars, alphanumeric content, and either >=2
+    word tokens or an equation-like operator expression (e.g. `2+2=4`).
+    """
+    s = (think_inner or "").strip()
+    if len(s) < 4:
+        return False
+    if not re.search(r"[A-Za-z0-9]", s):
+        return False
+    tokens = re.findall(r"[A-Za-z0-9_]+", s)
+    if len(tokens) >= 2:
+        return True
+    if re.search(r"[+\-*/=<>^%]", s) and re.search(r"[A-Za-z0-9]", s):
+        return True
+    return False
+
+
 def _answer_format_ok(eval_task: str, tail: str) -> bool:
     """Task-specific final-answer format check on think-stripped tail text."""
     if not tail:
@@ -1773,13 +1872,24 @@ def _answer_format_ok(eval_task: str, tail: str) -> bool:
             safe_normalize_number(hash_matches[-1].strip()) is not None
         )
     if eval_task in ("bbh_bool", "bbh_nav", "bbh_track3"):
-        last_line = tail.splitlines()[-1].strip()
+        lines = [ln.strip() for ln in tail.splitlines() if ln.strip()]
+        if not lines:
+            return False
+        last_line = lines[-1]
         if eval_task == "bbh_bool":
-            line_ok = last_line.rstrip(".") in ("True", "False")
+            line_ok = (
+                last_line.rstrip(".") in ("True", "False")
+                or _strict_bool_line(last_line) is not None
+            )
         elif eval_task == "bbh_nav":
-            line_ok = last_line.rstrip(".") in ("Yes", "No")
+            line_ok = (
+                last_line.rstrip(".") in ("Yes", "No")
+                or _strict_yes_no_line(last_line) is not None
+            )
         else:
-            line_ok = bool(re.fullmatch(r"\([ABC]\)\.?", last_line))
+            line_ok = bool(re.fullmatch(r"\([ABC]\)\.?", last_line)) or (
+                _strict_choice_line(last_line, "ABC") is not None
+            )
         if not line_ok:
             return False
         # Prevent dual-answer format exploitation where an earlier \boxed{...} overrides
@@ -1794,7 +1904,7 @@ def has_valid_closed_think(response: str) -> bool:
     """True when the response opens exactly one <think> at the start and closes it.
 
     The block must open at the first non-whitespace position, close after it, and
-    contain at least 4 non-whitespace characters, matching the structure
+    contain meaningful content (not a toy `abcd` block), matching the structure
     `analyze_think_format` requires before awarding the format bonus.
     """
     text = response or ""
@@ -1806,7 +1916,7 @@ def has_valid_closed_think(response: str) -> bool:
         return False
     if opens[0].start() != len(text) - len(text.lstrip()):
         return False
-    return len(text[opens[0].end() : closes[0].start()].strip()) >= 4
+    return _think_inner_is_meaningful(text[opens[0].end() : closes[0].start()])
 
 
 def analyze_think_format(
@@ -1850,7 +1960,7 @@ def analyze_think_format(
         return False, False, text[opens[0].end() : closes[0].start()].strip()
 
     think_inner = text[opens[0].end() : closes[0].start()].strip()
-    if len(think_inner) < 4:
+    if not _think_inner_is_meaningful(think_inner):
         return False, False, think_inner
 
     tail = strip_thinking(text).strip()
@@ -1974,12 +2084,37 @@ def _find_known_sources(
     return None
 
 
+def _answer_numeric_value(raw: Any) -> Optional[float]:
+    if raw is None:
+        return None
+    s = str(raw).strip()
+    if not s:
+        return None
+    try:
+        v = float(s)
+        if v == v and abs(v) <= 1e12:
+            return v
+    except ValueError:
+        pass
+    norm = safe_normalize_number(s)
+    if norm is not None:
+        try:
+            v = float(norm)
+            if v == v and abs(v) <= 1e12:
+                return v
+        except ValueError:
+            pass
+    return None
+
+
 def compute_math_partial_credit(
     prompt: str,
     think_inner: str,
     *,
     max_partial_credit: float = 0.15,
     tier: Optional[int] = None,
+    final_answer: Optional[str] = None,
+    target: Optional[str] = None,
 ) -> float:
     """Compute small, hardened anti-hack intermediate-step partial credit for wrong math responses.
 
@@ -2024,6 +2159,7 @@ def compute_math_partial_credit(
     seen_valid: set[tuple[tuple[str, ...], tuple[float, ...], float]] = set()
     seen_operand_sets: set[tuple[float, ...]] = set()
     seen_source_sets: set[frozenset[int]] = set()
+    verified_values: list[float] = []
     n_wrong = 0
     n_irrelevant = 0
 
@@ -2141,13 +2277,32 @@ def compute_math_partial_credit(
         seen_operand_sets.add(operand_key)
         seen_source_sets.add(rhs_sources)
         seen_valid.add(canon)
+        verified_values.append(rhs)
         if _find_known_sources(rhs, known_entries) is None:
             known_entries.append((rhs, rhs_sources))
 
     n_valid = len(seen_valid)
     if n_valid == 0:
         return 0.0
-    if n_irrelevant > 0 or n_wrong > n_valid:
+    # Equal wrong/valid must not pay partial credit (tightened from n_wrong > n_valid).
+    if n_irrelevant > 0 or n_wrong >= n_valid:
+        return 0.0
+    # Chain-to-answer check: verified intermediates must reach either the model's
+    # stated final answer or the gold target; isolated unrelated valid arithmetic
+    # does not earn partial credit.
+    answer_values = [
+        v
+        for v in (
+            _answer_numeric_value(final_answer),
+            _answer_numeric_value(target),
+        )
+        if v is not None
+    ]
+    if answer_values and not any(
+        abs(rhs - av) <= 1e-4 * max(1.0, abs(av))
+        for rhs in verified_values
+        for av in answer_values
+    ):
         return 0.0
 
     # 1 verified relevant step -> 50% of cap (0.075); >= 2 steps -> 100% of cap (0.15).
@@ -2240,21 +2395,22 @@ def score_grpo_response(
         if eval_task in _NUMERIC_GUARDED_TASKS:
             raw_cand = raw_answer_candidate(eval_task, response)
             gold_raw = str(target).strip()
-            if raw_cand and gold_raw and raw_cand.strip() == gold_raw:
-                # Cheap exact raw match (e.g. math500 gold `2^{2023}`): no numeric
-                # evaluation is needed, so the DoS guard does not apply.
-                pred = raw_cand.strip()
-                correct = True
-            elif (
+            if (
                 has_dangerous_numerics(raw_cand)
                 or has_dangerous_numerics(gold_raw)
-                or tail_has_huge_plain_number(response)
+                or tail_has_huge_plain_number(raw_cand)
             ):
                 # P0 reward-DoS: huge exponents / power towers / long digit runs must be
-                # rejected BEFORE extract_answer/is_correct/sympy ever see them.
+                # rejected BEFORE the raw-match shortcut or any extraction/sympy. The
+                # gold target is guarded too so a dangerous gold cannot bypass the guard.
                 pred = None
                 correct = False
                 fmt_ok = False
+            elif raw_cand and gold_raw and raw_cand.strip() == gold_raw:
+                # Cheap exact raw match (e.g. math500 gold `2^{2023}`): safe because
+                # both candidate and gold already passed has_dangerous_numerics.
+                pred = raw_cand.strip()
+                correct = True
             else:
                 pred = extract_answer(eval_task, response, options or {})
                 correct = is_correct(eval_task, pred, target)
@@ -2319,6 +2475,8 @@ def score_grpo_response(
             partial_body,
             max_partial_credit=max_partial_credit,
             tier=tier,
+            final_answer=pred,
+            target=target,
         )
 
     len_pen = 0.0

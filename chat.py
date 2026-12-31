@@ -41,6 +41,7 @@ from config import (
     QWEN_IM_END_TOKEN_ID,
     QWEN_IM_START_TOKEN_ID,
 )
+import eval_probes
 import model as model_mod
 from model import (
     CUDAGraphDecodeRunner,
@@ -402,38 +403,90 @@ def format_chat_prompt_ids(
         ids.extend(assistant_prefix)
         return ids
 
-    # Build with oldest non-system history dropped first when over budget.
+    # Build with oldest non-system history dropped first when over budget. Group
+    # messages into user-anchored turn units so trimming drops whole user+assistant
+    # pairs and never leaves an orphan assistant message as the first turn.
     has_sys = bool(conv and conv[0]["role"] == "system")
     sys_turn = _encode_turn(conv[0]["role"], conv[0]["content"]) if has_sys else []
     rest = conv[1:] if has_sys else conv
-    encoded_rest = [_encode_turn(m["role"], m["content"]) for m in rest]
+    if not rest:
+        full = sys_turn + assistant_prefix
+        return full if len(full) <= max_prompt_len else full[-max_prompt_len:]
 
-    while len(encoded_rest) > 1:
-        total = len(sys_turn) + sum(len(t) for t in encoded_rest) + len(assistant_prefix)
+    units: list[list[dict[str, str]]] = []
+    current: list[dict[str, str]] = []
+    for m in rest:
+        if m["role"] == "user":
+            if current:
+                units.append(current)
+            current = [m]
+        else:
+            current.append(m)
+    if current:
+        units.append(current)
+    # Leading non-user units are orphan assistant turns: discard them outright.
+    while len(units) > 1 and units[0][0]["role"] != "user":
+        units.pop(0)
+    if not units:
+        units = [[rest[-1]]]
+
+    while len(units) > 1:
+        encoded_all = [
+            _encode_turn(m["role"], m["content"]) for unit in units for m in unit
+        ]
+        total = len(sys_turn) + sum(len(t) for t in encoded_all) + len(assistant_prefix)
         if total <= max_prompt_len:
             break
-        encoded_rest.pop(0)
+        units.pop(0)
 
+    encoded_rest = [
+        _encode_turn(m["role"], m["content"]) for unit in units for m in unit
+    ]
     full = sys_turn + [tok for t in encoded_rest for tok in t] + assistant_prefix
     if len(full) <= max_prompt_len:
         return full
 
-    # Even the single last turn exceeds budget: keep system + headers + tail of user body.
-    if encoded_rest and rest:
-        last_role = rest[-1]["role"]
-        header = [im_start] + tokenizer.encode(f"{last_role}\n", add_special_tokens=False)
-        body = tokenizer.encode(rest[-1]["content"], add_special_tokens=False)
-        if im_start in body or im_end in body:
-            body = [t for t in body if t != im_start and t != im_end]
-        closing = [im_end] + nl_ids + assistant_prefix
-        overhead = len(sys_turn) + len(header) + len(closing)
-        budget = max_prompt_len - overhead
-        if budget > 0:
-            head_n = budget // 2
-            tail_n = budget - head_n
-            trunc_body = (body[:head_n] + body[-tail_n:]) if tail_n > 0 else body[:head_n]
-            return sys_turn + header + trunc_body + closing
-    return full[-max_prompt_len:]
+    # Even the single last turn exceeds budget: fit system (truncating it if it
+    # alone blows the budget) + last-turn header/closing + middle-truncated body.
+    last_role = rest[-1]["role"]
+    header = [im_start] + tokenizer.encode(f"{last_role}\n", add_special_tokens=False)
+    body = tokenizer.encode(rest[-1]["content"], add_special_tokens=False)
+    if im_start in body or im_end in body:
+        body = [t for t in body if t != im_start and t != im_end]
+    closing = [im_end] + nl_ids + assistant_prefix
+    base_budget = max_prompt_len - len(header) - len(closing)
+    if base_budget < 0:
+        return (header + closing)[-max_prompt_len:]
+
+    chosen_sys: list[int] = []
+    remaining = base_budget
+    if sys_turn:
+        if len(sys_turn) <= remaining:
+            chosen_sys = sys_turn
+            remaining -= len(sys_turn)
+        else:
+            reserve = min(len(body), max(1, remaining // 2)) if body else 0
+            sys_budget = max(0, remaining - reserve)
+            sys_header = [im_start] + tokenizer.encode("system\n", add_special_tokens=False)
+            sys_closing = [im_end] + nl_ids
+            avail = sys_budget - len(sys_header) - len(sys_closing)
+            if avail > 0:
+                sys_body = tokenizer.encode(conv[0]["content"], add_special_tokens=False)
+                if im_start in sys_body or im_end in sys_body:
+                    sys_body = [t for t in sys_body if t != im_start and t != im_end]
+                chosen_sys = sys_header + sys_body[:avail] + sys_closing
+                remaining = base_budget - len(chosen_sys)
+    body_budget = max(0, remaining)
+    if body_budget > 0:
+        head_n = body_budget // 2
+        tail_n = body_budget - head_n
+        trunc_body = (body[:head_n] + body[-tail_n:]) if tail_n > 0 else body[:head_n]
+    else:
+        trunc_body = []
+    out = chosen_sys + header + trunc_body + closing
+    if len(out) <= max_prompt_len:
+        return out
+    return out[-max_prompt_len:]
 
 
 # ---------------------------------------------------------------------------
@@ -460,13 +513,17 @@ class GenerationConfig:
     xtc_probability: float = 0.0
     xtc_threshold: float = 0.1
     max_new_tokens: int = 512
+    max_think_tokens: int = 0  # 0 = disabled; force-close <think> after this many tokens
     num_loops: Optional[int] = None
     raw: bool = False
     stop_ids: set[int] = field(default_factory=set)
     loopcd_mode: str = "none"
-    loopcd_early_loop: int = 1
+    loopcd_early_loop: Any = 1  # 1-based int or "mid" (resolved to R//2 + 1)
     loopcd_alpha: float = 0.0
     loopcd_beta: float = 0.0
+    loopcd_adaptive: bool = False
+    loopcd_tau: float = 0.3
+    loopcd_anchor: str = "auto"
     think_loop_breaker: bool = False
     think_loop_window: int = 24
     think_loop_threshold: float = 0.55
@@ -496,6 +553,9 @@ def apply_dry_penalty(
 
     For each candidate token `v` that immediately followed a previous occurrence of the
     trailing suffix of length `n >= allowed_length`, subtracts `multiplier * base^(n - L)`.
+
+    Uses a linear-time Z-array over the reversed suffix window instead of the prior
+    quadratic backward scan per earlier occurrence.
     """
     if multiplier <= 0.0 or not generated_ids:
         return scores
@@ -503,18 +563,22 @@ def apply_dry_penalty(
     n_seq = len(seq)
     if n_seq < 2:
         return scores
-    last_tok = seq[-1]
     min_len = max(1, int(allowed_length))
+    rev = seq[::-1]
+    z = [0] * n_seq
+    left = right = 0
+    for i in range(1, n_seq):
+        if i < right:
+            z[i] = min(right - i, z[i - left])
+        while i + z[i] < n_seq and rev[z[i]] == rev[i + z[i]]:
+            z[i] += 1
+        if i + z[i] > right:
+            left, right = i, i + z[i]
     max_match_by_tok: dict[int, int] = {}
-    # Find earlier occurrences of `last_tok` and walk backward to measure suffix match length.
-    for i in range(n_seq - 2, -1, -1):
-        if seq[i] != last_tok:
-            continue
-        next_tok = seq[i + 1]
-        match_len = 1
-        while (i - match_len) >= 0 and seq[i - match_len] == seq[n_seq - 1 - match_len]:
-            match_len += 1
+    for i in range(0, n_seq - 1):
+        match_len = z[n_seq - 1 - i]
         if match_len >= min_len:
+            next_tok = seq[i + 1]
             prev = max_match_by_tok.get(next_tok, 0)
             if match_len > prev:
                 max_match_by_tok[next_tok] = match_len
@@ -600,6 +664,146 @@ class ThinkLoopBreaker:
         return self._streak >= self.streak_limit
 
 
+_REP_SEEN_CACHE: dict[int, tuple[Any, int, set[int], torch.Tensor, int]] = {}
+_REP_SEEN_CACHE_MAX = 128
+
+
+def _seen_ids_tensor(
+    generated_ids: Sequence[int], device: torch.device, vocab_size: int
+) -> torch.Tensor:
+    """Incrementally cached unique generated-id tensor (no per-token sorted(set()) rebuild).
+
+    The cache entry keeps a growable device buffer (doubling capacity) updated by
+    scalar writes for only the newly appended ids, so repeated per-token calls do
+    not allocate or sort a fresh full tensor each step.
+    """
+    key = id(generated_ids)
+    entry = _REP_SEEN_CACHE.get(key)
+    if (
+        entry is not None
+        and entry[0] is generated_ids
+        and entry[1] <= len(generated_ids)
+        and entry[3].device == device
+    ):
+        _, last_len, seen_set, buffer, count = entry
+        if last_len < len(generated_ids):
+            new_ids: list[int] = []
+            for raw_tid in generated_ids[last_len:]:
+                tid = int(raw_tid)
+                if 0 <= tid < vocab_size and tid not in seen_set:
+                    seen_set.add(tid)
+                    new_ids.append(tid)
+            if new_ids:
+                needed = count + len(new_ids)
+                if needed > int(buffer.shape[0]):
+                    new_cap = max(16, needed * 2)
+                    new_buffer = torch.empty(new_cap, dtype=torch.long, device=device)
+                    if count > 0:
+                        new_buffer[:count] = buffer[:count]
+                    buffer = new_buffer
+                for tid in new_ids:
+                    buffer[count] = tid
+                    count += 1
+            _REP_SEEN_CACHE[key] = (generated_ids, len(generated_ids), seen_set, buffer, count)
+        return buffer[:count]
+    seen_set = set()
+    unique_ids: list[int] = []
+    for raw_tid in generated_ids:
+        tid = int(raw_tid)
+        if 0 <= tid < vocab_size and tid not in seen_set:
+            seen_set.add(tid)
+            unique_ids.append(tid)
+    cap = max(16, len(unique_ids) * 2)
+    buffer = torch.empty(cap, dtype=torch.long, device=device)
+    for pos, tid in enumerate(unique_ids):
+        buffer[pos] = tid
+    count = len(unique_ids)
+    _REP_SEEN_CACHE[key] = (generated_ids, len(generated_ids), seen_set, buffer, count)
+    if len(_REP_SEEN_CACHE) > _REP_SEEN_CACHE_MAX:
+        for stale_key in list(_REP_SEEN_CACHE.keys())[
+            : len(_REP_SEEN_CACHE) - _REP_SEEN_CACHE_MAX
+        ]:
+            _REP_SEEN_CACHE.pop(stale_key, None)
+    return buffer[:count]
+
+
+def _apply_repetition_penalty_(
+    scores: torch.Tensor,
+    generated_ids: Sequence[int],
+    repetition_penalty: Optional[float],
+) -> torch.Tensor:
+    if (
+        repetition_penalty is None
+        or repetition_penalty == 1.0
+        or not generated_ids
+    ):
+        return scores
+    seen = _seen_ids_tensor(generated_ids, scores.device, scores.shape[-1])
+    if seen.numel() > 0:
+        vals = scores[seen]
+        scores[seen] = torch.where(
+            vals > 0, vals / repetition_penalty, vals * repetition_penalty
+        )
+    return scores
+
+
+def _apply_sampling_filters(
+    scores: torch.Tensor,
+    *,
+    top_k: Optional[int],
+    top_p: Optional[float],
+    min_p: Optional[float],
+) -> torch.Tensor:
+    """Apply min-p, top-k and top-p along the last dim without a full-vocab sort when
+    top_k > 0. With top-k active the top-p/min-p filters are localized to the
+    top-k slice (one full logsumexp is used for exact min-p probabilities)."""
+    vocab = int(scores.shape[-1])
+    k = int(top_k) if top_k is not None and 0 < int(top_k) < vocab else 0
+    use_min_p = min_p is not None and 0.0 < float(min_p) < 1.0
+    use_top_p = top_p is not None and 0.0 < float(top_p) < 1.0
+    if k > 0:
+        top_vals, top_idx = torch.topk(scores, k, dim=-1)
+        if use_min_p:
+            lse = torch.logsumexp(scores, dim=-1, keepdim=True)
+            safe_lse = torch.where(torch.isfinite(lse), lse, torch.zeros_like(lse))
+            probs_top = torch.exp(top_vals - safe_lse)
+            max_p = probs_top.max(dim=-1, keepdim=True).values
+            closed = probs_top < (float(min_p) * max_p)
+            top_vals = top_vals.masked_fill(closed, float("-inf"))
+        if use_top_p:
+            sorted_vals, sorted_order = torch.sort(top_vals, dim=-1, descending=True)
+            probs = F.softmax(sorted_vals, dim=-1)
+            cum = torch.cumsum(probs, dim=-1)
+            remove = cum > float(top_p)
+            remove[..., 1:] = remove[..., :-1].clone()
+            remove[..., 0] = False
+            sorted_vals = sorted_vals.masked_fill(remove, float("-inf"))
+            filtered = torch.full_like(top_vals, float("-inf"))
+            filtered.scatter_(-1, sorted_order, sorted_vals)
+            top_vals = filtered
+        out = torch.full_like(scores, float("-inf"))
+        out.scatter_(-1, top_idx, top_vals)
+        return out
+    if use_min_p:
+        probs_mp = F.softmax(scores, dim=-1)
+        max_p = probs_mp.max(dim=-1, keepdim=True).values
+        scores = scores.masked_fill(
+            probs_mp < (float(min_p) * max_p), float("-inf")
+        )
+    if use_top_p:
+        sorted_scores, sorted_idx = torch.sort(scores, dim=-1, descending=True)
+        probs = F.softmax(sorted_scores, dim=-1)
+        cum = torch.cumsum(probs, dim=-1)
+        remove = cum > float(top_p)
+        remove[..., 1:] = remove[..., :-1].clone()
+        remove[..., 0] = False
+        sorted_scores = sorted_scores.masked_fill(remove, float("-inf"))
+        masked = torch.full_like(scores, float("-inf"))
+        masked.scatter_(-1, sorted_idx, sorted_scores)
+        return masked
+    return scores
+
+
 def sample_next_token(
     logits: torch.Tensor,
     *,
@@ -629,13 +833,7 @@ def sample_next_token(
             range_limit=dry_range,
         )
     if repetition_penalty is not None and repetition_penalty != 1.0 and generated_ids:
-        seen = torch.tensor(sorted(set(generated_ids)), dtype=torch.long, device=scores.device)
-        seen = seen[(seen >= 0) & (seen < scores.shape[-1])]
-        if seen.numel() > 0:
-            vals = scores[seen]
-            scores[seen] = torch.where(
-                vals > 0, vals / repetition_penalty, vals * repetition_penalty
-            )
+        scores = _apply_repetition_penalty_(scores, generated_ids, repetition_penalty)
 
     if temperature is None or temperature <= 0.0:
         return int(torch.argmax(scores).item())
@@ -650,29 +848,9 @@ def sample_next_token(
             in_think=in_think,
         )
 
-    if min_p is not None and 0.0 < min_p < 1.0:
-        probs_mp = F.softmax(scores, dim=-1)
-        max_p = probs_mp.max()
-        cutoff = float(min_p) * max_p
-        scores = scores.masked_fill(probs_mp < cutoff, float("-inf"))
-
-    if top_k is not None and top_k > 0 and top_k < scores.shape[-1]:
-        kth_vals, _ = torch.topk(scores, int(top_k))
-        min_val = kth_vals[-1]
-        scores = scores.masked_fill(scores < min_val, float("-inf"))
-
-    if top_p is not None and 0.0 < top_p < 1.0:
-        sorted_scores, sorted_idx = torch.sort(scores, descending=True)
-        probs = F.softmax(sorted_scores, dim=-1)
-        cum_probs = torch.cumsum(probs, dim=-1)
-        # Keep at least the highest-probability token.
-        remove_mask = cum_probs > float(top_p)
-        remove_mask[1:] = remove_mask[:-1].clone()
-        remove_mask[0] = False
-        sorted_scores = sorted_scores.masked_fill(remove_mask, float("-inf"))
-        scores = torch.full_like(scores, float("-inf"))
-        scores.scatter_(0, sorted_idx, sorted_scores)
-
+    scores = _apply_sampling_filters(
+        scores, top_k=top_k, top_p=top_p, min_p=min_p
+    )
     probs = F.softmax(scores, dim=-1)
     if not torch.isfinite(probs).any() or probs.sum() <= 0:
         return int(torch.argmax(logits).item())
@@ -730,13 +908,7 @@ def sample_next_token_batch(
                 range_limit=dry_range,
             )
         if repetition_penalty is not None and repetition_penalty != 1.0 and gen_ids:
-            seen = torch.tensor(sorted(set(gen_ids)), dtype=torch.long, device=scores.device)
-            seen = seen[(seen >= 0) & (seen < scores.shape[-1])]
-            if seen.numel() > 0:
-                vals = scores[seen]
-                scores[seen] = torch.where(
-                    vals > 0, vals / repetition_penalty, vals * repetition_penalty
-                )
+            scores = _apply_repetition_penalty_(scores, gen_ids, repetition_penalty)
         scores_rows.append(scores)
 
     if temperature is None or temperature <= 0.0:
@@ -744,14 +916,8 @@ def sample_next_token_batch(
         stacked = torch.stack(scores_rows)
         return [int(t) for t in stacked.argmax(dim=-1).tolist()]
 
-    # Stack once and apply the row-independent filters (temperature scaling, min-p,
-    # top-k, top-p) as batched [B, V] ops along dim=-1. Each row's values are the
-    # same reductions the per-row 1D ops performed, but this costs O(1) kernel
-    # launches per filter instead of O(bsz) full-vocab sorts/topk per decode step.
     scores = torch.stack(scores_rows) / float(temperature)
     if xtc_probability > 0.0:
-        # XTC draws a per-row host-side Bernoulli, so it stays a per-row loop;
-        # it is disabled by default and only touches rows when enabled.
         for i in range(bsz):
             scores[i] = apply_xtc_filter(
                 scores[i],
@@ -759,26 +925,9 @@ def sample_next_token_batch(
                 probability=xtc_probability,
                 in_think=in_think_batch[i],
             )
-    if min_p is not None and 0.0 < min_p < 1.0:
-        probs_mp = F.softmax(scores, dim=-1)
-        max_p = probs_mp.max(dim=-1, keepdim=True).values
-        cutoff = float(min_p) * max_p
-        scores = scores.masked_fill(probs_mp < cutoff, float("-inf"))
-    if top_k is not None and top_k > 0 and top_k < scores.shape[-1]:
-        kth_vals, _ = torch.topk(scores, int(top_k), dim=-1)
-        min_val = kth_vals[..., -1:]
-        scores = scores.masked_fill(scores < min_val, float("-inf"))
-    if top_p is not None and 0.0 < top_p < 1.0:
-        sorted_scores, sorted_idx = torch.sort(scores, dim=-1, descending=True)
-        probs = F.softmax(sorted_scores, dim=-1)
-        cum_probs = torch.cumsum(probs, dim=-1)
-        # Keep at least the highest-probability token.
-        remove_mask = cum_probs > float(top_p)
-        remove_mask[..., 1:] = remove_mask[..., :-1].clone()
-        remove_mask[..., 0] = False
-        sorted_scores = sorted_scores.masked_fill(remove_mask, float("-inf"))
-        scores = torch.full_like(scores, float("-inf"))
-        scores.scatter_(-1, sorted_idx, sorted_scores)
+    scores = _apply_sampling_filters(
+        scores, top_k=top_k, top_p=top_p, min_p=min_p
+    )
 
     probs_batch = F.softmax(scores, dim=-1)
     bad = (~torch.isfinite(probs_batch).any(dim=-1)) | (probs_batch.sum(dim=-1) <= 0)
@@ -996,11 +1145,22 @@ def _stream_generate_impl(
         and ((not quad_head) or quad_proj_ok)
     )
     supports_loopcd = ("loopcd_mode" in fwd_params) and cfg.is_looped
+    if gen_cfg.loopcd_adaptive and gen_cfg.loopcd_mode != "logits":
+        raise ValueError(
+            "loopcd_adaptive requires loopcd_mode='logits' for cosine-gated "
+            "generation-time logits contrast"
+        )
+    anchor = gen_cfg.loopcd_anchor
+    if anchor == "auto":
+        anchor = "mid" if gen_cfg.loopcd_adaptive else "fixed"
+    early_loop_eff = eval_probes.resolve_early_loop(
+        gen_cfg.loopcd_early_loop, call_loops, anchor
+    )
     loopcd_kwargs: dict[str, Any] = {}
     if supports_loopcd and gen_cfg.loopcd_mode != "none":
         loopcd_kwargs = {
             "loopcd_mode": gen_cfg.loopcd_mode,
-            "loopcd_early_loop": int(gen_cfg.loopcd_early_loop),
+            "loopcd_early_loop": int(early_loop_eff),
             "loopcd_alpha": float(gen_cfg.loopcd_alpha),
             "loopcd_beta": float(gen_cfg.loopcd_beta),
             # generation path: plausibility truncation to -inf is safe here
@@ -1046,11 +1206,12 @@ def _stream_generate_impl(
     )
     think_close_ids = (
         tokenizer.encode("</think>\n", add_special_tokens=False)
-        if loop_breaker is not None
+        if (loop_breaker is not None or int(gen_cfg.max_think_tokens) > 0)
         else []
     )
     pending_force: list[int] = []
     generated_ids: list[int] = []
+    think_tokens = 0
     stop_reason = "length"
     t0 = time.perf_counter()
 
@@ -1067,14 +1228,33 @@ def _stream_generate_impl(
                     num_loops=call_loops,
                     dtype=dtype,
                     loopcd_mode=(gen_cfg.loopcd_mode if supports_loopcd else "none"),
-                    loopcd_early_loop=int(gen_cfg.loopcd_early_loop),
+                    loopcd_early_loop=int(early_loop_eff),
                     loopcd_alpha=float(gen_cfg.loopcd_alpha),
                     loopcd_beta=float(gen_cfg.loopcd_beta),
                     loopcd_mask_plausibility=True,
+                    return_loopcd_early=bool(
+                        gen_cfg.loopcd_adaptive and gen_cfg.loopcd_mode == "logits"
+                    ),
                 )
             else:
                 step_out = active_runner.decode_step(step_input)
             next_logits = step_out.logits[0]
+            if (
+                gen_cfg.loopcd_adaptive
+                and step_out.early_logits is not None
+                and step_out.final_hidden is not None
+                and step_out.early_hidden is not None
+            ):
+                next_logits = eval_probes.apply_loopcd_logits_gated(
+                    next_logits.unsqueeze(0),
+                    step_out.early_logits,
+                    step_out.final_hidden,
+                    step_out.early_hidden,
+                    alpha0=gen_cfg.loopcd_alpha,
+                    tau=gen_cfg.loopcd_tau,
+                    beta=gen_cfg.loopcd_beta,
+                    for_sampling=True,
+                ).squeeze(0)
         else:
             with autocast_ctx():
                 if supports_kv_cache and supports_final_hidden:
@@ -1104,13 +1284,25 @@ def _stream_generate_impl(
                             early_hidden[:, -1:, :],
                             early_quad[:, -1:, :] if early_quad is not None else None,
                         ).squeeze(0).squeeze(0)
-                        next_logits = apply_loopcd_logits(
-                            next_logits,
-                            early_logits,
-                            alpha=gen_cfg.loopcd_alpha,
-                            beta=gen_cfg.loopcd_beta,
-                            for_sampling=True,
-                        )
+                        if gen_cfg.loopcd_adaptive:
+                            next_logits = eval_probes.apply_loopcd_logits_gated(
+                                next_logits.unsqueeze(0).unsqueeze(0),
+                                early_logits.unsqueeze(0).unsqueeze(0),
+                                out.final_hidden[:, -1:, :],
+                                early_hidden[:, -1:, :],
+                                alpha0=gen_cfg.loopcd_alpha,
+                                tau=gen_cfg.loopcd_tau,
+                                beta=gen_cfg.loopcd_beta,
+                                for_sampling=True,
+                            ).squeeze(0).squeeze(0)
+                        else:
+                            next_logits = apply_loopcd_logits(
+                                next_logits,
+                                early_logits,
+                                alpha=gen_cfg.loopcd_alpha,
+                                beta=gen_cfg.loopcd_beta,
+                                for_sampling=True,
+                            )
                 elif supports_kv_cache:
                     out = model(
                         step_input,
@@ -1145,13 +1337,25 @@ def _stream_generate_impl(
                             early_hidden[:, -1:, :],
                             early_quad[:, -1:, :] if early_quad is not None else None,
                         ).squeeze(0).squeeze(0)
-                        next_logits = apply_loopcd_logits(
-                            next_logits,
-                            early_logits,
-                            alpha=gen_cfg.loopcd_alpha,
-                            beta=gen_cfg.loopcd_beta,
-                            for_sampling=True,
-                        )
+                        if gen_cfg.loopcd_adaptive:
+                            next_logits = eval_probes.apply_loopcd_logits_gated(
+                                next_logits.unsqueeze(0).unsqueeze(0),
+                                early_logits.unsqueeze(0).unsqueeze(0),
+                                out.final_hidden[:, -1:, :],
+                                early_hidden[:, -1:, :],
+                                alpha0=gen_cfg.loopcd_alpha,
+                                tau=gen_cfg.loopcd_tau,
+                                beta=gen_cfg.loopcd_beta,
+                                for_sampling=True,
+                            ).squeeze(0).squeeze(0)
+                        else:
+                            next_logits = apply_loopcd_logits(
+                                next_logits,
+                                early_logits,
+                                alpha=gen_cfg.loopcd_alpha,
+                                beta=gen_cfg.loopcd_beta,
+                                for_sampling=True,
+                            )
                 else:
                     out = model(full_seq, num_loops=call_loops, **loopcd_kwargs)
                     next_logits = out.logits[0, -1, :]
@@ -1183,20 +1387,37 @@ def _stream_generate_impl(
 
         generated_ids.append(tok)
         delta = decoder.push(tok)
+        prev_in_think = think_tracker.in_think
         if delta:
             think_tracker.push(delta)
             yield delta
+        now_in_think = think_tracker.in_think
 
-        if (
-            not from_pending
-            and loop_breaker is not None
-            and loop_breaker.update(tok, in_think=think_tracker.in_think)
-        ):
-            loop_breaker.reset()
+        force_close = False
+        force_reason = "think_loop_breaker"
+        if not from_pending:
+            if now_in_think and not prev_in_think:
+                think_tokens = 0
+            elif now_in_think and prev_in_think:
+                think_tokens += 1
+            elif prev_in_think and not now_in_think:
+                think_tokens = 0
+            max_think = int(gen_cfg.max_think_tokens)
+            if max_think > 0 and now_in_think and think_tokens >= max_think:
+                force_close = True
+                force_reason = "max_think_tokens"
+            if (
+                loop_breaker is not None
+                and loop_breaker.update(tok, in_think=now_in_think)
+            ):
+                loop_breaker.reset()
+                force_close = True
+                force_reason = "think_loop_breaker"
+        if force_close:
             if think_close_ids:
                 pending_force.extend(think_close_ids)
             else:
-                stop_reason = "think_loop_breaker"
+                stop_reason = force_reason
                 break
 
         next_tok_t = torch.tensor([[tok]], dtype=torch.long, device=device)
@@ -1247,13 +1468,17 @@ class ReplState:
     xtc_probability: float = 0.0
     xtc_threshold: float = 0.1
     max_new_tokens: int = 512
+    max_think_tokens: int = 0
     show_think: bool = True
     raw: bool = False
     system_prompt: Optional[str] = None
     loopcd_mode: str = "none"
-    loopcd_early_loop: int = 1
+    loopcd_early_loop: Any = 1
     loopcd_alpha: float = 0.0
     loopcd_beta: float = 0.0
+    loopcd_adaptive: bool = False
+    loopcd_tau: float = 0.3
+    loopcd_anchor: str = "auto"
     think_loop_breaker: bool = True
     think_loop_window: int = 24
     think_loop_threshold: float = 0.55
@@ -1420,6 +1645,7 @@ def run_repl(
             xtc_probability=state.xtc_probability,
             xtc_threshold=state.xtc_threshold,
             max_new_tokens=state.max_new_tokens,
+            max_think_tokens=state.max_think_tokens,
             num_loops=state.loops if state.is_looped else None,
             raw=state.raw,
             stop_ids=get_stop_token_ids(tokenizer, raw=state.raw),
@@ -1427,6 +1653,9 @@ def run_repl(
             loopcd_early_loop=state.loopcd_early_loop,
             loopcd_alpha=state.loopcd_alpha,
             loopcd_beta=state.loopcd_beta,
+            loopcd_adaptive=state.loopcd_adaptive,
+            loopcd_tau=state.loopcd_tau,
+            loopcd_anchor=state.loopcd_anchor,
             think_loop_breaker=state.think_loop_breaker,
             think_loop_window=state.think_loop_window,
             think_loop_threshold=state.think_loop_threshold,
@@ -1900,6 +2129,9 @@ class ChatRequestHandler(BaseHTTPRequestHandler):
         think_loop_threshold = float(body.get("think_loop_threshold", self.server.defaults.think_loop_threshold))
         think_loop_streak = int(body.get("think_loop_streak", self.server.defaults.think_loop_streak))
         max_new_tokens = int(body.get("max_new_tokens", self.server.defaults.max_new_tokens))
+        max_think_tokens = int(
+            body.get("max_think_tokens", self.server.defaults.max_think_tokens)
+        )
         req_loops = body.get("loops", self.server.defaults.loops)
         loops: Optional[int] = None
         if self.server.cfg.is_looped and req_loops is not None:
@@ -1928,13 +2160,23 @@ class ChatRequestHandler(BaseHTTPRequestHandler):
             xtc_probability=xtc_probability,
             xtc_threshold=xtc_threshold,
             max_new_tokens=max(1, max_new_tokens),
+            max_think_tokens=max(0, max_think_tokens),
             num_loops=loops,
             raw=raw_mode,
             stop_ids=get_stop_token_ids(self.server.tokenizer, raw=raw_mode),
             loopcd_mode=str(body.get("loopcd_mode", self.server.defaults.loopcd_mode)),
-            loopcd_early_loop=int(body.get("loopcd_early_loop", self.server.defaults.loopcd_early_loop)),
+            loopcd_early_loop=body.get(
+                "loopcd_early_loop", self.server.defaults.loopcd_early_loop
+            ),
             loopcd_alpha=float(body.get("loopcd_alpha", self.server.defaults.loopcd_alpha)),
             loopcd_beta=float(body.get("loopcd_beta", self.server.defaults.loopcd_beta)),
+            loopcd_adaptive=bool(
+                body.get("loopcd_adaptive", self.server.defaults.loopcd_adaptive)
+            ),
+            loopcd_tau=float(body.get("loopcd_tau", self.server.defaults.loopcd_tau)),
+            loopcd_anchor=str(
+                body.get("loopcd_anchor", self.server.defaults.loopcd_anchor)
+            ),
             think_loop_breaker=think_loop_breaker,
             think_loop_window=think_loop_window,
             think_loop_threshold=think_loop_threshold,
@@ -2072,6 +2314,12 @@ def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
     p.add_argument("--think-loop-streak", type=int, default=3)
     p.add_argument("--max-new-tokens", type=int, default=512)
     p.add_argument(
+        "--max-think-tokens",
+        type=int,
+        default=0,
+        help="Force-close <think> after this many think tokens (0 = disabled; default: 0).",
+    )
+    p.add_argument(
         "--loopcd-mode",
         type=str,
         default="none",
@@ -2080,9 +2328,22 @@ def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
     )
     p.add_argument(
         "--loopcd-early-loop",
-        type=int,
+        type=eval_probes.parse_early_loop_spec,
         default=1,
-        help="1-indexed early reference loop b in [1, loops-1] for LoopCD (default: 1).",
+        help="1-indexed early reference loop b in [1, loops-1], or 'mid' for R//2 (default: 1).",
+    )
+    p.add_argument(
+        "--loopcd-adaptive",
+        action="store_true",
+        help="Cosine-gated adaptive LoopCD alpha on generation logits (requires --loopcd-mode logits).",
+    )
+    p.add_argument("--loopcd-tau", type=float, default=0.3)
+    p.add_argument(
+        "--loopcd-anchor",
+        type=str,
+        default="auto",
+        choices=["auto", "fixed", "mid", "supervised"],
+        help="LoopCD early anchor: auto/fixed/mid/supervised (default: auto).",
     )
     p.add_argument(
         "--loopcd-alpha",
@@ -2153,6 +2414,7 @@ def main(argv: Optional[list[str]] = None) -> int:
         xtc_probability=args.xtc_probability,
         xtc_threshold=args.xtc_threshold,
         max_new_tokens=args.max_new_tokens,
+        max_think_tokens=args.max_think_tokens,
         show_think=not args.no_think,
         raw=args.raw,
         system_prompt=args.system,
@@ -2160,6 +2422,9 @@ def main(argv: Optional[list[str]] = None) -> int:
         loopcd_early_loop=args.loopcd_early_loop,
         loopcd_alpha=args.loopcd_alpha,
         loopcd_beta=args.loopcd_beta,
+        loopcd_adaptive=args.loopcd_adaptive,
+        loopcd_tau=args.loopcd_tau,
+        loopcd_anchor=args.loopcd_anchor,
         think_loop_breaker=args.think_loop_breaker,
         think_loop_window=args.think_loop_window,
         think_loop_threshold=args.think_loop_threshold,

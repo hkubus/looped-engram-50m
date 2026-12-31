@@ -945,6 +945,18 @@ def score_completion(
                 comp_h = eval_probes.apply_loopcd_hidden_orthogonal_gated(
                     comp_h, early_comp_h, alpha0=loopcd_alpha, tau=loopcd_tau
                 )
+                # P2-18: keep the Quad-RBF q_emb term on the same contrasted exit
+                # instead of pairing a raw final_quad_hidden with contrasted h_emb.
+                exit_quad_hiddens = getattr(out, "exit_quad_hiddens", None)
+                if (
+                    comp_q is not None
+                    and exit_quad_hiddens
+                    and len(exit_quad_hiddens) == len(exit_hiddens)
+                ):
+                    early_comp_q_adapt = exit_quad_hiddens[early_r][0, lo:]
+                    comp_q = eval_probes.apply_loopcd_hidden_orthogonal_gated(
+                        comp_q, early_comp_q_adapt, alpha0=loopcd_alpha, tau=loopcd_tau
+                    )
                 early_comp_h = None  # contrast already applied in hidden space
             else:
                 warnings.warn(
@@ -1415,6 +1427,25 @@ def evaluate_task(
                         comp_h = eval_probes.apply_loopcd_hidden_orthogonal_gated(
                             comp_h, early_comp_h, alpha0=loopcd_alpha, tau=loopcd_tau
                         )
+                        # P2-18: contrast the Quad-RBF q_emb term with the same
+                        # early exit so comp_q is not hybrid raw-final/contrasted-h.
+                        exit_quad_hiddens = getattr(out, "exit_quad_hiddens", None)
+                        if (
+                            comp_q is not None
+                            and exit_quad_hiddens
+                            and len(exit_quad_hiddens) == len(exit_hiddens)
+                        ):
+                            early_q_full = exit_quad_hiddens[early_r]
+                            early_comp_q = torch.cat(
+                                [
+                                    early_q_full[b, lo : len(inp_ids)]
+                                    for b, (_, _, inp_ids, _, lo, _, _) in enumerate(batch)
+                                ],
+                                dim=0,
+                            )
+                            comp_q = eval_probes.apply_loopcd_hidden_orthogonal_gated(
+                                comp_q, early_comp_q, alpha0=loopcd_alpha, tau=loopcd_tau
+                            )
                         early_comp_h = None  # contrast already applied in hidden space
                         adaptive_hidden_applied = True
                     elif not warned_no_exit_hiddens:
@@ -1603,8 +1634,10 @@ def evaluate_task(
         "acc_norm": correct_norm / max(1, total),
         "seconds": round(dt, 2),
         "truncated_count": int(tok_counters.get("truncated", 0)),
+        "truncated_fraction": (int(tok_counters.get("truncated", 0)) / max(1, n_pairs)),
         "unscored_count": int(n_pairs - n_scored_pairs),
         "items_fully_unscored": int(items_fully_unscored),
+        "fully_unscored_fraction": (items_fully_unscored / max(1, total)),
         "bos_mode": str(bos_mode),
         "bos_effective": bool(bos_id is not None),
         "loopcd_adaptive_requested": bool(loopcd_adaptive),
@@ -1835,6 +1868,23 @@ def evaluate_gen_task(
                         comp_h = eval_probes.apply_loopcd_hidden_orthogonal_gated(
                             comp_h, early_comp_h, alpha0=loopcd_alpha, tau=loopcd_tau
                         )
+                        exit_quad_hiddens = getattr(out, "exit_quad_hiddens", None)
+                        if (
+                            comp_q is not None
+                            and exit_quad_hiddens
+                            and len(exit_quad_hiddens) == len(exit_hiddens)
+                        ):
+                            early_q_full = exit_quad_hiddens[early_r]
+                            early_comp_q = torch.cat(
+                                [
+                                    early_q_full[b, lo : len(inp_ids)]
+                                    for b, (_, inp_ids, _, lo) in enumerate(batch)
+                                ],
+                                dim=0,
+                            )
+                            comp_q = eval_probes.apply_loopcd_hidden_orthogonal_gated(
+                                comp_q, early_comp_q, alpha0=loopcd_alpha, tau=loopcd_tau
+                            )
                         early_comp_h = None  # contrast already applied in hidden space
                         adaptive_hidden_applied = True
                     elif not warned_no_exit_hiddens:
@@ -1979,7 +2029,10 @@ def evaluate_gen_task(
         "mean_target_nll": mean_nll,
         "seconds": round(dt, 2),
         "truncated_count": int(tok_counters.get("truncated", 0)),
+        "truncated_fraction": (int(tok_counters.get("truncated", 0)) / max(1, total)),
         "unscored_count": int(total - scored),
+        "items_fully_unscored": 0,
+        "fully_unscored_fraction": 0.0,
         "bos_mode": str(bos_mode),
         "bos_effective": bool(bos_id is not None),
         "loopcd_adaptive_requested": bool(loopcd_adaptive),
@@ -2309,11 +2362,17 @@ def evaluate_loop_scaling(
         source = f"mc_gold_nll:{fallback_task}"
 
     phi = fit_loop_scaling_exponent(val_loss_by_loop)
+    try:
+        _ls_bos_id = _resolve_bos_id(tokenizer, bos_mode)
+    except ValueError:
+        _ls_bos_id = None
     out_dict: dict[str, Any] = {
         "source": source,
         "val_loss_by_loop": {str(k): v for k, v in val_loss_by_loop.items()},
         "bpb_by_loop": {str(k): v for k, v in bpb_by_loop.items()},
         "phi": phi,
+        "bos_mode": str(bos_mode),
+        "bos_effective": bool(_ls_bos_id is not None),
         "loopcd_adaptive_requested": bool(loopcd_adaptive),
         "loopcd_adaptive_effective": bool(adaptive_effective),
     }
@@ -2689,6 +2748,9 @@ def ensemble_combine_task_preds(
         "truncated_count": len(truncated_union),
         "unscored_count": int(unscored_excluded),
         "items_fully_unscored": int(items_fully_unscored),
+        "fully_unscored_fraction": (items_fully_unscored / max(1, n_items)),
+        "bos_mode": str(runs[0].get("bos_mode", "auto")),
+        "bos_effective": bool(runs[0].get("bos_effective", False)),
         "ensemble": {
             "loops": loops,
             "mode": str(mode),
@@ -2826,9 +2888,12 @@ def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
     )
     p.add_argument(
         "--loopcd-early-loop",
-        type=int,
+        type=eval_probes.parse_early_loop_spec,
         default=1,
-        help="1-indexed early reference loop b in [1, num_loops-1] for LoopCD (default: 1)",
+        help=(
+            "1-indexed early reference loop b in [1, num_loops-1] for LoopCD, "
+            "or 'mid' for R//2 (0-based; 1-based b=R//2+1) (default: 1)"
+        ),
     )
     p.add_argument(
         "--loopcd-alpha",
@@ -2979,10 +3044,12 @@ def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
         "--loopcd-anchor",
         type=str,
         default="auto",
-        choices=["auto", "fixed", "mid"],
+        choices=["auto", "fixed", "mid", "supervised"],
         help=(
             "LoopCD early anchor: 'fixed' uses --loopcd-early-loop as-is, 'mid' uses "
             "early_loop = R//2 + 1 (1-based; the off-by-one-corrected anchor), "
+            "'supervised' anchors at the first v4-supervised early exit "
+            "(early_loop=2 -> r=1; r=0 is unsupervised under v4 r_min_sup=1), "
             "'auto' = 'mid' when --loopcd-adaptive else 'fixed' (default: auto)"
         ),
     )
@@ -3398,6 +3465,18 @@ def main(argv: Optional[list[str]] = None) -> dict:
     }
     n_per_task = {str(r["task"]): int(r["n"]) for r in results}
     summary.update(build_provenance(args.bos, tokenizer, max_seq_len, tasks, n_per_task))
+    total_items = sum(int(r.get("n", 0)) for r in results)
+    total_truncated = sum(int(r.get("truncated_count", 0)) for r in results)
+    total_unscored = sum(int(r.get("unscored_count", 0)) for r in results)
+    total_fully_unscored = sum(int(r.get("items_fully_unscored", 0)) for r in results)
+    summary["truncated_count"] = int(total_truncated)
+    summary["unscored_count"] = int(total_unscored)
+    summary["items_fully_unscored"] = int(total_fully_unscored)
+    summary["fully_unscored_fraction"] = (total_fully_unscored / max(1, total_items))
+    summary["truncated_fraction"] = (total_truncated / max(1, total_items))
+    summary["bos_mode"] = str(args.bos)
+    summary["bos_effective"] = bool(bos_id is not None)
+    summary["bos_explicit_off"] = bool(str(args.bos) == "off")
     summary["loopcd_early_loop_effective"] = int(early_loop_eff)
     adaptive_requested = bool(args.loopcd_adaptive)
     adaptive_flags = [

@@ -921,7 +921,7 @@ def test_think_mode_none_length_penalty_and_partial_credit():
 
     # Partial credit works on plain CoT in think_mode='none'.
     prompt = "Alice has 12 apples and buys 5 more, then gives away 3. How many remain?"
-    wrong_plain = "First 12 + 5 = 17 apples.\nThen 17 - 3 = 15.\n#### 15"
+    wrong_plain = "First 12 + 5 = 17 apples.\nThen 17 - 3 = 14.\n#### 15"
     rb_partial = rt.score_grpo_response(
         "gsm8k",
         wrong_plain,
@@ -948,7 +948,7 @@ def test_sci_notation_and_extraction_priority_and_bbh_dual_answer():
     # BBH dual-answer reward hole: contradictory \boxed{False}\nTrue fails format_ok.
     rb_dual = rt.score_grpo_response(
         "bbh_bool",
-        "<think>\ncheck\n</think>\n\\boxed{False}\nTrue",
+        "<think>\ncheck the expression\n</think>\n\\boxed{False}\nTrue",
         "False",
         think_mode="optional",
     )
@@ -958,7 +958,7 @@ def test_sci_notation_and_extraction_priority_and_bbh_dual_answer():
     # Consistent clean BBH last line still passes format_ok.
     rb_clean = rt.score_grpo_response(
         "bbh_bool",
-        "<think>\ncheck\n</think>\nFalse",
+        "<think>\ncheck the expression\n</think>\nFalse",
         "False",
         think_mode="optional",
     )

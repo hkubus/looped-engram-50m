@@ -268,23 +268,66 @@ def probe_loop_diagnostics(
 # ---------------------------------------------------------------------------
 
 
-def resolve_early_loop(early_loop: int, num_loops: Optional[int], anchor: str = "fixed") -> int:
+def parse_early_loop_spec(value: Any) -> int | str:
+    """Parse a CLI/library ``loopcd_early_loop`` spec: an int or ``"mid"``.
+
+    ``"mid"`` is kept as a sentinel until R is known and resolves to ``R//2 + 1``
+    (1-based, i.e. the 0-based ``R//2`` early exit) in :func:`resolve_early_loop`.
+    """
+    if isinstance(value, bool):
+        raise ValueError(f"invalid loopcd_early_loop {value!r}; expected int or 'mid'")
+    if isinstance(value, int):
+        return int(value)
+    s = str(value).strip().lower()
+    if s == "mid":
+        return "mid"
+    try:
+        return int(s)
+    except ValueError as exc:
+        raise ValueError(
+            f"invalid loopcd_early_loop {value!r}; expected an int or 'mid'"
+        ) from exc
+
+
+def resolve_early_loop(
+    early_loop: int | str, num_loops: Optional[int], anchor: str = "fixed"
+) -> int:
     """Resolve the 1-based LoopCD early anchor loop.
 
     `loopcd_early_loop` is 1-based in model.py (`early_r = early_loop - 1`,
     clamped to [0, R-2]). Swarm posts #12/#14/#17 identified an off-by-one in the
     proposed sweeps: anchoring at "R//2" requires early_loop = R//2 + 1.
 
+      - early_loop="mid": return R//2 + 1 clamped to [1, max(1, R-1)]
+        regardless of ``anchor`` (a non-looped/unknown R falls back to 1).
       - anchor="fixed": return `early_loop` unchanged (legacy behavior).
       - anchor="mid": return R//2 + 1 clamped to [1, max(1, R-1)].
+      - anchor="supervised": anchor at the first supervised early exit
+        (early_loop=2 -> 0-based r=1) used by v4 where r=0 is unsupervised;
+        clamped to [1, max(1, R-1)] (R=2 -> 1).
       - anchor="auto": "mid" when callers pass it explicitly; kept as "fixed"
         here; callers resolve auto before calling (see eval_mc/eval_reasoning).
     """
-    if anchor not in ("fixed", "mid", "auto"):
+    if anchor not in ("fixed", "mid", "auto", "supervised"):
         raise ValueError(f"unknown loopcd anchor {anchor!r}")
-    if anchor in ("fixed", "auto") or num_loops is None:
+    if isinstance(early_loop, str):
+        if early_loop.strip().lower() == "mid":
+            if num_loops is None:
+                return 1
+            r = int(num_loops)
+            if r < 2:
+                return 1
+            return int(min(max(r // 2 + 1, 1), r - 1))
+        early_loop = int(early_loop)
+    if num_loops is None:
         return int(early_loop)
     r = int(num_loops)
+    if anchor == "supervised":
+        if r < 2:
+            return 1
+        return int(min(max(2, 1), r - 1))
+    if anchor in ("fixed", "auto"):
+        return int(early_loop)
     if r < 2:
         return 1
     mid = r // 2 + 1
@@ -558,11 +601,14 @@ def mcnemar_compare_preds(
 
     def _index(preds: Sequence[dict[str, Any]], name: str) -> dict[tuple[str, int], dict[str, Any]]:
         out: dict[tuple[str, int], dict[str, Any]] = {}
-        for p in preds:
-            key = _pred_key(p)
+        for pos, p in enumerate(preds):
+            norm = _normalize_pred_row(p, idx=pos if "idx" not in p else None)
+            if norm.get("idx") is None:
+                norm["idx"] = pos
+            key = _pred_key(norm)
             if key in out:
                 raise ValueError(f"duplicate item key {key} in preds {name}")
-            out[key] = p
+            out[key] = norm
         return out
 
     idx_a = _index(preds_a, label_a)
@@ -602,27 +648,133 @@ def mcnemar_compare_preds(
     return overall
 
 
+def _normalize_pred_row(
+    pred: dict[str, Any],
+    *,
+    task: Optional[str] = None,
+    idx: Optional[int] = None,
+) -> dict[str, Any]:
+    """Normalize a prediction row for McNemar alignment.
+
+    Accepts both eval_mc JSONL rows (task/idx/gold/correct) and eval_reasoning
+    predictions (which carry id/target/pred/correct and, after hardening,
+    task/idx/gold too). Missing gold falls back to ``target`` and missing idx
+    falls back to list position / id when possible.
+    """
+    row = dict(pred)
+    if not row.get("task") and task is not None:
+        row["task"] = str(task)
+    if row.get("gold") is None:
+        if row.get("target") is not None:
+            row["gold"] = row.get("target")
+        elif row.get("label") is not None:
+            row["gold"] = row.get("label")
+    if row.get("idx") is None:
+        if idx is not None:
+            row["idx"] = int(idx)
+        elif isinstance(row.get("id"), int):
+            row["idx"] = int(row["id"])
+        elif isinstance(row.get("id"), str) and row["id"].isdigit():
+            row["idx"] = int(row["id"])
+    return row
+
+
+def _flatten_reasoning_predictions(
+    obj: Any, *, task_suffix: str = ""
+) -> list[dict[str, Any]]:
+    """Flatten eval_reasoning `--save-preds` summary JSON into prediction rows."""
+    rows: list[dict[str, Any]] = []
+    if isinstance(obj, list):
+        for item in obj:
+            rows.extend(_flatten_reasoning_predictions(item, task_suffix=task_suffix))
+        return rows
+    if not isinstance(obj, dict):
+        return rows
+    if isinstance(obj.get("predictions"), list):
+        task = obj.get("task")
+        for i, pred in enumerate(obj["predictions"]):
+            if isinstance(pred, dict):
+                row = _normalize_pred_row(pred, task=task, idx=i)
+                if task_suffix and row.get("task"):
+                    row["task"] = f"{row['task']}{task_suffix}"
+                rows.append(row)
+        return rows
+    if isinstance(obj.get("runs"), list):
+        runs = obj["runs"]
+        multi = len(runs) > 1
+        for run in runs:
+            suffix = ""
+            if multi and isinstance(run, dict) and run.get("num_loops") is not None:
+                suffix = f"@R{run.get('num_loops')}"
+            rows.extend(
+                _flatten_reasoning_predictions(
+                    run, task_suffix=task_suffix + suffix
+                )
+            )
+        return rows
+    if isinstance(obj.get("tasks"), list):
+        for task_res in obj["tasks"]:
+            rows.extend(_flatten_reasoning_predictions(task_res, task_suffix=task_suffix))
+        return rows
+    if "correct" in obj and ("task" in obj or "idx" in obj or "gold" in obj or "target" in obj):
+        row = _normalize_pred_row(obj)
+        if task_suffix and row.get("task"):
+            row["task"] = f"{row['task']}{task_suffix}"
+        rows.append(row)
+        return rows
+    return rows
+
+
 def load_preds_jsonl(path: str) -> list[dict[str, Any]]:
-    """Load a --save-preds JSONL file (one prediction dict per line)."""
+    """Load --save-preds predictions from JSONL or an eval_reasoning summary JSON.
+
+    JSONL: one prediction object per line (eval_mc --save-preds format, or a
+    JSONL of eval_reasoning prediction rows). JSON document: either a list of
+    prediction rows or an eval_reasoning/eval_mc summary carrying nested
+    ``runs[*].tasks[*].predictions`` or ``tasks[*].predictions`` / top-level
+    ``predictions``. Rows are normalized so reasoning preds expose task/idx/gold
+    (target -> gold) and work seamlessly with mcnemar_compare_preds.
+    """
     import json
 
-    preds: list[dict[str, Any]] = []
     try:
         fh = open(path, "r", encoding="utf-8")
     except OSError as exc:
         raise ValueError(f"cannot read preds file {path}: {exc}") from exc
-    with fh:
-        for lineno, line in enumerate(fh, start=1):
-            line = line.strip()
-            if not line:
-                continue
-            try:
-                obj = json.loads(line)
-            except json.JSONDecodeError as exc:
-                raise ValueError(f"{path}:{lineno}: invalid JSON line: {exc}") from exc
-            if not isinstance(obj, dict):
-                raise ValueError(f"{path}:{lineno}: expected a JSON object per line")
-            preds.append(obj)
+    raw_text = fh.read()
+    fh.close()
+    if not raw_text.strip():
+        raise ValueError(f"{path}: no predictions found")
+
+    # First try the whole document as one JSON value (eval_reasoning summary JSON).
+    whole: Any = None
+    whole_ok = False
+    try:
+        whole = json.loads(raw_text)
+        whole_ok = True
+    except json.JSONDecodeError:
+        whole_ok = False
+    if whole_ok:
+        if isinstance(whole, list) or isinstance(whole, dict):
+            rows = _flatten_reasoning_predictions(whole)
+            if rows:
+                return rows
+        if isinstance(whole, dict):
+            # single prediction JSON object
+            return [_normalize_pred_row(whole)]
+
+    preds: list[dict[str, Any]] = []
+    for lineno, line in enumerate(raw_text.splitlines(), start=1):
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            obj = json.loads(line)
+        except json.JSONDecodeError as exc:
+            raise ValueError(f"{path}:{lineno}: invalid JSON line: {exc}") from exc
+        if not isinstance(obj, dict):
+            raise ValueError(f"{path}:{lineno}: expected a JSON object per line")
+        preds.append(_normalize_pred_row(obj, idx=len(preds)))
     if not preds:
         raise ValueError(f"{path}: no predictions found")
     return preds

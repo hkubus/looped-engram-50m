@@ -161,8 +161,9 @@ def test_think_mode_required_gates_correctness_reward():
 
 
 def test_has_valid_closed_think():
-    # think inner text must be >= 4 non-whitespace chars and open at the start.
-    assert reasoning_tasks.has_valid_closed_think("<think>abcd</think>\n#### 4")
+    # think inner text must be meaningful (not a toy 4-char block) and open at the start.
+    assert not reasoning_tasks.has_valid_closed_think("<think>abcd</think>\n#### 4")
+    assert reasoning_tasks.has_valid_closed_think("<think>2+2=4</think>\n#### 4")
     assert not reasoning_tasks.has_valid_closed_think("#### 4")  # no think
     assert not reasoning_tasks.has_valid_closed_think("<think>abcd\n#### 4")  # unclosed
     assert not reasoning_tasks.has_valid_closed_think("<think>ab</think>#### 4")  # too short
