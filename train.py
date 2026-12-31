@@ -48,7 +48,12 @@ from model import (
     build_model,
     count_parameters,
 )
-from optim import build_optimizer, combined_grad_norms, load_optimizer_state_compat
+from optim import (
+    build_optimizer,
+    combined_grad_norms,
+    load_optimizer_state_compat,
+    resolve_fp8_ce_flag,
+)
 from tokenizer_utils import load_qwen_tokenizer
 
 
@@ -1076,10 +1081,13 @@ class EmaShadow:
         P1-2: copy_to/restore mutate weights in place, which invalidates every
         cached FP8/MXFP8 quantization; refresh after BOTH so a compiled model
         never reads a stale FP8 cache inside or after the EMA window.
+        P2-24 (r2): the post-copy refresh runs INSIDE the try so an OOM during
+        refresh still restores the original weights -- previously a refresh
+        failure left the model EMA-swapped with no way back.
         """
         backup = self.copy_to(model)
-        refresh_fp8_weights(model)
         try:
+            refresh_fp8_weights(model)
             yield
         finally:
             self.restore(model, backup)
@@ -1948,83 +1956,19 @@ def resolve_fp8_ce(
 ) -> bool:
     """Resolve the fp8_ce flag: CLI > checkpoint inheritance > config default.
 
-    Returns whether FP8 CE is active and sets ``cfg.fp8_ce`` accordingly.
-    Guardrails:
-      - a ce_backend without FP8-logit support force-disables fp8_ce (previously
-        only warned while leaving the flag set, so metadata claimed FP8 CE was
-        active when it was not);
-      - Muon runs force-disable fp8_ce unless --allow-fp8-ce-with-muon is passed:
-        FP8 e4m3 backward grad quantization in the FP8 CE kernels caused
-        val_loss/grad-norm sawtooth instability on RTX 5090 (#347).
+    P1-4 (r2): delegates to the centralized `optim.resolve_fp8_ce_flag` so
+    pretrain, KD, SFT and GRPO all apply the same muon guard, backend /
+    eligibility check and quad-RBF effectiveness requirement, and checkpoint
+    metadata only records fp8_ce when it is actually effective.
     """
-    ckpt_fp8_meta = (resume_payload or {}).get("fp8", {}) if resume_payload is not None else {}
-    ckpt_fp8_ce = bool(ckpt_fp8_meta.get("fp8_ce", False))
-    if args.no_fp8_ce:
-        enabled = False
-    elif args.fp8_ce:
-        enabled = True
-    elif resume_payload is not None and ckpt_fp8_ce:
-        enabled = True
-        print(
-            f"[fp8-ce] resuming checkpoint with fp8_ce=True (from fp8_meta); "
-            f"use --no-fp8-ce to disable for cooldown",
-            flush=True,
-        )
-    else:
-        enabled = bool(getattr(cfg, "fp8_ce", False))
-    if enabled:
-        ce_backend = str(getattr(cfg, "ce_backend", "auto")).lower()
-        # fp8_ce is only honored by the Triton quad-CE kernels in explicit
-        # "triton" mode and eligible "auto" mode; cce / cce_torch_compile /
-        # chunked / liger never receive the flag, so allowing them here would
-        # record fp8_ce as active while it is silently inert.
-        if ce_backend not in ("auto", "triton"):
-            print(
-                f"[fp8-ce] warning: ce_backend={ce_backend!r} does not support FP8 "
-                f"logits; fp8_ce force-disabled (was previously only warned about).",
-                flush=True,
-            )
-            enabled = False
-        elif str(getattr(args, "optimizer", "adamw")).lower() == "muon" and not bool(
-            getattr(args, "allow_fp8_ce_with_muon", False)
-        ):
-            print(
-                f"[fp8-ce] WARNING: --fp8-ce is disabled by default on Muon runs: FP8 e4m3 "
-                f"backward grad quantization caused val_loss/gn sawtooth instability "
-                f"on RTX 5090 (#347). Pass --allow-fp8-ce-with-muon to override, or "
-                f"--no-fp8-ce to silence this message.",
-                flush=True,
-            )
-            enabled = False
-        elif torch.cuda.is_available():
-            from triton_ce import _fp8_ce_eligible
-
-            cuda_dev = torch.device("cuda", torch.cuda.current_device())
-            d_emb = int(getattr(cfg, "d_emb", 64))
-            if not _fp8_ce_eligible(cuda_dev, d_emb):
-                print(
-                    f"[fp8-ce] warning: active CUDA device or d_emb={d_emb} is not "
-                    f"FP8 CE eligible (requires sm >= 8.9 and padded d_emb >= 32); "
-                    f"fp8_ce force-disabled.",
-                    flush=True,
-                )
-                enabled = False
-            else:
-                print(
-                    f"[fp8-ce] WARNING: FP8 e4m3 backward grad quantization is active. "
-                    f"This can cause val_loss/gn sawtooth instability on some runs. "
-                    f"Use --no-fp8-ce if you see oscillating grad norms or val_loss.",
-                    flush=True,
-                )
-        else:
-            print(
-                f"[fp8-ce] WARNING: FP8 e4m3 backward grad quantization is active. "
-                f"This can cause val_loss/gn sawtooth instability on some runs. "
-                f"Use --no-fp8-ce if you see oscillating grad norms or val_loss.",
-                flush=True,
-            )
-    cfg.fp8_ce = bool(enabled)
-    return bool(enabled)
+    return resolve_fp8_ce_flag(
+        cfg,
+        args,
+        stage="pretrain",
+        resume_payload=resume_payload,
+        inherit_checkpoint=True,
+        quad_rbf_effective=bool(getattr(cfg, "use_quad_rbf_head", False)),
+    )
 
 
 def train(args: argparse.Namespace) -> dict:
@@ -2466,6 +2410,10 @@ def train(args: argparse.Namespace) -> dict:
     # so dynamo/inductor compile + autotune stalls never land inside a timed log
     # interval. Opt out with --no-prebucket-warmup. RNG state is saved/restored
     # so the warmup never perturbs the training stream.
+    # P2-25 (r2): the loop curriculum is 2-phase (start_loops then end_loops), so
+    # only the start/end loop counts are warmed -- not every intermediate R -- and
+    # the RNG restore + final zero_grad live in a `finally` so a warmup failure
+    # can never leave a perturbed data stream or retained grad tensors behind.
     if (
         use_cuda
         and not args.no_compile
@@ -2473,10 +2421,12 @@ def train(args: argparse.Namespace) -> dict:
         and not getattr(args, "no_prebucket_warmup", False)
         and (args.seq_warmup_frac > 0.0 or lc_spec is not None)
     ):
+        py_rng = random.getstate()
+        torch_rng = torch.get_rng_state()
+        cuda_rng = torch.cuda.get_rng_state_all() if use_cuda else None
+        t_warm0 = time.perf_counter()
+        n_warm = 0
         try:
-            py_rng = random.getstate()
-            torch_rng = torch.get_rng_state()
-            cuda_rng = torch.cuda.get_rng_state_all() if use_cuda else None
             bucket_shapes: set[tuple[int, int]] = set()
             probe_step = max(1, total_steps // 16)
             for s in range(start_step + 1, total_steps + 1, probe_step):
@@ -2492,15 +2442,13 @@ def train(args: argparse.Namespace) -> dict:
             bucket_shapes.add((int(args.seq_len), int(args.batch_size)))
             bucket_loops: set[int] = set()
             if lc_spec is not None:
-                lo_r = int(lc_spec["start_loops"])
-                hi_r = int(lc_spec["end_loops"])
-                stride_r = max(1, (hi_r - lo_r) // 8 + 1) if hi_r > lo_r else 1
-                bucket_loops.update(range(lo_r, hi_r + 1, stride_r))
-                bucket_loops.add(hi_r)
+                # P2-25 (r2): 2-phase curriculum -> warm ONLY the start and end
+                # loop counts (the old stride loop warmed up to 8 intermediate
+                # R values the schedule never emits).
+                bucket_loops.add(int(lc_spec["start_loops"]))
+                bucket_loops.add(int(lc_spec["end_loops"]))
             else:
                 bucket_loops.add(int(cfg.default_num_loops))
-            t_warm0 = time.perf_counter()
-            n_warm = 0
             r_min_sup_w = max(0, int(getattr(cfg, "r_min_sup", 0)))
             for b_seq, b_bs in sorted(bucket_shapes):
                 for b_r in sorted(bucket_loops):
@@ -2529,12 +2477,7 @@ def train(args: argparse.Namespace) -> dict:
                                 out_w = model(x_w, targets=y_w)
                         out_w.loss.backward()
                         n_warm += 1
-            optimizer.zero_grad(set_to_none=True)
             torch.cuda.synchronize(device)
-            random.setstate(py_rng)
-            torch.set_rng_state(torch_rng)
-            if cuda_rng is not None:
-                torch.cuda.set_rng_state_all(cuda_rng)
             print(
                 f"[prebucket-warmup] warmed {n_warm} (T, B, R) buckets in "
                 f"{time.perf_counter() - t_warm0:.1f}s",
@@ -2542,6 +2485,15 @@ def train(args: argparse.Namespace) -> dict:
             )
         except Exception as err:
             print(f"[prebucket-warmup] warning: skipped ({err})", flush=True)
+        finally:
+            # P2-25 (r2): always drop warmup grads and restore the exact RNG
+            # state, even when a warmup bucket raised -- otherwise the training
+            # stream starts from perturbed RNG and retained tensors.
+            optimizer.zero_grad(set_to_none=True)
+            random.setstate(py_rng)
+            torch.set_rng_state(torch_rng)
+            if cuda_rng is not None:
+                torch.cuda.set_rng_state_all(cuda_rng)
 
     t_log = time.perf_counter()
     tokens_since_log = 0
@@ -2970,6 +2922,14 @@ def train(args: argparse.Namespace) -> dict:
                     elif not stepped:
                         _optimizer_step()
 
+            # P2-21 (r2): a GradScaler-skipped step (or a host-observed non-finite
+            # skip) never reaches MuonAdamW.step(), which is where clip_coef is
+            # normally popped -- so scrub it here unconditionally. Otherwise the
+            # stale coefficient would be serialized into the next checkpoint and
+            # replayed on resume.
+            for group in optimizer.param_groups:
+                group.pop("clip_coef", None)
+
             # Quad-RBF guardrail: project the raw quad_c_det parameter back into
             # the gradient-live open interval after every non-skipped optimizer
             # step (device-side, no host sync). Pass step_nonfinite so device-side
@@ -3257,8 +3217,12 @@ def train(args: argparse.Namespace) -> dict:
         if _powlu_remat_restore is not None:
             _powlu_remat_restore()
         # Ensure all background checkpoint saves and backups complete before returning.
-        _ASYNC_CKPT_WRITER.join()
-        _ASYNC_BACKUP.join()
+        # P2-26 (r2): nest the joins so a writer-join error can never skip draining
+        # the backup worker (and vice versa).
+        try:
+            _ASYNC_CKPT_WRITER.join()
+        finally:
+            _ASYNC_BACKUP.join()
 
     return {
         "final_checkpoint": str(final_ckpt),

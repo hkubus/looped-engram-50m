@@ -1826,6 +1826,10 @@ def _load_state_dict_preserving_row_step(
             st = optimizer.state.get(p)
             if not isinstance(st, dict):
                 continue
+            # P2-21 (r2): a deserialized transient `clip_coef` must never survive
+            # the load -- resuming an old train.py checkpoint into SFT/KD/GRPO
+            # (which never set/clear it) would apply a stale clip on step 1.
+            st.pop("clip_coef", None)
             dtypes = saved_dtypes.get(pid)
             if not dtypes:
                 continue
@@ -1834,8 +1838,22 @@ def _load_state_dict_preserving_row_step(
                 if isinstance(v, torch.Tensor) and v.dtype != dt:
                     if k == "row_step" and dt == torch.uint16 and keep_uint16_row_step and p.is_cuda:
                         st[k] = v.to(dtype=torch.uint16)
+                    elif dt == torch.int8:
+                        # P1-2 (r2): on torch without preserve_state_dtype_on_load,
+                        # load_state_dict casts int8 state (exp_avg_sq) to the param
+                        # dtype (fp32). Restore int8 explicitly -- casting fp32 back
+                        # to int8 truncates, but the companion float `exp_avg_sq_scale`
+                        # survives the cast unchanged, so `_validate_and_migrate_
+                        # exp_avg_sq_state_` dequantizes float+scale safely instead of
+                        # treating the codes as raw v.
+                        st[k] = v.to(dtype=torch.int8)
                     elif v.dtype.is_floating_point and dt.is_floating_point:
                         st[k] = v.to(dtype=dt)
+
+    # P2-21 (r2): strip a deserialized transient `clip_coef` from param_groups as
+    # well (it is serialized at the group level, not per-param state).
+    for g in optimizer.param_groups:
+        g.pop("clip_coef", None)
 
 
 def load_optimizer_state_compat(
@@ -2215,7 +2233,13 @@ def load_optimizer_state_compat(
                         old_fused_b = prefix + "qkv_gate_proj.bias"
                         if gb_src in old_name_to_state:
                             gst = old_name_to_state[gb_src]
-                            if _state_matches_shape(gst, p.shape):
+                            # P2-22 (r2): check group compatibility, not just shape --
+                            # strict mode must fail closed on corrupt legacy bias
+                            # state (e.g. a momentum_buffer in an AdamW group) instead
+                            # of installing it and keyerroring on the next step.
+                            if _state_matches_shape(gst, p.shape) and _state_compatible_with_group(
+                                gst, cg
+                            ):
                                 new_state[new_pid] = _clone_state_entry(gst)
                                 matched += 1
                                 continue
@@ -2228,7 +2252,9 @@ def load_optimizer_state_compat(
                             for sk, sv in gst.items():
                                 if isinstance(sv, torch.Tensor) and sv.ndim == 1 and sv.shape[0] > p.shape[0]:
                                     gst[sk] = sv[-p.shape[0]:].contiguous()
-                            if _state_matches_shape(gst, p.shape):
+                            if _state_matches_shape(gst, p.shape) and _state_compatible_with_group(
+                                gst, cg
+                            ):
                                 new_state[new_pid] = _clone_state_entry(gst)
                                 matched += 1
                                 continue
@@ -2290,3 +2316,129 @@ def load_optimizer_state_compat(
         f"reset_mismatched (saved_muon={is_saved_muon}, current_muon={is_cur_muon}, "
         f"saved_groups={len(saved_groups)}, current_groups={len(optimizer.param_groups)})"
     )
+
+
+# P1-4 (r2): centralized FP8-CE resolution shared by all four trainers
+# (train.py, train_kd.py, train_sft.py, train_grpo.py) so every stage applies
+# the SAME muon guard, backend/eligibility check and quad-RBF effectiveness
+# requirement, and checkpoint metadata only ever records fp8_ce when it is
+# actually effective (previously train_kd/train_sft set cfg.fp8_ce=True with no
+# muon/backend/eligibility guard and persisted it while no loss consumed it).
+_FP8_CE_BACKENDS = ("auto", "triton")
+
+
+def resolve_fp8_ce_flag(
+    cfg: Any,
+    args: Any,
+    *,
+    stage: str,
+    resume_payload: Optional[dict[str, Any]] = None,
+    inherit_checkpoint: bool = False,
+    quad_rbf_effective: Optional[bool] = None,
+) -> bool:
+    """Resolve the effective fp8_ce flag once, identically for every trainer.
+
+    Precedence: --no-fp8-ce > --fp8-ce > (pretrain only) checkpoint inheritance
+    > cfg default (KD/SFT/GRPO default OFF, never inherited silently).
+
+    Guardrails applied when the flag would be enabled:
+      - ce_backend outside {"auto", "triton"} never receives fp8_ce (cce /
+        cce_torch_compile / chunked / liger have no FP8-logit path);
+      - Muon runs force-disable fp8_ce unless --allow-fp8-ce-with-muon
+        (FP8 e4m3 backward grad quantization caused the RTX 5090 #347
+        val_loss/grad-norm sawtooth);
+      - on CUDA the active device + d_emb must pass triton_ce._fp8_ce_eligible
+        (sm >= 8.9, padded d_emb >= 32);
+      - when ``quad_rbf_effective`` is False the flag is force-disabled: fp8_ce
+        is only threaded through the quad-RBF CE kernels, so a non-quad run
+        would record fp8_ce as active while it is silently inert.
+
+    Sets ``cfg.fp8_ce`` and returns the effective bool. ``stage`` labels the
+    warnings (e.g. "pretrain", "kd", "sft", "grpo").
+    """
+    requested = False
+    if bool(getattr(args, "no_fp8_ce", False)):
+        requested = False
+    elif bool(getattr(args, "fp8_ce", False)):
+        requested = True
+    elif inherit_checkpoint and resume_payload is not None:
+        ckpt_fp8_meta = resume_payload.get("fp8", {}) or {}
+        if bool(ckpt_fp8_meta.get("fp8_ce", False)):
+            requested = True
+            print(
+                f"[fp8-ce:{stage}] resuming checkpoint with fp8_ce=True (from fp8_meta); "
+                f"use --no-fp8-ce to disable for cooldown",
+                flush=True,
+            )
+        else:
+            # resume payload without fp8_ce meta: fall back to the cfg default
+            # (matches the original train.py resolve_fp8_ce precedence).
+            requested = bool(getattr(cfg, "fp8_ce", False))
+    else:
+        requested = bool(getattr(cfg, "fp8_ce", False))
+        if requested and not inherit_checkpoint:
+            print(
+                f"[fp8-ce:{stage}] checkpoint config had fp8_ce=True; forcing fp8_ce=False "
+                f"for {stage} (FP8 e4m3 backward sawtooth #347). Pass --fp8-ce to opt in.",
+                flush=True,
+            )
+            requested = False
+
+    enabled = bool(requested)
+    if enabled:
+        ce_backend = str(getattr(cfg, "ce_backend", "auto")).lower()
+        if ce_backend not in _FP8_CE_BACKENDS:
+            print(
+                f"[fp8-ce:{stage}] warning: ce_backend={ce_backend!r} does not support FP8 "
+                f"logits; fp8_ce force-disabled.",
+                flush=True,
+            )
+            enabled = False
+        elif str(getattr(args, "optimizer", "adamw")).lower() == "muon" and not bool(
+            getattr(args, "allow_fp8_ce_with_muon", False)
+        ):
+            print(
+                f"[fp8-ce:{stage}] WARNING: --fp8-ce is disabled by default on Muon runs: "
+                f"FP8 e4m3 backward grad quantization caused val_loss/gn sawtooth "
+                f"instability on RTX 5090 (#347). Pass --allow-fp8-ce-with-muon to "
+                f"override, or --no-fp8-ce to silence this message.",
+                flush=True,
+            )
+            enabled = False
+        elif quad_rbf_effective is False:
+            print(
+                f"[fp8-ce:{stage}] warning: fp8_ce is only honored by the quad-RBF CE "
+                f"kernels and this run has no effective quad-RBF head; fp8_ce "
+                f"force-disabled (it would be recorded as active while inert).",
+                flush=True,
+            )
+            enabled = False
+        elif torch.cuda.is_available():
+            from triton_ce import _fp8_ce_eligible
+
+            cuda_dev = torch.device("cuda", torch.cuda.current_device())
+            d_emb = int(getattr(cfg, "d_emb", 64))
+            if not _fp8_ce_eligible(cuda_dev, d_emb):
+                print(
+                    f"[fp8-ce:{stage}] warning: active CUDA device or d_emb={d_emb} is not "
+                    f"FP8 CE eligible (requires sm >= 8.9 and padded d_emb >= 32); "
+                    f"fp8_ce force-disabled.",
+                    flush=True,
+                )
+                enabled = False
+            else:
+                print(
+                    f"[fp8-ce:{stage}] WARNING: FP8 e4m3 backward grad quantization is "
+                    f"active. This can cause val_loss/gn sawtooth instability on some "
+                    f"runs. Use --no-fp8-ce if you see oscillating grad norms or val_loss.",
+                    flush=True,
+                )
+        else:
+            print(
+                f"[fp8-ce:{stage}] WARNING: FP8 e4m3 backward grad quantization is active. "
+                f"This can cause val_loss/gn sawtooth instability on some runs. "
+                f"Use --no-fp8-ce if you see oscillating grad norms or val_loss.",
+                flush=True,
+            )
+    cfg.fp8_ce = bool(enabled)
+    return bool(enabled)

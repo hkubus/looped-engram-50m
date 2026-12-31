@@ -879,3 +879,269 @@ def test_p2_42_row_sparse_adamw_scrubs_clip_coef():
     assert "clip_coef" not in opt.param_groups[0]
     sd = opt.state_dict()
     assert all("clip_coef" not in g for g in sd["param_groups"])
+
+
+# ===========================================================================
+# r2 branch B (fix/w2-r2-trainers-model) regression tests
+# Ledger: /root/memory/bots/researcher/kairo-w2-bughunt-r2-2026-12-31.md
+#   P1-2  older-torch int8-v resume: dtype restore + float+scale dequant
+#   P1-3  use_eot_doc_mask=True -> CUDAGraphDecodeRunner.is_model_compatible False
+#   P2-19 LoopedKVCache.reset() clears doc_ids/doc_id_base
+#   P2-20 use_eot_doc_mask=True with empty resolved EOT IDs fails loudly
+#   P2-21 deserialized clip_coef stripped on optimizer state load
+#   P2-22 gate-bias migration checks _state_compatible_with_group (strict fails closed)
+#   P2-23 exp_avg presence/shape + scale shape/device/finiteness validated;
+#         found_inf sparse skip does not mutate state representation
+# ===========================================================================
+
+
+def test_r2_p1_2_int8_dtype_restored_when_preserve_ctx_missing(monkeypatch):
+    """Simulate older torch: no torch.optim.preserve_state_dtype_on_load, so
+    load_state_dict casts int8 exp_avg_sq to the param dtype. The loader must
+    restore dt == torch.int8 explicitly (P1-2 r2)."""
+    p = nn.Parameter(torch.randn(4, 3))
+    opt = MuonAdamW([{"params": [p], "lr": 1e-3}], lr=1e-3)
+    sd = opt.state_dict()
+    codes = torch.randint(-127, 128, (4, 3), dtype=torch.int8)
+    sd["state"] = {
+        0: {
+            "exp_avg": torch.zeros_like(p),
+            "exp_avg_sq": codes.clone(),
+            "exp_avg_sq_scale": torch.tensor(0.05),
+        }
+    }
+    sd["param_groups"][0]["params"] = [0]
+    monkeypatch.delattr(torch.optim, "preserve_state_dtype_on_load", raising=False)
+    optim_mod._load_state_dict_preserving_row_step(opt, sd)
+    st = opt.state[p]
+    assert st["exp_avg_sq"].dtype == torch.int8
+    assert torch.equal(st["exp_avg_sq"], codes)
+    assert torch.isclose(st["exp_avg_sq_scale"], torch.tensor(0.05))
+
+
+def test_r2_p1_2_float_plus_scale_dequantizes_with_int8v_off():
+    """Older-torch cast leaves float codes + fp32 scale; with KOPT_ENGRAM_INT8_V
+    off the validator must dequantize to true v, not treat codes as raw v."""
+    p = nn.Parameter(torch.randn(6, 4))
+    codes = torch.randint(-127, 128, (6, 4), dtype=torch.int8)
+    scale = torch.tensor(0.25)
+    # simulate the older-torch load_state_dict cast: int8 -> fp32, scale kept
+    st = {
+        "exp_avg": torch.zeros_like(p),
+        "exp_avg_sq": codes.to(torch.float32),
+        "exp_avg_sq_scale": scale.clone(),
+        "row_step": torch.zeros(6, dtype=torch.int64),
+    }
+    old = sparse_mod._ENGRAM_INT8_V
+    sparse_mod._ENGRAM_INT8_V = False
+    try:
+        sparse_mod._validate_and_migrate_exp_avg_sq_state_(p, st)
+    finally:
+        sparse_mod._ENGRAM_INT8_V = old
+    expected_s = codes.to(torch.float32) * (scale / 127.0)
+    expected_v = expected_s * expected_s
+    assert st["exp_avg_sq"].dtype == torch.float32
+    assert torch.allclose(st["exp_avg_sq"], expected_v, atol=1e-6)
+    assert "exp_avg_sq_scale" not in st
+
+
+def test_r2_p1_2_float_plus_scale_requantizes_with_int8v_on():
+    """Same cast but int8-v ON at runtime: codes round back to int8 exactly."""
+    p = nn.Parameter(torch.randn(6, 4))
+    codes = torch.randint(-127, 128, (6, 4), dtype=torch.int8)
+    scale = torch.tensor(0.25)
+    st = {
+        "exp_avg": torch.zeros_like(p),
+        "exp_avg_sq": codes.to(torch.float32),
+        "exp_avg_sq_scale": scale.clone(),
+        "row_step": torch.zeros(6, dtype=torch.int64),
+    }
+    old = sparse_mod._ENGRAM_INT8_V
+    sparse_mod._ENGRAM_INT8_V = True
+    try:
+        sparse_mod._validate_and_migrate_exp_avg_sq_state_(p, st)
+    finally:
+        sparse_mod._ENGRAM_INT8_V = old
+    assert st["exp_avg_sq"].dtype == torch.int8
+    assert torch.equal(st["exp_avg_sq"], codes)
+    assert torch.isclose(st["exp_avg_sq_scale"], scale)
+
+
+def test_r2_p1_3_eot_doc_mask_model_incompatible_with_cudagraph_runner():
+    """use_eot_doc_mask=True must make is_model_compatible return False so
+    chat.py/eval_reasoning.py fall back to the dynamic cache (P1-3 r2)."""
+    m_ok = _build_tiny_v4()
+    assert model_mod.CUDAGraphDecodeRunner.is_model_compatible(m_ok)
+    m_eot = _build_tiny_v4(use_eot_doc_mask=True, eot_token_id=7)
+    assert not model_mod.CUDAGraphDecodeRunner.is_model_compatible(m_eot)
+
+
+def test_r2_p2_19_cache_reset_clears_doc_ids():
+    cache = LoopedKVCache()
+    ids = torch.zeros((1, 5), dtype=torch.int64)
+    eot = torch.zeros((1, 5), dtype=torch.bool)
+    eot[0, 2] = True
+    cache.append_doc_ids(ids, eot)
+    assert cache.doc_ids is not None and cache.doc_id_base is not None
+    cache.reset()
+    assert cache.doc_ids is None
+    assert cache.doc_id_base is None
+    # static caches clear them too
+    sc = LoopedKVCache(static_capacity=16)
+    sc.doc_ids = ids.clone()
+    sc.doc_id_base = torch.zeros(1, dtype=torch.int64)
+    sc.reset()
+    assert sc.doc_ids is None and sc.doc_id_base is None
+
+
+def test_r2_p2_20_eot_doc_mask_empty_ids_fail_loudly():
+    # config construction rejects use_eot_doc_mask=True with no EOT IDs
+    with pytest.raises(ValueError, match="use_eot_doc_mask"):
+        looped_engram_50m_v4(**{**_TINY_V4_CFG, "use_eot_doc_mask": True, "eot_token_id": None})
+    with pytest.raises(ValueError, match="use_eot_doc_mask"):
+        looped_engram_50m_v4(
+            **{**_TINY_V4_CFG, "use_eot_doc_mask": True, "eot_token_id": None, "eot_token_ids": ()}
+        )
+    # runtime guard: cfg mutated after construction still raises in forward
+    m = _build_tiny_v4()
+    m.cfg.use_eot_doc_mask = True
+    m.cfg.eot_token_id = None
+    m.cfg.eot_token_ids = None
+    try:
+        with pytest.raises(ValueError, match="resolved_eot_token_ids"):
+            m(torch.randint(0, 256, (1, 8)))
+    finally:
+        m.cfg.use_eot_doc_mask = False
+        m.cfg.eot_token_id = 7
+
+
+def test_r2_p2_21_deserialized_clip_coef_stripped_on_load():
+    p = nn.Parameter(torch.randn(4, 3))
+    opt = MuonAdamW([{"params": [p], "lr": 1e-3}], lr=1e-3)
+    sd = opt.state_dict()
+    sd["state"] = {
+        0: {
+            "exp_avg": torch.zeros_like(p),
+            "exp_avg_sq": torch.zeros_like(p),
+            "clip_coef": torch.tensor(0.5),  # stale transient from an old ckpt
+        }
+    }
+    sd["param_groups"][0]["params"] = [0]
+    sd["param_groups"][0]["clip_coef"] = torch.tensor(0.5)  # group-level too
+    optim_mod._load_state_dict_preserving_row_step(opt, sd)
+    assert "clip_coef" not in opt.state[p]
+    assert all("clip_coef" not in g for g in opt.param_groups)
+
+
+def test_r2_p2_22_gate_bias_migration_checks_group_compat():
+    """A legacy gate_proj.bias state carrying momentum_buffer (Muon state) must
+    not be installed into an AdamW-routed attn_gate_bias group; strict mode fails
+    closed instead of keyerroring on the next step (P2-22 r2)."""
+    torch.manual_seed(0)
+    m = _build_tiny_v4()
+    legacy_sd = _make_legacy_unfused_gate_sd(m.state_dict())
+    saved_opt_sd, pid_of = _build_saved_opt_sd(legacy_sd)
+    # corrupt the legacy gate bias state: give it a Muon momentum_buffer
+    gb_key = next(k for k in legacy_sd if k.endswith(".attn.gate_proj.bias"))
+    saved_opt_sd["state"][pid_of[gb_key]] = {
+        "momentum_buffer": torch.randn_like(legacy_sd[gb_key])
+    }
+    names = dict(m.named_parameters())
+    bias_param = names[gb_key[: -len("gate_proj.bias")] + "attn_gate_bias"]
+
+    # non-strict: the incompatible state is NOT installed (reset, not matched)
+    opt = build_optimizer(m, optimizer_name="muon", lr=1e-3, muon_lr=2e-3)
+    res = load_optimizer_state_compat(
+        opt, saved_opt_sd, m, saved_model_sd=legacy_sd, strict_manifest=False
+    )
+    assert res.startswith("fused_migrated"), res
+    st_bias = opt.state.get(bias_param)
+    assert st_bias is None or "momentum_buffer" not in st_bias
+
+    # strict: fails closed
+    opt2 = build_optimizer(m, optimizer_name="muon", lr=1e-3, muon_lr=2e-3)
+    with pytest.raises(RuntimeError, match="Fail-closed"):
+        load_optimizer_state_compat(
+            opt2, saved_opt_sd, m, saved_model_sd=legacy_sd, strict_manifest=True
+        )
+
+
+def test_r2_p2_23_exp_avg_presence_and_shape_validated():
+    p = nn.Parameter(torch.randn(6, 4))
+    # missing exp_avg -> clear ValueError, not a bare KeyError later
+    st = {"exp_avg_sq": torch.zeros_like(p), "row_step": torch.zeros(6, dtype=torch.int64)}
+    with pytest.raises(ValueError, match="exp_avg"):
+        sparse_mod._validate_and_migrate_exp_avg_sq_state_(p, st)
+    # wrong exp_avg shape -> ValueError
+    st2 = {
+        "exp_avg": torch.zeros(3, 4),
+        "exp_avg_sq": torch.zeros_like(p),
+        "row_step": torch.zeros(6, dtype=torch.int64),
+    }
+    with pytest.raises(ValueError, match="exp_avg"):
+        sparse_mod._validate_and_migrate_exp_avg_sq_state_(p, st2)
+
+
+def test_r2_p2_23_scale_shape_device_finiteness_validated():
+    p = nn.Parameter(torch.randn(6, 4))
+    base = {
+        "exp_avg": torch.zeros_like(p),
+        "exp_avg_sq": torch.zeros_like(p, dtype=torch.int8),
+        "row_step": torch.zeros(6, dtype=torch.int64),
+    }
+    old = sparse_mod._ENGRAM_INT8_V
+    sparse_mod._ENGRAM_INT8_V = True
+    try:
+        # non-scalar scale
+        st = {**base, "exp_avg_sq_scale": torch.ones(2, 2)}
+        with pytest.raises(ValueError, match="exp_avg_sq_scale"):
+            sparse_mod._validate_and_migrate_exp_avg_sq_state_(p, st)
+        # non-finite scale
+        st = {**base, "exp_avg_sq_scale": torch.tensor(float("nan"))}
+        with pytest.raises(ValueError, match="exp_avg_sq_scale"):
+            sparse_mod._validate_and_migrate_exp_avg_sq_state_(p, st)
+        st = {**base, "exp_avg_sq_scale": torch.tensor(float("inf"))}
+        with pytest.raises(ValueError, match="exp_avg_sq_scale"):
+            sparse_mod._validate_and_migrate_exp_avg_sq_state_(p, st)
+        # valid scalar scale passes
+        st = {**base, "exp_avg_sq_scale": torch.tensor(0.5)}
+        sparse_mod._validate_and_migrate_exp_avg_sq_state_(p, st)
+    finally:
+        sparse_mod._ENGRAM_INT8_V = old
+
+
+def test_r2_p2_23_found_inf_sparse_skip_does_not_migrate_state():
+    """A found_inf=1 sparse-grad step must be an exact no-op: the validator /
+    migration must not rewrite the state representation on a skipped step."""
+    p = nn.Parameter(torch.randn(6, 4))
+    # float state while int8-v is ON: would migrate if validation ran
+    st = {
+        "exp_avg": torch.zeros_like(p),
+        "exp_avg_sq": torch.rand(6, 4),
+        "row_step": torch.zeros(6, dtype=torch.int64),
+    }
+    snapshot = {k: (v.clone() if isinstance(v, torch.Tensor) else v) for k, v in st.items()}
+    grad = torch.zeros(6, 4).to_sparse_coo().coalesce()
+    p.grad = grad
+    old = sparse_mod._ENGRAM_INT8_V
+    sparse_mod._ENGRAM_INT8_V = True
+    try:
+        row_sparse_adamw_step_param(
+            p,
+            st,
+            lr=0.01,
+            beta1=0.9,
+            beta2=0.95,
+            eps=1e-8,
+            weight_decay=0.0,
+            found_inf=torch.tensor(1.0),
+        )
+    finally:
+        sparse_mod._ENGRAM_INT8_V = old
+    for k, v in snapshot.items():
+        if isinstance(v, torch.Tensor):
+            assert torch.equal(st[k], v), f"state mutated on skipped step at {k}"
+        else:
+            assert st[k] == v
+    assert "exp_avg_sq_scale" not in st
+    assert st["exp_avg_sq"].dtype == torch.float32  # NOT migrated to int8

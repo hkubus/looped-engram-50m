@@ -188,6 +188,15 @@ class ModelConfig:
                 if tid_int not in normalized_eot:
                     normalized_eot.append(tid_int)
             self.eot_token_ids = tuple(normalized_eot)
+        # P2-20 (r2): use_eot_doc_mask=True with no resolvable EOT IDs silently
+        # disabled the doc-mask path (build_eot_mask returned None). Fail loudly
+        # at config construction instead of training/generating without it.
+        if self.use_eot_doc_mask and not self.resolved_eot_token_ids():
+            raise ValueError(
+                "use_eot_doc_mask=True requires at least one EOT token id: set "
+                "eot_token_id or a non-empty eot_token_ids, otherwise the document "
+                "mask would be silently disabled."
+            )
         if not math.isfinite(self.z_loss_weight) or self.z_loss_weight < 0.0:
             raise ValueError(
                 f"z_loss_weight must be finite and non-negative, got {self.z_loss_weight}"

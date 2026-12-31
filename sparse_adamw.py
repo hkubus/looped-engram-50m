@@ -89,11 +89,35 @@ def _validate_and_migrate_exp_avg_sq_state_(p: torch.Tensor, state: dict) -> Non
     KeyError or silently run the fp32 kernel on an int8 tensor: migrate the
     stored state to the currently configured representation, and fail closed
     with a clear error when the stored state is corrupt.
+
+    P1-2/P2-23 (r2): also validates `exp_avg` presence/shape and the
+    `exp_avg_sq_scale` shape/device/finiteness on every branch (including the
+    representation-match early return), and dequantizes a float `exp_avg_sq`
+    that still carries a scale (the older-torch load_state_dict cast of an int8
+    checkpoint) instead of treating the cast codes as raw v.
     """
     if "exp_avg_sq" not in state:
         raise ValueError(
             "RowSparseAdamW resume state is missing 'exp_avg_sq' "
             f"(keys={sorted(state.keys())}); refusing to continue with silent fresh state."
+        )
+    # P2-23 (r2): exp_avg must be present with the param's shape; a missing or
+    # short exp_avg previously raised a bare KeyError (or broadcast garbage)
+    # much later inside the step kernels.
+    if "exp_avg" not in state:
+        raise ValueError(
+            "RowSparseAdamW resume state is missing 'exp_avg' "
+            f"(keys={sorted(state.keys())}); refusing to continue with silent fresh state."
+        )
+    exp_avg_stored = state["exp_avg"]
+    if not isinstance(exp_avg_stored, torch.Tensor):
+        raise ValueError(
+            f"RowSparseAdamW state 'exp_avg' must be a tensor, got {type(exp_avg_stored).__name__}"
+        )
+    if exp_avg_stored.shape != p.shape:
+        raise ValueError(
+            f"RowSparseAdamW resume state 'exp_avg' shape {tuple(exp_avg_stored.shape)} does not "
+            f"match param shape {tuple(p.shape)}; the checkpoint state is corrupt."
         )
     stored = state["exp_avg_sq"]
     if not isinstance(stored, torch.Tensor):
@@ -112,12 +136,48 @@ def _validate_and_migrate_exp_avg_sq_state_(p: torch.Tensor, state: dict) -> Non
             "RowSparseAdamW resume state stores int8 exp_avg_sq but is missing the fp32 "
             "'exp_avg_sq_scale' tensor; the checkpoint state is corrupt."
         )
+    if isinstance(scale, torch.Tensor):
+        # P2-23 (r2): the scale must be a finite fp32 0-d (or 1-elem) tensor on
+        # the param's device; a NaN/Inf or wrong-device scale silently poisons
+        # every dequantized second moment.
+        if scale.numel() != 1:
+            raise ValueError(
+                f"RowSparseAdamW resume state 'exp_avg_sq_scale' must be a scalar tensor, "
+                f"got shape {tuple(scale.shape)}; the checkpoint state is corrupt."
+            )
+        if scale.device != p.device:
+            raise ValueError(
+                f"RowSparseAdamW resume state 'exp_avg_sq_scale' is on {scale.device} but the "
+                f"param is on {p.device}; the checkpoint state is corrupt."
+            )
+        if not bool(torch.isfinite(scale.detach().to(dtype=torch.float32)).all()):
+            raise ValueError(
+                "RowSparseAdamW resume state 'exp_avg_sq_scale' is not finite; "
+                "the checkpoint state is corrupt."
+            )
     if (not stored_int8) and isinstance(scale, torch.Tensor) and _ENGRAM_INT8_V:
-        raise ValueError(
-            "RowSparseAdamW resume state stores floating-point exp_avg_sq together with "
-            "'exp_avg_sq_scale' while KOPT_ENGRAM_INT8_V is set; the checkpoint state is "
-            "inconsistent."
-        )
+        # P1-2 (r2): on torch without preserve_state_dtype_on_load, load_state_dict
+        # casts a saved int8 exp_avg_sq to the param dtype (fp32/bf16) while the
+        # fp32 scale survives unchanged; the float values are the original int8
+        # codes. Round them back to int8 (exact for |code| <= 127 in fp32/bf16)
+        # instead of raising on the inconsistent-looking pair or running the
+        # int8 kernel on a float tensor.
+        q = torch.round(stored.to(dtype=torch.float32)).clamp(-127.0, 127.0).to(torch.int8)
+        state["exp_avg_sq"] = q.contiguous()
+        state["exp_avg_sq_scale"] = scale.detach().to(
+            dtype=torch.float32, device=p.device
+        ).reshape(()).clone()
+        return
+    if (not stored_int8) and isinstance(scale, torch.Tensor) and not _ENGRAM_INT8_V:
+        # Same older-torch cast with int8-v OFF at runtime: dequantize to v and
+        # drop the scale so the fp32 kernel sees true second moments.
+        scale_f = scale.detach().to(dtype=torch.float32, device=stored.device).reshape(())
+        s = stored.to(dtype=torch.float32) * (scale_f / 127.0)
+        v = s * s
+        state_dtype = torch.bfloat16 if _ENGRAM_BF16_STATES else torch.float32
+        state["exp_avg_sq"] = v.to(dtype=state_dtype).contiguous()
+        state.pop("exp_avg_sq_scale", None)
+        return
     if stored_int8 == bool(_ENGRAM_INT8_V):
         return  # stored representation matches the configured one
     if stored_int8:
@@ -613,9 +673,19 @@ def row_sparse_adamw_step_param(
             (p.shape[0],), init_step, dtype=_row_step_dtype_for(p.device), device=p.device
         )
 
-    # P1-13: validate the stored second moment and migrate it when
-    # KOPT_ENGRAM_INT8_V was toggled across the checkpoint resume.
-    _validate_and_migrate_exp_avg_sq_state_(p, state)
+    # P2-23 (r2): validate/migrate the stored state only AFTER the found_inf
+    # sparse-grad early return below, so a GradScaler-skipped step can never
+    # mutate the state representation (a migration would otherwise rewrite
+    # exp_avg_sq/scale on a step that must be an exact no-op).
+    _found_inf_skip_sparse = (
+        found_inf is not None
+        and grad.is_sparse
+        and bool((found_inf.reshape(()).to(dtype=torch.float32) != 0.0).item())
+    )
+    if not _found_inf_skip_sparse:
+        # P1-13: validate the stored second moment and migrate it when
+        # KOPT_ENGRAM_INT8_V was toggled across the checkpoint resume.
+        _validate_and_migrate_exp_avg_sq_state_(p, state)
 
     exp_avg: torch.Tensor = state["exp_avg"]
     exp_avg_sq: torch.Tensor = state["exp_avg_sq"]
@@ -649,7 +719,8 @@ def row_sparse_adamw_step_param(
             effective_grad = torch.where(skip, torch.zeros_like(grad), grad)
         else:
             # Sparse COO fallback already syncs on the host; a quick host check
-            # here is acceptable on this slow path.
+            # here is acceptable on this slow path. (The validation/migration
+            # above was already gated on this same condition, P2-23 r2.)
             if bool((fi != 0.0).item()):
                 return
 

@@ -117,7 +117,10 @@ def test_p1_2_ema_applied_source_order() -> None:
     src = _src("train.py")
     idx = src.index("def applied(self, model")
     body = src[idx : idx + 900]
-    assert body.index("refresh_fp8_weights(model)") < body.index("try:")
+    # P2-24 (r2): the post-copy refresh moved INSIDE the try so an OOM during
+    # refresh still restores the original weights (the old order asserted here
+    # left the model EMA-swapped on refresh failure).
+    assert body.index("try:") < body.index("refresh_fp8_weights(model)")
     assert body.rindex("refresh_fp8_weights(model)") > body.index("self.restore(model, backup)")
 
 
@@ -1041,3 +1044,256 @@ def test_p2_52_rollback_preserves_out_of_range_raw_on_cpu() -> None:
     assert float(rolled_back["quad_c_det"]) == pytest.approx(3.9)
     committed = apply(True)
     assert float(committed["quad_c_det"]) == pytest.approx(QUAD_C_DET_PROJ_MAX)
+
+
+# ===========================================================================
+# r2 branch B (fix/w2-r2-trainers-model) trainer / run_g4.sh regression tests
+# Ledger: /root/memory/bots/researcher/kairo-w2-bughunt-r2-2026-12-31.md
+#   P1-4  centralized fp8-ce resolve across all 4 trainers + ALLOW_FP8_CE_MUON
+#   P2-21 clip_coef cleared even on GradScaler-skipped steps
+#   P2-24 EMA refresh inside try/finally
+#   P2-25 warmup rng restore + zero_grad in finally; start/end loops only
+#   P2-26 nested async writer/backup joins
+# ===========================================================================
+
+
+def _args_ns(**kw):
+    import argparse
+
+    defaults = dict(
+        no_fp8_ce=False,
+        fp8_ce=False,
+        allow_fp8_ce_with_muon=False,
+        optimizer="adamw",
+    )
+    defaults.update(kw)
+    return argparse.Namespace(**defaults)
+
+
+def _cfg_stub(**kw):
+    import argparse
+
+    defaults = dict(ce_backend="auto", d_emb=64, fp8_ce=False, use_quad_rbf_head=True)
+    defaults.update(kw)
+    return argparse.Namespace(**defaults)
+
+
+def test_r2_p1_4_centralized_resolve_shared_by_all_four_trainers() -> None:
+    import optim as optim_mod
+
+    for fname in ("train.py", "train_kd.py", "train_sft.py", "train_grpo.py"):
+        src = _src(fname)
+        assert "resolve_fp8_ce_flag" in src, f"{fname} does not use the centralized resolve"
+    # train.py keeps its public resolve_fp8_ce wrapper (checkpoint inheritance)
+    assert "def resolve_fp8_ce(" in _src("train.py")
+    assert "inherit_checkpoint=True" in _src("train.py")
+    for fname, stage in (("train_kd.py", "kd"), ("train_sft.py", "sft"), ("train_grpo.py", "grpo")):
+        src = _src(fname)
+        assert f'stage="{stage}"' in src, f"{fname} missing stage label"
+        assert "inherit_checkpoint=False" in src
+
+
+def test_r2_p1_4_muon_guard_disables_fp8_ce_without_allow_flag() -> None:
+    from optim import resolve_fp8_ce_flag
+
+    cfg = _cfg_stub()
+    enabled = resolve_fp8_ce_flag(
+        cfg, _args_ns(fp8_ce=True, optimizer="muon"), stage="kd", quad_rbf_effective=True
+    )
+    assert enabled is False and cfg.fp8_ce is False
+    # explicit allow flag re-enables it (CPU host: no CUDA eligibility gate)
+    cfg = _cfg_stub()
+    enabled = resolve_fp8_ce_flag(
+        cfg,
+        _args_ns(fp8_ce=True, optimizer="muon", allow_fp8_ce_with_muon=True),
+        stage="kd",
+        quad_rbf_effective=True,
+    )
+    assert enabled is True and cfg.fp8_ce is True
+
+
+def test_r2_p1_4_backend_and_quad_guards() -> None:
+    from optim import resolve_fp8_ce_flag
+
+    # non-fp8 ce_backend force-disables
+    cfg = _cfg_stub(ce_backend="chunked")
+    assert resolve_fp8_ce_flag(cfg, _args_ns(fp8_ce=True), stage="sft") is False
+    # non-quad run: fp8_ce is inert -> force-disabled, never persisted as active
+    cfg = _cfg_stub(use_quad_rbf_head=False)
+    assert (
+        resolve_fp8_ce_flag(cfg, _args_ns(fp8_ce=True), stage="grpo", quad_rbf_effective=False)
+        is False
+    )
+    assert cfg.fp8_ce is False
+    # --no-fp8-ce wins over --fp8-ce
+    cfg = _cfg_stub()
+    assert (
+        resolve_fp8_ce_flag(cfg, _args_ns(fp8_ce=True, no_fp8_ce=True), stage="kd") is False
+    )
+
+
+def test_r2_p1_4_kd_sft_grpo_default_off_and_do_not_inherit() -> None:
+    from optim import resolve_fp8_ce_flag
+
+    # checkpoint config had fp8_ce=True but no CLI opt-in -> forced OFF
+    cfg = _cfg_stub(fp8_ce=True)
+    assert resolve_fp8_ce_flag(cfg, _args_ns(), stage="kd", inherit_checkpoint=False) is False
+    assert cfg.fp8_ce is False
+    # pretrain inherits from checkpoint fp8_meta
+    cfg = _cfg_stub()
+    payload = {"fp8": {"fp8_ce": True}}
+    assert (
+        resolve_fp8_ce_flag(
+            cfg, _args_ns(), stage="pretrain", resume_payload=payload, inherit_checkpoint=True
+        )
+        is True
+    )
+    # resume payload WITHOUT fp8_ce meta falls back to the cfg default (matches
+    # the original train.py resolve_fp8_ce precedence)
+    cfg = _cfg_stub(fp8_ce=True)
+    assert (
+        resolve_fp8_ce_flag(
+            cfg, _args_ns(), stage="pretrain", resume_payload={"fp8": {}}, inherit_checkpoint=True
+        )
+        is True
+    )
+    cfg = _cfg_stub(fp8_ce=False)
+    assert (
+        resolve_fp8_ce_flag(
+            cfg, _args_ns(), stage="pretrain", resume_payload={"fp8": {}}, inherit_checkpoint=True
+        )
+        is False
+    )
+
+
+def test_r2_p1_4_all_trainers_parse_allow_fp8_ce_with_muon() -> None:
+    for fname in ("train.py", "train_kd.py", "train_sft.py", "train_grpo.py"):
+        assert "--allow-fp8-ce-with-muon" in _src(fname), fname
+
+
+def test_r2_p1_4_run_g4_allow_fp8_ce_muon_passthrough() -> None:
+    src = _src("run_g4.sh")
+    assert 'ALLOW_FP8_CE_MUON="${ALLOW_FP8_CE_MUON:-0}"' in src
+    assert "--allow-fp8-ce-muon) ALLOW_FP8_CE_MUON=1; shift ;;" in src
+    assert "FP8_CE_ARGS+=(--allow-fp8-ce-with-muon)" in src
+    # the muon warning fires when fp8-ce is on with the default optimizer
+    assert "OPTIMIZER" in src and "force-disabled" in src
+    # bash syntax still valid
+    r = subprocess.run(["bash", "-n", "run_g4.sh"], cwd=REPO_ROOT, capture_output=True, text=True)
+    assert r.returncode == 0, r.stderr
+
+
+def test_r2_p1_4_run_g4_fp8_ce_args_behavior() -> None:
+    """Extract the FP8_CE_ARGS block and evaluate it under bash with different
+    env combos to prove the pass-through logic (not just its text)."""
+    src = _src("run_g4.sh")
+    start = src.index("FP8_CE_ARGS=()")
+    # the block ends at the outer `fi` that follows the muon warning echoes
+    anchor = src.index('echo "[g4]          unless ALLOW_FP8_CE_MUON=1')
+    end = src.index("\nfi", anchor) + 3
+    block = src[start:end]
+    script = (
+        'OPTIMIZER="${OPTIMIZER:-muon}"\n'
+        'USE_FP8_CE="${USE_FP8_CE:-0}"\n'
+        'ALLOW_FP8_CE_MUON="${ALLOW_FP8_CE_MUON:-0}"\n'
+        + block
+        + '\nprintf "%s\\n" "${FP8_CE_ARGS[@]}"\n'
+    )
+    def run(env):
+        r = subprocess.run(
+            ["bash", "-c", script], capture_output=True, text=True, env={**os.environ, **env}
+        )
+        assert r.returncode == 0, r.stderr
+        return [l for l in r.stdout.splitlines() if l.startswith("--")]
+
+    assert run({"USE_FP8_CE": "0"}) == []
+    assert run({"USE_FP8_CE": "1", "OPTIMIZER": "adamw"}) == ["--fp8-ce"]
+    # muon + fp8-ce without allow: only --fp8-ce (trainer force-disables it)
+    assert run({"USE_FP8_CE": "1", "OPTIMIZER": "muon"}) == ["--fp8-ce"]
+    # muon + allow: both flags travel together
+    assert run({"USE_FP8_CE": "1", "OPTIMIZER": "muon", "ALLOW_FP8_CE_MUON": "1"}) == [
+        "--fp8-ce",
+        "--allow-fp8-ce-with-muon",
+    ]
+
+
+def test_r2_p2_21_clip_coef_scrubbed_after_skipped_step() -> None:
+    src = _src("train.py")
+    # the unconditional scrub sits between the step/skip decision and the
+    # quad-RBF projection, so GradScaler-skipped steps cannot leak clip_coef
+    idx = src.index("P2-21 (r2): a GradScaler-skipped step")
+    scrub = src.index('group.pop("clip_coef", None)', idx)
+    quad = src.index("Quad-RBF guardrail", idx)
+    assert idx < scrub < quad
+    # loader-side strip (state + param_groups) lives in optim.py
+    osrc = _src("optim.py")
+    lidx = osrc.index("def _load_state_dict_preserving_row_step")
+    lbody = osrc[lidx : osrc.index("def load_optimizer_state_compat", lidx)]
+    assert lbody.count('pop("clip_coef", None)') >= 2
+
+
+def test_r2_p2_24_ema_refresh_inside_try() -> None:
+    src = _src("train.py")
+    idx = src.index("def applied(self, model")
+    body = src[idx : idx + 900]
+    try_idx = body.index("try:")
+    first_refresh = body.index("refresh_fp8_weights(model)")
+    assert try_idx < first_refresh, "post-copy refresh must be inside the try (P2-24)"
+    assert body.index("self.restore(model, backup)") < body.rindex("refresh_fp8_weights(model)")
+
+
+def test_r2_p2_24_ema_applied_restores_on_refresh_failure() -> None:
+    """Behavioral: if refresh_fp8_weights raises inside the EMA window, the
+    original weights are still restored (P2-24 r2)."""
+    import torch
+    import torch.nn as nn
+    import train as train_mod
+
+    model = nn.Linear(4, 4)
+    ema = train_mod.EmaShadow(model, 0.9)
+    with torch.no_grad():
+        for p in model.parameters():
+            p.add_(1.0)
+    ema.update(model)
+    original = {n: p.detach().clone() for n, p in model.named_parameters()}
+
+    def boom(_m):
+        raise RuntimeError("cuda oom during refresh")
+
+    old_refresh = train_mod.refresh_fp8_weights
+    train_mod.refresh_fp8_weights = boom
+    try:
+        with pytest.raises(RuntimeError, match="oom"):
+            with ema.applied(model):
+                pass
+    finally:
+        train_mod.refresh_fp8_weights = old_refresh
+    for n, p in model.named_parameters():
+        assert torch.equal(p, original[n]), f"{n} left EMA-swapped after refresh failure"
+
+
+def test_r2_p2_25_warmup_rng_restore_in_finally_and_start_end_loops_only() -> None:
+    src = _src("train.py")
+    idx = src.index("B8: pre-bucketed T/R warmup")
+    body = src[idx : src.index("t_log = time.perf_counter()", idx)]
+    assert "finally:" in body
+    fin = body.index("finally:")
+    # rng restore + zero_grad both live in the finally
+    assert "optimizer.zero_grad(set_to_none=True)" in body[fin:]
+    assert "random.setstate(py_rng)" in body[fin:]
+    assert "torch.set_rng_state(torch_rng)" in body[fin:]
+    # only start/end loop counts are warmed (no intermediate stride loop)
+    assert 'bucket_loops.add(int(lc_spec["start_loops"]))' in body
+    assert 'bucket_loops.add(int(lc_spec["end_loops"]))' in body
+    assert "stride_r" not in body
+    # rng is saved BEFORE the try so the finally can always restore it
+    assert body.index("py_rng = random.getstate()") < body.index("try:")
+
+
+def test_r2_p2_26_nested_async_joins() -> None:
+    for fname in ("train.py", "train_kd.py"):
+        src = _src(fname)
+        idx = src.index("_ASYNC_CKPT_WRITER.join()")
+        window = src[max(0, idx - 200) : idx + 200]
+        assert "try:" in window and "finally:" in window, fname
+        assert "_ASYNC_BACKUP.join()" in window.split("finally:")[1], fname
