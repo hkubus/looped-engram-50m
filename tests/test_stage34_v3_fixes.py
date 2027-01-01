@@ -565,9 +565,13 @@ def test_train_sft_dynamic_pad_real_token_budget(tmp_path: Path):
     assert res["tokens_seen"] >= 120
 
 
-def test_train_sft_has_no_per_step_nonfinite_item_sync():
+def test_train_sft_unified_nonfinite_skip_single_host_read():
+    # Posttrain-opt-30 P1-32: all optimizers use one unified non-finite skip path
+    # (never advance optimizer/tokens_seen on a skipped step) with one host read.
     src = (REPO_ROOT / "train_sft.py").read_text(encoding="utf-8")
-    assert "step_nonfinite.item()" not in src
+    assert src.count("step_nonfinite.item()") <= 1
+    assert "sft_step_skipped = True" in src
+    assert "sft_step_skipped" in src
 
 
 # ---------------------------------------------------------------------------
@@ -1489,4 +1493,5 @@ def test_train_sft_default_adamw_supports_found_inf_and_skips_quad_projection():
 
     src = (REPO_ROOT / "train_sft.py").read_text(encoding="utf-8")
     assert "raw_model.project_quad_c_det_(" in src
-    assert "skip=None if scaler.is_enabled() else step_nonfinite" in src
+    # Unified skip path preserves quad_c_det via the non-finite mask on skipped steps.
+    assert "project_quad_c_det_(skip=step_nonfinite)" in src

@@ -282,11 +282,19 @@ def _truncate_sft_conversation(
         nl_probe = nl_ids
         if not nl_probe and e - s >= 2 and ids[e - 2] == ie_id:
             nl_probe = {ids[e - 1]}
-        limit = min(e, s + 9)
-        for p in range(s + 1, limit):
+        # P2-3: search the whole header, not just s+1..s+8; long/multi-token role
+        # headers (fuzz char-level encodings) can push the newline past 8 tokens.
+        # Never scan past the turn's closing <|im_end|> (a trailing newline after
+        # the closing token is not part of the header).
+        header_limit = e
+        for p in range(s + 1, e):
+            if ids[p] == ie_id:
+                header_limit = p
+                break
+        for p in range(s + 1, header_limit):
             if ids[p] in nl_probe:
                 return p + 1 - s
-        # No role-terminating newline nearby (synthetic encodings):
+        # No role-terminating newline in the turn (synthetic encodings):
         # im_start + the first role token.
         return min(2, e - s)
 
@@ -725,8 +733,14 @@ def encode_sft_record(
     newline_ids: Optional[list[int]] = None,
     role_header_cache: Optional[dict[str, list[int]]] = None,
     assistant_only: bool = True,
+    append_replay_eos: bool = False,
 ) -> tuple[list[int], list[bool]]:
-    """Encode a ChatML conversation, raw MC completion replay, or raw pretraining replay record."""
+    """Encode a ChatML conversation, raw MC completion replay, or raw pretraining replay record.
+
+    P1-8: when `append_replay_eos=True`, raw/MC replay records get one supervised
+    stop token appended (`<|endoftext|>` for raw_text, `<|im_end|>` for MC replay)
+    so replay rows teach termination rather than continuation-only.
+    """
     if not isinstance(record, dict):
         return [], []
 
@@ -736,6 +750,9 @@ def encode_sft_record(
         comp_ids = tokenizer.encode(_safe_str(record["raw_completion"]), add_special_tokens=False)
         if not comp_ids:
             return [], []
+        if append_replay_eos:
+            stop_id = _resolve_special_id(tokenizer, "<|im_end|>", QWEN_IM_END_TOKEN_ID)
+            comp_ids = comp_ids + [int(stop_id)]
         ids = prompt_ids + comp_ids
         mask = [False] * len(prompt_ids) + [True] * len(comp_ids)
         if not prompt_ids and mask:
@@ -748,7 +765,12 @@ def encode_sft_record(
         ids = tokenizer.encode(_safe_str(raw_val), add_special_tokens=False)
         if len(ids) < 2:
             return [], []
-        return ids, [False] + [True] * (len(ids) - 1)
+        mask = [False] + [True] * (len(ids) - 1)
+        if append_replay_eos:
+            eos_id = _resolve_special_id(tokenizer, "<|endoftext|>", QWEN_EOT_TOKEN_ID)
+            ids = ids + [int(eos_id)]
+            mask = mask + [True]
+        return ids, mask
 
     msgs = normalize_messages(record)
     if not msgs:
@@ -787,12 +809,14 @@ def iter_sft_records(
                     raise ValueError(f"{p}:{lineno}: invalid JSON: {err}") from err
         if not records:
             raise ValueError(f"No records found in {p}")
+        # Yield one epoch then stop so PackedSFTStream observes StopIteration,
+        # increments `epoch`, and reshuffles with seed + epoch (P1-32).
         rng = random.Random(seed)
-        while True:
-            idxs = list(range(len(records)))
-            rng.shuffle(idxs)
-            for i in idxs:
-                yield records[i]
+        idxs = list(range(len(records)))
+        rng.shuffle(idxs)
+        for i in idxs:
+            yield records[i]
+        return
     else:
         from datasets import load_dataset
 
@@ -843,10 +867,14 @@ class PackedSFTStream:
         pack: bool = False,
         pad_multiple: int = 64,
         bucket_window_mult: int = 8,
+        grad_accum: int = 1,
+        append_replay_eos: bool = False,
     ) -> None:
         self.tokenizer = tokenizer
         self.seq_len = int(seq_len)
         self.batch_size = int(batch_size)
+        self.grad_accum = max(1, int(grad_accum))
+        self.append_replay_eos = bool(append_replay_eos)
         self.jsonl_path = jsonl_path
         self.hf_dataset = hf_dataset
         self.hf_config = hf_config
@@ -885,6 +913,9 @@ class PackedSFTStream:
             "epoch": 0,
             "pack": self.pack,
             "real_tokens_yielded": 0,
+            "batch_size": self.batch_size,
+            "seq_len": self.seq_len,
+            "grad_accum": self.grad_accum,
         }
         self._lock = threading.Lock()
         self._prefetch_q: Optional[queue.Queue] = None
@@ -912,6 +943,7 @@ class PackedSFTStream:
                     newline_ids=self._newline_ids,
                     role_header_cache=self._role_header_cache,
                     assistant_only=self.assistant_only,
+                    append_replay_eos=self.append_replay_eos,
                 )
                 if not ids:
                     continue
@@ -988,6 +1020,9 @@ class PackedSFTStream:
                 "epoch": self.epoch,
                 "pack": self.pack,
                 "real_tokens_yielded": self.real_tokens_yielded,
+                "batch_size": self.batch_size,
+                "seq_len": self.seq_len,
+                "grad_accum": self.grad_accum,
             }
         # Dynamic length-bucketed padding: no-pack items arrive padded to their own
         # rounded length, so pad every item up to THIS micro-batch's max length
@@ -1007,7 +1042,9 @@ class PackedSFTStream:
         return (bx, by), snap
 
     def _start_prefetch(self) -> None:
-        if self.prefetch_batches <= 0 or self._prefetch_thread is not None:
+        if self.prefetch_batches <= 0:
+            return
+        if self._prefetch_thread is not None and self._prefetch_thread.is_alive():
             return
         self._prefetch_error = None
         q: queue.Queue = queue.Queue(maxsize=self.prefetch_batches)
@@ -1052,7 +1089,9 @@ class PackedSFTStream:
                 except queue.Empty:
                     break
         if t is not None:
-            t.join(timeout=5.0)
+            # P1-32: join without abandoning a still-running worker; starting a
+            # second worker after a 5s timeout raced on the shared stream iterator.
+            t.join()
         self._prefetch_thread = None
         self._prefetch_stop = None
         self._prefetch_q = None
@@ -1100,6 +1139,31 @@ class PackedSFTStream:
                 f"resume data_state pack={state['pack']} does not match stream pack={self.pack}; "
                 f"resume with the same --pack/--no-pack mode as the checkpoint"
             )
+        # P1-9: validate batch_size/seq_len/grad_accum persisted in data_state. A
+        # mismatch silently mis-cursors the fast-forward or shifts the token budget;
+        # legacy snapshots missing these keys warn loudly instead of silently
+        # restarting/altering the data cursor.
+        for key, expected in (
+            ("batch_size", self.batch_size),
+            ("seq_len", self.seq_len),
+            ("grad_accum", self.grad_accum),
+        ):
+            if key not in state:
+                warnings.warn(
+                    f"[sft-warn] resume data_state is missing {key!r} (legacy checkpoint); "
+                    f"assuming current {key}={expected}. Verify the resume args match the "
+                    "original run: a changed batch_size/seq_len/grad_accum cannot be "
+                    "detected and may mis-cursor the data stream.",
+                    RuntimeWarning,
+                    stacklevel=2,
+                )
+                continue
+            if int(state[key]) != int(expected):
+                raise ValueError(
+                    f"resume data_state {key}={state[key]} does not match current "
+                    f"{key}={expected}; resume with the same --batch-size/--seq-len/"
+                    "--grad-accum as the checkpoint"
+                )
         target_batches = int(state.get("batches_yielded", 0))
         with self._lock:
             if "seed" in state:
@@ -1127,6 +1191,9 @@ class PackedSFTStream:
                 "epoch": self.epoch,
                 "pack": self.pack,
                 "real_tokens_yielded": self.real_tokens_yielded,
+                "batch_size": self.batch_size,
+                "seq_len": self.seq_len,
+                "grad_accum": self.grad_accum,
             }
         if was_prefetching:
             self._start_prefetch()
@@ -1146,6 +1213,7 @@ def _sample_aux_exit_index(
     deep_supervision: str,
     step_num_loops: int,
     global_micro: int,
+    aux_exit_every: int = 4,
 ) -> int:
     """Stochastic aux_exit index for one micro-step, mirroring train.py (P1-3b).
 
@@ -1153,16 +1221,820 @@ def _sample_aux_exit_index(
     [r_min_sup, step_num_loops - 2] (n_aux_choices = step_num_loops - 1 - r_min_sup),
     and -1 (final-exit only) is returned when deep supervision is off, when no
     aux choice exists (n_aux_choices <= 0), or on non-sampling micro-steps.
+    `aux_exit_every` controls the sampling cadence (legacy default 4; SFT CLI
+    defaults to 1 so every micro-batch carries intermediate-exit supervision).
     """
     if step_num_loops <= 1:
         return -1
     r_min_sup = max(0, int(getattr(cfg, "r_min_sup", 0)))
     n_aux_choices = step_num_loops - 1 - r_min_sup
+    every = max(1, int(aux_exit_every))
     if deep_supervision == "stochastic" and n_aux_choices > 0:
-        if global_micro % 4 == 0:
-            return r_min_sup + ((global_micro // 4) % n_aux_choices)
+        if global_micro % every == 0:
+            return r_min_sup + ((global_micro // every) % n_aux_choices)
         return -1
     return -1
+
+
+
+# ---------------------------------------------------------------------------
+# Training upgrades: doc boundary ids, L2-SP, KL anchor, preferences, EMA
+# ---------------------------------------------------------------------------
+
+
+def _same_ckpt_path(a: str, b: str) -> bool:
+    try:
+        return Path(a).resolve() == Path(b).resolve()
+    except Exception:
+        return str(a) == str(b)
+
+
+def _parse_doc_boundary_token_ids(spec: Any) -> tuple[int, ...]:
+    """Parse a comma/space-separated list of explicit doc-boundary token IDs."""
+    if spec is None:
+        return ()
+    if isinstance(spec, (tuple, list, set)):
+        return tuple(int(x) for x in spec)
+    text = str(spec).strip()
+    if not text:
+        return ()
+    parts = [p for p in text.replace(" ", ",").split(",") if p.strip()]
+    try:
+        return tuple(int(p) for p in parts)
+    except ValueError as err:
+        raise ValueError(
+            f"--doc-boundary-token-ids must be comma-separated integers, got {spec!r}"
+        ) from err
+
+
+def _resolve_sft_compile_config(args: argparse.Namespace) -> tuple[str, Optional[bool]]:
+    """Resolve (effective compile_mode, dynamic) for SFT (C4).
+
+    `--no-pack` dynamic-T training cannot safely use inductor CUDA graphs (each
+    variable T/R/aux shape captures a new graph). Downgrade graph-backed compile
+    modes to a no-cudagraph mode so CUDAGraphs stay off for dynamic shapes.
+    """
+    pack = bool(getattr(args, "pack", False))
+    compile_mode = str(getattr(args, "compile_mode", "default"))
+    dynamic: Optional[bool] = None
+    if not pack:
+        if compile_mode in ("reduce-overhead", "max-autotune"):
+            warnings.warn(
+                f"train_sft: --no-pack with --compile-mode {compile_mode} uses CUDA graphs "
+                "and conflicts with dynamic sequence lengths; disabling inductor CUDA graphs "
+                "for this run (effective mode "
+                f"{'max-autotune-no-cudagraphs' if compile_mode == 'max-autotune' else 'default'}).",
+                UserWarning,
+                stacklevel=2,
+            )
+            compile_mode = (
+                "max-autotune-no-cudagraphs"
+                if compile_mode == "max-autotune"
+                else "default"
+            )
+        dynamic = True
+    return compile_mode, dynamic
+
+
+def _resolve_lr_steps(
+    total_steps: int, warmup_frac: float, decay_frac: float
+) -> tuple[int, int]:
+    """Resolve warmup/decay step counts, clamping tiny runs to >=1 when requested."""
+    total = max(1, int(total_steps))
+    wf = float(warmup_frac)
+    df = float(decay_frac)
+    if not (0.0 <= wf <= 1.0):
+        raise ValueError(f"warmup_frac must be in [0, 1], got {warmup_frac}")
+    if not (0.0 <= df <= 1.0):
+        raise ValueError(f"decay_frac must be in [0, 1], got {decay_frac}")
+    if wf + df > 1.0 + 1e-9:
+        raise ValueError(
+            f"warmup_frac + decay_frac must be <= 1.0, got {wf} + {df} = {wf + df}"
+        )
+    warmup_steps = 0
+    if wf > 0.0 and total > 1:
+        warmup_steps = max(1, int(round(total * wf)))
+    decay_steps = 0
+    if df > 0.0 and total > 1:
+        decay_steps = max(1, int(round(total * df)))
+    warmup_steps = min(warmup_steps, max(0, total - 1))
+    decay_steps = min(decay_steps, max(0, total - 1))
+    return warmup_steps, decay_steps
+
+
+def build_l2_sp_anchor_snapshot(
+    model: torch.nn.Module, state_dict: dict[str, Any]
+) -> dict[str, torch.Tensor]:
+    """Snapshot anchor weights for active (requires_grad) params, excluding frozen Engram.
+
+    Matches `model.named_parameters()` after wrapper stripping. Frozen parameters
+    (e.g. `engram_table.*` when engram_lr_mult=0) are skipped so they neither cost
+    memory nor receive gradients.
+    """
+    clean = _strip_wrapper_prefixes(dict(state_dict))
+    anchors: dict[str, torch.Tensor] = {}
+    for raw_name, p in model.named_parameters():
+        if not p.requires_grad:
+            continue
+        name = raw_name
+        while name.startswith("_orig_mod.") or name.startswith("module."):
+            name = name.split(".", 1)[1]
+        src = clean.get(name)
+        if src is None:
+            continue
+        if src.shape != p.shape:
+            raise ValueError(
+                f"L2-SP anchor shape mismatch for {name}: anchor {tuple(src.shape)} "
+                f"vs model {tuple(p.shape)}"
+            )
+        anchors[name] = src.detach().to(device=p.device, dtype=torch.float32)
+    return anchors
+
+
+def apply_l2_sp_anchor_grad(
+    model: torch.nn.Module,
+    anchor_snapshot: dict[str, torch.Tensor],
+    l2_sp_lambda: float,
+) -> int:
+    """Add `2 * lambda * (p - p0)` to `.grad` before gradient clipping.
+
+    Returns the number of parameters that received an anchor gradient term.
+    """
+    lam = float(l2_sp_lambda)
+    if lam <= 0.0 or not anchor_snapshot:
+        return 0
+    n_applied = 0
+    for raw_name, p in model.named_parameters():
+        if not p.requires_grad or p.grad is None:
+            continue
+        name = raw_name
+        while name.startswith("_orig_mod.") or name.startswith("module."):
+            name = name.split(".", 1)[1]
+        p0 = anchor_snapshot.get(name)
+        if p0 is None:
+            continue
+        diff = p.detach().to(dtype=torch.float32) - p0.to(
+            device=p.device, dtype=torch.float32
+        )
+        if p.grad.is_sparse:
+            grad = p.grad.coalesce()
+            p.grad = grad + (2.0 * lam * diff).to(dtype=p.grad.dtype).to_sparse()
+        else:
+            p.grad.add_(diff.to(device=p.grad.device, dtype=p.grad.dtype), alpha=2.0 * lam)
+        n_applied += 1
+    return n_applied
+
+
+def _build_frozen_ref_model_from_ckpt(
+    ckpt_path: str | Path,
+    *,
+    device: torch.device,
+    strict_load: bool = False,
+    engram_dropout: float = 0.0,
+) -> torch.nn.Module:
+    payload = _safe_torch_load(Path(ckpt_path), map_location="cpu", strict=strict_load)
+    cfg = ModelConfig.from_dict(payload["config"])
+    cfg.engram_dropout = float(engram_dropout)
+    ref = build_model(cfg, load_canon_from_tokenizer=False)
+    ref.load_state_dict(_strip_wrapper_prefixes(dict(payload["model_state_dict"])), strict=True)
+    ref.set_grad_checkpointing("none")
+    ref.eval()
+    for p in ref.parameters():
+        p.requires_grad_(False)
+    ref.to(device=device, dtype=torch.float32)
+    return ref
+
+
+def _build_frozen_ref_model_from_ckpt_state(
+    model: torch.nn.Module,
+    cfg: ModelConfig,
+    *,
+    device: torch.device,
+    engram_dropout: float = 0.0,
+) -> torch.nn.Module:
+    ref_cfg = ModelConfig.from_dict(cfg.to_dict())
+    ref_cfg.engram_dropout = float(engram_dropout)
+    ref = build_model(ref_cfg, load_canon_from_tokenizer=False)
+    ref.load_state_dict(unwrap_model(model).state_dict(), strict=True)
+    ref.set_grad_checkpointing("none")
+    ref.eval()
+    for p in ref.parameters():
+        p.requires_grad_(False)
+    ref.to(device=device, dtype=torch.float32)
+    return ref
+
+
+def _chunked_teacher_topk_logprobs(
+    ref_model: torch.nn.Module,
+    hidden: torch.Tensor,
+    quad_hidden: Optional[torch.Tensor],
+    valid_mask: torch.Tensor,
+    top_k: int,
+    *,
+    chunk_size: int = 1024,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Return full-shape `(topk_idx, topk_logprobs)` over valid positions of `hidden`.
+
+    Teacher logprobs are full-softmax log-probabilities at T=1 (suitable for
+    `chunked_topk_kd_loss(..., tail_bucket=True, temperature=1.0)`).
+    """
+    raw = unwrap_model(ref_model)
+    B, T, D = hidden.shape
+    K = max(1, min(int(top_k), int(raw.tok_emb.weight.shape[0])))
+    out_idx = torch.zeros((B, T, K), dtype=torch.long, device=hidden.device)
+    out_lp = torch.zeros((B, T, K), dtype=torch.float32, device=hidden.device)
+    valid = valid_mask.to(device=hidden.device, dtype=torch.bool)
+    if not bool(valid.any()):
+        return out_idx, out_lp
+    hs = hidden.reshape(-1, D)[valid.reshape(-1)]
+    qs = (
+        quad_hidden.reshape(-1, quad_hidden.shape[-1])[valid.reshape(-1)]
+        if quad_hidden is not None
+        else None
+    )
+    weight = raw.tok_emb.weight.detach()
+    bias = getattr(raw, "vocab_bias", None)
+    bias = bias.detach() if bias is not None else None
+    c_det = None
+    if qs is not None and getattr(raw, "quad_c_det", None) is not None:
+        if hasattr(raw, "_bounded_c_det"):
+            c_det = raw._bounded_c_det(torch.float32).detach()
+        else:
+            c_det = raw.quad_c_det.detach().float().clamp(0.0, 1.0)
+    w2 = None
+    if qs is not None and c_det is not None:
+        from losses import quad_rbf_weight_h2
+
+        w2 = quad_rbf_weight_h2(weight, torch.float32)
+    n = hs.shape[0]
+    cs = max(1, min(int(chunk_size), n))
+    idx_all = torch.empty((n, K), dtype=torch.long, device=hidden.device)
+    lp_all = torch.empty((n, K), dtype=torch.float32, device=hidden.device)
+    with torch.no_grad(), torch.amp.autocast(
+        device_type=hs.device.type, enabled=False
+    ):
+        w_f = weight.float()
+        b_f = bias.float() if bias is not None else None
+        for start in range(0, n, cs):
+            end = min(start + cs, n)
+            logits_c = torch.nn.functional.linear(hs[start:end].float(), w_f, b_f)
+            if qs is not None and w2 is not None and c_det is not None:
+                logits_c = logits_c + float(c_det) * torch.nn.functional.linear(
+                    qs[start:end].float(), w2
+                )
+            lse = torch.logsumexp(logits_c, dim=-1, keepdim=True)
+            vals, idxs = torch.topk(logits_c, k=K, dim=-1)
+            idx_all[start:end] = idxs
+            lp_all[start:end] = vals - lse
+    out_idx[valid] = idx_all
+    out_lp[valid] = lp_all
+    return out_idx, out_lp
+
+
+def compute_kl_anchor_loss(
+    model: torch.nn.Module,
+    ref_model: torch.nn.Module,
+    x: torch.Tensor,
+    y: torch.Tensor,
+    student_hidden: torch.Tensor,
+    student_quad_hidden: Optional[torch.Tensor],
+    *,
+    num_loops: Optional[int] = None,
+    top_k: int = 32,
+    mode: str = "forward",
+    chunk_size: int = 1024,
+    device: Optional[torch.device] = None,
+) -> torch.Tensor:
+    """Functional top-K KL anchor from a frozen reference model (B1 KL-SFT).
+
+    Runs the frozen reference on the same tokens, extracts top-K full-softmax
+    teacher logprobs at T=1, and returns a pure KL (alpha=1.0, no CE) against the
+    student's final exit projection.
+    """
+    from losses import chunked_topk_kd_loss
+
+    raw_student = unwrap_model(model)
+    raw_ref = unwrap_model(ref_model)
+    dev = x.device if device is None else device
+    with torch.no_grad():
+        kw: dict[str, Any] = {
+            "return_logits": False,
+            "return_final_hidden": True,
+        }
+        if num_loops is not None and "num_loops" in inspect.signature(raw_ref.forward).parameters:
+            kw["num_loops"] = int(num_loops)
+        ref_out = raw_ref(x, **kw)
+        if ref_out.final_hidden is None:
+            raise ValueError("KL anchor reference model did not return final_hidden")
+        valid = y != -100
+        t_idx, t_lp = _chunked_teacher_topk_logprobs(
+            raw_ref,
+            ref_out.final_hidden,
+            getattr(ref_out, "final_quad_hidden", None),
+            valid,
+            int(top_k),
+            chunk_size=int(chunk_size),
+        )
+    kl_mode = str(mode).lower()
+    if kl_mode not in ("forward", "reverse", "jsd"):
+        raise ValueError(
+            f"--kl-anchor-mode must be one of forward|reverse|jsd, got {mode!r}"
+        )
+    student_bias = getattr(raw_student, "vocab_bias", None)
+    student_q = student_quad_hidden
+    student_c = None
+    if student_q is not None and getattr(raw_student, "quad_c_det", None) is not None:
+        if hasattr(raw_student, "_bounded_c_det"):
+            student_c = raw_student._bounded_c_det(torch.float32)
+        else:
+            student_c = raw_student.quad_c_det.float().clamp(0.0, 1.0)
+    total, _kl, _ce = chunked_topk_kd_loss(
+        student_hidden,
+        raw_student.tok_emb.weight,
+        t_idx,
+        t_lp,
+        targets=y,
+        temperature=1.0,
+        alpha=1.0,
+        chunk_size=int(chunk_size),
+        ignore_index=-100,
+        kl_mask=valid,
+        tail_bucket=True,
+        teacher_logZ=None,
+        kl_mode=kl_mode,
+        backend="auto",
+        bias=student_bias,
+        quad_emb=student_q,
+        weight_h2=None,
+        c_det=student_c,
+        z_loss_weight=0.0,
+    )
+    return total
+
+
+def _completion_logprobs_from_model(
+    model: torch.nn.Module,
+    prompt_ids: list[int],
+    comp_ids: list[int],
+    *,
+    num_loops: Optional[int] = None,
+    temperature: float = 1.0,
+    logprob_chunk_size: int = 1024,
+) -> torch.Tensor:
+    """Per-token completion logprobs for one sequence, grad-enabled (preferences)."""
+    if not comp_ids:
+        return torch.zeros((0,), dtype=torch.float32)
+    raw = unwrap_model(model)
+    p_len = len(prompt_ids)
+    c_len = len(comp_ids)
+    full_ids = list(prompt_ids) + list(comp_ids)
+    fwd_params = inspect.signature(raw.forward).parameters
+    dev = next(raw.parameters()).device
+    x = torch.tensor(full_ids[:-1], dtype=torch.long, device=dev).unsqueeze(0)
+    kw: dict[str, Any] = {"return_logits": False, "return_final_hidden": True}
+    if num_loops is not None and "num_loops" in fwd_params:
+        kw["num_loops"] = int(num_loops)
+    out = model(x, **kw)
+    if out.final_hidden is None:
+        raise ValueError("Model did not return final_hidden for preference logprobs")
+    h_c = out.final_hidden[0, p_len - 1 : p_len - 1 + c_len, :]
+    q_full = getattr(out, "final_quad_hidden", None)
+    q_c = q_full[0, p_len - 1 : p_len - 1 + c_len, :] if q_full is not None else None
+    y_c = torch.tensor(comp_ids, dtype=torch.long, device=dev)
+    weight = raw.tok_emb.weight
+    bias = getattr(raw, "vocab_bias", None)
+    scale_temp = temperature > 0.0 and temperature != 1.0
+    temp_f = float(temperature) if scale_temp else 1.0
+    cs = max(1, int(logprob_chunk_size))
+    chunks: list[torch.Tensor] = []
+    for start in range(0, c_len, cs):
+        end = min(start + cs, c_len)
+        h_s = h_c[start:end]
+        q_s = q_c[start:end] if q_c is not None else None
+        logits_c = raw._project_logits_from_emb(h_s, q_s).float()
+        if scale_temp:
+            logits_c = logits_c / temp_f
+        tgt = logits_c.gather(-1, y_c[start:end].unsqueeze(-1)).squeeze(-1)
+        lse = torch.logsumexp(logits_c, dim=-1)
+        chunks.append(tgt - lse)
+    return torch.cat(chunks, dim=0)
+
+
+def dpo_loss(
+    policy_lp_w: torch.Tensor | float,
+    policy_lp_l: torch.Tensor | float,
+    ref_lp_w: torch.Tensor | float,
+    ref_lp_l: torch.Tensor | float,
+    *,
+    beta: float = 0.1,
+) -> torch.Tensor:
+    """DPO loss: -logsigmoid(beta * ((lp_pi_w - lp_ref_w) - (lp_pi_l - lp_ref_l)))."""
+    if not isinstance(policy_lp_w, torch.Tensor):
+        dev = torch.device("cpu")
+        policy_lp_w = torch.tensor(float(policy_lp_w), dtype=torch.float32, device=dev)
+    dev = policy_lp_w.device
+    def _t(v):
+        return v if isinstance(v, torch.Tensor) else torch.tensor(float(v), dtype=torch.float32, device=dev)
+    margin = (policy_lp_w - _t(ref_lp_w)) - (_t(policy_lp_l) - _t(ref_lp_l))
+    return -torch.nn.functional.logsigmoid(float(beta) * margin)
+
+
+def simpo_loss(
+    policy_lp_w: torch.Tensor | float,
+    policy_lp_l: torch.Tensor | float,
+    *,
+    beta: float = 2.0,
+    gamma: float = 0.5,
+    chosen_len: Optional[int | torch.Tensor] = None,
+    rejected_len: Optional[int | torch.Tensor] = None,
+    sft_weight: float = 0.0,
+) -> torch.Tensor:
+    """SimPO loss on sequence logprobs (length-normalized when lengths are given)."""
+    if not isinstance(policy_lp_w, torch.Tensor):
+        policy_lp_w = torch.tensor(float(policy_lp_w), dtype=torch.float32)
+    dev = policy_lp_w.device
+    def _t(v):
+        return v if isinstance(v, torch.Tensor) else torch.tensor(float(v), dtype=torch.float32, device=dev)
+    w = _t(policy_lp_w)
+    l = _t(policy_lp_l)
+    if chosen_len is not None:
+        w = w / float(chosen_len)
+    if rejected_len is not None:
+        l = l / float(rejected_len)
+    loss = -torch.nn.functional.logsigmoid(float(beta) * (w - l) - float(gamma))
+    if float(sft_weight) > 0.0:
+        loss = loss + float(sft_weight) * (-w)
+    return loss
+
+
+def orpo_loss(
+    policy_lp_w: torch.Tensor | float,
+    policy_lp_l: torch.Tensor | float,
+    *,
+    beta: float = 0.1,
+    sft_weight: float = 1.0,
+    pref_weight: float = 0.1,
+    chosen_len: Optional[int | torch.Tensor] = None,
+    rejected_len: Optional[int | torch.Tensor] = None,
+) -> torch.Tensor:
+    """ORPO loss: `sft_weight * SFT(chosen) - pref_weight * logsigmoid(beta*(odds_w-odds_l))`.
+
+    `odds_x = log(p_x / (1 - p_x))` on the length-normalized chosen/rejected
+    log-likelihood (`mean logp` when lengths are supplied). `sft_weight` is the
+    SFT term coefficient (`--pref-sft-weight`); `pref_weight` is the paper lambda.
+    """
+    if not isinstance(policy_lp_w, torch.Tensor):
+        policy_lp_w = torch.tensor(float(policy_lp_w), dtype=torch.float32)
+    dev = policy_lp_w.device
+    def _t(v):
+        return v if isinstance(v, torch.Tensor) else torch.tensor(float(v), dtype=torch.float32, device=dev)
+    w = _t(policy_lp_w)
+    l = _t(policy_lp_l)
+    if chosen_len is not None:
+        w = w / float(chosen_len)
+    if rejected_len is not None:
+        l = l / float(rejected_len)
+    eps = 1e-6
+    w_logp = torch.clamp(w, max=-eps)
+    l_logp = torch.clamp(l, max=-eps)
+    odds_w = w_logp - torch.log(torch.clamp(1.0 - torch.exp(w_logp), min=eps))
+    odds_l = l_logp - torch.log(torch.clamp(1.0 - torch.exp(l_logp), min=eps))
+    pref_term = -torch.nn.functional.logsigmoid(float(beta) * (odds_w - odds_l))
+    return float(sft_weight) * (-w) + float(pref_weight) * pref_term
+
+
+def _assistant_text_from_pref_field(val: Any) -> str:
+    if val is None:
+        return ""
+    if isinstance(val, str):
+        return val.strip()
+    if isinstance(val, dict) and "content" in val:
+        return str(val["content"]).strip()
+    if isinstance(val, list):
+        for item in reversed(val):
+            if isinstance(item, dict) and str(item.get("role", "")).strip().lower() == "assistant":
+                return str(item.get("content", "")).strip()
+        if val and isinstance(val[-1], dict):
+            return str(val[-1].get("content", "")).strip()
+        if val and isinstance(val[-1], str):
+            return val[-1].strip()
+        return "".join(str(x) for x in val).strip()
+    return str(val).strip()
+
+
+def encode_preference_record(
+    record: dict[str, Any],
+    tokenizer,
+    *,
+    im_start_id: Optional[int] = None,
+    im_end_id: Optional[int] = None,
+    newline_ids: Optional[list[int]] = None,
+    role_header_cache: Optional[dict[str, list[int]]] = None,
+    max_seq_len: int = 1024,
+) -> Optional[dict[str, Any]]:
+    """Encode a preference row into prompt/chosen/rejected token id lists.
+
+    Supports `prompt` (string or message list) + `chosen`/`rejected` (strings,
+    messages, or {content} dicts), or `messages` + chosen/rejected content.
+    """
+    if not isinstance(record, dict):
+        return None
+    chosen_text = _assistant_text_from_pref_field(record.get("chosen"))
+    rejected_text = _assistant_text_from_pref_field(record.get("rejected"))
+    if not chosen_text or not rejected_text:
+        return None
+    if im_start_id is None:
+        im_start_id = _resolve_special_id(tokenizer, "<|im_start|>", QWEN_IM_START_TOKEN_ID)
+    if im_end_id is None:
+        im_end_id = _resolve_special_id(tokenizer, "<|im_end|>", QWEN_IM_END_TOKEN_ID)
+    if newline_ids is None:
+        newline_ids = tokenizer.encode("\n", add_special_tokens=False)
+    prompt_field = record.get("prompt")
+    if isinstance(prompt_field, list):
+        prompt_msgs = []
+        for m in prompt_field:
+            if isinstance(m, dict) and str(m.get("content", "")).strip():
+                prompt_msgs.append({
+                    "role": str(m.get("role", "user")),
+                    "content": str(m.get("content", "")),
+                })
+    elif isinstance(prompt_field, str) and prompt_field.strip():
+        prompt_msgs = [{"role": "user", "content": prompt_field}]
+    elif isinstance(record.get("messages"), list):
+        prompt_msgs = []
+        for m in record["messages"]:
+            if isinstance(m, dict) and str(m.get("content", "")).strip():
+                role = str(m.get("role", "user")).strip().lower()
+                if role == "assistant":
+                    continue
+                prompt_msgs.append({"role": role, "content": str(m.get("content", ""))})
+    else:
+        prompt_msgs = []
+    if not prompt_msgs:
+        return None
+    prompt_ids, _ = format_chatml_with_mask(
+        prompt_msgs,
+        tokenizer,
+        im_start_id=im_start_id,
+        im_end_id=im_end_id,
+        newline_ids=newline_ids,
+        role_header_cache=role_header_cache,
+        assistant_only=True,
+    )
+    # Append the assistant role header: `<|im_start|>assistant\n`.
+    cache = role_header_cache or {}
+    header = cache.get("assistant")
+    if header is None:
+        header = [im_start_id] + tokenizer.encode("assistant\n", add_special_tokens=False)
+        cache["assistant"] = header
+    prompt_ids = prompt_ids + list(header)
+
+    def _enc_comp(text: str) -> list[int]:
+        ids = tokenizer.encode(text, add_special_tokens=False)
+        ids = [t for t in ids if t != im_start_id and t != im_end_id]
+        ids = ids + [im_end_id]
+        if newline_ids:
+            # completion prediction stops before the trailing newline; supervise
+            # up to and including <|im_end|> (chat contract).
+            pass
+        return ids
+
+    chosen_ids = _enc_comp(chosen_text)
+    rejected_ids = _enc_comp(rejected_text)
+    max_total = max(2, int(max_seq_len) + 1)
+    for name in ("chosen_ids", "rejected_ids"):
+        comp = chosen_ids if name == "chosen_ids" else rejected_ids
+        if len(comp) > max_total - len(prompt_ids):
+            keep = max_total - len(prompt_ids)
+            if keep < 2:
+                keep = 2
+            # Keep the closing im_end at the tail of the truncated completion.
+            comp = comp[: keep - 1] + [im_end_id]
+            if name == "chosen_ids":
+                chosen_ids = comp
+            else:
+                rejected_ids = comp
+    if max(1, len(prompt_ids)) + min(len(chosen_ids), len(rejected_ids)) < 2:
+        return None
+    return {
+        "prompt_ids": list(prompt_ids),
+        "chosen_ids": list(chosen_ids),
+        "rejected_ids": list(rejected_ids),
+    }
+
+
+class PreferencePairStream:
+    """Resumable preference-pair stream over a JSONL file (DPO/SimPO/ORPO)."""
+
+    def __init__(
+        self,
+        tokenizer,
+        jsonl_path: str,
+        *,
+        seq_len: int,
+        batch_size: int,
+        grad_accum: int = 1,
+        seed: int = 42,
+    ) -> None:
+        if not jsonl_path:
+            raise ValueError("--pref-mode requires --sft-data pointing at a preference JSONL")
+        self.tokenizer = tokenizer
+        self.jsonl_path = jsonl_path
+        self.seq_len = int(seq_len)
+        self.batch_size = int(batch_size)
+        self.grad_accum = max(1, int(grad_accum))
+        self.seed = int(seed)
+        self.pack = False
+        self.batches_yielded = 0
+        self.epoch = 0
+        self.real_tokens_yielded = 0
+        p = Path(jsonl_path)
+        records: list[dict[str, Any]] = []
+        if not p.is_file():
+            raise FileNotFoundError(f"preference JSONL not found: {jsonl_path}")
+        with p.open("r", encoding="utf-8") as f:
+            for lineno, line in enumerate(f, 1):
+                if not line.strip():
+                    continue
+                try:
+                    rec = json.loads(line)
+                except json.JSONDecodeError as err:
+                    raise ValueError(f"{p}:{lineno}: invalid JSON: {err}") from err
+                if isinstance(rec, dict):
+                    records.append(rec)
+        if not records:
+            raise ValueError(f"No preference records found in {p}")
+        self._records = records
+        self._im_start_id = _resolve_special_id(tokenizer, "<|im_start|>", QWEN_IM_START_TOKEN_ID)
+        self._im_end_id = _resolve_special_id(tokenizer, "<|im_end|>", QWEN_IM_END_TOKEN_ID)
+        self._newline_ids = tokenizer.encode("\n", add_special_tokens=False)
+        self._role_header_cache: dict[str, list[int]] = {}
+        self._iter: Optional[Iterator[dict[str, Any]]] = None
+        self._last_consumed_state: dict[str, Any] = self._make_state(0, 0, 0, 0)
+        self._reset_iter()
+
+    def _make_state(self, batches: int, epoch: int, real_tokens: int, seed: int) -> dict[str, Any]:
+        return {
+            "batches_yielded": int(batches),
+            "seed": int(seed),
+            "epoch": int(epoch),
+            "pack": False,
+            "real_tokens_yielded": int(real_tokens),
+            "batch_size": self.batch_size,
+            "seq_len": self.seq_len,
+            "grad_accum": self.grad_accum,
+        }
+
+    def _reset_iter(self) -> None:
+        def _gen() -> Iterator[dict[str, Any]]:
+            rng = random.Random(self.seed + self.epoch)
+            idxs = list(range(len(self._records)))
+            rng.shuffle(idxs)
+            for i in idxs:
+                enc = encode_preference_record(
+                    self._records[i],
+                    self.tokenizer,
+                    im_start_id=self._im_start_id,
+                    im_end_id=self._im_end_id,
+                    newline_ids=self._newline_ids,
+                    role_header_cache=self._role_header_cache,
+                    max_seq_len=self.seq_len,
+                )
+                if enc is not None:
+                    yield enc
+
+        self._iter = _gen()
+
+    def _next_pair(self) -> dict[str, Any]:
+        assert self._iter is not None
+        try:
+            return next(self._iter)
+        except StopIteration:
+            self.epoch += 1
+            self._reset_iter()
+            try:
+                return next(self._iter)
+            except StopIteration as err:
+                raise ValueError("preference stream yielded zero usable pairs") from err
+
+    def _produce_batch(self) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+        batch: list[dict[str, Any]] = []
+        for _ in range(self.batch_size):
+            pair = self._next_pair()
+            batch.append(pair)
+            self.real_tokens_yielded += len(pair["chosen_ids"]) + len(pair["rejected_ids"])
+        self.batches_yielded += 1
+        snap = self._make_state(
+            self.batches_yielded, self.epoch, self.real_tokens_yielded, self.seed
+        )
+        self._last_consumed_state = snap
+        return batch, dict(snap)
+
+    def next_batch_with_state(self) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+        return self._produce_batch()
+
+    def next_batch(self) -> list[dict[str, Any]]:
+        batch, _ = self.next_batch_with_state()
+        return batch
+
+    def state_dict(self) -> dict[str, Any]:
+        return dict(self._last_consumed_state)
+
+    def load_state_dict(self, state: dict[str, Any]) -> None:
+        for key, expected in (
+            ("batch_size", self.batch_size),
+            ("seq_len", self.seq_len),
+            ("grad_accum", self.grad_accum),
+        ):
+            if key not in state:
+                warnings.warn(
+                    f"[sft-warn] resume preference data_state is missing {key!r} "
+                    f"(legacy checkpoint); assuming current {key}={expected}.",
+                    RuntimeWarning,
+                    stacklevel=2,
+                )
+            elif int(state[key]) != int(expected):
+                raise ValueError(
+                    f"resume data_state {key}={state[key]} does not match current "
+                    f"{key}={expected}"
+                )
+        target_batches = int(state.get("batches_yielded", 0))
+        if "seed" in state:
+            self.seed = int(state["seed"])
+        self.epoch = 0
+        # state may contain epoch; fast-forward reproduces it deterministically.
+        saved_epoch = int(state.get("epoch", 0))
+        self.batches_yielded = 0
+        self.real_tokens_yielded = 0
+        self._reset_iter()
+        for _ in range(target_batches):
+            for _ in range(self.batch_size):
+                pair = self._next_pair()
+                self.real_tokens_yielded += len(pair["chosen_ids"]) + len(pair["rejected_ids"])
+            self.batches_yielded += 1
+        if "real_tokens_yielded" in state:
+            self.real_tokens_yielded = int(state["real_tokens_yielded"])
+        if target_batches == 0 and saved_epoch > 0:
+            self.epoch = saved_epoch
+            self._reset_iter()
+        self._last_consumed_state = self._make_state(
+            self.batches_yielded, self.epoch, self.real_tokens_yielded, self.seed
+        )
+
+    def close(self) -> None:
+        self._iter = None
+
+
+class _IdentityPrefetcher:
+    """Minimal prefetcher adapter for non-tensor (preference) batch streams."""
+
+    def __init__(self, stream: Any) -> None:
+        self.stream = stream
+
+    def next_batch(self) -> Any:
+        if hasattr(self.stream, "next_batch_with_state"):
+            batch, st = self.stream.next_batch_with_state()
+            self._last = st
+            return batch
+        return self.stream.next_batch()
+
+    def state_dict(self) -> dict[str, Any]:
+        return self.stream.state_dict()
+
+    def close(self) -> None:
+        if hasattr(self.stream, "close"):
+            self.stream.close()
+
+
+def init_ema_shadow(model: torch.nn.Module) -> dict[str, torch.Tensor]:
+    """Clone active parameters into an fp32 online EMA shadow."""
+    raw = unwrap_model(model)
+    shadow: dict[str, torch.Tensor] = {}
+    for raw_name, p in raw.named_parameters():
+        if p.requires_grad:
+            shadow[raw_name] = p.detach().to(dtype=torch.float32).clone()
+    return shadow
+
+
+@torch.no_grad()
+def update_ema_shadow(
+    shadow: dict[str, torch.Tensor], model: torch.nn.Module, decay: float
+) -> None:
+    d = float(decay)
+    if not (0.0 <= d < 1.0):
+        raise ValueError(f"ema_decay must be in [0, 1), got {decay}")
+    raw = unwrap_model(model)
+    for raw_name, p in raw.named_parameters():
+        s = shadow.get(raw_name)
+        if s is None or not p.requires_grad:
+            continue
+        s.mul_(d).add_(p.detach().to(device=s.device, dtype=torch.float32), alpha=1.0 - d)
+
+
+def save_ema_state(shadow: Optional[dict[str, torch.Tensor]]) -> Optional[dict[str, torch.Tensor]]:
+    if shadow is None:
+        return None
+    return {k: v.detach().to(device="cpu", dtype=torch.float32).clone() for k, v in shadow.items()}
 
 
 def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
@@ -1261,8 +2133,9 @@ def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
     p.add_argument(
         "--engram-dropout",
         type=float,
-        default=0.0,
-        help="Engram dropout override for SFT (default: 0.0)",
+        default=None,
+        help="Engram dropout override for SFT (default: None preserves the checkpoint/"
+             "preset cfg engram_dropout, 0.1 for v4; pass 0.0 explicitly to disable)",
     )
     p.add_argument(
         "--embed-lr-mult",
@@ -1280,6 +2153,144 @@ def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
              "engram_pre_coda) via optim.py's engram_ple group (default 0.1 for SFT; 1.0 keeps them in "
              "the backbone groups). Independent of --engram-lr-mult, which freezes the engram_table "
              "hash/uni tables.",
+    )
+    p.add_argument(
+        "--loop-ctrl-lr-mult",
+        type=float,
+        default=1.0,
+        help="LR multiplier for loop-control params (step_cond.*, delta_gate_*, delta_loop_scale); default 1.0",
+    )
+    p.add_argument(
+        "--engram-sparse-adamw",
+        action="store_true",
+        help="Use row-sparse AdamW for trainable Engram tables (requires engram_lr_mult > 0)",
+    )
+    p.add_argument(
+        "--ema-decay",
+        type=float,
+        default=0.0,
+        help="Online EMA shadow decay on active params (0.0 disables; e.g. 0.999)",
+    )
+    p.add_argument(
+        "--l2-sp-lambda",
+        type=float,
+        default=0.0,
+        help="L2-SP param-space anchor coefficient toward --anchor-ckpt (0.0 disables)",
+    )
+    p.add_argument(
+        "--anchor-ckpt",
+        type=str,
+        default="",
+        help="L2-SP anchor checkpoint (default: --ckpt when set)",
+    )
+    p.add_argument(
+        "--kl-anchor-ckpt",
+        type=str,
+        default="",
+        help="Frozen reference checkpoint for functional top-k KL anchor",
+    )
+    p.add_argument("--kl-anchor-weight", type=float, default=0.0)
+    p.add_argument("--kl-anchor-every", type=int, default=1)
+    p.add_argument(
+        "--kl-anchor-mode",
+        type=str,
+        default="forward",
+        choices=["forward", "reverse", "jsd"],
+    )
+    p.add_argument("--kl-anchor-top-k", type=int, default=32)
+    p.add_argument(
+        "--pref-mode",
+        type=str,
+        default="none",
+        choices=["none", "dpo", "simpo", "orpo"],
+        help="Offline preference training mode reading pairs from --sft-data",
+    )
+    p.add_argument("--pref-beta", type=float, default=0.1)
+    p.add_argument("--pref-gamma", type=float, default=0.5)
+    p.add_argument(
+        "--pref-sft-weight",
+        type=float,
+        default=None,
+        help="SFT(chosen) term weight for preference modes (default: 1.0 for ORPO, 0.0 else)",
+    )
+    p.add_argument(
+        "--pref-lambda",
+        type=float,
+        default=0.1,
+        help="ORPO preference penalty weight lambda (default 0.1)",
+    )
+    p.add_argument(
+        "--pref-ref-ckpt",
+        type=str,
+        default="",
+        help="Frozen reference checkpoint for DPO (cached per-pair scalar scoring)",
+    )
+    p.add_argument(
+        "--aux-exit-every",
+        type=int,
+        default=1,
+        help="Stochastic aux-exit cadence in micro-steps (default 1; legacy 4)",
+    )
+    p.add_argument(
+        "--aux-exit-weight",
+        type=float,
+        default=0.1,
+        help="Auxiliary-exit loss weight in stochastic deep supervision (default 0.1)",
+    )
+    p.add_argument(
+        "--aux-self-distill-weight",
+        type=float,
+        default=0.0,
+        help="Stop-grad KL from final exit to early exits (0.0 disables)",
+    )
+    p.add_argument(
+        "--loopcd-mode",
+        type=str,
+        default="none",
+        choices=["none", "logits", "hidden", "hidden_ortho"],
+    )
+    p.add_argument("--loopcd-alpha", type=float, default=0.0)
+    p.add_argument(
+        "--loopcd-early-loop",
+        type=str,
+        default="1",
+        help="1-based LoopCD early loop index or 'mid' (R // 2 0-based)",
+    )
+    p.add_argument(
+        "--use-eot-doc-mask",
+        action="store_true",
+        default=False,
+        help="Enable opt-in EOT block-diagonal document attention (wire with --pack)",
+    )
+    p.add_argument(
+        "--doc-boundary-token-ids",
+        type=str,
+        default="",
+        help="Explicit comma-separated doc-boundary token IDs for --use-eot-doc-mask",
+    )
+    p.add_argument(
+        "--strict-torch-load",
+        action="store_true",
+        default=False,
+        help="Fail closed when weights_only=True torch.load fails (no pickle fallback)",
+    )
+    p.add_argument(
+        "--append-replay-eos",
+        action="store_true",
+        default=False,
+        help="Append and supervise an EOS stop token on raw/MC replay rows",
+    )
+    p.add_argument(
+        "--conformal-decay-floor",
+        type=float,
+        default=None,
+        help="Override cfg.conformal_decay_floor (e.g. 0.05) for v4 conformal_g2 models",
+    )
+    p.add_argument(
+        "--engram-pre-coda-loop-decay",
+        type=float,
+        default=None,
+        help="Override cfg.engram_pre_coda_loop_decay (e.g. 0.0)",
     )
     p.add_argument("--grad-clip", type=float, default=1.0)
     p.add_argument(
@@ -1306,7 +2317,7 @@ def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
         "--grad-checkpoint-mode",
         type=str,
         default=None,
-        choices=["none", "mlp", "every2", "full", "loop"],
+        choices=["none", "mlp", "every2", "full", "loop", "powlu"],
     )
     p.add_argument(
         "--ce-backend",
@@ -1537,6 +2548,56 @@ def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
             args.loop_schedule = "uniform"
     if not (0.0 <= args.min_lr_ratio <= 1.0):
         p.error(f"--min-lr-ratio must be within [0.0, 1.0]; got {args.min_lr_ratio}")
+    # P2-4: validate warmup/decay fractions (must not overlap or be out of range).
+    if not (0.0 <= args.warmup_frac <= 1.0):
+        p.error(f"--warmup-frac must be within [0.0, 1.0]; got {args.warmup_frac}")
+    if not (0.0 <= args.decay_frac <= 1.0):
+        p.error(f"--decay-frac must be within [0.0, 1.0]; got {args.decay_frac}")
+    if args.warmup_frac + args.decay_frac > 1.0 + 1e-9:
+        p.error(
+            f"--warmup-frac + --decay-frac must be <= 1.0; got "
+            f"{args.warmup_frac} + {args.decay_frac}"
+        )
+    if not (0.0 < float(args.pref_beta)):
+        p.error("--pref-beta must be positive")
+    if float(args.pref_gamma) < 0.0:
+        p.error("--pref-gamma must be >= 0")
+    if not (0.0 <= float(args.ema_decay) < 1.0):
+        p.error(f"--ema-decay must be in [0, 1); got {args.ema_decay}")
+    if float(args.l2_sp_lambda) < 0.0:
+        p.error("--l2-sp-lambda must be >= 0")
+    if float(args.kl_anchor_weight) < 0.0:
+        p.error("--kl-anchor-weight must be >= 0")
+    if int(args.kl_anchor_every) < 1:
+        p.error("--kl-anchor-every must be >= 1")
+    if int(args.kl_anchor_top_k) < 1:
+        p.error("--kl-anchor-top-k must be >= 1")
+    if int(args.aux_exit_every) < 1:
+        p.error("--aux-exit-every must be >= 1")
+    if float(args.aux_exit_weight) < 0.0:
+        p.error("--aux-exit-weight must be >= 0")
+    if float(args.aux_self_distill_weight) < 0.0:
+        p.error("--aux-self-distill-weight must be >= 0")
+    if float(args.loopcd_alpha) < 0.0:
+        p.error("--loopcd-alpha must be >= 0")
+    if str(args.loopcd_early_loop) != "mid":
+        try:
+            int(args.loopcd_early_loop)
+        except ValueError:
+            p.error("--loopcd-early-loop must be an int or 'mid'")
+    if float(args.kl_anchor_weight) > 0.0 and not args.kl_anchor_ckpt:
+        p.error("--kl-anchor-weight > 0 requires --kl-anchor-ckpt")
+    if float(args.l2_sp_lambda) > 0.0 and not (args.anchor_ckpt or args.ckpt):
+        # A resume may supply the anchor snapshot path only via --anchor-ckpt
+        # (because --ckpt conflicts with --resume); catch missing anchors early.
+        if not args.resume:
+            p.error("--l2-sp-lambda > 0 requires --anchor-ckpt or --ckpt")
+    if args.pref_sft_weight is None:
+        args.pref_sft_weight = 1.0 if args.pref_mode == "orpo" else 0.0
+    if float(args.pref_sft_weight) < 0.0:
+        p.error("--pref-sft-weight must be >= 0")
+    if args.pref_mode != "none" and not args.sft_data:
+        p.error("--pref-mode requires --sft-data pointing at a preference JSONL")
     return args
 
 
@@ -1594,10 +2655,21 @@ def _strip_wrapper_prefixes(sd: dict[str, Any]) -> dict[str, Any]:
     return out
 
 
-def _safe_torch_load(path: Path | str, map_location: Any = "cpu") -> Any:
+def _safe_torch_load(
+    path: Path | str, map_location: Any = "cpu", *, strict: bool = False
+) -> Any:
+    """Load a checkpoint safely; `strict=True` fails closed on weights_only errors.
+
+    P1-32: without `--strict-torch-load` the legacy fallback to
+    `weights_only=False` remains (with a loud warning) for old checkpoints; with
+    the flag any UnpicklingError / RuntimeError propagates instead of executing a
+    pickle payload or masking corruption.
+    """
     try:
         return torch.load(path, map_location=map_location, weights_only=True)
     except (pickle.UnpicklingError, RuntimeError) as exc:
+        if strict:
+            raise
         warnings.warn(
             f"weights_only=True torch.load failed for {path} ({exc}); "
             "falling back to weights_only=False for legacy checkpoint compatibility.",
@@ -1632,30 +2704,8 @@ def _resolve_fp8_ce(cfg: Any, args: Any) -> None:
 
 
 def _compile_sft_model(model: torch.nn.Module, args: argparse.Namespace):
-    """Compile the SFT model, using dynamic shapes for the variable-length --no-pack path.
-
-    With `--no-pack --pad-multiple 16`, dynamic padding plus `loops=4..8` produces
-    dozens of distinct (seq_len, R) shapes. Passing `dynamic=True` lets Inductor
-    compile symbolically (~1-2 graphs per loop count) instead of hitting the
-    `cache_size_limit` recompile storm. CUDAGraph-backed modes (reduce-overhead /
-    max-autotune) conflict with dynamic shapes, so they warn and keep static
-    compilation instead of failing late in training.
-    """
-    pack = bool(getattr(args, "pack", False))
-    compile_mode = str(getattr(args, "compile_mode", "default"))
-    dynamic: Optional[bool] = None
-    if not pack:
-        if compile_mode in ("reduce-overhead", "max-autotune"):
-            warnings.warn(
-                f"train_sft: --no-pack with --compile-mode {compile_mode} uses CUDA graphs "
-                "and conflicts with torch.compile(dynamic=True); falling back to static "
-                "compilation. Use --compile-mode default (or max-autotune-no-cudagraphs) "
-                "to enable dynamic shapes and avoid the multi-graph recompile storm.",
-                UserWarning,
-                stacklevel=2,
-            )
-        else:
-            dynamic = True
+    """Compile the SFT model, disabling inductor CUDA graphs for dynamic --no-pack T."""
+    compile_mode, dynamic = _resolve_sft_compile_config(args)
     return torch.compile(model, mode=compile_mode, dynamic=dynamic)
 
 
@@ -1693,6 +2743,7 @@ def train_sft(
 
     out_dir = Path(args.out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
+    strict_load = bool(getattr(args, "strict_torch_load", False))
     resume_path = find_resume_checkpoint(out_dir, args.resume)
     if resume_path is not None and args.ckpt:
         # Stage-handoff hazard: --ckpt means "start a NEW stage from these weights with a
@@ -1704,15 +2755,40 @@ def train_sft(
             "FRESH --out-dir (or --resume ''), so the optimizer and LR schedule restart cleanly."
         )
     resume_payload = (
-        _safe_torch_load(resume_path, map_location="cpu")
+        _safe_torch_load(resume_path, map_location="cpu", strict=strict_load)
         if resume_path is not None
         else None
     )
 
-    engram_dropout = float(getattr(args, "engram_dropout", 0.0))
+    engram_dropout_arg = getattr(args, "engram_dropout", None)
+
+    def _apply_cfg_overrides(cfg_obj: ModelConfig) -> None:
+        if engram_dropout_arg is not None:
+            ed = float(engram_dropout_arg)
+            if not (0.0 <= ed <= 1.0):
+                raise ValueError(f"--engram-dropout must be in [0, 1], got {ed}")
+            cfg_obj.engram_dropout = ed
+        cdf = getattr(args, "conformal_decay_floor", None)
+        if cdf is not None:
+            cdf_v = float(cdf)
+            if not math.isfinite(cdf_v) or not (0.0 <= cdf_v <= 1.0):
+                raise ValueError(f"--conformal-decay-floor must be in [0, 1], got {cdf}")
+            cfg_obj.conformal_decay_floor = cdf_v
+        pcld = getattr(args, "engram_pre_coda_loop_decay", None)
+        if pcld is not None:
+            pcld_v = float(pcld)
+            if not math.isfinite(pcld_v) or pcld_v < 0.0:
+                raise ValueError(
+                    f"--engram-pre-coda-loop-decay must be finite and >= 0, got {pcld}"
+                )
+            cfg_obj.engram_pre_coda_loop_decay = pcld_v
+        if bool(getattr(args, "use_eot_doc_mask", False)):
+            cfg_obj.use_eot_doc_mask = True
+
     # Audit trail for iterative rounds (--ckpt handoffs): recorded into every
     # checkpoint this run writes so RFT/RL iterations stay traceable.
     init_from_meta: dict[str, Any] = {}
+    ckpt_payload: Optional[dict[str, Any]] = None
     # When --fp8 is on, weight loading is DEFERRED until after apply_fp8_training so
     # Float8Linear modules exist to receive the checkpoint entries (mirrors train.py).
     pending_state_dict: Optional[dict[str, Any]] = None
@@ -1722,7 +2798,7 @@ def train_sft(
         cfg.ce_backend = args.ce_backend
         cfg.sdpa_backend = args.sdpa_backend
         cfg.use_fused_ops = not args.no_fused_ops
-        cfg.engram_dropout = engram_dropout
+        _apply_cfg_overrides(cfg)
         _resolve_fp8_ce(cfg, args)
         model = build_model(cfg, load_canon_from_tokenizer=False)
         if args.fp8:
@@ -1731,14 +2807,18 @@ def train_sft(
             model.load_state_dict(
                 _strip_wrapper_prefixes(dict(resume_payload["model_state_dict"])), strict=True
             )
+        # P1-9/P2-5: preserve provenance recorded when this run was first created.
+        saved_init = resume_payload.get("init_from")
+        if isinstance(saved_init, dict):
+            init_from_meta = dict(saved_init)
     elif args.ckpt:
-        ckpt_payload = _safe_torch_load(Path(args.ckpt), map_location="cpu")
+        ckpt_payload = _safe_torch_load(Path(args.ckpt), map_location="cpu", strict=strict_load)
         cfg = ModelConfig.from_dict(ckpt_payload["config"])
         cfg.ce_chunk_size = args.ce_chunk_size
         cfg.ce_backend = args.ce_backend
         cfg.sdpa_backend = args.sdpa_backend
         cfg.use_fused_ops = not args.no_fused_ops
-        cfg.engram_dropout = engram_dropout
+        _apply_cfg_overrides(cfg)
         _resolve_fp8_ce(cfg, args)
         model = build_model(cfg, load_canon_from_tokenizer=False)
         if args.fp8:
@@ -1777,19 +2857,21 @@ def train_sft(
             "ce_backend": args.ce_backend,
             "sdpa_backend": args.sdpa_backend,
             "use_fused_ops": not args.no_fused_ops,
-            "engram_dropout": engram_dropout,
         }
+        if engram_dropout_arg is not None:
+            ov["engram_dropout"] = float(engram_dropout_arg)
         if args.small_engram_for_test:
             ov["engram_2gram_primes"] = (1009, 1013, 1019, 1021)
             ov["engram_3gram_primes"] = (2003, 2011, 2017, 2027)
         if model_overrides:
             ov.update(model_overrides)
         cfg = get_preset_config(args.variant, **ov)
+        _apply_cfg_overrides(cfg)
         _resolve_fp8_ce(cfg, args)
         model = build_model(cfg, load_canon_from_tokenizer=False)
 
     if getattr(model, "engram_table", None) is not None:
-        model.engram_table.dropout.p = engram_dropout
+        model.engram_table.dropout.p = float(cfg.engram_dropout)
 
     ckpt_mode = args.grad_checkpoint_mode
     if args.grad_checkpoint and ckpt_mode == "none":
@@ -1942,7 +3024,94 @@ def train_sft(
         compile_muon_ns=args.compile_optimizer,
         embed_lr_mult=float(getattr(args, "embed_lr_mult", 0.15)),
         engram_ple_lr_mult=float(getattr(args, "engram_ple_lr_mult", 0.1)),
+        loop_ctrl_lr_mult=float(getattr(args, "loop_ctrl_lr_mult", 1.0)),
+        engram_sparse_adamw=bool(getattr(args, "engram_sparse_adamw", False)),
     )
+
+    # ---- Anti-forgetting anchors (B1) -------------------------------------------------
+    l2_sp_lambda = float(getattr(args, "l2_sp_lambda", 0.0))
+    l2_anchor_snapshot: Optional[dict[str, torch.Tensor]] = None
+    if l2_sp_lambda > 0.0:
+        anchor_path = str(getattr(args, "anchor_ckpt", "") or "")
+        anchor_sd: Optional[dict[str, Any]] = None
+        if anchor_path:
+            if args.ckpt and _same_ckpt_path(anchor_path, str(args.ckpt)) and ckpt_payload is not None:
+                anchor_sd = dict(ckpt_payload["model_state_dict"])
+            else:
+                anchor_payload = _safe_torch_load(
+                    Path(anchor_path), map_location="cpu", strict=strict_load
+                )
+                anchor_sd = dict(anchor_payload["model_state_dict"])
+        elif ckpt_payload is not None:
+            anchor_sd = dict(ckpt_payload["model_state_dict"])
+        if anchor_sd is None:
+            raise ValueError(
+                "--l2-sp-lambda > 0 requires --anchor-ckpt (or --ckpt when starting a "
+                "fresh run); resumes must pass --anchor-ckpt explicitly"
+            )
+        l2_anchor_snapshot = build_l2_sp_anchor_snapshot(model, anchor_sd)
+        print(
+            f"[sft] L2-SP anchor active: lambda={l2_sp_lambda} "
+            f"params={len(l2_anchor_snapshot)} source={anchor_path or args.ckpt}",
+            flush=True,
+        )
+
+    kl_anchor_weight = float(getattr(args, "kl_anchor_weight", 0.0))
+    kl_anchor_ref: Optional[torch.nn.Module] = None
+    if kl_anchor_weight > 0.0:
+        kl_anchor_ckpt = str(getattr(args, "kl_anchor_ckpt", "") or "")
+        if not kl_anchor_ckpt:
+            raise ValueError("--kl-anchor-weight > 0 requires --kl-anchor-ckpt")
+        kl_anchor_ref = _build_frozen_ref_model_from_ckpt(
+            kl_anchor_ckpt,
+            device=device,
+            strict_load=strict_load,
+            engram_dropout=0.0,
+        )
+        print(
+            f"[sft] KL anchor active: weight={kl_anchor_weight} "
+            f"every={int(getattr(args, 'kl_anchor_every', 1))} "
+            f"mode={getattr(args, 'kl_anchor_mode', 'forward')} "
+            f"top_k={int(getattr(args, 'kl_anchor_top_k', 32))} "
+            f"ref={kl_anchor_ckpt}",
+            flush=True,
+        )
+
+    # ---- Online EMA shadow (B3) -------------------------------------------------------
+    ema_decay = float(getattr(args, "ema_decay", 0.0))
+    ema_shadow: Optional[dict[str, torch.Tensor]] = None
+    if ema_decay > 0.0:
+        if not (0.0 < ema_decay < 1.0):
+            raise ValueError(f"--ema-decay must be in (0, 1), got {ema_decay}")
+        saved_ema = resume_payload.get("ema_state_dict") if resume_payload is not None else None
+        if isinstance(saved_ema, dict) and saved_ema:
+            ema_shadow = {}
+            active_names = {
+                n for n, p in unwrap_model(model).named_parameters() if p.requires_grad
+            }
+            for n, p in unwrap_model(model).named_parameters():
+                if not p.requires_grad:
+                    continue
+                s = saved_ema.get(n)
+                if s is None or tuple(s.shape) != tuple(p.shape):
+                    s = p.detach().to(dtype=torch.float32).clone()
+                else:
+                    s = s.detach().to(device=p.device, dtype=torch.float32).clone()
+                ema_shadow[n] = s
+            missing = active_names - set(ema_shadow)
+            if missing:
+                warnings.warn(
+                    f"[sft-warn] resumed EMA shadow missing {len(missing)} active param(s); "
+                    "initialized from current weights",
+                    RuntimeWarning,
+                    stacklevel=2,
+                )
+        else:
+            ema_shadow = init_ema_shadow(model)
+        print(
+            f"[sft] EMA shadow active: decay={ema_decay} params={len(ema_shadow)}",
+            flush=True,
+        )
 
     start_step = 0
     tokens_seen = 0
@@ -1969,10 +3138,12 @@ def train_sft(
     # Whether the optimizer accepts a device-side found_inf skip flag.
     _step_takes_found_inf = "found_inf" in inspect.signature(optimizer.step).parameters
 
+    effective_compile_mode, _sft_compile_dynamic = _resolve_sft_compile_config(args)
     use_inductor_cudagraphs = (
         use_cuda
         and (not args.no_compile)
-        and args.compile_mode in ("reduce-overhead", "max-autotune")
+        and effective_compile_mode in ("reduce-overhead", "max-autotune")
+        and bool(getattr(args, "pack", False))
     )
     # P1-7: keep persistent .grad buffers under Inductor CUDA graphs together
     # with grad accumulation (set_to_none=True frees buffers a captured graph
@@ -1988,13 +3159,16 @@ def train_sft(
         )
         model = _compile_sft_model(model, args)
 
-    if args.pack:
+    pack_mode = bool(getattr(args, "pack", False))
+    pref_mode = str(getattr(args, "pref_mode", "none") or "none")
+    doc_mask_active = bool(getattr(cfg, "use_eot_doc_mask", False))
+    if pack_mode and not doc_mask_active:
         warnings.warn(
             "train_sft --pack: sequence packing is enabled WITHOUT document-level attention "
             "masking (model.py applies full causal attention across the whole block), so "
             "tokens of one document attend to previous documents packed into the same "
             "block (cross-document contamination). The default --no-pack yields isolated "
-            "per-sample padded batches.",
+            "per-sample padded batches; pass --use-eot-doc-mask to enable the doc mask.",
             RuntimeWarning,
             stacklevel=2,
         )
@@ -2003,25 +3177,84 @@ def train_sft(
             "contamination is possible (default is --no-pack)",
             flush=True,
         )
-    stream = PackedSFTStream(
-        tokenizer=tokenizer,
-        seq_len=args.seq_len,
-        batch_size=args.batch_size,
-        jsonl_path=args.sft_data,
-        hf_dataset=args.hf_dataset,
-        hf_config=args.hf_config,
-        hf_split=args.hf_split,
-        seed=args.seed,
-        pin_memory=use_cuda,
-        prefetch_batches=args.prefetch_batches if use_cuda else 0,
-        assistant_only=bool(getattr(args, "assistant_only", True)),
-        pack=bool(getattr(args, "pack", False)),
-        pad_multiple=int(getattr(args, "pad_multiple", 64)),
-        bucket_window_mult=int(getattr(args, "bucket_window_mult", 8)),
+    elif pack_mode and doc_mask_active:
+        print(
+            "[sft] --pack with --use-eot-doc-mask: document-block causal attention enabled "
+            "using the pack separator as the explicit document boundary.",
+            flush=True,
+        )
+    if pref_mode != "none":
+        stream = PreferencePairStream(
+            tokenizer,
+            args.sft_data,
+            seq_len=args.seq_len,
+            batch_size=args.batch_size,
+            grad_accum=args.grad_accum,
+            seed=args.seed,
+        )
+        prefetcher: Any = _IdentityPrefetcher(stream)
+    else:
+        stream = PackedSFTStream(
+            tokenizer=tokenizer,
+            seq_len=args.seq_len,
+            batch_size=args.batch_size,
+            jsonl_path=args.sft_data,
+            hf_dataset=args.hf_dataset,
+            hf_config=args.hf_config,
+            hf_split=args.hf_split,
+            seed=args.seed,
+            pin_memory=use_cuda,
+            prefetch_batches=args.prefetch_batches if use_cuda else 0,
+            assistant_only=bool(getattr(args, "assistant_only", True)),
+            pack=pack_mode,
+            pad_multiple=int(getattr(args, "pad_multiple", 64)),
+            bucket_window_mult=int(getattr(args, "bucket_window_mult", 8)),
+            grad_accum=args.grad_accum,
+            append_replay_eos=bool(getattr(args, "append_replay_eos", False)),
+        )
+        prefetcher = CUDAStreamPrefetcher(stream, device=device, enabled=use_cuda)
+    # P1-31: explicit document-boundary token ids for --use-eot-doc-mask.
+    doc_boundary_ids = _parse_doc_boundary_token_ids(
+        getattr(args, "doc_boundary_token_ids", "")
     )
-    if resume_payload is not None and "data_state" in resume_payload:
-        stream.load_state_dict(resume_payload["data_state"])
-    prefetcher = CUDAStreamPrefetcher(stream, device=device, enabled=use_cuda)
+    if doc_mask_active and pack_mode:
+        pack_sep = int(stream.pad_id)
+        if doc_boundary_ids:
+            if pack_sep not in doc_boundary_ids:
+                raise ValueError(
+                    f"--pack with --use-eot-doc-mask: the pack separator token id ({pack_sep}) "
+                    f"must be included in --doc-boundary-token-ids {doc_boundary_ids}; "
+                    "otherwise packed documents would not be separated in the attention mask"
+                )
+        else:
+            doc_boundary_ids = (pack_sep,)
+        print(f"[sft] doc-boundary token ids: {doc_boundary_ids}", flush=True)
+    if doc_mask_active and not doc_boundary_ids and not cfg.resolved_eot_token_ids():
+        raise ValueError(
+            "--use-eot-doc-mask requires an explicit --doc-boundary-token-ids or a "
+            "checkpoint config with eot_token_id/eot_token_ids"
+        )
+    if resume_payload is not None:
+        if "data_state" in resume_payload:
+            stream.load_state_dict(resume_payload["data_state"])
+            # The prefetcher was constructed before this load; resync its
+            # consumed-state snapshot so probe/accounting sees the resumed cursor.
+            if pref_mode == "none" and hasattr(prefetcher, "_last_consumed_state"):
+                prefetcher._last_consumed_state = stream.state_dict()
+        else:
+            warnings.warn(
+                "[sft-warn] resume checkpoint has NO data_state; the data stream restarts "
+                "from epoch 0 while step/LR/optimizer continue. This can silently change "
+                "the data order/epoch accounting.",
+                RuntimeWarning,
+                stacklevel=2,
+            )
+            print(
+                "[sft-warn] resume checkpoint missing data_state: restarting data stream "
+                "from epoch 0",
+                flush=True,
+            )
+    prefetcher = prefetcher if pref_mode != "none" else prefetcher
 
     if resume_payload is not None:
         rng_state = resume_payload.get("rng_state")
@@ -2034,7 +3267,6 @@ def train_sft(
                 torch.cuda.set_rng_state_all(rng_state["cuda"])
 
     tokens_per_step = args.batch_size * args.grad_accum * args.seq_len
-    pack_mode = bool(getattr(args, "pack", False))
     last_consumed_state: Any = prefetcher.state_dict()
 
     def _read_real_tokens_from_state(st: Any) -> int:
@@ -2050,9 +3282,12 @@ def train_sft(
         and multi-step startup probes)."""
         return _read_real_tokens_from_state(last_consumed_state)
 
-    # Real-token accounting base (resume offset) for no-pack mode. Capture
-    # BEFORE the probe pulls below so the probed batches count toward the first steps.
+    # Real-token accounting base for no-pack/pref modes. Capture BEFORE the probe
+    # pulls below so probed batches count toward the first successful steps; skipped
+    # non-finite steps never advance tokens_seen (accounted_consumed_real advances
+    # past their consumed data instead).
     real_counter_start = _consumed_real_tokens()
+    accounted_consumed_real = real_counter_start
     real_base = (tokens_seen - real_counter_start) if not pack_mode else 0
     real_at_last_log = _consumed_real_tokens()
     # With --no-pack, right-padding must not count against --max-tokens.
@@ -2098,7 +3333,14 @@ def train_sft(
             if (probe_real_after - real_before) >= args.max_tokens:
                 break
         real_probe = probe_real_after - real_before
-        padded_probe = sum(int(x.numel()) for (x, _), _ in pre_pulled)
+        if pref_mode != "none":
+            padded_probe = sum(
+                len(pair["chosen_ids"]) + len(pair["rejected_ids"])
+                for batch, _st in pre_pulled
+                for pair in batch
+            )
+        else:
+            padded_probe = sum(int(x.numel()) for (x, _), _ in pre_pulled)
         if padded_probe > 0:
             real_ratio = real_probe / float(padded_probe)
         if probe_steps_done > 0 and real_probe > 0:
@@ -2136,8 +3378,9 @@ def train_sft(
     hard_cap_steps = total_steps
     if budget_from_real_tokens:
         hard_cap_steps = total_steps + max(1, total_steps)
-    warmup_steps = int(total_steps * args.warmup_frac)
-    decay_steps = int(total_steps * args.decay_frac)
+    warmup_steps, decay_steps = _resolve_lr_steps(
+        total_steps, float(args.warmup_frac), float(args.decay_frac)
+    )
     metrics_path = out_dir / "metrics_sft.jsonl"
 
     print(
@@ -2165,15 +3408,84 @@ def train_sft(
         wsd_decay_shape = str(getattr(args, "wsd_decay_shape", "linear"))
         loop_schedule = str(getattr(args, "loop_schedule", "uniform"))
         keep_decay_ckpts = bool(getattr(args, "keep_decay_ckpts", False))
-        decay_start_step = max(1, total_steps - decay_steps) if args.lr_schedule == "wsd" else total_steps + 1
+        decay_start_step = (
+            (max(warmup_steps, total_steps - decay_steps))
+            if args.lr_schedule == "wsd"
+            else total_steps + 1
+        )
+        loopcd_mode = str(getattr(args, "loopcd_mode", "none") or "none")
+        loopcd_alpha = float(getattr(args, "loopcd_alpha", 0.0))
+        loopcd_early_raw = str(getattr(args, "loopcd_early_loop", "1"))
+        loopcd_early_arg: int | str = (
+            "mid" if loopcd_early_raw == "mid" else int(loopcd_early_raw)
+        )
+        aux_exit_every = max(1, int(getattr(args, "aux_exit_every", 1)))
+        aux_exit_weight = float(getattr(args, "aux_exit_weight", 0.1))
+        aux_self_distill_weight = float(getattr(args, "aux_self_distill_weight", 0.0))
+        deep_supervision = str(args.deep_supervision)
+        kl_anchor_active = kl_anchor_ref is not None and kl_anchor_weight > 0.0
+        kl_anchor_every = max(1, int(getattr(args, "kl_anchor_every", 1)))
+        kl_anchor_mode = str(getattr(args, "kl_anchor_mode", "forward"))
+        kl_anchor_top_k = int(getattr(args, "kl_anchor_top_k", 32))
+        pref_mode_s = pref_mode
+        pref_beta = float(args.pref_beta)
+        pref_gamma = float(args.pref_gamma)
+        pref_sft_weight = float(args.pref_sft_weight)
+        pref_lambda = float(getattr(args, "pref_lambda", 0.1))
+        pref_ref_model: Optional[torch.nn.Module] = None
+        pref_ref_cache: dict[tuple, tuple[torch.Tensor, torch.Tensor]] = {}
+        if pref_mode_s == "dpo":
+            pref_ref_ckpt = str(getattr(args, "pref_ref_ckpt", "") or "")
+            if pref_ref_ckpt:
+                pref_ref_model = _build_frozen_ref_model_from_ckpt(
+                    pref_ref_ckpt,
+                    device=device,
+                    strict_load=strict_load,
+                    engram_dropout=0.0,
+                )
+            else:
+                # Default DPO reference = the initialized policy snapshot (matches
+                # GRPO's default ref == starting checkpoint); cached per pair.
+                pref_ref_model = _build_frozen_ref_model_from_ckpt_state(
+                    model, cfg, device=device
+                )
+            print(
+                f"[sft-pref] mode=dpo beta={pref_beta} sft_weight={pref_sft_weight} "
+                f"ref={getattr(args, 'pref_ref_ckpt', '') or 'initial_policy'}",
+                flush=True,
+            )
+        elif pref_mode_s != "none":
+            print(
+                f"[sft-pref] mode={pref_mode_s} beta={pref_beta} gamma={pref_gamma} "
+                f"sft_weight={pref_sft_weight} lambda={pref_lambda}",
+                flush=True,
+            )
+        doc_boundary_kw = (
+            tuple(int(x) for x in doc_boundary_ids)
+            if (doc_mask_active and doc_boundary_ids)
+            else None
+        )
+
+        def _extra_ckpt_meta() -> dict[str, Any]:
+            meta: dict[str, Any] = {
+                "loop_range": {"min": loop_min, "max": loop_max},
+                "total_steps": total_steps,
+                "max_tokens": int(args.max_tokens or 0),
+                **sft_fp8_meta,
+            }
+            stage_val = getattr(args, "stage_tag", "") or (
+                str(resume_payload.get("stage", "")) if resume_payload is not None else ""
+            )
+            if stage_val:
+                meta["stage"] = stage_val
+            if init_from_meta:
+                meta["init_from"] = init_from_meta
+            if ema_shadow is not None:
+                meta["ema_decay"] = ema_decay
+                meta["ema_state_dict"] = save_ema_state(ema_shadow)
+            return meta
 
         for step in range(start_step + 1, hard_cap_steps + 1):
-            # P1-4: in no-pack budget mode, stop as soon as the REAL token budget
-            # is delivered. The check runs EVERY step (not only past the scheduled
-            # steps): the 1-step probe can misestimate the real/padded ratio when
-            # batch lengths vary, and gating the check on step > total_steps let
-            # training overshoot --max-tokens by a full schedule. Checking every
-            # step stops within one step of the requested real-token budget.
             if budget_from_real_tokens:
                 if tokens_seen >= args.max_tokens:
                     break
@@ -2196,6 +3508,10 @@ def train_sft(
             )
             for group in optimizer.param_groups:
                 group["lr"] = float(group.get("base_lr", args.lr)) * lr_mult
+            group_lrs = {
+                str(g.get("name", f"group{i}")): float(g["lr"])
+                for i, g in enumerate(optimizer.param_groups)
+            }
 
             optimizer.zero_grad(set_to_none=not sft_keep_grads)
             accum_loss = torch.zeros((), dtype=torch.float32, device=device)
@@ -2206,9 +3522,13 @@ def train_sft(
             else:
                 step_num_loops = None
 
-            # Prefetch all grad_accum micro-batches for this step so we can compute exact
-            # token-level loss normalization across variable-length assistant responses.
-            # P1-4: the probed batches are reused as the first step's micro-batches.
+            is_log_step = (
+                step % args.log_every == 0
+                or step == start_step + 1
+                or step == total_steps
+                or step == hard_cap_steps
+            )
+
             micro_batches = []
             while pre_pulled and len(micro_batches) < args.grad_accum:
                 mb_item, st_item = pre_pulled.pop(0)
@@ -2217,138 +3537,262 @@ def train_sft(
             while len(micro_batches) < args.grad_accum:
                 micro_batches.append(prefetcher.next_batch())
                 last_consumed_state = prefetcher.state_dict()
-            micro_valid_counts = [
-                (y_mb != -100).sum().to(torch.float32) for _, y_mb in micro_batches
-            ]
-            step_valid_total = torch.stack(micro_valid_counts).sum().clamp(min=1.0)
 
-            for micro_idx, ((x, y), n_valid_mb) in enumerate(zip(micro_batches, micro_valid_counts)):
-                if cfg.is_looped:
-                    assert step_num_loops is not None
-                    global_micro = (step - 1) * args.grad_accum + micro_idx
-                    aux_exit_idx = _sample_aux_exit_index(
-                        cfg,
-                        str(args.deep_supervision),
-                        int(step_num_loops),
-                        global_micro,
-                    )
-                    aux_exit_arg: int | torch.Tensor = (
-                        aux_exit_tensors[aux_exit_idx] if aux_exit_idx >= 0 else -1
-                    )
-                else:
-                    aux_exit_arg = -1
+            step_aux_exit_last = -1
+            step_exit_losses_last: list[torch.Tensor] = []
 
-                if use_inductor_cudagraphs:
-                    torch.compiler.cudagraph_mark_step_begin()
-
-                mb_weight = n_valid_mb / step_valid_total
-                with autocast_ctx():
-                    if cfg.is_looped:
-                        out = model(
-                            x,
-                            targets=y,
+            if pref_mode_s != "none":
+                # Offline preference training (DPO / SimPO / ORPO): each micro-batch
+                # is a list of encoded prompt/chosen/rejected pairs.
+                for micro_idx, mb_pairs in enumerate(micro_batches):
+                    if use_inductor_cudagraphs:
+                        torch.compiler.cudagraph_mark_step_begin()
+                    pair_losses: list[torch.Tensor] = []
+                    for pair in mb_pairs:
+                        p_ids = pair["prompt_ids"]
+                        w_ids = pair["chosen_ids"]
+                        l_ids = pair["rejected_ids"]
+                        lp_w_tok = _completion_logprobs_from_model(
+                            model,
+                            p_ids,
+                            w_ids,
                             num_loops=step_num_loops,
-                            deep_supervision=args.deep_supervision,
-                            aux_exit=aux_exit_arg,
+                            temperature=1.0,
+                            logprob_chunk_size=min(int(cfg.ce_chunk_size), 1024),
+                        )
+                        lp_l_tok = _completion_logprobs_from_model(
+                            model,
+                            p_ids,
+                            l_ids,
+                            num_loops=step_num_loops,
+                            temperature=1.0,
+                            logprob_chunk_size=min(int(cfg.ce_chunk_size), 1024),
+                        )
+                        lp_w = lp_w_tok.sum()
+                        lp_l = lp_l_tok.sum()
+                        if pref_mode_s == "dpo":
+                            assert pref_ref_model is not None
+                            key = (
+                                tuple(p_ids),
+                                tuple(w_ids),
+                                tuple(l_ids),
+                                step_num_loops,
+                            )
+                            cached_ref = pref_ref_cache.get(key)
+                            if cached_ref is None:
+                                ref_mod = pref_ref_model
+                                with torch.no_grad():
+                                    ref_w = _completion_logprobs_from_model(
+                                        ref_mod,
+                                        p_ids,
+                                        w_ids,
+                                        num_loops=step_num_loops,
+                                        temperature=1.0,
+                                        logprob_chunk_size=min(int(cfg.ce_chunk_size), 1024),
+                                    ).sum().detach()
+                                    ref_l = _completion_logprobs_from_model(
+                                        ref_mod,
+                                        p_ids,
+                                        l_ids,
+                                        num_loops=step_num_loops,
+                                        temperature=1.0,
+                                        logprob_chunk_size=min(int(cfg.ce_chunk_size), 1024),
+                                    ).sum().detach()
+                                cached_ref = (ref_w, ref_l)
+                                pref_ref_cache[key] = cached_ref
+                            pair_loss = dpo_loss(
+                                lp_w,
+                                lp_l,
+                                cached_ref[0].to(lp_w.device),
+                                cached_ref[1].to(lp_w.device),
+                                beta=pref_beta,
+                            )
+                            if pref_sft_weight > 0.0:
+                                pair_loss = pair_loss + pref_sft_weight * (
+                                    -lp_w / max(1, len(w_ids))
+                                )
+                        elif pref_mode_s == "simpo":
+                            pair_loss = simpo_loss(
+                                lp_w,
+                                lp_l,
+                                beta=pref_beta,
+                                gamma=pref_gamma,
+                                chosen_len=len(w_ids),
+                                rejected_len=len(l_ids),
+                                sft_weight=pref_sft_weight,
+                            )
+                        else:  # orpo
+                            pair_loss = orpo_loss(
+                                lp_w,
+                                lp_l,
+                                beta=pref_beta,
+                                sft_weight=pref_sft_weight,
+                                pref_weight=pref_lambda,
+                                chosen_len=len(w_ids),
+                                rejected_len=len(l_ids),
+                            )
+                        pair_losses.append(pair_loss)
+                    if pair_losses:
+                        micro_loss = torch.stack(pair_losses).mean() / float(
+                            max(1, args.grad_accum)
                         )
                     else:
-                        out = model(x, targets=y)
-                    loss = out.loss * mb_weight
+                        micro_loss = torch.zeros((), dtype=torch.float32, device=device)
+                    if scaler.is_enabled():
+                        scaler.scale(micro_loss).backward()
+                    else:
+                        micro_loss.backward()
+                    accum_loss.add_(micro_loss.detach().float())
+            else:
+                micro_valid_counts = [
+                    (y_mb != -100).sum().to(torch.float32) for _, y_mb in micro_batches
+                ]
+                step_valid_total = torch.stack(micro_valid_counts).sum().clamp(min=1.0)
 
-                if scaler.is_enabled():
-                    scaler.scale(loss).backward()
-                else:
-                    loss.backward()
-                accum_loss.add_(out.loss.detach().float() * mb_weight)
+                for micro_idx, ((x, y), n_valid_mb) in enumerate(
+                    zip(micro_batches, micro_valid_counts)
+                ):
+                    global_micro = (step - 1) * args.grad_accum + micro_idx
+                    if cfg.is_looped:
+                        assert step_num_loops is not None
+                        aux_exit_idx = _sample_aux_exit_index(
+                            cfg,
+                            deep_supervision,
+                            int(step_num_loops),
+                            global_micro,
+                            aux_exit_every=aux_exit_every,
+                        )
+                        aux_exit_arg: int | torch.Tensor = (
+                            aux_exit_tensors[aux_exit_idx] if aux_exit_idx >= 0 else -1
+                        )
+                        step_aux_exit_last = aux_exit_idx
+                    else:
+                        aux_exit_idx = -1
+                        aux_exit_arg = -1
+                        step_aux_exit_last = -1
 
-            is_log_step = (
-                step % args.log_every == 0
-                or step == start_step + 1
-                or step == total_steps
-                or step == hard_cap_steps
-            )
+                    if use_inductor_cudagraphs:
+                        torch.compiler.cudagraph_mark_step_begin()
 
-            # Device-side finiteness guard: compute the skip flag on device and
-            # forward it to optimizers that accept found_inf (MuonAdamW) with zero
-            # D2H sync. For plain AdamW without found_inf, fuse the host check with
-            # loss readout on log steps and mask non-finite grads on-device on non-log
-            # steps so non-log steps never stall the GPU pipeline.
+                    mb_weight = n_valid_mb / step_valid_total
+                    apply_kl_anchor = (
+                        kl_anchor_active and (global_micro % kl_anchor_every == 0)
+                    )
+                    if deep_supervision == "stochastic":
+                        sd_active = aux_exit_idx >= 0
+                    else:
+                        sd_active = deep_supervision == "full"
+                    sd_w = aux_self_distill_weight if sd_active else 0.0
+                    with autocast_ctx():
+                        if cfg.is_looped:
+                            fwd_kw: dict[str, Any] = dict(
+                                targets=y,
+                                num_loops=step_num_loops,
+                                deep_supervision=deep_supervision,
+                                aux_exit=aux_exit_arg,
+                                aux_exit_weight=aux_exit_weight,
+                                aux_self_distill_weight=sd_w,
+                                loopcd_mode=loopcd_mode,
+                                loopcd_alpha=loopcd_alpha,
+                                loopcd_early_loop=loopcd_early_arg,
+                            )
+                            if apply_kl_anchor:
+                                fwd_kw["return_final_hidden"] = True
+                            if doc_boundary_kw is not None:
+                                fwd_kw["doc_boundary_token_ids"] = doc_boundary_kw
+                            out = model(x, **fwd_kw)
+                        else:
+                            fwd_kw = dict(targets=y)
+                            if apply_kl_anchor:
+                                fwd_kw["return_final_hidden"] = True
+                            if doc_boundary_kw is not None:
+                                fwd_kw["doc_boundary_token_ids"] = doc_boundary_kw
+                            out = model(x, **fwd_kw)
+                        loss = out.loss * mb_weight
+                        if apply_kl_anchor:
+                            assert kl_anchor_ref is not None
+                            if getattr(out, "final_hidden", None) is None:
+                                raise ValueError(
+                                    "KL anchor requires model forward to return final_hidden"
+                                )
+                            anchor_loss = compute_kl_anchor_loss(
+                                model,
+                                kl_anchor_ref,
+                                x,
+                                y,
+                                out.final_hidden,
+                                getattr(out, "final_quad_hidden", None),
+                                num_loops=step_num_loops,
+                                top_k=kl_anchor_top_k,
+                                mode=kl_anchor_mode,
+                                chunk_size=min(int(cfg.ce_chunk_size), 1024),
+                                device=device,
+                            )
+                            loss = loss + anchor_loss * mb_weight * kl_anchor_weight
+                        if is_log_step and getattr(out, "exit_losses", None):
+                            step_exit_losses_last = list(out.exit_losses)
+
+                    if scaler.is_enabled():
+                        scaler.scale(loss).backward()
+                    else:
+                        loss.backward()
+                    accum_loss.add_(out.loss.detach().float() * mb_weight)
+
+            # ---- Grad clip (+ L2-SP anchor before clip) and unified skip semantics ----
             step_nonfinite: Optional[torch.Tensor] = None
             total_norm: Optional[torch.Tensor] = None
-            if args.grad_clip > 0:
+            unscaled = False
+            if l2_anchor_snapshot is not None and l2_sp_lambda > 0.0:
                 if scaler.is_enabled():
                     scaler.unscale_(optimizer)
+                    unscaled = True
+                apply_l2_sp_anchor_grad(model, l2_anchor_snapshot, l2_sp_lambda)
+            if args.grad_clip > 0:
+                if scaler.is_enabled() and not unscaled:
+                    scaler.unscale_(optimizer)
+                    unscaled = True
                 total_norm = torch.nn.utils.clip_grad_norm_(model.parameters(), args.grad_clip)
-                if not scaler.is_enabled():
-                    step_nonfinite = ~torch.isfinite(total_norm)
-            elif not scaler.is_enabled():
+                step_nonfinite = ~torch.isfinite(total_norm.detach().float().reshape(()))
+            else:
                 grads = [p.grad for p in model.parameters() if p.grad is not None]
                 if grads:
                     total_norm = torch.linalg.vector_norm(
-                        torch.stack([torch.linalg.vector_norm(g.detach().float()) for g in grads])
+                        torch.stack(
+                            [torch.linalg.vector_norm(g.detach().float()) for g in grads]
+                        )
                     )
-                    step_nonfinite = ~torch.isfinite(total_norm)
+                    step_nonfinite = ~torch.isfinite(total_norm.detach().float().reshape(()))
 
+            nonfinite_flag = bool(step_nonfinite.item()) if step_nonfinite is not None else False
             cached_loss_val: Optional[float] = None
             sft_step_skipped = False
-            if step_nonfinite is not None and _step_takes_found_inf:
-                # Device-side skip: the optimizer no-ops internally on found_inf=1.
-                if scaler.is_enabled():
-                    scaler.step(optimizer)
-                    scaler.update()
-                else:
-                    optimizer.step(found_inf=step_nonfinite)
+            if nonfinite_flag:
+                print(
+                    f"[sft-warn] step={step} non-finite grad_norm; skipping optimizer step "
+                    "(optimizer state and tokens_seen not advanced)",
+                    flush=True,
+                )
+                sft_step_skipped = True
                 raw_model = unwrap_model(model)
                 if getattr(raw_model, "quad_c_det", None) is not None:
-                    raw_model.project_quad_c_det_(
-                        skip=None if scaler.is_enabled() else step_nonfinite
-                    )
-            elif step_nonfinite is not None and not scaler.is_enabled():
-                if is_log_step and total_norm is not None:
-                    loss_v, gn_v = torch.stack(
-                        (accum_loss, total_norm.detach().float())
-                    ).tolist()
-                    cached_loss_val = float(loss_v)
-                    if not math.isfinite(float(gn_v)):
-                        print(
-                            f"[sft-warn] step={step} non-finite grad_norm; skipping step",
-                            flush=True,
-                        )
-                        optimizer.zero_grad(set_to_none=not sft_keep_grads)
+                    raw_model.project_quad_c_det_(skip=step_nonfinite)
+            else:
+                if scaler.is_enabled():
+                    scale_before = scaler.get_scale()
+                    scaler.step(optimizer)
+                    scaler.update()
+                    if scaler.get_scale() < scale_before:
                         sft_step_skipped = True
-                    else:
-                        optimizer.step()
-                        raw_model = unwrap_model(model)
-                        if getattr(raw_model, "quad_c_det", None) is not None:
-                            raw_model.project_quad_c_det_()
                 else:
-                    # Non-log step: zero any non-finite gradients on-device (zero D2H sync)
-                    # so NaN/Inf never reaches optimizer.step().
-                    for p in model.parameters():
-                        if p.grad is None:
-                            continue
-                        if p.grad.is_sparse:
-                            p.grad = p.grad.coalesce()
-                            p.grad.values().masked_fill_(step_nonfinite, 0.0)
-                        else:
-                            p.grad.masked_fill_(step_nonfinite, 0.0)
                     optimizer.step()
+                if not sft_step_skipped:
                     raw_model = unwrap_model(model)
                     if getattr(raw_model, "quad_c_det", None) is not None:
                         raw_model.project_quad_c_det_()
-            else:
-                if scaler.is_enabled():
-                    scaler.step(optimizer)
-                    scaler.update()
-                else:
-                    optimizer.step()
-                # Quad-RBF guardrail: project the raw quad_c_det parameter back
-                # into the gradient-live open interval after every optimizer step.
-                raw_model = unwrap_model(model)
-                if getattr(raw_model, "quad_c_det", None) is not None:
-                    raw_model.project_quad_c_det_(
-                        skip=None if scaler.is_enabled() else step_nonfinite
-                    )
+                    if ema_shadow is not None:
+                        update_ema_shadow(ema_shadow, model, ema_decay)
+            if sft_step_skipped:
+                optimizer.zero_grad(set_to_none=not sft_keep_grads)
 
             # P0-2: refresh cached FP8/MXFP8 weights after every non-skipped
             # optimizer step (host-observed skips excluded; device-side
@@ -2356,23 +3800,41 @@ def train_sft(
             if args.fp8 and not sft_step_skipped:
                 refresh_fp8_weights(model)
 
+            # Unified token accounting: skipped non-finite steps never advance
+            # tokens_seen; consumed batches from a skipped step are discarded so
+            # the next successful step counts only its own real tokens.
             if pack_mode:
-                tokens_seen += tokens_per_step
-                tokens_since_log += tokens_per_step
+                if not sft_step_skipped:
+                    tokens_seen += tokens_per_step
+                    tokens_since_log += tokens_per_step
             else:
-                # Count REAL (non-pad) tokens CONSUMED (cursor snapshot,
-                # immune to producer-ahead prefetch races).
-                tokens_seen = real_base + _consumed_real_tokens()
-                tokens_since_log = _consumed_real_tokens() - real_at_last_log
+                cur_consumed = _consumed_real_tokens()
+                delta_real = max(0, cur_consumed - accounted_consumed_real)
+                accounted_consumed_real = cur_consumed
+                if not sft_step_skipped:
+                    tokens_seen += delta_real
+                    tokens_since_log += delta_real
 
             if is_log_step:
                 loss_val = (
                     cached_loss_val if cached_loss_val is not None else float(accum_loss.item())
                 )
-                loss_history.append(loss_val)
+                if not sft_step_skipped:
+                    loss_history.append(loss_val)
                 dt = max(1e-6, time.perf_counter() - t_log)
                 tok_s = tokens_since_log / dt
                 cur_lr = optimizer.param_groups[0]["lr"]
+                grad_norm_v: Optional[float] = None
+                if total_norm is not None:
+                    gn_raw = float(total_norm.detach().float().reshape(()).item())
+                    grad_norm_v = gn_raw if math.isfinite(gn_raw) else None
+                clip_coef_v: Optional[float] = None
+                if args.grad_clip > 0 and grad_norm_v is not None:
+                    clip_coef_v = min(1.0, float(args.grad_clip) / max(grad_norm_v, 1e-12))
+                exit_l = [
+                    round(float(t.detach().float().item()), 4)
+                    for t in step_exit_losses_last
+                ]
                 rec = {
                     "step": step,
                     "tokens_seen": tokens_seen,
@@ -2380,7 +3842,16 @@ def train_sft(
                     "num_loops": step_num_loops if step_num_loops is not None else 1,
                     "lr": cur_lr,
                     "tok_s": round(tok_s, 1),
+                    "grad_norm": (round(grad_norm_v, 6) if grad_norm_v is not None else None),
+                    "clip_coef": (round(clip_coef_v, 6) if clip_coef_v is not None else None),
+                    "epoch": int(getattr(stream, "epoch", 0)),
+                    "aux_exit": int(step_aux_exit_last),
+                    "group_lrs": group_lrs,
+                    "exit_losses": exit_l,
+                    "sft_step_skipped": bool(sft_step_skipped),
                 }
+                if pref_mode_s != "none":
+                    rec["pref_mode"] = pref_mode_s
                 if not pack_mode:
                     # P1-4: log the real-token accounting explicitly.
                     rec["real_tokens_seen"] = tokens_seen
@@ -2395,8 +3866,6 @@ def train_sft(
                     f.write(json.dumps(rec) + "\n")
                 t_log = time.perf_counter()
                 tokens_since_log = 0
-                if not pack_mode:
-                    real_at_last_log = _consumed_real_tokens()
 
             if args.save_every > 0 and step % args.save_every == 0:
                 step_ckpt = out_dir / f"ckpt_step_{step}.pt"
@@ -2412,14 +3881,7 @@ def train_sft(
                     param_counts,
                     data_state=last_consumed_state,
                     scaler=scaler,
-                    extra_meta={
-                        "loop_range": {"min": loop_min, "max": loop_max},
-                        "total_steps": total_steps,  # P1-6: LR continuity on resume
-                        "max_tokens": int(args.max_tokens or 0),  # P2 round 5: budget-change detection
-                        **sft_fp8_meta,
-                        **({"stage": args.stage_tag} if getattr(args, "stage_tag", "") else {}),
-                        **({"init_from": init_from_meta} if init_from_meta else {}),
-                    },
+                    extra_meta=_extra_ckpt_meta(),
                 )
                 link_or_copy_checkpoint(step_ckpt, latest_ckpt)
                 if args.backup_dir or args.backup_url:
@@ -2447,14 +3909,7 @@ def train_sft(
                 scaler=scaler,
                 backup_dir=args.backup_dir,
                 backup_url=args.backup_url,
-                extra_meta={
-                    "loop_range": {"min": loop_min, "max": loop_max},
-                    "total_steps": total_steps,
-                    "max_tokens": int(args.max_tokens or 0),
-                    **sft_fp8_meta,
-                    **({"stage": args.stage_tag} if getattr(args, "stage_tag", "") else {}),
-                    **({"init_from": init_from_meta} if init_from_meta else {}),
-                },
+                extra_meta=_extra_ckpt_meta(),
             )
             link_or_copy_checkpoint(final_ckpt, out_dir / "ckpt_latest.pt")
     finally:

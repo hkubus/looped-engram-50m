@@ -1030,7 +1030,7 @@ def test_train_grpo_e2e_all_upgrades_combined_and_resume(tmp_path: Path):
     extra = [
         "--mixed-r-groups",
         "--mixed-r-values", "2,3",
-        "--loop-cost-coef", "0.5",
+        "--loop-cost-coef", "0.05",
         "--ratio-mode", "cispo",
         "--adv-norm", "rloo",
         "--ema-curriculum",
@@ -1090,7 +1090,7 @@ def test_train_grpo_e2e_all_upgrades_combined_and_resume(tmp_path: Path):
     extra_resume = [
         "--mixed-r-groups",
         "--mixed-r-values", "2,3",
-        "--loop-cost-coef", "0.5",
+        "--loop-cost-coef", "0.05",
         "--ratio-mode", "cispo",
         "--adv-norm", "rloo",
         "--ema-curriculum",
