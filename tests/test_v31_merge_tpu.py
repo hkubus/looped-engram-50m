@@ -161,6 +161,56 @@ def test_merge_named_component_groups_and_config_policy(tmp_path: Path):
     assert parsed[0][2] == pytest.approx(0.2) and parsed[1][2] == pytest.approx(0.3)
 
 
+def test_merge_training_only_config_mismatch_wise_ft_clean(tmp_path: Path):
+    # Regression: kaggle stage2 (engram_dropout=0.1) + sft_3b (engram_dropout=0.0)
+    # aborted all 3 stage-2 wise-ft merges with CONFIG-ERROR. Training-only knobs
+    # must warn, never abort; real architecture keys must still hard-reject.
+    base_sd = {
+        "backbone.w": torch.tensor([[1.0, 0.0], [0.0, 1.0]]),
+        "engram_table.engram_uni.weight": torch.tensor([[2.0, 0.0], [0.0, 2.0]]),
+    }
+    ft_sd = {
+        "backbone.w": torch.tensor([[3.0, 0.0], [0.0, 3.0]]),
+        "engram_table.engram_uni.weight": torch.tensor([[2.0, 0.0], [0.0, 2.0]]),
+    }
+    cfg_stage2 = {
+        "variant": "v4",
+        "engram_dropout": 0.1,
+        "z_loss_weight": 0.0,
+        "exit_weights": [0.10, 0.15, 0.25, 0.50],
+        "r_min_sup": 0,
+        "use_eot_doc_mask": False,
+        "engram_freq_mask_tau": 8,
+    }
+    cfg_sft = dict(cfg_stage2)
+    cfg_sft["engram_dropout"] = 0.0
+    cfg_sft["z_loss_weight"] = 0.01
+    p1 = _save_ckpt(tmp_path / "stage2.pt", base_sd, cfg_stage2)
+    p2 = _save_ckpt(tmp_path / "sft_3b.pt", ft_sd, cfg_sft)
+    # CLI exit code must be 0 (previously 2 / CONFIG-ERROR).
+    with pytest.warns(RuntimeWarning, match="engram_dropout"):
+        rc = mw.main([
+            "--base-ckpt", str(p1), "--ft-ckpt", str(p2),
+            "--alpha", "0.5", "--out", str(tmp_path / "merged.pt"),
+            "--min-engram-retention", "0",
+        ])
+    assert rc == 0
+    assert (tmp_path / "merged.pt").exists()
+    # Merged config keeps the base (stage2) training-only values.
+    out = torch.load(tmp_path / "merged.pt", map_location="cpu", weights_only=False)
+    assert out["config"]["engram_dropout"] == 0.1
+    assert out["config"]["z_loss_weight"] == 0.0
+    # Real architecture keys still hard-reject (exit 2).
+    cfg_bad = dict(cfg_sft)
+    cfg_bad["dim"] = 999
+    p3 = _save_ckpt(tmp_path / "bad.pt", ft_sd, cfg_bad)
+    assert mw.main([
+        "--base-ckpt", str(p1), "--ft-ckpt", str(p3),
+        "--alpha", "0.5", "--out", str(tmp_path / "bad_out.pt"),
+        "--min-engram-retention", "0",
+    ]) == 2
+
+
 def test_merge_streaming_parity_linear_ties_dare(tmp_path: Path):
     base_sd = {
         "core.0.attn.qkv_proj.weight": torch.tensor([[1.0, 2.0], [3.0, 4.0]]),

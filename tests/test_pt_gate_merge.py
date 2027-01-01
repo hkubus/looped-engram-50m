@@ -1000,18 +1000,13 @@ def test_merge_exit_codes_distinct(tmp_path: Path):
 
 
 def test_structural_config_keys_extended():
+    # Real architecture / inference-math keys stay strictly checked.
     expected = [
         "default_num_loops",
-        "exit_weights",
-        "r_min_sup",
         "max_seq_len",
         "eot_token_ids",
-        "use_eot_doc_mask",
-        "engram_dropout",
-        "z_loss_weight",
         "conformal_decay_floor",
         "engram_pre_coda_loop_decay",
-        "engram_freq_mask_tau",
     ]
     for key in expected:
         assert key in mw._STRUCTURAL_CONFIG_KEYS, key
@@ -1020,19 +1015,44 @@ def test_structural_config_keys_extended():
         if key in ("eot_token_ids",):
             base[key] = [1, 2]
             other[key] = [1, 3]
-        elif key == "exit_weights":
-            base[key] = [0.1, 0.2, 0.3, 0.4]
-            other[key] = [0.2, 0.2, 0.3, 0.3]
         elif key in ("engram_pre_coda_loop_decay",):
             base[key] = 0.1
             other[key] = 0.2
-        elif key in ("use_eot_doc_mask",):
+        else:
+            base[key] = 1.5 if isinstance(mw._DEFAULT_STRUCTURAL_VALUES.get(key), float) else 2
+            other[key] = 3
+        with pytest.raises(ValueError, match=key):
+            mw.validate_configs_compatible(
+                [{"config": base}, {"config": other}], [Path("a.pt"), Path("b.pt")]
+            )
+
+
+def test_training_only_config_keys_warn_not_reject():
+    # Training-only regularization/loss knobs must never abort a merge: they
+    # warn (RuntimeWarning) and validation passes.
+    expected = [
+        "exit_weights",
+        "r_min_sup",
+        "use_eot_doc_mask",
+        "engram_dropout",
+        "z_loss_weight",
+        "engram_freq_mask_tau",
+    ]
+    for key in expected:
+        assert key in mw._TRAINING_ONLY_CONFIG_KEYS, key
+        assert key not in mw._STRUCTURAL_CONFIG_KEYS, key
+        base = {"variant": "v4"}
+        other = {"variant": "v4"}
+        if key == "exit_weights":
+            base[key] = [0.1, 0.2, 0.3, 0.4]
+            other[key] = [0.2, 0.2, 0.3, 0.3]
+        elif key == "use_eot_doc_mask":
             base[key] = False
             other[key] = True
         else:
             base[key] = 1.5 if isinstance(mw._DEFAULT_STRUCTURAL_VALUES.get(key), float) else 2
             other[key] = 3
-        with pytest.raises(ValueError, match=key):
+        with pytest.warns(RuntimeWarning, match=key):
             mw.validate_configs_compatible(
                 [{"config": base}, {"config": other}], [Path("a.pt"), Path("b.pt")]
             )

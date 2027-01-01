@@ -966,18 +966,25 @@ _STRUCTURAL_CONFIG_KEYS: tuple[str, ...] = (
     "engram_version",
     "engram_loop_depth_decay",
     # P1-27: behavior/shape config keys that must not silently diverge across
-    # merged checkpoints (default loop depth, loss weights, seq len, EOT mask,
-    # dropout, z-loss, conformal/engram decay and freq-mask tau).
+    # merged checkpoints (default loop depth, seq len, EOT ids, conformal and
+    # engram decay).
     "default_num_loops",
-    "exit_weights",
-    "r_min_sup",
     "max_seq_len",
     "eot_token_ids",
+    "conformal_decay_floor",
+    "engram_pre_coda_loop_decay",
+)
+
+# Training-only regularization/loss knobs: these do NOT change weight shapes or
+# inference math (eval runs with dropout=0 and loss weights unused), so a
+# mismatch between merged checkpoints must NEVER abort a WiSE-FT merge. They are
+# validated warn-only below (RuntimeWarning) instead of hard-rejected here.
+_TRAINING_ONLY_CONFIG_KEYS: tuple[str, ...] = (
+    "exit_weights",
+    "r_min_sup",
     "use_eot_doc_mask",
     "engram_dropout",
     "z_loss_weight",
-    "conformal_decay_floor",
-    "engram_pre_coda_loop_decay",
     "engram_freq_mask_tau",
 )
 
@@ -1071,10 +1078,10 @@ def parse_config_merge_policy(spec: Any) -> dict[str, str]:
     out: dict[str, str] = {}
     for key_raw, act_raw in raw_items:
         key = str(key_raw).strip()
-        if key not in _STRUCTURAL_CONFIG_KEYS:
+        if key not in _STRUCTURAL_CONFIG_KEYS and key not in _TRAINING_ONLY_CONFIG_KEYS:
             raise ValueError(
                 f"Unknown config merge policy key {key!r}; expected one of "
-                f"{_STRUCTURAL_CONFIG_KEYS}"
+                f"{_STRUCTURAL_CONFIG_KEYS + _TRAINING_ONLY_CONFIG_KEYS}"
             )
         act = str(act_raw).strip().lower()
         if act in ("last", "fine_tuned"):
@@ -1138,7 +1145,12 @@ def validate_configs_compatible(
     """Validate that all merged checkpoints share identical structural model config.
 
     ``policy`` (see :func:`parse_config_merge_policy`) may explicitly allow selected
-    keys to diverge: ``key=ft|base|normalize``. Without a policy every mismatch raises.
+    keys to diverge: ``key=ft|base|normalize``. Without a policy every structural
+    mismatch raises. Training-only regularization/loss knobs
+    (``_TRAINING_ONLY_CONFIG_KEYS``: engram_dropout, z_loss_weight, exit_weights,
+    r_min_sup, use_eot_doc_mask, engram_freq_mask_tau) do not change weight shapes
+    or inference math (eval runs with dropout=0), so they are warn-only: a mismatch
+    logs a RuntimeWarning and never aborts the merge.
     """
     if len(payloads) <= 1:
         return
@@ -1154,7 +1166,7 @@ def validate_configs_compatible(
                 f"and {p} ({type(other_cfg).__name__})"
             )
         mismatches: list[str] = []
-        for key in _STRUCTURAL_CONFIG_KEYS:
+        for key in _STRUCTURAL_CONFIG_KEYS + _TRAINING_ONLY_CONFIG_KEYS:
             in_base = key in base_cfg
             in_other = key in other_cfg
             if not in_base and not in_other:
@@ -1163,6 +1175,18 @@ def validate_configs_compatible(
             vi = _norm_cfg_val(other_cfg[key]) if in_other else _DEFAULT_STRUCTURAL_VALUES.get(key)
             if v0 != vi:
                 if _policy_action(parsed_policy, key) != "strict":
+                    continue
+                if key in _TRAINING_ONLY_CONFIG_KEYS:
+                    # Warn-only: training regularization/loss knobs never abort a
+                    # WiSE-FT merge; the merged checkpoint keeps the base config
+                    # value unless an explicit policy action overrides it.
+                    warnings.warn(
+                        f"Training-only config key {key!r} differs between {paths[0]} "
+                        f"({v0!r}) and {p} ({vi!r}); keeping base value {v0!r}. "
+                        f"This does not affect weight shapes or inference math.",
+                        RuntimeWarning,
+                        stacklevel=2,
+                    )
                     continue
                 mismatches.append(f"{key}: {v0!r} != {vi!r}")
         if mismatches:
