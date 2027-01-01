@@ -51,6 +51,18 @@ from tokenizer_utils import load_qwen_tokenizer
 ALL_TASKS = ("svamp", "gsm8k", "bbh_bool", "bbh_nav", "bbh_track3")
 EXTRA_TASKS = ("math500", "mmlu_pro")
 SUPPORTED_TASKS = ALL_TASKS + EXTRA_TASKS
+# MC/generative eval tasks whose prompts feed the shared decontamination cache.
+# `eval_reasoning.py --dry-run --cache-dir DIR --tasks ...` populates <task>.json
+# bundles readable by reasoning_tasks.ContaminationFilter.load_eval_cache_dir.
+MC_CACHE_TASKS = (
+    "hellaswag",
+    "piqa",
+    "arc_easy",
+    "arc_challenge",
+    "winogrande",
+    "sciq",
+    "lambada",
+)
 
 BBH_SUBSETS = {
     "bbh_bool": "boolean_expressions",
@@ -143,16 +155,22 @@ def strip_thinking(text: str, *, salvage_unclosed: bool = False) -> str:
 def think_block_counts(text: str) -> tuple[int, int]:
     """Return (n_think_opens, n_unclosed) for a raw model response.
 
-    `n_unclosed` counts responses whose LAST <think> open is not followed by a
-    </think> close (the format-failure case the closed_think_rate metric tracks).
+    `n_unclosed` is 1 whenever any `<think>` open remains unmatched after a
+    stack-based scan. This catches nested unclosed blocks such as
+    `<think>outer<think>inner</think>` (the old last-open/last-close check missed
+    the unclosed outer block).
     """
     text = text or ""
     opens = list(re.finditer(r"<think>", text, flags=re.IGNORECASE))
     if not opens:
         return 0, 0
-    closes = list(re.finditer(r"</think>", text, flags=re.IGNORECASE))
-    unclosed = 0 if (closes and closes[-1].start() >= opens[-1].end()) else 1
-    return len(opens), unclosed
+    depth = 0
+    for m in re.finditer(r"<think>|</think>", text, flags=re.IGNORECASE):
+        if m.group(0).lower() == "<think>":
+            depth += 1
+        elif depth > 0:
+            depth -= 1
+    return len(opens), (1 if depth > 0 else 0)
 
 
 _BOXED_SCAN_RE = re.compile(r"\\boxed\{|[{}]")
@@ -1480,6 +1498,9 @@ def extract_answer(
         return extract_math_answer(text)
     if task == "mmlu_pro":
         return extract_mmlu_pro_choice_answer(text, options=options)
+    if task in ("if_bullets", "if_json", "if_concise", "if_antirepeat"):
+        tail = strip_thinking(text).strip()
+        return tail or None
     raise ValueError(f"Unknown task {task!r}")
 
 
@@ -1498,6 +1519,8 @@ def is_correct(
         p_let = prediction.strip().strip("()").upper()
         t_let = target.strip().strip("()").upper()
         return bool(p_let) and p_let == t_let
+    if task in ("if_bullets", "if_json", "if_concise", "if_antirepeat"):
+        return prediction.strip().lower() == target.strip().lower()
     return prediction.strip().lower() == target.strip().lower()
 
 
@@ -1542,21 +1565,136 @@ def format_task_prompt(task: str, raw_question: str) -> str:
             f"{q}\n"
             "Respond with only the correct option letter, e.g. (A) through (J), on the last line."
         )
+    if task in ("if_bullets", "if_json", "if_concise", "if_antirepeat"):
+        # Instruction-following prompts carry their own constraints; add no wrapper.
+        return q
     raise ValueError(f"Unknown task {task!r}")
 
 
-def _parse_task_list(tasks_arg: str) -> list[str]:
+def _parse_task_list(tasks_arg: str, *, allow_cache_tasks: bool = False) -> list[str]:
     if not tasks_arg or tasks_arg.strip().lower() == "all":
         return list(ALL_TASKS)
     if tasks_arg.strip().lower() == "all_extended":
         return list(SUPPORTED_TASKS)
+    if tasks_arg.strip().lower() == "all_cache":
+        return list(SUPPORTED_TASKS) + list(MC_CACHE_TASKS)
+    allowed = set(SUPPORTED_TASKS) | (set(MC_CACHE_TASKS) if allow_cache_tasks else set())
     out = [t.strip() for t in tasks_arg.split(",") if t.strip()]
     for t in out:
-        if t not in SUPPORTED_TASKS:
+        if t not in allowed:
             raise ValueError(
-                f"Unknown task {t!r}. Expected one of: {', '.join(SUPPORTED_TASKS)}"
+                f"Unknown task {t!r}. Expected one of: {', '.join(sorted(allowed))}"
             )
     return out
+
+
+def _clean_mc_eval_text(text: Any) -> str:
+    return re.sub(r"\s+", " ", str(text or "")).strip()
+
+
+def _clean_hellaswag_prompt_row(r: dict[str, Any]) -> str:
+    raw = str(r.get("ctx_a", "") or "") + " " + str(r.get("ctx_b", "") or "")
+    activity = _clean_mc_eval_text(r.get("activity_label"))
+    raw = str(r.get("activity_label", "") or "")
+    ctx = _clean_mc_eval_text(r.get("ctx_a")) + " " + _clean_mc_eval_text(r.get("ctx_b"))
+    text = f"{_clean_mc_eval_text(r.get('activity_label'))}: {ctx}" if _clean_mc_eval_text(r.get("activity_label")) else ctx
+    text = text.replace(" [title]", ". ")
+    text = re.sub(r"\[.*?\]", "", text)
+    return _clean_mc_eval_text(text)
+
+
+def _warm_mc_eval_cache(task: str, cache_dir: Optional[Path]) -> list[dict[str, Any]]:
+    """Fetch MC eval prompts (offline warm-up) and write `<task>.json` cache."""
+    from datasets import load_dataset
+
+    if task == "hellaswag":
+        ds = load_dataset("Rowan/hellaswag", split="validation", streaming=True)
+        field_fn = lambda r: _clean_hellaswag_prompt_row(r)
+    elif task == "piqa":
+        ds = load_dataset("baber/piqa", split="validation", streaming=True)
+        field_fn = lambda r: f"Question: {_clean_mc_eval_text(r.get('goal'))}\nAnswer:"
+    elif task == "arc_easy":
+        ds = load_dataset("allenai/ai2_arc", "ARC-Easy", split="test", streaming=True)
+        field_fn = lambda r: f"Question: {_clean_mc_eval_text(r.get('question'))}\nAnswer:"
+    elif task == "arc_challenge":
+        ds = load_dataset("allenai/ai2_arc", "ARC-Challenge", split="test", streaming=True)
+        field_fn = lambda r: f"Question: {_clean_mc_eval_text(r.get('question'))}\nAnswer:"
+    elif task == "sciq":
+        ds = load_dataset("allenai/sciq", split="test", streaming=True)
+        field_fn = lambda r: (
+            f"{str(r.get('support', '') or '').lstrip()}\n"
+            f"Question: {_clean_mc_eval_text(r.get('question'))}\nAnswer:"
+        )
+    elif task == "lambada":
+        ds = load_dataset("EleutherAI/lambada_openai", split="test", streaming=True)
+        field_fn = lambda r: " ".join(str(r.get("text") or "").split(" ")[:-1])
+    elif task == "winogrande":
+        ds = load_dataset(
+            "allenai/winogrande", "winogrande_xl", split="validation", streaming=True
+        )
+        def field_fn(r):
+            sent = str(r.get("sentence", "") or "")
+            idx = sent.find("_")
+            return sent if idx < 0 else f"{sent[:idx]}<<<OPT>>>{sent[idx + 1:]}"
+    else:
+        raise ValueError(f"Unknown MC cache task {task!r}")
+
+    rows: list[dict[str, Any]] = []
+    for idx, row in enumerate(ds):
+        try:
+            text = str(field_fn(row) or "").strip()
+        except Exception:
+            text = ""
+        if text:
+            rows.append({"task": task, "item_id": f"{task}-{idx}", "prompt": text})
+        # Include gold/option concatenations for stronger decontam coverage.
+        extras: list[str] = []
+        if task == "hellaswag":
+            base = rows[-1]["prompt"] if rows else ""
+            for e in row.get("endings") or []:
+                e_clean = _clean_mc_eval_text(e)
+                if e_clean and base:
+                    extras.append(f"{base} {e_clean}")
+        elif task == "piqa":
+            goal = f"Question: {_clean_mc_eval_text(row.get('goal'))}\nAnswer:"
+            for key in ("sol1", "sol2"):
+                sol = _clean_mc_eval_text(row.get(key))
+                if sol:
+                    extras.append(f"{goal} {sol}")
+        elif task in ("arc_easy", "arc_challenge"):
+            q = f"Question: {_clean_mc_eval_text(row.get('question'))}\nAnswer:"
+            choices = row.get("choices") or {}
+            for c in (choices.get("text") or []):
+                if str(c).strip():
+                    extras.append(f"{q} {_clean_mc_eval_text(c)}")
+        elif task == "sciq":
+            q = (
+                f"{str(row.get('support', '') or '').lstrip()}\n"
+                f"Question: {_clean_mc_eval_text(row.get('question'))}\nAnswer:"
+            )
+            for key in ("correct_answer", "distractor1", "distractor2", "distractor3"):
+                c = _clean_mc_eval_text(row.get(key))
+                if c:
+                    extras.append(f"{q} {c}")
+        elif task == "winogrande":
+            sent = str(row.get("sentence", "") or "")
+            idx_u = sent.find("_")
+            if idx_u >= 0:
+                prefix, suffix = sent[:idx_u], sent[idx_u + 1 :]
+                for key in ("option1", "option2"):
+                    opt = str(row.get(key, "") or "").strip()
+                    if opt:
+                        extras.append(f"{prefix}{opt}{suffix}")
+        for e in extras:
+            rows.append({"task": task, "item_id": f"{task}-{idx}-text", "prompt": e})
+    if cache_dir is not None:
+        _save_items_json_or_rows(cache_dir / f"{task}.json", rows)
+    return rows
+
+
+def _save_items_json_or_rows(path: Path, rows: list[dict[str, Any]]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(rows, indent=2) + "\n", encoding="utf-8")
 
 
 def _download_task_full(task: str) -> list[ReasoningItem]:
@@ -3506,9 +3644,11 @@ def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
     )
     p.add_argument(
         "--cache-dir",
+        "--eval-cache-dir",
+        dest="cache_dir",
         type=str,
         default="",
-        help="Directory to save/load offline JSON task bundles",
+        help="Directory to save/load offline JSON task bundles (warm-up with --dry-run)",
     )
     p.add_argument("--output", type=str, default="", help="Optional path to write JSON results")
     p.add_argument("--save-preds", action="store_true", help="Include per-item predictions in JSON")
@@ -3534,18 +3674,45 @@ def main(argv: Optional[list[str]] = None) -> dict[str, Any]:
             "eval_reasoning: --loopcd-adaptive requires --loopcd-mode logits "
             "(for cosine-gated hidden_ortho scoring use eval_mc.py --loopcd-adaptive)"
         )
-    tasks = _parse_task_list(args.tasks)
+    tasks = _parse_task_list(args.tasks, allow_cache_tasks=bool(args.dry_run))
     cache_dir = Path(args.cache_dir) if args.cache_dir else None
 
-    loaded: dict[str, list[ReasoningItem]] = {}
-    for task in tasks:
-        loaded[task] = load_reasoning_task(
-            task, limit=args.limit, seed=args.seed, cache_dir=cache_dir
-        )
-
     if args.dry_run:
-        summary: dict[str, Any] = {"dry_run": True, "tasks": {}}
-        for task, items in loaded.items():
+        summary: dict[str, Any] = {"dry_run": True, "cache_dir": str(cache_dir) if cache_dir else "", "tasks": {}}
+        for task in tasks:
+            if task in MC_CACHE_TASKS:
+                cache_file = (cache_dir / f"{task}.json") if cache_dir is not None else None
+                if cache_file is not None and cache_file.is_file():
+                    try:
+                        rows = json.loads(cache_file.read_text(encoding="utf-8"))
+                    except (OSError, json.JSONDecodeError):
+                        rows = []
+                    if rows:
+                        print(
+                            f"[dry-run] {task:12s} | cached n={len(rows):5d} | {cache_file}",
+                            flush=True,
+                        )
+                        summary["tasks"][task] = {
+                            "n": len(rows),
+                            "cached": True,
+                            "cache_file": str(cache_file),
+                        }
+                        continue
+                rows = _warm_mc_eval_cache(task, cache_dir)
+                print(
+                    f"[dry-run] {task:12s} | n={len(rows):5d} | "
+                    f"cached={cache_file if cache_dir is not None else 'no'}",
+                    flush=True,
+                )
+                summary["tasks"][task] = {
+                    "n": len(rows),
+                    "cached": cache_file is not None,
+                    "cache_file": str(cache_file) if cache_file is not None else None,
+                }
+                continue
+            items = load_reasoning_task(
+                task, limit=args.limit, seed=args.seed, cache_dir=cache_dir
+            )
             sample = items[0] if items else None
             print(
                 f"[dry-run] {task:12s} | n={len(items):4d} | "
@@ -3565,6 +3732,12 @@ def main(argv: Optional[list[str]] = None) -> dict[str, Any]:
             out_path.parent.mkdir(parents=True, exist_ok=True)
             out_path.write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8")
         return summary
+
+    loaded: dict[str, list[ReasoningItem]] = {}
+    for task in tasks:
+        loaded[task] = load_reasoning_task(
+            task, limit=args.limit, seed=args.seed, cache_dir=cache_dir
+        )
 
     if not args.checkpoint and not args.hf_model:
         raise SystemExit("Error: specify either --checkpoint <path> or --hf-model <repo_id> (or --dry-run)")

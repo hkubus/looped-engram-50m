@@ -1307,7 +1307,7 @@ def _clone_model_state(model: nn.Module) -> dict[str, torch.Tensor]:
 
 def test_grpo_fused_logprob_flag_and_mode_resolution():
     """CLI plumbing plus auto/on/off resolution semantics (CPU here)."""
-    assert train_grpo.parse_args([]).use_fused_logprob == "auto"
+    assert train_grpo.parse_args([]).use_fused_logprob == "off"
     assert train_grpo.parse_args(["--use-fused-logprob", "on"]).use_fused_logprob == "on"
     assert train_grpo.parse_args(["--use-fused-logprob", "off"]).use_fused_logprob == "off"
     with pytest.raises(SystemExit):

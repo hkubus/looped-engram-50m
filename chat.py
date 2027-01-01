@@ -19,6 +19,7 @@ import inspect
 import json
 import os
 import pickle
+import re
 import signal
 import sys
 import threading
@@ -339,6 +340,38 @@ def get_stop_token_ids(tokenizer, raw: bool = False) -> set[int]:
     return stops
 
 
+def strip_think_for_history(text: str) -> str:
+    """Remove <think>...</think> blocks from assistant history before re-encoding.
+
+    Handles nested tags and an unclosed final block (drops from the unmatched open
+    to the end) so multi-turn prompts never condition on prior scratchpads.
+    """
+    if not text:
+        return ""
+    out: list[str] = []
+    depth = 0
+    pos = 0
+    for m in re.finditer(r"<think>|</think>", text, flags=re.IGNORECASE):
+        if m.group(0).lower() == "<think>":
+            if depth == 0:
+                out.append(text[pos : m.start()])
+            depth += 1
+        else:
+            if depth > 0:
+                depth -= 1
+                if depth == 0:
+                    pos = m.end()
+            else:
+                # stray close at depth 0: drop the tag itself
+                out.append(text[pos : m.start()])
+                pos = m.end()
+    if depth == 0:
+        out.append(text[pos:])
+    cleaned = "".join(out)
+    cleaned = re.sub(r"</?think>", "", cleaned, flags=re.IGNORECASE)
+    return cleaned.strip()
+
+
 def format_chat_prompt_ids(
     tokenizer,
     messages: list[dict[str, str]],
@@ -383,6 +416,8 @@ def format_chat_prompt_ids(
     for m in messages:
         role = str(m.get("role", "user")).strip().lower().replace("\n", " ")
         content = str(m.get("content", ""))
+        if role == "assistant":
+            content = strip_think_for_history(content)
         if role:
             conv.append({"role": role, "content": content})
 
@@ -650,11 +685,13 @@ class ThinkLoopBreaker:
             return False
         tail = self._buf[-self.window :]
         repeat_score = 1.0 - (len(set(tail)) / float(self.window))
-        # Also detect exact periodic repetition of period p in [2, window//2].
+        # Detect exact periodic repetition for ANY period p with a meaningful
+        # overlap in the window (previously capped at window//2, missing e.g.
+        # period-13 loops at the default window=24).
         periodic = False
-        half = self.window // 2
-        for p in range(2, half + 1):
-            if tail[-p:] == tail[-2 * p : -p]:
+        min_overlap = max(4, self.window // 4)
+        for p in range(1, self.window - min_overlap + 1):
+            if tail[:-p] == tail[p:]:
                 periodic = True
                 break
         if repeat_score >= self.repeat_threshold or periodic:
@@ -1395,17 +1432,21 @@ def _stream_generate_impl(
 
         force_close = False
         force_reason = "think_loop_breaker"
+        # Transition accounting runs even for pending force-close tokens so the
+        # think token budget resets as soon as a block closes.
+        if now_in_think and not prev_in_think:
+            think_tokens = 0
+        elif now_in_think and prev_in_think:
+            think_tokens += 1
+        elif prev_in_think and not now_in_think:
+            think_tokens = 0
         if not from_pending:
-            if now_in_think and not prev_in_think:
-                think_tokens = 0
-            elif now_in_think and prev_in_think:
-                think_tokens += 1
-            elif prev_in_think and not now_in_think:
-                think_tokens = 0
             max_think = int(gen_cfg.max_think_tokens)
             if max_think > 0 and now_in_think and think_tokens >= max_think:
                 force_close = True
                 force_reason = "max_think_tokens"
+                if loop_breaker is not None:
+                    loop_breaker.reset()
             if (
                 loop_breaker is not None
                 and loop_breaker.update(tok, in_think=now_in_think)
@@ -1713,7 +1754,9 @@ def run_repl(
         print()
         reply_text = "".join(full_reply_parts)
         if not state.raw and reply_text:
-            state.messages.append({"role": "assistant", "content": reply_text})
+            history_text = strip_think_for_history(reply_text)
+            if history_text:
+                state.messages.append({"role": "assistant", "content": history_text})
         elif state.raw:
             state.messages.clear()
 

@@ -51,6 +51,11 @@ SYNTHETIC_TASK_FAMILIES = (
     "bool_logic",
     "navigation",
     "object_tracking",
+    "instruction_following",
+)
+
+INSTRUCTION_FOLLOWING_TASKS = frozenset(
+    {"if_bullets", "if_json", "if_concise", "if_antirepeat"}
 )
 
 # Map synthetic task family -> eval_reasoning.py task type for prompt/extractor alignment.
@@ -60,6 +65,7 @@ FAMILY_TO_EVAL_TASK = {
     "bool_logic": "bbh_bool",
     "navigation": "bbh_nav",
     "object_tracking": "bbh_track3",
+    "instruction_following": "if_bullets",
 }
 
 
@@ -972,12 +978,99 @@ def generate_object_tracking_example(
     )
 
 
+_IF_BREAKFAST_ITEMS = (
+    "oatmeal with berries",
+    "greek yogurt with granola",
+    "whole grain toast with avocado",
+    "banana peanut butter smoothie",
+    "scrambled eggs with spinach",
+    "apple cinnamon oatmeal",
+    "cottage cheese with fruit",
+    "whole wheat waffle with yogurt",
+)
+_IF_COLORS = ("red", "blue", "green", "yellow", "orange", "purple", "pink", "black")
+_IF_ANIMALS = ("cat", "dog", "horse", "tiger", "eagle", "whale", "panda", "otter")
+
+
+def generate_instruction_following_example(
+    rng: random.Random, difficulty: str = "medium"
+) -> VerifiableExample:
+    """Deterministic verifiable instruction-following task (if_bullets/if_json/if_concise/if_antirepeat)."""
+    task = rng.choice(sorted(INSTRUCTION_FOLLOWING_TASKS))
+    tier = {"easy": 1, "medium": 2, "hard": 3}.get(str(difficulty), 2)
+    if task == "if_bullets":
+        n = 2 if difficulty == "easy" else (rng.choice([3, 4]) if difficulty == "hard" else 3)
+        items = rng.sample(_IF_BREAKFAST_ITEMS, n)
+        max_words = 5
+        q = f"List exactly {n} healthy breakfast ideas as bullet points."
+        final_answer = "\n".join(f"- {it}" for it in items)
+        spec = {"n_bullets": n, "min_words": 1, "max_words": max_words}
+        think = f"List exactly {n} bullet points, each a short breakfast idea."
+        target = final_answer
+    elif task == "if_json":
+        val = rng.randint(1, 10)
+        q = (
+            'Respond with a JSON object with exactly the keys "name" (string) and '
+            '"count" (integer between 1 and 10).'
+        )
+        obj = {"name": "apples", "count": val}
+        final_answer = json.dumps(obj, sort_keys=True)
+        spec = {
+            "keys": ["name", "count"],
+            "types": {"name": "str", "count": "int"},
+            "ranges": {"count": [1, 10]},
+            "exact_keys": True,
+        }
+        think = "Build a JSON object with exactly the requested keys and types."
+        target = final_answer
+    elif task == "if_concise":
+        a = rng.randint(2, 20)
+        b = rng.randint(2, 20)
+        ans = a + b
+        q = f"What is {a} + {b}? Answer with just the number in at most 1 word."
+        final_answer = str(ans)
+        spec = {"max_words": 1, "min_words": 1}
+        think = f"Compute {a} + {b} = {ans}."
+        target = str(ans)
+    else:  # if_antirepeat
+        pool = list(_IF_COLORS if rng.random() < 0.5 else _IF_ANIMALS)
+        n = 3 if difficulty == "easy" else (rng.choice([3, 4]))
+        picked = rng.sample(pool, n)
+        q = (
+            f"List exactly {n} distinct items from this list, separated by commas: "
+            + ", ".join(pool)
+            + "."
+        )
+        final_answer = ", ".join(picked)
+        spec = {
+            "n_items": n,
+            "allow_items": list(pool),
+            "min_words": 1,
+            "max_words": 3,
+        }
+        think = f"Pick {n} different items from the provided list and list them once each."
+        target = final_answer
+    return VerifiableExample(
+        family="instruction_following",
+        eval_task=task,
+        question=q,
+        prompt=format_task_prompt(task, q),
+        think=think,
+        final_answer=final_answer,
+        target=str(target),
+        difficulty=difficulty,
+        options={"if_spec": spec},
+        tier=tier,
+    )
+
+
 _GENERATORS = {
     "arithmetic": generate_arithmetic_example,
     "word_math": generate_word_math_example,
     "bool_logic": generate_bool_logic_example,
     "navigation": generate_navigation_example,
     "object_tracking": generate_object_tracking_example,
+    "instruction_following": generate_instruction_following_example,
 }
 
 # Explicit easy-to-hard curriculum tiers:
@@ -985,8 +1078,8 @@ _GENERATORS = {
 #   tier=2: 2-step SVAMP-style word problems & simple equations/logic
 #   tier=3: multi-step GSM8K-style, BBH bool/nav/track3
 TIER_FAMILIES: dict[int, tuple[str, ...]] = {
-    1: ("arithmetic", "word_math"),
-    2: ("arithmetic", "word_math", "bool_logic"),
+    1: ("arithmetic", "word_math", "instruction_following"),
+    2: ("arithmetic", "word_math", "bool_logic", "instruction_following"),
     3: SYNTHETIC_TASK_FAMILIES,
 }
 
@@ -1717,6 +1810,9 @@ class RewardBreakdown:
     partial_credit: float = 0.0
 
 
+_MAX_IDENTICAL_LINE_RUN = 4
+_MAX_IDENTICAL_LINE_FRAC = 0.30
+_REPEAT_WORD_CYCLE_RE = re.compile(r"\b(\w{1,12})\b(?:\s+\1\b){5,}", re.IGNORECASE)
 _CHAR_SINGLE_REPEAT_RE = re.compile(r"(.)\1{23,}")
 _MAX_REPEAT_PERIOD = 80
 _NUMERIC_LITERAL_SPAN_RE = re.compile(
@@ -1733,18 +1829,17 @@ def _span_is_normalizable_number(line: str, start: int, end: int) -> bool:
 
 
 def _has_repeated_substring_loop(text: str) -> bool:
-    """Linear-time detector for a non-whitespace substring of length 2..80 repeated >=5 times
-    consecutively on a single line with total length >=30 (matches `(.{2,80}?)\1{4,}`).
+    """Linear-time detector for a non-whitespace substring of length 2..80 repeated
+    >=5 times consecutively on a single line with total length >=30.
 
-    Whitespace/punctuation-only repeated runs are exempt; the period is capped at 80.
+    Mirrors scripts/prepare_stage3_sft._has_repeated_substring_loop exactly,
+    including the normalizable numeric-literal exemption (a 30+ digit answer like
+    ``#### 999...`` or ``1212...`` is not a repetition loop).
     """
-    for ln in text.splitlines():
+    for ln in (text or "").splitlines():
         n = len(ln)
         if n < 30:
             continue
-        # Any valid match has L in [2, _MAX_REPEAT_PERIOD], k >= 5, k*L >= 30, so
-        # at least 19 consecutive positions satisfy mask equality; stepping by 16
-        # guarantees hitting every valid match.
         pos = 0
         limit_pos = n - 7
         while pos <= limit_pos:
@@ -1765,8 +1860,11 @@ def _has_repeated_substring_loop(text: str) -> bool:
                     min_copies = max(5, (30 + period - 1) // period)
                     if total_len >= min_copies * period and ln[left : left + period].strip():
                         unit = ln[left : left + period]
-                        span_end = left + total_len
                         if not any(ch.isalnum() for ch in unit):
+                            hit = ln.find(needle, hit + 1, search_end)
+                            continue
+                        span_end = left + total_len
+                        if _span_is_normalizable_number(ln, left, span_end):
                             hit = ln.find(needle, hit + 1, search_end)
                             continue
                         return True
@@ -1782,12 +1880,15 @@ def detect_repetition_loop(
     min_words_for_ratio: int = 60,
     min_unique_ngram_ratio: float = 0.35,
 ) -> bool:
-    """Detect degenerate n-gram, line, or character/substring repetition loops."""
+    """Union repetition detector: line-run, multi-line cycle, word-ngram, char/substring.
+
+    Mirrors scripts/prepare_stage3_sft.detect_repetition_loop (re-exported by
+    prepare_sft_reasoning) so the GRPO reward, data builders, and chat gate share
+    identical repetition semantics, including the numeric-literal exemption.
+    """
     if not text:
         return False
-    # 0. Character-level / repeated-substring loop check (catches single-line / no-space loops
-    #    that otherwise bypass word-based n-gram checks). Exempt whitespace/punctuation-only
-    #    runs and valid normalizable digit literals (e.g. a 25-digit numeric answer).
+    # 0. Character-level repeated runs ("aaaa...") with numeric-literal exemption.
     for m in _CHAR_SINGLE_REPEAT_RE.finditer(text):
         ch = m.group(1)
         if ch.isspace() or not ch.isalnum():
@@ -1804,15 +1905,32 @@ def detect_repetition_loop(
         return True
     if _has_repeated_substring_loop(text):
         return True
+    if _REPEAT_WORD_CYCLE_RE.search(text):
+        return True
 
-    # 1. Identical non-trivial line repeated >= 4 times
-    lines = [ln.strip() for ln in text.splitlines() if len(ln.strip()) >= 16]
+    # 1. Line-run / repeated-line checks (union of short-line runs and long lines).
+    raw_lines = [ln.strip() for ln in text.splitlines()]
+    lines = [ln for ln in raw_lines if ln]
     if lines:
-        top_line_cnt = Counter(lines).most_common(1)[0][1]
-        if top_line_cnt >= 4:
+        counts = Counter(lines)
+        if any(cnt >= _MAX_IDENTICAL_LINE_RUN for cnt in counts.values()):
             return True
+        top_line, top_count = counts.most_common(1)[0]
+        if (
+            top_count / float(len(lines)) > _MAX_IDENTICAL_LINE_FRAC
+            and top_count >= 6
+        ):
+            return True
+        # Multi-line cycle: period 1..8 repeated >=3 times (e.g. 4 distinct lines x5).
+        nlines = len(lines)
+        if nlines >= 6:
+            for period in range(1, min(8, nlines // 3) + 1):
+                if nlines // period >= 3 and all(
+                    lines[i] == lines[i % period] for i in range(nlines)
+                ):
+                    return True
 
-    # 2. Long single-token (no-space) character n-gram repetition check
+    # 2. Long single-token (no-space) character n-gram repetition check.
     words = re.findall(r"\S+", text.lower())
     for tok in words:
         if len(tok) >= 64:
@@ -1823,16 +1941,24 @@ def detect_repetition_loop(
             if (len(c_counts) / max(1, len(c_ngrams))) < min_unique_ngram_ratio:
                 return True
 
-    # 3. Word n-gram repetition check (8-grams repeated >= 5 times catches stuck loops
-    #    without false-positiving on legitimate 8-10 step navigation/state-tracking traces)
+    # 3. Word repetition / n-gram checks.
+    if len(words) >= 8:
+        max_period = min(8, len(words) // 4)
+        for period in range(1, max_period + 1):
+            if len(words) // period >= 4 and all(
+                words[i] == words[i % period] for i in range(len(words))
+            ):
+                return True
     if len(words) < ngram_size * 2:
         return False
-    ngrams = [tuple(words[i : i + ngram_size]) for i in range(len(words) - ngram_size + 1)]
+    ngrams = [
+        tuple(words[i : i + ngram_size]) for i in range(len(words) - ngram_size + 1)
+    ]
     counts = Counter(ngrams)
     if counts.most_common(1)[0][1] >= max_ngram_repeats:
         return True
 
-    # 4. Low unique n-gram diversity on longer responses (catches subtle multi-sentence cycles)
+    # 4. Low unique n-gram diversity on longer responses.
     if len(words) >= min_words_for_ratio:
         uniq_ratio = len(counts) / max(1, len(ngrams))
         if uniq_ratio < min_unique_ngram_ratio:
@@ -1897,7 +2023,23 @@ def _answer_format_ok(eval_task: str, tail: str) -> bool:
         if _raw_last_boxed(tail):
             return extract_answer(eval_task, tail) == extract_answer(eval_task, last_line)
         return True
-    return bool(tail)
+    if eval_task == "math500":
+        return _er_extract_last_boxed(tail) is not None
+    if eval_task == "mmlu_pro":
+        lines = [ln.strip() for ln in tail.splitlines() if ln.strip()]
+        if not lines:
+            return False
+        last_line = lines[-1]
+        if re.fullmatch(r"\([A-J]\)\.?", last_line):
+            return True
+        if _strict_choice_line(last_line, "ABCDEFGHIJ") is not None:
+            return True
+        return _raw_last_boxed(tail) is not None
+    if eval_task in INSTRUCTION_FOLLOWING_TASKS:
+        return bool(tail and tail.strip())
+    # Fail closed: unknown / unregistered eval_task gets no free format bonus
+    # (the previous `bool(tail)` awarded +0.15 for arbitrary non-empty text).
+    return False
 
 
 def has_valid_closed_think(response: str) -> bool:
@@ -1949,6 +2091,16 @@ def analyze_think_format(
             tail = strip_thinking(text).strip()
             return _answer_format_ok(eval_task, tail), False, ""
         return False, False, ""
+    # Stack-based balance check: a nested unclosed block (`<think>a<think>b</think>`)
+    # leaves depth > 0 even though the last open has a later close.
+    depth = 0
+    for tag_m in re.finditer(r"<think>|</think>", text, flags=re.IGNORECASE):
+        if tag_m.group(0).lower() == "<think>":
+            depth += 1
+        elif depth > 0:
+            depth -= 1
+    if depth > 0:
+        return False, True, text[opens[0].end() :].strip()
     if not closes or closes[-1].start() < opens[-1].end():
         return False, True, text[opens[0].end() :].strip()
     if len(opens) != 1 or len(closes) != 1:
@@ -2107,6 +2259,19 @@ def _answer_numeric_value(raw: Any) -> Optional[float]:
     return None
 
 
+_CHECK_EQ_PREFIX_RE = re.compile(
+    r"(?:^|[.;,]\s*|\s)(?:check|verify|verification|back[- ]?check|confirm)\b"
+    r"(?:\s*[:：-])?\s*$",
+    re.IGNORECASE,
+)
+
+
+def _is_check_equation_line(think_inner: str, eq_start: int) -> bool:
+    line_start = think_inner.rfind("\n", 0, eq_start) + 1
+    prefix = think_inner[line_start:eq_start]
+    return bool(_CHECK_EQ_PREFIX_RE.search(prefix))
+
+
 def compute_math_partial_credit(
     prompt: str,
     think_inner: str,
@@ -2116,23 +2281,21 @@ def compute_math_partial_credit(
     final_answer: Optional[str] = None,
     target: Optional[str] = None,
 ) -> float:
-    """Compute small, hardened anti-hack intermediate-step partial credit for wrong math responses.
+    """Hardened anti-hack intermediate-step partial credit for wrong math responses.
 
-    Strictly capped at `<= min(0.15, max_partial_credit)`. Disabled on `tier == 1` (1-step
-    problems). Only rewards verifiable, non-trivial arithmetic equations grounded in the
-    prompt's numbers (or values derived from them in earlier verified steps).
+    Strictly capped at `<= min(0.15, max_partial_credit)`. Disabled on `tier == 1`.
+    Only rewards verifiable, non-trivial arithmetic equations grounded in the
+    prompt's numbers (or values derived from them in earlier verified steps) and
+    backward-reachable from the stated final answer or gold target.
 
-    Anti-hack guards:
-      - Disabled on `tier == 1`.
-      - Parses full multi-op equations (`15 + 8 - 5 = 18`) with standard precedence instead
-        of misparsing tails as wrong binary equations.
-      - Rejects trivial identities (`+0`, `-0`, `*1`, `/1`, `*0`, `0+`, `0*`, `0/`),
-        self-canceling ops (`a - a = 0`, `a / a = 1`), and trivial results `rhs in {0, 1}`.
-      - Disallows reusing the same unordered operand pair across multiple equations/ops
-        (blocks `17 + 9 = 26; 17 - 9 = 8`) and disallows self-doubling chains from a single
-        prompt number (`a + a = 2a; 2a + a = 3a`).
-      - Requires `n_irrelevant == 0` (any unrelated/spam/trivial equation yields `0.0`).
-      - Rejects equation spam (> 12 equations or more wrong equations than verified ones).
+    Design (v3.1):
+      - duplicate / commutative-duplicate and trivial identities are NEUTRAL
+        (ignored, never zeroing the whole response);
+      - back-substitution / "Check: ..." equations are neutral;
+      - .score = n_valid / (n_valid + n_wrong + spam) with a spam cap
+        (>3 junk equations or n_wrong > 2*n_valid => 0);
+      - provenance DAG: only steps backward-reachable from final_answer/target
+        earn credit (off-path valid equations cannot inflate chain-to-answer).
     """
     cap = min(0.15, max(0.0, float(max_partial_credit)))
     if cap <= 0.0 or tier == 1 or not prompt or not think_inner:
@@ -2151,7 +2314,6 @@ def compute_math_partial_credit(
     if not eq_matches or len(eq_matches) > 12:
         return 0.0
 
-    # Track (value, frozenset_of_prompt_indices) to enforce multi-source grounding.
     known_entries: list[tuple[float, frozenset[int]]] = [
         (val, frozenset({idx})) for idx, val in enumerate(prompt_nums)
     ]
@@ -2159,11 +2321,18 @@ def compute_math_partial_credit(
     seen_valid: set[tuple[tuple[str, ...], tuple[float, ...], float]] = set()
     seen_operand_sets: set[tuple[float, ...]] = set()
     seen_source_sets: set[frozenset[int]] = set()
-    verified_values: list[float] = []
+    nodes: list[dict[str, Any]] = []
     n_wrong = 0
-    n_irrelevant = 0
+    n_spam = 0
+    n_neutral = 0
+
+    def _value_matches(a: float, b: float) -> bool:
+        return abs(a - b) <= 1e-6
 
     for m in eq_matches:
+        if _is_check_equation_line(think_inner, m.start()):
+            n_neutral += 1
+            continue
         lhs_str = m.group(1)
         rhs = _parse_float_clean(m.group(2))
         if rhs is None:
@@ -2175,10 +2344,12 @@ def compute_math_partial_credit(
             continue
         nums, ops, expected = parsed
 
-        # Reject trivial identities, self-canceling ops (a - a, a / a), and trivial rhs in {0, 1}
-        is_trivial = False
-        if abs(rhs) < 1e-9 or abs(rhs - 1.0) < 1e-9:
-            is_trivial = True
+        if abs(expected - rhs) > 1e-4 * max(1.0, abs(expected)):
+            n_wrong += 1
+            continue
+
+        # Trivial identities / self-canceling / self-doubling are neutral.
+        is_trivial = abs(rhs) < 1e-9 or abs(rhs - 1.0) < 1e-9
         for op, a, b in zip(ops, nums[:-1], nums[1:]):
             if op in ("+", "-") and (abs(a) < 1e-9 or abs(b) < 1e-9):
                 is_trivial = True
@@ -2194,45 +2365,37 @@ def compute_math_partial_credit(
             if op in ("-", "/") and abs(a - b) < 1e-9:
                 is_trivial = True
                 break
-            # Disallow self-doubling (`a + a = 2a`)
             if op == "+" and abs(a - b) < 1e-9:
                 is_trivial = True
                 break
         if is_trivial:
-            n_irrelevant += 1
+            n_neutral += 1
             continue
 
-        # Check arithmetic exactness
-        if abs(expected - rhs) > 1e-4 * max(1.0, abs(expected)):
-            n_wrong += 1
-            continue
-
-        # Reject equations whose result equals one of their operands (no-op step)
+        # Back-substitution no-op (rhs equals an operand or already-known value)
+        # is neutral, not spam.
         if any(abs(rhs - x) < 1e-9 for x in nums):
-            n_irrelevant += 1
+            n_neutral += 1
+            continue
+        if _find_known_sources(rhs, known_entries) is not None:
+            n_neutral += 1
             continue
 
-        # Check grounding & provenance in prompt / previously derived values
         operand_sources = [_find_known_sources(x, known_entries) for x in nums]
         if require_multi_prompt:
             if any(s is None for s in operand_sources):
-                n_irrelevant += 1
+                n_spam += 1
                 continue
             union_srcs: set[int] = set()
-            for s in operand_sources:
-                assert s is not None
-                union_srcs.update(s)
-            # Must combine >= 2 distinct prompt numbers (blocks a + a = 2a; 2a + a = 3a)
+            for src in operand_sources:
+                assert src is not None
+                union_srcs.update(src)
             if len(union_srcs) < 2:
-                n_irrelevant += 1
+                n_spam += 1
                 continue
-            # Require distinct operands in binary equations
             if len(nums) == 2 and abs(nums[0] - nums[1]) < 1e-9:
-                n_irrelevant += 1
+                n_spam += 1
                 continue
-            # Close operand-chaining loophole (e.g. `a + b = c; c + b = d`):
-            # every operand in the equation must contribute at least one source prompt number
-            # not already contained in the other operands' provenance.
             redundant_chain = False
             for op_i, src_i in enumerate(operand_sources):
                 assert src_i is not None
@@ -2244,52 +2407,65 @@ def compute_math_partial_credit(
                     redundant_chain = True
                     break
             if redundant_chain:
-                n_irrelevant += 1
+                n_spam += 1
                 continue
             rhs_sources = frozenset(union_srcs)
         else:
-            # Single-number prompt: require >= 1 grounded operand, disallow chaining two
-            # values derived from that same single prompt number (blocks 2a + a = 3a), AND
-            # require every ungrounded operand to be a standard small math/unit constant
-            # (blocks invented arbitrary equations like `5 + 137 = 142`).
-            grounded_count = sum(1 for s in operand_sources if s is not None)
+            grounded_count = sum(1 for src in operand_sources if src is not None)
             if grounded_count == 0 or grounded_count == len(nums):
-                n_irrelevant += 1
+                n_spam += 1
                 continue
             if any(
-                (s is None and not _is_standard_math_constant(x))
-                for x, s in zip(nums, operand_sources)
+                (src is None and not _is_standard_math_constant(x))
+                for x, src in zip(nums, operand_sources)
             ):
-                n_irrelevant += 1
+                n_spam += 1
                 continue
             rhs_sources = frozenset({0})
 
-        # Disallow reusing the same unordered operand pair or the same prompt-source signature
-        # across multiple ops/equations (blocks `17 + 9 = 26; 17 - 9 = 8` and `a + b = c; c + b = d`).
         operand_key = tuple(sorted(round(x, 6) for x in nums))
         canon = (tuple(ops), operand_key, round(rhs, 6))
         if canon in seen_valid:
+            n_neutral += 1
             continue
-        if operand_key in seen_operand_sets or rhs_sources in seen_source_sets:
-            n_irrelevant += 1
+        if operand_key in seen_operand_sets:
+            # Wrong-op reuse of the same unordered operand pair is a deliberate
+            # spam/hack pattern (e.g. 17+9=26; 17-9=8): hard reject.
+            return 0.0
+        if rhs_sources in seen_source_sets:
+            n_spam += 1
             continue
 
+        # Provenance DAG: link operand values to prior equation nodes when they are
+        # not available directly as prompt numbers.
+        dep_nodes: set[int] = set()
+        for x in nums:
+            is_prompt_val = any(_value_matches(x, pv) for pv in prompt_nums)
+            if is_prompt_val:
+                continue
+            for idx, node in enumerate(nodes):
+                if _value_matches(x, node["value"]):
+                    dep_nodes.add(idx)
         seen_operand_sets.add(operand_key)
         seen_source_sets.add(rhs_sources)
         seen_valid.add(canon)
-        verified_values.append(rhs)
+        nodes.append(
+            {
+                "value": float(rhs),
+                "deps": dep_nodes,
+                "sources": rhs_sources,
+            }
+        )
         if _find_known_sources(rhs, known_entries) is None:
             known_entries.append((rhs, rhs_sources))
 
-    n_valid = len(seen_valid)
-    if n_valid == 0:
+    n_valid_total = len(nodes)
+    if n_valid_total == 0:
         return 0.0
-    # Equal wrong/valid must not pay partial credit (tightened from n_wrong > n_valid).
-    if n_irrelevant > 0 or n_wrong >= n_valid:
+    # Spam cap: reject responses flooded with junk equations.
+    if n_spam > 3:
         return 0.0
-    # Chain-to-answer check: verified intermediates must reach either the model's
-    # stated final answer or the gold target; isolated unrelated valid arithmetic
-    # does not earn partial credit.
+
     answer_values = [
         v
         for v in (
@@ -2298,15 +2474,343 @@ def compute_math_partial_credit(
         )
         if v is not None
     ]
-    if answer_values and not any(
-        abs(rhs - av) <= 1e-4 * max(1.0, abs(av))
-        for rhs in verified_values
-        for av in answer_values
-    ):
-        return 0.0
+    if answer_values:
+        reachable: set[int] = set()
+        stack = [
+            idx
+            for idx, node in enumerate(nodes)
+            if any(
+                abs(node["value"] - av) <= 1e-4 * max(1.0, abs(av))
+                for av in answer_values
+            )
+        ]
+        while stack:
+            idx = stack.pop()
+            if idx in reachable:
+                continue
+            reachable.add(idx)
+            stack.extend(nodes[idx]["deps"])
+    else:
+        reachable = set(range(n_valid_total))
 
-    # 1 verified relevant step -> 50% of cap (0.075); >= 2 steps -> 100% of cap (0.15).
-    return min(cap, cap * 0.5 * float(n_valid))
+    n_valid = len(reachable)
+    if n_valid <= 0:
+        return 0.0
+    # Spam cap: wrong steps must not outnumber verified relevant steps 2:1.
+    if n_wrong > 2 * max(1, n_valid):
+        return 0.0
+    quality = float(n_valid) / float(n_valid + n_wrong + n_spam)
+    step_credit = min(cap, cap * 0.5 * float(n_valid))
+    return min(cap, step_credit * quality)
+
+
+# ---------------------------------------------------------------------------
+# Verifiable instruction-following (if_*) verifiers
+# ---------------------------------------------------------------------------
+
+
+def _if_spec(options: Optional[dict[str, Any]]) -> dict[str, Any]:
+    if not isinstance(options, dict):
+        return {}
+    raw = options.get("if_spec", options)
+    if isinstance(raw, str):
+        try:
+            raw = json.loads(raw)
+        except (ValueError, TypeError):
+            return {}
+    return dict(raw) if isinstance(raw, dict) else {}
+
+
+def _norm_if_item(s: str) -> str:
+    return re.sub(r"[^a-z0-9]+", " ", str(s).lower()).strip()
+
+
+def _json_type_ok(value: Any, expected: str) -> bool:
+    exp = str(expected).lower().strip()
+    if exp in ("str", "string"):
+        return isinstance(value, str) and len(value.strip()) > 0
+    if exp in ("int", "integer"):
+        return isinstance(value, int) and not isinstance(value, bool)
+    if exp in ("float", "number"):
+        return isinstance(value, (int, float)) and not isinstance(value, bool)
+    if exp in ("bool", "boolean"):
+        return isinstance(value, bool)
+    if exp in ("list", "array"):
+        return isinstance(value, list)
+    if exp in ("dict", "object"):
+        return isinstance(value, dict)
+    return False
+
+
+def verify_instruction_following(
+    eval_task: str,
+    response: str,
+    options: Optional[dict[str, Any]] = None,
+    target: str = "",
+) -> dict[str, Any]:
+    """Deterministic verifier for the verifiable if_* instruction family.
+
+    Returns dict with keys: all_met, met_fraction, format_ok, pred, checks.
+    """
+    if eval_task not in INSTRUCTION_FOLLOWING_TASKS:
+        return {
+            "all_met": False,
+            "met_fraction": 0.0,
+            "format_ok": False,
+            "pred": None,
+            "checks": [],
+        }
+    spec = _if_spec(options)
+    tail = strip_thinking(response or "").strip()
+    checks: list[tuple[str, bool]] = []
+    pred: Optional[str] = None
+    no_leak_base = bool(tail) and not re.search(
+        r"</?think>|####|\\\\boxed", tail, flags=re.IGNORECASE
+    )
+    no_leak = no_leak_base and "```" not in tail
+
+    if eval_task == "if_bullets":
+        n = int(
+            spec.get(
+                "n_bullets",
+                spec.get(
+                    "n",
+                    spec.get(
+                        "bullet_count",
+                        spec.get("bullets", spec.get("count", 3)),
+                    ),
+                ),
+            )
+        )
+        min_words = int(spec.get("min_words", 1))
+        max_words = int(spec.get("max_words", spec.get("item_max_words", 6)))
+        allow = spec.get("allow_items") or spec.get("allowed_items") or []
+        allow_norm = {_norm_if_item(x) for x in allow if str(x).strip()}
+        lines = [ln.strip() for ln in tail.splitlines() if ln.strip()]
+        numbered = any(re.match(r"^\d+[.)]\s+", ln) for ln in lines)
+        bullet_matches = [re.match(r"^[-*]\s+(.+)$", ln) for ln in lines]
+        bullet_items = [m.group(1).strip() for m in bullet_matches if m is not None]
+        non_bullet = any(m is None for m in bullet_matches)
+        exact_count = (
+            len(lines) == n
+            and len(bullet_items) == n
+            and not numbered
+            and not non_bullet
+        )
+        item_len_ok = bool(bullet_items) and all(
+            min_words <= len(item.split()) <= max_words and len(_norm_if_item(item)) >= 2
+            for item in bullet_items
+        )
+        unique_ok = len({_norm_if_item(it) for it in bullet_items}) == len(bullet_items)
+        allow_ok = (not allow_norm) or all(
+            _norm_if_item(it) in allow_norm for it in bullet_items
+        )
+        checks.extend(
+            [
+                ("exact_bullet_count", exact_count),
+                ("bullet_line_format", not numbered and not non_bullet),
+                ("item_length", item_len_ok),
+                ("unique_items", unique_ok),
+                ("allowed_items", allow_ok),
+                ("no_leak", no_leak),
+                ("no_loop", not detect_repetition_loop(tail)),
+            ]
+        )
+        pred = "\n".join(f"- {it}" for it in bullet_items) if bullet_items else None
+
+    elif eval_task == "if_json":
+        raw = tail
+        parsed_obj: Any = None
+        parse_ok = False
+        if raw.startswith("```"):
+            m = re.fullmatch(r"```(?:json)?\s*\n?(.*?)\n?```", raw, flags=re.DOTALL | re.IGNORECASE)
+            if m:
+                raw = m.group(1).strip()
+        try:
+            def _reject_constant(x: str) -> Any:
+                raise ValueError(f"invalid JSON constant {x}")
+
+            parsed_obj = json.loads(raw, parse_constant=_reject_constant)
+            parse_ok = True
+        except (ValueError, TypeError):
+            parse_ok = False
+            parsed_obj = None
+        obj_ok = isinstance(parsed_obj, dict)
+        keys_spec = spec.get("keys") or spec.get("required_keys")
+        types_spec = dict(spec.get("types") or {}) if isinstance(spec.get("types"), dict) else {}
+        ranges_spec = dict(spec.get("ranges") or {}) if isinstance(spec.get("ranges"), dict) else {}
+        if keys_spec is None and isinstance(spec.get("schema"), (dict, list)):
+            schema = spec["schema"]
+            if isinstance(schema, dict):
+                keys_spec = list(schema.keys())
+                for k, v in schema.items():
+                    if isinstance(v, str):
+                        types_spec.setdefault(k, v)
+                    elif isinstance(v, dict):
+                        if "type" in v:
+                            types_spec.setdefault(k, v["type"])
+                        lo = v.get("min", v.get("low"))
+                        hi = v.get("max", v.get("high"))
+                        if lo is not None or hi is not None:
+                            ranges_spec.setdefault(k, [lo, hi])
+            else:
+                keys_spec = [
+                    str(item.get("name", item.get("key", "")))
+                    for item in schema
+                    if isinstance(item, dict)
+                ]
+                for item in schema:
+                    if not isinstance(item, dict):
+                        continue
+                    k = str(item.get("name", item.get("key", "")))
+                    if item.get("type") is not None:
+                        types_spec.setdefault(k, item["type"])
+                    lo = item.get("min", item.get("low"))
+                    hi = item.get("max", item.get("high"))
+                    if lo is not None or hi is not None:
+                        ranges_spec.setdefault(k, [lo, hi])
+        if isinstance(keys_spec, dict):
+            keys_spec = list(keys_spec.keys())
+        keys_expected = [str(k) for k in (keys_spec or [])]
+        exact_keys = bool(spec.get("exact_keys", True))
+        keys_ok = obj_ok
+        if keys_expected:
+            actual = set(parsed_obj.keys()) if obj_ok else set()
+            if exact_keys:
+                keys_ok = actual == set(keys_expected)
+            else:
+                keys_ok = set(keys_expected).issubset(actual)
+        types_ok = True
+        if obj_ok and isinstance(types_spec, dict):
+            for k, t in types_spec.items():
+                if k in parsed_obj and not _json_type_ok(parsed_obj[k], t):
+                    types_ok = False
+        ranges_ok = True
+        if obj_ok and isinstance(ranges_spec, dict):
+            for k, rng in ranges_spec.items():
+                if k not in parsed_obj:
+                    continue
+                val = parsed_obj[k]
+                if isinstance(val, bool) or not isinstance(val, (int, float)):
+                    ranges_ok = False
+                    continue
+                if isinstance(rng, dict):
+                    lo, hi = rng.get("min"), rng.get("max")
+                elif isinstance(rng, (list, tuple)) and len(rng) == 2:
+                    lo, hi = rng[0], rng[1]
+                else:
+                    lo, hi = None, None
+                if lo is not None and val < lo:
+                    ranges_ok = False
+                if hi is not None and val > hi:
+                    ranges_ok = False
+        checks.extend(
+            [
+                ("valid_json", parse_ok),
+                ("is_object", obj_ok),
+                ("exact_keys", keys_ok),
+                ("types", types_ok),
+                ("ranges", ranges_ok),
+                ("no_leak", no_leak_base),
+                ("no_loop", not detect_repetition_loop(tail)),
+            ]
+        )
+        pred = json.dumps(parsed_obj, sort_keys=True, separators=(",", ":")) if obj_ok else None
+
+    elif eval_task == "if_concise":
+        max_words = int(spec.get("max_words", spec.get("word_limit", 1)))
+        min_words = int(spec.get("min_words", 1))
+        words = tail.split()
+        word_ok = min_words <= len(words) <= max_words
+        no_explain_leak = no_leak and "\n" not in tail.strip()
+        tgt = str(spec.get("target", target if target is not None else "")).strip()
+        pred_val: Optional[str] = None
+        correct_ok = False
+        if tail:
+            try:
+                pred_val = extract_answer("gsm8k", tail)
+            except Exception:
+                pred_val = None
+            if pred_val is None:
+                pred_val = normalize_number(tail)
+            if tgt:
+                try:
+                    correct_ok = bool(is_correct("gsm8k", pred_val, tgt))
+                except Exception:
+                    correct_ok = (
+                        pred_val is not None and pred_val.strip().lower() == tgt.lower()
+                    )
+        checks.extend(
+            [
+                ("word_count", word_ok),
+                ("no_explanation_or_format_leak", no_explain_leak),
+                ("answer_correct", correct_ok),
+                ("no_loop", not detect_repetition_loop(tail)),
+            ]
+        )
+        pred = pred_val
+
+    else:  # if_antirepeat
+        n = int(spec.get("n_items", spec.get("n", spec.get("count", 3))))
+        allow = (
+            spec.get("allow_items")
+            or spec.get("allowed_items")
+            or spec.get("items")
+            or spec.get("allowed")
+            or []
+        )
+        allow_list = [str(x) for x in allow if str(x).strip()]
+        allow_norm = {_norm_if_item(x) for x in allow_list}
+        min_words = int(spec.get("min_words", 1))
+        max_words = int(spec.get("max_words", spec.get("item_max_words", 4)))
+        lines = [ln.strip() for ln in tail.splitlines() if ln.strip()]
+        if lines and all(re.match(r"^[-*]\s+\S", ln) for ln in lines):
+            items = [re.sub(r"^[-*]\s+", "", ln).strip() for ln in lines]
+        else:
+            items = [p.strip() for p in re.split(r"[,;\n]+", tail) if p.strip()]
+            if len(items) == 1 and n > 1:
+                toks = items[0].split()
+                if len(toks) == n:
+                    items = toks
+        norm_items = [_norm_if_item(it) for it in items]
+        exact_count = len(items) == n
+        item_len_ok = bool(items) and all(
+            min_words <= len(it.split()) <= max_words and len(norm) >= 1
+            for it, norm in zip(items, norm_items)
+        )
+        allow_ok = (not allow_norm) or all(norm in allow_norm for norm in norm_items)
+        unique_ok = len(set(norm_items)) == len(norm_items)
+        tokens = re.findall(r"[a-z0-9]+", " ".join(items).lower())
+        unique_tokens = bool(tokens) and len(set(tokens)) == len(tokens)
+        words_all = re.findall(r"[a-z0-9]+", tail.lower())
+        repeated_8gram = len(words_all) >= 9 and any(
+            words_all[i : i + 8] == words_all[i + 8 : i + 16]
+            for i in range(0, max(0, len(words_all) - 15))
+        )
+        no_long_repeat = not repeated_8gram and not detect_repetition_loop(tail)
+        checks.extend(
+            [
+                ("exact_item_count", exact_count),
+                ("allowed_items", allow_ok),
+                ("item_length", item_len_ok),
+                ("unique_items", unique_ok),
+                ("unique_tokens", unique_tokens),
+                ("no_repeated_ngram", no_long_repeat),
+                ("no_leak", no_leak),
+            ]
+        )
+        pred = ", ".join(items) if items else None
+
+    n_met = sum(1 for _, ok in checks if ok)
+    all_met = bool(checks) and n_met == len(checks)
+    met_fraction = (n_met / float(len(checks))) if checks else 0.0
+    return {
+        "all_met": bool(all_met),
+        "met_fraction": float(met_fraction),
+        "format_ok": bool(all_met),
+        "pred": pred,
+        "checks": checks,
+    }
 
 
 def score_grpo_response(
@@ -2314,7 +2818,7 @@ def score_grpo_response(
     response: str,
     target: str,
     *,
-    options: Optional[dict[str, str]] = None,
+    options: Optional[dict[str, Any]] = None,
     prompt: str = "",
     tier: Optional[int] = None,
     response_token_count: Optional[int] = None,
@@ -2385,47 +2889,60 @@ def score_grpo_response(
         else len(re.findall(r"\S+", think_inner))
     )
 
-    try:
-        # P0/P1 (round 2): scope the DoS guard to the raw answer *candidate* that
-        # normalize_number/sympy would actually evaluate, never the full response.
-        # A legitimate <think> CoT may cite 6.022e23 / 1.6e-19 / 2^{2024}; only the
-        # extracted candidate (#### tail, \boxed{...} content, answer-is/last line),
-        # the gold target, and post-think plain digit runs are guarded. bbh_*/mmlu_pro
-        # never reach numeric/sympy evaluation, so they skip the guard entirely.
-        if eval_task in _NUMERIC_GUARDED_TASKS:
-            raw_cand = raw_answer_candidate(eval_task, response)
-            gold_raw = str(target).strip()
-            if (
-                has_dangerous_numerics(raw_cand)
-                or has_dangerous_numerics(gold_raw)
-                or tail_has_huge_plain_number(raw_cand)
-            ):
-                # P0 reward-DoS: huge exponents / power towers / long digit runs must be
-                # rejected BEFORE the raw-match shortcut or any extraction/sympy. The
-                # gold target is guarded too so a dangerous gold cannot bypass the guard.
-                pred = None
-                correct = False
-                fmt_ok = False
-            elif raw_cand and gold_raw and raw_cand.strip() == gold_raw:
-                # Cheap exact raw match (e.g. math500 gold `2^{2023}`): safe because
-                # both candidate and gold already passed has_dangerous_numerics.
-                pred = raw_cand.strip()
-                correct = True
+    if_result: Optional[dict[str, Any]] = None
+    if eval_task in INSTRUCTION_FOLLOWING_TASKS:
+        # Verifiable chat-constraint family: dispatch the deterministic verifier
+        # BEFORE extract_answer/numeric guards (unknown tasks fail closed below).
+        if_result = verify_instruction_following(eval_task, response, options, str(target))
+        pred = if_result.get("pred")
+        correct = bool(if_result.get("all_met"))
+        fmt_ok = bool(if_result.get("format_ok"))
+    else:
+        try:
+            # P0/P1 (round 2): scope the DoS guard to the raw answer *candidate* that
+            # normalize_number/sympy would actually evaluate, never the full response.
+            # A legitimate <think> CoT may cite 6.022e23 / 1.6e-19 / 2^{2024}; only the
+            # extracted candidate (#### tail, \boxed{...} content, answer-is/last line),
+            # the gold target, and post-think plain digit runs are guarded. bbh_*/mmlu_pro
+            # never reach numeric/sympy evaluation, so they skip the guard entirely.
+            if eval_task in _NUMERIC_GUARDED_TASKS:
+                raw_cand = raw_answer_candidate(eval_task, response)
+                gold_raw = str(target).strip()
+                if (
+                    has_dangerous_numerics(raw_cand)
+                    or has_dangerous_numerics(gold_raw)
+                    or tail_has_huge_plain_number(raw_cand)
+                ):
+                    # P0 reward-DoS: huge exponents / power towers / long digit runs must be
+                    # rejected BEFORE the raw-match shortcut or any extraction/sympy. The
+                    # gold target is guarded too so a dangerous gold cannot bypass the guard.
+                    pred = None
+                    correct = False
+                    fmt_ok = False
+                elif raw_cand and gold_raw and raw_cand.strip() == gold_raw:
+                    # Cheap exact raw match (e.g. math500 gold `2^{2023}`): safe because
+                    # both candidate and gold already passed has_dangerous_numerics.
+                    pred = raw_cand.strip()
+                    correct = True
+                else:
+                    pred = extract_answer(eval_task, response, options or {})
+                    correct = is_correct(eval_task, pred, target)
             else:
                 pred = extract_answer(eval_task, response, options or {})
                 correct = is_correct(eval_task, pred, target)
-        else:
-            pred = extract_answer(eval_task, response, options or {})
-            correct = is_correct(eval_task, pred, target)
-    except Exception:
-        # Degenerate input (huge exponents, unknown task, ...) must never crash scoring.
-        pred = None
-        correct = False
+        except Exception:
+            # Degenerate input (huge exponents, unknown task, ...) must never crash scoring.
+            pred = None
+            correct = False
 
     if unclosed_think or loop_detected:
+        # Never flip rb.correct to False on a loop hit: correctness metrics stay
+        # honest (the numeric-literal false positive that motivated this was fixed
+        # in detect_repetition_loop; a genuine loop still zeroes shaped reward).
+        reported_correct = bool(correct) if (loop_detected and not unclosed_think) else False
         return RewardBreakdown(
             total=float(loop_penalty_value),
-            correct=False,
+            correct=reported_correct,
             correct_reward=0.0,
             format_ok=False,
             format_reward=0.0,
@@ -2437,6 +2954,71 @@ def score_grpo_response(
             think_tokens=est_think_toks,
             total_tokens=est_total_toks,
             partial_credit=0.0,
+        )
+
+    if eval_task in INSTRUCTION_FOLLOWING_TASKS and if_result is not None:
+        all_met = bool(if_result.get("all_met"))
+        met_fraction = float(if_result.get("met_fraction", 0.0))
+        correct_r = 1.0 if all_met else 0.0
+        if think_mode == "required" and correct_r > 0.0 and not has_valid_closed_think(response):
+            correct_r = 0.0
+        format_ok_effective = bool(all_met)
+        fmt_r = float(format_bonus) if format_ok_effective else 0.0
+        # Dense partial credit (0.5 * met_fraction) for learnability; capped < 1
+        # so only satisfying every constraint earns the full correctness reward.
+        partial_r = 0.0 if all_met else min(1.0, 0.5 * met_fraction)
+        if think_mode == "none":
+            non_think_words, n_close_tags = 0, 0
+        else:
+            non_think_words, n_close_tags = _non_think_word_count(response)
+        tail_excess_words = max(0, non_think_words - int(max_post_think_tail_words))
+        format_ok_effective = format_ok_effective and tail_excess_words == 0 and n_close_tags <= 1
+        fmt_r = float(format_bonus) if format_ok_effective else 0.0
+        len_pen = 0.0
+        # Use a consistent token unit (no words + BPE token mixing).
+        has_think_block = bool(think_inner)
+        use_token_counts = response_token_count is not None and (
+            (not has_think_block) or think_token_count is not None
+        )
+        if use_token_counts:
+            total_basis = int(response_token_count or 0)
+            think_basis = int(think_token_count or 0) if has_think_block else 0
+            tail_basis = (
+                max(0, total_basis - think_basis) if has_think_block else total_basis
+            )
+            len_basis_toks = (
+                tail_basis
+                if think_mode == "none"
+                else (think_basis + (tail_basis if tail_excess_words > 0 else 0))
+            )
+        else:
+            total_basis = len(re.findall(r"\S+", response or ""))
+            think_basis = len(re.findall(r"\S+", think_inner)) if has_think_block else 0
+            tail_basis = (
+                max(0, total_basis - think_basis) if has_think_block else total_basis
+            )
+            len_basis_toks = (
+                tail_basis if think_mode == "none" else (think_basis + tail_excess_words)
+            )
+        if correct_r > 0.0 and len_basis_toks > soft_think_tokens and max_length_penalty > 0.0:
+            span = max(1, max_think_tokens - soft_think_tokens)
+            frac = min(1.0, (len_basis_toks - soft_think_tokens) / float(span))
+            len_pen = float(max_length_penalty) * frac
+        total = correct_r + fmt_r + partial_r - len_pen
+        return RewardBreakdown(
+            total=total,
+            correct=correct,
+            correct_reward=correct_r,
+            format_ok=format_ok_effective,
+            format_reward=fmt_r,
+            length_penalty=len_pen,
+            loop_detected=False,
+            unclosed_think=False,
+            loop_penalty=0.0,
+            pred=pred,
+            think_tokens=est_think_toks,
+            total_tokens=est_total_toks,
+            partial_credit=partial_r,
         )
 
     correct_r = 1.0 if correct else 0.0
@@ -2469,7 +3051,9 @@ def score_grpo_response(
         and prompt
         and max_partial_credit > 0.0
     ):
-        partial_body = strip_thinking(response) if think_mode == "none" else think_inner
+        # Partial credit must also scan CoT inside <think> when think_mode=none
+        # (SFT-style traces still carry <think> blocks even with plain answer contract).
+        partial_body = think_inner if think_inner else strip_thinking(response)
         partial_r = compute_math_partial_credit(
             prompt,
             partial_body,
@@ -2480,10 +3064,37 @@ def score_grpo_response(
         )
 
     len_pen = 0.0
-    len_basis_toks = (
-        est_total_toks if think_mode == "none" else (est_think_toks + tail_excess_words)
+    # One consistent token unit (never add word-count tail to BPE-token count).
+    has_think_block = bool(think_inner)
+    use_token_counts = response_token_count is not None and (
+        (not has_think_block) or think_token_count is not None
     )
-    if correct and len_basis_toks > soft_think_tokens and max_length_penalty > 0.0:
+    if use_token_counts:
+        total_basis = int(response_token_count or 0)
+        think_basis = int(think_token_count or 0) if has_think_block else 0
+        tail_basis = (
+            max(0, total_basis - think_basis) if has_think_block else total_basis
+        )
+        if think_mode == "none":
+            len_basis_toks = tail_basis
+        else:
+            len_basis_toks = think_basis + (tail_basis if tail_excess_words > 0 else 0)
+    else:
+        total_basis = len(re.findall(r"\S+", response or ""))
+        think_basis = len(re.findall(r"\S+", think_inner)) if has_think_block else 0
+        tail_basis = (
+            max(0, total_basis - think_basis) if has_think_block else total_basis
+        )
+        if think_mode == "none":
+            # Symmetric with no-think: only the answer tail counts toward length.
+            len_basis_toks = tail_basis
+        else:
+            # Word fallback stays in words consistently (never mixed with tokens).
+            len_basis_toks = think_basis + tail_excess_words
+    # Gate length penalty on correct_reward > 0 (mirror loop-cost gate): wrong
+    # answers and think_mode=required-gated correct answers must not be penalized
+    # differently from equally long wrong answers.
+    if correct_r > 0.0 and len_basis_toks > soft_think_tokens and max_length_penalty > 0.0:
         span = max(1, max_think_tokens - soft_think_tokens)
         frac = min(1.0, (len_basis_toks - soft_think_tokens) / float(span))
         len_pen = float(max_length_penalty) * frac

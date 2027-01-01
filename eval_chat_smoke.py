@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import re
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Optional, Sequence
@@ -24,8 +25,10 @@ import torch.nn as nn
 import chat
 import eval_probes
 from config import ModelConfig
-from prepare_sft_reasoning import is_slop_chat_text
-from reasoning_tasks import detect_repetition_loop
+from prepare_sft_reasoning import (
+    detect_repetition_loop,
+    is_slop_chat_text,
+)
 from tokenizer_utils import load_qwen_tokenizer
 
 
@@ -121,6 +124,63 @@ CHAT_SMOKE_PROMPTS: tuple[SmokePrompt, ...] = (
         ("Sarah has 12 apples. She gives 4 to Tom and buys 7 more. How many apples does she have now?",),
     ),
 )
+
+
+def _norm_smoke_item(text: str) -> str:
+    return " ".join(str(text or "").lower().strip().split())
+
+
+def check_instruction_satisfaction(
+    item_id: str, user_text: str, reply: str
+) -> list[str]:
+    """Deterministic instruction verifiers for chat-smoke prompts.
+
+    Currently enforces exact bullet-count constraints (e.g. instr_bullets asks
+    for exactly 3 healthy breakfast ideas as bullet points), returning human
+    readable failure strings (empty list = satisfied).
+    """
+    failures: list[str] = []
+    text = str(user_text or "")
+    # Parse "exactly N ... bullet points" from the user instruction.
+    m = re.search(r"exactly\s+(\d+)\s+[^.!?]*?bullet", text, flags=re.IGNORECASE)
+    expected: Optional[int] = int(m.group(1)) if m else None
+    if expected is None and item_id == "instr_bullets":
+        expected = 3
+    if expected is None:
+        return failures
+    reply_s = str(reply or "").strip()
+    if not reply_s:
+        return ["empty reply for bullet instruction"]
+    if re.search(r"</?think>|####", reply_s, flags=re.IGNORECASE):
+        failures.append("think/#### leak in bullet reply")
+    lines = [ln.strip() for ln in reply_s.splitlines() if ln.strip()]
+    numbered = [ln for ln in lines if re.match(r"^\d+[.)]\s+", ln)]
+    if numbered:
+        failures.append("numbered lines used where bullet points were requested")
+    bullets: list[str] = []
+    non_bullets: list[str] = []
+    for ln in lines:
+        bm = re.match(r"^[-*]\s+(.+?)\s*$", ln)
+        if bm:
+            bullets.append(bm.group(1).strip())
+        else:
+            non_bullets.append(ln)
+    if non_bullets:
+        failures.append(f"non-bullet line(s): {len(non_bullets)}")
+    if len(bullets) != expected:
+        failures.append(f"expected exactly {expected} bullet points, got {len(bullets)}")
+    if len({_norm_smoke_item(b) for b in bullets}) != len(bullets):
+        failures.append("duplicate bullet items")
+    for b in bullets:
+        if len(b.split()) < 1 or len(b) < 2:
+            failures.append("empty/short bullet item")
+            break
+        if len(b.split()) > 12:
+            failures.append("bullet item too long/rambling")
+            break
+    if detect_repetition_loop(reply_s):
+        failures.append("repetition loop in bullet reply")
+    return failures
 
 
 def _format_markdown_report(summary: dict[str, Any]) -> str:
@@ -301,7 +361,12 @@ def run_chat_smoke_eval(
                 st = stats_holder[0] if stats_holder else chat.GenerationStats(
                     0, 0.0, 0.0, eff_loops or 1, "unknown"
                 )
-                history.append({"role": "assistant", "content": reply})
+                # Strip <think> blocks from assistant history so multi-turn prompts
+                # never condition on prior internal scratchpads.
+                history.append({
+                    "role": "assistant",
+                    "content": chat.strip_think_for_history(reply),
+                })
 
                 is_empty = len(reply) == 0
                 is_slop = is_slop_chat_text(reply)
@@ -315,6 +380,9 @@ def run_chat_smoke_eval(
                 if st.stop_reason == "length":
                     n_truncated += 1
 
+                instr_failures = check_instruction_satisfaction(
+                    sp.id, user_text, reply
+                )
                 turn_records.append(
                     {
                         "user": user_text,
@@ -325,6 +393,8 @@ def run_chat_smoke_eval(
                         "is_empty": is_empty,
                         "is_slop": is_slop,
                         "has_think": has_think,
+                        "instruction_ok": not instr_failures,
+                        "instruction_failures": instr_failures,
                     }
                 )
 
@@ -420,11 +490,12 @@ def evaluate_chat_gate(
 ) -> dict[str, Any]:
     """Hard-gate evaluation of a chat-smoke summary (used by --gate).
 
-    Fails (passed=False) when ANY turn shows:
+    Fails (passed=False) when ANY greedy OR --sampled-check turn shows:
       - an empty assistant response,
       - slop text or a degenerate repetition loop,
       - <think> / #### format leakage on a GENERAL chat prompt (non-math
         category); math_logic prompts may legitimately emit think/####,
+      - a failed deterministic instruction check (e.g. instr_bullets exact count),
       - a length-truncated turn (`stop_reason == "length"` / summary
         `n_truncated > 0`) when `fail_on_truncation` is True (default).
 
@@ -436,37 +507,106 @@ def evaluate_chat_gate(
     n_rep_loop = 0
     n_format_leak = 0
     n_truncated_turns = 0
+    n_instruction_fail = 0
+    n_sampled_turns = 0
+    n_sampled_truncated = 0
     failures: list[str] = []
-    for item in summary.get("results", []):
-        category = str(item.get("category", ""))
-        is_general = category in GATE_GENERAL_CATEGORIES
-        for t in item.get("turns", []):
-            n_turns += 1
-            reply = str(t.get("assistant", "") or "")
-            tag = f"{item.get('id')}[{category}]"
-            if str(t.get("stop_reason", "")) == "length":
-                n_truncated_turns += 1
-                if fail_on_truncation:
-                    failures.append(f"{tag}: truncated (stop_reason=length)")
-            if not reply.strip() or bool(t.get("is_empty")):
-                n_empty += 1
-                failures.append(f"{tag}: empty response")
+    sampled_failures: list[str] = []
+
+    def _check_pass(
+        results: list[dict[str, Any]], label: str, failure_sink: list[str],
+        count_sampled: bool = False,
+    ) -> tuple[int, int]:
+        nonlocal n_turns, n_empty, n_slop, n_rep_loop, n_format_leak
+        nonlocal n_truncated_turns, n_instruction_fail
+        p_turns = 0
+        p_truncated = 0
+        prefix = f"{label}:" if label else ""
+        for item in results:
+            if not isinstance(item, dict):
                 continue
-            if bool(t.get("is_slop")) or is_slop_chat_text(reply):
-                n_slop += 1
-                failures.append(f"{tag}: slop")
-            if detect_repetition_loop(reply):
-                n_rep_loop += 1
-                failures.append(f"{tag}: repetition loop")
-            if is_general and ("<think>" in reply.lower() or "####" in reply):
-                n_format_leak += 1
-                failures.append(f"{tag}: think/#### leakage on general chat prompt")
+            category = str(item.get("category", ""))
+            is_general = category in GATE_GENERAL_CATEGORIES
+            item_id = str(item.get("id", ""))
+            for t in item.get("turns", []):
+                p_turns += 1
+                reply = str(t.get("assistant", "") or "")
+                user_text = str(t.get("user", "") or "")
+                tag = f"{prefix}{item_id}[{category}]"
+                if str(t.get("stop_reason", "")) == "length":
+                    p_truncated += 1
+                    if fail_on_truncation:
+                        failure_sink.append(f"{tag}: truncated (stop_reason=length)")
+                if not reply.strip() or bool(t.get("is_empty")):
+                    n_empty += 1
+                    failure_sink.append(f"{tag}: empty response")
+                    continue
+                if bool(t.get("is_slop")) or is_slop_chat_text(reply):
+                    n_slop += 1
+                    failure_sink.append(f"{tag}: slop")
+                if detect_repetition_loop(reply):
+                    n_rep_loop += 1
+                    failure_sink.append(f"{tag}: repetition loop")
+                if is_general and ("<think>" in reply.lower() or "####" in reply):
+                    n_format_leak += 1
+                    failure_sink.append(f"{tag}: think/#### leakage on general chat prompt")
+                instr_failures = check_instruction_satisfaction(item_id, user_text, reply)
+                if isinstance(t.get("instruction_failures"), list):
+                    # Trust recorded failures too (dedupe message text).
+                    for f in t["instruction_failures"]:
+                        if f not in instr_failures:
+                            instr_failures.append(str(f))
+                if t.get("instruction_ok") is False and not instr_failures:
+                    instr_failures = ["recorded instruction_ok=false"]
+                if instr_failures:
+                    n_instruction_fail += 1
+                    failure_sink.append(
+                        f"{tag}: instruction not satisfied ({'; '.join(instr_failures)})"
+                    )
+        if count_sampled:
+            nonlocal n_sampled_turns, n_sampled_truncated
+            n_sampled_turns += p_turns
+            n_sampled_truncated += p_truncated
+        return p_turns, p_truncated
+
+    greedy_results = summary.get("results", []) or []
+    g_turns, g_trunc = _check_pass(greedy_results, "", failures)
+    n_turns += g_turns
+    n_truncated_turns += g_trunc
+
+    sampled_obj = summary.get("sampled")
+    sampled_results: list[Any] = []
+    if isinstance(sampled_obj, dict):
+        sampled_results = list(sampled_obj.get("results") or [])
+    elif isinstance(sampled_obj, list):
+        sampled_results = list(sampled_obj)
+    if not sampled_results and isinstance(summary.get("sampled_results"), list):
+        sampled_results = list(summary["sampled_results"])
+    sampled_present = bool(sampled_results)
+    if sampled_present:
+        s_turns, s_trunc = _check_pass(
+            sampled_results,
+            "sampled",
+            sampled_failures,
+            count_sampled=True,
+        )
+        n_turns += s_turns
+        n_truncated_turns += s_trunc
+        # Gate must include sampled failures in the final failures list.
+        failures.extend(sampled_failures)
+    elif bool(summary.get("sampled_check", False)):
+        failures.append("sampled_check enabled but sampled results are missing")
+        sampled_failures.append("sampled_check enabled but sampled results are missing")
+
     reported_truncated = int(summary.get("n_truncated", 0) or 0)
+    if sampled_present:
+        reported_truncated = max(
+            reported_truncated,
+            int(sampled_obj.get("n_truncated", 0) or 0) if isinstance(sampled_obj, dict) else 0,
+            int(summary.get("sampled_n_truncated", 0) or 0),
+        )
     n_truncated = max(n_truncated_turns, reported_truncated)
-    if (
-        fail_on_truncation
-        and reported_truncated > n_truncated_turns
-    ):
+    if fail_on_truncation and reported_truncated > n_truncated_turns:
         failures.append(
             f"summary reports {reported_truncated} truncated turn(s) without per-turn stop_reason"
         )
@@ -476,6 +616,7 @@ def evaluate_chat_gate(
         and n_slop == 0
         and n_rep_loop == 0
         and n_format_leak == 0
+        and n_instruction_fail == 0
         and (not fail_on_truncation or n_truncated == 0)
     )
     return {
@@ -485,7 +626,11 @@ def evaluate_chat_gate(
         "n_slop": n_slop,
         "n_rep_loop": n_rep_loop,
         "n_format_leak": n_format_leak,
+        "n_instruction_fail": n_instruction_fail,
         "n_truncated": int(n_truncated),
+        "n_sampled_turns": int(n_sampled_turns),
+        "n_sampled_truncated": int(n_sampled_truncated),
+        "sampled_present": bool(sampled_present),
         "fail_on_truncation": bool(fail_on_truncation),
         "failures": failures,
     }
