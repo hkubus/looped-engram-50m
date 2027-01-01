@@ -66,6 +66,7 @@ if HAS_TRITON:
         T,
         stride_qkv_b,
         stride_qkv_t,
+        stride_qkv_n,
         eps,
         H_Q: tl.constexpr,
         H_KV: tl.constexpr,
@@ -94,7 +95,7 @@ if HAS_TRITON:
         if QKV_CONTIGUOUS:
             qkv_ptrs = (
                 QKV_ptr
-                + n_offs[:, None].to(tl.int64) * (H_TOT * D)
+                + n_offs[:, None].to(tl.int64) * stride_qkv_n
                 + h_i64 * D
                 + d_offs[None, :]
             )
@@ -210,6 +211,7 @@ if HAS_TRITON:
         NUM_N_BLOCKS,
         stride_qkv_b,
         stride_qkv_t,
+        stride_qkv_n,
         stride_dq_b,
         stride_dq_t,
         stride_dq_h,
@@ -269,7 +271,7 @@ if HAS_TRITON:
                     if QKV_CONTIGUOUS:
                         qkv_ptrs = (
                             QKV_ptr
-                            + n_offs[:, None].to(tl.int64) * (H_TOT * D)
+                            + n_offs[:, None].to(tl.int64) * stride_qkv_n
                             + h_i64 * D
                             + d_offs[None, :]
                         )
@@ -353,7 +355,7 @@ if HAS_TRITON:
                     if QKV_CONTIGUOUS:
                         qkv_ptrs = (
                             QKV_ptr
-                            + n_offs[:, None].to(tl.int64) * (H_TOT * D)
+                            + n_offs[:, None].to(tl.int64) * stride_qkv_n
                             + h_i64 * D
                             + d_offs[None, :]
                         )
@@ -465,7 +467,7 @@ if HAS_TRITON:
                             if QKV_CONTIGUOUS:
                                 v_raw_ptrs = (
                                     QKV_ptr
-                                    + n_offs[:, None].to(tl.int64) * (H_TOT * D)
+                                    + n_offs[:, None].to(tl.int64) * stride_qkv_n
                                     + h_i64 * D
                                     + d_offs[None, :]
                                 )
@@ -1152,7 +1154,15 @@ def _qkv_qk_norm_rope_fwd_op(
     N = B * T
     # Fast path for contiguous 16-byte aligned qkv_proj (e.g. 960); keep strided support for legacy slices.
     qkv_in = qkv if qkv.stride(-1) == 1 else qkv.contiguous()
-    qkv_is_contig = qkv_in.is_contiguous()
+    # Row-major fast path: contiguous OR a padded row slice (e.g. a [..., :960]
+    # slice of a pad-976 qkv+gate tensor) whose batch stride already equals
+    # T * row_stride. Avoid an unnecessary .contiguous() copy and kernel div/mod.
+    qkv_row_major = (
+        qkv_in.stride(-1) == 1
+        and qkv_in.stride(0) == qkv_in.shape[1] * qkv_in.stride(1)
+    )
+    qkv_is_contig = qkv_row_major
+    qkv_row_stride = int(qkv_in.stride(1)) if qkv_row_major else 0
     qw_c = q_weight.contiguous()
     kw_c = k_weight.contiguous()
 
@@ -1182,6 +1192,7 @@ def _qkv_qk_norm_rope_fwd_op(
         T,
         qkv_in.stride(0),
         qkv_in.stride(1),
+        qkv_row_stride,
         eps,
         H_Q=n_heads,
         H_KV=n_kv_heads,
@@ -1305,7 +1316,15 @@ def _qkv_qk_norm_rope_bwd_op(
 
     # Fast path for contiguous 16-byte aligned qkv_proj; still reads strided slices directly.
     qkv_in = qkv if qkv.stride(-1) == 1 else qkv.contiguous()
-    qkv_is_contig = qkv_in.is_contiguous()
+    # Row-major fast path: contiguous OR a padded row slice (e.g. a [..., :960]
+    # slice of a pad-976 qkv+gate tensor) whose batch stride already equals
+    # T * row_stride. Avoid an unnecessary .contiguous() copy and kernel div/mod.
+    qkv_row_major = (
+        qkv_in.stride(-1) == 1
+        and qkv_in.stride(0) == qkv_in.shape[1] * qkv_in.stride(1)
+    )
+    qkv_is_contig = qkv_row_major
+    qkv_row_stride = int(qkv_in.stride(1)) if qkv_row_major else 0
     dq_in = dq if dq.stride(-1) == 1 else dq.contiguous()
     dk_in = dk if dk.stride(-1) == 1 else dk.contiguous()
     dv_in = dv if dv.stride(-1) == 1 else dv.contiguous()
@@ -1354,6 +1373,7 @@ def _qkv_qk_norm_rope_bwd_op(
         num_n_blocks,
         qkv_in.stride(0),
         qkv_in.stride(1),
+        qkv_row_stride,
         dq_in.stride(0),
         dq_in.stride(1),
         dq_in.stride(2),
@@ -1628,7 +1648,15 @@ def _qkv_qk_norm_rope_vres_fwd_op(
 
     N = B * T
     qkv_in = qkv if qkv.stride(-1) == 1 else qkv.contiguous()
-    qkv_is_contig = qkv_in.is_contiguous()
+    # Row-major fast path: contiguous OR a padded row slice (e.g. a [..., :960]
+    # slice of a pad-976 qkv+gate tensor) whose batch stride already equals
+    # T * row_stride. Avoid an unnecessary .contiguous() copy and kernel div/mod.
+    qkv_row_major = (
+        qkv_in.stride(-1) == 1
+        and qkv_in.stride(0) == qkv_in.shape[1] * qkv_in.stride(1)
+    )
+    qkv_is_contig = qkv_row_major
+    qkv_row_stride = int(qkv_in.stride(1)) if qkv_row_major else 0
     vr_in = v_residual if v_residual.stride(-1) == 1 else v_residual.contiguous()
     lam_c = v_res_lambda.reshape(()).contiguous()
     qw_c = q_weight.contiguous()
@@ -1659,6 +1687,7 @@ def _qkv_qk_norm_rope_vres_fwd_op(
         T,
         qkv_in.stride(0),
         qkv_in.stride(1),
+        qkv_row_stride,
         eps,
         H_Q=n_heads,
         H_KV=n_kv_heads,
@@ -1773,7 +1802,15 @@ def _qkv_qk_norm_rope_vres_bwd_op(
         )
 
     qkv_in = qkv if qkv.stride(-1) == 1 else qkv.contiguous()
-    qkv_is_contig = qkv_in.is_contiguous()
+    # Row-major fast path: contiguous OR a padded row slice (e.g. a [..., :960]
+    # slice of a pad-976 qkv+gate tensor) whose batch stride already equals
+    # T * row_stride. Avoid an unnecessary .contiguous() copy and kernel div/mod.
+    qkv_row_major = (
+        qkv_in.stride(-1) == 1
+        and qkv_in.stride(0) == qkv_in.shape[1] * qkv_in.stride(1)
+    )
+    qkv_is_contig = qkv_row_major
+    qkv_row_stride = int(qkv_in.stride(1)) if qkv_row_major else 0
     vr_in = v_residual if v_residual.stride(-1) == 1 else v_residual.contiguous()
     lam_c = v_res_lambda.reshape(()).contiguous()
     dq_in = dq if dq.stride(-1) == 1 else dq.contiguous()
@@ -1829,6 +1866,7 @@ def _qkv_qk_norm_rope_vres_bwd_op(
         num_n_blocks,
         qkv_in.stride(0),
         qkv_in.stride(1),
+        qkv_row_stride,
         dq_in.stride(0),
         dq_in.stride(1),
         dq_in.stride(2),

@@ -110,41 +110,19 @@ _THINK_BLOCK_RE = re.compile(r"<think>\s*(.*?)\s*</think>", re.DOTALL | re.IGNOR
 _META_ANS_RE = re.compile(r"the\s+answer\s+is\s*:\s*", re.IGNORECASE)
 _FORBIDDEN_SUBSTRINGS = ("<|im_start|>", "<|im_end|>", "<|endoftext|>")
 
-_CHAT_SLOP_OPENER_RE = re.compile(
-    r"^(?:"
-    r"the concept of\b|"
-    r"in today'?s (?:fast-paced|modern|digital|ever-evolving|interconnected)\b|"
-    r"in the realm of\b|"
-    r"delving into\b|"
-    r"let'?s delve into\b|"
-    r"as an ai\b|"
-    r"i am an ai\b|"
-    r"i'?m an ai\b|"
-    r"as a large language model\b|"
-    r"as a language model\b|"
-    r"certainly!\s+here(?:'s| is)\b|"
-    r"sure,\s+i'?d be happy to\b|"
-    r"absolutely!\s+here(?:'s| is)\b|"
-    r"of course!\s+here(?:'s| is)\b"
-    r")",
-    re.IGNORECASE,
+# Shared canonical detectors live in scripts/prepare_stage3_sft.py so the
+# builder, replay validation, legacy builder, and eval chat gate all agree.
+_SCRIPTS_DIR = str(Path(__file__).resolve().parent / "scripts")
+if _SCRIPTS_DIR not in sys.path:
+    sys.path.append(_SCRIPTS_DIR)
+from prepare_stage3_sft import (  # noqa: E402
+    _CHAT_SLOP_BODY_RE,
+    _CHAT_SLOP_OPENER_RE,
+    _VERBOSE_SYSTEM_RE,
+    detect_repetition_loop,
+    has_degenerate_repetition,
+    is_slop_chat_text,
 )
-_CHAT_SLOP_BODY_RE = re.compile(
-    r"\b(?:in conclusion,|to summarize in conclusion|in summary,\s+the concept of)",
-    re.IGNORECASE,
-)
-_VERBOSE_SYSTEM_RE = re.compile(
-    r"\b(?:detailed and long answer|long and detailed)\b",
-    re.IGNORECASE,
-)
-
-
-def is_slop_chat_text(text: str) -> bool:
-    """Return True if an assistant response matches robotic AI-slop / essay-opener patterns."""
-    cleaned = (text or "").strip()
-    if not cleaned:
-        return False
-    return bool(_CHAT_SLOP_OPENER_RE.search(cleaned) or _CHAT_SLOP_BODY_RE.search(cleaned))
 
 
 def _is_mostly_english(text: str, max_non_ascii_ratio: float = 0.15) -> bool:
@@ -846,6 +824,8 @@ def format_smoltalk_row(
                 return None
             if role == "assistant" and is_slop_chat_text(content):
                 return None
+        if role == "assistant" and has_degenerate_repetition(content):
+            return None
 
         n_tok = count_tokens(tokenizer, content)
         if role == "assistant":

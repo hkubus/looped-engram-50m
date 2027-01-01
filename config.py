@@ -98,6 +98,7 @@ class ModelConfig:
     engram_loop_depth_decay: float = 0.35  # exp(-decay * r) loop-depth decay for EngramPLESite
     engram_pre_coda_loop_decay: Optional[float] = None  # None => inherit engram_loop_depth_decay; 0.0 => full memory at deep exits
     conformal_decay_floor: float = 0.0  # >=0 lower bound on ConformalG2 exp(-rate*r) decay (0.0 => exact legacy decay)
+    loopcd_stop_grad_early: bool = True  # detach the LoopCD early exit during scoring/training
     engram_freq_mask_tau: int = 8  # Forking (arXiv:2610.00394) replay masking threshold on engram_hash
     fp8_ce: bool = False  # Opt-in FP8 tensor-core Triton CE path (row-scaled e4m3 tiles)
     ple_save_gate: bool = False  # Opt-in PLE gate s-save in activation dtype

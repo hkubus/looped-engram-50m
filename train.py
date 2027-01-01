@@ -1531,9 +1531,15 @@ def _estimate_looped_flops_per_token(
         )
         recompute = 2.0 * n_core_passes * layer_linear_params + 2.0 * n_core_passes * d * seq_len
     elif ckpt_mode == "powlu":
-        # Elementwise PowLU over the (2*d_ff) gate/up activation, fwd-only recompute:
-        # ~10 flops per element -> 20 * d_ff per token per layer (approximate).
-        recompute = eff_layers * 20.0 * float(cfg.d_ff)
+        # PowLU checkpointing replays BOTH the elementwise PowLU over the
+        # (2*d_ff) gate/up activation (~20 * d_ff FLOPs/token/layer) AND the
+        # down_proj GEMM (2 * d * d_ff FLOPs/token/layer, model.py PowLU
+        # checkpoint saves PowLU+down_proj and recomputes down_proj in bwd).
+        # Omitting the GEMM understated ckpt=powlu FLOPs by 3.74% (50m) /
+        # 5.56% (100m).
+        recompute = eff_layers * (
+            2.0 * float(d) * float(cfg.d_ff) + 20.0 * float(cfg.d_ff)
+        )
     elif ckpt_mode == "none":
         recompute = 0.0
     else:

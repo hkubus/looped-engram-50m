@@ -222,7 +222,13 @@ def test_optim_embed_split_vocab_bias_wd_and_loop_ctrl_groups(opt_name):
     loop_members = {n for n, g in labels.items() if g == "loop_ctrl"}
     assert loop_members
     assert all(
-        n.startswith("step_cond.") or "delta_gate_" in n or "delta_loop_scale" in n
+        n.startswith("step_cond.")
+        or "delta_gate_" in n
+        or "delta_loop_scale" in n
+        or "v_res_lambdas" in n
+        or n.startswith(("loop_step_emb.", "loop_attn_scales", "loop_ffn_scales"))
+        or "loop_gate_bias" in n
+        or "loop_gate_temp" in n
         for n in loop_members
     )
     assert "step_cond.decay_raw" in loop_members or any(

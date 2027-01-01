@@ -10,7 +10,7 @@ Design constraints (ct124, 10 GiB RAM):
     buffer are held in RAM; the output is written incrementally as JSONL.
 
 Small-model trace hygiene (critical for 50M/100M):
-  - `--max-assistant-tokens` caps assistant turn length (default 512 for 3a, 768 for 3b)
+  - `--max-assistant-tokens` caps assistant turn length (default 384 for 3a, 768 for 3b)
     to filter bloated 8k-16k token CoT rambles.
   - Degenerate repetition detection rejects loops like "wait, wait, wait..." or repeated
     n-gram cycles common in long R1-style traces.
@@ -108,6 +108,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from reasoning_tasks import (  # noqa: E402
     ContaminationFilter,
     normalize_for_contamination,
+    normalize_number,
     strip_task_prompt_wrapper,
 )
 
@@ -150,13 +151,24 @@ _GSM8K_TAIL_RE = re.compile(r"####\s*([-+]?[\d,]+(?:\.\d+)?)\s*$")
 _ARITH_PROBLEM_RE = re.compile(r"^What is ([\d\s+\-*/()]+)\?$")
 _ARITH_EXPR_SAFE_RE = re.compile(r"^[\d\s+\-*/()]+$")
 
-# Degenerate repetition: same short line repeated many times, or a repeated word cycle.
-_REPEAT_LINE_RE = re.compile(r"^\s*(.{1,80}?)\s*$")
+# ---------------------------------------------------------------------------
+# Shared text-hygiene detectors (canonical source for prepare_sft_reasoning,
+# eval_chat_smoke, reasoning_tasks, and generate_rft_rollouts).
+# ---------------------------------------------------------------------------
+
+# Degenerate repetition union: line-run, multi-line cycle, word-ngram, and
+# character/substring checks. Exported as detect_repetition_loop and the
+# legacy has_degenerate_repetition alias.
 _MAX_IDENTICAL_LINE_RUN = 4
 _MAX_IDENTICAL_LINE_FRAC = 0.30
 _REPEAT_WORD_CYCLE_RE = re.compile(r"\b(\w{1,12})\b(?:\s+\1\b){5,}", re.IGNORECASE)
+_CHAR_SINGLE_REPEAT_RE = re.compile(r"(.)\1{23,}")
+_MAX_REPEAT_PERIOD = 80
+_NUMERIC_LITERAL_SPAN_RE = re.compile(
+    r"(?<![A-Za-z0-9_.])[-+]?(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?(?![A-Za-z0-9_.])"
+)
 
-# AI-slop openers/body (aligned with prepare_sft_reasoning.is_slop_chat_text).
+# AI-slop openers/body: union of all build-time and chat-gate patterns.
 _CHAT_SLOP_OPENER_RE = re.compile(
     r"^(?:"
     r"the concept of\b|"
@@ -166,6 +178,14 @@ _CHAT_SLOP_OPENER_RE = re.compile(
     r"let'?s delve into\b|"
     r"in this (?:essay|article|comprehensive guide)\b|"
     r"as an ai\b|"
+    r"i am an ai\b|"
+    r"i'?m an ai\b|"
+    r"as a large language model\b|"
+    r"as a language model\b|"
+    r"certainly!\s+here(?:'s| is| are)\b|"
+    r"sure[,!]\s+i'?d be happy to\b|"
+    r"absolutely!\s+here(?:'s| is| are)\b|"
+    r"of course!\s+here(?:'s| is| are)\b|"
     r"i'?m (?:happy|glad|excited) to help\b"
     r")",
     re.IGNORECASE,
@@ -180,10 +200,40 @@ _VERBOSE_SYSTEM_RE = re.compile(
 )
 
 
-def _clean_text(text: Any) -> str:
+def _normalize_newlines(text: Any) -> str:
+    """Normalize CRLF/CR to LF without touching leading/trailing whitespace."""
     if text is None:
         return ""
-    return str(text).replace("\r\n", "\n").replace("\r", "\n").strip()
+    return str(text).replace("\r\n", "\n").replace("\r", "\n")
+
+
+def _clean_text(text: Any) -> str:
+    """Newline-normalize and strip. Never use for MC prompt/completion emission."""
+    return _normalize_newlines(text).strip()
+
+
+def _split_trailing_eos(text: str, eos_token: str) -> tuple[str, bool]:
+    """Return (text_without_single_trailing_eos, had_eos)."""
+    if not eos_token:
+        return text, False
+    stripped = text.rstrip()
+    if stripped.endswith(eos_token):
+        return stripped[: -len(eos_token)].rstrip(), True
+    return text, False
+
+
+def append_eos_once(
+    text: str,
+    eos_token: str = "<|endoftext|>",
+    eos_suffix: Optional[str] = None,
+) -> str:
+    """Single EOS-layer guard: append exactly one EOS suffix, never double it."""
+    if eos_suffix is None:
+        eos_suffix = f" {eos_token}" if eos_token else ""
+    base, _had_eos = _split_trailing_eos(_normalize_newlines(text), eos_token)
+    if not eos_suffix:
+        return base
+    return base + eos_suffix if base else eos_suffix.strip()
 
 
 def _has_forbidden_tokens(text: str) -> bool:
@@ -199,6 +249,7 @@ def _is_mostly_english(text: str, max_non_ascii_ratio: float = 0.15) -> bool:
 
 
 def is_slop_chat_text(text: str) -> bool:
+    """Shared AI-slop detector used by builder, replay validation, and chat gate."""
     cleaned = (text or "").strip()
     if not cleaned:
         return False
@@ -217,39 +268,155 @@ def count_tokens(tokenizer, text: str) -> int:
     return len(tokenizer.encode(text, add_special_tokens=False))
 
 
-def has_degenerate_repetition(text: str) -> bool:
-    """Detect degenerate repetition loops in a reasoning trace.
+def _span_is_normalizable_number(line: str, start: int, end: int) -> bool:
+    """True when [start, end) lies inside a valid normalizable numeric literal."""
+    for m in _NUMERIC_LITERAL_SPAN_RE.finditer(line):
+        if m.start() <= start and m.end() >= end:
+            return normalize_number(m.group(0)) is not None
+    return False
 
-    Flags either (a) a single line repeated >= _MAX_IDENTICAL_LINE_RUN times in a row
-    or accounting for > _MAX_IDENTICAL_LINE_FRAC of all lines, or (b) a word repeated
-    6+ times consecutively ("wait wait wait wait wait wait").
+
+def _has_repeated_substring_loop(text: str) -> bool:
+    """Linear-time detector for a non-whitespace substring of length 2..80 repeated
+    >=5 times consecutively on a single line with total length >=30.
+
+    Mirrors reasoning_tasks._has_repeated_substring_loop exactly (including the
+    normalizable numeric-literal exemption).
     """
-    lines = [ln for ln in (text or "").splitlines() if ln.strip()]
-    if not lines:
+    for ln in (text or "").splitlines():
+        n = len(ln)
+        if n < 30:
+            continue
+        pos = 0
+        limit_pos = n - 7
+        while pos <= limit_pos:
+            needle = ln[pos : pos + 6]
+            search_end = min(n, pos + _MAX_REPEAT_PERIOD + 6)
+            hit = ln.find(needle, pos + 2, search_end)
+            while hit != -1:
+                period = hit - pos
+                if period <= _MAX_REPEAT_PERIOD:
+                    left = pos
+                    while left > 0 and ln[left - 1] == ln[left - 1 + period]:
+                        left -= 1
+                    right = pos + 6
+                    max_right = n - period
+                    while right < max_right and ln[right] == ln[right + period]:
+                        right += 1
+                    total_len = (right - left) + period
+                    min_copies = max(5, (30 + period - 1) // period)
+                    if total_len >= min_copies * period and ln[left : left + period].strip():
+                        unit = ln[left : left + period]
+                        if not any(ch.isalnum() for ch in unit):
+                            hit = ln.find(needle, hit + 1, search_end)
+                            continue
+                        span_end = left + total_len
+                        if _span_is_normalizable_number(ln, left, span_end):
+                            hit = ln.find(needle, hit + 1, search_end)
+                            continue
+                        return True
+                hit = ln.find(needle, hit + 1, search_end)
+            pos += 16
+    return False
+
+
+def detect_repetition_loop(
+    text: str,
+    ngram_size: int = 8,
+    max_ngram_repeats: int = 5,
+    min_words_for_ratio: int = 60,
+    min_unique_ngram_ratio: float = 0.35,
+) -> bool:
+    """Union repetition detector: line-run, multi-line cycle, word-ngram, char/substring.
+
+    Catches all mutants from both the build-time and eval-gate detectors:
+    repeated short lines (e.g. "- Oatmeal" x4), 4 distinct lines repeated 5x,
+    multi-word phrase cycles, repeated word runs, and character/substring loops
+    while exempting valid normalizable numeric literals.
+    """
+    if not text:
         return False
-    if _REPEAT_WORD_CYCLE_RE.search(text or ""):
+    # 0. Character-level repeated runs ("aaaa...") with numeric-literal exemption.
+    for m in _CHAR_SINGLE_REPEAT_RE.finditer(text):
+        ch = m.group(1)
+        if ch.isspace() or not ch.isalnum():
+            continue
+        if ch.isdigit():
+            line_start = text.rfind("\n", 0, m.start()) + 1
+            line_end = text.find("\n", m.end())
+            if line_end == -1:
+                line_end = len(text)
+            if _span_is_normalizable_number(
+                text[line_start:line_end], m.start() - line_start, m.end() - line_start
+            ):
+                continue
         return True
-    counts = Counter(ln.strip() for ln in lines)
-    top_line, top_count = counts.most_common(1)[0]
-    if len(top_line) <= 80 and top_count >= _MAX_IDENTICAL_LINE_RUN:
-        # Require the run to be consecutive OR dominant to avoid false-positiving on
-        # legitimate repeated structure (e.g. "Step 1:" headers in well-formed traces).
-        run = 1
-        max_run = 1
-        prev = None
-        for ln in lines:
-            s = ln.strip()
-            if s == prev:
-                run += 1
-                max_run = max(max_run, run)
-            else:
-                run = 1
-            prev = s
-        if max_run >= _MAX_IDENTICAL_LINE_RUN:
+    if _has_repeated_substring_loop(text):
+        return True
+    if _REPEAT_WORD_CYCLE_RE.search(text):
+        return True
+
+    # 1. Line-run / repeated-line checks (union of short-line runs and long lines).
+    raw_lines = [ln.strip() for ln in text.splitlines()]
+    lines = [ln for ln in raw_lines if ln]
+    if lines:
+        counts = Counter(lines)
+        if any(cnt >= _MAX_IDENTICAL_LINE_RUN for cnt in counts.values()):
             return True
-        if top_count / float(len(lines)) > _MAX_IDENTICAL_LINE_FRAC and top_count >= 6:
+        top_line, top_count = counts.most_common(1)[0]
+        if (
+            top_count / float(len(lines)) > _MAX_IDENTICAL_LINE_FRAC
+            and top_count >= 6
+        ):
+            return True
+        # Multi-line cycle: period 1..8 repeated >=3 times (e.g. 4 distinct lines x5).
+        nlines = len(lines)
+        if nlines >= 6:
+            for period in range(1, min(8, nlines // 3) + 1):
+                if nlines // period >= 3 and all(
+                    lines[i] == lines[i % period] for i in range(nlines)
+                ):
+                    return True
+
+    # 2. Long single-token (no-space) character n-gram repetition check.
+    words = re.findall(r"\S+", text.lower())
+    for tok in words:
+        if len(tok) >= 64:
+            c_ngrams = [tok[i : i + 8] for i in range(len(tok) - 7)]
+            c_counts = Counter(c_ngrams)
+            if c_counts.most_common(1)[0][1] >= max_ngram_repeats:
+                return True
+            if (len(c_counts) / max(1, len(c_ngrams))) < min_unique_ngram_ratio:
+                return True
+
+    # 3. Word n-gram repetition check.
+    if len(words) >= 8:
+        max_period = min(8, len(words) // 4)
+        for period in range(1, max_period + 1):
+            if len(words) // period >= 4 and all(
+                words[i] == words[i % period] for i in range(len(words))
+            ):
+                return True
+    if len(words) < ngram_size * 2:
+        return False
+    ngrams = [
+        tuple(words[i : i + ngram_size]) for i in range(len(words) - ngram_size + 1)
+    ]
+    counts = Counter(ngrams)
+    if counts.most_common(1)[0][1] >= max_ngram_repeats:
+        return True
+
+    # 4. Low unique n-gram diversity on longer responses.
+    if len(words) >= min_words_for_ratio:
+        uniq_ratio = len(counts) / max(1, len(ngrams))
+        if uniq_ratio < min_unique_ngram_ratio:
             return True
     return False
+
+
+def has_degenerate_repetition(text: str) -> bool:
+    """Legacy alias for the shared detect_repetition_loop union detector."""
+    return detect_repetition_loop(text)
 
 
 def extract_think_block(text: str) -> Optional[str]:
@@ -634,7 +801,44 @@ def build_contamination_filter(
     cf = ContaminationFilter(
         ngram_size=ngram_size, overlap_threshold=overlap_threshold, fail_closed=bool(fail_closed)
     )
+    cache_task_counts: dict[str, int] = {}
+    if eval_cache_dir:
+        cache_path = Path(eval_cache_dir)
+        if not cache_path.is_dir():
+            raise ValueError(
+                f"[decontam] --eval-cache-dir {eval_cache_dir!r} does not exist or is "
+                "not a directory; failing closed instead of streaming live eval splits"
+            )
+        added = cf.load_eval_cache_dir(eval_cache_dir)
+        if added <= 0:
+            raise ValueError(
+                f"[decontam] --eval-cache-dir {eval_cache_dir!r} loaded 0 eval items; "
+                "failing closed instead of building with an inactive/partial cache"
+            )
+        for jf in sorted(cache_path.glob("*.json")):
+            try:
+                rows = json.loads(jf.read_text(encoding="utf-8"))
+            except (OSError, json.JSONDecodeError):
+                rows = []
+            if not isinstance(rows, list):
+                continue
+            n_rows = sum(
+                1 for r in rows
+                if isinstance(r, dict) and (r.get("prompt") or r.get("question"))
+            )
+            if n_rows > 0:
+                cache_task_counts[jf.stem] = n_rows
+        if verbose:
+            print(f"[decontam] local cache {eval_cache_dir}: +{added} items", flush=True)
     for task in task_list:
+        if task in cache_task_counts:
+            if verbose:
+                print(
+                    f"[decontam] {task}: indexed {cache_task_counts[task]} cached eval "
+                    "prompts (live session skipped)",
+                    flush=True,
+                )
+            continue
         n = 0
         try:
             from datasets import load_dataset
@@ -663,10 +867,6 @@ def build_contamination_filter(
                     f"default tasks, or --no-decontam to opt out entirely)"
                 ) from exc
             print(f"[decontam][warn] {task}: failed to index ({type(exc).__name__}: {exc})", flush=True)
-    if eval_cache_dir:
-        added = cf.load_eval_cache_dir(eval_cache_dir)
-        if verbose:
-            print(f"[decontam] local cache {eval_cache_dir}: +{added} items", flush=True)
     if verbose:
         print(f"[decontam] total eval items indexed: {cf.num_eval_items}", flush=True)
     return cf
@@ -864,19 +1064,60 @@ def _finalize_chatml_record(
     return rec, assistant_toks, total_toks
 
 
+_TASK_SUFFIX_STRIP_PATTERNS = {
+    "gsm8k": re.compile(
+        r"\s*Provide the final numeric answer on the last line[^\n]*$", re.IGNORECASE
+    ),
+    "svamp": re.compile(
+        r"\s*Provide the final numeric answer on the last line[^\n]*$", re.IGNORECASE
+    ),
+    "math500": re.compile(
+        r"\s*Put your final answer within \\boxed\{\}\.?\s*$", re.IGNORECASE
+    ),
+    "mmlu_pro": re.compile(
+        r"\s*Respond with only the correct option letter[,]?[^\n]*on the last line\.?\s*$",
+        re.IGNORECASE,
+    ),
+}
+
+
+def strip_answer_format_for_task(task: str, text: str) -> str:
+    """Strip any single existing `format_task_prompt` wrapper for `task`."""
+    s = str(text or "").strip()
+    if not s:
+        return ""
+    pat = _TASK_SUFFIX_STRIP_PATTERNS.get(task)
+    if pat is not None:
+        s = pat.sub("", s).strip()
+    s = strip_task_prompt_wrapper(s)
+    return s.strip()
+
+
 def _apply_answer_format_suffix(
     task: str, question: str, *, include_format_hint: bool = True
 ) -> str:
-    """Append the exact eval_reasoning/GRPO `format_task_prompt` suffix (P1-3)."""
+    """Append the exact eval_reasoning/GRPO `format_task_prompt` suffix ONCE."""
     q = _clean_text(question)
     if not include_format_hint:
         return q
     from eval_reasoning import format_task_prompt
 
+    raw_q = strip_answer_format_for_task(task, q)
     try:
-        return format_task_prompt(task, q)
+        return format_task_prompt(task, raw_q)
     except ValueError:
         return q
+
+
+def format_task_prompt_once(task: str, text: str) -> str:
+    """Return text with exactly one `format_task_prompt` suffix for `task`."""
+    from eval_reasoning import format_task_prompt
+
+    raw = strip_answer_format_for_task(task, text)
+    try:
+        return format_task_prompt(task, raw)
+    except ValueError:
+        return str(text or "")
 
 
 def format_messages_row(
@@ -1017,6 +1258,7 @@ def format_openmath_row(
     max_total_tokens: int = 2048,
     contamination_filter: Optional[ContaminationFilter] = None,
     truncate_long_traces: bool = False,
+    include_format_hint: bool = True,
     **_: Any,
 ) -> Optional[tuple[dict[str, Any], int, int]]:
     """nvidia/OpenMathReasoning cot row -> <think> trace + final answer.
@@ -1056,17 +1298,20 @@ def format_openmath_row(
     boxed = _extract_boxed_answer(solution)
     if boxed:
         final_answer = f"\\boxed{{{boxed}}}"
+        contract_task = "math500"
     else:
         exact = _exact_answer_string(expected)
         if exact is not None and not _PLAIN_NUMBER_RE.match(exact):
             # Fraction / compact expression (e.g. "1/2", "\frac{1}{2}"): preserve
             # verbatim in boxed form; the numeric #### contract would corrupt it.
             final_answer = f"\\boxed{{{exact}}}"
+            contract_task = "math500"
         else:
             ans = _last_number(exact if exact is not None else expected) or _last_number(solution[-500:])
             if ans is None:
                 return None
             final_answer = f"#### {ans}"
+            contract_task = "gsm8k"
 
     if truncate_long_traces:
         # Keep a bounded prefix of the trace (sentence boundary) + the final answer,
@@ -1076,14 +1321,20 @@ def format_openmath_row(
             think = _truncate_text_to_tokens(tokenizer, think, budget)
 
     assistant_text = format_think_response(think, final_answer)
+    user_prompt = _apply_answer_format_suffix(
+        contract_task, problem, include_format_hint=include_format_hint
+    )
     msgs = [
-        {"role": "user", "content": problem},
+        {"role": "user", "content": user_prompt},
         {"role": "assistant", "content": assistant_text},
     ]
-    return _finalize_chatml_record(
+    out = _finalize_chatml_record(
         msgs, source_tag, tokenizer, max_assistant_tokens, max_total_tokens,
         contamination_filter, filter_slop=False, english_only=False, has_think=True,
     )
+    if out is not None:
+        out[0]["eval_task"] = contract_task
+    return out
 
 
 def format_opencode_row(
@@ -1148,6 +1399,7 @@ def format_openr1_row(
     max_assistant_tokens: int = 768,
     max_total_tokens: int = 2048,
     contamination_filter: Optional[ContaminationFilter] = None,
+    include_format_hint: bool = True,
     **_: Any,
 ) -> Optional[tuple[dict[str, Any], int, int]]:
     """open-r1/OpenR1-Math-220k row -> problem + solution (with \\boxed answer kept)."""
@@ -1182,23 +1434,67 @@ def format_openr1_row(
             if ans is None:
                 return None
             assistant_text = f"{solution}\n\\boxed{{{ans}}}"
+    # OpenR1 always emits a boxed contract -> math500 eval_task and suffix.
+    contract_task = "math500"
+    user_prompt = _apply_answer_format_suffix(
+        contract_task, problem, include_format_hint=include_format_hint
+    )
     msgs = [
-        {"role": "user", "content": problem},
+        {"role": "user", "content": user_prompt},
         {"role": "assistant", "content": assistant_text},
     ]
     # P2-1: compute has_think accurately from the final assistant text instead of
     # hardcoding False (OpenR1 solutions may carry <think> blocks).
     has_think = bool(_THINK_TAG_RE.search(assistant_text))
-    return _finalize_chatml_record(
+    out = _finalize_chatml_record(
         msgs, source_tag, tokenizer, max_assistant_tokens, max_total_tokens,
         contamination_filter, filter_slop=False, english_only=False, has_think=has_think,
     )
+    if out is not None:
+        out[0]["eval_task"] = contract_task
+    return out
 
 
 _ORCA_ANSWER_MARKER_RE = re.compile(
     r"(?:final\s+answer|the\s+answer|answer|result|total)\s*(?:is|:)\s*",
     re.IGNORECASE,
 )
+
+
+def tier2_complexity_ok(
+    question: str,
+    solution: str,
+    *,
+    max_question_words: int = 80,
+    max_solution_words: int = 80,
+    max_sentences: int = 4,
+    max_lines: int = 4,
+    max_math_ops: int = 3,
+) -> bool:
+    """Real tier-2 complexity filter: short, low-operation word problems only.
+
+    Metamath/Orca rows stamped tier 2 previously only had a 256-token cap, so
+    complex multi-step rows swamped real tier-3 gsm8k. This filter rejects rows
+    that are too long or carry too many arithmetic operations for tier 2.
+    """
+    q = _clean_text(question)
+    s = _clean_text(solution)
+    if not q or not s:
+        return False
+    if len(q.split()) > max_question_words:
+        return False
+    if len(s.split()) > max_solution_words:
+        return False
+    lines = [ln for ln in s.splitlines() if ln.strip()]
+    if len(lines) > max_lines:
+        return False
+    sentences = [p for p in re.split(r"(?<=[.!?])\s+", s) if p.strip()]
+    if len(sentences) > max_sentences:
+        return False
+    ops = re.findall(r"[+\-*/]", s)
+    if len(ops) > max_math_ops:
+        return False
+    return True
 
 
 def _extract_metamath_answer(resp: str) -> tuple[Optional[str], Optional[str]]:
@@ -1281,6 +1577,8 @@ def format_metamath_row(
     steps, ans = _extract_metamath_answer(resp)
     if steps is None or ans is None:
         return None
+    if not tier2_complexity_ok(q, steps):
+        return None
     think_toks = count_tokens(tokenizer, steps)
     if think_toks < min_think_tokens:
         return None
@@ -1327,6 +1625,8 @@ def format_orca_math_row(
         return None
     ans, steps = _extract_orca_answer_and_steps(a)
     if ans is None or not steps:
+        return None
+    if not tier2_complexity_ok(q, steps):
         return None
     if has_degenerate_repetition(steps):
         return None
@@ -1496,62 +1796,266 @@ def _eval_arith_expression(expr: str) -> Optional[int]:
     return _ev(node)
 
 
-def iter_arithmetic_drills(seed: int = 42, count: int = 0) -> Iterator[dict[str, Any]]:
-    """Yield Python-generated exact 1-3 digit arithmetic drills (Stage 3b tier 1).
+def _place_value_parts(n: int) -> list[int]:
+    """Return nonzero decimal place-value parts of n, largest first (456 -> [400,50,6])."""
+    n = abs(int(n))
+    parts: list[int] = []
+    scale = 1
+    while n > 0:
+        digit = n % 10
+        if digit:
+            parts.append(digit * scale)
+        n //= 10
+        scale *= 10
+    return list(reversed(parts))
 
-    Drill kinds: addition, subtraction, multiplication, exact division, and
-    2-step expressions. Every gold answer is computed with exact Python integer
-    arithmetic at generation time; format_arithmetic_row re-verifies each drill by
-    evaluating the problem expression independently before emitting it. `count` <= 0
-    yields indefinitely (the build loop's per-source cap bounds it).
+
+def _add_decomposition_steps(a: int, b: int) -> str:
+    a_parts = _place_value_parts(a) or [0]
+    b_parts = _place_value_parts(b) or [0]
+    expanded = a_parts + b_parts
+    place_groups: list[int] = []
+    scale = 1
+    while a // scale > 0 or b // scale > 0:
+        da = (a // scale) % 10
+        db = (b // scale) % 10
+        if da or db:
+            place_groups.append((da + db) * scale)
+        scale *= 10
+    place_groups.reverse()
+    lines = [
+        f"{a} + {b}",
+        "= " + " + ".join(str(p) for p in expanded),
+    ]
+    if len(place_groups) > 1:
+        lines.append("= " + " + ".join(str(p) for p in place_groups))
+    lines.append(f"= {a + b}")
+    return "\n".join(lines)
+
+
+def _sub_decomposition_steps(a: int, b: int) -> str:
+    b_parts = _place_value_parts(b) or [0]
+    lines = [f"{a} - {b}", f"= {a} - " + " - ".join(str(p) for p in b_parts)]
+    cur = a
+    remaining = list(b_parts)
+    while len(remaining) > 1:
+        cur -= remaining.pop(0)
+        lines.append(f"= {cur} - " + " - ".join(str(p) for p in remaining))
+    lines.append(f"= {a - b}")
+    return "\n".join(lines)
+
+
+def _mul_decomposition_steps(a: int, b: int) -> str:
+    """Partial-product decomposition for multiplication; never single-line 3x3."""
+    head = f"{a} * {b}"
+    # Decompose the multi-digit operand with the most nonzero place parts.
+    a_parts, b_parts = _place_value_parts(a), _place_value_parts(b)
+    if len(b_parts) > len(a_parts):
+        parts, other, from_b = b_parts, a, True
+    else:
+        parts, other, from_b = a_parts, b, False
+    if len(parts) >= 2:
+        if from_b:
+            expanded = " + ".join(f"{a} * {p}" for p in parts)
+            products = " + ".join(str(a * p) for p in parts)
+        else:
+            expanded = " + ".join(f"{p} * {b}" for p in parts)
+            products = " + ".join(str(p * b) for p in parts)
+        return "\n".join([head, f"= {expanded}", f"= {products}", f"= {a * b}"])
+    # Only one nonzero place part (e.g. 90 * 2): factor out 10 / 100 stepwise.
+    p = parts[0] if parts else 0
+    if p >= 10 and (a >= 10 or b >= 10):
+        scalar = p // 10
+        if from_b:
+            # b = scalar * 10; a * b = (a * scalar) * 10
+            return "\n".join([
+                head, f"= {a} * {scalar} * 10", f"= {a * scalar} * 10", f"= {a * b}",
+            ])
+        return "\n".join([
+            head, f"= {scalar} * {b} * 10", f"= {scalar * b} * 10", f"= {a * b}",
+        ])
+    return f"{a} * {b} = {a * b}"
+
+
+def _div_decomposition_steps(a: int, b: int, q: int) -> str:
+    parts = _place_value_parts(q) or [q]
+    if len(parts) <= 1:
+        return f"{a} / {b} = {q}"
+    expanded = " + ".join(str(b * p) for p in parts)
+    quotients = " + ".join(str(p) for p in parts)
+    return "\n".join(
+        [f"{a} / {b}", f"= ({expanded}) / {b}", f"= {quotients}", f"= {q}"]
+    )
+
+
+_ARITH_SUBLEVELS = (
+    "add_easy",
+    "add_2digit",
+    "add_3digit",
+    "sub_easy",
+    "sub_2digit",
+    "sub_3digit",
+    "mul_1x2",
+    "mul_2x2",
+    "mul_3x1",
+    "div_small",
+    "div_decomp",
+    "div_two_digit",
+    "two_step_add_mul",
+    "two_step_mul_add",
+    "two_step_paren",
+    "two_step_add_sub",
+)
+
+
+def iter_arithmetic_drills(seed: int = 42, count: int = 0) -> Iterator[dict[str, Any]]:
+    """Yield Python-generated exact tier-1 arithmetic drills split into sublevels.
+
+    Sublevels cover 1-3 digit add/sub (with place-value decomposition), small and
+    partial-product multiplication (never single-line 3-digit x 3-digit), exact
+    division with quotient decomposition, and 2-step expressions. Every gold
+    answer is computed with exact Python integer arithmetic; format_arithmetic_row
+    independently re-evaluates the problem expression before emitting it.
+    `count` <= 0 yields indefinitely; seeding is deterministic per run (`--seed`).
     """
     rng = random.Random(int(seed))
     emitted = 0
+    seen_problems: set[str] = set()
+    duplicate_attempts = 0
     while count <= 0 or emitted < count:
-        kind = rng.choice(("add", "sub", "mul", "div", "two_step"))
-        if kind == "add":
-            a, b = rng.randint(0, 999), rng.randint(0, 999)
+        sublevel = rng.choice(_ARITH_SUBLEVELS)
+        if sublevel == "add_easy":
+            a, b = rng.randint(1, 50), rng.randint(1, 50)
+            kind = "add"
             problem = f"What is {a} + {b}?"
             steps = f"{a} + {b} = {a + b}"
             gold = a + b
-        elif kind == "sub":
-            a, b = rng.randint(0, 999), rng.randint(0, 999)
+        elif sublevel == "add_2digit":
+            a, b = rng.randint(10, 99), rng.randint(10, 99)
+            kind = "add"
+            problem = f"What is {a} + {b}?"
+            steps = _add_decomposition_steps(a, b)
+            gold = a + b
+        elif sublevel == "add_3digit":
+            a, b = rng.randint(100, 999), rng.randint(100, 999)
+            kind = "add"
+            problem = f"What is {a} + {b}?"
+            steps = _add_decomposition_steps(a, b)
+            gold = a + b
+        elif sublevel == "sub_easy":
+            a = rng.randint(1, 50)
+            b = rng.randint(1, a)
+            kind = "sub"
             problem = f"What is {a} - {b}?"
             steps = f"{a} - {b} = {a - b}"
             gold = a - b
-        elif kind == "mul":
-            a, b = rng.randint(0, 999), rng.randint(0, 999)
+        elif sublevel == "sub_2digit":
+            a = rng.randint(10, 99)
+            b = rng.randint(10, a)
+            kind = "sub"
+            problem = f"What is {a} - {b}?"
+            steps = _sub_decomposition_steps(a, b)
+            gold = a - b
+        elif sublevel == "sub_3digit":
+            a = rng.randint(100, 999)
+            b = rng.randint(100, a)
+            kind = "sub"
+            problem = f"What is {a} - {b}?"
+            steps = _sub_decomposition_steps(a, b)
+            gold = a - b
+        elif sublevel == "mul_1x1":
+            a, b = rng.randint(2, 9), rng.randint(2, 9)
+            kind = "mul"
             problem = f"What is {a} * {b}?"
             steps = f"{a} * {b} = {a * b}"
             gold = a * b
-        elif kind == "div":
-            # Exact division with enlarged space (P1-5): divisors 2..99 and
-            # dividends up to 4 digits so the drill pool does not collapse.
-            b = rng.randint(2, 99)
-            q = rng.randint(0, 9999 // b)
+        elif sublevel == "mul_1x2":
+            a, b = rng.randint(10, 99), rng.randint(2, 9)
+            kind = "mul"
+            problem = f"What is {a} * {b}?"
+            steps = _mul_decomposition_steps(a, b)
+            gold = a * b
+        elif sublevel == "mul_2x2":
+            a, b = rng.randint(10, 99), rng.randint(10, 99)
+            kind = "mul"
+            problem = f"What is {a} * {b}?"
+            steps = _mul_decomposition_steps(a, b)
+            gold = a * b
+        elif sublevel == "mul_3x1":
+            a, b = rng.randint(100, 999), rng.randint(2, 9)
+            kind = "mul"
+            problem = f"What is {a} * {b}?"
+            steps = _mul_decomposition_steps(a, b)
+            gold = a * b
+        elif sublevel == "div_small":
+            b = rng.randint(2, 20)
+            q = rng.randint(2, 99)
             a = b * q
+            kind = "div"
             problem = f"What is {a} / {b}?"
             steps = f"{a} / {b} = {q}"
             gold = q
+        elif sublevel == "div_decomp":
+            b = rng.randint(2, 9)
+            q = rng.randint(12, 999)
+            a = b * q
+            kind = "div"
+            problem = f"What is {a} / {b}?"
+            steps = _div_decomposition_steps(a, b, q)
+            gold = q
+        elif sublevel == "div_two_digit":
+            b = rng.randint(10, 99)
+            q = rng.randint(2, 99)
+            a = b * q
+            kind = "div"
+            problem = f"What is {a} / {b}?"
+            steps = _div_decomposition_steps(a, b, q)
+            gold = q
         else:
-            # 2-step expression; operands kept small so results stay modest.
             a, b, c = rng.randint(0, 99), rng.randint(0, 99), rng.randint(0, 99)
-            form = rng.choice(("a+b*c", "a*b+c", "(a+b)*c", "a+b-c"))
-            if form == "a+b*c":
-                expr, steps = f"{a} + {b} * {c}", f"{b} * {c} = {b * c}\n{a} + {b * c} = {a + b * c}"
+            kind = "two_step"
+            if sublevel == "two_step_add_mul":
+                expr = f"{a} + {b} * {c}"
+                steps = (
+                    f"{b} * {c} = {b * c}\n"
+                    f"{a} + {b * c} = {a + b * c}"
+                )
                 gold = a + b * c
-            elif form == "a*b+c":
-                expr, steps = f"{a} * {b} + {c}", f"{a} * {b} = {a * b}\n{a * b} + {c} = {a * b + c}"
+            elif sublevel == "two_step_mul_add":
+                expr = f"{a} * {b} + {c}"
+                steps = (
+                    f"{a} * {b} = {a * b}\n"
+                    f"{a * b} + {c} = {a * b + c}"
+                )
                 gold = a * b + c
-            elif form == "(a+b)*c":
-                expr, steps = f"({a} + {b}) * {c}", f"{a} + {b} = {a + b}\n{a + b} * {c} = {(a + b) * c}"
+            elif sublevel == "two_step_paren":
+                expr = f"({a} + {b}) * {c}"
+                steps = (
+                    f"{a} + {b} = {a + b}\n"
+                    f"{a + b} * {c} = {(a + b) * c}"
+                )
                 gold = (a + b) * c
             else:
-                expr, steps = f"{a} + {b} - {c}", f"{a} + {b} = {a + b}\n{a + b} - {c} = {a + b - c}"
+                expr = f"{a} + {b} - {c}"
+                steps = (
+                    f"{a} + {b} = {a + b}\n"
+                    f"{a + b} - {c} = {a + b - c}"
+                )
                 gold = a + b - c
             problem = f"What is {expr}?"
+        if problem in seen_problems and duplicate_attempts < 100:
+            duplicate_attempts += 1
+            continue
+        seen_problems.add(problem)
+        duplicate_attempts = 0
         emitted += 1
-        yield {"problem": problem, "steps": steps, "answer": gold, "kind": kind}
+        yield {
+            "problem": problem,
+            "steps": steps,
+            "answer": gold,
+            "kind": kind,
+            "sublevel": sublevel,
+        }
 
 
 def format_arithmetic_row(
@@ -1603,6 +2107,548 @@ def format_arithmetic_row(
         msgs, source_tag, tokenizer, max_assistant_tokens, max_total_tokens,
         contamination_filter, filter_slop=False, english_only=False, has_think=has_think,
     )
+
+
+# ---------------------------------------------------------------------------
+# Deterministic instruction-following drills (Stage 3a + small Stage 3b replay)
+# ---------------------------------------------------------------------------
+
+_INSTR_LIST_CATEGORIES: tuple[tuple[str, tuple[str, ...]], ...] = (
+    ("healthy breakfast ideas", (
+        "oatmeal with fresh berries", "whole grain toast with eggs",
+        "plain greek yogurt with honey", "banana peanut butter smoothie",
+        "vegetable omelette with spinach", "chia seed pudding with fruit",
+        "cottage cheese with sliced peaches", "avocado toast on rye",
+        "fruit salad with almonds", "warm millet porridge",
+        "boiled eggs with sliced tomato", "whole wheat pancakes with apples",
+    )),
+    ("ways to save water at home", (
+        "take shorter showers", "fix dripping faucets quickly",
+        "run full laundry loads", "turn off taps while brushing",
+        "collect rainwater for plants", "use a broom on driveways",
+        "install low flow showerheads", "check toilets for leaks",
+        "water garden in early morning", "reuse pasta water for plants",
+        "wash vegetables in a bowl", "set dishwasher to eco mode",
+    )),
+    ("healthy lunch ideas", (
+        "grilled chicken salad bowl", "lentil soup with carrots",
+        "turkey wrap with lettuce", "quinoa bowl with roasted vegetables",
+        "bean burrito with salsa", "tuna sandwich on whole wheat",
+        "vegetable stir fry with rice", "chickpea salad with cucumber",
+        "baked salmon with green beans", "tomato soup with whole grain crackers",
+        "tofu rice bowl with broccoli", "egg salad on dark bread",
+    )),
+    ("simple ways to stay focused", (
+        "keep your phone away", "work in short focused blocks",
+        "write a clear task list", "remove extra desk clutter",
+        "take brief regular breaks", "choose one task at a time",
+        "turn off extra notifications", "drink enough water regularly",
+        "prepare your workspace first", "set a timer for each block",
+        "review progress every hour", "put needed tools within reach",
+    )),
+    ("household items to keep in a first aid kit", (
+        "adhesive bandages of several sizes", "sterile gauze pads and tape",
+        "an antiseptic wipe packet", "disposable medical gloves",
+        "sharp tweezers for splinters", "a digital thermometer",
+        "an elastic wrap bandage", "a small pair of scissors",
+        "pain relief tablets", "a saline eye wash",
+        "a cold compress pack", "a list of emergency numbers",
+    )),
+    ("ways to reduce household waste", (
+        "reuse glass jars for storage", "bring reusable bags shopping",
+        "compost fruit and vegetable scraps", "repair clothes instead of replacing them",
+        "avoid single use plastic cutlery", "buy loose produce when possible",
+        "donate unused household items", "print only essential documents",
+        "use refillable water bottles", "plan meals before grocery shopping",
+        "share extra food with neighbors", "choose durable household tools",
+    )),
+    ("tips for a tidy bedroom", (
+        "make the bed every morning", "put clothes in their drawers",
+        "clear cups from the nightstand", "open the curtains for daylight",
+        "fold blankets at the end of the bed", "keep only essential items on the desk",
+        "empty the wastebasket daily", "store shoes on a small rack",
+        "sort papers into one folder", "wipe dusty surfaces each week",
+        "return borrowed books to the shelf", "keep charging cables in a drawer",
+    )),
+    ("simple exercises for beginners", (
+        "walk briskly for ten minutes", "practice gentle neck stretches",
+        "do five bodyweight squats", "hold a steady wall plank",
+        "try slow arm circles", "perform light marching in place",
+        "stretch hamstrings while seated", "do ten standing calf raises",
+        "practice slow shoulder rolls", "try a short stationary bike ride",
+        "do gentle knee lifts", "take a relaxed evening walk",
+    )),
+    ("books suitable for young readers", (
+        "Charlotte's Web by E. B. White", "The Wind in the Willows by Kenneth Grahame",
+        "Matilda by Roald Dahl", "The Little Prince by Antoine de Saint-Exupery",
+        "Stuart Little by E. B. White", "The Secret Garden by Frances Hodgson Burnett",
+        "Black Beauty by Anna Sewell", "The Tale of Peter Rabbit by Beatrix Potter",
+        "The Lion the Witch and the Wardrobe", "Anne of Green Gables by L. M. Montgomery",
+        "The Velveteen Rabbit by Margery Williams", "The Wonderful Wizard of Oz",
+    )),
+    ("ways to prepare for a job interview", (
+        "research the company carefully", "rehearse answers out loud",
+        "prepare thoughtful questions to ask", "review your resume details",
+        "arrive early at the location", "dress in neat professional clothes",
+        "bring copies of your resume", "plan your route in advance",
+        "practice a confident introduction", "note examples of past work",
+        "turn off your phone beforehand", "thank the interviewer politely",
+    )),
+    ("simple tips for learning a new language", (
+        "practice a few words daily", "listen to short native audio",
+        "keep a small vocabulary notebook", "speak simple phrases aloud",
+        "label household objects with words", "review old words each week",
+        "watch short shows with subtitles", "write a daily sentence",
+        "find a patient conversation partner", "read short children's stories",
+        "record yourself speaking clearly", "celebrate small weekly progress",
+    )),
+    ("ideas for a relaxing weekend", (
+        "take a slow morning walk", "visit a local public library",
+        "prepare a simple home meal", "call an old friend",
+        "read a short novel", "tidy one small corner of home",
+        "watch a gentle documentary", "plant a few herb seeds",
+        "bake a simple loaf of bread", "take a short bike ride",
+        "write a few journal pages", "enjoy tea on the balcony",
+    )),
+)
+
+_INSTR_CONTEXTS: tuple[str, ...] = (
+    "", " for a beginner", " for a busy weekday", " for a student",
+    " for a small apartment", " for a quick guide", " in plain language",
+    " for a short checklist", " for everyday use", " for a weekend",
+    " for a family", " for a class project", " for a friend",
+    " for a first attempt", " for a simple plan", " for a healthy routine",
+    " for a travel note", " for a budget plan", " for a calm routine",
+    " for a clear answer",
+)
+
+_INSTR_BULLET_FORMATS: tuple[str, ...] = (
+    "List exactly {n} {cat} as bullet points{ctx}. Reply with only the list and stop.",
+    "Give exactly {n} {cat} as bullet points{ctx}. Reply with only the list and stop.",
+    "As a bulleted list, name exactly {n} {cat}{ctx}. Stop after the last bullet.",
+    "Provide exactly {n} {cat} as bullet points, one per line{ctx}. Reply with only the list and stop.",
+    "Write exactly {n} bullet points naming {cat}{ctx}. Do not add any other text and stop.",
+    "List exactly {n} {cat} as bullet points{ctx}, then stop immediately.",
+    "Using bullet points, list exactly {n} {cat}{ctx}. Reply with just the list.",
+    "Show exactly {n} {cat} as bullet points{ctx}. Answer with the list only.",
+)
+
+_INSTR_NUMBERED_FORMATS: tuple[str, ...] = (
+    "List exactly {n} {cat} as a numbered list{ctx}. Reply with only the list and stop.",
+    "Give exactly {n} {cat} in a numbered list{ctx}. Reply with only the list and stop.",
+    "As a numbered list, name exactly {n} {cat}{ctx}. Stop after the last item.",
+    "Provide exactly {n} {cat} as numbered items, one per line{ctx}. Reply with only the list and stop.",
+    "Write exactly {n} numbered points naming {cat}{ctx}. Do not add any other text and stop.",
+    "List exactly {n} {cat} using numbers{ctx}, then stop immediately.",
+    "Using a numbered list, list exactly {n} {cat}{ctx}. Reply with just the list.",
+    "Show exactly {n} {cat} as numbered items{ctx}. Answer with the list only.",
+)
+
+_INSTR_ONE_SENTENCE_FACTS: tuple[tuple[str, str], ...] = (
+    ("photosynthesis", "Photosynthesis is how green plants use sunlight, water, and carbon dioxide to make food."),
+    ("gravity", "Gravity is the force that pulls objects with mass toward one another."),
+    ("evaporation", "Evaporation is the process where liquid water changes into water vapor."),
+    ("the water cycle", "The water cycle describes water moving between the ground, oceans, and air."),
+    ("a habitat", "A habitat is the natural place where a plant or animal lives and finds food."),
+    ("recycling", "Recycling is the process of collecting used materials and turning them into new products."),
+    ("a food chain", "A food chain shows how energy moves from plants through animals that eat them."),
+    ("a magnet", "A magnet is an object that can attract certain metals such as iron and nickel."),
+    ("a river", "A river is a large natural stream of fresh water flowing toward a lake or ocean."),
+    ("a glacier", "A glacier is a large mass of slow moving ice formed from packed snow over many years."),
+    ("the moon", "The moon is Earth's natural satellite that orbits our planet and reflects sunlight."),
+    ("a volcano", "A volcano is an opening in Earth's surface where hot rock and gas can escape."),
+    ("a seed", "A seed is a small plant structure that can grow into a new plant when conditions are right."),
+    ("a cloud", "A cloud is a visible collection of tiny water droplets or ice crystals floating in the air."),
+    ("a battery", "A battery stores chemical energy and releases it as electrical energy for devices."),
+    ("a shadow", "A shadow is a dark area created when an object blocks light from reaching a surface."),
+    ("a map", "A map is a drawing that shows the layout of places, roads, and land features."),
+    ("a thermometer", "A thermometer is a tool that measures temperature and displays the result."),
+    ("a compass", "A compass is an instrument that uses a magnetic needle to show direction."),
+    ("a library", "A library is a place where people can read, borrow, and study books and other materials."),
+    ("a pulley", "A pulley is a simple machine with a wheel and rope that helps lift heavy objects."),
+    ("a bridge", "A bridge is a structure built to carry people and vehicles across an obstacle."),
+    ("a farm", "A farm is an area of land used to grow crops and raise animals for food."),
+    ("a dictionary", "A dictionary is a reference book that lists words and explains their meanings."),
+    ("a calendar", "A calendar is a system for organizing days, weeks, and months of the year."),
+    ("a garden", "A garden is a piece of land where flowers, vegetables, or herbs are grown."),
+    ("a telescope", "A telescope is an optical tool that makes distant objects appear larger and clearer."),
+    ("a microphone", "A microphone is a device that captures sound waves and converts them into signals."),
+    ("a lighthouse", "A lighthouse is a tall tower with a bright light that helps ships find their way."),
+    ("a compass rose", "A compass rose is a drawing on a map that shows the directions north, south, east, and west."),
+)
+
+_INSTR_ONE_SENTENCE_FORMATS: tuple[str, ...] = (
+    "Explain {topic} in exactly one sentence{ctx}. Reply with one sentence and stop.",
+    "Describe {topic} in one sentence{ctx}. Reply with only that sentence.",
+    "Tell me about {topic} in a single sentence{ctx}. Stop after one sentence.",
+    "Answer in exactly one sentence: what is {topic}?{ctx} Reply with one sentence only.",
+    "Give one concise sentence explaining {topic}{ctx}. Reply with only that sentence and stop.",
+    "Summarize {topic} in one sentence{ctx}. Reply with only the sentence.",
+    "Define {topic} using exactly one short sentence{ctx}. Stop after that sentence.",
+    "In one sentence only, explain {topic}{ctx}. Reply with just the sentence.",
+)
+
+_INSTR_REWRITE_PAIRS: tuple[tuple[str, str], ...] = (
+    ("Send me the report now.", "Please send me the report when you have a moment."),
+    ("Give me the password immediately.", "Could you please share the password when convenient?"),
+    ("Fix this bug today.", "Could you please fix this bug today if you have time?"),
+    ("Call me back right away.", "Please call me back when you get a chance."),
+    ("Bring me some coffee.", "Would you kindly bring me some coffee when you can?"),
+    ("Move your car from my spot.", "Could you please move your car from my spot?"),
+    ("I need the files now.", "Please share the files with me as soon as you can."),
+    ("Explain this again.", "Could you please explain that again when you have a moment?"),
+    ("Close the window.", "Please close the window if you do not mind."),
+    ("Reply to my email.", "Could you please reply to my email when convenient?"),
+    ("Turn down the music.", "Would you please turn down the music a little?"),
+    ("Lend me your pen.", "Could I please borrow your pen for a moment?"),
+    ("Wait for me outside.", "Please wait for me outside if that works for you."),
+    ("Check my work.", "Could you please check my work when you have time?"),
+    ("Cancel the meeting.", "Please cancel the meeting if you think that is best."),
+    ("Open the door.", "Could you please open the door when you can?"),
+    ("Finish the draft tonight.", "Could you please finish the draft tonight if possible?"),
+    ("Stop talking so loudly.", "Would you please speak a little more quietly?"),
+    ("Send the invoice again.", "Could you please send the invoice again when convenient?"),
+    ("Meet me at noon.", "Would you be able to meet me at noon if that works?"),
+)
+
+_INSTR_REWRITE_FORMATS: tuple[str, ...] = (
+    "Rewrite this to sound more polite: '{src}'. Reply with only the rewritten sentence and stop.",
+    "Make this request polite: '{src}'. Reply with one sentence only and stop.",
+    "Rewrite the following request in a polite tone: '{src}'. Stop after one sentence.",
+    "Change this message to be more polite without changing its meaning: '{src}'. Reply with only the rewrite.",
+    "Rephrase this politely in one sentence: '{src}'. Reply with the sentence only and stop.",
+    "Write a polite version of: '{src}'. Reply with exactly one sentence and stop.",
+)
+
+_INSTR_SUMMARIZE_PAIRS: tuple[tuple[str, str], ...] = (
+    ("The library will close early at 5 PM on Friday for roof repairs and reopen Monday at 9 AM.",
+     "The library will close early Friday for roof repairs and reopen Monday morning."),
+    ("The city bus route will change next month to serve the new hospital and the central market.",
+     "The city bus route will change next month to reach the hospital and market."),
+    ("A heavy storm delayed the evening train by almost two hours, and passengers waited inside the station.",
+     "A storm delayed the evening train by nearly two hours while passengers waited inside."),
+    ("The school gym will host a science fair on Saturday, and students will present more than thirty projects.",
+     "The school gym will host a science fair Saturday featuring over thirty student projects."),
+    ("The bakery opens at seven every morning, sells fresh bread until noon, and closes on Sundays.",
+     "The bakery opens daily at seven, sells bread until noon, and closes Sundays."),
+    ("Volunteers collected old coats this week and will give them to families before the cold weather arrives.",
+     "Volunteers collected old coats to give to families before the cold weather arrives."),
+    ("The museum added a new wing with ancient pottery and plans to open it to visitors next spring.",
+     "The museum added a pottery wing that will open to visitors next spring."),
+    ("Rainfall was above average this spring, so local farmers expect a strong wheat harvest this year.",
+     "Above average spring rainfall has local farmers expecting a strong wheat harvest."),
+    ("The community garden needs more helpers on weekends to water plants and repair wooden beds.",
+     "The community garden needs weekend volunteers to water plants and repair beds."),
+    ("A new bicycle lane will open downtown next month and connect the park to the train station.",
+     "A new downtown bicycle lane will open next month linking the park to the station."),
+    ("The town council voted to extend park hours during summer and add more lights along the paths.",
+     "The town council extended summer park hours and added lights along the paths."),
+    ("Students raised money for new classroom books by selling handmade cards at the spring festival.",
+     "Students raised money for classroom books by selling handmade cards at the festival."),
+    ("The ferry will run every thirty minutes this weekend because many visitors are expected at the island.",
+     "The ferry will run every thirty minutes this weekend for the many island visitors."),
+    ("A local repair shop fixed forty broken bicycles last month and donated ten of them to children.",
+     "A repair shop fixed forty bicycles last month and donated ten to children."),
+    ("The weather service predicts clear skies tomorrow morning followed by light rain in the late afternoon.",
+     "The weather service predicts clear skies tomorrow morning and light rain in the afternoon."),
+    ("The new grocery store will open on Main Street in October and hire about fifty local workers.",
+     "A new grocery store will open on Main Street in October and hire about fifty workers."),
+    ("The firefighters visited three schools this week to teach children about kitchen safety and smoke alarms.",
+     "Firefighters visited three schools to teach children about kitchen safety and smoke alarms."),
+    ("The river trail reopened after repairs, and hikers can now cross the new wooden footbridge.",
+     "The river trail reopened after repairs with a new wooden footbridge for hikers."),
+    ("A winter coat drive at the community center will continue through the end of the month.",
+     "A community center coat drive will continue through the end of the month."),
+    ("The orchestra will perform a free concert in the park on Sunday evening and welcome families.",
+     "The orchestra will give a free family concert in the park on Sunday evening."),
+)
+
+_INSTR_SUMMARIZE_FORMATS: tuple[str, ...] = (
+    "Summarize the following in exactly one sentence: {src} Reply with one sentence and stop.",
+    "Give a one sentence summary of this passage: {src} Reply with only the sentence.",
+    "Summarize this text in a single sentence and stop: {src}",
+    "In exactly one sentence, summarize: {src} Reply with the sentence only.",
+    "Write one concise sentence that summarizes this passage: {src} Stop after one sentence.",
+    "Provide a one sentence summary of: {src} Reply with one sentence and nothing else.",
+)
+
+_INSTR_SYSTEM_SENTENCE_PROMPTS: tuple[str, ...] = (
+    "You are a concise, friendly assistant who answers in one sentence.",
+    "You are a concise, friendly assistant who always answers in exactly one sentence.",
+    "You must reply with one short sentence and then stop.",
+    "You are a helpful tutor who answers each question in one sentence.",
+    "Always answer the user using exactly one sentence.",
+    "You are a calm assistant who answers every question in a single sentence.",
+    "You are a direct assistant who replies in one sentence only and then stops.",
+    "You are a patient teacher who explains things in exactly one sentence.",
+)
+
+_INSTR_SYSTEM_BULLET_PROMPTS: tuple[str, ...] = (
+    "You are a helpful assistant who always answers with exactly 2 bullet points.",
+    "You must answer using exactly 2 bullet points and nothing else.",
+    "You are a list making assistant who replies with exactly 2 bullet points.",
+    "Always reply with exactly two bullet points and then stop.",
+)
+
+
+def _count_sentences(text: str) -> int:
+    s = (text or "").strip()
+    if not s:
+        return 0
+    parts = [p for p in re.split(r"(?<=[.!?])\s+", s) if p.strip()]
+    return len(parts)
+
+
+def validate_instruction_drill_row(row: dict[str, Any]) -> bool:
+    """Validate one generated instruction drill's structural constraints."""
+    prompt = _clean_text(row.get("prompt"))
+    response = _clean_text(row.get("response"))
+    kind = str(row.get("kind") or "").strip()
+    if not prompt or not response or not kind:
+        return False
+    if not re.search(r"\b(?:stop|only|nothing else|just the)\b", prompt, re.IGNORECASE):
+        return False
+    expected_n = int(row.get("expected_list_count") or 0)
+    if kind in ("bullets", "numbered"):
+        lines = [ln.strip() for ln in response.splitlines() if ln.strip()]
+        if len(lines) != expected_n or expected_n < 1:
+            return False
+        items: list[str] = []
+        if kind == "bullets":
+            for ln in lines:
+                m = re.match(r"^-\s+(.+)$", ln)
+                if not m:
+                    return False
+                items.append(m.group(1).strip())
+        else:
+            for idx, ln in enumerate(lines, start=1):
+                m = re.match(r"^(\d+)\.\s+(.+)$", ln)
+                if not m or int(m.group(1)) != idx:
+                    return False
+                items.append(m.group(2).strip())
+        if any(not it for it in items):
+            return False
+        norm_items = [re.sub(r"\s+", " ", it.lower()).strip() for it in items]
+        if len(set(norm_items)) != len(norm_items):
+            return False
+    elif kind == "rewrite":
+        if _count_sentences(response) != 1 or not response.rstrip().endswith((".", "!", "?")):
+            return False
+        if not re.search(
+            r"\b(?:please|could you|would you|kindly|thank you)\b", response, re.IGNORECASE
+        ):
+            return False
+    elif kind == "system_prompt":
+        system = str(row.get("system") or "").lower()
+        if not system:
+            return False
+        if "bullet" in system:
+            lines = [ln.strip() for ln in response.splitlines() if ln.strip()]
+            if len(lines) != expected_n or expected_n < 1:
+                return False
+            for ln in lines:
+                if not re.match(r"^-\s+.+$", ln):
+                    return False
+        elif "one sentence" in system or "single sentence" in system or "1 sentence" in system:
+            if _count_sentences(response) != 1:
+                return False
+        else:
+            if _count_sentences(response) != 1:
+                return False
+    else:
+        # one_sentence and summarize both require exactly one sentence.
+        if _count_sentences(response) != 1 or not response.rstrip().endswith((".", "!", "?")):
+            return False
+    return True
+
+
+def iter_instruction_drills(
+    seed: int = 42, count: int = 0
+) -> Iterator[dict[str, Any]]:
+    """Yield deterministic instruction-following drills for Stage 3a/3b replay.
+
+    Covers exact bullet/numbered counts with unique list items, one-sentence
+    limits, polite rewrite, single-sentence summarize, and system-prompt
+    adherence, always with explicit concise stop instructions. Seeded per run;
+    `count` <= 0 yields indefinitely.
+    """
+    rng = random.Random(int(seed))
+    emitted = 0
+    seen_prompts: set[str] = set()
+
+    def _unique_prompt(make_prompt: Callable[[], tuple[dict[str, Any], str]]) -> dict[str, Any]:
+        for _attempt in range(200):
+            row, prompt = make_prompt()
+            if prompt not in seen_prompts:
+                seen_prompts.add(prompt)
+                return row
+        row, prompt = make_prompt()
+        prompt = f"{prompt} Focus on example {len(seen_prompts)}."
+        seen_prompts.add(prompt)
+        row["prompt"] = prompt
+        return row
+
+    while count <= 0 or emitted < count:
+        kind_choice = rng.choice(
+            ("bullets", "numbered", "one_sentence", "rewrite", "summarize", "system_prompt")
+        )
+
+        def _make() -> tuple[dict[str, Any], str]:
+            if kind_choice in ("bullets", "numbered"):
+                n = rng.randint(2, 5)
+                cat, pool = rng.choice(_INSTR_LIST_CATEGORIES)
+                items = rng.sample(list(pool), n)
+                ctx = rng.choice(_INSTR_CONTEXTS)
+                fmt = rng.choice(
+                    _INSTR_BULLET_FORMATS if kind_choice == "bullets" else _INSTR_NUMBERED_FORMATS
+                )
+                prompt = fmt.format(n=n, cat=cat, ctx=ctx)
+                if kind_choice == "bullets":
+                    response = "\n".join(f"- {it}" for it in items)
+                else:
+                    response = "\n".join(
+                        f"{i}. {it}" for i, it in enumerate(items, start=1)
+                    )
+                row = {
+                    "prompt": prompt,
+                    "response": response,
+                    "kind": kind_choice,
+                    "system": "",
+                    "expected_list_count": n,
+                    "expected_sentences": 0,
+                }
+                return row, prompt
+            if kind_choice == "one_sentence":
+                topic, sentence = rng.choice(_INSTR_ONE_SENTENCE_FACTS)
+                ctx = rng.choice(_INSTR_CONTEXTS)
+                fmt = rng.choice(_INSTR_ONE_SENTENCE_FORMATS)
+                prompt = fmt.format(topic=topic, ctx=ctx)
+                row = {
+                    "prompt": prompt,
+                    "response": sentence,
+                    "kind": "one_sentence",
+                    "system": "",
+                    "expected_list_count": 0,
+                    "expected_sentences": 1,
+                }
+                return row, prompt
+            if kind_choice == "rewrite":
+                src, polite = rng.choice(_INSTR_REWRITE_PAIRS)
+                fmt = rng.choice(_INSTR_REWRITE_FORMATS)
+                prompt = fmt.format(src=src)
+                row = {
+                    "prompt": prompt,
+                    "response": polite,
+                    "kind": "rewrite",
+                    "system": "",
+                    "expected_list_count": 0,
+                    "expected_sentences": 1,
+                }
+                return row, prompt
+            if kind_choice == "summarize":
+                passage, summary = rng.choice(_INSTR_SUMMARIZE_PAIRS)
+                fmt = rng.choice(_INSTR_SUMMARIZE_FORMATS)
+                prompt = fmt.format(src=passage)
+                row = {
+                    "prompt": prompt,
+                    "response": summary,
+                    "kind": "summarize",
+                    "system": "",
+                    "expected_list_count": 0,
+                    "expected_sentences": 1,
+                }
+                return row, prompt
+            # system_prompt adherence
+            if rng.random() < 0.30:
+                system = rng.choice(_INSTR_SYSTEM_BULLET_PROMPTS)
+                cat, pool = rng.choice(_INSTR_LIST_CATEGORIES)
+                items = rng.sample(list(pool), 2)
+                prompt = (
+                    f"List two {cat} as bullet points. Reply with only the list and stop."
+                )
+                response = "\n".join(f"- {it}" for it in items)
+                row = {
+                    "prompt": prompt,
+                    "response": response,
+                    "kind": "system_prompt",
+                    "system": system,
+                    "expected_list_count": 2,
+                    "expected_sentences": 0,
+                }
+                return row, prompt
+            topic, sentence = rng.choice(_INSTR_ONE_SENTENCE_FACTS)
+            system = rng.choice(_INSTR_SYSTEM_SENTENCE_PROMPTS)
+            prompt = f"What is {topic}? Reply with exactly one sentence and stop."
+            row = {
+                "prompt": prompt,
+                "response": sentence,
+                "kind": "system_prompt",
+                "system": system,
+                "expected_list_count": 0,
+                "expected_sentences": 1,
+            }
+            return row, prompt
+
+        row = _unique_prompt(_make)
+        emitted += 1
+        yield row
+
+
+def format_instruction_row(
+    row: dict[str, Any],
+    tokenizer,
+    source_tag: str = "instruction_drills",
+    max_assistant_tokens: int = 384,
+    max_total_tokens: int = 2048,
+    contamination_filter: Optional[ContaminationFilter] = None,
+    filter_slop: bool = True,
+    english_only: bool = True,
+    **_: Any,
+) -> Optional[tuple[dict[str, Any], int, int]]:
+    """Format one instruction drill into a ChatML row with 8-80 token answers."""
+    if not validate_instruction_drill_row(row):
+        return None
+    prompt = _clean_text(row.get("prompt"))
+    response = _clean_text(row.get("response"))
+    system = _clean_text(row.get("system"))
+    if not prompt or not response:
+        return None
+    if _has_forbidden_tokens(prompt) or _has_forbidden_tokens(response):
+        return None
+    if system and _has_forbidden_tokens(system):
+        return None
+    if _MATH_COT_RE.search(prompt) or _MATH_COT_RE.search(response):
+        return None
+    if contamination_filter is not None and contamination_filter.is_contaminated(prompt):
+        return None
+    answer_toks = count_tokens(tokenizer, response)
+    if answer_toks < 8 or answer_toks > 80:
+        return None
+    if has_degenerate_repetition(response):
+        return None
+    msgs: list[dict[str, str]] = []
+    if system:
+        msgs.append({"role": "system", "content": system})
+    msgs.extend(
+        [
+            {"role": "user", "content": prompt},
+            {"role": "assistant", "content": response},
+        ]
+    )
+    out = _finalize_chatml_record(
+        msgs,
+        source_tag,
+        tokenizer,
+        max_assistant_tokens,
+        max_total_tokens,
+        contamination_filter,
+        filter_slop=filter_slop,
+        english_only=english_only,
+        has_think=False,
+    )
+    if out is not None:
+        out[0]["drill_kind"] = str(row.get("kind") or "")
+    return out
 
 
 # ---------------------------------------------------------------------------
@@ -1814,7 +2860,20 @@ def verify_formatted_outcome(
 # Formatters take (row, tokenizer, source_tag=..., max_assistant_tokens=...,
 # max_total_tokens=..., contamination_filter=...).
 
+def _default_instruction_3a_factory() -> Iterator[dict[str, Any]]:
+    return iter_instruction_drills(seed=_HF_STREAM_SEED)
+
+
+def _default_instruction_3b_factory() -> Iterator[dict[str, Any]]:
+    return iter_instruction_drills(seed=_HF_STREAM_SEED ^ 0x3B)
+
+
+def _default_arithmetic_factory() -> Iterator[dict[str, Any]]:
+    return iter_arithmetic_drills(seed=_HF_STREAM_SEED)
+
+
 _STAGE3A_SOURCES: list[tuple[str, Callable[[], Iterator[dict]], Callable, int]] = [
+    ("instruction_drills", _default_instruction_3a_factory, format_instruction_row, 10_000),
     ("tulu3", _iter_tulu3, format_messages_row, 30_000),
     ("smoltalk", _iter_smoltalk, format_messages_row, 20_000),
     ("smoltalk2_openhermes", _iter_smoltalk2_split("OpenHermes_2.5_no_think"), format_messages_row, 15_000),
@@ -1825,7 +2884,10 @@ _STAGE3A_SOURCES: list[tuple[str, Callable[[], Iterator[dict]], Callable, int]] 
 
 _STAGE3B_SOURCES: list[tuple[str, Callable[[], Iterator[dict]], Callable, int]] = [
     # Tier 1: Python-generated exact arithmetic drills (eval_task="gsm8k").
-    ("arithmetic_tier1", lambda: iter_arithmetic_drills(seed=_HF_STREAM_SEED), format_arithmetic_row, 8_000),
+    ("arithmetic_tier1", _default_arithmetic_factory, format_arithmetic_row, 8_000),
+    # Small instruction-following replay (eval_task="chat") to keep stop/list
+    # behavior anchored during Stage 3b as well.
+    ("instruction_drills", _default_instruction_3b_factory, format_instruction_row, 1_500),
     # Tier 2: short 1-step word problems (eval_task="gsm8k", <=256 assistant tokens).
     ("svamp", _iter_svamp, format_svamp_row, 700),
     ("metamath", _iter_metamath, format_metamath_row, 40_000),
@@ -1848,6 +2910,7 @@ _STAGE3B_LEGACY_SOURCES: list[tuple[str, Callable[[], Iterator[dict]], Callable,
 # (eval_task, tier) stamped onto every Stage 3b row by build_stage_dataset.
 _STAGE3B_ROW_META: dict[str, tuple[str, int]] = {
     "arithmetic_tier1": ("gsm8k", 1),
+    "instruction_drills": ("chat", 2),
     "svamp": ("gsm8k", 2),
     "metamath": ("gsm8k", 2),
     "orca_math": ("gsm8k", 2),
@@ -1863,10 +2926,30 @@ _STAGE3B_ROW_META: dict[str, tuple[str, int]] = {
 # min(--max-assistant-tokens, tier cap), so a stricter global cap always wins.
 _STAGE3B_ASSISTANT_CAPS: dict[str, int] = {
     "arithmetic_tier1": 256,
+    "instruction_drills": 128,
     "svamp": 256,
     "metamath": 256,
     "orca_math": 256,
     "gsm8k": 384,
+}
+
+# Kept-row quotas per source / tier implement the difficulty ladder so tier-2
+# metamath/orca cannot swamp real tier-3 gsm8k and svamp/gsm8k keep a real share.
+_STAGE3A_KEPT_QUOTAS: dict[str, int] = {
+    "instruction_drills": 8_000,
+}
+_STAGE3B_KEPT_QUOTAS: dict[str, int] = {
+    "arithmetic_tier1": 6_000,
+    "instruction_drills": 1_500,
+    "svamp": 700,
+    "metamath": 4_500,
+    "orca_math": 3_500,
+    "gsm8k": 7_473,
+}
+_STAGE3B_TIER_QUOTAS: dict[int, int] = {
+    1: 6_000,
+    2: 10_200,
+    3: 7_473,
 }
 
 
@@ -1901,6 +2984,32 @@ def _normalized_prompt_key(rec: dict[str, Any]) -> Optional[str]:
     return hashlib.sha256("\n".join(user_parts).encode("utf-8")).hexdigest()
 
 
+def _last_user_content(rec: dict[str, Any]) -> str:
+    msgs = rec.get("messages")
+    if not isinstance(msgs, list):
+        return ""
+    last = ""
+    for m in msgs:
+        if isinstance(m, dict) and str(m.get("role", "")).strip().lower() == "user":
+            last = _normalize_newlines(m.get("content"))
+    return last
+
+
+def attach_stage3b_grpo_prompt(rec: dict[str, Any]) -> dict[str, Any]:
+    """Attach `formatted_prompt` so stage3b->GRPO preserves a single suffix.
+
+    train_grpo.py uses `formatted_prompt` verbatim when present instead of
+    calling format_task_prompt again, preventing double-wrapped instructions.
+    """
+    user_prompt = _last_user_content(rec)
+    eval_task = str(rec.get("eval_task") or "").strip()
+    if user_prompt and eval_task and eval_task != "chat":
+        rec["formatted_prompt"] = format_task_prompt_once(eval_task, user_prompt)
+    else:
+        rec["formatted_prompt"] = user_prompt
+    return rec
+
+
 def build_stage_dataset(
     stage: str,
     out_dir: Path,
@@ -1933,7 +3042,7 @@ def build_stage_dataset(
     """
     if stage == "3a":
         sources = list(_STAGE3A_SOURCES)
-        default_max_assistant = 512
+        default_max_assistant = 384
     elif stage == "3b":
         sources = list(_STAGE3B_SOURCES)
         wanted = {str(t).strip() for t in include_sources if str(t).strip()}
@@ -1976,6 +3085,11 @@ def build_stage_dataset(
         "source_errors": [],
         "source_error_count": 0,
         "dedup_dropped": 0,
+        "quota_dropped": 0,
+        "tier_quotas": (
+            {str(k): int(v) for k, v in _STAGE3B_TIER_QUOTAS.items()}
+            if stage == "3b" else {}
+        ),
     }
     verify_stats = {
         "passed": 0,
@@ -1991,6 +3105,8 @@ def build_stage_dataset(
     total_seen = 0
     total_kept = 0
     total_dedup_dropped = 0
+    total_quota_dropped = 0
+    tier_kept: Counter[int] = Counter()
     assistant_lens: list[int] = []
     total_lens: list[int] = []
     t0 = time.time()
@@ -2020,6 +3136,16 @@ def build_stage_dataset(
         cap = max_per_source if max_per_source is not None else default_cap
         if limit and cap > limit:
             cap = limit
+        kept_quotas = _STAGE3A_KEPT_QUOTAS if stage == "3a" else _STAGE3B_KEPT_QUOTAS
+        kept_quota = kept_quotas.get(tag)
+        if kept_quota is not None and max_per_source is not None:
+            kept_quota = min(kept_quota, cap)
+        meta = _STAGE3B_ROW_META.get(tag) if stage == "3b" else None
+        source_tier = meta[1] if meta is not None else None
+        tier_quota = (
+            _STAGE3B_TIER_QUOTAS.get(source_tier)
+            if stage == "3b" and source_tier is not None else None
+        )
         # Staged curriculum: per-source assistant-token cap. The effective cap is
         # min(global --max-assistant-tokens, tier cap), so a stricter global cap
         # always wins and legacy sources keep the global cap.
@@ -2034,7 +3160,14 @@ def build_stage_dataset(
         reject_reasons: Counter[str] = Counter()
         stream: Any = None
         try:
-            stream = iter_factory()
+            if tag == "arithmetic_tier1" and iter_factory is _default_arithmetic_factory:
+                stream = iter_arithmetic_drills(seed=seed)
+            elif tag == "instruction_drills" and iter_factory is _default_instruction_3a_factory:
+                stream = iter_instruction_drills(seed=(seed ^ 0x3B) if stage == "3b" else seed)
+            elif tag == "instruction_drills" and iter_factory is _default_instruction_3b_factory:
+                stream = iter_instruction_drills(seed=(seed ^ 0x3B) if stage == "3b" else seed)
+            else:
+                stream = iter_factory()
             open_streams.append(stream)
         except Exception as exc:
             msg = f"{type(exc).__name__}: {exc}"
@@ -2050,6 +3183,10 @@ def build_stage_dataset(
         try:
             for row in stream:
                 if src_seen >= cap:
+                    break
+                if kept_quota is not None and src_kept >= kept_quota:
+                    break
+                if tier_quota is not None and tier_kept[source_tier] >= tier_quota:
                     break
                 src_seen += 1
                 total_seen += 1
@@ -2082,10 +3219,11 @@ def build_stage_dataset(
                     continue
                 if stage == "3b":
                     # Stamp the explicit eval_task + tier contract on every 3b row.
-                    meta = _STAGE3B_ROW_META.get(tag)
                     if meta is not None:
-                        rec["eval_task"] = meta[0]
+                        if not rec.get("eval_task"):
+                            rec["eval_task"] = meta[0]
                         rec["tier"] = meta[1]
+                        attach_stage3b_grpo_prompt(rec)
                 if verify_outcomes and not verify_formatted_outcome(
                     tag,
                     row,
@@ -2098,9 +3236,20 @@ def build_stage_dataset(
                     continue
                 if pkey is not None:
                     seen_prompt_keys.add(pkey)
+                if kept_quota is not None and src_kept >= kept_quota:
+                    total_quota_dropped += 1
+                    continue
+                if (
+                    tier_quota is not None
+                    and tier_kept[source_tier] >= tier_quota
+                ):
+                    total_quota_dropped += 1
+                    continue
                 buffer.append((rec, a_tok, t_tok))
                 src_kept += 1
                 src_total_tokens += int(t_tok)
+                if source_tier is not None:
+                    tier_kept[source_tier] += 1
                 if len(buffer) >= shuffle_buffer:
                     _flush_buffer()
         except Exception as exc:
@@ -2118,6 +3267,7 @@ def build_stage_dataset(
             "kept": src_kept,
             "pass_rate": round(src_kept / float(src_seen), 4) if src_seen else 0.0,
             "tokens": src_total_tokens,
+            "kept_quota": kept_quota,
             "reject_reasons": dict(reject_reasons),
         }
         if verbose:
@@ -2148,6 +3298,8 @@ def build_stage_dataset(
         "kept": total_kept,
         "pass_rate": round(total_kept / float(total_seen), 4) if total_seen else 0.0,
         "dedup_dropped": total_dedup_dropped,
+        "quota_dropped": total_quota_dropped,
+        "tier_kept": {str(k): int(v) for k, v in sorted(tier_kept.items())},
         "assistant_token_percentiles": _token_percentiles(assistant_lens),
         "total_token_percentiles": _token_percentiles(total_lens),
         "total_tokens": sum(total_lens),
@@ -2561,18 +3713,44 @@ _RAW_TEXT_SOURCE_TAG = "raw_text_replay"
 _MC_SOURCE_TAG = "mc_replay"
 
 
-def _fit_text_to_token_budget(tokenizer, text: str, max_tokens: int) -> Optional[str]:
-    """Return text within the token budget (truncated on a token boundary when the
-    tokenizer can decode), or None when it cannot be fit."""
+_SENTENCE_BOUNDARY_RE = re.compile(r"[.!?]+[\"')\]]*(?:\s+|$)|\n+")
+
+
+def _fit_text_to_token_budget(
+    tokenizer, text: str, max_tokens: int, min_tokens: int = 0
+) -> Optional[str]:
+    """Fit raw text within max_tokens by cutting at the LAST sentence boundary.
+
+    Never returns a mid-sentence chop. When the text already fits it is returned
+    unchanged. When it must be cut, the longest sentence-boundary prefix within
+    max_tokens is chosen; if that prefix has fewer than min_tokens (or no
+    sentence boundary fits), None is returned so the caller rejects instead of
+    appending EOS after a chopped fragment.
+    """
     n = count_tokens(tokenizer, text)
     if n <= max_tokens:
         return text
-    decode = getattr(tokenizer, "decode", None)
-    if not callable(decode):
+    bounds = [m.end() for m in _SENTENCE_BOUNDARY_RE.finditer(text) if m.end() > 0]
+    if not bounds:
         return None
-    ids = tokenizer.encode(text, add_special_tokens=False)[:max_tokens]
-    fitted = _clean_text(decode(ids, skip_special_tokens=False))
-    return fitted or None
+    lo, hi = 0, len(bounds) - 1
+    best: Optional[str] = None
+    while lo <= hi:
+        mid = (lo + hi + 1) // 2
+        cand = text[: bounds[mid]].rstrip()
+        if not cand:
+            lo = mid + 1
+            continue
+        if count_tokens(tokenizer, cand) <= max_tokens:
+            best = cand
+            lo = mid + 1
+        else:
+            hi = mid - 1
+    if best is None:
+        return None
+    if min_tokens and count_tokens(tokenizer, best) < min_tokens:
+        return None
+    return best
 
 
 def _iter_raw_text_file_rows(paths: Iterable[str]) -> Iterator[str]:
@@ -2637,25 +3815,31 @@ def iter_raw_text_replay_rows(
     seen_texts: set[str] = set()
 
     def _emit(text: str) -> Optional[dict[str, Any]]:
-        text = _clean_text(text)
-        if not text:
+        text = _normalize_newlines(text)
+        base, _had_eos = _split_trailing_eos(text, eos_token)
+        if not base.strip():
             _reject("empty")
             return None
-        if _has_forbidden_tokens(text):
+        if _has_forbidden_tokens(base):
             _reject("forbidden_tokens")
             return None
-        if has_degenerate_repetition(text):
+        if has_degenerate_repetition(base):
             _reject("degenerate_repetition")
             return None
-        n = count_tokens(tokenizer, text)
+        n = count_tokens(tokenizer, base)
         if n < min_tokens:
             _reject("too_short")
             return None
-        fitted = _fit_text_to_token_budget(tokenizer, text, max(1, max_tokens - eos_toks))
+        fitted = _fit_text_to_token_budget(
+            tokenizer,
+            base,
+            max(1, max_tokens - eos_toks),
+            min_tokens=min_tokens,
+        )
         if fitted is None:
             _reject("too_long")
             return None
-        fitted = _clean_text(fitted)
+        fitted = _normalize_newlines(fitted).strip()
         if not fitted:
             _reject("empty")
             return None
@@ -2668,8 +3852,8 @@ def iter_raw_text_replay_rows(
             return None
         if norm:
             seen_texts.add(norm)
-        final_text = fitted + eos_suffix
-        if _has_forbidden_tokens(final_text.split("<|endoftext|>")[0]):
+        final_text = fitted + eos_suffix if append_eos else fitted
+        if eos_suffix and final_text.count(eos_token) != 1:
             _reject("forbidden_tokens")
             return None
         return {"raw_text": final_text, "source": _RAW_TEXT_SOURCE_TAG}
@@ -2682,7 +3866,7 @@ def iter_raw_text_replay_rows(
         return
     if hf_dataset:
         for row in _stream_hf(hf_dataset, hf_config, hf_split, seed=seed):
-            rec = _emit(_clean_text(row.get(hf_field)))
+            rec = _emit(_normalize_newlines(row.get(hf_field)))
             if rec is not None:
                 yield rec
 
@@ -2693,52 +3877,52 @@ def _mc_hellaswag(row: dict[str, Any]) -> Optional[tuple[str, str]]:
     eval_mc builds `_clean_hellaswag(f"{activity}: {ctx_a} {ctx_b.capitalize()}")`
     and scores choices as `" " + _clean_hellaswag(ending)`.
     """
-    activity = _clean_text(row.get("activity_label"))
-    ctx_a = _clean_text(row.get("ctx_a"))
-    ctx_b = _clean_text(row.get("ctx_b")).capitalize()
+    activity = _normalize_newlines(row.get("activity_label"))
+    ctx_a = _normalize_newlines(row.get("ctx_a"))
+    ctx_b = _normalize_newlines(row.get("ctx_b")).capitalize()
     endings = row.get("endings") or []
     try:
         label = int(row.get("label"))
     except (TypeError, ValueError):
         return None
-    if not (ctx_a or ctx_b) or not isinstance(endings, list) or not (0 <= label < len(endings)):
+    if not (ctx_a.strip() or ctx_b.strip()) or not isinstance(endings, list) or not (0 <= label < len(endings)):
         return None
-    raw_ctx = f"{activity}: {ctx_a} {ctx_b}" if activity else f"{ctx_a} {ctx_b}"
+    raw_ctx = f"{activity}: {ctx_a} {ctx_b}" if activity.strip() else f"{ctx_a} {ctx_b}"
     prompt = _clean_hellaswag(raw_ctx.strip())
-    completion = " " + _clean_hellaswag(_clean_text(endings[label]))
+    completion = " " + _clean_hellaswag(_normalize_newlines(endings[label]))
     return (prompt, completion) if prompt and completion.strip() else None
 
 
 def _mc_piqa(row: dict[str, Any]) -> Optional[tuple[str, str]]:
     """PIQA row -> eval_mc wrapper `Question: {goal}\nAnswer:` + leading space."""
-    goal = _clean_text(row.get("goal"))
-    sol1 = _clean_text(row.get("sol1"))
-    sol2 = _clean_text(row.get("sol2"))
+    goal = _normalize_newlines(row.get("goal"))
+    sol1 = _normalize_newlines(row.get("sol1"))
+    sol2 = _normalize_newlines(row.get("sol2"))
     try:
         label = int(row.get("label"))
     except (TypeError, ValueError):
         return None
-    if not goal or not sol1 or not sol2 or label not in (0, 1):
+    if not goal.strip() or not sol1.strip() or not sol2.strip() or label not in (0, 1):
         return None
     prompt = f"Question: {goal}\nAnswer:"
     completion = " " + (sol1 if label == 0 else sol2)
-    return (prompt, completion)
+    return (prompt, completion) if prompt.strip() and completion.strip() else None
 
 
 def _mc_arc(row: dict[str, Any]) -> Optional[tuple[str, str]]:
     """ARC row -> eval_mc wrapper `Question: {question}\nAnswer:` + leading-space gold text."""
-    q = _clean_text(row.get("question"))
+    q = _normalize_newlines(row.get("question"))
     choices = row.get("choices")
     if not isinstance(choices, dict):
         return None
     texts = choices.get("text") or []
     labels = choices.get("label") or []
-    key = _clean_text(row.get("answerKey"))
-    if not q or not texts or not key:
+    key = _normalize_newlines(row.get("answerKey"))
+    if not q.strip() or not texts or not key.strip():
         return None
     idx: Optional[int] = None
     for i, lab in enumerate(labels):
-        if _clean_text(lab) == key:
+        if _normalize_newlines(lab) == key:
             idx = i
             break
     if idx is None:
@@ -2749,17 +3933,17 @@ def _mc_arc(row: dict[str, Any]) -> Optional[tuple[str, str]]:
     if not (0 <= idx < len(texts)):
         return None
     prompt = f"Question: {q}\nAnswer:"
-    completion = " " + _clean_text(texts[idx])
+    completion = " " + _normalize_newlines(texts[idx])
     return (prompt, completion) if completion.strip() else None
 
 
 def _mc_winogrande(row: dict[str, Any]) -> Optional[tuple[str, str]]:
     """WinoGrande row -> eval_mc sentinel scoring convention (prefix+option / suffix)."""
-    sent = _clean_text(row.get("sentence"))
-    o1 = _clean_text(row.get("option1"))
-    o2 = _clean_text(row.get("option2"))
-    ans = _clean_text(row.get("answer"))
-    if not sent or not o1 or not o2 or ans not in ("1", "2"):
+    sent = _normalize_newlines(row.get("sentence"))
+    o1 = _normalize_newlines(row.get("option1"))
+    o2 = _normalize_newlines(row.get("option2"))
+    ans = _normalize_newlines(row.get("answer"))
+    if not sent.strip() or not o1.strip() or not o2.strip() or ans not in ("1", "2"):
         return None
     idx = sent.find("_")
     if idx == -1:
@@ -2768,15 +3952,15 @@ def _mc_winogrande(row: dict[str, Any]) -> Optional[tuple[str, str]]:
     gold_opt = o1 if ans == "1" else o2
     prompt = f"{prefix}{gold_opt}"
     completion = suffix
-    return (prompt, completion) if prompt and completion else None
+    return (prompt, completion) if prompt.strip() and completion.strip() else None
 
 
 def _mc_sciq(row: dict[str, Any]) -> Optional[tuple[str, str]]:
     """SciQ row -> eval_mc wrapper + leading-space completion (P1-4)."""
-    support = _clean_text(row.get("support"))
-    q = _clean_text(row.get("question"))
-    correct = _clean_text(row.get("correct_answer"))
-    if not support or not q or not correct:
+    support = _normalize_newlines(row.get("support"))
+    q = _normalize_newlines(row.get("question"))
+    correct = _normalize_newlines(row.get("correct_answer"))
+    if not support.strip() or not q.strip() or not correct.strip():
         return None
     prompt = f"{support.lstrip()}\nQuestion: {q}\nAnswer:"
     return (prompt, " " + correct)
@@ -2820,32 +4004,39 @@ def iter_mc_replay_rows(
     eos_toks = count_tokens(tokenizer, eos_suffix) if eos_suffix else 0
 
     def _emit(prompt: str, completion: str) -> Optional[dict[str, Any]]:
-        prompt = _clean_text(prompt)
-        completion = _clean_text(completion)
-        if not prompt or not completion:
+        # P1-3: normalize newlines ONLY. eval_mc completions deliberately carry
+        # leading/trailing whitespace (e.g. " freeze it", " was too big.");
+        # stripping here breaks prompt+completion parity and decontamination text.
+        prompt = _normalize_newlines(prompt)
+        completion = _normalize_newlines(completion)
+        if not prompt.strip() or not completion.strip():
             _reject("empty")
             return None
-        if _has_forbidden_tokens(prompt) or _has_forbidden_tokens(completion):
+        comp_base, had_eos = _split_trailing_eos(completion, eos_token)
+        if _has_forbidden_tokens(prompt) or _has_forbidden_tokens(comp_base):
+            _reject("forbidden_tokens")
+            return None
+        if append_eos:
+            final_completion = comp_base + eos_suffix if eos_suffix else comp_base
+        else:
+            final_completion = completion if had_eos else comp_base
+        if eos_suffix and final_completion.count(eos_token) > 1:
             _reject("forbidden_tokens")
             return None
         if (
             count_tokens(tokenizer, prompt)
-            + count_tokens(tokenizer, completion)
-            + eos_toks
+            + count_tokens(tokenizer, final_completion)
             > max_tokens
         ):
             _reject("too_long")
             return None
         if contamination_filter is not None and (
             contamination_filter.is_contaminated(prompt)
-            or contamination_filter.is_contaminated(completion)
-            or contamination_filter.is_contaminated(f"{prompt}{completion}")
+            or contamination_filter.is_contaminated(comp_base)
+            or contamination_filter.is_contaminated(f"{prompt}{comp_base}")
         ):
             _reject("contaminated")
             return None
-        final_completion = completion
-        if eos_suffix and not final_completion.rstrip().endswith(eos_token):
-            final_completion = final_completion + eos_suffix
         return {
             "raw_prompt": prompt,
             "raw_completion": final_completion,
@@ -2858,9 +4049,15 @@ def iter_mc_replay_rows(
         if not p.is_file():
             return
         for rec in iter_jsonl_rows(p):
-            prompt = _clean_text(rec.get("raw_prompt") or rec.get("prompt"))
-            completion = _clean_text(rec.get("raw_completion") or rec.get("completion"))
-            if not prompt or not completion:
+            raw_prompt = rec.get("raw_prompt")
+            if raw_prompt is None:
+                raw_prompt = rec.get("prompt")
+            raw_completion = rec.get("raw_completion")
+            if raw_completion is None:
+                raw_completion = rec.get("completion")
+            prompt = _normalize_newlines(raw_prompt)
+            completion = _normalize_newlines(raw_completion)
+            if not prompt.strip() or not completion.strip():
                 _reject("missing_fields")
                 continue
             out = _emit(prompt, completion)
@@ -2991,10 +4188,10 @@ def mix_raw_mc_replay_into_stage_file(
 
     sample_rng = random.Random(seed ^ 0x5EED1234)
     kept_raw, seen_raw = _reservoir_sample_valid_rows(
-        raw_rows, n_raw, sample_rng, max_seen=max(n_raw * 4, 64)
+        raw_rows, n_raw, sample_rng, max_seen=0
     ) if n_raw > 0 else ([], 0)
     kept_mc, seen_mc = _reservoir_sample_valid_rows(
-        mc_rows, n_mc, sample_rng, max_seen=max(n_mc * 4, 64)
+        mc_rows, n_mc, sample_rng, max_seen=0
     ) if n_mc > 0 else ([], 0)
     extra = kept_raw + kept_mc
     if not extra:
@@ -3058,59 +4255,249 @@ def mix_raw_mc_replay_into_stage_file(
 # Final manifest reconciliation (final per-source rows + token counts)
 # ---------------------------------------------------------------------------
 
-def _record_token_count(rec: dict[str, Any], tokenizer) -> int:
-    """Count tokens for one finalized dataset row."""
-    if callable(getattr(tokenizer, "encode", None)):
-        def count(text: str) -> int:
-            return count_tokens(tokenizer, text)
-    else:
-        def count(text: str) -> int:
-            return len(str(text or "").split())
+def _resolve_special_id(tokenizer, token_str: str, default_id: int) -> int:
+    fn = getattr(tokenizer, "convert_tokens_to_ids", None)
+    if callable(fn):
+        try:
+            tid = fn(token_str)
+        except Exception:
+            tid = -1
+        unk_id = getattr(tokenizer, "unk_token_id", None)
+        if isinstance(tid, int) and tid >= 0 and (unk_id is None or tid != unk_id):
+            return int(tid)
+    return int(default_id)
+
+
+def _chatml_token_accounting(
+    rec: dict[str, Any], tokenizer
+) -> tuple[int, int]:
+    """Exact train_sft.format_chatml_with_mask(assistant_only=True) accounting."""
+    msgs = rec.get("messages")
+    if not isinstance(msgs, list):
+        return 0, 0
+    im_start_id = _resolve_special_id(tokenizer, "<|im_start|>", 248045)
+    im_end_id = _resolve_special_id(tokenizer, "<|im_end|>", 248046)
+    newline_ids = tokenizer.encode("\n", add_special_tokens=False)
+    supervise_last = bool(rec.get("supervise_last_assistant_only", False))
+    last_assistant_idx = -1
+    if supervise_last:
+        for i, m in enumerate(msgs):
+            if isinstance(m, dict) and str(m.get("role", "")).strip().lower() == "assistant":
+                last_assistant_idx = i
+    total = 0
+    supervised = 0
+    for msg_idx, m in enumerate(msgs):
+        if not isinstance(m, dict):
+            continue
+        role = str(m.get("role", "")).strip().lower().replace("\n", " ")
+        content = "" if m.get("content") is None else str(m.get("content"))
+        is_assistant = role == "assistant"
+        supervise_turn = is_assistant
+        if supervise_last and is_assistant and msg_idx != last_assistant_idx:
+            supervise_turn = False
+        content_ids = tokenizer.encode(content, add_special_tokens=False)
+        if im_start_id in content_ids or im_end_id in content_ids:
+            content_ids = [
+                t for t in content_ids if t != im_start_id and t != im_end_id
+            ]
+        if is_assistant and not content_ids:
+            continue
+        header_ids = [im_start_id] + tokenizer.encode(
+            f"{role}\n", add_special_tokens=False
+        )
+        total += len(header_ids) + len(content_ids) + 1 + len(newline_ids)
+        if supervise_turn:
+            supervised += len(content_ids) + 1
+    return total, supervised
+
+
+def record_token_accounting(
+    rec: dict[str, Any], tokenizer
+) -> tuple[int, int]:
+    """Return (total_tokens, supervised_tokens) matching train_sft.encode_sft_record.
+
+    raw_text: all tokens after index 0 are supervised.
+    raw MC: prompt tokens unsupervised, completion tokens supervised.
+    ChatML: assistant content + closing <|im_end|> supervised; headers/newlines/user
+    tokens unsupervised (exact format_chatml_with_mask assistant_only=True mask).
+    """
+    exact = callable(getattr(tokenizer, "encode", None))
+    if exact:
+        if "raw_text" in rec or (
+            "text" in rec and "messages" not in rec and "conversations" not in rec
+        ):
+            raw_val = rec["raw_text"] if "raw_text" in rec else rec.get("text")
+            ids = tokenizer.encode(
+                "" if raw_val is None else str(raw_val), add_special_tokens=False
+            )
+            if len(ids) < 2:
+                return 0, 0
+            return len(ids), len(ids) - 1
+        if "raw_prompt" in rec and "raw_completion" in rec:
+            prompt_ids = tokenizer.encode(
+                "" if rec.get("raw_prompt") is None else str(rec.get("raw_prompt")),
+                add_special_tokens=False,
+            )
+            comp_ids = tokenizer.encode(
+                "" if rec.get("raw_completion") is None else str(rec.get("raw_completion")),
+                add_special_tokens=False,
+            )
+            if not comp_ids:
+                return 0, 0
+            total = len(prompt_ids) + len(comp_ids)
+            supervised = len(comp_ids) - (1 if not prompt_ids else 0)
+            return total, max(0, supervised)
+        if isinstance(rec.get("messages"), list):
+            return _chatml_token_accounting(rec, tokenizer)
+        ids = tokenizer.encode(json.dumps(rec, ensure_ascii=False), add_special_tokens=False)
+        return len(ids), 0
+    # Fallback estimate when no tokenizer is available (word counts).
+    def wc(text: Any) -> int:
+        return len(str(text or "").split())
 
     if "raw_text" in rec:
-        return count(_clean_text(rec.get("raw_text")))
+        n = wc(rec.get("raw_text"))
+        return (n, n - 1) if n >= 2 else (0, 0)
     if "raw_prompt" in rec and "raw_completion" in rec:
-        return count(_clean_text(rec.get("raw_prompt"))) + count(
-            _clean_text(rec.get("raw_completion"))
-        )
+        np = wc(rec.get("raw_prompt"))
+        nc = wc(rec.get("raw_completion"))
+        if nc == 0:
+            return 0, 0
+        return np + nc, max(0, nc - (1 if np == 0 else 0))
     msgs = rec.get("messages")
     if isinstance(msgs, list):
-        total = 0
+        total = supervised = 0
         for m in msgs:
             if isinstance(m, dict):
-                total += count(_clean_text(m.get("content"))) + 6
-        return total
-    return count(json.dumps(rec, ensure_ascii=False))
+                n = wc(m.get("content"))
+                total += n + 6
+                if str(m.get("role", "")).strip().lower() == "assistant":
+                    supervised += n + 1
+        return total, supervised
+    return wc(json.dumps(rec, ensure_ascii=False)), 0
+
+
+def _record_token_count(rec: dict[str, Any], tokenizer) -> int:
+    """Backward-compatible wrapper returning total tokens for one row."""
+    return record_token_accounting(rec, tokenizer)[0]
 
 
 def summarize_stage_file(stage_path: Path, tokenizer) -> dict[str, Any]:
-    """Compute final per-source row counts and token totals for a stage JSONL."""
+    """Compute final per-source row counts, total tokens, and supervised tokens."""
     stage_path = Path(stage_path)
     exact = callable(getattr(tokenizer, "encode", None))
     by_source: dict[str, dict[str, Any]] = {}
     total_rows = 0
     total_tokens = 0
+    total_supervised = 0
     if stage_path.is_file():
         for rec in iter_jsonl_rows(stage_path):
             src = str(rec.get("source") or "unknown")
-            toks = _record_token_count(rec, tokenizer)
+            toks, sup = record_token_accounting(rec, tokenizer)
+            toks = int(toks)
+            sup = int(sup)
             entry = by_source.setdefault(
                 src,
-                {"rows": 0, "tokens": 0, "exact_tokens": bool(exact)},
+                {
+                    "rows": 0,
+                    "tokens": 0,
+                    "supervised_tokens": 0,
+                    "exact_tokens": bool(exact),
+                },
             )
             entry["rows"] += 1
-            entry["tokens"] += int(toks)
+            entry["tokens"] += toks
+            entry["supervised_tokens"] += sup
             total_rows += 1
-            total_tokens += int(toks)
+            total_tokens += toks
+            total_supervised += sup
+    for entry in by_source.values():
+        entry["supervised_token_fraction"] = (
+            round(entry["supervised_tokens"] / float(entry["tokens"]), 6)
+            if entry["tokens"] else 0.0
+        )
+        entry["supervised_token_share"] = (
+            round(entry["supervised_tokens"] / float(total_supervised), 6)
+            if total_supervised else 0.0
+        )
     return {
         "rows": total_rows,
         "tokens": total_tokens,
+        "supervised_tokens": total_supervised,
+        "supervised_token_fraction": (
+            round(total_supervised / float(total_tokens), 6) if total_tokens else 0.0
+        ),
+        "supervised_token_share_by_source": {
+            src: info["supervised_token_share"]
+            for src, info in sorted(by_source.items())
+        },
         "token_count_method": "tokenizer_encode" if exact else "word_count_estimate",
         "sources": dict(sorted(by_source.items())),
     }
 
 
-def finalize_stage_manifest(out_dir: Path, stage: str, tokenizer) -> Optional[dict[str, Any]]:
+def parse_supervised_token_targets(
+    spec: str,
+) -> list[dict[str, Any]]:
+    """Parse `SOURCE>=FRAC,SOURCE<=FRAC` supervised-token fraction targets."""
+    out: list[dict[str, Any]] = []
+    raw = str(spec or "").strip()
+    if not raw:
+        return out
+    for item in raw.split(","):
+        part = item.strip()
+        if not part:
+            continue
+        m = re.match(r"^([A-Za-z0-9_]+)\s*(>=|<=|=)\s*([0-9]*\.?[0-9]+)$", part)
+        if not m:
+            raise ValueError(
+                f"invalid supervised token target {part!r}; expected SOURCE>=FRAC, "
+                "SOURCE<=FRAC, or SOURCE=FRAC (fraction of total supervised tokens)"
+            )
+        source, op, raw_val = m.group(1), m.group(2), m.group(3)
+        val = float(raw_val)
+        if not (0.0 <= val <= 1.0):
+            raise ValueError(
+                f"supervised token target {part!r} fraction must be within [0, 1]"
+            )
+        out.append({"source": source, "op": ">=" if op == "=" else op, "target": val})
+    return out
+
+
+def evaluate_supervised_token_targets(
+    summary: dict[str, Any], targets: list[dict[str, Any]]
+) -> dict[str, Any]:
+    results: list[dict[str, Any]] = []
+    shares = summary.get("supervised_token_share_by_source", {})
+    for tgt in targets:
+        actual = float(shares.get(tgt["source"], 0.0))
+        if tgt["op"] == ">=":
+            met = actual >= float(tgt["target"])
+        else:
+            met = actual <= float(tgt["target"])
+        results.append(
+            {
+                "source": tgt["source"],
+                "op": tgt["op"],
+                "target": float(tgt["target"]),
+                "actual": actual,
+                "met": bool(met),
+            }
+        )
+    return {
+        "fraction_basis": "share_of_total_supervised_tokens",
+        "results": results,
+        "all_met": all(r["met"] for r in results),
+    }
+
+
+def finalize_stage_manifest(
+    out_dir: Path,
+    stage: str,
+    tokenizer,
+    *,
+    token_targets: Optional[list[dict[str, Any]]] = None,
+) -> Optional[dict[str, Any]]:
     """Reconcile exact replay fractions against the FINAL file and record source stats.
 
     P1-5: after all replay mixing, the requested stage3a/raw/MC fractions are
@@ -3141,12 +4528,21 @@ def finalize_stage_manifest(out_dir: Path, stage: str, tokenizer) -> Optional[di
     manifest["final"] = summary
     manifest["final_rows"] = total
     manifest["final_tokens"] = int(summary["tokens"])
+    manifest["final_supervised_tokens"] = int(summary["supervised_tokens"])
+    manifest["final_supervised_token_fraction"] = summary["supervised_token_fraction"]
     manifest["final_source_rows"] = {
         src: int(info["rows"]) for src, info in summary["sources"].items()
     }
     manifest["final_source_tokens"] = {
         src: int(info["tokens"]) for src, info in summary["sources"].items()
     }
+    manifest["final_source_supervised_tokens"] = {
+        src: int(info["supervised_tokens"]) for src, info in summary["sources"].items()
+    }
+    if token_targets is not None:
+        manifest["supervised_token_targets"] = evaluate_supervised_token_targets(
+            summary, token_targets
+        )
     _atomic_write_text(manifest_path, json.dumps(manifest, indent=2))
     return manifest
 
@@ -3196,7 +4592,7 @@ def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
     p.add_argument("--max-per-source", type=int, default=None,
                    help="Override per-source row cap (overrides defaults and --limit per source).")
     p.add_argument("--max-assistant-tokens", type=int, default=None,
-                   help="Cap on assistant-turn tokens (default 512 for 3a, 768 for 3b). "
+                   help="Cap on assistant-turn tokens (default 384 for 3a, 768 for 3b). "
                         "Filters bloated long-CoT rambles for 50M/100M models.")
     p.add_argument("--max-total-tokens", type=int, default=2048)
     p.add_argument("--seed", type=int, default=42)
@@ -3293,11 +4689,30 @@ def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
                    help="Append/supervise the `<|endoftext|>` EOS suffix on raw-text and "
                         "MC replay rows consistently with train_sft.py (default: True; "
                         "P1-8 stop/termination calibration).")
+    p.add_argument(
+        "--supervised-token-targets",
+        "--supervised-token-target",
+        "--token-fraction-targets",
+        "--token-fraction-target",
+        dest="supervised_token_targets",
+        type=str,
+        default="",
+        help="Optional comma-separated targets on each source's share of total "
+             "supervised tokens, e.g. 'mc_replay>=0.01,raw_text_replay<=0.25,"
+             "gsm8k>=0.10'. SOURCE=FRAC is treated as a minimum (>=). Any unmet "
+             "target makes the build exit non-zero after writing the manifest.",
+    )
     return p.parse_args(argv)
 
 
 def main(argv: Optional[list[str]] = None) -> None:
     args = parse_args(argv)
+    try:
+        token_targets = parse_supervised_token_targets(
+            getattr(args, "supervised_token_targets", "")
+        )
+    except ValueError as exc:
+        raise SystemExit(f"prepare_stage3_sft: {exc}")
     # Thread the CLI seed + shuffle buffer into every HF streaming source so no
     # source is read as an unshuffled head-of-file slice.
     global _HF_STREAM_SEED, _HF_STREAM_SHUFFLE_BUFFER
@@ -3322,15 +4737,18 @@ def main(argv: Optional[list[str]] = None) -> None:
         eval_tasks_explicit = any(
             a == "--eval-tasks" or a.startswith("--eval-tasks=") for a in raw_argv
         )
-        contamination_filter = build_contamination_filter(
-            eval_tasks=tasks,
-            eval_cache_dir=args.eval_cache_dir,
-            limit_per_task=args.eval_limit_per_task,
-            ngram_size=args.decontam_ngram,
-            overlap_threshold=args.decontam_threshold,
-            strict_tasks=tasks if eval_tasks_explicit else (),
-            allow_partial=bool(getattr(args, "allow_partial_decontam", False)),
-        )
+        try:
+            contamination_filter = build_contamination_filter(
+                eval_tasks=tasks,
+                eval_cache_dir=args.eval_cache_dir,
+                limit_per_task=args.eval_limit_per_task,
+                ngram_size=args.decontam_ngram,
+                overlap_threshold=args.decontam_threshold,
+                strict_tasks=tasks if eval_tasks_explicit else (),
+                allow_partial=bool(getattr(args, "allow_partial_decontam", False)),
+            )
+        except ValueError as exc:
+            raise SystemExit(f"prepare_stage3_sft: {exc}")
         if contamination_filter.num_eval_items == 0:
             # P1-6: fail closed — never build SFT data with an empty decontamination
             # index unless --no-decontam was passed explicitly.
@@ -3403,7 +4821,7 @@ def main(argv: Optional[list[str]] = None) -> None:
     if "3b" in stages and p_frac > 0.0 and not will_replay:
         print(
             f"[stage3b][replay][warn] stage3a.jsonl not found in {replay_dir}; "
-            "skipping replay mixing",
+            "requested replay fraction will NOT be met",
             flush=True,
         )
 
@@ -3413,12 +4831,17 @@ def main(argv: Optional[list[str]] = None) -> None:
     use_mc_hf = (not mc_files) and (not args.no_mc_replay_hf)
     append_eos = bool(getattr(args, "replay_append_eos", True))
 
-    def _mix_raw_mc_for_stage(stage: str, r_frac: float, m_frac: float) -> None:
+    replay_failures: list[str] = []
+
+    def _mix_raw_mc_for_stage(stage: str, r_frac: float, m_frac: float) -> Optional[dict[str, Any]]:
         if r_frac <= 0.0 and m_frac <= 0.0:
-            return
+            return None
         stage_path = out_dir / f"stage{stage}.jsonl"
         if not stage_path.is_file():
-            return
+            replay_failures.append(
+                f"stage{stage}: raw/mc replay requested but {stage_path.name} is missing"
+            )
+            return None
         reject_reasons: Counter = Counter()
         raw_iter = (
             iter_raw_text_replay_rows(
@@ -3486,6 +4909,17 @@ def main(argv: Optional[list[str]] = None) -> None:
                 f"{'met' if stats['raw_target_met'] and stats['mc_target_met'] else 'NOT fully met'})",
                 flush=True,
             )
+            if not stats.get("raw_target_met", True):
+                replay_failures.append(
+                    f"stage{stage}: raw_text_replay target unmet "
+                    f"({stats.get('raw_rows_kept', 0)}/{stats.get('raw_target', 0)})"
+                )
+            if not stats.get("mc_target_met", True):
+                replay_failures.append(
+                    f"stage{stage}: mc_replay target unmet "
+                    f"({stats.get('mc_rows_kept', 0)}/{stats.get('mc_target', 0)})"
+                )
+        return stats
 
     # P1-5: make every requested fraction a fraction of the FINAL file.
     # If stage3a replay p applies to stage3b, first mix raw/mc relative to the
@@ -3504,7 +4938,7 @@ def main(argv: Optional[list[str]] = None) -> None:
             )
         _mix_raw_mc_for_stage("3b", adj_r, adj_m)
         replay_max_assistant = (
-            args.max_assistant_tokens if args.max_assistant_tokens is not None else 512
+            args.max_assistant_tokens if args.max_assistant_tokens is not None else 384
         )
         replay_stats = mix_stage3a_replay_into_stage3b(
             stage3b_replay_path,
@@ -3530,14 +4964,58 @@ def main(argv: Optional[list[str]] = None) -> None:
                 f"{'met' if replay_stats['replay_target_met'] else 'NOT MET - pool exhausted'})",
                 flush=True,
             )
+            if not replay_stats.get("replay_target_met", False):
+                replay_failures.append(
+                    f"stage3b: stage3a_replay target unmet "
+                    f"({replay_stats.get('replay_rows_kept', 0)}/"
+                    f"{replay_stats.get('replay_target', 0)})"
+                )
+        else:
+            replay_failures.append(
+                "stage3b: stage3a_replay requested but mixing produced no stats"
+            )
         if "3a" in stages:
             _mix_raw_mc_for_stage("3a", raw_frac, mc_frac)
     else:
         for stage in stages:
             _mix_raw_mc_for_stage(stage, raw_frac, mc_frac)
+        if "3b" in stages and p_frac > 0.0:
+            missing_stats = {
+                "stage3a_replay_frac_requested": p_frac,
+                "stage3a_source": str(stage3a_replay_path),
+                "replay_rows_kept": 0,
+                "replay_target_met": False,
+                "error": f"stage3a.jsonl not found in {replay_dir}",
+            }
+            update_stage3b_manifest_with_replay(
+                out_dir / "stage3b_manifest.json", missing_stats
+            )
+            replay_failures.append(
+                f"stage3b: stage3a_replay requested {p_frac} but "
+                f"{stage3a_replay_path} is missing"
+            )
 
+    token_target_failures: list[str] = []
     for stage in stages:
-        finalize_stage_manifest(out_dir, stage, tokenizer)
+        manifest = finalize_stage_manifest(
+            out_dir, stage, tokenizer, token_targets=token_targets or None
+        )
+        if manifest is not None:
+            for res in manifest.get("supervised_token_targets", {}).get("results", []):
+                if not res.get("met", False):
+                    token_target_failures.append(
+                        f"stage{stage}: source {res['source']} supervised token share "
+                        f"{res['actual']:.6f} missed {res['op']} {res['target']:.6f}"
+                    )
+
+    if replay_failures or token_target_failures:
+        for msg in replay_failures:
+            print(f"[replay][FAIL] {msg}", flush=True)
+        for msg in token_target_failures:
+            print(f"[supervised-token-target][FAIL] {msg}", flush=True)
+        sys.stdout.flush()
+        sys.stderr.flush()
+        raise SystemExit(1)
 
     # datasets' streaming iteration prefetches shards on a ThreadPoolExecutor; if a
     # stream was abandoned mid-shard, an in-flight HTTP request can still be running
