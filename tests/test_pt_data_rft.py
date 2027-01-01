@@ -626,7 +626,10 @@ def test_b3_preference_pairs_and_dump_rejected(tmp_path):
     assert prefs[0]["chosen"] == "<think>2+2=4</think>\n#### 4"
     assert prefs[0]["rejected"] == "<think>2+2=5</think>\n#### 5"
     assert prefs[0]["task"] == "gsm8k" and prefs[0]["target"] == "4"
-    assert "#### <number>" in prefs[0]["prompt"]
+    # P1-4: prompt is the FULL message list (exact conditioning context), not a
+    # bare last-user-turn string.
+    assert isinstance(prefs[0]["prompt"], list)
+    assert any("#### <number>" in m.get("content", "") for m in prefs[0]["prompt"])
     assert manifest["preference_pairs_emitted"] == 1
     rej = _read_jsonl(rejected_path)
     assert any(r["hygiene_clean"] is True and r["reason"] == "wrong_answer" for r in rej)
