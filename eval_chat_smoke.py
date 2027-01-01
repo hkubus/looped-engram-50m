@@ -486,13 +486,17 @@ GATE_GENERAL_CATEGORIES = frozenset({"casual", "multi_turn", "explanation", "ins
 
 
 def evaluate_chat_gate(
-    summary: dict[str, Any], fail_on_truncation: bool = True
+    summary: dict[str, Any],
+    fail_on_truncation: bool = True,
+    max_rep_loops: int = 0,
 ) -> dict[str, Any]:
     """Hard-gate evaluation of a chat-smoke summary (used by --gate).
 
     Fails (passed=False) when ANY greedy OR --sampled-check turn shows:
       - an empty assistant response,
-      - slop text or a degenerate repetition loop,
+      - slop text,
+      - more than ``max_rep_loops`` degenerate repetition loops (default 0 =
+        strict: any repetition loop fails),
       - <think> / #### format leakage on a GENERAL chat prompt (non-math
         category); math_logic prompts may legitimately emit think/####,
       - a failed deterministic instruction check (e.g. instr_bullets exact count),
@@ -501,6 +505,12 @@ def evaluate_chat_gate(
 
     Returns a breakdown dict with per-check counts and the failing turn tags.
     """
+    try:
+        max_rep_loops = int(max_rep_loops)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"max_rep_loops must be an integer, got {max_rep_loops!r}") from exc
+    if max_rep_loops < 0:
+        raise ValueError(f"max_rep_loops must be >= 0, got {max_rep_loops}")
     n_turns = 0
     n_empty = 0
     n_slop = 0
@@ -614,7 +624,7 @@ def evaluate_chat_gate(
         n_turns > 0
         and n_empty == 0
         and n_slop == 0
-        and n_rep_loop == 0
+        and n_rep_loop <= max_rep_loops
         and n_format_leak == 0
         and n_instruction_fail == 0
         and (not fail_on_truncation or n_truncated == 0)
@@ -625,6 +635,7 @@ def evaluate_chat_gate(
         "n_empty": n_empty,
         "n_slop": n_slop,
         "n_rep_loop": n_rep_loop,
+        "max_rep_loops": max_rep_loops,
         "n_format_leak": n_format_leak,
         "n_instruction_fail": n_instruction_fail,
         "n_truncated": int(n_truncated),
@@ -682,6 +693,12 @@ def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
     p.add_argument("--think-loop-streak", type=int, default=3)
     p.add_argument("--max-new-tokens", type=int, default=384)
     p.add_argument("--max-think-tokens", type=int, default=0)
+    p.add_argument(
+        "--max-rep-loops",
+        type=int,
+        default=0,
+        help="Max repetition-loop turns allowed by --gate (default: 0, strict)",
+    )
     p.add_argument(
         "--fail-on-truncation",
         action=argparse.BooleanOptionalAction,
@@ -778,7 +795,9 @@ def main(argv: Optional[list[str]] = None) -> int:
         )
     if args.gate:
         gate = evaluate_chat_gate(
-            summary, fail_on_truncation=bool(args.fail_on_truncation)
+            summary,
+            fail_on_truncation=bool(args.fail_on_truncation),
+            max_rep_loops=int(args.max_rep_loops),
         )
         summary["gate"] = gate
         # Re-write the JSON report so the gate verdict is captured on disk.
@@ -789,7 +808,8 @@ def main(argv: Optional[list[str]] = None) -> int:
         print(
             f"[chat-smoke gate] {status}: turns={gate['n_turns']} "
             f"empty={gate['n_empty']} slop={gate['n_slop']} "
-            f"rep_loop={gate['n_rep_loop']} format_leak={gate['n_format_leak']} "
+            f"rep_loop={gate['n_rep_loop']}/{gate['max_rep_loops']} "
+            f"format_leak={gate['n_format_leak']} "
             f"truncated={gate['n_truncated']}",
             flush=True,
         )

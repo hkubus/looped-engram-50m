@@ -218,6 +218,7 @@ def _gate_argv(
     think_open_min: str = "0.20",
     closed_given_open_min: str = "0.90",
     forced_close_max: str = "0.05",
+    chat_max_rep_loops: str = "0",
 ) -> tuple[Path, list[str]]:
     tmp_path.mkdir(parents=True, exist_ok=True)
     tag = f"case_{len(list(tmp_path.iterdir()))}"
@@ -235,6 +236,7 @@ def _gate_argv(
         expected_loops, expected_mc, expected_reas,
         mc_max_unscored, mc_max_truncated, chat_max_trunc, chat_smoke,
         think_required, think_open_min, closed_given_open_min, forced_close_max,
+        chat_max_rep_loops,
     ]
     return tmp_path / f"{tag}_gate.py", args
 
@@ -369,6 +371,35 @@ def test_gate_rejects_missing_or_none_chat_gate(tmp_path: Path):
     p3 = _run_gate(tmp_path / "false", chat=chat3)
     assert p3.returncode != 0
     assert "did not pass" in p3.stderr
+
+
+def test_gate_chat_max_rep_loops_validator(tmp_path: Path):
+    chat = _chat_payload()
+    chat["gate"]["n_rep_loop"] = 1
+    chat["gate"]["max_rep_loops"] = 1
+    p_ok = _run_gate(tmp_path / "one_ok", chat=chat, chat_max_rep_loops="1")
+    assert p_ok.returncode == 0, p_ok.stderr
+
+    chat_strict = _chat_payload()
+    chat_strict["gate"]["n_rep_loop"] = 1
+    chat_strict["gate"]["max_rep_loops"] = 0
+    p_strict = _run_gate(tmp_path / "one_strict", chat=chat_strict, chat_max_rep_loops="0")
+    assert p_strict.returncode != 0
+    assert "n_rep_loop=1 > max_rep_loops=0" in p_strict.stderr
+
+    chat_two = _chat_payload()
+    chat_two["gate"]["n_rep_loop"] = 2
+    chat_two["gate"]["max_rep_loops"] = 1
+    p_two = _run_gate(tmp_path / "two", chat=chat_two, chat_max_rep_loops="1")
+    assert p_two.returncode != 0
+    assert "n_rep_loop=2 > max_rep_loops=1" in p_two.stderr
+
+    chat_over = _chat_payload()
+    chat_over["gate"]["n_rep_loop"] = 1
+    chat_over["gate"]["max_rep_loops"] = 2
+    p_over = _run_gate(tmp_path / "over", chat=chat_over, chat_max_rep_loops="1")
+    assert p_over.returncode != 0
+    assert "exceeds configured" in p_over.stderr
 
 
 def test_gate_rejects_truncated_chat_above_threshold_and_allows_within(tmp_path: Path):
@@ -1037,6 +1068,7 @@ def test_chat_no_fail_on_truncation_passed_when_threshold_positive(tmp_path: Pat
     env["ENABLE_GKD"] = "0"
     env["WISE_FT_ALPHAS"] = "0.5"
     env["GATE_CHAT_MAX_TRUNCATED_FRAC"] = "0.10"
+    env["GATE_CHAT_MAX_REP_LOOPS"] = "1"
     proc = subprocess.run(
         [
             "bash", str(STAGE34_SCRIPT),
@@ -1054,6 +1086,10 @@ def test_chat_no_fail_on_truncation_passed_when_threshold_positive(tmp_path: Pat
     chat_calls = [c for c in calls if c["script"] == "eval_chat_smoke.py"]
     assert chat_calls
     assert all("--no-fail-on-truncation" in c["args"] for c in chat_calls)
+    assert all("--max-rep-loops" in c["args"] for c in chat_calls)
+    for c in chat_calls:
+        idx = c["args"].index("--max-rep-loops")
+        assert c["args"][idx + 1] == "1"
 
 
 def test_torchinductor_cache_dir_persisted_in_run_g4():

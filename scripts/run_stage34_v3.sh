@@ -79,6 +79,7 @@ S3B_ENGRAM_PLE_LR_MULT="${S3B_ENGRAM_PLE_LR_MULT:-0.1}"
 GATE_CHAT_SMOKE="${GATE_CHAT_SMOKE:-1}"        # run eval_chat_smoke.py --gate
 GATE_CHAT_MAX_NEW_TOKENS="${GATE_CHAT_MAX_NEW_TOKENS:-384}"
 GATE_CHAT_MAX_TRUNCATED_FRAC="${GATE_CHAT_MAX_TRUNCATED_FRAC:-0.0}"
+GATE_CHAT_MAX_REP_LOOPS="${GATE_CHAT_MAX_REP_LOOPS:-0}"
 GATE_MC_TASKS="${GATE_MC_TASKS:-hellaswag,piqa,arc_easy,arc_challenge,winogrande,sciq}"
 GATE_MC_MIN_ACC="${GATE_MC_MIN_ACC:-0.35}"
 GATE_MC_PER_TASK_MARGIN="${GATE_MC_PER_TASK_MARGIN:-0.05}"
@@ -800,7 +801,8 @@ _gate_check_json() {
     "$GATE_MC_MAX_UNSCORED_FRAC" "$GATE_MC_MAX_TRUNCATED_FRAC" \
     "$GATE_CHAT_MAX_TRUNCATED_FRAC" "$chat_smoke" \
     "$GATE_REASONING_THINK_REQUIRED" "$GATE_THINK_OPEN_MIN" \
-    "$GATE_CLOSED_GIVEN_OPEN_MIN" "$GATE_FORCED_CLOSE_MAX" <<'GATE_PYEOF'
+    "$GATE_CLOSED_GIVEN_OPEN_MIN" "$GATE_FORCED_CLOSE_MAX" \
+    "$GATE_CHAT_MAX_REP_LOOPS" <<'GATE_PYEOF'
 import json
 import math
 import os
@@ -819,6 +821,9 @@ think_required_s = extra[0] if len(extra) > 0 else os.environ.get("GATE_REASONIN
 think_open_min_s = extra[1] if len(extra) > 1 else os.environ.get("GATE_THINK_OPEN_MIN", "0.20")
 closed_given_open_min_s = extra[2] if len(extra) > 2 else os.environ.get("GATE_CLOSED_GIVEN_OPEN_MIN", "0.90")
 forced_close_max_s = extra[3] if len(extra) > 3 else os.environ.get("GATE_FORCED_CLOSE_MAX", "0.05")
+chat_max_rep_loops_s = (
+    extra[4] if len(extra) > 4 else os.environ.get("GATE_CHAT_MAX_REP_LOOPS", "0")
+)
 
 mc_min = float(mc_min_s)
 reas_min_acc = float(reas_min_acc_s)
@@ -980,9 +985,35 @@ if chat_smoke_s == "1":
     for k in gate_keys:
         if gate_counts[k] > n_turns:
             fail(f"chat smoke gate counter {k}={gate_counts[k]} exceeds n_turns={n_turns}")
-    for k in ("n_empty", "n_slop", "n_rep_loop", "n_format_leak"):
+    for k in ("n_empty", "n_slop", "n_format_leak"):
         if gate_counts[k] != 0:
             fail(f"chat smoke reported {k}={gate_counts[k]}")
+    try:
+        cfg_max_rep = int(str(chat_max_rep_loops_s).strip())
+    except (TypeError, ValueError):
+        cfg_max_rep = None
+    if cfg_max_rep is None or cfg_max_rep < 0:
+        fail(f"invalid configured GATE_CHAT_MAX_REP_LOOPS={chat_max_rep_loops_s!r}")
+    if "max_rep_loops" in gate_info:
+        declared_max_rep = _finite_int(gate_info.get("max_rep_loops"))
+        if declared_max_rep is None or declared_max_rep < 0:
+            fail(
+                "chat smoke gate max_rep_loops is non-integer/negative: "
+                f"{gate_info.get('max_rep_loops')!r}"
+            )
+    else:
+        # Backwards compatibility for older chat-smoke JSON payloads.
+        declared_max_rep = cfg_max_rep
+    if declared_max_rep > cfg_max_rep:
+        fail(
+            f"chat smoke gate max_rep_loops={declared_max_rep} exceeds configured "
+            f"GATE_CHAT_MAX_REP_LOOPS={cfg_max_rep}"
+        )
+    if gate_counts["n_rep_loop"] > declared_max_rep:
+        fail(
+            f"chat smoke reported n_rep_loop={gate_counts['n_rep_loop']} > "
+            f"max_rep_loops={declared_max_rep}"
+        )
     chat_trunc_frac = gate_counts["n_truncated"] / float(n_turns)
     if chat_trunc_frac > chat_max_trunc:
         fail(
@@ -1536,6 +1567,7 @@ hard_gate() {
   if [[ "$GATE_CHAT_SMOKE" == "1" ]]; then
     local chat_args=(--checkpoint "$ckpt" --gate
       --max-new-tokens "$GATE_CHAT_MAX_NEW_TOKENS"
+      --max-rep-loops "$GATE_CHAT_MAX_REP_LOOPS"
       --out "$EVAL_DIR/${prefix}_chat_smoke.md"
       --out-json "$EVAL_DIR/${prefix}_chat_smoke.json")
     if _is_positive_number "$GATE_CHAT_MAX_TRUNCATED_FRAC"; then
@@ -2306,6 +2338,7 @@ _run_chat_smoke_gate() {
   local out_stem="$2"
   local chat_args=(--checkpoint "$ckpt" --gate
     --max-new-tokens "$GATE_CHAT_MAX_NEW_TOKENS"
+    --max-rep-loops "$GATE_CHAT_MAX_REP_LOOPS"
     --out "$EVAL_DIR/${out_stem}.md"
     --out-json "$EVAL_DIR/${out_stem}.json")
   if _is_positive_number "$GATE_CHAT_MAX_TRUNCATED_FRAC"; then
