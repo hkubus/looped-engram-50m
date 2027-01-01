@@ -1273,3 +1273,180 @@ def test_grpo_parse_family_weights_and_family_hist_effect():
     )
     sampled = pool.sample(30)
     assert all(pr.family == "word_math" for pr in sampled)
+
+
+# ---------------------------------------------------------------------------
+# --use-fused-logprob wiring: CPU parity of fused vs legacy chunked logprobs
+# ---------------------------------------------------------------------------
+
+
+def _fused_logprob_param_tensors(model: nn.Module) -> dict[str, torch.Tensor]:
+    """The head parameters whose gradients the fused/legacy paths must match."""
+    raw = train_grpo.unwrap_model(model)
+    tensors = {"tok_emb.weight": raw.tok_emb.weight}
+    if getattr(raw, "vocab_bias", None) is not None:
+        tensors["vocab_bias"] = raw.vocab_bias
+    if getattr(raw, "quad_c_det", None) is not None:
+        tensors["quad_c_det"] = raw.quad_c_det
+    if getattr(raw, "emb_proj_out_quad", None) is not None:
+        tensors["emb_proj_out_quad.weight"] = raw.emb_proj_out_quad.weight
+    elif getattr(raw, "emb_proj_out", None) is not None:
+        tensors["emb_proj_out.weight"] = raw.emb_proj_out.weight
+    return tensors
+
+
+def _clone_model_state(model: nn.Module) -> dict[str, torch.Tensor]:
+    return {k: v.detach().clone() for k, v in model.state_dict().items()}
+
+
+def test_grpo_fused_logprob_flag_and_mode_resolution():
+    """CLI plumbing plus auto/on/off resolution semantics (CPU here)."""
+    assert train_grpo.parse_args([]).use_fused_logprob == "auto"
+    assert train_grpo.parse_args(["--use-fused-logprob", "on"]).use_fused_logprob == "on"
+    assert train_grpo.parse_args(["--use-fused-logprob", "off"]).use_fused_logprob == "off"
+    with pytest.raises(SystemExit):
+        train_grpo.parse_args(["--use-fused-logprob", "bogus"])
+
+    cpu_t = torch.zeros(2, 3)
+    # auto never picks the fused op off CUDA, on always does (CPU chunked fallback),
+    # off never does; an unknown mode is a loud error, not a silent fallback.
+    assert train_grpo._resolve_use_fused_logprob("auto", cpu_t) is False
+    assert train_grpo._resolve_use_fused_logprob("auto", None) is False
+    assert train_grpo._resolve_use_fused_logprob("on", cpu_t) is True
+    assert train_grpo._resolve_use_fused_logprob("off", cpu_t) is False
+    with pytest.raises(ValueError, match="auto|on|off"):
+        train_grpo._resolve_use_fused_logprob("bogus", cpu_t)
+
+
+@pytest.mark.parametrize("temperature", [1.0, 1.7])
+def test_grpo_fused_logprob_cpu_forward_parity_single_and_batch(temperature):
+    """use_fused_logprob='on' vs 'off' must agree on forward logprobs (CPU).
+
+    Covers both compute_completion_logprobs (single) and
+    compute_completion_logprobs_batch (right-padded micro-batch) on a tiny
+    Quad-RBF + vocab-bias model, so the fused path is checked with the q_hidden
+    (c_det) term, the vocab bias, and temperature scaling all active.
+    """
+    torch.manual_seed(17)
+    model = _tiny_v4_model()
+    model.eval()
+    prompt = [2, 20, 21, 22]
+    comp = [4, 30, 31, 5, 7, 33]
+    prompts = [prompt, [2, 3], [2, 20, 21, 22, 3, 7, 9]]
+    comps = [comp, [4, 30], [4, 5, 7, 33, 3]]
+
+    with torch.no_grad():
+        lp_off = train_grpo.compute_completion_logprobs(
+            model, prompt, comp, num_loops=2, logprob_chunk_size=2,
+            temperature=temperature, use_fused_logprob="off",
+        )
+        lp_on = train_grpo.compute_completion_logprobs(
+            model, prompt, comp, num_loops=2, logprob_chunk_size=2,
+            temperature=temperature, use_fused_logprob="on",
+        )
+        # auto on CPU must resolve to the legacy path, i.e. match "off" exactly.
+        lp_auto = train_grpo.compute_completion_logprobs(
+            model, prompt, comp, num_loops=2, logprob_chunk_size=2,
+            temperature=temperature, use_fused_logprob="auto",
+        )
+        batch_off = train_grpo.compute_completion_logprobs_batch(
+            model, prompts, comps, num_loops=2, logprob_chunk_size=3,
+            temperature=temperature, use_fused_logprob="off",
+        )
+        batch_on = train_grpo.compute_completion_logprobs_batch(
+            model, prompts, comps, num_loops=2, logprob_chunk_size=3,
+            temperature=temperature, use_fused_logprob="on",
+        )
+
+    assert lp_off.shape == lp_on.shape == (len(comp),)
+    assert torch.allclose(lp_on, lp_off, atol=2e-5, rtol=2e-5)
+    assert torch.equal(lp_auto, lp_off)
+    assert len(batch_on) == len(batch_off) == len(comps)
+    for lp_a, lp_b in zip(batch_on, batch_off):
+        assert lp_a.shape == lp_b.shape
+        assert torch.allclose(lp_a, lp_b, atol=2e-5, rtol=2e-5)
+    # The batched fused path must also agree with the single-row fused path.
+    assert torch.allclose(batch_on[0], lp_on, atol=2e-5, rtol=2e-5)
+
+
+@pytest.mark.parametrize("temperature", [1.0, 1.7])
+def test_grpo_fused_logprob_cpu_backward_parity_head_grads(temperature):
+    """use_fused_logprob='on' vs 'off' must match backward gradients on CPU.
+
+    Compares grads of tok_emb.weight (the tied vocab projection weight), vocab_bias,
+    quad_c_det (the `c_det` quad coefficient) and the fused out/quad projection,
+    through the full model forward, with a non-uniform upstream gradient on the
+    per-token logprobs. Both single and batched entry points are checked.
+    """
+    torch.manual_seed(23)
+    base = _tiny_v4_model()
+    model_off = _tiny_v4_model()
+    model_on = _tiny_v4_model()
+    state = _clone_model_state(base)
+    model_off.load_state_dict(state)
+    model_on.load_state_dict(state)
+    model_off.train()
+    model_on.train()
+
+    prompt = [2, 20, 21, 22]
+    comp = [4, 30, 31, 5, 7, 33]
+    prompts = [prompt, [2, 3]]
+    comps = [comp, [4, 30, 31]]
+    up_single = torch.tensor([1.0, -2.0, 0.5, 3.0, -0.25, 1.5])
+    up_batch = [torch.tensor([1.0, -2.0, 0.5, 3.0, -0.25, 1.5]), torch.tensor([0.75, -1.5, 2.0])]
+
+    def _grads(model, mode, batched):
+        model.zero_grad(set_to_none=True)
+        if batched:
+            lps = train_grpo.compute_completion_logprobs_batch(
+                model, prompts, comps, num_loops=2, logprob_chunk_size=2,
+                temperature=temperature, use_fused_logprob=mode,
+            )
+            loss = sum((lp * up).sum() for lp, up in zip(lps, up_batch))
+        else:
+            lp = train_grpo.compute_completion_logprobs(
+                model, prompt, comp, num_loops=2, logprob_chunk_size=2,
+                temperature=temperature, use_fused_logprob=mode,
+            )
+            loss = (lp * up_single).sum()
+        loss.backward()
+        return {
+            name: (p.grad.detach().clone() if p.grad is not None else None)
+            for name, p in _fused_logprob_param_tensors(model).items()
+        }
+
+    for batched in (False, True):
+        g_off = _grads(model_off, "off", batched)
+        g_on = _grads(model_on, "on", batched)
+        assert set(g_off) == set(g_on)
+        assert "tok_emb.weight" in g_off and "vocab_bias" in g_off and "quad_c_det" in g_off
+        for name in g_off:
+            go, gn = g_off[name], g_on[name]
+            assert go is not None and gn is not None, f"{name} grad missing (batched={batched})"
+            assert go.abs().max() > 0, f"{name} grad is zero; parity check would be vacuous"
+            assert torch.allclose(gn, go, atol=2e-5, rtol=2e-4), (
+                f"{name} grad mismatch (batched={batched}): "
+                f"max abs diff {(gn - go).abs().max().item()}"
+            )
+
+
+def test_grpo_fused_logprob_cpu_matches_full_logits_reference():
+    """The fused CPU path must reproduce a plain full-logits forward, not just 'off'."""
+    torch.manual_seed(29)
+    model = _tiny_v4_model()
+    model.eval()
+    prompt = [2, 20, 21]
+    comp = [4, 30, 31, 5]
+    temperature = 1.3
+    with torch.no_grad():
+        lp_on = train_grpo.compute_completion_logprobs(
+            model, prompt, comp, num_loops=2, logprob_chunk_size=2,
+            temperature=temperature, use_fused_logprob="on",
+        )
+        x = torch.tensor((prompt + comp)[:-1], dtype=torch.long).unsqueeze(0)
+        out = model(x, num_loops=2)
+        logits = out.logits[0, len(prompt) - 1 : len(prompt) - 1 + len(comp), :].float()
+        logits = logits / temperature
+        y = torch.tensor(comp, dtype=torch.long)
+        lp_ref = logits.gather(-1, y.unsqueeze(-1)).squeeze(-1) - torch.logsumexp(logits, dim=-1)
+    assert torch.allclose(lp_on, lp_ref, atol=2e-5, rtol=2e-5)

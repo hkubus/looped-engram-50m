@@ -67,6 +67,7 @@ from model import (
 import chat as chat_mod  # acyclic: chat.py imports config/model/tokenizer_utils only
 from optim import build_optimizer, load_optimizer_state_compat, resolve_fp8_ce_flag
 from fp8_utils import apply_fp8_training, recommend_fp8_recipe, refresh_fp8_weights
+from losses import fused_linear_logprob, has_triton_ce
 from reasoning_tasks import (
     ContaminationFilter,
     RewardBreakdown,
@@ -673,6 +674,26 @@ def _parse_eval_loops(
 def _clamp_logprob_chunk_size(value: Any) -> int:
     cs = max(1, int(value))
     return min(cs, 512)
+
+
+def _resolve_use_fused_logprob(mode: str, sample: Optional[torch.Tensor] = None) -> bool:
+    """Resolve `--use-fused-logprob` (auto|on|off) to a bool for one logprob call.
+
+    - `off`: always the legacy per-chunk `_project_logits_from_emb` path.
+    - `on`: always `losses.fused_linear_logprob`, including its exact CPU chunked
+      fallback (backend='auto' inside the op picks Triton only on CUDA), so the
+      fused path can be exercised directly on CPU.
+    - `auto` (default): fused only when the tensors live on CUDA and Triton is
+      available (and not disabled via NO_FUSED_OPS=1); chunked fallback otherwise.
+    """
+    m = str(mode).lower()
+    if m not in ("auto", "on", "off"):
+        raise ValueError(f"unknown use_fused_logprob mode {mode!r}; expected auto|on|off")
+    if m == "off":
+        return False
+    if m == "on":
+        return True
+    return bool(sample is not None and sample.is_cuda and has_triton_ce())
 
 
 def _clamp_max_think_tokens(args: argparse.Namespace, think_mode: str) -> None:
@@ -1378,11 +1399,44 @@ def _hoisted_quad_weight_h2(raw_model: nn.Module, q_ref: Optional[torch.Tensor])
     return raw_model._quad_weight_h2(q_ref.dtype)
 
 
+def _fused_logprob_inputs(
+    raw_model: nn.Module,
+    h_flat: torch.Tensor,
+    q_flat: Optional[torch.Tensor],
+) -> Optional[dict[str, Any]]:
+    """Collect the `fused_linear_logprob` kwargs for one completion-logprob call.
+
+    Returns None when the model exposes no tied `tok_emb.weight` projection (the
+    caller then keeps the legacy chunked path). `weight` is the tied embedding
+    matrix, `bias` the optional vocab bias, and `c_det` the soft-bounded Quad-RBF
+    coefficient. The `quad_hidden` key is present (as a marker) only when the quad
+    head is active for this call, mirroring `_project_logits_from_emb`'s guard
+    exactly; the per-chunk q slice is substituted by the caller's closure.
+    """
+    weight = getattr(getattr(raw_model, "tok_emb", None), "weight", None)
+    if not isinstance(weight, torch.Tensor) or weight.ndim != 2:
+        return None
+    if weight.shape[1] != h_flat.shape[-1]:
+        return None
+    use_quad = (
+        q_flat is not None
+        and bool(getattr(raw_model, "use_quad_rbf_head", False))
+        and getattr(raw_model, "quad_c_det", None) is not None
+    )
+    kwargs: dict[str, Any] = {"weight": weight, "bias": getattr(raw_model, "vocab_bias", None)}
+    if use_quad:
+        kwargs["quad_hidden"] = True  # marker: thread the per-chunk q slice
+        kwargs["c_det"] = raw_model._bounded_c_det(h_flat.dtype)
+    return kwargs
+
+
 def _make_chunk_logp_fn(
     raw_model: nn.Module,
     w_h2_shared: Optional[torch.Tensor],
     scale_temp: bool,
     temp_f: float,
+    fused_kwargs: Optional[dict[str, Any]] = None,
+    fused_chunk_size: int = 1024,
 ) -> Callable[[torch.Tensor, Optional[torch.Tensor], torch.Tensor], torch.Tensor]:
     """Build the per-chunk logprob closure with an optionally hoisted quad weight.
 
@@ -1390,13 +1444,37 @@ def _make_chunk_logp_fn(
     `_project_logits_from_emb(h, None)`; the sum `linear + c_det * (q @ w_h2)` is the
     exact same expression (same dtypes, same order) the model computes internally per
     chunk, so results are bit-identical.
+
+    When `fused_kwargs` is set (built by `_fused_logprob_inputs`), each chunk instead
+    dispatches to `losses.fused_linear_logprob`, which streams the vocab in tiles and
+    never materializes the full `[chunk, V]` fp32 logits; on CUDA+Triton it uses the
+    fused kernels, otherwise its exact chunked reference fallback. `temperature` is
+    passed through (T=1.0 whenever `scale_temp` is False, matching the legacy path).
     """
+    fused_weight = fused_kwargs.get("weight") if fused_kwargs else None
+    fused_bias = fused_kwargs.get("bias") if fused_kwargs else None
+    fused_c_det = fused_kwargs.get("c_det") if fused_kwargs else None
+    fused_has_quad = bool(fused_kwargs and "quad_hidden" in fused_kwargs)
 
     def _chunk_logp(
         h_slice: torch.Tensor,
         q_slice: Optional[torch.Tensor],
         tgt_slice: torch.Tensor,
     ) -> torch.Tensor:
+        if fused_weight is not None:
+            return fused_linear_logprob(
+                h_slice,
+                fused_weight,
+                tgt_slice,
+                bias=fused_bias,
+                quad_hidden=q_slice if fused_has_quad else None,
+                c_det=fused_c_det,
+                temperature=temp_f if scale_temp else 1.0,
+                ignore_index=-100,
+                return_entropy=False,
+                backend="auto",
+                chunk_size=fused_chunk_size,
+            )
         if w_h2_shared is not None and q_slice is not None:
             logits_c = raw_model._project_logits_from_emb(h_slice, None)
             c_det = raw_model._bounded_c_det(logits_c.dtype)
@@ -1423,12 +1501,16 @@ def compute_completion_logprobs(
     autocast_ctx=nullcontext,
     logprob_chunk_size: int = 128,
     temperature: float = 1.0,
+    use_fused_logprob: str = "auto",
 ) -> torch.Tensor:
     """Compute exact per-token log P_T(comp_t | prompt, comp_{<t}) in chunks over vocab.
 
     Uses `return_final_hidden=True` and chunks the `(T_comp, d_emb) -> (T_comp, vocab_size)`
     projection so peak VRAM stays tiny even with the 248k Qwen vocabulary. When
     `temperature > 0` and `!= 1.0`, divides logits by `temperature` (matching TRL/verl).
+    `use_fused_logprob` (`auto|on|off`, see `_resolve_use_fused_logprob`) routes each
+    chunk through `losses.fused_linear_logprob` instead of materializing `[cs, V]`
+    fp32 logits; `auto` only does so on CUDA with Triton available.
     """
     if not completion_ids:
         return torch.zeros((0,), dtype=torch.float32, device=device)
@@ -1464,8 +1546,17 @@ def compute_completion_logprobs(
             )
             cs = _clamp_logprob_chunk_size(logprob_chunk_size)
             chunks: list[torch.Tensor] = []
-            w_h2_shared = _hoisted_quad_weight_h2(raw_model, q_comp)
-            _chunk_logp = _make_chunk_logp_fn(raw_model, w_h2_shared, scale_temp, temp_f)
+            use_fused = _resolve_use_fused_logprob(use_fused_logprob, h_comp)
+            fused_kwargs = (
+                _fused_logprob_inputs(raw_model, h_comp, q_comp) if use_fused else None
+            )
+            w_h2_shared = (
+                None if fused_kwargs is not None else _hoisted_quad_weight_h2(raw_model, q_comp)
+            )
+            _chunk_logp = _make_chunk_logp_fn(
+                raw_model, w_h2_shared, scale_temp, temp_f,
+                fused_kwargs=fused_kwargs, fused_chunk_size=cs,
+            )
 
             use_ckpt = torch.is_grad_enabled()
             for start in range(0, c_len, cs):
@@ -1507,6 +1598,7 @@ def compute_completion_logprobs_batch(
     logprob_chunk_size: int = 128,
     pad_id: int = 0,
     temperature: float = 1.0,
+    use_fused_logprob: str = "auto",
 ) -> list[torch.Tensor]:
     """Compute exact per-token completion logprobs for a right-padded micro-batch in ONE forward.
 
@@ -1514,6 +1606,8 @@ def compute_completion_logprobs_batch(
     and Engram models (causal SDPA, causal Conv1D, and causal n-gram hashing). Only actual
     completion hidden states are projected through the 248k-vocab LM head in chunks. When
     `temperature > 0` and `!= 1.0`, divides logits by `temperature` (matching TRL/verl).
+    `use_fused_logprob` (`auto|on|off`) routes the projection through
+    `losses.fused_linear_logprob` (see `compute_completion_logprobs`).
     """
     n_items = len(prompt_ids_batch)
     if n_items != len(completion_ids_batch):
@@ -1590,8 +1684,17 @@ def compute_completion_logprobs_batch(
             total_c = h_flat.shape[0]
             cs = _clamp_logprob_chunk_size(logprob_chunk_size)
             chunks: list[torch.Tensor] = []
-            w_h2_shared = _hoisted_quad_weight_h2(raw_model, q_flat)
-            _chunk_logp = _make_chunk_logp_fn(raw_model, w_h2_shared, scale_temp, temp_f)
+            use_fused = _resolve_use_fused_logprob(use_fused_logprob, h_flat)
+            fused_kwargs = (
+                _fused_logprob_inputs(raw_model, h_flat, q_flat) if use_fused else None
+            )
+            w_h2_shared = (
+                None if fused_kwargs is not None else _hoisted_quad_weight_h2(raw_model, q_flat)
+            )
+            _chunk_logp = _make_chunk_logp_fn(
+                raw_model, w_h2_shared, scale_temp, temp_f,
+                fused_kwargs=fused_kwargs, fused_chunk_size=cs,
+            )
 
             use_ckpt = torch.is_grad_enabled()
             for start in range(0, total_c, cs):
@@ -2214,6 +2317,7 @@ def accumulate_grpo_microbatch_grads(
     temperature: float = 1.0,
     ratio_mode: str = "token",
     cispo_clip_low: Optional[float] = None,
+    use_fused_logprob: str = "auto",
 ) -> tuple[float, float, float]:
     """Microbatched logprob forward + backward gradient accumulation honoring `rollout_micro_batch`.
 
@@ -2279,6 +2383,7 @@ def accumulate_grpo_microbatch_grads(
                         autocast_ctx=autocast_ctx,
                         logprob_chunk_size=logprob_chunk_size,
                         temperature=temperature,
+                        use_fused_logprob=use_fused_logprob,
                     )
                 ]
             else:
@@ -2291,6 +2396,7 @@ def accumulate_grpo_microbatch_grads(
                     autocast_ctx=autocast_ctx,
                     logprob_chunk_size=logprob_chunk_size,
                     temperature=temperature,
+                    use_fused_logprob=use_fused_logprob,
                 )
 
             mb_loss: Optional[torch.Tensor] = None
@@ -2532,6 +2638,7 @@ def accumulate_chat_anchor_grads(
     scaler: Optional[torch.amp.GradScaler] = None,
     ref_logprob_cache: Optional[dict[tuple, torch.Tensor]] = None,
     max_new_tokens: Optional[int] = None,
+    use_fused_logprob: str = "auto",
 ) -> tuple[float, float]:
     """Backward the weighted chat-anchor loss on one micro-batch.
 
@@ -2561,6 +2668,7 @@ def accumulate_chat_anchor_grads(
         autocast_ctx=autocast_ctx,
         logprob_chunk_size=logprob_chunk_size,
         temperature=temperature,
+        use_fused_logprob=use_fused_logprob,
     )
     ref_lps: list[Optional[torch.Tensor]] = [None] * len(items)
     if mode == "kl":
@@ -2580,6 +2688,7 @@ def accumulate_chat_anchor_grads(
                         autocast_ctx=ref_ac,
                         logprob_chunk_size=logprob_chunk_size,
                         temperature=temperature,
+                        use_fused_logprob=use_fused_logprob,
                     )
                 for k, lp in zip(missing_keys, missing_lps):
                     ref_logprob_cache[k] = lp.detach()
@@ -2598,6 +2707,7 @@ def accumulate_chat_anchor_grads(
                         autocast_ctx=ref_ac,
                         logprob_chunk_size=logprob_chunk_size,
                         temperature=temperature,
+                        use_fused_logprob=use_fused_logprob,
                     )
                 for i, lp in zip(miss_idx, fresh):
                     ref_lps[i] = lp
@@ -2612,6 +2722,7 @@ def accumulate_chat_anchor_grads(
                     autocast_ctx=ref_ac,
                     logprob_chunk_size=logprob_chunk_size,
                     temperature=temperature,
+                    use_fused_logprob=use_fused_logprob,
                 )
     use_scaler = scaler is not None and scaler.is_enabled()
     total_loss: Optional[torch.Tensor] = None
@@ -3065,6 +3176,17 @@ def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
         "(default: 0.0 = off)",
     )
     p.add_argument("--logprob-chunk-size", type=int, default=128)
+    p.add_argument(
+        "--use-fused-logprob",
+        type=str,
+        default="auto",
+        choices=["auto", "on", "off"],
+        help="Completion-logprob projection backend: 'auto' (default) uses "
+        "losses.fused_linear_logprob when running on CUDA with Triton available and "
+        "the legacy chunked projection otherwise; 'on' always uses fused_linear_logprob "
+        "(including its exact CPU chunked fallback, for direct CPU testing); 'off' "
+        "always uses the legacy per-chunk _project_logits_from_emb path.",
+    )
     p.add_argument("--ref-on-cpu", action="store_true", help="Keep frozen reference model on CPU")
     p.add_argument(
         "--ref-ckpt",
@@ -4577,6 +4699,7 @@ def train_grpo(
                         autocast_ctx=ac,
                         logprob_chunk_size=args.logprob_chunk_size,
                         temperature=eff_temp,
+                        use_fused_logprob=args.use_fused_logprob,
                     )
                     for i, lp in zip(chunk_idxs, batch_lps):
                         results[i] = lp
@@ -4661,6 +4784,7 @@ def train_grpo(
                     temperature=eff_temp,
                     ratio_mode=ratio_mode,
                     cispo_clip_low=cispo_clip_low,
+                    use_fused_logprob=args.use_fused_logprob,
                 )
 
                 if chat_anchor_enabled:
@@ -4686,6 +4810,7 @@ def train_grpo(
                         scaler=scaler,
                         ref_logprob_cache=anchor_ref_logprob_cache,
                         max_new_tokens=args.max_new_tokens,
+                        use_fused_logprob=args.use_fused_logprob,
                     )
                     step_anchor_loss_val += a_loss
                     step_anchor_kl_val += a_kl
