@@ -590,6 +590,7 @@ class ModelOutput:
     loopcd_early_hidden: Optional[torch.Tensor] = None
     loopcd_early_quad: Optional[torch.Tensor] = None
     self_distill_loss: Optional[torch.Tensor] = None
+    margin_rank_loss: Optional[torch.Tensor] = None
     past_key_values: Optional[LoopedKVCache] = None
 
 
@@ -599,6 +600,7 @@ def apply_loopcd_hidden_orthogonal(
     *,
     alpha: float,
     eps: float = 1e-6,
+    stop_grad_early: bool = True,
 ) -> torch.Tensor:
     """Adaptive Orthogonal LoopCD-Hidden (arXiv:2610.02185 App. F.2).
 
@@ -611,7 +613,7 @@ def apply_loopcd_hidden_orthogonal(
     if alpha == 0.0:
         return final_hidden
     hf = final_hidden.float()
-    he = early_hidden.float()
+    he = (early_hidden.detach() if stop_grad_early else early_hidden).float()
     dot = (hf * he).sum(dim=-1, keepdim=True)
     he_sq = (he * he).sum(dim=-1, keepdim=True).clamp(min=eps)
     h_orth = hf - (dot / he_sq) * he
@@ -855,6 +857,7 @@ def apply_loopcd_logits(
     alpha: float,
     beta: float = 0.0,
     for_sampling: bool = False,
+    stop_grad_early: bool = True,
 ) -> torch.Tensor:
     """Apply LoopCD-Logits (arXiv:2610.02185 Eq. 3) with optional plausibility cutoff.
 
@@ -873,7 +876,7 @@ def apply_loopcd_logits(
     if alpha == 0.0 and (beta == 0.0 or not for_sampling):
         return final_logits
     z_f = final_logits.float()
-    z_e = early_logits.float()
+    z_e = (early_logits.detach() if stop_grad_early else early_logits).float()
     guided = z_f + float(alpha) * (z_f - z_e)
     if beta > 0.0 and for_sampling:
         log_cutoff = math.log(float(beta))
@@ -3466,6 +3469,13 @@ class BaseFactorizedLM(nn.Module):
     def set_fused_ops(self, enabled: bool) -> None:
         self.cfg.use_fused_ops = bool(enabled)
         for mod in self.modules():
+            if isinstance(mod, ConformalG2StepConditioner):
+                # Keep the opt-in ConformalG2 fused flag independent of --no-fused-ops,
+                # but --no-fused-ops must always disable it cleanly.
+                mod.use_fused_ops = bool(
+                    getattr(self.cfg, "use_fused_conformal_g2", False)
+                ) and bool(enabled)
+                continue
             if isinstance(
                 mod,
                 (
@@ -4133,6 +4143,9 @@ class LoopedTransformer(BaseFactorizedLM):
         loopcd_alpha: float = 0.0,
         loopcd_beta: float = 0.0,
         loopcd_mask_plausibility: bool = False,
+        loopcd_stop_grad_early: Optional[bool] = None,
+        margin_rank_weight: float = 0.0,
+        margin_rank_margin: float = 0.05,
         attention_mask: Optional[torch.Tensor] = None,
         position_ids: Optional[torch.Tensor] = None,
         min_exit_r: Optional[int] = None,
@@ -4175,6 +4188,17 @@ class LoopedTransformer(BaseFactorizedLM):
         loopcd_active = (loopcd_mode != "none") and (
             loopcd_alpha > 0.0 or (loopcd_mode == "logits" and loopcd_beta > 0.0)
         )
+        if loopcd_stop_grad_early is None:
+            loopcd_stop_grad_early = bool(
+                getattr(self.cfg, "loopcd_stop_grad_early", True)
+            )
+        # Never train the early exit to be wrong: detach it for every training
+        # forward (targets is not None), and default to detaching in eval too.
+        loopcd_detach_early = True if targets is not None else bool(loopcd_stop_grad_early)
+        if float(margin_rank_weight) < 0.0:
+            raise ValueError(
+                f"margin_rank_weight must be >= 0, got {margin_rank_weight}"
+            )
         if isinstance(loopcd_early_loop, str):
             if loopcd_early_loop == "mid":
                 # 0-based mid anchor: R // 2 (eval_probes.resolve_early_loop uses
@@ -4461,6 +4485,9 @@ class LoopedTransformer(BaseFactorizedLM):
         loopcd_early_quad: Optional[torch.Tensor] = None
         pending_ce: list[tuple[Any, torch.Tensor, Optional[torch.Tensor], bool]] = []
         final_logits_ce: Optional[tuple[Any, torch.Tensor]] = None
+        want_margin_rank = float(margin_rank_weight) > 0.0
+        margin_final_ce: Optional[torch.Tensor] = None
+        margin_early_ces: list[torch.Tensor] = []
 
         use_tensor_aux = (
             deep_supervision == "stochastic"
@@ -4875,13 +4902,21 @@ class LoopedTransformer(BaseFactorizedLM):
                     h_final_state = h if residual is None else (h + residual)
                     if loopcd_mode == "hidden_ortho":
                         h_for_exit = apply_loopcd_hidden_orthogonal(
-                            h_final_state, loopcd_early_state, alpha=loopcd_alpha
+                            h_final_state,
+                            loopcd_early_state,
+                            alpha=loopcd_alpha,
+                            stop_grad_early=loopcd_detach_early,
                         )
                     else:
+                        early_hidden_steer = (
+                            loopcd_early_state.detach()
+                            if loopcd_detach_early
+                            else loopcd_early_state
+                        )
                         h_for_exit = (
                             h_final_state.float()
                             + float(loopcd_alpha)
-                            * (h_final_state.float() - loopcd_early_state.float())
+                            * (h_final_state.float() - early_hidden_steer.float())
                         ).to(dtype=h_final_state.dtype)
                     res_for_exit = None
                 if pre_coda_ple_v is not None and isinstance(getattr(self, "engram_pre_coda", None), EngramPLESite):
@@ -4954,6 +4989,7 @@ class LoopedTransformer(BaseFactorizedLM):
                                     alpha=loopcd_alpha,
                                     beta=loopcd_beta,
                                     for_sampling=loopcd_mask_plausibility,
+                                    stop_grad_early=loopcd_detach_early,
                                 )
                             final_logits_ce = (
                                 w_r,
@@ -5000,6 +5036,7 @@ class LoopedTransformer(BaseFactorizedLM):
                                     alpha=loopcd_alpha,
                                     beta=loopcd_beta,
                                     for_sampling=False,
+                                    stop_grad_early=loopcd_detach_early,
                                 )
                                 tc_safe = tc.masked_fill(~vc, -100)
                                 loss_sum_c = loss_sum_c + F.cross_entropy(
@@ -5027,6 +5064,7 @@ class LoopedTransformer(BaseFactorizedLM):
                                 alpha=loopcd_alpha,
                                 beta=loopcd_beta,
                                 for_sampling=loopcd_mask_plausibility,
+                                stop_grad_early=loopcd_detach_early,
                             )
                 elif is_last and return_logits:
                     h_emb_last, q_emb_last = self.project_emb_and_quad(
@@ -5050,6 +5088,7 @@ class LoopedTransformer(BaseFactorizedLM):
                             alpha=loopcd_alpha,
                             beta=loopcd_beta,
                             for_sampling=loopcd_mask_plausibility,
+                            stop_grad_early=loopcd_detach_early,
                         )
 
         if cache is not None:
@@ -5132,6 +5171,17 @@ class LoopedTransformer(BaseFactorizedLM):
                         term = w_e * loss_e
                         total_loss = term if total_loss is None else (total_loss + term)
                         exit_losses.append(loss_e.detach())
+                        if want_margin_rank:
+                            if is_last_e:
+                                margin_final_ce = loss_e
+                            else:
+                                w_ok = (
+                                    float(torch.max(w_e.detach()).item()) > 0.0
+                                    if isinstance(w_e, torch.Tensor)
+                                    else float(w_e) > 0.0
+                                )
+                                if w_ok:
+                                    margin_early_ces.append(loss_e)
                         if is_last_e:
                             final_loss = loss_e
                     ce_idx += grp_size
@@ -5143,6 +5193,17 @@ class LoopedTransformer(BaseFactorizedLM):
                     )
                     total_loss = (w_r * loss_r) if total_loss is None else (total_loss + w_r * loss_r)
                     exit_losses.append(loss_r.detach())
+                    if want_margin_rank:
+                        if is_last_r:
+                            margin_final_ce = loss_r
+                        else:
+                            w_ok = (
+                                float(torch.max(w_r.detach()).item()) > 0.0
+                                if isinstance(w_r, torch.Tensor)
+                                else float(w_r) > 0.0
+                            )
+                            if w_ok:
+                                margin_early_ces.append(loss_r)
                     if is_last_r:
                         final_loss = loss_r
                     ce_idx += 1
@@ -5165,6 +5226,27 @@ class LoopedTransformer(BaseFactorizedLM):
                 total_loss = pair_loss if total_loss is None else (total_loss + pair_loss)
                 exit_losses.append(loss_a.detach())
                 exit_losses.append(loss_b.detach())
+                if want_margin_rank:
+                    if is_last_a:
+                        margin_final_ce = loss_a
+                    else:
+                        w_a_ok = (
+                            float(torch.max(w_a.detach()).item()) > 0.0
+                            if isinstance(w_a, torch.Tensor)
+                            else float(w_a) > 0.0
+                        )
+                        if w_a_ok:
+                            margin_early_ces.append(loss_a)
+                    if is_last_b:
+                        margin_final_ce = loss_b
+                    else:
+                        w_b_ok = (
+                            float(torch.max(w_b.detach()).item()) > 0.0
+                            if isinstance(w_b, torch.Tensor)
+                            else float(w_b) > 0.0
+                        )
+                        if w_b_ok:
+                            margin_early_ces.append(loss_b)
                 if is_last_a:
                     final_loss = loss_a
                 if is_last_b:
@@ -5184,6 +5266,17 @@ class LoopedTransformer(BaseFactorizedLM):
                 )
                 total_loss = (w_r * loss_r) if total_loss is None else (total_loss + w_r * loss_r)
                 exit_losses.append(loss_r.detach())
+                if want_margin_rank:
+                    if is_last_r:
+                        margin_final_ce = loss_r
+                    else:
+                        w_r_ok = (
+                            float(torch.max(w_r.detach()).item()) > 0.0
+                            if isinstance(w_r, torch.Tensor)
+                            else float(w_r) > 0.0
+                        )
+                        if w_r_ok:
+                            margin_early_ces.append(loss_r)
                 if is_last_r:
                     final_loss = loss_r
 
@@ -5192,6 +5285,8 @@ class LoopedTransformer(BaseFactorizedLM):
             total_loss = (w_f * loss_f) if total_loss is None else (total_loss + w_f * loss_f)
             exit_losses.append(loss_f.detach())
             final_loss = loss_f
+            if want_margin_rank:
+                margin_final_ce = loss_f
 
         self_distill_loss_t: Optional[torch.Tensor] = None
         if (
@@ -5237,6 +5332,26 @@ class LoopedTransformer(BaseFactorizedLM):
                     else (total_loss + self_distill_loss_t)
                 )
 
+        margin_rank_loss_t: Optional[torch.Tensor] = None
+        if (
+            want_margin_rank
+            and targets is not None
+            and margin_final_ce is not None
+            and margin_early_ces
+        ):
+            # Detached monotonic margin-rank: relu(m + ce_R - stop_grad(ce_r)).
+            terms = [
+                F.relu(float(margin_rank_margin) + margin_final_ce - ce.detach())
+                for ce in margin_early_ces
+            ]
+            mr_mean = terms[0] if len(terms) == 1 else torch.stack(terms).mean()
+            margin_rank_loss_t = mr_mean * float(margin_rank_weight)
+            total_loss = (
+                margin_rank_loss_t
+                if total_loss is None
+                else (total_loss + margin_rank_loss_t)
+            )
+
         return ModelOutput(
             logits=final_logits,
             loss=total_loss,
@@ -5262,6 +5377,7 @@ class LoopedTransformer(BaseFactorizedLM):
                 else None
             ),
             self_distill_loss=self_distill_loss_t,
+            margin_rank_loss=margin_rank_loss_t,
             past_key_values=cache if use_cache else None,
         )
 
@@ -6406,35 +6522,110 @@ class CUDAGraphDecodeRunner:
         def _exp(t: torch.Tensor) -> torch.Tensor:
             return t.expand(G, *t.shape[1:]).clone()
 
+        def _invalidate_graph_if_captured() -> None:
+            # Never reallocate a tensor whose pointer is baked into a captured graph.
+            if entryG.captured or entryG.graph is not None:
+                entryG.graph = None
+                entryG.captured = False
+                entryG.capture_failed = False
+                self._graph_pool = None
+
+        def _same_buf(a: Optional[torch.Tensor], b: torch.Tensor) -> bool:
+            return (
+                isinstance(a, torch.Tensor)
+                and a.shape == b.shape
+                and a.dtype == b.dtype
+                and a.device == b.device
+            )
+
+        def _copy_or_replace(old: Optional[torch.Tensor], new: torch.Tensor) -> torch.Tensor:
+            if _same_buf(old, new):
+                old.copy_(new)
+                return old
+            _invalidate_graph_if_captured()
+            return new
+
         cG.num_loops = c1.num_loops
         cG.seq_len = c1.seq_len
         cG._has_padding_mask = c1._has_padding_mask
         if c1.attention_mask is not None:
-            cG.attention_mask = _exp(c1.attention_mask)
+            cG.attention_mask = _copy_or_replace(
+                cG.attention_mask, _exp(c1.attention_mask)
+            )
+        else:
+            cG.attention_mask = None
+        # Drop any stale KV keys not present in this prefill; if captured, the graph
+        # must be invalidated before buffers can be removed/reallocated.
+        stale_kv_keys = [k for k in list(cG._kv_bufs) if k not in c1._kv_bufs]
+        if stale_kv_keys:
+            _invalidate_graph_if_captured()
+            for k in stale_kv_keys:
+                cG._kv_bufs.pop(k, None)
+                cG._kv_lens.pop(k, None)
+                cG.kv.pop(k, None)
         for key, (kb, vb) in c1._kv_bufs.items():
             nk = _exp(kb)
             nv = _exp(vb)
-            cG._kv_bufs[key] = (nk, nv)
+            old_kv = cG._kv_bufs.get(key)
+            if (
+                old_kv is not None
+                and _same_buf(old_kv[0], nk)
+                and _same_buf(old_kv[1], nv)
+            ):
+                old_kv[0].copy_(nk)
+                old_kv[1].copy_(nv)
+                k_buf, v_buf = old_kv
+            else:
+                _invalidate_graph_if_captured()
+                k_buf, v_buf = nk, nv
+                cG._kv_bufs[key] = (k_buf, v_buf)
             cG._kv_lens[key] = c1._kv_lens.get(key, c1.seq_len)
             view_len = c1.kv[key][0].shape[2] if key in c1.kv else cG._kv_lens[key]
-            cG.kv[key] = (nk[:, :, :view_len, :], nv[:, :, :view_len, :])
+            cG.kv[key] = (k_buf[:, :, :view_len, :], v_buf[:, :, :view_len, :])
         for key, t in c1.conv_states.items():
-            cG.conv_states[key] = _exp(t)
+            cG.conv_states[key] = _copy_or_replace(
+                cG.conv_states.get(key), _exp(t)
+            )
         for key, t in c1.conv_eot_states.items():
-            cG.conv_eot_states[key] = _exp(t)
+            cG.conv_eot_states[key] = _copy_or_replace(
+                cG.conv_eot_states.get(key), _exp(t)
+            )
+        stale_conv = [k for k in cG.conv_states if k not in c1.conv_states]
+        stale_eot = [k for k in cG.conv_eot_states if k not in c1.conv_eot_states]
+        if stale_conv or stale_eot:
+            _invalidate_graph_if_captured()
+            for k in stale_conv:
+                cG.conv_states.pop(k, None)
+            for k in stale_eot:
+                cG.conv_eot_states.pop(k, None)
         if c1.engram_canon_history is not None:
-            cG.engram_canon_history = _exp(c1.engram_canon_history)
+            cG.engram_canon_history = _copy_or_replace(
+                cG.engram_canon_history, _exp(c1.engram_canon_history)
+            )
+        else:
+            if cG.engram_canon_history is not None:
+                _invalidate_graph_if_captured()
+            cG.engram_canon_history = None
         if c1._static_attn_mask is not None and cG._static_attn_mask is not None:
             cG._static_attn_mask.copy_(c1._static_attn_mask.expand(G, -1, -1, -1))
         if c1._static_valid_counts is not None and cG._static_valid_counts is not None:
             cG._static_valid_counts.copy_(c1._static_valid_counts.expand(G, -1))
-        entryG.logits = _exp(step.logits)
-        if step.early_logits is not None:
-            entryG.early_logits = _exp(step.early_logits)
-        if step.final_hidden is not None:
-            entryG.final_hidden = _exp(step.final_hidden)
-        if step.early_hidden is not None:
-            entryG.early_hidden = _exp(step.early_hidden)
+        entryG.logits = _copy_or_replace(entryG.logits, _exp(step.logits))
+        entryG.early_logits = (
+            None
+            if step.early_logits is None
+            else _copy_or_replace(entryG.early_logits, _exp(step.early_logits))
+        )
+        entryG.final_hidden = (
+            None
+            if step.final_hidden is None
+            else _copy_or_replace(entryG.final_hidden, _exp(step.final_hidden))
+        )
+        entryG.early_hidden = (
+            None
+            if step.early_hidden is None
+            else _copy_or_replace(entryG.early_hidden, _exp(step.early_hidden))
+        )
         self._sync_entry_quad_h2(entryG)
         self._evict_if_needed(keep_entry=entryG)
         self._active_entry = entryG

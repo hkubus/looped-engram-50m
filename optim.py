@@ -1237,7 +1237,9 @@ def _is_loop_ctrl_param(name: str) -> bool:
     """True for loop-control parameters damped by `loop_ctrl_lr_mult`.
 
     Matches `step_cond.*` (ConformalG2 / FourierFiLM loop conditioners) and the
-    per-block DeltaLoop controls (`*delta_gate_*`, `*delta_loop_scale`).
+    per-block DeltaLoop controls (`*delta_gate_*`, `*delta_loop_scale`), plus
+    the v4 loop conditioning parameters (`v_res_lambdas`, `loop_step_emb`,
+    `loop_attn_scales`, `loop_ffn_scales`, `loop_gate_bias`, `loop_gate_temp`).
     """
     n = _strip_orig_mod(name)
     return (
@@ -1246,6 +1248,12 @@ def _is_loop_ctrl_param(name: str) -> bool:
         or ".delta_gate_" in n
         or n.startswith("delta_loop_scale")
         or ".delta_loop_scale" in n
+        or "v_res_lambdas" in n
+        or n.startswith("loop_step_emb.")
+        or n.startswith("loop_attn_scales")
+        or n.startswith("loop_ffn_scales")
+        or "loop_gate_bias" in n
+        or "loop_gate_temp" in n
     )
 
 
