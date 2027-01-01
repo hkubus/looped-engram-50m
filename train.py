@@ -2299,6 +2299,10 @@ def train(args: argparse.Namespace) -> dict:
         torch._dynamo.config.cache_size_limit = max(
             torch._dynamo.config.cache_size_limit, 64
         )
+        # Keep Python float config scalars constant (see train_sft._compile_sft_model
+        # and pytorch#193194): avoids cross-HOP symfloat proxy reuse under dynamic
+        # shapes + non-reentrant checkpoint.
+        torch._dynamo.config.specialize_float = True
         model = torch.compile(model, mode=effective_compile_mode)
 
     cg_runner: Optional[StaticStepCUDAGraphRunner] = None

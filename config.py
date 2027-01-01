@@ -111,6 +111,45 @@ class ModelConfig:
     init_std: float = 0.02
 
     def __post_init__(self) -> None:
+        # Normalize scalar config fields to plain Python float/int. Checkpoint
+        # configs can carry 0-d tensors or other numeric wrappers; if those reach
+        # the model, scalar conversions inside torch.compile'd checkpointed blocks
+        # become tensor-to-Python ops and can trip Dynamo HOP freevar lifting.
+        for fname in (
+            "vocab_size",
+            "d_emb",
+            "dim",
+            "n_heads",
+            "n_kv_heads",
+            "d_ff",
+            "max_seq_len",
+            "ce_chunk_size",
+            "max_loops",
+            "default_num_loops",
+            "max_trained_loops",
+            "n_layers",
+            "n_prelude_layers",
+            "n_core_layers",
+            "n_coda_layers",
+            "engram_d_head",
+            "engram_conv_kernel",
+            "engram_core_layer_idx",
+            "loop_mup_r_ref",
+            "engram_version",
+            "engram_freq_mask_tau",
+            "r_min_sup",
+        ):
+            setattr(self, fname, int(getattr(self, fname)))
+        for fname in (
+            "rope_theta",
+            "norm_eps",
+            "engram_dropout",
+            "engram_loop_depth_decay",
+            "conformal_decay_floor",
+            "z_loss_weight",
+            "init_std",
+        ):
+            setattr(self, fname, float(getattr(self, fname)))
         for fname in (
             "vocab_size",
             "d_emb",

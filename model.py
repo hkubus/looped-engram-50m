@@ -891,9 +891,9 @@ class PerHeadRMSNorm(nn.Module):
 
     def __init__(self, n_heads: int, head_dim: int, eps: float = 1e-6) -> None:
         super().__init__()
-        self.n_heads = n_heads
-        self.head_dim = head_dim
-        self.eps = eps
+        self.n_heads = int(n_heads)
+        self.head_dim = int(head_dim)
+        self.eps = float(eps)
         self.weight = nn.Parameter(torch.ones(n_heads, head_dim))
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
@@ -1468,7 +1468,7 @@ def _engram_gate_forward_residual(
 class RMSNorm(nn.Module):
     def __init__(self, dim: int, eps: float = 1e-6) -> None:
         super().__init__()
-        self.eps = eps
+        self.eps = float(eps)
         self.weight = nn.Parameter(torch.ones(dim))
 
     def effective_weight(self, scale: Optional[torch.Tensor] = None) -> torch.Tensor:

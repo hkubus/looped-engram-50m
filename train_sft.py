@@ -2904,6 +2904,16 @@ def _resolve_fp8_ce(cfg: Any, args: Any) -> None:
 def _compile_sft_model(model: torch.nn.Module, args: argparse.Namespace):
     """Compile the SFT model, disabling inductor CUDA graphs for dynamic --no-pack T."""
     compile_mode, dynamic = _resolve_sft_compile_config(args)
+    # Under dynamic=True, PyTorch <= 2.14 wraps plain Python float sources (e.g.
+    # RMSNorm.eps, dropout p, loop_depth_decay) as symfloat proxies. If the first
+    # read happens inside a non-reentrant checkpoint HOP body, the cached `.item()`
+    # proxy belongs to that subgraph; the next per-R sibling checkpoint then fails
+    # lifting it through the parent chain to root with
+    # "AssertionError: lift_tracked_freevar_to_input should not be called on root
+    # SubgraphTracer" (pytorch#193194, fixed in pytorch#193254). These config
+    # scalars are static, so specialize them to constants; tensor shape dynamism
+    # stays enabled and the loop checkpoint traces with zero graph breaks.
+    torch._dynamo.config.specialize_float = True
     return torch.compile(model, mode=compile_mode, dynamic=dynamic)
 
 

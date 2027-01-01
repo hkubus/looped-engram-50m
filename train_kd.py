@@ -2612,6 +2612,10 @@ def train_kd(
         torch._dynamo.config.cache_size_limit = max(
             torch._dynamo.config.cache_size_limit, needed_cache
         )
+        # Keep Python float config scalars constant (see train_sft._compile_sft_model
+        # and pytorch#193194): avoids cross-HOP symfloat proxy reuse under dynamic
+        # shapes + non-reentrant checkpoint.
+        torch._dynamo.config.specialize_float = True
         student = torch.compile(student, mode=args.compile_mode)
 
     tokens_per_step = args.batch_size * args.grad_accum * args.seq_len
