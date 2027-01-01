@@ -62,14 +62,17 @@ SFT_EXTRA_ARGS="${SFT_EXTRA_ARGS:-}"
 # optionally mixed with Stage 3a replay, then SFT continues from the 3b ckpt with a
 # FRESH out-dir (fresh optimizer), low LR, and a short token budget.
 ENABLE_RFT="${ENABLE_RFT:-0}"
-S3C_MAX_TOKENS="${S3C_MAX_TOKENS:-20000000}"
-S3C_LR="${S3C_LR:-5e-6}"
+S3C_EPOCHS="${S3C_EPOCHS:-2.0}"
+S3C_MAX_TOKENS="${S3C_MAX_TOKENS:-}"
+S3C_MAX_STEPS="${S3C_MAX_STEPS:-}"
+S3C_LR="${S3C_LR:-2e-6}"
 S3C_LR_SCHEDULE="${S3C_LR_SCHEDULE:-wsd}"
 S3C_MIN_LOOPS="${S3C_MIN_LOOPS:-4}"
 S3C_MAX_LOOPS="${S3C_MAX_LOOPS:-8}"
 S3C_LOOP_SCHEDULE="${S3C_LOOP_SCHEDULE:-high_weighted}"
 S3C_GRAD_CKPT_MODE="${S3C_GRAD_CKPT_MODE:-loop}"
 S3C_DEEP_SUPERVISION="${S3C_DEEP_SUPERVISION:-stochastic}"
+ALLOW_DECONTAM_OFF="${ALLOW_DECONTAM_OFF:-0}"
 RFT_DTYPE="${RFT_DTYPE:-bf16}"
 RFT_BATCH_SIZE="${RFT_BATCH_SIZE:-8}"
 RFT_NUM_SAMPLES="${RFT_NUM_SAMPLES:-8}"
@@ -83,6 +86,8 @@ RFT_REPLAY_3A_FRAC="${RFT_REPLAY_3A_FRAC:-0.15}"
 RFT_NUM_LOOPS="${RFT_NUM_LOOPS:-}"        # empty = checkpoint default loop count
 RFT_PROMPTS="${RFT_PROMPTS:-}"            # extra comma-separated prompt JSONL files
 RFT_SYNTHETIC="${RFT_SYNTHETIC:-0}"       # offline reasoning_tasks verifiable prompts
+RFT_THINK_MODE="${RFT_THINK_MODE:-none}"
+RFT_SEED="${RFT_SEED:-42}"
 RFT_OUT_DIR="${RFT_OUT_DIR:-}"            # default: DATA_DIR
 RFT_EXTRA_ARGS="${RFT_EXTRA_ARGS:-}"      # extra args for generate_rft_rollouts.py
 # Eval-gated WiSE-FT merge (OPTIONAL, off by default; enable with --enable-wise-ft or
@@ -167,38 +172,241 @@ _has_resume_ckpt() {
   return 1
 }
 
-if [[ -z "$DATA_DIR" ]]; then
-  echo "error: --data-dir (or DATA_DIR) is required; run scripts/prepare_stage3_sft.py first" >&2
-  exit 2
-fi
-if [[ "$SKIP_3A" == "0" && -z "$STAGE2_CKPT" ]]; then
-  if ! { [[ "$RESUME" == "1" ]] && { [[ -f "$SFT_A_DIR/ckpt_final.pt" ]] || _has_resume_ckpt "$SFT_A_DIR"; }; }; then
-    echo "error: --stage2-ckpt (or STAGE2_CKPT) is required for Stage 3a (pass --skip-3a to start from an existing 3a ckpt)" >&2
-    exit 2
+_dir_has_ckpt_artifacts() {
+  local dir="$1"
+  [[ -f "$dir/ckpt_final.pt" ]] || _has_resume_ckpt "$dir"
+}
+
+_write_provenance_marker() {
+  local marker="$1"
+  shift
+  "$PY" - "$marker" "$@" <<'PYEOF'
+import hashlib
+import json
+import os
+import sys
+import time
+
+marker = sys.argv[1]
+out = {"version": 1, "written_at": time.time(), "files": {}, "config": {}}
+for arg in sys.argv[2:]:
+    kind, rest = arg.split(":", 1)
+    if kind == "file":
+        key, path = rest.split("=", 1)
+        if not os.path.isfile(path):
+            raise SystemExit(f"provenance: input file missing for {key}: {path}")
+        h = hashlib.sha256()
+        with open(path, "rb") as fh:
+            for chunk in iter(lambda: fh.read(1 << 20), b""):
+                h.update(chunk)
+        out["files"][key] = {
+            "path": os.path.abspath(path),
+            "realpath": os.path.realpath(path),
+            "size": os.path.getsize(path),
+            "sha256": h.hexdigest(),
+        }
+    elif kind == "cfg":
+        key, val = rest.split("=", 1)
+        out["config"][key] = val
+    else:
+        raise SystemExit(f"provenance: bad marker spec {arg!r}")
+os.makedirs(os.path.dirname(marker) or ".", exist_ok=True)
+tmp = marker + ".tmp"
+with open(tmp, "w", encoding="utf-8") as f:
+    json.dump(out, f, indent=2, sort_keys=True)
+os.replace(tmp, marker)
+PYEOF
+}
+
+_verify_provenance_marker() {
+  local marker="$1"
+  shift
+  [[ -f "$marker" ]] || return 1
+  "$PY" - "$marker" "$@" <<'PYEOF'
+import hashlib
+import json
+import os
+import sys
+
+marker = sys.argv[1]
+try:
+    with open(marker, encoding="utf-8") as f:
+        meta = json.load(f)
+except Exception:
+    raise SystemExit(1)
+if not isinstance(meta, dict):
+    raise SystemExit(1)
+for arg in sys.argv[2:]:
+    kind, rest = arg.split(":", 1)
+    if kind == "file":
+        key, path = rest.split("=", 1)
+        rec = (meta.get("files") or {}).get(key)
+        if not isinstance(rec, dict) or not isinstance(rec.get("sha256"), str):
+            raise SystemExit(1)
+        if not os.path.isfile(path):
+            raise SystemExit(1)
+        h = hashlib.sha256()
+        with open(path, "rb") as fh:
+            for chunk in iter(lambda: fh.read(1 << 20), b""):
+                h.update(chunk)
+        if h.hexdigest() != rec["sha256"]:
+            raise SystemExit(1)
+    elif kind == "cfg":
+        key, val = rest.split("=", 1)
+        rec = (meta.get("config") or {}).get(key)
+        if rec is None or str(rec) != str(val):
+            raise SystemExit(1)
+    else:
+        raise SystemExit(1)
+PYEOF
+}
+
+_require_provenance_match() {
+  local stage="$1"
+  local marker="$2"
+  shift 2
+  if [[ ! -f "$marker" ]]; then
+    echo "error: [$stage] missing provenance marker $marker for pre-existing checkpoint; refusing resume/skip (use a fresh work-root or re-run from scratch)" >&2
+    return 2
   fi
-fi
+  if ! _verify_provenance_marker "$marker" "$@"; then
+    echo "error: [$stage] content/config provenance mismatch against $marker; refusing resume/skip" >&2
+    return 2
+  fi
+  return 0
+}
+
+_preflight_fail() {
+  echo "error: preflight: $*" >&2
+  exit 2
+}
+
+_require_file() {
+  local label="$1"
+  local path="$2"
+  [[ -n "$path" && -f "$path" ]] || _preflight_fail "$label missing: ${path:-<empty>}"
+}
+
+_require_nonempty_file() {
+  local label="$1"
+  local path="$2"
+  [[ -n "$path" && -s "$path" ]] || _preflight_fail "$label missing or empty: ${path:-<empty>}"
+}
+
+preflight() {
+  if [[ -z "$DATA_DIR" ]]; then
+    _preflight_fail "--data-dir (or DATA_DIR) is required; run scripts/prepare_stage3_sft.py first"
+  fi
+  local old_ifs="$IFS"
+  local tok
+  IFS=','
+  for tok in $EVAL_NUM_LOOPS; do
+    IFS="$old_ifs"
+    [[ "$tok" =~ ^[0-9]+$ ]] || _preflight_fail "EVAL_NUM_LOOPS has non-integer entry: ${tok!r}"
+    IFS=','
+  done
+  IFS="$old_ifs"
+
+  local req_scripts=()
+  [[ "$SKIP_3A" == "0" || "$SKIP_3B" == "0" || "$ENABLE_RFT" == "1" ]] && req_scripts+=(train_sft.py)
+  [[ "$EVAL_BETWEEN" == "1" ]] && req_scripts+=(eval_mc.py eval_reasoning.py)
+  [[ "$ENABLE_WISE_FT" == "1" ]] && req_scripts+=(scripts/merge_wise_ft.py)
+  [[ "$ENABLE_RFT" == "1" ]] && req_scripts+=(scripts/generate_rft_rollouts.py)
+  local rs
+  for rs in "${req_scripts[@]}"; do
+    [[ -f "$rs" ]] || _preflight_fail "required script missing: $rs"
+  done
+
+  if [[ "$SKIP_3A" == "0" ]]; then
+    _require_nonempty_file "stage3a.jsonl" "$DATA_DIR/stage3a.jsonl"
+    if [[ -z "$STAGE2_CKPT" ]]; then
+      if ! { [[ "$RESUME" == "1" ]] && { [[ -f "$SFT_A_DIR/ckpt_final.pt" ]] || _has_resume_ckpt "$SFT_A_DIR"; }; }; then
+        _preflight_fail "--stage2-ckpt (or STAGE2_CKPT) is required for Stage 3a (pass --skip-3a to start from an existing 3a ckpt)"
+      fi
+    else
+      _require_file "STAGE2_CKPT" "$STAGE2_CKPT"
+    fi
+  else
+    _require_file "--skip-3a checkpoint" "$SFT_A_DIR/ckpt_final.pt"
+  fi
+  if [[ "$SKIP_3B" == "0" ]]; then
+    _require_nonempty_file "stage3b.jsonl" "$DATA_DIR/stage3b.jsonl"
+  else
+    _require_file "--skip-3b checkpoint" "$SFT_B_DIR/ckpt_final.pt"
+  fi
+  if [[ "$ENABLE_RFT" == "1" ]]; then
+    if [[ "$ALLOW_DECONTAM_OFF" != "1" ]]; then
+      if [[ -z "$EVAL_CACHE_DIR" || ! -d "$EVAL_CACHE_DIR" || -z "$(ls -A "$EVAL_CACHE_DIR" 2>/dev/null)" ]]; then
+        _preflight_fail "EVAL_CACHE_DIR missing or empty for RFT decontamination (set ALLOW_DECONTAM_OFF=1 to waive): ${EVAL_CACHE_DIR:-<empty>}"
+      fi
+    fi
+    if [[ -n "$RFT_PROMPTS" ]]; then
+      local raw
+      IFS=','
+      for raw in $RFT_PROMPTS; do
+        IFS="$old_ifs"
+        [[ -z "$raw" ]] && continue
+        _require_nonempty_file "RFT_PROMPTS entry" "$raw"
+        IFS=','
+      done
+      IFS="$old_ifs"
+    fi
+    [[ -s "$DATA_DIR/stage3b.jsonl" ]] || _preflight_fail "stage3b.jsonl missing or empty for RFT generation"
+  fi
+}
+
+preflight
 
 mkdir -p "$WORK_ROOT"
 
 # ----------------------------- Stage 3a: General Instruct -----------------------------
 S3A_CKPT=""
+s3a_prov_args=(
+  file:sft_data="$DATA_DIR/stage3a.jsonl"
+  cfg:stage=stage3a
+  cfg:variant="$VARIANT"
+  cfg:data_dir="$DATA_DIR"
+  cfg:max_tokens="$S3A_MAX_TOKENS"
+  cfg:lr="$S3A_LR"
+  cfg:min_loops="$S3A_MIN_LOOPS"
+  cfg:max_loops="$S3A_MAX_LOOPS"
+  cfg:loop_schedule="$S3A_LOOP_SCHEDULE"
+  cfg:seq_len="$SEQ_LEN"
+  cfg:batch_size="$BATCH_SIZE"
+  cfg:grad_accum="$GRAD_ACCUM"
+  cfg:save_every="$SFT_SAVE_EVERY"
+  cfg:keep_last_ckpts="$SFT_KEEP_LAST_CKPTS"
+  cfg:sft_extra_args="$SFT_EXTRA_ARGS"
+)
+[[ -n "$STAGE2_CKPT" ]] && s3a_prov_args+=(file:stage2_ckpt="$STAGE2_CKPT")
 if [[ "$SKIP_3A" == "0" ]]; then
-  if [[ "$RESUME" == "1" && "$DRY_RUN" != "1" && -f "$SFT_A_DIR/ckpt_final.pt" ]]; then
-    echo "[stage3a] --resume: found $SFT_A_DIR/ckpt_final.pt; skipping completed stage."
-  else
+  s3a_skip_completed=0
+  if [[ "$DRY_RUN" != "1" ]]; then
+    if [[ -f "$SFT_A_DIR/ckpt_final.pt" || -n "$(_has_resume_ckpt "$SFT_A_DIR" && echo 1 || true)" ]]; then
+      _require_provenance_match "stage3a" "$SFT_A_DIR/.stage_provenance.json" "${s3a_prov_args[@]}" || exit 2
+      if [[ "$RESUME" == "1" && -f "$SFT_A_DIR/ckpt_final.pt" ]]; then
+        echo "[stage3a] --resume: found $SFT_A_DIR/ckpt_final.pt with verified provenance; skipping completed stage."
+        s3a_skip_completed=1
+      elif [[ "$RESUME" != "1" ]]; then
+        echo "error: [stage3a] existing checkpoint(s) in $SFT_A_DIR; use --resume or a fresh --work-root" >&2
+        exit 2
+      fi
+    fi
+  fi
+  if [[ "$s3a_skip_completed" == "0" ]]; then
     echo "=== stage 3a: general instruct (variant=$VARIANT) ==="
     s3a_ckpt_args=()
     s3a_resume_args=()
-    s3a_cache_args=()
     if [[ "$RESUME" == "1" && "$DRY_RUN" != "1" ]] && _has_resume_ckpt "$SFT_A_DIR"; then
       s3a_resume_args=(--resume auto)
     else
       s3a_ckpt_args=(--ckpt "$STAGE2_CKPT")
       [[ "$RESUME" == "1" ]] && s3a_resume_args=(--resume auto)
     fi
-    if grep -q -- '--eval-cache-dir' train_sft.py && [[ -n "$EVAL_CACHE_DIR" ]]; then
-      if [[ "$DRY_RUN" == "1" || ( -d "$EVAL_CACHE_DIR" && -n "$(ls -A "$EVAL_CACHE_DIR" 2>/dev/null)" ) ]]; then
-        s3a_cache_args=(--eval-cache-dir "$EVAL_CACHE_DIR")
+    if [[ "$DRY_RUN" != "1" ]]; then
+      mkdir -p "$SFT_A_DIR"
+      if [[ ! -f "$SFT_A_DIR/.stage_provenance.json" ]] || ! _dir_has_ckpt_artifacts "$SFT_A_DIR"; then
+        _write_provenance_marker "$SFT_A_DIR/.stage_provenance.json" "${s3a_prov_args[@]}"
       fi
     fi
     run "$PY" train_sft.py \
@@ -217,7 +425,6 @@ if [[ "$SKIP_3A" == "0" ]]; then
       --loop-schedule "$S3A_LOOP_SCHEDULE" \
       --save-every "$SFT_SAVE_EVERY" \
       --keep-last-ckpts "$SFT_KEEP_LAST_CKPTS" \
-      "${s3a_cache_args[@]}" \
       --stage-tag stage3a \
       "${s3a_resume_args[@]}" \
       $SFT_EXTRA_ARGS
@@ -225,6 +432,9 @@ if [[ "$SKIP_3A" == "0" ]]; then
   S3A_CKPT="$SFT_A_DIR/ckpt_final.pt"
 else
   S3A_CKPT="$SFT_A_DIR/ckpt_final.pt"
+  if [[ -f "$SFT_A_DIR/.stage_provenance.json" ]]; then
+    _require_provenance_match "stage3a" "$SFT_A_DIR/.stage_provenance.json" "${s3a_prov_args[@]}" || exit 2
+  fi
   echo "=== skipping stage 3a; expecting existing ckpt at $S3A_CKPT ==="
 fi
 
@@ -245,23 +455,52 @@ fi
 
 # ----------------------------- Stage 3b: Distilled Reasoning -----------------------------
 # Starts from the 3a checkpoint with a FRESH out-dir: optimizer + LR schedule reset.
+s3b_prov_args=(
+  file:stage3a_ckpt="$S3A_CKPT"
+  file:sft_data="$DATA_DIR/stage3b.jsonl"
+  cfg:stage=stage3b
+  cfg:variant="$VARIANT"
+  cfg:data_dir="$DATA_DIR"
+  cfg:max_tokens="$S3B_MAX_TOKENS"
+  cfg:lr="$S3B_LR"
+  cfg:min_loops="$S3B_MIN_LOOPS"
+  cfg:max_loops="$S3B_MAX_LOOPS"
+  cfg:loop_schedule="$S3B_LOOP_SCHEDULE"
+  cfg:seq_len="$SEQ_LEN"
+  cfg:batch_size="$BATCH_SIZE"
+  cfg:grad_accum="$GRAD_ACCUM"
+  cfg:save_every="$SFT_SAVE_EVERY"
+  cfg:keep_last_ckpts="$SFT_KEEP_LAST_CKPTS"
+  cfg:sft_extra_args="$SFT_EXTRA_ARGS"
+)
 if [[ "$SKIP_3B" == "0" ]]; then
-  if [[ "$RESUME" == "1" && "$DRY_RUN" != "1" && -f "$SFT_B_DIR/ckpt_final.pt" ]]; then
-    echo "[stage3b] --resume: found $SFT_B_DIR/ckpt_final.pt; skipping completed stage."
-  else
+  s3b_skip_completed=0
+  if [[ "$DRY_RUN" != "1" ]]; then
+    if [[ -f "$SFT_B_DIR/ckpt_final.pt" || -n "$(_has_resume_ckpt "$SFT_B_DIR" && echo 1 || true)" ]]; then
+      _require_provenance_match "stage3b" "$SFT_B_DIR/.stage_provenance.json" "${s3b_prov_args[@]}" || exit 2
+      if [[ "$RESUME" == "1" && -f "$SFT_B_DIR/ckpt_final.pt" ]]; then
+        echo "[stage3b] --resume: found $SFT_B_DIR/ckpt_final.pt with verified provenance; skipping completed stage."
+        s3b_skip_completed=1
+      elif [[ "$RESUME" != "1" ]]; then
+        echo "error: [stage3b] existing checkpoint(s) in $SFT_B_DIR; use --resume or a fresh --work-root" >&2
+        exit 2
+      fi
+    fi
+  fi
+  if [[ "$s3b_skip_completed" == "0" ]]; then
     echo "=== stage 3b: distilled reasoning (from $S3A_CKPT) ==="
     s3b_ckpt_args=()
     s3b_resume_args=()
-    s3b_cache_args=()
     if [[ "$RESUME" == "1" && "$DRY_RUN" != "1" ]] && _has_resume_ckpt "$SFT_B_DIR"; then
       s3b_resume_args=(--resume auto)
     else
       s3b_ckpt_args=(--ckpt "$S3A_CKPT")
       [[ "$RESUME" == "1" ]] && s3b_resume_args=(--resume auto)
     fi
-    if grep -q -- '--eval-cache-dir' train_sft.py && [[ -n "$EVAL_CACHE_DIR" ]]; then
-      if [[ "$DRY_RUN" == "1" || ( -d "$EVAL_CACHE_DIR" && -n "$(ls -A "$EVAL_CACHE_DIR" 2>/dev/null)" ) ]]; then
-        s3b_cache_args=(--eval-cache-dir "$EVAL_CACHE_DIR")
+    if [[ "$DRY_RUN" != "1" ]]; then
+      mkdir -p "$SFT_B_DIR"
+      if [[ ! -f "$SFT_B_DIR/.stage_provenance.json" ]] || ! _dir_has_ckpt_artifacts "$SFT_B_DIR"; then
+        _write_provenance_marker "$SFT_B_DIR/.stage_provenance.json" "${s3b_prov_args[@]}"
       fi
     fi
     run "$PY" train_sft.py \
@@ -280,10 +519,13 @@ if [[ "$SKIP_3B" == "0" ]]; then
       --loop-schedule "$S3B_LOOP_SCHEDULE" \
       --save-every "$SFT_SAVE_EVERY" \
       --keep-last-ckpts "$SFT_KEEP_LAST_CKPTS" \
-      "${s3b_cache_args[@]}" \
       --stage-tag stage3b \
       "${s3b_resume_args[@]}" \
       $SFT_EXTRA_ARGS
+  fi
+else
+  if [[ -f "$SFT_B_DIR/.stage_provenance.json" ]]; then
+    _require_provenance_match "stage3b" "$SFT_B_DIR/.stage_provenance.json" "${s3b_prov_args[@]}" || exit 2
   fi
 fi
 
@@ -303,19 +545,192 @@ if [[ "$EVAL_BETWEEN" == "1" && "$SKIP_3B" == "0" ]]; then
 fi
 
 # ----------------------------- Stage 3c: on-policy RFT (optional) -----------------------------
-# Off by default so existing two-stage flows are unchanged. Generates on-policy
-# rollouts from the Stage 3b checkpoint, applies the two-stage filter (trajectory
-# hygiene + outcome verification), optionally mixes Stage 3a replay, then continues
-# SFT from the 3b ckpt with a FRESH out-dir (fresh optimizer + LR schedule), low LR,
-# and a short token budget.
+# Off by default. Generation provenance is content/config checked and resume-safe;
+# the SFT budget is derived from stage3c_rft_manifest.json (1-2 epochs) with the
+# stage3b preset semantics.
+_validate_rft_manifest() {
+  local manifest="$1"
+  local base_ckpt="$2"
+  if [[ ! -f "$manifest" ]]; then
+    echo "error: [rft] manifest missing: $manifest" >&2
+    return 2
+  fi
+  "$PY" - "$manifest" "$base_ckpt" "$VARIANT" "$RFT_NUM_SAMPLES" \
+    "$RFT_TEMPERATURE" "$RFT_TOP_P" "$RFT_MAX_NEW_TOKENS" "$RFT_MAX_PER_PROMPT" \
+    "$RFT_THINK_MODE" "${RFT_SEED:-42}" "$RFT_REPLAY_3A_FRAC" "$RFT_NUM_LOOPS" <<'PYEOF'
+import json
+import math
+import os
+import sys
+
+(
+    manifest_path, base_ckpt, variant, num_samples, temperature, top_p,
+    max_new_tokens, max_per_prompt, think_mode, seed, replay_frac, num_loops,
+) = sys.argv[1:13]
+try:
+    with open(manifest_path, encoding="utf-8") as f:
+        meta = json.load(f)
+except Exception as exc:
+    raise SystemExit(f"error: [rft] cannot read manifest {manifest_path}: {exc}")
+if not isinstance(meta, dict):
+    raise SystemExit("error: [rft] manifest is not a JSON object")
+if str(meta.get("status", "")) == "aborted_kept_rows_zero":
+    raise SystemExit("error: [rft] manifest status is aborted_kept_rows_zero")
+kept = meta.get("kept_rows")
+if not isinstance(kept, int) or isinstance(kept, bool) or kept <= 0:
+    raise SystemExit(f"error: [rft] manifest kept_rows invalid: {kept!r}")
+ckpt = meta.get("ckpt")
+if not isinstance(ckpt, str) or not ckpt:
+    raise SystemExit("error: [rft] manifest missing ckpt provenance")
+if os.path.realpath(ckpt) != os.path.realpath(base_ckpt):
+    raise SystemExit(
+        f"error: [rft] manifest ckpt={ckpt!r} does not match base checkpoint {base_ckpt!r}"
+    )
+if str(meta.get("variant")) != str(variant):
+    raise SystemExit(f"error: [rft] manifest variant={meta.get('variant')!r} != {variant!r}")
+def _int_match(key, expected):
+    got = meta.get(key)
+    if isinstance(got, bool) or not isinstance(got, (int, float)) or int(got) != int(expected):
+        raise SystemExit(f"error: [rft] manifest {key}={got!r} != {expected!r}")
+def _float_match(key, expected, tol=1e-9):
+    got = meta.get(key)
+    if isinstance(got, bool) or not isinstance(got, (int, float)) or not math.isfinite(float(got)):
+        raise SystemExit(f"error: [rft] manifest {key}={got!r} invalid")
+    if abs(float(got) - float(expected)) > tol:
+        raise SystemExit(f"error: [rft] manifest {key}={got!r} != {expected!r}")
+_int_match("num_samples", num_samples)
+_float_match("temperature", temperature)
+_float_match("top_p", top_p)
+_int_match("max_new_tokens", max_new_tokens)
+_int_match("max_per_prompt", max_per_prompt)
+_int_match("seed", seed)
+if str(meta.get("think_mode")) != str(think_mode):
+    raise SystemExit(
+        f"error: [rft] manifest think_mode={meta.get('think_mode')!r} != {think_mode!r}"
+    )
+if str(num_loops).strip():
+    got_loops = meta.get("num_loops")
+    if isinstance(got_loops, bool) or not isinstance(got_loops, (int, float)) or int(got_loops) != int(float(num_loops)):
+        raise SystemExit(f"error: [rft] manifest num_loops={got_loops!r} != {num_loops!r}")
+replay = meta.get("replay")
+if isinstance(replay, dict) and "replay_3a_frac_requested" in replay:
+    got = replay.get("replay_3a_frac_requested")
+    if isinstance(got, bool) or not isinstance(got, (int, float)) or abs(float(got) - float(replay_frac)) > 1e-9:
+        raise SystemExit(
+            f"error: [rft] manifest replay_3a_frac={got!r} != {replay_frac!r}"
+        )
+PYEOF
+}
+
+_derive_s3c_budget() {
+  local manifest="$1"
+  S3C_DERIVED_TOKENS=""
+  S3C_DERIVED_STEPS=""
+  if [[ -f "$manifest" ]]; then
+    local out
+    if ! out="$("$PY" - "$manifest" "$S3C_EPOCHS" "$BATCH_SIZE" "$GRAD_ACCUM" "$RFT_REPLAY_3A_FRAC" <<'PYEOF'
+import json
+import math
+import sys
+
+manifest_path, epochs_s, batch_s, accum_s, replay_s = sys.argv[1:6]
+epochs = float(epochs_s)
+batch = int(batch_s)
+accum = int(accum_s)
+if not math.isfinite(epochs) or epochs <= 0:
+    raise SystemExit("bad S3C_EPOCHS")
+if batch <= 0 or accum <= 0:
+    raise SystemExit("bad batch/accum")
+with open(manifest_path, encoding="utf-8") as f:
+    meta = json.load(f)
+kept = meta.get("kept_rows")
+if isinstance(kept, bool) or not isinstance(kept, int) or kept <= 0:
+    raise SystemExit(f"bad manifest kept_rows: {kept!r}")
+pct = meta.get("kept_assistant_token_percentiles")
+if not isinstance(pct, dict):
+    raise SystemExit("manifest missing kept_assistant_token_percentiles")
+mean = pct.get("mean")
+if not isinstance(mean, (int, float)) or isinstance(mean, bool) or not math.isfinite(float(mean)) or float(mean) <= 0:
+    for k in ("p50", "p90"):
+        v = pct.get(k)
+        if isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(float(v)) and float(v) > 0:
+            mean = v
+            break
+if not isinstance(mean, (int, float)) or isinstance(mean, bool) or not math.isfinite(float(mean)) or float(mean) <= 0:
+    raise SystemExit("manifest missing usable assistant token stats")
+replay = meta.get("replay")
+rfrac = replay.get("replay_3a_frac_requested") if isinstance(replay, dict) else replay_s
+try:
+    rfrac = float(rfrac)
+except (TypeError, ValueError):
+    rfrac = 0.0
+if not math.isfinite(rfrac) or rfrac < 0 or rfrac >= 1:
+    rfrac = 0.0
+final_rows = kept / (1.0 - rfrac) if rfrac > 0 else float(kept)
+tokens = int(math.ceil(epochs * final_rows * float(mean)))
+steps = int(math.ceil(epochs * final_rows / float(batch * accum)))
+print(tokens, max(1, steps))
+PYEOF
+    )"; then
+      if [[ "$DRY_RUN" == "1" ]]; then
+        out="$(awk -v e="$S3C_EPOCHS" -v r="$RFT_MAX_KEPT_ROWS" -v n="$RFT_MAX_NEW_TOKENS" -v b="$BATCH_SIZE" -v a="$GRAD_ACCUM" 'BEGIN { tok=int(e*r*n + 0.999999); if (tok < 1) tok=1; st=int(e*r/(b*a) + 0.999999); if (st < 1) st=1; printf "%d %d\n", tok, st }')"
+      else
+        echo "error: [rft] cannot derive S3C budget from $manifest" >&2
+        return 2
+      fi
+    fi
+    if [[ "$DRY_RUN" == "1" && -z "${out// /}" ]]; then
+      out="$(awk -v e="$S3C_EPOCHS" -v r="$RFT_MAX_KEPT_ROWS" -v n="$RFT_MAX_NEW_TOKENS" -v b="$BATCH_SIZE" -v a="$GRAD_ACCUM" 'BEGIN { tok=int(e*r*n + 0.999999); if (tok < 1) tok=1; st=int(e*r/(b*a) + 0.999999); if (st < 1) st=1; printf "%d %d\n", tok, st }')"
+    fi
+    read -r S3C_DERIVED_TOKENS S3C_DERIVED_STEPS <<< "$out"
+  else
+    if [[ "$DRY_RUN" == "1" ]]; then
+      read -r S3C_DERIVED_TOKENS S3C_DERIVED_STEPS <<< "$(awk -v e="$S3C_EPOCHS" -v r="$RFT_MAX_KEPT_ROWS" -v n="$RFT_MAX_NEW_TOKENS" -v b="$BATCH_SIZE" -v a="$GRAD_ACCUM" 'BEGIN { tok=int(e*r*n + 0.999999); if (tok < 1) tok=1; st=int(e*r/(b*a) + 0.999999); if (st < 1) st=1; printf "%d %d\n", tok, st }')"
+    else
+      echo "error: [rft] manifest missing: $manifest; cannot derive stage3c budget" >&2
+      return 2
+    fi
+  fi
+  [[ -n "$S3C_DERIVED_TOKENS" && -n "$S3C_DERIVED_STEPS" ]] || return 2
+  if [[ -n "$S3C_MAX_TOKENS" ]]; then S3C_DERIVED_TOKENS="$S3C_MAX_TOKENS"; fi
+  if [[ -n "$S3C_MAX_STEPS" ]]; then S3C_DERIVED_STEPS="$S3C_MAX_STEPS"; fi
+  return 0
+}
+
 if [[ "$ENABLE_RFT" == "1" ]]; then
   SFT_C_DIR="$WORK_ROOT/stage3c_rft"
   EVAL_3C_DIR="$WORK_ROOT/eval_after_3c"
   S3B_CKPT="$SFT_B_DIR/ckpt_final.pt"
   RFT_OUT_DIR="${RFT_OUT_DIR:-$DATA_DIR}"
+  RFT_JSONL="$RFT_OUT_DIR/stage3c_rft.jsonl"
+  RFT_MANIFEST="$RFT_OUT_DIR/stage3c_rft_manifest.json"
+  RFT_GEN_MARKER="$RFT_OUT_DIR/.rft_provenance.json"
   if [[ "$SKIP_3B" == "1" ]]; then
     echo "=== stage 3b skipped; expecting existing ckpt at $S3B_CKPT for stage 3c ==="
   fi
+  gen_prov_args=(
+    file:base_ckpt="$S3B_CKPT"
+    cfg:stage=rft_generation
+    cfg:variant="$VARIANT"
+    cfg:dtype="$RFT_DTYPE"
+    cfg:batch_size="$RFT_BATCH_SIZE"
+    cfg:num_samples="$RFT_NUM_SAMPLES"
+    cfg:temperature="$RFT_TEMPERATURE"
+    cfg:top_p="$RFT_TOP_P"
+    cfg:max_new_tokens="$RFT_MAX_NEW_TOKENS"
+    cfg:max_per_prompt="$RFT_MAX_PER_PROMPT"
+    cfg:replay_3a_frac="$RFT_REPLAY_3A_FRAC"
+    cfg:think_mode="$RFT_THINK_MODE"
+    cfg:seed="${RFT_SEED:-42}"
+    cfg:max_prompts="$RFT_MAX_PROMPTS"
+    cfg:max_kept_rows="$RFT_MAX_KEPT_ROWS"
+    cfg:num_loops="$RFT_NUM_LOOPS"
+    cfg:prompts="$RFT_PROMPTS"
+    cfg:synthetic="$RFT_SYNTHETIC"
+    cfg:extra_args="$RFT_EXTRA_ARGS"
+  )
+  [[ -f "$DATA_DIR/stage3b.jsonl" ]] && gen_prov_args+=(file:stage3b_data="$DATA_DIR/stage3b.jsonl")
+  [[ -f "$DATA_DIR/stage3a.jsonl" ]] && gen_prov_args+=(file:stage3a_data="$DATA_DIR/stage3a.jsonl")
 
   RFT_GEN_ARGS=()
   [[ -n "$RFT_NUM_LOOPS" ]] && RFT_GEN_ARGS+=(--num-loops "$RFT_NUM_LOOPS")
@@ -324,37 +739,121 @@ if [[ "$ENABLE_RFT" == "1" ]]; then
   [[ -n "$RFT_EXTRA_ARGS" ]] && RFT_GEN_ARGS+=($RFT_EXTRA_ARGS)
   RFT_GEN_ARGS+=(--max-prompts "$RFT_MAX_PROMPTS" --max-kept-rows "$RFT_MAX_KEPT_ROWS")
 
+  s3c_skip_all=0
   if [[ "$RESUME" == "1" && "$DRY_RUN" != "1" && -f "$SFT_C_DIR/ckpt_final.pt" ]]; then
-    echo "[stage3c] --resume: found $SFT_C_DIR/ckpt_final.pt; skipping completed stage."
-  else
-    if [[ "$RESUME" == "1" && "$DRY_RUN" != "1" && -s "$RFT_OUT_DIR/stage3c_rft.jsonl" ]]; then
-      echo "[stage3c] --resume: found existing $RFT_OUT_DIR/stage3c_rft.jsonl; skipping rollout generation."
+    s3c_skip_all=1
+  fi
+  gen_needed=1
+  if [[ "$s3c_skip_all" == "1" ]]; then
+    gen_needed=0
+  elif [[ "$RESUME" == "1" && "$DRY_RUN" != "1" && -s "$RFT_JSONL" ]]; then
+    if ! _validate_rft_manifest "$RFT_MANIFEST" "$S3B_CKPT"; then
+      echo "error: [rft] --resume found existing $RFT_JSONL but manifest validation failed" >&2
+      exit 2
+    fi
+    if [[ -f "$RFT_GEN_MARKER" ]]; then
+      _require_provenance_match "rft-generation" "$RFT_GEN_MARKER" "${gen_prov_args[@]}" || exit 2
     else
-      echo "=== stage 3c: on-policy rft rollout generation (from $S3B_CKPT) ==="
+      echo "[rft] warning: existing rollout artifacts have no sidecar provenance marker; manifest validated." >&2
+    fi
+    echo "[stage3c] --resume: validated manifest and provenance; skipping rollout generation."
+    gen_needed=0
+  fi
+  if [[ "$gen_needed" == "1" ]]; then
+    if [[ "$DRY_RUN" != "1" && "$RESUME" != "1" ]]; then
+      if [[ -f "$RFT_OUT_DIR/stage3c_rft_checkpoint.json" || -s "$RFT_OUT_DIR/stage3c_rft.rows.jsonl" || -s "$RFT_JSONL" ]]; then
+        echo "error: [rft] existing rollout artifacts in $RFT_OUT_DIR; use --resume or a fresh RFT_OUT_DIR" >&2
+        exit 2
+      fi
+    fi
+    if [[ "$DRY_RUN" != "1" && "$RESUME" == "1" ]]; then
+      if [[ -f "$RFT_OUT_DIR/stage3c_rft_checkpoint.json" || -s "$RFT_OUT_DIR/stage3c_rft.rows.jsonl" ]]; then
+        _require_provenance_match "rft-generation" "$RFT_GEN_MARKER" "${gen_prov_args[@]}" || exit 2
+      fi
+    fi
+    if [[ "$DRY_RUN" != "1" ]]; then
       mkdir -p "$RFT_OUT_DIR"
-      run "$PY" scripts/generate_rft_rollouts.py \
-        --ckpt "$S3B_CKPT" \
-        --variant "$VARIANT" \
-        --dtype "$RFT_DTYPE" \
-        --batch-size "$RFT_BATCH_SIZE" \
-        --num-samples "$RFT_NUM_SAMPLES" \
-        --temperature "$RFT_TEMPERATURE" \
-        --top-p "$RFT_TOP_P" \
-        --max-new-tokens "$RFT_MAX_NEW_TOKENS" \
-        --max-per-prompt "$RFT_MAX_PER_PROMPT" \
-        --replay-3a-frac "$RFT_REPLAY_3A_FRAC" \
-        --from-stage3b "$DATA_DIR" \
-        --out-dir "$RFT_OUT_DIR" \
-        "${RFT_GEN_ARGS[@]}"
+      if [[ ! -f "$RFT_GEN_MARKER" ]] || { [[ ! -f "$RFT_OUT_DIR/stage3c_rft_checkpoint.json" ]] && [[ ! -s "$RFT_OUT_DIR/stage3c_rft.rows.jsonl" ]] && [[ ! -s "$RFT_JSONL" ]]; }; then
+        _write_provenance_marker "$RFT_GEN_MARKER" "${gen_prov_args[@]}"
+      fi
     fi
+    echo "=== stage 3c: on-policy rft rollout generation (from $S3B_CKPT) ==="
+    rft_cache_args=()
+    [[ -n "$EVAL_CACHE_DIR" ]] && rft_cache_args+=(--eval-cache-dir "$EVAL_CACHE_DIR")
+    rft_resume_args=()
+    [[ "$RESUME" == "1" ]] && rft_resume_args+=(--resume)
+    run "$PY" scripts/generate_rft_rollouts.py \
+      --ckpt "$S3B_CKPT" \
+      --variant "$VARIANT" \
+      --dtype "$RFT_DTYPE" \
+      --batch-size "$RFT_BATCH_SIZE" \
+      --num-samples "$RFT_NUM_SAMPLES" \
+      --temperature "$RFT_TEMPERATURE" \
+      --top-p "$RFT_TOP_P" \
+      --max-new-tokens "$RFT_MAX_NEW_TOKENS" \
+      --max-per-prompt "$RFT_MAX_PER_PROMPT" \
+      --replay-3a-frac "$RFT_REPLAY_3A_FRAC" \
+      --think-mode "$RFT_THINK_MODE" \
+      --seed "$RFT_SEED" \
+      --from-stage3b "$DATA_DIR" \
+      --out-dir "$RFT_OUT_DIR" \
+      "${rft_cache_args[@]}" \
+      "${rft_resume_args[@]}" \
+      "${RFT_GEN_ARGS[@]}"
+  fi
 
-    echo "=== stage 3c: rft sft (lr=$S3C_LR, max-tokens=$S3C_MAX_TOKENS, from $S3B_CKPT) ==="
-    # P1 guard: never invoke train_sft.py on a missing/empty stage3c_rft.jsonl
-    # (kept_rows == 0). skipped under --dry-run, where no files exist yet.
-    if [[ "$DRY_RUN" != "1" && ! -s "$RFT_OUT_DIR/stage3c_rft.jsonl" ]]; then
-      echo "error: $RFT_OUT_DIR/stage3c_rft.jsonl is missing or empty (kept_rows == 0); refusing to run stage 3c sft on empty data" >&2
-      exit 3
+  if [[ "$DRY_RUN" != "1" ]]; then
+    if ! _validate_rft_manifest "$RFT_MANIFEST" "$S3B_CKPT"; then
+      echo "error: [rft] $RFT_MANIFEST missing or inconsistent with current RFT config" >&2
+      exit 2
     fi
+  fi
+  if [[ "$DRY_RUN" != "1" && ! -s "$RFT_JSONL" ]]; then
+    echo "error: $RFT_JSONL is missing or empty (kept_rows == 0); refusing to run stage 3c sft on empty data" >&2
+    exit 3
+  fi
+  _derive_s3c_budget "$RFT_MANIFEST" || exit 2
+  s3c_prov_args=(
+    file:base_ckpt="$S3B_CKPT"
+    file:rft_jsonl="$RFT_JSONL"
+    file:rft_manifest="$RFT_MANIFEST"
+    cfg:stage=stage3c
+    cfg:variant="$VARIANT"
+    cfg:preset=stage3b
+    cfg:max_tokens="$S3C_DERIVED_TOKENS"
+    cfg:max_steps="$S3C_DERIVED_STEPS"
+    cfg:lr="$S3C_LR"
+    cfg:lr_schedule="$S3C_LR_SCHEDULE"
+    cfg:grad_checkpoint_mode="$S3C_GRAD_CKPT_MODE"
+    cfg:deep_supervision="$S3C_DEEP_SUPERVISION"
+    cfg:min_loops="$S3C_MIN_LOOPS"
+    cfg:max_loops="$S3C_MAX_LOOPS"
+    cfg:loop_schedule="$S3C_LOOP_SCHEDULE"
+    cfg:seq_len="$SEQ_LEN"
+    cfg:batch_size="$BATCH_SIZE"
+    cfg:grad_accum="$GRAD_ACCUM"
+    cfg:save_every="$SFT_SAVE_EVERY"
+    cfg:keep_last_ckpts="$SFT_KEEP_LAST_CKPTS"
+    cfg:sft_extra_args="$SFT_EXTRA_ARGS"
+  )
+  if [[ "$s3c_skip_all" == "1" ]]; then
+    _require_provenance_match "stage3c" "$SFT_C_DIR/.stage_provenance.json" "${s3c_prov_args[@]}" || exit 2
+    echo "[stage3c] --resume: validated manifest and provenance; found $SFT_C_DIR/ckpt_final.pt; skipping completed stage."
+  else
+    if [[ "$DRY_RUN" != "1" ]]; then
+      if [[ -f "$SFT_C_DIR/ckpt_final.pt" || -n "$(_has_resume_ckpt "$SFT_C_DIR" && echo 1 || true)" ]]; then
+        _require_provenance_match "stage3c" "$SFT_C_DIR/.stage_provenance.json" "${s3c_prov_args[@]}" || exit 2
+        if [[ "$RESUME" != "1" ]]; then
+          echo "error: [stage3c] existing checkpoint(s) in $SFT_C_DIR; use --resume or a fresh --work-root" >&2
+          exit 2
+        fi
+      fi
+      mkdir -p "$SFT_C_DIR"
+      if [[ ! -f "$SFT_C_DIR/.stage_provenance.json" ]] || ! _dir_has_ckpt_artifacts "$SFT_C_DIR"; then
+        _write_provenance_marker "$SFT_C_DIR/.stage_provenance.json" "${s3c_prov_args[@]}"
+      fi
+    fi
+    echo "=== stage 3c: rft sft (lr=$S3C_LR, max-tokens=$S3C_DERIVED_TOKENS, max-steps=$S3C_DERIVED_STEPS, from $S3B_CKPT) ==="
     s3c_ckpt_args=()
     s3c_resume_args=()
     if [[ "$RESUME" == "1" && "$DRY_RUN" != "1" ]] && _has_resume_ckpt "$SFT_C_DIR"; then
@@ -364,14 +863,16 @@ if [[ "$ENABLE_RFT" == "1" ]]; then
       [[ "$RESUME" == "1" ]] && s3c_resume_args=(--resume auto)
     fi
     run "$PY" train_sft.py \
+      --preset stage3b \
       --variant "$VARIANT" \
       "${s3c_ckpt_args[@]}" \
-      --sft-data "$RFT_OUT_DIR/stage3c_rft.jsonl" \
+      --sft-data "$RFT_JSONL" \
       --out-dir "$SFT_C_DIR" \
       --seq-len "$SEQ_LEN" \
       --batch-size "$BATCH_SIZE" \
       --grad-accum "$GRAD_ACCUM" \
-      --max-tokens "$S3C_MAX_TOKENS" \
+      --max-tokens "$S3C_DERIVED_TOKENS" \
+      --max-steps "$S3C_DERIVED_STEPS" \
       --lr "$S3C_LR" \
       --lr-schedule "$S3C_LR_SCHEDULE" \
       --min-loops "$S3C_MIN_LOOPS" \
@@ -411,6 +912,7 @@ fi
 # run can never promote a failed candidate, eval command exit codes are checked
 # explicitly, and ckpt_best.pt is published atomically (.tmp + mv).
 # Result is published at $WORK_ROOT/ckpt_best.pt either way.
+WISE_PROMOTED=0
 if [[ "$ENABLE_WISE_FT" == "1" ]]; then
   MERGE_DIR="$WORK_ROOT/wise_ft"
   FINAL_STAGE_CKPT="$SFT_B_DIR/ckpt_final.pt"
@@ -576,16 +1078,20 @@ if [[ "$ENABLE_WISE_FT" == "1" ]]; then
       if [[ "$gate_ok" == "1" ]]; then
         echo "[wise-ft] PROMOTE: candidate passed retention + eval gates -> $WORK_ROOT/ckpt_best.pt"
         publish_best "$MERGE_DIR/ckpt_wise.pt"
+        WISE_PROMOTED=1
       else
         echo "[wise-ft] FALLBACK: eval gate failed; keeping unmerged checkpoint -> $WORK_ROOT/ckpt_best.pt"
         publish_best "$FINAL_STAGE_CKPT"
+        WISE_PROMOTED=0
       fi
     elif [[ "$merge_rc" == "3" ]]; then
       echo "[wise-ft] FALLBACK: merge rejected by the engram retention gate (rc=3); keeping unmerged checkpoint -> $WORK_ROOT/ckpt_best.pt"
       publish_best "$FINAL_STAGE_CKPT"
+      WISE_PROMOTED=0
     elif [[ "$merge_rc" == "4" ]]; then
       echo "[wise-ft] FALLBACK: merge rejected by eval gate (rc=4); keeping unmerged checkpoint -> $WORK_ROOT/ckpt_best.pt"
       publish_best "$FINAL_STAGE_CKPT"
+      WISE_PROMOTED=0
     elif [[ "$merge_rc" == "2" ]]; then
       echo "[wise-ft] ERROR: merge config/shape/validation error (rc=2); aborting." >&2
       exit 2
@@ -594,6 +1100,55 @@ if [[ "$ENABLE_WISE_FT" == "1" ]]; then
       exit "$merge_rc"
     fi
   fi
+fi
+
+# Current-run Stage 3 manifest consumed by scripts/run_v4_post_stage1_5090.sh.
+if [[ "$DRY_RUN" != "1" ]]; then
+  STAGE3B_FINAL_CKPT="$SFT_B_DIR/ckpt_final.pt"
+  STAGE3C_FINAL_CKPT="$WORK_ROOT/stage3c_rft/ckpt_final.pt"
+  STAGE3_FINAL_CKPT_MANIFEST="$STAGE3B_FINAL_CKPT"
+  if [[ "$ENABLE_RFT" == "1" && -f "$STAGE3C_FINAL_CKPT" ]]; then
+    STAGE3_FINAL_CKPT_MANIFEST="$STAGE3C_FINAL_CKPT"
+  fi
+  if [[ "$ENABLE_WISE_FT" == "1" && -f "$WORK_ROOT/ckpt_best.pt" ]]; then
+    STAGE3_FINAL_CKPT_MANIFEST="$WORK_ROOT/ckpt_best.pt"
+  fi
+  "$PY" - "$WORK_ROOT/stage3_manifest.json" \
+    "$WORK_ROOT" "$VARIANT" "$DATA_DIR" "$ENABLE_RFT" "$ENABLE_WISE_FT" \
+    "$WISE_PROMOTED" "$STAGE3_FINAL_CKPT_MANIFEST" "$STAGE3B_FINAL_CKPT" \
+    "$STAGE3C_FINAL_CKPT" "$WORK_ROOT/ckpt_best.pt" <<'PYEOF'
+import json
+import os
+import sys
+import time
+
+(
+    manifest_path, work_root, variant, data_dir, enable_rft, enable_wise,
+    wise_promoted, final_ckpt, stage3b_ckpt, stage3c_ckpt, wise_ckpt_best,
+) = sys.argv[1:12]
+def _b(v):
+    return str(v).strip().lower() in ("1", "true", "yes", "on")
+out = {
+    "version": 1,
+    "updated_at": time.time(),
+    "work_root": os.path.abspath(work_root),
+    "work_root_realpath": os.path.realpath(work_root),
+    "variant": str(variant),
+    "data_dir": os.path.abspath(data_dir),
+    "enable_rft": _b(enable_rft),
+    "enable_wise_ft": _b(enable_wise),
+    "wise_ft_promoted": _b(wise_promoted),
+    "final_ckpt": os.path.abspath(final_ckpt),
+    "stage3b_ckpt": os.path.abspath(stage3b_ckpt),
+    "stage3c_ckpt": os.path.abspath(stage3c_ckpt),
+    "wise_ckpt_best": os.path.abspath(wise_ckpt_best),
+}
+os.makedirs(os.path.dirname(manifest_path) or ".", exist_ok=True)
+tmp = manifest_path + ".tmp"
+with open(tmp, "w", encoding="utf-8") as f:
+    json.dump(out, f, indent=2, sort_keys=True)
+os.replace(tmp, manifest_path)
+PYEOF
 fi
 
 echo "=== stage 3 pipeline done. artifacts in $WORK_ROOT ==="

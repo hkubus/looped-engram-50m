@@ -282,6 +282,13 @@ COMPILE_MODE="${COMPILE_MODE:-default}"
 PYTHON="${PYTHON:-python3}"
 PIP=("$PYTHON" -m pip)
 
+# Persist Inductor's compiled-kernel cache across runs/leases so each fresh
+# process does not pay the ~50s cold torch.compile cost again. Defaults under
+# the run root's cache dir; override with TORCHINDUCTOR_CACHE_DIR if desired.
+export TORCHINDUCTOR_CACHE_DIR="${TORCHINDUCTOR_CACHE_DIR:-$RUN_ROOT/cache/torchinductor}"
+mkdir -p "$TORCHINDUCTOR_CACHE_DIR"
+echo "[g4] TORCHINDUCTOR_CACHE_DIR=$TORCHINDUCTOR_CACHE_DIR"
+
 for req_script in train.py train_kd.py train_sft.py eval_mc.py; do
   if [[ ! -f "$SCRIPT_DIR/$req_script" ]]; then
     echo "[g4] ERROR: required script missing: $SCRIPT_DIR/$req_script" >&2

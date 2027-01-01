@@ -287,6 +287,20 @@ preflight() {
     log "Stage 2 KD checkpoint found: $stage2_ckpt"
   fi
 
+  # Stage 3 data inputs are required whenever SFT is scheduled (validated in
+  # --dry-run too, fail closed before any training or download).
+  if [[ "$SKIP_STAGE3" == "0" ]]; then
+    if [[ ! -d "$S3_DATA_DIR" ]]; then
+      die "Stage 3 data dir not found: $S3_DATA_DIR (run scripts/prepare_stage3_sft.py first)"
+    fi
+    local s3f
+    for s3f in stage3a.jsonl stage3b.jsonl; do
+      if [[ ! -s "$S3_DATA_DIR/$s3f" ]]; then
+        die "Stage 3 data file missing or empty: $S3_DATA_DIR/$s3f"
+      fi
+    done
+  fi
+
   # Stage 3 checkpoint check needed if running GRPO without SFT
   if [[ "$SKIP_STAGE3" == "1" ]] && [[ "$SKIP_STAGE4" == "0" ]]; then
     if [[ -f "$WORK_ROOT/STAGE3_DONE" ]]; then
@@ -691,38 +705,92 @@ run_stage3_sft() {
 }
 
 # ----------------------------- stage 3 final artifact resolution -----------------------------
-# P1-1: post-Stage-3 evals and Stage 4 GRPO must consume the REAL Stage 3 final artifact
-# instead of hardcoding stage3b/ckpt_final.pt. Precedence (highest first):
-#   1. stage3c RFT final   ($WORK_ROOT/stage3/stage3c_rft/ckpt_final.pt) if RFT ran
-#   2. WiSE-FT promoted     ($WORK_ROOT/stage3/ckpt_best.pt or stage3b/ckpt_best.pt)
-#   3. stage3b final        ($WORK_ROOT/stage3/stage3b/ckpt_final.pt)
-# STAGE3_FINAL_CKPT env overrides everything. Prints the resolved path on stdout.
+# Resolve the Stage 3 final artifact for the CURRENT run only: the manifest written
+# by scripts/run_stage3_sft.sh at $WORK_ROOT/stage3/stage3_manifest.json (must match
+# this WORK_ROOT and the current ENABLE_RFT / ENABLE_WISE_FT flags), else the
+# deterministic path implied by those same flags. Stale artifacts under legacy
+# layouts or other runs are never adopted. STAGE3_FINAL_CKPT env overrides all.
 resolve_stage3_final_ckpt() {
   if [[ -n "$STAGE3_FINAL_CKPT" ]]; then
     echo "$STAGE3_FINAL_CKPT"
     return 0
   fi
-  local candidates=(
-    "$WORK_ROOT/stage3/stage3c_rft/ckpt_final.pt"
-    "$WORK_ROOT/stage3/stage3c/ckpt_final.pt"
-    "$WORK_ROOT/stage3c_rft/ckpt_final.pt"
-    "$WORK_ROOT/sft_3c/ckpt_final.pt"
-    "$WORK_ROOT/stage3/ckpt_best.pt"
-    "$WORK_ROOT/stage3/stage3b/ckpt_best.pt"
-    "$WORK_ROOT/ckpt_best.pt"
-    "$WORK_ROOT/stage3/stage3b/ckpt_final.pt"
-    "$WORK_ROOT/sft_3b/ckpt_final.pt"
-  )
-  local c
-  for c in "${candidates[@]}"; do
-    if [[ -f "$c" ]]; then
-      echo "$c"
+  local stage3_dir="$WORK_ROOT/stage3"
+  local manifest="$stage3_dir/stage3_manifest.json"
+  local stage3b_path="$stage3_dir/stage3b/ckpt_final.pt"
+  local stage3c_path="$stage3_dir/stage3c_rft/ckpt_final.pt"
+  local wise_best="$stage3_dir/ckpt_best.pt"
+  if [[ -f "$manifest" ]]; then
+    local resolved=""
+    if resolved="$("$PYTHON" - "$manifest" "$WORK_ROOT" "$ENABLE_RFT" "$ENABLE_WISE_FT" <<'PYEOF'
+import json
+import os
+import sys
+
+manifest_path, work_root, enable_rft, enable_wise = sys.argv[1:5]
+def _b(v):
+    return str(v).strip().lower() in ("1", "true", "yes", "on")
+try:
+    with open(manifest_path, encoding="utf-8") as f:
+        meta = json.load(f)
+except Exception:
+    raise SystemExit(1)
+if not isinstance(meta, dict):
+    raise SystemExit(1)
+wr_real = os.path.realpath(work_root)
+meta_wr = meta.get("work_root_realpath") or meta.get("work_root")
+if not isinstance(meta_wr, str) or os.path.realpath(meta_wr) != wr_real:
+    raise SystemExit(1)
+if "enable_rft" in meta and bool(meta.get("enable_rft")) != _b(enable_rft):
+    raise SystemExit(1)
+if "enable_wise_ft" in meta and bool(meta.get("enable_wise_ft")) != _b(enable_wise):
+    raise SystemExit(1)
+final_ckpt = meta.get("final_ckpt")
+if not isinstance(final_ckpt, str) or not final_ckpt:
+    raise SystemExit(1)
+final_real = os.path.realpath(final_ckpt)
+if not os.path.isfile(final_real):
+    raise SystemExit(1)
+if not final_real.startswith(wr_real + os.sep):
+    raise SystemExit(1)
+stage3b_real = os.path.realpath(os.path.join(work_root, "stage3", "stage3b", "ckpt_final.pt"))
+stage3c_real = os.path.realpath(os.path.join(work_root, "stage3", "stage3c_rft", "ckpt_final.pt"))
+wise_real = os.path.realpath(os.path.join(work_root, "stage3", "ckpt_best.pt"))
+allowed = {stage3b_real}
+if _b(enable_rft):
+    allowed.add(stage3c_real)
+if _b(enable_wise):
+    allowed.add(wise_real)
+if final_real not in allowed:
+    raise SystemExit(1)
+print(final_ckpt)
+PYEOF
+    )" && [[ -n "$resolved" ]]; then
+      echo "$resolved"
       return 0
     fi
-  done
-  # Nothing exists yet (dry-run / pre-stage3): fall back to the stage3b path so the
-  # pipeline logs stay stable; callers still fail fast on the missing file.
-  echo "$WORK_ROOT/stage3/stage3b/ckpt_final.pt"
+    # A current-run manifest exists but is stale/tampered: fail closed instead of
+    # falling back to arbitrary pre-existing artifacts.
+    echo "$stage3b_path"
+    return 1
+  fi
+  if [[ "$ENABLE_RFT" == "1" ]]; then
+    if [[ -f "$stage3c_path" ]]; then
+      echo "$stage3c_path"
+      return 0
+    fi
+    echo "$stage3b_path"
+    return 1
+  fi
+  if [[ "$ENABLE_WISE_FT" == "1" && -f "$wise_best" ]]; then
+    echo "$wise_best"
+    return 0
+  fi
+  if [[ -f "$stage3b_path" ]]; then
+    echo "$stage3b_path"
+    return 0
+  fi
+  echo "$stage3b_path"
   return 1
 }
 
