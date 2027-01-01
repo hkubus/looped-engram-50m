@@ -409,12 +409,19 @@ def test_run_stage3_sft_sh_wise_ft_flag_and_fallback_wiring():
 def test_run_stage3_sft_sh_dry_run_with_wise_ft(tmp_path: Path):
     data_dir = tmp_path / "data"
     data_dir.mkdir()
+    (data_dir / "stage3a.jsonl").write_text('{"messages": [{"role": "user", "content": "a"}]}\n', encoding="utf-8")
+    (data_dir / "stage3b.jsonl").write_text('{"messages": [{"role": "user", "content": "b"}]}\n', encoding="utf-8")
+    cache = data_dir / "eval_cache"
+    cache.mkdir()
+    (cache / "dummy.json").write_text("{}", encoding="utf-8")
+    s2 = tmp_path / "s2.pt"
+    s2.write_bytes(b"S2")
     work_root = tmp_path / "run"
     res = subprocess.run(
         [
             "bash", str(REPO_ROOT / "scripts" / "run_stage3_sft.sh"),
             "--variant", "looped_engram_50m_v4",
-            "--stage2-ckpt", str(tmp_path / "s2.pt"),
+            "--stage2-ckpt", str(s2),
             "--data-dir", str(data_dir),
             "--work-root", str(work_root),
             "--dry-run", "--enable-wise-ft",
@@ -436,11 +443,18 @@ def test_run_stage3_sft_sh_dry_run_with_wise_ft(tmp_path: Path):
 def test_run_stage3_sft_sh_dry_run_default_unchanged(tmp_path: Path):
     data_dir = tmp_path / "data"
     data_dir.mkdir()
+    (data_dir / "stage3a.jsonl").write_text('{"messages": [{"role": "user", "content": "a"}]}\n', encoding="utf-8")
+    (data_dir / "stage3b.jsonl").write_text('{"messages": [{"role": "user", "content": "b"}]}\n', encoding="utf-8")
+    cache = data_dir / "eval_cache"
+    cache.mkdir()
+    (cache / "dummy.json").write_text("{}", encoding="utf-8")
+    s2 = tmp_path / "s2.pt"
+    s2.write_bytes(b"S2")
     res = subprocess.run(
         [
             "bash", str(REPO_ROOT / "scripts" / "run_stage3_sft.sh"),
             "--variant", "looped_engram_50m_v4",
-            "--stage2-ckpt", str(tmp_path / "s2.pt"),
+            "--stage2-ckpt", str(s2),
             "--data-dir", str(data_dir),
             "--work-root", str(tmp_path / "run"),
             "--dry-run",
@@ -1356,6 +1370,13 @@ def test_p1_8_runner_wipes_eval_dirs_and_checks_exit_codes():
 def test_p2_14_dry_run_reuses_baseline_evals(tmp_path: Path):
     data_dir = tmp_path / "data"
     data_dir.mkdir()
+    (data_dir / "stage3a.jsonl").write_text('{"messages": [{"role": "user", "content": "a"}]}\n', encoding="utf-8")
+    (data_dir / "stage3b.jsonl").write_text('{"messages": [{"role": "user", "content": "b"}]}\n', encoding="utf-8")
+    cache = data_dir / "eval_cache"
+    cache.mkdir()
+    (cache / "dummy.json").write_text("{}", encoding="utf-8")
+    s2 = tmp_path / "s2.pt"
+    s2.write_bytes(b"S2")
     work_root = tmp_path / "run"
     # pretend the pipeline already evaled the 3b ckpt (EVAL_BETWEEN=1 artifacts)
     eval_dir = work_root / "eval_after_3b"
@@ -1366,7 +1387,7 @@ def test_p2_14_dry_run_reuses_baseline_evals(tmp_path: Path):
         [
             "bash", str(REPO_ROOT / "scripts" / "run_stage3_sft.sh"),
             "--variant", "looped_engram_50m_v4",
-            "--stage2-ckpt", str(tmp_path / "s2.pt"),
+            "--stage2-ckpt", str(s2),
             "--data-dir", str(data_dir),
             "--work-root", str(work_root),
             "--dry-run", "--enable-wise-ft",

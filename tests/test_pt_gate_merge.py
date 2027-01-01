@@ -115,16 +115,42 @@ def _v3_gate_payloads() -> tuple[dict, dict, dict]:
                 "tasks": [
                     {
                         "task": name,
+                        "n": 200,
                         "acc": acc + idx * 0.01,
                         "extract_rate": 0.9,
                         "closed_think_rate": 1.0,
+                        "n_think_open": 0,
+                        "n_think_unclosed": 0,
+                        "n_forced_close": 0,
+                        "forced_close_rate": 0.0,
                     }
                     for name, acc in acc_by_task.items()
                 ],
             }
         )
-    reas = {"mode": "checkpoint", "runs": runs}
-    chat = {"ok": True, "n_turns": 10, "n_truncated": 0, "n_empty": 0, "gate": {"passed": True}}
+    reas = {"mode": "checkpoint", "think_mode": "none", "runs": runs}
+    turns = [
+        {"id": f"t{i}", "category": "general", "turns": [{"assistant": "ok", "stop_reason": "eos"}]}
+        for i in range(10)
+    ]
+    chat = {
+        "n_turns": 10,
+        "n_empty": 0,
+        "n_slop": 0,
+        "n_truncated": 0,
+        "results": turns,
+        "gate": {
+            "passed": True,
+            "n_turns": 10,
+            "n_empty": 0,
+            "n_slop": 0,
+            "n_rep_loop": 0,
+            "n_format_leak": 0,
+            "n_truncated": 0,
+            "fail_on_truncation": True,
+            "failures": [],
+        },
+    }
     return mc, reas, chat
 
 
@@ -134,11 +160,27 @@ def _write_v3_gate_work(tmp_path: Path) -> tuple[Path, Path]:
     data.mkdir(parents=True, exist_ok=True)
     (data / "stage3a.jsonl").write_text("{}\n", encoding="utf-8")
     (data / "stage3b.jsonl").write_text("{}\n", encoding="utf-8")
+    cache = data / "eval_cache"
+    cache.mkdir(parents=True, exist_ok=True)
+    (cache / "dummy.json").write_text("{}", encoding="utf-8")
     (work / "sft_3a").mkdir(parents=True, exist_ok=True)
     (work / "sft_3b").mkdir(parents=True, exist_ok=True)
     (work / "sft_3a" / "ckpt_final.pt").write_bytes(b"S3A")
     (work / "sft_3b" / "ckpt_final.pt").write_bytes(b"S3B")
     return work, data
+
+
+def _write_stage34_dry_inputs(tmp_path: Path) -> tuple[Path, Path]:
+    data = tmp_path / "data"
+    data.mkdir(parents=True, exist_ok=True)
+    (data / "stage3a.jsonl").write_text("{}\n", encoding="utf-8")
+    (data / "stage3b.jsonl").write_text("{}\n", encoding="utf-8")
+    cache = data / "eval_cache"
+    cache.mkdir(parents=True, exist_ok=True)
+    (cache / "dummy.json").write_text("{}", encoding="utf-8")
+    s2 = tmp_path / "s2.pt"
+    s2.write_bytes(b"S2")
+    return data, s2
 
 
 def _gate_stub(
@@ -180,7 +222,30 @@ if script == "eval_chat_smoke.py":
     Path(_flag("--out-json")).write_text(Path({str(chat_file)!r}).read_text())
     sys.exit(0)
 if script == "eval_mc.py":
-    Path(_flag("--out-json")).write_text(Path({str(mc_file)!r}).read_text())
+    payload = json.loads(Path({str(mc_file)!r}).read_text())
+    req_tasks = [t for t in _flag("--tasks", "").split(",") if t]
+    loops = [
+        int(x) for x in _flag("--loop-ensemble", "4,6,8").split(",") if x.strip()
+    ]
+    tasks_list = payload.setdefault("tasks", [])
+    have = {{str(t.get("task") or t.get("name")) for t in tasks_list if isinstance(t, dict)}}
+    for name in req_tasks:
+        if name in have:
+            continue
+        if name == "lambada":
+            tasks_list.append({{"task": "lambada", "kind": "generative", "n": 200, "acc": 0.60}})
+        else:
+            acc = 0.58
+            tasks_list.append({{
+                "task": name, "kind": "mc", "acc": acc, "acc_norm": acc,
+                "n": 200, "unscored_count": 0, "truncated_count": 0,
+                "items_fully_unscored": 0,
+                "ensemble": {{"per_loop": [
+                    {{"num_loops": r, "acc_norm": acc}}
+                    for r in loops
+                ]}},
+            }})
+    Path(_flag("--out-json")).write_text(json.dumps(payload))
     sys.exit(0)
 if script == "eval_reasoning.py":
     Path(_flag("--output")).write_text(Path({str(reas_file)!r}).read_text())
@@ -256,6 +321,7 @@ def test_target_scripts_bash_syntax():
 
 
 def test_v3_gkd_flag_hygiene_and_post_gkd_gate(tmp_path: Path):
+    data, s2 = _write_stage34_dry_inputs(tmp_path)
     env = os.environ.copy()
     env["GKD_TEACHER_VLLM_URL"] = "http://127.0.0.1:8000"
     proc = subprocess.run(
@@ -263,9 +329,9 @@ def test_v3_gkd_flag_hygiene_and_post_gkd_gate(tmp_path: Path):
             "bash",
             str(STAGE34_SCRIPT),
             "--stage2-ckpt",
-            "/tmp/s2.pt",
+            str(s2),
             "--data-dir",
-            "/tmp/data",
+            str(data),
             "--work-root",
             str(tmp_path / "w"),
             "--enable-gkd",
@@ -342,11 +408,12 @@ def test_v3_gkd_fresh_run_adopts_and_gates_only_when_ran(tmp_path: Path):
         cwd=str(REPO_ROOT),
         env=env,
     )
-    assert proc.returncode == 0, f"stdout:\n{proc.stdout}\nstderr:\n{proc.stderr}"
-    grpo = json.loads((tmp_path / "grpo.json").read_text())["args"]
-    ckpt = grpo[grpo.index("--ckpt") + 1]
-    assert ckpt.endswith("sft_3b/ckpt_final.pt"), "stale unverified GKD ckpt must not be adopted"
-    assert "stale GKD checkpoint" in proc.stdout
+    # v3.1 fails closed on an unmarked pre-existing GKD resume dir instead of
+    # silently falling back to the stale checkpoint.
+    assert proc.returncode != 0
+    assert "unmarked pre-existing GKD resume dir" in proc.stderr
+    assert not (tmp_path / "grpo.json").exists(), "stale unverified GKD ckpt must not be adopted"
+    assert "stale GKD checkpoint" not in proc.stdout
     # No post-GKD gate when GKD did not run/adopt.
     calls = [json.loads(ln) for ln in calls_log.read_text().splitlines() if ln.strip()]
     assert not any("gate_gkd_mc.json" in c["args"] for c in calls)
@@ -358,15 +425,16 @@ def test_v3_gkd_fresh_run_adopts_and_gates_only_when_ran(tmp_path: Path):
 
 
 def test_v3_dry_run_gate_bos_wise_dual_eval_anchors_and_cadence(tmp_path: Path):
+    data, s2 = _write_stage34_dry_inputs(tmp_path)
     env = os.environ.copy()
     proc = subprocess.run(
         [
             "bash",
             str(STAGE34_SCRIPT),
             "--stage2-ckpt",
-            "/tmp/s2.pt",
+            str(s2),
             "--data-dir",
-            "/tmp/data",
+            str(data),
             "--work-root",
             str(tmp_path / "w"),
             "--dry-run",
@@ -384,7 +452,7 @@ def test_v3_dry_run_gate_bos_wise_dual_eval_anchors_and_cadence(tmp_path: Path):
         assert "--bos off" in ln, f"every eval_mc call must pin --bos off: {ln}"
     assert "gate_stage3a_mc.json" in out, "Stage 3a gate must run"
     merge_lines = [ln for ln in out.splitlines() if "merge_wise_ft.py --base-ckpt" in ln]
-    assert merge_lines and all("--base-ckpt /tmp/s2.pt" in ln for ln in merge_lines)
+    assert merge_lines and all(f"--base-ckpt {s2}" in ln for ln in merge_lines)
     gate_lines = [ln for ln in out.splitlines() if "--eval-gate" in ln]
     assert gate_lines
     for ln in gate_lines:
@@ -405,7 +473,7 @@ def test_v3_dry_run_gate_bos_wise_dual_eval_anchors_and_cadence(tmp_path: Path):
     ]
     assert cand_mc and all("--save-preds" in ln and "--bos off" in ln for ln in cand_mc)
     grpo_line = [ln for ln in out.splitlines() if "train_grpo.py" in ln][0]
-    assert "--ref-ckpt /tmp/s2.pt" in grpo_line
+    assert f"--ref-ckpt {s2}" in grpo_line
     assert "--save-every 25" in grpo_line and "--keep-last-ckpts 8" in grpo_line
     assert "--eval-cache-dir" in grpo_line
     sft_lines = [ln for ln in out.splitlines() if "train_sft.py" in ln]
@@ -425,6 +493,9 @@ def test_v3_dry_run_gate_bos_wise_dual_eval_anchors_and_cadence(tmp_path: Path):
 
 
 def test_v3_dry_run_without_stage2_falls_back_to_stage3a_anchors(tmp_path: Path):
+    data, _s2 = _write_stage34_dry_inputs(tmp_path)
+    (tmp_path / "w" / "sft_3a").mkdir(parents=True, exist_ok=True)
+    (tmp_path / "w" / "sft_3a" / "ckpt_final.pt").write_bytes(b"S3A")
     env = os.environ.copy()
     env.pop("STAGE2_CKPT", None)
     proc = subprocess.run(
@@ -432,7 +503,7 @@ def test_v3_dry_run_without_stage2_falls_back_to_stage3a_anchors(tmp_path: Path)
             "bash",
             str(STAGE34_SCRIPT),
             "--data-dir",
-            "/tmp/data",
+            str(data),
             "--work-root",
             str(tmp_path / "w"),
             "--skip-3a",
@@ -452,13 +523,14 @@ def test_v3_dry_run_without_stage2_falls_back_to_stage3a_anchors(tmp_path: Path)
 
 
 def test_v3_rft_stage3c_off_by_default_and_wired_when_enabled(tmp_path: Path):
+    data, s2 = _write_stage34_dry_inputs(tmp_path)
     base_cmd = [
         "bash",
         str(STAGE34_SCRIPT),
         "--stage2-ckpt",
-        "/tmp/s2.pt",
+        str(s2),
         "--data-dir",
-        "/tmp/data",
+        str(data),
         "--work-root",
         str(tmp_path / "w"),
         "--dry-run",
@@ -537,9 +609,13 @@ def test_v3_hard_gate_rejects_constant_chance_policy(tmp_path: Path):
 
 def test_v3_hard_gate_rejects_raw_mean_acc_without_norm_metric(tmp_path: Path):
     mc, reas, chat = _v3_gate_payloads()
-    mc_missing = {"mean_acc": 0.95, "tasks": [{"task": "hellaswag", "kind": "mc", "acc": 0.95}]}
+    for t in mc["tasks"]:
+        t.pop("acc_norm", None)
+        t.pop("ensemble", None)
+    mc["mean_acc"] = 0.95
+    mc["mean_acc_norm"] = None
     # No acc_norm: gate must fail closed instead of trusting raw mean_acc.
-    proc = _run_v3_gate_case(tmp_path / "a", mc_missing, reas, chat)
+    proc = _run_v3_gate_case(tmp_path, mc, reas, chat)
     assert proc.returncode != 0
     assert "acc_norm" in proc.stderr or "MC task results" in proc.stderr
 
@@ -567,15 +643,22 @@ def test_v3_hard_gate_per_loop_floor_r4(tmp_path: Path):
 
 def test_v3_hard_gate_closed_think_floor(tmp_path: Path):
     mc, reas, chat = _v3_gate_payloads()
-    reas["runs"][0]["tasks"][0]["closed_think_rate"] = 0.25
+    # v3.1 checks explicit think-open/flush metrics instead of trusting the
+    # vacuous closed_think_rate alone.
+    reas["runs"][0]["tasks"][0].update({
+        "n_think_open": 100,
+        "n_think_unclosed": 75,
+        "closed_think_rate": 0.25,
+    })
     proc = _run_v3_gate_case(tmp_path, mc, reas, chat)
     assert proc.returncode != 0
-    assert "closed_think_rate" in proc.stderr
+    assert "closed_given_open" in proc.stderr or "closed_think_rate" in proc.stderr
 
 
 def test_v3_hard_gate_rejects_chat_truncation(tmp_path: Path):
     mc, reas, chat = _v3_gate_payloads()
     chat["n_truncated"] = 2
+    chat["gate"]["n_truncated"] = 2
     proc = _run_v3_gate_case(tmp_path, mc, reas, chat)
     assert proc.returncode != 0
     assert "truncated" in proc.stderr
@@ -596,8 +679,9 @@ def test_v3_hard_gate_rejects_missing_expected_loop(tmp_path: Path):
 
 def test_v3_resume_preserves_eval_and_wise_dirs(tmp_path: Path):
     work, data = _write_v3_gate_work(tmp_path)
+    # v3.1 requires a matching provenance marker for a pre-existing GRPO dir;
+    # let the stubbed GRPO stage run fresh while --resume preserves eval/wise.
     (work / "grpo").mkdir(parents=True, exist_ok=True)
-    (work / "grpo" / "ckpt_final.pt").write_bytes(b"GRPO_DONE")
     (work / "eval").mkdir(parents=True, exist_ok=True)
     (work / "eval" / "keep.json").write_text("{}", encoding="utf-8")
     (work / "wise_ft").mkdir(parents=True, exist_ok=True)
@@ -640,26 +724,34 @@ def test_v3_wise_dual_eval_rejects_reasoning_regression(tmp_path: Path):
         {"num_loops": 6, "acc_norm": 0.49},
         {"num_loops": 8, "acc_norm": 0.50},
     ]
-    mc_cand = {
-        "mean_acc_norm": 0.60,
-        "tasks": [
-            {
-                "task": "hellaswag",
-                "ensemble": {
-                    "per_loop": [
-                        {"num_loops": 4, "acc_norm": 0.55},
-                        {"num_loops": 6, "acc_norm": 0.58},
-                        {"num_loops": 8, "acc_norm": 0.60},
-                    ]
-                },
-            }
-        ],
-    }
+    mc_base["tasks"].append(
+        {"task": "lambada", "kind": "generative", "n": 200, "acc": 0.60}
+    )
+    # v3.1 hard-gates every WiSE candidate with the full task set; the
+    # candidate passes MC/chat but regresses reasoning below tolerance.
+    mc_cand = json.loads(json.dumps(mc_base))
+    mc_cand["mean_acc_norm"] = 0.60
+    mc_cand["mean_acc"] = 0.60
+    for t in mc_cand["tasks"]:
+        if t.get("kind") == "generative":
+            t["acc"] = 0.60
+            continue
+        t["acc"] = 0.60
+        t["acc_norm"] = 0.60
+        for pl in t["ensemble"]["per_loop"]:
+            pl["acc_norm"] = 0.60
     reas_cand = json.loads(json.dumps(reas_base))
+    drop_by_task = {
+        "svamp": 0.01,
+        "gsm8k": 0.01,
+        "bbh_bool": 0.04,
+        "bbh_nav": 0.04,
+        "bbh_track3": 0.005,
+    }
     for run in reas_cand["runs"]:
         for t in run["tasks"]:
-            t["acc"] = max(0.0, t["acc"] - 0.35)
-        run["mean_acc"] = max(0.0, run["mean_acc"] - 0.35)
+            t["acc"] = max(0.0, t["acc"] - drop_by_task.get(t["task"], 0.0))
+        run["mean_acc"] = sum(t["acc"] for t in run["tasks"]) / len(run["tasks"])
     env = os.environ.copy()
     env["WISE_FT_ALPHAS"] = "0.5"
     env["ENABLE_GKD"] = "0"
@@ -688,9 +780,16 @@ if script == "eval_mc.py":
     ckpt = _flag("--checkpoint")
     out = Path(_flag("--out-json"))
     if "wise_ft" in ckpt:
-        out.write_text({json.dumps(json.dumps(mc_cand))})
+        payload = json.loads({json.dumps(json.dumps(mc_cand))})
     else:
-        out.write_text({json.dumps(json.dumps(mc_base))})
+        payload = json.loads({json.dumps(json.dumps(mc_base))})
+    req = [t for t in _flag("--tasks", "").split(",") if t]
+    if req:
+        payload["tasks"] = [
+            t for t in payload.get("tasks", [])
+            if str(t.get("task") or t.get("name")) in set(req)
+        ]
+    out.write_text(json.dumps(payload))
     sys.exit(0)
 if script == "eval_reasoning.py":
     ckpt = _flag("--checkpoint")
@@ -963,9 +1062,30 @@ def test_engram_probe_effective_weights_metadata_and_identical_fast_path(tmp_pat
     probe = res["merge_meta"]["engram_retention"]
     assert probe["source_weights"] == [0.0, 1.0]
     assert probe["source_weights_by_key"]["engram_table.engram_uni.weight"] == [0.0, 1.0]
-    assert probe["source_weights_by_key"]["engram_post_prelude.gate_proj.weight"] == [0.5, 0.5]
-    assert probe["per_key"]["engram_table.engram_uni.weight"]["fast_path"] == "identical_sources"
-    assert probe["contested_rows"] == 2  # PLE gate rows differ in direction
+    # v3.1: the retention probe is table-only; PLE site adapters are not facts.
+    assert "engram_post_prelude.gate_proj.weight" not in probe["source_weights_by_key"]
+    assert "engram_post_prelude.gate_proj.weight" not in probe["per_key"]
+    # v3.1 one-hot ft copy exemption takes precedence over the identical fast path.
+    assert probe["per_key"]["engram_table.engram_uni.weight"]["fast_path"] == "exempt_one_hot"
+    assert probe["contested_rows"] == 0
+    # Non-one-hot blended merge still takes the identical-sources fast path.
+    res_blend = mw.merge_checkpoints(
+        [p1, p2],
+        tmp_path / "mb.pt",
+        alpha=0.5,
+        engram_alpha=0.5,
+        min_engram_retention=0.0,
+    )
+    blend_probe = res_blend["merge_meta"]["engram_retention"]
+    assert blend_probe["source_weights_by_key"]["engram_table.engram_uni.weight"] == [0.5, 0.5]
+    assert blend_probe["per_key"]["engram_table.engram_uni.weight"]["fast_path"] == "identical_sources"
+    assert blend_probe["contested_rows"] == 0
+    # engram_ple_alpha still decouples the PLE adapter from the table alpha.
+    assert torch.allclose(
+        res["model_state_dict"]["engram_post_prelude.gate_proj.weight"],
+        torch.tensor([[0.5, 1.5], [1.5, 0.5]]),
+        atol=1e-6,
+    )
     # keep_engram_from ft -> effective one-hot weights and exemption.
     res_keep = mw.merge_checkpoints(
         [p1, p2], tmp_path / "mk.pt", alpha=0.5, keep_engram_from="ft"
@@ -1288,6 +1408,13 @@ print(extract_eval_metric_from_json({str(p)!r}))
 def test_stage3_sft_resume_flags_and_eval_failure_fatal(tmp_path: Path):
     data_dir = tmp_path / "data"
     data_dir.mkdir()
+    (data_dir / "stage3a.jsonl").write_text('{"messages": [{"role": "user", "content": "a"}]}\n', encoding="utf-8")
+    (data_dir / "stage3b.jsonl").write_text('{"messages": [{"role": "user", "content": "b"}]}\n', encoding="utf-8")
+    cache = data_dir / "eval_cache"
+    cache.mkdir()
+    (cache / "dummy.json").write_text("{}", encoding="utf-8")
+    s2 = tmp_path / "s2.pt"
+    s2.write_bytes(b"S2")
     works = tmp_path / "w"
     # Dry-run with --resume prints --resume auto and save cadence.
     proc_dry = subprocess.run(
@@ -1297,7 +1424,7 @@ def test_stage3_sft_resume_flags_and_eval_failure_fatal(tmp_path: Path):
             "--variant",
             "looped_engram_50m_v4",
             "--stage2-ckpt",
-            str(tmp_path / "s2.pt"),
+            str(s2),
             "--data-dir",
             str(data_dir),
             "--work-root",
@@ -1324,6 +1451,12 @@ def test_stage3_sft_resume_flags_and_eval_failure_fatal(tmp_path: Path):
     stub = tmp_path / "stub_py"
     behavior = """
 import sys
+args = sys.argv[1:]
+if args and args[0] == "-":
+    code = sys.stdin.read()
+    sys.argv = args
+    exec(compile(code, "<stdin>", "exec"), {"__name__": "__main__"})
+    sys.exit(0)
 print("CALLED", sys.argv[1:])
 sys.exit(0)
 """
@@ -1471,11 +1604,15 @@ def test_5090_aligns_v3_flags_resume_and_flags_passthrough(tmp_path: Path):
     (work / "stage3" / "stage3b" / "ckpt_final.pt").write_text("x")
     (work / "stage2_kd").mkdir(parents=True)
     (work / "stage2_kd" / "ckpt_final.pt").write_text("x")
+    s3data = tmp_path / "s3data"
+    s3data.mkdir(parents=True)
+    (s3data / "stage3a.jsonl").write_text('{"messages": [{"role": "user", "content": "a"}]}\n', encoding="utf-8")
+    (s3data / "stage3b.jsonl").write_text('{"messages": [{"role": "user", "content": "b"}]}\n', encoding="utf-8")
     env = os.environ.copy()
     env.update(
         {
             "WORK_ROOT": str(work),
-            "S3_DATA_DIR": str(tmp_path / "s3data"),
+            "S3_DATA_DIR": str(s3data),
             "DISK_SAFETY_GB": "0",
         }
     )
@@ -1515,7 +1652,7 @@ def test_5090_aligns_v3_flags_resume_and_flags_passthrough(tmp_path: Path):
     env2.update(
         {
             "WORK_ROOT": str(work),
-            "S3_DATA_DIR": str(tmp_path / "s3data"),
+            "S3_DATA_DIR": str(s3data),
             "DISK_SAFETY_GB": "0",
             "ENABLE_RFT": "1",
         }

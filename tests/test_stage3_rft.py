@@ -189,7 +189,10 @@ def test_load_prompts_synthetic_verifiable():
     assert len(prompts) == 6
     for p in prompts:
         assert p.question and p.answer
-        assert p.task in ("gsm8k", "svamp", "bbh_bool", "bbh_nav", "bbh_track3")
+        assert p.task in (
+            "gsm8k", "svamp", "bbh_bool", "bbh_nav", "bbh_track3",
+            "if_bullets", "if_json", "if_concise", "if_antirepeat",
+        )
         assert p.source.startswith("synthetic_")
     # Deterministic for the same seed.
     again = rft.load_prompts([], seed=42, synthetic=6, verbose=False)
@@ -570,11 +573,30 @@ def test_rft_cli_defaults():
 
 def _run_runner(tmp_path: Path, extra_args: list[str], env: dict | None = None,
                 dry_run: bool = True):
+    data_dir = tmp_path / "data"
+    data_dir.mkdir(parents=True, exist_ok=True)
+    if not (data_dir / "stage3a.jsonl").exists():
+        (data_dir / "stage3a.jsonl").write_text(
+            json.dumps({"messages": [{"role": "user", "content": "q"}]}) + "\n",
+            encoding="utf-8",
+        )
+    if not (data_dir / "stage3b.jsonl").exists():
+        (data_dir / "stage3b.jsonl").write_text(
+            json.dumps({"messages": [{"role": "user", "content": "q"}]}) + "\n",
+            encoding="utf-8",
+        )
+    cache = data_dir / "eval_cache"
+    cache.mkdir(parents=True, exist_ok=True)
+    if not any(cache.iterdir()):
+        (cache / "dummy.json").write_text("{}", encoding="utf-8")
+    s2 = tmp_path / "s2.pt"
+    if not s2.exists():
+        s2.write_bytes(b"S2")
     cmd = [
         "bash", str(REPO_ROOT / "scripts" / "run_stage3_sft.sh"),
         "--variant", "looped_engram_50m_v4",
-        "--stage2-ckpt", str(tmp_path / "s2.pt"),
-        "--data-dir", str(tmp_path / "data"),
+        "--stage2-ckpt", str(s2),
+        "--data-dir", str(data_dir),
         "--work-root", str(tmp_path / "w"),
     ] + (["--dry-run"] if dry_run else []) + extra_args
     import os
@@ -613,8 +635,11 @@ def test_run_stage3_sft_sh_dry_run_enable_rft(tmp_path: Path):
     assert len(sft_lines) == 1
     sft = sft_lines[0]
     assert "stage3b/ckpt_final.pt" in sft
-    assert "--lr 5e-6" in sft
-    assert "--max-tokens 20000000" in sft
+    # v3.1: stage3c defaults to low LR 2e-6 and a budget derived from the RFT
+    # manifest bounds (2 epochs * max_kept_rows 4000 * max_new_tokens 512).
+    assert "--lr 2e-6" in sft
+    assert "--max-tokens 4096000" in sft
+    assert "--max-steps 250" in sft
     assert "--stage-tag stage3c" in sft
     assert "stage3c_rft.jsonl" in sft
     assert "--out-dir" in sft and "stage3c_rft" in sft
@@ -1019,9 +1044,50 @@ def test_run_rft_allow_empty_opt_in(tmp_path: Path):
 
 def _write_stub_python(path: Path) -> Path:
     stub = path / "stub_python.sh"
-    stub.write_text("#!/usr/bin/env bash\nexit 0\n")
+    stub.write_text(
+        f"#!{sys.executable}\n"
+        "import sys\n"
+        "from pathlib import Path\n"
+        "args = sys.argv[1:]\n"
+        "if args and args[0] == '-':\n"
+        "    code = sys.stdin.read()\n"
+        "    sys.argv = args\n"
+        "    exec(compile(code, '<stdin>', 'exec'), {'__name__': '__main__'})\n"
+        "    sys.exit(0)\n"
+        "def _flag(name, default=''):\n"
+        "    if name in args:\n"
+        "        i = args.index(name)\n"
+        "        return args[i + 1] if i + 1 < len(args) else default\n"
+        "    return default\n"
+        "script = Path(args[0]).name if args else ''\n"
+        "if script == 'train_sft.py':\n"
+        "    out = Path(_flag('--out-dir'))\n"
+        "    out.mkdir(parents=True, exist_ok=True)\n"
+        "    (out / 'ckpt_final.pt').write_bytes(b'CKPT')\n"
+        "sys.exit(0)\n"
+    )
     stub.chmod(0o755)
     return stub
+
+
+def _write_rft_manifest(rft_out: Path, work_root: Path, *, kept_rows: int = 1) -> None:
+    manifest = {
+        "ckpt": str(work_root / "stage3b" / "ckpt_final.pt"),
+        "variant": "looped_engram_50m_v4",
+        "num_samples": 8,
+        "temperature": 0.7,
+        "top_p": 0.95,
+        "max_new_tokens": 512,
+        "max_per_prompt": 2,
+        "think_mode": "none",
+        "seed": 42,
+        "kept_rows": kept_rows,
+        "kept_assistant_token_percentiles": {"mean": 100.0, "p50": 90.0, "p90": 160.0},
+        "replay": {"replay_3a_frac_requested": 0.15},
+    }
+    (rft_out / "stage3c_rft_manifest.json").write_text(
+        json.dumps(manifest), encoding="utf-8"
+    )
 
 
 def test_run_stage3_sft_sh_refuses_empty_stage3c_file(tmp_path: Path):
@@ -1032,6 +1098,7 @@ def test_run_stage3_sft_sh_refuses_empty_stage3c_file(tmp_path: Path):
     rft_out = tmp_path / "rftout"
     rft_out.mkdir()
     (rft_out / "stage3c_rft.jsonl").write_text("")  # empty: kept_rows == 0
+    _write_rft_manifest(rft_out, tmp_path / "w", kept_rows=1)
     res = _run_runner(tmp_path, ["--enable-rft"], env={
         "PYTHON": str(stub),
         "RFT_OUT_DIR": str(rft_out),
@@ -1042,15 +1109,55 @@ def test_run_stage3_sft_sh_refuses_empty_stage3c_file(tmp_path: Path):
 
 def test_run_stage3_sft_sh_accepts_nonempty_stage3c_file(tmp_path: Path):
     """P1: a non-empty stage3c_rft.jsonl passes the guard (stubbed python)."""
-    stub = _write_stub_python(tmp_path)
+    stub = tmp_path / "stub_rft_gen"
+    stub.write_text(
+        f"#!{sys.executable}\n"
+        "import json, sys\n"
+        "from pathlib import Path\n"
+        "args = sys.argv[1:]\n"
+        "if args and args[0] == '-':\n"
+        "    code = sys.stdin.read()\n"
+        "    sys.argv = args\n"
+        "    exec(compile(code, '<stdin>', 'exec'), {'__name__': '__main__'})\n"
+        "    sys.exit(0)\n"
+        "def _flag(name, default=''):\n"
+        "    if name in args:\n"
+        "        i = args.index(name)\n"
+        "        return args[i + 1] if i + 1 < len(args) else default\n"
+        "    return default\n"
+        "script = Path(args[0]).name if args else ''\n"
+        "if script == 'train_sft.py':\n"
+        "    out = Path(_flag('--out-dir'))\n"
+        "    out.mkdir(parents=True, exist_ok=True)\n"
+        "    (out / 'ckpt_final.pt').write_bytes(b'CKPT')\n"
+        "if script == 'generate_rft_rollouts.py':\n"
+        "    out = Path(_flag('--out-dir'))\n"
+        "    out.mkdir(parents=True, exist_ok=True)\n"
+        "    (out / 'stage3c_rft.jsonl').write_text(json.dumps({'messages': [\n"
+        "        {'role': 'user', 'content': 'q'},\n"
+        "        {'role': 'assistant', 'content': 'a'}]}) + '\\n')\n"
+        "    manifest = {\n"
+        "        'ckpt': _flag('--ckpt'),\n"
+        "        'variant': _flag('--variant'),\n"
+        "        'num_samples': int(_flag('--num-samples', '8')),\n"
+        "        'temperature': float(_flag('--temperature', '0.7')),\n"
+        "        'top_p': float(_flag('--top-p', '0.95')),\n"
+        "        'max_new_tokens': int(_flag('--max-new-tokens', '512')),\n"
+        "        'max_per_prompt': int(_flag('--max-per-prompt', '2')),\n"
+        "        'think_mode': _flag('--think-mode', 'none'),\n"
+        "        'seed': int(_flag('--seed', '42')),\n"
+        "        'kept_rows': 1,\n"
+        "        'kept_assistant_token_percentiles': {'mean': 100.0, 'p50': 90.0, 'p90': 160.0},\n"
+        "        'replay': {'replay_3a_frac_requested': float(_flag('--replay-3a-frac', '0.15'))},\n"
+        "    }\n"
+        "    (out / 'stage3c_rft_manifest.json').write_text(json.dumps(manifest))\n"
+        "sys.exit(0)\n"
+    )
+    stub.chmod(0o755)
     data_dir = tmp_path / "data"
     data_dir.mkdir()
     rft_out = tmp_path / "rftout"
     rft_out.mkdir()
-    (rft_out / "stage3c_rft.jsonl").write_text(
-        json.dumps({"messages": [{"role": "user", "content": "q"},
-                                 {"role": "assistant", "content": "a"}]}) + "\n"
-    )
     res = _run_runner(tmp_path, ["--enable-rft"], env={
         "PYTHON": str(stub),
         "RFT_OUT_DIR": str(rft_out),
