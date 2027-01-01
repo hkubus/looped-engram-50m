@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import argparse
 import gc
+import hashlib
 import http.client
 import inspect
 import json
@@ -115,6 +116,114 @@ def _is_native_fp8_config(cfg: Any, teacher_name: str) -> bool:
     if qcfg is not None:
         return str(getattr(qcfg, "quant_method", "")).lower() == "fp8"
     return False
+
+
+def _sha256_file(path: str | Path) -> str:
+    h = hashlib.sha256()
+    with open(path, "rb") as fh:
+        for chunk in iter(lambda: fh.read(1 << 20), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def _compute_source_provenance(args: Any) -> dict[str, Any]:
+    """Identity of the inputs that make a KD/GKD run resume-compatible.
+
+    Embeds the student checkpoint content hash (not just its path), teacher
+    identity, GKD prompt source and key recipe knobs. Checked on `--resume auto`
+    so a stale partial run cannot be resumed from old weights or relabeled.
+    """
+    student_ckpt = str(getattr(args, "student_ckpt", "") or "").strip()
+    student_real = ""
+    student_sha = ""
+    student_size = 0
+    if student_ckpt:
+        p = Path(student_ckpt)
+        if p.is_file():
+            student_real = str(p.resolve())
+            student_size = int(p.stat().st_size)
+            student_sha = _sha256_file(p)
+        else:
+            student_real = str(p)
+    prov: dict[str, Any] = {
+        "student_ckpt": student_real,
+        "student_ckpt_sha256": student_sha,
+        "student_ckpt_size": student_size,
+        "variant": str(getattr(args, "variant", "")),
+        "on_policy_gkd": bool(getattr(args, "on_policy_gkd", False)),
+        "sft_data": str(getattr(args, "sft_data", "") or ""),
+        "gkd_prompts": str(getattr(args, "gkd_prompts", "") or ""),
+        "teacher": str(getattr(args, "teacher", "")),
+        "teacher_dtype": str(getattr(args, "teacher_dtype", "")),
+        "teacher_vllm_url": str(getattr(args, "teacher_vllm_url", "") or ""),
+        "teacher_vllm_model": str(getattr(args, "teacher_vllm_model", "") or ""),
+        "teacher_logits_dir": str(getattr(args, "teacher_logits_dir", "") or ""),
+        "dataset": str(getattr(args, "dataset", "") or ""),
+        "dataset_config": str(getattr(args, "dataset_config", "") or ""),
+        "data_path": str(getattr(args, "data_path", "") or ""),
+        "seed": int(getattr(args, "seed", 0)),
+        "kl_mode": str(getattr(args, "kl_mode", "")),
+        "alpha": float(getattr(args, "alpha", 0.0)),
+        "temperature": getattr(args, "temperature", None),
+        "top_k": int(getattr(args, "top_k", 0)),
+        "gkd_max_new_tokens": int(getattr(args, "gkd_max_new_tokens", 0)),
+        "gkd_temperature": float(getattr(args, "gkd_temperature", 0.0)),
+        "gkd_top_p": float(getattr(args, "gkd_top_p", 0.0)),
+        "gkd_on_policy_frac": float(getattr(args, "gkd_on_policy_frac", 0.0)),
+    }
+    return prov
+
+
+def _validate_resume_provenance(
+    resume_payload: dict[str, Any], args: Any, resume_path: Any
+) -> None:
+    """Fail closed when `--resume auto` finds an unmarked or mismatched run."""
+    if str(getattr(args, "resume", "")).strip().lower() != "auto":
+        return
+    saved = resume_payload.get("source_provenance")
+    if not isinstance(saved, dict):
+        raise ValueError(
+            f"unmarked pre-existing resume checkpoint {resume_path} (missing "
+            "source_provenance); refusing --resume auto. Use a fresh --out-dir or "
+            "pass an explicit --resume path only if you know its provenance."
+        )
+    current = _compute_source_provenance(args)
+    # Compare source-identity keys; training-budget knobs (max_steps/lr/save_every)
+    # are allowed to change on resume (e.g. extending a run).
+    source_keys = (
+        "student_ckpt",
+        "student_ckpt_sha256",
+        "student_ckpt_size",
+        "variant",
+        "on_policy_gkd",
+        "sft_data",
+        "gkd_prompts",
+        "teacher",
+        "teacher_dtype",
+        "teacher_vllm_url",
+        "teacher_vllm_model",
+        "teacher_logits_dir",
+        "dataset",
+        "dataset_config",
+        "data_path",
+        "seed",
+        "kl_mode",
+        "alpha",
+        "top_k",
+        "gkd_max_new_tokens",
+        "gkd_temperature",
+        "gkd_top_p",
+        "gkd_on_policy_frac",
+    )
+    diffs = []
+    for key in source_keys:
+        if saved.get(key) != current.get(key):
+            diffs.append(f"{key}: saved={saved.get(key)!r} current={current.get(key)!r}")
+    if diffs:
+        raise ValueError(
+            f"resume provenance mismatch for {resume_path}: " + "; ".join(diffs)
+            + ". Refusing to resume a run whose student/teacher/data source changed."
+        )
 
 
 def _load_teacher_config(teacher_name: str, trust_remote_code: bool = False) -> tuple[Any, bool]:
@@ -844,6 +953,115 @@ def _format_gkd_chatml_prompt(messages: list[dict[str, Any]]) -> tuple[str, Opti
     return "".join(parts), ref_comp
 
 
+def _encode_gkd_row_shared(
+    row: dict[str, Any], tokenizer: Any
+) -> tuple[list[int], Optional[list[int]], Optional[str]]:
+    """Encode a GKD JSONL row with SFT-parity ChatML / shared encode helpers.
+
+    Returns ``(prompt_ids, completion_ids_or_None, skip_reason_or_None)``.
+    Messages rows use train_sft.format_chatml_with_mask + normalize_messages so
+    prompt formatting matches SFT exactly; a trailing assistant turn becomes the
+    optional off-policy completion (content + <|im_end|>). Raw MC / raw text
+    replay rows are supported deterministically and unsupported rows are returned
+    with an explicit skip reason instead of disappearing silently.
+    """
+    if isinstance(row.get("messages"), list) and row["messages"]:
+        if tokenizer is None:
+            raise ValueError(
+                "GKDPromptStream requires a tokenizer for text/messages JSONL rows"
+            )
+        from train_sft import format_chatml_with_mask, normalize_messages
+        from config import QWEN_IM_START_TOKEN_ID, QWEN_IM_END_TOKEN_ID
+
+        msgs = normalize_messages({"messages": row["messages"]})
+        if not msgs:
+            return [], None, "empty_messages"
+        try:
+            im_start = int(
+                tokenizer.convert_tokens_to_ids("<|im_start|>")
+            )
+        except Exception:
+            im_start = QWEN_IM_START_TOKEN_ID
+        if im_start < 0:
+            im_start = QWEN_IM_START_TOKEN_ID
+        try:
+            im_end = int(tokenizer.convert_tokens_to_ids("<|im_end|>"))
+        except Exception:
+            im_end = QWEN_IM_END_TOKEN_ID
+        if im_end < 0:
+            im_end = QWEN_IM_END_TOKEN_ID
+        newline_ids = tokenizer.encode("\n", add_special_tokens=False)
+        header = [im_start] + tokenizer.encode("assistant\n", add_special_tokens=False)
+        trailing_asst = str(msgs[-1].get("role", "")).strip().lower() == "assistant"
+        if trailing_asst:
+            prefix = msgs[:-1]
+            if prefix:
+                p_ids, _ = format_chatml_with_mask(
+                    prefix,
+                    tokenizer,
+                    im_start_id=im_start,
+                    im_end_id=im_end,
+                    newline_ids=newline_ids,
+                    assistant_only=True,
+                )
+            else:
+                p_ids = []
+            prompt_ids = list(p_ids) + header
+            content = "" if msgs[-1].get("content") is None else str(msgs[-1]["content"])
+            c_ids = [
+                int(t)
+                for t in tokenizer.encode(content, add_special_tokens=False)
+                if int(t) != im_start and int(t) != im_end
+            ]
+            comp_ids = c_ids + [im_end]
+            return prompt_ids, (comp_ids if comp_ids else None), None
+        ids, _ = format_chatml_with_mask(
+            msgs,
+            tokenizer,
+            im_start_id=im_start,
+            im_end_id=im_end,
+            newline_ids=newline_ids,
+            assistant_only=True,
+        )
+        return list(ids) + header, None, None
+
+    if "raw_prompt" in row or "raw_completion" in row:
+        if tokenizer is None:
+            raise ValueError(
+                "GKDPromptStream requires a tokenizer for raw_prompt/raw_completion rows"
+            )
+        p_txt = row.get("raw_prompt", "")
+        p_txt = "" if p_txt is None else str(p_txt)
+        prompt_ids = list(tokenizer.encode(p_txt, add_special_tokens=False)) if p_txt else []
+        c_txt = row.get("raw_completion")
+        comp_ids = (
+            list(tokenizer.encode(str(c_txt), add_special_tokens=False))
+            if c_txt is not None and str(c_txt)
+            else None
+        )
+        if not prompt_ids:
+            return [], comp_ids, "empty_raw_prompt"
+        return prompt_ids, (comp_ids if comp_ids else None), None
+
+    p_txt = row.get("prompt") if row.get("prompt") is not None else row.get("text")
+    if isinstance(p_txt, str) and p_txt:
+        if tokenizer is None:
+            raise ValueError(
+                "GKDPromptStream requires a tokenizer for prompt/text JSONL rows"
+            )
+        prompt_ids = list(tokenizer.encode(p_txt, add_special_tokens=False))
+        c_txt = row.get("completion")
+        comp_ids = (
+            list(tokenizer.encode(str(c_txt), add_special_tokens=False))
+            if isinstance(c_txt, str) and c_txt
+            else None
+        )
+        if not prompt_ids:
+            return [], comp_ids, "empty_prompt_text"
+        return prompt_ids, comp_ids, None
+    return [], None, "unsupported_or_empty_row"
+
+
 class GKDPromptStream:
     """Seeded cyclic prompt stream for on-policy Generalized Knowledge Distillation (GKD).
 
@@ -864,6 +1082,8 @@ class GKDPromptStream:
         self.seed = int(seed)
         self.vocab_size = int(vocab_size) if vocab_size is not None else None
         self._items: list[tuple[list[int], Optional[list[int]]]] = []
+        self.skipped_rows = 0
+        self.skipped_reasons: dict[str, int] = {}
 
         path = Path(self.jsonl_path)
         if not path.is_file():
@@ -877,6 +1097,7 @@ class GKDPromptStream:
                 row = json.loads(line)
                 prompt_ids: Optional[list[int]] = None
                 comp_ids: Optional[list[int]] = None
+                skip_reason: Optional[str] = None
                 if "prompt_ids" in row or "input_ids" in row:
                     raw_ids = row.get("prompt_ids", row.get("input_ids"))
                     if isinstance(raw_ids, list) and len(raw_ids) > 0:
@@ -884,28 +1105,17 @@ class GKDPromptStream:
                     raw_comp = row.get("completion_ids")
                     if isinstance(raw_comp, list) and len(raw_comp) > 0:
                         comp_ids = [int(t) for t in raw_comp]
-                elif isinstance(row.get("messages"), list) and row["messages"]:
-                    if tokenizer is None:
-                        raise ValueError(
-                            "GKDPromptStream requires a tokenizer for text/messages JSONL rows"
-                        )
-                    p_txt, c_txt = _format_gkd_chatml_prompt(row["messages"])
-                    prompt_ids = list(tokenizer.encode(p_txt, add_special_tokens=False))
-                    if c_txt:
-                        comp_ids = list(tokenizer.encode(c_txt, add_special_tokens=False))
                 else:
-                    p_txt = row.get("prompt") if row.get("prompt") is not None else row.get("text")
-                    if isinstance(p_txt, str) and p_txt:
-                        if tokenizer is None:
-                            raise ValueError(
-                                "GKDPromptStream requires a tokenizer for prompt/text JSONL rows"
-                            )
-                        prompt_ids = list(tokenizer.encode(p_txt, add_special_tokens=False))
-                        c_txt = row.get("completion")
-                        if isinstance(c_txt, str) and c_txt:
-                            comp_ids = list(tokenizer.encode(c_txt, add_special_tokens=False))
+                    prompt_ids, comp_ids, skip_reason = _encode_gkd_row_shared(
+                        row, tokenizer
+                    )
 
                 if not prompt_ids:
+                    reason = skip_reason or "empty_prompt_ids"
+                    self.skipped_rows += 1
+                    self.skipped_reasons[reason] = (
+                        self.skipped_reasons.get(reason, 0) + 1
+                    )
                     continue
                 if self.vocab_size is not None:
                     if any(t < 0 or t >= self.vocab_size for t in prompt_ids):
@@ -918,6 +1128,12 @@ class GKDPromptStream:
                         )
                 self._items.append((prompt_ids, comp_ids))
 
+        if self.skipped_rows:
+            print(
+                f"[kd-gkd] skipped {self.skipped_rows} prompt row(s): "
+                f"{self.skipped_reasons}",
+                flush=True,
+            )
         if not self._items:
             raise ValueError(f"No valid prompts found in GKD JSONL: {self.jsonl_path}")
 
@@ -1017,7 +1233,9 @@ def generate_on_policy_gkd_batch(
         prompts.append(p_trim)
         if use_off_policy:
             assert c_ids is not None
-            avail = max(1, seq_cap - len(p_trim))
+            # Cap off-policy completions at max_new_tokens (SFT/on-policy parity)
+            # in addition to the sequence-length budget.
+            avail = min(max_new, max(1, seq_cap - len(p_trim)))
             completions.append(list(c_ids[:avail]))
 
     if not use_off_policy:
@@ -1441,7 +1659,14 @@ def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
         "--sdpa-backend",
         type=str,
         default="auto",
-        choices=["auto", "cudnn", "flash", "efficient", "math"],
+        choices=["auto", "cudnn", "flash", "efficient", "math", "triton"],
+        help="SDPA attention backend ('triton' maps to use_triton_attn with "
+        "sdpa_backend='auto', matching train.py).",
+    )
+    p.add_argument(
+        "--use-triton-attn",
+        action="store_true",
+        help="Opt-in triton_attn.py GQA-native fused attention (train.py parity).",
     )
     p.add_argument("--fp8", action="store_true")
     p.add_argument(
@@ -1559,6 +1784,24 @@ def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
         help="Fraction of micro-batches using on-policy student rollouts in [0, 1] (default: 1.0)",
     )
     p.add_argument(
+        "--gkd-alpha",
+        type=float,
+        default=None,
+        help="Optional GKD-only override for --alpha when --on-policy-gkd is set.",
+    )
+    p.add_argument(
+        "--gkd-top-k",
+        type=int,
+        default=None,
+        help="Optional GKD-only override for --top-k when --on-policy-gkd is set.",
+    )
+    p.add_argument(
+        "--gkd-teacher-model",
+        type=str,
+        default="",
+        help="Optional GKD-only teacher model name (vLLM model override / HF --teacher).",
+    )
+    p.add_argument(
         "--gkd-student-loops",
         type=int,
         default=0,
@@ -1636,6 +1879,26 @@ def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
             "Cannot specify both --sft-data and --teacher-logits-dir; choose one "
             "data source (online SFT KD vs offline teacher logits)."
         )
+    if bool(getattr(args, "on_policy_gkd", False)):
+        if getattr(args, "gkd_alpha", None) is not None:
+            ga = float(args.gkd_alpha)
+            if not (0.0 <= ga <= 1.0):
+                p.error(f"--gkd-alpha must be in [0, 1], got {ga}")
+            args.alpha = ga
+        if getattr(args, "gkd_top_k", None) is not None:
+            gk = int(args.gkd_top_k)
+            if gk <= 0:
+                p.error(f"--gkd-top-k must be > 0, got {gk}")
+            args.top_k = gk
+        gtm = str(getattr(args, "gkd_teacher_model", "") or "").strip()
+        if gtm:
+            if not str(getattr(args, "teacher_vllm_url", "") or "").strip():
+                args.teacher = gtm
+            args.teacher_vllm_model = gtm
+        # Section 4.6: default GKD budget 2-5M real completion tokens (not the
+        # generic 2B token pretrain default). Explicit --max-tokens still wins.
+        if int(args.max_tokens) == 2_000_000_000:
+            args.max_tokens = 3_000_000
     return args
 
 
@@ -2019,6 +2282,12 @@ def train_kd(
     )
     scaler = torch.amp.GradScaler("cuda", enabled=(use_cuda and amp_dtype == torch.float16))
 
+    sdpa_backend = args.sdpa_backend
+    use_triton_attn = bool(getattr(args, "use_triton_attn", False))
+    if sdpa_backend == "triton":
+        use_triton_attn = True
+        sdpa_backend = "auto"
+
     out_dir = Path(args.out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
     resume_path = find_resume_checkpoint(out_dir, args.resume)
@@ -2027,6 +2296,8 @@ def train_kd(
         if resume_path is not None
         else None
     )
+    if resume_payload is not None:
+        _validate_resume_provenance(resume_payload, args, resume_path)
 
     # When --fp8 is on, weight loading is DEFERRED until after apply_fp8_training so
     # Float8Linear modules exist to receive the checkpoint entries (mirrors train.py;
@@ -2036,7 +2307,8 @@ def train_kd(
         cfg = ModelConfig.from_dict(resume_payload["config"])
         cfg.ce_chunk_size = args.ce_chunk_size
         cfg.ce_backend = args.ce_backend
-        cfg.sdpa_backend = args.sdpa_backend
+        cfg.sdpa_backend = sdpa_backend
+        cfg.use_triton_attn = bool(getattr(cfg, "use_triton_attn", False)) or use_triton_attn
         cfg.use_fused_ops = not args.no_fused_ops
         _resolve_fp8_ce(cfg, args)
         if engram_dropout_override is not None:
@@ -2052,7 +2324,8 @@ def train_kd(
         cfg = ModelConfig.from_dict(ckpt_payload["config"])
         cfg.ce_chunk_size = args.ce_chunk_size
         cfg.ce_backend = args.ce_backend
-        cfg.sdpa_backend = args.sdpa_backend
+        cfg.sdpa_backend = sdpa_backend
+        cfg.use_triton_attn = bool(getattr(cfg, "use_triton_attn", False)) or use_triton_attn
         cfg.use_fused_ops = not args.no_fused_ops
         _resolve_fp8_ce(cfg, args)
         if engram_dropout_override is not None:
@@ -2068,7 +2341,8 @@ def train_kd(
         ov: dict[str, Any] = {
             "ce_chunk_size": args.ce_chunk_size,
             "ce_backend": args.ce_backend,
-            "sdpa_backend": args.sdpa_backend,
+            "sdpa_backend": sdpa_backend,
+            "use_triton_attn": use_triton_attn,
             "use_fused_ops": not args.no_fused_ops,
         }
         if args.small_engram_for_test:
@@ -2169,7 +2443,7 @@ def train_kd(
             student.cfg.max_trained_loops = eff_max_trained
 
     student.set_grad_checkpointing(ckpt_mode)
-    student.set_sdpa_backend(args.sdpa_backend)
+    student.set_sdpa_backend(sdpa_backend)
     student.set_fused_ops(not args.no_fused_ops)
     # Resolve the FP8 recipe once the model config is known ('auto' -> rowwise for
     # looped R>1 models, tensorwise otherwise; matches train.py).
@@ -2365,7 +2639,9 @@ def train_kd(
     offline_has_logz = False
     offline_use_logz = False
     if on_policy_gkd:
-        # Only load HF tokenizer if the JSONL contains text/messages rows.
+        # Scan ALL rows (not just the first) for text/messages/raw rows that
+        # need a tokenizer; a pre-tokenized first row must not hide a later
+        # text row.
         gkd_needs_tok = False
         with Path(gkd_prompts_path).open("r", encoding="utf-8") as _gfh:
             for _line in _gfh:
@@ -2375,7 +2651,7 @@ def train_kd(
                 _row = json.loads(_s)
                 if "prompt_ids" not in _row and "input_ids" not in _row:
                     gkd_needs_tok = True
-                break
+                    break
         if gkd_needs_tok and tokenizer is None:
             tokenizer = load_qwen_tokenizer(cfg.tokenizer_name)
         train_stream = GKDPromptStream(
@@ -2391,6 +2667,26 @@ def train_kd(
             _probe_shards = discover_logit_shards(teacher_logits_dir)
         except Exception:
             _probe_shards = []
+        if _probe_shards:
+            # Stage 2.5 parity: fail closed when --seq-len differs from the
+            # extracted shard header seq_len (logit_shards would silently slice
+            # a 2048 shard down to the 1024 default).
+            try:
+                _first_hdr = read_logit_shard_header(_probe_shards[0])
+                if int(_first_hdr.seq_len) != int(args.seq_len):
+                    raise ValueError(
+                        f"--seq-len={int(args.seq_len)} does not match teacher-logit "
+                        f"shard header seq_len={int(_first_hdr.seq_len)} "
+                        f"({_probe_shards[0]}); pass the matching --seq-len instead "
+                        "of silently slicing shards"
+                    )
+            except ValueError:
+                raise
+            except Exception as _hdr_err:
+                raise ValueError(
+                    f"failed to read teacher-logit shard header for {_probe_shards[0]}: "
+                    f"{_hdr_err}"
+                ) from _hdr_err
         interleave_k, stream_cls, stream_note = _select_offline_shard_stream(
             args, resume_payload, len(_probe_shards)
         )
@@ -2645,7 +2941,9 @@ def train_kd(
                 1,
                 int(args.batch_size) * int(args.grad_accum) * max(1, int(gkd_max_new_tokens)),
             )
-            total_steps = max(1, int(args.max_tokens) // budget_tokens_per_step)
+            total_steps = max(
+                start_step + 1, max(1, int(args.max_tokens) // budget_tokens_per_step)
+            )
             print(
                 f"[kd] GKD real-token budget: batch({args.batch_size}) * "
                 f"grad_accum({args.grad_accum}) * gkd_max_new_tokens({gkd_max_new_tokens}) "
@@ -2692,7 +2990,11 @@ def train_kd(
                 if real_probe > 0
                 else max(1, int(round(tokens_per_step * real_ratio)))
             )
-            total_steps = max(1, int(args.max_tokens) // budget_tokens_per_step)
+            # P1-10: never derive a step budget <= start_step on resume; a legacy
+            # checkpoint without tokens_seen could otherwise finish with 0 steps.
+            total_steps = max(
+                start_step + 1, max(1, int(args.max_tokens) // budget_tokens_per_step)
+            )
             print(
                 f"[kd] masked-mode real-token probe: {real_probe:,}/{padded_probe:,} tokens "
                 f"(ratio={real_ratio:.3f}, real/step={real_per_step:.1f}) over "
@@ -2701,7 +3003,11 @@ def train_kd(
                 flush=True,
             )
         else:
-            total_steps = max(1, int(args.max_tokens) // tokens_per_step)
+            total_steps = max(
+                start_step + 1, max(1, int(args.max_tokens) // tokens_per_step)
+            )
+    gkd_budget_mode = bool(on_policy_gkd and int(args.max_steps) <= 0)
+    gkd_real_tokens_total = int(tokens_seen) if on_policy_gkd else 0
     # LR schedule horizon: defaults to total_steps, but can be overridden via
     # --lr-total-steps for multi-wave training where each wave runs a subset
     # of steps but the LR schedule must span the full run.
@@ -2777,6 +3083,12 @@ def train_kd(
         # exact LR schedule / total_steps horizon without re-probing the stream.
         "total_steps": int(total_steps),
         "max_tokens": int(args.max_tokens or 0),
+        "source_provenance": _compute_source_provenance(args),
+        "run_args": {
+            k: v
+            for k, v in vars(args).items()
+            if isinstance(v, (str, int, float, bool)) or v is None
+        },
         "loop_range": {"min": loop_min, "max": loop_max},
         "fp8": {
             "enabled": bool(args.fp8),
@@ -2903,7 +3215,12 @@ def train_kd(
     kd_keep_grads = bool(use_inductor_cudagraphs and args.grad_accum > 1)
 
     try:
-        for step in range(start_step + 1, total_steps + 1):
+        step = start_step
+        if gkd_budget_mode and on_policy_gkd and gkd_real_tokens_total >= int(args.max_tokens):
+            total_steps = start_step
+            kd_extra_meta["total_steps"] = int(total_steps)
+        while step < total_steps:
+            step += 1
             lr_mult = get_lr_multiplier(
                 args.lr_schedule, step - 1, lr_total_steps, warmup_steps, decay_steps, args.min_lr_ratio
             )
@@ -3745,6 +4062,39 @@ def train_kd(
                     backup_url=args.backup_url,
                     sync=sync_ckpt,
                 )
+            if gkd_budget_mode and on_policy_gkd:
+                # P1-10/GKD: budget on REAL completion tokens (early EOS shrinks
+                # per-step tokens), not the gkd_max_new_tokens upper bound.
+                if step_real_tokens_t is not None:
+                    gkd_real_tokens_total += int(step_real_tokens_t.item())
+                if gkd_real_tokens_total >= int(args.max_tokens):
+                    total_steps = step
+                    kd_extra_meta["total_steps"] = int(total_steps)
+                    print(
+                        f"[kd] GKD real-token budget reached at step {step}: "
+                        f"{gkd_real_tokens_total:,} >= {int(args.max_tokens):,} "
+                        "(real completion tokens)",
+                        flush=True,
+                    )
+                    break
+                if step >= total_steps:
+                    done_steps = max(1, step - start_step)
+                    avg_real = max(1, gkd_real_tokens_total // done_steps)
+                    remaining = max(1, int(args.max_tokens) - gkd_real_tokens_total)
+                    need = max(1, (remaining + avg_real - 1) // avg_real)
+                    total_steps = step + need
+                    kd_extra_meta["total_steps"] = int(total_steps)
+                    lr_total_steps = total_steps
+                    warmup_steps = int(lr_total_steps * args.warmup_frac)
+                    decay_steps = int(lr_total_steps * args.decay_frac)
+                    decay_start = max(warmup_steps, lr_total_steps - decay_steps)
+                    print(
+                        f"[kd] GKD real-token budget not yet reached at step {step} "
+                        f"({gkd_real_tokens_total:,}/{int(args.max_tokens):,}); "
+                        f"extending total_steps -> {total_steps} at "
+                        f"{avg_real:,} real tok/step",
+                        flush=True,
+                    )
 
         final_ckpt = out_dir / "ckpt_final.pt"
         if total_steps > start_step or not final_ckpt.exists():

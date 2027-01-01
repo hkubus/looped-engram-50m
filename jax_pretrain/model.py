@@ -637,9 +637,16 @@ def _resolve_tiled_attn_blocks(
     block_q: Optional[int] = None,
     block_kv: Optional[int] = None,
 ) -> tuple[int, int]:
+    """Resolve safe default tiled attention blocks.
+
+    Defaults 128/128 keep the fp32 logits tile small on v5e's 16 MiB VMEM
+    (B_local=4,H=4,G=3: 4*4*3*128*128*4 = 3.15 MiB vs 25.2 MiB for 256/512,
+    which exceeded VMEM and risked OOM). Explicit overrides are honored (v6e
+    32 MiB VMEM can opt into larger tiles).
+    """
     T_eff = max(1, int(T))
-    bq = int(block_q) if (block_q is not None and int(block_q) > 0) else 256
-    bkv = int(block_kv) if (block_kv is not None and int(block_kv) > 0) else 512
+    bq = int(block_q) if (block_q is not None and int(block_q) > 0) else 128
+    bkv = int(block_kv) if (block_kv is not None and int(block_kv) > 0) else 128
     bq = max(1, min(bq, T_eff))
     bkv = max(1, min(bkv, T_eff))
     return bq, bkv
@@ -660,8 +667,8 @@ def tiled_causal_gqa_attention(
         q: ``(B, T, H, D)`` queries.
         k: ``(B, T, H_kv, D)`` keys (``H % H_kv == 0``).
         v: ``(B, T, H_kv, D)`` values.
-        block_q: query tile size (default 256).
-        block_kv: key/value tile size (default 512).
+        block_q: query tile size (default 128; safe for v5e 16 MiB VMEM).
+        block_kv: key/value tile size (default 128; safe for v5e 16 MiB VMEM).
         scale: optional logit scale (default ``D ** -0.5``, matching SDPA).
 
     Streams ``(B, H, block_q, block_kv)`` score tiles through a static KV-block

@@ -146,9 +146,10 @@ class _ChunkedLinearCEFunction(torch.autograd.Function):
     ) -> torch.Tensor:
         # x: (N, D), weight: (V, D), targets: (N,), optional bias: (V,)
         N = x.shape[0]
+        V = weight.shape[0]
         device = x.device
         z_w = float(z_loss_weight)
-        if N == 0:
+        if N == 0 or V == 0:
             denom = torch.ones((), dtype=torch.float32, device=device)
             ctx.save_for_backward(x, weight, targets, denom, bias)
             ctx.chunk_size = max(1, int(chunk_size))
@@ -215,7 +216,8 @@ class _ChunkedLinearCEFunction(torch.autograd.Function):
             else None
         )
         N = x.shape[0]
-        if N == 0 or (grad_x is None and grad_w_acc is None and grad_b_acc is None):
+        V = weight.shape[0]
+        if N == 0 or V == 0 or (grad_x is None and grad_w_acc is None and grad_b_acc is None):
             grad_w = grad_w_acc.to(weight.dtype) if grad_w_acc is not None else None
             grad_b = grad_b_acc.to(bias.dtype) if (grad_b_acc is not None and bias is not None) else None
             grads = (grad_x, grad_w, None, None, None, grad_b, None)
@@ -317,10 +319,11 @@ class _ChunkedQuadRBFCEFunction(torch.autograd.Function):
     ) -> torch.Tensor:
         # h, q: (N, D); weight, weight_h2: (V, D); c_det: scalar; targets: (N,)
         N = h.shape[0]
+        V = weight.shape[0]
         device = h.device
         z_w = float(z_loss_weight)
         cs = max(1, int(chunk_size))
-        if N == 0:
+        if N == 0 or V == 0:
             denom = torch.ones((), dtype=torch.float32, device=device)
             ctx.save_for_backward(h, q, weight, weight_h2, c_det, targets, denom, bias)
             ctx.chunk_size = cs
@@ -417,7 +420,8 @@ class _ChunkedQuadRBFCEFunction(torch.autograd.Function):
         )
 
         N = h.shape[0]
-        if N == 0 or not any(
+        V = weight.shape[0]
+        if N == 0 or V == 0 or not any(
             g is not None
             for g in (grad_h, grad_q, grad_w_acc, grad_w2_acc, grad_c_acc, grad_b_acc)
         ):
@@ -566,7 +570,7 @@ def chunked_quad_rbf_cross_entropy(
         targets: Target token ids (...), ignore_index marks padded positions.
         weight_h2: Optional precomputed Hermite-2 weight (V, D); computed from `weight`
             when None. Pass a cached buffer to avoid recomputing `W^2` every step.
-        c_det: Scalar quad coefficient (defaults to 0.05 when None).
+        c_det: Scalar quad coefficient (required; None raises ValueError).
         chunk_size: Tokens per chunk for the PyTorch fallback path.
         ignore_index: Target index to ignore.
         backend: 'auto' (Triton fused kernel on CUDA when available, else chunked
@@ -600,7 +604,9 @@ def chunked_quad_rbf_cross_entropy(
             f"Batch size mismatch: targets.shape[0]={t.shape[0]} vs h.shape[0]={h.shape[0]}"
         )
     if c_det is None:
-        c_det = torch.zeros((), dtype=torch.float32, device=h.device) + 0.05
+        raise ValueError(
+            "chunked_quad_rbf_cross_entropy requires c_det when quad_emb is provided"
+        )
     elif not isinstance(c_det, torch.Tensor):
         c_det = torch.tensor(float(c_det), dtype=torch.float32, device=h.device)
 
@@ -991,7 +997,9 @@ def dual_quad_rbf_cross_entropy(
     q_b = quad_emb_b.reshape(-1, quad_emb_b.shape[-1])
     t = targets.reshape(-1)
     if c_det is None:
-        c_det = torch.zeros((), dtype=torch.float32, device=h_a.device) + 0.05
+        raise ValueError(
+            "dual_quad_rbf_cross_entropy requires c_det when quad embeddings are provided"
+        )
     elif not isinstance(c_det, torch.Tensor):
         c_det = torch.tensor(float(c_det), dtype=torch.float32, device=h_a.device)
 
@@ -1110,7 +1118,9 @@ def multi_quad_rbf_cross_entropy(
     q = quad_embs.reshape(E, -1, quad_embs.shape[-1])
     t = targets.reshape(-1)
     if c_det is None:
-        c_det = torch.zeros((), dtype=torch.float32, device=h.device) + 0.05
+        raise ValueError(
+            "multi_quad_rbf_cross_entropy requires c_det when quad_embs is provided"
+        )
     elif not isinstance(c_det, torch.Tensor):
         c_det = torch.tensor(float(c_det), dtype=torch.float32, device=h.device)
 
@@ -2014,6 +2024,10 @@ def chunked_topk_kd_loss(
     # in-kernel), so no [chunk, V] fp32 logits and no [V, D] weight_h2 are
     # materialized. Otherwise fall back to the checkpointed chunked path, where
     # autograd handles dq and the dw chain rule through w2 = f(w) naturally.
+    if quad_emb is not None and c_det is None:
+        raise ValueError(
+            "chunked_topk_kd_loss requires c_det when quad_emb is provided"
+        )
     use_quad = quad_emb is not None and c_det is not None
     if use_quad:
         q = quad_emb.reshape(-1, quad_emb.shape[-1])

@@ -93,6 +93,62 @@ def _matmul_dtype(x: torch.Tensor, weight: torch.Tensor) -> torch.dtype:
     return torch.float32
 
 
+_HEAD_CAST_CACHE: dict = {}
+_HEAD_CAST_CACHE_MAX = 8
+
+
+def _cast_weight_mm_cached(weight: torch.Tensor, mm_dtype: torch.dtype) -> torch.Tensor:
+    """Cast a master fp32 head weight to the matmul dtype, caching bf16/fp16 casts.
+
+    The tied vocab head is 95 MB at V=248,320,D=64 and is re-cast on every fwd/bwd
+    fused_linear_logprob call. Cache keyed by tensor identity/version/shape/stride/
+    dtype/device/data_ptr with a weakref liveness check (safe across in-place updates
+    because ``_version`` increments); never caches FakeTensors or CUDA-graph capture.
+    """
+    if weight.dtype == mm_dtype:
+        return weight if weight.is_contiguous() else weight.contiguous()
+    can_cache = not isinstance(weight, torch._subclasses.FakeTensor)
+    if can_cache and weight.is_cuda:
+        try:
+            can_cache = not torch.cuda.is_current_stream_capturing()
+        except Exception:
+            can_cache = True
+    if not can_cache:
+        out = weight.to(mm_dtype)
+        return out if out.is_contiguous() else out.contiguous()
+    try:
+        version = int(weight._version)
+    except Exception:
+        version = -1
+    key = (
+        id(weight),
+        version,
+        tuple(weight.shape),
+        tuple(weight.stride()),
+        mm_dtype,
+        str(weight.device),
+        int(weight.data_ptr()),
+    )
+    entry = _HEAD_CAST_CACHE.get(key)
+    if entry is not None:
+        ref, cached = entry
+        if ref() is weight and cached.dtype == mm_dtype and cached.device == weight.device:
+            return cached
+    cast = weight.to(mm_dtype)
+    if not cast.is_contiguous():
+        cast = cast.contiguous()
+    if len(_HEAD_CAST_CACHE) >= _HEAD_CAST_CACHE_MAX:
+        try:
+            _HEAD_CAST_CACHE.pop(next(iter(_HEAD_CAST_CACHE)))
+        except Exception:
+            _HEAD_CAST_CACHE.clear()
+    try:
+        _HEAD_CAST_CACHE[key] = (weakref.ref(weight), cast)
+    except TypeError:
+        pass
+    return cast
+
+
 def _quad_ce_dw2_fuse_enabled(
     need_w2_for_chain: bool,
     w_dtype: Optional[torch.dtype] = None,
@@ -115,6 +171,10 @@ def _quad_ce_dw2_fuse_enabled(
 
 
 _SM120_MAX_SMEM_BYTES = 101376
+# ptxas allows up to 255 registers/thread; the old 128-reg estimator cap pruned
+# healthy tiles (e.g. measured 64x128 w4s3 at 228 regs / 0 spills) and blocked
+# BV=256. Keep a conservative cap at the hardware limit.
+_PTXAS_MAX_REGS = 255.0
 # P2-9: smallest absmax whose 448/amax reciprocal is still finite in fp32.
 _FP8_RECIP_AMAX_MIN = 448.0 / torch.finfo(torch.float32).max
 
@@ -203,20 +263,33 @@ def _estimate_ce_acc_regs(
 
 
 def _choose_split_v(n: int, v: int, num_sms: int = 188) -> int:
-    """Choose deterministic split-V factor for small-N fwd/dx launches to improve SM fill.
+    """Choose deterministic split-V factor for fwd/dx launches to balance SM waves.
 
-    Returns 1 when N is already large (> 16384), vocab is small (< 2048), or SMs are
-    already saturated at BLOCK_N=256. Otherwise returns a factor in [2, 8] ensuring
-    each vocab slice has at least 512 rows.
+    Old code pinned every N > 16384 to split_v=1, under-utilizing the 188 SMs on
+    Blackwell G4 (e.g. N=32768 has only 128 BLOCK_N=256 CTAs). Picks the split in
+    [1, min(8, V // 512)] that minimizes ``ceil(ctas * split / num_sms) / split``
+    (wave-tail time), breaking ties toward the smaller split. Still returns 1
+    when N is invalid, V < 2048, or the unsplit grid already fills SM waves.
     """
-    if n <= 0 or n > 16384 or v < 2048:
+    if n <= 0 or v < 2048:
         return 1
-    ctas_256 = (n + 255) // 256
-    if ctas_256 >= max(1, int(num_sms)):
+    ctas = (int(n) + 255) // 256
+    sms = max(1, int(num_sms))
+    if ctas <= 0 or ctas >= sms:
         return 1
-    raw = max(1, int(num_sms) // max(1, ctas_256))
-    max_by_v = max(1, v // 512)
-    return max(1, min(8, raw, max_by_v))
+    max_s = max(1, min(8, int(v) // 512))
+    if max_s <= 1:
+        return 1
+    best_s = 1
+    best_cost = float((ctas + sms - 1) // sms)
+    for cand in range(2, max_s + 1):
+        total = ctas * cand
+        waves = (total + sms - 1) // sms
+        cost = float(waves) / float(cand)
+        if cost < best_cost - 1e-9:
+            best_cost = cost
+            best_s = cand
+    return int(best_s)
 
 
 _TMA_ALLOCATOR_SET = False
@@ -703,8 +776,8 @@ if HAS_TRITON:
                     pool = fp8_valid
             kept = [c for c in pool if _smem(c) <= budget]
             # Accumulator register cap: keep live [BLOCK_N, BLOCK_V] logits +
-            # 2*BN*D (dx/online) or 2*BV*D (dw) fp32 accumulators <= 128 regs/thread
-            # to avoid local-memory spills in ptxas (e.g. BV=256, BN=128, w=8 -> 256 regs).
+            # 2*BN*D (dx/online) or 2*BV*D (dw) fp32 accumulators <= ptxas's
+            # 255-register limit (the old 128 cap pruned spill-free BV=256 tiles).
             eff_exits = e_exits if e_exits is not None else (2 if is_dual else 1)
             # P2-8: dual / quad kernels keep two live [BLOCK_N, BLOCK_V] logits tiles.
             n_acc = max(1, int(eff_exits)) if is_dual else (2 if is_quad else 1)
@@ -721,7 +794,7 @@ if HAS_TRITON:
                     is_quad=is_quad,
                     e_exits=eff_exits,
                 )
-                <= 128.0
+                <= _PTXAS_MAX_REGS
             ]
             if reg_safe:
                 kept = reg_safe
@@ -6022,6 +6095,7 @@ if HAS_TRITON:
         ENT_ptr,
         G_LOGPR_ptr,
         G_ENT_ptr,
+        G_LSE2_ptr,
         DH_ptr,
         DQ_ptr,
         DC_ptr,
@@ -6049,6 +6123,8 @@ if HAS_TRITON:
         HAS_BIAS: tl.constexpr,
         HAS_QUAD: tl.constexpr,
         HAS_GRAD_ENT: tl.constexpr,
+        HAS_GRAD_LSE2: tl.constexpr,
+        USE_FP32_COEFF: tl.constexpr,
         NEEDS_DH: tl.constexpr,
         NEEDS_DQ: tl.constexpr,
         NEEDS_DC: tl.constexpr,
@@ -6075,6 +6151,11 @@ if HAS_TRITON:
         else:
             g_ent = tl.zeros([BLOCK_N], dtype=tl.float32)
             ent = tl.zeros([BLOCK_N], dtype=tl.float32)
+        if HAS_GRAD_LSE2:
+            g_lse2 = tl.load(G_LSE2_ptr + n_offs, mask=n_mask, other=0.0)
+            g_lse2 = tl.where(valid, g_lse2, 0.0)
+        else:
+            g_lse2 = tl.zeros([BLOCK_N], dtype=tl.float32)
         lse_2 = tl.load(LSE2_ptr + n_offs, mask=n_mask, other=float("inf"))
         lse_nat = lse_2 * LN2
 
@@ -6169,19 +6250,30 @@ if HAS_TRITON:
                 v_mask_ent = (v_start + v_init) < V
                 logp_v = tl.where(v_mask_ent[None, :], s_tile - lse_nat_safe[:, None], 0.0)
             coeff = p * (
-                -g_lp[:, None] - g_ent[:, None] * (logp_v + ent[:, None])
+                -g_lp[:, None]
+                - g_ent[:, None] * (logp_v + ent[:, None])
+                + (g_lse2 / LN2)[:, None]
             ) * inv_temperature
-            coeff_cast = coeff.to(h_tile.dtype)
+            if USE_FP32_COEFF:
+                coeff_cast = coeff
+                w_dot = w_tile.to(tl.float32)
+            else:
+                coeff_cast = coeff.to(h_tile.dtype)
+                w_dot = w_tile
             if NEEDS_DH:
-                if USE_IEEE:
-                    dh_acc = tl.dot(coeff_cast, w_tile, acc=dh_acc, input_precision="ieee", out_dtype=tl.float32)
+                if USE_IEEE or USE_FP32_COEFF:
+                    dh_acc = tl.dot(coeff_cast, w_dot, acc=dh_acc, input_precision="ieee", out_dtype=tl.float32)
                 else:
-                    dh_acc = tl.dot(coeff_cast, w_tile, acc=dh_acc, out_dtype=tl.float32)
+                    dh_acc = tl.dot(coeff_cast, w_dot, acc=dh_acc, out_dtype=tl.float32)
             if HAS_QUAD and (NEEDS_DQ or NEEDS_DC):
-                if USE_IEEE:
-                    dq_acc = tl.dot(coeff_cast, w2_tile, acc=dq_acc, input_precision="ieee", out_dtype=tl.float32)
+                if USE_FP32_COEFF:
+                    w2_dot = w2_tile.to(tl.float32)
                 else:
-                    dq_acc = tl.dot(coeff_cast, w2_tile, acc=dq_acc, out_dtype=tl.float32)
+                    w2_dot = w2_tile
+                if USE_IEEE or USE_FP32_COEFF:
+                    dq_acc = tl.dot(coeff_cast, w2_dot, acc=dq_acc, input_precision="ieee", out_dtype=tl.float32)
+                else:
+                    dq_acc = tl.dot(coeff_cast, w2_dot, acc=dq_acc, out_dtype=tl.float32)
             w_ptrs += w_step
 
         safe_t = tl.where(valid, t_tile, 0).to(tl.int64)
@@ -6236,7 +6328,9 @@ if HAS_TRITON:
                     )
             if NEEDS_DC:
                 dc_n = tl.sum(q_tile.to(tl.float32) * dq_pre_out, axis=1)
-                tl.atomic_add(DC_ptr, tl.sum(dc_n))
+                # Deterministic per-N-tile partial; host sums the [grid_n] vector
+                # in fp32 order instead of a nondeterministic scalar atomic_add.
+                tl.store(DC_ptr + pid_n, tl.sum(dc_n))
 
     @triton.jit
     def _fused_linear_logprob_dw_kernel(
@@ -6249,6 +6343,7 @@ if HAS_TRITON:
         ENT_ptr,
         G_LOGPR_ptr,
         G_ENT_ptr,
+        G_LSE2_ptr,
         DW_ptr,
         DW2_ptr,
         DB_ptr,
@@ -6275,6 +6370,8 @@ if HAS_TRITON:
         HAS_BIAS: tl.constexpr,
         HAS_QUAD: tl.constexpr,
         HAS_GRAD_ENT: tl.constexpr,
+        HAS_GRAD_LSE2: tl.constexpr,
+        USE_FP32_COEFF: tl.constexpr,
         NEEDS_DW: tl.constexpr,
         NEEDS_DW2: tl.constexpr,
         NEEDS_DB: tl.constexpr,
@@ -6332,6 +6429,7 @@ if HAS_TRITON:
         ent_ptrs = ENT_ptr + n_init
         glp_ptrs = G_LOGPR_ptr + n_init
         gent_ptrs = G_ENT_ptr + n_init
+        glse2_ptrs = G_LSE2_ptr + n_init
 
         for n_start in range(0, N, BLOCK_N):
             if EVEN_N:
@@ -6376,6 +6474,10 @@ if HAS_TRITON:
                     else:
                         g_ent = tl.zeros([BLOCK_N], dtype=tl.float32)
                         ent = tl.zeros([BLOCK_N], dtype=tl.float32)
+                    if HAS_GRAD_LSE2:
+                        g_lse2 = tl.load(glse2_ptrs, eviction_policy="evict_last")
+                    else:
+                        g_lse2 = tl.zeros([BLOCK_N], dtype=tl.float32)
                 else:
                     g_lp = tl.load(glp_ptrs, mask=n_mask, other=0.0, eviction_policy="evict_last")
                     lse_2v = tl.load(lse_ptrs, mask=n_mask, other=float("inf"), eviction_policy="evict_last")
@@ -6385,9 +6487,14 @@ if HAS_TRITON:
                     else:
                         g_ent = tl.zeros([BLOCK_N], dtype=tl.float32)
                         ent = tl.zeros([BLOCK_N], dtype=tl.float32)
+                    if HAS_GRAD_LSE2:
+                        g_lse2 = tl.load(glse2_ptrs, mask=n_mask, other=0.0, eviction_policy="evict_last")
+                    else:
+                        g_lse2 = tl.zeros([BLOCK_N], dtype=tl.float32)
                 valid_n = lse_2v < 1e30
                 g_lp = tl.where(valid_n, g_lp, 0.0)
                 g_ent = tl.where(valid_n, g_ent, 0.0)
+                g_lse2 = tl.where(valid_n, g_lse2, 0.0)
                 lse_nat = lse_2v * LN2
                 lse_nat_safe = tl.where(valid_n, lse_nat, 0.0)
                 if USE_IEEE:
@@ -6406,21 +6513,36 @@ if HAS_TRITON:
                 p = tl.exp2(s * LOG2E - lse_2v[None, :])
                 logp_v = s - lse_nat_safe[None, :]
                 coeff = p * (
-                    -g_lp[None, :] - g_ent[None, :] * (logp_v + ent[None, :])
+                    -g_lp[None, :]
+                    - g_ent[None, :] * (logp_v + ent[None, :])
+                    + (g_lse2 / LN2)[None, :]
                 ) * inv_temperature
-                coeff_cast = coeff.to(w_tile.dtype)
+                if USE_FP32_COEFF:
+                    coeff_cast = coeff
+                    h_dot = h_tile.to(tl.float32)
+                    if HAS_QUAD:
+                        q_dot = q_tile.to(tl.float32)
+                    else:
+                        q_dot = h_dot
+                else:
+                    coeff_cast = coeff.to(w_tile.dtype)
+                    h_dot = h_tile
+                    if HAS_QUAD:
+                        q_dot = q_tile
+                    else:
+                        q_dot = h_tile
                 if NEEDS_DB:
                     db_acc += tl.sum(coeff, axis=1)
                 if NEEDS_DW:
-                    if USE_IEEE:
-                        dw_acc = tl.dot(coeff_cast, h_tile, acc=dw_acc, input_precision="ieee", out_dtype=tl.float32)
+                    if USE_IEEE or USE_FP32_COEFF:
+                        dw_acc = tl.dot(coeff_cast, h_dot, acc=dw_acc, input_precision="ieee", out_dtype=tl.float32)
                     else:
-                        dw_acc = tl.dot(coeff_cast, h_tile, acc=dw_acc, out_dtype=tl.float32)
+                        dw_acc = tl.dot(coeff_cast, h_dot, acc=dw_acc, out_dtype=tl.float32)
                 if HAS_QUAD and (NEEDS_DW2 or NEEDS_DW):
-                    if USE_IEEE:
-                        dw2_acc = tl.dot(coeff_cast, q_tile, acc=dw2_acc, input_precision="ieee", out_dtype=tl.float32)
+                    if USE_IEEE or USE_FP32_COEFF:
+                        dw2_acc = tl.dot(coeff_cast, q_dot, acc=dw2_acc, input_precision="ieee", out_dtype=tl.float32)
                     else:
-                        dw2_acc = tl.dot(coeff_cast, q_tile, acc=dw2_acc, out_dtype=tl.float32)
+                        dw2_acc = tl.dot(coeff_cast, q_dot, acc=dw2_acc, out_dtype=tl.float32)
             h_ptrs += h_step
             if HAS_QUAD:
                 q_ptrs += q_step
@@ -6428,6 +6550,7 @@ if HAS_TRITON:
             ent_ptrs += BLOCK_N
             glp_ptrs += BLOCK_N
             gent_ptrs += BLOCK_N
+            glse2_ptrs += BLOCK_N
 
         if NEEDS_DW:
             dw_ptrs = (
@@ -7618,7 +7741,9 @@ def triton_quad_rbf_dual_cross_entropy(
     # from the streamed W tiles plus the tiny [D] w2_mean vector, so no [V, D]
     # tensor (and no [V, D] autograd graph) is ever materialized.
     if c_det is None:
-        c_det = torch.zeros((), dtype=torch.float32, device=h_a.device) + 0.05
+        raise ValueError(
+            "triton_quad_rbf_dual_cross_entropy requires c_det"
+        )
     elif not isinstance(c_det, torch.Tensor):
         c_det = torch.tensor(float(c_det), dtype=torch.float32, device=h_a.device)
     loss_a, loss_b, _, _, _, _ = _triton_dual_quad_rbf_ce_fwd_op(
@@ -8705,7 +8830,7 @@ def _quad_w2_mean(weight: torch.Tensor, mm_dtype: torch.dtype, device) -> torch.
                 return cached_mean
 
     if has_triton_ce() and weight.is_cuda and weight.ndim == 2 and weight.shape[0] > 0:
-        w_mm = (weight if weight.dtype == mm_dtype else weight.to(mm_dtype)).contiguous()
+        w_mm = _cast_weight_mm_cached(weight, mm_dtype)
         V, D = w_mm.shape
         d_pad = max(16, _next_pow2(D))
         even_d = D == d_pad
@@ -9579,7 +9704,7 @@ def triton_quad_rbf_cross_entropy(
     # from the streamed W tiles plus the tiny [D] w2_mean vector, so no [V, D]
     # tensor (and no [V, D] autograd graph) is ever materialized.
     if c_det is None:
-        c_det = torch.zeros((), dtype=torch.float32, device=h.device) + 0.05
+        raise ValueError("triton_quad_rbf_cross_entropy requires c_det")
     elif not isinstance(c_det, torch.Tensor):
         c_det = torch.tensor(float(c_det), dtype=torch.float32, device=h.device)
     use_online = _resolve_online_fwd_dx(online_fwd_dx)
@@ -11118,7 +11243,7 @@ def triton_quad_rbf_multi_cross_entropy(
     if h.shape != q.shape:
         raise ValueError(f"Shape mismatch: h {tuple(h.shape)} vs q {tuple(q.shape)}")
     if c_det is None:
-        c_det = torch.zeros((), dtype=torch.float32, device=h.device) + 0.05
+        raise ValueError("triton_quad_rbf_multi_cross_entropy requires c_det")
     elif not isinstance(c_det, torch.Tensor):
         c_det = torch.tensor(float(c_det), dtype=torch.float32, device=h.device)
     use_online = _resolve_online_fwd_dx(online_fwd_dx)
@@ -11610,6 +11735,10 @@ class _ChunkedLinearLogprobFunction(torch.autograd.Function):
             )
         if bias is not None and (bias.ndim != 1 or bias.shape[0] != weight.shape[0]):
             raise ValueError(f"Bias shape mismatch: bias.shape={tuple(bias.shape)} vs V={weight.shape[0]}")
+        if quad_q is not None and c_det is None:
+            raise ValueError(
+                "quad_hidden was provided without c_det; pass c_det explicitly"
+            )
         has_quad = quad_q is not None and c_det is not None
         if quad_q is not None and quad_q.shape != h.shape:
             raise ValueError(f"quad_hidden shape {tuple(quad_q.shape)} != hidden shape {tuple(h.shape)}")
@@ -11884,6 +12013,10 @@ def _triton_fused_linear_logprob_fwd_op(
     N, D = h.shape
     V = weight.shape[0]
     device = h.device
+    if quad_q is not None and c_det is None:
+        raise ValueError(
+            "quad_hidden/quad_q was provided without c_det; pass c_det explicitly"
+        )
     has_quad = quad_q is not None and c_det is not None
     t = targets if targets.dtype == torch.long else targets.long()
     t = t.contiguous()
@@ -11898,15 +12031,15 @@ def _triton_fused_linear_logprob_fwd_op(
         and (quad_q is None or quad_q.device == device)
         and (c_det is None or c_det.device == device)
     )
+    if N == 0 or V == 0:
+        return logp, ent, lse2
     if (not has_triton_ce()) or (not same_cuda):
         raise RuntimeError(
             "triton_fused_linear_logprob requires CUDA + Triton; use losses.fused_linear_logprob for the chunked fallback"
         )
-    if N == 0 or V == 0:
-        return logp, ent, lse2
     mm_dtype = _matmul_dtype(h, weight)
     h_mm = (h if h.dtype == mm_dtype else h.to(mm_dtype)).contiguous()
-    w_mm = (weight if weight.dtype == mm_dtype else weight.to(mm_dtype)).contiguous()
+    w_mm = _cast_weight_mm_cached(weight, mm_dtype)
     q_mm = (
         (quad_q if quad_q.dtype == mm_dtype else quad_q.to(mm_dtype)).contiguous()
         if has_quad
@@ -11987,6 +12120,7 @@ def _triton_fused_linear_logprob_fwd_fake(
 def _triton_fused_linear_logprob_bwd_op(
     grad_logp: torch.Tensor,
     grad_entropy: Optional[torch.Tensor],
+    grad_lse2: Optional[torch.Tensor],
     h: torch.Tensor,
     quad_q: Optional[torch.Tensor],
     weight: torch.Tensor,
@@ -12007,6 +12141,10 @@ def _triton_fused_linear_logprob_bwd_op(
     device = h.device
     N, D = h.shape
     V = weight.shape[0]
+    if quad_q is not None and c_det is None:
+        raise ValueError(
+            "quad_hidden/quad_q was provided without c_det; pass c_det explicitly"
+        )
     has_quad = quad_q is not None and c_det is not None
     t = targets if targets.dtype == torch.long else targets.long()
     t = t.contiguous()
@@ -12023,25 +12161,26 @@ def _triton_fused_linear_logprob_bwd_op(
         and entropy.device == device
         and grad_logp.device == device
         and (grad_entropy is None or grad_entropy.device == device)
+        and (grad_lse2 is None or grad_lse2.device == device)
         and (bias is None or bias.device == device)
         and (quad_q is None or quad_q.device == device)
         and (c_det is None or c_det.device == device)
     )
+    if N == 0 or V == 0:
+        return (
+            torch.zeros_like(h) if needs_dh else torch.empty((0,), dtype=h.dtype, device=device),
+            torch.zeros_like(quad_q) if want_dq else torch.empty((0,), dtype=(quad_q.dtype if quad_q is not None else h.dtype), device=device),
+            torch.zeros_like(weight) if needs_dw else torch.empty((0,), dtype=weight.dtype, device=device),
+            torch.zeros_like(bias) if (want_db and bias is not None) else torch.empty((0,), dtype=b_dtype, device=device),
+            torch.zeros_like(c_det) if want_dc else torch.empty((0,), dtype=c_dtype, device=device),
+        )
     if (not has_triton_ce()) or (not same_cuda):
         raise RuntimeError(
             "triton_fused_linear_logprob_bwd requires CUDA + Triton"
         )
-    if N == 0 or V == 0:
-        return (
-            torch.empty_like(h) if needs_dh else torch.empty((0,), dtype=h.dtype, device=device),
-            torch.empty_like(quad_q) if want_dq else torch.empty((0,), dtype=(quad_q.dtype if quad_q is not None else h.dtype), device=device),
-            torch.empty_like(weight) if needs_dw else torch.empty((0,), dtype=weight.dtype, device=device),
-            torch.empty_like(bias) if (want_db and bias is not None) else torch.empty((0,), dtype=b_dtype, device=device),
-            torch.empty_like(c_det) if want_dc else torch.empty((0,), dtype=c_dtype, device=device),
-        )
     mm_dtype = _matmul_dtype(h, weight)
     h_mm = (h if h.dtype == mm_dtype else h.to(mm_dtype)).contiguous()
-    w_mm = (weight if weight.dtype == mm_dtype else weight.to(mm_dtype)).contiguous()
+    w_mm = _cast_weight_mm_cached(weight, mm_dtype)
     q_mm = (
         (quad_q if quad_q.dtype == mm_dtype else quad_q.to(mm_dtype)).contiguous()
         if has_quad
@@ -12064,8 +12203,15 @@ def _triton_fused_linear_logprob_bwd_op(
     else:
         gent = (grad_entropy if grad_entropy.dtype == torch.float32 else grad_entropy.float()).contiguous()
         has_gent = bool(has_grad_entropy)
+    if grad_lse2 is None:
+        glse2 = torch.zeros((N,), dtype=torch.float32, device=device)
+        has_glse2 = False
+    else:
+        glse2 = (grad_lse2 if grad_lse2.dtype == torch.float32 else grad_lse2.float()).contiguous()
+        has_glse2 = True
     d_pad = max(16, _next_pow2(D))
     use_ieee = mm_dtype == torch.float32
+    use_fp32_coeff = mm_dtype == torch.float16
     block_n = 16
     block_v = 128
     even_d = D == d_pad
@@ -12078,8 +12224,11 @@ def _triton_fused_linear_logprob_bwd_op(
             dq = torch.empty_like(quad_q, memory_format=torch.contiguous_format)
         else:
             dq = torch.empty((1, 1), dtype=q_mm.dtype, device=device)
-        dc_buf = torch.zeros((), dtype=torch.float32, device=device) if want_dc else torch.zeros((1,), dtype=torch.float32, device=device)
         grid_n = (triton.cdiv(N, block_n),)
+        dc_buf = (
+            torch.zeros((grid_n[0],), dtype=torch.float32, device=device)
+            if want_dc else torch.zeros((1,), dtype=torch.float32, device=device)
+        )
         _fused_linear_logprob_dx_kernel[grid_n](
             h_mm,
             q_mm,
@@ -12091,6 +12240,7 @@ def _triton_fused_linear_logprob_bwd_op(
             ent_c,
             glp,
             gent,
+            glse2,
             dh,
             dq,
             dc_buf,
@@ -12118,11 +12268,15 @@ def _triton_fused_linear_logprob_bwd_op(
             HAS_BIAS=has_bias,
             HAS_QUAD=has_quad,
             HAS_GRAD_ENT=has_gent,
+            HAS_GRAD_LSE2=has_glse2,
+            USE_FP32_COEFF=use_fp32_coeff,
             NEEDS_DH=bool(needs_dh),
             NEEDS_DQ=want_dq,
             NEEDS_DC=want_dc,
             USE_IEEE=use_ieee,
         )
+        if want_dc:
+            dc_buf = dc_buf.sum().reshape(())
     else:
         dh = torch.empty((0,), dtype=h.dtype, device=device)
         dq = torch.empty((0,), dtype=(quad_q.dtype if quad_q is not None else h.dtype), device=device)
@@ -12146,6 +12300,7 @@ def _triton_fused_linear_logprob_bwd_op(
             ent_c,
             glp,
             gent,
+            glse2,
             dw_fp32,
             dw2_fp32,
             db_fp32,
@@ -12172,6 +12327,8 @@ def _triton_fused_linear_logprob_bwd_op(
             HAS_BIAS=has_bias,
             HAS_QUAD=has_quad,
             HAS_GRAD_ENT=has_gent,
+            HAS_GRAD_LSE2=has_glse2,
+            USE_FP32_COEFF=use_fp32_coeff,
             NEEDS_DW=bool(needs_dw),
             NEEDS_DW2=bool(needs_dw and has_quad),
             NEEDS_DB=want_db,
@@ -12215,6 +12372,7 @@ def _triton_fused_linear_logprob_bwd_op(
 def _triton_fused_linear_logprob_bwd_fake(
     grad_logp: torch.Tensor,
     grad_entropy: Optional[torch.Tensor],
+    grad_lse2: Optional[torch.Tensor],
     h: torch.Tensor,
     quad_q: Optional[torch.Tensor],
     weight: torch.Tensor,
@@ -12260,14 +12418,16 @@ def _fused_lp_backward(ctx, grad_logp, grad_entropy, _grad_lse2):
     needs_dw = bool(ctx.needs_input_grad[2])
     needs_db = bool(ctx.needs_input_grad[3]) and bias is not None
     needs_dc = bool(ctx.needs_input_grad[4]) and quad_q is not None and c_det is not None
-    if grad_logp is None and grad_entropy is None:
+    if grad_logp is None and grad_entropy is None and _grad_lse2 is None:
         return (None,) * 9
     if grad_logp is None:
         grad_logp = torch.zeros_like(lse2)
     has_gent = grad_entropy is not None
+    has_glse2 = _grad_lse2 is not None
     dh, dq, dw, db, dc = _triton_fused_linear_logprob_bwd_op(
         grad_logp,
         grad_entropy,
+        _grad_lse2,
         h,
         quad_q,
         weight,
@@ -12329,8 +12489,10 @@ def fused_linear_logprob(
 
     On CUDA with Triton the fused Triton kernels are used (`backend='auto'` or
     `'triton'`); otherwise (CPU, no Triton, or `backend='chunked'`) the exact
-    chunked reference fallback is used. Outputs match `targets.shape` and have
-    dtype fp32 (fp64 when inputs are fp64, for gradcheck).
+    chunked reference fallback is used. The Triton path supports fp32/bf16/fp16
+    only and is gated off for fp64 inputs; the chunked fallback handles fp64
+    (for gradcheck). Outputs match `targets.shape` and are fp32 on the fused
+    path (fp64 on the chunked path when inputs are fp64).
     """
     if temperature <= 0.0:
         raise ValueError(f"temperature must be > 0, got {temperature}")
@@ -12346,7 +12508,10 @@ def fused_linear_logprob(
             f"quad_hidden shape {tuple(quad_hidden.shape)} != hidden_emb shape {tuple(hidden_emb.shape)}"
         )
     if quad_hidden is not None and c_det is None:
-        c_det = torch.zeros((), dtype=torch.float32, device=hidden_emb.device) + 0.05
+        raise ValueError(
+            "quad_hidden was provided without c_det; refusing the old implicit 0.05 "
+            "fallback because it silently changes the quad-head function"
+        )
     if quad_hidden is None and c_det is not None:
         raise ValueError("c_det was provided without quad_hidden")
     if c_det is not None and not isinstance(c_det, torch.Tensor):
@@ -12356,16 +12521,22 @@ def fused_linear_logprob(
     h = hidden_emb.reshape(-1, hidden_emb.shape[-1])
     q = quad_hidden.reshape(-1, quad_hidden.shape[-1]) if quad_hidden is not None else None
     t = targets.reshape(-1)
+    has_fp64 = any(
+        tensor is not None and tensor.dtype == torch.float64
+        for tensor in (hidden_emb, weight, bias, quad_hidden, c_det)
+    )
     use_triton = (
         mode != "chunked"
         and h.is_cuda
         and has_triton_ce()
+        and not has_fp64
         and h.shape[1] <= 256
         and (bias is None or (bias.ndim == 1 and bias.shape[0] == weight.shape[0]))
     )
     if mode == "triton" and not use_triton:
         raise RuntimeError(
-            "fused_linear_logprob backend='triton' requires CUDA + Triton, D <= 256, and a valid 1D bias"
+            "fused_linear_logprob backend='triton' requires CUDA + Triton, "
+            "fp32/bf16/fp16 dtypes (fp64 is chunked-only), D <= 256, and a valid 1D bias"
         )
     if use_triton:
         logp, ent, _ = _triton_fused_linear_logprob_fwd_op(

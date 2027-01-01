@@ -3042,13 +3042,59 @@ def sft_record_to_xy(
     Uses `train_sft.encode_sft_record` (ChatML assistant-masked encoder with raw
     MC/text replay support). `x` is right-padded with `pad_id`; `target[t]` is the
     next token only where the SFT mask supervises it, else `ignore_index (-100)`
-    (which also pads the tail). Returns None for records with no supervised target.
+    (which also pads the tail). Over-long conversations are truncated with the same
+    turn-boundary `_truncate_sft_conversation` rule as train_sft (never a blind
+    head slice). Returns None for records with no supervised target.
     """
-    from train_sft import encode_sft_record
+    from train_sft import (
+        _resolve_special_id,
+        _truncate_sft_conversation,
+        encode_sft_record,
+        normalize_messages,
+    )
+    from config import QWEN_IM_END_TOKEN_ID, QWEN_IM_START_TOKEN_ID
 
     ids, mask = encode_sft_record(record, tokenizer, assistant_only=assistant_only)
     if not ids or len(ids) < 2:
         return None
+    chunk_len = int(seq_len) + 1
+    if len(ids) > chunk_len:
+        first_role = None
+        if isinstance(record, dict):
+            is_raw = (
+                ("raw_prompt" in record and "raw_completion" in record)
+                or "raw_text" in record
+                or (
+                    "text" in record
+                    and "messages" not in record
+                    and "conversations" not in record
+                )
+            )
+            if not is_raw:
+                msgs = normalize_messages(record)
+                if msgs:
+                    first_role = str(msgs[0].get("role", "")).strip().lower()
+        im_start_id = _resolve_special_id(
+            tokenizer, "<|im_start|>", QWEN_IM_START_TOKEN_ID
+        )
+        im_end_id = _resolve_special_id(
+            tokenizer, "<|im_end|>", QWEN_IM_END_TOKEN_ID
+        )
+        try:
+            newline_ids = list(tokenizer.encode("\n", add_special_tokens=False))
+        except Exception:
+            newline_ids = []
+        ids, mask = _truncate_sft_conversation(
+            list(ids),
+            list(mask),
+            chunk_len,
+            im_start_id,
+            im_end_id=im_end_id,
+            newline_ids=newline_ids,
+            first_turn_role=first_role,
+        )
+        if not ids or not any(mask[1:]):
+            return None
     n_tok = min(len(ids), int(seq_len) + 1)
     ids = [int(t) for t in ids[:n_tok]]
     mask = [bool(m) for m in mask[:n_tok]]
@@ -3343,6 +3389,7 @@ def extract_shards(
             uploader.submit(path, manifest.manifest_path)
 
     total_tokens = 0
+    total_supervised_tokens = 0
     total_raw_bytes = 0
     total_comp_bytes = 0
     skipped_shards = 0
@@ -3410,7 +3457,8 @@ def extract_shards(
     ):
         writer_ref[0] = writer
         for shard_idx, in_path, out_path, seqs, skipped_hdr, resume_note in prefetcher:
-            if max_tokens > 0 and total_tokens >= max_tokens:
+            budget_used = total_supervised_tokens if is_sft else total_tokens
+            if max_tokens > 0 and budget_used >= max_tokens:
                 break
 
             if resume_note:
@@ -3444,15 +3492,30 @@ def extract_shards(
 
             full_num_seqs = n_seqs_raw
             is_truncated = False
+            sup_rows: Optional[np.ndarray] = None
+            if is_sft:
+                # Stage 2.5 parity: budget on REAL supervised tokens (target !=
+                # ignore_index), the same basis train_kd uses, not padded positions.
+                sup_rows = (y_all != -100).sum(axis=1).astype(np.int64)
             if max_tokens > 0:
-                rem_seqs = max(1, (max_tokens - total_tokens + seq_len - 1) // seq_len)
-                if n_seqs_raw > rem_seqs:
-                    if is_sft:
-                        x_all = x_all[:rem_seqs]
-                        y_all = y_all[:rem_seqs]
-                    else:
+                if is_sft and sup_rows is not None:
+                    remaining = int(max_tokens) - int(total_supervised_tokens)
+                    if remaining <= 0:
+                        break
+                    cum_sup = np.cumsum(sup_rows)
+                    fit = int(np.searchsorted(cum_sup, remaining, side="right"))
+                    if fit < 1:
+                        fit = 1
+                    if n_seqs_raw > fit:
+                        x_all = x_all[:fit]
+                        y_all = y_all[:fit]
+                        sup_rows = sup_rows[:fit]
+                        is_truncated = True
+                else:
+                    rem_seqs = max(1, (max_tokens - total_tokens + seq_len - 1) // seq_len)
+                    if n_seqs_raw > rem_seqs:
                         seqs = seqs[:rem_seqs]
-                    is_truncated = True
+                        is_truncated = True
 
             n_seqs = int(x_all.shape[0]) if is_sft else int(seqs.shape[0])
             lsteps = logit_positions_per_seq(seq_len, stride)
@@ -3552,6 +3615,10 @@ def extract_shards(
             dt_shard = max(1e-6, time.perf_counter() - t_shard)
             shard_toks = n_seqs * seq_len
             total_tokens += shard_toks
+            shard_sup_toks = (
+                int(sup_rows[:n_seqs].sum()) if (is_sft and sup_rows is not None) else 0
+            )
+            total_supervised_tokens += shard_sup_toks
             written_shards += 1
             with shard_trunc_lock:
                 shard_trunc_meta[out_path] = (
@@ -3603,6 +3670,8 @@ def extract_shards(
         "written_shards": written_shards,
         "skipped_shards": skipped_shards,
         "total_tokens": total_tokens,
+        "total_supervised_tokens": total_supervised_tokens,
+        "total_real_tokens": total_supervised_tokens if is_sft else total_tokens,
         "elapsed_s": elapsed,
         "tok_s": total_tokens / elapsed if total_tokens > 0 else 0.0,
         "raw_bytes": total_raw_bytes,
