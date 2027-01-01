@@ -237,6 +237,21 @@ class _Sharding:
         )
 
 
+def _resolve_ce_n_exits(
+    deep_supervision: str, R: int, r_min_sup: int = 0
+) -> int:
+    """Number of supervised exits E used for static CE t_chunk sizing.
+
+    full -> max(1, R - r_min_sup); final_only -> 1; stochastic -> 1 (each
+    lax.cond branch runs a single-exit CE call, final-only on 3/4 microbatches).
+    """
+    if str(deep_supervision) == "final_only":
+        return 1
+    if str(deep_supervision) == "stochastic":
+        return 1
+    return max(1, int(R) - max(0, int(r_min_sup)))
+
+
 # ---------------------------------------------------------------------------
 # JIT-compiled train / eval steps
 # ---------------------------------------------------------------------------
@@ -388,7 +403,20 @@ def _make_train_step(
             lambda _: jnp.float32(0.0),
             operand=None,
         )
-        finite = jnp.isfinite(loss) & jnp.isfinite(final_loss) & jnp.isfinite(grad_norm)
+        # P0 correctness: when want_grad_norm is False (most steps) grad_norm is
+        # lax.cond-skipped to 0.0, so a finite loss with NaN/Inf gradients used to
+        # pass `finite` and commit corrupted params. Track an explicit grads_finite
+        # boolean over every gradient leaf and roll back whenever loss OR grads are
+        # non-finite.
+        grads_finite = jnp.asarray(True, dtype=jnp.bool_)
+        for _g in jax.tree_util.tree_leaves(grads):
+            grads_finite = grads_finite & jnp.all(jnp.isfinite(_g))
+        finite = (
+            jnp.isfinite(loss)
+            & jnp.isfinite(final_loss)
+            & jnp.isfinite(grad_norm)
+            & grads_finite
+        )
         updates, new_opt_state = tx.update(grads, opt_state, params)
 
         # NaN/Inf guard: a non-finite step never corrupts params or optimizer state.
@@ -413,6 +441,7 @@ def _make_train_step(
             "loss": loss,
             "final_loss": final_loss,
             "grad_norm": grad_norm,
+            "grads_finite": grads_finite,
             "finite": finite,
         }
         return new_params, new_opt_state, metrics
@@ -1414,13 +1443,13 @@ def build_parser() -> argparse.ArgumentParser:
         "--attn-block-q",
         type=int,
         default=0,
-        help="Query tile size for tiled_xla attention (0 = auto: min(256, T)).",
+        help="Query tile size for tiled_xla attention (0 = auto: min(128, T)).",
     )
     p.add_argument(
         "--attn-block-kv",
         type=int,
         default=0,
-        help="KV tile size for tiled_xla attention (0 = auto: min(512, T)).",
+        help="KV tile size for tiled_xla attention (0 = auto: min(128, T)).",
     )
     # logging / eval / checkpointing
     p.add_argument("--log-every", type=int, default=10)
@@ -1972,15 +2001,9 @@ def main(argv: Optional[list[str]] = None) -> int:
         remat_core=args.remat_core, remat_policy=args.remat_policy
     )
     batch_local = max(1, int(args.batch_size) // max(1, int(n_dev)))
-    if args.deep_supervision == "final_only":
-        ce_n_exits = 1
-    elif args.deep_supervision == "stochastic":
-        ce_n_exits = 2
-    else:
-        ce_n_exits = max(
-            1,
-            int(num_loops if num_loops is not None else cfg.default_num_loops),
-        )
+    r_min_sup = max(0, int(getattr(cfg, "r_min_sup", 0)))
+    R = int(num_loops if num_loops is not None else cfg.default_num_loops)
+    ce_n_exits = _resolve_ce_n_exits(args.deep_supervision, R, r_min_sup)
     raw_t_chunk = (
         int(args.ce_t_chunk)
         if int(getattr(args, "ce_t_chunk", 0) or 0) > 0

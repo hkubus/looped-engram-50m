@@ -79,19 +79,43 @@ def is_engram_key(key: str) -> bool:
     return "engram" in key.lower()
 
 
-def is_engram_ple_gate_key(key: str) -> bool:
-    """True for EngramPLESite GATE params (gate_proj.weight/bias) only.
+_ENGRAM_PLE_SITE_PREFIXES = (
+    "engram_post_prelude.",
+    "engram_core_gate.",
+    "engram_pre_coda.",
+)
 
-    Among Engram modules, only EngramPLESite owns a `gate_proj` (the vector gate
-    that scales the injected engram residual); EngramTable/EngramTableV4 own the
-    embedding tables and EngramGate owns k/v projections. The attention
-    `gate_proj`/`qkv_gate_proj` keys never contain "engram", so they are excluded
-    by the is_engram_key guard. This lets --engram-ple-alpha interpolate the PLE
-    gate independently of the engram tables.
+
+def is_engram_table_key(key: str) -> bool:
+    """True only for EngramTable tensors (v4 engram_uni/engram_hash or v1/v2 table).
+
+    The retention probe is table-only: EngramPLESite gate/out/norm tensors are PLE
+    adapters (trained even when the sparse table is frozen) and must not be counted as
+    Engram facts.
     """
-    return is_engram_key(key) and (
-        key.endswith(".gate_proj.weight") or key.endswith(".gate_proj.bias")
-    )
+    k = str(key)
+    return k.startswith("engram_table.") or ".engram_table." in k
+
+
+def is_engram_ple_key(key: str) -> bool:
+    """True for an EngramPLESite module tensor (gate_proj / out_proj / h_norm)."""
+    if is_engram_table_key(key):
+        return False
+    k = str(key)
+    if k.startswith(_ENGRAM_PLE_SITE_PREFIXES):
+        return True
+    lk = k.lower()
+    return "engram_ple" in lk or "engram_plesite" in lk
+
+
+def is_engram_ple_gate_key(key: str) -> bool:
+    """Backwards-compatible alias for EngramPLESite PLE-site tensors.
+
+    The PLE group in optim.py is module identity over EngramPLESite, covering
+    `gate_proj`, `out_proj` and `h_norm` (not just gate_proj). --engram-ple-alpha
+    now follows that group so the whole PLE adapter is decoupled from the table.
+    """
+    return is_engram_ple_key(key)
 
 
 _MERGE_METHODS = ("linear", "slerp", "ties", "dare")
@@ -102,12 +126,18 @@ _NON_BACKBONE_MATRIX_SUBSTRINGS = (
     "norm",
     "step_cond",
     "v_res_lambdas",
+    "v_res_",
     "delta_gate",
     "delta_loop_scale",
     "delta_erasure",
     "loop_step_emb",
+    "loop_attn_scales",
+    "loop_ffn_scales",
+    "loop_gate_bias",
+    "loop_gate_temp",
     "quad_c_det",
     "attn_gate",
+    "prelude_gate",
     "canon_",
 )
 
@@ -127,6 +157,140 @@ def is_backbone_matrix_key(key: str, tensor: Any) -> bool:
         if sub in lk:
             return False
     return True
+
+
+_GROUP_ALIASES = {
+    "head": "head",
+    "head_tied": "head",
+    "backbone": "backbone",
+    "loop_ctrl": "loop_ctrl",
+    "engram_ple": "engram_ple",
+    "ple": "engram_ple",
+    "engram_table": "engram_table",
+}
+_COMPONENT_GROUPS = ("head", "backbone", "loop_ctrl", "engram_ple", "engram_table")
+
+
+def _is_loop_ctrl_key(key: str) -> bool:
+    """Mirror optim._is_loop_ctrl_param's name rules for merge component grouping."""
+    n = str(key)
+    return (
+        n.startswith("step_cond.")
+        or n.startswith("delta_gate_")
+        or ".delta_gate_" in n
+        or n.startswith("delta_loop_scale")
+        or ".delta_loop_scale" in n
+        or "delta_erasure" in n
+        or "v_res_lambdas" in n
+        or n.startswith("loop_step_emb.")
+        or n.startswith("loop_attn_scales")
+        or n.startswith("loop_ffn_scales")
+        or "loop_gate_bias" in n
+        or "loop_gate_temp" in n
+        or "loopcd" in n
+        or "prelude_gate." in n
+    )
+
+
+def classify_component_group(key: str, tensor: Any = None) -> str:
+    """Map a state-dict key to one of the clean named merge component groups.
+
+    Groups: ``engram_table`` (sparse table), ``engram_ple`` (PLE site adapter),
+    ``head`` (tied/output head, embeddings projection, vocab bias, quad_c_det,
+    final norm), ``loop_ctrl`` (loop conditioning/DeltaLoop controls), ``backbone``
+    (plain 2D backbone matrices), or ``other`` for unclassified tensors.
+    """
+    if is_engram_table_key(key):
+        return "engram_table"
+    if is_engram_ple_key(key):
+        return "engram_ple"
+    lk = str(key).lower()
+    if (
+        "tok_emb" in lk
+        or "emb_proj" in lk
+        or "vocab_bias" in lk
+        or "quad_c_det" in lk
+        or "final_norm" in lk
+        or lk.endswith("ln_f.weight")
+        or lk.endswith("ln_f.bias")
+    ):
+        return "head"
+    if _is_loop_ctrl_key(key):
+        return "loop_ctrl"
+    if getattr(tensor, "dim", lambda: 2)() != 2:
+        return "other"
+    if any(
+        sub in lk
+        for sub in (
+            "norm",
+            "embedding",
+            ".bias",
+            "attn_gate",
+            "canon_",
+        )
+    ):
+        return "other"
+    return "backbone"
+
+
+class _NamedGroupPattern:
+    """Regex-like matcher for a named component group (``.search(key)`` API)."""
+
+    def __init__(self, group: str) -> None:
+        self.group = group
+        self.pattern = group
+
+    def search(self, key: str) -> bool:
+        return classify_component_group(key, None) == self.group
+
+    def __repr__(self) -> str:
+        return f"_NamedGroupPattern({self.group!r})"
+
+
+def _split_component_map_entries(text: str) -> list[str]:
+    """Split comma/newline-separated entries without cutting regex quantifiers."""
+    parts: list[str] = []
+    cur: list[str] = []
+    depth = 0
+    quote: Optional[str] = None
+    escape = False
+    for ch in str(text):
+        if escape:
+            cur.append(ch)
+            escape = False
+            continue
+        if ch == "\\":
+            cur.append(ch)
+            escape = True
+            continue
+        if quote is not None:
+            cur.append(ch)
+            if ch == quote:
+                quote = None
+            continue
+        if ch in ("'", '"'):
+            cur.append(ch)
+            quote = ch
+            continue
+        if ch in "{[(":
+            depth += 1
+            cur.append(ch)
+            continue
+        if ch in "}])":
+            depth = max(0, depth - 1)
+            cur.append(ch)
+            continue
+        if ch in (",", "\n") and depth == 0:
+            part = "".join(cur).strip()
+            if part:
+                parts.append(part)
+            cur = []
+            continue
+        cur.append(ch)
+    part = "".join(cur).strip()
+    if part:
+        parts.append(part)
+    return parts
 
 
 def parse_component_alpha_map(spec: Any) -> list[tuple[str, re.Pattern[str], float]]:
@@ -156,10 +320,7 @@ def parse_component_alpha_map(spec: Any) -> list[tuple[str, re.Pattern[str], flo
                 )
             items = list(parsed.items())
         else:
-            for raw_part in re.split(r"[,\n]", text):
-                part = raw_part.strip()
-                if not part:
-                    continue
+            for part in _split_component_map_entries(text):
                 if "=" not in part:
                     raise ValueError(
                         f"component_alpha_map entry {part!r} must be 'regex=alpha' or a JSON object"
@@ -173,12 +334,18 @@ def parse_component_alpha_map(spec: Any) -> list[tuple[str, re.Pattern[str], flo
         pat_str = str(pat_raw).strip()
         if not pat_str:
             raise ValueError("component_alpha_map contains an empty regex pattern")
-        try:
-            compiled = re.compile(pat_str)
-        except re.error as exc:
-            raise ValueError(
-                f"component_alpha_map invalid regex {pat_str!r}: {exc}"
-            ) from exc
+        group_name = pat_str.lower()
+        if group_name.startswith("@"):
+            group_name = group_name[1:]
+        if group_name in _GROUP_ALIASES:
+            compiled: Any = _NamedGroupPattern(_GROUP_ALIASES[group_name])
+        else:
+            try:
+                compiled = re.compile(pat_str)
+            except re.error as exc:
+                raise ValueError(
+                    f"component_alpha_map invalid regex {pat_str!r}: {exc}"
+                ) from exc
         if isinstance(val_raw, bool) or not isinstance(val_raw, (int, float, str)):
             raise ValueError(
                 f"component_alpha_map alpha for {pat_str!r} must be a number, got {val_raw!r}"
@@ -194,6 +361,59 @@ def parse_component_alpha_map(spec: Any) -> list[tuple[str, re.Pattern[str], flo
                 f"component_alpha_map alpha for {pat_str!r} must be finite and in [0, 1], got {a}"
             )
         out.append((pat_str, compiled, a))
+    return out
+
+
+def parse_component_group_alphas(spec: Any) -> list[tuple[str, float]]:
+    """Parse named component-group alphas from JSON, mapping, or ``group=alpha``.
+
+    Accepted groups (aliases): head/head_tied, backbone, loop_ctrl,
+    engram_ple/ple, engram_table.
+    """
+    if spec is None:
+        return []
+    items: list[tuple[Any, Any]] = []
+    if isinstance(spec, dict):
+        items = list(spec.items())
+    else:
+        text = str(spec).strip()
+        if not text:
+            return []
+        if text.startswith("{"):
+            parsed = json.loads(text)
+            if not isinstance(parsed, dict):
+                raise ValueError("component_group_alphas JSON must be an object")
+            items = list(parsed.items())
+        else:
+            for part in _split_component_map_entries(text):
+                if "=" not in part:
+                    raise ValueError(
+                        f"component_group_alphas entry {part!r} must be 'group=alpha'"
+                    )
+                pat, val = part.rsplit("=", 1)
+                items.append((pat.strip(), val.strip()))
+    out: list[tuple[str, float]] = []
+    for raw_name, raw_val in items:
+        name = str(raw_name).strip().lower()
+        if name.startswith("@"):
+            name = name[1:]
+        if name not in _GROUP_ALIASES:
+            raise ValueError(
+                f"Unknown component group {raw_name!r}; expected one of {sorted(_GROUP_ALIASES)}"
+            )
+        if isinstance(raw_val, bool):
+            raise ValueError(f"component group alpha for {raw_name!r} must be a number")
+        try:
+            a = float(raw_val)
+        except (TypeError, ValueError) as exc:
+            raise ValueError(
+                f"component group alpha for {raw_name!r} must be a number, got {raw_val!r}"
+            ) from exc
+        if not math.isfinite(a) or not (0.0 <= a <= 1.0):
+            raise ValueError(
+                f"component group alpha for {raw_name!r} must be finite and in [0, 1], got {a}"
+            )
+        out.append((_GROUP_ALIASES[name], a))
     return out
 
 
@@ -396,8 +616,11 @@ def engram_exclusive_retention(
     source_weights_by_key: dict[str, list[float]] = {}
     total_contested = 0
     total_retained = 0
+    exempt_one_hot_keys = 0
+    exempt_one_hot_rows = 0
     for key, ref in source_sds[0].items():
-        if not is_engram_key(key) or not isinstance(ref, torch.Tensor):
+        # Table-only retention: PLE gate/out/norm tensors are adapters, not facts.
+        if not is_engram_table_key(key) or not isinstance(ref, torch.Tensor):
             continue
         if not ref.is_floating_point():
             continue  # int64 buffers (canon_table) carry no averaged knowledge
@@ -425,6 +648,37 @@ def engram_exclusive_retention(
             continue
         eff_w = _key_weights(key)
         source_weights_by_key[key] = [round(w, 6) for w in eff_w]
+        nonzero_srcs = [i for i, w in enumerate(eff_w) if w > 0.0]
+        one_hot_nonbase = (
+            len(nonzero_srcs) == 1
+            and abs(eff_w[nonzero_srcs[0]] - 1.0) <= 1e-9
+            and nonzero_srcs[0] != 0
+        )
+        if one_hot_nonbase:
+            sel_idx = nonzero_srcs[0]
+            if not bool(torch.isfinite(merged_t).all().item()):
+                raise RetentionGateError(
+                    f"non-finite (NaN/Inf) values in merged tensor {key!r}; "
+                    f"refusing to evaluate retention on corrupted weights"
+                )
+            if not bool(torch.isfinite(tensors[sel_idx]).all().item()):
+                raise RetentionGateError(
+                    f"non-finite (NaN/Inf) values in source checkpoint {sel_idx} tensor {key!r}; "
+                    f"refusing to evaluate retention on corrupted weights"
+                )
+            r_exempt = int(ref.shape[0]) if ref.dim() > 0 else 1
+            exempt_one_hot_keys += 1
+            exempt_one_hot_rows += r_exempt
+            per_key[key] = {
+                "rows": r_exempt,
+                "contested_rows": 0,
+                "retained_rows": 0,
+                "retention": 1.0,
+                "fast_path": "exempt_one_hot",
+                "exempt_reason": f"one_hot_source_{sel_idx}",
+                "source_weights": source_weights_by_key[key],
+            }
+            continue
 
         # Normalize every tensor to [R, D] rows (1-D tensors become a single row).
         if ref.dim() == 1:
@@ -540,10 +794,12 @@ def engram_exclusive_retention(
 
     retention = round(total_retained / total_contested, 6) if total_contested else 1.0
     return {
-        "scope": "engram",
+        "scope": "engram_table",
         "retention": retention,
         "contested_rows": total_contested,
         "retained_rows": total_retained,
+        "exempt_one_hot_keys": exempt_one_hot_keys,
+        "exempt_one_hot_rows": exempt_one_hot_rows,
         "exclusive_cosine_max": exclusive_cosine_max,
         "retain_cosine": retain_cosine,
         "retain_drift": retain_drift,
@@ -761,6 +1017,112 @@ _DEFAULT_STRUCTURAL_VALUES: dict[str, Any] = {
     "engram_freq_mask_tau": 8,
 }
 
+_FORWARD_FUNCTION_CONFIG_KEYS: tuple[str, ...] = (
+    "conformal_decay_floor",
+    "engram_pre_coda_loop_decay",
+)
+
+
+def parse_config_merge_policy(spec: Any) -> dict[str, str]:
+    """Normalize a config/structural-key merge policy into ``{key: action}``.
+
+    Actions: ``strict`` (default; mismatch raises), ``ft``/``last`` (adopt the
+    fine-tuned source's value), ``base`` (adopt the base value), ``normalize``
+    (reset to the structural default). Accepted presets:
+      - ``strict`` / ``""`` / None: no overrides
+      - ``v31`` / ``forward_from_ft`` / ``ft_forward``: allow the two
+        forward-function keys to adopt the ft value and normalize training-only
+        ``use_eot_doc_mask`` to False.
+    """
+    if spec is None:
+        return {}
+    if isinstance(spec, dict):
+        raw_items = list(spec.items())
+    else:
+        text = str(spec).strip()
+        if not text:
+            return {}
+        tl = text.lower()
+        if tl in ("strict", "none"):
+            return {}
+        if tl in ("v31", "forward_from_ft", "ft_forward", "forward"):
+            out = {k: "ft" for k in _FORWARD_FUNCTION_CONFIG_KEYS}
+            out["use_eot_doc_mask"] = "normalize"
+            return out
+        if tl in ("allow_forward", "allow_forward_keys", "permissive"):
+            return {k: "ft" for k in _FORWARD_FUNCTION_CONFIG_KEYS}
+        if text.startswith("{"):
+            try:
+                parsed = json.loads(text)
+            except json.JSONDecodeError as exc:
+                raise ValueError(f"config merge policy is not valid JSON: {exc}") from exc
+            if not isinstance(parsed, dict):
+                raise ValueError("config merge policy JSON must be an object")
+            raw_items = list(parsed.items())
+        else:
+            raw_items = []
+            for part in _split_component_map_entries(text):
+                if "=" not in part:
+                    raise ValueError(
+                        f"config merge policy entry {part!r} must be 'key=action'"
+                    )
+                k, v = part.rsplit("=", 1)
+                raw_items.append((k.strip(), v.strip()))
+    out: dict[str, str] = {}
+    for key_raw, act_raw in raw_items:
+        key = str(key_raw).strip()
+        if key not in _STRUCTURAL_CONFIG_KEYS:
+            raise ValueError(
+                f"Unknown config merge policy key {key!r}; expected one of "
+                f"{_STRUCTURAL_CONFIG_KEYS}"
+            )
+        act = str(act_raw).strip().lower()
+        if act in ("last", "fine_tuned"):
+            act = "ft"
+        if act not in ("strict", "ft", "base", "normalize"):
+            raise ValueError(
+                f"Invalid config merge policy action {act_raw!r} for {key!r}; "
+                "expected strict|ft|base|normalize"
+            )
+        out[key] = act
+    return out
+
+
+def _policy_action(policy: dict[str, str], key: str) -> str:
+    return policy.get(key, "strict")
+
+
+def _apply_config_merge_policy(
+    out_cfg: dict[str, Any],
+    payloads: Sequence[dict[str, Any]],
+    policy: dict[str, str],
+) -> None:
+    """Apply config merge policy overrides to ``out_cfg`` in place."""
+    if not policy:
+        return
+    cfgs = [pl.get("config") for pl in payloads if isinstance(pl.get("config"), dict)]
+    for key, act in policy.items():
+        if act in ("ft", "last"):
+            if cfgs:
+                for cfg in reversed(cfgs):
+                    if key in cfg:
+                        out_cfg[key] = cfg[key]
+                        break
+                else:
+                    out_cfg[key] = _DEFAULT_STRUCTURAL_VALUES.get(key)
+        elif act == "base":
+            for cfg in cfgs:
+                if key in cfg:
+                    out_cfg[key] = cfg[key]
+                    break
+            else:
+                out_cfg[key] = _DEFAULT_STRUCTURAL_VALUES.get(key)
+        elif act == "normalize":
+            if key == "use_eot_doc_mask":
+                out_cfg[key] = False
+            else:
+                out_cfg[key] = _DEFAULT_STRUCTURAL_VALUES.get(key)
+
 
 def _norm_cfg_val(val: Any) -> Any:
     if isinstance(val, list):
@@ -771,10 +1133,16 @@ def _norm_cfg_val(val: Any) -> Any:
 def validate_configs_compatible(
     payloads: Sequence[dict[str, Any]],
     paths: Sequence[Path],
+    policy: Any = None,
 ) -> None:
-    """Validate that all merged checkpoints share identical structural model config."""
+    """Validate that all merged checkpoints share identical structural model config.
+
+    ``policy`` (see :func:`parse_config_merge_policy`) may explicitly allow selected
+    keys to diverge: ``key=ft|base|normalize``. Without a policy every mismatch raises.
+    """
     if len(payloads) <= 1:
         return
+    parsed_policy = parse_config_merge_policy(policy)
     base_cfg = payloads[0].get("config")
     for idx, (p, pl) in enumerate(zip(paths[1:], payloads[1:]), start=1):
         other_cfg = pl.get("config")
@@ -794,6 +1162,8 @@ def validate_configs_compatible(
             v0 = _norm_cfg_val(base_cfg[key]) if in_base else _DEFAULT_STRUCTURAL_VALUES.get(key)
             vi = _norm_cfg_val(other_cfg[key]) if in_other else _DEFAULT_STRUCTURAL_VALUES.get(key)
             if v0 != vi:
+                if _policy_action(parsed_policy, key) != "strict":
+                    continue
                 mismatches.append(f"{key}: {v0!r} != {vi!r}")
         if mismatches:
             raise ValueError(
@@ -879,6 +1249,7 @@ def _stream_soup_state_dicts(
     dare_p: float,
     ties_density: float,
     dare_seed: int,
+    config_merge_policy: Any = None,
 ) -> dict[str, Any]:
     """Memory-bounded N-checkpoint soup (K>=4): load one checkpoint at a time.
 
@@ -921,7 +1292,7 @@ def _stream_soup_state_dicts(
     probe_keys = [
         k
         for k in float_keys
-        if is_engram_key(k) and base_sd[k].dim() > 0
+        if is_engram_table_key(k) and base_sd[k].dim() > 0
     ]
     engram_identical = True
     backbone_keys = {k for k in float_keys if is_backbone_matrix_key(k, base_sd[k])}
@@ -1004,7 +1375,7 @@ def _stream_soup_state_dicts(
                     acc[k].add_(sd[k].to(dtype=torch.float32), alpha=w)
             if idx > 0:
                 del sd
-        validate_configs_compatible(metas, paths)
+        validate_configs_compatible(metas, paths, policy=config_merge_policy)
         elected = {k: torch.sign(v) for k, v in sign_sums.items()}
         del sign_sums
         # Pass 2: reload each checkpoint and accumulate weighted trimmed task
@@ -1049,7 +1420,7 @@ def _stream_soup_state_dicts(
                     acc[k].add_(masked, alpha=w)
             if idx > 0:
                 del sd
-        validate_configs_compatible(metas, paths)
+        validate_configs_compatible(metas, paths, policy=config_merge_policy)
 
     merged_sd: dict[str, Any] = {}
     for k, ref in base_sd.items():
@@ -1105,31 +1476,39 @@ def merge_checkpoints(
     keep_engram_from: Optional[str | int] = None,
     retention_chunk_rows: int = 4096,
     component_alpha_map: Optional[Any] = None,
+    component_group_alphas: Optional[Any] = None,
     adaptive_component_alpha: bool = False,
     merge_method: str = "linear",
     dare_p: float = 0.1,
     ties_density: float = 0.2,
     dare_seed: int = 0,
+    config_merge_policy: Optional[Any] = None,
+    structural_config_policy: Optional[Any] = None,
 ) -> dict[str, Any]:
     """Load N checkpoints, merge their `model_state_dict`, and atomically save to `out_path`.
 
     Engram safety controls:
       - `engram_alpha`: WiSE-FT only; Engram keys interpolate with this alpha
         instead of `alpha` (e.g. 1.0 keeps the fine-tuned Engram tables verbatim).
-      - `engram_ple_alpha`: WiSE-FT only; EngramPLESite GATE params
-        (gate_proj.weight/bias) interpolate with this alpha instead of
-        `engram_alpha`, decoupling the PLE gate from the engram tables. When
-        unset, PLE gate keys follow `engram_alpha` (backwards-compatible).
-        Combinable with `engram_alpha`; mutually exclusive with
-        `keep_engram_from`.
+      - `engram_ple_alpha`: WiSE-FT only; EngramPLESite PLE-site tensors
+        (gate_proj/out_proj/h_norm) interpolate with this alpha instead of
+        `engram_alpha`, decoupling the PLE adapter from the engram tables. When
+        unset, PLE keys follow `engram_alpha` (backwards-compatible). Combinable
+        with `engram_alpha` and with `keep_engram_from` (tables keep, PLE uses
+        ple alpha).
       - `keep_engram_from`: 'base' | 'ft' | index; Engram keys (float params AND
         non-float buffers) are copied verbatim from that source, exempting them
-        from averaging entirely. Mutually exclusive with `engram_alpha` and
-        `engram_ple_alpha`.
+        from averaging entirely. Mutually exclusive with `engram_alpha`.
       - `min_engram_retention`: after merging, `engram_exclusive_retention` probes
-        the fraction of source-exclusive Engram rows the merged checkpoint
-        retains; below this gate (default 0.80; 0.0 disables) a
-        `RetentionGateError` is raised and NO output file is written.
+        the fraction of source-exclusive **EngramTable** rows the merged checkpoint
+        retains (PLE gate/out/norm tensors excluded); below this gate (default 0.80;
+        0.0 disables) a `RetentionGateError` is raised and NO output file is written.
+        One-hot ft copies (`--keep-engram-from ft`, `--engram-alpha 1.0`) are exempt.
+      - `component_group_alphas`: named component-group alphas (`head`, `backbone`,
+        `loop_ctrl`, `engram_ple`, `engram_table`) from JSON/mapping/`group=alpha`.
+      - `config_merge_policy`: explicit structural config merge policy (see
+        `parse_config_merge_policy`); e.g. `v31` lets conformal_decay_floor /
+        engram_pre_coda_loop_decay adopt ft values and normalizes use_eot_doc_mask.
 
     Memory hygiene: heavy non-model payload keys (optimizer/scaler/data/rng
     state) are dropped immediately after each load, and the retention probe
@@ -1179,8 +1558,6 @@ def merge_checkpoints(
         raise ValueError(f"ties_density must be finite and in (0, 1], got {ties_density}")
     if engram_alpha is not None and keep_engram_from is not None:
         raise ValueError("engram_alpha and keep_engram_from are mutually exclusive")
-    if engram_ple_alpha is not None and keep_engram_from is not None:
-        raise ValueError("engram_ple_alpha and keep_engram_from are mutually exclusive")
     if engram_alpha is not None:
         if mode != "wise_ft":
             raise ValueError("engram_alpha requires WiSE-FT mode (exactly 2 checkpoints + alpha)")
@@ -1209,11 +1586,22 @@ def merge_checkpoints(
         ple_w = [1.0 - pa, pa]
 
     component_rules = parse_component_alpha_map(component_alpha_map) if component_alpha_map else []
-    if (component_rules or adaptive_component_alpha) and mode != "wise_ft":
+    group_rules = parse_component_group_alphas(component_group_alphas) if component_group_alphas else []
+    if (component_rules or group_rules or adaptive_component_alpha) and mode != "wise_ft":
         raise ValueError(
-            "component_alpha_map / adaptive_component_alpha require WiSE-FT mode "
+            "component_alpha_map / component_group_alphas / adaptive_component_alpha require WiSE-FT mode "
             "(exactly 2 checkpoints + alpha)"
         )
+    if config_merge_policy is not None and structural_config_policy is not None:
+        raise ValueError(
+            "Pass only one of config_merge_policy / structural_config_policy"
+        )
+    merged_config_policy = (
+        config_merge_policy
+        if config_merge_policy is not None
+        else structural_config_policy
+    )
+    parsed_config_policy = parse_config_merge_policy(merged_config_policy)
 
     adaptive_cache: dict[str, Any] = {"median": None, "alphas": {}}
 
@@ -1287,15 +1675,22 @@ def merge_checkpoints(
         return w
 
     def key_weight_fn(key: str) -> Optional[Sequence[float]]:
-        if is_engram_key(key):
-            if keep_idx is not None:
-                return engram_w
-            # PLE gate params get their own alpha when set (decoupled from tables);
-            # otherwise they follow engram_w like every other Engram key.
-            if ple_w is not None and is_engram_ple_gate_key(key):
-                return ple_w
+        if is_engram_table_key(key):
             if engram_w is not None:
                 return engram_w
+        if is_engram_key(key):
+            # PLE adapter params get their own alpha when set (decoupled from
+            # tables); otherwise they follow engram_w / keep_engram_from.
+            if is_engram_ple_key(key) and ple_w is not None:
+                return ple_w
+            if keep_idx is not None:
+                return engram_w
+            if engram_w is not None:
+                return engram_w
+        group = classify_component_group(key, None)
+        for g_name, g_alpha in group_rules:
+            if group == g_name:
+                return [1.0 - g_alpha, g_alpha]
         for _pat_str, pat, a_val in component_rules:
             if pat.search(key):
                 return [1.0 - a_val, a_val]
@@ -1321,6 +1716,7 @@ def merge_checkpoints(
             dare_p=effective_dare_p,
             ties_density=float(ties_density),
             dare_seed=int(dare_seed),
+            config_merge_policy=parsed_config_policy,
         )
         merged_sd = stream_res["merged_sd"]
         metas = stream_res["metas"]
@@ -1340,7 +1736,7 @@ def merge_checkpoints(
             state_dicts.append(sd)
             metas.append(meta)
             del sd
-        validate_configs_compatible(metas, paths)
+        validate_configs_compatible(metas, paths, policy=parsed_config_policy)
         # Non-finite weights must fail immediately, never merge silently.
         for p, sd in zip(paths, state_dicts):
             bad = _find_nonfinite_keys(sd)
@@ -1362,7 +1758,9 @@ def merge_checkpoints(
         probe_keys = [
             k
             for k, v in state_dicts[0].items()
-            if is_engram_key(k) and isinstance(v, torch.Tensor) and v.is_floating_point()
+            if is_engram_table_key(k)
+            and isinstance(v, torch.Tensor)
+            and v.is_floating_point()
         ]
 
     bad_merged = _find_nonfinite_keys(merged_sd)
@@ -1442,21 +1840,29 @@ def merge_checkpoints(
     out_payload: dict[str, Any] = {}
     for k, v in base_pl.items():
         out_payload[k] = dict(v) if k == "config" and isinstance(v, dict) else v
+    if parsed_config_policy and isinstance(out_payload.get("config"), dict):
+        _apply_config_merge_policy(out_payload["config"], metas, parsed_config_policy)
 
-    # Propagate max(max_trained_loops) across merged checkpoint configs so merging a base R=4
-    # checkpoint with an expanded R=8 checkpoint does not clamp the merged model back to R=4,
-    # while never letting an unset (0) checkpoint's default_num_loops artificially inflate max_mtl.
+    # Propagate effective max trained loops across merged checkpoints: an unset
+    # max_trained_loops means the source's default_num_loops, so an unset R=8 base
+    # merged with an explicit R=4 ft keeps R=8 instead of silently clamping to 4.
     if isinstance(out_payload.get("config"), dict):
-        explicit_mtls: list[int] = []
+        effective_mtls: list[int] = []
+        explicit_any = False
         for pl in metas:
             cfg_d = pl.get("config")
             if not isinstance(cfg_d, dict):
                 continue
             mtl = int(cfg_d.get("max_trained_loops") or 0)
             if mtl > 0:
-                explicit_mtls.append(mtl)
-        if explicit_mtls:
-            max_mtl = max(explicit_mtls)
+                explicit_any = True
+                effective_mtls.append(mtl)
+            else:
+                dnl = int(cfg_d.get("default_num_loops") or 0)
+                if dnl > 0:
+                    effective_mtls.append(dnl)
+        if explicit_any and effective_mtls:
+            max_mtl = max(effective_mtls)
             max_loops_cap = int(out_payload["config"].get("max_loops") or 0)
             if max_loops_cap > 0:
                 max_mtl = min(max_mtl, max_loops_cap)
@@ -1482,6 +1888,12 @@ def merge_checkpoints(
             if component_rules
             else None
         ),
+        "component_group_alphas": (
+            [{"group": g, "alpha": a} for g, a in group_rules]
+            if group_rules
+            else None
+        ),
+        "config_merge_policy": parsed_config_policy or None,
         "adaptive_component_alpha": bool(adaptive_component_alpha),
         "adaptive_median_drift": (
             adaptive_cache["median"] if adaptive_component_alpha else None
@@ -1833,10 +2245,10 @@ def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
         "--engram-ple-alpha",
         type=float,
         default=None,
-        help="WiSE-FT only: interpolation factor for EngramPLESite GATE params "
-        "(gate_proj.weight/bias) instead of --engram-alpha, decoupling the PLE gate "
-        "from the engram tables. When unset, PLE gate keys follow --engram-alpha. "
-        "Combinable with --engram-alpha; mutually exclusive with --keep-engram-from.",
+        help="WiSE-FT only: interpolation factor for EngramPLESite PLE-site tensors "
+        "(gate_proj/out_proj/h_norm) instead of --engram-alpha, decoupling the PLE "
+        "adapter from the engram tables. When unset, PLE keys follow --engram-alpha. "
+        "Combinable with --engram-alpha and --keep-engram-from (tables keep).",
     )
     p.add_argument(
         "--keep-engram-from",
@@ -1865,7 +2277,35 @@ def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
         type=str,
         default="",
         help="WiSE-FT only: component-wise alpha overrides matching state-dict keys. "
-        "Accepts a JSON object {'regex': alpha, ...} or comma-separated regex=alpha entries.",
+        "Accepts a JSON object {'regex'|'group': alpha, ...} or comma-separated "
+        "regex=alpha entries. Named groups: head, backbone, loop_ctrl, engram_ple, "
+        "engram_table.",
+    )
+    p.add_argument(
+        "--component-group-alphas",
+        "--group-alpha-map",
+        dest="component_group_alphas",
+        type=str,
+        default="",
+        help="WiSE-FT only: named component-group alphas (JSON/mapping or "
+        "group=alpha). Groups: head, backbone, loop_ctrl, engram_ple, engram_table.",
+    )
+    p.add_argument(
+        "--config-merge-policy",
+        "--structural-config-policy",
+        "--config-policy",
+        dest="config_merge_policy",
+        type=str,
+        default="",
+        help="Structural config merge policy: strict (default), v31/forward_from_ft "
+        "(allow conformal_decay_floor / engram_pre_coda_loop_decay to adopt ft values "
+        "and normalize use_eot_doc_mask), or JSON/key=action entries "
+        "(key=strict|ft|base|normalize).",
+    )
+    p.add_argument(
+        "--allow-forward-config-from-ft",
+        action="store_true",
+        help="Alias for --config-merge-policy v31.",
     )
     p.add_argument(
         "--adaptive-component-alpha",
@@ -2065,6 +2505,9 @@ def main(argv: Optional[list[str]] = None) -> int:
         print("error: --out is required for merge mode", file=sys.stderr)
         return 2
     try:
+        cfg_policy = args.config_merge_policy or (
+            "v31" if bool(getattr(args, "allow_forward_config_from_ft", False)) else None
+        )
         if args.base_ckpt or args.ft_ckpt:
             if not (args.base_ckpt and args.ft_ckpt):
                 raise ValueError("Both --base-ckpt and --ft-ckpt are required for WiSE-FT mode")
@@ -2079,13 +2522,17 @@ def main(argv: Optional[list[str]] = None) -> int:
                 engram_ple_alpha=args.engram_ple_alpha,
                 keep_engram_from=args.keep_engram_from,
                 component_alpha_map=(args.component_alpha_map or None),
+                component_group_alphas=(args.component_group_alphas or None),
                 adaptive_component_alpha=bool(args.adaptive_component_alpha),
                 merge_method=args.merge_method,
                 dare_p=args.dare_p,
                 ties_density=args.ties_density,
                 dare_seed=args.dare_seed,
+                config_merge_policy=cfg_policy,
             )
         elif args.ckpts:
+            if args.weights is not None and args.alpha is not None:
+                raise ValueError("Pass either --weights or --alpha for --ckpts, not both")
             res = merge_checkpoints(
                 args.ckpts,
                 args.out,
@@ -2097,11 +2544,13 @@ def main(argv: Optional[list[str]] = None) -> int:
                 engram_ple_alpha=args.engram_ple_alpha,
                 keep_engram_from=args.keep_engram_from,
                 component_alpha_map=(args.component_alpha_map or None),
+                component_group_alphas=(args.component_group_alphas or None),
                 adaptive_component_alpha=bool(args.adaptive_component_alpha),
                 merge_method=args.merge_method,
                 dare_p=args.dare_p,
                 ties_density=args.ties_density,
                 dare_seed=args.dare_seed,
+                config_merge_policy=cfg_policy,
             )
         else:
             raise ValueError("Provide either (--base-ckpt and --ft-ckpt) or --ckpts")

@@ -66,6 +66,9 @@ _VALID_CE_BACKENDS = ("auto", "concat_k", "pallas", "vblock", "concat_k_vblock")
 _VBLOCK_MIN_VOCAB = 4096
 # Keep the materialized fp32 logits tile <= 768 MiB on v5e (16 GiB HBM).
 _CE_LOGIT_BUDGET_BYTES = 768 * 1024 * 1024
+# Safe per-tile fp32 logits budget for vblock CE on v5e's 16 MiB VMEM (leaves
+# headroom for exp/prob/softmax buffers; one tile is B*E*tc*bv*4 bytes).
+_CE_VBLOCK_TILE_BUDGET_BYTES = 8 * 1024 * 1024
 
 
 def _cap_t_chunk_for_logit_budget(
@@ -83,6 +86,59 @@ def _cap_t_chunk_for_logit_budget(
     denom = max(1, int(batch_local)) * max(1, int(n_exits)) * int(vocab_size) * 4
     max_t = max(1, int(budget_bytes) // max(1, denom))
     return min(tc, max_t)
+
+
+def _select_vblock_bv(vocab_size: int) -> int:
+    """Preferred vocab block size: a 128-multiple divisor of V (zero V_pad)."""
+    V = max(1, int(vocab_size))
+    if V <= 128:
+        return V
+    max_k = min(V // 128, 8192 // 128)
+    for k in range(max_k, 0, -1):
+        cand = 128 * k
+        if V % cand == 0:
+            return int(cand)
+    if V >= 8192:
+        return 8192
+    if V >= 256:
+        return max(64, min(8192, V // 4))
+    return V
+
+
+def _largest_vblock_bv_le(V: int, limit: int) -> int:
+    """Largest 128-multiple divisor of V <= limit (falls back to limit/V)."""
+    V = max(1, int(V))
+    lim = max(1, int(limit))
+    if V <= 128:
+        return min(V, lim)
+    max_k = min(V // 128, max(1, lim // 128))
+    for k in range(max_k, 0, -1):
+        cand = 128 * k
+        if V % cand == 0:
+            return int(cand)
+    return max(1, min(V, lim))
+
+
+def _cap_t_chunk_for_vblock(
+    t_chunk: int,
+    batch_local: int,
+    n_exits: int,
+    vocab_size: int,
+    *,
+    budget_bytes: int = _CE_VBLOCK_TILE_BUDGET_BYTES,
+) -> int:
+    """Cap tc so a vblock CE tile B*E*tc*bv*4 fits the VMEM tile budget."""
+    tc = max(1, int(t_chunk))
+    bv = _select_vblock_bv(vocab_size)
+    denom = max(1, int(batch_local)) * max(1, int(n_exits)) * max(1, bv) * 4
+    max_t = max(1, int(budget_bytes) // max(1, denom))
+    if tc <= max_t:
+        return tc
+    # Prefer a power-of-two tc so T sequence padding stays small.
+    p = 1
+    while p * 2 <= max_t:
+        p *= 2
+    return int(p)
 
 
 def default_ce_t_chunk(
@@ -238,6 +294,8 @@ def _resolve_t_chunk(
     n_exits: int = 1,
     vocab_size: Optional[int] = None,
     batch_local: Optional[int] = None,
+    ce_backend: str = "auto",
+    use_vblock: Optional[bool] = None,
 ) -> int:
     if t_chunk is not None and int(t_chunk) > 0:
         tc = min(T, max(1, int(t_chunk)))
@@ -246,7 +304,15 @@ def _resolve_t_chunk(
         tc = min(T, max(1, cs // max(1, B)))
     if vocab_size is not None and int(vocab_size) > 0:
         bl = int(B) if batch_local is None else int(batch_local)
-        tc = _cap_t_chunk_for_logit_budget(tc, bl, n_exits, int(vocab_size))
+        vblock = (
+            _should_use_vblock_ce(ce_backend, int(vocab_size))
+            if use_vblock is None
+            else bool(use_vblock)
+        )
+        if vblock:
+            tc = _cap_t_chunk_for_vblock(tc, bl, n_exits, int(vocab_size))
+        else:
+            tc = _cap_t_chunk_for_logit_budget(tc, bl, n_exits, int(vocab_size))
     return min(T, max(1, int(tc)))
 
 
@@ -937,18 +1003,21 @@ def _choose_vblock_size(
     if requested is not None and int(requested) > 0:
         bv = int(requested)
     else:
-        if V >= 8192:
-            bv = 8192
-        elif V >= 256:
-            bv = max(64, min(8192, V // 4))
-        else:
-            bv = min(V, 64)
+        # Prefer a 128-multiple divisor of V (zero V_pad: e.g. 2560 for V=248320)
+        # instead of 8192, which padded V to 253,952 (+2.27%).
+        bv = _select_vblock_bv(V)
         bv = max(1, bv)
-    # Bound the per-tile fp32 logits slab to 64 MiB (safety on 16 GiB v5e).
+    # Bound the per-tile fp32 logits slab to the VMEM tile budget (8 MiB) rather
+    # than 64 MiB, which is larger than v5e's 16 MiB VMEM once exp/p buffers are
+    # counted. When not explicitly requested, keep zero V_pad by picking the
+    # largest 128-multiple divisor of V that fits the remaining budget.
     denom = max(1, int(batch_local) * max(1, int(n_exits)) * max(1, int(t_chunk)) * 4)
-    max_bv = max(1, (64 * 1024 * 1024) // denom)
+    max_bv = max(1, int(_CE_VBLOCK_TILE_BUDGET_BYTES) // denom)
     if bv > max_bv:
-        bv = max_bv
+        if requested is None:
+            bv = _largest_vblock_bv_le(V, max_bv)
+        else:
+            bv = max_bv
     if requested is None and bv > V:
         bv = V
     return max(1, int(bv))
@@ -1294,6 +1363,7 @@ def chunked_linear_cross_entropy_jax(
         n_exits=1,
         vocab_size=vocab_size,
         batch_local=batch_local,
+        ce_backend=ce_backend,
     )
     n_chunks = (T + t_c_eff - 1) // t_c_eff
     t_padded = n_chunks * t_c_eff
@@ -1400,6 +1470,7 @@ def chunked_quad_rbf_cross_entropy_jax(
         n_exits=1,
         vocab_size=vocab_size,
         batch_local=batch_local,
+        ce_backend=ce_backend,
     )
     n_chunks = (T + t_c_eff - 1) // t_c_eff
     t_padded = n_chunks * t_c_eff
@@ -1560,6 +1631,7 @@ def stacked_quad_rbf_cross_entropy_jax(
         n_exits=E,
         vocab_size=vocab_size,
         batch_local=batch_local,
+        ce_backend=ce_backend,
     )
     n_chunks = (T + t_c_eff - 1) // t_c_eff
     t_padded = n_chunks * t_c_eff
@@ -1631,6 +1703,7 @@ def stacked_linear_cross_entropy_jax(
         n_exits=E,
         vocab_size=vocab_size,
         batch_local=batch_local,
+        ce_backend=ce_backend,
     )
     n_chunks = (T + t_c_eff - 1) // t_c_eff
     t_padded = n_chunks * t_c_eff
@@ -1851,6 +1924,7 @@ def chunked_quad_rbf_topk_kd_jax(
     z_loss_weight: float = 0.0,
     compute_dtype: jnp.dtype = jnp.bfloat16,
     w_h2: Optional[jax.Array] = None,
+    batch_local: Optional[int] = None,
 ) -> tuple[jax.Array, jax.Array, jax.Array]:
     """Memory-safe cast-hoisted Concat-K chunked Top-K KD + CE loss (pure JAX).
 
@@ -1932,7 +2006,17 @@ def chunked_quad_rbf_topk_kd_jax(
         kl_denom = jnp.maximum(jnp.sum(kl_valid_all.astype(jnp.float32)), 1.0)
         z_denom = kl_denom
 
-    t_c_eff = _resolve_t_chunk(T, B, chunk_size, t_chunk)
+    t_c_eff = _resolve_t_chunk(
+        T,
+        B,
+        chunk_size,
+        t_chunk,
+        n_exits=1,
+        vocab_size=vocab_size,
+        batch_local=batch_local,
+        ce_backend="pallas",
+        use_vblock=False,
+    )
     n_chunks = (T + t_c_eff - 1) // t_c_eff
     t_padded = n_chunks * t_c_eff
     pad_t = t_padded - T
@@ -2170,6 +2254,7 @@ def compute_multi_exit_loss(
                     z_loss_weight=z_w,
                     compute_dtype=compute_dtype,
                     w_h2=w_h2_use,
+                    batch_local=batch_local,
                 )
                 losses.append(tot_i)
                 kl_losses.append(kl_i)
@@ -2331,6 +2416,7 @@ def compute_multi_exit_loss(
                     z_loss_weight=z_w,
                     compute_dtype=compute_dtype,
                     w_h2=w_h2_use,
+                    batch_local=batch_local,
                 )
                 return tot_i
             if use_quad:
