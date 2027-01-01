@@ -126,6 +126,17 @@ def test_config_and_norm_eps_are_plain_python_float():
         assert all(t is float for t in types), f"{key} got non-float types {types}"
 
 
+def test_compile_specialize_float_version_policy():
+    """2.14 needs float specialization; 2.16 must keep the runtime default (False)."""
+    assert train_sft._should_specialize_compile_float("2.14.0") is True
+    assert train_sft._should_specialize_compile_float("2.14.0+cu124") is True
+    assert train_sft._should_specialize_compile_float("2.13.1") is True
+    assert train_sft._should_specialize_compile_float("2.15.0") is False
+    assert train_sft._should_specialize_compile_float("2.16.0+cu132") is False
+    assert train_sft._should_specialize_compile_float("2.17.0") is False
+    assert train_sft._should_specialize_compile_float("unknown") is False
+
+
 def test_compile_dynamic_loop_checkpoint_forward_backward_no_dynamo_error():
     """Exact dynamic=True + grad_checkpoint_mode='loop' fwd+bwd on tiny 50m_v4."""
     model, cfg = _tiny_v4_model()
@@ -136,14 +147,15 @@ def test_compile_dynamic_loop_checkpoint_forward_backward_no_dynamo_error():
     assert model.grad_checkpoint_mode == "loop"
 
     old_specialize = torch._dynamo.config.specialize_float
+    old_specialize_expected = train_sft._should_specialize_compile_float()
     try:
-        # Prove _compile_sft_model (the real Stage 3a path) enables float
-        # specialization before compiling.
-        torch._dynamo.config.specialize_float = False
+        # _compile_sft_model (the real Stage 3a path) applies the version-aware
+        # float-specialization policy before compiling.
+        torch._dynamo.config.specialize_float = not old_specialize_expected
         compiled = train_sft._compile_sft_model(
             model, SimpleNamespace(pack=False, compile_mode="default")
         )
-        assert torch._dynamo.config.specialize_float is True
+        assert torch._dynamo.config.specialize_float is old_specialize_expected
 
         for seq_len in (8, 12):
             x = torch.randint(0, 256, (1, seq_len))

@@ -787,6 +787,71 @@ def encode_sft_record(
     )
 
 
+def _sft_record_real_len(
+    record: dict[str, Any],
+    tokenizer,
+    *,
+    seq_len: int,
+    im_start_id: int,
+    im_end_id: int,
+    newline_ids: list[int],
+    role_header_cache: dict[str, list[int]],
+    assistant_only: bool,
+    append_replay_eos: bool,
+) -> Optional[int]:
+    """Post-truncation real (non-pad) token count for one SFT record.
+
+    Mirrors `iter_padded_sft_sequences._prepare` exactly: skip empty records /
+    records without any supervised assistant target; truncate over-long
+    conversations on turn boundaries; real training-pair tokens = len(ids) - 1
+    capped at seq_len. Returns None when the record is skipped.
+    """
+    ids, mask = encode_sft_record(
+        record,
+        tokenizer,
+        im_start_id=im_start_id,
+        im_end_id=im_end_id,
+        newline_ids=newline_ids,
+        role_header_cache=role_header_cache,
+        assistant_only=assistant_only,
+        append_replay_eos=append_replay_eos,
+    )
+    if not ids:
+        return None
+    first_role = None
+    if isinstance(record, dict):
+        is_raw = (
+            ("raw_prompt" in record and "raw_completion" in record)
+            or "raw_text" in record
+            or (
+                "text" in record
+                and "messages" not in record
+                and "conversations" not in record
+            )
+        )
+        if not is_raw:
+            msgs = normalize_messages(record)
+            if msgs:
+                first_role = str(msgs[0].get("role", "")).strip().lower()
+    chunk_len = int(seq_len) + 1
+    if len(ids) > chunk_len:
+        ids, mask = _truncate_sft_conversation(
+            ids,
+            mask,
+            chunk_len,
+            im_start_id,
+            im_end_id=im_end_id,
+            newline_ids=newline_ids,
+            first_turn_role=first_role,
+        )
+    if mask and mask[0]:
+        mask = list(mask)
+        mask[0] = False
+    if not ids or not any(mask[1:]):
+        return None
+    return min(int(seq_len), max(0, len(ids) - 1))
+
+
 def iter_sft_records(
     jsonl_path: str = "",
     hf_dataset: str = "HuggingFaceTB/smoltalk",
@@ -925,6 +990,91 @@ class PackedSFTStream:
         self._reset_iter()
         if self.prefetch_batches > 0:
             self._start_prefetch()
+
+    def estimate_real_tokens_per_example(
+        self,
+        max_samples: int = 0,
+        seed: Optional[int] = None,
+    ) -> dict[str, Any]:
+        """Estimate mean real (non-pad) tokens per valid example.
+
+        Uses the exact same encode / turn-truncation / skip rules as the data
+        stream (`_sft_record_real_len`). For local JSONL datasets `max_samples=0`
+        scans the full dataset deterministically; a positive `max_samples` draws
+        a deterministic reservoir sample. HF streams are sampled up to
+        `max_samples` (default 8192) because they are unbounded.
+        """
+        rng = random.Random(self.seed if seed is None else int(seed))
+        cache: dict[str, list[int]] = {}
+        total = 0
+        valid = 0
+        scanned = 0
+
+        def _add(rec: dict[str, Any]) -> None:
+            nonlocal total, valid, scanned
+            scanned += 1
+            real = _sft_record_real_len(
+                rec,
+                self.tokenizer,
+                seq_len=self.seq_len,
+                im_start_id=self._im_start_id,
+                im_end_id=self._im_end_id,
+                newline_ids=self._newline_ids,
+                role_header_cache=cache,
+                assistant_only=self.assistant_only,
+                append_replay_eos=self.append_replay_eos,
+            )
+            if real is not None:
+                total += int(real)
+                valid += 1
+
+        full_dataset = False
+        if self.jsonl_path:
+            p = Path(self.jsonl_path)
+            if not p.is_file():
+                raise FileNotFoundError(f"SFT JSONL not found: {self.jsonl_path}")
+            if max_samples <= 0:
+                full_dataset = True
+                with p.open("r", encoding="utf-8") as f:
+                    for line in f:
+                        if not line.strip():
+                            continue
+                        _add(json.loads(line))
+            else:
+                reservoir: list[str] = []
+                seen = 0
+                with p.open("r", encoding="utf-8") as f:
+                    for line in f:
+                        if not line.strip():
+                            continue
+                        seen += 1
+                        if len(reservoir) < max_samples:
+                            reservoir.append(line)
+                        else:
+                            j = rng.randint(0, seen - 1)
+                            if j < max_samples:
+                                reservoir[j] = line
+                for line in reservoir:
+                    _add(json.loads(line))
+        else:
+            sample_limit = int(max_samples) if max_samples > 0 else 8192
+            for rec in iter_sft_records(
+                jsonl_path="",
+                hf_dataset=self.hf_dataset,
+                hf_config=self.hf_config,
+                hf_split=self.hf_split,
+                seed=self.seed + self.epoch,
+            ):
+                _add(rec)
+                if scanned >= sample_limit:
+                    break
+        mean = float(total) / float(valid) if valid else 0.0
+        return {
+            "mean_real_tokens_per_example": mean,
+            "n_records_scanned": scanned,
+            "n_valid": valid,
+            "full_dataset": full_dataset,
+        }
 
     def _reset_iter(self) -> None:
         def _encoded_iter() -> Iterator[tuple]:
@@ -1320,6 +1470,33 @@ def _resolve_lr_steps(
     warmup_steps = min(warmup_steps, max(0, total - 1))
     decay_steps = min(decay_steps, max(0, total - 1))
     return warmup_steps, decay_steps
+
+
+def _effective_lr_step(
+    step_index: int,
+    total_steps: int,
+    tokens_after_step: int,
+    max_tokens: int,
+) -> int:
+    """Return the LR schedule step index using max(step_progress, token_progress).
+
+    `step_index` is 0-based (step - 1). When a positive token budget is active,
+    token progress is projected AFTER the current step so a --max-tokens
+    termination always reaches token_progress=1.0 and anneals WSD fully to
+    min_lr, even if real tokens/step fluctuates or the persisted total_steps is
+    stale. Floored to an integer index so warmup can never exceed 1.0x base lr.
+    """
+    denom = max(1, int(total_steps) - 1)
+    step_progress = min(1.0, max(0.0, float(step_index) / denom))
+    if int(max_tokens or 0) > 0:
+        token_progress = min(
+            1.0,
+            max(0.0, float(tokens_after_step) / float(int(max_tokens))),
+        )
+        progress = max(step_progress, token_progress)
+    else:
+        progress = step_progress
+    return max(0, min(denom, int(progress * denom)))
 
 
 def build_l2_sp_anchor_snapshot(
@@ -2038,6 +2215,44 @@ class PreferencePairStream:
 
     def close(self) -> None:
         self._iter = None
+
+    def estimate_real_tokens_per_pair(
+        self,
+        max_samples: int = 8192,
+        seed: Optional[int] = None,
+    ) -> dict[str, Any]:
+        """Estimate mean chosen+rejected real tokens per valid preference pair."""
+        rng = random.Random(self.seed if seed is None else int(seed))
+        records = self._records
+        if max_samples <= 0 or max_samples >= len(records):
+            sample = list(records)
+            full_dataset = True
+        else:
+            sample = rng.sample(list(records), max_samples)
+            full_dataset = False
+        cache: dict[str, list[int]] = {}
+        total = 0
+        valid = 0
+        for rec in sample:
+            enc = encode_preference_record(
+                rec,
+                self.tokenizer,
+                im_start_id=self._im_start_id,
+                im_end_id=self._im_end_id,
+                newline_ids=self._newline_ids,
+                role_header_cache=cache,
+                max_seq_len=self.seq_len,
+            )
+            if enc is None:
+                continue
+            total += len(enc["chosen_ids"]) + len(enc["rejected_ids"])
+            valid += 1
+        return {
+            "mean_real_tokens_per_pair": (float(total) / float(valid) if valid else 0.0),
+            "n_records_scanned": len(sample),
+            "n_valid": valid,
+            "full_dataset": full_dataset,
+        }
 
 
 class _IdentityPrefetcher:
@@ -2901,6 +3116,29 @@ def _resolve_fp8_ce(cfg: Any, args: Any) -> None:
     )
 
 
+def _should_specialize_compile_float(torch_version: Optional[str] = None) -> bool:
+    """Whether to enable Dynamo float specialization under torch.compile.
+
+    PyTorch <= 2.14 needs specialize_float=True to avoid the cross-HOP symfloat
+    freevar lift failure (pytorch#193194). PyTorch >= 2.15 includes the upstream
+    fix and fails AOTAutograd with
+    "as_strided(): argument 'storage_offset' must be int, not SymFloat" when
+    specialize_float is forced True (observed on 2.16.0+cu132 at R=5, #1030).
+    Unknown/unparseable versions keep the safer runtime default (False).
+    """
+    raw = str(
+        torch_version if torch_version is not None else getattr(torch, "__version__", "")
+    )
+    base = raw.strip().split("+", 1)[0]
+    parts = base.split(".")
+    try:
+        major = int(parts[0])
+        minor = int(parts[1])
+    except (IndexError, ValueError):
+        return False
+    return (major, minor) <= (2, 14)
+
+
 def _compile_sft_model(model: torch.nn.Module, args: argparse.Namespace):
     """Compile the SFT model, disabling inductor CUDA graphs for dynamic --no-pack T."""
     compile_mode, dynamic = _resolve_sft_compile_config(args)
@@ -2911,9 +3149,15 @@ def _compile_sft_model(model: torch.nn.Module, args: argparse.Namespace):
     # lifting it through the parent chain to root with
     # "AssertionError: lift_tracked_freevar_to_input should not be called on root
     # SubgraphTracer" (pytorch#193194, fixed in pytorch#193254). These config
-    # scalars are static, so specialize them to constants; tensor shape dynamism
-    # stays enabled and the loop checkpoint traces with zero graph breaks.
-    torch._dynamo.config.specialize_float = True
+    # scalars are static, so specialize them on affected versions; tensor shape
+    # dynamism stays enabled and the loop checkpoint traces with zero graph breaks.
+    #
+    # torch >= 2.15 (e.g. Modal's 2.16.0+cu132) has the upstream checkpoint fix
+    # and forcing specialize_float=True instead breaks AOTAutograd on the next
+    # dynamic loop graph (R=5): "TypeError: as_strided(): argument
+    # 'storage_offset' (position 3) must be int, not SymFloat" in meta_select.
+    # Leave the runtime default (False) on those versions.
+    torch._dynamo.config.specialize_float = _should_specialize_compile_float()
     return torch.compile(model, mode=compile_mode, dynamic=dynamic)
 
 
@@ -3565,18 +3809,18 @@ def train_sft(
         and multi-step startup probes)."""
         return _read_real_tokens_from_state(last_consumed_state)
 
-    # Real-token accounting base for no-pack/pref modes. Capture BEFORE the probe
-    # pulls below so probed batches count toward the first successful steps; skipped
-    # non-finite steps never advance tokens_seen (accounted_consumed_real advances
-    # past their consumed data instead).
+    # Real-token accounting base for no-pack/pref modes. Skipped non-finite steps
+    # never advance tokens_seen (accounted_consumed_real advances past their data).
     real_counter_start = _consumed_real_tokens()
     accounted_consumed_real = real_counter_start
     real_base = (tokens_seen - real_counter_start) if not pack_mode else 0
     real_at_last_log = _consumed_real_tokens()
     # With --no-pack, right-padding must not count against --max-tokens.
-    # Probe up to 4 steps of micro-batches up front to measure actual real tokens/step
-    # (accounting for dynamic padding shrinkage and bucket variance), and reuse each
-    # probed batch along with its exact prefetcher state snapshot.
+    # Estimate real tokens/step over the dataset's actual post-truncation sequence
+    # lengths (full local JSONL pass, or a large deterministic reservoir sample for
+    # HF streams) instead of the first 4 length-bucketed probe steps, which biased
+    # real_per_step low (13,972 vs ~16,707 on stage3a) and scheduled WSD decay too
+    # late (total_steps 2147 instead of ~1795).
     pre_pulled: list[tuple[Any, Any]] = []
     real_ratio = 1.0
     probe_real_per_step: Optional[float] = None
@@ -3602,44 +3846,49 @@ def train_sft(
         and not max_tokens_changed
     )
     if budget_from_real_tokens and not reuse_saved_total:
-        max_probe_steps = 4
-        probe_steps_done = 0
-        real_before = _read_real_tokens_from_state(prefetcher.state_dict())
-        probe_real_after = real_before
-        for _ in range(max_probe_steps):
-            for _ in range(args.grad_accum):
-                mb_probe = prefetcher.next_batch()
-                st_probe = prefetcher.state_dict()
-                pre_pulled.append((mb_probe, st_probe))
-                probe_real_after = _read_real_tokens_from_state(st_probe)
-            probe_steps_done += 1
-            if (probe_real_after - real_before) >= args.max_tokens:
-                break
-        real_probe = probe_real_after - real_before
-        if pref_mode != "none":
-            padded_probe = sum(
-                len(pair["chosen_ids"]) + len(pair["rejected_ids"])
-                for batch, _st in pre_pulled
-                for pair in batch
+        mean_real = 0.0
+        est_label = "example"
+        est_info: Optional[dict[str, Any]] = None
+        if pref_mode != "none" and hasattr(stream, "estimate_real_tokens_per_pair"):
+            est_info = stream.estimate_real_tokens_per_pair(
+                max_samples=8192, seed=args.seed
+            )
+            mean_real = float(est_info.get("mean_real_tokens_per_pair", 0.0) or 0.0)
+            est_label = "pair"
+        elif hasattr(stream, "estimate_real_tokens_per_example"):
+            sample_cap = 0 if str(getattr(args, "sft_data", "") or "") else 8192
+            est_info = stream.estimate_real_tokens_per_example(
+                max_samples=sample_cap, seed=args.seed
+            )
+            mean_real = float(
+                est_info.get("mean_real_tokens_per_example", 0.0) or 0.0
+            )
+            est_label = "example"
+        if mean_real > 0.0:
+            probe_real_per_step = (
+                mean_real * float(args.batch_size) * float(args.grad_accum)
+            )
+            print(
+                f"[sft] no-pack real-token estimate: mean_real_tok_per_{est_label}="
+                f"{mean_real:.2f} real_per_step={probe_real_per_step:.1f} "
+                f"over {int(est_info.get('n_valid', 0))} valid {est_label}(s) "
+                f"(full_dataset={bool(est_info.get('full_dataset', False))})",
+                flush=True,
             )
         else:
-            padded_probe = sum(int(x.numel()) for (x, _), _ in pre_pulled)
-        if padded_probe > 0:
-            real_ratio = real_probe / float(padded_probe)
-        if probe_steps_done > 0 and real_probe > 0:
-            probe_real_per_step = real_probe / float(probe_steps_done)
-        print(
-            f"[sft] no-pack real-token probe: {real_probe}/{padded_probe} "
-            f"(ratio={real_ratio:.3f}, real_per_step={probe_real_per_step or 0.0:.1f}) "
-            f"over {probe_steps_done} probed step(s)",
-            flush=True,
-        )
+            warnings.warn(
+                "[sft-warn] real-token estimate found 0 valid examples; falling back "
+                "to padded tokens/step for the --max-tokens schedule",
+                RuntimeWarning,
+                stacklevel=2,
+            )
+            probe_real_per_step = float(tokens_per_step)
     budget_tokens_per_step = (
         tokens_per_step
         if pack_mode
         else (
             max(1, int(round(probe_real_per_step)))
-            if probe_real_per_step is not None
+            if probe_real_per_step is not None and probe_real_per_step > 0.0
             else max(1, int(round(tokens_per_step * real_ratio)))
         )
     )
@@ -3929,22 +4178,6 @@ def train_sft(
                         flush=True,
                     )
             last_step = step
-            lr_mult = get_lr_multiplier(
-                args.lr_schedule,
-                step - 1,
-                total_steps,
-                warmup_steps,
-                decay_steps,
-                args.min_lr_ratio,
-                wsd_decay_shape=wsd_decay_shape,
-            )
-            for group in optimizer.param_groups:
-                group["lr"] = float(group.get("base_lr", args.lr)) * lr_mult
-            group_lrs = {
-                str(g.get("name", f"group{i}")): float(g["lr"])
-                for i, g in enumerate(optimizer.param_groups)
-            }
-
             optimizer.zero_grad(set_to_none=not sft_keep_grads)
             accum_loss = torch.zeros((), dtype=torch.float32, device=device)
             if cfg.is_looped:
@@ -3976,6 +4209,38 @@ def train_sft(
             while len(micro_batches) < args.grad_accum:
                 micro_batches.append(prefetcher.next_batch())
                 last_consumed_state = prefetcher.state_dict()
+
+            # LR schedule progress advances with max(step_progress, token_progress)
+            # when --max-tokens is active. Project this step's real tokens (already
+            # consumed from the prefetcher above) so the final budget step reaches
+            # token_progress=1.0 and WSD anneals exactly to min_lr.
+            if pack_mode:
+                tokens_after_step = tokens_seen + tokens_per_step
+            else:
+                projected_consumed = _consumed_real_tokens()
+                projected_delta = max(0, projected_consumed - accounted_consumed_real)
+                tokens_after_step = tokens_seen + projected_delta
+            lr_step = _effective_lr_step(
+                step - 1,
+                total_steps,
+                tokens_after_step,
+                int(args.max_tokens or 0),
+            )
+            lr_mult = get_lr_multiplier(
+                args.lr_schedule,
+                lr_step,
+                total_steps,
+                warmup_steps,
+                decay_steps,
+                args.min_lr_ratio,
+                wsd_decay_shape=wsd_decay_shape,
+            )
+            for group in optimizer.param_groups:
+                group["lr"] = float(group.get("base_lr", args.lr)) * lr_mult
+            group_lrs = {
+                str(g.get("name", f"group{i}")): float(g["lr"])
+                for i, g in enumerate(optimizer.param_groups)
+            }
 
             step_aux_exit_last = -1
             step_exit_losses_last: list[torch.Tensor] = []

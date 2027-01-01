@@ -623,6 +623,130 @@ def test_token_budget_termination_within_one_step(tmp_path):
     assert res["steps"] >= 1
 
 
+def _wsd_budget_dataset(tmp_path):
+    tok = _WordTokenizer()
+    records = [
+        {
+            "messages": [
+                {"role": "user", "content": f"question {i}"},
+                {
+                    "role": "assistant",
+                    # Uniform length so the exact dataset mean equals every step's
+                    # real-token count (no small-sample shuffle variance).
+                    "content": " ".join(f"w{j}" for j in range(12)),
+                },
+            ]
+        }
+        for i in range(160)
+    ]
+    data = _write_jsonl(tmp_path / "wsd_data.jsonl", records)
+    return tok, data
+
+
+def _wsd_args(tmp_path, data, max_tokens):
+    return train_sft.parse_args([
+        "--variant", "looped_engram_50m_v4", "--sft-data", str(data),
+        "--out-dir", str(tmp_path / "wsd_run"),
+        "--device", "cpu", "--dtype", "fp32", "--no-compile", "--no-fused-ops",
+        "--ce-backend", "chunked", "--ce-chunk-size", "16",
+        "--seq-len", "64", "--batch-size", "2", "--grad-accum", "2",
+        "--pad-multiple", "8", "--bucket-window-mult", "1",
+        "--max-tokens", str(max_tokens), "--max-steps", "0",
+        "--log-every", "1", "--save-every", "0", "--prefetch-batches", "0",
+        "--min-loops", "2", "--max-loops", "4", "--seed", "42",
+        "--lr", "1e-5", "--lr-schedule", "wsd",
+        "--warmup-frac", "0.1", "--decay-frac", "0.4", "--min-lr-ratio", "0.05",
+        "--embed-lr-mult", "1.0", "--engram-ple-lr-mult", "1.0",
+        "--loop-ctrl-lr-mult", "1.0",
+    ])
+
+
+def _read_metrics_lrs(out_dir: Path) -> list[float]:
+    rows = _read_jsonl(out_dir / "metrics_sft.jsonl")
+    return [float(r["lr"]) for r in rows]
+
+
+def test_total_steps_uses_full_dataset_real_tokens_estimate(tmp_path):
+    tok, data = _wsd_budget_dataset(tmp_path)
+    stream = train_sft.PackedSFTStream(
+        tokenizer=tok,
+        seq_len=64,
+        batch_size=2,
+        jsonl_path=str(data),
+        seed=42,
+        prefetch_batches=0,
+        pack=False,
+        pad_multiple=8,
+        bucket_window_mult=1,
+        grad_accum=2,
+    )
+    try:
+        est = stream.estimate_real_tokens_per_example(max_samples=0)
+    finally:
+        stream.close()
+    assert est["full_dataset"] is True
+    assert est["n_valid"] == 160
+    mean = float(est["mean_real_tokens_per_example"])
+    assert mean > 0.0
+    real_per_step = mean * 2.0 * 2.0
+    max_tokens = int(round(real_per_step)) * 6
+    expected_total_steps = max(1, max_tokens // max(1, int(round(real_per_step))))
+
+    args = _wsd_args(tmp_path, data, max_tokens)
+    res = train_sft.train_sft(args, tokenizer=tok, model_overrides=_tiny_v4_overrides())
+    assert res["total_steps"] == expected_total_steps
+    assert res["steps"] == expected_total_steps
+    lrs = _read_metrics_lrs(tmp_path / "wsd_run")
+    assert lrs
+    assert lrs[-1] == pytest.approx(1e-5 * 0.05, rel=1e-6)
+
+
+def test_wsd_token_progress_reaches_min_lr_when_step_budget_overshoots(
+    tmp_path, monkeypatch
+):
+    tok, data = _wsd_budget_dataset(tmp_path)
+    stream = train_sft.PackedSFTStream(
+        tokenizer=tok,
+        seq_len=64,
+        batch_size=2,
+        jsonl_path=str(data),
+        seed=42,
+        prefetch_batches=0,
+        pack=False,
+        pad_multiple=8,
+        bucket_window_mult=1,
+        grad_accum=2,
+    )
+    try:
+        est = stream.estimate_real_tokens_per_example(max_samples=0)
+    finally:
+        stream.close()
+    real_per_step = float(est["mean_real_tokens_per_example"]) * 4.0
+    max_tokens = int(round(real_per_step)) * 6
+
+    orig_estimate = train_sft.PackedSFTStream.estimate_real_tokens_per_example
+
+    def _half_estimate(self, *a, **kw):
+        out = dict(orig_estimate(self, *a, **kw))
+        out["mean_real_tokens_per_example"] *= 0.5
+        return out
+
+    monkeypatch.setattr(
+        train_sft.PackedSFTStream,
+        "estimate_real_tokens_per_example",
+        _half_estimate,
+    )
+    args = _wsd_args(tmp_path, data, max_tokens)
+    res = train_sft.train_sft(args, tokenizer=tok, model_overrides=_tiny_v4_overrides())
+    # The deliberately doubled total_steps is larger than the actual budget steps,
+    # yet max(step_progress, token_progress) still anneals to min_lr at termination.
+    assert res["total_steps"] >= res["steps"] + 2
+    assert res["steps"] <= 8
+    lrs = _read_metrics_lrs(tmp_path / "wsd_run")
+    assert lrs
+    assert lrs[-1] == pytest.approx(1e-5 * 0.05, rel=1e-6)
+
+
 # ---------------------------------------------------------------------------
 # optim.py parameter groups
 # ---------------------------------------------------------------------------

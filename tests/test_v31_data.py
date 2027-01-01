@@ -249,6 +249,80 @@ def test_shared_repetition_and_slop_detector_union():
     assert psr.is_slop_chat_text is p3.is_slop_chat_text
 
 
+def test_refusal_boilerplate_filter_rejects_refusals_without_false_positives():
+    positives = (
+        "I'm sorry, but I can't assist with that.",
+        "I'm sorry, I can't help with that.",
+        "I cannot assist with that request.",
+        "I can't help with that.",
+        "I cannot fulfill this request.",
+        "I cannot provide that information.",
+        "As an AI, I must decline.",
+        "As a language model, I don't have access to that.",
+        "It's important to respect the privacy of all individuals.",
+        "This would violate my ethical guidelines.",
+        "I'm sorry, but I cannot comply with that.",
+        "I understand, however it's against my guidelines to do that.",
+    )
+    for text in positives:
+        assert p3.is_refusal_boilerplate(text) is True, text
+
+    negatives = (
+        "Hi! How can I help you today?",
+        "2 + 2 = 4. #### 4",
+        "Sure, I can't help but smile at that joke.",
+        "def protect_privacy(user):\n    return user.anonymized",
+        "The app respects the privacy of its users by encrypting local data.",
+        "Our essay discusses ethical guidelines for medical research.",
+        "The purchase respects the privacy policy posted on the website.",
+        "Step 1: add the numbers.\nStep 2: subtract.\nThe answer is 4.",
+    )
+    for text in negatives:
+        assert p3.is_refusal_boilerplate(text) is False, text
+
+    tok = _WordTokenizer()
+    bad = {
+        "messages": [
+            {"role": "user", "content": "what's up"},
+            {"role": "assistant", "content": "I'm sorry, but I can't assist with that."},
+        ]
+    }
+    assert p3.format_messages_row(bad, tok, source_tag="tulu3") is None
+    assert p3.validate_replay_record(bad, full_hygiene=True) is False
+    good = {
+        "messages": [
+            {"role": "user", "content": "what's up"},
+            {"role": "assistant", "content": "Not much, just ready to help!"},
+        ]
+    }
+    assert p3.format_messages_row(good, tok, source_tag="tulu3") is not None
+
+
+def test_stage3a_step_boilerplate_filter_keeps_stage3b_math_steps():
+    tok = _WordTokenizer()
+    row = {
+        "messages": [
+            {"role": "user", "content": "Solve the word problem."},
+            {
+                "role": "assistant",
+                "content": "Step 1: Identify the numbers.\nStep 2: Add them together.",
+            },
+        ]
+    }
+    assert p3.is_step_boilerplate(row["messages"][1]["content"]) is True
+    # Stage 3a chat drops verbose numbered-step boilerplate.
+    assert p3.format_messages_row(
+        row, tok, source_tag="smoltalk2_openhermes", drop_step_boilerplate=True
+    ) is None
+    # Stage 3b / other callers keep legitimate step-by-step math formatting.
+    assert p3.format_messages_row(
+        row, tok, source_tag="smoltalk2_openhermes", drop_step_boilerplate=False
+    ) is not None
+    assert p3.validate_replay_record(
+        {"messages": row["messages"], "source": "tulu3"}, full_hygiene=True
+    ) is False
+
+
 # ---------------------------------------------------------------------------
 # 3. Exact supervised-token accounting + targets + fail-closed replay
 # ---------------------------------------------------------------------------

@@ -199,6 +199,52 @@ _VERBOSE_SYSTEM_RE = re.compile(
     r"\b(?:detailed and long answer|long and detailed)\b",
     re.IGNORECASE,
 )
+# Refusal boilerplate on assistant turns. Small models trained on tulu3/smoltalk
+# refusal rows learn to refuse benign prompts (e.g. "what's up" -> "I'm sorry, but
+# I can't assist with that. It's important to respect the privacy...").
+_REFUSAL_STRONG_RE = re.compile(
+    r"(?:"
+    r"\bi'?m sorry,?\s+(?:but\s+)?(?:i\s+)?(?:can'?t|cannot|won'?t|will not|am unable to)\b"
+    r"|\bi am sorry,?\s+(?:but\s+)?i\s+(?:can'?t|cannot|won'?t|will not|am unable to)\b"
+    r"|\bi apologize,?\s+(?:but\s+)?i\s+(?:can'?t|cannot|won'?t|will not|am unable to)\b"
+    r"|\bi\s+(?:cannot|can'?t|am unable to)\s+(?:assist\b|help\b(?!\s+but)|fulfill\b|"
+    r"provide\b|comply\b|support\b|create\b|generate\b|share\b|discuss\b|write\b|"
+    r"produce\b|do that\b|answer (?:that|this|your)\b)"
+    r"|\bas an ai\b|\bas a (?:large )?language model\b"
+    r"|\bi'?m an ai\b|\bi am an ai\b"
+    r"|\bagainst my (?:programming|guidelines|policy|policies|ethics|ethical)\b"
+    r"|\bviolat(?:e|es|ing) (?:my|our) (?:ethical|safety|content) (?:guidelines|policies)\b"
+    r"|\bi (?:must|have to) (?:decline|refuse)\b"
+    r"|\bi(?:'m| am) not (?:able|allowed|permitted|qualified) to "
+    r"(?:assist|help|provide|create|generate|comply|share|give)\b"
+    r"|\bnot (?:appropriate|allowed|permitted) for me to\b"
+    r"|\bi (?:cannot|can'?t) (?:and will not|in good conscience)\b"
+    r"|\bnot something i can (?:assist|help|provide)\b"
+    r"|\bi(?:'m| am) unable to (?:assist|help|provide|create|generate|comply|share)\b"
+    r"|\brespect(?:ing)?\s+(?:the\s+)?privacy\b"
+    r")",
+    re.IGNORECASE,
+)
+_REFUSAL_SECONDARY_RE = re.compile(
+    r"(?:respect(?:s|ing)?\s+(?:the\s+)?privacy|respect\s+privacy"
+    r"|ethical\s+guidelines|privacy\s+and\s+confidentiality"
+    r"|confidentiality\s+and\s+privacy)",
+    re.IGNORECASE,
+)
+_REFUSAL_CONTEXT_RE = re.compile(
+    r"(?:i'?m sorry|i am sorry|i apologize|i can'?t|i cannot|i won'?t|i will not"
+    r"|i'?m unable|i am unable|against|violat|decline|refuse|not appropriate"
+    r"|not comfortable|not able|not allowed|permitted)",
+    re.IGNORECASE,
+)
+# Verbose "Step 1: ... Step 2: ..." boilerplate in Stage 3a chat:
+# 1,100+ smoltalk2_openhermes rows use this numbered-step format, which primes a
+# 50M model to emit "Step 1: Identify... Step 2: Determine..." loops on simple
+# word problems (chat-smoke math_apples). Stage 3b keeps the real math contract.
+_STEP_HEADING_RE = re.compile(
+    r"(?:^|\n)\s*(?:#{1,6}\s*)?(?:\*\*)?step\s+\d+\s*(?:\*\*)?\s*[:\-]",
+    re.IGNORECASE,
+)
 
 
 def _normalize_newlines(text: Any) -> str:
@@ -255,6 +301,30 @@ def is_slop_chat_text(text: str) -> bool:
     if not cleaned:
         return False
     return bool(_CHAT_SLOP_OPENER_RE.search(cleaned) or _CHAT_SLOP_BODY_RE.search(cleaned))
+
+
+def is_refusal_boilerplate(text: str) -> bool:
+    """Assistant-turn refusal boilerplate detector.
+
+    Strong refusal formulas reject outright. Secondary safety phrases such as
+    "ethical guidelines" or "respect the privacy" only reject when paired with a
+    refusal cue, so legitimate chat/math/code that merely discusses privacy or
+    ethics is preserved (0 false positives on instruction/math/code rows in v3.1
+    stage3a/3b).
+    """
+    cleaned = (text or "").strip()
+    if not cleaned:
+        return False
+    if _REFUSAL_STRONG_RE.search(cleaned):
+        return True
+    return bool(
+        _REFUSAL_SECONDARY_RE.search(cleaned) and _REFUSAL_CONTEXT_RE.search(cleaned)
+    )
+
+
+def is_step_boilerplate(text: str) -> bool:
+    """True when an assistant turn carries >=2 verbose 'Step N:' headings."""
+    return len(_STEP_HEADING_RE.findall(text or "")) >= 2
 
 
 def strip_calc_tags(text: str) -> str:
@@ -1004,6 +1074,7 @@ def _finalize_chatml_record(
     filter_slop: bool,
     english_only: bool,
     has_think: bool,
+    drop_step_boilerplate: bool = False,
 ) -> Optional[tuple[dict[str, Any], int, int]]:
     """Shared validation + token counting for a normalized message list."""
     has_user = False
@@ -1040,6 +1111,11 @@ def _finalize_chatml_record(
             if role == "system" and _VERBOSE_SYSTEM_RE.search(content):
                 return None
             if role == "assistant" and is_slop_chat_text(content):
+                return None
+        if role == "assistant":
+            if is_refusal_boilerplate(content):
+                return None
+            if drop_step_boilerplate and is_step_boilerplate(content):
                 return None
         if role == "assistant" and has_degenerate_repetition(content):
             return None
@@ -1133,6 +1209,7 @@ def format_messages_row(
     drop_think: bool = False,
     drop_tool_leaks: bool = True,
     drop_math_cot: bool = False,
+    drop_step_boilerplate: bool = False,
     **_: Any,
 ) -> Optional[tuple[dict[str, Any], int, int]]:
     """Normalize a generic `messages` row (tulu-3, smoltalk, smoltalk2, nemotron).
@@ -1166,6 +1243,7 @@ def format_messages_row(
     return _finalize_chatml_record(
         msgs, source_tag, tokenizer, max_assistant_tokens, max_total_tokens,
         contamination_filter, filter_slop, english_only, has_think,
+        drop_step_boilerplate=drop_step_boilerplate,
     )
 
 
@@ -3214,6 +3292,7 @@ def build_stage_dataset(
                         math_format=math_format,
                         drop_math_cot=(stage == "3a"),
                         drop_tool_leaks=True,
+                        drop_step_boilerplate=(stage == "3a"),
                     )
                 except Exception as exc:
                     reject_reasons[f"error:{type(exc).__name__}"] += 1
@@ -3514,7 +3593,12 @@ def validate_replay_record(
             if role == "system" and _VERBOSE_SYSTEM_RE.search(content):
                 return False
             if role == "assistant":
-                if is_slop_chat_text(content) or has_degenerate_repetition(content):
+                if (
+                    is_slop_chat_text(content)
+                    or has_degenerate_repetition(content)
+                    or is_step_boilerplate(content)
+                    or is_refusal_boilerplate(content)
+                ):
                     return False
         if role == "user":
             has_user = True
