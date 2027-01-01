@@ -22,6 +22,7 @@ import torch
 import torch.nn as nn
 
 import chat
+import eval_probes
 from config import ModelConfig
 from prepare_sft_reasoning import is_slop_chat_text
 from reasoning_tasks import detect_repetition_loop
@@ -200,17 +201,28 @@ def run_chat_smoke_eval(
     think_loop_window: int = 24,
     think_loop_threshold: float = 0.55,
     think_loop_streak: int = 3,
-    max_new_tokens: int = 192,
+    max_new_tokens: int = 384,
     loops: Optional[int] = None,
     loopcd_mode: str = "none",
-    loopcd_early_loop: int = 1,
+    loopcd_early_loop: Any = 1,
     loopcd_alpha: float = 0.0,
     loopcd_beta: float = 0.0,
+    loopcd_adaptive: bool = False,
+    loopcd_tau: float = 0.3,
+    loopcd_anchor: str = "auto",
+    max_think_tokens: int = 0,
+    sampled_check: bool = False,
+    sampled_seed: int = 42,
+    sampled_temperature: float = 0.7,
     checkpoint_label: str = "in-memory",
     out_md: Optional[Path | str] = None,
     out_json: Optional[Path | str] = None,
 ) -> dict[str, Any]:
-    """Run qualitative chat smoke prompts and optionally write Markdown + JSON reports."""
+    """Run qualitative chat smoke prompts and optionally write Markdown + JSON reports.
+
+    `sampled_check=True` additionally runs the same prompts with a fixed seed and
+    a sampled (non-greedy) decoding config alongside the primary greedy pass.
+    """
     model.eval()
     eff_loops: Optional[int] = None
     if cfg.is_looped:
@@ -218,111 +230,146 @@ def run_chat_smoke_eval(
         eff_loops = max(1, min(raw_loops, int(cfg.max_loops)))
 
     stop_ids = chat.get_stop_token_ids(tokenizer, raw=False)
-    gen_cfg = chat.GenerationConfig(
-        temperature=max(0.0, float(temperature)),
-        top_p=float(top_p),
-        top_k=int(top_k),
-        min_p=float(min_p),
-        repetition_penalty=float(repetition_penalty),
-        dry_multiplier=float(dry_multiplier),
-        dry_base=float(dry_base),
-        dry_allowed_length=int(dry_allowed_length),
-        dry_range=int(dry_range),
-        xtc_probability=float(xtc_probability),
-        xtc_threshold=float(xtc_threshold),
-        max_new_tokens=max(1, int(max_new_tokens)),
-        num_loops=eff_loops,
-        raw=False,
-        stop_ids=stop_ids,
-        loopcd_mode=str(loopcd_mode),
-        loopcd_early_loop=int(loopcd_early_loop),
-        loopcd_alpha=float(loopcd_alpha),
-        loopcd_beta=float(loopcd_beta),
-        think_loop_breaker=bool(think_loop_breaker),
-        think_loop_window=int(think_loop_window),
-        think_loop_threshold=float(think_loop_threshold),
-        think_loop_streak=int(think_loop_streak),
+    max_prompt_len = max(
+        1, int(cfg.max_seq_len) - min(max(1, int(max_new_tokens)), int(cfg.max_seq_len) // 2)
     )
-    max_prompt_len = max(1, int(cfg.max_seq_len) - min(gen_cfg.max_new_tokens, int(cfg.max_seq_len) // 2))
 
-    results: list[dict[str, Any]] = []
-    n_turns = 0
-    n_empty = 0
-    n_slop = 0
-    n_truncated = 0
-    total_tokens = 0
-
-    for sp in prompts:
-        history: list[dict[str, str]] = []
-        turn_records: list[dict[str, Any]] = []
-        for user_text in sp.turns:
-            history.append({"role": "user", "content": user_text})
-            prompt_ids = chat.format_chat_prompt_ids(
-                tokenizer,
-                history,
-                raw=False,
-                system_prompt=sp.system_prompt,
-                max_prompt_len=max_prompt_len,
-            )
-            stats_holder: list[chat.GenerationStats] = []
-            chunks = list(
-                chat.stream_generate(
-                    model,
+    def _run_pass(pass_temperature: float, seed: Optional[int]) -> dict[str, Any]:
+        if seed is not None:
+            torch.manual_seed(int(seed))
+        gen_cfg = chat.GenerationConfig(
+            temperature=max(0.0, float(pass_temperature)),
+            top_p=float(top_p),
+            top_k=int(top_k),
+            min_p=float(min_p),
+            repetition_penalty=float(repetition_penalty),
+            dry_multiplier=float(dry_multiplier),
+            dry_base=float(dry_base),
+            dry_allowed_length=int(dry_allowed_length),
+            dry_range=int(dry_range),
+            xtc_probability=float(xtc_probability),
+            xtc_threshold=float(xtc_threshold),
+            max_new_tokens=max(1, int(max_new_tokens)),
+            max_think_tokens=max(0, int(max_think_tokens)),
+            num_loops=eff_loops,
+            raw=False,
+            stop_ids=stop_ids,
+            loopcd_mode=str(loopcd_mode),
+            loopcd_early_loop=loopcd_early_loop,
+            loopcd_alpha=float(loopcd_alpha),
+            loopcd_beta=float(loopcd_beta),
+            loopcd_adaptive=bool(loopcd_adaptive),
+            loopcd_tau=float(loopcd_tau),
+            loopcd_anchor=str(loopcd_anchor),
+            think_loop_breaker=bool(think_loop_breaker),
+            think_loop_window=int(think_loop_window),
+            think_loop_threshold=float(think_loop_threshold),
+            think_loop_streak=int(think_loop_streak),
+        )
+        pass_results: list[dict[str, Any]] = []
+        n_turns = 0
+        n_empty = 0
+        n_slop = 0
+        n_truncated = 0
+        total_tokens = 0
+        for sp in prompts:
+            history: list[dict[str, str]] = []
+            turn_records: list[dict[str, Any]] = []
+            for user_text in sp.turns:
+                history.append({"role": "user", "content": user_text})
+                prompt_ids = chat.format_chat_prompt_ids(
                     tokenizer,
-                    prompt_ids,
-                    gen_cfg,
-                    cfg,
-                    device,
-                    dtype,
-                    on_stats=stats_holder.append,
+                    history,
+                    raw=False,
+                    system_prompt=sp.system_prompt,
+                    max_prompt_len=max_prompt_len,
                 )
-            )
-            reply = "".join(chunks).strip()
-            st = stats_holder[0] if stats_holder else chat.GenerationStats(0, 0.0, 0.0, eff_loops or 1, "unknown")
-            history.append({"role": "assistant", "content": reply})
+                stats_holder: list[chat.GenerationStats] = []
+                chunks = list(
+                    chat.stream_generate(
+                        model,
+                        tokenizer,
+                        prompt_ids,
+                        gen_cfg,
+                        cfg,
+                        device,
+                        dtype,
+                        on_stats=stats_holder.append,
+                    )
+                )
+                reply = "".join(chunks).strip()
+                st = stats_holder[0] if stats_holder else chat.GenerationStats(
+                    0, 0.0, 0.0, eff_loops or 1, "unknown"
+                )
+                history.append({"role": "assistant", "content": reply})
 
-            is_empty = len(reply) == 0
-            is_slop = is_slop_chat_text(reply)
-            has_think = "<think>" in reply.lower()
-            n_turns += 1
-            total_tokens += st.tokens
-            if is_empty:
-                n_empty += 1
-            if is_slop:
-                n_slop += 1
-            if st.stop_reason == "length":
-                n_truncated += 1
+                is_empty = len(reply) == 0
+                is_slop = is_slop_chat_text(reply)
+                has_think = "<think>" in reply.lower()
+                n_turns += 1
+                total_tokens += st.tokens
+                if is_empty:
+                    n_empty += 1
+                if is_slop:
+                    n_slop += 1
+                if st.stop_reason == "length":
+                    n_truncated += 1
 
-            turn_records.append(
+                turn_records.append(
+                    {
+                        "user": user_text,
+                        "assistant": reply,
+                        "tokens": st.tokens,
+                        "seconds": round(st.seconds, 3),
+                        "stop_reason": st.stop_reason,
+                        "is_empty": is_empty,
+                        "is_slop": is_slop,
+                        "has_think": has_think,
+                    }
+                )
+
+            pass_results.append(
                 {
-                    "user": user_text,
-                    "assistant": reply,
-                    "tokens": st.tokens,
-                    "seconds": round(st.seconds, 3),
-                    "stop_reason": st.stop_reason,
-                    "is_empty": is_empty,
-                    "is_slop": is_slop,
-                    "has_think": has_think,
+                    "id": sp.id,
+                    "category": sp.category,
+                    "system_prompt": sp.system_prompt,
+                    "turns": turn_records,
                 }
             )
+        return {
+            "n_prompts": len(prompts),
+            "n_turns": n_turns,
+            "n_empty": n_empty,
+            "n_slop": n_slop,
+            "n_truncated": n_truncated,
+            "avg_tokens": round(total_tokens / max(1, n_turns), 1),
+            "results": pass_results,
+        }
 
-        results.append(
-            {
-                "id": sp.id,
-                "category": sp.category,
-                "system_prompt": sp.system_prompt,
-                "turns": turn_records,
-            }
-        )
-
+    main_pass = _run_pass(float(temperature), None)
     summary: dict[str, Any] = {
         "checkpoint": str(checkpoint_label),
         "variant": cfg.variant,
         "loops": eff_loops if cfg.is_looped else 1,
         "loopcd_mode": str(loopcd_mode),
-        "loopcd_early_loop": int(loopcd_early_loop),
+        "loopcd_early_loop": loopcd_early_loop,
+        "loopcd_early_loop_effective": int(
+            eval_probes.resolve_early_loop(
+                loopcd_early_loop,
+                eff_loops if cfg.is_looped else None,
+                (
+                    "mid"
+                    if (loopcd_anchor == "auto" and loopcd_adaptive)
+                    else ("fixed" if loopcd_anchor == "auto" else loopcd_anchor)
+                ),
+            )
+        ),
         "loopcd_alpha": float(loopcd_alpha),
         "loopcd_beta": float(loopcd_beta),
+        "loopcd_adaptive": bool(loopcd_adaptive),
+        "loopcd_tau": float(loopcd_tau),
+        "loopcd_anchor": str(loopcd_anchor),
+        "max_think_tokens": int(max_think_tokens),
         "temperature": float(temperature),
         "top_p": float(top_p),
         "top_k": int(top_k),
@@ -336,14 +383,19 @@ def run_chat_smoke_eval(
         "xtc_threshold": float(xtc_threshold),
         "think_loop_breaker": bool(think_loop_breaker),
         "max_new_tokens": int(max_new_tokens),
-        "n_prompts": len(prompts),
-        "n_turns": n_turns,
-        "n_empty": n_empty,
-        "n_slop": n_slop,
-        "n_truncated": n_truncated,
-        "avg_tokens": round(total_tokens / max(1, n_turns), 1),
-        "results": results,
+        **main_pass,
+        "sampled_check": bool(sampled_check),
     }
+    if sampled_check:
+        sampled = _run_pass(float(sampled_temperature), int(sampled_seed))
+        summary["sampled_seed"] = int(sampled_seed)
+        summary["sampled_temperature"] = float(sampled_temperature)
+        summary["sampled_n_truncated"] = int(sampled["n_truncated"])
+        summary["sampled"] = {
+            "seed": int(sampled_seed),
+            "temperature": float(sampled_temperature),
+            **sampled,
+        }
 
     md_text = _format_markdown_report(summary)
     if out_md is not None:
@@ -363,14 +415,18 @@ def run_chat_smoke_eval(
 GATE_GENERAL_CATEGORIES = frozenset({"casual", "multi_turn", "explanation", "instruction"})
 
 
-def evaluate_chat_gate(summary: dict[str, Any]) -> dict[str, Any]:
+def evaluate_chat_gate(
+    summary: dict[str, Any], fail_on_truncation: bool = True
+) -> dict[str, Any]:
     """Hard-gate evaluation of a chat-smoke summary (used by --gate).
 
     Fails (passed=False) when ANY turn shows:
       - an empty assistant response,
       - slop text or a degenerate repetition loop,
       - <think> / #### format leakage on a GENERAL chat prompt (non-math
-        category); math_logic prompts may legitimately emit think/####.
+        category); math_logic prompts may legitimately emit think/####,
+      - a length-truncated turn (`stop_reason == "length"` / summary
+        `n_truncated > 0`) when `fail_on_truncation` is True (default).
 
     Returns a breakdown dict with per-check counts and the failing turn tags.
     """
@@ -379,6 +435,7 @@ def evaluate_chat_gate(summary: dict[str, Any]) -> dict[str, Any]:
     n_slop = 0
     n_rep_loop = 0
     n_format_leak = 0
+    n_truncated_turns = 0
     failures: list[str] = []
     for item in summary.get("results", []):
         category = str(item.get("category", ""))
@@ -387,6 +444,10 @@ def evaluate_chat_gate(summary: dict[str, Any]) -> dict[str, Any]:
             n_turns += 1
             reply = str(t.get("assistant", "") or "")
             tag = f"{item.get('id')}[{category}]"
+            if str(t.get("stop_reason", "")) == "length":
+                n_truncated_turns += 1
+                if fail_on_truncation:
+                    failures.append(f"{tag}: truncated (stop_reason=length)")
             if not reply.strip() or bool(t.get("is_empty")):
                 n_empty += 1
                 failures.append(f"{tag}: empty response")
@@ -400,12 +461,22 @@ def evaluate_chat_gate(summary: dict[str, Any]) -> dict[str, Any]:
             if is_general and ("<think>" in reply.lower() or "####" in reply):
                 n_format_leak += 1
                 failures.append(f"{tag}: think/#### leakage on general chat prompt")
+    reported_truncated = int(summary.get("n_truncated", 0) or 0)
+    n_truncated = max(n_truncated_turns, reported_truncated)
+    if (
+        fail_on_truncation
+        and reported_truncated > n_truncated_turns
+    ):
+        failures.append(
+            f"summary reports {reported_truncated} truncated turn(s) without per-turn stop_reason"
+        )
     passed = (
         n_turns > 0
         and n_empty == 0
         and n_slop == 0
         and n_rep_loop == 0
         and n_format_leak == 0
+        and (not fail_on_truncation or n_truncated == 0)
     )
     return {
         "passed": bool(passed),
@@ -414,6 +485,8 @@ def evaluate_chat_gate(summary: dict[str, Any]) -> dict[str, Any]:
         "n_slop": n_slop,
         "n_rep_loop": n_rep_loop,
         "n_format_leak": n_format_leak,
+        "n_truncated": int(n_truncated),
+        "fail_on_truncation": bool(fail_on_truncation),
         "failures": failures,
     }
 
@@ -431,9 +504,22 @@ def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
         default="none",
         choices=["none", "logits", "hidden", "hidden_ortho"],
     )
-    p.add_argument("--loopcd-early-loop", type=int, default=1)
+    p.add_argument(
+        "--loopcd-early-loop",
+        type=eval_probes.parse_early_loop_spec,
+        default=1,
+        help="1-indexed LoopCD early loop, or 'mid' for R//2 (default: 1)",
+    )
     p.add_argument("--loopcd-alpha", type=float, default=0.0)
     p.add_argument("--loopcd-beta", type=float, default=0.0)
+    p.add_argument("--loopcd-adaptive", action="store_true")
+    p.add_argument("--loopcd-tau", type=float, default=0.3)
+    p.add_argument(
+        "--loopcd-anchor",
+        type=str,
+        default="auto",
+        choices=["auto", "fixed", "mid", "supervised"],
+    )
     p.add_argument("--temp", "--temperature", dest="temperature", type=float, default=0.0)
     p.add_argument("--top-p", type=float, default=0.9)
     p.add_argument("--top-k", type=int, default=50)
@@ -449,16 +535,34 @@ def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
     p.add_argument("--think-loop-window", type=int, default=24)
     p.add_argument("--think-loop-threshold", type=float, default=0.55)
     p.add_argument("--think-loop-streak", type=int, default=3)
-    p.add_argument("--max-new-tokens", type=int, default=192)
+    p.add_argument("--max-new-tokens", type=int, default=384)
+    p.add_argument("--max-think-tokens", type=int, default=0)
+    p.add_argument(
+        "--fail-on-truncation",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Fail --gate when any turn hit max_new_tokens (stop_reason=length) (default: on)",
+    )
+    p.add_argument(
+        "--sampled-check",
+        "--check-sampled",
+        "--run-sampled-check",
+        "--sampled",
+        dest="sampled_check",
+        action="store_true",
+        help="Also run an optional fixed-seed sampled (non-greedy) pass alongside greedy",
+    )
+    p.add_argument("--sampled-seed", type=int, default=42)
+    p.add_argument("--sampled-temp", type=float, default=0.7)
     p.add_argument("--out", type=str, default="", help="Optional output Markdown report path")
     p.add_argument("--out-json", type=str, default="", help="Optional output JSON report path")
     p.add_argument(
         "--gate",
         action="store_true",
         help=(
-            "Hard gate: exit 1 when any turn is empty, slop, a repetition loop, or "
-            "leaks <think>/#### onto a general (non-math) chat prompt. Prints a "
-            "pass/fail breakdown."
+            "Hard gate: exit 1 when any turn is empty, slop, a repetition loop, "
+            "truncated (stop_reason=length), or leaks <think>/#### onto a general "
+            "(non-math) chat prompt. Prints a pass/fail breakdown."
         ),
     )
     return p.parse_args(argv)
@@ -508,6 +612,13 @@ def main(argv: Optional[list[str]] = None) -> int:
         loopcd_early_loop=args.loopcd_early_loop,
         loopcd_alpha=args.loopcd_alpha,
         loopcd_beta=args.loopcd_beta,
+        loopcd_adaptive=args.loopcd_adaptive,
+        loopcd_tau=args.loopcd_tau,
+        loopcd_anchor=args.loopcd_anchor,
+        max_think_tokens=args.max_think_tokens,
+        sampled_check=args.sampled_check,
+        sampled_seed=args.sampled_seed,
+        sampled_temperature=args.sampled_temp,
         checkpoint_label=args.checkpoint,
         out_md=out_md,
         out_json=out_json,
@@ -521,7 +632,9 @@ def main(argv: Optional[list[str]] = None) -> int:
             f"slop={summary['n_slop']} empty={summary['n_empty']} avg_tok={summary['avg_tokens']})"
         )
     if args.gate:
-        gate = evaluate_chat_gate(summary)
+        gate = evaluate_chat_gate(
+            summary, fail_on_truncation=bool(args.fail_on_truncation)
+        )
         summary["gate"] = gate
         # Re-write the JSON report so the gate verdict is captured on disk.
         if out_json is not None:
@@ -531,7 +644,8 @@ def main(argv: Optional[list[str]] = None) -> int:
         print(
             f"[chat-smoke gate] {status}: turns={gate['n_turns']} "
             f"empty={gate['n_empty']} slop={gate['n_slop']} "
-            f"rep_loop={gate['n_rep_loop']} format_leak={gate['n_format_leak']}",
+            f"rep_loop={gate['n_rep_loop']} format_leak={gate['n_format_leak']} "
+            f"truncated={gate['n_truncated']}",
             flush=True,
         )
         for failure in gate["failures"]:

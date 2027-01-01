@@ -93,30 +93,47 @@ def strip_thinking(text: str, *, salvage_unclosed: bool = False) -> str:
     instead, so answer extraction can still find a `#### <num>` / boxed / last-line
     answer inside an unclosed reasoning block (callers log `closed_think_rate`
     separately so salvaged extractions stay visible as format failures).
+
+    Stray trailing `</think>` tags after a closed block (or with no matching
+    `<think>`) are discarded instead of wiping a valid answer to "".
     """
     if not text:
         return ""
 
-    # If a closing </think> tag exists, ensure no later unclosed <think> follows it,
-    # then keep only content after the last </think>.
     open_matches = list(re.finditer(r"<think>", text, flags=re.IGNORECASE))
     close_matches = list(re.finditer(r"</think>", text, flags=re.IGNORECASE))
-    if close_matches:
-        if open_matches and close_matches[-1].start() < open_matches[-1].end():
-            # A subsequent <think> block opened after the last </think> and never closed.
+    if not open_matches and not close_matches:
+        cleaned = text
+    else:
+        depth = 0
+        stack: list[int] = []
+        last_root_close_end: Optional[int] = None
+        for m in re.finditer(r"<think>|</think>", text, flags=re.IGNORECASE):
+            if m.group(0).lower() == "<think>":
+                stack.append(m.start())
+                depth += 1
+            else:
+                if depth > 0:
+                    depth -= 1
+                    if stack:
+                        stack.pop()
+                    if depth == 0:
+                        last_root_close_end = m.end()
+                # stray close at depth 0: ignored, removed from tail below
+        if depth > 0:
+            # A subsequent <think> block opened after the last </think> and never closed
+            # (or an outer block never closed). Strict mode discards the whole answer.
             if not salvage_unclosed:
                 return ""
-            cleaned = text[open_matches[-1].end() :]
+            last_open = open_matches[-1]
+            cleaned = text[last_open.end() :]
+        elif last_root_close_end is not None:
+            cleaned = text[last_root_close_end:]
         else:
-            cleaned = text[close_matches[-1].end() :]
-    elif open_matches:
-        # Unclosed <think> block: strict mode discards it; salvage mode keeps the
-        # body so a trailing #### <num> can still be extracted.
-        if not salvage_unclosed:
-            return ""
-        cleaned = text[open_matches[-1].end() :]
-    else:
-        cleaned = text
+            # Only stray close tag(s) and no think block at all.
+            cleaned = text
+        # Drop any unmatched/stray think tag left in the kept tail.
+        cleaned = re.sub(r"</?think>", "", cleaned, flags=re.IGNORECASE)
 
     for tok in SPECIAL_END_TOKENS:
         cleaned = cleaned.replace(tok, "")
@@ -138,32 +155,35 @@ def think_block_counts(text: str) -> tuple[int, int]:
     return len(opens), unclosed
 
 
+_BOXED_SCAN_RE = re.compile(r"\\boxed\{|[{}]")
+
+
 def _extract_last_boxed(text: str) -> Optional[str]:
     """Extract the content of the last balanced \\boxed{...} expression (handles nesting).
 
-    If the rightmost \\boxed{ is unclosed (e.g. due to truncation), walks backwards
-    over earlier \\boxed{ occurrences instead of discarding an earlier complete answer.
+    Single-pass O(N) brace-stack scan (no backward re-scan per unclosed marker, so
+    20k unclosed `\\boxed{` markers stay linear instead of quadratic). If the
+    rightmost marker is unclosed, returns the rightmost *balanced* marker instead.
     """
-    marker = "\\boxed{"
-    search_end = len(text)
-    while search_end > 0:
-        idx = text.rfind(marker, 0, search_end)
-        if idx == -1:
-            return None
-        start = idx + len(marker)
-        depth = 1
-        pos = start
-        while pos < len(text) and depth > 0:
-            ch = text[pos]
-            if ch == "{":
-                depth += 1
-            elif ch == "}":
-                depth -= 1
-            pos += 1
-        if depth == 0:
-            return text[start : pos - 1].strip()
-        search_end = idx
-    return None
+    if not text or "\\boxed{" not in text or "}" not in text:
+        return None
+    stack: list[tuple[int, int]] = []  # (marker_start, content_start); marker_start<0 for plain '{'
+    best_start = -1
+    best_content: Optional[str] = None
+    for m in _BOXED_SCAN_RE.finditer(text):
+        tok = m.group(0)
+        if tok == "\\boxed{":
+            stack.append((m.start(), m.end()))
+        elif tok == "{":
+            stack.append((-1, -1))
+        else:  # '}'
+            if not stack:
+                continue
+            marker_start, content_start = stack.pop()
+            if marker_start >= 0 and marker_start > best_start:
+                best_start = marker_start
+                best_content = text[content_start : m.start()].strip()
+    return best_content
 
 
 _PLAIN_DECIMAL_RE = re.compile(r"^[+-]?(?:\d+(?:\.\d*)?|\.\d+)$")
@@ -227,15 +247,96 @@ def _last_number_in(text: str) -> Optional[str]:
     return normalize_number(matches[-1])
 
 
+def _parse_latex_fraction_value(expr: str) -> Optional[Fraction]:
+    """Recursively parse a LaTeX fraction (\\frac, \\dfrac, \\tfrac, nested) to Fraction."""
+    from decimal import localcontext
+
+    s = _strip_outer_latex_wrappers(expr)
+    if not s or len(s) > 256:
+        return None
+    s = s.replace("\\dfrac", "\\frac").replace("\\tfrac", "\\frac")
+    s = re.sub(r"\\(?:,|;|!|:|quad|qquad)", "", s)
+    s = re.sub(r"\s+", "", s)
+    pos = 0
+    n = len(s)
+
+    def _parse_atom() -> Fraction:
+        nonlocal pos
+        sign = 1
+        if pos < n and s[pos] in "+-":
+            if s[pos] == "-":
+                sign = -1
+            pos += 1
+        if s.startswith("\\frac", pos):
+            pos += 5
+            if pos >= n or s[pos] != "{":
+                raise ValueError("expected numerator brace")
+            pos += 1
+            num = _parse_atom()
+            if pos >= n or s[pos] != "}":
+                raise ValueError("unterminated numerator")
+            pos += 1
+            if pos >= n or s[pos] != "{":
+                raise ValueError("expected denominator brace")
+            pos += 1
+            den = _parse_atom()
+            if pos >= n or s[pos] != "}":
+                raise ValueError("unterminated denominator")
+            pos += 1
+            if den == 0:
+                raise ValueError("zero denominator")
+            return sign * (num / den)
+        m = re.match(r"\d+(?:\.\d+)?", s[pos:])
+        if not m:
+            raise ValueError("expected number")
+        pos += len(m.group(0))
+        return sign * Fraction(m.group(0))
+
+    try:
+        val = _parse_atom()
+        if pos != n:
+            return None
+        with localcontext() as ctx:
+            ctx.prec = max(60, ctx.prec)
+        return val
+    except (ValueError, ZeroDivisionError):
+        return None
+
+
+def _fraction_to_number_string(frac: Fraction) -> str:
+    """Render a Fraction as an exact decimal string when terminating, else a/b."""
+    if frac.denominator == 1:
+        return str(frac.numerator)
+    d = frac.denominator
+    for p in (2, 5):
+        while d % p == 0:
+            d //= p
+    if d == 1:
+        from decimal import localcontext
+
+        with localcontext() as ctx:
+            ctx.prec = 80
+            dec = Decimal(frac.numerator) / Decimal(frac.denominator)
+            s = format(dec.normalize(), "f")
+        if "." in s:
+            s = s.rstrip("0").rstrip(".")
+        return s or "0"
+    return f"{frac.numerator}/{frac.denominator}"
+
+
 def _extract_cand_number(raw: str) -> Optional[str]:
     """Normalize a stripped answer candidate whole first (preserving scientific notation
-    and leading-dot decimals), falling back to the last numeric token when prose is present."""
+    and leading-dot decimals), then LaTeX fractions, falling back to the last numeric
+    token when prose is present."""
     cand = _strip_quote_echo(raw)
     if not cand:
         return None
     num = normalize_number(cand)
     if num is not None:
         return num
+    frac = _parse_latex_fraction_value(cand)
+    if frac is not None:
+        return _fraction_to_number_string(frac)
     return _last_number_in(cand)
 
 
@@ -338,6 +439,49 @@ def _is_negator(word: str) -> bool:
     return word in _NEGATOR_WORDS or word.endswith("n't")
 
 
+def _extract_polarity_keyword(
+    text: str,
+    keyword_re: re.Pattern[str],
+    positive_word: str,
+    negative_word: str,
+    pos_label: str,
+    neg_label: str,
+) -> Optional[str]:
+    matches = list(keyword_re.finditer(text))
+    if not matches:
+        return None
+    last = matches[-1]
+    keyword = last.group(1).lower()
+    # Slice strictly after the previous keyword match when one exists.
+    window_start = matches[-2].end() if len(matches) >= 2 else 0
+    prefix = text[window_start : last.start()]
+
+    # Clause start: after the last clause break (char- or word-level).
+    clause_start = 0
+    for m in _CLAUSE_BREAK_RE.finditer(prefix):
+        clause_start = m.end()
+    for m in _CLAUSE_BREAK_WORD_RE.finditer(prefix):
+        clause_start = max(clause_start, m.end())
+    clause = prefix[clause_start:]
+
+    # "neither ... nor ...": abstain when the final keyword sits in a
+    # neither/nor construction.
+    if re.search(r"\bneither\b", text[: last.start()], re.IGNORECASE) and re.search(
+        r"\bnor\b[\w\s']*$", prefix, re.IGNORECASE
+    ):
+        return None
+
+    words = re.findall(r"[a-z']+", clause.lower())
+    window = words[-(1 + _NEGATOR_GAP_WORDS) :]
+    negators = [w for w in window if _is_negator(w)]
+    if negators:
+        if any(w in _HEDGE_WORDS for w in window):
+            return None
+        if len(negators) % 2 == 1:
+            keyword = negative_word if keyword == positive_word else positive_word
+    return pos_label if keyword == positive_word else neg_label
+
+
 def _extract_bool_polarity(text: str) -> Optional[str]:
     """Last True/False keyword in `text`, clause-bounded and negation-aware (P1-3/P1-4).
 
@@ -352,47 +496,41 @@ def _extract_bool_polarity(text: str) -> Optional[str]:
     final answer. Double negation cancels ("not not true" -> `True`). Hedged
     negations ("not always true") and "neither true nor false" abstain (None).
     """
-    matches = list(_BOOL_KEYWORD_RE.finditer(text))
-    if not matches:
+    return _extract_polarity_keyword(
+        text, _BOOL_KEYWORD_RE, "true", "false", "True", "False"
+    )
+
+
+def _strict_bool_line(line: str) -> Optional[str]:
+    s = line.strip()
+    if not s:
         return None
-    last = matches[-1]
-    keyword = last.group(1).lower()
-    # P1-4: slice strictly after the previous boolean match when one exists.
-    window_start = matches[-2].end() if len(matches) >= 2 else 0
-    prefix = text[window_start: last.start()]
+    core = s.rstrip(" .!").strip().strip("*_`'\"")
+    if re.fullmatch(r"(?:true|false)", core, flags=re.IGNORECASE):
+        return _extract_bool_polarity(core)
+    m = _ANSWER_DECL_RE.search(s)
+    if m:
+        tail = m.group(1).strip()
+        if re.fullmatch(
+            r"[\s*_`'\"\(\[\]]*(?:not\s+)?(?:true|false)[\s*_`'\"\)\]\.,!?;:]*",
+            tail,
+            flags=re.IGNORECASE,
+        ):
+            return _extract_bool_polarity(tail)
+    return None
 
-    # Clause start: after the last clause break (char- or word-level).
-    clause_start = 0
-    for m in _CLAUSE_BREAK_RE.finditer(prefix):
-        clause_start = m.end()
-    for m in _CLAUSE_BREAK_WORD_RE.finditer(prefix):
-        clause_start = max(clause_start, m.end())
-    clause = prefix[clause_start:]
 
-    # "neither ... nor ...": abstain when the final keyword sits in a
-    # neither/nor construction. Check the RAW sliced prefix (before clause
-    # breaking) so a short verb phrase after "nor" ("nor is it false") cannot
-    # hide the construction; clause-breaking punctuation after "nor" cancels
-    # it ("neither true nor false, but actually true" -> no abstain).
-    if re.search(r"\bneither\b", text[: last.start()], re.IGNORECASE) and re.search(
-        r"\bnor\b[\w\s']*$", prefix, re.IGNORECASE
-    ):
-        return None
-
-    # Same-clause negation analysis on the trailing word window.
-    words = re.findall(r"[a-z']+", clause.lower())
-    window = words[-(1 + _NEGATOR_GAP_WORDS):]
-    negators = [w for w in window if _is_negator(w)]
-    if negators:
-        if any(w in _HEDGE_WORDS for w in window):
-            return None  # hedged negation ("not always true"): abstain
-        if len(negators) % 2 == 1:
-            keyword = "false" if keyword == "true" else "true"
-    return keyword.capitalize()
+def _last_nonempty_lines(text: str) -> list[str]:
+    return [ln.strip() for ln in text.splitlines() if ln.strip()]
 
 
 def extract_bool_answer(text: str) -> Optional[str]:
-    """Extract `True` or `False` from cleaned output (negation-aware, Addendum d)."""
+    """Extract `True` or `False` from cleaned output (negation-aware, Addendum d).
+
+    Last-line-first: a strict answer line (standalone True/False or an explicit
+    "answer is ..." declaration) is preferred over trailing prose/commentary; the
+    whole-tail polarity parser is only the fallback when no line matches strictly.
+    """
     cleaned = strip_thinking(text)
     if not cleaned:
         return None
@@ -403,25 +541,120 @@ def extract_bool_answer(text: str) -> Optional[str]:
         if m is not None:
             return m
 
+    lines = _last_nonempty_lines(cleaned)
+    for line in reversed(lines):
+        m = _strict_bool_line(line)
+        if m is not None:
+            return m
     return _extract_bool_polarity(cleaned)
 
 
+_YES_NO_RE = re.compile(r"\b(yes|no)\b", re.IGNORECASE)
+
+
+def _extract_yes_no_polarity(text: str) -> Optional[str]:
+    return _extract_polarity_keyword(
+        text, _YES_NO_RE, "yes", "no", "Yes", "No"
+    )
+
+
+def _strict_yes_no_line(line: str) -> Optional[str]:
+    s = line.strip()
+    if not s:
+        return None
+    core = s.rstrip(" .!").strip().strip("*_`'\"")
+    if re.fullmatch(r"(?:yes|no)", core, flags=re.IGNORECASE):
+        return _extract_yes_no_polarity(core)
+    m = _ANSWER_DECL_RE.search(s)
+    if m:
+        tail = m.group(1).strip()
+        if re.fullmatch(
+            r"[\s*_`'\"\(\[\]]*(?:not\s+)?(?:yes|no)[\s*_`'\"\)\]\.,!?;:]*",
+            tail,
+            flags=re.IGNORECASE,
+        ):
+            return _extract_yes_no_polarity(tail)
+    return None
+
+
 def extract_yes_no_answer(text: str) -> Optional[str]:
-    """Extract `Yes` or `No` from cleaned output."""
+    """Extract `Yes` or `No` from cleaned output (last-line-first, negation-aware)."""
     cleaned = strip_thinking(text)
     if not cleaned:
         return None
 
     boxed = _extract_last_boxed(cleaned)
     if boxed is not None:
-        m = re.findall(r"\b(yes|no)\b", boxed, flags=re.IGNORECASE)
-        if m:
-            return m[-1].capitalize()
+        m = _extract_yes_no_polarity(boxed)
+        if m is not None:
+            return m
 
-    matches = re.findall(r"\b(yes|no)\b", cleaned, flags=re.IGNORECASE)
-    if not matches:
+    lines = _last_nonempty_lines(cleaned)
+    for line in reversed(lines):
+        m = _strict_yes_no_line(line)
+        if m is not None:
+            return m
+    return _extract_yes_no_polarity(cleaned)
+
+
+_ANSWER_DECL_RE = re.compile(
+    r"(?:final\s+answer|the\s+answer|answer)\s*(?:is|:)\s*(.+)$", re.IGNORECASE
+)
+_OPTION_TEXT_STOPWORDS = frozenset({"a", "an", "the"})
+
+
+def _strict_choice_line(line: str, letters: str) -> Optional[str]:
+    s = line.strip()
+    if not s:
         return None
-    return matches[-1].capitalize()
+    up = letters.upper()
+    low = up.lower()
+    valid = set(up)
+    core = s.strip("*_`\"' ")
+    m = re.fullmatch(rf"\(?([{up}{low}])\)?\s*[.)]?", core)
+    if m and m.group(1).upper() in valid:
+        return f"({m.group(1).upper()})"
+    pattern = (
+        rf"(?i:final\s+answer|the\s+answer|answer|option|choice)\s*(?:is|:)\s*"
+        rf"(?:\(\s*([{up}{low}])\s*\)"
+        rf"|([{up}])(?![A-Za-z0-9])"
+        rf"|([{low}])(?=\s*(?:[.)]|,|;|:|$)))"
+    )
+    found: Optional[str] = None
+    for m in re.finditer(pattern, s):
+        ch = m.group(1) or m.group(2) or m.group(3)
+        if ch and ch.upper() in valid:
+            found = f"({ch.upper()})"
+    if found is not None:
+        return found
+    m = re.search(rf"\(([{up}{low}])\)\s*[.)]?\s*$", s)
+    if m and m.group(1).upper() in valid:
+        return f"({m.group(1).upper()})"
+    return None
+
+
+def _option_text_answer(
+    lines: list[str], options: Optional[dict[str, str]]
+) -> Optional[str]:
+    if not options:
+        return None
+    for line in reversed(lines):
+        best_pos = -1
+        best_letter: Optional[str] = None
+        for letter, opt_text in options.items():
+            opt = str(opt_text).strip()
+            if not opt or opt.lower() in _OPTION_TEXT_STOPWORDS:
+                continue
+            pat = re.compile(rf"(?<!\w){re.escape(opt)}(?!\w)", flags=re.IGNORECASE)
+            matches = list(pat.finditer(line))
+            if matches:
+                pos = matches[-1].end()
+                if pos > best_pos:
+                    best_pos = pos
+                    best_letter = letter.upper()
+        if best_letter is not None:
+            return f"({best_letter})"
+    return None
 
 
 def extract_bbh_choice_answer(
@@ -441,48 +674,31 @@ def extract_bbh_choice_answer(
         m = re.findall(r"\(([ABCabc])\)", boxed)
         if m:
             return f"({m[-1].upper()})"
+        strict_boxed = _strict_choice_line(boxed, "ABC")
+        if strict_boxed is not None:
+            return strict_boxed
         if options:
             b_low = boxed.strip().lower().rstrip(".")
             for letter, opt_text in options.items():
                 if b_low == opt_text.strip().lower().rstrip("."):
                     return f"({letter.upper()})"
 
-    # 2. Explicit `(A)` / `(B)` / `(C)` anywhere (take last).
+    lines = _last_nonempty_lines(cleaned)
+    # 2. Last-line-first strict answer grammar (standalone letter / answer-is / EOL letter).
+    for line in reversed(lines):
+        strict = _strict_choice_line(line, "ABC")
+        if strict is not None:
+            return strict
+
+    # 3. Fallback whole tail: explicit `(A)` / `(B)` / `(C)` (take last).
     paren_matches = re.findall(r"\(([ABCabc])\)", cleaned)
     if paren_matches:
         return f"({paren_matches[-1].upper()})"
 
-    # 3. `answer is A` / standalone line `A` / `A.` / `A)`.
-    lines = [ln.strip() for ln in cleaned.splitlines() if ln.strip()]
-    for line in reversed(lines):
-        m = re.match(r"^\s*(?:answer|option|choice)?\s*(?:is|:)?\s*\(?([ABCabc])\)?\s*\.?\s*$", line, re.IGNORECASE)
-        if m:
-            return f"({m.group(1).upper()})"
-        m_tail = re.findall(
-            r"(?:final\s+answer|the\s+answer|answer|option)\s*(?:is|:)\s*\(?([ABCabc])\)?(?:\b|$)",
-            line,
-            flags=re.IGNORECASE,
-        )
-        if m_tail:
-            return f"({m_tail[-1].upper()})"
-
-    # 4. Option text match (prefer last-occurring exact match).
-    if options:
-        best_pos = -1
-        best_letter: Optional[str] = None
-        for letter, opt_text in options.items():
-            opt = opt_text.strip()
-            if not opt:
-                continue
-            pat = re.compile(rf"(?<!\w){re.escape(opt)}(?!\w)", flags=re.IGNORECASE)
-            matches = list(pat.finditer(cleaned))
-            if matches:
-                pos = matches[-1].end()
-                if pos > best_pos:
-                    best_pos = pos
-                    best_letter = letter.upper()
-        if best_letter is not None:
-            return f"({best_letter})"
+    # 4. Option text match (prefer last-occurring match, ignoring articles).
+    ans = _option_text_answer(lines, options)
+    if ans is not None:
+        return ans
 
     return None
 
@@ -513,52 +729,31 @@ def extract_mmlu_pro_choice_answer(
         m_all = re.findall(rf"\(({cls})\)", boxed)
         if m_all:
             return f"({m_all[-1].upper()})"
+        strict_boxed = _strict_choice_line(boxed, valid_letters)
+        if strict_boxed is not None:
+            return strict_boxed
         if options:
             b_low = boxed.strip().lower().rstrip(".")
             for letter, opt_text in options.items():
                 if b_low == opt_text.strip().lower().rstrip("."):
                     return f"({letter.upper()})"
 
-    # 2. Explicit `(A)`..`(J)` anywhere (take last).
+    lines = _last_nonempty_lines(cleaned)
+    # 2. Last-line-first strict answer grammar.
+    for line in reversed(lines):
+        strict = _strict_choice_line(line, valid_letters)
+        if strict is not None:
+            return strict
+
+    # 3. Fallback whole tail: explicit `(A)`..`(J)` anywhere (take last).
     paren_matches = re.findall(rf"\(({cls})\)", cleaned)
     if paren_matches:
         return f"({paren_matches[-1].upper()})"
 
-    # 3. `answer is D` / standalone line `D` / `D.` / `D)`.
-    lines = [ln.strip() for ln in cleaned.splitlines() if ln.strip()]
-    for line in reversed(lines):
-        m = re.match(
-            rf"^\s*(?:the\s+)?(?:final\s+)?(?:answer|option|choice)?\s*(?:is|:)?\s*\(?({cls})\)?\s*\.?\s*$",
-            line,
-            flags=re.IGNORECASE,
-        )
-        if m:
-            return f"({m.group(1).upper()})"
-        m_tail = re.findall(
-            rf"(?:final\s+answer|the\s+answer|answer|option|choice)\s*(?:is|:)\s*\(?({cls})\)?(?:\b|$)",
-            line,
-            flags=re.IGNORECASE,
-        )
-        if m_tail:
-            return f"({m_tail[-1].upper()})"
-
-    # 4. Option text match (prefer last-occurring exact match).
-    if options:
-        best_pos = -1
-        best_letter: Optional[str] = None
-        for letter, opt_text in options.items():
-            opt = opt_text.strip()
-            if not opt:
-                continue
-            pat = re.compile(rf"(?<!\w){re.escape(opt)}(?!\w)", flags=re.IGNORECASE)
-            matches = list(pat.finditer(cleaned))
-            if matches:
-                pos = matches[-1].end()
-                if pos > best_pos:
-                    best_pos = pos
-                    best_letter = letter.upper()
-        if best_letter is not None:
-            return f"({best_letter})"
+    # 4. Option text match (prefer last-occurring match, ignoring articles).
+    ans = _option_text_answer(lines, options)
+    if ans is not None:
+        return ans
 
     return None
 
@@ -1522,9 +1717,10 @@ def load_reasoning_task(
 
 def _resolve_special_id(tokenizer, token_str: str, fallback: int) -> int:
     tid = tokenizer.convert_tokens_to_ids(token_str)
-    if isinstance(tid, int) and tid >= 0:
-        return tid
-    return fallback
+    unk_id = getattr(tokenizer, "unk_token_id", None)
+    if isinstance(tid, int) and tid >= 0 and (unk_id is None or tid != unk_id):
+        return int(tid)
+    return int(fallback)
 
 
 def _format_chatml_prompt(tokenizer, user_prompt: str) -> list[int]:
@@ -1791,7 +1987,8 @@ def _generate_custom_exact_batch(
     allow_left_pad: bool = False,
     cudagraph_decode: bool = True,
     decode_runner: Optional[CUDAGraphDecodeRunner] = None,
-) -> list[str]:
+    collect_meta: bool = False,
+):
     """Exact greedy generation for a batch of prompts sharing the same token length.
 
     No attention_mask is required in `model.py`, so grouping by exact prompt length avoids
@@ -1805,7 +2002,7 @@ def _generate_custom_exact_batch(
     """
     bsz = len(prompt_id_list)
     if bsz == 0:
-        return []
+        return ([], []) if collect_meta else []
     prompt_len = max(len(p) for p in prompt_id_list)
     avail = max(1, max_seq_len - prompt_len)
     steps = min(max_new_tokens, avail)
@@ -1824,6 +2021,8 @@ def _generate_custom_exact_batch(
 
     generated: list[list[int]] = [[] for _ in range(bsz)]
     finished = [False] * bsz
+    hit_stop = [False] * bsz
+    forced_close = [False] * bsz
     in_think = [False] * bsz
     think_tokens = [0] * bsz
     last_think_event_pos = [0] * bsz
@@ -1896,12 +2095,10 @@ def _generate_custom_exact_batch(
             "(cosine-gated alpha on the eval-side logits contrast); for gated "
             "hidden_ortho scoring use eval_mc.py --loopcd-adaptive"
         )
-    early_loop_eff = int(loopcd_early_loop)
-    if supports_loopcd and loopcd_mode != "none":
-        anchor = loopcd_anchor
-        if anchor == "auto":
-            anchor = "mid" if loopcd_adaptive else "fixed"
-        early_loop_eff = eval_probes.resolve_early_loop(loopcd_early_loop, num_loops, anchor)
+    anchor = loopcd_anchor
+    if anchor == "auto":
+        anchor = "mid" if loopcd_adaptive else "fixed"
+    early_loop_eff = eval_probes.resolve_early_loop(loopcd_early_loop, num_loops, anchor)
     loopcd_kwargs: dict[str, Any] = {}
     if supports_loopcd and loopcd_mode != "none":
         loopcd_kwargs = {
@@ -2156,6 +2353,7 @@ def _generate_custom_exact_batch(
 
                 if tok in stop_ids:
                     finished[i] = True
+                    hit_stop[i] = True
                     append_col.append(tok)
                     mask_col.append(1)
                     continue
@@ -2191,6 +2389,7 @@ def _generate_custom_exact_batch(
                             if max_think_tokens > 0 and think_tokens[i] >= max_think_tokens:
                                 in_think[i] = False
                                 if think_close_ids:
+                                    forced_close[i] = True
                                     pending_force[i].extend(think_close_ids)
                     else:
                         if may_close_tag and "</think>" in tail_low:
@@ -2211,6 +2410,7 @@ def _generate_custom_exact_batch(
                                 if loop_breakers is not None:
                                     loop_breakers[i].reset()
                                 if think_close_ids:
+                                    forced_close[i] = True
                                     pending_force[i].extend(think_close_ids)
 
             next_col = torch.tensor(append_col, dtype=torch.long, device=device).unsqueeze(1)
@@ -2238,7 +2438,18 @@ def _generate_custom_exact_batch(
                     seq = torch.cat([seq, next_col], dim=1)
                     step_input = seq
 
-    return [tokenizer.decode(ids, skip_special_tokens=False) for ids in generated]
+    texts = [tokenizer.decode(ids, skip_special_tokens=False) for ids in generated]
+    if not collect_meta:
+        return texts
+    metas = [
+        {
+            "forced_close": bool(forced_close[i]),
+            "hit_stop": bool(hit_stop[i]),
+            "gen_len": int(len(generated[i])),
+        }
+        for i in range(bsz)
+    ]
+    return texts, metas
 
 
 @torch.no_grad()
@@ -2279,7 +2490,8 @@ def generate_custom(
     length_bin_tokens: int = 256,
     cudagraph_decode: bool = True,
     decode_runner: Optional[CUDAGraphDecodeRunner] = None,
-) -> list[str]:
+    collect_meta: bool = False,
+):
     """Generate completions for custom 50M models with length-binned batching."""
     # Truncate only the user prompt body if prompt alone leaves no room for output,
     # preserving ChatML header/assistant turn boundaries.
@@ -2292,6 +2504,10 @@ def generate_custom(
     ]
 
     outputs = [""] * len(prompts)
+    meta_out: list[dict[str, Any]] = [
+        {"forced_close": False, "hit_stop": False, "gen_len": 0}
+        for _ in prompts
+    ]
     bs = max(1, batch_size)
     import inspect
 
@@ -2344,7 +2560,7 @@ def generate_custom(
         )
 
     for chunk_ids, chunk_idxs in chunks:
-        texts = _generate_custom_exact_batch(
+        gen_res = _generate_custom_exact_batch(
             model=model,
             tokenizer=tokenizer,
             prompt_id_list=chunk_ids,
@@ -2379,9 +2595,18 @@ def generate_custom(
             allow_left_pad=supports_attn_mask,
             cudagraph_decode=cudagraph_decode,
             decode_runner=shared_runner,
+            collect_meta=bool(collect_meta),
         )
-        for idx, txt in zip(chunk_idxs, texts):
+        if collect_meta:
+            texts, chunk_metas = gen_res
+        else:
+            texts, chunk_metas = gen_res, None
+        for pos, (idx, txt) in enumerate(zip(chunk_idxs, texts)):
             outputs[idx] = txt
+            if chunk_metas is not None:
+                meta_out[idx] = dict(chunk_metas[pos])
+    if collect_meta:
+        return outputs, meta_out
     return outputs
 
 
@@ -2460,7 +2685,8 @@ def generate_hf(
     top_k: int = 0,
     repetition_penalty: float = 1.0,
     min_p: float = 0.0,
-) -> list[str]:
+    collect_meta: bool = False,
+):
     """Batched greedy generation for HuggingFace AutoModelForCausalLM baselines.
 
     `temperature > 0` switches both generate phases to sampling
@@ -2497,6 +2723,7 @@ def generate_hf(
         for p in prompts
     ]
     outputs: list[str] = []
+    metas: list[dict[str, Any]] = []
     bs = max(1, batch_size)
     for start in range(0, len(formatted_meta), bs):
         batch_pairs = formatted_meta[start : start + bs]
@@ -2551,19 +2778,32 @@ def generate_hf(
         decoded = _decode_hf_trimmed_rows(tokenizer, trimmed_rows_1)
 
         if not use_two_phase or new_tokens.shape[1] < phase1_max or phase2_max <= 0:
-            for txt, opened in zip(decoded, unclosed_think):
+            for i, (txt, opened) in enumerate(zip(decoded, unclosed_think)):
                 if opened and "</think>" not in txt.lower():
                     outputs.append("<think>\n" + txt)
                 else:
                     outputs.append(txt)
+                metas.append(
+                    {
+                        "forced_close": False,
+                        "hit_stop": bool(hit_stop_1[i]),
+                        "gen_len": int(len(trimmed_rows_1[i])),
+                    }
+                )
             continue
 
         # Phase 2: continue unfinished items using exact token-ID concatenation
         # (prompt_ids_i + gen1_ids_i [+ close_tag_ids]) to avoid BPE boundary corruption.
         batch_out: list[str] = [""] * len(batch_pairs)
+        batch_meta: list[dict[str, Any]] = [
+            {"forced_close": False, "hit_stop": False, "gen_len": 0}
+            for _ in batch_pairs
+        ]
         cont_indices: list[int] = []
         cont_id_seqs: list[list[int]] = []
         cont_prefixes: list[str] = []
+        cont_forced: list[bool] = []
+        cont_gen_lens: list[int] = []
 
         input_ids_cpu = input_ids.tolist()
         attn_mask_cpu = attention_mask.tolist()
@@ -2577,6 +2817,11 @@ def generate_hf(
                     batch_out[i] = "<think>\n" + txt1
                 else:
                     batch_out[i] = txt1
+                batch_meta[i] = {
+                    "forced_close": False,
+                    "hit_stop": True,
+                    "gen_len": int(len(gen1_ids)),
+                }
                 continue
 
             prompt_ids_i = [
@@ -2589,9 +2834,13 @@ def generate_hf(
                 cont_prefixes.append(
                     ("<think>\n" if opened else "") + txt1 + close_tag_str
                 )
+                cont_forced.append(True)
+                cont_gen_lens.append(len(gen1_ids) + len(close_tag_ids))
             else:
                 cont_id_seqs.append(prompt_ids_i + gen1_ids)
                 cont_prefixes.append(txt1)
+                cont_forced.append(False)
+                cont_gen_lens.append(len(gen1_ids))
             cont_indices.append(i)
 
         if cont_indices:
@@ -2617,15 +2866,31 @@ def generate_hf(
                 **gen_kwargs,
             )
             new_tokens_2 = gen_ids_2[:, prompt_len_2:]
-            trimmed_rows_2 = [
-                _trim_hf_generated_row(new_tokens_2[j].tolist(), stop_ids, pad_id)[0]
+            trimmed_pairs_2 = [
+                _trim_hf_generated_row(new_tokens_2[j].tolist(), stop_ids, pad_id)
                 for j in range(new_tokens_2.shape[0])
             ]
+            trimmed_rows_2 = [p[0] for p in trimmed_pairs_2]
             decoded_2 = _decode_hf_trimmed_rows(tokenizer, trimmed_rows_2)
-            for idx_local, prefix_txt, txt2 in zip(cont_indices, cont_prefixes, decoded_2):
+            for idx_local, prefix_txt, txt2, (ids2, stopped2), forced_flag, base_len in zip(
+                cont_indices,
+                cont_prefixes,
+                decoded_2,
+                trimmed_pairs_2,
+                cont_forced,
+                cont_gen_lens,
+            ):
                 batch_out[idx_local] = prefix_txt + txt2
+                batch_meta[idx_local] = {
+                    "forced_close": bool(forced_flag),
+                    "hit_stop": bool(stopped2),
+                    "gen_len": int(base_len + len(ids2)),
+                }
 
         outputs.extend(batch_out)
+        metas.extend(batch_meta)
+    if collect_meta:
+        return outputs, metas
     return outputs
 
 
@@ -2634,22 +2899,65 @@ def generate_hf(
 # ---------------------------------------------------------------------------
 
 
+def _unpack_generation_output(out: Any) -> tuple[list[str], Optional[list[dict[str, Any]]]]:
+    """Unpack generate_custom/generate_hf output: texts or (texts, row_meta)."""
+    if (
+        isinstance(out, tuple)
+        and len(out) == 2
+        and isinstance(out[0], list)
+        and isinstance(out[1], list)
+    ):
+        return out[0], out[1]
+    return out, None
+
+
+def _row_meta_at(
+    row_meta: Optional[list[dict[str, Any]]], idx: int
+) -> dict[str, Any]:
+    if row_meta is not None and 0 <= idx < len(row_meta) and isinstance(row_meta[idx], dict):
+        return row_meta[idx]
+    return {}
+
+
 def score_task_outputs(
     task: str,
     items: list[ReasoningItem],
     raw_outputs: list[str],
     seconds: float,
     save_preds: bool = False,
+    row_meta: Optional[list[dict[str, Any]]] = None,
 ) -> dict[str, Any]:
     correct = 0
     extracted_count = 0
     n_think_open = 0
     n_think_unclosed = 0
+    n_forced_close = 0
+    n_hit_stop = 0
+    n_hit_stop_known = 0
+    n_gen_len_known = 0
+    gen_len_sum = 0
     preds: list[dict[str, Any]] = []
-    for item, raw in zip(items, raw_outputs):
+    for idx, (item, raw) in enumerate(zip(items, raw_outputs)):
+        meta = _row_meta_at(row_meta, idx)
+        forced_close = bool(meta.get("forced_close", False))
+        hit_stop = meta.get("hit_stop")
+        gen_len = meta.get("gen_len")
         opens, unclosed = think_block_counts(raw)
-        n_think_open += 1 if opens else 0
-        n_think_unclosed += unclosed
+        row_opened = bool(opens) or forced_close
+        # Harness-forced `</think>` closures are NOT model-closed think blocks:
+        # exclude them from closed_think_rate and report forced_close_rate separately.
+        row_unclosed = bool(unclosed) or forced_close
+        n_think_open += 1 if row_opened else 0
+        n_think_unclosed += 1 if row_unclosed else 0
+        if forced_close:
+            n_forced_close += 1
+        if hit_stop is not None:
+            n_hit_stop_known += 1
+            if bool(hit_stop):
+                n_hit_stop += 1
+        if gen_len is not None:
+            n_gen_len_known += 1
+            gen_len_sum += int(gen_len)
         pred = extract_answer(task, raw, options=item.options)
         if pred is not None:
             extracted_count += 1
@@ -2659,11 +2967,17 @@ def score_task_outputs(
         if save_preds:
             preds.append(
                 {
+                    "task": task,
+                    "idx": int(idx),
                     "id": item.item_id,
+                    "gold": item.target,
                     "target": item.target,
                     "pred": pred,
-                    "correct": ok,
+                    "correct": bool(ok),
                     "raw": raw,
+                    "forced_close": forced_close,
+                    "hit_stop": (bool(hit_stop) if hit_stop is not None else None),
+                    "gen_len": (int(gen_len) if gen_len is not None else None),
                 }
             )
     n = len(items)
@@ -2674,10 +2988,8 @@ def score_task_outputs(
         "acc": correct / max(1, n),
         "extract_rate": extracted_count / max(1, n),
         "extracted": extracted_count,
-        # Fraction of think-opening responses that CLOSED their <think> block
-        # (vacuous 1.0 when no response opened one). Logged separately from
-        # extract_rate: unclosed-think answers can still be salvaged by the
-        # extractor, so extraction success must not hide format failures.
+        # Fraction of think-opening responses CLOSED by the model itself (vacuous
+        # 1.0 when no response opened one); harness-forced closures are excluded.
         "closed_think_rate": (
             (n_think_open - n_think_unclosed) / max(1, n_think_open)
             if n_think_open
@@ -2685,6 +2997,13 @@ def score_task_outputs(
         ),
         "n_think_open": n_think_open,
         "n_think_unclosed": n_think_unclosed,
+        "n_forced_close": n_forced_close,
+        "forced_close_rate": (
+            n_forced_close / max(1, n_think_open) if n_think_open else 0.0
+        ),
+        "n_hit_stop": n_hit_stop,
+        "hit_stop_rate": (n_hit_stop / n_hit_stop_known) if n_hit_stop_known else 0.0,
+        "mean_gen_len": (gen_len_sum / n_gen_len_known) if n_gen_len_known else 0.0,
         # Addendum (b): accuracy conditioned on successful extraction.
         "acc_given_extracted": (correct / extracted_count) if extracted_count > 0 else 0.0,
         "seconds": round(seconds, 2),
@@ -2776,8 +3095,10 @@ def _answers_equivalent(task: str, a: str, b: str) -> bool:
 
 
 def _rollout_hygiene_ok(raw: str) -> bool:
-    """Hygiene gate for one sampled rollout: non-empty after strip_thinking and no degenerate repetition loop."""
-    if not strip_thinking(raw):
+    """Hygiene gate for one sampled rollout: non-empty after strip_thinking (salvaging
+    unclosed-think explicit answers, matching single-sample extraction) and no
+    degenerate repetition loop."""
+    if not (strip_thinking(raw) or strip_thinking(raw, salvage_unclosed=True)):
         return False
     try:
         from reasoning_tasks import detect_repetition_loop
@@ -2862,24 +3183,86 @@ def vote_sampled_answers(
     return results
 
 
+def _pass_at_k_estimate(n: int, c: int, k: int) -> float:
+    if n <= 0 or k <= 0:
+        return 0.0
+    k = min(int(k), int(n))
+    c = max(0, min(int(c), int(n)))
+    if c == 0:
+        return 0.0
+    if n - c < k:
+        return 1.0
+    return 1.0 - (math.comb(n - c, k) / math.comb(n, k))
+
+
 def score_task_outputs_self_consistency(
     task: str,
     items: list[ReasoningItem],
     sampled_outputs: list[list[str]],
     seconds: float,
     save_preds: bool = False,
+    round_meta: Optional[list[Optional[list[dict[str, Any]]]]] = None,
 ) -> dict[str, Any]:
-    """Score majority-vote self-consistency predictions (see vote_sampled_answers)."""
+    """Score majority-vote self-consistency predictions (see vote_sampled_answers).
+
+    Also reports pass@k (unbiased estimator, k=1..N), per-round accuracy and
+    forced-close / stop / generation-length counters per row.
+    """
     votes = vote_sampled_answers(task, items, sampled_outputs)
     correct = 0
     extracted_count = 0
     n_think_open = 0
     n_think_unclosed = 0
-    for round_outputs in sampled_outputs:
-        for raw in round_outputs:
+    n_forced_close = 0
+    n_hit_stop = 0
+    n_hit_stop_known = 0
+    n_gen_len_known = 0
+    gen_len_sum = 0
+    n_rounds = len(sampled_outputs)
+    n_items = len(items)
+    item_forced_list: list[list[bool]] = [[] for _ in range(n_items)]
+    item_hit_list: list[list[Optional[bool]]] = [[] for _ in range(n_items)]
+    item_gen_list: list[list[Optional[int]]] = [[] for _ in range(n_items)]
+    for r, round_outputs in enumerate(sampled_outputs):
+        rmeta = (
+            round_meta[r]
+            if round_meta is not None and r < len(round_meta)
+            else None
+        )
+        for i, raw in enumerate(round_outputs):
+            meta = _row_meta_at(rmeta, i)
+            forced_close = bool(meta.get("forced_close", False))
+            hit_stop = meta.get("hit_stop")
+            gen_len = meta.get("gen_len")
             opens, unclosed = think_block_counts(raw)
-            n_think_open += 1 if opens else 0
-            n_think_unclosed += unclosed
+            row_opened = bool(opens) or forced_close
+            row_unclosed = bool(unclosed) or forced_close
+            n_think_open += 1 if row_opened else 0
+            n_think_unclosed += 1 if row_unclosed else 0
+            if forced_close:
+                n_forced_close += 1
+            if hit_stop is not None:
+                n_hit_stop_known += 1
+                if bool(hit_stop):
+                    n_hit_stop += 1
+            if gen_len is not None:
+                n_gen_len_known += 1
+                gen_len_sum += int(gen_len)
+            item_forced_list[i].append(forced_close)
+            item_hit_list[i].append(bool(hit_stop) if hit_stop is not None else None)
+            item_gen_list[i].append(int(gen_len) if gen_len is not None else None)
+    item_correct_counts: list[int] = []
+    per_round_correct: list[int] = [0] * n_rounds
+    for i, item in enumerate(items):
+        c_ok = 0
+        for r in range(n_rounds):
+            raw = sampled_outputs[r][i]
+            pred_r = extract_answer(task, raw, options=item.options)
+            ok_r = is_correct(task, pred_r, item.target)
+            if ok_r:
+                c_ok += 1
+                per_round_correct[r] += 1
+        item_correct_counts.append(c_ok)
     n_ties = 0
     n_no_vote = 0
     n_filtered = 0
@@ -2900,25 +3283,32 @@ def score_task_outputs_self_consistency(
         if save_preds:
             preds.append(
                 {
+                    "task": task,
+                    "idx": int(item_idx),
                     "id": item.item_id,
+                    "gold": item.target,
                     "target": item.target,
                     "pred": pred,
-                    "correct": ok,
+                    "correct": bool(ok),
                     "votes": v["votes"],
                     "n_valid": v["n_valid"],
                     "n_filtered": v["n_filtered"],
                     "winner_count": v["winner_count"],
                     "tie": v["tie"],
                     "samples": [round_outputs[item_idx] for round_outputs in sampled_outputs],
+                    "forced_close": item_forced_list[item_idx],
+                    "hit_stop": item_hit_list[item_idx],
+                    "gen_len": item_gen_list[item_idx],
                 }
             )
     n = len(items)
-    n_rounds = len(sampled_outputs)
     res: dict[str, Any] = {
         "task": task,
         "n": n,
         "correct": correct,
         "acc": correct / max(1, n),
+        "maj_at_k": correct / max(1, n),
+        "maj@k": correct / max(1, n),
         "extract_rate": extracted_count / max(1, n),
         "extracted": extracted_count,
         "closed_think_rate": (
@@ -2928,6 +3318,13 @@ def score_task_outputs_self_consistency(
         ),
         "n_think_open": n_think_open,
         "n_think_unclosed": n_think_unclosed,
+        "n_forced_close": n_forced_close,
+        "forced_close_rate": (
+            n_forced_close / max(1, n_think_open) if n_think_open else 0.0
+        ),
+        "n_hit_stop": n_hit_stop,
+        "hit_stop_rate": (n_hit_stop / n_hit_stop_known) if n_hit_stop_known else 0.0,
+        "mean_gen_len": (gen_len_sum / n_gen_len_known) if n_gen_len_known else 0.0,
         # Addendum (b): accuracy conditioned on successful extraction.
         "acc_given_extracted": (correct / extracted_count) if extracted_count > 0 else 0.0,
         "seconds": round(seconds, 2),
@@ -2936,7 +3333,20 @@ def score_task_outputs_self_consistency(
         "n_no_vote": n_no_vote,
         "n_filtered": n_filtered,
         "mean_winner_votes": (winner_votes_sum / n) if n else 0.0,
+        "per_round_acc": [
+            c / max(1, n) for c in per_round_correct
+        ],
     }
+    pass_by_k = {
+        k: sum(_pass_at_k_estimate(n_rounds, c, k) for c in item_correct_counts)
+        / max(1, n)
+        for k in range(1, max(1, n_rounds) + 1)
+    }
+    res["pass_at_1"] = pass_by_k.get(1, 0.0)
+    res["pass_at_k"] = pass_by_k.get(n_rounds, res["pass_at_1"])
+    res["pass@1"] = res["pass_at_1"]
+    res["pass@k"] = res["pass_at_k"]
+    res["pass_at_k_by_k"] = {str(k): float(v) for k, v in pass_by_k.items()}
     if save_preds:
         res["predictions"] = preds
     return res
@@ -2974,9 +3384,12 @@ def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
     )
     p.add_argument(
         "--loopcd-early-loop",
-        type=int,
+        type=eval_probes.parse_early_loop_spec,
         default=1,
-        help="1-indexed early reference loop b in [1, num_loops-1] for LoopCD (default: 1)",
+        help=(
+            "1-indexed early reference loop b in [1, num_loops-1] for LoopCD, "
+            "or 'mid' for R//2 (0-based; 1-based b=R//2+1) (default: 1)"
+        ),
     )
     p.add_argument(
         "--loopcd-alpha",
@@ -3009,10 +3422,12 @@ def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
         "--loopcd-anchor",
         type=str,
         default="auto",
-        choices=["auto", "fixed", "mid"],
+        choices=["auto", "fixed", "mid", "supervised"],
         help=(
             "LoopCD early anchor: 'fixed' uses --loopcd-early-loop as-is, 'mid' uses "
-            "early_loop = R//2 + 1 (1-based off-by-one fix), 'auto' = 'mid' when "
+            "early_loop = R//2 + 1 (1-based off-by-one fix), 'supervised' anchors at "
+            "the first v4-supervised early exit (early_loop=2 -> r=1; r=0 is "
+            "unsupervised under v4 r_min_sup=1), 'auto' = 'mid' when "
             "--loopcd-adaptive else 'fixed' (default: auto)"
         ),
     )
@@ -3219,60 +3634,75 @@ def main(argv: Optional[list[str]] = None) -> dict[str, Any]:
                 t0 = time.perf_counter()
                 n_samples = max(1, int(args.samples))
                 sampled_rounds: list[list[str]] = []
+                sampled_metas: list[Optional[list[dict[str, Any]]]] = []
                 for round_idx in range(n_samples):
                     if n_samples > 1:
                         # deterministic but distinct RNG stream per round
                         torch.manual_seed(int(args.seed) + 1000003 * round_idx)
-                    sampled_rounds.append(
-                        generate_custom(
-                            model=model,
-                            tokenizer=tokenizer,
-                            prompts=[it.prompt for it in items],
-                            max_new_tokens=args.max_new_tokens,
-                            max_think_tokens=args.max_think_tokens,
-                            max_seq_len=cfg.max_seq_len,
-                            num_loops=n_loops if cfg.is_looped else None,
-                            batch_size=args.batch_size,
-                            device=device,
-                            autocast_ctx=autocast_ctx,
-                            loopcd_mode=args.loopcd_mode,
-                            loopcd_early_loop=args.loopcd_early_loop,
-                            loopcd_alpha=args.loopcd_alpha,
-                            loopcd_beta=args.loopcd_beta,
-                            temperature=args.temperature,
-                            top_p=args.top_p,
-                            top_k=args.top_k,
-                            min_p=args.min_p,
-                            repetition_penalty=args.repetition_penalty,
-                            dry_multiplier=args.dry_multiplier,
-                            dry_base=args.dry_base,
-                            dry_allowed_length=args.dry_allowed_length,
-                            dry_range=args.dry_range,
-                            xtc_probability=args.xtc_probability,
-                            xtc_threshold=args.xtc_threshold,
-                            think_loop_breaker=args.think_loop_breaker,
-                            think_loop_window=args.think_loop_window,
-                            think_loop_threshold=args.think_loop_threshold,
-                            think_loop_streak=args.think_loop_streak,
-                            loopcd_adaptive=args.loopcd_adaptive,
-                            loopcd_tau=args.loopcd_tau,
-                            loopcd_anchor=args.loopcd_anchor,
-                            cudagraph_decode=bool(args.cudagraph_decode),
-                            decode_runner=eval_decode_runner,
-                        )
+                    gen_out = generate_custom(
+                        model=model,
+                        tokenizer=tokenizer,
+                        prompts=[it.prompt for it in items],
+                        max_new_tokens=args.max_new_tokens,
+                        max_think_tokens=args.max_think_tokens,
+                        max_seq_len=cfg.max_seq_len,
+                        num_loops=n_loops if cfg.is_looped else None,
+                        batch_size=args.batch_size,
+                        device=device,
+                        autocast_ctx=autocast_ctx,
+                        loopcd_mode=args.loopcd_mode,
+                        loopcd_early_loop=args.loopcd_early_loop,
+                        loopcd_alpha=args.loopcd_alpha,
+                        loopcd_beta=args.loopcd_beta,
+                        temperature=args.temperature,
+                        top_p=args.top_p,
+                        top_k=args.top_k,
+                        min_p=args.min_p,
+                        repetition_penalty=args.repetition_penalty,
+                        dry_multiplier=args.dry_multiplier,
+                        dry_base=args.dry_base,
+                        dry_allowed_length=args.dry_allowed_length,
+                        dry_range=args.dry_range,
+                        xtc_probability=args.xtc_probability,
+                        xtc_threshold=args.xtc_threshold,
+                        think_loop_breaker=args.think_loop_breaker,
+                        think_loop_window=args.think_loop_window,
+                        think_loop_threshold=args.think_loop_threshold,
+                        think_loop_streak=args.think_loop_streak,
+                        loopcd_adaptive=args.loopcd_adaptive,
+                        loopcd_tau=args.loopcd_tau,
+                        loopcd_anchor=args.loopcd_anchor,
+                        cudagraph_decode=bool(args.cudagraph_decode),
+                        decode_runner=eval_decode_runner,
+                        collect_meta=True,
                     )
+                    texts, metas = _unpack_generation_output(gen_out)
+                    sampled_rounds.append(texts)
+                    sampled_metas.append(metas)
                 dt = time.perf_counter() - t0
                 if n_samples > 1:
                     res = score_task_outputs_self_consistency(
-                        task, items, sampled_rounds, dt, save_preds=args.save_preds
+                        task,
+                        items,
+                        sampled_rounds,
+                        dt,
+                        save_preds=args.save_preds,
+                        round_meta=sampled_metas,
                     )
                 else:
                     res = score_task_outputs(
-                        task, items, sampled_rounds[0], dt, save_preds=args.save_preds
+                        task,
+                        items,
+                        sampled_rounds[0],
+                        dt,
+                        save_preds=args.save_preds,
+                        row_meta=sampled_metas[0],
                     )
                 task_results.append(res)
                 sc_tag = (
                     f" | samples={res['samples']} ties={res['n_ties']} filtered={res['n_filtered']}"
+                    f" maj@k={res.get('maj@k', res.get('maj_at_k', res['acc']))*100:5.2f}%"
+                    f" pass@k={res.get('pass@k', 0.0)*100:5.2f}%"
                     if n_samples > 1
                     else ""
                 )
@@ -3364,40 +3794,55 @@ def main(argv: Optional[list[str]] = None) -> dict[str, Any]:
             t0 = time.perf_counter()
             n_samples = max(1, int(args.samples))
             sampled_rounds: list[list[str]] = []
+            sampled_metas: list[Optional[list[dict[str, Any]]]] = []
             for round_idx in range(n_samples):
                 if n_samples > 1:
                     torch.manual_seed(int(args.seed) + 1000003 * round_idx)
-                sampled_rounds.append(
-                    generate_hf(
-                        model=model,
-                        tokenizer=tokenizer,
-                        prompts=[it.prompt for it in items],
-                        max_new_tokens=args.max_new_tokens,
-                        batch_size=args.batch_size,
-                        device=device,
-                        enable_thinking=enable_thinking,
-                        max_think_tokens=args.max_think_tokens,
-                        # legacy invocations (samples=1) keep greedy decoding even
-                        # when --temp is passed; sampling activates for N>1 only
-                        temperature=(float(args.temperature) if n_samples > 1 else 0.0),
-                        top_p=float(args.top_p),
-                        top_k=int(args.top_k),
-                        repetition_penalty=float(args.repetition_penalty),
-                        min_p=float(args.min_p),
-                    )
+                gen_out = generate_hf(
+                    model=model,
+                    tokenizer=tokenizer,
+                    prompts=[it.prompt for it in items],
+                    max_new_tokens=args.max_new_tokens,
+                    batch_size=args.batch_size,
+                    device=device,
+                    enable_thinking=enable_thinking,
+                    max_think_tokens=args.max_think_tokens,
+                    # legacy invocations (samples=1) keep greedy decoding even
+                    # when --temp is passed; sampling activates for N>1 only
+                    temperature=(float(args.temperature) if n_samples > 1 else 0.0),
+                    top_p=float(args.top_p),
+                    top_k=int(args.top_k),
+                    repetition_penalty=float(args.repetition_penalty),
+                    min_p=float(args.min_p),
+                    collect_meta=True,
                 )
+                texts, metas = _unpack_generation_output(gen_out)
+                sampled_rounds.append(texts)
+                sampled_metas.append(metas)
             dt = time.perf_counter() - t0
             if n_samples > 1:
                 res = score_task_outputs_self_consistency(
-                    task, items, sampled_rounds, dt, save_preds=args.save_preds
+                    task,
+                    items,
+                    sampled_rounds,
+                    dt,
+                    save_preds=args.save_preds,
+                    round_meta=sampled_metas,
                 )
             else:
                 res = score_task_outputs(
-                    task, items, sampled_rounds[0], dt, save_preds=args.save_preds
+                    task,
+                    items,
+                    sampled_rounds[0],
+                    dt,
+                    save_preds=args.save_preds,
+                    row_meta=sampled_metas[0],
                 )
             task_results.append(res)
             sc_tag = (
                 f" | samples={res['samples']} ties={res['n_ties']} filtered={res['n_filtered']}"
+                f" maj@k={res.get('maj@k', res.get('maj_at_k', res['acc']))*100:5.2f}%"
+                f" pass@k={res.get('pass@k', 0.0)*100:5.2f}%"
                 if n_samples > 1
                 else ""
             )

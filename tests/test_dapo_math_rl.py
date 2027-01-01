@@ -585,8 +585,8 @@ def test_partial_credit_genuine_steps_and_anti_hacking():
         "How many apples does Maya have now?",
     )
 
-    # 1. Genuine 1-step relevant progress (wrong final answer 19 != 18) -> +0.075 partial credit
-    resp_1step = "<think>\nFirst add: 15 + 8 = 23.\nThen subtract: 23 - 5 = 19.\n</think>\n#### 19"
+    # 1. Genuine 1-step relevant progress (wrong final answer 23 != 18, chain ends at stated answer) -> +0.075 partial credit
+    resp_1step = "<think>\nFirst add: 15 + 8 = 23.\n</think>\n#### 23"
     rb_1 = rt.score_grpo_response("gsm8k", resp_1step, "18", prompt=prompt, max_partial_credit=0.15)
     assert rb_1.correct is False
     assert rb_1.format_ok is True
