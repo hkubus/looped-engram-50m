@@ -276,6 +276,51 @@ class LoopedKVCache:
             self.engram_canon_history = None
             self.num_loops = None
 
+    def expand_batch(self, batch_size: int) -> "LoopedKVCache":
+        """Return a dynamic cache whose batch dimension is replicated `batch_size` times.
+
+        Used by `--prefix-share-prefill`: prefill an identical prompt once at B=1 and
+        broadcast the resulting KV/conv/Engram/document state to a group of G rollouts.
+        """
+        n = int(batch_size)
+        if n < 1:
+            raise ValueError(f"expand_batch expects batch_size >= 1, got {batch_size}")
+        if self.is_static:
+            raise RuntimeError("expand_batch is only supported for dynamic LoopedKVCache")
+
+        def _expand_row(t: torch.Tensor, expected_ndim: int | None = None) -> torch.Tensor:
+            if t.ndim < 1 or t.shape[0] != 1:
+                if t.shape[0] == n:
+                    return t.clone()
+                raise ValueError(
+                    f"expand_batch expects leading dim 1 (or {n}) on cache tensors, got {tuple(t.shape)}"
+                )
+            return t.expand(n, *t.shape[1:]).clone()
+
+        new = LoopedKVCache(max_seq_len=self.max_seq_len)
+        new.seq_len = self.seq_len
+        new.num_loops = self.num_loops
+        new._has_padding_mask = self._has_padding_mask
+        new.attention_mask = None if self.attention_mask is None else _expand_row(self.attention_mask)
+        new._kv_lens = dict(self._kv_lens)
+        for key, (kb, vb) in self._kv_bufs.items():
+            nkb = _expand_row(kb)
+            nvb = _expand_row(vb)
+            new._kv_bufs[key] = (nkb, nvb)
+            view_len = self.kv[key][0].shape[2] if key in self.kv else self._kv_lens.get(key, self.seq_len)
+            new.kv[key] = (nkb[:, :, :view_len, :], nvb[:, :, :view_len, :])
+        for key, state in self.conv_states.items():
+            new.conv_states[key] = _expand_row(state)
+        for key, state in self.conv_eot_states.items():
+            new.conv_eot_states[key] = _expand_row(state)
+        if self.engram_canon_history is not None:
+            new.engram_canon_history = _expand_row(self.engram_canon_history)
+        if self.doc_ids is not None:
+            new.doc_ids = _expand_row(self.doc_ids)
+        if self.doc_id_base is not None:
+            new.doc_id_base = _expand_row(self.doc_id_base)
+        return new
+
     def update_kv(
         self, key: tuple[Any, ...], k: torch.Tensor, v: torch.Tensor
     ) -> tuple[torch.Tensor, torch.Tensor]:
@@ -544,6 +589,7 @@ class ModelOutput:
     final_quad_hidden: Optional[torch.Tensor] = None
     loopcd_early_hidden: Optional[torch.Tensor] = None
     loopcd_early_quad: Optional[torch.Tensor] = None
+    self_distill_loss: Optional[torch.Tensor] = None
     past_key_values: Optional[LoopedKVCache] = None
 
 
@@ -3561,6 +3607,7 @@ class PlainTransformer(BaseFactorizedLM):
         attention_mask: Optional[torch.Tensor] = None,
         position_ids: Optional[torch.Tensor] = None,
         min_exit_r: Optional[int] = None,  # ignored for plain_50m; uniform API
+        doc_boundary_token_ids: Optional[int | Sequence[int]] = None,
     ) -> ModelOutput:
         _, T = input_ids.shape
         cache = past_key_values
@@ -3575,13 +3622,19 @@ class PlainTransformer(BaseFactorizedLM):
         eot_mask_p: Optional[torch.Tensor] = None
         if bool(getattr(self.cfg, "use_eot_doc_mask", False)):
             eot_ids_p = self.cfg.resolved_eot_token_ids()
+            if doc_boundary_token_ids is not None:
+                if isinstance(doc_boundary_token_ids, int):
+                    eot_ids_p = (int(doc_boundary_token_ids),)
+                else:
+                    eot_ids_p = tuple(int(x) for x in doc_boundary_token_ids)
             # P2-20 (r2): fail loudly if the flag resolved to no EOT IDs (e.g.
             # the cfg was mutated after __post_init__ validation) instead of
             # silently skipping the doc-mask path.
             if not eot_ids_p:
                 raise ValueError(
-                    "use_eot_doc_mask=True but resolved_eot_token_ids() is empty; "
-                    "set eot_token_id or a non-empty eot_token_ids."
+                    "use_eot_doc_mask=True but resolved_eot_token_ids() is empty and no "
+                    "explicit doc_boundary_token_ids were provided; set eot_token_id / "
+                    "eot_token_ids or pass doc_boundary_token_ids."
                 )
             eot_mask_p = build_eot_mask(input_ids, eot_ids_p)
             if eot_mask_p is not None:
@@ -3905,14 +3958,85 @@ class LoopedTransformer(BaseFactorizedLM):
         if self.prelude_gate is not None:
             nn.init.constant_(self.prelude_gate.gate_proj.bias, -1.0)
 
+    def _chunked_exit_self_distill_kl(
+        self,
+        h_student: torch.Tensor,
+        q_student: Optional[torch.Tensor],
+        h_teacher: torch.Tensor,
+        q_teacher: Optional[torch.Tensor],
+        targets: torch.Tensor,
+        *,
+        chunk_size: int = 256,
+    ) -> torch.Tensor:
+        """Chunked stop-gradient KL(p_teacher || p_student) over target-valid tokens.
+
+        `h_*/q_*` are embedding-space exit states (same contract as CE); the final
+        exit acts as a detached teacher for the early exit.
+        """
+        valid = targets != -100
+        if not bool(valid.any()):
+            return torch.zeros((), dtype=torch.float32, device=h_student.device)
+        hs = h_student.reshape(-1, h_student.shape[-1])[valid.reshape(-1)]
+        ht = h_teacher.reshape(-1, h_teacher.shape[-1])[valid.reshape(-1)].detach()
+        qs = (
+            q_student.reshape(-1, q_student.shape[-1])[valid.reshape(-1)]
+            if q_student is not None
+            else None
+        )
+        qt = (
+            q_teacher.reshape(-1, q_teacher.shape[-1])[valid.reshape(-1)].detach()
+            if q_teacher is not None
+            else None
+        )
+        n = hs.shape[0]
+        cs = max(1, int(chunk_size))
+        total = torch.zeros((), dtype=torch.float32, device=hs.device)
+        count = 0
+        for start in range(0, n, cs):
+            end = min(start + cs, n)
+            ls = self._project_logits_from_emb(
+                hs[start:end], qs[start:end] if qs is not None else None
+            ).float()
+            with torch.no_grad():
+                lt = self._project_logits_from_emb(
+                    ht[start:end], qt[start:end] if qt is not None else None
+                ).float()
+            log_ps = torch.log_softmax(ls, dim=-1)
+            log_pt = torch.log_softmax(lt, dim=-1)
+            kl = (log_pt.exp() * (log_pt - log_ps)).sum(dim=-1)
+            total = total + kl.sum()
+            count += int(kl.numel())
+        return total / float(max(1, count))
+
     def _get_exit_weights(self, num_loops: int) -> list[float]:
+        """Return normalized per-exit supervision weights for `num_loops` exits.
+
+        When `len(cfg.exit_weights) == num_loops` the configured weights are used
+        verbatim. For a different loop count the configured profile is treated as a
+        piecewise-linear function of normalized depth `u = r / (R - 1)` and sampled
+        onto the target grid, so R != len(exit_weights) smooths/extends the schedule
+        instead of switching to a steep geometric ramp (P1-24: r=1 weight dropped 19x
+        between R=4 and R=8 under the old fallback).
+        """
         if num_loops == 1:
             return [1.0]
-        if len(self.cfg.exit_weights) == num_loops:
-            raw = list(self.cfg.exit_weights)
+        cfg_w = [float(w) for w in self.cfg.exit_weights]
+        if len(cfg_w) == num_loops:
+            raw = list(cfg_w)
+        elif not cfg_w:
+            raw = [1.0] * num_loops
+        elif len(cfg_w) == 1:
+            raw = [cfg_w[0]] * num_loops
         else:
-            # Smooth geometric ramp emphasizing the final loop.
-            raw = [2.0 ** i for i in range(num_loops)]
+            n_src = len(cfg_w)
+            raw = []
+            for r in range(num_loops):
+                u = float(r) / float(num_loops - 1)
+                pos = u * float(n_src - 1)
+                lo = int(math.floor(pos))
+                hi = min(lo + 1, n_src - 1)
+                frac = pos - float(lo)
+                raw.append(cfg_w[lo] * (1.0 - frac) + cfg_w[hi] * frac)
         r_min_sup = max(0, int(getattr(self.cfg, "r_min_sup", 0)))
         if r_min_sup > 0 and r_min_sup < num_loops:
             for i in range(r_min_sup):
@@ -4000,16 +4124,19 @@ class LoopedTransformer(BaseFactorizedLM):
         return_final_hidden: bool = False,
         deep_supervision: str = "full",
         aux_exit: int | torch.Tensor = -1,
+        aux_exit_weight: Optional[float] = None,
+        aux_self_distill_weight: float = 0.0,
         past_key_values: Optional[LoopedKVCache] = None,
         use_cache: bool = False,
         loopcd_mode: str = "none",
-        loopcd_early_loop: int = 1,
+        loopcd_early_loop: int | str = 1,
         loopcd_alpha: float = 0.0,
         loopcd_beta: float = 0.0,
         loopcd_mask_plausibility: bool = False,
         attention_mask: Optional[torch.Tensor] = None,
         position_ids: Optional[torch.Tensor] = None,
         min_exit_r: Optional[int] = None,
+        doc_boundary_token_ids: Optional[int | Sequence[int]] = None,
     ) -> ModelOutput:
         _, T = input_ids.shape
         R = self.cfg.default_num_loops if num_loops is None else int(num_loops)
@@ -4048,7 +4175,18 @@ class LoopedTransformer(BaseFactorizedLM):
         loopcd_active = (loopcd_mode != "none") and (
             loopcd_alpha > 0.0 or (loopcd_mode == "logits" and loopcd_beta > 0.0)
         )
-        loopcd_early_r = int(loopcd_early_loop) - 1
+        if isinstance(loopcd_early_loop, str):
+            if loopcd_early_loop == "mid":
+                # 0-based mid anchor: R // 2 (eval_probes.resolve_early_loop uses
+                # 1-based R//2 + 1 for the same token).
+                loopcd_early_r = R // 2
+            else:
+                raise ValueError(
+                    "loopcd_early_loop must be an int or 'mid', got "
+                    f"{loopcd_early_loop!r}"
+                )
+        else:
+            loopcd_early_r = int(loopcd_early_loop) - 1
         if loopcd_active:
             # Clamp instead of raising: with R=2 there is no valid early loop in
             # [1, R-1]; fall back to the earliest loop (r=0) so eval/scoring with
@@ -4098,15 +4236,29 @@ class LoopedTransformer(BaseFactorizedLM):
         use_v_res = self.v_res_lambdas is not None
         nope_set = set(getattr(self.cfg, "nope_layer_indices", ()))
         eot_ids = self.cfg.resolved_eot_token_ids()
+        doc_boundary_ids: tuple[int, ...] = ()
+        if doc_boundary_token_ids is not None:
+            if isinstance(doc_boundary_token_ids, int):
+                doc_boundary_ids = (int(doc_boundary_token_ids),)
+            else:
+                doc_boundary_ids = tuple(int(x) for x in doc_boundary_token_ids)
+        elif bool(getattr(self.cfg, "use_eot_doc_mask", False)):
+            doc_boundary_ids = tuple(eot_ids)
         # P2-20 (r2): fail loudly when use_eot_doc_mask=True resolves to no IDs.
-        if bool(getattr(self.cfg, "use_eot_doc_mask", False)) and not eot_ids:
+        if bool(getattr(self.cfg, "use_eot_doc_mask", False)) and not doc_boundary_ids:
             raise ValueError(
-                "use_eot_doc_mask=True but resolved_eot_token_ids() is empty; "
-                "set eot_token_id or a non-empty eot_token_ids."
+                "use_eot_doc_mask=True but resolved_eot_token_ids() is empty and no "
+                "explicit doc_boundary_token_ids were provided; set eot_token_id / "
+                "eot_token_ids or pass doc_boundary_token_ids."
             )
         eot_mask = build_eot_mask(input_ids, eot_ids)
         if eot_mask is not None and cur_attn_mask is not None:
             eot_mask = eot_mask & cur_attn_mask
+        doc_boundary_mask: Optional[torch.Tensor] = None
+        if bool(getattr(self.cfg, "use_eot_doc_mask", False)) and doc_boundary_ids:
+            doc_boundary_mask = build_eot_mask(input_ids, doc_boundary_ids)
+            if doc_boundary_mask is not None and cur_attn_mask is not None:
+                doc_boundary_mask = doc_boundary_mask & cur_attn_mask
         # Hoist EOT tap bitmask once per forward and thread it down into Canon-A/C convs.
         use_canon_ac = bool(getattr(self.cfg, "use_canon_ac", False))
         eot_bitmask = (
@@ -4120,9 +4272,9 @@ class LoopedTransformer(BaseFactorizedLM):
         # unsupported cache modes raise instead of leaking cross-doc attention.
         flex_block_mask: Any = None
         doc_ids_cur: Optional[torch.Tensor] = None
-        if bool(getattr(self.cfg, "use_eot_doc_mask", False)) and eot_mask is not None:
+        if bool(getattr(self.cfg, "use_eot_doc_mask", False)) and doc_boundary_mask is not None:
             sdpa_attn_mask, flex_block_mask, doc_ids_cur = _resolve_eot_doc_mask(
-                input_ids, eot_mask, cache, sdpa_attn_mask, cur_attn_mask
+                input_ids, doc_boundary_mask, cache, sdpa_attn_mask, cur_attn_mask
             )
 
         h = self.embed_tokens(input_ids)
@@ -4324,6 +4476,9 @@ class LoopedTransformer(BaseFactorizedLM):
         # never supervised); enforced model-side because train_sft samples aux_exit in
         # [0, R-2] without honoring it.
         r_min_sup = max(0, int(getattr(self.cfg, "r_min_sup", 0)))
+        default_aux_exit_weight = (
+            0.3 if aux_exit_weight is None else float(aux_exit_weight)
+        )
 
         core_inject_idx = self.cfg.engram_core_layer_idx
         max_trained = (
@@ -4683,7 +4838,7 @@ class LoopedTransformer(BaseFactorizedLM):
                     and r == aux_exit
                 ):
                     want_loss = True
-                    w_r = 0.3
+                    w_r = float(default_aux_exit_weight)
                 else:
                     want_loss = False
                     w_r = None
@@ -4898,8 +5053,8 @@ class LoopedTransformer(BaseFactorizedLM):
                         )
 
         if cache is not None:
-            if doc_ids_cur is not None and eot_mask is not None:
-                cache.append_doc_ids(doc_ids_cur, eot_mask)
+            if doc_ids_cur is not None and doc_boundary_mask is not None:
+                cache.append_doc_ids(doc_ids_cur, doc_boundary_mask)
             cache.advance(T)
             if cache.is_static:
                 cache._in_static_decode = False
@@ -4937,7 +5092,10 @@ class LoopedTransformer(BaseFactorizedLM):
             )
             # P1-3b: enforce the cfg.r_min_sup lower bound on aux exits (v4: r_min_sup=1
             # so exit 0 is never supervised), matching _get_exit_weights / train.py.
-            aux_valid_w = ((aux_exit >= r_min_sup) & (aux_exit < R - 1)).to(dtype=torch.float32) * 0.3
+            aux_valid_w = (
+                ((aux_exit >= r_min_sup) & (aux_exit < R - 1)).to(dtype=torch.float32)
+                * float(default_aux_exit_weight)
+            )
             pending_ce.insert(0, (aux_valid_w, h_emb_aux, q_emb_aux, False))
 
         # Pair pending exits to stream the 30.3 MiB vocab weight matrix ONCE per pair.
@@ -5035,6 +5193,50 @@ class LoopedTransformer(BaseFactorizedLM):
             exit_losses.append(loss_f.detach())
             final_loss = loss_f
 
+        self_distill_loss_t: Optional[torch.Tensor] = None
+        if (
+            float(aux_self_distill_weight) > 0.0
+            and targets is not None
+            and len(pending_ce) >= 2
+            and final_logits_ce is None
+        ):
+            # Stop-grad self-distillation KL(p_final.detach() || p_early) over valid
+            # target positions, using the same chunked vocab projection as CE.
+            final_entries = [e for e in pending_ce if bool(e[3]) and e[2] is not None]
+            early_entries = []
+            for e in pending_ce:
+                if bool(e[3]) or e[2] is None:
+                    continue
+                w_e = e[0]
+                if isinstance(w_e, torch.Tensor):
+                    # tensor aux weight carries the r_min_sup validity mask
+                    if float(torch.max(w_e.detach()).item()) <= 0.0:
+                        continue
+                elif float(w_e) <= 0.0:
+                    continue
+                early_entries.append(e)
+            if final_entries and early_entries:
+                ft_h, ft_q = final_entries[-1][1], final_entries[-1][2]
+                kl_terms = []
+                for _w_e, eh, eq, _is_last in early_entries:
+                    kl_terms.append(
+                        self._chunked_exit_self_distill_kl(
+                            eh,
+                            eq,
+                            ft_h,
+                            ft_q,
+                            targets,
+                            chunk_size=min(max(1, int(self.cfg.ce_chunk_size)), 256),
+                        )
+                    )
+                kl_mean = kl_terms[0] if len(kl_terms) == 1 else torch.stack(kl_terms).mean()
+                self_distill_loss_t = kl_mean * float(aux_self_distill_weight)
+                total_loss = (
+                    self_distill_loss_t
+                    if total_loss is None
+                    else (total_loss + self_distill_loss_t)
+                )
+
         return ModelOutput(
             logits=final_logits,
             loss=total_loss,
@@ -5059,6 +5261,7 @@ class LoopedTransformer(BaseFactorizedLM):
                 if (loopcd_active and loopcd_mode == "logits" and return_final_hidden)
                 else None
             ),
+            self_distill_loss=self_distill_loss_t,
             past_key_values=cache if use_cache else None,
         )
 
@@ -5570,6 +5773,11 @@ class CUDAGraphDecodeRunner:
         self._entries: OrderedDict[tuple[Any, ...], _DecodeGraphEntry] = OrderedDict()
         self._active_entry: Optional[_DecodeGraphEntry] = None
         self._weight_ptrs: Optional[tuple[Any, ...]] = None
+        # P2-14: per-token decode_step can skip the Quad-RBF refresh and full
+        # parameter-pointer snapshot unless weights may have changed since the last
+        # sync. Set by sync_weights()/invalidate_graphs()/clear() and cleared after
+        # the next weight-sync pass.
+        self._weights_dirty: bool = True
         # Shared runner-level Quad-RBF W_h2 buffer per dtype: (buf, w_ptr, w_ver, w_mut)
         self._shared_quad_h2: dict[torch.dtype, tuple[torch.Tensor, int, int, int]] = {}
         self._graph_pool: Optional[Any] = None
@@ -5780,12 +5988,14 @@ class CUDAGraphDecodeRunner:
         self._entries.clear()
         self._active_entry = None
         self._graph_pool = None
+        self._weights_dirty = True
 
     def clear(self) -> None:
         """Release all cached decode entries, KV buffers, and shared Quad-RBF buffers."""
         self.invalidate_graphs()
         self._shared_quad_h2.clear()
         self._weight_ptrs = None
+        self._weights_dirty = True
 
     def _sync_shared_quad_h2(self, target_dtype: torch.dtype) -> Optional[torch.Tensor]:
         raw = self._raw_model
@@ -5857,6 +6067,7 @@ class CUDAGraphDecodeRunner:
         RoPE/NoPE, or Quad-RBF buffer storage address changed; False if all
         addresses remained stable.
         """
+        self._weights_dirty = True
         # Refresh existing shared Quad-RBF buffers once per dtype (in-place when
         # shape/device match) before taking the pointer snapshot.
         for dt in list(self._shared_quad_h2.keys()):
@@ -5865,12 +6076,14 @@ class CUDAGraphDecodeRunner:
         if self._weight_ptrs is not None and cur_ptrs != self._weight_ptrs:
             self.invalidate_graphs()
             self._weight_ptrs = cur_ptrs
+            self._weights_dirty = False
             return True
         if self._weight_ptrs is None:
             self._weight_ptrs = cur_ptrs
         for entry in self._entries.values():
             if entry.quad_w_h2_buf is not None:
                 self._sync_entry_quad_h2(entry, target_dtype=entry.quad_w_h2_buf.dtype)
+        self._weights_dirty = False
         return False
 
     @staticmethod
@@ -6118,6 +6331,122 @@ class CUDAGraphDecodeRunner:
             cache._in_graph_capture = False
 
     @torch.no_grad()
+    def prefill_prefix_shared(
+        self,
+        prompt_ids: torch.Tensor,
+        *,
+        group_size: int,
+        max_new_tokens: int,
+        num_loops: Optional[int] = None,
+        dtype: Optional[torch.dtype] = None,
+        loopcd_mode: str = "none",
+        loopcd_early_loop: int = 1,
+        loopcd_alpha: float = 0.0,
+        loopcd_beta: float = 0.0,
+        loopcd_mask_plausibility: bool = True,
+        return_loopcd_early: bool = False,
+    ) -> DecodeStepOutput:
+        """Prefill one prompt at B=1, then broadcast the static cache to `group_size` rows."""
+        G = int(group_size)
+        if G < 1:
+            raise ValueError(f"group_size must be >= 1, got {group_size}")
+        if tuple(prompt_ids.shape[:1]) != (1,):
+            raise ValueError(
+                "prefill_prefix_shared expects a B=1 prompt tensor of shape (1, P), got "
+                f"{tuple(prompt_ids.shape)}"
+            )
+        if G == 1:
+            return self.prefill(
+                prompt_ids,
+                max_new_tokens=max_new_tokens,
+                num_loops=num_loops,
+                dtype=dtype,
+                loopcd_mode=loopcd_mode,
+                loopcd_early_loop=loopcd_early_loop,
+                loopcd_alpha=loopcd_alpha,
+                loopcd_beta=loopcd_beta,
+                loopcd_mask_plausibility=loopcd_mask_plausibility,
+                return_loopcd_early=return_loopcd_early,
+            )
+        # Prefill B=1 first.
+        step = self.prefill(
+            prompt_ids,
+            max_new_tokens=max_new_tokens,
+            num_loops=num_loops,
+            dtype=dtype,
+            loopcd_mode=loopcd_mode,
+            loopcd_early_loop=loopcd_early_loop,
+            loopcd_alpha=loopcd_alpha,
+            loopcd_beta=loopcd_beta,
+            loopcd_mask_plausibility=loopcd_mask_plausibility,
+            return_loopcd_early=return_loopcd_early,
+        )
+        entry1 = self._active_entry
+        if entry1 is None:
+            raise RuntimeError("prefill_prefix_shared: B=1 prefill produced no active entry")
+        compute_dtype = self._resolve_compute_dtype(dtype)
+        entryG = self._get_or_create_entry(
+            batch_size=G,
+            capacity=entry1.capacity,
+            num_loops=num_loops,
+            compute_dtype=compute_dtype,
+            loopcd_mode=loopcd_mode,
+            loopcd_early_loop=loopcd_early_loop,
+            loopcd_alpha=loopcd_alpha,
+            loopcd_beta=loopcd_beta,
+            loopcd_mask_plausibility=loopcd_mask_plausibility,
+            return_loopcd_early=return_loopcd_early,
+        )
+        c1 = entry1.cache
+        cG = entryG.cache
+        cG.reset()
+        cG.set_pos_tensor(entryG.cache_pos)
+        entryG.cache_pos.copy_(entry1.cache_pos)
+
+        def _exp(t: torch.Tensor) -> torch.Tensor:
+            return t.expand(G, *t.shape[1:]).clone()
+
+        cG.num_loops = c1.num_loops
+        cG.seq_len = c1.seq_len
+        cG._has_padding_mask = c1._has_padding_mask
+        if c1.attention_mask is not None:
+            cG.attention_mask = _exp(c1.attention_mask)
+        for key, (kb, vb) in c1._kv_bufs.items():
+            nk = _exp(kb)
+            nv = _exp(vb)
+            cG._kv_bufs[key] = (nk, nv)
+            cG._kv_lens[key] = c1._kv_lens.get(key, c1.seq_len)
+            view_len = c1.kv[key][0].shape[2] if key in c1.kv else cG._kv_lens[key]
+            cG.kv[key] = (nk[:, :, :view_len, :], nv[:, :, :view_len, :])
+        for key, t in c1.conv_states.items():
+            cG.conv_states[key] = _exp(t)
+        for key, t in c1.conv_eot_states.items():
+            cG.conv_eot_states[key] = _exp(t)
+        if c1.engram_canon_history is not None:
+            cG.engram_canon_history = _exp(c1.engram_canon_history)
+        if c1._static_attn_mask is not None and cG._static_attn_mask is not None:
+            cG._static_attn_mask.copy_(c1._static_attn_mask.expand(G, -1, -1, -1))
+        if c1._static_valid_counts is not None and cG._static_valid_counts is not None:
+            cG._static_valid_counts.copy_(c1._static_valid_counts.expand(G, -1))
+        entryG.logits = _exp(step.logits)
+        if step.early_logits is not None:
+            entryG.early_logits = _exp(step.early_logits)
+        if step.final_hidden is not None:
+            entryG.final_hidden = _exp(step.final_hidden)
+        if step.early_hidden is not None:
+            entryG.early_hidden = _exp(step.early_hidden)
+        self._sync_entry_quad_h2(entryG)
+        self._evict_if_needed(keep_entry=entryG)
+        self._active_entry = entryG
+        self._weights_dirty = False
+        return DecodeStepOutput(
+            logits=entryG.logits,
+            early_logits=entryG.early_logits,
+            final_hidden=entryG.final_hidden,
+            early_hidden=entryG.early_hidden,
+        )
+
+    @torch.no_grad()
     def prefill(
         self,
         prompt_ids: torch.Tensor,
@@ -6186,6 +6515,7 @@ class CUDAGraphDecodeRunner:
 
         self._evict_if_needed(keep_entry=entry)
         self._active_entry = entry
+        self._weights_dirty = False
         return DecodeStepOutput(
             logits=logits,
             early_logits=early_logits,
@@ -6219,21 +6549,23 @@ class CUDAGraphDecodeRunner:
                 f"Static decode capacity {entry.capacity} exhausted at seq_len={entry.cache.seq_len}"
             )
 
-        self._sync_entry_quad_h2(entry)
-        cur_ptrs = self._snapshot_weight_ptrs()
-        if self._weight_ptrs is not None and cur_ptrs != self._weight_ptrs:
-            # Weight, RoPE/NoPE, or Quad-RBF buffer address changed since capture;
-            # invalidate stale graphs while keeping the active cache intact.
-            for other_key in list(self._entries.keys()):
-                if self._entries[other_key] is not entry:
-                    self._release_entry(self._entries.pop(other_key))
-            entry.graph = None
-            entry.captured = False
-            entry.capture_failed = False
-            self._graph_pool = None
-            self._weight_ptrs = cur_ptrs
-        elif self._weight_ptrs is None:
-            self._weight_ptrs = cur_ptrs
+        if self._weights_dirty:
+            self._sync_entry_quad_h2(entry)
+            cur_ptrs = self._snapshot_weight_ptrs()
+            if self._weight_ptrs is not None and cur_ptrs != self._weight_ptrs:
+                # Weight, RoPE/NoPE, or Quad-RBF buffer address changed since capture;
+                # invalidate stale graphs while keeping the active cache intact.
+                for other_key in list(self._entries.keys()):
+                    if self._entries[other_key] is not entry:
+                        self._release_entry(self._entries.pop(other_key))
+                entry.graph = None
+                entry.captured = False
+                entry.capture_failed = False
+                self._graph_pool = None
+                self._weight_ptrs = cur_ptrs
+            elif self._weight_ptrs is None:
+                self._weight_ptrs = cur_ptrs
+            self._weights_dirty = False
 
         entry.input_ids.copy_(input_ids)
         if valid_mask is not None:

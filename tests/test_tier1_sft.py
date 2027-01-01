@@ -656,14 +656,22 @@ def test_build_optimizer_embed_and_ple_groups(opt_name):
     labels = _group_names_by_param(model, opt)
     groups = {g["name"]: g for g in opt.param_groups}
 
-    # embed_no_decay holds EXACTLY the three embedding parameters
+    # A3/P1-6 split: embed_no_decay holds tok_emb.weight + vocab_bias (wd=0);
+    # emb_proj_in/out_quad are linear projections at the damped LR and inherit wd.
     assert "embed_no_decay" in groups
     embed_members = {n for n, g in labels.items() if g == "embed_no_decay"}
-    assert embed_members == EMBED_NAMES
+    assert embed_members == {"tok_emb.weight", "vocab_bias"}
     g = groups["embed_no_decay"]
     assert g["lr"] == pytest.approx(lr * 0.15)
     assert g["base_lr"] == pytest.approx(lr * 0.15)
     assert g["weight_decay"] == 0.0
+    assert "embed_decay" in groups
+    embed_decay_members = {n for n, grp in labels.items() if grp == "embed_decay"}
+    assert embed_decay_members == {"emb_proj_in.weight", "emb_proj_out_quad.weight"}
+    g_dec = groups["embed_decay"]
+    assert g_dec["lr"] == pytest.approx(lr * 0.15)
+    assert g_dec["base_lr"] == pytest.approx(lr * 0.15)
+    assert g_dec["weight_decay"] == 0.0
 
     # RMSNorms, biases and step_cond stay in the backbone no-decay group
     # (PLE-site norms/biases belong to engram_ple by design and are excluded here)

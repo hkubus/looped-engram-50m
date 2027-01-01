@@ -464,7 +464,7 @@ def test_sft_defaults_sciq_3opt_replay_and_index0_truncation_fix():
     sft_args = train_sft.parse_args([])
     assert sft_args.engram_lr_mult == 0.0
     assert math.isclose(sft_args.lr, 2e-5)
-    assert sft_args.engram_dropout == 0.0
+    assert sft_args.engram_dropout is None  # P1-6: preserve cfg default 0.1 unless overridden
 
     psr_args = psr.parse_args([])
     assert math.isclose(psr_args.reasoning_ratio, 0.50)

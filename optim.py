@@ -1196,15 +1196,16 @@ def _is_no_decay_gate_or_cond(name: str) -> bool:
     )
 
 
-# Exact parameter names routed into the optional `embed_no_decay` group when
-# build_optimizer is called with embed_lr_mult != 1.0 (SFT embedding-LR damping).
-# Verified against model.py: `tok_emb` is the token nn.Embedding and `emb_proj_in` /
-# `emb_proj_out_quad` are the (fused) input/output embedding projections. RMSNorm
-# weights, biases and `step_cond.*` are deliberately NOT matched: they must stay in
-# backbone_no_decay (scaling their LR with the embedding multiplier would be wrong).
-_EMBED_LR_PARAM_NAMES = frozenset(
-    {"tok_emb.weight", "emb_proj_in.weight", "emb_proj_out_quad.weight"}
-)
+# Exact parameter names routed into the optional embedding-LR groups when
+# build_optimizer is called with embed_lr_mult != 1.0 (SFT/GRPO embedding-LR damping).
+# `tok_emb.weight` and the optional `vocab_bias` are embedding-adjacent and use
+# wd=0; the linear `emb_proj_in` / `emb_proj_out_quad` projections get the damped LR
+# but inherit the backbone weight decay when weight_decay > 0 (they are full-rank
+# matrices, not tables). RMSNorm weights, biases and `step_cond.*` are deliberately
+# NOT matched: they stay in backbone_no_decay.
+_EMBED_NO_DECAY_PARAM_NAMES = frozenset({"tok_emb.weight", "vocab_bias"})
+_EMBED_PROJ_PARAM_NAMES = frozenset({"emb_proj_in.weight", "emb_proj_out_quad.weight"})
+_EMBED_LR_PARAM_NAMES = _EMBED_NO_DECAY_PARAM_NAMES | _EMBED_PROJ_PARAM_NAMES
 
 # Attribute prefixes of the Engram v4 multi-site PLE gates (EngramPLESite modules
 # attached in model.py). These are disjoint from the `engram_table.*` hash/uni tables
@@ -1222,18 +1223,44 @@ def _is_embed_lr_param(name: str) -> bool:
     return _strip_orig_mod(name) in _EMBED_LR_PARAM_NAMES
 
 
-def _engram_ple_param_ids(model: nn.Module) -> set[int]:
+def _is_embed_no_decay_param(name: str) -> bool:
+    """True for embedding-table parameters that must keep weight_decay=0."""
+    return _strip_orig_mod(name) in _EMBED_NO_DECAY_PARAM_NAMES
+
+
+def _is_embed_proj_param(name: str) -> bool:
+    """True for linear embedding projections that inherit backbone weight decay."""
+    return _strip_orig_mod(name) in _EMBED_PROJ_PARAM_NAMES
+
+
+def _is_loop_ctrl_param(name: str) -> bool:
+    """True for loop-control parameters damped by `loop_ctrl_lr_mult`.
+
+    Matches `step_cond.*` (ConformalG2 / FourierFiLM loop conditioners) and the
+    per-block DeltaLoop controls (`*delta_gate_*`, `*delta_loop_scale`).
+    """
+    n = _strip_orig_mod(name)
+    return (
+        n.startswith("step_cond.")
+        or n.startswith("delta_gate_")
+        or ".delta_gate_" in n
+        or n.startswith("delta_loop_scale")
+        or ".delta_loop_scale" in n
+    )
+
+
+def _engram_ple_param_ids(model: nn.Module) -> Optional[set[int]]:
     """IDs of every parameter owned by an EngramPLESite module.
 
     Lazy import (engram.py does not import optim.py, and the import happens at call
-    time) so module load order cannot create a cycle. Returns an empty set when the
-    class cannot be imported; the name-prefix fallback in _is_engram_ple_param still
-    covers the standard site attribute names in that case.
+    time) so module load order cannot create a cycle. Returns None when the class
+    cannot be imported so callers can fall back to v4-only name signatures instead
+    of accidentally matching legacy v1.5/v2 `engram_core_gate` (EngramGate) params.
     """
     try:
         from engram import EngramPLESite
     except Exception:
-        return set()
+        return None
     ids: set[int] = set()
     for mod in model.modules():
         if isinstance(mod, EngramPLESite):
@@ -1242,9 +1269,33 @@ def _engram_ple_param_ids(model: nn.Module) -> set[int]:
     return ids
 
 
-def _is_engram_ple_param(name: str, p: nn.Parameter, ple_param_ids: set[int]) -> bool:
-    """True for parameters of the Engram v4 PLE gate sites (never engram_table.*)."""
-    return id(p) in ple_param_ids or _strip_orig_mod(name).startswith(_ENGRAM_PLE_SITE_PREFIXES)
+# Fallback only used if engram.EngramPLESite cannot be imported: the v4 PLE site
+# modules have `gate_proj.*` / `out_proj.weight`; legacy v1.5/v2 EngramGate has
+# `k_proj` / `v_proj` / `dw_conv` / `h_norm` and never these names.
+_ENGRAM_PLE_FALLBACK_SUFFIXES = (
+    "gate_proj.weight",
+    "gate_proj.bias",
+    "out_proj.weight",
+)
+
+
+def _is_engram_ple_param(
+    name: str, p: nn.Parameter, ple_param_ids: Optional[set[int]]
+) -> bool:
+    """True for parameters of the Engram v4 PLE gate sites (never legacy gates/tables).
+
+    When the module inspection is available (`ple_param_ids` is not None) membership
+    is decided strictly by module identity, so legacy v1.5/v2 EngramGate parameters
+    under the same `engram_core_gate.` attribute prefix are NOT matched.
+    """
+    if ple_param_ids is not None:
+        return id(p) in ple_param_ids
+    n = _strip_orig_mod(name)
+    if not n.startswith(_ENGRAM_PLE_SITE_PREFIXES):
+        return False
+    if n.startswith("engram_pre_coda."):
+        return n.endswith(_ENGRAM_PLE_FALLBACK_SUFFIXES) or n.endswith("h_norm.weight")
+    return n.endswith(_ENGRAM_PLE_FALLBACK_SUFFIXES)
 
 
 def build_optimizer(
@@ -1269,6 +1320,7 @@ def build_optimizer(
     engram_beta2: float = 0.99,
     embed_lr_mult: float = 1.0,
     engram_ple_lr_mult: float = 1.0,
+    loop_ctrl_lr_mult: float = 1.0,
     muon_hybrid_polar: bool = False,
 ) -> torch.optim.Optimizer:
     """Build either AdamW or Muon+AdamW hybrid optimizer with clean param groups.
@@ -1277,13 +1329,17 @@ def build_optimizer(
 
     Optional groups (only created when the matching multiplier is != 1.0, so the
     default call keeps the legacy grouping byte-identical for pretrain/KD/GRPO):
-      - `embed_no_decay` (lr * embed_lr_mult, wd=0.0): exactly `tok_emb.weight`,
-        `emb_proj_in.weight`, `emb_proj_out_quad.weight`. SFT passes 0.15 to damp
-        embedding drift; RMSNorms/biases/step_cond always stay in backbone_no_decay.
+      - `embed_no_decay` (lr * embed_lr_mult, wd=0.0): embedding tables
+        `tok_emb.weight` and optional `vocab_bias`.
+      - `embed_decay` (lr * embed_lr_mult, wd=weight_decay): linear embedding
+        projections `emb_proj_in.weight` / `emb_proj_out_quad.weight` (inherit the
+        backbone weight decay when weight_decay > 0; wd=0 when weight_decay=0).
       - `engram_ple` (lr * engram_ple_lr_mult, wd=0.0): the Engram v4 PLE gate-site
         parameters (EngramPLESite modules: engram_post_prelude / engram_core_gate /
         engram_pre_coda), separated from `engram_table.*` so engram_lr_mult=0.0 can
         freeze the hash/uni tables while the gates train at a damped LR (SFT: 0.1).
+      - `loop_ctrl` (lr * loop_ctrl_lr_mult, wd=0.0): loop-control parameters
+        (`step_cond.*`, `*delta_gate_*`, `*delta_loop_scale`).
     """
     if engram_sparse_adamw and float(engram_weight_decay) > 0.0:
         warnings.warn(
@@ -1298,13 +1354,16 @@ def build_optimizer(
     # default (1.0) reproduces the legacy grouping exactly.
     use_embed_group = float(embed_lr_mult) != 1.0
     use_ple_group = float(engram_ple_lr_mult) != 1.0
+    use_loop_ctrl_group = float(loop_ctrl_lr_mult) != 1.0
     ple_param_ids = _engram_ple_param_ids(model) if use_ple_group else set()
     if opt_name == "adamw":
         decay_params: list[nn.Parameter] = []
         no_decay_params: list[nn.Parameter] = []
         engram_table_params: list[nn.Parameter] = []
         embed_params: list[nn.Parameter] = []
+        embed_decay_params: list[nn.Parameter] = []
         engram_ple_params: list[nn.Parameter] = []
+        loop_ctrl_params: list[nn.Parameter] = []
 
         for raw_name, p in model.named_parameters():
             if not p.requires_grad:
@@ -1314,8 +1373,12 @@ def build_optimizer(
                 engram_table_params.append(p)
             elif use_ple_group and _is_engram_ple_param(name, p, ple_param_ids):
                 engram_ple_params.append(p)
-            elif use_embed_group and _is_embed_lr_param(name):
+            elif use_loop_ctrl_group and _is_loop_ctrl_param(name):
+                loop_ctrl_params.append(p)
+            elif use_embed_group and _is_embed_no_decay_param(name):
                 embed_params.append(p)
+            elif use_embed_group and _is_embed_proj_param(name):
+                embed_decay_params.append(p)
             elif (
                 p.ndim < 2
                 or name.endswith(".bias")
@@ -1360,6 +1423,32 @@ def build_optimizer(
                     "params": embed_params,
                     "lr": lr * float(embed_lr_mult),
                     "base_lr": lr * float(embed_lr_mult),
+                    "weight_decay": 0.0,
+                    "use_muon": False,
+                    "row_sparse": False,
+                    "lazy_lion": False,
+                }
+            )
+        if embed_decay_params:
+            groups.append(
+                {
+                    "name": "embed_decay",
+                    "params": embed_decay_params,
+                    "lr": lr * float(embed_lr_mult),
+                    "base_lr": lr * float(embed_lr_mult),
+                    "weight_decay": float(weight_decay),
+                    "use_muon": False,
+                    "row_sparse": False,
+                    "lazy_lion": False,
+                }
+            )
+        if loop_ctrl_params:
+            groups.append(
+                {
+                    "name": "loop_ctrl",
+                    "params": loop_ctrl_params,
+                    "lr": lr * float(loop_ctrl_lr_mult),
+                    "base_lr": lr * float(loop_ctrl_lr_mult),
                     "weight_decay": 0.0,
                     "use_muon": False,
                     "row_sparse": False,
@@ -1469,7 +1558,9 @@ def build_optimizer(
         adam_no_decay_params: list[nn.Parameter] = []
         engram_table_params = []
         embed_params: list[nn.Parameter] = []
+        embed_decay_params: list[nn.Parameter] = []
         engram_ple_params: list[nn.Parameter] = []
+        loop_ctrl_params: list[nn.Parameter] = []
 
         for raw_name, p in model.named_parameters():
             if not p.requires_grad:
@@ -1479,8 +1570,12 @@ def build_optimizer(
                 engram_table_params.append(p)
             elif use_ple_group and _is_engram_ple_param(name, p, ple_param_ids):
                 engram_ple_params.append(p)
-            elif use_embed_group and _is_embed_lr_param(name):
+            elif use_loop_ctrl_group and _is_loop_ctrl_param(name):
+                loop_ctrl_params.append(p)
+            elif use_embed_group and _is_embed_no_decay_param(name):
                 embed_params.append(p)
+            elif use_embed_group and _is_embed_proj_param(name):
+                embed_decay_params.append(p)
             elif (
                 p.ndim < 2
                 or name.endswith(".bias")
@@ -1560,6 +1655,30 @@ def build_optimizer(
                     "row_sparse": False,
                 }
             )
+        if embed_decay_params:
+            groups.append(
+                {
+                    "name": "embed_decay",
+                    "params": embed_decay_params,
+                    "lr": lr * float(embed_lr_mult),
+                    "base_lr": lr * float(embed_lr_mult),
+                    "weight_decay": float(weight_decay),
+                    "use_muon": False,
+                    "row_sparse": False,
+                }
+            )
+        if loop_ctrl_params:
+            groups.append(
+                {
+                    "name": "loop_ctrl",
+                    "params": loop_ctrl_params,
+                    "lr": lr * float(loop_ctrl_lr_mult),
+                    "base_lr": lr * float(loop_ctrl_lr_mult),
+                    "weight_decay": 0.0,
+                    "use_muon": False,
+                    "row_sparse": False,
+                }
+            )
         if engram_ple_params:
             groups.append(
                 {
@@ -1612,7 +1731,9 @@ def _partition_saved_param_names(
     legacy_gate_cond: bool = False,
     legacy_emb_proj_no_decay: bool = False,
     use_embed_group: bool = False,
+    use_embed_decay_group: bool = False,
     use_ple_group: bool = False,
+    use_loop_ctrl_group: bool = False,
     ple_param_names: Optional[set[str]] = None,
     exclude_names: Optional[set[str]] = None,
 ) -> dict[str, list[tuple[str, torch.Tensor]]]:
@@ -1646,9 +1767,24 @@ def _partition_saved_param_names(
         )
         if name.startswith("engram_table."):
             gname = "engram_tables"
-        elif use_ple_group and (name in ple_names or "engram_ple" in name or "engram_pre_coda" in name):
+        elif use_ple_group and (
+            name in ple_names
+            or "engram_ple" in name
+            or (
+                not ple_names
+                and name.startswith(_ENGRAM_PLE_SITE_PREFIXES)
+                and name.endswith(_ENGRAM_PLE_FALLBACK_SUFFIXES)
+            )
+        ):
             gname = "engram_ple"
-        elif use_embed_group and _is_embed_lr_param(name):
+        elif use_loop_ctrl_group and _is_loop_ctrl_param(name):
+            gname = "loop_ctrl"
+        elif use_embed_group and _is_embed_no_decay_param(name):
+            gname = "embed_no_decay"
+        elif use_embed_group and use_embed_decay_group and _is_embed_proj_param(name):
+            gname = "embed_decay"
+        elif use_embed_group and not use_embed_decay_group and _is_embed_lr_param(name):
+            # Legacy saved checkpoint: embed_no_decay held tok_emb + emb_proj_*.
             gname = "embed_no_decay"
         elif is_muon:
             if is_no_decay:
@@ -1978,13 +2114,18 @@ def load_optimizer_state_compat(
         old_name_to_state: dict[str, dict[str, Any]] = {}
         align_ok = False
         saved_group_names = {sg.get("name", "") for sg in saved_groups}
-        saved_has_embed = "embed_no_decay" in saved_group_names
+        saved_has_embed = (
+            "embed_no_decay" in saved_group_names
+            or "embed_decay" in saved_group_names
+        )
+        saved_has_embed_decay = "embed_decay" in saved_group_names
         saved_has_ple = "engram_ple" in saved_group_names
+        saved_has_loop_ctrl = "loop_ctrl" in saved_group_names
         ple_ids = _engram_ple_param_ids(model)
         ple_names = {
             _strip_orig_mod(name)
             for name, p in model.named_parameters()
-            if id(p) in ple_ids
+            if ple_ids is not None and id(p) in ple_ids
         }
         frozen_names = {
             _strip_orig_mod(name)
@@ -2005,7 +2146,9 @@ def load_optimizer_state_compat(
                             legacy_gate_cond=legacy_gate_cond,
                             legacy_emb_proj_no_decay=legacy_emb_proj_nd,
                             use_embed_group=saved_has_embed,
+                            use_embed_decay_group=saved_has_embed_decay,
                             use_ple_group=saved_has_ple,
+                            use_loop_ctrl_group=saved_has_loop_ctrl,
                             ple_param_names=ple_names,
                             exclude_names=exc_names,
                         )
