@@ -5,6 +5,7 @@ from __future__ import annotations
 import itertools
 import json
 import os
+import random
 import re
 import sys
 import time
@@ -752,3 +753,110 @@ def test_stage3b_build_attaches_single_suffix_formatted_prompt(monkeypatch, tmp_
         assert rec["formatted_prompt"].count("Provide the final numeric answer") == 1
         assert rec["eval_task"] == "gsm8k"
         assert rec["tier"] == 3
+
+
+# ---------------------------------------------------------------------------
+# 7. SVAMP decimal equations + bounded raw/mc candidate sampling regressions
+# ---------------------------------------------------------------------------
+
+def test_svamp_decimal_equation_verification_keeps_rows():
+    tok = _WordTokenizer()
+    decimal_eq = "( 290.0 / 2.0 )"
+    assert p3._ARITH_EXPR_SAFE_RE.match(decimal_eq)
+    assert p3._ARITH_EXPR_SAFE_RE.match("( ( 7.0 + 12.0 ) - 15.0 )")
+    assert p3._eval_arith_expression(decimal_eq) == 145
+    assert p3._eval_arith_expression("( ( 7.0 + 12.0 ) - 15.0 )") == 4
+    # Exact division still rejects a non-integral quotient (no silent flooring).
+    assert p3._eval_arith_expression("( 290.0 / 3.0 )") is None
+    assert p3._eval_arith_expression("10/4") is None
+    assert p3._eval_arith_expression("10/2") == 5
+
+    row = {
+        "Body": "There are 87 oranges and 290 bananas in Philip's collection. "
+                "The bananas are organized into 2 groups.",
+        "Question": "How big is each group of bananas?",
+        "question_concat": "There are 87 oranges and 290 bananas in Philip's collection. "
+                          "The bananas are organized into 2 groups. "
+                          "How big is each group of bananas?",
+        "Answer": "145",
+        "Equation": decimal_eq,
+    }
+    out = p3.format_svamp_row(row, tok)
+    assert out is not None
+    rec, _, _ = out
+    assert rec["source"] == "svamp"
+    assert rec["messages"][-1]["content"].rstrip().endswith("#### 145")
+    # The independent Answer field still rejects an inconsistent decimal equation.
+    bad = dict(row, Equation="( 290.0 / 2.0 )", Answer="144")
+    assert p3.format_svamp_row(bad, tok) is None
+
+
+def test_raw_mc_reservoir_sampling_default_is_bounded(tmp_path):
+    def _infinite():
+        i = 0
+        while True:
+            yield {"raw_text": f"doc {i}", "source": "raw_text_replay"}
+            i += 1
+
+    rows = _infinite()
+    pulls = 0
+
+    def _counted():
+        nonlocal pulls
+        for r in rows:
+            pulls += 1
+            yield r
+
+    kept, seen = p3._reservoir_sample_valid_rows(
+        _counted(), 10, random.Random(0), max_seen=0
+    )
+    assert len(kept) == 10
+    assert seen == max(5 * 10, 64) == 64
+    assert pulls == 64  # stopped instead of draining the infinite stream
+
+    # Small k still uses the 64-candidate floor.
+    kept1, seen1 = p3._reservoir_sample_valid_rows(
+        _infinite(), 1, random.Random(0), max_seen=0
+    )
+    assert len(kept1) == 1 and seen1 == 64
+
+    # mix_raw_mc_replay_into_stage_file passes max_seen<=0 and must terminate on
+    # infinite raw/MC iterators with bounded candidate counts and met targets.
+    stage = _write_jsonl(tmp_path / "stage3b.jsonl", [
+        {"messages": [{"role": "user", "content": f"q{i}"},
+                      {"role": "assistant", "content": f"a{i}"}], "source": "tulu3"}
+        for i in range(100)
+    ])
+    raw_pulls = 0
+
+    def _raw_infinite():
+        nonlocal raw_pulls
+        i = 0
+        while True:
+            raw_pulls += 1
+            yield {"raw_text": f"raw document {i} with enough words for replay",
+                   "source": "raw_text_replay"}
+            i += 1
+
+    mc_pulls = 0
+
+    def _mc_infinite():
+        nonlocal mc_pulls
+        i = 0
+        while True:
+            mc_pulls += 1
+            yield {"raw_prompt": f"Question {i}?", "raw_completion": " answer",
+                   "source": "mc_replay", "eval_task": "chat"}
+            i += 1
+
+    stats = p3.mix_raw_mc_replay_into_stage_file(
+        stage, raw_rows=_raw_infinite(), mc_rows=_mc_infinite(),
+        raw_frac=0.2, mc_frac=0.05, seed=42, shuffle_buffer=50,
+    )
+    assert stats is not None
+    assert stats["raw_target_met"] is True and stats["mc_target_met"] is True
+    assert stats["raw_rows_kept"] == stats["raw_target"]
+    assert stats["mc_rows_kept"] == stats["mc_target"]
+    assert stats["raw_candidates_seen"] == raw_pulls == max(5 * stats["raw_target"], 64)
+    assert stats["mc_candidates_seen"] == mc_pulls == max(5 * stats["mc_target"], 64)
+    assert len(_read_jsonl(stage)) == stats["final_rows"] == 134

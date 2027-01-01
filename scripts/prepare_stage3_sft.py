@@ -99,6 +99,7 @@ import re
 import sys
 import time
 from collections import Counter
+from fractions import Fraction
 from pathlib import Path
 from typing import Any, Callable, Iterable, Iterator, Optional
 
@@ -149,7 +150,7 @@ _MATH_COT_RE = re.compile(
 _GSM8K_TAIL_RE = re.compile(r"####\s*([-+]?[\d,]+(?:\.\d+)?)\s*$")
 # Tier-1 arithmetic drill problem: `What is <expr>?` with integer operators only.
 _ARITH_PROBLEM_RE = re.compile(r"^What is ([\d\s+\-*/()]+)\?$")
-_ARITH_EXPR_SAFE_RE = re.compile(r"^[\d\s+\-*/()]+$")
+_ARITH_EXPR_SAFE_RE = re.compile(r"^[\d\s+\-*/().]+$")
 
 # ---------------------------------------------------------------------------
 # Shared text-hygiene detectors (canonical source for prepare_sft_reasoning,
@@ -1753,11 +1754,13 @@ def format_svamp_row(
 
 
 def _eval_arith_expression(expr: str) -> Optional[int]:
-    """Evaluate a generated integer arithmetic expression with exact Python ints.
+    """Evaluate a safe arithmetic expression with exact rational arithmetic.
 
-    Safe by construction: AST-walked, integer only. `/` is exact division: a
-    non-divisible expression such as "10/4" returns None instead of silently
-    flooring to 2 (P2-26).
+    Safe by construction: AST-walked, numeric literals only. Decimal literals
+    such as SVAMP's ``( 290.0 / 2.0 )`` are parsed exactly via ``Fraction``;
+    only expressions whose exact value is an integer are returned. ``/`` is
+    exact division: a non-divisible expression such as ``10/4`` returns None
+    instead of silently flooring to 2 (P2-26).
     """
     expr = (expr or "").strip()
     if not expr or not _ARITH_EXPR_SAFE_RE.match(expr):
@@ -1767,11 +1770,15 @@ def _eval_arith_expression(expr: str) -> Optional[int]:
     except (SyntaxError, ValueError):
         return None
 
-    def _ev(n: ast.AST) -> Optional[int]:
+    def _ev(n: ast.AST) -> Optional[Fraction]:
         if isinstance(n, ast.Constant):
-            if isinstance(n.value, bool) or not isinstance(n.value, int):
+            if isinstance(n.value, bool):
                 return None
-            return int(n.value)
+            if isinstance(n.value, int):
+                return Fraction(n.value)
+            if isinstance(n.value, float):
+                return Fraction(str(n.value))
+            return None
         if isinstance(n, ast.UnaryOp) and isinstance(n.op, (ast.UAdd, ast.USub)):
             val = _ev(n.operand)
             if val is None:
@@ -1788,12 +1795,15 @@ def _eval_arith_expression(expr: str) -> Optional[int]:
                 return left - right
             if isinstance(n.op, ast.Mult):
                 return left * right
-            if right == 0 or left % right != 0:
+            if right == 0:
                 return None
-            return left // right
+            return left / right
         return None
 
-    return _ev(node)
+    val = _ev(node)
+    if val is None or val.denominator != 1:
+        return None
+    return int(val)
 
 
 def _place_value_parts(n: int) -> list[int]:
@@ -4132,14 +4142,21 @@ def _reservoir_sample_valid_rows(
 
     max_seen > 0 bounds how many candidates are pulled from the iterator (the
     iterators are already shuffled upstream, so an early bound is unbiased).
-    Returns (kept_rows, candidates_seen).
+    max_seen <= 0 defaults to a bounded cap of max(5 * k, 64) so an unbounded
+    streaming source (e.g. FineWeb-Edu sample-10BT) can never be streamed
+    indefinitely. Returns (kept_rows, candidates_seen).
     """
     if k <= 0:
         return [], 0
+    if max_seen <= 0:
+        max_seen = max(5 * k, 64)
     reservoir: list[dict[str, Any]] = []
     seen = 0
-    for rec in rows:
-        if max_seen and seen >= max_seen:
+    it = iter(rows)
+    while seen < max_seen:
+        try:
+            rec = next(it)
+        except StopIteration:
             break
         seen += 1
         if len(reservoir) < k:
