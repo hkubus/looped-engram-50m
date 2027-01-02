@@ -132,7 +132,7 @@ def test_p1_2_ema_applied_source_order() -> None:
 def test_p1_7_sft_keep_grads_guard() -> None:
     src = _src("train_sft.py")
     assert "sft_keep_grads = bool(use_inductor_cudagraphs and args.grad_accum > 1)" in src
-    assert src.count("optimizer.zero_grad(set_to_none=not sft_keep_grads)") == 2
+    assert src.count("optimizer.zero_grad(set_to_none=not sft_keep_grads)") == 4
     assert "optimizer.zero_grad(set_to_none=True)" not in src
 
 
@@ -748,7 +748,7 @@ def test_p1_28_rng_rollback_in_both_step_impls_source() -> None:
     assert src.count('metrics["finite"], lambda _: next_key, lambda _: rng_key') == 2
     assert src.count("out_key = jax.lax.cond(") == 2
     assert "next_key, subkey = jax.random.split(rng_key)" in src
-    assert "(grads, next_key), (losses, final_losses) = jax.lax.scan" in src
+    assert "(grads, next_key, final_ema), (losses, final_losses) = jax.lax.scan" in src
 
 
 def test_p1_28_sync_path_skips_like_async_source() -> None:
@@ -830,9 +830,9 @@ def test_p2_43_estimator_num_loops_override() -> None:
 
 def test_p2_43_mfu_window_division_source() -> None:
     src = _src("train.py")
-    assert "flops_window = flops_per_tok * float(tokens_since_log)" in src
-    assert "achieved_tflops = flops_window / dt / 1e12" in src
-    assert "num_loops=cur_num_loops" in src
+    assert "flops_since_log += (" in src
+    assert "achieved_tflops = flops_since_log / dt / 1e12" in src
+    assert "num_loops=eff_loops" in src
     assert "flops_step = (" not in src
 
 
@@ -1093,13 +1093,15 @@ def test_p2_51_persist_mirror_atomic_source() -> None:
 
 def test_p2_52_rollback_projection_only_on_commit_source() -> None:
     src = _src("jax_pretrain/train_tpu.py")
-    idx = src.index("def _apply(grads, params, opt_state, loss, final_loss):")
-    body = src[idx : idx + 2200]
+    idx = src.index("def _apply(")
+    body = src[idx : src.index("if grad_accum == 1:", idx)]
     commit = body.index("def _commit(_):")
     rollback = body.index("def _rollback(_):")
     assert body.index("project_quad_c_det(new_p)", commit) < rollback
+    assert "new_p = project_quad_c_det(new_p)" in body[commit:rollback]
+    assert "return new_p, new_opt_state" in body[commit:rollback]
+    assert "project_quad_c_det(" not in body[rollback:]
     assert "new_params = project_quad_c_det(new_params)" not in body
-    assert "return project_quad_c_det(new_p), new_opt_state" in body
 
 
 def test_p2_52_rollback_preserves_out_of_range_raw_on_cpu() -> None:
@@ -1355,7 +1357,7 @@ def test_r2_p2_24_ema_applied_restores_on_refresh_failure() -> None:
 
 def test_r2_p2_25_warmup_rng_restore_in_finally_and_start_end_loops_only() -> None:
     src = _src("train.py")
-    idx = src.index("B8: pre-bucketed T/R warmup")
+    idx = src.index("B8 / P0-6: pre-bucketed T/R warmup")
     body = src[idx : src.index("t_log = time.perf_counter()", idx)]
     assert "finally:" in body
     fin = body.index("finally:")
@@ -1364,8 +1366,8 @@ def test_r2_p2_25_warmup_rng_restore_in_finally_and_start_end_loops_only() -> No
     assert "random.setstate(py_rng)" in body[fin:]
     assert "torch.set_rng_state(torch_rng)" in body[fin:]
     # only start/end loop counts are warmed (no intermediate stride loop)
-    assert 'bucket_loops.add(int(lc_spec["start_loops"]))' in body
-    assert 'bucket_loops.add(int(lc_spec["end_loops"]))' in body
+    assert 'bucket_loop_specs.add((int(lc_spec["start_loops"]), False))' in body
+    assert 'bucket_loop_specs.add((int(lc_spec["end_loops"]), False))' in body
     assert "stride_r" not in body
     # rng is saved BEFORE the try so the finally can always restore it
     assert body.index("py_rng = random.getstate()") < body.index("try:")

@@ -359,15 +359,35 @@ def test_p0_05_tail_loop_cli_no_fp8_and_lc_moa_guard():
     with pytest.raises(SystemExit):
         train_grpo.parse_args(["--ckpt-from-loop", "-1"])
 
-    # Pre-Wave-4 real model on HEAD 69565ad (no "tail_loop" in VALID_CKPT_MODES):
-    # falls back cleanly to "loop" with a warning instead of crashing.
-    model_69565, cfg_69565 = _tiny_v5_model(use_lc_moa=False)
+    # Integrated Wave-4 real model natively supports "tail_loop" (no fallback warning).
+    real_m, cfg_real = _tiny_v5_model(use_lc_moa=False)
+    eff_mode, trig_r, frm = train_grpo._configure_grad_checkpointing(
+        real_m, cfg_real, "tail_loop", ckpt_trigger_r=4, ckpt_from_loop=3
+    )
+    assert eff_mode == "tail_loop"
+    assert real_m.grad_checkpoint_mode == "tail_loop"
+    assert (trig_r, frm) == (4, 3)
+
+    # Legacy pre-Wave-4 model without "tail_loop" in VALID_CKPT_MODES still falls back to "loop".
+    class _LegacyModel(nn.Module):
+        VALID_CKPT_MODES = ("none", "powlu", "mlp", "every2", "full", "loop")
+
+        def __init__(self) -> None:
+            super().__init__()
+            self.grad_checkpoint_mode = "none"
+
+        def set_grad_checkpointing(
+            self, enabled: bool | str, *, trigger_r: int = 4, from_loop: int = 3
+        ) -> None:
+            self.grad_checkpoint_mode = str(enabled)
+
+    legacy_m = _LegacyModel()
     with pytest.warns(RuntimeWarning, match="tail_loop"):
         eff_mode, _, _ = train_grpo._configure_grad_checkpointing(
-            model_69565, cfg_69565, "tail_loop", ckpt_trigger_r=4, ckpt_from_loop=3
+            legacy_m, cfg_real, "tail_loop", ckpt_trigger_r=4, ckpt_from_loop=3
         )
     assert eff_mode == "loop"
-    assert model_69565.grad_checkpoint_mode == "loop"
+    assert legacy_m.grad_checkpoint_mode == "loop"
 
     # Wave-4-compatible model accepting tail_loop + trigger_r + from_loop:
     class _Wave4Model(nn.Module):
