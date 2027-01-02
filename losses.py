@@ -1030,10 +1030,27 @@ def dual_quad_rbf_cross_entropy(
             return losses[0].clone(), losses[1].clone()
 
     if mode == "triton":
-        from triton_ce import triton_quad_rbf_dual_cross_entropy
-
         if h_a.is_cuda and not has_triton_ce():
             raise RuntimeError("ce_backend='triton' requires triton on CUDA")
+        if (
+            h_a.is_cuda
+            and weight.is_cuda
+            and weight.device == h_a.device
+            and weight.shape[1] <= 256
+        ):
+            from triton_ce import triton_quad_rbf_multi_cross_entropy
+
+            h_stack = torch.stack([h_a, h_b], dim=0)
+            q_stack = torch.stack([q_a, q_b], dim=0)
+            losses = triton_quad_rbf_multi_cross_entropy(
+                h_stack, q_stack, weight, t,
+                weight_h2=weight_h2, c_det=c_det,
+                ignore_index=int(ignore_index), z_loss_weight=z_w, bias=bias,
+                fp8_ce=False, online_fwd_dx=True,
+            )
+            return losses[0].clone(), losses[1].clone()
+        from triton_ce import triton_quad_rbf_dual_cross_entropy
+
         return triton_quad_rbf_dual_cross_entropy(
             h_a, q_a, h_b, q_b, weight, t,
             weight_h2=weight_h2, c_det=c_det,
@@ -1046,13 +1063,17 @@ def dual_quad_rbf_cross_entropy(
         and weight.device == h_a.device
         and weight.shape[1] <= 256
     ):
-        from triton_ce import triton_quad_rbf_dual_cross_entropy
+        from triton_ce import triton_quad_rbf_multi_cross_entropy
 
-        return triton_quad_rbf_dual_cross_entropy(
-            h_a, q_a, h_b, q_b, weight, t,
+        h_stack = torch.stack([h_a, h_b], dim=0)
+        q_stack = torch.stack([q_a, q_b], dim=0)
+        losses = triton_quad_rbf_multi_cross_entropy(
+            h_stack, q_stack, weight, t,
             weight_h2=weight_h2, c_det=c_det,
             ignore_index=int(ignore_index), z_loss_weight=z_w, bias=bias,
+            fp8_ce=False, online_fwd_dx=True,
         )
+        return losses[0].clone(), losses[1].clone()
     if mode not in ("auto", "chunked"):
         raise ValueError(
             f"Unknown quad CE backend {backend!r}. Expected auto|triton|chunked."

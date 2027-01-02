@@ -71,6 +71,79 @@ def has_triton_fp8_ops() -> bool:
     return bool(HAS_TRITON)
 
 
+_ORIG_GET_DEVICE_CAPABILITY = torch.cuda.get_device_capability
+_CUDA_CAP_CACHE: dict[int, Tuple[int, int]] = {}
+_CUDA_MM_OUT_DTYPE_CACHE: dict[Tuple[int, torch.dtype, torch.dtype], bool] = {}
+
+
+def _get_cuda_device_capability(device) -> Tuple[int, int]:
+    """Cached `torch.cuda.get_device_capability` that bypasses cache when monkeypatched."""
+    cur_fn = torch.cuda.get_device_capability
+    if cur_fn is not _ORIG_GET_DEVICE_CAPABILITY:
+        return tuple(cur_fn(device))
+    if isinstance(device, torch.device):
+        dev_idx = device.index if device.index is not None else torch.cuda.current_device()
+    elif isinstance(device, int):
+        dev_idx = device
+    elif device is None:
+        dev_idx = torch.cuda.current_device()
+    else:
+        dev_idx = torch.device(device).index
+        if dev_idx is None:
+            dev_idx = torch.cuda.current_device()
+    dev_idx = int(dev_idx)
+    cap = _CUDA_CAP_CACHE.get(dev_idx)
+    if cap is None:
+        cap = tuple(cur_fn(dev_idx))
+        _CUDA_CAP_CACHE[dev_idx] = cap
+    return cap
+
+
+def _cuda_mm_out_dtype_supported(
+    device: torch.device, in_dtype: torch.dtype, out_dtype: torch.dtype
+) -> bool:
+    """One-time probe for CUDA `torch.mm(..., out_dtype=...)` support (avoids FP16 GradScaler overflow)."""
+    if not isinstance(device, torch.device) or device.type != "cuda":
+        return False
+    dev_idx = int(device.index if device.index is not None else torch.cuda.current_device())
+    key = (dev_idx, in_dtype, out_dtype)
+    cached = _CUDA_MM_OUT_DTYPE_CACHE.get(key)
+    if cached is not None:
+        return cached
+    if torch.compiler.is_compiling() or (
+        hasattr(torch.cuda, "is_current_stream_capturing")
+        and torch.cuda.is_current_stream_capturing()
+    ):
+        return False
+    try:
+        a = torch.zeros((16, 16), dtype=in_dtype, device=device)
+        b = torch.zeros((16, 16), dtype=in_dtype, device=device)
+        out = torch.mm(a, b, out_dtype=out_dtype)
+        ok = out.dtype == out_dtype
+    except Exception:
+        ok = False
+    _CUDA_MM_OUT_DTYPE_CACHE[key] = ok
+    return ok
+
+
+def _mm_stage_a_dw(
+    dy_2d: torch.Tensor, x_2d: torch.Tensor, out_dtype: torch.dtype
+) -> torch.Tensor:
+    """Stage-A dW = dY^T @ X keeping activations in x_2d.dtype (BF16/FP16 TC) and outputting out_dtype."""
+    dy_w = dy_2d if dy_2d.dtype == x_2d.dtype else dy_2d.to(dtype=x_2d.dtype)
+    if (
+        x_2d.is_cuda
+        and out_dtype == torch.float32
+        and x_2d.dtype in (torch.bfloat16, torch.float16)
+        and _cuda_mm_out_dtype_supported(x_2d.device, x_2d.dtype, out_dtype)
+    ):
+        return torch.mm(dy_w.t(), x_2d, out_dtype=out_dtype)
+    dw_out = torch.mm(dy_w.t(), x_2d)
+    if dw_out.dtype != out_dtype:
+        dw_out = dw_out.to(dtype=out_dtype)
+    return dw_out
+
+
 def _cuda_fp8_cap_ok(device) -> bool:
     """True when `device` is a CUDA GPU with compute capability >= (8, 9) (Ada/Hopper/Blackwell).
 
@@ -83,7 +156,7 @@ def _cuda_fp8_cap_ok(device) -> bool:
     if not torch.cuda.is_available():
         return False
     try:
-        return tuple(torch.cuda.get_device_capability(device)) >= (8, 9)
+        return _get_cuda_device_capability(device) >= (8, 9)
     except Exception:
         return False
 
@@ -337,16 +410,27 @@ def _transpose_quantize_rowwise_e4m3_cpu(
 
 def _e8m0_scale_from_amax_cpu(amax: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
     """Compute OCP MXFP8 E8M0 uint8 scale byte `u` (`2^(u-127) >= amax/448`) and exact `inv_scale` fp32."""
-    req = (amax.float() / FP8_E4M3_MAX).clamp(min=MXFP8_MIN_SCALE)
+    req_raw = amax.float() / FP8_E4M3_MAX
+    req_raw_i32 = req_raw.view(torch.int32)
+    is_nf = (req_raw_i32 & 0x7F800000) == 0x7F800000
+    req = req_raw.clamp(min=MXFP8_MIN_SCALE)
     req_i32 = req.view(torch.int32)
-    e8m0_i32 = ((req_i32 + 0x007FFFFF) >> 23).clamp(1, 253)
-    inv_scale = ((254 - e8m0_i32) << 23).view(torch.float32)
+    e8m0_fin = ((req_i32 + 0x007FFFFF) >> 23).clamp(1, 253)
+    e8m0_i32 = torch.where(is_nf, torch.full_like(e8m0_fin, 255), e8m0_fin)
+    inv_scale_fin = ((254 - e8m0_fin) << 23).view(torch.float32)
+    inv_scale = torch.where(is_nf, torch.full_like(inv_scale_fin, float("nan")), inv_scale_fin)
     return e8m0_i32.to(torch.uint8), inv_scale
 
 
 def _e8m0_to_f32(scale_u8: torch.Tensor) -> torch.Tensor:
-    """Decode OCP E8M0 uint8 exponent bytes (`u` in 1..253) to exact FP32 powers of two `2^(u - 127)`."""
-    return (scale_u8.to(torch.int32) << 23).view(torch.float32)
+    """Decode OCP E8M0 uint8 exponent bytes (`255->NaN`, `0->2^-127`, else `2^(u - 127)`)."""
+    u = scale_u8.to(torch.int32)
+    bits = torch.where(
+        u == 255,
+        torch.full_like(u, 0x7FC00000),
+        torch.where(u == 0, torch.full_like(u, 0x00400000), u << 23),
+    )
+    return bits.view(torch.float32)
 
 
 def _quantize_mxfp8_1x32_cpu(
@@ -612,10 +696,18 @@ if HAS_TRITON:
         ).to(tl.float32)
         amax = _tl_nan_amax(x, 1)
         req = _tl_nan_max(amax / 448.0, 1.17549435e-38)
-        e8m0_i32 = tl.minimum(
-            tl.maximum((req.to(tl.int32, bitcast=True) + 0x007FFFFF) >> 23, 1), 253
+        req_i32 = req.to(tl.int32, bitcast=True)
+        is_nf = (req_i32 & 0x7F800000) == 0x7F800000
+        e8m0_i32 = tl.where(
+            is_nf,
+            255,
+            tl.minimum(tl.maximum((req_i32 + 0x007FFFFF) >> 23, 1), 253),
         )
-        inv_scale = ((254 - e8m0_i32) << 23).to(tl.float32, bitcast=True)
+        inv_scale = tl.where(
+            is_nf,
+            float("nan"),
+            ((254 - e8m0_i32) << 23).to(tl.float32, bitcast=True),
+        )
         scaled = x * inv_scale[:, None]
         if USE_SR:
             q = _triton_sr_f32_to_e4m3(scaled, sr_seed, row * K + offs_k)
@@ -659,10 +751,18 @@ if HAS_TRITON:
         x_t = tl.trans(x)  # [32 (K), 32 (M)]
         amax = _tl_nan_amax(x_t, 1)
         req = _tl_nan_max(amax / 448.0, 1.17549435e-38)
-        e8m0_i32 = tl.minimum(
-            tl.maximum((req.to(tl.int32, bitcast=True) + 0x007FFFFF) >> 23, 1), 253
+        req_i32 = req.to(tl.int32, bitcast=True)
+        is_nf = (req_i32 & 0x7F800000) == 0x7F800000
+        e8m0_i32 = tl.where(
+            is_nf,
+            255,
+            tl.minimum(tl.maximum((req_i32 + 0x007FFFFF) >> 23, 1), 253),
         )
-        inv_scale = ((254 - e8m0_i32) << 23).to(tl.float32, bitcast=True)
+        inv_scale = tl.where(
+            is_nf,
+            float("nan"),
+            ((254 - e8m0_i32) << 23).to(tl.float32, bitcast=True),
+        )
         scaled = x_t * inv_scale[:, None]
         if USE_SR:
             q_t = _triton_sr_f32_to_e4m3(
@@ -1077,7 +1177,7 @@ def _mxfp8_mm_or_fallback(
     """
     M, K = a_q.shape
     N = b_row_q.shape[0]
-    cap = torch.cuda.get_device_capability(a_q.device) if a_q.is_cuda else None
+    cap = _get_cuda_device_capability(a_q.device) if a_q.is_cuda else None
     mode = _resolve_mxfp8_execution_mode(a_q.is_cuda, cap, K, N)
 
     if mode == "triton_dot_scaled":
@@ -1139,7 +1239,7 @@ def _can_use_cuda_scaled_mm(a: torch.Tensor, b_col: torch.Tensor) -> bool:
     """True when hardware `torch._scaled_mm` is supported (CUDA cc >= 8.9 and 16-aligned dims)."""
     if not (a.is_cuda and b_col.is_cuda and hasattr(torch, "_scaled_mm")):
         return False
-    cap = torch.cuda.get_device_capability(a.device)
+    cap = _get_cuda_device_capability(a.device)
     if cap < (8, 9):
         return False
     M, K = a.shape
@@ -1339,8 +1439,7 @@ def _fp8_dw_accum_into_buffer(
 
     # Stage-A (default): exact BF16/FP32 dW (sawtooth-safe, zero quant overhead)
     if dw_mode_code == 0:
-        dy_w = dy_2d if dy_2d.dtype == x_2d.dtype else dy_2d.to(dtype=x_2d.dtype)
-        dw_step = torch.mm(dy_w.t(), x_2d)
+        dw_step = _mm_stage_a_dw(dy_2d, x_2d, dw_acc.dtype)
         _apply_dw_beta_update(dw_acc, dw_step, float(beta))
         return
 
@@ -1348,7 +1447,7 @@ def _fp8_dw_accum_into_buffer(
     use_sr = dw_mode_code == 1
     seed_a = _next_sr_seed(int(dw_acc.data_ptr()), sr_seed)
     seed_b = (seed_a + 1315423911) & 0x7FFFFFFF
-    cap = torch.cuda.get_device_capability(x_2d.device) if x_2d.is_cuda else None
+    cap = _get_cuda_device_capability(x_2d.device) if x_2d.is_cuda else None
     mx_mode = _resolve_mxfp8_execution_mode(x_2d.is_cuda, cap, M, K) if use_mxfp8 else ""
 
     if use_mxfp8 and mx_mode in ("triton_dot_scaled", "cpu_mxfp8_sim") and (M % MXFP8_BLOCK_SIZE == 0):
@@ -1486,7 +1585,7 @@ def _native_cached_fp8_linear_fwd_op(
         return torch.empty((*orig_shape[:-1], N), dtype=x.dtype, device=x.device)
 
     if use_mxfp8 and w_mxfp8_scale is not None:
-        cap = torch.cuda.get_device_capability(x_2d.device) if x_2d.is_cuda else None
+        cap = _get_cuda_device_capability(x_2d.device) if x_2d.is_cuda else None
         mx_mode = _resolve_mxfp8_execution_mode(x_2d.is_cuda, cap, K, N)
         if mx_mode == "triton_dot_scaled":
             x_q, x_s_u8 = _quantize_mxfp8_1x32_cuda(x_2d)
@@ -1571,7 +1670,7 @@ def _native_cached_fp8_linear_bwd_op(
             torch.zeros((N,), dtype=b_dtype, device=device) if needs_db else torch.empty((0,), dtype=b_dtype, device=device),
         )
 
-    cap = torch.cuda.get_device_capability(x_2d.device) if x_2d.is_cuda else None
+    cap = _get_cuda_device_capability(x_2d.device) if x_2d.is_cuda else None
 
     if needs_dx:
         # dX = dY @ W = dY @ (W^T)^T using cached row-major W_T_e4m3 [K, N].
@@ -1602,9 +1701,7 @@ def _native_cached_fp8_linear_bwd_op(
     if needs_dw:
         if dw_mode_code == 0:
             # Stage-A (default): sawtooth-safe exact BF16/FP32 dW = dY^T @ X
-            dy_w = dy_2d if dy_2d.dtype == weight.dtype else dy_2d.to(dtype=weight.dtype)
-            x_w = x_2d if x_2d.dtype == weight.dtype else x_2d.to(dtype=weight.dtype)
-            dw_out = torch.mm(dy_w.t(), x_w)
+            dw_out = _mm_stage_a_dw(dy_2d, x_2d, weight.dtype)
         else:
             # Stage-B: FP8 dW via tiled SMEM transpose-quant (`5 B/elem`) + optional software SR
             use_sr = dw_mode_code == 1
@@ -2040,7 +2137,7 @@ class NativeCachedFP8Linear(nn.Module):
             else:
                 setattr(self, attr, src)
 
-        cap = torch.cuda.get_device_capability(w.device) if w.is_cuda else None
+        cap = _get_cuda_device_capability(w.device) if w.is_cuda else None
         mx_mode = (
             _resolve_mxfp8_execution_mode(w.is_cuda, cap, self.in_features, self.out_features)
             if self.use_mxfp8
@@ -2470,7 +2567,7 @@ def apply_fp8_training(
                 cuda_device = dev
                 break
     if has_cuda_param:
-        cap = torch.cuda.get_device_capability(cuda_device)
+        cap = _get_cuda_device_capability(cuda_device)
         if cap < (8, 9):
             if not (allow_sm86_fallback and backend in ("native", "mxfp8")):
                 raise RuntimeError(

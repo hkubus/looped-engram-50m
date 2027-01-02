@@ -405,6 +405,95 @@ if HAS_TRITON:
                         tl.store(v_ptrs, v.to(V_ptr.dtype.element_ty), mask=d_mask)
 
     @triton.jit
+    def _row_sparse_adamw_dense_2d_kernel(
+        P_ptr,
+        G_ptr,
+        M_ptr,
+        V_ptr,
+        STEP_ptr,
+        KEEP_ptr,
+        CLIP_COEF_ptr,
+        num_rows,
+        D,
+        stride_p,
+        stride_g,
+        stride_m,
+        stride_v,
+        lr,
+        beta1,
+        beta2,
+        eps,
+        weight_decay,
+        step_max,
+        HAS_KEEP: tl.constexpr,
+        HAS_CLIP_COEF: tl.constexpr,
+        BLOCK_R: tl.constexpr,
+        BLOCK_D: tl.constexpr,
+    ):
+        """2D tiled [BLOCK_R, BLOCK_D] num_warps=4 dense-grad row-sparse AdamW for D <= 32.
+
+        Achieves 100% 32-lane warp utilization, 1-pass G_ptr load, tile-level dormant
+        early exit, int64 row offsets, and uint16-safe masked STEP_ptr cast.
+        """
+        if HAS_KEEP:
+            keep = tl.load(KEEP_ptr).to(tl.float32)
+            if keep == 0.0:
+                return
+
+        if HAS_CLIP_COEF:
+            clip_coef = tl.load(CLIP_COEF_ptr).to(tl.float32)
+        else:
+            clip_coef = 1.0
+
+        r_offs = tl.program_id(0).to(tl.int64) * BLOCK_R + tl.arange(0, BLOCK_R).to(tl.int64)
+        d_offs = tl.arange(0, BLOCK_D).to(tl.int64)
+        rm = r_offs < num_rows
+        dm = d_offs < D
+        mask = rm[:, None] & dm[None, :]
+
+        g_ptrs = G_ptr + r_offs[:, None] * stride_g + d_offs[None, :]
+        g_raw = tl.load(g_ptrs, mask=mask, other=0.0)
+        if HAS_CLIP_COEF:
+            g = (g_raw * clip_coef).to(G_ptr.dtype.element_ty).to(tl.float32)
+        else:
+            g = g_raw.to(tl.float32)
+
+        act_row = rm & (tl.sum((g != 0.0).to(tl.int32), axis=1) != 0)
+        if tl.sum(act_row.to(tl.int32), axis=0) == 0:
+            return
+        act_mask = act_row[:, None] & dm[None, :]
+
+        step = tl.load(STEP_ptr + r_offs, mask=act_row, other=0).to(tl.int64) + 1
+        step = tl.minimum(step, step_max)
+        tl.store(STEP_ptr + r_offs, step.to(STEP_ptr.dtype.element_ty), mask=act_row)
+
+        step_f = step.to(tl.float32)
+        bc1 = 1.0 - tl.exp2(step_f * tl.log2(beta1))
+        bc2 = 1.0 - tl.exp2(step_f * tl.log2(beta2))
+        step_size = lr / bc1
+        inv_sqrt_bc2 = tl.rsqrt(bc2)
+
+        p_ptrs = P_ptr + r_offs[:, None] * stride_p + d_offs[None, :]
+        m_ptrs = M_ptr + r_offs[:, None] * stride_m + d_offs[None, :]
+        v_ptrs = V_ptr + r_offs[:, None] * stride_v + d_offs[None, :]
+
+        p = tl.load(p_ptrs, mask=act_mask, other=0.0).to(tl.float32)
+        m = tl.load(m_ptrs, mask=act_mask, other=0.0).to(tl.float32)
+        v = tl.load(v_ptrs, mask=act_mask, other=0.0).to(tl.float32)
+
+        if weight_decay != 0.0:
+            p = p * (1.0 - lr * weight_decay)
+
+        m = beta1 * m + (1.0 - beta1) * g
+        v = beta2 * v + (1.0 - beta2) * (g * g)
+        denom = tl.sqrt(v) * inv_sqrt_bc2[:, None] + eps
+        p = p - step_size[:, None] * (m / denom)
+
+        tl.store(p_ptrs, p.to(P_ptr.dtype.element_ty), mask=act_mask)
+        tl.store(m_ptrs, m.to(M_ptr.dtype.element_ty), mask=act_mask)
+        tl.store(v_ptrs, v.to(V_ptr.dtype.element_ty), mask=act_mask)
+
+    @triton.jit
     def _row_sparse_lazy_lion_dense_kernel(
         P_ptr,
         G_ptr,
@@ -496,6 +585,75 @@ if HAS_TRITON:
 
                         tl.store(p_ptrs, p.to(P_ptr.dtype.element_ty), mask=d_mask)
                         tl.store(m_ptrs, m.to(M_ptr.dtype.element_ty), mask=d_mask)
+
+    @triton.jit
+    def _row_sparse_lazy_lion_dense_2d_kernel(
+        P_ptr,
+        G_ptr,
+        M_ptr,
+        CLIP_COEF_ptr,
+        KEEP_ptr,
+        num_rows,
+        D,
+        stride_p,
+        stride_g,
+        stride_m,
+        lr,
+        beta1,
+        beta2,
+        weight_decay,
+        HAS_CLIP_COEF: tl.constexpr,
+        HAS_KEEP: tl.constexpr,
+        BLOCK_R: tl.constexpr,
+        BLOCK_D: tl.constexpr,
+    ):
+        """2D tiled [BLOCK_R, BLOCK_D] num_warps=4 dense-grad row-sparse Lazy Lion for D <= 32.
+
+        Achieves 100% 32-lane warp utilization, 1-pass G_ptr load, tile-level dormant
+        early exit, and int64 row offsets (bit-exact vs eager and 1D kernel).
+        """
+        if HAS_KEEP:
+            keep = tl.load(KEEP_ptr).to(tl.float32)
+            if keep == 0.0:
+                return
+
+        if HAS_CLIP_COEF:
+            clip_coef = tl.load(CLIP_COEF_ptr).to(tl.float32)
+        else:
+            clip_coef = 1.0
+
+        r_offs = tl.program_id(0).to(tl.int64) * BLOCK_R + tl.arange(0, BLOCK_R).to(tl.int64)
+        d_offs = tl.arange(0, BLOCK_D).to(tl.int64)
+        rm = r_offs < num_rows
+        dm = d_offs < D
+        mask = rm[:, None] & dm[None, :]
+
+        g_ptrs = G_ptr + r_offs[:, None] * stride_g + d_offs[None, :]
+        g_raw = tl.load(g_ptrs, mask=mask, other=0.0)
+        if HAS_CLIP_COEF:
+            g = (g_raw * clip_coef).to(G_ptr.dtype.element_ty).to(tl.float32)
+        else:
+            g = g_raw.to(tl.float32)
+
+        act_row = rm & (tl.sum((g != 0.0).to(tl.int32), axis=1) != 0)
+        if tl.sum(act_row.to(tl.int32), axis=0) == 0:
+            return
+        act_mask = act_row[:, None] & dm[None, :]
+
+        p_ptrs = P_ptr + r_offs[:, None] * stride_p + d_offs[None, :]
+        m_ptrs = M_ptr + r_offs[:, None] * stride_m + d_offs[None, :]
+        p = tl.load(p_ptrs, mask=act_mask, other=0.0).to(tl.float32)
+        m = tl.load(m_ptrs, mask=act_mask, other=0.0).to(tl.float32)
+
+        c_t = beta1 * m + (1.0 - beta1) * g
+        upd = tl.where(c_t > 0.0, 1.0, tl.where(c_t < 0.0, -1.0, 0.0))
+        if weight_decay != 0.0:
+            upd = upd + weight_decay * p
+        p = p - lr * upd
+        m = beta2 * m + (1.0 - beta2) * g
+
+        tl.store(p_ptrs, p.to(P_ptr.dtype.element_ty), mask=act_mask)
+        tl.store(m_ptrs, m.to(M_ptr.dtype.element_ty), mask=act_mask)
 
 
 def _row_sparse_adamw_pytorch(
@@ -727,13 +885,12 @@ def row_sparse_adamw_step_param(
     use_triton = use_triton_common
     if (not grad.is_sparse) and use_triton:
         # Zero-sync GPU fast path for dense Engram gradients (no .nonzero() host sync).
-        # BLOCK_R row tiling cuts CTA count 4-8x; d_start loop handles any D.
-        D = p.shape[1]
-        block_d = max(16, min(128, 1 << (D - 1).bit_length()))
-        block_r = SPARSE_BLOCK_R
-        g_arg = grad.contiguous()
+        # 2D [32,16]/[16,32] w=4 tiling for D <= 32; BLOCK_R row tiling for D > 32.
         num_rows = p.shape[0]
-        num_ctas = (num_rows + block_r - 1) // block_r
+        D = p.shape[1]
+        if num_rows == 0 or D == 0:
+            return
+        g_arg = grad.contiguous()
         has_keep = keep_tensor is not None
         keep_arg = keep_tensor if has_keep else p.data  # dummy when unused
         has_clip = clip_coef is not None
@@ -742,32 +899,65 @@ def row_sparse_adamw_step_param(
             if has_clip
             else p.data  # dummy pointer, unused when HAS_CLIP_COEF=False
         )
-        _row_sparse_adamw_dense_kernel[(num_ctas,)](
-            p.data,
-            g_arg,
-            exp_avg,
-            exp_avg_sq,
-            row_step,
-            keep_arg,
-            clip_arg,
-            num_rows,
-            D,
-            p.data.stride(0),
-            g_arg.stride(0),
-            exp_avg.stride(0),
-            exp_avg_sq.stride(0),
-            lr,
-            beta1,
-            beta2,
-            eps,
-            weight_decay,
-            _row_step_max_for(row_step),
-            HAS_KEEP=has_keep,
-            HAS_CLIP_COEF=has_clip,
-            BLOCK_D=block_d,
-            BLOCK_R=block_r,
-            num_warps=_triton_num_warps(block_d),
-        )
+        if D <= 32:
+            block_r, block_d = (32, 16) if D <= 16 else (16, 32)
+            num_ctas = (num_rows + block_r - 1) // block_r
+            _row_sparse_adamw_dense_2d_kernel[(num_ctas,)](
+                p.data,
+                g_arg,
+                exp_avg,
+                exp_avg_sq,
+                row_step,
+                keep_arg,
+                clip_arg,
+                num_rows,
+                D,
+                p.data.stride(0),
+                g_arg.stride(0),
+                exp_avg.stride(0),
+                exp_avg_sq.stride(0),
+                lr,
+                beta1,
+                beta2,
+                eps,
+                weight_decay,
+                _row_step_max_for(row_step),
+                HAS_KEEP=has_keep,
+                HAS_CLIP_COEF=has_clip,
+                BLOCK_R=block_r,
+                BLOCK_D=block_d,
+                num_warps=4,
+            )
+        else:
+            block_d = max(16, min(128, 1 << (D - 1).bit_length()))
+            block_r = SPARSE_BLOCK_R
+            num_ctas = (num_rows + block_r - 1) // block_r
+            _row_sparse_adamw_dense_kernel[(num_ctas,)](
+                p.data,
+                g_arg,
+                exp_avg,
+                exp_avg_sq,
+                row_step,
+                keep_arg,
+                clip_arg,
+                num_rows,
+                D,
+                p.data.stride(0),
+                g_arg.stride(0),
+                exp_avg.stride(0),
+                exp_avg_sq.stride(0),
+                lr,
+                beta1,
+                beta2,
+                eps,
+                weight_decay,
+                _row_step_max_for(row_step),
+                HAS_KEEP=has_keep,
+                HAS_CLIP_COEF=has_clip,
+                BLOCK_D=block_d,
+                BLOCK_R=block_r,
+                num_warps=_triton_num_warps(block_d),
+            )
         # P1-11: the Triton kernel writes p through raw pointers and does not
         # bump Tensor._version; mark the param mutated for version-keyed caches.
         bump_weight_mutation_counter_(p)
@@ -959,12 +1149,11 @@ def row_sparse_lazy_lion_step_param(
                 return
 
     if use_triton:
-        D = p.shape[1]
-        block_d = max(16, min(128, 1 << (D - 1).bit_length()))
-        block_r = SPARSE_BLOCK_R
-        g_arg = grad.contiguous()
         num_rows = p.shape[0]
-        num_ctas = (num_rows + block_r - 1) // block_r
+        D = p.shape[1]
+        if num_rows == 0 or D == 0:
+            return
+        g_arg = grad.contiguous()
         has_clip = clip_coef is not None
         has_keep = keep_tensor is not None
         clip_arg = (
@@ -973,27 +1162,55 @@ def row_sparse_lazy_lion_step_param(
             else p.data  # dummy pointer, unused when HAS_CLIP_COEF=False
         )
         keep_arg = keep_tensor if has_keep else p.data  # dummy when unused
-        _row_sparse_lazy_lion_dense_kernel[(num_ctas,)](
-            p.data,
-            g_arg,
-            m_bf16,
-            clip_arg,
-            keep_arg,
-            num_rows,
-            D,
-            p.data.stride(0),
-            g_arg.stride(0),
-            m_bf16.stride(0),
-            lr,
-            beta1,
-            beta2,
-            weight_decay,
-            HAS_CLIP_COEF=has_clip,
-            HAS_KEEP=has_keep,
-            BLOCK_D=block_d,
-            BLOCK_R=block_r,
-            num_warps=_triton_num_warps(block_d),
-        )
+        if D <= 32:
+            block_r, block_d = (32, 16) if D <= 16 else (16, 32)
+            num_ctas = (num_rows + block_r - 1) // block_r
+            _row_sparse_lazy_lion_dense_2d_kernel[(num_ctas,)](
+                p.data,
+                g_arg,
+                m_bf16,
+                clip_arg,
+                keep_arg,
+                num_rows,
+                D,
+                p.data.stride(0),
+                g_arg.stride(0),
+                m_bf16.stride(0),
+                lr,
+                beta1,
+                beta2,
+                weight_decay,
+                HAS_CLIP_COEF=has_clip,
+                HAS_KEEP=has_keep,
+                BLOCK_R=block_r,
+                BLOCK_D=block_d,
+                num_warps=4,
+            )
+        else:
+            block_d = max(16, min(128, 1 << (D - 1).bit_length()))
+            block_r = SPARSE_BLOCK_R
+            num_ctas = (num_rows + block_r - 1) // block_r
+            _row_sparse_lazy_lion_dense_kernel[(num_ctas,)](
+                p.data,
+                g_arg,
+                m_bf16,
+                clip_arg,
+                keep_arg,
+                num_rows,
+                D,
+                p.data.stride(0),
+                g_arg.stride(0),
+                m_bf16.stride(0),
+                lr,
+                beta1,
+                beta2,
+                weight_decay,
+                HAS_CLIP_COEF=has_clip,
+                HAS_KEEP=has_keep,
+                BLOCK_D=block_d,
+                BLOCK_R=block_r,
+                num_warps=_triton_num_warps(block_d),
+            )
         # P1-11: raw kernel write does not bump Tensor._version.
         bump_weight_mutation_counter_(p)
         return
