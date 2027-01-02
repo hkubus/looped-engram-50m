@@ -34,6 +34,7 @@ import bisect
 import hashlib
 import hmac
 import json
+import math
 import os
 import queue
 import random
@@ -58,14 +59,19 @@ except Exception:
 MAGIC = b"LEKDLOG1"
 FORMAT_VERSION = 1
 FORMAT_VERSION_V2 = 2
-SUPPORTED_VERSIONS = (FORMAT_VERSION, FORMAT_VERSION_V2)
+FORMAT_VERSION_V3 = 3
+SUPPORTED_VERSIONS = (FORMAT_VERSION, FORMAT_VERSION_V2, FORMAT_VERSION_V3)
 HEADER_STRUCT = struct.Struct("<8sIIHHIQQQHH")
 assert HEADER_STRUCT.size == 52
+HEADER_LOGZ_TEMP_STRUCT = struct.Struct("<f")
+assert HEADER_LOGZ_TEMP_STRUCT.size == 4
 
 FLAG_EXPLICIT_TARGETS = 1 << 0
 FLAG_HAS_LOGZ = 1 << 1
 FLAG_GOLD_INCLUDED = 1 << 2
 FLAG_COMPACT_STRIDE2 = 1 << 3
+FLAG_LOGZ_FP32 = 1 << 4
+FLAG_HAS_LOGZ_TEMP = 1 << 5
 
 # RFC 8878 standard Zstd skippable frame carrying a block-level seek index so
 # `_ShardChunkReader` can jump directly to each region/sequence block in O(1)
@@ -157,6 +163,7 @@ class LogitShardHeader:
     num_tokens: int
     num_logit_positions: int
     flags: int = 0
+    logz_temperature: Optional[float] = None
 
     @property
     def teacher_id(self) -> str:
@@ -179,6 +186,30 @@ class LogitShardHeader:
         return bool(self.flags & FLAG_COMPACT_STRIDE2)
 
     @property
+    def logz_fp32(self) -> bool:
+        return bool(self.flags & FLAG_LOGZ_FP32)
+
+    @property
+    def has_logz_temperature(self) -> bool:
+        return (
+            bool(self.flags & FLAG_HAS_LOGZ_TEMP)
+            or self.version >= FORMAT_VERSION_V3
+            or (self.logz_temperature is not None)
+        )
+
+    @property
+    def logz_dtype(self) -> str:
+        return "<f4" if self.logz_fp32 else "<f2"
+
+    @property
+    def logz_itemsize(self) -> int:
+        return 4 if self.logz_fp32 else 2
+
+    def header_byte_size(self) -> int:
+        ext = HEADER_LOGZ_TEMP_STRUCT.size if self.has_logz_temperature else 0
+        return HEADER_STRUCT.size + len(self.teacher.encode("utf-8")) + ext
+
+    @property
     def logit_steps(self) -> int:
         return logit_positions_per_seq(self.seq_len, self.stride)
 
@@ -199,6 +230,14 @@ class LogitShardHeader:
             raise ValueError(f"Invalid seq_len: {self.seq_len}")
         if self.num_seqs < 0:
             raise ValueError(f"Invalid num_seqs: {self.num_seqs}")
+        if self.logz_fp32 and not self.has_logz:
+            raise ValueError("Invalid logit shard flags: FLAG_LOGZ_FP32 requires FLAG_HAS_LOGZ")
+        if self.logz_temperature is not None:
+            t_val = float(self.logz_temperature)
+            if not math.isfinite(t_val) or t_val <= 0.0:
+                raise ValueError(
+                    f"Invalid header logz_temperature: {self.logz_temperature!r} (must be finite and > 0)"
+                )
         expected_tokens = self.num_seqs * self.seq_len
         if self.num_tokens != expected_tokens:
             raise ValueError(
@@ -215,6 +254,10 @@ class LogitShardHeader:
         teacher_bytes = self.teacher.encode("utf-8")
         if len(teacher_bytes) > 65535:
             raise ValueError(f"Teacher name too long ({len(teacher_bytes)} bytes)")
+        has_ext = self.has_logz_temperature
+        pack_flags = self.flags | (
+            FLAG_HAS_LOGZ_TEMP if (has_ext and self.version < FORMAT_VERSION_V3) else 0
+        )
         fixed = HEADER_STRUCT.pack(
             self.magic,
             self.version,
@@ -226,8 +269,11 @@ class LogitShardHeader:
             self.num_tokens,
             self.num_logit_positions,
             len(teacher_bytes),
-            self.flags,
+            pack_flags,
         )
+        if has_ext:
+            temp_f = float(self.logz_temperature) if self.logz_temperature is not None else 0.0
+            return fixed + teacher_bytes + HEADER_LOGZ_TEMP_STRUCT.pack(temp_f)
         return fixed + teacher_bytes
 
     @classmethod
@@ -255,6 +301,18 @@ class LogitShardHeader:
                 f"Truncated teacher string in logit shard header: need {end} bytes, got {len(buf)}"
             )
         teacher = bytes(buf[HEADER_STRUCT.size : end]).decode("utf-8")
+        logz_temperature: Optional[float] = None
+        if version >= FORMAT_VERSION_V3 or bool(flags & FLAG_HAS_LOGZ_TEMP):
+            ext_end = end + HEADER_LOGZ_TEMP_STRUCT.size
+            if len(buf) < ext_end:
+                raise ValueError(
+                    f"Truncated logz_temperature extension in logit shard header: "
+                    f"need {ext_end} bytes, got {len(buf)}"
+                )
+            (raw_temp,) = HEADER_LOGZ_TEMP_STRUCT.unpack_from(buf, end)
+            end = ext_end
+            if math.isfinite(raw_temp) and raw_temp > 0.0:
+                logz_temperature = float(raw_temp)
         hdr = cls(
             magic=magic,
             version=version,
@@ -267,6 +325,7 @@ class LogitShardHeader:
             num_tokens=num_tokens,
             num_logit_positions=num_logit_positions,
             flags=flags,
+            logz_temperature=logz_temperature,
         )
         hdr.validate()
         return hdr, end
@@ -412,6 +471,8 @@ def _prepare_logit_shard_parts(
     compact_stride2: bool = False,
     version: Optional[int] = None,
     force_explicit_targets: bool = False,
+    logz_fp32: bool = False,
+    logz_temperature: Optional[float] = None,
 ) -> tuple[LogitShardHeader, list[bytes | memoryview], int]:
     """Validate arrays and build zero-copy byte/memoryview parts for streaming write."""
     tok_primary, tok_secondary, ids_np, lp_np, num_seqs, seq_len, top_k, flags = (
@@ -429,13 +490,23 @@ def _prepare_logit_shard_parts(
     lsteps = logit_positions_per_seq(seq_len, stride)
     expected_pos = num_seqs * lsteps
 
+    eff_logz_temp: Optional[float] = None
+    if logz_temperature is not None:
+        eff_logz_temp = float(logz_temperature)
+        if not math.isfinite(eff_logz_temp) or eff_logz_temp <= 0.0:
+            raise ValueError(
+                f"logz_temperature must be finite and > 0, got {logz_temperature!r}"
+            )
+
     logz_np: Optional[np.ndarray] = None
     if topk_logz is not None:
         arr = topk_logz.detach().cpu().numpy() if isinstance(topk_logz, torch.Tensor) else topk_logz
-        logz_np = np.ascontiguousarray(arr, dtype=np.float16)
+        lz_dtype = np.float32 if bool(logz_fp32) else np.float16
+        logz_np = np.ascontiguousarray(arr, dtype=lz_dtype)
         if logz_np.size > 0 and not bool(np.isfinite(logz_np).all()):
+            dtype_name = "float32" if bool(logz_fp32) else "float16"
             raise ValueError(
-                "topk_logz contains non-finite values after float16 cast; refusing to publish corrupt shard"
+                f"topk_logz contains non-finite values after {dtype_name} cast; refusing to publish corrupt shard"
             )
         if logz_np.ndim == 2:
             if logz_np.shape != (num_seqs, lsteps):
@@ -451,16 +522,35 @@ def _prepare_logit_shard_parts(
         else:
             raise ValueError(f"topk_logz must be 1D or 2D, got shape {logz_np.shape}")
         flags |= FLAG_HAS_LOGZ
+        if bool(logz_fp32):
+            flags |= FLAG_LOGZ_FP32
+    elif bool(logz_fp32):
+        raise ValueError("logz_fp32=True requires topk_logz to be provided")
+
+    if eff_logz_temp is not None:
+        flags |= FLAG_HAS_LOGZ_TEMP
 
     if gold_included:
         flags |= FLAG_GOLD_INCLUDED
     if compact_stride2 and stride == 2:
         flags |= FLAG_COMPACT_STRIDE2
 
-    has_v2_features = bool(flags & (FLAG_HAS_LOGZ | FLAG_GOLD_INCLUDED | FLAG_COMPACT_STRIDE2))
-    eff_version = int(version) if version is not None else (FORMAT_VERSION_V2 if has_v2_features else FORMAT_VERSION)
-    if eff_version == FORMAT_VERSION and has_v2_features:
-        raise ValueError("v2 flags (topk_logz, gold_included, compact_stride2) require version=2")
+    has_v3_features = bool(flags & FLAG_LOGZ_FP32)
+    has_v2_features = bool(
+        flags & (FLAG_HAS_LOGZ | FLAG_GOLD_INCLUDED | FLAG_COMPACT_STRIDE2 | FLAG_HAS_LOGZ_TEMP)
+    )
+    if version is not None:
+        eff_version = int(version)
+    elif has_v3_features:
+        eff_version = FORMAT_VERSION_V3
+    elif has_v2_features:
+        eff_version = FORMAT_VERSION_V2
+    else:
+        eff_version = FORMAT_VERSION
+    if eff_version == FORMAT_VERSION and (has_v2_features or has_v3_features):
+        raise ValueError(
+            "v2/v3 flags (topk_logz, logz_fp32, logz_temperature, gold_included, compact_stride2) require version >= 2"
+        )
 
     hdr = LogitShardHeader(
         magic=MAGIC,
@@ -474,6 +564,7 @@ def _prepare_logit_shard_parts(
         num_tokens=int(num_seqs * seq_len),
         num_logit_positions=int(expected_pos),
         flags=flags,
+        logz_temperature=eff_logz_temp,
     )
     def _part_bytes(arr: np.ndarray) -> bytes | memoryview:
         # [P3] zero-sequence shards have empty arrays whose memoryview cannot be
@@ -508,8 +599,10 @@ def serialize_logit_shard(
     compact_stride2: bool = False,
     version: Optional[int] = None,
     force_explicit_targets: bool = False,
+    logz_fp32: bool = False,
+    logz_temperature: Optional[float] = None,
 ) -> tuple[LogitShardHeader, bytes]:
-    """Pack header and arrays into a single uncompressed binary buffer (v1 or v2)."""
+    """Pack header and arrays into a single uncompressed binary buffer (v1, v2, or v3)."""
     hdr, parts, _ = _prepare_logit_shard_parts(
         teacher=teacher,
         vocab_size=vocab_size,
@@ -524,6 +617,8 @@ def serialize_logit_shard(
         compact_stride2=compact_stride2,
         version=version,
         force_explicit_targets=bool(force_explicit_targets),
+        logz_fp32=bool(logz_fp32),
+        logz_temperature=logz_temperature,
     )
     return hdr, b"".join(parts)
 
@@ -705,6 +800,8 @@ def write_logit_shard_with_sha256(
     zstd_threads: int = 0,
     index_block_bytes: int = DEFAULT_INDEX_BLOCK_BYTES,
     force_explicit_targets: bool = False,
+    logz_fp32: bool = False,
+    logz_temperature: Optional[float] = None,
 ) -> tuple[LogitShardHeader, int, int, str]:
     """Stream-compress and atomically write a `.zst` logit shard (`*.tmp -> *.zst`).
 
@@ -732,6 +829,8 @@ def write_logit_shard_with_sha256(
         compact_stride2=compact_stride2,
         version=version,
         force_explicit_targets=bool(force_explicit_targets),
+        logz_fp32=bool(logz_fp32),
+        logz_temperature=logz_temperature,
     )
     tmp = dst.with_name(dst.name + f".tmp.{os.getpid()}.{threading.get_ident()}")
     try:
@@ -825,6 +924,8 @@ def write_logit_shard(
     zstd_threads: int = 0,
     index_block_bytes: int = DEFAULT_INDEX_BLOCK_BYTES,
     force_explicit_targets: bool = False,
+    logz_fp32: bool = False,
+    logz_temperature: Optional[float] = None,
 ) -> tuple[LogitShardHeader, int, int]:
     """Compress and atomically write a `.zst` logit shard (`*.tmp -> *.zst`).
 
@@ -848,6 +949,8 @@ def write_logit_shard(
         zstd_threads=zstd_threads,
         index_block_bytes=index_block_bytes,
         force_explicit_targets=bool(force_explicit_targets),
+        logz_fp32=bool(logz_fp32),
+        logz_temperature=logz_temperature,
     )
     return hdr, raw_sz, comp_sz
 
@@ -878,7 +981,7 @@ def read_logit_shard(
         tok_bytes = num_seqs * (seq_len + 1) * 4
     ids_bytes = n_pos * top_k * 4
     lp_bytes = n_pos * top_k * 2
-    logz_bytes = (n_pos * 2) if hdr.has_logz else 0
+    logz_bytes = (n_pos * hdr.logz_itemsize) if hdr.has_logz else 0
     expected_total = offset + tok_bytes + ids_bytes + lp_bytes + logz_bytes
     if len(raw) != expected_total:
         raise ValueError(
@@ -904,7 +1007,7 @@ def read_logit_shard(
     pos += lp_bytes
     topk_logz: Optional[np.ndarray] = None
     if hdr.has_logz:
-        topk_logz = np.frombuffer(mv[pos : pos + logz_bytes], dtype="<f2").reshape(num_seqs, lsteps)
+        topk_logz = np.frombuffer(mv[pos : pos + logz_bytes], dtype=hdr.logz_dtype).reshape(num_seqs, lsteps)
         pos += logz_bytes
 
     if validate_values and n_pos > 0 and top_k > 0:
@@ -936,9 +1039,17 @@ def read_logit_shard_header(path: str | Path) -> LogitShardHeader:
                 fixed = reader.read(HEADER_STRUCT.size)
                 if len(fixed) < HEADER_STRUCT.size:
                     raise ValueError(f"Truncated logit shard header in {p}")
-                teacher_len = HEADER_STRUCT.unpack_from(fixed, 0)[9]
-                t_bytes = reader.read(teacher_len)
-                hdr, _ = LogitShardHeader.unpack(fixed + t_bytes)
+                unpacked = HEADER_STRUCT.unpack_from(fixed, 0)
+                version = unpacked[1]
+                teacher_len = unpacked[9]
+                flags = unpacked[10]
+                ext_len = (
+                    HEADER_LOGZ_TEMP_STRUCT.size
+                    if (version >= FORMAT_VERSION_V3 or bool(flags & FLAG_HAS_LOGZ_TEMP))
+                    else 0
+                )
+                tail = reader.read(teacher_len + ext_len)
+                hdr, _ = LogitShardHeader.unpack(fixed + tail)
                 return hdr
     # Fallback when zstandard package is absent: decompress via CLI.
     return read_logit_shard(p).header
@@ -1018,6 +1129,8 @@ class AsyncLogitShardWriter:
                     zstd_level=self.zstd_level,
                     zstd_threads=self.zstd_threads,
                     force_explicit_targets=bool(item.get("force_explicit_targets", False)),
+                    logz_fp32=bool(item.get("logz_fp32", False)),
+                    logz_temperature=item.get("logz_temperature"),
                 )
                 with self._lock:
                     self._written.append((path, hdr, raw_sz, comp_sz))
@@ -1050,6 +1163,8 @@ class AsyncLogitShardWriter:
         compact_stride2: bool = False,
         version: Optional[int] = None,
         force_explicit_targets: bool = False,
+        logz_fp32: bool = False,
+        logz_temperature: Optional[float] = None,
     ) -> None:
         if self._closed:
             raise RuntimeError("Cannot submit to closed AsyncLogitShardWriter")
@@ -1069,6 +1184,8 @@ class AsyncLogitShardWriter:
             "compact_stride2": compact_stride2,
             "version": version,
             "force_explicit_targets": bool(force_explicit_targets),
+            "logz_fp32": bool(logz_fp32),
+            "logz_temperature": logz_temperature,
         }
         while True:
             try:
@@ -1225,7 +1342,22 @@ class OfflineLogitShardDataset:
         self._first_flags = int(first_hdr.flags)
         self._compact_stride2_flag = bool(first_hdr.compact_stride2)
         self.explicit_targets = bool(first_hdr.explicit_targets)
-        self.logz_temperature: Optional[float] = self._probe_manifest_logz_temperature()
+        self._header_logz_temperature: Optional[float] = first_hdr.logz_temperature
+        manifest_temp = self._probe_manifest_logz_temperature()
+        if (
+            self._header_logz_temperature is not None
+            and manifest_temp is not None
+            and abs(float(self._header_logz_temperature) - float(manifest_temp)) > 1e-4
+        ):
+            raise ValueError(
+                f"Shard header logz_temperature={self._header_logz_temperature} disagrees with "
+                f"manifest.json logz_temperature={manifest_temp} in {self.logits_dir}."
+            )
+        self.logz_temperature: Optional[float] = (
+            self._header_logz_temperature
+            if self._header_logz_temperature is not None
+            else manifest_temp
+        )
 
         if expected_vocab_size is not None and int(expected_vocab_size) != self.vocab_size:
             raise ValueError(
@@ -1364,6 +1496,14 @@ class OfflineLogitShardDataset:
             if hdr.has_logz != self._has_logz:
                 raise ValueError(
                     f"Shard {path} has_logz={hdr.has_logz} != expected {self._has_logz}"
+                )
+            if (
+                self.logz_temperature is not None
+                and hdr.logz_temperature is not None
+                and abs(float(hdr.logz_temperature) - float(self.logz_temperature)) > 1e-4
+            ):
+                raise ValueError(
+                    f"Shard {path} logz_temperature={hdr.logz_temperature} != expected {self.logz_temperature}"
                 )
             if hdr.compact_stride2 != self._compact_stride2_flag:
                 raise ValueError(
@@ -1938,6 +2078,7 @@ def _validate_shard_compat(
     compact_stride2: bool,
     teacher: str,
     explicit_targets: Optional[bool] = None,
+    logz_temperature: Optional[float] = None,
 ) -> None:
     if hdr.vocab_size != vocab_size:
         raise ValueError(f"Shard {path} vocab_size={hdr.vocab_size} != expected {vocab_size}")
@@ -1949,6 +2090,14 @@ def _validate_shard_compat(
         raise ValueError(f"Shard {path} stride={hdr.stride} != expected {stride}")
     if hdr.has_logz != has_logz:
         raise ValueError(f"Shard {path} has_logz={hdr.has_logz} != expected {has_logz}")
+    if (
+        logz_temperature is not None
+        and hdr.logz_temperature is not None
+        and abs(float(hdr.logz_temperature) - float(logz_temperature)) > 1e-4
+    ):
+        raise ValueError(
+            f"Shard {path} logz_temperature={hdr.logz_temperature} != expected {logz_temperature}"
+        )
     if hdr.compact_stride2 != compact_stride2:
         raise ValueError(
             f"Shard {path} compact_stride2={hdr.compact_stride2} != expected {compact_stride2}"
@@ -2115,8 +2264,18 @@ class _ShardChunkReader:
             probe = _ZstdRegionStream(self.path, 0)
             try:
                 fixed = probe.read_exact(HEADER_STRUCT.size)
-                teacher_len = HEADER_STRUCT.unpack_from(fixed, 0)[9]
-                hdr, _hdr_end = LogitShardHeader.unpack(fixed + probe.read_exact(teacher_len))
+                unpacked = HEADER_STRUCT.unpack_from(fixed, 0)
+                version = unpacked[1]
+                teacher_len = unpacked[9]
+                flags = unpacked[10]
+                ext_len = (
+                    HEADER_LOGZ_TEMP_STRUCT.size
+                    if (version >= FORMAT_VERSION_V3 or bool(flags & FLAG_HAS_LOGZ_TEMP))
+                    else 0
+                )
+                hdr, _hdr_end = LogitShardHeader.unpack(
+                    fixed + probe.read_exact(teacher_len + ext_len)
+                )
             finally:
                 probe.close()
         self.header = hdr
@@ -2127,7 +2286,7 @@ class _ShardChunkReader:
     def _open_streaming_regions(self, start_seq: int) -> None:
         hdr = self.header
         assert hdr is not None
-        hdr_end = HEADER_STRUCT.size + len(hdr.teacher.encode("utf-8"))
+        hdr_end = hdr.header_byte_size()
         num_seqs, seq_len, top_k = hdr.num_seqs, hdr.seq_len, hdr.top_k
         lsteps = hdr.logit_steps
         n_pos = hdr.num_logit_positions
@@ -2145,7 +2304,7 @@ class _ShardChunkReader:
         regions.append(("topk_logprobs", lp_off, lsteps * top_k * 2, "<f2"))
         if hdr.has_logz and self._want_logz:
             logz_off = lp_off + n_pos * top_k * 2
-            regions.append(("topk_logz", logz_off, lsteps * 2, "<f2"))
+            regions.append(("topk_logz", logz_off, lsteps * hdr.logz_itemsize, hdr.logz_dtype))
         self._pos = start_seq
         self._block_index = _read_block_index(self.path)
         self.indexed = self._block_index is not None
@@ -2470,8 +2629,23 @@ class InterleavedLogitShardStream:
         self._has_logz = bool(first_hdr.has_logz)
         self._compact_stride2_flag = bool(first_hdr.compact_stride2)
         self.explicit_targets = bool(first_hdr.explicit_targets)
-        self.logz_temperature: Optional[float] = _probe_manifest_logz_temperature(
+        self._header_logz_temperature: Optional[float] = first_hdr.logz_temperature
+        manifest_temp = _probe_manifest_logz_temperature(
             self.logits_dir, shard_names={p.name for p in self.shard_paths}
+        )
+        if (
+            self._header_logz_temperature is not None
+            and manifest_temp is not None
+            and abs(float(self._header_logz_temperature) - float(manifest_temp)) > 1e-4
+        ):
+            raise ValueError(
+                f"Shard header logz_temperature={self._header_logz_temperature} disagrees with "
+                f"manifest.json logz_temperature={manifest_temp} in {self.logits_dir}."
+            )
+        self.logz_temperature: Optional[float] = (
+            self._header_logz_temperature
+            if self._header_logz_temperature is not None
+            else manifest_temp
         )
 
         if expected_vocab_size is not None and int(expected_vocab_size) != self.vocab_size:
@@ -2579,6 +2753,7 @@ class InterleavedLogitShardStream:
             compact_stride2=self._compact_stride2_flag,
             teacher=self.teacher,
             explicit_targets=self.explicit_targets,
+            logz_temperature=self.logz_temperature,
         )
         off = min(max(int(seq_offset), 0), int(hdr.num_seqs))
         reader = _ShardChunkReader(

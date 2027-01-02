@@ -26,6 +26,7 @@ import gc
 import hashlib
 import inspect
 import json
+import math
 import os
 import queue
 import shlex
@@ -57,6 +58,40 @@ DEFAULT_TOKENIZER_WORKAROUND = "Qwen/Qwen3.6-35B-A3B-FP8"
 LM_HEAD_CHUNK_MIN = 256
 LM_HEAD_CHUNK_MAX = 4096
 LM_HEAD_CHUNK_CHOICES = (256, 512, 1024, 2048, 4096)
+SAFE_MAX_SEQS_PER_SHARD_K32 = 12288
+
+
+def _resolve_extraction_ram_limits(
+    *,
+    top_k: int,
+    stride: int,
+    seq_len: int,
+    max_seqs_per_shard: int = 0,
+    max_pending: int = 2,
+) -> tuple[int, int, Optional[str]]:
+    """Enforce safe host RAM limits for high-width stride-1 extraction (P1-07).
+
+    At K>=32, stride=1, each raw token takes ~198-200 B (50M-tok shard = 10 GB raw,
+    100M-tok shard = 20 GB raw -> 60 GB peak with max_pending=2). When K>=32 and
+    stride==1 and no cap <= 12288 seqs is configured, emit a warning and clamp
+    `max_pending` to 1 to avoid 3x host-RAM OOM on 51-64 GB G4 hosts.
+    """
+    eff_max_seqs = max(0, int(max_seqs_per_shard))
+    eff_max_pending = max(1, int(max_pending))
+    warn_msg: Optional[str] = None
+    if int(top_k) >= 32 and int(stride) == 1:
+        if eff_max_seqs == 0 or eff_max_seqs > SAFE_MAX_SEQS_PER_SHARD_K32:
+            if eff_max_pending > 1:
+                eff_max_pending = 1
+            est_gb_25m = (SAFE_MAX_SEQS_PER_SHARD_K32 * int(seq_len) * (4 + int(top_k) * 6 + 4)) / 1e9
+            warn_msg = (
+                f"High-RAM extraction config (top_k={top_k}, stride={stride}, "
+                f"max_seqs_per_shard={eff_max_seqs or 'unlimited'} > {SAFE_MAX_SEQS_PER_SHARD_K32}): "
+                f"clamping max_pending -> 1 to prevent host RAM OOM. Pass "
+                f"--max-seqs-per-shard {SAFE_MAX_SEQS_PER_SHARD_K32} (~{est_gb_25m:.1f} GB/shard) "
+                "to enable safe pipelined multi-shard writing."
+            )
+    return eff_max_seqs, eff_max_pending, warn_msg
 
 
 def is_nvfp4_model(model: str, quantization: str = "") -> bool:
@@ -320,13 +355,15 @@ if _HAS_TRITON_LSE:
         K_PAD: _tl.constexpr,
         BLOCK_V: _tl.constexpr,
         COMPUTE_LOGZ_T: _tl.constexpr,
+        FAST_LARGE_K: _tl.constexpr = False,
     ):
-        """[K5] Single-pass fused top-K + online fp32 LSE (T=1 and optional T!=1).
+        """[K5 + P1-06] Single-pass fused top-K + online fp32 LSE (T=1 and optional T!=1).
 
         Reads `[N, V]` logits ONCE per row, maintains online base-e `(m_1, s_1)`
         (and optional `(m_t, s_t)` at `inv_t`), threshold-prunes V tiles whose
-        maximum falls below the current K-th value, and breaks ties deterministically
-        in favor of the smallest token index.
+        maximum falls below the current K-th value, early-exits the inner peel loop
+        as soon as `not better` (cutting K=32 peels by ~8-11x), and breaks ties
+        deterministically in favor of the smallest token index.
 
         [P2-20] NaN tokens are ranked above +inf and returned in smallest-index order;
         LSE matches `torch.logsumexp` (+inf row -> +inf, NaN row -> NaN, all -inf -> -inf).
@@ -386,22 +423,51 @@ if _HAS_TRITON_LSE:
                 s_t = s_t * alpha_t + add_t
                 m_t = mt_new
 
-            # Threshold-pruned top-K merge with NaN/+inf-aware deterministic tie-breaking.
+            # Threshold-pruned top-K merge with NaN/+inf-aware deterministic tie-breaking
+            # and early-exit on `not better` (P1-06: eliminates 1,932 peels/row at K=32).
             x_key = _tl.where(x != x, float("inf"), x)
             m_blk_key = _tl.max(_tl.where(mask, x_key, -float("inf")), axis=0)
-            if (m_blk_key >= cur_min_val) | (nan_tile > 0.0):
-                avail = mask
-                for _peel in range(K_EFF):
-                    avail_nan = avail & (x != x)
-                    has_avail_nan = _tl.max(_tl.where(avail_nan, 1.0, 0.0), axis=0) > 0.0
-                    cand_idx_nan = _tl.min(_tl.where(avail_nan, offs, V), axis=0)
+            tile_qualifies = (
+                (m_blk_key > cur_min_val)
+                | ((m_blk_key == cur_min_val) & (v0 < cur_min_idx))
+                | (nan_tile > 0.0)
+            )
+            if tile_qualifies:
+                if FAST_LARGE_K:
+                    cur_is_nan_init = cur_min_val != cur_min_val
+                    avail = mask & (
+                        ((x != x) & ((~cur_is_nan_init) | (offs < cur_min_idx)))
+                        | (
+                            (~cur_is_nan_init)
+                            & (x == x)
+                            & (
+                                (x > cur_min_val)
+                                | ((x == cur_min_val) & (offs < cur_min_idx))
+                            )
+                        )
+                    )
+                    keep_peeling = _tl.where(
+                        _tl.max(_tl.where(avail, 1, 0), axis=0) > 0, 1, 0
+                    ).to(_tl.int32)
+                else:
+                    avail = mask
+                    keep_peeling = _tl.full([], 1, dtype=_tl.int32)
+                peel = _tl.zeros([], dtype=_tl.int32)
+                while (peel < K_EFF) & (keep_peeling != 0):
+                    if nan_tile > 0.0:
+                        avail_nan = avail & (x != x)
+                        has_avail_nan = _tl.max(_tl.where(avail_nan, 1.0, 0.0), axis=0) > 0.0
+                        cand_idx_nan = _tl.min(_tl.where(avail_nan, offs, V), axis=0).to(_tl.int32)
+                    else:
+                        has_avail_nan = nan_tile < 0.0
+                        cand_idx_nan = _tl.full([], V, dtype=_tl.int32)
                     cand_val_non = _tl.max(
                         _tl.where(avail & (x == x), x, -float("inf")), axis=0
                     )
                     is_max = avail & (x == cand_val_non) & (x == x)
-                    cand_idx_non = _tl.min(_tl.where(is_max, offs, V), axis=0)
+                    cand_idx_non = _tl.min(_tl.where(is_max, offs, V), axis=0).to(_tl.int32)
                     cand_val = _tl.where(has_avail_nan, float("nan"), cand_val_non)
-                    cand_idx = _tl.where(has_avail_nan, cand_idx_nan, cand_idx_non)
+                    cand_idx = _tl.where(has_avail_nan, cand_idx_nan, cand_idx_non).to(_tl.int32)
                     cand_is_nan = has_avail_nan
                     cur_is_nan = cur_min_val != cur_min_val
                     same_val = (cand_val == cur_min_val) | (cand_is_nan & cur_is_nan)
@@ -415,37 +481,63 @@ if _HAS_TRITON_LSE:
                             )
                         )
                     )
-                    vals_k = _tl.where(better & (k_offs == cur_min_slot), cand_val, vals_k)
-                    idxs_k = _tl.where(better & (k_offs == cur_min_slot), cand_idx, idxs_k)
-                    avail = avail & (_tl.where(better, offs != cand_idx, True))
-                    # Recompute weakest slot (lowest non-NaN value, then largest idx;
-                    # NaN ranks above every finite/+inf value).
-                    k_nan = k_mask & (vals_k != vals_k)
-                    non_nan_mask = k_mask & (~k_nan)
-                    has_non_nan = _tl.max(_tl.where(non_nan_mask, 1.0, 0.0), axis=0) > 0.0
-                    v_non_nan = _tl.where(non_nan_mask, vals_k, float("inf"))
-                    min_non_nan_val = _tl.min(v_non_nan, axis=0)
-                    min_non_nan_idx = _tl.max(
-                        _tl.where(non_nan_mask & (vals_k == min_non_nan_val), idxs_k, -1),
-                        axis=0,
-                    )
-                    max_nan_idx = _tl.max(_tl.where(k_nan, idxs_k, -1), axis=0)
-                    cur_min_val = _tl.where(has_non_nan, min_non_nan_val, float("nan"))
-                    cur_min_idx = _tl.where(has_non_nan, min_non_nan_idx, max_nan_idx)
-                    min_slot_non = _tl.max(
-                        _tl.where(
-                            non_nan_mask
-                            & (vals_k == min_non_nan_val)
-                            & (idxs_k == min_non_nan_idx),
-                            k_offs,
-                            -1,
-                        ),
-                        axis=0,
-                    )
-                    min_slot_nan = _tl.max(
-                        _tl.where(k_nan & (idxs_k == max_nan_idx), k_offs, -1), axis=0
-                    )
-                    cur_min_slot = _tl.where(has_non_nan, min_slot_non, min_slot_nan)
+                    if better:
+                        vals_k = _tl.where(k_offs == cur_min_slot, cand_val, vals_k)
+                        idxs_k = _tl.where(k_offs == cur_min_slot, cand_idx, idxs_k)
+                        avail = avail & (offs != cand_idx)
+                        # Recompute weakest slot (lowest non-NaN value, then largest idx;
+                        # NaN ranks above every finite/+inf value).
+                        k_nan = k_mask & (vals_k != vals_k)
+                        non_nan_mask = k_mask & (~k_nan)
+                        has_non_nan = _tl.max(_tl.where(non_nan_mask, 1.0, 0.0), axis=0) > 0.0
+                        v_non_nan = _tl.where(non_nan_mask, vals_k, float("inf"))
+                        min_non_nan_val = _tl.min(v_non_nan, axis=0)
+                        min_non_nan_idx = _tl.max(
+                            _tl.where(non_nan_mask & (vals_k == min_non_nan_val), idxs_k, -1),
+                            axis=0,
+                        ).to(_tl.int32)
+                        max_nan_idx = _tl.max(_tl.where(k_nan, idxs_k, -1), axis=0).to(_tl.int32)
+                        cur_min_val = _tl.where(has_non_nan, min_non_nan_val, float("nan"))
+                        cur_min_idx = _tl.where(
+                            has_non_nan, min_non_nan_idx, max_nan_idx
+                        ).to(_tl.int32)
+                        min_slot_non = _tl.max(
+                            _tl.where(
+                                non_nan_mask
+                                & (vals_k == min_non_nan_val)
+                                & (idxs_k == min_non_nan_idx),
+                                k_offs,
+                                -1,
+                            ),
+                            axis=0,
+                        ).to(_tl.int32)
+                        min_slot_nan = _tl.max(
+                            _tl.where(k_nan & (idxs_k == max_nan_idx), k_offs, -1), axis=0
+                        ).to(_tl.int32)
+                        cur_min_slot = _tl.where(
+                            has_non_nan, min_slot_non, min_slot_nan
+                        ).to(_tl.int32)
+                        if FAST_LARGE_K:
+                            cur_is_nan_upd = cur_min_val != cur_min_val
+                            avail = avail & (
+                                ((x != x) & ((~cur_is_nan_upd) | (offs < cur_min_idx)))
+                                | (
+                                    (~cur_is_nan_upd)
+                                    & (x == x)
+                                    & (
+                                        (x > cur_min_val)
+                                        | ((x == cur_min_val) & (offs < cur_min_idx))
+                                    )
+                                )
+                            )
+                            keep_peeling = _tl.where(
+                                _tl.max(_tl.where(avail, 1, 0), axis=0) > 0, 1, 0
+                            ).to(_tl.int32)
+                        else:
+                            keep_peeling = _tl.full([], 1, dtype=_tl.int32)
+                    else:
+                        keep_peeling = _tl.zeros([], dtype=_tl.int32)
+                    peel = peel + 1
 
         lse_1 = _tl.where(
             m_1 == -float("inf"), -float("inf"), m_1 + _tl.log(_tl.maximum(s_1, 1e-30))
@@ -633,6 +725,235 @@ def fused_topk_lse_1pass_ref(
     return idx_i32, lp, lse_1, lse_t
 
 
+def fused_topk_lse_early_exit_ref(
+    logits: torch.Tensor,
+    k: int,
+    *,
+    block_v: int = 256,
+    inv_temperature: Optional[float] = None,
+    targets: Optional[torch.Tensor] = None,
+    force_include_gold: bool = False,
+    fast_large_k: Optional[bool] = None,
+    disable_early_exit_mutant: bool = False,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, Optional[torch.Tensor], dict[str, int]]:
+    """[P1-06] Exact CPU/PyTorch mirror of `_triton_fused_topk_lse_kernel`'s early-exit peel loop.
+
+    Executes the exact tile threshold filter, optional `FAST_LARGE_K` candidate pre-filter
+    and post-insert pruning, and early-exit on `not better`, returning
+    `(idx_i32, lp_f16, lse_1, lse_t, stats)` where `stats` records `total_peels` and
+    `qualifying_tiles` so CPU tests can verify both exact parity (ties, NaN, +inf, -inf,
+    gold force-include) and the peel-count speedup vs the naive K*tiles loop.
+    """
+    N, V = logits.shape
+    k_eff = min(int(k), V)
+    device = logits.device
+    compute_t = inv_temperature is not None and abs(float(inv_temperature) - 1.0) > 1e-6
+    inv_t = float(inv_temperature) if inv_temperature is not None else 1.0
+    use_fast_k = bool(k_eff > 8) if fast_large_k is None else bool(fast_large_k)
+
+    out_vals = torch.full((N, k_eff), float("-inf"), dtype=torch.float32, device=device)
+    out_idxs = torch.full((N, k_eff), V, dtype=torch.int32, device=device)
+    lse_1_all = torch.empty((N, 1), dtype=torch.float32, device=device)
+    lse_t_all = torch.empty((N, 1), dtype=torch.float32, device=device) if compute_t else None
+
+    total_peels = 0
+    qualifying_tiles = 0
+
+    logits_f = logits.float().detach().cpu()
+    for row in range(N):
+        row_x = logits_f[row]
+        m_1 = float("-inf")
+        s_1 = 0.0
+        m_t = float("-inf")
+        s_t = 0.0
+        has_nan = False
+        has_pos_inf = False
+
+        vals_k = torch.full((k_eff,), float("-inf"), dtype=torch.float32)
+        idxs_k = torch.full((k_eff,), V, dtype=torch.int32)
+        cur_min_val = float("-inf")
+        cur_min_idx = V
+        cur_min_slot = 0
+
+        for v0 in range(0, V, block_v):
+            v1 = min(v0 + block_v, V)
+            x = row_x[v0:v1]
+            offs = torch.arange(v0, v1, dtype=torch.int32)
+            x_nan = torch.isnan(x)
+            nan_tile = bool(x_nan.any())
+            pos_inf_tile = bool((x == float("inf")).any())
+            has_nan = has_nan or nan_tile
+            has_pos_inf = has_pos_inf or pos_inf_tile
+
+            x_fin = torch.where(torch.isfinite(x), x, torch.full_like(x, float("-inf")))
+            m_blk = float(x_fin.max()) if x_fin.numel() > 0 else float("-inf")
+            m_new = max(m_1, m_blk)
+            if m_new > float("-inf"):
+                alpha_1 = math.exp(m_1 - m_new)
+                add_1 = float(torch.exp(x_fin - m_new).sum())
+                s_1 = s_1 * alpha_1 + add_1
+            m_1 = m_new
+
+            if compute_t:
+                xt = torch.where(x_fin > float("-inf"), x_fin * inv_t, torch.full_like(x_fin, float("-inf")))
+                mt_blk = float(xt.max()) if xt.numel() > 0 else float("-inf")
+                mt_new = max(m_t, mt_blk)
+                if mt_new > float("-inf"):
+                    alpha_t = math.exp(m_t - mt_new)
+                    add_t = float(torch.exp(xt - mt_new).sum())
+                    s_t = s_t * alpha_t + add_t
+                m_t = mt_new
+
+            if k_eff == 0:
+                continue
+            x_key = torch.where(x_nan, torch.full_like(x, float("inf")), x)
+            m_blk_key = float(x_key.max())
+            cur_is_nan = (cur_min_val != cur_min_val)
+            tile_qualifies = (
+                (not cur_is_nan and m_blk_key > cur_min_val)
+                or (not cur_is_nan and m_blk_key == cur_min_val and v0 < cur_min_idx)
+                or nan_tile
+            )
+            if tile_qualifies:
+                qualifying_tiles += 1
+                if use_fast_k and not disable_early_exit_mutant:
+                    avail = (
+                        (x_nan & ((not cur_is_nan) | (offs < cur_min_idx)))
+                        | (
+                            (not cur_is_nan)
+                            & (~x_nan)
+                            & ((x > cur_min_val) | ((x == cur_min_val) & (offs < cur_min_idx)))
+                        )
+                    )
+                    keep_peeling = bool(avail.any())
+                else:
+                    avail = torch.ones_like(offs, dtype=torch.bool)
+                    keep_peeling = True
+
+                peel = 0
+                while peel < k_eff and (disable_early_exit_mutant or keep_peeling):
+                    total_peels += 1
+                    if nan_tile:
+                        avail_nan = avail & x_nan
+                        has_avail_nan = bool(avail_nan.any())
+                        cand_idx_nan = int(torch.where(avail_nan, offs, torch.full_like(offs, V)).min())
+                    else:
+                        has_avail_nan = False
+                        cand_idx_nan = V
+                    non_nan_avail = avail & (~x_nan)
+                    if bool(non_nan_avail.any()):
+                        cand_val_non = float(torch.where(non_nan_avail, x, torch.full_like(x, float("-inf"))).max())
+                        is_max = non_nan_avail & (x == cand_val_non)
+                        cand_idx_non = int(torch.where(is_max, offs, torch.full_like(offs, V)).min())
+                    else:
+                        cand_val_non = float("-inf")
+                        cand_idx_non = V
+
+                    cand_is_nan = has_avail_nan
+                    cand_val = float("nan") if cand_is_nan else cand_val_non
+                    cand_idx = cand_idx_nan if cand_is_nan else cand_idx_non
+                    cur_is_nan = (cur_min_val != cur_min_val)
+                    same_val = (cand_val == cur_min_val) or (cand_is_nan and cur_is_nan)
+                    better = (cand_idx < V) and (
+                        (cand_is_nan and not cur_is_nan)
+                        or (
+                            (cand_is_nan == cur_is_nan)
+                            and (
+                                (cand_val > cur_min_val)
+                                or (same_val and (cand_idx < cur_min_idx))
+                            )
+                        )
+                    )
+                    if better:
+                        vals_k[cur_min_slot] = cand_val
+                        idxs_k[cur_min_slot] = cand_idx
+                        avail = avail & (offs != cand_idx)
+                        k_nan = torch.isnan(vals_k)
+                        non_nan_mask = ~k_nan
+                        if bool(non_nan_mask.any()):
+                            v_nn = torch.where(non_nan_mask, vals_k, torch.full_like(vals_k, float("inf")))
+                            cur_min_val = float(v_nn.min())
+                            at_min = non_nan_mask & (vals_k == cur_min_val)
+                            cur_min_idx = int(torch.where(at_min, idxs_k, torch.full_like(idxs_k, -1)).max())
+                            at_slot = at_min & (idxs_k == cur_min_idx)
+                            cur_min_slot = int(torch.where(at_slot, torch.arange(k_eff), torch.full((k_eff,), -1)).max())
+                        else:
+                            cur_min_val = float("nan")
+                            cur_min_idx = int(torch.where(k_nan, idxs_k, torch.full_like(idxs_k, -1)).max())
+                            at_slot = k_nan & (idxs_k == cur_min_idx)
+                            cur_min_slot = int(torch.where(at_slot, torch.arange(k_eff), torch.full((k_eff,), -1)).max())
+                        if use_fast_k and not disable_early_exit_mutant:
+                            cur_is_nan_u = (cur_min_val != cur_min_val)
+                            avail = avail & (
+                                (x_nan & ((not cur_is_nan_u) | (offs < cur_min_idx)))
+                                | (
+                                    (not cur_is_nan_u)
+                                    & (~x_nan)
+                                    & ((x > cur_min_val) | ((x == cur_min_val) & (offs < cur_min_idx)))
+                                )
+                            )
+                            keep_peeling = bool(avail.any())
+                        else:
+                            keep_peeling = True
+                    else:
+                        keep_peeling = False
+                    peel += 1
+
+        if has_nan:
+            lse1 = float("nan")
+        elif has_pos_inf:
+            lse1 = float("inf")
+        elif m_1 == float("-inf"):
+            lse1 = float("-inf")
+        else:
+            lse1 = m_1 + math.log(max(s_1, 1e-30))
+        lse_1_all[row, 0] = lse1
+
+        if compute_t and lse_t_all is not None:
+            if has_nan:
+                lset = float("nan")
+            elif has_pos_inf:
+                lset = float("inf")
+            elif m_t == float("-inf"):
+                lset = float("-inf")
+            else:
+                lset = m_t + math.log(max(s_t, 1e-30))
+            lse_t_all[row, 0] = lset
+
+        if k_eff > 0:
+            # Sort descending (NaN > +inf > finite, smallest idx on ties)
+            vals_list = vals_k.tolist()
+            idxs_list = idxs_k.tolist()
+            order = sorted(
+                range(k_eff),
+                key=lambda j: (
+                    0 if (vals_list[j] != vals_list[j]) else 1,
+                    0.0 if (vals_list[j] != vals_list[j]) else -float(vals_list[j]),
+                    int(idxs_list[j]),
+                ),
+            )
+            out_vals[row] = vals_k[order].to(device=device)
+            out_idxs[row] = idxs_k[order].to(device=device)
+
+    lp = (out_vals - lse_1_all).to(torch.float16)
+    if force_include_gold and targets is not None and k_eff > 0:
+        tgt_l = targets.to(device=device, dtype=torch.long)
+        valid_tgt = (tgt_l >= 0) & (tgt_l < V)
+        safe_tgt = tgt_l.clamp(0, V - 1)
+        safe_tgt_i32 = safe_tgt.to(torch.int32)
+        in_topk = (out_idxs == safe_tgt_i32.unsqueeze(-1)).any(dim=-1)
+        need_insert = valid_tgt & (~in_topk)
+        gold_logit = logits.gather(-1, safe_tgt.unsqueeze(-1)).float()
+        gold_lp = (gold_logit - lse_1_all).to(torch.float16).squeeze(-1)
+        out_idxs[:, -1] = torch.where(need_insert, safe_tgt_i32, out_idxs[:, -1])
+        lp[:, -1] = torch.where(need_insert, gold_lp, lp[:, -1])
+
+    return out_idxs, lp, lse_1_all, lse_t_all, {
+        "total_peels": total_peels,
+        "qualifying_tiles": qualifying_tiles,
+    }
+
+
 def _deterministic_topk(
     logits: torch.Tensor, k: int
 ) -> tuple[torch.Tensor, torch.Tensor]:
@@ -740,8 +1061,9 @@ def _fused_topk_and_lse(
             inv_t,
             K_EFF=k_eff,
             K_PAD=k_pad,
-            BLOCK_V=2048,
+            BLOCK_V=(1024 if k_eff > 32 else 2048),
             COMPUTE_LOGZ_T=need_lse_t,
+            FAST_LARGE_K=(k_eff > 8),
             num_warps=8,
         )
         return vals_out, idxs_out, lse1_out, (lset_out if need_lse_t else None)
@@ -864,6 +1186,7 @@ def chunked_lm_head_topk(
     force_include_gold: bool = False,
     return_logz: bool = False,
     logz_temperature: float = 1.0,
+    logz_fp32: bool = False,
     compile_lse_kernel: bool = False,
     double_buffer_slabs: bool = True,
     use_fused_topk_lse: bool = True,
@@ -936,6 +1259,7 @@ def chunked_lm_head_topk(
 
     N = flat_h.shape[0]
     device = flat_h.device
+    lz_dtype = torch.float32 if bool(logz_fp32) else torch.float16
     if flat_tgt is not None:
         flat_tgt = flat_tgt.to(device=device, dtype=torch.long)
     if N == 0:
@@ -943,7 +1267,7 @@ def chunked_lm_head_topk(
         empty_ids = torch.empty(empty_shape, dtype=torch.int32, device=device)
         empty_lp = torch.empty(empty_shape, dtype=torch.float16, device=device)
         if return_logz:
-            empty_lz = torch.empty((B, lsteps) if is_3d else (0,), dtype=torch.float16, device=device)
+            empty_lz = torch.empty((B, lsteps) if is_3d else (0,), dtype=lz_dtype, device=device)
             return empty_ids, empty_lp, empty_lz
         return empty_ids, empty_lp
 
@@ -989,7 +1313,10 @@ def chunked_lm_head_topk(
         if return_logz:
             T_lz = float(logz_temperature)
             if abs(T_lz - 1.0) < 1e-6 or lse_t_c is None:
-                lz_c: Optional[torch.Tensor] = torch.zeros_like(lse_c.squeeze(-1), dtype=torch.float16)
+                lz_c: Optional[torch.Tensor] = torch.zeros_like(lse_c.squeeze(-1), dtype=lz_dtype)
+            elif bool(logz_fp32):
+                # P1-07: store exact FP32 relative logZ_T (zero fp16 ULP tail distortion).
+                lz_c = (lse_t_c - lse_c / T_lz).squeeze(-1).to(torch.float32)
             else:
                 # Store logZ_T relative to the stored T=1 log-probs (lp_k = z_k - lse_1):
                 # logsumexp((z - lse_1) / T) = logsumexp(z / T) - lse_1 / T,
@@ -1029,7 +1356,7 @@ def chunked_lm_head_topk(
                     topk_ids = torch.empty((N, k_eff0), dtype=torch.int32, device=device)
                     topk_lp = torch.empty((N, k_eff0), dtype=torch.float16, device=device)
                     if return_logz:
-                        topk_lz = torch.empty((N,), dtype=torch.float16, device=device)
+                        topk_lz = torch.empty((N,), dtype=lz_dtype, device=device)
                 with torch.cuda.stream(epilogue_stream):
                     epilogue_stream.wait_event(ready_ev)
                     logits_c.record_stream(epilogue_stream)
@@ -1060,7 +1387,7 @@ def chunked_lm_head_topk(
                     topk_ids = torch.empty((N, k_eff), dtype=torch.int32, device=device)
                     topk_lp = torch.empty((N, k_eff), dtype=torch.float16, device=device)
                     if return_logz:
-                        topk_lz = torch.empty((N,), dtype=torch.float16, device=device)
+                        topk_lz = torch.empty((N,), dtype=lz_dtype, device=device)
                 assert topk_lp is not None
                 topk_ids[start:end] = idx_i32
                 topk_lp[start:end] = lp_c
@@ -1232,12 +1559,14 @@ class _PinnedDoubleBuffer:
         top_k: int,
         store_logz: bool,
         device: torch.device,
+        logz_fp32: bool = False,
     ) -> tuple[torch.Tensor, torch.Tensor, Optional[torch.Tensor], torch.Tensor]:
         """Return reusable GPU staging buffers for `slot_idx` (waiting if its previous D2H is still active)."""
         prev_ev = self._gpu_done_events.get(slot_idx)
         if prev_ev is not None:
             prev_ev.synchronize()
 
+        lz_dtype = torch.float32 if bool(logz_fp32) else torch.float16
         existing = self._gpu_slots[slot_idx]
         if existing is not None:
             g_ids, g_lp, g_lz, g_mask = existing
@@ -1246,7 +1575,15 @@ class _PinnedDoubleBuffer:
                 and g_ids.shape[0] >= batch_size
                 and g_ids.shape[1] == lsteps
                 and g_ids.shape[2] == top_k
-                and ((not store_logz) or (g_lz is not None and g_lz.shape[0] >= batch_size and g_lz.shape[1] == lsteps))
+                and (
+                    (not store_logz)
+                    or (
+                        g_lz is not None
+                        and g_lz.dtype == lz_dtype
+                        and g_lz.shape[0] >= batch_size
+                        and g_lz.shape[1] == lsteps
+                    )
+                )
             ):
                 g_mask[:batch_size].zero_()
                 return (
@@ -1258,7 +1595,7 @@ class _PinnedDoubleBuffer:
 
         g_ids = torch.empty((batch_size, lsteps, top_k), dtype=torch.int32, device=device)
         g_lp = torch.empty((batch_size, lsteps, top_k), dtype=torch.float16, device=device)
-        g_lz = torch.empty((batch_size, lsteps), dtype=torch.float16, device=device) if store_logz else None
+        g_lz = torch.empty((batch_size, lsteps), dtype=lz_dtype, device=device) if store_logz else None
         g_mask = torch.zeros((batch_size,), dtype=torch.bool, device=device)
         self._gpu_slots[slot_idx] = (g_ids, g_lp, g_lz, g_mask)
         return g_ids, g_lp, g_lz, g_mask
@@ -1272,7 +1609,10 @@ class _PinnedDoubleBuffer:
         top_k: int,
         store_logz: bool,
         pin: bool,
+        logz_fp32: bool = False,
     ) -> tuple[_PinnedSlot, int]:
+        lz_dtype = torch.float32 if bool(logz_fp32) else torch.float16
+
         def _compatible(slot: Optional[_PinnedSlot]) -> bool:
             return (
                 slot is not None
@@ -1284,6 +1624,7 @@ class _PinnedDoubleBuffer:
                     (not store_logz)
                     or (
                         slot.logz is not None
+                        and slot.logz.dtype == lz_dtype
                         and slot.logz.shape[0] >= batch_size
                         and slot.logz.shape[1] == lsteps
                     )
@@ -1307,7 +1648,7 @@ class _PinnedDoubleBuffer:
         h_ids = torch.empty((batch_size, lsteps, top_k), dtype=torch.int32, **pin_kw)
         h_lp = torch.empty((batch_size, lsteps, top_k), dtype=torch.float16, **pin_kw)
         h_mask = torch.empty((batch_size,), dtype=torch.bool, **pin_kw)
-        h_lz = torch.empty((batch_size, lsteps), dtype=torch.float16, **pin_kw) if store_logz else None
+        h_lz = torch.empty((batch_size, lsteps), dtype=lz_dtype, **pin_kw) if store_logz else None
         slot = _PinnedSlot(
             ids=h_ids,
             lp=h_lp,
@@ -1335,6 +1676,7 @@ class _PinnedDoubleBuffer:
     ) -> _PendingD2HBatch:
         B, lsteps, top_k = out_ids_gpu.shape
         store_logz = out_logz_gpu is not None
+        logz_fp32 = bool(out_logz_gpu is not None and out_logz_gpu.dtype == torch.float32)
         is_cuda = out_ids_gpu.is_cuda
         slot, host_idx = self._acquire_host_slot(
             slot_idx,
@@ -1343,6 +1685,7 @@ class _PinnedDoubleBuffer:
             top_k=top_k,
             store_logz=store_logz,
             pin=is_cuda,
+            logz_fp32=logz_fp32,
         )
         gpu_sources: tuple[torch.Tensor, ...] = (
             (out_ids_gpu, out_lp_gpu, captured_mask_gpu)
@@ -1415,6 +1758,7 @@ class _ActiveBatchCapture:
     force_include_gold: bool = False
     store_logz: bool = False
     logz_temperature: float = 1.0
+    logz_fp32: bool = False
     compile_lse_kernel: bool = False
     double_buffer_slabs: bool = True
     # GPU-resident buffers populated lazily on first forward call (0 D2H syncs during forward).
@@ -1522,6 +1866,7 @@ class _VLLMHookCollector:
         force_include_gold: bool = False,
         store_logz: bool = False,
         logz_temperature: float = 1.0,
+        logz_fp32: bool = False,
         compile_lse_kernel: bool = False,
         double_buffer_slabs: bool = True,
     ) -> _ActiveBatchCapture:
@@ -1539,6 +1884,7 @@ class _VLLMHookCollector:
             force_include_gold=bool(force_include_gold),
             store_logz=bool(store_logz),
             logz_temperature=float(logz_temperature),
+            logz_fp32=bool(logz_fp32),
             compile_lse_kernel=bool(compile_lse_kernel),
             double_buffer_slabs=bool(double_buffer_slabs),
             captured_ids=[None] * B,
@@ -1607,6 +1953,7 @@ class _VLLMHookCollector:
             top_k=cap.top_k,
             store_logz=cap.store_logz,
             device=device,
+            logz_fp32=cap.logz_fp32,
         )
         cap.out_ids_gpu = g_ids
         cap.out_lp_gpu = g_lp
@@ -1716,6 +2063,7 @@ class _VLLMHookCollector:
             force_include_gold=cap.force_include_gold,
             return_logz=cap.store_logz,
             logz_temperature=cap.logz_temperature,
+            logz_fp32=cap.logz_fp32,
             compile_lse_kernel=cap.compile_lse_kernel,
             double_buffer_slabs=cap.double_buffer_slabs,
         )
@@ -1833,6 +2181,7 @@ class VLLMInProcessHookExtractor:
         force_include_gold: bool = False,
         return_logz: bool = False,
         logz_temperature: float = 1.0,
+        logz_fp32: bool = False,
     ) -> Callable[[], tuple[np.ndarray, np.ndarray] | tuple[np.ndarray, np.ndarray, np.ndarray]]:
         """Run prefill on GPU and launch non-blocking D2H into a pinned double-buffer slot.
 
@@ -1850,6 +2199,7 @@ class VLLMInProcessHookExtractor:
             force_include_gold=force_include_gold,
             store_logz=return_logz,
             logz_temperature=logz_temperature,
+            logz_fp32=logz_fp32,
             compile_lse_kernel=self.compile_lse_kernel,
             double_buffer_slabs=self.double_buffer_slabs,
         )
@@ -1891,6 +2241,7 @@ class VLLMInProcessHookExtractor:
         force_include_gold: bool = False,
         return_logz: bool = False,
         logz_temperature: float = 1.0,
+        logz_fp32: bool = False,
     ) -> tuple[np.ndarray, np.ndarray] | tuple[np.ndarray, np.ndarray, np.ndarray]:
         wait_fn = self.extract_batch_async(
             input_ids,
@@ -1900,6 +2251,7 @@ class VLLMInProcessHookExtractor:
             force_include_gold=force_include_gold,
             return_logz=return_logz,
             logz_temperature=logz_temperature,
+            logz_fp32=logz_fp32,
         )
         res = wait_fn()
         # Copy out of the reusable pinned slot so synchronous callers own their buffers.
@@ -2107,6 +2459,7 @@ class HFChunkedExtractor:
         force_include_gold: bool = False,
         return_logz: bool = False,
         logz_temperature: float = 1.0,
+        logz_fp32: bool = False,
     ) -> tuple[torch.Tensor, torch.Tensor, Optional[torch.Tensor]]:
         if self.device.type == "cuda":
             in_h = torch.from_numpy(np.ascontiguousarray(input_ids, dtype=np.int64)).pin_memory()
@@ -2144,6 +2497,7 @@ class HFChunkedExtractor:
                     force_include_gold=force_include_gold,
                     return_logz=return_logz,
                     logz_temperature=logz_temperature,
+                    logz_fp32=logz_fp32,
                     double_buffer_slabs=self.double_buffer_slabs,
                 )
             else:
@@ -2163,6 +2517,7 @@ class HFChunkedExtractor:
                     force_include_gold=force_include_gold,
                     return_logz=return_logz,
                     logz_temperature=logz_temperature,
+                    logz_fp32=logz_fp32,
                     double_buffer_slabs=self.double_buffer_slabs,
                 )
         if return_logz:
@@ -2181,6 +2536,7 @@ class HFChunkedExtractor:
         force_include_gold: bool = False,
         return_logz: bool = False,
         logz_temperature: float = 1.0,
+        logz_fp32: bool = False,
     ) -> Callable[[], tuple[np.ndarray, np.ndarray] | tuple[np.ndarray, np.ndarray, np.ndarray]]:
         """[K5] Run HF forward + chunked top-K+LSE and enqueue non-blocking D2H on a copy stream."""
         ids_t, lp_t, lz_t = self._run_forward_gpu(
@@ -2191,6 +2547,7 @@ class HFChunkedExtractor:
             force_include_gold=force_include_gold,
             return_logz=return_logz,
             logz_temperature=logz_temperature,
+            logz_fp32=logz_fp32,
         )
         B = ids_t.shape[0]
         mask_t = torch.ones((B,), dtype=torch.bool, device=ids_t.device)
@@ -2222,6 +2579,7 @@ class HFChunkedExtractor:
         force_include_gold: bool = False,
         return_logz: bool = False,
         logz_temperature: float = 1.0,
+        logz_fp32: bool = False,
     ) -> tuple[np.ndarray, np.ndarray] | tuple[np.ndarray, np.ndarray, np.ndarray]:
         wait_fn = self.extract_batch_async(
             input_ids,
@@ -2231,6 +2589,7 @@ class HFChunkedExtractor:
             force_include_gold=force_include_gold,
             return_logz=return_logz,
             logz_temperature=logz_temperature,
+            logz_fp32=logz_fp32,
         )
         res = wait_fn()
         if return_logz:
@@ -2584,6 +2943,7 @@ class _LogitManifestTracker:
             "top_k": int(hdr.top_k),
             "gold_included": bool(hdr.gold_included),
             "has_logz": bool(hdr.has_logz),
+            "logz_fp32": bool(getattr(hdr, "logz_fp32", False)),
             "logz_temperature": self.logz_temperature,
             "val_reserve_tokens": eff_val_reserve,
             "num_seqs": int(hdr.num_seqs),
@@ -3278,6 +3638,8 @@ def extract_shards(
     force_include_gold: bool = False,
     store_logz: bool = False,
     logz_temperature: float = 1.0,
+    logz_fp32: Optional[bool] = None,
+    max_seqs_per_shard: int = 0,
     quantization: str = "",
     upload_cmd: str = "",
     delete_after_upload: bool = False,
@@ -3314,6 +3676,7 @@ def extract_shards(
         eb_params = set()
     supports_gold = "force_include_gold" in eb_params and "target_ids" in eb_params
     supports_logz = "return_logz" in eb_params
+    supports_logz_fp32 = "logz_fp32" in eb_params
     supports_async_d2h = callable(getattr(extractor, "extract_batch_async", None))
     unsupported_flags: list[str] = []
     if force_include_gold and not supports_gold:
@@ -3333,6 +3696,21 @@ def extract_shards(
     eff_logz = bool(
         store_logz and supports_logz and abs(float(logz_temperature) - 1.0) > 1e-6
     )
+    # P1-07: default K>=32 T!=1 extraction to FP32 logZ (FLAG_LOGZ_FP32) to prevent
+    # 19-39% tail-mass ULP distortion (+1% disk); explicit logz_fp32 overrides default.
+    eff_logz_fp32 = bool(
+        eff_logz and (bool(logz_fp32) if logz_fp32 is not None else (int(top_k) >= 32))
+    )
+    eff_max_seqs_per_shard, eff_max_pending, ram_warn = _resolve_extraction_ram_limits(
+        top_k=top_k,
+        stride=stride,
+        seq_len=seq_len,
+        max_seqs_per_shard=max_seqs_per_shard,
+        max_pending=max_pending,
+    )
+    if ram_warn is not None:
+        warnings.warn(ram_warn, UserWarning, stacklevel=2)
+        print(f"[extract] WARNING: {ram_warn}", flush=True)
     if store_logz and supports_logz and not eff_logz:
         print(
             f"[extract] --store-logz with logz-temperature={logz_temperature}: logZ is "
@@ -3397,6 +3775,12 @@ def extract_shards(
     t_start = time.perf_counter()
 
     def _matches_expected(hdr: Any) -> bool:
+        hdr_logz_temp = getattr(hdr, "logz_temperature", None)
+        temp_ok = (
+            (not eff_logz)
+            or hdr_logz_temp is None
+            or abs(float(hdr_logz_temp) - float(logz_temperature)) <= 1e-4
+        )
         return (
             hdr.teacher == teacher
             and hdr.seq_len == seq_len
@@ -3405,6 +3789,8 @@ def extract_shards(
             and hdr.vocab_size == vocab_size
             and hdr.gold_included == eff_gold
             and hdr.has_logz == eff_logz
+            and bool(getattr(hdr, "logz_fp32", False)) == eff_logz_fp32
+            and temp_ok
             and bool(hdr.explicit_targets) == eff_explicit_targets
         )
 
@@ -3450,7 +3836,7 @@ def extract_shards(
         AsyncLogitShardWriter(
             zstd_level=zstd_level,
             zstd_threads=zstd_threads,
-            max_pending=max(1, int(max_pending)),
+            max_pending=eff_max_pending,
             on_shard_complete=_on_done,
         ) as writer,
         input_iter_ctx as prefetcher,
@@ -3517,50 +3903,95 @@ def extract_shards(
                         seqs = seqs[:rem_seqs]
                         is_truncated = True
 
-            n_seqs = int(x_all.shape[0]) if is_sft else int(seqs.shape[0])
+            n_seqs_total = int(x_all.shape[0]) if is_sft else int(seqs.shape[0])
             lsteps = logit_positions_per_seq(seq_len, stride)
-            shard_ids = np.empty((n_seqs, lsteps, top_k), dtype=np.int32)
-            shard_lp = np.empty((n_seqs, lsteps, top_k), dtype=np.float16)
-            shard_logz = np.empty((n_seqs, lsteps), dtype=np.float16) if eff_logz else None
+            logz_np_dtype = np.float32 if eff_logz_fp32 else np.float16
+            if (not is_sft) and eff_max_seqs_per_shard > 0 and n_seqs_total > eff_max_seqs_per_shard:
+                part_ranges = [
+                    (p0, min(p0 + eff_max_seqs_per_shard, n_seqs_total))
+                    for p0 in range(0, n_seqs_total, eff_max_seqs_per_shard)
+                ]
+            else:
+                part_ranges = [(0, n_seqs_total)]
 
-            t_shard = time.perf_counter()
-            t_last_prog = t_shard
-            n_batches = (n_seqs + batch_size - 1) // batch_size
-            prog_interval = max(1, min(32, max(1, n_batches // 8)))
-
-            def _maybe_log_progress(batch_idx: int, done_seqs: int) -> None:
-                nonlocal t_last_prog
-                now = time.perf_counter()
-                if (batch_idx + 1) < n_batches and ((batch_idx + 1) % prog_interval == 0 or (now - t_last_prog) >= 30.0):
-                    dt_so_far = max(1e-6, now - t_shard)
-                    tok_so_far = done_seqs * seq_len
-                    print(
-                        f"[extract-prog] shard {shard_idx + 1}/{max(1, len(input_shards))} ({in_path.name}) | "
-                        f"batch {batch_idx + 1}/{n_batches} ({100.0 * done_seqs / max(1, n_seqs):.1f}%) | "
-                        f"{tok_so_far / dt_so_far:,.0f} tok/s",
-                        flush=True,
-                    )
-                    t_last_prog = now
-
-            if supports_async_d2h:
-                # Double-buffered async D2H overlap: drain batch i-1 after launching batch i.
-                pending_job: Optional[tuple[int, int, Callable[[], Any]]] = None
-                for b_idx, s0 in enumerate(range(0, n_seqs, batch_size)):
-                    s1 = min(s0 + batch_size, n_seqs)
-                    if is_sft:
-                        batch_in = x_all[s0:s1]
-                        batch_tgt = y_all[s0:s1]
+            for part_idx, (part_s0, part_s1) in enumerate(part_ranges):
+                if len(part_ranges) > 1:
+                    base_name = out_path.name
+                    if base_name.endswith(".logits.zst"):
+                        part_out_path = out_path.with_name(
+                            f"{base_name[:-11]}_p{part_idx:03d}.logits.zst"
+                        )
                     else:
-                        batch_in = seqs[s0:s1, :-1]
-                        batch_tgt = seqs[s0:s1, 1:]
-                    eb_kwargs: dict[str, Any] = {"top_k": top_k, "stride": stride}
-                    if eff_gold:
-                        eb_kwargs["target_ids"] = batch_tgt
-                        eb_kwargs["force_include_gold"] = True
-                    if eff_logz:
-                        eb_kwargs["return_logz"] = True
-                        eb_kwargs["logz_temperature"] = logz_temperature
-                    wait_fn = extractor.extract_batch_async(batch_in, **eb_kwargs)
+                        part_out_path = out_path.with_name(
+                            f"{out_path.stem}_p{part_idx:03d}{out_path.suffix}"
+                        )
+                else:
+                    part_out_path = out_path
+                part_x_all = x_all[part_s0:part_s1] if is_sft else None
+                part_y_all = y_all[part_s0:part_s1] if is_sft else None
+                part_seqs = None if is_sft else seqs[part_s0:part_s1]
+                part_sup_rows = sup_rows[part_s0:part_s1] if (is_sft and sup_rows is not None) else None
+                n_seqs = part_s1 - part_s0
+
+                shard_ids = np.empty((n_seqs, lsteps, top_k), dtype=np.int32)
+                shard_lp = np.empty((n_seqs, lsteps, top_k), dtype=np.float16)
+                shard_logz = np.empty((n_seqs, lsteps), dtype=logz_np_dtype) if eff_logz else None
+
+                t_shard = time.perf_counter()
+                t_last_prog = t_shard
+                n_batches = (n_seqs + batch_size - 1) // batch_size
+                prog_interval = max(1, min(32, max(1, n_batches // 8)))
+
+                def _maybe_log_progress(batch_idx: int, done_seqs: int) -> None:
+                    nonlocal t_last_prog
+                    now = time.perf_counter()
+                    if (batch_idx + 1) < n_batches and ((batch_idx + 1) % prog_interval == 0 or (now - t_last_prog) >= 30.0):
+                        dt_so_far = max(1e-6, now - t_shard)
+                        tok_so_far = done_seqs * seq_len
+                        print(
+                            f"[extract-prog] shard {shard_idx + 1}/{max(1, len(input_shards))} ({in_path.name}) | "
+                            f"batch {batch_idx + 1}/{n_batches} ({100.0 * done_seqs / max(1, n_seqs):.1f}%) | "
+                            f"{tok_so_far / dt_so_far:,.0f} tok/s",
+                            flush=True,
+                        )
+                        t_last_prog = now
+
+                if supports_async_d2h:
+                    # Double-buffered async D2H overlap: drain batch i-1 after launching batch i.
+                    pending_job: Optional[tuple[int, int, Callable[[], Any]]] = None
+                    for b_idx, s0 in enumerate(range(0, n_seqs, batch_size)):
+                        s1 = min(s0 + batch_size, n_seqs)
+                        if is_sft:
+                            assert part_x_all is not None and part_y_all is not None
+                            batch_in = part_x_all[s0:s1]
+                            batch_tgt = part_y_all[s0:s1]
+                        else:
+                            assert part_seqs is not None
+                            batch_in = part_seqs[s0:s1, :-1]
+                            batch_tgt = part_seqs[s0:s1, 1:]
+                        eb_kwargs: dict[str, Any] = {"top_k": top_k, "stride": stride}
+                        if eff_gold:
+                            eb_kwargs["target_ids"] = batch_tgt
+                            eb_kwargs["force_include_gold"] = True
+                        if eff_logz:
+                            eb_kwargs["return_logz"] = True
+                            eb_kwargs["logz_temperature"] = logz_temperature
+                            if supports_logz_fp32:
+                                eb_kwargs["logz_fp32"] = eff_logz_fp32
+                        wait_fn = extractor.extract_batch_async(batch_in, **eb_kwargs)
+                        if pending_job is not None:
+                            p0, p1, prev_wait = pending_job
+                            prev_res = prev_wait()
+                            if eff_logz:
+                                b_ids, b_lp, b_lz = prev_res
+                                assert shard_logz is not None
+                                shard_logz[p0:p1] = b_lz
+                            else:
+                                b_ids, b_lp = prev_res
+                            shard_ids[p0:p1] = b_ids
+                            shard_lp[p0:p1] = b_lp
+                        pending_job = (s0, s1, wait_fn)
+                        _maybe_log_progress(b_idx, s1)
                     if pending_job is not None:
                         p0, p1, prev_wait = pending_job
                         prev_res = prev_wait()
@@ -3572,93 +4003,89 @@ def extract_shards(
                             b_ids, b_lp = prev_res
                         shard_ids[p0:p1] = b_ids
                         shard_lp[p0:p1] = b_lp
-                    pending_job = (s0, s1, wait_fn)
-                    _maybe_log_progress(b_idx, s1)
-                if pending_job is not None:
-                    p0, p1, prev_wait = pending_job
-                    prev_res = prev_wait()
-                    if eff_logz:
-                        b_ids, b_lp, b_lz = prev_res
-                        assert shard_logz is not None
-                        shard_logz[p0:p1] = b_lz
-                    else:
-                        b_ids, b_lp = prev_res
-                    shard_ids[p0:p1] = b_ids
-                    shard_lp[p0:p1] = b_lp
-            else:
-                for b_idx, s0 in enumerate(range(0, n_seqs, batch_size)):
-                    s1 = min(s0 + batch_size, n_seqs)
-                    if is_sft:
-                        batch_in = x_all[s0:s1]
-                        batch_tgt = y_all[s0:s1]
-                    else:
-                        batch_in = seqs[s0:s1, :-1]
-                        batch_tgt = seqs[s0:s1, 1:]
-                    eb_kwargs = {"top_k": top_k, "stride": stride}
-                    if eff_gold:
-                        eb_kwargs["target_ids"] = batch_tgt
-                        eb_kwargs["force_include_gold"] = True
-                    if eff_logz:
-                        eb_kwargs["return_logz"] = True
-                        eb_kwargs["logz_temperature"] = logz_temperature
-                    res = extractor.extract_batch(batch_in, **eb_kwargs)
-                    if eff_logz:
-                        b_ids, b_lp, b_lz = res
-                        assert shard_logz is not None
-                        shard_logz[s0:s1] = b_lz
-                    else:
-                        b_ids, b_lp = res
-                    shard_ids[s0:s1] = b_ids
-                    shard_lp[s0:s1] = b_lp
-                    _maybe_log_progress(b_idx, s1)
+                else:
+                    for b_idx, s0 in enumerate(range(0, n_seqs, batch_size)):
+                        s1 = min(s0 + batch_size, n_seqs)
+                        if is_sft:
+                            assert part_x_all is not None and part_y_all is not None
+                            batch_in = part_x_all[s0:s1]
+                            batch_tgt = part_y_all[s0:s1]
+                        else:
+                            assert part_seqs is not None
+                            batch_in = part_seqs[s0:s1, :-1]
+                            batch_tgt = part_seqs[s0:s1, 1:]
+                        eb_kwargs = {"top_k": top_k, "stride": stride}
+                        if eff_gold:
+                            eb_kwargs["target_ids"] = batch_tgt
+                            eb_kwargs["force_include_gold"] = True
+                        if eff_logz:
+                            eb_kwargs["return_logz"] = True
+                            eb_kwargs["logz_temperature"] = logz_temperature
+                            if supports_logz_fp32:
+                                eb_kwargs["logz_fp32"] = eff_logz_fp32
+                        res = extractor.extract_batch(batch_in, **eb_kwargs)
+                        if eff_logz:
+                            b_ids, b_lp, b_lz = res
+                            assert shard_logz is not None
+                            shard_logz[s0:s1] = b_lz
+                        else:
+                            b_ids, b_lp = res
+                        shard_ids[s0:s1] = b_ids
+                        shard_lp[s0:s1] = b_lp
+                        _maybe_log_progress(b_idx, s1)
 
-            dt_shard = max(1e-6, time.perf_counter() - t_shard)
-            shard_toks = n_seqs * seq_len
-            total_tokens += shard_toks
-            shard_sup_toks = (
-                int(sup_rows[:n_seqs].sum()) if (is_sft and sup_rows is not None) else 0
-            )
-            total_supervised_tokens += shard_sup_toks
-            written_shards += 1
-            with shard_trunc_lock:
-                shard_trunc_meta[out_path] = (
-                    is_truncated,
-                    full_num_seqs,
-                    skip_val_reserve_tokens if shard_idx == 0 else 0,
+                dt_shard = max(1e-6, time.perf_counter() - t_shard)
+                shard_toks = n_seqs * seq_len
+                total_tokens += shard_toks
+                shard_sup_toks = (
+                    int(part_sup_rows[:n_seqs].sum()) if (is_sft and part_sup_rows is not None) else 0
                 )
-            print(
-                f"[extract] shard {shard_idx + 1}/{max(1, len(input_shards))} ({in_path.name}) | "
-                f"{shard_toks:,} tok in {dt_shard:.2f}s ({shard_toks / dt_shard:,.0f} tok/s)",
-                flush=True,
-            )
+                total_supervised_tokens += shard_sup_toks
+                written_shards += 1
+                with shard_trunc_lock:
+                    shard_trunc_meta[part_out_path] = (
+                        is_truncated,
+                        n_seqs if len(part_ranges) > 1 else full_num_seqs,
+                        skip_val_reserve_tokens if (shard_idx == 0 and part_idx == 0) else 0,
+                    )
+                print(
+                    f"[extract] shard {shard_idx + 1}/{max(1, len(input_shards))} ({part_out_path.name}) | "
+                    f"{shard_toks:,} tok in {dt_shard:.2f}s ({shard_toks / dt_shard:,.0f} tok/s)",
+                    flush=True,
+                )
 
-            if is_sft:
-                writer.submit(
-                    out_path,
-                    teacher=teacher,
-                    vocab_size=vocab_size,
-                    stride=stride,
-                    input_ids=x_all,
-                    target_ids=y_all,
-                    topk_ids=shard_ids,
-                    topk_logprobs=shard_lp,
-                    topk_logz=shard_logz,
-                    gold_included=eff_gold,
-                    force_explicit_targets=True,
-                )
-            else:
-                writer.submit(
-                    out_path,
-                    teacher=teacher,
-                    vocab_size=vocab_size,
-                    stride=stride,
-                    tokens=seqs,
-                    topk_ids=shard_ids,
-                    topk_logprobs=shard_lp,
-                    topk_logz=shard_logz,
-                    gold_included=eff_gold,
-                    force_explicit_targets=eff_explicit_targets,
-                )
+                submit_logz_temp = float(logz_temperature) if eff_logz else None
+                if is_sft:
+                    writer.submit(
+                        part_out_path,
+                        teacher=teacher,
+                        vocab_size=vocab_size,
+                        stride=stride,
+                        input_ids=part_x_all,
+                        target_ids=part_y_all,
+                        topk_ids=shard_ids,
+                        topk_logprobs=shard_lp,
+                        topk_logz=shard_logz,
+                        gold_included=eff_gold,
+                        force_explicit_targets=True,
+                        logz_fp32=eff_logz_fp32,
+                        logz_temperature=submit_logz_temp,
+                    )
+                else:
+                    writer.submit(
+                        part_out_path,
+                        teacher=teacher,
+                        vocab_size=vocab_size,
+                        stride=stride,
+                        tokens=part_seqs,
+                        topk_ids=shard_ids,
+                        topk_logprobs=shard_lp,
+                        topk_logz=shard_logz,
+                        gold_included=eff_gold,
+                        force_explicit_targets=eff_explicit_targets,
+                        logz_fp32=eff_logz_fp32,
+                        logz_temperature=submit_logz_temp,
+                    )
 
         writer.flush()
         for _, _, r_sz, c_sz in writer.written_shards:
@@ -3804,6 +4231,20 @@ def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
         help="Temperature T for the stored logZ_T = logsumexp(z / T) (relative to the stored "
         "T=1 log-probs). Must match the intended KD training temperature for exact T!=1.0 KD; "
         "train_kd.py clamps --temperature to this value on mismatch.",
+    )
+    p.add_argument(
+        "--logz-fp32",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="Store per-position logZ_T in float32 (FLAG_LOGZ_FP32) to prevent fp16 tail-mass "
+        "ULP distortion at T!=1.0 (+1%% disk at K=32). Default: auto (True for K>=32, False otherwise).",
+    )
+    p.add_argument(
+        "--max-seqs-per-shard",
+        type=int,
+        default=0,
+        help="Cap output shard size to at most N sequences to bound host RAM (recommended <= 12288 "
+        "for K>=32 stride=1 -> ~14.9 GB peak; 0 = no split, auto-clamps max_pending=1 for K>=32 stride=1).",
     )
     p.add_argument("--max-tokens", type=int, default=0, help="Stop after extracting at least this many tokens (0 = all)")
     p.add_argument("--resume", action=argparse.BooleanOptionalAction, default=True)
@@ -3956,6 +4397,8 @@ def main(argv: Optional[list[str]] = None) -> None:
             force_include_gold=args.force_include_gold,
             store_logz=args.store_logz,
             logz_temperature=args.logz_temperature,
+            logz_fp32=args.logz_fp32,
+            max_seqs_per_shard=int(getattr(args, "max_seqs_per_shard", 0) or 0),
             quantization=args.quantization,
             upload_cmd=args.upload_cmd,
             delete_after_upload=args.delete_after_upload,
