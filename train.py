@@ -1109,30 +1109,23 @@ def save_checkpoint(
     backup_dir: str = "",
     backup_url: str = "",
     extra_meta: Optional[dict[str, Any]] = None,
+    weights_only: bool = False,
 ) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    raw_model = unwrap_model(model)
-    payload: dict[str, Any] = {
-        "config": cfg.to_dict(),
-        "model_state_dict": raw_model.state_dict(),
-        "optimizer_state_dict": optimizer.state_dict(),
-        "step": step,
-        "tokens_seen": tokens_seen,
-        "val_ppl": val_ppl,
-        "best_val_ppl": best_val_ppl,
-        "param_counts": param_counts,
-        "rng_state": {
-            "python": random.getstate(),
-            "torch": torch.get_rng_state(),
-            "cuda": torch.cuda.get_rng_state_all() if torch.cuda.is_available() else None,
-        },
-    }
-    if data_state is not None:
-        payload["data_state"] = data_state
-    if scaler is not None and scaler.is_enabled():
-        payload["scaler_state_dict"] = scaler.state_dict()
-    if extra_meta:
-        payload.update(extra_meta)
+    payload = _build_checkpoint_payload(
+        model,
+        optimizer,
+        cfg,
+        step,
+        tokens_seen,
+        val_ppl,
+        param_counts,
+        best_val_ppl=best_val_ppl,
+        data_state=data_state,
+        scaler=scaler,
+        extra_meta=extra_meta,
+        weights_only=weights_only,
+    )
 
     # Atomic write + fsync so Colab disconnects mid-save never corrupt checkpoints.
     tmp_path = _unique_tmp_path(path)
@@ -1168,10 +1161,28 @@ def _build_checkpoint_payload(
     data_state: Optional[dict[str, Any]] = None,
     scaler: Optional[torch.amp.GradScaler] = None,
     extra_meta: Optional[dict[str, Any]] = None,
+    weights_only: bool = False,
 ) -> dict[str, Any]:
     """Build the checkpoint payload dict (shared by sync and async save paths)."""
     raw_model = unwrap_model(model)
-    payload: dict[str, Any] = {
+    if weights_only:
+        payload: dict[str, Any] = {
+            "config": cfg.to_dict(),
+            "model_state_dict": raw_model.state_dict(),
+            "step": step,
+            "tokens_seen": tokens_seen,
+            "val_ppl": val_ppl,
+            "best_val_ppl": best_val_ppl,
+            "param_counts": param_counts,
+            "weights_only_checkpoint": True,
+        }
+        if extra_meta:
+            for meta_k, meta_v in extra_meta.items():
+                if meta_k != "var_r_rng_state":
+                    payload[meta_k] = meta_v
+        return payload
+
+    payload = {
         "config": cfg.to_dict(),
         "model_state_dict": raw_model.state_dict(),
         "optimizer_state_dict": optimizer.state_dict(),
@@ -1440,6 +1451,8 @@ def evaluate_val(
 def _estimate_looped_flops_per_token(
     cfg, seq_len: int, deep_supervision: str, ckpt_mode: str = "none",
     num_loops: Optional[int] = None,
+    ckpt_trigger_r: int = 4,
+    ckpt_from_loop: int = 3,
 ) -> float:
     """Estimate fwd+bwd (+ activation recompute) FLOPs/token for accurate MFU reporting.
 
@@ -1496,14 +1509,23 @@ def _estimate_looped_flops_per_token(
         engram_gate_params = 0.0
         if bool(getattr(cfg, "use_engram", False)):
             if int(getattr(cfg, "engram_version", 2)) == 4:
-                # 3 PLE sites: post_prelude (1x), core (R x if enabled), pre_coda (n_supervised_exits x).
-                n_ple_out = 1.0 + (1.0 if cfg.engram_in_core else 0.0) + 1.0
-                n_ple_gates = (
+                has_pre_coda = bool(getattr(cfg, "engram_pre_coda_site", True))
+                n_ple_invocations = (
                     1.0
                     + (R if cfg.engram_in_core else 0.0)
-                    + n_supervised_exits
+                    + (n_supervised_exits if has_pre_coda else 0.0)
                 )
-                engram_gate_params = n_ple_out * (cfg.engram_dim * d) + n_ple_gates * (d * d)
+                if bool(getattr(cfg, "engram_pre_proj_ple", False)):
+                    # v5 pre-projection PLE: gate_proj (d -> e) + out_proj (e -> d) per invocation.
+                    engram_gate_params = n_ple_invocations * (2.0 * cfg.engram_dim * d)
+                else:
+                    # v4 PLE: hoisted out_proj (e -> d) per active site + gate_proj (d -> d) per invocation.
+                    n_ple_out = (
+                        1.0
+                        + (1.0 if cfg.engram_in_core else 0.0)
+                        + (1.0 if has_pre_coda else 0.0)
+                    )
+                    engram_gate_params = n_ple_out * (cfg.engram_dim * d) + n_ple_invocations * (d * d)
             else:
                 engram_gate_params = (1.0 + R) * (2 * cfg.engram_dim * d)
         gate_params_eff = prelude_gate_params + engram_gate_params
@@ -1518,6 +1540,7 @@ def _estimate_looped_flops_per_token(
 
     # Add forward recomputation FLOPs for checkpointed layers. "loop" recomputes the
     # whole core-loop body once in backward (model.py checkpoints _run_core_loop);
+    # "tail_loop" recomputes only core loops r >= ckpt_from_loop when R > ckpt_trigger_r;
     # "powlu" recomputes only the elementwise PowLU activation. Unknown modes raise
     # instead of silently scoring as "none" (the old else-branch hid "loop" entirely).
     if ckpt_mode == "full":
@@ -1533,6 +1556,16 @@ def _estimate_looped_flops_per_token(
             else float(cfg.n_layers)
         )
         recompute = 2.0 * n_core_passes * layer_linear_params + 2.0 * n_core_passes * d * seq_len
+    elif ckpt_mode == "tail_loop":
+        if cfg.is_looped and int(R) > int(ckpt_trigger_r):
+            n_ckpt_loops = max(0, int(R) - max(0, int(ckpt_from_loop)))
+            n_core_passes = float(cfg.n_core_layers * n_ckpt_loops)
+            recompute = (
+                2.0 * n_core_passes * layer_linear_params
+                + 2.0 * n_core_passes * d * seq_len
+            )
+        else:
+            recompute = 0.0
     elif ckpt_mode == "powlu":
         # PowLU checkpointing replays BOTH the elementwise PowLU over the
         # (2*d_ff) gate/up activation (~20 * d_ff FLOPs/token/layer) AND the
@@ -1690,6 +1723,18 @@ def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
     p.add_argument("--warmup-frac", type=float, default=0.05)
     p.add_argument("--decay-frac", type=float, default=0.15)
     p.add_argument(
+        "--warmup-steps",
+        type=int,
+        default=None,
+        help="Optional exact integer warmup step count overriding --warmup-frac (>=0; None/-1 uses --warmup-frac)",
+    )
+    p.add_argument(
+        "--decay-steps",
+        type=int,
+        default=None,
+        help="Optional exact integer WSD decay step count overriding --decay-frac (>=0; None/-1 uses --decay-frac)",
+    )
+    p.add_argument(
         "--stop-before-decay",
         action="store_true",
         help="For WSD schedule, save ckpt_stable_end.pt at the end of the stable plateau and stop before decay",
@@ -1738,8 +1783,20 @@ def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
         "--grad-checkpoint-mode",
         type=str,
         default="none",
-        choices=["none", "mlp", "every2", "loop", "full", "powlu"],
-        help="Selective activation checkpointing mode (none|mlp|every2|loop|full|powlu)",
+        choices=["none", "mlp", "every2", "loop", "tail_loop", "full", "powlu"],
+        help="Selective activation checkpointing mode (none|mlp|every2|loop|tail_loop|full|powlu)",
+    )
+    p.add_argument(
+        "--ckpt-trigger-r",
+        type=int,
+        default=4,
+        help="Loop count threshold R > trigger_r enabling tail_loop checkpointing (default: 4)",
+    )
+    p.add_argument(
+        "--ckpt-from-loop",
+        type=int,
+        default=3,
+        help="First 0-based core loop index checkpointed under tail_loop when R > --ckpt-trigger-r (default: 3)",
     )
     p.add_argument("--ce-chunk-size", type=int, default=1024, help="Chunk size for linear CE loss")
     p.add_argument(
@@ -1771,7 +1828,15 @@ def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
         action="store_true",
         help="[B3/Wave-2] Opt-in ConformalG2 pointwise blend/rot fusion (default off; A/B first)",
     )
-    p.add_argument("--fp8", action="store_true", help="Enable Blackwell FP8 linear training via torchao.float8")
+    p.add_argument("--fp8", dest="fp8", action="store_true", help="Enable Blackwell FP8 linear training via torchao.float8")
+    p.add_argument(
+        "--no-fp8",
+        dest="fp8",
+        action="store_false",
+        default=argparse.SUPPRESS,
+        help="Explicitly disable FP8 linear training (BF16/FP16/FP32 default)",
+    )
+    p.set_defaults(fp8=False)
     p.add_argument(
         "--fp8-recipe",
         type=str,
@@ -1898,6 +1963,26 @@ def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
         "--keep-decay-ckpts",
         action="store_true",
         help="Preserve all ckpt_step_*.pt files saved during WSD decay phase for model souping",
+    )
+    p.add_argument(
+        "--no-save-best",
+        action="store_true",
+        help="Skip saving ckpt_best.pt when validation perplexity improves",
+    )
+    p.add_argument(
+        "--no-save-stable-end",
+        action="store_true",
+        help="Skip routine ckpt_stable_end.pt before WSD decay (overridden by --stop-before-decay / --save-before-decay)",
+    )
+    p.add_argument(
+        "--no-save-final",
+        action="store_true",
+        help="Skip saving ckpt_final.pt at the end of training",
+    )
+    p.add_argument(
+        "--save-final-weights-only",
+        action="store_true",
+        help="Save ckpt_final.pt with config + model_state_dict only (omits optimizer/RNG/data state; cannot be resumed)",
     )
     p.add_argument("--resume", type=str, default="", help="Resume from 'auto' or explicit checkpoint path")
     p.add_argument("--backup-dir", type=str, default="", help="Optional directory to mirror checkpoints (e.g. Google Drive)")
@@ -2028,6 +2113,64 @@ def resolve_fp8_ce(
     )
 
 
+def _snapshot_engram_ema_buffers(
+    raw_model: nn.Module,
+) -> Optional[tuple[torch.Tensor, torch.Tensor, torch.Tensor]]:
+    """Clone the 3 FP32 Engram EMA buffers (516 B) without toggling _ema_update_active."""
+    etbl = getattr(raw_model, "engram_table", None)
+    if etbl is None or not bool(getattr(etbl, "ema_zero_mean", False)):
+        return None
+    u = getattr(etbl, "ema_mean_uni", None)
+    h = getattr(etbl, "ema_mean_hash", None)
+    s = getattr(etbl, "ema_steps", None)
+    if u is None or h is None or s is None:
+        return None
+    return (u.detach().clone(), h.detach().clone(), s.detach().clone())
+
+
+def _restore_engram_ema_buffers(
+    raw_model: nn.Module,
+    snap: Optional[tuple[torch.Tensor, torch.Tensor, torch.Tensor]],
+) -> None:
+    """Restore the 3 FP32 Engram EMA buffers captured before warmup."""
+    if snap is None:
+        return
+    etbl = getattr(raw_model, "engram_table", None)
+    if etbl is None:
+        return
+    with torch.no_grad():
+        etbl.ema_mean_uni.copy_(snap[0])
+        etbl.ema_mean_hash.copy_(snap[1])
+        etbl.ema_steps.copy_(snap[2])
+
+
+def _is_oom_error(err: BaseException) -> bool:
+    """Return True if err is an OutOfMemoryError or wraps one (e.g. BackendCompilerFailed)."""
+    oom_types = tuple(
+        t
+        for t in (
+            getattr(torch, "OutOfMemoryError", None),
+            getattr(getattr(torch, "cuda", None), "OutOfMemoryError", None),
+        )
+        if isinstance(t, type) and issubclass(t, BaseException)
+    )
+    seen: set[int] = set()
+    cur: Optional[BaseException] = err
+    while cur is not None and id(cur) not in seen:
+        seen.add(id(cur))
+        if oom_types and isinstance(cur, oom_types):
+            return True
+        if "out of memory" in str(cur).lower():
+            return True
+        nxt = getattr(cur, "inner_exception", None)
+        if isinstance(nxt, BaseException) and id(nxt) not in seen:
+            cur = nxt
+            continue
+        nxt = getattr(cur, "__cause__", None) or getattr(cur, "__context__", None)
+        cur = nxt if isinstance(nxt, BaseException) else None
+    return False
+
+
 def train(args: argparse.Namespace) -> dict:
     if args.seq_len <= 0 or args.batch_size <= 0 or args.grad_accum <= 0:
         raise ValueError(
@@ -2036,6 +2179,17 @@ def train(args: argparse.Namespace) -> dict:
     if args.warmup_frac < 0.0 or args.decay_frac < 0.0 or (args.warmup_frac + args.decay_frac) > 1.0 + 1e-9:
         raise ValueError(
             f"Invalid LR fractions: warmup_frac={args.warmup_frac}, decay_frac={args.decay_frac} (sum must be <= 1.0)"
+        )
+    _wu_arg = getattr(args, "warmup_steps", None)
+    _dc_arg = getattr(args, "decay_steps", None)
+    if _wu_arg is not None and int(_wu_arg) < -1:
+        raise ValueError(f"warmup_steps must be >= 0 (or None/-1 to use --warmup-frac), got {_wu_arg}")
+    if _dc_arg is not None and int(_dc_arg) < -1:
+        raise ValueError(f"decay_steps must be >= 0 (or None/-1 to use --decay-frac), got {_dc_arg}")
+    if int(getattr(args, "ckpt_trigger_r", 4)) < 0 or int(getattr(args, "ckpt_from_loop", 3)) < 0:
+        raise ValueError(
+            f"ckpt_trigger_r ({getattr(args, 'ckpt_trigger_r', 4)}) and "
+            f"ckpt_from_loop ({getattr(args, 'ckpt_from_loop', 3)}) must be >= 0"
         )
     if not (0.0 <= args.min_lr_ratio <= 1.0):
         raise ValueError(f"min_lr_ratio must be in [0, 1], got {args.min_lr_ratio}")
@@ -2158,6 +2312,14 @@ def train(args: argparse.Namespace) -> dict:
     resume_payload: Optional[dict[str, Any]] = None
     if resume_path is not None:
         resume_payload = torch.load(resume_path, map_location="cpu", weights_only=False)
+        if bool(resume_payload.get("weights_only_checkpoint", False)) or (
+            resume_payload.get("optimizer_state_dict") is None
+        ):
+            raise ValueError(
+                f"Cannot --resume from weights-only checkpoint {resume_path} "
+                f"(weights_only_checkpoint={bool(resume_payload.get('weights_only_checkpoint', False))}, "
+                f"optimizer_state_dict missing). Use a full checkpoint (e.g. ckpt_stable_end.pt)."
+            )
         cfg = ModelConfig.from_dict(resume_payload["config"])
         cfg.ce_chunk_size = args.ce_chunk_size
         cfg.ce_backend = args.ce_backend
@@ -2236,6 +2398,8 @@ def train(args: argparse.Namespace) -> dict:
     ckpt_mode = args.grad_checkpoint_mode
     if args.grad_checkpoint and ckpt_mode == "none":
         ckpt_mode = "full"
+    ckpt_trigger_r = int(getattr(args, "ckpt_trigger_r", 4))
+    ckpt_from_loop = int(getattr(args, "ckpt_from_loop", 3))
     if ckpt_mode == "powlu" and "powlu" not in tuple(
         getattr(unwrap_model(model), "VALID_CKPT_MODES", ())
     ):
@@ -2249,7 +2413,13 @@ def train(args: argparse.Namespace) -> dict:
             flush=True,
         )
     else:
-        model.set_grad_checkpointing(ckpt_mode)
+        _set_ckpt_params = inspect.signature(model.set_grad_checkpointing).parameters
+        _ckpt_kw: dict[str, Any] = {}
+        if "trigger_r" in _set_ckpt_params:
+            _ckpt_kw["trigger_r"] = ckpt_trigger_r
+        if "from_loop" in _set_ckpt_params:
+            _ckpt_kw["from_loop"] = ckpt_from_loop
+        model.set_grad_checkpointing(ckpt_mode, **_ckpt_kw)
         _powlu_remat_restore = None
     model.set_sdpa_backend(sdpa_backend)
     model.set_fused_ops(not args.no_fused_ops)
@@ -2338,9 +2508,15 @@ def train(args: argparse.Namespace) -> dict:
     last_val_ppl: Optional[float] = None
 
     if resume_payload is not None:
+        saved_opt_sd = resume_payload.get("optimizer_state_dict")
+        if bool(resume_payload.get("weights_only_checkpoint", False)) or saved_opt_sd is None:
+            raise ValueError(
+                f"Cannot --resume from weights-only checkpoint {resume_path}; "
+                f"use a full checkpoint (e.g. ckpt_stable_end.pt)."
+            )
         opt_resume_status = load_optimizer_state_compat(
             optimizer,
-            resume_payload["optimizer_state_dict"],
+            saved_opt_sd,
             unwrap_model(model),
             saved_model_sd=resume_payload.get("model_state_dict"),
             strict_manifest=bool(getattr(args, "strict_opt_resume", False)),
@@ -2447,8 +2623,16 @@ def train(args: argparse.Namespace) -> dict:
         if args.max_steps > 0
         else max(1, args.max_tokens // tokens_per_step)
     )
-    warmup_steps = int(total_steps * args.warmup_frac)
-    decay_steps = int(total_steps * args.decay_frac)
+    warmup_steps = (
+        int(_wu_arg)
+        if (_wu_arg is not None and int(_wu_arg) >= 0)
+        else int(total_steps * args.warmup_frac)
+    )
+    decay_steps = (
+        int(_dc_arg)
+        if (_dc_arg is not None and int(_dc_arg) >= 0)
+        else int(total_steps * args.decay_frac)
+    )
     decay_start = max(warmup_steps, total_steps - decay_steps)
 
     # Progressive loop curriculum (r=start -> r=end). The resolved spec -- including
@@ -2466,6 +2650,18 @@ def train(args: argparse.Namespace) -> dict:
         saved_spec=saved_lc_spec,
         decay_start=decay_start,
     )
+    # Pre-allocate standalone 0-d int64 aux_exit tensors (storage_offset == 0 identically)
+    # so stochastic deep supervision compiles 2 graphs per (T, B, R) instead of R.
+    _aux_r_candidates = [int(cfg.default_num_loops), int(getattr(cfg, "max_loops", 0) or 0)]
+    if var_r_entries:
+        _aux_r_candidates.extend(int(rv) for rv, _, _ in var_r_entries)
+    if lc_spec is not None:
+        _aux_r_candidates.append(int(lc_spec["start_loops"]))
+        _aux_r_candidates.append(int(lc_spec["end_loops"]))
+    _max_aux_r = max(1, max(_aux_r_candidates))
+    _aux_exit_tensors = [
+        torch.tensor(j, dtype=torch.int64, device=device) for j in range(_max_aux_r)
+    ]
     if lc_spec is not None:
         print(
             f"[loop-curriculum] enabled: r={lc_spec['start_loops']} for steps "
@@ -2591,15 +2787,25 @@ def train(args: argparse.Namespace) -> dict:
         for _p in _group["params"]:
             _param_group_idx[id(_p)] = _gi
 
+    already_stopped_before_decay = (
+        bool(getattr(args, "stop_before_decay", False))
+        and args.lr_schedule == "wsd"
+        and decay_steps > 0
+        and decay_start > 0
+        and start_step >= decay_start
+    )
+
     model.train()
 
     # B8 / P0-6: pre-bucketed T/R warmup. When a seq-length, loop curriculum, or
     # var-R schedule is active, run one fwd+bwd per planned (T, B, R) bucket BEFORE
     # the timed loop so dynamo/inductor compile + autotune stalls never land inside
-    # a timed log interval. Opt out with --no-prebucket-warmup. RNG state is
-    # saved/restored so the warmup never perturbs the training stream.
+    # a timed log interval. Opt out with --no-prebucket-warmup. RNG state and the
+    # 3 FP32 Engram EMA buffers (516 B) are cloned/restored in try/finally so the
+    # warmup never perturbs training or invalidates Dynamo guards (B-3).
     if (
-        use_cuda
+        not already_stopped_before_decay
+        and use_cuda
         and not args.no_compile
         and cg_runner is None
         and not getattr(args, "no_prebucket_warmup", False)
@@ -2608,6 +2814,7 @@ def train(args: argparse.Namespace) -> dict:
         py_rng = random.getstate()
         torch_rng = torch.get_rng_state()
         cuda_rng = torch.cuda.get_rng_state_all() if use_cuda else None
+        _ema_snap = _snapshot_engram_ema_buffers(raw_train_model)
         t_warm0 = time.perf_counter()
         n_warm = 0
         try:
@@ -2639,15 +2846,15 @@ def train(args: argparse.Namespace) -> dict:
             r_min_sup_w = max(0, int(getattr(cfg, "r_min_sup", 0)))
             for b_seq, b_bs in sorted(bucket_shapes):
                 for b_r, b_anchor in sorted(bucket_loop_specs):
-                    # P2-44: warm the ACTUAL bucket shape (the old w_bs=min(b_bs,2)
-                    # never compiled the real batch size) and every aux exit the
-                    # stochastic schedule can emit for this loop count (the old
-                    # code warmed only aux_exit=-1).
+                    # P2-44 + Wave 4: warm the ACTUAL bucket shape with 2 graphs
+                    # per (T, B, R): aux_exit=-1 (no-aux path) plus 1 standalone
+                    # 0-d int64 tensor aux_exit covering all aux exits in 0..R-2.
                     eff_ds_w = "final_only" if (b_anchor or b_r == 1) else args.deep_supervision
                     aux_exits_w = [-1]
                     if cfg.is_looped and eff_ds_w == "stochastic":
                         n_aux_w = int(b_r) - 1 - r_min_sup_w
-                        aux_exits_w += [r_min_sup_w + j for j in range(max(0, n_aux_w))]
+                        if n_aux_w > 0:
+                            aux_exits_w.append(_aux_exit_tensors[r_min_sup_w])
                     for aux_w in aux_exits_w:
                         x_w = torch.randint(0, cfg.vocab_size, (b_bs, b_seq), device=device)
                         y_w = torch.randint(0, cfg.vocab_size, (b_bs, b_seq), device=device)
@@ -2681,13 +2888,17 @@ def train(args: argparse.Namespace) -> dict:
                 f"{time.perf_counter() - t_warm0:.1f}s",
                 flush=True,
             )
+        except (torch.OutOfMemoryError, torch.cuda.OutOfMemoryError):
+            raise
         except Exception as err:
+            if _is_oom_error(err):
+                raise
             print(f"[prebucket-warmup] warning: skipped ({err})", flush=True)
         finally:
-            # P2-25 (r2): always drop warmup grads and restore the exact RNG
-            # state, even when a warmup bucket raised -- otherwise the training
-            # stream starts from perturbed RNG and retained tensors.
+            # P2-25 (r2) + B-3: always drop warmup grads and restore exact RNG
+            # and Engram EMA buffers, even when a warmup bucket raised.
             optimizer.zero_grad(set_to_none=True)
+            _restore_engram_ema_buffers(raw_train_model, _ema_snap)
             random.setstate(py_rng)
             torch.set_rng_state(torch_rng)
             if cuda_rng is not None:
@@ -2703,6 +2914,9 @@ def train(args: argparse.Namespace) -> dict:
     accum_final_loss = torch.zeros((), dtype=torch.float32, device=device)
     inv_grad_accum = 1.0 / float(args.grad_accum)
     skipped_steps = 0
+    host_scaler_skips = 0
+    skipped_steps_t = torch.zeros((), dtype=torch.float32, device=device)
+    _zero_f32 = torch.zeros((), dtype=torch.float32, device=device)
 
     # P1-D: step wrapper that forwards the device-side non-finite flag to
     # optimizers whose step() accepts found_inf (MuonAdamW). The flag stays a
@@ -2761,15 +2975,14 @@ def train(args: argparse.Namespace) -> dict:
             meta["wsd_in_decay"] = bool(step_now > decay_start)
         return meta
 
-    already_stopped_before_decay = (
-        bool(getattr(args, "stop_before_decay", False))
-        and args.lr_schedule == "wsd"
-        and decay_steps > 0
-        and decay_start > 0
-        and start_step >= decay_start
-    )
-
     sync_ckpt = bool(getattr(args, "sync_checkpoints", False))
+    no_save_best = bool(getattr(args, "no_save_best", False))
+    no_save_stable_end = bool(getattr(args, "no_save_stable_end", False))
+    no_save_final = bool(getattr(args, "no_save_final", False))
+    save_final_weights_only = bool(getattr(args, "save_final_weights_only", False))
+    final_step_link_step: Optional[int] = None
+    final_step_rotate_keep: int = 0
+    final_step_best_improved: bool = False
 
     try:
         if already_stopped_before_decay:
@@ -2897,7 +3110,8 @@ def train(args: argparse.Namespace) -> dict:
                     n_aux_choices = eff_loops - 1 - r_min_sup
                     if eff_ds == "stochastic" and n_aux_choices > 0:
                         if global_micro % 4 == 0:
-                            aux_exit = r_min_sup + ((global_micro // 4) % n_aux_choices)
+                            aux_idx = r_min_sup + ((global_micro // 4) % n_aux_choices)
+                            aux_exit = _aux_exit_tensors[aux_idx] if cg_runner is None else aux_idx
                         else:
                             aux_exit = -1
                     else:
@@ -2909,7 +3123,7 @@ def train(args: argparse.Namespace) -> dict:
                     loss_det, final_det = cg_runner.run_micro_step(
                         x,
                         y,
-                        aux_exit=aux_exit,
+                        aux_exit=int(aux_exit),
                         loss_scale_val=inv_grad_accum,
                         num_loops=step_num_loops,
                     )
@@ -2952,11 +3166,22 @@ def train(args: argparse.Namespace) -> dict:
                 final_t = out.final_loss if out.final_loss is not None else out.loss
                 accum_final_loss.add_(final_t.detach().float(), alpha=inv_grad_accum)
 
+            is_stable_end_step = (
+                args.lr_schedule == "wsd"
+                and decay_steps > 0
+                and decay_start > 0
+                and not saved_stable_end
+                and step == decay_start
+            )
+            will_stop_before_decay = is_stable_end_step and bool(
+                getattr(args, "stop_before_decay", False)
+            )
             step_skipped = False
             is_log_step = (
                 (args.log_every > 0 and step % args.log_every == 0)
                 or step == start_step + 1
                 or step == total_steps
+                or will_stop_before_decay
             )
 
             grad_norm_t: Optional[torch.Tensor] = None
@@ -3080,6 +3305,11 @@ def train(args: argparse.Namespace) -> dict:
                     if engram_clip_params:
                         engram_grad_norm_t = norms[-1] if backbone_clip_params else norms[0]
 
+            if not scaler.is_enabled() and step_nonfinite is not None:
+                skipped_steps_t.add_(
+                    step_nonfinite.detach().reshape(()).to(dtype=torch.float32)
+                )
+
             cached_log_losses: Optional[tuple[float, float]] = None
             cached_grad_norm: Optional[float] = None
             cached_engram_grad_norm: Optional[float] = None
@@ -3088,13 +3318,15 @@ def train(args: argparse.Namespace) -> dict:
             # exact no-op -- no stale-momentum / weight-decay drift -- with ZERO
             # host syncs: the flag stays a device tensor end to end.
             scaler_scale_decreased = False
+            stepped = False
             if scaler.is_enabled():
                 scale_before = float(scaler.get_scale())
                 scaler.step(optimizer)
                 scaler.update()
                 scaler_scale_decreased = float(scaler.get_scale()) < scale_before
                 if scaler_scale_decreased:
-                    skipped_steps += 1
+                    host_scaler_skips += 1
+                    skipped_steps = host_scaler_skips
                     step_skipped = True
             else:
                 # found_inf-aware optimizers skip non-finite steps device-side, so the
@@ -3105,7 +3337,6 @@ def train(args: argparse.Namespace) -> dict:
                 log_readout_pending = is_log_step and (
                     grad_norm_t is not None or engram_grad_norm_t is not None
                 )
-                stepped = False
                 if _step_takes_found_inf or not log_readout_pending:
                     # Non-log step (or found_inf-capable log step): step directly with
                     # zero host syncs. build_optimizer() returns a found_inf-aware
@@ -3114,41 +3345,30 @@ def train(args: argparse.Namespace) -> dict:
                     _optimizer_step()
                     stepped = True
                 if log_readout_pending:
-                    # Log step: fuse grad_norm finiteness check and loss readout into a
-                    # single device-to-host sync so logging and step guarding share one
-                    # transfer.
-                    if grad_norm_t is not None and engram_grad_norm_t is not None:
-                        l_v, f_v, gn_v, egn_v = torch.stack(
-                            (
-                                accum_loss,
-                                accum_final_loss,
-                                grad_norm_t.detach().float(),
-                                engram_grad_norm_t.detach().float(),
-                            )
-                        ).tolist()
-                        cached_log_losses = (float(l_v), float(f_v))
-                        cached_grad_norm = float(gn_v)
-                        cached_engram_grad_norm = float(egn_v)
-                        is_finite_grad = math.isfinite(cached_grad_norm) and math.isfinite(
-                            cached_engram_grad_norm
+                    # Log step: fuse grad_norm finiteness check, loss, and device-side
+                    # skipped_steps_t readout into a single device-to-host sync.
+                    has_gn = grad_norm_t is not None
+                    has_egn = engram_grad_norm_t is not None
+                    l_v, f_v, gn_v, egn_v, skip_v = torch.stack(
+                        (
+                            accum_loss,
+                            accum_final_loss,
+                            grad_norm_t.detach().float() if has_gn else _zero_f32,
+                            engram_grad_norm_t.detach().float() if has_egn else _zero_f32,
+                            skipped_steps_t,
                         )
-                    elif grad_norm_t is not None:
-                        l_v, f_v, gn_v = torch.stack(
-                            (accum_loss, accum_final_loss, grad_norm_t.detach().float())
-                        ).tolist()
-                        cached_log_losses = (float(l_v), float(f_v))
+                    ).tolist()
+                    cached_log_losses = (float(l_v), float(f_v))
+                    if has_gn:
                         cached_grad_norm = float(gn_v)
-                        is_finite_grad = math.isfinite(cached_grad_norm)
-                    else:
-                        assert engram_grad_norm_t is not None
-                        l_v, f_v, egn_v = torch.stack(
-                            (accum_loss, accum_final_loss, engram_grad_norm_t.detach().float())
-                        ).tolist()
-                        cached_log_losses = (float(l_v), float(f_v))
+                    if has_egn:
                         cached_engram_grad_norm = float(egn_v)
-                        is_finite_grad = math.isfinite(cached_engram_grad_norm)
+                    skipped_steps = host_scaler_skips + int(round(float(skip_v)))
+                    is_finite_grad = (
+                        (not has_gn or math.isfinite(cached_grad_norm))
+                        and (not has_egn or math.isfinite(cached_engram_grad_norm))
+                    )
                     if not is_finite_grad:
-                        skipped_steps += 1
                         step_skipped = True
                         print(
                             f"[train] warning: non-finite grad_norm at step {step}; "
@@ -3157,6 +3377,7 @@ def train(args: argparse.Namespace) -> dict:
                         )
                     elif not stepped:
                         _optimizer_step()
+                        stepped = True
 
             # P2-21 (r2): a GradScaler-skipped step (or a host-observed non-finite
             # skip) never reaches MuonAdamW.step(), which is where clip_coef is
@@ -3190,9 +3411,12 @@ def train(args: argparse.Namespace) -> dict:
             # P0-2: refresh cached FP8/MXFP8 weights after every non-skipped
             # optimizer step. Placed AFTER the quad_c_det projection and OEC so the
             # caches never go stale w.r.t. any post-step weight mutation.
-            # Device-side found_inf skips re-quantize unchanged weights
-            # (idempotent, harmless); host-observed skips are excluded here.
+            # When found_inf=1 on a log step, MuonAdamW.step already executed
+            # in-place no-op ops that bump weight._version; refresh via the elif
+            # so step t+1 never crashes with a stale FP8 cache.
             if args.fp8 and not step_skipped and not scaler_scale_decreased:
+                refresh_fp8_weights(model)
+            elif args.fp8 and stepped and not scaler_scale_decreased:
                 refresh_fp8_weights(model)
 
             # FP32 EMA shadow update, AFTER the quad_c_det projection so the
@@ -3212,66 +3436,35 @@ def train(args: argparse.Namespace) -> dict:
                         eff_ds,
                         ckpt_mode=ckpt_mode,
                         num_loops=eff_loops,
+                        ckpt_trigger_r=ckpt_trigger_r,
+                        ckpt_from_loop=ckpt_from_loop,
                     )
                     * float(tokens_per_step)
                 )
             except Exception:
                 pass
 
-            # Save WSD stable-end checkpoint right before decay begins (ideal Stage 2 KD / Rung 2 branch point)
-            stopped_before_decay = False
-            if (
-                args.lr_schedule == "wsd"
-                and decay_steps > 0
-                and decay_start > 0
-                and not saved_stable_end
-                and step == decay_start
-            ):
-                saved_stable_end = True
-                stable_ckpt = out_dir / "ckpt_stable_end.pt"
-                stop_now = bool(getattr(args, "stop_before_decay", False))
-                save_before_decay_now = bool(getattr(args, "save_before_decay", False))
-                _save_checkpoint_dispatch(
-                    stable_ckpt,
-                    model,
-                    optimizer,
-                    cfg,
-                    step,
-                    tokens_seen,
-                    last_val_ppl,
-                    param_counts,
-                    best_val_ppl=best_val_ppl,
-                    data_state=_get_data_state(),
-                    scaler=scaler,
-                    extra_meta=_ckpt_extra_meta(step_now=step),
-                    hardlink_to=(out_dir / "ckpt_latest.pt") if stop_now else None,
-                    backup_dir=args.backup_dir,
-                    backup_url=args.backup_url,
-                    sync=(sync_ckpt or stop_now or save_before_decay_now),
-                )
-                if stop_now:
-                    print(
-                        f"[train] --stop-before-decay reached at step {step}/{total_steps} "
-                        f"(tok={tokens_seen:,}); saved {stable_ckpt.name} and stopping before WSD decay.",
-                        flush=True,
-                    )
-                    stopped_before_decay = True
-                elif save_before_decay_now:
-                    print(
-                        f"[train] --save-before-decay: saved pre-decay checkpoint {stable_ckpt.name} "
-                        f"at step {step}/{total_steps} (tok={tokens_seen:,}).",
-                        flush=True,
-                    )
-
             if is_log_step:
                 if cached_log_losses is not None:
                     loss_val, final_loss_val = cached_log_losses
                 else:
-                    loss_val, final_loss_val = torch.stack((accum_loss, accum_final_loss)).tolist()
-                if cached_grad_norm is None and grad_norm_t is not None:
-                    cached_grad_norm = float(grad_norm_t.detach().float().item())
-                if cached_engram_grad_norm is None and engram_grad_norm_t is not None:
-                    cached_engram_grad_norm = float(engram_grad_norm_t.detach().float().item())
+                    has_gn = grad_norm_t is not None
+                    has_egn = engram_grad_norm_t is not None
+                    l_v, f_v, gn_v, egn_v, skip_v = torch.stack(
+                        (
+                            accum_loss,
+                            accum_final_loss,
+                            grad_norm_t.detach().float() if has_gn else _zero_f32,
+                            engram_grad_norm_t.detach().float() if has_egn else _zero_f32,
+                            skipped_steps_t,
+                        )
+                    ).tolist()
+                    loss_val, final_loss_val = float(l_v), float(f_v)
+                    if has_gn and cached_grad_norm is None:
+                        cached_grad_norm = float(gn_v)
+                    if has_egn and cached_engram_grad_norm is None:
+                        cached_engram_grad_norm = float(egn_v)
+                    skipped_steps = host_scaler_skips + int(round(float(skip_v)))
                 dt = max(1e-6, time.perf_counter() - t_log)
                 tok_s = tokens_since_log / dt
                 cur_lr = optimizer.param_groups[0]["lr"]
@@ -3323,7 +3516,11 @@ def train(args: argparse.Namespace) -> dict:
                 flops_since_log = 0.0
 
             best_improved = False
-            eval_ran_this_step = (args.eval_every > 0 and step % args.eval_every == 0) or step == total_steps
+            eval_ran_this_step = (
+                (args.eval_every > 0 and step % args.eval_every == 0)
+                or step == total_steps
+                or will_stop_before_decay
+            )
             if eval_ran_this_step:
                 # P0-4: always evaluate val_loss at fixed eval_num_loops, never a random var-R draw.
                 eval_num_loops = cur_num_loops if lc_spec is not None else cfg.default_num_loops
@@ -3376,19 +3573,86 @@ def train(args: argparse.Namespace) -> dict:
                     best_val_ppl = val_ppl
                     best_improved = True
 
+            # Save WSD stable-end checkpoint right before decay begins (AFTER evaluate_val
+            # so last_val_ppl and best_val_ppl stored in ckpt_stable_end.pt are fresh).
+            stopped_before_decay = False
+            saved_stable_end_this_step = False
+            if is_stable_end_step:
+                saved_stable_end = True
+                stop_now = will_stop_before_decay
+                save_before_decay_now = bool(getattr(args, "save_before_decay", False))
+                if not no_save_stable_end or stop_now or save_before_decay_now:
+                    stable_ckpt = out_dir / "ckpt_stable_end.pt"
+                    stable_hardlinks: list[Path] = []
+                    if stop_now:
+                        stable_hardlinks.append(out_dir / "ckpt_latest.pt")
+                        if best_improved and not no_save_best:
+                            stable_hardlinks.append(out_dir / "ckpt_best.pt")
+                    _save_checkpoint_dispatch(
+                        stable_ckpt,
+                        model,
+                        optimizer,
+                        cfg,
+                        step,
+                        tokens_seen,
+                        last_val_ppl,
+                        param_counts,
+                        best_val_ppl=best_val_ppl,
+                        data_state=_get_data_state(),
+                        scaler=scaler,
+                        extra_meta=_ckpt_extra_meta(step_now=step),
+                        hardlink_to=stable_hardlinks or None,
+                        backup_dir=args.backup_dir,
+                        backup_url=args.backup_url,
+                        sync=(sync_ckpt or stop_now or save_before_decay_now),
+                    )
+                    saved_stable_end_this_step = True
+                if stop_now:
+                    print(
+                        f"[train] --stop-before-decay reached at step {step}/{total_steps} "
+                        f"(tok={tokens_seen:,}); saved ckpt_stable_end.pt and stopping before WSD decay.",
+                        flush=True,
+                    )
+                    stopped_before_decay = True
+                elif save_before_decay_now:
+                    print(
+                        f"[train] --save-before-decay: saved pre-decay checkpoint ckpt_stable_end.pt "
+                        f"at step {step}/{total_steps} (tok={tokens_seen:,}).",
+                        flush=True,
+                    )
+
             should_save_step = args.save_every > 0 and step % args.save_every == 0
-            if should_save_step:
+            in_wsd_decay = (
+                args.lr_schedule == "wsd"
+                and decay_steps > 0
+                and step >= decay_start
+            )
+            do_rotate = not (getattr(args, "keep_decay_ckpts", False) and in_wsd_decay)
+            suppress_final_in_loop_save = (
+                step == total_steps
+                and not no_save_final
+                and not save_final_weights_only
+                and not will_stop_before_decay
+            )
+            if suppress_final_in_loop_save:
+                if should_save_step:
+                    final_step_link_step = step
+                    final_step_rotate_keep = args.keep_last_ckpts if do_rotate else 0
+                if best_improved and not no_save_best:
+                    final_step_best_improved = True
+            elif stopped_before_decay:
+                if should_save_step and saved_stable_end_this_step:
+                    link_or_copy_checkpoint(
+                        out_dir / "ckpt_stable_end.pt", out_dir / f"ckpt_step_{step}.pt"
+                    )
+                    if do_rotate and args.keep_last_ckpts > 0:
+                        rotate_step_checkpoints(out_dir, args.keep_last_ckpts)
+            elif should_save_step:
                 step_ckpt = out_dir / f"ckpt_step_{step}.pt"
                 latest_ckpt = out_dir / "ckpt_latest.pt"
                 hardlinks = [latest_ckpt]
-                if best_improved:
+                if best_improved and not no_save_best:
                     hardlinks.append(out_dir / "ckpt_best.pt")
-                in_wsd_decay = (
-                    args.lr_schedule == "wsd"
-                    and decay_steps > 0
-                    and step >= decay_start
-                )
-                do_rotate = not (getattr(args, "keep_decay_ckpts", False) and in_wsd_decay)
                 _save_checkpoint_dispatch(
                     step_ckpt,
                     model,
@@ -3409,7 +3673,7 @@ def train(args: argparse.Namespace) -> dict:
                     backup_url=args.backup_url,
                     sync=sync_ckpt,
                 )
-            elif best_improved:
+            elif best_improved and not no_save_best:
                 best_ckpt = out_dir / "ckpt_best.pt"
                 _save_checkpoint_dispatch(
                     best_ckpt,
@@ -3433,7 +3697,7 @@ def train(args: argparse.Namespace) -> dict:
             # inside the next log interval's dt would under-report tok/s (and keeping
             # the pre-eval token count with a post-eval timer would over-report it), so
             # restart the throughput window after any eval/ckpt this step.
-            if eval_ran_this_step or should_save_step or best_improved:
+            if eval_ran_this_step or should_save_step or best_improved or saved_stable_end_this_step:
                 t_log = time.perf_counter()
                 tokens_since_log = 0
                 flops_since_log = 0.0
@@ -3442,6 +3706,7 @@ def train(args: argparse.Namespace) -> dict:
                 break
 
         stable_ckpt_path = out_dir / "ckpt_stable_end.pt"
+        final_ckpt: Optional[Path]
         if (
             getattr(args, "stop_before_decay", False)
             and (saved_stable_end or already_stopped_before_decay)
@@ -3449,30 +3714,45 @@ def train(args: argparse.Namespace) -> dict:
         ):
             final_ckpt = stable_ckpt_path
             actual_steps = max(start_step, decay_start) if already_stopped_before_decay else decay_start
+        elif no_save_final:
+            final_ckpt = None
+            actual_steps = total_steps
+            _ASYNC_CKPT_WRITER.wait_idle()
         else:
             final_ckpt = out_dir / "ckpt_final.pt"
             actual_steps = total_steps
             if total_steps > start_step or not final_ckpt.exists():
                 _ASYNC_CKPT_WRITER.wait_idle()
+                final_step_now = max(start_step, total_steps)
                 save_checkpoint(
                     final_ckpt,
                     model,
                     optimizer,
                     cfg,
-                    max(start_step, total_steps),
+                    final_step_now,
                     tokens_seen,
                     last_val_ppl,
                     param_counts,
                     best_val_ppl=best_val_ppl,
-                    data_state=_get_data_state(),
-                    scaler=scaler,
-                    extra_meta=_ckpt_extra_meta(step_now=max(start_step, total_steps)),
+                    data_state=None if save_final_weights_only else _get_data_state(),
+                    scaler=None if save_final_weights_only else scaler,
+                    extra_meta=_ckpt_extra_meta(step_now=final_step_now),
+                    weights_only=save_final_weights_only,
                 )
                 if args.backup_dir or args.backup_url:
                     _ASYNC_BACKUP.submit(
                         final_ckpt, backup_dir=args.backup_dir, backup_url=args.backup_url
                     )
-                link_or_copy_checkpoint(final_ckpt, out_dir / "ckpt_latest.pt")
+                if not save_final_weights_only:
+                    link_or_copy_checkpoint(final_ckpt, out_dir / "ckpt_latest.pt")
+                    if final_step_link_step is not None:
+                        link_or_copy_checkpoint(
+                            final_ckpt, out_dir / f"ckpt_step_{final_step_link_step}.pt"
+                        )
+                        if final_step_rotate_keep > 0:
+                            rotate_step_checkpoints(out_dir, final_step_rotate_keep)
+                    if final_step_best_improved and not no_save_best:
+                        link_or_copy_checkpoint(final_ckpt, out_dir / "ckpt_best.pt")
     finally:
         prefetcher.close()
         # Undo the trainer-side ckpt=powlu patch (if any) so the module globals are
@@ -3488,7 +3768,7 @@ def train(args: argparse.Namespace) -> dict:
             _ASYNC_BACKUP.join()
 
     return {
-        "final_checkpoint": str(final_ckpt),
+        "final_checkpoint": str(final_ckpt) if final_ckpt is not None else None,
         "tokens_seen": tokens_seen,
         "steps": actual_steps,
         "last_val_ppl": last_val_ppl,
