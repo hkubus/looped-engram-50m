@@ -115,10 +115,12 @@ def _get_cached_w_mm_and_w2_mean(
     """Cache cast `(w_mm, w2_mean)` per `(id(weight), mm_dtype, device)`.
 
     Keying the slot on `(id(weight), mm_dtype, device)` and validating
-    `(weakref, data_ptr, _version, shape, stride, dtype)` ensures each optimizer
-    step replaces the prior version in-place instead of retaining up to
-    `_KD_WEIGHT_CACHE_MAX` stale copies in VRAM. Bypassed under FakeTensor or
-    CUDA graph capture.
+    `(weakref, data_ptr, _version, _w_mut_counter, shape, stride, dtype)`
+    ensures each optimizer step replaces the prior version in-place instead of
+    retaining up to `_KD_WEIGHT_CACHE_MAX` stale copies in VRAM. The explicit
+    `_w_mut_counter` catches fused AdamW / row-sparse steps that mutate storage
+    without bumping `Tensor._version`. Bypassed under FakeTensor or CUDA graph
+    capture.
     """
     can_cache = (
         not isinstance(weight, torch._subclasses.FakeTensor)
@@ -131,6 +133,7 @@ def _get_cached_w_mm_and_w2_mean(
         w_meta = (
             int(weight.data_ptr()),
             int(weight._version),
+            int(getattr(weight, "_w_mut_counter", 0)),
             tuple(weight.shape),
             tuple(weight.stride()),
             weight.dtype,

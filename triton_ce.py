@@ -102,8 +102,10 @@ def _cast_weight_mm_cached(weight: torch.Tensor, mm_dtype: torch.dtype) -> torch
 
     The tied vocab head is 95 MB at V=248,320,D=64 and is re-cast on every fwd/bwd
     fused_linear_logprob call. Cache keyed by tensor identity/version/shape/stride/
-    dtype/device/data_ptr with a weakref liveness check (safe across in-place updates
-    because ``_version`` increments); never caches FakeTensors or CUDA-graph capture.
+    dtype/device/data_ptr/_w_mut_counter with a weakref liveness check (safe across
+    in-place updates because ``_version`` increments, plus the explicit mutation
+    counter for fused AdamW / row-sparse steps that skip ``_version``); never caches
+    FakeTensors or CUDA-graph capture.
     """
     if weight.dtype == mm_dtype:
         return weight if weight.is_contiguous() else weight.contiguous()
@@ -120,9 +122,11 @@ def _cast_weight_mm_cached(weight: torch.Tensor, mm_dtype: torch.dtype) -> torch
         version = int(weight._version)
     except Exception:
         version = -1
+    mut_counter = int(getattr(weight, "_w_mut_counter", 0))
     key = (
         id(weight),
         version,
+        mut_counter,
         tuple(weight.shape),
         tuple(weight.stride()),
         mm_dtype,
@@ -8803,9 +8807,11 @@ def _quad_w2_mean(weight: torch.Tensor, mm_dtype: torch.dtype, device) -> torch.
     `(w_mm.float()^2 - mean).to(w_mm.dtype)`, so only this [D] vector crosses HBM instead
     of the full [V, D] W2 matrix.
 
-    Cached by (id(weight), weight._version, mm_dtype, device) with a weakref liveness
-    check so repeated calls within a microbatch reuse the [D] vector without stale hits.
-    On CUDA with Triton, computes the reduction in a single pass without materializing an
+    Cached by (id(weight), weight._version, weight._w_mut_counter, mm_dtype, device)
+    with a weakref liveness check so repeated calls within a microbatch reuse the [D]
+    vector without stale hits (the explicit mutation counter catches fused AdamW
+    steps that mutate storage without bumping `Tensor._version`). On CUDA with
+    Triton, computes the reduction in a single pass without materializing an
     intermediate [V, D] fp32 tensor.
     """
     can_cache = (
@@ -8817,6 +8823,7 @@ def _quad_w2_mean(weight: torch.Tensor, mm_dtype: torch.dtype, device) -> torch.
         cache_key = (
             id(weight),
             int(weight._version),
+            int(getattr(weight, "_w_mut_counter", 0)),
             tuple(weight.shape),
             tuple(weight.stride()),
             weight.dtype,

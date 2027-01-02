@@ -1199,12 +1199,14 @@ def _is_no_decay_gate_or_cond(name: str) -> bool:
 # Exact parameter names routed into the optional embedding-LR groups when
 # build_optimizer is called with embed_lr_mult != 1.0 (SFT/GRPO embedding-LR damping).
 # `tok_emb.weight` and the optional `vocab_bias` are embedding-adjacent and use
-# wd=0; the linear `emb_proj_in` / `emb_proj_out_quad` projections get the damped LR
-# but inherit the backbone weight decay when weight_decay > 0 (they are full-rank
-# matrices, not tables). RMSNorm weights, biases and `step_cond.*` are deliberately
-# NOT matched: they stay in backbone_no_decay.
+# wd=0; the linear `emb_proj_in` / `emb_proj_out` / `emb_proj_out_quad` projections
+# get the damped LR but inherit the backbone weight decay when weight_decay > 0
+# (they are full-rank matrices, not tables). RMSNorm weights, biases and
+# `step_cond.*` are deliberately NOT matched: they stay in backbone_no_decay.
 _EMBED_NO_DECAY_PARAM_NAMES = frozenset({"tok_emb.weight", "vocab_bias"})
-_EMBED_PROJ_PARAM_NAMES = frozenset({"emb_proj_in.weight", "emb_proj_out_quad.weight"})
+_EMBED_PROJ_PARAM_NAMES = frozenset(
+    {"emb_proj_in.weight", "emb_proj_out.weight", "emb_proj_out_quad.weight"}
+)
 _EMBED_LR_PARAM_NAMES = _EMBED_NO_DECAY_PARAM_NAMES | _EMBED_PROJ_PARAM_NAMES
 
 # Attribute prefixes of the Engram v4 multi-site PLE gates (EngramPLESite modules
@@ -1237,15 +1239,18 @@ def _is_loop_ctrl_param(name: str) -> bool:
     """True for loop-control parameters damped by `loop_ctrl_lr_mult`.
 
     Matches `step_cond.*` (ConformalG2 / FourierFiLM loop conditioners) and the
-    per-block DeltaLoop controls (`*delta_gate_*`, `*delta_loop_scale`), plus
-    the v4 loop conditioning parameters (`v_res_lambdas`, `loop_step_emb`,
-    `loop_attn_scales`, `loop_ffn_scales`, `loop_gate_bias`, `loop_gate_temp`).
+    per-block DeltaLoop controls (`*delta_gate_*`, `*delta_erasure_logit`,
+    `*delta_loop_scale`), plus the v4 loop conditioning parameters
+    (`v_res_lambdas`, `loop_step_emb`, `loop_attn_scales`,
+    `loop_ffn_scales`, `loop_gate_bias`, `loop_gate_temp`).
     """
     n = _strip_orig_mod(name)
     return (
         n.startswith("step_cond.")
         or n.startswith("delta_gate_")
         or ".delta_gate_" in n
+        or n.startswith("delta_erasure_logit")
+        or ".delta_erasure_logit" in n
         or n.startswith("delta_loop_scale")
         or ".delta_loop_scale" in n
         or "v_res_lambdas" in n
@@ -1340,14 +1345,15 @@ def build_optimizer(
       - `embed_no_decay` (lr * embed_lr_mult, wd=0.0): embedding tables
         `tok_emb.weight` and optional `vocab_bias`.
       - `embed_decay` (lr * embed_lr_mult, wd=weight_decay): linear embedding
-        projections `emb_proj_in.weight` / `emb_proj_out_quad.weight` (inherit the
-        backbone weight decay when weight_decay > 0; wd=0 when weight_decay=0).
+        projections `emb_proj_in.weight` / `emb_proj_out.weight` /
+        `emb_proj_out_quad.weight` (inherit the backbone weight decay when
+        weight_decay > 0; wd=0 when weight_decay=0).
       - `engram_ple` (lr * engram_ple_lr_mult, wd=0.0): the Engram v4 PLE gate-site
         parameters (EngramPLESite modules: engram_post_prelude / engram_core_gate /
         engram_pre_coda), separated from `engram_table.*` so engram_lr_mult=0.0 can
         freeze the hash/uni tables while the gates train at a damped LR (SFT: 0.1).
       - `loop_ctrl` (lr * loop_ctrl_lr_mult, wd=0.0): loop-control parameters
-        (`step_cond.*`, `*delta_gate_*`, `*delta_loop_scale`).
+        (`step_cond.*`, `*delta_gate_*`, `*delta_erasure_logit`, `*delta_loop_scale`).
     """
     if engram_sparse_adamw and float(engram_weight_decay) > 0.0:
         warnings.warn(

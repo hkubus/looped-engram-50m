@@ -1279,6 +1279,8 @@ def _check_fp8_cache_fresh_in_op(w_e4m3: torch.Tensor, weight: torch.Tensor) -> 
         return
     stale = (
         mod._cached_weight_version != int(weight._version)
+        or int(getattr(mod, "_cached_weight_mut_counter", -1))
+        != int(getattr(weight, "_w_mut_counter", 0))
         or mod._cached_weight_ptr != int(weight.data_ptr())
         or mod._w_e4m3.device != weight.device
     )
@@ -1291,6 +1293,8 @@ def _check_fp8_cache_fresh_in_op(w_e4m3: torch.Tensor, weight: torch.Tensor) -> 
     raise RuntimeError(
         "NativeCachedFP8Linear / MXFP8Linear cached FP8 weights are stale "
         f"(cached_version={mod._cached_weight_version}, live_version={int(weight._version)}, "
+        f"cached_mut={int(getattr(mod, '_cached_weight_mut_counter', -1))}, "
+        f"live_mut={int(getattr(weight, '_w_mut_counter', 0))}, "
         f"cached_ptr={mod._cached_weight_ptr}, live_ptr={int(weight.data_ptr())}). "
         "Call `refresh_fp8_weights(model)` after every non-skipped `optimizer.step()` and "
         "`load_state_dict()` (or attach `register_fp8_optimizer_hook(optimizer, model)`)."
@@ -1935,6 +1939,7 @@ class NativeCachedFP8Linear(nn.Module):
             self.register_buffer("_dw_acc", None, persistent=False)
 
         self._cached_weight_version: int = -1
+        self._cached_weight_mut_counter: int = -1
         self._cached_weight_ptr: int = -1
         self._registered_w_ptr: int = 0
         self._registered_wt_ptr: int = 0
@@ -1988,6 +1993,8 @@ class NativeCachedFP8Linear(nn.Module):
         """Return True if `weight` mutated or moved since the last `refresh_cache()`."""
         return (
             self._cached_weight_version != int(self.weight._version)
+            or int(getattr(self, "_cached_weight_mut_counter", -1))
+            != int(getattr(self.weight, "_w_mut_counter", 0))
             or self._cached_weight_ptr != int(self.weight.data_ptr())
             or self._w_e4m3.device != self.weight.device
         )
@@ -2060,6 +2067,7 @@ class NativeCachedFP8Linear(nn.Module):
             _copy_or_replace("_w_t_scale", wt_s)
 
         self._cached_weight_version = int(self.weight._version)
+        self._cached_weight_mut_counter = int(getattr(self.weight, "_w_mut_counter", 0))
         self._cached_weight_ptr = int(self.weight.data_ptr())
         _register_fp8_module_ptrs(
             self,

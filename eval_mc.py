@@ -1635,6 +1635,7 @@ def evaluate_task(
         "seconds": round(dt, 2),
         "truncated_count": int(tok_counters.get("truncated", 0)),
         "truncated_fraction": (int(tok_counters.get("truncated", 0)) / max(1, n_pairs)),
+        "truncated_denominator": int(n_pairs),
         "unscored_count": int(n_pairs - n_scored_pairs),
         "items_fully_unscored": int(items_fully_unscored),
         "fully_unscored_fraction": (items_fully_unscored / max(1, total)),
@@ -2030,6 +2031,7 @@ def evaluate_gen_task(
         "seconds": round(dt, 2),
         "truncated_count": int(tok_counters.get("truncated", 0)),
         "truncated_fraction": (int(tok_counters.get("truncated", 0)) / max(1, total)),
+        "truncated_denominator": int(total),
         "unscored_count": int(total - scored),
         "items_fully_unscored": 0,
         "fully_unscored_fraction": 0.0,
@@ -2079,6 +2081,23 @@ def load_model_from_checkpoint(
     model.to(device)
     model.eval()
     return model, cfg
+
+
+def _maybe_precast_model_for_amp(
+    model: torch.nn.Module,
+    use_amp: bool,
+    amp_dtype: torch.dtype,
+) -> None:
+    """Pre-cast checkpoint weights only for fp16.
+
+    For bf16 keep fp32 master weights/buffers and compute under CUDA autocast:
+    blanket `.to(bfloat16)` truncates fp32 buffers/scalars (RoPE tables, norms,
+    quad_c_det, v_res_lambdas, delta_loop_scale, vocab_bias, ConformalG2) and
+    changes fused-op dtype routing, corrupting train-vs-eval parity. fp32/fp16
+    behavior is unchanged.
+    """
+    if use_amp and amp_dtype != torch.bfloat16:
+        model.to(dtype=amp_dtype)
 
 
 def load_hf_model(
@@ -2746,6 +2765,9 @@ def ensemble_combine_task_preds(
         "acc_norm": correct_norm / n,
         "seconds": round(sum(float(r.get("seconds", 0.0)) for r in runs), 2),
         "truncated_count": len(truncated_union),
+        "truncated_denominator": int(
+            sum(len(p.get("loglikelihoods", [])) for p in combined_preds)
+        ),
         "unscored_count": int(unscored_excluded),
         "items_fully_unscored": int(items_fully_unscored),
         "fully_unscored_fraction": (items_fully_unscored / max(1, n_items)),
@@ -3141,11 +3163,7 @@ def main(argv: Optional[list[str]] = None) -> dict:
         num_loops = None
     elif args.checkpoint:
         model, cfg = load_model_from_checkpoint(Path(args.checkpoint), device)
-        if use_amp:
-            # Pre-cast weights once at load: evaluate runs under inference_mode,
-            # which disables autocast's cached casts, so fp32 weights would
-            # otherwise pay the full fp32->bf16 cast traffic on every forward.
-            model.to(dtype=amp_dtype)
+        _maybe_precast_model_for_amp(model, use_amp, amp_dtype)
         tokenizer = load_qwen_tokenizer(cfg.tokenizer_name)
         max_seq_len = cfg.max_seq_len
         param_counts = count_parameters(model)
@@ -3467,13 +3485,16 @@ def main(argv: Optional[list[str]] = None) -> dict:
     summary.update(build_provenance(args.bos, tokenizer, max_seq_len, tasks, n_per_task))
     total_items = sum(int(r.get("n", 0)) for r in results)
     total_truncated = sum(int(r.get("truncated_count", 0)) for r in results)
+    total_truncated_den = sum(
+        int(r.get("truncated_denominator", r.get("n", 0))) for r in results
+    )
     total_unscored = sum(int(r.get("unscored_count", 0)) for r in results)
     total_fully_unscored = sum(int(r.get("items_fully_unscored", 0)) for r in results)
     summary["truncated_count"] = int(total_truncated)
     summary["unscored_count"] = int(total_unscored)
     summary["items_fully_unscored"] = int(total_fully_unscored)
     summary["fully_unscored_fraction"] = (total_fully_unscored / max(1, total_items))
-    summary["truncated_fraction"] = (total_truncated / max(1, total_items))
+    summary["truncated_fraction"] = (total_truncated / max(1, total_truncated_den))
     summary["bos_mode"] = str(args.bos)
     summary["bos_effective"] = bool(bos_id is not None)
     summary["bos_explicit_off"] = bool(str(args.bos) == "off")
