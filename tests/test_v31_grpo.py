@@ -289,10 +289,12 @@ def test_length_penalty_gated_on_correct_reward_and_unit_consistent():
     assert rb.correct is True and rb.correct_reward == 0.0
     assert rb.length_penalty == 0.0
 
-    # think_mode=none symmetry: same answer tail with/without think wrapper has the
-    # same tail-token length basis and same penalty.
+    # think_mode=none v3.2 contract (625c30b): fencing CoT in <think> tags is a
+    # format violation (format_reward=0) and length shaping uses total_basis so
+    # think wrappers cannot bypass the length penalty.
     fenced_think = "<think>\n" + " ".join(f"r{i}" for i in range(40)) + "\n</think>\n#### 4"
-    plain = "#### 4"
+    plain_short = "#### 4"
+    plain_long = " ".join(f"r{i}" for i in range(40)) + "\n#### 4"
     rb_think = rt.score_grpo_response(
         "gsm8k",
         fenced_think,
@@ -304,9 +306,9 @@ def test_length_penalty_gated_on_correct_reward_and_unit_consistent():
         max_think_tokens=50,
         max_length_penalty=0.15,
     )
-    rb_plain = rt.score_grpo_response(
+    rb_plain_short = rt.score_grpo_response(
         "gsm8k",
-        plain,
+        plain_short,
         "4",
         think_mode="none",
         response_token_count=5,
@@ -315,8 +317,21 @@ def test_length_penalty_gated_on_correct_reward_and_unit_consistent():
         max_think_tokens=50,
         max_length_penalty=0.15,
     )
-    assert rb_think.length_penalty == pytest.approx(rb_plain.length_penalty)
-    assert rb_think.format_reward == pytest.approx(rb_plain.format_reward)
+    rb_plain_long = rt.score_grpo_response(
+        "gsm8k",
+        plain_long,
+        "4",
+        think_mode="none",
+        response_token_count=45,
+        think_token_count=0,
+        soft_think_tokens=2,
+        max_think_tokens=50,
+        max_length_penalty=0.15,
+    )
+    assert rb_think.length_penalty == pytest.approx(rb_plain_long.length_penalty)
+    assert rb_think.length_penalty > rb_plain_short.length_penalty
+    assert rb_think.format_reward == 0.0
+    assert rb_plain_short.format_reward > 0.0
 
 
 # ---------------------------------------------------------------------------
@@ -526,10 +541,16 @@ def _scripted_collect(round_rewards, *, grouped_rs=None, loop_cost_coef=0.0, n_s
 
 
 def test_correctness_spread_dapo_filter_and_slot_aggregation():
-    # All wrong with format/loop shaped-reward variance -> REJECTED.
+    # v3.2 reward-spread DAPO filter (625c30b): groups with real shaped-reward
+    # spread (e.g. clean wrong vs looping wrong) are accepted, while zero-variance
+    # groups (all-wrong identical or all-correct identical) are rejected.
     res_fmt = _scripted_collect([[[0.15, 0.15, -0.6, -0.6]]])
-    assert res_fmt["effective_groups"] == []
-    assert res_fmt["zero_var_skipped"] == 1
+    assert len(res_fmt["effective_groups"]) == 1
+    assert res_fmt["zero_var_skipped"] == 0
+
+    res_all_wrong_same = _scripted_collect([[[-0.6, -0.6, -0.6, -0.6]]])
+    assert res_all_wrong_same["effective_groups"] == []
+    assert res_all_wrong_same["zero_var_skipped"] == 1
 
     # All correct -> REJECTED.
     res_all_ok = _scripted_collect([[[1.15, 1.15, 1.15, 1.15]]])
@@ -870,7 +891,7 @@ def test_entropy_plumbing_bonus_and_token_level_loss(tmp_path: Path):
     assert float(ls.detach() + ll.detach()) == pytest.approx(-1.1, abs=1e-4)
 
     assert train_grpo.parse_args(["--loss-norm", "token_level"]).loss_norm == "token_level"
-    assert train_grpo.parse_args([]).use_fused_logprob == "off"
+    assert train_grpo.parse_args([]).use_fused_logprob == "auto"
 
 
 # ---------------------------------------------------------------------------
@@ -882,7 +903,7 @@ def test_grpo_e2e_epochs_entropy_and_provenance_resume(tmp_path: Path, monkeypat
     a = train_grpo.parse_args([])
     assert a.top_p == pytest.approx(1.0)
     assert a.grpo_epochs == 1
-    assert a.use_fused_logprob == "off"
+    assert a.use_fused_logprob == "auto"
     assert a.dual_clip == pytest.approx(3.0)
     assert a.log_ratio_clamp == pytest.approx(5.0)
     assert a.entropy_coef == pytest.approx(0.0)

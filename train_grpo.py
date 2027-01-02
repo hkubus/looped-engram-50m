@@ -1253,15 +1253,21 @@ def _clamp_logprob_chunk_size(value: Any) -> int:
     return min(cs, 512)
 
 
-def _resolve_use_fused_logprob(mode: str, sample: Optional[torch.Tensor] = None) -> bool:
+def _resolve_use_fused_logprob(
+    mode: str,
+    sample: Optional[torch.Tensor] = None,
+    *,
+    use_fused_ops: bool = True,
+) -> bool:
     """Resolve `--use-fused-logprob` (auto|on|off) to a bool for one logprob call.
 
     - `off`: always the legacy per-chunk `_project_logits_from_emb` path.
     - `on`: always `losses.fused_linear_logprob`, including its exact CPU chunked
       fallback (backend='auto' inside the op picks Triton only on CUDA), so the
       fused path can be exercised directly on CPU.
-    - `auto` (default): fused only when the tensors live on CUDA and Triton is
-      available (and not disabled via NO_FUSED_OPS=1); chunked fallback otherwise.
+    - `auto` (default): fused only when the tensors live on CUDA, Triton is
+      available (not disabled via NO_FUSED_OPS=1), and `use_fused_ops` is enabled;
+      chunked fallback otherwise.
     """
     m = str(mode).lower()
     if m not in ("auto", "on", "off"):
@@ -1270,7 +1276,155 @@ def _resolve_use_fused_logprob(mode: str, sample: Optional[torch.Tensor] = None)
         return False
     if m == "on":
         return True
+    if not use_fused_ops:
+        return False
     return bool(sample is not None and sample.is_cuda and has_triton_ce())
+
+
+def _project_logits_supports_normed_h(raw_model: nn.Module) -> bool:
+    """True when `raw_model._project_logits_from_emb` accepts a `normed_h` kwarg."""
+    fn = getattr(raw_model, "_project_logits_from_emb", None)
+    if not callable(fn):
+        return False
+    try:
+        params = inspect.signature(fn).parameters
+    except (TypeError, ValueError):
+        return False
+    if "normed_h" in params:
+        return True
+    return any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
+
+
+def _project_logits_compat(
+    raw_model: nn.Module,
+    h_emb: torch.Tensor,
+    q_emb: Optional[torch.Tensor] = None,
+    *,
+    normed_h: Optional[torch.Tensor] = None,
+) -> torch.Tensor:
+    """Call `raw_model._project_logits_from_emb` without passing `normed_h=None` (P0-03).
+
+    Models and test mocks that do not declare a `normed_h` parameter never raise
+    `TypeError` when `normed_h is None` (or when `head_shortlist` is inactive).
+    """
+    if normed_h is not None and (
+        getattr(raw_model, "head_shortlist", None) is not None
+        or _project_logits_supports_normed_h(raw_model)
+    ):
+        return raw_model._project_logits_from_emb(h_emb, q_emb, normed_h=normed_h)
+    return raw_model._project_logits_from_emb(h_emb, q_emb)
+
+
+def _load_model_state_dict_v5_compat(
+    model: nn.Module, state_dict: dict[str, Any]
+) -> None:
+    """Strict state_dict load that strips `loop_mtp_proj.weight` when disabled (P2 / P0-01)."""
+    sd = dict(state_dict)
+    raw = unwrap_model(model)
+    loop_mtp_w = float(getattr(getattr(raw, "cfg", None), "loop_mtp_weight", 0.0) or 0.0)
+    if getattr(raw, "loop_mtp_proj", None) is None and loop_mtp_w == 0.0:
+        sd.pop("loop_mtp_proj.weight", None)
+        sd.pop("_orig_mod.loop_mtp_proj.weight", None)
+    model.load_state_dict(sd, strict=True)
+
+
+def _configure_grad_checkpointing(
+    model: nn.Module,
+    cfg: ModelConfig,
+    ckpt_mode: str,
+    *,
+    ckpt_trigger_r: int = 4,
+    ckpt_from_loop: int = 3,
+) -> tuple[str, int, int]:
+    """Configure grad checkpointing with Wave-4 `tail_loop` + B-6 LC-MoA guard (P0-05).
+
+    Inspects `model.set_grad_checkpointing` and `VALID_CKPT_MODES` so it runs cleanly
+    on `HEAD 69565ad` before Wave 4 merges AND activates `trigger_r`/`from_loop` once
+    supported by `model.py`.
+    """
+    eff_mode = str(ckpt_mode).lower()
+    eff_trigger_r = max(1, int(ckpt_trigger_r))
+    eff_from_loop = max(0, int(ckpt_from_loop))
+    raw = unwrap_model(model)
+    uses_lc_moa = bool(getattr(cfg, "use_lc_moa", False)) or any(
+        bool(getattr(m, "use_lc_moa", False)) for m in raw.modules()
+    )
+    if eff_mode == "tail_loop" and uses_lc_moa and eff_from_loop > 3:
+        warnings.warn(
+            f"B-6 LC-MoA guard: tail_loop from_loop={eff_from_loop} > 3 risks OOM on "
+            "LC-MoA models; falling back to from_loop=2.",
+            RuntimeWarning,
+            stacklevel=2,
+        )
+        eff_from_loop = 2
+    valid_modes = getattr(raw, "VALID_CKPT_MODES", None)
+    if eff_mode == "tail_loop" and valid_modes is not None and "tail_loop" not in valid_modes:
+        fallback_mode = "loop" if bool(getattr(cfg, "is_looped", False)) else "full"
+        warnings.warn(
+            f"grad_checkpoint_mode='tail_loop' is not supported by "
+            f"{type(raw).__name__}.VALID_CKPT_MODES={valid_modes}; "
+            f"falling back to {fallback_mode!r}.",
+            RuntimeWarning,
+            stacklevel=2,
+        )
+        eff_mode = fallback_mode
+    gc_kw: dict[str, Any] = {}
+    if eff_mode == "tail_loop":
+        try:
+            gc_params = inspect.signature(model.set_grad_checkpointing).parameters
+        except (TypeError, ValueError):
+            gc_params = {}
+        has_var_kw = any(
+            p.kind == inspect.Parameter.VAR_KEYWORD for p in gc_params.values()
+        )
+        if "trigger_r" in gc_params or has_var_kw:
+            gc_kw["trigger_r"] = eff_trigger_r
+        if "from_loop" in gc_params or has_var_kw:
+            gc_kw["from_loop"] = eff_from_loop
+    model.set_grad_checkpointing(eff_mode, **gc_kw)
+    return eff_mode, eff_trigger_r, eff_from_loop
+
+
+def _resolve_engram_uni_lr_mult(
+    engram_lr_mult: float,
+    engram_uni_lr_mult: Optional[float],
+) -> float:
+    """Resolve effective LR multiplier for `engram_table.engram_uni.weight` (P0-14)."""
+    if engram_uni_lr_mult is not None:
+        val = float(engram_uni_lr_mult)
+        if not math.isfinite(val) or val < 0.0:
+            raise ValueError(
+                f"--engram-uni-lr-mult must be finite and >= 0, got {engram_uni_lr_mult}"
+            )
+        return val
+    e_mult = float(engram_lr_mult)
+    if e_mult <= 0.0:
+        return 0.0
+    if e_mult < 1.0:
+        return min(1.0, e_mult)
+    return 1.0
+
+
+def _apply_engram_table_freeze(
+    model: nn.Module,
+    engram_lr_mult: float,
+    engram_uni_lr_mult: Optional[float],
+) -> float:
+    """Freeze Engram hash / unigram tables independently per effective LR multipliers."""
+    eff_uni_mult = _resolve_engram_uni_lr_mult(engram_lr_mult, engram_uni_lr_mult)
+    engram_mod = getattr(unwrap_model(model), "engram_table", None)
+    if engram_mod is not None:
+        freeze_hash = float(engram_lr_mult) == 0.0
+        freeze_uni = eff_uni_mult == 0.0
+        for p_name, p in engram_mod.named_parameters():
+            is_uni = p_name == "engram_uni.weight" or p_name.endswith(".engram_uni.weight")
+            if is_uni:
+                if freeze_uni:
+                    p.requires_grad_(False)
+            else:
+                if freeze_hash:
+                    p.requires_grad_(False)
+    return eff_uni_mult
 
 
 def _clamp_max_think_tokens(args: argparse.Namespace, think_mode: str) -> None:
@@ -1407,14 +1561,16 @@ def _sample_next_token(
     else:
         scaled = logits.float() / float(temperature)
     if not (0.0 < float(top_p) < 1.0):
-        # top_p >= 1.0 (or <= 0): no nucleus sort needed; one softmax + exact LSE.
+        # top_p >= 1.0 (or <= 0): no nucleus sort needed; single-pass LSE + probs.
+        if return_logprob:
+            lse = torch.logsumexp(scaled, dim=-1, keepdim=True)
+            probs = torch.exp(scaled - lse)
+            sampled = torch.multinomial(probs, num_samples=1, generator=generator).squeeze(-1)
+            tok_lp = scaled.gather(-1, sampled.unsqueeze(-1)).squeeze(-1) - lse.squeeze(-1)
+            return sampled, tok_lp
         probs = torch.softmax(scaled, dim=-1)
         sampled = torch.multinomial(probs, num_samples=1, generator=generator).squeeze(-1)
-        if not return_logprob:
-            return sampled, None
-        lse = torch.logsumexp(scaled, dim=-1)
-        tok_lp = scaled.gather(-1, sampled.unsqueeze(-1)).squeeze(-1) - lse
-        return sampled, tok_lp
+        return sampled, None
 
     vocab_size = scaled.shape[-1]
     k = min(int(top_k_prefilter), vocab_size) if int(top_k_prefilter) > 0 else vocab_size
@@ -1454,10 +1610,14 @@ def _sample_next_token(
         sorted_probs = torch.exp(sorted_logits - full_lse)
         cum_probs = torch.cumsum(sorted_probs, dim=-1)
     else:
+        full_lse = torch.logsumexp(scaled, dim=-1, keepdim=True) if return_logprob else None
         sorted_logits, sorted_idx = torch.sort(scaled, dim=-1, descending=True)
-        sorted_probs = torch.softmax(sorted_logits, dim=-1)
+        sorted_probs = (
+            torch.exp(sorted_logits - full_lse)
+            if full_lse is not None
+            else torch.softmax(sorted_logits, dim=-1)
+        )
         cum_probs = torch.cumsum(sorted_probs, dim=-1)
-        full_lse = None
     remove_mask = (cum_probs - sorted_probs) > float(top_p)
     sorted_logits = sorted_logits.masked_fill(remove_mask, float("-inf"))
     probs = torch.softmax(sorted_logits, dim=-1)
@@ -1465,8 +1625,7 @@ def _sample_next_token(
     sampled = sorted_idx.gather(-1, picked_sorted).squeeze(-1)
     if not return_logprob:
         return sampled, None
-    if full_lse is None:
-        full_lse = torch.logsumexp(scaled, dim=-1, keepdim=True)
+    assert full_lse is not None
     tok_lp = scaled.gather(-1, sampled.unsqueeze(-1)).squeeze(-1) - full_lse.squeeze(-1)
     return sampled, tok_lp
 
@@ -1543,8 +1702,9 @@ def generate_rollouts_batch(
     supports_kv_cache = ("use_cache" in fwd_params) and ("past_key_values" in fwd_params)
     supports_loops = "num_loops" in fwd_params
     has_shortlist = getattr(raw_model, "head_shortlist", None) is not None
-    _supports_normed_h = "final_normed_hidden" in getattr(
-        ModelOutput, "__dataclass_fields__", {}
+    _supports_normed_h = (
+        "final_normed_hidden" in getattr(ModelOutput, "__dataclass_fields__", {})
+        and _project_logits_supports_normed_h(raw_model)
     )
     supports_final_h = (
         ("return_final_hidden" in fwd_params)
@@ -1663,12 +1823,17 @@ def generate_rollouts_batch(
                     past_kv = pw_out.past_key_values
                     assert past_kv is not None
                     q_last_1 = getattr(pw_out, "final_quad_hidden", None)
-                    n_last_1 = getattr(pw_out, "final_normed_hidden", None)
+                    n_last_1 = (
+                        getattr(pw_out, "final_normed_hidden", None)
+                        if has_shortlist
+                        else None
+                    )
                     if has_shortlist and n_last_1 is None:
                         raise RuntimeError(
                             "TieredQuadHead (head_shortlist) requires ModelOutput.final_normed_hidden"
                         )
-                    last_logits_1 = raw_model._project_logits_from_emb(
+                    last_logits_1 = _project_logits_compat(
+                        raw_model,
                         pw_out.final_hidden[:, -1, :],
                         q_last_1[:, -1, :] if q_last_1 is not None else None,
                         normed_h=n_last_1[:, -1, :] if n_last_1 is not None else None,
@@ -1722,12 +1887,17 @@ def generate_rollouts_batch(
                         # (q_emb); otherwise token-0 logits miss the c_det * <q, w^2> term
                         # and cached old_logp diverges from teacher-forced new_logp.
                         q_last = getattr(out, "final_quad_hidden", None)
-                        n_last = getattr(out, "final_normed_hidden", None)
+                        n_last = (
+                            getattr(out, "final_normed_hidden", None)
+                            if has_shortlist
+                            else None
+                        )
                         if has_shortlist and n_last is None:
                             raise RuntimeError(
                                 "TieredQuadHead (head_shortlist) requires ModelOutput.final_normed_hidden"
                             )
-                        last_logits = raw_model._project_logits_from_emb(
+                        last_logits = _project_logits_compat(
+                            raw_model,
                             out.final_hidden[:, -1, :],
                             q_last[:, -1, :] if q_last is not None else None,
                             normed_h=n_last[:, -1, :] if n_last is not None else None,
@@ -2094,11 +2264,15 @@ def _make_chunk_logp_fn(
                 chunk_size=fused_chunk_size,
             )
         if w_h2_shared is not None and q_slice is not None:
-            logits_c = raw_model._project_logits_from_emb(h_slice, None, normed_h=n_slice)
+            logits_c = _project_logits_compat(
+                raw_model, h_slice, None, normed_h=n_slice
+            )
             c_det = raw_model._bounded_c_det(logits_c.dtype)
             logits_c = logits_c + c_det * F.linear(q_slice, w_h2_shared)
         else:
-            logits_c = raw_model._project_logits_from_emb(h_slice, q_slice, normed_h=n_slice)
+            logits_c = _project_logits_compat(
+                raw_model, h_slice, q_slice, normed_h=n_slice
+            )
         logits_c = logits_c.float()
         if scale_temp:
             logits_c = logits_c / temp_f
@@ -2124,7 +2298,7 @@ def compute_completion_logprobs(
     autocast_ctx=nullcontext,
     logprob_chunk_size: int = 128,
     temperature: float = 1.0,
-    use_fused_logprob: str = "off",
+    use_fused_logprob: str = "auto",
     return_entropy: bool = False,
 ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
     """Compute exact per-token log P_T(comp_t | prompt, comp_{<t}) in chunks over vocab.
@@ -2132,9 +2306,9 @@ def compute_completion_logprobs(
     Uses `return_final_hidden=True` and chunks the `(T_comp, d_emb) -> (T_comp, vocab_size)`
     projection so peak VRAM stays tiny even with the 248k Qwen vocabulary. When
     `temperature > 0` and `!= 1.0`, divides logits by `temperature` (matching TRL/verl).
-    `use_fused_logprob` (`auto|on|off`, see `_resolve_use_fused_logprob`) routes each
-    chunk through `losses.fused_linear_logprob` instead of materializing `[cs, V]`
-    fp32 logits; `auto` only does so on CUDA with Triton available.
+    `use_fused_logprob` (`auto|on|off`, see `_resolve_use_fused_logprob`) routes the
+    full completion sequence in a SINGLE call to `losses.fused_linear_logprob` instead of
+    materializing `[cs, V]` fp32 logits; `auto` only does so on CUDA with Triton available.
     """
     if not completion_ids:
         empty = torch.zeros((0,), dtype=torch.float32, device=device)
@@ -2152,8 +2326,9 @@ def compute_completion_logprobs(
     fwd_params = _forward_param_names(raw_model)
     supports_loops = "num_loops" in fwd_params
     has_shortlist = getattr(raw_model, "head_shortlist", None) is not None
-    _supports_normed_h = "final_normed_hidden" in getattr(
-        ModelOutput, "__dataclass_fields__", {}
+    _supports_normed_h = (
+        "final_normed_hidden" in getattr(ModelOutput, "__dataclass_fields__", {})
+        and _project_logits_supports_normed_h(raw_model)
     )
     supports_final_h = ("return_final_hidden" in fwd_params) and (
         (not has_shortlist) or _supports_normed_h
@@ -2175,33 +2350,49 @@ def compute_completion_logprobs(
             q_comp = (
                 q_full[0, p_len - 1 : p_len - 1 + c_len, :] if q_full is not None else None
             )
-            n_full = getattr(out, "final_normed_hidden", None)
-            n_comp = (
-                n_full[0, p_len - 1 : p_len - 1 + c_len, :] if n_full is not None else None
-            )
-            if has_shortlist and n_comp is None:
-                raise RuntimeError(
-                    "TieredQuadHead (head_shortlist) requires ModelOutput.final_normed_hidden"
-                )
+            # P1-03: gate normed_h extraction strictly on has_shortlist so v5 models
+            # without TieredQuadHead never slice/retain unused [C, dim] tensors.
+            n_comp: Optional[torch.Tensor] = None
+            if has_shortlist:
+                n_full = getattr(out, "final_normed_hidden", None)
+                if n_full is None:
+                    raise RuntimeError(
+                        "TieredQuadHead (head_shortlist) requires ModelOutput.final_normed_hidden"
+                    )
+                n_comp = n_full[0, p_len - 1 : p_len - 1 + c_len, :]
             cs = _clamp_logprob_chunk_size(logprob_chunk_size)
-            chunks: list[torch.Tensor] = []
-            use_fused = _resolve_use_fused_logprob(use_fused_logprob, h_comp)
+            use_fused = _resolve_use_fused_logprob(
+                use_fused_logprob,
+                h_comp,
+                use_fused_ops=bool(getattr(getattr(raw_model, "cfg", None), "use_fused_ops", True)),
+            )
             fused_kwargs = (
                 _fused_logprob_inputs(raw_model, h_comp, q_comp) if use_fused else None
             )
-            w_h2_shared = (
-                None if fused_kwargs is not None else _hoisted_quad_weight_h2(raw_model, q_comp)
-            )
+            if fused_kwargs is not None:
+                # P1-14: call fused_linear_logprob ONCE over all c_len tokens (Triton
+                # tiles N/V in one launch; CPU chunked fallback still bounds memory by cs).
+                return fused_linear_logprob(
+                    h_comp,
+                    fused_kwargs["weight"],
+                    y_comp,
+                    bias=fused_kwargs.get("bias"),
+                    quad_hidden=q_comp if "quad_hidden" in fused_kwargs else None,
+                    c_det=fused_kwargs.get("c_det"),
+                    temperature=temp_f if scale_temp else 1.0,
+                    ignore_index=-100,
+                    return_entropy=bool(return_entropy),
+                    backend="auto",
+                    chunk_size=cs,
+                )
+            chunks: list[torch.Tensor] = []
+            w_h2_shared = _hoisted_quad_weight_h2(raw_model, q_comp)
             _chunk_logp = _make_chunk_logp_fn(
                 raw_model, w_h2_shared, scale_temp, temp_f,
-                fused_kwargs=fused_kwargs, fused_chunk_size=cs,
+                fused_kwargs=None, fused_chunk_size=cs,
                 return_entropy=bool(return_entropy),
             )
-
-            # Remove the per-chunk checkpoint wrapper around the fused logprob head
-            # (the fused kernel already streams vocab tiles; recomputing it added
-            # ~20% flops with no [N,V] logits to save).
-            use_ckpt = torch.is_grad_enabled() and fused_kwargs is None
+            use_ckpt = torch.is_grad_enabled()
             ent_chunks: list[torch.Tensor] = []
             for start in range(0, c_len, cs):
                 end = min(start + cs, c_len)
@@ -2256,7 +2447,7 @@ def compute_completion_logprobs_batch(
     logprob_chunk_size: int = 128,
     pad_id: int = 0,
     temperature: float = 1.0,
-    use_fused_logprob: str = "off",
+    use_fused_logprob: str = "auto",
     return_entropy: bool = False,
 ) -> list[torch.Tensor] | tuple[list[torch.Tensor], list[torch.Tensor]]:
     """Compute exact per-token completion logprobs for a right-padded micro-batch in ONE forward.
@@ -2265,7 +2456,7 @@ def compute_completion_logprobs_batch(
     and Engram models (causal SDPA, causal Conv1D, and causal n-gram hashing). Only actual
     completion hidden states are projected through the 248k-vocab LM head in chunks. When
     `temperature > 0` and `!= 1.0`, divides logits by `temperature` (matching TRL/verl).
-    `use_fused_logprob` (`auto|on|off`) routes the projection through
+    `use_fused_logprob` (`auto|on|off`) routes the full `total_c` batch in ONE call to
     `losses.fused_linear_logprob` (see `compute_completion_logprobs`).
     """
     n_items = len(prompt_ids_batch)
@@ -2313,8 +2504,9 @@ def compute_completion_logprobs_batch(
     fwd_params = _forward_param_names(raw_model)
     supports_loops = "num_loops" in fwd_params
     has_shortlist = getattr(raw_model, "head_shortlist", None) is not None
-    _supports_normed_h = "final_normed_hidden" in getattr(
-        ModelOutput, "__dataclass_fields__", {}
+    _supports_normed_h = (
+        "final_normed_hidden" in getattr(ModelOutput, "__dataclass_fields__", {})
+        and _project_logits_supports_normed_h(raw_model)
     )
     supports_final_h = ("return_final_hidden" in fwd_params) and (
         (not has_shortlist) or _supports_normed_h
@@ -2353,71 +2545,95 @@ def compute_completion_logprobs_batch(
                 if q_full is not None
                 else None
             )
-            n_full = getattr(out, "final_normed_hidden", None)
-            n_flat = (
-                torch.cat(
+            # P1-03: gate n_flat allocation strictly on has_shortlist so v5 models
+            # without TieredQuadHead never cat/retain unused [total_c, dim] tensors.
+            n_flat: Optional[torch.Tensor] = None
+            if has_shortlist:
+                n_full = getattr(out, "final_normed_hidden", None)
+                if n_full is None:
+                    raise RuntimeError(
+                        "TieredQuadHead (head_shortlist) requires ModelOutput.final_normed_hidden"
+                    )
+                n_flat = torch.cat(
                     [
                         n_full[b, p_len - 1 : p_len - 1 + c_len, :]
                         for b, (p_len, c_len) in enumerate(spans)
                     ],
                     dim=0,
                 )
-                if n_full is not None
-                else None
-            )
-            if has_shortlist and n_flat is None:
-                raise RuntimeError(
-                    "TieredQuadHead (head_shortlist) requires ModelOutput.final_normed_hidden"
-                )
             total_c = h_flat.shape[0]
             cs = _clamp_logprob_chunk_size(logprob_chunk_size)
-            chunks: list[torch.Tensor] = []
-            use_fused = _resolve_use_fused_logprob(use_fused_logprob, h_flat)
+            use_fused = _resolve_use_fused_logprob(
+                use_fused_logprob,
+                h_flat,
+                use_fused_ops=bool(getattr(getattr(raw_model, "cfg", None), "use_fused_ops", True)),
+            )
             fused_kwargs = (
                 _fused_logprob_inputs(raw_model, h_flat, q_flat) if use_fused else None
             )
-            w_h2_shared = (
-                None if fused_kwargs is not None else _hoisted_quad_weight_h2(raw_model, q_flat)
-            )
-            _chunk_logp = _make_chunk_logp_fn(
-                raw_model, w_h2_shared, scale_temp, temp_f,
-                fused_kwargs=fused_kwargs, fused_chunk_size=cs,
-                return_entropy=bool(return_entropy),
-            )
-
-            # No per-chunk checkpoint wrapper around fused logprob (see single path).
-            use_ckpt = torch.is_grad_enabled() and fused_kwargs is None
-            ent_chunks: list[torch.Tensor] = []
-            for start in range(0, total_c, cs):
-                end = min(start + cs, total_c)
-                h_slice = h_flat[start:end]
-                q_slice = q_flat[start:end] if q_flat is not None else None
-                n_slice = n_flat[start:end] if n_flat is not None else None
-                tgt_slice = y_flat[start:end]
-                if use_ckpt:
-                    out_c = torch.utils.checkpoint.checkpoint(
-                        _chunk_logp,
-                        h_slice,
-                        q_slice,
-                        tgt_slice,
-                        n_slice,
-                        use_reentrant=False,
-                    )
-                else:
-                    out_c = _chunk_logp(h_slice, q_slice, tgt_slice, n_slice)
+            if fused_kwargs is not None:
+                # P1-14: single fused_linear_logprob call on full total_c (avoids
+                # 16x cs=128 micro-calls and 16x W reads on CUDA).
+                out_f = fused_linear_logprob(
+                    h_flat,
+                    fused_kwargs["weight"],
+                    y_flat,
+                    bias=fused_kwargs.get("bias"),
+                    quad_hidden=q_flat if "quad_hidden" in fused_kwargs else None,
+                    c_det=fused_kwargs.get("c_det"),
+                    temperature=temp_f if scale_temp else 1.0,
+                    ignore_index=-100,
+                    return_entropy=bool(return_entropy),
+                    backend="auto",
+                    chunk_size=cs,
+                )
                 if return_entropy:
-                    lp_c, ent_c = out_c
-                    chunks.append(lp_c)
-                    ent_chunks.append(ent_c)
+                    lp_flat, ent_flat = out_f
+                    split_lps = list(torch.split(lp_flat, comp_lens))
+                    split_ents = list(torch.split(ent_flat, comp_lens))
                 else:
-                    chunks.append(out_c)
-            lp_flat = torch.cat(chunks, dim=0)
-            split_lps = list(torch.split(lp_flat, comp_lens))
-            split_ents = (
-                list(torch.split(torch.cat(ent_chunks, dim=0), comp_lens))
-                if return_entropy
-                else None
-            )
+                    split_lps = list(torch.split(out_f, comp_lens))
+                    split_ents = None
+            else:
+                chunks: list[torch.Tensor] = []
+                w_h2_shared = _hoisted_quad_weight_h2(raw_model, q_flat)
+                _chunk_logp = _make_chunk_logp_fn(
+                    raw_model, w_h2_shared, scale_temp, temp_f,
+                    fused_kwargs=None, fused_chunk_size=cs,
+                    return_entropy=bool(return_entropy),
+                )
+                use_ckpt = torch.is_grad_enabled()
+                ent_chunks: list[torch.Tensor] = []
+                for start in range(0, total_c, cs):
+                    end = min(start + cs, total_c)
+                    h_slice = h_flat[start:end]
+                    q_slice = q_flat[start:end] if q_flat is not None else None
+                    n_slice = n_flat[start:end] if n_flat is not None else None
+                    tgt_slice = y_flat[start:end]
+                    if use_ckpt:
+                        out_c = torch.utils.checkpoint.checkpoint(
+                            _chunk_logp,
+                            h_slice,
+                            q_slice,
+                            tgt_slice,
+                            n_slice,
+                            use_reentrant=False,
+                        )
+                    else:
+                        out_c = _chunk_logp(h_slice, q_slice, tgt_slice, n_slice)
+                    if return_entropy:
+                        lp_c, ent_c = out_c
+                        chunks.append(lp_c)
+                        ent_chunks.append(ent_c)
+                    else:
+                        chunks.append(out_c)
+                lp_flat = torch.cat(chunks, dim=0)
+                split_lps = list(torch.split(lp_flat, comp_lens))
+                split_ents = (
+                    list(torch.split(torch.cat(ent_chunks, dim=0), comp_lens))
+                    if return_entropy
+                    else None
+                )
         else:
             kw = {"num_loops": num_loops} if (supports_loops and num_loops is not None) else {}
             out = model(x_batch, **kw)
@@ -3178,7 +3394,7 @@ def accumulate_grpo_microbatch_grads(
     temperature: float = 1.0,
     ratio_mode: str = "token",
     cispo_clip_low: Optional[float] = None,
-    use_fused_logprob: str = "off",
+    use_fused_logprob: str = "auto",
     log_ratio_clamp: float = 5.0,
     dual_clip: Optional[float] = 3.0,
     kl_clamp_low: float = -4.0,
@@ -3452,7 +3668,7 @@ def build_frozen_ref_model(
     ref_cfg = copy.deepcopy(cfg)
     ref_cfg.engram_dropout = 0.0
     ref_model = build_model(ref_cfg, load_canon_from_tokenizer=False)
-    ref_model.load_state_dict(raw_policy.state_dict(), strict=True)
+    _load_model_state_dict_v5_compat(ref_model, raw_policy.state_dict())
 
     ref_model.set_grad_checkpointing("none")
     ref_model.eval()
@@ -3664,7 +3880,9 @@ def _supports_chat_anchor_forward_kl(model: nn.Module, ref_model: Optional[nn.Mo
             return False
         if "return_final_hidden" not in _forward_param_names(raw):
             return False
-        if getattr(raw, "head_shortlist", None) is not None and not _supports_normed_h:
+        if getattr(raw, "head_shortlist", None) is not None and not (
+            _supports_normed_h and _project_logits_supports_normed_h(raw)
+        ):
             return False
     return True
 
@@ -3678,11 +3896,11 @@ def _project_chat_anchor_logits(
 ) -> torch.Tensor:
     """Project hidden states to float32 full-vocab logits (Quad-RBF + TieredQuadHead aware)."""
     if w_h2_shared is not None and q_slice is not None:
-        logits = raw_model._project_logits_from_emb(h_slice, None, normed_h=n_slice)
+        logits = _project_logits_compat(raw_model, h_slice, None, normed_h=n_slice)
         c_det = raw_model._bounded_c_det(logits.dtype)
         logits = logits + c_det * F.linear(q_slice, w_h2_shared)
     else:
-        logits = raw_model._project_logits_from_emb(h_slice, q_slice, normed_h=n_slice)
+        logits = _project_logits_compat(raw_model, h_slice, q_slice, normed_h=n_slice)
     return logits.float()
 
 
@@ -3710,6 +3928,8 @@ def _compute_chat_anchor_forward_kl_items(
     ref_raw = unwrap_model(ref_model)
     pol_supports_loops = "num_loops" in _forward_param_names(pol_raw)
     ref_supports_loops = "num_loops" in _forward_param_names(ref_raw)
+    pol_has_shortlist = getattr(pol_raw, "head_shortlist", None) is not None
+    ref_has_shortlist = getattr(ref_raw, "head_shortlist", None) is not None
     scale_temp = temperature > 0.0 and temperature != 1.0
     temp_f = float(temperature) if scale_temp else 1.0
     kl_chunk = max(1, min(int(logprob_chunk_size), 16))
@@ -3739,12 +3959,15 @@ def _compute_chat_anchor_forward_kl_items(
             if q_full_pol is not None
             else None
         )
-        n_full_pol = getattr(out_pol, "final_normed_hidden", None)
-        n_pol = (
-            n_full_pol[0, p_len - 1 : p_len - 1 + c_len, :]
-            if n_full_pol is not None
-            else None
-        )
+        # P1-03: gate n_pol/n_ref strictly on has_shortlist (no unused alloc or H2D copy).
+        n_pol: Optional[torch.Tensor] = None
+        if pol_has_shortlist:
+            n_full_pol = getattr(out_pol, "final_normed_hidden", None)
+            if n_full_pol is None:
+                raise RuntimeError(
+                    "TieredQuadHead (head_shortlist) requires ModelOutput.final_normed_hidden"
+                )
+            n_pol = n_full_pol[0, p_len - 1 : p_len - 1 + c_len, :]
 
         x_ref = torch.tensor(full_ids[:-1], dtype=torch.long, device=ref_device).unsqueeze(0)
         kw_ref: dict[str, Any] = {
@@ -3763,12 +3986,14 @@ def _compute_chat_anchor_forward_kl_items(
                 if q_full_ref is not None
                 else None
             )
-            n_full_ref = getattr(out_ref, "final_normed_hidden", None)
-            n_ref = (
-                n_full_ref[0, p_len - 1 : p_len - 1 + c_len, :]
-                if n_full_ref is not None
-                else None
-            )
+            n_ref: Optional[torch.Tensor] = None
+            if ref_has_shortlist:
+                n_full_ref = getattr(out_ref, "final_normed_hidden", None)
+                if n_full_ref is None:
+                    raise RuntimeError(
+                        "TieredQuadHead (head_shortlist) requires ModelOutput.final_normed_hidden"
+                    )
+                n_ref = n_full_ref[0, p_len - 1 : p_len - 1 + c_len, :]
             w_h2_ref = _hoisted_quad_weight_h2(ref_raw, q_ref)
         w_h2_pol = _hoisted_quad_weight_h2(pol_raw, q_pol)
 
@@ -3855,7 +4080,7 @@ def accumulate_chat_anchor_grads(
     scaler: Optional[torch.amp.GradScaler] = None,
     ref_logprob_cache: Optional[dict[tuple, torch.Tensor]] = None,
     max_new_tokens: Optional[int] = None,
-    use_fused_logprob: str = "off",
+    use_fused_logprob: str = "auto",
 ) -> tuple[float, float]:
     """Backward the weighted chat-anchor loss on one micro-batch.
 
@@ -4500,12 +4725,12 @@ def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
     p.add_argument(
         "--use-fused-logprob",
         type=str,
-        default="off",
+        default="auto",
         choices=["auto", "on", "off"],
-        help="Completion-logprob projection backend: 'off' (default; safe until CUDA bf16 "
-        "forward+grad parity is verified) uses the legacy per-chunk _project_logits_from_emb "
-        "path; 'auto' uses losses.fused_linear_logprob on CUDA+Triton only; 'on' always uses "
-        "fused_linear_logprob (including its exact CPU chunked fallback).",
+        help="Completion-logprob projection backend: 'auto' (default) uses single-call "
+        "losses.fused_linear_logprob on CUDA+Triton (and falls back cleanly on CPU); "
+        "'on' always uses fused_linear_logprob (including its exact CPU chunked fallback); "
+        "'off' uses the legacy per-chunk _project_logits_from_emb path.",
     )
     p.add_argument("--ref-on-cpu", action="store_true", help="Keep frozen reference model on CPU")
     p.add_argument(
@@ -4564,6 +4789,13 @@ def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
         default=0.0,
         help="Engram table LR multiplier during GRPO (default: 0.0 freezes Engram)",
     )
+    p.add_argument(
+        "--engram-uni-lr-mult",
+        type=float,
+        default=None,
+        help="Optional LR multiplier for Engram v4/v5 unigram table (default None: "
+        "0.0 when engram-lr-mult==0.0, min(1.0, engram-lr-mult) when 0<mult<1, else 1.0)",
+    )
     p.add_argument("--engram-wd", type=float, default=0.0)
     p.add_argument("--engram-dropout", type=float, default=0.0)
     p.add_argument(
@@ -4590,6 +4822,12 @@ def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
         help="Use row-sparse AdamW for trainable Engram tables",
     )
     p.add_argument(
+        "--engram-lazy-lion",
+        action="store_true",
+        default=False,
+        help="Use Lazy-Lion optimizer for trainable Engram hash tables",
+    )
+    p.add_argument(
         "--ema-decay",
         type=float,
         default=0.0,
@@ -4613,15 +4851,27 @@ def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
         dest="grad_checkpoint_mode",
         type=str,
         default="none",
-        choices=["none", "mlp", "every2", "full", "loop", "powlu"],
+        choices=["none", "mlp", "every2", "full", "loop", "powlu", "tail_loop"],
     )
     p.add_argument(
         "--ckpt-mode",
         dest="grad_checkpoint_mode",
         type=str,
         default="none",
-        choices=["none", "mlp", "every2", "full", "loop", "powlu"],
-        help="Alias for --grad-checkpoint-mode (powlu supported)",
+        choices=["none", "mlp", "every2", "full", "loop", "powlu", "tail_loop"],
+        help="Alias for --grad-checkpoint-mode (powlu and tail_loop supported)",
+    )
+    p.add_argument(
+        "--ckpt-trigger-r",
+        type=int,
+        default=4,
+        help="Minimum loop depth R that triggers tail_loop checkpointing (default 4)",
+    )
+    p.add_argument(
+        "--ckpt-from-loop",
+        type=int,
+        default=3,
+        help="Loop index from which tail_loop checkpoints core passes (default 3; LC-MoA <= 3)",
     )
     p.add_argument(
         "--sdpa-backend",
@@ -4662,7 +4912,19 @@ def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
             "val_loss/grad-norm sawtooth instability on RTX 5090 (#347)."
         ),
     )
-    p.add_argument("--fp8", action="store_true", help="Enable FP8 linear training (P0-2 wiring; new in GRPO).")
+    p.add_argument(
+        "--fp8",
+        action="store_true",
+        default=False,
+        help="Enable FP8 linear training (P0-2 wiring; new in GRPO).",
+    )
+    p.add_argument(
+        "--no-fp8",
+        dest="fp8",
+        action="store_false",
+        default=argparse.SUPPRESS,
+        help="Explicitly disable FP8 linear training (overrides --fp8).",
+    )
     p.add_argument(
         "--fp8-recipe",
         type=str,
@@ -4853,6 +5115,16 @@ def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
         p.error("--decode-max-kv-bytes must be >= 1")
     if int(args.decode_max_entries) < 1:
         p.error("--decode-max-entries must be >= 1")
+    if int(args.ckpt_trigger_r) < 1:
+        p.error(f"--ckpt-trigger-r must be >= 1; got {args.ckpt_trigger_r}")
+    if int(args.ckpt_from_loop) < 0:
+        p.error(f"--ckpt-from-loop must be >= 0; got {args.ckpt_from_loop}")
+    if args.engram_uni_lr_mult is not None:
+        _uni_m = float(args.engram_uni_lr_mult)
+        if not math.isfinite(_uni_m) or _uni_m < 0.0:
+            raise ValueError(
+                f"--engram-uni-lr-mult must be finite and >= 0, got {args.engram_uni_lr_mult}"
+            )
     if getattr(args, "family_weights", ""):
         _parse_family_weights(args.family_weights)
     # P1-18: loop-cost correctness inversion guard when mixed-r values are known.
@@ -5124,6 +5396,10 @@ def train_grpo(
                     f"--engram-pre-coda-loop-decay must be finite and >= 0, got {pcld}"
                 )
             cfg_obj.engram_pre_coda_loop_decay = pcld_v
+        # Stage 1/2 pretraining LoopMTP aux head is unused in GRPO (targets are never
+        # passed); disable it so dead aux weights do not enter optimizer/ref state.
+        if hasattr(cfg_obj, "loop_mtp_weight"):
+            cfg_obj.loop_mtp_weight = 0.0
 
     if resume_payload is not None:
         cfg = ModelConfig.from_dict(resume_payload["config"])
@@ -5133,7 +5409,7 @@ def train_grpo(
         _apply_grpo_cfg_overrides(cfg)
         _resolve_fp8_ce(cfg, args)
         model = build_model(cfg, load_canon_from_tokenizer=False)
-        model.load_state_dict(dict(resume_payload["model_state_dict"]), strict=True)
+        _load_model_state_dict_v5_compat(model, resume_payload["model_state_dict"])
     elif args.ckpt:
         ckpt_payload = _safe_torch_load(Path(args.ckpt), map_location="cpu")
         cfg = ModelConfig.from_dict(ckpt_payload["config"])
@@ -5143,7 +5419,7 @@ def train_grpo(
         _apply_grpo_cfg_overrides(cfg)
         _resolve_fp8_ce(cfg, args)
         model = build_model(cfg, load_canon_from_tokenizer=False)
-        model.load_state_dict(dict(ckpt_payload["model_state_dict"]), strict=True)
+        _load_model_state_dict_v5_compat(model, ckpt_payload["model_state_dict"])
         print(f"[grpo] loaded starting policy weights from {args.ckpt}", flush=True)
     else:
         ov: dict[str, Any] = {
@@ -5310,31 +5586,16 @@ def train_grpo(
     )
     eval_loops = eval_loops_list[0] if eval_loops_list else loop_max
 
-    model.set_grad_checkpointing(ckpt_mode)
+    ckpt_mode, _eff_ckpt_trigger_r, _eff_ckpt_from_loop = _configure_grad_checkpointing(
+        model,
+        cfg,
+        ckpt_mode,
+        ckpt_trigger_r=int(getattr(args, "ckpt_trigger_r", 4)),
+        ckpt_from_loop=int(getattr(args, "ckpt_from_loop", 3)),
+    )
     model.set_sdpa_backend(args.sdpa_backend)
     model.set_fused_ops(not args.no_fused_ops)
     model.to(device)
-    # P0-2: optional FP8 linear training for GRPO (new wiring). Conversion runs
-    # after .to(device) so the sm_89 guard sees the real device. NOTE: fp8
-    # checkpoint RESUME into GRPO is not wired (loads happen pre-conversion);
-    # start from a bf16 Stage-1 checkpoint or use train.py/train_kd.py for fp8
-    # resume runs.
-    if bool(getattr(args, "fp8", False)):
-        grpo_fp8_backend = str(getattr(args, "fp8_backend", "torchao"))
-        grpo_fp8_recipe = str(getattr(args, "fp8_recipe", "auto"))
-        if grpo_fp8_recipe == "auto":
-            grpo_fp8_recipe = recommend_fp8_recipe(
-                bool(getattr(cfg, "is_looped", False)),
-                int(getattr(cfg, "default_num_loops", 1)),
-            )
-        fp8_stats = apply_fp8_training(model, recipe=grpo_fp8_recipe, fp8_backend=grpo_fp8_backend, dw_mode=resolve_fp8_dw_mode(getattr(args, "fp8_dw_mode", "bf16")))
-        print(
-            f"[grpo-fp8] backend={grpo_fp8_backend} recipe={grpo_fp8_recipe} "
-            f"converted={fp8_stats['converted']} skipped={fp8_stats['skipped']}",
-            flush=True,
-        )
-        refresh_fp8_weights(model)
-    param_counts = count_parameters(model)
 
     if tokenizer is None:
         tokenizer = load_qwen_tokenizer(cfg.tokenizer_name)
@@ -5496,7 +5757,7 @@ def train_grpo(
             # Ref cfg parity: mirror policy CLI overrides and loop-slot extension.
             _apply_grpo_cfg_overrides(ref_cfg)
             ref_model = build_model(ref_cfg, load_canon_from_tokenizer=False)
-            ref_model.load_state_dict(dict(init_payload["model_state_dict"]), strict=True)
+            _load_model_state_dict_v5_compat(ref_model, init_payload["model_state_dict"])
             ref_prev_max = (
                 int(ref_cfg.max_trained_loops)
                 if int(getattr(ref_cfg, "max_trained_loops", 0) or 0) > 0
@@ -5527,7 +5788,7 @@ def train_grpo(
             ref_cfg.engram_dropout = 0.0
             _apply_grpo_cfg_overrides(ref_cfg)
             ref_model = build_model(ref_cfg, load_canon_from_tokenizer=False)
-            ref_model.load_state_dict(dict(ref_payload["model_state_dict"]), strict=True)
+            _load_model_state_dict_v5_compat(ref_model, ref_payload["model_state_dict"])
             ref_prev_max = (
                 int(ref_cfg.max_trained_loops)
                 if int(getattr(ref_cfg, "max_trained_loops", 0) or 0) > 0
@@ -5555,6 +5816,31 @@ def train_grpo(
                 share_engram=False,
             )
 
+    # P1-15: apply FP8 linear training AFTER build_frozen_ref_model so the frozen
+    # reference model never receives FP8-wrapped modules/buffers, and BEFORE
+    # build_optimizer so optimizer param groups bind the converted weights.
+    if bool(getattr(args, "fp8", False)):
+        grpo_fp8_backend = str(getattr(args, "fp8_backend", "torchao"))
+        grpo_fp8_recipe = str(getattr(args, "fp8_recipe", "auto"))
+        if grpo_fp8_recipe == "auto":
+            grpo_fp8_recipe = recommend_fp8_recipe(
+                bool(getattr(cfg, "is_looped", False)),
+                int(getattr(cfg, "default_num_loops", 1)),
+            )
+        fp8_stats = apply_fp8_training(
+            model,
+            recipe=grpo_fp8_recipe,
+            fp8_backend=grpo_fp8_backend,
+            dw_mode=resolve_fp8_dw_mode(getattr(args, "fp8_dw_mode", "bf16")),
+        )
+        print(
+            f"[grpo-fp8] backend={grpo_fp8_backend} recipe={grpo_fp8_recipe} "
+            f"converted={fp8_stats['converted']} skipped={fp8_stats['skipped']}",
+            flush=True,
+        )
+        refresh_fp8_weights(model)
+    param_counts = count_parameters(model)
+
     # P0-14: freeze Engram EMA zero-mean statistics on both policy and reference so
     # rollout old_logp == teacher-forced new_logp and ref_model stays strictly stationary.
     for _m_ema in (model, ref_model):
@@ -5562,11 +5848,24 @@ def train_grpo(
         if _eng_ema is not None and hasattr(_eng_ema, "set_ema_update_active"):
             _eng_ema.set_ema_update_active(False)
 
-    if args.engram_lr_mult == 0.0:
-        engram_mod = getattr(model, "engram_table", None)
-        if engram_mod is not None:
-            for p in engram_mod.parameters():
-                p.requires_grad_(False)
+    eff_engram_uni_lr_mult = _apply_engram_table_freeze(
+        model,
+        float(args.engram_lr_mult),
+        getattr(args, "engram_uni_lr_mult", None),
+    )
+
+    _opt_extra_kw: dict[str, Any] = {}
+    try:
+        _opt_sig_params = inspect.signature(build_optimizer).parameters
+    except (TypeError, ValueError):
+        _opt_sig_params = {}
+    _opt_has_var_kw = any(
+        p.kind == inspect.Parameter.VAR_KEYWORD for p in _opt_sig_params.values()
+    )
+    if "engram_uni_lr_mult" in _opt_sig_params or _opt_has_var_kw:
+        _opt_extra_kw["engram_uni_lr_mult"] = eff_engram_uni_lr_mult
+    if "engram_lazy_lion" in _opt_sig_params or _opt_has_var_kw:
+        _opt_extra_kw["engram_lazy_lion"] = bool(getattr(args, "engram_lazy_lion", False))
 
     optimizer = build_optimizer(
         model,
@@ -5583,6 +5882,7 @@ def train_grpo(
         engram_ple_lr_mult=float(getattr(args, "engram_ple_lr_mult", 0.1)),
         loop_ctrl_lr_mult=float(getattr(args, "loop_ctrl_lr_mult", 1.0)),
         engram_sparse_adamw=bool(getattr(args, "engram_sparse_adamw", False)),
+        **_opt_extra_kw,
     )
     # Device-side non-finite skip: optimizers whose step() accepts found_inf
     # (MuonAdamW) no-op a non-finite step exactly, with zero host syncs, so the
@@ -5591,20 +5891,35 @@ def train_grpo(
     _raw_grpo_init = unwrap_model(model)
     _oec_fn = getattr(_raw_grpo_init, "center_output_embeddings_", None)
     _oec_takes_skip = callable(_oec_fn) and ("skip" in inspect.signature(_oec_fn).parameters)
+    _quad_proj_fn = getattr(_raw_grpo_init, "project_quad_c_det_", None)
+    _quad_proj_takes_skip = callable(_quad_proj_fn) and (
+        "skip" in inspect.signature(_quad_proj_fn).parameters
+    )
 
     start_step = 0
     tokens_seen = 0
     if resume_payload is not None:
-        saved_opt_sd = resume_payload.get("optimizer_state_dict")
-        if saved_opt_sd is not None:
-            opt_status = load_optimizer_state_compat(
-                optimizer,
-                saved_opt_sd,
-                unwrap_model(model),
-                saved_model_sd=resume_payload.get("model_state_dict"),
+        # P0-13: fail closed on weights-only checkpoints or missing/invalid optimizer
+        # state instead of silently falling back to a cold optimizer.
+        if bool(resume_payload.get("weights_only_checkpoint")):
+            raise ValueError(
+                f"Cannot --resume from weights-only checkpoint {resume_path} "
+                "(weights_only_checkpoint=True; optimizer state was omitted). "
+                "Start a fresh run with --ckpt instead."
             )
-        else:
-            opt_status = "fresh (no optimizer_state_dict in checkpoint)"
+        saved_opt_sd = resume_payload.get("optimizer_state_dict")
+        if not isinstance(saved_opt_sd, dict):
+            raise ValueError(
+                f"Cannot --resume from checkpoint {resume_path}: missing or invalid "
+                f"'optimizer_state_dict' (got {type(saved_opt_sd).__name__}). "
+                "Start a fresh run with --ckpt instead of resetting optimizer state."
+            )
+        opt_status = load_optimizer_state_compat(
+            optimizer,
+            saved_opt_sd,
+            unwrap_model(model),
+            saved_model_sd=resume_payload.get("model_state_dict"),
+        )
         if scaler.is_enabled() and resume_payload.get("scaler_state_dict") is not None:
             scaler.load_state_dict(resume_payload["scaler_state_dict"])
         start_step = int(resume_payload.get("step", 0))
@@ -5855,6 +6170,11 @@ def train_grpo(
         "loop_min": int(loop_min),
         "loop_max": int(loop_max),
         "engram_lr_mult": float(args.engram_lr_mult),
+        "engram_uni_lr_mult": (
+            float(args.engram_uni_lr_mult)
+            if getattr(args, "engram_uni_lr_mult", None) is not None
+            else None
+        ),
         "embed_lr_mult": float(getattr(args, "embed_lr_mult", 0.15)),
         "engram_ple_lr_mult": float(getattr(args, "engram_ple_lr_mult", 0.1)),
         "loop_ctrl_lr_mult": float(getattr(args, "loop_ctrl_lr_mult", 1.0)),
@@ -5868,7 +6188,7 @@ def train_grpo(
         "jsonl_prob": float(args.jsonl_prob),
         "curriculum": str(getattr(args, "curriculum", "tiered")),
         "holdout_frac": float(holdout_frac),
-        "use_fused_logprob": str(getattr(args, "use_fused_logprob", "off")),
+        "use_fused_logprob": str(getattr(args, "use_fused_logprob", "auto")),
         "ema_curriculum": bool(ema_curriculum is not None),
         "conformal_decay_floor": getattr(cfg, "conformal_decay_floor", None),
         "engram_pre_coda_loop_decay": getattr(cfg, "engram_pre_coda_loop_decay", None),
@@ -6440,12 +6760,15 @@ def train_grpo(
                     use_oec_grpo = bool(getattr(cfg, "use_oec", False)) and hasattr(
                         raw_ep_model, "center_output_embeddings_"
                     )
+                    ep_took_step = False
+                    ep_skip_tensor: Optional[torch.Tensor] = None
                     if scaler.is_enabled():
                         scale_before = scaler.get_scale()
                         scaler.step(optimizer)
                         scaler.update()
                         if scaler.get_scale() >= scale_before:
                             step_did_opt = True
+                            ep_took_step = True
                             real_steps_t.add_(1.0)
                             if use_oec_grpo:
                                 if _oec_takes_skip:
@@ -6456,6 +6779,8 @@ def train_grpo(
                         if _step_takes_found_inf:
                             optimizer.step(found_inf=step_nonfinite)
                             step_did_opt = True
+                            ep_took_step = True
+                            ep_skip_tensor = step_nonfinite
                             if use_oec_grpo:
                                 if _oec_takes_skip:
                                     raw_ep_model.center_output_embeddings_(skip=step_nonfinite)
@@ -6472,12 +6797,31 @@ def train_grpo(
                         else:
                             optimizer.step()
                             step_did_opt = True
+                            ep_took_step = True
                             real_steps_t.add_(1.0)
                             if use_oec_grpo:
                                 if _oec_takes_skip:
                                     raw_ep_model.center_output_embeddings_(skip=None)
                                 else:
                                     raw_ep_model.center_output_embeddings_()
+                    # P1-15: refresh cached FP8 weights and project quad_c_det_
+                    # BETWEEN GRPO epochs on non-skipped steps so epoch_idx >= 1
+                    # never runs against stale FP8 caches or unprojected quad_c_det.
+                    if ep_took_step and (epoch_idx + 1 < grpo_epochs):
+                        ep_is_real = True
+                        if ep_skip_tensor is not None:
+                            if bool(getattr(args, "fp8", False)) or (
+                                getattr(raw_ep_model, "quad_c_det", None) is not None
+                                and not _quad_proj_takes_skip
+                            ):
+                                ep_is_real = not bool(ep_skip_tensor.item())
+                        if getattr(raw_ep_model, "quad_c_det", None) is not None:
+                            if ep_skip_tensor is not None and _quad_proj_takes_skip:
+                                raw_ep_model.project_quad_c_det_(skip=ep_skip_tensor)
+                            elif ep_is_real:
+                                raw_ep_model.project_quad_c_det_()
+                        if bool(getattr(args, "fp8", False)) and ep_is_real:
+                            refresh_fp8_weights(model)
                 else:
                     optimizer.zero_grad(set_to_none=True)
 
