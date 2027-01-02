@@ -529,12 +529,13 @@ def test_l4_train_sft_no_pack_passes_dynamic_true_to_compile(monkeypatch):
     )
     assert captured[-1]["dynamic"] is True
 
-    # CUDAGraph-backed modes warn and fall back cleanly instead of failing.
+    # CUDAGraph-backed modes warn and downgrade to non-cudagraph dynamic=True.
     with pytest.warns(UserWarning, match="dynamic"):
         train_sft._compile_sft_model(
             model, SimpleNamespace(pack=False, compile_mode="reduce-overhead")
         )
-    assert captured[-1]["dynamic"] is None
+    assert captured[-1]["mode"] == "default"
+    assert captured[-1]["dynamic"] is True
 
     # --pack keeps static shape compilation (seq_len is fixed).
     train_sft._compile_sft_model(model, SimpleNamespace(pack=True, compile_mode="default"))
@@ -542,6 +543,6 @@ def test_l4_train_sft_no_pack_passes_dynamic_true_to_compile(monkeypatch):
 
     src = _read("train_sft.py")
     assert "model = _compile_sft_model(model, args)" in src
-    body = _fn_src(src, "_compile_sft_model")
+    body = _fn_src(src, "_resolve_sft_compile_config")
     assert "dynamic = True" in body
     assert "not pack" in body

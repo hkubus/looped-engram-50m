@@ -33,6 +33,7 @@ Safe-merge guards (exclusive-fact retention):
 from __future__ import annotations
 
 import argparse
+import inspect
 import json
 import math
 import os
@@ -97,6 +98,96 @@ def is_engram_table_key(key: str) -> bool:
     return k.startswith("engram_table.") or ".engram_table." in k
 
 
+def is_engram_ema_key(key: str) -> bool:
+    """True for EngramTableV4 running-EMA zero-mean buffers (not fact rows)."""
+    if not is_engram_table_key(key):
+        return False
+    tail = str(key).rsplit(".", 1)[-1]
+    return tail.startswith("ema_mean_") or tail == "ema_steps"
+
+
+def is_engram_ema_steps_key(key: str) -> bool:
+    """True for the scalar EngramTableV4 EMA step counter buffer."""
+    if not is_engram_table_key(key):
+        return False
+    return str(key).rsplit(".", 1)[-1] == "ema_steps"
+
+
+def is_engram_uni_key(key: str) -> bool:
+    """True for the dense unigram embedding tensor inside EngramTableV4."""
+    if not is_engram_table_key(key):
+        return False
+    k = str(key)
+    return ".engram_uni." in k or k.endswith(".engram_uni")
+
+
+# P0-01: Optional training-only auxiliary head keys that may be present in Stage-1/2
+# checkpoints (e.g. v5 loop_mtp_weight=0.05) and absent in Stage-3 SFT checkpoints.
+_OPTIONAL_AUX_KEYS: frozenset[str] = frozenset({"loop_mtp_proj.weight"})
+
+# P0-08: Basis / lookup-table buffers that MUST match exactly across merged sources.
+# Merging across a folded vs unfolded HadaSmooth basis produces 0.5*W*(I + H) (50%
+# rank collapse), and merging across mismatched Spelling Bee byte tables corrupts
+# token-to-byte alignment.
+_BASIS_STRICT_BUFFER_KEYS: frozenset[str] = frozenset(
+    {
+        "_hadasmooth_folded",
+        "_sb_has_table",
+        "_sb_byte_ids",
+        "_sb_byte_mask",
+        "sb_byte_ids",
+        "sb_byte_mask",
+    }
+)
+
+
+def _is_strict_basis_buffer_key(key: str) -> bool:
+    k = str(key)
+    tail = k.rsplit(".", 1)[-1]
+    return (
+        k in _BASIS_STRICT_BUFFER_KEYS
+        or tail in _BASIS_STRICT_BUFFER_KEYS
+        or tail.startswith("_sb_")
+    )
+
+
+def _call_key_weight_fn(
+    key_weight_fn: Optional[Callable[..., Optional[Sequence[float]]]],
+    key: str,
+    tensor: Any = None,
+) -> Optional[Sequence[float]]:
+    """Invoke key_weight_fn passing actual tensor when accepted (backward-compatible)."""
+    if key_weight_fn is None:
+        return None
+    takes_tensor = getattr(key_weight_fn, "_takes_tensor", None)
+    if takes_tensor is None:
+        try:
+            sig = inspect.signature(key_weight_fn)
+            pos_params = [
+                p
+                for p in sig.parameters.values()
+                if p.kind
+                in (
+                    inspect.Parameter.POSITIONAL_ONLY,
+                    inspect.Parameter.POSITIONAL_OR_KEYWORD,
+                )
+            ]
+            has_varargs = any(
+                p.kind == inspect.Parameter.VAR_POSITIONAL
+                for p in sig.parameters.values()
+            )
+            takes_tensor = has_varargs or len(pos_params) >= 2
+        except (TypeError, ValueError):
+            takes_tensor = False
+        try:
+            setattr(key_weight_fn, "_takes_tensor", takes_tensor)
+        except Exception:
+            pass
+    if takes_tensor:
+        return key_weight_fn(key, tensor)
+    return key_weight_fn(key)
+
+
 def is_engram_ple_key(key: str) -> bool:
     """True for an EngramPLESite module tensor (gate_proj / out_proj / h_norm)."""
     if is_engram_table_key(key):
@@ -123,6 +214,7 @@ _NON_BACKBONE_MATRIX_SUBSTRINGS = (
     "tok_emb",
     "emb_proj",
     "vocab_bias",
+    "lm_head_bias",
     "norm",
     "step_cond",
     "v_res_lambdas",
@@ -130,6 +222,16 @@ _NON_BACKBONE_MATRIX_SUBSTRINGS = (
     "delta_gate",
     "delta_loop_scale",
     "delta_erasure",
+    "x0r_beta",
+    "da_bias",
+    "moa_router",
+    "sink_logit",
+    "ssmax_s",
+    "head_shortlist",
+    "spelling_bee_",
+    "loop_mtp_proj",
+    "hadasmooth",
+    "_sb_",
     "loop_step_emb",
     "loop_attn_scales",
     "loop_ffn_scales",
@@ -137,6 +239,7 @@ _NON_BACKBONE_MATRIX_SUBSTRINGS = (
     "loop_gate_temp",
     "quad_c_det",
     "attn_gate",
+    "attn.gate_proj",
     "prelude_gate",
     "canon_",
 )
@@ -145,8 +248,8 @@ _NON_BACKBONE_MATRIX_SUBSTRINGS = (
 def is_backbone_matrix_key(key: str, tensor: Any) -> bool:
     """True for plain 2D backbone matrices eligible for SLERP/TIES/DARE (B3).
 
-    Norms, embeddings, Engram modules, loop controls, attention gates and
-    canonical convs stay on the component linear/WiSE-FT rules.
+    Norms, embeddings, Engram modules, loop controls, attention gates, v5 routers/
+    shortlist/spelling-bee/aux heads, and canonical convs stay on linear rules.
     """
     if is_engram_key(key):
         return False
@@ -181,6 +284,12 @@ def _is_loop_ctrl_key(key: str) -> bool:
         or n.startswith("delta_loop_scale")
         or ".delta_loop_scale" in n
         or "delta_erasure" in n
+        or n.startswith("x0r_beta")
+        or ".x0r_beta" in n
+        or n.startswith("da_bias")
+        or ".da_bias" in n
+        or n.startswith("moa_router.")
+        or ".moa_router." in n
         or "v_res_lambdas" in n
         or n.startswith("loop_step_emb.")
         or n.startswith("loop_attn_scales")
@@ -197,8 +306,9 @@ def classify_component_group(key: str, tensor: Any = None) -> str:
 
     Groups: ``engram_table`` (sparse table), ``engram_ple`` (PLE site adapter),
     ``head`` (tied/output head, embeddings projection, vocab bias, quad_c_det,
-    final norm), ``loop_ctrl`` (loop conditioning/DeltaLoop controls), ``backbone``
-    (plain 2D backbone matrices), or ``other`` for unclassified tensors.
+    head_shortlist, spelling_bee_emb, final norm), ``loop_ctrl`` (loop
+    conditioning/DeltaLoop/DepthAttn/X0R/LC-MoA controls), ``backbone``
+    (plain 2D backbone matrices), or ``other`` for unclassified/scalar tensors.
     """
     if is_engram_table_key(key):
         return "engram_table"
@@ -209,7 +319,10 @@ def classify_component_group(key: str, tensor: Any = None) -> str:
         "tok_emb" in lk
         or "emb_proj" in lk
         or "vocab_bias" in lk
+        or "lm_head_bias" in lk
         or "quad_c_det" in lk
+        or "head_shortlist" in lk
+        or "spelling_bee_emb" in lk
         or "final_norm" in lk
         or lk.endswith("ln_f.weight")
         or lk.endswith("ln_f.bias")
@@ -226,7 +339,14 @@ def classify_component_group(key: str, tensor: Any = None) -> str:
             "embedding",
             ".bias",
             "attn_gate",
+            "attn.gate_proj",
             "canon_",
+            "sink_logit",
+            "ssmax_s",
+            "spelling_bee_",
+            "hadasmooth",
+            "_sb_",
+            "loop_mtp_proj",
         )
     ):
         return "other"
@@ -234,14 +354,14 @@ def classify_component_group(key: str, tensor: Any = None) -> str:
 
 
 class _NamedGroupPattern:
-    """Regex-like matcher for a named component group (``.search(key)`` API)."""
+    """Regex-like matcher for a named component group (``.search(key, tensor=None)`` API)."""
 
     def __init__(self, group: str) -> None:
         self.group = group
         self.pattern = group
 
-    def search(self, key: str) -> bool:
-        return classify_component_group(key, None) == self.group
+    def search(self, key: str, tensor: Any = None) -> bool:
+        return classify_component_group(key, tensor) == self.group
 
     def __repr__(self) -> str:
         return f"_NamedGroupPattern({self.group!r})"
@@ -605,9 +725,9 @@ def engram_exclusive_retention(
     if chunk_rows < 1:
         raise ValueError(f"chunk_rows must be >= 1, got {chunk_rows}")
 
-    def _key_weights(key: str) -> list[float]:
+    def _key_weights(key: str, tensor: Any = None) -> list[float]:
         if key_weight_fn is not None:
-            kw = key_weight_fn(key)
+            kw = _call_key_weight_fn(key_weight_fn, key, tensor)
             if kw is not None:
                 return normalize_weights(kw, n)
         return norm_w
@@ -619,8 +739,13 @@ def engram_exclusive_retention(
     exempt_one_hot_keys = 0
     exempt_one_hot_rows = 0
     for key, ref in source_sds[0].items():
-        # Table-only retention: PLE gate/out/norm tensors are adapters, not facts.
-        if not is_engram_table_key(key) or not isinstance(ref, torch.Tensor):
+        # Table-only retention: PLE adapters and running-EMA stats (ema_mean_*/ema_steps)
+        # are not Engram fact rows and must be excluded from the probe (P1-12).
+        if (
+            not is_engram_table_key(key)
+            or is_engram_ema_key(key)
+            or not isinstance(ref, torch.Tensor)
+        ):
             continue
         if not ref.is_floating_point():
             continue  # int64 buffers (canon_table) carry no averaged knowledge
@@ -646,7 +771,7 @@ def engram_exclusive_retention(
         merged_t = merged_sd[key].detach()
         if merged_t.shape != ref.shape:
             continue
-        eff_w = _key_weights(key)
+        eff_w = _key_weights(key, ref)
         source_weights_by_key[key] = [round(w, 6) for w in eff_w]
         nonzero_srcs = [i for i, w in enumerate(eff_w) if w > 0.0]
         one_hot_nonbase = (
@@ -814,18 +939,22 @@ def merge_state_dicts(
     state_dicts: Sequence[dict[str, torch.Tensor]],
     weights: Optional[Sequence[float]] = None,
     *,
-    key_weight_fn: Optional[Callable[[str], Optional[Sequence[float]]]] = None,
+    key_weight_fn: Optional[Callable[..., Optional[Sequence[float]]]] = None,
     merge_method: str = "linear",
     dare_p: float = 0.1,
     ties_density: float = 0.2,
     dare_seed: int = 0,
+    dropped_aux_keys_out: Optional[list[str]] = None,
 ) -> dict[str, torch.Tensor]:
     """Weighted average of N model state dicts in float32, preserving dtypes and non-float buffers.
 
     `key_weight_fn` optionally returns per-key replacement weights (same length as
     `state_dicts`, normalized internally); keys returning None use the global
     weights. For non-floating buffers a one-hot override selects the source index
-    to copy verbatim (used by --keep-engram-from).
+    to copy verbatim (used by --keep-engram-from). Optional training-only aux keys
+    (`_OPTIONAL_AUX_KEYS`) absent from any source are dropped with an explicit
+    warning. Basis/table buffers (`_hadasmooth_folded`, `_sb_*`) fail closed on
+    any mismatch across sources.
     """
     _get_torch()
     n = len(state_dicts)
@@ -848,33 +977,74 @@ def merge_state_dicts(
 
     base_sd = state_dicts[0]
     base_keys = set(base_sd.keys())
+    dropped_optional: set[str] = set()
     for idx, sd in enumerate(state_dicts[1:], start=1):
         keys = set(sd.keys())
         if keys != base_keys:
-            missing = sorted(base_keys - keys)
-            extra = sorted(keys - base_keys)
-            raise ValueError(
-                f"State dict key mismatch at index {idx}: missing={missing[:5]}, extra={extra[:5]}"
-            )
+            missing_all = base_keys - keys
+            extra_all = keys - base_keys
+            opt_miss = missing_all & _OPTIONAL_AUX_KEYS
+            opt_extra = extra_all & _OPTIONAL_AUX_KEYS
+            bad_missing = sorted(missing_all - opt_miss)
+            bad_extra = sorted(extra_all - opt_extra)
+            if bad_missing or bad_extra:
+                raise ValueError(
+                    f"State dict key mismatch at index {idx}: missing={bad_missing[:5]}, extra={bad_extra[:5]}"
+                )
+            dropped_optional.update(opt_miss)
+            dropped_optional.update(opt_extra)
+    if dropped_optional:
+        dropped_sorted = sorted(dropped_optional)
+        warnings.warn(
+            f"Dropping optional training-only aux key(s) absent from at least one "
+            f"source checkpoint: {dropped_sorted}",
+            RuntimeWarning,
+            stacklevel=2,
+        )
+        if dropped_aux_keys_out is not None:
+            dropped_aux_keys_out.extend(dropped_sorted)
 
     merged: dict[str, torch.Tensor] = {}
     for k, ref_t in base_sd.items():
+        if k in dropped_optional:
+            continue
         if not isinstance(ref_t, torch.Tensor):
+            if _is_strict_basis_buffer_key(k):
+                for idx, sd in enumerate(state_dicts[1:], start=1):
+                    if sd[k] != ref_t:
+                        raise ValueError(
+                            f"Basis/table buffer mismatch for {k!r} at checkpoint {idx}: "
+                            f"{sd[k]!r} != {ref_t!r}; refusing to merge across incompatible bases."
+                        )
             merged[k] = ref_t
             continue
         for idx, sd in enumerate(state_dicts[1:], start=1):
             other_t = sd[k]
-            if other_t.shape != ref_t.shape:
+            if not isinstance(other_t, torch.Tensor) or other_t.shape != ref_t.shape:
+                shape = tuple(other_t.shape) if isinstance(other_t, torch.Tensor) else type(other_t).__name__
                 raise ValueError(
                     f"Shape mismatch for tensor {k!r} at index {idx}: "
-                    f"{tuple(other_t.shape)} != {tuple(ref_t.shape)}"
+                    f"{shape} != {tuple(ref_t.shape)}"
                 )
+            if _is_strict_basis_buffer_key(k):
+                if not torch.equal(other_t.detach().cpu(), ref_t.detach().cpu()):
+                    raise ValueError(
+                        f"Basis/table buffer mismatch for {k!r} at checkpoint {idx}: "
+                        "refusing to merge across incompatible HadaSmooth/SpellingBee bases."
+                    )
 
-        key_w = key_weight_fn(k) if key_weight_fn is not None else None
+        key_w = _call_key_weight_fn(key_weight_fn, k, ref_t)
         if key_w is not None:
             key_w = normalize_weights(key_w, n)
 
         if ref_t.is_floating_point():
+            if is_engram_ema_steps_key(k):
+                # P1-12: EMA step counters are monotone counts, never fractionally averaged.
+                stacked = torch.stack(
+                    [sd[k].to(dtype=torch.float32) for sd in state_dicts], dim=0
+                )
+                merged[k] = stacked.max(dim=0).values.to(dtype=ref_t.dtype)
+                continue
             use_w = key_w if key_w is not None else norm_w
             if method != "linear" and is_backbone_matrix_key(k, ref_t):
                 tensors = [sd[k] for sd in state_dicts]
@@ -908,6 +1078,11 @@ def merge_state_dicts(
                 if idx == src_idx:
                     continue
                 if not torch.equal(sd[k], ref_t):
+                    if _is_strict_basis_buffer_key(k):
+                        raise ValueError(
+                            f"Basis/table buffer mismatch for {k!r} at checkpoint {idx}: "
+                            "refusing to merge across incompatible HadaSmooth/SpellingBee bases."
+                        )
                     warnings.warn(
                         f"Non-floating buffer {k!r} differs at checkpoint {idx}; keeping "
                         f"checkpoint {src_idx} buffer.",
@@ -973,6 +1148,27 @@ _STRUCTURAL_CONFIG_KEYS: tuple[str, ...] = (
     "eot_token_ids",
     "conformal_decay_floor",
     "engram_pre_coda_loop_decay",
+    # P0-08: all 20 v5 structural architecture keys (exact defaults from config.py).
+    "split_qkv_gate_proj",
+    "deltaloop_v5",
+    "use_proj_spheretnorm",
+    "conformal_g2_stationary",
+    "use_x0r",
+    "use_depth_attention",
+    "use_sink_logit",
+    "use_ssmax",
+    "prope_fraction",
+    "use_hadasmooth",
+    "use_oec",
+    "use_spelling_bee",
+    "engram_d_uni",
+    "engram_pre_proj_ple",
+    "engram_pre_coda_site",
+    "engram_ema_zero_mean",
+    "use_lc_moa",
+    "use_unit_rms_norm",
+    "use_tiered_quad_head",
+    "tiered_quad_k",
 )
 
 # Training-only regularization/loss knobs: these do NOT change weight shapes or
@@ -986,6 +1182,10 @@ _TRAINING_ONLY_CONFIG_KEYS: tuple[str, ...] = (
     "engram_dropout",
     "z_loss_weight",
     "engram_freq_mask_tau",
+    # P0-08: v5 training-only loss/optimizer keys.
+    "dispersion_loss_weight",
+    "loop_mtp_weight",
+    "engram_split_uni_optim",
 )
 
 _DEFAULT_STRUCTURAL_VALUES: dict[str, Any] = {
@@ -1022,6 +1222,30 @@ _DEFAULT_STRUCTURAL_VALUES: dict[str, Any] = {
     "conformal_decay_floor": 0.0,
     "engram_pre_coda_loop_decay": None,
     "engram_freq_mask_tau": 8,
+    # P0-08: exact v5 defaults from config.py ModelConfig.
+    "split_qkv_gate_proj": False,
+    "deltaloop_v5": False,
+    "use_proj_spheretnorm": False,
+    "conformal_g2_stationary": False,
+    "use_x0r": False,
+    "use_depth_attention": False,
+    "use_sink_logit": False,
+    "use_ssmax": False,
+    "prope_fraction": 1.0,
+    "use_hadasmooth": False,
+    "use_oec": False,
+    "use_spelling_bee": False,
+    "engram_d_uni": 0,
+    "engram_pre_proj_ple": False,
+    "engram_pre_coda_site": True,
+    "engram_ema_zero_mean": False,
+    "use_lc_moa": False,
+    "use_unit_rms_norm": False,
+    "use_tiered_quad_head": False,
+    "tiered_quad_k": 8192,
+    "dispersion_loss_weight": 0.0,
+    "loop_mtp_weight": 0.0,
+    "engram_split_uni_optim": False,
 }
 
 _FORWARD_FUNCTION_CONFIG_KEYS: tuple[str, ...] = (
@@ -1244,16 +1468,35 @@ def _validate_state_dict_shapes(
     sd: dict[str, torch.Tensor],
     idx: int,
     base_keys: set[str],
-) -> None:
+    dropped_optional: Optional[set[str]] = None,
+) -> set[str]:
     keys = set(sd.keys())
+    newly_dropped: set[str] = set()
     if keys != base_keys:
-        missing = sorted(base_keys - keys)
-        extra = sorted(keys - base_keys)
-        raise ValueError(
-            f"State dict key mismatch at index {idx}: missing={missing[:5]}, extra={extra[:5]}"
-        )
+        missing_all = base_keys - keys
+        extra_all = keys - base_keys
+        opt_miss = missing_all & _OPTIONAL_AUX_KEYS
+        opt_extra = extra_all & _OPTIONAL_AUX_KEYS
+        bad_missing = sorted(missing_all - opt_miss)
+        bad_extra = sorted(extra_all - opt_extra)
+        if bad_missing or bad_extra:
+            raise ValueError(
+                f"State dict key mismatch at index {idx}: missing={bad_missing[:5]}, extra={bad_extra[:5]}"
+            )
+        newly_dropped.update(opt_miss)
+        newly_dropped.update(opt_extra)
+        if dropped_optional is not None:
+            dropped_optional.update(newly_dropped)
+    skip_keys = (dropped_optional or set()) | newly_dropped
     for k, ref_t in base_sd.items():
+        if k in skip_keys:
+            continue
         if not isinstance(ref_t, torch.Tensor):
+            if _is_strict_basis_buffer_key(k) and sd[k] != ref_t:
+                raise ValueError(
+                    f"Basis/table buffer mismatch for {k!r} at index {idx}: "
+                    f"{sd[k]!r} != {ref_t!r}; refusing to merge across incompatible bases."
+                )
             continue
         other_t = sd[k]
         if not isinstance(other_t, torch.Tensor) or other_t.shape != ref_t.shape:
@@ -1262,12 +1505,19 @@ def _validate_state_dict_shapes(
                 f"Shape mismatch for tensor {k!r} at index {idx}: "
                 f"{shape} != {tuple(ref_t.shape)}"
             )
+        if _is_strict_basis_buffer_key(k):
+            if not torch.equal(other_t.detach().cpu(), ref_t.detach().cpu()):
+                raise ValueError(
+                    f"Basis/table buffer mismatch for {k!r} at index {idx}: "
+                    "refusing to merge across incompatible HadaSmooth/SpellingBee bases."
+                )
+    return newly_dropped
 
 
 def _stream_soup_state_dicts(
     paths: Sequence[Path],
     norm_w: Sequence[float],
-    key_weight_fn: Optional[Callable[[str], Optional[Sequence[float]]]],
+    key_weight_fn: Optional[Callable[..., Optional[Sequence[float]]]],
     *,
     merge_method: str,
     dare_p: float,
@@ -1287,6 +1537,7 @@ def _stream_soup_state_dicts(
     method = str(merge_method).lower()
     base_sd, base_meta = _load_checkpoint_payload(paths[0])
     base_keys = set(base_sd.keys())
+    dropped_optional: set[str] = set()
     bad = _find_nonfinite_keys(base_sd)
     if bad:
         raise RetentionGateError(
@@ -1294,8 +1545,8 @@ def _stream_soup_state_dicts(
             f"corrupted weights"
         )
     key_weights: dict[str, list[float]] = {}
-    for k in base_sd:
-        kw = key_weight_fn(k) if key_weight_fn is not None else None
+    for k, ref_v in base_sd.items():
+        kw = _call_key_weight_fn(key_weight_fn, k, ref_v)
         key_weights[k] = normalize_weights(kw, n) if kw is not None else list(norm_w)
 
     float_keys = [
@@ -1303,6 +1554,10 @@ def _stream_soup_state_dicts(
         for k, v in base_sd.items()
         if isinstance(v, torch.Tensor) and v.is_floating_point()
     ]
+    ema_steps_keys = {k for k in float_keys if is_engram_ema_steps_key(k)}
+    ema_steps_max = {
+        k: base_sd[k].to(dtype=torch.float32).clone() for k in ema_steps_keys
+    }
     nonfloat_keys = [
         k
         for k, v in base_sd.items()
@@ -1316,7 +1571,7 @@ def _stream_soup_state_dicts(
     probe_keys = [
         k
         for k in float_keys
-        if is_engram_table_key(k) and base_sd[k].dim() > 0
+        if is_engram_table_key(k) and not is_engram_ema_key(k) and base_sd[k].dim() > 0
     ]
     engram_identical = True
     backbone_keys = {k for k in float_keys if is_backbone_matrix_key(k, base_sd[k])}
@@ -1326,14 +1581,24 @@ def _stream_soup_state_dicts(
     def _process_common(idx: int, sd: dict[str, torch.Tensor], path: Path) -> None:
         nonlocal engram_identical
         if idx > 0:
-            _validate_state_dict_shapes(base_sd, sd, idx, base_keys)
-            bad_keys = _find_nonfinite_keys(sd)
+            _validate_state_dict_shapes(
+                base_sd, sd, idx, base_keys, dropped_optional=dropped_optional
+            )
+            bad_keys = [k for k in _find_nonfinite_keys(sd) if k not in dropped_optional]
             if bad_keys:
                 raise RetentionGateError(
                     f"non-finite (NaN/Inf) values in {path} tensors {bad_keys[:5]}; "
                     f"refusing to merge corrupted weights"
                 )
+        for k in ema_steps_keys:
+            if k in dropped_optional or k not in sd:
+                continue
+            ema_steps_max[k] = torch.maximum(
+                ema_steps_max[k], sd[k].to(dtype=torch.float32)
+            )
         for k in nonfloat_keys:
+            if k in dropped_optional or k not in sd:
+                continue
             info = nonfloat_info[k]
             t = sd[k]
             src_idx = info["src_idx"]
@@ -1341,6 +1606,11 @@ def _stream_soup_state_dicts(
                 info["value"] = t.clone()
                 for prev_idx, prev_t in info["pending"]:
                     if not torch.equal(prev_t, info["value"]):
+                        if _is_strict_basis_buffer_key(k):
+                            raise ValueError(
+                                f"Basis/table buffer mismatch for {k!r} at checkpoint {prev_idx}: "
+                                "refusing to merge across incompatible HadaSmooth/SpellingBee bases."
+                            )
                         warnings.warn(
                             f"Non-floating buffer {k!r} differs at checkpoint {prev_idx}; "
                             f"keeping checkpoint {src_idx} buffer.",
@@ -1352,6 +1622,11 @@ def _stream_soup_state_dicts(
                 info["pending"].append((idx, t.clone()))
             elif info["value"] is not None:
                 if not torch.equal(t, info["value"]):
+                    if _is_strict_basis_buffer_key(k):
+                        raise ValueError(
+                            f"Basis/table buffer mismatch for {k!r} at checkpoint {idx}: "
+                            "refusing to merge across incompatible HadaSmooth/SpellingBee bases."
+                        )
                     warnings.warn(
                         f"Non-floating buffer {k!r} differs at checkpoint {idx}; keeping "
                         f"checkpoint {src_idx} buffer.",
@@ -1386,6 +1661,8 @@ def _stream_soup_state_dicts(
                 path = paths[idx]
             _process_common(idx, sd, path)
             for k in float_keys:
+                if k in dropped_optional or k in ema_steps_keys or k not in sd:
+                    continue
                 w = float(key_weights[k][idx])
                 if w == 0.0:
                     continue
@@ -1407,6 +1684,8 @@ def _stream_soup_state_dicts(
         for idx in range(1, n):
             sd, _meta = _load_checkpoint_payload(paths[idx])
             for k in backbone_keys:
+                if k in dropped_optional or k not in sd:
+                    continue
                 w = float(key_weights[k][idx])
                 if w == 0.0:
                     continue
@@ -1429,6 +1708,8 @@ def _stream_soup_state_dicts(
                 path = paths[idx]
             _process_common(idx, sd, path)
             for k in float_keys:
+                if k in dropped_optional or k in ema_steps_keys or k not in sd:
+                    continue
                 w = float(key_weights[k][idx])
                 if w == 0.0:
                     continue
@@ -1446,11 +1727,24 @@ def _stream_soup_state_dicts(
                 del sd
         validate_configs_compatible(metas, paths, policy=config_merge_policy)
 
+    if dropped_optional:
+        warnings.warn(
+            f"Dropping optional training-only aux key(s) absent from at least one "
+            f"source checkpoint: {sorted(dropped_optional)}",
+            RuntimeWarning,
+            stacklevel=2,
+        )
+
     merged_sd: dict[str, Any] = {}
     for k, ref in base_sd.items():
+        if k in dropped_optional:
+            continue
         if not isinstance(ref, torch.Tensor):
             merged_sd[k] = ref
         elif ref.is_floating_point():
+            if k in ema_steps_keys:
+                merged_sd[k] = ema_steps_max[k].to(dtype=dtypes[k])
+                continue
             if method == "ties" and k in backbone_keys:
                 val_f = base_sd[k].to(dtype=torch.float32) + acc[k]
             else:
@@ -1467,6 +1761,7 @@ def _stream_soup_state_dicts(
         "engram_base": engram_base,
         "engram_identical": engram_identical,
         "probe_keys": probe_keys,
+        "dropped_optional_aux_keys": sorted(dropped_optional),
     }
 
 
@@ -1701,7 +1996,16 @@ def merge_checkpoints(
         cache[key] = w
         return w
 
-    def key_weight_fn(key: str) -> Optional[Sequence[float]]:
+    def key_weight_fn(key: str, tensor: Any = None) -> Optional[Sequence[float]]:
+        if tensor is None and state_dicts:
+            tensor = state_dicts[0].get(key)
+        # P1-12: allow explicit regex component_rules (non-group patterns) to
+        # override engram_uni cleanly even when --keep-engram-from / --engram-alpha
+        # protects engram_hash.
+        if is_engram_uni_key(key) and component_rules:
+            for _pat_str, pat, a_val in component_rules:
+                if not isinstance(pat, _NamedGroupPattern) and pat.search(key):
+                    return [1.0 - a_val, a_val]
         if is_engram_table_key(key):
             if engram_w is not None:
                 return engram_w
@@ -1719,12 +2023,17 @@ def merge_checkpoints(
                 return engram_w
             if engram_w is not None:
                 return engram_w
-        group = classify_component_group(key, None)
+        group = classify_component_group(key, tensor)
         for g_name, g_alpha in group_rules:
             if group == g_name:
                 return [1.0 - g_alpha, g_alpha]
         for _pat_str, pat, a_val in component_rules:
-            if pat.search(key):
+            matched = (
+                pat.search(key, tensor)
+                if isinstance(pat, _NamedGroupPattern)
+                else pat.search(key)
+            )
+            if matched:
                 return [1.0 - a_val, a_val]
         aw = _adaptive_weights(key)
         if aw is not None:
@@ -1738,6 +2047,7 @@ def merge_checkpoints(
     state_dicts: list[dict[str, torch.Tensor]] = []
     engram_probe_sources: list[dict[str, torch.Tensor]] = []
     probe_keys: list[str] = []
+    dropped_optional_aux_keys: list[str] = []
     use_streaming = mode == "soup" and len(paths) >= 4
     if use_streaming:
         stream_res = _stream_soup_state_dicts(
@@ -1753,6 +2063,7 @@ def merge_checkpoints(
         merged_sd = stream_res["merged_sd"]
         metas = stream_res["metas"]
         probe_keys = stream_res["probe_keys"]
+        dropped_optional_aux_keys = list(stream_res.get("dropped_optional_aux_keys", []))
         if probe_keys:
             if stream_res["engram_identical"]:
                 # All source Engram tensors are identical: repeat the base dict
@@ -1785,12 +2096,14 @@ def merge_checkpoints(
             dare_p=effective_dare_p,
             ties_density=float(ties_density),
             dare_seed=int(dare_seed),
+            dropped_aux_keys_out=dropped_optional_aux_keys,
         )
         engram_probe_sources = state_dicts
         probe_keys = [
             k
             for k, v in state_dicts[0].items()
             if is_engram_table_key(k)
+            and not is_engram_ema_key(k)
             and isinstance(v, torch.Tensor)
             and v.is_floating_point()
         ]
@@ -1816,7 +2129,12 @@ def merge_checkpoints(
             (k for k in probe_keys if not is_engram_ple_gate_key(k)),
             probe_keys[0] if probe_keys else "",
         )
-        kw_rep = key_weight_fn(rep_key) if rep_key else None
+        rep_tensor = (
+            engram_probe_sources[0].get(rep_key)
+            if rep_key and engram_probe_sources
+            else None
+        )
+        kw_rep = _call_key_weight_fn(key_weight_fn, rep_key, rep_tensor) if rep_key else None
         probe_weights = (
             normalize_weights(kw_rep, len(paths)) if kw_rep is not None else norm_w
         )
@@ -1900,6 +2218,35 @@ def merge_checkpoints(
                 max_mtl = min(max_mtl, max_loops_cap)
             out_payload["config"]["max_trained_loops"] = max_mtl
 
+    # P1-12: Post-merge FP32 Output Embedding Centering (arXiv:2601.02031) when
+    # use_oec=True so SLERP/TIES/DARE or BF16 rounding never leaves column-mean drift.
+    oec_recentered = False
+    if (
+        isinstance(out_payload.get("config"), dict)
+        and bool(out_payload["config"].get("use_oec", False))
+        and "tok_emb.weight" in merged_sd
+        and isinstance(merged_sd["tok_emb.weight"], torch.Tensor)
+        and merged_sd["tok_emb.weight"].is_floating_point()
+        and merged_sd["tok_emb.weight"].ndim == 2
+    ):
+        w_tok = merged_sd["tok_emb.weight"]
+        w_f = w_tok.to(dtype=torch.float32)
+        delta = w_f.mean(dim=0, keepdim=True)
+        if w_tok.dtype == torch.float32:
+            merged_sd["tok_emb.weight"] = w_f - delta
+        else:
+            merged_sd["tok_emb.weight"] = (w_f - delta).to(dtype=w_tok.dtype)
+        oec_recentered = True
+
+    if (
+        "loop_mtp_proj.weight" in dropped_optional_aux_keys
+        and isinstance(out_payload.get("config"), dict)
+        and float(out_payload["config"].get("loop_mtp_weight") or 0.0) != 0.0
+    ):
+        # Keep merged config loadable with strict=True when training-only
+        # loop_mtp_proj.weight was dropped from the merged state_dict (P0-01).
+        out_payload["config"]["loop_mtp_weight"] = 0.0
+
     out_payload["model_state_dict"] = merged_sd
     out_payload["merge_meta"] = {
         "mode": mode,
@@ -1940,6 +2287,8 @@ def merge_checkpoints(
             adaptive_cache["median"] if adaptive_component_alpha else None
         ),
         "streamed_soup": bool(use_streaming),
+        "dropped_optional_aux_keys": list(dropped_optional_aux_keys),
+        "oec_recentered": bool(oec_recentered),
         "source_steps": [pl.get("step") for pl in metas],
         "source_tokens_seen": [pl.get("tokens_seen") for pl in metas],
         "max_trained_loops": (

@@ -31,6 +31,12 @@
 set -euo pipefail
 
 # ----------------------------- KNOBS (env-overridable) -----------------------------
+_BATCH_SIZE_SET="${BATCH_SIZE+1}"
+_GRAD_ACCUM_SET="${GRAD_ACCUM+1}"
+_SFT_PACK_SET="${SFT_PACK+1}"
+_SFT_USE_EOT_DOC_MASK_SET="${SFT_USE_EOT_DOC_MASK+1}"
+_SFT_GRAD_CKPT_MODE_SET="${SFT_GRAD_CKPT_MODE+1}"
+_S3C_GRAD_CKPT_MODE_SET="${S3C_GRAD_CKPT_MODE+1}"
 VARIANT="${VARIANT:-looped_engram_50m_v4}"
 STAGE2_CKPT="${STAGE2_CKPT:-}"          # required unless --skip-3a
 DATA_DIR="${DATA_DIR:-}"                # dir containing/ receiving stage3a.jsonl / stage3b.jsonl
@@ -40,6 +46,15 @@ SEQ_LEN="${SEQ_LEN:-2048}"
 BATCH_SIZE="${BATCH_SIZE:-4}"
 GRAD_ACCUM="${GRAD_ACCUM:-32}"
 DTYPE="${DTYPE:-bf16}"
+# v5 packed doc-masked + tail_loop SFT knobs (auto-enabled for *_v5* variants
+# after CLI arg parsing below; env-overridable for any variant).
+SFT_PACK="${SFT_PACK:-}"
+SFT_USE_EOT_DOC_MASK="${SFT_USE_EOT_DOC_MASK:-}"
+SFT_GRAD_CKPT_MODE="${SFT_GRAD_CKPT_MODE:-}"
+SFT_CKPT_TRIGGER_R="${SFT_CKPT_TRIGGER_R:-4}"
+SFT_CKPT_FROM_LOOP="${SFT_CKPT_FROM_LOOP:-3}"
+S3A_ENGRAM_UNI_LR_MULT="${S3A_ENGRAM_UNI_LR_MULT:-}"
+S3B_ENGRAM_UNI_LR_MULT="${S3B_ENGRAM_UNI_LR_MULT:-}"
 
 # ---- data prep (prepare_stage3_sft.py; patch-data-sft flags) ----
 PREP_DATA="${PREP_DATA:-1}"
@@ -238,6 +253,56 @@ done
 [[ -z "$EVAL_CACHE_DIR" ]] && EVAL_CACHE_DIR="$DATA_DIR/eval_cache"
 [[ -z "$GRPO_EVAL_CACHE_DIR" ]] && GRPO_EVAL_CACHE_DIR="$EVAL_CACHE_DIR"
 [[ -z "$RFT_OUT_DIR" ]] && RFT_OUT_DIR="$WORK_ROOT/rft"
+
+# Resolve packed doc-masked tail_loop defaults for v5 variants while keeping
+# legacy v4 defaults and explicit env overrides backward-compatible (P0-05/P1-13).
+_IS_V5_VARIANT=0
+if [[ "$VARIANT" == *_v5* ]]; then
+  _IS_V5_VARIANT=1
+fi
+if [[ "$_IS_V5_VARIANT" == "1" ]]; then
+  if [[ -z "$_BATCH_SIZE_SET" && -z "$_GRAD_ACCUM_SET" ]]; then
+    if [[ "$VARIANT" == *100m* ]]; then
+      BATCH_SIZE=8
+      GRAD_ACCUM=4
+    else
+      BATCH_SIZE=16
+      GRAD_ACCUM=2
+    fi
+  fi
+  [[ -z "$_SFT_PACK_SET" && -z "$SFT_PACK" ]] && SFT_PACK=1
+  [[ -z "$_SFT_USE_EOT_DOC_MASK_SET" && -z "$SFT_USE_EOT_DOC_MASK" ]] && SFT_USE_EOT_DOC_MASK=1
+  [[ -z "$_SFT_GRAD_CKPT_MODE_SET" && -z "$SFT_GRAD_CKPT_MODE" ]] && SFT_GRAD_CKPT_MODE="tail_loop"
+  [[ -z "$_S3C_GRAD_CKPT_MODE_SET" ]] && S3C_GRAD_CKPT_MODE="tail_loop"
+else
+  [[ -z "$SFT_PACK" ]] && SFT_PACK=0
+  [[ -z "$SFT_USE_EOT_DOC_MASK" ]] && SFT_USE_EOT_DOC_MASK=0
+fi
+
+SFT_V5_ARGS=()
+if [[ "$SFT_PACK" == "1" ]]; then
+  SFT_V5_ARGS+=(--pack)
+  if [[ "$SFT_USE_EOT_DOC_MASK" == "1" ]]; then
+    SFT_V5_ARGS+=(--use-eot-doc-mask)
+  fi
+fi
+if [[ -n "$SFT_GRAD_CKPT_MODE" ]]; then
+  SFT_V5_ARGS+=(--grad-checkpoint-mode "$SFT_GRAD_CKPT_MODE")
+  if [[ "$SFT_GRAD_CKPT_MODE" == "tail_loop" ]]; then
+    SFT_V5_ARGS+=(--ckpt-trigger-r "$SFT_CKPT_TRIGGER_R" --ckpt-from-loop "$SFT_CKPT_FROM_LOOP")
+  fi
+fi
+
+S3C_V5_ARGS=()
+if [[ "$SFT_PACK" == "1" ]]; then
+  S3C_V5_ARGS+=(--pack)
+  if [[ "$SFT_USE_EOT_DOC_MASK" == "1" ]]; then
+    S3C_V5_ARGS+=(--use-eot-doc-mask)
+  fi
+fi
+if [[ "$S3C_GRAD_CKPT_MODE" == "tail_loop" ]]; then
+  S3C_V5_ARGS+=(--ckpt-trigger-r "$SFT_CKPT_TRIGGER_R" --ckpt-from-loop "$SFT_CKPT_FROM_LOOP")
+fi
 
 run() {
   echo "+ $*"
@@ -621,7 +686,13 @@ train_3a() {
     cfg:grad_accum="$GRAD_ACCUM"
     cfg:embed_lr_mult="$S3A_EMBED_LR_MULT"
     cfg:engram_lr_mult="$S3A_ENGRAM_LR_MULT"
+    cfg:engram_uni_lr_mult="$S3A_ENGRAM_UNI_LR_MULT"
     cfg:engram_ple_lr_mult="$S3A_ENGRAM_PLE_LR_MULT"
+    cfg:sft_pack="$SFT_PACK"
+    cfg:sft_use_eot_doc_mask="$SFT_USE_EOT_DOC_MASK"
+    cfg:sft_grad_ckpt_mode="$SFT_GRAD_CKPT_MODE"
+    cfg:sft_ckpt_trigger_r="$SFT_CKPT_TRIGGER_R"
+    cfg:sft_ckpt_from_loop="$SFT_CKPT_FROM_LOOP"
     cfg:dtype="$DTYPE"
     cfg:save_every="$SFT_SAVE_EVERY"
     cfg:keep_last_ckpts="$SFT_KEEP_LAST_CKPTS"
@@ -669,6 +740,8 @@ train_3a() {
       _write_provenance_marker "$marker" "${prov_args[@]}"
     fi
   fi
+  local s3a_uni_args=()
+  [[ -n "$S3A_ENGRAM_UNI_LR_MULT" ]] && s3a_uni_args=(--engram-uni-lr-mult "$S3A_ENGRAM_UNI_LR_MULT")
   run "$PY" train_sft.py \
     --preset stage3a \
     --variant "$VARIANT" \
@@ -685,12 +758,14 @@ train_3a() {
     --loop-schedule "$S3A_LOOP_SCHEDULE" \
     --embed-lr-mult "$S3A_EMBED_LR_MULT" \
     --engram-lr-mult "$S3A_ENGRAM_LR_MULT" \
+    ${s3a_uni_args[@]+"${s3a_uni_args[@]}"} \
     --engram-ple-lr-mult "$S3A_ENGRAM_PLE_LR_MULT" \
     --dtype "$DTYPE" \
     --stage-tag stage3a \
     --save-every "$SFT_SAVE_EVERY" \
     --keep-last-ckpts "$SFT_KEEP_LAST_CKPTS" \
     "${resume_args[@]}" \
+    ${SFT_V5_ARGS[@]+"${SFT_V5_ARGS[@]}"} \
     "${SFT_PAD_ARGS[@]}" \
     $S3A_EXTRA_ARGS
 }
@@ -714,7 +789,13 @@ train_3b() {
     cfg:grad_accum="$GRAD_ACCUM"
     cfg:embed_lr_mult="$S3B_EMBED_LR_MULT"
     cfg:engram_lr_mult="$S3B_ENGRAM_LR_MULT"
+    cfg:engram_uni_lr_mult="$S3B_ENGRAM_UNI_LR_MULT"
     cfg:engram_ple_lr_mult="$S3B_ENGRAM_PLE_LR_MULT"
+    cfg:sft_pack="$SFT_PACK"
+    cfg:sft_use_eot_doc_mask="$SFT_USE_EOT_DOC_MASK"
+    cfg:sft_grad_ckpt_mode="$SFT_GRAD_CKPT_MODE"
+    cfg:sft_ckpt_trigger_r="$SFT_CKPT_TRIGGER_R"
+    cfg:sft_ckpt_from_loop="$SFT_CKPT_FROM_LOOP"
     cfg:dtype="$DTYPE"
     cfg:save_every="$SFT_SAVE_EVERY"
     cfg:keep_last_ckpts="$SFT_KEEP_LAST_CKPTS"
@@ -753,6 +834,8 @@ train_3b() {
       _write_provenance_marker "$marker" "${prov_args[@]}"
     fi
   fi
+  local s3b_uni_args=()
+  [[ -n "$S3B_ENGRAM_UNI_LR_MULT" ]] && s3b_uni_args=(--engram-uni-lr-mult "$S3B_ENGRAM_UNI_LR_MULT")
   run "$PY" train_sft.py \
     --preset stage3b \
     --variant "$VARIANT" \
@@ -769,12 +852,14 @@ train_3b() {
     --loop-schedule "$S3B_LOOP_SCHEDULE" \
     --embed-lr-mult "$S3B_EMBED_LR_MULT" \
     --engram-lr-mult "$S3B_ENGRAM_LR_MULT" \
+    ${s3b_uni_args[@]+"${s3b_uni_args[@]}"} \
     --engram-ple-lr-mult "$S3B_ENGRAM_PLE_LR_MULT" \
     --dtype "$DTYPE" \
     --stage-tag stage3b \
     --save-every "$SFT_SAVE_EVERY" \
     --keep-last-ckpts "$SFT_KEEP_LAST_CKPTS" \
     "${resume_args[@]}" \
+    ${SFT_V5_ARGS[@]+"${SFT_V5_ARGS[@]}"} \
     "${SFT_PAD_ARGS[@]}" \
     $S3B_EXTRA_ARGS
 }
@@ -1988,6 +2073,10 @@ optional_rft() {
     cfg:lr="$S3C_LR"
     cfg:lr_schedule="$S3C_LR_SCHEDULE"
     cfg:grad_checkpoint_mode="$S3C_GRAD_CKPT_MODE"
+    cfg:sft_pack="$SFT_PACK"
+    cfg:sft_use_eot_doc_mask="$SFT_USE_EOT_DOC_MASK"
+    cfg:sft_ckpt_trigger_r="$SFT_CKPT_TRIGGER_R"
+    cfg:sft_ckpt_from_loop="$SFT_CKPT_FROM_LOOP"
     cfg:deep_supervision="$S3C_DEEP_SUPERVISION"
     cfg:min_loops="$S3C_MIN_LOOPS"
     cfg:max_loops="$S3C_MAX_LOOPS"
@@ -2053,6 +2142,7 @@ optional_rft() {
     --dtype "$DTYPE" \
     --stage-tag stage3c \
     "${resume_args[@]}" \
+    ${S3C_V5_ARGS[@]+"${S3C_V5_ARGS[@]}"} \
     "${SFT_PAD_ARGS[@]}" \
     $SFT_EXTRA_ARGS
   RFT_READY=1
