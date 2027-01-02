@@ -493,23 +493,25 @@ if HAS_TRITON:
         detect NaN explicitly so the following `_tl_nan_max` sees it and matches the
         CPU quantization path (NaN-poisoned scale / row like `torch.amax`).
         """
-        amax = tl.max(tl.abs(x), axis=axis)
+        amax = tl.max(tl.abs(x), axis=axis).to(tl.float32)
         has_nan = tl.max((x != x).to(tl.int32), axis=axis) > 0
-        return tl.where(has_nan, float("nan"), amax)
+        nan_f32 = tl.full((), float("nan"), tl.float32)
+        return tl.where(has_nan, nan_f32, amax).to(tl.float32)
 
     @triton.jit
     def _triton_sr_f32_to_e4m3(x_f32, sr_seed, offs):
         """Software unbiased FP32 -> E4M3fn stochastic rounding (~19 SASS/pair on sm_120)."""
-        x_c = _tl_nan_clamp(x_f32, -448.0, 448.0)
-        mag = tl.abs(x_c)
+        x_c = _tl_nan_clamp(x_f32.to(tl.float32), -448.0, 448.0).to(tl.float32)
+        mag = tl.abs(x_c).to(tl.float32)
         mag_i32 = mag.to(tl.int32, bitcast=True)
-        exp_i32 = mag_i32 & 0x7F800000
-        ulp_i32 = tl.maximum(exp_i32 - 0x01800000, 0x3B000000)
+        exp_i32 = (mag_i32 & 0x7F800000).to(tl.int32)
+        ulp_i32 = tl.maximum(exp_i32 - 0x01800000, 0x3B000000).to(tl.int32)
         ulp = ulp_i32.to(tl.float32, bitcast=True)
         r_i32 = tl.randint(sr_seed, offs)
         u = (r_i32 & 0xFFFF).to(tl.float32) * (1.0 / 65536.0)
-        y = mag + u * ulp
-        y_norm = (y.to(tl.int32, bitcast=True) & (-1048576)).to(tl.float32, bitcast=True)
+        y = (mag + u * ulp).to(tl.float32)
+        y_norm_i32 = (y.to(tl.int32, bitcast=True) & (-1048576)).to(tl.int32)
+        y_norm = y_norm_i32.to(tl.float32, bitcast=True)
         y_sub = tl.floor(y * 512.0) * (1.0 / 512.0)
         y_q = tl.minimum(tl.where(y >= 0.015625, y_norm, y_sub), 448.0)
         signed_q = tl.where(x_c < 0.0, -y_q, y_q)
@@ -537,7 +539,7 @@ if HAS_TRITON:
             X_ptr + row * stride_xm + offs_k * stride_xk, mask=mask, other=0.0
         ).to(tl.float32)
         amax = _tl_nan_amax(x, 0)
-        scale = _tl_nan_max(amax / 448.0, 1e-12)
+        scale = _tl_nan_max(amax / 448.0, tl.full((), 1e-12, tl.float32)).to(tl.float32)
         inv_scale = 1.0 / scale
         tl.store(S_ptr + row, scale)
         scaled = x * inv_scale
@@ -570,8 +572,8 @@ if HAS_TRITON:
             x = tl.load(
                 X_ptr + row * stride_xm + offs_k * stride_xk, mask=mask, other=0.0
             ).to(tl.float32)
-            amax = _tl_nan_max(amax, _tl_nan_amax(x, 0))
-        scale = _tl_nan_max(amax / 448.0, 1e-12)
+            amax = _tl_nan_max(amax, _tl_nan_amax(x, 0)).to(tl.float32)
+        scale = _tl_nan_max(amax / 448.0, tl.full((), 1e-12, tl.float32)).to(tl.float32)
         inv_scale = 1.0 / scale
         tl.store(S_ptr + row, scale)
         for k0 in range(0, K, BLOCK_K):
@@ -609,7 +611,7 @@ if HAS_TRITON:
             mask=mask,
             other=0.0,
         ).to(tl.float32)
-        col_amax = _tl_nan_amax(x, 0)
+        col_amax = _tl_nan_amax(x, 0).to(tl.float32)
         tl.atomic_max(
             AMAX_I32_ptr + offs_k,
             col_amax.to(tl.int32, bitcast=True),
@@ -645,10 +647,12 @@ if HAS_TRITON:
             mask=m_mask[:, None] & k_mask[None, :],
             other=0.0,
         ).to(tl.float32)
-        amax = tl.load(AMAX_I32_ptr + offs_k, mask=k_mask, other=0).to(
-            tl.float32, bitcast=True
+        amax = (
+            tl.load(AMAX_I32_ptr + offs_k, mask=k_mask, other=0)
+            .to(tl.int32)
+            .to(tl.float32, bitcast=True)
         )
-        scale = _tl_nan_max(amax / 448.0, 1e-12)
+        scale = _tl_nan_max(amax / 448.0, tl.full((), 1e-12, tl.float32)).to(tl.float32)
         inv_scale = 1.0 / scale
         if pid_m == 0:
             tl.store(S_ptr + offs_k, scale, mask=k_mask)
@@ -695,19 +699,21 @@ if HAS_TRITON:
             X_ptr + row * stride_xm + offs_k * stride_xk, mask=k_mask, other=0.0
         ).to(tl.float32)
         amax = _tl_nan_amax(x, 1)
-        req = _tl_nan_max(amax / 448.0, 1.17549435e-38)
+        min_scale = tl.full((), 1.17549435e-38, tl.float32)
+        req = _tl_nan_max(amax / 448.0, min_scale).to(tl.float32)
         req_i32 = req.to(tl.int32, bitcast=True)
         is_nf = (req_i32 & 0x7F800000) == 0x7F800000
         e8m0_i32 = tl.where(
             is_nf,
             255,
             tl.minimum(tl.maximum((req_i32 + 0x007FFFFF) >> 23, 1), 253),
-        )
+        ).to(tl.int32)
+        inv_scale_bits = ((254 - e8m0_i32) << 23).to(tl.int32)
         inv_scale = tl.where(
             is_nf,
-            float("nan"),
-            ((254 - e8m0_i32) << 23).to(tl.float32, bitcast=True),
-        )
+            tl.full((), float("nan"), tl.float32),
+            inv_scale_bits.to(tl.float32, bitcast=True),
+        ).to(tl.float32)
         scaled = x * inv_scale[:, None]
         if USE_SR:
             q = _triton_sr_f32_to_e4m3(scaled, sr_seed, row * K + offs_k)
@@ -750,19 +756,21 @@ if HAS_TRITON:
         ).to(tl.float32)
         x_t = tl.trans(x)  # [32 (K), 32 (M)]
         amax = _tl_nan_amax(x_t, 1)
-        req = _tl_nan_max(amax / 448.0, 1.17549435e-38)
+        min_scale = tl.full((), 1.17549435e-38, tl.float32)
+        req = _tl_nan_max(amax / 448.0, min_scale).to(tl.float32)
         req_i32 = req.to(tl.int32, bitcast=True)
         is_nf = (req_i32 & 0x7F800000) == 0x7F800000
         e8m0_i32 = tl.where(
             is_nf,
             255,
             tl.minimum(tl.maximum((req_i32 + 0x007FFFFF) >> 23, 1), 253),
-        )
+        ).to(tl.int32)
+        inv_scale_bits = ((254 - e8m0_i32) << 23).to(tl.int32)
         inv_scale = tl.where(
             is_nf,
-            float("nan"),
-            ((254 - e8m0_i32) << 23).to(tl.float32, bitcast=True),
-        )
+            tl.full((), float("nan"), tl.float32),
+            inv_scale_bits.to(tl.float32, bitcast=True),
+        ).to(tl.float32)
         scaled = x_t * inv_scale[:, None]
         if USE_SR:
             q_t = _triton_sr_f32_to_e4m3(

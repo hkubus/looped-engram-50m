@@ -679,6 +679,8 @@ class EngramTableV4(nn.Module):
             eot_m2 = F.pad(is_eot[:, :-2], (2, 0), value=False)[:, :T]
             c1 = c1.masked_fill(eot_m1, 0)
             c2 = c2.masked_fill(eot_m1 | eot_m2 | c1.eq(0), 0)
+        else:
+            c2 = c2.masked_fill(c1.eq(0), 0)
 
         if freq_mask_run:
             h_raw = (

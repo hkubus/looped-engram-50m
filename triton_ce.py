@@ -6612,14 +6612,20 @@ if HAS_TRITON:
             m_blk = tl.max(u_tile, axis=1)
             m_new = tl.maximum(m_i, m_blk)
             alpha = tl.where(m_new == float("-inf"), 0.0, tl.exp2(m_i - m_new))
-            p = tl.exp2(u_tile - m_new[:, None])
+            p = tl.where(
+                m_new[:, None] == float("-inf"),
+                0.0,
+                tl.exp2(u_tile - m_new[:, None]),
+            )
             l_i = l_i * alpha + tl.sum(p, axis=1)
             if HAS_ENTROPY:
                 if EVEN_V:
-                    q_i = q_i * alpha + tl.sum(p * s_tile, axis=1)
+                    q_i = q_i * alpha + tl.sum(tl.where(p > 0.0, p * s_tile, 0.0), axis=1)
                 else:
                     v_mask = (v_start + v_init) < V
-                    q_i = q_i * alpha + tl.sum(p * tl.where(v_mask[None, :], s_tile, 0.0), axis=1)
+                    q_i = q_i * alpha + tl.sum(
+                        tl.where((p > 0.0) & v_mask[None, :], p * s_tile, 0.0), axis=1
+                    )
             m_i = m_new
             w_ptrs += w_step
 
@@ -12454,8 +12460,17 @@ class _ChunkedLinearLogprobFunction(torch.autograd.Function):
                 logp[start:end] = torch.where(v_c, t_logit_s - lse_c, torch.zeros_like(lse_c))
                 lse_all[start:end] = lse_c
                 if return_entropy:
-                    p = torch.exp(s - lse_c.unsqueeze(-1))
-                    ent_c = (p * (lse_c.unsqueeze(-1) - s)).sum(dim=-1)
+                    lse_u = lse_c.unsqueeze(-1)
+                    p = torch.where(
+                        lse_u == float("-inf"),
+                        torch.zeros_like(s),
+                        torch.exp(s - lse_u),
+                    )
+                    ent_c = torch.where(
+                        p > 0.0,
+                        p * (lse_u - s),
+                        torch.zeros_like(p),
+                    ).sum(dim=-1)
                     ent[start:end] = torch.where(v_c, ent_c, torch.zeros_like(ent_c))
 
         ctx.save_for_backward(h, weight, t, bias, quad_q, c_det, lse_all, ent)

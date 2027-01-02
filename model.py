@@ -10,7 +10,7 @@ All three variants share:
 from __future__ import annotations
 
 from collections import OrderedDict
-from contextlib import nullcontext
+from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass
 import inspect
 import math
@@ -109,7 +109,11 @@ class LoopedKVCache:
     num_loops: Optional[int] = None
 
     def __init__(
-        self, max_seq_len: int = 0, static_capacity: Optional[int] = None, r_write_cap: int = 0
+        self,
+        max_seq_len: int = 0,
+        static_capacity: Optional[int] = None,
+        r_write_cap: int = 0,
+        num_loops: Optional[int] = None,
     ) -> None:
         self.kv = {}
         self._kv_bufs: dict[tuple[Any, ...], tuple[torch.Tensor, torch.Tensor]] = {}
@@ -132,7 +136,12 @@ class LoopedKVCache:
             else max(0, int(max_seq_len))
         )
         self.r_write_cap = max(0, int(r_write_cap))
-        self.num_loops = None
+        if num_loops is not None and int(num_loops) < 1:
+            raise ValueError(f"num_loops must be >= 1, got {num_loops}")
+        self._init_num_loops: Optional[int] = None if num_loops is None else int(num_loops)
+        self.num_loops = self._init_num_loops
+        # P1-17: transient LoopSpec prefix-reuse state saved across start_loop/end_loop stages.
+        self._loop_resume_state: Optional[dict[str, Any]] = None
         # Speculative prefix-commit staging buffers (B8: LoopSpec/LoopFlash).
         self._spec_recording: bool = False
         self._spec_base_snap: Optional[dict[str, Any]] = None
@@ -270,6 +279,7 @@ class LoopedKVCache:
         # mismatch in the SDPA doc mask (or leaked cross-doc attention).
         self.doc_ids = None
         self.doc_id_base = None
+        self._loop_resume_state = None
         if self.is_static:
             self._kv_lens = {k: 0 for k in self._kv_bufs}
             if zero_kv:
@@ -294,7 +304,7 @@ class LoopedKVCache:
             self.conv_states = {}
             self.conv_eot_states = {}
             self.engram_canon_history = None
-            self.num_loops = None
+            self.num_loops = self._init_num_loops
 
     def expand_batch(self, batch_size: int) -> "LoopedKVCache":
         """Return a dynamic cache whose batch dimension is replicated `batch_size` times.
@@ -601,6 +611,7 @@ class LoopedKVCache:
         self.doc_id_base = None if dbase is None else dbase.clone()
         self.seq_len = int(snap["seq_len"])
         self.num_loops = snap["num_loops"]
+        self._loop_resume_state = None
 
     def begin_spec_verify(self, k_max: int) -> dict[str, Any]:
         """Begin speculative verification of `k_max` draft tokens (B8: exact prefix commit)."""
@@ -742,6 +753,7 @@ class LoopedKVCache:
                 self._pos_tensor.fill_(new_seq_len)
 
         self.seq_len = new_seq_len
+        self._loop_resume_state = None
         self._spec_base_snap = None
         self._spec_conv_ext.clear()
         self._spec_conv_eot_ext.clear()
@@ -2262,6 +2274,52 @@ def build_eot_doc_ids(eot_mask: torch.Tensor) -> torch.Tensor:
     return shifted.cumsum(dim=-1)
 
 
+def _build_doc_local_pos_ids(
+    doc_boundary_mask: torch.Tensor,
+    valid_mask: Optional[torch.Tensor] = None,
+) -> torch.Tensor:
+    """P0-07: Compile-safe zero-sync doc-local positions (padding-aware when valid_mask is set)."""
+    B, T = doc_boundary_mask.shape
+    if T == 0:
+        return torch.empty((B, 0), dtype=torch.int64, device=doc_boundary_mask.device)
+    new_doc = F.pad(doc_boundary_mask[:, :-1].to(dtype=torch.bool), (1, 0), value=False)
+    if valid_mask is None:
+        t = torch.arange(T, device=doc_boundary_mask.device, dtype=torch.int64).unsqueeze(0)
+        doc_start = torch.where(new_doc, t, torch.zeros_like(t)).cummax(dim=1).values
+        return t - doc_start
+    v = valid_mask.to(device=doc_boundary_mask.device, dtype=torch.int64)
+    c = v.cumsum(dim=1)
+    c_before = c - v
+    doc_base = torch.where(new_doc, c_before, torch.zeros_like(c_before)).cummax(dim=1).values
+    return (c - doc_base - 1).clamp(min=0)
+
+
+def _build_doc_local_pos_ids_from_doc_ids(
+    doc_ids_cur: torch.Tensor,
+    past_doc_ids: Optional[torch.Tensor] = None,
+    full_valid_mask: Optional[torch.Tensor] = None,
+) -> torch.Tensor:
+    """P0-07: Doc-local positions for the current chunk `[B, T]` given optional cached `past_doc_ids`."""
+    B, T = doc_ids_cur.shape
+    if T == 0:
+        return torch.empty((B, 0), dtype=torch.int64, device=doc_ids_cur.device)
+    if past_doc_ids is not None and past_doc_ids.shape[1] > 0:
+        full_doc = torch.cat((past_doc_ids.to(device=doc_ids_cur.device), doc_ids_cur), dim=1)
+    else:
+        full_doc = doc_ids_cur
+    L = full_doc.shape[1]
+    new_doc = F.pad(full_doc[:, 1:] != full_doc[:, :-1], (1, 0), value=False)
+    if full_valid_mask is None:
+        t = torch.arange(L, device=full_doc.device, dtype=torch.int64).unsqueeze(0)
+        doc_start = torch.where(new_doc, t, torch.zeros_like(t)).cummax(dim=1).values
+        return (t - doc_start)[:, L - T :]
+    v = full_valid_mask.to(device=full_doc.device, dtype=torch.int64)
+    c = v.cumsum(dim=1)
+    c_before = c - v
+    doc_base = torch.where(new_doc, c_before, torch.zeros_like(c_before)).cummax(dim=1).values
+    return (c - doc_base - 1).clamp(min=0)[:, L - T :]
+
+
 def build_eot_doc_attn_mask(
     doc_ids: torch.Tensor,
     valid_mask: Optional[torch.Tensor] = None,
@@ -3432,6 +3490,7 @@ def _exact_lse_sink_attn_chunk(
     sm_scale: float,
     mask_c: Optional[torch.Tensor],
     causal_offset: Optional[int],
+    out_dtype: Optional[torch.dtype] = None,
 ) -> torch.Tensor:
     """Compute exact zero-KV LSE-based sink attention for a query block without zero-KV concat."""
     c_dtype = torch.float64 if q_c.dtype == torch.float64 else torch.float32
@@ -3454,7 +3513,7 @@ def _exact_lse_sink_attn_chunk(
     s_sink = sink_logit.to(dtype=c_dtype).view(1, q_c.shape[1], 1)
     lse_sink = torch.logaddexp(lse, s_sink)
     probs = torch.exp(scores - lse_sink.unsqueeze(-1))
-    return torch.matmul(probs, vf).to(dtype=q_c.dtype)
+    return torch.matmul(probs, vf).to(dtype=(q_c.dtype if out_dtype is None else out_dtype))
 
 
 def _run_sdpa_with_sink(
@@ -3467,6 +3526,7 @@ def _run_sdpa_with_sink(
     is_causal: bool = True,
     attn_mask: Optional[torch.Tensor] = None,
     block_mask: Any = None,
+    out_dtype: Optional[torch.dtype] = None,
 ) -> torch.Tensor:
     """Zero-KV-slot learnable per-head sink logit via exact LSE scaling (arXiv:2508.10925 / 2603.11487).
 
@@ -3476,12 +3536,15 @@ def _run_sdpa_with_sink(
          (fallback `return_lse=True`) + LSE sink scaling, preserving EOT document masks.
       2. Standard unmasked equal-length attention (`T_q == T_k`, `16 <= D <= 128`):
          Flash/Triton GQA LSE attention (`_GqaLseSinkAttnFn`) with O(T) HBM.
-      3. Masked / cached-decode / fallback paths: exact LSE sink computation (chunked
-         along `T_q` on CUDA when `T_q >= 256` so `[B, H, T, T+1]` is never materialized).
+      3. Cached `T_q == 1` decode: zero-copy GQA fast path without `repeat_interleave(n_rep)`
+         or full-KV `.float()` expansion (cuts KV HBM traffic from 31x to ~1.15x).
+      4. Masked / fallback paths: exact LSE sink computation (chunked along `T_q` on CUDA
+         when `T_q >= 256` so `[B, H, T, T+1]` is never materialized).
     """
-    _, H, T_q, D = q.shape
+    B, H, T_q, D = q.shape
     H_kv = k.shape[1]
     total_k = k.shape[2]
+    target_out_dtype = q.dtype if out_dtype is None else out_dtype
 
     if block_mask is not None:
         from torch.nn.attention.flex_attention import flex_attention
@@ -3511,7 +3574,7 @@ def _run_sdpa_with_sink(
         alpha = torch.sigmoid(
             lse.to(dtype=c_dtype) - sink_logit.to(dtype=c_dtype).view(1, H, 1)
         )
-        return (out.to(dtype=c_dtype) * alpha.unsqueeze(-1)).to(dtype=out.dtype)
+        return (out.to(dtype=c_dtype) * alpha.unsqueeze(-1)).to(dtype=target_out_dtype)
 
     sm_scale = 1.0 / math.sqrt(float(D))
     can_use_flash_triton = (
@@ -3524,11 +3587,54 @@ def _run_sdpa_with_sink(
         and (not q.is_cuda or has_triton_attn())
         and q.dtype == k.dtype == v.dtype
         and q.dtype in (torch.bfloat16, torch.float16, torch.float32, torch.float64)
+        and (out_dtype is None or out_dtype == q.dtype)
     )
     if can_use_flash_triton:
         return _gqa_lse_sink_attn(
             q, k, v, sink_logit, bool(is_causal), sm_scale, sdpa_backend=sdpa_backend
         )
+
+    # P0-04: Zero-copy GQA decode fast path for T_q == 1 without repeat_interleave(n_rep)
+    # or full-KV FP32 expansion (keeps scores/LSE/logaddexp/exp in FP32, casts probs to v.dtype).
+    if (
+        T_q == 1
+        and total_k > 0
+        and (H == H_kv or (enable_gqa and H % H_kv == 0))
+        and q.dtype == k.dtype == v.dtype
+        and q.dtype in (torch.bfloat16, torch.float16, torch.float32)
+        and (out_dtype is None or out_dtype == v.dtype)
+    ):
+        n_rep = H // H_kv
+        q_g = q.reshape(B, H_kv, n_rep, D)
+        if q.dtype == torch.float16:
+            scores = torch.matmul(q_g * float(sm_scale), k.transpose(-2, -1)).float()
+        else:
+            scores = torch.matmul(q_g, k.transpose(-2, -1)).float() * float(sm_scale)
+        if attn_mask is not None:
+            m_dec = attn_mask
+            if m_dec.ndim == 2:
+                m_dec = m_dec.view(1, 1, 1, m_dec.shape[-1])
+            elif m_dec.ndim == 3:
+                m_dec = m_dec.view(m_dec.shape[0], 1, 1, m_dec.shape[-1])
+            elif m_dec.ndim == 4:
+                if m_dec.shape[1] == 1:
+                    m_dec = m_dec.view(m_dec.shape[0], 1, 1, m_dec.shape[-1])
+                elif m_dec.shape[1] == H:
+                    m_dec = m_dec.reshape(m_dec.shape[0], H_kv, n_rep, m_dec.shape[-1])
+                elif m_dec.shape[1] == H_kv:
+                    m_dec = m_dec.view(m_dec.shape[0], H_kv, 1, m_dec.shape[-1])
+            if m_dec.dtype == torch.bool:
+                scores = scores.masked_fill(~m_dec, float("-inf"))
+            else:
+                scores = scores + m_dec.to(dtype=torch.float32)
+        elif is_causal and total_k > 1:
+            k_pos = torch.arange(total_k, device=q.device).view(1, 1, 1, total_k)
+            scores = scores.masked_fill(k_pos > 0, float("-inf"))
+        lse = torch.logsumexp(scores, dim=-1)
+        s_sink = sink_logit.float().view(1, H_kv, n_rep)
+        lse_sink = torch.logaddexp(lse, s_sink)
+        probs = torch.exp(scores - lse_sink.unsqueeze(-1))
+        return torch.matmul(probs.to(dtype=v.dtype), v).reshape(B, H, 1, D)
 
     if enable_gqa and H != H_kv:
         n_rep = H // H_kv
@@ -3572,12 +3678,13 @@ def _run_sdpa_with_sink(
                     sm_scale,
                     m_slice,
                     c_off,
+                    out_dtype,
                     use_reentrant=False,
                     preserve_rng_state=False,
                 )
             else:
                 out_c = _exact_lse_sink_attn_chunk(
-                    q_slice, k_exp, v_exp, sink_logit, sm_scale, m_slice, c_off
+                    q_slice, k_exp, v_exp, sink_logit, sm_scale, m_slice, c_off, out_dtype
                 )
             outs.append(out_c)
         return torch.cat(outs, dim=2)
@@ -3590,6 +3697,7 @@ def _run_sdpa_with_sink(
         sm_scale,
         m,
         0 if (m is None and is_causal) else None,
+        out_dtype,
     )
 
 
@@ -3801,7 +3909,7 @@ class GQAAttention(nn.Module):
             self.use_ssmax
             and (self.ssmax_s is not None)
             and (ssmax_log_n is not None)
-            and (kv_cache is None or pos_ids is not None)
+            and (kv_cache is None or pos_ids is not None or ssmax_log_n.ndim == 2)
         )
         v_res_folded = False
         ssmax_folded = False
@@ -3898,7 +4006,9 @@ class GQAAttention(nn.Module):
 
         if (not ssmax_folded) and self.use_ssmax and self.ssmax_s is not None:
             c_dtype = torch.float64 if q.dtype == torch.float64 else torch.float32
-            if ssmax_log_n is not None and (kv_cache is None or pos_ids is not None):
+            if ssmax_log_n is not None and (
+                kv_cache is None or pos_ids is not None or ssmax_log_n.ndim == 2
+            ):
                 ln_t = ssmax_log_n.to(device=q.device, dtype=c_dtype)
                 log_n = ln_t.view(1, 1, T, 1) if ln_t.ndim == 1 else ln_t.unsqueeze(1).unsqueeze(-1)
             else:
@@ -3957,11 +4067,13 @@ class GQAAttention(nn.Module):
             and q.dtype in (torch.bfloat16, torch.float16, torch.float32, torch.float64)
         )
         can_use_a2_flex = (
-            self.use_fused_ops
-            and self.use_sink_logit
+            self.use_sink_logit
             and self.sink_logit is not None
             and block_mask is not None
-            and (delta_erasure_logit is not None or gate_logits is not None)
+            and (
+                delta_erasure_logit is not None
+                or (self.use_fused_ops and gate_logits is not None)
+            )
         )
         if can_use_a2_combined:
             assert self.sink_logit is not None
@@ -4034,6 +4146,18 @@ class GQAAttention(nn.Module):
                 return_bt_hd=True,
             )
         else:
+            # P0-06: when sink_logit + deltaloop_v5 unit-RMS run through an unfused/masked
+            # fallback in BF16/FP16 during autograd, keep out_sink in FP32 across the boundary
+            # into unit-RMS so BF16 rounding cannot destroy <dO_sink, O_sink> = O(eps)
+            # orthogonality (-1068x d_sink). Gated on torch.is_grad_enabled() so inference /
+            # CUDAGraph decode stays on the P0-04 zero-copy BF16/FP16 GQA fast path.
+            keep_sink_fp32 = bool(
+                torch.is_grad_enabled()
+                and self.use_sink_logit
+                and self.sink_logit is not None
+                and delta_erasure_logit is not None
+                and q.dtype in (torch.bfloat16, torch.float16)
+            )
             if self.use_sink_logit and self.sink_logit is not None:
                 out = _run_sdpa_with_sink(
                     q,
@@ -4045,6 +4169,7 @@ class GQAAttention(nn.Module):
                     is_causal=is_causal,
                     attn_mask=sdpa_mask,
                     block_mask=block_mask,
+                    out_dtype=(torch.float32 if keep_sink_fp32 else None),
                 )
             else:
                 out = _run_sdpa(
@@ -4057,7 +4182,7 @@ class GQAAttention(nn.Module):
                     attn_mask=sdpa_mask,
                     block_mask=block_mask,
                 )
-            if self.use_fused_ops and delta_erasure_logit is not None:
+            if self.use_fused_ops and delta_erasure_logit is not None and not keep_sink_fp32:
                 out, delta_p_cur = fused_post_attn_sink_delta_gate_transpose(
                     out,
                     None,
@@ -4073,7 +4198,7 @@ class GQAAttention(nn.Module):
                     c_dtype = torch.float64 if out.dtype == torch.float64 else torch.float32
                     u_f = out.to(dtype=c_dtype)
                     u_unit = u_f * torch.rsqrt(u_f.pow(2).mean(dim=-1, keepdim=True) + 1e-6)
-                    delta_p_cur = u_unit.to(dtype=out.dtype)
+                    delta_p_cur = u_unit.to(dtype=q.dtype)
                     if delta_prev_p is not None:
                         beta = 2.0 * torch.sigmoid(delta_erasure_logit.to(dtype=c_dtype)).view(
                             1, self.n_heads, 1, 1
@@ -4081,7 +4206,7 @@ class GQAAttention(nn.Module):
                         p_f = delta_prev_p.to(dtype=c_dtype)
                         proj_coeff = (u_unit * p_f).mean(dim=-1, keepdim=True)
                         u_unit = u_unit - beta * proj_coeff * p_f
-                    out = u_unit.to(dtype=out.dtype)
+                    out = u_unit.to(dtype=q.dtype)
                 if gate_logits is not None:
                     if self.use_fused_ops:
                         # Single-pass bias add + sigmoid + output gate + BHTD->BT(HD) transpose.
@@ -5067,6 +5192,16 @@ class BaseFactorizedLM(nn.Module):
         unexpected_keys,
         error_msgs,
     ) -> None:
+        # P0-01: Stage 1/2 checkpoints with loop_mtp_weight > 0 store training-only
+        # `loop_mtp_proj.weight`; drop it cleanly when loading into a post-training /
+        # inference model built with loop_mtp_weight == 0.0 (self.loop_mtp_proj is None).
+        mtp_k = prefix + "loop_mtp_proj.weight"
+        if (
+            mtp_k in state_dict
+            and getattr(self, "loop_mtp_proj", None) is None
+            and float(getattr(self.cfg, "loop_mtp_weight", 0.0)) == 0.0
+        ):
+            state_dict.pop(mtp_k)
         # Seamlessly load legacy unfused (emb_proj_out + emb_proj_quad) checkpoints
         # into the fused emb_proj_out_quad parameter (Pass 2B).
         fused_k = prefix + "emb_proj_out_quad.weight"
@@ -5359,7 +5494,23 @@ class BaseFactorizedLM(nn.Module):
 
     def _linear_hadasmooth(self, lin: nn.Linear, x: torch.Tensor) -> torch.Tensor:
         if self.use_hadasmooth and not self._hadasmooth_folded_py:
-            w_eff = self._hadasmooth_weight(lin.weight, x.dtype)
+            w = lin.weight
+            d_in = x.shape[-1]
+            # P0-09(b): when unfolded and fewer token rows than weight rows (e.g. T=1 decode
+            # on head_shortlist [8192, D]), rotate a local copy of x instead of W (exact
+            # since H = H^T, keeps caller's final_normed_hidden unrotated, kills +21 MB/tok).
+            if d_in > 0 and (x.numel() // d_in) < w.shape[0]:
+                with torch.amp.autocast(device_type=x.device.type, enabled=False):
+                    x_in = x if x.dtype in (torch.float32, torch.float64) else x.float()
+                    x_rot = apply_block_hadamard(x_in, self._hadasmooth_blk)
+                x_eff = x_rot if x_rot.dtype == x.dtype else x_rot.to(dtype=x.dtype)
+                if w.dtype == x.dtype or torch.is_autocast_enabled(x.device.type):
+                    return lin(x_eff)
+                b = lin.bias
+                if b is not None and b.dtype != x.dtype:
+                    b = b.to(dtype=x.dtype)
+                return F.linear(x_eff, w.to(dtype=x.dtype), b)
+            w_eff = self._hadasmooth_weight(w, x.dtype)
             b = lin.bias
             if b is not None and b.dtype != x.dtype:
                 b = b.to(dtype=x.dtype)
@@ -5922,6 +6073,23 @@ class BaseFactorizedLM(nn.Module):
             and kv_cache is None
             and (mode == "full" or (mode == "every2" and (block_idx % 2 == 1)))
         ):
+            # P2: pass x0_unit and all da_bank tensors as explicit checkpoint() positional args.
+            da_meta: Optional[list[Optional[tuple[int, Optional[int]]]]] = None
+            da_tensors: list[torch.Tensor] = []
+            if da_bank is not None:
+                da_meta = []
+                for item in da_bank:
+                    if item is None:
+                        da_meta.append(None)
+                    elif len(item) == 3:
+                        da_meta.append((len(da_tensors), int(item[0])))
+                        da_tensors.append(item[1])
+                        da_tensors.append(item[2])
+                    else:
+                        da_meta.append((len(da_tensors), None))
+                        da_tensors.append(item[0])
+                        da_tensors.append(item[1])
+
             def _ckpt_fn(
                 h_in: torch.Tensor,
                 res_in: Optional[torch.Tensor],
@@ -5933,7 +6101,23 @@ class BaseFactorizedLM(nn.Module):
                 dp_in: Optional[torch.Tensor],
                 eff_a_w: Optional[torch.Tensor],
                 eff_f_w: Optional[torch.Tensor],
+                x0_in: Optional[torch.Tensor],
+                *da_flat: torch.Tensor,
             ):
+                if da_meta is not None:
+                    da_rebuilt: Optional[list[Optional[tuple[Any, ...]]]] = []
+                    for entry in da_meta:
+                        if entry is None:
+                            da_rebuilt.append(None)
+                        else:
+                            t_idx, slot_id = entry
+                            k_t, v_t = da_flat[t_idx], da_flat[t_idx + 1]
+                            if slot_id is not None:
+                                da_rebuilt.append((slot_id, k_t, v_t))
+                            else:
+                                da_rebuilt.append((k_t, v_t))
+                else:
+                    da_rebuilt = None
                 return block.forward_residual(
                     h_in,
                     res_in,
@@ -5957,10 +6141,10 @@ class BaseFactorizedLM(nn.Module):
                     incoming_post_norm_eps=incoming_post_norm_eps,
                     defer_post_ffn_norm=defer_post_ffn_norm,
                     block_mask=block_mask,
-                    x0_unit=x0_unit,
+                    x0_unit=x0_in,
                     delta_prev_p=dp_in,
                     return_delta_p=return_delta_p,
-                    da_bank=da_bank,
+                    da_bank=da_rebuilt,
                     return_da_kv=return_da_kv,
                     loop_idx=loop_idx,
                     pos_ids=pos_ids,
@@ -5983,6 +6167,8 @@ class BaseFactorizedLM(nn.Module):
                 delta_prev_p,
                 precomputed_eff_attn_w,
                 precomputed_eff_ffn_w,
+                x0_unit,
+                *da_tensors,
                 use_reentrant=False,
                 preserve_rng_state=False,
             )
@@ -6057,6 +6243,7 @@ class PlainTransformer(BaseFactorizedLM):
         if use_cache and cache is None:
             cache = LoopedKVCache()
         offset = cache.seq_len if cache is not None else 0
+        explicit_position_ids = position_ids is not None
         sdpa_attn_mask, cur_attn_mask, pos_ids, pos_max_hint, use_static_decode = (
             _prepare_cache_masks_and_positions(input_ids, attention_mask, position_ids, cache)
         )
@@ -6106,10 +6293,19 @@ class PlainTransformer(BaseFactorizedLM):
             else (self.cfg.head_dim // 2)
         )
         ssmax_log_n: Optional[torch.Tensor] = None
-        if bool(getattr(self.cfg, "use_ssmax", False)) and (pos_ids is not None or cache is None):
-            if pos_ids is not None:
+        if bool(getattr(self.cfg, "use_ssmax", False)):
+            if eot_mask_p is not None and not explicit_position_ids:
+                if cache is None:
+                    doc_pos = _build_doc_local_pos_ids(eot_mask_p, valid_mask=cur_attn_mask)
+                else:
+                    assert doc_ids_cur is not None
+                    doc_pos = _build_doc_local_pos_ids_from_doc_ids(
+                        doc_ids_cur, cache.doc_ids, full_valid_mask=cache.attention_mask
+                    )
+                ssmax_log_n = torch.log(doc_pos.to(device=h.device, dtype=torch.float32) + 2.0)
+            elif pos_ids is not None:
                 ssmax_log_n = torch.log(pos_ids.to(device=h.device, dtype=torch.float32) + 2.0)
-            else:
+            elif cache is None:
                 ssmax_log_n = torch.log(
                     torch.arange(T, device=h.device, dtype=torch.float32) + 2.0
                 )
@@ -6582,17 +6778,23 @@ class LoopedTransformer(BaseFactorizedLM):
         detach_loop_gates: bool = False,
         ssmax_log_n: Optional[torch.Tensor] = None,
         rope_n_rot: Optional[int] = None,
+        expected_past_len: Optional[int] = None,
     ) -> tuple[torch.Tensor, Optional[torch.Tensor]]:
+        expected_len = (
+            kv_cache.seq_len
+            if (kv_cache is not None and expected_past_len is None)
+            else (0 if expected_past_len is None else int(expected_past_len))
+        )
         if (
             kv_cache is not None
-            and kv_cache.seq_len > 0
+            and expected_len > 0
             and not kv_cache._in_graph_capture
             and len(self.coda) > 0
         ):
             coda_len = kv_cache._kv_lens.get(("coda", loop_idx, 0), 0)
-            if coda_len != kv_cache.seq_len:
+            if coda_len != expected_len:
                 raise ValueError(
-                    f"LoopedKVCache has seq_len={kv_cache.seq_len} but coda KV for loop "
+                    f"LoopedKVCache has seq_len={expected_len} but coda KV for loop "
                     f"r={loop_idx} has length {coda_len}; cannot switch exit mode on a warm "
                     f"cache that did not populate coda KV for loop r={loop_idx}."
                 )
@@ -6673,6 +6875,9 @@ class LoopedTransformer(BaseFactorizedLM):
         doc_boundary_token_ids: Optional[int | Sequence[int]] = None,
         detach_loop_gates: bool = False,
         eval_exit_loops: Optional[Sequence[int]] = None,
+        start_loop: int = 0,
+        end_loop: Optional[int] = None,
+        coda_free_final: bool = False,
     ) -> ModelOutput:
         _, T = input_ids.shape
         eval_exit_set: Optional[set[int]] = None
@@ -6709,6 +6914,17 @@ class LoopedTransformer(BaseFactorizedLM):
             R = self.cfg.default_num_loops if num_loops is None else int(num_loops)
         if R < 1:
             raise ValueError(f"num_loops must be >= 1, got {R}")
+        eff_start_loop = int(start_loop)
+        eff_end_loop = R if end_loop is None else int(end_loop)
+        if eff_start_loop < 0 or eff_end_loop <= eff_start_loop or eff_end_loop > R:
+            raise ValueError(
+                f"Invalid loop range [start_loop={eff_start_loop}, end_loop={eff_end_loop}) "
+                f"for num_loops={R}; require 0 <= start_loop < end_loop <= num_loops."
+            )
+        if eff_start_loop > 0 and eval_exit_set is not None:
+            raise ValueError("start_loop > 0 cannot be combined with eval_exit_loops")
+        if eff_start_loop > 0 and targets is not None:
+            raise ValueError("start_loop > 0 is an inference/LoopSpec hook and does not accept targets")
 
         # A3 / Bug #4: allow KD --all-exits to skip dead early exits (e.g. r=0 when
         # exit_weights[0] == 0.0), with a strict guard rejecting nonzero-weight skips.
@@ -6789,17 +7005,33 @@ class LoopedTransformer(BaseFactorizedLM):
         if cache is not None:
             if cache.num_loops is None:
                 cache.num_loops = R
-            elif cache.num_loops != R:
+            elif R > cache.num_loops:
                 raise ValueError(
                     f"LoopedKVCache was initialized with num_loops={cache.num_loops}, "
                     f"cannot switch to num_loops={R} mid-sequence."
                 )
-        offset = cache.seq_len if cache is not None else 0
-        sdpa_attn_mask, cur_attn_mask, pos_ids, pos_max_hint, use_static_decode = (
-            _prepare_cache_masks_and_positions(input_ids, attention_mask, position_ids, cache)
-        )
-        if cache is not None and cache.is_static:
-            cache._in_static_decode = use_static_decode
+        resume_state: Optional[dict[str, Any]] = None
+        resume_seq_len_before: int = 0
+        if eff_start_loop > 0:
+            if cache is None or cache._loop_resume_state is None:
+                raise ValueError(
+                    f"start_loop={eff_start_loop} > 0 requires a LoopedKVCache containing "
+                    "saved loop resume state from a prior [0, start_loop) pass."
+                )
+            resume_state = cache._loop_resume_state
+            if (
+                int(resume_state["next_loop"]) != eff_start_loop
+                or int(resume_state["T"]) != T
+                or int(resume_state["batch_size"]) != int(input_ids.shape[0])
+                or cache.seq_len != int(resume_state["seq_len_before"]) + T
+            ):
+                raise ValueError(
+                    f"LoopedKVCache resume state mismatch: expected next_loop={eff_start_loop}, "
+                    f"B={int(input_ids.shape[0])}, T={T}, seq_len={int(resume_state['seq_len_before']) + T}; "
+                    f"got next_loop={resume_state['next_loop']}, B={resume_state['batch_size']}, "
+                    f"T={resume_state['T']}, cache.seq_len={cache.seq_len}."
+                )
+            resume_seq_len_before = int(resume_state["seq_len_before"])
 
         if return_logits is None:
             return_logits = (
@@ -6821,262 +7053,316 @@ class LoopedTransformer(BaseFactorizedLM):
         use_da = bool(getattr(self.cfg, "use_depth_attention", False))
         use_proj_sph = any(b.use_proj_spheretnorm for b in self.core)
         nope_set = set(getattr(self.cfg, "nope_layer_indices", ()))
-        eot_ids = self.cfg.resolved_eot_token_ids()
-        doc_boundary_ids: tuple[int, ...] = ()
-        if doc_boundary_token_ids is not None:
-            if isinstance(doc_boundary_token_ids, int):
-                doc_boundary_ids = (int(doc_boundary_token_ids),)
-            else:
-                doc_boundary_ids = tuple(int(x) for x in doc_boundary_token_ids)
-        elif bool(getattr(self.cfg, "use_eot_doc_mask", False)):
-            doc_boundary_ids = tuple(eot_ids)
-        # P2-20 (r2): fail loudly when use_eot_doc_mask=True resolves to no IDs.
-        if bool(getattr(self.cfg, "use_eot_doc_mask", False)) and not doc_boundary_ids:
-            raise ValueError(
-                "use_eot_doc_mask=True but resolved_eot_token_ids() is empty and no "
-                "explicit doc_boundary_token_ids were provided; set eot_token_id / "
-                "eot_token_ids or pass doc_boundary_token_ids."
-            )
-        eot_mask = build_eot_mask(input_ids, eot_ids)
-        if eot_mask is not None and cur_attn_mask is not None:
-            eot_mask = eot_mask & cur_attn_mask
-        doc_boundary_mask: Optional[torch.Tensor] = None
-        if bool(getattr(self.cfg, "use_eot_doc_mask", False)) and doc_boundary_ids:
-            doc_boundary_mask = build_eot_mask(input_ids, doc_boundary_ids)
-            if doc_boundary_mask is not None and cur_attn_mask is not None:
-                doc_boundary_mask = doc_boundary_mask & cur_attn_mask
-        # Hoist EOT tap bitmask once per forward and thread it down into Canon-A/C convs.
-        use_canon_ac = bool(getattr(self.cfg, "use_canon_ac", False))
-        eot_bitmask = (
-            _get_eot_bitmask(eot_mask, 4)
-            if (use_fused and use_canon_ac and eot_mask is not None and cache is None)
-            else None
-        )
-        # P0-5 + P1-12: Opt-in EOT block-diagonal document attention mask
-        # (FlexAttention on CUDA for uncached forwards, exact boolean SDPA mask
-        # otherwise). Cached prefill/decode tracks per-slot doc IDs in the cache;
-        # unsupported cache modes raise instead of leaking cross-doc attention.
-        flex_block_mask: Any = None
-        doc_ids_cur: Optional[torch.Tensor] = None
-        if bool(getattr(self.cfg, "use_eot_doc_mask", False)) and doc_boundary_mask is not None:
-            sdpa_attn_mask, flex_block_mask, doc_ids_cur = _resolve_eot_doc_mask(
-                input_ids, doc_boundary_mask, cache, sdpa_attn_mask, cur_attn_mask
-            )
-
-        h = self.embed_tokens(input_ids)
-        if use_x0r:
-            with torch.amp.autocast(device_type=h.device.type, enabled=False):
-                x0_unit: Optional[torch.Tensor] = F.rms_norm(h, (h.shape[-1],), None, 1e-6)
-        else:
-            x0_unit = None
-        rope_dtype = torch.float32 if use_fused else h.dtype
-        if cache is not None and cache.is_static and not use_static_decode:
-            assert cache.static_capacity is not None
-            self.rope.ensure_capacity(cache.static_capacity, rope_dtype, with_nope=bool(nope_set))
-        if pos_ids is not None:
-            cos, sin = self.rope.forward_positions(pos_ids, rope_dtype, max_pos_hint=pos_max_hint)
-        else:
-            cos, sin = self.rope(T, rope_dtype, offset=offset)
-        cos_nope, sin_nope = self.rope.nope(T, rope_dtype) if nope_set else (None, None)
-
         prope_frac = float(getattr(self.cfg, "prope_fraction", 1.0))
         rope_n_rot_default = (
             max(1, int(round((self.cfg.head_dim // 2) * prope_frac)))
             if (0.0 < prope_frac < 1.0)
             else (self.cfg.head_dim // 2)
         )
-        ssmax_log_n: Optional[torch.Tensor] = None
-        if bool(getattr(self.cfg, "use_ssmax", False)) and (pos_ids is not None or cache is None):
-            if pos_ids is not None:
-                ssmax_log_n = torch.log(pos_ids.to(device=h.device, dtype=torch.float32) + 2.0)
-            else:
-                ssmax_log_n = torch.log(
-                    torch.arange(T, device=h.device, dtype=torch.float32) + 2.0
-                )
 
-        # Engram O(1) vectorized single-table lookup performed once per sequence, cast once.
-        if self.use_engram and self.engram_table is not None:
-            engram = _engram_table_forward_with_cache(
-                self.engram_table,
-                input_ids,
-                cache=cache,
-                eot_token_ids=eot_ids if eot_ids else None,
-                valid_mask=cur_attn_mask,
-            ).to(dtype=h.dtype)
+        if resume_state is not None:
+            assert cache is not None
+            offset = resume_seq_len_before
+            sdpa_attn_mask = resume_state["sdpa_attn_mask"]
+            cur_attn_mask = resume_state["cur_attn_mask"]
+            pos_ids = resume_state["pos_ids"]
+            use_static_decode = bool(resume_state["use_static_decode"])
+            flex_block_mask = resume_state["flex_block_mask"]
+            eot_mask = resume_state["eot_mask"]
+            eot_bitmask = resume_state["eot_bitmask"]
+            doc_boundary_mask = resume_state["doc_boundary_mask"]
+            doc_ids_cur = resume_state["doc_ids_cur"]
+            cos = resume_state["cos"]
+            sin = resume_state["sin"]
+            cos_nope = resume_state["cos_nope"]
+            sin_nope = resume_state["sin_nope"]
+            ssmax_log_n = resume_state["ssmax_log_n"]
+            h = resume_state["h"]
+            residual = None
+            h_prelude = resume_state["h_prelude"]
+            x0_unit = resume_state["x0_unit"]
+            v_0 = resume_state["v_0"]
+            da_pre0 = resume_state["da_pre0"]
+            core_ple_v = resume_state["core_ple_v"]
+            pre_coda_ple_v = resume_state["pre_coda_ple_v"]
+            core_k_n = resume_state["core_k_n"]
+            core_v = resume_state["core_v"]
+            p_normed = resume_state["p_normed"]
+            p_logit = resume_state["p_logit"]
+            if cache.is_static:
+                cache._in_static_decode = use_static_decode
+                if cache._pos_tensor is not None:
+                    cache._pos_tensor.fill_(resume_seq_len_before)
         else:
-            engram = None
+            offset = cache.seq_len if cache is not None else 0
+            explicit_position_ids = position_ids is not None
+            sdpa_attn_mask, cur_attn_mask, pos_ids, pos_max_hint, use_static_decode = (
+                _prepare_cache_masks_and_positions(input_ids, attention_mask, position_ids, cache)
+            )
+            if cache is not None and cache.is_static:
+                cache._in_static_decode = use_static_decode
 
-        # Prelude (chained fused residual-add + post_ffn_norm + RMSNorm)
-        residual: Optional[torch.Tensor] = None
-        v_0: Optional[torch.Tensor] = None
-        da_pre0: Optional[tuple[torch.Tensor, torch.Tensor]] = None
-        n_prelude = len(self.prelude)
-        has_pp_ple = (
-            self.use_engram
-            and isinstance(self.engram_post_prelude, EngramPLESite)
-            and self.engram_post_prelude.use_fused_ops
-        )
-        pre_post_w: Optional[torch.Tensor] = None
-        pre_post_eps: float = 1e-6
-        for l_idx, layer in enumerate(self.prelude):
-            ckey = ("prelude", l_idx) if cache is not None else None
-            capture_v0 = use_v_res and (l_idx == 0)
-            capture_da0 = use_da and (l_idx == n_prelude - 1)
-            can_defer_post = (
-                use_fused
-                and layer.use_fused_ops
-                and (layer.post_ffn_norm is not None)
-                and (
-                    (l_idx + 1 < n_prelude and self.prelude[l_idx + 1].use_fused_ops and (not use_x0r))
-                    or (l_idx + 1 == n_prelude and has_pp_ple)
+            eot_ids = self.cfg.resolved_eot_token_ids()
+            doc_boundary_ids: tuple[int, ...] = ()
+            if doc_boundary_token_ids is not None:
+                if isinstance(doc_boundary_token_ids, int):
+                    doc_boundary_ids = (int(doc_boundary_token_ids),)
+                else:
+                    doc_boundary_ids = tuple(int(x) for x in doc_boundary_token_ids)
+            elif bool(getattr(self.cfg, "use_eot_doc_mask", False)):
+                doc_boundary_ids = tuple(eot_ids)
+            # P2-20 (r2): fail loudly when use_eot_doc_mask=True resolves to no IDs.
+            if bool(getattr(self.cfg, "use_eot_doc_mask", False)) and not doc_boundary_ids:
+                raise ValueError(
+                    "use_eot_doc_mask=True but resolved_eot_token_ids() is empty and no "
+                    "explicit doc_boundary_token_ids were provided; set eot_token_id / "
+                    "eot_token_ids or pass doc_boundary_token_ids."
                 )
+            eot_mask = build_eot_mask(input_ids, eot_ids)
+            if eot_mask is not None and cur_attn_mask is not None:
+                eot_mask = eot_mask & cur_attn_mask
+            doc_boundary_mask: Optional[torch.Tensor] = None
+            if bool(getattr(self.cfg, "use_eot_doc_mask", False)) and doc_boundary_ids:
+                doc_boundary_mask = build_eot_mask(input_ids, doc_boundary_ids)
+                if doc_boundary_mask is not None and cur_attn_mask is not None:
+                    doc_boundary_mask = doc_boundary_mask & cur_attn_mask
+            # Hoist EOT tap bitmask once per forward and thread it down into Canon-A/C convs.
+            use_canon_ac = bool(getattr(self.cfg, "use_canon_ac", False))
+            eot_bitmask = (
+                _get_eot_bitmask(eot_mask, 4)
+                if (use_fused and use_canon_ac and eot_mask is not None and cache is None)
+                else None
             )
-            out_pre = self._run_block_residual(
-                layer,
-                h,
-                residual,
-                cos,
-                sin,
-                block_idx=l_idx,
-                kv_cache=cache,
-                cache_key=ckey,
-                return_v=capture_v0,
-                attn_mask=sdpa_attn_mask,
-                valid_mask=cur_attn_mask,
-                incoming_post_norm_weight=pre_post_w,
-                incoming_post_norm_eps=pre_post_eps,
-                defer_post_ffn_norm=can_defer_post,
-                block_mask=flex_block_mask,
-                x0_unit=x0_unit,
-                return_da_kv=capture_da0,
-                pos_ids=pos_ids,
-                detach_loop_gates=detach_loop_gates,
-                ssmax_log_n=ssmax_log_n,
-                rope_n_rot=rope_n_rot_default,
-            )
-            if capture_da0:
-                h, residual, v_0_c, _, da_pre0 = out_pre
-                if capture_v0:
-                    v_0 = v_0_c
-            elif capture_v0:
-                h, residual, v_0 = out_pre
-            else:
-                h, residual = out_pre
-            if can_defer_post:
-                assert layer.post_ffn_norm is not None
-                pre_post_w = layer.post_ffn_norm.effective_weight()
-                pre_post_eps = layer.post_ffn_norm.eps
-            else:
-                pre_post_w = None
-
-        # B3: Fold all active EngramPLESite out_proj GEMMs (144->576 x 3) into ONE GEMM (144->1728).
-        pp_ple_v: Optional[torch.Tensor] = None
-        core_ple_v: Optional[torch.Tensor] = None
-        pre_coda_ple_v: Optional[torch.Tensor] = None
-        if self.use_engram and engram is not None:
-            ple_sites: list[tuple[str, EngramPLESite]] = []
-            if isinstance(self.engram_post_prelude, EngramPLESite):
-                ple_sites.append(("pp", self.engram_post_prelude))
-            if isinstance(self.engram_core_gate, EngramPLESite):
-                ple_sites.append(("core", self.engram_core_gate))
-            pre_coda_mod = getattr(self, "engram_pre_coda", None)
-            if isinstance(pre_coda_mod, EngramPLESite):
-                ple_sites.append(("pre_coda", pre_coda_mod))
-
-            can_batch_ple = (
-                len(ple_sites) >= 2
-                and all(
-                    (not s.pre_proj) and type(s.out_proj) is nn.Linear and s.out_proj.bias is None
-                    for _, s in ple_sites
+            # P0-5 + P1-12: Opt-in EOT block-diagonal document attention mask
+            # (FlexAttention on CUDA for uncached forwards, exact boolean SDPA mask
+            # otherwise). Cached prefill/decode tracks per-slot doc IDs in the cache;
+            # unsupported cache modes raise instead of leaking cross-doc attention.
+            flex_block_mask: Any = None
+            doc_ids_cur: Optional[torch.Tensor] = None
+            if bool(getattr(self.cfg, "use_eot_doc_mask", False)) and doc_boundary_mask is not None:
+                sdpa_attn_mask, flex_block_mask, doc_ids_cur = _resolve_eot_doc_mask(
+                    input_ids, doc_boundary_mask, cache, sdpa_attn_mask, cur_attn_mask
                 )
-            )
-            can_share_pre_proj = (
-                len(ple_sites) >= 2
-                and all(s.pre_proj for _, s in ple_sites)
-                and all(s.inv_sqrt_e == ple_sites[0][1].inv_sqrt_e for _, s in ple_sites)
-            )
-            if can_batch_ple:
-                e_cast = engram if engram.dtype == h.dtype else engram.to(dtype=h.dtype)
-                w_cat = torch.cat([s.out_proj.weight for _, s in ple_sites], dim=0)
-                if w_cat.dtype != e_cast.dtype:
-                    w_cat = w_cat.to(dtype=e_cast.dtype)
-                v_all = F.linear(e_cast, w_cat)
-                v_splits = v_all.split([s.dim for _, s in ple_sites], dim=-1)
-                for (tag, _), v_part in zip(ple_sites, v_splits):
-                    if tag == "pp":
-                        pp_ple_v = v_part
-                    elif tag == "core":
-                        core_ple_v = v_part
-                    else:
-                        pre_coda_ple_v = v_part
-            elif can_share_pre_proj:
-                v_shared = ple_sites[0][1].precompute_v(engram, dtype=h.dtype)
-                for tag, _ in ple_sites:
-                    if tag == "pp":
-                        pp_ple_v = v_shared
-                    elif tag == "core":
-                        core_ple_v = v_shared
-                    else:
-                        pre_coda_ple_v = v_shared
-            else:
-                for tag, site in ple_sites:
-                    v_part = site.precompute_v(engram, dtype=h.dtype)
-                    if tag == "pp":
-                        pp_ple_v = v_part
-                    elif tag == "core":
-                        core_ple_v = v_part
-                    else:
-                        pre_coda_ple_v = v_part
 
-        if self.use_engram and self.engram_post_prelude is not None:
-            assert engram is not None
-            if isinstance(self.engram_post_prelude, EngramPLESite):
-                assert pp_ple_v is not None
-                ple_out, h_base = self.engram_post_prelude.forward_residual(
+            h = self.embed_tokens(input_ids)
+            if use_x0r:
+                with torch.amp.autocast(device_type=h.device.type, enabled=False):
+                    x0_unit: Optional[torch.Tensor] = F.rms_norm(h, (h.shape[-1],), None, 1e-6)
+            else:
+                x0_unit = None
+            rope_dtype = torch.float32 if use_fused else h.dtype
+            if cache is not None and cache.is_static and not use_static_decode:
+                assert cache.static_capacity is not None
+                self.rope.ensure_capacity(cache.static_capacity, rope_dtype, with_nope=bool(nope_set))
+            if pos_ids is not None:
+                cos, sin = self.rope.forward_positions(pos_ids, rope_dtype, max_pos_hint=pos_max_hint)
+            else:
+                cos, sin = self.rope(T, rope_dtype, offset=offset)
+            cos_nope, sin_nope = self.rope.nope(T, rope_dtype) if nope_set else (None, None)
+
+            ssmax_log_n: Optional[torch.Tensor] = None
+            if bool(getattr(self.cfg, "use_ssmax", False)):
+                if doc_boundary_mask is not None and not explicit_position_ids:
+                    if cache is None:
+                        doc_pos = _build_doc_local_pos_ids(
+                            doc_boundary_mask, valid_mask=cur_attn_mask
+                        )
+                    else:
+                        assert doc_ids_cur is not None
+                        doc_pos = _build_doc_local_pos_ids_from_doc_ids(
+                            doc_ids_cur, cache.doc_ids, full_valid_mask=cache.attention_mask
+                        )
+                    ssmax_log_n = torch.log(doc_pos.to(device=h.device, dtype=torch.float32) + 2.0)
+                elif pos_ids is not None:
+                    ssmax_log_n = torch.log(pos_ids.to(device=h.device, dtype=torch.float32) + 2.0)
+                elif cache is None:
+                    ssmax_log_n = torch.log(
+                        torch.arange(T, device=h.device, dtype=torch.float32) + 2.0
+                    )
+
+            # Engram O(1) vectorized single-table lookup performed once per sequence, cast once.
+            if self.use_engram and self.engram_table is not None:
+                engram = _engram_table_forward_with_cache(
+                    self.engram_table,
+                    input_ids,
+                    cache=cache,
+                    eot_token_ids=eot_ids if eot_ids else None,
+                    valid_mask=cur_attn_mask,
+                ).to(dtype=h.dtype)
+            else:
+                engram = None
+
+            # Prelude (chained fused residual-add + post_ffn_norm + RMSNorm)
+            residual: Optional[torch.Tensor] = None
+            v_0: Optional[torch.Tensor] = None
+            da_pre0: Optional[tuple[torch.Tensor, torch.Tensor]] = None
+            n_prelude = len(self.prelude)
+            has_pp_ple = (
+                self.use_engram
+                and isinstance(self.engram_post_prelude, EngramPLESite)
+                and self.engram_post_prelude.use_fused_ops
+            )
+            pre_post_w: Optional[torch.Tensor] = None
+            pre_post_eps: float = 1e-6
+            for l_idx, layer in enumerate(self.prelude):
+                ckey = ("prelude", l_idx) if cache is not None else None
+                capture_v0 = use_v_res and (l_idx == 0)
+                capture_da0 = use_da and (l_idx == n_prelude - 1)
+                can_defer_post = (
+                    use_fused
+                    and layer.use_fused_ops
+                    and (layer.post_ffn_norm is not None)
+                    and (
+                        (l_idx + 1 < n_prelude and self.prelude[l_idx + 1].use_fused_ops and (not use_x0r))
+                        or (l_idx + 1 == n_prelude and has_pp_ple)
+                    )
+                )
+                out_pre = self._run_block_residual(
+                    layer,
                     h,
                     residual,
-                    pp_ple_v,
-                    loop_idx=None,
+                    cos,
+                    sin,
+                    block_idx=l_idx,
+                    kv_cache=cache,
+                    cache_key=ckey,
+                    return_v=capture_v0,
+                    attn_mask=sdpa_attn_mask,
+                    valid_mask=cur_attn_mask,
                     incoming_post_norm_weight=pre_post_w,
                     incoming_post_norm_eps=pre_post_eps,
+                    defer_post_ffn_norm=can_defer_post,
+                    block_mask=flex_block_mask,
+                    x0_unit=x0_unit,
+                    return_da_kv=capture_da0,
+                    pos_ids=pos_ids,
+                    detach_loop_gates=detach_loop_gates,
+                    ssmax_log_n=ssmax_log_n,
+                    rope_n_rot=rope_n_rot_default,
                 )
-                h = h_base + ple_out
-                residual = None
-            else:
-                pp_k_n, pp_v = self.engram_post_prelude.precompute_kv(engram, dtype=h.dtype)
-                pp_ckey = ("engram_post_prelude",) if cache is not None else None
-                conv_out, h_base = _engram_gate_forward_residual(
-                    self.engram_post_prelude,
-                    h,
-                    residual,
-                    pp_k_n,
-                    pp_v,
-                    cache=cache,
-                    cache_key=pp_ckey,
-                    loop_idx=None,
-                    eot_mask=eot_mask,
-                    valid_mask=cur_attn_mask,
-                )
-                h = h_base + conv_out
-                residual = None
-        elif residual is not None:
-            h = h + residual
-            residual = None
+                if capture_da0:
+                    h, residual, v_0_c, _, da_pre0 = out_pre
+                    if capture_v0:
+                        v_0 = v_0_c
+                elif capture_v0:
+                    h, residual, v_0 = out_pre
+                else:
+                    h, residual = out_pre
+                if can_defer_post:
+                    assert layer.post_ffn_norm is not None
+                    pre_post_w = layer.post_ffn_norm.effective_weight()
+                    pre_post_eps = layer.post_ffn_norm.eps
+                else:
+                    pre_post_w = None
 
-        h_prelude = h
-        if self.prelude_gate is not None:
-            p_normed, p_logit = self.prelude_gate.precompute_prelude(h_prelude)
-        else:
-            p_normed, p_logit = None, None
-        if (
-            self.use_engram
-            and self.engram_core_gate is not None
-            and not isinstance(self.engram_core_gate, EngramPLESite)
-        ):
-            assert engram is not None
-            core_k_n, core_v = self.engram_core_gate.precompute_kv(engram, dtype=h.dtype)
-        else:
-            core_k_n, core_v = None, None
+            # B3: Fold all active EngramPLESite out_proj GEMMs (144->576 x 3) into ONE GEMM (144->1728).
+            pp_ple_v: Optional[torch.Tensor] = None
+            core_ple_v: Optional[torch.Tensor] = None
+            pre_coda_ple_v: Optional[torch.Tensor] = None
+            if self.use_engram and engram is not None:
+                ple_sites: list[tuple[str, EngramPLESite]] = []
+                if isinstance(self.engram_post_prelude, EngramPLESite):
+                    ple_sites.append(("pp", self.engram_post_prelude))
+                if isinstance(self.engram_core_gate, EngramPLESite):
+                    ple_sites.append(("core", self.engram_core_gate))
+                pre_coda_mod = getattr(self, "engram_pre_coda", None)
+                if isinstance(pre_coda_mod, EngramPLESite):
+                    ple_sites.append(("pre_coda", pre_coda_mod))
+
+                can_batch_ple = (
+                    len(ple_sites) >= 2
+                    and all(
+                        (not s.pre_proj) and type(s.out_proj) is nn.Linear and s.out_proj.bias is None
+                        for _, s in ple_sites
+                    )
+                )
+                can_share_pre_proj = (
+                    len(ple_sites) >= 2
+                    and all(s.pre_proj for _, s in ple_sites)
+                    and all(s.inv_sqrt_e == ple_sites[0][1].inv_sqrt_e for _, s in ple_sites)
+                )
+                if can_batch_ple:
+                    e_cast = engram if engram.dtype == h.dtype else engram.to(dtype=h.dtype)
+                    w_cat = torch.cat([s.out_proj.weight for _, s in ple_sites], dim=0)
+                    if w_cat.dtype != e_cast.dtype:
+                        w_cat = w_cat.to(dtype=e_cast.dtype)
+                    v_all = F.linear(e_cast, w_cat)
+                    v_splits = v_all.split([s.dim for _, s in ple_sites], dim=-1)
+                    for (tag, _), v_part in zip(ple_sites, v_splits):
+                        if tag == "pp":
+                            pp_ple_v = v_part
+                        elif tag == "core":
+                            core_ple_v = v_part
+                        else:
+                            pre_coda_ple_v = v_part
+                elif can_share_pre_proj:
+                    v_shared = ple_sites[0][1].precompute_v(engram, dtype=h.dtype)
+                    for tag, _ in ple_sites:
+                        if tag == "pp":
+                            pp_ple_v = v_shared
+                        elif tag == "core":
+                            core_ple_v = v_shared
+                        else:
+                            pre_coda_ple_v = v_shared
+                else:
+                    for tag, site in ple_sites:
+                        v_part = site.precompute_v(engram, dtype=h.dtype)
+                        if tag == "pp":
+                            pp_ple_v = v_part
+                        elif tag == "core":
+                            core_ple_v = v_part
+                        else:
+                            pre_coda_ple_v = v_part
+
+            if self.use_engram and self.engram_post_prelude is not None:
+                assert engram is not None
+                if isinstance(self.engram_post_prelude, EngramPLESite):
+                    assert pp_ple_v is not None
+                    ple_out, h_base = self.engram_post_prelude.forward_residual(
+                        h,
+                        residual,
+                        pp_ple_v,
+                        loop_idx=None,
+                        incoming_post_norm_weight=pre_post_w,
+                        incoming_post_norm_eps=pre_post_eps,
+                    )
+                    h = h_base + ple_out
+                    residual = None
+                else:
+                    pp_k_n, pp_v = self.engram_post_prelude.precompute_kv(engram, dtype=h.dtype)
+                    pp_ckey = ("engram_post_prelude",) if cache is not None else None
+                    conv_out, h_base = _engram_gate_forward_residual(
+                        self.engram_post_prelude,
+                        h,
+                        residual,
+                        pp_k_n,
+                        pp_v,
+                        cache=cache,
+                        cache_key=pp_ckey,
+                        loop_idx=None,
+                        eot_mask=eot_mask,
+                        valid_mask=cur_attn_mask,
+                    )
+                    h = h_base + conv_out
+                    residual = None
+            elif residual is not None:
+                h = h + residual
+                residual = None
+
+            h_prelude = h
+            if self.prelude_gate is not None:
+                p_normed, p_logit = self.prelude_gate.precompute_prelude(h_prelude)
+            else:
+                p_normed, p_logit = None, None
+            if (
+                self.use_engram
+                and self.engram_core_gate is not None
+                and not isinstance(self.engram_core_gate, EngramPLESite)
+            ):
+                assert engram is not None
+                core_k_n, core_v = self.engram_core_gate.precompute_kv(engram, dtype=h.dtype)
+            else:
+                core_k_n, core_v = None, None
 
         exit_weights = (
             self._get_exit_weights(R)
@@ -7247,14 +7533,23 @@ class LoopedTransformer(BaseFactorizedLM):
         ckpt_lc_moa = bool(R > 4)
 
         # DeltaLoop v5 per-core-layer previous-pass unit attention context carry (B1 fix).
-        delta_prev_p_list: list[Optional[torch.Tensor]] = [None] * len(self.core)
-        # 3-slot pre-RoPE Depth-Attention transient bank: {pre_0, mid_loop, prev_exit}.
-        da_mid_slot: Optional[tuple[torch.Tensor, torch.Tensor]] = None
-        da_prev_exit_slot: Optional[tuple[torch.Tensor, torch.Tensor]] = None
+        if resume_state is not None:
+            delta_prev_p_list: list[Optional[torch.Tensor]] = list(
+                resume_state["delta_prev_p_list"]
+            )
+            da_mid_slot: Optional[tuple[torch.Tensor, torch.Tensor]] = resume_state["da_mid_slot"]
+            da_prev_exit_slot: Optional[tuple[torch.Tensor, torch.Tensor]] = resume_state[
+                "da_prev_exit_slot"
+            ]
+        else:
+            delta_prev_p_list = [None] * len(self.core)
+            # 3-slot pre-RoPE Depth-Attention transient bank: {pre_0, mid_loop, prev_exit}.
+            da_mid_slot = None
+            da_prev_exit_slot = None
         da_mid_idx = len(self.core) // 2
 
-        block_counter = 0
-        for r in range(R):
+        block_counter = eff_start_loop * len(self.core)
+        for r in range(eff_start_loop, eff_end_loop):
             r_g2_dec: Optional[torch.Tensor] = None
             if is_stationary_g2:
                 assert isinstance(self.step_cond, ConformalG2StepConditioner)
@@ -7695,7 +7990,7 @@ class LoopedTransformer(BaseFactorizedLM):
                 mtp_loss_sum = m_loss if mtp_loss_sum is None else (mtp_loss_sum + m_loss)
                 mtp_loss_cnt += 1
 
-            is_last = r == R - 1
+            is_last = r == eff_end_loop - 1
             if loopcd_active and loopcd_mode in ("hidden", "hidden_ortho") and r == loopcd_early_r:
                 loopcd_early_state = h if residual is None else (h + residual)
 
@@ -7792,7 +8087,7 @@ class LoopedTransformer(BaseFactorizedLM):
                     h_for_exit, res_for_exit = self.engram_pre_coda.forward_residual(
                         h_for_exit, res_for_exit, pre_coda_ple_v, loop_idx=r
                     )
-                if coda_free_inter and not is_last:
+                if (coda_free_inter and not is_last) or (coda_free_final and is_last):
                     h_exit, res_exit = h_for_exit, res_for_exit
                     exit_post_w: Optional[torch.Tensor] = None
                     exit_post_eps: float = 1e-6
@@ -7821,6 +8116,7 @@ class LoopedTransformer(BaseFactorizedLM):
                         detach_loop_gates=detach_loop_gates,
                         ssmax_log_n=ssmax_log_n,
                         rope_n_rot=rope_n_rot_default,
+                        expected_past_len=(resume_seq_len_before if eff_start_loop > 0 else None),
                     )
                     if defer_coda_last_post:
                         assert self.coda[-1].post_ffn_norm is not None
@@ -7834,6 +8130,7 @@ class LoopedTransformer(BaseFactorizedLM):
                     or (
                         is_last
                         and eval_exit_set is None
+                        and targets is not None
                         and float(getattr(self.cfg, "dispersion_loss_weight", 0.0)) > 0.0
                     )
                 )
@@ -7850,7 +8147,11 @@ class LoopedTransformer(BaseFactorizedLM):
                             post_norm_weight=exit_post_w,
                             post_norm_eps=exit_post_eps,
                         )
-                        if is_last and float(getattr(self.cfg, "dispersion_loss_weight", 0.0)) > 0.0:
+                        if (
+                            is_last
+                            and targets is not None
+                            and float(getattr(self.cfg, "dispersion_loss_weight", 0.0)) > 0.0
+                        ):
                             final_normed_for_disp = normed_r
                     else:
                         normed_r = None
@@ -8025,11 +8326,74 @@ class LoopedTransformer(BaseFactorizedLM):
                         )
 
         if cache is not None:
-            if doc_ids_cur is not None and doc_boundary_mask is not None:
-                cache.append_doc_ids(doc_ids_cur, doc_boundary_mask)
-            cache.advance(T)
+            if eff_start_loop == 0:
+                if doc_ids_cur is not None and doc_boundary_mask is not None:
+                    cache.append_doc_ids(doc_ids_cur, doc_boundary_mask)
+                cache.advance(T)
+            elif cache.is_static and cache._pos_tensor is not None:
+                cache._pos_tensor.fill_(resume_seq_len_before + T)
             if cache.is_static:
                 cache._in_static_decode = False
+            # P1-17: persist prefix-reuse state when stopping before cache.num_loops so a
+            # follow-up verify pass with start_loop=eff_end_loop reuses core[0..eff_end_loop-1].
+            if (
+                cache.num_loops is not None
+                and eff_end_loop < cache.num_loops
+                and not cache._in_graph_capture
+            ):
+                h_resume = (h if residual is None else (h + residual)).detach()
+                cache._loop_resume_state = {
+                    "next_loop": int(eff_end_loop),
+                    "seq_len_before": int(offset if eff_start_loop == 0 else resume_seq_len_before),
+                    "batch_size": int(input_ids.shape[0]),
+                    "T": int(T),
+                    "h": h_resume,
+                    "h_prelude": h_prelude.detach(),
+                    "x0_unit": None if x0_unit is None else x0_unit.detach(),
+                    "v_0": None if v_0 is None else v_0.detach(),
+                    "da_pre0": (
+                        None
+                        if da_pre0 is None
+                        else (da_pre0[0].detach(), da_pre0[1].detach())
+                    ),
+                    "da_mid_slot": (
+                        None
+                        if da_mid_slot is None
+                        else (da_mid_slot[0].detach(), da_mid_slot[1].detach())
+                    ),
+                    "da_prev_exit_slot": (
+                        None
+                        if da_prev_exit_slot is None
+                        else (da_prev_exit_slot[0].detach(), da_prev_exit_slot[1].detach())
+                    ),
+                    "delta_prev_p_list": [
+                        None if dp is None else dp.detach() for dp in delta_prev_p_list
+                    ],
+                    "core_ple_v": None if core_ple_v is None else core_ple_v.detach(),
+                    "pre_coda_ple_v": None if pre_coda_ple_v is None else pre_coda_ple_v.detach(),
+                    "core_k_n": None if core_k_n is None else core_k_n.detach(),
+                    "core_v": None if core_v is None else core_v.detach(),
+                    "p_normed": None if p_normed is None else p_normed.detach(),
+                    "p_logit": None if p_logit is None else p_logit.detach(),
+                    "cos": cos.detach(),
+                    "sin": sin.detach(),
+                    "cos_nope": None if cos_nope is None else cos_nope.detach(),
+                    "sin_nope": None if sin_nope is None else sin_nope.detach(),
+                    "ssmax_log_n": None if ssmax_log_n is None else ssmax_log_n.detach(),
+                    "sdpa_attn_mask": None if sdpa_attn_mask is None else sdpa_attn_mask.detach(),
+                    "cur_attn_mask": None if cur_attn_mask is None else cur_attn_mask.detach(),
+                    "pos_ids": None if pos_ids is None else pos_ids.detach(),
+                    "flex_block_mask": flex_block_mask,
+                    "eot_mask": None if eot_mask is None else eot_mask.detach(),
+                    "eot_bitmask": None if eot_bitmask is None else eot_bitmask.detach(),
+                    "doc_boundary_mask": (
+                        None if doc_boundary_mask is None else doc_boundary_mask.detach()
+                    ),
+                    "doc_ids_cur": None if doc_ids_cur is None else doc_ids_cur.detach(),
+                    "use_static_decode": bool(use_static_decode),
+                }
+            else:
+                cache._loop_resume_state = None
 
         if use_tensor_aux and aux_hidden_selected is not None:
             # Arm 6 post-loop hoist: apply engram_pre_coda ONCE after loop, unpacking
@@ -8958,7 +9322,7 @@ class CUDAGraphDecodeRunner:
         if max_kv_bytes is not None:
             self.max_kv_bytes: Optional[int] = max(1, int(max_kv_bytes))
         elif dev.type == "cuda":
-            self.max_kv_bytes = 2 * 1024 * 1024 * 1024  # 2 GiB KV cache cap on CUDA
+            self.max_kv_bytes = self._auto_max_kv_bytes(dev)
         else:
             self.max_kv_bytes = None
         self.compatible = self.is_model_compatible(self._raw_model)
@@ -8977,6 +9341,7 @@ class CUDAGraphDecodeRunner:
         self._supports_loops: bool = False
         self._supports_loopcd: bool = False
         self._quad_proj_ok: bool = False
+        self._normed_proj_ok: bool = False
         if self.compatible:
             fwd_params = inspect.signature(self._raw_model.forward).parameters
             self._supports_loops = "num_loops" in fwd_params
@@ -8984,9 +9349,16 @@ class CUDAGraphDecodeRunner:
             proj = getattr(self._raw_model, "_project_logits_from_emb", None)
             if callable(proj):
                 try:
-                    self._quad_proj_ok = "q_emb" in inspect.signature(proj).parameters
+                    proj_params = inspect.signature(proj).parameters
+                    has_var_kw = any(
+                        p.kind == inspect.Parameter.VAR_KEYWORD
+                        for p in proj_params.values()
+                    )
+                    self._quad_proj_ok = "q_emb" in proj_params
+                    self._normed_proj_ok = ("normed_h" in proj_params) or has_var_kw
                 except (TypeError, ValueError):
                     self._quad_proj_ok = False
+                    self._normed_proj_ok = False
             # Pre-size RoPE/NoPE tables to max_seq_len so later decode buckets never
             # reallocate cached RoPE buffers underneath captured CUDA graphs.
             if self.max_seq_len is not None and hasattr(self._raw_model, "rope"):
@@ -8996,6 +9368,40 @@ class CUDAGraphDecodeRunner:
                     nope_set = set(getattr(cfg, "nope_layer_indices", ())) if cfg is not None else set()
                     init_dtype = torch.float32 if use_fused else self._resolve_compute_dtype()
                     rope.ensure_capacity(self.max_seq_len, init_dtype, with_nope=bool(nope_set))
+
+    @staticmethod
+    def _auto_max_kv_bytes(dev: torch.device) -> int:
+        """P1-16: auto-size CUDA decode KV cap to min(16 GiB, 20% free VRAM)."""
+        cap_16gib = 16 * 1024 * 1024 * 1024
+        fallback_2gib = 2 * 1024 * 1024 * 1024
+        if dev.type != "cuda" or not torch.cuda.is_available():
+            return fallback_2gib
+        try:
+            free_bytes, _total_bytes = torch.cuda.mem_get_info(dev)
+            return max(1, min(cap_16gib, int(free_bytes) // 5))
+        except Exception:
+            return fallback_2gib
+
+    @contextmanager
+    def _freeze_engram_ema_ctx(self):
+        """P1-04: suspend Engram running-EMA updates during decode / graph capture if training."""
+        raw = self._raw_model
+        eng = getattr(raw, "engram_table", None)
+        if (
+            eng is not None
+            and bool(getattr(eng, "ema_zero_mean", False))
+            and (raw.training or eng.training)
+            and bool(getattr(eng, "_ema_update_active", False))
+            and callable(getattr(eng, "set_ema_update_active", None))
+        ):
+            prev = bool(eng._ema_update_active)
+            eng.set_ema_update_active(False)
+            try:
+                yield
+            finally:
+                eng.set_ema_update_active(prev)
+        else:
+            yield
 
     @staticmethod
     def _unwrap_model(model: nn.Module) -> nn.Module:
@@ -9106,7 +9512,10 @@ class CUDAGraphDecodeRunner:
                 for dt, (buf, *_) in self._shared_quad_h2.items()
             )
         )
-        return (param_ptrs, rope_sig, quad_sig)
+        # P0-09(a): track HadaSmooth offline fold bit so in-place fold_hadasmooth_offline()
+        # invalidates captured graphs even though weight data_ptr() stays identical.
+        hadasmooth_folded = bool(getattr(self._raw_model, "_hadasmooth_folded_py", False))
+        return (param_ptrs, rope_sig, quad_sig, hadasmooth_folded)
 
     @staticmethod
     def _release_entry(entry: _DecodeGraphEntry) -> None:
@@ -9406,11 +9815,16 @@ class CUDAGraphDecodeRunner:
             else None
         )
         n_last_full = getattr(out, "final_normed_hidden", None)
-        n_last = n_last_full[:, -1:, :] if n_last_full is not None else None
+        n_last = (
+            n_last_full[:, -1:, :]
+            if (n_last_full is not None and self._normed_proj_ok)
+            else None
+        )
         w_h2 = entry.quad_w_h2_buf if q_last is not None else None
-        logits = raw._project_logits_from_emb(
-            h_last, q_last, weight_h2=w_h2, normed_h=n_last
-        ).squeeze(1)
+        proj_kw: dict[str, Any] = {"weight_h2": w_h2}
+        if n_last is not None:
+            proj_kw["normed_h"] = n_last
+        logits = raw._project_logits_from_emb(h_last, q_last, **proj_kw).squeeze(1)
 
         early_logits_out: Optional[torch.Tensor] = None
         final_h_out: Optional[torch.Tensor] = None
@@ -9425,13 +9839,17 @@ class CUDAGraphDecodeRunner:
                 else None
             )
             en_full = getattr(out, "loopcd_early_normed", None)
-            en_last = en_full[:, -1:, :] if en_full is not None else None
-            e_logits = raw._project_logits_from_emb(
-                eh_last,
-                eq_last,
-                weight_h2=(entry.quad_w_h2_buf if eq_last is not None else None),
-                normed_h=en_last,
-            ).squeeze(1)
+            en_last = (
+                en_full[:, -1:, :]
+                if (en_full is not None and self._normed_proj_ok)
+                else None
+            )
+            e_proj_kw: dict[str, Any] = {
+                "weight_h2": (entry.quad_w_h2_buf if eq_last is not None else None),
+            }
+            if en_last is not None:
+                e_proj_kw["normed_h"] = en_last
+            e_logits = raw._project_logits_from_emb(eh_last, eq_last, **e_proj_kw).squeeze(1)
             if entry.return_loopcd_early:
                 early_logits_out = e_logits
                 final_h_out = h_last
@@ -9451,7 +9869,7 @@ class CUDAGraphDecodeRunner:
         kw = self._build_forward_kwargs(entry)
         kw["attention_mask"] = entry.valid_mask
         kw["position_ids"] = entry.pos_ids
-        with self._make_autocast_ctx(entry.dtype):
+        with self._freeze_engram_ema_ctx(), self._make_autocast_ctx(entry.dtype):
             out = raw(entry.input_ids, **kw)
             logits, early_logits, final_h, early_h = self._project_from_output(entry, out)
 
@@ -9500,22 +9918,23 @@ class CUDAGraphDecodeRunner:
 
         cache._in_graph_capture = True
         try:
-            warmup_stream = torch.cuda.Stream(device=self.device)
-            warmup_stream.wait_stream(torch.cuda.current_stream(self.device))
-            with torch.cuda.stream(warmup_stream):
-                for w_idx in range(2):
-                    _restore_recurrent()
-                    self._run_static_step_body(entry, allocate_outputs=(w_idx == 0))
-            torch.cuda.current_stream(self.device).wait_stream(warmup_stream)
+            with self._freeze_engram_ema_ctx():
+                warmup_stream = torch.cuda.Stream(device=self.device)
+                warmup_stream.wait_stream(torch.cuda.current_stream(self.device))
+                with torch.cuda.stream(warmup_stream):
+                    for w_idx in range(2):
+                        _restore_recurrent()
+                        self._run_static_step_body(entry, allocate_outputs=(w_idx == 0))
+                torch.cuda.current_stream(self.device).wait_stream(warmup_stream)
 
-            _restore_recurrent()
-            g = torch.cuda.CUDAGraph()
-            with torch.cuda.graph(g, pool=self._graph_pool):
-                self._run_static_step_body(entry, allocate_outputs=False)
-            if self._graph_pool is None:
-                self._graph_pool = g.pool()
-            entry.graph = g
-            entry.captured = True
+                _restore_recurrent()
+                g = torch.cuda.CUDAGraph()
+                with torch.cuda.graph(g, pool=self._graph_pool):
+                    self._run_static_step_body(entry, allocate_outputs=False)
+                if self._graph_pool is None:
+                    self._graph_pool = g.pool()
+                entry.graph = g
+                entry.captured = True
         except RuntimeError as err:
             entry.capture_failed = True
             entry.graph = None
@@ -9781,7 +10200,7 @@ class CUDAGraphDecodeRunner:
         if attention_mask is not None:
             kw["attention_mask"] = attention_mask
 
-        with self._make_autocast_ctx(compute_dtype):
+        with self._freeze_engram_ema_ctx(), self._make_autocast_ctx(compute_dtype):
             out = raw(prompt_ids, **kw)
             q_last_full = getattr(out, "final_quad_hidden", None)
             if q_last_full is not None and self._quad_proj_ok:
@@ -9825,7 +10244,13 @@ class CUDAGraphDecodeRunner:
                 f"Static decode capacity {entry.capacity} exhausted at seq_len={entry.cache.seq_len}"
             )
 
-        if self._weights_dirty:
+        cur_hs_folded = bool(getattr(self._raw_model, "_hadasmooth_folded_py", False))
+        hs_changed = (
+            self._weight_ptrs is not None
+            and len(self._weight_ptrs) >= 4
+            and self._weight_ptrs[3] != cur_hs_folded
+        )
+        if self._weights_dirty or hs_changed:
             self._sync_entry_quad_h2(entry)
             cur_ptrs = self._snapshot_weight_ptrs()
             if self._weight_ptrs is not None and cur_ptrs != self._weight_ptrs:
