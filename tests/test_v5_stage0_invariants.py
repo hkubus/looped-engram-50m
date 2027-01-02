@@ -1798,4 +1798,262 @@ def test_wt4a_07_tail_loop_lc_moa_oec_hoists_dispersion_and_qkv_v5(monkeypatch):
     out_mtp.loss.backward()
 
 
+def test_wt4a_08_canonicalize_like_opcheck_and_inductor_t1_h1():
+    """P0-3 regression: pure-Python _is_non_overlapping_and_dense / _canonicalize_like (zero
+    AttributeError, non-aliasing), torch.library.opcheck on _gqa_lse_sink_attn_{fwd,bwd}_op
+    and _gqa_lse_sink_post_attn_{fwd,bwd}_op across BTHD-transposed, BHTD-contiguous, and T=1/H=1,
+    plus eager and torch.compile(backend='inductor') fwd+bwd on tiny 50m_v5 (T=1/H=1 and B=2/T=8/H=4)."""
+    from model import (
+        _GQA_LSE_BACKEND_TRITON,
+        _canonicalize_like,
+        _gqa_lse_sink_attn_bwd_op,
+        _gqa_lse_sink_attn_fwd_op,
+        _gqa_lse_sink_post_attn_bwd_op,
+        _gqa_lse_sink_post_attn_fwd_op,
+        _is_non_overlapping_and_dense,
+    )
+
+    torch.manual_seed(108)
+
+    # 1. Direct _is_non_overlapping_and_dense & _canonicalize_like contract checks
+    ref_bhtd = torch.randn(2, 4, 8, 16)
+    src_bhtd = torch.randn(2, 4, 8, 16)
+    assert _is_non_overlapping_and_dense(ref_bhtd)
+    # Distinct storage with matching dense strides -> zero-copy
+    out_zc = _canonicalize_like(src_bhtd, ref_bhtd)
+    assert out_zc is src_bhtd
+    # Same storage (aliasing) -> fresh non-aliasing copy with matching strides
+    out_no_alias = _canonicalize_like(ref_bhtd, ref_bhtd)
+    assert out_no_alias.untyped_storage().data_ptr() != ref_bhtd.untyped_storage().data_ptr()
+    assert out_no_alias.stride() == ref_bhtd.stride() and torch.equal(out_no_alias, ref_bhtd)
+
+    # BTHD-transposed, T=1/H=1, numel <= 1, non-dense sliced, and stride=0 expanded
+    ref_bthd = torch.randn(2, 8, 4, 16).transpose(1, 2)
+    assert _is_non_overlapping_and_dense(ref_bthd)
+    out_bthd = _canonicalize_like(src_bhtd, ref_bthd)
+    assert out_bthd.stride() == torch.empty_like(ref_bthd).stride()
+    assert torch.equal(out_bthd, src_bhtd)
+
+    assert _is_non_overlapping_and_dense(torch.randn(1, 1, 1, 1))
+    assert _is_non_overlapping_and_dense(torch.randn(0, 4, 8, 16))
+    ref_slice = torch.randn(2, 4, 16, 16)[:, :, ::2, :]
+    ref_exp = torch.randn(2, 1, 8, 16).expand(2, 4, 8, 16)
+    assert not _is_non_overlapping_and_dense(ref_slice)
+    assert not _is_non_overlapping_and_dense(ref_exp)
+    for bad_ref in (ref_slice, ref_exp):
+        c_bad = _canonicalize_like(bad_ref.clone(), bad_ref)
+        assert c_bad.stride() == torch.empty_like(bad_ref).stride()
+        assert _is_non_overlapping_and_dense(c_bad)
+        assert torch.equal(c_bad, bad_ref)
+
+    # 2. torch.library.opcheck on _gqa_lse_sink_attn_{fwd,bwd}_op + post_attn_{fwd,bwd}_op
+    # covering BTHD-transposed, BHTD-contiguous (hits src.stride()==ref.stride()), and T=1/H=1.
+    for B, H, H_kv, T, D in ((2, 4, 2, 8, 16), (2, 1, 1, 1, 16)):
+        sm_scale = 1.0 / math.sqrt(float(D))
+        grads_by_layout: dict[str, tuple[torch.Tensor, ...]] = {}
+        for layout in ("bthd", "bhtd"):
+            torch.manual_seed(208)
+            if layout == "bthd":
+                q0 = torch.randn(B, T, H, D).transpose(1, 2) * 0.25
+                k0 = torch.randn(B, T, H_kv, D).transpose(1, 2) * 0.25
+                v0 = torch.randn(B, T, H_kv, D).transpose(1, 2) * 0.25
+                go0 = torch.randn(B, T, H, D).transpose(1, 2) * 0.25
+            else:
+                q0 = torch.randn(B, T, H, D).transpose(1, 2).contiguous() * 0.25
+                k0 = torch.randn(B, T, H_kv, D).transpose(1, 2).contiguous() * 0.25
+                v0 = torch.randn(B, T, H_kv, D).transpose(1, 2).contiguous() * 0.25
+                go0 = torch.randn(B, T, H, D).transpose(1, 2).contiguous() * 0.25
+            sink0 = torch.randn(H) * 0.2
+
+            # opcheck on fwd (with autograd -> invokes _gqa_lse_sink_attn_bwd_op)
+            q_g = q0.detach().clone().requires_grad_(True)
+            k_g = k0.detach().clone().requires_grad_(True)
+            v_g = v0.detach().clone().requires_grad_(True)
+            s_g = sink0.detach().clone().requires_grad_(True)
+            torch.library.opcheck(
+                _gqa_lse_sink_attn_fwd_op,
+                (q_g, k_g, v_g, s_g, True, sm_scale, _GQA_LSE_BACKEND_TRITON),
+            )
+
+            # Direct opcheck on _gqa_lse_sink_attn_bwd_op (explicitly hits _canonicalize_like!)
+            out_s, lse_s = _gqa_lse_sink_attn_fwd_op(
+                q0, k0, v0, sink0, True, sm_scale, _GQA_LSE_BACKEND_TRITON
+            )
+            torch.library.opcheck(
+                _gqa_lse_sink_attn_bwd_op,
+                (
+                    go0,
+                    q0,
+                    k0,
+                    v0,
+                    out_s,
+                    lse_s,
+                    sink0,
+                    True,
+                    sm_scale,
+                    _GQA_LSE_BACKEND_TRITON,
+                    True,
+                    True,
+                    True,
+                    True,
+                ),
+            )
+
+            # opcheck on promoted A2 _gqa_lse_sink_post_attn_{fwd,bwd}_op
+            prev_p = torch.randn(B, H, T, D) * 0.2
+            eras = torch.randn(H) * 0.2
+            gl = torch.randn(B, T, H) * 0.2
+            gb = torch.randn(H) * 0.2
+            dy_bt = torch.randn(B, T, H * D) * 0.2
+            dp_ext = torch.randn(B, H, T, D) * 0.2
+            torch.library.opcheck(
+                _gqa_lse_sink_post_attn_fwd_op,
+                (
+                    q0.detach().clone().requires_grad_(True),
+                    k0.detach().clone().requires_grad_(True),
+                    v0.detach().clone().requires_grad_(True),
+                    sink0.detach().clone().requires_grad_(True),
+                    prev_p.detach().clone().requires_grad_(True),
+                    eras.detach().clone().requires_grad_(True),
+                    gl.detach().clone().requires_grad_(True),
+                    gb.detach().clone().requires_grad_(True),
+                    True,
+                    sm_scale,
+                    _GQA_LSE_BACKEND_TRITON,
+                    True,
+                    True,
+                    True,
+                    True,
+                    1e-6,
+                ),
+            )
+            _, a2_os, a2_lse, a2_pc, a2_rstd = _gqa_lse_sink_post_attn_fwd_op(
+                q0,
+                k0,
+                v0,
+                sink0,
+                prev_p,
+                eras,
+                gl,
+                gb,
+                True,
+                sm_scale,
+                _GQA_LSE_BACKEND_TRITON,
+                True,
+                True,
+                True,
+                True,
+                1e-6,
+            )
+            torch.library.opcheck(
+                _gqa_lse_sink_post_attn_bwd_op,
+                (
+                    dy_bt,
+                    dp_ext,
+                    q0,
+                    k0,
+                    v0,
+                    sink0,
+                    a2_os,
+                    a2_lse,
+                    a2_pc,
+                    a2_rstd,
+                    prev_p,
+                    eras,
+                    gl,
+                    gb,
+                    True,
+                    sm_scale,
+                    _GQA_LSE_BACKEND_TRITON,
+                    True,
+                    True,
+                    True,
+                    True,
+                    True,
+                    True,
+                    True,
+                    True,
+                    True,
+                    True,
+                    True,
+                    True,
+                    True,
+                    True,
+                    1e-6,
+                ),
+            )
+
+            # 3. Eager _gqa_lse_sink_attn_fwd_op + .backward() parity & stride check
+            qe = q0.detach().clone().requires_grad_(True)
+            ke = k0.detach().clone().requires_grad_(True)
+            ve = v0.detach().clone().requires_grad_(True)
+            se = sink0.detach().clone().requires_grad_(True)
+            oe, _ = _gqa_lse_sink_attn_fwd_op(
+                qe, ke, ve, se, True, sm_scale, _GQA_LSE_BACKEND_TRITON
+            )
+            assert oe.stride() == torch.empty_like(qe).stride()
+            (oe * go0).sum().backward()
+            assert qe.grad is not None and ke.grad is not None and ve.grad is not None and se.grad is not None
+            assert qe.grad.stride() == torch.empty_like(qe).stride()
+            assert ke.grad.stride() == torch.empty_like(ke).stride()
+            assert ve.grad.stride() == torch.empty_like(ve).stride()
+            assert all(torch.isfinite(g).all() for g in (qe.grad, ke.grad, ve.grad, se.grad))
+            grads_by_layout[layout] = (oe.detach(), qe.grad.detach(), ke.grad.detach(), ve.grad.detach(), se.grad.detach())
+
+        for t_bthd, t_bhtd in zip(grads_by_layout["bthd"], grads_by_layout["bhtd"]):
+            assert torch.allclose(t_bthd, t_bhtd, atol=1e-5, rtol=1e-5)
+
+    # 4. torch.compile(backend="inductor") fwd+bwd on tiny looped_engram_50m_v5
+    # for BOTH (B=2, T=1, H=1) and (B=2, T=8, H=4)
+    for label, B, T, H, H_kv, D_model in (
+        ("T1_H1", 2, 1, 1, 1, 32),
+        ("B2_T8_H4", 2, 8, 4, 2, 64),
+    ):
+        torch._dynamo.reset()
+        cfg = _tiny_v5_cfg(
+            dim=D_model,
+            d_emb=16,
+            d_ff=D_model * 2,
+            n_heads=H,
+            n_kv_heads=H_kv,
+            default_num_loops=2,
+            max_loops=2,
+            use_fused_ops=True,
+            engram_dropout=0.0,
+            loop_mtp_weight=0.0 if T == 1 else 0.05,
+            dispersion_loss_weight=0.002,
+        )
+        m_eager = build_model(cfg, load_canon_from_tokenizer=False).train()
+        m_comp = copy.deepcopy(m_eager).train()
+        compiled = torch.compile(m_comp, backend="inductor")
+        x_in = torch.randint(2, cfg.vocab_size, (B, T))
+        tgt_in = torch.randint(2, cfg.vocab_size, (B, T))
+
+        torch.manual_seed(308)
+        out_e = m_eager(x_in, targets=tgt_in)
+        torch.manual_seed(308)
+        out_c = compiled(x_in, targets=tgt_in)
+        assert out_e.loss is not None and out_c.loss is not None
+        assert torch.isfinite(out_c.loss), f"{label}: non-finite compiled loss"
+        assert torch.allclose(out_c.loss, out_e.loss, atol=1e-4, rtol=1e-3), (
+            f"{label}: inductor loss {out_c.loss.item()} vs eager {out_e.loss.item()}"
+        )
+        out_e.loss.backward()
+        out_c.loss.backward()
+        nz_grads = 0
+        for (n, pe), (_, pc) in zip(m_eager.named_parameters(), m_comp.named_parameters()):
+            if pe.grad is None and pc.grad is None:
+                continue
+            assert pe.grad is not None and pc.grad is not None, f"{label}: grad presence mismatch on {n}"
+            assert torch.isfinite(pc.grad).all(), f"{label}: non-finite grad on {n}"
+            if pc.grad.abs().max().item() > 0.0:
+                nz_grads += 1
+            assert torch.allclose(pc.grad, pe.grad, atol=1e-3, rtol=1e-2), (
+                f"{label}: inductor grad mismatch on {n}"
+            )
+        assert nz_grads > 0, f"{label}: expected nonzero grads under inductor"
+    torch._dynamo.reset()
+
+
+
 

@@ -2510,12 +2510,34 @@ def _gqa_lse_backend_fwd(
     return out_raw, lse_3d
 
 
+def _is_non_overlapping_and_dense(t: torch.Tensor) -> bool:
+    """Pure-Python equivalent of ATen `is_non_overlapping_and_dense` (no private C++ bindings)."""
+    if t.numel() <= 1:
+        return True
+    dims = [(int(st), int(sz)) for st, sz in zip(t.stride(), t.shape) if int(sz) > 1]
+    dims.sort(key=lambda x: x[0])
+    expected = 1
+    for st, sz in dims:
+        if st <= 0 or st != expected:
+            return False
+        expected *= sz
+    return True
+
+
 def _canonicalize_like(src: torch.Tensor, ref: torch.Tensor) -> torch.Tensor:
-    """Ensure `src` matches `torch.empty_like(ref)` strides/dtype (zero-copy when already matching)."""
+    """Ensure `src` matches `torch.empty_like(ref)` shape/strides/dtype (zero-copy when matching).
+
+    Callers pass freshly allocated outputs (`dq/dk/dv`, `out_sink`); if `src` shares
+    storage with `ref` (e.g. direct call or 0-byte empty tensor), allocate a fresh
+    `torch.empty_like(ref)` copy to preserve the `custom_op` / `opcheck` non-aliasing contract.
+    """
     if (
-        src.dtype == ref.dtype
+        src.shape == ref.shape
+        and src.dtype == ref.dtype
+        and src.device == ref.device
         and src.stride() == ref.stride()
-        and src.is_non_overlapping_and_dense()
+        and _is_non_overlapping_and_dense(src)
+        and src.untyped_storage().data_ptr() != ref.untyped_storage().data_ptr()
     ):
         return src
     out = torch.empty_like(ref)
@@ -3001,10 +3023,7 @@ def _gqa_lse_sink_post_attn_fwd_op(
         )
     )
     # Canonicalize out_sink layout to match torch.empty_like(q) across all 3 backends & fake.
-    if out_sink.stride() != q.stride():
-        os_canon = torch.empty_like(q)
-        os_canon.copy_(out_sink)
-        out_sink = os_canon
+    out_sink = _canonicalize_like(out_sink, q)
     return y_bt_hd, out_sink, lse_sink, delta_p_cur, delta_rstd
 
 
