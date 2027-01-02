@@ -43,7 +43,13 @@ from fused_ops import (
     fused_qkv_qk_norm_rope,
     fused_swiglu,
 )
-from triton_attn import triton_gqa_gated_attn
+from triton_attn import (
+    _triton_gqa_gated_attn_bwd_op,
+    _triton_gqa_gated_attn_fwd_op,
+    has_triton_attn,
+    triton_gqa_gated_attn,
+)
+from sparse_adamw import bump_weight_mutation_counter_
 from losses import (
     chunked_linear_cross_entropy,
     chunked_quad_rbf_cross_entropy,
@@ -130,7 +136,10 @@ class LoopedKVCache:
         self._spec_k_max: int = 0
         self._spec_conv_ext: dict[tuple[Any, ...], torch.Tensor] = {}
         self._spec_conv_eot_ext: dict[tuple[Any, ...], torch.Tensor] = {}
+        self._spec_conv_kpad: dict[tuple[Any, ...], int] = {}
         self._spec_engram_ext: Optional[torch.Tensor] = None
+        self._spec_engram_eot: Optional[torch.Tensor] = None
+        self._spec_doc_eot: Optional[torch.Tensor] = None
         # Static-capacity graph-safe state (allocated lazily or via allocate_static).
         self._static_batch_size: int = 0
         self._static_device: Optional[torch.device] = None
@@ -305,7 +314,7 @@ class LoopedKVCache:
                 )
             return t.expand(n, *t.shape[1:]).clone()
 
-        new = LoopedKVCache(max_seq_len=self.max_seq_len)
+        new = LoopedKVCache(max_seq_len=self.max_seq_len, r_write_cap=self.r_write_cap)
         new.seq_len = self.seq_len
         new.num_loops = self.num_loops
         new._has_padding_mask = self._has_padding_mask
@@ -387,7 +396,12 @@ class LoopedKVCache:
 
         bufs = self._kv_bufs.get(key)
         if bufs is None:
-            cap = max(new_len, self.max_seq_len) if self.max_seq_len > 0 else max(new_len, 64)
+            if self.max_seq_len <= 0:
+                cap = max(new_len, 64)
+            elif self.max_seq_len <= 256:
+                cap = max(new_len, self.max_seq_len)
+            else:
+                cap = max(new_len, min(self.max_seq_len, max(new_len * 2, 64)))
             k_buf = torch.empty((B, H, cap, D), dtype=k_det.dtype, device=k_det.device)
             v_buf = torch.empty((B, H, cap, D), dtype=v_det.dtype, device=v_det.device)
             k_buf[:, :, :T_new, :] = k_det
@@ -482,6 +496,8 @@ class LoopedKVCache:
             self.doc_ids = ids.clone()
         else:
             self.doc_ids = torch.cat((self.doc_ids.to(device=ids.device), ids), dim=1)
+        if self._spec_recording:
+            self._spec_doc_eot = eot.clone()
         self.doc_id_base = (ids[:, -1] + eot[:, -1]).contiguous()
 
     def advance(self, n_tokens: int) -> None:
@@ -591,7 +607,10 @@ class LoopedKVCache:
         self._spec_recording = True
         self._spec_conv_ext = {}
         self._spec_conv_eot_ext = {}
+        self._spec_conv_kpad = {}
         self._spec_engram_ext = None
+        self._spec_engram_eot = None
+        self._spec_doc_eot = None
         return snap
 
     def _record_spec_conv(
@@ -599,17 +618,27 @@ class LoopedKVCache:
         key: tuple[Any, ...],
         x_ext: torch.Tensor,
         eot_ext: Optional[torch.Tensor] = None,
+        k_pad: Optional[int] = None,
     ) -> None:
         if not self._spec_recording:
             return
         self._spec_conv_ext[key] = x_ext.detach().clone()
         if eot_ext is not None:
             self._spec_conv_eot_ext[key] = eot_ext.detach().clone()
+        if k_pad is not None:
+            self._spec_conv_kpad[key] = int(k_pad)
 
-    def _record_spec_engram(self, c_ext: torch.Tensor) -> None:
+    def _record_spec_engram(
+        self,
+        c_ext: torch.Tensor,
+        is_eot: Optional[torch.Tensor] = None,
+    ) -> None:
         if not self._spec_recording:
             return
         self._spec_engram_ext = c_ext.detach().clone()
+        self._spec_engram_eot = (
+            None if is_eot is None else is_eot.detach().to(dtype=torch.bool).clone()
+        )
 
     def commit_prefix(self, k: int) -> None:
         """Commit exactly the first `k` (`0 <= k <= k_max`) verified tokens without reallocating KV."""
@@ -625,8 +654,14 @@ class LoopedKVCache:
             self._spec_base_snap = None
             self._spec_conv_ext.clear()
             self._spec_conv_eot_ext.clear()
+            self._spec_conv_kpad.clear()
             self._spec_engram_ext = None
+            self._spec_engram_eot = None
+            self._spec_doc_eot = None
             return
+
+        base_seq_len = int(snap["seq_len"])
+        new_seq_len = base_seq_len + k_i
 
         base_lens: dict[tuple[Any, ...], int] = snap["kv_lens"]
         new_lens: dict[tuple[Any, ...], int] = {}
@@ -645,22 +680,72 @@ class LoopedKVCache:
         self.kv = new_kv
 
         for key, x_ext in self._spec_conv_ext.items():
-            k_pad = x_ext.shape[-1] - self._spec_k_max
+            k_pad = self._spec_conv_kpad.get(key, x_ext.shape[-1] - self._spec_k_max)
             if k_pad > 0:
-                self.conv_states[key] = x_ext[..., k_i : k_i + k_pad].clone()
+                k_eff = min(k_i, max(0, x_ext.shape[-1] - k_pad))
+                self.set_conv_state(key, x_ext[..., k_eff : k_eff + k_pad].clone())
         for key, eot_ext in self._spec_conv_eot_ext.items():
-            k_pad = eot_ext.shape[1] - self._spec_k_max
+            k_pad = self._spec_conv_kpad.get(key, eot_ext.shape[1] - self._spec_k_max)
             if k_pad > 0:
-                self.conv_eot_states[key] = eot_ext[:, k_i : k_i + k_pad].clone()
+                k_eff = min(k_i, max(0, eot_ext.shape[1] - k_pad))
+                self.set_conv_eot_state(key, eot_ext[:, k_eff : k_eff + k_pad].clone())
 
         if self._spec_engram_ext is not None:
-            self.engram_canon_history = self._spec_engram_ext[:, k_i : k_i + 2].clone()
+            k_eff_e = min(k_i, max(0, self._spec_engram_ext.shape[1] - 2))
+            hist = self._spec_engram_ext[:, k_eff_e : k_eff_e + 2].clone()
+            if (
+                self._spec_engram_eot is not None
+                and k_eff_e > 0
+                and k_eff_e <= self._spec_engram_eot.shape[1]
+            ):
+                hist = hist.masked_fill(
+                    self._spec_engram_eot[:, k_eff_e - 1 : k_eff_e], 0
+                )
+            self.set_engram_canon_history(hist)
 
-        self.seq_len = int(snap["seq_len"]) + k_i
+        if self.attention_mask is not None and self.attention_mask.shape[1] > new_seq_len:
+            self.attention_mask = self.attention_mask[:, :new_seq_len].clone()
+
+        if self.doc_ids is not None:
+            if self.doc_ids.shape[1] > new_seq_len:
+                self.doc_ids = self.doc_ids[:, :new_seq_len].clone()
+            if (
+                self._spec_doc_eot is not None
+                and k_i > 0
+                and k_i <= self._spec_doc_eot.shape[1]
+                and self.doc_ids.shape[1] > 0
+            ):
+                self.doc_id_base = (
+                    self.doc_ids[:, -1]
+                    + self._spec_doc_eot[:, k_i - 1].to(
+                        device=self.doc_ids.device, dtype=torch.int64
+                    )
+                ).contiguous()
+            elif self.doc_ids.shape[1] > 0:
+                self.doc_id_base = self.doc_ids[:, -1].contiguous()
+            else:
+                self.doc_id_base = snap.get("doc_id_base")
+
+        if self.is_static:
+            if self._static_attn_mask is not None and new_seq_len < self._static_attn_mask.shape[-1]:
+                self._static_attn_mask[:, :, :, new_seq_len:].zero_()
+            if self._static_valid_counts is not None and self._static_attn_mask is not None:
+                self._static_valid_counts.copy_(
+                    self._static_attn_mask[:, 0, 0, :new_seq_len]
+                    .to(dtype=torch.long)
+                    .sum(dim=-1, keepdim=True)
+                )
+            if self._pos_tensor is not None:
+                self._pos_tensor.fill_(new_seq_len)
+
+        self.seq_len = new_seq_len
         self._spec_base_snap = None
         self._spec_conv_ext.clear()
         self._spec_conv_eot_ext.clear()
+        self._spec_conv_kpad.clear()
         self._spec_engram_ext = None
+        self._spec_engram_eot = None
+        self._spec_doc_eot = None
 
 
 @dataclass
@@ -671,11 +756,14 @@ class ModelOutput:
     exit_losses: Optional[list[torch.Tensor]] = None
     exit_hiddens: Optional[list[torch.Tensor]] = None
     exit_quad_hiddens: Optional[list[torch.Tensor]] = None
+    exit_normed_hiddens: Optional[list[torch.Tensor]] = None
     core_states: Optional[list[torch.Tensor]] = None
     final_hidden: Optional[torch.Tensor] = None
     final_quad_hidden: Optional[torch.Tensor] = None
+    final_normed_hidden: Optional[torch.Tensor] = None
     loopcd_early_hidden: Optional[torch.Tensor] = None
     loopcd_early_quad: Optional[torch.Tensor] = None
+    loopcd_early_normed: Optional[torch.Tensor] = None
     self_distill_loss: Optional[torch.Tensor] = None
     margin_rank_loss: Optional[torch.Tensor] = None
     past_key_values: Optional[LoopedKVCache] = None
@@ -791,7 +879,7 @@ def olt_tangential_project(d: torch.Tensor, z: torch.Tensor, eps: float = 1e-6) 
 def proj_spheretnorm_add_rms_norm(
     d: torch.Tensor,
     z: torch.Tensor,
-    weight: torch.Tensor,
+    weight: Optional[torch.Tensor],
     olt_eps: float = 1e-6,
     norm_eps: float = 1e-6,
 ) -> tuple[torch.Tensor, torch.Tensor]:
@@ -804,6 +892,8 @@ def proj_spheretnorm_add_rms_norm(
     rstd = torch.rsqrt(z_new.pow(2).mean(dim=-1, keepdim=True) + float(norm_eps))
     res_f = z_new * rstd
     res = res_f.to(dtype=z.dtype)
+    if weight is None:
+        return res, res
     normed = (res_f * weight.float()).to(dtype=z.dtype)
     return normed, res
 
@@ -984,9 +1074,14 @@ class ConformalG2StepConditioner(nn.Module):
             h, h_prelude, self._decay(loop_idx), torch.sigmoid(self.prelude_logit), loop_idx
         )
 
-    def apply_exit_rotation(self, h: torch.Tensor, loop_idx: int) -> torch.Tensor:
+    def apply_exit_rotation(
+        self, h: torch.Tensor, loop_idx: int, *, detach_params: bool = False
+    ) -> torch.Tensor:
         """Apply strictly orthogonal planar Givens rotation Q(r) at loop exit."""
         c, s = self.get_exit_rot_cos_sin(self._decay(loop_idx))
+        if detach_params:
+            c = c.detach()
+            s = s.detach()
         if self.use_fused_ops:
             return fused_conformal_g2_rot(h, c, s)
         hf = h.float()
@@ -1198,6 +1293,14 @@ class CausalDepthwiseConv1d(nn.Module):
                     x_residual=x,
                     add_residual=True,
                 )
+                if cache._spec_recording:
+                    x_ext_rec = torch.cat((state, x_in.transpose(1, 2)), dim=-1)
+                    eot_ext_rec = (
+                        torch.cat((eot_state, eot_mask), dim=1)
+                        if (eot_state is not None and eot_mask is not None)
+                        else None
+                    )
+                    cache._record_spec_conv(cache_key, x_ext_rec, eot_ext_rec, k_pad=k_pad)
                 cache.set_conv_state(cache_key, new_state)
                 if new_eot is not None:
                     cache.set_conv_eot_state(cache_key, new_eot)
@@ -1212,13 +1315,13 @@ class CausalDepthwiseConv1d(nn.Module):
                 out = _causal_dw_conv1d_eot_masked(
                     x_ext, eot_ext, self.dw_conv.weight, self.dw_conv.bias, self.kernel_size
                 )
-                cache._record_spec_conv(cache_key, x_ext, eot_ext)
+                cache._record_spec_conv(cache_key, x_ext, eot_ext, k_pad=k_pad)
                 cache.set_conv_eot_state(cache_key, eot_ext[:, -k_pad:])
             else:
                 out = F.conv1d(
                     x_ext, self.dw_conv.weight, self.dw_conv.bias, padding=0, groups=self.dim
                 )
-                cache._record_spec_conv(cache_key, x_ext, None)
+                cache._record_spec_conv(cache_key, x_ext, None, k_pad=k_pad)
             cache.set_conv_state(cache_key, x_ext[..., -k_pad:])
             return x + out.transpose(1, 2)
 
@@ -1447,7 +1550,7 @@ def _engram_table_forward_with_cache(
                 c_saved = c_cur.masked_fill(is_eot, 0)
                 c_ext_v4 = torch.cat((hist, c_saved), dim=1)
                 if cache._spec_recording:
-                    cache._record_spec_engram(c_ext_v4)
+                    cache._record_spec_engram(c_ext_v4, is_eot=is_eot)
                 new_hist = c_ext_v4[:, -2:]
                 if T > 0:
                     new_hist = new_hist.masked_fill(is_eot[:, -1:].to(dtype=torch.bool), 0)
@@ -1455,7 +1558,7 @@ def _engram_table_forward_with_cache(
             else:
                 c_ext_v4 = torch.cat((hist, c_cur), dim=1)
                 if cache._spec_recording:
-                    cache._record_spec_engram(c_ext_v4)
+                    cache._record_spec_engram(c_ext_v4, is_eot=None)
                 cache.set_engram_canon_history(c_ext_v4[:, -2:])
         return out
 
@@ -1482,13 +1585,19 @@ def _engram_table_forward_with_cache(
             eot_m1 = F.pad(is_eot[:, :-1], (1, 0), value=False)[:, :T]
             eot_m2 = F.pad(is_eot[:, :-2], (2, 0), value=False)[:, :T]
             c1 = c1.masked_fill(eot_m1, 0)
-            c2 = c2.masked_fill(eot_m1 | eot_m2, 0)
+            c2 = c2.masked_fill(eot_m1 | eot_m2 | c1.eq(0), 0)
             c_saved = c0.masked_fill(is_eot, 0)
-            new_hist = torch.cat((hist, c_saved), dim=1)[:, -2:]
+            c_ext_saved = torch.cat((hist, c_saved), dim=1)
+            if cache._spec_recording:
+                cache._record_spec_engram(c_ext_saved, is_eot=is_eot)
+            new_hist = c_ext_saved[:, -2:]
             if T > 0:
                 new_hist = new_hist.masked_fill(is_eot[:, -1:].to(dtype=torch.bool), 0)
             cache.set_engram_canon_history(new_hist)
         else:
+            c2 = c2.masked_fill(c1.eq(0), 0)
+            if cache._spec_recording:
+                cache._record_spec_engram(c_ext, is_eot=None)
             cache.set_engram_canon_history(c_ext[:, -2:])
     else:
         c0_cur = c0
@@ -1599,6 +1708,7 @@ def _engram_gate_forward_residual(
             conv_out = _causal_dw_conv1d_eot_masked(
                 gv_ext, eot_ext, gate.dw_conv.weight, gate.dw_conv.bias, gate.conv_kernel
             )
+            cache._record_spec_conv(cache_key, gv_ext, eot_ext, k_pad=k_pad)
             cache.set_conv_eot_state(cache_key, eot_ext[:, -k_pad:])
         else:
             conv_out = F.conv1d(
@@ -1608,6 +1718,7 @@ def _engram_gate_forward_residual(
                 padding=0,
                 groups=gate.dim,
             )
+            cache._record_spec_conv(cache_key, gv_ext, None, k_pad=k_pad)
         cache.set_conv_state(cache_key, gv_ext[..., -k_pad:])
     elif gate.conv_kernel > 1:
         if eot_mask is not None:
@@ -2278,6 +2389,127 @@ def _run_sdpa(
         return F.scaled_dot_product_attention(q, k, v, **sdpa_kwargs)
 
 
+class _GqaLseSinkAttnFn(torch.autograd.Function):
+    """Exact zero-KV sink attention via LSE-returning Flash/Triton GQA attention.
+
+    Forward:
+        O_raw, lse_raw = flash_or_triton_gqa_attn(q, k, v, is_causal, sm_scale)
+        alpha = sigmoid(lse_raw - s_sink)
+        O_sink = alpha * O_raw
+        lse_sink = logaddexp(lse_raw, s_sink)
+
+    Backward (exact zero-KV identity, zero O(T^2) mask materialization):
+        Passing (O_sink, lse_sink) to standard Flash/Triton attention backward gives:
+          P_ij = exp(S_ij - lse_sink_i) = alpha_i * p_ij = P^sink_ij
+          D_i  = <dO_sink_i, O_sink_i>
+          dV_j = sum_i P^sink_ij * dO_sink_i
+          dS_ij = P^sink_ij * (<dO_sink_i, V_j> - D_i)
+        and for the sink logit:
+          d(s_sink)_h = -sum_{b,t} sigmoid(s_sink_h - lse_raw_{b,h,t}) * <dO_sink, O_sink>.
+    """
+
+    @staticmethod
+    def forward(
+        ctx,
+        q: torch.Tensor,
+        k: torch.Tensor,
+        v: torch.Tensor,
+        sink_logit: torch.Tensor,
+        is_causal: bool,
+        sm_scale: float,
+    ) -> torch.Tensor:
+        out_raw, lse_raw = _triton_gqa_gated_attn_fwd_op(
+            q, k, v, None, None, bool(is_causal), float(sm_scale), False
+        )
+        c_dtype = torch.float64 if q.dtype == torch.float64 else torch.float32
+        s_sink = sink_logit.to(dtype=c_dtype).view(1, q.shape[1], 1)
+        lse_f = lse_raw.to(dtype=c_dtype)
+        lse_sink = torch.logaddexp(lse_f, s_sink)
+        alpha = torch.sigmoid(lse_f - s_sink)
+        out_sink = (out_raw.to(dtype=c_dtype) * alpha.unsqueeze(-1)).to(dtype=q.dtype)
+        ctx.save_for_backward(q, k, v, out_sink, lse_raw, lse_sink, sink_logit)
+        ctx.is_causal = bool(is_causal)
+        ctx.sm_scale = float(sm_scale)
+        return out_sink
+
+    @staticmethod
+    def backward(ctx, grad_out: torch.Tensor):
+        q, k, v, out_sink, lse_raw, lse_sink, sink_logit = ctx.saved_tensors
+        needs_dq = bool(ctx.needs_input_grad[0])
+        needs_dk = bool(ctx.needs_input_grad[1])
+        needs_dv = bool(ctx.needs_input_grad[2])
+        needs_dsink = bool(ctx.needs_input_grad[3])
+
+        dq = dk = dv = d_sink = None
+        if needs_dq or needs_dk or needs_dv:
+            dq_t, dk_t, dv_t, _, _ = _triton_gqa_gated_attn_bwd_op(
+                grad_out,
+                q,
+                k,
+                v,
+                out_sink,
+                lse_sink,
+                None,
+                None,
+                ctx.is_causal,
+                ctx.sm_scale,
+                False,
+                needs_dq,
+                needs_dk,
+                needs_dv,
+                False,
+                False,
+            )
+            if needs_dq:
+                dq = dq_t
+            if needs_dk:
+                dk = dk_t
+            if needs_dv:
+                dv = dv_t
+        if needs_dsink:
+            c_dtype = torch.float64 if q.dtype == torch.float64 else torch.float32
+            dot = (grad_out.to(dtype=c_dtype) * out_sink.to(dtype=c_dtype)).sum(dim=-1)
+            sink_prob = torch.sigmoid(
+                sink_logit.to(dtype=c_dtype).view(1, q.shape[1], 1)
+                - lse_raw.to(dtype=c_dtype)
+            )
+            d_sink = -(sink_prob * dot).sum(dim=(0, 2)).to(dtype=sink_logit.dtype)
+        return dq, dk, dv, d_sink, None, None
+
+
+def _exact_lse_sink_attn_chunk(
+    q_c: torch.Tensor,
+    k_exp: torch.Tensor,
+    v_exp: torch.Tensor,
+    sink_logit: torch.Tensor,
+    sm_scale: float,
+    mask_c: Optional[torch.Tensor],
+    causal_offset: Optional[int],
+) -> torch.Tensor:
+    """Compute exact zero-KV LSE-based sink attention for a query block without zero-KV concat."""
+    c_dtype = torch.float64 if q_c.dtype == torch.float64 else torch.float32
+    qf = q_c.to(dtype=c_dtype)
+    kf = k_exp.to(dtype=c_dtype)
+    vf = v_exp.to(dtype=c_dtype)
+    scores = torch.matmul(qf, kf.transpose(-2, -1)) * float(sm_scale)  # (B, H, tq, total_k)
+    tq = q_c.shape[2]
+    total_k = k_exp.shape[2]
+    if mask_c is not None:
+        if mask_c.dtype == torch.bool:
+            scores = scores.masked_fill(~mask_c, float("-inf"))
+        else:
+            scores = scores + mask_c.to(dtype=c_dtype)
+    elif causal_offset is not None:
+        q_pos = torch.arange(causal_offset, causal_offset + tq, device=q_c.device)[:, None]
+        k_pos = torch.arange(total_k, device=q_c.device)[None, :]
+        scores = scores.masked_fill(k_pos > q_pos, float("-inf"))
+    lse = torch.logsumexp(scores, dim=-1)  # (B, H, tq)
+    s_sink = sink_logit.to(dtype=c_dtype).view(1, q_c.shape[1], 1)
+    lse_sink = torch.logaddexp(lse, s_sink)
+    probs = torch.exp(scores - lse_sink.unsqueeze(-1))
+    return torch.matmul(probs, vf).to(dtype=q_c.dtype)
+
+
 def _run_sdpa_with_sink(
     q: torch.Tensor,
     k: torch.Tensor,
@@ -2287,43 +2519,127 @@ def _run_sdpa_with_sink(
     sdpa_backend: str = "auto",
     is_causal: bool = True,
     attn_mask: Optional[torch.Tensor] = None,
+    block_mask: Any = None,
 ) -> torch.Tensor:
-    """Zero-KV-slot learnable per-head sink logit (arXiv:2508.10925 / 2603.11487)."""
-    B, H, T, D = q.shape
+    """Zero-KV-slot learnable per-head sink logit via exact LSE scaling (arXiv:2508.10925 / 2603.11487).
+
+    Computes `O_sink = sigmoid(LSE - s_sink) * O_raw` without concatenating a zero KV
+    token or materializing a dense 4D float `[B, H, T, T+1]` mask:
+      1. `block_mask is not None`: FlexAttention with `return_aux=AuxRequest(lse=True)`
+         (fallback `return_lse=True`) + LSE sink scaling, preserving EOT document masks.
+      2. Standard unmasked equal-length attention (`T_q == T_k`, `16 <= D <= 128`):
+         Flash/Triton GQA LSE attention (`_GqaLseSinkAttnFn`) with O(T) HBM.
+      3. Masked / cached-decode / fallback paths: exact LSE sink computation (chunked
+         along `T_q` on CUDA when `T_q >= 256` so `[B, H, T, T+1]` is never materialized).
+    """
+    _, H, T_q, D = q.shape
     H_kv = k.shape[1]
     total_k = k.shape[2]
-    zero_kv = torch.zeros((B, H_kv, 1, D), dtype=k.dtype, device=k.device)
-    k_ext = torch.cat((zero_kv, k), dim=2)
-    v_ext = torch.cat((zero_kv, v), dim=2)
-    sink_col = sink_logit.to(dtype=q.dtype).view(1, H, 1, 1).expand(1, H, T, 1)
-    if attn_mask is not None:
-        if attn_mask.dtype == torch.bool:
-            base_mask = torch.zeros(attn_mask.shape, dtype=q.dtype, device=q.device).masked_fill(
-                ~attn_mask, float("-inf")
+
+    if block_mask is not None:
+        from torch.nn.attention.flex_attention import flex_attention
+
+        try:
+            from torch.nn.attention.flex_attention import AuxRequest
+
+            out, aux = flex_attention(
+                q,
+                k,
+                v,
+                block_mask=block_mask,
+                enable_gqa=enable_gqa,
+                return_aux=AuxRequest(lse=True),
             )
-        else:
-            base_mask = attn_mask.to(dtype=q.dtype)
-        if base_mask.ndim == 2:
-            base_mask = base_mask.view(1, 1, T, total_k)
-        base_mask = base_mask.expand(B if base_mask.shape[0] > 1 else 1, H, T, total_k)
-        if base_mask.shape[0] > 1:
-            sink_col = sink_col.expand(base_mask.shape[0], H, T, 1)
-    elif is_causal:
-        causal = torch.triu(
-            torch.full((T, total_k), float("-inf"), dtype=q.dtype, device=q.device), diagonal=1
+            lse = aux.lse
+        except (ImportError, TypeError):
+            out, lse = flex_attention(
+                q,
+                k,
+                v,
+                block_mask=block_mask,
+                enable_gqa=enable_gqa,
+                return_lse=True,
+            )
+        c_dtype = torch.float64 if out.dtype == torch.float64 else torch.float32
+        alpha = torch.sigmoid(
+            lse.to(dtype=c_dtype) - sink_logit.to(dtype=c_dtype).view(1, H, 1)
         )
-        base_mask = causal.view(1, 1, T, total_k).expand(1, H, T, total_k)
+        return (out.to(dtype=c_dtype) * alpha.unsqueeze(-1)).to(dtype=out.dtype)
+
+    sm_scale = 1.0 / math.sqrt(float(D))
+    can_use_flash_triton = (
+        attn_mask is None
+        and T_q == total_k
+        and T_q > 0
+        and 16 <= D <= 128
+        and (H % H_kv == 0)
+        and sdpa_backend != "math"
+        and (not q.is_cuda or has_triton_attn())
+        and q.dtype in (torch.bfloat16, torch.float16, torch.float32, torch.float64)
+    )
+    if can_use_flash_triton:
+        return _GqaLseSinkAttnFn.apply(q, k, v, sink_logit, bool(is_causal), sm_scale)
+
+    if enable_gqa and H != H_kv:
+        n_rep = H // H_kv
+        k_exp = k.repeat_interleave(n_rep, dim=1)
+        v_exp = v.repeat_interleave(n_rep, dim=1)
     else:
-        base_mask = torch.zeros((1, H, T, total_k), dtype=q.dtype, device=q.device)
-    full_mask = torch.cat((sink_col, base_mask), dim=-1)
-    return _run_sdpa(
+        k_exp, v_exp = k, v
+
+    if attn_mask is not None:
+        m = attn_mask
+        if m.ndim == 2:
+            m = m.view(1, 1, m.shape[0], m.shape[1])
+        elif m.ndim == 3:
+            m = m.unsqueeze(1)
+    else:
+        m = None
+
+    # Never materialize dense [B, H, T_q, T_k] on CUDA for large T_q: tile over Q blocks.
+    if q.is_cuda and T_q >= 256:
+        q_block = 128
+        outs: list[torch.Tensor] = []
+        use_ckpt = torch.is_grad_enabled() and (
+            q.requires_grad or k.requires_grad or v.requires_grad or sink_logit.requires_grad
+        )
+        for q0 in range(0, T_q, q_block):
+            q1 = min(q0 + q_block, T_q)
+            q_slice = q[:, :, q0:q1, :]
+            m_slice = (
+                m[:, :, q0:q1, :]
+                if (m is not None and m.shape[2] == T_q)
+                else m
+            )
+            c_off = q0 if (m is None and is_causal) else None
+            if use_ckpt:
+                out_c = checkpoint(
+                    _exact_lse_sink_attn_chunk,
+                    q_slice,
+                    k_exp,
+                    v_exp,
+                    sink_logit,
+                    sm_scale,
+                    m_slice,
+                    c_off,
+                    use_reentrant=False,
+                    preserve_rng_state=False,
+                )
+            else:
+                out_c = _exact_lse_sink_attn_chunk(
+                    q_slice, k_exp, v_exp, sink_logit, sm_scale, m_slice, c_off
+                )
+            outs.append(out_c)
+        return torch.cat(outs, dim=2)
+
+    return _exact_lse_sink_attn_chunk(
         q,
-        k_ext,
-        v_ext,
-        enable_gqa=enable_gqa,
-        sdpa_backend=sdpa_backend,
-        is_causal=False,
-        attn_mask=full_mask,
+        k_exp,
+        v_exp,
+        sink_logit,
+        sm_scale,
+        m,
+        0 if (m is None and is_causal) else None,
     )
 
 
@@ -2507,9 +2823,10 @@ class GQAAttention(nn.Module):
         delta_erasure_logit: Optional[torch.Tensor] = None,
         delta_prev_p: Optional[torch.Tensor] = None,
         return_delta_p: bool = False,
-        da_bank: Optional[list[tuple[torch.Tensor, torch.Tensor]]] = None,
+        da_bank: Optional[Sequence[Optional[tuple[Any, ...]]]] = None,
         da_bias: Optional[torch.Tensor] = None,
         return_da_kv: bool = False,
+        pos_ids: Optional[torch.Tensor] = None,
     ) -> Any:
         B, T, _ = x.shape
         qkv = self.qkv_proj(x)
@@ -2518,7 +2835,15 @@ class GQAAttention(nn.Module):
         )
 
         da_kv_out: Optional[tuple[torch.Tensor, torch.Tensor]] = None
-        need_pre_rope_da = (da_bank is not None and len(da_bank) > 0 and da_bias is not None) or return_da_kv
+        active_da_slots: list[tuple[int, torch.Tensor, torch.Tensor]] = []
+        if da_bank is not None and da_bias is not None:
+            for slot_i, item in enumerate(da_bank):
+                if item is not None:
+                    if len(item) == 3:
+                        active_da_slots.append((int(item[0]), item[1], item[2]))
+                    else:
+                        active_da_slots.append((slot_i, item[0], item[1]))
+        need_pre_rope_da = (len(active_da_slots) > 0 and da_bias is not None) or return_da_kv
 
         v_res_folded = False
         if self.use_fused_ops and not need_pre_rope_da:
@@ -2560,16 +2885,17 @@ class GQAAttention(nn.Module):
             v_cur = v_raw.view(B, T, self.n_kv_heads, self.head_dim)
             if return_da_kv:
                 da_kv_out = (k_n, v_cur)
-            if da_bank is not None and len(da_bank) > 0 and da_bias is not None:
+            if len(active_da_slots) > 0 and da_bias is not None:
                 q_grp = q_n.view(B, T, self.n_kv_heads, self.n_rep, self.head_dim).mean(dim=3)
-                cand_k = torch.stack([bk for bk, _ in da_bank] + [k_n], dim=0)
-                cand_v = torch.stack([bv for _, bv in da_bank] + [v_cur], dim=0)
+                cand_k = torch.stack([bk for _, bk, _ in active_da_slots] + [k_n], dim=0)
+                cand_v = torch.stack([bv for _, _, bv in active_da_slots] + [v_cur], dim=0)
+                slot_ids = [sid for sid, _, _ in active_da_slots] + [3]
                 S = cand_k.shape[0]
                 scores_da = (
                     (cand_k.float() * q_grp.float().unsqueeze(0)).sum(dim=-1)
                     / math.sqrt(float(self.head_dim))
                 )
-                bias_s = da_bias[-S:].float().view(S, 1, 1, 1)
+                bias_s = torch.stack([da_bias[sid] for sid in slot_ids], dim=0).float().view(S, 1, 1, 1)
                 w_da = torch.softmax(scores_da + bias_s, dim=0).unsqueeze(-1)
                 k_n = (w_da * cand_k.float()).sum(dim=0).to(dtype=k_n.dtype)
                 v_cur = (w_da * cand_v.float()).sum(dim=0).to(dtype=v_cur.dtype)
@@ -2593,7 +2919,8 @@ class GQAAttention(nn.Module):
                 src_key = ("core", kv_cache.r_write_cap - 1, cache_key[2])
                 if src_key in kv_cache.kv:
                     k, v = kv_cache.kv[src_key]
-                    past_len = max(0, int(k.shape[2]) - T)
+                    src_len = kv_cache._kv_lens.get(src_key, kv_cache.seq_len + T)
+                    past_len = max(0, int(src_len) - T)
                 else:
                     if cache_key in kv_cache.kv:
                         past_len = kv_cache._kv_lens.get(cache_key, kv_cache.kv[cache_key][0].shape[2])
@@ -2604,8 +2931,17 @@ class GQAAttention(nn.Module):
                 k, v = kv_cache.update_kv(cache_key, k, v)
 
         if self.use_ssmax and self.ssmax_s is not None:
-            pos = torch.arange(past_len, past_len + T, device=q.device, dtype=torch.float32)
-            log_n = torch.log(pos + 2.0).view(1, 1, T, 1)
+            if pos_ids is not None:
+                pos = pos_ids.to(device=q.device, dtype=torch.float32)
+                if pos.ndim == 1:
+                    pos = pos.view(1, 1, T, 1)
+                else:
+                    pos = pos.unsqueeze(1).unsqueeze(-1)
+            else:
+                pos = torch.arange(
+                    past_len, past_len + T, device=q.device, dtype=torch.float32
+                ).view(1, 1, T, 1)
+            log_n = torch.log(pos + 2.0)
             s_h = F.softplus(self.ssmax_s.float()).view(1, self.n_heads, 1, 1)
             q = (q.float() * (s_h * log_n)).to(dtype=q.dtype)
 
@@ -2654,6 +2990,7 @@ class GQAAttention(nn.Module):
                     sdpa_backend=self.sdpa_backend,
                     is_causal=is_causal,
                     attn_mask=sdpa_mask,
+                    block_mask=block_mask,
                 )
             else:
                 out = _run_sdpa(
@@ -2671,7 +3008,9 @@ class GQAAttention(nn.Module):
                 u_unit = u_f * torch.rsqrt(u_f.pow(2).mean(dim=-1, keepdim=True) + 1e-6)
                 delta_p_cur = u_unit.to(dtype=out.dtype)
                 if delta_prev_p is not None:
-                    beta = torch.tanh(delta_erasure_logit.float()).view(1, self.n_heads, 1, 1)
+                    beta = 2.0 * torch.sigmoid(delta_erasure_logit.float()).view(
+                        1, self.n_heads, 1, 1
+                    )
                     p_f = delta_prev_p.float()
                     proj_coeff = (u_unit * p_f).mean(dim=-1, keepdim=True)
                     u_unit = u_unit - beta * proj_coeff * p_f
@@ -2760,10 +3099,18 @@ class SwiGLU(nn.Module):
     def _act_and_down(self, gate_up: torch.Tensor) -> torch.Tensor:
         return self.down_proj(self._act(gate_up))
 
+    def _lc_moa_act_and_down(self, gate_up: torch.Tensor, w: torch.Tensor) -> torch.Tensor:
+        gate, up = gate_up.chunk(2, dim=-1)
+        act = (
+            w[..., 0:1] * powlu_m3_gated(gate, up)
+            + w[..., 1:2] * (torch.sigmoid(gate) * up)
+            + w[..., 2:3] * (F.relu(gate).clamp(max=6.0) * up)
+        )
+        return self.down_proj(act)
+
     def forward(self, x: torch.Tensor, *, checkpoint_act: bool = False, loop_idx: int = 0) -> torch.Tensor:
         if self.use_lc_moa and self.moa_router is not None:
             gate_up = self.gate_up_proj(x)
-            gate, up = gate_up.chunk(2, dim=-1)
             r_feat = torch.full(
                 x.shape[:-1] + (1,),
                 math.log(float(loop_idx) + 1.0),
@@ -2771,14 +3118,17 @@ class SwiGLU(nn.Module):
                 device=x.device,
             )
             w = torch.softmax(self.moa_router(torch.cat((x, r_feat), dim=-1)).float(), dim=-1).to(
-                dtype=gate.dtype
+                dtype=gate_up.dtype
             )
-            act = (
-                w[..., 0:1] * powlu_m3_gated(gate, up)
-                + w[..., 1:2] * (torch.sigmoid(gate) * up)
-                + w[..., 2:3] * (F.relu(gate).clamp(max=6.0) * up)
-            )
-            return self.down_proj(act)
+            if checkpoint_act and self.training:
+                return checkpoint(
+                    self._lc_moa_act_and_down,
+                    gate_up,
+                    w,
+                    use_reentrant=False,
+                    preserve_rng_state=False,
+                )
+            return self._lc_moa_act_and_down(gate_up, w)
         if (
             self.use_powlu
             and self.use_triton_powlu_gemm
@@ -2825,11 +3175,13 @@ class TransformerBlock(nn.Module):
         )
         # DeltaLoop (arXiv:2612.22671) MUST delete core post_attn_norm so Peri-LN does not
         # re-normalize away DeltaLoop's channel gate g^(r) and Loop-muP scale s_l.
+        # P0-7: keep unit_rms=False on post_attn_norm / post_ffn_norm so UnitRMSNorm does
+        # not rescale Loop-muP init 1/(R_ref*sqrt(2*n_core)) up to RMS=1 (12.65x-16x blowup).
         if self.use_peri_ln:
             self.post_attn_norm: Optional[RMSNorm] = (
-                None if self.use_deltaloop else RMSNorm(cfg.dim, eps=cfg.norm_eps, unit_rms=unit_rms)
+                None if self.use_deltaloop else RMSNorm(cfg.dim, eps=cfg.norm_eps, unit_rms=False)
             )
-            self.post_ffn_norm: Optional[RMSNorm] = RMSNorm(cfg.dim, eps=cfg.norm_eps, unit_rms=unit_rms)
+            self.post_ffn_norm: Optional[RMSNorm] = RMSNorm(cfg.dim, eps=cfg.norm_eps, unit_rms=False)
         else:
             self.post_attn_norm = None
             self.post_ffn_norm = None
@@ -2933,11 +3285,18 @@ class TransformerBlock(nn.Module):
         x0_unit: Optional[torch.Tensor] = None,
         delta_prev_p: Optional[torch.Tensor] = None,
         return_delta_p: bool = False,
-        da_bank: Optional[list[tuple[torch.Tensor, torch.Tensor]]] = None,
+        da_bank: Optional[Sequence[Optional[tuple[Any, ...]]]] = None,
         return_da_kv: bool = False,
         loop_idx: int = 0,
+        pos_ids: Optional[torch.Tensor] = None,
+        detach_loop_gates: bool = False,
     ) -> Any:
         use_x0r_here = self.use_x0r and self.x0r_beta is not None and x0_unit is not None
+        x0r_beta_eff = (
+            (self.x0r_beta.detach() if detach_loop_gates else self.x0r_beta)
+            if use_x0r_here and self.x0r_beta is not None
+            else None
+        )
         fuse_norm_canon_a = (
             self.use_fused_ops
             and self.canon_a is not None
@@ -2974,9 +3333,9 @@ class TransformerBlock(nn.Module):
                     hidden = (hf * rstd_d * incoming_post_norm_weight.float()).to(dtype=hidden.dtype)
                 res = hidden
                 if use_x0r_here:
-                    assert self.x0r_beta is not None and x0_unit is not None
+                    assert x0r_beta_eff is not None and x0_unit is not None
                     res_rms = res.detach().float().pow(2).mean(dim=-1, keepdim=True).add(1e-6).sqrt()
-                    m_in = (res.float() + self.x0r_beta.float() * res_rms * x0_unit.float()).to(dtype=res.dtype)
+                    m_in = (res.float() + x0r_beta_eff.float() * res_rms * x0_unit.float()).to(dtype=res.dtype)
                     attn_in = self.attn_norm(m_in, scale=attn_scale)
                 else:
                     attn_in = self.attn_norm(res, scale=attn_scale)
@@ -2986,12 +3345,12 @@ class TransformerBlock(nn.Module):
                     rstd_d = torch.rsqrt(hf.pow(2).mean(dim=-1, keepdim=True) + float(incoming_post_norm_eps))
                     hidden = (hf * rstd_d * incoming_post_norm_weight.float()).to(dtype=hidden.dtype)
                 if use_x0r_here:
-                    assert self.x0r_beta is not None and x0_unit is not None
+                    assert x0r_beta_eff is not None and x0_unit is not None
                     _, res = proj_spheretnorm_add_rms_norm(
-                        hidden, residual, self.attn_norm.effective_weight(attn_scale),
+                        hidden, residual, None,
                         olt_eps=1e-6, norm_eps=self.attn_norm.eps,
                     )
-                    m_in = (res.float() + self.x0r_beta.float() * x0_unit.float()).to(dtype=res.dtype)
+                    m_in = (res.float() + x0r_beta_eff.float() * x0_unit.float()).to(dtype=res.dtype)
                     attn_in = self.attn_norm(m_in, scale=attn_scale)
                 else:
                     attn_in, res = proj_spheretnorm_add_rms_norm(
@@ -2999,7 +3358,7 @@ class TransformerBlock(nn.Module):
                         olt_eps=1e-6, norm_eps=self.attn_norm.eps,
                     )
             elif use_x0r_here:
-                assert self.x0r_beta is not None and x0_unit is not None
+                assert x0r_beta_eff is not None and x0_unit is not None
                 if incoming_post_norm_weight is not None:
                     hf = hidden.float()
                     rstd_d = torch.rsqrt(hf.pow(2).mean(dim=-1, keepdim=True) + float(incoming_post_norm_eps))
@@ -3008,7 +3367,7 @@ class TransformerBlock(nn.Module):
                     hidden = olt_tangential_project(hidden, residual)
                 res = hidden + residual
                 res_rms = res.detach().float().pow(2).mean(dim=-1, keepdim=True).add(1e-6).sqrt()
-                m_in = (res.float() + self.x0r_beta.float() * res_rms * x0_unit.float()).to(dtype=res.dtype)
+                m_in = (res.float() + x0r_beta_eff.float() * res_rms * x0_unit.float()).to(dtype=res.dtype)
                 attn_in = self.attn_norm(m_in, scale=attn_scale)
             elif self.use_fused_ops:
                 eff_attn_w = self.attn_norm.effective_weight(attn_scale)
@@ -3068,9 +3427,18 @@ class TransformerBlock(nn.Module):
                     bitmask=eot_bitmask,
                 )
 
-        erasure_logit = self.delta_erasure_logit if self.deltaloop_v5 else None
+        erasure_logit = (
+            (self.delta_erasure_logit.detach() if detach_loop_gates else self.delta_erasure_logit)
+            if (self.deltaloop_v5 and self.delta_erasure_logit is not None)
+            else None
+        )
         want_dp = bool(return_delta_p and self.deltaloop_v5)
-        want_da = bool(return_da_kv and self.use_depth_attention)
+        want_da = bool(return_da_kv)
+        da_bias_eff = (
+            (self.da_bias.detach() if detach_loop_gates else self.da_bias)
+            if (self.use_depth_attention and self.da_bias is not None)
+            else None
+        )
         attn_res = self.attn(
             attn_in,
             cos,
@@ -3086,8 +3454,9 @@ class TransformerBlock(nn.Module):
             delta_prev_p=delta_prev_p if self.deltaloop_v5 else None,
             return_delta_p=want_dp,
             da_bank=da_bank if self.use_depth_attention else None,
-            da_bias=self.da_bias if self.use_depth_attention else None,
+            da_bias=da_bias_eff,
             return_da_kv=want_da,
+            pos_ids=pos_ids,
         )
         delta_p_cur: Optional[torch.Tensor] = None
         da_kv_cur: Optional[tuple[torch.Tensor, torch.Tensor]] = None
@@ -3103,7 +3472,13 @@ class TransformerBlock(nn.Module):
             attn_out = self.post_attn_norm(attn_out)
 
         if self.use_deltaloop and self.delta_gate_down is not None and self.delta_gate_up is not None:
-            if self.use_fused_ops and not self.deltaloop_v5:
+            if detach_loop_gates:
+                g_ch = (
+                    2.0 * torch.sigmoid(self.delta_gate_up(F.silu(self.delta_gate_down(attn_in))))
+                ).detach()
+                s_eff = self._effective_delta_scale(attn_out.dtype).detach()
+                attn_out = attn_out * g_ch * s_eff
+            elif self.use_fused_ops and not self.deltaloop_v5:
                 attn_out = fused_deltaloop_channel_gate(
                     attn_out,
                     attn_in,
@@ -3437,26 +3812,47 @@ class BaseFactorizedLM(nn.Module):
 
         # HadaSmooth (arXiv:2612.31016): fixed pre-head block-Hadamard rotation (0 params).
         self.use_hadasmooth = bool(getattr(cfg, "use_hadasmooth", False))
-        self._hadasmooth_folded = False
+        self._hadasmooth_folded_py: bool = False
         if self.use_hadasmooth:
             self.register_buffer(
                 "_hadasmooth_blk", build_block_hadamard_matrix(cfg.dim), persistent=False
             )
+            self.register_buffer(
+                "_hadasmooth_folded", torch.tensor(False, dtype=torch.bool), persistent=True
+            )
+        else:
+            self._hadasmooth_folded = False
 
         # Optional Spelling Bee byte-aware sub-token encoder (arXiv:2612.30956).
+        # Stores real UTF-8 byte IDs + validity mask persistently when loaded; emits
+        # exact zero residual when no real UTF-8 table has been set (never fake BPE bit-slices).
         self.use_spelling_bee = bool(getattr(cfg, "use_spelling_bee", False))
+        self._sb_has_table_py: bool = False
         if self.use_spelling_bee:
             self.spelling_bee_emb: Optional[nn.Embedding] = nn.Embedding(256, cfg.dim)
             self.spelling_bee_norm: Optional[RMSNorm] = RMSNorm(cfg.dim, eps=cfg.norm_eps)
             self.spelling_bee_gamma: Optional[nn.Parameter] = nn.Parameter(torch.tensor(0.1))
-            tids = torch.arange(cfg.vocab_size, dtype=torch.int64)
-            b0 = tids & 0xFF
-            b1 = (tids >> 8) & 0xFF
-            b2 = (tids >> 16) & 0xFF
-            b3 = ((tids * 2654435761) >> 24) & 0xFF
+            default_sb_len = 16
             self.register_buffer(
-                "_sb_byte_ids", torch.stack((b0, b1, b2, b3), dim=-1), persistent=False
+                "_sb_byte_ids",
+                torch.zeros((cfg.vocab_size, default_sb_len), dtype=torch.uint8),
+                persistent=True,
             )
+            self.register_buffer(
+                "_sb_byte_mask",
+                torch.zeros((cfg.vocab_size, default_sb_len), dtype=torch.bool),
+                persistent=True,
+            )
+            self.register_buffer(
+                "_sb_has_table",
+                torch.tensor(False, dtype=torch.bool),
+                persistent=True,
+            )
+            sb_cos, sb_sin = self._build_spelling_bee_pos_rope(
+                default_sb_len, cfg.dim, device=self.spelling_bee_emb.weight.device
+            )
+            self.register_buffer("_sb_pos_cos", sb_cos, persistent=False)
+            self.register_buffer("_sb_pos_sin", sb_sin, persistent=False)
         else:
             self.spelling_bee_emb = None
             self.spelling_bee_norm = None
@@ -3541,9 +3937,46 @@ class BaseFactorizedLM(nn.Module):
                 state_dict[fused_k] = torch.cat(
                     (state_dict.pop(out_k), state_dict.pop(quad_k)), dim=0
                 )
+        if self.use_hadasmooth:
+            hf_k = prefix + "_hadasmooth_folded"
+            if hf_k not in state_dict:
+                state_dict[hf_k] = torch.tensor(False, dtype=torch.bool)
+        if self.use_spelling_bee:
+            ids_k = prefix + "_sb_byte_ids"
+            mask_k = prefix + "_sb_byte_mask"
+            has_k = prefix + "_sb_has_table"
+            if ids_k in state_dict:
+                saved_ids = state_dict[ids_k]
+                if saved_ids.ndim == 2 and saved_ids.shape[0] == self.cfg.vocab_size:
+                    n_b = int(saved_ids.shape[1])
+                    if self._sb_byte_ids.shape[1] != n_b:
+                        dev = self._sb_byte_ids.device
+                        self._sb_byte_ids = torch.zeros(
+                            (self.cfg.vocab_size, n_b), dtype=torch.uint8, device=dev
+                        )
+                        self._sb_byte_mask = torch.zeros(
+                            (self.cfg.vocab_size, n_b), dtype=torch.bool, device=dev
+                        )
+                        sb_cos, sb_sin = self._build_spelling_bee_pos_rope(
+                            n_b, self.cfg.dim, device=dev
+                        )
+                        self._sb_pos_cos = sb_cos
+                        self._sb_pos_sin = sb_sin
+                    if saved_ids.dtype != torch.uint8:
+                        state_dict[ids_k] = saved_ids.clamp(0, 255).to(dtype=torch.uint8)
+            else:
+                state_dict[ids_k] = torch.zeros_like(self._sb_byte_ids)
+            if mask_k not in state_dict:
+                state_dict[mask_k] = torch.zeros_like(self._sb_byte_mask)
+            if has_k not in state_dict:
+                state_dict[has_k] = torch.tensor(False, dtype=torch.bool)
         super()._load_from_state_dict(
             state_dict, prefix, local_metadata, strict, missing_keys, unexpected_keys, error_msgs
         )
+        if self.use_hadasmooth and isinstance(self._hadasmooth_folded, torch.Tensor):
+            self._hadasmooth_folded_py = bool(self._hadasmooth_folded.item())
+        if self.use_spelling_bee and isinstance(self._sb_has_table, torch.Tensor):
+            self._sb_has_table_py = bool(self._sb_has_table.item())
 
     def _init_backbone_weights(self) -> None:
         std = self.cfg.init_std
@@ -3647,26 +4080,55 @@ class BaseFactorizedLM(nn.Module):
         if isinstance(step_cond, FourierStepConditioner):
             step_cond._zero_init_outputs()
 
+    @staticmethod
+    def _build_spelling_bee_pos_rope(
+        n_bytes: int, dim: int, device: torch.device
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        half = dim // 2
+        inv_freq = 1.0 / (1000.0 ** (torch.arange(0, half, device=device, dtype=torch.float32) / max(1, half)))
+        pos = torch.arange(n_bytes, device=device, dtype=torch.float32)
+        freqs = torch.outer(pos, inv_freq)  # (L, dim // 2)
+        return torch.cos(freqs), torch.sin(freqs)
+
     @torch.no_grad()
-    def center_output_embeddings_(self) -> None:
-        """Hard post-step Output Embedding Centering (arXiv:2601.02031) on `tok_emb.weight`."""
-        w = self.tok_emb.weight.data
-        w.sub_(w.mean(dim=0, keepdim=True))
+    def center_output_embeddings_(self, skip: Optional[torch.Tensor] = None) -> None:
+        """Hard post-step Output Embedding Centering (arXiv:2601.02031) on `tok_emb.weight`.
+
+        Computes the column mean in FP32 to prevent BF16 drift over large vocabs,
+        avoids `.data` writes so `Tensor._version` advances, bumps `_w_mut_counter`
+        for cache invalidation, and preserves weights on device-side skipped steps.
+        """
+        w = self.tok_emb.weight
+        w_f = w.float()
+        centered = (w_f - w_f.mean(dim=0, keepdim=True)).to(dtype=w.dtype)
+        if skip is not None:
+            skip_b = skip.to(device=w.device, dtype=torch.bool).reshape(())
+            w.copy_(torch.where(skip_b, w, centered))
+        else:
+            w.copy_(centered)
+        bump_weight_mutation_counter_(w)
 
     @torch.no_grad()
     def fold_hadasmooth_offline(self) -> None:
         """Fold fixed block-Hadamard rotation into output projection weights (0 inference FLOPs)."""
-        if not self.use_hadasmooth or self._hadasmooth_folded:
+        already_folded = self._hadasmooth_folded_py or (
+            isinstance(self._hadasmooth_folded, torch.Tensor)
+            and bool(self._hadasmooth_folded.item())
+        )
+        if not self.use_hadasmooth or already_folded:
+            if already_folded:
+                self._hadasmooth_folded_py = True
             return
         h_blk = self._hadasmooth_blk
         m = h_blk.shape[0]
         if m > 1:
             def _fold_linear(lin: nn.Linear) -> None:
-                w = lin.weight.data
+                w = lin.weight
                 out_f, in_f = w.shape
                 h_t = h_blk.to(device=w.device, dtype=torch.float32)
                 w_rot = torch.matmul(w.float().view(out_f, in_f // m, m), h_t).view(out_f, in_f)
                 w.copy_(w_rot.to(dtype=w.dtype))
+                bump_weight_mutation_counter_(w)
 
             if self.emb_proj_out_quad is not None:
                 _fold_linear(self.emb_proj_out_quad)
@@ -3674,20 +4136,56 @@ class BaseFactorizedLM(nn.Module):
                 _fold_linear(self.emb_proj_out)
             if self.head_shortlist is not None:
                 _fold_linear(self.head_shortlist)
-        self._hadasmooth_folded = True
+        if isinstance(self._hadasmooth_folded, torch.Tensor):
+            self._hadasmooth_folded.fill_(True)
+        else:
+            self._hadasmooth_folded = True
+        self._hadasmooth_folded_py = True
 
-    def set_spelling_bee_byte_table(self, byte_ids: torch.Tensor) -> None:
-        """Load real tokenizer UTF-8 byte table `(vocab_size, n_bytes)` for Spelling Bee."""
+    def set_spelling_bee_byte_table(
+        self,
+        byte_ids: torch.Tensor,
+        byte_mask: Optional[torch.Tensor] = None,
+    ) -> None:
+        """Load real tokenizer UTF-8 byte table `(vocab_size, n_bytes)` + mask for Spelling Bee."""
         if not self.use_spelling_bee:
             return
         if byte_ids.ndim != 2 or byte_ids.shape[0] != self.cfg.vocab_size:
             raise ValueError(
                 f"byte_ids shape {tuple(byte_ids.shape)} must be ({self.cfg.vocab_size}, n_bytes)"
             )
-        self.register_buffer("_sb_byte_ids", byte_ids.to(dtype=torch.int64).clone(), persistent=False)
+        if byte_ids.shape[1] < 1:
+            raise ValueError(f"byte_ids must have n_bytes >= 1, got {tuple(byte_ids.shape)}")
+        dev = self.spelling_bee_emb.weight.device if self.spelling_bee_emb is not None else self.tok_emb.weight.device
+        b_raw = byte_ids.detach().to(device=dev)
+        if byte_mask is not None:
+            if byte_mask.shape != byte_ids.shape:
+                raise ValueError(
+                    f"byte_mask shape {tuple(byte_mask.shape)} != byte_ids shape {tuple(byte_ids.shape)}"
+                )
+            b_mask = byte_mask.detach().to(device=dev, dtype=torch.bool).clone()
+        elif bool((b_raw < 0).any().item()):
+            b_mask = (b_raw >= 0) & (b_raw < 256)
+        else:
+            b_mask = b_raw != 0
+        b_u8 = b_raw.clamp(0, 255).to(dtype=torch.uint8).clone()
+        self.register_buffer("_sb_byte_ids", b_u8, persistent=True)
+        self.register_buffer("_sb_byte_mask", b_mask, persistent=True)
+        if isinstance(self._sb_has_table, torch.Tensor):
+            self._sb_has_table = torch.tensor(True, dtype=torch.bool, device=dev)
+        else:
+            self.register_buffer(
+                "_sb_has_table", torch.tensor(True, dtype=torch.bool, device=dev), persistent=True
+            )
+        self._sb_has_table_py = True
+        sb_cos, sb_sin = self._build_spelling_bee_pos_rope(
+            int(b_u8.shape[1]), self.cfg.dim, device=dev
+        )
+        self.register_buffer("_sb_pos_cos", sb_cos, persistent=False)
+        self.register_buffer("_sb_pos_sin", sb_sin, persistent=False)
 
     def _apply_hadasmooth(self, normed: torch.Tensor) -> torch.Tensor:
-        if self.use_hadasmooth and not self._hadasmooth_folded:
+        if self.use_hadasmooth and not self._hadasmooth_folded_py:
             return apply_block_hadamard(normed, self._hadasmooth_blk)
         return normed
 
@@ -3695,13 +4193,24 @@ class BaseFactorizedLM(nn.Module):
         h = self.emb_proj_in(self.tok_emb(input_ids))
         if (
             self.use_spelling_bee
+            and self._sb_has_table_py
             and self.spelling_bee_emb is not None
             and self.spelling_bee_norm is not None
             and self.spelling_bee_gamma is not None
         ):
-            b_ids = self._sb_byte_ids[input_ids]
-            b_emb = self.spelling_bee_emb(b_ids).mean(dim=-2)
-            h = h + self.spelling_bee_gamma.to(dtype=h.dtype) * self.spelling_bee_norm(b_emb)
+            b_ids = self._sb_byte_ids[input_ids].to(dtype=torch.long)
+            b_mask = self._sb_byte_mask[input_ids]
+            b_emb = self.spelling_bee_emb(b_ids)
+            b_emb = apply_rope(
+                b_emb,
+                self._sb_pos_cos.to(dtype=b_emb.dtype),
+                self._sb_pos_sin.to(dtype=b_emb.dtype),
+            )
+            m_f = b_mask.to(dtype=torch.float32).unsqueeze(-1)
+            m_sum = m_f.sum(dim=-2)
+            b_mean = (b_emb.float() * m_f).sum(dim=-2).div(m_sum.clamp(min=1.0)).to(dtype=h.dtype)
+            has_bytes = (m_sum > 0.0).to(dtype=h.dtype)
+            h = h + self.spelling_bee_gamma.to(dtype=h.dtype) * self.spelling_bee_norm(b_mean) * has_bytes
         return h
 
     def project_emb(self, h: torch.Tensor) -> torch.Tensor:
@@ -3869,6 +4378,16 @@ class BaseFactorizedLM(nn.Module):
         chunk_size: Optional[int] = None,
         z_loss_weight: float = 0.0,
     ) -> torch.Tensor:
+        if getattr(self.cfg, "ce_backend", "auto") == "triton" and not getattr(
+            self, "_warned_tiered_triton_bypass", False
+        ):
+            self._warned_tiered_triton_bypass = True
+            warnings.warn(
+                "TieredQuadHead (`head_shortlist`) is not supported by fused Triton CE; "
+                "using activation-checkpointed chunked CE instead.",
+                RuntimeWarning,
+                stacklevel=2,
+            )
         cs = self.cfg.ce_chunk_size if chunk_size is None else int(chunk_size)
         flat_n = normed_h.reshape(-1, normed_h.shape[-1])
         flat_h = h_emb.reshape(-1, h_emb.shape[-1])
@@ -3877,20 +4396,46 @@ class BaseFactorizedLM(nn.Module):
         n_tok = flat_h.shape[0]
         loss_sum = torch.zeros((), dtype=torch.float32, device=flat_h.device)
         z_w = float(z_loss_weight)
-        for start in range(0, n_tok, cs):
-            end = min(start + cs, n_tok)
-            logits_c = self._project_logits_from_emb(
-                flat_h[start:end],
-                None if flat_q is None else flat_q[start:end],
-                normed_h=flat_n[start:end],
-            ).float()
-            t_c = flat_t[start:end]
-            loss_sum = loss_sum + F.cross_entropy(
-                logits_c, t_c, ignore_index=-100, reduction="sum"
-            )
+        use_ckpt = torch.is_grad_enabled() and (
+            flat_n.requires_grad
+            or flat_h.requires_grad
+            or (flat_q is not None and flat_q.requires_grad)
+            or self.tok_emb.weight.requires_grad
+            or (self.head_shortlist is not None and self.head_shortlist.weight.requires_grad)
+        )
+
+        def _chunk_ce_fn(
+            n_c: torch.Tensor,
+            h_c: torch.Tensor,
+            q_c: Optional[torch.Tensor],
+            t_c: torch.Tensor,
+        ) -> torch.Tensor:
+            logits_c = self._project_logits_from_emb(h_c, q_c, normed_h=n_c).float()
+            out_c = F.cross_entropy(logits_c, t_c, ignore_index=-100, reduction="sum")
             if z_w != 0.0:
                 lse = torch.logsumexp(logits_c, dim=-1)
-                loss_sum = loss_sum + (z_w * (lse * lse) * (t_c != -100).float()).sum()
+                out_c = out_c + (z_w * (lse * lse) * (t_c != -100).float()).sum()
+            return out_c
+
+        for start in range(0, n_tok, cs):
+            end = min(start + cs, n_tok)
+            n_c = flat_n[start:end]
+            h_c = flat_h[start:end]
+            q_c = None if flat_q is None else flat_q[start:end]
+            t_c = flat_t[start:end]
+            if use_ckpt:
+                chunk_l = checkpoint(
+                    _chunk_ce_fn,
+                    n_c,
+                    h_c,
+                    q_c,
+                    t_c,
+                    use_reentrant=False,
+                    preserve_rng_state=False,
+                )
+            else:
+                chunk_l = _chunk_ce_fn(n_c, h_c, q_c, t_c)
+            loss_sum = loss_sum + chunk_l
         valid_count = (flat_t != -100).sum().clamp(min=1).to(dtype=torch.float32)
         return loss_sum / valid_count
 
@@ -4170,9 +4715,11 @@ class BaseFactorizedLM(nn.Module):
         x0_unit: Optional[torch.Tensor] = None,
         delta_prev_p: Optional[torch.Tensor] = None,
         return_delta_p: bool = False,
-        da_bank: Optional[list[tuple[torch.Tensor, torch.Tensor]]] = None,
+        da_bank: Optional[Sequence[Optional[tuple[Any, ...]]]] = None,
         return_da_kv: bool = False,
         loop_idx: int = 0,
+        pos_ids: Optional[torch.Tensor] = None,
+        detach_loop_gates: bool = False,
     ) -> Any:
         mode = self.grad_checkpoint_mode
         if (
@@ -4218,6 +4765,8 @@ class BaseFactorizedLM(nn.Module):
                     da_bank=da_bank,
                     return_da_kv=return_da_kv,
                     loop_idx=loop_idx,
+                    pos_ids=pos_ids,
+                    detach_loop_gates=detach_loop_gates,
                 )
 
             return checkpoint(
@@ -4263,6 +4812,8 @@ class BaseFactorizedLM(nn.Module):
             da_bank=da_bank,
             return_da_kv=return_da_kv,
             loop_idx=loop_idx,
+            pos_ids=pos_ids,
+            detach_loop_gates=detach_loop_gates,
         )
 
 
@@ -4290,11 +4841,12 @@ class PlainTransformer(BaseFactorizedLM):
         position_ids: Optional[torch.Tensor] = None,
         min_exit_r: Optional[int] = None,  # ignored for plain_50m; uniform API
         doc_boundary_token_ids: Optional[int | Sequence[int]] = None,
+        detach_loop_gates: bool = False,  # ignored for plain_50m; uniform API
     ) -> ModelOutput:
         _, T = input_ids.shape
         cache = past_key_values
         if use_cache and cache is None:
-            cache = LoopedKVCache(max_seq_len=self.cfg.max_seq_len)
+            cache = LoopedKVCache()
         offset = cache.seq_len if cache is not None else 0
         sdpa_attn_mask, cur_attn_mask, pos_ids, pos_max_hint, use_static_decode = (
             _prepare_cache_masks_and_positions(input_ids, attention_mask, position_ids, cache)
@@ -4358,6 +4910,7 @@ class PlainTransformer(BaseFactorizedLM):
                     attn_mask=sdpa_attn_mask,
                     valid_mask=cur_attn_mask,
                     block_mask=flex_block_mask,
+                    pos_ids=pos_ids,
                 )
 
             if cache is not None:
@@ -4375,13 +4928,31 @@ class PlainTransformer(BaseFactorizedLM):
                 and (not return_final_hidden)
             )
 
-        h_emb, q_emb = self.project_emb_and_quad(h, residual)
-        logits = self._project_logits_from_emb(h_emb, q_emb) if return_logits else None
+        if self.head_shortlist is not None:
+            normed_h: Optional[torch.Tensor]
+            normed_h, h_emb, q_emb = self._project_normed_and_emb(h, residual)
+        else:
+            normed_h = None
+            h_emb, q_emb = self.project_emb_and_quad(h, residual)
+        logits = (
+            self._project_logits_from_emb(h_emb, q_emb, normed_h=normed_h)
+            if return_logits
+            else None
+        )
         if targets is not None:
             if logits is not None:
                 loss = self._ce_loss(
                     logits,
                     targets,
+                    z_loss_weight=float(getattr(self.cfg, "z_loss_weight", 0.0)),
+                )
+            elif self.head_shortlist is not None and normed_h is not None:
+                loss = self._chunked_tiered_quad_ce(
+                    normed_h,
+                    h_emb,
+                    q_emb,
+                    targets,
+                    chunk_size=self.cfg.ce_chunk_size,
                     z_loss_weight=float(getattr(self.cfg, "z_loss_weight", 0.0)),
                 )
             elif self.use_quad_rbf_head and q_emb is not None:
@@ -4414,10 +4985,14 @@ class PlainTransformer(BaseFactorizedLM):
             # LoopedTransformer.forward, so quad-RBF PlainTransformer callers that
             # request exit hiddens can project logits with the q term.
             exit_quad_hiddens=([q_emb] if (return_exit_hiddens and q_emb is not None) else None),
+            exit_normed_hiddens=(
+                [normed_h] if (return_exit_hiddens and normed_h is not None) else None
+            ),
             final_hidden=h_emb if return_final_hidden else None,
             # P1-7: export the quad hidden too (matching LoopedTransformer.forward) so
             # quad-RBF PlainTransformer callers can project logits with the q term.
             final_quad_hidden=(q_emb if return_final_hidden else None),
+            final_normed_hidden=(normed_h if return_final_hidden else None),
             past_key_values=cache if use_cache else None,
         )
 
@@ -4665,6 +5240,8 @@ class LoopedTransformer(BaseFactorizedLM):
         targets: torch.Tensor,
         *,
         chunk_size: int = 256,
+        normed_student: Optional[torch.Tensor] = None,
+        normed_teacher: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
         """Chunked stop-gradient KL(p_teacher || p_student) over target-valid tokens.
 
@@ -4674,16 +5251,27 @@ class LoopedTransformer(BaseFactorizedLM):
         valid = targets != -100
         if not bool(valid.any()):
             return torch.zeros((), dtype=torch.float32, device=h_student.device)
-        hs = h_student.reshape(-1, h_student.shape[-1])[valid.reshape(-1)]
-        ht = h_teacher.reshape(-1, h_teacher.shape[-1])[valid.reshape(-1)].detach()
+        v_flat = valid.reshape(-1)
+        hs = h_student.reshape(-1, h_student.shape[-1])[v_flat]
+        ht = h_teacher.reshape(-1, h_teacher.shape[-1])[v_flat].detach()
         qs = (
-            q_student.reshape(-1, q_student.shape[-1])[valid.reshape(-1)]
+            q_student.reshape(-1, q_student.shape[-1])[v_flat]
             if q_student is not None
             else None
         )
         qt = (
-            q_teacher.reshape(-1, q_teacher.shape[-1])[valid.reshape(-1)].detach()
+            q_teacher.reshape(-1, q_teacher.shape[-1])[v_flat].detach()
             if q_teacher is not None
+            else None
+        )
+        ns = (
+            normed_student.reshape(-1, normed_student.shape[-1])[v_flat]
+            if normed_student is not None
+            else None
+        )
+        nt = (
+            normed_teacher.reshape(-1, normed_teacher.shape[-1])[v_flat].detach()
+            if normed_teacher is not None
             else None
         )
         n = hs.shape[0]
@@ -4693,11 +5281,15 @@ class LoopedTransformer(BaseFactorizedLM):
         for start in range(0, n, cs):
             end = min(start + cs, n)
             ls = self._project_logits_from_emb(
-                hs[start:end], qs[start:end] if qs is not None else None
+                hs[start:end],
+                qs[start:end] if qs is not None else None,
+                normed_h=ns[start:end] if ns is not None else None,
             ).float()
             with torch.no_grad():
                 lt = self._project_logits_from_emb(
-                    ht[start:end], qt[start:end] if qt is not None else None
+                    ht[start:end],
+                    qt[start:end] if qt is not None else None,
+                    normed_h=nt[start:end] if nt is not None else None,
                 ).float()
             log_ps = torch.log_softmax(ls, dim=-1)
             log_pt = torch.log_softmax(lt, dim=-1)
@@ -4759,6 +5351,8 @@ class LoopedTransformer(BaseFactorizedLM):
         defer_last_post_norm: bool = False,
         block_mask: Any = None,
         x0_unit: Optional[torch.Tensor] = None,
+        pos_ids: Optional[torch.Tensor] = None,
+        detach_loop_gates: bool = False,
     ) -> tuple[torch.Tensor, Optional[torch.Tensor]]:
         if (
             kv_cache is not None
@@ -4804,10 +5398,12 @@ class LoopedTransformer(BaseFactorizedLM):
                 defer_post_ffn_norm=defer_post,
                 block_mask=block_mask,
                 x0_unit=x0_unit,
+                pos_ids=pos_ids,
+                detach_loop_gates=detach_loop_gates,
             )
             if defer_post:
                 assert layer.post_ffn_norm is not None
-                pending_post_w = layer.post_ffn_norm.weight
+                pending_post_w = layer.post_ffn_norm.effective_weight()
                 pending_post_eps = layer.post_ffn_norm.eps
             else:
                 pending_post_w = None
@@ -4840,6 +5436,7 @@ class LoopedTransformer(BaseFactorizedLM):
         position_ids: Optional[torch.Tensor] = None,
         min_exit_r: Optional[int] = None,
         doc_boundary_token_ids: Optional[int | Sequence[int]] = None,
+        detach_loop_gates: bool = False,
     ) -> ModelOutput:
         _, T = input_ids.shape
         R = self.cfg.default_num_loops if num_loops is None else int(num_loops)
@@ -4921,7 +5518,7 @@ class LoopedTransformer(BaseFactorizedLM):
 
         cache = past_key_values
         if use_cache and cache is None:
-            cache = LoopedKVCache(max_seq_len=self.cfg.max_seq_len)
+            cache = LoopedKVCache()
         if cache is not None:
             if cache.num_loops is None:
                 cache.num_loops = R
@@ -5070,6 +5667,8 @@ class LoopedTransformer(BaseFactorizedLM):
                 block_mask=flex_block_mask,
                 x0_unit=x0_unit,
                 return_da_kv=capture_da0,
+                pos_ids=pos_ids,
+                detach_loop_gates=detach_loop_gates,
             )
             if capture_da0:
                 h, residual, v_0_c, _, da_pre0 = out_pre
@@ -5081,7 +5680,7 @@ class LoopedTransformer(BaseFactorizedLM):
                 h, residual = out_pre
             if can_defer_post:
                 assert layer.post_ffn_norm is not None
-                pre_post_w = layer.post_ffn_norm.weight
+                pre_post_w = layer.post_ffn_norm.effective_weight()
                 pre_post_eps = layer.post_ffn_norm.eps
             else:
                 pre_post_w = None
@@ -5187,13 +5786,16 @@ class LoopedTransformer(BaseFactorizedLM):
         exit_losses: list[torch.Tensor] = []
         exit_hiddens: list[torch.Tensor] = []
         exit_quad_hiddens: list[torch.Tensor] = []
+        exit_normed_hiddens: list[torch.Tensor] = []
         core_states: list[torch.Tensor] = []
         final_logits: Optional[torch.Tensor] = None
         final_hidden: Optional[torch.Tensor] = None
         final_quad_hidden: Optional[torch.Tensor] = None
+        final_normed_hidden: Optional[torch.Tensor] = None
         loopcd_early_state: Optional[torch.Tensor] = None
         loopcd_early_hidden: Optional[torch.Tensor] = None
         loopcd_early_quad: Optional[torch.Tensor] = None
+        loopcd_early_normed: Optional[torch.Tensor] = None
         pending_ce: list[tuple[Any, torch.Tensor, Optional[torch.Tensor], bool, Optional[torch.Tensor]]] = []
         final_logits_ce: Optional[tuple[Any, torch.Tensor]] = None
         final_normed_for_disp: Optional[torch.Tensor] = None
@@ -5240,6 +5842,8 @@ class LoopedTransformer(BaseFactorizedLM):
         v_res_lambdas_clamped = (
             self.v_res_lambdas.clamp(0.0, 1.0) if self.v_res_lambdas is not None else None
         )
+        if detach_loop_gates and v_res_lambdas_clamped is not None:
+            v_res_lambdas_clamped = v_res_lambdas_clamped.detach()
         n_core_layers = len(self.core)
         has_core_ple = (
             core_ple_v is not None
@@ -5262,6 +5866,7 @@ class LoopedTransformer(BaseFactorizedLM):
             and (not has_engram_at_last_core)
             and (not use_proj_sph)
             and (not use_deltaloop_v5)
+            and (not use_x0r)
         )
         defer_coda_last_post = (
             use_fused
@@ -5289,12 +5894,23 @@ class LoopedTransformer(BaseFactorizedLM):
                 r_attn_scales, r_ffn_scales = self.step_cond.get_scales_from_dec(
                     r_g2_dec, g2_half_tanh_attn, g2_half_tanh_ffn, h.dtype
                 )
+                if detach_loop_gates:
+                    r_g2_dec = r_g2_dec.detach()
+                    r_attn_scales = r_attn_scales.detach()
+                    r_ffn_scales = r_ffn_scales.detach()
+                    sig_p_eff = g2_sig_prelude.detach()
+                else:
+                    sig_p_eff = g2_sig_prelude
                 h = self.step_cond.blend_prelude_from_dec(
-                    h, h_prelude, r_g2_dec, g2_sig_prelude, r, residual=residual
+                    h, h_prelude, r_g2_dec, sig_p_eff, r, residual=residual
                 )
                 residual = None
             elif self.step_cond is not None:
                 step_vec, r_attn_scales, r_ffn_scales = self.step_cond(r, h.dtype)
+                if detach_loop_gates:
+                    step_vec = step_vec.detach()
+                    r_attn_scales = r_attn_scales.detach()
+                    r_ffn_scales = r_ffn_scales.detach()
                 if skip_gate_r0 and r == 0:
                     h = (h if residual is None else (h + residual)) + step_vec
                     residual = None
@@ -5317,6 +5933,10 @@ class LoopedTransformer(BaseFactorizedLM):
                 step_vec = self.loop_step_emb.weight[r_idx].to(dtype=h.dtype)
                 r_attn_scales = self.loop_attn_scales[r_idx]
                 r_ffn_scales = self.loop_ffn_scales[r_idx]
+                if detach_loop_gates:
+                    step_vec = step_vec.detach()
+                    r_attn_scales = r_attn_scales.detach()
+                    r_ffn_scales = r_ffn_scales.detach()
                 if skip_gate_r0 and r == 0:
                     h = (h if residual is None else (h + residual)) + step_vec
                     residual = None
@@ -5339,10 +5959,30 @@ class LoopedTransformer(BaseFactorizedLM):
                 attn_s_all: torch.Tensor,
                 ffn_s_all: torch.Tensor,
                 b_start: int,
+                da_pre0_k: Optional[torch.Tensor],
+                da_pre0_v: Optional[torch.Tensor],
+                da_mid_k: Optional[torch.Tensor],
+                da_mid_v: Optional[torch.Tensor],
+                da_prev_k: Optional[torch.Tensor],
+                da_prev_v: Optional[torch.Tensor],
                 *dp_prev_args: Optional[torch.Tensor],
             ) -> Any:
-                nonlocal da_mid_slot, da_prev_exit_slot
                 hl, rl = h_loop, res_loop
+                da_pre0_l: Optional[tuple[torch.Tensor, torch.Tensor]] = (
+                    (da_pre0_k, da_pre0_v)
+                    if (da_pre0_k is not None and da_pre0_v is not None)
+                    else None
+                )
+                da_mid_l: Optional[tuple[torch.Tensor, torch.Tensor]] = (
+                    (da_mid_k, da_mid_v)
+                    if (da_mid_k is not None and da_mid_v is not None)
+                    else None
+                )
+                da_prev_l: Optional[tuple[torch.Tensor, torch.Tensor]] = (
+                    (da_prev_k, da_prev_v)
+                    if (da_prev_k is not None and da_prev_v is not None)
+                    else None
+                )
                 r_v_idx = min(r_local, max_trained - 1, self.cfg.max_loops - 1)
                 pending_olt = False
                 pending_post_w: Optional[torch.Tensor] = None
@@ -5389,11 +6029,10 @@ class LoopedTransformer(BaseFactorizedLM):
                         and (layer.post_ffn_norm is not None)
                         and can_defer_consumer
                     )
-                    da_bank_cur: Optional[list[tuple[torch.Tensor, torch.Tensor]]] = None
-                    if use_da:
-                        da_bank_cur = [
-                            s for s in (da_pre0, da_mid_slot, da_prev_exit_slot) if s is not None
-                        ]
+                    # Fixed slot IDs [0=pre0, 1=mid, 2=prev_exit] for da_bias indexing (P0-2).
+                    da_bank_cur: Optional[list[Optional[tuple[torch.Tensor, torch.Tensor]]]] = (
+                        [da_pre0_l, da_mid_l, da_prev_l] if use_da else None
+                    )
                     want_da_cap = use_da and (l_idx == da_mid_idx or l_idx == n_core - 1)
                     dp_in = dp_prev_args[l_idx] if (use_deltaloop_v5 and l_idx < len(dp_prev_args)) else None
                     blk_out = self._run_block_residual(
@@ -5425,6 +6064,8 @@ class LoopedTransformer(BaseFactorizedLM):
                         da_bank=da_bank_cur,
                         return_da_kv=want_da_cap,
                         loop_idx=r_local,
+                        pos_ids=pos_ids,
+                        detach_loop_gates=detach_loop_gates,
                     )
                     if use_deltaloop_v5 or want_da_cap:
                         hl, rl, _, dp_cur, da_kv_cur = blk_out
@@ -5432,14 +6073,14 @@ class LoopedTransformer(BaseFactorizedLM):
                             dp_next.append(dp_cur)
                         if want_da_cap and da_kv_cur is not None:
                             if l_idx == da_mid_idx:
-                                da_mid_slot = da_kv_cur
+                                da_mid_l = da_kv_cur
                             if l_idx == n_core - 1:
-                                da_prev_exit_slot = da_kv_cur
+                                da_prev_l = da_kv_cur
                     else:
                         hl, rl = blk_out
                     if defer_post:
                         assert layer.post_ffn_norm is not None
-                        next_post_w: Optional[torch.Tensor] = layer.post_ffn_norm.weight
+                        next_post_w: Optional[torch.Tensor] = layer.post_ffn_norm.effective_weight()
                         next_post_eps: float = layer.post_ffn_norm.eps
                     else:
                         next_post_w = None
@@ -5486,11 +6127,22 @@ class LoopedTransformer(BaseFactorizedLM):
                         pending_olt = defer_olt
                         pending_post_w = next_post_w
                         pending_post_eps = next_post_eps
-                if use_deltaloop_v5:
-                    return (hl, rl, *dp_next)
+                if use_da or use_deltaloop_v5:
+                    out_mk = da_mid_l[0] if da_mid_l is not None else None
+                    out_mv = da_mid_l[1] if da_mid_l is not None else None
+                    out_pk = da_prev_l[0] if da_prev_l is not None else None
+                    out_pv = da_prev_l[1] if da_prev_l is not None else None
+                    return (hl, rl, out_mk, out_mv, out_pk, out_pv, *dp_next)
                 return hl, rl
 
-            if self.training and self.grad_checkpoint_mode == "loop" and cache is None and not use_da:
+            da_pre0_k = da_pre0[0] if da_pre0 is not None else None
+            da_pre0_v = da_pre0[1] if da_pre0 is not None else None
+            da_mid_k = da_mid_slot[0] if da_mid_slot is not None else None
+            da_mid_v = da_mid_slot[1] if da_mid_slot is not None else None
+            da_prev_k = da_prev_exit_slot[0] if da_prev_exit_slot is not None else None
+            da_prev_v = da_prev_exit_slot[1] if da_prev_exit_slot is not None else None
+
+            if self.training and self.grad_checkpoint_mode == "loop" and cache is None:
                 loop_res = checkpoint(
                     _run_core_loop,
                     h,
@@ -5499,17 +6151,40 @@ class LoopedTransformer(BaseFactorizedLM):
                     r_attn_scales,
                     r_ffn_scales,
                     block_counter,
+                    da_pre0_k,
+                    da_pre0_v,
+                    da_mid_k,
+                    da_mid_v,
+                    da_prev_k,
+                    da_prev_v,
                     *delta_prev_p_list,
                     use_reentrant=False,
                     preserve_rng_state=False,
                 )
             else:
                 loop_res = _run_core_loop(
-                    h, residual, r, r_attn_scales, r_ffn_scales, block_counter, *delta_prev_p_list
+                    h,
+                    residual,
+                    r,
+                    r_attn_scales,
+                    r_ffn_scales,
+                    block_counter,
+                    da_pre0_k,
+                    da_pre0_v,
+                    da_mid_k,
+                    da_mid_v,
+                    da_prev_k,
+                    da_prev_v,
+                    *delta_prev_p_list,
                 )
-            if use_deltaloop_v5:
+            if use_da or use_deltaloop_v5:
                 h, residual = loop_res[0], loop_res[1]
-                delta_prev_p_list = list(loop_res[2:])
+                if use_da:
+                    mk, mv, pk, pv = loop_res[2], loop_res[3], loop_res[4], loop_res[5]
+                    da_mid_slot = (mk, mv) if (mk is not None and mv is not None) else None
+                    da_prev_exit_slot = (pk, pv) if (pk is not None and pv is not None) else None
+                if use_deltaloop_v5:
+                    delta_prev_p_list = list(loop_res[6:])
             else:
                 h, residual = loop_res
             block_counter += len(self.core)
@@ -5518,16 +6193,19 @@ class LoopedTransformer(BaseFactorizedLM):
                 assert isinstance(self.step_cond, ConformalG2StepConditioner)
                 assert r_g2_dec is not None
                 if use_proj_sph and residual is not None:
-                    _, h_post = proj_spheretnorm_add_rms_norm(
-                        h, residual, torch.ones(self.cfg.dim, device=h.device, dtype=h.dtype)
+                    _, h_post = proj_spheretnorm_add_rms_norm(h, residual, None)
+                    h = self.step_cond.apply_exit_rotation(
+                        h_post, r, detach_params=detach_loop_gates
                     )
-                    h = self.step_cond.apply_exit_rotation(h_post, r)
                 elif use_fused and residual is not None:
                     rot_c, rot_s = self.step_cond.get_exit_rot_cos_sin(r_g2_dec)
+                    if detach_loop_gates:
+                        rot_c = rot_c.detach()
+                        rot_s = rot_s.detach()
                     if defer_last_core_to_rot:
                         last_layer = self.core[-1]
                         last_pw = (
-                            last_layer.post_ffn_norm.weight
+                            last_layer.post_ffn_norm.effective_weight()
                             if last_layer.post_ffn_norm is not None
                             else None
                         )
@@ -5557,13 +6235,16 @@ class LoopedTransformer(BaseFactorizedLM):
                         )
                 else:
                     h_post = h if residual is None else (h + residual)
-                    h = self.step_cond.apply_exit_rotation(h_post, r)
+                    h = self.step_cond.apply_exit_rotation(
+                        h_post, r, detach_params=detach_loop_gates
+                    )
                 residual = None
 
             if return_core_states:
                 core_states.append(h if residual is None else (h + residual))
 
             # Optional LoopMTP-Latent (arXiv:2608.03624): predict sg(tok_emb(y_{t+r+1})) at d_emb.
+            # P0-6: branchless masked mean (zero .any() host syncs, zero graph breaks).
             if (
                 self.loop_mtp_weight > 0.0
                 and self.loop_mtp_proj is not None
@@ -5579,16 +6260,16 @@ class LoopedTransformer(BaseFactorizedLM):
                     eot_cs = eot_mask.to(dtype=torch.int32).cumsum(dim=1)
                     same_doc = eot_cs[:, :-shift] == eot_cs[:, shift:]
                     valid_mtp = valid_mtp & same_doc
-                if valid_mtp.any():
-                    safe_t = t_future.clamp(min=0)
-                    tgt_emb = self.tok_emb(safe_t).detach().float()
-                    pred_emb = self.loop_mtp_proj(h_mtp).float()
-                    cos_sim = (
-                        F.normalize(pred_emb, dim=-1) * F.normalize(tgt_emb, dim=-1)
-                    ).sum(dim=-1)
-                    m_loss = (1.0 - cos_sim)[valid_mtp].mean()
-                    mtp_loss_sum = m_loss if mtp_loss_sum is None else (mtp_loss_sum + m_loss)
-                    mtp_loss_cnt += 1
+                safe_t = t_future.clamp(min=0)
+                tgt_emb = self.tok_emb(safe_t).detach().float()
+                pred_emb = self.loop_mtp_proj(h_mtp).float()
+                cos_sim = (
+                    F.normalize(pred_emb, dim=-1) * F.normalize(tgt_emb, dim=-1)
+                ).sum(dim=-1)
+                valid_f = valid_mtp.to(dtype=torch.float32)
+                m_loss = ((1.0 - cos_sim) * valid_f).sum() / valid_f.sum().clamp(min=1.0)
+                mtp_loss_sum = m_loss if mtp_loss_sum is None else (mtp_loss_sum + m_loss)
+                mtp_loss_cnt += 1
 
             is_last = r == R - 1
             if loopcd_active and loopcd_mode in ("hidden", "hidden_ortho") and r == loopcd_early_r:
@@ -5719,15 +6400,13 @@ class LoopedTransformer(BaseFactorizedLM):
                     exit_post_w: Optional[torch.Tensor] = None
                     exit_post_eps: float = 1e-6
                 else:
-                    coda_cache_slot = (
-                        0
-                        if (
-                            use_deltaloop_v5
-                            and not (loopcd_active and loopcd_mode == "logits")
-                            and not return_exit_hiddens
-                        )
-                        else r
+                    single_coda_exit = (
+                        (coda_free_inter or (cache is not None and cache.r_write_cap > 0))
+                        and (not (loopcd_active and loopcd_mode == "logits"))
+                        and (not return_exit_hiddens)
+                        and (coda_free_inter or (targets is None) or (deep_supervision == "final_only"))
                     )
+                    coda_cache_slot = 0 if single_coda_exit else r
                     h_exit, res_exit = self._run_coda_residual(
                         h_for_exit,
                         res_for_exit,
@@ -5740,10 +6419,12 @@ class LoopedTransformer(BaseFactorizedLM):
                         defer_last_post_norm=defer_coda_last_post,
                         block_mask=flex_block_mask,
                         x0_unit=x0_unit,
+                        pos_ids=pos_ids,
+                        detach_loop_gates=detach_loop_gates,
                     )
                     if defer_coda_last_post:
                         assert self.coda[-1].post_ffn_norm is not None
-                        exit_post_w = self.coda[-1].post_ffn_norm.weight
+                        exit_post_w = self.coda[-1].post_ffn_norm.effective_weight()
                         exit_post_eps = self.coda[-1].post_ffn_norm.eps
                     else:
                         exit_post_w = None
@@ -5778,13 +6459,17 @@ class LoopedTransformer(BaseFactorizedLM):
                     if is_last and return_final_hidden:
                         final_hidden = h_emb_r
                         final_quad_hidden = q_emb_r
+                        final_normed_hidden = normed_r
                     if need_loopcd_early:
                         loopcd_early_hidden = h_emb_r
                         loopcd_early_quad = q_emb_r
+                        loopcd_early_normed = normed_r
                     if want_exit_hidden_r:
                         exit_hiddens.append(h_emb_r)
                         if q_emb_r is not None:
                             exit_quad_hiddens.append(q_emb_r)
+                        if normed_r is not None:
+                            exit_normed_hiddens.append(normed_r)
                     if want_loss:
                         assert w_r is not None
                         use_loopcd_logits_ce = (
@@ -5799,7 +6484,9 @@ class LoopedTransformer(BaseFactorizedLM):
                             )
                             if use_loopcd_logits_ce:
                                 early_logits = self._project_logits_from_emb(
-                                    loopcd_early_hidden, loopcd_early_quad
+                                    loopcd_early_hidden,
+                                    loopcd_early_quad,
+                                    normed_h=loopcd_early_normed,
                                 )
                                 final_logits = apply_loopcd_logits(
                                     final_logits,
@@ -5826,6 +6513,12 @@ class LoopedTransformer(BaseFactorizedLM):
                                 if loopcd_early_quad is not None
                                 else None
                             )
+                            n_flat = normed_r.reshape(-1, normed_r.shape[-1]) if normed_r is not None else None
+                            en_flat = (
+                                loopcd_early_normed.reshape(-1, loopcd_early_normed.shape[-1])
+                                if loopcd_early_normed is not None
+                                else None
+                            )
                             t_flat = targets.reshape(-1)
                             V_sz = self.tok_emb.weight.shape[0]
                             valid_all = (t_flat != -100) & (t_flat >= 0) & (t_flat < V_sz)
@@ -5840,10 +6533,14 @@ class LoopedTransformer(BaseFactorizedLM):
                                 if not bool(vc.any()):
                                     continue
                                 zf_c = self._project_logits_from_emb(
-                                    h_flat[c0:c1], None if q_flat is None else q_flat[c0:c1]
+                                    h_flat[c0:c1],
+                                    None if q_flat is None else q_flat[c0:c1],
+                                    normed_h=None if n_flat is None else n_flat[c0:c1],
                                 )
                                 ze_c = self._project_logits_from_emb(
-                                    eh_flat[c0:c1], None if eq_flat is None else eq_flat[c0:c1]
+                                    eh_flat[c0:c1],
+                                    None if eq_flat is None else eq_flat[c0:c1],
+                                    normed_h=None if en_flat is None else en_flat[c0:c1],
                                 )
                                 z_guided_c = apply_loopcd_logits(
                                     zf_c,
@@ -5873,7 +6570,9 @@ class LoopedTransformer(BaseFactorizedLM):
                             and loopcd_early_hidden is not None
                         ):
                             early_logits = self._project_logits_from_emb(
-                                loopcd_early_hidden, loopcd_early_quad
+                                loopcd_early_hidden,
+                                loopcd_early_quad,
+                                normed_h=loopcd_early_normed,
                             )
                             final_logits = apply_loopcd_logits(
                                 final_logits,
@@ -5908,7 +6607,9 @@ class LoopedTransformer(BaseFactorizedLM):
                         and loopcd_early_hidden is not None
                     ):
                         early_logits = self._project_logits_from_emb(
-                            loopcd_early_hidden, loopcd_early_quad
+                            loopcd_early_hidden,
+                            loopcd_early_quad,
+                            normed_h=loopcd_early_normed,
                         )
                         final_logits = apply_loopcd_logits(
                             final_logits,
@@ -5944,10 +6645,12 @@ class LoopedTransformer(BaseFactorizedLM):
                     defer_last_post_norm=defer_coda_last_post,
                     block_mask=flex_block_mask,
                     x0_unit=x0_unit,
+                    pos_ids=pos_ids,
+                    detach_loop_gates=detach_loop_gates,
                 )
                 if defer_coda_last_post:
                     assert self.coda[-1].post_ffn_norm is not None
-                    aux_post_w = self.coda[-1].post_ffn_norm.weight
+                    aux_post_w = self.coda[-1].post_ffn_norm.effective_weight()
                     aux_post_eps = self.coda[-1].post_ffn_norm.eps
                 else:
                     aux_post_w = None
@@ -6159,9 +6862,9 @@ class LoopedTransformer(BaseFactorizedLM):
                     continue
                 early_entries.append(e)
             if final_entries and early_entries:
-                ft_h, ft_q = final_entries[-1][1], final_entries[-1][2]
+                ft_h, ft_q, ft_n = final_entries[-1][1], final_entries[-1][2], final_entries[-1][4]
                 kl_terms = []
-                for _w_e, eh, eq, _is_last, _n_e in early_entries:
+                for _w_e, eh, eq, _is_last, en in early_entries:
                     kl_terms.append(
                         self._chunked_exit_self_distill_kl(
                             eh,
@@ -6170,6 +6873,8 @@ class LoopedTransformer(BaseFactorizedLM):
                             ft_q,
                             targets,
                             chunk_size=min(max(1, int(self.cfg.ce_chunk_size)), 256),
+                            normed_student=en,
+                            normed_teacher=ft_n,
                         )
                     )
                 kl_mean = kl_terms[0] if len(kl_terms) == 1 else torch.stack(kl_terms).mean()
@@ -6201,22 +6906,33 @@ class LoopedTransformer(BaseFactorizedLM):
             )
 
         # Sampled RBF Dispersion Loss (IsoLM arXiv:2612.17062, |S| <= 2048 tokens).
+        # P0-6: static-K uniform stride subsample + mask weighting (zero .nonzero()/.numel(),
+        # zero host syncs, zero Dynamo graph breaks, CUDA-graph safe).
         disp_w = float(getattr(self.cfg, "dispersion_loss_weight", 0.0))
         if disp_w > 0.0 and targets is not None and final_normed_for_disp is not None and total_loss is not None:
             flat_h = final_normed_for_disp.reshape(-1, final_normed_for_disp.shape[-1])
-            valid_idx = (targets.reshape(-1) != -100).nonzero(as_tuple=False).squeeze(-1)
-            n_val = int(valid_idx.numel())
-            if n_val > 1:
-                max_s = min(n_val, 2048)
-                if n_val > max_s:
-                    perm = torch.randperm(n_val, device=flat_h.device)[:max_s]
-                    sel = flat_h[valid_idx[perm]]
+            flat_valid = targets.reshape(-1) != -100
+            n_tot = int(flat_h.shape[0])
+            if n_tot > 1:
+                k_sub = min(n_tot, 2048)
+                if n_tot > k_sub:
+                    idx_sub = (
+                        torch.arange(k_sub, device=flat_h.device, dtype=torch.long) * n_tot
+                    ) // k_sub
+                    sel = flat_h.index_select(0, idx_sub)
+                    sel_v = flat_valid.index_select(0, idx_sub)
                 else:
-                    sel = flat_h[valid_idx]
+                    sel = flat_h
+                    sel_v = flat_valid
                 u = F.normalize(sel.float(), dim=-1)
                 d2 = (2.0 - 2.0 * torch.matmul(u, u.T)).clamp(min=0.0)
-                eye = torch.eye(u.shape[0], dtype=torch.bool, device=u.device)
-                disp_loss = torch.log(torch.exp(-d2.masked_fill(eye, 1e4) / 0.5).mean() + 1e-8)
+                v_f = sel_v.to(dtype=torch.float32)
+                eye = torch.eye(k_sub, dtype=torch.bool, device=u.device)
+                pair_mask = (v_f[:, None] * v_f[None, :]).masked_fill(eye, 0.0)
+                pair_cnt = pair_mask.sum()
+                has_pairs = (pair_cnt > 0.0).to(dtype=torch.float32)
+                kern_sum = (torch.exp(-d2 / 0.5) * pair_mask).sum()
+                disp_loss = torch.log(kern_sum / pair_cnt.clamp(min=1.0) + 1e-8) * has_pairs
                 total_loss = total_loss + disp_w * disp_loss
 
         if mtp_loss_sum is not None and mtp_loss_cnt > 0 and total_loss is not None:
@@ -6233,9 +6949,15 @@ class LoopedTransformer(BaseFactorizedLM):
                 if (return_exit_hiddens and len(exit_quad_hiddens) == len(exit_hiddens))
                 else None
             ),
+            exit_normed_hiddens=(
+                exit_normed_hiddens
+                if (return_exit_hiddens and len(exit_normed_hiddens) == len(exit_hiddens))
+                else None
+            ),
             core_states=core_states if return_core_states else None,
             final_hidden=final_hidden,
             final_quad_hidden=final_quad_hidden,
+            final_normed_hidden=final_normed_hidden,
             loopcd_early_hidden=(
                 loopcd_early_hidden
                 if (loopcd_active and loopcd_mode == "logits" and return_final_hidden)
@@ -6243,6 +6965,11 @@ class LoopedTransformer(BaseFactorizedLM):
             ),
             loopcd_early_quad=(
                 loopcd_early_quad
+                if (loopcd_active and loopcd_mode == "logits" and return_final_hidden)
+                else None
+            ),
+            loopcd_early_normed=(
+                loopcd_early_normed
                 if (loopcd_active and loopcd_mode == "logits" and return_final_hidden)
                 else None
             ),
@@ -6499,6 +7226,31 @@ def resolve_loop_range(
     return (lo, hi)
 
 
+def _build_spelling_bee_utf8_table_from_tokenizer(
+    tokenizer_name: str,
+    vocab_size: int,
+    max_bytes: int = 16,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Build real UTF-8 `(byte_ids [V, L] uint8, byte_mask [V, L] bool)` table from tokenizer."""
+    from tokenizer_utils import load_qwen_tokenizer
+
+    tok = load_qwen_tokenizer(tokenizer_name)
+    n_tok = min(int(vocab_size), len(tok))
+    byte_ids = torch.zeros((int(vocab_size), int(max_bytes)), dtype=torch.uint8)
+    byte_mask = torch.zeros((int(vocab_size), int(max_bytes)), dtype=torch.bool)
+    for tid in range(n_tok):
+        try:
+            piece = tok.decode([tid], skip_special_tokens=False)
+            raw = piece.encode("utf-8", errors="ignore")[:max_bytes]
+        except Exception:
+            raw = b""
+        if raw:
+            n_b = len(raw)
+            byte_ids[tid, :n_b] = torch.tensor(list(raw), dtype=torch.uint8)
+            byte_mask[tid, :n_b] = True
+    return byte_ids, byte_mask
+
+
 def build_model(
     variant_or_cfg: str | ModelConfig,
     canon_table: Optional[torch.Tensor] = None,
@@ -6516,14 +7268,30 @@ def build_model(
             cfg = ModelConfig.from_dict(data)
 
     if not cfg.is_looped:
-        return PlainTransformer(cfg)
+        model: BaseFactorizedLM = PlainTransformer(cfg)
+    else:
+        if cfg.use_engram and canon_table is None and load_canon_from_tokenizer:
+            canon_table, _ = build_canonicalization_table(
+                vocab_size=cfg.vocab_size,
+                tokenizer_name=cfg.tokenizer_name,
+            )
+        model = LoopedTransformer(cfg, canon_table=canon_table)
 
-    if cfg.use_engram and canon_table is None and load_canon_from_tokenizer:
-        canon_table, _ = build_canonicalization_table(
-            vocab_size=cfg.vocab_size,
-            tokenizer_name=cfg.tokenizer_name,
-        )
-    return LoopedTransformer(cfg, canon_table=canon_table)
+    if bool(getattr(cfg, "use_spelling_bee", False)) and load_canon_from_tokenizer:
+        try:
+            sb_ids, sb_mask = _build_spelling_bee_utf8_table_from_tokenizer(
+                cfg.tokenizer_name, cfg.vocab_size, max_bytes=16
+            )
+            model.set_spelling_bee_byte_table(sb_ids, byte_mask=sb_mask)
+        except Exception as err:
+            warnings.warn(
+                f"Spelling Bee UTF-8 byte table could not be loaded from tokenizer "
+                f"{cfg.tokenizer_name!r} ({err}); emitting zero residual until "
+                f"set_spelling_bee_byte_table() is called.",
+                RuntimeWarning,
+                stacklevel=2,
+            )
+    return model
 
 
 def count_parameters(model: nn.Module) -> dict[str, int]:
@@ -7207,8 +7975,12 @@ class CUDAGraphDecodeRunner:
             if (q_last_full is not None and self._quad_proj_ok)
             else None
         )
+        n_last_full = getattr(out, "final_normed_hidden", None)
+        n_last = n_last_full[:, -1:, :] if n_last_full is not None else None
         w_h2 = entry.quad_w_h2_buf if q_last is not None else None
-        logits = raw._project_logits_from_emb(h_last, q_last, weight_h2=w_h2).squeeze(1)
+        logits = raw._project_logits_from_emb(
+            h_last, q_last, weight_h2=w_h2, normed_h=n_last
+        ).squeeze(1)
 
         early_logits_out: Optional[torch.Tensor] = None
         final_h_out: Optional[torch.Tensor] = None
@@ -7222,8 +7994,13 @@ class CUDAGraphDecodeRunner:
                 if (eq_full is not None and self._quad_proj_ok)
                 else None
             )
+            en_full = getattr(out, "loopcd_early_normed", None)
+            en_last = en_full[:, -1:, :] if en_full is not None else None
             e_logits = raw._project_logits_from_emb(
-                eh_last, eq_last, weight_h2=(entry.quad_w_h2_buf if eq_last is not None else None)
+                eh_last,
+                eq_last,
+                weight_h2=(entry.quad_w_h2_buf if eq_last is not None else None),
+                normed_h=en_last,
             ).squeeze(1)
             if entry.return_loopcd_early:
                 early_logits_out = e_logits
