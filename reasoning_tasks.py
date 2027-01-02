@@ -128,6 +128,14 @@ _TASK_PROMPT_SUFFIXES = (
         r"\s*Respond with only the correct option letter,\s*e\.g\.\s*\(A\),\s*\(B\),\s*or\s*\(C\),\s*on the last line\.?\s*$",
         re.IGNORECASE,
     ),
+    re.compile(
+        r"\s*Put your final answer within \\boxed\{\}\.?\s*$",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"\s*Respond with only the correct option letter,\s*e\.g\.\s*\(A\)\s*through\s*\(J\),\s*on the last line\.?\s*$",
+        re.IGNORECASE,
+    ),
 )
 
 
@@ -868,7 +876,8 @@ def generate_navigation_example(
         "If you follow these instructions, do you return to the starting point? "
         + ("Always face forward. " if always_forward else "")
     )
-    q = prefix + " ".join(instrs)
+    # Match lukaemon/bbh `navigate` eval prompts, which end with an Options block.
+    q = prefix + " ".join(instrs) + "\nOptions:\n- Yes\n- No"
     prompt = format_task_prompt("bbh_nav", q)
     return VerifiableExample(
         family="navigation",
@@ -1913,14 +1922,30 @@ def detect_repetition_loop(
     lines = [ln for ln in raw_lines if ln]
     if lines:
         counts = Counter(lines)
-        if any(cnt >= _MAX_IDENTICAL_LINE_RUN for cnt in counts.values()):
+        # Consecutive identical-line run (blank lines already filtered): 4+
+        # adjacent identical lines is a loop.
+        max_run = 1
+        run = 1
+        for i in range(1, len(lines)):
+            if lines[i] == lines[i - 1]:
+                run += 1
+                if run > max_run:
+                    max_run = run
+            else:
+                run = 1
+        if max_run >= _MAX_IDENTICAL_LINE_RUN:
             return True
-        top_line, top_count = counts.most_common(1)[0]
-        if (
-            top_count / float(len(lines)) > _MAX_IDENTICAL_LINE_FRAC
-            and top_count >= 6
-        ):
-            return True
+        # Near-consecutive dominance: the same line repeated >= 6 times inside a
+        # tight 8-line window (e.g. a line repeated with at most 1-2 intervening
+        # lines). Scattered occurrences (e.g. 4 "Turn right." instructions spread
+        # through a navigation trace) are NOT flagged.
+        if len(lines) >= 6:
+            for i, ln in enumerate(lines):
+                if counts[ln] < 6:
+                    continue
+                win = lines[max(0, i - 7) : i + 1]
+                if win.count(ln) >= 6:
+                    return True
         # Multi-line cycle: period 1..8 repeated >=3 times (e.g. 4 distinct lines x5).
         nlines = len(lines)
         if nlines >= 6:
@@ -1988,15 +2013,35 @@ def _think_inner_is_meaningful(think_inner: str) -> bool:
     return False
 
 
+def _strict_final_hash_answer(tail: str) -> Optional[str]:
+    """Return the `#### <answer>` payload only for a strict final-line answer.
+
+    Requires exactly ONE `####` marker in the answer tail, placed on the final
+    non-empty line, with no trailing lines/junk after it, and a normalizable
+    numeric payload. Returns None otherwise.
+    """
+    if not tail:
+        return None
+    if tail.count("####") != 1:
+        return None
+    lines = [ln.strip() for ln in tail.splitlines() if ln.strip()]
+    if not lines:
+        return None
+    m = re.fullmatch(r"####\s*(.+)", lines[-1])
+    if m is None:
+        return None
+    payload = m.group(1).strip()
+    if not payload or safe_normalize_number(payload) is None:
+        return None
+    return payload
+
+
 def _answer_format_ok(eval_task: str, tail: str) -> bool:
     """Task-specific final-answer format check on think-stripped tail text."""
     if not tail:
         return False
     if eval_task in ("gsm8k", "svamp"):
-        hash_matches = re.findall(r"####\s*([^\n]+)", tail)
-        return bool(hash_matches) and (
-            safe_normalize_number(hash_matches[-1].strip()) is not None
-        )
+        return _strict_final_hash_answer(tail) is not None
     if eval_task in ("bbh_bool", "bbh_nav", "bbh_track3"):
         lines = [ln.strip() for ln in tail.splitlines() if ln.strip()]
         if not lines:
@@ -2086,10 +2131,31 @@ def analyze_think_format(
     text = response or ""
     opens = list(_OPEN_THINK_RE.finditer(text))
     closes = list(_CLOSE_THINK_RE.finditer(text))
-    if not opens:
-        if think_mode == "none":
-            tail = strip_thinking(text).strip()
+    if think_mode == "none":
+        # Plain `steps -> #### N` contract: ANY <think> or </think> tag is a
+        # contract violation (no reward-hacking bypass by fencing CoT in think
+        # tags, and stray </think></think> can never earn format_ok=True).
+        if not opens and not closes:
+            tail = text.strip()
             return _answer_format_ok(eval_task, tail), False, ""
+        if not opens:
+            return False, False, ""
+        depth = 0
+        for tag_m in re.finditer(r"<think>|</think>", text, flags=re.IGNORECASE):
+            if tag_m.group(0).lower() == "<think>":
+                depth += 1
+            elif depth > 0:
+                depth -= 1
+        unclosed = bool(
+            depth > 0
+            or not closes
+            or closes[-1].start() < opens[-1].end()
+        )
+        inner = ""
+        if closes and closes[0].start() >= opens[0].end():
+            inner = text[opens[0].end() : closes[0].start()].strip()
+        return False, unclosed, inner
+    if not opens:
         return False, False, ""
     # Stack-based balance check: a nested unclosed block (`<think>a<think>b</think>`)
     # leaves depth > 0 even though the last open has a later close.
@@ -2565,7 +2631,7 @@ def verify_instruction_following(
     checks: list[tuple[str, bool]] = []
     pred: Optional[str] = None
     no_leak_base = bool(tail) and not re.search(
-        r"</?think>|####|\\\\boxed", tail, flags=re.IGNORECASE
+        r"</?think>|####|\\boxed", tail, flags=re.IGNORECASE
     )
     no_leak = no_leak_base and "```" not in tail
 
@@ -2876,6 +2942,7 @@ def score_grpo_response(
     fmt_ok, unclosed_think, think_inner = analyze_think_format(
         eval_task, response, think_mode=think_mode
     )
+    analyze_fmt_ok = bool(fmt_ok)
     loop_detected = detect_repetition_loop(response)
 
     est_total_toks = (
@@ -2897,15 +2964,29 @@ def score_grpo_response(
         pred = if_result.get("pred")
         correct = bool(if_result.get("all_met"))
         fmt_ok = bool(if_result.get("format_ok"))
+        if think_mode == "none" and not analyze_fmt_ok:
+            # Reject <think>/</think> tags even for instruction-following tasks.
+            fmt_ok = False
     else:
         try:
+            malformed_hash = False
+            if eval_task in ("gsm8k", "svamp"):
+                tail_for_hash = strip_thinking(response or "").strip()
+                if "####" in tail_for_hash and _strict_final_hash_answer(tail_for_hash) is None:
+                    # Trailing junk / duplicate #### markers: format invalid AND no
+                    # correctness credit via last-number fallback.
+                    malformed_hash = True
             # P0/P1 (round 2): scope the DoS guard to the raw answer *candidate* that
             # normalize_number/sympy would actually evaluate, never the full response.
             # A legitimate <think> CoT may cite 6.022e23 / 1.6e-19 / 2^{2024}; only the
             # extracted candidate (#### tail, \boxed{...} content, answer-is/last line),
             # the gold target, and post-think plain digit runs are guarded. bbh_*/mmlu_pro
             # never reach numeric/sympy evaluation, so they skip the guard entirely.
-            if eval_task in _NUMERIC_GUARDED_TASKS:
+            if malformed_hash:
+                pred = None
+                correct = False
+                fmt_ok = False
+            elif eval_task in _NUMERIC_GUARDED_TASKS:
                 raw_cand = raw_answer_candidate(eval_task, response)
                 gold_raw = str(target).strip()
                 if (
@@ -2963,6 +3044,8 @@ def score_grpo_response(
         if think_mode == "required" and correct_r > 0.0 and not has_valid_closed_think(response):
             correct_r = 0.0
         format_ok_effective = bool(all_met)
+        if think_mode == "none":
+            format_ok_effective = format_ok_effective and bool(fmt_ok)
         fmt_r = float(format_bonus) if format_ok_effective else 0.0
         # Dense partial credit (0.5 * met_fraction) for learnability; capped < 1
         # so only satisfying every constraint earns the full correctness reward.
@@ -2987,7 +3070,7 @@ def score_grpo_response(
                 max(0, total_basis - think_basis) if has_think_block else total_basis
             )
             len_basis_toks = (
-                tail_basis
+                total_basis
                 if think_mode == "none"
                 else (think_basis + (tail_basis if tail_excess_words > 0 else 0))
             )
@@ -2998,7 +3081,7 @@ def score_grpo_response(
                 max(0, total_basis - think_basis) if has_think_block else total_basis
             )
             len_basis_toks = (
-                tail_basis if think_mode == "none" else (think_basis + tail_excess_words)
+                total_basis if think_mode == "none" else (think_basis + tail_excess_words)
             )
         if correct_r > 0.0 and len_basis_toks > soft_think_tokens and max_length_penalty > 0.0:
             span = max(1, max_think_tokens - soft_think_tokens)
@@ -3043,9 +3126,20 @@ def score_grpo_response(
     fmt_r = float(format_bonus) if format_ok_effective else 0.0
 
     partial_r = 0.0
+    partial_format_gate = format_ok_effective
+    if (not partial_format_gate) and think_mode == "none":
+        # In think_mode=none a <think> tag loses the format bonus, but a wrong
+        # answer with a valid final #### line may still earn partial credit from
+        # its inner reasoning (never enough to beat the clean plain contract).
+        tail_partial = strip_thinking(response or "").strip()
+        partial_format_gate = (
+            _answer_format_ok(eval_task, tail_partial)
+            and tail_excess_words == 0
+            and n_close_tags <= 1
+        )
     if (
         (not correct)
-        and format_ok_effective
+        and partial_format_gate
         and eval_task in ("gsm8k", "svamp")
         and tier != 1
         and prompt
@@ -3076,7 +3170,7 @@ def score_grpo_response(
             max(0, total_basis - think_basis) if has_think_block else total_basis
         )
         if think_mode == "none":
-            len_basis_toks = tail_basis
+            len_basis_toks = total_basis
         else:
             len_basis_toks = think_basis + (tail_basis if tail_excess_words > 0 else 0)
     else:
@@ -3087,7 +3181,7 @@ def score_grpo_response(
         )
         if think_mode == "none":
             # Symmetric with no-think: only the answer tail counts toward length.
-            len_basis_toks = tail_basis
+            len_basis_toks = total_basis
         else:
             # Word fallback stays in words consistently (never mixed with tokens).
             len_basis_toks = think_basis + tail_excess_words
