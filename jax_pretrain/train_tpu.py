@@ -66,7 +66,11 @@ from jax_pretrain.data import (
     StreamingShardStream,
     SyntheticTokenStream,
 )
-from jax_pretrain.engram_cpu import EngramCPUHasher, load_or_build_canon_table
+from jax_pretrain.engram_cpu import (
+    EngramCPUHasher,
+    load_or_build_canon_table,
+    load_or_build_spelling_bee_table,
+)
 from jax_pretrain.losses import (
     _cap_t_chunk_for_logit_budget,
     compute_multi_exit_loss,
@@ -74,6 +78,7 @@ from jax_pretrain.losses import (
     stochastic_aux_exit,
 )
 from jax_pretrain.model import (
+    center_output_embeddings,
     count_parameters,
     init_params,
     pallas_tpu_supported,
@@ -161,73 +166,31 @@ def _parse_override_config(spec: str) -> dict[str, Any]:
 
 
 _TPU_UNSUPPORTED_V5_BOOL_FLAGS: tuple[str, ...] = (
-    "conformal_g2_stationary",
-    "use_oec",
-    "use_hadasmooth",
-    "use_x0r",
-    "use_depth_attention",
-    "engram_pre_proj_ple",
-    "deltaloop_v5",
-    "use_deltaloop_v5",
-    "use_sink_logit",
-    "use_ssmax",
-    "use_lc_moa",
-    "use_unit_rms_norm",
-    "use_tiered_quad_head",
-    "engram_ema_zero_mean",
-    "coda_free_intermediate_exits",
-    "use_proj_spheretnorm",
-    "use_spelling_bee",
-    "engram_split_uni_optim",
+    "use_eot_doc_mask",
 )
 
 
 def _validate_tpu_supported_config(cfg: ModelConfig) -> None:
-    """Fail closed if ``cfg`` enables v5 architecture flags not yet ported to JAX/TPU.
+    """Fail closed if ``cfg`` enables architecture flags not supported on JAX/TPU.
 
-    ``jax_pretrain/model.py`` currently implements the v1/v2/v4 architecture only
-    (including ``looped_engram_50m_v4`` and ``looped_engram_100m_v4``). Allowing
-    ``*_v5`` presets through without a guard would silently drop v5 flags and
-    train a mismatched v4/v5 hybrid (e.g. hardcoded ``d_uni = engram_d_head``
-    yielding ``engram_dim=112`` instead of ``128``, no OEC with ``z_loss=0``,
-    unused ``delta_erasure_logit``).
+    ``jax_pretrain`` implements full v1/v2/v4/v5 parity (including
+    ``looped_engram_50m_v5``, ``looped_engram_100m_v5``,
+    ``looped_engram_50m_v5_iso576``, ``looped_engram_50m_v5_maxcap_49k``,
+    ``looped_engram_50m_v5_maxcap_32k``, LC-MoA, UnitRMSNorm, Tiered Quad-RBF,
+    Spelling Bee, OEC, HadaSmooth, LoopMTP, and Dispersion loss). Only flags
+    that genuinely lack a JAX/TPU implementation (currently ``use_eot_doc_mask``
+    FlexAttention block-diagonal document masking) remain fail-closed here.
     """
     unsupported: list[str] = []
     for flag in _TPU_UNSUPPORTED_V5_BOOL_FLAGS:
         if bool(getattr(cfg, flag, False)):
             unsupported.append(f"{flag}=True")
 
-    prope_frac = float(getattr(cfg, "prope_fraction", 1.0))
-    if abs(prope_frac - 1.0) > 1e-6:
-        unsupported.append(f"prope_fraction={prope_frac!r} (expected 1.0)")
-
-    if bool(getattr(cfg, "use_engram", False)):
-        d_head = int(getattr(cfg, "engram_d_head", 16))
-        d_uni = int(getattr(cfg, "engram_d_uni", 0) or 0)
-        if d_uni != 0 and d_uni != d_head:
-            unsupported.append(
-                f"engram_d_uni={d_uni} != engram_d_head={d_head}"
-            )
-        if int(getattr(cfg, "engram_version", 2)) == 4 and not bool(
-            getattr(cfg, "engram_pre_coda_site", True)
-        ):
-            unsupported.append("engram_pre_coda_site=False")
-
-    disp_w = float(getattr(cfg, "dispersion_loss_weight", 0.0) or 0.0)
-    if disp_w > 0.0:
-        unsupported.append(f"dispersion_loss_weight={disp_w}")
-
-    mtp_w = float(getattr(cfg, "loop_mtp_weight", 0.0) or 0.0)
-    if mtp_w > 0.0:
-        unsupported.append(f"loop_mtp_weight={mtp_w}")
-
     if unsupported:
         variant = getattr(cfg, "variant", "<unknown>")
         raise ValueError(
-            f"[train_tpu] Config variant {variant!r} enables v5 features not yet "
-            f"ported to jax_pretrain/TPU: {', '.join(unsupported)}. "
-            "Use a supported v4 preset (e.g. looped_engram_50m_v4, "
-            "looped_engram_100m_v4) until the TPU v5 port lands."
+            f"[train_tpu] Config variant {variant!r} enables features not yet "
+            f"ported to jax_pretrain/TPU: {', '.join(unsupported)}."
         )
 
 
@@ -397,6 +360,8 @@ def _make_train_step(
     opt_sharding_tree: Any,
     use_splash_attn: bool = False,
     remat_policy: Optional[str] = None,
+    remat_trigger_r: int = 4,
+    remat_from_loop: int = 3,
     ce_t_chunk: Optional[int] = None,
     ce_backend: str = "auto",
     splash_pad_head_dim: bool = True,
@@ -410,6 +375,9 @@ def _make_train_step(
     attn_block_kv: Optional[int] = None,
     batch_local: Optional[int] = None,
     ce_v_block_size: Optional[int] = None,
+    sb_byte_ids: Optional[jax.Array] = None,
+    sb_byte_mask: Optional[jax.Array] = None,
+    hadasmooth_folded: bool = False,
 ) -> Any:
     """Build the JIT-compiled train step.
 
@@ -422,6 +390,17 @@ def _make_train_step(
     eff_remat_policy = resolve_remat_policy(remat_core=remat_core, remat_policy=remat_policy)
     eff_t_chunk = ce_t_chunk if (ce_t_chunk is not None and int(ce_t_chunk) > 0) else None
     is_stoch = str(deep_supervision) == "stochastic"
+    use_oec = bool(getattr(cfg, "use_oec", False))
+    use_ema = (
+        bool(getattr(cfg, "use_engram", False))
+        and int(getattr(cfg, "engram_version", 2)) == 4
+        and bool(getattr(cfg, "engram_ema_zero_mean", False))
+    )
+    _ema_keys = (
+        "engram_table.ema_mean_uni",
+        "engram_table.ema_mean_hash",
+        "engram_table.ema_steps",
+    )
 
     def loss_fn(params: dict[str, jax.Array], mb: dict[str, jax.Array], key: jax.Array):
         aux_ex = mb.get("aux_exit") if is_stoch else None
@@ -441,6 +420,8 @@ def _make_train_step(
             compute_dtype=compute_dtype,
             remat_core=remat_core,
             remat_policy=eff_remat_policy,
+            remat_trigger_r=remat_trigger_r,
+            remat_from_loop=remat_from_loop,
             deep_supervision=deep_supervision,
             aux_exit=aux_ex,
             chunk_size=ce_chunk_size,
@@ -462,12 +443,15 @@ def _make_train_step(
             kd_tail_bucket=kd_tail_bucket,
             kd_kl_mode=kd_kl_mode,
             kd_skew_alpha=kd_skew_alpha,
+            sb_byte_ids=sb_byte_ids,
+            sb_byte_mask=sb_byte_mask,
+            hadasmooth_folded=hadasmooth_folded,
         )
         return total_loss, aux
 
     grad_fn = jax.value_and_grad(loss_fn, has_aux=True)
 
-    def _apply(grads, params, opt_state, loss, final_loss, want_grad_norm):
+    def _apply(grads, params, opt_state, loss, final_loss, want_grad_norm, ema_updates=None):
         grad_norm = jax.lax.cond(
             want_grad_norm,
             lambda _: optax.global_norm(grads),
@@ -502,7 +486,15 @@ def _make_train_step(
             # zero-gradient clip boundary). P2-52: the projection now lives
             # inside the commit branch -- the old unconditional call clamped
             # out-of-range raw values even on non-finite rollbacks (3.9 -> 0.98).
-            return project_quad_c_det(new_p), new_opt_state
+            new_p = project_quad_c_det(new_p)
+            if use_oec:
+                new_p = center_output_embeddings(new_p)
+            if ema_updates is not None:
+                new_p = dict(new_p)
+                for _ek, _ev in ema_updates.items():
+                    if _ek in new_p:
+                        new_p[_ek] = _ev.astype(new_p[_ek].dtype)
+            return new_p, new_opt_state
 
         def _rollback(_):
             return params, opt_state
@@ -522,8 +514,15 @@ def _make_train_step(
         def step_impl(params, opt_state, rng_key, mb, want_grad_norm):
             next_key, subkey = jax.random.split(rng_key)
             (loss, aux), grads = grad_fn(params, mb, subkey)
+            ema_upd = aux.get("ema_updates") if use_ema else None
             new_params, new_opt_state, metrics = _apply(
-                grads, params, opt_state, loss, aux["final_loss"], want_grad_norm
+                grads,
+                params,
+                opt_state,
+                loss,
+                aux["final_loss"],
+                want_grad_norm,
+                ema_updates=ema_upd,
             )
             # P1-28: a non-finite step rolls back params/opt_state in _apply;
             # roll back the rng key too (transactional semantics) so the async
@@ -552,15 +551,42 @@ def _make_train_step(
         grad_fn_scaled = jax.value_and_grad(loss_fn_scaled, has_aux=True)
 
         def step_impl(params, opt_state, rng_key, mbs, want_grad_norm):
-            def body(carry, mb):
-                grad_acc, key = carry
-                key, subkey = jax.random.split(key)  # fresh dropout RNG per microbatch
-                (_loss_scaled, aux), g = grad_fn_scaled(params, mb, subkey)
-                grad_acc = jax.tree_util.tree_map(jnp.add, grad_acc, g)
-                return (grad_acc, key), (aux["total_loss"], aux["final_loss"])
+            track_ema = use_ema and all(k in params for k in _ema_keys)
 
-            init_carry = (jax.tree_util.tree_map(jnp.zeros_like, params), rng_key)
-            (grads, next_key), (losses, final_losses) = jax.lax.scan(body, init_carry, mbs)
+            def body(carry, mb):
+                grad_acc, key, ema_state = carry
+                key, subkey = jax.random.split(key)  # fresh dropout RNG per microbatch
+                if track_ema and ema_state is not None:
+                    p_mb = dict(params)
+                    p_mb.update(ema_state)
+                else:
+                    p_mb = params
+                (_loss_scaled, aux), g = grad_fn_scaled(p_mb, mb, subkey)
+                grad_acc = jax.tree_util.tree_map(jnp.add, grad_acc, g)
+                next_ema = aux.get("ema_updates") if track_ema else None
+                return (grad_acc, key, next_ema), (aux["total_loss"], aux["final_loss"])
+
+            init_ema = (
+                {k: params[k].astype(jnp.float32) for k in _ema_keys}
+                if track_ema
+                else None
+            )
+            init_grad_acc = {
+                k: jnp.zeros(
+                    v.shape,
+                    dtype=jnp.float32 if (track_ema and k in _ema_keys) else v.dtype,
+                )
+                for k, v in params.items()
+            }
+            init_carry = (init_grad_acc, rng_key, init_ema)
+            (grads, next_key, final_ema), (losses, final_losses) = jax.lax.scan(
+                body, init_carry, mbs
+            )
+            if track_ema:
+                grads = {
+                    k: (grads[k].astype(params[k].dtype) if k in _ema_keys else grads[k])
+                    for k in grads
+                }
             new_params, new_opt_state, metrics = _apply(
                 grads,
                 params,
@@ -568,6 +594,7 @@ def _make_train_step(
                 jnp.mean(losses),
                 jnp.mean(final_losses),
                 want_grad_norm,
+                ema_updates=final_ema if track_ema else None,
             )
             # P1-28: roll back the rng key on non-finite steps (see grad_accum==1).
             out_key = jax.lax.cond(
@@ -613,12 +640,15 @@ def _make_eval_step(
     attn_block_kv: Optional[int] = None,
     batch_local: Optional[int] = None,
     ce_v_block_size: Optional[int] = None,
+    sb_byte_ids: Optional[jax.Array] = None,
+    sb_byte_mask: Optional[jax.Array] = None,
+    hadasmooth_folded: bool = False,
 ) -> Any:
-    """JIT-compiled validation step (final exit only, no dropout, no remat)."""
+    """JIT-compiled validation step (final exit pure CE loss, no dropout, no remat)."""
     eff_t_chunk = ce_t_chunk if (ce_t_chunk is not None and int(ce_t_chunk) > 0) else None
 
     def eval_impl(params, mb):
-        loss, _aux = compute_multi_exit_loss(
+        _total_loss, aux = compute_multi_exit_loss(
             params,
             cfg,
             mb["input_ids"],
@@ -643,8 +673,11 @@ def _make_eval_step(
             attn_block_kv=attn_block_kv,
             batch_local=batch_local,
             ce_v_block_size=ce_v_block_size,
+            sb_byte_ids=sb_byte_ids,
+            sb_byte_mask=sb_byte_mask,
+            hadasmooth_folded=hadasmooth_folded,
         )
-        return loss
+        return aux["final_loss"]
 
     return jax.jit(
         eval_impl,
@@ -767,19 +800,41 @@ def _estimate_flops_per_token(
         engram_gate_params = 0.0
         if bool(getattr(cfg, "use_engram", False)):
             if int(getattr(cfg, "engram_version", 2)) == 4:
-                n_ple_out = 1.0 + (1.0 if cfg.engram_in_core else 0.0) + 1.0
-                n_ple_gates = (
-                    1.0
-                    + (float(R) if cfg.engram_in_core else 0.0)
-                    + n_supervised_exits
-                )
-                engram_gate_params = n_ple_out * (int(cfg.engram_dim) * d) + n_ple_gates * (d * d)
+                has_pre_coda = bool(getattr(cfg, "engram_pre_coda_site", True))
+                if bool(getattr(cfg, "engram_pre_proj_ple", False)):
+                    n_ple_sites = (
+                        1.0
+                        + (float(R) if cfg.engram_in_core else 0.0)
+                        + (n_supervised_exits if has_pre_coda else 0.0)
+                    )
+                    engram_gate_params = n_ple_sites * (2.0 * int(cfg.engram_dim) * d)
+                else:
+                    n_ple_out = (
+                        1.0
+                        + (1.0 if cfg.engram_in_core else 0.0)
+                        + (1.0 if has_pre_coda else 0.0)
+                    )
+                    n_ple_gates = (
+                        1.0
+                        + (float(R) if cfg.engram_in_core else 0.0)
+                        + (n_supervised_exits if has_pre_coda else 0.0)
+                    )
+                    engram_gate_params = n_ple_out * (int(cfg.engram_dim) * d) + n_ple_gates * (d * d)
             else:
                 engram_gate_params = float(1 + R) * (2.0 * int(cfg.engram_dim) * d)
         gate_params_eff = prelude_gate_params + engram_gate_params
 
-    head_params_eff = float(cfg.d_emb) * float(d) + n_supervised_exits * head_mult * (
-        float(d) * float(cfg.d_emb) + float(cfg.vocab_size) * float(cfg.d_emb)
+    shortlist_params_eff = (
+        n_supervised_exits * float(cfg.tiered_quad_k) * float(d)
+        if bool(getattr(cfg, "use_tiered_quad_head", False))
+        else 0.0
+    )
+    head_params_eff = (
+        float(cfg.d_emb) * float(d)
+        + n_supervised_exits
+        * head_mult
+        * (float(d) * float(cfg.d_emb) + float(cfg.vocab_size) * float(cfg.d_emb))
+        + shortlist_params_eff
     )
     active_params = eff_layers * float(layer_linear_params) + gate_params_eff + head_params_eff
     attn_flops = 6.0 * eff_layers * float(d) * float(T)
@@ -1318,6 +1373,28 @@ _STRUCTURAL_CONFIG_KEYS: tuple[str, ...] = (
     "use_deltaloop",
     "use_quad_rbf_head",
     "loop_mup_r_ref",
+    "conformal_g2_stationary",
+    "use_proj_spheretnorm",
+    "use_x0r",
+    "use_depth_attention",
+    "deltaloop_v5",
+    "use_sink_logit",
+    "use_ssmax",
+    "prope_fraction",
+    "use_lc_moa",
+    "use_unit_rms_norm",
+    "engram_pre_proj_ple",
+    "engram_d_uni",
+    "engram_ema_zero_mean",
+    "engram_pre_coda_site",
+    "use_hadasmooth",
+    "use_oec",
+    "engram_split_uni_optim",
+    "use_tiered_quad_head",
+    "tiered_quad_k",
+    "use_spelling_bee",
+    "dispersion_loss_weight",
+    "loop_mtp_weight",
 )
 
 _DEFAULT_STRUCTURAL_VALUES: dict[str, Any] = ModelConfig().to_dict()
@@ -1410,10 +1487,24 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument(
         "--remat-policy",
         default="dots_saveable",
-        choices=["full", "dots_saveable", "none"],
+        choices=["full", "dots_saveable", "tail_loop", "none"],
         help="Core/exit activation checkpointing policy: 'dots_saveable' saves linear dots "
         "via dots_with_no_batch_dims_saveable while recomputing attention & elementwise ops; "
+        "'tail_loop' keeps loops < --ckpt-from-loop unrematted and full-remats tail loops "
+        "when R >= --ckpt-trigger-r (var-R R=2..8 memory safety on TPU v5e-8); "
         "'full' recomputes all ops; 'none' disables remat (overridden by --no-remat-core).",
+    )
+    p.add_argument(
+        "--ckpt-trigger-r",
+        type=int,
+        default=4,
+        help="Minimum loop count R to engage tail_loop remat (default 4).",
+    )
+    p.add_argument(
+        "--ckpt-from-loop",
+        type=int,
+        default=3,
+        help="First 0-indexed loop to remat under --remat-policy tail_loop (default 3).",
     )
     p.add_argument("--ce-chunk-size", type=int, default=1024)
     p.add_argument(
@@ -1563,6 +1654,11 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p.add_argument("--export-unfused", action=argparse.BooleanOptionalAction, default=False)
     p.add_argument("--canon-table-path", default="")
+    p.add_argument(
+        "--spelling-bee-table-path",
+        default="",
+        help="Optional prebuilt Spelling Bee UTF-8 byte table (.npz or .npy) for use_spelling_bee=True.",
+    )
     p.add_argument("--allow-tokenizer-build", action=argparse.BooleanOptionalAction, default=False)
     p.add_argument(
         "--require-real-canon-table",
@@ -1781,6 +1877,9 @@ def main(argv: Optional[list[str]] = None) -> int:
     resumed_val_ppl: Optional[float] = None
     resumed_best_val_ppl: Optional[float] = None
     canon_table = None
+    sb_byte_ids_np: Optional[np.ndarray] = None
+    sb_byte_mask_np: Optional[np.ndarray] = None
+    hadasmooth_folded = False
 
     resume_spec = args.resume.strip()
     is_auto_resume = resume_spec.lower() == "auto"
@@ -1972,6 +2071,10 @@ def main(argv: Optional[list[str]] = None) -> int:
                 f"[train_tpu] restored canon_table from checkpoint (shape={canon_table.shape})",
                 flush=True,
             )
+        if state.get("sb_byte_ids") is not None and state.get("sb_byte_mask") is not None:
+            sb_byte_ids_np = np.asarray(state["sb_byte_ids"], dtype=np.uint8)
+            sb_byte_mask_np = np.asarray(state["sb_byte_mask"], dtype=np.bool_)
+        hadasmooth_folded = bool(state.get("hadasmooth_folded", False))
         print(
             f"[train_tpu] resumed from {ckpt_path} at step {start_step} "
             f"(tokens_seen={tokens_seen:,})",
@@ -2043,6 +2146,21 @@ def main(argv: Optional[list[str]] = None) -> int:
             flush=True,
         )
 
+    if bool(getattr(cfg, "use_spelling_bee", False)):
+        if sb_byte_ids_np is None or sb_byte_mask_np is None:
+            _t_phase = time.monotonic()
+            sb_byte_ids_np, sb_byte_mask_np = load_or_build_spelling_bee_table(
+                cfg,
+                getattr(args, "spelling_bee_table_path", "") or None,
+                allow_tokenizer_build=bool(getattr(args, "allow_tokenizer_build", False)),
+            )
+            _log_phase("spelling bee table", _t_phase, t_wall0)
+        print(
+            f"[train_tpu] spelling_bee byte table ready "
+            f"(shape={sb_byte_ids_np.shape}, active_tokens={int(np.any(sb_byte_mask_np, axis=1).sum()):,})",
+            flush=True,
+        )
+
     want_eval = args.eval_every > 0 and args.eval_batches > 0
     kd_shards_spec = str(getattr(args, "kd_shards", "") or "").strip()
     if kd_shards_spec:
@@ -2074,8 +2192,11 @@ def main(argv: Optional[list[str]] = None) -> int:
     )
     batch_local = max(1, int(args.batch_size) // max(1, int(n_dev)))
     r_min_sup = max(0, int(getattr(cfg, "r_min_sup", 0)))
-    R = int(num_loops if num_loops is not None else cfg.default_num_loops)
-    ce_n_exits = _resolve_ce_n_exits(args.deep_supervision, R, r_min_sup)
+    if lc_spec is not None:
+        r_max_ce = max(int(lc_spec["start_loops"]), int(lc_spec["end_loops"]))
+    else:
+        r_max_ce = int(num_loops if num_loops is not None else cfg.default_num_loops)
+    ce_n_exits = _resolve_ce_n_exits(args.deep_supervision, r_max_ce, r_min_sup)
     raw_t_chunk = (
         int(args.ce_t_chunk)
         if int(getattr(args, "ce_t_chunk", 0) or 0) > 0
@@ -2184,6 +2305,16 @@ def main(argv: Optional[list[str]] = None) -> int:
         opt_sharding_tree = sharding.opt_state_sharding(opt_state)
         opt_state = sharding.put_opt_state(opt_state, opt_sharding_tree)
         rng_key = jax.device_put(rng_key, sharding.replicated)
+        sb_byte_ids_dev = (
+            jax.device_put(jnp.asarray(sb_byte_ids_np, dtype=jnp.uint8), sharding.replicated)
+            if sb_byte_ids_np is not None
+            else None
+        )
+        sb_byte_mask_dev = (
+            jax.device_put(jnp.asarray(sb_byte_mask_np, dtype=jnp.bool_), sharding.replicated)
+            if sb_byte_mask_np is not None
+            else None
+        )
         _log_phase("sharding", _t_phase, t_wall0)
 
         # --- compiled steps -----------------------------------------------------
@@ -2204,6 +2335,8 @@ def main(argv: Optional[list[str]] = None) -> int:
                 compute_dtype=compute_dtype,
                 remat_core=args.remat_core,
                 remat_policy=eff_remat_policy,
+                remat_trigger_r=int(getattr(args, "ckpt_trigger_r", 4)),
+                remat_from_loop=int(getattr(args, "ckpt_from_loop", 3)),
                 deep_supervision=args.deep_supervision,
                 ce_chunk_size=args.ce_chunk_size,
                 ce_t_chunk=eff_ce_t_chunk or None,
@@ -2223,6 +2356,9 @@ def main(argv: Optional[list[str]] = None) -> int:
                 kd_tail_bucket=bool(args.kd_tail_bucket),
                 kd_kl_mode=str(args.kd_kl_mode),
                 kd_skew_alpha=float(args.kd_skew_alpha),
+                sb_byte_ids=sb_byte_ids_dev,
+                sb_byte_mask=sb_byte_mask_dev,
+                hadasmooth_folded=hadasmooth_folded,
             )
             for r in r_values
         }
@@ -2243,6 +2379,9 @@ def main(argv: Optional[list[str]] = None) -> int:
                     attn_block_q=attn_block_q,
                     attn_block_kv=attn_block_kv,
                     batch_local=batch_local,
+                    sb_byte_ids=sb_byte_ids_dev,
+                    sb_byte_mask=sb_byte_mask_dev,
+                    hadasmooth_folded=hadasmooth_folded,
                 )
                 for r in r_values
             }
@@ -2383,6 +2522,9 @@ def main(argv: Optional[list[str]] = None) -> int:
                     data_state=host_data_state,
                     param_counts=param_counts,
                     canon_table=canon_table,
+                    sb_byte_ids=sb_byte_ids_np,
+                    sb_byte_mask=sb_byte_mask_np,
+                    hadasmooth_folded=hadasmooth_folded,
                     export_pt=False,
                     extra_meta={
                         "loop_curriculum": lc_spec,
@@ -2440,6 +2582,9 @@ def main(argv: Optional[list[str]] = None) -> int:
                     best_val_ppl=best_val_ppl,
                     param_counts=param_counts,
                     canon_table=canon_table,
+                    sb_byte_ids=sb_byte_ids_np,
+                    sb_byte_mask=sb_byte_mask_np,
+                    hadasmooth_folded=hadasmooth_folded,
                     export_pt=False,
                 )
                 cmd = [
@@ -2531,6 +2676,9 @@ def main(argv: Optional[list[str]] = None) -> int:
                     data_state=_data_state() if data_state is None else data_state,
                     param_counts=param_counts,
                     canon_table=canon_table,
+                    sb_byte_ids=sb_byte_ids_np,
+                    sb_byte_mask=sb_byte_mask_np,
+                    hadasmooth_folded=hadasmooth_folded,
                     export_pt=False,
                     extra_meta={
                         "loop_curriculum": lc_spec,

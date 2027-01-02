@@ -56,6 +56,8 @@ import jax
 import jax.numpy as jnp
 import optax
 
+from jax_pretrain.model import is_buffer_key
+
 __all__ = [
     "zeropower_via_newtonschulz5",
     "zeropower_via_newtonschulz5_batched",
@@ -197,9 +199,16 @@ def _is_embedding_or_non_muon_2d(name: str) -> bool:
         or name.startswith("emb_proj_quad.")
         or name.startswith("loop_step_emb.")
         or name.startswith("step_cond.")
+        or name.startswith("spelling_bee_")
+        or name.startswith("loop_mtp_proj.")
+        or name.startswith("head_shortlist.")
         or ".attn.gate_proj." in name
         or name.startswith("attn.gate_proj.")
         or name.endswith(".attn.gate_proj")
+        or ".attn_gate_proj." in name
+        or name.startswith("attn_gate_proj.")
+        or name.endswith(".attn_gate_proj")
+        or ".moa_router." in name
     )
 
 
@@ -208,12 +217,14 @@ def _is_no_decay_embedding_or_bias(name: str) -> bool:
 
     2D projection matrices (emb_proj_in, emb_proj_out, emb_proj_quad) are NOT
     matched here: they are full-rank linear layers and must receive proper weight
-    decay. They were accidentally matched by the "emb" substring in earlier
-    versions, causing unbounded std growth. Matches the PyTorch optim.py fix.
+    decay. Matches the PyTorch optim.py v5 grouping exactly.
     """
     name = _strip_orig_mod(name)
     return (
         name.startswith("tok_emb.")
+        or name.startswith("spelling_bee_")
+        or name.startswith("loop_mtp_proj.")
+        or name.startswith("head_shortlist.")
         or "quad_c_det" in name
         or "vocab_bias" in name
         or "lm_head_bias" in name
@@ -235,16 +246,24 @@ def _is_legacy_emb_proj_no_decay(name: str) -> bool:
 
 
 def _is_no_decay_gate_or_cond(name: str) -> bool:
-    """Zero-init step/FiLM/conformal projections and attention/DeltaLoop gates must use AdamW with wd=0.0."""
+    """Zero-init step/FiLM/conformal projections and attention/DeltaLoop/v5 gates use AdamW with wd=0.0."""
     name = _strip_orig_mod(name)
     return (
         name.startswith("step_cond.")
         or ".attn.gate_proj." in name
         or name.startswith("attn.gate_proj.")
         or name.endswith(".attn.gate_proj")
+        or ".attn_gate_proj." in name
+        or name.startswith("attn_gate_proj.")
+        or name.endswith(".attn_gate_proj")
         or ".delta_gate_" in name
         or ".delta_erasure_logit" in name
         or ".delta_loop_scale" in name
+        or ".x0r_beta" in name
+        or ".da_bias" in name
+        or ".sink_logit" in name
+        or ".ssmax_s" in name
+        or ".moa_router." in name
     )
 
 
@@ -274,31 +293,26 @@ def partition_param_labels(
 ) -> dict[str, str]:
     """Map every parameter name to its optimizer group label.
 
-    Matches `optim.py::build_optimizer` group membership IDENTICALLY:
-
-    - optimizer_name == "muon":
-        "engram_tables"   : name.startswith("engram_table.")
-        "adamw_no_decay"  : ndim < 2 or .bias or "norm"/"scales"/"v_res_lambdas"
-                            in name or _is_no_decay_embedding_or_bias
-                            or _is_no_decay_gate_or_cond
-        "muon_2d"         : ndim == 2 and not _is_embedding_or_non_muon_2d(name)
-        "adamw_decay"     : everything else (3D dw_conv, engram_*_proj, step_cond.mlp, ...)
-    - optimizer_name == "adamw":
-        "engram_tables", "backbone_no_decay", "backbone_decay" (same predicates).
-
-    `cfg` is accepted for interface stability (predicates are name/ndim-only,
-    exactly like the PyTorch reference).
+    Matches `optim.py::build_optimizer` group membership IDENTICALLY (including
+    v5 `engram_split_uni_optim`, routing `engram_table.engram_uni.weight` into
+    1x LR + weight decay instead of sparse `engram_tables`, and routing non-trainable
+    EMA buffers to `frozen_buffers`).
     """
-    del cfg  # predicates depend only on name + ndim, as in optim.py
     opt_name = str(optimizer_name).lower()
     if opt_name not in ("adamw", "muon"):
         raise ValueError(f"Unknown optimizer {optimizer_name!r}. Expected 'adamw' or 'muon'.")
+    split_engram_uni = bool(getattr(cfg, "engram_split_uni_optim", False))
     labels: dict[str, str] = {}
     for name, p in params.items():
         n = _strip_orig_mod(name)
         ndim = int(p.ndim)
-        if n.startswith("engram_table."):
-            labels[name] = "engram_tables"
+        if is_buffer_key(n):
+            labels[name] = "frozen_buffers"
+        elif n.startswith("engram_table."):
+            if split_engram_uni and n == "engram_table.engram_uni.weight":
+                labels[name] = "adamw_decay" if opt_name == "muon" else "backbone_decay"
+            else:
+                labels[name] = "engram_tables"
         elif _is_no_decay(n, ndim):
             labels[name] = "adamw_no_decay" if opt_name == "muon" else "backbone_no_decay"
         elif opt_name == "muon" and ndim == 2 and not _is_embedding_or_non_muon_2d(n):
@@ -812,32 +826,43 @@ def _make_grouped_transform(
 def _make_per_group_grad_clip(
     params: dict[str, jax.Array],
     max_norm: float,
+    cfg: Any = None,
 ) -> optax.GradientTransformation:
     """Clip backbone and ``engram_table.*`` gradients in two separate global-norm clips.
 
-    Matches PyTorch ``train.py`` (lines 1138-1149, 1258-1265):
-      - ``engram_tables``: params where ``_strip_orig_mod(name).startswith("engram_table.")``
-      - ``backbone``: all other params (including ``engram_post_prelude.*`` and
-        ``engram_core_gate.*``)
+    Matches PyTorch ``train.py`` (including v5 ``engram_split_uni_optim``, where
+    ``engram_table.engram_uni.weight`` joins the backbone clip group; non-trainable
+    buffers pass through untouched).
     """
     max_norm = float(max_norm)
-    backbone_names = tuple(
-        k for k in params if not _strip_orig_mod(k).startswith("engram_table.")
-    )
-    engram_names = tuple(
-        k for k in params if _strip_orig_mod(k).startswith("engram_table.")
-    )
+    split_engram_uni = bool(getattr(cfg, "engram_split_uni_optim", False))
+    backbone_names_list: list[str] = []
+    engram_names_list: list[str] = []
+    buffer_names_list: list[str] = []
+    for k in params:
+        n = _strip_orig_mod(k)
+        if is_buffer_key(n):
+            buffer_names_list.append(k)
+        elif n.startswith("engram_table.") and not (
+            split_engram_uni and n == "engram_table.engram_uni.weight"
+        ):
+            engram_names_list.append(k)
+        else:
+            backbone_names_list.append(k)
     clip_members: dict[str, tuple[str, ...]] = {}
     clip_txs: dict[str, optax.GradientTransformation] = {}
-    if backbone_names:
-        clip_members["backbone"] = backbone_names
+    if backbone_names_list:
+        clip_members["backbone"] = tuple(backbone_names_list)
         clip_txs["backbone"] = optax.clip_by_global_norm(max_norm)
-    if engram_names:
-        clip_members["engram_tables"] = engram_names
+    if engram_names_list:
+        clip_members["engram_tables"] = tuple(engram_names_list)
         clip_txs["engram_tables"] = optax.clip_by_global_norm(max_norm)
+    if buffer_names_list:
+        clip_members["frozen_buffers"] = tuple(buffer_names_list)
+        clip_txs["frozen_buffers"] = optax.identity()
     if not clip_txs:
         return optax.identity()
-    if len(clip_txs) == 1:
+    if len(clip_txs) == 1 and "frozen_buffers" not in clip_txs:
         return optax.clip_by_global_norm(max_norm)
     return _make_grouped_transform(clip_members, clip_txs)
 
@@ -928,6 +953,8 @@ def build_optimizer(
     group_members = {label: tuple(names) for label, names in members.items()}
 
     inner_txs: dict[str, optax.GradientTransformation] = {}
+    if "frozen_buffers" in group_members:
+        inner_txs["frozen_buffers"] = optax.set_to_zero()
     if "engram_tables" in group_members:
         if engram_lazy_lion:
             # BF16 row-sparse Lazy Lion (arXiv:2612.13575): beta1 from the group,
@@ -970,7 +997,7 @@ def build_optimizer(
     tx = _make_grouped_transform(group_members, inner_txs)
     if grad_clip_norm is not None and float(grad_clip_norm) > 0.0:
         if per_group_grad_clip:
-            clip_tx = _make_per_group_grad_clip(params, float(grad_clip_norm))
+            clip_tx = _make_per_group_grad_clip(params, float(grad_clip_norm), cfg=cfg)
         else:
             clip_tx = optax.clip_by_global_norm(float(grad_clip_norm))
         tx = optax.chain(clip_tx, tx)
