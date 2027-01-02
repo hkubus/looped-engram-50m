@@ -520,7 +520,10 @@ class EngramTableV4(nn.Module):
         # Explicit Forking (arXiv:2610.00394) replay mask decoupled from `self.training`.
         self._freq_mask_active: bool = False
         self._freq_mask_tau: int = max(1, int(freq_mask_tau))
-        self._corpus_bucket_freq: Optional[torch.Tensor] = None
+        self.register_buffer("_corpus_bucket_freq", None, persistent=False)
+
+        # Explicit gate for in-place EMA zero-mean updates (can be frozen in GRPO/SFT/KD).
+        self._ema_update_active: bool = True
 
         # Optional detached running-EMA zero-mean normalization (arXiv:2612.42002).
         # Registered ONLY when ema_zero_mean=True to preserve exact v4 state_dict keys.
@@ -528,6 +531,10 @@ class EngramTableV4(nn.Module):
             self.register_buffer("ema_mean_uni", torch.zeros(self.d_uni, dtype=torch.float32))
             self.register_buffer("ema_mean_hash", torch.zeros(self.hash_dim, dtype=torch.float32))
             self.register_buffer("ema_steps", torch.zeros((), dtype=torch.float32))
+
+    def set_ema_update_active(self, active: bool) -> None:
+        """Toggle in-place running-EMA zero-mean updates (disable in GRPO/SFT/KD or frozen passes)."""
+        self._ema_update_active = bool(active)
 
     def set_freq_mask_active(self, active: bool, tau: Optional[int] = None) -> None:
         self._freq_mask_active = bool(active)
@@ -541,13 +548,64 @@ class EngramTableV4(nn.Module):
         (`F_corpus <= tau`) per arXiv:2610.00394 §3.2 instead of within-sequence repeats.
         """
         if bucket_freq is None:
-            self._corpus_bucket_freq = None
+            self.register_buffer("_corpus_bucket_freq", None, persistent=False)
             return
         if bucket_freq.ndim != 1 or bucket_freq.shape[0] != self.total_hash_rows:
             raise ValueError(
                 f"bucket_freq shape {tuple(bucket_freq.shape)} != ({self.total_hash_rows},)"
             )
-        self._corpus_bucket_freq = bucket_freq.detach()
+        target_device = self.engram_hash.weight.device
+        buf = bucket_freq.detach()
+        if buf.device != target_device:
+            buf = buf.to(device=target_device)
+        self.register_buffer("_corpus_bucket_freq", buf, persistent=False)
+
+    def _apply_ema_zero_mean(
+        self,
+        raw_uni: torch.Tensor,
+        hash_vec: torch.Tensor,
+        valid_mask: Optional[torch.Tensor],
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Subtract detached running EMA means and conditionally update EMA buffers."""
+        mu_u = self.ema_mean_uni.detach().to(dtype=raw_uni.dtype)
+        mu_h = self.ema_mean_hash.detach().to(dtype=hash_vec.dtype)
+        raw_uni_in = raw_uni
+        hash_vec_in = hash_vec
+        raw_uni = raw_uni - mu_u
+        hash_vec = hash_vec - mu_h
+        if (
+            self.training
+            and self._ema_update_active
+            and self.engram_hash.weight.requires_grad
+        ):
+            with torch.no_grad():
+                if valid_mask is not None:
+                    vm_f = valid_mask.to(
+                        device=raw_uni_in.device, dtype=torch.float32
+                    ).unsqueeze(-1)
+                    denom = vm_f.sum()
+                    has_valid = denom.gt(0.0)
+                    denom_safe = denom.clamp(min=1.0)
+                    b_mean_u = (raw_uni_in.detach().float() * vm_f).sum(dim=(0, 1)) / denom_safe
+                    b_mean_h = (hash_vec_in.detach().float() * vm_f).sum(dim=(0, 1)) / denom_safe
+                    step_inc = has_valid.to(dtype=self.ema_steps.dtype)
+                    new_steps = self.ema_steps + step_inc
+                    self.ema_steps.copy_(new_steps)
+                    rho = torch.where(
+                        has_valid,
+                        torch.clamp(1.0 / new_steps.clamp(min=1.0), min=0.01),
+                        torch.zeros_like(new_steps),
+                    )
+                    self.ema_mean_uni.lerp_(b_mean_u, rho)
+                    self.ema_mean_hash.lerp_(b_mean_h, rho)
+                else:
+                    self.ema_steps.add_(1.0)
+                    rho = torch.clamp(1.0 / self.ema_steps, min=0.01)
+                    b_mean_u = raw_uni_in.detach().float().mean(dim=(0, 1))
+                    b_mean_h = hash_vec_in.detach().float().mean(dim=(0, 1))
+                    self.ema_mean_uni.lerp_(b_mean_u, rho)
+                    self.ema_mean_hash.lerp_(b_mean_h, rho)
+        return raw_uni, hash_vec
 
     def forward(
         self,
@@ -588,18 +646,7 @@ class EngramTableV4(nn.Module):
                 eot_token_ids=eot_ids if eot_ids else None,
             )
             if self.ema_zero_mean:
-                mu_u = self.ema_mean_uni.detach().to(dtype=raw_uni.dtype)
-                mu_h = self.ema_mean_hash.detach().to(dtype=hash_vec.dtype)
-                raw_uni_in = raw_uni
-                hash_vec_in = hash_vec
-                raw_uni = raw_uni - mu_u
-                hash_vec = hash_vec - mu_h
-                if self.training:
-                    with torch.no_grad():
-                        self.ema_steps.add_(1.0)
-                        rho = torch.clamp(1.0 / self.ema_steps, min=0.01)
-                        self.ema_mean_uni.lerp_(raw_uni_in.detach().float().mean(dim=(0, 1)), rho)
-                        self.ema_mean_hash.lerp_(hash_vec_in.detach().float().mean(dim=(0, 1)), rho)
+                raw_uni, hash_vec = self._apply_ema_zero_mean(raw_uni, hash_vec, valid_mask)
             return torch.cat([raw_uni, self.dropout(hash_vec)], dim=-1)
 
         c0 = self.canon_table[input_ids]
@@ -655,7 +702,9 @@ class EngramTableV4(nn.Module):
             tau = self._freq_mask_tau
             if self._corpus_bucket_freq is not None:
                 # Exact arXiv:2610.00394 §3.2 polarity: mask rare/singleton corpus buckets (F_corpus <= tau).
-                freq_tbl = self._corpus_bucket_freq.to(device=indices_i32.device)
+                freq_tbl = self._corpus_bucket_freq
+                if freq_tbl.device != indices_i32.device:
+                    freq_tbl = freq_tbl.to(device=indices_i32.device)
                 keep = (freq_tbl[indices_i32.to(dtype=torch.long)] > tau).to(dtype=gathered.dtype)
                 gathered = gathered * keep.unsqueeze(-1)
             elif tau <= 1:
@@ -722,20 +771,7 @@ class EngramTableV4(nn.Module):
         # Detached running-EMA zero-mean (arXiv:2612.42002): subtract sg(mu) BEFORE
         # post-forward EMA update so eval/RL old_logp == new_logp is batch-invariant.
         if self.ema_zero_mean:
-            mu_u = self.ema_mean_uni.detach().to(dtype=raw_uni.dtype)
-            mu_h = self.ema_mean_hash.detach().to(dtype=hash_vec.dtype)
-            raw_uni_in = raw_uni
-            hash_vec_in = hash_vec
-            raw_uni = raw_uni - mu_u
-            hash_vec = hash_vec - mu_h
-            if self.training:
-                with torch.no_grad():
-                    self.ema_steps.add_(1.0)
-                    rho = torch.clamp(1.0 / self.ema_steps, min=0.01)
-                    b_mean_u = raw_uni_in.detach().float().mean(dim=(0, 1))
-                    b_mean_h = hash_vec_in.detach().float().mean(dim=(0, 1))
-                    self.ema_mean_uni.lerp_(b_mean_u, rho)
-                    self.ema_mean_hash.lerp_(b_mean_h, rho)
+            raw_uni, hash_vec = self._apply_ema_zero_mean(raw_uni, hash_vec, valid_mask)
 
         # B5 fix: apply dropout to hash_vec ONLY so dense raw_uni unigrams stay 100% immune.
         return torch.cat([raw_uni, self.dropout(hash_vec)], dim=-1)
@@ -785,7 +821,14 @@ class EngramPLESite(nn.Module):
             self.out_norm = None
 
         nn.init.normal_(self.gate_proj.weight, mean=0.0, std=init_std)
-        nn.init.constant_(self.gate_proj.bias, -1.0)  # conservative start
+        if self.pre_proj:
+            # GELU(-1.0) sits in the negative trough with negative slope; init bias=0.0
+            # and scale out_norm.weight conservatively to 0.1 to prevent step-0 noise amplification.
+            nn.init.zeros_(self.gate_proj.bias)
+            if self.out_norm is not None:
+                nn.init.constant_(self.out_norm.weight, 0.1)
+        else:
+            nn.init.constant_(self.gate_proj.bias, -1.0)  # conservative start
         nn.init.normal_(self.out_proj.weight, mean=0.0, std=init_std)
 
     def precompute_v(
