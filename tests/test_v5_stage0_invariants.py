@@ -26,7 +26,8 @@ TPU v5e ablation run:
            exit_weights[0] > 0, use_spelling_bee=False) + persistent Spelling Bee table,
            UnitRMSNorm Loop-muP post_*_norm init preservation, 49k Engram primality & sum % 8 == 0.
   - Z0-09: train.py CLI var-R + OEC smoke test.
-  - Z0-10: jax_pretrain/train_tpu.py fail-closed v5 config guard (AST / pure-Python, no JAX).
+  - Z0-10: jax_pretrain/train_tpu.py full v5-parity accept + remaining fail-closed guards
+           (AST / pure-Python, no JAX).
 """
 
 from __future__ import annotations
@@ -1000,13 +1001,19 @@ def test_z0_09_train_py_var_r_and_oec_cli_smoke(tmp_path):
 
 
 # ---------------------------------------------------------------------------
-# Z0-10: jax_pretrain/train_tpu.py fail-closed v5 guard (pure Python / AST)
+# Z0-10: jax_pretrain/train_tpu.py v5 parity accept + remaining fail-closed guards
+# (pure Python / AST)
 # ---------------------------------------------------------------------------
 
 
-def test_z0_10_tpu_v5_fail_closed_guard_pure_python():
-    """P0-16: jax_pretrain/train_tpu.py must fail closed with ValueError on unsupported v5 flags
-    while keeping 50m_v4 and 100m_v4 untouched (verified via AST/pure-Python without importing JAX)."""
+def test_z0_10_tpu_v5_fail_closed_guard_pure_python(tmp_path):
+    """WT-5F TPU v5 parity: jax_pretrain/train_tpu.py now ACCEPTS all v4/v5 presets
+    (including looped_engram_50m_v5 and looped_engram_100m_v5) plus the ported v5 arms,
+    while genuinely unsupported paths still fail closed:
+      - use_eot_doc_mask=True (train_tpu validation ValueError)
+      - kd + use_tiered_quad_head=True (losses.compute_multi_exit_loss NotImplementedError)
+      - use_spelling_bee=True without a byte table (engram_cpu loader ValueError)
+    Verified via AST/pure-Python without importing JAX."""
     tpu_src_path = ROOT / "jax_pretrain" / "train_tpu.py"
     src = tpu_src_path.read_text(encoding="utf-8")
     tree = ast.parse(src, filename=str(tpu_src_path))
@@ -1069,7 +1076,8 @@ def test_z0_10_tpu_v5_fail_closed_guard_pure_python():
     for v4_preset in ("looped_engram_50m_v4", "looped_engram_100m_v4"):
         validate_fn(get_preset_config(v4_preset))
 
-    # 4. Every v5 preset MUST fail closed with ValueError
+    # 4. WT-5F completed TPU v5 parity: every v5 preset MUST now be accepted
+    # (explicitly including 50m_v5 and 100m_v5)
     for v5_preset in (
         "looped_engram_50m_v5",
         "looped_engram_50m_v5_iso576",
@@ -1077,10 +1085,21 @@ def test_z0_10_tpu_v5_fail_closed_guard_pure_python():
         "looped_engram_50m_v5_maxcap_32k",
         "looped_engram_100m_v5",
     ):
-        with pytest.raises(ValueError, match="not yet ported"):
-            validate_fn(get_preset_config(v5_preset))
+        validate_fn(get_preset_config(v5_preset))
 
-    # 5. Every individual unsupported v5 flag toggled on top of 50m_v4 MUST raise ValueError
+    # Ported v5 arms (LC-MoA, UnitRMS + 3-site, Tiered Quad-RBF, Spelling Bee) pass
+    validate_fn(get_preset_config("looped_engram_50m_v5", use_lc_moa=True))
+    validate_fn(
+        get_preset_config(
+            "looped_engram_50m_v5", use_unit_rms_norm=True, engram_pre_coda_site=True
+        )
+    )
+    validate_fn(
+        get_preset_config("looped_engram_50m_v5", use_tiered_quad_head=True, tiered_quad_k=8192)
+    )
+    validate_fn(get_preset_config("looped_engram_50m_v5", use_spelling_bee=True))
+
+    # Every previously fail-closed v5 architecture flag is now accepted by validation
     individual_bool_flags = (
         "conformal_g2_stationary",
         "use_oec",
@@ -1098,25 +1117,89 @@ def test_z0_10_tpu_v5_fail_closed_guard_pure_python():
         "coda_free_intermediate_exits",
     )
     for flag in individual_bool_flags:
-        cfg_bad = get_preset_config("looped_engram_50m_v4", **{flag: True})
-        with pytest.raises(ValueError, match=flag):
-            validate_fn(cfg_bad)
+        validate_fn(get_preset_config("looped_engram_50m_v5", **{flag: True}))
 
-    # Alias flag use_deltaloop_v5 on a dynamic config object
-    cfg_alias = get_preset_config("looped_engram_50m_v4")
-    setattr(cfg_alias, "use_deltaloop_v5", True)
-    with pytest.raises(ValueError, match="use_deltaloop_v5"):
-        validate_fn(cfg_alias)
+    # 5. use_eot_doc_mask=True STILL fails closed (FlexAttention doc masking has no JAX path)
+    with pytest.raises(ValueError, match="use_eot_doc_mask"):
+        validate_fn(get_preset_config("looped_engram_50m_v5", use_eot_doc_mask=True))
 
-    # Fractional prope_fraction (!= 1.0)
-    with pytest.raises(ValueError, match="prope_fraction"):
-        validate_fn(get_preset_config("looped_engram_50m_v4", prope_fraction=0.5))
+    # 6. kd + use_tiered_quad_head=True STILL fails closed in compute_multi_exit_loss
+    # (execute the production guard via AST extraction, without importing JAX)
+    losses_path = ROOT / "jax_pretrain" / "losses.py"
+    losses_src = losses_path.read_text(encoding="utf-8")
+    losses_tree = ast.parse(losses_src, filename=str(losses_path))
+    loss_fn = None
+    for node in losses_tree.body:
+        if isinstance(node, ast.FunctionDef) and node.name == "compute_multi_exit_loss":
+            loss_fn = node
+            break
+    assert loss_fn is not None, "compute_multi_exit_loss missing from jax_pretrain/losses.py"
 
-    # engram_d_uni mismatch (!= 0 and != engram_d_head)
-    with pytest.raises(ValueError, match="engram_d_uni"):
-        validate_fn(get_preset_config("looped_engram_50m_v4", engram_d_uni=32))
-    # Matching engram_d_uni == engram_d_head stays allowed
-    validate_fn(get_preset_config("looped_engram_50m_v4", engram_d_uni=16))
+    guard_idx = None
+    for i, stmt in enumerate(loss_fn.body):
+        if not isinstance(stmt, ast.If):
+            continue
+        for sub in stmt.body:
+            if (
+                isinstance(sub, ast.Raise)
+                and isinstance(sub.exc, ast.Call)
+                and getattr(sub.exc.func, "id", None) == "NotImplementedError"
+                and any(
+                    isinstance(a, ast.Constant)
+                    and isinstance(a.value, str)
+                    and "TieredQuadHead" in a.value
+                    for a in sub.exc.args
+                )
+            ):
+                guard_idx = i
+                break
+        if guard_idx is not None:
+            break
+    assert guard_idx is not None, (
+        "compute_multi_exit_loss must keep the fail-closed kd + TieredQuadHead guard"
+    )
+
+    guard_assigns: dict[str, int] = {}
+    for i, stmt in enumerate(loss_fn.body[:guard_idx]):
+        if (
+            isinstance(stmt, ast.Assign)
+            and len(stmt.targets) == 1
+            and isinstance(stmt.targets[0], ast.Name)
+            and stmt.targets[0].id in ("use_kd", "use_tiered")
+        ):
+            guard_assigns[stmt.targets[0].id] = i
+    assert set(guard_assigns) == {"use_kd", "use_tiered"}, (
+        "Expected use_kd and use_tiered assignments before the KD+TieredQuadHead guard"
+    )
+    guard_nodes = [
+        loss_fn.body[idx]
+        for idx in sorted(list(guard_assigns.values()) + [guard_idx])
+    ]
+    guard_mod = ast.Module(body=guard_nodes, type_ignores=[])
+    ast.fix_missing_locations(guard_mod)
+    guard_code = compile(guard_mod, str(losses_path), "exec")
+
+    kd_tiered_ns: dict[str, object] = {
+        "cfg": get_preset_config("looped_engram_50m_v5", use_tiered_quad_head=True),
+        "params": {"head_shortlist.weight": object()},
+        "kd_topk_idx": object(),
+        "kd_topk_logits": object(),
+    }
+    with pytest.raises(NotImplementedError, match="TieredQuadHead"):
+        exec(guard_code, kd_tiered_ns)
+    # Without the shortlist weight the guard does not fire (no TieredQuadHead active)
+    exec(guard_code, dict(kd_tiered_ns, params={}))
+
+    # 7. use_spelling_bee=True without a byte table STILL fails closed in the loader
+    from jax_pretrain.engram_cpu import load_or_build_spelling_bee_table
+
+    cfg_sb = get_preset_config("looped_engram_50m_v5", use_spelling_bee=True)
+    with pytest.raises(ValueError, match="use_spelling_bee=True"):
+        load_or_build_spelling_bee_table(
+            cfg_sb,
+            allow_tokenizer_build=False,
+            cache_dir=tmp_path / "empty_sb_cache",
+        )
 
 
 # ---------------------------------------------------------------------------
@@ -2053,7 +2136,6 @@ def test_wt4a_08_canonicalize_like_opcheck_and_inductor_t1_h1():
             )
         assert nz_grads > 0, f"{label}: expected nonzero grads under inductor"
     torch._dynamo.reset()
-
 
 
 

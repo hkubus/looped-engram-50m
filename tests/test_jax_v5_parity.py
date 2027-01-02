@@ -1822,19 +1822,20 @@ def test_v5_checkpoint_cfg_none_and_sb_validation():
     # Also verify legacy fused qkv_gate_proj.weight splits identically with cfg=None
     legacy_sd = {k: v.clone() for k, v in pt_sd.items()}
     sample_prefix = "prelude.0.attn."
-    if (sample_prefix + "qkv.weight") in legacy_sd and (sample_prefix + "attn_gate_proj.weight") in legacy_sd:
-        qkv_w = legacy_sd.pop(sample_prefix + "qkv.weight")
-        g_w = legacy_sd.pop(sample_prefix + "attn_gate_proj.weight")
-        legacy_sd[sample_prefix + "qkv_gate_proj.weight"] = torch.cat([qkv_w, g_w], dim=0)
-        p_leg, _ = torch_state_dict_to_jax_params(legacy_sd, cfg=None)
-        assert np.array_equal(
-            np.asarray(p_leg[sample_prefix + "qkv.weight"]),
-            np.asarray(p_with_cfg[sample_prefix + "qkv.weight"]),
-        )
-        assert np.array_equal(
-            np.asarray(p_leg[sample_prefix + "gate_proj.weight"]),
-            np.asarray(p_with_cfg[sample_prefix + "gate_proj.weight"]),
-        )
+    assert (sample_prefix + "qkv_proj.weight") in legacy_sd
+    assert (sample_prefix + "attn_gate_proj.weight") in legacy_sd
+    qkv_w = legacy_sd.pop(sample_prefix + "qkv_proj.weight")
+    g_w = legacy_sd.pop(sample_prefix + "attn_gate_proj.weight")
+    legacy_sd[sample_prefix + "qkv_gate_proj.weight"] = torch.cat([qkv_w, g_w], dim=0)
+    p_leg, _ = torch_state_dict_to_jax_params(legacy_sd, cfg=None)
+    assert np.array_equal(
+        np.asarray(p_leg[sample_prefix + "qkv_proj.weight"]),
+        np.asarray(p_with_cfg[sample_prefix + "qkv_proj.weight"]),
+    )
+    assert np.array_equal(
+        np.asarray(p_leg[sample_prefix + "gate_proj.weight"]),
+        np.asarray(p_with_cfg[sample_prefix + "gate_proj.weight"]),
+    )
 
     # Spelling Bee buffer normalization & fail-closed validation
     sb_ids, sb_mask = _make_sb_table(cfg.vocab_size, n_bytes=8, seed=705)

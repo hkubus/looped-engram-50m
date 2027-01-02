@@ -144,7 +144,7 @@ def test_p1_7_sft_keep_grads_guard() -> None:
 def test_p1_8_grpo_found_inf_gating_source() -> None:
     src = _src("train_grpo.py")
     assert "real_steps_t = torch.zeros((), dtype=torch.float32, device=device)" in src
-    assert "any_real_step = bool(real_steps_t.item())" in src
+    assert "any_real_step = n_real_steps > 0" in src
     # device-side accumulation of real steps in the found_inf branch
     assert "1.0 - step_nonfinite.detach().reshape(()).to(torch.float32)" in src
     # skip-flag projection for the fully-skipped case
@@ -152,7 +152,7 @@ def test_p1_8_grpo_found_inf_gating_source() -> None:
     # opt_step only advances inside the any_real_step branch
     block_idx = src.index("if step_did_opt:")
     block = src[block_idx : block_idx + 2200]
-    assert block.index("if any_real_step:") < block.index("opt_step += 1")
+    assert block.index("if any_real_step:") < block.index("opt_step += max(1, n_real_steps)")
     assert block.index("if any_real_step:") < block.index("refresh_fp8_weights(model)")
     assert block.index("if any_real_step:") < block.index("rollout_decode_runner.sync_weights()")
 
