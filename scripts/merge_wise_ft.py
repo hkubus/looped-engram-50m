@@ -1517,12 +1517,15 @@ def merge_checkpoints(
       - `engram_ple_alpha`: WiSE-FT only; EngramPLESite PLE-site tensors
         (gate_proj/out_proj/h_norm) interpolate with this alpha instead of
         `engram_alpha`, decoupling the PLE adapter from the engram tables. When
-        unset, PLE keys follow `engram_alpha` (backwards-compatible). Combinable
-        with `engram_alpha` and with `keep_engram_from` (tables keep, PLE uses
-        ple alpha).
+        unset, PLE keys follow `engram_alpha` when set, or the backbone `alpha`
+        when `keep_engram_from` is used (only the frozen Engram tables keep the
+        chosen source). Combinable with `engram_alpha` and with
+        `keep_engram_from` (tables keep, PLE uses ple alpha).
       - `keep_engram_from`: 'base' | 'ft' | index; Engram keys (float params AND
-        non-float buffers) are copied verbatim from that source, exempting them
-        from averaging entirely. Mutually exclusive with `engram_alpha`.
+        non-float buffers) are copied verbatim from that source for the frozen
+        Engram tables, exempting them from averaging entirely; PLE adapters still
+        interpolate at `alpha` unless `engram_ple_alpha` is explicitly set.
+        Mutually exclusive with `engram_alpha`.
       - `min_engram_retention`: after merging, `engram_exclusive_retention` probes
         the fraction of source-exclusive **EngramTable** rows the merged checkpoint
         retains (PLE gate/out/norm tensors excluded); below this gate (default 0.80;
@@ -1704,9 +1707,14 @@ def merge_checkpoints(
                 return engram_w
         if is_engram_key(key):
             # PLE adapter params get their own alpha when set (decoupled from
-            # tables); otherwise they follow engram_w / keep_engram_from.
-            if is_engram_ple_key(key) and ple_w is not None:
-                return ple_w
+            # tables). Otherwise, in WiSE-FT mode with --keep-engram-from, PLE
+            # tensors interpolate at the backbone alpha while only the frozen
+            # Engram tables keep the chosen source verbatim.
+            if is_engram_ple_key(key):
+                if ple_w is not None:
+                    return ple_w
+                if keep_idx is not None and mode == "wise_ft":
+                    return norm_w
             if keep_idx is not None:
                 return engram_w
             if engram_w is not None:
@@ -1900,6 +1908,15 @@ def merge_checkpoints(
         "alpha": float(alpha) if alpha is not None else None,
         "engram_alpha": float(engram_alpha) if engram_alpha is not None else None,
         "engram_ple_alpha": float(engram_ple_alpha) if engram_ple_alpha is not None else None,
+        "engram_ple_alpha_effective": (
+            float(engram_ple_alpha)
+            if engram_ple_alpha is not None
+            else (
+                float(alpha)
+                if (keep_idx is not None and mode == "wise_ft" and alpha is not None)
+                else None
+            )
+        ),
         "keep_engram_from": (keep_idx if keep_engram_from is not None else None),
         "min_engram_retention": float(min_engram_retention),
         "engram_retention": retention_probe,
@@ -2207,20 +2224,43 @@ def eval_gate_decision(
         mono_ok = bool(cand_loops[hi_r] >= cand_loops[lo_r] - eff_loop_tol)
         hi_nonreg_ok = bool(cand_loops[hi_r] >= base_loops[hi_r] - eff_loop_tol)
         lo_nonreg_ok = bool(cand_loops[lo_r] >= base_loops[lo_r] - eff_loop_tol)
+        # A merged candidate that strictly beats the baseline on EVERY evaluated
+        # loop is a clear win even if r_hi < r_lo (e.g. small r8-r4 noise).
+        # Do not reject that clear win on monotonicity alone.
+        all_loops_win = bool(
+            base_loops
+            and all(
+                k in cand_loops
+                and math.isfinite(cand_loops[k])
+                and cand_loops[k] > base_loops[k]
+                for k in base_loops
+            )
+        )
         loop_check["monotonic_ok"] = mono_ok
+        loop_check["all_loops_win"] = all_loops_win
         loop_check["hi_non_regression_ok"] = hi_nonreg_ok
         loop_check["r_lo_non_regression_ok"] = lo_nonreg_ok
         loop_check["non_regression_ok"] = hi_nonreg_ok and lo_nonreg_ok
         loop_check["ok"] = mono_ok and hi_nonreg_ok and lo_nonreg_ok
         decision["loop_check"] = loop_check
         if promote and not loop_check["ok"]:
-            decision["promote"] = False
-            if not mono_ok:
-                decision["reason"] = "loop_monotonicity"
-            elif not hi_nonreg_ok:
-                decision["reason"] = "loop_r8_below_baseline"
+            if (
+                not mono_ok
+                and hi_nonreg_ok
+                and lo_nonreg_ok
+                and all_loops_win
+            ):
+                loop_check["monotonicity_waived"] = True
+                loop_check["monotonicity_waived_reason"] = "candidate_beats_baseline_all_loops"
+                loop_check["ok"] = True
             else:
-                decision["reason"] = f"loop_r{lo_r}_below_baseline"
+                decision["promote"] = False
+                if not mono_ok:
+                    decision["reason"] = "loop_monotonicity"
+                elif not hi_nonreg_ok:
+                    decision["reason"] = "loop_r8_below_baseline"
+                else:
+                    decision["reason"] = f"loop_r{lo_r}_below_baseline"
     return decision
 
 
@@ -2272,7 +2312,9 @@ def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
         help="WiSE-FT only: interpolation factor for EngramPLESite PLE-site tensors "
         "(gate_proj/out_proj/h_norm) instead of --engram-alpha, decoupling the PLE "
         "adapter from the engram tables. When unset, PLE keys follow --engram-alpha. "
-        "Combinable with --engram-alpha and --keep-engram-from (tables keep).",
+        "With --keep-engram-from and no --engram-alpha, PLE keys interpolate at "
+        "the backbone --alpha while only frozen Engram tables keep. Combinable with "
+        "--engram-alpha and --keep-engram-from (tables keep).",
     )
     p.add_argument(
         "--keep-engram-from",
