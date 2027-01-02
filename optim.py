@@ -262,6 +262,8 @@ def hybrid_polar_gradm_step_param(
     tau_row: float = 1e-3,
     found_inf: Optional[torch.Tensor] = None,
     clip_coef: Optional[torch.Tensor] = None,
+    splits: Optional[tuple[int, ...]] = None,
+    split_dim: int = 0,
 ) -> None:
     """HybridPolarGradM (arXiv:2605.18106, row->polar, alpha=1, centered Pi_v^perp).
 
@@ -286,7 +288,7 @@ def hybrid_polar_gradm_step_param(
     m = state["momentum_buffer"]
     skip = None
     if found_inf is not None:
-        skip = found_inf.reshape(()).to(dtype=torch.bool)
+        skip = found_inf.reshape(()).to(device=p.device, dtype=torch.bool)
 
     # Momentum update, gated by the device-side skip flag.
     m_new = m.mul(momentum).add_(g.float(), alpha=1.0 - momentum)
@@ -295,36 +297,54 @@ def hybrid_polar_gradm_step_param(
     else:
         m.copy_(m_new)
 
-    M = m
-    if center:
-        # Horizontal centering projector Pi_v^perp = I_V - (1/V) 1 1^T (eliminates logit drift).
-        M = M - M.mean(dim=0, keepdim=True)
-
-    # Smoothed row normalization with tau_row floor preventing 10^6x rare-token blowup.
-    row_norms = M.norm(dim=-1, keepdim=True).clamp(min=max(eps, tau_row))
-    M_row = M / row_norms
-
-    # 64x64 feature-space whitening via Polar Express on tall V x d matrix (V >> d).
-    # Tall matrices use the Gram-polynomial shortcut (one Gram GEMM + one final apply
-    # instead of 6 full iteration GEMMs; max_diff < 1e-5 vs the direct iteration).
-    U_pol = zeropower_via_polar_express6_gram(M_row)
-
-    # Re-scale to match RMS magnitude of row-normalized update.
-    scale = math.sqrt(float(M_row.shape[0]) / max(1.0, float(M_row.shape[1])))
-    update = (U_pol * scale).to(dtype=p.dtype)
-
-    if skip is not None:
-        # Gate weight decay and the param update with torch.where so a skipped
-        # step leaves p bit-exact (and NaN in update cannot leak via NaN*0=NaN).
-        if weight_decay != 0.0:
-            p_new = p.mul(1.0 - lr * weight_decay) - lr * update.float()
+    if splits is not None:
+        if split_dim in (0, 1) and p.ndim == 2 and sum(splits) == p.shape[split_dim]:
+            work_pairs = list(
+                zip(p.split(splits, dim=split_dim), m.split(splits, dim=split_dim))
+            )
         else:
-            p_new = p - lr * update.float()
-        p.copy_(torch.where(skip, p, p_new.to(dtype=p.dtype)))
+            warnings.warn(
+                f"HybridPolarGradM param_splits {splits} (dim={split_dim}) sums to {sum(splits)} "
+                f"!= {p.shape[split_dim] if split_dim < p.ndim else None}; "
+                "orthogonalizing full matrix without slicing.",
+                RuntimeWarning,
+                stacklevel=2,
+            )
+            work_pairs = [(p, m)]
     else:
-        if weight_decay != 0.0:
-            p.mul_(1.0 - lr * weight_decay)
-        p.add_(update, alpha=-lr)
+        work_pairs = [(p, m)]
+
+    for p_s, m_s in work_pairs:
+        M = m_s
+        if center:
+            # Horizontal centering projector Pi_v^perp = I_V - (1/V) 1 1^T (eliminates logit drift).
+            M = M - M.mean(dim=0, keepdim=True)
+
+        # Smoothed row normalization with tau_row floor preventing 10^6x rare-token blowup.
+        row_norms = M.norm(dim=-1, keepdim=True).clamp(min=max(eps, tau_row))
+        M_row = M / row_norms
+
+        # 64x64 feature-space whitening via Polar Express on tall V x d matrix (V >> d).
+        # Tall matrices use the Gram-polynomial shortcut (one Gram GEMM + one final apply
+        # instead of 6 full iteration GEMMs; max_diff < 1e-5 vs the direct iteration).
+        U_pol = zeropower_via_polar_express6_gram(M_row)
+
+        # Re-scale to match RMS magnitude of row-normalized update.
+        scale = math.sqrt(float(M_row.shape[0]) / max(1.0, float(M_row.shape[1])))
+        update = (U_pol * scale).to(dtype=p_s.dtype)
+
+        if skip is not None:
+            # Gate weight decay and the param update with torch.where so a skipped
+            # step leaves p_s bit-exact (and NaN in update cannot leak via NaN*0=NaN).
+            if weight_decay != 0.0:
+                p_new = p_s.mul(1.0 - lr * weight_decay) - lr * update.float()
+            else:
+                p_new = p_s - lr * update.float()
+            p_s.copy_(torch.where(skip, p_s, p_new.to(dtype=p_s.dtype)))
+        else:
+            if weight_decay != 0.0:
+                p_s.mul_(1.0 - lr * weight_decay)
+            p_s.add_(update, alpha=-lr)
 
 
 @torch.no_grad()
@@ -519,9 +539,25 @@ class MuonAdamW(torch.optim.Optimizer):
             if use_hybrid_polar:
                 mom = float(group.get("momentum", 0.95))
                 eps_hp = float(group.get("eps", 1e-8))
-                for p in group["params"]:
+                param_splits = (
+                    group.get("param_splits", {})
+                    if self.slice_fused_projections
+                    else {}
+                )
+                param_split_dims = (
+                    group.get("param_split_dims", {})
+                    if self.slice_fused_projections
+                    else {}
+                )
+                for p_idx, p in enumerate(group["params"]):
                     if p.grad is None:
                         continue
+                    splits = param_splits.get(p_idx)
+                    if splits is None:
+                        splits = param_splits.get(str(p_idx))
+                    split_dim = int(
+                        param_split_dims.get(p_idx, param_split_dims.get(str(p_idx), 0))
+                    )
                     hybrid_polar_gradm_step_param(
                         p,
                         self.state[p],
@@ -532,6 +568,8 @@ class MuonAdamW(torch.optim.Optimizer):
                         eps=eps_hp,
                         found_inf=found_inf,
                         clip_coef=clip_coef,
+                        splits=splits,
+                        split_dim=split_dim,
                     )
                 continue
 
@@ -1214,7 +1252,14 @@ def _is_no_decay_gate_or_cond(name: str) -> bool:
 # get the damped LR but inherit the backbone weight decay when weight_decay > 0
 # (they are full-rank matrices, not tables). RMSNorm weights, biases and
 # `step_cond.*` are deliberately NOT matched: they stay in backbone_no_decay.
-_EMBED_NO_DECAY_PARAM_NAMES = frozenset({"tok_emb.weight", "vocab_bias"})
+_EMBED_NO_DECAY_PARAM_NAMES = frozenset(
+    {
+        "tok_emb.weight",
+        "vocab_bias",
+        "spelling_bee_emb.weight",
+        "head_shortlist.weight",
+    }
+)
 _EMBED_PROJ_PARAM_NAMES = frozenset(
     {"emb_proj_in.weight", "emb_proj_out.weight", "emb_proj_out_quad.weight"}
 )
@@ -1250,10 +1295,10 @@ def _is_loop_ctrl_param(name: str) -> bool:
     """True for loop-control parameters damped by `loop_ctrl_lr_mult`.
 
     Matches `step_cond.*` (ConformalG2 / FourierFiLM loop conditioners) and the
-    per-block DeltaLoop controls (`*delta_gate_*`, `*delta_erasure_logit`,
-    `*delta_loop_scale`), plus the v4 loop conditioning parameters
-    (`v_res_lambdas`, `loop_step_emb`, `loop_attn_scales`,
-    `loop_ffn_scales`, `loop_gate_bias`, `loop_gate_temp`).
+    per-block DeltaLoop / v5 loop controls (`*delta_gate_*`, `*delta_erasure_logit`,
+    `*delta_loop_scale`, `*x0r_beta`, `*da_bias`, `*moa_router.*`), plus the v4
+    loop conditioning parameters (`v_res_lambdas`, `loop_step_emb`,
+    `loop_attn_scales`, `loop_ffn_scales`, `loop_gate_bias`, `loop_gate_temp`).
     """
     n = _strip_orig_mod(name)
     return (
@@ -1264,6 +1309,12 @@ def _is_loop_ctrl_param(name: str) -> bool:
         or ".delta_erasure_logit" in n
         or n.startswith("delta_loop_scale")
         or ".delta_loop_scale" in n
+        or n.startswith("x0r_beta")
+        or ".x0r_beta" in n
+        or n.startswith("da_bias")
+        or ".da_bias" in n
+        or n.startswith("moa_router.")
+        or ".moa_router." in n
         or "v_res_lambdas" in n
         or n.startswith("loop_step_emb.")
         or n.startswith("loop_attn_scales")
@@ -1300,6 +1351,7 @@ _ENGRAM_PLE_FALLBACK_SUFFIXES = (
     "gate_proj.weight",
     "gate_proj.bias",
     "out_proj.weight",
+    "out_norm.weight",
 )
 
 
@@ -1770,9 +1822,18 @@ def _partition_saved_param_names(
     use_loop_ctrl_group: bool = False,
     ple_param_names: Optional[set[str]] = None,
     exclude_names: Optional[set[str]] = None,
+    split_engram_uni: bool = False,
 ) -> dict[str, list[tuple[str, torch.Tensor]]]:
     """Reconstruct build_optimizer param-group membership for a saved state_dict."""
-    _buffer_suffixes = ("canon_table", "inv_freq", "cos_cached", "sin_cached")
+    _buffer_suffixes = (
+        "canon_table",
+        "inv_freq",
+        "cos_cached",
+        "sin_cached",
+        "ema_mean_uni",
+        "ema_mean_hash",
+        "ema_steps",
+    )
     buckets: dict[str, list[tuple[str, torch.Tensor]]] = {}
     non_muon_fn = (
         _is_legacy_embedding_or_non_muon_2d if legacy_gate_cond else _is_embedding_or_non_muon_2d
@@ -1800,7 +1861,10 @@ def _partition_saved_param_names(
             or (legacy_emb_proj_no_decay and _is_legacy_emb_proj_no_decay(name))
         )
         if name.startswith("engram_table."):
-            gname = "engram_tables"
+            if split_engram_uni and name == "engram_table.engram_uni.weight":
+                gname = "adamw_decay" if is_muon else "backbone_decay"
+            else:
+                gname = "engram_tables"
         elif use_ple_group and (
             name in ple_names
             or "engram_ple" in name
@@ -2170,43 +2234,47 @@ def load_optimizer_state_compat(
             [frozen_names, None] if frozen_names else [None]
         )
         for exc_names in exclude_candidates:
-            for legacy_gate_cond in (False, True):
-                for legacy_emb_decay in (False, True):
-                    for legacy_emb_proj_nd in (False, True):
-                        saved_buckets = _partition_saved_param_names(
-                            saved_model_sd,
-                            is_muon=is_saved_muon,
-                            legacy_emb_decay=legacy_emb_decay,
-                            legacy_gate_cond=legacy_gate_cond,
-                            legacy_emb_proj_no_decay=legacy_emb_proj_nd,
-                            use_embed_group=saved_has_embed,
-                            use_embed_decay_group=saved_has_embed_decay,
-                            use_ple_group=saved_has_ple,
-                            use_loop_ctrl_group=saved_has_loop_ctrl,
-                            ple_param_names=ple_names,
-                            exclude_names=exc_names,
-                        )
-                        cand_map: dict[str, dict[str, Any]] = {}
-                        ok = True
-                        for sg in saved_groups:
-                            gname = sg.get("name", "")
-                            cand = saved_buckets.get(gname, [])
-                            sg_pids = sg.get("params", [])
-                            if len(cand) != len(sg_pids):
-                                ok = False
+            for split_engram_uni in (False, True):
+                for legacy_gate_cond in (False, True):
+                    for legacy_emb_decay in (False, True):
+                        for legacy_emb_proj_nd in (False, True):
+                            saved_buckets = _partition_saved_param_names(
+                                saved_model_sd,
+                                is_muon=is_saved_muon,
+                                legacy_emb_decay=legacy_emb_decay,
+                                legacy_gate_cond=legacy_gate_cond,
+                                legacy_emb_proj_no_decay=legacy_emb_proj_nd,
+                                use_embed_group=saved_has_embed,
+                                use_embed_decay_group=saved_has_embed_decay,
+                                use_ple_group=saved_has_ple,
+                                use_loop_ctrl_group=saved_has_loop_ctrl,
+                                ple_param_names=ple_names,
+                                exclude_names=exc_names,
+                                split_engram_uni=split_engram_uni,
+                            )
+                            cand_map: dict[str, dict[str, Any]] = {}
+                            ok = True
+                            for sg in saved_groups:
+                                gname = sg.get("name", "")
+                                cand = saved_buckets.get(gname, [])
+                                sg_pids = sg.get("params", [])
+                                if len(cand) != len(sg_pids):
+                                    ok = False
+                                    break
+                                for pid, (pname, ptensor) in zip(sg_pids, cand):
+                                    st = saved_state.get(pid)
+                                    if st:
+                                        if not _state_matches_shape(st, ptensor.shape):
+                                            ok = False
+                                            break
+                                        cand_map[pname] = st
+                                if not ok:
+                                    break
+                            if ok:
+                                old_name_to_state = cand_map
+                                align_ok = True
                                 break
-                            for pid, (pname, ptensor) in zip(sg_pids, cand):
-                                st = saved_state.get(pid)
-                                if st:
-                                    if not _state_matches_shape(st, ptensor.shape):
-                                        ok = False
-                                        break
-                                    cand_map[pname] = st
-                            if not ok:
-                                break
-                        if ok:
-                            old_name_to_state = cand_map
-                            align_ok = True
+                        if align_ok:
                             break
                     if align_ok:
                         break

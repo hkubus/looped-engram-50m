@@ -27,8 +27,8 @@ V5_ENGRAM_210M_248K_2GRAM_PRIMES = (1_403_159, 1_403_167, 1_403_189)
 V5_ENGRAM_210M_248K_3GRAM_PRIMES = (2_806_333, 2_806_351, 2_806_361)
 V5_ENGRAM_150M_32K_2GRAM_PRIMES = (1_034_387, 1_034_419, 1_034_443)
 V5_ENGRAM_150M_32K_3GRAM_PRIMES = (2_068_769, 2_068_811, 2_068_813)
-V5_ENGRAM_150M_49K_2GRAM_PRIMES = (1_030_781, 1_030_787, 1_030_801)
-V5_ENGRAM_150M_49K_3GRAM_PRIMES = (2_061_547, 2_061_557, 2_061_563)
+V5_ENGRAM_150M_49K_2GRAM_PRIMES = (1_030_787, 1_030_793, 1_030_801)
+V5_ENGRAM_150M_49K_3GRAM_PRIMES = (2_061_551, 2_061_583, 2_061_589)
 V5_ENGRAM_420M_248K_2GRAM_PRIMES = (2_861_497, 2_861_531, 2_861_539)
 V5_ENGRAM_420M_248K_3GRAM_PRIMES = (5_722_979, 5_722_991, 5_723_017)
 
@@ -176,6 +176,8 @@ class ModelConfig:
             "engram_version",
             "engram_freq_mask_tau",
             "r_min_sup",
+            "engram_d_uni",
+            "tiered_quad_k",
         ):
             setattr(self, fname, int(getattr(self, fname)))
         for fname in (
@@ -185,6 +187,9 @@ class ModelConfig:
             "engram_loop_depth_decay",
             "conformal_decay_floor",
             "z_loss_weight",
+            "prope_fraction",
+            "dispersion_loss_weight",
+            "loop_mtp_weight",
             "init_std",
         ):
             setattr(self, fname, float(getattr(self, fname)))
@@ -298,16 +303,21 @@ class ModelConfig:
             raise ValueError(
                 f"conformal_decay_floor must be finite and in [0, 1], got {self.conformal_decay_floor}"
             )
-        if not (0.0 < float(self.prope_fraction) <= 1.0):
-            raise ValueError(f"prope_fraction must be in (0, 1], got {self.prope_fraction}")
+        if not math.isfinite(self.prope_fraction) or not (0.0 < self.prope_fraction <= 1.0):
+            raise ValueError(f"prope_fraction must be finite and in (0, 1], got {self.prope_fraction}")
         if self.engram_d_uni < 0:
             raise ValueError(f"engram_d_uni must be non-negative, got {self.engram_d_uni}")
         if self.dispersion_loss_weight < 0.0 or not math.isfinite(self.dispersion_loss_weight):
             raise ValueError(f"dispersion_loss_weight must be finite and >= 0, got {self.dispersion_loss_weight}")
         if self.loop_mtp_weight < 0.0 or not math.isfinite(self.loop_mtp_weight):
             raise ValueError(f"loop_mtp_weight must be finite and >= 0, got {self.loop_mtp_weight}")
-        if self.use_tiered_quad_head and (self.tiered_quad_k <= 0 or self.tiered_quad_k >= self.vocab_size):
-            raise ValueError(f"tiered_quad_k ({self.tiered_quad_k}) must be in (0, vocab_size)")
+        if self.use_tiered_quad_head:
+            if self.tiered_quad_k <= 0 or self.tiered_quad_k >= self.vocab_size:
+                raise ValueError(f"tiered_quad_k ({self.tiered_quad_k}) must be in (0, vocab_size)")
+            if self.vocab_size > 256 and self.tiered_quad_k % 256 != 0:
+                raise ValueError(
+                    f"tiered_quad_k ({self.tiered_quad_k}) must be divisible by 256 when vocab_size > 256"
+                )
 
     @property
     def head_dim(self) -> int:
@@ -780,6 +790,8 @@ def _v5_arch_defaults() -> dict[str, Any]:
     d = _v4_arch_defaults()
     d.update(
         dict(
+            exit_weights=(0.05, 0.15, 0.30, 0.50),  # Nonzero r=0 weight so R=1/var-R deep supervision trains exit 0
+            r_min_sup=0,  # Override v4 r_min_sup=1 so r=0 is supervised under var-R & full supervision
             rope_theta=100_000.0,
             prope_fraction=0.5,
             z_loss_weight=0.0,  # Replaced by exact Output Embedding Centering (OEC, arXiv:2601.02031)
@@ -796,7 +808,7 @@ def _v5_arch_defaults() -> dict[str, Any]:
             use_hadasmooth=True,  # Fixed block-Hadamard pre-LM-head rotation (arXiv:2612.31016)
             use_oec=True,  # Global W_tail Output Embedding Centering (arXiv:2601.02031)
             dispersion_loss_weight=2e-3,  # Stage-1 sampled RBF dispersion loss (arXiv:2602.00217)
-            use_spelling_bee=True,  # Tied 256xdim byte-RoPE Spelling Bee embeddings (arXiv:2601.18030)
+            use_spelling_bee=False,  # Opt-in via --spelling-bee once a real tokenizer UTF-8 byte table is wired
             engram_d_uni=32,  # engram_dim = 32 + 6*16 = 128 (100% 32/128-aligned)
             engram_pre_proj_ple=True,  # B5: pre-projection RMSNorm(W_o(GELU(W_g h) * e))
             engram_pre_coda_site=False,  # 2-site default (prevents Hy4-Flash suffix override, arXiv:2612.42002)
