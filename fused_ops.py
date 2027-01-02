@@ -103,15 +103,6 @@ if HAS_TRITON:
         cs_stride = D_HALF if N_ROT < 0 else stride_cs_pos
 
         if h < H_Q + H_KV:
-            if HAS_SSMAX and h < H_Q:
-                s_raw_h = tl.load(SSMAX_S_ptr + h_i64).to(tl.float32)
-                s_soft_h = tl.where(s_raw_h > 20.0, s_raw_h, tl.log(1.0 + tl.exp(s_raw_h)))
-                log_pos = n_offs if LOGN_BATCHED else (n_offs % T)
-                log_n = tl.load(
-                    SSMAX_LOGN_ptr + log_pos.to(tl.int64), mask=n_mask, other=0.0
-                ).to(tl.float32)
-                gamma = s_soft_h * log_n
-
             if EFF_N_ROT == D_HALF // 2 and D >= 4:
                 d_lo = tl.arange(0, D_HALF)
                 d_hi = D_HALF + d_lo
@@ -142,11 +133,12 @@ if HAS_TRITON:
                 u_lo = x_lo * rstd[:, None] * w_lo[None, :]
                 u_hi = x_hi * rstd[:, None] * w_hi[None, :]
 
-                if RETURN_PRE_ROPE_K and h >= H_Q:
-                    hk_i64_da = (h - H_Q).to(tl.int64)
-                    da_base = DA_K_OUT_ptr + n_offs[:, None].to(tl.int64) * (H_KV * D) + hk_i64_da * D
-                    tl.store(da_base + d_lo[None, :], u_lo.to(DA_K_OUT_ptr.dtype.element_ty), mask=n_mask[:, None])
-                    tl.store(da_base + d_hi[None, :], u_hi.to(DA_K_OUT_ptr.dtype.element_ty), mask=n_mask[:, None])
+                if RETURN_PRE_ROPE_K:
+                    if h >= H_Q:
+                        hk_i64_da = (h - H_Q).to(tl.int64)
+                        da_base = DA_K_OUT_ptr + n_offs[:, None].to(tl.int64) * (H_KV * D) + hk_i64_da * D
+                        tl.store(da_base + d_lo[None, :], u_lo.to(DA_K_OUT_ptr.dtype.element_ty), mask=n_mask[:, None])
+                        tl.store(da_base + d_hi[None, :], u_hi.to(DA_K_OUT_ptr.dtype.element_ty), mask=n_mask[:, None])
 
                 rot_offs = tl.arange(0, EFF_N_ROT)
                 pos = n_offs if ROPE_BATCHED else (n_offs % T)
@@ -160,11 +152,17 @@ if HAS_TRITON:
                 y_lo = tl.reshape(tl.join(y_lo_e, y_lo_o), [BLOCK_N, D_HALF])
                 y_hi = u_hi
 
-                if HAS_SSMAX and h < H_Q:
-                    y_lo = y_lo * gamma[:, None]
-                    y_hi = y_hi * gamma[:, None]
-
                 if h < H_Q:
+                    if HAS_SSMAX:
+                        s_raw_h = tl.load(SSMAX_S_ptr + h_i64).to(tl.float32)
+                        s_soft_h = tl.where(s_raw_h > 20.0, s_raw_h, tl.log(1.0 + tl.exp(s_raw_h)))
+                        log_pos = n_offs if LOGN_BATCHED else (n_offs % T)
+                        log_n = tl.load(
+                            SSMAX_LOGN_ptr + log_pos.to(tl.int64), mask=n_mask, other=0.0
+                        ).to(tl.float32)
+                        gamma = s_soft_h * log_n
+                        y_lo = y_lo * gamma[:, None]
+                        y_hi = y_hi * gamma[:, None]
                     out_base = Q_OUT_ptr + n_offs[:, None].to(tl.int64) * (H_Q * D) + h_i64 * D
                     tl.store(out_base + d_lo[None, :], y_lo.to(Q_OUT_ptr.dtype.element_ty), mask=n_mask[:, None])
                     tl.store(out_base + d_hi[None, :], y_hi.to(Q_OUT_ptr.dtype.element_ty), mask=n_mask[:, None])
@@ -212,17 +210,17 @@ if HAS_TRITON:
                     sum_sq = tl.sum(x_f * x_f, axis=1)
                     rstd = tl.rsqrt(sum_sq * (1.0 / D) + eps)
                     u_f = x_f * rstd[:, None] * w[None, :]
-                    if RETURN_PRE_ROPE_K and h >= H_Q:
-                        hk_i64_da = (h - H_Q).to(tl.int64)
-                        da_ptrs = (
-                            DA_K_OUT_ptr
-                            + n_offs[:, None].to(tl.int64) * (H_KV * D)
-                            + hk_i64_da * D
-                            + d_offs[None, :]
-                        )
-                        tl.store(da_ptrs, u_f.to(DA_K_OUT_ptr.dtype.element_ty), mask=n_mask[:, None])
-                    y_f = u_f * gamma[:, None] if (HAS_SSMAX and h < H_Q) else u_f
-                    y = y_f.to(QKV_ptr.dtype.element_ty)
+                    if RETURN_PRE_ROPE_K:
+                        if h >= H_Q:
+                            hk_i64_da = (h - H_Q).to(tl.int64)
+                            da_ptrs = (
+                                DA_K_OUT_ptr
+                                + n_offs[:, None].to(tl.int64) * (H_KV * D)
+                                + hk_i64_da * D
+                                + d_offs[None, :]
+                            )
+                            tl.store(da_ptrs, u_f.to(DA_K_OUT_ptr.dtype.element_ty), mask=n_mask[:, None])
+                    y_f = u_f
                 else:
                     x_even, x_odd = tl.split(tl.reshape(x_f, [BLOCK_N, D_HALF, 2]))
                     sum_sq = tl.sum(x_even * x_even + x_odd * x_odd, axis=1)
@@ -231,18 +229,19 @@ if HAS_TRITON:
 
                     u_even = x_even * rstd[:, None] * w_even[None, :]
                     u_odd = x_odd * rstd[:, None] * w_odd[None, :]
-                    if RETURN_PRE_ROPE_K and h >= H_Q:
-                        hk_i64_da = (h - H_Q).to(tl.int64)
-                        u_full = tl.reshape(tl.join(u_even, u_odd), [BLOCK_N, D]).to(
-                            DA_K_OUT_ptr.dtype.element_ty
-                        )
-                        da_ptrs = (
-                            DA_K_OUT_ptr
-                            + n_offs[:, None].to(tl.int64) * (H_KV * D)
-                            + hk_i64_da * D
-                            + d_offs[None, :]
-                        )
-                        tl.store(da_ptrs, u_full, mask=n_mask[:, None])
+                    if RETURN_PRE_ROPE_K:
+                        if h >= H_Q:
+                            hk_i64_da = (h - H_Q).to(tl.int64)
+                            u_full = tl.reshape(tl.join(u_even, u_odd), [BLOCK_N, D]).to(
+                                DA_K_OUT_ptr.dtype.element_ty
+                            )
+                            da_ptrs = (
+                                DA_K_OUT_ptr
+                                + n_offs[:, None].to(tl.int64) * (H_KV * D)
+                                + hk_i64_da * D
+                                + d_offs[None, :]
+                            )
+                            tl.store(da_ptrs, u_full, mask=n_mask[:, None])
 
                     half_offs = tl.arange(0, D_HALF)
                     if ROPE_BATCHED:
@@ -255,21 +254,29 @@ if HAS_TRITON:
 
                     y_even = u_even * cos - u_odd * sin
                     y_odd = u_even * sin + u_odd * cos
-                    if HAS_SSMAX and h < H_Q:
-                        y_even = y_even * gamma[:, None]
-                        y_odd = y_odd * gamma[:, None]
-                    y = tl.reshape(tl.join(y_even, y_odd), [BLOCK_N, D]).to(QKV_ptr.dtype.element_ty)
+                    y_f = tl.reshape(tl.join(y_even, y_odd), [BLOCK_N, D])
 
                 if h < H_Q:
+                    if HAS_SSMAX:
+                        s_raw_h = tl.load(SSMAX_S_ptr + h_i64).to(tl.float32)
+                        s_soft_h = tl.where(s_raw_h > 20.0, s_raw_h, tl.log(1.0 + tl.exp(s_raw_h)))
+                        log_pos = n_offs if LOGN_BATCHED else (n_offs % T)
+                        log_n = tl.load(
+                            SSMAX_LOGN_ptr + log_pos.to(tl.int64), mask=n_mask, other=0.0
+                        ).to(tl.float32)
+                        gamma = s_soft_h * log_n
+                        y_f = y_f * gamma[:, None]
+                    y_q = y_f.to(Q_OUT_ptr.dtype.element_ty)
                     q_ptrs = (
                         Q_OUT_ptr
                         + n_offs[:, None].to(tl.int64) * (H_Q * D)
                         + h_i64 * D
                         + d_offs[None, :]
                     )
-                    tl.store(q_ptrs, y, mask=n_mask[:, None])
+                    tl.store(q_ptrs, y_q, mask=n_mask[:, None])
                     tl.store(Q_RSTD_ptr + n_offs.to(tl.int64) * H_Q + h_i64, rstd, mask=n_mask)
                 else:
+                    y_k = y_f.to(K_OUT_ptr.dtype.element_ty)
                     hk_i64 = (h - H_Q).to(tl.int64)
                     k_ptrs = (
                         K_OUT_ptr
@@ -277,7 +284,7 @@ if HAS_TRITON:
                         + hk_i64 * D
                         + d_offs[None, :]
                     )
-                    tl.store(k_ptrs, y, mask=n_mask[:, None])
+                    tl.store(k_ptrs, y_k, mask=n_mask[:, None])
                     tl.store(K_RSTD_ptr + n_offs.to(tl.int64) * H_KV + hk_i64, rstd, mask=n_mask)
         else:
             if QKV_CONTIGUOUS:
@@ -2740,7 +2747,7 @@ def _qkv_qk_norm_rope_v5_bwd_ref(
             d_ssmax = torch.empty((0,), dtype=ssmax_s.dtype, device=ssmax_s.device)
         du_q = dq_unrot * gamma
     else:
-        d_ssmax = torch.empty((0,), dtype=qkv.dtype, device=qkv.device)
+        d_ssmax = torch.empty((0,), dtype=ssmax_s.dtype, device=ssmax_s.device)
         du_q = dq_unrot
 
     if needs_dqw:
@@ -2805,7 +2812,7 @@ def _qkv_qk_norm_rope_v5_fwd_op(
     per_head = q_weight.ndim == 2 and k_weight.ndim == 2
     device = qkv.device
     d_half = head_dim // 2
-    eff_n_rot = n_rot if n_rot in (0, d_half // 2, d_half) else d_half
+    triton_n_rot_ok = n_rot in (0, d_half // 2, d_half)
     same_cuda = (
         qkv.is_cuda
         and q_weight.device == device
@@ -2829,6 +2836,7 @@ def _qkv_qk_norm_rope_v5_fwd_op(
         (not HAS_TRITON)
         or (not same_cuda)
         or is_fp64
+        or (not triton_n_rot_ok)
         or (rope_mode is None)
         or (has_ssmax and logn_mode is None)
         or (not _is_pow2(head_dim))
@@ -2837,9 +2845,10 @@ def _qkv_qk_norm_rope_v5_fwd_op(
     ):
         return _qkv_qk_norm_rope_v5_fwd_ref(
             qkv, q_weight, k_weight, cos, sin, ssmax_s, ssmax_log_n,
-            n_heads, n_kv_heads, head_dim, eps, eff_n_rot,
+            n_heads, n_kv_heads, head_dim, eps, int(n_rot),
             bool(has_ssmax), bool(return_pre_rope_k),
         )
+    eff_n_rot = int(n_rot)
 
     N = B * T
     qkv_in = qkv if qkv.stride(-1) == 1 else qkv.contiguous()
@@ -2986,7 +2995,7 @@ def _qkv_qk_norm_rope_v5_bwd_op(
     B, T, _ = qkv.shape
     device = qkv.device
     d_half = head_dim // 2
-    eff_n_rot = n_rot if n_rot in (0, d_half // 2, d_half) else d_half
+    triton_n_rot_ok = n_rot in (0, d_half // 2, d_half)
     same_cuda = (
         qkv.is_cuda
         and dq.device == device
@@ -3016,6 +3025,7 @@ def _qkv_qk_norm_rope_v5_bwd_op(
         (not HAS_TRITON)
         or (not same_cuda)
         or is_fp64
+        or (not triton_n_rot_ok)
         or (rope_mode is None)
         or (has_ssmax and logn_mode is None)
         or (not _is_pow2(head_dim))
@@ -3024,10 +3034,11 @@ def _qkv_qk_norm_rope_v5_bwd_op(
     ):
         return _qkv_qk_norm_rope_v5_bwd_ref(
             dq, dk, dv, d_da_k, qkv, q_weight, k_weight, cos, sin, ssmax_s, ssmax_log_n,
-            q_rstd, k_rstd, n_heads, n_kv_heads, head_dim, eff_n_rot,
+            q_rstd, k_rstd, n_heads, n_kv_heads, head_dim, int(n_rot),
             bool(has_ssmax), bool(has_dda_k),
             bool(needs_dqkv), bool(needs_dqw), bool(needs_dkw), bool(needs_dssmax),
         )
+    eff_n_rot = int(n_rot)
 
     N = B * T
     h_tot = n_heads + 2 * n_kv_heads
@@ -3307,9 +3318,7 @@ def fused_qkv_qk_norm_rope(
     use_v5 = (n_rot is not None) or has_ssmax or bool(return_pre_rope_k)
     if use_v5:
         d_half = int(head_dim) // 2
-        n_rot_val = d_half if n_rot is None else int(n_rot)
-        if n_rot_val not in (0, d_half // 2, d_half):
-            n_rot_val = d_half
+        n_rot_val = d_half if n_rot is None else max(0, min(d_half, int(n_rot)))
         ss_arg = ssmax_s if has_ssmax else torch.empty((0,), dtype=qkv.dtype, device=qkv.device)
         ln_arg = ssmax_log_n if has_ssmax else torch.empty((0,), dtype=torch.float32, device=qkv.device)
         q, k, v, da_k, _, _ = _qkv_qk_norm_rope_v5_fwd_op(
@@ -13317,7 +13326,7 @@ def _post_attn_sink_delta_gate_transpose_bwd_ref(
             d_o_sink_out = torch.empty_like(out_sink_layout_ref, dtype=act_dtype)
             d_o_sink_out.copy_(d_o_sink_f.to(dtype=act_dtype))
         else:
-            d_o_sink_out = d_o_sink_f.to(dtype=act_dtype).contiguous()
+            d_o_sink_out = d_o_sink_f.to(dtype=act_dtype).clone(memory_format=torch.contiguous_format)
     else:
         d_o_sink_out = torch.empty((0,), dtype=act_dtype, device=device)
 
@@ -13326,11 +13335,15 @@ def _post_attn_sink_delta_gate_transpose_bwd_ref(
         diff_s = s_h - lse_sink.to(c_dtype)
         sink_prob = torch.exp(diff_s)
         if needs_d_sink:
-            d_sink_out = -(sink_prob * delta_attn).sum(dim=(0, 2)).to(dtype=sink_logit.dtype).contiguous()
+            d_sink_out = -(sink_prob * delta_attn).sum(dim=(0, 2)).to(dtype=sink_logit.dtype).clone(
+                memory_format=torch.contiguous_format
+            )
         else:
             d_sink_out = torch.empty((0,), dtype=sink_logit.dtype, device=device)
         if needs_d_lse_raw:
-            d_lse_raw_out = (sink_prob * delta_attn).to(dtype=lse_dtype).contiguous()
+            d_lse_raw_out = (sink_prob * delta_attn).to(dtype=lse_dtype).clone(
+                memory_format=torch.contiguous_format
+            )
         else:
             d_lse_raw_out = torch.empty((0,), dtype=lse_dtype, device=device)
         if needs_d_out_raw:
@@ -13341,7 +13354,9 @@ def _post_attn_sink_delta_gate_transpose_bwd_ref(
                 d_out_raw_out = torch.empty_like(out_sink_layout_ref, dtype=act_dtype)
                 d_out_raw_out.copy_(d_out_raw_f.to(dtype=act_dtype))
             else:
-                d_out_raw_out = d_out_raw_f.to(dtype=act_dtype).contiguous()
+                d_out_raw_out = d_out_raw_f.to(dtype=act_dtype).clone(
+                    memory_format=torch.contiguous_format
+                )
         else:
             d_out_raw_out = torch.empty((0,), dtype=act_dtype, device=device)
     else:
@@ -13352,7 +13367,9 @@ def _post_attn_sink_delta_gate_transpose_bwd_ref(
                 d_out_raw_out = torch.empty_like(out_sink_layout_ref, dtype=act_dtype)
                 d_out_raw_out.copy_(d_o_sink_f.to(dtype=act_dtype))
             else:
-                d_out_raw_out = d_o_sink_f.to(dtype=act_dtype).contiguous()
+                d_out_raw_out = d_o_sink_f.to(dtype=act_dtype).clone(
+                    memory_format=torch.contiguous_format
+                )
         else:
             d_out_raw_out = torch.empty((0,), dtype=act_dtype, device=device)
 

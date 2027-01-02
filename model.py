@@ -2510,6 +2510,19 @@ def _gqa_lse_backend_fwd(
     return out_raw, lse_3d
 
 
+def _canonicalize_like(src: torch.Tensor, ref: torch.Tensor) -> torch.Tensor:
+    """Ensure `src` matches `torch.empty_like(ref)` strides/dtype (zero-copy when already matching)."""
+    if (
+        src.dtype == ref.dtype
+        and src.stride() == ref.stride()
+        and src.is_non_overlapping_and_dense()
+    ):
+        return src
+    out = torch.empty_like(ref)
+    out.copy_(src)
+    return out
+
+
 def _gqa_lse_backend_bwd(
     grad_out: torch.Tensor,
     q: torch.Tensor,
@@ -2556,9 +2569,9 @@ def _gqa_lse_backend_bwd(
             scale=float(sm_scale),
         )
         return (
-            dq if needs_dq else torch.empty((0,), dtype=q.dtype, device=q.device),
-            dk if needs_dk else torch.empty((0,), dtype=k.dtype, device=k.device),
-            dv if needs_dv else torch.empty((0,), dtype=v.dtype, device=v.device),
+            _canonicalize_like(dq, q) if needs_dq else torch.empty((0,), dtype=q.dtype, device=q.device),
+            _canonicalize_like(dk, k) if needs_dk else torch.empty((0,), dtype=k.dtype, device=k.device),
+            _canonicalize_like(dv, v) if needs_dv else torch.empty((0,), dtype=v.dtype, device=v.device),
         )
     if backend == _GQA_LSE_BACKEND_FLASH:
         q_c = q if q.stride(-1) == 1 else q.contiguous()
@@ -2590,9 +2603,9 @@ def _gqa_lse_backend_bwd(
             scale=float(sm_scale),
         )
         return (
-            dq if needs_dq else torch.empty((0,), dtype=q.dtype, device=q.device),
-            dk if needs_dk else torch.empty((0,), dtype=k.dtype, device=k.device),
-            dv if needs_dv else torch.empty((0,), dtype=v.dtype, device=v.device),
+            _canonicalize_like(dq, q) if needs_dq else torch.empty((0,), dtype=q.dtype, device=q.device),
+            _canonicalize_like(dk, k) if needs_dk else torch.empty((0,), dtype=k.dtype, device=k.device),
+            _canonicalize_like(dv, v) if needs_dv else torch.empty((0,), dtype=v.dtype, device=v.device),
         )
     dq_t, dk_t, dv_t, _, _ = _triton_gqa_gated_attn_bwd_op(
         grad_out,
@@ -2613,31 +2626,29 @@ def _gqa_lse_backend_bwd(
         False,
     )
     return (
-        dq_t if needs_dq else torch.empty((0,), dtype=q.dtype, device=q.device),
-        dk_t if needs_dk else torch.empty((0,), dtype=k.dtype, device=k.device),
-        dv_t if needs_dv else torch.empty((0,), dtype=v.dtype, device=v.device),
+        _canonicalize_like(dq_t, q) if needs_dq else torch.empty((0,), dtype=q.dtype, device=q.device),
+        _canonicalize_like(dk_t, k) if needs_dk else torch.empty((0,), dtype=k.dtype, device=k.device),
+        _canonicalize_like(dv_t, v) if needs_dv else torch.empty((0,), dtype=v.dtype, device=v.device),
     )
 
 
-def _resolve_gqa_lse_backend(
-    q: torch.Tensor,
-    k: torch.Tensor,
-    v: torch.Tensor,
+@torch._dynamo.assume_constant_result
+def _probe_gqa_lse_backend_cached(
+    dev_idx: int,
+    dtype: torch.dtype,
+    H: int,
+    H_kv: int,
+    D: int,
     is_causal: bool,
     sm_scale: float,
-    sdpa_backend: str = "auto",
+    sdpa_backend: str,
 ) -> int:
-    """Cached 1-shot Python probe resolving cuDNN(2)/Flash(1)/Triton(0) BEFORE custom_op."""
-    if (not q.is_cuda) or sdpa_backend == "triton" or q.dtype not in (torch.bfloat16, torch.float16):
-        return _GQA_LSE_BACKEND_TRITON
-    dev_idx = q.device.index if q.device.index is not None else 0
-    _, H, _, D = q.shape
-    H_kv = k.shape[1]
-    key = (int(dev_idx), q.dtype, int(H), int(H_kv), int(D), bool(is_causal), str(sdpa_backend))
+    """Cached 1-shot CUDA probe evaluated once by Dynamo (`assume_constant_result`) or eager."""
+    key = (int(dev_idx), dtype, int(H), int(H_kv), int(D), bool(is_causal), str(sdpa_backend))
     cached = _GQA_LSE_BACKEND_CACHE.get(key)
     if cached is not None:
         return cached
-    if torch.compiler.is_compiling() or (
+    if (
         hasattr(torch.cuda, "is_current_stream_capturing")
         and torch.cuda.is_current_stream_capturing()
     ):
@@ -2650,24 +2661,37 @@ def _resolve_gqa_lse_backend(
     else:
         candidates = (_GQA_LSE_BACKEND_CUDNN, _GQA_LSE_BACKEND_FLASH, _GQA_LSE_BACKEND_TRITON)
 
+    dev = torch.device("cuda", int(dev_idx))
     chosen = _GQA_LSE_BACKEND_TRITON
     with torch.no_grad():
         t_probe = 16
         # Use BTHD-transposed layout matching live GQAAttention q/k/v strides.
-        qp = torch.randn((1, t_probe, H, D), device=q.device, dtype=q.dtype).transpose(1, 2) * 0.2
-        kp = torch.randn((1, t_probe, H_kv, D), device=q.device, dtype=q.dtype).transpose(1, 2) * 0.2
-        vp = torch.randn((1, t_probe, H_kv, D), device=q.device, dtype=q.dtype).transpose(1, 2) * 0.2
-        gop = torch.randn((1, t_probe, H, D), device=q.device, dtype=q.dtype).transpose(1, 2) * 0.2
-        # Tiny eager reference to reject any backend with broken GQA broadcast semantics.
+        qp = torch.randn((1, t_probe, H, D), device=dev, dtype=dtype).transpose(1, 2) * 0.2
+        kp = torch.randn((1, t_probe, H_kv, D), device=dev, dtype=dtype).transpose(1, 2) * 0.2
+        vp = torch.randn((1, t_probe, H_kv, D), device=dev, dtype=dtype).transpose(1, 2) * 0.2
+        gop = torch.randn((1, t_probe, H, D), device=dev, dtype=dtype).transpose(1, 2) * 0.2
+        # Tiny eager fwd+bwd reference to reject any backend with broken GQA broadcast semantics.
         n_rep = H // H_kv
         k_ref = kp.repeat_interleave(n_rep, dim=1).float() if n_rep > 1 else kp.float()
         v_ref = vp.repeat_interleave(n_rep, dim=1).float() if n_rep > 1 else vp.float()
         scores_ref = torch.matmul(qp.float(), k_ref.transpose(-2, -1)) * float(sm_scale)
         if is_causal:
-            idx = torch.arange(t_probe, device=q.device)
+            idx = torch.arange(t_probe, device=dev)
             scores_ref = scores_ref.masked_fill(idx[None, :] > idx[:, None], float("-inf"))
         lse_ref = torch.logsumexp(scores_ref, dim=-1)
-        out_ref = torch.matmul(torch.exp(scores_ref - lse_ref.unsqueeze(-1)), v_ref)
+        probs_ref = torch.exp(scores_ref - lse_ref.unsqueeze(-1))
+        out_ref = torch.matmul(probs_ref, v_ref)
+        gof = gop.float()
+        dv_exp = torch.matmul(probs_ref.transpose(-2, -1), gof)
+        d_dot = (gof * out_ref).sum(dim=-1, keepdim=True)
+        ds_ref = probs_ref * (torch.matmul(gof, v_ref.transpose(-2, -1)) - d_dot) * float(sm_scale)
+        dq_ref = torch.matmul(ds_ref, k_ref)
+        dk_exp = torch.matmul(ds_ref.transpose(-2, -1), qp.float())
+        if n_rep > 1:
+            dk_ref = dk_exp.view(1, H_kv, n_rep, t_probe, D).sum(dim=2)
+            dv_ref = dv_exp.view(1, H_kv, n_rep, t_probe, D).sum(dim=2)
+        else:
+            dk_ref, dv_ref = dk_exp, dv_exp
 
         for cand in candidates:
             if cand == _GQA_LSE_BACKEND_TRITON:
@@ -2705,9 +2729,18 @@ def _resolve_gqa_lse_backend(
                     dq_c.shape != qp.shape
                     or dk_c.shape != kp.shape
                     or dv_c.shape != vp.shape
+                    or dq_c.stride() != qp.stride()
+                    or dk_c.stride() != kp.stride()
+                    or dv_c.stride() != vp.stride()
                     or (not bool(torch.isfinite(dq_c).all()))
                     or (not bool(torch.isfinite(dk_c).all()))
                     or (not bool(torch.isfinite(dv_c).all()))
+                ):
+                    continue
+                if (
+                    float((dq_c.float() - dq_ref).abs().max().item()) > 1e-1
+                    or float((dk_c.float() - dk_ref).abs().max().item()) > 1e-1
+                    or float((dv_c.float() - dv_ref).abs().max().item()) > 1e-1
                 ):
                     continue
                 chosen = cand
@@ -2716,6 +2749,30 @@ def _resolve_gqa_lse_backend(
                 continue
     _GQA_LSE_BACKEND_CACHE[key] = chosen
     return chosen
+
+
+def _resolve_gqa_lse_backend(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    is_causal: bool,
+    sm_scale: float,
+    sdpa_backend: str = "auto",
+) -> int:
+    """Resolve cuDNN(2)/Flash(1)/Triton(0) via Dynamo-safe cached 1-shot probe BEFORE custom_op."""
+    if (not q.is_cuda) or sdpa_backend == "triton" or q.dtype not in (torch.bfloat16, torch.float16):
+        return _GQA_LSE_BACKEND_TRITON
+    dev_idx = q.device.index if q.device.index is not None else 0
+    return _probe_gqa_lse_backend_cached(
+        int(dev_idx),
+        q.dtype,
+        int(q.shape[1]),
+        int(k.shape[1]),
+        int(q.shape[3]),
+        bool(is_causal),
+        float(sm_scale),
+        str(sdpa_backend),
+    )
 
 
 @torch.library.custom_op("looped_engram::gqa_lse_sink_attn_fwd", mutates_args=())
@@ -2836,6 +2893,7 @@ def _gqa_lse_sink_attn_bwd_fake(
 def _gqa_lse_sink_attn_setup_context(ctx, inputs, output):
     q, k, v, sink_logit, is_causal, sm_scale, backend = inputs
     out_sink, lse_sink = output
+    ctx.set_materialize_grads(False)
     ctx.save_for_backward(q, k, v, out_sink, lse_sink, sink_logit)
     ctx.is_causal = bool(is_causal)
     ctx.sm_scale = float(sm_scale)
@@ -5749,8 +5807,6 @@ class BaseFactorizedLM(nn.Module):
             raise ValueError(f"trigger_r must be >= 1, got {trig}")
         if frm < 0:
             raise ValueError(f"from_loop must be >= 0, got {frm}")
-        self.grad_ckpt_trigger_r = trig
-        self.grad_ckpt_from_loop = frm
         if isinstance(enabled, str):
             mode = enabled.lower()
             if mode not in self.VALID_CKPT_MODES:
@@ -5762,6 +5818,8 @@ class BaseFactorizedLM(nn.Module):
         else:
             self.grad_checkpoint = bool(enabled)
             self.grad_checkpoint_mode = "full" if self.grad_checkpoint else "none"
+        self.grad_ckpt_trigger_r = trig
+        self.grad_ckpt_from_loop = frm
 
     def set_sdpa_backend(self, backend: str) -> None:
         self.cfg.sdpa_backend = backend
@@ -8275,8 +8333,9 @@ class LoopedTransformer(BaseFactorizedLM):
                 else:
                     sel = flat_h
                     sel_v = flat_valid
-                u = F.normalize(sel.float(), dim=-1)
-                d2 = (2.0 - 2.0 * torch.matmul(u, u.T)).clamp(min=0.0)
+                with torch.amp.autocast(device_type=flat_h.device.type, enabled=False):
+                    u = F.normalize(sel.float(), dim=-1)
+                    d2 = (2.0 - 2.0 * torch.matmul(u, u.T)).clamp(min=0.0)
                 v_f = sel_v.to(dtype=torch.float32)
                 eye = torch.eye(k_sub, dtype=torch.bool, device=u.device)
                 pair_mask = (v_f[:, None] * v_f[None, :]).masked_fill(eye, 0.0)
