@@ -841,7 +841,7 @@ def test_p2_44_warmup_actual_shapes_and_aux_exits_source() -> None:
     assert "w_bs = min(b_bs, 2)" not in src
     assert "x_w = torch.randint(0, cfg.vocab_size, (b_bs, b_seq), device=device)" in src
     assert "aux_exits_w = [-1]" in src
-    assert "aux_exits_w += [r_min_sup_w + j for j in range(max(0, n_aux_w))]" in src
+    assert "aux_exits_w.append(_aux_exit_tensors[r_min_sup_w])" in src
     assert "aux_exit=aux_w" in src
 
 
