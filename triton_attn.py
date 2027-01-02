@@ -362,7 +362,7 @@ if HAS_TRITON:
         USE_IEEE: tl.constexpr,
     ):
         """GQA-native FlashAttention-2 forward with fused output gate & layout transpose."""
-        pid_m = tl.program_id(0)
+        pid_m = (tl.num_programs(0) - 1) - tl.program_id(0) if IS_CAUSAL else tl.program_id(0)
         pid_bh = tl.program_id(1)
         b = (pid_bh // H_Q).to(tl.int64)
         h = (pid_bh % H_Q).to(tl.int64)
@@ -714,7 +714,7 @@ if HAS_TRITON:
         USE_IEEE: tl.constexpr,
     ):
         """Atomic-free split-dQ backward kernel: one CTA per (b, h, q_block)."""
-        pid_m = tl.program_id(0)
+        pid_m = (tl.num_programs(0) - 1) - tl.program_id(0) if IS_CAUSAL else tl.program_id(0)
         pid_bh = tl.program_id(1)
         b = (pid_bh // H_Q).to(tl.int64)
         h = (pid_bh % H_Q).to(tl.int64)
@@ -797,6 +797,20 @@ if HAS_TRITON:
 # ---------------------------------------------------------------------------
 
 
+def _select_triton_attn_tiles(
+    block_d: int, use_ieee: bool
+) -> Tuple[Tuple[int, int, int, int], int, Tuple[int, int, int, int], Tuple[int, int, int, int]]:
+    """Return SMEM-safe sm_120 `(fwd, bm_pre, dkdv, dq)` tile configs `(BM, BN, warps, stages)`."""
+    if use_ieee:
+        if block_d <= 64:
+            return (64, 64, 4, 2), 64, (64, 64, 4, 2), (64, 64, 4, 2)
+        return (32, 32, 4, 2), 32, (32, 32, 4, 2), (32, 32, 4, 2)
+    if block_d <= 64:
+        return (128, 64, 4, 3), 64, (64, 64, 4, 2), (128, 64, 4, 2)
+    # D=128: dkdv=(32,64 w4 s2) and dq=(64,32 w4 s2) stay <=64 KiB SMEM on sm_120.
+    return (64, 64, 4, 2), 32, (32, 64, 4, 2), (64, 32, 4, 2)
+
+
 def _triton_attn_eligible(
     q: torch.Tensor,
     k: torch.Tensor,
@@ -867,7 +881,8 @@ def _triton_gqa_gated_attn_fwd_op(
 
     if B > 0 and T > 0:
         block_d = triton.next_power_of_2(D)
-        block_m, block_n = (64, 64) if block_d <= 64 else (32, 32)
+        use_ieee = q.dtype == torch.float32
+        (block_m, block_n, nw_fwd, ns_fwd), _, _, _ = _select_triton_attn_tiles(block_d, use_ieee)
         grid = (triton.cdiv(T, block_m), B * H_q)
         _gqa_gated_attn_fwd_kernel[grid](
             q_c,
@@ -907,8 +922,9 @@ def _triton_gqa_gated_attn_fwd_op(
             IS_CAUSAL=bool(is_causal),
             HAS_GATE=bool(has_gate),
             HAS_BIAS=bool(has_bias),
-            USE_IEEE=(q.dtype == torch.float32),
-            num_warps=4,
+            USE_IEEE=use_ieee,
+            num_warps=nw_fwd,
+            num_stages=ns_fwd,
         )
     y_out = y.view(B, T, H_q * D) if return_bt_hd else y
     return y_out, lse
@@ -991,6 +1007,8 @@ def _triton_gqa_gated_attn_bwd_op(
         v = v.contiguous()
     if lse.stride(-1) != 1:
         lse = lse.contiguous()
+    if dy.dtype != q.dtype:
+        dy = dy.to(dtype=q.dtype)
     q_c = q
     k_c = k
     v_c = v
@@ -1028,10 +1046,13 @@ def _triton_gqa_gated_attn_bwd_op(
     )
 
     block_d = triton.next_power_of_2(D)
-    block_m, block_n = (64, 64) if block_d <= 64 else (32, 32)
+    use_ieee = q.dtype == torch.float32
+    _, bm_pre, (bm_dkdv, bn_dkdv, nw_dkdv, ns_dkdv), (bm_dq, bn_dq, nw_dq, ns_dq) = (
+        _select_triton_attn_tiles(block_d, use_ieee)
+    )
 
     if B > 0 and T > 0:
-        grid_pre = (triton.cdiv(T, block_m), B * H_q)
+        grid_pre = (triton.cdiv(T, bm_pre), B * H_q)
         _gqa_gated_attn_bwd_preprocess_kernel[grid_pre](
             dy_v,
             y_v,
@@ -1058,7 +1079,7 @@ def _triton_gqa_gated_attn_bwd_op(
             delta.stride(1),
             D=D,
             BLOCK_D=block_d,
-            BLOCK_M=block_m,
+            BLOCK_M=bm_pre,
             HAS_GATE=bool(has_gate),
             HAS_BIAS=bool(has_bias),
             NEEDS_DLOGIT=bool(need_dl_buf),
@@ -1071,7 +1092,7 @@ def _triton_gqa_gated_attn_bwd_op(
 
     if B > 0 and T > 0:
         if needs_dk or needs_dv:
-            grid_kv = (triton.cdiv(T, block_n), B * H_kv)
+            grid_kv = (triton.cdiv(T, bn_dkdv), B * H_kv)
             _gqa_gated_attn_bwd_dkdv_kernel[grid_kv](
                 q_c,
                 k_c,
@@ -1111,18 +1132,19 @@ def _triton_gqa_gated_attn_bwd_op(
                 dv_buf.stride(2) if needs_dv else 0,
                 D=D,
                 BLOCK_D=block_d,
-                BLOCK_M=block_m,
-                BLOCK_N=block_n,
+                BLOCK_M=bm_dkdv,
+                BLOCK_N=bn_dkdv,
                 IS_CAUSAL=bool(is_causal),
                 HAS_GATE=bool(has_gate),
                 NEEDS_DK=bool(needs_dk),
                 NEEDS_DV=bool(needs_dv),
-                USE_IEEE=(q.dtype == torch.float32),
-                num_warps=4,
+                USE_IEEE=use_ieee,
+                num_warps=nw_dkdv,
+                num_stages=ns_dkdv,
             )
 
         if needs_dq:
-            grid_q = (triton.cdiv(T, block_m), B * H_q)
+            grid_q = (triton.cdiv(T, bm_dq), B * H_q)
             _gqa_gated_attn_bwd_dq_kernel[grid_q](
                 q_c,
                 k_c,
@@ -1158,12 +1180,13 @@ def _triton_gqa_gated_attn_bwd_op(
                 dq_out.stride(2),
                 D=D,
                 BLOCK_D=block_d,
-                BLOCK_M=block_m,
-                BLOCK_N=block_n,
+                BLOCK_M=bm_dq,
+                BLOCK_N=bn_dq,
                 IS_CAUSAL=bool(is_causal),
                 HAS_GATE=bool(has_gate),
-                USE_IEEE=(q.dtype == torch.float32),
-                num_warps=4,
+                USE_IEEE=use_ieee,
+                num_warps=nw_dq,
+                num_stages=ns_dq,
             )
 
     dk_out = dk_buf if needs_dk else torch.empty((0,), dtype=k.dtype, device=device)

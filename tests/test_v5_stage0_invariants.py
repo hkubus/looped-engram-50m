@@ -1118,3 +1118,942 @@ def test_z0_10_tpu_v5_fail_closed_guard_pure_python():
     # Matching engram_d_uni == engram_d_head stays allowed
     validate_fn(get_preset_config("looped_engram_50m_v4", engram_d_uni=16))
 
+
+# ---------------------------------------------------------------------------
+# WT-4A Stage-0 / FD / Mutant Regressions (Wave 4 Core Backbone/Attn/Norms)
+# ---------------------------------------------------------------------------
+
+
+def test_wt4a_01_apply_rope_dtype_qkv_guard_and_triton_attn_schedule():
+    """#1 + #13: apply_rope preserves BF16/FP64 dtypes, GQAAttention rejects mixed q/k/v dtypes,
+    and triton_attn uses sm_120 decoupled tiles + reverse causal schedule on fwd/dq ONLY (not dkdv)."""
+    from model import apply_rope
+    import triton_attn
+
+    torch.manual_seed(101)
+    cos32 = torch.randn(1, 8, 1, 16, dtype=torch.float32)
+    sin32 = torch.randn(1, 8, 1, 16, dtype=torch.float32)
+
+    x_bf16 = torch.randn(2, 8, 4, 32, dtype=torch.bfloat16)
+    y_bf16 = apply_rope(x_bf16, cos32, sin32)
+    assert y_bf16.dtype == torch.bfloat16, f"apply_rope promoted BF16 to {y_bf16.dtype}"
+
+    x_f64 = torch.randn(1, 4, 2, 16, dtype=torch.float64, requires_grad=True)
+    cos64 = torch.randn(1, 4, 1, 8, dtype=torch.float32)
+    sin64 = torch.randn(1, 4, 1, 8, dtype=torch.float32)
+    y_f64 = apply_rope(x_f64, cos64, sin64)
+    assert y_f64.dtype == torch.float64
+    assert torch.autograd.gradcheck(lambda t: apply_rope(t, cos64, sin64), (x_f64,), eps=1e-6, atol=1e-6)
+
+    # GQAAttention mixed q/k/v dtype guard must fail closed
+    cfg = _tiny_v5_cfg(use_fused_ops=False, use_sink_logit=True, use_ssmax=False)
+    attn = GQAAttention(cfg)
+    orig_q_norm = attn.q_norm
+
+    class _Float32CastNorm(torch.nn.Module):
+        def forward(self, t):
+            return orig_q_norm(t).float()
+
+    attn.q_norm = _Float32CastNorm()  # type: ignore[assignment]
+    x_in = torch.randn(1, 4, cfg.dim, dtype=torch.bfloat16)
+    attn = attn.to(dtype=torch.bfloat16)
+    rope = RotaryEmbedding(cfg.head_dim, max_seq_len=16)
+    cos_t, sin_t = rope(4, torch.float32)
+    with pytest.raises(ValueError, match="matching q/k/v dtypes"):
+        attn(x_in, cos_t, sin_t)
+
+    # #13: sm_120 decoupled tile selector + reverse causal schedule AST check
+    fwd64, pre64, dkdv64, dq64 = triton_attn._select_triton_attn_tiles(64, False)
+    assert fwd64 == (128, 64, 4, 3) and pre64 == 64 and dkdv64 == (64, 64, 4, 2) and dq64 == (128, 64, 4, 2)
+    fwd128, pre128, dkdv128, dq128 = triton_attn._select_triton_attn_tiles(128, False)
+    assert fwd128 == (64, 64, 4, 2) and pre128 == 32 and dkdv128 == (32, 64, 4, 2) and dq128 == (64, 32, 4, 2)
+    assert triton_attn._select_triton_attn_tiles(128, True)[3] == (32, 32, 4, 2)
+
+    src = (ROOT / "triton_attn.py").read_text(encoding="utf-8")
+    tree = ast.parse(src)
+    fn_srcs: dict[str, str] = {}
+    for node in ast.walk(tree):
+        if isinstance(node, ast.FunctionDef) and node.name in (
+            "_gqa_gated_attn_fwd_kernel",
+            "_gqa_gated_attn_bwd_dkdv_kernel",
+            "_gqa_gated_attn_bwd_dq_kernel",
+            "_triton_gqa_gated_attn_bwd_op",
+        ):
+            fn_srcs[node.name] = ast.get_source_segment(src, node) or ""
+    assert "(tl.num_programs(0) - 1) - tl.program_id(0)" in fn_srcs["_gqa_gated_attn_fwd_kernel"]
+    assert "(tl.num_programs(0) - 1) - tl.program_id(0)" in fn_srcs["_gqa_gated_attn_bwd_dq_kernel"]
+    assert "(tl.num_programs(0) - 1) - tl.program_id(0)" not in fn_srcs["_gqa_gated_attn_bwd_dkdv_kernel"]
+    assert "if dy.dtype != q.dtype:" in fn_srcs["_triton_gqa_gated_attn_bwd_op"]
+
+
+def test_wt4a_02_hadasmooth_6site_parity_unrotated_normed_and_gradcheck():
+    """B-4: normed/final_normed_hidden/exit_normed_hiddens stay UNROTATED everywhere, and all 6
+    projection sites (incl. head_shortlist) match fold_hadasmooth_offline() within <= 1e-5."""
+    torch.manual_seed(102)
+    for use_quad, use_tiered in ((True, True), (False, False)):
+        cfg = _tiny_v5_cfg(
+            vocab_size=512 if use_tiered else 256,
+            use_hadasmooth=True,
+            use_quad_rbf_head=use_quad,
+            use_tiered_quad_head=use_tiered,
+            tiered_quad_k=256 if use_tiered else 0,
+            use_fused_ops=True,
+        )
+        m_online = build_model(cfg, load_canon_from_tokenizer=False).eval()
+        if m_online.head_shortlist is not None:
+            with torch.no_grad():
+                m_online.head_shortlist.weight.normal_(0.0, 0.1)
+        m_folded = copy.deepcopy(m_online).eval()
+        m_folded.fold_hadasmooth_offline()
+
+        B, T = 2, 8
+        x = torch.randint(2, cfg.vocab_size, (B, T))
+        h = torch.randn(B, T, cfg.dim)
+        res = torch.randn(B, T, cfg.dim)
+
+        with torch.no_grad():
+            # Verify final_normed_hidden is UNROTATED (equals m_online.final_norm(h) directly)
+            n_on, he_on, qe_on = m_online._project_normed_and_emb(h, None)
+            n_fold, he_fold, qe_fold = m_folded._project_normed_and_emb(h, None)
+            n_expected = m_online.final_norm(h)
+            assert torch.allclose(n_on, n_expected, atol=1e-6), "B-4 regression: normed was rotated!"
+            assert torch.allclose(n_on, n_fold, atol=1e-6)
+            assert torch.allclose(he_on, he_fold, atol=1e-5)
+            if qe_on is not None:
+                assert qe_fold is not None and torch.allclose(qe_on, qe_fold, atol=1e-5)
+
+            # Site 1: project_emb
+            assert torch.allclose(m_online.project_emb(h), m_folded.project_emb(h), atol=1e-5)
+            # Site 2: project_emb_residual
+            assert torch.allclose(
+                m_online.project_emb_residual(h, res), m_folded.project_emb_residual(h, res), atol=1e-5
+            )
+            # Site 3: project_emb_and_quad
+            h3_on, q3_on = m_online.project_emb_and_quad(h, res)
+            h3_fo, q3_fo = m_folded.project_emb_and_quad(h, res)
+            assert torch.allclose(h3_on, h3_fo, atol=1e-5)
+            if q3_on is not None:
+                assert q3_fo is not None and torch.allclose(q3_on, q3_fo, atol=1e-5)
+            # Site 4+5: _project_normed_and_emb -> _project_logits_from_emb (incl. head_shortlist!)
+            z_on = m_online._project_logits_from_emb(he_on, qe_on, normed_h=n_on)
+            z_fo = m_folded._project_logits_from_emb(he_fold, qe_fold, normed_h=n_fold)
+            assert torch.allclose(z_on, z_fo, atol=1e-5)
+            # Site 6: project_logits
+            assert torch.allclose(m_online.project_logits(h), m_folded.project_logits(h), atol=1e-5)
+
+            # Full forward (logits + final_hidden + final_normed_hidden)
+            out_on = m_online(x, return_logits=True, return_final_hidden=True)
+            out_fo = m_folded(x, return_logits=True, return_final_hidden=True)
+            assert out_on.logits is not None and out_fo.logits is not None
+            assert torch.allclose(out_on.logits, out_fo.logits, atol=1e-5)
+            if out_on.final_normed_hidden is not None:
+                assert out_fo.final_normed_hidden is not None
+                assert torch.allclose(out_on.final_normed_hidden, out_fo.final_normed_hidden, atol=1e-6)
+                z_from_hidden = m_online._project_logits_from_emb(
+                    out_on.final_hidden, out_on.final_quad_hidden, normed_h=out_on.final_normed_hidden
+                )
+                assert torch.allclose(z_from_hidden, out_on.logits, atol=1e-5)
+
+    # FP64 parity + autograd dW exactness on weight-side HadaSmooth
+    cfg64 = _tiny_v5_cfg(
+        vocab_size=512, dim=32, d_emb=8, d_ff=64, n_heads=2, n_kv_heads=1,
+        use_hadasmooth=True, use_quad_rbf_head=True, use_tiered_quad_head=True, tiered_quad_k=256,
+        use_fused_ops=False,
+    )
+    m64 = build_model(cfg64, load_canon_from_tokenizer=False).double().eval()
+    assert m64.head_shortlist is not None
+    with torch.no_grad():
+        m64.head_shortlist.weight.normal_(0.0, 0.1)
+    m64_f = copy.deepcopy(m64).eval()
+    m64_f.fold_hadasmooth_offline()
+    h64 = torch.randn(1, 3, cfg64.dim, dtype=torch.float64)
+    assert torch.allclose(m64.project_logits(h64), m64_f.project_logits(h64), atol=1e-12)
+    assert torch.autograd.gradcheck(
+        lambda w: torch.nn.functional.linear(h64, m64._hadasmooth_weight(w, h64.dtype)),
+        (m64.emb_proj_out_quad.weight.detach().clone().requires_grad_(True),),
+        eps=1e-6,
+        atol=1e-6,
+    )
+
+
+def test_wt4a_03_eval_exit_loops_v4_v5_and_eval_mc_contract():
+    """Frozen contract: eval_exit_loops works on 50m_v4 (r_min_sup=1), 50m_v5 (coda_free_inter=True),
+    and tiered head_shortlist; populates exit_*_hiddens when targets=None even with return_logits=False
+    and return_exit_hiddens=False (eval_mc contract)."""
+    torch.manual_seed(103)
+    for label, cfg in [
+        (
+            "50m_v4",
+            _tiny_v5_cfg(
+                "looped_engram_50m_v4",
+                r_min_sup=1,
+                default_num_loops=4,
+                max_loops=4,
+                use_engram=True,
+                engram_d_uni=0,
+                engram_d_head=16,
+            ),
+        ),
+        (
+            "50m_v5",
+            _tiny_v5_cfg(
+                "looped_engram_50m_v5",
+                coda_free_intermediate_exits=True,
+                loop_mtp_weight=0.05,
+                dispersion_loss_weight=0.002,
+            ),
+        ),
+        (
+            "50m_v5_tiered",
+            _tiny_v5_cfg(
+                "looped_engram_50m_v5",
+                vocab_size=512,
+                use_tiered_quad_head=True,
+                tiered_quad_k=256,
+                coda_free_intermediate_exits=True,
+            ),
+        ),
+    ]:
+        m = build_model(cfg, load_canon_from_tokenizer=False).eval()
+        if m.head_shortlist is not None:
+            with torch.no_grad():
+                m.head_shortlist.weight.normal_(0.0, 0.05)
+        x = torch.randint(2, cfg.vocab_size, (2, 10))
+        tgt = torch.randint(2, cfg.vocab_size, (2, 10))
+
+        with torch.no_grad():
+            # 1. With targets: unsorted/duplicate eval_exit_loops returns sorted-unique [1, 2, 4]
+            out_loss = m(x, targets=tgt, eval_exit_loops=[4, 1, 2, 2])
+            assert out_loss.logits is None, f"{label}: return_logits=None must not materialize logits"
+            assert out_loss.exit_losses is not None and len(out_loss.exit_losses) == 3
+
+            # 2. Without targets & without return_exit_hiddens=True (exact eval_mc.py call)
+            out_mc = m(x, return_logits=False, eval_exit_loops=[4, 1, 2], return_core_states=True)
+            assert out_mc.logits is None
+            assert out_mc.exit_hiddens is not None and len(out_mc.exit_hiddens) == 3
+            assert out_mc.core_states is not None and len(out_mc.core_states) == 4
+            if m.use_quad_rbf_head:
+                assert out_mc.exit_quad_hiddens is not None and len(out_mc.exit_quad_hiddens) == 3
+            if m.head_shortlist is not None:
+                assert out_mc.exit_normed_hiddens is not None and len(out_mc.exit_normed_hiddens) == 3
+
+            # Compare EVERY exit r in [1, 2, 4] against standalone num_loops=r
+            for idx, r_val in enumerate((1, 2, 4)):
+                ref_l = m(x, targets=tgt, num_loops=r_val, deep_supervision="final_only")
+                assert ref_l.final_loss is not None
+                assert torch.allclose(out_loss.exit_losses[idx], ref_l.final_loss, atol=1e-5), (
+                    f"{label} r={r_val}: exit_loss {out_loss.exit_losses[idx].item()} != {ref_l.final_loss.item()}"
+                )
+                ref_h = m(x, num_loops=r_val, return_logits=False, return_final_hidden=True)
+                assert ref_h.final_hidden is not None
+                assert torch.allclose(out_mc.exit_hiddens[idx], ref_h.final_hidden, atol=1e-5), (
+                    f"{label} r={r_val}: exit_hidden mismatch"
+                )
+                if m.use_quad_rbf_head:
+                    assert ref_h.final_quad_hidden is not None
+                    assert torch.allclose(out_mc.exit_quad_hiddens[idx], ref_h.final_quad_hidden, atol=1e-5)
+                if m.head_shortlist is not None:
+                    assert ref_h.final_normed_hidden is not None
+                    assert torch.allclose(out_mc.exit_normed_hiddens[idx], ref_h.final_normed_hidden, atol=1e-5)
+
+        # Validation fail-closed guards
+        m.train()
+        with pytest.raises(ValueError, match="eval mode"):
+            m(x, eval_exit_loops=[1, 2])
+        m.eval()
+        with pytest.raises(ValueError, match="KV caching"):
+            m(x, use_cache=True, eval_exit_loops=[1, 2])
+        with pytest.raises(ValueError, match="loopcd_mode"):
+            m(x, loopcd_mode="logits", eval_exit_loops=[1, 2])
+        with pytest.raises(ValueError, match="min_exit_r"):
+            m(x, min_exit_r=1, eval_exit_loops=[1, 2])
+        with pytest.raises(ValueError, match="non-empty"):
+            m(x, eval_exit_loops=[])
+        with pytest.raises(ValueError, match=">= 1"):
+            m(x, eval_exit_loops=[0, 2])
+        with pytest.raises(ValueError, match="must equal num_loops"):
+            m(x, num_loops=2, eval_exit_loops=[1, 4])
+
+
+def test_wt4a_04_arm6_pre_coda_hoist_and_engram_gamma_fold_and_rms_norm():
+    """#11 + #12: Arm 6 engram_pre_coda post-loop hoist preserves aux_residual_selected (parity vs int aux_exit),
+    engram gamma-fold passes FP64 gradcheck, and _EngramRMSNorm supports D > 1024 + set_fused_ops."""
+    from engram import _EngramRMSNorm
+
+    torch.manual_seed(104)
+    for pre_proj, coda_free, r_min in ((True, True, 0), (True, False, 1), (False, True, 0), (False, False, 1)):
+        cfg = _tiny_v5_cfg(
+            engram_pre_coda_site=True,
+            engram_pre_proj_ple=pre_proj,
+            coda_free_intermediate_exits=coda_free,
+            r_min_sup=r_min,
+            default_num_loops=4,
+            max_loops=4,
+            use_fused_ops=True,
+            loop_mtp_weight=0.0,
+            dispersion_loss_weight=0.0,
+        )
+        m_t = build_model(cfg, load_canon_from_tokenizer=False)
+        assert getattr(m_t, "engram_pre_coda", None) is not None
+        # Ensure non-trivial pre_coda out_norm weight so dropping aux_residual_selected is immediately caught
+        with torch.no_grad():
+            if m_t.engram_pre_coda.out_norm is not None:
+                m_t.engram_pre_coda.out_norm.weight.fill_(0.25)
+        m_i = copy.deepcopy(m_t)
+        x = torch.randint(2, cfg.vocab_size, (2, 8))
+        tgt = torch.randint(2, cfg.vocab_size, (2, 8))
+        r_pick = max(r_min, 1)
+
+        torch.manual_seed(777)
+        out_t = m_t(x, targets=tgt, deep_supervision="stochastic", aux_exit=torch.tensor(r_pick))
+        torch.manual_seed(777)
+        out_i = m_i(x, targets=tgt, deep_supervision="stochastic", aux_exit=r_pick)
+        assert out_t.loss is not None and out_i.loss is not None
+        assert torch.allclose(out_t.loss, out_i.loss, atol=1e-5), (
+            f"Arm 6 hoist mismatch (pre_proj={pre_proj}, coda_free={coda_free}, r_min={r_min}): "
+            f"{out_t.loss.item()} vs {out_i.loss.item()}"
+        )
+        out_t.loss.backward()
+        out_i.loss.backward()
+        for (n1, p1), (_, p2) in zip(m_t.named_parameters(), m_i.named_parameters()):
+            if p1.grad is None and p2.grad is None:
+                continue
+            assert p1.grad is not None and p2.grad is not None, f"grad presence mismatch on {n1}"
+            assert torch.allclose(p1.grad, p2.grad, atol=1e-4, rtol=1e-3), f"grad mismatch on {n1}"
+
+    # #12: EngramPLESite(pre_proj=True) gamma-fold FP64 gradcheck + out_norm=None fallback + D>1024 + set_fused_ops
+    for fused in (True, False):
+        site = EngramPLESite(engram_dim=8, dim=16, pre_proj=True, loop_depth_decay=0.35, use_fused_ops=fused).double()
+        h_in = torch.randn(1, 3, 16, dtype=torch.float64, requires_grad=True)
+        v_in = torch.randn(1, 3, 8, dtype=torch.float64, requires_grad=True)
+        lidx_t = torch.tensor(2, dtype=torch.int64)
+        assert torch.autograd.gradcheck(
+            lambda h, v: site.forward_residual(h, None, v, loop_idx=lidx_t)[0],
+            (h_in, v_in),
+            eps=1e-6,
+            atol=1e-6,
+        )
+        # out_norm=None fallback must still scale by gamma
+        site_no_norm = copy.deepcopy(site)
+        site_no_norm.out_norm = None
+        y0, _ = site_no_norm.forward_residual(h_in.detach(), None, v_in.detach(), loop_idx=0)
+        y2, _ = site_no_norm.forward_residual(h_in.detach(), None, v_in.detach(), loop_idx=lidx_t)
+        assert torch.allclose(y2, y0 * math.exp(-0.35 * 2), atol=1e-12)
+
+    # D > 1024 (e.g. D=1152) on _EngramRMSNorm fused vs eager
+    n_fused = _EngramRMSNorm(1152, use_fused_ops=True)
+    n_eager = _EngramRMSNorm(1152, use_fused_ops=False)
+    n_eager.load_state_dict(n_fused.state_dict())
+    x_big = torch.randn(2, 4, 1152)
+    assert torch.allclose(n_fused(x_big), n_eager(x_big), atol=1e-5)
+
+    cfg_f = _tiny_v5_cfg(use_engram=True, engram_pre_coda_site=True)
+    mf = build_model(cfg_f, load_canon_from_tokenizer=False)
+    engram_norms = [mod for mod in mf.modules() if isinstance(mod, _EngramRMSNorm)]
+    assert len(engram_norms) > 0
+    mf.set_fused_ops(False)
+    assert all(not mod.use_fused_ops for mod in engram_norms)
+    mf.set_fused_ops(True)
+    assert all(mod.use_fused_ops for mod in engram_norms)
+
+
+def test_wt4a_05_sphere_retract_gradcheck_and_core_deferral_parity():
+    """#7 + #21: SPHERE_RETRACT FP64 gradcheck (incl. weight=None & HAS_DY=False), fused_post_norm_olt_add_rot
+    sphere_retract parity, and core[-1].post_ffn_norm / non-G2 OLT preservation."""
+    from fused_ops import (
+        fused_olt_add_rms_norm,
+        fused_post_norm_olt_add_rms_norm,
+        fused_post_norm_olt_add_rot,
+    )
+
+    torch.manual_seed(105)
+    B, T, D = 2, 4, 16
+    d64 = torch.randn(B, T, D, dtype=torch.float64, requires_grad=True)
+    z64 = torch.randn(B, T, D, dtype=torch.float64, requires_grad=True)
+    pw64 = torch.randn(D, dtype=torch.float64, requires_grad=True)
+    w64 = torch.randn(D, dtype=torch.float64, requires_grad=True)
+    c64 = torch.cos(torch.randn(D // 2, dtype=torch.float64)).requires_grad_(True)
+    s64 = torch.sin(torch.randn(D // 2, dtype=torch.float64)).requires_grad_(True)
+
+    # 1. weight != None (both outputs)
+    assert torch.autograd.gradcheck(
+        lambda d, z, w: fused_olt_add_rms_norm(d, z, w, sphere_retract=True),
+        (d64, z64, w64),
+        eps=1e-6,
+        atol=1e-6,
+    )
+    assert torch.autograd.gradcheck(
+        lambda d, z, pw, w: fused_post_norm_olt_add_rms_norm(d, z, pw, w, sphere_retract=True),
+        (d64, z64, pw64, w64),
+        eps=1e-6,
+        atol=1e-6,
+    )
+    # 2. weight = None + HAS_DY=False (only h_out used, y ignored -> dy=None)
+    assert torch.autograd.gradcheck(
+        lambda d, z: fused_olt_add_rms_norm(d, z, None, sphere_retract=True)[1],
+        (d64, z64),
+        eps=1e-6,
+        atol=1e-6,
+    )
+    assert torch.autograd.gradcheck(
+        lambda d, z, pw: fused_post_norm_olt_add_rms_norm(d, z, pw, None, sphere_retract=True)[1],
+        (d64, z64, pw64),
+        eps=1e-6,
+        atol=1e-6,
+    )
+    # 3. fused_post_norm_olt_add_rot with sphere_retract=True (with & without post_weight)
+    assert torch.autograd.gradcheck(
+        lambda d, z, c, s, pw: fused_post_norm_olt_add_rot(
+            d, z, c, s, post_weight=pw, use_olt=True, sphere_retract=True, norm_eps=1e-6
+        ),
+        (d64, z64, c64, s64, pw64),
+        eps=1e-6,
+        atol=1e-6,
+    )
+    assert torch.autograd.gradcheck(
+        lambda d, z, c, s: fused_post_norm_olt_add_rot(
+            d, z, c, s, post_weight=None, use_olt=True, sphere_retract=True, norm_eps=1e-6
+        ),
+        (d64, z64, c64, s64),
+        eps=1e-6,
+        atol=1e-6,
+    )
+
+    # 4. End-to-end 50m_v5 fused vs unfused parity + core[-1].post_ffn_norm gradient check
+    cfg = _tiny_v5_cfg(
+        use_proj_spheretnorm=True,
+        use_x0r=True,
+        use_fused_ops=True,
+        n_core_layers=3,
+        engram_core_layer_idx=1,
+        nope_layer_indices=(2,),
+        loop_mtp_weight=0.0,
+        dispersion_loss_weight=0.0,
+    )
+    m_fused = build_model(cfg, load_canon_from_tokenizer=False)
+    m_eager = copy.deepcopy(m_fused)
+    m_eager.set_fused_ops(False)
+    x = torch.randint(2, cfg.vocab_size, (2, 10))
+    tgt = torch.randint(2, cfg.vocab_size, (2, 10))
+    torch.manual_seed(778)
+    out_f = m_fused(x, targets=tgt)
+    torch.manual_seed(778)
+    out_e = m_eager(x, targets=tgt)
+    assert out_f.loss is not None and out_e.loss is not None
+    assert torch.allclose(out_f.loss, out_e.loss, atol=1e-4)
+    out_f.loss.backward()
+    out_e.loss.backward()
+    assert m_fused.core[-1].post_ffn_norm is not None
+    assert m_fused.core[-1].post_ffn_norm.weight.grad is not None
+    assert m_fused.core[-1].post_ffn_norm.weight.grad.abs().max().item() > 0.0
+    assert torch.allclose(
+        m_fused.core[-1].post_ffn_norm.weight.grad,
+        m_eager.core[-1].post_ffn_norm.weight.grad,
+        atol=1e-3,
+        rtol=1e-2,
+    )
+
+
+def test_wt4a_06_promoted_a2_r4_dsink_fd_and_bf16_cancellation_fix():
+    """#6 (PROMOTED A2): R=4 cross-loop FP64 FD gradcheck on _gqa_lse_sink_post_attn AND
+    BF16 cancellation regression proving A2 fixes the 107x wrong-sign d_sink bug."""
+    from model import _gqa_lse_sink_post_attn, _gqa_lse_sink_attn
+
+    torch.manual_seed(106)
+    B, H, H_kv, T, D = 1, 4, 2, 8, 16
+    sm_scale = 1.0 / math.sqrt(float(D))
+
+    # 1. R=4 cross-loop FP64 gradcheck (r=0 prev_p=None, r=1..2 carry, r=3 last d_dp_ext=None)
+    q = (torch.randn(B, T, H, D, dtype=torch.float64).transpose(1, 2) * 0.3).detach().requires_grad_(True)
+    k = (torch.randn(B, T, H_kv, D, dtype=torch.float64).transpose(1, 2) * 0.3).detach().requires_grad_(True)
+    v = (torch.randn(B, T, H_kv, D, dtype=torch.float64).transpose(1, 2) * 0.3).detach().requires_grad_(True)
+    sink = torch.tensor([-0.5, 0.2, 1.0, -1.5], dtype=torch.float64, requires_grad=True)
+    eras = torch.tensor([0.1, -0.3, 0.5, -0.2], dtype=torch.float64, requires_grad=True)
+    gl = (torch.randn(B, T, H, dtype=torch.float64) * 0.4).requires_grad_(True)
+    gb = torch.tensor([0.1, -0.2, 0.3, 0.0], dtype=torch.float64, requires_grad=True)
+
+    def _run_r4(q_, k_, v_, sink_, eras_, gl_, gb_):
+        prev_p = None
+        acc = 0.0
+        for r in range(4):
+            # Vary inputs slightly across loops to keep R=4 states distinct
+            scale_r = 1.0 + 0.1 * r
+            y_r, prev_p = _gqa_lse_sink_post_attn(
+                q_ * scale_r,
+                k_,
+                v_,
+                sink_,
+                is_causal=True,
+                sm_scale=sm_scale,
+                sdpa_backend="triton",
+                delta_prev_p=prev_p,
+                delta_erasure_logit=eras_,
+                gate_logits=gl_,
+                gate_bias=gb_,
+                norm_eps=1e-6,
+            )
+            acc = acc + y_r
+        return acc
+
+    assert torch.autograd.gradcheck(
+        _run_r4, (q, k, v, sink, eras, gl, gb), eps=1e-6, atol=1e-6, rtol=1e-5
+    )
+
+    # 2. BF16 cancellation regression: A2 d_sink vs naive <dO_sink_bf16, O_sink_bf16>
+    torch.manual_seed(206)
+    B2, H2, Hkv2, T2, D2 = 2, 4, 2, 16, 32
+    sm2 = 1.0 / math.sqrt(float(D2))
+    q_f64 = (torch.randn(B2, T2, H2, D2, dtype=torch.float64).transpose(1, 2) * 0.5).detach()
+    k_f64 = (torch.randn(B2, T2, Hkv2, D2, dtype=torch.float64).transpose(1, 2) * 0.5).detach()
+    v_f64 = (torch.randn(B2, T2, Hkv2, D2, dtype=torch.float64).transpose(1, 2) * 0.5).detach()
+    sink_f64 = torch.zeros(H2, dtype=torch.float64, requires_grad=True)
+    eras_f64 = torch.zeros(H2, dtype=torch.float64)
+    gl_f64 = torch.randn(B2, T2, H2, dtype=torch.float64) * 0.5
+    gb_f64 = torch.zeros(H2, dtype=torch.float64)
+    dy_f64 = torch.randn(B2, T2, H2 * D2, dtype=torch.float64)
+
+    # FP64 exact reference d_sink
+    y_ref, _ = _gqa_lse_sink_post_attn(
+        q_f64, k_f64, v_f64, sink_f64, is_causal=True, sm_scale=sm2,
+        delta_prev_p=None, delta_erasure_logit=eras_f64, gate_logits=gl_f64, gate_bias=gb_f64,
+    )
+    (y_ref * dy_f64).sum().backward()
+    dsink_ref = sink_f64.grad.detach().clone()
+
+    # BF16 A2 d_sink (cancellation-free)
+    sink_a2 = torch.zeros(H2, dtype=torch.float32, requires_grad=True)
+    y_a2, _ = _gqa_lse_sink_post_attn(
+        q_f64.bfloat16(), k_f64.bfloat16(), v_f64.bfloat16(), sink_a2,
+        is_causal=True, sm_scale=sm2,
+        delta_prev_p=None, delta_erasure_logit=eras_f64.float(),
+        gate_logits=gl_f64.bfloat16(), gate_bias=gb_f64.float(),
+    )
+    (y_a2 * dy_f64.bfloat16()).sum().backward()
+    dsink_a2 = sink_a2.grad.detach().double()
+
+    # BF16 naive unfused path (_gqa_lse_sink_attn + eager RMSNorm -> suffers BF16 cancellation!)
+    sink_naive = torch.zeros(H2, dtype=torch.float32, requires_grad=True)
+    o_naive = _gqa_lse_sink_attn(q_f64.bfloat16(), k_f64.bfloat16(), v_f64.bfloat16(), sink_naive, True, sm2)
+    uf = o_naive.float()
+    uu = (uf * torch.rsqrt(uf.pow(2).mean(dim=-1, keepdim=True) + 1e-6)).bfloat16()
+    g_n = torch.sigmoid(gl_f64.bfloat16() + gb_f64.bfloat16()).view(B2, T2, H2, 1)
+    y_naive = (uu.transpose(1, 2) * g_n).contiguous().view(B2, T2, H2 * D2)
+    (y_naive * dy_f64.bfloat16()).sum().backward()
+    dsink_naive = sink_naive.grad.detach().double()
+
+    a2_err = (dsink_a2 - dsink_ref).abs().max().item()
+    naive_err = (dsink_naive - dsink_ref).abs().max().item()
+    ref_mag = dsink_ref.abs().max().item()
+    assert ref_mag > 0.0
+    assert a2_err < 0.05 * ref_mag, f"A2 BF16 d_sink error too large: {a2_err:.3e} vs ref {ref_mag:.3e}"
+    assert naive_err > 10.0 * a2_err, (
+        f"Expected naive BF16 cancellation error ({naive_err:.3e}) >> A2 error ({a2_err:.3e})"
+    )
+
+
+def test_wt4a_07_tail_loop_lc_moa_oec_hoists_dispersion_and_qkv_v5(monkeypatch):
+    """#3 + #4 + #5 + #8 + #9 + #10 + B-5 + B-6 + B-8: tail_loop(4,3), LC-MoA bias-fold & ckpt(R>4),
+    OEC 3-pass (-0.0 sign & BF16 non-double-rounding), stationary G2 + LoopMTP hoists,
+    Dispersion strided slice, and QKV v5 (pRoPE/NoPE/SSMax 1D+2D/return_pre_rope_k)."""
+    import model as model_mod
+
+    torch.manual_seed(107)
+    # 1. tail_loop(trigger_r=4, from_loop=3) parity + 0 checkpoint calls at R=4 + 3 calls at R=6
+    cfg_tl = _tiny_v5_cfg(
+        use_lc_moa=True,
+        default_num_loops=4,
+        max_loops=6,
+        loop_mtp_weight=0.05,
+        dispersion_loss_weight=0.002,
+    )
+    m_none = build_model(cfg_tl, load_canon_from_tokenizer=False).train()
+    m_tl = copy.deepcopy(m_none).train()
+    m_tl.set_grad_checkpointing("tail_loop", trigger_r=4, from_loop=3)
+
+    with pytest.raises(ValueError, match="trigger_r"):
+        m_tl.set_grad_checkpointing("tail_loop", trigger_r=0)
+    with pytest.raises(ValueError, match="from_loop"):
+        m_tl.set_grad_checkpointing("tail_loop", from_loop=-1)
+    m_tl.set_grad_checkpointing("tail_loop", trigger_r=4, from_loop=3)
+
+    x = torch.randint(2, cfg_tl.vocab_size, (2, 10))
+    tgt = torch.randint(2, cfg_tl.vocab_size, (2, 10))
+
+    ckpt_calls: list[str] = []
+    orig_ckpt = model_mod.checkpoint
+
+    def _spy_ckpt(fn, *args, **kwargs):
+        ckpt_calls.append(getattr(fn, "__name__", str(fn)))
+        return orig_ckpt(fn, *args, **kwargs)
+
+    monkeypatch.setattr(model_mod, "checkpoint", _spy_ckpt)
+    # R=4 <= trigger_r=4: zero tail-loop ckpt AND zero LC-MoA ckpt!
+    out_r4 = m_tl(x, targets=tgt, num_loops=4)
+    assert len(ckpt_calls) == 0, f"Expected 0 checkpoint calls at R=4, got {ckpt_calls}"
+    out_r4.loss.backward()
+    m_tl.zero_grad(set_to_none=True)
+
+    # R=6 > trigger_r=4: loops 3,4,5 checkpointed + LC-MoA checkpoint_act=(R>4) triggered!
+    # Re-clone m_tl from m_none so EngramTableV4 EMA buffers and dropout RNG match identically.
+    m_tl = copy.deepcopy(m_none).train()
+    m_tl.set_grad_checkpointing("tail_loop", trigger_r=4, from_loop=3)
+    ckpt_calls.clear()
+    torch.manual_seed(888)
+    out_tl6 = m_tl(x, targets=tgt, num_loops=6)
+    torch.manual_seed(888)
+    out_none6 = m_none(x, targets=tgt, num_loops=6)
+    assert ckpt_calls.count("_run_core_loop") == 3, f"Expected 3 tail_loop ckpts, got {ckpt_calls}"
+    assert ckpt_calls.count("_lc_moa_act_and_down") > 0, "B-6: expected LC-MoA checkpoint_act when R > 4"
+    assert torch.allclose(out_tl6.loss, out_none6.loss, atol=1e-5)
+    out_tl6.loss.backward()
+    out_none6.loss.backward()
+    for (n1, p1), (_, p2) in zip(m_tl.named_parameters(), m_none.named_parameters()):
+        if p1.grad is None and p2.grad is None:
+            continue
+        assert p1.grad is not None and p2.grad is not None
+        assert torch.allclose(p1.grad, p2.grad, atol=1e-4, rtol=1e-3), f"tail_loop grad mismatch on {n1}"
+    monkeypatch.setattr(model_mod, "checkpoint", orig_ckpt)
+
+    # 2. Stationary Conformal-G2 detach_loop_gates=True: attn_norm gets grad while attn_delta gets 0
+    m_det = copy.deepcopy(m_none).train()
+    m_det.set_grad_checkpointing("loop")
+    m_det.zero_grad(set_to_none=True)
+    out_det = m_det(x, targets=tgt, num_loops=4, detach_loop_gates=True)
+    out_det.loss.backward()
+    assert m_det.core[0].attn_norm.weight.grad is not None
+    assert m_det.core[0].attn_norm.weight.grad.abs().max().item() > 0.0
+    assert m_det.step_cond.attn_delta.grad is None or m_det.step_cond.attn_delta.grad.abs().max().item() == 0.0
+
+    # 3. LC-MoA 3-line bias-fold exactness vs naive concat
+    ffn = m_none.core[0].ffn
+    assert ffn.use_lc_moa and ffn.moa_router is not None
+    with torch.no_grad():
+        ffn.moa_router.weight.normal_(0.0, 0.2)
+    xin = torch.randn(2, 6, cfg_tl.dim)
+    for l_idx in (0, 2, 5):
+        y_fold = ffn(xin, loop_idx=l_idx)
+        r_feat = torch.full(xin.shape[:-1] + (1,), math.log(float(l_idx) + 1.0), dtype=xin.dtype)
+        w_naive = torch.softmax(ffn.moa_router(torch.cat((xin, r_feat), dim=-1)).float(), dim=-1)
+        y_naive = ffn._lc_moa_act_and_down(ffn.gate_up_proj(xin), w_naive)
+        assert torch.allclose(y_fold, y_naive, atol=1e-6)
+
+    # 4. OEC 3-pass: -0.0 sign preservation on skip=True + BF16 non-double-rounding
+    m_oec = build_model(_tiny_v5_cfg(use_oec=True), load_canon_from_tokenizer=False)
+    with torch.no_grad():
+        m_oec.tok_emb.weight.zero_()
+        m_oec.tok_emb.weight[0, 0] = -0.0
+        m_oec.tok_emb.weight[1:, :] = 1.0
+    m_oec.center_output_embeddings_(skip=torch.tensor(True))
+    assert math.copysign(1.0, float(m_oec.tok_emb.weight[0, 0].item())) == -1.0
+
+    m_oec_bf = build_model(_tiny_v5_cfg(use_oec=True), load_canon_from_tokenizer=False).to(torch.bfloat16)
+    with torch.no_grad():
+        m_oec_bf.tok_emb.weight.add_(0.37)
+    w_ref_bf = (m_oec_bf.tok_emb.weight.float() - m_oec_bf.tok_emb.weight.float().mean(dim=0, keepdim=True)).to(torch.bfloat16)
+    m_oec_bf.center_output_embeddings_()
+    assert torch.equal(m_oec_bf.tok_emb.weight.detach(), w_ref_bf)
+
+    # 5. #4 QKV v5 fused vs unfused parity (pRoPE 0.5, NoPE, 2D pos_ids SSMax, prelude[-1] pre-RoPE K, cached decode)
+    cfg_qkv = _tiny_v5_cfg(
+        use_ssmax=True,
+        prope_fraction=0.5,
+        use_depth_attention=True,
+        nope_layer_indices=(1,),
+        use_fused_ops=True,
+    )
+    m_qf = build_model(cfg_qkv, load_canon_from_tokenizer=False).eval()
+    m_qe = copy.deepcopy(m_qf).eval()
+    m_qe.set_fused_ops(False)
+    pos_2d = torch.stack([torch.arange(10), torch.arange(3, 13)], dim=0)
+    with torch.no_grad():
+        lf_2d = m_qf(x, position_ids=pos_2d, return_logits=True).logits
+        le_2d = m_qe(x, position_ids=pos_2d, return_logits=True).logits
+        assert torch.allclose(lf_2d, le_2d, atol=1e-4)
+
+        # Cached decode with pos_ids=None (disables SSMax fold cleanly across past_len)
+        cf = LoopedKVCache()
+        ce = LoopedKVCache()
+        _ = m_qf(x[:, :6], past_key_values=cf, use_cache=True, return_logits=False)
+        _ = m_qe(x[:, :6], past_key_values=ce, use_cache=True, return_logits=False)
+        lf_dec = m_qf(x[:, 6:7], past_key_values=cf, use_cache=True, return_logits=True).logits
+        le_dec = m_qe(x[:, 6:7], past_key_values=ce, use_cache=True, return_logits=True).logits
+        assert torch.allclose(lf_dec, le_dec, atol=1e-4)
+
+    # 6. B-8 Dispersion divisible strided slice parity + LoopMTP out-of-range sentinel clamp
+    n_tot_div, k_sub = 4096, 2048
+    flat_h = torch.randn(n_tot_div, 16)
+    flat_v = torch.randint(0, 2, (n_tot_div,), dtype=torch.bool)
+    idx_sub = (torch.arange(k_sub, dtype=torch.long) * n_tot_div) // k_sub
+    assert torch.equal(flat_h[:: (n_tot_div // k_sub)], flat_h.index_select(0, idx_sub))
+    assert torch.equal(flat_v[:: (n_tot_div // k_sub)], flat_v.index_select(0, idx_sub))
+
+    # LoopMTP clamp(0, V-1) with -100 & out-of-range targets (never crashes tok_emb lookup)
+    cfg_mtp = _tiny_v5_cfg(loop_mtp_weight=0.05, dispersion_loss_weight=0.002)
+    m_mtp = build_model(cfg_mtp, load_canon_from_tokenizer=False).train()
+    tgt_bad = tgt.clone()
+    tgt_bad[0, 0] = -100
+    tgt_bad[0, 1] = -100
+    out_mtp = m_mtp(x, targets=tgt_bad, num_loops=4)
+    assert out_mtp.loss is not None and torch.isfinite(out_mtp.loss)
+    out_mtp.loss.backward()
+
+
+def test_wt4a_08_canonicalize_like_opcheck_and_inductor_t1_h1():
+    """P0-3 regression: pure-Python _is_non_overlapping_and_dense / _canonicalize_like (zero
+    AttributeError, non-aliasing), torch.library.opcheck on _gqa_lse_sink_attn_{fwd,bwd}_op
+    and _gqa_lse_sink_post_attn_{fwd,bwd}_op across BTHD-transposed, BHTD-contiguous, and T=1/H=1,
+    plus eager and torch.compile(backend='inductor') fwd+bwd on tiny 50m_v5 (T=1/H=1 and B=2/T=8/H=4)."""
+    from model import (
+        _GQA_LSE_BACKEND_TRITON,
+        _canonicalize_like,
+        _gqa_lse_sink_attn_bwd_op,
+        _gqa_lse_sink_attn_fwd_op,
+        _gqa_lse_sink_post_attn_bwd_op,
+        _gqa_lse_sink_post_attn_fwd_op,
+        _is_non_overlapping_and_dense,
+    )
+
+    torch.manual_seed(108)
+
+    # 1. Direct _is_non_overlapping_and_dense & _canonicalize_like contract checks
+    ref_bhtd = torch.randn(2, 4, 8, 16)
+    src_bhtd = torch.randn(2, 4, 8, 16)
+    assert _is_non_overlapping_and_dense(ref_bhtd)
+    # Distinct storage with matching dense strides -> zero-copy
+    out_zc = _canonicalize_like(src_bhtd, ref_bhtd)
+    assert out_zc is src_bhtd
+    # Same storage (aliasing) -> fresh non-aliasing copy with matching strides
+    out_no_alias = _canonicalize_like(ref_bhtd, ref_bhtd)
+    assert out_no_alias.untyped_storage().data_ptr() != ref_bhtd.untyped_storage().data_ptr()
+    assert out_no_alias.stride() == ref_bhtd.stride() and torch.equal(out_no_alias, ref_bhtd)
+
+    # BTHD-transposed, T=1/H=1, numel <= 1, non-dense sliced, and stride=0 expanded
+    ref_bthd = torch.randn(2, 8, 4, 16).transpose(1, 2)
+    assert _is_non_overlapping_and_dense(ref_bthd)
+    out_bthd = _canonicalize_like(src_bhtd, ref_bthd)
+    assert out_bthd.stride() == torch.empty_like(ref_bthd).stride()
+    assert torch.equal(out_bthd, src_bhtd)
+
+    assert _is_non_overlapping_and_dense(torch.randn(1, 1, 1, 1))
+    assert _is_non_overlapping_and_dense(torch.randn(0, 4, 8, 16))
+    ref_slice = torch.randn(2, 4, 16, 16)[:, :, ::2, :]
+    ref_exp = torch.randn(2, 1, 8, 16).expand(2, 4, 8, 16)
+    assert not _is_non_overlapping_and_dense(ref_slice)
+    assert not _is_non_overlapping_and_dense(ref_exp)
+    for bad_ref in (ref_slice, ref_exp):
+        c_bad = _canonicalize_like(bad_ref.clone(), bad_ref)
+        assert c_bad.stride() == torch.empty_like(bad_ref).stride()
+        assert _is_non_overlapping_and_dense(c_bad)
+        assert torch.equal(c_bad, bad_ref)
+
+    # 2. torch.library.opcheck on _gqa_lse_sink_attn_{fwd,bwd}_op + post_attn_{fwd,bwd}_op
+    # covering BTHD-transposed, BHTD-contiguous (hits src.stride()==ref.stride()), and T=1/H=1.
+    for B, H, H_kv, T, D in ((2, 4, 2, 8, 16), (2, 1, 1, 1, 16)):
+        sm_scale = 1.0 / math.sqrt(float(D))
+        grads_by_layout: dict[str, tuple[torch.Tensor, ...]] = {}
+        for layout in ("bthd", "bhtd"):
+            torch.manual_seed(208)
+            if layout == "bthd":
+                q0 = torch.randn(B, T, H, D).transpose(1, 2) * 0.25
+                k0 = torch.randn(B, T, H_kv, D).transpose(1, 2) * 0.25
+                v0 = torch.randn(B, T, H_kv, D).transpose(1, 2) * 0.25
+                go0 = torch.randn(B, T, H, D).transpose(1, 2) * 0.25
+            else:
+                q0 = torch.randn(B, T, H, D).transpose(1, 2).contiguous() * 0.25
+                k0 = torch.randn(B, T, H_kv, D).transpose(1, 2).contiguous() * 0.25
+                v0 = torch.randn(B, T, H_kv, D).transpose(1, 2).contiguous() * 0.25
+                go0 = torch.randn(B, T, H, D).transpose(1, 2).contiguous() * 0.25
+            sink0 = torch.randn(H) * 0.2
+
+            # opcheck on fwd (with autograd -> invokes _gqa_lse_sink_attn_bwd_op)
+            q_g = q0.detach().clone().requires_grad_(True)
+            k_g = k0.detach().clone().requires_grad_(True)
+            v_g = v0.detach().clone().requires_grad_(True)
+            s_g = sink0.detach().clone().requires_grad_(True)
+            torch.library.opcheck(
+                _gqa_lse_sink_attn_fwd_op,
+                (q_g, k_g, v_g, s_g, True, sm_scale, _GQA_LSE_BACKEND_TRITON),
+            )
+
+            # Direct opcheck on _gqa_lse_sink_attn_bwd_op (explicitly hits _canonicalize_like!)
+            out_s, lse_s = _gqa_lse_sink_attn_fwd_op(
+                q0, k0, v0, sink0, True, sm_scale, _GQA_LSE_BACKEND_TRITON
+            )
+            torch.library.opcheck(
+                _gqa_lse_sink_attn_bwd_op,
+                (
+                    go0,
+                    q0,
+                    k0,
+                    v0,
+                    out_s,
+                    lse_s,
+                    sink0,
+                    True,
+                    sm_scale,
+                    _GQA_LSE_BACKEND_TRITON,
+                    True,
+                    True,
+                    True,
+                    True,
+                ),
+            )
+
+            # opcheck on promoted A2 _gqa_lse_sink_post_attn_{fwd,bwd}_op
+            prev_p = torch.randn(B, H, T, D) * 0.2
+            eras = torch.randn(H) * 0.2
+            gl = torch.randn(B, T, H) * 0.2
+            gb = torch.randn(H) * 0.2
+            dy_bt = torch.randn(B, T, H * D) * 0.2
+            dp_ext = torch.randn(B, H, T, D) * 0.2
+            torch.library.opcheck(
+                _gqa_lse_sink_post_attn_fwd_op,
+                (
+                    q0.detach().clone().requires_grad_(True),
+                    k0.detach().clone().requires_grad_(True),
+                    v0.detach().clone().requires_grad_(True),
+                    sink0.detach().clone().requires_grad_(True),
+                    prev_p.detach().clone().requires_grad_(True),
+                    eras.detach().clone().requires_grad_(True),
+                    gl.detach().clone().requires_grad_(True),
+                    gb.detach().clone().requires_grad_(True),
+                    True,
+                    sm_scale,
+                    _GQA_LSE_BACKEND_TRITON,
+                    True,
+                    True,
+                    True,
+                    True,
+                    1e-6,
+                ),
+            )
+            _, a2_os, a2_lse, a2_pc, a2_rstd = _gqa_lse_sink_post_attn_fwd_op(
+                q0,
+                k0,
+                v0,
+                sink0,
+                prev_p,
+                eras,
+                gl,
+                gb,
+                True,
+                sm_scale,
+                _GQA_LSE_BACKEND_TRITON,
+                True,
+                True,
+                True,
+                True,
+                1e-6,
+            )
+            torch.library.opcheck(
+                _gqa_lse_sink_post_attn_bwd_op,
+                (
+                    dy_bt,
+                    dp_ext,
+                    q0,
+                    k0,
+                    v0,
+                    sink0,
+                    a2_os,
+                    a2_lse,
+                    a2_pc,
+                    a2_rstd,
+                    prev_p,
+                    eras,
+                    gl,
+                    gb,
+                    True,
+                    sm_scale,
+                    _GQA_LSE_BACKEND_TRITON,
+                    True,
+                    True,
+                    True,
+                    True,
+                    True,
+                    True,
+                    True,
+                    True,
+                    True,
+                    True,
+                    True,
+                    True,
+                    True,
+                    True,
+                    1e-6,
+                ),
+            )
+
+            # 3. Eager _gqa_lse_sink_attn_fwd_op + .backward() parity & stride check
+            qe = q0.detach().clone().requires_grad_(True)
+            ke = k0.detach().clone().requires_grad_(True)
+            ve = v0.detach().clone().requires_grad_(True)
+            se = sink0.detach().clone().requires_grad_(True)
+            oe, _ = _gqa_lse_sink_attn_fwd_op(
+                qe, ke, ve, se, True, sm_scale, _GQA_LSE_BACKEND_TRITON
+            )
+            assert oe.stride() == torch.empty_like(qe).stride()
+            (oe * go0).sum().backward()
+            assert qe.grad is not None and ke.grad is not None and ve.grad is not None and se.grad is not None
+            assert qe.grad.stride() == torch.empty_like(qe).stride()
+            assert ke.grad.stride() == torch.empty_like(ke).stride()
+            assert ve.grad.stride() == torch.empty_like(ve).stride()
+            assert all(torch.isfinite(g).all() for g in (qe.grad, ke.grad, ve.grad, se.grad))
+            grads_by_layout[layout] = (oe.detach(), qe.grad.detach(), ke.grad.detach(), ve.grad.detach(), se.grad.detach())
+
+        for t_bthd, t_bhtd in zip(grads_by_layout["bthd"], grads_by_layout["bhtd"]):
+            assert torch.allclose(t_bthd, t_bhtd, atol=1e-5, rtol=1e-5)
+
+    # 4. torch.compile(backend="inductor") fwd+bwd on tiny looped_engram_50m_v5
+    # for BOTH (B=2, T=1, H=1) and (B=2, T=8, H=4)
+    for label, B, T, H, H_kv, D_model in (
+        ("T1_H1", 2, 1, 1, 1, 32),
+        ("B2_T8_H4", 2, 8, 4, 2, 64),
+    ):
+        torch._dynamo.reset()
+        cfg = _tiny_v5_cfg(
+            dim=D_model,
+            d_emb=16,
+            d_ff=D_model * 2,
+            n_heads=H,
+            n_kv_heads=H_kv,
+            default_num_loops=2,
+            max_loops=2,
+            use_fused_ops=True,
+            engram_dropout=0.0,
+            loop_mtp_weight=0.0 if T == 1 else 0.05,
+            dispersion_loss_weight=0.002,
+        )
+        m_eager = build_model(cfg, load_canon_from_tokenizer=False).train()
+        m_comp = copy.deepcopy(m_eager).train()
+        compiled = torch.compile(m_comp, backend="inductor")
+        x_in = torch.randint(2, cfg.vocab_size, (B, T))
+        tgt_in = torch.randint(2, cfg.vocab_size, (B, T))
+
+        torch.manual_seed(308)
+        out_e = m_eager(x_in, targets=tgt_in)
+        torch.manual_seed(308)
+        out_c = compiled(x_in, targets=tgt_in)
+        assert out_e.loss is not None and out_c.loss is not None
+        assert torch.isfinite(out_c.loss), f"{label}: non-finite compiled loss"
+        assert torch.allclose(out_c.loss, out_e.loss, atol=1e-4, rtol=1e-3), (
+            f"{label}: inductor loss {out_c.loss.item()} vs eager {out_e.loss.item()}"
+        )
+        out_e.loss.backward()
+        out_c.loss.backward()
+        nz_grads = 0
+        for (n, pe), (_, pc) in zip(m_eager.named_parameters(), m_comp.named_parameters()):
+            if pe.grad is None and pc.grad is None:
+                continue
+            assert pe.grad is not None and pc.grad is not None, f"{label}: grad presence mismatch on {n}"
+            assert torch.isfinite(pc.grad).all(), f"{label}: non-finite grad on {n}"
+            if pc.grad.abs().max().item() > 0.0:
+                nz_grads += 1
+            assert torch.allclose(pc.grad, pe.grad, atol=1e-3, rtol=1e-2), (
+                f"{label}: inductor grad mismatch on {n}"
+            )
+        assert nz_grads > 0, f"{label}: expected nonzero grads under inductor"
+    torch._dynamo.reset()
+
+
+
+

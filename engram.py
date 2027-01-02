@@ -30,6 +30,7 @@ from fused_ops import (
     fused_ple_residual,
     fused_post_norm_add_rms_norm,
     fused_post_norm_olt_add_rms_norm,
+    fused_rms_norm,
     ple_residual_ref,
 )
 
@@ -104,12 +105,15 @@ def _compute_eot_mask(
 
 
 class _EngramRMSNorm(nn.Module):
-    def __init__(self, dim: int, eps: float = 1e-6) -> None:
+    def __init__(self, dim: int, eps: float = 1e-6, use_fused_ops: bool = False) -> None:
         super().__init__()
         self.eps = float(eps)
+        self.use_fused_ops = bool(use_fused_ops)
         self.weight = nn.Parameter(torch.ones(dim))
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
+        if self.use_fused_ops:
+            return fused_rms_norm(x, self.weight, self.eps)
         w = self.weight if self.weight.dtype == x.dtype else self.weight.to(dtype=x.dtype)
         with torch.amp.autocast(device_type=x.device.type, enabled=False):
             return F.rms_norm(x, (w.shape[0],), w, self.eps)
@@ -333,8 +337,8 @@ class EngramGate(nn.Module):
 
         self.k_proj = nn.Linear(engram_dim, dim, bias=False)
         self.v_proj = nn.Linear(engram_dim, dim, bias=False)
-        self.h_norm = _EngramRMSNorm(dim, eps=norm_eps)
-        self.k_norm = _EngramRMSNorm(dim, eps=norm_eps)
+        self.h_norm = _EngramRMSNorm(dim, eps=norm_eps, use_fused_ops=self.use_fused_ops)
+        self.k_norm = _EngramRMSNorm(dim, eps=norm_eps, use_fused_ops=self.use_fused_ops)
         self.dw_conv = nn.Conv1d(
             in_channels=dim,
             out_channels=dim,
@@ -810,11 +814,13 @@ class EngramPLESite(nn.Module):
         self.pre_proj = bool(pre_proj)
         self.inv_sqrt_e = 1.0 / math.sqrt(max(1, self.engram_dim))
 
-        self.h_norm = _EngramRMSNorm(dim, eps=norm_eps)
+        self.h_norm = _EngramRMSNorm(dim, eps=norm_eps, use_fused_ops=self.use_fused_ops)
         if self.pre_proj:
             self.gate_proj = nn.Linear(dim, engram_dim, bias=True)
             self.out_proj = nn.Linear(engram_dim, dim, bias=False)
-            self.out_norm: Optional[_EngramRMSNorm] = _EngramRMSNorm(dim, eps=norm_eps)
+            self.out_norm: Optional[_EngramRMSNorm] = _EngramRMSNorm(
+                dim, eps=norm_eps, use_fused_ops=self.use_fused_ops
+            )
         else:
             self.gate_proj = nn.Linear(dim, dim, bias=True)
             self.out_proj = nn.Linear(engram_dim, dim, bias=False)
@@ -912,24 +918,62 @@ class EngramPLESite(nn.Module):
             g = F.gelu(self.gate_proj(h_n))
             out = self.out_proj(g * v_h)
             if self.out_norm is not None:
-                out = self.out_norm(out)
-            if isinstance(gamma, torch.Tensor):
-                out = out * gamma.to(dtype=out.dtype)
-            elif gamma != 1.0:
-                out = out * gamma
+                w_out = self.out_norm.weight
+                if isinstance(gamma, torch.Tensor) and gamma.ndim > 0:
+                    out = self.out_norm(out) * gamma.to(dtype=out.dtype)
+                else:
+                    if isinstance(gamma, torch.Tensor):
+                        w_c_dtype = (
+                            torch.float64
+                            if (
+                                w_out.dtype == torch.float64
+                                or out.dtype == torch.float64
+                                or gamma.dtype == torch.float64
+                            )
+                            else torch.float32
+                        )
+                        w_eff = w_out.to(dtype=w_c_dtype) * gamma.to(
+                            device=w_out.device, dtype=w_c_dtype
+                        )
+                    elif gamma != 1.0:
+                        w_eff = w_out * float(gamma)
+                    else:
+                        w_eff = w_out
+                    if self.use_fused_ops:
+                        out = fused_rms_norm(out, w_eff, self.out_norm.eps)
+                    else:
+                        w_cast = w_eff if w_eff.dtype == out.dtype else w_eff.to(dtype=out.dtype)
+                        with torch.amp.autocast(device_type=out.device.type, enabled=False):
+                            out = F.rms_norm(out, (w_cast.shape[0],), w_cast, self.out_norm.eps)
+            else:
+                if isinstance(gamma, torch.Tensor):
+                    out = out * gamma.to(dtype=out.dtype)
+                elif gamma != 1.0:
+                    out = out * gamma
             return out, h
 
         # Pass 2B: fused sigmoid(gate_proj(h_n)) * v * gamma (Triton on CUDA, eager
         # fallback). P0-4 fix: gate behind self.use_fused_ops so --no-fused-ops
         # actually disables the fused path (previously the call was unconditional).
         if isinstance(gamma, torch.Tensor):
-            out = ple_residual_ref(
-                h_n,
-                v_h,
-                self.gate_proj.weight,
-                self.gate_proj.bias,
-                1.0,
-            ) * gamma.to(dtype=h_n.dtype)
+            if self.use_fused_ops:
+                out = fused_ple_residual(
+                    h_n,
+                    v_h,
+                    self.gate_proj.weight,
+                    self.gate_proj.bias,
+                    1.0,
+                    save_gate=self.save_gate,
+                    save_gate_fp16=self.save_gate_fp16,
+                ) * gamma.to(dtype=h_n.dtype)
+            else:
+                out = ple_residual_ref(
+                    h_n,
+                    v_h,
+                    self.gate_proj.weight,
+                    self.gate_proj.bias,
+                    1.0,
+                ) * gamma.to(dtype=h_n.dtype)
         elif self.use_fused_ops:
             out = fused_ple_residual(
                 h_n,
