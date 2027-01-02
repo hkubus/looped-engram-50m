@@ -477,8 +477,9 @@ def test_ground_truth_extractors():
     # metamath: gold from the response's own answer tail.
     assert p3._gt_metamath({"response": "steps. the answer is 42"}) == ("gsm8k", "42")
     assert p3._gt_metamath({"response": "no answer here"}) is None
-    # orca: numeric result at the end of the answer field.
-    assert p3._gt_orca_math({"answer": "explanation ending in 12"}) == ("gsm8k", "12")
+    # orca: strict explicit final-answer marker only (no no-marker tail fallback).
+    assert p3._gt_orca_math({"answer": "explanation. The answer is: 12."}) == ("gsm8k", "12")
+    assert p3._gt_orca_math({"answer": "explanation ending in 12"}) is None
     assert p3._gt_orca_math({"answer": "no number"}) is None
     # openmath: boxed solution contradicting expected_answer is the key case.
     task, gold = p3._gt_openmath(
@@ -541,8 +542,8 @@ def test_verify_outcomes_passes_matching_answers():
     rec4, _, _ = p3.format_openr1_row(row4, tok)
     ok4, _, _ = _verify(rec4, "openr1_math", row4)
     assert ok4 is True
-    # orca: appended #### matches the answer-field number -> pass.
-    row5 = {"question": "q?", "answer": "explanation ending in 12"}
+    # orca: appended #### matches the explicit-marker answer-field number -> pass.
+    row5 = {"question": "q?", "answer": "explanation. The answer is: 12."}
     rec5, _, _ = p3.format_orca_math_row(row5, tok)
     ok5, _, _ = _verify(rec5, "orca_math", row5)
     assert ok5 is True
@@ -571,7 +572,7 @@ def test_verify_outcomes_no_gold_and_no_gt_source():
 def test_build_stage_dataset_verify_outcomes_integration(tmp_path: Path, monkeypatch):
     tok = _WordTokenizer()
     orca_rows = [
-        {"question": "q1?", "answer": "workings ending in 12"},   # pass
+        {"question": "q1?", "answer": "workings. The answer is: 12."},  # pass
         {"question": "q2?", "answer": "no numeric result here"},  # no gold -> drop
     ]
     openmath_rows = [

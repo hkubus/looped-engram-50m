@@ -671,7 +671,7 @@ def test_raw_replay_sentence_boundary_truncation_and_single_eos(tmp_path):
     assert len(rows) == 1
     text = rows[0]["raw_text"]
     assert text.count("<|endoftext|>") == 1
-    body = text[: -len(" <|endoftext|>")]
+    body = text[: -len("<|endoftext|>")]
     assert body.endswith("."), body
     assert body.endswith("here."), body
     assert p3.count_tokens(tok, text) <= 10

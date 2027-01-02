@@ -269,7 +269,7 @@ def test_math_format_think_wraps_all_math_rows_consistently():
     mm = {"query": "Natalia sold 48 clips in April and half as many in May. How many total?",
           "response": "Natalia sold 48/2 = 24 clips in May. 48+24=72. The answer is: 72"}
     orca = {"question": "Jungkook is 5th place. How many finished faster?",
-            "answer": "If Jungkook is 5th, then 4 people finished faster."}
+            "answer": "If Jungkook is 5th, then 4 people finished faster. #### 4"}
     gsm = {"question": "John has 3 apples and buys 2 more. How many?",
            "answer": "He has 3, then buys 2, so 3 + 2 = 5.\n#### 5"}
     svamp = {"Body": "Tom had 45 marbles. ", "Question": "He lost 12. How many left?",

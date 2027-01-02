@@ -399,7 +399,8 @@ def test_sft_kl_anchor_step0_zero_compensation_logging_and_recipe(tmp_path: Path
     assert row["kl_anchor_weight_effective"] == pytest.approx(0.0, abs=1e-4)
     assert row["kl_anchor_grad_norm"] == pytest.approx(0.0, abs=1e-4)
     ckpt = torch.load(out / "ckpt_final.pt", map_location="cpu", weights_only=False)
-    assert ckpt["config"]["engram_dropout"] == pytest.approx(0.0)
+    # P1: student keeps its configured engram_dropout; only the anchor ref is 0.0.
+    assert ckpt["config"]["engram_dropout"] == pytest.approx(0.1)
     assert ckpt["kl_anchor_meta"]["effective_weight"] == pytest.approx(0.2)
     assert ckpt["kl_anchor_meta"]["dropout"] == pytest.approx(0.0)
     assert ckpt["kl_anchor_every"] == 2
@@ -594,8 +595,8 @@ def test_pref_dpo_run_persists_ref_and_resume_guard(tmp_path: Path):
     assert ckpt["pref_meta"]["ref_ckpt"] == str(ref_ckpt)
     assert ckpt["pref_meta"]["dropout"] == pytest.approx(0.0)
     assert ckpt["pref_meta"]["eval"] is True
-    # Dropout was disabled for preference scoring (compiled into cfg/meta).
-    assert ckpt["config"]["engram_dropout"] == pytest.approx(0.0)
+    # Student keeps dropout; only the preference reference uses dropout=0 eval.
+    assert ckpt["config"]["engram_dropout"] == pytest.approx(0.1)
     row = json.loads((out / "metrics_sft.jsonl").read_text().splitlines()[0])
     assert row["pref_beta"] == pytest.approx(0.1)
 
