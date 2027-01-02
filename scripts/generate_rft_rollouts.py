@@ -24,11 +24,11 @@ Design notes:
     and evaluation. Batched right-padded full-forward sampling
     (`generate_batch_rollouts`) keeps the GPU busy; causal attention makes
     right-padding exact. Decode is memory-safe: only active rows are forwarded
-    under `torch.inference_mode()` with `return_logits=False,
+    under `torch.no_grad()` with `return_logits=False,
     return_final_hidden=True`, and only the `(len(active), d_emb)` last-token
-    hidden states (plus `final_quad_hidden` when present) are projected to logits
-    via `model._project_logits_from_emb` — no full-sequence `(B, T, V)` logits
-    tensor is ever allocated. Rollouts are decoded with
+    hidden states (plus `final_quad_hidden` and `final_normed_hidden` when present)
+    are projected to logits via `model._project_logits_from_emb` — no full-sequence
+    `(B, T, V)` logits tensor is ever allocated. Rollouts are decoded with
     `skip_special_tokens=False` (matching `eval_reasoning.py`) so leaked special
     tokens stay visible to the trajectory filter.
   - Trajectory filter reuses the Stage 3 hygiene suite
@@ -1052,29 +1052,167 @@ def filter_prompt_rollouts(
 # Batched rollout generation (GPU-ready)
 # ---------------------------------------------------------------------------
 
+def _unwrap_model(model):
+    cur = model
+    while hasattr(cur, "_orig_mod") or hasattr(cur, "module"):
+        if hasattr(cur, "_orig_mod"):
+            cur = cur._orig_mod
+        elif hasattr(cur, "module"):
+            cur = cur.module
+        else:
+            break
+    return cur
+
+
+def _prepare_model_for_inference(model) -> None:
+    """Finalize an inference-loaded checkpoint: fold HadaSmooth offline once and
+    disable training-only Engram frequency masking / running-EMA updates."""
+    raw = _unwrap_model(model)
+    if bool(getattr(raw, "use_hadasmooth", False)) and callable(
+        getattr(raw, "fold_hadasmooth_offline", None)
+    ):
+        raw.fold_hadasmooth_offline()
+    eng = getattr(raw, "engram_table", None)
+    if eng is not None:
+        if callable(getattr(eng, "set_freq_mask_active", None)):
+            eng.set_freq_mask_active(False)
+        if callable(getattr(eng, "set_ema_update_active", None)):
+            eng.set_ema_update_active(False)
+    if callable(getattr(raw, "set_freq_mask_active", None)):
+        raw.set_freq_mask_active(False)
+    if callable(getattr(raw, "set_ema_update_active", None)):
+        raw.set_ema_update_active(False)
+
+
 def _forward_params(model) -> Any:
     import inspect
 
+    for target in (model, _unwrap_model(model)):
+        fwd = getattr(target, "forward", None)
+        if fwd is None:
+            continue
+        try:
+            params = inspect.signature(fwd).parameters
+            if params:
+                return params
+        except (TypeError, ValueError, AttributeError):
+            continue
+    return {}
+
+
+def _resolve_proj_fn(model):
+    proj = getattr(model, "_project_logits_from_emb", None)
+    if callable(proj):
+        return proj
+    raw_proj = getattr(_unwrap_model(model), "_project_logits_from_emb", None)
+    return raw_proj if callable(raw_proj) else None
+
+
+def _has_shortlist_head(model) -> bool:
+    return getattr(_unwrap_model(model), "head_shortlist", None) is not None
+
+
+def _supports_normed_h_projection(model) -> bool:
+    import inspect
+
+    proj = _resolve_proj_fn(model)
+    if not callable(proj):
+        return False
     try:
-        return inspect.signature(model.forward).parameters
-    except (TypeError, ValueError, AttributeError):
-        return {}
+        return "normed_h" in inspect.signature(proj).parameters
+    except (TypeError, ValueError):
+        return False
+
+
+def _shortlist_projection_ok(model) -> bool:
+    if not _has_shortlist_head(model):
+        return True
+    try:
+        from model import ModelOutput
+
+        has_field = "final_normed_hidden" in getattr(ModelOutput, "__dataclass_fields__", {})
+    except Exception:
+        has_field = True
+    return bool(has_field and _supports_normed_h_projection(model))
+
+
+def _resolve_autocast_ctx(autocast_ctx: Any, device: Any, compute_dtype: Any):
+    from contextlib import nullcontext
+    import torch
+
+    if autocast_ctx is not None and autocast_ctx is not nullcontext:
+        return autocast_ctx
+    if (
+        getattr(device, "type", "") == "cuda"
+        and compute_dtype in (torch.bfloat16, torch.float16)
+    ):
+        return lambda: torch.amp.autocast(device_type="cuda", dtype=compute_dtype)
+    return nullcontext
+
+
+def _runner_accepts_kwarg(fn, kw_name: str) -> bool:
+    import inspect
+
+    try:
+        params = inspect.signature(fn).parameters
+    except (TypeError, ValueError):
+        return False
+    return kw_name in params or any(
+        p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()
+    )
+
+
+def _build_decode_runner(
+    model,
+    *,
+    device: Any,
+    max_seq_len: int,
+    compute_dtype: Any = None,
+    decode_max_kv_bytes: Optional[int] = None,
+    enabled: bool = True,
+):
+    """Build a CUDAGraphDecodeRunner when compatible, forwarding dtype and
+    max_kv_bytes only when accepted by the runner signature."""
+    import inspect
+
+    try:
+        from model import CUDAGraphDecodeRunner
+    except Exception:
+        return None
+    if not CUDAGraphDecodeRunner.is_model_compatible(model):
+        return None
+    runner_kw: dict[str, Any] = {
+        "enabled": bool(enabled),
+        "device": device,
+        "max_seq_len": int(max_seq_len),
+    }
+    try:
+        sig_params = inspect.signature(CUDAGraphDecodeRunner.__init__).parameters
+    except (TypeError, ValueError):
+        sig_params = {}
+    if compute_dtype is not None and "dtype" in sig_params:
+        runner_kw["dtype"] = compute_dtype
+    if decode_max_kv_bytes is not None and "max_kv_bytes" in sig_params:
+        runner_kw["max_kv_bytes"] = int(decode_max_kv_bytes)
+    try:
+        return CUDAGraphDecodeRunner(model, **runner_kw)
+    except Exception:
+        return None
 
 
 def _supports_hidden_logits_path(model) -> bool:
     """True when the model can return final hidden states instead of full logits.
 
     Mirrors the capability probe in `eval_reasoning._generate_custom_exact_batch`,
-    but WITHOUT excluding Quad-RBF heads: `LoopedTransformer.forward` returns
-    `final_quad_hidden` alongside `final_hidden` when `return_final_hidden=True`
-    (model.py), and `_project_logits_from_emb(h_emb, q_emb)` reproduces the exact
-    full-forward logits for both plain and Quad-RBF heads.
+    including Quad-RBF (`final_quad_hidden`) and TieredQuadHead (`head_shortlist`
+    + `final_normed_hidden` + `normed_h` kwarg on `_project_logits_from_emb`).
     """
     params = _forward_params(model)
     return (
         "return_logits" in params
         and "return_final_hidden" in params
-        and callable(getattr(model, "_project_logits_from_emb", None))
+        and callable(_resolve_proj_fn(model))
+        and _shortlist_projection_ok(model)
     )
 
 
@@ -1086,7 +1224,8 @@ def _supports_kv_cache_path(model) -> bool:
         and "past_key_values" in params
         and "return_logits" in params
         and "return_final_hidden" in params
-        and callable(getattr(model, "_project_logits_from_emb", None))
+        and callable(_resolve_proj_fn(model))
+        and _shortlist_projection_ok(model)
     )
 
 
@@ -1142,6 +1281,8 @@ def _generate_fallback_group(
     device: Any,
     max_seq_len: int,
     hidden_path: bool,
+    compute_dtype: Any = None,
+    autocast_ctx: Any = None,
 ) -> dict[int, list[int]]:
     """Original full-forward batched decode path (exact fallback, drops finished rows)."""
     import torch
@@ -1153,6 +1294,10 @@ def _generate_fallback_group(
     seqs = [list(flat_prompts[r]) for r in row_indices]
     generated: list[list[int]] = [[] for _ in row_indices]
     finished = [False] * len(row_indices)
+    has_shortlist = _has_shortlist_head(model)
+    proj_fn = _resolve_proj_fn(model)
+    eff_autocast = _resolve_autocast_ctx(autocast_ctx, device, compute_dtype)
+    chat_mod = __import__("chat")
 
     for _step in range(max(0, int(max_new_tokens))):
         active_local = [i for i in range(len(row_indices)) if not finished[i] and seqs[i]]
@@ -1180,9 +1325,10 @@ def _generate_fallback_group(
             [len(seqs[i]) - 1 for i in active_local], dtype=torch_mod.long, device=device
         )
 
-        with torch_mod.inference_mode():
+        # Use no_grad() rather than inference_mode() so _quad_w_h2_cache stays active.
+        with torch_mod.no_grad(), eff_autocast():
             step_logits = None
-            if hidden_path:
+            if hidden_path and callable(proj_fn):
                 out = model(
                     input_ids,
                     num_loops=r_value,
@@ -1194,7 +1340,19 @@ def _generate_fallback_group(
                     h_last = final_hidden[rows_t, pos_t]
                     quad_hidden = getattr(out, "final_quad_hidden", None)
                     q_last = quad_hidden[rows_t, pos_t] if quad_hidden is not None else None
-                    step_logits = model._project_logits_from_emb(h_last, q_last)
+                    normed_hidden = (
+                        getattr(out, "final_normed_hidden", None) if has_shortlist else None
+                    )
+                    if has_shortlist and normed_hidden is None:
+                        raise RuntimeError(
+                            "TieredQuadHead (head_shortlist) requires ModelOutput.final_normed_hidden"
+                        )
+                    n_last = normed_hidden[rows_t, pos_t] if normed_hidden is not None else None
+                    step_logits = proj_fn(
+                        h_last,
+                        q_last,
+                        **({"normed_h": n_last} if n_last is not None else {}),
+                    )
             if step_logits is None:
                 out = model(input_ids, num_loops=r_value)
                 full = getattr(out, "logits", None)
@@ -1207,7 +1365,7 @@ def _generate_fallback_group(
                 step_logits = full[rows_t, pos_t]
 
         toks = _sample_token_batch(
-            __import__("chat"),
+            chat_mod,
             step_logits,
             [generated[i] for i in active_local],
             temperature=temperature,
@@ -1244,20 +1402,27 @@ def _generate_kv_group(
     device: Any,
     max_seq_len: int,
     decode_runner: Any = None,
+    compute_dtype: Any = None,
+    autocast_ctx: Any = None,
+    allow_left_pad: bool = False,
+    prefix_share_prefill: bool = False,
 ) -> dict[int, list[int]]:
-    """KV-cached prefill + T=1 decode group (P1-15).
+    """KV-cached prefill + T=1 decode group (P1-15 / P1-16).
 
-    All rows in `row_indices` must share the exact same prompt length (callers
-    bucket by length), which keeps prefill/decode exact with no padding mask
-    ambiguity and avoids the O(T^2) full-sequence recompute loop (328x fewer
-    position-forwards at P=200/T=512). Uses `LoopedKVCache` eagerly or
-    `CUDAGraphDecodeRunner` when supplied, plus batched `chat.sample_next_token_batch`.
+    Supports both exact-length groups and left-padded mixed-length bins (when
+    `allow_left_pad=True` and the model's `forward` accepts `attention_mask`),
+    plus `prefix_share_prefill` (single B=1 prefill expanded across identical
+    prompt rows). Uses `LoopedKVCache` eagerly or `CUDAGraphDecodeRunner` when
+    supplied, under `torch.no_grad()` + `autocast_ctx` so `_quad_w_h2_cache`
+    remains active and BF16/FP16 execution matches inference dtype.
     """
+    from contextlib import nullcontext
     import torch
 
     if not row_indices:
         return {}
-    prompt_len = len(flat_prompts[row_indices[0]])
+    seqs = [list(flat_prompts[r]) for r in row_indices]
+    prompt_len = max(len(s) for s in seqs)
     if prompt_len <= 0:
         return {r: [] for r in row_indices}
     steps = min(int(max_new_tokens), max(0, int(max_seq_len) - int(prompt_len)))
@@ -1265,36 +1430,137 @@ def _generate_kv_group(
         return {r: [] for r in row_indices}
 
     bsz = len(row_indices)
-    seqs = [list(flat_prompts[r]) for r in row_indices]
     generated: list[list[int]] = [[] for _ in row_indices]
     finished = [False] * bsz
-    for i, ids in enumerate(seqs):
-        if len(ids) != prompt_len:
-            raise ValueError("KV cache group rows must share exact prompt length")
-
-    seq = torch.tensor(seqs, dtype=torch.long, device=device)
     params = _forward_params(model)
     supports_loops = "num_loops" in params
+    supports_attn_mask = "attention_mask" in params
+    left_pad = any(len(s) != prompt_len for s in seqs)
+    if left_pad and not (allow_left_pad and supports_attn_mask):
+        raise ValueError(
+            "KV cache group rows must share exact prompt length "
+            "(mixed lengths require allow_left_pad=True and attention_mask support)"
+        )
+    if left_pad:
+        seq = torch.tensor(
+            [[int(pad_id)] * (prompt_len - len(s)) + s for s in seqs],
+            dtype=torch.long,
+            device=device,
+        )
+        attn_mask: Optional[torch.Tensor] = torch.tensor(
+            [[0] * (prompt_len - len(s)) + [1] * len(s) for s in seqs],
+            dtype=torch.long,
+            device=device,
+        )
+    else:
+        seq = torch.tensor(seqs, dtype=torch.long, device=device)
+        attn_mask = None
+
+    has_shortlist = _has_shortlist_head(model)
+    proj_fn = _resolve_proj_fn(model)
+    if not callable(proj_fn):
+        raise RuntimeError("KV-cache path requires callable _project_logits_from_emb")
+    eff_autocast = _resolve_autocast_ctx(autocast_ctx, device, compute_dtype)
+    chat_mod = __import__("chat")
+
     past_kv = None
     step_inp = seq
+    step_valid_mask: Optional[torch.Tensor] = None
     use_runner = decode_runner is not None and bool(getattr(decode_runner, "compatible", True))
     if not use_runner:
         from model import LoopedKVCache
 
         past_kv = LoopedKVCache(max_seq_len=int(prompt_len) + int(steps))
 
-    for step_idx in range(steps):
-        with torch.inference_mode():
-            if use_runner:
-                if step_idx == 0:
-                    step_out = decode_runner.prefill(
-                        seq,
-                        max_new_tokens=steps,
-                        num_loops=(r_value if supports_loops else None),
-                        attention_mask=None,
+    # Optional prefix-shared prefill: when all rows in the group share an identical
+    # unpadded prompt, prefill once at B=1 and broadcast KV/conv/Engram state to bsz.
+    prefix_prefetched_logits: Optional[torch.Tensor] = None
+    if (
+        prefix_share_prefill
+        and bsz > 1
+        and (not left_pad)
+        and all(s == seqs[0] for s in seqs)
+    ):
+        if use_runner and callable(getattr(decode_runner, "prefill_prefix_shared", None)):
+            ps_kw: dict[str, Any] = {
+                "group_size": bsz,
+                "max_new_tokens": steps,
+                "num_loops": (r_value if supports_loops else None),
+            }
+            if compute_dtype is not None and _runner_accepts_kwarg(
+                decode_runner.prefill_prefix_shared, "dtype"
+            ):
+                ps_kw["dtype"] = compute_dtype
+            with torch.no_grad():
+                pref_out = decode_runner.prefill_prefix_shared(seq[:1], **ps_kw)
+            prefix_prefetched_logits = pref_out.logits
+            if prefix_prefetched_logits.dim() == 3:
+                prefix_prefetched_logits = prefix_prefetched_logits[:, -1, :]
+        elif (not use_runner) and past_kv is not None and callable(
+            getattr(past_kv, "expand_batch", None)
+        ):
+            with torch.no_grad(), eff_autocast():
+                pw_kw: dict[str, Any] = {
+                    "past_key_values": past_kv,
+                    "use_cache": True,
+                    "return_logits": False,
+                    "return_final_hidden": True,
+                }
+                if supports_loops:
+                    pw_kw["num_loops"] = r_value
+                pw_out = model(seq[:1], **pw_kw)
+                if getattr(pw_out, "past_key_values", None) is not None:
+                    past_kv = pw_out.past_key_values
+                final_hidden_1 = getattr(pw_out, "final_hidden", None)
+                if final_hidden_1 is None:
+                    raise RuntimeError(
+                        "KV-cache model returned no final_hidden; cannot decode"
                     )
+                h_last_1 = final_hidden_1[:, -1, :]
+                quad_hidden_1 = getattr(pw_out, "final_quad_hidden", None)
+                q_last_1 = quad_hidden_1[:, -1, :] if quad_hidden_1 is not None else None
+                normed_hidden_1 = (
+                    getattr(pw_out, "final_normed_hidden", None) if has_shortlist else None
+                )
+                if has_shortlist and normed_hidden_1 is None:
+                    raise RuntimeError(
+                        "TieredQuadHead (head_shortlist) requires ModelOutput.final_normed_hidden"
+                    )
+                n_last_1 = normed_hidden_1[:, -1, :] if normed_hidden_1 is not None else None
+                logits_1 = proj_fn(
+                    h_last_1,
+                    q_last_1,
+                    **({"normed_h": n_last_1} if n_last_1 is not None else {}),
+                )
+            past_kv = past_kv.expand_batch(bsz)
+            prefix_prefetched_logits = logits_1.expand(bsz, -1)
+
+    # When decode_runner is active it manages its own cache_enabled=False autocast
+    # inside capture/replay; otherwise enter autocast once around the decode loop.
+    loop_autocast = nullcontext() if use_runner else eff_autocast()
+    with torch.no_grad(), loop_autocast:
+        for step_idx in range(steps):
+            if step_idx == 0 and prefix_prefetched_logits is not None:
+                step_logits = prefix_prefetched_logits
+            elif use_runner:
+                if step_idx == 0:
+                    pref_kw: dict[str, Any] = {
+                        "max_new_tokens": steps,
+                        "num_loops": (r_value if supports_loops else None),
+                        "attention_mask": attn_mask,
+                    }
+                    if compute_dtype is not None and _runner_accepts_kwarg(
+                        decode_runner.prefill, "dtype"
+                    ):
+                        pref_kw["dtype"] = compute_dtype
+                    step_out = decode_runner.prefill(seq, **pref_kw)
                 else:
-                    step_out = decode_runner.decode_step(step_inp)
+                    dec_kw: dict[str, Any] = {}
+                    if left_pad and _runner_accepts_kwarg(
+                        decode_runner.decode_step, "valid_mask"
+                    ):
+                        dec_kw["valid_mask"] = step_valid_mask
+                    step_out = decode_runner.decode_step(step_inp, **dec_kw)
                 step_logits = step_out.logits
                 if step_logits.dim() == 3:
                     step_logits = step_logits[:, -1, :]
@@ -1307,6 +1573,8 @@ def _generate_kv_group(
                 }
                 if supports_loops:
                     kw["num_loops"] = r_value
+                if attn_mask is not None:
+                    kw["attention_mask"] = attn_mask
                 out = model(step_inp, **kw)
                 if getattr(out, "past_key_values", None) is not None:
                     past_kv = out.past_key_values
@@ -1318,38 +1586,68 @@ def _generate_kv_group(
                 h_last = final_hidden[:, -1, :]
                 quad_hidden = getattr(out, "final_quad_hidden", None)
                 q_last = quad_hidden[:, -1, :] if quad_hidden is not None else None
-                step_logits = model._project_logits_from_emb(h_last, q_last)
+                normed_hidden = (
+                    getattr(out, "final_normed_hidden", None) if has_shortlist else None
+                )
+                if has_shortlist and normed_hidden is None:
+                    raise RuntimeError(
+                        "TieredQuadHead (head_shortlist) requires ModelOutput.final_normed_hidden"
+                    )
+                n_last = normed_hidden[:, -1, :] if normed_hidden is not None else None
+                step_logits = proj_fn(
+                    h_last,
+                    q_last,
+                    **({"normed_h": n_last} if n_last is not None else {}),
+                )
 
-        toks = _sample_token_batch(
-            __import__("chat"),
-            step_logits,
-            generated,
-            temperature=temperature,
-            top_p=top_p,
-            top_k=top_k,
-            repetition_penalty=repetition_penalty,
-        )
-        next_ids: list[int] = []
-        for i in range(bsz):
-            if finished[i]:
-                next_ids.append(int(pad_id))
-                continue
-            tok = int(toks[i])
-            if tok in stop:
-                finished[i] = True
-                next_ids.append(int(pad_id))
-                continue
-            generated[i].append(tok)
-            if prompt_len + len(generated[i]) >= max_seq_len:
-                finished[i] = True
-                next_ids.append(int(pad_id))
-            else:
-                next_ids.append(tok)
-        if all(finished):
-            break
-        if step_idx + 1 >= steps:
-            break
-        step_inp = torch.tensor([[t] for t in next_ids], dtype=torch.long, device=device)
+            toks = _sample_token_batch(
+                chat_mod,
+                step_logits,
+                generated,
+                temperature=temperature,
+                top_p=top_p,
+                top_k=top_k,
+                repetition_penalty=repetition_penalty,
+            )
+            next_ids: list[int] = []
+            mask_col: list[int] = []
+            for i in range(bsz):
+                if finished[i]:
+                    next_ids.append(int(pad_id))
+                    mask_col.append(0)
+                    continue
+                tok = int(toks[i])
+                if tok in stop:
+                    finished[i] = True
+                    next_ids.append(int(pad_id))
+                    mask_col.append(0)
+                    continue
+                generated[i].append(tok)
+                if prompt_len + len(generated[i]) >= max_seq_len:
+                    finished[i] = True
+                    next_ids.append(int(pad_id))
+                    mask_col.append(0)
+                else:
+                    next_ids.append(tok)
+                    mask_col.append(1)
+            if all(finished):
+                break
+            if step_idx + 1 >= steps:
+                break
+            step_inp = torch.tensor([[t] for t in next_ids], dtype=torch.long, device=device)
+            if use_runner:
+                if left_pad:
+                    step_valid_mask = torch.tensor(
+                        mask_col, dtype=torch.bool, device=device
+                    ).unsqueeze(1)
+            elif attn_mask is not None:
+                attn_mask = torch.cat(
+                    [
+                        attn_mask,
+                        torch.tensor(mask_col, dtype=torch.long, device=device).unsqueeze(1),
+                    ],
+                    dim=1,
+                )
 
     return {row_indices[i]: generated[i] for i in range(bsz)}
 
@@ -1372,15 +1670,23 @@ def generate_batch_rollouts(
     device: Any = None,
     max_seq_len: int = 2048,
     use_cudagraph_decode: bool = True,
+    decode_runner: Any = None,
+    compute_dtype: Any = None,
+    autocast_ctx: Any = None,
+    allow_left_pad: bool = True,
+    length_bin_tokens: int = 256,
+    prefix_share_prefill: bool = True,
+    decode_max_kv_bytes: Optional[int] = None,
 ) -> Any:
     """Sample `num_samples` continuations per prompt with batched decode.
 
-    P1-15: uses a KV-cached prefill + T=1 decode path (`LoopedKVCache` /
-    `CUDAGraphDecodeRunner`) with batched sampling (`chat.sample_next_token_batch`)
+    P1-15/P1-16: uses a KV-cached prefill + T=1 decode path (`LoopedKVCache` /
+    `CUDAGraphDecodeRunner`) with left-padded length binning, optional
+    `prefix_share_prefill`, and batched sampling (`chat.sample_next_token_batch`)
     whenever the model supports cache + hidden-state projection; otherwise falls
     back to the exact full-forward active-row path. `num_loops_per_rollout`
     (length len(batch_prompt_ids) * num_samples) enables per-rollout mixed-R
-    generation; rows are bucketed by (R, prompt_length) so each forward runs one
+    generation; rows are bucketed by R (and length bin) so each forward runs one
     consistent `num_loops`. Returns per-prompt lists of token-id lists; with
     `return_rollout_loops=True` returns `(results, loops_per_prompt)`.
     """
@@ -1393,6 +1699,7 @@ def generate_batch_rollouts(
     device = device or torch.device("cpu")
     hidden_path = _supports_hidden_logits_path(model)
     kv_path = _supports_kv_cache_path(model)
+    supports_attn_mask = "attention_mask" in _forward_params(model)
     n_prompts = len(batch_prompt_ids)
     n_rows = n_prompts * num_samples
 
@@ -1416,45 +1723,68 @@ def generate_batch_rollouts(
 
     out_flat: list[list[int]] = [[] for _ in range(n_rows)]
 
-    # Optional CUDAGraph runner on CUDA (one runner shared across R/length buckets).
-    decode_runner = None
+    # Optional CUDAGraph runner on CUDA (reuses caller-supplied runner across chunks).
+    active_runner = decode_runner
     if (
-        kv_path
+        active_runner is None
+        and kv_path
         and use_cudagraph_decode
         and getattr(device, "type", "") == "cuda"
     ):
-        try:
-            from model import CUDAGraphDecodeRunner
+        active_runner = _build_decode_runner(
+            model,
+            device=device,
+            max_seq_len=max_seq_len,
+            compute_dtype=compute_dtype,
+            decode_max_kv_bytes=decode_max_kv_bytes,
+            enabled=True,
+        )
 
-            if CUDAGraphDecodeRunner.is_model_compatible(model):
-                decode_runner = CUDAGraphDecodeRunner(
-                    model,
-                    enabled=True,
-                    device=device,
-                    max_seq_len=max_seq_len,
-                )
-        except Exception:
-            decode_runner = None
+    eff_autocast = _resolve_autocast_ctx(autocast_ctx, device, compute_dtype)
 
     # Group rows by R bucket, preserving original row order within each bucket.
     r_buckets: dict[Optional[int], list[int]] = {}
     for r_idx, r_val in enumerate(row_loops):
         r_buckets.setdefault(r_val, []).append(r_idx)
 
+    use_left_pad_bins = bool(
+        allow_left_pad and supports_attn_mask and int(length_bin_tokens) > 0
+    )
+
     for r_val, idxs in r_buckets.items():
         if kv_path:
-            # Bucket further by exact prompt length (keeps cached decode exact).
-            by_len: dict[int, list[int]] = {}
+            valid_idxs: list[int] = []
             for idx in idxs:
                 if not flat_prompts[idx]:
                     out_flat[idx] = []
                     continue
-                by_len.setdefault(len(flat_prompts[idx]), []).append(idx)
-            for _plen, len_idxs in by_len.items():
+                valid_idxs.append(idx)
+            if not valid_idxs:
+                continue
+            if use_left_pad_bins:
+                order = sorted(valid_idxs, key=lambda idx: (len(flat_prompts[idx]), idx))
+                bins: list[list[int]] = []
+                cur: list[int] = []
+                for idx in order:
+                    if cur and (
+                        len(flat_prompts[idx]) - len(flat_prompts[cur[0]])
+                        > int(length_bin_tokens)
+                    ):
+                        bins.append(cur)
+                        cur = []
+                    cur.append(idx)
+                if cur:
+                    bins.append(cur)
+            else:
+                by_len: dict[int, list[int]] = {}
+                for idx in valid_idxs:
+                    by_len.setdefault(len(flat_prompts[idx]), []).append(idx)
+                bins = list(by_len.values())
+            for bin_idxs in bins:
                 res = _generate_kv_group(
                     model,
                     flat_prompts,
-                    len_idxs,
+                    bin_idxs,
                     r_value=r_val,
                     temperature=temperature,
                     top_p=top_p,
@@ -1465,7 +1795,11 @@ def generate_batch_rollouts(
                     pad_id=pad_id,
                     device=device,
                     max_seq_len=max_seq_len,
-                    decode_runner=decode_runner,
+                    decode_runner=active_runner,
+                    compute_dtype=compute_dtype,
+                    autocast_ctx=eff_autocast,
+                    allow_left_pad=use_left_pad_bins,
+                    prefix_share_prefill=bool(prefix_share_prefill),
                 )
                 for idx, ids in res.items():
                     out_flat[idx] = ids
@@ -1486,6 +1820,8 @@ def generate_batch_rollouts(
                 device=device,
                 max_seq_len=max_seq_len,
                 hidden_path=hidden_path,
+                compute_dtype=compute_dtype,
+                autocast_ctx=eff_autocast,
             )
             for idx, ids in res.items():
                 out_flat[idx] = ids
@@ -1539,6 +1875,11 @@ class RolloutGenerator:
         repetition_penalty: float = 1.0,
         seed: int = 42,
         tokenizer=None,
+        use_cudagraph_decode: bool = True,
+        decode_max_kv_bytes: Optional[int] = None,
+        length_bin_tokens: int = 256,
+        prefix_share_prefill: bool = True,
+        decode_runner: Any = None,
     ) -> None:
         import torch
 
@@ -1549,6 +1890,7 @@ class RolloutGenerator:
         self.model, self.cfg, self.info = chat.load_checkpoint(
             ckpt, device_arg=device, dtype_arg=dtype
         )
+        _prepare_model_for_inference(self.model)
         if variant and self.info.get("variant") and self.info["variant"] != variant:
             print(
                 f"[rft][warn] --variant {variant} != checkpoint variant "
@@ -1556,6 +1898,12 @@ class RolloutGenerator:
                 flush=True,
             )
         self.device = chat.resolve_device(device)
+        dtype_name = str(self.info.get("dtype", "float32")).replace("torch.", "")
+        resolved_dtype = getattr(torch, dtype_name, torch.float32)
+        self.compute_dtype = (
+            resolved_dtype if isinstance(resolved_dtype, torch.dtype) else torch.float32
+        )
+        self.autocast_ctx = _resolve_autocast_ctx(None, self.device, self.compute_dtype)
         self.num_loops = int(num_loops) if num_loops else None
         self.mixed_r_values = (
             sorted({int(v) for v in mixed_r_values if int(v) > 0})
@@ -1573,6 +1921,29 @@ class RolloutGenerator:
         self.max_prompt_len = max(16, self.max_seq_len - self.max_new_tokens - 8)
         self.pad_id = int(getattr(self.tokenizer, "pad_token_id", 0) or 0)
         self.stop_ids = chat.get_stop_token_ids(self.tokenizer)
+        self.use_cudagraph_decode = bool(use_cudagraph_decode)
+        self.decode_max_kv_bytes = (
+            int(decode_max_kv_bytes) if decode_max_kv_bytes is not None else None
+        )
+        self.length_bin_tokens = max(0, int(length_bin_tokens))
+        self.prefix_share_prefill = bool(prefix_share_prefill)
+        if decode_runner is not None:
+            self._decode_runner = decode_runner
+        elif (
+            self.use_cudagraph_decode
+            and self.device.type == "cuda"
+            and _supports_kv_cache_path(self.model)
+        ):
+            self._decode_runner = _build_decode_runner(
+                self.model,
+                device=self.device,
+                max_seq_len=self.max_seq_len,
+                compute_dtype=self.compute_dtype,
+                decode_max_kv_bytes=self.decode_max_kv_bytes,
+                enabled=True,
+            )
+        else:
+            self._decode_runner = None
         torch.manual_seed(int(seed))
         if self.device.type == "cuda":
             torch.cuda.manual_seed_all(int(seed))
@@ -1641,6 +2012,13 @@ class RolloutGenerator:
                     pad_id=self.pad_id,
                     device=self.device,
                     max_seq_len=self.max_seq_len,
+                    use_cudagraph_decode=self.use_cudagraph_decode,
+                    decode_runner=self._decode_runner,
+                    compute_dtype=self.compute_dtype,
+                    autocast_ctx=self.autocast_ctx,
+                    length_bin_tokens=self.length_bin_tokens,
+                    prefix_share_prefill=self.prefix_share_prefill,
+                    decode_max_kv_bytes=self.decode_max_kv_bytes,
                 )
                 loops_batch = [
                     [self.num_loops] * self.num_samples for _ in range(len(chunk))
@@ -1662,6 +2040,13 @@ class RolloutGenerator:
                     pad_id=self.pad_id,
                     device=self.device,
                     max_seq_len=self.max_seq_len,
+                    use_cudagraph_decode=self.use_cudagraph_decode,
+                    decode_runner=self._decode_runner,
+                    compute_dtype=self.compute_dtype,
+                    autocast_ctx=self.autocast_ctx,
+                    length_bin_tokens=self.length_bin_tokens,
+                    prefix_share_prefill=self.prefix_share_prefill,
+                    decode_max_kv_bytes=self.decode_max_kv_bytes,
                 )
             for per_prompt, loops_prompt in zip(batched, loops_batch):
                 all_results.append([_decode_ids(self.tokenizer, ids) for ids in per_prompt])
@@ -2059,6 +2444,9 @@ def run_rft(args, *, generator=None, contamination_filter=_UNSET) -> dict[str, A
             max_new_tokens=args.max_new_tokens,
             repetition_penalty=args.repetition_penalty,
             seed=args.seed,
+            decode_max_kv_bytes=getattr(args, "decode_max_kv_bytes", None),
+            length_bin_tokens=int(getattr(args, "length_bin_tokens", 256)),
+            prefix_share_prefill=bool(getattr(args, "prefix_share_prefill", True)),
         )
     count_tokens = _resolve_count_tokens(generator)
     max_rollout_tokens = args.max_rollout_tokens or args.max_new_tokens
@@ -2530,6 +2918,15 @@ def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
     p.add_argument("--device", type=str, default="auto", choices=["auto", "cuda", "cpu"])
     p.add_argument("--batch-size", type=int, default=8,
                    help="Prompts per batched forward (each expanded to --num-samples rows).")
+    p.add_argument("--decode-max-kv-bytes", type=int, default=None,
+                   help="Optional byte budget cap forwarded to CUDAGraphDecodeRunner(max_kv_bytes=...) "
+                        "when supported (default: runner default).")
+    p.add_argument("--length-bin-tokens", type=int, default=256,
+                   help="Max prompt-length spread for left-padded length-binned KV decode "
+                        "(0 forces legacy exact-length bucketing; default: 256).")
+    p.add_argument("--prefix-share-prefill", action=argparse.BooleanOptionalAction, default=True,
+                   help="Share a single B=1 prefill across identical prompt rows in a KV group "
+                        "(default: True).")
     # Prompts
     p.add_argument("--prompts", type=str, default="",
                    help="Comma-separated JSONL files with ground-truth answers.")
