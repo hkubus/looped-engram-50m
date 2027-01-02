@@ -1373,7 +1373,10 @@ def find_resume_checkpoint(out_dir: Path, resume: str) -> Optional[Path]:
     if not resume:
         return None
     if resume != "auto":
-        p = Path(resume)
+        if resume in ("stable_end", "pre_decay"):
+            p = out_dir / "ckpt_stable_end.pt"
+        else:
+            p = Path(resume)
         if not p.exists():
             raise FileNotFoundError(f"Resume checkpoint not found: {p}")
         return p
@@ -1690,6 +1693,11 @@ def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
         "--stop-before-decay",
         action="store_true",
         help="For WSD schedule, save ckpt_stable_end.pt at the end of the stable plateau and stop before decay",
+    )
+    p.add_argument(
+        "--save-before-decay",
+        action="store_true",
+        help="For WSD schedule, synchronously flush ckpt_stable_end.pt right before decay begins (for clean branch/resume without stopping)",
     )
 
     # Precision & performance
@@ -2136,8 +2144,13 @@ def train(args: argparse.Namespace) -> dict:
     if z_loss_override is not None:
         overrides["z_loss_weight"] = float(z_loss_override)
     if args.small_engram_for_test:
-        overrides["engram_2gram_primes"] = (1009, 1013, 1019, 1021)
-        overrides["engram_3gram_primes"] = (2003, 2011, 2017, 2027)
+        base_preset = get_preset_config(args.variant)
+        n2 = len(base_preset.engram_2gram_primes)
+        n3 = len(base_preset.engram_3gram_primes)
+        small_2_pool = (1009, 1013, 1019, 1021, 1031, 1033)
+        small_3_pool = (2003, 2011, 2017, 2027, 2029, 2039)
+        overrides["engram_2gram_primes"] = small_2_pool[:n2]
+        overrides["engram_3gram_primes"] = small_3_pool[:n3]
 
     out_dir = Path(args.out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -2186,16 +2199,28 @@ def train(args: argparse.Namespace) -> dict:
     fp8_ce_enabled = resolve_fp8_ce(args, cfg, resume_payload)
 
     # Pass 3: warn on FP8 checkpoint -> non-FP8 run (cooldown transition).
-    # The state dict from an FP8 checkpoint has Float8Linear keys which won't match
-    # a fresh bf16 model. Detect this and warn clearly.
+    # Only torchao Float8Linear alters state_dict keys; native and mxfp8 keep
+    # standard nn.Linear keys so resuming them in BF16/FP32 is seamless.
+    ckpt_fp8_backend = str(ckpt_fp8_meta.get("backend", "")).strip()
+    ckpt_fp8_recipe = str(ckpt_fp8_meta.get("recipe", "?"))
+    if not ckpt_fp8_backend and ckpt_fp8_recipe.startswith("mxfp8"):
+        ckpt_fp8_backend = "mxfp8"
     if resume_payload is not None and ckpt_had_fp8 and not args.fp8:
-        print(
-            f"[fp8-cooldown] warning: checkpoint was saved with --fp8 (recipe={ckpt_fp8_meta.get('recipe', '?')}) "
-            f"but this run has --fp8 disabled. Float8Linear state dict keys may not match. "
-            f"If load fails, re-run with --fp8 --fp8-recipe {ckpt_fp8_meta.get('recipe', 'rowwise')} "
-            f"to resume in FP8, or use the fp8->bf16 weight export path.",
-            flush=True,
-        )
+        if ckpt_fp8_backend in ("native", "mxfp8"):
+            print(
+                f"[fp8-cooldown] note: resuming {ckpt_fp8_backend} FP8 checkpoint "
+                f"(recipe={ckpt_fp8_recipe}) with --fp8 disabled; state_dict keys are nn.Linear-compatible.",
+                flush=True,
+            )
+        else:
+            print(
+                f"[fp8-cooldown] warning: checkpoint was saved with --fp8 "
+                f"(backend={ckpt_fp8_backend or 'torchao'}, recipe={ckpt_fp8_recipe}) "
+                f"but this run has --fp8 disabled. Float8Linear state dict keys may not match. "
+                f"If load fails, re-run with --fp8 --fp8-recipe {ckpt_fp8_recipe} "
+                f"to resume in FP8, or use the fp8->bf16 weight export path.",
+                flush=True,
+            )
 
     model = build_model(cfg, canon_table=saved_canon, load_canon_from_tokenizer=load_canon)
 
@@ -2236,10 +2261,11 @@ def train(args: argparse.Namespace) -> dict:
     # Float8Linear modules exist on the target device to receive FP8 checkpoint
     # state dict entries.
     fp8_backend = str(getattr(args, "fp8_backend", "torchao"))
+    fp8_effective_recipe = "mxfp8_1x32_e8m0" if fp8_backend == "mxfp8" else fp8_recipe
     if args.fp8:
         fp8_stats = apply_fp8_training(model, recipe=fp8_recipe, fp8_backend=fp8_backend, dw_mode=resolve_fp8_dw_mode(getattr(args, "fp8_dw_mode", "bf16")))
         print(
-            f"[fp8] backend={fp8_backend} recipe={fp8_recipe} converted={fp8_stats['converted']} "
+            f"[fp8] backend={fp8_backend} recipe={fp8_effective_recipe} converted={fp8_stats['converted']} "
             f"skipped={fp8_stats['skipped']} aligned16={fp8_stats['aligned_16']} "
             f"aligned32={fp8_stats['aligned_32']}",
             flush=True,
@@ -2332,6 +2358,40 @@ def train(args: argparse.Namespace) -> dict:
             flush=True,
         )
 
+    # Parse optional var-R stochastic loop sampling schedule BEFORE compile/cudagraphs/warmup
+    # so Dynamo cache limits, cudagraph rejection, and prebucket warmup all see the active R set.
+    var_r_entries: list[tuple[int, float, bool]] = []
+    var_r_sched_str = str(getattr(args, "var_r_schedule", "") or "").strip()
+    if cfg.is_looped and var_r_sched_str:
+        w_sum = 0.0
+        for part in var_r_sched_str.split(","):
+            part = part.strip()
+            if not part:
+                continue
+            r_tok, w_tok = part.split(":")
+            r_tok = r_tok.strip()
+            is_anchor = r_tok.endswith("*")
+            r_val = int(r_tok[:-1] if is_anchor else r_tok)
+            w_val = float(w_tok)
+            if r_val < 1 or w_val <= 0.0:
+                raise ValueError(f"Invalid --var-r-schedule entry: {part!r}")
+            var_r_entries.append((r_val, w_val, is_anchor))
+            w_sum += w_val
+        var_r_entries = [(rv, wv / w_sum, ia) for rv, wv, ia in var_r_entries]
+    elif cfg.is_looped and (getattr(args, "min_loops", 0) > 0 or getattr(args, "max_loops", 0) > 0):
+        from model import resolve_loop_range
+        lo_r, hi_r = resolve_loop_range(cfg, getattr(args, "min_loops", 0), getattr(args, "max_loops", 0))
+        if hi_r > lo_r:
+            n_r = hi_r - lo_r + 1
+            var_r_entries = [(rv, 1.0 / n_r, rv == 1) for rv in range(lo_r, hi_r + 1)]
+    var_r_rng = random.Random(args.seed + 7919)
+
+    if args.cudagraphs and var_r_entries:
+        raise ValueError(
+            "--cudagraphs cannot be combined with --var-r-schedule or variable-R (--min-loops/--max-loops); "
+            "static CUDA graph capture does not dispatch per-step eff_ds/detach_loop_gates."
+        )
+
     effective_compile_mode = args.compile_mode
     if args.cudagraphs and effective_compile_mode in ("reduce-overhead", "max-autotune"):
         # Avoid nested CUDA graphs when StaticStepCUDAGraphRunner captures full micro-steps.
@@ -2352,10 +2412,11 @@ def train(args: argparse.Namespace) -> dict:
     )
 
     if use_cuda and not args.no_compile:
-        # B8: 64 buckets (was 32) so T/R curriculum switches stop evicting
-        # compiled artifacts mid-run.
+        # B8 / P0-6: 64 buckets for fixed-R curriculum, >=128 when var-R is active
+        # so multi-depth + stochastic-exit + seq-warmup graphs never evict to eager.
+        min_dynamo_cache = 128 if var_r_entries else 64
         torch._dynamo.config.cache_size_limit = max(
-            torch._dynamo.config.cache_size_limit, 64
+            torch._dynamo.config.cache_size_limit, min_dynamo_cache
         )
         # Keep Python float config scalars constant (see train_sft._compile_sft_model
         # and pytorch#193194): avoids cross-HOP symfloat proxy reuse under dynamic
@@ -2472,6 +2533,21 @@ def train(args: argparse.Namespace) -> dict:
                 torch.set_rng_state(rng_state["torch"])
             if use_cuda and rng_state.get("cuda") is not None:
                 torch.cuda.set_rng_state_all(rng_state["cuda"])
+        if resume_payload.get("var_r_rng_state") is not None:
+            var_r_rng.setstate(resume_payload["var_r_rng_state"])
+        # Warn if resuming a post-decay WSD checkpoint into a longer stable phase (LR re-heat).
+        if args.lr_schedule == "wsd" and decay_steps > 0 and decay_start > 0 and start_step < decay_start:
+            prev_decay_start = resume_payload.get("wsd_decay_start")
+            prev_in_decay = bool(resume_payload.get("wsd_in_decay", False))
+            if prev_in_decay or (prev_decay_start is not None and start_step > int(prev_decay_start)):
+                print(
+                    f"[wsd-resume] warning: {resume_path} was saved during WSD decay "
+                    f"(step={start_step}, prev_decay_start={prev_decay_start}); resuming into "
+                    f"stable plateau (new decay_start={decay_start}) will re-heat LR. "
+                    f"Use --resume {out_dir / 'ckpt_stable_end.pt'} (or --resume stable_end) "
+                    f"to branch cleanly from pre-decay weights.",
+                    flush=True,
+                )
 
     print(
         f"[train] device={device} dtype={amp_dtype} opt={args.optimizer} "
@@ -2484,15 +2560,26 @@ def train(args: argparse.Namespace) -> dict:
     def _get_data_state() -> Optional[dict[str, Any]]:
         return prefetcher.state_dict()
 
+    # Unwrapped handle for post-step projections, OEC, and signature inspection.
+    raw_train_model = unwrap_model(model)
+    _fwd_takes_detach_loop_gates = (
+        "detach_loop_gates" in inspect.signature(raw_train_model.forward).parameters
+    )
+    _oec_fn = getattr(raw_train_model, "center_output_embeddings_", None)
+    _oec_takes_skip = callable(_oec_fn) and ("skip" in inspect.signature(_oec_fn).parameters)
+
     backbone_clip_params: list[nn.Parameter] = []
     engram_clip_params: list[nn.Parameter] = []
-    for raw_name, p in unwrap_model(model).named_parameters():
+    split_engram_uni = bool(getattr(cfg, "engram_split_uni_optim", False))
+    for raw_name, p in raw_train_model.named_parameters():
         if not p.requires_grad:
             continue
         clean_name = raw_name
         while clean_name.startswith(("_orig_mod.", "module.")):
             clean_name = clean_name.split(".", 1)[1]
-        if clean_name.startswith("engram_table."):
+        if clean_name.startswith("engram_table.") and not (
+            split_engram_uni and clean_name == "engram_table.engram_uni.weight"
+        ):
             engram_clip_params.append(p)
         else:
             backbone_clip_params.append(p)
@@ -2506,21 +2593,17 @@ def train(args: argparse.Namespace) -> dict:
 
     model.train()
 
-    # B8: pre-bucketed T/R warmup. When a seq-length or loop curriculum is
-    # active, run one fwd+bwd per planned (T, B, R) bucket BEFORE the timed loop
-    # so dynamo/inductor compile + autotune stalls never land inside a timed log
-    # interval. Opt out with --no-prebucket-warmup. RNG state is saved/restored
-    # so the warmup never perturbs the training stream.
-    # P2-25 (r2): the loop curriculum is 2-phase (start_loops then end_loops), so
-    # only the start/end loop counts are warmed -- not every intermediate R -- and
-    # the RNG restore + final zero_grad live in a `finally` so a warmup failure
-    # can never leave a perturbed data stream or retained grad tensors behind.
+    # B8 / P0-6: pre-bucketed T/R warmup. When a seq-length, loop curriculum, or
+    # var-R schedule is active, run one fwd+bwd per planned (T, B, R) bucket BEFORE
+    # the timed loop so dynamo/inductor compile + autotune stalls never land inside
+    # a timed log interval. Opt out with --no-prebucket-warmup. RNG state is
+    # saved/restored so the warmup never perturbs the training stream.
     if (
         use_cuda
         and not args.no_compile
         and cg_runner is None
         and not getattr(args, "no_prebucket_warmup", False)
-        and (args.seq_warmup_frac > 0.0 or lc_spec is not None)
+        and (args.seq_warmup_frac > 0.0 or lc_spec is not None or bool(var_r_entries))
     ):
         py_rng = random.getstate()
         torch_rng = torch.get_rng_state()
@@ -2541,24 +2624,28 @@ def train(args: argparse.Namespace) -> dict:
                 )
                 bucket_shapes.add((int(b_seq), int(b_bs)))
             bucket_shapes.add((int(args.seq_len), int(args.batch_size)))
-            bucket_loops: set[int] = set()
-            if lc_spec is not None:
+            bucket_loop_specs: set[tuple[int, bool]] = set()
+            if var_r_entries:
+                for rv, _, ia in var_r_entries:
+                    bucket_loop_specs.add((int(rv), bool(ia)))
+            elif lc_spec is not None:
                 # P2-25 (r2): 2-phase curriculum -> warm ONLY the start and end
                 # loop counts (the old stride loop warmed up to 8 intermediate
                 # R values the schedule never emits).
-                bucket_loops.add(int(lc_spec["start_loops"]))
-                bucket_loops.add(int(lc_spec["end_loops"]))
+                bucket_loop_specs.add((int(lc_spec["start_loops"]), False))
+                bucket_loop_specs.add((int(lc_spec["end_loops"]), False))
             else:
-                bucket_loops.add(int(cfg.default_num_loops))
+                bucket_loop_specs.add((int(cfg.default_num_loops), False))
             r_min_sup_w = max(0, int(getattr(cfg, "r_min_sup", 0)))
             for b_seq, b_bs in sorted(bucket_shapes):
-                for b_r in sorted(bucket_loops):
+                for b_r, b_anchor in sorted(bucket_loop_specs):
                     # P2-44: warm the ACTUAL bucket shape (the old w_bs=min(b_bs,2)
                     # never compiled the real batch size) and every aux exit the
                     # stochastic schedule can emit for this loop count (the old
                     # code warmed only aux_exit=-1).
+                    eff_ds_w = "final_only" if (b_anchor or b_r == 1) else args.deep_supervision
                     aux_exits_w = [-1]
-                    if cfg.is_looped and args.deep_supervision == "stochastic":
+                    if cfg.is_looped and eff_ds_w == "stochastic":
                         n_aux_w = int(b_r) - 1 - r_min_sup_w
                         aux_exits_w += [r_min_sup_w + j for j in range(max(0, n_aux_w))]
                     for aux_w in aux_exits_w:
@@ -2567,13 +2654,23 @@ def train(args: argparse.Namespace) -> dict:
                         optimizer.zero_grad(set_to_none=True)
                         with autocast_ctx():
                             if cfg.is_looped:
-                                out_w = model(
-                                    x_w,
-                                    targets=y_w,
-                                    num_loops=b_r,
-                                    deep_supervision=args.deep_supervision,
-                                    aux_exit=aux_w,
-                                )
+                                if _fwd_takes_detach_loop_gates:
+                                    out_w = model(
+                                        x_w,
+                                        targets=y_w,
+                                        num_loops=b_r,
+                                        deep_supervision=eff_ds_w,
+                                        aux_exit=aux_w,
+                                        detach_loop_gates=b_anchor,
+                                    )
+                                else:
+                                    out_w = model(
+                                        x_w,
+                                        targets=y_w,
+                                        num_loops=b_r,
+                                        deep_supervision=eff_ds_w,
+                                        aux_exit=aux_w,
+                                    )
                             else:
                                 out_w = model(x_w, targets=y_w)
                         out_w.loss.backward()
@@ -2598,6 +2695,7 @@ def train(args: argparse.Namespace) -> dict:
 
     t_log = time.perf_counter()
     tokens_since_log = 0
+    flops_since_log = 0.0
     saved_stable_end = (decay_start <= 0) or (start_step >= decay_start)
     cur_seq_len = args.seq_len
     cur_batch_size = args.batch_size
@@ -2619,53 +2717,21 @@ def train(args: argparse.Namespace) -> dict:
             optimizer.step(found_inf=step_nonfinite)
         else:
             optimizer.step()
-        if bool(getattr(cfg, "use_oec", False)):
-            base_m = getattr(model, "_orig_mod", model)
-            if hasattr(base_m, "center_output_embeddings_"):
-                base_m.center_output_embeddings_()
-
-    # Parse optional var-R stochastic loop sampling schedule (v5 spectral-tail preservation).
-    var_r_entries: list[tuple[int, float, bool]] = []
-    var_r_sched_str = str(getattr(args, "var_r_schedule", "") or "").strip()
-    if cfg.is_looped and var_r_sched_str:
-        w_sum = 0.0
-        for part in var_r_sched_str.split(","):
-            part = part.strip()
-            if not part:
-                continue
-            r_tok, w_tok = part.split(":")
-            r_tok = r_tok.strip()
-            is_anchor = r_tok.endswith("*")
-            r_val = int(r_tok[:-1] if is_anchor else r_tok)
-            w_val = float(w_tok)
-            if r_val < 1 or w_val <= 0.0:
-                raise ValueError(f"Invalid --var-r-schedule entry: {part!r}")
-            var_r_entries.append((r_val, w_val, is_anchor))
-            w_sum += w_val
-        var_r_entries = [(rv, wv / w_sum, ia) for rv, wv, ia in var_r_entries]
-    elif cfg.is_looped and (getattr(args, "min_loops", 0) > 0 or getattr(args, "max_loops", 0) > 0):
-        from model import resolve_loop_range
-        lo_r, hi_r = resolve_loop_range(cfg, getattr(args, "min_loops", 0), getattr(args, "max_loops", 0))
-        if hi_r > lo_r:
-            n_r = hi_r - lo_r + 1
-            var_r_entries = [(rv, 1.0 / n_r, rv == 1) for rv in range(lo_r, hi_r + 1)]
-    var_r_rng = random.Random(args.seed + 7919)
 
     fp8_meta = {
         "fp8": {
             "enabled": bool(args.fp8),
-            "recipe": fp8_recipe,
+            "backend": fp8_backend,
+            "recipe": fp8_effective_recipe,
             "fp8_ce": fp8_ce_enabled,
         },
         # Persisted so lease resumes inherit the exact loop schedule (absolute
         # switch step included) even when --max-tokens changes between leases.
         "loop_curriculum": lc_spec,
+        "wsd_decay_start": decay_start if (args.lr_schedule == "wsd" and decay_steps > 0) else None,
     }
 
     prev_step_num_loops = loop_curriculum_num_loops(lc_spec, start_step)
-    # Unwrapped handle for the post-step quad_c_det projection (compile wrappers
-    # are stripped; the parameter tensor is shared with the compiled graph).
-    raw_train_model = unwrap_model(model)
 
     # Optional FP32 EMA shadow (--ema-decay > 0). Zero overhead when disabled: no
     # shadow tensors are allocated and the loop only pays `is not None` checks.
@@ -2684,11 +2750,15 @@ def train(args: argparse.Namespace) -> dict:
                 flush=True,
             )
 
-    def _ckpt_extra_meta() -> dict[str, Any]:
+    def _ckpt_extra_meta(step_now: Optional[int] = None) -> dict[str, Any]:
         meta = dict(fp8_meta)
         if ema is not None:
             meta["ema_state_dict"] = ema.state_dict()
             meta["ema_decay"] = ema.decay
+        if var_r_entries:
+            meta["var_r_rng_state"] = var_r_rng.getstate()
+        if args.lr_schedule == "wsd" and decay_steps > 0 and decay_start > 0 and step_now is not None:
+            meta["wsd_in_decay"] = bool(step_now > decay_start)
         return meta
 
     already_stopped_before_decay = (
@@ -2811,15 +2881,16 @@ def train(args: argparse.Namespace) -> dict:
                 if step_num_loops is None:
                     step_num_loops, _, step_is_r1_anchor = var_r_entries[-1]
 
+            eff_loops = (
+                int(step_num_loops)
+                if step_num_loops is not None
+                else int(cur_num_loops)
+            )
+            eff_ds = "final_only" if (step_is_r1_anchor or eff_loops == 1) else args.deep_supervision
+
             for micro_idx in range(args.grad_accum):
                 x, y = prefetcher.next_batch()
 
-                eff_loops = (
-                    step_num_loops
-                    if step_num_loops is not None
-                    else (cur_num_loops if "cur_num_loops" in locals() else cfg.default_num_loops)
-                )
-                eff_ds = "final_only" if (step_is_r1_anchor or eff_loops == 1) else args.deep_supervision
                 if cfg.is_looped:
                     global_micro = (step - 1) * args.grad_accum + micro_idx
                     r_min_sup = max(0, int(getattr(cfg, "r_min_sup", 0)))
@@ -2851,13 +2922,23 @@ def train(args: argparse.Namespace) -> dict:
 
                 with autocast_ctx():
                     if cfg.is_looped:
-                        out = model(
-                            x,
-                            targets=y,
-                            num_loops=step_num_loops,
-                            deep_supervision=eff_ds,
-                            aux_exit=aux_exit,
-                        )
+                        if _fwd_takes_detach_loop_gates:
+                            out = model(
+                                x,
+                                targets=y,
+                                num_loops=step_num_loops,
+                                deep_supervision=eff_ds,
+                                aux_exit=aux_exit,
+                                detach_loop_gates=step_is_r1_anchor,
+                            )
+                        else:
+                            out = model(
+                                x,
+                                targets=y,
+                                num_loops=step_num_loops,
+                                deep_supervision=eff_ds,
+                                aux_exit=aux_exit,
+                            )
                     else:
                         out = model(x, targets=y)
                     loss = out.loss * inv_grad_accum
@@ -3097,13 +3178,17 @@ def train(args: argparse.Namespace) -> dict:
 
             # v5 P0: Output Embedding Centering (arXiv:2601.02031) after every
             # non-skipped optimizer step (runs in both BF16/FP8 and GradScaler paths,
-            # before EMA shadow update).
-            if not step_skipped and bool(getattr(cfg, "use_oec", False)):
+            # before FP8 weight refresh and EMA shadow update). Pass skip=step_nonfinite
+            # so device-side skipped steps leave tok_emb.weight untouched.
+            if not step_skipped and not scaler_scale_decreased and bool(getattr(cfg, "use_oec", False)):
                 if hasattr(raw_train_model, "center_output_embeddings_"):
-                    raw_train_model.center_output_embeddings_()
+                    if _oec_takes_skip:
+                        raw_train_model.center_output_embeddings_(skip=step_nonfinite)
+                    else:
+                        raw_train_model.center_output_embeddings_()
 
             # P0-2: refresh cached FP8/MXFP8 weights after every non-skipped
-            # optimizer step. Placed AFTER the quad_c_det projection so the
+            # optimizer step. Placed AFTER the quad_c_det projection and OEC so the
             # caches never go stale w.r.t. any post-step weight mutation.
             # Device-side found_inf skips re-quantize unchanged weights
             # (idempotent, harmless); host-observed skips are excluded here.
@@ -3119,8 +3204,21 @@ def train(args: argparse.Namespace) -> dict:
 
             tokens_seen += tokens_per_step
             tokens_since_log += tokens_per_step
+            try:
+                flops_since_log += (
+                    _estimate_looped_flops_per_token(
+                        cfg,
+                        cur_seq_len,
+                        eff_ds,
+                        ckpt_mode=ckpt_mode,
+                        num_loops=eff_loops,
+                    )
+                    * float(tokens_per_step)
+                )
+            except Exception:
+                pass
 
-            # Save WSD stable-end checkpoint right before decay begins (ideal Stage 2 KD branch point)
+            # Save WSD stable-end checkpoint right before decay begins (ideal Stage 2 KD / Rung 2 branch point)
             stopped_before_decay = False
             if (
                 args.lr_schedule == "wsd"
@@ -3132,6 +3230,7 @@ def train(args: argparse.Namespace) -> dict:
                 saved_stable_end = True
                 stable_ckpt = out_dir / "ckpt_stable_end.pt"
                 stop_now = bool(getattr(args, "stop_before_decay", False))
+                save_before_decay_now = bool(getattr(args, "save_before_decay", False))
                 _save_checkpoint_dispatch(
                     stable_ckpt,
                     model,
@@ -3144,11 +3243,11 @@ def train(args: argparse.Namespace) -> dict:
                     best_val_ppl=best_val_ppl,
                     data_state=_get_data_state(),
                     scaler=scaler,
-                    extra_meta=_ckpt_extra_meta(),
+                    extra_meta=_ckpt_extra_meta(step_now=step),
                     hardlink_to=(out_dir / "ckpt_latest.pt") if stop_now else None,
                     backup_dir=args.backup_dir,
                     backup_url=args.backup_url,
-                    sync=(sync_ckpt or stop_now),
+                    sync=(sync_ckpt or stop_now or save_before_decay_now),
                 )
                 if stop_now:
                     print(
@@ -3157,6 +3256,12 @@ def train(args: argparse.Namespace) -> dict:
                         flush=True,
                     )
                     stopped_before_decay = True
+                elif save_before_decay_now:
+                    print(
+                        f"[train] --save-before-decay: saved pre-decay checkpoint {stable_ckpt.name} "
+                        f"at step {step}/{total_steps} (tok={tokens_seen:,}).",
+                        flush=True,
+                    )
 
             if is_log_step:
                 if cached_log_losses is not None:
@@ -3179,24 +3284,16 @@ def train(args: argparse.Namespace) -> dict:
                     "tok_s": round(tok_s, 1),
                     "skipped_steps": skipped_steps,
                 }
-                # B8: FLOPs/MFU logging in metrics.jsonl. Achieved tflops is
-                # always recorded; mfu_pct only when --mfu-peak-tflops > 0.
+                # B8 / P1: FLOPs/MFU logging in metrics.jsonl using the actual per-step
+                # eff_loops and eff_ds accumulated over the window (exact under var-R).
                 try:
-                    # P2-43: score the loops actually executed (curriculum-aware)
-                    # and divide the WINDOW's flops by the WINDOW's dt -- the old
-                    # code divided ONE step's flops by a multi-step window,
-                    # underreporting TFLOPs/MFU by ~log_every x.
-                    flops_per_tok = _estimate_looped_flops_per_token(
-                        cfg, cur_seq_len, args.deep_supervision, ckpt_mode=ckpt_mode,
-                        num_loops=cur_num_loops,
-                    )
-                    flops_window = flops_per_tok * float(tokens_since_log)
-                    achieved_tflops = flops_window / dt / 1e12
-                    record["tflops"] = round(achieved_tflops, 2)
-                    if float(getattr(args, "mfu_peak_tflops", 0.0)) > 0:
-                        record["mfu_pct"] = round(
-                            100.0 * achieved_tflops / float(args.mfu_peak_tflops), 2
-                        )
+                    if flops_since_log > 0.0:
+                        achieved_tflops = flops_since_log / dt / 1e12
+                        record["tflops"] = round(achieved_tflops, 2)
+                        if float(getattr(args, "mfu_peak_tflops", 0.0)) > 0:
+                            record["mfu_pct"] = round(
+                                100.0 * achieved_tflops / float(args.mfu_peak_tflops), 2
+                            )
                 except Exception:
                     pass
                 if cached_grad_norm is not None:
@@ -3205,14 +3302,14 @@ def train(args: argparse.Namespace) -> dict:
                     record["engram_grad_norm"] = round(cached_engram_grad_norm, 4)
                 if step_skipped:
                     record["step_skipped"] = True
-                if lc_spec is not None:
-                    record["num_loops"] = cur_num_loops
+                if lc_spec is not None or var_r_entries:
+                    record["num_loops"] = int(eff_loops)
                 gn_str = ""
                 if cached_grad_norm is not None:
                     gn_str += f" | gn {cached_grad_norm:.3f}"
                 if cached_engram_grad_norm is not None:
                     gn_str += f" | eng_gn {cached_engram_grad_norm:.3f}"
-                r_str = f" | r {cur_num_loops}" if lc_spec is not None else ""
+                r_str = f" | r {eff_loops}" if (lc_spec is not None or var_r_entries) else ""
                 print(
                     f"step {step:6d}/{total_steps} | tok {tokens_seen:11,d} | "
                     f"loss {loss_val:.4f} (final {final_loss_val:.4f}) | "
@@ -3223,12 +3320,15 @@ def train(args: argparse.Namespace) -> dict:
                     f.write(json.dumps(record) + "\n")
                 t_log = time.perf_counter()
                 tokens_since_log = 0
+                flops_since_log = 0.0
 
             best_improved = False
             eval_ran_this_step = (args.eval_every > 0 and step % args.eval_every == 0) or step == total_steps
             if eval_ran_this_step:
+                # P0-4: always evaluate val_loss at fixed eval_num_loops, never a random var-R draw.
+                eval_num_loops = cur_num_loops if lc_spec is not None else cfg.default_num_loops
                 val_loss, val_ppl = evaluate_val(
-                    model, val_batches, device, autocast_ctx, num_loops=step_num_loops
+                    model, val_batches, device, autocast_ctx, num_loops=eval_num_loops
                 )
                 last_val_ppl = val_ppl
                 print(
@@ -3253,7 +3353,7 @@ def train(args: argparse.Namespace) -> dict:
                     # evaluate, restore raw weights. No effect when --ema-decay 0.0.
                     with ema.applied(raw_train_model):
                         ema_val_loss, ema_val_ppl = evaluate_val(
-                            model, val_batches, device, autocast_ctx, num_loops=step_num_loops
+                            model, val_batches, device, autocast_ctx, num_loops=eval_num_loops
                         )
                     print(
                         f"[eval-ema] step {step:6d} | tok {tokens_seen:11,d} | "
@@ -3301,7 +3401,7 @@ def train(args: argparse.Namespace) -> dict:
                     best_val_ppl=best_val_ppl,
                     data_state=_get_data_state(),
                     scaler=scaler,
-                    extra_meta=_ckpt_extra_meta(),
+                    extra_meta=_ckpt_extra_meta(step_now=step),
                     hardlink_to=hardlinks,
                     rotate_keep=args.keep_last_ckpts if do_rotate else 0,
                     rotate_dir=out_dir,
@@ -3323,7 +3423,7 @@ def train(args: argparse.Namespace) -> dict:
                     best_val_ppl=best_val_ppl,
                     data_state=_get_data_state(),
                     scaler=scaler,
-                    extra_meta=_ckpt_extra_meta(),
+                    extra_meta=_ckpt_extra_meta(step_now=step),
                     backup_dir=args.backup_dir,
                     backup_url=args.backup_url,
                     sync=sync_ckpt,
@@ -3336,6 +3436,7 @@ def train(args: argparse.Namespace) -> dict:
             if eval_ran_this_step or should_save_step or best_improved:
                 t_log = time.perf_counter()
                 tokens_since_log = 0
+                flops_since_log = 0.0
 
             if stopped_before_decay:
                 break
@@ -3365,7 +3466,7 @@ def train(args: argparse.Namespace) -> dict:
                     best_val_ppl=best_val_ppl,
                     data_state=_get_data_state(),
                     scaler=scaler,
-                    extra_meta=_ckpt_extra_meta(),
+                    extra_meta=_ckpt_extra_meta(step_now=max(start_step, total_steps)),
                 )
                 if args.backup_dir or args.backup_url:
                     _ASYNC_BACKUP.submit(

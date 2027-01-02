@@ -44,7 +44,7 @@ import eval_probes
 from chat import ThinkLoopBreaker, sample_next_token_batch
 from config import QWEN_EOT_TOKEN_ID, QWEN_IM_END_TOKEN_ID, QWEN_IM_START_TOKEN_ID
 from eval_mc import _maybe_precast_model_for_amp, load_model_from_checkpoint
-from model import CUDAGraphDecodeRunner, LoopedKVCache, apply_loopcd_logits, count_parameters
+from model import CUDAGraphDecodeRunner, LoopedKVCache, ModelOutput, apply_loopcd_logits, count_parameters
 from tokenizer_utils import load_qwen_tokenizer
 
 
@@ -2108,11 +2108,13 @@ def _loopcd_adaptive_effective(model, num_loops: Optional[int], loopcd_mode: str
     except (TypeError, ValueError):
         return False
     quad_head = bool(getattr(model, "use_quad_rbf_head", False))
+    has_shortlist = getattr(model, "head_shortlist", None) is not None
     supports_final_hidden = (
         ("return_logits" in fwd_params)
         and ("return_final_hidden" in fwd_params)
         and callable(getattr(model, "_project_logits_from_emb", None))
         and (not quad_head or _supports_quad_projection(model))
+        and (not has_shortlist)
     )
     return bool(supports_final_hidden and "loopcd_mode" in fwd_params)
 
@@ -2252,11 +2254,24 @@ def _generate_custom_exact_batch(
     # logits branches so the quad term is never silently dropped).
     quad_head = bool(getattr(model, "use_quad_rbf_head", False))
     quad_proj_ok = _supports_quad_projection(model)
+    has_shortlist = getattr(model, "head_shortlist", None) is not None
+    _proj_fn = getattr(model, "_project_logits_from_emb", None)
+    _shortlist_proj_ok = (
+        (not has_shortlist)
+        or (
+            "final_normed_hidden" in getattr(ModelOutput, "__dataclass_fields__", {})
+            and callable(_proj_fn)
+            and "normed_h" in inspect.signature(_proj_fn).parameters
+            and loopcd_mode == "none"
+            and not loopcd_adaptive
+        )
+    )
     supports_final_hidden = (
         ("return_logits" in fwd_params)
         and ("return_final_hidden" in fwd_params)
-        and callable(getattr(model, "_project_logits_from_emb", None))
+        and callable(_proj_fn)
         and ((not quad_head) or quad_proj_ok)
+        and _shortlist_proj_ok
     )
     use_tier0_sampler = (
         float(temperature) > 0.0
@@ -2405,9 +2420,15 @@ def _generate_custom_exact_batch(
                 quad_last = getattr(out, "final_quad_hidden", None)
                 if quad_last is not None and not quad_proj_ok:
                     quad_last = None
+                normed_last = getattr(out, "final_normed_hidden", None) if has_shortlist else None
+                if has_shortlist and normed_last is None:
+                    raise RuntimeError(
+                        "TieredQuadHead (head_shortlist) requires ModelOutput.final_normed_hidden"
+                    )
                 next_logits = model._project_logits_from_emb(
                     out.final_hidden[:, -1:, :],
                     quad_last[:, -1:, :] if quad_last is not None else None,
+                    normed_h=normed_last[:, -1:, :] if normed_last is not None else None,
                 ).squeeze(1)
                 early_hidden, early_quad = _resolve_early_loopcd_pair(
                     out, early_loop_eff, want_early_quad
@@ -2460,9 +2481,15 @@ def _generate_custom_exact_batch(
                 quad_last = getattr(out, "final_quad_hidden", None)
                 if quad_last is not None and not quad_proj_ok:
                     quad_last = None
+                normed_last = getattr(out, "final_normed_hidden", None) if has_shortlist else None
+                if has_shortlist and normed_last is None:
+                    raise RuntimeError(
+                        "TieredQuadHead (head_shortlist) requires ModelOutput.final_normed_hidden"
+                    )
                 next_logits = model._project_logits_from_emb(
                     out.final_hidden[:, -1:, :],
                     quad_last[:, -1:, :] if quad_last is not None else None,
+                    normed_h=normed_last[:, -1:, :] if normed_last is not None else None,
                 ).squeeze(1)
                 early_hidden, early_quad = _resolve_early_loopcd_pair(
                     out, early_loop_eff, want_early_quad

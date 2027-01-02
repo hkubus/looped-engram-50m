@@ -47,6 +47,7 @@ import model as model_mod
 from model import (
     CUDAGraphDecodeRunner,
     LoopedKVCache,
+    ModelOutput,
     apply_loopcd_logits,
     build_model,
     count_parameters,
@@ -130,6 +131,15 @@ def resolve_dtype(dtype_arg: str, device: torch.device) -> torch.dtype:
         warnings.warn("fp16 on CPU is slow/unsupported for some ops; using fp32.", RuntimeWarning)
         return torch.float32
     return dt
+
+
+def _is_unbounded_stationary_loops(cfg: ModelConfig) -> bool:
+    """True when cfg uses stationary Conformal-G2 (unbounded loop extrapolation R > cfg.max_loops)."""
+    return bool(
+        cfg.is_looped
+        and getattr(cfg, "step_cond_type", "discrete") == "conformal_g2"
+        and bool(getattr(cfg, "conformal_g2_stationary", False))
+    )
 
 
 def _estimate_engram_table_bytes(model: nn.Module) -> int:
@@ -313,6 +323,7 @@ def load_checkpoint(
         "is_looped": bool(cfg.is_looped),
         "default_loops": int(cfg.default_num_loops) if cfg.is_looped else 1,
         "max_loops": int(cfg.max_loops) if cfg.is_looped else 1,
+        "unbounded_loops": _is_unbounded_stationary_loops(cfg),
         "max_seq_len": int(cfg.max_seq_len),
         "vocab_size": int(cfg.vocab_size),
         "params": param_counts,
@@ -1182,11 +1193,24 @@ def _stream_generate_impl(
     # final_quad_hidden is then threaded into _project_logits_from_emb below.
     quad_head = bool(getattr(model, "use_quad_rbf_head", False))
     quad_proj_ok = _supports_quad_projection(model)
+    has_shortlist = getattr(model, "head_shortlist", None) is not None
+    _proj_fn = getattr(model, "_project_logits_from_emb", None)
+    _shortlist_proj_ok = (
+        (not has_shortlist)
+        or (
+            "final_normed_hidden" in getattr(ModelOutput, "__dataclass_fields__", {})
+            and callable(_proj_fn)
+            and "normed_h" in inspect.signature(_proj_fn).parameters
+            and gen_cfg.loopcd_mode == "none"
+            and not gen_cfg.loopcd_adaptive
+        )
+    )
     supports_final_hidden = (
         ("return_logits" in fwd_params)
         and ("return_final_hidden" in fwd_params)
-        and callable(getattr(model, "_project_logits_from_emb", None))
+        and callable(_proj_fn)
         and ((not quad_head) or quad_proj_ok)
+        and _shortlist_proj_ok
     )
     supports_loopcd = ("loopcd_mode" in fwd_params) and cfg.is_looped
     if gen_cfg.loopcd_adaptive and gen_cfg.loopcd_mode != "logits":
@@ -1315,9 +1339,15 @@ def _stream_generate_impl(
                     quad_last = getattr(out, "final_quad_hidden", None)
                     if quad_last is not None and not quad_proj_ok:
                         quad_last = None
+                    normed_last = getattr(out, "final_normed_hidden", None) if has_shortlist else None
+                    if has_shortlist and normed_last is None:
+                        raise RuntimeError(
+                            "TieredQuadHead (head_shortlist) requires ModelOutput.final_normed_hidden"
+                        )
                     next_logits = model._project_logits_from_emb(
                         out.final_hidden[:, -1:, :],
                         quad_last[:, -1:, :] if quad_last is not None else None,
+                        normed_h=normed_last[:, -1:, :] if normed_last is not None else None,
                     ).squeeze(0).squeeze(0)
                     early_hidden = getattr(out, "loopcd_early_hidden", None)
                     if early_hidden is not None:
@@ -1368,9 +1398,15 @@ def _stream_generate_impl(
                     quad_last = getattr(out, "final_quad_hidden", None)
                     if quad_last is not None and not quad_proj_ok:
                         quad_last = None
+                    normed_last = getattr(out, "final_normed_hidden", None) if has_shortlist else None
+                    if has_shortlist and normed_last is None:
+                        raise RuntimeError(
+                            "TieredQuadHead (head_shortlist) requires ModelOutput.final_normed_hidden"
+                        )
                     next_logits = model._project_logits_from_emb(
                         out.final_hidden[:, -1:, :],
                         quad_last[:, -1:, :] if quad_last is not None else None,
+                        normed_h=normed_last[:, -1:, :] if normed_last is not None else None,
                     ).squeeze(0).squeeze(0)
                     early_hidden = getattr(out, "loopcd_early_hidden", None)
                     if early_hidden is not None:
@@ -1503,6 +1539,7 @@ class ReplState:
     loops: int = 4
     max_loops: int = 8
     is_looped: bool = True
+    unbounded_loops: bool = False
     temperature: float = 0.7
     top_p: float = 0.9
     top_k: int = 50
@@ -1556,15 +1593,18 @@ def handle_slash_command(line: str, state: ReplState) -> tuple[bool, str, bool]:
 
     if cmd == "/loops":
         if not arg:
-            return True, f"loops={state.loops} (max {state.max_loops})", False
+            cap_str = "unbounded" if state.unbounded_loops else f"max {state.max_loops}"
+            return True, f"loops={state.loops} ({cap_str})", False
         if not state.is_looped:
             return True, "model is not looped; /loops has no effect.", False
         try:
             n = int(arg)
         except ValueError:
-            return True, f"invalid loop count: {arg!r} (expected integer 1..{state.max_loops})", False
-        if n < 1 or n > state.max_loops:
-            return True, f"loop count {n} out of range 1..{state.max_loops}", False
+            rng_str = ">= 1" if state.unbounded_loops else f"1..{state.max_loops}"
+            return True, f"invalid loop count: {arg!r} (expected integer {rng_str})", False
+        if n < 1 or ((not state.unbounded_loops) and n > state.max_loops):
+            rng_str = ">= 1" if state.unbounded_loops else f"1..{state.max_loops}"
+            return True, f"loop count {n} out of range {rng_str}", False
         state.loops = n
         return True, f"loops set to {n}", False
 
@@ -1888,7 +1928,7 @@ async function loadInfo() {
     const r = await fetch('/api/info');
     const info = await r.json();
     metaEl.textContent = `${info.variant} · ${info.device} ${info.dtype} · engram=${info.engram_device}`;
-    loopsEl.max = info.max_loops;
+    if (!info.unbounded_loops) { loopsEl.max = info.max_loops; } else { loopsEl.removeAttribute('max'); }
     loopsEl.value = info.default_loops;
     if (info.defaults) {
       tempEl.value = info.defaults.temperature;
@@ -2185,7 +2225,10 @@ class ChatRequestHandler(BaseHTTPRequestHandler):
         req_loops = body.get("loops", self.server.defaults.loops)
         loops: Optional[int] = None
         if self.server.cfg.is_looped and req_loops is not None:
-            loops = max(1, min(int(req_loops), int(self.server.cfg.max_loops)))
+            if _is_unbounded_stationary_loops(self.server.cfg):
+                loops = max(1, int(req_loops))
+            else:
+                loops = max(1, min(int(req_loops), int(self.server.cfg.max_loops)))
 
         max_prompt_len = max(
             1, self.server.cfg.max_seq_len - min(max_new_tokens, self.server.cfg.max_seq_len // 2)
@@ -2436,10 +2479,12 @@ def main(argv: Optional[list[str]] = None) -> int:
     )
     tokenizer = load_qwen_tokenizer(cfg.tokenizer_name)
 
+    unbounded_loops = _is_unbounded_stationary_loops(cfg)
     if cfg.is_looped:
         if args.loops is not None:
-            if args.loops < 1 or args.loops > cfg.max_loops:
-                raise ValueError(f"--loops {args.loops} out of range 1..{cfg.max_loops}")
+            if args.loops < 1 or ((not unbounded_loops) and args.loops > cfg.max_loops):
+                rng_str = ">= 1" if unbounded_loops else f"1..{cfg.max_loops}"
+                raise ValueError(f"--loops {args.loops} out of range {rng_str}")
             eff_loops = args.loops
         else:
             eff_loops = int(cfg.default_num_loops)
@@ -2452,6 +2497,7 @@ def main(argv: Optional[list[str]] = None) -> int:
         loops=eff_loops,
         max_loops=max_loops,
         is_looped=bool(cfg.is_looped),
+        unbounded_loops=unbounded_loops,
         temperature=args.temperature,
         top_p=args.top_p,
         top_k=args.top_k,

@@ -60,6 +60,7 @@ from eval_reasoning import (
 from model import (
     CUDAGraphDecodeRunner,
     LoopedKVCache,
+    ModelOutput,
     build_model,
     count_parameters,
     resolve_loop_range,
@@ -1541,8 +1542,14 @@ def generate_rollouts_batch(
     fwd_params = _forward_param_names(raw_model)
     supports_kv_cache = ("use_cache" in fwd_params) and ("past_key_values" in fwd_params)
     supports_loops = "num_loops" in fwd_params
-    supports_final_h = ("return_final_hidden" in fwd_params) and hasattr(
-        raw_model, "_project_logits_from_emb"
+    has_shortlist = getattr(raw_model, "head_shortlist", None) is not None
+    _supports_normed_h = "final_normed_hidden" in getattr(
+        ModelOutput, "__dataclass_fields__", {}
+    )
+    supports_final_h = (
+        ("return_final_hidden" in fwd_params)
+        and hasattr(raw_model, "_project_logits_from_emb")
+        and ((not has_shortlist) or _supports_normed_h)
     )
     supports_attn_mask = "attention_mask" in fwd_params
 
@@ -1656,9 +1663,15 @@ def generate_rollouts_batch(
                     past_kv = pw_out.past_key_values
                     assert past_kv is not None
                     q_last_1 = getattr(pw_out, "final_quad_hidden", None)
+                    n_last_1 = getattr(pw_out, "final_normed_hidden", None)
+                    if has_shortlist and n_last_1 is None:
+                        raise RuntimeError(
+                            "TieredQuadHead (head_shortlist) requires ModelOutput.final_normed_hidden"
+                        )
                     last_logits_1 = raw_model._project_logits_from_emb(
                         pw_out.final_hidden[:, -1, :],
                         q_last_1[:, -1, :] if q_last_1 is not None else None,
+                        normed_h=n_last_1[:, -1, :] if n_last_1 is not None else None,
                     )
                 past_kv = past_kv.expand_batch(bsz)
                 prefix_prefetched_logits = last_logits_1.expand(bsz, -1)
@@ -1709,9 +1722,15 @@ def generate_rollouts_batch(
                         # (q_emb); otherwise token-0 logits miss the c_det * <q, w^2> term
                         # and cached old_logp diverges from teacher-forced new_logp.
                         q_last = getattr(out, "final_quad_hidden", None)
+                        n_last = getattr(out, "final_normed_hidden", None)
+                        if has_shortlist and n_last is None:
+                            raise RuntimeError(
+                                "TieredQuadHead (head_shortlist) requires ModelOutput.final_normed_hidden"
+                            )
                         last_logits = raw_model._project_logits_from_emb(
                             out.final_hidden[:, -1, :],
                             q_last[:, -1, :] if q_last is not None else None,
+                            normed_h=n_last[:, -1, :] if n_last is not None else None,
                         )
                     else:
                         kw = {
@@ -2006,6 +2025,10 @@ def _fused_logprob_inputs(
     head is active for this call, mirroring `_project_logits_from_emb`'s guard
     exactly; the per-chunk q slice is substituted by the caller's closure.
     """
+    if getattr(raw_model, "head_shortlist", None) is not None:
+        # P0-11: fused_linear_logprob does not support TieredQuadHead's head_shortlist
+        # residual; fall back to chunked _project_logits_from_emb with normed_h.
+        return None
     weight = getattr(getattr(raw_model, "tok_emb", None), "weight", None)
     if not isinstance(weight, torch.Tensor) or weight.ndim != 2:
         return None
@@ -2054,6 +2077,7 @@ def _make_chunk_logp_fn(
         h_slice: torch.Tensor,
         q_slice: Optional[torch.Tensor],
         tgt_slice: torch.Tensor,
+        n_slice: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
         if fused_weight is not None:
             return fused_linear_logprob(
@@ -2070,11 +2094,11 @@ def _make_chunk_logp_fn(
                 chunk_size=fused_chunk_size,
             )
         if w_h2_shared is not None and q_slice is not None:
-            logits_c = raw_model._project_logits_from_emb(h_slice, None)
+            logits_c = raw_model._project_logits_from_emb(h_slice, None, normed_h=n_slice)
             c_det = raw_model._bounded_c_det(logits_c.dtype)
             logits_c = logits_c + c_det * F.linear(q_slice, w_h2_shared)
         else:
-            logits_c = raw_model._project_logits_from_emb(h_slice, q_slice)
+            logits_c = raw_model._project_logits_from_emb(h_slice, q_slice, normed_h=n_slice)
         logits_c = logits_c.float()
         if scale_temp:
             logits_c = logits_c / temp_f
@@ -2127,7 +2151,13 @@ def compute_completion_logprobs(
     raw_model = unwrap_model(model)
     fwd_params = _forward_param_names(raw_model)
     supports_loops = "num_loops" in fwd_params
-    supports_final_h = "return_final_hidden" in fwd_params
+    has_shortlist = getattr(raw_model, "head_shortlist", None) is not None
+    _supports_normed_h = "final_normed_hidden" in getattr(
+        ModelOutput, "__dataclass_fields__", {}
+    )
+    supports_final_h = ("return_final_hidden" in fwd_params) and (
+        (not has_shortlist) or _supports_normed_h
+    )
 
     with autocast_ctx():
         if supports_final_h and hasattr(raw_model, "_project_logits_from_emb"):
@@ -2145,6 +2175,14 @@ def compute_completion_logprobs(
             q_comp = (
                 q_full[0, p_len - 1 : p_len - 1 + c_len, :] if q_full is not None else None
             )
+            n_full = getattr(out, "final_normed_hidden", None)
+            n_comp = (
+                n_full[0, p_len - 1 : p_len - 1 + c_len, :] if n_full is not None else None
+            )
+            if has_shortlist and n_comp is None:
+                raise RuntimeError(
+                    "TieredQuadHead (head_shortlist) requires ModelOutput.final_normed_hidden"
+                )
             cs = _clamp_logprob_chunk_size(logprob_chunk_size)
             chunks: list[torch.Tensor] = []
             use_fused = _resolve_use_fused_logprob(use_fused_logprob, h_comp)
@@ -2169,6 +2207,7 @@ def compute_completion_logprobs(
                 end = min(start + cs, c_len)
                 h_slice = h_comp[start:end]
                 q_slice = q_comp[start:end] if q_comp is not None else None
+                n_slice = n_comp[start:end] if n_comp is not None else None
                 tgt_slice = y_comp[start:end]
                 if use_ckpt:
                     out_c = torch.utils.checkpoint.checkpoint(
@@ -2176,10 +2215,11 @@ def compute_completion_logprobs(
                         h_slice,
                         q_slice,
                         tgt_slice,
+                        n_slice,
                         use_reentrant=False,
                     )
                 else:
-                    out_c = _chunk_logp(h_slice, q_slice, tgt_slice)
+                    out_c = _chunk_logp(h_slice, q_slice, tgt_slice, n_slice)
                 if return_entropy:
                     lp_c, ent_c = out_c
                     chunks.append(lp_c)
@@ -2272,7 +2312,13 @@ def compute_completion_logprobs_batch(
     raw_model = unwrap_model(model)
     fwd_params = _forward_param_names(raw_model)
     supports_loops = "num_loops" in fwd_params
-    supports_final_h = "return_final_hidden" in fwd_params
+    has_shortlist = getattr(raw_model, "head_shortlist", None) is not None
+    _supports_normed_h = "final_normed_hidden" in getattr(
+        ModelOutput, "__dataclass_fields__", {}
+    )
+    supports_final_h = ("return_final_hidden" in fwd_params) and (
+        (not has_shortlist) or _supports_normed_h
+    )
 
     comp_lens = [c_len for _, c_len in spans]
     y_flat = torch.tensor(
@@ -2307,6 +2353,22 @@ def compute_completion_logprobs_batch(
                 if q_full is not None
                 else None
             )
+            n_full = getattr(out, "final_normed_hidden", None)
+            n_flat = (
+                torch.cat(
+                    [
+                        n_full[b, p_len - 1 : p_len - 1 + c_len, :]
+                        for b, (p_len, c_len) in enumerate(spans)
+                    ],
+                    dim=0,
+                )
+                if n_full is not None
+                else None
+            )
+            if has_shortlist and n_flat is None:
+                raise RuntimeError(
+                    "TieredQuadHead (head_shortlist) requires ModelOutput.final_normed_hidden"
+                )
             total_c = h_flat.shape[0]
             cs = _clamp_logprob_chunk_size(logprob_chunk_size)
             chunks: list[torch.Tensor] = []
@@ -2330,6 +2392,7 @@ def compute_completion_logprobs_batch(
                 end = min(start + cs, total_c)
                 h_slice = h_flat[start:end]
                 q_slice = q_flat[start:end] if q_flat is not None else None
+                n_slice = n_flat[start:end] if n_flat is not None else None
                 tgt_slice = y_flat[start:end]
                 if use_ckpt:
                     out_c = torch.utils.checkpoint.checkpoint(
@@ -2337,10 +2400,11 @@ def compute_completion_logprobs_batch(
                         h_slice,
                         q_slice,
                         tgt_slice,
+                        n_slice,
                         use_reentrant=False,
                     )
                 else:
-                    out_c = _chunk_logp(h_slice, q_slice, tgt_slice)
+                    out_c = _chunk_logp(h_slice, q_slice, tgt_slice, n_slice)
                 if return_entropy:
                     lp_c, ent_c = out_c
                     chunks.append(lp_c)
@@ -3374,38 +3438,31 @@ def build_frozen_ref_model(
     *,
     device: torch.device,
     ref_dtype: torch.dtype = torch.float32,
-    share_engram: bool = True,
+    share_engram: bool = False,
 ) -> nn.Module:
     """Create a frozen FP32 inference-only reference copy without extra optimizer states.
 
     Weights are kept in FP32 (so autocast handles mixed-precision matmuls without permanently
-    quantizing reference weights/norms to BF16/FP16). When `share_engram=True` (valid whenever
-    `engram_lr_mult == 0.0`), the reference model shares the policy's frozen `engram_table`
-    module so zero duplicate Engram memory is used.
+    quantizing reference weights/norms to BF16/FP16). Never aliases `policy_model.engram_table`
+    onto `ref_model` so mutable module state (`training`, dropout, EMA buffers) remains strictly
+    isolated from policy training (P0-14).
     """
-    _ = ref_dtype  # kept for backward-compatible signature; weights stay FP32 under autocast
+    _ = (ref_dtype, share_engram)  # kept for backward-compatible signature; never alias mutable engram_table
     raw_policy = unwrap_model(policy_model)
     ref_cfg = copy.deepcopy(cfg)
     ref_cfg.engram_dropout = 0.0
     ref_model = build_model(ref_cfg, load_canon_from_tokenizer=False)
     ref_model.load_state_dict(raw_policy.state_dict(), strict=True)
 
-    if share_engram and getattr(raw_policy, "engram_table", None) is not None:
-        ref_model.engram_table = raw_policy.engram_table
-
     ref_model.set_grad_checkpointing("none")
     ref_model.eval()
     for p in ref_model.parameters():
         p.requires_grad_(False)
+    ref_eng = getattr(ref_model, "engram_table", None)
+    if ref_eng is not None and hasattr(ref_eng, "set_ema_update_active"):
+        ref_eng.set_ema_update_active(False)
 
-    # Keep non-shared reference weights in FP32 on target device (autocast runs mixed precision).
-    if share_engram and getattr(ref_model, "engram_table", None) is not None:
-        engram_mod = ref_model.engram_table
-        ref_model.engram_table = None
-        ref_model.to(device=device, dtype=torch.float32)
-        ref_model.engram_table = engram_mod
-    else:
-        ref_model.to(device=device, dtype=torch.float32)
+    ref_model.to(device=device, dtype=torch.float32)
     return ref_model
 
 
@@ -3593,6 +3650,9 @@ def _supports_chat_anchor_forward_kl(model: nn.Module, ref_model: Optional[nn.Mo
     """True when both models expose the final-hidden + projection path for KL."""
     if ref_model is None:
         return False
+    _supports_normed_h = "final_normed_hidden" in getattr(
+        ModelOutput, "__dataclass_fields__", {}
+    )
     for m in (model, ref_model):
         try:
             raw = unwrap_model(m)
@@ -3604,6 +3664,8 @@ def _supports_chat_anchor_forward_kl(model: nn.Module, ref_model: Optional[nn.Mo
             return False
         if "return_final_hidden" not in _forward_param_names(raw):
             return False
+        if getattr(raw, "head_shortlist", None) is not None and not _supports_normed_h:
+            return False
     return True
 
 
@@ -3612,14 +3674,15 @@ def _project_chat_anchor_logits(
     w_h2_shared: Optional[torch.Tensor],
     h_slice: torch.Tensor,
     q_slice: Optional[torch.Tensor],
+    n_slice: Optional[torch.Tensor] = None,
 ) -> torch.Tensor:
-    """Project hidden states to float32 full-vocab logits (Quad-RBF aware)."""
+    """Project hidden states to float32 full-vocab logits (Quad-RBF + TieredQuadHead aware)."""
     if w_h2_shared is not None and q_slice is not None:
-        logits = raw_model._project_logits_from_emb(h_slice, None)
+        logits = raw_model._project_logits_from_emb(h_slice, None, normed_h=n_slice)
         c_det = raw_model._bounded_c_det(logits.dtype)
         logits = logits + c_det * F.linear(q_slice, w_h2_shared)
     else:
-        logits = raw_model._project_logits_from_emb(h_slice, q_slice)
+        logits = raw_model._project_logits_from_emb(h_slice, q_slice, normed_h=n_slice)
     return logits.float()
 
 
@@ -3676,6 +3739,12 @@ def _compute_chat_anchor_forward_kl_items(
             if q_full_pol is not None
             else None
         )
+        n_full_pol = getattr(out_pol, "final_normed_hidden", None)
+        n_pol = (
+            n_full_pol[0, p_len - 1 : p_len - 1 + c_len, :]
+            if n_full_pol is not None
+            else None
+        )
 
         x_ref = torch.tensor(full_ids[:-1], dtype=torch.long, device=ref_device).unsqueeze(0)
         kw_ref: dict[str, Any] = {
@@ -3694,18 +3763,26 @@ def _compute_chat_anchor_forward_kl_items(
                 if q_full_ref is not None
                 else None
             )
+            n_full_ref = getattr(out_ref, "final_normed_hidden", None)
+            n_ref = (
+                n_full_ref[0, p_len - 1 : p_len - 1 + c_len, :]
+                if n_full_ref is not None
+                else None
+            )
             w_h2_ref = _hoisted_quad_weight_h2(ref_raw, q_ref)
         w_h2_pol = _hoisted_quad_weight_h2(pol_raw, q_pol)
 
         def _chunk_kl(
             hp: torch.Tensor,
             qp: Optional[torch.Tensor],
+            np_: Optional[torch.Tensor],
             hr: torch.Tensor,
             qr: Optional[torch.Tensor],
+            nr: Optional[torch.Tensor],
         ) -> torch.Tensor:
             with autocast_ctx():
                 pol_logits = _project_chat_anchor_logits(
-                    pol_raw, w_h2_pol, hp, qp
+                    pol_raw, w_h2_pol, hp, qp, np_
                 )
             if scale_temp:
                 pol_logits = pol_logits / temp_f
@@ -3716,9 +3793,14 @@ def _compute_chat_anchor_forward_kl_items(
                     if (qr is not None and qr.device != ref_device)
                     else qr
                 )
+                nr_dev = (
+                    nr.to(ref_device)
+                    if (nr is not None and nr.device != ref_device)
+                    else nr
+                )
                 with ref_autocast_ctx():
                     ref_logits = _project_chat_anchor_logits(
-                        ref_raw, w_h2_ref, hr_dev, qr_dev
+                        ref_raw, w_h2_ref, hr_dev, qr_dev, nr_dev
                     )
                 ref_logits = ref_logits.to(
                     device=pol_logits.device, dtype=torch.float32
@@ -3734,21 +3816,24 @@ def _compute_chat_anchor_forward_kl_items(
             end = min(start + kl_chunk, c_len)
             hp = h_pol[start:end]
             qp = q_pol[start:end] if q_pol is not None else None
+            np_ = n_pol[start:end] if n_pol is not None else None
             hr = h_ref[start:end]
             qr = q_ref[start:end] if q_ref is not None else None
+            nr = n_ref[start:end] if n_ref is not None else None
             needs_grad = bool(
                 torch.is_grad_enabled()
                 and (
                     hp.requires_grad
                     or (qp is not None and qp.requires_grad)
+                    or (np_ is not None and np_.requires_grad)
                 )
             )
             if needs_grad:
                 kl_c = torch.utils.checkpoint.checkpoint(
-                    _chunk_kl, hp, qp, hr, qr, use_reentrant=False
+                    _chunk_kl, hp, qp, np_, hr, qr, nr, use_reentrant=False
                 )
             else:
-                kl_c = _chunk_kl(hp, qp, hr, qr)
+                kl_c = _chunk_kl(hp, qp, np_, hr, qr, nr)
             chunks.append(kl_c)
         out.append(torch.cat(chunks, dim=0))
     return out
@@ -5419,25 +5504,13 @@ def train_grpo(
             )
             if cfg.is_looped and int(loop_max) > ref_prev_max:
                 _extend_loop_slots_on_model(ref_model, ref_cfg, ref_prev_max, int(loop_max))
-            share_engram_resume = (
-                args.engram_lr_mult == 0.0
-                and ref_device == device
-                and getattr(model, "engram_table", None) is not None
-                and _engram_tables_identical(model, ref_model)
-            )
-            if share_engram_resume:
-                ref_model.engram_table = model.engram_table
+            # P0-14: never alias model.engram_table onto ref_model (mutable training
+            # state / dropout / EMA buffers must stay strictly isolated on ref_model).
             ref_model.set_grad_checkpointing("none")
             ref_model.eval()
             for p in ref_model.parameters():
                 p.requires_grad_(False)
-            if share_engram_resume:
-                em = ref_model.engram_table
-                ref_model.engram_table = None
-                ref_model.to(device=ref_device, dtype=torch.float32)
-                ref_model.engram_table = em
-            else:
-                ref_model.to(device=ref_device, dtype=torch.float32)
+            ref_model.to(device=ref_device, dtype=torch.float32)
         elif ref_ckpt_arg:
             # Fresh run with an explicit --ref-ckpt: anchor the KL reference to that
             # checkpoint (e.g. a clean post-SFT or WiSE-FT merge) instead of copying
@@ -5462,31 +5535,15 @@ def train_grpo(
             )
             if cfg.is_looped and int(loop_max) > ref_prev_max:
                 _extend_loop_slots_on_model(ref_model, ref_cfg, ref_prev_max, int(loop_max))
-            same_source_as_ref = bool(source_ckpt_path) and _same_path(
-                ref_ckpt_arg, source_ckpt_path
-            )
-            share_engram_ref = (
-                args.engram_lr_mult == 0.0
-                and ref_device == device
-                and getattr(model, "engram_table", None) is not None
-                and (same_source_as_ref or _engram_tables_identical(model, ref_model))
-            )
-            if share_engram_ref:
-                ref_model.engram_table = model.engram_table
+            # P0-14: keep ref_model.engram_table isolated from policy mutable state.
             ref_model.set_grad_checkpointing("none")
             ref_model.eval()
             for p in ref_model.parameters():
                 p.requires_grad_(False)
-            if share_engram_ref:
-                em = ref_model.engram_table
-                ref_model.engram_table = None
-                ref_model.to(device=ref_device, dtype=torch.float32)
-                ref_model.engram_table = em
-            else:
-                ref_model.to(device=ref_device, dtype=torch.float32)
+            ref_model.to(device=ref_device, dtype=torch.float32)
             print(
                 f"[grpo] KL reference anchored to --ref-ckpt {ref_ckpt_arg} "
-                f"(shared_engram={share_engram_ref})",
+                "(shared_engram=False)",
                 flush=True,
             )
         else:
@@ -5495,8 +5552,15 @@ def train_grpo(
                 cfg,
                 device=ref_device,
                 ref_dtype=torch.float32,
-                share_engram=(args.engram_lr_mult == 0.0 and ref_device == device),
+                share_engram=False,
             )
+
+    # P0-14: freeze Engram EMA zero-mean statistics on both policy and reference so
+    # rollout old_logp == teacher-forced new_logp and ref_model stays strictly stationary.
+    for _m_ema in (model, ref_model):
+        _eng_ema = getattr(unwrap_model(_m_ema), "engram_table", None) if _m_ema is not None else None
+        if _eng_ema is not None and hasattr(_eng_ema, "set_ema_update_active"):
+            _eng_ema.set_ema_update_active(False)
 
     if args.engram_lr_mult == 0.0:
         engram_mod = getattr(model, "engram_table", None)
@@ -5524,6 +5588,9 @@ def train_grpo(
     # (MuonAdamW) no-op a non-finite step exactly, with zero host syncs, so the
     # per-step `.item()` grad-norm reads below are unnecessary on that path.
     _step_takes_found_inf = "found_inf" in inspect.signature(optimizer.step).parameters
+    _raw_grpo_init = unwrap_model(model)
+    _oec_fn = getattr(_raw_grpo_init, "center_output_embeddings_", None)
+    _oec_takes_skip = callable(_oec_fn) and ("skip" in inspect.signature(_oec_fn).parameters)
 
     start_step = 0
     tokens_seen = 0
@@ -6369,6 +6436,10 @@ def train_grpo(
                                 flush=True,
                             )
                 if step_ok:
+                    raw_ep_model = unwrap_model(model)
+                    use_oec_grpo = bool(getattr(cfg, "use_oec", False)) and hasattr(
+                        raw_ep_model, "center_output_embeddings_"
+                    )
                     if scaler.is_enabled():
                         scale_before = scaler.get_scale()
                         scaler.step(optimizer)
@@ -6376,10 +6447,20 @@ def train_grpo(
                         if scaler.get_scale() >= scale_before:
                             step_did_opt = True
                             real_steps_t.add_(1.0)
+                            if use_oec_grpo:
+                                if _oec_takes_skip:
+                                    raw_ep_model.center_output_embeddings_(skip=None)
+                                else:
+                                    raw_ep_model.center_output_embeddings_()
                     else:
                         if _step_takes_found_inf:
                             optimizer.step(found_inf=step_nonfinite)
                             step_did_opt = True
+                            if use_oec_grpo:
+                                if _oec_takes_skip:
+                                    raw_ep_model.center_output_embeddings_(skip=step_nonfinite)
+                                else:
+                                    raw_ep_model.center_output_embeddings_()
                             # P1-8: accumulate REAL steps on-device (zero host
                             # sync per epoch); a found_inf no-op adds 0.
                             if step_nonfinite is not None:
@@ -6392,6 +6473,11 @@ def train_grpo(
                             optimizer.step()
                             step_did_opt = True
                             real_steps_t.add_(1.0)
+                            if use_oec_grpo:
+                                if _oec_takes_skip:
+                                    raw_ep_model.center_output_embeddings_(skip=None)
+                                else:
+                                    raw_ep_model.center_output_embeddings_()
                 else:
                     optimizer.zero_grad(set_to_none=True)
 

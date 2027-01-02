@@ -29,7 +29,7 @@ import torch.nn.functional as F
 
 import eval_probes
 from config import ModelConfig, get_preset_config
-from model import LoopedKVCache, apply_loopcd_logits, build_model, count_parameters
+from model import LoopedKVCache, ModelOutput, apply_loopcd_logits, build_model, count_parameters
 from tokenizer_utils import build_canonicalization_table, load_qwen_tokenizer
 
 
@@ -633,6 +633,21 @@ def _supports_quad_projection(model) -> bool:
         return False
 
 
+def _supports_tiered_shortlist_projection(model) -> bool:
+    """True when a TieredQuadHead model can thread final_normed_hidden on the hidden path."""
+    if getattr(model, "head_shortlist", None) is None:
+        return True
+    if "final_normed_hidden" not in getattr(ModelOutput, "__dataclass_fields__", {}):
+        return False
+    proj = getattr(model, "_project_logits_from_emb", None)
+    if not callable(proj):
+        return False
+    try:
+        return "normed_h" in inspect.signature(proj).parameters
+    except (TypeError, ValueError):
+        return False
+
+
 def _infer_model_vocab_size(model) -> Optional[int]:
     for attr in ("cfg", "config"):
         obj = getattr(model, attr, None)
@@ -672,16 +687,17 @@ def _score_hidden_chunks(
     loopcd_adaptive: bool = False,
     loopcd_tau: float = 0.3,
     comp_q: Optional[torch.Tensor] = None,
-    quad_proj: Optional[Callable[[torch.Tensor, torch.Tensor], torch.Tensor]] = None,
+    quad_proj: Optional[Callable[..., torch.Tensor]] = None,
+    comp_normed_h: Optional[torch.Tensor] = None,
 ) -> torch.Tensor:
     """Compute exact fp32 log-probs for completion hidden states only (skips context LM head).
 
     When `loopcd_adaptive` is set and `early_comp_h` is provided, the LoopCD-Logits
     contrast uses the cosine-gated per-token alpha from eval_probes instead of the
     fixed scalar (alpha_t = alpha_0 * clamp((1 - cos(h_R, h_e)) / tau, 0, 1)).
-    When `comp_q` + `quad_proj` are provided (Quad-RBF models), both final and early
-    LoopCD logits are projected through `model._project_logits_from_emb(h, q)` so
-    the quad term is preserved consistently.
+    When `comp_q` + `quad_proj` (and optional `comp_normed_h` for TieredQuadHead)
+    are provided, logits are projected through `model._project_logits_from_emb` so
+    both the quad term and `head_shortlist` residual are preserved consistently.
     """
     M = comp_h.shape[0]
     if M == 0:
@@ -696,8 +712,15 @@ def _score_hidden_chunks(
     for start in range(0, M, cs):
         end = min(start + cs, M)
         with autocast_ctx():
-            if quad_proj is not None and comp_q is not None:
-                logits = quad_proj(comp_h[start:end], comp_q[start:end])
+            if quad_proj is not None and (comp_q is not None or comp_normed_h is not None):
+                if comp_normed_h is not None:
+                    logits = quad_proj(
+                        comp_h[start:end],
+                        comp_q[start:end] if comp_q is not None else None,
+                        normed_h=comp_normed_h[start:end],
+                    )
+                else:
+                    logits = quad_proj(comp_h[start:end], comp_q[start:end])
             else:
                 logits = F.linear(comp_h[start:end], lm_weight, bias)
             if early_comp_h is not None:
@@ -882,9 +905,16 @@ def score_completion(
     tok_emb = getattr(model, "tok_emb", None)
     quad_head = bool(getattr(model, "use_quad_rbf_head", False))
     quad_proj_ok = _supports_quad_projection(model)
-    # Quad-RBF models use the hidden path only when their projection accepts
-    # q_emb, so the quad term is threaded instead of silently dropped.
-    use_hidden_path = (tok_emb is not None) and ((not quad_head) or quad_proj_ok)
+    has_shortlist = getattr(model, "head_shortlist", None) is not None
+    shortlist_proj_ok = _supports_tiered_shortlist_projection(model)
+    # Quad-RBF / TieredQuadHead models use the hidden path only when their
+    # projection threads q_emb and final_normed_hidden (and fall back to full
+    # logits under LoopCD when head_shortlist is active).
+    use_hidden_path = (
+        (tok_emb is not None)
+        and ((not quad_head) or quad_proj_ok)
+        and ((not has_shortlist) or (shortlist_proj_ok and loopcd_mode == "none" and not loopcd_adaptive))
+    )
     # adaptive hidden_ortho is only possible on the hidden path with exit-hiddens
     # support; otherwise fall back to fixed-alpha LoopCD (never silently drop it).
     fwd_params = inspect.signature(model.forward).parameters
@@ -922,7 +952,8 @@ def score_completion(
             )
         comp_h = out.final_hidden[0, lo:]
         comp_q: Optional[torch.Tensor] = None
-        quad_proj: Optional[Callable[[torch.Tensor, torch.Tensor], torch.Tensor]] = None
+        comp_normed_h: Optional[torch.Tensor] = None
+        quad_proj: Optional[Callable[..., torch.Tensor]] = None
         if quad_head:
             q_full = getattr(out, "final_quad_hidden", None)
             if q_full is not None and quad_proj_ok:
@@ -935,6 +966,14 @@ def score_completion(
                     RuntimeWarning,
                     stacklevel=2,
                 )
+        if has_shortlist:
+            n_full = getattr(out, "final_normed_hidden", None)
+            if n_full is None:
+                raise RuntimeError(
+                    "TieredQuadHead (head_shortlist) requires ModelOutput.final_normed_hidden"
+                )
+            comp_normed_h = n_full[0, lo:]
+            quad_proj = model._project_logits_from_emb
         early_comp_h = None
         early_comp_q: Optional[torch.Tensor] = None
         if adaptive_hidden:
@@ -985,6 +1024,7 @@ def score_completion(
             loopcd_tau=loopcd_tau,
             comp_q=comp_q,
             quad_proj=quad_proj,
+            comp_normed_h=comp_normed_h,
         )
     else:
         logits = _forward_logits(model, inp, num_loops, autocast_ctx, loopcd_kwargs=loopcd_kwargs)[0]  # (T, V)
@@ -1099,12 +1139,21 @@ def _score_prefix_kv_groups(
                 cache = getattr(out, "past_key_values", cache)
             comp_h = out.final_hidden[0]
             comp_q: Optional[torch.Tensor] = None
-            quad_proj: Optional[Callable[[torch.Tensor, torch.Tensor], torch.Tensor]] = None
+            comp_normed_h: Optional[torch.Tensor] = None
+            quad_proj: Optional[Callable[..., torch.Tensor]] = None
             if use_quad_rbf:
                 q_full = getattr(out, "final_quad_hidden", None)
                 if q_full is not None and quad_proj_ok:
                     comp_q = q_full[0]
                     quad_proj = model._project_logits_from_emb
+            if getattr(model, "head_shortlist", None) is not None:
+                n_full = getattr(out, "final_normed_hidden", None)
+                if n_full is None:
+                    raise RuntimeError(
+                        "TieredQuadHead (head_shortlist) requires ModelOutput.final_normed_hidden"
+                    )
+                comp_normed_h = n_full[0]
+                quad_proj = model._project_logits_from_emb
             tgts = torch.tensor(tgt_slice, dtype=torch.long, device=device)
             all_lp = _score_hidden_chunks(
                 comp_h,
@@ -1115,6 +1164,7 @@ def _score_prefix_kv_groups(
                 lm_bias=lm_bias,
                 comp_q=comp_q,
                 quad_proj=quad_proj,
+                comp_normed_h=comp_normed_h,
             )
             s_raw = float(all_lp.sum().item())
             raw_scores[item_idx][choice_idx] = s_raw
@@ -1252,9 +1302,16 @@ def evaluate_task(
     tok_emb = getattr(model, "tok_emb", None)
     use_quad_rbf = bool(getattr(model, "use_quad_rbf_head", False))
     quad_proj_ok = _supports_quad_projection(model)
-    # Quad-RBF models use the hidden path only when their projection accepts
-    # q_emb (final_quad_hidden is then threaded into the logits projection).
-    use_hidden_path = (tok_emb is not None) and ((not use_quad_rbf) or quad_proj_ok)
+    has_shortlist = getattr(model, "head_shortlist", None) is not None
+    shortlist_proj_ok = _supports_tiered_shortlist_projection(model)
+    # Quad-RBF / TieredQuadHead models use the hidden path only when their
+    # projection threads q_emb and final_normed_hidden (falling back to full
+    # logits under LoopCD when head_shortlist is active).
+    use_hidden_path = (
+        (tok_emb is not None)
+        and ((not use_quad_rbf) or quad_proj_ok)
+        and ((not has_shortlist) or (shortlist_proj_ok and loopcd_mode == "none" and not loopcd_adaptive))
+    )
     if not use_hidden_path:
         vocab_sz = _infer_model_vocab_size(model)
         if vocab_sz is not None and vocab_sz > 0:
@@ -1388,7 +1445,8 @@ def evaluate_task(
                     dim=0,
                 )
                 comp_q: Optional[torch.Tensor] = None
-                quad_proj: Optional[Callable[[torch.Tensor, torch.Tensor], torch.Tensor]] = None
+                comp_normed_h: Optional[torch.Tensor] = None
+                quad_proj: Optional[Callable[..., torch.Tensor]] = None
                 if use_quad_rbf:
                     q_final = getattr(out, "final_quad_hidden", None)
                     if q_final is not None and quad_proj_ok:
@@ -1407,6 +1465,20 @@ def evaluate_task(
                             RuntimeWarning,
                             stacklevel=2,
                         )
+                if has_shortlist:
+                    n_final = getattr(out, "final_normed_hidden", None)
+                    if n_final is None:
+                        raise RuntimeError(
+                            "TieredQuadHead (head_shortlist) requires ModelOutput.final_normed_hidden"
+                        )
+                    comp_normed_h = torch.cat(
+                        [
+                            n_final[b, lo : len(inp_ids)]
+                            for b, (_, _, inp_ids, _, lo, _, _) in enumerate(batch)
+                        ],
+                        dim=0,
+                    )
+                    quad_proj = model._project_logits_from_emb
                 early_comp_h = None
                 early_comp_q = None
                 if adaptive_hidden:
@@ -1497,6 +1569,7 @@ def evaluate_task(
                     loopcd_tau=loopcd_tau,
                     comp_q=comp_q,
                     quad_proj=quad_proj,
+                    comp_normed_h=comp_normed_h,
                 )
                 if need_rank_now:
                     core_states = getattr(out, "core_states", None)
@@ -1740,9 +1813,16 @@ def evaluate_gen_task(
     tok_emb = getattr(model, "tok_emb", None)
     use_quad_rbf = bool(getattr(model, "use_quad_rbf_head", False))
     quad_proj_ok = _supports_quad_projection(model)
-    # Quad-RBF models use the hidden path only when their projection accepts
-    # q_emb (final_quad_hidden is then threaded into the logits projection).
-    use_hidden_path = (tok_emb is not None) and ((not use_quad_rbf) or quad_proj_ok)
+    has_shortlist = getattr(model, "head_shortlist", None) is not None
+    shortlist_proj_ok = _supports_tiered_shortlist_projection(model)
+    # Quad-RBF / TieredQuadHead models use the hidden path only when their
+    # projection threads q_emb and final_normed_hidden (falling back to full
+    # logits under LoopCD when head_shortlist is active).
+    use_hidden_path = (
+        (tok_emb is not None)
+        and ((not use_quad_rbf) or quad_proj_ok)
+        and ((not has_shortlist) or (shortlist_proj_ok and loopcd_mode == "none" and not loopcd_adaptive))
+    )
     if not use_hidden_path:
         vocab_sz = _infer_model_vocab_size(model)
         if vocab_sz is not None and vocab_sz > 0:
@@ -1833,7 +1913,8 @@ def evaluate_gen_task(
                     dim=0,
                 )
                 comp_q: Optional[torch.Tensor] = None
-                quad_proj: Optional[Callable[[torch.Tensor, torch.Tensor], torch.Tensor]] = None
+                comp_normed_h: Optional[torch.Tensor] = None
+                quad_proj: Optional[Callable[..., torch.Tensor]] = None
                 if use_quad_rbf:
                     q_final = getattr(out, "final_quad_hidden", None)
                     if q_final is not None and quad_proj_ok:
@@ -1852,6 +1933,20 @@ def evaluate_gen_task(
                             RuntimeWarning,
                             stacklevel=2,
                         )
+                if has_shortlist:
+                    n_final = getattr(out, "final_normed_hidden", None)
+                    if n_final is None:
+                        raise RuntimeError(
+                            "TieredQuadHead (head_shortlist) requires ModelOutput.final_normed_hidden"
+                        )
+                    comp_normed_h = torch.cat(
+                        [
+                            n_final[b, lo : len(inp_ids)]
+                            for b, (_, inp_ids, _, lo) in enumerate(batch)
+                        ],
+                        dim=0,
+                    )
+                    quad_proj = model._project_logits_from_emb
                 early_comp_h = None
                 early_comp_q = None
                 if adaptive_hidden:
@@ -1935,10 +2030,17 @@ def evaluate_gen_task(
                 for start in range(0, M, cs):
                     end = min(start + cs, M)
                     with autocast_ctx():
-                        if quad_proj is not None and comp_q is not None:
-                            # Quad-RBF: project through _project_logits_from_emb so the
-                            # quad term is included (vocab_bias applied inside it).
-                            logits = quad_proj(comp_h[start:end], comp_q[start:end])
+                        if quad_proj is not None and (comp_q is not None or comp_normed_h is not None):
+                            # Quad-RBF / TieredQuadHead: project through _project_logits_from_emb
+                            # so both the quad term and head_shortlist residual are included.
+                            if comp_normed_h is not None:
+                                logits = quad_proj(
+                                    comp_h[start:end],
+                                    comp_q[start:end] if comp_q is not None else None,
+                                    normed_h=comp_normed_h[start:end],
+                                )
+                            else:
+                                logits = quad_proj(comp_h[start:end], comp_q[start:end])
                         else:
                             logits = F.linear(comp_h[start:end], tok_emb.weight, bias)
                         if early_comp_h is not None:
@@ -2217,11 +2319,15 @@ def evaluate_loop_scaling(
         tok_emb_ls = getattr(model, "tok_emb", None)
         use_quad_ls = bool(getattr(model, "use_quad_rbf_head", False))
         quad_proj_ls_ok = _supports_quad_projection(model)
+        has_shortlist_ls = getattr(model, "head_shortlist", None) is not None
+        # TieredQuadHead disables the hidden LoopCD-logits shortcut (no early normed_h)
+        # so full model logits retain head_shortlist on both early and final exits.
         use_hidden_loopcd = (
             want_logits
             and tok_emb_ls is not None
             and "return_final_hidden" in ls_fwd_params
             and ((not use_quad_ls) or quad_proj_ls_ok)
+            and (not has_shortlist_ls)
         )
         lm_bias_ls = getattr(model, "vocab_bias", None) if use_hidden_loopcd else None
         if has_z_loss:
