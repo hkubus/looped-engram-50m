@@ -36,7 +36,7 @@ def zeropower_via_newtonschulz5(G: torch.Tensor, steps: int = 5) -> torch.Tensor
     if transposed:
         X = X.t()
     # Compute Frobenius norm in fp32 so clamp(min=1e-7) is never rounded to 0 in bf16.
-    norm = X.float().norm().clamp(min=1e-7).to(dtype=work_dtype)
+    norm = torch.linalg.vector_norm(X, dtype=torch.float32).clamp(min=1e-7).to(dtype=work_dtype)
     X = X / norm
     for _ in range(steps):
         A = X @ X.t()
@@ -62,7 +62,7 @@ def zeropower_via_newtonschulz5_batched(
     a, b, c = (3.4445, -4.7750, 2.0315)
     work_dtype = torch.bfloat16 if G_batch.is_cuda else torch.float32
     X = G_batch.to(dtype=work_dtype)
-    norms = X.float().flatten(1).norm(dim=1).clamp(min=1e-7).view(-1, 1, 1).to(dtype=work_dtype)
+    norms = torch.linalg.vector_norm(X.flatten(1), dim=1, dtype=torch.float32).clamp(min=1e-7).view(-1, 1, 1).to(dtype=work_dtype)
     X = X / norms
     for _ in range(steps):
         A = torch.bmm(X, X.transpose(1, 2))
@@ -93,7 +93,7 @@ def zeropower_via_polar_express6(G: torch.Tensor, init_div: float = 1.02) -> tor
     transposed = X.size(0) > X.size(1)
     if transposed:
         X = X.t()
-    norm = (X.float().norm() * float(init_div)).clamp(min=1e-7).to(dtype=work_dtype)
+    norm = (torch.linalg.vector_norm(X, dtype=torch.float32) * float(init_div)).clamp(min=1e-7).to(dtype=work_dtype)
     X = X / norm
     for a, b, c in _PE6_COEFFS:
         A = X @ X.t()
@@ -118,7 +118,7 @@ def zeropower_via_polar_express6_batched(
         )
     work_dtype = torch.bfloat16 if G_batch.is_cuda else torch.float32
     X = G_batch.to(dtype=work_dtype)
-    norms = (X.float().flatten(1).norm(dim=1) * float(init_div)).clamp(min=1e-7).view(-1, 1, 1).to(dtype=work_dtype)
+    norms = (torch.linalg.vector_norm(X.flatten(1), dim=1, dtype=torch.float32) * float(init_div)).clamp(min=1e-7).view(-1, 1, 1).to(dtype=work_dtype)
     X = X / norms
     for a, b, c in _PE6_COEFFS:
         A = torch.bmm(X, X.transpose(1, 2))
@@ -235,7 +235,7 @@ def zeropower_via_polar_express6_gram(G: torch.Tensor, init_div: float = 1.02) -
         return zeropower_via_polar_express6(G, init_div=init_div)
     work_dtype = torch.bfloat16 if G.is_cuda else torch.float32
     X = G.to(dtype=work_dtype).t()  # (N, M) with N < M, matching the direct path
-    norm = (X.float().norm() * float(init_div)).clamp(min=1e-7).to(dtype=work_dtype)
+    norm = (torch.linalg.vector_norm(X, dtype=torch.float32) * float(init_div)).clamp(min=1e-7).to(dtype=work_dtype)
     X = X / norm
     n = X.size(0)
     A = X @ X.t()  # (n, n) Gram -- the only large GEMM besides the final apply
@@ -624,7 +624,17 @@ class MuonAdamW(torch.optim.Optimizer):
                 # in-place .grad scaling in the trainer, so this is bit-exact vs
                 # pre-scaling the grads before step().
                 if clip_coef is not None:
-                    active_grads = torch._foreach_mul(active_grads, clip_coef)
+                    if all(
+                        g.dtype == clip_coef.dtype or (g.ndim > 0 and g.is_floating_point())
+                        for g in active_grads
+                    ):
+                        torch._foreach_mul_(active_grads, clip_coef)
+                    else:
+                        scaled = torch._foreach_mul(active_grads, clip_coef)
+                        active_grads = [
+                            sg if sg.dtype == g.dtype else sg.to(dtype=g.dtype)
+                            for sg, g in zip(scaled, active_grads)
+                        ]
 
                 # Foreach momentum update & decoupled weight decay on full fused tensors.
                 # When found_inf is provided, mask grads once with a 0-D zero scalar
@@ -986,7 +996,17 @@ class MuonAdamW(torch.optim.Optimizer):
                 # B6: fold the device-side clip_coef into the step (bit-exact vs
                 # the trainer's old in-place .grad pre-scaling; see muon path).
                 if clip_coef is not None:
-                    grads = torch._foreach_mul(grads, clip_coef)
+                    if all(
+                        g.dtype == clip_coef.dtype or (g.ndim > 0 and g.is_floating_point())
+                        for g in grads
+                    ):
+                        torch._foreach_mul_(grads, clip_coef)
+                    else:
+                        scaled = torch._foreach_mul(grads, clip_coef)
+                        grads = [
+                            sg if sg.dtype == g.dtype else sg.to(dtype=g.dtype)
+                            for sg, g in zip(scaled, grads)
+                        ]
 
                 same_device = len({p.device for p in params_with_grad}) == 1
                 all_cuda = same_device and params_with_grad[0].is_cuda

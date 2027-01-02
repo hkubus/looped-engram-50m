@@ -239,8 +239,8 @@ def test_p2_5_fp8_quant_nan_inf_consistency_cpu():
     xmx[1, 0] = 1.0
     xmx[1, 1] = float("inf")
     qm, sm = fp8_utils._quantize_mxfp8_1x32(xmx)
-    assert torch.isnan(qm[0, 1].float()) and qm[0, 0].float().item() == 448.0
-    assert qm[1, 1].float().item() == 448.0 and qm[1, 0].float().item() == 0.0
+    assert sm[0, 0].item() == 255 and torch.isnan(qm[0].float()).all()
+    assert sm[1, 0].item() == 255 and torch.isnan(qm[1].float()).all()
     qmt, smt = fp8_utils._transpose_quantize_mxfp8_1x32(xmx)
     q_ref2, s_ref2 = fp8_utils._quantize_mxfp8_1x32(xmx.t().contiguous())
     assert torch.equal(qmt.view(torch.uint8), q_ref2.view(torch.uint8))

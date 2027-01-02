@@ -324,7 +324,7 @@ def test_triton_ce_masked_tile_early_out_source_and_ast():
         "_dual_quad_rbf_ce_fwd_kernel",
         "_dual_quad_rbf_ce_dx_kernel",
         "_multi_quad_rbf_ce_fwd_kernel",
-        "_multi_quad_rbf_ce_online_fwd_dx_kernel",
+        "cutlass_multi_quad_rbf_ce_online_fwd_dx_kernel",
         "cutlass_multi_quad_rbf_ce_dx_kernel",
     ]
     for name in vloop_kernels:

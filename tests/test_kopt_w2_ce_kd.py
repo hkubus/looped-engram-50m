@@ -318,7 +318,7 @@ def test_b1_split_v_wave_grid_auto_188_sms_and_static_checks():
 
     ce_src = _read_src("triton_ce.py")
     # Hoisted LOG2E (max(logits) * LOG2E instead of l_2 = logits * LOG2E)
-    for kname in ("_linear_ce_fwd_kernel", "_quad_rbf_ce_fwd_kernel", "_multi_quad_rbf_ce_fwd_kernel", "_multi_quad_rbf_ce_online_fwd_dx_kernel"):
+    for kname in ("_linear_ce_fwd_kernel", "_quad_rbf_ce_fwd_kernel", "_multi_quad_rbf_ce_fwd_kernel", "cutlass_multi_quad_rbf_ce_online_fwd_dx_kernel"):
         ksrc = _fn_src(ce_src, kname)
         assert "tl.max(logits, axis=1) * LOG2E" in ksrc, f"{kname} missing hoisted LOG2E"
     # p_c reuse in multi & dual dw
@@ -327,7 +327,7 @@ def test_b1_split_v_wave_grid_auto_188_sms_and_static_checks():
     multi_dw_src = _fn_src(ce_src, "cutlass_multi_quad_rbf_ce_dw_kernel")
     assert "p2_fp8" not in multi_dw_src
     # evict_first stores on dx, dw, online_fwd_dx
-    for kname in ("cutlass_multi_quad_rbf_ce_dx_kernel", "cutlass_multi_quad_rbf_ce_dw_kernel", "_multi_quad_rbf_ce_online_fwd_dx_kernel"):
+    for kname in ("cutlass_multi_quad_rbf_ce_dx_kernel", "cutlass_multi_quad_rbf_ce_dw_kernel", "cutlass_multi_quad_rbf_ce_online_fwd_dx_kernel"):
         ksrc = _fn_src(ce_src, kname)
         assert 'eviction_policy="evict_first"' in ksrc and "tl.store(" in ksrc
         # Confirm at least one tl.store carries evict_first
