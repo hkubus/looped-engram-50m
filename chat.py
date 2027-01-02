@@ -134,11 +134,18 @@ def resolve_dtype(dtype_arg: str, device: torch.device) -> torch.dtype:
 
 
 def _is_unbounded_stationary_loops(cfg: ModelConfig) -> bool:
-    """True when cfg uses stationary Conformal-G2 (unbounded loop extrapolation R > cfg.max_loops)."""
+    """True when cfg supports unbounded loop extrapolation R > cfg.max_loops
+    (fourier_film or stationary Conformal-G2; parity with model.py:resolve_loop_range)."""
+    step_cond_type = getattr(cfg, "step_cond_type", "discrete")
     return bool(
         cfg.is_looped
-        and getattr(cfg, "step_cond_type", "discrete") == "conformal_g2"
-        and bool(getattr(cfg, "conformal_g2_stationary", False))
+        and (
+            step_cond_type == "fourier_film"
+            or (
+                step_cond_type == "conformal_g2"
+                and bool(getattr(cfg, "conformal_g2_stationary", False))
+            )
+        )
     )
 
 
@@ -212,36 +219,136 @@ def _install_engram_cpu_offload_hook() -> None:
     model_mod._chat_engram_offload_wrapped = True
 
 
+def _backbone_device(model: nn.Module) -> torch.device:
+    """Return the device of the model backbone (skipping an offloaded engram_table)."""
+    eng = getattr(model, "engram_table", None)
+    eng_param_ids = {id(p) for p in eng.parameters()} if eng is not None else set()
+    for p in model.parameters():
+        if id(p) not in eng_param_ids:
+            return p.device
+    for p in model.parameters():
+        return p.device
+    return torch.device("cpu")
+
+
+def _cast_model_for_inference_dtype(
+    model: nn.Module,
+    dtype: torch.dtype,
+    *,
+    cast_engram_embeddings: bool = True,
+) -> nn.Module:
+    """Selectively cast inference matrix weights to bf16/fp16 while keeping FP32 precision-sensitive params/buffers.
+
+    Casts ONLY 2D `nn.Linear.weight` (excluding FP32 step conditioners such as
+    `FourierStepConditioner`) and large 2D embedding lookup tables (`tok_emb`
+    and optionally GPU-resident `engram_table` embeddings).
+
+    Strictly preserves FP32 on ALL norms, `rope.inv_freq`/`cos_cached`/`sin_cached`,
+    `ConformalG2StepConditioner`, `FourierStepConditioner`, `loop_step_emb`,
+    `spelling_bee_emb` (keeps `_sb_pos_cos`/`_sb_pos_sin` RoPE in FP32),
+    `_hadasmooth_blk`, `ema_mean_*`/`ema_steps`, `ssmax_s`, `sink_logit`,
+    `da_bias`, `x0r_beta`, `delta_erasure_logit`, `delta_loop_scale`,
+    `quad_c_det`, `vocab_bias`, `attn_gate_bias`, `dw_conv`, all biases, and
+    all scalar / 1D parameters and buffers.
+    """
+    if dtype not in (torch.bfloat16, torch.float16):
+        return model
+
+    eng_mod = getattr(model, "engram_table", None)
+    eng_submodules: set[int] = (
+        {id(m) for m in eng_mod.modules()} if eng_mod is not None else set()
+    )
+    fp32_step_types = tuple(
+        t
+        for t in (
+            getattr(model_mod, "FourierStepConditioner", None),
+            getattr(model_mod, "ConformalG2StepConditioner", None),
+        )
+        if isinstance(t, type)
+    )
+    fp32_submodules: set[int] = set()
+    if fp32_step_types:
+        for mod in model.modules():
+            if isinstance(mod, fp32_step_types):
+                for sub in mod.modules():
+                    fp32_submodules.add(id(sub))
+
+    tok_emb_cast = False
+    with torch.no_grad():
+        for name, mod in model.named_modules():
+            if id(mod) in fp32_submodules:
+                continue
+            if isinstance(mod, nn.Linear):
+                w = getattr(mod, "weight", None)
+                if (
+                    isinstance(w, nn.Parameter)
+                    and w.ndim == 2
+                    and w.is_floating_point()
+                    and w.dtype != dtype
+                ):
+                    mod.weight = nn.Parameter(
+                        w.detach().to(dtype=dtype), requires_grad=w.requires_grad
+                    )
+            elif isinstance(mod, nn.Embedding):
+                if (
+                    name in ("loop_step_emb", "spelling_bee_emb")
+                    or name.endswith((".loop_step_emb", ".spelling_bee_emb"))
+                ):
+                    continue
+                if (not cast_engram_embeddings) and (id(mod) in eng_submodules):
+                    continue
+                w = getattr(mod, "weight", None)
+                if (
+                    isinstance(w, nn.Parameter)
+                    and w.ndim == 2
+                    and w.is_floating_point()
+                    and w.dtype != dtype
+                ):
+                    mod.weight = nn.Parameter(
+                        w.detach().to(dtype=dtype), requires_grad=w.requires_grad
+                    )
+                    if name == "tok_emb" or name.endswith(".tok_emb"):
+                        tok_emb_cast = True
+
+    if tok_emb_cast and getattr(model, "_quad_w_h2_cache", None) is not None:
+        model._quad_w_h2_cache = None
+    return model
+
+
 def _move_model_with_engram_placement(
     model: nn.Module,
     device: torch.device,
     dtype: torch.dtype,
     engram_device_arg: str = "auto",
 ) -> str:
-    """Place backbone on `device`/`dtype` and Engram table on GPU or CPU.
+    """Place backbone on `device` and Engram table on GPU or CPU, using selective
+    bf16/fp16 weight casting on CUDA.
 
     Returns the effective engram placement string (`"gpu"`, `"cpu"`, or `"none"`).
 
-    For bf16, keep fp32 master weights/buffers and rely on CUDA autocast for
-    bf16 compute. Casting the whole module to bf16 truncates fp32 buffers and
-    scalars (RoPE inv_freq/cos/sin, quad_c_det, v_res_lambdas, delta_loop_scale,
-    norms, vocab_bias, ConformalG2) and changes fused-op dtype routing,
-    corrupting train-vs-eval parity. fp16/fp32 behavior is unchanged.
+    On CUDA with bf16/fp16, moves the model in fp32 first so all precision-sensitive
+    buffers/scalars/norms stay fp32, then selectively casts ONLY 2D `nn.Linear.weight`
+    and embedding lookup tables via `_cast_model_for_inference_dtype` (eliminating
+    both the fp32-master autocast weight-cast storm on bf16 and fp16 buffer/scalar
+    truncation). On CPU (where autocast is disabled), keeps fp32 master weights and
+    buffers so mixed weight/bias ops never mismatch.
     """
-    storage_dtype = torch.float32 if dtype == torch.bfloat16 else dtype
     eng = getattr(model, "engram_table", None)
     if eng is None:
-        model.to(device=device, dtype=storage_dtype)
+        model.to(device=device, dtype=torch.float32)
+        if dtype in (torch.bfloat16, torch.float16) and _backbone_device(model).type == "cuda":
+            _cast_model_for_inference_dtype(model, dtype, cast_engram_embeddings=False)
         return "none"
 
     mode = (engram_device_arg or "auto").strip().lower()
     if device.type == "cpu":
-        model.to(device=device, dtype=storage_dtype)
+        model.to(device=device, dtype=torch.float32)
         return "cpu"
 
     if mode == "auto":
-        # Cast model first on CPU so estimated size reflects target dtype.
-        eng_bytes = sum(p.numel() * storage_dtype.itemsize for p in eng.parameters())
+        # Estimate GPU-resident Engram size under target inference dtype.
+        eng_elem_bytes = dtype.itemsize if dtype in (torch.bfloat16, torch.float16) else 4
+        eng_bytes = sum(p.numel() * eng_elem_bytes for p in eng.parameters())
         try:
             free_bytes, _ = torch.cuda.mem_get_info(device)
         except Exception:
@@ -257,17 +364,25 @@ def _move_model_with_engram_placement(
         raise ValueError(f"Unsupported --engram-device {engram_device_arg!r}. Use auto, gpu, or cpu.")
 
     if eff_eng == "gpu":
-        model.to(device=device, dtype=storage_dtype)
+        model.to(device=device, dtype=torch.float32)
+        if dtype in (torch.bfloat16, torch.float16) and _backbone_device(model).type == "cuda":
+            _cast_model_for_inference_dtype(model, dtype, cast_engram_embeddings=True)
         return "gpu"
 
     # Offload only EngramTable to CPU; move backbone + gates to GPU.
-    model.to(device=device, dtype=storage_dtype)
+    model.to(device=device, dtype=torch.float32)
     eng.to(device=torch.device("cpu"))
     # Keep table weights in fp32 on CPU for fast/accurate embedding gather on x86.
     for attr in ("table", "table_1gram", "engram_uni", "engram_hash"):
         sub = getattr(eng, attr, None)
-        if sub is not None and getattr(sub, "weight", None) is not None and sub.weight.dtype == torch.float16:
+        if (
+            sub is not None
+            and getattr(sub, "weight", None) is not None
+            and sub.weight.dtype in (torch.float16, torch.bfloat16)
+        ):
             sub.to(dtype=torch.float32)
+    if dtype in (torch.bfloat16, torch.float16) and _backbone_device(model).type == "cuda":
+        _cast_model_for_inference_dtype(model, dtype, cast_engram_embeddings=False)
     _install_engram_cpu_offload_hook()
     return "cpu"
 
@@ -300,6 +415,21 @@ def load_checkpoint(
     model = build_model(cfg, load_canon_from_tokenizer=False)
     state_dict = _strip_state_dict_prefixes(payload["model_state_dict"])
     model.load_state_dict(state_dict, strict=strict)
+
+    # Fold HadaSmooth offline once in FP32 before inference dtype casting/placement
+    # (idempotent; only mutates the freshly loaded inference model, never training ckpts).
+    if getattr(cfg, "use_hadasmooth", False) and callable(
+        getattr(model, "fold_hadasmooth_offline", None)
+    ):
+        model.fold_hadasmooth_offline()
+
+    # Disable training-only Engram replay masking and EMA updates on inference loads.
+    eng_tbl = getattr(model, "engram_table", None)
+    if eng_tbl is not None:
+        if callable(getattr(eng_tbl, "set_freq_mask_active", None)):
+            eng_tbl.set_freq_mask_active(False)
+        if callable(getattr(eng_tbl, "set_ema_update_active", None)):
+            eng_tbl.set_ema_update_active(False)
 
     engram_placement = _move_model_with_engram_placement(
         model, device=device, dtype=dtype, engram_device_arg=engram_device_arg
@@ -1113,6 +1243,17 @@ def _supports_quad_projection(model) -> bool:
         return False
 
 
+def _supports_normed_projection(model) -> bool:
+    """True when model._project_logits_from_emb accepts a normed_h keyword argument."""
+    proj = getattr(model, "_project_logits_from_emb", None)
+    if not callable(proj):
+        return False
+    try:
+        return "normed_h" in inspect.signature(proj).parameters
+    except (TypeError, ValueError):
+        return False
+
+
 def stream_generate(
     model: nn.Module,
     tokenizer,
@@ -1199,8 +1340,7 @@ def _stream_generate_impl(
         (not has_shortlist)
         or (
             "final_normed_hidden" in getattr(ModelOutput, "__dataclass_fields__", {})
-            and callable(_proj_fn)
-            and "normed_h" in inspect.signature(_proj_fn).parameters
+            and _supports_normed_projection(model)
             and gen_cfg.loopcd_mode == "none"
             and not gen_cfg.loopcd_adaptive
         )
@@ -1283,48 +1423,49 @@ def _stream_generate_impl(
     stop_reason = "length"
     t0 = time.perf_counter()
 
-    for step_idx in range(max_steps):
-        if cancel_event is not None and cancel_event.is_set():
-            stop_reason = "cancelled"
-            break
+    loop_autocast = autocast_ctx() if active_runner is None else nullcontext()
+    with loop_autocast:
+        for step_idx in range(max_steps):
+            if cancel_event is not None and cancel_event.is_set():
+                stop_reason = "cancelled"
+                break
 
-        if active_runner is not None:
-            if step_idx == 0:
-                step_out = active_runner.prefill(
-                    step_input,
-                    max_new_tokens=max_steps,
-                    num_loops=call_loops,
-                    dtype=dtype,
-                    loopcd_mode=(gen_cfg.loopcd_mode if supports_loopcd else "none"),
-                    loopcd_early_loop=int(early_loop_eff),
-                    loopcd_alpha=float(gen_cfg.loopcd_alpha),
-                    loopcd_beta=float(gen_cfg.loopcd_beta),
-                    loopcd_mask_plausibility=True,
-                    return_loopcd_early=bool(
-                        gen_cfg.loopcd_adaptive and gen_cfg.loopcd_mode == "logits"
-                    ),
-                )
+            if active_runner is not None:
+                if step_idx == 0:
+                    step_out = active_runner.prefill(
+                        step_input,
+                        max_new_tokens=max_steps,
+                        num_loops=call_loops,
+                        dtype=dtype,
+                        loopcd_mode=(gen_cfg.loopcd_mode if supports_loopcd else "none"),
+                        loopcd_early_loop=int(early_loop_eff),
+                        loopcd_alpha=float(gen_cfg.loopcd_alpha),
+                        loopcd_beta=float(gen_cfg.loopcd_beta),
+                        loopcd_mask_plausibility=True,
+                        return_loopcd_early=bool(
+                            gen_cfg.loopcd_adaptive and gen_cfg.loopcd_mode == "logits"
+                        ),
+                    )
+                else:
+                    step_out = active_runner.decode_step(step_input)
+                next_logits = step_out.logits[0]
+                if (
+                    gen_cfg.loopcd_adaptive
+                    and step_out.early_logits is not None
+                    and step_out.final_hidden is not None
+                    and step_out.early_hidden is not None
+                ):
+                    next_logits = eval_probes.apply_loopcd_logits_gated(
+                        next_logits.unsqueeze(0),
+                        step_out.early_logits,
+                        step_out.final_hidden,
+                        step_out.early_hidden,
+                        alpha0=gen_cfg.loopcd_alpha,
+                        tau=gen_cfg.loopcd_tau,
+                        beta=gen_cfg.loopcd_beta,
+                        for_sampling=True,
+                    ).squeeze(0)
             else:
-                step_out = active_runner.decode_step(step_input)
-            next_logits = step_out.logits[0]
-            if (
-                gen_cfg.loopcd_adaptive
-                and step_out.early_logits is not None
-                and step_out.final_hidden is not None
-                and step_out.early_hidden is not None
-            ):
-                next_logits = eval_probes.apply_loopcd_logits_gated(
-                    next_logits.unsqueeze(0),
-                    step_out.early_logits,
-                    step_out.final_hidden,
-                    step_out.early_hidden,
-                    alpha0=gen_cfg.loopcd_alpha,
-                    tau=gen_cfg.loopcd_tau,
-                    beta=gen_cfg.loopcd_beta,
-                    for_sampling=True,
-                ).squeeze(0)
-        else:
-            with autocast_ctx():
                 if supports_kv_cache and supports_final_hidden:
                     out = model(
                         step_input,
@@ -1347,7 +1488,7 @@ def _stream_generate_impl(
                     next_logits = model._project_logits_from_emb(
                         out.final_hidden[:, -1:, :],
                         quad_last[:, -1:, :] if quad_last is not None else None,
-                        normed_h=normed_last[:, -1:, :] if normed_last is not None else None,
+                        **({"normed_h": normed_last[:, -1:, :]} if normed_last is not None else {}),
                     ).squeeze(0).squeeze(0)
                     early_hidden = getattr(out, "loopcd_early_hidden", None)
                     if early_hidden is not None:
@@ -1406,7 +1547,7 @@ def _stream_generate_impl(
                     next_logits = model._project_logits_from_emb(
                         out.final_hidden[:, -1:, :],
                         quad_last[:, -1:, :] if quad_last is not None else None,
-                        normed_h=normed_last[:, -1:, :] if normed_last is not None else None,
+                        **({"normed_h": normed_last[:, -1:, :]} if normed_last is not None else {}),
                     ).squeeze(0).squeeze(0)
                     early_hidden = getattr(out, "loopcd_early_hidden", None)
                     if early_hidden is not None:
@@ -1440,76 +1581,76 @@ def _stream_generate_impl(
                     out = model(full_seq, num_loops=call_loops, **loopcd_kwargs)
                     next_logits = out.logits[0, -1, :]
 
-        from_pending = bool(pending_force)
-        if from_pending:
-            tok = pending_force.pop(0)
-        else:
-            tok = sample_next_token(
-                next_logits,
-                generated_ids=generated_ids,
-                temperature=gen_cfg.temperature,
-                top_p=gen_cfg.top_p,
-                top_k=gen_cfg.top_k,
-                min_p=gen_cfg.min_p,
-                repetition_penalty=gen_cfg.repetition_penalty,
-                dry_multiplier=gen_cfg.dry_multiplier,
-                dry_base=gen_cfg.dry_base,
-                dry_allowed_length=gen_cfg.dry_allowed_length,
-                dry_range=gen_cfg.dry_range,
-                xtc_probability=gen_cfg.xtc_probability,
-                xtc_threshold=gen_cfg.xtc_threshold,
-                in_think=think_tracker.in_think,
-            )
-
-        if tok in stop_ids:
-            stop_reason = "stop"
-            break
-
-        generated_ids.append(tok)
-        delta = decoder.push(tok)
-        prev_in_think = think_tracker.in_think
-        if delta:
-            think_tracker.push(delta)
-            yield delta
-        now_in_think = think_tracker.in_think
-
-        force_close = False
-        force_reason = "think_loop_breaker"
-        # Transition accounting runs even for pending force-close tokens so the
-        # think token budget resets as soon as a block closes.
-        if now_in_think and not prev_in_think:
-            think_tokens = 0
-        elif now_in_think and prev_in_think:
-            think_tokens += 1
-        elif prev_in_think and not now_in_think:
-            think_tokens = 0
-        if not from_pending:
-            max_think = int(gen_cfg.max_think_tokens)
-            if max_think > 0 and now_in_think and think_tokens >= max_think:
-                force_close = True
-                force_reason = "max_think_tokens"
-                if loop_breaker is not None:
-                    loop_breaker.reset()
-            if (
-                loop_breaker is not None
-                and loop_breaker.update(tok, in_think=now_in_think)
-            ):
-                loop_breaker.reset()
-                force_close = True
-                force_reason = "think_loop_breaker"
-        if force_close:
-            if think_close_ids:
-                pending_force.extend(think_close_ids)
+            from_pending = bool(pending_force)
+            if from_pending:
+                tok = pending_force.pop(0)
             else:
-                stop_reason = force_reason
+                tok = sample_next_token(
+                    next_logits,
+                    generated_ids=generated_ids,
+                    temperature=gen_cfg.temperature,
+                    top_p=gen_cfg.top_p,
+                    top_k=gen_cfg.top_k,
+                    min_p=gen_cfg.min_p,
+                    repetition_penalty=gen_cfg.repetition_penalty,
+                    dry_multiplier=gen_cfg.dry_multiplier,
+                    dry_base=gen_cfg.dry_base,
+                    dry_allowed_length=gen_cfg.dry_allowed_length,
+                    dry_range=gen_cfg.dry_range,
+                    xtc_probability=gen_cfg.xtc_probability,
+                    xtc_threshold=gen_cfg.xtc_threshold,
+                    in_think=think_tracker.in_think,
+                )
+
+            if tok in stop_ids:
+                stop_reason = "stop"
                 break
 
-        next_tok_t = torch.tensor([[tok]], dtype=torch.long, device=device)
-        if active_runner is not None or (supports_kv_cache and past_key_values is not None):
-            step_input = next_tok_t
-        else:
-            full_seq = torch.cat([full_seq, next_tok_t], dim=1)
-            step_input = full_seq
+            generated_ids.append(tok)
+            delta = decoder.push(tok)
+            prev_in_think = think_tracker.in_think
+            if delta:
+                think_tracker.push(delta)
+                yield delta
+            now_in_think = think_tracker.in_think
+
+            force_close = False
+            force_reason = "think_loop_breaker"
+            # Transition accounting runs even for pending force-close tokens so the
+            # think token budget resets as soon as a block closes.
+            if now_in_think and not prev_in_think:
+                think_tokens = 0
+            elif now_in_think and prev_in_think:
+                think_tokens += 1
+            elif prev_in_think and not now_in_think:
+                think_tokens = 0
+            if not from_pending:
+                max_think = int(gen_cfg.max_think_tokens)
+                if max_think > 0 and now_in_think and think_tokens >= max_think:
+                    force_close = True
+                    force_reason = "max_think_tokens"
+                    if loop_breaker is not None:
+                        loop_breaker.reset()
+                if (
+                    loop_breaker is not None
+                    and loop_breaker.update(tok, in_think=now_in_think)
+                ):
+                    loop_breaker.reset()
+                    force_close = True
+                    force_reason = "think_loop_breaker"
+            if force_close:
+                if think_close_ids:
+                    pending_force.extend(think_close_ids)
+                else:
+                    stop_reason = force_reason
+                    break
+
+            next_tok_t = torch.tensor([[tok]], dtype=torch.long, device=device)
+            if active_runner is not None or (supports_kv_cache and past_key_values is not None):
+                step_input = next_tok_t
+            else:
+                full_seq = torch.cat([full_seq, next_tok_t], dim=1)
+                step_input = full_seq
 
     tail = decoder.flush()
     if tail:

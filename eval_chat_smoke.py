@@ -287,10 +287,7 @@ def run_chat_smoke_eval(
     eff_loops: Optional[int] = None
     if cfg.is_looped:
         raw_loops = int(cfg.default_num_loops) if loops is None else int(loops)
-        unbounded_stationary = (
-            getattr(cfg, "step_cond_type", "discrete") == "conformal_g2"
-            and bool(getattr(cfg, "conformal_g2_stationary", False))
-        )
+        unbounded_stationary = chat._is_unbounded_stationary_loops(cfg)
         if unbounded_stationary:
             eff_loops = max(1, raw_loops)
         else:
@@ -754,6 +751,15 @@ def main(argv: Optional[list[str]] = None) -> int:
         dtype_arg=args.dtype,
         engram_device_arg=args.engram_device,
     )
+    # Inference-only checkpoint load: fold HadaSmooth offline (idempotent if already
+    # folded in load_checkpoint) and ensure replay frequency masking is disabled.
+    if getattr(cfg, "use_hadasmooth", False) and callable(
+        getattr(model, "fold_hadasmooth_offline", None)
+    ):
+        model.fold_hadasmooth_offline()
+    eng_tbl = getattr(model, "engram_table", None)
+    if eng_tbl is not None and callable(getattr(eng_tbl, "set_freq_mask_active", None)):
+        eng_tbl.set_freq_mask_active(False)
     tokenizer = load_qwen_tokenizer(cfg.tokenizer_name)
     device = torch.device(info["device"])
     dtype = getattr(torch, info["dtype"])
