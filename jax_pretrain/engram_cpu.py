@@ -510,7 +510,10 @@ class EngramCPUHasher:
             if T >= 3:
                 eot_m2[:, 2:] = is_eot[:, :-2]
             c1[eot_m1] = 0
-            c2[eot_m1 | eot_m2] = 0
+            if self.engram_version == 4:
+                c2[eot_m1 | eot_m2 | (c1 == 0)] = 0
+            else:
+                c2[eot_m1 | eot_m2] = 0
 
         return c0, c1, c2
 

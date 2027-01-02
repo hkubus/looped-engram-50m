@@ -292,22 +292,27 @@ def jax_params_to_torch_state_dict(
     canon_table: Optional[np.ndarray] = None,
     unfused: bool = False,
     dtype: str = "fp32",
+    *,
+    sb_byte_ids: Optional[np.ndarray] = None,
+    sb_byte_mask: Optional[np.ndarray] = None,
+    hadasmooth_folded: bool = False,
 ) -> dict[str, Any]:
     """Convert flat JAX params to a PyTorch ``state_dict`` loadable with ``strict=True``.
 
     Args:
-        params: flat dict of JAX arrays (FP32 master weights), keys matching the PyTorch
-            ``state_dict()`` (fused format, no ``engram_table.canon_table``).
-        cfg: ModelConfig (duck-typed: needs ``use_engram``, ``vocab_size``, ``n_heads``,
-            ``head_dim``, ``n_kv_heads``, ``d_ff``, ``engram_2gram_primes``,
-            ``engram_3gram_primes``).
+        params: flat dict of JAX arrays (FP32 master weights + optional FP32 EMA buffers),
+            keys matching the PyTorch ``state_dict()`` (no integer buffers).
+        cfg: ModelConfig (duck-typed).
         canon_table: optional int64 array of shape ``(vocab_size,)``; defaults to the
             identity table ``arange(1, vocab_size + 1)``.
         unfused: if True, split ``.attn.qkv_proj.weight`` -> q/k/v_proj,
             ``.ffn.gate_up_proj.weight`` -> gate/up_proj, and
             ``engram_table.table.weight`` -> ``tables_2gram.*`` / ``tables_3gram.*``,
             exactly matching ``model.convert_state_dict_to_unfused``.
-        dtype: "fp32" or "bf16" for the float tensors.
+        dtype: "fp32" or "bf16" for trainable float tensors (EMA buffers stay fp32).
+        sb_byte_ids: optional uint8 ``(vocab_size, L)`` Spelling Bee UTF-8 byte table.
+        sb_byte_mask: optional bool ``(vocab_size, L)`` Spelling Bee validity mask.
+        hadasmooth_folded: whether HadaSmooth weights were folded offline.
 
     Returns:
         dict[str, torch.Tensor] ready for ``build_model(cfg).load_state_dict(sd, strict=True)``.
@@ -316,6 +321,12 @@ def jax_params_to_torch_state_dict(
 
     if dtype not in ("fp32", "bf16"):
         raise ValueError(f"dtype must be 'fp32' or 'bf16', got {dtype!r}")
+
+    _fp32_buffer_keys = {
+        "engram_table.ema_mean_uni",
+        "engram_table.ema_mean_hash",
+        "engram_table.ema_steps",
+    }
 
     sd: dict[str, torch.Tensor] = {}
     for k, v in params.items():
@@ -329,7 +340,10 @@ def jax_params_to_torch_state_dict(
             # undefined behavior if the tensor is ever written to.
             arr = arr.copy()
         t = torch.from_numpy(arr)
-        sd[k] = t.to(torch.bfloat16) if dtype == "bf16" else t.to(torch.float32)
+        if k in _fp32_buffer_keys:
+            sd[k] = t.to(torch.float32)
+        else:
+            sd[k] = t.to(torch.bfloat16) if dtype == "bf16" else t.to(torch.float32)
 
     if bool(getattr(cfg, "use_engram", False)):
         vocab_size = int(cfg.vocab_size)
@@ -343,15 +357,72 @@ def jax_params_to_torch_state_dict(
             canon = canon.copy()
         sd["engram_table.canon_table"] = torch.from_numpy(np.ascontiguousarray(canon))
 
+        # Populate default FP32 EMA buffers if engram_ema_zero_mean=True and missing.
+        if (
+            int(getattr(cfg, "engram_version", 2)) == 4
+            and bool(getattr(cfg, "engram_ema_zero_mean", False))
+        ):
+            d_head = int(cfg.engram_d_head)
+            d_uni = int(getattr(cfg, "engram_d_uni", 0) or 0) or d_head
+            n_heads_h = len(cfg.engram_2gram_primes) + len(cfg.engram_3gram_primes)
+            sd.setdefault("engram_table.ema_mean_uni", torch.zeros(d_uni, dtype=torch.float32))
+            sd.setdefault(
+                "engram_table.ema_mean_hash",
+                torch.zeros(n_heads_h * d_head, dtype=torch.float32),
+            )
+            sd.setdefault("engram_table.ema_steps", torch.zeros((), dtype=torch.float32))
+
+    if bool(getattr(cfg, "use_hadasmooth", False)):
+        sd["_hadasmooth_folded"] = torch.tensor(bool(hadasmooth_folded), dtype=torch.bool)
+
+    if bool(getattr(cfg, "use_spelling_bee", False)):
+        vocab_size = int(cfg.vocab_size)
+        if sb_byte_ids is not None and sb_byte_mask is not None:
+            ids_np = np.ascontiguousarray(np.asarray(sb_byte_ids, dtype=np.uint8)).copy()
+            mask_np = np.ascontiguousarray(np.asarray(sb_byte_mask, dtype=np.bool_)).copy()
+            sd["_sb_byte_ids"] = torch.from_numpy(ids_np)
+            sd["_sb_byte_mask"] = torch.from_numpy(mask_np)
+            sd["_sb_has_table"] = torch.tensor(True, dtype=torch.bool)
+        else:
+            sd["_sb_byte_ids"] = torch.zeros((vocab_size, 16), dtype=torch.uint8)
+            sd["_sb_byte_mask"] = torch.zeros((vocab_size, 16), dtype=torch.bool)
+            sd["_sb_has_table"] = torch.tensor(False, dtype=torch.bool)
+
     # Map JAX unfused v4 keys to the canonical PyTorch layout
     # (gate_proj.weight -> attn_gate_proj.weight, gate_proj.bias -> attn_gate_bias,
     # emb_proj_out+emb_proj_quad -> emb_proj_out_quad) so the export loads with
-    # strict=True on PyTorch v4.
+    # strict=True on PyTorch v4/v5.
     sd = _fuse_jax_unfused_v4_keys(sd, cfg)
 
     if unfused:
         sd = _unfuse_state_dict_torch(sd, cfg)
     return sd
+
+
+def extract_v5_aux_buffers(state_dict: dict[str, Any]) -> dict[str, Any]:
+    """Extract non-floating v5 persistent buffers from a PyTorch ``state_dict``.
+
+    Returns a dict with optional keys: ``sb_byte_ids`` (uint8 ndarray),
+    ``sb_byte_mask`` (bool ndarray), ``sb_has_table`` (bool), and
+    ``hadasmooth_folded`` (bool).
+    """
+    stripped = {_strip_wrapper_prefixes(k): v for k, v in state_dict.items()}
+
+    def _to_np(v: Any) -> np.ndarray:
+        if hasattr(v, "detach"):
+            return v.detach().cpu().numpy().copy()
+        return np.array(v, copy=True)
+
+    out: dict[str, Any] = {}
+    if "_hadasmooth_folded" in stripped:
+        out["hadasmooth_folded"] = bool(_to_np(stripped["_hadasmooth_folded"]).item())
+    if "_sb_has_table" in stripped:
+        has_tbl = bool(_to_np(stripped["_sb_has_table"]).item())
+        out["sb_has_table"] = has_tbl
+        if has_tbl and "_sb_byte_ids" in stripped and "_sb_byte_mask" in stripped:
+            out["sb_byte_ids"] = _to_np(stripped["_sb_byte_ids"]).astype(np.uint8, copy=False)
+            out["sb_byte_mask"] = _to_np(stripped["_sb_byte_mask"]).astype(np.bool_, copy=False)
+    return out
 
 
 def _unfuse_state_dict_torch(sd: dict[str, Any], cfg: Any) -> dict[str, Any]:
@@ -631,6 +702,9 @@ def export_pytorch_checkpoint(
     best_val_ppl: Optional[float] = None,
     param_counts: Optional[dict[str, int]] = None,
     canon_table: Optional[np.ndarray] = None,
+    sb_byte_ids: Optional[np.ndarray] = None,
+    sb_byte_mask: Optional[np.ndarray] = None,
+    hadasmooth_folded: bool = False,
     unfused: bool = False,
     dtype: str = "fp32",
     optimizer_state_dict: Any = None,
@@ -664,7 +738,14 @@ def export_pytorch_checkpoint(
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
     sd = jax_params_to_torch_state_dict(
-        params, cfg, canon_table=canon_table, unfused=unfused, dtype=dtype
+        params,
+        cfg,
+        canon_table=canon_table,
+        unfused=unfused,
+        dtype=dtype,
+        sb_byte_ids=sb_byte_ids,
+        sb_byte_mask=sb_byte_mask,
+        hadasmooth_folded=hadasmooth_folded,
     )
     payload: dict[str, Any] = {
         "config": cfg.to_dict() if hasattr(cfg, "to_dict") else dict(cfg),
@@ -987,6 +1068,9 @@ def _save_jax_checkpoint_dir(
     data_state: Optional[dict[str, Any]],
     param_counts: Optional[dict[str, int]],
     canon_table: Optional[np.ndarray],
+    sb_byte_ids: Optional[np.ndarray] = None,
+    sb_byte_mask: Optional[np.ndarray] = None,
+    hadasmooth_folded: bool = False,
     export_pt: bool,
     pt_filename: str,
     pt_unfused: bool,
@@ -1007,6 +1091,7 @@ def _save_jax_checkpoint_dir(
         "param_counts": param_counts or {},
         "rng_key": _serialize_rng_key(rng_key),
         "data_state": _to_jsonable(data_state) if data_state is not None else None,
+        "hadasmooth_folded": bool(hadasmooth_folded),
         "files": {},
     }
 
@@ -1036,6 +1121,27 @@ def _save_jax_checkpoint_dir(
             raise
         meta["files"]["canon_table"] = "canon_table.npy"
 
+    if sb_byte_ids is not None and sb_byte_mask is not None:
+        for _fname, _arr in (
+            ("sb_byte_ids.npy", np.asarray(sb_byte_ids, dtype=np.uint8)),
+            ("sb_byte_mask.npy", np.asarray(sb_byte_mask, dtype=np.bool_)),
+        ):
+            tmp = _unique_tmp_path(dir_path / _fname)
+            try:
+                with open(tmp, "wb") as f:
+                    np.save(f, _arr)
+                    f.flush()
+                    os.fsync(f.fileno())
+                os.replace(tmp, dir_path / _fname)
+            except Exception:
+                try:
+                    tmp.unlink(missing_ok=True)
+                except OSError:
+                    pass
+                raise
+        meta["files"]["sb_byte_ids"] = "sb_byte_ids.npy"
+        meta["files"]["sb_byte_mask"] = "sb_byte_mask.npy"
+
     if export_pt:
         if cfg is None:
             raise ValueError("export_pt=True requires cfg")
@@ -1050,6 +1156,9 @@ def _save_jax_checkpoint_dir(
                 best_val_ppl=best_val_ppl,
                 param_counts=param_counts,
                 canon_table=canon_table,
+                sb_byte_ids=sb_byte_ids,
+                sb_byte_mask=sb_byte_mask,
+                hadasmooth_folded=hadasmooth_folded,
                 unfused=pt_unfused,
                 dtype=pt_dtype,
                 optimizer_state_dict=optimizer_state_dict,
@@ -1072,7 +1181,13 @@ def _save_jax_checkpoint_dir(
     # at load/verification time (legacy checkpoints without this map still load).
     member_sha256: dict[str, str] = {}
     for _logical, _fname in (meta.get("files") or {}).items():
-        if _logical in ("params", "opt_state", "canon_table") and isinstance(_fname, str):
+        if _logical in (
+            "params",
+            "opt_state",
+            "canon_table",
+            "sb_byte_ids",
+            "sb_byte_mask",
+        ) and isinstance(_fname, str):
             _p = dir_path / _fname
             if _p.is_file():
                 member_sha256[_fname] = _sha256_file(_p)
@@ -1243,6 +1358,9 @@ def _save_jax_checkpoint_tar_streaming(
     data_state: Optional[dict[str, Any]],
     param_counts: Optional[dict[str, int]],
     canon_table: Optional[np.ndarray],
+    sb_byte_ids: Optional[np.ndarray] = None,
+    sb_byte_mask: Optional[np.ndarray] = None,
+    hadasmooth_folded: bool = False,
     extra_meta: Optional[dict[str, Any]],
 ) -> Path:
     """Write a .tar checkpoint in ONE pass, streaming members straight into the archive.
@@ -1264,6 +1382,7 @@ def _save_jax_checkpoint_tar_streaming(
         "param_counts": param_counts or {},
         "rng_key": _serialize_rng_key(rng_key),
         "data_state": _to_jsonable(data_state) if data_state is not None else None,
+        "hadasmooth_folded": bool(hadasmooth_folded),
         "files": {},
         "opt_treedef_spec": None,
     }
@@ -1321,6 +1440,21 @@ def _save_jax_checkpoint_tar_streaming(
                 del canon_bytes
                 meta["files"]["canon_table"] = "canon_table.npy"
 
+            # 3b. Optional Spelling Bee UTF-8 byte tables
+            if sb_byte_ids is not None and sb_byte_mask is not None:
+                for _logical, _fname, _arr in (
+                    ("sb_byte_ids", "sb_byte_ids.npy", np.asarray(sb_byte_ids, dtype=np.uint8)),
+                    ("sb_byte_mask", "sb_byte_mask.npy", np.asarray(sb_byte_mask, dtype=np.bool_)),
+                ):
+                    buf = io.BytesIO()
+                    np.save(buf, _arr)
+                    b_bytes = buf.getvalue()
+                    del buf
+                    member_sha256[_fname] = _sha256_bytes(b_bytes)
+                    _tar_add_bytes(tf, _fname, b_bytes)
+                    del b_bytes
+                    meta["files"][_logical] = _fname
+
             # 4. Metadata written last once all member filenames are finalized
             meta["member_sha256"] = member_sha256
             meta_bytes = json.dumps(meta, indent=2, sort_keys=True).encode("utf-8")
@@ -1349,6 +1483,9 @@ def save_jax_checkpoint(
     data_state: Optional[dict[str, Any]] = None,
     param_counts: Optional[dict[str, int]] = None,
     canon_table: Optional[np.ndarray] = None,
+    sb_byte_ids: Optional[np.ndarray] = None,
+    sb_byte_mask: Optional[np.ndarray] = None,
+    hadasmooth_folded: bool = False,
     export_pt: bool = False,
     pt_filename: str = "model.pt",
     pt_unfused: bool = False,
@@ -1387,6 +1524,9 @@ def save_jax_checkpoint(
                 data_state=data_state,
                 param_counts=param_counts,
                 canon_table=canon_table,
+                sb_byte_ids=sb_byte_ids,
+                sb_byte_mask=sb_byte_mask,
+                hadasmooth_folded=hadasmooth_folded,
                 extra_meta=extra_meta,
             )
         tmp_dir = Path(tempfile.mkdtemp(prefix="jax_ckpt_build_"))
@@ -1395,7 +1535,9 @@ def save_jax_checkpoint(
                 tmp_dir, params, opt_state, cfg,
                 step=step, tokens_seen=tokens_seen, val_ppl=val_ppl,
                 best_val_ppl=best_val_ppl, rng_key=rng_key, data_state=data_state,
-                param_counts=param_counts, canon_table=canon_table, export_pt=export_pt,
+                param_counts=param_counts, canon_table=canon_table,
+                sb_byte_ids=sb_byte_ids, sb_byte_mask=sb_byte_mask,
+                hadasmooth_folded=hadasmooth_folded, export_pt=export_pt,
                 pt_filename=pt_filename, pt_unfused=pt_unfused, pt_dtype=pt_dtype,
                 optimizer_state_dict=optimizer_state_dict, extra_meta=extra_meta,
             )
@@ -1409,7 +1551,9 @@ def save_jax_checkpoint(
             path, params, opt_state, cfg,
             step=step, tokens_seen=tokens_seen, val_ppl=val_ppl,
             best_val_ppl=best_val_ppl, rng_key=rng_key, data_state=data_state,
-            param_counts=param_counts, canon_table=canon_table, export_pt=export_pt,
+            param_counts=param_counts, canon_table=canon_table,
+            sb_byte_ids=sb_byte_ids, sb_byte_mask=sb_byte_mask,
+            hadasmooth_folded=hadasmooth_folded, export_pt=export_pt,
             pt_filename=pt_filename, pt_unfused=pt_unfused, pt_dtype=pt_dtype,
             optimizer_state_dict=optimizer_state_dict, extra_meta=extra_meta,
         )
@@ -1537,10 +1681,19 @@ def _load_jax_checkpoint_dir(
     if (root / "canon_table.npy").is_file():
         canon_table = np.load(root / "canon_table.npy", allow_pickle=False)
 
+    sb_byte_ids = None
+    sb_byte_mask = None
+    if (root / "sb_byte_ids.npy").is_file() and (root / "sb_byte_mask.npy").is_file():
+        sb_byte_ids = np.load(root / "sb_byte_ids.npy", allow_pickle=False)
+        sb_byte_mask = np.load(root / "sb_byte_mask.npy", allow_pickle=False)
+
     return {
         "params": params,
         "opt_state": opt_state,
         "canon_table": canon_table,
+        "sb_byte_ids": sb_byte_ids,
+        "sb_byte_mask": sb_byte_mask,
+        "hadasmooth_folded": bool(meta.get("hadasmooth_folded", False)),
         "rng_key": (
             meta.get("rng_key") if numpy_only else _deserialize_rng_key(meta.get("rng_key"))
         ),
@@ -2384,6 +2537,9 @@ def _export_pt_cli_main(argv: Optional[list[str]] = None) -> int:
         best_val_ppl=meta.get("best_val_ppl"),
         param_counts=meta.get("param_counts"),
         canon_table=data.get("canon_table"),
+        sb_byte_ids=data.get("sb_byte_ids"),
+        sb_byte_mask=data.get("sb_byte_mask"),
+        hadasmooth_folded=bool(data.get("hadasmooth_folded", False)),
         unfused=args.unfused,
         dtype=args.dtype,
     )

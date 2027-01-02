@@ -34,9 +34,11 @@ from config import ModelConfig
 from jax_pretrain.model import (
     _data_mesh_from_array,
     _data_mesh_size,
+    _hadasmooth_weight,
     _mark_pallas_tpu_unavailable,
     _quad_rbf_w_h2,
     _warn_pallas_unavailable,
+    build_block_hadamard_matrix,
     forward_exits,
     pallas_tpu_supported,
 )
@@ -2114,6 +2116,238 @@ def chunked_quad_rbf_topk_kd_jax(
 
 
 # ---------------------------------------------------------------------------
+# v5 auxiliary losses: Sampled RBF Dispersion, LoopMTP-Latent, Tiered Quad CE
+# ---------------------------------------------------------------------------
+
+
+def compute_dispersion_loss_jax(
+    final_normed: jax.Array,
+    targets: jax.Array,
+    *,
+    ignore_index: int = -100,
+    max_samples: int = 2048,
+) -> jax.Array:
+    """Sampled RBF Dispersion Loss (IsoLM arXiv:2612.17062 / arXiv:2602.00217).
+
+    Exact port of ``model.py`` lines 6898-6921: static uniform stride subsample
+    (``|S| <= 2048``), L2 normalization with ``eps=1e-12``, pairwise squared
+    cosine distance ``d2 = clamp(2 - 2 u u^T, min=0)``, and masked log-mean RBF
+    kernel with bandwidth ``0.5``. Note: invariant to orthogonal HadaSmooth rotation.
+    """
+    flat_h = final_normed.reshape(-1, final_normed.shape[-1])
+    flat_valid = targets.reshape(-1) != int(ignore_index)
+    n_tot = int(flat_h.shape[0])
+    if n_tot <= 1:
+        return jnp.zeros((), dtype=jnp.float32)
+    k_sub = min(n_tot, int(max_samples))
+    if n_tot > k_sub:
+        idx_sub = (jnp.arange(k_sub, dtype=jnp.int64) * n_tot) // k_sub
+        sel = flat_h[idx_sub]
+        sel_v = flat_valid[idx_sub]
+    else:
+        sel = flat_h
+        sel_v = flat_valid
+    sel_f = sel.astype(jnp.float32)
+    norm = jnp.maximum(
+        jnp.linalg.norm(sel_f, axis=-1, keepdims=True), jnp.float32(1e-12)
+    )
+    u = sel_f / norm
+    d2 = jnp.maximum(jnp.float32(2.0) - jnp.float32(2.0) * (u @ u.T), jnp.float32(0.0))
+    v_f = sel_v.astype(jnp.float32)
+    eye = jnp.eye(k_sub, dtype=jnp.bool_)
+    pair_mask = jnp.where(eye, jnp.float32(0.0), v_f[:, None] * v_f[None, :])
+    pair_cnt = jnp.sum(pair_mask)
+    has_pairs = (pair_cnt > jnp.float32(0.0)).astype(jnp.float32)
+    kern_sum = jnp.sum(jnp.exp(-d2 / jnp.float32(0.5)) * pair_mask)
+    return jnp.log(kern_sum / jnp.maximum(pair_cnt, jnp.float32(1.0)) + jnp.float32(1e-8)) * has_pairs
+
+
+def compute_loop_mtp_loss_jax(
+    loop_mtp_preds: jax.Array,
+    tok_emb_weight: jax.Array,
+    targets: jax.Array,
+    *,
+    eot_mask: Optional[jax.Array] = None,
+    ignore_index: int = -100,
+) -> jax.Array:
+    """LoopMTP-Latent future cosine alignment loss in ``d_emb`` space (arXiv:2608.03624).
+
+    Exact port of ``model.py`` lines 6364-6388: for each intermediate loop
+    ``r in 0 .. R - 2`` with ``T > r + 1``, aligns ``loop_mtp_proj(h_r)[:, :-(r+1)]``
+    against ``stop_gradient(tok_emb(targets[:, r+1:]))`` over valid same-document
+    tokens and averages across active loops.
+    """
+    n_pred = int(loop_mtp_preds.shape[0])
+    T = int(targets.shape[1])
+    V = int(tok_emb_weight.shape[0])
+    ig = int(ignore_index)
+    eot_cs = jnp.cumsum(eot_mask.astype(jnp.int32), axis=1) if eot_mask is not None else None
+
+    loss_sum = jnp.zeros((), dtype=jnp.float32)
+    cnt = 0
+    for r in range(n_pred):
+        shift = r + 1
+        if T <= shift:
+            continue
+        pred_emb = loop_mtp_preds[r, :, :-shift, :].astype(jnp.float32)
+        t_future = targets[:, shift:]
+        valid_mtp = t_future != ig
+        if eot_cs is not None:
+            same_doc = eot_cs[:, :-shift] == eot_cs[:, shift:]
+            valid_mtp = valid_mtp & same_doc
+        safe_t = jnp.clip(t_future, 0, V - 1)
+        tgt_emb = jax.lax.stop_gradient(tok_emb_weight[safe_t]).astype(jnp.float32)
+        pred_n = pred_emb / jnp.maximum(
+            jnp.linalg.norm(pred_emb, axis=-1, keepdims=True), jnp.float32(1e-12)
+        )
+        tgt_n = tgt_emb / jnp.maximum(
+            jnp.linalg.norm(tgt_emb, axis=-1, keepdims=True), jnp.float32(1e-12)
+        )
+        cos_sim = jnp.sum(pred_n * tgt_n, axis=-1)
+        valid_f = valid_mtp.astype(jnp.float32)
+        m_loss = jnp.sum((jnp.float32(1.0) - cos_sim) * valid_f) / jnp.maximum(
+            jnp.sum(valid_f), jnp.float32(1.0)
+        )
+        loss_sum = loss_sum + m_loss
+        cnt += 1
+    if cnt == 0:
+        return jnp.zeros((), dtype=jnp.float32)
+    return loss_sum / jnp.float32(cnt)
+
+
+def chunked_tiered_quad_cross_entropy_jax(
+    normed_h: jax.Array,
+    h_emb: jax.Array,
+    q_emb: Optional[jax.Array],
+    tok_emb_weight: jax.Array,
+    head_shortlist_weight: jax.Array,
+    targets: jax.Array,
+    *,
+    quad_c_det: Optional[jax.Array] = None,
+    vocab_bias: Optional[jax.Array] = None,
+    chunk_size: int = 1024,
+    ignore_index: int = -100,
+    z_loss_weight: float = 0.0,
+    compute_dtype: jnp.dtype = jnp.bfloat16,
+    w_h2: Optional[jax.Array] = None,
+    t_chunk: Optional[int] = None,
+    use_hadasmooth: bool = False,
+    hadasmooth_folded: bool = False,
+    batch_local: Optional[int] = None,
+) -> jax.Array:
+    """Memory-safe chunked CE for Tiered Quad-RBF shortlist head (``W_head[K, dim]`` + ``W_tail[V, d_emb]``).
+
+    Hoists all weight casts (and Wave 3 B-4 HadaSmooth rotation on ``head_shortlist``)
+    BEFORE ``jax.lax.scan`` and checkpoints each sequence chunk so full ``[B, T, V]``
+    logits never materialize.
+    """
+    if h_emb.ndim == 3 and targets.ndim == 2:
+        B, T, D_emb = h_emb.shape
+        x = h_emb
+        q = q_emb
+        n_h = normed_h
+        t = targets
+    else:
+        D_emb = h_emb.shape[-1]
+        x = h_emb.reshape(1, -1, D_emb)
+        q = q_emb.reshape(1, -1, q_emb.shape[-1]) if q_emb is not None else None
+        n_h = normed_h.reshape(1, -1, normed_h.shape[-1])
+        t = targets.reshape(1, -1)
+        B, T, _ = x.shape
+
+    if B == 0 or T == 0:
+        return jnp.zeros((), dtype=jnp.float32)
+
+    vocab_size = int(tok_emb_weight.shape[0])
+    dim = int(n_h.shape[-1])
+    k_short = int(head_shortlist_weight.shape[0])
+    z_w = float(z_loss_weight)
+    mm_dtype = compute_dtype
+    use_quad = (q is not None) and (quad_c_det is not None)
+
+    if use_quad:
+        assert q is not None and quad_c_det is not None
+        w_h2_eff = _quad_rbf_w_h2(tok_emb_weight, jnp.float32) if w_h2 is None else w_h2
+        c_det = jnp.clip(quad_c_det.astype(jnp.float32), 0.0, 1.0)
+        w_proj_mm = jnp.concatenate(
+            [tok_emb_weight.astype(mm_dtype), w_h2_eff.astype(mm_dtype)], axis=-1
+        )
+        q_scaled_mm = (q.astype(jnp.float32) * c_det).astype(mm_dtype)
+        x_proj_mm = jnp.concatenate([x.astype(mm_dtype), q_scaled_mm], axis=-1)
+    else:
+        w_proj_mm = tok_emb_weight.astype(mm_dtype)
+        x_proj_mm = x.astype(mm_dtype)
+
+    if use_hadasmooth and (not hadasmooth_folded):
+        h_blk = build_block_hadamard_matrix(dim)
+        w_short_mm = _hadasmooth_weight(head_shortlist_weight, h_blk, mm_dtype)
+    else:
+        w_short_mm = head_shortlist_weight.astype(mm_dtype)
+    b_f32 = vocab_bias.astype(jnp.float32) if vocab_bias is not None else None
+    n_mm = n_h.astype(mm_dtype)
+
+    t_c_eff = _resolve_t_chunk(
+        T,
+        B,
+        chunk_size,
+        t_chunk,
+        n_exits=1,
+        vocab_size=vocab_size,
+        batch_local=batch_local,
+        ce_backend="concat_k",
+        use_vblock=False,
+    )
+    n_chunks = (T + t_c_eff - 1) // t_c_eff
+    t_padded = n_chunks * t_c_eff
+    if t_padded > T:
+        pad_t = t_padded - T
+        x_proj_mm = jnp.pad(x_proj_mm, ((0, 0), (0, pad_t), (0, 0)))
+        n_mm = jnp.pad(n_mm, ((0, 0), (0, pad_t), (0, 0)))
+        t = jnp.pad(t, ((0, 0), (0, pad_t)), constant_values=ignore_index)
+
+    D_proj = int(x_proj_mm.shape[-1])
+    x_chunks = jnp.swapaxes(x_proj_mm.reshape(B, n_chunks, t_c_eff, D_proj), 0, 1)
+    n_chunks_arr = jnp.swapaxes(n_mm.reshape(B, n_chunks, t_c_eff, dim), 0, 1)
+    t_chunks = jnp.swapaxes(t.reshape(B, n_chunks, t_c_eff), 0, 1)
+
+    @jax.checkpoint
+    def _chunk_fn(x_c, n_c, t_c):
+        logits = jnp.einsum(
+            "btd,vd->btv", x_c, w_proj_mm, preferred_element_type=jnp.float32
+        )
+        if b_f32 is not None:
+            logits = logits + b_f32
+        short_c = jnp.einsum(
+            "btd,kd->btk", n_c, w_short_mm, preferred_element_type=jnp.float32
+        )
+        logits = jnp.concatenate(
+            [logits[..., :k_short] + short_c, logits[..., k_short:]], axis=-1
+        )
+        lse = jax.scipy.special.logsumexp(logits, axis=-1)
+        valid = (t_c != ignore_index) & (t_c >= 0) & (t_c < vocab_size)
+        safe_t = jnp.where(valid, t_c, 0)
+        tl = jnp.take_along_axis(logits, safe_t[..., None], axis=-1).squeeze(-1)
+        mask = valid.astype(jnp.float32)
+        ce = (lse - tl) * mask
+        if z_w != 0.0:
+            ce = ce + jnp.float32(z_w) * (lse**2) * mask
+        return jnp.sum(ce, axis=1)
+
+    def _body(carry, inputs):
+        return carry + _chunk_fn(*inputs), None
+
+    total_per_b, _ = jax.lax.scan(
+        _body,
+        jnp.zeros((B,), dtype=jnp.float32),
+        (x_chunks, n_chunks_arr, t_chunks),
+    )
+    valid_count = jnp.sum(
+        ((t != ignore_index) & (t >= 0) & (t < vocab_size)).astype(jnp.float32)
+    )
+    return jnp.sum(total_per_b) / jnp.maximum(valid_count, jnp.float32(1.0))
+
+
+# ---------------------------------------------------------------------------
 # Multi-exit supervision loss (full | stochastic | final_only)
 # ---------------------------------------------------------------------------
 
@@ -2154,6 +2388,8 @@ def compute_multi_exit_loss(
     use_splash_attn: bool = False,
     *,
     remat_policy: Optional[str] = None,
+    remat_trigger_r: int = 4,
+    remat_from_loop: int = 3,
     aux_exit: Optional[Any] = None,
     t_chunk: Optional[int] = None,
     ce_backend: str = "auto",
@@ -2164,6 +2400,9 @@ def compute_multi_exit_loss(
     attn_block_kv: Optional[int] = None,
     batch_local: Optional[int] = None,
     ce_v_block_size: Optional[int] = None,
+    sb_byte_ids: Optional[jax.Array] = None,
+    sb_byte_mask: Optional[jax.Array] = None,
+    hadasmooth_folded: bool = False,
     kd_topk_idx: Optional[jax.Array] = None,
     kd_topk_logits: Optional[jax.Array] = None,
     kd_kl_mask: Optional[jax.Array] = None,
@@ -2174,33 +2413,54 @@ def compute_multi_exit_loss(
     kd_kl_mode: str = "forward",
     kd_skew_alpha: float = 0.5,
 ) -> tuple[jax.Array, dict[str, jax.Array]]:
-    """Run ``forward_exits`` and compute the weighted sum of chunked/stacked/Pallas CE (or KD) over exits.
+    """Run ``forward_exits`` and compute weighted CE (or KD) + optional v5 dispersion & LoopMTP losses.
 
-    Supports ``deep_supervision`` in ``("full", "stochastic", "final_only")``.
-    When ``deep_supervision == "stochastic"`` and ``aux_exit`` is a traced JAX
-    int32 scalar (inside ``jax.jit`` / ``lax.scan``), uses ``jax.lax.cond`` to
-    execute ONLY the final exit when ``aux_exit < r_min_sup`` (3/4 of microbatches)
-    and ``aux + final`` (weights ``0.3`` and ``1.0``) when ``aux_exit >= r_min_sup``
-    (1/4 of microbatches) — zero unused exit computation!
-
-    Returns ``(total_loss, {"final_loss": ..., "exit_losses": jnp.stack(...)})``.
+    ``aux["final_loss"]`` is always the pure final-exit CE loss (matching PyTorch
+    ``ModelOutput.final_loss`` so validation perplexity is never perturbed by
+    negative dispersion loss or LoopMTP aux loss). When ``engram_ema_zero_mean=True``
+    and ``training=True``, ``aux["ema_updates"]`` carries the updated FP32 EMA buffers.
     """
     cs = cfg.ce_chunk_size if chunk_size is None else int(chunk_size)
     z_w = float(cfg.z_loss_weight)
+    disp_w = float(getattr(cfg, "dispersion_loss_weight", 0.0) or 0.0)
+    mtp_w = float(getattr(cfg, "loop_mtp_weight", 0.0) or 0.0)
     vocab_bias = params.get("vocab_bias")
     tok_emb_weight = params["tok_emb.weight"]
     use_kd = (kd_topk_idx is not None) and (kd_topk_logits is not None)
-
-    R = cfg.default_num_loops if num_loops is None else int(num_loops)
-    r_min_sup = max(0, int(getattr(cfg, "r_min_sup", 0)))
+    use_tiered = (
+        bool(getattr(cfg, "use_tiered_quad_head", False))
+        and ("head_shortlist.weight" in params)
+    )
+    use_hadasmooth = bool(getattr(cfg, "use_hadasmooth", False))
 
     # Hoist _quad_rbf_w_h2 ONCE across all exits (and across lax.cond branches).
     use_quad_cfg = bool(getattr(cfg, "use_quad_rbf_head", False)) and "emb_proj_quad.weight" in params
     quad_w_h2 = _quad_rbf_w_h2(tok_emb_weight, jnp.float32) if use_quad_cfg else None
 
+    def _add_v5_aux_losses(
+        total_loss: jax.Array, aux: dict[str, Any], exits: dict[str, Any]
+    ) -> tuple[jax.Array, dict[str, Any]]:
+        if disp_w > 0.0 and exits.get("final_normed_hidden") is not None:
+            d_loss = compute_dispersion_loss_jax(exits["final_normed_hidden"], targets)
+            total_loss = total_loss + jnp.float32(disp_w) * d_loss
+            aux["dispersion_loss"] = d_loss
+        if mtp_w > 0.0 and exits.get("loop_mtp_preds") is not None:
+            m_loss = compute_loop_mtp_loss_jax(
+                exits["loop_mtp_preds"],
+                tok_emb_weight,
+                targets,
+                eot_mask=exits.get("eot_mask"),
+            )
+            total_loss = total_loss + jnp.float32(mtp_w) * m_loss
+            aux["loop_mtp_loss"] = m_loss
+        if exits.get("ema_updates") is not None:
+            aux["ema_updates"] = exits["ema_updates"]
+        return total_loss, aux
+
     def _loss_from_exits(exits: dict[str, Any]) -> tuple[jax.Array, dict[str, jax.Array]]:
         exit_h_embs = exits["exit_h_embs"]
         exit_q_embs = exits.get("exit_q_embs")
+        exit_normed_hiddens = exits.get("exit_normed_hiddens")
         exit_weights = exits["exit_weights"]
 
         use_quad = (
@@ -2214,6 +2474,7 @@ def compute_multi_exit_loss(
 
         kept_h: list[jax.Array] = []
         kept_q: list[jax.Array] = []
+        kept_n: list[jax.Array] = []
         kept_weights: list[float] = []
         for i, h_emb in enumerate(exit_h_embs):
             w_r = float(exit_weights[i])
@@ -2226,6 +2487,10 @@ def compute_multi_exit_loss(
                 if q_emb is None:
                     raise ValueError("Quad-RBF head enabled but an exit has no q_emb")
                 kept_q.append(q_emb)
+            if use_tiered:
+                if exit_normed_hiddens is None or exit_normed_hiddens[i] is None:
+                    raise ValueError("TieredQuadHead enabled but an exit has no normed_h")
+                kept_n.append(exit_normed_hiddens[i])
 
         if use_kd:
             losses = []
@@ -2262,12 +2527,48 @@ def compute_multi_exit_loss(
             exit_losses = jnp.stack(losses)
             weights = jnp.array(kept_weights, dtype=jnp.float32)
             total_loss = jnp.sum(weights * exit_losses)
-            return total_loss, {
-                "final_loss": exit_losses[-1],
-                "exit_losses": exit_losses,
-                "kl_loss": kl_losses[-1],
-                "ce_loss": ce_losses[-1],
-            }
+            return _add_v5_aux_losses(
+                total_loss,
+                {
+                    "final_loss": exit_losses[-1],
+                    "exit_losses": exit_losses,
+                    "kl_loss": kl_losses[-1],
+                    "ce_loss": ce_losses[-1],
+                },
+                exits,
+            )
+
+        if use_tiered:
+            losses = [
+                chunked_tiered_quad_cross_entropy_jax(
+                    kept_n[i],
+                    kept_h[i],
+                    kept_q[i] if use_quad else None,
+                    tok_emb_weight,
+                    params["head_shortlist.weight"],
+                    targets,
+                    quad_c_det=params["quad_c_det"] if use_quad else None,
+                    vocab_bias=vocab_bias,
+                    chunk_size=cs,
+                    ignore_index=-100,
+                    z_loss_weight=z_w,
+                    compute_dtype=compute_dtype,
+                    w_h2=w_h2_use,
+                    t_chunk=t_chunk,
+                    use_hadasmooth=use_hadasmooth,
+                    hadasmooth_folded=hadasmooth_folded,
+                    batch_local=batch_local,
+                )
+                for i in range(len(kept_h))
+            ]
+            exit_losses = jnp.stack(losses)
+            weights = jnp.array(kept_weights, dtype=jnp.float32)
+            total_loss = jnp.sum(weights * exit_losses)
+            return _add_v5_aux_losses(
+                total_loss,
+                {"final_loss": exit_losses[-1], "exit_losses": exit_losses},
+                exits,
+            )
 
         if len(kept_h) == 1:
             if use_quad:
@@ -2306,10 +2607,11 @@ def compute_multi_exit_loss(
                 )
             exit_losses = jnp.stack([loss0])
             weights = jnp.array(kept_weights, dtype=jnp.float32)
-            return jnp.sum(weights * exit_losses), {
-                "final_loss": loss0,
-                "exit_losses": exit_losses,
-            }
+            return _add_v5_aux_losses(
+                jnp.sum(weights * exit_losses),
+                {"final_loss": loss0, "exit_losses": exit_losses},
+                exits,
+            )
 
         # Multi-exit stacked path: single scan streaming [W | w_h2] ONCE across all exits!
         if use_quad:
@@ -2348,7 +2650,11 @@ def compute_multi_exit_loss(
             )
         weights = jnp.array(kept_weights, dtype=jnp.float32)
         total_loss = jnp.sum(weights * exit_losses)
-        return total_loss, {"final_loss": exit_losses[-1], "exit_losses": exit_losses}
+        return _add_v5_aux_losses(
+            total_loss,
+            {"final_loss": exit_losses[-1], "exit_losses": exit_losses},
+            exits,
+        )
 
     fwd_common = dict(
         engram_indices=engram_indices,
@@ -2360,17 +2666,21 @@ def compute_multi_exit_loss(
         compute_dtype=compute_dtype,
         remat_core=remat_core,
         remat_policy=remat_policy,
+        remat_trigger_r=remat_trigger_r,
+        remat_from_loop=remat_from_loop,
         use_splash_attn=use_splash_attn,
         splash_pad_head_dim=splash_pad_head_dim,
         attn_backend=attn_backend,
         attn_block_q=attn_block_q,
         attn_block_kv=attn_block_kv,
+        sb_byte_ids=sb_byte_ids,
+        sb_byte_mask=sb_byte_mask,
+        hadasmooth_folded=hadasmooth_folded,
+        return_normed=(use_tiered or disp_w > 0.0),
+        return_loop_mtp=(mtp_w > 0.0),
     )
 
     # Dynamic traced aux_exit under deep_supervision="stochastic":
-    # Run the backbone ONCE (forward_exits already gates aux coda/PLE/proj via
-    # jax.lax.cond) and gate ONLY the aux CE call via jax.lax.cond so XLA
-    # compiles a single backbone and skips aux CE completely on 3/4 microbatches!
     exits = forward_exits(
         params,
         cfg,
@@ -2383,6 +2693,7 @@ def compute_multi_exit_loss(
     if stoch_aux_active is not None:
         exit_h_embs = exits["exit_h_embs"]
         exit_q_embs = exits.get("exit_q_embs")
+        exit_normed_hiddens = exits.get("exit_normed_hiddens")
         use_quad = (
             bool(getattr(cfg, "use_quad_rbf_head", False))
             and exit_q_embs is not None
@@ -2392,7 +2703,9 @@ def compute_multi_exit_loss(
         if use_quad and w_h2_use is None:
             w_h2_use = _quad_rbf_w_h2(tok_emb_weight, jnp.float32)
 
-        def _single_exit_loss(h_e: jax.Array, q_e: Optional[jax.Array]) -> jax.Array:
+        def _single_exit_loss(
+            h_e: jax.Array, q_e: Optional[jax.Array], n_e: Optional[jax.Array]
+        ) -> jax.Array:
             if use_kd:
                 tot_i, _kl_i, _ce_i = chunked_quad_rbf_topk_kd_jax(
                     h_e,
@@ -2419,6 +2732,27 @@ def compute_multi_exit_loss(
                     batch_local=batch_local,
                 )
                 return tot_i
+            if use_tiered:
+                assert n_e is not None
+                return chunked_tiered_quad_cross_entropy_jax(
+                    n_e,
+                    h_e,
+                    q_e if use_quad else None,
+                    tok_emb_weight,
+                    params["head_shortlist.weight"],
+                    targets,
+                    quad_c_det=params["quad_c_det"] if use_quad else None,
+                    vocab_bias=vocab_bias,
+                    chunk_size=cs,
+                    ignore_index=-100,
+                    z_loss_weight=z_w,
+                    compute_dtype=compute_dtype,
+                    w_h2=w_h2_use,
+                    t_chunk=t_chunk,
+                    use_hadasmooth=use_hadasmooth,
+                    hadasmooth_folded=hadasmooth_folded,
+                    batch_local=batch_local,
+                )
             if use_quad:
                 assert q_e is not None
                 return chunked_quad_rbf_cross_entropy_jax(
@@ -2454,17 +2788,29 @@ def compute_multi_exit_loss(
                 batch_local=batch_local,
             )
 
-        final_loss = _single_exit_loss(exit_h_embs[1], exit_q_embs[1] if exit_q_embs is not None else None)
+        final_loss = _single_exit_loss(
+            exit_h_embs[1],
+            exit_q_embs[1] if exit_q_embs is not None else None,
+            exit_normed_hiddens[1] if exit_normed_hiddens is not None else None,
+        )
         aux_loss = jax.lax.cond(
             stoch_aux_active,
-            lambda _: _single_exit_loss(exit_h_embs[0], exit_q_embs[0] if exit_q_embs is not None else None),
+            lambda _: _single_exit_loss(
+                exit_h_embs[0],
+                exit_q_embs[0] if exit_q_embs is not None else None,
+                exit_normed_hiddens[0] if exit_normed_hiddens is not None else None,
+            ),
             lambda _: jnp.zeros((), dtype=jnp.float32),
             operand=None,
         )
         total_loss = jnp.float32(0.3) * aux_loss + final_loss
-        return total_loss, {
-            "final_loss": final_loss,
-            "exit_losses": jnp.stack([aux_loss, final_loss]),
-        }
+        return _add_v5_aux_losses(
+            total_loss,
+            {
+                "final_loss": final_loss,
+                "exit_losses": jnp.stack([aux_loss, final_loss]),
+            },
+            exits,
+        )
 
     return _loss_from_exits(exits)
