@@ -73,8 +73,15 @@ from jax_pretrain.checkpoint import (
     save_jax_checkpoint,
     torch_state_dict_to_jax_params,
 )
-from jax_pretrain.engram_cpu import EngramCPUHasher
+from jax_pretrain.engram_cpu import (
+    EngramCPUHasher,
+    build_spelling_bee_utf8_table_from_tokenizer,
+    load_or_build_spelling_bee_table,
+)
 from jax_pretrain.losses import (
+    chunked_tiered_quad_cross_entropy_jax,
+    compute_dispersion_loss_jax,
+    compute_loop_mtp_loss_jax,
     compute_multi_exit_loss,
     stochastic_aux_exit,
 )
@@ -1492,3 +1499,569 @@ def test_v5_8device_simulated_tpu_train_step():
     assert res["ema_steps"] == 2.0
     assert res["oec_max_mean"] < 1e-6
     assert res["cache_size"] == 1
+
+
+# ---------------------------------------------------------------------------
+# 8. Gate-5F P0 / P1 / P2 regression tests
+# ---------------------------------------------------------------------------
+
+
+def test_v5_zero_vector_dispersion_and_loop_mtp_grads_finite():
+    """P0 #1 & P2 #7: zero-norm rows in dispersion & LoopMTP must produce exact 0.0 grads
+    (never NaN from d/dx ||0||_2), and strided subsampling (n_tot > max_samples) must be
+    int32-safe with zero overflow/truncation warnings."""
+    import warnings
+
+    rng = np.random.default_rng(701)
+    B, T, D = 2, 12, 16
+    h_np = rng.normal(size=(B, T, D)).astype(np.float32)
+    t_np = rng.integers(0, 64, size=(B, T), dtype=np.int32)
+    # Mix zero-norm masked rows AND zero-norm unmasked rows
+    h_np[0, 0, :] = 0.0
+    t_np[0, 0] = -100
+    h_np[0, 3, :] = 0.0  # unmasked zero vector!
+    h_np[1, 5, :] = 0.0
+    t_np[1, 5] = -100
+
+    h_j = jnp.asarray(h_np)
+    t_j = jnp.asarray(t_np)
+
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        disp_val, disp_grad = jax.value_and_grad(
+            lambda x: compute_dispersion_loss_jax(x, t_j, max_samples=16)
+        )(h_j)
+    int64_warns = [w for w in caught if "int64" in str(w.message).lower()]
+    assert not int64_warns, f"unexpected int64 truncation warning: {int64_warns}"
+    assert np.isfinite(float(disp_val))
+    g_disp_np = np.asarray(disp_grad)
+    assert np.all(np.isfinite(g_disp_np)), "NaN/Inf leaked into dispersion grad"
+    assert np.all(g_disp_np[0, 0] == 0.0)
+    assert np.all(g_disp_np[0, 3] == 0.0)
+    assert np.all(g_disp_np[1, 5] == 0.0)
+
+    # Exact parity vs PyTorch F.normalize on full (non-subsampled) tensor with zero rows
+    h_t = torch.tensor(h_np, dtype=torch.float32, requires_grad=True)
+    flat_h = h_t.reshape(-1, D)
+    flat_v = torch.tensor(t_np.reshape(-1) != -100)
+    u = torch.nn.functional.normalize(flat_h, p=2, dim=-1, eps=1e-12)
+    d2 = (2.0 - 2.0 * (u @ u.T)).clamp(min=0.0)
+    vf = flat_v.float()
+    eye = torch.eye(flat_h.shape[0], dtype=torch.bool)
+    pm = torch.where(eye, torch.zeros((), dtype=torch.float32), vf[:, None] * vf[None, :])
+    pc = pm.sum()
+    pt_disp = torch.log((torch.exp(-d2 / 0.5) * pm).sum() / pc.clamp(min=1.0) + 1e-8)
+    pt_disp.backward()
+
+    j_val_full, j_grad_full = jax.value_and_grad(
+        lambda x: compute_dispersion_loss_jax(x, t_j, max_samples=2048)
+    )(h_j)
+    assert abs(float(j_val_full) - float(pt_disp.item())) <= 1e-6
+    g_full_np = np.asarray(j_grad_full)
+    assert np.all(np.isfinite(g_full_np))
+    # Zero rows (both masked and unmasked) get exact 0.0 grad in JAX (avoiding NaN and
+    # PyTorch's 1/eps=1e12 spike on unmasked zero vectors); all other rows match PyTorch <= 1e-5.
+    assert np.all(g_full_np[0, 0] == 0.0)
+    assert np.all(g_full_np[0, 3] == 0.0)
+    assert np.all(g_full_np[1, 5] == 0.0)
+    nonzero_mask = np.linalg.norm(h_np, axis=-1) > 0.0
+    assert float(np.max(np.abs(g_full_np[nonzero_mask] - h_t.grad.numpy()[nonzero_mask]))) <= 1e-5
+
+    # LoopMTP with zero-norm predictions (both masked and unmasked) AND zero-norm target embeddings
+    preds_np = rng.normal(size=(3, B, T, D)).astype(np.float32)
+    preds_np[0, 0, 1, :] = 0.0  # unmasked zero pred
+    preds_np[1, 1, 2, :] = 0.0  # masked zero pred
+    tok_np = rng.normal(size=(64, D)).astype(np.float32)
+    tok_np[0, :] = 0.0  # zero target embedding
+    t_mtp = t_np.copy()
+    t_mtp[0, 2] = 0
+    t_mtp[1, 4] = -100
+
+    mtp_val, mtp_grad = jax.value_and_grad(
+        lambda p: compute_loop_mtp_loss_jax(p, jnp.asarray(tok_np), jnp.asarray(t_mtp))
+    )(jnp.asarray(preds_np))
+    assert np.isfinite(float(mtp_val))
+    g_mtp_np = np.asarray(mtp_grad)
+    assert np.all(np.isfinite(g_mtp_np)), "NaN/Inf leaked into LoopMTP grad"
+    assert np.all(g_mtp_np[0, 0, 1] == 0.0)
+    assert np.all(g_mtp_np[1, 1, 2] == 0.0)
+
+
+def test_v5_kd_plus_tiered_quad_head_fails_closed():
+    """P0 #2: use_kd + use_tiered_quad_head must fail closed with NotImplementedError
+    instead of silently dropping head_shortlist.weight."""
+    cfg = _v5_proxy_cfg(
+        looped_engram_50m_v5,
+        use_tiered_quad_head=True,
+        tiered_quad_k=64,
+    )
+    params = init_params(cfg, jax.random.PRNGKey(0))
+    x_np, y_np = _make_batch(cfg, seed=702, B=2, T=16)
+    ei, es, ec = _engram_inputs(cfg, x_np)
+    x_j, y_j = jnp.asarray(x_np, jnp.int32), jnp.asarray(y_np, jnp.int32)
+    kd_idx = jnp.zeros((2, 16, 4), dtype=jnp.int32)
+    kd_logits = jnp.zeros((2, 16, 4), dtype=jnp.float32)
+
+    for ds in ("full", "stochastic", "final_only"):
+        with pytest.raises(NotImplementedError, match="TieredQuadHead"):
+            compute_multi_exit_loss(
+                params,
+                cfg,
+                x_j,
+                y_j,
+                engram_indices=ei,
+                engram_signs=es,
+                engram_c0=ec,
+                training=True,
+                deep_supervision=ds,
+                kd_topk_idx=kd_idx,
+                kd_topk_logits=kd_logits,
+                kd_alpha=0.5,
+            )
+
+
+def test_v5_spelling_bee_table_loading_and_fail_closed(tmp_path):
+    """P0 #3: load_or_build_spelling_bee_table populates UTF-8 bytes from tokenizer/.npz/.npy/.cache
+    and fails closed with ValueError on fresh runs with no table source (incl. train_tpu.main)."""
+    cfg = _v5_proxy_cfg(
+        looped_engram_50m_v5,
+        vocab_size=64,
+        use_spelling_bee=True,
+        engram_2gram_primes=(31, 37),
+        engram_3gram_primes=(41, 43),
+        dim=64,
+        d_emb=16,
+        d_ff=128,
+        n_core_layers=2,
+        engram_core_layer_idx=1,
+        nope_layer_indices=(1,),
+        default_num_loops=2,
+        max_loops=4,
+    )
+
+    class _MockTok:
+        def __len__(self):
+            return 64
+
+        def decode(self, ids, skip_special_tokens=False):
+            tid = int(ids[0])
+            if tid == 0:
+                return ""
+            return f"t{tid}_é"
+
+    tok = _MockTok()
+    ids_tok, mask_tok = load_or_build_spelling_bee_table(
+        cfg, tokenizer=tok, max_bytes=8, cache_dir=tmp_path / "empty_cache"
+    )
+    assert ids_tok.shape == (64, 8) and ids_tok.dtype == np.uint8
+    assert mask_tok.shape == (64, 8) and mask_tok.dtype == np.bool_
+    assert not bool(mask_tok[0].any())
+    expected_1 = "t1_é".encode("utf-8")
+    assert bytes(ids_tok[1, : len(expected_1)].tolist()) == expected_1
+    assert bool(mask_tok[1, : len(expected_1)].all())
+    assert not bool(mask_tok[1, len(expected_1) :].any())
+
+    # .npz explicit path
+    npz_path = tmp_path / "sb.npz"
+    np.savez(npz_path, sb_byte_ids=ids_tok, sb_byte_mask=mask_tok)
+    ids_npz, mask_npz = load_or_build_spelling_bee_table(cfg, table_path=str(npz_path))
+    assert np.array_equal(ids_npz, ids_tok) and np.array_equal(mask_npz, mask_tok)
+
+    # .npy explicit path (auto-derives mask from non-zero bytes)
+    npy_path = tmp_path / "sb.npy"
+    np.save(npy_path, ids_tok)
+    ids_npy, mask_npy = load_or_build_spelling_bee_table(cfg, table_path=str(npy_path))
+    assert np.array_equal(ids_npy, ids_tok) and np.array_equal(mask_npy, ids_tok != 0)
+
+    # .cache/sb_table_*.npz + .json discovery
+    cache_dir = tmp_path / "cache_hit"
+    cache_dir.mkdir()
+    np.savez(cache_dir / "sb_table_test.npz", sb_byte_ids=ids_tok, sb_byte_mask=mask_tok)
+    (cache_dir / "sb_table_test.json").write_text(
+        json.dumps({"vocab_size": 64, "tokenizer_name": cfg.tokenizer_name}),
+        encoding="utf-8",
+    )
+    ids_c, mask_c = load_or_build_spelling_bee_table(cfg, cache_dir=cache_dir)
+    assert np.array_equal(ids_c, ids_tok) and np.array_equal(mask_c, mask_tok)
+
+    # Missing file -> FileNotFoundError; bad shape -> ValueError; no source -> ValueError
+    with pytest.raises(FileNotFoundError):
+        load_or_build_spelling_bee_table(cfg, table_path=str(tmp_path / "does_not_exist.npz"))
+    bad_npy = tmp_path / "bad.npy"
+    np.save(bad_npy, np.zeros((32, 8), dtype=np.uint8))
+    with pytest.raises(ValueError, match="shape"):
+        load_or_build_spelling_bee_table(cfg, table_path=str(bad_npy))
+    with pytest.raises(ValueError, match="use_spelling_bee=True"):
+        load_or_build_spelling_bee_table(
+            cfg, allow_tokenizer_build=False, cache_dir=tmp_path / "empty_cache"
+        )
+
+    # End-to-end train_tpu subprocess (pure JAX, zero torch): fail closed without table,
+    # succeed 1 step with --spelling-bee-table-path
+    override_str = (
+        "vocab_size=64,dim=64,d_emb=16,d_ff=128,n_heads=4,n_kv_heads=2,n_core_layers=2,"
+        "engram_core_layer_idx=1,nope_layer_indices=(1,),default_num_loops=2,max_loops=4,"
+        "engram_2gram_primes=(31,37),engram_3gram_primes=(41,43),use_spelling_bee=True,"
+        "eot_token_id=0,eot_token_ids=(0,)"
+    )
+    common_cmd = [
+        sys.executable, "-m", "jax_pretrain.train_tpu",
+        "--config-variant", "looped_engram_50m_v5",
+        "--override-config", override_str,
+        "--synthetic",
+        "--batch-size", "2",
+        "--seq-len", "16",
+        "--max-steps", "1",
+        "--eval-every", "0",
+        "--ckpt-every", "0",
+        "--log-every", "1",
+        "--dtype", "fp32",
+        "--no-xla-cache-tar",
+        "--out-dir", str(tmp_path / "run_sb"),
+    ]
+    res_fail = subprocess.run(
+        common_cmd, cwd=str(REPO_ROOT), capture_output=True, text=True, timeout=120
+    )
+    assert res_fail.returncode != 0
+    assert "use_spelling_bee=True" in (res_fail.stderr + res_fail.stdout)
+    res_ok = subprocess.run(
+        common_cmd + ["--spelling-bee-table-path", str(npz_path)],
+        cwd=str(REPO_ROOT),
+        capture_output=True,
+        text=True,
+        timeout=180,
+    )
+    assert res_ok.returncode == 0, f"train_tpu with --spelling-bee-table-path failed:\n{res_ok.stderr}\n{res_ok.stdout}"
+    assert "spelling_bee byte table ready" in res_ok.stdout
+
+
+def test_v5_tiered_quad_ce_in_place_and_carry_parity():
+    """P1 #4: chunked_tiered_quad_cross_entropy_jax uses sharded carry + in-place shortlist
+    add (no 2x concat) and matches dense softmax CE + z-loss grads to <= 1e-5."""
+    rng = np.random.default_rng(704)
+    B, T, D, D_emb, V, K = 2, 20, 32, 12, 96, 24
+    normed_h = jnp.asarray(rng.normal(scale=0.3, size=(B, T, D)).astype(np.float32))
+    h_emb = jnp.asarray(rng.normal(scale=0.3, size=(B, T, D_emb)).astype(np.float32))
+    q_emb = jnp.asarray(rng.normal(scale=0.3, size=(B, T, D_emb)).astype(np.float32))
+    tok_w = jnp.asarray(rng.normal(scale=0.2, size=(V, D_emb)).astype(np.float32))
+    short_w = jnp.asarray(rng.normal(scale=0.2, size=(K, D)).astype(np.float32))
+    c_det = jnp.asarray(0.7, dtype=jnp.float32)
+    vb = jnp.asarray(rng.normal(scale=0.1, size=(V,)).astype(np.float32))
+    targets_np = rng.integers(0, V, size=(B, T), dtype=np.int32)
+    targets_np[0, 0] = -100
+    targets_np[1, -3:] = -100
+    targets = jnp.asarray(targets_np)
+
+    def _dense_ref(nh, he, qe, tw, sw, cd, vbias):
+        w_sq = tw * tw
+        w_h2 = w_sq - jnp.mean(w_sq, axis=0, keepdims=True)
+        c_clamped = jnp.clip(cd, 0.0, 1.0)
+        logits = jnp.einsum("btd,vd->btv", he, tw) + jnp.einsum(
+            "btd,vd->btv", qe * c_clamped, w_h2
+        )
+        logits = logits + vbias[None, None, :]
+        logits = logits.at[..., :K].add(jnp.einsum("btd,kd->btk", nh, sw))
+        lse = jax.scipy.special.logsumexp(logits, axis=-1)
+        valid = targets != -100
+        safe_t = jnp.where(valid, targets, 0)
+        tgt_l = jnp.take_along_axis(logits, safe_t[..., None], axis=-1)[..., 0]
+        nll = jnp.where(valid, lse - tgt_l, 0.0)
+        z = jnp.where(valid, lse * lse, 0.0)
+        cnt = jnp.maximum(jnp.sum(valid.astype(jnp.float32)), 1.0)
+        return jnp.sum(nll) / cnt + 1e-4 * (jnp.sum(z) / cnt)
+
+    def _chunked(nh, he, qe, tw, sw, cd, vbias):
+        return chunked_tiered_quad_cross_entropy_jax(
+            nh,
+            he,
+            qe,
+            tw,
+            sw,
+            targets,
+            quad_c_det=cd,
+            vocab_bias=vbias,
+            chunk_size=32,
+            t_chunk=6,
+            z_loss_weight=1e-4,
+            compute_dtype=jnp.float32,
+        )
+
+    args_t = (normed_h, h_emb, q_emb, tok_w, short_w, c_det, vb)
+    v_ref, g_ref = jax.value_and_grad(_dense_ref, argnums=tuple(range(len(args_t))))(*args_t)
+    v_chk, g_chk = jax.value_and_grad(_chunked, argnums=tuple(range(len(args_t))))(*args_t)
+    assert abs(float(v_ref) - float(v_chk)) <= 1e-5
+    for idx, (gr, gc) in enumerate(zip(g_ref, g_chk)):
+        assert float(jnp.max(jnp.abs(gr - gc))) <= 1e-5, f"grad mismatch arg {idx}"
+
+
+def test_v5_checkpoint_cfg_none_and_sb_validation():
+    """P1 #5: torch_state_dict_to_jax_params works with cfg=None (splitting fused v4/v5 keys
+    including legacy qkv_gate_proj), and jax_params_to_torch_state_dict validates SB buffers."""
+    cfg = _v5_proxy_cfg(
+        looped_engram_50m_v5,
+        use_lc_moa=True,
+        use_tiered_quad_head=True,
+        tiered_quad_k=64,
+        use_spelling_bee=True,
+    )
+    torch.manual_seed(705)
+    pt_model = build_model(cfg, load_canon_from_tokenizer=False)
+    pt_sd = pt_model.state_dict()
+
+    p_with_cfg, c_with_cfg = torch_state_dict_to_jax_params(pt_sd, cfg=cfg)
+    p_no_cfg, c_no_cfg = torch_state_dict_to_jax_params(pt_sd, cfg=None)
+    assert set(p_with_cfg.keys()) == set(p_no_cfg.keys())
+    assert (c_with_cfg is None) == (c_no_cfg is None)
+    if c_with_cfg is not None:
+        assert np.array_equal(c_with_cfg, c_no_cfg)
+    for k in p_with_cfg:
+        assert np.array_equal(np.asarray(p_with_cfg[k]), np.asarray(p_no_cfg[k])), (
+            f"cfg=None conversion mismatch on {k}"
+        )
+
+    # Also verify legacy fused qkv_gate_proj.weight splits identically with cfg=None
+    legacy_sd = {k: v.clone() for k, v in pt_sd.items()}
+    sample_prefix = "prelude.0.attn."
+    if (sample_prefix + "qkv.weight") in legacy_sd and (sample_prefix + "attn_gate_proj.weight") in legacy_sd:
+        qkv_w = legacy_sd.pop(sample_prefix + "qkv.weight")
+        g_w = legacy_sd.pop(sample_prefix + "attn_gate_proj.weight")
+        legacy_sd[sample_prefix + "qkv_gate_proj.weight"] = torch.cat([qkv_w, g_w], dim=0)
+        p_leg, _ = torch_state_dict_to_jax_params(legacy_sd, cfg=None)
+        assert np.array_equal(
+            np.asarray(p_leg[sample_prefix + "qkv.weight"]),
+            np.asarray(p_with_cfg[sample_prefix + "qkv.weight"]),
+        )
+        assert np.array_equal(
+            np.asarray(p_leg[sample_prefix + "gate_proj.weight"]),
+            np.asarray(p_with_cfg[sample_prefix + "gate_proj.weight"]),
+        )
+
+    # Spelling Bee buffer normalization & fail-closed validation
+    sb_ids, sb_mask = _make_sb_table(cfg.vocab_size, n_bytes=8, seed=705)
+    sd_auto = jax_params_to_torch_state_dict(p_with_cfg, cfg, sb_byte_ids=sb_ids, sb_byte_mask=None)
+    assert bool(sd_auto["_sb_has_table"].item()) is True
+    assert np.array_equal(sd_auto["_sb_byte_ids"].numpy(), sb_ids)
+    assert np.array_equal(sd_auto["_sb_byte_mask"].numpy(), sb_ids != 0)
+
+    # mask without ids -> ValueError
+    with pytest.raises(ValueError, match="sb_byte_mask"):
+        jax_params_to_torch_state_dict(p_with_cfg, cfg, sb_byte_ids=None, sb_byte_mask=sb_mask)
+    # mismatched shape -> ValueError
+    with pytest.raises(ValueError, match="shape"):
+        jax_params_to_torch_state_dict(
+            p_with_cfg, cfg, sb_byte_ids=sb_ids, sb_byte_mask=sb_mask[:, :4]
+        )
+    # wrong vocab size -> ValueError
+    with pytest.raises(ValueError, match="shape"):
+        jax_params_to_torch_state_dict(
+            p_with_cfg, cfg, sb_byte_ids=sb_ids[:8], sb_byte_mask=sb_mask[:8]
+        )
+
+
+def test_v5_use_eot_doc_mask_direct_api_and_loop_curriculum_ce_chunk():
+    """P1 #6: direct forward_exits/forward_logits reject use_eot_doc_mask=True, and
+    loop-curriculum CE t_chunk sizing uses max(start_loops, end_loops)."""
+    cfg = _v5_proxy_cfg(looped_engram_50m_v5, use_eot_doc_mask=True, eot_token_id=10)
+    params = init_params(cfg, jax.random.PRNGKey(0))
+    x_np, _ = _make_batch(cfg, seed=706, B=2, T=16)
+    ei, es, ec = _engram_inputs(cfg, x_np)
+    x_j = jnp.asarray(x_np, jnp.int32)
+    with pytest.raises(NotImplementedError, match="use_eot_doc_mask"):
+        forward_exits(params, cfg, x_j, engram_indices=ei, engram_signs=es, engram_c0=ec)
+    with pytest.raises(NotImplementedError, match="use_eot_doc_mask"):
+        forward_logits(params, cfg, x_j, engram_indices=ei, engram_signs=es, engram_c0=ec)
+
+    # Verify loop-curriculum CE exit sizing uses max(start_loops, end_loops)
+    from jax_pretrain.train_tpu import _resolve_ce_n_exits, _cap_t_chunk_for_logit_budget
+
+    n_ex_start = _resolve_ce_n_exits("full", 2, r_min_sup=0)
+    n_ex_max = _resolve_ce_n_exits("full", max(2, 6), r_min_sup=0)
+    assert n_ex_max > n_ex_start
+    # At large vocab, cap for max_loops=6 must be <= cap for start_loops=2
+    cap_start = _cap_t_chunk_for_logit_budget(2048, 2, n_ex_start, 248_320)
+    cap_max = _cap_t_chunk_for_logit_budget(2048, 2, n_ex_max, 248_320)
+    assert cap_max <= cap_start
+
+
+def test_v5_plain_transformer_skips_dispersion_loss():
+    """P2 #8: PlainTransformer (is_looped=False) must NOT add dispersion loss even when
+    dispersion_loss_weight > 0, matching PyTorch PlainTransformer."""
+    cfg = get_preset_config(
+        "plain_50m",
+        vocab_size=128,
+        dim=64,
+        d_emb=16,
+        d_ff=128,
+        n_heads=4,
+        n_kv_heads=2,
+        n_layers=2,
+        use_quad_rbf_head=True,
+        dispersion_loss_weight=0.05,
+        z_loss_weight=0.0,
+        eot_token_id=0,
+    )
+    torch.manual_seed(708)
+    pt_model = build_model(cfg, load_canon_from_tokenizer=False)
+    pt_model.eval()
+    jax_params, _ = torch_state_dict_to_jax_params(pt_model.state_dict(), cfg)
+
+    x_np, y_np = _make_batch(cfg, seed=708, B=2, T=16)
+    with torch.no_grad():
+        pt_out = pt_model(torch.from_numpy(x_np), targets=torch.from_numpy(y_np))
+    jx_loss, jx_aux = compute_multi_exit_loss(
+        jax_params,
+        cfg,
+        jnp.asarray(x_np, jnp.int32),
+        jnp.asarray(y_np, jnp.int32),
+        training=False,
+        compute_dtype=jnp.float32,
+        remat_core=False,
+    )
+    assert abs(float(jx_loss) - float(jx_aux["final_loss"])) <= 1e-6
+    assert abs(float(jx_loss) - float(pt_out.loss.item())) <= 1e-5
+
+
+def test_v5_fold_hadasmooth_offline_idempotent_and_auto_detected():
+    """P2 #9: fold_hadasmooth_offline is idempotent (calling twice does not undo via H^2=I),
+    and folded params auto-signal hadasmooth_folded inside jit forward and checkpoint export."""
+    cfg = _v5_proxy_cfg(looped_engram_50m_v5, use_hadasmooth=True)
+    params = init_params(cfg, jax.random.PRNGKey(709))
+    folded1 = fold_hadasmooth_offline(params, cfg)
+    folded2 = fold_hadasmooth_offline(folded1, cfg)
+
+    assert getattr(folded1, "_hadasmooth_folded", False) is True
+    assert getattr(folded2, "_hadasmooth_folded", False) is True
+    assert set(folded1.keys()) == set(params.keys())
+    for k in params:
+        assert np.array_equal(np.asarray(folded1[k]), np.asarray(folded2[k])), (
+            f"second fold_hadasmooth_offline mutated {k}"
+        )
+
+    # Calling forward_logits under jit WITHOUT passing hadasmooth_folded=True must match unfolded!
+    x_np, _ = _make_batch(cfg, seed=709, B=2, T=16)
+    ei, es, ec = _engram_inputs(cfg, x_np)
+    x_j = jnp.asarray(x_np, jnp.int32)
+    jitted_fwd = jax.jit(
+        lambda p: forward_logits(
+            p, cfg, x_j, engram_indices=ei, engram_signs=es, engram_c0=ec, training=False
+        )
+    )
+    logits_unfolded, _ = jitted_fwd(params)
+    logits_folded, _ = jitted_fwd(folded1)
+    assert float(jnp.max(jnp.abs(logits_unfolded - logits_folded))) <= 1e-5
+
+    # Checkpoint export must auto-record _hadasmooth_folded=True from folded params
+    sd_folded = jax_params_to_torch_state_dict(folded1, cfg)
+    assert bool(sd_folded["_hadasmooth_folded"].item()) is True
+
+
+def test_v5_resolved_eot_empty_tuple_and_init_ema_fp32():
+    """P2 #10 & P2 #11: eot_token_ids=() disables EOT masking (matching ModelConfig.resolved_eot_token_ids),
+    and _make_train_step init_ema casts bf16 EMA buffers to fp32 cleanly."""
+    # P2 #10a: EngramCPUHasher matches ModelConfig.resolved_eot_token_ids() and EngramTableV4
+    cfg_engram = _v5_proxy_cfg(
+        looped_engram_50m_v5,
+        eot_token_id=10,
+        eot_token_ids=(),
+        engram_ema_zero_mean=True,
+    )
+    assert cfg_engram.resolved_eot_token_ids() == ()
+    assert EngramCPUHasher(cfg_engram).eot_token_ids == ()
+    assert EngramTableV4(
+        vocab_size=cfg_engram.vocab_size,
+        d_uni=cfg_engram.engram_d_uni,
+        d_head=cfg_engram.engram_d_head,
+        primes_2gram=cfg_engram.engram_2gram_primes,
+        primes_3gram=cfg_engram.engram_3gram_primes,
+        eot_token_id=cfg_engram.eot_token_id,
+        eot_token_ids=cfg_engram.eot_token_ids,
+    ).eot_token_ids == ()
+
+    # P2 #10b: forward_exits sets eot_mask=None and matches PyTorch LoopedTransformer (Canon-A/C + LoopMTP)
+    # when eot_token_id=10, eot_token_ids=() and token 10 appears in the sequence
+    cfg_no_eng = _v5_proxy_cfg(
+        looped_engram_50m_v5,
+        use_engram=False,
+        eot_token_id=10,
+        eot_token_ids=(),
+    )
+    torch.manual_seed(710)
+    pt_model = build_model(cfg_no_eng, load_canon_from_tokenizer=False)
+    pt_model.eval()
+    jx_params_no_eng, _ = torch_state_dict_to_jax_params(pt_model.state_dict(), cfg_no_eng)
+    x_np, y_np = _make_batch(cfg_no_eng, seed=710, B=2, T=16)
+    x_np[0, 4] = 10
+    x_np[1, 7] = 10
+    exits = forward_exits(
+        jx_params_no_eng,
+        cfg_no_eng,
+        jnp.asarray(x_np, jnp.int32),
+        training=False,
+        compute_dtype=jnp.float32,
+        remat_core=False,
+        return_loop_mtp=True,
+    )
+    assert exits.get("eot_mask") is None
+    with torch.no_grad():
+        pt_out = pt_model(
+            torch.from_numpy(x_np), targets=torch.from_numpy(y_np), deep_supervision="full"
+        )
+    jx_loss, _ = compute_multi_exit_loss(
+        jx_params_no_eng,
+        cfg_no_eng,
+        jnp.asarray(x_np, jnp.int32),
+        jnp.asarray(y_np, jnp.int32),
+        training=False,
+        compute_dtype=jnp.float32,
+        remat_core=False,
+    )
+    assert abs(float(jx_loss) - float(pt_out.loss.item())) <= 1e-5
+
+    # P2 #11: init_ema in _make_train_step(grad_accum=2) explicitly casts EMA arrays to fp32
+    cfg = cfg_engram
+    jax_params = init_params(cfg, jax.random.PRNGKey(711))
+    canon = None
+    bf16_ema_params = {
+        k: (v.astype(jnp.bfloat16) if k.startswith("engram_table.ema_") else v)
+        for k, v in jax_params.items()
+    }
+    tx, _ = jax_build_optimizer(cfg, bf16_ema_params, optimizer_name="muon", ns_steps=5)
+    opt_state = tx.init(bf16_ema_params)
+    sharding = _Sharding(bf16_ema_params, shard_engram=False)
+    opt_sharding_tree = sharding.opt_state_sharding(opt_state)
+    step_fn = _make_train_step(
+        cfg,
+        tx,
+        grad_accum=2,
+        compute_dtype=jnp.float32,
+        remat_core=False,
+        deep_supervision="full",
+        ce_chunk_size=64,
+        num_loops=None,
+        sharding=sharding,
+        opt_sharding_tree=opt_sharding_tree,
+    )
+    mbs = []
+    for g in range(2):
+        xg, yg = _make_batch(cfg, seed=810 + g, B=2, T=16)
+        eig, esg, _ = _engram_inputs(cfg, xg, canon)
+        d = {
+            "input_ids": jnp.asarray(xg, jnp.int32),
+            "target_ids": jnp.asarray(yg, jnp.int32),
+            "engram_indices": eig,
+        }
+        if esg is not None:
+            d["engram_signs"] = esg
+        mbs.append(d)
+    mb_stack = jax.tree_util.tree_map(
+        lambda a: jax.device_put(a, sharding.micro),
+        {k: jnp.stack([m[k] for m in mbs], axis=0) for k in mbs[0]},
+    )
+    out_params, _, _, metrics = step_fn(
+        sharding.put_params(bf16_ema_params),
+        sharding.put_opt_state(opt_state, opt_sharding_tree),
+        jax.device_put(jax.random.PRNGKey(0), sharding.replicated),
+        mb_stack,
+    )
+    assert bool(metrics["finite"])
+    assert float(out_params["engram_table.ema_steps"]) == 2.0

@@ -286,6 +286,40 @@ def _param_to_numpy(value: Any) -> np.ndarray:
     return np.asarray(jax.device_get(value))
 
 
+def _normalize_sb_buffers(
+    sb_byte_ids: Optional[np.ndarray],
+    sb_byte_mask: Optional[np.ndarray],
+    vocab_size: Optional[int] = None,
+) -> tuple[Optional[np.ndarray], Optional[np.ndarray]]:
+    """Validate/normalize optional Spelling Bee buffers (never silently zeroes mismatched inputs)."""
+    if sb_byte_ids is None and sb_byte_mask is None:
+        return None, None
+    if sb_byte_ids is None and sb_byte_mask is not None:
+        raise ValueError("sb_byte_mask was provided without sb_byte_ids")
+    raw_ids = np.asarray(sb_byte_ids)
+    if raw_ids.ndim != 2 or int(raw_ids.shape[1]) < 1:
+        raise ValueError(
+            f"sb_byte_ids must be 2D with shape (vocab_size, n_bytes >= 1), got {raw_ids.shape}"
+        )
+    if vocab_size is not None and int(raw_ids.shape[0]) != int(vocab_size):
+        raise ValueError(
+            f"sb_byte_ids shape {raw_ids.shape} does not match vocab_size={vocab_size}"
+        )
+    if sb_byte_mask is not None:
+        raw_mask = np.asarray(sb_byte_mask)
+        if raw_mask.shape != raw_ids.shape:
+            raise ValueError(
+                f"sb_byte_mask shape {raw_mask.shape} != sb_byte_ids shape {raw_ids.shape}"
+            )
+        mask_np = np.ascontiguousarray(raw_mask, dtype=np.bool_).copy()
+    elif np.any(raw_ids < 0):
+        mask_np = np.ascontiguousarray((raw_ids >= 0) & (raw_ids < 256), dtype=np.bool_).copy()
+    else:
+        mask_np = np.ascontiguousarray(raw_ids != 0, dtype=np.bool_).copy()
+    ids_np = np.ascontiguousarray(np.clip(raw_ids, 0, 255), dtype=np.uint8).copy()
+    return ids_np, mask_np
+
+
 def jax_params_to_torch_state_dict(
     params: dict[str, Any],
     cfg: Any,
@@ -372,14 +406,14 @@ def jax_params_to_torch_state_dict(
             )
             sd.setdefault("engram_table.ema_steps", torch.zeros((), dtype=torch.float32))
 
+    eff_hs_folded = bool(hadasmooth_folded) or bool(getattr(params, "_hadasmooth_folded", False))
     if bool(getattr(cfg, "use_hadasmooth", False)):
-        sd["_hadasmooth_folded"] = torch.tensor(bool(hadasmooth_folded), dtype=torch.bool)
+        sd["_hadasmooth_folded"] = torch.tensor(eff_hs_folded, dtype=torch.bool)
 
     if bool(getattr(cfg, "use_spelling_bee", False)):
         vocab_size = int(cfg.vocab_size)
-        if sb_byte_ids is not None and sb_byte_mask is not None:
-            ids_np = np.ascontiguousarray(np.asarray(sb_byte_ids, dtype=np.uint8)).copy()
-            mask_np = np.ascontiguousarray(np.asarray(sb_byte_mask, dtype=np.bool_)).copy()
+        ids_np, mask_np = _normalize_sb_buffers(sb_byte_ids, sb_byte_mask, vocab_size=vocab_size)
+        if ids_np is not None and mask_np is not None:
             sd["_sb_byte_ids"] = torch.from_numpy(ids_np)
             sd["_sb_byte_mask"] = torch.from_numpy(mask_np)
             sd["_sb_has_table"] = torch.tensor(True, dtype=torch.bool)
@@ -563,28 +597,49 @@ def _fuse_state_dict_torch(sd: dict[str, Any]) -> dict[str, Any]:
     return out
 
 
-def _split_pt_fused_v4_keys(sd: dict[str, Any], cfg: Any) -> dict[str, Any]:
-    """Split PyTorch fused v4 keys into the JAX unfused layout (PT -> JAX direction).
+def _split_pt_fused_v4_keys(sd: dict[str, Any], cfg: Any = None) -> dict[str, Any]:
+    """Split PyTorch fused v4/v5 keys into the JAX unfused layout (PT -> JAX direction).
 
-    PyTorch v4 fuses `qkv_proj` + `gate_proj` into `qkv_gate_proj.weight` (with the
-    gate bias as a separate `attn_gate_bias` parameter) and `emb_proj_out` +
-    `emb_proj_quad` into `emb_proj_out_quad.weight`. JAX keeps all of these unfused.
-    This is the reverse of `_fuse_jax_unfused_v4_keys` below.
+    PyTorch v4/v5 uses ``attn_gate_proj.weight`` + ``attn_gate_bias`` (or legacy
+    fused ``qkv_gate_proj.weight``) and fused ``emb_proj_out_quad.weight``. JAX
+    keeps ``gate_proj.{weight,bias}`` and ``emb_proj_out`` / ``emb_proj_quad``
+    unfused. Works cleanly even when ``cfg=None`` by inspecting tensor shapes.
     """
-    import torch
+    q_dim = int(cfg.n_heads) * int(cfg.head_dim) if cfg is not None else None
+    kv_dim = int(cfg.n_kv_heads) * int(cfg.head_dim) if cfg is not None else None
+    n_heads = int(cfg.n_heads) if cfg is not None else None
+    d_emb = int(cfg.d_emb) if cfg is not None else None
+    if d_emb is None and "tok_emb.weight" in sd:
+        tok_shape = getattr(sd["tok_emb.weight"], "shape", None)
+        if tok_shape is not None and len(tok_shape) == 2:
+            d_emb = int(tok_shape[1])
 
-    q_dim = int(cfg.n_heads) * int(cfg.head_dim)
-    kv_dim = int(cfg.n_kv_heads) * int(cfg.head_dim)
-    n_heads = int(cfg.n_heads)
-    d_emb = int(cfg.d_emb)
+    def _slice_contig(t: Any, start: int, end: Optional[int] = None) -> Any:
+        s = t[start:end] if end is not None else t[start:]
+        return s.contiguous() if hasattr(s, "contiguous") else np.ascontiguousarray(s)
+
     out = dict(sd)
     for k in list(out.keys()):
         if k.endswith(".attn.qkv_gate_proj.weight"):
             prefix = k[: -len("qkv_gate_proj.weight")]
-            w = out.pop(k)
-            qkv_rows = q_dim + 2 * kv_dim
-            out[prefix + "qkv_proj.weight"] = w[:qkv_rows].contiguous()
-            out[prefix + "gate_proj.weight"] = w[qkv_rows:qkv_rows + n_heads].contiguous()
+            w = out[k]
+            if q_dim is not None and kv_dim is not None and n_heads is not None:
+                qkv_rows = q_dim + 2 * kv_dim
+                g_rows = n_heads
+            else:
+                bias_k = prefix + "attn_gate_bias"
+                if bias_k not in out:
+                    bias_k = prefix + "gate_proj.bias"
+                if bias_k in out:
+                    g_rows = int(out[bias_k].shape[0])
+                    qkv_rows = int(w.shape[0]) - g_rows
+                else:
+                    raise ValueError(
+                        f"Cannot split legacy fused {k} without cfg or {prefix}attn_gate_bias"
+                    )
+            out.pop(k)
+            out[prefix + "qkv_proj.weight"] = _slice_contig(w, 0, qkv_rows)
+            out[prefix + "gate_proj.weight"] = _slice_contig(w, qkv_rows, qkv_rows + g_rows)
         elif k.endswith(".attn.attn_gate_bias"):
             prefix = k[: -len("attn_gate_bias")]
             out[prefix + "gate_proj.bias"] = out.pop(k)
@@ -595,8 +650,9 @@ def _split_pt_fused_v4_keys(sd: dict[str, Any], cfg: Any) -> dict[str, Any]:
             out[prefix + "gate_proj.weight"] = out.pop(k)
         elif k == "emb_proj_out_quad.weight":
             w = out.pop(k)
-            out["emb_proj_out.weight"] = w[:d_emb].contiguous()
-            out["emb_proj_quad.weight"] = w[d_emb:].contiguous()
+            split_d = d_emb if d_emb is not None else (int(w.shape[0]) // 2)
+            out["emb_proj_out.weight"] = _slice_contig(w, 0, split_d)
+            out["emb_proj_quad.weight"] = _slice_contig(w, split_d)
     return out
 
 
@@ -657,10 +713,10 @@ def torch_state_dict_to_jax_params(
         stripped[_strip_wrapper_prefixes(k)] = v
 
     fused = _fuse_state_dict_torch(stripped)
-    if cfg is not None:
-        # Split PyTorch fused v4 keys (qkv_gate_proj, attn_gate_bias,
-        # emb_proj_out_quad) into the JAX unfused layout.
-        fused = _split_pt_fused_v4_keys(fused, cfg)
+    # Always split PyTorch fused/canonical v4/v5 keys (attn_gate_proj,
+    # attn_gate_bias, emb_proj_out_quad, legacy qkv_gate_proj) into JAX layout
+    # even when cfg=None so PT->JAX conversion is symmetric.
+    fused = _split_pt_fused_v4_keys(fused, cfg)
 
     def _tensor_to_np(v: Any) -> np.ndarray:
         if hasattr(v, "detach"):
@@ -1080,6 +1136,9 @@ def _save_jax_checkpoint_dir(
 ) -> None:
     dir_path.mkdir(parents=True, exist_ok=True)
 
+    eff_hs_folded = bool(hadasmooth_folded) or bool(getattr(params, "_hadasmooth_folded", False))
+    sb_vocab = int(cfg.vocab_size) if (cfg is not None and hasattr(cfg, "vocab_size")) else None
+    sb_ids_norm, sb_mask_norm = _normalize_sb_buffers(sb_byte_ids, sb_byte_mask, vocab_size=sb_vocab)
     meta: dict[str, Any] = {
         "format": "jax_pretrain_checkpoint",
         "format_version": CHECKPOINT_FORMAT_VERSION,
@@ -1091,7 +1150,7 @@ def _save_jax_checkpoint_dir(
         "param_counts": param_counts or {},
         "rng_key": _serialize_rng_key(rng_key),
         "data_state": _to_jsonable(data_state) if data_state is not None else None,
-        "hadasmooth_folded": bool(hadasmooth_folded),
+        "hadasmooth_folded": eff_hs_folded,
         "files": {},
     }
 
@@ -1121,10 +1180,10 @@ def _save_jax_checkpoint_dir(
             raise
         meta["files"]["canon_table"] = "canon_table.npy"
 
-    if sb_byte_ids is not None and sb_byte_mask is not None:
+    if sb_ids_norm is not None and sb_mask_norm is not None:
         for _fname, _arr in (
-            ("sb_byte_ids.npy", np.asarray(sb_byte_ids, dtype=np.uint8)),
-            ("sb_byte_mask.npy", np.asarray(sb_byte_mask, dtype=np.bool_)),
+            ("sb_byte_ids.npy", sb_ids_norm),
+            ("sb_byte_mask.npy", sb_mask_norm),
         ):
             tmp = _unique_tmp_path(dir_path / _fname)
             try:
@@ -1156,9 +1215,9 @@ def _save_jax_checkpoint_dir(
                 best_val_ppl=best_val_ppl,
                 param_counts=param_counts,
                 canon_table=canon_table,
-                sb_byte_ids=sb_byte_ids,
-                sb_byte_mask=sb_byte_mask,
-                hadasmooth_folded=hadasmooth_folded,
+                sb_byte_ids=sb_ids_norm,
+                sb_byte_mask=sb_mask_norm,
+                hadasmooth_folded=eff_hs_folded,
                 unfused=pt_unfused,
                 dtype=pt_dtype,
                 optimizer_state_dict=optimizer_state_dict,
@@ -1371,6 +1430,9 @@ def _save_jax_checkpoint_tar_streaming(
     params and optimizer state serialized in memory simultaneously. ``.tar.zst`` /
     ``.tzst`` paths stream through a zstd compressor in the same single pass.
     """
+    eff_hs_folded = bool(hadasmooth_folded) or bool(getattr(params, "_hadasmooth_folded", False))
+    sb_vocab = int(cfg.vocab_size) if (cfg is not None and hasattr(cfg, "vocab_size")) else None
+    sb_ids_norm, sb_mask_norm = _normalize_sb_buffers(sb_byte_ids, sb_byte_mask, vocab_size=sb_vocab)
     meta: dict[str, Any] = {
         "format": "jax_pretrain_checkpoint",
         "format_version": CHECKPOINT_FORMAT_VERSION,
@@ -1382,7 +1444,7 @@ def _save_jax_checkpoint_tar_streaming(
         "param_counts": param_counts or {},
         "rng_key": _serialize_rng_key(rng_key),
         "data_state": _to_jsonable(data_state) if data_state is not None else None,
-        "hadasmooth_folded": bool(hadasmooth_folded),
+        "hadasmooth_folded": eff_hs_folded,
         "files": {},
         "opt_treedef_spec": None,
     }
@@ -1441,10 +1503,10 @@ def _save_jax_checkpoint_tar_streaming(
                 meta["files"]["canon_table"] = "canon_table.npy"
 
             # 3b. Optional Spelling Bee UTF-8 byte tables
-            if sb_byte_ids is not None and sb_byte_mask is not None:
+            if sb_ids_norm is not None and sb_mask_norm is not None:
                 for _logical, _fname, _arr in (
-                    ("sb_byte_ids", "sb_byte_ids.npy", np.asarray(sb_byte_ids, dtype=np.uint8)),
-                    ("sb_byte_mask", "sb_byte_mask.npy", np.asarray(sb_byte_mask, dtype=np.bool_)),
+                    ("sb_byte_ids", "sb_byte_ids.npy", sb_ids_norm),
+                    ("sb_byte_mask", "sb_byte_mask.npy", sb_mask_norm),
                 ):
                     buf = io.BytesIO()
                     np.save(buf, _arr)

@@ -270,20 +270,57 @@ def _hadasmooth_weight(
     return w_rot.astype(out_dtype)
 
 
+class _HadaSmoothFoldedParams(dict):
+    """Dict subclass carrying static ``_hadasmooth_folded`` pytree metadata.
+
+    Preserves exact ``dict[str, jax.Array]`` keys (no extra leaves that would
+    break parameter-shape checks or ``jax.grad``) while making
+    :func:`fold_hadasmooth_offline` idempotent and propagating the folded state
+    safely through ``jax.jit``.
+    """
+
+    def __init__(self, *args: Any, hadasmooth_folded: bool = True, **kwargs: Any) -> None:
+        super().__init__(*args, **kwargs)
+        self._hadasmooth_folded = bool(hadasmooth_folded)
+
+
+def _flatten_folded_params(d: _HadaSmoothFoldedParams) -> tuple[list[Any], tuple[list[str], bool]]:
+    keys = sorted(d.keys())
+    return [d[k] for k in keys], (keys, d._hadasmooth_folded)
+
+
+def _unflatten_folded_params(
+    aux: tuple[list[str], bool], children: list[Any]
+) -> _HadaSmoothFoldedParams:
+    keys, folded = aux
+    return _HadaSmoothFoldedParams(zip(keys, children), hadasmooth_folded=folded)
+
+
+jax.tree_util.register_pytree_node(
+    _HadaSmoothFoldedParams, _flatten_folded_params, _unflatten_folded_params
+)
+
+
 def fold_hadasmooth_offline(
     params: dict[str, jax.Array], cfg: ModelConfig
 ) -> dict[str, jax.Array]:
-    """Fold fixed block-Hadamard rotation into output projection weights (0 inference FLOPs)."""
+    """Fold fixed block-Hadamard rotation into output projection weights (0 inference FLOPs).
+
+    Idempotent: tracks ``_hadasmooth_folded`` metadata on the returned dict so
+    calling ``fold_hadasmooth_offline`` twice never un-rotates via ``H^2 = I``.
+    """
     if not bool(getattr(cfg, "use_hadasmooth", False)):
+        return params
+    if bool(getattr(params, "_hadasmooth_folded", False)):
         return params
     h_blk = build_block_hadamard_matrix(cfg.dim)
     if int(h_blk.shape[0]) <= 1:
-        return params
+        return _HadaSmoothFoldedParams(params, hadasmooth_folded=True)
     out = dict(params)
     for k in ("emb_proj_out.weight", "emb_proj_quad.weight", "head_shortlist.weight"):
         if k in out:
             out[k] = _hadasmooth_weight(out[k], h_blk, out[k].dtype)
-    return out
+    return _HadaSmoothFoldedParams(out, hadasmooth_folded=True)
 
 
 def center_output_embeddings(params: dict[str, jax.Array]) -> dict[str, jax.Array]:
@@ -1877,7 +1914,8 @@ def _project_normed_and_emb(
     """
     unit_rms = bool(getattr(cfg, "use_unit_rms_norm", False))
     normed = _rms_norm(h, params["final_norm.weight"], cfg.norm_eps, unit_rms=unit_rms)
-    use_hs = bool(getattr(cfg, "use_hadasmooth", False)) and (not hadasmooth_folded)
+    eff_folded = bool(hadasmooth_folded) or bool(getattr(params, "_hadasmooth_folded", False))
+    use_hs = bool(getattr(cfg, "use_hadasmooth", False)) and (not eff_folded)
     if use_hs:
         h_blk = build_block_hadamard_matrix(cfg.dim)
         w_out = _hadasmooth_weight(params["emb_proj_out.weight"], h_blk, compute_dtype)
@@ -2509,7 +2547,13 @@ def forward_exits(
       - optional ``"ema_updates"`` dict of updated FP32 EMA buffers when training with
         ``engram_ema_zero_mean=True``
     """
+    if bool(getattr(cfg, "use_eot_doc_mask", False)):
+        raise NotImplementedError(
+            "use_eot_doc_mask=True (FlexAttention/SDPA EOT block-diagonal document mask) "
+            "is not yet implemented in jax_pretrain/model.py."
+        )
     eff_remat_policy = resolve_remat_policy(remat_core=remat_core, remat_policy=remat_policy)
+    eff_hs_folded = bool(hadasmooth_folded) or bool(getattr(params, "_hadasmooth_folded", False))
     B, T = input_ids.shape
     engram_version = int(getattr(cfg, "engram_version", 2))
     use_conformal_g2 = cfg.is_looped and cfg.step_cond_type == "conformal_g2"
@@ -2522,7 +2566,7 @@ def forward_exits(
     need_normed = bool(
         return_normed
         or use_tiered
-        or float(getattr(cfg, "dispersion_loss_weight", 0.0)) > 0.0
+        or (cfg.is_looped and float(getattr(cfg, "dispersion_loss_weight", 0.0)) > 0.0)
     )
     ple_decay = float(getattr(cfg, "engram_loop_depth_decay", 0.35))
     pre_coda_decay_opt = getattr(cfg, "engram_pre_coda_loop_decay", None)
@@ -2561,7 +2605,7 @@ def forward_exits(
 
         h_final = h + residual
         normed_f, h_emb, q_emb = _project_normed_and_emb(
-            params, cfg, h_final, compute_dtype, hadasmooth_folded=hadasmooth_folded
+            params, cfg, h_final, compute_dtype, hadasmooth_folded=eff_hs_folded
         )
         plain_out: dict[str, Any] = {
             "exit_h_embs": [h_emb],
@@ -2582,12 +2626,18 @@ def forward_exits(
 
     skip_gate_r0 = cfg.skip_prelude_gate_r0
     nope_set = set(cfg.nope_layer_indices)
-    eot_id = cfg.eot_token_id
-    # Optional multi-EOT set (e.g. {248044, 248046}); single-id fast path preserved
-    # so v4 checkpoints keep bit-exact behavior.
-    _eot_ids = tuple(int(t) for t in (getattr(cfg, "eot_token_ids", None) or ()))
-    if not _eot_ids and eot_id is not None:
-        _eot_ids = (int(eot_id),)
+    # Match config.ModelConfig.resolved_eot_token_ids(): explicit eot_token_ids=()
+    # disables EOT masking and must NOT fall back to eot_token_id.
+    if hasattr(cfg, "resolved_eot_token_ids"):
+        _eot_ids = tuple(int(t) for t in cfg.resolved_eot_token_ids())
+    else:
+        _eot_ids_attr = getattr(cfg, "eot_token_ids", None)
+        if _eot_ids_attr is not None:
+            _eot_ids = tuple(int(t) for t in _eot_ids_attr)
+        elif cfg.eot_token_id is not None:
+            _eot_ids = (int(cfg.eot_token_id),)
+        else:
+            _eot_ids = ()
     if len(_eot_ids) == 1:
         eot_mask = input_ids == _eot_ids[0]
     elif _eot_ids:
@@ -2906,7 +2956,7 @@ def forward_exits(
                 cfg,
                 h_exit + res_exit,
                 compute_dtype,
-                hadasmooth_folded=hadasmooth_folded,
+                hadasmooth_folded=eff_hs_folded,
             )
             if need_normed:
                 return h_emb_r, q_emb_r, normed_r
@@ -3335,12 +3385,13 @@ def project_logits(
         and normed_h is not None
     ):
         w_short = params["head_shortlist.weight"]
-        if bool(getattr(cfg, "use_hadasmooth", False)) and (not hadasmooth_folded):
+        eff_folded = bool(hadasmooth_folded) or bool(getattr(params, "_hadasmooth_folded", False))
+        if bool(getattr(cfg, "use_hadasmooth", False)) and (not eff_folded):
             h_blk = build_block_hadamard_matrix(cfg.dim)
             w_short = _hadasmooth_weight(w_short, h_blk, compute_dtype)
         short_logits = _linear(normed_h, w_short, None, compute_dtype).astype(logits.dtype)
         k_s = int(short_logits.shape[-1])
-        logits = jnp.concatenate([logits[..., :k_s] + short_logits, logits[..., k_s:]], axis=-1)
+        logits = logits.at[..., :k_s].add(short_logits)
     return logits
 
 

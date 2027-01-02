@@ -29,6 +29,7 @@ from typing import Any, Optional, Sequence
 
 import jax
 import jax.numpy as jnp
+import numpy as np
 
 from config import ModelConfig
 from jax_pretrain.model import (
@@ -2120,6 +2121,23 @@ def chunked_quad_rbf_topk_kd_jax(
 # ---------------------------------------------------------------------------
 
 
+def _safe_l2_normalize(x: jax.Array, eps: float = 1e-12) -> jax.Array:
+    """L2-normalize along the last axis with double-where safe norm.
+
+    Avoids ``d/dx sqrt(0) == NaN`` poisoning masked or zero-norm rows:
+    when ``||x||^2 <= eps^2``, both the numerator and the sqrt input are gated
+    so the output is ``0.0`` and the gradient w.r.t. ``x`` is exact ``0.0``
+    (matching PyTorch ``F.normalize`` without NaN leakage).
+    """
+    xf = x.astype(jnp.float32)
+    sq = jnp.sum(xf * xf, axis=-1, keepdims=True)
+    eps_sq = jnp.float32(eps * eps)
+    valid = sq > eps_sq
+    safe_sq = jnp.where(valid, sq, eps_sq)
+    safe_x = jnp.where(valid, xf, jnp.zeros_like(xf))
+    return safe_x / jnp.sqrt(safe_sq)
+
+
 def compute_dispersion_loss_jax(
     final_normed: jax.Array,
     targets: jax.Array,
@@ -2141,17 +2159,15 @@ def compute_dispersion_loss_jax(
         return jnp.zeros((), dtype=jnp.float32)
     k_sub = min(n_tot, int(max_samples))
     if n_tot > k_sub:
-        idx_sub = (jnp.arange(k_sub, dtype=jnp.int64) * n_tot) // k_sub
+        idx_sub = jnp.asarray(
+            (np.arange(k_sub, dtype=np.int64) * n_tot) // k_sub, dtype=jnp.int32
+        )
         sel = flat_h[idx_sub]
         sel_v = flat_valid[idx_sub]
     else:
         sel = flat_h
         sel_v = flat_valid
-    sel_f = sel.astype(jnp.float32)
-    norm = jnp.maximum(
-        jnp.linalg.norm(sel_f, axis=-1, keepdims=True), jnp.float32(1e-12)
-    )
-    u = sel_f / norm
+    u = _safe_l2_normalize(sel, eps=1e-12)
     d2 = jnp.maximum(jnp.float32(2.0) - jnp.float32(2.0) * (u @ u.T), jnp.float32(0.0))
     v_f = sel_v.astype(jnp.float32)
     eye = jnp.eye(k_sub, dtype=jnp.bool_)
@@ -2197,12 +2213,8 @@ def compute_loop_mtp_loss_jax(
             valid_mtp = valid_mtp & same_doc
         safe_t = jnp.clip(t_future, 0, V - 1)
         tgt_emb = jax.lax.stop_gradient(tok_emb_weight[safe_t]).astype(jnp.float32)
-        pred_n = pred_emb / jnp.maximum(
-            jnp.linalg.norm(pred_emb, axis=-1, keepdims=True), jnp.float32(1e-12)
-        )
-        tgt_n = tgt_emb / jnp.maximum(
-            jnp.linalg.norm(tgt_emb, axis=-1, keepdims=True), jnp.float32(1e-12)
-        )
+        pred_n = _safe_l2_normalize(pred_emb, eps=1e-12)
+        tgt_n = _safe_l2_normalize(tgt_emb, eps=1e-12)
         cos_sim = jnp.sum(pred_n * tgt_n, axis=-1)
         valid_f = valid_mtp.astype(jnp.float32)
         m_loss = jnp.sum((jnp.float32(1.0) - cos_sim) * valid_f) / jnp.maximum(
@@ -2320,9 +2332,7 @@ def chunked_tiered_quad_cross_entropy_jax(
         short_c = jnp.einsum(
             "btd,kd->btk", n_c, w_short_mm, preferred_element_type=jnp.float32
         )
-        logits = jnp.concatenate(
-            [logits[..., :k_short] + short_c, logits[..., k_short:]], axis=-1
-        )
+        logits = logits.at[..., :k_short].add(short_c)
         lse = jax.scipy.special.logsumexp(logits, axis=-1)
         valid = (t_c != ignore_index) & (t_c >= 0) & (t_c < vocab_size)
         safe_t = jnp.where(valid, t_c, 0)
@@ -2338,7 +2348,7 @@ def chunked_tiered_quad_cross_entropy_jax(
 
     total_per_b, _ = jax.lax.scan(
         _body,
-        jnp.zeros((B,), dtype=jnp.float32),
+        jnp.zeros_like(t[:, 0], dtype=jnp.float32),
         (x_chunks, n_chunks_arr, t_chunks),
     )
     valid_count = jnp.sum(
@@ -2431,7 +2441,15 @@ def compute_multi_exit_loss(
         bool(getattr(cfg, "use_tiered_quad_head", False))
         and ("head_shortlist.weight" in params)
     )
+    if use_kd and use_tiered:
+        raise NotImplementedError(
+            "TieredQuadHead (head_shortlist) is not yet supported by chunked_quad_rbf_topk_kd_jax; "
+            "refusing to silently drop the head_shortlist residual."
+        )
     use_hadasmooth = bool(getattr(cfg, "use_hadasmooth", False))
+    eff_hadasmooth_folded = bool(hadasmooth_folded) or bool(
+        getattr(params, "_hadasmooth_folded", False)
+    )
 
     # Hoist _quad_rbf_w_h2 ONCE across all exits (and across lax.cond branches).
     use_quad_cfg = bool(getattr(cfg, "use_quad_rbf_head", False)) and "emb_proj_quad.weight" in params
@@ -2440,7 +2458,7 @@ def compute_multi_exit_loss(
     def _add_v5_aux_losses(
         total_loss: jax.Array, aux: dict[str, Any], exits: dict[str, Any]
     ) -> tuple[jax.Array, dict[str, Any]]:
-        if disp_w > 0.0 and exits.get("final_normed_hidden") is not None:
+        if cfg.is_looped and disp_w > 0.0 and exits.get("final_normed_hidden") is not None:
             d_loss = compute_dispersion_loss_jax(exits["final_normed_hidden"], targets)
             total_loss = total_loss + jnp.float32(disp_w) * d_loss
             aux["dispersion_loss"] = d_loss
@@ -2556,7 +2574,7 @@ def compute_multi_exit_loss(
                     w_h2=w_h2_use,
                     t_chunk=t_chunk,
                     use_hadasmooth=use_hadasmooth,
-                    hadasmooth_folded=hadasmooth_folded,
+                    hadasmooth_folded=eff_hadasmooth_folded,
                     batch_local=batch_local,
                 )
                 for i in range(len(kept_h))
@@ -2675,9 +2693,9 @@ def compute_multi_exit_loss(
         attn_block_kv=attn_block_kv,
         sb_byte_ids=sb_byte_ids,
         sb_byte_mask=sb_byte_mask,
-        hadasmooth_folded=hadasmooth_folded,
-        return_normed=(use_tiered or disp_w > 0.0),
-        return_loop_mtp=(mtp_w > 0.0),
+        hadasmooth_folded=eff_hadasmooth_folded,
+        return_normed=(use_tiered or (cfg.is_looped and disp_w > 0.0)),
+        return_loop_mtp=(cfg.is_looped and mtp_w > 0.0),
     )
 
     # Dynamic traced aux_exit under deep_supervision="stochastic":
@@ -2750,7 +2768,7 @@ def compute_multi_exit_loss(
                     w_h2=w_h2_use,
                     t_chunk=t_chunk,
                     use_hadasmooth=use_hadasmooth,
-                    hadasmooth_folded=hadasmooth_folded,
+                    hadasmooth_folded=eff_hadasmooth_folded,
                     batch_local=batch_local,
                 )
             if use_quad:

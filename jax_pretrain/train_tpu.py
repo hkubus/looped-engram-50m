@@ -66,7 +66,11 @@ from jax_pretrain.data import (
     StreamingShardStream,
     SyntheticTokenStream,
 )
-from jax_pretrain.engram_cpu import EngramCPUHasher, load_or_build_canon_table
+from jax_pretrain.engram_cpu import (
+    EngramCPUHasher,
+    load_or_build_canon_table,
+    load_or_build_spelling_bee_table,
+)
 from jax_pretrain.losses import (
     _cap_t_chunk_for_logit_budget,
     compute_multi_exit_loss,
@@ -562,11 +566,27 @@ def _make_train_step(
                 next_ema = aux.get("ema_updates") if track_ema else None
                 return (grad_acc, key, next_ema), (aux["total_loss"], aux["final_loss"])
 
-            init_ema = {k: params[k] for k in _ema_keys} if track_ema else None
-            init_carry = (jax.tree_util.tree_map(jnp.zeros_like, params), rng_key, init_ema)
+            init_ema = (
+                {k: params[k].astype(jnp.float32) for k in _ema_keys}
+                if track_ema
+                else None
+            )
+            init_grad_acc = {
+                k: jnp.zeros(
+                    v.shape,
+                    dtype=jnp.float32 if (track_ema and k in _ema_keys) else v.dtype,
+                )
+                for k, v in params.items()
+            }
+            init_carry = (init_grad_acc, rng_key, init_ema)
             (grads, next_key, final_ema), (losses, final_losses) = jax.lax.scan(
                 body, init_carry, mbs
             )
+            if track_ema:
+                grads = {
+                    k: (grads[k].astype(params[k].dtype) if k in _ema_keys else grads[k])
+                    for k in grads
+                }
             new_params, new_opt_state, metrics = _apply(
                 grads,
                 params,
@@ -1634,6 +1654,11 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p.add_argument("--export-unfused", action=argparse.BooleanOptionalAction, default=False)
     p.add_argument("--canon-table-path", default="")
+    p.add_argument(
+        "--spelling-bee-table-path",
+        default="",
+        help="Optional prebuilt Spelling Bee UTF-8 byte table (.npz or .npy) for use_spelling_bee=True.",
+    )
     p.add_argument("--allow-tokenizer-build", action=argparse.BooleanOptionalAction, default=False)
     p.add_argument(
         "--require-real-canon-table",
@@ -2121,6 +2146,21 @@ def main(argv: Optional[list[str]] = None) -> int:
             flush=True,
         )
 
+    if bool(getattr(cfg, "use_spelling_bee", False)):
+        if sb_byte_ids_np is None or sb_byte_mask_np is None:
+            _t_phase = time.monotonic()
+            sb_byte_ids_np, sb_byte_mask_np = load_or_build_spelling_bee_table(
+                cfg,
+                getattr(args, "spelling_bee_table_path", "") or None,
+                allow_tokenizer_build=bool(getattr(args, "allow_tokenizer_build", False)),
+            )
+            _log_phase("spelling bee table", _t_phase, t_wall0)
+        print(
+            f"[train_tpu] spelling_bee byte table ready "
+            f"(shape={sb_byte_ids_np.shape}, active_tokens={int(np.any(sb_byte_mask_np, axis=1).sum()):,})",
+            flush=True,
+        )
+
     want_eval = args.eval_every > 0 and args.eval_batches > 0
     kd_shards_spec = str(getattr(args, "kd_shards", "") or "").strip()
     if kd_shards_spec:
@@ -2152,8 +2192,11 @@ def main(argv: Optional[list[str]] = None) -> int:
     )
     batch_local = max(1, int(args.batch_size) // max(1, int(n_dev)))
     r_min_sup = max(0, int(getattr(cfg, "r_min_sup", 0)))
-    R = int(num_loops if num_loops is not None else cfg.default_num_loops)
-    ce_n_exits = _resolve_ce_n_exits(args.deep_supervision, R, r_min_sup)
+    if lc_spec is not None:
+        r_max_ce = max(int(lc_spec["start_loops"]), int(lc_spec["end_loops"]))
+    else:
+        r_max_ce = int(num_loops if num_loops is not None else cfg.default_num_loops)
+    ce_n_exits = _resolve_ce_n_exits(args.deep_supervision, r_max_ce, r_min_sup)
     raw_t_chunk = (
         int(args.ce_t_chunk)
         if int(getattr(args, "ce_t_chunk", 0) or 0) > 0

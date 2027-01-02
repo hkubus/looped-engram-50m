@@ -326,6 +326,192 @@ def load_or_build_canon_table(
     return make_identity_canon_table(vocab_size)
 
 
+def _validate_and_normalize_sb_arrays(
+    byte_ids: np.ndarray,
+    byte_mask: Optional[np.ndarray],
+    vocab_size: int,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Validate/normalize Spelling Bee ``(byte_ids, byte_mask)`` matching ``model.py:4153-4173``."""
+    raw = np.asarray(byte_ids)
+    if raw.ndim != 2 or int(raw.shape[0]) != int(vocab_size) or int(raw.shape[1]) < 1:
+        raise ValueError(
+            f"Spelling Bee byte_ids shape {raw.shape} must be ({vocab_size}, n_bytes) with n_bytes >= 1"
+        )
+    if byte_mask is not None:
+        m = np.asarray(byte_mask)
+        if m.shape != raw.shape:
+            raise ValueError(
+                f"Spelling Bee byte_mask shape {m.shape} != byte_ids shape {raw.shape}"
+            )
+        mask_out = np.ascontiguousarray(m, dtype=np.bool_).copy()
+    elif np.any(raw < 0):
+        mask_out = np.ascontiguousarray((raw >= 0) & (raw < 256), dtype=np.bool_).copy()
+    else:
+        mask_out = np.ascontiguousarray(raw != 0, dtype=np.bool_).copy()
+    ids_out = np.ascontiguousarray(np.clip(raw, 0, 255), dtype=np.uint8).copy()
+    return ids_out, mask_out
+
+
+def build_spelling_bee_utf8_table_from_tokenizer(
+    tokenizer: Any,
+    vocab_size: int,
+    max_bytes: int = 16,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Pure-NumPy UTF-8 byte table builder matching ``model.py:_build_spelling_bee_utf8_table_from_tokenizer``."""
+    n_tok = min(int(vocab_size), len(tokenizer))
+    byte_ids = np.zeros((int(vocab_size), int(max_bytes)), dtype=np.uint8)
+    byte_mask = np.zeros((int(vocab_size), int(max_bytes)), dtype=np.bool_)
+    for tid in range(n_tok):
+        try:
+            piece = tokenizer.decode([tid], skip_special_tokens=False)
+            raw = piece.encode("utf-8", errors="ignore")[:max_bytes]
+        except Exception:
+            raw = b""
+        if raw:
+            n_b = len(raw)
+            byte_ids[tid, :n_b] = np.frombuffer(raw, dtype=np.uint8)
+            byte_mask[tid, :n_b] = True
+    return byte_ids, byte_mask
+
+
+def load_or_build_spelling_bee_table(
+    cfg: "ModelConfig",
+    table_path: Optional[str] = None,
+    allow_tokenizer_build: bool = False,
+    *,
+    max_bytes: int = 16,
+    tokenizer: Optional[Any] = None,
+    cache_dir: Optional[Path] = None,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Load or build the Spelling Bee UTF-8 ``(byte_ids [V, L] uint8, byte_mask [V, L] bool)`` table.
+
+    Priority (mirrors ``load_or_build_canon_table`` and fails closed so ``use_spelling_bee=True``
+    never runs silently dead on fresh TPU runs):
+      1. Explicit ``table_path`` (``.npz`` with ``sb_byte_ids``/``byte_ids`` + optional mask,
+         or ``.npy`` byte_ids). Missing file -> ``FileNotFoundError``; bad shape -> ``ValueError``.
+      2. Explicit ``tokenizer`` object (pure-Python, zero torch import).
+      3. Default cache dir (``.cache/sb_table_*.npz`` + companion ``.json`` matching
+         ``vocab_size`` and ``tokenizer_name``).
+      4. Build via ``tokenizer_utils.load_qwen_tokenizer(cfg.tokenizer_name)`` when
+         ``allow_tokenizer_build=True`` (persisted to ``.cache/`` for future torch-free loads).
+      5. Fail closed with ``ValueError`` if none of the above can populate a real table.
+    """
+    vocab_size = int(cfg.vocab_size)
+    expected_tok = getattr(cfg, "tokenizer_name", None)
+
+    # 1. Explicit path
+    if table_path:
+        p = Path(table_path)
+        if not p.exists():
+            raise FileNotFoundError(f"Explicit spelling_bee_table_path does not exist: {p}")
+        if p.suffix == ".npz":
+            with np.load(p, allow_pickle=False) as data:
+                ids = data["sb_byte_ids"] if "sb_byte_ids" in data.files else data.get("byte_ids")
+                if ids is None:
+                    raise ValueError(
+                        f"Spelling Bee .npz {p} missing 'sb_byte_ids'/'byte_ids' (keys={data.files})"
+                    )
+                mask = (
+                    data["sb_byte_mask"]
+                    if "sb_byte_mask" in data.files
+                    else (data["byte_mask"] if "byte_mask" in data.files else None)
+                )
+                return _validate_and_normalize_sb_arrays(ids, mask, vocab_size)
+        if p.suffix == ".npy":
+            ids = np.load(p, allow_pickle=False)
+            return _validate_and_normalize_sb_arrays(ids, None, vocab_size)
+        raise ValueError(
+            f"Unsupported Spelling Bee table format {p.suffix!r} for {p} (expected .npz or .npy)"
+        )
+
+    # 2. Caller-provided tokenizer object
+    if tokenizer is not None:
+        return build_spelling_bee_utf8_table_from_tokenizer(
+            tokenizer, vocab_size, max_bytes=max_bytes
+        )
+
+    # 3. Default cache directory (torch-free .npz + .json)
+    eff_cache_dir = (
+        Path(cache_dir)
+        if cache_dir is not None
+        else (Path(__file__).resolve().parent.parent / ".cache")
+    )
+    if eff_cache_dir.is_dir():
+        for cand in sorted(eff_cache_dir.glob("sb_table_*.npz")):
+            meta_p = cand.with_suffix(".json")
+            if not meta_p.is_file():
+                continue
+            try:
+                meta = json.loads(meta_p.read_text(encoding="utf-8"))
+                if int(meta.get("vocab_size", -1)) != vocab_size:
+                    continue
+                if expected_tok and meta.get("tokenizer_name") != expected_tok:
+                    continue
+                with np.load(cand, allow_pickle=False) as data:
+                    ids = data["sb_byte_ids"] if "sb_byte_ids" in data.files else data["byte_ids"]
+                    mask = (
+                        data["sb_byte_mask"]
+                        if "sb_byte_mask" in data.files
+                        else data["byte_mask"]
+                    )
+                    return _validate_and_normalize_sb_arrays(ids, mask, vocab_size)
+            except Exception:
+                continue
+
+    # 4. Build via tokenizer if permitted
+    if allow_tokenizer_build:
+        try:
+            import hashlib
+            import sys
+
+            repo_root = str(Path(__file__).resolve().parent.parent)
+            if repo_root not in sys.path:
+                sys.path.insert(0, repo_root)
+            from tokenizer_utils import load_qwen_tokenizer
+
+            tok = load_qwen_tokenizer(cfg.tokenizer_name)
+            ids, mask = build_spelling_bee_utf8_table_from_tokenizer(
+                tok, vocab_size, max_bytes=max_bytes
+            )
+            try:
+                eff_cache_dir.mkdir(parents=True, exist_ok=True)
+                key = hashlib.sha256(
+                    f"sb_v1:{expected_tok}:{vocab_size}:{max_bytes}".encode("utf-8")
+                ).hexdigest()[:12]
+                npz_p = eff_cache_dir / f"sb_table_{key}.npz"
+                meta_p = eff_cache_dir / f"sb_table_{key}.json"
+                np.savez(npz_p, sb_byte_ids=ids, sb_byte_mask=mask)
+                meta_p.write_text(
+                    json.dumps(
+                        {
+                            "version": "sb_v1",
+                            "tokenizer_name": expected_tok,
+                            "vocab_size": vocab_size,
+                            "max_bytes": int(max_bytes),
+                        },
+                        indent=2,
+                    ),
+                    encoding="utf-8",
+                )
+            except Exception:
+                pass
+            return ids, mask
+        except Exception as exc:
+            raise ValueError(
+                f"use_spelling_bee=True failed to build UTF-8 byte table from tokenizer "
+                f"{expected_tok!r}: {type(exc).__name__}: {exc}. Pass "
+                "--spelling-bee-table-path <table.npz> to supply a prebuilt table."
+            ) from exc
+
+    # 5. Fail closed (never silently emit a dead zero residual)
+    raise ValueError(
+        f"use_spelling_bee=True requires a populated UTF-8 byte table for "
+        f"vocab_size={vocab_size} (tokenizer={expected_tok!r}), but no table was "
+        "restored from checkpoint or found in .cache/sb_table_*.npz. Pass "
+        "--spelling-bee-table-path <table.npz> or --allow-tokenizer-build."
+    )
+
+
 class EngramCPUHasher:
     """Precomputes Engram hash indices, Count-Sketch signs, and 1-gram canonical IDs.
 
@@ -344,11 +530,18 @@ class EngramCPUHasher:
         self.cfg = cfg
         self.vocab_size = cfg.vocab_size
         self.eot_token_id = cfg.eot_token_id
-        # Optional multi-EOT set (e.g. {248044, 248046} for real cp.hkub.us shards);
-        # falls back to the single cfg.eot_token_id so v4 checkpoints stay bit-exact.
-        _eot_ids = tuple(int(t) for t in (getattr(cfg, "eot_token_ids", None) or ()))
-        if not _eot_ids and self.eot_token_id is not None:
-            _eot_ids = (int(self.eot_token_id),)
+        # Match config.ModelConfig.resolved_eot_token_ids(): explicit eot_token_ids=()
+        # disables EOT masking and must NOT fall back to eot_token_id.
+        if hasattr(cfg, "resolved_eot_token_ids"):
+            _eot_ids = tuple(int(t) for t in cfg.resolved_eot_token_ids())
+        else:
+            _eot_ids_attr = getattr(cfg, "eot_token_ids", None)
+            if _eot_ids_attr is not None:
+                _eot_ids = tuple(int(t) for t in _eot_ids_attr)
+            elif self.eot_token_id is not None:
+                _eot_ids = (int(self.eot_token_id),)
+            else:
+                _eot_ids = ()
         self.eot_token_ids: tuple[int, ...] = _eot_ids
         self.engram_version = int(getattr(cfg, "engram_version", 2))
         self.use_splitmix64 = bool(cfg.engram_splitmix64)
