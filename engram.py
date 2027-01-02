@@ -450,6 +450,7 @@ class EngramTableV4(nn.Module):
         use_count_sketch: bool = True,
         freq_mask_tau: int = 8,
         use_fused_ops: bool = True,
+        ema_zero_mean: bool = False,
     ) -> None:
         super().__init__()
         self.vocab_size = int(vocab_size)
@@ -459,6 +460,7 @@ class EngramTableV4(nn.Module):
         self.eot_token_id = self.eot_token_ids[0] if self.eot_token_ids else None
         self.use_count_sketch = bool(use_count_sketch)
         self.use_fused_ops = bool(use_fused_ops)
+        self.ema_zero_mean = bool(ema_zero_mean)
         self.primes_2gram = tuple(int(p) for p in primes_2gram)
         self.primes_3gram = tuple(int(p) for p in primes_3gram)
         self.all_primes = self.primes_2gram + self.primes_3gram
@@ -518,11 +520,34 @@ class EngramTableV4(nn.Module):
         # Explicit Forking (arXiv:2610.00394) replay mask decoupled from `self.training`.
         self._freq_mask_active: bool = False
         self._freq_mask_tau: int = max(1, int(freq_mask_tau))
+        self._corpus_bucket_freq: Optional[torch.Tensor] = None
+
+        # Optional detached running-EMA zero-mean normalization (arXiv:2612.42002).
+        # Registered ONLY when ema_zero_mean=True to preserve exact v4 state_dict keys.
+        if self.ema_zero_mean:
+            self.register_buffer("ema_mean_uni", torch.zeros(self.d_uni, dtype=torch.float32))
+            self.register_buffer("ema_mean_hash", torch.zeros(self.hash_dim, dtype=torch.float32))
+            self.register_buffer("ema_steps", torch.zeros((), dtype=torch.float32))
 
     def set_freq_mask_active(self, active: bool, tau: Optional[int] = None) -> None:
         self._freq_mask_active = bool(active)
         if tau is not None:
             self._freq_mask_tau = max(1, int(tau))
+
+    def set_corpus_freq_table(self, bucket_freq: Optional[torch.Tensor]) -> None:
+        """Register corpus-frequency count table (`shape=(total_hash_rows,)`) for exact Forking polarity.
+
+        When loaded, `set_freq_mask_active(True, tau)` masks rare/singleton corpus buckets
+        (`F_corpus <= tau`) per arXiv:2610.00394 §3.2 instead of within-sequence repeats.
+        """
+        if bucket_freq is None:
+            self._corpus_bucket_freq = None
+            return
+        if bucket_freq.ndim != 1 or bucket_freq.shape[0] != self.total_hash_rows:
+            raise ValueError(
+                f"bucket_freq shape {tuple(bucket_freq.shape)} != ({self.total_hash_rows},)"
+            )
+        self._corpus_bucket_freq = bucket_freq.detach()
 
     def forward(
         self,
@@ -542,7 +567,9 @@ class EngramTableV4(nn.Module):
         # Fast path: fuse canon gather + causal shifts + valid_mask + EOT reset +
         # SplitMix64 hash + Count-Sketch sign into ONE Triton custom_op, keeping
         # F.embedding separate so gradients and sparse AdamW remain exact.
-        freq_mask_run = self._freq_mask_active and (T > 1 or self._freq_mask_tau <= 1)
+        freq_mask_run = self._freq_mask_active and (
+            self._corpus_bucket_freq is not None or T > 1 or self._freq_mask_tau <= 1
+        )
         if (not freq_mask_run) and self.use_fused_ops:
             hash_vec = fused_engram_v4_canon_hash_gather(
                 input_ids,
@@ -560,8 +587,20 @@ class EngramTableV4(nn.Module):
                 valid_mask=valid_mask,
                 eot_token_ids=eot_ids if eot_ids else None,
             )
-            out = torch.cat([raw_uni, hash_vec], dim=-1)
-            return self.dropout(out)
+            if self.ema_zero_mean:
+                mu_u = self.ema_mean_uni.detach().to(dtype=raw_uni.dtype)
+                mu_h = self.ema_mean_hash.detach().to(dtype=hash_vec.dtype)
+                raw_uni_in = raw_uni
+                hash_vec_in = hash_vec
+                raw_uni = raw_uni - mu_u
+                hash_vec = hash_vec - mu_h
+                if self.training:
+                    with torch.no_grad():
+                        self.ema_steps.add_(1.0)
+                        rho = torch.clamp(1.0 / self.ema_steps, min=0.01)
+                        self.ema_mean_uni.lerp_(raw_uni_in.detach().float().mean(dim=(0, 1)), rho)
+                        self.ema_mean_hash.lerp_(hash_vec_in.detach().float().mean(dim=(0, 1)), rho)
+            return torch.cat([raw_uni, self.dropout(hash_vec)], dim=-1)
 
         c0 = self.canon_table[input_ids]
         vm: Optional[torch.Tensor] = None
@@ -588,7 +627,7 @@ class EngramTableV4(nn.Module):
             eot_m1 = F.pad(is_eot[:, :-1], (1, 0), value=False)[:, :T]
             eot_m2 = F.pad(is_eot[:, :-2], (2, 0), value=False)[:, :T]
             c1 = c1.masked_fill(eot_m1, 0)
-            c2 = c2.masked_fill(eot_m1 | eot_m2, 0)
+            c2 = c2.masked_fill(eot_m1 | eot_m2 | c1.eq(0), 0)
 
         if freq_mask_run:
             h_raw = (
@@ -611,10 +650,15 @@ class EngramTableV4(nn.Module):
                 signs = (1 - 2 * ((h_sign >> 62) & 1)).to(dtype=gathered.dtype).unsqueeze(-1)
                 gathered = gathered * signs
 
-            # Strictly causal within-sequence prefix-count Forking mask on `engram_hash` ONLY
+            # Strictly causal, compile-safe Forking mask on `engram_hash` ONLY
             # (keeps raw unigrams intact, zero future leakage, deterministic without RNG noise).
             tau = self._freq_mask_tau
-            if tau <= 1:
+            if self._corpus_bucket_freq is not None:
+                # Exact arXiv:2610.00394 §3.2 polarity: mask rare/singleton corpus buckets (F_corpus <= tau).
+                freq_tbl = self._corpus_bucket_freq.to(device=indices_i32.device)
+                keep = (freq_tbl[indices_i32.to(dtype=torch.long)] > tau).to(dtype=gathered.dtype)
+                gathered = gathered * keep.unsqueeze(-1)
+            elif tau <= 1:
                 gathered = torch.zeros_like(gathered)
             else:
                 idx_for_count = indices.to(dtype=torch.int64)
@@ -675,18 +719,37 @@ class EngramTableV4(nn.Module):
                 gathered = gathered * signs.reshape(-1, 1).to(dtype=gathered.dtype)
             hash_vec = gathered.view(B, T, self.hash_dim)
 
-        out = torch.cat([raw_uni, hash_vec], dim=-1)
-        return self.dropout(out)
+        # Detached running-EMA zero-mean (arXiv:2612.42002): subtract sg(mu) BEFORE
+        # post-forward EMA update so eval/RL old_logp == new_logp is batch-invariant.
+        if self.ema_zero_mean:
+            mu_u = self.ema_mean_uni.detach().to(dtype=raw_uni.dtype)
+            mu_h = self.ema_mean_hash.detach().to(dtype=hash_vec.dtype)
+            raw_uni_in = raw_uni
+            hash_vec_in = hash_vec
+            raw_uni = raw_uni - mu_u
+            hash_vec = hash_vec - mu_h
+            if self.training:
+                with torch.no_grad():
+                    self.ema_steps.add_(1.0)
+                    rho = torch.clamp(1.0 / self.ema_steps, min=0.01)
+                    b_mean_u = raw_uni_in.detach().float().mean(dim=(0, 1))
+                    b_mean_h = hash_vec_in.detach().float().mean(dim=(0, 1))
+                    self.ema_mean_uni.lerp_(b_mean_u, rho)
+                    self.ema_mean_hash.lerp_(b_mean_h, rho)
+
+        # B5 fix: apply dropout to hash_vec ONLY so dense raw_uni unigrams stay 100% immune.
+        return torch.cat([raw_uni, self.dropout(hash_vec)], dim=-1)
 
 
 class EngramPLESite(nn.Module):
-    """Engram v4 multi-site vector-gated injection (arXiv:2612.13575, ZERO dw_conv).
+    """Engram v4/v5 multi-site vector-gated injection (arXiv:2612.13575, ZERO dw_conv).
 
-    Replaces legacy scalar gate + causal depthwise Conv1D with a rich per-channel
-    SwiGLU/sigmoid vector gate and continuous loop-depth decay `exp(-decay * r)`:
-      g = sigmoid(W_g(RMSNorm(h)))
-      v = W_o(e)
-      out = gamma(r) * (g * v)
+    Two modes:
+      - `pre_proj=False` (v4): g = sigmoid(W_g(RMSNorm(h))), v = W_o(e), out = gamma(r) * (g * v)
+      - `pre_proj=True` (v5 NVIDIA Eq. 6 pre-projection):
+          g = GELU(W_g(RMSNorm(h)))  in R^{engram_dim}
+          out = gamma(r) * RMSNorm(W_o(g * (e / sqrt(engram_dim))))
+        Cuts dense site params -64% to -72% and eliminates [B, T, dim] `v_pre` activation buffer.
     """
 
     def __init__(
@@ -699,6 +762,7 @@ class EngramPLESite(nn.Module):
         use_fused_ops: bool = True,
         save_gate: bool = False,
         save_gate_fp16: bool = False,
+        pre_proj: bool = False,
     ) -> None:
         super().__init__()
         self.engram_dim = int(engram_dim)
@@ -707,10 +771,18 @@ class EngramPLESite(nn.Module):
         self.use_fused_ops = bool(use_fused_ops)
         self.save_gate = bool(save_gate)
         self.save_gate_fp16 = bool(save_gate_fp16)
+        self.pre_proj = bool(pre_proj)
+        self.inv_sqrt_e = 1.0 / math.sqrt(max(1, self.engram_dim))
 
         self.h_norm = _EngramRMSNorm(dim, eps=norm_eps)
-        self.gate_proj = nn.Linear(dim, dim, bias=True)
-        self.out_proj = nn.Linear(engram_dim, dim, bias=False)
+        if self.pre_proj:
+            self.gate_proj = nn.Linear(dim, engram_dim, bias=True)
+            self.out_proj = nn.Linear(engram_dim, dim, bias=False)
+            self.out_norm: Optional[_EngramRMSNorm] = _EngramRMSNorm(dim, eps=norm_eps)
+        else:
+            self.gate_proj = nn.Linear(dim, dim, bias=True)
+            self.out_proj = nn.Linear(engram_dim, dim, bias=False)
+            self.out_norm = None
 
         nn.init.normal_(self.gate_proj.weight, mean=0.0, std=init_std)
         nn.init.constant_(self.gate_proj.bias, -1.0)  # conservative start
@@ -720,6 +792,8 @@ class EngramPLESite(nn.Module):
         self, engram: torch.Tensor, dtype: Optional[torch.dtype] = None
     ) -> torch.Tensor:
         e = engram if (dtype is None or engram.dtype == dtype) else engram.to(dtype=dtype)
+        if self.pre_proj:
+            return e * self.inv_sqrt_e
         return self.out_proj(e)
 
     def forward_residual(
@@ -727,7 +801,7 @@ class EngramPLESite(nn.Module):
         delta: torch.Tensor,
         residual: Optional[torch.Tensor],
         v_pre: torch.Tensor,
-        loop_idx: Optional[int] = None,
+        loop_idx: Optional[int | torch.Tensor] = None,
         *,
         incoming_olt: bool = False,
         incoming_post_norm_weight: Optional[torch.Tensor] = None,
@@ -784,13 +858,36 @@ class EngramPLESite(nn.Module):
             h_n = self.h_norm(h)
 
         v_h = v_pre if v_pre.dtype == h_n.dtype else v_pre.to(dtype=h_n.dtype)
-        gamma = 1.0
+        gamma: float | torch.Tensor = 1.0
         if loop_idx is not None and self.loop_depth_decay > 0.0:
-            gamma = math.exp(-self.loop_depth_decay * float(loop_idx))
+            if isinstance(loop_idx, torch.Tensor):
+                gamma = torch.exp(-self.loop_depth_decay * loop_idx.to(dtype=torch.float32))
+            else:
+                gamma = math.exp(-self.loop_depth_decay * float(loop_idx))
+
+        if self.pre_proj:
+            g = F.gelu(self.gate_proj(h_n))
+            out = self.out_proj(g * v_h)
+            if self.out_norm is not None:
+                out = self.out_norm(out)
+            if isinstance(gamma, torch.Tensor):
+                out = out * gamma.to(dtype=out.dtype)
+            elif gamma != 1.0:
+                out = out * gamma
+            return out, h
+
         # Pass 2B: fused sigmoid(gate_proj(h_n)) * v * gamma (Triton on CUDA, eager
         # fallback). P0-4 fix: gate behind self.use_fused_ops so --no-fused-ops
         # actually disables the fused path (previously the call was unconditional).
-        if self.use_fused_ops:
+        if isinstance(gamma, torch.Tensor):
+            out = ple_residual_ref(
+                h_n,
+                v_h,
+                self.gate_proj.weight,
+                self.gate_proj.bias,
+                1.0,
+            ) * gamma.to(dtype=h_n.dtype)
+        elif self.use_fused_ops:
             out = fused_ple_residual(
                 h_n,
                 v_h,
@@ -811,7 +908,7 @@ class EngramPLESite(nn.Module):
         return out, h
 
     def forward(
-        self, h: torch.Tensor, engram: torch.Tensor, loop_idx: Optional[int] = None
+        self, h: torch.Tensor, engram: torch.Tensor, loop_idx: Optional[int | torch.Tensor] = None
     ) -> torch.Tensor:
         v_pre = self.precompute_v(engram, dtype=h.dtype)
         out, h_base = self.forward_residual(h, None, v_pre, loop_idx=loop_idx)

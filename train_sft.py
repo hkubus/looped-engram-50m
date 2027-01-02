@@ -2453,6 +2453,11 @@ def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
             "looped_engram_100m_v2c",
             "looped_engram_50m_v4",
             "looped_engram_100m_v4",
+            "looped_engram_50m_v5",
+            "looped_engram_50m_v5_iso576",
+            "looped_engram_50m_v5_maxcap_49k",
+            "looped_engram_50m_v5_maxcap_32k",
+            "looped_engram_100m_v5",
         ],
     )
     p.add_argument("--out-dir", type=str, default="runs/sft")
@@ -3499,6 +3504,10 @@ def train_sft(
 
     if getattr(model, "engram_table", None) is not None:
         model.engram_table.dropout.p = float(cfg.engram_dropout)
+        # B4 fix: activate Forking replay mask during SFT on EngramTableV4 (arXiv:2610.00394).
+        if hasattr(model.engram_table, "set_freq_mask_active"):
+            tau_f = int(getattr(cfg, "engram_freq_mask_tau", 8))
+            model.engram_table.set_freq_mask_active(True, tau=tau_f)
 
     ckpt_mode = args.grad_checkpoint_mode
     if args.grad_checkpoint and ckpt_mode == "none":

@@ -1360,6 +1360,11 @@ def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
             "looped_engram_100m_v2c",
             "looped_engram_50m_v4",
             "looped_engram_100m_v4",
+            "looped_engram_50m_v5",
+            "looped_engram_50m_v5_iso576",
+            "looped_engram_50m_v5_maxcap_49k",
+            "looped_engram_50m_v5_maxcap_32k",
+            "looped_engram_100m_v5",
         ],
         help="Used only if --student-ckpt is empty",
     )

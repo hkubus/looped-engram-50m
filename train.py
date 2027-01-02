@@ -1575,6 +1575,11 @@ def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
             "looped_engram_100m_v2c",
             "looped_engram_50m_v4",
             "looped_engram_100m_v4",
+            "looped_engram_50m_v5",
+            "looped_engram_50m_v5_iso576",
+            "looped_engram_50m_v5_maxcap_49k",
+            "looped_engram_50m_v5_maxcap_32k",
+            "looped_engram_100m_v5",
         ],
     )
     p.add_argument("--out-dir", type=str, default="runs/default")
@@ -1895,6 +1900,29 @@ def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
         help="Save checkpoints synchronously on the main thread (default: async background writer)",
     )
     p.add_argument("--num-loops", type=int, default=0, help="Override default_num_loops if > 0")
+    p.add_argument("--min-loops", type=int, default=0, help="Minimum loop count for var-R stochastic pretraining (0 = fixed)")
+    p.add_argument("--max-loops", type=int, default=0, help="Maximum loop count for var-R stochastic pretraining (0 = fixed)")
+    p.add_argument(
+        "--var-r-schedule",
+        type=str,
+        default="",
+        help="Weighted var-R schedule e.g. '1*:0.05,2:0.15,3:0.20,4:0.40,6:0.10,8:0.10' ('1*' = R=1 spectral anchor)",
+    )
+    p.add_argument("--r-min-sup", type=int, default=None, help="Override cfg.r_min_sup (0 enables R=1 supervision)")
+    p.add_argument("--use-lc-moa", action="store_true", help="Enable P1 Loop-Conditioned Mixture of Activations (arXiv:2605.26647)")
+    p.add_argument("--use-unit-rms-norm", action="store_true", help="Enable P1 UnitRMSNorm weight normalization")
+    p.add_argument("--use-tiered-quad-head", action="store_true", help="Enable P1 Tiered Quad-RBF shortlist head")
+    p.add_argument("--tiered-quad-k", type=int, default=0, help="Shortlist size K for --use-tiered-quad-head (default 8192)")
+    p.add_argument("--engram-pre-coda", action="store_true", help="Force-enable Engram pre-coda PLE site")
+    p.add_argument("--no-engram-pre-coda", action="store_true", help="Disable Engram pre-coda PLE site (v5 P0 default)")
+    p.add_argument("--no-engram-pre-proj-ple", action="store_true", help="Disable v5 pre-projection PLE (use v4 full dim->dim gate)")
+    p.add_argument("--loop-mtp-weight", type=float, default=None, help="Override cfg.loop_mtp_weight (LoopMTP-Latent cosine loss)")
+    p.add_argument("--dispersion-loss-weight", type=float, default=None, help="Override cfg.dispersion_loss_weight (IsoLM RBF dispersion)")
+    p.add_argument("--no-oec", action="store_true", help="Disable post-step Output Embedding Centering")
+    p.add_argument("--no-hadasmooth", action="store_true", help="Disable pre-head HadaSmooth rotation")
+    p.add_argument("--no-spelling-bee", action="store_true", help="Disable Spelling Bee byte encoder")
+    p.add_argument("--no-depth-attention", action="store_true", help="Disable 3-slot pre-RoPE Depth-Attention")
+    p.add_argument("--no-x0r", action="store_true", help="Disable X0R read-only input anchor")
     p.add_argument(
         "--loop-curriculum",
         action=argparse.BooleanOptionalAction,
@@ -2069,6 +2097,36 @@ def train(args: argparse.Namespace) -> dict:
     }
     if args.num_loops > 0:
         overrides["default_num_loops"] = args.num_loops
+    if getattr(args, "r_min_sup", None) is not None:
+        overrides["r_min_sup"] = int(args.r_min_sup)
+    if getattr(args, "use_lc_moa", False):
+        overrides["use_lc_moa"] = True
+    if getattr(args, "use_unit_rms_norm", False):
+        overrides["use_unit_rms_norm"] = True
+    if getattr(args, "use_tiered_quad_head", False):
+        overrides["use_tiered_quad_head"] = True
+    if getattr(args, "tiered_quad_k", 0) > 0:
+        overrides["tiered_quad_k"] = int(args.tiered_quad_k)
+    if getattr(args, "engram_pre_coda", False):
+        overrides["engram_pre_coda_site"] = True
+    if getattr(args, "no_engram_pre_coda", False):
+        overrides["engram_pre_coda_site"] = False
+    if getattr(args, "no_engram_pre_proj_ple", False):
+        overrides["engram_pre_proj_ple"] = False
+    if getattr(args, "loop_mtp_weight", None) is not None:
+        overrides["loop_mtp_weight"] = float(args.loop_mtp_weight)
+    if getattr(args, "dispersion_loss_weight", None) is not None:
+        overrides["dispersion_loss_weight"] = float(args.dispersion_loss_weight)
+    if getattr(args, "no_oec", False):
+        overrides["use_oec"] = False
+    if getattr(args, "no_hadasmooth", False):
+        overrides["use_hadasmooth"] = False
+    if getattr(args, "no_spelling_bee", False):
+        overrides["use_spelling_bee"] = False
+    if getattr(args, "no_depth_attention", False):
+        overrides["use_depth_attention"] = False
+    if getattr(args, "no_x0r", False):
+        overrides["use_x0r"] = False
     if getattr(args, "no_quad_rbf_head", False):
         overrides["use_quad_rbf_head"] = False
     if getattr(args, "no_engram", False):
@@ -2561,6 +2619,37 @@ def train(args: argparse.Namespace) -> dict:
             optimizer.step(found_inf=step_nonfinite)
         else:
             optimizer.step()
+        if bool(getattr(cfg, "use_oec", False)):
+            base_m = getattr(model, "_orig_mod", model)
+            if hasattr(base_m, "center_output_embeddings_"):
+                base_m.center_output_embeddings_()
+
+    # Parse optional var-R stochastic loop sampling schedule (v5 spectral-tail preservation).
+    var_r_entries: list[tuple[int, float, bool]] = []
+    var_r_sched_str = str(getattr(args, "var_r_schedule", "") or "").strip()
+    if cfg.is_looped and var_r_sched_str:
+        w_sum = 0.0
+        for part in var_r_sched_str.split(","):
+            part = part.strip()
+            if not part:
+                continue
+            r_tok, w_tok = part.split(":")
+            r_tok = r_tok.strip()
+            is_anchor = r_tok.endswith("*")
+            r_val = int(r_tok[:-1] if is_anchor else r_tok)
+            w_val = float(w_tok)
+            if r_val < 1 or w_val <= 0.0:
+                raise ValueError(f"Invalid --var-r-schedule entry: {part!r}")
+            var_r_entries.append((r_val, w_val, is_anchor))
+            w_sum += w_val
+        var_r_entries = [(rv, wv / w_sum, ia) for rv, wv, ia in var_r_entries]
+    elif cfg.is_looped and (getattr(args, "min_loops", 0) > 0 or getattr(args, "max_loops", 0) > 0):
+        from model import resolve_loop_range
+        lo_r, hi_r = resolve_loop_range(cfg, getattr(args, "min_loops", 0), getattr(args, "max_loops", 0))
+        if hi_r > lo_r:
+            n_r = hi_r - lo_r + 1
+            var_r_entries = [(rv, 1.0 / n_r, rv == 1) for rv in range(lo_r, hi_r + 1)]
+    var_r_rng = random.Random(args.seed + 7919)
 
     fp8_meta = {
         "fp8": {
@@ -2708,14 +2797,34 @@ def train(args: argparse.Namespace) -> dict:
             accum_loss.zero_()
             accum_final_loss.zero_()
 
+            step_is_r1_anchor = False
+            if var_r_entries:
+                step_num_loops = None
+                u_draw = var_r_rng.random()
+                cum_p = 0.0
+                for rv, pv, ia in var_r_entries:
+                    cum_p += pv
+                    if u_draw <= cum_p:
+                        step_num_loops = rv
+                        step_is_r1_anchor = ia
+                        break
+                if step_num_loops is None:
+                    step_num_loops, _, step_is_r1_anchor = var_r_entries[-1]
+
             for micro_idx in range(args.grad_accum):
                 x, y = prefetcher.next_batch()
 
+                eff_loops = (
+                    step_num_loops
+                    if step_num_loops is not None
+                    else (cur_num_loops if "cur_num_loops" in locals() else cfg.default_num_loops)
+                )
+                eff_ds = "final_only" if (step_is_r1_anchor or eff_loops == 1) else args.deep_supervision
                 if cfg.is_looped:
                     global_micro = (step - 1) * args.grad_accum + micro_idx
                     r_min_sup = max(0, int(getattr(cfg, "r_min_sup", 0)))
-                    n_aux_choices = cur_num_loops - 1 - r_min_sup
-                    if args.deep_supervision == "stochastic" and n_aux_choices > 0:
+                    n_aux_choices = eff_loops - 1 - r_min_sup
+                    if eff_ds == "stochastic" and n_aux_choices > 0:
                         if global_micro % 4 == 0:
                             aux_exit = r_min_sup + ((global_micro // 4) % n_aux_choices)
                         else:
@@ -2727,7 +2836,10 @@ def train(args: argparse.Namespace) -> dict:
 
                 if cg_runner is not None:
                     loss_det, final_det = cg_runner.run_micro_step(
-                        x, y, aux_exit=aux_exit, loss_scale_val=inv_grad_accum,
+                        x,
+                        y,
+                        aux_exit=aux_exit,
+                        loss_scale_val=inv_grad_accum,
                         num_loops=step_num_loops,
                     )
                     accum_loss.add_(loss_det, alpha=inv_grad_accum)
@@ -2743,7 +2855,7 @@ def train(args: argparse.Namespace) -> dict:
                             x,
                             targets=y,
                             num_loops=step_num_loops,
-                            deep_supervision=args.deep_supervision,
+                            deep_supervision=eff_ds,
                             aux_exit=aux_exit,
                         )
                     else:
@@ -2982,6 +3094,13 @@ def train(args: argparse.Namespace) -> dict:
                     raw_train_model.project_quad_c_det_(skip=step_nonfinite)
                 else:
                     raw_train_model.project_quad_c_det_()
+
+            # v5 P0: Output Embedding Centering (arXiv:2601.02031) after every
+            # non-skipped optimizer step (runs in both BF16/FP8 and GradScaler paths,
+            # before EMA shadow update).
+            if not step_skipped and bool(getattr(cfg, "use_oec", False)):
+                if hasattr(raw_train_model, "center_output_embeddings_"):
+                    raw_train_model.center_output_embeddings_()
 
             # P0-2: refresh cached FP8/MXFP8 weights after every non-skipped
             # optimizer step. Placed AFTER the quad_c_det projection so the

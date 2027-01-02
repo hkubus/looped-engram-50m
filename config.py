@@ -20,6 +20,18 @@ QWEN_DUAL_EOT_TOKEN_IDS = (QWEN_EOT_TOKEN_ID, QWEN_IM_END_TOKEN_ID)
 DEFAULT_ENGRAM_2GRAM_PRIMES = (500_009, 500_029, 500_041, 500_057)
 DEFAULT_ENGRAM_3GRAM_PRIMES = (1_062_511, 1_062_521, 1_062_547, 1_062_557)
 
+# Primality-verified v5 Engram tables (engram_dim=128 = d_uni 32 + K=3+3 x d_head 16).
+V5_ENGRAM_150M_248K_2GRAM_PRIMES = (986_497, 986_507, 986_509)
+V5_ENGRAM_150M_248K_3GRAM_PRIMES = (1_972_981, 1_972_987, 1_973_011)
+V5_ENGRAM_210M_248K_2GRAM_PRIMES = (1_403_159, 1_403_167, 1_403_189)
+V5_ENGRAM_210M_248K_3GRAM_PRIMES = (2_806_333, 2_806_351, 2_806_361)
+V5_ENGRAM_150M_32K_2GRAM_PRIMES = (1_034_387, 1_034_419, 1_034_443)
+V5_ENGRAM_150M_32K_3GRAM_PRIMES = (2_068_769, 2_068_811, 2_068_813)
+V5_ENGRAM_150M_49K_2GRAM_PRIMES = (1_030_781, 1_030_787, 1_030_801)
+V5_ENGRAM_150M_49K_3GRAM_PRIMES = (2_061_547, 2_061_557, 2_061_563)
+V5_ENGRAM_420M_248K_2GRAM_PRIMES = (2_861_497, 2_861_531, 2_861_539)
+V5_ENGRAM_420M_248K_3GRAM_PRIMES = (5_722_979, 5_722_991, 5_723_017)
+
 
 @dataclass
 class ModelConfig:
@@ -106,6 +118,32 @@ class ModelConfig:
     use_triton_powlu_gemm: bool = False  # Opt-in dual-acc gate_up+PowLU fwd + down_dX+PowLU bwd
     use_fused_conformal_g2: bool = False  # Opt-in ConformalG2 pointwise blend/rot fusion
     use_triton_attn: bool = False  # Opt-in triton_attn.py GQA-native fused-gate attention
+
+    # Opt-in v5 architecture upgrades & bugfix toggles (all default OFF/neutral for 100% v1/v2/v4 compat)
+    split_qkv_gate_proj: bool = False  # B2: split 32/128-aligned FP8 qkv_proj from tiny BF16 gate_proj
+    deltaloop_v5: bool = False  # B1: pre-W_O unit-RMS + wired delta_erasure_logit pre-gate + softplus scale
+    use_proj_spheretnorm: bool = False  # Isotropic Proj-SpheretNorm retraction replacing plain OLT (arXiv:2608.02668)
+    conformal_g2_stationary: bool = False  # B3: stationary energy-balanced Conformal-G2 (arXiv:2610.14030)
+    use_x0r: bool = False  # Read-only norm-matched prelude re-injection (arXiv:2612.45945)
+    use_depth_attention: bool = False  # 3-slot Pre-RoPE GQA Depth-Attention replacing static v_res_lambdas (arXiv:2606.05014)
+    use_sink_logit: bool = False  # Zero-KV learnable sink logit per head (arXiv:2508.10925, 2603.11487)
+    use_ssmax: bool = False  # No-bias Scalable-Softmax query scaling softplus(s_h)*log(t+2) (arXiv:2501.19399)
+    prope_fraction: float = 1.0  # Fractional RoPE: 0.5 = pRoPE(0.5) (arXiv:2603.11611); 1.0 = full RoPE
+    use_hadasmooth: bool = False  # Fixed block-Hadamard pre-LM-head rotation (arXiv:2612.31016)
+    use_oec: bool = False  # Output Embedding Centering on tok_emb.weight (arXiv:2601.02031)
+    dispersion_loss_weight: float = 0.0  # Stage-1 sampled RBF dispersion loss weight (arXiv:2602.00217)
+    use_spelling_bee: bool = False  # Tied 256xdim UTF-8 byte-RoPE Spelling Bee embeddings (arXiv:2601.18030)
+    engram_d_uni: int = 0  # 0 => fallback to engram_d_head (v4); 32 in v5 => engram_dim=128
+    engram_pre_proj_ple: bool = False  # B5: pre-projection RMSNorm(W_o(GELU(W_g h) * e)) (arXiv:2612.13575)
+    engram_pre_coda_site: bool = True  # True (3-site v4) vs False (2-site v5 default preventing suffix override)
+    engram_ema_zero_mean: bool = False  # Strictly causal subtract-before-update EMA zero-mean centering (arXiv:2612.42002)
+    engram_split_uni_optim: bool = False  # B5: engram_uni at 1x LR+WD vs engram_hash at engram_lr_mult / wd=0
+    loop_mtp_weight: float = 0.0  # LoopMTP-Latent d_emb-space future cosine alignment loss (arXiv:2608.03624)
+    # P1 Tournament opt-in ablations
+    use_lc_moa: bool = False  # Loop-Conditioned Bounded MoA over {PowLU, GLU, Bounded-ReGLU} (arXiv:2605.26647)
+    use_unit_rms_norm: bool = False  # UnitRMSNorm E[gamma^2]=1 for kurtosis control (arXiv:2612.38845)
+    use_tiered_quad_head: bool = False  # Track A P1: W_head[K, dim] shortlist + W_tail[V, d_emb]
+    tiered_quad_k: int = 8192  # Shortlist size (must be %256==0) when use_tiered_quad_head=True
 
     # Initialization
     init_std: float = 0.02
@@ -260,6 +298,16 @@ class ModelConfig:
             raise ValueError(
                 f"conformal_decay_floor must be finite and in [0, 1], got {self.conformal_decay_floor}"
             )
+        if not (0.0 < float(self.prope_fraction) <= 1.0):
+            raise ValueError(f"prope_fraction must be in (0, 1], got {self.prope_fraction}")
+        if self.engram_d_uni < 0:
+            raise ValueError(f"engram_d_uni must be non-negative, got {self.engram_d_uni}")
+        if self.dispersion_loss_weight < 0.0 or not math.isfinite(self.dispersion_loss_weight):
+            raise ValueError(f"dispersion_loss_weight must be finite and >= 0, got {self.dispersion_loss_weight}")
+        if self.loop_mtp_weight < 0.0 or not math.isfinite(self.loop_mtp_weight):
+            raise ValueError(f"loop_mtp_weight must be finite and >= 0, got {self.loop_mtp_weight}")
+        if self.use_tiered_quad_head and (self.tiered_quad_k <= 0 or self.tiered_quad_k >= self.vocab_size):
+            raise ValueError(f"tiered_quad_k ({self.tiered_quad_k}) must be in (0, vocab_size)")
 
     @property
     def head_dim(self) -> int:
@@ -267,11 +315,11 @@ class ModelConfig:
 
     @property
     def engram_dim(self) -> int:
-        n_heads = (
-            len(self.engram_2gram_primes)
-            + len(self.engram_3gram_primes)
-            + (1 if (self.engram_1gram or self.engram_version == 4) else 0)
-        )
+        hash_heads = len(self.engram_2gram_primes) + len(self.engram_3gram_primes)
+        if self.engram_version == 4:
+            d_uni = self.engram_d_uni if self.engram_d_uni > 0 else self.engram_d_head
+            return d_uni + hash_heads * self.engram_d_head
+        n_heads = hash_heads + (1 if self.engram_1gram else 0)
         return n_heads * self.engram_d_head
 
     @property
@@ -376,11 +424,24 @@ def get_preset_config(variant: str, **overrides: Any) -> ModelConfig:
         return looped_engram_50m_v4(**overrides)
     elif variant == "looped_engram_100m_v4":
         return looped_engram_100m_v4(**overrides)
+    elif variant == "looped_engram_50m_v5":
+        return looped_engram_50m_v5(**overrides)
+    elif variant == "looped_engram_50m_v5_iso576":
+        return looped_engram_50m_v5_iso576(**overrides)
+    elif variant == "looped_engram_50m_v5_maxcap_49k":
+        return looped_engram_50m_v5_maxcap_49k(**overrides)
+    elif variant == "looped_engram_50m_v5_maxcap_32k":
+        return looped_engram_50m_v5_maxcap_32k(**overrides)
+    elif variant == "looped_engram_100m_v5":
+        return looped_engram_100m_v5(**overrides)
     else:
         raise ValueError(
             f"Unknown variant {variant!r}. Expected one of: 'plain_50m', 'looped_50m', "
             "'looped_engram_50m', 'looped_engram_50m_v15', 'looped_engram_100m_v2b', "
-            "'looped_engram_100m_v2c', 'looped_engram_50m_v4', 'looped_engram_100m_v4'."
+            "'looped_engram_100m_v2c', 'looped_engram_50m_v4', 'looped_engram_100m_v4', "
+            "'looped_engram_50m_v5', 'looped_engram_50m_v5_iso576', "
+            "'looped_engram_50m_v5_maxcap_49k', 'looped_engram_50m_v5_maxcap_32k', "
+            "'looped_engram_100m_v5'."
         )
 
     if overrides:
@@ -610,8 +671,6 @@ def looped_engram_100m_v2c(**overrides: Any) -> ModelConfig:
     return ModelConfig(**kwargs)
 
 
-
-
 # ---------------------------------------------------------------------------
 # Progressive loop curriculum (shared by train.py and jax_pretrain/train_tpu.py)
 # ---------------------------------------------------------------------------
@@ -684,11 +743,12 @@ def resolve_loop_curriculum(
             f"loop curriculum end_loops ({end}) must be >= start_loops ({start})"
         )
     max_loops = int(getattr(cfg, "max_loops", 0) or 0)
-    if (
-        max_loops > 0
-        and end > max_loops
-        and getattr(cfg, "step_cond_type", "discrete") != "fourier_film"
-    ):
+    step_cond_type = getattr(cfg, "step_cond_type", "discrete")
+    unbounded_step_cond = step_cond_type == "fourier_film" or (
+        step_cond_type == "conformal_g2"
+        and bool(getattr(cfg, "conformal_g2_stationary", False))
+    )
+    if max_loops > 0 and end > max_loops and not unbounded_step_cond:
         raise ValueError(
             f"loop curriculum end_loops ({end}) exceeds model capacity cfg.max_loops ({max_loops})"
         )
@@ -713,3 +773,199 @@ def loop_curriculum_num_loops(spec: Optional[dict[str, Any]], step: int) -> Opti
     if int(step) <= int(spec["switch_step"]):
         return int(spec["start_loops"])
     return int(spec["end_loops"])
+
+
+def _v5_arch_defaults() -> dict[str, Any]:
+    """Crowned 3-Pass 180-Agent Swarm v5-P0 Flagship defaults."""
+    d = _v4_arch_defaults()
+    d.update(
+        dict(
+            rope_theta=100_000.0,
+            prope_fraction=0.5,
+            z_loss_weight=0.0,  # Replaced by exact Output Embedding Centering (OEC, arXiv:2601.02031)
+            coda_free_intermediate_exits=True,  # Kills coda-MLP arithmetic trap (arXiv:2612.46180)
+            split_qkv_gate_proj=True,  # B2: 100% 32/128-aligned FP8/MXFP8 qkv_proj
+            deltaloop_v5=True,  # B1: pre-W_O unit-RMS + wired delta_erasure_logit pre-gate + softplus scale
+            use_proj_spheretnorm=True,  # Isotropic Proj-SpheretNorm (arXiv:2608.02668)
+            conformal_g2_stationary=True,  # B3: stationary energy-balanced Conformal-G2 (arXiv:2610.14030)
+            use_x0r=True,  # Read-only norm-matched prelude anchor (arXiv:2612.45945)
+            use_depth_attention=True,  # 3-slot Pre-RoPE GQA Depth-Attention (arXiv:2606.05014)
+            use_value_residual=False,  # Superseded by 3-slot Pre-RoPE Depth-Attention
+            use_sink_logit=True,  # Zero-KV learnable sink logit (arXiv:2508.10925, 2603.11487)
+            use_ssmax=True,  # No-bias Scalable-Softmax (arXiv:2501.19399)
+            use_hadasmooth=True,  # Fixed block-Hadamard pre-LM-head rotation (arXiv:2612.31016)
+            use_oec=True,  # Global W_tail Output Embedding Centering (arXiv:2601.02031)
+            dispersion_loss_weight=2e-3,  # Stage-1 sampled RBF dispersion loss (arXiv:2602.00217)
+            use_spelling_bee=True,  # Tied 256xdim byte-RoPE Spelling Bee embeddings (arXiv:2601.18030)
+            engram_d_uni=32,  # engram_dim = 32 + 6*16 = 128 (100% 32/128-aligned)
+            engram_pre_proj_ple=True,  # B5: pre-projection RMSNorm(W_o(GELU(W_g h) * e))
+            engram_pre_coda_site=False,  # 2-site default (prevents Hy4-Flash suffix override, arXiv:2612.42002)
+            engram_ema_zero_mean=True,  # Causal subtract-before-update EMA zero-mean centering
+            engram_split_uni_optim=True,  # B5: engram_uni 1x LR+WD vs engram_hash Lazy-Lion
+            loop_mtp_weight=0.05,  # LoopMTP-Latent d_emb-space cosine loss (arXiv:2608.03624)
+        )
+    )
+    return d
+
+
+def _finalize_v5_cfg(kwargs: dict[str, Any], overrides: dict[str, Any]) -> ModelConfig:
+    kwargs.update(overrides)
+    vocab_sz = int(kwargs.get("vocab_size", QWEN_VOCAB_SIZE))
+    if "eot_token_id" not in overrides and kwargs.get("eot_token_id") is not None and int(kwargs["eot_token_id"]) >= vocab_sz:
+        kwargs["eot_token_id"] = None
+    if "engram_core_layer_idx" not in overrides:
+        n_core = max(1, int(kwargs.get("n_core_layers", 1)))
+        kwargs["engram_core_layer_idx"] = min(int(kwargs.get("engram_core_layer_idx", 0)), n_core - 1)
+    if "nope_layer_indices" not in overrides:
+        n_core = int(kwargs.get("n_core_layers", 0))
+        kwargs["nope_layer_indices"] = tuple(i for i in kwargs.get("nope_layer_indices", ()) if 0 <= i < n_core)
+    return ModelConfig(**kwargs)
+
+
+def looped_engram_50m_v5(**overrides: Any) -> ModelConfig:
+    """50M v5-Flagship Track A (2+5x4+2, dim=640, 10Q/2KV hd=64, d_ff=1536, 100% 128-aligned, 150M Engram d_e=128)."""
+    v5 = _v5_arch_defaults()
+    v5["nope_layer_indices"] = (4,)
+    kwargs: dict[str, Any] = dict(
+        variant="looped_engram_50m_v5",
+        is_looped=True,
+        n_prelude_layers=2,
+        n_core_layers=5,
+        n_coda_layers=2,
+        default_num_loops=4,
+        d_emb=64,
+        dim=640,
+        n_heads=10,
+        n_kv_heads=2,
+        d_ff=1536,
+        use_engram=True,
+        engram_d_head=16,
+        engram_2gram_primes=V5_ENGRAM_150M_248K_2GRAM_PRIMES,
+        engram_3gram_primes=V5_ENGRAM_150M_248K_3GRAM_PRIMES,
+        engram_dropout=0.1,
+        engram_conv_kernel=1,
+        engram_in_core=True,
+        engram_core_layer_idx=2,
+        **v5,
+    )
+    return _finalize_v5_cfg(kwargs, overrides)
+
+
+def looped_engram_50m_v5_iso576(**overrides: Any) -> ModelConfig:
+    """50M v5 Iso-Width Control (2+6x4+2, dim=576, 9Q/3KV, d_ff=1472, 150M Engram d_e=128)."""
+    v5 = _v5_arch_defaults()
+    v5["nope_layer_indices"] = (5,)
+    kwargs: dict[str, Any] = dict(
+        variant="looped_engram_50m_v5_iso576",
+        is_looped=True,
+        n_prelude_layers=2,
+        n_core_layers=6,
+        n_coda_layers=2,
+        default_num_loops=4,
+        d_emb=64,
+        dim=576,
+        n_heads=9,
+        n_kv_heads=3,
+        d_ff=1472,
+        use_engram=True,
+        engram_d_head=16,
+        engram_2gram_primes=V5_ENGRAM_150M_248K_2GRAM_PRIMES,
+        engram_3gram_primes=V5_ENGRAM_150M_248K_3GRAM_PRIMES,
+        engram_dropout=0.1,
+        engram_conv_kernel=1,
+        engram_in_core=True,
+        engram_core_layer_idx=2,
+        **v5,
+    )
+    return _finalize_v5_cfg(kwargs, overrides)
+
+
+def looped_engram_50m_v5_maxcap_49k(**overrides: Any) -> ModelConfig:
+    """50M v5-MaxCap Track B (V=49,152 Exposure-Closure, d_emb=128, 2+5x4+2, dim=768, 6Q/2KV hd=128, d_ff=1408)."""
+    v5 = _v5_arch_defaults()
+    v5["nope_layer_indices"] = (4,)
+    v5["eot_token_id"] = 256
+    kwargs: dict[str, Any] = dict(
+        variant="looped_engram_50m_v5_maxcap_49k",
+        vocab_size=49_152,
+        is_looped=True,
+        n_prelude_layers=2,
+        n_core_layers=5,
+        n_coda_layers=2,
+        default_num_loops=4,
+        d_emb=128,
+        dim=768,
+        n_heads=6,
+        n_kv_heads=2,
+        d_ff=1408,
+        use_engram=True,
+        engram_d_head=16,
+        engram_2gram_primes=V5_ENGRAM_150M_49K_2GRAM_PRIMES,
+        engram_3gram_primes=V5_ENGRAM_150M_49K_3GRAM_PRIMES,
+        engram_dropout=0.1,
+        engram_conv_kernel=1,
+        engram_in_core=True,
+        engram_core_layer_idx=2,
+        **v5,
+    )
+    return _finalize_v5_cfg(kwargs, overrides)
+
+
+def looped_engram_50m_v5_maxcap_32k(**overrides: Any) -> ModelConfig:
+    """50M v5-MaxCap Track B (V=32,768 Exposure-Closure, d_emb=128, 2+5x4+2, dim=768, 6Q/2KV hd=128, d_ff=1536, 100% 256-aligned)."""
+    v5 = _v5_arch_defaults()
+    v5["nope_layer_indices"] = (4,)
+    v5["eot_token_id"] = 256
+    kwargs: dict[str, Any] = dict(
+        variant="looped_engram_50m_v5_maxcap_32k",
+        vocab_size=32_768,
+        is_looped=True,
+        n_prelude_layers=2,
+        n_core_layers=5,
+        n_coda_layers=2,
+        default_num_loops=4,
+        d_emb=128,
+        dim=768,
+        n_heads=6,
+        n_kv_heads=2,
+        d_ff=1536,
+        use_engram=True,
+        engram_d_head=16,
+        engram_2gram_primes=V5_ENGRAM_150M_32K_2GRAM_PRIMES,
+        engram_3gram_primes=V5_ENGRAM_150M_32K_3GRAM_PRIMES,
+        engram_dropout=0.1,
+        engram_conv_kernel=1,
+        engram_in_core=True,
+        engram_core_layer_idx=2,
+        **v5,
+    )
+    return _finalize_v5_cfg(kwargs, overrides)
+
+
+def looped_engram_100m_v5(**overrides: Any) -> ModelConfig:
+    """100M v5-Flagship (2+8x4+2, dim=768, 6Q/2KV hd=128, d_ff=2304, 105.6 MiB BF16 core < 128 MiB L2/VMEM, 420M Engram d_e=128)."""
+    v5 = _v5_arch_defaults()
+    v5["nope_layer_indices"] = (3, 7)
+    kwargs: dict[str, Any] = dict(
+        variant="looped_engram_100m_v5",
+        is_looped=True,
+        n_prelude_layers=2,
+        n_core_layers=8,
+        n_coda_layers=2,
+        default_num_loops=4,
+        d_emb=64,
+        dim=768,
+        n_heads=6,
+        n_kv_heads=2,
+        d_ff=2304,
+        use_engram=True,
+        engram_d_head=16,
+        engram_2gram_primes=V5_ENGRAM_420M_248K_2GRAM_PRIMES,
+        engram_3gram_primes=V5_ENGRAM_420M_248K_3GRAM_PRIMES,
+        engram_dropout=0.1,
+        engram_conv_kernel=1,
+        engram_in_core=True,
+        engram_core_layer_idx=3,
+        **v5,
+    )
+    return _finalize_v5_cfg(kwargs, overrides)

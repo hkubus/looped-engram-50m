@@ -284,7 +284,6 @@ def hybrid_polar_gradm_step_param(
     if "momentum_buffer" not in state:
         state["momentum_buffer"] = torch.zeros_like(p, dtype=torch.float32)
     m = state["momentum_buffer"]
-
     skip = None
     if found_inf is not None:
         skip = found_inf.reshape(()).to(dtype=torch.bool)
@@ -1117,6 +1116,9 @@ def _is_embedding_or_non_muon_2d(name: str) -> bool:
         or name.startswith("emb_proj_quad.")  # P1-4: legacy unfused checkpoints (matches jax_pretrain/optim.py)
         or name.startswith("loop_step_emb.")
         or name.startswith("step_cond.")
+        or name.startswith("spelling_bee_")
+        or name.startswith("loop_mtp_proj.")
+        or name.startswith("head_shortlist.")
         or ".attn.gate_proj." in name
         or name.startswith("attn.gate_proj.")
         or name.endswith(".attn.gate_proj")
@@ -1127,6 +1129,7 @@ def _is_embedding_or_non_muon_2d(name: str) -> bool:
         or ".attn_gate_proj." in name
         or name.startswith("attn_gate_proj.")
         or name.endswith(".attn_gate_proj")
+        or ".moa_router." in name
     )
 
 
@@ -1154,6 +1157,9 @@ def _is_no_decay_embedding_or_bias(name: str) -> bool:
     name = _strip_orig_mod(name)
     return (
         name.startswith("tok_emb.")
+        or name.startswith("spelling_bee_")
+        or name.startswith("loop_mtp_proj.")
+        or name.startswith("head_shortlist.")
         or "quad_c_det" in name
         or "vocab_bias" in name
         or "lm_head_bias" in name
@@ -1193,6 +1199,11 @@ def _is_no_decay_gate_or_cond(name: str) -> bool:
         or ".delta_gate_" in name
         or ".delta_erasure_logit" in name
         or ".delta_loop_scale" in name
+        or ".x0r_beta" in name
+        or ".da_bias" in name
+        or ".sink_logit" in name
+        or ".ssmax_s" in name
+        or ".moa_router." in name
     )
 
 
@@ -1370,6 +1381,7 @@ def build_optimizer(
     use_ple_group = float(engram_ple_lr_mult) != 1.0
     use_loop_ctrl_group = float(loop_ctrl_lr_mult) != 1.0
     ple_param_ids = _engram_ple_param_ids(model) if use_ple_group else set()
+    split_engram_uni = bool(getattr(getattr(model, "cfg", None), "engram_split_uni_optim", False))
     if opt_name == "adamw":
         decay_params: list[nn.Parameter] = []
         no_decay_params: list[nn.Parameter] = []
@@ -1384,7 +1396,11 @@ def build_optimizer(
                 continue
             name = _strip_orig_mod(raw_name)
             if name.startswith("engram_table."):
-                engram_table_params.append(p)
+                if split_engram_uni and name == "engram_table.engram_uni.weight":
+                    # B5 fix: dense unigram table gets 1x LR + weight_decay (never 5x sparse hash LR).
+                    decay_params.append(p)
+                else:
+                    engram_table_params.append(p)
             elif use_ple_group and _is_engram_ple_param(name, p, ple_param_ids):
                 engram_ple_params.append(p)
             elif use_loop_ctrl_group and _is_loop_ctrl_param(name):
@@ -1581,7 +1597,11 @@ def build_optimizer(
                 continue
             name = _strip_orig_mod(raw_name)
             if name.startswith("engram_table."):
-                engram_table_params.append(p)
+                if split_engram_uni and name == "engram_table.engram_uni.weight":
+                    # B5 fix: dense unigram table gets 1x LR + weight_decay in AdamW (not Lazy Lion / 5x).
+                    adam_decay_params.append(p)
+                else:
+                    engram_table_params.append(p)
             elif use_ple_group and _is_engram_ple_param(name, p, ple_param_ids):
                 engram_ple_params.append(p)
             elif use_loop_ctrl_group and _is_loop_ctrl_param(name):
