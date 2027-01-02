@@ -1,29 +1,37 @@
 """Stage-0 Zero-Training Invariant & Regression Gate Suite for Looped-Engram v5 (B1-B10 + P0/P1).
 
-Verifies all hardware, mathematical, causal, cache, optimizer, and backward-compatibility
-invariants before launching any RTX PRO 6000 / RTX 5090 / TPU v5e ablation run:
+Verifies all hardware, mathematical, causal, cache, optimizer, TPU-guard, and
+backward-compatibility invariants before launching any RTX PRO 6000 / RTX 5090 /
+TPU v5e ablation run:
   - Z0-01: Stationary Conformal-G2 Toeplitz defect <= 1e-6, Proj-SpheretNorm |RMS - 1| <= 1e-4,
            resolve_loop_range(R=32) support.
   - Z0-02: DeltaLoop v5 live gradients on delta_erasure_logit (100% core blocks) and step-0
-           delta_gate_down; softplus positive scale; optim.py == model.py param groups
-           (engram_uni routed to 1x LR + WD dense AdamW).
-  - Z0-03: Split qkv_proj 100% FP8/MXFP8 eligibility on 50m_v5 (10/10) and 100m_v5 (12/12),
-           >= 97% overall linear FP8 coverage, engram_dim == 128, legacy qkv_gate_proj load shim.
+           delta_gate_down; softplus positive scale; 2*sigmoid non-expansive erasure at -5.0;
+           da_pre0 non-None & da_bias.grad[0] != 0; optim.py == model.py param groups.
+  - Z0-03: Split qkv_proj 100% FP8/MXFP8 eligibility on 50m_v5 and 100m_v5,
+           >= 96% overall linear FP8 coverage, engram_dim == 128, real synthetic packed
+           legacy qkv_gate_proj state_dict load shim.
   - Z0-04: Strictly causal Forking mask (0 future leakage under suffix mutation, exact corpus-freq
            rare-bucket polarity F_corpus <= tau, zero torch.unique).
   - Z0-05: Detached EMA zero-mean batch invariance (B=1 vs B=16 old_logp == new_logp);
            EngramTableV4 chunked [1, 1, 1, 4, 2] across EOT bit-exact vs full prefill.
   - Z0-06: LoopedKVCache.commit_prefix(k) bit-exact for k in 0..4 across KV + Canon-A/C + Engram;
            RTR-RO KV cap limits core KV allocations; coda cache key pinned.
-  - Z0-07: Stochastic tensor aux_exit invokes engram_pre_coda & enforces r_min_sup;
-           Lazy-Lion optimizer resume compatibility; HybridPolarGradM found_inf no-op.
-  - Z0-08: Exact binary MiB residency (50m_v5 <= 42 MiB, 100m_v5 <= 115 MiB BF16 / <= 60 MiB MXFP8),
-           raw_uni dropout immunity, pRoPE(0.5) slow-half identity, HadaSmooth offline fold exactness,
-           OEC zero-mean centering, and end-to-end fwd+bwd+MuonAdamW smoke test for all 5 v5 presets.
+  - Z0-07: Stochastic tensor aux_exit invokes engram_pre_coda & honors r_min_sup (both v5 default 0
+           and explicit override 1); Lazy-Lion exact & non-exact resume compatibility with EMA +
+           engram_split_uni_optim; HybridPolarGradM found_inf=True no-op.
+  - Z0-08: Exact binary MiB residency, raw_uni dropout immunity, pRoPE(0.5) slow-half identity,
+           HadaSmooth offline fold exactness, OEC center_output_embeddings_(skip=...) +
+           _w_mut_counter bump + _quad_w_h2_cache invalidation, v5 defaults (r_min_sup=0,
+           exit_weights[0] > 0, use_spelling_bee=False) + persistent Spelling Bee table,
+           UnitRMSNorm Loop-muP post_*_norm init preservation, 49k Engram primality & sum % 8 == 0.
+  - Z0-09: train.py CLI var-R + OEC smoke test.
+  - Z0-10: jax_pretrain/train_tpu.py fail-closed v5 config guard (AST / pure-Python, no JAX).
 """
 
 from __future__ import annotations
 
+import ast
 import copy
 import math
 import sys
@@ -36,20 +44,31 @@ ROOT = Path(__file__).resolve().parent.parent
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from config import get_preset_config
+from config import (
+    ModelConfig,
+    V5_ENGRAM_150M_49K_2GRAM_PRIMES,
+    V5_ENGRAM_150M_49K_3GRAM_PRIMES,
+    get_preset_config,
+)
 from engram import EngramPLESite, EngramTableV4
 from fp8_utils import VALID_FP8_BACKENDS, audit_fp8_layers
 from model import (
     ConformalG2StepConditioner,
+    GQAAttention,
     LoopedKVCache,
     RotaryEmbedding,
     build_model,
     count_parameters,
     get_optimizer_param_groups,
     proj_spheretnorm_add_rms_norm,
+    quad_rbf_weight_h2,
     resolve_loop_range,
 )
-from optim import build_optimizer, load_optimizer_state_compat
+from optim import (
+    build_optimizer,
+    hybrid_polar_gradm_step_param,
+    load_optimizer_state_compat,
+)
 
 
 def _tiny_v5_cfg(preset: str = "looped_engram_50m_v5", **extra):
@@ -183,6 +202,94 @@ def test_z0_02_deltaloop_v5_grads_and_optim_param_groups():
     assert m_sets == o_sets, "model.py and optim.py AdamW param group partition drift!"
 
 
+def test_z0_02b_deltaloop_2sigmoid_non_expansive():
+    """P0-8: DeltaLoop erasure must use 2*sigmoid (non-expansive |1 - beta| <= 1 at logit=-5.0)."""
+    torch.manual_seed(11)
+    cfg = _tiny_v5_cfg(
+        use_gated_attn=False,
+        use_sink_logit=False,
+        use_ssmax=False,
+        use_depth_attention=False,
+    )
+    attn = GQAAttention(cfg).eval()
+    with torch.no_grad():
+        attn.o_proj.weight.copy_(torch.eye(cfg.dim))
+
+    rope = RotaryEmbedding(head_dim=cfg.head_dim, max_seq_len=32, theta=cfg.rope_theta, prope_fraction=cfg.prope_fraction)
+    cos, sin = rope(8, torch.float32)
+    x = torch.randn(2, 8, cfg.dim)
+
+    # First pass with delta_prev_p=None yields unit-RMS per-head output p1 and out1 == p1
+    logit_neg = torch.full((cfg.n_heads,), -5.0)
+    with torch.no_grad():
+        out1, _, p1, _ = attn(
+            x, cos, sin, delta_erasure_logit=logit_neg, delta_prev_p=None, return_delta_p=True
+        )
+        assert p1 is not None
+
+        # Second pass on identical input => u_unit == p1, proj_coeff == 1.0 => u_after = (1 - beta) * u_unit.
+        # Buggy tanh(-5.0) ~= -1 gives (1 - (-1)) = 2.0 (expansive!); 2*sigmoid(-5.0) ~= 0.0134 is non-expansive.
+        out2_neg, _, _, _ = attn(
+            x, cos, sin, delta_erasure_logit=logit_neg, delta_prev_p=p1, return_delta_p=True
+        )
+        beta_neg = 2.0 * torch.sigmoid(torch.tensor(-5.0)).item()
+        out2_heads = out2_neg.view(2, 8, cfg.n_heads, cfg.head_dim)
+        rms_neg = out2_heads.pow(2).mean(dim=-1).sqrt().max().item()
+        assert rms_neg <= 1.0 + 1e-4, f"DeltaLoop erasure expansive at logit=-5.0: max RMS={rms_neg:.4f}"
+        assert torch.allclose(out2_neg, (1.0 - beta_neg) * out1, atol=1e-4), (
+            f"DeltaLoop erasure at logit=-5.0 did not match 2*sigmoid: "
+            f"max_diff={(out2_neg - (1.0 - beta_neg) * out1).abs().max().item():.6f}"
+        )
+
+        # Init logit=0.0 => beta = 2*sigmoid(0) = 1.0 (exact orthogonal erasure along p1)
+        out2_zero, _, _, _ = attn(
+            x, cos, sin, delta_erasure_logit=torch.zeros(cfg.n_heads), delta_prev_p=p1, return_delta_p=True
+        )
+        assert out2_zero.abs().max().item() <= 1e-4, (
+            f"DeltaLoop erasure at logit=0.0 should erase parallel component (beta=1.0), "
+            f"got max={out2_zero.abs().max().item():.6f}"
+        )
+
+        # Positive logit=+5.0 => beta = 2*sigmoid(+5.0) ~= 1.9866 (Householder reflection, still non-expansive)
+        out2_pos, _, _, _ = attn(
+            x, cos, sin, delta_erasure_logit=torch.full((cfg.n_heads,), 5.0), delta_prev_p=p1, return_delta_p=True
+        )
+        beta_pos = 2.0 * torch.sigmoid(torch.tensor(5.0)).item()
+        rms_pos = out2_pos.view(2, 8, cfg.n_heads, cfg.head_dim).pow(2).mean(dim=-1).sqrt().max().item()
+        assert rms_pos <= 1.0 + 1e-4
+        assert torch.allclose(out2_pos, (1.0 - beta_pos) * out1, atol=1e-4)
+
+
+def test_z0_02c_da_pre0_non_none_and_da_bias_slot0_grad():
+    """P0-2: Prelude block must return live da_pre0 and core da_bias[0] must receive non-zero grad."""
+    torch.manual_seed(13)
+    cfg = _tiny_v5_cfg(use_depth_attention=True)
+    m = build_model(cfg, load_canon_from_tokenizer=False)
+
+    # 1. Prelude block (is_core=False) with return_da_kv=True must return non-None (k_pre0, v_pre0)
+    h0 = torch.randn(2, 10, cfg.dim)
+    cos, sin = m.rope(10, torch.float32)
+    out_pre = m.prelude[-1].forward_residual(h0, None, cos, sin, return_da_kv=True)
+    assert len(out_pre) == 5, f"Expected 5-tuple from forward_residual(return_da_kv=True), got len={len(out_pre)}"
+    da_pre0 = out_pre[4]
+    assert da_pre0 is not None, "P0-2 regression: prelude[-1] returned da_pre0=None!"
+    assert isinstance(da_pre0, tuple) and len(da_pre0) == 2
+    assert da_pre0[0].shape == (2, cfg.n_kv_heads, 10, cfg.head_dim)
+    assert da_pre0[1].shape == (2, cfg.n_kv_heads, 10, cfg.head_dim)
+
+    # 2. Full forward+backward must give non-zero gradient to da_bias[0] on every core block
+    x = torch.randint(2, cfg.vocab_size, (2, 12))
+    y = torch.randint(2, cfg.vocab_size, (2, 12))
+    out = m(x, targets=y, num_loops=4)
+    assert out.loss is not None and torch.isfinite(out.loss)
+    out.loss.backward()
+    for l_idx, blk in enumerate(m.core):
+        assert blk.da_bias is not None and blk.da_bias.grad is not None, f"missing da_bias.grad at core.{l_idx}"
+        assert blk.da_bias.grad[0].abs().item() > 0.0, (
+            f"P0-2 regression: da_bias.grad[0] == 0 at core.{l_idx} (da_pre0 slot dead)"
+        )
+
+
 # ---------------------------------------------------------------------------
 # Z0-03: Split qkv_proj 100% FP8/MXFP8 eligibility & legacy load shim
 # ---------------------------------------------------------------------------
@@ -227,22 +334,8 @@ def test_z0_03_fp8_eligibility_and_engram_dim(preset: str, expected_qkv_layers: 
 
 
 def test_z0_03_legacy_qkv_gate_proj_load_shim():
-    cfg_v4 = _tiny_v5_cfg(
-        split_qkv_gate_proj=False,
-        deltaloop_v5=False,
-        conformal_g2_stationary=False,
-        use_proj_spheretnorm=False,
-        use_x0r=False,
-        use_depth_attention=False,
-        use_sink_logit=False,
-        use_ssmax=False,
-        use_hadasmooth=False,
-        use_spelling_bee=False,
-        engram_pre_proj_ple=False,
-        engram_ema_zero_mean=False,
-        engram_pre_coda_site=True,
-    )
-    cfg_v5_split = _tiny_v5_cfg(
+    """Verify real synthetic legacy Pass-2B packed `qkv_gate_proj.{weight,bias}` loads cleanly into split model."""
+    cfg = _tiny_v5_cfg(
         split_qkv_gate_proj=True,
         deltaloop_v5=False,
         conformal_g2_stationary=False,
@@ -257,15 +350,52 @@ def test_z0_03_legacy_qkv_gate_proj_load_shim():
         engram_ema_zero_mean=False,
         engram_pre_coda_site=True,
     )
-    m_fused = build_model(cfg_v4, load_canon_from_tokenizer=False).eval()
-    m_split = build_model(cfg_v5_split, load_canon_from_tokenizer=False).eval()
-    # Load fused v4 checkpoint into split v5 model (strict=True)
-    m_split.load_state_dict(copy.deepcopy(m_fused.state_dict()), strict=True)
-    x = torch.randint(2, cfg_v4.vocab_size, (2, 12))
+    torch.manual_seed(21)
+    m_ref = build_model(cfg, load_canon_from_tokenizer=False).eval()
+    ref_sd = copy.deepcopy(m_ref.state_dict())
+
+    # Build a genuine legacy Pass-2B packed state_dict: replace split qkv_proj.weight +
+    # attn_gate_proj.weight + attn_gate_bias with packed qkv_gate_proj.{weight,bias}.
+    legacy_sd = copy.deepcopy(ref_sd)
+    qkv_keys = [k for k in list(legacy_sd.keys()) if k.endswith(".attn.qkv_proj.weight")]
+    assert len(qkv_keys) == cfg.n_prelude_layers + cfg.n_core_layers + cfg.n_coda_layers
+    for qkv_k in qkv_keys:
+        prefix = qkv_k[: -len("qkv_proj.weight")]
+        gate_w_k = prefix + "attn_gate_proj.weight"
+        gate_b_k = prefix + "attn_gate_bias"
+        w_qkv = legacy_sd.pop(qkv_k)
+        w_gate = legacy_sd.pop(gate_w_k)
+        b_gate = legacy_sd.pop(gate_b_k)
+        assert w_gate.shape == (cfg.n_heads, cfg.dim)
+        assert b_gate.shape == (cfg.n_heads,)
+        legacy_sd[prefix + "qkv_gate_proj.weight"] = torch.cat((w_qkv, w_gate), dim=0).contiguous()
+        legacy_sd[prefix + "qkv_gate_proj.bias"] = torch.cat(
+            (torch.zeros(w_qkv.shape[0], dtype=b_gate.dtype), b_gate), dim=0
+        ).contiguous()
+
+    # Confirm the synthetic dict actually contains ONLY packed legacy keys (not split keys)
+    assert any(k.endswith(".attn.qkv_gate_proj.weight") for k in legacy_sd)
+    assert not any(k.endswith(".attn.qkv_proj.weight") for k in legacy_sd)
+    assert not any(k.endswith(".attn.attn_gate_proj.weight") for k in legacy_sd)
+    assert not any(k.endswith(".attn.attn_gate_bias") for k in legacy_sd)
+
+    torch.manual_seed(999)
+    m_loaded = build_model(cfg, load_canon_from_tokenizer=False).eval()
+    m_loaded.load_state_dict(legacy_sd, strict=True)
+
+    # Every split parameter must match m_ref bit-exactly and produce identical logits
+    loaded_sd = m_loaded.state_dict()
+    for qkv_k in qkv_keys:
+        prefix = qkv_k[: -len("qkv_proj.weight")]
+        assert torch.equal(loaded_sd[qkv_k], ref_sd[qkv_k])
+        assert torch.equal(loaded_sd[prefix + "attn_gate_proj.weight"], ref_sd[prefix + "attn_gate_proj.weight"])
+        assert torch.equal(loaded_sd[prefix + "attn_gate_bias"], ref_sd[prefix + "attn_gate_bias"])
+
+    x = torch.randint(2, cfg.vocab_size, (2, 12))
     with torch.no_grad():
-        l1 = m_fused(x, return_logits=True).logits
-        l2 = m_split(x, return_logits=True).logits
-    assert torch.allclose(l1, l2, atol=1e-5), f"max diff {(l1 - l2).abs().max().item()}"
+        l_ref = m_ref(x, return_logits=True).logits
+        l_loaded = m_loaded(x, return_logits=True).logits
+    assert torch.allclose(l_ref, l_loaded, atol=1e-6), f"max diff {(l_ref - l_loaded).abs().max().item()}"
 
 
 # ---------------------------------------------------------------------------
@@ -446,6 +576,138 @@ def test_z0_07_aux_exit_and_lazy_lion_resume_compat():
     assert "exp_avg" in opt2.state[hash_p2]
     assert opt2.state[hash_p2]["exp_avg"].abs().sum().item() > 0.0
 
+    # P0-9: v5 default r_min_sup=0 and exit_weights[0] > 0 must supervise aux_exit=0
+    cfg_r0 = _tiny_v5_cfg(engram_pre_coda_site=True)
+    assert cfg_r0.r_min_sup == 0 and cfg_r0.exit_weights[0] > 0.0
+    m_r0 = build_model(cfg_r0, load_canon_from_tokenizer=False).eval()
+    with torch.no_grad():
+        loss_final_only = m_r0(x, targets=y, deep_supervision="final_only").loss
+        loss_aux_r0 = m_r0(x, targets=y, deep_supervision="stochastic", aux_exit=torch.tensor(0)).loss
+    assert loss_final_only is not None and loss_aux_r0 is not None
+    assert (loss_aux_r0 - loss_final_only).abs().item() > 1e-4, (
+        "aux_exit=0 had no effect under v5 default r_min_sup=0"
+    )
+
+
+def test_z0_07b_hybrid_polar_gradm_found_inf_skip():
+    """B9: HybridPolarGradM must skip weight decay, param update, and momentum bit-exactly when found_inf=True."""
+    torch.manual_seed(31)
+    cfg = _tiny_v5_cfg()
+    m = build_model(cfg, load_canon_from_tokenizer=False)
+    opt = build_optimizer(
+        m,
+        optimizer_name="muon",
+        lr=1e-3,
+        muon_lr=2e-3,
+        weight_decay=0.1,
+        muon_weight_decay=0.1,
+        muon_hybrid_polar=True,
+    )
+    hp_params = [
+        p
+        for g in opt.param_groups
+        if g.get("use_hybrid_polar", False)
+        for p in g["params"]
+    ]
+    assert len(hp_params) > 0, "Expected at least one use_hybrid_polar param group"
+
+    # 1. Warm up 1 finite step so momentum_buffer is non-zero
+    x = torch.randint(2, cfg.vocab_size, (2, 10))
+    y = torch.randint(2, cfg.vocab_size, (2, 10))
+    m(x, targets=y).loss.backward()
+    opt.step(found_inf=torch.tensor(0.0))
+    opt.zero_grad(set_to_none=True)
+
+    w_snap = [p.detach().clone() for p in hp_params]
+    m_snap = [opt.state[p]["momentum_buffer"].detach().clone() for p in hp_params]
+    assert any(mb.abs().sum().item() > 0.0 for mb in m_snap)
+
+    # 2. Inject NaN/Inf gradients and step with found_inf=1.0 -> bit-exact no-op (no WD drift, no NaN leak)
+    for idx, p in enumerate(hp_params):
+        g = torch.randn_like(p)
+        if idx % 2 == 0:
+            g.fill_(float("nan"))
+        else:
+            g.fill_(float("inf"))
+        p.grad = g
+    opt.step(found_inf=torch.tensor(1.0))
+
+    for p, wb, mb in zip(hp_params, w_snap, m_snap):
+        assert torch.equal(p.detach(), wb), "HybridPolarGradM mutated weight on found_inf=1.0!"
+        assert torch.equal(opt.state[p]["momentum_buffer"], mb), (
+            "HybridPolarGradM mutated momentum_buffer on found_inf=1.0!"
+        )
+        assert torch.isfinite(p).all()
+
+    # 3. Direct helper test with bool 0-d tensor found_inf=torch.tensor(True)
+    p_dir = torch.randn(32, 16, requires_grad=True)
+    p_dir.grad = torch.full_like(p_dir, float("nan"))
+    st_dir = {"momentum_buffer": torch.randn_like(p_dir)}
+    w_dir0 = p_dir.detach().clone()
+    m_dir0 = st_dir["momentum_buffer"].clone()
+    hybrid_polar_gradm_step_param(
+        p_dir, st_dir, lr=1e-2, weight_decay=0.1, found_inf=torch.tensor(True)
+    )
+    assert torch.equal(p_dir.detach(), w_dir0)
+    assert torch.equal(st_dir["momentum_buffer"], m_dir0)
+
+
+def test_z0_07c_non_exact_resume_lazy_lion_ema_split_uni():
+    """P0-12c: Non-exact resume with Lazy-Lion + engram_ema_zero_mean=True + engram_split_uni_optim=True must preserve state."""
+    torch.manual_seed(37)
+    cfg = _tiny_v5_cfg(engram_ema_zero_mean=True, engram_split_uni_optim=True)
+    m1 = build_model(cfg, load_canon_from_tokenizer=False)
+    opt1 = build_optimizer(
+        m1,
+        optimizer_name="muon",
+        lr=1e-3,
+        muon_lr=2e-3,
+        weight_decay=0.1,
+        engram_lr_mult=5.0,
+        engram_lazy_lion=True,
+    )
+    x = torch.randint(2, cfg.vocab_size, (2, 12))
+    y = torch.randint(2, cfg.vocab_size, (2, 12))
+    m1(x, targets=y).loss.backward()
+    opt1.step()
+
+    saved_model_sd = copy.deepcopy(m1.state_dict())
+    saved_opt_sd = copy.deepcopy(opt1.state_dict())
+    assert "engram_table.ema_mean_uni" in saved_model_sd
+    assert "engram_table.ema_mean_hash" in saved_model_sd
+    assert "engram_table.ema_steps" in saved_model_sd
+
+    # Build a second optimizer with a DIFFERENT param-group layout (embed_lr_mult=0.5 adds embed_no_decay)
+    # to force the non-exact state migration path in load_optimizer_state_compat.
+    m2 = build_model(cfg, load_canon_from_tokenizer=False)
+    m2.load_state_dict(saved_model_sd, strict=True)
+    opt2 = build_optimizer(
+        m2,
+        optimizer_name="muon",
+        lr=1e-3,
+        muon_lr=2e-3,
+        weight_decay=0.1,
+        engram_lr_mult=5.0,
+        engram_lazy_lion=True,
+        embed_lr_mult=0.5,
+    )
+    assert len(opt2.param_groups) != len(opt1.param_groups)
+
+    status = load_optimizer_state_compat(
+        opt2, saved_opt_sd, m2, saved_model_sd, strict_manifest=True
+    )
+    assert status.startswith("fused_migrated"), f"Expected non-exact migration, got {status!r}"
+    assert "reset=0" in status, f"Unexpected parameter resets during v5 non-exact resume: {status!r}"
+
+    # Verify Lazy-Lion engram_hash momentum and dense AdamW engram_uni moments were preserved
+    hash_p1 = m1.engram_table.engram_hash.weight
+    hash_p2 = m2.engram_table.engram_hash.weight
+    uni_p1 = m1.engram_table.engram_uni.weight
+    uni_p2 = m2.engram_table.engram_uni.weight
+    assert torch.equal(opt2.state[hash_p2]["exp_avg"], opt1.state[hash_p1]["exp_avg"])
+    assert torch.equal(opt2.state[uni_p2]["exp_avg"], opt1.state[uni_p1]["exp_avg"])
+    assert torch.equal(opt2.state[uni_p2]["exp_avg_sq"], opt1.state[uni_p1]["exp_avg_sq"])
+
 
 # ---------------------------------------------------------------------------
 # Z0-08: Exact MiB residency, raw_uni dropout immunity, pRoPE(0.5), HadaSmooth fold, OEC, 5 presets
@@ -519,8 +781,14 @@ def test_z0_08_residency_prope_hadasmooth_oec_and_all_presets():
         mp.center_output_embeddings_()
         opt.zero_grad(set_to_none=True)
 
-    # 6. P1 tournament toggles smoke test (LC-MoA, UnitRMSNorm, Tiered Quad-RBF)
-    c_p1 = _tiny_v5_cfg(use_lc_moa=True, use_unit_rms_norm=True, use_tiered_quad_head=True, tiered_quad_k=64)
+    # 6. P1 tournament toggles smoke test (LC-MoA, UnitRMSNorm, Tiered Quad-RBF with tiered_quad_k % 256 == 0)
+    c_p1 = _tiny_v5_cfg(
+        vocab_size=512,
+        use_lc_moa=True,
+        use_unit_rms_norm=True,
+        use_tiered_quad_head=True,
+        tiered_quad_k=256,
+    )
     m_p1 = build_model(c_p1, load_canon_from_tokenizer=False)
     opt_p1 = build_optimizer(m_p1, optimizer_name="muon", lr=1e-3, muon_lr=2e-3, engram_lazy_lion=True)
     inp = torch.randint(2, c_p1.vocab_size, (2, 12))
@@ -529,6 +797,154 @@ def test_z0_08_residency_prope_hadasmooth_oec_and_all_presets():
     assert out_p1.loss is not None and torch.isfinite(out_p1.loss)
     out_p1.loss.backward()
     opt_p1.step()
+
+
+def test_z0_08b_v5_defaults_and_spelling_bee_persistent_table():
+    """P0-9 + P0-10: v5 defaults set r_min_sup=0, exit_weights[0]>0, use_spelling_bee=False;
+    explicit use_spelling_bee=True + set_spelling_bee_byte_table persists _sb_byte_ids in state_dict."""
+    for preset in (
+        "looped_engram_50m_v5",
+        "looped_engram_50m_v5_iso576",
+        "looped_engram_50m_v5_maxcap_49k",
+        "looped_engram_50m_v5_maxcap_32k",
+        "looped_engram_100m_v5",
+    ):
+        cfg = get_preset_config(preset)
+        assert cfg.r_min_sup == 0, f"{preset}: expected r_min_sup=0, got {cfg.r_min_sup}"
+        assert len(cfg.exit_weights) >= 1 and cfg.exit_weights[0] > 0.0, (
+            f"{preset}: expected nonzero exit_weights[0], got {cfg.exit_weights}"
+        )
+        assert cfg.use_spelling_bee is False, (
+            f"{preset}: expected use_spelling_bee=False by default until UTF-8 table is wired"
+        )
+
+    # Explicitly test use_spelling_bee=True + set_spelling_bee_byte_table(..., persistent=True)
+    torch.manual_seed(41)
+    cfg_sb = _tiny_v5_cfg(use_spelling_bee=True)
+    m_sb = build_model(cfg_sb, load_canon_from_tokenizer=False).eval()
+    byte_table = torch.randint(0, 256, (cfg_sb.vocab_size, 8), dtype=torch.int64)
+    m_sb.set_spelling_bee_byte_table(byte_table)
+
+    sd = m_sb.state_dict()
+    assert "_sb_byte_ids" in sd, "P0-10 regression: _sb_byte_ids missing from state_dict() (persistent=False)"
+    assert torch.equal(sd["_sb_byte_ids"], byte_table)
+
+    # Reload into a fresh model and verify persisted byte table produces identical logits
+    m_sb2 = build_model(cfg_sb, load_canon_from_tokenizer=False).eval()
+    m_sb2.load_state_dict(copy.deepcopy(sd), strict=True)
+    assert torch.equal(m_sb2._sb_byte_ids, byte_table)
+    x = torch.randint(2, cfg_sb.vocab_size, (2, 10))
+    with torch.no_grad():
+        l1 = m_sb(x, return_logits=True).logits
+        l2 = m_sb2(x, return_logits=True).logits
+    assert torch.allclose(l1, l2, atol=1e-6)
+
+
+def test_z0_08c_oec_skip_mut_counter_and_quad_h2_cache_invalidation():
+    """P0-5: OEC center_output_embeddings_(skip=...) bumps _w_mut_counter, invalidates _quad_w_h2_cache,
+    and is a bit-exact no-op when skip=True."""
+    torch.manual_seed(43)
+    cfg = _tiny_v5_cfg(use_oec=True, use_quad_rbf_head=True)
+    m = build_model(cfg, load_canon_from_tokenizer=False).eval()
+    with torch.no_grad():
+        m.tok_emb.weight.add_(0.75)
+
+    # Populate _quad_w_h2_cache before centering (cache activates under no_grad)
+    with torch.no_grad():
+        h2_before = m._quad_weight_h2(torch.float32).clone()
+    assert getattr(m, "_quad_w_h2_cache", None) is not None
+    w_before = m.tok_emb.weight.detach().clone()
+    mut_before = int(getattr(m.tok_emb.weight, "_w_mut_counter", 0))
+
+    # 1. skip=True (bool tensor & float32 1.0 tensor) must be a bit-exact no-op
+    m.center_output_embeddings_(skip=torch.tensor(True))
+    assert torch.equal(m.tok_emb.weight.detach(), w_before), "OEC mutated weights when skip=True"
+    m.center_output_embeddings_(skip=torch.tensor(1.0))
+    assert torch.equal(m.tok_emb.weight.detach(), w_before), "OEC mutated weights when skip=1.0"
+    assert m.tok_emb.weight.float().mean(dim=0).abs().max().item() > 0.5
+
+    # 2. Active centering (skip=False) centers in FP32, bumps _w_mut_counter, and invalidates _quad_w_h2_cache
+    m.center_output_embeddings_(skip=torch.tensor(False))
+    assert m.tok_emb.weight.float().mean(dim=0).abs().max().item() < 1e-6
+    mut_after = int(getattr(m.tok_emb.weight, "_w_mut_counter", 0))
+    assert mut_after > mut_before, (
+        f"P0-5 regression: _w_mut_counter not bumped ({mut_before} -> {mut_after})"
+    )
+
+    with torch.no_grad():
+        h2_after = m._quad_weight_h2(torch.float32)
+        h2_fresh = quad_rbf_weight_h2(m.tok_emb.weight, torch.float32)
+    assert not torch.allclose(h2_before, h2_after, atol=1e-4), (
+        "P0-5 regression: _quad_w_h2_cache returned stale pre-OEC tensor!"
+    )
+    assert torch.allclose(h2_after, h2_fresh, atol=1e-6)
+
+
+def test_z0_08d_unit_rms_norm_preserves_loop_mup_post_norm_scale():
+    """P0-7: UnitRMSNorm applies to pre-norms & final_norm only; post_attn_norm/post_ffn_norm
+    must keep unit_rms=False so Loop-muP init scale 1/(R_ref*sqrt(2*n_core)) is preserved."""
+    # Check both DeltaLoop (post_ffn_norm only in core) and non-DeltaLoop (both post_attn_norm & post_ffn_norm)
+    for use_dl in (True, False):
+        cfg = _tiny_v5_cfg(
+            use_unit_rms_norm=True,
+            loop_mup_r_ref=4,
+            use_deltaloop=use_dl,
+            deltaloop_v5=use_dl,
+        )
+        m = build_model(cfg, load_canon_from_tokenizer=False)
+        expected_core_scale = 1.0 / (cfg.loop_mup_r_ref * math.sqrt(2.0 * cfg.n_core_layers))
+
+        assert m.final_norm.unit_rms is True
+        for blk in (*m.prelude, *m.core, *m.coda):
+            assert blk.attn_norm.unit_rms is True
+            assert blk.ffn_norm.unit_rms is True
+            if blk.post_attn_norm is not None:
+                assert blk.post_attn_norm.unit_rms is False, (
+                    "P0-7 regression: post_attn_norm has unit_rms=True (destroys Loop-muP init scale)"
+                )
+            if blk.post_ffn_norm is not None:
+                assert blk.post_ffn_norm.unit_rms is False, (
+                    "P0-7 regression: post_ffn_norm has unit_rms=True (destroys Loop-muP init scale)"
+                )
+
+        for l_idx, blk in enumerate(m.core):
+            assert blk.post_ffn_norm is not None
+            eff_ffn = blk.post_ffn_norm.effective_weight()
+            assert torch.allclose(
+                eff_ffn, torch.full_like(eff_ffn, expected_core_scale), atol=1e-5
+            ), f"core.{l_idx}.post_ffn_norm effective scale {eff_ffn.mean().item():.4f} != {expected_core_scale:.4f}"
+            if not use_dl:
+                assert blk.post_attn_norm is not None
+                eff_attn = blk.post_attn_norm.effective_weight()
+                assert torch.allclose(
+                    eff_attn, torch.full_like(eff_attn, expected_core_scale), atol=1e-5
+                ), f"core.{l_idx}.post_attn_norm effective scale {eff_attn.mean().item():.4f} != {expected_core_scale:.4f}"
+
+
+def _is_prime_int(n: int) -> bool:
+    if n < 2:
+        return False
+    if n % 2 == 0:
+        return n == 2
+    limit = math.isqrt(n)
+    d = 3
+    while d <= limit:
+        if n % d == 0:
+            return False
+        d += 2
+    return True
+
+
+def test_z0_08e_maxcap_49k_engram_primes_and_mod8():
+    """P0-12d: All 6 Engram table sizes for looped_engram_50m_v5_maxcap_49k must be prime and sum % 8 == 0."""
+    cfg49 = get_preset_config("looped_engram_50m_v5_maxcap_49k")
+    primes = tuple(cfg49.engram_2gram_primes) + tuple(cfg49.engram_3gram_primes)
+    assert primes == (V5_ENGRAM_150M_49K_2GRAM_PRIMES + V5_ENGRAM_150M_49K_3GRAM_PRIMES)
+    assert len(primes) == 6 and len(set(primes)) == 6
+    composites = [p for p in primes if not _is_prime_int(int(p))]
+    assert not composites, f"P0-12d regression: composite 49k Engram sizes found: {composites}"
+    total_rows = sum(int(p) for p in primes)
+    assert total_rows % 8 == 0, f"P0-12d regression: 49k prime sum {total_rows} % 8 == {total_rows % 8} != 0"
 
 
 def test_z0_09_train_py_var_r_and_oec_cli_smoke(tmp_path):
@@ -581,4 +997,124 @@ def test_z0_09_train_py_var_r_and_oec_cli_smoke(tmp_path):
     finally:
         train_mod.get_preset_config = orig_get
     assert isinstance(res, dict) and math.isfinite(res.get("final_train_loss", 0.0))
+
+
+# ---------------------------------------------------------------------------
+# Z0-10: jax_pretrain/train_tpu.py fail-closed v5 guard (pure Python / AST)
+# ---------------------------------------------------------------------------
+
+
+def test_z0_10_tpu_v5_fail_closed_guard_pure_python():
+    """P0-16: jax_pretrain/train_tpu.py must fail closed with ValueError on unsupported v5 flags
+    while keeping 50m_v4 and 100m_v4 untouched (verified via AST/pure-Python without importing JAX)."""
+    tpu_src_path = ROOT / "jax_pretrain" / "train_tpu.py"
+    src = tpu_src_path.read_text(encoding="utf-8")
+    tree = ast.parse(src, filename=str(tpu_src_path))
+
+    # 1. Verify _validate_tpu_supported_config is defined and called right after get_preset_config in main()
+    main_fn = None
+    guard_nodes: list[ast.stmt] = []
+    for node in tree.body:
+        if isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name):
+            if node.target.id == "_TPU_UNSUPPORTED_V5_BOOL_FLAGS":
+                guard_nodes.append(node)
+        elif isinstance(node, ast.Assign):
+            for tgt in node.targets:
+                if isinstance(tgt, ast.Name) and tgt.id == "_TPU_UNSUPPORTED_V5_BOOL_FLAGS":
+                    guard_nodes.append(node)
+        elif isinstance(node, ast.FunctionDef) and node.name == "_validate_tpu_supported_config":
+            guard_nodes.append(node)
+        elif isinstance(node, ast.FunctionDef) and node.name == "main":
+            main_fn = node
+
+    assert len(guard_nodes) == 2, (
+        "Expected _TPU_UNSUPPORTED_V5_BOOL_FLAGS and _validate_tpu_supported_config in jax_pretrain/train_tpu.py"
+    )
+    assert main_fn is not None
+
+    # Confirm main() calls _validate_tpu_supported_config(cfg) immediately after cfg = get_preset_config(...)
+    found_call_after_cfg = False
+    for i in range(len(main_fn.body) - 1):
+        stmt = main_fn.body[i]
+        nxt = main_fn.body[i + 1]
+        is_cfg_assign = (
+            isinstance(stmt, ast.Assign)
+            and any(isinstance(t, ast.Name) and t.id == "cfg" for t in stmt.targets)
+            and isinstance(stmt.value, ast.Call)
+            and isinstance(stmt.value.func, ast.Name)
+            and stmt.value.func.id == "get_preset_config"
+        )
+        is_guard_call = (
+            isinstance(nxt, ast.Expr)
+            and isinstance(nxt.value, ast.Call)
+            and isinstance(nxt.value.func, ast.Name)
+            and nxt.value.func.id == "_validate_tpu_supported_config"
+        )
+        if is_cfg_assign and is_guard_call:
+            found_call_after_cfg = True
+            break
+    assert found_call_after_cfg, (
+        "jax_pretrain/train_tpu.py main() must call _validate_tpu_supported_config(cfg) right after get_preset_config"
+    )
+
+    # 2. Execute extracted pure-Python guard without importing JAX
+    ns: dict[str, object] = {"ModelConfig": ModelConfig}
+    mod = ast.Module(body=guard_nodes, type_ignores=[])
+    ast.fix_missing_locations(mod)
+    exec(compile(mod, str(tpu_src_path), "exec"), ns)
+    validate_fn = ns["_validate_tpu_supported_config"]
+    assert callable(validate_fn)
+
+    # 3. Supported v4 presets MUST pass untouched
+    for v4_preset in ("looped_engram_50m_v4", "looped_engram_100m_v4"):
+        validate_fn(get_preset_config(v4_preset))
+
+    # 4. Every v5 preset MUST fail closed with ValueError
+    for v5_preset in (
+        "looped_engram_50m_v5",
+        "looped_engram_50m_v5_iso576",
+        "looped_engram_50m_v5_maxcap_49k",
+        "looped_engram_50m_v5_maxcap_32k",
+        "looped_engram_100m_v5",
+    ):
+        with pytest.raises(ValueError, match="not yet ported"):
+            validate_fn(get_preset_config(v5_preset))
+
+    # 5. Every individual unsupported v5 flag toggled on top of 50m_v4 MUST raise ValueError
+    individual_bool_flags = (
+        "conformal_g2_stationary",
+        "use_oec",
+        "use_hadasmooth",
+        "use_x0r",
+        "use_depth_attention",
+        "engram_pre_proj_ple",
+        "deltaloop_v5",
+        "use_sink_logit",
+        "use_ssmax",
+        "use_lc_moa",
+        "use_unit_rms_norm",
+        "use_tiered_quad_head",
+        "engram_ema_zero_mean",
+        "coda_free_intermediate_exits",
+    )
+    for flag in individual_bool_flags:
+        cfg_bad = get_preset_config("looped_engram_50m_v4", **{flag: True})
+        with pytest.raises(ValueError, match=flag):
+            validate_fn(cfg_bad)
+
+    # Alias flag use_deltaloop_v5 on a dynamic config object
+    cfg_alias = get_preset_config("looped_engram_50m_v4")
+    setattr(cfg_alias, "use_deltaloop_v5", True)
+    with pytest.raises(ValueError, match="use_deltaloop_v5"):
+        validate_fn(cfg_alias)
+
+    # Fractional prope_fraction (!= 1.0)
+    with pytest.raises(ValueError, match="prope_fraction"):
+        validate_fn(get_preset_config("looped_engram_50m_v4", prope_fraction=0.5))
+
+    # engram_d_uni mismatch (!= 0 and != engram_d_head)
+    with pytest.raises(ValueError, match="engram_d_uni"):
+        validate_fn(get_preset_config("looped_engram_50m_v4", engram_d_uni=32))
+    # Matching engram_d_uni == engram_d_head stays allowed
+    validate_fn(get_preset_config("looped_engram_50m_v4", engram_d_uni=16))
 
