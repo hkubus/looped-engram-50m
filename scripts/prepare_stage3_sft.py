@@ -1246,6 +1246,9 @@ def _finalize_chatml_record(
         if role == "assistant":
             if is_refusal_boilerplate(content):
                 return None
+            # A single assistant turn may carry at most one `####` marker.
+            if content.count("####") > 1:
+                return None
             if drop_step_boilerplate and is_step_boilerplate(content):
                 return None
         if role == "assistant" and has_degenerate_repetition(content):
@@ -2536,6 +2539,25 @@ def _collides_with_eval_chat_smoke_exact(prompt: str) -> bool:
     return str(prompt or "").strip().lower() in _EVAL_SMOKE_EXACT_PROMPTS
 
 
+def _record_leaks_eval_chat_smoke(rec: dict[str, Any]) -> bool:
+    """True when any user turn of a ChatML record leaks an eval_chat_smoke prompt."""
+    msgs = rec.get("messages")
+    if not isinstance(msgs, list):
+        return False
+    system = ""
+    for m in msgs:
+        if not isinstance(m, dict):
+            continue
+        role = str(m.get("role", "")).strip().lower()
+        content = _clean_text(m.get("content"))
+        if role == "system":
+            system = content
+        elif role == "user":
+            if _leaks_eval_chat_smoke(content, system):
+                return True
+    return False
+
+
 _INSTR_LIST_CATEGORIES: tuple[tuple[str, tuple[str, ...]], ...] = (
     ("healthy breakfast options", (
         "oatmeal with fresh berries", "whole grain toast with eggs",
@@ -3785,6 +3807,34 @@ def _normalized_prompt_key(rec: dict[str, Any]) -> Optional[str]:
     return hashlib.sha256("\n".join(user_parts).encode("utf-8")).hexdigest()
 
 
+def _normalized_prompt_keys(rec: dict[str, Any]) -> list[str]:
+    """All normalized prompt keys for a record: each user turn plus the full conversation.
+
+    Capping each individual user turn prevents a single low-entropy opener (e.g.
+    "hi" repeated across many multi-turn conversations) from flooding a stage,
+    while the full-conversation key still caps verbatim duplicate dialogues.
+    """
+    msgs = rec.get("messages")
+    if not isinstance(msgs, list):
+        return []
+    keys: list[str] = []
+    user_parts: list[str] = []
+    for m in msgs:
+        if not isinstance(m, dict):
+            continue
+        if str(m.get("role", "")).strip().lower() == "user":
+            content = strip_task_prompt_wrapper(_clean_text(m.get("content")))
+            norm = normalize_for_contamination(content)
+            if norm:
+                user_parts.append(norm)
+                keys.append("u:" + hashlib.sha256(norm.encode("utf-8")).hexdigest())
+    if user_parts:
+        keys.append(
+            "f:" + hashlib.sha256("\n".join(user_parts).encode("utf-8")).hexdigest()
+        )
+    return keys
+
+
 def _last_user_content(rec: dict[str, Any]) -> str:
     msgs = rec.get("messages")
     if not isinstance(msgs, list):
@@ -4019,10 +4069,13 @@ def build_stage_dataset(
                     reject_reasons["filtered"] += 1
                     continue
                 rec, a_tok, t_tok = out
-                pkey = _normalized_prompt_key(rec)
-                if (
-                    pkey is not None
-                    and prompt_key_counts[pkey] >= _MAX_IDENTICAL_PROMPTS_PER_STAGE
+                if _record_leaks_eval_chat_smoke(rec):
+                    reject_reasons["eval_chat_smoke_leak"] += 1
+                    continue
+                pkeys = _normalized_prompt_keys(rec)
+                if any(
+                    prompt_key_counts[k] >= _MAX_IDENTICAL_PROMPTS_PER_STAGE
+                    for k in pkeys
                 ):
                     reject_reasons["duplicate_prompt"] += 1
                     total_dedup_dropped += 1
@@ -4053,8 +4106,8 @@ def build_stage_dataset(
                 ):
                     total_quota_dropped += 1
                     continue
-                if pkey is not None:
-                    prompt_key_counts[pkey] += 1
+                for k in pkeys:
+                    prompt_key_counts[k] += 1
                 buffer.append((rec, a_tok, t_tok))
                 src_kept += 1
                 src_total_tokens += int(t_tok)
@@ -4833,7 +4886,11 @@ def iter_mc_replay_rows(
             _reject("forbidden_tokens")
             return None
         if append_eos:
-            final_completion = comp_base + eos_suffix if eos_suffix else comp_base
+            # Keep leakage-preserving leading space, but never leave whitespace
+            # immediately before the supervised EOS token.
+            final_completion = (
+                comp_base.rstrip() + eos_suffix if eos_suffix else comp_base
+            )
         else:
             final_completion = completion if had_eos else comp_base
         if eos_suffix and final_completion.count(eos_token) > 1:
