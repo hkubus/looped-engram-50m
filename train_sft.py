@@ -215,6 +215,7 @@ def _truncate_sft_conversation(
     im_end_id: Optional[int] = None,
     newline_ids: Optional[list[int]] = None,
     first_turn_role: Optional[str] = None,
+    flat_sequence: bool = False,
 ) -> tuple[list[int], list[bool]]:
     """Truncate one over-long conversation to <= chunk_len tokens on TURN boundaries.
 
@@ -247,6 +248,22 @@ def _truncate_sft_conversation(
         return ids, mask
     if not any(mask[1:]):
         return [], []
+    # Flat non-ChatML sequences (raw_text / MC replay) have no turn headers:
+    # keep a pure tail window instead of treating ids[0] as a header token and
+    # splicing it ahead of the tail. Callers pass flat_sequence=True for raw
+    # records; the heuristic also catches direct raw_text-style calls.
+    is_flat = bool(flat_sequence) or (
+        not any(tok == im_start_id for tok in ids)
+        and not mask[0]
+        and all(mask[mask.index(True, 1):])
+    )
+    if is_flat:
+        start = max(0, len(ids) - int(chunk_len))
+        out_ids = list(ids[start:])
+        out_mask = list(mask[start:])
+        if out_mask and out_mask[0]:
+            out_mask[0] = False
+        return out_ids, out_mask
     first_sup = mask.index(True, 1)
     last_sup = len(mask) - 1 - mask[::-1].index(True)
     # Turn boundaries: every <|im_start|> opens a new turn.
@@ -521,6 +538,7 @@ def pack_sft_sequences(
         # Optional third element: role of the conversation's first turn (used to
         # pin a system turn 0 across a context gap, P1-5).
         first_role = ex[2] if len(ex) > 2 else None
+        is_raw = bool(ex[3]) if len(ex) > 3 else False
         if not ids:
             continue
         if len(ids) != len(mask):
@@ -532,6 +550,7 @@ def pack_sft_sequences(
             ids, mask = _truncate_sft_conversation(
                 ids, mask, chunk_len, im_start_id,
                 im_end_id=im_end_id, newline_ids=newline_ids, first_turn_role=first_role,
+                flat_sequence=is_raw,
             )
 
         # Ensure index 0 is never supervised regardless of packing position.
@@ -637,6 +656,7 @@ def iter_padded_sft_sequences(
         nonlocal skipped_since_yield
         ids, mask = ex[0], ex[1]
         first_role = ex[2] if len(ex) > 2 else None
+        is_raw = bool(ex[3]) if len(ex) > 3 else False
         if not ids:
             return None
         if len(ids) != len(mask):
@@ -645,6 +665,7 @@ def iter_padded_sft_sequences(
             ids, mask = _truncate_sft_conversation(
                 ids, mask, chunk_len, im_start_id,
                 im_end_id=im_end_id, newline_ids=newline_ids, first_turn_role=first_role,
+                flat_sequence=is_raw,
             )
         # Ensure index 0 is never supervised regardless of position.
         if mask and mask[0]:
@@ -752,7 +773,10 @@ def encode_sft_record(
             return [], []
         if append_replay_eos:
             stop_id = _resolve_special_id(tokenizer, "<|im_end|>", QWEN_IM_END_TOKEN_ID)
-            comp_ids = comp_ids + [int(stop_id)]
+            eos_id = _resolve_special_id(tokenizer, "<|endoftext|>", QWEN_EOT_TOKEN_ID)
+            stop_ids = {int(stop_id), int(eos_id)}
+            if int(comp_ids[-1]) not in stop_ids:
+                comp_ids = comp_ids + [int(stop_id)]
         ids = prompt_ids + comp_ids
         mask = [False] * len(prompt_ids) + [True] * len(comp_ids)
         if not prompt_ids and mask:
@@ -768,8 +792,9 @@ def encode_sft_record(
         mask = [False] + [True] * (len(ids) - 1)
         if append_replay_eos:
             eos_id = _resolve_special_id(tokenizer, "<|endoftext|>", QWEN_EOT_TOKEN_ID)
-            ids = ids + [int(eos_id)]
-            mask = mask + [True]
+            if int(ids[-1]) != int(eos_id):
+                ids = ids + [int(eos_id)]
+                mask = mask + [True]
         return ids, mask
 
     msgs = normalize_messages(record)
@@ -819,6 +844,7 @@ def _sft_record_real_len(
     if not ids:
         return None
     first_role = None
+    is_raw = False
     if isinstance(record, dict):
         is_raw = (
             ("raw_prompt" in record and "raw_completion" in record)
@@ -843,6 +869,7 @@ def _sft_record_real_len(
             im_end_id=im_end_id,
             newline_ids=newline_ids,
             first_turn_role=first_role,
+            flat_sequence=is_raw,
         )
     if mask and mask[0]:
         mask = list(mask)
@@ -1100,6 +1127,7 @@ class PackedSFTStream:
                 # P1-5: thread the first turn's role so truncation can pin a
                 # system turn 0 across a context gap (and never a non-system one).
                 first_role = None
+                is_raw = False
                 if isinstance(rec, dict):
                     is_raw = (
                         ("raw_prompt" in rec and "raw_completion" in rec)
@@ -1110,7 +1138,7 @@ class PackedSFTStream:
                         msgs = normalize_messages(rec)
                         if msgs:
                             first_role = str(msgs[0].get("role", "")).strip().lower()
-                yield ids, mask, first_role
+                yield ids, mask, first_role, is_raw
 
         if self.pack:
             self._pack_iter = pack_sft_sequences(
@@ -1477,6 +1505,7 @@ def _effective_lr_step(
     total_steps: int,
     tokens_after_step: int,
     max_tokens: int,
+    max_steps: int = 0,
 ) -> int:
     """Return the LR schedule step index using max(step_progress, token_progress).
 
@@ -1484,11 +1513,15 @@ def _effective_lr_step(
     token progress is projected AFTER the current step so a --max-tokens
     termination always reaches token_progress=1.0 and anneals WSD fully to
     min_lr, even if real tokens/step fluctuates or the persisted total_steps is
-    stale. Floored to an integer index so warmup can never exceed 1.0x base lr.
+    stale. When `--max-steps > 0` is the explicit step budget, token progress is
+    ignored so a preset --max-tokens value cannot decay WSD prematurely. Floored
+    to an integer index so warmup can never exceed 1.0x base lr.
     """
     denom = max(1, int(total_steps) - 1)
     step_progress = min(1.0, max(0.0, float(step_index) / denom))
-    if int(max_tokens or 0) > 0:
+    if int(max_steps or 0) > 0:
+        progress = step_progress
+    elif int(max_tokens or 0) > 0:
         token_progress = min(
             1.0,
             max(0.0, float(tokens_after_step) / float(int(max_tokens))),
@@ -1562,6 +1595,64 @@ def apply_l2_sp_anchor_grad(
     return n_applied
 
 
+def _extend_loop_slots_on_model(
+    model: torch.nn.Module,
+    cfg_obj: ModelConfig,
+    prev_max_trained: int,
+    target_max: int,
+) -> None:
+    """Warm-start newly unlocked loop slots from the last trained slot.
+
+    Mirrors train_grpo._extend_loop_slots_on_model: copies loop_step_emb,
+    loop_attn_scales, loop_ffn_scales, v_res_lambdas and optional engram
+    loop_gate_bias / loop_gate_temp into slots [prev_max_trained, target_max)
+    and clamps cfg.max_trained_loops to cfg.max_loops.
+    """
+    if not getattr(cfg_obj, "is_looped", False):
+        return
+    if prev_max_trained >= 1 and int(target_max) > int(prev_max_trained):
+        loop_step_emb = getattr(model, "loop_step_emb", None)
+        loop_attn_scales = getattr(model, "loop_attn_scales", None)
+        loop_ffn_scales = getattr(model, "loop_ffn_scales", None)
+        v_res_lambdas = getattr(model, "v_res_lambdas", None)
+        engram_core_gate = getattr(model, "engram_core_gate", None)
+        loop_gate_bias = (
+            getattr(engram_core_gate, "loop_gate_bias", None)
+            if engram_core_gate is not None
+            else None
+        )
+        loop_gate_temp = (
+            getattr(engram_core_gate, "loop_gate_temp", None)
+            if engram_core_gate is not None
+            else None
+        )
+        with torch.no_grad():
+            src_idx = int(prev_max_trained) - 1
+            slot_end = min(int(target_max), int(cfg_obj.max_loops))
+            for slot in range(int(prev_max_trained), slot_end):
+                for tensor in (
+                    loop_step_emb.weight if loop_step_emb is not None else None,
+                    loop_attn_scales,
+                    loop_ffn_scales,
+                    v_res_lambdas,
+                    loop_gate_bias,
+                    loop_gate_temp,
+                ):
+                    if (
+                        tensor is not None
+                        and src_idx < tensor.shape[0]
+                        and slot < tensor.shape[0]
+                    ):
+                        tensor[slot].copy_(tensor[src_idx])
+    trained_loops = max(
+        int(getattr(cfg_obj, "max_trained_loops", 0) or 0),
+        min(int(target_max), int(cfg_obj.max_loops)),
+    )
+    cfg_obj.max_trained_loops = trained_loops
+    if hasattr(model, "cfg") and getattr(model, "cfg", None) is not None:
+        model.cfg.max_trained_loops = trained_loops
+
+
 def _build_frozen_ref_model_from_ckpt(
     ckpt_path: str | Path,
     *,
@@ -1569,15 +1660,38 @@ def _build_frozen_ref_model_from_ckpt(
     strict_load: bool = False,
     engram_dropout: float = 0.0,
     cfg_override: Optional[dict[str, Any]] = None,
+    loop_max: Optional[int] = None,
+    args: Optional[argparse.Namespace] = None,
 ) -> torch.nn.Module:
     payload = _safe_torch_load(Path(ckpt_path), map_location="cpu", strict=strict_load)
+    # Default to the reference checkpoint's OWN config (not the student's
+    # effective config) so CLI overrides on the student are never forced onto
+    # the frozen reference. Callers may still pass cfg_override explicitly.
     cfg = ModelConfig.from_dict(
         cfg_override if cfg_override is not None else payload["config"]
     )
     cfg.engram_dropout = float(engram_dropout)
+    if args is not None:
+        if hasattr(args, "sdpa_backend"):
+            cfg.sdpa_backend = str(args.sdpa_backend)
+        if hasattr(args, "no_fused_ops"):
+            cfg.use_fused_ops = not bool(args.no_fused_ops)
     ref = build_model(cfg, load_canon_from_tokenizer=False)
     ref.load_state_dict(_strip_wrapper_prefixes(dict(payload["model_state_dict"])), strict=True)
+    if loop_max is not None and bool(getattr(cfg, "is_looped", False)):
+        ref_prev_max = (
+            int(cfg.max_trained_loops)
+            if int(getattr(cfg, "max_trained_loops", 0) or 0) > 0
+            else int(getattr(cfg, "default_num_loops", 1))
+        )
+        if int(loop_max) > ref_prev_max:
+            _extend_loop_slots_on_model(ref, cfg, ref_prev_max, int(loop_max))
     ref.set_grad_checkpointing("none")
+    if args is not None:
+        if hasattr(args, "sdpa_backend"):
+            ref.set_sdpa_backend(str(args.sdpa_backend))
+        if hasattr(args, "no_fused_ops"):
+            ref.set_fused_ops(not bool(args.no_fused_ops))
     ref.eval()
     for p in ref.parameters():
         p.requires_grad_(False)
@@ -1686,6 +1800,8 @@ def compute_kl_anchor_loss(
     device: Optional[torch.device] = None,
     doc_boundary_token_ids: Optional[tuple[int, ...]] = None,
     attention_mask: Optional[torch.Tensor] = None,
+    exclude_special_tokens: bool = False,
+    exclude_special_token_ids: Optional[Iterable[int]] = None,
 ) -> torch.Tensor:
     """Functional top-K KL anchor from a frozen reference model (B1 KL-SFT).
 
@@ -1698,6 +1814,15 @@ def compute_kl_anchor_loss(
     raw_student = unwrap_model(model)
     raw_ref = unwrap_model(ref_model)
     dev = x.device if device is None else device
+    exclude_ids: set[int] = set()
+    if exclude_special_token_ids is not None:
+        exclude_ids = {int(t) for t in exclude_special_token_ids}
+    elif exclude_special_tokens:
+        exclude_ids = {
+            int(QWEN_IM_END_TOKEN_ID),
+            int(QWEN_IM_START_TOKEN_ID),
+            int(QWEN_EOT_TOKEN_ID),
+        }
     with torch.no_grad():
         kw: dict[str, Any] = {
             "return_logits": False,
@@ -1714,6 +1839,11 @@ def compute_kl_anchor_loss(
         if ref_out.final_hidden is None:
             raise ValueError("KL anchor reference model did not return final_hidden")
         valid = y != -100
+        if exclude_ids:
+            excluded = torch.zeros_like(valid)
+            for tid in exclude_ids:
+                excluded |= y == int(tid)
+            valid = valid & ~excluded
         t_idx, t_lp = _chunked_teacher_topk_logprobs(
             raw_ref,
             ref_out.final_hidden,
@@ -2474,6 +2604,15 @@ def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
         choices=["forward", "reverse", "jsd"],
     )
     p.add_argument("--kl-anchor-top-k", type=int, default=32)
+    p.add_argument(
+        "--kl-anchor-exclude-special-tokens",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Exclude ChatML/stop special token targets (<|im_end|>, <|im_start|>, "
+             "<|endoftext|>) from the KL-anchor loss mask so anchoring never fights "
+             "stop-token termination (default: True; use --no-kl-anchor-exclude-special-tokens "
+             "to opt out)",
+    )
     p.add_argument(
         "--pref-mode",
         type=str,
@@ -3377,76 +3516,11 @@ def train_sft(
         req_min_loops = int(lr_saved.get("min", 0))
         req_max_loops = int(lr_saved.get("max", 0))
     loop_min, loop_max = resolve_loop_range(cfg, req_min_loops, req_max_loops)
-    if cfg.is_looped:
-        prev_max_trained = (
-            cfg.max_trained_loops if cfg.max_trained_loops > 0 else cfg.default_num_loops
-        )
-        if loop_max > prev_max_trained:
-            # Warm-start newly unlocked loop conditioning slots from last trained slot
-            # so Stage 3 doesn't inject untrained random noise vectors into a pretrained backbone.
-            # Guard against v2 fourier_film models where loop_step_emb is None.
-            loop_step_emb = getattr(model, "loop_step_emb", None)
-            loop_attn_scales = getattr(model, "loop_attn_scales", None)
-            loop_ffn_scales = getattr(model, "loop_ffn_scales", None)
-            v_res_lambdas = getattr(model, "v_res_lambdas", None)
-            engram_core_gate = getattr(model, "engram_core_gate", None)
-            loop_gate_bias = (
-                getattr(engram_core_gate, "loop_gate_bias", None)
-                if engram_core_gate is not None
-                else None
-            )
-            loop_gate_temp = (
-                getattr(engram_core_gate, "loop_gate_temp", None)
-                if engram_core_gate is not None
-                else None
-            )
-            if prev_max_trained >= 1:
-                with torch.no_grad():
-                    src_idx = prev_max_trained - 1
-                    for slot in range(prev_max_trained, min(loop_max, cfg.max_loops)):
-                        if (
-                            loop_step_emb is not None
-                            and src_idx < loop_step_emb.weight.shape[0]
-                            and slot < loop_step_emb.weight.shape[0]
-                        ):
-                            loop_step_emb.weight[slot].copy_(loop_step_emb.weight[src_idx])
-                        if (
-                            loop_attn_scales is not None
-                            and src_idx < loop_attn_scales.shape[0]
-                            and slot < loop_attn_scales.shape[0]
-                        ):
-                            loop_attn_scales[slot].copy_(loop_attn_scales[src_idx])
-                        if (
-                            loop_ffn_scales is not None
-                            and src_idx < loop_ffn_scales.shape[0]
-                            and slot < loop_ffn_scales.shape[0]
-                        ):
-                            loop_ffn_scales[slot].copy_(loop_ffn_scales[src_idx])
-                        if (
-                            v_res_lambdas is not None
-                            and src_idx < v_res_lambdas.shape[0]
-                            and slot < v_res_lambdas.shape[0]
-                        ):
-                            v_res_lambdas[slot].copy_(v_res_lambdas[src_idx])
-                        if (
-                            loop_gate_bias is not None
-                            and src_idx < loop_gate_bias.shape[0]
-                            and slot < loop_gate_bias.shape[0]
-                        ):
-                            loop_gate_bias[slot].copy_(loop_gate_bias[src_idx])
-                        if (
-                            loop_gate_temp is not None
-                            and src_idx < loop_gate_temp.shape[0]
-                            and slot < loop_gate_temp.shape[0]
-                        ):
-                            loop_gate_temp[slot].copy_(loop_gate_temp[src_idx])
-            # P1-13: clamp to cfg.max_loops. fourier_film configs may train with
-            # loop_max > max_loops (resolve_loop_range allows it), but saving
-            # max_trained_loops > max_loops makes the checkpoint fail ModelConfig
-            # from_dict validation ("must be in [0, max_loops]") on reload.
-            trained_loops = min(loop_max, int(cfg.max_loops))
-            cfg.max_trained_loops = trained_loops
-            model.cfg.max_trained_loops = trained_loops
+    prev_max_trained = (
+        (cfg.max_trained_loops if cfg.max_trained_loops > 0 else cfg.default_num_loops)
+        if cfg.is_looped
+        else 0
+    )
 
     model.set_grad_checkpointing(ckpt_mode)
     model.set_sdpa_backend(args.sdpa_backend)
@@ -3478,6 +3552,11 @@ def train_sft(
             n_refreshed = refresh_fp8_weights(model)
             if n_refreshed:
                 print(f"[sft-fp8] refreshed {n_refreshed} cached weight(s) after load_state_dict", flush=True)
+    if cfg.is_looped and loop_max > prev_max_trained:
+        # Warm-start newly unlocked loop conditioning slots from the last trained
+        # slot. Run AFTER any deferred --fp8 load_state_dict so loading the
+        # checkpoint cannot clobber the extended slots.
+        _extend_loop_slots_on_model(model, cfg, prev_max_trained, loop_max)
     # FP8 provenance persisted into every checkpoint this run writes (recipe + the
     # resolved fp8_ce flag) so resumes and cooldown transitions stay auditable.
     sft_fp8_meta = {
@@ -3548,6 +3627,20 @@ def train_sft(
     kl_anchor_ref: Optional[torch.nn.Module] = None
     kl_anchor_ckpt = str(getattr(args, "kl_anchor_ckpt", "") or "")
     kl_anchor_every = max(1, int(getattr(args, "kl_anchor_every", 1)))
+    kl_anchor_exclude_special_tokens = bool(
+        getattr(args, "kl_anchor_exclude_special_tokens", True)
+    )
+    kl_anchor_exclude_token_ids: tuple[int, ...] = ()
+    if kl_anchor_exclude_special_tokens:
+        kl_anchor_exclude_token_ids = tuple(
+            sorted(
+                {
+                    _resolve_special_id(tokenizer, "<|im_end|>", QWEN_IM_END_TOKEN_ID),
+                    _resolve_special_id(tokenizer, "<|im_start|>", QWEN_IM_START_TOKEN_ID),
+                    _resolve_special_id(tokenizer, "<|endoftext|>", QWEN_EOT_TOKEN_ID),
+                }
+            )
+        )
     if (
         kl_anchor_weight > 0.0
         and str(getattr(args, "loopcd_mode", "none") or "none") != "none"
@@ -3560,20 +3653,16 @@ def train_sft(
     if kl_anchor_weight > 0.0:
         if not kl_anchor_ckpt:
             raise ValueError("--kl-anchor-weight > 0 requires --kl-anchor-ckpt")
-        # Exact parity at step 0: both student and reference use dropout 0.0
-        # and the reference is built from the effective student config
-        # (post-override conformal/loop decay, max_trained_loops, loopcd policy).
-        cfg.engram_dropout = 0.0
-        if getattr(model, "engram_table", None) is not None:
-            model.engram_table.dropout.p = 0.0
-        if getattr(unwrap_model(model), "cfg", None) is not None:
-            unwrap_model(model).cfg.engram_dropout = 0.0
+        # Load the frozen reference from its OWN checkpoint config (with loop-slot
+        # warm-start when extending max_trained_loops) and disable dropout only
+        # on the reference. The student keeps its configured engram_dropout.
         kl_anchor_ref = _build_frozen_ref_model_from_ckpt(
             kl_anchor_ckpt,
             device=device,
             strict_load=strict_load,
             engram_dropout=0.0,
-            cfg_override=cfg.to_dict(),
+            loop_max=loop_max,
+            args=args,
         )
         print(
             f"[sft] KL anchor active: weight={kl_anchor_weight} "
@@ -3581,7 +3670,10 @@ def train_sft(
             f"effective_weight={kl_anchor_weight * kl_anchor_every} "
             f"mode={getattr(args, 'kl_anchor_mode', 'forward')} "
             f"top_k={int(getattr(args, 'kl_anchor_top_k', 32))} "
-            f"ref={kl_anchor_ckpt} cfg_parity=student_enabled dropout=0.0",
+            f"ref={kl_anchor_ckpt} ref_cfg=checkpoint "
+            f"student_dropout={float(getattr(cfg, 'engram_dropout', 0.0))} "
+            f"ref_dropout=0.0 "
+            f"exclude_special_tokens={kl_anchor_exclude_special_tokens}",
             flush=True,
         )
 
@@ -3680,14 +3772,6 @@ def train_sft(
 
     pack_mode = bool(getattr(args, "pack", False))
     pref_mode = str(getattr(args, "pref_mode", "none") or "none")
-    if pref_mode != "none":
-        # Preference scoring must match the eval/dropout-0 reference semantics.
-        cfg.engram_dropout = 0.0
-        raw_pref_model = unwrap_model(model)
-        if getattr(raw_pref_model, "engram_table", None) is not None:
-            raw_pref_model.engram_table.dropout.p = 0.0
-        if getattr(raw_pref_model, "cfg", None) is not None:
-            raw_pref_model.cfg.engram_dropout = 0.0
     doc_mask_active = bool(getattr(cfg, "use_eot_doc_mask", False))
     if pack_mode and not doc_mask_active:
         warnings.warn(
@@ -3925,13 +4009,6 @@ def train_sft(
     )
 
     model.train()
-    if pref_mode != "none":
-        # Score policy and reference with dropout disabled (eval) so DPO margin is
-        # exactly zero at step 0 and SimPO/ORPO see no independent dropout noise.
-        model.eval()
-        raw_pref_model = unwrap_model(model)
-        if getattr(raw_pref_model, "engram_table", None) is not None:
-            raw_pref_model.engram_table.dropout.p = 0.0
     t_log = time.perf_counter()
     tokens_since_log = 0
     loss_history: list[float] = []
@@ -4010,7 +4087,8 @@ def train_sft(
                     device=device,
                     strict_load=strict_load,
                     engram_dropout=0.0,
-                    cfg_override=cfg.to_dict(),
+                    loop_max=loop_max,
+                    args=args,
                 )
                 pref_ref_source = pref_ref_ckpt_s
             else:
@@ -4022,14 +4100,15 @@ def train_sft(
                 pref_ref_source = "initial_policy"
             print(
                 f"[sft-pref] mode=dpo beta={pref_beta} sft_weight={pref_sft_weight} "
-                f"ref={pref_ref_source} dropout=0.0 eval=true",
+                f"ref={pref_ref_source} ref_dropout=0.0 ref_eval=true "
+                f"student_dropout={float(getattr(cfg, 'engram_dropout', 0.0))}",
                 flush=True,
             )
         elif pref_mode_s != "none":
             print(
                 f"[sft-pref] mode={pref_mode_s} beta={pref_beta} gamma={pref_gamma} "
                 f"sft_weight={pref_sft_weight} lambda={pref_lambda} "
-                f"dropout=0.0 eval=true",
+                f"student_dropout={float(getattr(cfg, 'engram_dropout', 0.0))}",
                 flush=True,
             )
         doc_boundary_kw = (
@@ -4129,6 +4208,14 @@ def train_sft(
                 "top_k": int(kl_anchor_top_k),
                 "ckpt": str(kl_anchor_ckpt),
                 "active": bool(kl_anchor_active),
+                "exclude_special_tokens": bool(kl_anchor_exclude_special_tokens),
+                "exclude_token_ids": [
+                    int(x) for x in kl_anchor_exclude_token_ids
+                ],
+                "student_dropout": float(
+                    getattr(cfg, "engram_dropout", 0.0)
+                ),
+                "ref_dropout": 0.0,
                 "dropout": 0.0,
             }
             meta.update(
@@ -4149,6 +4236,10 @@ def train_sft(
                     "lambda": float(pref_lambda),
                     "ref_ckpt": str(pref_ref_ckpt_s),
                     "ref_source": str(pref_ref_source),
+                    "student_dropout": float(
+                        getattr(cfg, "engram_dropout", 0.0)
+                    ),
+                    "ref_dropout": 0.0,
                     "dropout": 0.0,
                     "eval": True,
                     "logprob_chunk_size": int(pref_logprob_chunk_size),
@@ -4211,9 +4302,11 @@ def train_sft(
                 last_consumed_state = prefetcher.state_dict()
 
             # LR schedule progress advances with max(step_progress, token_progress)
-            # when --max-tokens is active. Project this step's real tokens (already
-            # consumed from the prefetcher above) so the final budget step reaches
-            # token_progress=1.0 and WSD anneals exactly to min_lr.
+            # when --max-tokens is the active budget. Project this step's real
+            # tokens (already consumed from the prefetcher above) so the final
+            # budget step reaches token_progress=1.0 and WSD anneals exactly to
+            # min_lr. When --max-steps > 0 is the explicit budget, ignore the
+            # preset --max-tokens so WSD does not decay prematurely.
             if pack_mode:
                 tokens_after_step = tokens_seen + tokens_per_step
             else:
@@ -4225,6 +4318,7 @@ def train_sft(
                 total_steps,
                 tokens_after_step,
                 int(args.max_tokens or 0),
+                max_steps=int(getattr(args, "max_steps", 0) or 0),
             )
             lr_mult = get_lr_multiplier(
                 args.lr_schedule,
@@ -4246,8 +4340,9 @@ def train_sft(
             step_exit_losses_last: list[torch.Tensor] = []
             step_micro_loops: list[int] = []
             step_margin_rank_raw = 0.0
-            step_kl_anchor_loss = 0.0
-            step_kl_anchor_weighted = 0.0
+            step_kl_anchor_loss_sum = 0.0
+            step_kl_anchor_mb_weight_sum = 0.0
+            step_kl_anchor_weight_effective = 0.0
             step_kl_anchor_grad_norm = 0.0
             step_kl_anchor_applied = 0
 
@@ -4421,8 +4516,12 @@ def train_sft(
                         torch.compiler.cudagraph_mark_step_begin()
 
                     mb_weight = n_valid_mb / step_valid_total
+                    # Gate on the OPTIMIZER step (not per-microbatch index): on an
+                    # active KL step every microbatch contributes KL scaled by
+                    # kl_anchor_every * mb_weight * kl_anchor_weight, giving an
+                    # average per-step weight of kl_anchor_weight.
                     apply_kl_anchor = (
-                        kl_anchor_active and (global_micro % kl_anchor_every == 0)
+                        kl_anchor_active and (step % kl_anchor_every == 0)
                     )
                     if deep_supervision == "stochastic":
                         sd_active = aux_exit_idx >= 0
@@ -4484,17 +4583,22 @@ def train_sft(
                                 chunk_size=min(int(cfg.ce_chunk_size), 1024),
                                 device=device,
                                 doc_boundary_token_ids=doc_boundary_kw,
+                                exclude_special_tokens=kl_anchor_exclude_special_tokens,
+                                exclude_special_token_ids=(
+                                    kl_anchor_exclude_token_ids
+                                    if kl_anchor_exclude_special_tokens
+                                    else None
+                                ),
                             )
                             anchor_eff_w = (
                                 kl_anchor_weight * float(kl_anchor_every)
                             )
                             loss = loss + anchor_loss * mb_weight * anchor_eff_w
-                            step_kl_anchor_loss += (
+                            step_kl_anchor_loss_sum += (
                                 float(anchor_loss.detach().float()) * float(mb_weight)
                             )
-                            step_kl_anchor_weighted += float(
-                                (anchor_loss * mb_weight * anchor_eff_w).detach()
-                            )
+                            step_kl_anchor_mb_weight_sum += float(mb_weight)
+                            step_kl_anchor_weight_effective = float(anchor_eff_w)
                             step_kl_anchor_applied += 1
                             if is_log_step and anchor_loss.requires_grad:
                                 anchor_grad_loss = anchor_loss
@@ -4631,6 +4735,11 @@ def train_sft(
                     round(float(t.detach().float().item()), 4)
                     for t in step_exit_losses_last
                 ]
+                kl_anchor_loss_metric = (
+                    step_kl_anchor_loss_sum / step_kl_anchor_mb_weight_sum
+                    if step_kl_anchor_mb_weight_sum > 0.0
+                    else 0.0
+                )
                 rec = {
                     "step": step,
                     "tokens_seen": tokens_seen,
@@ -4660,12 +4769,12 @@ def train_sft(
                         else None
                     ),
                     "kl_anchor_loss": (
-                        round(step_kl_anchor_loss, 4)
+                        round(kl_anchor_loss_metric, 4)
                         if kl_anchor_active
                         else None
                     ),
                     "kl_anchor_weight_effective": (
-                        round(step_kl_anchor_weighted, 4)
+                        round(step_kl_anchor_weight_effective, 4)
                         if kl_anchor_active
                         else None
                     ),
