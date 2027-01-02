@@ -2485,7 +2485,21 @@ def chunked_topk_kd_loss_multi(
             (E,), x_all.device, x_all, weight, teacher_topk_logits, bias, q_all, weight_h2, c_det
         )
         return z_tot, z_kl, z_ce
-    if use_quad and (weight_h2 is None or (weight.requires_grad and not weight_h2.requires_grad)):
+    _per_exit_triton = False
+    if (
+        mode in ("auto", "triton")
+        and not teacher_needs_grad
+        and not abkd_mode
+        and (weight_h2 is None or not weight_h2.requires_grad)
+    ):
+        from triton_kd import should_use_triton_kd
+
+        _per_exit_triton = mode == "triton" or should_use_triton_kd(x_all[0], weight, bias=bias)
+    if (
+        use_quad
+        and not _per_exit_triton
+        and (weight_h2 is None or (weight.requires_grad and not weight_h2.requires_grad))
+    ):
         weight_h2 = quad_rbf_weight_h2(weight, q_all.dtype)
     totals = []
     kls = []
@@ -2506,7 +2520,7 @@ def chunked_topk_kd_loss_multi(
             teacher_logZ=(teacher_logZ[e] if per_exit_logz else teacher_logZ),
             kl_mode=kl_mode,
             skew_alpha=skew_alpha,
-            backend="chunked",
+            backend=mode,
             bias=bias,
             quad_emb=q_all[e] if use_quad else None,
             weight_h2=weight_h2,

@@ -1394,6 +1394,30 @@ def _is_engram_ple_param(
     return n.endswith(_ENGRAM_PLE_FALLBACK_SUFFIXES)
 
 
+def resolve_engram_uni_lr_mult(
+    engram_lr_mult: float,
+    engram_uni_lr_mult: Optional[float] = None,
+) -> float:
+    """Resolve effective LR multiplier for `engram_table.engram_uni.weight` (P0-14).
+
+    When `engram_uni_lr_mult is None`:
+      - `engram_lr_mult <= 0.0` -> `0.0` (frozen alongside `engram_hash`)
+      - `0.0 < engram_lr_mult < 1.0` -> `min(1.0, engram_lr_mult)` (damped SFT never leaks 1.0x)
+      - `engram_lr_mult >= 1.0` -> `1.0` (dense unigram stays at 1.0x backbone LR)
+    """
+    if engram_uni_lr_mult is not None:
+        val = float(engram_uni_lr_mult)
+        if val < 0.0:
+            raise ValueError(f"engram_uni_lr_mult must be >= 0, got {engram_uni_lr_mult}")
+        return val
+    e_mult = float(engram_lr_mult)
+    if e_mult <= 0.0:
+        return 0.0
+    if e_mult < 1.0:
+        return min(1.0, e_mult)
+    return 1.0
+
+
 def build_optimizer(
     model: nn.Module,
     optimizer_name: str = "adamw",
@@ -1418,6 +1442,7 @@ def build_optimizer(
     engram_ple_lr_mult: float = 1.0,
     loop_ctrl_lr_mult: float = 1.0,
     muon_hybrid_polar: bool = False,
+    engram_uni_lr_mult: Optional[float] = None,
 ) -> torch.optim.Optimizer:
     """Build either AdamW or Muon+AdamW hybrid optimizer with clean param groups.
 
@@ -1454,10 +1479,15 @@ def build_optimizer(
     use_loop_ctrl_group = float(loop_ctrl_lr_mult) != 1.0
     ple_param_ids = _engram_ple_param_ids(model) if use_ple_group else set()
     split_engram_uni = bool(getattr(getattr(model, "cfg", None), "engram_split_uni_optim", False))
+    eff_engram_uni_lr_mult = resolve_engram_uni_lr_mult(engram_lr_mult, engram_uni_lr_mult)
+    use_engram_uni_group = (engram_uni_lr_mult is not None) or (
+        split_engram_uni and eff_engram_uni_lr_mult != 1.0
+    )
     if opt_name == "adamw":
         decay_params: list[nn.Parameter] = []
         no_decay_params: list[nn.Parameter] = []
         engram_table_params: list[nn.Parameter] = []
+        engram_uni_params: list[nn.Parameter] = []
         embed_params: list[nn.Parameter] = []
         embed_decay_params: list[nn.Parameter] = []
         engram_ple_params: list[nn.Parameter] = []
@@ -1468,9 +1498,14 @@ def build_optimizer(
                 continue
             name = _strip_orig_mod(raw_name)
             if name.startswith("engram_table."):
-                if split_engram_uni and name == "engram_table.engram_uni.weight":
-                    # B5 fix: dense unigram table gets 1x LR + weight_decay (never 5x sparse hash LR).
-                    decay_params.append(p)
+                if name == "engram_table.engram_uni.weight":
+                    if use_engram_uni_group:
+                        engram_uni_params.append(p)
+                    elif split_engram_uni:
+                        # B5 fix: dense unigram table gets 1x LR + weight_decay (never 5x sparse hash LR).
+                        decay_params.append(p)
+                    else:
+                        engram_table_params.append(p)
                 else:
                     engram_table_params.append(p)
             elif use_ple_group and _is_engram_ple_param(name, p, ple_param_ids):
@@ -1570,6 +1605,19 @@ def build_optimizer(
                     "lazy_lion": False,
                 }
             )
+        if engram_uni_params:
+            groups.append(
+                {
+                    "name": "engram_uni",
+                    "params": engram_uni_params,
+                    "lr": lr * eff_engram_uni_lr_mult,
+                    "base_lr": lr * eff_engram_uni_lr_mult,
+                    "weight_decay": 0.0 if eff_engram_uni_lr_mult == 0.0 else float(weight_decay),
+                    "use_muon": False,
+                    "row_sparse": False,
+                    "lazy_lion": False,
+                }
+            )
         if engram_table_params:
             groups.append(
                 {
@@ -1659,6 +1707,7 @@ def build_optimizer(
         adam_decay_params: list[nn.Parameter] = []
         adam_no_decay_params: list[nn.Parameter] = []
         engram_table_params = []
+        engram_uni_params = []
         embed_params: list[nn.Parameter] = []
         embed_decay_params: list[nn.Parameter] = []
         engram_ple_params: list[nn.Parameter] = []
@@ -1669,9 +1718,14 @@ def build_optimizer(
                 continue
             name = _strip_orig_mod(raw_name)
             if name.startswith("engram_table."):
-                if split_engram_uni and name == "engram_table.engram_uni.weight":
-                    # B5 fix: dense unigram table gets 1x LR + weight_decay in AdamW (not Lazy Lion / 5x).
-                    adam_decay_params.append(p)
+                if name == "engram_table.engram_uni.weight":
+                    if use_engram_uni_group:
+                        engram_uni_params.append(p)
+                    elif split_engram_uni:
+                        # B5 fix: dense unigram table gets 1x LR + weight_decay in AdamW (not Lazy Lion / 5x).
+                        adam_decay_params.append(p)
+                    else:
+                        engram_table_params.append(p)
                 else:
                     engram_table_params.append(p)
             elif use_ple_group and _is_engram_ple_param(name, p, ple_param_ids):
@@ -1797,6 +1851,19 @@ def build_optimizer(
                     "row_sparse": False,
                 }
             )
+        if engram_uni_params:
+            groups.append(
+                {
+                    "name": "engram_uni",
+                    "params": engram_uni_params,
+                    "lr": lr * eff_engram_uni_lr_mult,
+                    "base_lr": lr * eff_engram_uni_lr_mult,
+                    "weight_decay": 0.0 if eff_engram_uni_lr_mult == 0.0 else float(weight_decay),
+                    "use_muon": False,
+                    "row_sparse": False,
+                    "lazy_lion": False,
+                }
+            )
         if engram_table_params:
             groups.append(
                 {
@@ -1843,6 +1910,7 @@ def _partition_saved_param_names(
     ple_param_names: Optional[set[str]] = None,
     exclude_names: Optional[set[str]] = None,
     split_engram_uni: bool = False,
+    use_engram_uni_group: bool = False,
 ) -> dict[str, list[tuple[str, torch.Tensor]]]:
     """Reconstruct build_optimizer param-group membership for a saved state_dict."""
     _buffer_suffixes = (
@@ -1881,8 +1949,13 @@ def _partition_saved_param_names(
             or (legacy_emb_proj_no_decay and _is_legacy_emb_proj_no_decay(name))
         )
         if name.startswith("engram_table."):
-            if split_engram_uni and name == "engram_table.engram_uni.weight":
-                gname = "adamw_decay" if is_muon else "backbone_decay"
+            if name == "engram_table.engram_uni.weight":
+                if use_engram_uni_group:
+                    gname = "engram_uni"
+                elif split_engram_uni:
+                    gname = "adamw_decay" if is_muon else "backbone_decay"
+                else:
+                    gname = "engram_tables"
             else:
                 gname = "engram_tables"
         elif use_ple_group and (
@@ -2239,6 +2312,7 @@ def load_optimizer_state_compat(
         saved_has_embed_decay = "embed_decay" in saved_group_names
         saved_has_ple = "engram_ple" in saved_group_names
         saved_has_loop_ctrl = "loop_ctrl" in saved_group_names
+        saved_has_engram_uni = "engram_uni" in saved_group_names
         ple_ids = _engram_ple_param_ids(model)
         ple_names = {
             _strip_orig_mod(name)
@@ -2271,6 +2345,7 @@ def load_optimizer_state_compat(
                                 ple_param_names=ple_names,
                                 exclude_names=exc_names,
                                 split_engram_uni=split_engram_uni,
+                                use_engram_uni_group=saved_has_engram_uni,
                             )
                             cand_map: dict[str, dict[str, Any]] = {}
                             ok = True
