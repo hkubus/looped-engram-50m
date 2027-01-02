@@ -40,6 +40,7 @@ from model import (
     LoopedTransformer,
     ModelOutput,
     PlainTransformer,
+    _build_doc_local_pos_ids,
     _exact_lse_sink_attn_chunk,
     _run_sdpa_with_sink,
     build_eot_doc_attn_mask,
@@ -302,6 +303,72 @@ def test_p0_04_sdpa_sink_tq1_zero_copy_gqa_parity_and_spy(dtype, atol, rtol):
     torch.testing.assert_close(out_fmask.float(), ref_fmask.float(), atol=atol, rtol=rtol)
 
 
+@pytest.mark.parametrize("use_fused", [False, True])
+def test_p0_04_end_to_end_bf16_v5_decode_zero_repeat_interleave(use_fused):
+    """End-to-end BF16 50m_v5 T_q=1 decode (dynamic KV cache + CUDAGraphDecodeRunner) makes 0 repeat_interleave calls."""
+    torch.manual_seed(43 + int(use_fused))
+    cfg = _tiny_v5_cfg(
+        dim=160,
+        n_heads=10,
+        n_kv_heads=2,
+        d_ff=256,
+        n_prelude_layers=1,
+        n_core_layers=4,
+        n_coda_layers=1,
+        default_num_loops=4,
+        use_sink_logit=True,
+        use_deltaloop=True,
+        deltaloop_v5=True,
+        use_eot_doc_mask=False,
+        use_fused_ops=use_fused,
+    )
+    m = build_model(cfg, load_canon_from_tokenizer=False).to(torch.bfloat16).eval()
+
+    prompt = torch.randint(0, cfg.vocab_size, (2, 8))
+    next_tok = torch.randint(0, cfg.vocab_size, (2, 1))
+    next_tok_2 = torch.randint(0, cfg.vocab_size, (2, 1))
+
+    ri_calls: list[tuple] = []
+    orig_ri = torch.Tensor.repeat_interleave
+
+    def _spy_ri(self, *args, **kwargs):
+        ri_calls.append((tuple(self.shape), args))
+        return orig_ri(self, *args, **kwargs)
+
+    # Path A: Dynamic LoopedKVCache under torch.no_grad()
+    with torch.no_grad():
+        dyn_cache = LoopedKVCache()
+        _ = m(prompt, num_loops=4, past_key_values=dyn_cache, use_cache=True, return_logits=False)
+        ri_calls.clear()
+        with mock.patch.object(torch.Tensor, "repeat_interleave", _spy_ri):
+            dyn_logits_1 = m(
+                next_tok, num_loops=4, past_key_values=dyn_cache, use_cache=True, return_logits=True
+            ).logits[:, -1, :]
+            dyn_logits_2 = m(
+                next_tok_2, num_loops=4, past_key_values=dyn_cache, use_cache=True, return_logits=True
+            ).logits[:, -1, :]
+    assert len(ri_calls) == 0, (
+        f"Expected 0 Tensor.repeat_interleave calls on BF16 dynamic decode (use_fused={use_fused}), "
+        f"got {len(ri_calls)}: {ri_calls[:4]}"
+    )
+    assert torch.isfinite(dyn_logits_1).all() and torch.isfinite(dyn_logits_2).all()
+
+    # Path B: CUDAGraphDecodeRunner (runs under @torch.no_grad() with static KV cache)
+    runner = CUDAGraphDecodeRunner(m, enabled=True)
+    _ = runner.prefill(prompt, max_new_tokens=4, num_loops=4, dtype=torch.bfloat16)
+    ri_calls.clear()
+    with mock.patch.object(torch.Tensor, "repeat_interleave", _spy_ri):
+        run_logits_1 = runner.decode_step(next_tok).logits.clone()
+        run_logits_2 = runner.decode_step(next_tok_2).logits.clone()
+    assert len(ri_calls) == 0, (
+        f"Expected 0 Tensor.repeat_interleave calls on BF16 CUDAGraphDecodeRunner decode "
+        f"(use_fused={use_fused}), got {len(ri_calls)}: {ri_calls[:4]}"
+    )
+    assert torch.isfinite(run_logits_1).all() and torch.isfinite(run_logits_2).all()
+    torch.testing.assert_close(run_logits_1.float(), dyn_logits_1.float(), atol=1e-2, rtol=1e-2)
+    torch.testing.assert_close(run_logits_2.float(), dyn_logits_2.float(), atol=1e-2, rtol=1e-2)
+
+
 # ---------------------------------------------------------------------------
 # 4. P0-06: flex_attention & masked/eager BF16 sink d_sink central-FD sign check
 # ---------------------------------------------------------------------------
@@ -516,6 +583,159 @@ def test_p0_07_packed_2doc_ssmax_matches_isolated_single_doc(use_fused):
         lp_pack = mp(p_pack, return_logits=True).logits[:, 16:]
         lp_iso = mp(p_doc1, return_logits=True).logits
     assert (lp_pack - lp_iso).abs().max().item() <= 1e-5
+
+
+@pytest.mark.parametrize("use_fused", [False, True])
+def test_p0_07_padded_packed_2doc_ssmax_parity_and_inductor(use_fused):
+    """Right-padded and left-padded packed 2-doc (attention_mask!=None, position_ids=None) match isolated <= 1e-5."""
+    torch.manual_seed(77 + int(use_fused))
+    EOT_A, EOT_B, PAD = 7, 9, 0
+    cfg = _tiny_v5_cfg(
+        use_ssmax=True,
+        use_eot_doc_mask=True,
+        eot_token_id=EOT_A,
+        eot_token_ids=(EOT_A, EOT_B),
+        use_fused_ops=use_fused,
+        default_num_loops=2,
+        max_seq_len=128,
+    )
+    m = build_model(cfg, load_canon_from_tokenizer=False).eval()
+    with torch.no_grad():
+        for mod in m.modules():
+            if isinstance(mod, GQAAttention) and mod.ssmax_s is not None:
+                mod.ssmax_s.fill_(1.5)
+
+    doc0_a = torch.randint(10, 200, (1, 18))
+    doc1_a = torch.randint(10, 200, (1, 10))
+    doc0_b = torch.randint(10, 200, (1, 11))
+    doc1_b = torch.randint(10, 200, (1, 14))
+    pad6 = torch.full((1, 6), PAD, dtype=torch.long)
+    pad9 = torch.full((1, 9), PAD, dtype=torch.long)
+
+    # Right-padded packed 2-doc batch (len 35 per row: row0 has 29 real + 6 pad, row1 has 26 real + 9 pad)
+    r_row0 = torch.cat([doc0_a, torch.tensor([[EOT_A]]), doc1_a, pad6], dim=1)
+    r_row1 = torch.cat([doc0_b, torch.tensor([[EOT_B]]), doc1_b, pad9], dim=1)
+    r_packed = torch.cat([r_row0, r_row1], dim=0)
+    r_mask = torch.zeros_like(r_packed, dtype=torch.long)
+    r_mask[0, :29] = 1
+    r_mask[1, :26] = 1
+
+    # Left-padded packed 2-doc batch (row0 has 6 pad + 29 real, row1 has 9 pad + 26 real)
+    l_row0 = torch.cat([pad6, doc0_a, torch.tensor([[EOT_A]]), doc1_a], dim=1)
+    l_row1 = torch.cat([pad9, doc0_b, torch.tensor([[EOT_B]]), doc1_b], dim=1)
+    l_packed = torch.cat([l_row0, l_row1], dim=0)
+    l_mask = torch.zeros_like(l_packed, dtype=torch.long)
+    l_mask[0, 6:] = 1
+    l_mask[1, 9:] = 1
+
+    with torch.no_grad():
+        iso0_a = m(doc0_a, num_loops=2, return_logits=True).logits
+        iso1_a = m(doc1_a, num_loops=2, return_logits=True).logits
+        iso0_b = m(doc0_b, num_loops=2, return_logits=True).logits
+        iso1_b = m(doc1_b, num_loops=2, return_logits=True).logits
+
+        # 0 .item() calls inside _build_doc_local_pos_ids (spy on Tensor.item during forward)
+        r_logits = m(r_packed, attention_mask=r_mask, num_loops=2, return_logits=True).logits
+        assert torch.isfinite(r_logits).all()
+        assert (r_logits[0:1, :18] - iso0_a).abs().max().item() <= 1e-5
+        assert (r_logits[0:1, 19:29] - iso1_a).abs().max().item() <= 1e-5
+        assert (r_logits[1:2, :11] - iso0_b).abs().max().item() <= 1e-5
+        assert (r_logits[1:2, 12:26] - iso1_b).abs().max().item() <= 1e-5
+
+        l_logits = m(l_packed, attention_mask=l_mask, num_loops=2, return_logits=True).logits
+        assert torch.isfinite(l_logits).all()
+        assert (l_logits[0:1, 6:24] - iso0_a).abs().max().item() <= 1e-5
+        assert (l_logits[0:1, 25:35] - iso1_a).abs().max().item() <= 1e-5
+        assert (l_logits[1:2, 9:20] - iso0_b).abs().max().item() <= 1e-5
+        assert (l_logits[1:2, 21:35] - iso1_b).abs().max().item() <= 1e-5
+
+        # Cached prefill + decode on left-padded 2-doc batch matches isolated doc1 <= 1e-5
+        cache = LoopedKVCache()
+        _ = m(
+            l_packed[:, :25],
+            attention_mask=l_mask[:, :25],
+            num_loops=2,
+            past_key_values=cache,
+            use_cache=True,
+            return_logits=False,
+        )
+        step_logits = []
+        for t in range(25, l_packed.shape[1]):
+            step_logits.append(
+                m(
+                    l_packed[:, t : t + 1],
+                    attention_mask=l_mask[:, t : t + 1],
+                    num_loops=2,
+                    past_key_values=cache,
+                    use_cache=True,
+                    return_logits=True,
+                ).logits
+            )
+        cat_logits = torch.cat(step_logits, dim=1)
+        assert (cat_logits[0:1] - iso1_a).abs().max().item() <= 1e-5
+        assert (cat_logits[1:2] - iso1_b[:, 4:]).abs().max().item() <= 1e-5
+
+    # PlainTransformer right-padded 2-doc parity
+    cfg_plain = ModelConfig(
+        variant="plain_50m",
+        is_looped=False,
+        vocab_size=256,
+        d_emb=32,
+        dim=64,
+        n_heads=4,
+        n_kv_heads=2,
+        d_ff=128,
+        n_layers=2,
+        max_seq_len=64,
+        use_ssmax=True,
+        use_eot_doc_mask=True,
+        eot_token_id=EOT_A,
+        eot_token_ids=(EOT_A, EOT_B),
+        use_fused_ops=use_fused,
+    )
+    mp = PlainTransformer(cfg_plain).eval()
+    with torch.no_grad():
+        for mod in mp.modules():
+            if isinstance(mod, GQAAttention) and mod.ssmax_s is not None:
+                mod.ssmax_s.fill_(1.5)
+        lp_r = mp(r_packed, attention_mask=r_mask, return_logits=True).logits
+        lp_iso1_a = mp(doc1_a, return_logits=True).logits
+        lp_iso1_b = mp(doc1_b, return_logits=True).logits
+        assert (lp_r[0:1, 19:29] - lp_iso1_a).abs().max().item() <= 1e-5
+        assert (lp_r[1:2, 12:26] - lp_iso1_b).abs().max().item() <= 1e-5
+
+    # 0 .item() calls + clean torch.compile(backend="inductor") on _build_doc_local_pos_ids
+    if not use_fused:
+        eot_r = (r_packed.eq(EOT_A) | r_packed.eq(EOT_B)) & r_mask.bool()
+        eot_l = (l_packed.eq(EOT_A) | l_packed.eq(EOT_B)) & l_mask.bool()
+        item_calls = []
+        orig_item = torch.Tensor.item
+
+        def _forbid_item(self, *args, **kwargs):
+            item_calls.append(tuple(self.shape))
+            return orig_item(self, *args, **kwargs)
+
+        with mock.patch.object(torch.Tensor, "item", _forbid_item):
+            pos_r = _build_doc_local_pos_ids(eot_r, valid_mask=r_mask.bool())
+            pos_l = _build_doc_local_pos_ids(eot_l, valid_mask=l_mask.bool())
+        assert len(item_calls) == 0, f"Expected 0 .item() calls, got {len(item_calls)}"
+        assert torch.equal(pos_r[0, 19:29], torch.arange(10))
+        assert torch.equal(pos_l[0, 6:24], torch.arange(18))
+        assert torch.equal(pos_l[0, 25:35], torch.arange(10))
+
+        compiled_pos_fn = torch.compile(_build_doc_local_pos_ids, backend="inductor", fullgraph=True)
+        torch.testing.assert_close(compiled_pos_fn(eot_r, r_mask.bool()), pos_r)
+        torch.testing.assert_close(compiled_pos_fn(eot_l, l_mask.bool()), pos_l)
+
+        # Full-model torch.compile(backend="inductor") right-padded forward parity
+        @torch.compile(backend="inductor")
+        def _compiled_fwd(ids, am):
+            return m(ids, attention_mask=am, num_loops=2, return_logits=True).logits
+
+        with torch.no_grad():
+            c_logits = _compiled_fwd(r_packed, r_mask)
+        assert (c_logits[0:1, 19:29] - iso1_a).abs().max().item() <= 1e-5
+        assert (c_logits[1:2, 12:26] - iso1_b).abs().max().item() <= 1e-5
 
 
 # ---------------------------------------------------------------------------

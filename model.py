@@ -2274,20 +2274,30 @@ def build_eot_doc_ids(eot_mask: torch.Tensor) -> torch.Tensor:
     return shifted.cumsum(dim=-1)
 
 
-def _build_doc_local_pos_ids(doc_boundary_mask: torch.Tensor) -> torch.Tensor:
-    """P0-07: Compile-safe zero-sync doc-local positions `t - cummax(where(new_doc, t, 0))`."""
+def _build_doc_local_pos_ids(
+    doc_boundary_mask: torch.Tensor,
+    valid_mask: Optional[torch.Tensor] = None,
+) -> torch.Tensor:
+    """P0-07: Compile-safe zero-sync doc-local positions (padding-aware when valid_mask is set)."""
     B, T = doc_boundary_mask.shape
     if T == 0:
         return torch.empty((B, 0), dtype=torch.int64, device=doc_boundary_mask.device)
-    t = torch.arange(T, device=doc_boundary_mask.device, dtype=torch.int64).unsqueeze(0)
     new_doc = F.pad(doc_boundary_mask[:, :-1].to(dtype=torch.bool), (1, 0), value=False)
-    doc_start = torch.where(new_doc, t, torch.zeros_like(t)).cummax(dim=1).values
-    return t - doc_start
+    if valid_mask is None:
+        t = torch.arange(T, device=doc_boundary_mask.device, dtype=torch.int64).unsqueeze(0)
+        doc_start = torch.where(new_doc, t, torch.zeros_like(t)).cummax(dim=1).values
+        return t - doc_start
+    v = valid_mask.to(device=doc_boundary_mask.device, dtype=torch.int64)
+    c = v.cumsum(dim=1)
+    c_before = c - v
+    doc_base = torch.where(new_doc, c_before, torch.zeros_like(c_before)).cummax(dim=1).values
+    return (c - doc_base - 1).clamp(min=0)
 
 
 def _build_doc_local_pos_ids_from_doc_ids(
     doc_ids_cur: torch.Tensor,
     past_doc_ids: Optional[torch.Tensor] = None,
+    full_valid_mask: Optional[torch.Tensor] = None,
 ) -> torch.Tensor:
     """P0-07: Doc-local positions for the current chunk `[B, T]` given optional cached `past_doc_ids`."""
     B, T = doc_ids_cur.shape
@@ -2298,10 +2308,16 @@ def _build_doc_local_pos_ids_from_doc_ids(
     else:
         full_doc = doc_ids_cur
     L = full_doc.shape[1]
-    t = torch.arange(L, device=full_doc.device, dtype=torch.int64).unsqueeze(0)
     new_doc = F.pad(full_doc[:, 1:] != full_doc[:, :-1], (1, 0), value=False)
-    doc_start = torch.where(new_doc, t, torch.zeros_like(t)).cummax(dim=1).values
-    return (t - doc_start)[:, L - T :]
+    if full_valid_mask is None:
+        t = torch.arange(L, device=full_doc.device, dtype=torch.int64).unsqueeze(0)
+        doc_start = torch.where(new_doc, t, torch.zeros_like(t)).cummax(dim=1).values
+        return (t - doc_start)[:, L - T :]
+    v = full_valid_mask.to(device=full_doc.device, dtype=torch.int64)
+    c = v.cumsum(dim=1)
+    c_before = c - v
+    doc_base = torch.where(new_doc, c_before, torch.zeros_like(c_before)).cummax(dim=1).values
+    return (c - doc_base - 1).clamp(min=0)[:, L - T :]
 
 
 def build_eot_doc_attn_mask(
@@ -4131,10 +4147,13 @@ class GQAAttention(nn.Module):
             )
         else:
             # P0-06: when sink_logit + deltaloop_v5 unit-RMS run through an unfused/masked
-            # fallback in BF16/FP16, keep out_sink in FP32 across the boundary into unit-RMS
-            # so BF16 rounding cannot destroy <dO_sink, O_sink> = O(eps) orthogonality (-1068x d_sink).
+            # fallback in BF16/FP16 during autograd, keep out_sink in FP32 across the boundary
+            # into unit-RMS so BF16 rounding cannot destroy <dO_sink, O_sink> = O(eps)
+            # orthogonality (-1068x d_sink). Gated on torch.is_grad_enabled() so inference /
+            # CUDAGraph decode stays on the P0-04 zero-copy BF16/FP16 GQA fast path.
             keep_sink_fp32 = bool(
-                self.use_sink_logit
+                torch.is_grad_enabled()
+                and self.use_sink_logit
                 and self.sink_logit is not None
                 and delta_erasure_logit is not None
                 and q.dtype in (torch.bfloat16, torch.float16)
@@ -6224,6 +6243,7 @@ class PlainTransformer(BaseFactorizedLM):
         if use_cache and cache is None:
             cache = LoopedKVCache()
         offset = cache.seq_len if cache is not None else 0
+        explicit_position_ids = position_ids is not None
         sdpa_attn_mask, cur_attn_mask, pos_ids, pos_max_hint, use_static_decode = (
             _prepare_cache_masks_and_positions(input_ids, attention_mask, position_ids, cache)
         )
@@ -6274,15 +6294,17 @@ class PlainTransformer(BaseFactorizedLM):
         )
         ssmax_log_n: Optional[torch.Tensor] = None
         if bool(getattr(self.cfg, "use_ssmax", False)):
-            if pos_ids is not None:
-                ssmax_log_n = torch.log(pos_ids.to(device=h.device, dtype=torch.float32) + 2.0)
-            elif eot_mask_p is not None:
+            if eot_mask_p is not None and not explicit_position_ids:
                 if cache is None:
-                    doc_pos = _build_doc_local_pos_ids(eot_mask_p)
+                    doc_pos = _build_doc_local_pos_ids(eot_mask_p, valid_mask=cur_attn_mask)
                 else:
                     assert doc_ids_cur is not None
-                    doc_pos = _build_doc_local_pos_ids_from_doc_ids(doc_ids_cur, cache.doc_ids)
+                    doc_pos = _build_doc_local_pos_ids_from_doc_ids(
+                        doc_ids_cur, cache.doc_ids, full_valid_mask=cache.attention_mask
+                    )
                 ssmax_log_n = torch.log(doc_pos.to(device=h.device, dtype=torch.float32) + 2.0)
+            elif pos_ids is not None:
+                ssmax_log_n = torch.log(pos_ids.to(device=h.device, dtype=torch.float32) + 2.0)
             elif cache is None:
                 ssmax_log_n = torch.log(
                     torch.arange(T, device=h.device, dtype=torch.float32) + 2.0
@@ -7073,6 +7095,7 @@ class LoopedTransformer(BaseFactorizedLM):
                     cache._pos_tensor.fill_(resume_seq_len_before)
         else:
             offset = cache.seq_len if cache is not None else 0
+            explicit_position_ids = position_ids is not None
             sdpa_attn_mask, cur_attn_mask, pos_ids, pos_max_hint, use_static_decode = (
                 _prepare_cache_masks_and_positions(input_ids, attention_mask, position_ids, cache)
             )
@@ -7139,15 +7162,19 @@ class LoopedTransformer(BaseFactorizedLM):
 
             ssmax_log_n: Optional[torch.Tensor] = None
             if bool(getattr(self.cfg, "use_ssmax", False)):
-                if pos_ids is not None:
-                    ssmax_log_n = torch.log(pos_ids.to(device=h.device, dtype=torch.float32) + 2.0)
-                elif doc_boundary_mask is not None:
+                if doc_boundary_mask is not None and not explicit_position_ids:
                     if cache is None:
-                        doc_pos = _build_doc_local_pos_ids(doc_boundary_mask)
+                        doc_pos = _build_doc_local_pos_ids(
+                            doc_boundary_mask, valid_mask=cur_attn_mask
+                        )
                     else:
                         assert doc_ids_cur is not None
-                        doc_pos = _build_doc_local_pos_ids_from_doc_ids(doc_ids_cur, cache.doc_ids)
+                        doc_pos = _build_doc_local_pos_ids_from_doc_ids(
+                            doc_ids_cur, cache.doc_ids, full_valid_mask=cache.attention_mask
+                        )
                     ssmax_log_n = torch.log(doc_pos.to(device=h.device, dtype=torch.float32) + 2.0)
+                elif pos_ids is not None:
+                    ssmax_log_n = torch.log(pos_ids.to(device=h.device, dtype=torch.float32) + 2.0)
                 elif cache is None:
                     ssmax_log_n = torch.log(
                         torch.arange(T, device=h.device, dtype=torch.float32) + 2.0
