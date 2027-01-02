@@ -199,11 +199,15 @@ WISE_FT_COMPONENT_ALPHA_MAP="${WISE_FT_COMPONENT_ALPHA_MAP:-}"
 WISE_FT_ADAPTIVE_COMPONENT_ALPHA="${WISE_FT_ADAPTIVE_COMPONENT_ALPHA:-0}"
 WISE_FT_DARE_P="${WISE_FT_DARE_P:-0.1}"
 WISE_FT_TIES_DENSITY="${WISE_FT_TIES_DENSITY:-0.2}"
+WISE_FT_CONFIG_MERGE_POLICY="${WISE_FT_CONFIG_MERGE_POLICY:-v31}"
+WISE_FT_RUN_ON_GRPO_CHAT_FAIL="${WISE_FT_RUN_ON_GRPO_CHAT_FAIL:-1}"
 FINAL_EVAL_TASKS_MC="${FINAL_EVAL_TASKS_MC:-hellaswag,piqa,arc_easy,arc_challenge,winogrande,sciq,lambada}"
 FINAL_EVAL_TASKS_REASONING="${FINAL_EVAL_TASKS_REASONING:-svamp,gsm8k,bbh_bool,bbh_nav,bbh_track3}"
 FINAL_EVAL_LIMIT="${FINAL_EVAL_LIMIT:-200}"
 
 SFT_EXTRA_ARGS="${SFT_EXTRA_ARGS:-}"
+S3A_EXTRA_ARGS="${S3A_EXTRA_ARGS-$SFT_EXTRA_ARGS}"
+S3B_EXTRA_ARGS="${S3B_EXTRA_ARGS-$SFT_EXTRA_ARGS}"
 GRPO_EXTRA_ARGS="${GRPO_EXTRA_ARGS:-}"
 # SFT padding/prefetch tuning (verified on the real Stage-3 dataset: padding waste
 # 1.241x -> 1.062x, ~1.16x wall clock; prefetch 32 avoids the bucket-window queue stall).
@@ -621,7 +625,7 @@ train_3a() {
     cfg:dtype="$DTYPE"
     cfg:save_every="$SFT_SAVE_EVERY"
     cfg:keep_last_ckpts="$SFT_KEEP_LAST_CKPTS"
-    cfg:sft_extra_args="$SFT_EXTRA_ARGS"
+    cfg:sft_extra_args="$S3A_EXTRA_ARGS"
   )
   if [[ -n "$STAGE2_CKPT" ]]; then
     prov_args+=(file:stage2_ckpt="$STAGE2_CKPT")
@@ -688,7 +692,7 @@ train_3a() {
     --keep-last-ckpts "$SFT_KEEP_LAST_CKPTS" \
     "${resume_args[@]}" \
     "${SFT_PAD_ARGS[@]}" \
-    $SFT_EXTRA_ARGS
+    $S3A_EXTRA_ARGS
 }
 
 # ----------------------------- Stage 3b SFT -----------------------------
@@ -714,7 +718,7 @@ train_3b() {
     cfg:dtype="$DTYPE"
     cfg:save_every="$SFT_SAVE_EVERY"
     cfg:keep_last_ckpts="$SFT_KEEP_LAST_CKPTS"
-    cfg:sft_extra_args="$SFT_EXTRA_ARGS"
+    cfg:sft_extra_args="$S3B_EXTRA_ARGS"
   )
   if [[ "$SKIP_3B" == "1" ]]; then
     if [[ "$DRY_RUN" != "1" && -f "$marker" ]]; then
@@ -772,7 +776,7 @@ train_3b() {
     --keep-last-ckpts "$SFT_KEEP_LAST_CKPTS" \
     "${resume_args[@]}" \
     "${SFT_PAD_ARGS[@]}" \
-    $SFT_EXTRA_ARGS
+    $S3B_EXTRA_ARGS
 }
 
 # ----------------------------- pre-RL hard gate -----------------------------
@@ -1069,8 +1073,9 @@ def _status_health_frac(t):
     v = _finite_float(raw)
     if v is None or not (0.0 <= v <= 1.0):
         return None
-    # Support both error-rate and ok-rate conventions.
-    return v if v <= 0.5 else 1.0 - v
+    # status_fraction is an error/unscored fraction. Never flip values > 0.5
+    # (flipping 0.8 -> 0.2 silently passed catastrophically broken runs).
+    return v
 
 task_rows = {}
 loop_task_vals = {r: [] for r in expected_loops}
@@ -2347,6 +2352,23 @@ _run_chat_smoke_gate() {
   run "$PY" eval_chat_smoke.py "${chat_args[@]}"
 }
 
+_chat_gate_json_passed() {
+  local chat_path="$1"
+  [[ -f "$chat_path" ]] || return 1
+  "$PY" - "$chat_path" <<'PYEOF'
+import json
+import sys
+
+try:
+    with open(sys.argv[1], encoding="utf-8") as f:
+        data = json.load(f)
+except Exception:
+    raise SystemExit(1)
+gate = data.get("gate") if isinstance(data, dict) else None
+raise SystemExit(0 if isinstance(gate, dict) and gate.get("passed") is True else 1)
+PYEOF
+}
+
 # Final publication gate: run chat smoke --gate and an absolute MC floor on the
 # exact checkpoint about to be atomically published as ckpt_best.pt.
 _validate_publish_ckpt() {
@@ -2393,17 +2415,30 @@ final_eval_and_wise() {
     --out-json "$EVAL_DIR/final_mc.json"
   # p0-1: chat gate + absolute MC floor must pass on the unmerged GRPO final.
   local final_chat="$EVAL_DIR/final_chat_smoke.json"
+  local grpo_chat_failed=0
   if [[ "$GATE_CHAT_SMOKE" == "1" ]]; then
     if ! _run_chat_smoke_gate "$final_ckpt" "final_chat_smoke"; then
-      echo "error: GRPO final chat smoke --gate failed" >&2
-      exit 1
+      if [[ "$WISE_FT_RUN_ON_GRPO_CHAT_FAIL" == "1" ]]; then
+        echo "[wise-ft] warning: GRPO final chat smoke --gate failed; continuing to WiSE-FT (WISE_FT_RUN_ON_GRPO_CHAT_FAIL=1) and gating the merged checkpoint." >&2
+        grpo_chat_failed=1
+      else
+        echo "error: GRPO final chat smoke --gate failed" >&2
+        exit 1
+      fi
     fi
   fi
-  if ! _gate_check_json "$EVAL_DIR/final_mc.json" "$EVAL_DIR/final_reasoning.json" \
+  if [[ "$grpo_chat_failed" == "1" ]]; then
+    echo "[wise-ft] warning: skipping unmerged GRPO gate after chat smoke failure; WiSE-FT candidates will be gated before publication." >&2
+  elif ! _gate_check_json "$EVAL_DIR/final_mc.json" "$EVAL_DIR/final_reasoning.json" \
     "$final_chat" "grpo_final" \
     "$FINAL_EVAL_TASKS_MC" "$FINAL_EVAL_TASKS_REASONING" "$GATE_CHAT_SMOKE"; then
-    echo "error: GRPO final failed absolute MC floor / chat gate; refusing to continue" >&2
-    exit 1
+    if [[ "$WISE_FT_RUN_ON_GRPO_CHAT_FAIL" == "1" && "$GATE_CHAT_SMOKE" == "1" ]] \
+      && ! _chat_gate_json_passed "$final_chat"; then
+      echo "[wise-ft] warning: GRPO final failed chat smoke gate; continuing to WiSE-FT (WISE_FT_RUN_ON_GRPO_CHAT_FAIL=1) and gating the merged checkpoint." >&2
+    else
+      echo "error: GRPO final failed absolute MC floor / chat gate; refusing to continue" >&2
+      exit 1
+    fi
   fi
   # Initialize the WiSE-FT comparison baseline from the unmerged GRPO evals.
   local baseline_score=""
@@ -2476,14 +2511,13 @@ PYEOF
     local merge_args=(--base-ckpt "$base_ckpt" --ft-ckpt "$final_ckpt"
       --alpha "$alpha" --out "$out_ckpt"
       --min-engram-retention "$WISE_FT_MIN_ENGRAM_RETENTION"
-      --merge-method "$WISE_FT_MERGE_METHOD")
+      --merge-method "$WISE_FT_MERGE_METHOD"
+      --config-merge-policy "${WISE_FT_CONFIG_MERGE_POLICY:-v31}")
     if [[ -n "$WISE_FT_ENGRAM_ALPHA" ]]; then
       merge_args+=(--engram-alpha "$WISE_FT_ENGRAM_ALPHA")
-    elif [[ -n "$WISE_FT_ENGRAM_PLE_ALPHA" ]]; then
-      # Decouple PLE gate alpha while keeping Engram tables 100% from ft (avoids
-      # mutual exclusion between --keep-engram-from and --engram-ple-alpha).
-      merge_args+=(--engram-alpha 1.0)
     else
+      # Keep the frozen Engram tables from ft; merge_wise_ft.py interpolates the
+      # PLE adapter at `alpha` unless --engram-ple-alpha is explicitly set.
       merge_args+=(--keep-engram-from ft)
     fi
     [[ -n "$WISE_FT_ENGRAM_PLE_ALPHA" ]] && merge_args+=(--engram-ple-alpha "$WISE_FT_ENGRAM_PLE_ALPHA")

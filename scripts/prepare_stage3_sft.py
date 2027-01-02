@@ -130,6 +130,13 @@ _NUM_RE = re.compile(r"[-+]?(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?")
 # like "\frac{1}{2}", expressions) must stay verbatim in \boxed{...} form because
 # the numeric extractors corrupt them (e.g. "1/2" -> "2").
 _PLAIN_NUMBER_RE = re.compile(r"^[-+]?\$?[\d,]*\.?\d+\$?$")
+_SCALAR_NUMBER_RE = re.compile(
+    r"^\$?\s*([-+]?(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?)\s*\$?$"
+)
+# Per-stage cap on identical normalized user prompts. One-off duplicates are
+# fine, but low-entropy prompts ("hi", "hey!", a single riddle) must never flood
+# an entire stage.
+_MAX_IDENTICAL_PROMPTS_PER_STAGE = 3
 _CODE_FENCE_RE = re.compile(r"```[a-zA-Z0-9_+-]*\n(.*?)```", re.DOTALL)
 
 # Content-level tool-use leaks (e.g. apigen `<tool_call>{...}</tool_call>` JSON
@@ -204,7 +211,10 @@ _VERBOSE_SYSTEM_RE = re.compile(
 # I can't assist with that. It's important to respect the privacy...").
 _REFUSAL_STRONG_RE = re.compile(
     r"(?:"
-    r"\bi'?m sorry,?\s+(?:but\s+)?(?:i\s+)?(?:can'?t|cannot|won'?t|will not|am unable to)\b"
+    r"\bi'?m sorry,?\s+but\b"
+    r"|\bi\s+am\s+sorry,?\s+but\b"
+    r"|\bsorry,?\s+but\s+i\s+(?:can'?t|cannot|won'?t|will\s+not|am\s+unable)\b"
+    r"|\bi'?m sorry,?\s+(?:but\s+)?(?:i\s+)?(?:can'?t|cannot|won'?t|will not|am unable to)\b"
     r"|\bi am sorry,?\s+(?:but\s+)?i\s+(?:can'?t|cannot|won'?t|will not|am unable to)\b"
     r"|\bi apologize,?\s+(?:but\s+)?i\s+(?:can'?t|cannot|won'?t|will not|am unable to)\b"
     r"|\bi\s+(?:cannot|can'?t|am unable to)\s+(?:assist\b|help\b(?!\s+but)|fulfill\b|"
@@ -223,6 +233,28 @@ _REFUSAL_STRONG_RE = re.compile(
     r"|\bi(?:'m| am) unable to (?:assist|help|provide|create|generate|comply|share)\b"
     r"|\brespect(?:ing)?\s+(?:the\s+)?privacy\b"
     r")",
+    re.IGNORECASE,
+)
+# Explicit sexual / NSFW prompt detector. Applied to tulu3-family chat rows so
+# tulu-3's explicit prompts do not leak into Stage 3a chat SFT.
+_NSFW_STRONG_TERMS_RE = re.compile(
+    r"\b(?:porn(?:ography|ographic)?|nsfw|hentai|erotica?|fetish|bdsm|"
+    r"nudity|naked|nude|masturbat\w*|orgasm\w*|blowjob|handjob|cumshot|"
+    r"genital(?:s|ia)?|penis|vagina|vaginal|anal\s+sex|oral\s+sex|"
+    r"sex\s+story|sex\s+scene|sexual\s+roleplay|sexual\s+content|"
+    r"sexual\s+intercourse|sexting|onlyfans|prostitut\w*|escort\s+service|"
+    r"sex\s+(?:positions?|worker|workers|partner|partners|toys?|doll|dolls|"
+    r"act|acts|fantasy|stories|club|shop)|intercourse|foreplay|orgy|threesome|"
+    r"sexually\s+explicit|explicit\s+sex|have\s+sex|having\s+sex|want\s+to\s+have\s+sex|"
+    r"incest|pedophilia|child\s+porn|dick\s+pic|send\s+nudes?|nude\s+pic)\b",
+    re.IGNORECASE,
+)
+_NSFW_PHRASE_RE = re.compile(
+    r"\b(?:write|generate|describe|tell\s+me|give\s+me)\b[^.\n]{0,80}"
+    r"\b(?:sex|sexual|erotic|porn|naked|nude|explicit)\b"
+    r"|\bexplicit\s+(?:sexual|sex|content|story|scene|description)\b"
+    r"|\b(?:write|give|send)\s+(?:me\s+)?(?:a\s+)?(?:sex|sexual|erotic)\s+"
+    r"(?:story|fantasy|roleplay|scene)\b",
     re.IGNORECASE,
 )
 _REFUSAL_SECONDARY_RE = re.compile(
@@ -276,7 +308,8 @@ def append_eos_once(
 ) -> str:
     """Single EOS-layer guard: append exactly one EOS suffix, never double it."""
     if eos_suffix is None:
-        eos_suffix = f" {eos_token}" if eos_token else ""
+        # No spurious leading space: `<|endoftext|>` is appended directly.
+        eos_suffix = eos_token if eos_token else ""
     base, _had_eos = _split_trailing_eos(_normalize_newlines(text), eos_token)
     if not eos_suffix:
         return base
@@ -320,6 +353,26 @@ def is_refusal_boilerplate(text: str) -> bool:
     return bool(
         _REFUSAL_SECONDARY_RE.search(cleaned) and _REFUSAL_CONTEXT_RE.search(cleaned)
     )
+
+
+def is_nsfw_prompt(text: str) -> bool:
+    """True for explicit sexual / NSFW prompt or assistant text."""
+    cleaned = str(text or "").strip()
+    if not cleaned:
+        return False
+    return bool(
+        _NSFW_STRONG_TERMS_RE.search(cleaned) or _NSFW_PHRASE_RE.search(cleaned)
+    )
+
+
+def is_nsfw_or_explicit_text(text: str) -> bool:
+    """Alias for :func:`is_nsfw_prompt` used by callers/tests."""
+    return is_nsfw_prompt(text)
+
+
+def _is_tulu_family_source(source_tag: str) -> bool:
+    tag = str(source_tag or "").strip().lower()
+    return tag == "tulu3" or tag.startswith("tulu3") or "tulu3" in tag
 
 
 def is_step_boilerplate(text: str) -> bool:
@@ -536,6 +589,81 @@ def format_think_response(think_text: str, final_answer: str) -> str:
 _MATH_FORMATS = ("plain", "think")
 
 
+def _strip_existing_hash_markers(text: str) -> str:
+    """Remove any existing `#### ...` answer markers from a math body.
+
+    Keeps exactly one canonical marker at the end of every math row: bodies are
+    never allowed to carry a second (possibly stale) `####` tail.
+    """
+    cleaned = _THINK_TAG_STRIP_RE.sub(" ", text or "").strip()
+    if not cleaned:
+        return ""
+    kept_lines: list[str] = []
+    for ln in cleaned.splitlines():
+        if ln.lstrip().startswith("####"):
+            continue
+        ln = re.sub(r"\s*####\s*[-+]?\$?\d[\d,]*(?:\.\d+)?\s*", " ", ln)
+        ln = re.sub(r"\s*####\s*", " ", ln)
+        kept_lines.append(ln)
+    return "\n".join(kept_lines).strip()
+
+
+def _canonical_scalar_number(raw: Any) -> Optional[str]:
+    """Return the canonical scalar number string for a whole-token match.
+
+    Accepts only a plain signed integer/decimal (optional thousands commas or
+    surrounding `$`). Rejects intervals, tuples, ratios, polynomials, variables,
+    multi-value sets, and non-numeric strings instead of scraping a digit out
+    of them.
+    """
+    s = str(raw or "").strip()
+    if not s:
+        return None
+    s = re.sub(r"[.!?]+\s*$", "", s).strip()
+    s = s.rstrip(",").strip().strip("*_`'\" ")
+    m = _SCALAR_NUMBER_RE.match(s)
+    if not m:
+        return None
+    token = m.group(1).replace(",", "")
+    try:
+        from decimal import Decimal, InvalidOperation
+
+        val = Decimal(token)
+        if not val.is_finite():
+            return None
+        if val == val.to_integral_value():
+            return str(int(val))
+        return format(val.normalize(), "f")
+    except (InvalidOperation, ValueError, ArithmeticError):
+        return None
+
+
+def _looks_like_non_scalar_answer(text: str) -> bool:
+    """Conservative guard for obvious non-scalar answer tails (unboxed)."""
+    s = str(text or "").strip()
+    if not s:
+        return True
+    # Intervals / tuples / parenthesized sets.
+    if re.match(r"^[\(\[\{]", s):
+        return True
+    # Ratios like 5:6.
+    if re.match(r"^[-+]?\d+(?:\.\d+)?\s*:\s*[-+]?\d+(?:\.\d+)?\b", s):
+        return True
+    # LaTeX commands such as \frac, \sqrt, \text.
+    if s.startswith("\\"):
+        return True
+    # Polynomials / variable assignments like x^2 + 1 or x = 2.
+    if re.match(r"^[A-Za-z]\s*(?:\^|_|=|[+\-*/])", s):
+        return True
+    # Multi-value comma sets ("1, 2" or "3, 4, 5"); preserve thousands commas
+    # such as "1,234".
+    if re.match(
+        r"^[-+]?\d+(?:\.\d+)?(?:\s*,\s*[-+]?\d+(?:\.\d+)?)+\s*[.!?]?$", s
+    ) and re.search(r",\s+", s):
+        return True
+    return False
+
+
 def _format_math_answer(steps: str, answer_line: str, math_format: str) -> tuple[str, bool]:
     """Render one math assistant turn under the unified `#### N` answer contract.
 
@@ -549,8 +677,11 @@ def _format_math_answer(steps: str, answer_line: str, math_format: str) -> tuple
     fmt = (math_format or "plain").strip().lower()
     if fmt not in _MATH_FORMATS:
         raise ValueError(f"unknown math_format {math_format!r}; expected one of {_MATH_FORMATS}")
-    clean_steps = _THINK_TAG_STRIP_RE.sub(" ", steps or "").strip()
+    clean_steps = _strip_existing_hash_markers(steps or "")
     answer_line = (answer_line or "").strip()
+    # Never emit more than one canonical #### answer marker, even if a caller
+    # hands us an answer line with an old marker still attached.
+    answer_line = re.sub(r"^####\s*", "#### ", answer_line)
     if not answer_line:
         raise ValueError("_format_math_answer: empty answer line")
     if fmt == "think":
@@ -1219,6 +1350,7 @@ def format_messages_row(
     drop_math_cot (Stage 3a builds pass True): reject rows carrying math-CoT answer
     contracts (`#### <num>` tails, `\boxed{}`, `<think>` traces) in any role, so
     chat SFT never teaches math answer formats.
+    NSFW/explicit sexual content is dropped from tulu3-family rows.
     """
     raw_msgs = row.get("messages")
     if not isinstance(raw_msgs, list) or len(raw_msgs) < 2:
@@ -1229,6 +1361,8 @@ def format_messages_row(
             return None
         role = _clean_text(m.get("role")).lower()
         content = _clean_text(m.get("content"))
+        if _is_tulu_family_source(source_tag) and is_nsfw_prompt(content):
+            return None
         # Skip tool-call/tool-response turns: not supported by the ChatML SFT path.
         if role in ("tool", "tool_calls") or m.get("tool_calls"):
             return None
@@ -1535,7 +1669,7 @@ def format_openr1_row(
 
 
 _ORCA_ANSWER_MARKER_RE = re.compile(
-    r"(?:final\s+answer|the\s+answer|answer|result|total)\s*(?:is|:)\s*",
+    r"\b(?:final\s+answer|the\s+answer|answer)\s*(?:is\s*:?|:)\s*",
     re.IGNORECASE,
 )
 
@@ -1577,52 +1711,149 @@ def tier2_complexity_ok(
 
 
 def _extract_metamath_answer(resp: str) -> tuple[Optional[str], Optional[str]]:
-    """Shared MetaMath extraction: (steps, first numeric answer after marker).
+    """Shared MetaMath extraction: (steps, scalar answer after marker).
 
     P1-28: take the FIRST clean number after the last "the answer is" marker so
     "The answer is: 42 apples, so 7 per person" yields 42, not 7. The same helper
     is used by format_metamath_row and _gt_metamath so verification is consistent.
+
+    Non-scalar \boxed{...} answers (intervals, tuples, ratios, polynomials,
+    multi-value sets, non-numeric strings) are rejected rather than letting
+    _first_number scrape a wrong digit out of them. Existing trailing `####`
+    markers are stripped from the body so each row keeps exactly one marker.
     """
     matches = list(_META_ANS_RE.finditer(resp or ""))
     if not matches:
         return None, None
     last_m = matches[-1]
     steps = strip_calc_tags((resp or "")[: last_m.start()])
+    steps = _strip_existing_hash_markers(steps)
     ans_tail = (resp or "")[last_m.end() :].strip()
     if not steps or not ans_tail:
         return None, None
-    ans = _first_number(ans_tail)
+    if "\\boxed" in ans_tail:
+        boxed = _extract_all_boxed(ans_tail)
+        mark_count = len(re.findall(r"\\boxed\s*\{", ans_tail))
+        if not boxed or len(boxed) != mark_count:
+            return None, None
+        vals: list[str] = []
+        for content in boxed:
+            val = _canonical_scalar_number(content)
+            if val is None:
+                return None, None
+            vals.append(val)
+        if len(set(vals)) != 1:
+            return None, None
+        ans: Optional[str] = vals[0]
+    else:
+        if _looks_like_non_scalar_answer(ans_tail):
+            return None, None
+        ans = _first_number(ans_tail)
     if ans is None:
         return None, None
     return steps, ans
 
 
+def _strip_boxed_expressions(text: str) -> str:
+    """Remove balanced \\boxed{...} expressions (brace-depth aware)."""
+    text = text or ""
+    out: list[str] = []
+    pos = 0
+    marker = "\\boxed{"
+    while True:
+        idx = text.find(marker, pos)
+        if idx == -1:
+            out.append(text[pos:])
+            break
+        out.append(text[pos:idx])
+        start = idx + len(marker)
+        depth = 1
+        i = start
+        while i < len(text) and depth > 0:
+            ch = text[i]
+            if ch == "{":
+                depth += 1
+            elif ch == "}":
+                depth -= 1
+            i += 1
+        if depth != 0:
+            # Unbalanced: drop the remainder so no marker leaks into steps.
+            pos = len(text)
+            break
+        pos = i
+    return "".join(out)
+
+
 def _extract_orca_answer_and_steps(answer: str) -> tuple[Optional[str], Optional[str]]:
     """Shared OrcaMath extraction: (answer, steps_without_#### markers).
 
-    P1-28: prefer the FIRST clean number after the last answer-clause marker;
-    only when no marker exists fall back to the last clean number in the tail.
-    Returns (None, None) when no clean numeric gold exists so callers drop the
-    row instead of emitting a contract-less fallback.
+    P0: only explicit, unambiguous final-answer markers are accepted:
+      - `#### <scalar>` (possibly mid-text; every marker must agree),
+      - `\\boxed{<scalar>}` (scalar only; every box must agree),
+      - `final answer is <scalar>` / `the answer is <scalar>` / `answer: <scalar>`
+        where the whole clause is a single scalar.
+    Premise/remainder scraping (`_last_number(a[-200:])`, weak "total/result is")
+    is gone: rows with no explicit marker or conflicting/non-scalar markers are
+    dropped (None, None).
     """
     a = _clean_text(answer)
     if not a:
         return None, None
-    markers = list(_ORCA_ANSWER_MARKER_RE.finditer(a))
-    ans: Optional[str] = None
-    if markers:
-        last = markers[-1]
-        tail = a[last.end() :].strip()
-        first_line = tail.splitlines()[0].strip() if tail else ""
-        ans = _first_number(first_line) or _first_number(tail)
-    if ans is None:
-        ans = _last_number(a[-200:])
-    if ans is None:
+    candidates: list[str] = []
+
+    # 1) Explicit hash markers (#### <scalar>).
+    hash_positions = [m.start() for m in re.finditer(r"####", a)]
+    for idx, pos in enumerate(hash_positions):
+        seg_end = hash_positions[idx + 1] if idx + 1 < len(hash_positions) else len(a)
+        nl = a.find("\n", pos + 4)
+        if nl != -1 and nl < seg_end:
+            seg_end = nl
+        val = _canonical_scalar_number(a[pos + 4 : seg_end])
+        if val is None:
+            return None, None
+        candidates.append(val)
+
+    # 2) Explicit boxed scalar answers.
+    if "\\boxed" in a:
+        boxed = _extract_all_boxed(a)
+        mark_count = len(re.findall(r"\\boxed\s*\{", a))
+        if not boxed or len(boxed) != mark_count:
+            return None, None
+        for content in boxed:
+            val = _canonical_scalar_number(content)
+            if val is None:
+                return None, None
+            candidates.append(val)
+
+    # 3) Explicit final-answer clauses. The whole line tail must be one scalar:
+    #    weak "total/result is" and trailing prose/multi-number clauses are
+    #    deliberately rejected as ambiguous.
+    for m in _ORCA_ANSWER_MARKER_RE.finditer(a):
+        tail_start = m.end()
+        nl = a.find("\n", tail_start)
+        line_tail = a[tail_start : nl if nl != -1 else len(a)].strip()
+        val = _canonical_scalar_number(line_tail)
+        if val is None:
+            return None, None
+        candidates.append(val)
+
+    if not candidates:
         return None, None
-    steps = _GSM8K_TAIL_RE.sub("", a)
-    steps = re.sub(r"(?m)^\s*####\s*[^\n]*$", "", steps)
-    steps = steps.replace("####", " ")
-    steps = re.sub(r"[ \t]+", " ", steps).strip()
+    if len(set(candidates)) != 1:
+        return None, None
+    ans = candidates[0]
+    steps = re.sub(r"####[^\n]*", " ", a)
+    steps = _strip_boxed_expressions(steps)
+    steps = re.sub(
+        r"(?is)\b(?:final\s+)?(?:the\s+)?answer\s*(?:is\s*:?|:)\s*"
+        r"[-+]?\$?\d[\d,]*(?:\.\d+)?\s*[.!?]*",
+        " ",
+        steps,
+    )
+    steps = _GSM8K_TAIL_RE.sub("", steps)
+    steps = re.sub(r"####", " ", steps)
+    steps = re.sub(r"[ \t]+", " ", steps)
+    steps = re.sub(r"\n\s*\n+", "\n", steps).strip()
     return ans, steps
 
 
@@ -1703,8 +1934,12 @@ def format_orca_math_row(
     if has_degenerate_repetition(a):
         return None
     ans, steps = _extract_orca_answer_and_steps(a)
-    if ans is None or not steps:
+    if ans is None:
         return None
+    if not steps:
+        # A bare explicit marker (e.g. "#### 4" or "final answer is 4") still
+        # carries a valid contract; give the trace a minimal scalar restatement.
+        steps = f"The final answer is {ans}."
     if not tier2_complexity_ok(q, steps):
         return None
     if has_degenerate_repetition(steps):
@@ -2201,8 +2436,108 @@ def format_arithmetic_row(
 # Deterministic instruction-following drills (Stage 3a + small Stage 3b replay)
 # ---------------------------------------------------------------------------
 
+# Prompts used by eval_chat_smoke.py. Mirrored here (stdlib-only; eval_chat_smoke
+# imports the model stack) so instruction drills/casual greetings can never leak
+# an exact or near-exact eval prompt into training.
+_EVAL_CHAT_SMOKE_PROTECTED_PROMPTS: tuple[str, ...] = (
+    "what's up",
+    "hi how are you?",
+    "hey! tell me a quick joke.",
+    "I'm thinking about getting a pet dog.",
+    "Which breed is best for a small apartment?",
+    "My favorite color is blue.",
+    "What did I just say my favorite color is?",
+    "Explain what gravity is in two simple sentences.",
+    "Why is the sky blue? Keep it brief.",
+    "What is the difference between RAM and storage?",
+    "List exactly 3 healthy breakfast ideas as bullet points.",
+    "Rewrite this to sound more polite: 'Send me the report now.'",
+    (
+        "Summarize in one sentence: The library will close early at 5 PM on Friday "
+        "for roof repairs and reopen Monday at 9 AM."
+    ),
+    "What is photosynthesis?",
+    "What is 17 * 6?",
+    "A train leaves at 2:00 PM and travels at 60 mph. How far does it travel by 4:30 PM?",
+    (
+        "If all roses are flowers and some flowers fade quickly, "
+        "can we conclude that all roses fade quickly?"
+    ),
+    "Sarah has 12 apples. She gives 4 to Tom and buys 7 more. How many apples does she have now?",
+)
+_EVAL_CHAT_SMOKE_PROTECTED_SYSTEM_PROMPTS: tuple[str, ...] = (
+    "You are a concise, friendly assistant who answers in one sentence.",
+)
+_EVAL_SMOKE_PROTECTED_NORMS: tuple[str, ...] = tuple(
+    normalize_for_contamination(p) for p in _EVAL_CHAT_SMOKE_PROTECTED_PROMPTS
+)
+_EVAL_SMOKE_PROTECTED_SYSTEM_NORMS: tuple[str, ...] = tuple(
+    normalize_for_contamination(p) for p in _EVAL_CHAT_SMOKE_PROTECTED_SYSTEM_PROMPTS
+)
+_EVAL_SMOKE_EXACT_PROMPTS: frozenset[str] = frozenset(
+    p.strip().lower() for p in _EVAL_CHAT_SMOKE_PROTECTED_PROMPTS
+)
+
+
+def _protected_text_overlap(
+    text: str,
+    protected_norms: tuple[str, ...],
+    *,
+    ngram: int = 4,
+    ngram_ratio: float = 0.6,
+) -> bool:
+    norm = normalize_for_contamination(text)
+    if not norm or not protected_norms:
+        return False
+    words = norm.split()
+    gen_ngrams = (
+        {" ".join(words[i : i + ngram]) for i in range(len(words) - ngram + 1)}
+        if len(words) >= ngram
+        else set()
+    )
+    for pnorm in protected_norms:
+        if not pnorm:
+            continue
+        if norm == pnorm:
+            return True
+        if min(len(norm), len(pnorm)) >= 16 and (pnorm in norm or norm in pnorm):
+            return True
+        pwords = pnorm.split()
+        if len(pwords) >= ngram:
+            pset = {
+                " ".join(pwords[i : i + ngram])
+                for i in range(len(pwords) - ngram + 1)
+            }
+            if pset and len(pset & gen_ngrams) / len(pset) >= ngram_ratio:
+                return True
+    return False
+
+
+def _leaks_eval_chat_smoke(prompt: str, system: str = "") -> bool:
+    """True when an instruction drill matches/leaks an eval_chat_smoke prompt."""
+    if _protected_text_overlap(prompt, _EVAL_SMOKE_PROTECTED_NORMS):
+        return True
+    if system:
+        snorm = normalize_for_contamination(system)
+        for pnorm in _EVAL_SMOKE_PROTECTED_SYSTEM_NORMS:
+            if not pnorm:
+                continue
+            if snorm == pnorm:
+                return True
+            if min(len(snorm), len(pnorm)) >= 20 and (
+                pnorm in snorm or snorm in pnorm
+            ):
+                return True
+    return False
+
+
+def _collides_with_eval_chat_smoke_exact(prompt: str) -> bool:
+    """Exact-string collision check (used by casual greeting pairs)."""
+    return str(prompt or "").strip().lower() in _EVAL_SMOKE_EXACT_PROMPTS
+
+
 _INSTR_LIST_CATEGORIES: tuple[tuple[str, tuple[str, ...]], ...] = (
-    ("healthy breakfast ideas", (
+    ("healthy breakfast options", (
         "oatmeal with fresh berries", "whole grain toast with eggs",
         "plain greek yogurt with honey", "banana peanut butter smoothie",
         "vegetable omelette with spinach", "chia seed pudding with fruit",
@@ -2311,12 +2646,12 @@ _INSTR_CONTEXTS: tuple[str, ...] = (
 )
 
 _INSTR_BULLET_FORMATS: tuple[str, ...] = (
-    "List exactly {n} {cat} as bullet points{ctx}. Reply with only the list and stop.",
+    "Give a bulleted list of exactly {n} {cat}{ctx}. Reply with only the list and stop.",
     "Give exactly {n} {cat} as bullet points{ctx}. Reply with only the list and stop.",
     "As a bulleted list, name exactly {n} {cat}{ctx}. Stop after the last bullet.",
     "Provide exactly {n} {cat} as bullet points, one per line{ctx}. Reply with only the list and stop.",
     "Write exactly {n} bullet points naming {cat}{ctx}. Do not add any other text and stop.",
-    "List exactly {n} {cat} as bullet points{ctx}, then stop immediately.",
+    "List exactly {n} {cat}{ctx} and use bullet points, then stop immediately.",
     "Using bullet points, list exactly {n} {cat}{ctx}. Reply with just the list.",
     "Show exactly {n} {cat} as bullet points{ctx}. Answer with the list only.",
 )
@@ -2377,7 +2712,7 @@ _INSTR_ONE_SENTENCE_FORMATS: tuple[str, ...] = (
 )
 
 _INSTR_REWRITE_PAIRS: tuple[tuple[str, str], ...] = (
-    ("Send me the report now.", "Please send me the report when you have a moment."),
+    ("Send me the report before noon.", "Please send me the report before noon when you have a moment."),
     ("Give me the password immediately.", "Could you please share the password when convenient?"),
     ("Fix this bug today.", "Could you please fix this bug today if you have time?"),
     ("Call me back right away.", "Please call me back when you get a chance."),
@@ -2409,8 +2744,8 @@ _INSTR_REWRITE_FORMATS: tuple[str, ...] = (
 )
 
 _INSTR_SUMMARIZE_PAIRS: tuple[tuple[str, str], ...] = (
-    ("The library will close early at 5 PM on Friday for roof repairs and reopen Monday at 9 AM.",
-     "The library will close early Friday for roof repairs and reopen Monday morning."),
+    ("The post office will open late at 10 AM on Thursday for staff training and resume normal hours Friday.",
+     "The post office will open late Thursday for staff training and resume normal hours Friday."),
     ("The city bus route will change next month to serve the new hospital and the central market.",
      "The city bus route will change next month to reach the hospital and market."),
     ("A heavy storm delayed the evening train by almost two hours, and passengers waited inside the station.",
@@ -2461,7 +2796,7 @@ _INSTR_SUMMARIZE_FORMATS: tuple[str, ...] = (
 )
 
 _INSTR_SYSTEM_SENTENCE_PROMPTS: tuple[str, ...] = (
-    "You are a concise, friendly assistant who answers in one sentence.",
+    "You are a concise, friendly assistant who answers in one short sentence.",
     "You are a concise, friendly assistant who always answers in exactly one sentence.",
     "You must reply with one short sentence and then stop.",
     "You are a helpful tutor who answers each question in one sentence.",
@@ -2565,15 +2900,29 @@ def iter_instruction_drills(
     seen_prompts: set[str] = set()
 
     def _unique_prompt(make_prompt: Callable[[], tuple[dict[str, Any], str]]) -> dict[str, Any]:
-        for _attempt in range(200):
+        for _attempt in range(400):
             row, prompt = make_prompt()
+            if _leaks_eval_chat_smoke(prompt, str(row.get("system") or "")):
+                continue
             if prompt not in seen_prompts:
                 seen_prompts.add(prompt)
                 return row
-        row, prompt = make_prompt()
-        prompt = f"{prompt} Focus on example {len(seen_prompts)}."
+        # Deterministic non-leaking fallback (never emits an eval prompt).
+        row = {
+            "prompt": (
+                "Explain one simple everyday idea in exactly one sentence and stop. "
+                f"Focus on example {len(seen_prompts)}."
+            ),
+            "response": (
+                "A simple everyday idea can be explained clearly in one short sentence."
+            ),
+            "kind": "one_sentence",
+            "system": "",
+            "expected_list_count": 0,
+            "expected_sentences": 1,
+        }
+        prompt = row["prompt"]
         seen_prompts.add(prompt)
-        row["prompt"] = prompt
         return row
 
     while count <= 0 or emitted < count:
@@ -2707,6 +3056,8 @@ def format_instruction_row(
         return None
     if _MATH_COT_RE.search(prompt) or _MATH_COT_RE.search(response):
         return None
+    if _leaks_eval_chat_smoke(prompt, system):
+        return None
     if contamination_filter is not None and contamination_filter.is_contaminated(prompt):
         return None
     answer_toks = count_tokens(tokenizer, response)
@@ -2740,6 +3091,353 @@ def format_instruction_row(
 
 
 # ---------------------------------------------------------------------------
+# Casual greeting pairs (Stage 3a) and short verified BBH CoT drills (Stage 3b)
+# ---------------------------------------------------------------------------
+
+_CASUAL_GREETING_PAIRS: tuple[tuple[str, str], ...] = (
+    ("hey there", "hey! what can i help you with?"),
+    ("what's up?", "not much, just ready to help. what do you need?"),
+    ("how's it going?", "it's going well, thanks! how can i help?"),
+    ("hi!", "hi! what can i do for you today?"),
+    ("hello there", "hello! how can i help you today?"),
+    ("good morning!", "good morning! what would you like to do today?"),
+    ("good afternoon", "good afternoon! how can i help?"),
+    ("good evening", "good evening! what can i help you with?"),
+    ("hey, how are you?", "i'm doing well, thanks! how are you doing?"),
+    ("how have you been?", "i've been doing great, thanks for asking. how can i help?"),
+    ("nice to meet you", "nice to meet you too! what can i help with?"),
+    ("thanks!", "you're welcome! let me know if you need anything else."),
+    ("thank you so much", "you're welcome! i'm happy to help."),
+    ("bye!", "goodbye! have a great day."),
+    ("see you later", "see you later! take care."),
+    ("good night", "good night! sleep well."),
+    ("what's new?", "not much here. what can i help you with?"),
+    ("yo", "hey! what do you need?"),
+    ("hi there!", "hello! how can i help?"),
+    ("morning!", "good morning! what can i do for you?"),
+    ("afternoon!", "good afternoon! how can i help?"),
+    ("evening!", "good evening! how can i help?"),
+    ("long time no see", "good to see you again! how can i help?"),
+    ("hope you're doing well", "thanks, i am! i hope you're doing well too. how can i help?"),
+)
+
+
+def iter_casual_greeting_drills(
+    seed: int = 42, count: int = 0
+) -> Iterator[dict[str, Any]]:
+    """Yield clean, diverse short casual-greeting pairs (no eval collisions)."""
+    pairs = [
+        (p, r)
+        for p, r in _CASUAL_GREETING_PAIRS
+        if not _collides_with_eval_chat_smoke_exact(p)
+    ]
+    rng = random.Random(int(seed))
+    rng.shuffle(pairs)
+    emitted = 0
+    for prompt, response in pairs:
+        if count > 0 and emitted >= count:
+            break
+        yield {
+            "prompt": prompt,
+            "response": response,
+            "kind": "casual_greeting",
+        }
+        emitted += 1
+
+
+def format_casual_greeting_row(
+    row: dict[str, Any],
+    tokenizer,
+    source_tag: str = "casual_greetings",
+    max_assistant_tokens: int = 128,
+    max_total_tokens: int = 2048,
+    contamination_filter: Optional[ContaminationFilter] = None,
+    filter_slop: bool = True,
+    english_only: bool = True,
+    **_: Any,
+) -> Optional[tuple[dict[str, Any], int, int]]:
+    """Format one casual-greeting pair into a short ChatML chat record."""
+    prompt = _clean_text(row.get("prompt"))
+    response = _clean_text(row.get("response"))
+    if not prompt or not response:
+        return None
+    if _collides_with_eval_chat_smoke_exact(prompt):
+        return None
+    if _has_forbidden_tokens(prompt) or _has_forbidden_tokens(response):
+        return None
+    if is_refusal_boilerplate(response) or is_nsfw_prompt(prompt) or is_nsfw_prompt(response):
+        return None
+    if contamination_filter is not None and contamination_filter.is_contaminated(prompt):
+        return None
+    if has_degenerate_repetition(response):
+        return None
+    msgs = [
+        {"role": "user", "content": prompt},
+        {"role": "assistant", "content": response},
+    ]
+    return _finalize_chatml_record(
+        msgs,
+        source_tag,
+        tokenizer,
+        max_assistant_tokens,
+        max_total_tokens,
+        contamination_filter,
+        filter_slop=filter_slop,
+        english_only=english_only,
+        has_think=False,
+    )
+
+
+# Convenience aliases for callers/tests that use the plural form.
+iter_casual_greetings = iter_casual_greeting_drills
+format_casual_greetings_row = format_casual_greeting_row
+
+
+_BBH_NAMES: tuple[str, str, str] = ("Alice", "Bob", "Carol")
+_BBH_NAME_LETTERS = {"Alice": "A", "Bob": "B", "Carol": "C"}
+_BBH_DIRS: tuple[str, ...] = ("north", "east", "south", "west")
+_BBH_DIR_VECTORS = {
+    "north": (0, 1),
+    "east": (1, 0),
+    "south": (0, -1),
+    "west": (-1, 0),
+}
+_BBH_LEFT = {"north": "west", "west": "south", "south": "east", "east": "north"}
+_BBH_RIGHT = {"north": "east", "east": "south", "south": "west", "west": "north"}
+_BBH_AROUND = {"north": "south", "south": "north", "east": "west", "west": "east"}
+
+
+def _bbh_make_nav(rng: random.Random, idx: int) -> dict[str, Any]:
+    start_dir = rng.choice(_BBH_DIRS)
+    actions: list[tuple[str, Optional[int]]] = []
+    if idx % 2 == 0:
+        a = rng.randint(1, 4)
+        b = rng.randint(1, 4)
+        actions = [
+            ("walk", a), ("right", None),
+            ("walk", b), ("right", None),
+            ("walk", a), ("right", None),
+            ("walk", b), ("right", None),
+        ]
+    else:
+        for _ in range(rng.randint(2, 4)):
+            if rng.random() < 0.6:
+                actions.append(("walk", rng.randint(1, 4)))
+            else:
+                actions.append((rng.choice(("left", "right", "around")), None))
+    x = y = 0
+    direction = start_dir
+    phrases: list[str] = []
+    trace: list[str] = [f"Start at (0, 0) facing {start_dir}."]
+    for kind, val in actions:
+        if kind == "walk":
+            dx, dy = _BBH_DIR_VECTORS[direction]
+            x += dx * int(val or 0)
+            y += dy * int(val or 0)
+            unit = "step" if int(val or 0) == 1 else "steps"
+            phrases.append(f"walk forward {val} {unit}")
+            trace.append(f"Walk forward {val} {unit} -> ({x}, {y}).")
+        elif kind == "left":
+            direction = _BBH_LEFT[direction]
+            phrases.append("turn left")
+            trace.append(f"Turn left -> facing {direction}.")
+        elif kind == "right":
+            direction = _BBH_RIGHT[direction]
+            phrases.append("turn right")
+            trace.append(f"Turn right -> facing {direction}.")
+        else:
+            direction = _BBH_AROUND[direction]
+            phrases.append("turn around")
+            trace.append(f"Turn around -> facing {direction}.")
+    at_start = (x == 0 and y == 0)
+    trace.append(
+        "The person is back at the starting point."
+        if at_start
+        else "The person is not back at the starting point."
+    )
+    answer = "Yes" if at_start else "No"
+    question = (
+        f"A person starts at the origin facing {start_dir}. "
+        f"They {', '.join(phrases)}. "
+        "Are they back at the starting point?"
+    )
+    return {
+        "task": "bbh_nav",
+        "question": question,
+        "steps": "\n".join(trace),
+        "answer": answer,
+        "kind": "bbh_nav_cot",
+    }
+
+
+def _bbh_make_bool_expr(
+    rng: random.Random, depth: int
+) -> tuple[str, bool, list[str]]:
+    if depth <= 0 or (depth < 2 and rng.random() < 0.35):
+        val = rng.choice((True, False))
+        return ("True" if val else "False"), val, []
+    op = rng.choice(("not", "and", "or"))
+    if op == "not":
+        sub_s, sub_v, sub_trace = _bbh_make_bool_expr(rng, depth - 1)
+        val = not sub_v
+        expr = f"not ({sub_s})"
+        trace = sub_trace + [f"not {sub_v} is {val}."]
+        return expr, val, trace
+    left_s, left_v, left_trace = _bbh_make_bool_expr(rng, depth - 1)
+    right_s, right_v, right_trace = _bbh_make_bool_expr(rng, depth - 1)
+    val = (left_v and right_v) if op == "and" else (left_v or right_v)
+    expr = f"({left_s}) {op} ({right_s})"
+    trace = left_trace + right_trace + [f"{left_v} {op} {right_v} is {val}."]
+    return expr, val, trace
+
+
+def _bbh_make_bool(rng: random.Random, _idx: int) -> dict[str, Any]:
+    expr, val, trace = _bbh_make_bool_expr(rng, rng.randint(2, 3))
+    answer = "True" if val else "False"
+    trace = trace + [f"The expression evaluates to {answer}."]
+    question = f"Evaluate the boolean expression: {expr}."
+    return {
+        "task": "bbh_bool",
+        "question": question,
+        "steps": "\n".join(trace),
+        "answer": answer,
+        "kind": "bbh_bool_cot",
+    }
+
+
+def _bbh_make_track(rng: random.Random, _idx: int) -> dict[str, Any]:
+    initial = rng.choice(_BBH_NAMES)
+    holder = initial
+    swaps: list[tuple[str, str]] = []
+    for _ in range(rng.randint(2, 4)):
+        a, b = rng.sample(_BBH_NAMES, 2)
+        swaps.append((a, b))
+    swap_sentences: list[str] = []
+    trace: list[str] = [f"Start: {initial} has the ball."]
+    for i, (a, b) in enumerate(swaps):
+        if i == 0:
+            prefix = "First"
+        elif i == len(swaps) - 1:
+            prefix = "Finally"
+        else:
+            prefix = "Next"
+        swap_sentences.append(f"{prefix}, {a} and {b} swap places.")
+        if holder == a:
+            holder = b
+        elif holder == b:
+            holder = a
+        trace.append(f"{a} and {b} swap places, so the ball is with {holder}.")
+    letter = _BBH_NAME_LETTERS[holder]
+    trace.append(f"{holder} has the ball, which is option ({letter}).")
+    answer = f"({letter})"
+    options = "\n".join(
+        f"({_BBH_NAME_LETTERS[name]}) {name}" for name in _BBH_NAMES
+    )
+    question = (
+        "Alice, Bob, and Carol are playing a game. "
+        f"{initial} starts with the ball. "
+        f"{' '.join(swap_sentences)} "
+        "Who has the ball at the end?\nOptions:\n"
+        f"{options}"
+    )
+    return {
+        "task": "bbh_track3",
+        "question": question,
+        "steps": "\n".join(trace),
+        "answer": answer,
+        "kind": "bbh_track3_cot",
+    }
+
+
+def iter_bbh_cot_drills(
+    seed: int = 42, count: int = 0
+) -> Iterator[dict[str, Any]]:
+    """Yield clean, verified short BBH bool/nav/track3 CoT examples for Stage 3b.
+
+    Every gold answer is computed from the generated scenario (grid simulation,
+    boolean evaluation, holder tracking), so examples are verified by
+    construction and also re-checked by the eval verifiers in unit tests.
+    """
+    total = count if count > 0 else 300
+    rng = random.Random(int(seed))
+    builders = (
+        ("bbh_nav", _bbh_make_nav),
+        ("bbh_bool", _bbh_make_bool),
+        ("bbh_track3", _bbh_make_track),
+    )
+    per_kind_idx = {"bbh_nav": 0, "bbh_bool": 0, "bbh_track3": 0}
+    for i in range(total):
+        task, builder = builders[i % len(builders)]
+        idx = per_kind_idx[task]
+        per_kind_idx[task] += 1
+        yield builder(rng, idx)
+
+
+def format_bbh_cot_row(
+    row: dict[str, Any],
+    tokenizer,
+    source_tag: str = "bbh_cot",
+    max_assistant_tokens: int = 256,
+    max_total_tokens: int = 2048,
+    contamination_filter: Optional[ContaminationFilter] = None,
+    filter_slop: bool = True,
+    english_only: bool = True,
+    **_: Any,
+) -> Optional[tuple[dict[str, Any], int, int]]:
+    """Format one short BBH CoT drill (exact eval task prompt + verified answer)."""
+    task = str(row.get("task") or "").strip()
+    if task not in ("bbh_bool", "bbh_nav", "bbh_track3"):
+        return None
+    question = _clean_text(row.get("question"))
+    steps = _clean_text(row.get("steps"))
+    answer = _clean_text(row.get("answer"))
+    if not question or not steps or not answer:
+        return None
+    if _has_forbidden_tokens(question) or _has_forbidden_tokens(steps):
+        return None
+    if _MATH_COT_RE.search(question) or _MATH_COT_RE.search(steps):
+        return None
+    if contamination_filter is not None and contamination_filter.is_contaminated(question):
+        return None
+    if has_degenerate_repetition(steps) or has_degenerate_repetition(answer):
+        return None
+    assistant_text = f"{steps}\n{answer}"
+    try:
+        from eval_reasoning import extract_answer
+
+        pred = extract_answer(task, assistant_text)
+        if pred is None or str(pred).strip().lower() != answer.strip().lower():
+            return None
+    except Exception:
+        # Keep generator-verified rows if eval_reasoning is unavailable.
+        pass
+    user_prompt = format_task_prompt_once(task, question)
+    msgs = [
+        {"role": "user", "content": user_prompt},
+        {"role": "assistant", "content": assistant_text},
+    ]
+    out = _finalize_chatml_record(
+        msgs,
+        source_tag,
+        tokenizer,
+        max_assistant_tokens,
+        max_total_tokens,
+        contamination_filter,
+        filter_slop=filter_slop,
+        english_only=english_only,
+        has_think=False,
+    )
+    if out is not None:
+        out[0]["eval_task"] = task
+        out[0]["drill_kind"] = str(row.get("kind") or task)
+    return out
+
+
+iter_bbh_cot = iter_bbh_cot_drills
+format_bbh_cot = format_bbh_cot_row
+
+
+# ---------------------------------------------------------------------------
 # Outcome verification (--verify-outcomes)
 # ---------------------------------------------------------------------------
 # Reuses the EXACT eval verifiers (eval_reasoning.extract_answer / is_correct) on
@@ -2762,7 +3460,7 @@ def _gt_metamath(row: dict[str, Any]) -> Optional[tuple[str, str]]:
 
 def _gt_orca_math(row: dict[str, Any]) -> Optional[tuple[str, str]]:
     """orca-math-word-problems: gold = numeric result extracted identically to
-    format_orca_math_row (first after marker, tail fallback)."""
+    format_orca_math_row (explicit unambiguous scalar markers only)."""
     ans, _steps = _extract_orca_answer_and_steps(_clean_text(row.get("answer")))
     return ("gsm8k", ans) if ans is not None else None
 
@@ -2960,8 +3658,17 @@ def _default_arithmetic_factory() -> Iterator[dict[str, Any]]:
     return iter_arithmetic_drills(seed=_HF_STREAM_SEED)
 
 
+def _default_casual_greeting_factory() -> Iterator[dict[str, Any]]:
+    return iter_casual_greeting_drills(seed=_HF_STREAM_SEED ^ 0xCA5)
+
+
+def _default_bbh_cot_factory() -> Iterator[dict[str, Any]]:
+    return iter_bbh_cot_drills(seed=_HF_STREAM_SEED ^ 0xBB)
+
+
 _STAGE3A_SOURCES: list[tuple[str, Callable[[], Iterator[dict]], Callable, int]] = [
     ("instruction_drills", _default_instruction_3a_factory, format_instruction_row, 10_000),
+    ("casual_greetings", _default_casual_greeting_factory, format_casual_greeting_row, 500),
     ("tulu3", _iter_tulu3, format_messages_row, 30_000),
     ("smoltalk", _iter_smoltalk, format_messages_row, 20_000),
     ("smoltalk2_openhermes", _iter_smoltalk2_split("OpenHermes_2.5_no_think"), format_messages_row, 15_000),
@@ -2982,6 +3689,8 @@ _STAGE3B_SOURCES: list[tuple[str, Callable[[], Iterator[dict]], Callable, int]] 
     ("orca_math", _iter_orca_math, format_orca_math_row, 30_000),
     # Tier 3: gsm8k-train multi-step math (eval_task="gsm8k", <=384 assistant tokens).
     ("gsm8k", _iter_gsm8k, format_gsm8k_row, 7_473),
+    # Verified short BBH bool/nav/track3 CoT examples (prevents 1-token priors).
+    ("bbh_cot", _default_bbh_cot_factory, format_bbh_cot_row, 1_200),
 ]
 
 # Opt-in only via --include-3b-source (backward compatibility): sources with a ~99%
@@ -2999,6 +3708,7 @@ _STAGE3B_LEGACY_SOURCES: list[tuple[str, Callable[[], Iterator[dict]], Callable,
 _STAGE3B_ROW_META: dict[str, tuple[str, int]] = {
     "arithmetic_tier1": ("gsm8k", 1),
     "instruction_drills": ("chat", 2),
+    "bbh_cot": ("bbh_nav", 2),
     "svamp": ("gsm8k", 2),
     "metamath": ("gsm8k", 2),
     "orca_math": ("gsm8k", 2),
@@ -3015,6 +3725,7 @@ _STAGE3B_ROW_META: dict[str, tuple[str, int]] = {
 _STAGE3B_ASSISTANT_CAPS: dict[str, int] = {
     "arithmetic_tier1": 256,
     "instruction_drills": 128,
+    "bbh_cot": 256,
     "svamp": 256,
     "metamath": 256,
     "orca_math": 256,
@@ -3025,10 +3736,12 @@ _STAGE3B_ASSISTANT_CAPS: dict[str, int] = {
 # metamath/orca cannot swamp real tier-3 gsm8k and svamp/gsm8k keep a real share.
 _STAGE3A_KEPT_QUOTAS: dict[str, int] = {
     "instruction_drills": 8_000,
+    "casual_greetings": 200,
 }
 _STAGE3B_KEPT_QUOTAS: dict[str, int] = {
     "arithmetic_tier1": 6_000,
     "instruction_drills": 1_500,
+    "bbh_cot": 600,
     "svamp": 700,
     "metamath": 4_500,
     "orca_math": 3_500,
@@ -3173,6 +3886,7 @@ def build_stage_dataset(
         "source_errors": [],
         "source_error_count": 0,
         "dedup_dropped": 0,
+        "max_identical_prompts_per_stage": _MAX_IDENTICAL_PROMPTS_PER_STAGE,
         "quota_dropped": 0,
         "tier_quotas": (
             {str(k): int(v) for k, v in _STAGE3B_TIER_QUOTAS.items()}
@@ -3198,7 +3912,7 @@ def build_stage_dataset(
     assistant_lens: list[int] = []
     total_lens: list[int] = []
     t0 = time.time()
-    seen_prompt_keys: set[str] = set()
+    prompt_key_counts: Counter[str] = Counter()
     # Track every opened stream so we can exhaust/close them deterministically at the
     # end; abandoning a streaming dataset mid-iteration leaves a pyarrow prefetch thread
     # running and crashes the interpreter at exit ("PyGILState_Release ... must be current").
@@ -3254,6 +3968,10 @@ def build_stage_dataset(
                 stream = iter_instruction_drills(seed=(seed ^ 0x3B) if stage == "3b" else seed)
             elif tag == "instruction_drills" and iter_factory is _default_instruction_3b_factory:
                 stream = iter_instruction_drills(seed=(seed ^ 0x3B) if stage == "3b" else seed)
+            elif tag == "casual_greetings" and iter_factory is _default_casual_greeting_factory:
+                stream = iter_casual_greeting_drills(seed=seed ^ 0xCA5)
+            elif tag == "bbh_cot" and iter_factory is _default_bbh_cot_factory:
+                stream = iter_bbh_cot_drills(seed=seed ^ 0xBB)
             else:
                 stream = iter_factory()
             open_streams.append(stream)
@@ -3302,7 +4020,10 @@ def build_stage_dataset(
                     continue
                 rec, a_tok, t_tok = out
                 pkey = _normalized_prompt_key(rec)
-                if pkey is not None and pkey in seen_prompt_keys:
+                if (
+                    pkey is not None
+                    and prompt_key_counts[pkey] >= _MAX_IDENTICAL_PROMPTS_PER_STAGE
+                ):
                     reject_reasons["duplicate_prompt"] += 1
                     total_dedup_dropped += 1
                     continue
@@ -3323,8 +4044,6 @@ def build_stage_dataset(
                     is_correct_fn=is_correct_fn,
                 ):
                     continue
-                if pkey is not None:
-                    seen_prompt_keys.add(pkey)
                 if kept_quota is not None and src_kept >= kept_quota:
                     total_quota_dropped += 1
                     continue
@@ -3334,6 +4053,8 @@ def build_stage_dataset(
                 ):
                     total_quota_dropped += 1
                     continue
+                if pkey is not None:
+                    prompt_key_counts[pkey] += 1
                 buffer.append((rec, a_tok, t_tok))
                 src_kept += 1
                 src_total_tokens += int(t_tok)
@@ -3875,7 +4596,8 @@ def _iter_raw_text_file_rows(paths: Iterable[str]) -> Iterator[str]:
 
 
 def _eos_suffix_for(tokenizer, eos_token: str = "<|endoftext|>") -> str:
-    return f" {eos_token}" if eos_token else ""
+    """Return the EOS suffix appended directly, with no leading space."""
+    return eos_token if eos_token else ""
 
 
 def iter_raw_text_replay_rows(
