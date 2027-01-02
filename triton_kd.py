@@ -5988,3 +5988,14 @@ def gather_topk_logits_ref(
             dot = torch.where(in_bounds, dot, torch.zeros_like(dot))
             out[n0:n1, k0:k1] = dot
     return out
+
+
+# Triton 3.9 kernels/autotune configs on sm90 (e.g. global-scratch/TMA paths in
+# the fused KD backward) require a runtime allocator even when the forward pass
+# did not take the TMA helper path. Install the lightweight CUDA allocator once
+# at import so no Triton kernel can fail with "no allocator was set".
+if HAS_TRITON and hasattr(triton, "set_allocator"):
+    try:
+        _ensure_triton_tma_allocator_kd()
+    except Exception:
+        pass

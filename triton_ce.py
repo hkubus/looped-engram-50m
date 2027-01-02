@@ -12575,3 +12575,12 @@ def fused_linear_logprob(
     if return_entropy:
         return logp, ent
     return logp
+
+
+# Install the Triton CUDA scratch allocator once at import (Triton 3.9 sm90
+# global-scratch kernels require one regardless of the forward TMA dispatch).
+if HAS_TRITON and hasattr(triton, "set_allocator"):
+    try:
+        _ensure_triton_tma_allocator()
+    except Exception:
+        pass
