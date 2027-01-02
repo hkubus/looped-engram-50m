@@ -1544,29 +1544,30 @@ if HAS_TRITON:
             if HAS_QUAD:
                 tl.store(EW2_part_ptr + part_ew_base, ew2_acc * inv_ps, mask=n_mask[:, None] & d_mask[None, :], eviction_policy="evict_first")
 
-        if NEED_CE and pid_s == 0:
-            t_tile = tl.load(T_ptr + n_offs, mask=n_mask, other=ignore_index)
-            valid = n_mask & (t_tile != ignore_index) & (t_tile >= 0) & (t_tile < V)
-            safe_t = tl.where(valid, t_tile, 0).to(tl.int64)
-            wt_ptrs = (
-                W_ptr
-                + safe_t[:, None] * stride_wv
-                + d_offs[None, :].to(tl.int64) * stride_wd
-            )
-            if EVEN_D:
-                w_target = tl.load(wt_ptrs, mask=valid[:, None], other=0.0)
-            else:
-                w_target = tl.load(wt_ptrs, mask=valid[:, None] & d_mask[None, :], other=0.0)
-            target_logit = tl.sum(x_tile.to(tl.float32) * w_target.to(tl.float32), axis=1)
-            if HAS_QUAD:
-                w2_target = (w_target.to(tl.float32) * w_target.to(tl.float32) - w2_mean[None, :]).to(w_target.dtype)
-                target_logit = target_logit + c_det_v * tl.sum(
-                    q_tile.to(tl.float32) * w2_target.to(tl.float32), axis=1
+        if NEED_CE:
+            if pid_s == 0:
+                t_tile = tl.load(T_ptr + n_offs, mask=n_mask, other=ignore_index)
+                valid = n_mask & (t_tile != ignore_index) & (t_tile >= 0) & (t_tile < V)
+                safe_t = tl.where(valid, t_tile, 0).to(tl.int64)
+                wt_ptrs = (
+                    W_ptr
+                    + safe_t[:, None] * stride_wv
+                    + d_offs[None, :].to(tl.int64) * stride_wd
                 )
-            if HAS_BIAS:
-                b_target = tl.load(B_ptr + safe_t, mask=valid, other=0.0).to(tl.float32)
-                target_logit = target_logit + b_target
-            tl.store(TLOGIT_ptr + n_offs, target_logit, mask=n_mask)
+                if EVEN_D:
+                    w_target = tl.load(wt_ptrs, mask=valid[:, None], other=0.0)
+                else:
+                    w_target = tl.load(wt_ptrs, mask=valid[:, None] & d_mask[None, :], other=0.0)
+                target_logit = tl.sum(x_tile.to(tl.float32) * w_target.to(tl.float32), axis=1)
+                if HAS_QUAD:
+                    w2_target = (w_target.to(tl.float32) * w_target.to(tl.float32) - w2_mean[None, :]).to(w_target.dtype)
+                    target_logit = target_logit + c_det_v * tl.sum(
+                        q_tile.to(tl.float32) * w2_target.to(tl.float32), axis=1
+                    )
+                if HAS_BIAS:
+                    b_target = tl.load(B_ptr + safe_t, mask=valid, other=0.0).to(tl.float32)
+                    target_logit = target_logit + b_target
+                tl.store(TLOGIT_ptr + n_offs, target_logit, mask=n_mask)
 
     @triton.jit
     def _kd_online_fwd_dx_splitv_merge_kernel(
@@ -3294,29 +3295,30 @@ if HAS_TRITON:
             if HAS_QUAD:
                 tl.store(EW2_part_ptr + part_ew_base, ew2_acc * inv_ps, mask=n_mask[:, None] & d_mask[None, :], eviction_policy="evict_first")
 
-        if NEED_CE and pid_s == 0:
-            t_tile = tl.load(T_ptr + n_offs, mask=n_mask, other=ignore_index)
-            valid = n_mask & (t_tile != ignore_index) & (t_tile >= 0) & (t_tile < V)
-            safe_t = tl.where(valid, t_tile, 0).to(tl.int64)
-            wt_ptrs = (
-                W_ptr
-                + safe_t[:, None] * stride_wv
-                + d_offs[None, :].to(tl.int64) * stride_wd
-            )
-            if EVEN_D:
-                w_target = tl.load(wt_ptrs, mask=valid[:, None], other=0.0)
-            else:
-                w_target = tl.load(wt_ptrs, mask=valid[:, None] & d_mask[None, :], other=0.0)
-            target_logit = tl.sum(x_tile.to(tl.float32) * w_target.to(tl.float32), axis=1)
-            if HAS_QUAD:
-                w2_target = (w_target.to(tl.float32) * w_target.to(tl.float32) - w2_mean[None, :]).to(w_target.dtype)
-                target_logit = target_logit + c_det_v * tl.sum(
-                    q_tile.to(tl.float32) * w2_target.to(tl.float32), axis=1
+        if NEED_CE:
+            if pid_s == 0:
+                t_tile = tl.load(T_ptr + n_offs, mask=n_mask, other=ignore_index)
+                valid = n_mask & (t_tile != ignore_index) & (t_tile >= 0) & (t_tile < V)
+                safe_t = tl.where(valid, t_tile, 0).to(tl.int64)
+                wt_ptrs = (
+                    W_ptr
+                    + safe_t[:, None] * stride_wv
+                    + d_offs[None, :].to(tl.int64) * stride_wd
                 )
-            if HAS_BIAS:
-                b_target = tl.load(B_ptr + safe_t, mask=valid, other=0.0).to(tl.float32)
-                target_logit = target_logit + b_target
-            tl.store(TLOGIT_ptr + exit_i64 * stride_tle + n_offs, target_logit, mask=n_mask)
+                if EVEN_D:
+                    w_target = tl.load(wt_ptrs, mask=valid[:, None], other=0.0)
+                else:
+                    w_target = tl.load(wt_ptrs, mask=valid[:, None] & d_mask[None, :], other=0.0)
+                target_logit = tl.sum(x_tile.to(tl.float32) * w_target.to(tl.float32), axis=1)
+                if HAS_QUAD:
+                    w2_target = (w_target.to(tl.float32) * w_target.to(tl.float32) - w2_mean[None, :]).to(w_target.dtype)
+                    target_logit = target_logit + c_det_v * tl.sum(
+                        q_tile.to(tl.float32) * w2_target.to(tl.float32), axis=1
+                    )
+                if HAS_BIAS:
+                    b_target = tl.load(B_ptr + safe_t, mask=valid, other=0.0).to(tl.float32)
+                    target_logit = target_logit + b_target
+                tl.store(TLOGIT_ptr + exit_i64 * stride_tle + n_offs, target_logit, mask=n_mask)
 
     @triton.jit
     def _multi_kd_online_fwd_dx_splitv_merge_kernel(
@@ -4536,8 +4538,9 @@ if HAS_TRITON:
                             tl.atomic_add(dw_ptrs, dw_upd)
                         else:
                             tl.atomic_add(dw_ptrs, dw_upd, mask=d_mask)
-                    if NEEDS_DB and val_b != 0.0:
-                        tl.atomic_add(DB_ptr + v_idx, val_b)
+                    if NEEDS_DB:
+                        if val_b != 0.0:
+                            tl.atomic_add(DB_ptr + v_idx, val_b)
 
         if NEED_CE:
             ce_x = tl.zeros([D_PAD], dtype=tl.float32)
@@ -4584,8 +4587,9 @@ if HAS_TRITON:
                         tl.atomic_add(dw_ptrs, ce_upd)
                     else:
                         tl.atomic_add(dw_ptrs, ce_upd, mask=d_mask)
-                if NEEDS_DB and ce_b != 0.0:
-                    tl.atomic_add(DB_ptr + t_idx, -ce_b)
+                if NEEDS_DB:
+                    if ce_b != 0.0:
+                        tl.atomic_add(DB_ptr + t_idx, -ce_b)
 
 
 def _quad_dw2_fuse_enabled(
@@ -5596,7 +5600,7 @@ class _TritonTopKKDFunction(torch.autograd.Function):
                     dw = dw_u.to(w_dtype)
                 if want_db and bias is not None and db_u is not None:
                     db = db_u.to(bias.dtype)
-                grads = (dx, dw, None, None, None, None, None, None, None, None, None, None, None, db, dq, dc, None, None)
+                grads = (dx, dw, None, None, None, None, None, None, None, None, None, None, None, db, dq, dc, None, None, None)
                 return grads[: len(ctx.needs_input_grad)]
 
             if needs_dx or want_dq_pre:

@@ -454,6 +454,10 @@ if _HAS_TRITON_LSE:
                     keep_peeling = _tl.full([], 1, dtype=_tl.int32)
                 peel = _tl.zeros([], dtype=_tl.int32)
                 while (peel < K_EFF) & (keep_peeling != 0):
+                    # Pre-declare scf.if outputs in outer scope with exact matching
+                    # 0-d i1 / i32 types for Triton 3.8.0 SSA safety.
+                    has_avail_nan = nan_tile < 0.0
+                    cand_idx_nan = _tl.full([], V, dtype=_tl.int32)
                     if nan_tile > 0.0:
                         avail_nan = avail & (x != x)
                         has_avail_nan = _tl.max(_tl.where(avail_nan, 1.0, 0.0), axis=0) > 0.0
@@ -3932,6 +3936,68 @@ def extract_shards(
                 part_seqs = None if is_sft else seqs[part_s0:part_s1]
                 part_sup_rows = sup_rows[part_s0:part_s1] if (is_sft and sup_rows is not None) else None
                 n_seqs = part_s1 - part_s0
+
+                # P1 split-shard --resume: when --max-seqs-per-shard splits an input
+                # shard into *_p000..pNNN.logits.zst, probe and validate each part
+                # before extracting so already-written parts are skipped cleanly.
+                if resume and len(part_ranges) > 1 and part_out_path.exists():
+                    part_verify_idx = 0 if (shard_idx == 0 and part_idx == 0) else max(1, shard_idx)
+                    part_skip_hdr = None
+                    part_resume_note: Optional[str] = None
+                    if manifest.is_truncated(part_out_path):
+                        part_resume_note = (
+                            f"[extract-resume] existing split shard {part_out_path.name} was "
+                            f"truncated by an earlier --max-tokens cap; regenerating"
+                        )
+                    else:
+                        try:
+                            cand_hdr = read_logit_shard_header(part_out_path)
+                            if not _matches_expected(cand_hdr):
+                                part_resume_note = (
+                                    f"[extract-resume] mismatch on split shard {part_out_path.name} "
+                                    f"(teacher={cand_hdr.teacher!r}); regenerating"
+                                )
+                            elif int(cand_hdr.num_seqs) != int(n_seqs):
+                                part_resume_note = (
+                                    f"[extract-resume] num_seqs mismatch on split shard {part_out_path.name} "
+                                    f"({cand_hdr.num_seqs} != expected {n_seqs}); regenerating"
+                                )
+                            else:
+                                ok_meta, reason = manifest.verify_resumed_shard(
+                                    part_out_path, cand_hdr, shard_idx=part_verify_idx
+                                )
+                                if ok_meta:
+                                    part_skip_hdr = cand_hdr
+                                else:
+                                    part_resume_note = (
+                                        f"[extract-resume] invalid existing split shard "
+                                        f"{part_out_path.name} ({reason}); regenerating"
+                                    )
+                        except Exception as err:
+                            part_resume_note = (
+                                f"[extract-resume] corrupt existing split shard "
+                                f"{part_out_path.name} ({err}); regenerating"
+                            )
+                    if part_resume_note:
+                        print(part_resume_note, flush=True)
+                    if part_skip_hdr is not None:
+                        skipped_shards += 1
+                        total_tokens += part_skip_hdr.num_tokens
+                        manifest.ensure_resumed_shard(
+                            part_out_path, part_skip_hdr, shard_idx=part_verify_idx
+                        )
+                        if upload_cmd and not manifest.is_uploaded(part_out_path):
+                            print(
+                                f"[extract-resume] retrying pending upload for {part_out_path.name}",
+                                flush=True,
+                            )
+                            uploader.submit(part_out_path, manifest.manifest_path)
+                        print(
+                            f"[extract-resume] skipping existing {part_out_path.name} "
+                            f"({part_skip_hdr.num_tokens:,} tok, teacher={part_skip_hdr.teacher})",
+                            flush=True,
+                        )
+                        continue
 
                 shard_ids = np.empty((n_seqs, lsteps, top_k), dtype=np.int32)
                 shard_lp = np.empty((n_seqs, lsteps, top_k), dtype=np.float16)

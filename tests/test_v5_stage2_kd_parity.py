@@ -1868,3 +1868,291 @@ def test_tier_a_triton_kd_ast_reset_to_zero_and_hygiene():
                     assert not isinstance(child, (ast.Break, ast.Continue, ast.Return)), (
                         f"{kname} has forbidden {type(child).__name__} inside loop"
                     )
+
+
+# ===========================================================================
+# 12. Gate-P2B Blocker Regression Tests (Blockers #1..#5)
+# ===========================================================================
+
+
+def test_gate_blocker1_uniform_tail_bwd_19_tuple_arity(monkeypatch):
+    """[Blocker #1] _TritonTopKKDFunction.backward with uniform_tail_bwd=True returns a 19-tuple."""
+    N, V, D, K = 8, 64, 16, 4
+    x = torch.randn(N, D, dtype=torch.bfloat16, requires_grad=True)
+    w = torch.randn(V, D, dtype=torch.bfloat16, requires_grad=True)
+    b = torch.randn(V, dtype=torch.float32, requires_grad=True)
+    q = torch.randn(N, D, dtype=torch.bfloat16, requires_grad=True)
+    c = torch.tensor(0.15, dtype=torch.float32, requires_grad=True)
+    idx = torch.randint(0, V, (N, K), dtype=torch.int32)
+    tl = -torch.rand(N, K, dtype=torch.float32)
+    t = torch.randint(0, V, (N,), dtype=torch.int64)
+
+    uniform_called = {"n": 0}
+
+    def _stub_fwd():
+        class _K:
+            def __getitem__(self, grid):
+                def _launch(*args, **kwargs):
+                    # _linear_kd_fwd_kernel writes lse2_t (args[4]), lse2_1 (args[5]), ce_loss_tok (args[6])
+                    args[4].zero_()
+                    args[5].zero_()
+                    args[6].zero_()
+                return _launch
+        return _K()
+
+    def _stub_gather():
+        class _K:
+            def __getitem__(self, grid):
+                def _launch(*args, **kwargs):
+                    args[4].zero_()
+                return _launch
+        return _K()
+
+    def _stub_uniform_bwd(*args, **kwargs):
+        uniform_called["n"] += 1
+        return (
+            torch.ones((N, D), dtype=torch.float32),
+            torch.ones((N, D), dtype=torch.float32),
+            torch.ones((V, D), dtype=torch.float32),
+            torch.ones((V,), dtype=torch.float32),
+        )
+
+    def _stub_stats():
+        class _K:
+            def __getitem__(self, grid):
+                def _launch(*args, **kwargs):
+                    args[4].zero_()
+                    args[5].zero_()
+                    args[6].zero_()
+                return _launch
+        return _K()
+
+    monkeypatch.setattr(triton_kd, "has_triton_kd", lambda: True)
+    monkeypatch.setattr(triton_kd, "_KD_FWD_DX_CONFIGS", [], raising=False)
+    monkeypatch.setattr(triton_kd, "_KD_DW_CONFIGS", [], raising=False)
+    monkeypatch.setattr(triton_kd, "_linear_kd_fwd_kernel", _stub_fwd(), raising=False)
+    monkeypatch.setattr(triton_kd, "_gather_topk_logits_kernel", _stub_gather(), raising=False)
+    monkeypatch.setattr(triton_kd, "_gather_topk_logits_kernel_vec", _stub_gather(), raising=False)
+    monkeypatch.setattr(triton_kd, "_fused_topk_kd_stats_kernel", _stub_stats(), raising=False)
+    monkeypatch.setattr(triton_kd, "uniform_tail_kd_backward", _stub_uniform_bwd)
+    monkeypatch.setattr(triton_kd, "triton", SimpleNamespace(cdiv=lambda a, b: (a + b - 1) // b), raising=False)
+    monkeypatch.setattr(torch.Tensor, "is_cuda", property(lambda self: True))
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
+
+    # Exercises full autograd apply() -> backward() with all 19 forward arguments
+    # and uniform_tail_bwd=True; previously crashed with RuntimeError (expected 19, got 18).
+    kl, ce, z = triton_kd._TritonTopKKDFunction.apply(
+        x, w, idx, tl, t, None, None, 1.0, 0.7, -100, True, "forward", 0.5,
+        b, q, c, 0.0, True, False,
+    )
+    (kl + ce + z).backward()
+
+    assert uniform_called["n"] == 1
+    assert x.grad is not None and x.grad.shape == x.shape
+    assert w.grad is not None and w.grad.shape == w.shape
+    assert b.grad is not None and b.grad.shape == b.shape
+    assert q.grad is not None and q.grad.shape == q.shape
+    assert c.grad is not None and c.grad.shape == c.shape
+
+
+def test_gate_blocker2_resume_rejects_empty_opt_state_and_empty_param_groups(tmp_path: Path):
+    """[Blocker #2] --resume fails closed on empty {} or empty param_groups optimizer_state_dict."""
+    ov = _tiny_student_overrides()
+    cfg = config_mod.get_preset_config("looped_engram_50m", **ov)
+    stu = model_mod.build_model(cfg, load_canon_from_tokenizer=False)
+    teacher = _TinyTeacher(vocab_size=ov["vocab_size"])
+
+    bad_opt_states = [
+        {},
+        {"state": {}, "param_groups": []},
+        {"state": {}, "param_groups": [{}]},
+        {"param_groups": [{"params": [0]}]},  # missing "state" dict
+    ]
+    for idx_case, bad_opt in enumerate(bad_opt_states):
+        ckpt = tmp_path / f"bad_opt_{idx_case}.pt"
+        torch.save(
+            {
+                "config": cfg.to_dict(),
+                "model_state_dict": stu.state_dict(),
+                "optimizer_state_dict": bad_opt,
+                "step": 2,
+                "tokens_seen": 32,
+            },
+            ckpt,
+        )
+        args = _make_kd_args(
+            tmp_path,
+            out_dir=str(tmp_path / f"bad_resume_{idx_case}"),
+            resume=str(ckpt),
+            max_steps=3,
+        )
+        with pytest.raises(ValueError, match="optimizer_state_dict"):
+            train_kd.train_kd(args, teacher_model=teacher, student_overrides=ov)
+
+    # Control: a real checkpoint produced by train_kd (with valid param_groups & state) resumes cleanly.
+    args_r1 = _make_kd_args(tmp_path, out_dir=str(tmp_path / "good_r1"), max_steps=1)
+    res_r1 = train_kd.train_kd(args_r1, teacher_model=teacher, student_overrides=ov)
+    args_r2 = _make_kd_args(
+        tmp_path,
+        out_dir=str(tmp_path / "good_r2"),
+        resume=res_r1["final_checkpoint"],
+        max_steps=2,
+    )
+    res_r2 = train_kd.train_kd(args_r2, teacher_model=teacher, student_overrides=ov)
+    assert res_r2["steps"] == 2
+
+
+def test_gate_blocker3_zero_mixed_constexpr_runtime_ifs_in_triton_kernels():
+    """[Blocker #3] Zero mixed tl.constexpr + runtime `if` conditions across all Triton kernels."""
+    violations: list[str] = []
+    for rel in ("triton_kd.py", "extract_teacher_logits.py"):
+        tree = ast.parse(_read_src(rel))
+        for fn in ast.walk(tree):
+            if not (
+                isinstance(fn, ast.FunctionDef)
+                and any("triton.jit" in ast.unparse(d) for d in fn.decorator_list)
+            ):
+                continue
+            cexprs = {
+                a.arg
+                for a in fn.args.args
+                if a.annotation is not None and "constexpr" in ast.unparse(a.annotation)
+            }
+            for sub in ast.walk(fn):
+                if isinstance(sub, ast.If):
+                    names = {n.id for n in ast.walk(sub.test) if isinstance(n, ast.Name)}
+                    used_c = names & cexprs
+                    runtime_names = {
+                        x
+                        for x in (names - cexprs)
+                        if x not in ("tl", "_tl", "True", "False", "None")
+                    }
+                    if used_c and runtime_names:
+                        violations.append(
+                            f"{rel}:{sub.lineno} {fn.name}: {ast.unparse(sub.test)}"
+                        )
+    assert violations == [], f"mixed constexpr+runtime if guards found: {violations}"
+
+
+def test_gate_blocker4_triton_fused_topk_scf_if_ssa_predeclared():
+    """[Blocker #4] has_avail_nan and cand_idx_nan are pre-declared before `if nan_tile > 0.0:`."""
+    tree = ast.parse(_read_src("extract_teacher_logits.py"))
+    fn = next(
+        n
+        for n in ast.walk(tree)
+        if isinstance(n, ast.FunctionDef) and n.name == "_triton_fused_topk_lse_kernel"
+    )
+    while_node = next(n for n in ast.walk(fn) if isinstance(n, ast.While))
+    pre_assigned: set[str] = set()
+    saw_nan_if = False
+    for stmt in while_node.body:
+        if isinstance(stmt, ast.If) and "nan_tile > 0.0" in ast.unparse(stmt.test):
+            saw_nan_if = True
+            assert "has_avail_nan" in pre_assigned, "has_avail_nan not pre-declared before scf.if"
+            assert "cand_idx_nan" in pre_assigned, "cand_idx_nan not pre-declared before scf.if"
+            break
+        if isinstance(stmt, ast.Assign):
+            for tgt in stmt.targets:
+                if isinstance(tgt, ast.Name):
+                    pre_assigned.add(tgt.id)
+    assert saw_nan_if, "expected `if nan_tile > 0.0:` inside peel while loop"
+
+
+def test_gate_blocker5_split_shard_resume_skips_existing_parts(tmp_path: Path):
+    """[Blocker #5] extract_shards --resume skips already-written split parts (full & partial)."""
+    V = 64
+    seq_len = 8
+    in_dir = tmp_path / "bins_split_resume"
+    out_dir = tmp_path / "ext_split_resume"
+    in_dir.mkdir()
+    toks = np.random.RandomState(123).randint(0, V, size=7 * (seq_len + 1), dtype=np.uint32)
+    in_shard = in_dir / "train_000.bin"
+    in_shard.write_bytes(toks.tobytes())
+    teacher = _TinyTeacher(vocab_size=V, hidden=16)
+
+    class _CountingExtractor(etl.HFChunkedExtractor):
+        def __init__(self, *a, **kw):
+            super().__init__(*a, **kw)
+            self.extract_calls = 0
+
+        @functools.wraps(etl.HFChunkedExtractor.extract_batch)
+        def extract_batch(self, *a, **kw):
+            self.extract_calls += 1
+            return super().extract_batch(*a, **kw)
+
+        @functools.wraps(etl.HFChunkedExtractor.extract_batch_async)
+        def extract_batch_async(self, *a, **kw):
+            self.extract_calls += 1
+            return super().extract_batch_async(*a, **kw)
+
+    # Run 1: extract all 3 split parts (3, 3, 1 seqs).
+    ext1 = _CountingExtractor(
+        teacher, device=torch.device("cpu"), teacher_dtype="fp32", lm_head_chunk_size=16
+    )
+    res1 = etl.extract_shards(
+        extractor=ext1,
+        input_shards=[in_shard],
+        out_dir=out_dir,
+        teacher="tiny-teacher",
+        vocab_size=V,
+        seq_len=seq_len,
+        top_k=32,
+        stride=1,
+        batch_size=2,
+        store_logz=True,
+        logz_temperature=2.0,
+        max_seqs_per_shard=3,
+        resume=True,
+    )
+    assert res1["written_shards"] == 3 and res1["skipped_shards"] == 0
+    assert ext1.extract_calls > 0
+
+    # Run 2: full resume -> skips all 3 split parts with ZERO extractor forward passes!
+    ext2 = _CountingExtractor(
+        teacher, device=torch.device("cpu"), teacher_dtype="fp32", lm_head_chunk_size=16
+    )
+    res2 = etl.extract_shards(
+        extractor=ext2,
+        input_shards=[in_shard],
+        out_dir=out_dir,
+        teacher="tiny-teacher",
+        vocab_size=V,
+        seq_len=seq_len,
+        top_k=32,
+        stride=1,
+        batch_size=2,
+        store_logz=True,
+        logz_temperature=2.0,
+        max_seqs_per_shard=3,
+        resume=True,
+    )
+    assert res2["written_shards"] == 0
+    assert res2["skipped_shards"] == 3
+    assert res2["total_tokens"] == res1["total_tokens"]
+    assert ext2.extract_calls == 0
+
+    # Run 3: partial resume (delete _p001) -> skips _p000 and _p002, regenerates ONLY _p001!
+    p1 = out_dir / "train_000_p001.logits.zst"
+    p1.unlink()
+    ext3 = _CountingExtractor(
+        teacher, device=torch.device("cpu"), teacher_dtype="fp32", lm_head_chunk_size=16
+    )
+    res3 = etl.extract_shards(
+        extractor=ext3,
+        input_shards=[in_shard],
+        out_dir=out_dir,
+        teacher="tiny-teacher",
+        vocab_size=V,
+        seq_len=seq_len,
+        top_k=32,
+        stride=1,
+        batch_size=2,
+        store_logz=True,
+        logz_temperature=2.0,
+        max_seqs_per_shard=3,
+        resume=True,
+    )
+    assert res3["written_shards"] == 1
+    assert res3["skipped_shards"] == 2
+    assert res3["total_tokens"] == res1["total_tokens"]
+    assert p1.exists() and ls.read_logit_shard_header(p1).num_seqs == 3

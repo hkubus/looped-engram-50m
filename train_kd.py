@@ -2289,14 +2289,29 @@ def _validate_resume_optimizer_state(
     resume_payload: dict[str, Any],
     resume_path: Any,
 ) -> None:
-    """Fail closed when `--resume` targets a weights-only checkpoint (P0-13)."""
+    """Fail closed when `--resume` targets a weights-only or cold-optimizer checkpoint (P0-13)."""
+    opt_state = resume_payload.get("optimizer_state_dict")
     if bool(resume_payload.get("weights_only_checkpoint")) or not isinstance(
-        resume_payload.get("optimizer_state_dict"), dict
+        opt_state, dict
     ):
         raise ValueError(
             f"Cannot --resume from weights-only checkpoint {resume_path}: "
             "weights_only_checkpoint=True or optimizer_state_dict is missing/non-dict. "
             "Use --student-ckpt to warm-start weights from a weights-only checkpoint."
+        )
+    param_groups = opt_state.get("param_groups")
+    opt_inner_state = opt_state.get("state")
+    if (
+        not isinstance(param_groups, list)
+        or len(param_groups) == 0
+        or not isinstance(opt_inner_state, dict)
+        or not any(isinstance(g, dict) and g.get("params") for g in param_groups)
+    ):
+        raise ValueError(
+            f"Cannot --resume from checkpoint {resume_path}: "
+            "optimizer_state_dict is empty or missing valid param_groups/state "
+            "(refusing to silently resume with a cold optimizer). "
+            "Use --student-ckpt to warm-start weights instead."
         )
 
 
