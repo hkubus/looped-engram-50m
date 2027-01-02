@@ -3462,9 +3462,15 @@ class BaseFactorizedLM(nn.Module):
 
     def set_sdpa_backend(self, backend: str) -> None:
         self.cfg.sdpa_backend = backend
+        use_triton = bool(getattr(self.cfg, "use_triton_attn", False)) or (
+            backend == "triton"
+        )
         for mod in self.modules():
             if isinstance(mod, GQAAttention):
                 mod.sdpa_backend = backend
+                # Keep the triton-attn dispatch flag in sync with the requested
+                # backend (constructor derives it from sdpa_backend == "triton").
+                mod.use_triton_attn = use_triton
 
     def set_fused_ops(self, enabled: bool) -> None:
         self.cfg.use_fused_ops = bool(enabled)

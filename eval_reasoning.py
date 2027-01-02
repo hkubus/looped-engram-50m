@@ -43,7 +43,7 @@ import torch
 import eval_probes
 from chat import ThinkLoopBreaker, sample_next_token_batch
 from config import QWEN_EOT_TOKEN_ID, QWEN_IM_END_TOKEN_ID, QWEN_IM_START_TOKEN_ID
-from eval_mc import load_model_from_checkpoint
+from eval_mc import _maybe_precast_model_for_amp, load_model_from_checkpoint
 from model import CUDAGraphDecodeRunner, LoopedKVCache, apply_loopcd_logits, count_parameters
 from tokenizer_utils import load_qwen_tokenizer
 
@@ -371,6 +371,58 @@ def _strip_quote_echo(text: str) -> str:
     return (text or "").strip().strip(_QUOTE_ECHO_CHARS).strip()
 
 
+def _strip_numeric_answer_wrappers(text: str) -> str:
+    """Loop-strip markdown emphasis / quotes / trailing punctuation from an answer token."""
+    s = (text or "").strip()
+    for _ in range(8):
+        nxt = s.strip().strip("*_" + _QUOTE_ECHO_CHARS).rstrip(" .!").strip()
+        if nxt == s:
+            break
+        s = nxt
+    return s
+
+
+def _strict_hash_payload(cleaned: str) -> Optional[str]:
+    """Return the payload of a strict single `#### <answer>` final line, else None.
+
+    Strict contract: at most one `####` marker in the cleaned tail, located on the
+    final non-empty line with the answer as the remainder of that line. Rejects
+    duplicate `####` markers and trailing junk lines after the answer line.
+    Returns None when no marker is present at all (so callers can fall back to
+    boxed/answer-is paths).
+    """
+    if "####" not in cleaned:
+        return None
+    if cleaned.count("####") != 1:
+        return None
+    lines = [ln.strip() for ln in cleaned.splitlines() if ln.strip()]
+    if not lines:
+        return None
+    last = lines[-1]
+    idx = last.find("####")
+    if idx < 0:
+        return None
+    payload = last[idx + 4 :].strip()
+    return payload or None
+
+
+def _strict_hash_numeric_answer(cleaned: str) -> Optional[str]:
+    """Normalize a strict `#### <num>` answer, rejecting trailing junk/duplicates."""
+    payload = _strict_hash_payload(cleaned)
+    if payload is None:
+        return None
+    cand = _strip_numeric_answer_wrappers(payload)
+    if not cand:
+        return None
+    num = normalize_number(cand)
+    if num is not None:
+        return num
+    frac = _parse_latex_fraction_value(cand)
+    if frac is not None:
+        return _fraction_to_number_string(frac)
+    return None
+
+
 def extract_numeric_answer(text: str) -> Optional[str]:
     """Extract and normalize a final numeric answer for SVAMP / GSM8K.
 
@@ -390,12 +442,9 @@ def extract_numeric_answer(text: str) -> Optional[str]:
         cleaned = body
         salvaged = True
 
-    # 1. Explicit `#### <answer>` (take the last occurrence).
-    hash_matches = re.findall(r"####\s*([^\n]+)", cleaned)
-    if hash_matches:
-        num = _extract_cand_number(hash_matches[-1])
-        if num is not None:
-            return num
+    # 1. Explicit `#### <answer>` with a strict single-marker final-line contract.
+    if "####" in cleaned:
+        return _strict_hash_numeric_answer(cleaned)
 
     # 2. Explicit `\boxed{...}`.
     boxed = _extract_last_boxed(cleaned)
@@ -523,7 +572,7 @@ def _strict_bool_line(line: str) -> Optional[str]:
     s = line.strip()
     if not s:
         return None
-    core = s.rstrip(" .!").strip().strip("*_`'\"")
+    core = _strip_numeric_answer_wrappers(s)
     if re.fullmatch(r"(?:true|false)", core, flags=re.IGNORECASE):
         return _extract_bool_polarity(core)
     m = _ANSWER_DECL_RE.search(s)
@@ -580,7 +629,7 @@ def _strict_yes_no_line(line: str) -> Optional[str]:
     s = line.strip()
     if not s:
         return None
-    core = s.rstrip(" .!").strip().strip("*_`'\"")
+    core = _strip_numeric_answer_wrappers(s)
     if re.fullmatch(r"(?:yes|no)", core, flags=re.IGNORECASE):
         return _extract_yes_no_polarity(core)
     m = _ANSWER_DECL_RE.search(s)
@@ -1432,9 +1481,11 @@ def extract_math_answer(text: str) -> Optional[str]:
         if val:
             return val
 
-    hash_matches = re.findall(r"####\s*([^\n]+)", cleaned)
-    if hash_matches:
-        val = _strip_outer_latex_wrappers(hash_matches[-1])
+    if "####" in cleaned:
+        payload = _strict_hash_payload(cleaned)
+        if payload is None:
+            return None
+        val = _strip_outer_latex_wrappers(payload)
         if val:
             return val
 
@@ -3752,10 +3803,7 @@ def main(argv: Optional[list[str]] = None) -> dict[str, Any]:
 
     if args.checkpoint:
         model, cfg = load_model_from_checkpoint(Path(args.checkpoint), device)
-        if use_amp:
-            # Pre-cast weights once at load (inference_mode disables autocast's
-            # cached casts, so fp32 weights would re-cast on every forward).
-            model.to(dtype=amp_dtype)
+        _maybe_precast_model_for_amp(model, use_amp, amp_dtype)
         tokenizer = load_qwen_tokenizer(cfg.tokenizer_name)
         param_counts = count_parameters(model)
         eval_decode_runner: Optional[CUDAGraphDecodeRunner] = (

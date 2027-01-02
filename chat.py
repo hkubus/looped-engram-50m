@@ -211,20 +211,27 @@ def _move_model_with_engram_placement(
     """Place backbone on `device`/`dtype` and Engram table on GPU or CPU.
 
     Returns the effective engram placement string (`"gpu"`, `"cpu"`, or `"none"`).
+
+    For bf16, keep fp32 master weights/buffers and rely on CUDA autocast for
+    bf16 compute. Casting the whole module to bf16 truncates fp32 buffers and
+    scalars (RoPE inv_freq/cos/sin, quad_c_det, v_res_lambdas, delta_loop_scale,
+    norms, vocab_bias, ConformalG2) and changes fused-op dtype routing,
+    corrupting train-vs-eval parity. fp16/fp32 behavior is unchanged.
     """
+    storage_dtype = torch.float32 if dtype == torch.bfloat16 else dtype
     eng = getattr(model, "engram_table", None)
     if eng is None:
-        model.to(device=device, dtype=dtype)
+        model.to(device=device, dtype=storage_dtype)
         return "none"
 
     mode = (engram_device_arg or "auto").strip().lower()
     if device.type == "cpu":
-        model.to(device=device, dtype=dtype)
+        model.to(device=device, dtype=storage_dtype)
         return "cpu"
 
     if mode == "auto":
         # Cast model first on CPU so estimated size reflects target dtype.
-        eng_bytes = sum(p.numel() * dtype.itemsize for p in eng.parameters())
+        eng_bytes = sum(p.numel() * storage_dtype.itemsize for p in eng.parameters())
         try:
             free_bytes, _ = torch.cuda.mem_get_info(device)
         except Exception:
@@ -240,11 +247,11 @@ def _move_model_with_engram_placement(
         raise ValueError(f"Unsupported --engram-device {engram_device_arg!r}. Use auto, gpu, or cpu.")
 
     if eff_eng == "gpu":
-        model.to(device=device, dtype=dtype)
+        model.to(device=device, dtype=storage_dtype)
         return "gpu"
 
     # Offload only EngramTable to CPU; move backbone + gates to GPU.
-    model.to(device=device, dtype=dtype)
+    model.to(device=device, dtype=storage_dtype)
     eng.to(device=torch.device("cpu"))
     # Keep table weights in fp32 on CPU for fast/accurate embedding gather on x86.
     for attr in ("table", "table_1gram", "engram_uni", "engram_hash"):
