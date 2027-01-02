@@ -47,6 +47,7 @@ from logit_shards import (
     MAX_INTERLEAVE_SHARDS,
     InterleavedLogitShardStream,
     OfflineLogitShardDataset,
+    _probe_manifest_logz_temperature,
     _probe_manifest_val_reserve_tokens,
     discover_logit_shards,
     read_logit_shard_header,
@@ -59,7 +60,13 @@ from losses import (
     quad_rbf_weight_h2,
 )
 from model import ModelOutput, build_model, count_parameters, resolve_loop_range
-from optim import build_optimizer, load_optimizer_state_compat, resolve_fp8_ce_flag
+from optim import (
+    MuonAdamW,
+    build_optimizer,
+    combined_grad_norms,
+    load_optimizer_state_compat,
+    resolve_fp8_ce_flag,
+)
 from tokenizer_utils import load_qwen_tokenizer
 from train_sft import PackedSFTStream
 from train import (
@@ -1605,6 +1612,15 @@ def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
     p.add_argument("--weight-decay", type=float, default=0.1)
     p.add_argument("--engram-lr-mult", type=float, default=3.0)
     p.add_argument(
+        "--engram-uni-lr-mult",
+        type=float,
+        default=None,
+        help="Optional LR multiplier for engram_table.engram_uni.weight (P0-14). "
+        "Default None resolves to 0.0 when --engram-lr-mult==0.0, "
+        "min(1.0, engram_lr_mult) when 0 < engram_lr_mult < 1.0, else 1.0. "
+        "engram_uni.weight is frozen ONLY when effective engram_uni_lr_mult == 0.0.",
+    )
+    p.add_argument(
         "--embed-lr-mult",
         type=float,
         default=1.0,
@@ -1619,6 +1635,12 @@ def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
         help="LR multiplier for Engram v4 PLE gate sites via build_optimizer's engram_ple "
         "group (SFT parity: pass 0.1; default 1.0 preserves legacy grouping)",
     )
+    p.add_argument(
+        "--loop-ctrl-lr-mult",
+        type=float,
+        default=1.0,
+        help="LR multiplier for loop-control parameters via build_optimizer's loop_ctrl group (default: 1.0)",
+    )
     p.add_argument("--engram-wd", type=float, default=0.0)
     p.add_argument(
         "--engram-sparse-adamw",
@@ -1629,6 +1651,44 @@ def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
         "--engram-lazy-lion",
         action="store_true",
         help="Use zero-sync BF16 Row-Sparse Lazy Lion for engram_table.* (matching train.py)",
+    )
+    p.add_argument(
+        "--engram-beta2",
+        type=float,
+        default=0.99,
+        help="Lazy Lion beta2 for engram tables (default: 0.99, matching train.py)",
+    )
+    p.add_argument(
+        "--muon-gs",
+        action="store_true",
+        default=False,
+        help="Use MuonGS Gram-Schmidt radial projection (wd=0, matching train.py)",
+    )
+    p.add_argument(
+        "--muon-pe6",
+        action="store_true",
+        default=False,
+        help="Use 6-step Polar Express orthogonalization instead of NS5 in Muon",
+    )
+    p.add_argument(
+        "--muon-hybrid-polar",
+        action="store_true",
+        default=False,
+        help="Use HybridPolarGradM per-param Muon path when supported by build_optimizer",
+    )
+    p.add_argument(
+        "--samuon-gamma",
+        type=float,
+        default=1.0,
+        help="SAMuon-lite bulk spectral boost gamma (>1.0, e.g. 2.5, matching train.py)",
+    )
+    p.add_argument(
+        "--kd-update-engram-ema",
+        action="store_true",
+        default=False,
+        help="Opt-in: keep engram_ema_zero_mean running-EMA updates active during KD "
+        "(default: frozen via set_ema_update_active(False); snapshots/restores EMA "
+        "buffers on skipped steps when enabled).",
     )
     p.add_argument("--grad-clip", type=float, default=1.0)
     p.add_argument(
@@ -1664,7 +1724,20 @@ def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
         "--grad-checkpoint-mode",
         type=str,
         default="none",
-        choices=["none", "mlp", "every2", "loop", "full"],
+        choices=["none", "powlu", "mlp", "every2", "loop", "tail_loop", "full"],
+    )
+    p.add_argument(
+        "--ckpt-trigger-r",
+        type=int,
+        default=4,
+        help="For --grad-checkpoint-mode tail_loop: activate tail-loop checkpointing only when num_loops > trigger_r (default: 4)",
+    )
+    p.add_argument(
+        "--ckpt-from-loop",
+        type=int,
+        default=3,
+        help="For --grad-checkpoint-mode tail_loop: first 0-based core loop index to checkpoint when triggered "
+        "(default: 3; capped at <= 3 with fallback 2 when use_lc_moa=True per B-6)",
     )
     p.add_argument(
         "--ce-backend",
@@ -1685,7 +1758,8 @@ def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
         action="store_true",
         help="Opt-in triton_attn.py GQA-native fused attention (train.py parity).",
     )
-    p.add_argument("--fp8", action="store_true")
+    p.add_argument("--fp8", action="store_true", default=False)
+    p.add_argument("--no-fp8", dest="fp8", action="store_false", help="Explicitly disable FP8 training (Wave 4 B-10 parity)")
     p.add_argument(
         "--fp8-recipe",
         type=str,
@@ -2191,6 +2265,251 @@ def _resolve_logz_temperature(
     return temperature, True, None
 
 
+def _resolve_engram_uni_lr_mult(
+    engram_lr_mult: float,
+    engram_uni_lr_mult: Optional[float],
+) -> float:
+    """Resolve effective LR multiplier for `engram_table.engram_uni.weight` (P0-14)."""
+    if engram_uni_lr_mult is not None:
+        val = float(engram_uni_lr_mult)
+        if not math.isfinite(val) or val < 0.0:
+            raise ValueError(
+                f"engram_uni_lr_mult must be finite and >= 0, got {engram_uni_lr_mult!r}"
+            )
+        return val
+    mult = float(engram_lr_mult)
+    if mult == 0.0:
+        return 0.0
+    if 0.0 < mult < 1.0:
+        return min(1.0, mult)
+    return 1.0
+
+
+def _validate_resume_optimizer_state(
+    resume_payload: dict[str, Any],
+    resume_path: Any,
+) -> None:
+    """Fail closed when `--resume` targets a weights-only or cold-optimizer checkpoint (P0-13)."""
+    opt_state = resume_payload.get("optimizer_state_dict")
+    if bool(resume_payload.get("weights_only_checkpoint")) or not isinstance(
+        opt_state, dict
+    ):
+        raise ValueError(
+            f"Cannot --resume from weights-only checkpoint {resume_path}: "
+            "weights_only_checkpoint=True or optimizer_state_dict is missing/non-dict. "
+            "Use --student-ckpt to warm-start weights from a weights-only checkpoint."
+        )
+    param_groups = opt_state.get("param_groups")
+    opt_inner_state = opt_state.get("state")
+    if (
+        not isinstance(param_groups, list)
+        or len(param_groups) == 0
+        or not isinstance(opt_inner_state, dict)
+        or not any(isinstance(g, dict) and g.get("params") for g in param_groups)
+    ):
+        raise ValueError(
+            f"Cannot --resume from checkpoint {resume_path}: "
+            "optimizer_state_dict is empty or missing valid param_groups/state "
+            "(refusing to silently resume with a cold optimizer). "
+            "Use --student-ckpt to warm-start weights instead."
+        )
+
+
+def _configure_grad_checkpointing(
+    student: nn.Module,
+    cfg: Any,
+    ckpt_mode: str,
+    *,
+    ckpt_trigger_r: int = 4,
+    ckpt_from_loop: int = 3,
+) -> dict[str, Any]:
+    """Configure student activation checkpointing with Wave 4 `tail_loop` + B-6 LC-MoA guard (P0-05).
+
+    Safely inspects `student.set_grad_checkpointing` signature and `VALID_CKPT_MODES`
+    so `tail_loop` works cleanly on base `69565ad` (falling back to `loop`/`full`
+    before Wave 4 `WT-4A` merges) AND forwards `(trigger_r, from_loop)` once present.
+    Enforces B-6 LC-MoA guard: `from_loop <= 3`, falling back to `2` when `use_lc_moa=True`.
+    """
+    mode = str(ckpt_mode).lower()
+    trigger_r = max(1, int(ckpt_trigger_r))
+    from_loop = max(0, int(ckpt_from_loop))
+    use_lc_moa = bool(getattr(cfg, "use_lc_moa", False))
+    lc_moa_guarded = False
+
+    if mode == "tail_loop" and use_lc_moa and from_loop > 3:
+        warnings.warn(
+            f"[kd-ckpt] B-6 LC-MoA guard: --ckpt-from-loop {from_loop} > 3 is unsafe with "
+            "use_lc_moa=True (OOM risk on R=8); falling back to from_loop=2.",
+            UserWarning,
+            stacklevel=2,
+        )
+        print(
+            f"[kd-ckpt] B-6 LC-MoA guard: clamping from_loop {from_loop} -> 2 (use_lc_moa=True)",
+            flush=True,
+        )
+        from_loop = 2
+        lc_moa_guarded = True
+
+    raw = unwrap_model(student)
+    valid_modes = tuple(getattr(raw, "VALID_CKPT_MODES", ()))
+    try:
+        sig_params = inspect.signature(student.set_grad_checkpointing).parameters
+    except (TypeError, ValueError):
+        sig_params = {}
+
+    eff_mode = mode
+    ckpt_kwargs: dict[str, Any] = {}
+    if mode == "tail_loop":
+        if valid_modes and "tail_loop" not in valid_modes:
+            eff_mode = "loop" if ("loop" in valid_modes and bool(getattr(cfg, "is_looped", False))) else "full"
+            warnings.warn(
+                f"[kd-ckpt] model.VALID_CKPT_MODES={valid_modes} does not yet include 'tail_loop'; "
+                f"falling back to {eff_mode!r} safely.",
+                UserWarning,
+                stacklevel=2,
+            )
+            print(
+                f"[kd-ckpt] note: model lacks native 'tail_loop' mode; falling back to {eff_mode!r}",
+                flush=True,
+            )
+        else:
+            if "trigger_r" in sig_params:
+                ckpt_kwargs["trigger_r"] = trigger_r
+            if "from_loop" in sig_params:
+                ckpt_kwargs["from_loop"] = from_loop
+    elif mode == "powlu":
+        if valid_modes and "powlu" not in valid_modes:
+            eff_mode = "mlp" if "mlp" in valid_modes else "none"
+            print(
+                f"[kd-ckpt] note: model lacks native 'powlu' mode; falling back to {eff_mode!r}",
+                flush=True,
+            )
+
+    student.set_grad_checkpointing(eff_mode, **ckpt_kwargs)
+    return {
+        "requested_mode": mode,
+        "effective_mode": eff_mode,
+        "trigger_r": trigger_r,
+        "from_loop": from_loop,
+        "lc_moa_guarded": lc_moa_guarded,
+        "forwarded_kwargs": ckpt_kwargs,
+    }
+
+
+def _warm_start_extended_loop_slots(
+    student: nn.Module,
+    cfg: Any,
+    loop_max: int,
+) -> bool:
+    """Warm-start newly unlocked loop slots from the last trained slot (P1-08).
+
+    Must run AFTER deferred `--fp8` `load_state_dict` so loaded weights are not
+    overwritten on top of the extended slots. Returns True iff slots were copied.
+    """
+    if not bool(getattr(cfg, "is_looped", False)):
+        return False
+    prev_max_trained = (
+        cfg.max_trained_loops if cfg.max_trained_loops > 0 else cfg.default_num_loops
+    )
+    if loop_max <= prev_max_trained:
+        return False
+    raw = unwrap_model(student)
+    loop_step_emb = getattr(raw, "loop_step_emb", None)
+    loop_attn_scales = getattr(raw, "loop_attn_scales", None)
+    loop_ffn_scales = getattr(raw, "loop_ffn_scales", None)
+    v_res_lambdas = getattr(raw, "v_res_lambdas", None)
+    engram_core_gate = getattr(raw, "engram_core_gate", None)
+    loop_gate_bias = (
+        getattr(engram_core_gate, "loop_gate_bias", None)
+        if engram_core_gate is not None
+        else None
+    )
+    loop_gate_temp = (
+        getattr(engram_core_gate, "loop_gate_temp", None)
+        if engram_core_gate is not None
+        else None
+    )
+    copied = False
+    if prev_max_trained >= 1:
+        with torch.no_grad():
+            src_slot = prev_max_trained - 1
+            if (
+                loop_step_emb is not None
+                and loop_attn_scales is not None
+                and loop_ffn_scales is not None
+            ):
+                cap = min(loop_max, loop_step_emb.weight.shape[0])
+                if src_slot < cap:
+                    for dst_slot in range(prev_max_trained, cap):
+                        loop_step_emb.weight[dst_slot].copy_(loop_step_emb.weight[src_slot])
+                        loop_attn_scales[dst_slot].copy_(loop_attn_scales[src_slot])
+                        loop_ffn_scales[dst_slot].copy_(loop_ffn_scales[src_slot])
+                    copied = True
+            if v_res_lambdas is not None:
+                cap_v = min(loop_max, v_res_lambdas.shape[0])
+                if src_slot < cap_v:
+                    for dst_slot in range(prev_max_trained, cap_v):
+                        v_res_lambdas[dst_slot].copy_(v_res_lambdas[src_slot])
+                    copied = True
+            if loop_gate_bias is not None:
+                cap_b = min(loop_max, loop_gate_bias.shape[0])
+                if src_slot < cap_b:
+                    for dst_slot in range(prev_max_trained, cap_b):
+                        loop_gate_bias[dst_slot].copy_(loop_gate_bias[src_slot])
+                    copied = True
+            if loop_gate_temp is not None:
+                cap_t = min(loop_max, loop_gate_temp.shape[0])
+                if src_slot < cap_t:
+                    for dst_slot in range(prev_max_trained, cap_t):
+                        loop_gate_temp[dst_slot].copy_(loop_gate_temp[src_slot])
+                    copied = True
+    eff_max_trained = min(loop_max, int(cfg.max_loops))
+    cfg.max_trained_loops = eff_max_trained
+    raw.cfg.max_trained_loops = eff_max_trained
+    return copied
+
+
+def _snapshot_engram_ema_buffers(
+    model: nn.Module,
+) -> Optional[tuple[torch.Tensor, torch.Tensor, torch.Tensor]]:
+    """Snapshot the 3 FP32 Engram EMA buffers (516 B) before a step (P1-04 / B-3)."""
+    tbl = getattr(unwrap_model(model), "engram_table", None)
+    if tbl is None or not bool(getattr(tbl, "ema_zero_mean", False)):
+        return None
+    if not all(hasattr(tbl, k) for k in ("ema_mean_uni", "ema_mean_hash", "ema_steps")):
+        return None
+    return (
+        tbl.ema_mean_uni.detach().clone(),
+        tbl.ema_mean_hash.detach().clone(),
+        tbl.ema_steps.detach().clone(),
+    )
+
+
+def _restore_engram_ema_buffers(
+    model: nn.Module,
+    snap: Optional[tuple[torch.Tensor, torch.Tensor, torch.Tensor]],
+    *,
+    skip_mask: Optional[torch.Tensor] = None,
+) -> None:
+    """Restore snapshotted Engram EMA buffers unconditionally or device-side on `skip_mask`."""
+    if snap is None:
+        return
+    tbl = getattr(unwrap_model(model), "engram_table", None)
+    if tbl is None:
+        return
+    s_uni, s_hash, s_steps = snap
+    with torch.no_grad():
+        if skip_mask is None:
+            tbl.ema_mean_uni.copy_(s_uni)
+            tbl.ema_mean_hash.copy_(s_hash)
+            tbl.ema_steps.copy_(s_steps)
+        else:
+            m = skip_mask.to(device=tbl.ema_steps.device, dtype=torch.bool)
+            tbl.ema_mean_uni.copy_(torch.where(m, s_uni, tbl.ema_mean_uni))
+            tbl.ema_mean_hash.copy_(torch.where(m, s_hash, tbl.ema_mean_hash))
+            tbl.ema_steps.copy_(torch.where(m, s_steps, tbl.ema_steps))
+
+
 def train_kd(
     args: argparse.Namespace,
     teacher_model: Optional[nn.Module] = None,
@@ -2198,6 +2517,8 @@ def train_kd(
     tokenizer=None,
 ) -> dict[str, Any]:
     """Run Stage 2 online/offline logit KD training loop."""
+    if getattr(args, "no_fp8", False):
+        args.fp8 = False
     if args.temperature is None:
         args.temperature = 1.0 if str(getattr(args, "teacher_logits_dir", "") or "").strip() else 2.0
     if args.temperature <= 0.0:
@@ -2315,6 +2636,7 @@ def train_kd(
     )
     if resume_payload is not None:
         _validate_resume_provenance(resume_payload, args, resume_path)
+        _validate_resume_optimizer_state(resume_payload, resume_path)
 
     # When --fp8 is on, weight loading is DEFERRED until after apply_fp8_training so
     # Float8Linear modules exist to receive the checkpoint entries (mirrors train.py;
@@ -2397,69 +2719,14 @@ def train_kd(
         req_min_loops = int(saved_loop_range.get("min", 0))
         req_max_loops = int(saved_loop_range.get("max", 0))
     loop_min, loop_max = resolve_loop_range(cfg, req_min_loops, req_max_loops)
-    if cfg.is_looped:
-        prev_max_trained = (
-            cfg.max_trained_loops if cfg.max_trained_loops > 0 else cfg.default_num_loops
-        )
-        if loop_max > prev_max_trained:
-            # Warm-start newly unlocked loop slots from the last trained slot so
-            # newly activated depths start smooth instead of random/untrained.
-            # Guard against v2 fourier_film models where loop_step_emb is None.
-            loop_step_emb = getattr(student, "loop_step_emb", None)
-            loop_attn_scales = getattr(student, "loop_attn_scales", None)
-            loop_ffn_scales = getattr(student, "loop_ffn_scales", None)
-            v_res_lambdas = getattr(student, "v_res_lambdas", None)
-            engram_core_gate = getattr(student, "engram_core_gate", None)
-            loop_gate_bias = (
-                getattr(engram_core_gate, "loop_gate_bias", None)
-                if engram_core_gate is not None
-                else None
-            )
-            loop_gate_temp = (
-                getattr(engram_core_gate, "loop_gate_temp", None)
-                if engram_core_gate is not None
-                else None
-            )
-            if prev_max_trained >= 1:
-                with torch.no_grad():
-                    src_slot = prev_max_trained - 1
-                    if (
-                        loop_step_emb is not None
-                        and loop_attn_scales is not None
-                        and loop_ffn_scales is not None
-                    ):
-                        cap = min(loop_max, loop_step_emb.weight.shape[0])
-                        if src_slot < cap:
-                            for dst_slot in range(prev_max_trained, cap):
-                                loop_step_emb.weight[dst_slot].copy_(
-                                    loop_step_emb.weight[src_slot]
-                                )
-                                loop_attn_scales[dst_slot].copy_(
-                                    loop_attn_scales[src_slot]
-                                )
-                                loop_ffn_scales[dst_slot].copy_(
-                                    loop_ffn_scales[src_slot]
-                                )
-                    if v_res_lambdas is not None:
-                        cap_v = min(loop_max, v_res_lambdas.shape[0])
-                        if src_slot < cap_v:
-                            for dst_slot in range(prev_max_trained, cap_v):
-                                v_res_lambdas[dst_slot].copy_(v_res_lambdas[src_slot])
-                    if loop_gate_bias is not None:
-                        cap_b = min(loop_max, loop_gate_bias.shape[0])
-                        if src_slot < cap_b:
-                            for dst_slot in range(prev_max_trained, cap_b):
-                                loop_gate_bias[dst_slot].copy_(loop_gate_bias[src_slot])
-                    if loop_gate_temp is not None:
-                        cap_t = min(loop_max, loop_gate_temp.shape[0])
-                        if src_slot < cap_t:
-                            for dst_slot in range(prev_max_trained, cap_t):
-                                loop_gate_temp[dst_slot].copy_(loop_gate_temp[src_slot])
-            eff_max_trained = min(loop_max, int(cfg.max_loops))
-            cfg.max_trained_loops = eff_max_trained
-            student.cfg.max_trained_loops = eff_max_trained
 
-    student.set_grad_checkpointing(ckpt_mode)
+    ckpt_info = _configure_grad_checkpointing(
+        student,
+        cfg,
+        ckpt_mode,
+        ckpt_trigger_r=int(getattr(args, "ckpt_trigger_r", 4)),
+        ckpt_from_loop=int(getattr(args, "ckpt_from_loop", 3)),
+    )
     student.set_sdpa_backend(sdpa_backend)
     student.set_fused_ops(not args.no_fused_ops)
     # Resolve the FP8 recipe once the model config is known ('auto' -> rowwise for
@@ -2489,6 +2756,21 @@ def train_kd(
             n_refreshed = refresh_fp8_weights(student)
             if n_refreshed:
                 print(f"[kd-fp8] refreshed {n_refreshed} cached weight(s) after load_state_dict", flush=True)
+    # P1-08: warm-start extended loop slots AFTER deferred load_state_dict so
+    # --fp8 runs never overwrite the warm-started slots with untrained weights.
+    if _warm_start_extended_loop_slots(student, cfg, loop_max) and args.fp8:
+        n_refreshed_loop = refresh_fp8_weights(student)
+        if n_refreshed_loop:
+            print(
+                f"[kd-fp8] refreshed {n_refreshed_loop} cached weight(s) after loop-slot warm-start",
+                flush=True,
+            )
+    # P1-04: freeze engram_ema_zero_mean updates by default in Stage 2 KD to prevent
+    # pad-token / multi-microbatch / skip-step / CUDAGraph EMA corruption.
+    kd_update_engram_ema = bool(getattr(args, "kd_update_engram_ema", False))
+    _engram_tbl_init = getattr(unwrap_model(student), "engram_table", None)
+    if _engram_tbl_init is not None and callable(getattr(_engram_tbl_init, "set_ema_update_active", None)):
+        _engram_tbl_init.set_ema_update_active(kd_update_engram_ema)
     param_counts = count_parameters(student)
 
     teacher_vllm_url = str(getattr(args, "teacher_vllm_url", "") or "").strip()
@@ -2565,10 +2847,18 @@ def train_kd(
         )
         args.temperature = 1.0
 
-    if args.engram_lr_mult == 0.0:
-        engram_mod = getattr(student, "engram_table", None)
-        if engram_mod is not None:
-            for p in engram_mod.parameters():
+    # P0-14: resolve effective engram_uni_lr_mult and freeze engram_uni.weight ONLY
+    # when eff_engram_uni_lr_mult == 0.0 (preserving independent unigram training).
+    eff_engram_uni_lr_mult = _resolve_engram_uni_lr_mult(
+        float(args.engram_lr_mult), getattr(args, "engram_uni_lr_mult", None)
+    )
+    engram_mod = getattr(student, "engram_table", None)
+    if engram_mod is not None:
+        for pname, p in engram_mod.named_parameters():
+            if pname == "engram_uni.weight":
+                if eff_engram_uni_lr_mult == 0.0:
+                    p.requires_grad_(False)
+            elif float(args.engram_lr_mult) == 0.0:
                 p.requires_grad_(False)
 
     opt_kwargs: dict[str, Any] = dict(
@@ -2583,14 +2873,29 @@ def train_kd(
         use_fused_adamw=use_cuda,
         compile_muon_ns=args.compile_optimizer,
     )
-    if "engram_sparse_adamw" in inspect.signature(build_optimizer).parameters:
+    _opt_sig_params = inspect.signature(build_optimizer).parameters
+    if "engram_uni_lr_mult" in _opt_sig_params:
+        opt_kwargs["engram_uni_lr_mult"] = eff_engram_uni_lr_mult
+    if "engram_sparse_adamw" in _opt_sig_params:
         opt_kwargs["engram_sparse_adamw"] = bool(getattr(args, "engram_sparse_adamw", False))
-    if "engram_lazy_lion" in inspect.signature(build_optimizer).parameters:
+    if "engram_lazy_lion" in _opt_sig_params:
         opt_kwargs["engram_lazy_lion"] = bool(getattr(args, "engram_lazy_lion", False))
-    if "embed_lr_mult" in inspect.signature(build_optimizer).parameters:
+    if "embed_lr_mult" in _opt_sig_params:
         opt_kwargs["embed_lr_mult"] = float(getattr(args, "embed_lr_mult", 1.0))
-    if "engram_ple_lr_mult" in inspect.signature(build_optimizer).parameters:
+    if "engram_ple_lr_mult" in _opt_sig_params:
         opt_kwargs["engram_ple_lr_mult"] = float(getattr(args, "engram_ple_lr_mult", 1.0))
+    if "loop_ctrl_lr_mult" in _opt_sig_params:
+        opt_kwargs["loop_ctrl_lr_mult"] = float(getattr(args, "loop_ctrl_lr_mult", 1.0))
+    if "engram_beta2" in _opt_sig_params:
+        opt_kwargs["engram_beta2"] = float(getattr(args, "engram_beta2", 0.99))
+    if "samuon_gamma" in _opt_sig_params:
+        opt_kwargs["samuon_gamma"] = float(getattr(args, "samuon_gamma", 1.0))
+    if "use_muon_gs" in _opt_sig_params:
+        opt_kwargs["use_muon_gs"] = bool(getattr(args, "muon_gs", False))
+    if "use_pe6" in _opt_sig_params:
+        opt_kwargs["use_pe6"] = bool(getattr(args, "muon_pe6", False))
+    if "muon_hybrid_polar" in _opt_sig_params:
+        opt_kwargs["muon_hybrid_polar"] = bool(getattr(args, "muon_hybrid_polar", False))
     optimizer = build_optimizer(student, **opt_kwargs)
 
     start_step = 0
@@ -2599,6 +2904,7 @@ def train_kd(
     last_val_ppl: Optional[float] = None
 
     if resume_payload is not None:
+        _validate_resume_optimizer_state(resume_payload, resume_path)
         opt_resume_status = load_optimizer_state_compat(
             optimizer,
             resume_payload["optimizer_state_dict"],
@@ -2688,6 +2994,7 @@ def train_kd(
             _probe_shards = discover_logit_shards(teacher_logits_dir)
         except Exception:
             _probe_shards = []
+        _first_hdr: Any = None
         if _probe_shards:
             # Stage 2.5 parity: fail closed when --seq-len differs from the
             # extracted shard header seq_len (logit_shards would silently slice
@@ -2724,6 +3031,14 @@ def train_kd(
             expected_vocab_size=cfg.vocab_size,
             min_pin_ring_slots=args.grad_accum,
         )
+        _stream_init_params = inspect.signature(stream_cls.__init__).parameters
+        # P1-09: enable compact_stride2 on stride=2 shards (halves H2D + pinned RAM).
+        if (
+            _first_hdr is not None
+            and int(_first_hdr.stride) == 2
+            and "compact_stride2" in _stream_init_params
+        ):
+            offline_kwargs["compact_stride2"] = True
         if stream_cls is InterleavedLogitShardStream:
             offline_kwargs["interleave_shards"] = interleave_k
             if isinstance(resume_payload, dict) and isinstance(
@@ -2735,7 +3050,8 @@ def train_kd(
                 offline_kwargs["adopt_saved_interleave"] = not bool(
                     getattr(args, "interleave_shards_explicit", False)
                 )
-        if "return_logz" in inspect.signature(stream_cls.__init__).parameters:
+        _logz_temp_resolved_early = False
+        if "return_logz" in _stream_init_params:
             try:
                 # Skip return_logz at T=1.0: teacher_logZ is unused when
                 # temperature == 1.0 (the logZ correction term cancels), so
@@ -2747,8 +3063,36 @@ def train_kd(
                         read_logit_shard_header(p).has_logz for p in _probe_shards
                     )
                 ):
-                    offline_kwargs["return_logz"] = True
-                    offline_has_logz = True
+                    # P1-07: resolve header/manifest logz_temperature BEFORE opening
+                    # the zstd topk_logz stream so an unrecorded temperature that clamps
+                    # T->1.0 does not open an unused logz stream.
+                    hdr_t = getattr(_first_hdr, "logz_temperature", None) if _first_hdr is not None else None
+                    man_t = _probe_manifest_logz_temperature(
+                        teacher_logits_dir, shard_names={p.name for p in _probe_shards}
+                    )
+                    if (
+                        hdr_t is not None
+                        and man_t is not None
+                        and abs(float(hdr_t) - float(man_t)) > 1e-4
+                    ):
+                        raise ValueError(
+                            f"Shard header logz_temperature={hdr_t} disagrees with "
+                            f"manifest.json logz_temperature={man_t}."
+                        )
+                    probe_t = hdr_t if hdr_t is not None else man_t
+                    new_t, want_lz, warn_msg = _resolve_logz_temperature(
+                        float(args.temperature), probe_t, True
+                    )
+                    if warn_msg is not None:
+                        warnings.warn(warn_msg, UserWarning, stacklevel=2)
+                        print(f"[kd] WARNING: {warn_msg}", flush=True)
+                    args.temperature = new_t
+                    _logz_temp_resolved_early = True
+                    if want_lz and float(args.temperature) != 1.0:
+                        offline_kwargs["return_logz"] = True
+                        offline_has_logz = True
+            except ValueError:
+                raise
             except Exception:
                 pass
         offline_stream = stream_cls(**offline_kwargs)
@@ -2777,7 +3121,7 @@ def train_kd(
                 offline_kwargs.get("return_logz", False)
             )
         offline_use_logz = offline_has_logz
-        if offline_has_logz and float(args.temperature) != 1.0:
+        if offline_has_logz and float(args.temperature) != 1.0 and not _logz_temp_resolved_early:
             shard_logz_temp = getattr(offline_stream, "logz_temperature", None)
             new_temp, offline_use_logz, warn_msg = _resolve_logz_temperature(
                 float(args.temperature), shard_logz_temp, offline_has_logz
@@ -3111,6 +3455,7 @@ def train_kd(
             if isinstance(v, (str, int, float, bool)) or v is None
         },
         "loop_range": {"min": loop_min, "max": loop_max},
+        "grad_checkpoint": ckpt_info,
         "fp8": {
             "enabled": bool(args.fp8),
             "recipe": fp8_recipe,
@@ -3209,9 +3554,48 @@ def train_kd(
     accum_ce = torch.zeros((), dtype=torch.float32, device=device)
     accum_z = torch.zeros((), dtype=torch.float32, device=device)
     inv_grad_accum = 1.0 / float(args.grad_accum)
+    host_scaler_skips = 0
     skipped_steps = 0
+    skipped_steps_t = torch.zeros((), dtype=torch.int64, device=device)
+    _zero_f32 = torch.zeros((), dtype=torch.float32, device=device)
     sync_ckpt = bool(getattr(args, "sync_checkpoints", False))
     _step_takes_found_inf = "found_inf" in inspect.signature(optimizer.step).parameters
+
+    # P1-11: split Engram vs backbone grad clipping + folded clip_coef mapping
+    # (matches train.py). Inspect actual optimizer group placement for
+    # engram_uni.weight so WT-P2A and base optim.py never collide on clip_coef.
+    _param_group_idx: dict[int, int] = {}
+    for _gi, _group in enumerate(optimizer.param_groups):
+        for _p in _group["params"]:
+            _param_group_idx[id(_p)] = _gi
+
+    backbone_clip_params: list[nn.Parameter] = []
+    engram_clip_params: list[nn.Parameter] = []
+    split_engram_uni = bool(getattr(cfg, "engram_split_uni_optim", False))
+    for raw_name, p in raw_student.named_parameters():
+        if not p.requires_grad:
+            continue
+        clean_name = raw_name
+        while clean_name.startswith(("_orig_mod.", "module.")):
+            clean_name = clean_name.split(".", 1)[1]
+        is_engram_param = clean_name.startswith("engram_table.")
+        if is_engram_param and clean_name == "engram_table.engram_uni.weight":
+            gi_uni = _param_group_idx.get(id(p))
+            gname_uni = (
+                str(optimizer.param_groups[gi_uni].get("name", ""))
+                if gi_uni is not None
+                else ""
+            )
+            if split_engram_uni or (gname_uni and not gname_uni.startswith("engram")):
+                is_engram_param = False
+        if is_engram_param:
+            engram_clip_params.append(p)
+        else:
+            backbone_clip_params.append(p)
+
+    _bb_gis = {_param_group_idx[id(p)] for p in backbone_clip_params if id(p) in _param_group_idx}
+    _eg_gis = {_param_group_idx[id(p)] for p in engram_clip_params if id(p) in _param_group_idx}
+    _use_folded_clip = isinstance(optimizer, MuonAdamW) and not (_bb_gis & _eg_gis)
 
     def _supports_kwarg(fn: Callable, name: str) -> bool:
         try:
@@ -3341,6 +3725,10 @@ def train_kd(
                         if on_policy_gkd
                         else torch.stack(ce_counts).sum().to(torch.int64)
                     )
+
+            ema_buf_snap = (
+                _snapshot_engram_ema_buffers(raw_student) if kd_update_engram_ema else None
+            )
 
             for mb_idx in range(args.grad_accum):
                 kl_mask: Optional[torch.Tensor] = None
@@ -3840,25 +4228,91 @@ def train_kd(
                 accum_z.add_(step_z * mb_ce_w)
 
             grad_norm_t: Optional[torch.Tensor] = None
+            engram_grad_norm_t: Optional[torch.Tensor] = None
+            step_skipped = False
+            step_nonfinite: Optional[torch.Tensor] = None
+            # P1-11: split Engram vs backbone grad norms via single combined_grad_norms
+            # call + cross-group finiteness mask + folded clip_coef into MuonAdamW.
+            device_side_skip = _step_takes_found_inf and not scaler.is_enabled()
             if args.grad_clip > 0:
                 if scaler.is_enabled():
                     scaler.unscale_(optimizer)
-                grad_norm_t = torch.nn.utils.clip_grad_norm_(student.parameters(), args.grad_clip)
+                clip_groups = [
+                    g for g in (backbone_clip_params, engram_clip_params) if g
+                ]
+                if clip_groups:
+                    norms = combined_grad_norms(clip_groups, device)
+                    finite = torch.isfinite(torch.stack([n.float() for n in norms])).all()
+                    step_nonfinite = ~finite
+                    for params, total_norm in zip(clip_groups, norms):
+                        clip_coef = args.grad_clip / (total_norm + 1e-6)
+                        clip_coef_clamped = torch.clamp(clip_coef, max=1.0)
+                        clip_coef_clamped = torch.where(
+                            finite,
+                            clip_coef_clamped,
+                            torch.zeros_like(clip_coef_clamped),
+                        )
+                        dense_grads = [
+                            p.grad
+                            for p in params
+                            if p.grad is not None and not p.grad.is_sparse
+                        ]
+                        if _use_folded_clip:
+                            for p in params:
+                                gi = _param_group_idx.get(id(p))
+                                if gi is not None:
+                                    optimizer.param_groups[gi]["clip_coef"] = clip_coef_clamped
+                        else:
+                            if dense_grads:
+                                torch._foreach_mul_(dense_grads, clip_coef_clamped)
+                            for p in params:
+                                if p.grad is not None and p.grad.is_sparse:
+                                    p.grad = p.grad.coalesce()
+                                    p.grad.values().mul_(clip_coef_clamped)
+                        if not device_side_skip:
+                            not_finite = ~finite
+                            for g in dense_grads:
+                                g.masked_fill_(not_finite, 0.0)
+                            for p in params:
+                                if p.grad is not None and p.grad.is_sparse:
+                                    p.grad = p.grad.coalesce()
+                                    p.grad.values().masked_fill_(not_finite, 0.0)
+                    if backbone_clip_params:
+                        grad_norm_t = norms[0]
+                    if engram_clip_params:
+                        engram_grad_norm_t = norms[-1] if backbone_clip_params else norms[0]
             elif not scaler.is_enabled():
-                grads = [p.grad for p in student.parameters() if p.grad is not None]
-                if grads:
-                    grad_norm_t = torch.linalg.vector_norm(
-                        torch.stack([g.detach().float().norm() for g in grads])
-                    )
+                norm_groups = [
+                    g for g in (backbone_clip_params, engram_clip_params) if g
+                ]
+                if norm_groups:
+                    norms = combined_grad_norms(norm_groups, device)
+                    finite = torch.isfinite(torch.stack([n.float() for n in norms])).all()
+                    step_nonfinite = ~finite
+                    if not device_side_skip:
+                        not_finite = ~finite
+                        for params in norm_groups:
+                            for p in params:
+                                if p.grad is None:
+                                    continue
+                                if p.grad.is_sparse:
+                                    p.grad = p.grad.coalesce()
+                                    p.grad.values().masked_fill_(not_finite, 0.0)
+                                else:
+                                    p.grad.masked_fill_(not_finite, 0.0)
+                    if backbone_clip_params:
+                        grad_norm_t = norms[0]
+                    if engram_clip_params:
+                        engram_grad_norm_t = norms[-1] if backbone_clip_params else norms[0]
 
-            step_skipped = False
-            step_nonfinite: Optional[torch.Tensor] = None
             is_log_step = (
                 (args.log_every > 0 and step % args.log_every == 0)
                 or step == start_step + 1
                 or step == total_steps
             )
             cached_log_vals: Optional[tuple[float, float, float, float]] = None
+            cached_grad_norm: Optional[float] = None
+            cached_engram_grad_norm: Optional[float] = None
             scaler_scale_decreased = False
             if scaler.is_enabled():
                 scale_before = float(scaler.get_scale())
@@ -3866,25 +4320,43 @@ def train_kd(
                 scaler.update()
                 scaler_scale_decreased = float(scaler.get_scale()) < scale_before
                 if scaler_scale_decreased:
+                    host_scaler_skips += 1
                     skipped_steps += 1
                     step_skipped = True
             else:
-                if grad_norm_t is not None:
-                    step_nonfinite = ~torch.isfinite(grad_norm_t.detach().float())
+                # P1-11 / Wave 4 #18: count EVERY non-finite step on-device (both
+                # log and non-log steps, zero host syncs on non-log steps) so we
+                # never suffer a 90% skip blindspot.
+                if step_nonfinite is not None:
+                    skipped_steps_t.add_(step_nonfinite.to(dtype=torch.int64))
+                if grad_norm_t is not None or engram_grad_norm_t is not None:
                     if is_log_step:
                         # Fuse grad_norm finiteness check and loss readout into a single D2H sync.
-                        l_v, kl_v, ce_v, z_v, gn_v = torch.stack(
-                            (accum_loss, accum_kl, accum_ce, accum_z, grad_norm_t.detach().float())
+                        gn_src = (
+                            grad_norm_t.detach().float()
+                            if grad_norm_t is not None
+                            else _zero_f32
+                        )
+                        egn_src = (
+                            engram_grad_norm_t.detach().float()
+                            if engram_grad_norm_t is not None
+                            else _zero_f32
+                        )
+                        l_v, kl_v, ce_v, z_v, gn_v, egn_v = torch.stack(
+                            (accum_loss, accum_kl, accum_ce, accum_z, gn_src, egn_src)
                         ).tolist()
                         cached_log_vals = (float(l_v), float(kl_v), float(ce_v), float(z_v))
-                        is_finite_grad = math.isfinite(float(gn_v))
+                        if grad_norm_t is not None:
+                            cached_grad_norm = float(gn_v)
+                        if engram_grad_norm_t is not None:
+                            cached_engram_grad_norm = float(egn_v)
+                        is_finite_grad = math.isfinite(float(gn_v)) and math.isfinite(float(egn_v))
                         if not is_finite_grad:
-                            skipped_steps += 1
                             step_skipped = True
                             optimizer.zero_grad(set_to_none=not kd_keep_grads)
                             print(
                                 f"[kd] warning: non-finite grad_norm at step {step}; "
-                                f"skipping optimizer step (skipped_steps={skipped_steps})",
+                                f"skipping optimizer step (gn={gn_v}, engram_gn={egn_v})",
                                 flush=True,
                             )
                         else:
@@ -3900,15 +4372,28 @@ def train_kd(
                         optimizer.step(found_inf=step_nonfinite)
                     else:
                         # P0-9: legacy optimizers (no found_inf) clean non-finite grads
-                        # DEVICE-SIDE and step unconditionally -- the old per-step
-                        # `step_nonfinite.item()` host sync is removed. build_optimizer
-                        # always returns a found_inf-aware MuonAdamW, so this branch is
-                        # a legacy fallback only; log steps still skip via the fused
-                        # host readout above.
-                        _clean_nonfinite_grads_(student, step_nonfinite.to(dtype=torch.bool))
+                        # DEVICE-SIDE and step unconditionally.
+                        if step_nonfinite is not None:
+                            _clean_nonfinite_grads_(student, step_nonfinite.to(dtype=torch.bool))
                         optimizer.step()
                 else:
                     optimizer.step()
+
+            # P1-11 / P2-21: unconditionally scrub transient clip_coef post-step
+            # (including on GradScaler or host-observed skips) so it never leaks
+            # into optimizer.state_dict() or replays on resume.
+            for group in optimizer.param_groups:
+                group.pop("clip_coef", None)
+
+            # P1-04: when --kd-update-engram-ema is opted in, restore pre-step
+            # Engram EMA buffers on skipped steps (host-observed or device-side).
+            if ema_buf_snap is not None:
+                if step_skipped or scaler_scale_decreased:
+                    _restore_engram_ema_buffers(raw_student, ema_buf_snap)
+                elif step_nonfinite is not None:
+                    _restore_engram_ema_buffers(
+                        raw_student, ema_buf_snap, skip_mask=step_nonfinite
+                    )
 
             # Quad-RBF guardrail: project the raw quad_c_det parameter back into
             # the gradient-live open interval after every non-skipped optimizer
@@ -3956,12 +4441,13 @@ def train_kd(
             eval_step_now = (args.eval_every > 0 and step % args.eval_every == 0) or step == total_steps
             save_step_now = args.save_every > 0 and step % args.save_every == 0
             if is_log_step or eval_step_now or save_step_now:
-                ts_v, rs_v, sl_v = torch.stack(
-                    (tokens_seen_t, real_tokens_seen_t, tokens_since_log_t)
+                ts_v, rs_v, sl_v, sk_v = torch.stack(
+                    (tokens_seen_t, real_tokens_seen_t, tokens_since_log_t, skipped_steps_t)
                 ).tolist()
                 tokens_seen = int(ts_v)
                 real_tokens_seen = int(rs_v)
                 tokens_since_log = int(sl_v)
+                skipped_steps = host_scaler_skips + int(sk_v)
 
             if is_log_step:
                 if cached_log_vals is not None:
@@ -3987,6 +4473,10 @@ def train_kd(
                     "tok_s": round(tok_s, 1),
                     "skipped_steps": skipped_steps,
                 }
+                if cached_grad_norm is not None and math.isfinite(cached_grad_norm):
+                    rec["grad_norm"] = round(cached_grad_norm, 4)
+                if cached_engram_grad_norm is not None and math.isfinite(cached_engram_grad_norm):
+                    rec["engram_grad_norm"] = round(cached_engram_grad_norm, 4)
                 if has_token_masking:
                     rec["real_tokens_seen"] = real_tokens_seen
                 if step_skipped:
@@ -4137,6 +4627,7 @@ def train_kd(
                         flush=True,
                     )
 
+        skipped_steps = host_scaler_skips + int(skipped_steps_t.item())
         final_ckpt = out_dir / "ckpt_final.pt"
         if total_steps > start_step or not final_ckpt.exists():
             _ASYNC_CKPT_WRITER.wait_idle()
@@ -4177,6 +4668,7 @@ def train_kd(
         "tokens_seen": tokens_seen,
         "loss_history": loss_history,
         "last_val_ppl": last_val_ppl,
+        "skipped_steps": skipped_steps,
     }
 
 
