@@ -287,7 +287,14 @@ def run_chat_smoke_eval(
     eff_loops: Optional[int] = None
     if cfg.is_looped:
         raw_loops = int(cfg.default_num_loops) if loops is None else int(loops)
-        eff_loops = max(1, min(raw_loops, int(cfg.max_loops)))
+        unbounded_stationary = (
+            getattr(cfg, "step_cond_type", "discrete") == "conformal_g2"
+            and bool(getattr(cfg, "conformal_g2_stationary", False))
+        )
+        if unbounded_stationary:
+            eff_loops = max(1, raw_loops)
+        else:
+            eff_loops = max(1, min(raw_loops, int(cfg.max_loops)))
 
     stop_ids = chat.get_stop_token_ids(tokenizer, raw=False)
     max_prompt_len = max(
@@ -416,56 +423,65 @@ def run_chat_smoke_eval(
             "results": pass_results,
         }
 
-    main_pass = _run_pass(float(temperature), None)
-    summary: dict[str, Any] = {
-        "checkpoint": str(checkpoint_label),
-        "variant": cfg.variant,
-        "loops": eff_loops if cfg.is_looped else 1,
-        "loopcd_mode": str(loopcd_mode),
-        "loopcd_early_loop": loopcd_early_loop,
-        "loopcd_early_loop_effective": int(
-            eval_probes.resolve_early_loop(
-                loopcd_early_loop,
-                eff_loops if cfg.is_looped else None,
-                (
-                    "mid"
-                    if (loopcd_anchor == "auto" and loopcd_adaptive)
-                    else ("fixed" if loopcd_anchor == "auto" else loopcd_anchor)
-                ),
-            )
-        ),
-        "loopcd_alpha": float(loopcd_alpha),
-        "loopcd_beta": float(loopcd_beta),
-        "loopcd_adaptive": bool(loopcd_adaptive),
-        "loopcd_tau": float(loopcd_tau),
-        "loopcd_anchor": str(loopcd_anchor),
-        "max_think_tokens": int(max_think_tokens),
-        "temperature": float(temperature),
-        "top_p": float(top_p),
-        "top_k": int(top_k),
-        "min_p": float(min_p),
-        "repetition_penalty": float(repetition_penalty),
-        "dry_multiplier": float(dry_multiplier),
-        "dry_base": float(dry_base),
-        "dry_allowed_length": int(dry_allowed_length),
-        "dry_range": int(dry_range),
-        "xtc_probability": float(xtc_probability),
-        "xtc_threshold": float(xtc_threshold),
-        "think_loop_breaker": bool(think_loop_breaker),
-        "max_new_tokens": int(max_new_tokens),
-        **main_pass,
-        "sampled_check": bool(sampled_check),
-    }
-    if sampled_check:
-        sampled = _run_pass(float(sampled_temperature), int(sampled_seed))
-        summary["sampled_seed"] = int(sampled_seed)
-        summary["sampled_temperature"] = float(sampled_temperature)
-        summary["sampled_n_truncated"] = int(sampled["n_truncated"])
-        summary["sampled"] = {
-            "seed": int(sampled_seed),
-            "temperature": float(sampled_temperature),
-            **sampled,
+    eng_tbl = getattr(model, "engram_table", None)
+    has_freq_toggle = eng_tbl is not None and hasattr(eng_tbl, "set_freq_mask_active")
+    prev_freq_active = bool(getattr(eng_tbl, "_freq_mask_active", False)) if has_freq_toggle else False
+    if has_freq_toggle:
+        eng_tbl.set_freq_mask_active(False)
+    try:
+        main_pass = _run_pass(float(temperature), None)
+        summary: dict[str, Any] = {
+            "checkpoint": str(checkpoint_label),
+            "variant": cfg.variant,
+            "loops": eff_loops if cfg.is_looped else 1,
+            "loopcd_mode": str(loopcd_mode),
+            "loopcd_early_loop": loopcd_early_loop,
+            "loopcd_early_loop_effective": int(
+                eval_probes.resolve_early_loop(
+                    loopcd_early_loop,
+                    eff_loops if cfg.is_looped else None,
+                    (
+                        "mid"
+                        if (loopcd_anchor == "auto" and loopcd_adaptive)
+                        else ("fixed" if loopcd_anchor == "auto" else loopcd_anchor)
+                    ),
+                )
+            ),
+            "loopcd_alpha": float(loopcd_alpha),
+            "loopcd_beta": float(loopcd_beta),
+            "loopcd_adaptive": bool(loopcd_adaptive),
+            "loopcd_tau": float(loopcd_tau),
+            "loopcd_anchor": str(loopcd_anchor),
+            "max_think_tokens": int(max_think_tokens),
+            "temperature": float(temperature),
+            "top_p": float(top_p),
+            "top_k": int(top_k),
+            "min_p": float(min_p),
+            "repetition_penalty": float(repetition_penalty),
+            "dry_multiplier": float(dry_multiplier),
+            "dry_base": float(dry_base),
+            "dry_allowed_length": int(dry_allowed_length),
+            "dry_range": int(dry_range),
+            "xtc_probability": float(xtc_probability),
+            "xtc_threshold": float(xtc_threshold),
+            "think_loop_breaker": bool(think_loop_breaker),
+            "max_new_tokens": int(max_new_tokens),
+            **main_pass,
+            "sampled_check": bool(sampled_check),
         }
+        if sampled_check:
+            sampled = _run_pass(float(sampled_temperature), int(sampled_seed))
+            summary["sampled_seed"] = int(sampled_seed)
+            summary["sampled_temperature"] = float(sampled_temperature)
+            summary["sampled_n_truncated"] = int(sampled["n_truncated"])
+            summary["sampled"] = {
+                "seed": int(sampled_seed),
+                "temperature": float(sampled_temperature),
+                **sampled,
+            }
+    finally:
+        if has_freq_toggle:
+            eng_tbl.set_freq_mask_active(prev_freq_active)
 
     md_text = _format_markdown_report(summary)
     if out_md is not None:

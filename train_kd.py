@@ -58,7 +58,7 @@ from losses import (
     chunked_topk_kd_loss_multi,
     quad_rbf_weight_h2,
 )
-from model import build_model, count_parameters, resolve_loop_range
+from model import ModelOutput, build_model, count_parameters, resolve_loop_range
 from optim import build_optimizer, load_optimizer_state_compat, resolve_fp8_ce_flag
 from tokenizer_utils import load_qwen_tokenizer
 from train_sft import PackedSFTStream
@@ -1253,9 +1253,14 @@ def generate_on_policy_gkd_batch(
         gen_cols: list[list[int]] = [[] for _ in range(B)]
         finished = [False] * B
         raw_student = unwrap_model(student)
+        has_shortlist = getattr(raw_student, "head_shortlist", None) is not None
+        _supports_normed_h = "final_normed_hidden" in getattr(
+            ModelOutput, "__dataclass_fields__", {}
+        )
         supports_final_h = (
             "return_final_hidden" in inspect.signature(student.forward).parameters
             and hasattr(raw_student, "_project_logits_from_emb")
+            and ((not has_shortlist) or _supports_normed_h)
         )
         try:
             with torch.no_grad(), autocast_ctx():
@@ -1263,7 +1268,8 @@ def generate_on_policy_gkd_batch(
                     # Prefill optimization: project only the final prompt token
                     # hidden state instead of materializing (B, max_p, vocab_size)
                     # logits (2.0-7.6 GiB at vocab=248320). Quad-RBF models must
-                    # also project the quad hidden state (q_emb).
+                    # also project the quad hidden state (q_emb), and TieredQuadHead
+                    # models must thread final_normed_hidden into head_shortlist.
                     out = student(
                         padded_prompts,
                         num_loops=num_loops,
@@ -1274,9 +1280,15 @@ def generate_on_policy_gkd_batch(
                     )
                     cache = out.past_key_values
                     q_last = getattr(out, "final_quad_hidden", None)
+                    n_last = getattr(out, "final_normed_hidden", None)
+                    if has_shortlist and n_last is None:
+                        raise RuntimeError(
+                            "TieredQuadHead (head_shortlist) requires ModelOutput.final_normed_hidden"
+                        )
                     next_logits = raw_student._project_logits_from_emb(
                         out.final_hidden[:, -1, :],
                         q_last[:, -1, :] if q_last is not None else None,
+                        normed_h=n_last[:, -1, :] if n_last is not None else None,
                     )
                 else:
                     out = student(
@@ -3207,6 +3219,17 @@ def train_kd(
         except (TypeError, ValueError):
             return False
 
+    # P0-11: chunked_topk_kd_loss / triton_kd do not support TieredQuadHead's
+    # head_shortlist residual; fail closed instead of silently dropping it.
+    if getattr(raw_student, "head_shortlist", None) is not None:
+        raise NotImplementedError(
+            "TieredQuadHead (head_shortlist) is not yet supported by chunked_topk_kd_loss in "
+            "train_kd.py; refusing to silently drop the head_shortlist residual."
+        )
+
+    _oec_fn = getattr(raw_student, "center_output_embeddings_", None)
+    _oec_takes_skip = callable(_oec_fn) and _supports_kwarg(_oec_fn, "skip")
+
     # Branch 2 interface detection: LoopedTransformer.forward gains a `min_exit_r`
     # kwarg that skips dead early exits (r < r_min_sup, zero loss weight) in KD.
     # Legacy model.py lacks it; the signature guard keeps both worlds working.
@@ -3896,6 +3919,15 @@ def train_kd(
                     raw_student.project_quad_c_det_(skip=step_nonfinite)
                 else:
                     raw_student.project_quad_c_det_()
+
+            # P0-5: Output Embedding Centering (arXiv:2601.02031) after every
+            # non-skipped optimizer step, before FP8 weight refresh and EMA update.
+            if not step_skipped and not scaler_scale_decreased and bool(getattr(cfg, "use_oec", False)):
+                if hasattr(raw_student, "center_output_embeddings_"):
+                    if _oec_takes_skip:
+                        raw_student.center_output_embeddings_(skip=step_nonfinite)
+                    else:
+                        raw_student.center_output_embeddings_()
 
             # P0-2: refresh cached FP8/MXFP8 weights after every non-skipped
             # optimizer step (after the quad_c_det projection so caches never go

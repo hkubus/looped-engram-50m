@@ -36,6 +36,7 @@ from config import (
 from data import CUDAStreamPrefetcher
 from fp8_utils import apply_fp8_training, recommend_fp8_recipe, refresh_fp8_weights
 from model import (
+    ModelOutput,
     build_model,
     convert_state_dict_to_unfused,
     count_parameters,
@@ -1813,6 +1814,16 @@ def compute_kl_anchor_loss(
 
     raw_student = unwrap_model(model)
     raw_ref = unwrap_model(ref_model)
+    # P0-11: chunked_topk_kd_loss does not support TieredQuadHead's head_shortlist;
+    # fail closed instead of silently dropping the shortlist residual.
+    if (
+        getattr(raw_student, "head_shortlist", None) is not None
+        or getattr(raw_ref, "head_shortlist", None) is not None
+    ):
+        raise NotImplementedError(
+            "TieredQuadHead (head_shortlist) is not yet supported by SFT KL anchor "
+            "(chunked_topk_kd_loss); refusing to silently drop head_shortlist residual."
+        )
     dev = x.device if device is None else device
     exclude_ids: set[int] = set()
     if exclude_special_token_ids is not None:
@@ -1913,6 +1924,26 @@ def _completion_logprobs_from_model(
     fwd_params = inspect.signature(raw.forward).parameters
     dev = next(raw.parameters()).device
     x = torch.tensor(full_ids[:-1], dtype=torch.long, device=dev).unsqueeze(0)
+    y_c = torch.tensor(comp_ids, dtype=torch.long, device=dev)
+    temp_f = float(temperature) if (temperature and float(temperature) > 0.0) else 1.0
+    cs = max(1, min(int(logprob_chunk_size), 128))
+    has_shortlist = getattr(raw, "head_shortlist", None) is not None
+    _supports_normed_h = "final_normed_hidden" in getattr(
+        ModelOutput, "__dataclass_fields__", {}
+    )
+    if has_shortlist and (not _supports_normed_h or not hasattr(raw, "_project_logits_from_emb")):
+        kw_full: dict[str, Any] = {"return_logits": True}
+        if num_loops is not None and "num_loops" in fwd_params:
+            kw_full["num_loops"] = int(num_loops)
+        out_full = model(x, **kw_full)
+        if out_full.logits is None:
+            raise ValueError("Model did not return logits for TieredQuadHead preference logprobs")
+        logits_c = out_full.logits[0, p_len - 1 : p_len - 1 + c_len, :].float()
+        if temp_f != 1.0:
+            logits_c = logits_c / temp_f
+        return -torch.nn.functional.cross_entropy(
+            logits_c, y_c, ignore_index=-100, reduction="none"
+        )
     kw: dict[str, Any] = {"return_logits": False, "return_final_hidden": True}
     if num_loops is not None and "num_loops" in fwd_params:
         kw["num_loops"] = int(num_loops)
@@ -1922,18 +1953,45 @@ def _completion_logprobs_from_model(
     h_c = out.final_hidden[0, p_len - 1 : p_len - 1 + c_len, :]
     q_full = getattr(out, "final_quad_hidden", None)
     q_c = q_full[0, p_len - 1 : p_len - 1 + c_len, :] if q_full is not None else None
-    y_c = torch.tensor(comp_ids, dtype=torch.long, device=dev)
-    from losses import fused_linear_logprob
-
-    weight = raw.tok_emb.weight
-    bias = getattr(raw, "vocab_bias", None)
-    temp_f = float(temperature) if (temperature and float(temperature) > 0.0) else 1.0
-    cs = max(1, min(int(logprob_chunk_size), 128))
     use_quad = (
         q_c is not None
         and bool(getattr(raw, "use_quad_rbf_head", False))
         and getattr(raw, "quad_c_det", None) is not None
     )
+    if has_shortlist:
+        n_full = getattr(out, "final_normed_hidden", None)
+        if n_full is None:
+            kw_full = {"return_logits": True}
+            if num_loops is not None and "num_loops" in fwd_params:
+                kw_full["num_loops"] = int(num_loops)
+            out_full = model(x, **kw_full)
+            logits_c = out_full.logits[0, p_len - 1 : p_len - 1 + c_len, :].float()
+            if temp_f != 1.0:
+                logits_c = logits_c / temp_f
+            return -torch.nn.functional.cross_entropy(
+                logits_c, y_c, ignore_index=-100, reduction="none"
+            )
+        n_c = n_full[0, p_len - 1 : p_len - 1 + c_len, :]
+        lp_chunks: list[torch.Tensor] = []
+        for start in range(0, c_len, cs):
+            end = min(start + cs, c_len)
+            logits_c = raw._project_logits_from_emb(
+                h_c[start:end],
+                q_c[start:end] if (use_quad and q_c is not None) else None,
+                normed_h=n_c[start:end],
+            ).float()
+            if temp_f != 1.0:
+                logits_c = logits_c / temp_f
+            lp_chunks.append(
+                -torch.nn.functional.cross_entropy(
+                    logits_c, y_c[start:end], ignore_index=-100, reduction="none"
+                )
+            )
+        return torch.cat(lp_chunks, dim=0)
+    from losses import fused_linear_logprob
+
+    weight = raw.tok_emb.weight
+    bias = getattr(raw, "vocab_bias", None)
     c_det = raw._bounded_c_det(h_c.dtype) if use_quad else None
     return fused_linear_logprob(
         h_c.contiguous(),
@@ -3413,6 +3471,16 @@ def train_sft(
             )
         if bool(getattr(args, "use_eot_doc_mask", False)):
             cfg_obj.use_eot_doc_mask = True
+        # P0-15: zero Stage-1 pretraining aux losses by default in SFT so they do
+        # not leak into SFT training loss or checkpoints.
+        if hasattr(cfg_obj, "dispersion_loss_weight"):
+            cfg_obj.dispersion_loss_weight = float(
+                getattr(args, "dispersion_loss_weight", 0.0) or 0.0
+            )
+        if hasattr(cfg_obj, "loop_mtp_weight"):
+            cfg_obj.loop_mtp_weight = float(
+                getattr(args, "loop_mtp_weight", 0.0) or 0.0
+            )
 
     # Audit trail for iterative rounds (--ckpt handoffs): recorded into every
     # checkpoint this run writes so RFT/RL iterations stay traceable.
@@ -3493,8 +3561,11 @@ def train_sft(
         if engram_dropout_arg is not None:
             ov["engram_dropout"] = float(engram_dropout_arg)
         if args.small_engram_for_test:
-            ov["engram_2gram_primes"] = (1009, 1013, 1019, 1021)
-            ov["engram_3gram_primes"] = (2003, 2011, 2017, 2027)
+            base_preset = get_preset_config(args.variant)
+            n2 = len(base_preset.engram_2gram_primes)
+            n3 = len(base_preset.engram_3gram_primes)
+            ov["engram_2gram_primes"] = (1009, 1013, 1019, 1021, 1031, 1033)[:n2]
+            ov["engram_3gram_primes"] = (2003, 2011, 2017, 2027, 2029, 2039)[:n3]
         if model_overrides:
             ov.update(model_overrides)
         cfg = get_preset_config(args.variant, **ov)
@@ -3504,10 +3575,12 @@ def train_sft(
 
     if getattr(model, "engram_table", None) is not None:
         model.engram_table.dropout.p = float(cfg.engram_dropout)
-        # B4 fix: activate Forking replay mask during SFT on EngramTableV4 (arXiv:2610.00394).
+        # P0-15: only activate Forking replay freq-mask when a real corpus frequency
+        # table is loaded (never activate the inverted-polarity within-seq fallback).
         if hasattr(model.engram_table, "set_freq_mask_active"):
             tau_f = int(getattr(cfg, "engram_freq_mask_tau", 8))
-            model.engram_table.set_freq_mask_active(True, tau=tau_f)
+            has_corpus_freq = getattr(model.engram_table, "_corpus_bucket_freq", None) is not None
+            model.engram_table.set_freq_mask_active(bool(has_corpus_freq), tau=tau_f)
 
     ckpt_mode = args.grad_checkpoint_mode
     if args.grad_checkpoint and ckpt_mode == "none":
@@ -3757,6 +3830,9 @@ def train_sft(
 
     # Whether the optimizer accepts a device-side found_inf skip flag.
     _step_takes_found_inf = "found_inf" in inspect.signature(optimizer.step).parameters
+    _raw_sft_init = unwrap_model(model)
+    _oec_fn = getattr(_raw_sft_init, "center_output_embeddings_", None)
+    _oec_takes_skip = callable(_oec_fn) and ("skip" in inspect.signature(_oec_fn).parameters)
 
     effective_compile_mode, _sft_compile_dynamic = _resolve_sft_compile_config(args)
     use_inductor_cudagraphs = (
@@ -4698,6 +4774,15 @@ def train_sft(
                     raw_model = unwrap_model(model)
                     if getattr(raw_model, "quad_c_det", None) is not None:
                         raw_model.project_quad_c_det_()
+                    # P0-5: Output Embedding Centering (arXiv:2601.02031) after every
+                    # non-skipped optimizer step, before EMA shadow and FP8 refresh.
+                    if bool(getattr(cfg, "use_oec", False)) and hasattr(
+                        raw_model, "center_output_embeddings_"
+                    ):
+                        if _oec_takes_skip:
+                            raw_model.center_output_embeddings_(skip=step_nonfinite)
+                        else:
+                            raw_model.center_output_embeddings_()
                     if ema_shadow is not None:
                         update_ema_shadow(ema_shadow, model, ema_decay)
             if sft_step_skipped:
@@ -4885,16 +4970,25 @@ def train_sft(
 
         eval_model = unwrap_model(model)
         eval_model.eval()
-        smoke_summary = run_chat_smoke_eval(
-            eval_model,
-            tokenizer,
-            cfg,
-            device=device,
-            dtype=amp_dtype,
-            out_md=out_dir / "chat_smoke.md",
-            out_json=out_dir / "chat_smoke.json",
-            loops=loop_min if cfg.is_looped else None,
-        )
+        eng_eval = getattr(eval_model, "engram_table", None)
+        has_freq_toggle = eng_eval is not None and hasattr(eng_eval, "set_freq_mask_active")
+        prev_freq_active = bool(getattr(eng_eval, "_freq_mask_active", False)) if has_freq_toggle else False
+        if has_freq_toggle:
+            eng_eval.set_freq_mask_active(False)
+        try:
+            smoke_summary = run_chat_smoke_eval(
+                eval_model,
+                tokenizer,
+                cfg,
+                device=device,
+                dtype=amp_dtype,
+                out_md=out_dir / "chat_smoke.md",
+                out_json=out_dir / "chat_smoke.json",
+                loops=loop_min if cfg.is_looped else None,
+            )
+        finally:
+            if has_freq_toggle:
+                eng_eval.set_freq_mask_active(prev_freq_active)
         print(
             f"[sft-smoke] wrote {out_dir / 'chat_smoke.md'} "
             f"(prompts={smoke_summary['n_prompts']} slop={smoke_summary['n_slop']} "
