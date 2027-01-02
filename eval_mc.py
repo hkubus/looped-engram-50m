@@ -17,6 +17,7 @@ import os
 import pickle
 import re
 import subprocess
+import sys
 import time
 import warnings
 from contextlib import nullcontext
@@ -667,6 +668,98 @@ def _infer_model_vocab_size(model) -> Optional[int]:
     return None
 
 
+def _callable_accepts_kwarg(fn: Any, kwarg: str) -> bool:
+    if not callable(fn):
+        return False
+    try:
+        params = inspect.signature(fn).parameters
+    except (TypeError, ValueError):
+        return False
+    if kwarg in params:
+        return True
+    return any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
+
+
+def _supports_eval_exit_loops(model) -> bool:
+    """True when model.forward explicitly declares `eval_exit_loops`."""
+    fwd = getattr(model, "forward", None)
+    if not callable(fwd):
+        return False
+    try:
+        return "eval_exit_loops" in inspect.signature(fwd).parameters
+    except (TypeError, ValueError):
+        return False
+
+
+def _maybe_hoist_quad_weight_h2(model, out_dtype: torch.dtype) -> Optional[torch.Tensor]:
+    """Compute Quad-RBF Hermite-2 weight once per checkpoint under no_grad (hasattr-guarded)."""
+    if not bool(getattr(model, "use_quad_rbf_head", False)):
+        return None
+    fn = getattr(model, "_quad_weight_h2", None)
+    if not callable(fn):
+        return None
+    try:
+        return fn(out_dtype)
+    except Exception:
+        return None
+
+
+class _FlatInputBuffer:
+    """Reusable 1D contiguous (optionally pinned) int64 staging buffer.
+
+    Slicing a 1D buffer via `.narrow(0, 0, B * pad_len).view(B, pad_len)` is always
+    100% contiguous (unlike 2D `buf[:B, :pad_len]` when `pad_len < max_seq_len`),
+    preserving pinned H2D DMA and zeroing pad tails via `.zero_()` before every fill.
+    """
+
+    def __init__(self, capacity: int, *, pin_memory: bool = False) -> None:
+        self._pin = bool(pin_memory)
+        self._buf = self._alloc(max(1, int(capacity)))
+
+    def _alloc(self, cap: int) -> torch.Tensor:
+        t = torch.empty((cap,), dtype=torch.long)
+        if self._pin:
+            try:
+                t = t.pin_memory()
+            except RuntimeError:
+                self._pin = False
+        return t
+
+    @property
+    def buffer(self) -> torch.Tensor:
+        return self._buf
+
+    def acquire(self, batch_size: int, pad_len: int) -> torch.Tensor:
+        need = int(batch_size) * int(pad_len)
+        if need <= 0:
+            return torch.empty((batch_size, pad_len), dtype=torch.long)
+        if need > self._buf.numel():
+            self._buf = self._alloc(need)
+        view = self._buf.narrow(0, 0, need).view(batch_size, pad_len)
+        view.zero_()
+        return view
+
+    def acquire_1d(self, length: int) -> torch.Tensor:
+        need = int(length)
+        if need <= 0:
+            return torch.empty((0,), dtype=torch.long)
+        if need > self._buf.numel():
+            self._buf = self._alloc(need)
+        view = self._buf.narrow(0, 0, need)
+        view.zero_()
+        return view
+
+
+def _aligned_pad_len(max_len: int, max_seq_len: int) -> int:
+    """Round batch sequence length up to a multiple of 8 (clamped to max_seq_len)."""
+    if max_len <= 0:
+        return 0
+    aligned = (int(max_len) + 7) & ~7
+    if max_seq_len > 0:
+        return max(int(max_len), min(int(max_seq_len), aligned))
+    return aligned
+
+
 def _is_oom_error(exc: BaseException) -> bool:
     if isinstance(exc, torch.OutOfMemoryError):
         return True
@@ -678,7 +771,7 @@ def _score_hidden_chunks(
     comp_tgts: torch.Tensor,
     lm_weight: torch.Tensor,
     autocast_ctx,
-    chunk_size: int = 512,
+    chunk_size: int = 1024,
     lm_bias: Optional[torch.Tensor] = None,
     early_comp_h: Optional[torch.Tensor] = None,
     early_comp_q: Optional[torch.Tensor] = None,
@@ -689,6 +782,7 @@ def _score_hidden_chunks(
     comp_q: Optional[torch.Tensor] = None,
     quad_proj: Optional[Callable[..., torch.Tensor]] = None,
     comp_normed_h: Optional[torch.Tensor] = None,
+    weight_h2: Optional[torch.Tensor] = None,
 ) -> torch.Tensor:
     """Compute exact fp32 log-probs for completion hidden states only (skips context LM head).
 
@@ -708,24 +802,58 @@ def _score_hidden_chunks(
         if lm_bias is not None and (lm_bias.dtype != comp_h.dtype or lm_bias.device != comp_h.device)
         else lm_bias
     )
+    proj_accepts_w_h2 = (
+        weight_h2 is not None
+        and quad_proj is not None
+        and _callable_accepts_kwarg(quad_proj, "weight_h2")
+    )
+    w_h2_main = (
+        weight_h2
+        if (
+            proj_accepts_w_h2
+            and comp_q is not None
+            and weight_h2 is not None
+            and weight_h2.dtype == comp_q.dtype
+            and weight_h2.device == comp_q.device
+        )
+        else None
+    )
+    w_h2_early = (
+        weight_h2
+        if (
+            proj_accepts_w_h2
+            and early_comp_q is not None
+            and weight_h2 is not None
+            and weight_h2.dtype == early_comp_q.dtype
+            and weight_h2.device == early_comp_q.device
+        )
+        else None
+    )
     out_lp = torch.empty((M,), dtype=torch.float32, device=comp_h.device)
     for start in range(0, M, cs):
         end = min(start + cs, M)
         with autocast_ctx():
             if quad_proj is not None and (comp_q is not None or comp_normed_h is not None):
+                proj_kw: dict[str, Any] = {}
                 if comp_normed_h is not None:
-                    logits = quad_proj(
-                        comp_h[start:end],
-                        comp_q[start:end] if comp_q is not None else None,
-                        normed_h=comp_normed_h[start:end],
-                    )
-                else:
-                    logits = quad_proj(comp_h[start:end], comp_q[start:end])
+                    proj_kw["normed_h"] = comp_normed_h[start:end]
+                if w_h2_main is not None:
+                    proj_kw["weight_h2"] = w_h2_main
+                logits = quad_proj(
+                    comp_h[start:end],
+                    comp_q[start:end] if comp_q is not None else None,
+                    **proj_kw,
+                )
             else:
                 logits = F.linear(comp_h[start:end], lm_weight, bias)
             if early_comp_h is not None:
                 if quad_proj is not None and early_comp_q is not None:
-                    early_logits = quad_proj(early_comp_h[start:end], early_comp_q[start:end])
+                    early_kw: dict[str, Any] = {}
+                    if w_h2_early is not None:
+                        early_kw["weight_h2"] = w_h2_early
+                    early_logits = quad_proj(
+                        early_comp_h[start:end], early_comp_q[start:end], **early_kw
+                    )
                 else:
                     early_logits = F.linear(early_comp_h[start:end], lm_weight, bias)
                 if loopcd_adaptive:
@@ -866,7 +994,7 @@ def _forward_logits(
     return out.logits if hasattr(out, "logits") else out
 
 
-@torch.inference_mode()
+@torch.no_grad()
 def score_completion(
     model,
     tokenizer,
@@ -1097,6 +1225,7 @@ def _score_prefix_kv_groups(
     scored_choices: list[list[bool]],
     choice_token_lens: list[list[int]],
     choice_utf8_bytes: list[list[int]],
+    weight_h2: Optional[torch.Tensor] = None,
 ) -> None:
     """Score prefix-shareable groups with one shared context prefill per item.
 
@@ -1165,6 +1294,7 @@ def _score_prefix_kv_groups(
                 comp_q=comp_q,
                 quad_proj=quad_proj,
                 comp_normed_h=comp_normed_h,
+                weight_h2=weight_h2,
             )
             s_raw = float(all_lp.sum().item())
             raw_scores[item_idx][choice_idx] = s_raw
@@ -1174,62 +1304,33 @@ def _score_prefix_kv_groups(
             choice_utf8_bytes[item_idx][choice_idx] = comp_bytes
 
 
-@torch.inference_mode()
-def evaluate_task(
-    model,
+def prepare_mc_task_entries(
     tokenizer,
     task: str,
     items: list[MCItem],
-    device: torch.device,
     max_seq_len: int,
-    num_loops: Optional[int],
-    autocast_ctx,
-    batch_size: int = 64,
-    max_tokens_per_batch: int = 16384,
-    lm_head_chunk_size: int = 512,
+    *,
     chatml: bool = False,
-    loopcd_mode: str = "none",
-    loopcd_early_loop: int = 1,
-    loopcd_alpha: float = 0.0,
-    loopcd_beta: float = 0.0,
-    compute_brier: bool = False,
-    compute_bpb_metric: bool = False,
-    collect_effective_rank: bool = False,
-    max_rank_tokens: int = 2048,
     bos_mode: str = "auto",
-    collect_preds: bool = False,
-    loopcd_adaptive: bool = False,
-    loopcd_tau: float = 0.3,
-    loopcd_anchor: str = "auto",
-    prefix_kv_cache: bool = False,
-) -> dict[str, Any]:
-    total = len(items)
-    t0 = time.perf_counter()
+) -> tuple[
+    list[tuple[int, int, list[int], list[int], int, int, int]],
+    dict[str, Any],
+    set[tuple[int, int]],
+]:
+    """Pre-tokenize and length-sort all (item, choice) pairs for an MC task once.
 
-    if loopcd_adaptive and loopcd_mode not in ("hidden_ortho", "logits"):
-        raise ValueError(
-            f"loopcd_adaptive requires loopcd_mode 'hidden_ortho' or 'logits', got {loopcd_mode!r}"
-        )
-    bos_id = _resolve_bos_id(tokenizer, bos_mode)
-    early_loop_eff = _resolve_effective_early_loop(
-        model, num_loops, loopcd_early_loop, loopcd_anchor, loopcd_adaptive
-    )
+    Batches BOTH context encodings (`eff_ctx` and WinoGrande `wg_ctx`) AND
+    `context + completion` encodings through `_encode_batch`, preserving exact
+    token IDs, BOS handling, and truncation counters.
+    """
+    _resolve_bos_id(tokenizer, bos_mode)
     tok_counters: dict[str, Any] = {"truncated": 0, "last_truncated": False}
     truncated_pairs: set[tuple[int, int]] = set()
-
-    raw_scores: list[list[float]] = [[-1e9] * len(item.choices) for item in items]
-    norm_scores: list[list[float]] = [[-1e9] * len(item.choices) for item in items]
-    scored_choices: list[list[bool]] = [[False] * len(item.choices) for item in items]
-    choice_token_lens: list[list[int]] = [[0] * len(item.choices) for item in items]
-    choice_utf8_bytes: list[list[int]] = [[0] * len(item.choices) for item in items]
-
-    # Pre-tokenize all (item, choice) pairs once (encoding shared context once per item).
-    # Entry: (item_idx, choice_idx, inp_ids, tgt_slice, lo, comp_char_len, comp_utf8_bytes)
     entries: list[tuple[int, int, list[int], list[int], int, int, int]] = []
-    # Pass 1: collect per-pair jobs. The dominant tokenizer cost is the
-    # `encode(context + completion)` call per pair, so those texts are collected here
-    # and batch-encoded in pass 2 instead of one encode call per pair.
-    jobs: list[tuple[int, int, str, str, Optional[list[int]], int, int]] = []
+
+    # Pass 1: collect unique context strings and all (context + completion) strings.
+    jobs: list[tuple[int, int, str, str, int, int, int]] = []
+    ctx_texts: list[str] = []
     full_texts: list[str] = []
     for item_idx, item in enumerate(items):
         if task == "winogrande":
@@ -1243,8 +1344,10 @@ def evaluate_task(
                     if chatml
                     else (prefix + opt)
                 )
+                ctx_slot = len(ctx_texts)
+                ctx_texts.append(wg_ctx)
                 jobs.append(
-                    (item_idx, choice_idx, wg_ctx, eff_suffix, None, comp_char_len, comp_bytes)
+                    (item_idx, choice_idx, wg_ctx, eff_suffix, ctx_slot, comp_char_len, comp_bytes)
                 )
                 full_texts.append(wg_ctx + eff_suffix)
         else:
@@ -1253,8 +1356,8 @@ def evaluate_task(
                 if chatml
                 else item.context
             )
-            ctx_ids = tokenizer.encode(eff_ctx, add_special_tokens=False)
-            ctx_ids = _prepend_bos_if_needed(ctx_ids, bos_id)
+            ctx_slot = len(ctx_texts)
+            ctx_texts.append(eff_ctx)
             for choice_idx, choice in enumerate(item.choices):
                 eff_choice = choice[1:] if (chatml and choice.startswith(" ")) else choice
                 comp_bytes = len(eff_choice.encode("utf-8"))
@@ -1264,26 +1367,35 @@ def evaluate_task(
                         choice_idx,
                         eff_ctx,
                         eff_choice,
-                        ctx_ids,
+                        ctx_slot,
                         _completion_char_len(choice),
                         comp_bytes,
                     )
                 )
                 full_texts.append(eff_ctx + eff_choice)
 
-    # Pass 2: batched encodes in bounded chunks (identical ids to per-text encode).
+    # Pass 2: batched encodes in bounded chunks (identical IDs to per-text encode).
+    ctx_ids_all: list[list[int]] = []
+    for start in range(0, len(ctx_texts), 256):
+        ctx_ids_all.extend(_encode_batch(tokenizer, ctx_texts[start : start + 256]))
+
     full_ids_all: list[list[int]] = []
     for start in range(0, len(full_texts), 256):
         full_ids_all.extend(_encode_batch(tokenizer, full_texts[start : start + 256]))
 
-    # Pass 3: shared per-pair logic with the pre-computed full ids (same order as the
-    # legacy nested loops, so truncation counters and truncated_pairs are unchanged).
-    for (item_idx, choice_idx, eff_ctx, eff_choice, ctx_ids, comp_char_len, comp_bytes), pre_full in zip(
+    # Pass 3: shared per-pair logic with pre-computed ctx & full IDs.
+    for (item_idx, choice_idx, eff_ctx, eff_choice, ctx_slot, comp_char_len, comp_bytes), pre_full in zip(
         jobs, full_ids_all
     ):
         tok = _tokenize_completion(
-            tokenizer, eff_ctx, eff_choice, max_seq_len, ctx_ids=ctx_ids,
-            bos_mode=bos_mode, counters=tok_counters, full_ids=pre_full,
+            tokenizer,
+            eff_ctx,
+            eff_choice,
+            max_seq_len,
+            ctx_ids=ctx_ids_all[ctx_slot],
+            bos_mode=bos_mode,
+            counters=tok_counters,
+            full_ids=pre_full,
         )
         if tok is not None:
             if tok_counters.get("last_truncated"):
@@ -1296,347 +1408,59 @@ def evaluate_task(
     # Sort by sequence length ascending so batched sequences have minimal right-padding.
     # Right-padding with token 0 is strictly causally invariant for plain, looped, and Engram models.
     entries.sort(key=lambda e: len(e[2]))
+    return entries, tok_counters, truncated_pairs
 
-    eff_bs = max(1, int(batch_size))
-    eff_max_toks = max(1, int(max_tokens_per_batch))
-    tok_emb = getattr(model, "tok_emb", None)
-    use_quad_rbf = bool(getattr(model, "use_quad_rbf_head", False))
-    quad_proj_ok = _supports_quad_projection(model)
-    has_shortlist = getattr(model, "head_shortlist", None) is not None
-    shortlist_proj_ok = _supports_tiered_shortlist_projection(model)
-    # Quad-RBF / TieredQuadHead models use the hidden path only when their
-    # projection threads q_emb and final_normed_hidden (falling back to full
-    # logits under LoopCD when head_shortlist is active).
-    use_hidden_path = (
-        (tok_emb is not None)
-        and ((not use_quad_rbf) or quad_proj_ok)
-        and ((not has_shortlist) or (shortlist_proj_ok and loopcd_mode == "none" and not loopcd_adaptive))
+
+def get_or_prepare_mc_entries(
+    cache: dict[tuple[str, int, bool, str, str], tuple[Any, Any, Any]],
+    *,
+    tok_id: str,
+    tokenizer,
+    task: str,
+    items: list[MCItem],
+    max_seq_len: int,
+    chatml: bool = False,
+    bos_mode: str = "auto",
+) -> tuple[
+    list[tuple[int, int, list[int], list[int], int, int, int]],
+    dict[str, Any],
+    set[tuple[int, int]],
+]:
+    """Lookup or build pre-tokenized MC entries keyed on (tok_id, max_seq, chatml, bos, task)."""
+    key = (str(tok_id), int(max_seq_len), bool(chatml), str(bos_mode), str(task))
+    cached = cache.get(key)
+    if cached is not None:
+        return cached
+    prepared = prepare_mc_task_entries(
+        tokenizer, task, items, max_seq_len, chatml=chatml, bos_mode=bos_mode
     )
-    if not use_hidden_path:
-        vocab_sz = _infer_model_vocab_size(model)
-        if vocab_sz is not None and vocab_sz > 0:
-            # Cap materialized fp32 logits [B, T, V] to ~256 MiB on the non-hidden path.
-            logit_tok_cap = max(1, (256 * 1024 * 1024) // (vocab_sz * 4))
-            eff_max_toks = min(eff_max_toks, logit_tok_cap)
-    lm_bias = getattr(model, "vocab_bias", None) if use_hidden_path else None
-    use_cuda = device.type == "cuda"
-    if loopcd_adaptive and not use_hidden_path:
-        warnings.warn(
-            "loopcd_adaptive requires the hidden scoring path (tok_emb present and, "
-            "for quad-RBF models, a q_emb-capable _project_logits_from_emb); "
-            "falling back to fixed-alpha LoopCD for this model",
-            RuntimeWarning,
-            stacklevel=2,
-        )
-    fwd_params = inspect.signature(model.forward).parameters
-    supports_core_states = "return_core_states" in fwd_params
-    adaptive_hidden = loopcd_adaptive and loopcd_mode == "hidden_ortho" and use_hidden_path
-    if adaptive_hidden and "return_exit_hiddens" not in fwd_params:
-        warnings.warn(
-            "loopcd_adaptive hidden_ortho requires model forward support for "
-            "return_exit_hiddens; falling back to fixed-alpha hidden_ortho",
-            RuntimeWarning,
-            stacklevel=2,
-        )
-        adaptive_hidden = False
-    adaptive_logits = loopcd_adaptive and loopcd_mode == "logits" and use_hidden_path
-    loopcd_kwargs = (
-        {}
-        if adaptive_hidden
-        else _build_loopcd_kwargs(
-            model, loopcd_mode, early_loop_eff, loopcd_alpha, loopcd_beta
-        )
-    )
-    warned_no_exit_hiddens = False
-    adaptive_hidden_applied = False
-    rank_chunks: list[torch.Tensor] = []
-    rank_tokens_collected = 0
+    cache[key] = prepared
+    return prepared
 
-    # Optional prefix-KV sharing (opt-in via --prefix-kv-cache): score choices that
-    # share an identical context prefix with one shared prefill per item instead of
-    # one full forward per choice. Gated to the plain hidden scoring path with no
-    # LoopCD and no rank collection: changing forward options across cached calls
-    # can corrupt early-exit cache state, and rank collection needs full-sequence
-    # core states. Non-shareable entries stay on the standard batched path below.
-    if (
-        prefix_kv_cache
-        and use_hidden_path
-        and loopcd_mode == "none"
-        and not loopcd_adaptive
-        and not collect_effective_rank
-        and ("use_cache" in fwd_params)
-        and ("past_key_values" in fwd_params)
-    ):
-        prefix_groups, entries = _partition_prefix_kv_groups(entries)
-        if prefix_groups:
-            _score_prefix_kv_groups(
-                model,
-                prefix_groups,
-                device=device,
-                max_seq_len=max_seq_len,
-                num_loops=num_loops,
-                autocast_ctx=autocast_ctx,
-                tok_emb=tok_emb,
-                lm_bias=lm_bias,
-                use_quad_rbf=use_quad_rbf,
-                quad_proj_ok=quad_proj_ok,
-                lm_head_chunk_size=lm_head_chunk_size,
-                loopcd_kwargs=loopcd_kwargs,
-                raw_scores=raw_scores,
-                norm_scores=norm_scores,
-                scored_choices=scored_choices,
-                choice_token_lens=choice_token_lens,
-                choice_utf8_bytes=choice_utf8_bytes,
-            )
 
-    idx = 0
-    n_entries = len(entries)
-    while idx < n_entries:
-        batch: list[tuple[int, int, list[int], list[int], int, int, int]] = []
-        max_len = 0
-        while idx < n_entries and len(batch) < eff_bs:
-            cand = entries[idx]
-            cand_len = len(cand[2])
-            new_max = max(max_len, cand_len)
-            if batch and (len(batch) + 1) * new_max > eff_max_toks:
-                break
-            batch.append(cand)
-            max_len = new_max
-            idx += 1
-
-        B = len(batch)
-        inp_cpu = torch.zeros((B, max_len), dtype=torch.long)
-        flat_tgts: list[int] = []
-        seg_lens: list[int] = []
-        for b, (_, _, inp_ids, tgt_slice, lo, _, _) in enumerate(batch):
-            seq_len = len(inp_ids)
-            inp_cpu[b, :seq_len] = torch.tensor(inp_ids, dtype=torch.long)
-            flat_tgts.extend(tgt_slice)
-            seg_lens.append(len(tgt_slice))
-
-        if use_cuda:
-            inp_dev = inp_cpu.pin_memory().to(device, non_blocking=True)
-            tgts_dev = torch.tensor(flat_tgts, dtype=torch.long).pin_memory().to(
-                device, non_blocking=True
-            )
-        else:
-            inp_dev = inp_cpu.to(device)
-            tgts_dev = torch.tensor(flat_tgts, dtype=torch.long, device=device)
-
-        need_rank_now = collect_effective_rank and rank_tokens_collected < max_rank_tokens
-        try:
-            if use_hidden_path:
-                fwd_extra = dict(loopcd_kwargs)
-                if need_rank_now and supports_core_states:
-                    fwd_extra["return_core_states"] = True
-                if adaptive_hidden:
-                    fwd_extra["return_exit_hiddens"] = True
-                with autocast_ctx():
-                    out = model(
-                        inp_dev,
-                        num_loops=num_loops,
-                        return_logits=False,
-                        return_final_hidden=True,
-                        **fwd_extra,
-                    )
-                h_final = out.final_hidden  # (B, max_len, d_emb)
-                comp_h = torch.cat(
-                    [h_final[b, lo : len(inp_ids)] for b, (_, _, inp_ids, _, lo, _, _) in enumerate(batch)],
-                    dim=0,
-                )
-                comp_q: Optional[torch.Tensor] = None
-                comp_normed_h: Optional[torch.Tensor] = None
-                quad_proj: Optional[Callable[..., torch.Tensor]] = None
-                if use_quad_rbf:
-                    q_final = getattr(out, "final_quad_hidden", None)
-                    if q_final is not None and quad_proj_ok:
-                        comp_q = torch.cat(
-                            [
-                                q_final[b, lo : len(inp_ids)]
-                                for b, (_, _, inp_ids, _, lo, _, _) in enumerate(batch)
-                            ],
-                            dim=0,
-                        )
-                        quad_proj = model._project_logits_from_emb
-                    else:
-                        warnings.warn(
-                            "quad-RBF model returned no usable final_quad_hidden on the "
-                            "hidden scoring path; logits may miss the quad term",
-                            RuntimeWarning,
-                            stacklevel=2,
-                        )
-                if has_shortlist:
-                    n_final = getattr(out, "final_normed_hidden", None)
-                    if n_final is None:
-                        raise RuntimeError(
-                            "TieredQuadHead (head_shortlist) requires ModelOutput.final_normed_hidden"
-                        )
-                    comp_normed_h = torch.cat(
-                        [
-                            n_final[b, lo : len(inp_ids)]
-                            for b, (_, _, inp_ids, _, lo, _, _) in enumerate(batch)
-                        ],
-                        dim=0,
-                    )
-                    quad_proj = model._project_logits_from_emb
-                early_comp_h = None
-                early_comp_q = None
-                if adaptive_hidden:
-                    # Cosine-gated hidden_ortho applied eval-side on post-coda emb
-                    # hiddens (same placement as the eval-side logits-mode contrast):
-                    # the model runs uncontrasted and returns per-loop exit hiddens.
-                    exit_hiddens = getattr(out, "exit_hiddens", None)
-                    if exit_hiddens and len(exit_hiddens) >= 2:
-                        early_r = min(max(int(early_loop_eff) - 1, 0), len(exit_hiddens) - 2)
-                        early_full = exit_hiddens[early_r]
-                        early_comp_h = torch.cat(
-                            [
-                                early_full[b, lo : len(inp_ids)]
-                                for b, (_, _, inp_ids, _, lo, _, _) in enumerate(batch)
-                            ],
-                            dim=0,
-                        )
-                        comp_h = eval_probes.apply_loopcd_hidden_orthogonal_gated(
-                            comp_h, early_comp_h, alpha0=loopcd_alpha, tau=loopcd_tau
-                        )
-                        # P2-18: contrast the Quad-RBF q_emb term with the same
-                        # early exit so comp_q is not hybrid raw-final/contrasted-h.
-                        exit_quad_hiddens = getattr(out, "exit_quad_hiddens", None)
-                        if (
-                            comp_q is not None
-                            and exit_quad_hiddens
-                            and len(exit_quad_hiddens) == len(exit_hiddens)
-                        ):
-                            early_q_full = exit_quad_hiddens[early_r]
-                            early_comp_q = torch.cat(
-                                [
-                                    early_q_full[b, lo : len(inp_ids)]
-                                    for b, (_, _, inp_ids, _, lo, _, _) in enumerate(batch)
-                                ],
-                                dim=0,
-                            )
-                            comp_q = eval_probes.apply_loopcd_hidden_orthogonal_gated(
-                                comp_q, early_comp_q, alpha0=loopcd_alpha, tau=loopcd_tau
-                            )
-                        early_comp_h = None  # contrast already applied in hidden space
-                        adaptive_hidden_applied = True
-                    elif not warned_no_exit_hiddens:
-                        warnings.warn(
-                            "loopcd_adaptive hidden_ortho: model returned no usable "
-                            "exit_hiddens; scoring without contrast for these batches",
-                            RuntimeWarning,
-                            stacklevel=2,
-                        )
-                        warned_no_exit_hiddens = True
-                else:
-                    early_hidden = getattr(out, "loopcd_early_hidden", None)
-                    early_comp_h = (
-                        torch.cat(
-                            [
-                                early_hidden[b, lo : len(inp_ids)]
-                                for b, (_, _, inp_ids, _, lo, _, _) in enumerate(batch)
-                            ],
-                            dim=0,
-                        )
-                        if early_hidden is not None
-                        else None
-                    )
-                    if quad_proj is not None:
-                        early_quad = getattr(out, "loopcd_early_quad", None)
-                        early_comp_q = (
-                            torch.cat(
-                                [
-                                    early_quad[b, lo : len(inp_ids)]
-                                    for b, (_, _, inp_ids, _, lo, _, _) in enumerate(batch)
-                                ],
-                                dim=0,
-                            )
-                            if early_quad is not None
-                            else None
-                        )
-                all_lp = _score_hidden_chunks(
-                    comp_h,
-                    tgts_dev,
-                    tok_emb.weight,
-                    autocast_ctx,
-                    chunk_size=lm_head_chunk_size,
-                    lm_bias=lm_bias,
-                    early_comp_h=early_comp_h,
-                    early_comp_q=early_comp_q,
-                    loopcd_alpha=loopcd_alpha,
-                    loopcd_beta=loopcd_beta,
-                    loopcd_adaptive=adaptive_logits,
-                    loopcd_tau=loopcd_tau,
-                    comp_q=comp_q,
-                    quad_proj=quad_proj,
-                    comp_normed_h=comp_normed_h,
-                )
-                if need_rank_now:
-                    core_states = getattr(out, "core_states", None)
-                    src_h = core_states[-1] if (core_states and len(core_states) > 0) else h_final
-                    valid_h = torch.cat(
-                        [src_h[b, : len(inp_ids)] for b, (_, _, inp_ids, _, _, _, _) in enumerate(batch)],
-                        dim=0,
-                    )
-                    rem = max_rank_tokens - rank_tokens_collected
-                    take = valid_h[:rem].detach().float().cpu()
-                    rank_chunks.append(take)
-                    rank_tokens_collected += int(take.shape[0])
-            else:
-                if need_rank_now and supports_core_states:
-                    with autocast_ctx():
-                        out = model(
-                            inp_dev,
-                            num_loops=num_loops,
-                            return_logits=True,
-                            return_core_states=True,
-                            **loopcd_kwargs,
-                        )
-                    logits_b = out.logits
-                    core_states = getattr(out, "core_states", None)
-                    if core_states and len(core_states) > 0:
-                        src_h = core_states[-1]
-                        valid_h = torch.cat(
-                            [src_h[b, : len(inp_ids)] for b, (_, _, inp_ids, _, _, _, _) in enumerate(batch)],
-                            dim=0,
-                        )
-                        rem = max_rank_tokens - rank_tokens_collected
-                        take = valid_h[:rem].detach().float().cpu()
-                        rank_chunks.append(take)
-                        rank_tokens_collected += int(take.shape[0])
-                else:
-                    logits_b = _forward_logits(
-                        model, inp_dev, num_loops, autocast_ctx, loopcd_kwargs=loopcd_kwargs
-                    )
-                comp_logits = torch.cat(
-                    [logits_b[b, lo : len(inp_ids)] for b, (_, _, inp_ids, _, lo, _, _) in enumerate(batch)],
-                    dim=0,
-                )
-                all_lp = F.log_softmax(comp_logits.float(), dim=-1).gather(
-                    -1, tgts_dev.unsqueeze(-1)
-                ).squeeze(-1)
-        except Exception as exc:
-            if _is_oom_error(exc) and B > 1:
-                if use_cuda:
-                    torch.cuda.empty_cache()
-                eff_bs = max(1, B // 2)
-                eff_max_toks = max(1, (B // 2) * max_len)
-                idx -= B
-                continue
-            raise
-
-        # Single device-to-host sync per batch instead of per sequence.
-        seq_sums = torch.stack([seg.sum() for seg in all_lp.split(seg_lens)]).tolist()
-        for (item_idx, choice_idx, _, tgt_slice, _, comp_char_len, comp_bytes), s_raw in zip(batch, seq_sums):
-            s_raw_f = float(s_raw)
-            if not math.isfinite(s_raw_f):
-                continue
-            raw_scores[item_idx][choice_idx] = s_raw_f
-            norm_scores[item_idx][choice_idx] = s_raw_f / comp_char_len
-            scored_choices[item_idx][choice_idx] = True
-            choice_token_lens[item_idx][choice_idx] = len(tgt_slice)
-            choice_utf8_bytes[item_idx][choice_idx] = comp_bytes
-
+def _finalize_mc_task_result(
+    *,
+    task: str,
+    items: list[MCItem],
+    raw_scores: list[list[float]],
+    norm_scores: list[list[float]],
+    scored_choices: list[list[bool]],
+    choice_token_lens: list[list[int]],
+    choice_utf8_bytes: list[list[int]],
+    tok_counters: dict[str, Any],
+    truncated_pairs: set[tuple[int, int]],
+    bos_mode: str,
+    bos_id: Optional[int],
+    loopcd_adaptive: bool,
+    adaptive_eff: bool,
+    collect_preds: bool,
+    compute_brier: bool,
+    compute_bpb_metric: bool,
+    collect_effective_rank: bool,
+    rank_chunks: list[torch.Tensor],
+    dt: float,
+) -> dict[str, Any]:
+    total = len(items)
     correct = 0
     correct_norm = 0
     brier_raw_lps: list[list[float]] = []
@@ -1692,14 +1516,8 @@ def evaluate_task(
             gold_utf8_bytes += int(choice_utf8_bytes[item_idx][item.label])
             gold_tokens += int(choice_token_lens[item_idx][item.label])
 
-    dt = time.perf_counter() - t0
     n_pairs = sum(len(item.choices) for item in items)
     n_scored_pairs = sum(sum(1 for v in row if v) for row in scored_choices)
-    adaptive_eff = (
-        bool(adaptive_hidden_applied or adaptive_logits)
-        if n_entries > 0
-        else bool(adaptive_hidden or adaptive_logits)
-    )
     res: dict[str, Any] = {
         "task": task,
         "n": total,
@@ -1734,6 +1552,837 @@ def evaluate_task(
     return res
 
 
+@torch.no_grad()
+def evaluate_task(
+    model,
+    tokenizer,
+    task: str,
+    items: list[MCItem],
+    device: torch.device,
+    max_seq_len: int,
+    num_loops: Optional[int],
+    autocast_ctx,
+    batch_size: int = 64,
+    max_tokens_per_batch: int = 16384,
+    lm_head_chunk_size: int = 1024,
+    chatml: bool = False,
+    loopcd_mode: str = "none",
+    loopcd_early_loop: int = 1,
+    loopcd_alpha: float = 0.0,
+    loopcd_beta: float = 0.0,
+    compute_brier: bool = False,
+    compute_bpb_metric: bool = False,
+    collect_effective_rank: bool = False,
+    max_rank_tokens: int = 2048,
+    bos_mode: str = "auto",
+    collect_preds: bool = False,
+    loopcd_adaptive: bool = False,
+    loopcd_tau: float = 0.3,
+    loopcd_anchor: str = "auto",
+    prefix_kv_cache: bool = False,
+    prepared_entries: Optional[
+        tuple[
+            list[tuple[int, int, list[int], list[int], int, int, int]],
+            dict[str, Any],
+            set[tuple[int, int]],
+        ]
+    ] = None,
+    weight_h2: Optional[torch.Tensor] = None,
+) -> dict[str, Any]:
+    t0 = time.perf_counter()
+
+    if loopcd_adaptive and loopcd_mode not in ("hidden_ortho", "logits"):
+        raise ValueError(
+            f"loopcd_adaptive requires loopcd_mode 'hidden_ortho' or 'logits', got {loopcd_mode!r}"
+        )
+    bos_id = _resolve_bos_id(tokenizer, bos_mode)
+    early_loop_eff = _resolve_effective_early_loop(
+        model, num_loops, loopcd_early_loop, loopcd_anchor, loopcd_adaptive
+    )
+
+    raw_scores: list[list[float]] = [[-1e9] * len(item.choices) for item in items]
+    norm_scores: list[list[float]] = [[-1e9] * len(item.choices) for item in items]
+    scored_choices: list[list[bool]] = [[False] * len(item.choices) for item in items]
+    choice_token_lens: list[list[int]] = [[0] * len(item.choices) for item in items]
+    choice_utf8_bytes: list[list[int]] = [[0] * len(item.choices) for item in items]
+
+    if prepared_entries is not None:
+        raw_entries, tok_counters, truncated_pairs = prepared_entries
+        entries = list(raw_entries)
+    else:
+        entries, tok_counters, truncated_pairs = prepare_mc_task_entries(
+            tokenizer, task, items, max_seq_len, chatml=chatml, bos_mode=bos_mode
+        )
+
+    eff_bs = max(1, int(batch_size))
+    eff_max_toks = max(1, int(max_tokens_per_batch))
+    eff_lm_chunk = max(1, int(lm_head_chunk_size))
+    tok_emb = getattr(model, "tok_emb", None)
+    use_quad_rbf = bool(getattr(model, "use_quad_rbf_head", False))
+    quad_proj_ok = _supports_quad_projection(model)
+    has_shortlist = getattr(model, "head_shortlist", None) is not None
+    shortlist_proj_ok = _supports_tiered_shortlist_projection(model)
+    # Quad-RBF / TieredQuadHead models use the hidden path only when their
+    # projection threads q_emb and final_normed_hidden (falling back to full
+    # logits under LoopCD when head_shortlist is active).
+    use_hidden_path = (
+        (tok_emb is not None)
+        and ((not use_quad_rbf) or quad_proj_ok)
+        and ((not has_shortlist) or (shortlist_proj_ok and loopcd_mode == "none" and not loopcd_adaptive))
+    )
+    if not use_hidden_path:
+        vocab_sz = _infer_model_vocab_size(model)
+        if vocab_sz is not None and vocab_sz > 0:
+            # Cap materialized fp32 logits [B, T, V] to ~256 MiB on the non-hidden path.
+            logit_tok_cap = max(1, (256 * 1024 * 1024) // (vocab_sz * 4))
+            eff_max_toks = min(eff_max_toks, logit_tok_cap)
+    lm_bias = getattr(model, "vocab_bias", None) if use_hidden_path else None
+    use_cuda = device.type == "cuda"
+    if loopcd_adaptive and not use_hidden_path:
+        warnings.warn(
+            "loopcd_adaptive requires the hidden scoring path (tok_emb present and, "
+            "for quad-RBF models, a q_emb-capable _project_logits_from_emb); "
+            "falling back to fixed-alpha LoopCD for this model",
+            RuntimeWarning,
+            stacklevel=2,
+        )
+    fwd_params = inspect.signature(model.forward).parameters
+    supports_core_states = "return_core_states" in fwd_params
+    adaptive_hidden = loopcd_adaptive and loopcd_mode == "hidden_ortho" and use_hidden_path
+    if adaptive_hidden and "return_exit_hiddens" not in fwd_params:
+        warnings.warn(
+            "loopcd_adaptive hidden_ortho requires model forward support for "
+            "return_exit_hiddens; falling back to fixed-alpha hidden_ortho",
+            RuntimeWarning,
+            stacklevel=2,
+        )
+        adaptive_hidden = False
+    adaptive_logits = loopcd_adaptive and loopcd_mode == "logits" and use_hidden_path
+    loopcd_kwargs = (
+        {}
+        if adaptive_hidden
+        else _build_loopcd_kwargs(
+            model, loopcd_mode, early_loop_eff, loopcd_alpha, loopcd_beta
+        )
+    )
+    warned_no_exit_hiddens = False
+    adaptive_hidden_applied = False
+    rank_chunks: list[torch.Tensor] = []
+    rank_tokens_collected = 0
+
+    with autocast_ctx():
+        # Optional prefix-KV sharing (opt-in via --prefix-kv-cache; OFF by default).
+        if (
+            prefix_kv_cache
+            and use_hidden_path
+            and loopcd_mode == "none"
+            and not loopcd_adaptive
+            and not collect_effective_rank
+            and ("use_cache" in fwd_params)
+            and ("past_key_values" in fwd_params)
+        ):
+            prefix_groups, entries = _partition_prefix_kv_groups(entries)
+            if prefix_groups:
+                _score_prefix_kv_groups(
+                    model,
+                    prefix_groups,
+                    device=device,
+                    max_seq_len=max_seq_len,
+                    num_loops=num_loops,
+                    autocast_ctx=autocast_ctx,
+                    tok_emb=tok_emb,
+                    lm_bias=lm_bias,
+                    use_quad_rbf=use_quad_rbf,
+                    quad_proj_ok=quad_proj_ok,
+                    lm_head_chunk_size=eff_lm_chunk,
+                    loopcd_kwargs=loopcd_kwargs,
+                    raw_scores=raw_scores,
+                    norm_scores=norm_scores,
+                    scored_choices=scored_choices,
+                    choice_token_lens=choice_token_lens,
+                    choice_utf8_bytes=choice_utf8_bytes,
+                    weight_h2=weight_h2,
+                )
+
+        inp_buf = _FlatInputBuffer(eff_max_toks, pin_memory=use_cuda)
+        tgts_buf = _FlatInputBuffer(eff_max_toks, pin_memory=use_cuda)
+        idx = 0
+        n_entries = len(entries)
+        while idx < n_entries:
+            batch: list[tuple[int, int, list[int], list[int], int, int, int]] = []
+            max_len = 0
+            pad_len = 0
+            while idx < n_entries and len(batch) < eff_bs:
+                cand = entries[idx]
+                cand_len = len(cand[2])
+                new_max = max(max_len, cand_len)
+                new_pad = _aligned_pad_len(new_max, max_seq_len)
+                if batch and (len(batch) + 1) * new_pad > eff_max_toks:
+                    break
+                if batch and len(batch) * max_len >= 8192 and cand_len > 1.35 * len(batch[0][2]):
+                    break
+                batch.append(cand)
+                max_len = new_max
+                pad_len = new_pad
+                idx += 1
+
+            B = len(batch)
+            inp_cpu = inp_buf.acquire(B, pad_len)
+            flat_tgts: list[int] = []
+            seg_lens: list[int] = []
+            for b, (_, _, inp_ids, tgt_slice, lo, _, _) in enumerate(batch):
+                seq_len = len(inp_ids)
+                inp_cpu[b, :seq_len] = torch.tensor(inp_ids, dtype=torch.long)
+                flat_tgts.extend(tgt_slice)
+                seg_lens.append(len(tgt_slice))
+
+            if use_cuda:
+                inp_dev = inp_cpu.to(device, non_blocking=True)
+                tgts_cpu = tgts_buf.acquire_1d(len(flat_tgts))
+                if flat_tgts:
+                    tgts_cpu.copy_(torch.tensor(flat_tgts, dtype=torch.long))
+                tgts_dev = tgts_cpu.to(device, non_blocking=True)
+            else:
+                inp_dev = inp_cpu.to(device)
+                tgts_dev = torch.tensor(flat_tgts, dtype=torch.long, device=device)
+
+            need_rank_now = collect_effective_rank and rank_tokens_collected < max_rank_tokens
+            try:
+                if use_hidden_path:
+                    fwd_extra = dict(loopcd_kwargs)
+                    if need_rank_now and supports_core_states:
+                        fwd_extra["return_core_states"] = True
+                    if adaptive_hidden:
+                        fwd_extra["return_exit_hiddens"] = True
+                    with autocast_ctx():
+                        out = model(
+                            inp_dev,
+                            num_loops=num_loops,
+                            return_logits=False,
+                            return_final_hidden=True,
+                            **fwd_extra,
+                        )
+                    h_final = out.final_hidden  # (B, pad_len, d_emb)
+                    comp_h = torch.cat(
+                        [h_final[b, lo : len(inp_ids)] for b, (_, _, inp_ids, _, lo, _, _) in enumerate(batch)],
+                        dim=0,
+                    )
+                    comp_q: Optional[torch.Tensor] = None
+                    comp_normed_h: Optional[torch.Tensor] = None
+                    quad_proj: Optional[Callable[..., torch.Tensor]] = None
+                    if use_quad_rbf:
+                        q_final = getattr(out, "final_quad_hidden", None)
+                        if q_final is not None and quad_proj_ok:
+                            comp_q = torch.cat(
+                                [
+                                    q_final[b, lo : len(inp_ids)]
+                                    for b, (_, _, inp_ids, _, lo, _, _) in enumerate(batch)
+                                ],
+                                dim=0,
+                            )
+                            quad_proj = model._project_logits_from_emb
+                        else:
+                            warnings.warn(
+                                "quad-RBF model returned no usable final_quad_hidden on the "
+                                "hidden scoring path; logits may miss the quad term",
+                                RuntimeWarning,
+                                stacklevel=2,
+                            )
+                    if has_shortlist:
+                        n_final = getattr(out, "final_normed_hidden", None)
+                        if n_final is None:
+                            raise RuntimeError(
+                                "TieredQuadHead (head_shortlist) requires ModelOutput.final_normed_hidden"
+                            )
+                        comp_normed_h = torch.cat(
+                            [
+                                n_final[b, lo : len(inp_ids)]
+                                for b, (_, _, inp_ids, _, lo, _, _) in enumerate(batch)
+                            ],
+                            dim=0,
+                        )
+                        quad_proj = model._project_logits_from_emb
+                    early_comp_h = None
+                    early_comp_q = None
+                    if adaptive_hidden:
+                        exit_hiddens = getattr(out, "exit_hiddens", None)
+                        if exit_hiddens and len(exit_hiddens) >= 2:
+                            early_r = min(max(int(early_loop_eff) - 1, 0), len(exit_hiddens) - 2)
+                            early_full = exit_hiddens[early_r]
+                            early_comp_h = torch.cat(
+                                [
+                                    early_full[b, lo : len(inp_ids)]
+                                    for b, (_, _, inp_ids, _, lo, _, _) in enumerate(batch)
+                                ],
+                                dim=0,
+                            )
+                            comp_h = eval_probes.apply_loopcd_hidden_orthogonal_gated(
+                                comp_h, early_comp_h, alpha0=loopcd_alpha, tau=loopcd_tau
+                            )
+                            exit_quad_hiddens = getattr(out, "exit_quad_hiddens", None)
+                            if (
+                                comp_q is not None
+                                and exit_quad_hiddens
+                                and len(exit_quad_hiddens) == len(exit_hiddens)
+                            ):
+                                early_q_full = exit_quad_hiddens[early_r]
+                                early_comp_q = torch.cat(
+                                    [
+                                        early_q_full[b, lo : len(inp_ids)]
+                                        for b, (_, _, inp_ids, _, lo, _, _) in enumerate(batch)
+                                    ],
+                                    dim=0,
+                                )
+                                comp_q = eval_probes.apply_loopcd_hidden_orthogonal_gated(
+                                    comp_q, early_comp_q, alpha0=loopcd_alpha, tau=loopcd_tau
+                                )
+                            early_comp_h = None
+                            adaptive_hidden_applied = True
+                        elif not warned_no_exit_hiddens:
+                            warnings.warn(
+                                "loopcd_adaptive hidden_ortho: model returned no usable "
+                                "exit_hiddens; scoring without contrast for these batches",
+                                RuntimeWarning,
+                                stacklevel=2,
+                            )
+                            warned_no_exit_hiddens = True
+                    else:
+                        early_hidden = getattr(out, "loopcd_early_hidden", None)
+                        early_comp_h = (
+                            torch.cat(
+                                [
+                                    early_hidden[b, lo : len(inp_ids)]
+                                    for b, (_, _, inp_ids, _, lo, _, _) in enumerate(batch)
+                                ],
+                                dim=0,
+                            )
+                            if early_hidden is not None
+                            else None
+                        )
+                        if quad_proj is not None:
+                            early_quad = getattr(out, "loopcd_early_quad", None)
+                            early_comp_q = (
+                                torch.cat(
+                                    [
+                                        early_quad[b, lo : len(inp_ids)]
+                                        for b, (_, _, inp_ids, _, lo, _, _) in enumerate(batch)
+                                    ],
+                                    dim=0,
+                                )
+                                if early_quad is not None
+                                else None
+                            )
+                    all_lp = _score_hidden_chunks(
+                        comp_h,
+                        tgts_dev,
+                        tok_emb.weight,
+                        autocast_ctx,
+                        chunk_size=eff_lm_chunk,
+                        lm_bias=lm_bias,
+                        early_comp_h=early_comp_h,
+                        early_comp_q=early_comp_q,
+                        loopcd_alpha=loopcd_alpha,
+                        loopcd_beta=loopcd_beta,
+                        loopcd_adaptive=adaptive_logits,
+                        loopcd_tau=loopcd_tau,
+                        comp_q=comp_q,
+                        quad_proj=quad_proj,
+                        comp_normed_h=comp_normed_h,
+                        weight_h2=weight_h2,
+                    )
+                    if need_rank_now:
+                        core_states = getattr(out, "core_states", None)
+                        if core_states and len(core_states) > 0:
+                            r_idx = (
+                                int(num_loops) - 1
+                                if (
+                                    num_loops is not None
+                                    and 1 <= int(num_loops) <= len(core_states)
+                                )
+                                else (len(core_states) - 1)
+                            )
+                            src_h = core_states[r_idx]
+                        else:
+                            src_h = h_final
+                        valid_h = torch.cat(
+                            [src_h[b, : len(inp_ids)] for b, (_, _, inp_ids, _, _, _, _) in enumerate(batch)],
+                            dim=0,
+                        )
+                        rem = max_rank_tokens - rank_tokens_collected
+                        take = valid_h[:rem].detach().float().cpu()
+                        rank_chunks.append(take)
+                        rank_tokens_collected += int(take.shape[0])
+                else:
+                    if need_rank_now and supports_core_states:
+                        with autocast_ctx():
+                            out = model(
+                                inp_dev,
+                                num_loops=num_loops,
+                                return_logits=True,
+                                return_core_states=True,
+                                **loopcd_kwargs,
+                            )
+                        logits_b = out.logits
+                        core_states = getattr(out, "core_states", None)
+                        if core_states and len(core_states) > 0:
+                            r_idx = (
+                                int(num_loops) - 1
+                                if (
+                                    num_loops is not None
+                                    and 1 <= int(num_loops) <= len(core_states)
+                                )
+                                else (len(core_states) - 1)
+                            )
+                            src_h = core_states[r_idx]
+                            valid_h = torch.cat(
+                                [src_h[b, : len(inp_ids)] for b, (_, _, inp_ids, _, _, _, _) in enumerate(batch)],
+                                dim=0,
+                            )
+                            rem = max_rank_tokens - rank_tokens_collected
+                            take = valid_h[:rem].detach().float().cpu()
+                            rank_chunks.append(take)
+                            rank_tokens_collected += int(take.shape[0])
+                    else:
+                        logits_b = _forward_logits(
+                            model, inp_dev, num_loops, autocast_ctx, loopcd_kwargs=loopcd_kwargs
+                        )
+                    comp_logits = torch.cat(
+                        [logits_b[b, lo : len(inp_ids)] for b, (_, _, inp_ids, _, lo, _, _) in enumerate(batch)],
+                        dim=0,
+                    )
+                    all_lp = F.log_softmax(comp_logits.float(), dim=-1).gather(
+                        -1, tgts_dev.unsqueeze(-1)
+                    ).squeeze(-1)
+            except Exception as exc:
+                if _is_oom_error(exc) and (B > 1 or eff_lm_chunk > 256):
+                    if use_cuda:
+                        torch.cuda.empty_cache()
+                    if B > 1:
+                        eff_bs = max(1, B // 2)
+                        eff_max_toks = max(1, (B // 2) * pad_len)
+                    if eff_lm_chunk > 256:
+                        eff_lm_chunk = max(256, eff_lm_chunk // 2)
+                    idx -= B
+                    continue
+                raise
+
+            # Single device-to-host sync per batch (also guarantees inp_buf DMA completion).
+            seq_sums = torch.stack([seg.sum() for seg in all_lp.split(seg_lens)]).tolist()
+            for (item_idx, choice_idx, _, tgt_slice, _, comp_char_len, comp_bytes), s_raw in zip(batch, seq_sums):
+                s_raw_f = float(s_raw)
+                if not math.isfinite(s_raw_f):
+                    continue
+                raw_scores[item_idx][choice_idx] = s_raw_f
+                norm_scores[item_idx][choice_idx] = s_raw_f / comp_char_len
+                scored_choices[item_idx][choice_idx] = True
+                choice_token_lens[item_idx][choice_idx] = len(tgt_slice)
+                choice_utf8_bytes[item_idx][choice_idx] = comp_bytes
+
+    dt = time.perf_counter() - t0
+    adaptive_eff = (
+        bool(adaptive_hidden_applied or adaptive_logits)
+        if n_entries > 0
+        else bool(adaptive_hidden or adaptive_logits)
+    )
+    return _finalize_mc_task_result(
+        task=task,
+        items=items,
+        raw_scores=raw_scores,
+        norm_scores=norm_scores,
+        scored_choices=scored_choices,
+        choice_token_lens=choice_token_lens,
+        choice_utf8_bytes=choice_utf8_bytes,
+        tok_counters=tok_counters,
+        truncated_pairs=truncated_pairs,
+        bos_mode=bos_mode,
+        bos_id=bos_id,
+        loopcd_adaptive=loopcd_adaptive,
+        adaptive_eff=adaptive_eff,
+        collect_preds=collect_preds,
+        compute_brier=compute_brier,
+        compute_bpb_metric=compute_bpb_metric,
+        collect_effective_rank=collect_effective_rank,
+        rank_chunks=rank_chunks,
+        dt=dt,
+    )
+
+
+@torch.no_grad()
+def evaluate_task_multi_r(
+    model,
+    tokenizer,
+    task: str,
+    items: list[MCItem],
+    device: torch.device,
+    max_seq_len: int,
+    loops_list: Sequence[int],
+    autocast_ctx,
+    batch_size: int = 64,
+    max_tokens_per_batch: int = 16384,
+    lm_head_chunk_size: int = 1024,
+    chatml: bool = False,
+    loopcd_mode: str = "none",
+    loopcd_early_loop: int = 1,
+    loopcd_alpha: float = 0.0,
+    loopcd_beta: float = 0.0,
+    compute_brier: bool = False,
+    compute_bpb_metric: bool = False,
+    collect_effective_rank: bool = False,
+    max_rank_tokens: int = 2048,
+    bos_mode: str = "auto",
+    collect_preds: bool = False,
+    loopcd_adaptive: bool = False,
+    loopcd_tau: float = 0.3,
+    loopcd_anchor: str = "auto",
+    prefix_kv_cache: bool = False,
+    prepared_entries: Optional[
+        tuple[
+            list[tuple[int, int, list[int], list[int], int, int, int]],
+            dict[str, Any],
+            set[tuple[int, int]],
+        ]
+    ] = None,
+    weight_h2: Optional[torch.Tensor] = None,
+) -> dict[int, dict[str, Any]]:
+    """Score an MC task across multiple R values in ONE forward pass via `eval_exit_loops`.
+
+    Falls back gracefully to per-R `evaluate_task` calls when the model does not
+    accept `eval_exit_loops` (mock/legacy/HF/PlainTransformer), when LoopCD or
+    `--prefix-kv-cache` is active, or when only a single loop count is requested.
+    """
+    sorted_loops = tuple(sorted({int(r) for r in loops_list if int(r) >= 1}))
+    if not sorted_loops:
+        raise ValueError("evaluate_task_multi_r requires at least one loop count >= 1")
+
+    if prepared_entries is None:
+        prepared_entries = prepare_mc_task_entries(
+            tokenizer, task, items, max_seq_len, chatml=chatml, bos_mode=bos_mode
+        )
+
+    def _run_per_r_fallback() -> dict[int, dict[str, Any]]:
+        out_map: dict[int, dict[str, Any]] = {}
+        for r_val in sorted_loops:
+            out_map[r_val] = evaluate_task(
+                model,
+                tokenizer,
+                task,
+                items,
+                device,
+                max_seq_len,
+                r_val,
+                autocast_ctx,
+                batch_size=batch_size,
+                max_tokens_per_batch=max_tokens_per_batch,
+                lm_head_chunk_size=lm_head_chunk_size,
+                chatml=chatml,
+                loopcd_mode=loopcd_mode,
+                loopcd_early_loop=loopcd_early_loop,
+                loopcd_alpha=loopcd_alpha,
+                loopcd_beta=loopcd_beta,
+                compute_brier=compute_brier,
+                compute_bpb_metric=compute_bpb_metric,
+                collect_effective_rank=collect_effective_rank,
+                max_rank_tokens=max_rank_tokens,
+                bos_mode=bos_mode,
+                collect_preds=collect_preds,
+                loopcd_adaptive=loopcd_adaptive,
+                loopcd_tau=loopcd_tau,
+                loopcd_anchor=loopcd_anchor,
+                prefix_kv_cache=prefix_kv_cache,
+                prepared_entries=prepared_entries,
+                weight_h2=weight_h2,
+            )
+        return out_map
+
+    tok_emb = getattr(model, "tok_emb", None)
+    use_quad_rbf = bool(getattr(model, "use_quad_rbf_head", False))
+    quad_proj_ok = _supports_quad_projection(model)
+    has_shortlist = getattr(model, "head_shortlist", None) is not None
+    shortlist_proj_ok = _supports_tiered_shortlist_projection(model)
+    use_hidden_path = (
+        (tok_emb is not None)
+        and ((not use_quad_rbf) or quad_proj_ok)
+        and ((not has_shortlist) or shortlist_proj_ok)
+    )
+    can_single_pass = (
+        len(sorted_loops) >= 2
+        and use_hidden_path
+        and loopcd_mode == "none"
+        and not loopcd_adaptive
+        and not prefix_kv_cache
+        and _supports_eval_exit_loops(model)
+    )
+    if not can_single_pass:
+        return _run_per_r_fallback()
+
+    t0 = time.perf_counter()
+    bos_id = _resolve_bos_id(tokenizer, bos_mode)
+    raw_entries, tok_counters, truncated_pairs = prepared_entries
+    entries = list(raw_entries)
+
+    raw_scores_by_r: dict[int, list[list[float]]] = {
+        r: [[-1e9] * len(item.choices) for item in items] for r in sorted_loops
+    }
+    norm_scores_by_r: dict[int, list[list[float]]] = {
+        r: [[-1e9] * len(item.choices) for item in items] for r in sorted_loops
+    }
+    scored_choices_by_r: dict[int, list[list[bool]]] = {
+        r: [[False] * len(item.choices) for item in items] for r in sorted_loops
+    }
+    choice_token_lens_by_r: dict[int, list[list[int]]] = {
+        r: [[0] * len(item.choices) for item in items] for r in sorted_loops
+    }
+    choice_utf8_bytes_by_r: dict[int, list[list[int]]] = {
+        r: [[0] * len(item.choices) for item in items] for r in sorted_loops
+    }
+    rank_chunks_by_r: dict[int, list[torch.Tensor]] = {r: [] for r in sorted_loops}
+    rank_tokens_by_r: dict[int, int] = {r: 0 for r in sorted_loops}
+
+    eff_bs = max(1, int(batch_size))
+    eff_max_toks = max(1, int(max_tokens_per_batch))
+    eff_lm_chunk = max(1, int(lm_head_chunk_size))
+    lm_bias = getattr(model, "vocab_bias", None)
+    use_cuda = device.type == "cuda"
+    fwd_params = inspect.signature(model.forward).parameters
+    supports_core_states = "return_core_states" in fwd_params
+    r_max = sorted_loops[-1]
+
+    inp_buf = _FlatInputBuffer(eff_max_toks, pin_memory=use_cuda)
+    tgts_buf = _FlatInputBuffer(eff_max_toks, pin_memory=use_cuda)
+    idx = 0
+    n_entries = len(entries)
+    fallback_needed = False
+
+    with autocast_ctx():
+        while idx < n_entries:
+            batch: list[tuple[int, int, list[int], list[int], int, int, int]] = []
+            max_len = 0
+            pad_len = 0
+            while idx < n_entries and len(batch) < eff_bs:
+                cand = entries[idx]
+                cand_len = len(cand[2])
+                new_max = max(max_len, cand_len)
+                new_pad = _aligned_pad_len(new_max, max_seq_len)
+                if batch and (len(batch) + 1) * new_pad > eff_max_toks:
+                    break
+                if batch and len(batch) * max_len >= 8192 and cand_len > 1.35 * len(batch[0][2]):
+                    break
+                batch.append(cand)
+                max_len = new_max
+                pad_len = new_pad
+                idx += 1
+
+            B = len(batch)
+            inp_cpu = inp_buf.acquire(B, pad_len)
+            flat_tgts: list[int] = []
+            seg_lens: list[int] = []
+            for b, (_, _, inp_ids, tgt_slice, _, _, _) in enumerate(batch):
+                seq_len = len(inp_ids)
+                inp_cpu[b, :seq_len] = torch.tensor(inp_ids, dtype=torch.long)
+                flat_tgts.extend(tgt_slice)
+                seg_lens.append(len(tgt_slice))
+
+            if use_cuda:
+                inp_dev = inp_cpu.to(device, non_blocking=True)
+                tgts_cpu = tgts_buf.acquire_1d(len(flat_tgts))
+                if flat_tgts:
+                    tgts_cpu.copy_(torch.tensor(flat_tgts, dtype=torch.long))
+                tgts_dev = tgts_cpu.to(device, non_blocking=True)
+            else:
+                inp_dev = inp_cpu.to(device)
+                tgts_dev = torch.tensor(flat_tgts, dtype=torch.long, device=device)
+
+            need_rank_now = collect_effective_rank and any(
+                rank_tokens_by_r[r] < max_rank_tokens for r in sorted_loops
+            )
+            try:
+                fwd_extra: dict[str, Any] = {}
+                if need_rank_now and supports_core_states:
+                    fwd_extra["return_core_states"] = True
+                try:
+                    with autocast_ctx():
+                        out = model(
+                            inp_dev,
+                            num_loops=r_max,
+                            return_logits=False,
+                            eval_exit_loops=sorted_loops,
+                            **fwd_extra,
+                        )
+                except TypeError:
+                    if idx == B:
+                        fallback_needed = True
+                        break
+                    raise
+
+                exit_hiddens = getattr(out, "exit_hiddens", None)
+                if not exit_hiddens or len(exit_hiddens) != len(sorted_loops):
+                    if idx == B:
+                        fallback_needed = True
+                        break
+                    raise RuntimeError(
+                        f"eval_exit_loops={sorted_loops} returned "
+                        f"{0 if not exit_hiddens else len(exit_hiddens)} exit_hiddens"
+                    )
+                exit_quad_hiddens = getattr(out, "exit_quad_hiddens", None)
+                exit_normed_hiddens = getattr(out, "exit_normed_hiddens", None)
+                if has_shortlist and (
+                    not exit_normed_hiddens or len(exit_normed_hiddens) != len(sorted_loops)
+                ):
+                    raise RuntimeError(
+                        "TieredQuadHead (head_shortlist) requires ModelOutput.exit_normed_hiddens "
+                        "matching eval_exit_loops"
+                    )
+
+                batch_seq_sums_by_r: dict[int, list[float]] = {}
+                for exit_idx, r_target in enumerate(sorted_loops):
+                    h_r = exit_hiddens[exit_idx]
+                    comp_h = torch.cat(
+                        [
+                            h_r[b, lo : len(inp_ids)]
+                            for b, (_, _, inp_ids, _, lo, _, _) in enumerate(batch)
+                        ],
+                        dim=0,
+                    )
+                    comp_q: Optional[torch.Tensor] = None
+                    comp_normed_h: Optional[torch.Tensor] = None
+                    quad_proj: Optional[Callable[..., torch.Tensor]] = None
+                    if use_quad_rbf:
+                        if (
+                            exit_quad_hiddens is not None
+                            and len(exit_quad_hiddens) == len(sorted_loops)
+                            and exit_quad_hiddens[exit_idx] is not None
+                            and quad_proj_ok
+                        ):
+                            q_r = exit_quad_hiddens[exit_idx]
+                            comp_q = torch.cat(
+                                [
+                                    q_r[b, lo : len(inp_ids)]
+                                    for b, (_, _, inp_ids, _, lo, _, _) in enumerate(batch)
+                                ],
+                                dim=0,
+                            )
+                            quad_proj = model._project_logits_from_emb
+                        else:
+                            warnings.warn(
+                                "quad-RBF model returned no usable exit_quad_hiddens on "
+                                "eval_exit_loops path; logits may miss the quad term",
+                                RuntimeWarning,
+                                stacklevel=2,
+                            )
+                    if has_shortlist:
+                        n_r = exit_normed_hiddens[exit_idx]
+                        comp_normed_h = torch.cat(
+                            [
+                                n_r[b, lo : len(inp_ids)]
+                                for b, (_, _, inp_ids, _, lo, _, _) in enumerate(batch)
+                            ],
+                            dim=0,
+                        )
+                        quad_proj = model._project_logits_from_emb
+
+                    all_lp_r = _score_hidden_chunks(
+                        comp_h,
+                        tgts_dev,
+                        tok_emb.weight,
+                        autocast_ctx,
+                        chunk_size=eff_lm_chunk,
+                        lm_bias=lm_bias,
+                        comp_q=comp_q,
+                        quad_proj=quad_proj,
+                        comp_normed_h=comp_normed_h,
+                        weight_h2=weight_h2,
+                    )
+                    batch_seq_sums_by_r[r_target] = torch.stack(
+                        [seg.sum() for seg in all_lp_r.split(seg_lens)]
+                    ).tolist()
+
+                pending_rank_takes: dict[int, torch.Tensor] = {}
+                if need_rank_now:
+                    core_states = getattr(out, "core_states", None)
+                    for exit_idx, r_target in enumerate(sorted_loops):
+                        if rank_tokens_by_r[r_target] >= max_rank_tokens:
+                            continue
+                        if core_states is not None and len(core_states) >= r_target:
+                            src_h = core_states[r_target - 1]
+                        else:
+                            src_h = exit_hiddens[exit_idx]
+                        valid_h = torch.cat(
+                            [
+                                src_h[b, : len(inp_ids)]
+                                for b, (_, _, inp_ids, _, _, _, _) in enumerate(batch)
+                            ],
+                            dim=0,
+                        )
+                        rem = max_rank_tokens - rank_tokens_by_r[r_target]
+                        pending_rank_takes[r_target] = valid_h[:rem].detach().float().cpu()
+            except Exception as exc:
+                if _is_oom_error(exc) and (B > 1 or eff_lm_chunk > 256):
+                    if use_cuda:
+                        torch.cuda.empty_cache()
+                    if B > 1:
+                        eff_bs = max(1, B // 2)
+                        eff_max_toks = max(1, (B // 2) * pad_len)
+                    if eff_lm_chunk > 256:
+                        eff_lm_chunk = max(256, eff_lm_chunk // 2)
+                    idx -= B
+                    continue
+                raise
+
+            # Commit batch scores & rank chunks only after all exits succeeded.
+            for r_target in sorted_loops:
+                seq_sums = batch_seq_sums_by_r[r_target]
+                r_raw = raw_scores_by_r[r_target]
+                r_norm = norm_scores_by_r[r_target]
+                r_scored = scored_choices_by_r[r_target]
+                r_tlens = choice_token_lens_by_r[r_target]
+                r_bytes = choice_utf8_bytes_by_r[r_target]
+                for (item_idx, choice_idx, _, tgt_slice, _, comp_char_len, comp_bytes), s_raw in zip(
+                    batch, seq_sums
+                ):
+                    s_raw_f = float(s_raw)
+                    if not math.isfinite(s_raw_f):
+                        continue
+                    r_raw[item_idx][choice_idx] = s_raw_f
+                    r_norm[item_idx][choice_idx] = s_raw_f / comp_char_len
+                    r_scored[item_idx][choice_idx] = True
+                    r_tlens[item_idx][choice_idx] = len(tgt_slice)
+                    r_bytes[item_idx][choice_idx] = comp_bytes
+                if r_target in pending_rank_takes:
+                    take = pending_rank_takes[r_target]
+                    rank_chunks_by_r[r_target].append(take)
+                    rank_tokens_by_r[r_target] += int(take.shape[0])
+
+    if fallback_needed:
+        return _run_per_r_fallback()
+
+    dt = time.perf_counter() - t0
+    per_r_dt = dt / float(len(sorted_loops))
+    results_by_r: dict[int, dict[str, Any]] = {}
+    for r_target in sorted_loops:
+        results_by_r[r_target] = _finalize_mc_task_result(
+            task=task,
+            items=items,
+            raw_scores=raw_scores_by_r[r_target],
+            norm_scores=norm_scores_by_r[r_target],
+            scored_choices=scored_choices_by_r[r_target],
+            choice_token_lens=choice_token_lens_by_r[r_target],
+            choice_utf8_bytes=choice_utf8_bytes_by_r[r_target],
+            tok_counters=tok_counters,
+            truncated_pairs=truncated_pairs,
+            bos_mode=bos_mode,
+            bos_id=bos_id,
+            loopcd_adaptive=False,
+            adaptive_eff=False,
+            collect_preds=collect_preds,
+            compute_brier=compute_brier,
+            compute_bpb_metric=compute_bpb_metric,
+            collect_effective_rank=collect_effective_rank,
+            rank_chunks=rank_chunks_by_r[r_target],
+            dt=per_r_dt,
+        )
+    return results_by_r
+
+
 def _nll_to_ppl(mean_nll: float) -> float:
     """exp(mean_nll) with an overflow clamp.
 
@@ -1743,7 +2392,7 @@ def _nll_to_ppl(mean_nll: float) -> float:
     return float("inf") if mean_nll > 709.0 else float(math.exp(mean_nll))
 
 
-@torch.inference_mode()
+@torch.no_grad()
 def evaluate_gen_task(
     model,
     tokenizer,
@@ -1755,7 +2404,7 @@ def evaluate_gen_task(
     autocast_ctx,
     batch_size: int = 64,
     max_tokens_per_batch: int = 16384,
-    lm_head_chunk_size: int = 512,
+    lm_head_chunk_size: int = 1024,
     chatml: bool = False,
     loopcd_mode: str = "none",
     loopcd_early_loop: int = 1,
@@ -1765,6 +2414,7 @@ def evaluate_gen_task(
     loopcd_adaptive: bool = False,
     loopcd_tau: float = 0.3,
     loopcd_anchor: str = "auto",
+    weight_h2: Optional[torch.Tensor] = None,
 ) -> dict[str, Any]:
     """Exact-continuation generative eval (LAMBADA-style), matching lm-eval-harness
     `loglikelihood` semantics for lambada_openai:
@@ -1867,253 +2517,304 @@ def evaluate_gen_task(
     correct = 0
     scored = 0
     nll_sum = 0.0
+    eff_lm_chunk = max(1, int(lm_head_chunk_size))
+    inp_buf = _FlatInputBuffer(eff_max_toks, pin_memory=use_cuda)
+    tgts_buf = _FlatInputBuffer(eff_max_toks, pin_memory=use_cuda)
     idx = 0
     n_entries = len(entries)
-    while idx < n_entries:
-        batch: list[tuple[int, list[int], list[int], int]] = []
-        max_len = 0
-        while idx < n_entries and len(batch) < eff_bs:
-            cand = entries[idx]
-            cand_len = len(cand[1])
-            new_max = max(max_len, cand_len)
-            if batch and (len(batch) + 1) * new_max > eff_max_toks:
-                break
-            batch.append(cand)
-            max_len = new_max
-            idx += 1
+    with autocast_ctx():
+        while idx < n_entries:
+            batch: list[tuple[int, list[int], list[int], int]] = []
+            max_len = 0
+            pad_len = 0
+            while idx < n_entries and len(batch) < eff_bs:
+                cand = entries[idx]
+                cand_len = len(cand[1])
+                new_max = max(max_len, cand_len)
+                new_pad = _aligned_pad_len(new_max, max_seq_len)
+                if batch and (len(batch) + 1) * new_pad > eff_max_toks:
+                    break
+                if batch and len(batch) * max_len >= 8192 and cand_len > 1.35 * len(batch[0][1]):
+                    break
+                batch.append(cand)
+                max_len = new_max
+                pad_len = new_pad
+                idx += 1
 
-        B = len(batch)
-        inp_cpu = torch.zeros((B, max_len), dtype=torch.long)
-        flat_tgts: list[int] = []
-        seg_lens: list[int] = []
-        for b, (_, inp_ids, tgt_slice, _) in enumerate(batch):
-            seq_len = len(inp_ids)
-            inp_cpu[b, :seq_len] = torch.tensor(inp_ids, dtype=torch.long)
-            flat_tgts.extend(tgt_slice)
-            seg_lens.append(len(tgt_slice))
-        inp_dev = inp_cpu.to(device)
-        tgts_dev = torch.tensor(flat_tgts, dtype=torch.long, device=device)
+            B = len(batch)
+            inp_cpu = inp_buf.acquire(B, pad_len)
+            flat_tgts: list[int] = []
+            seg_lens: list[int] = []
+            for b, (_, inp_ids, tgt_slice, _) in enumerate(batch):
+                seq_len = len(inp_ids)
+                inp_cpu[b, :seq_len] = torch.tensor(inp_ids, dtype=torch.long)
+                flat_tgts.extend(tgt_slice)
+                seg_lens.append(len(tgt_slice))
+            if use_cuda:
+                inp_dev = inp_cpu.to(device, non_blocking=True)
+                tgts_cpu = tgts_buf.acquire_1d(len(flat_tgts))
+                if flat_tgts:
+                    tgts_cpu.copy_(torch.tensor(flat_tgts, dtype=torch.long))
+                tgts_dev = tgts_cpu.to(device, non_blocking=True)
+            else:
+                inp_dev = inp_cpu.to(device)
+                tgts_dev = torch.tensor(flat_tgts, dtype=torch.long, device=device)
 
-        try:
-            if use_hidden_path:
-                fwd_extra = dict(loopcd_kwargs)
-                if adaptive_hidden:
-                    fwd_extra["return_exit_hiddens"] = True
-                with autocast_ctx():
-                    out = model(
-                        inp_dev,
-                        num_loops=num_loops,
-                        return_logits=False,
-                        return_final_hidden=True,
-                        **fwd_extra,
+            try:
+                if use_hidden_path:
+                    fwd_extra = dict(loopcd_kwargs)
+                    if adaptive_hidden:
+                        fwd_extra["return_exit_hiddens"] = True
+                    with autocast_ctx():
+                        out = model(
+                            inp_dev,
+                            num_loops=num_loops,
+                            return_logits=False,
+                            return_final_hidden=True,
+                            **fwd_extra,
+                        )
+                    h_final = out.final_hidden  # (B, pad_len, d_emb)
+                    comp_h = torch.cat(
+                        [h_final[b, lo : len(inp_ids)] for b, (_, inp_ids, _, lo) in enumerate(batch)],
+                        dim=0,
                     )
-                h_final = out.final_hidden  # (B, max_len, d_emb)
-                comp_h = torch.cat(
-                    [h_final[b, lo : len(inp_ids)] for b, (_, inp_ids, _, lo) in enumerate(batch)],
-                    dim=0,
-                )
-                comp_q: Optional[torch.Tensor] = None
-                comp_normed_h: Optional[torch.Tensor] = None
-                quad_proj: Optional[Callable[..., torch.Tensor]] = None
-                if use_quad_rbf:
-                    q_final = getattr(out, "final_quad_hidden", None)
-                    if q_final is not None and quad_proj_ok:
-                        comp_q = torch.cat(
+                    comp_q: Optional[torch.Tensor] = None
+                    comp_normed_h: Optional[torch.Tensor] = None
+                    quad_proj: Optional[Callable[..., torch.Tensor]] = None
+                    if use_quad_rbf:
+                        q_final = getattr(out, "final_quad_hidden", None)
+                        if q_final is not None and quad_proj_ok:
+                            comp_q = torch.cat(
+                                [
+                                    q_final[b, lo : len(inp_ids)]
+                                    for b, (_, inp_ids, _, lo) in enumerate(batch)
+                                ],
+                                dim=0,
+                            )
+                            quad_proj = model._project_logits_from_emb
+                        else:
+                            warnings.warn(
+                                "quad-RBF model returned no usable final_quad_hidden on the "
+                                "hidden scoring path; logits may miss the quad term",
+                                RuntimeWarning,
+                                stacklevel=2,
+                            )
+                    if has_shortlist:
+                        n_final = getattr(out, "final_normed_hidden", None)
+                        if n_final is None:
+                            raise RuntimeError(
+                                "TieredQuadHead (head_shortlist) requires ModelOutput.final_normed_hidden"
+                            )
+                        comp_normed_h = torch.cat(
                             [
-                                q_final[b, lo : len(inp_ids)]
+                                n_final[b, lo : len(inp_ids)]
                                 for b, (_, inp_ids, _, lo) in enumerate(batch)
                             ],
                             dim=0,
                         )
                         quad_proj = model._project_logits_from_emb
-                    else:
-                        warnings.warn(
-                            "quad-RBF model returned no usable final_quad_hidden on the "
-                            "hidden scoring path; logits may miss the quad term",
-                            RuntimeWarning,
-                            stacklevel=2,
-                        )
-                if has_shortlist:
-                    n_final = getattr(out, "final_normed_hidden", None)
-                    if n_final is None:
-                        raise RuntimeError(
-                            "TieredQuadHead (head_shortlist) requires ModelOutput.final_normed_hidden"
-                        )
-                    comp_normed_h = torch.cat(
-                        [
-                            n_final[b, lo : len(inp_ids)]
-                            for b, (_, inp_ids, _, lo) in enumerate(batch)
-                        ],
-                        dim=0,
-                    )
-                    quad_proj = model._project_logits_from_emb
-                early_comp_h = None
-                early_comp_q = None
-                if adaptive_hidden:
-                    exit_hiddens = getattr(out, "exit_hiddens", None)
-                    if exit_hiddens and len(exit_hiddens) >= 2:
-                        early_r = min(max(int(early_loop_eff) - 1, 0), len(exit_hiddens) - 2)
-                        early_full = exit_hiddens[early_r]
-                        early_comp_h = torch.cat(
-                            [
-                                early_full[b, lo : len(inp_ids)]
-                                for b, (_, inp_ids, _, lo) in enumerate(batch)
-                            ],
-                            dim=0,
-                        )
-                        comp_h = eval_probes.apply_loopcd_hidden_orthogonal_gated(
-                            comp_h, early_comp_h, alpha0=loopcd_alpha, tau=loopcd_tau
-                        )
-                        exit_quad_hiddens = getattr(out, "exit_quad_hiddens", None)
-                        if (
-                            comp_q is not None
-                            and exit_quad_hiddens
-                            and len(exit_quad_hiddens) == len(exit_hiddens)
-                        ):
-                            early_q_full = exit_quad_hiddens[early_r]
-                            early_comp_q = torch.cat(
+                    early_comp_h = None
+                    early_comp_q = None
+                    if adaptive_hidden:
+                        exit_hiddens = getattr(out, "exit_hiddens", None)
+                        if exit_hiddens and len(exit_hiddens) >= 2:
+                            early_r = min(max(int(early_loop_eff) - 1, 0), len(exit_hiddens) - 2)
+                            early_full = exit_hiddens[early_r]
+                            early_comp_h = torch.cat(
                                 [
-                                    early_q_full[b, lo : len(inp_ids)]
+                                    early_full[b, lo : len(inp_ids)]
                                     for b, (_, inp_ids, _, lo) in enumerate(batch)
                                 ],
                                 dim=0,
                             )
-                            comp_q = eval_probes.apply_loopcd_hidden_orthogonal_gated(
-                                comp_q, early_comp_q, alpha0=loopcd_alpha, tau=loopcd_tau
+                            comp_h = eval_probes.apply_loopcd_hidden_orthogonal_gated(
+                                comp_h, early_comp_h, alpha0=loopcd_alpha, tau=loopcd_tau
                             )
-                        early_comp_h = None  # contrast already applied in hidden space
-                        adaptive_hidden_applied = True
-                    elif not warned_no_exit_hiddens:
-                        warnings.warn(
-                            "loopcd_adaptive hidden_ortho: model returned no usable "
-                            "exit_hiddens; scoring without contrast for these batches",
-                            RuntimeWarning,
-                            stacklevel=2,
-                        )
-                        warned_no_exit_hiddens = True
-                else:
-                    early_hidden = getattr(out, "loopcd_early_hidden", None)
-                    early_comp_h = (
-                        torch.cat(
-                            [
-                                early_hidden[b, lo : len(inp_ids)]
-                                for b, (_, inp_ids, _, lo) in enumerate(batch)
-                            ],
-                            dim=0,
-                        )
-                        if early_hidden is not None
-                        else None
-                    )
-                    if quad_proj is not None:
-                        early_quad = getattr(out, "loopcd_early_quad", None)
-                        early_comp_q = (
+                            exit_quad_hiddens = getattr(out, "exit_quad_hiddens", None)
+                            if (
+                                comp_q is not None
+                                and exit_quad_hiddens
+                                and len(exit_quad_hiddens) == len(exit_hiddens)
+                            ):
+                                early_q_full = exit_quad_hiddens[early_r]
+                                early_comp_q = torch.cat(
+                                    [
+                                        early_q_full[b, lo : len(inp_ids)]
+                                        for b, (_, inp_ids, _, lo) in enumerate(batch)
+                                    ],
+                                    dim=0,
+                                )
+                                comp_q = eval_probes.apply_loopcd_hidden_orthogonal_gated(
+                                    comp_q, early_comp_q, alpha0=loopcd_alpha, tau=loopcd_tau
+                                )
+                            early_comp_h = None  # contrast already applied in hidden space
+                            adaptive_hidden_applied = True
+                        elif not warned_no_exit_hiddens:
+                            warnings.warn(
+                                "loopcd_adaptive hidden_ortho: model returned no usable "
+                                "exit_hiddens; scoring without contrast for these batches",
+                                RuntimeWarning,
+                                stacklevel=2,
+                            )
+                            warned_no_exit_hiddens = True
+                    else:
+                        early_hidden = getattr(out, "loopcd_early_hidden", None)
+                        early_comp_h = (
                             torch.cat(
                                 [
-                                    early_quad[b, lo : len(inp_ids)]
+                                    early_hidden[b, lo : len(inp_ids)]
                                     for b, (_, inp_ids, _, lo) in enumerate(batch)
                                 ],
                                 dim=0,
                             )
-                            if early_quad is not None
+                            if early_hidden is not None
                             else None
                         )
-                bias = (
-                    lm_bias.to(dtype=comp_h.dtype, device=comp_h.device)
-                    if lm_bias is not None
-                    and (lm_bias.dtype != comp_h.dtype or lm_bias.device != comp_h.device)
-                    else lm_bias
-                )
-                M = comp_h.shape[0]
-                cs = max(1, int(lm_head_chunk_size))
-                lp_out = torch.empty((M,), dtype=torch.float32, device=comp_h.device)
-                greedy_out = torch.empty((M,), dtype=torch.bool, device=comp_h.device)
-                for start in range(0, M, cs):
-                    end = min(start + cs, M)
-                    with autocast_ctx():
-                        if quad_proj is not None and (comp_q is not None or comp_normed_h is not None):
-                            # Quad-RBF / TieredQuadHead: project through _project_logits_from_emb
-                            # so both the quad term and head_shortlist residual are included.
-                            if comp_normed_h is not None:
+                        if quad_proj is not None:
+                            early_quad = getattr(out, "loopcd_early_quad", None)
+                            early_comp_q = (
+                                torch.cat(
+                                    [
+                                        early_quad[b, lo : len(inp_ids)]
+                                        for b, (_, inp_ids, _, lo) in enumerate(batch)
+                                    ],
+                                    dim=0,
+                                )
+                                if early_quad is not None
+                                else None
+                            )
+                    bias = (
+                        lm_bias.to(dtype=comp_h.dtype, device=comp_h.device)
+                        if lm_bias is not None
+                        and (lm_bias.dtype != comp_h.dtype or lm_bias.device != comp_h.device)
+                        else lm_bias
+                    )
+                    proj_accepts_w_h2 = (
+                        weight_h2 is not None
+                        and quad_proj is not None
+                        and _callable_accepts_kwarg(quad_proj, "weight_h2")
+                    )
+                    w_h2_main = (
+                        weight_h2
+                        if (
+                            proj_accepts_w_h2
+                            and comp_q is not None
+                            and weight_h2 is not None
+                            and weight_h2.dtype == comp_q.dtype
+                            and weight_h2.device == comp_q.device
+                        )
+                        else None
+                    )
+                    w_h2_early = (
+                        weight_h2
+                        if (
+                            proj_accepts_w_h2
+                            and early_comp_q is not None
+                            and weight_h2 is not None
+                            and weight_h2.dtype == early_comp_q.dtype
+                            and weight_h2.device == early_comp_q.device
+                        )
+                        else None
+                    )
+                    M = comp_h.shape[0]
+                    cs = max(1, int(eff_lm_chunk))
+                    lp_out = torch.empty((M,), dtype=torch.float32, device=comp_h.device)
+                    greedy_out = torch.empty((M,), dtype=torch.bool, device=comp_h.device)
+                    for start in range(0, M, cs):
+                        end = min(start + cs, M)
+                        with autocast_ctx():
+                            if quad_proj is not None and (comp_q is not None or comp_normed_h is not None):
+                                proj_kw: dict[str, Any] = {}
+                                if comp_normed_h is not None:
+                                    proj_kw["normed_h"] = comp_normed_h[start:end]
+                                if w_h2_main is not None:
+                                    proj_kw["weight_h2"] = w_h2_main
                                 logits = quad_proj(
                                     comp_h[start:end],
                                     comp_q[start:end] if comp_q is not None else None,
-                                    normed_h=comp_normed_h[start:end],
+                                    **proj_kw,
                                 )
                             else:
-                                logits = quad_proj(comp_h[start:end], comp_q[start:end])
-                        else:
-                            logits = F.linear(comp_h[start:end], tok_emb.weight, bias)
-                        if early_comp_h is not None:
-                            if quad_proj is not None and early_comp_q is not None:
-                                early_logits = quad_proj(
-                                    early_comp_h[start:end], early_comp_q[start:end]
-                                )
-                            else:
-                                early_logits = F.linear(
-                                    early_comp_h[start:end], tok_emb.weight, bias
-                                )
-                            if adaptive_logits:
-                                logits = eval_probes.apply_loopcd_logits_gated(
-                                    logits,
-                                    early_logits,
-                                    comp_h[start:end],
-                                    early_comp_h[start:end],
-                                    alpha0=loopcd_alpha,
-                                    tau=loopcd_tau,
-                                    beta=loopcd_beta,
-                                    for_sampling=False,
-                                )
-                            else:
-                                logits = apply_loopcd_logits(
-                                    logits,
-                                    early_logits,
-                                    alpha=loopcd_alpha,
-                                    beta=loopcd_beta,
-                                )
-                    logits_f = logits.float()
-                    row_finite = torch.isfinite(logits_f).all(dim=-1)
-                    log_probs = F.log_softmax(logits_f, dim=-1)
-                    lp_out[start:end] = log_probs.gather(
-                        -1, tgts_dev[start:end].unsqueeze(-1)
-                    ).squeeze(-1)
-                    greedy_out[start:end] = row_finite & (
-                        logits_f.argmax(dim=-1) == tgts_dev[start:end]
+                                logits = F.linear(comp_h[start:end], tok_emb.weight, bias)
+                            if early_comp_h is not None:
+                                if quad_proj is not None and early_comp_q is not None:
+                                    early_kw: dict[str, Any] = {}
+                                    if w_h2_early is not None:
+                                        early_kw["weight_h2"] = w_h2_early
+                                    early_logits = quad_proj(
+                                        early_comp_h[start:end],
+                                        early_comp_q[start:end],
+                                        **early_kw,
+                                    )
+                                else:
+                                    early_logits = F.linear(
+                                        early_comp_h[start:end], tok_emb.weight, bias
+                                    )
+                                if adaptive_logits:
+                                    logits = eval_probes.apply_loopcd_logits_gated(
+                                        logits,
+                                        early_logits,
+                                        comp_h[start:end],
+                                        early_comp_h[start:end],
+                                        alpha0=loopcd_alpha,
+                                        tau=loopcd_tau,
+                                        beta=loopcd_beta,
+                                        for_sampling=False,
+                                    )
+                                else:
+                                    logits = apply_loopcd_logits(
+                                        logits,
+                                        early_logits,
+                                        alpha=loopcd_alpha,
+                                        beta=loopcd_beta,
+                                    )
+                        logits_f = logits.float()
+                        row_finite = torch.isfinite(logits_f).all(dim=-1)
+                        log_probs = F.log_softmax(logits_f, dim=-1)
+                        lp_out[start:end] = log_probs.gather(
+                            -1, tgts_dev[start:end].unsqueeze(-1)
+                        ).squeeze(-1)
+                        greedy_out[start:end] = row_finite & (
+                            logits_f.argmax(dim=-1) == tgts_dev[start:end]
+                        )
+                else:
+                    logits_b = _forward_logits(
+                        model, inp_dev, num_loops, autocast_ctx, loopcd_kwargs=loopcd_kwargs
                     )
-            else:
-                logits_b = _forward_logits(
-                    model, inp_dev, num_loops, autocast_ctx, loopcd_kwargs=loopcd_kwargs
-                )
-                comp_logits = torch.cat(
-                    [logits_b[b, lo : len(inp_ids)] for b, (_, inp_ids, _, lo) in enumerate(batch)],
-                    dim=0,
-                )
-                comp_logits_f = comp_logits.float()
-                row_finite = torch.isfinite(comp_logits_f).all(dim=-1)
-                log_probs = F.log_softmax(comp_logits_f, dim=-1)
-                lp_out = log_probs.gather(-1, tgts_dev.unsqueeze(-1)).squeeze(-1)
-                greedy_out = row_finite & (comp_logits_f.argmax(dim=-1) == tgts_dev)
-        except Exception as exc:
-            if _is_oom_error(exc) and B > 1:
-                if use_cuda:
-                    torch.cuda.empty_cache()
-                eff_bs = max(1, B // 2)
-                eff_max_toks = max(1, (B // 2) * max_len)
-                idx -= B
-                continue
-            raise
+                    comp_logits = torch.cat(
+                        [logits_b[b, lo : len(inp_ids)] for b, (_, inp_ids, _, lo) in enumerate(batch)],
+                        dim=0,
+                    )
+                    comp_logits_f = comp_logits.float()
+                    row_finite = torch.isfinite(comp_logits_f).all(dim=-1)
+                    log_probs = F.log_softmax(comp_logits_f, dim=-1)
+                    lp_out = log_probs.gather(-1, tgts_dev.unsqueeze(-1)).squeeze(-1)
+                    greedy_out = row_finite & (comp_logits_f.argmax(dim=-1) == tgts_dev)
+            except Exception as exc:
+                if _is_oom_error(exc) and (B > 1 or eff_lm_chunk > 256):
+                    if use_cuda:
+                        torch.cuda.empty_cache()
+                    if B > 1:
+                        eff_bs = max(1, B // 2)
+                        eff_max_toks = max(1, (B // 2) * pad_len)
+                    if eff_lm_chunk > 256:
+                        eff_lm_chunk = max(256, eff_lm_chunk // 2)
+                    idx -= B
+                    continue
+                raise
 
-        # Batched device-to-host syncs: one .tolist() per quantity per batch
-        # instead of 2 * B per-item .item() syncs.
-        seq_lps = torch.stack([seg.sum() for seg in lp_out.split(seg_lens)]).tolist()
-        seq_greedy = torch.stack([seg.all() for seg in greedy_out.split(seg_lens)]).tolist()
-        for (_, _, _, _), s_lp, s_greedy in zip(batch, seq_lps, seq_greedy):
-            s_lp_f = float(s_lp)
-            if not math.isfinite(s_lp_f):
-                continue
-            nll_sum += -s_lp_f
-            scored += 1
-            if s_greedy:
-                correct += 1
+            # Batched device-to-host syncs: one .tolist() per quantity per batch
+            # instead of 2 * B per-item .item() syncs.
+            seq_lps = torch.stack([seg.sum() for seg in lp_out.split(seg_lens)]).tolist()
+            seq_greedy = torch.stack([seg.all() for seg in greedy_out.split(seg_lens)]).tolist()
+            for (_, _, _, _), s_lp, s_greedy in zip(batch, seq_lps, seq_greedy):
+                s_lp_f = float(s_lp)
+                if not math.isfinite(s_lp_f):
+                    continue
+                nll_sum += -s_lp_f
+                scored += 1
+                if s_greedy:
+                    correct += 1
 
     dt = time.perf_counter() - t0
     mean_nll = nll_sum / scored if scored > 0 else float("nan")
@@ -2180,8 +2881,14 @@ def load_model_from_checkpoint(
     cfg = ModelConfig.from_dict(payload["config"])
     model = build_model(cfg, load_canon_from_tokenizer=False)
     model.load_state_dict(payload["model_state_dict"], strict=True)
+    del payload
+    for p in model.parameters():
+        p.requires_grad_(False)
     model.to(device)
     model.eval()
+    fold_fn = getattr(model, "fold_hadasmooth_offline", None)
+    if callable(fold_fn):
+        fold_fn()
     return model, cfg
 
 
@@ -2198,7 +2905,7 @@ def _maybe_precast_model_for_amp(
     changes fused-op dtype routing, corrupting train-vs-eval parity. fp32/fp16
     behavior is unchanged.
     """
-    if use_amp and amp_dtype != torch.bfloat16:
+    if use_amp and amp_dtype != torch.bfloat16 and hasattr(model, "to"):
         model.to(dtype=amp_dtype)
 
 
@@ -2233,7 +2940,90 @@ def load_hf_model(
     return model, tokenizer, max_seq_len, param_counts
 
 
-@torch.inference_mode()
+def prepare_val_data_batches(
+    tokenizer,
+    val_data: str,
+    eff_seq: int,
+    val_batch_size: int,
+    val_batches: int,
+    *,
+    pin_memory: bool = False,
+) -> tuple[list[tuple[torch.Tensor, torch.Tensor]], int, int]:
+    """Load validation batches and pre-compute UTF-8 byte counts once (using batch_decode)."""
+    from data import BinShardStream
+
+    stream = BinShardStream(
+        data_path=val_data,
+        seq_len=int(eff_seq),
+        batch_size=max(1, int(val_batch_size)),
+        seed=42,
+        val_batches=max(1, int(val_batches)),
+        prefetch_batches=1,
+        pin_memory=bool(pin_memory),
+    )
+    batches = list(stream.val_data)
+    if hasattr(stream, "close"):
+        stream.close()
+
+    total_utf8_bytes = 0
+    total_tokens = 0
+    batch_decode = getattr(tokenizer, "batch_decode", None)
+    for _, y in batches:
+        total_tokens += int(y.numel())
+        rows = y.tolist()
+        decoded: Optional[list[str]] = None
+        if callable(batch_decode):
+            try:
+                cand = batch_decode(rows, skip_special_tokens=False)
+                if isinstance(cand, list) and len(cand) == len(rows):
+                    decoded = cand
+            except Exception:
+                decoded = None
+        if decoded is not None:
+            total_utf8_bytes += sum(len(s.encode("utf-8")) for s in decoded)
+        else:
+            for row in rows:
+                total_utf8_bytes += len(
+                    tokenizer.decode(row, skip_special_tokens=False).encode("utf-8")
+                )
+    return batches, total_tokens, total_utf8_bytes
+
+
+def get_or_prepare_val_data_batches(
+    cache: dict[tuple[str, int, int, int, str], tuple[list[tuple[torch.Tensor, torch.Tensor]], int, int]],
+    *,
+    tok_id: str,
+    tokenizer,
+    val_data: str,
+    eff_seq: int,
+    val_batch_size: int,
+    val_batches: int,
+    pin_memory: bool = False,
+) -> tuple[list[tuple[torch.Tensor, torch.Tensor]], int, int]:
+    """Lookup or build cached val_data batches keyed on (tok_id, eff_seq, val_bs, val_batches, val_data)."""
+    key = (
+        str(tok_id),
+        int(eff_seq),
+        max(1, int(val_batch_size)),
+        max(1, int(val_batches)),
+        str(val_data),
+    )
+    cached = cache.get(key)
+    if cached is not None:
+        return cached
+    prepared = prepare_val_data_batches(
+        tokenizer,
+        val_data,
+        eff_seq,
+        val_batch_size,
+        val_batches,
+        pin_memory=pin_memory,
+    )
+    cache[key] = prepared
+    return prepared
+
+
+@torch.no_grad()
 def evaluate_loop_scaling(
     model,
     tokenizer,
@@ -2246,7 +3036,7 @@ def evaluate_loop_scaling(
     val_batches: int = 16,
     val_seq_len: int = 1024,
     val_batch_size: int = 8,
-    lm_head_chunk_size: int = 512,
+    lm_head_chunk_size: int = 1024,
     fallback_task: str = "",
     fallback_items: Optional[list[MCItem]] = None,
     batch_size: int = 64,
@@ -2261,6 +3051,9 @@ def evaluate_loop_scaling(
     loopcd_adaptive: bool = False,
     loopcd_tau: float = 0.3,
     loopcd_anchor: str = "auto",
+    prepared_val_data: Optional[tuple[list[tuple[torch.Tensor, torch.Tensor]], int, int]] = None,
+    prepared_mc_entries: Optional[tuple[Any, Any, Any]] = None,
+    weight_h2: Optional[torch.Tensor] = None,
 ) -> dict[str, Any]:
     """Measure val_loss (and BPB) across R in loops_list and fit loop-scaling exponent phi."""
     if loopcd_adaptive and loopcd_mode not in ("hidden_ortho", "logits"):
@@ -2274,10 +3067,9 @@ def evaluate_loop_scaling(
     fwd_params = inspect.signature(model.forward).parameters
     supports_core_states = "return_core_states" in fwd_params
     adaptive_effective = False
+    use_cuda = device.type == "cuda"
 
     if val_data:
-        from data import BinShardStream
-
         if loopcd_adaptive:
             warnings.warn(
                 "loopcd_adaptive is not applied on the --val-data loss path (the loss "
@@ -2286,29 +3078,18 @@ def evaluate_loop_scaling(
                 RuntimeWarning,
                 stacklevel=2,
             )
-        eff_seq = min(int(val_seq_len), int(max_seq_len))
-        stream = BinShardStream(
-            data_path=val_data,
-            seq_len=eff_seq,
-            batch_size=max(1, int(val_batch_size)),
-            seed=42,
-            val_batches=max(1, int(val_batches)),
-            prefetch_batches=1,
-            pin_memory=(device.type == "cuda"),
-        )
-        batches = list(stream.val_data)
-        if hasattr(stream, "close"):
-            stream.close()
-
-        # Pre-compute UTF-8 byte count per batch once for tokenizer-invariant BPB.
-        total_utf8_bytes = 0
-        total_tokens = 0
-        for _, y in batches:
-            total_tokens += int(y.numel())
-            for row in y.tolist():
-                total_utf8_bytes += len(
-                    tokenizer.decode(row, skip_special_tokens=False).encode("utf-8")
-                )
+        if prepared_val_data is not None:
+            batches, total_tokens, total_utf8_bytes = prepared_val_data
+        else:
+            eff_seq = min(int(val_seq_len), int(max_seq_len))
+            batches, total_tokens, total_utf8_bytes = prepare_val_data_batches(
+                tokenizer,
+                val_data,
+                eff_seq,
+                val_batch_size,
+                val_batches,
+                pin_memory=use_cuda,
+            )
 
         cfg_obj = getattr(model, "cfg", None)
         has_z_loss = cfg_obj is not None and hasattr(cfg_obj, "z_loss_weight")
@@ -2330,120 +3111,284 @@ def evaluate_loop_scaling(
             and (not has_shortlist_ls)
         )
         lm_bias_ls = getattr(model, "vocab_bias", None) if use_hidden_loopcd else None
+        can_single_pass_val = (
+            len(sorted_loops) >= 2
+            and loopcd_mode == "none"
+            and not loopcd_adaptive
+            and _supports_eval_exit_loops(model)
+        )
         if has_z_loss:
             cfg_obj.z_loss_weight = 0.0
         try:
-            for r in sorted_loops:
-                nll_nats_sum = 0.0
-                rank_chunks: list[torch.Tensor] = []
-                rank_tokens = 0
-                # resolve the LoopCD anchor per R (mid anchor = R//2 + 1 depends on R)
-                early_loop_eff_r = _resolve_effective_early_loop(
-                    model, r, loopcd_early_loop, loopcd_anchor, loopcd_adaptive
-                )
-                loopcd_kwargs_r = _build_loopcd_kwargs(
-                    model, loopcd_mode, early_loop_eff_r, loopcd_alpha, loopcd_beta
-                )
-                for x_cpu, y_cpu in batches:
-                    x = x_cpu.to(device, non_blocking=(device.type == "cuda"))
-                    y = y_cpu.to(device, non_blocking=(device.type == "cuda"))
-                    extra = dict(loopcd_kwargs_r)
-                    if supports_ds:
-                        extra["deep_supervision"] = "final_only"
-                    need_rank = collect_effective_rank and rank_tokens < 2048
-                    if need_rank and supports_core_states:
-                        extra["return_core_states"] = True
-                    if use_hidden_loopcd:
-                        # Score via chunked hidden projection so [B, T, V] logits are never
-                        # materialized in VRAM during loop-scaling eval.
-                        with autocast_ctx():
-                            out = model(
-                                x,
-                                targets=None,
-                                num_loops=r,
-                                return_logits=False,
-                                return_final_hidden=True,
-                                **extra,
+            with autocast_ctx():
+                single_pass_done = False
+                if can_single_pass_val:
+                    nll_by_r: dict[int, float] = {r: 0.0 for r in sorted_loops}
+                    rank_chunks_by_r: dict[int, list[torch.Tensor]] = {r: [] for r in sorted_loops}
+                    rank_tokens_by_r: dict[int, int] = {r: 0 for r in sorted_loops}
+                    eval_exits = tuple(sorted_loops)
+                    r_max = sorted_loops[-1]
+                    micro_bs_cap: Optional[int] = None
+                    fallback_per_r = False
+
+                    for b_idx, (x_cpu, y_cpu) in enumerate(batches):
+                        full_b = int(x_cpu.shape[0])
+                        cur_mb = min(full_b, micro_bs_cap) if micro_bs_cap is not None else full_b
+                        while True:
+                            batch_nll_delta: dict[int, float] = {r: 0.0 for r in sorted_loops}
+                            batch_rank_takes: dict[int, list[torch.Tensor]] = {
+                                r: [] for r in sorted_loops
+                            }
+                            batch_rank_added: dict[int, int] = {r: 0 for r in sorted_loops}
+                            try:
+                                for mb_start in range(0, full_b, cur_mb):
+                                    mb_end = min(mb_start + cur_mb, full_b)
+                                    x = x_cpu[mb_start:mb_end].to(device, non_blocking=use_cuda)
+                                    y = y_cpu[mb_start:mb_end].to(device, non_blocking=use_cuda)
+                                    need_rank = collect_effective_rank and any(
+                                        rank_tokens_by_r[r] + batch_rank_added[r] < 2048
+                                        for r in sorted_loops
+                                    )
+                                    extra: dict[str, Any] = {}
+                                    if need_rank and supports_core_states:
+                                        extra["return_core_states"] = True
+                                    try:
+                                        with autocast_ctx():
+                                            out = model(
+                                                x,
+                                                targets=y,
+                                                num_loops=r_max,
+                                                return_logits=False,
+                                                eval_exit_loops=eval_exits,
+                                                **extra,
+                                            )
+                                    except TypeError:
+                                        if b_idx == 0 and mb_start == 0:
+                                            fallback_per_r = True
+                                            break
+                                        raise
+                                    exit_losses = getattr(out, "exit_losses", None)
+                                    if not exit_losses or len(exit_losses) != len(sorted_loops):
+                                        if b_idx == 0 and mb_start == 0:
+                                            fallback_per_r = True
+                                            break
+                                        raise RuntimeError(
+                                            f"eval_exit_loops={eval_exits} returned "
+                                            f"{0 if not exit_losses else len(exit_losses)} exit_losses"
+                                        )
+                                    y_n = int(y.numel())
+                                    for exit_idx, r_target in enumerate(sorted_loops):
+                                        batch_nll_delta[r_target] += (
+                                            float(exit_losses[exit_idx].float().item()) * y_n
+                                        )
+                                    if need_rank:
+                                        core_states = getattr(out, "core_states", None)
+                                        if core_states:
+                                            for r_target in sorted_loops:
+                                                cur_toks = rank_tokens_by_r[r_target] + batch_rank_added[r_target]
+                                                if cur_toks < 2048 and len(core_states) >= r_target:
+                                                    st_r = core_states[r_target - 1]
+                                                    flat_h = st_r.reshape(-1, st_r.shape[-1])
+                                                    take = flat_h[: (2048 - cur_toks)].detach().float().cpu()
+                                                    batch_rank_takes[r_target].append(take)
+                                                    batch_rank_added[r_target] += int(take.shape[0])
+                                if fallback_per_r:
+                                    break
+                            except Exception as exc:
+                                if _is_oom_error(exc) and cur_mb > 1:
+                                    if use_cuda:
+                                        torch.cuda.empty_cache()
+                                    cur_mb = max(1, cur_mb // 2)
+                                    micro_bs_cap = cur_mb
+                                    continue
+                                raise
+                            for r_target in sorted_loops:
+                                nll_by_r[r_target] += batch_nll_delta[r_target]
+                                if batch_rank_takes[r_target]:
+                                    rank_chunks_by_r[r_target].extend(batch_rank_takes[r_target])
+                                    rank_tokens_by_r[r_target] += batch_rank_added[r_target]
+                            break
+                        if fallback_per_r:
+                            break
+
+                    if not fallback_per_r:
+                        for r_target in sorted_loops:
+                            val_loss_by_loop[r_target] = nll_by_r[r_target] / max(1, total_tokens)
+                            bpb_by_loop[r_target] = compute_bpb(nll_by_r[r_target], total_utf8_bytes)
+                            if rank_chunks_by_r[r_target]:
+                                effective_rank_by_loop[r_target] = compute_effective_rank(
+                                    torch.cat(rank_chunks_by_r[r_target], dim=0)
+                                )
+                        single_pass_done = True
+
+                if not single_pass_done:
+                    eff_lm_chunk_ls = max(1, int(lm_head_chunk_size))
+                    micro_bs_cap_r: Optional[int] = None
+                    for r in sorted_loops:
+                        nll_nats_sum = 0.0
+                        rank_chunks: list[torch.Tensor] = []
+                        rank_tokens = 0
+                        # resolve the LoopCD anchor per R (mid anchor = R//2 + 1 depends on R)
+                        early_loop_eff_r = _resolve_effective_early_loop(
+                            model, r, loopcd_early_loop, loopcd_anchor, loopcd_adaptive
+                        )
+                        loopcd_kwargs_r = _build_loopcd_kwargs(
+                            model, loopcd_mode, early_loop_eff_r, loopcd_alpha, loopcd_beta
+                        )
+                        for x_cpu, y_cpu in batches:
+                            full_b = int(x_cpu.shape[0])
+                            cur_mb = (
+                                min(full_b, micro_bs_cap_r)
+                                if micro_bs_cap_r is not None
+                                else full_b
                             )
-                        flat_y = y.reshape(-1)
-                        valid_mask = flat_y != -100
-                        if bool(valid_mask.any()):
-                            flat_h = out.final_hidden.reshape(-1, out.final_hidden.shape[-1])[valid_mask]
-                            flat_tgts = flat_y[valid_mask]
-                            comp_q_ls = None
-                            quad_proj_ls = None
-                            if use_quad_ls:
-                                q_fin = getattr(out, "final_quad_hidden", None)
-                                if q_fin is not None and quad_proj_ls_ok:
-                                    comp_q_ls = q_fin.reshape(-1, q_fin.shape[-1])[valid_mask]
-                                    quad_proj_ls = model._project_logits_from_emb
-                            early_h_ls = getattr(out, "loopcd_early_hidden", None)
-                            early_comp_h_ls = (
-                                early_h_ls.reshape(-1, early_h_ls.shape[-1])[valid_mask]
-                                if early_h_ls is not None
-                                else None
+                            while True:
+                                delta_nll = 0.0
+                                delta_rank_takes: list[torch.Tensor] = []
+                                delta_rank_toks = 0
+                                try:
+                                    for mb_start in range(0, full_b, cur_mb):
+                                        mb_end = min(mb_start + cur_mb, full_b)
+                                        x = x_cpu[mb_start:mb_end].to(device, non_blocking=use_cuda)
+                                        y = y_cpu[mb_start:mb_end].to(device, non_blocking=use_cuda)
+                                        extra = dict(loopcd_kwargs_r)
+                                        if supports_ds:
+                                            extra["deep_supervision"] = "final_only"
+                                        need_rank = collect_effective_rank and (
+                                            rank_tokens + delta_rank_toks < 2048
+                                        )
+                                        if need_rank and supports_core_states:
+                                            extra["return_core_states"] = True
+                                        if use_hidden_loopcd:
+                                            with autocast_ctx():
+                                                out = model(
+                                                    x,
+                                                    targets=None,
+                                                    num_loops=r,
+                                                    return_logits=False,
+                                                    return_final_hidden=True,
+                                                    **extra,
+                                                )
+                                            flat_y = y.reshape(-1)
+                                            valid_mask = flat_y != -100
+                                            if bool(valid_mask.any()):
+                                                flat_h = out.final_hidden.reshape(
+                                                    -1, out.final_hidden.shape[-1]
+                                                )[valid_mask]
+                                                flat_tgts = flat_y[valid_mask]
+                                                comp_q_ls = None
+                                                quad_proj_ls = None
+                                                if use_quad_ls:
+                                                    q_fin = getattr(out, "final_quad_hidden", None)
+                                                    if q_fin is not None and quad_proj_ls_ok:
+                                                        comp_q_ls = q_fin.reshape(
+                                                            -1, q_fin.shape[-1]
+                                                        )[valid_mask]
+                                                        quad_proj_ls = model._project_logits_from_emb
+                                                early_h_ls = getattr(out, "loopcd_early_hidden", None)
+                                                early_comp_h_ls = (
+                                                    early_h_ls.reshape(-1, early_h_ls.shape[-1])[
+                                                        valid_mask
+                                                    ]
+                                                    if early_h_ls is not None
+                                                    else None
+                                                )
+                                                early_q_ls = (
+                                                    getattr(out, "loopcd_early_quad", None)
+                                                    if quad_proj_ls is not None
+                                                    else None
+                                                )
+                                                early_comp_q_ls = (
+                                                    early_q_ls.reshape(-1, early_q_ls.shape[-1])[
+                                                        valid_mask
+                                                    ]
+                                                    if early_q_ls is not None
+                                                    else None
+                                                )
+                                                lp_ls = _score_hidden_chunks(
+                                                    flat_h,
+                                                    flat_tgts,
+                                                    tok_emb_ls.weight,
+                                                    autocast_ctx,
+                                                    chunk_size=eff_lm_chunk_ls,
+                                                    lm_bias=lm_bias_ls,
+                                                    early_comp_h=early_comp_h_ls,
+                                                    early_comp_q=early_comp_q_ls,
+                                                    loopcd_alpha=loopcd_alpha,
+                                                    loopcd_beta=loopcd_beta,
+                                                    loopcd_adaptive=loopcd_adaptive,
+                                                    loopcd_tau=loopcd_tau,
+                                                    comp_q=comp_q_ls,
+                                                    quad_proj=quad_proj_ls,
+                                                    weight_h2=weight_h2,
+                                                )
+                                                delta_nll += float((-lp_ls.sum()).item())
+                                        else:
+                                            with autocast_ctx():
+                                                out = model(
+                                                    x,
+                                                    targets=y,
+                                                    num_loops=r,
+                                                    return_logits=want_logits,
+                                                    **extra,
+                                                )
+                                            logits_t = getattr(out, "logits", None) if want_logits else None
+                                            if logits_t is not None:
+                                                delta_nll += float(
+                                                    F.cross_entropy(
+                                                        logits_t.reshape(-1, logits_t.size(-1)).float(),
+                                                        y.reshape(-1),
+                                                        ignore_index=-100,
+                                                        reduction="sum",
+                                                    ).item()
+                                                )
+                                            else:
+                                                loss_t = (
+                                                    out.final_loss
+                                                    if getattr(out, "final_loss", None) is not None
+                                                    else out.loss
+                                                )
+                                                delta_nll += float(loss_t.float().item()) * int(y.numel())
+                                        if need_rank:
+                                            core_states = getattr(out, "core_states", None)
+                                            if core_states and len(core_states) > 0:
+                                                r_idx = (
+                                                    r - 1
+                                                    if len(core_states) >= r
+                                                    else (len(core_states) - 1)
+                                                )
+                                                st_r = core_states[r_idx]
+                                                flat_h = st_r.reshape(-1, st_r.shape[-1])
+                                                rem = 2048 - (rank_tokens + delta_rank_toks)
+                                                take = flat_h[:rem].detach().float().cpu()
+                                                delta_rank_takes.append(take)
+                                                delta_rank_toks += int(take.shape[0])
+                                except Exception as exc:
+                                    can_backoff = cur_mb > 1 or (
+                                        use_hidden_loopcd and eff_lm_chunk_ls > 256
+                                    )
+                                    if _is_oom_error(exc) and can_backoff:
+                                        if use_cuda:
+                                            torch.cuda.empty_cache()
+                                        if cur_mb > 1:
+                                            cur_mb = max(1, cur_mb // 2)
+                                            micro_bs_cap_r = cur_mb
+                                        if use_hidden_loopcd and eff_lm_chunk_ls > 256:
+                                            eff_lm_chunk_ls = max(256, eff_lm_chunk_ls // 2)
+                                        continue
+                                    raise
+                                nll_nats_sum += delta_nll
+                                if delta_rank_takes:
+                                    rank_chunks.extend(delta_rank_takes)
+                                    rank_tokens += delta_rank_toks
+                                break
+                        mean_loss = nll_nats_sum / max(1, total_tokens)
+                        val_loss_by_loop[r] = mean_loss
+                        bpb_by_loop[r] = compute_bpb(nll_nats_sum, total_utf8_bytes)
+                        if rank_chunks:
+                            effective_rank_by_loop[r] = compute_effective_rank(
+                                torch.cat(rank_chunks, dim=0)
                             )
-                            early_q_ls = (
-                                getattr(out, "loopcd_early_quad", None)
-                                if quad_proj_ls is not None
-                                else None
-                            )
-                            early_comp_q_ls = (
-                                early_q_ls.reshape(-1, early_q_ls.shape[-1])[valid_mask]
-                                if early_q_ls is not None
-                                else None
-                            )
-                            lp_ls = _score_hidden_chunks(
-                                flat_h,
-                                flat_tgts,
-                                tok_emb_ls.weight,
-                                autocast_ctx,
-                                chunk_size=lm_head_chunk_size,
-                                lm_bias=lm_bias_ls,
-                                early_comp_h=early_comp_h_ls,
-                                early_comp_q=early_comp_q_ls,
-                                loopcd_alpha=loopcd_alpha,
-                                loopcd_beta=loopcd_beta,
-                                loopcd_adaptive=loopcd_adaptive,
-                                loopcd_tau=loopcd_tau,
-                                comp_q=comp_q_ls,
-                                quad_proj=quad_proj_ls,
-                            )
-                            nll_nats_sum += float((-lp_ls.sum()).item())
-                    else:
-                        with autocast_ctx():
-                            out = model(
-                                x,
-                                targets=y,
-                                num_loops=r,
-                                return_logits=want_logits,
-                                **extra,
-                            )
-                        logits_t = getattr(out, "logits", None) if want_logits else None
-                        if logits_t is not None:
-                            nll_nats_sum += float(
-                                F.cross_entropy(
-                                    logits_t.reshape(-1, logits_t.size(-1)).float(),
-                                    y.reshape(-1),
-                                    ignore_index=-100,
-                                    reduction="sum",
-                                ).item()
-                            )
-                        else:
-                            loss_t = out.final_loss if getattr(out, "final_loss", None) is not None else out.loss
-                            nll_nats_sum += float(loss_t.float().item()) * int(y.numel())
-                    if need_rank:
-                        core_states = getattr(out, "core_states", None)
-                        if core_states and len(core_states) > 0:
-                            flat_h = core_states[-1].reshape(-1, core_states[-1].shape[-1])
-                            take = flat_h[: (2048 - rank_tokens)].detach().float().cpu()
-                            rank_chunks.append(take)
-                            rank_tokens += int(take.shape[0])
-                mean_loss = nll_nats_sum / max(1, total_tokens)
-                val_loss_by_loop[r] = mean_loss
-                bpb_by_loop[r] = compute_bpb(nll_nats_sum, total_utf8_bytes)
-                if rank_chunks:
-                    effective_rank_by_loop[r] = compute_effective_rank(torch.cat(rank_chunks, dim=0))
         finally:
             if has_z_loss:
                 cfg_obj.z_loss_weight = orig_z_loss
@@ -2453,18 +3398,33 @@ def evaluate_loop_scaling(
             raise ValueError(
                 "--loop-scaling-loops requires either --val-data or at least one MC task"
             )
-        for r in sorted_loops:
-            res_r = evaluate_task(
+        if prepared_mc_entries is None:
+            prepared_mc_entries = prepare_mc_task_entries(
+                tokenizer,
+                fallback_task,
+                fallback_items,
+                max_seq_len,
+                chatml=chatml,
+                bos_mode=bos_mode,
+            )
+        if (
+            len(sorted_loops) >= 2
+            and loopcd_mode == "none"
+            and not loopcd_adaptive
+            and _supports_eval_exit_loops(model)
+        ):
+            res_map = evaluate_task_multi_r(
                 model,
                 tokenizer,
                 fallback_task,
                 fallback_items,
                 device,
                 max_seq_len,
-                r,
+                sorted_loops,
                 autocast_ctx,
                 batch_size=batch_size,
                 max_tokens_per_batch=max_tokens_per_batch,
+                lm_head_chunk_size=lm_head_chunk_size,
                 chatml=chatml,
                 loopcd_mode=loopcd_mode,
                 loopcd_early_loop=loopcd_early_loop,
@@ -2477,13 +3437,52 @@ def evaluate_loop_scaling(
                 loopcd_adaptive=loopcd_adaptive,
                 loopcd_tau=loopcd_tau,
                 loopcd_anchor=loopcd_anchor,
+                prepared_entries=prepared_mc_entries,
+                weight_h2=weight_h2,
             )
-            val_loss_by_loop[r] = float(res_r["gold_val_loss"])
-            bpb_by_loop[r] = float(res_r["bpb"])
-            if "effective_rank" in res_r:
-                effective_rank_by_loop[r] = float(res_r["effective_rank"])
-            if res_r.get("loopcd_adaptive_effective"):
-                adaptive_effective = True
+            for r in sorted_loops:
+                res_r = res_map[r]
+                val_loss_by_loop[r] = float(res_r["gold_val_loss"])
+                bpb_by_loop[r] = float(res_r["bpb"])
+                if "effective_rank" in res_r:
+                    effective_rank_by_loop[r] = float(res_r["effective_rank"])
+                if res_r.get("loopcd_adaptive_effective"):
+                    adaptive_effective = True
+        else:
+            for r in sorted_loops:
+                res_r = evaluate_task(
+                    model,
+                    tokenizer,
+                    fallback_task,
+                    fallback_items,
+                    device,
+                    max_seq_len,
+                    r,
+                    autocast_ctx,
+                    batch_size=batch_size,
+                    max_tokens_per_batch=max_tokens_per_batch,
+                    lm_head_chunk_size=lm_head_chunk_size,
+                    chatml=chatml,
+                    loopcd_mode=loopcd_mode,
+                    loopcd_early_loop=loopcd_early_loop,
+                    loopcd_alpha=loopcd_alpha,
+                    loopcd_beta=loopcd_beta,
+                    compute_brier=False,
+                    compute_bpb_metric=True,
+                    collect_effective_rank=collect_effective_rank,
+                    bos_mode=bos_mode,
+                    loopcd_adaptive=loopcd_adaptive,
+                    loopcd_tau=loopcd_tau,
+                    loopcd_anchor=loopcd_anchor,
+                    prepared_entries=prepared_mc_entries,
+                    weight_h2=weight_h2,
+                )
+                val_loss_by_loop[r] = float(res_r["gold_val_loss"])
+                bpb_by_loop[r] = float(res_r["bpb"])
+                if "effective_rank" in res_r:
+                    effective_rank_by_loop[r] = float(res_r["effective_rank"])
+                if res_r.get("loopcd_adaptive_effective"):
+                    adaptive_effective = True
         source = f"mc_gold_nll:{fallback_task}"
 
     phi = fit_loop_scaling_exponent(val_loss_by_loop)
@@ -2949,9 +3948,234 @@ def build_probe_batches_from_mc_items(
     return batches
 
 
+def _parse_checkpoints_spec(spec: str) -> list[tuple[str, str]]:
+    """Parse `--checkpoints tag1:path1,tag2:path2` (also accepts `tag=path` or bare paths)."""
+    items: list[tuple[str, str]] = []
+    seen_tags: set[str] = set()
+    for raw in str(spec).split(","):
+        entry = raw.strip()
+        if not entry:
+            continue
+        if ":" in entry:
+            tag, path = entry.split(":", 1)
+        elif "=" in entry:
+            tag, path = entry.split("=", 1)
+        else:
+            path = entry
+            p = Path(path)
+            tag = p.parent.name if (p.stem.startswith("ckpt") and p.parent.name) else p.stem
+        tag = tag.strip()
+        path = path.strip()
+        if not tag or not path:
+            raise ValueError(
+                f"Invalid --checkpoints entry {entry!r}; expected 'tag:path'"
+            )
+        if tag in seen_tags:
+            raise ValueError(f"Duplicate checkpoint tag {tag!r} in --checkpoints")
+        seen_tags.add(tag)
+        items.append((tag, path))
+    if not items:
+        raise ValueError("--checkpoints specified but contained no valid tag:path entries")
+    return items
+
+
+def _parse_loops_csv(spec: str, flag_name: str) -> list[int]:
+    out: list[int] = []
+    for raw in str(spec).split(","):
+        tok = raw.strip()
+        if not tok:
+            continue
+        try:
+            val = int(tok)
+        except ValueError as err:
+            raise ValueError(f"{flag_name}: invalid integer {tok!r}") from err
+        if val < 1:
+            raise ValueError(f"{flag_name}: loop counts must be >= 1, got {val}")
+        if val not in out:
+            out.append(val)
+    return out
+
+
+def _format_out_json_template(template: str, *, tag: str, num_loops: int) -> str:
+    """Format `--out-json-template` with `{tag}` and `{R}` (also accepts `{r}` alias)."""
+    return str(template).format(tag=str(tag), R=int(num_loops), r=int(num_loops))
+
+
+def _write_json_atomic(path: Path, data: Any) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = path.with_name(path.name + ".tmp")
+    tmp_path.write_text(
+        json.dumps(_json_safe(data), indent=2, allow_nan=False) + "\n",
+        encoding="utf-8",
+    )
+    os.replace(tmp_path, path)
+
+
+def _cli_flag_provided(raw_argv: Sequence[str], flag: str) -> bool:
+    prefix = flag + "="
+    return any(tok == flag or tok.startswith(prefix) for tok in raw_argv)
+
+
+def _default_checkpoint_tag(ckpt_path: str, variant_name: str) -> str:
+    if ckpt_path:
+        p = Path(ckpt_path)
+        if p.stem.startswith("ckpt") and p.parent.name:
+            return p.parent.name
+        if p.stem:
+            return p.stem
+    return variant_name or "model"
+
+
+def _format_preds_path(base_path: str, *, tag: str, num_loops: int, multi: bool) -> str:
+    if not base_path:
+        return ""
+    if "{tag}" in base_path or "{R}" in base_path or "{r}" in base_path:
+        return _format_out_json_template(base_path, tag=tag, num_loops=num_loops)
+    if not multi:
+        return base_path
+    p = Path(base_path)
+    return str(p.with_name(f"{p.stem}_{tag}_R{int(num_loops)}{p.suffix}"))
+
+
+def _build_run_summary(
+    *,
+    args: argparse.Namespace,
+    variant_name: str,
+    checkpoint_path: Optional[str],
+    hf_model_name: Optional[str],
+    effective_loops: int,
+    param_counts: dict[str, int],
+    results: list[dict[str, Any]],
+    mc_task_count: int,
+    mean_acc: float,
+    mean_acc_norm: float,
+    tokenizer,
+    max_seq_len: int,
+    tasks: list[str],
+    bos_id: Optional[int],
+    early_loop_eff: int,
+    ensemble_list: list[int],
+    loop_probe_summary: Optional[dict[str, Any]],
+    loop_scaling_summary: Optional[dict[str, Any]],
+    want_brier: bool,
+    want_bpb: bool,
+    want_erank: bool,
+    tag: Optional[str] = None,
+) -> dict[str, Any]:
+    summary: dict[str, Any] = {
+        "variant": variant_name,
+        "checkpoint": checkpoint_path,
+        "hf_model": hf_model_name,
+        "chatml": bool(args.chatml),
+        "num_loops": effective_loops,
+        "loopcd_mode": args.loopcd_mode,
+        "loopcd_early_loop": args.loopcd_early_loop,
+        "loopcd_alpha": args.loopcd_alpha,
+        "loopcd_beta": args.loopcd_beta,
+        "param_counts": param_counts,
+        "tasks": results,
+        "mean_acc": mean_acc if mc_task_count > 0 else None,
+        "mean_acc_norm": mean_acc_norm if mc_task_count > 0 else None,
+    }
+    if tag is not None:
+        summary["tag"] = str(tag)
+    n_per_task = {str(r["task"]): int(r["n"]) for r in results}
+    summary.update(build_provenance(args.bos, tokenizer, max_seq_len, tasks, n_per_task))
+    total_items = sum(int(r.get("n", 0)) for r in results)
+    total_truncated = sum(int(r.get("truncated_count", 0)) for r in results)
+    total_truncated_den = sum(
+        int(r.get("truncated_denominator", r.get("n", 0))) for r in results
+    )
+    total_unscored = sum(int(r.get("unscored_count", 0)) for r in results)
+    total_fully_unscored = sum(int(r.get("items_fully_unscored", 0)) for r in results)
+    summary["truncated_count"] = int(total_truncated)
+    summary["unscored_count"] = int(total_unscored)
+    summary["items_fully_unscored"] = int(total_fully_unscored)
+    summary["fully_unscored_fraction"] = total_fully_unscored / max(1, total_items)
+    summary["truncated_fraction"] = total_truncated / max(1, total_truncated_den)
+    summary["bos_mode"] = str(args.bos)
+    summary["bos_effective"] = bool(bos_id is not None)
+    summary["bos_explicit_off"] = bool(str(args.bos) == "off")
+    summary["loopcd_early_loop_effective"] = int(early_loop_eff)
+    adaptive_requested = bool(args.loopcd_adaptive)
+    adaptive_flags = [
+        bool(r.get("loopcd_adaptive_effective", False))
+        for r in results
+        if "loopcd_adaptive_effective" in r
+    ]
+    if loop_scaling_summary is not None and "loopcd_adaptive_effective" in loop_scaling_summary:
+        adaptive_flags.append(bool(loop_scaling_summary["loopcd_adaptive_effective"]))
+    adaptive_effective = adaptive_requested and bool(adaptive_flags) and all(adaptive_flags)
+    summary["loopcd_adaptive_requested"] = adaptive_requested
+    summary["loopcd_adaptive_effective"] = adaptive_effective
+    # "loopcd_adaptive" reports the EFFECTIVE value (False when fallen back),
+    # so quad-rbf / hf models can never log adaptive=true while running fixed alpha
+    summary["loopcd_adaptive"] = adaptive_effective
+    summary["loopcd_tau"] = float(args.loopcd_tau)
+    summary["loopcd_anchor"] = str(args.loopcd_anchor)
+    if ensemble_list:
+        summary["loop_ensemble"] = {"loops": ensemble_list, "mode": args.ensemble_mode}
+    if loop_probe_summary is not None:
+        summary["loop_probe"] = loop_probe_summary
+    if want_brier and results:
+        briers = [r["brier"] for r in results if "brier" in r and math.isfinite(r["brier"])]
+        briers_norm = [
+            r["brier_norm"] for r in results if "brier_norm" in r and math.isfinite(r["brier_norm"])
+        ]
+        if briers:
+            summary["mean_brier"] = sum(briers) / len(briers)
+        if briers_norm:
+            summary["mean_brier_norm"] = sum(briers_norm) / len(briers_norm)
+    if want_bpb and results:
+        tot_nats = sum(float(r.get("gold_nll_nats", 0.0)) for r in results)
+        tot_bytes = sum(int(r.get("gold_utf8_bytes", 0)) for r in results)
+        if tot_bytes > 0:
+            summary["bpb"] = compute_bpb(tot_nats, tot_bytes)
+    if want_erank:
+        eranks = [
+            r["effective_rank"]
+            for r in results
+            if "effective_rank" in r and math.isfinite(r["effective_rank"])
+        ]
+        if eranks:
+            summary["effective_rank"] = eranks[0]
+        elif (
+            loop_scaling_summary is not None
+            and "effective_rank_by_loop" in loop_scaling_summary
+            and loop_scaling_summary["effective_rank_by_loop"]
+        ):
+            er_map = loop_scaling_summary["effective_rank_by_loop"]
+            k_ref = str(effective_loops)
+            if k_ref in er_map:
+                summary["effective_rank"] = er_map[k_ref]
+            else:
+                last_k = list(er_map.keys())[-1]
+                summary["effective_rank"] = er_map[last_k]
+    if loop_scaling_summary is not None:
+        summary["loop_scaling"] = loop_scaling_summary
+        if args.val_data:
+            k_ref = str(effective_loops)
+            bpb_map = loop_scaling_summary.get("bpb_by_loop") or {}
+            if k_ref in bpb_map:
+                summary["val_bpb"] = bpb_map[k_ref]
+            loss_map = loop_scaling_summary.get("val_loss_by_loop") or {}
+            if k_ref in loss_map:
+                summary["val_loss"] = loss_map[k_ref]
+    return summary
+
+
 def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
     p = argparse.ArgumentParser(description="0-shot MC evaluator for 50M models and HF baselines")
     p.add_argument("--checkpoint", type=str, default="", help="Path to .pt checkpoint from train.py")
+    p.add_argument(
+        "--checkpoints",
+        type=str,
+        default="",
+        help=(
+            "Comma-separated tag:path checkpoint specs for single-process multi-checkpoint eval "
+            "(e.g. tag1:path1,tag2:path2)"
+        ),
+    )
     p.add_argument(
         "--hf-model",
         type=str,
@@ -3011,6 +4235,20 @@ def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
         type=int,
         default=0,
         help="Override inference num_loops (e.g. 2, 4, 6; 0 = model default)",
+    )
+    p.add_argument(
+        "--num-loops-list",
+        type=str,
+        default="",
+        help=(
+            "Comma-separated loop counts to evaluate in a single pass/process "
+            "(e.g. 1,2,4,8,16); uses single-pass eval_exit_loops when supported"
+        ),
+    )
+    p.add_argument(
+        "--val-only",
+        action="store_true",
+        help="Skip MC/generative tasks and run only --val-data validation / loop-scaling eval",
     )
     p.add_argument(
         "--loopcd-mode",
@@ -3089,7 +4327,22 @@ def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
         default=16384,
         help="Max padded tokens (B * max_len) per eval batch to bound VRAM",
     )
+    p.add_argument(
+        "--lm-head-chunk-size",
+        type=int,
+        default=1024,
+        help="Completion token chunk size for LM head projection (default: 1024; halved on CUDA OOM)",
+    )
     p.add_argument("--out-json", type=str, default="", help="Optional path to write JSON results")
+    p.add_argument(
+        "--out-json-template",
+        type=str,
+        default="",
+        help=(
+            "Optional path template for per-(checkpoint, R) JSON output "
+            "(e.g. '$EVAL_OUT/{tag}_R{R}.json'; supports {tag}, {R}, and {r})"
+        ),
+    )
     p.add_argument(
         "--bos",
         type=str,
@@ -3200,6 +4453,7 @@ def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
 
 
 def main(argv: Optional[list[str]] = None) -> dict:
+    raw_argv = list(sys.argv[1:]) if argv is None else list(argv)
     args = parse_args(argv)
     if args.mcnemar_compare:
         try:
@@ -3225,9 +4479,23 @@ def main(argv: Optional[list[str]] = None) -> dict:
             "eval_mc: --loopcd-adaptive requires --loopcd-mode hidden_ortho or logits, "
             f"got {args.loopcd_mode!r}"
         )
-    ensemble_list = [int(x.strip()) for x in args.loop_ensemble.split(",") if x.strip()]
-    if ensemble_list and any(r < 1 for r in ensemble_list):
-        raise SystemExit("eval_mc: --loop-ensemble loop counts must be >= 1")
+    if args.checkpoints and (args.checkpoint or args.hf_model):
+        raise SystemExit("eval_mc: --checkpoints cannot be combined with --checkpoint or --hf-model")
+
+    try:
+        ensemble_list = _parse_loops_csv(args.loop_ensemble, "--loop-ensemble")
+    except ValueError as err:
+        raise SystemExit(f"eval_mc: {err}") from err
+    try:
+        num_loops_list = (
+            sorted(set(_parse_loops_csv(args.num_loops_list, "--num-loops-list")))
+            if args.num_loops_list.strip()
+            else []
+        )
+    except ValueError as err:
+        raise SystemExit(f"eval_mc: {err}") from err
+    if num_loops_list and ensemble_list:
+        raise SystemExit("eval_mc: --num-loops-list cannot be combined with --loop-ensemble")
     if ensemble_list and args.num_loops > 0:
         warnings.warn(
             "--loop-ensemble overrides --num-loops for MC tasks (generative tasks still use it)",
@@ -3241,7 +4509,44 @@ def main(argv: Optional[list[str]] = None) -> dict:
             RuntimeWarning,
             stacklevel=2,
         )
-    probe_list = [int(x.strip()) for x in args.probe_loops.split(",") if x.strip()]
+    try:
+        explicit_ls_loops = (
+            sorted(set(_parse_loops_csv(args.loop_scaling_loops, "--loop-scaling-loops")))
+            if args.loop_scaling_loops.strip()
+            else []
+        )
+        probe_list = (
+            _parse_loops_csv(args.probe_loops, "--probe-loops")
+            if args.probe_loops.strip()
+            else []
+        )
+    except ValueError as err:
+        raise SystemExit(f"eval_mc: {err}") from err
+
+    if args.val_only and not args.val_data:
+        raise SystemExit("eval_mc: --val-only requires --val-data")
+
+    if args.checkpoints:
+        try:
+            parsed_ckpts = _parse_checkpoints_spec(args.checkpoints)
+        except ValueError as err:
+            raise SystemExit(f"eval_mc: {err}") from err
+        target_specs: list[tuple[str, str, str]] = [
+            ("checkpoint", tag, path) for tag, path in parsed_ckpts
+        ]
+        is_multi_ckpt = True
+    elif args.hf_model:
+        target_specs = [("hf", Path(args.hf_model).name or args.hf_model, args.hf_model)]
+        is_multi_ckpt = False
+    elif args.checkpoint:
+        target_specs = [("checkpoint", _default_checkpoint_tag(args.checkpoint, ""), args.checkpoint)]
+        is_multi_ckpt = False
+    else:
+        target_specs = [("variant", args.variant, args.variant)]
+        is_multi_ckpt = False
+
+    is_multi_r = bool(num_loops_list)
+
     if args.device == "auto":
         device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     else:
@@ -3265,414 +4570,679 @@ def main(argv: Optional[list[str]] = None) -> dict:
         else nullcontext
     )
 
-    if args.hf_model:
-        model, tokenizer, max_seq_len, param_counts = load_hf_model(
-            args.hf_model, device, amp_dtype, trust_remote_code=args.trust_remote_code
-        )
-        variant_name = args.hf_model
-        effective_loops = 1
-        num_loops = None
-    elif args.checkpoint:
-        model, cfg = load_model_from_checkpoint(Path(args.checkpoint), device)
-        _maybe_precast_model_for_amp(model, use_amp, amp_dtype)
-        tokenizer = load_qwen_tokenizer(cfg.tokenizer_name)
-        max_seq_len = cfg.max_seq_len
-        param_counts = count_parameters(model)
-        variant_name = cfg.variant
-        num_loops = args.num_loops if args.num_loops > 0 else None
-        effective_loops = num_loops or (cfg.default_num_loops if cfg.is_looped else 1)
-    else:
-        cfg = get_preset_config(args.variant)
-        tokenizer = load_qwen_tokenizer(cfg.tokenizer_name)
-        canon_table = None
-        if cfg.use_engram:
-            canon_table, _ = build_canonicalization_table(
-                vocab_size=cfg.vocab_size,
-                tokenizer_name=cfg.tokenizer_name,
-                tokenizer=tokenizer,
-            )
-        model = build_model(cfg, canon_table=canon_table, load_canon_from_tokenizer=False)
-        model.to(device).eval()
-        max_seq_len = cfg.max_seq_len
-        param_counts = count_parameters(model)
-        variant_name = cfg.variant
-        num_loops = args.num_loops if args.num_loops > 0 else None
-        effective_loops = num_loops or (cfg.default_num_loops if cfg.is_looped else 1)
+    # Gate batch-size auto-bump strictly on >= 40 GiB CUDA VRAM inside main()
+    # (never inside parse_args so parse_args([]) defaults remain unchanged).
+    eff_batch_size = max(1, int(args.batch_size))
+    eff_max_tokens_per_batch = max(1, int(args.max_tokens_per_batch))
+    eff_lm_head_chunk_size = max(1, int(args.lm_head_chunk_size))
+    if use_cuda:
+        vram_bytes = 0
+        try:
+            dev_idx = device.index if device.index is not None else torch.cuda.current_device()
+            vram_bytes = int(torch.cuda.get_device_properties(dev_idx).total_memory)
+        except Exception:
+            vram_bytes = 0
+        if vram_bytes >= 40 * (1024 ** 3):
+            if not _cli_flag_provided(raw_argv, "--batch-size"):
+                eff_batch_size = 512
+            if not _cli_flag_provided(raw_argv, "--max-tokens-per-batch"):
+                eff_max_tokens_per_batch = 65536
 
-    try:
-        bos_id = _resolve_bos_id(tokenizer, args.bos)
-    except ValueError as err:
-        raise SystemExit(f"eval_mc: {err}") from err
-    try:
-        tasks = resolve_tasks(args.tasks)
-    except ValueError as err:
-        raise SystemExit(f"eval_mc: {err}") from err
+    if args.val_only:
+        tasks: list[str] = []
+    else:
+        try:
+            tasks = resolve_tasks(args.tasks)
+        except ValueError as err:
+            raise SystemExit(f"eval_mc: {err}") from err
+
     limit = args.limit if args.limit > 0 else None
     want_bpb = bool(args.bpb or args.tier0_metrics)
     want_brier = bool(args.brier or args.tier0_metrics)
     want_erank = bool(args.effective_rank or args.tier0_metrics)
-    loop_scaling_list = [
-        int(x.strip()) for x in args.loop_scaling_loops.split(",") if x.strip()
-    ]
-
-    early_loop_eff = _resolve_effective_early_loop(
-        model, num_loops, args.loopcd_early_loop, args.loopcd_anchor, args.loopcd_adaptive
-    )
-    loopcd_tag = (
-        f" loopcd={args.loopcd_mode}(b={early_loop_eff},a={args.loopcd_alpha},beta={args.loopcd_beta}"
-        f"{',adaptive,tau=' + str(args.loopcd_tau) if args.loopcd_adaptive else ''}"
-        f",anchor={args.loopcd_anchor})"
-        if args.loopcd_mode != "none"
-        else ""
-    )
-    ensemble_tag = f" ensemble={ensemble_list}:{args.ensemble_mode}" if ensemble_list else ""
-    print(
-        f"[eval_mc] variant={variant_name} num_loops={effective_loops}{loopcd_tag}{ensemble_tag} "
-        f"bos={args.bos}({'on' if bos_id is not None else 'off'},id={bos_id}) chatml={args.chatml} "
-        f"backbone={param_counts['backbone_params']/1e6:.2f}M "
-        f"engram={param_counts['engram_params']/1e6:.2f}M device={device}",
-        flush=True,
-    )
-
-    results: list[dict[str, Any]] = []
-    all_preds_rows: list[dict[str, Any]] = []
     bundle_dir = Path(args.bundle_dir) if args.bundle_dir else None
-    first_mc_task_name = ""
-    first_mc_items: Optional[list[MCItem]] = None
-    mc_task_count = 0
-    for task in tasks:
-        if task in GEN_TASKS:
-            gen_items = load_gen_task(task, limit=limit, bundle_dir=bundle_dir)
-            res = evaluate_gen_task(
-                model,
-                tokenizer,
-                task,
-                gen_items,
-                device,
-                max_seq_len,
-                num_loops,
-                autocast_ctx,
-                batch_size=args.batch_size,
-                max_tokens_per_batch=args.max_tokens_per_batch,
-                chatml=args.chatml,
-                loopcd_mode=args.loopcd_mode,
-                loopcd_early_loop=args.loopcd_early_loop,
-                loopcd_alpha=args.loopcd_alpha,
-                loopcd_beta=args.loopcd_beta,
-                bos_mode=args.bos,
-                loopcd_adaptive=args.loopcd_adaptive,
-                loopcd_tau=args.loopcd_tau,
-                loopcd_anchor=args.loopcd_anchor,
-            )
-            results.append(res)
-            print(
-                f"  {task:12s} | n={res['n']:4d} | acc={res['acc']*100:5.2f}% | "
-                f"ppl={res['ppl']:.3f} | {res['seconds']:.1f}s",
-                flush=True,
-            )
-            continue
-        items = load_mc_task(task, limit=limit, bundle_dir=bundle_dir)
-        if mc_task_count == 0:
-            first_mc_task_name = task
-            first_mc_items = items[: args.val_mc_limit] if args.val_mc_limit > 0 else items
-        if ensemble_list:
-            if want_brier or want_bpb or want_erank:
-                warnings.warn(
-                    "--loop-ensemble combines acc/acc_norm only; tier0 metrics "
-                    "(brier/bpb/erank) are skipped in ensemble mode",
-                    RuntimeWarning,
-                    stacklevel=2,
-                )
-            run_results: list[dict[str, Any]] = []
-            for r in ensemble_list:
-                res_r = evaluate_task(
-                    model,
-                    tokenizer,
-                    task,
-                    items,
-                    device,
-                    max_seq_len,
-                    r,
-                    autocast_ctx,
-                    batch_size=args.batch_size,
-                    max_tokens_per_batch=args.max_tokens_per_batch,
-                    chatml=args.chatml,
-                    loopcd_mode=args.loopcd_mode,
-                    loopcd_early_loop=args.loopcd_early_loop,
-                    loopcd_alpha=args.loopcd_alpha,
-                    loopcd_beta=args.loopcd_beta,
-                    compute_brier=False,
-                    compute_bpb_metric=False,
-                    collect_effective_rank=False,
-                    bos_mode=args.bos,
-                    collect_preds=True,
-                    loopcd_adaptive=args.loopcd_adaptive,
-                    loopcd_tau=args.loopcd_tau,
-                    loopcd_anchor=args.loopcd_anchor,
-                    prefix_kv_cache=args.prefix_kv_cache,
-                )
-                res_r["num_loops"] = r
-                run_results.append(res_r)
-            res, combined_preds = ensemble_combine_task_preds(
-                task, run_results, args.ensemble_mode
-            )
-            if args.save_preds:
-                all_preds_rows.extend({**p, "task": task} for p in combined_preds)
-        else:
-            res = evaluate_task(
-                model,
-                tokenizer,
-                task,
-                items,
-                device,
-                max_seq_len,
-                num_loops,
-                autocast_ctx,
-                batch_size=args.batch_size,
-                max_tokens_per_batch=args.max_tokens_per_batch,
-                chatml=args.chatml,
-                loopcd_mode=args.loopcd_mode,
-                loopcd_early_loop=args.loopcd_early_loop,
-                loopcd_alpha=args.loopcd_alpha,
-                loopcd_beta=args.loopcd_beta,
-                compute_brier=want_brier,
-                compute_bpb_metric=want_bpb,
-                collect_effective_rank=(want_erank and mc_task_count == 0),
-                bos_mode=args.bos,
-                collect_preds=bool(args.save_preds),
-                loopcd_adaptive=args.loopcd_adaptive,
-                loopcd_tau=args.loopcd_tau,
-                loopcd_anchor=args.loopcd_anchor,
-                prefix_kv_cache=args.prefix_kv_cache,
-            )
-            if args.save_preds and "preds" in res:
-                all_preds_rows.extend({**p, "task": task} for p in res.pop("preds"))
-        res["kind"] = "mc"
-        mc_task_count += 1
-        results.append(res)
-        extras: list[str] = []
-        if "brier" in res:
-            extras.append(f"brier={res['brier']:.4f}")
-        if "bpb" in res:
-            extras.append(f"bpb={res['bpb']:.4f}")
-        if "effective_rank" in res:
-            extras.append(f"erank={res['effective_rank']:.4f}")
-        if res.get("truncated_count"):
-            extras.append(f"trunc={res['truncated_count']}")
-        if res.get("unscored_count"):
-            extras.append(f"unscored={res['unscored_count']}")
-        if res.get("ensemble"):
-            extras.append(f"ens={res['ensemble']['mode']}{res['ensemble']['loops']}")
-        extra_str = (" | " + " | ".join(extras)) if extras else ""
-        print(
-            f"  {task:12s} | n={res['n']:4d} | acc={res['acc']*100:5.2f}% | "
-            f"acc_norm={res['acc_norm']*100:5.2f}%{extra_str} | {res['seconds']:.1f}s",
-            flush=True,
-        )
 
-    mean_acc, mean_acc_norm = compute_mc_means(results)
-    if mc_task_count > 0:
-        print(
-            f"  {'MEAN':12s} | acc={mean_acc*100:5.2f}% | acc_norm={mean_acc_norm*100:5.2f}%",
-            flush=True,
-        )
+    # Cross-checkpoint caches keyed so heterogeneous checkpoints never collide.
+    tokenizer_cache: dict[str, Any] = {}
+    raw_mc_items_cache: dict[str, list[MCItem]] = {}
+    raw_gen_items_cache: dict[str, list[GenItem]] = {}
+    prepared_mc_cache: dict[tuple[str, int, bool, str, str], tuple[Any, Any, Any]] = {}
+    val_data_cache: dict[
+        tuple[str, int, int, int, str], tuple[list[tuple[torch.Tensor, torch.Tensor]], int, int]
+    ] = {}
 
-    loop_scaling_summary: Optional[dict[str, Any]] = None
-    if loop_scaling_list:
-        loop_scaling_summary = evaluate_loop_scaling(
-            model,
-            tokenizer,
-            loop_scaling_list,
-            device,
-            max_seq_len,
-            autocast_ctx,
-            val_data=args.val_data,
-            val_batches=args.val_batches,
-            val_seq_len=args.val_seq_len,
-            val_batch_size=args.val_batch_size,
-            fallback_task=first_mc_task_name,
-            fallback_items=first_mc_items,
-            batch_size=args.batch_size,
-            max_tokens_per_batch=args.max_tokens_per_batch,
-            chatml=args.chatml,
-            loopcd_mode=args.loopcd_mode,
-            loopcd_early_loop=args.loopcd_early_loop,
-            loopcd_alpha=args.loopcd_alpha,
-            loopcd_beta=args.loopcd_beta,
-            collect_effective_rank=want_erank,
-            bos_mode=args.bos,
-            loopcd_adaptive=args.loopcd_adaptive,
-            loopcd_tau=args.loopcd_tau,
-            loopcd_anchor=args.loopcd_anchor,
-        )
-        losses_fmt = " ".join(
-            f"R={k}:{v:.4f}" for k, v in loop_scaling_summary["val_loss_by_loop"].items()
-        )
-        print(
-            f"  {'LOOP_SCALE':12s} | {losses_fmt} | phi={loop_scaling_summary['phi']:.4f} "
-            f"({loop_scaling_summary['source']})",
-            flush=True,
-        )
+    single_summary: Optional[dict[str, Any]] = None
+    multi_r_result: Optional[dict[str, Any]] = None
+    all_ckpt_results: dict[str, dict[str, Any]] = {}
 
-    loop_probe_summary: Optional[dict[str, Any]] = None
-    if probe_list:
-        if args.val_data:
-            from data import BinShardStream
-
-            eff_seq = min(int(args.val_seq_len), int(max_seq_len))
-            stream = BinShardStream(
-                data_path=args.val_data,
-                seq_len=eff_seq,
-                batch_size=max(1, int(args.val_batch_size)),
-                seed=42,
-                val_batches=max(1, int(args.val_batches)),
-                prefetch_batches=1,
-                pin_memory=(device.type == "cuda"),
-            )
-            probe_batches = [(x, y) for x, y in stream.val_data]
-            if hasattr(stream, "close"):
-                stream.close()
-        elif first_mc_items:
-            probe_batches = build_probe_batches_from_mc_items(
-                tokenizer,
-                first_mc_items,
-                max_seq_len,
-                bos_mode=args.bos,
-                max_items=args.val_mc_limit if args.val_mc_limit > 0 else 64,
-                chatml=args.chatml,
-                task=first_mc_task_name,
-            )
-        else:
-            raise SystemExit("eval_mc: --probe-loops requires --val-data or at least one MC task")
-        if not probe_batches:
-            raise SystemExit("eval_mc: --probe-loops produced no usable batches")
+    for spec_mode, spec_tag, spec_ref in target_specs:
+        model: Any = None
+        ckpt_w_h2: Optional[torch.Tensor] = None
         try:
-            loop_probe_summary = eval_probes.probe_loop_diagnostics(
-                model, probe_batches, device, autocast_ctx, probe_list
-            )
-        except ValueError as err:
-            raise SystemExit(f"eval_mc: --probe-loops: {err}") from err
-        probe_losses_fmt = " ".join(
-            f"R={k}:{v:.4f}" for k, v in loop_probe_summary["val_loss_by_loop"].items()
-        )
-        print(
-            f"  {'LOOP_PROBE':12s} | {probe_losses_fmt} | "
-            f"phi_lsq={loop_probe_summary['phi_lsq']:.4f} | "
-            f"erank_by_loop={loop_probe_summary['erank_by_loop']} | "
-            f"cos_drift={loop_probe_summary['cosine_drift_by_loop']}",
-            flush=True,
-        )
+            if spec_mode == "hf":
+                model, tokenizer, max_seq_len, param_counts = load_hf_model(
+                    spec_ref, device, amp_dtype, trust_remote_code=args.trust_remote_code
+                )
+                tok_id = f"hf:{spec_ref}"
+                variant_name = spec_ref
+                ckpt_path_str: Optional[str] = None
+                hf_model_str: Optional[str] = spec_ref
+                num_loops_single: Optional[int] = None
+                default_eff_loops = 1
+            elif spec_mode == "checkpoint":
+                model, cfg = load_model_from_checkpoint(Path(spec_ref), device)
+                _maybe_precast_model_for_amp(model, use_amp, amp_dtype)
+                params_fn = getattr(model, "parameters", None)
+                if callable(params_fn):
+                    for p in params_fn():
+                        p.requires_grad_(False)
+                fold_fn = getattr(model, "fold_hadasmooth_offline", None)
+                if callable(fold_fn):
+                    fold_fn()
+                tok_id = str(getattr(cfg, "tokenizer_name", "qwen"))
+                if tok_id not in tokenizer_cache:
+                    tokenizer_cache[tok_id] = load_qwen_tokenizer(cfg.tokenizer_name)
+                tokenizer = tokenizer_cache[tok_id]
+                max_seq_len = int(cfg.max_seq_len)
+                param_counts = count_parameters(model)
+                variant_name = cfg.variant
+                ckpt_path_str = spec_ref
+                hf_model_str = None
+                num_loops_single = args.num_loops if args.num_loops > 0 else None
+                default_eff_loops = num_loops_single or (
+                    int(cfg.default_num_loops) if cfg.is_looped else 1
+                )
+            else:
+                cfg = get_preset_config(spec_ref)
+                tok_id = str(getattr(cfg, "tokenizer_name", "qwen"))
+                if tok_id not in tokenizer_cache:
+                    tokenizer_cache[tok_id] = load_qwen_tokenizer(cfg.tokenizer_name)
+                tokenizer = tokenizer_cache[tok_id]
+                canon_table = None
+                if cfg.use_engram:
+                    canon_table, _ = build_canonicalization_table(
+                        vocab_size=cfg.vocab_size,
+                        tokenizer_name=cfg.tokenizer_name,
+                        tokenizer=tokenizer,
+                    )
+                model = build_model(cfg, canon_table=canon_table, load_canon_from_tokenizer=False)
+                params_fn = getattr(model, "parameters", None)
+                if callable(params_fn):
+                    for p in params_fn():
+                        p.requires_grad_(False)
+                if hasattr(model, "to"):
+                    model.to(device)
+                if hasattr(model, "eval"):
+                    model.eval()
+                _maybe_precast_model_for_amp(model, use_amp, amp_dtype)
+                fold_fn = getattr(model, "fold_hadasmooth_offline", None)
+                if callable(fold_fn):
+                    fold_fn()
+                max_seq_len = int(cfg.max_seq_len)
+                param_counts = count_parameters(model)
+                variant_name = cfg.variant
+                ckpt_path_str = None
+                hf_model_str = None
+                num_loops_single = args.num_loops if args.num_loops > 0 else None
+                default_eff_loops = num_loops_single or (
+                    int(cfg.default_num_loops) if cfg.is_looped else 1
+                )
 
-    if args.save_preds:
-        if all_preds_rows:
-            save_preds_jsonl(args.save_preds, all_preds_rows)
+            ckpt_tag = spec_tag or _default_checkpoint_tag(ckpt_path_str or "", variant_name)
+
+            try:
+                bos_id = _resolve_bos_id(tokenizer, args.bos)
+            except ValueError as err:
+                raise SystemExit(f"eval_mc: {err}") from err
+
+            run_loops: list[int] = list(num_loops_list) if is_multi_r else [default_eff_loops]
+
+            if explicit_ls_loops:
+                ckpt_ls_loops = list(explicit_ls_loops)
+            elif args.val_only:
+                ckpt_ls_loops = list(run_loops)
+            elif args.val_data and (is_multi_r or is_multi_ckpt):
+                ckpt_ls_loops = list(run_loops)
+            else:
+                ckpt_ls_loops = []
+
+            early_loop_eff = _resolve_effective_early_loop(
+                model,
+                num_loops_single if not is_multi_r else run_loops[-1],
+                args.loopcd_early_loop,
+                args.loopcd_anchor,
+                args.loopcd_adaptive,
+            )
+            loopcd_tag = (
+                f" loopcd={args.loopcd_mode}(b={early_loop_eff},a={args.loopcd_alpha},beta={args.loopcd_beta}"
+                f"{',adaptive,tau=' + str(args.loopcd_tau) if args.loopcd_adaptive else ''}"
+                f",anchor={args.loopcd_anchor})"
+                if args.loopcd_mode != "none"
+                else ""
+            )
+            ensemble_tag = f" ensemble={ensemble_list}:{args.ensemble_mode}" if ensemble_list else ""
+            loops_display = (
+                ",".join(str(r) for r in run_loops) if is_multi_r else str(default_eff_loops)
+            )
+            tag_prefix = f"tag={ckpt_tag} " if (is_multi_ckpt or is_multi_r) else ""
             print(
-                f"[eval_mc] wrote {len(all_preds_rows)} per-item predictions to {args.save_preds}",
+                f"[eval_mc] {tag_prefix}variant={variant_name} num_loops={loops_display}"
+                f"{loopcd_tag}{ensemble_tag} "
+                f"bos={args.bos}({'on' if bos_id is not None else 'off'},id={bos_id}) chatml={args.chatml} "
+                f"backbone={param_counts['backbone_params']/1e6:.2f}M "
+                f"engram={param_counts['engram_params']/1e6:.2f}M device={device}",
                 flush=True,
             )
-        else:
-            warnings.warn(
-                "--save-preds produced no rows (no MC tasks evaluated?)",
-                RuntimeWarning,
-                stacklevel=2,
-            )
 
-    summary: dict[str, Any] = {
-        "variant": variant_name,
-        "checkpoint": args.checkpoint or None,
-        "hf_model": args.hf_model or None,
-        "chatml": bool(args.chatml),
-        "num_loops": effective_loops,
-        "loopcd_mode": args.loopcd_mode,
-        "loopcd_early_loop": args.loopcd_early_loop,
-        "loopcd_alpha": args.loopcd_alpha,
-        "loopcd_beta": args.loopcd_beta,
-        "param_counts": param_counts,
-        "tasks": results,
-        "mean_acc": mean_acc if mc_task_count > 0 else None,
-        "mean_acc_norm": mean_acc_norm if mc_task_count > 0 else None,
-    }
-    n_per_task = {str(r["task"]): int(r["n"]) for r in results}
-    summary.update(build_provenance(args.bos, tokenizer, max_seq_len, tasks, n_per_task))
-    total_items = sum(int(r.get("n", 0)) for r in results)
-    total_truncated = sum(int(r.get("truncated_count", 0)) for r in results)
-    total_truncated_den = sum(
-        int(r.get("truncated_denominator", r.get("n", 0))) for r in results
-    )
-    total_unscored = sum(int(r.get("unscored_count", 0)) for r in results)
-    total_fully_unscored = sum(int(r.get("items_fully_unscored", 0)) for r in results)
-    summary["truncated_count"] = int(total_truncated)
-    summary["unscored_count"] = int(total_unscored)
-    summary["items_fully_unscored"] = int(total_fully_unscored)
-    summary["fully_unscored_fraction"] = (total_fully_unscored / max(1, total_items))
-    summary["truncated_fraction"] = (total_truncated / max(1, total_truncated_den))
-    summary["bos_mode"] = str(args.bos)
-    summary["bos_effective"] = bool(bos_id is not None)
-    summary["bos_explicit_off"] = bool(str(args.bos) == "off")
-    summary["loopcd_early_loop_effective"] = int(early_loop_eff)
-    adaptive_requested = bool(args.loopcd_adaptive)
-    adaptive_flags = [
-        bool(r.get("loopcd_adaptive_effective", False))
-        for r in results
-        if "loopcd_adaptive_effective" in r
-    ]
-    if loop_scaling_summary is not None and "loopcd_adaptive_effective" in loop_scaling_summary:
-        adaptive_flags.append(bool(loop_scaling_summary["loopcd_adaptive_effective"]))
-    adaptive_effective = adaptive_requested and bool(adaptive_flags) and all(adaptive_flags)
-    summary["loopcd_adaptive_requested"] = adaptive_requested
-    summary["loopcd_adaptive_effective"] = adaptive_effective
-    # "loopcd_adaptive" reports the EFFECTIVE value (False when fallen back),
-    # so quad-rbf / hf models can never log adaptive=true while running fixed alpha
-    summary["loopcd_adaptive"] = adaptive_effective
-    summary["loopcd_tau"] = float(args.loopcd_tau)
-    summary["loopcd_anchor"] = str(args.loopcd_anchor)
-    if ensemble_list:
-        summary["loop_ensemble"] = {"loops": ensemble_list, "mode": args.ensemble_mode}
-    if loop_probe_summary is not None:
-        summary["loop_probe"] = loop_probe_summary
-    if want_brier and results:
-        briers = [r["brier"] for r in results if "brier" in r and math.isfinite(r["brier"])]
-        briers_norm = [
-            r["brier_norm"] for r in results if "brier_norm" in r and math.isfinite(r["brier_norm"])
-        ]
-        if briers:
-            summary["mean_brier"] = sum(briers) / len(briers)
-        if briers_norm:
-            summary["mean_brier_norm"] = sum(briers_norm) / len(briers_norm)
-    if want_bpb and results:
-        tot_nats = sum(float(r.get("gold_nll_nats", 0.0)) for r in results)
-        tot_bytes = sum(int(r.get("gold_utf8_bytes", 0)) for r in results)
-        if tot_bytes > 0:
-            summary["bpb"] = compute_bpb(tot_nats, tot_bytes)
-    if want_erank:
-        eranks = [
-            r["effective_rank"]
-            for r in results
-            if "effective_rank" in r and math.isfinite(r["effective_rank"])
-        ]
-        if eranks:
-            summary["effective_rank"] = eranks[0]
-        elif (
-            loop_scaling_summary is not None
-            and "effective_rank_by_loop" in loop_scaling_summary
-            and loop_scaling_summary["effective_rank_by_loop"]
-        ):
-            last_k = list(loop_scaling_summary["effective_rank_by_loop"].keys())[-1]
-            summary["effective_rank"] = loop_scaling_summary["effective_rank_by_loop"][last_k]
-    if loop_scaling_summary is not None:
-        summary["loop_scaling"] = loop_scaling_summary
-        if want_bpb and args.val_data and loop_scaling_summary.get("bpb_by_loop"):
-            k_ref = str(effective_loops)
-            if k_ref in loop_scaling_summary["bpb_by_loop"]:
-                summary["val_bpb"] = loop_scaling_summary["bpb_by_loop"][k_ref]
+            # Scope a single outer autocast strictly PER CHECKPOINT so BF16 weight
+            # casts and hoisted w_h2 stay warm across all tasks & R and flush cleanly
+            # on exit before moving to the next checkpoint.
+            with autocast_ctx():
+                with torch.no_grad():
+                    w_h2_dtype = amp_dtype if use_amp else torch.float32
+                    ckpt_w_h2 = _maybe_hoist_quad_weight_h2(model, w_h2_dtype)
+
+                results_by_r: dict[int, list[dict[str, Any]]] = {r: [] for r in run_loops}
+                preds_by_r: dict[int, list[dict[str, Any]]] = {r: [] for r in run_loops}
+                first_mc_task_name = ""
+                first_mc_items: Optional[list[MCItem]] = None
+                first_mc_prepared: Optional[tuple[Any, Any, Any]] = None
+                mc_task_count = 0
+
+                for task in tasks:
+                    if task in GEN_TASKS:
+                        if task not in raw_gen_items_cache:
+                            raw_gen_items_cache[task] = load_gen_task(
+                                task, limit=limit, bundle_dir=bundle_dir
+                            )
+                        gen_items = raw_gen_items_cache[task]
+                        if not is_multi_r:
+                            r_key = run_loops[0]
+                            res = evaluate_gen_task(
+                                model,
+                                tokenizer,
+                                task,
+                                gen_items,
+                                device,
+                                max_seq_len,
+                                num_loops_single,
+                                autocast_ctx,
+                                batch_size=eff_batch_size,
+                                max_tokens_per_batch=eff_max_tokens_per_batch,
+                                lm_head_chunk_size=eff_lm_head_chunk_size,
+                                chatml=args.chatml,
+                                loopcd_mode=args.loopcd_mode,
+                                loopcd_early_loop=args.loopcd_early_loop,
+                                loopcd_alpha=args.loopcd_alpha,
+                                loopcd_beta=args.loopcd_beta,
+                                bos_mode=args.bos,
+                                loopcd_adaptive=args.loopcd_adaptive,
+                                loopcd_tau=args.loopcd_tau,
+                                loopcd_anchor=args.loopcd_anchor,
+                                weight_h2=ckpt_w_h2,
+                            )
+                            results_by_r[r_key].append(res)
+                            print(
+                                f"  {task:12s} | n={res['n']:4d} | acc={res['acc']*100:5.2f}% | "
+                                f"ppl={res['ppl']:.3f} | {res['seconds']:.1f}s",
+                                flush=True,
+                            )
+                        else:
+                            for r_val in run_loops:
+                                res = evaluate_gen_task(
+                                    model,
+                                    tokenizer,
+                                    task,
+                                    gen_items,
+                                    device,
+                                    max_seq_len,
+                                    r_val,
+                                    autocast_ctx,
+                                    batch_size=eff_batch_size,
+                                    max_tokens_per_batch=eff_max_tokens_per_batch,
+                                    lm_head_chunk_size=eff_lm_head_chunk_size,
+                                    chatml=args.chatml,
+                                    loopcd_mode=args.loopcd_mode,
+                                    loopcd_early_loop=args.loopcd_early_loop,
+                                    loopcd_alpha=args.loopcd_alpha,
+                                    loopcd_beta=args.loopcd_beta,
+                                    bos_mode=args.bos,
+                                    loopcd_adaptive=args.loopcd_adaptive,
+                                    loopcd_tau=args.loopcd_tau,
+                                    loopcd_anchor=args.loopcd_anchor,
+                                    weight_h2=ckpt_w_h2,
+                                )
+                                results_by_r[r_val].append(res)
+                                print(
+                                    f"  {task:12s} [R={r_val:2d}] | n={res['n']:4d} | "
+                                    f"acc={res['acc']*100:5.2f}% | ppl={res['ppl']:.3f} | "
+                                    f"{res['seconds']:.1f}s",
+                                    flush=True,
+                                )
+                        continue
+
+                    if task not in raw_mc_items_cache:
+                        raw_mc_items_cache[task] = load_mc_task(
+                            task, limit=limit, bundle_dir=bundle_dir
+                        )
+                    items = raw_mc_items_cache[task]
+                    can_pretok = bool(items) and all(isinstance(it, MCItem) for it in items)
+                    prep_entries: Optional[tuple[Any, Any, Any]] = None
+                    if can_pretok and (is_multi_ckpt or is_multi_r or bool(ensemble_list)):
+                        prep_entries = get_or_prepare_mc_entries(
+                            prepared_mc_cache,
+                            tok_id=tok_id,
+                            tokenizer=tokenizer,
+                            task=task,
+                            items=items,
+                            max_seq_len=max_seq_len,
+                            chatml=args.chatml,
+                            bos_mode=args.bos,
+                        )
+                    if mc_task_count == 0:
+                        first_mc_task_name = task
+                        first_mc_items = (
+                            items[: args.val_mc_limit] if args.val_mc_limit > 0 else items
+                        )
+                        if (
+                            prep_entries is not None
+                            and first_mc_items is items
+                        ):
+                            first_mc_prepared = prep_entries
+
+                    if is_multi_r:
+                        res_map = evaluate_task_multi_r(
+                            model,
+                            tokenizer,
+                            task,
+                            items,
+                            device,
+                            max_seq_len,
+                            run_loops,
+                            autocast_ctx,
+                            batch_size=eff_batch_size,
+                            max_tokens_per_batch=eff_max_tokens_per_batch,
+                            lm_head_chunk_size=eff_lm_head_chunk_size,
+                            chatml=args.chatml,
+                            loopcd_mode=args.loopcd_mode,
+                            loopcd_early_loop=args.loopcd_early_loop,
+                            loopcd_alpha=args.loopcd_alpha,
+                            loopcd_beta=args.loopcd_beta,
+                            compute_brier=want_brier,
+                            compute_bpb_metric=want_bpb,
+                            collect_effective_rank=(want_erank and mc_task_count == 0),
+                            bos_mode=args.bos,
+                            collect_preds=bool(args.save_preds),
+                            loopcd_adaptive=args.loopcd_adaptive,
+                            loopcd_tau=args.loopcd_tau,
+                            loopcd_anchor=args.loopcd_anchor,
+                            prefix_kv_cache=args.prefix_kv_cache,
+                            prepared_entries=prep_entries,
+                            weight_h2=ckpt_w_h2,
+                        )
+                        for r_val in run_loops:
+                            res = res_map[r_val]
+                            if args.save_preds and "preds" in res:
+                                preds_by_r[r_val].extend(
+                                    {**p, "task": task} for p in res.pop("preds")
+                                )
+                            res["kind"] = "mc"
+                            results_by_r[r_val].append(res)
+                            extras: list[str] = []
+                            if "brier" in res:
+                                extras.append(f"brier={res['brier']:.4f}")
+                            if "bpb" in res:
+                                extras.append(f"bpb={res['bpb']:.4f}")
+                            if "effective_rank" in res:
+                                extras.append(f"erank={res['effective_rank']:.4f}")
+                            if res.get("truncated_count"):
+                                extras.append(f"trunc={res['truncated_count']}")
+                            if res.get("unscored_count"):
+                                extras.append(f"unscored={res['unscored_count']}")
+                            extra_str = (" | " + " | ".join(extras)) if extras else ""
+                            print(
+                                f"  {task:12s} [R={r_val:2d}] | n={res['n']:4d} | "
+                                f"acc={res['acc']*100:5.2f}% | "
+                                f"acc_norm={res['acc_norm']*100:5.2f}%{extra_str} | "
+                                f"{res['seconds']:.1f}s",
+                                flush=True,
+                            )
+                    else:
+                        r_key = run_loops[0]
+                        if ensemble_list:
+                            if want_brier or want_bpb or want_erank:
+                                warnings.warn(
+                                    "--loop-ensemble combines acc/acc_norm only; tier0 metrics "
+                                    "(brier/bpb/erank) are skipped in ensemble mode",
+                                    RuntimeWarning,
+                                    stacklevel=2,
+                                )
+                            run_results: list[dict[str, Any]] = []
+                            for r in ensemble_list:
+                                res_r = evaluate_task(
+                                    model,
+                                    tokenizer,
+                                    task,
+                                    items,
+                                    device,
+                                    max_seq_len,
+                                    r,
+                                    autocast_ctx,
+                                    batch_size=eff_batch_size,
+                                    max_tokens_per_batch=eff_max_tokens_per_batch,
+                                    lm_head_chunk_size=eff_lm_head_chunk_size,
+                                    chatml=args.chatml,
+                                    loopcd_mode=args.loopcd_mode,
+                                    loopcd_early_loop=args.loopcd_early_loop,
+                                    loopcd_alpha=args.loopcd_alpha,
+                                    loopcd_beta=args.loopcd_beta,
+                                    compute_brier=False,
+                                    compute_bpb_metric=False,
+                                    collect_effective_rank=False,
+                                    bos_mode=args.bos,
+                                    collect_preds=True,
+                                    loopcd_adaptive=args.loopcd_adaptive,
+                                    loopcd_tau=args.loopcd_tau,
+                                    loopcd_anchor=args.loopcd_anchor,
+                                    prefix_kv_cache=args.prefix_kv_cache,
+                                    prepared_entries=prep_entries,
+                                    weight_h2=ckpt_w_h2,
+                                )
+                                res_r["num_loops"] = r
+                                run_results.append(res_r)
+                            res, combined_preds = ensemble_combine_task_preds(
+                                task, run_results, args.ensemble_mode
+                            )
+                            if args.save_preds:
+                                preds_by_r[r_key].extend(
+                                    {**p, "task": task} for p in combined_preds
+                                )
+                        else:
+                            eval_kw: dict[str, Any] = dict(
+                                batch_size=eff_batch_size,
+                                max_tokens_per_batch=eff_max_tokens_per_batch,
+                                lm_head_chunk_size=eff_lm_head_chunk_size,
+                                chatml=args.chatml,
+                                loopcd_mode=args.loopcd_mode,
+                                loopcd_early_loop=args.loopcd_early_loop,
+                                loopcd_alpha=args.loopcd_alpha,
+                                loopcd_beta=args.loopcd_beta,
+                                compute_brier=want_brier,
+                                compute_bpb_metric=want_bpb,
+                                collect_effective_rank=(want_erank and mc_task_count == 0),
+                                bos_mode=args.bos,
+                                collect_preds=bool(args.save_preds),
+                                loopcd_adaptive=args.loopcd_adaptive,
+                                loopcd_tau=args.loopcd_tau,
+                                loopcd_anchor=args.loopcd_anchor,
+                                prefix_kv_cache=args.prefix_kv_cache,
+                            )
+                            if prep_entries is not None:
+                                eval_kw["prepared_entries"] = prep_entries
+                            if ckpt_w_h2 is not None:
+                                eval_kw["weight_h2"] = ckpt_w_h2
+                            res = evaluate_task(
+                                model,
+                                tokenizer,
+                                task,
+                                items,
+                                device,
+                                max_seq_len,
+                                num_loops_single,
+                                autocast_ctx,
+                                **eval_kw,
+                            )
+                            if args.save_preds and "preds" in res:
+                                preds_by_r[r_key].extend(
+                                    {**p, "task": task} for p in res.pop("preds")
+                                )
+                        res["kind"] = "mc"
+                        results_by_r[r_key].append(res)
+                        extras = []
+                        if "brier" in res:
+                            extras.append(f"brier={res['brier']:.4f}")
+                        if "bpb" in res:
+                            extras.append(f"bpb={res['bpb']:.4f}")
+                        if "effective_rank" in res:
+                            extras.append(f"erank={res['effective_rank']:.4f}")
+                        if res.get("truncated_count"):
+                            extras.append(f"trunc={res['truncated_count']}")
+                        if res.get("unscored_count"):
+                            extras.append(f"unscored={res['unscored_count']}")
+                        if res.get("ensemble"):
+                            extras.append(
+                                f"ens={res['ensemble']['mode']}{res['ensemble']['loops']}"
+                            )
+                        extra_str = (" | " + " | ".join(extras)) if extras else ""
+                        print(
+                            f"  {task:12s} | n={res['n']:4d} | acc={res['acc']*100:5.2f}% | "
+                            f"acc_norm={res['acc_norm']*100:5.2f}%{extra_str} | {res['seconds']:.1f}s",
+                            flush=True,
+                        )
+                    mc_task_count += 1
+
+                if mc_task_count > 0:
+                    for r_val in run_loops:
+                        m_acc, m_acc_norm = compute_mc_means(results_by_r[r_val])
+                        r_lbl = f" [R={r_val:2d}]" if is_multi_r else ""
+                        print(
+                            f"  {'MEAN':12s}{r_lbl} | acc={m_acc*100:5.2f}% | "
+                            f"acc_norm={m_acc_norm*100:5.2f}%",
+                            flush=True,
+                        )
+
+                loop_scaling_summary: Optional[dict[str, Any]] = None
+                prepared_val_data: Optional[
+                    tuple[list[tuple[torch.Tensor, torch.Tensor]], int, int]
+                ] = None
+                if ckpt_ls_loops:
+                    if args.val_data:
+                        eff_val_seq = min(int(args.val_seq_len), int(max_seq_len))
+                        prepared_val_data = get_or_prepare_val_data_batches(
+                            val_data_cache,
+                            tok_id=tok_id,
+                            tokenizer=tokenizer,
+                            val_data=args.val_data,
+                            eff_seq=eff_val_seq,
+                            val_batch_size=args.val_batch_size,
+                            val_batches=args.val_batches,
+                            pin_memory=use_cuda,
+                        )
+                    loop_scaling_summary = evaluate_loop_scaling(
+                        model,
+                        tokenizer,
+                        ckpt_ls_loops,
+                        device,
+                        max_seq_len,
+                        autocast_ctx,
+                        val_data=args.val_data,
+                        val_batches=args.val_batches,
+                        val_seq_len=args.val_seq_len,
+                        val_batch_size=args.val_batch_size,
+                        lm_head_chunk_size=eff_lm_head_chunk_size,
+                        fallback_task=first_mc_task_name,
+                        fallback_items=first_mc_items,
+                        batch_size=eff_batch_size,
+                        max_tokens_per_batch=eff_max_tokens_per_batch,
+                        chatml=args.chatml,
+                        loopcd_mode=args.loopcd_mode,
+                        loopcd_early_loop=args.loopcd_early_loop,
+                        loopcd_alpha=args.loopcd_alpha,
+                        loopcd_beta=args.loopcd_beta,
+                        collect_effective_rank=want_erank,
+                        bos_mode=args.bos,
+                        loopcd_adaptive=args.loopcd_adaptive,
+                        loopcd_tau=args.loopcd_tau,
+                        loopcd_anchor=args.loopcd_anchor,
+                        prepared_val_data=prepared_val_data,
+                        prepared_mc_entries=first_mc_prepared,
+                        weight_h2=ckpt_w_h2,
+                    )
+                    losses_fmt = " ".join(
+                        f"R={k}:{v:.4f}" for k, v in loop_scaling_summary["val_loss_by_loop"].items()
+                    )
+                    print(
+                        f"  {'LOOP_SCALE':12s} | {losses_fmt} | phi={loop_scaling_summary['phi']:.4f} "
+                        f"({loop_scaling_summary['source']})",
+                        flush=True,
+                    )
+
+                loop_probe_summary: Optional[dict[str, Any]] = None
+                if probe_list:
+                    if args.val_data:
+                        if prepared_val_data is None:
+                            eff_val_seq = min(int(args.val_seq_len), int(max_seq_len))
+                            prepared_val_data = get_or_prepare_val_data_batches(
+                                val_data_cache,
+                                tok_id=tok_id,
+                                tokenizer=tokenizer,
+                                val_data=args.val_data,
+                                eff_seq=eff_val_seq,
+                                val_batch_size=args.val_batch_size,
+                                val_batches=args.val_batches,
+                                pin_memory=use_cuda,
+                            )
+                        probe_batches = list(prepared_val_data[0])
+                    elif first_mc_items:
+                        probe_batches = build_probe_batches_from_mc_items(
+                            tokenizer,
+                            first_mc_items,
+                            max_seq_len,
+                            bos_mode=args.bos,
+                            max_items=args.val_mc_limit if args.val_mc_limit > 0 else 64,
+                            chatml=args.chatml,
+                            task=first_mc_task_name,
+                        )
+                    else:
+                        raise SystemExit(
+                            "eval_mc: --probe-loops requires --val-data or at least one MC task"
+                        )
+                    if not probe_batches:
+                        raise SystemExit("eval_mc: --probe-loops produced no usable batches")
+                    try:
+                        loop_probe_summary = eval_probes.probe_loop_diagnostics(
+                            model, probe_batches, device, autocast_ctx, probe_list
+                        )
+                    except ValueError as err:
+                        raise SystemExit(f"eval_mc: --probe-loops: {err}") from err
+                    probe_losses_fmt = " ".join(
+                        f"R={k}:{v:.4f}" for k, v in loop_probe_summary["val_loss_by_loop"].items()
+                    )
+                    print(
+                        f"  {'LOOP_PROBE':12s} | {probe_losses_fmt} | "
+                        f"phi_lsq={loop_probe_summary['phi_lsq']:.4f} | "
+                        f"erank_by_loop={loop_probe_summary['erank_by_loop']} | "
+                        f"cos_drift={loop_probe_summary['cosine_drift_by_loop']}",
+                        flush=True,
+                    )
+
+                ckpt_summaries_by_r: dict[int, dict[str, Any]] = {}
+                for r_val in run_loops:
+                    if args.save_preds:
+                        r_preds = preds_by_r[r_val]
+                        if r_preds:
+                            pred_out = _format_preds_path(
+                                args.save_preds,
+                                tag=ckpt_tag,
+                                num_loops=r_val,
+                                multi=(is_multi_ckpt or is_multi_r),
+                            )
+                            save_preds_jsonl(pred_out, r_preds)
+                            print(
+                                f"[eval_mc] wrote {len(r_preds)} per-item predictions to {pred_out}",
+                                flush=True,
+                            )
+                        else:
+                            warnings.warn(
+                                "--save-preds produced no rows (no MC tasks evaluated?)",
+                                RuntimeWarning,
+                                stacklevel=2,
+                            )
+
+                    r_results = results_by_r[r_val]
+                    m_acc, m_acc_norm = compute_mc_means(r_results)
+                    early_r_eff = _resolve_effective_early_loop(
+                        model,
+                        num_loops_single if not is_multi_r else r_val,
+                        args.loopcd_early_loop,
+                        args.loopcd_anchor,
+                        args.loopcd_adaptive,
+                    )
+                    summary_r = _build_run_summary(
+                        args=args,
+                        variant_name=variant_name,
+                        checkpoint_path=ckpt_path_str,
+                        hf_model_name=hf_model_str,
+                        effective_loops=r_val,
+                        param_counts=param_counts,
+                        results=r_results,
+                        mc_task_count=mc_task_count,
+                        mean_acc=m_acc,
+                        mean_acc_norm=m_acc_norm,
+                        tokenizer=tokenizer,
+                        max_seq_len=max_seq_len,
+                        tasks=tasks,
+                        bos_id=bos_id,
+                        early_loop_eff=early_r_eff,
+                        ensemble_list=ensemble_list,
+                        loop_probe_summary=loop_probe_summary,
+                        loop_scaling_summary=loop_scaling_summary,
+                        want_brier=want_brier,
+                        want_bpb=want_bpb,
+                        want_erank=want_erank,
+                        tag=ckpt_tag if (is_multi_ckpt or is_multi_r) else None,
+                    )
+                    ckpt_summaries_by_r[r_val] = summary_r
+                    if args.out_json_template:
+                        tpl_path = Path(
+                            _format_out_json_template(
+                                args.out_json_template, tag=ckpt_tag, num_loops=r_val
+                            )
+                        )
+                        _write_json_atomic(tpl_path, summary_r)
+
+                if is_multi_ckpt:
+                    all_ckpt_results[ckpt_tag] = {
+                        "tag": ckpt_tag,
+                        "checkpoint": ckpt_path_str,
+                        "variant": variant_name,
+                        "num_loops_list": list(run_loops),
+                        "runs": {str(r): s for r, s in ckpt_summaries_by_r.items()},
+                        "loop_scaling": loop_scaling_summary,
+                    }
+                elif is_multi_r:
+                    multi_r_result = {
+                        "tag": ckpt_tag,
+                        "checkpoint": ckpt_path_str,
+                        "hf_model": hf_model_str,
+                        "variant": variant_name,
+                        "num_loops_list": list(run_loops),
+                        "runs": {str(r): s for r, s in ckpt_summaries_by_r.items()},
+                        "loop_scaling": loop_scaling_summary,
+                    }
+                else:
+                    single_summary = ckpt_summaries_by_r[run_loops[0]]
+        finally:
+            ckpt_w_h2 = None
+            if is_multi_ckpt:
+                del model
+                if use_cuda:
+                    torch.cuda.empty_cache()
+
+    if is_multi_ckpt:
+        out_agg: dict[str, Any] = {"checkpoints": all_ckpt_results}
+        if args.out_json:
+            _write_json_atomic(Path(args.out_json), out_agg)
+        return out_agg
+    if is_multi_r:
+        assert multi_r_result is not None
+        if args.out_json:
+            _write_json_atomic(Path(args.out_json), multi_r_result)
+        return multi_r_result
+    assert single_summary is not None
     if args.out_json:
-        out_path = Path(args.out_json)
-        out_path.parent.mkdir(parents=True, exist_ok=True)
-        out_path.write_text(
-            json.dumps(_json_safe(summary), indent=2, allow_nan=False) + "\n",
-            encoding="utf-8",
-        )
-    return summary
+        _write_json_atomic(Path(args.out_json), single_summary)
+    return single_summary
 
 
 if __name__ == "__main__":
