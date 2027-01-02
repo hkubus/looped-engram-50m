@@ -128,6 +128,13 @@ def _make_stub_python(stub_path: Path, behavior_py: str) -> None:
 
 def test_run_stage34_v3_dry_run_new_flags_and_gkd_guards(tmp_path: Path):
     """Verify presets, GRPO loop/seq flags, WiSE-FT PLE alpha, and GKD validation."""
+    stage2_ckpt = tmp_path / "s2.pt"
+    stage2_ckpt.write_bytes(b"S2")
+    data_dir = tmp_path / "data"
+    eval_cache = data_dir / "eval_cache"
+    eval_cache.mkdir(parents=True)
+    (eval_cache / "gsm8k.json").write_text("[]\n", encoding="utf-8")
+
     env = os.environ.copy()
     env["WISE_FT_ENGRAM_PLE_ALPHA"] = "0.5"
     proc = subprocess.run(
@@ -135,9 +142,9 @@ def test_run_stage34_v3_dry_run_new_flags_and_gkd_guards(tmp_path: Path):
             "bash",
             str(STAGE34_SCRIPT),
             "--stage2-ckpt",
-            "/tmp/s2.pt",
+            str(stage2_ckpt),
             "--data-dir",
-            "/tmp/data",
+            str(data_dir),
             "--work-root",
             str(tmp_path / "work"),
             "--resume",
@@ -157,10 +164,10 @@ def test_run_stage34_v3_dry_run_new_flags_and_gkd_guards(tmp_path: Path):
     assert "--resume auto" in out
     # WiSE-FT candidate eval must include --loop-ensemble matching baseline.
     assert out.count("--loop-ensemble 4,6,8") >= 5
-    # With WISE_FT_ENGRAM_PLE_ALPHA set and WISE_FT_ENGRAM_ALPHA unset, must emit --engram-alpha 1.0.
-    assert "--engram-alpha 1.0" in out
+    # With WISE_FT_ENGRAM_PLE_ALPHA set and WISE_FT_ENGRAM_ALPHA unset, keeps
+    # frozen Engram tables from ft and forwards --engram-ple-alpha 0.5.
+    assert "--keep-engram-from ft" in out
     assert "--engram-ple-alpha 0.5" in out
-    assert "--keep-engram-from ft" not in out
     # Dry-run must not create work-root directories.
     assert not (tmp_path / "work").exists()
 
@@ -172,9 +179,9 @@ def test_run_stage34_v3_dry_run_new_flags_and_gkd_guards(tmp_path: Path):
             "bash",
             str(STAGE34_SCRIPT),
             "--stage2-ckpt",
-            "/tmp/s2.pt",
+            str(stage2_ckpt),
             "--data-dir",
-            "/tmp/data",
+            str(data_dir),
             "--work-root",
             str(tmp_path / "work_gkd"),
             "--enable-gkd",
@@ -196,9 +203,9 @@ def test_run_stage34_v3_dry_run_new_flags_and_gkd_guards(tmp_path: Path):
             "bash",
             str(STAGE34_SCRIPT),
             "--stage2-ckpt",
-            "/tmp/s2.pt",
+            str(stage2_ckpt),
             "--data-dir",
-            "/tmp/data",
+            str(data_dir),
             "--work-root",
             str(tmp_path / "work_gkd_ok"),
             "--enable-gkd",
@@ -210,13 +217,16 @@ def test_run_stage34_v3_dry_run_new_flags_and_gkd_guards(tmp_path: Path):
         env=env_ok_gkd,
     )
     assert proc_ok.returncode == 0, proc_ok.stderr
-    assert "--gkd-prompts /tmp/data/stage3b.jsonl" in proc_ok.stdout
+    assert f"--gkd-prompts {data_dir}/stage3b.jsonl" in proc_ok.stdout
     assert "--teacher-logits-dir" not in proc_ok.stdout
 
 
 def test_run_stage34_v3_skip_prechecks_fail_fast(tmp_path: Path):
     """--skip-3a and --skip-3b must fail fast when required checkpoints do not exist."""
     work = tmp_path / "work"
+    eval_cache = tmp_path / "data" / "eval_cache"
+    eval_cache.mkdir(parents=True)
+    (eval_cache / "gsm8k.json").write_text("[]\n", encoding="utf-8")
     proc = subprocess.run(
         [
             "bash",
@@ -246,7 +256,8 @@ def test_run_stage34_v3_non_dry_run_hard_gate_and_wise_ft_promotion(tmp_path: Pa
     """
     work = tmp_path / "work"
     data_dir = tmp_path / "data"
-    data_dir.mkdir(parents=True)
+    (data_dir / "eval_cache").mkdir(parents=True)
+    (data_dir / "eval_cache" / "gsm8k.json").write_text("[]\n", encoding="utf-8")
     (data_dir / "stage3a.jsonl").write_text("{}\n", encoding="utf-8")
     (data_dir / "stage3b.jsonl").write_text("{}\n", encoding="utf-8")
 
@@ -286,9 +297,28 @@ def _flag(name, default=""):
 
 if script == "eval_chat_smoke.py":
     Path(_flag("--out")).write_text("ok\\n")
+    turns = [
+        {{"id": f"t{{i}}", "category": "general", "turns": [{{"assistant": "ok", "stop_reason": "eos"}}]}}
+        for i in range(10)
+    ]
     Path(_flag("--out-json")).write_text(json.dumps({{
-        "ok": True, "n_turns": 10, "n_truncated": 0, "n_empty": 0,
-        "gate": {{"passed": True}},
+        "ok": True,
+        "n_turns": 10,
+        "n_empty": 0,
+        "n_slop": 0,
+        "n_truncated": 0,
+        "results": turns,
+        "gate": {{
+            "passed": True,
+            "n_turns": 10,
+            "n_empty": 0,
+            "n_slop": 0,
+            "n_rep_loop": 0,
+            "n_format_leak": 0,
+            "n_truncated": 0,
+            "fail_on_truncation": True,
+            "failures": [],
+        }},
     }}))
     sys.exit(0)
 
@@ -299,83 +329,39 @@ if script == "eval_mc.py":
     assert loops == [4, 6, 8], f"expected --loop-ensemble 4,6,8, got {{loops_s!r}}"
     ckpt_name = Path(_flag("--checkpoint")).name
     task_names = [t for t in _flag("--tasks", "hellaswag").split(",") if t]
-    if out_p.name.startswith("gate"):
-        tasks = [
+    def _mc_tasks(v4, v6, v8):
+        return [
             {{
                 "task": name,
                 "kind": "mc",
-                "acc": 0.56,
-                "acc_norm": 0.56,
+                "acc": v8,
+                "acc_norm": v8,
                 "n": 200,
                 "truncated_count": 0,
                 "unscored_count": 0,
                 "items_fully_unscored": 0,
                 "ensemble": {{
                     "per_loop": [
-                        {{"num_loops": 4, "acc_norm": 0.54}},
-                        {{"num_loops": 6, "acc_norm": 0.55}},
-                        {{"num_loops": 8, "acc_norm": 0.56}},
+                        {{"num_loops": 4, "acc_norm": v4}},
+                        {{"num_loops": 6, "acc_norm": v6}},
+                        {{"num_loops": 8, "acc_norm": v8}},
                     ]
                 }},
             }}
             for name in task_names
         ]
-        payload = {{"mean_acc_norm": 0.56, "mean_acc": 0.56, "tasks": tasks}}
+    if out_p.name.startswith("gate"):
+        payload = {{"mean_acc_norm": 0.64, "mean_acc": 0.64, "tasks": _mc_tasks(0.62, 0.63, 0.64)}}
     elif out_p.name == "final_mc.json":
-        payload = {{
-            "mean_acc_norm": 0.50,
-            "mean_acc": 0.50,
-            "tasks": [
-                {{
-                    "task": "hellaswag",
-                    "ensemble": {{
-                        "per_loop": [
-                            {{"num_loops": 4, "acc_norm": 0.48}},
-                            {{"num_loops": 6, "acc_norm": 0.49}},
-                            {{"num_loops": 8, "acc_norm": 0.50}},
-                        ]
-                    }},
-                }}
-            ],
-        }}
+        payload = {{"mean_acc_norm": 0.60, "mean_acc": 0.60, "tasks": _mc_tasks(0.58, 0.59, 0.60)}}
     elif "a0.3" in ckpt_name:
         # Candidate a0.3 regresses below baseline -> rejected by --eval-gate (exit 4).
-        payload = {{
-            "mean_acc_norm": 0.40,
-            "mean_acc": 0.40,
-            "tasks": [
-                {{
-                    "task": "hellaswag",
-                    "ensemble": {{
-                        "per_loop": [
-                            {{"num_loops": 4, "acc_norm": 0.39}},
-                            {{"num_loops": 6, "acc_norm": 0.395}},
-                            {{"num_loops": 8, "acc_norm": 0.40}},
-                        ]
-                    }},
-                }}
-            ],
-        }}
+        payload = {{"mean_acc_norm": 0.40, "mean_acc": 0.40, "tasks": _mc_tasks(0.39, 0.395, 0.40)}}
     elif "a0.5" in ckpt_name:
         # Candidate a0.5 improves over baseline -> promoted!
-        payload = {{
-            "mean_acc_norm": 0.54,
-            "mean_acc": 0.54,
-            "tasks": [
-                {{
-                    "task": "hellaswag",
-                    "ensemble": {{
-                        "per_loop": [
-                            {{"num_loops": 4, "acc_norm": 0.51}},
-                            {{"num_loops": 6, "acc_norm": 0.53}},
-                            {{"num_loops": 8, "acc_norm": 0.54}},
-                        ]
-                    }},
-                }}
-            ],
-        }}
+        payload = {{"mean_acc_norm": 0.64, "mean_acc": 0.64, "tasks": _mc_tasks(0.61, 0.63, 0.64)}}
     else:
-        payload = {{"mean_acc_norm": 0.50, "mean_acc": 0.50}}
+        payload = {{"mean_acc_norm": 0.60, "mean_acc": 0.60, "tasks": _mc_tasks(0.58, 0.59, 0.60)}}
     out_p.write_text(json.dumps(payload))
     sys.exit(0)
 
@@ -383,7 +369,7 @@ if script == "eval_reasoning.py":
     out_p = Path(_flag("--output"))
     mode = os.environ.get("TEST_REAS_MODE", "pass")
     if mode == "fail_empty_extract":
-        payload = {{"mode": "checkpoint", "runs": []}}
+        payload = {{"mode": "checkpoint", "think_mode": "none", "runs": []}}
     else:
         task_names = [t for t in _flag("--tasks", "gsm8k").split(",") if t]
         acc_by_task = {{
@@ -392,14 +378,19 @@ if script == "eval_reasoning.py":
         }}
         payload = {{
             "mode": "checkpoint",
+            "think_mode": "none",
             "runs": [
                 {{
                     "num_loops": 4,
                     "mean_acc": 0.36,
                     "tasks": [
-                        {{"task": name, "acc": acc_by_task.get(name, 0.40),
+                        {{"task": name, "n": 200, "acc": acc_by_task.get(name, 0.40),
                           "extract_rate": 0.85,
-                          "closed_think_rate": 1.0}}
+                          "closed_think_rate": 1.0,
+                          "n_think_open": 0,
+                          "n_think_unclosed": 0,
+                          "n_forced_close": 0,
+                          "forced_close_rate": 0.0}}
                         for name in task_names
                     ],
                 }},
@@ -407,9 +398,13 @@ if script == "eval_reasoning.py":
                     "num_loops": 6,
                     "mean_acc": 0.37,
                     "tasks": [
-                        {{"task": name, "acc": acc_by_task.get(name, 0.40) + 0.01,
+                        {{"task": name, "n": 200, "acc": acc_by_task.get(name, 0.40) + 0.01,
                           "extract_rate": 0.88,
-                          "closed_think_rate": 1.0}}
+                          "closed_think_rate": 1.0,
+                          "n_think_open": 0,
+                          "n_think_unclosed": 0,
+                          "n_forced_close": 0,
+                          "forced_close_rate": 0.0}}
                         for name in task_names
                     ],
                 }},
@@ -417,9 +412,13 @@ if script == "eval_reasoning.py":
                     "num_loops": 8,
                     "mean_acc": 0.38,
                     "tasks": [
-                        {{"task": name, "acc": acc_by_task.get(name, 0.40) + 0.02,
+                        {{"task": name, "n": 200, "acc": acc_by_task.get(name, 0.40) + 0.02,
                           "extract_rate": 0.90,
-                          "closed_think_rate": 1.0}}
+                          "closed_think_rate": 1.0,
+                          "n_think_open": 0,
+                          "n_think_unclosed": 0,
+                          "n_forced_close": 0,
+                          "forced_close_rate": 0.0}}
                         for name in task_names
                     ],
                 }},
@@ -1007,13 +1006,17 @@ def test_sci_notation_and_extraction_priority_and_bbh_dual_answer():
 
 
 def test_detect_repetition_loop_linear_scan_parity():
-    """Linear substring repeat detector must match the original regex across edge cases."""
+    """Linear substring repeat detector must match the regex spec (including
+    alphanumeric and normalizable numeric-literal exemptions) across edge cases."""
     ref_re = re.compile(r"(.{2,80}?)\1{4,}")
 
     def ref_has_repeat(s: str) -> bool:
-        for m in ref_re.finditer(s):
-            if len(m.group(0)) >= 30 and m.group(1).strip():
-                return True
+        for ln in (s or "").splitlines():
+            for m in ref_re.finditer(ln):
+                unit = m.group(1)
+                if len(m.group(0)) >= 30 and unit.strip() and any(ch.isalnum() for ch in unit):
+                    if not rt._span_is_normalizable_number(ln, m.start(), m.end()):
+                        return True
         return False
 
     cases = [
@@ -1025,9 +1028,11 @@ def test_detect_repetition_loop_linear_scan_parity():
         "abcd" * 8,  # 32 chars -> True
         "abcde" * 5,  # 25 < 30 -> False
         "abcde" * 6,  # 30 -> True
-        "123456" * 5,  # 30 -> True
-        "1234567" * 4 + "123456",  # 34 < 35 -> False
-        "1234567" * 5,  # 35 -> True
+        "123456" * 5,  # 30-digit pure numeric literal -> exempted (False)
+        "a12345" * 5,  # 30 chars non-numeric -> True
+        "a123456" * 4 + "a12345",  # 34 < 35 -> False
+        "a123456" * 5,  # 35 chars non-numeric -> True
+        "1234567" * 5,  # 35-digit pure numeric literal -> exempted (False)
         ("x" + "y" * 79) * 5,  # L=80, k=5 -> True
         "   " * 20,  # whitespace only -> False
         "prefix text " + "alpha-beta " * 5 + " suffix",
@@ -1041,6 +1046,9 @@ def test_detect_repetition_loop_linear_scan_parity():
 
     for s in cases:
         assert rt._has_repeated_substring_loop(s) == ref_has_repeat(s), f"mismatch on {s!r}"
+    # Explicitly confirm pure numeric literals are exempted while alphanumeric repeats trigger.
+    assert rt._has_repeated_substring_loop("123456" * 5) is False
+    assert rt._has_repeated_substring_loop("a12345" * 5) is True
 
 
 def test_eval_reasoning_candidate_id_think_decode_and_no_exit_hiddens():
@@ -1390,27 +1398,19 @@ def test_run_stage34_v3_resume_omits_ckpt_and_skips_completed_stages(tmp_path: P
     """--resume must omit --ckpt when resuming an in-progress SFT stage and skip completed stages."""
     work = tmp_path / "work"
     data_dir = tmp_path / "data"
-    data_dir.mkdir(parents=True)
+    (data_dir / "eval_cache").mkdir(parents=True)
+    (data_dir / "eval_cache" / "gsm8k.json").write_text("[]\n", encoding="utf-8")
     (data_dir / "stage3a.jsonl").write_text("{}\n", encoding="utf-8")
     (data_dir / "stage3b.jsonl").write_text("{}\n", encoding="utf-8")
     stage2_ckpt = tmp_path / "stage2.pt"
     stage2_ckpt.write_bytes(b"STAGE2")
-
-    # Case 1: Stage 3a crashed mid-run (ckpt_latest.pt present, no ckpt_final.pt);
-    # Stage 3b crashed mid-run (ckpt_step_10.pt present, no ckpt_final.pt);
-    # GRPO already completed (ckpt_final.pt present).
-    for sub in ("sft_3a", "sft_3b", "grpo"):
-        (work / sub).mkdir(parents=True, exist_ok=True)
-    (work / "sft_3a" / "ckpt_latest.pt").write_bytes(b"S3A_LATEST")
-    (work / "sft_3b" / "ckpt_step_10.pt").write_bytes(b"S3B_STEP10")
-    (work / "grpo" / "ckpt_final.pt").write_bytes(b"GRPO_DONE")
 
     calls_log = tmp_path / "calls.jsonl"
     stub_py = tmp_path / "stub_py"
     _make_stub_python(
         stub_py,
         f"""
-import json, sys
+import json, os, sys
 from pathlib import Path
 sys.path.insert(0, {str(REPO_ROOT)!r})
 
@@ -1434,6 +1434,7 @@ def _flag(name, default=""):
 if script == "train_sft.py":
     # Enforce the real train_sft.py conflict guard: --ckpt + --resume with existing ckpt must fail!
     out_dir = Path(_flag("--out-dir"))
+    out_dir.mkdir(parents=True, exist_ok=True)
     has_resume = (out_dir / "ckpt_latest.pt").exists() or any(out_dir.glob("ckpt_step_*.pt"))
     if has_resume and "--resume" in args and "--ckpt" in args:
         raise ValueError("--ckpt conflicts with --resume auto")
@@ -1442,9 +1443,28 @@ if script == "train_sft.py":
 
 if script == "eval_chat_smoke.py":
     Path(_flag("--out")).write_text("ok\\n")
+    turns = [
+        {{"id": f"t{{i}}", "category": "general", "turns": [{{"assistant": "ok", "stop_reason": "eos"}}]}}
+        for i in range(10)
+    ]
     Path(_flag("--out-json")).write_text(json.dumps({{
-        "ok": True, "n_turns": 10, "n_truncated": 0, "n_empty": 0,
-        "gate": {{"passed": True}},
+        "ok": True,
+        "n_turns": 10,
+        "n_empty": 0,
+        "n_slop": 0,
+        "n_truncated": 0,
+        "results": turns,
+        "gate": {{
+            "passed": True,
+            "n_turns": 10,
+            "n_empty": 0,
+            "n_slop": 0,
+            "n_rep_loop": 0,
+            "n_format_leak": 0,
+            "n_truncated": 0,
+            "fail_on_truncation": True,
+            "failures": [],
+        }},
     }}))
     sys.exit(0)
 
@@ -1452,18 +1472,18 @@ if script == "eval_mc.py":
     task_names = [t for t in _flag("--tasks", "hellaswag").split(",") if t]
     tasks = [
         {{
-            "task": name, "kind": "mc", "acc": 0.56, "acc_norm": 0.56, "n": 200,
+            "task": name, "kind": "mc", "acc": 0.64, "acc_norm": 0.64, "n": 200,
             "truncated_count": 0, "unscored_count": 0, "items_fully_unscored": 0,
             "ensemble": {{"per_loop": [
-                {{"num_loops": 4, "acc_norm": 0.54}},
-                {{"num_loops": 6, "acc_norm": 0.55}},
-                {{"num_loops": 8, "acc_norm": 0.56}},
+                {{"num_loops": 4, "acc_norm": 0.62}},
+                {{"num_loops": 6, "acc_norm": 0.63}},
+                {{"num_loops": 8, "acc_norm": 0.64}},
             ]}},
         }}
         for name in task_names
     ]
     Path(_flag("--out-json")).write_text(json.dumps({{
-        "mean_acc": 0.56, "mean_acc_norm": 0.56, "tasks": tasks,
+        "mean_acc": 0.64, "mean_acc_norm": 0.64, "tasks": tasks,
     }}))
     sys.exit(0)
 
@@ -1474,13 +1494,17 @@ if script == "eval_reasoning.py":
         "bbh_nav": 0.60, "bbh_track3": 0.40,
     }}
     Path(_flag("--output")).write_text(json.dumps({{
+        "mode": "checkpoint",
+        "think_mode": "none",
         "runs": [
             {{
                 "num_loops": nl,
                 "mean_acc": 0.36 + idx * 0.01,
                 "tasks": [
-                    {{"task": name, "acc": acc_by_task.get(name, 0.40) + idx * 0.01,
-                      "extract_rate": 0.9, "closed_think_rate": 1.0}}
+                    {{"task": name, "n": 200, "acc": acc_by_task.get(name, 0.40) + idx * 0.01,
+                      "extract_rate": 0.9, "closed_think_rate": 1.0,
+                      "n_think_open": 0, "n_think_unclosed": 0,
+                      "n_forced_close": 0, "forced_close_rate": 0.0}}
                     for name in task_names
                 ],
             }}
@@ -1493,7 +1517,12 @@ if script == "merge_wise_ft.py":
     sys.exit(3)
 
 if script == "train_grpo.py":
-    raise AssertionError("completed GRPO stage should have been skipped under --resume")
+    if os.environ.get("TEST_EXPECT_SKIP_GRPO") == "1":
+        raise AssertionError("completed GRPO stage should have been skipped under --resume")
+    out_dir = Path(_flag("--out-dir"))
+    out_dir.mkdir(parents=True, exist_ok=True)
+    (out_dir / "ckpt_final.pt").write_bytes(b"GRPO_DONE")
+    sys.exit(0)
 
 raise SystemExit(f"unexpected stub invocation: {{args}}")
 """,
@@ -1502,6 +1531,37 @@ raise SystemExit(f"unexpected stub invocation: {{args}}")
     env = os.environ.copy()
     env["PY"] = str(stub_py)
     env["WISE_FT_ALPHAS"] = "0.5"
+    # Seed genuine .stage_provenance.json markers via a clean initial run.
+    proc_seed = subprocess.run(
+        [
+            "bash",
+            str(STAGE34_SCRIPT),
+            "--stage2-ckpt",
+            str(stage2_ckpt),
+            "--data-dir",
+            str(data_dir),
+            "--work-root",
+            str(work),
+            "--skip-prep",
+        ],
+        capture_output=True,
+        text=True,
+        cwd=str(REPO_ROOT),
+        env=env,
+    )
+    assert proc_seed.returncode == 0, f"stdout:\n{proc_seed.stdout}\nstderr:\n{proc_seed.stderr}"
+
+    # Case 1: Stage 3a crashed mid-run (ckpt_latest.pt present, no ckpt_final.pt);
+    # Stage 3b crashed mid-run (ckpt_step_10.pt present, no ckpt_final.pt);
+    # GRPO already completed (ckpt_final.pt present with matching provenance).
+    (work / "sft_3a" / "ckpt_final.pt").unlink()
+    (work / "sft_3a" / "ckpt_latest.pt").write_bytes(b"S3A_LATEST")
+    (work / "sft_3b" / "ckpt_final.pt").unlink()
+    (work / "sft_3b" / "ckpt_step_10.pt").write_bytes(b"S3B_STEP10")
+    calls_log.unlink()
+
+    env_resume = env.copy()
+    env_resume["TEST_EXPECT_SKIP_GRPO"] = "1"
     proc = subprocess.run(
         [
             "bash",
@@ -1518,7 +1578,7 @@ raise SystemExit(f"unexpected stub invocation: {{args}}")
         capture_output=True,
         text=True,
         cwd=str(REPO_ROOT),
-        env=env,
+        env=env_resume,
     )
     assert proc.returncode == 0, f"stdout:\n{proc.stdout}\nstderr:\n{proc.stderr}"
     calls = [json.loads(line) for line in calls_log.read_text().splitlines() if line.strip()]
@@ -1534,6 +1594,8 @@ raise SystemExit(f"unexpected stub invocation: {{args}}")
         [
             "bash",
             str(STAGE34_SCRIPT),
+            "--stage2-ckpt",
+            str(stage2_ckpt),
             "--data-dir",
             str(data_dir),
             "--work-root",
@@ -1544,7 +1606,7 @@ raise SystemExit(f"unexpected stub invocation: {{args}}")
         capture_output=True,
         text=True,
         cwd=str(REPO_ROOT),
-        env=env,
+        env=env_resume,
     )
     assert proc2.returncode == 0, f"stdout:\n{proc2.stdout}\nstderr:\n{proc2.stderr}"
     calls2 = [json.loads(line) for line in calls_log.read_text().splitlines() if line.strip()]
@@ -1566,3 +1628,761 @@ def test_train_sft_default_adamw_supports_found_inf_and_skips_quad_projection():
     assert "raw_model.project_quad_c_det_(" in src
     # Unified skip path preserves quad_c_det via the non-finite mask on skipped steps.
     assert "project_quad_c_det_(skip=step_nonfinite)" in src
+
+
+# ---------------------------------------------------------------------------
+# Wave P2 (WT-P2F): v5 RFT & eval_reasoning inference parity, dtype/cache,
+# runner reuse, left-padded length binning, prefix_share_prefill, and load prep
+# ---------------------------------------------------------------------------
+
+
+def _tiny_v5_shortlist_model(seed: int = 0, **overrides):
+    torch.manual_seed(seed)
+    cfg = _tiny_v4_cfg(
+        use_tiered_quad_head=True,
+        tiered_quad_k=32,
+        use_hadasmooth=True,
+        engram_ema_zero_mean=True,
+        **overrides,
+    )
+    model = build_model(cfg, load_canon_from_tokenizer=False)
+    model.eval()
+    model.requires_grad_(False)
+    # Give head_shortlist strong non-zero weights so dropping normed_h reliably changes logits/argmax.
+    if model.head_shortlist is not None:
+        with torch.no_grad():
+            nn.init.normal_(model.head_shortlist.weight, mean=0.0, std=2.5)
+    return model, cfg
+
+
+def test_v5_rft_tiered_quad_head_eager_kv_runner_parity():
+    """P0-11: RFT eager fallback, eager KV, prefix-shared KV, CUDAGraphDecodeRunner,
+    and eval_reasoning must match full-forward logits/argmax with head_shortlist=True."""
+    from model import CUDAGraphDecodeRunner
+    from scripts import generate_rft_rollouts as rft
+
+    model, cfg = _tiny_v5_shortlist_model(seed=7)
+    assert model.head_shortlist is not None
+    assert rft._supports_hidden_logits_path(model)
+    assert rft._supports_kv_cache_path(model)
+
+    prompts = [[10, 11, 12, 13], [14, 15, 16, 17]]
+    steps = 4
+
+    # Ground truth: step-by-step full-forward logits (model.forward(..., return_logits=True)).
+    ref_tokens: list[list[int]] = []
+    with torch.no_grad():
+        for p in prompts:
+            seq = list(p)
+            gen: list[int] = []
+            for _ in range(steps):
+                out = model(
+                    torch.tensor([seq], dtype=torch.long),
+                    num_loops=2,
+                    return_logits=True,
+                )
+                tok = int(out.logits[0, -1].argmax().item())
+                gen.append(tok)
+                seq.append(tok)
+            ref_tokens.append(gen)
+
+        # Mutant proof: confirm dropping normed_h genuinely diverges from full-forward logits!
+        out_probe = model(
+            torch.tensor([prompts[0]], dtype=torch.long),
+            num_loops=2,
+            return_logits=False,
+            return_final_hidden=True,
+        )
+        with_short = model._project_logits_from_emb(
+            out_probe.final_hidden[:, -1, :],
+            out_probe.final_quad_hidden[:, -1, :],
+            normed_h=out_probe.final_normed_hidden[:, -1, :],
+        )
+        without_short = model._project_logits_from_emb(
+            out_probe.final_hidden[:, -1, :],
+            out_probe.final_quad_hidden[:, -1, :],
+        )
+        assert float((with_short - without_short).abs().max().item()) > 1.0
+
+    # 1. RFT eager fallback path (hidden_path=True).
+    fb_map = rft._generate_fallback_group(
+        model,
+        prompts,
+        [0, 1],
+        r_value=2,
+        num_samples=1,
+        temperature=0.0,
+        top_p=1.0,
+        top_k=0,
+        max_new_tokens=steps,
+        repetition_penalty=1.0,
+        stop=set(),
+        pad_id=0,
+        device=torch.device("cpu"),
+        max_seq_len=cfg.max_seq_len,
+        hidden_path=True,
+    )
+    assert [fb_map[0], fb_map[1]] == ref_tokens
+
+    # 2. RFT eager KV path (LoopedKVCache, no runner).
+    kv_out = rft.generate_batch_rollouts(
+        model,
+        prompts,
+        num_samples=2,
+        temperature=0.0,
+        max_new_tokens=steps,
+        num_loops=2,
+        stop_ids=set(),
+        pad_id=0,
+        device=torch.device("cpu"),
+        max_seq_len=cfg.max_seq_len,
+        use_cudagraph_decode=False,
+        prefix_share_prefill=False,
+    )
+    assert kv_out == [[ref_tokens[0], ref_tokens[0]], [ref_tokens[1], ref_tokens[1]]]
+
+    # 3. RFT CUDAGraphDecodeRunner path (CPU static eager fallback inside runner).
+    runner = CUDAGraphDecodeRunner(
+        model, enabled=False, device=torch.device("cpu"), max_seq_len=cfg.max_seq_len
+    )
+    runner_out = rft.generate_batch_rollouts(
+        model,
+        prompts,
+        num_samples=2,
+        temperature=0.0,
+        max_new_tokens=steps,
+        num_loops=2,
+        stop_ids=set(),
+        pad_id=0,
+        device=torch.device("cpu"),
+        max_seq_len=cfg.max_seq_len,
+        decode_runner=runner,
+        prefix_share_prefill=False,
+    )
+    assert runner_out == kv_out
+
+    # 4. Capability gate: if a shortlist model's projection lacks normed_h, both
+    # _supports_hidden_logits_path and _supports_kv_cache_path must return False and
+    # generate_batch_rollouts must fall back to full logits (never dropping shortlist!).
+    class _LegacyProjWrapper(nn.Module):
+        def __init__(self, inner):
+            super().__init__()
+            self.inner = inner
+            self.head_shortlist = inner.head_shortlist
+
+        def _project_logits_from_emb(self, h_emb, q_emb=None):
+            return self.inner._project_logits_from_emb(h_emb, q_emb)
+
+        def forward(
+            self,
+            input_ids,
+            num_loops=None,
+            return_logits=True,
+            return_final_hidden=False,
+            use_cache=False,
+            past_key_values=None,
+        ):
+            return self.inner(
+                input_ids,
+                num_loops=num_loops,
+                return_logits=return_logits,
+                return_final_hidden=return_final_hidden,
+                use_cache=use_cache,
+                past_key_values=past_key_values,
+            )
+
+    legacy_model = _LegacyProjWrapper(model)
+    assert rft._supports_hidden_logits_path(legacy_model) is False
+    assert rft._supports_kv_cache_path(legacy_model) is False
+    legacy_out = rft.generate_batch_rollouts(
+        legacy_model,
+        [prompts[0]],
+        num_samples=1,
+        temperature=0.0,
+        max_new_tokens=steps,
+        num_loops=2,
+        stop_ids=set(),
+        pad_id=0,
+        device=torch.device("cpu"),
+        max_seq_len=cfg.max_seq_len,
+    )
+    assert legacy_out == [[ref_tokens[0]]]
+
+    # 5. eval_reasoning._generate_custom_exact_batch parity on the same shortlist model
+    # (both eager KV and CUDAGraphDecodeRunner paths). Use stop IDs outside the
+    # [0..31] shortlist range so all 4 shortlist-driven tokens are decoded without early stop.
+    class _HighStopTok(_SimpleTokenizer):
+        eos_token_id = 127
+        pad_token_id = 126
+
+        def __init__(self) -> None:
+            super().__init__()
+            self._s2i["<|endoftext|>"] = 126
+            self._s2i["<|im_end|>"] = 127
+            self._i2s[126] = "<|endoftext|>"
+            self._i2s[127] = "<|im_end|>"
+
+    tok = _HighStopTok()
+    er_eager = er._generate_custom_exact_batch(
+        model,
+        tok,
+        prompts,
+        max_new_tokens=steps,
+        max_think_tokens=0,
+        max_seq_len=cfg.max_seq_len,
+        num_loops=2,
+        device=torch.device("cpu"),
+        autocast_ctx=nullcontext,
+        cudagraph_decode=False,
+    )
+    er_runner = er._generate_custom_exact_batch(
+        model,
+        tok,
+        prompts,
+        max_new_tokens=steps,
+        max_think_tokens=0,
+        max_seq_len=cfg.max_seq_len,
+        num_loops=2,
+        device=torch.device("cpu"),
+        autocast_ctx=nullcontext,
+        decode_runner=runner,
+    )
+    assert er_eager == er_runner
+    assert er_eager == [tok.decode(ids, skip_special_tokens=False) for ids in ref_tokens]
+
+
+def test_v5_compute_dtype_propagation_and_quad_w_h2_cache_preserved(monkeypatch):
+    """P0-12: torch.no_grad() keeps _quad_w_h2_cache hot (no per-token rebuilds),
+    and compute_dtype propagates into CUDAGraphDecodeRunner + autocast in both
+    generate_rft_rollouts.py and eval_reasoning.py."""
+    import model as model_mod
+    from scripts import generate_rft_rollouts as rft
+
+    model, cfg = _tiny_v5_shortlist_model(seed=11)
+    model._quad_w_h2_cache = None
+
+    h2_builds = 0
+    real_h2 = model_mod.quad_rbf_weight_h2
+
+    def spy_h2(w, out_dtype):
+        nonlocal h2_builds
+        h2_builds += 1
+        return real_h2(w, out_dtype)
+
+    monkeypatch.setattr(model_mod, "quad_rbf_weight_h2", spy_h2)
+
+    # 1. Eager KV path under torch.no_grad() builds _quad_w_h2_cache ONCE for 5 steps.
+    rft.generate_batch_rollouts(
+        model,
+        [[10, 11, 12]],
+        num_samples=1,
+        temperature=0.0,
+        max_new_tokens=5,
+        num_loops=2,
+        stop_ids=set(),
+        pad_id=0,
+        device=torch.device("cpu"),
+        max_seq_len=cfg.max_seq_len,
+        use_cudagraph_decode=False,
+    )
+    assert getattr(model, "_quad_w_h2_cache", None) is not None
+    assert h2_builds == 1, f"expected 1 _quad_w_h2_cache build across 5 tokens, got {h2_builds}"
+
+    # 2. Eager fallback path reuses the same cached tensor (0 extra rebuilds).
+    rft._generate_fallback_group(
+        model,
+        [[10, 11, 12]],
+        [0],
+        r_value=2,
+        num_samples=1,
+        temperature=0.0,
+        top_p=1.0,
+        top_k=0,
+        max_new_tokens=3,
+        repetition_penalty=1.0,
+        stop=set(),
+        pad_id=0,
+        device=torch.device("cpu"),
+        max_seq_len=cfg.max_seq_len,
+        hidden_path=True,
+    )
+    assert h2_builds == 1, f"fallback path invalidated/rebuilt _quad_w_h2_cache: {h2_builds}"
+
+    # 3. Autocast context entry + compute_dtype forwarding in generate_batch_rollouts.
+    autocast_entered = 0
+
+    class _SpyCtx:
+        def __enter__(self):
+            nonlocal autocast_entered
+            autocast_entered += 1
+            return self
+
+        def __exit__(self, *exc):
+            return False
+
+    rft.generate_batch_rollouts(
+        model,
+        [[10, 11, 12]],
+        num_samples=1,
+        temperature=0.0,
+        max_new_tokens=2,
+        num_loops=2,
+        stop_ids=set(),
+        pad_id=0,
+        device=torch.device("cpu"),
+        max_seq_len=cfg.max_seq_len,
+        use_cudagraph_decode=False,
+        compute_dtype=torch.bfloat16,
+        autocast_ctx=_SpyCtx,
+    )
+    assert autocast_entered == 1
+
+    # _resolve_autocast_ctx builds a CUDA autocast factory when given cuda + bf16.
+    cuda_dev = torch.device("cuda", 0)
+    assert er._resolve_autocast_ctx(nullcontext, cuda_dev, torch.bfloat16) is not nullcontext
+    assert er._resolve_autocast_ctx(nullcontext, torch.device("cpu"), torch.bfloat16) is nullcontext
+    assert rft._resolve_autocast_ctx(None, cuda_dev, torch.bfloat16) is not nullcontext
+    assert rft._resolve_autocast_ctx(None, torch.device("cpu"), torch.bfloat16) is nullcontext
+
+    # 4. eval_reasoning.generate_custom(..., decode_runner=None, compute_dtype=bf16)
+    # must forward dtype=torch.bfloat16 into CUDAGraphDecodeRunner!
+    runner_inits: list[dict] = []
+
+    class _FakeRunner:
+        compatible = True
+
+        def __init__(self, m, *, enabled=True, dtype=None, device=None, max_seq_len=None):
+            runner_inits.append(
+                {
+                    "enabled": enabled,
+                    "dtype": dtype,
+                    "device": device,
+                    "max_seq_len": max_seq_len,
+                }
+            )
+
+        @classmethod
+        def is_model_compatible(cls, m):
+            return True
+
+    captured_batch_kw: list[dict] = []
+
+    def spy_exact_batch(**kw):
+        captured_batch_kw.append(kw)
+        return ["ok" for _ in kw["prompt_id_list"]]
+
+    monkeypatch.setattr(er, "CUDAGraphDecodeRunner", _FakeRunner)
+    monkeypatch.setattr(er, "_generate_custom_exact_batch", spy_exact_batch)
+    tok = _SimpleTokenizer()
+    er.generate_custom(
+        model,
+        tok,
+        ["2 + 2 = ?"],
+        max_new_tokens=4,
+        max_think_tokens=0,
+        max_seq_len=cfg.max_seq_len,
+        num_loops=2,
+        batch_size=2,
+        device=cuda_dev,
+        autocast_ctx=nullcontext,
+        cudagraph_decode=True,
+        decode_runner=None,
+        compute_dtype=torch.bfloat16,
+    )
+    assert len(runner_inits) == 1
+    assert runner_inits[0]["dtype"] is torch.bfloat16
+    assert captured_batch_kw and captured_batch_kw[0]["compute_dtype"] is torch.bfloat16
+    assert captured_batch_kw[0]["decode_runner"] is not None
+    assert captured_batch_kw[0]["autocast_ctx"] is not nullcontext
+
+    # 5. _build_decode_runner signature guard: omits max_kv_bytes when runner lacks it.
+    no_kv_cap_inits: list[dict] = []
+
+    class _LegacyRunnerNoKvCap:
+        compatible = True
+
+        def __init__(self, m, *, enabled=True, dtype=None, device=None, max_seq_len=None):
+            no_kv_cap_inits.append({"dtype": dtype, "max_seq_len": max_seq_len})
+
+        @classmethod
+        def is_model_compatible(cls, m):
+            return True
+
+    monkeypatch.setattr(model_mod, "CUDAGraphDecodeRunner", _LegacyRunnerNoKvCap)
+    built = rft._build_decode_runner(
+        model,
+        device=cuda_dev,
+        max_seq_len=64,
+        compute_dtype=torch.bfloat16,
+        decode_max_kv_bytes=1_000_000,
+    )
+    assert built is not None
+    assert no_kv_cap_inits == [{"dtype": torch.bfloat16, "max_seq_len": 64}]
+
+
+def test_v5_rft_runner_reuse_left_pad_binning_and_prefix_share(monkeypatch):
+    """P1-16: RolloutGenerator persists _decode_runner across chunks, forwards
+    --decode-max-kv-bytes + compute_dtype, bins mixed-length prompts with left-padding,
+    and supports bit-exact prefix_share_prefill on both eager KV and runner paths."""
+    import functools
+    import model as model_mod
+    from model import CUDAGraphDecodeRunner
+    from scripts import generate_rft_rollouts as rft
+
+    # 1. CLI flag parsing for --decode-max-kv-bytes / --length-bin-tokens / --prefix-share-prefill.
+    cli = rft.parse_args(
+        [
+            "--ckpt",
+            "dummy.pt",
+            "--out-dir",
+            "/tmp/out",
+            "--decode-max-kv-bytes",
+            "4294967296",
+            "--length-bin-tokens",
+            "128",
+            "--no-prefix-share-prefill",
+        ]
+    )
+    assert cli.decode_max_kv_bytes == 4294967296
+    assert cli.length_bin_tokens == 128
+    assert cli.prefix_share_prefill is False
+
+    # 2. Left-padded length binning + bit-exact parity with solo decode (eager KV & runner).
+    model, cfg = _tiny_v5_shortlist_model(seed=19)
+    mixed_prompts = [
+        [10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21],  # len 12
+        [22, 23, 24],  # len 3
+        [25, 26, 27, 28, 29, 30, 31, 32, 33, 34],  # len 10
+        [35, 36, 37, 38],  # len 4
+    ]
+    steps = 3
+
+    solo_ref = [
+        rft.generate_batch_rollouts(
+            model,
+            [p],
+            num_samples=1,
+            temperature=0.0,
+            max_new_tokens=steps,
+            num_loops=2,
+            stop_ids=set(),
+            pad_id=0,
+            device=torch.device("cpu"),
+            max_seq_len=cfg.max_seq_len,
+            use_cudagraph_decode=False,
+            allow_left_pad=False,
+            prefix_share_prefill=False,
+        )[0][0]
+        for p in mixed_prompts
+    ]
+
+    prefill_shapes: list[tuple[int, int]] = []
+    orig_fwd = model.forward
+
+    @functools.wraps(orig_fwd)
+    def spy_fwd(*args, **kwargs):
+        inp = args[0]
+        if inp.shape[1] > 1:
+            prefill_shapes.append(tuple(inp.shape))
+        return orig_fwd(*args, **kwargs)
+
+    monkeypatch.setattr(model, "forward", spy_fwd)
+
+    # Single bin (spread 9 <= 256): all 4 prompts x 2 samples = 8 rows in ONE prefill!
+    binned_1 = rft.generate_batch_rollouts(
+        model,
+        mixed_prompts,
+        num_samples=2,
+        temperature=0.0,
+        max_new_tokens=steps,
+        num_loops=2,
+        stop_ids=set(),
+        pad_id=0,
+        device=torch.device("cpu"),
+        max_seq_len=cfg.max_seq_len,
+        use_cudagraph_decode=False,
+        length_bin_tokens=256,
+        prefix_share_prefill=False,
+    )
+    assert prefill_shapes == [(8, 12)]
+    assert binned_1 == [[r, r] for r in solo_ref]
+
+    # Tight bin (length_bin_tokens=3): splits into [3, 4] (4 rows, len 4) and [10, 12] (4 rows, len 12).
+    prefill_shapes.clear()
+    binned_2 = rft.generate_batch_rollouts(
+        model,
+        mixed_prompts,
+        num_samples=2,
+        temperature=0.0,
+        max_new_tokens=steps,
+        num_loops=2,
+        stop_ids=set(),
+        pad_id=0,
+        device=torch.device("cpu"),
+        max_seq_len=cfg.max_seq_len,
+        use_cudagraph_decode=False,
+        length_bin_tokens=3,
+        prefix_share_prefill=False,
+    )
+    assert prefill_shapes == [(4, 4), (4, 12)]
+    assert binned_2 == [[r, r] for r in solo_ref]
+
+    # CUDAGraphDecodeRunner (CPU static eager fallback) also matches bit-for-bit on left-padded bins.
+    runner = CUDAGraphDecodeRunner(
+        model, enabled=False, device=torch.device("cpu"), max_seq_len=cfg.max_seq_len
+    )
+    binned_runner = rft.generate_batch_rollouts(
+        model,
+        mixed_prompts,
+        num_samples=2,
+        temperature=0.0,
+        max_new_tokens=steps,
+        num_loops=2,
+        stop_ids=set(),
+        pad_id=0,
+        device=torch.device("cpu"),
+        max_seq_len=cfg.max_seq_len,
+        decode_runner=runner,
+        length_bin_tokens=256,
+        prefix_share_prefill=False,
+    )
+    assert binned_runner == [[r, r] for r in solo_ref]
+
+    # 3. prefix_share_prefill: identical prompt repeated G=4 prefills once at B=1 and broadcasts!
+    prefill_shapes.clear()
+    ps_eager = rft.generate_batch_rollouts(
+        model,
+        [mixed_prompts[0]],
+        num_samples=4,
+        temperature=0.0,
+        max_new_tokens=steps,
+        num_loops=2,
+        stop_ids=set(),
+        pad_id=0,
+        device=torch.device("cpu"),
+        max_seq_len=cfg.max_seq_len,
+        use_cudagraph_decode=False,
+        prefix_share_prefill=True,
+    )
+    assert prefill_shapes == [(1, 12)], f"expected single B=1 prefill, got {prefill_shapes}"
+    assert ps_eager == [[solo_ref[0]] * 4]
+
+    # prefix_share_prefill via CUDAGraphDecodeRunner calls prefill_prefix_shared(group_size=4).
+    ps_calls: list[int] = []
+    real_ps = runner.prefill_prefix_shared
+
+    def spy_ps(prompt_ids, *, group_size, **kw):
+        ps_calls.append(int(group_size))
+        return real_ps(prompt_ids, group_size=group_size, **kw)
+
+    monkeypatch.setattr(runner, "prefill_prefix_shared", spy_ps)
+    ps_runner = rft.generate_batch_rollouts(
+        model,
+        [mixed_prompts[0]],
+        num_samples=4,
+        temperature=0.0,
+        max_new_tokens=steps,
+        num_loops=2,
+        stop_ids=set(),
+        pad_id=0,
+        device=torch.device("cpu"),
+        max_seq_len=cfg.max_seq_len,
+        decode_runner=runner,
+        prefix_share_prefill=True,
+    )
+    assert ps_calls == [4]
+    assert ps_runner == [[solo_ref[0]] * 4]
+
+    # 4. RolloutGenerator persists self._decode_runner across chunks (single construction!).
+    runner_init_log: list[dict] = []
+    seen_runners: list[int] = []
+
+    class _SpyPersistentRunner:
+        compatible = True
+
+        def __init__(
+            self,
+            m,
+            *,
+            enabled=True,
+            dtype=None,
+            device=None,
+            max_seq_len=None,
+            max_kv_bytes=None,
+        ):
+            runner_init_log.append(
+                {
+                    "dtype": dtype,
+                    "device": device,
+                    "max_seq_len": max_seq_len,
+                    "max_kv_bytes": max_kv_bytes,
+                }
+            )
+
+        @classmethod
+        def is_model_compatible(cls, m):
+            return True
+
+    def spy_gen_batch(m, ids_batch, **kw):
+        seen_runners.append(id(kw["decode_runner"]))
+        assert kw["compute_dtype"] is torch.bfloat16
+        assert kw["decode_max_kv_bytes"] == 999_999
+        return [[[10] for _ in range(kw["num_samples"])] for _ in ids_batch]
+
+    fake_cuda = torch.device("cuda", 0)
+    monkeypatch.setattr(model_mod, "CUDAGraphDecodeRunner", _SpyPersistentRunner)
+    monkeypatch.setattr(
+        chat,
+        "load_checkpoint",
+        lambda ckpt, device_arg="auto", dtype_arg="bf16": (
+            model,
+            cfg,
+            {"dtype": "bfloat16", "variant": cfg.variant},
+        ),
+    )
+    monkeypatch.setattr(chat, "resolve_device", lambda d: fake_cuda)
+    monkeypatch.setattr(torch.cuda, "manual_seed_all", lambda s: None)
+    monkeypatch.setattr(rft, "generate_batch_rollouts", spy_gen_batch)
+
+    tok = _SimpleTokenizer()
+    gen = rft.RolloutGenerator(
+        "fake.pt",
+        dtype="bf16",
+        device="cuda",
+        batch_size=2,
+        num_samples=2,
+        max_new_tokens=2,
+        decode_max_kv_bytes=999_999,
+        tokenizer=tok,
+    )
+    assert gen._decode_runner is not None
+    assert len(runner_init_log) == 1
+    assert runner_init_log[0]["dtype"] is torch.bfloat16
+    assert runner_init_log[0]["max_kv_bytes"] == 999_999
+
+    # Run 6 prompts across 3 chunks + a second generate() call -> same runner reused everywhere!
+    convs = [[{"role": "user", "content": f"q {i}"}] for i in range(6)]
+    gen.generate_chat(convs)
+    gen.generate(["extra 1", "extra 2"])
+    assert len(runner_init_log) == 1, "RolloutGenerator recreated _decode_runner across chunks!"
+    assert len(seen_runners) == 4
+    assert set(seen_runners) == {id(gen._decode_runner)}
+
+
+def test_v5_inference_load_folds_hadasmooth_and_disables_engram_train_hooks(
+    monkeypatch, tmp_path: Path
+):
+    """P0-09 & P2: inference checkpoint loads in both generate_rft_rollouts.py and
+    eval_reasoning.py must call fold_hadasmooth_offline() once and disable Engram
+    set_freq_mask_active(False) + set_ema_update_active(False)."""
+    from scripts import generate_rft_rollouts as rft
+
+    model, cfg = _tiny_v5_shortlist_model(seed=23)
+    assert model.use_hadasmooth is True
+    assert model._hadasmooth_folded_py is False
+    assert model.engram_table is not None
+
+    # Record pre-fold reference logits on a test sequence.
+    probe_ids = torch.tensor([[10, 11, 12, 13, 14]], dtype=torch.long)
+    with torch.no_grad():
+        ref_logits = model(probe_ids, num_loops=2, return_logits=True).logits.clone()
+
+    ckpt_path = tmp_path / "v5_ckpt.pt"
+    torch.save(
+        {
+            "config": cfg.to_dict(),
+            "model_state_dict": model.state_dict(),
+            "step": 1,
+        },
+        ckpt_path,
+    )
+
+    # Force freshly loaded models to start with freq_mask + ema_update active to prove
+    # load-time prep turns both off.
+    real_chat_load = chat.load_checkpoint
+
+    def active_chat_load(*args, **kwargs):
+        m, c, info = real_chat_load(*args, **kwargs)
+        m.engram_table.set_freq_mask_active(True)
+        m.engram_table.set_ema_update_active(True)
+        return m, c, info
+
+    monkeypatch.setattr(chat, "load_checkpoint", active_chat_load)
+    tok = _SimpleTokenizer()
+    gen = rft.RolloutGenerator(
+        str(ckpt_path),
+        device="cpu",
+        dtype="fp32",
+        batch_size=2,
+        num_samples=1,
+        max_new_tokens=4,
+        tokenizer=tok,
+    )
+    assert gen.model._hadasmooth_folded_py is True
+    assert bool(gen.model._hadasmooth_folded.item()) is True
+    assert gen.model.engram_table._freq_mask_active is False
+    assert gen.model.engram_table._ema_update_active is False
+
+    # Folded weights must match pre-fold logits numerically and remain idempotent.
+    w_before = gen.model.emb_proj_out_quad.weight.detach().clone()
+    ema_steps_before = float(gen.model.engram_table.ema_steps.item())
+    with torch.no_grad():
+        folded_logits = gen.model(probe_ids, num_loops=2, return_logits=True).logits
+    assert torch.allclose(folded_logits, ref_logits, atol=1e-4)
+    assert float(gen.model.engram_table.ema_steps.item()) == ema_steps_before
+    rft._prepare_model_for_inference(gen.model)
+    assert torch.equal(gen.model.emb_proj_out_quad.weight, w_before)
+
+    # Now verify eval_reasoning.main checkpoint load path does the exact same prep.
+    real_er_load = er.load_model_from_checkpoint
+
+    def active_er_load(path, device):
+        m, c = real_er_load(path, device)
+        m.engram_table.set_freq_mask_active(True)
+        m.engram_table.set_ema_update_active(True)
+        return m, c
+
+    captured: dict = {}
+
+    def stub_generate_custom(model, tokenizer, prompts, *args, **kwargs):
+        captured["model"] = model
+        captured["compute_dtype"] = kwargs.get("compute_dtype")
+        return ["#### 4" for _ in prompts], [
+            {"forced_close": False, "hit_stop": True, "gen_len": 2} for _ in prompts
+        ]
+
+    monkeypatch.setattr(er, "load_model_from_checkpoint", active_er_load)
+    monkeypatch.setattr(er, "load_qwen_tokenizer", lambda name=None: tok)
+    monkeypatch.setattr(
+        er,
+        "load_reasoning_task",
+        lambda task, limit, seed, cache_dir=None: [
+            er.ReasoningItem(task=task, item_id="0", prompt="2+2?", target="4")
+        ],
+    )
+    monkeypatch.setattr(er, "generate_custom", stub_generate_custom)
+
+    er.main(
+        [
+            "--checkpoint",
+            str(ckpt_path),
+            "--tasks",
+            "gsm8k",
+            "--limit",
+            "1",
+            "--device",
+            "cpu",
+            "--dtype",
+            "fp32",
+            "--no-cudagraph-decode",
+        ]
+    )
+    loaded_er_model = captured["model"]
+    assert loaded_er_model._hadasmooth_folded_py is True
+    assert bool(loaded_er_model._hadasmooth_folded.item()) is True
+    assert loaded_er_model.engram_table._freq_mask_active is False
+    assert loaded_er_model.engram_table._ema_update_active is False
+    assert captured["compute_dtype"] is torch.float32
+    with torch.no_grad():
+        er_logits = loaded_er_model(probe_ids, num_loops=2, return_logits=True).logits
+    assert torch.allclose(er_logits, ref_logits, atol=1e-4)

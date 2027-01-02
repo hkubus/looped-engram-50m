@@ -2086,6 +2086,57 @@ def _supports_quad_projection(model) -> bool:
         return False
 
 
+def _supports_normed_h_projection(model) -> bool:
+    """True when the model's _project_logits_from_emb accepts a normed_h argument."""
+    proj = getattr(model, "_project_logits_from_emb", None)
+    if not callable(proj):
+        return False
+    try:
+        return "normed_h" in inspect.signature(proj).parameters
+    except (TypeError, ValueError):
+        return False
+
+
+def _resolve_autocast_ctx(
+    autocast_ctx,
+    device: torch.device,
+    compute_dtype: Optional[torch.dtype],
+):
+    """Build a CUDA autocast factory from compute_dtype when caller left autocast_ctx unset."""
+    if autocast_ctx is not None and autocast_ctx is not nullcontext:
+        return autocast_ctx
+    if device.type == "cuda" and compute_dtype in (torch.bfloat16, torch.float16):
+        return lambda: torch.amp.autocast(device_type="cuda", dtype=compute_dtype)
+    return nullcontext
+
+
+def _prepare_model_for_inference(model: torch.nn.Module) -> None:
+    """Finalize an inference-loaded checkpoint: fold HadaSmooth offline once and
+    disable training-only Engram frequency masking / running-EMA updates."""
+    raw = model
+    while hasattr(raw, "_orig_mod") or hasattr(raw, "module"):
+        if hasattr(raw, "_orig_mod"):
+            raw = raw._orig_mod
+        elif hasattr(raw, "module"):
+            raw = raw.module
+        else:
+            break
+    if bool(getattr(raw, "use_hadasmooth", False)) and callable(
+        getattr(raw, "fold_hadasmooth_offline", None)
+    ):
+        raw.fold_hadasmooth_offline()
+    eng = getattr(raw, "engram_table", None)
+    if eng is not None:
+        if callable(getattr(eng, "set_freq_mask_active", None)):
+            eng.set_freq_mask_active(False)
+        if callable(getattr(eng, "set_ema_update_active", None)):
+            eng.set_ema_update_active(False)
+    if callable(getattr(raw, "set_freq_mask_active", None)):
+        raw.set_freq_mask_active(False)
+    if callable(getattr(raw, "set_ema_update_active", None)):
+        raw.set_ema_update_active(False)
+
+
 @torch.no_grad()
 def _loopcd_adaptive_effective(model, num_loops: Optional[int], loopcd_mode: str, loopcd_adaptive: bool) -> bool:
     """Whether cosine-gated adaptive LoopCD can actually run for this model.
@@ -2178,6 +2229,7 @@ def _generate_custom_exact_batch(
     allow_left_pad: bool = False,
     cudagraph_decode: bool = True,
     decode_runner: Optional[CUDAGraphDecodeRunner] = None,
+    compute_dtype: Optional[torch.dtype] = None,
     collect_meta: bool = False,
 ):
     """Exact greedy generation for a batch of prompts sharing the same token length.
@@ -2260,8 +2312,7 @@ def _generate_custom_exact_batch(
         (not has_shortlist)
         or (
             "final_normed_hidden" in getattr(ModelOutput, "__dataclass_fields__", {})
-            and callable(_proj_fn)
-            and "normed_h" in inspect.signature(_proj_fn).parameters
+            and _supports_normed_h_projection(model)
             and loopcd_mode == "none"
             and not loopcd_adaptive
         )
@@ -2333,6 +2384,7 @@ def _generate_custom_exact_batch(
             RuntimeWarning,
             stacklevel=2,
         )
+    eff_autocast_ctx = _resolve_autocast_ctx(autocast_ctx, device, compute_dtype)
     active_runner: Optional[CUDAGraphDecodeRunner] = None
     if supports_kv_cache and supports_final_hidden:
         if decode_runner is not None and decode_runner.compatible:
@@ -2346,6 +2398,7 @@ def _generate_custom_exact_batch(
             active_runner = CUDAGraphDecodeRunner(
                 model,
                 enabled=True,
+                dtype=compute_dtype,
                 device=device,
                 max_seq_len=max_seq_len,
             )
@@ -2364,7 +2417,7 @@ def _generate_custom_exact_batch(
     # When active_runner is used, it manages its own cache_enabled=False autocast
     # inside capture/replay so cached weight casts never conflict with CUDA graphs.
     # Otherwise enter autocast once around the whole eager decode loop.
-    loop_ctx = nullcontext() if active_runner is not None else autocast_ctx()
+    loop_ctx = nullcontext() if active_runner is not None else eff_autocast_ctx()
     with loop_ctx:
         for step_idx in range(steps):
             if all(finished):
@@ -2376,6 +2429,7 @@ def _generate_custom_exact_batch(
                         max_new_tokens=steps,
                         num_loops=num_loops,
                         attention_mask=attn_mask,
+                        dtype=compute_dtype,
                         loopcd_mode=(loopcd_mode if supports_loopcd else "none"),
                         loopcd_early_loop=int(early_loop_eff),
                         loopcd_alpha=float(loopcd_alpha),
@@ -2428,7 +2482,7 @@ def _generate_custom_exact_batch(
                 next_logits = model._project_logits_from_emb(
                     out.final_hidden[:, -1:, :],
                     quad_last[:, -1:, :] if quad_last is not None else None,
-                    normed_h=normed_last[:, -1:, :] if normed_last is not None else None,
+                    **({"normed_h": normed_last[:, -1:, :]} if normed_last is not None else {}),
                 ).squeeze(1)
                 early_hidden, early_quad = _resolve_early_loopcd_pair(
                     out, early_loop_eff, want_early_quad
@@ -2489,7 +2543,7 @@ def _generate_custom_exact_batch(
                 next_logits = model._project_logits_from_emb(
                     out.final_hidden[:, -1:, :],
                     quad_last[:, -1:, :] if quad_last is not None else None,
-                    normed_h=normed_last[:, -1:, :] if normed_last is not None else None,
+                    **({"normed_h": normed_last[:, -1:, :]} if normed_last is not None else {}),
                 ).squeeze(1)
                 early_hidden, early_quad = _resolve_early_loopcd_pair(
                     out, early_loop_eff, want_early_quad
@@ -2706,6 +2760,7 @@ def generate_custom(
     length_bin_tokens: int = 256,
     cudagraph_decode: bool = True,
     decode_runner: Optional[CUDAGraphDecodeRunner] = None,
+    compute_dtype: Optional[torch.dtype] = None,
     collect_meta: bool = False,
 ):
     """Generate completions for custom 50M models with length-binned batching."""
@@ -2761,6 +2816,7 @@ def generate_custom(
                 chunk = group[start : start + bs]
                 chunks.append(([c[1] for c in chunk], [c[0] for c in chunk]))
 
+    eff_autocast_ctx = _resolve_autocast_ctx(autocast_ctx, device, compute_dtype)
     shared_runner = decode_runner
     if (
         shared_runner is None
@@ -2771,6 +2827,7 @@ def generate_custom(
         shared_runner = CUDAGraphDecodeRunner(
             model,
             enabled=True,
+            dtype=compute_dtype,
             device=device,
             max_seq_len=max_seq_len,
         )
@@ -2785,7 +2842,7 @@ def generate_custom(
             max_seq_len=max_seq_len,
             num_loops=num_loops,
             device=device,
-            autocast_ctx=autocast_ctx,
+            autocast_ctx=eff_autocast_ctx,
             loopcd_mode=loopcd_mode,
             loopcd_early_loop=loopcd_early_loop,
             loopcd_alpha=loopcd_alpha,
@@ -2811,6 +2868,7 @@ def generate_custom(
             allow_left_pad=supports_attn_mask,
             cudagraph_decode=cudagraph_decode,
             decode_runner=shared_runner,
+            compute_dtype=compute_dtype,
             collect_meta=bool(collect_meta),
         )
         if collect_meta:
@@ -3830,14 +3888,17 @@ def main(argv: Optional[list[str]] = None) -> dict[str, Any]:
 
     if args.checkpoint:
         model, cfg = load_model_from_checkpoint(Path(args.checkpoint), device)
+        _prepare_model_for_inference(model)
         _maybe_precast_model_for_amp(model, use_amp, amp_dtype)
+        model.requires_grad_(False)
+        eff_compute_dtype = amp_dtype if use_amp else torch.float32
         tokenizer = load_qwen_tokenizer(cfg.tokenizer_name)
         param_counts = count_parameters(model)
         eval_decode_runner: Optional[CUDAGraphDecodeRunner] = (
             CUDAGraphDecodeRunner(
                 model,
                 enabled=bool(args.cudagraph_decode),
-                dtype=(amp_dtype if use_amp else torch.float32),
+                dtype=eff_compute_dtype,
                 device=device,
                 max_seq_len=cfg.max_seq_len,
             )
@@ -3922,6 +3983,7 @@ def main(argv: Optional[list[str]] = None) -> dict[str, Any]:
                         loopcd_anchor=args.loopcd_anchor,
                         cudagraph_decode=bool(args.cudagraph_decode),
                         decode_runner=eval_decode_runner,
+                        compute_dtype=eff_compute_dtype,
                         collect_meta=True,
                     )
                     texts, metas = _unpack_generation_output(gen_out)
