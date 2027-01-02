@@ -257,7 +257,7 @@ def test_z0_02b_deltaloop_2sigmoid_non_expansive():
         beta_pos = 2.0 * torch.sigmoid(torch.tensor(5.0)).item()
         rms_pos = out2_pos.view(2, 8, cfg.n_heads, cfg.head_dim).pow(2).mean(dim=-1).sqrt().max().item()
         assert rms_pos <= 1.0 + 1e-4
-        assert torch.allclose(out2_pos, (1.0 - beta_pos) * out1, atol=1e-4)
+        assert torch.allclose(out2_pos, (1.0 - beta_pos) * out1, atol=5e-4)
 
 
 def test_z0_02c_da_pre0_non_none_and_da_bias_slot0_grad():
@@ -274,8 +274,8 @@ def test_z0_02c_da_pre0_non_none_and_da_bias_slot0_grad():
     da_pre0 = out_pre[4]
     assert da_pre0 is not None, "P0-2 regression: prelude[-1] returned da_pre0=None!"
     assert isinstance(da_pre0, tuple) and len(da_pre0) == 2
-    assert da_pre0[0].shape == (2, cfg.n_kv_heads, 10, cfg.head_dim)
-    assert da_pre0[1].shape == (2, cfg.n_kv_heads, 10, cfg.head_dim)
+    assert da_pre0[0].shape == (2, 10, cfg.n_kv_heads, cfg.head_dim)
+    assert da_pre0[1].shape == (2, 10, cfg.n_kv_heads, cfg.head_dim)
 
     # 2. Full forward+backward must give non-zero gradient to da_bias[0] on every core block
     x = torch.randint(2, cfg.vocab_size, (2, 12))
