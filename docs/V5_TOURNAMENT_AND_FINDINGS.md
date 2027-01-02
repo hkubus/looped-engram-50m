@@ -127,7 +127,7 @@ cd /home/kubus/looped-engram-50m
 **Gate:** Must report **0 failures** in `test_v5_stage0_invariants.py` and `test_v4_*.py`.
 
 2. **Live GPU `sm_120` Pre-Flight Checks (run before Rung 0):**
-Verifies (a) Triton `tl.dot_scaled` (`kind::mxf8f6f4`) + `MXFP8Linear.refresh_cache()` (exact method name in `fp8_utils.py:2032`, NOT `refresh_weight_cache()`), (b) uniform BF16 `R=4` (`v4` vs `v5_iso576`) and `R=8` (`50m_v5` + `a5_v5_lc_moa`) VRAM with `tail_loop(trigger_r=4, from_loop=3)` (falling back to `--ckpt-from-loop 2` if `R=8 > 82 GiB`; per Gate **`B-6`**, NEVER auto-upgrade `a5_v5_lc_moa` to `from_loop=4`), (c) cuDNN/FA2 GQA `None`-arg & `BHTD`/`BTHD` layout dispatch, (d) Triton CE tile `(128, 256, num_warps=8, num_stages=2)`, and (e) SHA-namespaced `AOTAutogradCache` / `TORCHINDUCTOR_FX_GRAPH_CACHE` persistence across processes:
+Verifies (a) Triton `tl.dot_scaled` (`kind::mxf8f6f4`) via `fp8_utils._resolve_mxfp8_execution_mode` + `MXFP8Linear.refresh_cache()` (exact method name in `fp8_utils.py`, NOT `refresh_weight_cache()`), (b) uniform BF16 `R=4` (`v4` vs `v5_iso576`) and `R=8` (`50m_v5` + `a5_v5_lc_moa`) VRAM with `tail_loop(trigger_r=4, from_loop=3)` (falling back to `--ckpt-from-loop 2` if `R=8 > 82 GiB`; per Gate **`B-6`**, NEVER auto-upgrade `a5_v5_lc_moa` to `from_loop=4`), (c) cuDNN/FA2 GQA `None`-arg & `BHTD`/`BTHD` layout dispatch, (d) Triton CE tile `(128, 256, num_warps=8, num_stages=2)`, and (e) SHA-namespaced `AOTAutogradCache` / `TORCHINDUCTOR_FX_GRAPH_CACHE` persistence across processes:
 ```bash
 # (a) Verify Triton tl.dot_scaled MXFP8 mode & MXFP8Linear.refresh_cache() on live sm_120 GPU
 .venv/bin/python -c "
@@ -354,7 +354,7 @@ export EVAL_OUT="runs/v5_tourn/eval"
 | `--fp8` / `--no-fp8` (`--fp8-backend mxfp8`) | `False` (omit `--fp8` in Wave 4 BF16) | Toggle FP8 linear training (`--no-fp8` explicitly disables; Wave 4 tournament runs uniform BF16, omitting `--fp8`) |
 | `--var-r-schedule "1*:0.05,2:0.15,3:0.20,4:0.40,6:0.10,8:0.10"` | `""` | Stochastic loop sampling + `R=1*` spectral anchor (`_v5_arch_defaults()` sets `r_min_sup=0` and nonzero `exit_weights[0]`) |
 | `--grad-checkpoint-mode tail_loop --ckpt-trigger-r 4 --ckpt-from-loop 3` | `none`, `4`, `3` | Tail-loop activation checkpointing (`0%` recompute on `R<=4`, keeps `R=8` inside 96 GiB; `B-6`: never set `from_loop=4` on `a5_v5_lc_moa`) |
-| `--warmup-steps N --decay-steps M` | `-1, -1` | Explicit integer WSD warmup/decay step counts (overrides frac truncation; keeps `wu=114` & 500-step snaps exact across Rung 2a auto-ext) |
+| `--warmup-steps N --decay-steps M` | `None` (`None` or `-1` uses frac) | Explicit integer WSD warmup/decay step counts (default `None`; passing `None` or `-1` falls back to `--warmup-frac`/`--decay-frac`, while `>=0` overrides frac truncation to keep `wu=114` & 500-step snaps exact across Rung 2a auto-ext) |
 | `--no-save-best` / `--no-save-stable-end` / `--no-save-final` / `--save-final-weights-only` | `False` | Minimal checkpoint I/O toggles (eliminates unused `ckpt_best.pt` fsyncs and strips optimizer state on non-resumed screening arms) |
 | `--r-min-sup N` | `0` (`v5` default) | Override `cfg.r_min_sup` (`0` enables `r=0` supervision in `_v5_arch_defaults()`) |
 | `--min-loops N --max-loops M` | `0, 0` | Uniform var-R sampling fallback in `[N, M]` |
