@@ -160,6 +160,77 @@ def _parse_override_config(spec: str) -> dict[str, Any]:
     return out
 
 
+_TPU_UNSUPPORTED_V5_BOOL_FLAGS: tuple[str, ...] = (
+    "conformal_g2_stationary",
+    "use_oec",
+    "use_hadasmooth",
+    "use_x0r",
+    "use_depth_attention",
+    "engram_pre_proj_ple",
+    "deltaloop_v5",
+    "use_deltaloop_v5",
+    "use_sink_logit",
+    "use_ssmax",
+    "use_lc_moa",
+    "use_unit_rms_norm",
+    "use_tiered_quad_head",
+    "engram_ema_zero_mean",
+    "coda_free_intermediate_exits",
+    "use_proj_spheretnorm",
+    "use_spelling_bee",
+    "engram_split_uni_optim",
+)
+
+
+def _validate_tpu_supported_config(cfg: ModelConfig) -> None:
+    """Fail closed if ``cfg`` enables v5 architecture flags not yet ported to JAX/TPU.
+
+    ``jax_pretrain/model.py`` currently implements the v1/v2/v4 architecture only
+    (including ``looped_engram_50m_v4`` and ``looped_engram_100m_v4``). Allowing
+    ``*_v5`` presets through without a guard would silently drop v5 flags and
+    train a mismatched v4/v5 hybrid (e.g. hardcoded ``d_uni = engram_d_head``
+    yielding ``engram_dim=112`` instead of ``128``, no OEC with ``z_loss=0``,
+    unused ``delta_erasure_logit``).
+    """
+    unsupported: list[str] = []
+    for flag in _TPU_UNSUPPORTED_V5_BOOL_FLAGS:
+        if bool(getattr(cfg, flag, False)):
+            unsupported.append(f"{flag}=True")
+
+    prope_frac = float(getattr(cfg, "prope_fraction", 1.0))
+    if abs(prope_frac - 1.0) > 1e-6:
+        unsupported.append(f"prope_fraction={prope_frac!r} (expected 1.0)")
+
+    if bool(getattr(cfg, "use_engram", False)):
+        d_head = int(getattr(cfg, "engram_d_head", 16))
+        d_uni = int(getattr(cfg, "engram_d_uni", 0) or 0)
+        if d_uni != 0 and d_uni != d_head:
+            unsupported.append(
+                f"engram_d_uni={d_uni} != engram_d_head={d_head}"
+            )
+        if int(getattr(cfg, "engram_version", 2)) == 4 and not bool(
+            getattr(cfg, "engram_pre_coda_site", True)
+        ):
+            unsupported.append("engram_pre_coda_site=False")
+
+    disp_w = float(getattr(cfg, "dispersion_loss_weight", 0.0) or 0.0)
+    if disp_w > 0.0:
+        unsupported.append(f"dispersion_loss_weight={disp_w}")
+
+    mtp_w = float(getattr(cfg, "loop_mtp_weight", 0.0) or 0.0)
+    if mtp_w > 0.0:
+        unsupported.append(f"loop_mtp_weight={mtp_w}")
+
+    if unsupported:
+        variant = getattr(cfg, "variant", "<unknown>")
+        raise ValueError(
+            f"[train_tpu] Config variant {variant!r} enables v5 features not yet "
+            f"ported to jax_pretrain/TPU: {', '.join(unsupported)}. "
+            "Use a supported v4 preset (e.g. looped_engram_50m_v4, "
+            "looped_engram_100m_v4) until the TPU v5 port lands."
+        )
+
+
 # ---------------------------------------------------------------------------
 # Sharding layout (1D data mesh, modern NamedSharding, no pmap)
 # ---------------------------------------------------------------------------
@@ -1648,6 +1719,7 @@ def main(argv: Optional[list[str]] = None) -> int:
     # --- config -------------------------------------------------------------
     overrides = _parse_override_config(args.override_config)
     cfg = get_preset_config(args.config_variant, **overrides)
+    _validate_tpu_supported_config(cfg)
     eot_ids = _apply_eot_token_override(cfg, str(getattr(args, "eot_token_id", "") or ""))
     if eot_ids:
         print(
