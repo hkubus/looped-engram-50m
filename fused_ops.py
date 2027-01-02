@@ -4898,6 +4898,9 @@ if HAS_TRITON:
             c2 = tl.where(t_idx >= 2, c2_from_cur, tl.where(t_idx == 1, p1_t1_masked, p0))
         else:
             c2 = c2_from_cur
+        # B7 fix: clear c2 whenever c1 == 0 (EOT or pad barrier, incl. across chunks)
+        # so 3-grams never bridge an EOT/pad boundary.
+        c2 = tl.where(c1 == 0, 0, c2)
 
         m_c0 = tl.load(MC0_ptr + h).to(tl.int64)
         m_c1 = tl.load(MC1_ptr + h).to(tl.int64)
@@ -5120,7 +5123,9 @@ def engram_v4_canon_hash_indices_ref(
         eot_m1 = F.pad(is_eot[:, :-1], (1, 0), value=False)[:, :T]
         eot_m2 = F.pad(is_eot[:, :-2], (2, 0), value=False)[:, :T]
         c1 = c1.masked_fill(eot_m1, 0)
-        c2 = c2.masked_fill(eot_m1 | eot_m2, 0)
+        c2 = c2.masked_fill(eot_m1 | eot_m2 | c1.eq(0), 0)
+    else:
+        c2 = c2.masked_fill(c1.eq(0), 0)
 
     return engram_v4_hash_indices_ref(
         c0, c1, c2, m_c0, m_c1, m_c2, primes, offsets, use_count_sketch
