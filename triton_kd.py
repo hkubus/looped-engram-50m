@@ -278,7 +278,10 @@ def _ensure_triton_tma_allocator_kd() -> bool:
     global _KD_TMA_ALLOCATOR_SET
     if not HAS_TRITON or not hasattr(triton, "set_allocator"):
         return False
-    if not _KD_TMA_ALLOCATOR_SET:
+    # Triton 3.9 stores the allocator in a ContextVar; set it in the current
+    # execution context every time (torch.compile/autograd can run kernels in a
+    # fresh context where the import-time value is not visible).
+    if True:
         def _alloc_fn(size: int, alignment: int, stream: int):
             return torch.empty(size, device="cuda", dtype=torch.int8)
 
@@ -3654,6 +3657,7 @@ class _TritonTopKKDFunction(torch.autograd.Function):
         z_loss_weight: float = 0.0,
         uniform_tail_bwd: bool = False,
     ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        _ensure_triton_tma_allocator_kd()
         if topk_logits.requires_grad or (
             teacher_logZ is not None and teacher_logZ.requires_grad
         ):
@@ -3954,6 +3958,7 @@ class _TritonTopKKDFunction(torch.autograd.Function):
         grad_ce: Optional[torch.Tensor],
         grad_z: Optional[torch.Tensor],
     ):
+        _ensure_triton_tma_allocator_kd()
         (
             x_mm,
             w_mm,
@@ -4577,6 +4582,7 @@ def _compute_topk_kd_stats_multi(
     when Triton is available and K <= 128; otherwise batches `compute_topk_kd_stats`
     in fp32.
     """
+    _ensure_triton_tma_allocator_kd()
     E, N, K = s_topk_logits.shape
     device = s_topk_logits.device
     if N == 0 or K == 0:
@@ -5041,6 +5047,7 @@ def _triton_multi_quad_rbf_kd_fwd_op(
     torch.Tensor,
 ]:
     """Fused multi-exit Quad-RBF KD forward custom_op (0 torch.compile graph breaks)."""
+    _ensure_triton_tma_allocator_kd()
     _validate_kd_mode_and_zloss(kl_mode, z_loss_weight)
     if x_all.ndim != 3:
         raise ValueError(f"Expected 3D x_all [E, N, D], got {tuple(x_all.shape)}")
@@ -5323,6 +5330,7 @@ def _triton_multi_quad_rbf_kd_bwd_op(
     skip_dense: bool = False,
 ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     """Fused multi-exit Quad-RBF KD backward custom_op (single shared dw_fp32)."""
+    _ensure_triton_tma_allocator_kd()
     E, N, D = x_all.shape
     V, _ = weight.shape
     K = topk_idx.shape[1]

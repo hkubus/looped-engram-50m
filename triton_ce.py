@@ -304,7 +304,10 @@ def _ensure_triton_tma_allocator() -> bool:
     global _TMA_ALLOCATOR_SET
     if not HAS_TRITON or not hasattr(triton, "set_allocator"):
         return False
-    if not _TMA_ALLOCATOR_SET:
+    # Triton 3.9 stores the allocator in a ContextVar; set it in the current
+    # execution context every time (torch.compile/autograd can run kernels in a
+    # fresh context where the import-time value is not visible).
+    if True:
         def _alloc_fn(size: int, alignment: int, stream: int):
             return torch.empty(size, device="cuda", dtype=torch.int8)
 
@@ -442,6 +445,7 @@ def _prequantize_fp8_w_w2(
     no intermediate [V, D] fp32 tensors) and falls back to an exact reciprocal-multiply
     PyTorch path on CPU.
     """
+    _ensure_triton_tma_allocator()
     V, D = w_mm.shape
     device = w_mm.device
     if has_triton_ce() and w_mm.is_cuda and w2_mean.is_cuda and V > 0 and D > 0:
@@ -503,6 +507,7 @@ def _prequantize_fp8_hq(
     Eliminates per-CTA in-loop H/Q re-quantization inside dw (~12.2B redundant ops at
     E=3, N=32768, V=248320) and replaces per-element divisions with reciprocal multiplies.
     """
+    _ensure_triton_tma_allocator()
     E, N, D = h_mm.shape
     EN = E * N
     device = h_mm.device
@@ -7175,6 +7180,7 @@ def _triton_dual_quad_rbf_ce_fwd_op(
     z_loss_weight: float = 0.0,
     bias: Optional[torch.Tensor] = None,
 ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    _ensure_triton_tma_allocator()
     for name, t in (("h_a", h_a), ("q_a", q_a), ("h_b", h_b), ("q_b", q_b), ("weight", weight)):
         if t.ndim != 2:
             raise ValueError(f"Expected 2D {name}, got {tuple(t.shape)}")
@@ -7337,6 +7343,7 @@ def _triton_dual_quad_rbf_ce_bwd_op(
     w2_mean: Optional[torch.Tensor] = None,
     fuse_dw2_chain: bool = False,
 ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    _ensure_triton_tma_allocator()
     device = h_a.device
     b_dtype = bias.dtype if bias is not None else weight.dtype
     c_dtype = c_det.dtype
@@ -7771,6 +7778,7 @@ def _triton_linear_ce_fwd_op(
     z_loss_weight: float = 0.0,
     bias: Optional[torch.Tensor] = None,
 ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    _ensure_triton_tma_allocator()
     if x.ndim != 2 or weight.ndim != 2 or targets.ndim != 1:
         raise ValueError(
             f"Expected 2D x/weight and 1D targets, got {tuple(x.shape)}, {tuple(weight.shape)}, {tuple(targets.shape)}"
@@ -7936,6 +7944,7 @@ def _triton_linear_ce_bwd_op(
     bias: Optional[torch.Tensor] = None,
     needs_db: bool = False,
 ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    _ensure_triton_tma_allocator()
     device = x.device
     same_cuda = (
         x.is_cuda
@@ -8271,6 +8280,7 @@ def _triton_dual_linear_ce_fwd_op(
     z_loss_weight: float = 0.0,
     bias: Optional[torch.Tensor] = None,
 ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    _ensure_triton_tma_allocator()
     if x1.ndim != 2 or x2.ndim != 2 or weight.ndim != 2 or targets.ndim != 1:
         raise ValueError(
             f"Expected 2D x1/x2/weight and 1D targets, got "
@@ -8401,6 +8411,7 @@ def _triton_dual_linear_ce_bwd_op(
     bias: Optional[torch.Tensor] = None,
     needs_db: bool = False,
 ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    _ensure_triton_tma_allocator()
     device = x1.device
     same_cuda = (
         x1.is_cuda
@@ -8814,6 +8825,7 @@ def _quad_w2_mean(weight: torch.Tensor, mm_dtype: torch.dtype, device) -> torch.
     Triton, computes the reduction in a single pass without materializing an
     intermediate [V, D] fp32 tensor.
     """
+    _ensure_triton_tma_allocator()
     can_cache = (
         not isinstance(weight, torch._subclasses.FakeTensor)
         and not (weight.is_cuda and torch.cuda.is_current_stream_capturing())
@@ -8887,6 +8899,7 @@ def _triton_quad_rbf_ce_fwd_op(
     z_loss_weight: float = 0.0,
     bias: Optional[torch.Tensor] = None,
 ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    _ensure_triton_tma_allocator()
     if h.ndim != 2 or q.ndim != 2 or weight.ndim != 2 or targets.ndim != 1:
         raise ValueError(
             f"Expected 2D h/q/weight and 1D targets, got "
@@ -9062,6 +9075,7 @@ def _triton_quad_rbf_ce_bwd_op(
     w2_mean: Optional[torch.Tensor] = None,
     fuse_dw2_chain: bool = False,
 ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    _ensure_triton_tma_allocator()
     device = h.device
     b_dtype = bias.dtype if bias is not None else weight.dtype
     c_dtype = c_det.dtype
@@ -10044,6 +10058,7 @@ def _triton_multi_quad_rbf_ce_fwd_op(
 ]:
     """Forward op: returns (losses [E], lse [E, N] base-2, denom, w2_mean [D],
     and 8 optional prequantized FP8 tensors saved in ctx when fp8_ce is active)."""
+    _ensure_triton_tma_allocator()
     if h.ndim != 3 or q.ndim != 3:
         raise ValueError(f"Expected 3D stacked h/q [E, N, D], got {tuple(h.shape)} / {tuple(q.shape)}")
     if h.shape != q.shape:
@@ -10301,6 +10316,7 @@ def _triton_multi_quad_rbf_ce_bwd_op(
     q_fp8: Optional[torch.Tensor] = None,
     q_scale: Optional[torch.Tensor] = None,
 ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    _ensure_triton_tma_allocator()
     device = h.device
     E, N, D = h.shape
     if E > _MAX_MULTI_EXITS:
@@ -10918,6 +10934,7 @@ def _triton_multi_quad_rbf_ce_online_fwd_op(
 ]:
     """[B1] Online-softmax fused FWD+DX op returning losses, lse, denom, w2_mean,
     dh_unit, dq_pre_unit, and 8 optional FP8 prequant tensors."""
+    _ensure_triton_tma_allocator()
     if h.ndim != 3 or q.ndim != 3:
         raise ValueError(f"Expected 3D stacked h/q [E, N, D], got {tuple(h.shape)} / {tuple(q.shape)}")
     if h.shape != q.shape:
@@ -12015,6 +12032,7 @@ def _triton_fused_linear_logprob_fwd_op(
     temperature: float,
     return_entropy: bool,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    _ensure_triton_tma_allocator()
     if temperature <= 0.0:
         raise ValueError(f"temperature must be > 0, got {temperature}")
     N, D = h.shape
@@ -12145,6 +12163,7 @@ def _triton_fused_linear_logprob_bwd_op(
     needs_dc: bool,
     needs_db: bool,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    _ensure_triton_tma_allocator()
     device = h.device
     N, D = h.shape
     V = weight.shape[0]
